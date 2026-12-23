@@ -1,0 +1,454 @@
+namespace sang_viewer
+
+// ============================================================================
+// sang_viewer — viewer exécutable de démonstration, CONSOMMATEUR de la
+// bibliothèque sang (package séparé : le main et la boucle restent hors de la
+// lib). Charge un GLB riggé, liste/sélectionne un clip et l'anime à l'écran
+// dans une fenêtre native, avec une caméra isométrique orthographique Y-up.
+//
+// SANS chaîne de timers : boucle explicite + sang.advance_fixed (FixedClock) ;
+// à chaque frame, game ticks `steps` fois puis rend.
+//
+// Usage :
+//   sang-viewer --model <fichier.glb> [--clip <nom|index>] [--list-clips]
+//               [--run-ms <n>] [--help]
+//
+// Touches : flèches = déplacer au sol (base au sol de la caméra), A/E = yaw,
+// T = teinte, N/P = clip suivant/précédent, Espace = pause, R = reset,
+// F = follow caméra, F12 = debug, Échap = quitter.
+// ============================================================================
+
+pub const WINDOW_WIDTH: f32 = 960.0f32
+pub const WINDOW_HEIGHT: f32 = 600.0f32
+pub const MOVE_STEP: f32 = 0.35f32
+pub const YAW_STEP: f32 = 0.26f32
+
+const TINTS: [ui.Color; 4] = [
+    ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+    ui.Color { r: 1.0f32, g: 0.45f32, b: 0.45f32, a: 1.0f32 },
+    ui.Color { r: 0.45f32, g: 1.0f32, b: 0.45f32, a: 1.0f32 },
+    ui.Color { r: 0.45f32, g: 0.65f32, b: 1.0f32, a: 1.0f32 },
+]
+
+const USAGE: str = "sang-viewer — viewer de démonstration de la bibliothèque sang\n  --model <fichier.glb>   modèle riggé à charger (requis)\n  --clip <nom|index>      clip à animer (défaut: 0) — nom complet ou suffixe après '|'\n  --list-clips            liste les clips du modèle et quitte (sans fenêtre)\n  --run-ms <n>            quitter après n ms et imprimer un résumé (test)\n  --help                  cette aide\nTouches : flèches = déplacer au sol, A/E = yaw, T = teinte, N/P = clip\nsuivant/précédent, Espace = pause, R = reset, F = follow caméra, F12 = debug,\nÉchap = quitter.\n"
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Init
+    Quit
+    TogglePause
+    PrevClip
+    NextClip
+    ResetAll
+    MoveLeft
+    MoveRight
+    MoveUp
+    MoveDown
+    YawLeft
+    YawRight
+    CycleTint
+    ToggleFollow
+    ToggleMetrics
+}
+
+struct ViewerState {
+    engine: sang.EngineState
+    model: Option<sang.GlbModel>
+    skinned: Option<sang.GlbSkinned>
+    clip_index: u64
+    clip_duration: f32
+    model_time: f32
+    dirty: bool
+    model_error: str
+    cam: sang.OrthoCamera
+    position: math.Vec3
+    yaw: f32
+    tint_index: u64
+    follow: bool
+}
+
+fn print_out(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+fn clip_name(s: ViewerState) -> str {
+    if s.model is .Some(model) {
+        if s.clip_index < model.animations.len() {
+            return model.animations[s.clip_index].name.clone()
+        }
+    }
+    ""
+}
+
+fn update_clip_duration(mut s: ViewerState) {
+    if s.model is .Some(model) {
+        if s.clip_index < model.animations.len() {
+            s.clip_duration = model.animations[s.clip_index].duration
+        }
+    }
+}
+
+/// Recalcule pose + skinning pour le clip et le temps courants. Les erreurs
+/// sont des données affichables, jamais un catch silencieux.
+fn update_skinned(mut s: ViewerState) {
+    if s.model is .Some(model) {
+        let outcome: Result<sang.GlbSkinned, str> = try {
+            let pose = sang.glb_pose_clip_at(model, s.clip_index, s.model_time)?
+            let skinned = sang.glb_skin(model, pose)?
+            Result.Ok { value: skinned }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+        match outcome {
+            .Ok(value) => {
+                s.skinned = Option.Some { value: value }
+                s.model_error = ""
+            },
+            .Err(error) => {
+                s.skinned = Option.None
+                s.model_error = error
+            },
+        }
+    }
+    s.dirty = false
+}
+
+/// Caméra iso cadrée sur les bounds réels du modèle skinné (robuste à
+/// l'échelle de l'asset).
+fn framing_camera(skinned: sang.GlbSkinned) -> sang.OrthoCamera {
+    let lo = skinned.positions[0u64]
+    let hi = skinned.positions[0u64]
+    for i in 1..skinned.vertex_count {
+        let p = skinned.positions[i]
+        lo = math.Vec3.new(
+            std.num.min<f32>(lo.x, p.x),
+            std.num.min<f32>(lo.y, p.y),
+            std.num.min<f32>(lo.z, p.z),
+        )
+        hi = math.Vec3.new(
+            std.num.max<f32>(hi.x, p.x),
+            std.num.max<f32>(hi.y, p.y),
+            std.num.max<f32>(hi.z, p.z),
+        )
+    }
+    let center = lo.add(hi).scale(0.5f32)
+    let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    sang.ortho_camera(
+        center.add(dir.scale(e * 4.0f32)),
+        center,
+        math.Vec3.Y,
+        e * 0.75f32,
+        e * 0.01f32,
+        e * 100.0f32,
+    )
+}
+
+fn move_ground(mut s: ViewerState, right: f32, forward: f32) {
+    let mv = sang.ground_input_vector(s.cam, right, forward)
+    s.position = s.position.add(mv.scale(MOVE_STEP))
+    if s.follow {
+        s.cam = sang.ortho_follow(s.cam, s.position)
+    }
+    s.dirty = true
+}
+
+fn draw(s: ViewerState, mut v: ui.View<Msg>) {
+    let background = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.015f32, g: 0.020f32, b: 0.045f32, a: 1.0f32 }),
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: background }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods {}, Msg.TogglePause)
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.MoveLeft)
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.MoveRight)
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.MoveUp)
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.MoveDown)
+        v.key(ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, Msg.YawLeft)
+        v.key(ui.KeyIn.Char { ch: 101u32 }, ui.Mods {}, Msg.YawRight)
+        v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods {}, Msg.CycleTint)
+        v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, Msg.NextClip)
+        v.key(ui.KeyIn.Char { ch: 112u32 }, ui.Mods {}, Msg.PrevClip)
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, Msg.ResetAll)
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, Msg.ToggleFollow)
+        v.key(ui.KeyIn.F { n: 12u8 }, ui.Mods {}, Msg.ToggleMetrics)
+
+        let size = v.vp()
+        if s.skinned is .Some(skinned) {
+            let transform = sang.ModelTransform {
+                position: s.position,
+                yaw: s.yaw,
+                scale: 1.0f32,
+                tint: TINTS[s.tint_index],
+            }
+            let tris = sang.glb_triangles_ortho(skinned, s.cam, size.w, size.h, transform)
+            v.tris(tris.view_of())
+        }
+
+        v.col("hud", ui.Box { pad: ui.Insets.all(16.0f32) }) { mut v =>
+            let status = if s.engine.paused { "PAUSE" } else { "60 HZ" }
+            let follow_txt = if s.follow { "on" } else { "off" }
+            let clip = clip_name(s)
+            v.text("status", "SANG VIEWER — ${status} — clip ${s.clip_index}: ${clip} — t = ${s.model_time} s — follow ${follow_txt}", ui.StyleId.none())
+            v.text("help", "Flèches: sol   A/E: yaw   T: teinte   N/P: clip   Espace: pause   R: reset   F: follow   F12: debug   Échap: quitter", ui.StyleId.none())
+            if !s.model_error.is_empty() {
+                v.text("error", "ERREUR — ${s.model_error}", ui.StyleId.none())
+            }
+            if s.engine.debug.show {
+                let fps = sang.decimal_1(s.engine.debug.fps_times_10)
+                v.text("debug", "FPS ${fps}   triangles ${s.engine.debug.triangles}   presents ${s.engine.debug.total_presents}   tick ${s.engine.tick}", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+fn on(mut s: ViewerState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Init => (),
+        .Quit => cmds.quit(),
+        .TogglePause => s.engine = sang.toggle_pause(mut s.engine),
+        .PrevClip => {
+            if s.clip_index > 0u64 {
+                s.clip_index -= 1u64
+                s.model_time = 0.0f32
+                update_clip_duration(mut s)
+                s.dirty = true
+            }
+        },
+        .NextClip => {
+            if s.model is .Some(model) {
+                if s.clip_index + 1u64 < model.animations.len() {
+                    s.clip_index += 1u64
+                    s.model_time = 0.0f32
+                    update_clip_duration(mut s)
+                    s.dirty = true
+                }
+            }
+        },
+        .ResetAll => {
+            s.position = math.Vec3.ZERO
+            s.yaw = 0.0f32
+            s.tint_index = 0u64
+            s.model_time = 0.0f32
+            s.dirty = true
+        },
+        .MoveLeft => move_ground(mut s, -1.0f32, 0.0f32),
+        .MoveRight => move_ground(mut s, 1.0f32, 0.0f32),
+        .MoveUp => move_ground(mut s, 0.0f32, 1.0f32),
+        .MoveDown => move_ground(mut s, 0.0f32, -1.0f32),
+        .YawLeft => s.yaw -= YAW_STEP,
+        .YawRight => s.yaw += YAW_STEP,
+        .CycleTint => s.tint_index = (s.tint_index + 1u64) % 4u64,
+        .ToggleFollow => s.follow = !s.follow,
+        .ToggleMetrics => s.engine.debug.show = !s.engine.debug.show,
+    }
+    move cmds
+}
+
+/// Boucle explicite : poll inputs → advance_fixed (pas fixe) → ticks → draw →
+/// present. Aucun timer chaîné (pas de cmds.after).
+fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let title = "SANG viewer — ${clip_name(state)}"
+    let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let scene = ui.Scene.new<Msg>(WINDOW_WIDTH, WINDOW_HEIGHT)
+    ui.dispatch_with(mut scene, mut state, Msg.Init, draw, on)
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let text = ui.OutlineText {}
+    let clock = sang.fixed_clock(std.sys.Clock.now(), 5u64)
+    let started_at = std.sys.Clock.now()
+
+    loop {
+        let loop_started = std.sys.Clock.now()
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        if !sh.poll_inputs_with(16u64, mut into, mut scene, mut state, text, draw, on) { break }
+        if scene.quit { break }
+
+        // Pas fixe : advance_fixed puis ticks de simulation, sans timer chaîné.
+        let now = std.sys.Clock.now()
+        let next = sang.advance_fixed(mut clock, now)
+        clock = next.0
+        for _ in 0..next.1.steps {
+            if !state.engine.paused {
+                state.engine = sang.tick(mut state.engine)
+                state.model_time += sang.FIXED_DT
+                if state.clip_duration > 0.0f32 && state.model_time >= state.clip_duration {
+                    state.model_time -= state.clip_duration
+                }
+                state.dirty = true
+            }
+        }
+        if state.dirty { update_skinned(mut state) }
+        // L'animation avance hors du système de messages ui : invalider la
+        // scène explicitement pour que la frame soit redessinée et présentée
+        // (remplace la chaîne de timers du spike, sans cmds.after).
+        if next.1.steps > 0u64 { scene.invalidate() }
+
+        let kind = scene.step_host_with(state, mut sh, draw)
+        let active = scene.wants_frame()
+        let triangle_count = scene.slab.shown.tris.len()
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            state.engine.debug.present_attempts += 1u64
+            let submit_us = sh.present(mut scene, kind, active)
+            if submit_us > 0u64 {
+                state.engine.debug = sang.record_present(mut state.engine.debug, std.sys.Clock.now(), submit_us, triangle_count)
+            }
+        }
+        let sample_at = std.sys.Clock.now()
+        state.engine.debug = sang.refresh_fps(mut state.engine.debug, sample_at)
+        state.engine.debug = sang.sample_process(mut state.engine.debug, sample_at, state.engine.tick)
+        state.engine.debug = sang.sample_gpu(mut state.engine.debug, sample_at)
+        if max_run_ns > 0u64 && loop_started > started_at && loop_started - started_at >= max_run_ns { break }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let help = false
+        let list_clips = false
+        let model_path = ""
+        let clip_arg = ""
+        let run_ms = 0u64
+        let i = 0u64
+        while i < args.len() {
+            if args[i] == "--help" {
+                help = true
+            } else if args[i] == "--list-clips" {
+                list_clips = true
+            } else if args[i] == "--model" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --model attend un fichier\n")
+                    return 2u8
+                }
+                model_path = args[i].clone()
+            } else if args[i] == "--clip" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --clip attend un nom ou un index\n")
+                    return 2u8
+                }
+                clip_arg = args[i].clone()
+            } else if args[i] == "--run-ms" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --run-ms attend une durée en ms\n")
+                    return 2u8
+                }
+                let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(args[i])? } } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --run-ms invalide\n")
+                    return 2u8
+                }
+                run_ms = parsed.unwrap_or(0u64)
+                if run_ms > 3_600_000u64 {
+                    let _ = print_out("viewer: --run-ms est limité à 3600000 ms\n")
+                    return 2u8
+                }
+            }
+            i += 1u64
+        }
+        if help {
+            let _ = print_out(USAGE)
+            return 0u8
+        }
+        if model_path.is_empty() {
+            let _ = print_out(USAGE)
+            return 2u8
+        }
+
+        // Chargement du modèle.
+        let outcome = sang.load_model_result(model_path)
+        let model = match outcome {
+            .Ok(m) => m,
+            .Err(e) => {
+                let _ = print_out("viewer: erreur de chargement: ${e}\n")
+                return 1u8
+            },
+        }
+
+        if list_clips {
+            let clips = sang.glb_clips(model)
+            let out = "clips (${clips.len()}):\n"
+            for c in clips {
+                out = "${out}${c.index}: ${c.name} (${c.duration} s, ${c.channel_count} canaux)\n"
+            }
+            let _ = print_out(out)
+            return 0u8
+        }
+
+        // Sélection du clip : index numérique ou nom (nom complet exact, sinon
+        // suffixe unique après '|' — règles de sang.glb_find_clip).
+        let clip_index = 0u64
+        if !clip_arg.is_empty() {
+            let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(clip_arg)? } } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            if parsed is .Some(idx) {
+                clip_index = idx
+            } else {
+                let found = try { sang.glb_find_clip(model, clip_arg)? } catch {
+                    err => {
+                        let _ = print_out("viewer: clip introuvable: ${clip_arg} (${sang.glb_error_message(err)})\n")
+                        return 1u8
+                    },
+                }
+                clip_index = found
+            }
+        }
+        if clip_index >= model.animations.len() {
+            let _ = print_out("viewer: index de clip ${clip_index} hors limites (${model.animations.len()} clips)\n")
+            return 1u8
+        }
+
+        // Pose initiale + caméra cadrée sur les bounds réels du modèle.
+        let pose0 = try { sang.glb_pose_clip_at(model, clip_index, 0.0f32)? } catch {
+            err => {
+                let _ = print_out("viewer: erreur de pose: ${sang.glb_error_message(err)}\n")
+                return 1u8
+            },
+        }
+        let skinned0 = try { sang.glb_skin(model, pose0)? } catch {
+            err => {
+                let _ = print_out("viewer: erreur de skinning: ${sang.glb_error_message(err)}\n")
+                return 1u8
+            },
+        }
+        let cam = framing_camera(skinned0)
+        let clip_duration = model.animations[clip_index].duration
+        let state = ViewerState {
+            engine: sang.EngineState {},
+            model: Option.Some { value: model },
+            skinned: Option.Some { value: skinned0 },
+            clip_index: clip_index,
+            clip_duration: clip_duration,
+            model_time: 0.0f32,
+            dirty: false,
+            model_error: "",
+            cam: cam,
+            position: math.Vec3.ZERO,
+            yaw: 0.0f32,
+            tint_index: 0u64,
+            follow: false,
+        }
+        let rc = provide { ui.WindowHost } { run_window(mut state, run_ms * 1_000_000u64) }
+        if run_ms > 0u64 {
+            let d = state.engine.debug
+            let _ = print_out("viewer: fin — presents=${d.total_presents} attempts=${d.present_attempts} ticks=${state.engine.tick} triangles=${d.triangles} clip=${state.clip_index}\n")
+        }
+        rc
+    }
+}

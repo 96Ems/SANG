@@ -1,0 +1,155 @@
+namespace sang
+
+// ============================================================================
+// sang::glb_render — chargement tolérant et soumission de triangles d'un
+// modèle skinné, mono- ou multi-entités. La colle applicative (état de jeu,
+// boucle, entrées) reste dans le jeu, pas dans la bibliothèque.
+//
+// Pipeline de soumission (submit_skinned) :
+//   1. positions : transformation d'instance complète (échelle → rotation Y →
+//      translation) via model_matrix, puis projection avec la view-projection ;
+//   2. normale de face recalculée depuis les positions transformées — ce qui
+//      équivaut à lui appliquer la partie linéaire (rotation + échelle
+//      uniforme), sans jamais la translater ;
+//   3. backface culling : perspective = normale face à l'œil ; orthographique
+//      = normale face à la direction de vue constante ;
+//   4. flat shading (une couleur par triangle) multiplié composante par
+//      composante par la teinte de l'instance ;
+//   5. painter sort : triangles du plus lointain au plus proche (pas de depth
+//      buffer dans View.tris).
+// ============================================================================
+
+/// Charge un modèle et convertit l'erreur en message affichable.
+pub fn load_model_result(path: str) -> Result<GlbModel, str> needs { std.sys.Fs } {
+    let outcome: Result<GlbModel, GlbError> = try { glb_load_model_file(path)? }
+    match outcome {
+        .Ok(model) => Result.Ok { value: model },
+        .Err(err) => Result.Err { error: glb_error_message(err) },
+    }
+}
+
+/// Caméra de référence pour visualiser un personnage d'environ 1,7 unité.
+pub fn model_camera() -> Camera {
+    Camera {
+        eye: math.Vec3.new(2.5f32, 1.6f32, 3.5f32),
+        target: math.Vec3.new(0.0f32, 0.75f32, 0.0f32),
+        up: math.Vec3.Y,
+        fov_y_rad: std.f32.PI * 0.25f32,
+        z_near: 0.1f32,
+        z_far: 100.0f32,
+    }
+}
+
+struct ModelTri {
+    depth: f32,
+    inst: ui.engine.TriInst,
+}
+
+priv fn model_face_color(normal: math.Vec3) -> ui.Color {
+    let light = math.Vec3.new(0.4f32, 0.8f32, 0.6f32).normalize_or_zero()
+    let diffuse = std.num.max<f32>(normal.dot(light), 0.0f32)
+    let shade = 0.45f32 + 0.55f32 * diffuse
+    ui.Color { r: 0.55f32 * shade, g: 0.68f32 * shade, b: 0.78f32 * shade, a: 1.0f32 }
+}
+
+/// Flat shading de la face multiplié composante par composante par la teinte.
+priv fn tinted_face_color(normal: math.Vec3, tint: ui.Color) -> ui.Color {
+    let base = model_face_color(normal)
+    ui.Color {
+        r: base.r * tint.r,
+        g: base.g * tint.g,
+        b: base.b * tint.b,
+        a: base.a * tint.a,
+    }
+}
+
+/// Cœur de soumission commun. `vp` est une view-projection quelconque ;
+/// `parallel` vaut vrai pour une projection orthographique (backface culling
+/// avec la direction de vue constante `view_dir`, normalisée, dirigée de la
+/// caméra vers la scène) et faux pour une perspective (culling par triangle
+/// depuis `eye`).
+fn submit_skinned(skinned: GlbSkinned, vp: math.Mat4, eye: math.Vec3, view_dir: math.Vec3, parallel: bool, width: f32, height: f32, transform: ModelTransform) -> Vec<ui.engine.TriInst> {
+    let model = model_matrix(transform)
+    let world: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(skinned.vertex_count)
+    let projected: Vec<Projected> = Vec.with_capacity<Projected>(skinned.vertex_count)
+    for i in 0..skinned.vertex_count {
+        let wp = model.transform_point3(skinned.positions[i])
+        world.push(wp)
+        projected.push(project_point(vp, wp, width, height))
+    }
+
+    let items: Vec<ModelTri> = []
+    for triangle in 0..skinned.triangle_count {
+        let at = triangle * 3u64
+        let ia = skinned.indices[at].to_u64()
+        let ib = skinned.indices[at + 1u64].to_u64()
+        let ic = skinned.indices[at + 2u64].to_u64()
+        let a = world[ia]
+        let b = world[ib]
+        let c = world[ic]
+        // Normale de face depuis les positions transformées : équivaut à
+        // appliquer la partie linéaire de la transformation à la normale.
+        let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+        if parallel {
+            if normal.dot(view_dir) >= 0.0f32 { continue }
+        } else {
+            let center = a.add(b).add(c).scale(1.0f32 / 3.0f32)
+            if normal.dot(eye.sub(center)) <= 0.0f32 { continue }
+        }
+        let pa = projected[ia]
+        let pb = projected[ib]
+        let pc = projected[ic]
+        if !pa.visible || !pb.visible || !pc.visible { continue }
+        let depth = (pa.z + pb.z + pc.z) / 3.0f32
+        let ink = tinted_face_color(normal, transform.tint)
+        items.push(ModelTri {
+            depth: depth,
+            inst: ui.engine.tri_solid(
+                pa.x, pa.y, pb.x, pb.y, pc.x, pc.y,
+                ink, 1.0f32, ui.engine.NO_CLIP, 0u32,
+            ),
+        })
+    }
+
+    // Painter sort : du plus lointain au plus proche.
+    items.sort_by(|x: ModelTri, y: ModelTri| -> std.Ordering {
+        if x.depth > y.depth { std.Ordering.Less }
+        else if x.depth < y.depth { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let triangles: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(items.len())
+    for item in move items {
+        triangles.push(item.inst)
+    }
+    triangles
+}
+
+/// Soumission avec une view-projection quelconque et une transformation
+/// d'instance. `parallel` = vrai pour une projection orthographique (culling
+/// avec `view_dir` constante), faux pour une perspective (culling depuis `eye`).
+pub fn glb_triangles_vp(skinned: GlbSkinned, vp: math.Mat4, eye: math.Vec3, view_dir: math.Vec3, parallel: bool, width: f32, height: f32, transform: ModelTransform) -> Vec<ui.engine.TriInst> {
+    submit_skinned(skinned, vp, eye, view_dir, parallel, width, height, transform)
+}
+
+/// Wrapper perspective compatible avec l'API historique : transformation
+/// identité (teinte blanche), caméra perspective `camera`.
+pub fn glb_triangles(skinned: GlbSkinned, camera: Camera, width: f32, height: f32) -> Vec<ui.engine.TriInst> {
+    let vp = view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_skinned(skinned, vp, camera.eye, view_dir, false, width, height, ModelTransform {})
+}
+
+/// Variante perspective avec transformation d'instance (multi-entités).
+pub fn glb_triangles_transformed(skinned: GlbSkinned, camera: Camera, width: f32, height: f32, transform: ModelTransform) -> Vec<ui.engine.TriInst> {
+    let vp = view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_skinned(skinned, vp, camera.eye, view_dir, false, width, height, transform)
+}
+
+/// Soumission orthographique (caméra iso Y-up) avec transformation d'instance :
+/// culling avec la direction de vue constante de la caméra.
+pub fn glb_triangles_ortho(skinned: GlbSkinned, camera: OrthoCamera, width: f32, height: f32, transform: ModelTransform) -> Vec<ui.engine.TriInst> {
+    let vp = ortho_view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_skinned(skinned, vp, camera.eye, view_dir, true, width, height, transform)
+}

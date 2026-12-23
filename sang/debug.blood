@@ -1,0 +1,182 @@
+namespace sang
+
+// ============================================================================
+// sang::debug — métriques de présentation et ressources processus.
+//
+// Contrat FPS : seuls les presents acceptés par le host (retour > 0) comptent,
+// jamais les draw calls ni les ticks de simulation. Cet état est volontairement
+// séparé de la simulation : same_state() ne le compare pas dans les replays.
+// ============================================================================
+
+pub const DEBUG_RING_CAP: u64 = 128u64
+pub const DEBUG_SAMPLE_NS: u64 = 500_000_000u64
+pub const DEBUG_GPU_SAMPLE_NS: u64 = 2_000_000_000u64
+
+/// Mesures de présentation et ressources.
+pub struct DebugState {
+    pub show: bool = true
+    pub present_times: [u64; 128] = [0u64; 128]
+    pub submit_times_us: [u64; 128] = [0u64; 128]
+    pub first_present_ns: u64 = 0u64
+    pub last_present_ns: u64 = 0u64
+    pub present_next: u64 = 0u64
+    pub present_stored: u64 = 0u64
+    pub total_presents: u64 = 0u64
+    pub present_attempts: u64 = 0u64
+    pub nonidle_steps: u64 = 0u64
+    pub fps_times_10: u64 = 0u64
+    pub frame_ms_times_10: u64 = 0u64
+    pub last_submit_us: u64 = 0u64
+    pub last_poll_us: u64 = 0u64
+    pub last_step_us: u64 = 0u64
+    pub last_present_call_us: u64 = 0u64
+    pub last_sample_us: u64 = 0u64
+    pub last_loop_us: u64 = 0u64
+    pub triangles: u64 = 0u64
+    pub ticks_ps_times_10: u64 = 0u64
+    pub cpu_percent_times_10: u64 = 0u64
+    pub rss_bytes: u64 = 0u64
+    pub last_sample_ns: u64 = 0u64
+    pub last_sample_tick: u64 = 0u64
+    pub last_proc_cpu_ns: u64 = 0u64
+    pub gpu_utilization: u64 = 0u64
+    pub gpu_memory_bytes: u64 = 0u64
+    pub gpu_sample_ok: bool = false
+    pub last_gpu_sample_ns: u64 = 0u64
+}
+
+pub fn decimal_1(value_times_10: u64) -> str {
+    "${value_times_10 / 10u64}.${value_times_10 % 10u64}"
+}
+
+/// Recalcule le FPS sur les presents dont le timestamp appartient à la dernière seconde.
+pub fn refresh_fps(mut d: DebugState, now_ns: u64) -> DebugState {
+    if now_ns == 0u64 { return d }
+    let count: u64 = 0u64
+    for i in 0..DEBUG_RING_CAP {
+        let at = d.present_times[i]
+        if at > 0u64 && at <= now_ns && now_ns - at <= 1_000_000_000u64 {
+            count += 1u64
+        }
+    }
+    d.fps_times_10 = count * 10u64
+    d.frame_ms_times_10 = if count > 0u64 { 10_000u64 / count } else { 0u64 }
+    d
+}
+
+/// Enregistre uniquement un present accepté par le host. us == 0 ne doit pas être compté.
+pub fn record_present(mut d: DebugState, now_ns: u64, submit_us: u64, triangles: u64) -> DebugState {
+    if now_ns == 0u64 || submit_us == 0u64 { return d }
+    d.present_times[d.present_next] = now_ns
+    d.submit_times_us[d.present_next] = submit_us
+    if d.first_present_ns == 0u64 { d.first_present_ns = now_ns }
+    d.last_present_ns = now_ns
+    d.present_next = (d.present_next + 1u64) % DEBUG_RING_CAP
+    d.present_stored = std.num.min<u64>(d.present_stored + 1u64, DEBUG_RING_CAP)
+    d.total_presents += 1u64
+    d.last_submit_us = submit_us
+    d.triangles = triangles
+    refresh_fps(mut d, now_ns)
+}
+
+priv fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn read_rss_bytes() -> u64 needs { std.sys.Fs } {
+    let status = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => return 0u64,
+        std.Malformed { .. } => return 0u64,
+    }
+    for line in status.lines() {
+        if line.starts_with("VmRSS:") {
+            for field in line.split(" ") {
+                let value = parse_u64_or(field, 0u64)
+                if value > 0u64 { return value * 1024u64 }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_process_cpu_ns() -> u64 needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.read_text("/proc/self/stat")? } catch {
+        std.sys.IoError { .. } => return 0u64,
+        std.Malformed { .. } => return 0u64,
+    }
+    // Après le comm entre parenthèses : state est le champ 3, utime le 14 et stime le 15.
+    let close = try { stat.find(")")? } catch { NotFound {} => return 0u64 }
+    let fields = stat[close + 1u64..].trim().split(" ")
+    if fields.len() < 13u64 { return 0u64 }
+    let user = parse_u64_or(fields[11u64], 0u64)
+    let system = parse_u64_or(fields[12u64], 0u64)
+    // Linux expose ces compteurs en ticks USER_HZ ; la cible x86-64 utilise 100 Hz.
+    (user + system) * 1_000_000_000u64 / 100u64
+}
+
+/// Échantillonne CPU processus, ticks/s et RSS deux fois par seconde.
+pub fn sample_process(mut d: DebugState, now_ns: u64, tick: u64) -> DebugState needs { std.sys.Fs } {
+    d = refresh_fps(mut d, now_ns)
+    if now_ns == 0u64 { return d }
+    if d.last_sample_ns > 0u64 && now_ns > d.last_sample_ns && now_ns - d.last_sample_ns < DEBUG_SAMPLE_NS {
+        return d
+    }
+    let proc_cpu_ns = read_process_cpu_ns()
+    let rss = read_rss_bytes()
+    if d.last_sample_ns > 0u64 && now_ns > d.last_sample_ns {
+        let elapsed = now_ns - d.last_sample_ns
+        let cpu_delta = proc_cpu_ns - d.last_proc_cpu_ns
+        let tick_delta = tick - d.last_sample_tick
+        d.cpu_percent_times_10 = cpu_delta * 1000u64 / elapsed
+        d.ticks_ps_times_10 = tick_delta * 10_000_000_000u64 / elapsed
+    }
+    d.rss_bytes = rss
+    d.last_sample_ns = now_ns
+    d.last_sample_tick = tick
+    d.last_proc_cpu_ns = proc_cpu_ns
+    d
+}
+
+@derive(Copy)
+priv struct GpuSample {
+    utilization: u64,
+    memory_bytes: u64,
+}
+
+priv fn query_gpu() -> Option<GpuSample> needs { std.sys.Process } {
+    let cmd = std.sys.command("nvidia-smi")
+    std.sys.arg(mut cmd, "--query-gpu=utilization.gpu,memory.used")
+    std.sys.arg(mut cmd, "--format=csv,noheader,nounits")
+    std.sys.timeout(mut cmd, 250_000_000u64)
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    let fields = output.stdout.trim().split(",")
+    if fields.len() != 2u64 { return .None }
+    let utilization = parse_u64_or(fields[0u64].trim(), 0u64)
+    let memory_mib = parse_u64_or(fields[1u64].trim(), 0u64)
+    .Some(GpuSample { utilization: utilization, memory_bytes: memory_mib * 1024u64 * 1024u64 })
+}
+
+/// NVIDIA est sondé via nvidia-smi toutes les 2 s, seulement si le debug est visible.
+pub fn sample_gpu(mut d: DebugState, now_ns: u64) -> DebugState needs { std.sys.Process } {
+    if !d.show || now_ns == 0u64 { return d }
+    if d.last_gpu_sample_ns > 0u64 && now_ns > d.last_gpu_sample_ns && now_ns - d.last_gpu_sample_ns < DEBUG_GPU_SAMPLE_NS {
+        return d
+    }
+    let sample = query_gpu()
+    match sample {
+        .Some(value) => {
+            d.gpu_utilization = value.utilization
+            d.gpu_memory_bytes = value.memory_bytes
+            d.gpu_sample_ok = true
+        }
+        .None => d.gpu_sample_ok = false,
+    }
+    d.last_gpu_sample_ns = now_ns
+    d
+}

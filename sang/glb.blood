@@ -1,0 +1,1607 @@
+namespace sang
+
+// ============================================================================
+// sang::glb — chargeur GLB / glTF 2.0 de modèles riggés, pur Blood, CPU only.
+//
+// API publique :
+//   1. parser et valider les chunks GLB (header/JSON/BIN) avec bornes vérifiées ;
+//   2. inspecter les comptes et métadonnées (glb_info, glb_clip_infos) ;
+//   3. lire les accesseurs pilotés par les données (bufferViews, byteOffset,
+//      byteStride) : f32 SCALAR/VEC2/VEC3/VEC4/MAT4, u8/u16/u32, poids
+//      entiers normalisés ;
+//   4. charger un modèle : positions, normales, joints, poids, indices,
+//      nœuds TRS/matrix, IBMs du skin 0, TOUS les clips d'animation
+//      LINEAR/STEP (mesh 0 / skin 0 / primitive unique) ;
+//   5. lister les clips (glb_clips) et choisir une animation par index
+//      (glb_pose_clip_at, glb_select_clip) ou par nom (glb_find_clip,
+//      glb_pose_clip_named_at) — nom complet exact d'abord, sinon suffixe
+//      unique après le dernier '|' (ex. « Idle » matche
+//      « EnemyArmature|...|Idle ») ; erreur explicite si absent ou ambigu ;
+//   6. échantillonner l'animation (Vec3.lerp / Quat.slerp), calculer les
+//      matrices monde des nœuds et la palette joint = monde(joint) * IBM ;
+//   7. skinner sur CPU les positions (4 poids renormalisés) et les normales ;
+//   8. exposer un résultat triangle-soup prêt pour la projection (GlbSkinned).
+//
+// Primitives non indexées : si la primitive n'a pas de champ `indices`, des
+// indices séquentiels 0..vertex_count-1 sont générés (mode TRIANGLES uniquement,
+// vertex_count doit être un multiple de 3, sinon BadTriangleCount). Si l'attribut
+// NORMAL est absent, des normales lissées sont calculées depuis la triangle-soup
+// (normals_generated = true).
+//
+// Refus explicites (jamais de rendu silencieusement faux) : accessateurs
+// sparse, interpolation CUBICSPLINE, extensions required, buffers externes,
+// primitives multiples, accesseurs MAT2/MAT3, MAT4 à composants < 4 octets,
+// nœuds animés en `matrix` (pas de TRS), mode de primitive != TRIANGLES.
+// Hors scope : textures, depth buffer, clipping proche, Draco, meshopt,
+// meshes multi-primitive.
+//
+// Intégration (session jeu) :
+//   let model = glb_load_model_file("assets/models/goblin.glb")?
+//   let clips = glb_clips(model)                       // liste index/nom/durée
+//   let pose = glb_pose_clip_named_at(model, "Idle", t)?
+//   let skinned = glb_skin(model, pose)?
+//   // puis projeter skinned.positions avec project_point / ortho_view_projection
+//   // et soumettre les triangles (skinned.indices, 3 indices par triangle)
+//   // via glb_triangles (glb_render.blood) ou View.tris comme cube_mesh.
+// ============================================================================
+
+pub const GLB_MAGIC: u32 = 0x46546C67u32
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32
+pub const GLB_CHUNK_BIN: u32 = 0x004E4942u32
+
+/// Erreurs de chargement GLB/glTF. Chaque refus est explicite et porte un
+/// détail exploitable par l'appelant.
+@derive(Show)
+pub enum GlbError {
+    BadMagic,
+    UnsupportedVersion,
+    BadTotalLength { declared: u64, actual: u64 },
+    TruncatedHeader,
+    TruncatedChunk { offset: u64 },
+    BadChunkType { offset: u64, kind: u64 },
+    MissingJsonChunk,
+    MissingBinChunk,
+    JsonMalformed,
+    MissingField { field: str },
+    BadFieldType { field: str },
+    IndexOutOfRange { index: u64, len: u64 },
+    UnsupportedExtension { count: u64 },
+    UnsupportedComponentType { code: u64 },
+    UnsupportedAccessorType { kind: str },
+    SparseAccessor { index: u64 },
+    MissingBufferView { index: u64 },
+    ExternalBuffer,
+    BufferLengthMismatch { declared: u64, actual: u64 },
+    AccessorOutOfBounds { index: u64 },
+    UnsupportedInterpolation { kind: str },
+    UnsupportedChannelPath { path: str },
+    UnsupportedPrimitiveMode { mode: u64 },
+    UnsupportedMultiPrimitive { count: u64 },
+    NoSkin,
+    NoAnimation,
+    NoMesh,
+    BadJointIndex { vertex: u64, joint: u64 },
+    BadVertexIndex { vertex: u64, count: u64 },
+    CycleInNodeGraph,
+    MatrixNodeAnimated { node: u64 },
+    EmptyAnimation,
+    NonFiniteTime,
+    Io { message: str },
+    NoSuchAnimation { name: str },
+    AmbiguousAnimationName { name: str, matches: u64 },
+    AnimationIndexOutOfRange { index: u64, count: u64 },
+    BadTriangleCount { count: u64 },
+}
+
+/// Message lisible pour une erreur (diagnostic / logs).
+pub fn glb_error_message(err: GlbError) -> str {
+    match err {
+        .BadMagic => "magic GLB invalide",
+        .UnsupportedVersion => "version glTF non supportée (2.0 requis)",
+        .BadTotalLength { declared, actual } => "longueur GLB déclarée ${declared} != réelle ${actual}",
+        .TruncatedHeader => "header GLB tronqué",
+        .TruncatedChunk { offset } => "chunk tronqué à l'offset ${offset}",
+        .BadChunkType { offset, kind } => "type de chunk inattendu ${kind} à l'offset ${offset}",
+        .MissingJsonChunk => "chunk JSON manquant",
+        .MissingBinChunk => "chunk BIN manquant",
+        .JsonMalformed => "JSON malformé",
+        .MissingField { field } => "champ manquant: ${field}",
+        .BadFieldType { field } => "type de champ invalide: ${field}",
+        .IndexOutOfRange { index, len } => "index ${index} hors limites (len ${len})",
+        .UnsupportedExtension { count } => "${count} extension(s) required non supportée(s)",
+        .UnsupportedComponentType { code } => "componentType ${code} non supporté",
+        .UnsupportedAccessorType { kind } => "type d'accepteur non supporté: ${kind}",
+        .SparseAccessor { index } => "accesseur sparse ${index} non supporté",
+        .MissingBufferView { index } => "accesseur ${index} sans bufferView",
+        .ExternalBuffer => "buffer externe (uri) non supporté en GLB",
+        .BufferLengthMismatch { declared, actual } => "buffer déclare ${declared} octets, BIN en a ${actual}",
+        .AccessorOutOfBounds { index } => "accesseur ${index} hors des bornes du bufferView/BIN",
+        .UnsupportedInterpolation { kind } => "interpolation non supportée: ${kind}",
+        .UnsupportedChannelPath { path } => "chemin de canal non supporté: ${path}",
+        .UnsupportedPrimitiveMode { mode } => "mode de primitive ${mode} non supporté (4=TRIANGLES requis)",
+        .UnsupportedMultiPrimitive { count } => "${count} primitives: une seule supportée dans ce slice",
+        .NoSkin => "aucun skin",
+        .NoAnimation => "aucune animation",
+        .NoMesh => "aucun mesh",
+        .BadJointIndex { vertex, joint } => "joint ${joint} invalide pour le sommet ${vertex}",
+        .BadVertexIndex { vertex, count } => "index de sommet ${vertex} >= ${count}",
+        .CycleInNodeGraph => "cycle ou multi-parent dans le graphe de nœuds",
+        .MatrixNodeAnimated { node } => "nœud ${node} animé mais défini par `matrix` (TRS requis)",
+        .EmptyAnimation => "animation sans canaux ou sans keys",
+        .NonFiniteTime => "temps d'échantillonnage non fini",
+        .Io { message } => "erreur I/O: ${message}",
+        .NoSuchAnimation { name } => "aucune animation nommée « ${name} »",
+        .AmbiguousAnimationName { name, matches } => "${matches} animations correspondent au suffixe « ${name} »: utiliser le nom complet",
+        .AnimationIndexOutOfRange { index, count } => "index de clip ${index} hors limites (${count} clips)",
+        .BadTriangleCount { count } => "primitive non indexée: ${count} sommets n'est pas un multiple de 3",
+    }
+}
+
+/// Type de composant d'un accesseur (codes glTF 5120..5126, 5124 refusé).
+@derive(Copy, Eq)
+pub enum GlbComponent {
+    I8,
+    U8,
+    I16,
+    U16,
+    U32,
+    F32,
+}
+
+/// Vue validée d'un accesseur : tout est borné dans le chunk BIN.
+/// `data_offset` est relatif au début du chunk BIN.
+@derive(Copy)
+pub struct GlbAccessorView {
+    pub index: u64
+    pub component: GlbComponent
+    pub components: u64
+    pub count: u64
+    pub normalized: bool
+    pub element_size: u64
+    pub byte_stride: u64
+    pub data_offset: u64
+}
+
+/// Conteneur GLB parsé et validé. Le JSON est re-parsé à la demande
+/// (std.json.Doc emprunte ses octets source) ; les offsets de chunks sont
+/// absolument bornés dans `bytes`.
+pub struct GlbFile {
+    pub bytes: Vec<u8>
+    pub version: u64
+    pub json_offset: u64
+    pub json_length: u64
+    pub bin_offset: u64
+    pub bin_length: u64
+}
+
+/// Comptes et métadonnées du document.
+pub struct GlbInfo {
+    pub version: u64
+    pub generator: str
+    pub json_chunk_length: u64
+    pub bin_chunk_length: u64
+    pub node_count: u64
+    pub mesh_count: u64
+    pub primitive_count: u64
+    pub material_count: u64
+    pub accessor_count: u64
+    pub buffer_view_count: u64
+    pub skin_count: u64
+    pub joint_count: u64
+    pub animation_count: u64
+    pub channel_count: u64
+    pub key_count: u64
+    pub animation_duration: f32
+    pub vertex_count: u64
+    pub index_count: u64
+    pub triangle_count: u64
+    pub indexed: bool
+    pub extensions_required_count: u64
+}
+
+/// Nœud de la hiérarchie : matrice locale (depuis `matrix` ou TRS composé).
+pub struct GlbNode {
+    pub name: str
+    pub local: math.Mat4
+    pub translation: math.Vec3
+    pub rotation: math.Quat
+    pub scale: math.Vec3
+    pub has_trs: bool
+    pub children: Vec<u64>
+}
+
+@derive(Copy, Eq)
+pub enum GlbAnimPath {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+/// Canal d'animation : nœud cible, voie, keys (temps + valeurs aplaties).
+pub struct GlbChannel {
+    pub node: u64
+    pub path: GlbAnimPath
+    pub times: Vec<f32>
+    pub values: Vec<f32>
+    pub step: bool
+}
+
+pub struct GlbAnimation {
+    pub name: str
+    pub duration: f32
+    pub channels: Vec<GlbChannel>
+}
+
+/// Métadonnées d'un clip d'animation (liste / inspection).
+pub struct GlbClipInfo {
+    pub index: u64
+    pub name: str
+    pub duration: f32
+    pub channel_count: u64
+}
+
+/// Données du mesh skinné (primitive unique).
+/// `joints` : 4 index par sommet, index dans `GlbModel.skin_joints`.
+/// `weights` : 4 poids par sommet, renormalisés (somme ≈ 1) au chargement.
+/// `normals_generated` : vrai si l'attribut NORMAL était absent et que les
+/// normales lissées ont été calculées depuis la triangle-soup.
+pub struct GlbMeshData {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub joints: Vec<u32>
+    pub weights: Vec<f32>
+    pub indices: Vec<u32>
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub normals_generated: bool
+}
+
+/// Modèle chargé : hiérarchie, skin 0, mesh 0 (primitive unique) et tous les
+/// clips d'animation. `animation` reste le clip sélectionné (copie du clip
+/// `animation_index`, index 0 au chargement) pour compat avec l'API historique ;
+/// `animations` contient tous les clips dans l'ordre du fichier.
+pub struct GlbModel {
+    pub info: GlbInfo
+    pub nodes: Vec<GlbNode>
+    pub scene_roots: Vec<u64>
+    pub skin_joints: Vec<u64>
+    pub skin_ibms: Vec<math.Mat4>
+    pub animations: Vec<GlbAnimation>
+    pub animation_index: u64
+    pub animation: GlbAnimation
+    pub mesh: GlbMeshData
+}
+
+/// Pose calculée : matrices monde par nœud + palette par joint du skin.
+pub struct GlbPose {
+    pub node_world: Vec<math.Mat4>
+    pub joint_palette: Vec<math.Mat4>
+}
+
+/// Résultat du skinning CPU : triangle-soup en espace monde, prêt à projeter.
+pub struct GlbSkinned {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub indices: Vec<u32>
+    pub vertex_count: u64
+    pub triangle_count: u64
+}
+
+// ---------------------------------------------------------------------------
+// Helpers JSON (DocNode emprunte le Doc, qui emprunte les octets du fichier)
+// ---------------------------------------------------------------------------
+
+fn json_get(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { GlbError } {
+    match node.get(key) {
+        .Some(v) => v,
+        .None => fail .MissingField { field: key.clone() },
+    }
+}
+
+fn json_array_field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { GlbError } {
+    let v = json_get(node, key)?
+    if !v.is_array() { fail .BadFieldType { field: key.clone() } }
+    v
+}
+
+fn json_opt_array(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } fails { GlbError } {
+    match node.get(key) {
+        .Some(v) => {
+            if !v.is_array() { fail .BadFieldType { field: key.clone() } }
+            Option.Some(v)
+        },
+        .None => Option.None,
+    }
+}
+
+fn json_u64_field(node: std.json.DocNode, key: str) -> u64 fails { GlbError } {
+    let v = json_get(node, key)?
+    match v.as_u64() {
+        .Some(x) => x,
+        .None => fail .BadFieldType { field: key.clone() },
+    }
+}
+
+fn json_opt_u64_field(node: std.json.DocNode, key: str, fallback: u64) -> u64 fails { GlbError } {
+    match node.get(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x,
+            .None => fail .BadFieldType { field: key.clone() },
+        },
+        .None => fallback,
+    }
+}
+
+fn json_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
+    let v = json_get(node, key)?
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fail .BadFieldType { field: key.clone() },
+    }
+}
+
+fn json_opt_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
+    match node.get(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail .BadFieldType { field: key.clone() },
+        },
+        .None => "",
+    }
+}
+
+/// Nombre JSON (entier ou flottant) lu en f64.
+fn json_num(node: std.json.DocNode, field: str) -> f64 fails { GlbError } {
+    match node.as_f64() {
+        .Some(x) => x,
+        .None => match node.as_u64() {
+            .Some(x) => x.to_f64(),
+            .None => fail .BadFieldType { field: field.clone() },
+        },
+    }
+}
+
+fn json_f32_array(node: std.json.DocNode, key: str, want_len: u64) -> Vec<f32> fails { GlbError } {
+    let arr = json_get(node, key)?
+    if !arr.is_array() { fail .BadFieldType { field: key.clone() } }
+    if arr.len() != want_len { fail .BadFieldType { field: key.clone() } }
+    let out: Vec<f32> = Vec.with_capacity<f32>(want_len)
+    for i in 0..want_len {
+        let .Some(e) = arr.at(i) else { fail .BadFieldType { field: key.clone() } }
+        out.push(json_num(e, key)?.to_f32())
+    }
+    out
+}
+
+fn json_vec3_field(node: std.json.DocNode, key: str, fallback: math.Vec3) -> math.Vec3 fails { GlbError } {
+    match node.get(key) {
+        .Some(_) => {
+            let v = json_f32_array(node, key, 3u64)?
+            math.Vec3.new(v[0], v[1], v[2])
+        },
+        .None => fallback,
+    }
+}
+
+fn json_quat_field(node: std.json.DocNode, key: str, fallback: math.Quat) -> math.Quat fails { GlbError } {
+    match node.get(key) {
+        .Some(_) => {
+            let v = json_f32_array(node, key, 4u64)?
+            math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity()
+        },
+        .None => fallback,
+    }
+}
+
+fn json_u64_array(node: std.json.DocNode, key: str) -> Vec<u64> fails { GlbError } {
+    let arr = json_get(node, key)?
+    if !arr.is_array() { fail .BadFieldType { field: key.clone() } }
+    let out: Vec<u64> = Vec.with_capacity<u64>(arr.len())
+    for i in 0..arr.len() {
+        let .Some(e) = arr.at(i) else { fail .BadFieldType { field: key.clone() } }
+        let .Some(v) = e.as_u64() else { fail .BadFieldType { field: key.clone() } }
+        out.push(v)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Container GLB
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct GlbChunks {
+    version: u64
+    json_offset: u64
+    json_length: u64
+    bin_offset: u64
+    bin_length: u64
+}
+
+fn file_json_doc(file: GlbFile) -> Option<std.json.Doc> from { file } {
+    let all = file.bytes.view_of()
+    let chunk = all[file.json_offset..file.json_offset + file.json_length]
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse_bytes(chunk)? }
+    match parsed {
+        .Ok(doc) => Option.Some(doc),
+        .Err(_) => Option.None,
+    }
+}
+
+fn file_bin(file: GlbFile) -> [u8] from { file } {
+    let all = file.bytes.view_of()
+    all[file.bin_offset..file.bin_offset + file.bin_length]
+}
+
+/// Validation au niveau document : version, extensions required, buffer 0.
+fn validate_document(root: std.json.DocNode, bin_length: u64) -> () fails { GlbError } {
+    let asset = json_get(root, "asset")?
+    let version = json_str_field(asset, "version")?
+    if version != "2.0" { fail .UnsupportedVersion }
+    match root.get("extensionsRequired") {
+        .Some(arr) => {
+            if !arr.is_array() { fail .BadFieldType { field: "extensionsRequired" } }
+            if arr.len() > 0u64 { fail .UnsupportedExtension { count: arr.len() } }
+        },
+        .None => {},
+    }
+    let buffers = json_array_field(root, "buffers")?
+    if buffers.len() == 0u64 { fail .MissingField { field: "buffers" } }
+    let .Some(b0) = buffers.at(0u64) else { fail .MissingField { field: "buffers" } }
+    if b0.get("uri") is .Some(_) { fail .ExternalBuffer }
+    let declared = json_u64_field(b0, "byteLength")?
+    if declared > bin_length { fail .BufferLengthMismatch { declared, actual: bin_length } }
+    ()
+}
+
+fn parse_chunks(bytes: Vec<u8>) -> GlbChunks fails { GlbError } {
+    let n = bytes.len()
+    if n < 20u64 { fail .TruncatedHeader }
+    let all = bytes.view_of()
+    let r = std.bytes.Reader.new(all)
+    let .Some(magic) = r.u32_le() else { fail .TruncatedHeader }
+    if magic != GLB_MAGIC { fail .BadMagic }
+    let .Some(version) = r.u32_le() else { fail .TruncatedHeader }
+    if version != 2u32 { fail .UnsupportedVersion }
+    let .Some(declared) = r.u32_le() else { fail .TruncatedHeader }
+    if declared.to_u64() != n { fail .BadTotalLength { declared: declared.to_u64(), actual: n } }
+    // Chunk 0 : JSON (obligatoire, en premier).
+    let .Some(json_len) = r.u32_le() else { fail .TruncatedChunk { offset: 12u64 } }
+    let json_kind_at = r.pos()
+    let .Some(json_kind) = r.u32_le() else { fail .TruncatedChunk { offset: 12u64 } }
+    if json_kind != GLB_CHUNK_JSON { fail .BadChunkType { offset: json_kind_at, kind: json_kind.to_u64() } }
+    let json_offset = r.pos()
+    if json_len.to_u64() > r.remaining() { fail .TruncatedChunk { offset: json_offset } }
+    // Tranche directe sur `all` (la vue d'un Reader.take emprunterait `r`,
+    // ce qui bloquerait la suite des lectures).
+    let json_chunk = all[json_offset..json_offset + json_len.to_u64()]
+    match r.skip(json_len.to_u64()) {
+        .Some(_) => {},
+        .None => fail .TruncatedChunk { offset: json_offset },
+    }
+    // Chunk 1 : BIN (requis par ce slice).
+    let .Some(bin_len) = r.u32_le() else { fail .MissingBinChunk }
+    let bin_kind_at = r.pos()
+    let .Some(bin_kind) = r.u32_le() else { fail .MissingBinChunk }
+    if bin_kind != GLB_CHUNK_BIN { fail .BadChunkType { offset: bin_kind_at, kind: bin_kind.to_u64() } }
+    let bin_offset = r.pos()
+    if bin_len.to_u64() > r.remaining() { fail .TruncatedChunk { offset: bin_offset } }
+    // JSON : parse + validation document (le Doc emprunte json_chunk, tout
+    // reste dans cette fonction ; seul GlbChunks, possédé, en sort).
+    let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse_bytes(json_chunk)? }
+    let .Ok(doc) = parsed else { fail .JsonMalformed }
+    validate_document(doc.root(), bin_len.to_u64())?
+    GlbChunks {
+        version: version.to_u64(),
+        json_offset,
+        json_length: json_len.to_u64(),
+        bin_offset,
+        bin_length: bin_len.to_u64(),
+    }
+}
+
+/// Parse et valide le conteneur GLB (header, chunks JSON/BIN bornés, JSON,
+/// version glTF 2.0, pas d'extensions required, buffer 0 = chunk BIN).
+pub fn glb_parse(move bytes: Vec<u8>) -> GlbFile fails { GlbError } {
+    let chunks = parse_chunks(bytes)?
+    GlbFile {
+        bytes,
+        version: chunks.version,
+        json_offset: chunks.json_offset,
+        json_length: chunks.json_length,
+        bin_offset: chunks.bin_offset,
+        bin_length: chunks.bin_length,
+    }
+}
+
+/// Lit un fichier GLB depuis le disque puis le parse.
+pub fn glb_load_file(path: str) -> GlbFile needs { std.sys.Fs } fails { GlbError } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path)? }
+    match read {
+        .Ok(bytes) => glb_parse(move bytes)?,
+        .Err(err) => fail .Io { message: std.text.show(err) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accesseurs pilotés par les données
+// ---------------------------------------------------------------------------
+
+fn component_code(c: GlbComponent) -> u64 {
+    match c {
+        .I8 => 5120u64,
+        .U8 => 5121u64,
+        .I16 => 5122u64,
+        .U16 => 5123u64,
+        .U32 => 5125u64,
+        .F32 => 5126u64,
+    }
+}
+
+fn component_size(c: GlbComponent) -> u64 {
+    match c {
+        .I8 => 1u64,
+        .U8 => 1u64,
+        .I16 => 2u64,
+        .U16 => 2u64,
+        .U32 => 4u64,
+        .F32 => 4u64,
+    }
+}
+
+/// Vue validée d'un accesseur : reject sparse, borne chaque lecture dans le
+/// bufferView puis dans le chunk BIN (comparaisons sans overflow).
+fn accessor_view_at(root: std.json.DocNode, bin: [u8], index: u64) -> GlbAccessorView fails { GlbError } {
+    let accessors = json_array_field(root, "accessors")?
+    if index >= accessors.len() { fail .IndexOutOfRange { index, len: accessors.len() } }
+    let .Some(acc) = accessors.at(index) else { fail .IndexOutOfRange { index, len: accessors.len() } }
+    if acc.get("sparse") is .Some(_) { fail .SparseAccessor { index } }
+    let ct = json_u64_field(acc, "componentType")?
+    let component: GlbComponent = if ct == 5120u64 { .I8 } else if ct == 5121u64 { .U8 } else if ct == 5122u64 { .I16 } else if ct == 5123u64 { .U16 } else if ct == 5125u64 { .U32 } else if ct == 5126u64 { .F32 } else { fail .UnsupportedComponentType { code: ct } }
+    let comp_size = component_size(component)
+    let type_str = json_str_field(acc, "type")?
+    let components: u64 = if type_str == "SCALAR" { 1u64 } else if type_str == "VEC2" { 2u64 } else if type_str == "VEC3" { 3u64 } else if type_str == "VEC4" { 4u64 } else if type_str == "MAT4" { 16u64 } else { fail .UnsupportedAccessorType { kind: type_str.clone() } }
+    // MAT4 à composants < 4 octets : padding de colonnes glTF non implémenté.
+    if components == 16u64 && comp_size < 4u64 { fail .UnsupportedAccessorType { kind: type_str.clone() } }
+    let count = json_u64_field(acc, "count")?
+    let normalized = match acc.get("normalized") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fail .BadFieldType { field: "normalized" },
+        },
+        .None => false,
+    }
+    if normalized {
+        match component {
+            .F32 => fail .BadFieldType { field: "normalized" },
+            .U32 => fail .BadFieldType { field: "normalized" },
+            _ => {},
+        }
+    }
+    let .Some(bv_node) = acc.get("bufferView") else { fail .MissingBufferView { index } }
+    let .Some(bv_index) = bv_node.as_u64() else { fail .BadFieldType { field: "bufferView" } }
+    let buffer_views = json_array_field(root, "bufferViews")?
+    if bv_index >= buffer_views.len() { fail .IndexOutOfRange { index: bv_index, len: buffer_views.len() } }
+    let .Some(bv) = buffer_views.at(bv_index) else { fail .IndexOutOfRange { index: bv_index, len: buffer_views.len() } }
+    let buffer_index = json_opt_u64_field(bv, "buffer", 0u64)?
+    if buffer_index != 0u64 { fail .ExternalBuffer }
+    let bv_offset = json_opt_u64_field(bv, "byteOffset", 0u64)?
+    let bv_length = json_u64_field(bv, "byteLength")?
+    let acc_offset = json_opt_u64_field(acc, "byteOffset", 0u64)?
+    let element_size = comp_size * components
+    let byte_stride = match bv.get("byteStride") {
+        .Some(v) => match v.as_u64() {
+            .Some(s) => s,
+            .None => fail .BadFieldType { field: "byteStride" },
+        },
+        .None => element_size,
+    }
+    if byte_stride < element_size { fail .BadFieldType { field: "byteStride" } }
+    if byte_stride % comp_size != 0u64 { fail .BadFieldType { field: "byteStride" } }
+    // Bornes : bufferView dans le BIN, puis accesseur dans le bufferView.
+    // Comparaisons soustractives pour éviter tout overflow u64.
+    let bin_len = bin.len()
+    if bv_offset > bin_len { fail .AccessorOutOfBounds { index } }
+    if bv_length > bin_len - bv_offset { fail .AccessorOutOfBounds { index } }
+    if acc_offset > bv_length { fail .AccessorOutOfBounds { index } }
+    if count > 0u64 {
+        let avail = bv_length - acc_offset
+        if element_size > avail { fail .AccessorOutOfBounds { index } }
+        if count - 1u64 > (avail - element_size) / byte_stride { fail .AccessorOutOfBounds { index } }
+    }
+    GlbAccessorView {
+        index,
+        component,
+        components,
+        count,
+        normalized,
+        element_size,
+        byte_stride,
+        data_offset: bv_offset + acc_offset,
+    }
+}
+
+/// Vue validée d'un accesseur du fichier (API publique).
+pub fn glb_accessor_view(file: GlbFile, index: u64) -> GlbAccessorView fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    accessor_view_at(doc.root(), file_bin(file), index)?
+}
+
+/// Lit un accesseur en f32 aplatis (count * components). Les entiers
+/// normalisés sont convertis dans [-1,1] ou [0,1].
+fn read_f32s_at(root: std.json.DocNode, bin: [u8], index: u64) -> Vec<f32> fails { GlbError } {
+    let view = accessor_view_at(root, bin, index)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(view.count * view.components)
+    let comps = view.components
+    let stride = view.byte_stride
+    let base = view.data_offset
+    match view.component {
+        .F32 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(std.f32.from_bits(std.bytes.load_u32_le(bin, row + c * 4u64)))
+                }
+            }
+        },
+        .U8 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    let v = bin[row + c]
+                    if view.normalized {
+                        out.push(v.to_f32() / 255.0f32)
+                    } else {
+                        out.push(v.to_f32())
+                    }
+                }
+            }
+        },
+        .U16 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    let v = std.bytes.load_u16_le(bin, row + c * 2u64)
+                    if view.normalized {
+                        out.push(v.to_f32() / 65535.0f32)
+                    } else {
+                        out.push(v.to_f32())
+                    }
+                }
+            }
+        },
+        .I8 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    let b = bin[row + c]
+                    let s: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+                    if view.normalized {
+                        let f = s.to_f32() / 127.0f32
+                        out.push(if f < -1.0f32 { -1.0f32 } else { f })
+                    } else {
+                        out.push(s.to_f32())
+                    }
+                }
+            }
+        },
+        .I16 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    let raw = std.bytes.load_u16_le(bin, row + c * 2u64)
+                    let s: i64 = if raw >= 32768u16 { raw.to_i64() - 65536i64 } else { raw.to_i64() }
+                    if view.normalized {
+                        let f = s.to_f32() / 32767.0f32
+                        out.push(if f < -1.0f32 { -1.0f32 } else { f })
+                    } else {
+                        out.push(s.to_f32())
+                    }
+                }
+            }
+        },
+        .U32 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(std.bytes.load_u32_le(bin, row + c * 4u64).to_f32())
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Lit un accesseur d'entiers non signés en u32 aplatis (indices, joints).
+/// Accepte u8/u16/u32 (élargissement) ; refuse le flottant et le normalisé.
+fn read_u32s_at(root: std.json.DocNode, bin: [u8], index: u64) -> Vec<u32> fails { GlbError } {
+    let view = accessor_view_at(root, bin, index)?
+    if view.normalized { fail .BadFieldType { field: "normalized" } }
+    let out: Vec<u32> = Vec.with_capacity<u32>(view.count * view.components)
+    let comps = view.components
+    let stride = view.byte_stride
+    let base = view.data_offset
+    match view.component {
+        .U8 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(bin[row + c].to_u32())
+                }
+            }
+        },
+        .U16 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(std.bytes.load_u16_le(bin, row + c * 2u64).to_u32())
+                }
+            }
+        },
+        .U32 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(std.bytes.load_u32_le(bin, row + c * 4u64))
+                }
+            }
+        },
+        _ => fail .UnsupportedComponentType { code: component_code(view.component) },
+    }
+    out
+}
+
+priv fn read_u16s_at(root: std.json.DocNode, bin: [u8], index: u64) -> Vec<u16> fails { GlbError } {
+    let view = accessor_view_at(root, bin, index)?
+    if view.normalized { fail .BadFieldType { field: "normalized" } }
+    let out: Vec<u16> = Vec.with_capacity<u16>(view.count * view.components)
+    let comps = view.components
+    let stride = view.byte_stride
+    let base = view.data_offset
+    match view.component {
+        .U8 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(bin[row + c].to_u16())
+                }
+            }
+        },
+        .U16 => {
+            for e in 0..view.count {
+                let row = base + e * stride
+                for c in 0..comps {
+                    out.push(std.bytes.load_u16_le(bin, row + c * 2u64))
+                }
+            }
+        },
+        _ => fail .UnsupportedComponentType { code: component_code(view.component) },
+    }
+    out
+}
+
+priv fn read_u8s_at(root: std.json.DocNode, bin: [u8], index: u64) -> Vec<u8> fails { GlbError } {
+    let view = accessor_view_at(root, bin, index)?
+    if view.normalized { fail .BadFieldType { field: "normalized" } }
+    match view.component {
+        .U8 => {},
+        _ => fail .UnsupportedComponentType { code: component_code(view.component) },
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(view.count * view.components)
+    for e in 0..view.count {
+        let row = view.data_offset + e * view.byte_stride
+        for c in 0..view.components {
+            out.push(bin[row + c])
+        }
+    }
+    out
+}
+
+/// Lit un accesseur en f32 aplatis (API publique).
+priv fn glb_read_f32s(file: GlbFile, index: u64) -> Vec<f32> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    read_f32s_at(doc.root(), file_bin(file), index)?
+}
+
+/// Lit un accesseur d'entiers en u32 aplatis, élargis depuis u8/u16/u32.
+priv fn glb_read_u32s(file: GlbFile, index: u64) -> Vec<u32> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    read_u32s_at(doc.root(), file_bin(file), index)?
+}
+
+/// Lit un accesseur d'entiers en u16 aplatis (u8 accepté, élargi).
+priv fn glb_read_u16s(file: GlbFile, index: u64) -> Vec<u16> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    read_u16s_at(doc.root(), file_bin(file), index)?
+}
+
+/// Lit un accesseur d'entiers en u8 aplatis (u8 uniquement).
+priv fn glb_read_u8s(file: GlbFile, index: u64) -> Vec<u8> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    read_u8s_at(doc.root(), file_bin(file), index)?
+}
+
+// ---------------------------------------------------------------------------
+// Métadonnées / comptes
+// ---------------------------------------------------------------------------
+
+fn info_at(root: std.json.DocNode, bin: [u8], file: GlbFile) -> GlbInfo fails { GlbError } {
+    let nodes = json_array_field(root, "nodes")?
+    let meshes = json_array_field(root, "meshes")?
+    let accessors = json_array_field(root, "accessors")?
+    let buffer_views = json_array_field(root, "bufferViews")?
+    let materials = json_opt_array(root, "materials")?
+    let skins = json_opt_array(root, "skins")?
+    let animations = json_opt_array(root, "animations")?
+    let generator = match root.get("asset") {
+        .Some(a) => json_opt_str_field(a, "generator")?,
+        .None => "",
+    }
+    let extensions_required_count = match root.get("extensionsRequired") {
+        .Some(arr) => {
+            if !arr.is_array() { fail .BadFieldType { field: "extensionsRequired" } }
+            arr.len()
+        },
+        .None => 0u64,
+    }
+    let primitive_count = 0u64
+    let vertex_count = 0u64
+    let index_count = 0u64
+    let indexed = true
+    if meshes.len() > 0u64 {
+        let .Some(m0) = meshes.at(0u64) else { fail .IndexOutOfRange { index: 0u64, len: meshes.len() } }
+        let prims = json_array_field(m0, "primitives")?
+        primitive_count = prims.len()
+        if primitive_count > 0u64 {
+            let .Some(p0) = prims.at(0u64) else { fail .IndexOutOfRange { index: 0u64, len: prims.len() } }
+            let mode = json_opt_u64_field(p0, "mode", 4u64)?
+            if mode != 4u64 { fail .UnsupportedPrimitiveMode { mode } }
+            let attrs = json_get(p0, "attributes")?
+            let pos_acc = json_u64_field(attrs, "POSITION")?
+            let pv = accessor_view_at(root, bin, pos_acc)?
+            vertex_count = pv.count
+            match p0.get("indices") {
+                .Some(_) => {
+                    let idx_acc = json_u64_field(p0, "indices")?
+                    let iv = accessor_view_at(root, bin, idx_acc)?
+                    index_count = iv.count
+                },
+                .None => {
+                    // Primitive non indexée : indices séquentiels générés au
+                    // chargement ; le compte de sommets doit former des triangles.
+                    indexed = false
+                    index_count = vertex_count
+                    if vertex_count % 3u64 != 0u64 { fail .BadTriangleCount { count: vertex_count } }
+                },
+            }
+        }
+    }
+    let joint_count = 0u64
+    if skins is .Some(s) {
+        if s.len() > 0u64 {
+            let .Some(s0) = s.at(0u64) else { fail .IndexOutOfRange { index: 0u64, len: s.len() } }
+            let joints = json_array_field(s0, "joints")?
+            joint_count = joints.len()
+        }
+    }
+    let animation_count = 0u64
+    let channel_count = 0u64
+    let key_count = 0u64
+    let duration = 0.0f32
+    if animations is .Some(a) {
+        animation_count = a.len()
+        if a.len() > 0u64 {
+            let .Some(a0) = a.at(0u64) else { fail .IndexOutOfRange { index: 0u64, len: a.len() } }
+            let channels = json_array_field(a0, "channels")?
+            channel_count = channels.len()
+            let samplers = json_array_field(a0, "samplers")?
+            for i in 0..samplers.len() {
+                let .Some(smp) = samplers.at(i) else { fail .IndexOutOfRange { index: i, len: samplers.len() } }
+                let input_acc = json_u64_field(smp, "input")?
+                let times = read_f32s_at(root, bin, input_acc)?
+                if i == 0u64 { key_count = times.len() }
+                if times.len() > 0u64 {
+                    let last = times[times.len() - 1u64]
+                    if last > duration { duration = last }
+                }
+            }
+        }
+    }
+    let material_count = 0u64
+    if materials is .Some(m) { material_count = m.len() }
+    GlbInfo {
+        version: file.version,
+        generator,
+        json_chunk_length: file.json_length,
+        bin_chunk_length: file.bin_length,
+        node_count: nodes.len(),
+        mesh_count: meshes.len(),
+        primitive_count,
+        material_count,
+        accessor_count: accessors.len(),
+        buffer_view_count: buffer_views.len(),
+        skin_count: if skins is .Some(s) { s.len() } else { 0u64 },
+        joint_count,
+        animation_count,
+        channel_count,
+        key_count,
+        animation_duration: duration,
+        vertex_count,
+        index_count,
+        triangle_count: index_count / 3u64,
+        indexed,
+        extensions_required_count,
+    }
+}
+
+/// Comptes et métadonnées du document parsé.
+pub fn glb_info(file: GlbFile) -> GlbInfo fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    info_at(doc.root(), file_bin(file), file)?
+}
+
+// ---------------------------------------------------------------------------
+// Liste des clips (inspection sans charger le modèle complet)
+// ---------------------------------------------------------------------------
+
+/// Liste les clips d'animation du fichier (index, nom, durée, canaux) sans
+/// charger le modèle complet. Utile pour l'inspection d'assets.
+pub fn glb_clip_infos(file: GlbFile) -> Vec<GlbClipInfo> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let out: Vec<GlbClipInfo> = []
+    let animations = json_opt_array(root, "animations")?
+    if animations is .Some(a) {
+        for i in 0..a.len() {
+            let .Some(an) = a.at(i) else { fail .IndexOutOfRange { index: i, len: a.len() } }
+            let name = json_opt_str_field(an, "name")?
+            let channels = json_array_field(an, "channels")?
+            let samplers = json_array_field(an, "samplers")?
+            let duration = 0.0f32
+            for s in 0..samplers.len() {
+                let .Some(smp) = samplers.at(s) else { fail .IndexOutOfRange { index: s, len: samplers.len() } }
+                let input_acc = json_u64_field(smp, "input")?
+                let times = read_f32s_at(root, bin, input_acc)?
+                if times.len() > 0u64 {
+                    let last = times[times.len() - 1u64]
+                    if last > duration { duration = last }
+                }
+            }
+            out.push(GlbClipInfo { index: i, name, duration, channel_count: channels.len() })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Chargement du modèle (nœuds, skin 0, tous les clips, primitive unique)
+// ---------------------------------------------------------------------------
+
+fn mat4_from_flat_at(flat: Vec<f32>, i: u64) -> math.Mat4 {
+    // glTF stocke les matrices en column-major : 4 floats par colonne.
+    math.Mat4.from_cols(
+        math.Vec4.new(flat[i], flat[i + 1u64], flat[i + 2u64], flat[i + 3u64]),
+        math.Vec4.new(flat[i + 4u64], flat[i + 5u64], flat[i + 6u64], flat[i + 7u64]),
+        math.Vec4.new(flat[i + 8u64], flat[i + 9u64], flat[i + 10u64], flat[i + 11u64]),
+        math.Vec4.new(flat[i + 12u64], flat[i + 13u64], flat[i + 14u64], flat[i + 15u64]),
+    )
+}
+
+fn mat4s_from_flat(flat: Vec<f32>) -> Vec<math.Mat4> fails { GlbError } {
+    if flat.len() % 16u64 != 0u64 { fail .BadFieldType { field: "mat4" } }
+    let out: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(flat.len() / 16u64)
+    let i = 0u64
+    while i < flat.len() {
+        out.push(mat4_from_flat_at(flat, i))
+        i += 16u64
+    }
+    out
+}
+
+fn vec3s_from_flat(flat: Vec<f32>, field: str) -> Vec<math.Vec3> fails { GlbError } {
+    if flat.len() % 3u64 != 0u64 { fail .BadFieldType { field: field.clone() } }
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(flat.len() / 3u64)
+    let i = 0u64
+    while i < flat.len() {
+        out.push(math.Vec3.new(flat[i], flat[i + 1u64], flat[i + 2u64]))
+        i += 3u64
+    }
+    out
+}
+
+/// Normales lissées calculées depuis la triangle-soup (primitive sans NORMAL) :
+/// normale de face non normalisée accumulée par sommet (pondération par l'aire),
+/// puis normalisée. Sommet isolé ou dégénéré : (0, 1, 0).
+fn generate_smooth_normals(positions: Vec<math.Vec3>, indices: Vec<u32>, vertex_count: u64) -> Vec<math.Vec3> {
+    let acc: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    for _ in 0..vertex_count { acc.push(math.Vec3.ZERO) }
+    let t = 0u64
+    while t + 2u64 < indices.len() {
+        let ia = indices[t].to_u64()
+        let ib = indices[t + 1u64].to_u64()
+        let ic = indices[t + 2u64].to_u64()
+        let a = positions[ia]
+        let b = positions[ib]
+        let c = positions[ic]
+        let n = b.sub(a).cross(c.sub(a))
+        acc[ia] = acc[ia].add(n)
+        acc[ib] = acc[ib].add(n)
+        acc[ic] = acc[ic].add(n)
+        t += 3u64
+    }
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    for i in 0..vertex_count {
+        let n = acc[i]
+        if n.length() > 0.0000001f32 {
+            out.push(n.normalize_or_zero())
+        } else {
+            out.push(math.Vec3.Y)
+        }
+    }
+    out
+}
+
+fn parse_node(node: std.json.DocNode) -> GlbNode fails { GlbError } {
+    let name = json_opt_str_field(node, "name")?
+    let children: Vec<u64> = match node.get("children") {
+        .Some(_) => json_u64_array(node, "children")?,
+        .None => [],
+    }
+    let translation = math.Vec3.ZERO
+    let rotation = math.Quat.IDENTITY
+    let scale = math.Vec3.ONE
+    let local = math.Mat4.IDENTITY
+    let has_trs = true
+    if node.get("matrix") is .Some(_) {
+        let m = json_f32_array(node, "matrix", 16u64)?
+        local = mat4_from_flat_at(m, 0u64)
+        has_trs = false
+    } else {
+        translation = json_vec3_field(node, "translation", math.Vec3.ZERO)?
+        rotation = json_quat_field(node, "rotation", math.Quat.IDENTITY)?
+        scale = json_vec3_field(node, "scale", math.Vec3.ONE)?
+        local = math.Mat4.from_scale_rotation_translation(scale, rotation, translation)
+    }
+    GlbNode { name, local, translation, rotation, scale, has_trs, children }
+}
+
+fn parse_animation(root: std.json.DocNode, bin: [u8], anim: std.json.DocNode, node_count: u64) -> GlbAnimation fails { GlbError } {
+    let name = json_opt_str_field(anim, "name")?
+    let channels_arr = json_array_field(anim, "channels")?
+    let samplers_arr = json_array_field(anim, "samplers")?
+    if channels_arr.len() == 0u64 { fail .EmptyAnimation }
+    let channels: Vec<GlbChannel> = Vec.with_capacity<GlbChannel>(channels_arr.len())
+    let duration = 0.0f32
+    for i in 0..channels_arr.len() {
+        let .Some(ch) = channels_arr.at(i) else { fail .IndexOutOfRange { index: i, len: channels_arr.len() } }
+        let sampler_index = json_u64_field(ch, "sampler")?
+        if sampler_index >= samplers_arr.len() { fail .IndexOutOfRange { index: sampler_index, len: samplers_arr.len() } }
+        let .Some(sampler) = samplers_arr.at(sampler_index) else { fail .IndexOutOfRange { index: sampler_index, len: samplers_arr.len() } }
+        let target = json_get(ch, "target")?
+        let node_index = json_u64_field(target, "node")?
+        if node_index >= node_count { fail .IndexOutOfRange { index: node_index, len: node_count } }
+        let path_str = json_str_field(target, "path")?
+        let path: GlbAnimPath = if path_str == "translation" { .Translation } else if path_str == "rotation" { .Rotation } else if path_str == "scale" { .Scale } else { fail .UnsupportedChannelPath { path: path_str.clone() } }
+        let interp = match sampler.get("interpolation") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => fail .BadFieldType { field: "interpolation" },
+            },
+            .None => "LINEAR",
+        }
+        if interp != "LINEAR" && interp != "STEP" { fail .UnsupportedInterpolation { kind: interp.clone() } }
+        let step = interp == "STEP"
+        let input_acc = json_u64_field(sampler, "input")?
+        let output_acc = json_u64_field(sampler, "output")?
+        let in_view = accessor_view_at(root, bin, input_acc)?
+        if in_view.components != 1u64 { fail .BadFieldType { field: "animation input" } }
+        match in_view.component {
+            .F32 => {},
+            _ => fail .BadFieldType { field: "animation input" },
+        }
+        let times = read_f32s_at(root, bin, input_acc)?
+        if times.len() == 0u64 { fail .EmptyAnimation }
+        for k in 1..times.len() {
+            if times[k] < times[k - 1u64] { fail .BadFieldType { field: "animation input times" } }
+        }
+        let out_view = accessor_view_at(root, bin, output_acc)?
+        let want_comps: u64 = if path is .Rotation { 4u64 } else { 3u64 }
+        if out_view.components != want_comps { fail .BadFieldType { field: "animation output" } }
+        match out_view.component {
+            .F32 => {},
+            _ => fail .BadFieldType { field: "animation output" },
+        }
+        if out_view.count != in_view.count { fail .BadFieldType { field: "animation output" } }
+        let values = read_f32s_at(root, bin, output_acc)?
+        if path is .Rotation {
+            // Quaternions unitaires requis pour slerp.
+            let k = 0u64
+            while k < values.len() {
+                let q = math.Quat.from_xyzw(values[k], values[k + 1u64], values[k + 2u64], values[k + 3u64]).normalize_or_identity()
+                values[k] = q.x
+                values[k + 1u64] = q.y
+                values[k + 2u64] = q.z
+                values[k + 3u64] = q.w
+                k += 4u64
+            }
+        }
+        let last = times[times.len() - 1u64]
+        if last > duration { duration = last }
+        channels.push(GlbChannel { node: node_index, path, times, values, step })
+    }
+    GlbAnimation { name, duration, channels }
+}
+
+/// Charge le modèle : tous les nœuds, skin 0 (joints + IBMs), TOUS les clips
+/// d'animation (canaux LINEAR/STEP) et la primitive unique du mesh 0 (POSITION,
+/// NORMAL ou normales générées, JOINTS_0, WEIGHTS_0 renormalisés, indices lus
+/// ou séquentiels générés pour une primitive non indexée).
+pub fn glb_load_model(file: GlbFile) -> GlbModel fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let info = info_at(root, bin, file)?
+    if info.skin_count == 0u64 { fail .NoSkin }
+    if info.animation_count == 0u64 { fail .NoAnimation }
+    if info.mesh_count == 0u64 { fail .NoMesh }
+    if info.primitive_count != 1u64 { fail .UnsupportedMultiPrimitive { count: info.primitive_count } }
+    // Nœuds.
+    let nodes_arr = json_array_field(root, "nodes")?
+    let nodes: Vec<GlbNode> = Vec.with_capacity<GlbNode>(nodes_arr.len())
+    for i in 0..nodes_arr.len() {
+        let .Some(nd) = nodes_arr.at(i) else { fail .IndexOutOfRange { index: i, len: nodes_arr.len() } }
+        nodes.push(parse_node(nd)?)
+    }
+    let node_count = nodes.len()
+    for i in 0..node_count {
+        for c in nodes[i].children {
+            if c >= node_count { fail .IndexOutOfRange { index: c, len: node_count } }
+        }
+    }
+    // Racines de scène.
+    let scene_index = json_opt_u64_field(root, "scene", 0u64)?
+    let scenes = json_array_field(root, "scenes")?
+    if scene_index >= scenes.len() { fail .IndexOutOfRange { index: scene_index, len: scenes.len() } }
+    let .Some(scene) = scenes.at(scene_index) else { fail .IndexOutOfRange { index: scene_index, len: scenes.len() } }
+    let scene_roots = json_u64_array(scene, "nodes")?
+    for r in scene_roots {
+        if r >= node_count { fail .IndexOutOfRange { index: r, len: node_count } }
+    }
+    // Primitive unique du mesh 0.
+    let meshes = json_array_field(root, "meshes")?
+    let .Some(mesh0) = meshes.at(0u64) else { fail .NoMesh }
+    let prims = json_array_field(mesh0, "primitives")?
+    let .Some(prim) = prims.at(0u64) else { fail .NoMesh }
+    let mode = json_opt_u64_field(prim, "mode", 4u64)?
+    if mode != 4u64 { fail .UnsupportedPrimitiveMode { mode } }
+    let attrs = json_get(prim, "attributes")?
+    let pos_acc = json_u64_field(attrs, "POSITION")?
+    let jnt_acc = json_u64_field(attrs, "JOINTS_0")?
+    let wgt_acc = json_u64_field(attrs, "WEIGHTS_0")?
+    let pos_view = accessor_view_at(root, bin, pos_acc)?
+    if pos_view.components != 3u64 { fail .BadFieldType { field: "POSITION" } }
+    match pos_view.component {
+        .F32 => {},
+        _ => fail .BadFieldType { field: "POSITION" },
+    }
+    let vertex_count = pos_view.count
+    let positions = vec3s_from_flat(read_f32s_at(root, bin, pos_acc)?, "POSITION")?
+    let jnt_view = accessor_view_at(root, bin, jnt_acc)?
+    if jnt_view.components != 4u64 { fail .BadFieldType { field: "JOINTS_0" } }
+    if jnt_view.count != vertex_count { fail .BadFieldType { field: "JOINTS_0" } }
+    let joints = read_u32s_at(root, bin, jnt_acc)?
+    let wgt_view = accessor_view_at(root, bin, wgt_acc)?
+    if wgt_view.components != 4u64 { fail .BadFieldType { field: "WEIGHTS_0" } }
+    if wgt_view.count != vertex_count { fail .BadFieldType { field: "WEIGHTS_0" } }
+    let weights_raw = read_f32s_at(root, bin, wgt_acc)?
+    // Renormalisation des 4 poids par sommet (somme ≈ 1).
+    let weights: Vec<f32> = Vec.with_capacity<f32>(weights_raw.len())
+    for i in 0..vertex_count {
+        let w0 = weights_raw[i * 4u64]
+        let w1 = weights_raw[i * 4u64 + 1u64]
+        let w2 = weights_raw[i * 4u64 + 2u64]
+        let w3 = weights_raw[i * 4u64 + 3u64]
+        let sum = w0 + w1 + w2 + w3
+        if sum > 0.000001f32 {
+            let inv = 1.0f32 / sum
+            weights.push(w0 * inv)
+            weights.push(w1 * inv)
+            weights.push(w2 * inv)
+            weights.push(w3 * inv)
+        } else {
+            weights.push(0.0f32)
+            weights.push(0.0f32)
+            weights.push(0.0f32)
+            weights.push(0.0f32)
+        }
+    }
+    // Indices : lus dans l'accesseur, ou séquentiels générés si la primitive
+    // est non indexée (mode TRIANGLES, count multiple de 3 validé dans info_at).
+    let indices: Vec<u32> = []
+    match prim.get("indices") {
+        .Some(_) => {
+            let idx_acc = json_u64_field(prim, "indices")?
+            let idx_view = accessor_view_at(root, bin, idx_acc)?
+            if idx_view.components != 1u64 { fail .BadFieldType { field: "indices" } }
+            indices = read_u32s_at(root, bin, idx_acc)?
+            if indices.len() % 3u64 != 0u64 { fail .BadFieldType { field: "indices" } }
+            for t in 0..indices.len() {
+                if indices[t].to_u64() >= vertex_count { fail .BadVertexIndex { vertex: indices[t].to_u64(), count: vertex_count } }
+            }
+        },
+        .None => {
+            if vertex_count % 3u64 != 0u64 { fail .BadTriangleCount { count: vertex_count } }
+            indices = Vec.with_capacity<u32>(vertex_count)
+            for i in 0..vertex_count { indices.push(i.to_u32()) }
+        },
+    }
+    // Normales : lues dans l'accesseur NORMAL, ou lissées générées depuis la
+    // triangle-soup si l'attribut est absent.
+    let normals_generated = false
+    let normals: Vec<math.Vec3> = []
+    match attrs.get("NORMAL") {
+        .Some(_) => {
+            let nrm_acc = json_u64_field(attrs, "NORMAL")?
+            let nrm_view = accessor_view_at(root, bin, nrm_acc)?
+            if nrm_view.components != 3u64 { fail .BadFieldType { field: "NORMAL" } }
+            if nrm_view.count != vertex_count { fail .BadFieldType { field: "NORMAL" } }
+            match nrm_view.component {
+                .F32 => {},
+                _ => fail .BadFieldType { field: "NORMAL" },
+            }
+            normals = vec3s_from_flat(read_f32s_at(root, bin, nrm_acc)?, "NORMAL")?
+        },
+        .None => {
+            normals_generated = true
+            normals = generate_smooth_normals(positions, indices, vertex_count)
+        },
+    }
+    // Skin 0.
+    let skins = json_array_field(root, "skins")?
+    let .Some(skin0) = skins.at(0u64) else { fail .NoSkin }
+    let skin_joints = json_u64_array(skin0, "joints")?
+    if skin_joints.len() == 0u64 { fail .NoSkin }
+    for j in skin_joints {
+        if j >= node_count { fail .IndexOutOfRange { index: j, len: node_count } }
+    }
+    for i in 0..joints.len() {
+        if joints[i].to_u64() >= skin_joints.len() { fail .BadJointIndex { vertex: i / 4u64, joint: joints[i].to_u64() } }
+    }
+    let ibm_acc = json_u64_field(skin0, "inverseBindMatrices")?
+    let ibm_view = accessor_view_at(root, bin, ibm_acc)?
+    if ibm_view.components != 16u64 { fail .BadFieldType { field: "inverseBindMatrices" } }
+    if ibm_view.count != skin_joints.len() { fail .BadFieldType { field: "inverseBindMatrices" } }
+    match ibm_view.component {
+        .F32 => {},
+        _ => fail .BadFieldType { field: "inverseBindMatrices" },
+    }
+    let skin_ibms = mat4s_from_flat(read_f32s_at(root, bin, ibm_acc)?)?
+    // Tous les clips d'animation, dans l'ordre du fichier.
+    let anims = json_array_field(root, "animations")?
+    let animations: Vec<GlbAnimation> = Vec.with_capacity<GlbAnimation>(anims.len())
+    for i in 0..anims.len() {
+        let .Some(an) = anims.at(i) else { fail .IndexOutOfRange { index: i, len: anims.len() } }
+        animations.push(parse_animation(root, bin, an, node_count)?)
+    }
+    if animations.len() == 0u64 { fail .NoAnimation }
+    // Compat : `animation` reste le clip sélectionné (index 0 au chargement).
+    let animation = animations[0u64].clone()
+    GlbModel {
+        info,
+        nodes,
+        scene_roots,
+        skin_joints,
+        skin_ibms,
+        animations,
+        animation_index: 0u64,
+        animation,
+        mesh: GlbMeshData {
+            positions,
+            normals,
+            joints,
+            weights,
+            indices,
+            vertex_count,
+            triangle_count: indices.len() / 3u64,
+            normals_generated,
+        },
+    }
+}
+
+/// Charge un modèle depuis un fichier GLB sur disque.
+pub fn glb_load_model_file(path: str) -> GlbModel needs { std.sys.Fs } fails { GlbError } {
+    let file = glb_load_file(path)?
+    glb_load_model(file)?
+}
+
+// ---------------------------------------------------------------------------
+// Sélection de clip : liste, recherche par nom, pose par index ou par nom
+// ---------------------------------------------------------------------------
+
+/// Liste les clips du modèle (index, nom, durée, nombre de canaux).
+pub fn glb_clips(model: GlbModel) -> Vec<GlbClipInfo> {
+    let out: Vec<GlbClipInfo> = Vec.with_capacity<GlbClipInfo>(model.animations.len())
+    for i in 0..model.animations.len() {
+        let clip = model.animations[i]
+        out.push(GlbClipInfo {
+            index: i,
+            name: clip.name.clone(),
+            duration: clip.duration,
+            channel_count: clip.channels.len(),
+        })
+    }
+    out
+}
+
+/// Nombre de clips du modèle.
+pub fn glb_clip_count(model: GlbModel) -> u64 {
+    model.animations.len()
+}
+
+/// Index du clip sélectionné (celui utilisé par glb_pose_at).
+pub fn glb_selected_clip(model: GlbModel) -> u64 {
+    model.animation_index
+}
+
+/// Vrai si `query` est le nom complet du clip ou le segment après le dernier '|'.
+fn clip_name_matches(full: str, query: str) -> bool {
+    if full == query { return true }
+    let parts = full.split("|")
+    if parts.len() == 0u64 { return false }
+    parts[parts.len() - 1u64] == query
+}
+
+/// Trouve un clip par nom. Priorité au nom complet exact ; sinon le suffixe
+/// après le dernier '|' doit être unique (ex. « Idle » matche
+/// « EnemyArmature|EnemyArmature|EnemyArmature|Idle »).
+/// Erreurs explicites : NoSuchAnimation si absent, AmbiguousAnimationName si
+/// plusieurs clips partagent le suffixe.
+pub fn glb_find_clip(model: GlbModel, name: str) -> u64 fails { GlbError } {
+    for i in 0..model.animations.len() {
+        if model.animations[i].name == name { return i }
+    }
+    let found = 0u64
+    let matches = 0u64
+    for i in 0..model.animations.len() {
+        if clip_name_matches(model.animations[i].name, name) {
+            found = i
+            matches += 1u64
+        }
+    }
+    if matches == 0u64 { fail .NoSuchAnimation { name: name.clone() } }
+    if matches > 1u64 { fail .AmbiguousAnimationName { name: name.clone(), matches } }
+    found
+}
+
+/// Sélectionne le clip utilisé par glb_pose_at. Retourne le modèle mis à jour ;
+/// erreur AnimationIndexOutOfRange si l'index est hors limites.
+pub fn glb_select_clip(move model: GlbModel, clip: u64) -> GlbModel fails { GlbError } {
+    if clip >= model.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: model.animations.len() } }
+    let selected = model.animations[clip].clone()
+    model.animation_index = clip
+    model.animation = selected
+    model
+}
+
+// ---------------------------------------------------------------------------
+// Pose : échantillonnage d'animation, matrices monde, palette de joints
+// ---------------------------------------------------------------------------
+
+/// Segment d'interpolation pour un temps t : (i0, i1, fraction).
+fn sample_segment(times: Vec<f32>, t: f32) -> (u64, u64, f32) {
+    if times.len() == 0u64 { return (0u64, 0u64, 0.0f32) }
+    let last = times.len() - 1u64
+    if t <= times[0] { return (0u64, 0u64, 0.0f32) }
+    if t >= times[last] { return (last, last, 0.0f32) }
+    let i = 0u64
+    while i + 1u64 < times.len() {
+        if t <= times[i + 1u64] { break }
+        i += 1u64
+    }
+    let t0 = times[i]
+    let t1 = times[i + 1u64]
+    let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0f32 }
+    (i, i + 1u64, f)
+}
+
+fn sample_vec3(ch: GlbChannel, t: f32) -> math.Vec3 {
+    if ch.times.is_empty() || ch.values.len() < 3u64 { return math.Vec3.ZERO }
+    let seg = sample_segment(ch.times, t)
+    let i0 = seg.0
+    let i1 = seg.1
+    let f = seg.2
+    let a = math.Vec3.new(ch.values[i0 * 3u64], ch.values[i0 * 3u64 + 1u64], ch.values[i0 * 3u64 + 2u64])
+    if ch.step || i0 == i1 { return a }
+    let b = math.Vec3.new(ch.values[i1 * 3u64], ch.values[i1 * 3u64 + 1u64], ch.values[i1 * 3u64 + 2u64])
+    math.Vec3.lerp(a, b, f)
+}
+
+fn sample_quat(ch: GlbChannel, t: f32) -> math.Quat {
+    if ch.times.is_empty() || ch.values.len() < 4u64 { return math.Quat.IDENTITY }
+    let seg = sample_segment(ch.times, t)
+    let i0 = seg.0
+    let i1 = seg.1
+    let f = seg.2
+    let a = math.Quat.from_xyzw(ch.values[i0 * 4u64], ch.values[i0 * 4u64 + 1u64], ch.values[i0 * 4u64 + 2u64], ch.values[i0 * 4u64 + 3u64])
+    if ch.step || i0 == i1 { return a }
+    let b = math.Quat.from_xyzw(ch.values[i1 * 4u64], ch.values[i1 * 4u64 + 1u64], ch.values[i1 * 4u64 + 2u64], ch.values[i1 * 4u64 + 3u64])
+    math.Quat.slerp(a, b, f)
+}
+
+/// Matrices monde de tous les nœuds (BFS depuis les racines de scène ;
+/// détecte cycles et multi-parents). `locals[i]` = matrice locale du nœud i.
+fn compute_world(model: GlbModel, locals: Vec<math.Mat4>) -> Vec<math.Mat4> fails { GlbError } {
+    let n = model.nodes.len()
+    let parents: Map<u64, u64> = Map.new<u64, u64>()
+    let has_parent: Set<u64> = Set.new<u64>()
+    for i in 0..n {
+        for c in model.nodes[i].children {
+            if c >= n { fail .IndexOutOfRange { index: c, len: n } }
+            if parents.lookup(c) is .Some(_) { fail .CycleInNodeGraph }
+            parents.insert(c, i)
+            has_parent.insert(c)
+        }
+    }
+    let roots: Vec<u64> = []
+    let seen_roots: Set<u64> = Set.new<u64>()
+    for r in model.scene_roots {
+        if r >= n { fail .IndexOutOfRange { index: r, len: n } }
+        if !seen_roots.contains(r) {
+            seen_roots.insert(r)
+            roots.push(r)
+        }
+    }
+    for i in 0..n {
+        if !has_parent.contains(i) && !seen_roots.contains(i) {
+            seen_roots.insert(i)
+            roots.push(i)
+        }
+    }
+    let order: Vec<u64> = []
+    let queue: Vec<u64> = []
+    for r in roots { queue.push(r) }
+    let seen: Set<u64> = Set.new<u64>()
+    let head = 0u64
+    while head < queue.len() {
+        let idx = queue[head]
+        head += 1
+        if seen.contains(idx) { fail .CycleInNodeGraph }
+        seen.insert(idx)
+        order.push(idx)
+        for c in model.nodes[idx].children { queue.push(c) }
+    }
+    if order.len() != n { fail .CycleInNodeGraph }
+    let world: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for _ in 0..n { world.push(math.Mat4.IDENTITY) }
+    for idx in order {
+        let local = locals[idx]
+        let w = match parents.lookup(idx) {
+            .Some(p) => world[p].mul(local),
+            .None => local,
+        }
+        world[idx] = w
+    }
+    world
+}
+
+/// Palette du skin : pour chaque joint j, monde(nœud du joint) * IBM[j].
+fn joint_palette(model: GlbModel, world: Vec<math.Mat4>) -> Vec<math.Mat4> fails { GlbError } {
+    let out: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(model.skin_joints.len())
+    for j in 0..model.skin_joints.len() {
+        let node = model.skin_joints[j]
+        if node >= world.len() { fail .IndexOutOfRange { index: node, len: world.len() } }
+        out.push(world[node].mul(model.skin_ibms[j]))
+    }
+    out
+}
+
+fn build_pose(model: GlbModel, anim: GlbAnimation, anim_time: Option<f32>) -> GlbPose fails { GlbError } {
+    let n = model.nodes.len()
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let node_local = model.nodes[i].local
+        let has_trs = model.nodes[i].has_trs
+        if anim_time is .Some(t) {
+            let tr = model.nodes[i].translation
+            let rot = model.nodes[i].rotation
+            let sc = model.nodes[i].scale
+            let overridden = false
+            for ch in anim.channels {
+                if ch.node != i { continue }
+                if !has_trs { fail .MatrixNodeAnimated { node: i } }
+                overridden = true
+                match ch.path {
+                    .Translation => { tr = sample_vec3(ch, t) },
+                    .Rotation => { rot = sample_quat(ch, t) },
+                    .Scale => { sc = sample_vec3(ch, t) },
+                }
+            }
+            if overridden {
+                locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
+            } else {
+                locals.push(node_local)
+            }
+        } else {
+            locals.push(node_local)
+        }
+    }
+    let world = compute_world(model, locals)?
+    let palette = joint_palette(model, world)?
+    GlbPose { node_world: world, joint_palette: palette }
+}
+
+/// Pose de bind (transformations statiques des nœuds, sans animation).
+pub fn glb_bind_pose(model: GlbModel) -> GlbPose fails { GlbError } {
+    build_pose(model, model.animation, Option.None)?
+}
+
+/// Pose animée à `time_seconds` sur le clip sélectionné (clamp aux extrémités,
+/// LINEAR/STEP). Voir glb_select_clip pour changer le clip sélectionné.
+pub fn glb_pose_at(model: GlbModel, time_seconds: f32) -> GlbPose fails { GlbError } {
+    if !std.f32.is_finite(time_seconds) { fail .NonFiniteTime }
+    build_pose(model, model.animation, Option.Some(time_seconds))?
+}
+
+/// Pose animée à `time_seconds` sur le clip d'index `clip` (sans changer la
+/// sélection du modèle). Erreur AnimationIndexOutOfRange si hors limites.
+pub fn glb_pose_clip_at(model: GlbModel, clip: u64, time_seconds: f32) -> GlbPose fails { GlbError } {
+    if clip >= model.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: model.animations.len() } }
+    if !std.f32.is_finite(time_seconds) { fail .NonFiniteTime }
+    build_pose(model, model.animations[clip], Option.Some(time_seconds))?
+}
+
+/// Pose animée à `time_seconds` sur le clip trouvé par nom (règles de
+/// glb_find_clip : nom complet exact, sinon suffixe unique après '|').
+pub fn glb_pose_clip_named_at(model: GlbModel, name: str, time_seconds: f32) -> GlbPose fails { GlbError } {
+    let clip = glb_find_clip(model, name)?
+    glb_pose_clip_at(model, clip, time_seconds)?
+}
+
+// ---------------------------------------------------------------------------
+// Skinning CPU
+// ---------------------------------------------------------------------------
+
+/// Skinne le mesh avec la palette de la pose : positions monde =
+/// Σ w_k * (palette[joint_k] * p), poids renormalisés ; normales transformées
+/// par la partie linéaire puis renormalisées (approximation sans
+/// inverse-transpose, suffisante pour des articulations rigides).
+/// Sommet dégénéré (somme des poids ≈ 0) : position de bind brute conservée.
+pub fn glb_skin(model: GlbModel, pose: GlbPose) -> GlbSkinned fails { GlbError } {
+    if pose.joint_palette.len() != model.skin_joints.len() { fail .BadFieldType { field: "joint_palette" } }
+    let vertex_count = model.mesh.vertex_count
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    for i in 0..vertex_count {
+        let p = model.mesh.positions[i]
+        let nrm = model.mesh.normals[i]
+        let acc_p = math.Vec3.ZERO
+        let acc_n = math.Vec3.ZERO
+        let wsum = 0.0f32
+        for k in 0..4u64 {
+            let w = model.mesh.weights[i * 4u64 + k]
+            if w <= 0.0f32 { continue }
+            let j = model.mesh.joints[i * 4u64 + k]
+            if j.to_u64() >= pose.joint_palette.len() { fail .BadJointIndex { vertex: i, joint: j.to_u64() } }
+            let m = pose.joint_palette[j.to_u64()]
+            acc_p = acc_p.add(m.transform_point3(p).scale(w))
+            acc_n = acc_n.add(m.transform_vector3(nrm).scale(w))
+            wsum += w
+        }
+        if wsum > 0.000001f32 {
+            let inv = 1.0f32 / wsum
+            positions.push(acc_p.scale(inv))
+            normals.push(acc_n.scale(inv).normalize_or_zero())
+        } else {
+            positions.push(p)
+            normals.push(nrm)
+        }
+    }
+    GlbSkinned {
+        positions,
+        normals,
+        indices: model.mesh.indices.clone(),
+        vertex_count,
+        triangle_count: model.mesh.triangle_count,
+    }
+}

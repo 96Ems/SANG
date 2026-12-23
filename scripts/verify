@@ -1,0 +1,110 @@
+#!/bin/sh
+set -eu
+
+# Gate SANG : check workspace, tests release CIBLÉS du package sang, lint,
+# puis vérification des assets dogfood (/tmp vs copies du dépôt + inspection
+# indépendante Python des GLB). Jamais de build dev (erreur TLS connue),
+# jamais de tests workspace non ciblés.
+
+cd "$(dirname "$0")/.."
+mkdir -p out/verify
+
+./scripts/blood check
+./scripts/blood test --release sang --show-output
+./scripts/blood lint sang
+
+# Viewer : build release + smoke sans fenêtre (--list-clips) + run natif si un
+# display est disponible (présents soutenus attendus).
+./scripts/blood build sang_viewer.main --release -o out/sang-viewer
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/goblin.glb --list-clips > out/verify/viewer-clips.txt
+grep -q "Idle" out/verify/viewer-clips.txt
+grep -q "Walk" out/verify/viewer-clips.txt
+
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/goblin.glb --clip Idle --run-ms 2000 > out/verify/viewer-native.txt
+    python3 - <<'PY'
+import re
+from pathlib import Path
+
+line = Path('out/verify/viewer-native.txt').read_text().strip()
+m = re.search(r'presents=(\d+) attempts=(\d+) ticks=(\d+) triangles=(\d+)', line)
+assert m, line
+presents, attempts, ticks, triangles = (int(g) for g in m.groups())
+assert presents >= 100, line
+assert presents == attempts, line
+assert ticks >= 100, line
+assert triangles > 0, line
+print(f"verify: viewer natif ok — {line}")
+PY
+else
+    echo "verify: pas de display — run natif du viewer sauté"
+fi
+
+python3 - <<'PY'
+import hashlib
+import json
+import struct
+from pathlib import Path
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+# 1. Les fichiers dogfood de /tmp doivent être identiques aux copies du dépôt.
+for name in ("goblin", "giant", "Fox"):
+    tmp = Path(f"/tmp/{name}.glb")
+    repo = Path(f"assets/models/{name}.glb")
+    if not tmp.exists():
+        raise SystemExit(f"verify: {tmp} absent — workspace dogfood incomplet")
+    if sha(tmp) != sha(repo):
+        raise SystemExit(f"verify: {name}.glb — /tmp et assets/models diffèrent")
+    print(f"verify: {name}.glb — /tmp identique à assets/models (sha256)")
+
+# 2. Inspection indépendante (Python, spec glTF 2.0) des comptes attendus.
+def inspect(p):
+    d = Path(p).read_bytes()
+    assert d[:4] == b"glTF", p
+    jl = struct.unpack("<I", d[12:16])[0]
+    j = json.loads(d[20:20 + jl])
+    prim = j["meshes"][0]["primitives"][0]
+    pos = j["accessors"][prim["attributes"]["POSITION"]]
+    indexed = "indices" in prim
+    icount = j["accessors"][prim["indices"]]["count"] if indexed else pos["count"]
+    return {
+        "vertices": pos["count"],
+        "indexed": indexed,
+        "indices": icount,
+        "triangles": icount // 3,
+        "anims": [a.get("name", "") for a in j.get("animations", [])],
+        "joints": len(j["skins"][0]["joints"]),
+        "prims": len(j["meshes"][0]["primitives"]),
+    }
+
+def suffix(name):
+    return name.split("|")[-1]
+
+g = inspect("assets/models/goblin.glb")
+assert g["vertices"] == 2738 and g["indices"] == 8736 and g["indexed"]
+assert g["triangles"] == 2912 and g["joints"] == 12 and g["prims"] == 1
+assert len(g["anims"]) == 7
+assert sorted(suffix(a) for a in g["anims"]) == sorted(
+    ["Attack", "Death", "HitRecieve", "Idle", "Jump", "Run", "Walk"])
+
+gi = inspect("assets/models/giant.glb")
+assert gi["vertices"] == 3158 and gi["indices"] == 11436 and gi["indexed"]
+assert gi["triangles"] == 3812 and len(gi["anims"]) == 7
+
+f = inspect("assets/models/Fox.glb")
+assert f["vertices"] == 1728 and not f["indexed"]
+assert f["indices"] == 1728 and f["triangles"] == 576
+assert f["anims"] == ["Survey", "Walk", "Run"] and f["joints"] == 24
+
+c = inspect("assets/models/CesiumMan.glb")
+assert c["vertices"] == 3273 and c["indices"] == 14016 and c["indexed"]
+assert c["triangles"] == 4672 and c["joints"] == 19 and len(c["anims"]) == 1
+
+print("verify: inspection indépendante des 4 GLB ok "
+      "(goblin 2738v/7 clips, giant 3158v/7 clips, Fox 1728v non indexé/576 tri, "
+      "CesiumMan 3273v/4672 tri)")
+PY
+
+echo "verify: ok — check + tests release sang + lint sang + assets dogfood + viewer"
