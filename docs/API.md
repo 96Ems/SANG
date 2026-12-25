@@ -1584,6 +1584,44 @@ Comportement :
 - Mesures sur GTX 960 partagée : p50 stable sous 1 ms pour le scénario de bench, mais pics p95 possibles ; coût dominé par le fragment shader et l'overdraw des sprites (les rubans/décalques seuls coûtent ~0.04 ms dans le même bench).
 - Les formes procédurales sont un miroir CPU/WGSL testé sur points de référence (pas une équivalence bit-à-bit GPU flottant, tolérances 2e-4) ; le hash rapide peut montrer de légers motifs sur de très grandes graines.
 
+## Lueur par matériau des modèles R2 (R11) — gpu.blood, gpu_skin.blood, gpu_renderer.c
+
+Les modèles R2 (skinnés ou statiques, ex. équipement de Vane) peuvent piloter
+l'émission d'UN matériau sans ré-uploader le modèle : couleur linéaire + mode
+d'animation + phase. La modulation est évaluée dans le fragment shader à
+partir d'une horloge visuelle globale ; aucun buffer de sommets ni d'instances
+n'est touché.
+
+Constantes (sang::gpu_skin, exportées par le package) :
+- GPU_GLOW_STEADY = 0u32 : émission fixe ;
+- GPU_GLOW_BREATHE = 1u32 : respiration lente sin(t*2.4 + phase) → ×0,70..1,00 ;
+- GPU_GLOW_FLOW = 2u32 : flux circulant le long de la position monde
+  (pos.y*4.6 + pos.x*1.4 + pos.z*1.0 - t*3.6 + phase, lissage carré) ;
+- GPU_GLOW_OVERDRIVE = 3u32 : scintillement rapide sin(t*24 + phase).
+
+| Fonction | Rôle |
+|---|---|
+| gpu_model_set_material_glow(model_id: u64, material_index: u64, emissive: math.Vec4, mode: u32, phase: f32) -> bool | Remplace l'émissif RGBA linéaire du matériau material_index d'un modèle R2, règle les bits 1..2 de flags (bit 0 double_sided conservé) et stocke phase en milliradians dans pad. Met à jour la copie CPU et, si le modèle est déjà uploadé (gpu_ready), écrit les 48 octets du matériau dans le buffer GPU via wgpuQueueWriteBuffer. Rend faux + gpu_last_error() == 2 (BAD_ARG) si modèle/index inconnu, emissive négatif/non fini, mode > 3 ou phase non finie — aucune mutation partielle. |
+| gpu_set_visual_time(t: f32) | Règle l'horloge visuelle globale (secondes, ramenée dans [0, 3600) ; non finie → 0) dans frame.params.z, libre dans les shaders R1/R2. Purement rendu, persistante entre frames, remise à 0 par gpu_reset(). |
+
+Comportement :
+- Le shader R2 (fs_main forward et fs_gbuffer deferred, versions texturée et
+  non texturée) applique skin_glow_emissive(base, flags, pad, world_pos, time)
+  uniquement si le mode est non nul ; mode 0 → base inchangé (chemin neutre
+  bit-identique pour tous les matériaux existants, flags/pad à zéro).
+- Aucune allocation côté API ; les mises à jour se font à la demande quand
+  l'état visuel change, pas obligatoirement à chaque frame. bytes_frame reste
+  la formule documentée (les écritures matériaux R11 ne sont pas comptées).
+- Limites : R2 uniquement (pas les matériaux R1 ni le chemin cutout R2),
+  un seul mode/phase par matériau (pas de gradient par sommet), phase
+  quantifiée au milliradian, écritures GPU visibles à la frame suivante.
+
+Tests : sang/gpu_skin_tests.blood — "gpu R11: lueur par matériau — validation,
+flags/pad, horloge visuelle" (CPU, 12 mots relus) et "gpu R11: lueur GPU —
+émissif mis à jour après upload et rendu par le shader" (skip sans GPU :
+vérifie le writeBuffer après upload + la modulation BREATHE par capture
+hors écran). Suite sang : 263 tests verts.
+
 ## Capture hors écran d'une frame stagée (R10) — `gpu.blood`, `gpu_renderer.c`
 
 Pour les aperçus/portraits mis en cache (texture HUD, vignette), SANG sait

@@ -336,6 +336,60 @@ test "gpu_skin: layout GpuModelMaterial relu mot à mot (12 mots)" {
     }
 }
 
+test "gpu R11: lueur par matériau — validation, flags/pad, horloge visuelle" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build(skin_mini_scene())?
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let c = math.Vec4.new(0.8f32, 0.4f32, 0.2f32, 1.0f32)
+        assert gpu_model_set_material_glow(model_id, 0u64, c, GPU_GLOW_FLOW, 1.25f32)
+        let m0 = gpu_debug_read_model_material(model_id, 0u64)
+        assert m0[4u64] == 0.8f32.to_bits().to_u64()
+        assert m0[5u64] == 0.4f32.to_bits().to_u64()
+        assert m0[6u64] == 0.2f32.to_bits().to_u64()
+        assert m0[7u64] == 1.0f32.to_bits().to_u64()
+        // flags : bit0 double_sided (0) + mode FLOW << 1 = 4 ; pad = 1250 mrad.
+        assert m0[10u64] == 4u64
+        assert m0[11u64] == 1250u64
+        // Matériau 1 double_sided=1 : le bit0 est préservé en changeant le mode.
+        assert gpu_model_set_material_glow(model_id, 1u64, math.Vec4.new(0.1f32, 0.2f32, 0.3f32, 1.0f32), GPU_GLOW_BREATHE, -0.5f32)
+        let m1 = gpu_debug_read_model_material(model_id, 1u64)
+        assert m1[10u64] == 3u64
+        // -0.5 ramené dans [0, 2pi) = 5.783185 -> 5783 mrad.
+        assert m1[11u64] == 5783u64
+        // Validation stricte : aucune mutation partielle en cas d'erreur.
+        let before = gpu_debug_read_model_material(model_id, 0u64)
+        assert !gpu_model_set_material_glow(model_id, 2u64, c, GPU_GLOW_STEADY, 0.0f32)
+        assert gpu_last_error() == 2u64
+        assert !gpu_model_set_material_glow(model_id, 0u64, math.Vec4.new(-0.1f32, 0.0f32, 0.0f32, 1.0f32), GPU_GLOW_STEADY, 0.0f32)
+        assert gpu_last_error() == 2u64
+        let nan_v = std.f32.from_bits(0x7FC00000u32)
+        assert !gpu_model_set_material_glow(model_id, 0u64, math.Vec4.new(nan_v, 0.0f32, 0.0f32, 1.0f32), GPU_GLOW_STEADY, 0.0f32)
+        assert gpu_last_error() == 2u64
+        assert !gpu_model_set_material_glow(model_id, 0u64, c, 4u32, 0.0f32)
+        assert gpu_last_error() == 2u64
+        assert !gpu_model_set_material_glow(model_id, 0u64, c, GPU_GLOW_STEADY, nan_v)
+        assert gpu_last_error() == 2u64
+        assert !gpu_model_set_material_glow(999u64, 0u64, c, GPU_GLOW_STEADY, 0.0f32)
+        assert gpu_last_error() == 2u64
+        let after = gpu_debug_read_model_material(model_id, 0u64)
+        for k in 0..12u64 { assert after[k] == before[k] }
+        // Horloge visuelle : stockée dans frame.params.z (mot 30 / 32).
+        gpu_set_visual_time(12.5f32)
+        let fr = gpu_debug_read_frame()
+        assert fr[30u64] == 12.5f32.to_bits().to_u64()
+        gpu_set_visual_time(0.0f32 - 1.0f32)
+        let fr2 = gpu_debug_read_frame()
+        // Horloge ramenée positive (modulo 3600 s).
+        assert std.f32.from_bits(fr2[30u64].to_u32()) == 3599.0f32
+        gpu_set_visual_time(nan_v)
+        let fr3 = gpu_debug_read_frame()
+        assert fr3[30u64] == 0u64
+        assert gpu_free_model(model_id)
+    }
+}
+
 test "gpu_skin: indices relus après upload (rebasing dans le buffer fusionné)" {
     provide { sang.GpuHost } {
         gpu_reset()
@@ -443,6 +497,86 @@ test "gpu_skin: handles générationnels — ancien id refusé après free + ré
 // vertex shader) vs glb_rigged_scene_skin sur le mini-rig synthétique, avec
 // cas poids nuls BIT-EXACT et compteurs draw_stats vérifiés sur GPU.
 // ============================================================================
+
+test "gpu R11: lueur GPU — émissif mis à jour après upload et rendu par le shader" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(32.0f32, 32.0f32, "gpu-glow-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        // Triangle statique plein cadre, matériau noir sans émission.
+        let scene = GlbStaticScene {
+            info: skin_info(3u64, 1u64),
+            primitives: Vec.with_capacity<GlbScenePrimitive>(1u64),
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+        }
+        let mesh: GlbScenePrimitive = GlbScenePrimitive {
+            positions: skin_vvec3([math.Vec3.new(-0.8f32, -0.8f32, 0.0f32), math.Vec3.new(0.8f32, -0.8f32, 0.0f32), math.Vec3.new(0.0f32, 0.8f32, 0.0f32)]),
+            normals: skin_vvec3([math.Vec3.Z, math.Vec3.Z, math.Vec3.Z]),
+            indices: skin_vu32([0u32, 1u32, 2u32]),
+            material: GlbMaterial {
+                name: "glow".clone(),
+                base_color: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+                emissive: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+                metallic: 0.0f32,
+                roughness: 0.8f32,
+                double_sided: true,
+            },
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+            normals_generated: false,
+        }
+        scene.primitives.push(mesh)
+        let data = gpu_model_build_static(scene)?
+        let model_id = gpu_upload_static_model(data)
+        assert model_id != 0u64
+        defer gpu_free_model(model_id)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        // Initialise le device par une frame présentée.
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        // Frame 1 : instance du modèle, émission nulle → centre sombre.
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_ambient(0.0f32)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance(model_id, math.Mat4.IDENTITY, ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        let .Some(px0) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        let ci = (8u64 * 16u64 + 8u64) * 4u64
+        assert px0[ci] < 24u8 && px0[ci + 1u64] < 24u8 && px0[ci + 2u64] < 24u8
+        // Le modèle est maintenant uploadé côté GPU : on met la lueur à jour
+        // (chemin writeBuffer) puis on rend : le centre devient rouge.
+        assert gpu_model_set_material_glow(model_id, 0u64, math.Vec4.new(0.9f32, 0.05f32, 0.03f32, 1.0f32), GPU_GLOW_STEADY, 0.0f32)
+        gpu_set_visual_time(1.5f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_ambient(0.0f32)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance(model_id, math.Mat4.IDENTITY, ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        let .Some(px1) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px1[ci] > 80u8 && px1[ci] > px1[ci + 1u64] + 40u8
+        // Mode respiration : la valeur change avec l'horloge (échantillon).
+        assert gpu_model_set_material_glow(model_id, 0u64, math.Vec4.new(0.9f32, 0.05f32, 0.03f32, 1.0f32), GPU_GLOW_BREATHE, 0.0f32)
+        gpu_set_visual_time(0.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance(model_id, math.Mat4.IDENTITY, ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        let .Some(px2) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        gpu_set_visual_time(0.65f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance(model_id, math.Mat4.IDENTITY, ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        let .Some(px3) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px2[ci] != px3[ci]
+    }
+}
 
 test "gpu_skin: équivalence GPU vs CPU sur mini-rig (readback compute, skip sans GPU)" {
     provide { ui.WindowHost, sang.GpuHost } {

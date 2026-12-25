@@ -1370,7 +1370,18 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "    @location(3) @interpolate(flat) mat_ix: u32,\n"
     "    @location(4) tint: vec4<f32>,\n"
     "    @builtin(front_facing) front: bool,\n"
-    "};\n";
+    "};\n"
+    "fn skin_glow_emissive(base: vec3<f32>, flags: u32, pad: u32, pos: vec3<f32>, t: f32) -> vec3<f32> {\n"
+    "    let mode = (flags >> 1u) & 3u;\n"
+    "    if (mode == 0u) { return base; }\n"
+    "    let ph = f32(pad) * 0.001;\n"
+    "    if (mode == 1u) { return base * (0.70 + 0.30 * sin(t * 2.4 + ph)); }\n"
+    "    if (mode == 2u) {\n"
+    "        let flow = 0.5 + 0.5 * sin((pos.y * 4.6 + pos.x * 1.4 + pos.z * 1.0) - t * 3.6 + ph);\n"
+    "        return base * (0.18 + 0.82 * flow * flow);\n"
+    "    }\n"
+    "    return base * (1.0 + 0.32 * sin(t * 24.0 + ph));\n"
+    "}\n";
 
 static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "@fragment\n"
@@ -1398,8 +1409,9 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough);\n"
     "    let base = m.base_color * in.tint;\n"
     "    let emis = m.emissive * in.tint;\n"
+    "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    let lit = base.rgb * (ambient + (1.0 - ambient) * ndl)\n"
-    "        + emis.rgb + vec3<f32>(spec * 0.25);\n"
+    "        + glow + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
     // R3A : seconde entrée fragment du module skin — écrit le G-buffer deferred.
@@ -1421,10 +1433,11 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    if (!in.front) { n = -n; }\n"
     "    let base = m.base_color * in.tint;\n"
     "    let emis = m.emissive * in.tint;\n"
+    "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    var out: GOut;\n"
     "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(base.rgb, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(emis.rgb, f32(m.flags));\n"
+    "    out.g2 = vec4<f32>(glow, f32(m.flags));\n"
     "    return out;\n"
     "}\n";
 
@@ -1563,8 +1576,9 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);\n"
     "    let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);\n"
     "    let emis = m.emissive * in.tint;\n"
+    "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    let lit = base.rgb * (ambient + (1.0 - ambient) * ndl)\n"
-    "        + emis.rgb + vec3<f32>(spec * 0.25);\n"
+    "        + glow + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
     "struct GOut {\n"
@@ -1586,10 +1600,11 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);\n"
     "    let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);\n"
     "    let emis = m.emissive * in.tint;\n"
+    "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    var out: GOut;\n"
     "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(base.rgb, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(emis.rgb, f32(m.flags));\n"
+    "    out.g2 = vec4<f32>(glow, f32(m.flags));\n"
     "    return out;\n"
     "}\n";
 
@@ -4514,6 +4529,15 @@ void sang_gpu_set_ambient(float ambient) {
     g_sang.frame.params[0] = isfinite(ambient) ? ambient : 0.35f;
 }
 
+// R11 : horloge visuelle globale pour les modes de lueur R2 (BREATHE/FLOW/
+// OVERDRIVE). Stockée dans frame.params.z (libre dans les shaders R1/R2).
+void sang_gpu_set_visual_time(float t) {
+    if (!isfinite(t)) { g_sang.frame.params[2] = 0.0f; return; }
+    double d = fmod((double)t, 3600.0);
+    if (d < 0.0) { d += 3600.0; }
+    g_sang.frame.params[2] = (float)d;
+}
+
 uint64_t sang_gpu_set_materials(const SangGpuMaterial *mats, uint64_t count) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
     if (!mats || count == 0uLL || count > SANG_GPU_MAX_MATERIALS) {
@@ -5639,6 +5663,43 @@ static SangGpuModel *sang_gpu_model_of(uint64_t model_id) {
     SangGpuModel *m = &g_sang.models[slot_part - 1u];
     if (!m->used || m->generation != (uint32_t)gen) return NULL;
     return m;
+}
+
+// R11 : met à jour la lueur d'un matériau d'un modèle R2 (copie CPU + buffer
+// GPU si déjà créé). Validation stricte : aucune écriture partielle en cas
+// d'argument invalide. Le GPU write est ordonné sur la queue avant le present.
+uint64_t sang_gpu_model_set_material_glow(uint64_t model_id, uint64_t index,
+                                          const float *emissive, uint64_t n,
+                                          uint64_t mode, float phase) {
+    g_sang.last_error = SANG_GPU_ERR_NONE;
+    SangGpuModel *m = sang_gpu_model_of(model_id);
+    if (!m || !emissive || n < 4uLL || index >= m->material_count ||
+        mode > 3uLL || !isfinite(phase)) {
+        g_sang.last_error = SANG_GPU_ERR_BAD_ARG;
+        return 0uLL;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(emissive[i]) || emissive[i] < 0.0f) {
+            g_sang.last_error = SANG_GPU_ERR_BAD_ARG;
+            return 0uLL;
+        }
+    }
+    SangGpuModelMaterial *mm = &m->cpu_materials[index];
+    for (int i = 0; i < 4; i++) mm->emissive[i] = emissive[i];
+    // flags : bit0 double_sided conservé, bits 1..2 = mode de lueur.
+    mm->flags = (mm->flags & ~6u) | ((uint32_t)(mode & 3uLL) << 1u);
+    // pad : phase en milliradians (0..6283), lue par le shader via f32(pad)*0.001.
+    double ph = fmod((double)phase, 6.283185307179586);
+    if (ph < 0.0) ph += 6.283185307179586;
+    mm->pad = (uint32_t)lround(ph * 1000.0);
+#if SANG_GPU_HAS_WGPU
+    if (m->gpu_ready && g_sang.queue && m->mat_buf) {
+        wgpuQueueWriteBuffer(g_sang.queue, m->mat_buf,
+                             (uint64_t)index * sizeof(SangGpuModelMaterial),
+                             mm, sizeof(SangGpuModelMaterial));
+    }
+#endif
+    return 1uLL;
 }
 
 // Upload UNIQUE d'un modèle : copie les vertices de bind (position, normale, UV,

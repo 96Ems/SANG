@@ -727,3 +727,20 @@ découpe on-off-opt-out, PNG `out/r9/forms.png`, `cutout_off/on.png`,
 0.824 → 1.699 ms = **+0.876 ms** < budget 1 ms ; logs `out/r9/timing_*.txt`).
 Limites : HDR deferred seulement, pas de tri, découpe statique R1 uniquement,
 silhouette mono-anneau, pas de projection de décalques sur géométrie arbitraire.
+
+## R11 — lueur par matériau des modèles R2 (sang::gpu_skin, gpu.blood)
+
+- gpu_model_set_material_glow(model_id, index, emissive: Vec4, mode, phase) -> bool
+  met à jour la couleur émissive linéaire + le mode d'un matériau R2 (skinné ou
+  statique) sans ré-uploader le modèle ; rend faux + BAD_ARG (2) si index/mode/
+  valeurs invalides (aucune mutation partielle).
+- Modes : GPU_GLOW_STEADY=0, BREATHE=1, FLOW=2 (bande mouvante le long de la
+  position monde), OVERDRIVE=3 (scintillement rapide). Bits 1..2 de flags,
+  phase en milliradians dans pad. Le shader n'applique rien en mode 0 → chemin
+  neutre bit-identique.
+- gpu_set_visual_time(t) règle l'horloge visuelle globale (frame.params.z),
+  purement rendu, remise à 0 par gpu_reset().
+- Mises à jour rares (changement d'équipement/signal), aucune allocation ;
+  limites : R2 seulement, pas de dégradé par sommet, écriture GPU visible frame
+  suivante. Tests : 2 tests gpu R11 dans gpu_skin_tests.blood (dont rendu GPU
+  réel avec gpu_offscreen_capture).
