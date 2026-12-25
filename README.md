@@ -131,9 +131,10 @@ sont **pas** dans la bibliothèque : ils restent dans le jeu.
 
 ## État
 
-- Blood **pré-alpha** `0.0.19` : pas de déterminisme flottant inter-plateforme ni
-  de promesse de production. **Ce workspace Linux est celui validé** sur cette
-  machine (Wayland/Vulkan, wgpu-native 29.0.1.1 dans `~/.local/wgpu-native`).
+- Blood **pré-alpha** `0.0.23` : pas de déterminisme flottant inter-plateforme ni
+  de promesse de production. Le même code reste vérifié avec `0.0.19`. **Ce
+  workspace Linux est celui validé** sur cette machine (Wayland/Vulkan,
+  wgpu-native 29.0.1.1 dans `~/.local/wgpu-native`).
 - Gates verts : `blood check`, tests release du package `sang`, `blood lint sang`
   — voir `./scripts/verify`.
 - Assets vérifiés par les tests : CesiumMan (3273 sommets, 4672 triangles, 19
@@ -146,12 +147,14 @@ sont **pas** dans la bibliothèque : ils restent dans le jeu.
 ## Prérequis
 
 - Linux x86-64, Clang, Vulkan, Wayland/XCB.
-- Blood `0.0.19` dans `~/.blood`.
+- Blood `0.0.23` dans `~/.blood` (ou `0.0.19`, même code compatible). Le
+  compilateur peut être choisi avec `BLOOD_BIN_DIR` (défaut `~/.blood/bin`).
 - wgpu-native `29.0.1.1` dans `~/.local/wgpu-native` (utilisé via
   `tools/wgpu-cc`, référencé par `scripts/blood` avec `BLOOD_CC`).
 
 Les dépendances Blood (`vendor/`) sont montées comme membres locaux du workspace
-(depuis le tag officiel `v0.0.19`, commit `2d107f1`) — voir `vendor/NOTICE.md`.
+(depuis le tag officiel `v0.0.19`, commit `2d107f1`), avec les adaptations
+minimales de compatibilité `0.0.23` détaillées dans `vendor/NOTICE.md`.
 Le host Linux vendoré contient un patch de présentation (sélection mailbox /
 immediate / FIFO) nécessaire sur cette machine.
 
@@ -165,7 +168,8 @@ docs/API.md, section R6 « Correctifs de revue », point R7).
 
 ## Commandes
 
-Depuis la racine du workspace :
+Depuis la racine du workspace (compilateur `~/.blood/bin/blood` par défaut ;
+choisir un autre binaire avec `BLOOD_BIN_DIR=/chemin/vers/bin`) :
 
 ```sh
 ./scripts/blood check                      # vérification du workspace
