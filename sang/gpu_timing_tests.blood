@@ -1,0 +1,73 @@
+namespace sang
+
+// ============================================================================
+// Tests de sang::gpu_timing (lot R4B) — percentille pur (statistique des
+// readbacks) comparé à des valeurs calculées à la main. Les preuves GPU
+// (validité/ordering/période/durées des timestamps) vivent dans le viewer
+// (--gpu-timings) et scripts/verify.
+// ============================================================================
+
+fn timing_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+test "gpu_timing: percentille nearest-rank correspond aux valeurs main" {
+    // Échantillon non trié [5,1,9,3,7] → trié [1,3,5,7,9] (n=5).
+    let s: Vec<f32> = Vec.with_capacity<f32>(5u64)
+    s.push(5.0f32); s.push(1.0f32); s.push(9.0f32); s.push(3.0f32); s.push(7.0f32)
+    // p0 → rang ceil(0)=0 borné à 1 → sorted[0] = 1.
+    assert timing_near(gpu_timing_percentile(s.view_of(), 0.0f32), 1.0f32, 0.0001f32)
+    // p50 → rang ceil(2.5)=3 → sorted[2] = 5 (médiane).
+    assert timing_near(gpu_timing_percentile(s.view_of(), 50.0f32), 5.0f32, 0.0001f32)
+    // p95 → rang ceil(4.75)=5 → sorted[4] = 9.
+    assert timing_near(gpu_timing_percentile(s.view_of(), 95.0f32), 9.0f32, 0.0001f32)
+    // p100 → rang ceil(5)=5 → sorted[4] = 9 (max).
+    assert timing_near(gpu_timing_percentile(s.view_of(), 100.0f32), 9.0f32, 0.0001f32)
+    // L'entrée n'est PAS modifiée (tri sur copie).
+    assert timing_near(s[0u64], 5.0f32, 0.0001f32)
+}
+
+test "gpu_timing: percentille cas dégénérés sûrs" {
+    let empty: Vec<f32> = Vec.with_capacity<f32>(0u64)
+    assert timing_near(gpu_timing_percentile(empty.view_of(), 50.0f32), 0.0f32, 0.0001f32)
+    let one: Vec<f32> = Vec.with_capacity<f32>(1u64)
+    one.push(42.0f32)
+    // n=1 : tout percentille → l'unique valeur.
+    assert timing_near(gpu_timing_percentile(one.view_of(), 50.0f32), 42.0f32, 0.0001f32)
+    assert timing_near(gpu_timing_percentile(one.view_of(), 95.0f32), 42.0f32, 0.0001f32)
+    // p hors [0,100] → 0 (sûr).
+    assert timing_near(gpu_timing_percentile(one.view_of(), 150.0f32), 0.0f32, 0.0001f32)
+    assert timing_near(gpu_timing_percentile(one.view_of(), -5.0f32), 0.0f32, 0.0001f32)
+    // Échantillon déjà trié décroissant [9,7,5,3,1] → médiane 5.
+    let desc: Vec<f32> = Vec.with_capacity<f32>(5u64)
+    desc.push(9.0f32); desc.push(7.0f32); desc.push(5.0f32); desc.push(3.0f32); desc.push(1.0f32)
+    assert timing_near(gpu_timing_percentile(desc.view_of(), 50.0f32), 5.0f32, 0.0001f32)
+}
+
+test "gpu_timing: durées ns — ordre valide converti, ordre invalide → zéros (anti-underflow)" {
+    // Ordre VALIDE : ticks croissants, period 1.0 ns/tick.
+    // t = (100, 150, 400, 900, 1000) → shadow 50, gbuf 250, light 500, comp 100, total 900 ns.
+    let d = gpu_timing_durations_ns(100u64, 150u64, 400u64, 900u64, 1000u64, 1.0f32)
+    assert timing_near(d.shadow_ns, 50.0f32, 0.0001f32)
+    assert timing_near(d.gbuffer_ns, 250.0f32, 0.0001f32)
+    assert timing_near(d.lighting_ns, 500.0f32, 0.0001f32)
+    assert timing_near(d.composite_ns, 100.0f32, 0.0001f32)
+    assert timing_near(d.total_ns, 900.0f32, 0.0001f32)
+    // period 2.5 ns/tick → multiplication.
+    let d2 = gpu_timing_durations_ns(0u64, 10u64, 20u64, 30u64, 40u64, 2.5f32)
+    assert timing_near(d2.total_ns, 100.0f32, 0.0001f32) // (40-0)×2.5
+    assert timing_near(d2.shadow_ns, 25.0f32, 0.0001f32) // (10-0)×2.5
+    // Ordre INVALIDE (t1 < t0) → TOUTES les durées nulles, JAMAIS d'underflow.
+    let bad = gpu_timing_durations_ns(1000u64, 500u64, 900u64, 1000u64, 1100u64, 1.0f32)
+    assert timing_near(bad.shadow_ns, 0.0f32, 0.0001f32)
+    assert timing_near(bad.total_ns, 0.0f32, 0.0001f32)
+    assert timing_near(bad.gbuffer_ns, 0.0f32, 0.0001f32)
+    // Désordre au milieu (t3 < t2) → zéros aussi.
+    let bad2 = gpu_timing_durations_ns(0u64, 100u64, 500u64, 400u64, 1000u64, 1.0f32)
+    assert timing_near(bad2.total_ns, 0.0f32, 0.0001f32)
+    assert timing_near(bad2.lighting_ns, 0.0f32, 0.0001f32)
+    // period nulle/négative → zéros (pas de conversion possible).
+    let dp = gpu_timing_durations_ns(0u64, 10u64, 20u64, 30u64, 40u64, 0.0f32)
+    assert timing_near(dp.total_ns, 0.0f32, 0.0001f32)
+    // Ticks tous égaux (durées nulles légitimes) → ordre valide, durées 0.
+    let eq = gpu_timing_durations_ns(500u64, 500u64, 500u64, 500u64, 500u64, 1.0f32)
+    assert timing_near(eq.total_ns, 0.0f32, 0.0001f32)
+}

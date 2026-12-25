@@ -76,6 +76,7 @@
 #define EV_BLUR   12u
 #define EV_FOCUS  13u
 #define EV_MODS   14u
+#define EV_KEY_UP 18u
 
 // HostEvent.mods, as the Mac host sends them.
 #define MOD_PRIMARY 1u

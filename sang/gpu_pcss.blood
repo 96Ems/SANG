@@ -1,0 +1,200 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_pcss — PCSS directionnel ORTHOGRAPHIQUE (lot R4B), maths PURES.
+//
+// PCSS = Percentage-Closer Soft Shadows : (1) blocker search dans la shadow
+// map → profondeur MOYENNE des blockers ; (2) pénombre proportionnelle à la
+// distance monde receiver↔blocker ; (3) filtrage à RAYON VARIABLE.
+//
+// LUMIÈRE DIRECTIONNELLE = projection ORTHOGRAPHIQUE : la profondeur z de la
+// shadow map est LINÉAIRE avec la distance le long de la direction lumière
+// (z = (d − near)/(far − near)). La pénombre n'utilise donc PAS la formule
+// perspective (zr−zb)/zb d'une point light — il n'y a pas de division par zb.
+//   distance_monde(receiver↔blocker) = (z_ref − z_blocker) × (far − near)
+//   pénombre_monde = distance_monde × softness
+//   rayon_texels   = pénombre_monde / monde_par_texel   (borné [1, max])
+// `softness` = largeur de pénombre monde par unité de distance
+// receiver↔blocker. DÉFINITION EXACTE : softness = tan(demi-angle de la
+// source lumineuse) — le rayon de filtrage monde = distance × softness est la
+// DEMI-largeur de pénombre. softness 0.01 → demi-angle atan(0.01) ≈ 0.573°.
+// `monde_par_texel` = largeur monde couverte par 1 texel de shadow map
+// (2·half_extents/taille), PRÉCALCULÉ côté appelant et passé explicitement —
+// le pur ne déduit jamais la projection.
+//
+// Contact (blocker proche, distance→0) → rayon minimal NET (1 texel) ;
+// blocker éloigné → rayon plus grand (ombre plus douce), borné à max_radius.
+// AUCUN blocker → visibilité 1.0 EXACTE (pas d'ombre).
+//
+// Échantillons DOCUMENTÉS (identiques dans le WGSL — voir gpu_renderer.c) :
+//   • blocker search : grille 4×4 = 16 taps dans le carré de rayon
+//     `max_radius` texels centré sur le receiver (taps hors map ignorés) ;
+//   • filtrage : centre + 8 échantillons de DISQUE (gpu_pcss_disk) mis à
+//     l'échelle du rayon variable — 9 comparaisons au total, comme le PCF.
+// QUALITÉ NON CONFIGURABLE (review R4B, déclarée explicitement) : le filtrage
+// est FIXE à centre + 8 échantillons (9 niveaux de visibilité). Il n'y a PAS
+// de mode 16 échantillons ni de réglage de qualité — ne pas le présenter comme
+// configurable. Seuls softness et max_radius sont réglables.
+// `monde_par_texel` est RECALCULÉ par l'appelant à chaque frame depuis SA light
+// camera (2·half_extents/taille) — il suit donc tout changement de half-extents
+// ou de taille de shadow map (jamais déduit par le shader).
+// Bords/coins : CHAQUE tap de filtrage hors [0,1] → contribution 1.0
+// (éclairé), JAMAIS de clamp-to-edge (même règle que le PCF R4A).
+// ============================================================================
+
+/// Modes de filtrage shadow (gpu_shadow_set_mode). PCF = défaut R4A Inchangé.
+pub const GPU_SHADOW_MODE_PCF: u64 = 0u64
+pub const GPU_SHADOW_MODE_PCSS: u64 = 1u64
+
+/// Rayon minimal de filtrage PCSS : contact net = 1 texel (fixe, documenté).
+pub const GPU_PCSS_MIN_RADIUS_TEXELS: f32 = 1.0f32
+/// Nombre d'échantillons de disque de filtrage (+ le centre = 9 comparaisons).
+pub const GPU_PCSS_DISK_COUNT: u64 = 8u64
+/// Grille de blocker search : 4×4 = 16 taps.
+pub const GPU_PCSS_SEARCH_GRID: u64 = 4u64
+
+/// i-ème échantillon du disque unité de filtrage PCSS (coords dans [-1,1],
+/// rayons ∈ [0.52, 0.98] — répartition de type Poisson-disque). DOIT rester
+/// identique à la table PCSS_DISK du WGSL (SANG_GPU_SHADOW_WGSL) ; hors
+/// [0,8) → (0,0) (centre, sûr).
+pub fn gpu_pcss_disk(i: u64) -> (f32, f32) {
+    if i == 0u64 { return (-0.326f32, -0.406f32) }
+    if i == 1u64 { return (-0.840f32, -0.074f32) }
+    if i == 2u64 { return (-0.696f32, 0.457f32) }
+    if i == 3u64 { return (-0.203f32, 0.621f32) }
+    if i == 4u64 { return (0.962f32, -0.195f32) }
+    if i == 5u64 { return (0.473f32, -0.480f32) }
+    if i == 6u64 { return (0.519f32, 0.767f32) }
+    if i == 7u64 { return (0.185f32, -0.893f32) }
+    (0.0f32, 0.0f32)
+}
+
+/// Rayon de filtrage PCSS en TEXELS (pur). OrtHO — pas de /zb perspective :
+///   Δd_monde = max(z_ref − avg_blocker_z, 0) × (far − near)
+///   rayon    = clamp(Δd_monde × softness / monde_par_texel, 1, max_radius)
+/// Entrées dégénérées (monde_par_texel ≤ 0, far ≤ near, max_radius < 1) →
+/// rayon minimal 1.0 (sûr, jamais de NaN ni de rayon négatif).
+pub fn gpu_shadow_pcss_radius_texels(z_ref: f32, avg_blocker_z: f32, z_near: f32, z_far: f32, monde_par_texel: f32, softness: f32, max_radius: f32) -> f32 {
+    if !(monde_par_texel > 0.0f32) || !(z_far > z_near) || max_radius < GPU_PCSS_MIN_RADIUS_TEXELS {
+        return GPU_PCSS_MIN_RADIUS_TEXELS
+    }
+    let dz = z_ref - avg_blocker_z
+    let dz_clamped = if dz > 0.0f32 { dz } else { 0.0f32 }
+    let dist_monde = dz_clamped * (z_far - z_near)
+    let penumbra_monde = dist_monde * softness
+    let r = penumbra_monde / monde_par_texel
+    if r < GPU_PCSS_MIN_RADIUS_TEXELS { return GPU_PCSS_MIN_RADIUS_TEXELS }
+    if r > max_radius { return max_radius }
+    r
+}
+
+/// Blocker search PUR sur les profondeurs stockées d'une région : retourne
+/// (profondeur MOYENNE des blockers, nombre de blockers). Un blocker est un
+/// texel plus proche de la lumière que le receiver : stocké < z_ref.
+/// `depths` = profondeurs échantillonnées dans la région de search (16 pour
+/// la grille 4×4) ; les taps hors map sont DEJA exclus par l'appelant (ils
+/// ne sont pas des blockers). count == 0 → pas de blocker → l'appelant
+/// retourne une visibilité 1.0 EXACTE.
+pub fn gpu_shadow_pcss_blocker_search(depths: [f32], z_ref: f32) -> (f32, u64) {
+    let sum = 0.0f32
+    let count = 0u64
+    for i in 0..depths.len() {
+        if depths[i] < z_ref {
+            sum = sum + depths[i]
+            count = count + 1u64
+        }
+    }
+    if count == 0u64 { return (0.0f32, 0u64) }
+    (sum / count.to_f32(), count)
+}
+
+/// Echantillonnage nearest d'une depth map synthétique row-major
+/// (map_size×map_size) en (u,v) ∈ [0,1]². Hors [0,1] → None (l'appelant
+/// traite comme éclairé/ignoré selon le contexte — jamais de clamp-to-edge).
+fn pcss_sample(map: [f32], map_size: u64, u: f32, v: f32) -> Option<f32> {
+    if u < 0.0f32 || u > 1.0f32 || v < 0.0f32 || v > 1.0f32 { return .None }
+    if map_size == 0u64 || map.len() != map_size * map_size { return .None }
+    let tx = (u * map_size.to_f32()).to_u64()
+    let ty = (v * map_size.to_f32()).to_u64()
+    let txc = if tx >= map_size { map_size - 1u64 } else { tx }
+    let tyc = if ty >= map_size { map_size - 1u64 } else { ty }
+    .Some(map[tyc * map_size + txc])
+}
+
+/// Filtrage PCSS PUR à rayon variable sur une depth map synthétique —
+/// miroir exact du WGSL : centre + 8 échantillons de disque mis à l'échelle
+/// de `radius_texels`. Comparaison LessEqual : éclairé si z_ref <= stocké.
+/// CHAQUE tap hors [0,1] → contribution 1.0 (éclairé). Moyenne sur 9.
+pub fn gpu_shadow_pcss_filter(map: [f32], map_size: u64, u: f32, v: f32, z_ref: f32, radius_texels: f32) -> f32 {
+    let texel = 1.0f32 / map_size.to_f32()
+    let sum = 0.0f32
+    // Centre.
+    match pcss_sample(map, map_size, u, v) {
+        .None => { sum = sum + 1.0f32 },
+        .Some { value: d } => { if z_ref <= d { sum = sum + 1.0f32 } },
+    }
+    // 8 échantillons de disque à l'échelle du rayon variable.
+    for k in 0..GPU_PCSS_DISK_COUNT {
+        let disk = gpu_pcss_disk(k)
+        let ou = u + disk.0 * radius_texels * texel
+        let ov = v + disk.1 * radius_texels * texel
+        match pcss_sample(map, map_size, ou, ov) {
+            .None => { sum = sum + 1.0f32 },
+            .Some { value: d } => { if z_ref <= d { sum = sum + 1.0f32 } },
+        }
+    }
+    sum / 9.0f32
+}
+
+/// Pipeline PCSS COMPLET pur sur une depth map synthétique — miroir exact du
+/// WGSL shadow_visibility_pcss : blocker search (grille 4×4 dans le carré de
+/// rayon max_radius texels) → rayon variable → filtrage disque.
+/// Aucun blocker → 1.0 EXACT. z_ref hors [0,1] → 1.0 (éclairé, sûr).
+/// (u,v) = uv du receiver dans la map, z_ref DÉJÀ biaisée par l'appelant.
+pub fn gpu_shadow_pcss_visibility(map: [f32], map_size: u64, u: f32, v: f32, z_ref: f32, z_near: f32, z_far: f32, monde_par_texel: f32, softness: f32, max_radius: f32) -> f32 {
+    if z_ref < 0.0f32 || z_ref > 1.0f32 { return 1.0f32 }
+    if map_size == 0u64 { return 1.0f32 }
+    let texel = 1.0f32 / map_size.to_f32()
+    let search_uv = max_radius * texel
+    // Blocker search : grille 4×4 dans le carré de rayon max_radius.
+    let depths: Vec<f32> = Vec.with_capacity<f32>(GPU_PCSS_SEARCH_GRID * GPU_PCSS_SEARCH_GRID)
+    for j in 0..GPU_PCSS_SEARCH_GRID {
+        for i in 0..GPU_PCSS_SEARCH_GRID {
+            let fu = ((i.to_f32() + 0.5f32) / GPU_PCSS_SEARCH_GRID.to_f32()) * 2.0f32 - 1.0f32
+            let fv = ((j.to_f32() + 0.5f32) / GPU_PCSS_SEARCH_GRID.to_f32()) * 2.0f32 - 1.0f32
+            let ou = u + fu * search_uv
+            let ov = v + fv * search_uv
+            match pcss_sample(map, map_size, ou, ov) {
+                .None => (), // hors map : ignoré (pas un blocker)
+                .Some { value: d } => { depths.push(d) },
+            }
+        }
+    }
+    let search = gpu_shadow_pcss_blocker_search(depths.view_of(), z_ref)
+    if search.1 == 0u64 { return 1.0f32 } // aucun blocker → éclairé EXACT
+    let radius = gpu_shadow_pcss_radius_texels(z_ref, search.0, z_near, z_far, monde_par_texel, softness, max_radius)
+    gpu_shadow_pcss_filter(map, map_size, u, v, z_ref, radius)
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers typés au-dessus du service FFI GpuHost (R4B)
+// ---------------------------------------------------------------------------
+
+/// Mode de filtrage shadow : GPU_SHADOW_MODE_PCF (0, défaut R4A inchangé) ou
+/// GPU_SHADOW_MODE_PCSS (1). À combiner avec gpu_shadow_set_enabled(true).
+/// Tant que le mode est PCF, le chemin R4A est strictement inchangé
+/// (non-régression byte-à-byte prouvée par SHA-256 dans scripts/verify).
+pub fn gpu_shadow_set_mode(mode: u64) needs { GpuHost } {
+    GpuHost.shadow_set_mode(mode)
+}
+
+/// Réglages PCSS : `softness` (largeur de pénombre monde par unité de
+/// distance receiver↔blocker le long de la dir lumière ; softness =
+/// tan(demi-angle source), défaut C 0.01 ≈ demi-angle 0.573°), `monde_par_texel` (largeur monde couverte par
+/// 1 texel de shadow map = 2·half_extents/taille — PRÉCALCULÉ par l'appelant
+/// depuis SA light camera, jamais déduit), `max_radius_texels` (borne sup du
+/// rayon de filtrage, défaut C 8 ; min = 1 texel fixe = contact net).
+/// Entrées dégénérées ignorées côté C (défauts conservés).
+pub fn gpu_shadow_set_pcss(softness: f32, monde_par_texel: f32, max_radius_texels: f32) needs { GpuHost } {
+    GpuHost.shadow_set_pcss(softness, monde_par_texel, max_radius_texels)
+}

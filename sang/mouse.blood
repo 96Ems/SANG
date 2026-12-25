@@ -1,0 +1,299 @@
+namespace sang
+
+// ============================================================================
+// sang::mouse — état souris natif, injection headless et picking écran→XZ.
+//
+// L'état souris est dérivé du flux brut `ui.engine.HostEvent` (EV_MOVE /
+// EV_DOWN / EV_UP) sans modifier le host vendoré. Le viewer appelle
+// `mouse_handle_event` pour chaque événement brut avant routage UI ; les tests
+// injectent des événements synthétiques via `mouse_event_*`.
+//
+// Coordonnées : pixels logiques (points), origine en haut à gauche, Y vers le
+// bas — même convention que `project_point` (camera.blood).
+//
+// Picking : `pick_ray_ortho` construit le rayon monde passant par un pixel
+// écran pour une OrthoCamera (tous les rayons sont parallèles à la direction
+// de vue). `pick_xz` intersecte ce rayon avec le plan de jeu XZ (y = 0).
+// ============================================================================
+
+/// Boutons souris suivis par `MouseState`.
+@derive(Copy, Eq)
+pub enum MouseButton {
+    Left
+    Right
+    Middle
+}
+
+/// État courant de la souris, dérivé des HostEvent bruts.
+/// `x`/`y` : position curseur en pixels logiques (origine haut-gauche).
+/// `inside` : faux tant qu'aucun EV_MOVE/EV_DOWN/EV_UP n'a été reçu.
+@derive(Copy)
+pub struct MouseState {
+    pub x: f32
+    pub y: f32
+    pub left_down: bool
+    pub right_down: bool
+    pub middle_down: bool
+    pub inside: bool
+}
+
+/// État initial : curseur hors fenêtre, aucun bouton enfoncé.
+pub fn mouse_state_init() -> MouseState {
+    MouseState {
+        x: 0.0f32,
+        y: 0.0f32,
+        left_down: false,
+        right_down: false,
+        middle_down: false,
+        inside: false,
+    }
+}
+
+// Codes d'événements host (alignés sur vendor/ui/linux/shell_linux.h et
+// ui_inbox.h) : EV_MOVE=3, EV_DOWN=4, EV_UP=5. Les coordonnées sont en
+// fixed-point 4.4 bits fractionnaires (valeur = point * 16) dans `a` (x) et
+// `b` (y), exactement comme le host Linux/macOS (`clamp_fp16`).
+//
+// Encodage du bouton dans `mods` pour EV_DOWN/EV_UP (aligné sur
+// `ui.engine.BUTTON_SHIFT`/`BUTTON_MASK` dans vendor/ui/window/core.blood) :
+// bits 16..17 : 0=Left (défaut), 1=Right, 2=Middle, 3=Left aussi.
+priv const EV_MOVE: u32 = 3u32
+priv const EV_DOWN: u32 = 4u32
+priv const EV_UP: u32 = 5u32
+priv const BUTTON_SHIFT: u32 = 16u32
+priv const BUTTON_MASK: u32 = 0x00030000u32
+
+/// Fixed-point host x16 → f32 (points logiques).
+priv fn fp16_to_f32(v: i32) -> f32 {
+    v.to_f32() / 16.0f32
+}
+
+/// f32 (points logiques) → fixed-point host x16 (événements synthétiques).
+priv fn f32_to_fp16(v: f32) -> i32 {
+    (v * 16.0f32).round().to_i32()
+}
+
+/// Bouton souris depuis le champ `mods` d'un EV_DOWN/EV_UP.
+/// Utilise le même encodage que `ui.engine.button_from_mods` :
+/// `(mods & BUTTON_MASK) >> BUTTON_SHIFT` → 0/3=Left, 1=Right, 2=Middle.
+priv fn button_from_mods(mods: u32) -> MouseButton {
+    match (mods & BUTTON_MASK) >> BUTTON_SHIFT {
+        1u32 => .Right,
+        2u32 => .Middle,
+        _ => .Left,
+    }
+}
+
+/// Encode un bouton dans `mods` pour forger un EV_DOWN/EV_UP synthétique.
+/// Même encodage que le host natif : `code << BUTTON_SHIFT`.
+priv fn mods_from_button(button: MouseButton) -> u32 {
+    let code: u32 = match button {
+        .Left => 0u32,
+        .Right => 1u32,
+        .Middle => 2u32,
+    }
+    code << BUTTON_SHIFT
+}
+
+/// Traite un HostEvent brut et retourne l'état souris mis à jour.
+/// Les événements non souris sont ignorés (état inchangé).
+pub fn mouse_handle_event(state: MouseState, ev: ui.engine.HostEvent) -> MouseState {
+    let next = state
+    if ev.kind == EV_MOVE {
+        next.x = fp16_to_f32(ev.a)
+        next.y = fp16_to_f32(ev.b)
+        next.inside = true
+    } else if ev.kind == EV_DOWN {
+        next.x = fp16_to_f32(ev.a)
+        next.y = fp16_to_f32(ev.b)
+        next.inside = true
+        match button_from_mods(ev.mods) {
+            .Left => { next.left_down = true },
+            .Right => { next.right_down = true },
+            .Middle => { next.middle_down = true },
+        }
+    } else if ev.kind == EV_UP {
+        next.x = fp16_to_f32(ev.a)
+        next.y = fp16_to_f32(ev.b)
+        next.inside = true
+        match button_from_mods(ev.mods) {
+            .Left => { next.left_down = false },
+            .Right => { next.right_down = false },
+            .Middle => { next.middle_down = false },
+        }
+    }
+    next
+}
+
+/// Traite un slice d'événements bruts (ceux retournés par `poll_window`).
+/// `count` DOIT être le `n` retourné par `poll_window` — passer une valeur
+/// supérieure rejouerait des événements périmés au-delà du nombre réel.
+pub fn mouse_handle_events(state: MouseState, events: [ui.engine.HostEvent], count: u64) -> MouseState {
+    let next = state
+    let n = if count > events.len() { events.len() } else { count }
+    for i in 0..n {
+        next = mouse_handle_event(next, events[i])
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Intégration viewer : poll_window + extraction souris + routage UI
+// ---------------------------------------------------------------------------
+
+/// Résultat de `poll_window_mouse` : le nombre d'événements réellement polled,
+/// l'état souris mis à jour, et si la fenêtre doit se fermer.
+///
+/// **Câblage exact pour le viewer** (remplace `poll_inputs_with` qui ne
+/// retourne pas `n`) :
+///
+/// ```blood
+/// let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+/// let poll = poll_window_mouse(mut sh, 16u64, mut into, mut scene, mut state.mouse, text)
+/// if !poll.open { break }
+/// state.mouse = poll.mouse
+/// // Router chaque événement vers l'UI (même logique que poll_inputs_with) :
+/// for i in 0..poll.count {
+///     if !ui.engine.route_event_step(mut sh, into[i], mut scene, mut state) { break }
+/// }
+/// ```
+///
+/// Le routage est laissé à l'appelant car il dépend des callbacks `draw`/`on`
+/// du viewer. `poll_window_mouse` garantit seulement que `count` est le `n`
+/// exact de `poll_window` et que `mouse` est à jour avec ces `count`
+/// événements — jamais avec des événements périmés.
+@derive(Copy)
+pub struct PollMouseResult {
+    pub count: u64
+    pub mouse: MouseState
+    pub open: bool
+}
+
+/// Appelle `sh.poll_window(wait_ms, mut ev, mut w, text)`, extrait l'état
+/// souris des `n` événements réellement retournés, et retourne le résultat.
+/// `open` vaut false si `w.quit` est déjà positionné (fenêtre à fermer).
+pub fn poll_window_mouse<Msg>(
+    mut sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    mouse: MouseState,
+    text: ui.OutlineText,
+) -> PollMouseResult needs { ui.WindowHost } {
+    if w.quit {
+        return PollMouseResult { count: 0u64, mouse: mouse, open: false }
+    }
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    let next_mouse = mouse_handle_events(mouse, ev, n)
+    PollMouseResult { count: n, mouse: next_mouse, open: !w.quit }
+}
+
+// ---------------------------------------------------------------------------
+// Injection headless : forge des HostEvent synthétiques pour les tests
+// ---------------------------------------------------------------------------
+
+/// Événement synthétique de mouvement souris (EV_MOVE).
+pub fn mouse_event_move(x: f32, y: f32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {
+        kind: EV_MOVE,
+        mods: 0u32,
+        a: f32_to_fp16(x),
+        b: f32_to_fp16(y),
+        t_ns: t_ns,
+    }
+}
+
+/// Événement synthétique de bouton enfoncé (EV_DOWN).
+/// `mods` utilise le même encodage que le host natif (`button << 16`).
+pub fn mouse_event_down(x: f32, y: f32, button: MouseButton, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {
+        kind: EV_DOWN,
+        mods: mods_from_button(button),
+        a: f32_to_fp16(x),
+        b: f32_to_fp16(y),
+        t_ns: t_ns,
+    }
+}
+
+/// Événement synthétique de bouton relâché (EV_UP).
+/// `mods` utilise le même encodage que le host natif (`button << 16`).
+pub fn mouse_event_up(x: f32, y: f32, button: MouseButton, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {
+        kind: EV_UP,
+        mods: mods_from_button(button),
+        a: f32_to_fp16(x),
+        b: f32_to_fp16(y),
+        t_ns: t_ns,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Picking écran → monde pour caméra orthographique
+// ---------------------------------------------------------------------------
+
+/// Rayon monde passant par le pixel écran (`sx`, `sy`) pour une OrthoCamera.
+/// Retourne (origine, direction normalisée). Pour une projection
+/// orthographique, tous les rayons sont parallèles à la direction de vue ;
+/// l'origine est sur le plan proche.
+/// `sx`/`sy` : pixels logiques, origine haut-gauche, Y vers le bas.
+/// `width`/`height` : dimensions du viewport en pixels logiques.
+pub fn pick_ray_ortho(cam: OrthoCamera, sx: f32, sy: f32, width: f32, height: f32) -> (math.Vec3, math.Vec3) {
+    // NDC : x ∈ [-1,1] (gauche→droite), y ∈ [-1,1] (bas→haut).
+    let ndc_x = (sx / width) * 2.0f32 - 1.0f32
+    let ndc_y = 1.0f32 - (sy / height) * 2.0f32
+    let vp = ortho_view_projection(cam, width, height)
+    let .Some(inv_vp) = vp.try_inverse() else {
+        // Matrice singulière (caméra dégénérée) : rayon vertical par défaut.
+        return (cam.eye, math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    }
+    // Unprojection de deux points NDC (near z=0, far z=1) pour obtenir le rayon.
+    let near_clip = math.Vec4.new(ndc_x, ndc_y, 0.0f32, 1.0f32)
+    let far_clip = math.Vec4.new(ndc_x, ndc_y, 1.0f32, 1.0f32)
+    let near_world = inv_vp.mul_vec4(near_clip)
+    let far_world = inv_vp.mul_vec4(far_clip)
+    if near_world.w == 0.0f32 || far_world.w == 0.0f32 {
+        return (cam.eye, cam.target.sub(cam.eye).normalize_or_zero())
+    }
+    let near_p = math.Vec3.new(
+        near_world.x / near_world.w,
+        near_world.y / near_world.w,
+        near_world.z / near_world.w,
+    )
+    let far_p = math.Vec3.new(
+        far_world.x / far_world.w,
+        far_world.y / far_world.w,
+        far_world.z / far_world.w,
+    )
+    let dir = far_p.sub(near_p).normalize_or_zero()
+    (near_p, dir)
+}
+
+/// Intersection du rayon de picking avec le plan de jeu XZ (y = 0).
+/// Retourne Option.Some(point_monde) si le rayon coupe le plan devant
+/// l'origine, Option.None sinon (rayon parallèle ou intersection derrière).
+pub fn pick_xz(cam: OrthoCamera, sx: f32, sy: f32, width: f32, height: f32) -> Option<math.Vec3> {
+    let ray = pick_ray_ortho(cam, sx, sy, width, height)
+    let origin = ray.0
+    let dir = ray.1
+    // Rayon parallèle au plan XZ (direction horizontale) : pas d'intersection.
+    if dir.y.abs() <= 0.000001f32 { return Option.None }
+    let t = -origin.y / dir.y
+    // Intersection derrière l'origine du rayon : rejetée.
+    if t < 0.0f32 { return Option.None }
+    let hit = origin.add(dir.scale(t))
+    Option.Some { value: hit }
+}
+
+/// Direction de dash depuis le point de picking XZ vers une position monde.
+/// Retourne la direction XZ normalisée (y=0), ou Vec3.ZERO si le picking
+/// échoue ou si les points sont confondus.
+pub fn pick_dash_direction(cam: OrthoCamera, sx: f32, sy: f32, width: f32, height: f32, from: math.Vec3) -> math.Vec3 {
+    match pick_xz(cam, sx, sy, width, height) {
+        .Some(target) => {
+            let d = math.Vec3.new(target.x - from.x, 0.0f32, target.z - from.z)
+            if d.length() <= 0.000001f32 { return math.Vec3.ZERO }
+            d.normalize_or_zero()
+        },
+        .None => math.Vec3.ZERO,
+    }
+}

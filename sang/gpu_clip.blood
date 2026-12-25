@@ -1,0 +1,77 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_clip — clipping de référence CPU contre les plans near/far en espace
+// clip homogène, convention « zo » de math.Mat4.perspective_rh_zo : volume visible
+// 0 <= z <= w avec w > 0 (near : z = 0 ; far : z = w ; derrière la caméra : w < 0).
+//
+// C'est la vérité terrain géométrique du lot R1 : le rasterizer GPU clippe
+// matériellement les positions clip produites par le vertex shader (les 6 plans),
+// et cette référence CPU permet de vérifier que la région attendue est bien celle
+// que le GPU remplit — notamment pour un triangle dont un sommet passe derrière
+// le near, que l'ancien chemin 2D droppait entièrement. La référence ne couvre
+// que near/far (les plans latéraux |x| <= w, |y| <= w restent au GPU).
+// ============================================================================
+
+/// Distance signée d'un sommet clip au plan : `z` pour near (intérieur si >= 0),
+/// `w - z` pour far (intérieur si >= 0).
+priv fn clip_plane_dist(v: math.Vec4, far: bool) -> f32 {
+    if far { v.w - v.z } else { v.z }
+}
+
+/// Sutherland–Hodgman d'un polygone clip contre un plan (near si `far` est faux,
+/// far sinon). Les intersections sont calculées en coordonnées homogènes sur
+/// l'arête, ce qui gère correctement les sommets à w <= 0.
+priv fn clip_polygon_plane(poly: [math.Vec4], far: bool) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(poly.len() + 1u64)
+    let n = poly.len()
+    if n == 0u64 { return out }
+    for i in 0..n {
+        let s = poly[i]
+        let p = poly[(i + 1u64) % n]
+        let ds = clip_plane_dist(s, far)
+        let dp = clip_plane_dist(p, far)
+        let s_in = ds >= 0.0f32
+        let p_in = dp >= 0.0f32
+        if s_in { out.push(s) }
+        if s_in != p_in {
+            // ds et dp sont de signes opposés : ds - dp != 0.
+            let t = ds / (ds - dp)
+            out.push(math.Vec4.new(
+                s.x + t * (p.x - s.x),
+                s.y + t * (p.y - s.y),
+                s.z + t * (p.z - s.z),
+                s.w + t * (p.w - s.w),
+            ))
+        }
+    }
+    out
+}
+
+/// Clippe un triangle donné en espace clip contre near puis far. Rend le polygone
+/// visible (0 sommet si entièrement hors frustum near/far, 3 s'il est intact,
+/// 4 typiquement quand un seul sommet est derrière le near).
+pub fn clip_triangle_near_far(a: math.Vec4, b: math.Vec4, c: math.Vec4) -> Vec<math.Vec4> {
+    let poly: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(3u64)
+    poly.push(a)
+    poly.push(b)
+    poly.push(c)
+    let neared = clip_polygon_plane(poly.view_of(), false)
+    if neared.len() == 0u64 { return neared }
+    clip_polygon_plane(neared.view_of(), true)
+}
+
+/// Vrai si le sommet clip est dans le volume near/far (0 <= z <= w, w > 0), à
+/// epsilon près — utilisé par les tests pour valider les polygones clippés.
+pub fn clip_inside_near_far(v: math.Vec4, eps: f32) -> bool {
+    v.w > 0.0f32 && v.z >= 0.0f32 - eps && v.z <= v.w + eps
+}
+
+/// Projette un sommet clip en coordonnées écran pixels (origine en haut à gauche,
+/// Y vers le bas), comme le fait le viewport du rasterizer.
+pub fn clip_to_screen(v: math.Vec4, width: f32, height: f32) -> math.Vec2 {
+    let inv_w = 1.0f32 / v.w
+    let ndc_x = v.x * inv_w
+    let ndc_y = v.y * inv_w
+    math.Vec2.new((ndc_x * 0.5f32 + 0.5f32) * width, (0.5f32 - ndc_y * 0.5f32) * height)
+}

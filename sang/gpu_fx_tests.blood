@@ -1,0 +1,291 @@
+namespace sang
+
+// ============================================================================
+// Tests de sang::gpu_fx (lot R9) — parité CPU des formes procédurales et de
+// la découpe (références Python f64 indépendantes), budgets/overflow, ordre
+// et validation des entrées, état par défaut inchangé. Les preuves GPU
+// (readback hdr_color sprite/décalque/découpe, captures, timings) vivent dans
+// viewer/fx_demo.blood et scripts/verify-r9.
+// ============================================================================
+
+fn fxt_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn fxt_sprite(shape: u32) -> FxSprite {
+    FxSprite {
+        position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        half_size: math.Vec2.new(0.5f32, 0.7f32),
+        rotation: 0.25f32,
+        color: math.Vec3.new(2.0f32, 1.0f32, 0.5f32),
+        alpha: 0.8f32,
+        shape: shape,
+        seed: 0.7f32,
+        orientation: FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    }
+}
+
+fn fxt_decal(shape: u32) -> FxDecal {
+    FxDecal {
+        position: math.Vec3.new(0.0f32, 0.02f32, 0.0f32),
+        half_size: math.Vec2.new(1.0f32, 1.0f32),
+        rotation: 0.0f32,
+        color: math.Vec3.new(0.5f32, 0.25f32, 0.1f32),
+        alpha: 0.9f32,
+        shape: shape,
+        fill: 0.5f32,
+        seed: 1.3f32,
+    }
+}
+
+test "gpu_fx: état par défaut (tout OFF) et validation des setters" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let i0 = gpu_fx_info()
+        assert i0.orthographic == 0u64
+        assert i0.cutout_enabled == 0u64
+        assert i0.cutout_material_count == 0u64
+        assert i0.silhouette_enabled == 0u64
+        assert i0.view_dir.x == 0.0f32 && i0.view_dir.y == 0.0f32 && i0.view_dir.z == 1.0f32
+        assert i0.near == 0.1f32 && i0.far == 100.0f32
+        assert i0.soft_distance == 0.5f32
+        assert i0.decal_offset == 0.02f32
+        assert i0.cutout_radius_px == 120.0f32
+        assert i0.cutout_softness_px == 30.0f32
+        let s0 = gpu_fx_stats()
+        assert s0.sprite_count == 0u64 && s0.ribbon_count == 0u64
+        assert s0.ribbon_point_count == 0u64 && s0.ribbon_segment_count == 0u64
+        assert s0.decal_count == 0u64 && s0.fx_draws == 0u64
+        assert s0.overflow == 0u64 && s0.cutout_active == 0u64
+        // Réglages valides.
+        gpu_fx_set_camera(math.Vec3.new(0.0f32, 3.0f32, 4.0f32), 0.2f32, 50.0f32)
+        gpu_fx_set_orthographic(true)
+        gpu_fx_set_soft_distance(1.25f32)
+        gpu_fx_set_decal_offset(0.05f32)
+        gpu_fx_set_cutout_enabled(true)
+        gpu_fx_set_cutout(math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 200.0f32, 40.0f32)
+        assert gpu_fx_set_cutout_material(7u64, true)
+        assert gpu_fx_set_cutout_material(1023u64, true)
+        gpu_fx_set_silhouette_enabled(true)
+        gpu_fx_set_silhouette(math.Vec3.new(4.0f32, 5.0f32, 6.0f32), 0.5f32, 0.9f32, math.Vec3.new(0.2f32, 0.6f32, 1.0f32), 0.7f32)
+        let i1 = gpu_fx_info()
+        assert i1.orthographic == 1u64
+        assert fxt_near(i1.view_dir.x, 0.0f32, 0.000001f32)
+        assert fxt_near(i1.view_dir.y, 0.6f32, 0.000001f32)
+        assert fxt_near(i1.view_dir.z, 0.8f32, 0.000001f32)
+        assert i1.near == 0.2f32 && i1.far == 50.0f32
+        assert i1.soft_distance == 1.25f32
+        assert i1.decal_offset == 0.05f32
+        assert i1.cutout_enabled == 1u64 && i1.cutout_material_count == 2u64
+        assert i1.cutout_focus.x == 1.0f32 && i1.cutout_radius_px == 200.0f32 && i1.cutout_softness_px == 40.0f32
+        assert i1.silhouette_enabled == 1u64
+        // Désactivation d'un matériau : compte décrémenté.
+        assert gpu_fx_set_cutout_material(7u64, false)
+        assert gpu_fx_info().cutout_material_count == 1u64
+        // Hors bornes / invalides refusés explicitement (BAD_ARG = 2).
+        gpu_reset()
+        assert !gpu_fx_set_cutout_material(1024u64, true)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_camera(math.Vec3.ZERO, 0.1f32, 100.0f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 10.0f32, 5.0f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_soft_distance(0.0f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_decal_offset(-0.1f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_cutout(math.Vec3.ZERO, 0.0f32, 10.0f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_cutout(math.Vec3.ZERO, 10.0f32, -1.0f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_silhouette(math.Vec3.ZERO, 0.0f32, 1.0f32, math.Vec3.splat(1.0f32), 0.5f32)
+        assert gpu_last_error() == 2u64
+        gpu_reset()
+        gpu_fx_set_silhouette(math.Vec3.ZERO, 1.0f32, 1.0f32, math.Vec3.splat(1.0f32), 1.5f32)
+        assert gpu_last_error() == 2u64
+        // Reset restaure les défauts.
+        gpu_reset()
+        let i2 = gpu_fx_info()
+        assert i2.orthographic == 0u64 && i2.cutout_enabled == 0u64 && i2.cutout_material_count == 0u64
+        assert i2.soft_distance == 0.5f32 && i2.decal_offset == 0.02f32
+    }
+}
+
+test "gpu_fx: formes procédurales — parité CPU vs références Python f64" {
+    // Hash/bruit/fBm.
+    assert fxt_near(fx_hash2(1.5f32, 2.25f32), 0.70561674f32, 0.0001f32)
+    assert fxt_near(fx_noise2(0.3f32, 0.7f32), 0.23058511f32, 0.0001f32)
+    assert fxt_near(fx_fbm2(0.3f32, 0.7f32), 0.39311576f32, 0.0001f32)
+    // 7 formes de sprites (seed 0.7) en 4 points locaux.
+    let pts = [(0.0f32, 0.0f32), (0.3f32, 0.2f32), (-0.5f32, 0.4f32), (0.8f32, -0.3f32)]
+    let refs: Vec<f32> = Vec.with_capacity<f32>(28u64)
+    for v in [1.0f32, 0.40888974f32, 0.12937515f32, 0.02119925f32,
+              1.0f32, 0.21512960f32, 0.04050000f32, 0.00125440f32,
+              0.0f32, 0.0f32, 0.54681329f32, 0.59304132f32,
+              0.38547955f32, 0.38884965f32, 0.02761258f32, 0.00746261f32,
+              0.70146585f32, 0.38589337f32, 0.0f32, 0.0f32,
+              0.50133294f32, 0.05184445f32, 0.02225100f32, 0.0f32,
+              1.0f32, 0.12389417f32, 0.01139494f32, 0.01263759f32] {
+        refs.push(v)
+    }
+    for sh in 0..7u32 {
+        for k in 0..4u64 {
+            let p = pts[k]
+            let got = fx_shape_alpha(sh, p.0, p.1, 0.7f32)
+            let want = refs[sh.to_u64() * 4u64 + k]
+            assert fxt_near(got, want, 0.0002f32)
+            assert got >= 0.0f32 && got <= 1.0f32
+        }
+    }
+    assert fx_shape_alpha(99u32, 0.0f32, 0.0f32, 0.0f32) == 0.0f32
+    // 5 formes de décalques (seed 1.3) avec fill 0 / 0.5 / 1.
+    let dpts = [(0.2f32, 0.2f32), (0.0f32, 0.97f32), (0.5f32, 0.1f32), (0.0f32, 0.0f32), (0.1f32, 0.1f32)]
+    let drefs: Vec<f32> = Vec.with_capacity<f32>(15u64)
+    for v in [0.0f32, 1.0f32, 1.0f32,
+              0.0f32, 0.0f32, 1.0f32,
+              0.0f32, 0.0f32, 1.0f32,
+              0.0f32, 0.0f32, 1.0f32,
+              0.0f32, 0.55000000f32, 0.55000000f32] {
+        drefs.push(v)
+    }
+    let fills = [0.0f32, 0.5f32, 1.0f32]
+    for sh in 0..5u32 {
+        let p = dpts[sh.to_u64()]
+        for k in 0..3u64 {
+            let got = fx_decal_alpha(sh, p.0, p.1, fills[k], 1.3f32)
+            let want = drefs[sh.to_u64() * 3u64 + k]
+            assert fxt_near(got, want, 0.0002f32)
+        }
+    }
+    assert fx_decal_alpha(77u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32) == 0.0f32
+    // Silhouette fine (anneau elliptique).
+    assert fx_silhouette_alpha(0.0f32, 0.0f32) == 0.0f32
+    assert fx_silhouette_alpha(1.0f32, 1.0f32) == 0.0f32
+    assert fxt_near(fx_silhouette_alpha(0.85f32, 0.0f32), 0.95703125f32, 0.0002f32)
+}
+
+test "gpu_fx: découpe — Bayer 4x4, couverture, décision (parité Python)" {
+    // Table Bayer : seuils (m + 0.5)/16.
+    let row0 = [0.03125f32, 0.53125f32, 0.15625f32, 0.65625f32]
+    let row1 = [0.78125f32, 0.28125f32, 0.90625f32, 0.40625f32]
+    for x in 0..4u32 {
+        assert fx_bayer_threshold(x, 0u32) == row0[x.to_u64()]
+        assert fx_bayer_threshold(x, 1u32) == row1[x.to_u64()]
+    }
+    // Périodicité 4 et couverture [0,4x4] unique.
+    assert fx_bayer_threshold(4u32, 4u32) == fx_bayer_threshold(0u32, 0u32)
+    let seen: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let th = fx_bayer_threshold(x, y)
+            assert !seen.contains(th)
+            seen.push(th)
+        }
+    }
+    // Couverture : pleine dans le cœur, 0.15625 à d=0.95 (rayon 1, soft 0.2),
+    // 0 au-delà ; soft=0 → marche franche.
+    assert fxt_near(fx_cutout_coverage(0.2f32, 1.0f32, 0.2f32), 1.0f32, 0.00001f32)
+    assert fxt_near(fx_cutout_coverage(0.8f32, 1.0f32, 0.2f32), 1.0f32, 0.00001f32)
+    assert fxt_near(fx_cutout_coverage(0.95f32, 1.0f32, 0.2f32), 0.15625f32, 0.00001f32)
+    assert fx_cutout_coverage(1.1f32, 1.0f32, 0.2f32) == 0.0f32
+    assert fx_cutout_coverage(0.9f32, 1.0f32, 0.0f32) == 1.0f32
+    assert fx_cutout_coverage(1.1f32, 1.0f32, 0.0f32) == 0.0f32
+    assert fx_cutout_coverage(0.5f32, 0.0f32, 0.2f32) == 0.0f32
+    // Décision : seuil pixel (0,0)=0.03125 < 0.31640625 → retiré ;
+    // pixel (1,0) seuil 0.53125 > couverture → conservé ; between=false → non.
+    assert fx_cutout_discard(0u32, 0u32, 8.5f32, 10.0f32, 4.0f32, true)
+    assert !fx_cutout_discard(1u32, 0u32, 8.5f32, 10.0f32, 4.0f32, true)
+    assert !fx_cutout_discard(0u32, 0u32, 8.5f32, 10.0f32, 4.0f32, false)
+}
+
+test "gpu_fx: budgets (4096 sprites / rubans / 1024 décalques) + rejet explicite + entrées invalides" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        // 4096 sprites additifs acceptés (budget par mode).
+        let batch: Vec<FxSprite> = Vec.with_capacity<FxSprite>(4096u64)
+        for _ in 0..4096u64 { batch.push(fxt_sprite(FX_SHAPE_HALO)) }
+        assert gpu_fx_submit_sprites(batch.view_of(), true)
+        // Mode prémultiplié indépendant : 4096 acceptés aussi.
+        assert gpu_fx_submit_sprites(batch.view_of(), false)
+        // Un sprite de plus (budget additif dépassé) → rejet EXPLICITE du lot.
+        let one: Vec<FxSprite> = Vec.with_capacity<FxSprite>(1u64)
+        one.push(fxt_sprite(FX_SHAPE_HALO))
+        assert !gpu_fx_submit_sprites(one.view_of(), true)
+        assert gpu_last_error() == GPU_ERR_FX_CAPACITY
+        assert gpu_fx_stats().overflow == 1u64
+        // Un lot de 4097 est refusé avant tout ajout (capacité / borne API).
+        let big: Vec<FxSprite> = Vec.with_capacity<FxSprite>(4097u64)
+        for _ in 0..4097u64 { big.push(fxt_sprite(FX_SHAPE_HALO)) }
+        assert !gpu_fx_submit_sprites(big.view_of(), true)
+        assert gpu_fx_stats().overflow == 2u64
+        // Entrées non finies / invalides refusées (BAD_ARG = 2).
+        gpu_reset()
+        let bad: Vec<FxSprite> = Vec.with_capacity<FxSprite>(1u64)
+        let nan = std.f32.from_bits(0x7FC00000u32)
+        let inf = std.f32.from_bits(0x7F800000u32)
+        let bads = [
+            FxSprite { position: math.Vec3.new(nan, 0.0f32, 0.0f32), half_size: math.Vec2.new(1.0f32, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.0f32, shape: 0u32, seed: 0.0f32, orientation: 0u32, direction: math.Vec3.ZERO },
+            FxSprite { position: math.Vec3.ZERO, half_size: math.Vec2.new(inf, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.0f32, shape: 0u32, seed: 0.0f32, orientation: 0u32, direction: math.Vec3.ZERO },
+            FxSprite { position: math.Vec3.ZERO, half_size: math.Vec2.new(1.0f32, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.0f32, shape: 9u32, seed: 0.0f32, orientation: 0u32, direction: math.Vec3.ZERO },
+            FxSprite { position: math.Vec3.ZERO, half_size: math.Vec2.new(1.0f32, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.0f32, shape: 0u32, seed: 0.0f32, orientation: 7u32, direction: math.Vec3.ZERO },
+            FxSprite { position: math.Vec3.ZERO, half_size: math.Vec2.new(1.0f32, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.5f32, shape: 0u32, seed: 0.0f32, orientation: 0u32, direction: math.Vec3.ZERO },
+            FxSprite { position: math.Vec3.ZERO, half_size: math.Vec2.new(1.0f32, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.0f32, shape: 1u32, seed: 0.0f32, orientation: FX_ORIENT_DIRECTIONAL, direction: math.Vec3.ZERO },
+        ]
+        for s in bads {
+            bad.clear()
+            bad.push(s)
+            assert !gpu_fx_submit_sprites(bad.view_of(), true)
+            assert gpu_last_error() == 2u64
+        }
+        // Lot mixte valide+invalide : rejet total (aucune troncature).
+        gpu_reset()
+        let mixed: Vec<FxSprite> = Vec.with_capacity<FxSprite>(2u64)
+        mixed.push(fxt_sprite(FX_SHAPE_HALO))
+        mixed.push(FxSprite { position: math.Vec3.ZERO, half_size: math.Vec2.new(1.0f32, 1.0f32), rotation: 0.0f32, color: math.Vec3.ZERO, alpha: 1.0f32, shape: 0u32, seed: 0.0f32, orientation: 0u32, direction: math.Vec3.ZERO })
+        mixed[1u64].color = math.Vec3.new(nan, 0.0f32, 0.0f32)
+        assert !gpu_fx_submit_sprites(mixed.view_of(), true)
+        assert gpu_last_error() == 2u64
+        // Ruban : < 2 points refusé ; 4097 points > budget refusé ; valide accepté.
+        gpu_reset()
+        let pts1: Vec<FxRibbonPoint> = Vec.with_capacity<FxRibbonPoint>(1u64)
+        pts1.push(FxRibbonPoint { position: math.Vec3.ZERO, width: 0.1f32, alpha: 1.0f32 })
+        assert !gpu_fx_submit_ribbon(pts1.view_of(), math.Vec3.splat(1.0f32), true)
+        assert gpu_last_error() == 2u64
+        let pts: Vec<FxRibbonPoint> = Vec.with_capacity<FxRibbonPoint>(3u64)
+        pts.push(FxRibbonPoint { position: math.Vec3.new(0.0f32, 0.0f32, 0.0f32), width: 0.2f32, alpha: 1.0f32 })
+        pts.push(FxRibbonPoint { position: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), width: 0.1f32, alpha: 0.5f32 })
+        pts.push(FxRibbonPoint { position: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), width: 0.0f32, alpha: 0.0f32 })
+        assert gpu_fx_submit_ribbon(pts.view_of(), math.Vec3.splat(2.0f32), true)
+        let huge: Vec<FxRibbonPoint> = Vec.with_capacity<FxRibbonPoint>(4098u64)
+        for _ in 0..4098u64 {
+            huge.push(FxRibbonPoint { position: math.Vec3.ZERO, width: 0.1f32, alpha: 0.5f32 })
+        }
+        assert !gpu_fx_submit_ribbon(huge.view_of(), math.Vec3.splat(1.0f32), false)
+        assert gpu_last_error() == GPU_ERR_FX_CAPACITY
+        assert gpu_fx_stats().overflow == 1u64
+        // Décalques : 1024 acceptés, 1025e rejeté ; forme invalide refusée.
+        gpu_reset()
+        let dbatch: Vec<FxDecal> = Vec.with_capacity<FxDecal>(1024u64)
+        for _ in 0..1024u64 { dbatch.push(fxt_decal(FX_DECAL_DISK)) }
+        assert gpu_fx_submit_decals(dbatch.view_of(), true)
+        let done: Vec<FxDecal> = Vec.with_capacity<FxDecal>(1u64)
+        done.push(fxt_decal(FX_DECAL_DISK))
+        assert !gpu_fx_submit_decals(done.view_of(), true)
+        assert gpu_last_error() == GPU_ERR_FX_CAPACITY
+        assert gpu_fx_stats().overflow == 1u64
+        let dbad: Vec<FxDecal> = Vec.with_capacity<FxDecal>(1u64)
+        dbad.push(fxt_decal(9u32))
+        assert !gpu_fx_submit_decals(dbad.view_of(), false)
+        assert gpu_last_error() == 2u64
+        // Reset : configuration et overflow remis à zéro.
+        gpu_reset()
+        assert gpu_fx_stats().overflow == 0u64
+        assert gpu_fx_info().cutout_material_count == 0u64
+    }
+}

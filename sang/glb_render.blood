@@ -28,6 +28,16 @@ pub fn load_model_result(path: str) -> Result<GlbModel, str> needs { std.sys.Fs 
     }
 }
 
+/// N2 : variante mode TEXTURÉ strict (UV + baseColorTexture validés) —
+/// utilisée uniquement par le chemin viewer --textures.
+pub fn load_model_result_textured(path: str) -> Result<GlbModel, str> needs { std.sys.Fs } {
+    let outcome: Result<GlbModel, GlbError> = try { glb_load_model_file_textured(path)? }
+    match outcome {
+        .Ok(model) => Result.Ok { value: model },
+        .Err(err) => Result.Err { error: glb_error_message(err) },
+    }
+}
+
 /// Caméra de référence pour visualiser un personnage d'environ 1,7 unité.
 pub fn model_camera() -> Camera {
     Camera {
@@ -152,4 +162,399 @@ pub fn glb_triangles_ortho(skinned: GlbSkinned, camera: OrthoCamera, width: f32,
     let vp = ortho_view_projection(camera, width, height)
     let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
     submit_skinned(skinned, vp, camera.eye, view_dir, true, width, height, transform)
+}
+
+// ---------------------------------------------------------------------------
+// Scènes statiques multi-mesh : matériaux et double-face
+// ---------------------------------------------------------------------------
+
+/// Conversion linear → sRGB (fonction de transfert sRGB piecewise).
+/// Les facteurs glTF (baseColorFactor, emissiveFactor) sont en espace linéaire ;
+/// le framebuffer attend du sRGB. Sans cette conversion, les couleurs sombres
+/// (ex. baseColor 0.01) restent quasi noires à l'écran.
+priv fn linear_to_srgb(c: f32) -> f32 {
+    let x = std.num.max<f32>(0.0f32, std.num.min<f32>(1.0f32, c))
+    if x <= 0.0031308f32 {
+        12.92f32 * x
+    } else {
+        1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+priv fn scene_face_color(material: GlbMaterial, normal: math.Vec3, tint: ui.Color) -> ui.Color {
+    let light = math.Vec3.new(0.4f32, 0.8f32, 0.6f32).normalize_or_zero()
+    let diffuse = std.num.max<f32>(normal.dot(light), 0.0f32)
+    // Ambient relevé (0.42) pour lisibilité des matériaux très sombres.
+    let shade = 0.42f32 + 0.58f32 * diffuse
+    let metallic = std.num.max<f32>(0.0f32, std.num.min<f32>(1.0f32, material.metallic))
+    let roughness = std.num.max<f32>(0.0f32, std.num.min<f32>(1.0f32, material.roughness))
+    let diffuse_metal = 1.0f32 - 0.45f32 * metallic
+    let specular = 0.35f32 * metallic * (1.0f32 - roughness) * diffuse * diffuse
+    // Calcul en linéaire puis conversion sRGB en sortie.
+    let lr = material.base_color.r * shade * diffuse_metal + material.emissive.r + specular
+    let lg = material.base_color.g * shade * diffuse_metal + material.emissive.g + specular
+    let lb = material.base_color.b * shade * diffuse_metal + material.emissive.b + specular
+    ui.Color {
+        r: linear_to_srgb(lr) * tint.r,
+        g: linear_to_srgb(lg) * tint.g,
+        b: linear_to_srgb(lb) * tint.b,
+        a: material.base_color.a * tint.a,
+    }
+}
+
+/// Soumet toutes les primitives d'une scène statique. `force_double_sided`
+/// neutralise le culling même lorsque le matériau glTF ne le demande pas ;
+/// utile pour comparer avec un path tracer qui dessine les deux faces.
+priv fn submit_scene(scene: GlbStaticScene, vp: math.Mat4, eye: math.Vec3, view_dir: math.Vec3, parallel: bool, width: f32, height: f32, transform: ModelTransform, force_double_sided: bool) -> Vec<ui.engine.TriInst> {
+    let model = model_matrix(transform)
+    let items: Vec<ModelTri> = []
+    for prim in scene.primitives {
+        let world: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(prim.vertex_count)
+        let projected: Vec<Projected> = Vec.with_capacity<Projected>(prim.vertex_count)
+        for i in 0..prim.vertex_count {
+            let wp = model.transform_point3(prim.positions[i])
+            world.push(wp)
+            projected.push(project_point(vp, wp, width, height))
+        }
+        let double_sided = force_double_sided || prim.material.double_sided
+        for triangle in 0..prim.triangle_count {
+            let at = triangle * 3u64
+            let ia = prim.indices[at].to_u64()
+            let ib = prim.indices[at + 1u64].to_u64()
+            let ic = prim.indices[at + 2u64].to_u64()
+            let a = world[ia]
+            let b = world[ib]
+            let c = world[ic]
+            let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+            if normal.length_sq() <= 0.0f32 { continue }
+            let center = a.add(b).add(c).scale(1.0f32 / 3.0f32)
+            let facing = if parallel {
+                normal.dot(view_dir) < 0.0f32
+            } else {
+                normal.dot(eye.sub(center)) > 0.0f32
+            }
+            if !facing && !double_sided { continue }
+            let pa = projected[ia]
+            let pb = projected[ib]
+            let pc = projected[ic]
+            if !pa.visible || !pb.visible || !pc.visible { continue }
+            let shading_normal = if facing { normal } else { normal.neg() }
+            let depth = (pa.z + pb.z + pc.z) / 3.0f32
+            let ink = scene_face_color(prim.material, shading_normal, transform.tint)
+            items.push(ModelTri {
+                depth: depth,
+                inst: ui.engine.tri_solid(
+                    pa.x, pa.y, pb.x, pb.y, pc.x, pc.y,
+                    ink, 1.0f32, ui.engine.NO_CLIP, 0u32,
+                ),
+            })
+        }
+    }
+    items.sort_by(|x: ModelTri, y: ModelTri| -> std.Ordering {
+        if x.depth > y.depth { std.Ordering.Less }
+        else if x.depth < y.depth { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let triangles: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(items.len())
+    for item in move items { triangles.push(item.inst) }
+    triangles
+}
+
+/// Rendu perspective d'une scène statique avec matériaux.
+pub fn glb_scene_triangles(scene: GlbStaticScene, camera: Camera, width: f32, height: f32, transform: ModelTransform, force_double_sided: bool) -> Vec<ui.engine.TriInst> {
+    let vp = view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_scene(scene, vp, camera.eye, view_dir, false, width, height, transform, force_double_sided)
+}
+
+/// Rendu orthographique isométrique d'une scène statique avec matériaux.
+pub fn glb_scene_triangles_ortho(scene: GlbStaticScene, camera: OrthoCamera, width: f32, height: f32, transform: ModelTransform, force_double_sided: bool) -> Vec<ui.engine.TriInst> {
+    let vp = ortho_view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_scene(scene, vp, camera.eye, view_dir, true, width, height, transform, force_double_sided)
+}
+
+// ---------------------------------------------------------------------------
+// Scène riggée multi-primitives : soumission avec matériaux et double-face
+// ---------------------------------------------------------------------------
+
+/// Soumet toutes les primitives d'une scène riggée skinnée. Chaque primitive
+/// conserve son matériau glTF (baseColor, émission, metallic/roughness,
+/// doubleSided). `force_double_sided` neutralise le culling.
+priv fn submit_rigged_scene(skinned: GlbSkinnedRiggedScene, vp: math.Mat4, eye: math.Vec3, view_dir: math.Vec3, parallel: bool, width: f32, height: f32, transform: ModelTransform, force_double_sided: bool) -> Vec<ui.engine.TriInst> {
+    let model = model_matrix(transform)
+    let items: Vec<ModelTri> = []
+    for prim in skinned.primitives {
+        let world: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(prim.vertex_count)
+        let projected: Vec<Projected> = Vec.with_capacity<Projected>(prim.vertex_count)
+        for i in 0..prim.vertex_count {
+            let wp = model.transform_point3(prim.positions[i])
+            world.push(wp)
+            projected.push(project_point(vp, wp, width, height))
+        }
+        let double_sided = force_double_sided || prim.material.double_sided
+        for triangle in 0..prim.triangle_count {
+            let at = triangle * 3u64
+            let ia = prim.indices[at].to_u64()
+            let ib = prim.indices[at + 1u64].to_u64()
+            let ic = prim.indices[at + 2u64].to_u64()
+            let a = world[ia]
+            let b = world[ib]
+            let c = world[ic]
+            let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+            if normal.length_sq() <= 0.0f32 { continue }
+            let center = a.add(b).add(c).scale(1.0f32 / 3.0f32)
+            let facing = if parallel {
+                normal.dot(view_dir) < 0.0f32
+            } else {
+                normal.dot(eye.sub(center)) > 0.0f32
+            }
+            if !facing && !double_sided { continue }
+            let pa = projected[ia]
+            let pb = projected[ib]
+            let pc = projected[ic]
+            if !pa.visible || !pb.visible || !pc.visible { continue }
+            let shading_normal = if facing { normal } else { normal.neg() }
+            let depth = (pa.z + pb.z + pc.z) / 3.0f32
+            let ink = scene_face_color(prim.material, shading_normal, transform.tint)
+            items.push(ModelTri {
+                depth: depth,
+                inst: ui.engine.tri_solid(
+                    pa.x, pa.y, pb.x, pb.y, pc.x, pc.y,
+                    ink, 1.0f32, ui.engine.NO_CLIP, 0u32,
+                ),
+            })
+        }
+    }
+    items.sort_by(|x: ModelTri, y: ModelTri| -> std.Ordering {
+        if x.depth > y.depth { std.Ordering.Less }
+        else if x.depth < y.depth { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let triangles: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(items.len())
+    for item in move items { triangles.push(item.inst) }
+    triangles
+}
+
+/// Rendu perspective d'une scène riggée skinnée avec matériaux.
+pub fn glb_rigged_scene_triangles(skinned: GlbSkinnedRiggedScene, camera: Camera, width: f32, height: f32, transform: ModelTransform, force_double_sided: bool) -> Vec<ui.engine.TriInst> {
+    let vp = view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_rigged_scene(skinned, vp, camera.eye, view_dir, false, width, height, transform, force_double_sided)
+}
+
+/// Rendu orthographique isométrique d'une scène riggée skinnée avec matériaux.
+pub fn glb_rigged_scene_triangles_ortho(skinned: GlbSkinnedRiggedScene, camera: OrthoCamera, width: f32, height: f32, transform: ModelTransform, force_double_sided: bool) -> Vec<ui.engine.TriInst> {
+    let vp = ortho_view_projection(camera, width, height)
+    let view_dir = camera.target.sub(camera.eye).normalize_or_zero()
+    submit_rigged_scene(skinned, vp, camera.eye, view_dir, true, width, height, transform, force_double_sided)
+}
+
+// ---------------------------------------------------------------------------
+// Rendu headless : rasterizer logiciel + encodeur PNG (deflate stored)
+// ---------------------------------------------------------------------------
+
+/// Table CRC-32 (polynôme PNG 0xEDB88320) calculée à la compilation.
+priv fn crc32_table() -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        let r = c
+        for _ in 0..8u64 {
+            r = if r & 1u32 != 0u32 { 0xEDB88320u32 ^ (r >> 1u32) } else { r >> 1u32 }
+        }
+        table[i] = r
+    }
+    table
+}
+
+/// CRC-32 d'un bloc d'octets (pour les chunks PNG).
+priv fn crc32(data: [u8]) -> u32 {
+    let table = crc32_table()
+    let crc = 0xFFFFFFFFu32
+    for b in data {
+        let idx = ((crc ^ b.to_u32()) & 0xFFu32).to_u64()
+        crc = table[idx] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Adler-32 d'un bloc d'octets (pour le wrapper zlib).
+priv fn adler32(data: [u8]) -> u32 {
+    let a = 1u32
+    let b = 0u32
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+    }
+    (b << 16u32) | a
+}
+
+/// Écrit un chunk PNG (longueur BE + type + données + CRC BE).
+priv fn png_write_chunk(mut out: std.bytes.Writer, kind: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let crc_input = std.bytes.Writer.new()
+    crc_input.push_bytes(kind)
+    crc_input.push_bytes(data)
+    out.push_u32_be(crc32(crc_input.view_of()))
+}
+
+/// Encode une image RGB (width * height * 3 octets) en PNG 8-bit RGB avec
+/// compression deflate « stored » (blocs non compressés, zlib valide).
+/// `pixels` : row-major, 3 octets par pixel (R, G, B).
+pub fn encode_png_rgb(width: u64, height: u64, pixels: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // Signature PNG.
+    w.push_u8(0x89u8)
+    w.push_u8(0x50u8)
+    w.push_u8(0x4Eu8)
+    w.push_u8(0x47u8)
+    w.push_u8(0x0Du8)
+    w.push_u8(0x0Au8)
+    w.push_u8(0x1Au8)
+    w.push_u8(0x0Au8)
+    // IHDR : width, height, bit depth 8, color type 2 (RGB), compression 0,
+    // filter 0, interlace 0.
+    let ihdr = std.bytes.Writer.new()
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push_u8(8u8)
+    ihdr.push_u8(2u8)
+    ihdr.push_u8(0u8)
+    ihdr.push_u8(0u8)
+    ihdr.push_u8(0u8)
+    png_write_chunk(mut w, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr.view_of())
+    // IDAT : zlib wrapper autour de deflate stored.
+    // Raw scanlines : chaque ligne précédée d'un octet filter=0.
+    let stride = width * 3u64
+    let raw = std.bytes.Writer.new()
+    for y in 0..height {
+        raw.push_u8(0u8)
+        let row_start = y * stride
+        for x in 0..stride {
+            raw.push_u8(pixels[row_start + x])
+        }
+    }
+    // zlib header : CMF=0x78 (deflate, 32K window), FLG=0x01 (no dict, check).
+    let zlib = std.bytes.Writer.new()
+    zlib.push_u8(0x78u8)
+    zlib.push_u8(0x01u8)
+    // Deflate stored blocks (max 65535 octets chacun).
+    let raw_bytes = raw.view_of()
+    let pos = 0u64
+    while pos < raw_bytes.len() {
+        let remaining = raw_bytes.len() - pos
+        let block_len = if remaining > 65535u64 { 65535u64 } else { remaining }
+        let is_last = pos + block_len >= raw_bytes.len()
+        // BFINAL + BTYPE=00 (stored), puis padding à l'octet.
+        zlib.push_u8(if is_last { 0x01u8 } else { 0x00u8 })
+        zlib.push_u16_le(block_len.to_u16())
+        zlib.push_u16_le(0xFFFFu16 ^ block_len.to_u16())
+        for i in 0..block_len {
+            zlib.push_u8(raw_bytes[pos + i])
+        }
+        pos += block_len
+    }
+    // Adler-32 des données brutes.
+    zlib.push_u32_be(adler32(raw_bytes))
+    png_write_chunk(mut w, [0x49u8, 0x44u8, 0x41u8, 0x54u8], zlib.view_of())
+    // IEND.
+    png_write_chunk(mut w, [0x49u8, 0x45u8, 0x4Eu8, 0x44u8], [])
+    w.into_vec()
+}
+
+/// Rasterise des triangles projetés (TriInst) dans un framebuffer RGB.
+/// Painter's algorithm : les triangles sont déjà triés du plus lointain au
+/// plus proche ; chaque triangle remplit ses pixels par scanline.
+/// `tris` : triangles avec coordonnées écran (x, y) et encre (ink_a RGBA f16).
+/// Retourne les pixels RGB row-major (width * height * 3).
+pub fn rasterize_triangles_rgb(tris: Vec<ui.engine.TriInst>, width: u64, height: u64, bg_r: f32, bg_g: f32, bg_b: f32) -> Vec<u8> {
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(width * height * 3u64)
+    // Fond.
+    let bg_r8 = (std.num.clamp<f32>(bg_r, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+    let bg_g8 = (std.num.clamp<f32>(bg_g, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+    let bg_b8 = (std.num.clamp<f32>(bg_b, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+    for _ in 0..width * height {
+        pixels.push(bg_r8)
+        pixels.push(bg_g8)
+        pixels.push(bg_b8)
+    }
+    for t in tris {
+        let a = std.simd.f32x2.to_array(t.a)
+        let b = std.simd.f32x2.to_array(t.b)
+        let c = std.simd.f32x2.to_array(t.c)
+        let ax = a[0u64]
+        let ay = a[1u64]
+        let bx = b[0u64]
+        let by = b[1u64]
+        let cx = c[0u64]
+        let cy = c[1u64]
+        let ink = std.simd.f16x4.to_array(t.ink_a)
+        let cr = (std.num.clamp<f32>(ink[0u64].to_f32(), 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        let cg = (std.num.clamp<f32>(ink[1u64].to_f32(), 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        let cb = (std.num.clamp<f32>(ink[2u64].to_f32(), 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        // Bounding box du triangle, clampée à l'écran.
+        let min_x = std.num.max<f32>(0.0f32, std.num.min<f32>(ax, std.num.min<f32>(bx, cx)))
+        let max_x = std.num.min<f32>(w - 1.0f32, std.num.max<f32>(ax, std.num.max<f32>(bx, cx)))
+        let min_y = std.num.max<f32>(0.0f32, std.num.min<f32>(ay, std.num.min<f32>(by, cy)))
+        let max_y = std.num.min<f32>(h - 1.0f32, std.num.max<f32>(ay, std.num.max<f32>(by, cy)))
+        if min_x > max_x || min_y > max_y { continue }
+        // Aire signée (règle du produit vectoriel).
+        let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+        if area == 0.0f32 { continue }
+        let inv_area = 1.0f32 / area
+        let x0 = min_x.to_u64()
+        let x1 = max_x.to_u64()
+        let y0 = min_y.to_u64()
+        let y1 = max_y.to_u64()
+        for py in y0..=y1 {
+            let fy = py.to_f32() + 0.5f32
+            for px in x0..=x1 {
+                let fx = px.to_f32() + 0.5f32
+                // Coordonnées barycentriques.
+                let w0 = ((bx - fx) * (cy - fy) - (cx - fx) * (by - fy)) * inv_area
+                let w1 = ((cx - fx) * (ay - fy) - (ax - fx) * (cy - fy)) * inv_area
+                let w2 = 1.0f32 - w0 - w1
+                if w0 >= 0.0f32 && w1 >= 0.0f32 && w2 >= 0.0f32 {
+                    let offset = (py * width + px) * 3u64
+                    pixels[offset] = cr
+                    pixels[offset + 1u64] = cg
+                    pixels[offset + 2u64] = cb
+                }
+            }
+        }
+    }
+    pixels
+}
+
+/// Rend une scène riggée skinnée en headless dans un PNG RGB.
+/// `camera` : caméra orthographique iso ; `time_seconds` : temps d'animation.
+/// Retourne les octets du fichier PNG.
+pub fn render_rigged_scene_png(scene: GlbRiggedScene, clip_index: u64, time_seconds: f32, width: u64, height: u64) -> Vec<u8> fails { GlbError } {
+    let pose = glb_rigged_scene_pose_clip_at(scene, clip_index, time_seconds)?
+    let skinned = glb_rigged_scene_skin(scene, pose)?
+    let bounds = glb_skinned_rigged_scene_bounds(skinned)?
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    let cam = ortho_camera(
+        center.add(dir.scale(e * 4.0f32)),
+        center,
+        math.Vec3.Y,
+        e * 0.75f32,
+        e * 0.01f32,
+        e * 100.0f32,
+    )
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let tris = glb_rigged_scene_triangles_ortho(skinned, cam, w, h, ModelTransform {}, true)
+    let pixels = rasterize_triangles_rgb(tris, width, height, 0.015f32, 0.020f32, 0.045f32)
+    encode_png_rgb(width, height, pixels.view_of())
 }

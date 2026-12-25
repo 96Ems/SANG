@@ -1,0 +1,317 @@
+namespace sang
+
+// ============================================================================
+// Tests de sang::gpu — soumission, layouts @repr(C) Blood ↔ C bit-exacts,
+// rebasing d'indices, erreurs. Aucun GPU requis : le renderer C maintient la
+// soumission côté CPU et les lectures de debug la relisent mot à mot.
+// ============================================================================
+
+fn gpu_near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.000001f32 }
+
+fn gpu_f32_of(word: u64) -> f32 {
+    std.f32.from_bits(word.to_u32())
+}
+
+fn gpu_test_vertex(px: f32, py: f32, pz: f32, mat: u32) -> GpuVertex {
+    GpuVertex {
+        position: math.Vec3.new(px, py, pz),
+        normal: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        uv: math.Vec2.new(0.25f32, 0.75f32),
+        material_index: mat,
+    }
+}
+
+test "gpu: le layout GpuVertex Blood correspond au C, bit par bit et offset par offset" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        gpu_begin_frame()
+        let verts: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(1u64)
+        verts.push(gpu_test_vertex(1.5f32, -2.25f32, 3.75f32, 7u32))
+        let indices: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        indices.push(0u32)
+        indices.push(0u32)
+        indices.push(0u32)
+        assert gpu_submit_mesh(verts.view_of(), indices.view_of(), GPU_KEEP_MATERIAL)
+        let w = gpu_debug_read_vertex(0u64)
+        assert w.len() == 9u64
+        // position aux mots 0..2, normale aux mots 3..5, uv aux mots 6..7,
+        // material_index au mot 8 — chacun dans les 32 bits bas de son slot u64.
+        assert gpu_f32_of(w[0u64]) == 1.5f32
+        assert gpu_f32_of(w[1u64]) == -2.25f32
+        assert gpu_f32_of(w[2u64]) == 3.75f32
+        assert gpu_f32_of(w[3u64]) == 0.0f32
+        assert gpu_f32_of(w[4u64]) == 1.0f32
+        assert gpu_f32_of(w[5u64]) == 0.0f32
+        assert gpu_f32_of(w[6u64]) == 0.25f32
+        assert gpu_f32_of(w[7u64]) == 0.75f32
+        assert w[8u64] == 7u64
+        // Bits exacts, pas seulement valeurs approchées.
+        assert w[0u64] == 1.5f32.to_bits().to_u64()
+        assert w[1u64] == (-2.25f32).to_bits().to_u64()
+        assert w[6u64] == 0.25f32.to_bits().to_u64()
+        // Hors limites : lecture vide.
+        assert gpu_debug_read_vertex(1u64).len() == 0u64
+    }
+}
+
+test "gpu: le layout GpuMaterial Blood correspond au C (48 octets, 12 mots)" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let mats: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(2u64)
+        mats.push(GpuMaterial {
+            base_color: math.Vec4.new(0.1f32, 0.2f32, 0.3f32, 0.4f32),
+            emissive: math.Vec4.new(0.5f32, 0.6f32, 0.7f32, 0.8f32),
+            metallic: 0.9f32,
+            roughness: 0.15f32,
+        })
+        mats.push(GpuMaterial {
+            base_color: math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+            emissive: math.Vec4.ZERO,
+            metallic: 0.0f32,
+            roughness: 1.0f32,
+        })
+        assert gpu_set_materials(mats.view_of()) == 2u64
+        let w = gpu_debug_read_material(0u64)
+        assert w.len() == 12u64
+        assert gpu_f32_of(w[0u64]) == 0.1f32
+        assert gpu_f32_of(w[1u64]) == 0.2f32
+        assert gpu_f32_of(w[2u64]) == 0.3f32
+        assert gpu_f32_of(w[3u64]) == 0.4f32
+        assert gpu_f32_of(w[4u64]) == 0.5f32
+        assert gpu_f32_of(w[5u64]) == 0.6f32
+        assert gpu_f32_of(w[6u64]) == 0.7f32
+        assert gpu_f32_of(w[7u64]) == 0.8f32
+        assert gpu_f32_of(w[8u64]) == 0.9f32
+        assert gpu_f32_of(w[9u64]) == 0.15f32
+        assert w[0u64] == 0.1f32.to_bits().to_u64()
+        assert w[9u64] == 0.15f32.to_bits().to_u64()
+        // pads réservés à zéro.
+        assert w[10u64] == 0u64 && w[11u64] == 0u64
+        let w1 = gpu_debug_read_material(1u64)
+        assert gpu_f32_of(w1[0u64]) == 1.0f32 && gpu_f32_of(w1[9u64]) == 1.0f32
+        assert gpu_debug_read_material(2u64).len() == 0u64
+        // Table invalide : refus propre.
+        let empty: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(0u64)
+        assert gpu_set_materials(empty.view_of()) == 0u64
+        assert gpu_last_error() == 2u64
+    }
+}
+
+test "gpu: soumission de meshes — comptes, rebasing d'indices et stamp matériau" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        gpu_begin_frame()
+        // Mesh A : 3 sommets, indices locaux 0,1,2.
+        let va: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(3u64)
+        va.push(gpu_test_vertex(0.0f32, 0.0f32, 0.0f32, 0u32))
+        va.push(gpu_test_vertex(1.0f32, 0.0f32, 0.0f32, 0u32))
+        va.push(gpu_test_vertex(0.0f32, 1.0f32, 0.0f32, 0u32))
+        let ia: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        ia.push(0u32)
+        ia.push(1u32)
+        ia.push(2u32)
+        assert gpu_submit_mesh(va.view_of(), ia.view_of(), 0u32)
+        // Mesh B : 3 sommets, indices locaux 0,1,2 → rebasés à 3,4,5.
+        let vb: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(3u64)
+        vb.push(gpu_test_vertex(5.0f32, 5.0f32, 5.0f32, 3u32))
+        vb.push(gpu_test_vertex(6.0f32, 5.0f32, 5.0f32, 3u32))
+        vb.push(gpu_test_vertex(5.0f32, 6.0f32, 5.0f32, 3u32))
+        let ib: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        ib.push(0u32)
+        ib.push(1u32)
+        ib.push(2u32)
+        // material_index = 2 remplace celui des vertices (stamp).
+        assert gpu_submit_mesh(vb.view_of(), ib.view_of(), 2u32)
+        let st = gpu_frame_stats()
+        assert st.vertices == 6u64
+        assert st.indices == 6u64
+        assert st.meshes == 2u64
+        assert gpu_debug_read_index(0u64) == 0u64
+        assert gpu_debug_read_index(1u64) == 1u64
+        assert gpu_debug_read_index(2u64) == 2u64
+        assert gpu_debug_read_index(3u64) == 3u64
+        assert gpu_debug_read_index(4u64) == 4u64
+        assert gpu_debug_read_index(5u64) == 5u64
+        assert gpu_debug_read_index(6u64) == u64.MAX
+        // Le stamp a remplacé le material_index des vertices du mesh B.
+        let wb = gpu_debug_read_vertex(3u64)
+        assert wb[8u64] == 2u64
+        // Mesh A a gardé son index (stamp 0).
+        let wa = gpu_debug_read_vertex(0u64)
+        assert wa[8u64] == 0u64
+        // begin_frame réinitialise la soumission.
+        gpu_begin_frame()
+        let st2 = gpu_frame_stats()
+        assert st2.vertices == 0u64 && st2.indices == 0u64 && st2.meshes == 0u64
+    }
+}
+
+test "gpu: erreurs de soumission — index hors mesh, count non multiple de 3, attach invalide" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        gpu_begin_frame()
+        let verts: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(3u64)
+        verts.push(gpu_test_vertex(0.0f32, 0.0f32, 0.0f32, 0u32))
+        verts.push(gpu_test_vertex(1.0f32, 0.0f32, 0.0f32, 0u32))
+        verts.push(gpu_test_vertex(0.0f32, 1.0f32, 0.0f32, 0u32))
+        // Index 3 hors du mesh de 3 sommets.
+        let bad_ix: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        bad_ix.push(0u32)
+        bad_ix.push(1u32)
+        bad_ix.push(3u32)
+        assert !gpu_submit_mesh(verts.view_of(), bad_ix.view_of(), 0u32)
+        assert gpu_last_error() == 2u64
+        let st = gpu_frame_stats()
+        assert st.vertices == 0u64 && st.indices == 0u64
+        // Count d'indices non multiple de 3.
+        let two: Vec<u32> = Vec.with_capacity<u32>(2u64)
+        two.push(0u32)
+        two.push(1u32)
+        assert !gpu_submit_mesh(verts.view_of(), two.view_of(), 0u32)
+        assert gpu_last_error() == 2u64
+        // attach sur handle nul : refus propre, pas de crash.
+        assert !gpu_attach(0u64)
+        assert gpu_last_error() == 2u64
+        assert !gpu_attached()
+        // Une soumission valide après les erreurs fonctionne (état cohérent).
+        let ok_ix: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        ok_ix.push(0u32)
+        ok_ix.push(1u32)
+        ok_ix.push(2u32)
+        assert gpu_submit_mesh(verts.view_of(), ok_ix.view_of(), 0u32)
+        assert gpu_last_error() == 0u64
+    }
+}
+
+test "gpu: uniformes caméra — view-projection column-major et place de chaque uniforme" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let cam = Camera {
+            eye: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            target: math.Vec3.ZERO,
+            up: math.Vec3.Y,
+            fov_y_rad: std.f32.PI * 0.25f32,
+            z_near: 0.1f32,
+            z_far: 50.0f32,
+        }
+        gpu_set_camera(cam, 640.0f32, 480.0f32)
+        gpu_set_light_dir(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        gpu_set_clear_color(0.11f32, 0.22f32, 0.33f32, 1.0f32)
+        gpu_set_ambient(0.5f32)
+        let w = gpu_debug_read_frame()
+        assert w.len() == 32u64
+        // view_proj aux mots 0..15, column-major : identique à view_projection().
+        let vp = view_projection(cam, 640.0f32, 480.0f32)
+        let cols = [vp.x_axis, vp.y_axis, vp.z_axis, vp.w_axis]
+        for c in 0..4u64 {
+            let col = cols[c]
+            assert gpu_f32_of(w[c * 4u64]) == col.x
+            assert gpu_f32_of(w[c * 4u64 + 1u64]) == col.y
+            assert gpu_f32_of(w[c * 4u64 + 2u64]) == col.z
+            assert gpu_f32_of(w[c * 4u64 + 3u64]) == col.w
+        }
+        assert w[0u64] == vp.x_axis.x.to_bits().to_u64()
+        // eye aux mots 16..18 (+pad 19), light_dir 20..22, clear 24..27, params 28.
+        assert gpu_f32_of(w[16u64]) == 1.0f32
+        assert gpu_f32_of(w[17u64]) == 2.0f32
+        assert gpu_f32_of(w[18u64]) == 3.0f32
+        assert gpu_f32_of(w[20u64]) == 0.0f32
+        assert gpu_f32_of(w[21u64]) == 1.0f32
+        assert gpu_f32_of(w[22u64]) == 0.0f32
+        assert gpu_f32_of(w[24u64]) == 0.11f32
+        assert gpu_f32_of(w[25u64]) == 0.22f32
+        assert gpu_f32_of(w[26u64]) == 0.33f32
+        assert gpu_f32_of(w[27u64]) == 1.0f32
+        assert gpu_f32_of(w[28u64]) == 0.5f32
+        // Slice de mauvaise longueur : refus propre (view_proj exige 16 floats).
+        let short: Vec<f32> = Vec.with_capacity<f32>(3u64)
+        short.push(1.0f32)
+        short.push(0.0f32)
+        short.push(0.0f32)
+        GpuHost.set_view_proj(short.view_of())
+        assert gpu_last_error() == 2u64
+    }
+}
+
+test "gpu: ponts glTF — matériau et primitive skinnée convertis sans perte" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let gm = GlbMaterial {
+            name: "test",
+            base_color: ui.Color { r: 0.25f32, g: 0.5f32, b: 0.75f32, a: 1.0f32 },
+            emissive: ui.Color { r: 0.1f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+            metallic: 0.3f32,
+            roughness: 0.6f32,
+            double_sided: true,
+        }
+        let m = gpu_material_from_glb(gm, ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        assert gpu_near(m.base_color.x, 0.25f32) && gpu_near(m.base_color.y, 0.5f32)
+        assert gpu_near(m.base_color.z, 0.75f32) && gpu_near(m.base_color.w, 1.0f32)
+        assert gpu_near(m.emissive.x, 0.1f32)
+        assert gpu_near(m.metallic, 0.3f32) && gpu_near(m.roughness, 0.6f32)
+        // Primitive skinnée factice : positions/normales monde copiées, UV à zéro.
+        let prim = GlbSkinnedRiggedPrimitive {
+            positions: Vec.with_capacity<math.Vec3>(3u64),
+            normals: Vec.with_capacity<math.Vec3>(3u64),
+            indices: Vec.with_capacity<u32>(3u64),
+            material: gm,
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+        }
+        prim.positions.push(math.Vec3.new(1.0f32, 2.0f32, 3.0f32))
+        prim.positions.push(math.Vec3.new(4.0f32, 5.0f32, 6.0f32))
+        prim.positions.push(math.Vec3.new(7.0f32, 8.0f32, 9.0f32))
+        prim.normals.push(math.Vec3.Y)
+        prim.normals.push(math.Vec3.Y)
+        prim.normals.push(math.Vec3.Y)
+        prim.indices.push(0u32)
+        prim.indices.push(1u32)
+        prim.indices.push(2u32)
+        let verts = gpu_vertices_from_skinned(prim, 5u32, ModelTransform {})
+        assert verts.len() == 3u64
+        assert gpu_near(verts[0u64].position.x, 1.0f32)
+        assert gpu_near(verts[1u64].position.y, 5.0f32)
+        assert gpu_near(verts[2u64].position.z, 9.0f32)
+        assert gpu_near(verts[0u64].normal.y, 1.0f32)
+        assert gpu_near(verts[0u64].uv.x, 0.0f32) && gpu_near(verts[0u64].uv.y, 0.0f32)
+        assert verts[2u64].material_index == 5u32
+        // Soumission de la primitive convertie : comptes cohérents.
+        gpu_begin_frame()
+        assert gpu_submit_mesh(verts.view_of(), prim.indices.view_of(), GPU_KEEP_MATERIAL)
+        let st = gpu_frame_stats()
+        assert st.vertices == 3u64 && st.indices == 3u64 && st.meshes == 1u64
+        let w = gpu_debug_read_vertex(2u64)
+        assert w[8u64] == 5u64
+    }
+}
+
+test "gpu: la déclaration du hook pre-pass dans gpu_renderer.c reste identique à ui_linux.h" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let c: str = std.sys.Fs.read_text("sang/gpu_renderer.c")?
+        let h: str = std.sys.Fs.read_text("vendor/ui/linux/ui_linux.h")?
+        // La signature du callback déclaré côté sang doit matcher UiLinuxPrePass du host.
+        assert h.contains("typedef void (*UiLinuxPrePass)(void *ctx, void *device, void *encoder, void *target_view,\n                               uint32_t width, uint32_t height, uint32_t target_format);")
+        assert c.contains("typedef void (*SangUiLinuxPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,\n                                     uint32_t width, uint32_t height, uint32_t target_format);")
+        assert c.contains("extern uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx);")
+        assert h.contains("uint64_t blood_linux_pre_next(uint64_t host, UiLinuxPrePass fn, void *ctx);")
+        // Le renderer ne crée ni device ni surface : il emprunte ceux du host.
+        assert !c.contains("wgpuCreateInstance(")
+        assert !c.contains("wgpuInstanceCreateSurface(")
+        assert !c.contains("wgpuAdapterRequestDevice(")
+        // Depth natif Depth32Float, test Less, write activé, clear à 1.0.
+        assert c.contains("ds.format = WGPUTextureFormat_Depth32Float;")
+        assert c.contains("ds.depthWriteEnabled = WGPUOptionalBool_True;")
+        assert c.contains("ds.depthCompare = WGPUCompareFunction_Less;")
+        assert c.contains("da.depthClearValue = 1.0f;")
+        // La queue est une référence owned conservée entre les frames (pas de
+        // wgpuDeviceGetQueue par frame) et libérée dans release_gpu.
+        assert c.contains("s->queue = wgpuDeviceGetQueue(dev);")
+        assert c.contains("if (s->queue) wgpuQueueRelease(s->queue);")
+        // Dans le CORPS du pre-pass (définition, pas la forward declaration), la
+        // queue n'est jamais reprise : c'est s->queue, possédée une fois.
+        let pre_ix = c.find("uint32_t width, uint32_t height, uint32_t target_format) {") ?? 0
+        assert pre_ix > 0u64
+        let pre_src: str = c[pre_ix..c.len].clone()
+        assert !pre_src.contains("wgpuDeviceGetQueue(")
+    }
+}

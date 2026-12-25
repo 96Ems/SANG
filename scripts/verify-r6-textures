@@ -1,0 +1,548 @@
+#!/usr/bin/env bash
+# ============================================================================
+# verify-r6-textures — preuves du lot R6 « textures/UV PBR » (baseColor).
+#
+# Script de PREUVES séparé : ne modifie PAS scripts/verify (dont les asserts
+# SHA R1..R5 doivent rester verts avec les textures DÉSACTIVÉES par défaut).
+#
+# Ce script rejoue de bout en bout, dans le scratch uniquement :
+#   1. captures headless GPU (Vulkan) avec/sans --textures :
+#      - goblin.glb   (PNG 32×32 embarqué)   chemin forward R2b
+#      - CesiumMan.glb (JPEG PROGRESSIF SOF2 1024×1024) chemin forward R2b
+#      - cyborg-rig.glb (AUCUN UV/image)      fallback forward R2
+#      - cyborg-rig.glb --hdr-pbr             fallback deferred R3A
+#      - cyborg-rig.glb --hdr-pbr --shadows   fallback deferred + shadow pass
+#      - --lineup-demo --hdr-pbr              deferred + VRAIES textures
+#        (goblin/Fox/giant) + fallback cyborg
+#   2. A/B SHA-256 : le fallback Cyborg doit être BIT-IDENTIQUE (mêmes SHA),
+#      les modèles texturés DOIVENT différer.
+#   3. mesures pixels INDÉPENDANTES (décodeur PNG Python stdlib + zlib,
+#      ImageMagick en cross-check) : couleurs distinctes, pixels verts/
+#      bleus/blancs, diff octet à octet.
+#   4. chemins d'erreur de bout en bout (codes de sortie + messages) :
+#      --textures sans chemin GPU (exit 2), matériau texturé sans TEXCOORD_0
+#      (exit 1, MissingTexcoord), image corrompue (exit 1, erreur GPU 13).
+#   5. correctifs de revue : D0 (no-UV SANS --textures réussit, pré-R6
+#      préservé), alphaMode MASK refusé (exit 1), plafond R2 8192×8192 refusé
+#      au probe (exit 1, erreur 13), D1 activation tardive / toggle OFF→ON
+#      (PNG finaux bit-identiques au always-ON, captures OFF déterministes),
+#      R4/R5 démo R1 texturée (9 sondes byte-exactes ON, A/B OFF en échec).
+#   6. N2 (phase 3) : chargement HISTORIQUE pré-R6 exact vs TEXTURÉ strict —
+#      fixtures bad-uv (TEXCOORD_0 VEC3) et bad-texcoord (texCoord=1) : OFF
+#      accepté et bit-identique au goblin original (et au binaire R5 réel si
+#      présent), ON refusé explicitement (exit 1, aucun PNG).
+#
+# Tout est écrit sous out/r6/ du scratch. Aucun Write hors scratch.
+# Usage : ./scripts/verify-r6-textures   (depuis la racine du scratch)
+# ============================================================================
+set -u
+cd "$(dirname "$0")/.."
+ROOT="$(pwd)"
+OUT="$ROOT/out/r6"
+VIEWER="$ROOT/out/sang-viewer"
+mkdir -p "$OUT"
+FAIL=0
+
+say() { printf '%s\n' "$*"; }
+ok()   { say "verify-r6: ok — $*"; }
+bad()  { say "verify-r6: ÉCHEC — $*"; FAIL=1; }
+
+# ---------------------------------------------------------------------------
+# 0. Build viewer release (gate prerequisite)
+# ---------------------------------------------------------------------------
+if [ ! -x "$VIEWER" ] || [ "$ROOT/sang/gpu_renderer.c" -nt "$VIEWER" ] || [ "$ROOT/sang/gpu_textures.c" -nt "$VIEWER" ] || [ -n "$(find "$ROOT/sang" "$ROOT/viewer" -name '*.blood' -newer "$VIEWER" 2>/dev/null)" ]; then
+    say "verify-r6: build viewer release…"
+    ./scripts/blood build sang_viewer.main --release -o out/sang-viewer >/dev/null 2>&1 \
+        || { bad "build viewer"; exit 1; }
+fi
+[ -x "$VIEWER" ] || { bad "viewer absent"; exit 1; }
+
+run() { env -u LD_LIBRARY_PATH "$VIEWER" "$@"; }
+
+# ---------------------------------------------------------------------------
+# 1. Captures headless GPU (textures ON vs OFF)
+# ---------------------------------------------------------------------------
+say "verify-r6: captures headless GPU (forward R2b : goblin PNG, CesiumMan JPEG progressif)…"
+run --model assets/models/goblin.glb --gpu-skinning --textures \
+    --headless-render "$OUT/goblin-tex.png" --frames 2 --instances 1 >"$OUT/goblin-tex.log" 2>&1 \
+    || bad "capture goblin-tex (rc=$?)"
+run --model assets/models/goblin.glb --gpu-skinning \
+    --headless-render "$OUT/goblin-notex.png" --frames 2 --instances 1 >"$OUT/goblin-notex.log" 2>&1 \
+    || bad "capture goblin-notex (rc=$?)"
+grep -q "gpu.tex id=.*mime=image/png 32x32 levels=6" "$OUT/goblin-tex.log" \
+    && ok "goblin : gpu.tex PNG 32×32 6 niveaux uploadé" \
+    || bad "goblin : ligne gpu.tex absente"
+grep -q "gpu.skin result: ok" "$OUT/goblin-tex.log" \
+    && ok "goblin-tex : compteurs gpu.skin ok (bytes_static formule exacte textures incluse)" \
+    || bad "goblin-tex : compteurs gpu.skin"
+
+run --model assets/models/CesiumMan.glb --gpu-skinning --textures \
+    --headless-render "$OUT/cesium-tex.png" --frames 2 --instances 1 >"$OUT/cesium-tex.log" 2>&1 \
+    || bad "capture cesium-tex (rc=$?)"
+run --model assets/models/CesiumMan.glb --gpu-skinning \
+    --headless-render "$OUT/cesium-notex.png" --frames 2 --instances 1 >"$OUT/cesium-notex.log" 2>&1 \
+    || bad "capture cesium-notex (rc=$?)"
+grep -q "gpu.tex id=.*mime=image/jpeg 1024x1024 levels=11 format=2 sampler=9729/9986/10497/10497" "$OUT/cesium-tex.log" \
+    && ok "CesiumMan : gpu.tex JPEG progressif 1024×1024 11 niveaux, sampler glTF explicite 9729/9986/10497" \
+    || bad "CesiumMan : ligne gpu.tex JPEG absente"
+
+say "verify-r6: captures fallback Cyborg (forward, deferred, deferred+ombres)…"
+run --model assets/models/cyborg-rig.glb --gpu-skinning --textures \
+    --headless-render "$OUT/cyborg-tex.png" --frames 2 --instances 1 >"$OUT/cyborg-tex.log" 2>&1 \
+    || bad "capture cyborg-tex (rc=$?)"
+run --model assets/models/cyborg-rig.glb --gpu-skinning \
+    --headless-render "$OUT/cyborg-notex.png" --frames 2 --instances 1 >"$OUT/cyborg-notex.log" 2>&1 \
+    || bad "capture cyborg-notex (rc=$?)"
+run --model assets/models/cyborg-rig.glb --hdr-pbr --textures \
+    --headless-render "$OUT/cyborg-hdr-tex.png" --frames 2 >"$OUT/cyborg-hdr-tex.log" 2>&1 \
+    || bad "capture cyborg-hdr-tex (rc=$?)"
+run --model assets/models/cyborg-rig.glb --hdr-pbr \
+    --headless-render "$OUT/cyborg-hdr-notex.png" --frames 2 >"$OUT/cyborg-hdr-notex.log" 2>&1 \
+    || bad "capture cyborg-hdr-notex (rc=$?)"
+run --model assets/models/cyborg-rig.glb --hdr-pbr --shadows --textures \
+    --headless-render "$OUT/cyborg-hdr-shadow-tex.png" --frames 2 >"$OUT/cyborg-hdr-shadow-tex.log" 2>&1 \
+    || bad "capture cyborg-hdr-shadow-tex (rc=$?)"
+run --model assets/models/cyborg-rig.glb --hdr-pbr --shadows \
+    --headless-render "$OUT/cyborg-hdr-shadow-notex.png" --frames 2 >"$OUT/cyborg-hdr-shadow-notex.log" 2>&1 \
+    || bad "capture cyborg-hdr-shadow-notex (rc=$?)"
+
+say "verify-r6: captures lineup deferred + vraies textures (goblin/Fox/giant) + fallback cyborg…"
+run --lineup-demo --hdr-pbr --textures \
+    --headless-render "$OUT/lineup-hdr-tex.png" --frames 2 --instances 2 >"$OUT/lineup-hdr-tex.log" 2>&1 \
+    || bad "capture lineup-hdr-tex (rc=$?)"
+run --lineup-demo --hdr-pbr \
+    --headless-render "$OUT/lineup-hdr-notex.png" --frames 2 --instances 2 >"$OUT/lineup-hdr-notex.log" 2>&1 \
+    || bad "capture lineup-hdr-notex (rc=$?)"
+[ "$(grep -c '^gpu.tex ' "$OUT/lineup-hdr-tex.log")" = "3" ] \
+    && ok "lineup : 3 atlas uploadés (goblin/Fox/giant), cyborg en fallback sans gpu.tex" \
+    || bad "lineup : nombre de gpu.tex inattendu"
+grep -q "lineup.hdr result: ok" "$OUT/lineup-hdr-tex.log" \
+    && ok "lineup-hdr-tex : compteurs lineup.hdr ok" \
+    || bad "lineup-hdr-tex : compteurs"
+
+# ---------------------------------------------------------------------------
+# 2. A/B SHA-256
+# ---------------------------------------------------------------------------
+say "verify-r6: A/B SHA-256…"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+check_same() {
+    local a b name
+    a="$(sha "$1")"; b="$(sha "$2")"; name="$3"
+    if [ "$a" = "$b" ]; then ok "$name : BIT-IDENTIQUES ($a)"; else bad "$name : SHA différents ($a vs $b)"; fi
+}
+check_diff() {
+    local a b name
+    a="$(sha "$1")"; b="$(sha "$2")"; name="$3"
+    if [ "$a" != "$b" ]; then ok "$name : DIFFÉRENTS ($a vs $b)"; else bad "$name : SHA identiques (texture non visible ?)"; fi
+}
+
+check_same "$OUT/cyborg-tex.png" "$OUT/cyborg-notex.png" "fallback forward Cyborg"
+check_same "$OUT/cyborg-hdr-tex.png" "$OUT/cyborg-hdr-notex.png" "fallback deferred Cyborg"
+check_same "$OUT/cyborg-hdr-shadow-tex.png" "$OUT/cyborg-hdr-shadow-notex.png" "fallback deferred+ombres Cyborg (shadow pass sans sampling baseColor)"
+check_diff "$OUT/goblin-tex.png" "$OUT/goblin-notex.png" "goblin texturé vs sans"
+check_diff "$OUT/cesium-tex.png" "$OUT/cesium-notex.png" "CesiumMan texturé vs sans"
+check_diff "$OUT/lineup-hdr-tex.png" "$OUT/lineup-hdr-notex.png" "lineup deferred texturé vs sans"
+
+# Le fallback deferred Cyborg doit AUSSI retrouver le hash de référence R3A
+# hard-asserté par scripts/verify (3013114f…) — non-régression croisée.
+REF_R3A="3013114f7f0026716992bd0753c95b2526be642a2b8fc383d4e0651adfe6a675"
+[ "$(sha "$OUT/cyborg-hdr-tex.png")" = "$REF_R3A" ] \
+    && ok "fallback deferred Cyborg == référence R3A scripts/verify ($REF_R3A)" \
+    || bad "fallback deferred Cyborg != référence R3A"
+
+# ---------------------------------------------------------------------------
+# 3. Mesures pixels indépendantes (Python stdlib, PIL absent) + ImageMagick
+# ---------------------------------------------------------------------------
+say "verify-r6: mesures pixels indépendantes (décodeur PNG Python stdlib)…"
+python3 - "$OUT" <<'PYEOF'
+import struct, zlib, collections, sys, os
+
+OUT = sys.argv[1]
+FAIL = [0]
+
+def read_png_rgb(path):
+    """Décodeur PNG minimal Python stdlib (zlib) — indépendant du moteur."""
+    data = open(path, 'rb').read()
+    assert data[:8] == b'\x89PNG\r\n\x1a\n', path
+    off = 8; idat = b''; w = h = bitdepth = colortype = None
+    while off < len(data):
+        ln = struct.unpack('>I', data[off:off+4])[0]
+        ctype = data[off+4:off+8]
+        chunk = data[off+8:off+8+ln]
+        if ctype == b'IHDR':
+            w, h, bitdepth, colortype = struct.unpack('>IIBB', chunk[:10])
+        elif ctype == b'IDAT':
+            idat += chunk
+        off += 12 + ln
+    raw = zlib.decompress(idat)
+    ch = {0:1, 2:3, 3:1, 4:2, 6:4}[colortype]
+    assert bitdepth == 8
+    stride = w * ch
+    out = bytearray(w * h * ch)
+    prev = bytearray(stride)
+    pos = 0
+    for y in range(h):
+        f = raw[pos]; pos += 1
+        line = bytearray(raw[pos:pos+stride]); pos += stride
+        if f == 1:
+            for i in range(ch, stride): line[i] = (line[i] + line[i-ch]) & 0xFF
+        elif f == 2:
+            for i in range(stride): line[i] = (line[i] + prev[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = line[i-ch] if i >= ch else 0
+                line[i] = (line[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = line[i-ch] if i >= ch else 0
+                b = prev[i]; c = prev[i-ch] if i >= ch else 0
+                p = a + b - c
+                pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 0xFF
+        out[y*stride:(y+1)*stride] = line
+        prev = line
+    return w, h, ch, bytes(out)
+
+def stats(name):
+    w, h, ch, px = read_png_rgb(os.path.join(OUT, name + '.png'))
+    colors = collections.Counter()
+    for i in range(0, len(px), ch):
+        colors[px[i:i+3]] += 1
+    bg = px[0:3]
+    fg = sum(c for col, c in colors.items() if col != bg)
+    green = sum(c for col, c in colors.items() if col[1] > col[0] + 10 and col[1] > col[2] + 10 and col != bg)
+    blue = sum(c for col, c in colors.items() if col[2] > col[0] + 20 and col[2] > col[1] + 10 and col != bg)
+    white = sum(c for col, c in colors.items() if col[0] > 200 and col[1] > 200 and col[2] > 200 and col != bg)
+    print(f"  {name}: {w}x{h} couleurs={len(colors)} perso={fg} verts={green} bleus={blue} blancs={white}")
+    return dict(colors=len(colors), fg=fg, green=green, blue=blue, white=white)
+
+def diff_bytes(n1, n2):
+    w1, h1, c1, a = read_png_rgb(os.path.join(OUT, n1 + '.png'))
+    w2, h2, c2, b = read_png_rgb(os.path.join(OUT, n2 + '.png'))
+    assert (w1, h1, c1) == (w2, h2, c2)
+    return sum(1 for i in range(len(a)) if a[i] != b[i]), len(a)
+
+def expect(cond, msg):
+    print(("  ok — " if cond else "  ÉCHEC — ") + msg)
+    if not cond: FAIL[0] = 1
+
+g_tex = stats('goblin-tex');  g_no = stats('goblin-notex')
+c_tex = stats('cesium-tex'); c_no = stats('cesium-notex')
+l_tex = stats('lineup-hdr-tex'); l_no = stats('lineup-hdr-notex')
+
+expect(g_tex['green'] > 5000 and g_no['green'] == 0,
+       f"goblin : pixels verts texturé={g_tex['green']} vs sans={g_no['green']} (atlas vert samplé)")
+expect(g_tex['colors'] > g_no['colors'] + 100,
+       f"goblin : couleurs distinctes {g_tex['colors']} vs {g_no['colors']}")
+expect(c_tex['white'] > 3000 and c_no['white'] == 0,
+       f"CesiumMan : pixels blancs (combinaison) texturé={c_tex['white']} vs sans={c_no['white']}")
+expect(c_tex['green'] > 500 and c_no['green'] == 0,
+       f"CesiumMan : pixels verts (visière) texturé={c_tex['green']} vs sans={c_no['green']}")
+expect(c_tex['colors'] > 2000,
+       f"CesiumMan : couleurs distinctes {c_tex['colors']} (JPEG progressif décodé)")
+expect(l_tex['green'] > 100 and l_no['green'] == 0,
+       f"lineup deferred : pixels verts (gobelins) texturé={l_tex['green']} vs sans={l_no['green']}")
+
+for n1, n2, want in [
+    ('cyborg-tex', 'cyborg-notex', 0),
+    ('cyborg-hdr-tex', 'cyborg-hdr-notex', 0),
+    ('cyborg-hdr-shadow-tex', 'cyborg-hdr-shadow-notex', 0),
+]:
+    d, n = diff_bytes(n1, n2)
+    expect(d == want, f"{n1} vs {n2} : {d} octets différents / {n} (attendu {want} — fallback bit-identique)")
+for n1, n2 in [('goblin-tex', 'goblin-notex'), ('cesium-tex', 'cesium-notex'), ('lineup-hdr-tex', 'lineup-hdr-notex')]:
+    d, n = diff_bytes(n1, n2)
+    expect(d > 0, f"{n1} vs {n2} : {d} octets différents / {n} (attendu > 0 — texture visible)")
+
+sys.exit(FAIL[0])
+PYEOF
+[ $? -eq 0 ] || FAIL=1
+
+# Cross-check ImageMagick sur la zone personnage du goblin (moyennes RGB).
+if command -v magick >/dev/null 2>&1; then
+    say "verify-r6: cross-check ImageMagick (moyenne RGB zone personnage goblin)…"
+    M_TEX=$(magick "$OUT/goblin-tex.png" -crop 200x200+220+140 +repage -format "%[fx:mean.r*255] %[fx:mean.g*255] %[fx:mean.b*255]" info: 2>/dev/null)
+    M_NO=$(magick "$OUT/goblin-notex.png" -crop 200x200+220+140 +repage -format "%[fx:mean.r*255] %[fx:mean.g*255] %[fx:mean.b*255]" info: 2>/dev/null)
+    say "  goblin-tex   zone perso mean RGB : $M_TEX"
+    say "  goblin-notex zone perso mean RGB : $M_NO"
+    # En texturé le bleu doit être LA composante la plus faible (olive/vert/brun) ;
+    # en sans-textures le bleu domine (matériau bleu-gris 0.55/0.68/0.78).
+    python3 - "$M_TEX" "$M_NO" <<'PYEOF'
+import sys
+t = [float(x) for x in sys.argv[1].split()]
+n = [float(x) for x in sys.argv[2].split()]
+ok_tex = t[2] < t[0] and t[2] < t[1]      # B plus faible que R et G
+ok_no = n[2] > n[0] and n[2] > n[1]        # B domine
+print(("  ok — " if ok_tex else "  ÉCHEC — ") + f"ImageMagick : texturé B plus faible (olive) {t}")
+print(("  ok — " if ok_no else "  ÉCHEC — ") + f"ImageMagick : sans-textures B dominante (bleu-gris) {n}")
+sys.exit(0 if (ok_tex and ok_no) else 1)
+PYEOF
+    [ $? -eq 0 ] || FAIL=1
+else
+    say "verify-r6: ImageMagick absent — cross-check sauté (Python stdlib suffit)"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Chemins d'erreur de bout en bout
+# ---------------------------------------------------------------------------
+say "verify-r6: chemins d'erreur…"
+
+# 4a. --textures sans chemin GPU 3D → exit 2 + message, aucun PNG.
+run --model assets/models/goblin.glb --textures --headless-render "$OUT/err-should-not-exist.png" \
+    >"$OUT/err-nogpu.log" 2>&1
+RC=$?
+if [ "$RC" = "2" ] && grep -q "requiert --gpu-skinning, --hdr-pbr ou --lineup-demo" "$OUT/err-nogpu.log" && [ ! -e "$OUT/err-should-not-exist.png" ]; then
+    ok "--textures sans chemin GPU : exit 2 + message explicite + aucun PNG"
+else
+    bad "--textures sans chemin GPU : rc=$RC (attendu 2)"
+fi
+
+# 4b/4c. Fixtures GLB corrompues fabriquées en Python (scratch out/r6 uniquement).
+python3 - "$OUT" <<'PYEOF'
+import json, struct, pathlib, sys
+OUT = pathlib.Path(sys.argv[1])
+
+def rebuild(js, bin_, name):
+    new_js = json.dumps(js, separators=(',', ':')).encode()
+    new_js += b' ' * ((4 - len(new_js) % 4) % 4)
+    bin_p = bytes(bin_) + b'\x00' * ((4 - len(bin_) % 4) % 4)
+    total = 12 + 8 + len(new_js) + 8 + len(bin_p)
+    out = struct.pack('<III', 0x46546C67, 2, total)
+    out += struct.pack('<II', len(new_js), 0x4E4F534A) + new_js
+    out += struct.pack('<II', len(bin_p), 0x004E4942) + bin_p
+    (OUT / name).write_bytes(out)
+
+src = pathlib.Path('assets/models/goblin.glb').read_bytes()
+off = 12; chunks = []
+length = struct.unpack_from('<I', src, 8)[0]
+while off < length:
+    clen, ctype = struct.unpack_from('<II', src, off)
+    chunks.append((ctype, bytearray(src[off+8:off+8+clen])))
+    off += 8 + clen
+
+# (b) goblin SANS TEXCOORD_0 → MissingTexcoord explicite au build.
+js = json.loads(bytes(chunks[0][1])); bin_ = chunks[1][1]
+for mesh in js['meshes']:
+    for prim in mesh['primitives']:
+        prim['attributes'].pop('TEXCOORD_0', None)
+rebuild(js, bin_, 'goblin-no-uv.glb')
+
+# (c) goblin avec image PNG corrompue → erreur de décodage GPU 13.
+js2 = json.loads(bytes(chunks[0][1])); bin2 = bytearray(chunks[1][1])
+img = js2['images'][0]
+bv = js2['bufferViews'][img['bufferView']]
+start = bv.get('byteOffset', 0)
+for i in range(start, start + bv['byteLength']):
+    bin2[i] = 0xAB
+rebuild(js2, bin2, 'goblin-bad-img.glb')
+
+# (d) goblin avec alphaMode MASK → refus explicite 50 en mode texturé (R6).
+js3 = json.loads(bytes(chunks[0][1])); bin3 = chunks[1][1]
+js3['materials'][0]['alphaMode'] = 'MASK'
+rebuild(js3, bin3, 'goblin-alpha-mask.glb')
+
+# (e) goblin avec en-tête PNG factice 8192×8192 (plafond R2 = 4096 / 64 MiB)
+#     → refus au probe AVANT toute allocation (erreur GPU 13).
+js4 = json.loads(bytes(chunks[0][1])); bin4 = bytearray(chunks[1][1])
+img4 = js4['images'][0]
+bv4 = js4['bufferViews'][img4['bufferView']]
+start4 = bv4.get('byteOffset', 0)
+hdr = bytes([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]) + struct.pack('>I', 13) + b'IHDR' + struct.pack('>II', 8192, 8192) + bytes([8,6,0,0,0]) + b'\x00\x00\x00\x00'
+assert len(hdr) == 33
+for i, b in enumerate(hdr):
+    bin4[start4 + i] = b
+rebuild(js4, bin4, 'goblin-huge-dim.glb')
+
+# (f) N2 bad-uv : TEXCOORD_0 pointe vers l'acceptor POSITION (VEC3).
+js5 = json.loads(bytes(chunks[0][1])); bin5 = chunks[1][1]
+for mesh in js5['meshes']:
+    for prim in mesh['primitives']:
+        prim['attributes']['TEXCOORD_0'] = prim['attributes']['POSITION']
+rebuild(js5, bin5, 'goblin-bad-uv.glb')
+
+# (g) N2 bad-texcoord : baseColorTexture.texCoord = 1.
+js6 = json.loads(bytes(chunks[0][1])); bin6 = chunks[1][1]
+for mat in js6['materials']:
+    pbr = mat.get('pbrMetallicRoughness', {})
+    if 'baseColorTexture' in pbr:
+        pbr['baseColorTexture']['texCoord'] = 1
+rebuild(js6, bin6, 'goblin-bad-texcoord.glb')
+print("  fixtures écrites : goblin-no-uv.glb, goblin-bad-img.glb, goblin-alpha-mask.glb, goblin-huge-dim.glb, goblin-bad-uv.glb, goblin-bad-texcoord.glb")
+PYEOF
+
+run --model "$OUT/goblin-no-uv.glb" --gpu-skinning --textures \
+    --headless-render "$OUT/err2-should-not-exist.png" >"$OUT/err-nouv.log" 2>&1
+RC=$?
+if [ "$RC" = "1" ] && grep -q "exige une baseColorTexture mais la primitive n'a pas de TEXCOORD_0" "$OUT/err-nouv.log" && [ ! -e "$OUT/err2-should-not-exist.png" ]; then
+    ok "matériau texturé sans TEXCOORD_0 : exit 1 + MissingTexcoord explicite + aucun PNG (pas d'UV factice)"
+else
+    bad "MissingTexcoord : rc=$RC (attendu 1) — $(tail -1 "$OUT/err-nouv.log")"
+fi
+
+run --model "$OUT/goblin-bad-img.glb" --gpu-skinning --textures \
+    --headless-render "$OUT/err3-should-not-exist.png" >"$OUT/err-badimg.log" 2>&1
+RC=$?
+if [ "$RC" = "1" ] && grep -q "upload texture glTF 0 refusé (erreur GPU 13)" "$OUT/err-badimg.log" && [ ! -e "$OUT/err3-should-not-exist.png" ]; then
+    ok "image PNG corrompue : exit 1 + erreur GPU 13 (décodage) explicite + aucun PNG"
+else
+    bad "image corrompue : rc=$RC (attendu 1) — $(tail -1 "$OUT/err-badimg.log")"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Correctifs de revue (D0, D1, R2, R6 alphaMode, R4/R5 démo R1)
+# ---------------------------------------------------------------------------
+say "verify-r6: D0 non-régression — fixture no-UV SANS --textures…"
+run --model "$OUT/goblin-no-uv.glb" --gpu-skinning \
+    --headless-render "$OUT/nouv-off.png" --frames 2 --instances 1 >"$OUT/nouv-off.log" 2>&1
+RC=$?
+if [ "$RC" = "0" ] && grep -q "gpu.skin result: ok" "$OUT/nouv-off.log" && [ -e "$OUT/nouv-off.png" ]; then
+    ok "D0 : fixture no-UV SANS --textures : exit 0 + gpu.skin ok + PNG (comportement pré-R6 préservé)"
+else
+    bad "D0 no-UV OFF : rc=$RC (attendu 0) — $(tail -1 "$OUT/nouv-off.log")"
+fi
+
+say "verify-r6: R6 alphaMode MASK refusé explicitement en mode texturé…"
+run --model "$OUT/goblin-alpha-mask.glb" --gpu-skinning --textures \
+    --headless-render "$OUT/err4-should-not-exist.png" >"$OUT/err-alphamask.log" 2>&1
+RC=$?
+if [ "$RC" = "1" ] && grep -q "alphaMode 'MASK' non supporté en mode texturé" "$OUT/err-alphamask.log" && [ ! -e "$OUT/err4-should-not-exist.png" ]; then
+    ok "alphaMode MASK + baseColorTexture : exit 1 + refus explicite + aucun PNG (assets OPAQUE inchangés)"
+else
+    bad "alphaMode MASK : rc=$RC (attendu 1) — $(tail -1 "$OUT/err-alphamask.log")"
+fi
+
+say "verify-r6: R2 plafond dimensions (8192×8192 refusé AVANT allocation)…"
+run --model "$OUT/goblin-huge-dim.glb" --gpu-skinning --textures \
+    --headless-render "$OUT/err5-should-not-exist.png" >"$OUT/err-huge.log" 2>&1
+RC=$?
+if [ "$RC" = "1" ] && grep -q "upload texture glTF 0 refusé (erreur GPU 13)" "$OUT/err-huge.log" && [ ! -e "$OUT/err5-should-not-exist.png" ]; then
+    ok "R2 : image 8192×8192 (> plafond 4096 / 64 MiB) : exit 1 + erreur GPU 13 au probe, aucun PNG"
+else
+    bad "R2 plafond : rc=$RC (attendu 1) — $(tail -1 "$OUT/err-huge.log")"
+fi
+
+say "verify-r6: D1 activation tardive / toggle OFF→ON (preuves d'exécution)…"
+run --lineup-demo --hdr-pbr --textures --headless-render "$OUT/d1-on2.png" --frames 2 --instances 2 >"$OUT/d1-on2.log" 2>&1 || bad "d1-on2 (rc=$?)"
+run --lineup-demo --hdr-pbr --headless-render "$OUT/d1-off2.png" --frames 2 --instances 2 >"$OUT/d1-off2.log" 2>&1 || bad "d1-off2 (rc=$?)"
+run --lineup-demo --hdr-pbr --textures --headless-render "$OUT/d1-on3.png" --frames 3 --instances 2 >"$OUT/d1-on3.log" 2>&1 || bad "d1-on3 (rc=$?)"
+run --lineup-demo --hdr-pbr --textures --textures-late --headless-render "$OUT/d1-late.png" --frames 2 --instances 2 >"$OUT/d1-late.log" 2>&1 || bad "d1-late (rc=$?)"
+run --lineup-demo --hdr-pbr --textures --textures-toggle --headless-render "$OUT/d1-toggle.png" --frames 3 --instances 2 >"$OUT/d1-toggle.log" 2>&1 || bad "d1-toggle (rc=$?)"
+grep -q "lineup.hdr result: ok" "$OUT/d1-late.log" && ok "D1 late : compteurs ok" || bad "D1 late compteurs"
+grep -q "lineup.hdr result: ok" "$OUT/d1-toggle.log" && ok "D1 toggle : compteurs ok" || bad "D1 toggle compteurs"
+grep -q "last_error=0" "$OUT/d1-late.log" && grep -q "last_error=0" "$OUT/d1-toggle.log" \
+    && ok "D1 : last_error=0 dans les logs preuve (pas de TEX_STATE fail-closed)" \
+    || bad "D1 : last_error non nul dans les logs preuve"
+check_same "$OUT/d1-late.png" "$OUT/d1-on2.png" "D1 late : PNG final == always-ON (pipelines G-buffer recréés après init HDR)"
+check_same "$OUT/d1-toggle.png" "$OUT/d1-on3.png" "D1 toggle : PNG final == always-ON (cycle OFF→ON recrée pipelines + bind groups)"
+check_same "$OUT/d1-late.png.frame1-off.png" "$OUT/d1-toggle.png.frame2-off.png" "D1 : captures OFF (frame 1 late à froid / frame 2 toggle après ON) bit-identiques — rendu OFF déterministe"
+check_diff "$OUT/d1-toggle.png.frame2-off.png" "$OUT/d1-on3.png" "D1 : frame OFF != always-ON (le frame 2 est bien NON texturé, pas de repli silencieux)"
+check_diff "$OUT/d1-late.png.frame1-off.png" "$OUT/d1-off2.png" "D1 : build texturé dessiné OFF != build historique OFF (facteur réel vs placeholder bleu-gris — politique documentée)"
+
+say "verify-r6: R4/R5 démo R1 texturée (gpu_set_material_textures + sondes)…"
+run --textures-r1-demo --textures --headless-render "$OUT/r1tex-on.png" --frames 2 >"$OUT/r1tex-on.log" 2>&1
+RC=$?
+if [ "$RC" = "0" ] && grep -q "r1tex probes result: ok" "$OUT/r1tex-on.log"; then
+    ok "R1 texturé ON : exit 0 + 9/9 sondes ok"
+else
+    bad "R1 démo ON : rc=$RC (attendu 0) — $(tail -1 "$OUT/r1tex-on.log")"
+fi
+grep -q "probe q3.factor_half rgb=(188, 188, 188)" "$OUT/r1tex-on.log" \
+    && ok "R1 : texture × facteur 0.5 = 188 octet exact (sRGB(0.5))" \
+    || bad "R1 : sonde facteur 0.5"
+grep -q "probe q7.slot_none rgb=(255, 188, 0)" "$OUT/r1tex-on.log" \
+    && ok "R1 : slot NONE → orange (255,188,0) octet exact (fallback (1,1,1) × facteur)" \
+    || bad "R1 : sonde slot NONE"
+grep -q "probe q1.wrap_repeat rgb=(250, 255, 0)" "$OUT/r1tex-on.log" && grep -q "probe q2.wrap_clamp rgb=(0, 255, 0)" "$OUT/r1tex-on.log" \
+    && ok "R1 : wrap REPEAT (jaune) vs CLAMP (vert) discriminés à u=-0.125" \
+    || bad "R1 : sondes wrap"
+run --textures-r1-demo --headless-render "$OUT/r1tex-off.png" --frames 2 >"$OUT/r1tex-off.log" 2>&1
+RC=$?
+if [ "$RC" = "6" ] && grep -q "r1tex probes result: FAILED" "$OUT/r1tex-off.log"; then
+    ok "R1 A/B OFF : exit 6 + sondes texture en ÉCHEC (facteur seul rendu — l'échantillonnage ON est réel)"
+else
+    bad "R1 démo OFF : rc=$RC (attendu 6) — $(tail -1 "$OUT/r1tex-off.log")"
+fi
+grep -q "probe q7.slot_none rgb=(255, 188, 0)" "$OUT/r1tex-off.log" \
+    && ok "R1 : slot NONE bit-identique ON/OFF (même orange 255,188,0 dans les deux runs)" \
+    || bad "R1 : slot NONE diffère ON/OFF"
+check_diff "$OUT/r1tex-on.png" "$OUT/r1tex-off.png" "R1 démo : PNG ON != OFF"
+
+# ---------------------------------------------------------------------------
+# 6. N2 — chargement HISTORIQUE pré-R6 exact vs TEXTURÉ strict (revue phase 3)
+# ---------------------------------------------------------------------------
+say "verify-r6: N2 chargement historique vs texturé (bad-uv / bad-texcoord)…"
+
+# bad-uv SANS --textures : le chargement historique ignore TEXCOORD_0 sans
+# le valider → exit 0 + PNG, bit-identique au goblin original OFF.
+run --model "$OUT/goblin-bad-uv.glb" --gpu-skinning \
+    --headless-render "$OUT/n2-bad-uv-off.png" --frames 2 --instances 1 >"$OUT/n2-bad-uv-off.log" 2>&1
+RC=$?
+if [ "$RC" = "0" ] && grep -q "gpu.skin result: ok" "$OUT/n2-bad-uv-off.log" && [ -e "$OUT/n2-bad-uv-off.png" ]; then
+    ok "N2 bad-uv OFF : exit 0 + gpu.skin ok + PNG (TEXCOORD_0 VEC3 ignoré sans validation)"
+else
+    bad "N2 bad-uv OFF : rc=$RC (attendu 0) — $(tail -1 "$OUT/n2-bad-uv-off.log")"
+fi
+check_same "$OUT/n2-bad-uv-off.png" "$OUT/goblin-notex.png" "N2 bad-uv OFF == goblin original OFF (chargement historique pré-R6 exact)"
+
+# bad-uv AVEC --textures : le chargement texturé strict refuse explicitement.
+run --model "$OUT/goblin-bad-uv.glb" --gpu-skinning --textures \
+    --headless-render "$OUT/n2-bad-uv-on-should-not-exist.png" --frames 2 --instances 1 >"$OUT/n2-bad-uv-on.log" 2>&1
+RC=$?
+if [ "$RC" = "1" ] && grep -q "type de champ invalide: TEXCOORD_0" "$OUT/n2-bad-uv-on.log" && [ ! -e "$OUT/n2-bad-uv-on-should-not-exist.png" ]; then
+    ok "N2 bad-uv ON : exit 1 + BadFieldType TEXCOORD_0 explicite + aucun PNG"
+else
+    bad "N2 bad-uv ON : rc=$RC (attendu 1) — $(tail -1 "$OUT/n2-bad-uv-on.log")"
+fi
+
+# bad-texcoord SANS --textures : historique accepte (bct non validée).
+run --model "$OUT/goblin-bad-texcoord.glb" --gpu-skinning \
+    --headless-render "$OUT/n2-bad-texcoord-off.png" --frames 2 --instances 1 >"$OUT/n2-bad-texcoord-off.log" 2>&1
+RC=$?
+if [ "$RC" = "0" ] && grep -q "gpu.skin result: ok" "$OUT/n2-bad-texcoord-off.log" && [ -e "$OUT/n2-bad-texcoord-off.png" ]; then
+    ok "N2 bad-texcoord OFF : exit 0 + gpu.skin ok + PNG (texCoord=1 non validé hors mode texturé)"
+else
+    bad "N2 bad-texcoord OFF : rc=$RC (attendu 0) — $(tail -1 "$OUT/n2-bad-texcoord-off.log")"
+fi
+check_same "$OUT/n2-bad-texcoord-off.png" "$OUT/goblin-notex.png" "N2 bad-texcoord OFF == goblin original OFF"
+
+# bad-texcoord AVEC --textures : refus explicite UnsupportedTexcoordSet.
+run --model "$OUT/goblin-bad-texcoord.glb" --gpu-skinning --textures \
+    --headless-render "$OUT/n2-bad-texcoord-on-should-not-exist.png" --frames 2 --instances 1 >"$OUT/n2-bad-texcoord-on.log" 2>&1
+RC=$?
+if [ "$RC" = "1" ] && grep -q "texCoord 1 non supporté" "$OUT/n2-bad-texcoord-on.log" && [ ! -e "$OUT/n2-bad-texcoord-on-should-not-exist.png" ]; then
+    ok "N2 bad-texcoord ON : exit 1 + UnsupportedTexcoordSet explicite + aucun PNG"
+else
+    bad "N2 bad-texcoord ON : rc=$RC (attendu 1) — $(tail -1 "$OUT/n2-bad-texcoord-on.log")"
+fi
+
+# Comparaison au vrai binaire R5 (copie locale optionnelle) : les PNG OFF
+# doivent être bit-identiques à ceux du binaire pré-R6 sur les mêmes fixtures.
+R5BIN="$OUT/r5cmp/sang-viewer-r5"
+if [ -x "$R5BIN" ]; then
+    mkdir -p "$OUT/r5cmp"
+    say "verify-r6: N2 comparaison au binaire R5 réel ($R5BIN)…"
+    env -u LD_LIBRARY_PATH "$R5BIN" --model "$OUT/goblin-bad-uv.glb" --gpu-skinning \
+        --headless-render "$OUT/r5cmp/n2-bad-uv-r5.png" --frames 2 --instances 1 >"$OUT/r5cmp/n2-bad-uv-r5.log" 2>&1 \
+        && check_same "$OUT/n2-bad-uv-off.png" "$OUT/r5cmp/n2-bad-uv-r5.png" "N2 bad-uv : R6-OFF == R5 réel" \
+        || bad "N2 bad-uv : run R5 échoué"
+    env -u LD_LIBRARY_PATH "$R5BIN" --model "$OUT/goblin-bad-texcoord.glb" --gpu-skinning \
+        --headless-render "$OUT/r5cmp/n2-bad-texcoord-r5.png" --frames 2 --instances 1 >"$OUT/r5cmp/n2-bad-texcoord-r5.log" 2>&1 \
+        && check_same "$OUT/n2-bad-texcoord-off.png" "$OUT/r5cmp/n2-bad-texcoord-r5.png" "N2 bad-texcoord : R6-OFF == R5 réel" \
+        || bad "N2 bad-texcoord : run R5 échoué"
+else
+    say "verify-r6: binaire R5 absent ($R5BIN) — comparaison R5 sautée (preuves manuelles dans le rapport)"
+fi
+
+# ---------------------------------------------------------------------------
+# Résumé
+# ---------------------------------------------------------------------------
+say ""
+if [ "$FAIL" = "0" ]; then
+    say "verify-r6: ok — captures headless GPU + A/B SHA-256 + pixels indépendants + chemins d'erreur (lot R6 baseColor)"
+    exit 0
+else
+    say "verify-r6: ÉCHECS présents (voir lignes ÉCHEC ci-dessus)"
+    exit 1
+fi

@@ -1,0 +1,669 @@
+namespace sang_viewer
+
+// ============================================================================
+// viewer/fx_demo.blood — démonstrations et preuves du lot R9 :
+//   forms          : planche de toutes les formes (7 sprites + 5 décalques +
+//                    traînée + arc électrique), rendu headless HDR ;
+//   cutout_off/on  : scène isométrique avec mur occultant le joueur, découpe
+//                    d'occlusion désactivée/activée (tramage ordonné) ;
+//   silhouette_on  : même scène, découpe OFF, silhouette fine de repli ;
+//   readback       : preuves GPU par readback hdr_color (sprite additif,
+//                    décalque, découpe opt-in par matériau) + parité CPU ;
+//   bench_off/on   : timestamps GPU 2000 sprites + 20 rubans + 20 décalques.
+// ============================================================================
+
+fn fx_frac(x: f32) -> f32 { x - std.f32.floor(x) }
+
+fn fx_ground_geom(half_extent: f32) -> (Vec<sang.GpuVertex>, Vec<u32>) {
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(4u64)
+    let n_up = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let corners = [(-half_extent, -half_extent), (half_extent, -half_extent), (half_extent, half_extent), (-half_extent, half_extent)]
+    for c in corners {
+        verts.push(sang.GpuVertex { position: math.Vec3.new(c.0, 0.0f32, c.1), normal: n_up, uv: math.Vec2.ZERO, material_index: 0u32 })
+    }
+    let inds: Vec<u32> = Vec.with_capacity<u32>(6u64)
+    for v in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(v) }
+    (verts, inds)
+}
+
+fn fx_submit_ground(half_extent: f32, er: f32, eg: f32, eb: f32) -> bool needs { sang.GpuHost } {
+    let g = fx_ground_geom(half_extent)
+    let mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(1u64)
+    mats.push(sang.GpuMaterial {
+        base_color: math.Vec4.ZERO,
+        emissive: math.Vec4.new(er, eg, eb, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 1.0f32,
+    })
+    let _ = sang.gpu_set_materials(mats.view_of())
+    sang.gpu_submit_mesh(g.0.view_of(), g.1.view_of(), sang.GPU_KEEP_MATERIAL)
+}
+
+fn fx_quad_xy(x0: f32, x1: f32, y0: f32, y1: f32, z: f32, mat: u32) -> (Vec<sang.GpuVertex>, Vec<u32>) {
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(4u64)
+    let n = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    verts.push(sang.GpuVertex { position: math.Vec3.new(x0, y0, z), normal: n, uv: math.Vec2.ZERO, material_index: mat })
+    verts.push(sang.GpuVertex { position: math.Vec3.new(x1, y0, z), normal: n, uv: math.Vec2.ZERO, material_index: mat })
+    verts.push(sang.GpuVertex { position: math.Vec3.new(x1, y1, z), normal: n, uv: math.Vec2.ZERO, material_index: mat })
+    verts.push(sang.GpuVertex { position: math.Vec3.new(x0, y1, z), normal: n, uv: math.Vec2.ZERO, material_index: mat })
+    let inds: Vec<u32> = Vec.with_capacity<u32>(6u64)
+    for v in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(v) }
+    (verts, inds)
+}
+
+fn fx_demo_forms(png_path: str, frames: u64, width: f32, height: f32) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let W = width
+    let H = height
+    let sh = ui.Window.open(W, H, "sang fx forms", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { return 3u8 }
+    defer sang.gpu_detach()
+    sang.gpu_hdr_set_enabled(true)
+    let cam = sang.Camera {
+        eye: math.Vec3.new(0.0f32, 4.6f32, 9.6f32),
+        target: math.Vec3.new(0.0f32, 1.1f32, 0.0f32),
+        up: math.Vec3.Y,
+        fov_y_rad: 0.8727f32,
+        z_near: 0.1f32,
+        z_far: 100.0f32,
+    }
+    let vp = sang.view_projection(cam, W, H)
+    let inv = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let add_sprites: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(8u64)
+    let pre_sprites: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(2u64)
+    let shapes = [sang.FX_SHAPE_HALO, sang.FX_SHAPE_SPARK, sang.FX_SHAPE_RING, sang.FX_SHAPE_SMOKE,
+                  sang.FX_SHAPE_FLAME, sang.FX_SHAPE_LIGHTNING, sang.FX_SHAPE_GLINT]
+    let colors = [
+        math.Vec3.new(0.20f32, 0.85f32, 2.10f32),
+        math.Vec3.new(2.10f32, 0.65f32, 0.15f32),
+        math.Vec3.new(0.30f32, 1.50f32, 2.00f32),
+        math.Vec3.new(0.34f32, 0.37f32, 0.44f32),
+        math.Vec3.new(2.40f32, 0.80f32, 0.12f32),
+        math.Vec3.new(1.40f32, 0.65f32, 2.40f32),
+        math.Vec3.new(1.80f32, 1.70f32, 2.00f32),
+    ]
+    for i in 0..7u64 {
+        let x = -4.5f32 + i.to_f32() * 1.5f32
+        let is_spark = shapes[i] == sang.FX_SHAPE_SPARK
+        let hw = if is_spark { 0.30f32 } else { 0.55f32 }
+        let hh = if is_spark { 0.82f32 } else { 0.55f32 }
+        let sp = sang.FxSprite {
+            position: math.Vec3.new(x, 3.1f32, -0.4f32),
+            half_size: math.Vec2.new(hw, hh),
+            rotation: 0.0f32,
+            color: colors[i],
+            alpha: if shapes[i] == sang.FX_SHAPE_SMOKE { 0.85f32 } else { 1.0f32 },
+            shape: shapes[i],
+            seed: 0.7f32 + i.to_f32() * 0.37f32,
+            orientation: sang.FX_ORIENT_BILLBOARD,
+            direction: math.Vec3.ZERO,
+        }
+        if shapes[i] == sang.FX_SHAPE_SMOKE { pre_sprites.push(sp) } else { add_sprites.push(sp) }
+    }
+    let add_decals: Vec<sang.FxDecal> = Vec.with_capacity<sang.FxDecal>(4u64)
+    let pre_decals: Vec<sang.FxDecal> = Vec.with_capacity<sang.FxDecal>(1u64)
+    let dshapes = [sang.FX_DECAL_DISK, sang.FX_DECAL_RING, sang.FX_DECAL_CONE, sang.FX_DECAL_LINE, sang.FX_DECAL_BURN]
+    let dcolors = [
+        math.Vec3.new(0.15f32, 1.00f32, 1.80f32),
+        math.Vec3.new(1.80f32, 0.15f32, 1.00f32),
+        math.Vec3.new(2.00f32, 0.65f32, 0.10f32),
+        math.Vec3.new(1.60f32, 1.30f32, 0.15f32),
+        math.Vec3.new(0.02f32, 0.015f32, 0.01f32),
+    ]
+    for i in 0..5u64 {
+        let x = -3.6f32 + i.to_f32() * 1.8f32
+        let fill = if dshapes[i] == sang.FX_DECAL_CONE { 0.8f32 } else { 1.0f32 }
+        let dc = sang.FxDecal {
+            position: math.Vec3.new(x, 0.0f32, 1.35f32),
+            half_size: math.Vec2.new(0.72f32, 0.72f32),
+            rotation: 0.0f32,
+            color: dcolors[i],
+            alpha: if dshapes[i] == sang.FX_DECAL_BURN { 0.9f32 } else { 1.0f32 },
+            shape: dshapes[i],
+            fill: fill,
+            seed: 1.3f32 + i.to_f32() * 0.21f32,
+        }
+        if dshapes[i] == sang.FX_DECAL_BURN { pre_decals.push(dc) } else { add_decals.push(dc) }
+    }
+    let trail: Vec<sang.FxRibbonPoint> = Vec.with_capacity<sang.FxRibbonPoint>(6u64)
+    for i in 0..6u64 {
+        let t = i.to_f32() / 5.0f32
+        trail.push(sang.FxRibbonPoint {
+            position: math.Vec3.new(-4.4f32 + t * 8.8f32, 1.75f32, 0.4f32),
+            width: 0.16f32 * (1.0f32 - 0.65f32 * t),
+            alpha: 0.95f32 * (1.0f32 - 0.7f32 * t),
+        })
+    }
+    let arc: Vec<sang.FxRibbonPoint> = Vec.with_capacity<sang.FxRibbonPoint>(9u64)
+    for i in 0..9u64 {
+        let t = i.to_f32() / 8.0f32
+        let yj = if i % 2u64 == 0u64 { 0.18f32 } else { -0.16f32 }
+        arc.push(sang.FxRibbonPoint {
+            position: math.Vec3.new(-3.2f32 + t * 6.4f32, 2.25f32 + yj, 0.7f32),
+            width: 0.07f32,
+            alpha: 0.85f32,
+        })
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let no_lights: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(0u64)
+    let f = 0u64
+    while f < frames {
+        sang.gpu_begin_frame()
+        sang.gpu_set_camera(cam, W, H)
+        sang.gpu_hdr_set_inv_view_proj(inv)
+        sang.gpu_hdr_set_clip_planes(0.1f32, 100.0f32)
+        let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+        sang.gpu_hdr_set_ambient(math.Vec3.new(0.3f32, 0.36f32, 0.48f32), 0.12f32)
+        sang.gpu_hdr_set_exposure(1.0f32)
+        sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+        sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 100.0f32)
+        sang.gpu_fx_set_orthographic(false)
+        sang.gpu_fx_set_soft_distance(0.5f32)
+        sang.gpu_fx_set_decal_offset(0.02f32)
+        sang.gpu_fx_set_cutout_enabled(false)
+        sang.gpu_fx_set_silhouette_enabled(false)
+        sang.gpu_set_clear_color(0.008f32, 0.010f32, 0.025f32, 1.0f32)
+        let _ = fx_submit_ground(30.0f32, 0.055f32, 0.060f32, 0.075f32)
+        let _ = sang.gpu_fx_submit_sprites(add_sprites.view_of(), true)
+        let _ = sang.gpu_fx_submit_sprites(pre_sprites.view_of(), false)
+        let _ = sang.gpu_fx_submit_decals(add_decals.view_of(), true)
+        let _ = sang.gpu_fx_submit_decals(pre_decals.view_of(), false)
+        let _ = sang.gpu_fx_submit_ribbon(trail.view_of(), math.Vec3.new(0.4f32, 1.5f32, 2.2f32), true)
+        let _ = sang.gpu_fx_submit_ribbon(arc.view_of(), math.Vec3.new(1.4f32, 0.5f32, 2.3f32), true)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        f += 1u64
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 {
+        let _ = print_out("fx.forms result: FAILED (erreur GPU ${err})\n")
+        return 6u8
+    }
+    let st = sang.gpu_fx_stats()
+    let _ = print_out("fx.stats sprites=${st.sprite_count} ribbons=${st.ribbon_count} segs=${st.ribbon_segment_count} decals=${st.decal_count} draws=${st.fx_draws} sprite_draws=${st.sprite_draws} ribbon_draws=${st.ribbon_draws} decal_draws=${st.decal_draws}\n")
+    if st.sprite_count != 7u64 || st.ribbon_count != 2u64 || st.ribbon_segment_count != 13u64 || st.decal_count != 5u64 || st.sprite_draws != 2u64 {
+        let _ = print_out("fx.forms result: FAILED (stats)\n")
+        return 6u8
+    }
+    if !png_path.is_empty() && !ui.Window.screenshot(sh, png_path) { return 5u8 }
+    let _ = print_out("fx.forms result: ok\n")
+    0u8
+}
+
+fn fx_cutout_mesh() -> (Vec<sang.GpuVertex>, Vec<u32>, Vec<sang.GpuMaterial>) {
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(12u64)
+    let inds: Vec<u32> = Vec.with_capacity<u32>(18u64)
+    let fg = fx_ground_geom(16.0f32)
+    for i in 0..fg.0.len() { verts.push(fg.0[i]) }
+    for i in 0..fg.1.len() { inds.push(fg.1[i]) }
+    let wall = fx_quad_xy(-3.0f32, 3.0f32, 0.0f32, 4.6f32, 3.0f32, 1u32)
+    for i in 0..wall.0.len() { verts.push(wall.0[i]) }
+    for i in 0..wall.1.len() { inds.push(4u32 + wall.1[i]) }
+    let player = fx_quad_xy(-0.45f32, 0.45f32, 0.25f32, 2.05f32, 0.0f32, 2u32)
+    for i in 0..player.0.len() { verts.push(player.0[i]) }
+    for i in 0..player.1.len() { inds.push(8u32 + player.1[i]) }
+    let mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(3u64)
+    mats.push(sang.GpuMaterial { base_color: math.Vec4.ZERO, emissive: math.Vec4.new(0.04f32, 0.045f32, 0.065f32, 1.0f32), metallic: 0.0f32, roughness: 1.0f32 })
+    mats.push(sang.GpuMaterial { base_color: math.Vec4.ZERO, emissive: math.Vec4.new(0.20f32, 0.14f32, 0.30f32, 1.0f32), metallic: 0.0f32, roughness: 1.0f32 })
+    mats.push(sang.GpuMaterial { base_color: math.Vec4.ZERO, emissive: math.Vec4.new(0.10f32, 1.10f32, 1.70f32, 1.0f32), metallic: 0.0f32, roughness: 1.0f32 })
+    (verts, inds, mats)
+}
+
+fn fx_demo_cutout(mode: str, png_path: str, frames: u64, width: f32, height: f32) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let W = width
+    let H = height
+    let sh = ui.Window.open(W, H, "sang fx cutout", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { return 3u8 }
+    defer sang.gpu_detach()
+    sang.gpu_hdr_set_enabled(true)
+    let target = math.Vec3.new(0.0f32, 1.25f32, 0.0f32)
+    let cam = sang.iso_camera(target, 11.0f32, 3.8f32)
+    let vp = sang.ortho_view_projection(cam, W, H)
+    let inv = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let view_dir = cam.eye.sub(cam.target).normalize_or_zero()
+    let mesh = fx_cutout_mesh()
+    let focus = math.Vec3.new(0.0f32, 1.15f32, 0.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let no_lights: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(0u64)
+    let cutout_on = mode == "cutout_on"
+    let sil_on = mode == "silhouette_on"
+    let f = 0u64
+    while f < frames {
+        sang.gpu_begin_frame()
+        sang.gpu_set_camera_ortho(cam, W, H)
+        sang.gpu_hdr_set_inv_view_proj(inv)
+        sang.gpu_hdr_set_clip_planes(cam.z_near, cam.z_far)
+        let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+        sang.gpu_hdr_set_ambient(math.Vec3.new(0.3f32, 0.36f32, 0.48f32), 0.12f32)
+        sang.gpu_hdr_set_exposure(1.0f32)
+        sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+        sang.gpu_fx_set_camera(view_dir, cam.z_near, cam.z_far)
+        sang.gpu_fx_set_orthographic(true)
+        sang.gpu_fx_set_soft_distance(0.5f32)
+        sang.gpu_fx_set_decal_offset(0.02f32)
+        sang.gpu_fx_set_cutout_enabled(cutout_on)
+        sang.gpu_fx_set_cutout(focus, 150.0f32, 35.0f32)
+        sang.gpu_fx_set_cutout_material(1u64, cutout_on)
+        sang.gpu_fx_set_cutout_material(0u64, false)
+        sang.gpu_fx_set_cutout_material(2u64, false)
+        sang.gpu_fx_set_silhouette_enabled(sil_on)
+        sang.gpu_fx_set_silhouette(math.Vec3.new(0.0f32, 1.15f32, 0.03f32), 0.72f32, 1.12f32, math.Vec3.new(0.15f32, 0.85f32, 1.0f32), 0.95f32)
+        sang.gpu_set_clear_color(0.010f32, 0.012f32, 0.030f32, 1.0f32)
+        let _ = sang.gpu_set_materials(mesh.2.view_of())
+        let _ = sang.gpu_submit_mesh(mesh.0.view_of(), mesh.1.view_of(), sang.GPU_KEEP_MATERIAL)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        f += 1u64
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 {
+        let _ = print_out("fx.cutout result: FAILED (erreur GPU ${err})\n")
+        return 6u8
+    }
+    let st = sang.gpu_fx_stats()
+    let dinfo = sang.gpu_draw_stats()
+    let _ = print_out("fx.cutout mode=${mode} cutout_active=${st.cutout_active} sil_draws=${st.silhouette_draws} draws=${dinfo.draws} bytes_frame=${dinfo.bytes_frame}\n")
+    if cutout_on && st.cutout_active != 1u64 {
+        let _ = print_out("fx.cutout result: FAILED (cutout_active)\n")
+        return 6u8
+    }
+    if sil_on && st.silhouette_draws != 1u64 {
+        let _ = print_out("fx.cutout result: FAILED (silhouette_draws)\n")
+        return 6u8
+    }
+    if !png_path.is_empty() && !ui.Window.screenshot(sh, png_path) { return 5u8 }
+    let _ = print_out("fx.cutout result: ok\n")
+    0u8
+}
+
+fn fx_readback_ok(name: str, got: (f32, f32, f32, f32), wr: f32, wg: f32, wb: f32, tol: f32) -> bool needs { std.sys.Stdio } {
+    let _ = print_out("fx.readback ${name} got=(${got.0}, ${got.1}, ${got.2}, ${got.3}) want=(${wr}, ${wg}, ${wb})\n")
+    (got.0 - wr).abs() <= tol && (got.1 - wg).abs() <= tol && (got.2 - wb).abs() <= tol
+}
+
+fn fx_demo_readback() -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let W = 640.0f32
+    let H = 480.0f32
+    let sh = ui.Window.open(W, H, "sang fx readback", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { return 3u8 }
+    defer sang.gpu_detach()
+    sang.gpu_hdr_set_enabled(true)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let no_lights: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(0u64)
+    let ok = true
+    // --- A) sprite additif halo sur fond noir ---
+    let cam1 = sang.ortho_camera(math.Vec3.new(0.0f32, 0.0f32, 5.0f32), math.Vec3.ZERO, math.Vec3.Y, 2.0f32, 0.1f32, 10.0f32)
+    let vp1 = sang.ortho_view_projection(cam1, W, H)
+    let inv1 = match math.Mat4.try_inverse(vp1) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(cam1, W, H)
+    sang.gpu_hdr_set_inv_view_proj(inv1)
+    sang.gpu_hdr_set_clip_planes(0.1f32, 10.0f32)
+    let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+    sang.gpu_hdr_set_ambient(math.Vec3.new(0.3f32, 0.36f32, 0.48f32), 0.12f32)
+    sang.gpu_hdr_set_exposure(1.0f32)
+    sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+    sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 10.0f32)
+    sang.gpu_fx_set_orthographic(true)
+    sang.gpu_fx_set_soft_distance(0.5f32)
+    sang.gpu_fx_set_decal_offset(0.02f32)
+    sang.gpu_fx_set_cutout_enabled(false)
+    sang.gpu_fx_set_silhouette_enabled(false)
+    sang.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let sprites: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(1u64)
+    sprites.push(sang.FxSprite {
+        position: math.Vec3.ZERO,
+        half_size: math.Vec2.new(1.0f32, 1.0f32),
+        rotation: 0.0f32,
+        color: math.Vec3.new(2.0f32, 1.0f32, 0.5f32),
+        alpha: 0.8f32,
+        shape: sang.FX_SHAPE_HALO,
+        seed: 0.7f32,
+        orientation: sang.FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    })
+    let _ = sang.gpu_fx_submit_sprites(sprites.view_of(), true)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let got_s = sang.gpu_hdr_debug_read_hdr_color(320u64, 240u64)
+    let pwx = (((320.0f32 + 0.5f32) / W) * 2.0f32 - 1.0f32) * (2.0f32 * W / H)
+    let pwy = (1.0f32 - ((240.0f32 + 0.5f32) / H) * 2.0f32) * 2.0f32
+    let ash = sang.fx_shape_alpha(sang.FX_SHAPE_HALO, pwx, pwy, 0.7f32) * 0.8f32
+    ok = ok && fx_readback_ok("sprite", got_s, 2.0f32 * ash, 1.0f32 * ash, 0.5f32 * ash, 0.03f32)
+
+    // --- A2) ordre documenté : prémultiplié d'abord (over), puis additif ---
+    // Soumission API volontairement inverse (add puis pre) : le renderer
+    // conserve l'ordre fixe premult → add. Attendu au centre :
+    // pre: rgb*a = (0.2,0.1,0.05) sur noir ; add: + (0.6,0.4,0.2) = (0.8,0.5,0.25).
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(cam1, W, H)
+    sang.gpu_hdr_set_inv_view_proj(inv1)
+    sang.gpu_hdr_set_clip_planes(0.1f32, 10.0f32)
+    let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+    sang.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 10.0f32)
+    sang.gpu_fx_set_orthographic(true)
+    sang.gpu_fx_set_cutout_enabled(false)
+    sang.gpu_fx_set_silhouette_enabled(false)
+    let ord_add: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(1u64)
+    ord_add.push(sang.FxSprite {
+        position: math.Vec3.ZERO,
+        half_size: math.Vec2.new(1.0f32, 1.0f32),
+        rotation: 0.0f32,
+        color: math.Vec3.new(0.6f32, 0.4f32, 0.2f32),
+        alpha: 1.0f32,
+        shape: sang.FX_SHAPE_HALO,
+        seed: 0.7f32,
+        orientation: sang.FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    })
+    let ord_pre: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(1u64)
+    ord_pre.push(sang.FxSprite {
+        position: math.Vec3.ZERO,
+        half_size: math.Vec2.new(1.0f32, 1.0f32),
+        rotation: 0.0f32,
+        color: math.Vec3.new(0.4f32, 0.2f32, 0.1f32),
+        alpha: 0.5f32,
+        shape: sang.FX_SHAPE_HALO,
+        seed: 0.7f32,
+        orientation: sang.FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    })
+    let _ = sang.gpu_fx_submit_sprites(ord_add.view_of(), true)
+    let _ = sang.gpu_fx_submit_sprites(ord_pre.view_of(), false)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let got_ord = sang.gpu_hdr_debug_read_hdr_color(320u64, 240u64)
+    ok = ok && fx_readback_ok("order_pre_then_add", got_ord, 0.8f32, 0.5f32, 0.25f32, 0.04f32)
+
+    // --- B) décalque additif disque sur sol noir ---
+    let cam2 = sang.ortho_camera(math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.ZERO, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), 2.0f32, 0.1f32, 20.0f32)
+    let vp2 = sang.ortho_view_projection(cam2, W, H)
+    let inv2 = match math.Mat4.try_inverse(vp2) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(cam2, W, H)
+    sang.gpu_hdr_set_inv_view_proj(inv2)
+    sang.gpu_hdr_set_clip_planes(0.1f32, 20.0f32)
+    let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+    sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.1f32, 20.0f32)
+    sang.gpu_fx_set_orthographic(true)
+    sang.gpu_fx_set_decal_offset(0.02f32)
+    sang.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let _ = fx_submit_ground(8.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let decals: Vec<sang.FxDecal> = Vec.with_capacity<sang.FxDecal>(1u64)
+    decals.push(sang.FxDecal {
+        position: math.Vec3.ZERO,
+        half_size: math.Vec2.new(1.2f32, 1.2f32),
+        rotation: 0.0f32,
+        color: math.Vec3.new(0.5f32, 0.25f32, 0.1f32),
+        alpha: 1.0f32,
+        shape: sang.FX_DECAL_DISK,
+        fill: 1.0f32,
+        seed: 0.0f32,
+    })
+    let _ = sang.gpu_fx_submit_decals(decals.view_of(), true)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let got_d = sang.gpu_hdr_debug_read_hdr_color(320u64, 240u64)
+    ok = ok && fx_readback_ok("decal", got_d, 0.5f32, 0.25f32, 0.1f32, 0.04f32)
+
+    // --- C) découpe d'occlusion : mur vert (mat 1) devant focus, fond magenta ---
+    let wall = fx_quad_xy(-4.0f32, 4.0f32, -3.0f32, 3.0f32, 0.0f32, 1u32)
+    let wmats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(2u64)
+    wmats.push(sang.GpuMaterial { base_color: math.Vec4.ZERO, emissive: math.Vec4.ZERO, metallic: 0.0f32, roughness: 1.0f32 })
+    wmats.push(sang.GpuMaterial { base_color: math.Vec4.ZERO, emissive: math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32), metallic: 0.0f32, roughness: 1.0f32 })
+    let run_wall = true
+    if run_wall {
+        // C1 : découpe OFF → mur visible (vert).
+        sang.gpu_begin_frame()
+        sang.gpu_set_camera_ortho(cam1, W, H)
+        sang.gpu_hdr_set_inv_view_proj(inv1)
+        sang.gpu_hdr_set_clip_planes(0.1f32, 10.0f32)
+        let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+        sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 10.0f32)
+        sang.gpu_fx_set_orthographic(true)
+        sang.gpu_fx_set_cutout_enabled(false)
+        sang.gpu_fx_set_cutout_material(1u64, false)
+        sang.gpu_set_clear_color(0.2f32, 0.0f32, 0.2f32, 1.0f32)
+        let _ = sang.gpu_set_materials(wmats.view_of())
+        let _ = sang.gpu_submit_mesh(wall.0.view_of(), wall.1.view_of(), sang.GPU_KEEP_MATERIAL)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let got_off = sang.gpu_hdr_debug_read_hdr_color(320u64, 240u64)
+        ok = ok && fx_readback_ok("cutout_off", got_off, 0.0f32, 1.0f32, 0.0f32, 0.04f32)
+        // C2 : découpe ON + matériau 1 opt-in, focus derrière le mur → mur retiré,
+        // fond magenta visible.
+        sang.gpu_begin_frame()
+        sang.gpu_set_camera_ortho(cam1, W, H)
+        sang.gpu_hdr_set_inv_view_proj(inv1)
+        sang.gpu_hdr_set_clip_planes(0.1f32, 10.0f32)
+        let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+        sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 10.0f32)
+        sang.gpu_fx_set_orthographic(true)
+        sang.gpu_fx_set_cutout_enabled(true)
+        sang.gpu_fx_set_cutout(math.Vec3.new(0.0f32, 0.0f32, -1.0f32), 1000.0f32, 0.0f32)
+        sang.gpu_fx_set_cutout_material(1u64, true)
+        sang.gpu_set_clear_color(0.2f32, 0.0f32, 0.2f32, 1.0f32)
+        let _ = sang.gpu_set_materials(wmats.view_of())
+        let _ = sang.gpu_submit_mesh(wall.0.view_of(), wall.1.view_of(), sang.GPU_KEEP_MATERIAL)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let got_hole = sang.gpu_hdr_debug_read_hdr_color(320u64, 240u64)
+        let dbg = sang.gpu_fx_stats()
+        let dbi = sang.gpu_fx_info()
+        ok = ok && fx_readback_ok("cutout_hole", got_hole, 0.2f32, 0.0f32, 0.2f32, 0.04f32)
+        // C3 : découpe ON mais matériau NON opt-in → mur conservé (vert).
+        sang.gpu_begin_frame()
+        sang.gpu_set_camera_ortho(cam1, W, H)
+        sang.gpu_hdr_set_inv_view_proj(inv1)
+        sang.gpu_hdr_set_clip_planes(0.1f32, 10.0f32)
+        let _ = sang.gpu_hdr_set_lights(no_lights.view_of())
+        sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 10.0f32)
+        sang.gpu_fx_set_orthographic(true)
+        sang.gpu_fx_set_cutout_enabled(true)
+        sang.gpu_fx_set_cutout(math.Vec3.new(0.0f32, 0.0f32, -1.0f32), 1000.0f32, 0.0f32)
+        sang.gpu_fx_set_cutout_material(1u64, false)
+        sang.gpu_set_clear_color(0.2f32, 0.0f32, 0.2f32, 1.0f32)
+        let _ = sang.gpu_set_materials(wmats.view_of())
+        let _ = sang.gpu_submit_mesh(wall.0.view_of(), wall.1.view_of(), sang.GPU_KEEP_MATERIAL)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let got_keep = sang.gpu_hdr_debug_read_hdr_color(320u64, 240u64)
+        ok = ok && fx_readback_ok("cutout_not_opted", got_keep, 0.0f32, 1.0f32, 0.0f32, 0.04f32)
+    }
+    if !ok {
+        let _ = print_out("fx.readback result: FAILED\n")
+        return 6u8
+    }
+    let _ = print_out("fx.readback result: ok\n")
+    0u8
+}
+
+fn fx_demo_bench(on: bool, model_path: str, frames: u64, width: f32, height: f32) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    let W = width
+    let H = height
+    let path = if model_path.is_empty() { "assets/models/cyborg-rig.glb" } else { model_path }
+    let scene = try { sang.glb_load_rigged_scene_file(path)? } catch {
+        err => {
+            let _ = print_out("viewer: fx bench — chargement: ${sang.glb_error_message(err)}\n")
+            return 1u8
+        },
+    }
+    let data = try { sang.gpu_model_build(scene)? } catch {
+        err => {
+            let _ = print_out("viewer: fx bench — build: ${sang.glb_error_message(err)}\n")
+            return 1u8
+        },
+    }
+    let sh = ui.Window.open(W, H, "sang fx bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { return 3u8 }
+    defer sang.gpu_detach()
+    let model_id = sang.gpu_upload_model(data)
+    if model_id == 0u64 { return 3u8 }
+    defer sang.gpu_free_model(model_id)
+    sang.gpu_hdr_set_enabled(true)
+    if !on {
+        // bench_off : timings sans FX (même scène/caméra).
+        let _ = sang.gpu_timing_set_enabled(true)
+    } else {
+        let _ = sang.gpu_timing_set_enabled(true)
+    }
+    let cam = hdr_camera()
+    let vp = sang.view_projection(cam, W, H)
+    let inv = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let lights = hdr_rig_lights("all")
+    let pose = try { sang.glb_rigged_scene_pose_clip_at(scene, 0u64, 0.4f32 * scene.animations[0u64].duration)? } catch { _ => return 1u8 }
+    let tr = sang.ModelTransform { position: math.Vec3.ZERO, yaw: 0.6f32, scale: 1.0f32, tint: ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 } }
+    let trm = sang.model_matrix(tr)
+    // Données FX 2000 sprites (1600 add + 400 prémult), 20 rubans (8 pts), 20 décalques.
+    let sp_add: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(1600u64)
+    let sp_pre: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(400u64)
+    for i in 0..2000u64 {
+        let fi = i.to_f32()
+        let shape = i % 7u64
+        let sp = sang.FxSprite {
+            position: math.Vec3.new(-1.9f32 + 3.8f32 * fx_frac(fi * 0.173f32 + 0.07f32),
+                                    0.2f32 + 2.4f32 * fx_frac(fi * 0.317f32 + 0.11f32),
+                                    -0.8f32 + 1.6f32 * fx_frac(fi * 0.531f32 + 0.23f32)),
+            half_size: math.Vec2.new(0.12f32 + 0.14f32 * fx_frac(fi * 0.71f32), 0.12f32 + 0.16f32 * fx_frac(fi * 0.43f32)),
+            rotation: fi * 0.37f32,
+            color: math.Vec3.new(0.4f32 + 1.6f32 * fx_frac(fi * 0.19f32),
+                                 0.4f32 + 1.2f32 * fx_frac(fi * 0.29f32),
+                                 0.6f32 + 1.6f32 * fx_frac(fi * 0.41f32)),
+            alpha: 0.45f32 + 0.45f32 * fx_frac(fi * 0.61f32),
+            shape: shape.to_u32(),
+            seed: fi * 0.13f32,
+            orientation: sang.FX_ORIENT_BILLBOARD,
+            direction: math.Vec3.ZERO,
+        }
+        if shape == sang.FX_SHAPE_SMOKE { sp_pre.push(sp) } else { sp_add.push(sp) }
+    }
+    let ribbons: Vec<Vec<sang.FxRibbonPoint>> = Vec.with_capacity<Vec<sang.FxRibbonPoint>>(20u64)
+    for r in 0..20u64 {
+        let pts: Vec<sang.FxRibbonPoint> = Vec.with_capacity<sang.FxRibbonPoint>(8u64)
+        let fr = r.to_f32()
+        for k in 0..8u64 {
+            let t = k.to_f32() / 7.0f32
+            pts.push(sang.FxRibbonPoint {
+                position: math.Vec3.new(-1.6f32 + fr * 0.15f32 + t * 1.4f32,
+                                        0.3f32 + 0.15f32 * fr + 0.25f32 * fx_frac(fr * 0.5f32 + t * 3.1f32),
+                                        -0.5f32 + t * 0.6f32),
+                width: 0.08f32 * (1.0f32 - 0.5f32 * t),
+                alpha: 0.85f32 * (1.0f32 - 0.6f32 * t),
+            })
+        }
+        ribbons.push(pts)
+    }
+    let decals: Vec<sang.FxDecal> = Vec.with_capacity<sang.FxDecal>(20u64)
+    for i in 0..20u64 {
+        let fi = i.to_f32()
+        decals.push(sang.FxDecal {
+            position: math.Vec3.new(-1.8f32 + 3.6f32 * fx_frac(fi * 0.37f32 + 0.13f32), 0.0f32,
+                                    -0.8f32 + 2.0f32 * fx_frac(fi * 0.53f32 + 0.27f32)),
+            half_size: math.Vec2.new(0.35f32 + 0.35f32 * fx_frac(fi * 0.27f32), 0.35f32 + 0.35f32 * fx_frac(fi * 0.31f32)),
+            rotation: fi * 0.41f32,
+            color: math.Vec3.new(0.5f32 + 1.2f32 * fx_frac(fi * 0.21f32), 0.4f32 + 0.8f32 * fx_frac(fi * 0.33f32), 0.5f32),
+            alpha: 0.7f32,
+            shape: (i % 5u64).to_u32(),
+            fill: 1.0f32,
+            seed: fi * 0.17f32,
+        })
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let ts_shadow: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_gbuf: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_light: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_comp: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_total: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let f = 0u64
+    while f < frames {
+        sang.gpu_begin_frame()
+        sang.gpu_set_camera(cam, W, H)
+        sang.gpu_hdr_set_inv_view_proj(inv)
+        sang.gpu_hdr_set_clip_planes(0.1f32, 50.0f32)
+        let _ = sang.gpu_hdr_set_lights(lights.view_of())
+        sang.gpu_hdr_set_ambient(math.Vec3.new(0.30f32, 0.36f32, 0.48f32), 0.12f32)
+        sang.gpu_hdr_set_exposure(1.0f32)
+        sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+        sang.gpu_fx_set_camera(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 0.1f32, 50.0f32)
+        sang.gpu_fx_set_orthographic(false)
+        sang.gpu_fx_set_soft_distance(0.5f32)
+        sang.gpu_fx_set_decal_offset(0.02f32)
+        sang.gpu_fx_set_cutout_enabled(false)
+        sang.gpu_fx_set_silhouette_enabled(false)
+        sang.gpu_set_clear_color(0.02f32, 0.025f32, 0.04f32, 1.0f32)
+        let _ = fx_submit_ground(30.0f32, 0.035f32, 0.04f32, 0.06f32)
+        let _ = sang.gpu_submit_instance(model_id, trm, tr.tint, pose.joint_palette.view_of())
+        if on {
+            let _ = sang.gpu_fx_submit_sprites(sp_add.view_of(), true)
+            let _ = sang.gpu_fx_submit_sprites(sp_pre.view_of(), false)
+            for r in 0..20u64 {
+                let _ = sang.gpu_fx_submit_ribbon(ribbons[r].view_of(), math.Vec3.new(0.4f32, 1.2f32, 2.2f32), true)
+            }
+            let _ = sang.gpu_fx_submit_decals(decals.view_of(), true)
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        f += 1u64
+        if f >= 20u64 && (f % 20u64) == 0u64 {
+            if sang.gpu_timing_read() {
+                let ns = sang.gpu_timing_pass_ns()
+                ts_shadow.push(ns.shadow_ns)
+                ts_gbuf.push(ns.gbuffer_ns)
+                ts_light.push(ns.lighting_ns)
+                ts_comp.push(ns.composite_ns)
+                ts_total.push(ns.total_ns)
+            }
+        }
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 {
+        let _ = print_out("fx.bench result: FAILED (erreur GPU ${err})\n")
+        return 6u8
+    }
+    if on {
+        let st = sang.gpu_fx_stats()
+        let _ = print_out("fx.bench stats sprites=${st.sprite_count} ribbons=${st.ribbon_count} segs=${st.ribbon_segment_count} decals=${st.decal_count} draws=${st.fx_draws} sprite_draws=${st.sprite_draws} overflow=${st.overflow}\n")
+        if st.sprite_count != 2000u64 || st.ribbon_count != 20u64 || st.decal_count != 20u64 || st.sprite_draws != 2u64 || st.overflow != 0u64 {
+            let _ = print_out("fx.bench result: FAILED (stats)\n")
+            return 6u8
+        }
+    }
+    let tinfo = sang.gpu_timing_info()
+    let nsamp = ts_total.len()
+    let _ = print_out("gpu.timing supported=${tinfo.supported} ready=${tinfo.ready} period_ns=${tinfo.period_ns} samples=${nsamp}\n")
+    if nsamp == 0u64 || tinfo.supported == 0u64 {
+        let _ = print_out("fx.bench result: FAILED (timestamps)\n")
+        return 6u8
+    }
+    let p50t = sang.gpu_timing_percentile(ts_total.view_of(), 50.0f32)
+    let _ = print_out("gpu.timing total_ns min=${sang.gpu_timing_percentile(ts_total.view_of(), 0.0f32)} p50=${p50t} p95=${sang.gpu_timing_percentile(ts_total.view_of(), 95.0f32)} max=${sang.gpu_timing_percentile(ts_total.view_of(), 100.0f32)}\n")
+    let _ = print_out("gpu.timing shadow_ns p50=${sang.gpu_timing_percentile(ts_shadow.view_of(), 50.0f32)} gbuffer_ns p50=${sang.gpu_timing_percentile(ts_gbuf.view_of(), 50.0f32)} lighting_ns p50=${sang.gpu_timing_percentile(ts_light.view_of(), 50.0f32)} composite_ns p50=${sang.gpu_timing_percentile(ts_comp.view_of(), 50.0f32)}\n")
+    let _ = print_out("fx.bench result: ok\n")
+    0u8
+}
+
+pub fn run_fx_demo(mode: str, model_path: str, png_path: str, frames: u64, width: f32, height: f32) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    if mode == "forms" { return fx_demo_forms(png_path, frames, width, height) }
+    if mode == "cutout_off" || mode == "cutout_on" || mode == "silhouette_on" {
+        return fx_demo_cutout(mode, png_path, frames, width, height)
+    }
+    if mode == "readback" { return fx_demo_readback() }
+    if mode == "bench_off" { return fx_demo_bench(false, model_path, frames, width, height) }
+    if mode == "bench_on" { return fx_demo_bench(true, model_path, frames, width, height) }
+    let _ = print_out("viewer: --fx-mode inconnu (forms|cutout_off|cutout_on|silhouette_on|readback|bench_off|bench_on)\n")
+    2u8
+}

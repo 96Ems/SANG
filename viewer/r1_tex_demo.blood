@@ -1,0 +1,464 @@
+namespace sang_viewer
+
+// ============================================================================
+// r1_tex_demo — R6 R4/R5 : démo du chemin R1 (forward, gpu_submit_mesh)
+// TEXTURÉ. Première utilisatrice de sang.gpu_set_material_textures (aucun
+// appelant avant R6) : elle exerce aussi la clé de bind group R1 à trois
+// champs (config_version / tex_generation / material_count, correctif R1).
+//
+// Scène : 8 quads à z = 0, caméra perspective de depth_demo (eye (0,0,5),
+// fov 60°, 960×600), ambient = 1.0, metallic = 0, emissive = 0. Le shader R1
+// texturé rend alors EXACTEMENT :
+//     lit = base_color.rgb × tex(uv)        (linéaire)
+// encodé sRGB par la target du host : sRGB(0.5) ≈ 188, sRGB(1.0) = 255.
+// Les sondes de pixels sont donc prédictibles à l'octet près.
+//
+// Quads (tous normale (0,0,1), UV inset pour éviter les bords de texels) :
+//   Q0 orientation V   : texture 4×4 lignes 0-1 ROUGES / 2-3 BLEUES, v0 = 0.125
+//                        au coin HAUT du quad → haut rouge, bas bleu. Si V était
+//                        inversé, ce serait l'inverse : sonde discriminante.
+//   Q1 wrap REPEAT     : texture 4×4 colonnes 0-1 VERTES / 2-3 JAUNES, u ∈
+//                        [-0.25, 1.25] ; sonde à u = -0.125 (8,33 % de la
+//                        largeur) → REPEAT enveloppe vers 0.875 = centre du
+//                        texel 3 → JAUNE.
+//   Q2 wrap CLAMP      : même texture et mêmes UV, sampler CLAMP_TO_EDGE ;
+//                        même sonde → clamp à u = 0 → colonne 0 → VERT.
+//                        Q1 ≠ Q2 prouve que le mode de wrap est honoré.
+//   Q3 facteur × 0.5   : texture blanche 4×4, base_color (0.5,0.5,0.5) → 188.
+//   Q4 facteur × 1.0   : même texture, base_color (1,1,1) → 255.
+//                        Q3/Q4 prouvent la multiplication texture × facteur.
+//   Q5 LOD minifié     : damier 64×64 à carreaux 1 texel, quad ~32 px →
+//                        lod = log2(64 × 0.96/32) ≈ 0.94 → mip 1 (gris
+//                        uniforme 0.5 linéaire) → sonde grise ≈ 188, variance
+//                        faible (max-min ≤ 60).
+//   Q6 LOD agrandi     : même damier, quad ~208 px → lod clampé à 0 →
+//                        carreaux nets noir/blanc (max-min ≥ 200).
+//   Q7 slot NONE       : base_color orange (1.0, 0.5, 0.0), slot NONE →
+//                        sample_base_color rend (1,1,1) → orange pur
+//                        (255, 188, 0) : fallback EXPLICITE, aucune fausse
+//                        texture, bit-identique au chemin sans textures.
+//
+// A/B : SANS --textures, le pipeline R1 non texturé rend base_color seul
+// (Q0 blanc au lieu de rouge/bleu) → les sondes ÉCHOUENT (rc 6) et le PNG
+// diffère : la réussite du run --textures prouve l'échantillonnage réel,
+// pas un rendu de facteurs.
+// ============================================================================
+
+/// Layout monde (z = 0) + UV d'un quad de la démo. (u0, v0) au coin
+/// HAUT-GAUCHE monde (x0, y1), (u1, v1) au coin BAS-DROIT (x1, y0).
+struct R1TSpec {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    u0: f32
+    v0: f32
+    u1: f32
+    v1: f32
+    mat: u32
+}
+
+fn r1t_specs() -> Vec<R1TSpec> {
+    let s: Vec<R1TSpec> = Vec.with_capacity<R1TSpec>(8u64)
+    // Q0 orientation V (mat 0 = blanc, slot 0 = texture V).
+    s.push(R1TSpec { x0: -4.3f32, y0: 0.6f32, x1: -3.1f32, y1: 1.8f32, u0: 0.125f32, v0: 0.125f32, u1: 0.875f32, v1: 0.875f32, mat: 0u32 })
+    // Q1 wrap REPEAT (mat 1 = blanc, slot 1).
+    s.push(R1TSpec { x0: -2.8f32, y0: 0.6f32, x1: -1.6f32, y1: 1.8f32, u0: -0.25f32, v0: 0.125f32, u1: 1.25f32, v1: 0.875f32, mat: 1u32 })
+    // Q2 wrap CLAMP (mat 2 = blanc, slot 2) — mêmes UV que Q1.
+    s.push(R1TSpec { x0: -1.3f32, y0: 0.6f32, x1: -0.1f32, y1: 1.8f32, u0: -0.25f32, v0: 0.125f32, u1: 1.25f32, v1: 0.875f32, mat: 2u32 })
+    // Q3 facteur 0.5 (mat 3, slot 3 = texture blanche).
+    s.push(R1TSpec { x0: 0.2f32, y0: 0.6f32, x1: 1.4f32, y1: 1.8f32, u0: 0.125f32, v0: 0.125f32, u1: 0.875f32, v1: 0.875f32, mat: 3u32 })
+    // Q4 facteur 1.0 (mat 4 = blanc, slot 3 partagé).
+    s.push(R1TSpec { x0: 1.7f32, y0: 0.6f32, x1: 2.9f32, y1: 1.8f32, u0: 0.125f32, v0: 0.125f32, u1: 0.875f32, v1: 0.875f32, mat: 4u32 })
+    // Q5 LOD minifié ~32 px (mat 5 = blanc, slot 4 = damier).
+    s.push(R1TSpec { x0: -4.3f32, y0: -1.8f32, x1: -3.99f32, y1: -1.49f32, u0: 0.02f32, v0: 0.02f32, u1: 0.98f32, v1: 0.98f32, mat: 5u32 })
+    // Q6 LOD agrandi ~208 px (mat 6 = blanc, slot 4 partagé).
+    s.push(R1TSpec { x0: -3.5f32, y0: -1.8f32, x1: -1.5f32, y1: 0.2f32, u0: 0.02f32, v0: 0.02f32, u1: 0.98f32, v1: 0.98f32, mat: 6u32 })
+    // Q7 slot NONE (mat 7 = orange, aucun slot).
+    s.push(R1TSpec { x0: 2.0f32, y0: -1.8f32, x1: 3.2f32, y1: -0.6f32, u0: 0.125f32, v0: 0.125f32, u1: 0.875f32, v1: 0.875f32, mat: 7u32 })
+    s
+}
+
+/// Sampler de la démo : mag LINEAR, min LINEAR_MIPMAP_LINEAR (trilinéaire),
+/// wrap_s choisi, wrap_t CLAMP.
+fn r1t_sampler(wrap_s: u64) -> sang.GlbSamplerInfo {
+    sang.GlbSamplerInfo {
+        mag_filter: sang.GLB_FILTER_LINEAR,
+        min_filter: sang.GLB_FILTER_LINEAR_MIPMAP_LINEAR,
+        wrap_s: wrap_s,
+        wrap_t: sang.GLB_WRAP_CLAMP_TO_EDGE,
+    }
+}
+
+/// Texture 4×4 : lignes 0-1 ROUGES (255,0,0), lignes 2-3 BLEUES (0,0,255).
+/// RGB8 row-major top-down (convention encode_png_rgb / libpng).
+fn r1t_tex_v() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            if y < 2u64 {
+                px.push(255u8)
+                px.push(0u8)
+                px.push(0u8)
+            } else {
+                px.push(0u8)
+                px.push(0u8)
+                px.push(255u8)
+            }
+        }
+    }
+    sang.encode_png_rgb(4u64, 4u64, px.view_of())
+}
+
+/// Texture 4×4 : colonnes 0-1 VERTES (0,255,0), colonnes 2-3 JAUNES (255,255,0).
+fn r1t_tex_wrap() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            if x < 2u64 {
+                px.push(0u8)
+                px.push(255u8)
+                px.push(0u8)
+            } else {
+                px.push(255u8)
+                px.push(255u8)
+                px.push(0u8)
+            }
+        }
+    }
+    sang.encode_png_rgb(4u64, 4u64, px.view_of())
+}
+
+/// Texture 4×4 entièrement BLANCHE (255,255,255).
+fn r1t_tex_white() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            px.push(255u8)
+            px.push(255u8)
+            px.push(255u8)
+        }
+    }
+    sang.encode_png_rgb(4u64, 4u64, px.view_of())
+}
+
+/// Damier 64×64 à carreaux 1 texel : (x+y) pair → blanc, impair → noir.
+/// Le mip 1 (box 2×2 en linéaire) est un GRIS UNIFORME 0.5 → sonde LOD.
+fn r1t_tex_check() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(64u64 * 64u64 * 3u64)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let v = if (x + y) % 2u64 == 0u64 { 255u8 } else { 0u8 }
+            px.push(v)
+            px.push(v)
+            px.push(v)
+        }
+    }
+    sang.encode_png_rgb(64u64, 64u64, px.view_of())
+}
+
+/// Matériau R1 de la démo : base_color donnée, emissive nulle, metallic 0,
+/// roughness 1 → avec ambient = 1 le shader rend base_color × tex exactement.
+fn r1t_mat(r: f32, g: f32, b: f32) -> sang.GpuMaterial {
+    sang.GpuMaterial {
+        base_color: math.Vec4.new(r, g, b, 1.0f32),
+        emissive: math.Vec4.ZERO,
+        metallic: 0.0f32,
+        roughness: 1.0f32,
+    }
+}
+
+/// Mesh (2 triangles CCW, même winding que depth_demo) d'un quad de la démo.
+fn r1t_mesh(sp: R1TSpec) -> DemoMesh {
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(4u64)
+    verts.push(sang.GpuVertex { position: math.Vec3.new(sp.x0, sp.y1, 0.0f32), normal: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), uv: math.Vec2.new(sp.u0, sp.v0), material_index: sp.mat })
+    verts.push(sang.GpuVertex { position: math.Vec3.new(sp.x0, sp.y0, 0.0f32), normal: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), uv: math.Vec2.new(sp.u0, sp.v1), material_index: sp.mat })
+    verts.push(sang.GpuVertex { position: math.Vec3.new(sp.x1, sp.y0, 0.0f32), normal: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), uv: math.Vec2.new(sp.u1, sp.v1), material_index: sp.mat })
+    verts.push(sang.GpuVertex { position: math.Vec3.new(sp.x1, sp.y1, 0.0f32), normal: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), uv: math.Vec2.new(sp.u1, sp.v0), material_index: sp.mat })
+    let indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    DemoMesh { verts: verts, indices: indices }
+}
+
+/// Projection monde (z = 0) → écran (pixels, y vers le bas).
+fn r1t_screen(vp: math.Mat4, x: f32, y: f32, W: f32, H: f32) -> math.Vec2 {
+    let c = vp.mul_vec4(math.Vec3.new(x, y, 0.0f32).extend(1.0f32))
+    sang.clip_to_screen(c, W, H)
+}
+
+/// Moyenne RGB (0..255) d'un carré de rayon `rad` autour de (cx, cy) dans le
+/// readback BGRA8. Bornes clampées à l'image.
+fn r1t_region_mean(buf: [u8], w: u64, h: u64, cx: u64, cy: u64, rad: u64) -> (u64, u64, u64) {
+    let x0 = if cx > rad { cx - rad } else { 0u64 }
+    let y0 = if cy > rad { cy - rad } else { 0u64 }
+    let x1 = if cx + rad + 1u64 < w { cx + rad + 1u64 } else { w }
+    let y1 = if cy + rad + 1u64 < h { cy + rad + 1u64 } else { h }
+    let sr = 0u64
+    let sg = 0u64
+    let sb = 0u64
+    let cnt = 0u64
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let off = (yy * w + xx) * 4u64
+            sb += buf[off].to_u64()
+            sg += buf[off + 1u64].to_u64()
+            sr += buf[off + 2u64].to_u64()
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 { return (0u64, 0u64, 0u64) }
+    (sr / cnt, sg / cnt, sb / cnt)
+}
+
+/// Min/max du canal R sur un rectangle du readback BGRA8 (bornes clampées).
+fn r1t_region_minmax_r(buf: [u8], w: u64, h: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> (u64, u64) {
+    let ax0 = if x0 < w { x0 } else { 0u64 }
+    let ay0 = if y0 < h { y0 } else { 0u64 }
+    let ax1 = if x1 < w { x1 } else { w }
+    let ay1 = if y1 < h { y1 } else { h }
+    let mn = 255u64
+    let mx = 0u64
+    for yy in ay0..ay1 {
+        for xx in ax0..ax1 {
+            let off = (yy * w + xx) * 4u64
+            let r = buf[off + 2u64].to_u64()
+            if r < mn { mn = r }
+            if r > mx { mx = r }
+        }
+    }
+    (mn, mx)
+}
+
+/// Imprime une sonde et rend son verdict (vrai = conforme).
+fn r1t_report(name: str, ok: bool, detail: str) -> bool needs { std.sys.Stdio } {
+    let verdict = if ok { "ok" } else { "MISMATCH" }
+    let _ = print_out("probe ${name} ${detail} ${verdict}\n")
+    ok
+}
+
+/// Sondes de pixels de la démo R1 texturée. Rend vrai si TOUTES passent.
+fn r1t_probes(sh: ui.Window, vp: math.Mat4, W: f32, H: f32) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let size = ui.Window.pixel_size(sh)
+    let w = size.w.to_u64()
+    let h = size.h.to_u64()
+    if w == 0u64 || h == 0u64 {
+        let _ = print_out("r1tex probes: cible sans pixels\n")
+        return false
+    }
+    let total = w * h * 4u64
+    let buf = std.buf.filled<u8>(total, 0u8)
+    let sl: [u8] = std.buf.slice_u8_mut(mut buf, 0u64, total)
+    let n = ui.Window.read_pixels(sh, mut sl)
+    if n < total {
+        let _ = print_out("r1tex probes: read_pixels incomplet (${n} < ${total})\n")
+        return false
+    }
+    let ro: [u8] = buf.view_of()
+    let specs = r1t_specs()
+    let all_ok = true
+
+    // --- Q0 : orientation V — haut du quad ROUGE, bas BLEU ---
+    let q0 = specs[0u64]
+    let a0 = r1t_screen(vp, q0.x0, q0.y1, W, H)
+    let b0 = r1t_screen(vp, q0.x0, q0.y0, W, H)
+    let c0 = r1t_screen(vp, q0.x1, q0.y1, W, H)
+    let cx0 = ((a0.x + c0.x) * 0.5f32).to_u64()
+    let yt0 = (a0.y + (b0.y - a0.y) * 0.25f32).to_u64()
+    let yb0 = (a0.y + (b0.y - a0.y) * 0.75f32).to_u64()
+    let mt = r1t_region_mean(ro, w, h, cx0, yt0, 4u64)
+    let ok = mt.0 > 150u64 && mt.1 < 100u64 && mt.2 < 100u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q0.v_top", ok, "rgb=(${mt.0}, ${mt.1}, ${mt.2}) expect=rouge (R>150, G<100, B<100)")
+    let mb = r1t_region_mean(ro, w, h, cx0, yb0, 4u64)
+    let ok = mb.2 > 150u64 && mb.0 < 100u64 && mb.1 < 100u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q0.v_bottom", ok, "rgb=(${mb.0}, ${mb.1}, ${mb.2}) expect=bleu (B>150, R<100, G<100)")
+
+    // --- Q1/Q2 : wrap REPEAT vs CLAMP à u = -0.125 (8,33 % de la largeur) ---
+    let q1 = specs[1u64]
+    let a1 = r1t_screen(vp, q1.x0, q1.y1, W, H)
+    let b1 = r1t_screen(vp, q1.x0, q1.y0, W, H)
+    let c1 = r1t_screen(vp, q1.x1, q1.y1, W, H)
+    let xw1 = (a1.x + (c1.x - a1.x) * 0.0833f32).to_u64()
+    let yw1 = ((a1.y + b1.y) * 0.5f32).to_u64()
+    let m1 = r1t_region_mean(ro, w, h, xw1, yw1, 3u64)
+    let ok = m1.0 > 150u64 && m1.1 > 150u64 && m1.2 < 100u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q1.wrap_repeat", ok, "rgb=(${m1.0}, ${m1.1}, ${m1.2}) expect=jaune (R>150, G>150, B<100) — u=-0.125 enveloppé vers 0.875")
+    let q2 = specs[2u64]
+    let a2 = r1t_screen(vp, q2.x0, q2.y1, W, H)
+    let b2 = r1t_screen(vp, q2.x0, q2.y0, W, H)
+    let c2 = r1t_screen(vp, q2.x1, q2.y1, W, H)
+    let xw2 = (a2.x + (c2.x - a2.x) * 0.0833f32).to_u64()
+    let yw2 = ((a2.y + b2.y) * 0.5f32).to_u64()
+    let m2 = r1t_region_mean(ro, w, h, xw2, yw2, 3u64)
+    let ok = m2.1 > 150u64 && m2.0 < 100u64 && m2.2 < 100u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q2.wrap_clamp", ok, "rgb=(${m2.0}, ${m2.1}, ${m2.2}) expect=vert (G>150, R<100, B<100) — u=-0.125 clampé à 0")
+
+    // --- Q3/Q4 : multiplication texture × baseColorFactor ---
+    let q3 = specs[3u64]
+    let a3 = r1t_screen(vp, q3.x0, q3.y1, W, H)
+    let b3 = r1t_screen(vp, q3.x0, q3.y0, W, H)
+    let c3 = r1t_screen(vp, q3.x1, q3.y1, W, H)
+    let cx3 = ((a3.x + c3.x) * 0.5f32).to_u64()
+    let cy3 = ((a3.y + b3.y) * 0.5f32).to_u64()
+    let m3 = r1t_region_mean(ro, w, h, cx3, cy3, 6u64)
+    let ok = m3.0 > 158u64 && m3.0 < 218u64 && m3.1 > 158u64 && m3.1 < 218u64 && m3.2 > 158u64 && m3.2 < 218u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q3.factor_half", ok, "rgb=(${m3.0}, ${m3.1}, ${m3.2}) expect=gris 188 (0.5 linéaire → sRGB)")
+    let q4 = specs[4u64]
+    let a4 = r1t_screen(vp, q4.x0, q4.y1, W, H)
+    let b4 = r1t_screen(vp, q4.x0, q4.y0, W, H)
+    let c4 = r1t_screen(vp, q4.x1, q4.y1, W, H)
+    let cx4 = ((a4.x + c4.x) * 0.5f32).to_u64()
+    let cy4 = ((a4.y + b4.y) * 0.5f32).to_u64()
+    let m4 = r1t_region_mean(ro, w, h, cx4, cy4, 6u64)
+    let ok = m4.0 >= 235u64 && m4.1 >= 235u64 && m4.2 >= 235u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q4.factor_full", ok, "rgb=(${m4.0}, ${m4.1}, ${m4.2}) expect=blanc 255")
+
+    // --- Q5/Q6 : LOD / mipmaps (damier 64×64) ---
+    let q5 = specs[5u64]
+    let a5 = r1t_screen(vp, q5.x0, q5.y1, W, H)
+    let b5 = r1t_screen(vp, q5.x0, q5.y0, W, H)
+    let c5 = r1t_screen(vp, q5.x1, q5.y1, W, H)
+    let d5 = r1t_screen(vp, q5.x1, q5.y0, W, H)
+    // Intérieur du quad (20 % de marge) : min/max/moyenne du canal R.
+    let ix0 = (a5.x + (c5.x - a5.x) * 0.2f32).to_u64()
+    let ix1 = (a5.x + (c5.x - a5.x) * 0.8f32).to_u64()
+    let iy0 = (a5.y + (b5.y - a5.y) * 0.2f32).to_u64()
+    let iy1 = (a5.y + (b5.y - a5.y) * 0.8f32).to_u64()
+    let mm5 = r1t_region_minmax_r(ro, w, h, ix0, iy0, ix1, iy1)
+    let mc5 = r1t_region_mean(ro, w, h, ((ix0 + ix1) / 2u64), ((iy0 + iy1) / 2u64), 4u64)
+    let span5 = mm5.1 - mm5.0
+    let ok = mc5.0 > 150u64 && mc5.0 < 220u64 && span5 <= 60u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q5.lod_min", ok, "meanR=${mc5.0} minR=${mm5.0} maxR=${mm5.1} span=${span5} expect=gris ~188, span<=60 (mip 1 uniforme)")
+    let q6 = specs[6u64]
+    let a6 = r1t_screen(vp, q6.x0, q6.y1, W, H)
+    let b6 = r1t_screen(vp, q6.x0, q6.y0, W, H)
+    let c6 = r1t_screen(vp, q6.x1, q6.y1, W, H)
+    let ix6 = (a6.x + (c6.x - a6.x) * 0.1f32).to_u64()
+    let iy6 = (a6.y + (b6.y - a6.y) * 0.1f32).to_u64()
+    let ix6b = (a6.x + (c6.x - a6.x) * 0.9f32).to_u64()
+    let iy6b = (a6.y + (b6.y - a6.y) * 0.9f32).to_u64()
+    let mm6 = r1t_region_minmax_r(ro, w, h, ix6, iy6, ix6b, iy6b)
+    let span6 = mm6.1 - mm6.0
+    let ok = span6 >= 200u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q6.lod_mag", ok, "minR=${mm6.0} maxR=${mm6.1} span=${span6} expect=carreaux nets (span>=200, lod 0)")
+
+    // --- Q7 : slot NONE → fallback (1,1,1) × facteur orange ---
+        let q7 = specs[7u64]
+    let a7 = r1t_screen(vp, q7.x0, q7.y1, W, H)
+    let b7 = r1t_screen(vp, q7.x0, q7.y0, W, H)
+    let c7 = r1t_screen(vp, q7.x1, q7.y1, W, H)
+    let cx7 = ((a7.x + c7.x) * 0.5f32).to_u64()
+    let cy7 = ((a7.y + b7.y) * 0.5f32).to_u64()
+    let m7 = r1t_region_mean(ro, w, h, cx7, cy7, 6u64)
+    let ok = m7.0 >= 235u64 && m7.1 > 158u64 && m7.1 < 218u64 && m7.2 <= 40u64
+    if !ok { all_ok = false }
+    let _ = r1t_report("q7.slot_none", ok, "rgb=(${m7.0}, ${m7.1}, ${m7.2}) expect=orange (255, 188, 0) — slot NONE rend (1,1,1)")
+
+    let verdict = if all_ok { "ok" } else { "FAILED" }
+    let _ = print_out("r1tex probes result: ${verdict}\n")
+    all_ok
+}
+
+/// Point d'entrée --textures-r1-demo : démo R1 TEXTURÉE headless (PNG +
+/// sondes). `textures` = flag --textures : sans lui, run A/B de contrôle
+/// (pipeline non texturé → les sondes texture ÉCHOUENT, rc 6).
+fn run_r1_tex_demo(png_path: str, frames: u64, textures: bool) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let W = 960.0f32
+    let H = 600.0f32
+    let cam = depth_demo_camera()
+    let vp = sang.view_projection(cam, W, H)
+    let sh = ui.Window.open(W, H, "sang r1-tex-demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        let _ = print_out("viewer: r1-tex-demo — ouverture de la cible headless refusée\n")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_out("viewer: r1-tex-demo — attache refusée (erreur ${sang.gpu_last_error()})\n")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    // Textures synthétiques : PNG générés en Blood (encode_png_rgb), décodés
+    // RÉELLEMENT par libpng au upload (probe + decode + mipmaps C).
+    let id_v = sang.gpu_upload_texture(r1t_tex_v().view_of(), sang.GPU_TEX_FMT_PNG, r1t_sampler(sang.GLB_WRAP_CLAMP_TO_EDGE))
+    let id_wr = sang.gpu_upload_texture(r1t_tex_wrap().view_of(), sang.GPU_TEX_FMT_PNG, r1t_sampler(sang.GLB_WRAP_REPEAT))
+    let id_wc = sang.gpu_upload_texture(r1t_tex_wrap().view_of(), sang.GPU_TEX_FMT_PNG, r1t_sampler(sang.GLB_WRAP_CLAMP_TO_EDGE))
+    let id_wh = sang.gpu_upload_texture(r1t_tex_white().view_of(), sang.GPU_TEX_FMT_PNG, r1t_sampler(sang.GLB_WRAP_CLAMP_TO_EDGE))
+    let id_ck = sang.gpu_upload_texture(r1t_tex_check().view_of(), sang.GPU_TEX_FMT_PNG, r1t_sampler(sang.GLB_WRAP_CLAMP_TO_EDGE))
+    if id_v == 0u64 || id_wr == 0u64 || id_wc == 0u64 || id_wh == 0u64 || id_ck == 0u64 {
+        let _ = print_out("viewer: r1-tex-demo — upload texture refusé (erreur ${sang.gpu_last_error()})\n")
+        return 3u8
+    }
+    defer sang.gpu_free_texture(id_v)
+    defer sang.gpu_free_texture(id_wr)
+    defer sang.gpu_free_texture(id_wc)
+    defer sang.gpu_free_texture(id_wh)
+    defer sang.gpu_free_texture(id_ck)
+    if textures {
+        sang.gpu_set_textures_enabled(true)
+    }
+    // Table de matériaux R1 (8) + slots de textures — PREMIER appelant de
+    // gpu_set_material_textures : mat_slots[m] = slot 0..4 ou NONE.
+    let mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(8u64)
+    mats.push(r1t_mat(1.0f32, 1.0f32, 1.0f32))
+    mats.push(r1t_mat(1.0f32, 1.0f32, 1.0f32))
+    mats.push(r1t_mat(1.0f32, 1.0f32, 1.0f32))
+    mats.push(r1t_mat(0.5f32, 0.5f32, 0.5f32))
+    mats.push(r1t_mat(1.0f32, 1.0f32, 1.0f32))
+    mats.push(r1t_mat(1.0f32, 1.0f32, 1.0f32))
+    mats.push(r1t_mat(1.0f32, 1.0f32, 1.0f32))
+    mats.push(r1t_mat(1.0f32, 0.5f32, 0.0f32))
+    let slots: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 3u32, 4u32, 4u32, sang.GPU_TEX_SLOT_NONE]
+    let tex_ids: Vec<u64> = [id_v, id_wr, id_wc, id_wh, id_ck]
+    if !sang.gpu_set_material_textures(slots.view_of(), tex_ids.view_of()) {
+        let _ = print_out("viewer: r1-tex-demo — set_material_textures refusé (erreur ${sang.gpu_last_error()})\n")
+        return 3u8
+    }
+    let specs = r1t_specs()
+    let meshes: Vec<DemoMesh> = Vec.with_capacity<DemoMesh>(8u64)
+    for i in 0..specs.len() {
+        meshes.push(r1t_mesh(specs[i]))
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let i = 0u64
+    while i < frames {
+        sang.gpu_begin_frame()
+        sang.gpu_set_view_proj(vp)
+        sang.gpu_set_eye(cam.eye)
+        sang.gpu_set_light_dir(math.Vec3.new(0.4f32, 0.8f32, 0.6f32))
+        // ambient = 1 → le shader rend base_color × tex exactement (sondes
+        // prédictibles à l'octet près, indépendantes de l'éclairage).
+        sang.gpu_set_ambient(1.0f32)
+        let c = depth_demo_clear()
+        sang.gpu_set_clear_color(c.0, c.1, c.2, c.3)
+        let _ = sang.gpu_set_materials(mats.view_of())
+        for mi in 0..meshes.len() {
+            let _ = sang.gpu_submit_mesh(meshes[mi].verts.view_of(), meshes[mi].indices.view_of(), sang.GPU_KEEP_MATERIAL)
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        i += 1u64
+    }
+    let stats = sang.gpu_frame_stats()
+    let _ = print_out("r1tex.stats frames_rendered=${stats.frames_rendered} gpu_ready=${stats.gpu_ready} meshes=${stats.meshes} last_error=${sang.gpu_last_error()} textures=${textures}\n")
+    if stats.frames_rendered == 0u64 || stats.gpu_ready == 0u64 {
+        let _ = print_out("viewer: r1-tex-demo — la passe 3D n'a rendu aucune frame\n")
+        return 4u8
+    }
+    if !png_path.is_empty() {
+        if !ui.Window.screenshot(sh, png_path) {
+            let _ = print_out("viewer: r1-tex-demo — échec de l'écriture PNG ${png_path}\n")
+            return 5u8
+        }
+        let _ = print_out("viewer: PNG R1 tex écrit — ${png_path}\n")
+    }
+    if !r1t_probes(sh, vp, W, H) {
+        return 6u8
+    }
+    0u8
+}

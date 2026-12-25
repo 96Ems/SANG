@@ -1,0 +1,229 @@
+namespace sang_viewer
+
+// ============================================================================
+// R6 — Chargement des textures baseColor GLB embarquées pour le viewer.
+//
+// Chaîne complète et FAIL-CLOSED (aucun fallback silencieux) :
+//   GlbFile → glb_resolve_base_color (validation texture→image→sampler)
+//          → glb_image_bytes (octets du bufferView)
+//          → gpu_upload_texture (décodage PNG/JPEG RÉEL + mipmaps C)
+//          → gpu_model_build* (UVs TEXCOORD_0 réels packés)
+//          → gpu_model_bind_textures (slots dédupliqués, NONE si sans texture)
+//          → gpu_upload_model (upload_model_ex avec slots validés côté C).
+//
+// Chaque texture uploadée imprime une ligne `gpu.tex ...` grep-able (preuve).
+// Toute erreur (résolution, décodage, upload, build, bind) rend un Err(str)
+// explicite : le viewer affiche le message et quitte avec un code non nul.
+// ============================================================================
+
+/// Octets RÉELS comptés dans stat_bytes_static pour UN niveau de mip
+/// (row_bytes × h, sans le padding de staging — voir sang_gpu_tex_write_level).
+fn tex_level_bytes(w: u64, h: u64) -> u64 { w * h * 4u64 }
+
+/// Octets RÉELS de la chaîne de mipmaps COMPLÈTE d'une texture (tous niveaux,
+/// dimensions plancher/moitié min 1 par axe — même formule que
+/// sang_gpu_tex_mip_next_dims côté C).
+fn tex_chain_bytes(w: u64, h: u64, levels: u64) -> u64 {
+    let total = 0u64
+    let cw = w
+    let ch = h
+    for _ in 0..levels {
+        total += tex_level_bytes(cw, ch)
+        cw = if cw > 1u64 { cw / 2u64 } else { 1u64 }
+        ch = if ch > 1u64 { ch / 2u64 } else { 1u64 }
+    }
+    total
+}
+
+/// Octets textures comptés dans stat_bytes_static — formule EXACTE reprise du
+/// renderer C (sang/gpu_renderer.c) :
+///   - fallback blanc 1×1 : 4 octets (sang_gpu_ensure_white → write_level) ;
+///   - bind group dummy « tout NONE » créé à l'init des pipelines texturés :
+///     132 octets (make_tex_bind_group avec slots_count=0 → n=1 : 1×4 + 128) ;
+///   - par modèle AVEC config de slots (mat_slots non vide) : son bind group
+///     texte = material_count×4 + 128 octets (buffer mat_slots + uniforme
+///     tex_info 8×vec4) — `textured_model_materials` porte le material_count
+///     de chaque modèle texturé dessiné ;
+///   - par texture uploadée : Σ niveaux row_bytes×h (chaîne de mipmaps
+///     complète, dimensions plancher/moitié min 1 par axe).
+/// Sert à étendre les formules bytes_static des démos quand --textures est
+/// actif (les octets textures sont comptés au premier pre-pass, une fois).
+fn tex_static_bytes(ids: [u64], textured_model_materials: [u64]) -> u64 needs { sang.GpuHost } {
+    let total = 4u64 + 132u64 // fallback blanc 1×1 + bind group dummy
+    for m in textured_model_materials {
+        total += m * 4u64 + 128u64
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id == 0u64 { continue }
+        let info = sang.gpu_tex_info(id)
+        match info {
+            .None => {},
+            .Some(ti) => { total += tex_chain_bytes(ti.width, ti.height, ti.levels) },
+        }
+    }
+    total
+}
+
+/// Upload toutes les baseColorTexture RÉFÉRENCÉES par les matériaux du GLB.
+/// Rend les ids GPU indexés par index de texture glTF (0 = non uploadée) —
+/// format attendu par gpu_model_bind_textures. Imprime `gpu.tex ...` par
+/// texture. Err(str) explicite sur toute erreur.
+fn tex_upload_base_colors(file: sang.GlbFile) -> Result<Vec<u64>, str> needs { sang.GpuHost, std.sys.Stdio } {
+    let textures_res: Result<Vec<sang.GlbTextureInfo>, str> = try {
+        Result.Ok { value: sang.glb_textures(file)? }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+    let textures = match textures_res {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    let info_res: Result<sang.GlbInfo, str> = try {
+        Result.Ok { value: sang.glb_info(file)? }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+    let info = match info_res {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(textures.len())
+    for _ in 0..textures.len() { ids.push(0u64) }
+    for m in 0..info.material_count {
+        let res_res: Result<Option<sang.GlbResolvedBaseColor>, str> = try {
+            Result.Ok { value: sang.glb_resolve_base_color(file, m)? }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+        let resolved = match res_res {
+            .Ok(v) => v,
+            .Err(e) => { return Result.Err { error: e } },
+        }
+        match resolved {
+            .None => {},
+            .Some(r) => {
+                // Dédup : une texture glTF n'est uploadée qu'une fois.
+                if ids[r.texture] == 0u64 {
+                    let bytes_res: Result<Vec<u8>, str> = try {
+                        Result.Ok { value: sang.glb_image_bytes(file, r.image)? }
+                    } catch {
+                        err => Result.Err { error: sang.glb_error_message(err) },
+                    }
+                    let bytes = match bytes_res {
+                        .Ok(v) => v,
+                        .Err(e) => { return Result.Err { error: e } },
+                    }
+                    let id = sang.gpu_upload_texture(bytes.view_of(), sang.gpu_tex_format_of_mime(r.mime), r.sampler)
+                    if id == 0u64 {
+                        return Result.Err { error: "upload texture glTF ${r.texture} refusé (erreur GPU ${sang.gpu_last_error()})" }
+                    }
+                    ids[r.texture] = id
+                    let ti_opt = sang.gpu_tex_info(id)
+                    match ti_opt {
+                        .None => {},
+                        .Some(ti) => {
+                            let _ = print_out("gpu.tex id=${id} gltf=${r.texture} material=${m} mime=${r.mime} ${ti.width}x${ti.height} levels=${ti.levels} format=${ti.format} sampler=${r.sampler.mag_filter}/${r.sampler.min_filter}/${r.sampler.wrap_s}/${r.sampler.wrap_t}\n")
+                        },
+                    }
+                }
+            },
+        }
+    }
+    Result.Ok { value: ids }
+}
+
+/// Build + bind TEXTURÉ d'une scène riggée multi-primitives (chemin R2).
+/// Utilise gpu_model_build_textured : UVs RÉELS packés et refus
+/// MissingTexcoord (43) si un matériau exige une texture sans TEXCOORD_0.
+/// (Le build historique gpu_model_build reste pré-R6 exact : UV zéro, aucun
+/// refus — il sert aux chemins sans --textures.)
+fn tex_build_rigged(scene: sang.GlbRiggedScene, ids: [u64]) -> Result<sang.GpuModelData, str> {
+    try {
+        let d = sang.gpu_model_build_textured(scene)?
+        let b = sang.gpu_model_bind_textures(move d, ids)?
+        Result.Ok { value: b }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+}
+
+/// Build + bind TEXTURÉ d'un modèle legacy mono-primitive (Goblin / Fox /
+/// Giant / CesiumMan) : matériau glTF parsé (facteurs réels) + UVs réels.
+fn tex_build_legacy(model: sang.GlbModel, ids: [u64]) -> Result<sang.GpuModelData, str> {
+    try {
+        let d = sang.gpu_model_build_legacy_textured(model)?
+        let b = sang.gpu_model_bind_textures(move d, ids)?
+        Result.Ok { value: b }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+}
+
+/// Variante « chemin seul » pour les démos qui ne détiennent que model_path :
+/// active les textures, recharge le GlbFile, upload les baseColor, build+bind
+/// la scène riggée. Utilisé par hdr_demo et le chemin fenêtré run_window.
+fn tex_build_rigged_path(scene: sang.GlbRiggedScene, model_path: str) -> Result<sang.GpuModelData, str> needs { sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    sang.gpu_set_textures_enabled(true)
+    let file_res: Result<sang.GlbFile, str> = try {
+        Result.Ok { value: sang.glb_load_file(model_path)? }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+    let file = match file_res {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    let up = tex_upload_base_colors(file)
+    let ids = match up {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    tex_build_rigged(scene, ids.view_of())
+}
+
+/// Variante « chemin seul » pour un modèle legacy mono-primitive.
+fn tex_build_legacy_path(model: sang.GlbModel, model_path: str) -> Result<sang.GpuModelData, str> needs { sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    sang.gpu_set_textures_enabled(true)
+    let file_res: Result<sang.GlbFile, str> = try {
+        Result.Ok { value: sang.glb_load_file(model_path)? }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+    let file = match file_res {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    let up = tex_upload_base_colors(file)
+    let ids = match up {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    tex_build_legacy(model, ids.view_of())
+}
+
+/// Comme tex_build_rigged_path mais rend AUSSI les ids de textures uploadés
+/// : (data, ids) — pour les formules bytes_static des démos HDR qui doivent
+/// connaître les octets textures comptés au premier pre-pass.
+fn tex_build_rigged_path_ex(scene: sang.GlbRiggedScene, model_path: str) -> Result<(sang.GpuModelData, Vec<u64>), str> needs { sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    sang.gpu_set_textures_enabled(true)
+    let file_res: Result<sang.GlbFile, str> = try {
+        Result.Ok { value: sang.glb_load_file(model_path)? }
+    } catch {
+        err => Result.Err { error: sang.glb_error_message(err) },
+    }
+    let file = match file_res {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    let up = tex_upload_base_colors(file)
+    let ids = match up {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    let built = tex_build_rigged(scene, ids.view_of())
+    match built {
+        .Ok(d) => Result.Ok { value: (d, ids) },
+        .Err(e) => Result.Err { error: e },
+    }
+}

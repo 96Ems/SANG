@@ -208,6 +208,20 @@ typedef void (*UiLinuxPostPass)(void *ctx, void *device, void *encoder, void *ta
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
+// Generic pre-pass hook: called once per presented frame, after the frame target is acquired and
+// the command encoder created, BEFORE the UI render pass, on the same device, encoder and target
+// view (all borrowed for the call only, on the presenting thread). `target_format` is the
+// WGPUTextureFormat of `target_view`: any pipeline the hook builds must target that format.
+// While a pre-pass is armed the UI pass loads the target instead of clearing it, so what the hook
+// drew stays visible under the UI; the hook owns clearing whatever it draws. Persistent until
+// replaced (NULL disarms); works headless and windowed. The host knows nothing about the hook's
+// caller: this is the generic extension point for app-owned passes (e.g. a 3D scene) that must
+// composite under the UI HUD without a CPU readback or an image upload per frame.
+typedef void (*UiLinuxPrePass)(void *ctx, void *device, void *encoder, void *target_view,
+                               uint32_t width, uint32_t height, uint32_t target_format);
+bool ui_gpu_pre_next(UiGpu *g, UiLinuxPrePass fn, void *ctx);
+uint64_t blood_linux_pre_next(uint64_t host, UiLinuxPrePass fn, void *ctx);
+
 UiGpu   *ui_gpu_create(UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.

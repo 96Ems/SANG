@@ -40,6 +40,685 @@ else
     echo "verify: pas de display — run natif du viewer sauté"
 fi
 
+# Scène riggée multi-mesh : fixture versionnée Cyborg Bob (97 primitives,
+# 48 joints, 5 clips). Ne dépend plus du chemin AssestFactory changeant.
+CYBORG=assets/models/cyborg-rig.glb
+if [ -f "$CYBORG" ]; then
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$CYBORG" --list-clips > out/verify/cyborg-clips.txt
+    grep -q "97 primitives" out/verify/cyborg-clips.txt
+    grep -q "3950 triangles" out/verify/cyborg-clips.txt
+    grep -q "13 matériaux" out/verify/cyborg-clips.txt
+    grep -q "48 joints" out/verify/cyborg-clips.txt
+    grep -q "idle" out/verify/cyborg-clips.txt
+    grep -q "walk" out/verify/cyborg-clips.txt
+    grep -q "run" out/verify/cyborg-clips.txt
+    grep -q "attack" out/verify/cyborg-clips.txt
+    grep -q "death" out/verify/cyborg-clips.txt
+    # Rendu headless de chaque clip.
+    for clip in idle walk run attack death; do
+        env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$CYBORG" \
+            --clip "$clip" --headless-render "out/verify/cyborg-rig-$clip.png" --frames 2 \
+            > "out/verify/cyborg-rig-$clip.txt"
+        python3 - "$clip" <<'PY'
+import sys
+from pathlib import Path
+clip = sys.argv[1]
+p = Path(f'out/verify/cyborg-rig-{clip}.png')
+data = p.read_bytes()
+assert data[:8] == b'\x89PNG\r\n\x1a\n', f'PNG {clip} invalide'
+assert len(data) > 10000, f'PNG {clip} trop petit: {len(data)}'
+print(f"verify: PNG Cyborg {clip} ok — {len(data)} octets")
+PY
+    done
+    # pick-debug : vérifie que le picking écran→XZ produit une sortie.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$CYBORG" \
+        --pick-debug 480 300 > out/verify/cyborg-pick.txt
+    grep -q "xz.hit" out/verify/cyborg-pick.txt
+    grep -q "ray.dir" out/verify/cyborg-pick.txt
+    echo "verify: pick-debug ok"
+else
+    echo "verify: Cyborg versionné absent — dogfood riggé sauté"
+fi
+
+# Preuves GPU du lot R1 (passe 3D sang::gpu : depth Depth32Float natif + clipping
+# near/far matériel) : la démo synthétique est rendue headless via la MÊME passe
+# GPU que le chemin fenêtré, en ordre de soumission normal puis inversé.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --depth-demo --headless-render out/verify/depth-normal.png --frames 2 > out/verify/depth-normal.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --depth-demo --flip-order --headless-render out/verify/depth-flipped.png --frames 2 > out/verify/depth-flipped.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --depth-demo --demo-hud --headless-render out/verify/depth-hud.png --frames 2 > out/verify/depth-hud.txt
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+def counts(path):
+    txt = Path(path).read_text()
+    assert "probes result: ok" in txt, txt
+    assert "gpu_ready=1" in txt, txt
+    assert "frames_rendered=2" in txt, txt
+    c = {}
+    for m in re.finditer(r"count (\w+) (\d+)", txt):
+        c[m.group(1)] = int(m.group(2))
+    return c, txt
+
+n, tn = counts("out/verify/depth-normal.txt")
+f, tf = counts("out/verify/depth-flipped.txt")
+# 1. Occultation INDÉPENDANTE de l'ordre de soumission : comptes par couleur
+#    strictement identiques, et les deux PNG sont byte-identiques (depth buffer
+#    natif, plus de painter sort ni de tri par profondeur moyenne).
+for k in ("background", "red", "green", "blue"):
+    assert n.get(k) == f.get(k), (k, n.get(k), f.get(k))
+assert n["red"] > 1000 and n["green"] > 1000, n
+assert Path("out/verify/depth-normal.png").read_bytes() == Path("out/verify/depth-flipped.png").read_bytes()
+# 2. Partage depth correct au croisement : rouge devant SOUS la ligne, vert
+#    devant AU-DESSUS (un tri par profondeur moyenne se tromperait dans l'une
+#    des deux régions).
+assert "probe cross.below (320, 178) rgb=(255, 63, 63) class=red expect=red ok" in tn, tn
+assert "probe cross.above (320, 92) rgb=(63, 255, 63) class=green expect=green ok" in tn, tn
+# 3. Clipping near matériel : le triangle dont un sommet est derrière la caméra
+#    (clip.w < 0) produit des pixels bleus — l'ancien chemin 2D le droppait
+#    entier — et la sonde tombe dans le quad clippé calculé par la référence
+#    géométrique CPU (sang.clip_triangle_near_far).
+assert n["blue"] > 1000, n
+assert "probe near.centroid" in tn and "class=blue expect=blue ok" in tn, tn
+# 4. Composition : le quad UI jaune se dessine AU-DESSUS de la passe 3D (passe
+#    UI après, loadOp Load, même device/queue/target), sans modifier la 3D.
+h, th = counts("out/verify/depth-hud.txt")
+assert "probe hud.quad (34, 34) rgb=(255, 255, 0) class=yellow expect=yellow ok" in th, th
+assert h.get("yellow") == 4800, h  # 120x40 pt à l'échelle 1x
+assert h.get("red") == n["red"] and h.get("green") == n["green"] and h.get("blue") == n["blue"], (h, n)
+print(f"verify: depth-demo GPU ok — normal==inversé {n} ; near blue={n['blue']} ; HUD yellow={h['yellow']}")
+PY
+
+# Preuves GPU du lot R2 (skinning GPU 4 influences + batching/instancing) :
+# sonde sRGB, capture multi-instances avec compteurs draw_stats vérifiés contre
+# la formule exacte, équivalence GPU vs CPU par readback compute, et run natif
+# au-delà de l'ancien plafond TriInst (65536 triangles).
+env -u LD_LIBRARY_PATH ./out/sang-viewer --srgb-probe > out/verify/srgb-probe.txt
+grep -q "srgb result: ok" out/verify/srgb-probe.txt
+grep -q "r1 rgb=(188, 188, 188)" out/verify/srgb-probe.txt
+grep -q "r2 rgb=(188, 188, 188)" out/verify/srgb-probe.txt
+echo "verify: srgb-probe ok — 0.5 linéaire → 188 sur les chemins R1 et R2"
+
+SKIN_MODEL=assets/models/cyborg-rig.glb
+if [ -f "$SKIN_MODEL" ]; then
+    # Capture multi-instances : UN draw pour 4 instances, compteurs exacts.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$SKIN_MODEL" --gpu-skinning --instances 4 \
+        --headless-render out/verify/skin-4.png --frames 2 > out/verify/skin-4.txt
+    python3 - <<'PY'
+from pathlib import Path
+import re
+txt = Path("out/verify/skin-4.txt").read_text()
+assert "gpu.skin result: ok" in txt, txt
+m = re.search(r"gpu\.skin draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) bytes_static=(\d+)", txt)
+assert m, txt
+draws, instances, indices, bytes_frame, bytes_static = (int(g) for g in m.groups())
+assert draws == 1, txt                       # UN draw instancié pour 4 instances
+assert instances == 4, txt
+assert indices == 4 * 3950 * 3, txt          # 4 × 3950 triangles, sans troncature
+# Formule exacte bytes_frame : 128 (VP partagé) + 4×96 (instances) +
+# 4×48×64 (palettes) — AUCUN octet R1, aucun sommet de bind re-uploadé.
+assert bytes_frame == 128 + 4 * 96 + 4 * 48 * 64, txt
+# Upload UNIQUE des sommets de bind : 7898×96 + 11850×4 + 13×48 (13 matériaux
+# dédupliqués) — et --frames 2 vérifie que bytes_static ne bouge pas.
+assert bytes_static == 7898 * 96 + 11850 * 4 + 13 * 48, txt
+assert Path("out/verify/skin-4.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print(f"verify: gpu-skinning ok — draws={draws} instances={instances} indices={indices} bytes_frame={bytes_frame} bytes_static={bytes_static}")
+PY
+
+    # Équivalence GPU vs CPU par readback compute (même fonction WGSL de
+    # skinning que le vertex shader), plusieurs clips × temps.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$SKIN_MODEL" --check-skin > out/verify/check-skin.txt
+    python3 - <<'PY'
+from pathlib import Path
+import re
+txt = Path("out/verify/check-skin.txt").read_text()
+assert "check-skin result: ok" in txt, txt
+m = re.search(r"check-skin result: max_dp=(\S+) max_dn=(\S+)", txt)
+assert m, txt
+dp, dn = float(m.group(1)), float(m.group(2))
+assert dp <= 1e-4 and dn <= 1e-4, txt
+n = len(re.findall(r"check-skin clip=\d+ t=", txt))
+assert n >= 8, txt
+print(f"verify: check-skin ok — {n} échantillons × 7898 vertices, max_dp={dp} max_dn={dn} (tol 1e-4)")
+PY
+
+    # Run natif R2 au-delà de l'ancien plafond TriInst si un display existe.
+    if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+        env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$SKIN_MODEL" --gpu-skinning --instances 20 --run-ms 3000 > out/verify/skin-native.txt
+        python3 - <<'PY'
+from pathlib import Path
+import re
+line = Path("out/verify/skin-native.txt").read_text().strip()
+m = re.search(r"presents=(\d+) attempts=(\d+) ticks=(\d+) triangles=(\d+)", line)
+assert m, line
+presents, attempts, ticks, triangles = (int(g) for g in m.groups())
+assert presents == attempts and presents >= 100, line
+assert triangles == 20 * 3950, line           # 79000 triangles, sans troncature
+assert triangles > 65536, line                # ancien plafond TriInst dépassé
+print(f"verify: skinning natif ok — {line}")
+PY
+    else
+        echo "verify: pas de display — run natif skinning sauté"
+    fi
+else
+    echo "verify: fixture cyborg absente — preuves R2 sautées"
+fi
+
+# Preuves GPU du lot R2b (mobs legacy Goblin/Fox/Giant raccordés au skinning
+# GPU R2) : équivalence GPU vs CPU glb_skin par readback compute sur plusieurs
+# clips × temps, capture headless 4 instances avec compteurs exacts (UN draw,
+# formule bytes_frame paramétrée par le nombre de joints du type), lineup mixte
+# 4 types de modèles, runs natifs. Contrairement au bloc R2 (fixture optionnelle),
+# un asset versionné manquant est un ÉCHEC explicite — jamais un skip silencieux.
+for spec in "goblin 12 2738 8736 28" "Fox 24 1728 1728 12" "giant 12 3158 11436 28"; do
+    set -- $spec
+    MOB=$1 JOINTS=$2 VERTS=$3 INDICES=$4 SAMPLES=$5
+    model="assets/models/$MOB.glb"
+    if [ ! -f "$model" ]; then
+        echo "verify: ÉCHEC — asset R2b manquant: $model" >&2
+        exit 1
+    fi
+    # 1. Équivalence GPU vs CPU (glb_skin) par readback compute.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$model" --check-skin > "out/verify/check-skin-$MOB.txt"
+    # 2. Capture headless 4 instances, UN draw instancié.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model "$model" --gpu-skinning --instances 4 \
+        --headless-render "out/verify/skin-$MOB-4.png" --frames 2 > "out/verify/skin-$MOB-4.txt"
+    MOB=$MOB JOINTS=$JOINTS VERTS=$VERTS INDICES=$INDICES SAMPLES=$SAMPLES python3 - <<'PY'
+from pathlib import Path
+import os
+import re
+
+mob = os.environ["MOB"]
+joints = int(os.environ["JOINTS"])
+verts = int(os.environ["VERTS"])
+indices = int(os.environ["INDICES"])
+samples = int(os.environ["SAMPLES"])
+
+# Équivalence GPU vs CPU : même fonction WGSL de skinning que le vertex shader,
+# plusieurs clips × temps, tolérance 1e-4, cas dégénérés couverts par les tests R2.
+txt = Path(f"out/verify/check-skin-{mob}.txt").read_text()
+assert "check-skin legacy result: ok" in txt, txt
+m = re.search(r"check-skin legacy result: max_dp=(\S+) max_dn=(\S+)", txt)
+assert m, txt
+dp, dn = float(m.group(1)), float(m.group(2))
+assert dp <= 1e-4 and dn <= 1e-4, txt
+n = len(re.findall(r"check-skin legacy clip=\d+ t=", txt))
+assert n == samples, (n, samples, txt)
+m = re.search(r"check-skin legacy stats draws=(\d+) instances=(\d+) bytes_frame=(\d+) bytes_static=(\d+)", txt)
+assert m, txt
+d, inst, bf, bs = (int(g) for g in m.groups())
+assert d == 1 and inst == 1, txt
+assert bf == 128 + 96 + joints * 64, txt        # VP + 1 instance + 1 palette du type
+assert bs == verts * 96 + indices * 4 + 48, txt  # bind uploadé UNE fois + matériau default
+print(f"verify: check-skin legacy {mob} ok — {n} échantillons × {verts} vertices, "
+      f"max_dp={dp} max_dn={dn} (tol 1e-4), joints={joints}")
+
+# Capture headless : UN draw pour 4 instances, aucun sommet re-uploadé par frame.
+txt = Path(f"out/verify/skin-{mob}-4.txt").read_text()
+assert "gpu.skin result: ok" in txt, txt
+m = re.search(r"gpu\.skin draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) bytes_static=(\d+)", txt)
+assert m, txt
+d, inst, ind, bf, bs = (int(g) for g in m.groups())
+assert d == 1 and inst == 4, txt
+assert ind == 4 * indices, txt
+assert bf == 128 + 4 * 96 + 4 * joints * 64, txt  # VP + instances + palettes SEULEMENT
+assert bs == verts * 96 + indices * 4 + 48, txt
+m = re.search(r"joints=(\d+)", txt)
+assert m and int(m.group(1)) == joints, txt      # palette du BON nombre de joints
+assert Path(f"out/verify/skin-{mob}-4.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print(f"verify: gpu-skinning legacy {mob} ok — draws={d} instances={inst} indices={ind} "
+      f"bytes_frame={bf} bytes_static={bs} joints={joints}")
+PY
+done
+
+# Lineup mixte : 1 Cyborg (48 joints) + 4 Goblin (12) + 4 Fox (24) + 4 Giant (12)
+# = 13 entités, draws=4 — UN draw par TYPE de modèle, pas un draw par entité.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --lineup-demo --instances 4 \
+    --headless-render out/verify/lineup.png --frames 2 > out/verify/lineup.txt
+python3 - <<'PY'
+from pathlib import Path
+import re
+txt = Path("out/verify/lineup.txt").read_text()
+assert "lineup result: ok" in txt, txt
+m = re.search(r"lineup draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) bytes_static=(\d+) presents=(\d+) attempts=(\d+)", txt)
+assert m, txt
+draws, instances, indices, bf, bs, presents, attempts = (int(g) for g in m.groups())
+assert draws == 4, txt          # UN draw par type de modèle (cyborg/goblin/Fox/giant)
+assert instances == 13, txt     # 1 cyborg + 4 goblin + 4 Fox + 4 giant
+assert indices == 99450, txt
+assert presents == attempts and presents >= 2, txt
+# Formule exacte bytes_frame : 128 (VP partagé) + Σ_types count×(96 + joints×64).
+assert bf == 128 + (96 + 48 * 64) + 4 * (96 + 12 * 64) + 4 * (96 + 24 * 64) + 4 * (96 + 12 * 64), txt
+assert bf == 16736, txt
+# Bind uploadé UNE fois par type : cyborg (7898v/11850i/13 matériaux) + 3 legacy.
+assert bs == (7898 * 96 + 11850 * 4 + 13 * 48) + 297840 + 172848 + 348960, txt
+assert bs == 1625880, txt
+assert Path("out/verify/lineup.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print(f"verify: lineup ok — draws={draws} instances={instances} indices={indices} "
+      f"bytes_frame={bf} bytes_static={bs} presents={presents}/{attempts}")
+PY
+
+# Runs natifs R2b si un display existe : chaque mob 12 instances + lineup windowed.
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    for spec in "goblin 34944 10496" "Fox 6912 19712" "giant 45744 10496"; do
+        set -- $spec
+        env -u LD_LIBRARY_PATH ./out/sang-viewer --model "assets/models/$1.glb" --gpu-skinning \
+            --instances 12 --run-ms 3000 > "out/verify/skin-$1-native.txt"
+        MOB=$1 TRIS=$2 BF=$3 python3 - <<'PY'
+from pathlib import Path
+import os
+import re
+mob = os.environ["MOB"]
+txt = Path(f"out/verify/skin-{mob}-native.txt").read_text()
+m = re.search(r"presents=(\d+) attempts=(\d+) ticks=(\d+) triangles=(\d+)", txt)
+assert m, txt
+presents, attempts, ticks, triangles = (int(g) for g in m.groups())
+assert presents == attempts and presents >= 100, txt
+assert triangles == int(os.environ["TRIS"]), txt
+m = re.search(r"gpu\.skin draws=(\d+) instances=(\d+) bytes_frame=(\d+)", txt)
+assert m, txt
+draws, instances, bf = (int(g) for g in m.groups())
+assert draws == 1 and instances == 12, txt
+assert bf == int(os.environ["BF"]), txt
+print(f"verify: natif legacy {mob} ok — presents={presents}/{attempts} "
+      f"triangles={triangles} draws={draws} bytes_frame={bf}")
+PY
+    done
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --lineup-demo --instances 4 --run-ms 3000 > out/verify/lineup-native.txt
+    python3 - <<'PY'
+from pathlib import Path
+import re
+txt = Path("out/verify/lineup-native.txt").read_text()
+assert "lineup result: ok" in txt, txt
+m = re.search(r"lineup draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) bytes_static=(\d+) presents=(\d+) attempts=(\d+)", txt)
+assert m, txt
+draws, instances, indices, bf, bs, presents, attempts = (int(g) for g in m.groups())
+assert draws == 4 and instances == 13 and indices == 99450 and bf == 16736, txt
+assert presents == attempts and presents >= 100, txt
+print(f"verify: lineup natif ok — presents={presents}/{attempts} draws={draws} "
+      f"instances={instances} bytes_frame={bf}")
+PY
+else
+    echo "verify: pas de display — runs natifs R2b sautés"
+fi
+
+# ---------------------------------------------------------------------------
+# Preuves GPU du lot R3A (HDR offscreen + G-buffer deferred + lighting direct
+# PBR + tonemap ACES). TROIS passes explicites sur le même device/queue/target
+# que le host, AVANT la passe UI : (1) geometry -> G-buffer offscreen SANG
+# (3 cibles RGBA16Float + Depth32Float) ; (2) deferred lighting -> hdr_color
+# offscreen RGBA16Float (fallback RGBA32Float), couleur LINÉAIRE HDR avec
+# émissif > 1, SANS exposition ni tonemap ; (3) composite fullscreen
+# hdr_color -> target host (exposition + ACES fitted, sortie linéaire vers la
+# vue sRGB, encodage matériel une seule fois). Le fond est tonemappé comme le
+# reste (choix documenté). Référence Python INDÉPENDANTE (f64) de toute la
+# chaîne — caméra look_at_rh/perspective_rh_zo, projection des sondes,
+# reconstruction du point monde exact par pixel (rayon centre-pixel ∩ sol),
+# BRDF Cook-Torrance (GGX/Smith/Schlick), attenuation 1/d² + fenêtre de range,
+# cone spot smoothstep, ambient, ACES Narkowicz, encodage sRGB — comparée aux
+# pixels mesurés du GPU. Écart maximal observé : 1 octet / 255.
+# ---------------------------------------------------------------------------
+for preset in all key fill rim rim_moved none; do
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --hdr-lights "$preset" \
+        --headless-render "out/verify/hdr-$preset.png" --frames 2 > "out/verify/hdr-$preset.txt"
+done
+python3 - <<'PY'
+import math
+import re
+from pathlib import Path
+
+# ---- Référence Python indépendante (f64) de la scène --hdr-pbr -------------
+def vadd(a, b): return (a[0]+b[0], a[1]+b[1], a[2]+b[2])
+def vsub(a, b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
+def vscale(a, s): return (a[0]*s, a[1]*s, a[2]*s)
+def vdot(a, b): return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+def vcross(a, b):
+    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+def vlen(a): return math.sqrt(vdot(a, a))
+def vnorm(a):
+    l = vlen(a)
+    return (a[0]/l, a[1]/l, a[2]/l) if l > 0.0 else (0.0, 0.0, 0.0)
+
+def mat_from_cols(c0, c1, c2, c3): return list(c0)+list(c1)+list(c2)+list(c3)
+def mat_mul(a, b):
+    out = [0.0]*16
+    for j in range(4):
+        col = b[j*4:j*4+4]
+        for i in range(4):
+            out[j*4+i] = sum(a[k*4+i]*col[k] for k in range(4))
+    return out
+def mat_vec4(m, v): return [sum(m[k*4+i]*v[k] for k in range(4)) for i in range(4)]
+
+def look_at_rh(eye, center, up):
+    f = vnorm(vsub(center, eye))
+    s = vnorm(vcross(f, vnorm(up)))
+    u = vcross(s, f)
+    return mat_from_cols((s[0], u[0], -f[0], 0.0), (s[1], u[1], -f[1], 0.0),
+                         (s[2], u[2], -f[2], 0.0),
+                         (-vdot(s, eye), -vdot(u, eye), vdot(f, eye), 1.0))
+
+def perspective_rh_zo(fov, aspect, zn, zf):
+    f = math.cos(fov*0.5)/math.sin(fov*0.5)
+    r = zf/(zn-zf)
+    return mat_from_cols((f/aspect, 0.0, 0.0, 0.0), (0.0, f, 0.0, 0.0),
+                         (0.0, 0.0, r, -1.0), (0.0, 0.0, r*zn, 0.0))
+
+def mat_inverse(m):
+    a = [[m[c*4+r] for c in range(4)] for r in range(4)]
+    aug = [row[:] + [1.0 if i == j else 0.0 for j in range(4)] for i, row in enumerate(a)]
+    for col in range(4):
+        piv = max(range(col, 4), key=lambda r: abs(aug[r][col]))
+        assert abs(aug[piv][col]) > 1e-12
+        aug[col], aug[piv] = aug[piv], aug[col]
+        d = aug[col][col]
+        aug[col] = [x/d for x in aug[col]]
+        for r in range(4):
+            if r != col and aug[r][col] != 0.0:
+                f = aug[r][col]
+                aug[r] = [x-f*y for x, y in zip(aug[r], aug[col])]
+    inv = [row[4:] for row in aug]
+    return [inv[r][c] for c in range(4) for r in range(4)]
+
+W, H = 640.0, 480.0
+EYE = (2.6, 1.9, 3.4)
+TARGET = (0.0, 0.9, 0.0)
+FOV, ZNEAR, ZFAR = 0.8727, 0.1, 50.0
+CLEAR = (0.02, 0.025, 0.04)
+AMBIENT_RGB, AMBIENT_A = (0.30, 0.36, 0.48), 0.12
+GROUND_BASE, GROUND_ROUGH = (0.16, 0.17, 0.19), 0.9
+VP = mat_mul(perspective_rh_zo(FOV, W/H, ZNEAR, ZFAR), look_at_rh(EYE, TARGET, (0.0, 1.0, 0.0)))
+INV_VP = mat_inverse(VP)
+
+def project(p):
+    clip = mat_vec4(VP, [p[0], p[1], p[2], 1.0])
+    if clip[3] <= 0.0001: return (-1, -1)
+    nx, ny = clip[0]/clip[3], clip[1]/clip[3]
+    return (int(math.floor((nx*0.5+0.5)*W)), int(math.floor((1.0-(ny*0.5+0.5))*H)))
+
+def ground_point_at_pixel(px, py):
+    ndc_x = (px+0.5)/W*2.0-1.0
+    ndc_y = 1.0-(py+0.5)/H*2.0
+    p0 = mat_vec4(INV_VP, [ndc_x, ndc_y, 0.0, 1.0])
+    p1 = mat_vec4(INV_VP, [ndc_x, ndc_y, 1.0, 1.0])
+    p0 = [c/p0[3] for c in p0[:3]]
+    p1 = [c/p1[3] for c in p1[:3]]
+    d = vsub(p1, p0)
+    if abs(d[1]) < 1e-12: return None
+    return vadd(p0, vscale(d, -p0[1]/d[1]))
+
+def light_directional(d, c, i):
+    return {"type": 1, "pos": (0.0, 0.0, 0.0), "range": 0.0, "dir": vnorm(d),
+            "ci": 0.0, "co": 0.0, "color": c, "intensity": i}
+def light_point(pos, c, i, rng):
+    return {"type": 0, "pos": pos, "range": rng, "dir": (0.0, 1.0, 0.0),
+            "ci": 0.0, "co": 0.0, "color": c, "intensity": i}
+def light_spot(pos, target, c, i, rng, inner, outer):
+    return {"type": 2, "pos": pos, "range": rng, "dir": vnorm(vsub(target, pos)),
+            "ci": math.cos(inner), "co": math.cos(outer), "color": c, "intensity": i}
+
+def rig_lights(preset):
+    if preset == "none": return []
+    key = light_directional((-0.45, 0.85, 0.55), (1.0, 0.96, 0.90), 3.2)
+    fill = light_point((2.8, 1.4, 2.2), (0.85, 0.90, 1.0), 6.0, 9.0)
+    if preset == "rim_moved":
+        rim = light_spot((2.2, 2.6, -2.4), (-2.0, 0.0, 2.2), (0.55, 0.72, 1.0), 60.0, 14.0, 0.12, 0.22)
+    else:
+        rim = light_spot((-1.8, 2.6, -2.4), (0.0, 0.9, 0.0), (0.55, 0.72, 1.0), 60.0, 14.0, 0.20, 0.35)
+    if preset == "key": return [key]
+    if preset == "fill": return [fill]
+    if preset in ("rim", "rim_moved"): return [rim]
+    return [key, fill, rim]
+
+def clamp01(x): return min(max(x, 0.0), 1.0)
+def attenuation(d_in, rng):
+    dd = max(d_in, 0.0001)
+    att = 1.0/(dd*dd)
+    if rng > 0.0:
+        r = dd/rng
+        t = clamp01(1.0-r*r*r*r)
+        att *= t*t
+    return att
+def spot_cone(cos_a, ci, co):
+    den = ci-co
+    if abs(den) <= 1e-6: return 1.0 if cos_a >= ci else 0.0
+    t = clamp01((cos_a-co)/den)
+    return t*t*(3.0-2.0*t)
+def ggx_d(nh, alpha):
+    a2 = alpha*alpha
+    nh = clamp01(nh)
+    denom = nh*nh*(a2-1.0)+1.0
+    return a2/(3.14159265*denom*denom)
+def smith_g1(x, k):
+    x = max(x, 0.0)
+    return x/(x*(1.0-k)+k)
+def brdf_direct(n_in, v_in, l_in, base, metallic, rough):
+    n, v, l = vnorm(n_in), vnorm(v_in), vnorm(l_in)
+    metallic = clamp01(metallic)
+    nv = max(vdot(n, v), 0.0001)
+    nl = vdot(n, l)
+    if nl <= 0.0: return (0.0, 0.0, 0.0)
+    h = vnorm(vadd(v, l))
+    nh, vh = vdot(n, h), vdot(v, h)
+    alpha = max(clamp01(rough)**2, 0.0001)
+    d = ggx_d(nh, alpha)
+    g = smith_g1(nv, alpha*0.5)*smith_g1(nl, alpha*0.5)
+    f0 = tuple(0.04*(1.0-metallic)+base[i]*metallic for i in range(3))
+    m = 1.0-clamp01(vh)
+    m5 = m*m*m*m*m
+    f = tuple(f0[i]+(1.0-f0[i])*m5 for i in range(3))
+    spec = d*g/(4.0*nv*nl)
+    kd = tuple((1.0-f[i])*(1.0-metallic) for i in range(3))
+    diff = tuple(kd[i]*base[i]/3.14159265 for i in range(3))
+    return tuple((diff[i]+f[i]*spec)*nl for i in range(3))
+def aces_fit(x):
+    x = max(x, 0.0)
+    return clamp01((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14))
+def srgb_byte(x):
+    c = clamp01(x)
+    s = c*12.92 if c <= 0.0031308 else 1.055*(c**(1.0/2.4))-0.055
+    return int(round(255.0*clamp01(s)))
+
+def shade_ground(wp, lights, exposure=1.0):
+    n = (0.0, 1.0, 0.0)
+    v = vnorm(vsub(EYE, wp))
+    col = [GROUND_BASE[i]*AMBIENT_RGB[i]*AMBIENT_A for i in range(3)]
+    for L in lights:
+        if L["type"] == 1:
+            l_dir, att = vnorm(L["dir"]), 1.0
+        else:
+            to_light = vsub(L["pos"], wp)
+            dist = vlen(to_light)
+            l_dir = vscale(to_light, 1.0/max(dist, 0.0001))
+            att = attenuation(dist, L["range"])
+            if L["type"] == 2:
+                att *= spot_cone(vdot(vnorm(L["dir"]), vscale(l_dir, -1.0)), L["ci"], L["co"])
+        rad = tuple(L["color"][i]*(L["intensity"]*att) for i in range(3))
+        b = brdf_direct(n, v, l_dir, GROUND_BASE, 0.0, GROUND_ROUGH)
+        col = [col[i]+b[i]*rad[i] for i in range(3)]
+    return tuple(srgb_byte(aces_fit(c*exposure)) for c in col)
+
+def shade_background(exposure=1.0):
+    return tuple(srgb_byte(aces_fit(c*exposure)) for c in CLEAR)
+
+PROBES = {"ground_front": (0.9, 0.0, 1.6), "ground_back": (-2.2, 0.0, -1.0),
+          "ground_left": (-1.2, 0.0, 1.3)}
+
+def parse_probes(txt):
+    out = {}
+    for m in re.finditer(r"probe (\S+) \((-?\d+), (-?\d+)\) rgb=\((\d+), (\d+), (\d+)\)", txt):
+        out[m.group(1)] = (int(m.group(2)), int(m.group(3)),
+                           (int(m.group(4)), int(m.group(5)), int(m.group(6))))
+    return out
+
+TOL = 4  # octets ; écart maximal observé sur cette scène : 1
+presets = {}
+for preset, nlights in (("all", 3), ("key", 1), ("fill", 1), ("rim", 1),
+                        ("rim_moved", 1), ("none", 0)):
+    txt = Path(f"out/verify/hdr-{preset}.txt").read_text()
+    assert "gpu.hdr result: ok" in txt, txt
+    m = re.search(r"gpu\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) "
+                  r"bytes_static=(\d+) gbuf=(\d+)x(\d+) recreations=(\d+) ready=(\d+) "
+                  r"fmt=(\d+) lights=(\d+) hdr_color_ready=(\d+)", txt)
+    assert m, txt
+    (draws, inst, ind, bf, bs, gw, gh, rec, ready, fmt, nl, hcr) = (int(g) for g in m.groups())
+    assert draws == 4 and inst == 1 and ind == 11862, txt
+    # Formule exacte : 128 (VP) + R1 (2×48 mats + 8×36 verts + 12×4 idx) +
+    # R2 (48×64 palette + 96 instance) + 144 (uniform deferred) + lights×64.
+    assert bf == 128 + (2*48 + 8*36 + 12*4) + (48*64 + 96) + 144 + nlights*64, txt
+    assert bf == 3872 + nlights*64, txt
+    assert bs == 806232 and gw == 640 and gh == 480 and rec == 1, txt
+    assert ready == 1 and fmt == 40 and nl == nlights and hcr == 1, txt
+    # hdr_color AVANT tonemap : émissif (0,2,4) survit en HDR (>1), décodage half.
+    hc = re.search(r"probe hdr_color\.emissive \(\d+, \d+\) linear=\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)", txt)
+    assert hc, txt
+    hr, hg, hb, ha = (float(hc.group(i)) for i in range(1, 5))
+    assert hb > 3.0 and hg > 1.5, txt          # HDR > 1 préservé pré-tonemap
+    assert abs(hg - 2.0) < 0.01 and abs(hb - 4.0) < 0.01, txt
+    # Bracket d'exposition : hdr_color IDENTIQUE (le lighting ne dépend pas de
+    # l'exposition — elle n'agit qu'au composite), pixel final différent.
+    hc2 = re.search(r"probe hdr_color\.bracket_e025 \(\d+, \d+\) linear=\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)", txt)
+    assert hc2 and hc2.groups() == hc.groups(), txt
+    probes = parse_probes(txt)
+    m_b = re.search(r"probe bracket\.e025\.emissive \(\d+, \d+\) rgb=\((\d+), (\d+), (\d+)\)", txt)
+    assert m_b, txt
+    bracket_rgb = tuple(int(m_b.group(i)) for i in range(1, 4))
+    final_rgb = probes["emissive"][2]
+    assert max(abs(bracket_rgb[i]-final_rgb[i]) for i in range(3)) > 10, txt
+    # Clarification sRGB (review R3A) : chemin HDR FINAL = ACES puis sRGB une
+    # seule fois → sRGB(ACES(0.5)) = sRGB(0.61630695) ≈ 206, PAS 188 (188 =
+    # forward sans tonemap, sonde --srgb-probe des chemins R1/R2).
+    assert probes["hdr.srgb"][2] == (srgb_byte(aces_fit(0.5)),) * 3, txt
+    assert srgb_byte(aces_fit(0.5)) == 206 and probes["hdr.srgb"][2] != (188, 188, 188), txt
+    # Comparaison à la référence Python indépendante (caméra + shading complet).
+    lights = rig_lights(preset)
+    exp_bg = shade_background()
+    got_bg = probes["bg"][2]
+    for i in range(3):
+        assert abs(got_bg[i]-exp_bg[i]) <= TOL, (preset, "bg", got_bg, exp_bg)
+    for name, world in PROBES.items():
+        px, py, got = probes[name]
+        assert project(world) == (px, py), (preset, name, "pixel projection")
+        wp = ground_point_at_pixel(px, py)
+        assert wp is not None and vlen(vsub(wp, world)) <= 0.05, (preset, name, wp)
+        exp = shade_ground(wp, lights)
+        for i in range(3):
+            assert abs(got[i]-exp[i]) <= TOL, (preset, name, i, got, exp)
+    assert Path(f"out/verify/hdr-{preset}.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    presets[preset] = probes
+    print(f"verify: hdr {preset} ok — draws={draws} bytes_frame={bf} lights={nl} "
+          f"hdr_color.b={hb} sondes==référence Python (tol {TOL})")
+
+# Inégalités physiques entre presets (preuves lumière on/off/déplacée).
+def lum(rgb): return rgb[0]+rgb[1]+rgb[2]
+gf = {p: presets[p]["ground_front"][2] for p in presets}
+gb = {p: presets[p]["ground_back"][2] for p in presets}
+gl = {p: presets[p]["ground_left"][2] for p in presets}
+assert lum(gf["all"]) > lum(gf["key"]) > lum(gf["none"]), "key on/off + cumul"
+assert lum(gf["rim"]) > lum(gf["none"]) + 60, "pool du spot rim visible au sol"
+assert max(abs(gb["rim"][i]-gb["none"][i]) for i in range(3)) <= 2, "hors cone rim = ambient seul"
+# Déplacer le spot déplace le pool : front s'éteint, left s'allume.
+assert lum(gf["rim"]) > lum(gf["rim_moved"]) + 60, "pool rim quitte ground_front"
+assert lum(gl["rim_moved"]) > lum(gl["rim"]) + 60, "pool rim_moved arrive sur ground_left"
+print("verify: hdr inégalités ok — key on/off, pool spot borné, déplacement rim ↔ rim_moved")
+PY
+
+# Resize HDR : 640x480 -> 800x600 -> 640x480 -> 24x16 (largeur < 32 texels :
+# readback hdr_color borné + fail-closed hors-dimensions) -> 640x480. G-buffer
+# ET hdr_color recréés à chaque étape (compteur recreations), sondes finales
+# identiques à l'initiale.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-resize-demo --headless-render out/verify/hdr-resize --frames 2 > out/verify/hdr-resize.txt
+python3 - <<'PY'
+import re
+from pathlib import Path
+txt = Path("out/verify/hdr-resize.txt").read_text()
+assert "hdr.resize result: ok" in txt, txt
+steps = re.findall(r"hdr\.resize étape(\d) gbuf=(\d+)x(\d+) recreations=(\d+) ready=(\d+) hdr_color_ready=(\d+)", txt)
+assert len(steps) == 4, txt
+expect = [("640", "480"), ("800", "600"), ("640", "480"), ("24", "16")]
+for i, (n, w, h, rec, ready, hcr) in enumerate(steps):
+    assert (w, h) == expect[i], txt
+    assert int(rec) == i+1 and ready == "1" and hcr == "1", txt
+assert "hdr.resize readback<32 ok" in txt, txt
+m = re.search(r"hdr\.resize readback<32 \(5,5\)=\(([^,]+), ([^,]+), ([^)]+)\)", txt)
+assert m, txt
+# Le texel de fond relu dans la cible 24x16 ≈ clear color (0.02, 0.025, 0.04)
+# en half precision — prouve que le readback borné lit les BONNES données.
+r, g, b = (float(m.group(i)) for i in range(1, 4))
+assert abs(r-0.02) < 0.001 and abs(g-0.025) < 0.001 and abs(b-0.04) < 0.001, txt
+for suffix in ("640a", "800", "640b"):
+    assert Path(f"out/verify/hdr-resize-{suffix}.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print("verify: hdr resize ok — recreations 1/2/3/4, hdr_color recréé, readback <32 texels borné + fail-closed")
+PY
+
+# Vues debug G-buffer (bypass tonemap) + lineup HDR avec les vrais matériaux
+# glTF parsés des mobs + vue depth ORTHOGRAPHIQUE explicite (caméra iso de la
+# lineup — formule lin = near + z·(far−near), choisie par l'appelant).
+for vue in normal albedo depth emissive metallic roughness; do
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --hdr-debug "$vue" \
+        --headless-render "out/verify/hdr-debug-$vue.png" --frames 2 > "out/verify/hdr-debug-$vue.txt"
+done
+env -u LD_LIBRARY_PATH ./out/sang-viewer --lineup-demo --hdr-pbr --instances 4 \
+    --headless-render out/verify/lineup-hdr.png --frames 2 > out/verify/lineup-hdr.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --lineup-demo --hdr-pbr --hdr-debug depth-ortho --instances 4 \
+    --headless-render out/verify/lineup-depth-ortho.png --frames 2 > out/verify/lineup-depth-ortho.txt
+python3 - <<'PY'
+import re
+from pathlib import Path
+for vue in ("normal", "albedo", "depth", "emissive", "metallic", "roughness"):
+    txt = Path(f"out/verify/hdr-debug-{vue}.txt").read_text()
+    assert "gpu.hdr result: ok" in txt, (vue, txt)
+    assert Path(f"out/verify/hdr-debug-{vue}.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print("verify: hdr vues debug ok — normal/albedo/depth/emissive/metallic/roughness")
+txt = Path("out/verify/lineup-hdr.txt").read_text()
+assert "lineup.hdr result: ok" in txt, txt
+m = re.search(r"lineup\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) "
+              r"bytes_static=(\d+) presents=(\d+) attempts=(\d+)", txt)
+assert m, txt
+draws, inst, ind, bf, bs, pr, at = (int(g) for g in m.groups())
+assert draws == 6 and inst == 13 and ind == 99450, txt   # 4 geometry + lighting + composite
+assert bf == 16736 + 144 + 3*64 and bs == 1625880, txt
+assert pr == at and pr >= 2, txt
+assert Path("out/verify/lineup-hdr.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+txt2 = Path("out/verify/lineup-depth-ortho.txt").read_text()
+assert "lineup.hdr result: ok" in txt2, txt2
+assert Path("out/verify/lineup-depth-ortho.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print(f"verify: lineup hdr ok — draws={draws} (4 geometry + 2 fullscreen) instances={inst} "
+      f"bytes_frame={bf} + depth-ortho explicite")
+PY
+
+# Runs natifs R3A si un display existe : presents == attempts, compteurs stables.
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --run-ms 3000 > out/verify/hdr-native.txt
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --lineup-demo --hdr-pbr --instances 4 \
+        --run-ms 3000 > out/verify/lineup-hdr-native.txt
+    python3 - <<'PY'
+import re
+from pathlib import Path
+txt = Path("out/verify/hdr-native.txt").read_text()
+assert "gpu.hdr result: ok" in txt, txt
+m = re.search(r"hdr presents=(\d+) attempts=(\d+) draws=(\d+) instances=(\d+) "
+              r"triangles=(\d+) bytes_frame=(\d+)", txt)
+assert m, txt
+pr, at, draws, inst, tris, bf = (int(g) for g in m.groups())
+assert pr == at and pr >= 100 and draws == 4 and inst == 1 and tris == 3954 and bf == 4064, txt
+print(f"verify: hdr natif ok — presents={pr}/{at} draws={draws} triangles={tris} bytes_frame={bf}")
+txt = Path("out/verify/lineup-hdr-native.txt").read_text()
+assert "lineup.hdr result: ok" in txt, txt
+m = re.search(r"lineup\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+) "
+              r"bytes_static=(\d+) presents=(\d+) attempts=(\d+)", txt)
+assert m, txt
+draws, inst, ind, bf, bs, pr, at = (int(g) for g in m.groups())
+assert pr == at and pr >= 100 and draws == 6 and inst == 13 and bf == 17072, txt
+print(f"verify: lineup hdr natif ok — presents={pr}/{at} draws={draws} instances={inst} bytes_frame={bf}")
+PY
+else
+    echo "verify: pas de display — runs natifs R3A sautés"
+fi
+
 python3 - <<'PY'
 import hashlib
 import json
@@ -102,9 +781,608 @@ c = inspect("assets/models/CesiumMan.glb")
 assert c["vertices"] == 3273 and c["indices"] == 14016 and c["indexed"]
 assert c["triangles"] == 4672 and c["joints"] == 19 and len(c["anims"]) == 1
 
-print("verify: inspection indépendante des 4 GLB ok "
+# Cyborg riggé versionné : vérifie le SHA-256 documenté.
+cyborg_sha = sha("assets/models/cyborg-rig.glb")
+assert cyborg_sha == "a1167dbe8622ddca8d434e8c576fdf3284d102dfb9194036c3499a72d535435f", \
+    f"cyborg-rig.glb SHA-256 inattendu: {cyborg_sha}"
+print(f"verify: cyborg-rig.glb SHA-256 ok — {cyborg_sha[:16]}...")
+
+print("verify: inspection indépendante des 5 GLB ok "
       "(goblin 2738v/7 clips, giant 3158v/7 clips, Fox 1728v non indexé/576 tri, "
-      "CesiumMan 3273v/4672 tri)")
+      "CesiumMan 3273v/4672 tri, cyborg-rig 7898v/5 clips/48 joints)")
 PY
 
-echo "verify: ok — check + tests release sang + lint sang + assets dogfood + viewer"
+# ============================================================================
+# Preuves GPU du lot R4A (shadow map directionnelle Depth32Float + PCF 3×3).
+# Une passe depth-only possédée par SANG (même device/encoder) rendue AVANT le
+# G-buffer avec les VRAIS vertex shaders R1/R2 (skinning inclus), puis une
+# visibility PCF 3×3 dans le deferred lighting qui multiplie UNIQUEMENT la
+# contribution directe du caster. Flag --shadows combiné à --hdr-pbr ; sans
+# lui, R3A reste byte-à-byte identique (SHA-256 de référence ci-dessous).
+# ============================================================================
+
+# (a) Non-régression byte-à-byte (review R4A) : hdr-all.png, régénéré par la
+# section R3A ci-dessus avec le binary R4A et les ombres OFF, doit être
+# SHA-256-identique à la référence R3A d'AVANT R4A.
+python3 - <<'PY'
+import hashlib
+from pathlib import Path
+sha = hashlib.sha256(Path("out/verify/hdr-all.png").read_bytes()).hexdigest()
+REF = "3013114f7f0026716992bd0753c95b2526be642a2b8fc383d4e0651adfe6a675"
+assert sha == REF, f"verify: R4A non-régression — hdr-all.png (ombres off) diffère de la référence R3A: {sha}"
+print(f"verify: r4a non-régression byte-à-byte ok — ombres off == référence R3A (sha256 {sha[:16]}…)")
+PY
+
+# (b/c) Ombres ON : stats séparées + sondes assombries vs off, zones éclairées
+# bit-identiques. (d) Lumière déplacée (key_moved) : l'ombre change de côté.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --headless-render out/verify/hdr-shadow-on.png --frames 2 \
+    > out/verify/hdr-shadow-on.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --hdr-lights key_moved \
+    --headless-render out/verify/hdr-shadow-moved.png --frames 2 \
+    > out/verify/hdr-shadow-moved.txt
+
+# (e) Échec EXPLICITE (review R4A) : ombres demandées SANS directionnelle →
+# exit non nul + code d'erreur shadow=10. Jamais de rendu silencieux sans ombre.
+if env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --hdr-lights none \
+    --headless-render out/verify/hdr-shadow-err.png --frames 2 \
+    > out/verify/hdr-shadow-err.txt 2>&1; then
+    echo "verify: ÉCHEC — --shadows sans directionnelle aurait dû échouer explicitement (exit 0)" >&2
+    exit 1
+fi
+
+# (f) PCF aux bords (review R4A) : half-extents 0.3 → shadow_b sort du frustum
+# lumière et doit être ÉCLAIRÉ (valeur ombres-off bit-exacte), jamais de
+# clamp-to-edge réutilisant la depth du bord.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --shadow-extents 0.3 \
+    --headless-render out/verify/hdr-shadow-extents.png --frames 2 \
+    > out/verify/hdr-shadow-extents.txt
+
+# (g) Sweep biais mesuré : défaut (0.002/0.02) vs acné (0/0). Métrique ROI image
+# (décodeur PNG inline) : le défaut doit laisser le sol éclairé PROPRE (0 octet
+# différent de la référence ombres-off) ; biais nul doit montrer l'acné (>90%).
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --headless-render out/verify/hdr-shadow-default.png --frames 2 \
+    > out/verify/hdr-shadow-default.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --shadow-bias 0.0 --shadow-normal-offset 0.0 \
+    --headless-render out/verify/hdr-shadow-acne.png --frames 2 \
+    > out/verify/hdr-shadow-acne.txt
+
+# (h) Resize : la shadow map n'est PAS recréée au resize écran (recreations
+# stable à travers 640×480→800×600→640×480→24×16→640×480) ; un changement de
+# CONFIG explicite (taille 1024→2048, étape 6) la recrée (recreations 1→2).
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-resize-demo --shadows --headless-render out/verify/hdr-resize-shadow --frames 2 \
+    > out/verify/hdr-resize-shadow.txt
+
+# (i) Natif --hdr-pbr --shadows si un display existe : presents == attempts,
+# draws couleur + draws shadow séparés, bytes_frame +240 (R4B params3).
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --shadows --run-ms 3000 > out/verify/hdr-shadow-native.txt
+else
+    echo "verify: pas de display — run natif R4A sauté"
+fi
+
+python3 - <<'PY'
+import re
+import struct
+import zlib
+from pathlib import Path
+
+def probes(path):
+    txt = Path(path).read_text()
+    out = {}
+    for m in re.finditer(r"probe (\S+) \((\d+), (\d+)\) rgb=\((\d+), (\d+), (\d+)\)", txt):
+        out[m.group(1)] = tuple(int(g) for g in m.groups()[3:])
+    return txt, out
+
+def probe(txt, name):
+    m = re.search(rf"probe {re.escape(name)} \(\d+, \d+\) rgb=\((\d+), (\d+), (\d+)\)", txt)
+    assert m, (name, txt)
+    return tuple(int(g) for g in m.groups())
+
+# --- (b/c) Ombres ON vs OFF -------------------------------------------------
+txt_on, _ = probes("out/verify/hdr-shadow-on.txt")
+txt_off = Path("out/verify/hdr-all.txt").read_text()
+assert "gpu.hdr result: ok" in txt_on, txt_on
+m = re.search(r"gpu\.shadow draws=(\d+) indices=(\d+) size=(\d+) recreations=(\d+) "
+              r"ready=(\d+) enabled=(\d+) caster=(\d+) active=(\w+)", txt_on)
+assert m, txt_on
+sdraws, sind, ssize, srec, sready, sen, scaster, sactive = m.groups()
+assert (int(sdraws), int(sind), int(ssize), int(srec), int(sready), int(sen), int(scaster), sactive) == \
+    (2, 11862, 1024, 1, 1, 1, 0, "true"), txt_on
+m = re.search(r"gpu\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+)", txt_on)
+assert m and int(m.group(1)) == 4 and int(m.group(3)) == 11862, txt_on
+bf_on = int(m.group(4))
+assert bf_on == 4064 + 240, txt_on  # +128 frame shadow +112 params shadow (formule R4B, params3 PCSS)
+# Sondes dans l'ombre : chaque canal strictement plus sombre qu'ombres-off.
+for name in ("shadow_a", "shadow_b", "contact"):
+    on, off = probe(txt_on, name), probe(txt_off, name)
+    assert all(o < f for o, f in zip(on, off)), (name, on, off)
+# Sondes hors ombre + émissif + fond tonemappé : BIT-IDENTIQUES ombres on/off
+# (seule la contribution directe du caster est multipliée par la visibility).
+for name in ("lit_a", "lit_b", "ground_front", "ground_back", "ground_left", "emissive", "bg", "hdr.srgb"):
+    assert probe(txt_on, name) == probe(txt_off, name), (name, probe(txt_on, name), probe(txt_off, name))
+assert probe(txt_on, "emissive") == (1, 245, 252), txt_on   # sonde HDR exacte R3A conservée
+assert probe(txt_on, "hdr.srgb") == (206, 206, 206), txt_on  # ACES(0.5)→sRGB, pas 188
+assert Path("out/verify/hdr-shadow-on.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print(f"verify: r4a ombres on/off ok — shadow draws={sdraws} indices={sind} size={ssize} "
+      f"bytes_frame={bf_on} (=4064+240) ; shadow_a/b/contact assombris, lit/émissif/fond bit-identiques")
+
+# --- (d) Lumière déplacée : l'ombre change de côté --------------------------
+txt_mv = Path("out/verify/hdr-shadow-moved.txt").read_text()
+assert "gpu.hdr result: ok" in txt_mv, txt_mv
+sa_on, sa_mv = probe(txt_on, "shadow_a"), probe(txt_mv, "shadow_a")
+la_mv = probe(txt_mv, "lit_a")
+# shadow_a, ombré avec la clé d'origine, redevient éclairé quand la clé bouge :
+# plus clair qu'avant sur chaque canal, et quasi identique à une zone lit du
+# MÊME run (l'ombre s'est déplacée ailleurs).
+assert all(m > o for m, o in zip(sa_mv, sa_on)), (sa_mv, sa_on)
+assert all(abs(a - b) <= 4 for a, b in zip(sa_mv, la_mv)), (sa_mv, la_mv)
+assert Path("out/verify/hdr-shadow-moved.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print(f"verify: r4a lumière déplacée ok — shadow_a {sa_on} → {sa_mv} (≈ lit_a {la_mv})")
+
+# --- (e) Échec explicite ----------------------------------------------------
+txt_err = Path("out/verify/hdr-shadow-err.txt").read_text()
+assert "erreur shadow=10" in txt_err, txt_err
+assert "FAILED" in txt_err, txt_err
+print("verify: r4a échec explicite ok — --shadows sans directionnelle → exit non nul + shadow=10")
+
+# --- (f) PCF aux bords : hors frustum lumière → éclairé, bit-exact off ------
+txt_ex = Path("out/verify/hdr-shadow-extents.txt").read_text()
+assert "gpu.hdr result: ok" in txt_ex, txt_ex
+assert probe(txt_ex, "shadow_b") == probe(txt_off, "shadow_b"), \
+    (probe(txt_ex, "shadow_b"), probe(txt_off, "shadow_b"))
+# shadow_a/contact restent dans le frustum → toujours ombrés, identiques au run on.
+assert probe(txt_ex, "shadow_a") == probe(txt_on, "shadow_a"), txt_ex
+assert probe(txt_ex, "contact") == probe(txt_on, "contact"), txt_ex
+print("verify: r4a PCF bords ok — shadow_b hors frustum éclairé (bit-exact off), shadow_a/contact toujours ombrés")
+
+# --- (g) Sweep biais : métrique ROI image (décodeur PNG inline) -------------
+def decode_png(path):
+    d = Path(path).read_bytes()
+    pos = 8
+    idat = b""
+    w = h = ct = None
+    while pos < len(d):
+        ln = struct.unpack(">I", d[pos:pos + 4])[0]
+        typ = d[pos + 4:pos + 8]
+        data = d[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, bd, ct = struct.unpack(">IIBB", data[:10])
+        elif typ == b"IDAT":
+            idat += data
+        pos += 12 + ln
+    raw = zlib.decompress(idat)
+    ch = {0: 1, 2: 3, 4: 2, 6: 4}[ct]
+    stride = w * ch
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        f = raw[p]; p += 1
+        line = bytearray(raw[p:p + stride]); p += stride
+        if f == 1:
+            for i in range(ch, stride): line[i] = (line[i] + line[i - ch]) & 0xFF
+        elif f == 2:
+            for i in range(stride): line[i] = (line[i] + prev[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                line[i] = (line[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                b = prev[i]; c = prev[i - ch] if i >= ch else 0
+                pp = a + b - c
+                pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 0xFF
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return w, h, ch, bytes(out)
+
+def roi_diff(ref, test, x0, x1, y0, y1):
+    w, h, ch, a = decode_png(ref)
+    w2, h2, ch2, b = decode_png(test)
+    assert (w, h, ch) == (w2, h2, ch2), (ref, test)
+    ndiff = total = maxd = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            for c in range(3):
+                i = (y * w + x) * ch + c
+                total += 1
+                if a[i] != b[i]:
+                    ndiff += 1
+                    maxd = max(maxd, abs(a[i] - b[i]))
+    return ndiff, total, maxd
+
+REF_OFF = "out/verify/hdr-all.png"
+# ROI « sol éclairé » : gauche-avant, loin du personnage et de l'ombre portée.
+ROI_LIT = (40, 260, 340, 470)
+nd, tot, mx = roi_diff(REF_OFF, "out/verify/hdr-shadow-default.png", *ROI_LIT)
+assert nd == 0, f"défaut R4A: sol éclairé non propre ({nd}/{tot} octets différents, max {mx}) — acné résiduelle"
+nd_a, tot_a, mx_a = roi_diff(REF_OFF, "out/verify/hdr-shadow-acne.png", *ROI_LIT)
+assert nd_a / tot_a > 0.90, f"biais nul: acné non détectée ({nd_a}/{tot_a})"
+# Le défaut garde le contact ombré (pas de peter-panning) : contact < off.
+txt_def = Path("out/verify/hdr-shadow-default.txt").read_text()
+assert all(o < f for o, f in zip(probe(txt_def, "contact"), probe(txt_off, "contact"))), txt_def
+print(f"verify: r4a sweep biais ok — défaut sol éclairé {nd}/{tot} octets différents (propre), "
+      f"biais nul {nd_a}/{tot_a} ({100.0*nd_a/tot_a:.1f}%, max {mx_a}) = acné mesurée ; contact ombré au défaut")
+
+# --- (h) Resize : shadow map stable, recréée seulement si config change -----
+txt_rs = Path("out/verify/hdr-resize-shadow.txt").read_text()
+assert "hdr.resize result: ok" in txt_rs, txt_rs
+steps = re.findall(r"hdr\.resize (\S+) shadow size=(\d+) recreations=(\d+) ready=(\d+) draws=(\d+)", txt_rs)
+assert len(steps) >= 3, txt_rs  # étape1 + final + étape6
+for step, size, rec, ready, draws in steps:
+    if step == "étape6":
+        # Changement de config explicite 1024→2048 : recréation attendue.
+        assert (int(size), int(rec), int(ready)) == (2048, 2, 1), txt_rs
+    else:
+        # Resizes écran : JAMAIS de recréation de la shadow map.
+        assert (int(size), int(rec), int(ready), int(draws)) == (1024, 1, 1, 2), (step, txt_rs)
+print("verify: r4a resize ok — shadow map NON recréée aux resizes écran (recreations=1), "
+      "recréée au changement de config explicite (étape6: 1024→2048, recreations=2)")
+
+# --- (i) Natif --shadows ----------------------------------------------------
+nat = Path("out/verify/hdr-shadow-native.txt")
+if nat.exists():
+    txt_nat = nat.read_text()
+    assert "gpu.hdr result: ok" in txt_nat, txt_nat
+    m = re.search(r"hdr presents=(\d+) attempts=(\d+) draws=(\d+) instances=(\d+) "
+                  r"triangles=(\d+) bytes_frame=(\d+) \S+ ready=(\d+) fps=(\d+) us_per_frame=(\d+)", txt_nat)
+    assert m, txt_nat
+    pr, at, draws, inst, tris, bf, ready, fps, usf = (int(g) for g in m.groups())
+    assert pr == at and pr >= 100 and draws == 4 and inst == 1 and tris == 3954 and bf == 4304 and ready == 1, txt_nat
+    m = re.search(r"gpu\.shadow draws=(\d+) indices=(\d+) size=(\d+) recreations=(\d+) "
+                  r"ready=(\d+) enabled=(\d+) caster=(\d+) active=(\w+)", txt_nat)
+    assert m and (int(m.group(1)), int(m.group(2)), int(m.group(5)), m.group(8)) == (2, 11862, 1, "true"), txt_nat
+    print(f"verify: r4a natif ok — presents={pr}/{at} draws={draws}couleur+2shadow triangles={tris} "
+          f"bytes_frame={bf} fps={fps} us/frame={usf}")
+PY
+
+# ============================================================================
+# Preuves GPU du lot R4B (PCSS directionnel + timestamps GPU à la demande).
+# PCSS : mode explicite --shadow-pcss (PCF R4A reste le défaut, hashes
+# inchangés) ; blocker search + pénombre ORTHOGRAPHIQUE (pas de /zb
+# perspective) + filtrage à rayon variable (centre + 8 disque FIXES, qualité
+# non configurable). Timestamps : QuerySet 5 writes + resolve dans le même
+# encoder, readback mapAsync À LA DEMANDE après present (pattern SangMapWait
+# éprouvé), fail explicite si features absentes.
+# ============================================================================
+
+# (a) Non-régression byte-à-byte PCF après refactors R4B : shadow-on (PCF
+# défaut) doit garder le SHA-256 R4A.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --shadows --headless-render out/verify/r4b-pcf.png --frames 2 \
+    > out/verify/r4b-pcf.txt
+python3 - <<'PY'
+import hashlib
+from pathlib import Path
+sha = hashlib.sha256(Path("out/verify/r4b-pcf.png").read_bytes()).hexdigest()
+REF = "bfc32edf894b280c0db7e4cd5656b13d5d58ff7a9f522947c5d35aa8915fbfef"
+assert sha == REF, f"verify: R4B non-régression — shadow-on PCF diffère de R4A: {sha}"
+print(f"verify: r4b non-régression PCF byte-à-byte ok — shadow-on == R4A (sha256 {sha[:16]}…)")
+PY
+
+# (b) PCSS lab : transition de pénombre MESURÉE sur GPU. Scène à géométrie
+# connue (sol + plan suspendu à hauteur connue). À hauteur élevée (1.2,
+# blocker éloigné), PCSS doit élargir la pénombre vs PCF ; à hauteur basse
+# (0.15, contact), PCSS reste net. Les sondes 'lab x=.. vis=..' sont lues sur
+# la vue debug shadow-vis.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --shadow-lab --shadow-lab-height 1.2 \
+    --headless-render out/verify/r4b-lab-far-pcf.png --frames 2 > out/verify/r4b-lab-far-pcf.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --shadow-lab --shadow-lab-height 1.2 \
+    --shadow-pcss --shadow-softness 0.05 --shadow-max-radius 16 \
+    --headless-render out/verify/r4b-lab-far-pcss.png --frames 2 > out/verify/r4b-lab-far-pcss.txt
+env -u LD_LIBRARY_PATH ./out/sang-viewer --shadow-lab --shadow-lab-height 0.15 \
+    --shadow-pcss --shadow-softness 0.05 --shadow-max-radius 16 \
+    --headless-render out/verify/r4b-lab-contact-pcss.png --frames 2 > out/verify/r4b-lab-contact-pcss.txt
+python3 - <<'PY'
+import re
+from pathlib import Path
+
+def transition_width(path):
+    """Nb de sondes de transition (0 < vis < 255) sur le balayage lab."""
+    n = 0
+    total = 0
+    for line in Path(path).read_text().splitlines():
+        m = re.match(r"lab x=[-\d.e]+ px=-?\d+ py=-?\d+ vis=(\d+)", line)
+        if m:
+            total += 1
+            v = int(m.group(1))
+            if 0 < v < 255:
+                n += 1
+    assert total > 0, f"{path}: aucune sonde lab"
+    return n, total
+
+w_pcf, t1 = transition_width("out/verify/r4b-lab-far-pcf.txt")
+w_pcss, t2 = transition_width("out/verify/r4b-lab-far-pcss.txt")
+w_contact, t3 = transition_width("out/verify/r4b-lab-contact-pcss.txt")
+# Blocker éloigné (h=1.2) : PCSS élargit nettement la pénombre vs PCF.
+assert w_pcss > w_pcf, f"PCSS lointain ({w_pcss}) doit être plus doux que PCF ({w_pcf})"
+assert w_pcss >= 3, f"PCSS lointain: pénombre trop étroite ({w_pcss} sondes)"
+# Contact (h=0.15) : PCSS reste net (transition minimale, ≤ PCF lointain).
+assert w_contact <= w_pcf + 1, f"PCSS contact ({w_contact}) doit rester net (≤ PCF lointain {w_pcf}+1)"
+print(f"verify: r4b PCSS lab ok — transition lointain PCF={w_pcf} vs PCSS={w_pcss} sondes "
+      f"(PCSS plus doux), contact PCSS={w_contact} (net) ; {t1}/{t2}/{t3} sondes")
+PY
+
+# (c) Timestamps GPU natifs (si display) : supported, period>0, durées non
+# nulles, presents==attempts. Le readback toutes les 20 frames perturbe la
+# cadence (documenté) — on vérifie la validité, pas un FPS cible.
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --gpu-timings --run-ms 2500 > out/verify/r4b-timing.txt
+    python3 - <<'PY'
+import re
+from pathlib import Path
+txt = Path("out/verify/r4b-timing.txt").read_text()
+assert "gpu.hdr result: ok" in txt, txt
+m = re.search(r"gpu\.timing supported=(\d+) ready=(\d+) period_ns=([-\d.e]+) samples=(\d+)", txt)
+assert m, txt
+supported, ready, period, samples = int(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(4))
+assert supported == 1 and ready == 1, f"timestamps non supportés: {txt}"
+assert period > 0.0, f"période nulle: {txt}"
+assert samples > 0, f"aucun échantillon: {txt}"
+m = re.search(r"gpu\.timing total_ns min=([-\d.e]+) p50=([-\d.e]+) p95=([-\d.e]+) max=([-\d.e]+)", txt)
+assert m, txt
+tmin, p50, p95, tmax = (float(g) for g in m.groups())
+# Durées non nulles et ordonnées (validité/ordering des ticks validée en C).
+assert tmin > 0.0 and p50 > 0.0 and p95 >= p50 and tmax >= p95, f"durées invalides: {txt}"
+m = re.search(r"hdr presents=(\d+) attempts=(\d+)", txt)
+assert m and m.group(1) == m.group(2), f"presents != attempts: {txt}"
+print(f"verify: r4b timestamps ok — supported=1 period={period}ns samples={samples} "
+      f"total_ns p50={p50:.0f} p95={p95:.0f} (durées GPU réelles, UI/present exclus)")
+PY
+else
+    echo "verify: pas de display — run natif timestamps R4B sauté"
+fi
+
+# (d) Fix boucle fenêtrée HDR (fenêtre vide + « Application ne répond pas ») :
+# auto-test de bout en bout des contrôles, --clip réellement câblé sur les
+# chemins HDR, et run SANS --run-ms vivant au-delà de 5 s (plus de budget
+# implicite de 5 s). Tout est fail-closed : exit non zéro = gate rouge.
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+    # Auto-test touches : injecte Espace/N/P/'a'/Échap via post_event (API host
+    # existante) dans sa propre fenêtre ; la boucle DOIT sortir par l'Échap
+    # injecté avec toutes les transitions observées et presents == attempts.
+    if ! env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --hdr-self-test-keys > out/verify/hdr-self-test-keys.txt 2>&1; then
+        echo "verify: FAILED — self-test touches HDR (voir ci-dessous)"
+        cat out/verify/hdr-self-test-keys.txt
+        exit 1
+    fi
+    python3 - <<'PY'
+import re
+from pathlib import Path
+txt = Path("out/verify/hdr-self-test-keys.txt").read_text()
+assert "gpu.hdr self-test: ok" in txt, txt
+m = re.search(r"self-test touches: pause_on=(\w+) pause_off=(\w+) clip_next=(\w+) clip_prev=(\w+) touche_non_câblée_ignorée=(\w+)", txt)
+assert m, txt
+assert all(g == "true" for g in m.groups()), f"transition manquante: {txt}"
+m = re.search(r"hdr presents=(\d+) attempts=(\d+)", txt)
+assert m and m.group(1) == m.group(2), f"presents != attempts: {txt}"
+print("verify: hdr self-test touches ok — chaîne post_event→poll→scanner→hdr_loop_apply_key "
+      "prouvée de bout en bout (pause on/off, N/P wrap, touche non câblée ignorée, Échap), presents==attempts")
+PY
+
+    # --clip sur le chemin HDR headless : le nom « idle » doit donner le MÊME
+    # PNG byte-à-byte que l'index 0 (hdr-all.png, déjà asserté contre la
+    # référence R4A plus haut) ; « walk » doit différer ; « 99 » refusé.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --clip idle --headless-render out/verify/hdr-clip-idle.png --frames 2 > out/verify/hdr-clip-idle.txt
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --clip walk --headless-render out/verify/hdr-clip-walk.png --frames 2 > out/verify/hdr-clip-walk.txt
+    if env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr --clip 99 --headless-render out/verify/hdr-clip-99.png --frames 2 > out/verify/hdr-clip-99.txt 2>&1; then
+        echo "verify: FAILED — --clip 99 accepté alors qu'il est hors limites"
+        exit 1
+    fi
+    grep -q "hors limites" out/verify/hdr-clip-99.txt
+    python3 - <<'PY'
+import hashlib
+from pathlib import Path
+h = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+h_ref = h("out/verify/hdr-all.png")   # clip 0 (défaut), asserté référence R4A plus haut
+h_idle = h("out/verify/hdr-clip-idle.png")
+h_walk = h("out/verify/hdr-clip-walk.png")
+assert h_idle == h_ref, f"--clip idle (nom) != clip 0 (index) : {h_idle} vs {h_ref}"
+assert h_walk != h_ref, "--clip walk identique à idle — le clip n'a pas d'effet réel"
+print(f"verify: hdr --clip ok — nom«idle»==index 0 byte-à-byte ({h_idle[:12]}…), "
+      f"walk différent ({h_walk[:12]}…), hors-limites refusé (exit non zéro)")
+PY
+
+    # Sans --run-ms : la boucle ne doit PAS quitter d'elle-même (ancien bug :
+    # budget implicite de 5000 ms). Vivant après 7 s, puis tué par le gate.
+    env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+        --hdr-pbr > out/verify/hdr-norunms.txt 2>&1 &
+    pid=$!
+    sleep 7
+    if kill -0 $pid 2>/dev/null; then
+        kill $pid 2>/dev/null
+        wait $pid 2>/dev/null || true
+        echo "verify: hdr sans --run-ms ok — processus vivant après 7 s (boucle jusqu'à Échap/fermeture)"
+    else
+        echo "verify: FAILED — hdr sans --run-ms mort avant 7 s (budget implicite ?)"
+        cat out/verify/hdr-norunms.txt
+        exit 1
+    fi
+else
+    echo "verify: pas de display — preuves boucles HDR fenêtrées sautées"
+fi
+
+# ============================================================================
+# Preuves GPU du lot R5 (bloom HDR dans le pre-pass : bright pass à seuil
+# soft-knee sur hdr_color, flou séparable 9 taps à DEUX échelles (demi + quart
+# de résolution, ping-pong), composite du glow AVANT exposition/tonemap).
+# Flag --bloom combiné à --hdr-pbr ; DÉSACTIVÉ par défaut — sans lui, le
+# chemin R3A/R4A/R4B reste byte-à-byte identique (SHA-256 de référence
+# assertés plus haut, sections R4A (a) et R4B (a)).
+# ============================================================================
+
+# (a) Bloom ON : compteurs (draws 4→10 = +6 passes fullscreen, bytes_frame
+# +64 = uniforme SangGpuBloomFrame uploadé une fois par frame), PNG différent
+# de bloom-off, pixels MODIFIÉS tous éclaircis (glow additif), localisés autour
+# de l'émissif, coins identiques, hdr_color INCHANGÉ (le glow est ajouté dans
+# le composite, jamais dans le lighting).
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --bloom --headless-render out/verify/r5-bloom-on.png --frames 2 \
+    > out/verify/r5-bloom-on.txt
+python3 - <<'PY'
+import re
+import struct
+import zlib
+from pathlib import Path
+
+txt = Path("out/verify/r5-bloom-on.txt").read_text()
+assert "gpu.hdr result: ok" in txt, txt
+m = re.search(r"gpu\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+)", txt)
+assert m, txt
+draws, instances, indices, bf_on = (int(g) for g in m.groups())
+assert draws == 10, txt          # 4 (R3A) + 6 passes bloom
+assert indices == 11862, txt
+m = re.search(r"gpu\.bloom enabled=(\w+) active=(\w+) threshold=(\S+) knee=(\S+) intensity=(\S+) ready=(\d+)", txt)
+assert m and m.group(1) == "true" and m.group(2) == "true" and m.group(6) == "1", txt
+# bytes_frame bloom-on = bloom-off + 64 (uniforme de frame bloom).
+txt_off = Path("out/verify/hdr-all.txt").read_text()
+m_off = re.search(r"gpu\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+)", txt_off)
+assert m_off and int(m_off.group(1)) == 4, txt_off
+bf_off = int(m_off.group(4))
+assert bf_on == bf_off + 64, (bf_on, bf_off)
+# hdr_color INCHANGÉ entre off et on (le glow ne modifie pas le lighting).
+def hdr_color(txt):
+    m = re.search(r"probe hdr_color\.emissive \(\d+, \d+\) linear=\(([^)]+)\)", txt)
+    assert m, txt
+    return m.group(1)
+assert hdr_color(txt) == hdr_color(txt_off), "hdr_color a changé avec le bloom"
+# Sonde émissive finale PLUS CLAIRE avec le bloom (glow additif au centre).
+def probe(txt, name):
+    m = re.search(rf"probe {re.escape(name)} \(\d+, \d+\) rgb=\((\d+), (\d+), (\d+)\)", txt)
+    assert m, (name, txt)
+    return tuple(int(g) for g in m.groups())
+e_on, e_off = probe(txt, "emissive"), probe(txt_off, "emissive")
+assert sum(e_on) > sum(e_off), (e_on, e_off)
+# Diff pixels mesuré : tous les pixels modifiés sont éclaircis, localisés,
+# coins identiques (le fond lointain ne glow pas).
+def decode_png(path):
+    d = Path(path).read_bytes()
+    pos = 8
+    idat = b""
+    w = h = ct = None
+    while pos < len(d):
+        ln = struct.unpack(">I", d[pos:pos + 4])[0]
+        typ = d[pos + 4:pos + 8]
+        data = d[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, bd, ct = struct.unpack(">IIBB", data[:10])
+        elif typ == b"IDAT":
+            idat += data
+        pos += 12 + ln
+    raw = zlib.decompress(idat)
+    ch = {0: 1, 2: 3, 4: 2, 6: 4}[ct]
+    stride = w * ch
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        f = raw[p]; p += 1
+        line = bytearray(raw[p:p + stride]); p += stride
+        if f == 1:
+            for i in range(ch, stride): line[i] = (line[i] + line[i - ch]) & 0xFF
+        elif f == 2:
+            for i in range(stride): line[i] = (line[i] + prev[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                line[i] = (line[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                b = prev[i]; c = prev[i - ch] if i >= ch else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 0xFF
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return w, h, ch, bytes(out)
+
+w, h, ch, a = decode_png("out/verify/hdr-all.png")
+w2, h2, ch2, b = decode_png("out/verify/r5-bloom-on.png")
+assert (w, h, ch) == (w2, h2, ch2)
+diff = bright = dark = 0
+for i in range(w * h):
+    o = i * ch
+    da = a[o] + a[o + 1] + a[o + 2]
+    db = b[o] + b[o + 1] + b[o + 2]
+    if a[o:o + 3] != b[o:o + 3]:
+        diff += 1
+        if db > da: bright += 1
+        elif db < da: dark += 1
+assert diff > 1000, f"bloom sans effet mesurable: {diff} pixels modifiés"
+assert dark == 0, f"{dark} pixels assombris — le glow additif ne doit jamais assombrir"
+assert bright == diff, (bright, diff)
+for (x, y) in [(8, 8), (w - 9, 8), (8, h - 9), (w - 9, h - 9)]:
+    o = (y * w + x) * ch
+    assert a[o:o + 3] == b[o:o + 3], f"coin ({x},{y}) modifié — le glow déborde partout"
+print(f"verify: r5 bloom on ok — draws=10 bytes_frame +64, {diff} pixels modifiés "
+      f"(tous éclaircis, 0 assombri), hdr_color inchangé, coins identiques, sonde émissive {e_off} → {e_on}")
+PY
+
+# (b) Interop R5/R4A : bloom + ombres — bytes_frame +240 (shadow R4B) +64
+# (bloom), draws shadow séparés inchangés.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --bloom --shadows --headless-render out/verify/r5-bloom-shadow.png --frames 2 \
+    > out/verify/r5-bloom-shadow.txt
+python3 - <<'PY'
+import re
+from pathlib import Path
+txt = Path("out/verify/r5-bloom-shadow.txt").read_text()
+assert "gpu.hdr result: ok" in txt, txt
+m = re.search(r"gpu\.hdr draws=(\d+) instances=(\d+) indices=(\d+) bytes_frame=(\d+)", txt)
+assert m and int(m.group(1)) == 10, txt
+m2 = re.search(r"gpu\.shadow draws=(\d+) indices=(\d+)", txt)
+assert m2 and int(m2.group(1)) == 2, txt
+txt_off = Path("out/verify/hdr-all.txt").read_text()
+bf_off = int(re.search(r"bytes_frame=(\d+)", txt_off).group(1))
+assert int(m.group(4)) == bf_off + 240 + 64, (m.group(4), bf_off)
+print(f"verify: r5 bloom+shadows ok — draws=10, shadow draws=2, bytes_frame +240+64")
+PY
+
+# (c) Vue debug : le bloom est BYPASSÉ (comme le tonemap) — draws restent 4,
+# bytes_frame inchangés, bloom actif=false.
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --hdr-pbr --bloom --hdr-debug emissive --headless-render out/verify/r5-bloom-debug.png --frames 2 \
+    > out/verify/r5-bloom-debug.txt
+python3 - <<'PY'
+import re
+from pathlib import Path
+txt = Path("out/verify/r5-bloom-debug.txt").read_text()
+assert "gpu.hdr result: ok" in txt, txt
+m = re.search(r"gpu\.hdr draws=(\d+) .* bytes_frame=(\d+)", txt)
+assert m and int(m.group(1)) == 4, txt
+m2 = re.search(r"gpu\.bloom enabled=(\w+) active=(\w+)", txt)
+assert m2 and m2.group(1) == "true" and m2.group(2) == "false", txt
+txt_off = Path("out/verify/hdr-all.txt").read_text()
+bf_off = int(re.search(r"bytes_frame=(\d+)", txt_off).group(1))
+assert int(m.group(2)) == bf_off, (m.group(2), bf_off)
+print("verify: r5 bloom bypassé sur vue debug ok — draws=4, bytes_frame inchangés, active=false")
+PY
+
+# (d) --bloom SANS --hdr-pbr refusé explicitement (exit non nul + message).
+if env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb \
+    --bloom --headless-render out/verify/r5-bloom-sans-hdr.png --frames 1 \
+    > out/verify/r5-bloom-sans-hdr.txt 2>&1; then
+    echo "verify: ÉCHEC — --bloom sans --hdr-pbr aurait dû être refusé (exit 0)" >&2
+    exit 1
+fi
+grep -q "requiert --hdr-pbr" out/verify/r5-bloom-sans-hdr.txt
+echo "verify: r5 --bloom sans --hdr-pbr refusé explicitement ok"
+
+echo "verify: ok — check + tests release sang + lint sang + assets dogfood + viewer + preuves GPU R1/R2/R2b/R3A/R4A/R4B/R5 + fix boucle HDR (self-test touches, --clip, sans --run-ms)"

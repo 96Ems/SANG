@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# ============================================================================
+# verify-r7r8 — preuves exécutables des lots R7 (éclairage) et R8 (post-process).
+#
+# Script de PREUVES séparé : ne modifie PAS scripts/verify (les références
+# SHA-256 R3A/R4/R5/R6 hors flags restent vertes). Toutes les sorties vont
+# dans out/r7r8/.
+#
+# Rejoue :
+#   1. captures headless A/B (640×480, Vulkan) des effets :
+#      metal_off/on, detail_off/on, wet_off/on (+ wet.png), ssao_off/on,
+#      ssao_ortho_off/on, fog_off/on, bloom_old/new, fxaa_off/on,
+#      grade_off/on, tout_on, tout_on_ortho, metal_arch_off/on,
+#      detail_tile_off/on, shadows_on.
+#   2. mesures pixels INDÉPENDANTES (décodeur PNG Python stdlib + zlib) :
+#      luminance des métaux (ROI torse) avant/après IBL, énergie de détail,
+#      assombrissement des flaques, AO (contact + ortho), brouillard,
+#      douceur du halo bloom (gradient/laplacien), énergie de bord FXAA,
+#      dithering (std du fond auparavant constant), non-régression SHA-256.
+#   3. compteurs exacts (draws/bytes_frame/instances) vérifiés par le viewer
+#      (ligne « gpu.hdr result: ok », le viewer échoue code 6 sinon).
+#
+# Usage : ./scripts/verify-r7r8   (depuis la racine du dépôt)
+# ============================================================================
+set -eu
+cd "$(dirname "$0")/.."
+DIR=out/r7r8
+mkdir -p "$DIR"
+ARCH=~/Work/directive-sang/assets/models/mega_arch.glb
+TILE=~/Work/directive-sang/assets/models/mega_tile.glb
+CYB=assets/models/cyborg-rig.glb
+for f in "$ARCH" "$TILE" "$CYB"; do
+    [ -f "$f" ] || { echo "verify-r7r8: asset manquant: $f" >&2; exit 1; }
+done
+./scripts/blood build sang_viewer.main --release -o out/sang-viewer > "$DIR/build.txt" 2>&1
+
+V="env -u LD_LIBRARY_PATH ./out/sang-viewer"
+run() {
+    name="$1"; shift
+    $V "$@" > "$DIR/$name.txt" 2>&1 || { echo "verify-r7r8: $name a échoué" >&2; cat "$DIR/$name.txt" >&2; exit 1; }
+    grep -q "gpu.hdr result: ok" "$DIR/$name.txt" || { echo "verify-r7r8: $name pas ok" >&2; cat "$DIR/$name.txt" >&2; exit 1; }
+}
+
+# --- non-régression (chemin étendu neutre == référence R3A) ---
+run metal_off  --model "$CYB" --hdr-pbr --bloom-quality classic --headless-render "$DIR/metal_off.png" --frames 2
+run detail_off --model "$CYB" --hdr-pbr --bloom-quality classic --headless-render "$DIR/detail_off.png" --frames 2
+run fxaa_off   --model "$CYB" --hdr-pbr --bloom-quality classic --headless-render "$DIR/fxaa_off.png" --frames 2
+run grade_off  --model "$CYB" --hdr-pbr --bloom-quality classic --headless-render "$DIR/grade_off.png" --frames 2
+
+# --- R7 : environnement analytique (métaux) ---
+run metal_on --model "$CYB" --hdr-pbr --hdr-env --hdr-neon --hdr-env-intensity 4.0 --hdr-neon-intensity 6.0 \
+    --headless-render "$DIR/metal_on.png" --frames 2
+run metal_arch_off --hdr-pbr --hdr-static "$ARCH" --hdr-ortho --bloom-quality classic \
+    --headless-render "$DIR/metal_arch_off.png" --frames 2
+run metal_arch_on --hdr-pbr --hdr-static "$ARCH" --hdr-ortho --hdr-env --hdr-neon --hdr-env-intensity 3.0 --hdr-neon-intensity 4.0 \
+    --headless-render "$DIR/metal_arch_on.png" --frames 2
+
+# --- R7 : détail procédural ---
+run detail_on --model "$CYB" --hdr-pbr --hdr-detail --hdr-detail-scale 3.0 \
+    --headless-render "$DIR/detail_on.png" --frames 2
+run detail_tile_off --hdr-pbr --hdr-static "$TILE" --hdr-env --hdr-ortho --hdr-env-intensity 4.0 --bloom-quality classic \
+    --headless-render "$DIR/detail_tile_off.png" --frames 2
+run detail_tile_on --hdr-pbr --hdr-static "$TILE" --hdr-env --hdr-ortho --hdr-env-intensity 4.0 --hdr-detail --hdr-detail-scale 2.0 \
+    --headless-render "$DIR/detail_tile_on.png" --frames 2
+
+# --- R7 : wetness (flaques) ---
+run wet_off --model "$CYB" --hdr-pbr --hdr-env --hdr-neon --hdr-env-intensity 4.0 --hdr-neon-intensity 4.0 --hdr-detail-scale 5.0 --bloom-quality classic \
+    --headless-render "$DIR/wet_off.png" --frames 2
+run wet_on --model "$CYB" --hdr-pbr --hdr-env --hdr-neon --hdr-env-intensity 4.0 --hdr-neon-intensity 4.0 --hdr-detail-scale 5.0 \
+    --hdr-wet --hdr-wetness 0.85 --headless-render "$DIR/wet_on.png" --frames 2
+cp "$DIR/wet_on.png" "$DIR/wet.png"
+
+# --- R7 : brouillard ortho ---
+run fog_off --hdr-pbr --hdr-static "$TILE" --hdr-env --hdr-ortho --hdr-env-intensity 2.2 --bloom-quality classic \
+    --headless-render "$DIR/fog_off.png" --frames 2
+run fog_on --hdr-pbr --hdr-static "$TILE" --hdr-env --hdr-ortho --hdr-env-intensity 2.2 --hdr-fog --hdr-fog-density 0.8 \
+    --headless-render "$DIR/fog_on.png" --frames 2
+
+# --- R8 : SSAO (perspective + ortho) ---
+run ssao_off --model "$CYB" --hdr-pbr --hdr-env --hdr-lights none --hdr-env-intensity 6.0 --bloom-quality classic \
+    --headless-render "$DIR/ssao_off.png" --frames 2
+run ssao_on --model "$CYB" --hdr-pbr --hdr-env --hdr-lights none --hdr-env-intensity 6.0 --ssao --ssao-radius 1.2 --ssao-intensity 2.0 --ssao-bias 0.005 \
+    --headless-render "$DIR/ssao_on.png" --frames 2
+run ssao_ortho_off --hdr-pbr --hdr-static "$ARCH" --hdr-env --hdr-ortho --hdr-lights none --hdr-env-intensity 6.0 --bloom-quality classic \
+    --headless-render "$DIR/ssao_ortho_off.png" --frames 2
+run ssao_ortho_on --hdr-pbr --hdr-static "$ARCH" --hdr-env --hdr-ortho --hdr-lights none --hdr-env-intensity 6.0 --ssao --ssao-radius 1.0 --ssao-intensity 2.0 --ssao-bias 0.005 \
+    --headless-render "$DIR/ssao_ortho_on.png" --frames 2
+
+# --- R8 : bloom qualité (ancien R5 vs pyramide) ---
+run bloom_old --model "$CYB" --hdr-pbr --bloom --headless-render "$DIR/bloom_old.png" --frames 2
+run bloom_new --model "$CYB" --hdr-pbr --bloom --bloom-quality pyramid --headless-render "$DIR/bloom_new.png" --frames 2
+run bloom_new_radius2 --model "$CYB" --hdr-pbr --bloom --bloom-quality pyramid --bloom-radius 2.0 \
+    --headless-render "$DIR/bloom_new_radius2.png" --frames 2
+
+# --- R8 : FXAA ---
+run fxaa_on --model "$CYB" --hdr-pbr --bloom-quality classic --fxaa --headless-render "$DIR/fxaa_on.png" --frames 2
+
+# --- R8 : étalonnage + dithering ---
+run grade_on --model "$CYB" --hdr-pbr --bloom-quality classic --grade --dither --headless-render "$DIR/grade_on.png" --frames 2
+
+# --- combinaisons ---
+run tout_on --model "$CYB" --hdr-pbr --hdr-env --hdr-neon --hdr-detail --hdr-wet --hdr-fog \
+    --ssao --fxaa --grade --dither --bloom --bloom-quality pyramid \
+    --headless-render "$DIR/tout_on.png" --frames 2
+run tout_on_ortho --model "$CYB" --hdr-pbr --hdr-env --hdr-neon --hdr-detail --hdr-wet --hdr-fog --hdr-ortho \
+    --ssao --fxaa --grade --dither --bloom --bloom-quality pyramid \
+    --headless-render "$DIR/tout_on_ortho.png" --frames 2
+run shadows_on --model "$CYB" --hdr-pbr --shadows --hdr-env --hdr-detail --hdr-wet \
+    --ssao --fxaa --grade --dither --bloom --bloom-quality pyramid \
+    --headless-render "$DIR/shadows_on.png" --frames 2
+
+python3 - <<'PY'
+import hashlib, math, re, struct, zlib
+from pathlib import Path
+
+DIR = Path("out/r7r8")
+
+def decode_png(path):
+    d = Path(path).read_bytes()
+    assert d[:8] == b"\x89PNG\r\n\x1a\n", path
+    pos = 8; idat = b""; w = h = ct = None
+    while pos < len(d):
+        ln = struct.unpack(">I", d[pos:pos + 4])[0]
+        typ = d[pos + 4:pos + 8]; data = d[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, bd, ct = struct.unpack(">IIBB", data[:10])
+            assert bd == 8 and ct in (2, 6), (path, bd, ct)
+        elif typ == b"IDAT":
+            idat += data
+        pos += 12 + ln
+    raw = zlib.decompress(idat)
+    ch = 3 if ct == 2 else 4
+    stride = w * ch
+    out = bytearray(h * stride); prev = bytearray(stride); p = 0
+    for y in range(h):
+        f = raw[p]; p += 1
+        line = bytearray(raw[p:p + stride]); p += stride
+        if f == 1:
+            for i in range(ch, stride): line[i] = (line[i] + line[i - ch]) & 0xFF
+        elif f == 2:
+            for i in range(stride): line[i] = (line[i] + prev[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                line[i] = (line[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                b = prev[i]; c = prev[i - ch] if i >= ch else 0
+                pp = a + b - c
+                pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 0xFF
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return w, h, ch, bytes(out)
+
+def sha(name):
+    return hashlib.sha256((DIR / name).read_bytes()).hexdigest()
+
+def log(name):
+    return (DIR / f"{name}.txt").read_text()
+
+def luma(px, ch, i):
+    return 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]
+
+def roi_stats(a, b, x0, x1, y0, y1):
+    """Stats sur ROI : moyennes luma, ecart-type, variation totale, diff."""
+    w, h, ch, pa = a; w2, h2, ch2, pb = b
+    assert (w, h, ch) == (w2, h2, ch2)
+    sa = sb = sa2 = 0.0; n = 0; nd = 0; maxd = 0
+    diffs = []
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * w + x) * ch
+            la = luma(pa, ch, i); lb = luma(pb, ch, i)
+            sa += la; sb += lb; sa2 += la * la; n += 1
+            d = abs(la - lb)
+            diffs.append(lb - la)
+            if pa[i:i + 3] != pb[i:i + 3]:
+                nd += 1
+                maxd = max(maxd, max(abs(pa[i] - pb[i]), abs(pa[i+1] - pb[i+1]), abs(pa[i+2] - pb[i+2])))
+    ma = sa / n; mb = sb / n
+    stda = math.sqrt(max(sa2 / n - ma * ma, 0.0))
+    # variation totale (energie de detail/grain) sur la ROI
+    tv = 0.0; tvc = 0
+    for y in range(y0, y1 - 1):
+        for x in range(x0, x1 - 1):
+            i = (y * w + x) * ch
+            l0 = luma(pa, ch, i)
+            tv += abs(luma(pa, ch, i + ch) - l0) + abs(luma(pa, ch, i + w * ch) - l0)
+            tvc += 2
+    return dict(ma=ma, mb=mb, stda=stda, tv=tv / tvc, nd=nd, n=n, maxd=maxd,
+                mean_d=sum(diffs) / n, dark_a=None)
+
+def count_diff(a, b):
+    w, h, ch, pa = a; _, _, ch2, pb = b
+    assert ch == ch2
+    nd = 0; maxd = 0; sumd = 0
+    for i in range(0, w * h * ch, ch):
+        if pa[i:i+3] != pb[i:i+3]:
+            nd += 1
+            d = max(abs(pa[i] - pb[i]), abs(pa[i+1] - pb[i+1]), abs(pa[i+2] - pb[i+2]))
+            maxd = max(maxd, d); sumd += d
+    return nd, maxd, sumd / max(nd, 1)
+
+# 0) Non-régression byte-à-byte du chemin neutre étendu == référence R3A.
+REF_R3A = "3013114f7f0026716992bd0753c95b2526be642a2b8fc383d4e0651adfe6a675"
+for n in ("metal_off", "detail_off", "fxaa_off", "grade_off"):
+    assert sha(f"{n}.png") == REF_R3A, (n, sha(f"{n}.png"))
+print("verify-r7r8: non-régression chemin neutre == référence R3A (SHA-256) ok")
+
+# 1) Métaux : luminance ROI torse Cyborg + pixels sombres.
+off = decode_png(DIR / "metal_off.png"); on = decode_png(DIR / "metal_on.png")
+w, h, ch, pa = off; _, _, _, pb = on
+s_off = s_on = dark_off = dark_on = n = 0
+for y in range(140, 340):
+    for x in range(285, 355):
+        i = (y * w + x) * ch
+        lo = luma(pa, ch, i); ln = luma(pb, ch, i)
+        s_off += lo; s_on += ln; n += 1
+        if lo < 20.0: dark_off += 1
+        if ln < 20.0: dark_on += 1
+m_off = s_off / n; m_on = s_on / n
+doff = dark_off / n; don = dark_on / n
+print(f"verify-r7r8: metal ROI luma {m_off:.2f} -> {m_on:.2f} (+{m_on - m_off:.2f}), sombre {doff:.3f} -> {don:.3f}")
+assert m_on > m_off + 15.0, (m_off, m_on)
+assert doff > 0.30 and don < 0.25, (doff, don)
+la_off = decode_png(DIR / "metal_arch_off.png"); la_on = decode_png(DIR / "metal_arch_on.png")
+nd, mx, avg = count_diff(la_off, la_on)
+print(f"verify-r7r8: metal mega_arch diff {nd} px, max={mx}, moy={avg:.1f}")
+assert nd > 20000 and mx > 30 and avg > 8.0, (nd, mx, avg)
+
+# 2) Détail : énergie de variation sur le sol (ROI) + image statique mega_tile.
+doff = decode_png(DIR / "detail_off.png"); don = decode_png(DIR / "detail_on.png")
+r = roi_stats(doff, don, 20, 220, 340, 460)
+nd_full, mx_full, avg_full = count_diff(doff, don)
+print(f"verify-r7r8: detail ROIsol tv {r['tv']:.3f} -> {r['mb'] - r['ma']:+.2f} luma ; diff={nd_full} px")
+# variation totale 'on' n'est pas dans roi_stats (calculee sur 'a') -> recalcul direct
+def tv_roi(img, x0, x1, y0, y1):
+    w, h, ch, p = img; tv = 0.0; c = 0
+    for y in range(y0, y1 - 1):
+        for x in range(x0, x1 - 1):
+            i = (y * w + x) * ch; l0 = luma(p, ch, i)
+            tv += abs(luma(p, ch, i + ch) - l0) + abs(luma(p, ch, i + w * ch) - l0); c += 2
+    return tv / c
+tv_off = tv_roi(doff, 20, 220, 340, 460); tv_on = tv_roi(don, 20, 220, 340, 460)
+print(f"verify-r7r8: detail TV sol {tv_off:.4f} -> {tv_on:.4f} (x{tv_on / tv_off:.2f})")
+assert tv_on > tv_off * 1.25, (tv_off, tv_on)
+assert nd_full > 10000, nd_full
+tdoff = decode_png(DIR / "detail_tile_off.png"); tdon = decode_png(DIR / "detail_tile_on.png")
+nd, mx, avg = count_diff(tdoff, tdon)
+print(f"verify-r7r8: detail mega_tile diff {nd} px, max={mx}, moy={avg:.1f}")
+assert nd > 20000 and mx > 10 and avg > 1.0 and avg < 6.0, (nd, mx, avg)
+
+# 3) Wetness : assombrissement + difference sur le sol (flaques rares : la
+# bande de sol touchée est mesurée sur toute la largeur, y 253..381).
+woff = decode_png(DIR / "wet_off.png"); won = decode_png(DIR / "wet_on.png")
+r = roi_stats(woff, won, 0, 640, 253, 381)
+nd, mx, avg = count_diff(woff, won)
+print(f"verify-r7r8: wet sol luma {r['ma']:.2f} -> {r['mb']:.2f}, diff {nd} px, max={mx}, moy={avg:.1f}")
+assert r['mb'] < r['ma'] - 0.3, (r['ma'], r['mb'])
+assert nd > 5000 and mx > 15, (nd, mx)
+assert sha("wet.png") == sha("wet_on.png")
+
+# 4) SSAO : contact (perspective) + ortho mega_arch.
+so_off = decode_png(DIR / "ssao_off.png"); so_on = decode_png(DIR / "ssao_on.png")
+r = roi_stats(so_off, so_on, 260, 380, 300, 360)
+nd, mx, avg = count_diff(so_off, so_on)
+print(f"verify-r7r8: ssao contact luma {r['ma']:.2f} -> {r['mb']:.2f}, diff {nd} px, max={mx}, moy={avg:.1f}")
+assert r['mb'] < r['ma'] - 0.3, (r['ma'], r['mb'])
+assert nd > 2000 and mx > 3, (nd, mx)
+o_off = decode_png(DIR / "ssao_ortho_off.png"); o_on = decode_png(DIR / "ssao_ortho_on.png")
+nd, mx, avg = count_diff(o_off, o_on)
+r = roi_stats(o_off, o_on, 0, 640, 0, 480)
+print(f"verify-r7r8: ssao ortho mega_arch diff {nd} px, max={mx}, moy={avg:.1f}, luma {r['ma']:.2f}->{r['mb']:.2f}")
+assert nd > 500 and r['mb'] < r['ma'], (nd, r['ma'], r['mb'])
+assert "gpu.ext post flags=1" in log("ssao_ortho_on") and "ortho=1" in log("ssao_ortho_on")
+assert "viewdir=1" in log("ssao_ortho_on")
+
+# 5) Brouillard ortho.
+fo = decode_png(DIR / "fog_off.png"); fn = decode_png(DIR / "fog_on.png")
+nd, mx, avg = count_diff(fo, fn)
+r = roi_stats(fo, fn, 0, 640, 0, 480)
+print(f"verify-r7r8: fog ortho diff {nd} px, max={mx}, moy={avg:.1f}, luma {r['ma']:.2f}->{r['mb']:.2f}")
+assert nd > 3000 and mx > 10, (nd, mx)
+txt = log("fog_on")
+assert "fog=1" in txt and "fog_ortho=1" in txt and "viewdir=1" in txt
+
+# 6) Bloom : douceur du halo (gradient max + laplacien) et diff.
+bo = decode_png(DIR / "bloom_old.png"); bn = decode_png(DIR / "bloom_new.png")
+nd, mx, avg = count_diff(bo, bn)
+print(f"verify-r7r8: bloom old/new diff {nd} px, max={mx}, moy={avg:.1f}")
+assert nd > 5000
+def halo_metrics(img, x0, x1, y0, y1):
+    w, h, ch, p = img
+    # max saut adjacent et energie de Laplacien (blockiness) dans le halo
+    max_step = 0.0; lap = 0.0; c = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1 - 1):
+            i = (y * w + x) * ch
+            l0 = luma(p, ch, i); l1 = luma(p, ch, i + ch)
+            max_step = max(max_step, abs(l1 - l0))
+    for y in range(y0 + 1, y1 - 1):
+        for x in range(x0 + 1, x1 - 1):
+            i = (y * w + x) * ch
+            l0 = luma(p, ch, i)
+            lap += abs(4 * l0 - luma(p, ch, i - ch) - luma(p, ch, i + ch) - luma(p, ch, i - w * ch) - luma(p, ch, i + w * ch))
+            c += 1
+    return max_step, lap / c
+# zones de halo hors coeur saturé (autour du billboard cyan x≈110..230,y≈85..205)
+ms_o, lap_o = halo_metrics(bo, 40, 300, 30, 260)
+ms_n, lap_n = halo_metrics(bn, 40, 300, 30, 260)
+print(f"verify-r7r8: bloom halo max_step {ms_o:.2f}->{ms_n:.2f}, laplacien {lap_o:.4f}->{lap_n:.4f}")
+assert lap_n < lap_o, (lap_o, lap_n)
+assert ms_n <= ms_o, (ms_o, ms_n)
+assert "quality=1" in log("bloom_new") and "ready=1" in log("bloom_new")
+assert "draws=13" in log("bloom_new")
+assert "draws=13" in log("bloom_new_radius2")
+
+# 7) FXAA : energie de bord reduite + pixels modifies.
+fo = decode_png(DIR / "fxaa_off.png"); fn = decode_png(DIR / "fxaa_on.png")
+nd, mx, avg = count_diff(fo, fn)
+print(f"verify-r7r8: fxaa diff {nd} px, max={mx}, moy={avg:.1f}")
+assert nd > 1000 and mx > 5
+def edge_energy(img, x0=250, x1=390, y0=110, y1=360):
+    w, h, ch, p = img; e = 0.0; c = 0
+    for y in range(y0, y1 - 1):
+        for x in range(x0, x1 - 1):
+            i = (y * w + x) * ch; l0 = luma(p, ch, i)
+            e += abs(luma(p, ch, i + ch) - l0) + abs(luma(p, ch, i + w * ch) - l0); c += 2
+    return e / c
+ee_off = edge_energy(fo); ee_on = edge_energy(fn)
+print(f"verify-r7r8: fxaa energie de bord ROI {ee_off:.4f} -> {ee_on:.4f}")
+assert ee_on < ee_off, (ee_off, ee_on)
+
+# 8) Etalonnage + dithering : fond uniforme devient bruite (anti-banding)
+go = decode_png(DIR / "grade_off.png"); gn = decode_png(DIR / "grade_on.png")
+def bg_stats(img, x0, x1, y0, y1):
+    w, h, ch, p = img; su = su2 = 0.0; n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * w + x) * ch; l = luma(p, ch, i); su += l; su2 += l * l; n += 1
+    m = su / n
+    return m, math.sqrt(max(su2 / n - m * m, 0.0))
+m0, s0 = bg_stats(go, 560, 630, 20, 80)
+m1, s1 = bg_stats(gn, 560, 630, 20, 80)
+print(f"verify-r7r8: dither fond luma={m0:.2f} std {s0:.3f} -> {m1:.2f} std {s1:.3f}")
+assert s0 < 0.001 and s1 > 0.02, (s0, s1)
+nd, mx, avg = count_diff(go, gn)
+assert nd > 30000
+
+# 9) Combinaisons : compteurs exacts (viewer verifie deja) + logs.
+t = log("tout_on")
+assert "gpu.hdr result: ok" in t and "draws=16" in t
+assert "ssao=1" in t and "fxaa=1" in t and "grade=1" in t and "dither=1" in t
+assert "bloom_pyr_ready=1" in t and "quality=1" in t
+assert "detail=1" in t and "wet=1" in t and "fog=1" in t and "neon=1" in t
+to = log("tout_on_ortho")
+assert "viewdir=1" in to and "fog_ortho=1" in to and "ortho=1" in to and "draws=16" in to
+sh = log("shadows_on")
+assert "shadow_draws=2" in sh and "draws=16" in sh and "gpu.hdr result: ok" in sh
+print("verify-r7r8: combinaisons tout_on / tout_on_ortho / shadows_on ok")
+print("verify-r7r8: TOUT EST OK")
+PY

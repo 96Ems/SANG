@@ -1,0 +1,103 @@
+namespace sang
+
+// ============================================================================
+// Tests du clipping de référence CPU (sang::gpu_clip) — vérité terrain
+// géométrique du clipping near/far matériel du lot R1.
+// ============================================================================
+
+fn clip_near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.0001f32 }
+
+/// Caméra de démo partagée avec le viewer : perspective, eye (0,0,5), near 0.5.
+fn clip_demo_camera() -> Camera {
+    Camera {
+        eye: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fov_y_rad: std.f32.PI / 3.0f32,
+        z_near: 0.5f32,
+        z_far: 50.0f32,
+    }
+}
+
+fn clip_to_clip(vp: math.Mat4, p: math.Vec3) -> math.Vec4 {
+    vp.mul_vec4(p.extend(1.0f32))
+}
+
+test "gpu_clip: un triangle entièrement dans le volume near/far est inchangé" {
+    let vp = view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // Triangle proche de l'origine, largement dans le frustum.
+    let a = clip_to_clip(vp, math.Vec3.new(-0.5f32, -0.5f32, 0.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(0.5f32, -0.5f32, 0.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
+    assert clip_inside_near_far(a, 0.0001f32)
+    assert clip_inside_near_far(b, 0.0001f32)
+    assert clip_inside_near_far(c, 0.0001f32)
+    let out = clip_triangle_near_far(a, b, c)
+    assert out.len() == 3u64
+    assert clip_near(out[0u64].x, a.x) && clip_near(out[0u64].z, a.z)
+}
+
+test "gpu_clip: un triangle entièrement derrière le near est entièrement clippé" {
+    let vp = view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // Tous les sommets derrière la caméra (monde z > 5) : w < 0 et z < 0.
+    let a = clip_to_clip(vp, math.Vec3.new(-0.5f32, -0.5f32, 6.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(0.5f32, -0.5f32, 6.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.5f32, 7.0f32))
+    assert a.w < 0.0f32
+    let out = clip_triangle_near_far(a, b, c)
+    assert out.len() == 0u64
+}
+
+test "gpu_clip: un sommet derrière le near ne droppe PAS le triangle — le polygone clippé est un quad valide" {
+    let vp = view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // Le triangle « near » de la démo : A et B devant le near (monde z = 3.0,
+    // near plan monde à z = 4.5), C derrière la caméra (monde z = 6.5 → w < 0).
+    let a = clip_to_clip(vp, math.Vec3.new(-1.0f32, -1.0f32, 3.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(1.0f32, -1.0f32, 3.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.6f32, 6.5f32))
+    // Pré-condition géométrique : C est bien derrière le near (w < 0), A et B non.
+    assert c.w < 0.0f32
+    assert clip_inside_near_far(a, 0.0001f32)
+    assert clip_inside_near_far(b, 0.0001f32)
+    // L'ancien chemin 2D droppait ce triangle (un sommet invisible) ; la référence
+    // CPU et le rasterizer GPU produisent un quad visible.
+    let out = clip_triangle_near_far(a, b, c)
+    assert out.len() == 4u64
+    for v in out {
+        assert clip_inside_near_far(v, 0.001f32)
+    }
+    // Les deux nouveaux sommets sont sur le plan near (z = 0 en clip).
+    let on_near = 0u64
+    for v in out {
+        if v.z.abs() <= 0.001f32 { on_near += 1u64 }
+    }
+    assert on_near == 2u64
+    // Le quad projeté à l'écran a une aire non nulle dans le viewport 640x480.
+    let s0 = clip_to_screen(out[0u64], 640.0f32, 480.0f32)
+    let s1 = clip_to_screen(out[1u64], 640.0f32, 480.0f32)
+    let s2 = clip_to_screen(out[2u64], 640.0f32, 480.0f32)
+    let area2 = (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
+    assert area2.abs() > 1000.0f32
+}
+
+test "gpu_clip: le plan far clippe aussi (z > w)" {
+    let vp = view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // Deux sommets proches, un au-delà du far (monde z = -60, far à 50).
+    let a = clip_to_clip(vp, math.Vec3.new(-0.5f32, -0.5f32, 0.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(0.5f32, -0.5f32, 0.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.5f32, -60.0f32))
+    assert c.z > c.w // au-delà du far
+    let out = clip_triangle_near_far(a, b, c)
+    assert out.len() == 4u64
+    for v in out {
+        assert clip_inside_near_far(v, 0.001f32)
+    }
+}
+
+test "gpu_clip: clip_to_screen projette le centre NDC au centre du viewport" {
+    let c = clip_to_screen(math.Vec4.new(0.0f32, 0.0f32, 0.5f32, 1.0f32), 640.0f32, 480.0f32)
+    assert clip_near(c.x, 320.0f32) && clip_near(c.y, 240.0f32)
+    // NDC +Y est vers le haut de l'écran (Y pixel vers le bas).
+    let top = clip_to_screen(math.Vec4.new(0.0f32, 1.0f32, 0.5f32, 1.0f32), 640.0f32, 480.0f32)
+    assert clip_near(top.y, 0.0f32)
+}

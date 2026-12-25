@@ -1,0 +1,200 @@
+namespace sang
+
+// ============================================================================
+// Tests de sang::hdr_math (lot R3A) — valeurs de référence calculées par une
+// implémentation Python INDÉPENDANTE (f64, formules publiques : Narkowicz 2015
+// pour l'ACES fit, Cook-Torrance GGX/Smith-Schlick/Schlick pour la BRDF,
+// fenêtre de range « Unreal », smoothstep pour le cone). Jamais de
+// self-assertion de la même formule.
+//
+// Tolérances : relatif 1e-5 (f32 Blood vs f64 Python) SAUF le cas « mirror »
+// de la BRDF (rel 2e-2, documenté) : au pic spéculaire D ~ 1/(π·a²) amplifie
+// l'arrondi f32 de n·h proche de 1 — sensibilité physique, pas une erreur.
+// ============================================================================
+
+fn hdr_near(a: f32, b: f32, rel: f32) -> bool {
+    let diff = (a - b).abs()
+    let scale = if b.abs() > 1.0f32 { b.abs() } else { 1.0f32 }
+    diff <= rel * scale
+}
+
+fn hdr_near3(v: math.Vec3, x: f32, y: f32, z: f32, rel: f32) -> bool {
+    hdr_near(v.x, x, rel) && hdr_near(v.y, y, rel) && hdr_near(v.z, z, rel)
+}
+
+// --- ACES fitted (Narkowicz) : référence Python f64 -------------------------
+
+test "hdr_math: aces_fit correspond aux valeurs Python indépendantes" {
+    // Python : (x*(2.51x+0.03))/(x*(2.43x+0.59)+0.14) clampu [0,1].
+    assert hdr_near(hdr_aces_fit(0.0f32), 0.0f32, 1e-5f32)
+    assert hdr_near(hdr_aces_fit(0.18f32), 0.26689892f32, 1e-5f32)
+    assert hdr_near(hdr_aces_fit(0.5f32), 0.61630695f32, 1e-5f32)
+    assert hdr_near(hdr_aces_fit(1.0f32), 0.80379747f32, 1e-5f32)
+    assert hdr_near(hdr_aces_fit(2.0f32), 0.91485507f32, 1e-5f32)
+    assert hdr_near(hdr_aces_fit(5.0f32), 0.98527569f32, 1e-5f32)
+    assert hdr_near(hdr_aces_fit(16.0f32), 1.0f32, 1e-5f32)
+    // Entrée négative bornée à 0 (garde documentée).
+    assert hdr_aces_fit(-1.0f32) == 0.0f32
+    // HDR > 1 ne clippe PAS bêtement : 5.0 → 0.985 < 1, 16.0 → 1.0 en douceur.
+    assert hdr_aces_fit(5.0f32) < 1.0f32
+    assert hdr_aces_fit(2.0f32) > hdr_aces_fit(1.0f32)
+}
+
+test "hdr_math: tonemap exposition — bracket Python (0.5, 1, 2, 4)" {
+    let c = math.Vec3.new(0.5f32, 1.0f32, 2.0f32)
+    // Python : aces_fit(c*e) par canal.
+    assert hdr_near3(hdr_tonemap(c, 0.5f32), 0.37411095f32, 0.61630695f32, 0.80379747f32, 1e-5f32)
+    assert hdr_near3(hdr_tonemap(c, 1.0f32), 0.61630695f32, 0.80379747f32, 0.91485507f32, 1e-5f32)
+    assert hdr_near3(hdr_tonemap(c, 2.0f32), 0.80379747f32, 0.91485507f32, 0.97341711f32, 1e-5f32)
+    assert hdr_near3(hdr_tonemap(c, 4.0f32), 0.91485507f32, 0.97341711f32, 1.0f32, 1e-5f32)
+    // L exposition change bien le résultat (preuve de bracket HDR) :
+    // à exposition 0.5 le canal 2.0 vaut 0.804, à 4.0 il sature à 1.0.
+    assert hdr_tonemap(c, 0.5f32).z < hdr_tonemap(c, 4.0f32).z
+}
+
+// --- Atténuation 1/d² + fenêtre de range lisse -------------------------------
+
+test "hdr_math: attenuation correspond aux valeurs Python (1/d² + fenêtre)" {
+    // Python : dd=max(d,1e-4) ; att=1/dd² ; si range>0 : att *= clamp(1-(dd/range)^4,0,1)².
+    assert hdr_near(hdr_attenuation(1.0f32, 0.0f32), 1.0f32, 1e-5f32)
+    assert hdr_near(hdr_attenuation(2.0f32, 0.0f32), 0.25f32, 1e-5f32)
+    assert hdr_near(hdr_attenuation(2.0f32, 8.0f32), 0.24805069f32, 1e-5f32)
+    assert hdr_near(hdr_attenuation(4.0f32, 8.0f32), 0.05493164f32, 1e-5f32)
+    assert hdr_near(hdr_attenuation(7.9f32, 8.0f32), 0.00003858f32, 1e-4f32)
+    assert hdr_attenuation(8.0f32, 8.0f32) == 0.0f32   // fenêtre fermée au range
+    assert hdr_attenuation(9.0f32, 8.0f32) == 0.0f32   // au-delà : zéro franc
+    assert hdr_near(hdr_attenuation(0.5f32, 4.0f32), 3.99804711f32, 1e-5f32)
+    // d dégénéré borné (pas de division par zéro) :
+    assert hdr_attenuation(0.0f32, 0.0f32) > 0.0f32
+}
+
+// --- Cone spot doux (smoothstep) ---------------------------------------------
+
+test "hdr_math: spot_cone correspond aux valeurs Python (smoothstep)" {
+    // Python : inner 20° (cos 0.93937271), outer ~34.4° (cos 0.82533561),
+    // smoothstep(cos_outer, cos_inner, cos_angle).
+    let ci = 0.93937271f32
+    let co = 0.82533561f32
+    assert hdr_near(hdr_spot_cone(1.0f32, ci, co), 1.0f32, 1e-5f32)               // 0°
+    assert hdr_near(hdr_spot_cone(0.98480775f32, ci, co), 1.0f32, 1e-5f32)       // 10°
+    assert hdr_near(hdr_spot_cone(0.93969262f32, ci, co), 1.0f32, 1e-5f32)       // 20° (inner)
+    assert hdr_near(hdr_spot_cone(0.89100652f32, ci, co), 0.61293624f32, 1e-5f32) // 27° (cos 27° exact)
+    assert hdr_near(hdr_spot_cone(0.82903757f32, ci, co), 0.00309307f32, 1e-4f32) // 34° (cos 34°)
+    assert hdr_spot_cone(co, ci, co) == 0.0f32                                    // au bord outer : 0 franc
+    assert hdr_spot_cone(0.76604444f32, ci, co) == 0.0f32                          // 40° : dehors
+    // Dégénéré (cos identiques) : marche franche, pas de NaN.
+    assert hdr_spot_cone(0.9f32, 0.9f32, 0.9f32) == 1.0f32
+    assert hdr_spot_cone(0.8f32, 0.9f32, 0.9f32) == 0.0f32
+}
+
+// --- GGX / Smith / Fresnel ----------------------------------------------------
+
+test "hdr_math: ggx_d correspond aux valeurs Python" {
+    // Python : a2=alpha² ; D = a2/(π·((nh²·(a2-1))+1)²), nh clampu [0,1].
+    assert hdr_near(hdr_ggx_d(1.0f32, 0.5f32), 1.27323954f32, 1e-5f32)
+    assert hdr_near(hdr_ggx_d(0.9f32, 0.5f32), 0.51654815f32, 1e-5f32)
+    assert hdr_near(hdr_ggx_d(0.5f32, 0.5f32), 0.12054339f32, 1e-5f32)
+    assert hdr_near(hdr_ggx_d(1.0f32, 0.1f32), 31.83098862f32, 1e-5f32)
+    assert hdr_near(hdr_ggx_d(0.8f32, 0.02f32), 0.00098104f32, 1e-4f32)
+}
+
+test "hdr_math: smith_g correspond aux valeurs Python (k = alpha/2)" {
+    // Python : G1(x)=x/(x(1-k)+k), k=alpha/2 ; G=G1(nv)·G1(nl).
+    assert hdr_near(hdr_smith_g(1.0f32, 1.0f32, 0.5f32), 1.0f32, 1e-5f32)
+    assert hdr_near(hdr_smith_g(0.8f32, 0.6f32, 0.5f32), 0.80672269f32, 1e-5f32)
+    assert hdr_near(hdr_smith_g(0.5f32, 0.5f32, 0.1f32), 0.90702948f32, 1e-5f32)
+    assert hdr_near(hdr_smith_g(0.9f32, 0.4f32, 0.02f32), 0.98412820f32, 1e-5f32)
+}
+
+test "hdr_math: fresnel_schlick correspond aux valeurs Python" {
+    // Python : F = F0 + (1-F0)(1-vh)^5, vh clampu [0,1].
+    let dielectric = math.Vec3.splat(0.04f32)
+    assert hdr_near3(hdr_fresnel_schlick(dielectric, 0.0f32), 1.0f32, 1.0f32, 1.0f32, 1e-5f32)
+    assert hdr_near3(hdr_fresnel_schlick(dielectric, 1.0f32), 0.04f32, 0.04f32, 0.04f32, 1e-5f32)
+    let chrome = math.Vec3.new(0.75f32, 0.76f32, 0.78f32)
+    assert hdr_near3(hdr_fresnel_schlick(chrome, 0.3f32), 0.79201750f32, 0.80033680f32, 0.81697540f32, 1e-5f32)
+    let gold = math.Vec3.new(0.95f32, 0.64f32, 0.54f32)
+    assert hdr_near3(hdr_fresnel_schlick(gold, 0.7f32), 0.95012150f32, 0.64087480f32, 0.54111780f32, 1e-5f32)
+}
+
+test "hdr_math: alpha borné (roughness² >= 1e-4, clamp [0,1])" {
+    assert hdr_near(hdr_alpha(0.5f32), 0.25f32, 1e-5f32)
+    assert hdr_near(hdr_alpha(0.0f32), 0.0001f32, 1e-5f32)   // plancher anti-0/0
+    assert hdr_near(hdr_alpha(1.0f32), 1.0f32, 1e-5f32)
+    assert hdr_near(hdr_alpha(2.0f32), 1.0f32, 1e-5f32)      // clamp haut
+}
+
+// --- BRDF directe complète (Cook-Torrance × n·l, radiance exclue) ------------
+
+test "hdr_math: brdf_direct correspond aux valeurs Python indépendantes" {
+    let n = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    // 1. Diffus pur face à la lumière : base 0.8, metal 0, rough 0.5.
+    //    Python : (0.29539157, 0.29539157, 0.29539157).
+    let d1 = hdr_brdf_direct(n, n, n, math.Vec3.splat(0.8f32), 0.0f32, 0.5f32)
+    assert hdr_near3(d1, 0.29539157f32, 0.29539157f32, 0.29539157f32, 1e-5f32)
+    // 2. Chrome (base 0.75/0.76/0.78, metal 1, rough 0.12), v=l à 45° :
+    //    hors pic → très faible. Python : (6.956e-5, 7.049e-5, 7.235e-5).
+    let v45 = math.Vec3.new(0.0f32, 0.7071068f32, 0.7071068f32)
+    let chrome = math.Vec3.new(0.75f32, 0.76f32, 0.78f32)
+    let d2 = hdr_brdf_direct(n, v45, v45, chrome, 1.0f32, 0.12f32)
+    assert hdr_near3(d2, 0.00006956f32, 0.00007049f32, 0.00007235f32, 1e-4f32)
+    // 3. MÊME chrome en configuration mirror (l = réflexion de v) : pic
+    //    spéculaire. Python f64 : (404.92, 410.30, 421.07). Tolérance релâchée
+    //    (2e-2) documentée : au pic D ~ 1/(π·a²) amplifie l'arrondi f32 de n·h.
+    let l_mirror = math.Vec3.new(0.0f32, 0.7071068f32, -0.7071068f32)
+    let d3 = hdr_brdf_direct(n, v45, l_mirror, chrome, 1.0f32, 0.12f32)
+    assert hdr_near3(d3, 404.91770814f32, 410.30110566f32, 421.06790070f32, 2e-2f32)
+    // 4. Rubber (base 0.02, metal 0, rough 0.86), directions quelconque :
+    //    Python : (0.00746337, 0.00746337, 0.00746337).
+    let v4 = math.Vec3.new(0.3f32, 0.8f32, 0.52f32)
+    let l4 = math.Vec3.new(0.6f32, 0.7f32, 0.38f32)
+    let d4 = hdr_brdf_direct(n, v4, l4, math.Vec3.splat(0.02f32), 0.0f32, 0.86f32)
+    assert hdr_near3(d4, 0.00746337f32, 0.00746337f32, 0.00746337f32, 1e-5f32)
+    // 5. Lumière sous l'horizon (n·l < 0) : zéro franc.
+    let below = math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let d5 = hdr_brdf_direct(n, n, below, math.Vec3.splat(0.8f32), 0.0f32, 0.5f32)
+    assert d5.x == 0.0f32 && d5.y == 0.0f32 && d5.z == 0.0f32
+    // 6. Chrome vs rubber distinguables : le pic mirror du chrome (d3) est
+    //    des ordres de grandeur au-dessus du rubber diffus (d4).
+    assert d3.x > d4.x * 1000.0f32
+    // 7. Vecteurs non normalisés en entrée : normalisés ici (garde), pas de NaN.
+    let d7 = hdr_brdf_direct(math.Vec3.splat(2.0f32), math.Vec3.splat(3.0f32), math.Vec3.splat(5.0f32), math.Vec3.splat(0.5f32), 0.0f32, 0.5f32)
+    assert d7.x == d7.x && d7.y == d7.y && d7.z == d7.z // pas de NaN
+    // 8. Vecteur nul : normalize_or_zero → pas de NaN.
+    let d8 = hdr_brdf_direct(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.splat(0.5f32), 0.0f32, 0.5f32)
+    assert d8.x == d8.x
+}
+// --- Vue debug depth : DEUX formules explicites (review R3A) ----------------
+// Référence Python f64 indépendante : perspective lin=(n·f)/max(f−z·(f−n),1e-6),
+// ortho lin=n+z·(f−n) (depth WebGPU déjà linéaire en ortho) ; affichage lin/f.
+
+test "hdr_math: depth_view perspective correspond aux valeurs Python" {
+    // n=0.1, f=50 (caméra de la démo --hdr-pbr).
+    assert hdr_near(hdr_depth_view(0.977f32, 0.1f32, 50.0f32, false), 0.0801474713f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(0.5f32, 0.1f32, 50.0f32, false), 0.0039920160f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(0.0f32, 0.1f32, 50.0f32, false), 0.002f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(1.0f32, 0.1f32, 50.0f32, false), 1.0f32, 1e-5f32)
+    // Second couple near/far pour éviter l'overfit : n=1, f=10.
+    assert hdr_near(hdr_depth_view(0.9f32, 1.0f32, 10.0f32, false), 0.5263157895f32, 1e-5f32)
+    // Non linéarité perspective : z=0.5 n'est PAS à mi-distance (0.004 << 0.5).
+    assert hdr_depth_view(0.5f32, 0.1f32, 50.0f32, false) < 0.01f32
+}
+
+test "hdr_math: depth_view orthographique correspond aux valeurs Python" {
+    // Depth déjà linéaire en ortho : z=0.5 → (0.1+0.5×49.9)/50 = 0.501.
+    assert hdr_near(hdr_depth_view(0.5f32, 0.1f32, 50.0f32, true), 0.501f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(0.0f32, 0.1f32, 50.0f32, true), 0.002f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(1.0f32, 0.1f32, 50.0f32, true), 1.0f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(0.9f32, 1.0f32, 10.0f32, true), 0.91f32, 1e-5f32)
+    assert hdr_near(hdr_depth_view(0.25f32, 0.5f32, 200.0f32, true), 0.251875f32, 1e-5f32)
+    // Linéarité ortho : z=0.5 est bien à ~mi-parcours (contrairement à persp).
+    let mid = hdr_depth_view(0.5f32, 0.1f32, 50.0f32, true)
+    assert mid > 0.49f32 && mid < 0.51f32
+    // Les deux formules concordent aux extrémités (z=0 → n/f, z=1 → 1).
+    assert hdr_near(hdr_depth_view(0.0f32, 0.1f32, 50.0f32, false), hdr_depth_view(0.0f32, 0.1f32, 50.0f32, true), 1e-5f32)
+    assert hdr_near(hdr_depth_view(1.0f32, 0.1f32, 50.0f32, false), hdr_depth_view(1.0f32, 0.1f32, 50.0f32, true), 1e-5f32)
+    // Paramètres dégénérés : repli documenté sur z clampé, pas de NaN.
+    let deg = hdr_depth_view(0.5f32, 0.0f32, 0.0f32, false)
+    assert deg == deg
+}
+

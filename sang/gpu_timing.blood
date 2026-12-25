@@ -1,0 +1,155 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_timing — timestamps GPU RÉELS à la demande (lot R4B).
+//
+// Mesure le temps GPU des passes 3D du pre-pass HDR via un QuerySet Timestamp
+// (wgpu-native 29) : 5 writes dans l'encoder du pre-pass (début, après shadow,
+// après G-buffer, après lighting, après composite) + resolve en fin de
+// pre-pass. Le READBACK (mapAsync) ne se fait QU'à la demande
+// (gpu_timing_read), APRÈS present, ordered sur la queue — JAMAIS dans les
+// frames normales (pas de stall dans la boucle de jeu).
+//
+// Le temps mesuré est le temps GPU des passes 3D, SANS le pass UI ni le
+// present (qui viennent APRÈS le pre-pass dans le même encoder) — documenté,
+// pas caché. À ne pas confondre avec le temps wall/CPU (mesuré par le viewer
+// via std.sys.Clock).
+//
+// SUPPORT : le host ui active les features TimestampQuery +
+// TimestampQueryInsideEncoders CONDITIONNELLEMENT au support de l'adapter
+// (vendor/wgpu_linux.c). Si le device ne les a pas, gpu_timing_set_enabled
+// pose gpu_last_error() = GPU_ERR_TIMING (fail-closed explicite — jamais de
+// temps simulé) et gpu_timing_info().supported = 0.
+//
+// Le readback est SYNCHRONE (poll jusqu'au callback) : il peut stall la
+// cadence — à utiliser pour le debug/mesure, pas dans la boucle de jeu.
+// ============================================================================
+
+/// Code d'erreur R4B : timestamps demandés mais features absentes du device
+/// ou création du QuerySet/buffers échouée (SANG_GPU_ERR_TIMING côté C).
+pub const GPU_ERR_TIMING: u64 = 11u64
+
+/// Active/désactive l'écriture des timestamps dans le pre-pass HDR. À activer
+/// AVANT les frames mesurées. Si le device ne supporte pas les features →
+/// gpu_last_error() = GPU_ERR_TIMING (fail-closed explicite).
+pub fn gpu_timing_set_enabled(on: bool) needs { GpuHost } {
+    GpuHost.timing_set_enabled(if on { 1u64 } else { 0u64 })
+}
+
+/// Info de support/état des timestamps (SANS readback) :
+/// supported (features présentes sur le device), enabled (demandé), ready
+/// (QuerySet+buffers créés), period_ns (ns par tick GPU), last_valid (un
+/// readback a eu lieu).
+@derive(Copy)
+pub struct GpuTimingInfo {
+    pub supported: u64
+    pub enabled: u64
+    pub ready: u64
+    pub period_ns: f32
+    pub last_valid: u64
+}
+
+pub fn gpu_timing_info() -> GpuTimingInfo needs { GpuHost } {
+    let out = std.buf.filled<u64>(10u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 10u64)
+    let _ = GpuHost.timing_info(mut sl)
+    GpuTimingInfo {
+        supported: out[0u64],
+        enabled: out[1u64],
+        ready: out[2u64],
+        period_ns: std.f32.from_bits(out[3u64].to_u32()),
+        last_valid: out[4u64],
+    }
+}
+
+/// Readback À LA DEMANDE — à appeler APRÈS le present de la frame mesurée
+// (ordered sur la queue après elle). Synchrone : peut stall la cadence
+/// (documenté). Rend true si les ticks ont été relus, false sinon
+/// (gpu_last_error() = GPU_ERR_TIMING).
+pub fn gpu_timing_read() -> bool needs { GpuHost } {
+    GpuHost.timing_read() != 0u64
+}
+
+/// Durées GPU par passe en NANOSECONDES, calculées depuis le DERNIER
+/// readback (gpu_timing_read) : ticks × period_ns. Tant que last_valid = 0
+/// (aucun readback), toutes les durées sont 0.
+///   shadow_ns    = passe shadow depth-only (0 si ombres off)
+///   gbuffer_ns   = passe geometry → G-buffer
+///   lighting_ns  = passe deferred lighting → hdr_color
+///   composite_ns = passe composite → target host
+///   total_ns     = total pre-pass 3D (SANS pass UI ni present)
+@derive(Copy)
+pub struct GpuTimingPassNs {
+    pub shadow_ns: f32
+    pub gbuffer_ns: f32
+    pub lighting_ns: f32
+    pub composite_ns: f32
+    pub total_ns: f32
+}
+
+/// Durées GPU par passe en NANOSECONDES calculées depuis 5 ticks bruts —
+/// fonction PURE (testable SANS GPU). GARDE EXPLICITE anti-underflow (review
+/// R4B) : si les ticks ne sont PAS en ordre croissant strict t0≤t1≤…≤t4 ou si
+/// period ≤ 0, retourne des durées TOUTES NULLES (jamais de soustraction u64
+/// dans le désordre → jamais de durée énorme silencieuse).
+pub fn gpu_timing_durations_ns(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, period_ns: f32) -> GpuTimingPassNs {
+    if !(period_ns > 0.0f32) {
+        return GpuTimingPassNs { shadow_ns: 0.0f32, gbuffer_ns: 0.0f32, lighting_ns: 0.0f32, composite_ns: 0.0f32, total_ns: 0.0f32 }
+    }
+    if !(t0 <= t1 && t1 <= t2 && t2 <= t3 && t3 <= t4) {
+        return GpuTimingPassNs { shadow_ns: 0.0f32, gbuffer_ns: 0.0f32, lighting_ns: 0.0f32, composite_ns: 0.0f32, total_ns: 0.0f32 }
+    }
+    GpuTimingPassNs {
+        shadow_ns: (t1 - t0).to_f32() * period_ns,
+        gbuffer_ns: (t2 - t1).to_f32() * period_ns,
+        lighting_ns: (t3 - t2).to_f32() * period_ns,
+        composite_ns: (t4 - t3).to_f32() * period_ns,
+        total_ns: (t4 - t0).to_f32() * period_ns,
+    }
+}
+
+pub fn gpu_timing_pass_ns() -> GpuTimingPassNs needs { GpuHost } {
+    let out = std.buf.filled<u64>(10u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 10u64)
+    let _ = GpuHost.timing_info(mut sl)
+    let valid = out[4u64]
+    let period = std.f32.from_bits(out[3u64].to_u32())
+    if valid == 0u64 {
+        return GpuTimingPassNs { shadow_ns: 0.0f32, gbuffer_ns: 0.0f32, lighting_ns: 0.0f32, composite_ns: 0.0f32, total_ns: 0.0f32 }
+    }
+    // Délègue à la fonction pure qui garde l'ordre (double barrière C+Blood).
+    gpu_timing_durations_ns(out[5u64], out[6u64], out[7u64], out[8u64], out[9u64], period)
+}
+
+// ---------------------------------------------------------------------------
+// Statistique sur échantillon de readbacks (pur, testable SANS GPU).
+// ---------------------------------------------------------------------------
+
+/// Percentille `p` (0..100) d'un échantillon NON trié — tri par insertion sur
+/// une COPIE (l'entrée n'est pas modifiée). Méthode « nearest-rank » :
+/// rang = ceil(p/100 × n), borné [1, n]. Échantillon vide ou p hors [0,100] →
+/// 0.0 (sûr). Utilisé pour médiane (p50) / p95 des durées GPU mesurées.
+pub fn gpu_timing_percentile(samples: [f32], p: f32) -> f32 {
+    let n = samples.len()
+    if n == 0u64 { return 0.0f32 }
+    if p < 0.0f32 || p > 100.0f32 { return 0.0f32 }
+    // Copie + tri par insertion (petits échantillons de debug).
+    let sorted: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { sorted.push(samples[i]) }
+    for i in 1..n {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+    }
+    // Nearest-rank : rang = ceil(p/100 × n), borné [1, n].
+    let rank_f = (p / 100.0f32) * n.to_f32()
+    let rank_ceil = rank_f.ceil()
+    let rank = rank_ceil.to_u64()
+    if rank < 1u64 { rank = 1u64 }
+    if rank > n { rank = n }
+    sorted[rank - 1u64]
+}

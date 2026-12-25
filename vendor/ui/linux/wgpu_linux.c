@@ -41,7 +41,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "../ui_clips.h"
 
 #define MAX_QUADS       4096u
-#define MAX_TRIS        4096u
+#define MAX_TRIS        65536u
 #define MAX_STROKES     4096u
 #define MAX_GLYPHS      32768u
 #define MAX_CLIPS       16384u
@@ -62,6 +62,8 @@ typedef struct {
 struct UiGpu {
     UiLinuxPostPass     post_next;
     void               *post_ctx;
+    UiLinuxPrePass      pre_next;
+    void               *pre_ctx;
     WGPUInstance        instance;
     WGPUSurface         surface;
     WGPUAdapter         adapter;
@@ -307,6 +309,16 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     return true;
 }
 
+// Persistent pre-pass hook, set/cancel on the owner thread: unlike post_next it also arms on
+// windowed surfaces, and it stays armed across frames until replaced (NULL disarms). While armed
+// the UI pass below loads the target instead of clearing it.
+bool ui_gpu_pre_next(UiGpu *g, UiLinuxPrePass fn, void *ctx) {
+    if (!g) return false;
+    g->pre_next = fn;
+    g->pre_ctx = fn ? ctx : NULL;
+    return true;
+}
+
 static bool surface_supports_present_mode(UiGpu *g, WGPUPresentMode mode) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return false;
@@ -549,6 +561,22 @@ UiGpu *ui_gpu_create(UiSurface *surf, uint32_t width_pt, uint32_t height_pt, flo
 
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
+    // Hook générique R4B : activer les timestamps GPU QUAND l'adapter les
+    // supporte (feature standard TimestampQuery + feature native
+    // TimestampQueryInsideEncoders requise par wgpuCommandEncoderWriteTimestamp
+    // dans wgpu-native 29). Conditionnel au support de l'adapter : sur un
+    // adapter sans support, le device est créé SANS ces features (comportement
+    // antérieur préservé) et les appelants détectent l'absence via
+    // wgpuDeviceHasFeature. Aucun changement de comportement pour le rendu UI.
+    WGPUFeatureName ts_features[2];
+    size_t ts_feature_count = 0;
+    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_TimestampQuery) &&
+        wgpuAdapterHasFeature(g->adapter, (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders)) {
+        ts_features[ts_feature_count++] = WGPUFeatureName_TimestampQuery;
+        ts_features[ts_feature_count++] = (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders;
+    }
+    ddesc.requiredFeatures = ts_features;
+    ddesc.requiredFeatureCount = ts_feature_count;
     DeviceWait *dw = calloc(1, sizeof(*dw));
     if (!dw) { ui_gpu_destroy(g); return NULL; }
     atomic_init(&dw->refs, 2u);
@@ -981,6 +1009,10 @@ uint64_t ui_gpu_render_scene(
 
     uint32_t tn = 0u, base_t = 0u, ov_t = 0u, base_t_max = 0u, ov_t_max = 0u;
     if (tris && tri_count > 0u) {
+        if (tri_count > MAX_TRIS) {
+            fprintf(stderr, "ui linux: triangle budget exceeded: %u > %u; extra triangles dropped\n",
+                tri_count, (unsigned)MAX_TRIS);
+        }
         if (!g->tris) g->tris = calloc(MAX_TRIS, sizeof(TriInst));
         if (!g->tris) return 0;
         ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, MAX_TRIS,
@@ -1041,6 +1073,14 @@ uint64_t ui_gpu_render_scene(
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
+    // Armed pre-pass: the app-owned pass encodes first on the same device/encoder/target, so the
+    // UI below composites over it. The view and encoder are borrowed; the hook must not release
+    // them, and any pipeline it builds must target g->view_fmt (passed as target_format).
+    if (g->pre_next) {
+        UiLinuxPrePass fn = g->pre_next;
+        void *ctx = g->pre_ctx;
+        fn(ctx, g->device, enc, view, g->px_w, g->px_h, (uint32_t)g->view_fmt);
+    }
     uint32_t dy0 = 0, dy1 = 0;
     if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -1067,10 +1107,12 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
 
-    // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
+    // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24). When a pre-pass
+    // is armed the UI pass loads the target instead of clearing it, so the pre-pass content stays
+    // visible under the UI; the clear value only applies to the clearing (unarmed) path.
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view;
-    ca.loadOp = WGPULoadOp_Clear;
+    ca.loadOp = g->pre_next ? WGPULoadOp_Load : WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
     ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
@@ -1348,11 +1390,14 @@ static void drop_readback_buf(UiGpu *g) {
 }
 
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
-    if (!g || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
+    // A zero-capacity call is a dimension query, not a readback. It is valid
+    // for windowed swapchains too (Window.pixel_size uses this form); only the
+    // actual pixel copy is restricted to the offscreen target.
+    if (!g || g->px_w == 0 || g->px_h == 0) return 0uLL;
     if (dst_cap == 0uLL) {
         return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
     }
-    if (!dst) return 0uLL;
+    if (!g->headless || !g->target_tex || !dst) return 0uLL;
     uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
     if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return 0uLL;
     uint64_t tight_total = tight_bpr * (uint64_t)g->px_h;
@@ -1595,6 +1640,10 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 }
 
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
+    (void)g; (void)fn; (void)ctx;
+    return false;
+}
+bool ui_gpu_pre_next(UiGpu *g, UiLinuxPrePass fn, void *ctx) {
     (void)g; (void)fn; (void)ctx;
     return false;
 }

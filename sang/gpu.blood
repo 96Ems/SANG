@@ -1,0 +1,508 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu — passe 3D GPU (lot R1) : depth buffer Depth32Float natif avec depth
+// test/write, clipping near/far matériel par le rasterizer (positions clip avec
+// w — un triangle dont un sommet passe derrière le near n'est PLUS droppé), et
+// soumission de meshes indexés portant position monde, normale, UV et index
+// matériau, avec uniformes caméra.
+//
+// Architecture : le renderer C (sang/gpu_renderer.c) ne crée ni device ni surface.
+// Il s'attache au host ui via le hook générique `blood_linux_pre_next` : à chaque
+// frame présentée, la passe 3D s'encode AVANT la passe UI sur le même WGPUDevice,
+// la même queue et la même target ; la passe UI charge ensuite la target et
+// compose le HUD par-dessus. Aucun readback CPU ni upload d'image 3D par frame.
+// Le rendu headless PNG passe par cette même passe GPU (Window.screenshot ne
+// fait le readback qu'une fois, à la demande).
+//
+// Cycle de vie :
+//   1. `gpu_attach(ui.Window.host_handle(sh))` après l'ouverture du host ;
+//   2. à chaque frame : `gpu_begin_frame()`, `gpu_set_camera*()` /
+//      `gpu_set_view_proj()`, `gpu_submit_mesh()` puis le present ui habituel —
+//      la passe 3D se déclenche toute seule pendant le present ;
+//   3. `gpu_detach()` AVANT `sh.close()` (les objets GPU vivent sur le device
+//      du host).
+//
+// Limites R1 : un seul renderer par processus ; sortie opaque (pas de blend) ;
+// pas de culling configuré ; shading diffus + émissif + spéculaire approché —
+// PBR complet, ombres, glow et HDR/bloom sont hors lot. Le chargeur GLB ne lit
+// pas encore TEXCOORD_0 : les UV venus de glb sont à zéro.
+// ============================================================================
+
+/// Sommet soumissible à la passe 3D : position monde, normale, UV et index
+/// matériau. Layout `@repr(C)` identique à `SangGpuVertex` (36 octets) — prouvé
+/// par les tests de layout via `gpu_debug_read_vertex`.
+@repr(C)
+@derive(Copy)
+pub struct GpuVertex {
+    pub position: math.Vec3
+    pub normal: math.Vec3
+    pub uv: math.Vec2
+    pub material_index: u32
+}
+
+/// Matériau de la passe 3D : baseColor et emissive en linéaire, metallic et
+/// roughness pour préparer le lot lighting. Layout `@repr(C)` identique à
+/// `SangGpuMaterial` (48 octets, stride WGSL multiple de 16) — les deux `pad`
+/// sont réservés et doivent rester à zéro.
+@repr(C)
+@derive(Copy)
+pub struct GpuMaterial {
+    pub base_color: math.Vec4
+    pub emissive: math.Vec4
+    pub metallic: f32
+    pub roughness: f32
+    pub pad0: f32 = 0.0f32
+    pub pad1: f32 = 0.0f32
+}
+
+/// `material_index` spécial de `gpu_submit_mesh` : conserve l'index matériau
+/// porté par chaque vertex au lieu de le remplacer.
+pub const GPU_KEEP_MATERIAL: u32 = 0xFFFFFFFFu32
+
+/// Compteurs de la passe 3D (stats de soumission + frames réellement rendues
+/// par le GPU), lus via `gpu_frame_stats`.
+@derive(Copy)
+pub struct GpuFrameStats {
+    pub vertices: u64
+    pub indices: u64
+    pub meshes: u64
+    pub materials: u64
+    pub frames_rendered: u64
+    pub gpu_ready: u64
+}
+
+/// Service FFI du renderer 3D (symboles `sang_gpu_*` de sang/gpu_renderer.c).
+/// Se provide à la racine (`provide { sang.GpuHost }`), comme `ui.WindowHost`.
+pub extern service GpuHost {
+    fn attach(host: u64) -> u64 = "sang_gpu_attach"
+    fn detach() -> u64 = "sang_gpu_detach"
+    fn attached() -> u64 = "sang_gpu_attached"
+    fn reset() = "sang_gpu_reset"
+    fn begin_frame() = "sang_gpu_begin_frame"
+    fn set_view_proj(m: [f32]) = "sang_gpu_set_view_proj"
+    fn set_eye(v: [f32]) = "sang_gpu_set_eye"
+    fn set_light_dir(v: [f32]) = "sang_gpu_set_light_dir"
+    fn set_clear_color(v: [f32]) = "sang_gpu_set_clear_color"
+    fn set_ambient(a: f32) = "sang_gpu_set_ambient"
+    fn set_materials(mats: [GpuMaterial]) -> u64 = "sang_gpu_set_materials"
+    fn submit_mesh(verts: [GpuVertex], indices: [u32], material_index: u32) -> u64 = "sang_gpu_submit_mesh"
+    fn frame_stats(mut out: [u64]) -> u64 = "sang_gpu_frame_stats"
+    fn last_error() -> u64 = "sang_gpu_last_error"
+    fn debug_read_vertex(i: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_vertex"
+    fn debug_read_material(i: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_material"
+    fn debug_read_index(i: u64) -> u64 = "sang_gpu_debug_read_index"
+    fn debug_read_frame(mut out: [u64]) -> u64 = "sang_gpu_debug_read_frame"
+    // R2 (sang::gpu_skin) : modèles GPU persistants + instances skinnées.
+    fn upload_model(verts: [GpuSkinVertex], indices: [u32], mats: [GpuModelMaterial], joint_count: u64) -> u64 = "sang_gpu_upload_model"
+    fn free_model(model_id: u64) -> u64 = "sang_gpu_free_model"
+    fn submit_instance(model_id: u64, model: [f32], tint: [f32], palette: [math.Mat4]) -> u64 = "sang_gpu_submit_instance"
+    fn draw_stats(mut out: [u64]) -> u64 = "sang_gpu_draw_stats"
+    fn model_info(model_id: u64, mut out: [u64]) -> u64 = "sang_gpu_model_info"
+    fn debug_read_skin_vertex(model_id: u64, i: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_skin_vertex"
+    fn debug_read_model_material(model_id: u64, i: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_model_material"
+    fn debug_read_model_index(model_id: u64, i: u64) -> u64 = "sang_gpu_debug_read_model_index"
+    fn debug_skinned(model_id: u64, instance_ix: u64, mut out_pos: [f32], mut out_nrm: [f32]) -> u64 = "sang_gpu_debug_skinned"
+    // R3A (sang::gpu_hdr) : mode HDR deferred, lumières, tonemap, debug.
+    fn hdr_set_enabled(enabled: u64) = "sang_gpu_set_hdr_enabled"
+    fn hdr_set_lights(lights: [GpuLight]) -> u64 = "sang_gpu_set_lights"
+    fn hdr_set_inv_view_proj(m: [f32]) = "sang_gpu_set_inv_view_proj"
+    fn hdr_set_exposure(e: f32) = "sang_gpu_set_exposure"
+    fn hdr_set_clip_planes(near: f32, far: f32) = "sang_gpu_set_clip_planes"
+    fn hdr_set_ambient(v: [f32]) = "sang_gpu_hdr_set_ambient"
+    fn hdr_set_debug_view(v: u64) = "sang_gpu_set_debug_view"
+    fn hdr_set_tonemap(m: u64) = "sang_gpu_set_tonemap"
+    fn hdr_info(mut out: [u64]) -> u64 = "sang_gpu_debug_hdr_info"
+    fn debug_read_light(i: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_light"
+    fn debug_read_hdr_color(x: u64, y: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_hdr_color"
+    // R4A (sang::gpu_shadow) : shadow map directionnelle + PCF 3×3.
+    fn shadow_set_enabled(on: u64) = "sang_gpu_set_shadow_enabled"
+    fn shadow_set_caster(index: u64) = "sang_gpu_set_shadow_caster"
+    fn shadow_set_light_vp(m: [f32]) = "sang_gpu_set_shadow_light_vp"
+    fn shadow_set_params(bias: f32, normal_offset: f32, near: f32, far: f32) = "sang_gpu_set_shadow_params"
+    fn shadow_set_size(size: u64) = "sang_gpu_set_shadow_size"
+    // R4B (sang::gpu_pcss) : mode PCF/PCSS + réglages PCSS.
+    fn shadow_set_mode(mode: u64) = "sang_gpu_set_shadow_mode"
+    fn shadow_set_pcss(softness: f32, monde_par_texel: f32, max_radius: f32) = "sang_gpu_set_shadow_pcss"
+    fn shadow_debug_read(mut out: [u64]) -> u64 = "sang_gpu_debug_read_shadow"
+    fn shadow_stats(mut out: [u64]) -> u64 = "sang_gpu_shadow_stats"
+    // R4B (sang::gpu_timing) : timestamps GPU à la demande.
+    fn timing_set_enabled(on: u64) = "sang_gpu_set_timing_enabled"
+    fn timing_info(mut out: [u64]) -> u64 = "sang_gpu_timing_info"
+    fn timing_read() -> u64 = "sang_gpu_timing_read"
+    // R5 (sang::gpu_bloom) : bloom HDR dans le pre-pass (DÉSACTIVÉ par défaut).
+    fn bloom_set_enabled(on: u64) = "sang_gpu_set_bloom_enabled"
+    fn bloom_set_params(threshold: f32, knee: f32, intensity: f32) = "sang_gpu_set_bloom_params"
+    fn bloom_set_shape(weight_half: f32, weight_quarter: f32, radius_half: f32, radius_quarter: f32) = "sang_gpu_set_bloom_shape"
+    fn bloom_debug_read(mut out: [u64]) -> u64 = "sang_gpu_debug_read_bloom"
+    // R6 (sang::gpu_tex) : décodage PNG/JPEG réel, conversion sRGB et mipmaps
+    // (fonctions PURES côté C, sans device GPU — testables via provide GpuHost).
+    fn tex_probe(bytes: [u8], mut out_info: [u64]) -> u64 = "sang_gpu_tex_probe"
+    fn tex_decode(bytes: [u8], mut out_rgba: [u8], declared_format: u64, mut out_info: [u64]) -> u64 = "sang_gpu_tex_decode"
+    fn tex_srgb_to_linear(c: f32) -> f32 = "sang_gpu_tex_srgb_to_linear"
+    fn tex_linear_to_srgb(c: f32) -> f32 = "sang_gpu_tex_linear_to_srgb"
+    fn tex_mip_levels(w: u64, h: u64) -> u64 = "sang_gpu_tex_mip_levels"
+    fn tex_mip_next_dims(w: u64, h: u64, mut out: [u64]) -> u64 = "sang_gpu_tex_mip_next_dims"
+    fn tex_generate_mip(src: [u8], src_w: u64, src_h: u64, mut dst: [u8]) -> u64 = "sang_gpu_tex_generate_mip"
+    // R6 (sang::gpu_tex) : upload de textures GPU (décodage + mipmaps côté C,
+    // objets GPU créés paresseusement au pre-pass) + pipelines texturés.
+    fn upload_texture(bytes: [u8], declared_format: u64, mag_filter: u64, min_filter: u64, wrap_s: u64, wrap_t: u64) -> u64 = "sang_gpu_upload_texture"
+    fn free_texture(tex_id: u64) -> u64 = "sang_gpu_free_texture"
+    fn textures_set_enabled(on: u64) = "sang_gpu_set_textures_enabled"
+    fn set_material_textures(mat_slots: [u32], slot_textures: [u64]) -> u64 = "sang_gpu_set_material_textures"
+    fn fx_set_cutout_model(model_id: u64, on: u64) -> u64 = "sang_gpu_set_fx_cutout_model"
+    fn upload_model_ex(verts: [GpuSkinVertex], indices: [u32], mats: [GpuModelMaterial], joint_count: u64, mat_slots: [u32], slot_textures: [u64]) -> u64 = "sang_gpu_upload_model_ex"
+    // R9 (sang::gpu_skin) : maillages statiques persistants et instanciés.
+    fn upload_static_model(verts: [GpuSkinVertex], indices: [u32], mats: [GpuModelMaterial]) -> u64 = "sang_gpu_upload_static_model"
+    fn submit_static_instance(model_id: u64, model: [f32], tint: [f32]) -> u64 = "sang_gpu_submit_static_instance"
+    fn tex_count() -> u64 = "sang_gpu_tex_count"
+    fn tex_info(tex_id: u64, mut out: [u64]) -> u64 = "sang_gpu_tex_debug_info"
+    fn tex_read_pixel(tex_id: u64, level: u64, x: u64, y: u64, mut out: [u64]) -> u64 = "sang_gpu_tex_debug_read_pixel"
+    fn model_tex_slots(model_id: u64, mut out: [u64]) -> u64 = "sang_gpu_debug_read_model_tex_slots"
+    // R7 (sang::gpu_env) : environnement analytique, détail, brouillard.
+    fn env_set_enabled(on: u64) = "sang_gpu_set_env_enabled"
+    fn env_set_neon_enabled(on: u64) = "sang_gpu_set_env_neon_enabled"
+    fn env_set_detail_enabled(on: u64) = "sang_gpu_set_env_detail_enabled"
+    fn env_set_wet_enabled(on: u64) = "sang_gpu_set_env_wet_enabled"
+    fn env_set_fog_enabled(on: u64) = "sang_gpu_set_env_fog_enabled"
+    fn env_set_view_directional(on: u64) = "sang_gpu_set_env_view_directional"
+    fn env_set_colors(v: [f32]) = "sang_gpu_set_env_colors"
+    fn env_set_neon(v: [f32]) = "sang_gpu_set_env_neon"
+    fn env_set_view_dir(v: [f32]) = "sang_gpu_set_env_view_dir"
+    fn env_set_detail(v: [f32]) = "sang_gpu_set_env_detail"
+    fn env_set_wetness(w: f32) = "sang_gpu_set_env_wetness"
+    fn env_set_fog_color(v: [f32]) = "sang_gpu_set_env_fog_color"
+    fn env_set_fog_span(start: f32, end: f32) = "sang_gpu_set_env_fog_span"
+    fn env_set_fog_height(base: f32, falloff: f32) = "sang_gpu_set_env_fog_height"
+    fn env_set_fog_focus(v: [f32]) = "sang_gpu_set_env_fog_focus"
+    fn env_set_fog_ortho(on: u64) = "sang_gpu_set_env_fog_ortho"
+    fn env_info(mut out: [u64]) -> u64 = "sang_gpu_env_info"
+    fn debug_read_env(mut out: [u64]) -> u64 = "sang_gpu_debug_read_env"
+    // R8 (sang::gpu_post) : SSAO, FXAA, étalonnage, dithering.
+    fn post_set_ssao_enabled(on: u64) = "sang_gpu_set_post_ssao_enabled"
+    fn post_set_ssao(radius: f32, intensity: f32, bias: f32) = "sang_gpu_set_post_ssao"
+    fn post_set_ssao_ortho(on: u64) = "sang_gpu_set_post_ssao_ortho"
+    fn post_set_fxaa_enabled(on: u64) = "sang_gpu_set_post_fxaa_enabled"
+    fn post_set_fxaa(threshold: f32, subpix: f32) = "sang_gpu_set_post_fxaa"
+    fn post_set_grade_enabled(on: u64) = "sang_gpu_set_post_grade_enabled"
+    fn post_set_grade(contrast: f32, saturation: f32, vignette: f32) = "sang_gpu_set_post_grade"
+    fn post_set_grade_tints(v: [f32]) = "sang_gpu_set_post_grade_tints"
+    fn post_set_dither_enabled(on: u64) = "sang_gpu_set_post_dither_enabled"
+    fn post_set_dither(strength: f32) = "sang_gpu_set_post_dither"
+    fn post_info(mut out: [u64]) -> u64 = "sang_gpu_post_info"
+    fn debug_read_post(mut out: [u64]) -> u64 = "sang_gpu_debug_read_post"
+    // R8 (sang::gpu_bloom) : mode qualité + rayon pyramide.
+    fn bloom_set_quality(mode: u64) = "sang_gpu_set_bloom_quality"
+    fn bloom_set_pyramid_radius(radius: f32) = "sang_gpu_set_bloom_pyramid_radius"
+    // R9 (sang::gpu_fx) : particules, rubans, décalques, découpe, silhouette.
+    fn fx_submit_sprites(data: [f32], additive: u64) -> u64 = "sang_gpu_fx_submit_sprites"
+    fn fx_submit_ribbon(points: [f32], color: [f32], additive: u64) -> u64 = "sang_gpu_fx_submit_ribbon"
+    fn fx_submit_decals(data: [f32], additive: u64) -> u64 = "sang_gpu_fx_submit_decals"
+    fn fx_set_camera(v: [f32]) = "sang_gpu_set_fx_camera"
+    fn fx_set_orthographic(on: u64) = "sang_gpu_set_fx_orthographic"
+    fn fx_set_soft_distance(d: f32) = "sang_gpu_set_fx_soft_distance"
+    fn fx_set_decal_offset(y: f32) = "sang_gpu_set_fx_decal_offset"
+    fn fx_set_cutout_enabled(on: u64) = "sang_gpu_set_fx_cutout_enabled"
+    fn fx_set_cutout(v: [f32]) = "sang_gpu_set_fx_cutout"
+    fn fx_set_cutout_material(index: u64, on: u64) -> u64 = "sang_gpu_set_fx_cutout_material"
+    fn fx_set_silhouette_enabled(on: u64) = "sang_gpu_set_fx_silhouette_enabled"
+    fn fx_set_silhouette(v: [f32]) = "sang_gpu_set_fx_silhouette"
+    fn fx_info(mut out: [u64]) -> u64 = "sang_gpu_fx_info"
+    fn fx_stats(mut out: [u64]) -> u64 = "sang_gpu_fx_stats"
+}
+
+// ---------------------------------------------------------------------------
+// Attache / détache
+// ---------------------------------------------------------------------------
+
+/// Attache le renderer 3D au host ui (`ui.Window.host_handle(sh)`). Rend faux si
+/// le host refuse le hook (handle invalide, host sans GPU). À appeler une fois
+/// après l'ouverture ; la passe 3D reste armée jusqu'à `gpu_detach`.
+pub fn gpu_attach(host: u64) -> bool needs { GpuHost } {
+    GpuHost.attach(host) == 1u64
+}
+
+/// Détache le renderer et libère ses objets GPU. À appeler AVANT de fermer le host.
+pub fn gpu_detach() needs { GpuHost } {
+    let _ = GpuHost.detach()
+}
+
+/// Vrai tant que le renderer est attaché à un host.
+pub fn gpu_attached() -> bool needs { GpuHost } {
+    GpuHost.attached() == 1u64
+}
+
+/// Réinitialise tout l'état CPU (soumission, uniformes, matériaux, compteurs).
+/// Sans effet sur les objets GPU déjà créés. Surtout utile aux tests.
+pub fn gpu_reset() needs { GpuHost } {
+    GpuHost.reset()
+}
+
+// ---------------------------------------------------------------------------
+// Soumission de frame
+// ---------------------------------------------------------------------------
+
+/// Réinitialise la soumission de la frame (sommets, indices, meshes). La caméra,
+/// les matériaux et le clear persistent. Optionnel : la passe consomme la
+/// soumission à chaque present.
+pub fn gpu_begin_frame() needs { GpuHost } {
+    GpuHost.begin_frame()
+}
+
+priv fn mat4_cols(m: math.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        out.push(c.x)
+        out.push(c.y)
+        out.push(c.z)
+        out.push(c.w)
+    }
+    out
+}
+
+priv fn vec3_floats(v: math.Vec3) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    out.push(v.x)
+    out.push(v.y)
+    out.push(v.z)
+    out
+}
+
+/// Uniforme caméra principal : view-projection column-major (layout `math.Mat4`,
+/// 16 flottants). Le vertex shader calcule `clip = view_proj * position` ; le
+/// rasterizer fait le clipping near/far et la perspective sur ces positions clip.
+pub fn gpu_set_view_proj(m: math.Mat4) needs { GpuHost } {
+    let cols = mat4_cols(m)
+    GpuHost.set_view_proj(cols.view_of())
+}
+
+/// Position monde de l'œil (pour le terme spéculaire).
+pub fn gpu_set_eye(v: math.Vec3) needs { GpuHost } {
+    let f = vec3_floats(v)
+    GpuHost.set_eye(f.view_of())
+}
+
+/// Direction VERS la lumière directionnelle (normalisée côté shader).
+pub fn gpu_set_light_dir(v: math.Vec3) needs { GpuHost } {
+    let f = vec3_floats(v)
+    GpuHost.set_light_dir(f.view_of())
+}
+
+/// Couleur de clear de la passe 3D, en linéaire RGBA (la target sRGB encode).
+pub fn gpu_set_clear_color(r: f32, g: f32, b: f32, a: f32) needs { GpuHost } {
+    let f: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    f.push(r)
+    f.push(g)
+    f.push(b)
+    f.push(a)
+    GpuHost.set_clear_color(f.view_of())
+}
+
+/// Terme ambient du shading R1, dans [0, 1] (0.35 par défaut).
+pub fn gpu_set_ambient(a: f32) needs { GpuHost } {
+    GpuHost.set_ambient(a)
+}
+
+/// Caméra perspective complète : view-projection + œil.
+pub fn gpu_set_camera(cam: Camera, width: f32, height: f32) needs { GpuHost } {
+    gpu_set_view_proj(view_projection(cam, width, height))
+    gpu_set_eye(cam.eye)
+}
+
+/// Caméra orthographique complète : view-projection + œil.
+pub fn gpu_set_camera_ortho(cam: OrthoCamera, width: f32, height: f32) needs { GpuHost } {
+    gpu_set_view_proj(ortho_view_projection(cam, width, height))
+    gpu_set_eye(cam.eye)
+}
+
+// ---------------------------------------------------------------------------
+// Matériaux et meshes
+// ---------------------------------------------------------------------------
+
+/// Remplace la table des matériaux de la passe. Rend le nombre accepté (0 si
+/// invalide). Un index matériau hors table est borné côté shader au dernier
+/// matériau (params.y porte le compte réel), quel que soit l'ordre des appels.
+pub fn gpu_set_materials(mats: [GpuMaterial]) -> u64 needs { GpuHost } {
+    GpuHost.set_materials(mats)
+}
+
+/// Soumet un mesh indexé à la frame courante. `verts` porte position monde,
+/// normale, UV et index matériau ; `indices` sont LOCAUX au mesh (rebasés
+/// automatiquement). `material_index` remplace l'index de tous les vertices,
+/// sauf `GPU_KEEP_MATERIAL` qui conserve celui de chaque vertex. Rend faux si
+/// les arguments sont invalides (indices hors du mesh, count non multiple de 3)
+/// ou si le budget est dépassé — voir `gpu_last_error`.
+pub fn gpu_submit_mesh(verts: [GpuVertex], indices: [u32], material_index: u32) -> bool needs { GpuHost } {
+    GpuHost.submit_mesh(verts, indices, material_index) == 1u64
+}
+
+/// Code d'erreur du dernier appel (`0` = aucun) : 1 capacité, 2 argument
+/// invalide, 4 init GPU, 5 attache refusée.
+pub fn gpu_last_error() -> u64 needs { GpuHost } {
+    GpuHost.last_error()
+}
+
+/// Compteurs de la passe 3D.
+pub fn gpu_frame_stats() -> GpuFrameStats needs { GpuHost } {
+    let out = std.buf.filled<u64>(6u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 6u64)
+    let _ = GpuHost.frame_stats(mut sl)
+    GpuFrameStats {
+        vertices: out[0u64],
+        indices: out[1u64],
+        meshes: out[2u64],
+        materials: out[3u64],
+        frames_rendered: out[4u64],
+        gpu_ready: out[5u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ponts depuis l'existant (skinning CPU / matériaux glTF)
+// ---------------------------------------------------------------------------
+
+/// Convertit un matériau glTF (`GlbMaterial`, couleurs linéaires) en `GpuMaterial`,
+/// multiplié composante par composante par la teinte de l'instance (comme le
+/// chemin 2D historique).
+pub fn gpu_material_from_glb(m: GlbMaterial, tint: ui.Color) -> GpuMaterial {
+    GpuMaterial {
+        base_color: math.Vec4.new(m.base_color.r * tint.r, m.base_color.g * tint.g, m.base_color.b * tint.b, m.base_color.a * tint.a),
+        emissive: math.Vec4.new(m.emissive.r * tint.r, m.emissive.g * tint.g, m.emissive.b * tint.b, m.emissive.a * tint.a),
+        metallic: m.metallic,
+        roughness: m.roughness,
+    }
+}
+
+/// Convertit une primitive skinnée CPU (positions et normales déjà en espace
+/// monde) en sommets `GpuVertex`, en cuisant la transformation d'instance
+/// (position complète, normale : partie linéaire seulement). R6 : les UV
+/// RÉELS de la primitive sont packés (Vec2.ZERO uniquement si elle n'a pas
+/// de TEXCOORD_0 — matériau alors sans texture, rien ne les échantillonne).
+pub fn gpu_vertices_from_skinned(prim: GlbSkinnedRiggedPrimitive, material_index: u32, transform: ModelTransform) -> Vec<GpuVertex> {
+    let out: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(prim.vertex_count)
+    for i in 0..prim.vertex_count {
+        out.push(GpuVertex {
+            position: transform_point(transform, prim.positions[i]),
+            normal: transform_normal(transform, prim.normals[i]),
+            uv: prim_uv_at(prim.uvs.view_of(), i),
+            material_index: material_index,
+        })
+    }
+    out
+}
+
+/// Soumet toutes les primitives d'une scène riggée skinnée à la passe 3D, avec
+/// une table de matériaux construite depuis les matériaux glTF de chaque
+/// primitive (teintés par `transform.tint`). Rend le nombre de primitives
+/// soumisses.
+pub fn gpu_submit_rigged_scene(skinned: GlbSkinnedRiggedScene, transform: ModelTransform) -> u64 needs { GpuHost } {
+    let mats: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(skinned.primitives.len())
+    for prim in skinned.primitives {
+        mats.push(gpu_material_from_glb(prim.material, transform.tint))
+    }
+    let _ = gpu_set_materials(mats.view_of())
+    let submitted = 0u64
+    for ix in 0..skinned.primitives.len() {
+        let prim = skinned.primitives[ix]
+        let verts = gpu_vertices_from_skinned(prim, ix.to_u32(), transform)
+        if gpu_submit_mesh(verts.view_of(), prim.indices.view_of(), GPU_KEEP_MATERIAL) {
+            submitted += 1u64
+        }
+    }
+    submitted
+}
+
+/// Soumet toutes les primitives d'une scène statique multi-mesh à la passe 3D
+/// (mêmes règles que `gpu_submit_rigged_scene`). Rend le nombre de primitives
+/// soumisses.
+pub fn gpu_submit_static_scene(scene: GlbStaticScene, transform: ModelTransform) -> u64 needs { GpuHost } {
+    let mats: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(scene.primitives.len())
+    for prim in scene.primitives {
+        mats.push(gpu_material_from_glb(prim.material, transform.tint))
+    }
+    let _ = gpu_set_materials(mats.view_of())
+    let submitted = 0u64
+    for ix in 0..scene.primitives.len() {
+        let prim = scene.primitives[ix]
+        let verts: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(prim.vertex_count)
+        for i in 0..prim.vertex_count {
+            verts.push(GpuVertex {
+                position: transform_point(transform, prim.positions[i]),
+                normal: transform_normal(transform, prim.normals[i]),
+                uv: prim_uv_at(prim.uvs.view_of(), i),
+                material_index: ix.to_u32(),
+            })
+        }
+        if gpu_submit_mesh(verts.view_of(), prim.indices.view_of(), GPU_KEEP_MATERIAL) {
+            submitted += 1u64
+        }
+    }
+    submitted
+}
+
+/// Soumet un modèle skinné legacy mono-primitive (`GlbSkinned`, sans matériau
+/// propre) avec un matériau unique fourni. Rend vrai si le mesh est soumis.
+/// R6 : UV réels packés (Vec2.ZERO si absents).
+pub fn gpu_submit_skinned(skinned: GlbSkinned, material: GpuMaterial, transform: ModelTransform) -> bool needs { GpuHost } {
+    let mats: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(1u64)
+    mats.push(material)
+    let _ = gpu_set_materials(mats.view_of())
+    let verts: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(skinned.vertex_count)
+    for i in 0..skinned.vertex_count {
+        verts.push(GpuVertex {
+            position: transform_point(transform, skinned.positions[i]),
+            normal: transform_normal(transform, skinned.normals[i]),
+            uv: prim_uv_at(skinned.uvs.view_of(), i),
+            material_index: 0u32,
+        })
+    }
+    gpu_submit_mesh(verts.view_of(), skinned.indices.view_of(), 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Debug / tests de layout (aucun GPU requis)
+// ---------------------------------------------------------------------------
+
+/// Relit les mots u32 bruts du vertex stocké d'index `i` (9 mots : position[3],
+/// normale[3], uv[2], material_index) — prouve le layout @repr(C) Blood ↔ C.
+pub fn gpu_debug_read_vertex(i: u64) -> Vec<u64> needs { GpuHost } {
+    let out = std.buf.filled<u64>(9u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 9u64)
+    let n = GpuHost.debug_read_vertex(i, mut sl)
+    let res: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        res.push(out[k])
+    }
+    res
+}
+
+/// Relit les mots u32 bruts du matériau stocké d'index `i` (12 mots = 48 octets).
+pub fn gpu_debug_read_material(i: u64) -> Vec<u64> needs { GpuHost } {
+    let out = std.buf.filled<u64>(12u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)
+    let n = GpuHost.debug_read_material(i, mut sl)
+    let res: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        res.push(out[k])
+    }
+    res
+}
+
+/// Index rebasé stocké d'index `i` (`u64` max si hors limites) — prouve le
+/// rebasing des indices locaux au mesh dans le buffer global de la frame.
+pub fn gpu_debug_read_index(i: u64) -> u64 needs { GpuHost } {
+    GpuHost.debug_read_index(i)
+}
+
+/// Mots u32 bruts des uniformes frame (32 mots = 128 octets) : view_proj[16],
+/// eye[4], light_dir[4], clear_color[4], params[4].
+pub fn gpu_debug_read_frame() -> Vec<u64> needs { GpuHost } {
+    let out = std.buf.filled<u64>(32u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 32u64)
+    let n = GpuHost.debug_read_frame(mut sl)
+    let res: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        res.push(out[k])
+    }
+    res
+}

@@ -1,0 +1,378 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_env — éclairage par environnement analytique, détail procédural,
+// wetness et brouillard (lot R7), DÉSACTIVÉS par défaut.
+//
+// Insertion dans le pre-pass HDR deferred R3A (avant la passe UI), via des
+// modules/pipelines SÉPARÉS : quand tous les flags sont off (état par défaut),
+// le chemin R3A/R4/R5/R6 reste strictement inchangé (mêmes modules WGSL,
+// pipelines, bind groups, uploads — non-régression byte-à-byte par SHA-256).
+//
+//   1. Environnement analytique (sans cubemap) : ciel/horizon/sol (3 couleurs
+//      linéaires + intensité) + bande néon optionnelle (couleur, direction
+//      horizontale, intensité, netteté). Diffus = irradiance hémisphérique
+//      selon n ; spéculaire = évaluation dans la direction réfléchie floutée
+//      selon la roughness × EnvBRDFApprox de Karis. Les métaux reflètent enfin
+//      quelque chose (avant : ambiant × (1 − metallic) = 0).
+//   2. Direction de vue explicite : par défaut v = normalize(eye − wp) ;
+//      en mode directionnel (caméra orthographique), v = direction constante
+//      choisie par l'appelant.
+//   3. Détail procédural en espace monde (surfaces STATIQUES R1 seulement,
+//      jamais les meshes skinnés R2) : bruit value/fBm triplanaire qui module
+//      albedo + roughness et perturbe la normale (micro-relief), + wetness
+//      (0..1) : flaques RARES sur les faces tournées vers le haut (bruit basse
+//      fréquence déformé, seuil haut, transition large : plus sombres et plus
+//      lisses que le sol, reflet néon discret) ; détail fin et presque subliminal.
+//   4. Brouillard distance + hauteur (couleur/densité réglables), appliqué au
+//      lighting AVANT exposition/tonemap. En mode ortho : distance horizontale
+//      XZ au point focal fourni (le joueur) avec start/end + composante de
+//      hauteur près du sol ; sinon distance 3D à l'œil.
+//
+// Les fonctions pures ci-dessous sont le MIROIR EXACT des formules WGSL du
+// renderer C (sang/gpu_renderer.c : SANG_GPU_ENV_FN_WGSL /
+// SANG_GPU_ENV_DETAIL_FN_WGSL) — testées contre des références Python f64
+// indépendantes dans sang/gpu_env_tests.blood.
+// ============================================================================
+
+/// Bits de flags (miroir C SANG_GPU_ENV_FLAG_*).
+pub const GPU_ENV_FLAG_ENV: u64 = 1u64
+pub const GPU_ENV_FLAG_DETAIL: u64 = 2u64
+pub const GPU_ENV_FLAG_WET: u64 = 4u64
+pub const GPU_ENV_FLAG_FOG: u64 = 8u64
+pub const GPU_ENV_FLAG_VIEWDIR: u64 = 16u64
+pub const GPU_ENV_FLAG_SSAO: u64 = 32u64
+pub const GPU_ENV_FLAG_NEON: u64 = 64u64
+
+/// État relu de l'uniforme R7 stagé côté C (gpu_env_info). Pas de Copy
+/// (72 octets > limite lint large_copy_struct).
+pub struct GpuEnvInfo {
+    pub flags: u64
+    pub env_enabled: u64
+    pub neon_enabled: u64
+    pub view_directional: u64
+    pub detail_enabled: u64
+    pub wet_enabled: u64
+    pub fog_enabled: u64
+    pub fog_ortho: u64
+    pub wetness: f32
+    pub intensity: f32
+    pub detail_scale: f32
+    pub fog_density: f32
+}
+
+// ---------------------------------------------------------------------------
+// Maths pures — miroir exact du WGSL (aucune dépendance GPU)
+// ---------------------------------------------------------------------------
+
+fn env_sat(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+fn env_clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn env_mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// smoothstep avec garde de largeur nulle (identique au WGSL env_smoothstep).
+pub fn gpu_env_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0
+    if d.abs() <= 0.000001f32 {
+        if x >= e1 { 1.0f32 } else { 0.0f32 }
+    } else {
+        let t = env_clampf((x - e0) / d, 0.0f32, 1.0f32)
+        t * t * (3.0f32 - 2.0f32 * t)
+    }
+}
+
+/// Dégradé analytique ciel/horizon/sol (flouté selon blur ∈ [0,1]).
+pub fn gpu_env_gradient(sky: math.Vec3, horizon: math.Vec3, ground: math.Vec3, dir_y: f32, blur: f32) -> math.Vec3 {
+    let y = env_clampf(dir_y, -1.0f32, 1.0f32)
+    let soft = env_mixf(0.04f32, 1.0f32, env_sat(blur))
+    let up = gpu_env_smoothstep(0.0f32, soft, y)
+    let dn = gpu_env_smoothstep(0.0f32, soft, -y)
+    horizon
+        .add(sky.sub(horizon).scale(up))
+        .add(ground.sub(horizon).scale(dn))
+}
+
+/// Profil azimutal de la bande néon : pow(saturate(cos_az), max(sharp, 0.01)).
+pub fn gpu_env_neon_az(dir_x: f32, dir_z: f32, neon_dx: f32, neon_dz: f32, sharp: f32) -> f32 {
+    let az = std.f32.sqrt(dir_x * dir_x + dir_z * dir_z)
+    if az < 0.0001f32 { return 0.0f32 }
+    let c = (dir_x * neon_dx + dir_z * neon_dz) / az
+    let p = if sharp > 0.01f32 { sharp } else { 0.01f32 }
+    std.f32.pow(env_sat(c), p)
+}
+
+/// Radiance néon analytique (bande horizontale autour de la direction néon).
+pub fn gpu_env_neon_radiance(neon_color: math.Vec3, dir_x: f32, dir_y: f32, dir_z: f32, blur: f32, sharp: f32, intensity: f32) -> math.Vec3 {
+    let b = env_sat(blur)
+    let sh = if sharp > 0.01f32 { sharp } else { 0.01f32 }
+    let e = sh / (1.0f32 + b * 3.0f32)
+    let az = gpu_env_neon_az(dir_x, dir_z, 1.0f32, 0.0f32, e)
+    let bw = env_mixf(0.10f32, 0.65f32, b)
+    let yb = (dir_y - 0.06f32) / bw
+    let band = std.f32.pow(2.718281828459045f32, -(yb * yb))
+    let atten = 1.0f32 / (1.0f32 + b * 2.0f32)
+    neon_color.scale(intensity * atten * az * band)
+}
+
+/// Radiance complète de l'environnement analytique dans la direction dir
+/// (ciel/horizon/sol × intensité + bande néon optionnelle floutée).
+pub fn gpu_env_radiance(sky: math.Vec3, horizon: math.Vec3, ground: math.Vec3, intensity: f32, neon_color: math.Vec3, neon_dir_x: f32, neon_dir_z: f32, neon_sharp: f32, neon_intensity: f32, neon_on: bool, dir: math.Vec3, blur: f32) -> math.Vec3 {
+    let d = dir.normalize_or_zero()
+    let out = gpu_env_gradient(sky, horizon, ground, d.y, blur).scale(intensity)
+    if neon_on {
+        let b = env_sat(blur)
+        let sh = if neon_sharp > 0.01f32 { neon_sharp } else { 0.01f32 }
+        let e = sh / (1.0f32 + b * 3.0f32)
+        let az = gpu_env_neon_az(d.x, d.z, neon_dir_x, neon_dir_z, e)
+        let bw = env_mixf(0.10f32, 0.65f32, b)
+        let yb = (d.y - 0.06f32) / bw
+        let band = std.f32.pow(2.718281828459045f32, -(yb * yb))
+        let atten = 1.0f32 / (1.0f32 + b * 2.0f32)
+        out = out.add(neon_color.scale(neon_intensity * atten * az * band))
+    }
+    out
+}
+
+/// Irradiance hémisphérique diffuse selon la normale n (poids sky/horizon/sol
+/// lisses + contribution néon optionnelle).
+pub fn gpu_env_irradiance(sky: math.Vec3, horizon: math.Vec3, ground: math.Vec3, intensity: f32, neon_color: math.Vec3, neon_dir_x: f32, neon_dir_z: f32, neon_sharp: f32, neon_intensity: f32, neon_on: bool, n: math.Vec3) -> math.Vec3 {
+    let nn = n.normalize_or_zero()
+    let t = env_clampf(nn.y * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let w_sky = t * t
+    let w_gnd = (1.0f32 - t) * (1.0f32 - t)
+    let w_hor = 1.0f32 - w_sky - w_gnd
+    let e = sky.scale(w_sky).add(horizon.scale(w_hor)).add(ground.scale(w_gnd)).scale(intensity)
+    if neon_on {
+        let sh = if neon_sharp > 0.01f32 { neon_sharp } else { 0.01f32 }
+        let azn = gpu_env_neon_az(nn.x, nn.z, neon_dir_x, neon_dir_z, sh * 0.5f32)
+        e = e.add(neon_color.scale(neon_intensity * 0.03f32 * azn * (0.25f32 + 0.75f32 * t)))
+    }
+    e
+}
+
+/// Approximation BRDF d'environnement de Karis (EnvBRDFApprox) : facteur
+/// (ab.x × F0 + ab.y) pour la réflexion spéculaire IBL.
+pub fn gpu_env_brdf_approx(f0: math.Vec3, roughness: f32, n_dot_v: f32) -> math.Vec3 {
+    let c0x = -1.0f32
+    let c0y = -0.0275f32
+    let c0z = -0.572f32
+    let c0w = 0.022f32
+    let c1x = 1.0f32
+    let c1y = 0.0425f32
+    let c1z = 1.04f32
+    let c1w = -0.04f32
+    let rx = roughness * c0x + c1x
+    let ry = roughness * c0y + c1y
+    let rz = roughness * c0z + c1z
+    let rw = roughness * c0w + c1w
+    let nv = env_sat(n_dot_v)
+    let ex = std.f32.pow(2.0f32, -9.28f32 * nv)
+    let rx2 = rx * rx
+    let m = if rx2 < ex { rx2 } else { ex }
+    let a004 = m * rx + ry
+    let ax = -1.04f32 * a004 + rz
+    let ay = 1.04f32 * a004 + rw
+    f0.scale(ax).add(math.Vec3.new(ay, ay, ay))
+}
+
+/// Brouillard analytique : distance (œil ou horizontale XZ au focus si ortho)
+/// avec start/end + composante de hauteur exponentielle. Retourne le facteur
+/// de mélange vers fog_color dans [0,1] (0 = pas de brouillard).
+pub fn gpu_env_fog_factor(ortho: bool, eye: math.Vec3, focus: math.Vec3, wp: math.Vec3, density: f32, start: f32, end: f32, height_base: f32, height_falloff: f32) -> f32 {
+    if density <= 0.0f32 { return 0.0f32 }
+    let d = wp.sub(eye).length()
+    if ortho {
+        let dx = wp.x - focus.x
+        let dz = wp.z - focus.z
+        d = std.f32.sqrt(dx * dx + dz * dz)
+    }
+    let span = end - start
+    let tdist = 0.0f32
+    if span > 0.0001f32 {
+        tdist = env_clampf((d - start) / span, 0.0f32, 1.0f32)
+    } else if d >= end {
+        tdist = 1.0f32
+    }
+    let ex1 = std.f32.pow(2.718281828459045f32, -(density * tdist))
+    let fdist = 1.0f32 - ex1
+    let falloff = if height_falloff > 0.0001f32 { height_falloff } else { 0.0001f32 }
+    let above = wp.y - height_base
+    let clamped = if above > 0.0f32 { above } else { 0.0f32 }
+    let hgt = std.f32.pow(2.718281828459045f32, -(clamped / falloff))
+    let ex2 = std.f32.pow(2.718281828459045f32, -(density * 0.5f32 * hgt * tdist))
+    let fh = 1.0f32 - ex2
+    env_sat(1.0f32 - (1.0f32 - fdist) * (1.0f32 - fh))
+}
+
+/// Facteur d'albédo du détail (neutre à noise=0.5 : 0.82 + 0.36×0.5 = 1.0 ;
+/// contraste réduit pour un grain presque subliminal).
+pub fn gpu_env_detail_albedo_factor(noise: f32, amount: f32) -> f32 {
+    env_mixf(1.0f32, 0.82f32 + 0.36f32 * env_sat(noise), env_sat(amount))
+}
+
+/// Roughness modulée par le détail (additif borné [0.04, 1]).
+pub fn gpu_env_detail_roughness(rough: f32, noise: f32, amount: f32) -> f32 {
+    let r = env_clampf(rough + (env_sat(noise) - 0.5f32) * env_sat(amount) * 0.25f32, 0.04f32, 1.0f32)
+    r
+}
+
+/// Masque de flaque (wetness 0..1) sur faces vers le haut : seuil doux sur un
+/// bruit basse fréquence, multiplicé par le poids vertical.
+pub fn gpu_env_puddle_mask(n_y: f32, noise: f32, wetness: f32) -> f32 {
+    if wetness <= 0.0f32 { return 0.0f32 }
+    let up = gpu_env_smoothstep(0.15f32, 0.75f32, n_y)
+    if up <= 0.0f32 { return 0.0f32 }
+    let w = env_sat(wetness)
+    // Flaques RARES et à bord large : seuil haut, transition douce 0.32,
+    // force graduée (0.40→1.0) pour rester discrètes à wetness modéré.
+    let th = env_mixf(0.80f32, 0.34f32, w)
+    let strength = env_mixf(0.40f32, 1.0f32, w)
+    up * gpu_env_smoothstep(th, th + 0.32f32, env_sat(noise)) * strength
+}
+
+/// Roughness d'une flaque : mélange vers 0.16 (plus lisse que le sol, reflet discret).
+pub fn gpu_env_puddle_roughness(rough: f32, puddle: f32) -> f32 {
+    env_mixf(rough, 0.16f32, env_sat(puddle))
+}
+
+/// Albédo assombri par une flaque (mix vers ×0.38).
+pub fn gpu_env_puddle_albedo_scale(puddle: f32) -> f32 {
+    env_mixf(1.0f32, 0.38f32, env_sat(puddle))
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers typés au-dessus du service FFI GpuHost
+// ---------------------------------------------------------------------------
+
+pub fn gpu_env_set_enabled(on: bool) needs { GpuHost } {
+    GpuHost.env_set_enabled(if on { 1u64 } else { 0u64 })
+}
+
+pub fn gpu_env_set_neon_enabled(on: bool) needs { GpuHost } {
+    GpuHost.env_set_neon_enabled(if on { 1u64 } else { 0u64 })
+}
+
+pub fn gpu_env_set_detail_enabled(on: bool) needs { GpuHost } {
+    GpuHost.env_set_detail_enabled(if on { 1u64 } else { 0u64 })
+}
+
+pub fn gpu_env_set_wet_enabled(on: bool) needs { GpuHost } {
+    GpuHost.env_set_wet_enabled(if on { 1u64 } else { 0u64 })
+}
+
+pub fn gpu_env_set_fog_enabled(on: bool) needs { GpuHost } {
+    GpuHost.env_set_fog_enabled(if on { 1u64 } else { 0u64 })
+}
+
+/// Mode direction de vue : true = direction constante (caméra ortho),
+/// false = eye − wp (perspective). Choix EXPLICITE de l'appelant.
+pub fn gpu_env_set_view_directional(on: bool) needs { GpuHost } {
+    GpuHost.env_set_view_directional(if on { 1u64 } else { 0u64 })
+}
+
+/// Ciel/horizon/sol (couleurs linéaires) + intensité. Négatif/non fini → ignoré.
+pub fn gpu_env_set_colors(sky: math.Vec3, horizon: math.Vec3, ground: math.Vec3, intensity: f32) needs { GpuHost } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    v.push(sky.x); v.push(sky.y); v.push(sky.z)
+    v.push(horizon.x); v.push(horizon.y); v.push(horizon.z)
+    v.push(ground.x); v.push(ground.y); v.push(ground.z)
+    v.push(intensity)
+    GpuHost.env_set_colors(v.view_of())
+}
+
+/// Bande néon : couleur linéaire, direction horizontale (x, z ; normalisée
+/// côté C), intensité, netteté (> 0). Négatif/non fini ou direction nulle → ignoré.
+pub fn gpu_env_set_neon(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32) needs { GpuHost } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(7u64)
+    v.push(color.x); v.push(color.y); v.push(color.z)
+    v.push(dir_xz.x); v.push(dir_xz.y)
+    v.push(intensity); v.push(sharpness)
+    GpuHost.env_set_neon(v.view_of())
+}
+
+/// Direction VERS l'observateur (normalisée côté C) pour le mode directionnel.
+pub fn gpu_env_set_view_dir(dir: math.Vec3) needs { GpuHost } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    v.push(dir.x); v.push(dir.y); v.push(dir.z)
+    GpuHost.env_set_view_dir(v.view_of())
+}
+
+/// Détail procédural : forces albedo/roughness/normale ∈ [0,1] et échelle > 0.
+/// Tout le lot est ignoré si une valeur est invalide.
+pub fn gpu_env_set_detail(albedo: f32, roughness: f32, normal: f32, scale: f32) needs { GpuHost } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    v.push(albedo); v.push(roughness); v.push(normal); v.push(scale)
+    GpuHost.env_set_detail(v.view_of())
+}
+
+/// Wetness (0..1) : couverture des flaques sur les faces vers le haut.
+pub fn gpu_env_set_wetness(w: f32) needs { GpuHost } {
+    GpuHost.env_set_wetness(w)
+}
+
+/// Couleur linéaire + densité (>= 0) du brouillard.
+pub fn gpu_env_set_fog_color(color: math.Vec3, density: f32) needs { GpuHost } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    v.push(color.x); v.push(color.y); v.push(color.z); v.push(density)
+    GpuHost.env_set_fog_color(v.view_of())
+}
+
+/// Bornes de distance du brouillard (end > start requis).
+pub fn gpu_env_set_fog_span(start: f32, end: f32) needs { GpuHost } {
+    GpuHost.env_set_fog_span(start, end)
+}
+
+/// Composante de hauteur : hauteur de base + décroissance (> 0).
+pub fn gpu_env_set_fog_height(base: f32, falloff: f32) needs { GpuHost } {
+    GpuHost.env_set_fog_height(base, falloff)
+}
+
+/// Point focal (joueur) pour le brouillard orthographique (distance XZ).
+pub fn gpu_env_set_fog_focus(focus: math.Vec3) needs { GpuHost } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    v.push(focus.x); v.push(focus.y); v.push(focus.z)
+    GpuHost.env_set_fog_focus(v.view_of())
+}
+
+/// Mode du brouillard : true = distance horizontale au focus (ortho),
+/// false = distance 3D à l'œil (perspective). Choix explicite.
+pub fn gpu_env_set_fog_ortho(on: bool) needs { GpuHost } {
+    GpuHost.env_set_fog_ortho(if on { 1u64 } else { 0u64 })
+}
+
+/// État relu de la config R7 stagée (flags + valeurs clés).
+pub fn gpu_env_info() -> GpuEnvInfo needs { GpuHost } {
+    let out = std.buf.filled<u64>(12u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)
+    let _ = GpuHost.env_info(mut sl)
+    GpuEnvInfo {
+        flags: out[0u64],
+        env_enabled: out[1u64],
+        neon_enabled: out[2u64],
+        view_directional: out[3u64],
+        detail_enabled: out[4u64],
+        wet_enabled: out[5u64],
+        fog_enabled: out[6u64],
+        fog_ortho: out[7u64],
+        wetness: std.f32.from_bits(out[8u64].to_u32()),
+        intensity: std.f32.from_bits(out[9u64].to_u32()),
+        detail_scale: std.f32.from_bits(out[10u64].to_u32()),
+        fog_density: std.f32.from_bits(out[11u64].to_u32()),
+    }
+}
+
+/// Mots u32 bruts de l'uniforme SangGpuEnv stagé (52 mots = 208 octets) —
+/// preuve de layout Blood ↔ C SANS GPU.
+pub fn gpu_env_debug_read() -> Vec<u64> needs { GpuHost } {
+    let out = std.buf.filled<u64>(52u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 52u64)
+    let n = GpuHost.debug_read_env(mut sl)
+    let res: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in 0..n { res.push(out[k]) }
+    res
+}

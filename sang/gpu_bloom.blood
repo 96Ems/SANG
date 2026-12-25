@@ -1,0 +1,215 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_bloom — bloom HDR dans le pre-pass GPU (lot R5), DÉSACTIVÉ par
+// défaut (flag viewer --bloom, combiné à --hdr-pbr).
+//
+// Architecture (insertion minimale dans le chemin HDR deferred R3A, AVANT la
+// passe UI — le hook headless-only blood_linux_post_next n'est PAS utilisé) :
+//   geometry → G-buffer → lighting → hdr_color (R3A, inchangé)
+//   → BRIGHT : seuil soft-knee sur hdr_color → cible demi-résolution
+//   → FLOU séparable 9 taps H puis V (demi-résolution, ping-pong)
+//   → DOWNSAMPLE box 2×2 → quart de résolution
+//   → FLOU séparable 9 taps H puis V (quart, ping-pong)
+//   → COMPOSITE+GLOW : hdr_color + (glow_demi×poids_demi +
+//     glow_quart×poids_quart) × intensité, AVANT exposition + tonemap ACES
+//     → target host → passe UI par-dessus (inchangée).
+// Le glow utilise donc bien hdr_color dans le pre-pass GPU, jamais le HUD.
+//
+// Non-régression : quand le bloom est OFF (défaut), le chemin R3A/R4A/R4B est
+// STRICTEMENT inchangé — mêmes modules WGSL, mêmes pipelines, mêmes bind
+// groups, mêmes uploads (prouvé byte-à-byte par SHA-256 dans scripts/verify).
+// Le composite+glow vit dans un module et un pipeline SÉPARÉS
+// (fs_composite_bloom), sélectionnés uniquement quand bloom actif ET vue debug
+// FINAL ; les vues debug bypassent le bloom comme elles bypassent le tonemap.
+//
+// Une seule écriture d'uniforme par frame (les queue writes wgpu sont ordonnés
+// AVANT la soumission du command buffer — impossible de re-écrire entre deux
+// passes du même encoder) : direction H/V et échelle demi/quart sont des entry
+// points WGSL distincts, pas des uniformes re-écrits entre passes.
+//
+// Maths : miroir exact des formules WGSL de sang/gpu_renderer.c ; fonctions
+// pures testables sans GPU, comparées à des valeurs Python indépendantes
+// (sang/gpu_bloom_tests.blood). Le flou utilise textureLoad + clamp aux bords
+// (AUCUN sampler — fonctionne aussi sur le fallback RGBA32Float non filtrable).
+//
+// Limites R5 (honnêtes) : 2 échelles seulement (demi + quart, pas de pyramide
+// à N niveaux) ; poids de flou fixes (9 taps classiques, somme = 1) ; pas de
+// bloom sur le chemin forward R1/R2 (hdr_color n'existe qu'en deferred) ; pas
+// de ray tracing matériel (GPU GTX 960, ray_query=0) ; le temps GPU du bloom
+// tombe dans le segment timestamps « lighting → composite » (writes 3→4).
+// ============================================================================
+
+/// Poids du flou gaussien séparable 9 taps (valeurs classiques publiques,
+/// somme des 9 poids = 1.0 — PAS une gaussienne σ=2 normalisée exacte, voir
+/// tests). Index 0 = centre, 1..4 = offsets ±1..±4 (symétriques).
+pub const BLOOM_W0: f32 = 0.2270270270f32
+pub const BLOOM_W1: f32 = 0.1945945946f32
+pub const BLOOM_W2: f32 = 0.1216216216f32
+pub const BLOOM_W3: f32 = 0.0540540541f32
+pub const BLOOM_W4: f32 = 0.0162162162f32
+
+/// Bornes des rayons de flou (texels, entiers) — identiques au C.
+pub const BLOOM_RADIUS_MIN: f32 = 1.0f32
+pub const BLOOM_RADIUS_MAX: f32 = 8.0f32
+
+/// R8 : mode qualité du bloom (compatibilité API R5 conservée).
+/// CLASSIC = ancienne chaîne 2 échelles demi/quart (défaut, bit-identique).
+/// PYRAMID = pyramide 5 niveaux, downsample 13 taps, upsample tent 3×3,
+/// sampler linéaire filtrant (format RGBA16Float filtrable).
+pub const BLOOM_QUALITY_CLASSIC: u64 = 0u64
+pub const BLOOM_QUALITY_PYRAMID: u64 = 1u64
+pub const BLOOM_PYR_RADIUS_MIN: f32 = 0.25f32
+pub const BLOOM_PYR_RADIUS_MAX: f32 = 4.0f32
+
+fn bloom_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+/// Seuil soft-knee du bright pass — MIROIR EXACT de bloom_soft_knee (WGSL) :
+///   soft = clamp(b − seuil + knee, 0, 2·knee)² / (4·knee + 1e-5)
+///   contribution = clamp(max(soft, b − seuil) / max(b, 1e-4), 0, 1)
+/// b et knee bornés à >= 0 (gardes identiques). knee = 0 → seuil franc.
+/// Rend la fraction de la couleur conservée (0 = sous le seuil, 1 = au-dessus
+/// de seuil + knee pour un seuil >= 0).
+pub fn gpu_bloom_soft_knee(b_in: f32, threshold: f32, knee_in: f32) -> f32 {
+    let b = if b_in > 0.0f32 { b_in } else { 0.0f32 }
+    let knee = if knee_in > 0.0f32 { knee_in } else { 0.0f32 }
+    let soft0 = b - threshold + knee
+    let soft1 = if soft0 < 0.0f32 { 0.0f32 } else { soft0 }
+    let soft2 = if soft1 > 2.0f32 * knee { 2.0f32 * knee } else { soft1 }
+    let soft = soft2 * soft2 / (4.0f32 * knee + 0.00001f32)
+    let over = b - threshold
+    let m = if soft > over { soft } else { over }
+    let denom = if b > 0.0001f32 { b } else { 0.0001f32 }
+    bloom_clamp01(m / denom)
+}
+
+/// Bright pass sur une couleur HDR — MIROIR de fs_bright : brightness = canal
+/// max (préserve la teinte par mise à l'échelle), sortie = c × contribution.
+pub fn gpu_bloom_bright(c: math.Vec3, threshold: f32, knee: f32) -> math.Vec3 {
+    let brightness0 = c.x
+    let brightness1 = if c.y > brightness0 { c.y } else { brightness0 }
+    let brightness = if c.z > brightness1 { c.z } else { brightness1 }
+    let contrib = gpu_bloom_soft_knee(brightness, threshold, knee)
+    math.Vec3.new(c.x * contrib, c.y * contrib, c.z * contrib)
+}
+
+/// Convolution 1D 9 taps du flou séparable — MIROIR de blur9 (WGSL) pour UN
+/// canal. `taps` = 9 échantillons dans l'ordre [centre, +1, +2, +3, +4, −1,
+/// −2, −3, −4] (les offsets sont déjà multipliés par le rayon côté GPU).
+/// Rend 0 si la longueur n'est pas exactement 9 (garde explicite).
+pub fn gpu_bloom_convolve9(taps: [f32]) -> f32 {
+    if taps.len() != 9u64 { return 0.0f32 }
+    taps[0u64] * BLOOM_W0
+        + (taps[1u64] + taps[5u64]) * BLOOM_W1
+        + (taps[2u64] + taps[6u64]) * BLOOM_W2
+        + (taps[3u64] + taps[7u64]) * BLOOM_W3
+        + (taps[4u64] + taps[8u64]) * BLOOM_W4
+}
+
+/// Composite + glow — MIROIR EXACT de fs_composite_bloom (WGSL) :
+///   col = hdr + (glow_demi×poids_demi + glow_quart×poids_quart) × intensité
+/// ajouté AVANT exposition/tonemap (le tonemap reste hdr_tonemap de hdr_math).
+pub fn gpu_bloom_combine(hdr: math.Vec3, glow_half: math.Vec3, glow_quarter: math.Vec3, weight_half: f32, weight_quarter: f32, intensity: f32) -> math.Vec3 {
+    math.Vec3.new(
+        hdr.x + (glow_half.x * weight_half + glow_quarter.x * weight_quarter) * intensity,
+        hdr.y + (glow_half.y * weight_half + glow_quarter.y * weight_quarter) * intensity,
+        hdr.z + (glow_half.z * weight_half + glow_quarter.z * weight_quarter) * intensity,
+    )
+}
+
+/// Dimensions des cibles bloom dérivées des dimensions plein écran — MIROIR
+/// de la construction de l'uniforme de frame côté C : demi = max(1, w/2),
+/// quart = max(1, w/4) (division ENTIÈRE, bornée à 1 pour les fenêtres
+/// minuscules). Rend (demi_w, demi_h, quart_w, quart_h).
+pub fn gpu_bloom_scale_dims(w: u64, h: u64) -> (u64, u64, u64, u64) {
+    let hw0 = w / 2u64
+    let hh0 = h / 2u64
+    let qw0 = w / 4u64
+    let qh0 = h / 4u64
+    let hw = if hw0 == 0u64 { 1u64 } else { hw0 }
+    let hh = if hh0 == 0u64 { 1u64 } else { hh0 }
+    let qw = if qw0 == 0u64 { 1u64 } else { qw0 }
+    let qh = if qh0 == 0u64 { 1u64 } else { qh0 }
+    (hw, hh, qw, qh)
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers typés au-dessus du service FFI GpuHost
+// ---------------------------------------------------------------------------
+
+/// Info de debug du bloom (gpu_bloom_info) — config stagée relue mot à mot
+/// côté C (preuve de layout Blood ↔ C SANS GPU) + état d'activation.
+/// 48 octets < limite lint large_copy_struct (64) → @derive(Copy).
+@derive(Copy)
+pub struct GpuBloomInfo {
+    pub threshold: f32
+    pub knee: f32
+    pub intensity: f32
+    pub weight_half: f32
+    pub weight_quarter: f32
+    pub radius_half: f32
+    pub radius_quarter: f32
+    pub enabled: u64
+    pub ready: u64
+    /// R8 : 0 = classique R5, 1 = pyramide 5 niveaux.
+    pub quality: u64
+    /// R8 : rayon des taps de la pyramide [0.25, 4].
+    pub pyramid_radius: f32
+}
+
+/// Active/désactive le bloom HDR. N'a d'effet QUE dans le chemin HDR deferred
+/// (gpu_hdr_set_enabled(true)) et sur la vue debug FINAL. Défaut : désactivé.
+pub fn gpu_bloom_set_enabled(on: bool) needs { GpuHost } {
+    GpuHost.bloom_set_enabled(if on { 1u64 } else { 0u64 })
+}
+
+/// Seuil / knee / intensité du glow. Entrées non finies ou négatives ignorées
+/// côté C (défauts conservés) — voir gpu_bloom_info pour relire l'état réel.
+pub fn gpu_bloom_set_params(threshold: f32, knee: f32, intensity: f32) needs { GpuHost } {
+    GpuHost.bloom_set_params(threshold, knee, intensity)
+}
+
+/// Poids des deux échelles + rayons du flou (texels, entiers bornés
+/// [BLOOM_RADIUS_MIN, BLOOM_RADIUS_MAX]). Mêmes gardes côté C ; un rayon
+/// fractionnaire est ignoré plutôt que tronqué silencieusement dans WGSL.
+pub fn gpu_bloom_set_shape(weight_half: f32, weight_quarter: f32, radius_half: f32, radius_quarter: f32) needs { GpuHost } {
+    GpuHost.bloom_set_shape(weight_half, weight_quarter, radius_half, radius_quarter)
+}
+
+/// Relit la config bloom stagée côté C (12 mots : 8 floats + enabled + ready
+/// + quality + rayon pyramide ; les 10 premiers mots sont ceux de R5).
+pub fn gpu_bloom_info() -> GpuBloomInfo needs { GpuHost } {
+    let out = std.buf.filled<u64>(12u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)
+    let n = GpuHost.bloom_debug_read(mut sl)
+    let quality = if n >= 12u64 { out[10u64] } else { 0u64 }
+    let pyr_radius = if n >= 12u64 { std.f32.from_bits(out[11u64].to_u32()) } else { 1.0f32 }
+    GpuBloomInfo {
+        threshold: std.f32.from_bits(out[0u64].to_u32()),
+        knee: std.f32.from_bits(out[1u64].to_u32()),
+        intensity: std.f32.from_bits(out[2u64].to_u32()),
+        weight_half: std.f32.from_bits(out[4u64].to_u32()),
+        weight_quarter: std.f32.from_bits(out[5u64].to_u32()),
+        radius_half: std.f32.from_bits(out[6u64].to_u32()),
+        radius_quarter: std.f32.from_bits(out[7u64].to_u32()),
+        enabled: out[8u64],
+        ready: out[9u64],
+        quality: quality,
+        pyramid_radius: pyr_radius,
+    }
+}
+
+/// R8 : choisit explicitement le mode qualité du bloom (BLOOM_QUALITY_CLASSIC
+/// = ancien chemin R5 inchangé, BLOOM_QUALITY_PYRAMID = pyramide 5 niveaux).
+/// Toute autre valeur est ignorée côté C (mode conservé).
+pub fn gpu_bloom_set_quality(mode: u64) needs { GpuHost } {
+    GpuHost.bloom_set_quality(mode)
+}
+
+/// R8 : rayon des taps de la pyramide (downsample 13 taps + upsample tent),
+/// borné [BLOOM_PYR_RADIUS_MIN, BLOOM_PYR_RADIUS_MAX] ; hors bornes ignoré.
+pub fn gpu_bloom_set_pyramid_radius(radius: f32) needs { GpuHost } {
+    GpuHost.bloom_set_pyramid_radius(radius)
+}

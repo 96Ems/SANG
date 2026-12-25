@@ -15,7 +15,10 @@ Les neuf `package.blood` vendorés sont **identiques aux manifests officiels** :
 Le host Linux de `pkg/ui` contient également un patch local de présentation, nécessaire sur cette machine :
 
 - `linux/wgpu_linux.c` : sélection automatique du mode de présent (**mailbox**, puis **immediate**, puis **FIFO**) selon les capacités ; override `UI_LINUX_PRESENT_MODE=auto|fifo|fifo-relaxed|mailbox|immediate` avec fallback sur un mode supporté ; reconfiguration après `WGPUSurfaceGetCurrentTextureStatus_Timeout` ; profiling optionnel via `UI_LINUX_PROFILE=1`.
+- `linux/wgpu_linux.c` : budget de triangles porté de 4096 à **65536** pour les scènes multi-entités (Cyborg + mobs) ; tout dépassement reste borné mais produit maintenant un avertissement explicite `triangle budget exceeded` au lieu d’une troncature silencieuse.
 - `linux/ui_linux.h`, `linux/shell_linux.h`, `linux/shell_linux.c`, `linux/wayland_linux.c` et `linux/x11_linux.c` : propagation du mode choisi dans `UiSurface`/`LinuxShell` et suppression de l’attente de frame callback Wayland hors FIFO/FIFO-relaxed.
+- `linux/ui_linux.h`, `linux/wgpu_linux.c`, `linux/shell_linux.c` : **hook générique pre-pass** `UiLinuxPrePass` / `ui_gpu_pre_next` / `blood_linux_pre_next` (lot R1 SANG). Hook applicatif générique, sans aucune connaissance de SANG : appelé une fois par frame présentée, après l’acquire de la target et la création du command encoder, **avant** la passe de rendu UI, sur le même device/encoder/target view (tous empruntés pour l’appel), avec le format de la target passé en paramètre (`target_format`) pour que le pipeline de l’appelant soit compatible. Tant qu’un pre-pass est armé, la passe UI fait `loadOp Load` au lieu de `Clear` (le contenu du hook reste visible sous l’UI ; le hook possède le clear de ce qu’il dessine). Persistant jusqu’à remplacement (NULL désarme), fonctionne headless **et** fenêtré (contrairement à `UiLinuxPostPass`, headless-only et appelé après l’UI). `blood_ui_adopt` désarme le hook comme le post-pass. Sans hook armé, le comportement est strictement inchangé. Tests host correspondants dans `linux_shell_tests.blood` (test « ui_gpu_pre_next arms a generic pre-pass… » + mock d’adopt étendu).
+- `linux/wgpu_linux.c` : **features de timestamps GPU conditionnelles** (lot R4B SANG). Le `WGPUDeviceDescriptor` demande désormais `TimestampQuery` (feature WebGPU standard) + `TimestampQueryInsideEncoders` (feature native wgpu-native requise par `wgpuCommandEncoderWriteTimestamp` en wgpu-native 29) **uniquement quand l'adapter les supporte toutes deux** (`wgpuAdapterHasFeature`) ; sinon le device est créé sans ces features, comportement antérieur strictement préservé. Changement générique de host (aucune connaissance de SANG) : il permet à tout appelant de mesurer des passes GPU via QuerySet/resolve ; les appelants détectent le support via `wgpuDeviceHasFeature` et échouent explicitement si les timestamps sont demandés mais absents. Sans appelant de timestamps, aucun changement de comportement ni de rendu.
 
 La raison est un stall d’acquire FIFO avec le driver NVIDIA 580.178.04, reproduit indépendamment de Blood avec `vkcube` 1.4.370.0 en Wayland et XCB. Mailbox fonctionne en Wayland ; immediate est le fallback XCB. Le détail des mesures est dans `docs/SPIKE.md`.
 
@@ -24,7 +27,8 @@ Ces changements sont locaux au workspace. Le cache `.blood/pkgs` n’a pas été
 Validation requise après tout changement du host :
 
 ```sh
-./scripts/verify         # check + tests release du package sang + lint + assets
+./scripts/verify         # check + tests release du package sang + lint + assets + viewers
+./scripts/verify-host    # 26 tests host Linux plain + 26 avec BLOOD_RT_SCRUB=1
 ```
 
 ## Pourquoi des dépendances locales

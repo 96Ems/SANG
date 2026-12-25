@@ -1,0 +1,943 @@
+namespace sang
+
+// ============================================================================
+// Tests de sang::gpu_skin (lot R2) — builder pur de fusion, layouts @repr(C)
+// Blood ↔ C bit-exacts (relus mot à mot SANS GPU via les copies CPU du
+// renderer), rebasing d'indices, dédup matériaux, joints/poids, winding,
+// validation d'instances. Les preuves GPU (readback skinné, draws instanciés,
+// PNG) vivent dans le viewer (--gpu-skinning --check-skin) et scripts/verify.
+//
+// Fixtures à NE PAS confondre :
+//   - assets/models/cyborg-rig.glb (versionnée) : 97 primitives / 3950 tris /
+//     7898 vertices / 48 joints ;
+//   - /tmp/cyborg-weapon.glb (armé, dogfood) : 103 primitives / 4234 tris /
+//     8470 vertices / 48 joints.
+// ============================================================================
+
+fn skin_f32_of(word: u64) -> f32 {
+    std.f32.from_bits(word.to_u32())
+}
+
+fn skin_vu32(values: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(values.len())
+    for v in values { out.push(v) }
+    out
+}
+
+fn skin_vf32(values: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(values.len())
+    for v in values { out.push(v) }
+    out
+}
+
+fn skin_vvec3(values: [math.Vec3]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(values.len())
+    for v in values { out.push(v) }
+    out
+}
+
+fn skin_mat(name: str, r: f32, g: f32, b: f32, double_sided: bool) -> GlbMaterial {
+    GlbMaterial {
+        name: name.clone(),
+        base_color: ui.Color { r, g, b, a: 1.0f32 },
+        emissive: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        metallic: 0.25f32,
+        roughness: 0.75f32,
+        double_sided,
+    }
+}
+
+// Copie champ par champ (GlbMaterial n'est pas Clone : name est un str).
+fn skin_mat_copy(m: GlbMaterial) -> GlbMaterial {
+    GlbMaterial {
+        name: m.name.clone(),
+        base_color: m.base_color,
+        emissive: m.emissive,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        double_sided: m.double_sided,
+    }
+}
+
+fn skin_prim(move mat: GlbMaterial, move positions: Vec<math.Vec3>, move normals: Vec<math.Vec3>, move joints: Vec<u32>, move weights: Vec<f32>, move indices: Vec<u32>) -> GlbRiggedPrimitive {
+    let vc = positions.len()
+    GlbRiggedPrimitive {
+        positions,
+        normals,
+        joints,
+        weights,
+        indices,
+        material: mat,
+        vertex_count: vc,
+        triangle_count: vc / 3u64,
+        normals_generated: false,
+    }
+}
+
+fn skin_info(vc: u64, tc: u64) -> GlbInfo {
+    GlbInfo {
+        version: 2u64,
+        generator: "skin-test",
+        json_chunk_length: 0u64,
+        bin_chunk_length: 0u64,
+        node_count: 0u64,
+        mesh_count: 3u64,
+        primitive_count: 3u64,
+        material_count: 2u64,
+        accessor_count: 0u64,
+        buffer_view_count: 0u64,
+        skin_count: 1u64,
+        joint_count: 4u64,
+        animation_count: 0u64,
+        channel_count: 0u64,
+        key_count: 0u64,
+        animation_duration: 0.0f32,
+        vertex_count: vc,
+        index_count: tc * 3u64,
+        triangle_count: tc,
+        indexed: true,
+        extensions_required_count: 0u64,
+    }
+}
+
+// Mini-rig synthétique : 3 primitives, 9 sommets, 2 matériaux distincts
+// (matA partagé par les primitives 0 et 2 → dédup), 4 joints.
+//  - prim 0 : indices (0,1,2), sommet 2 à poids tous nuls (repli bind) ;
+//  - prim 1 : indices (0,2,1) — winding inversé Volontairement, l'ordre doit
+//    être PRESERVÉ tel quel (rebasé) ;
+//  - prim 2 : indices (2,1,0), matériau matA (dédup vers le slot 0).
+fn skin_mini_scene() -> GlbRiggedScene {
+    let up = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let prim0 = skin_prim(
+        skin_mat("matA", 1.0f32, 0.0f32, 0.0f32, false),
+        skin_vvec3([math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32)]),
+        skin_vvec3([up, up, math.Vec3.new(0.0f32, 0.0f32, 1.0f32)]),
+        skin_vu32([0u32, 1u32, 2u32, 3u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]),
+        skin_vf32([1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        skin_vu32([0u32, 1u32, 2u32]),
+    )
+    let prim1 = skin_prim(
+        skin_mat("matB", 0.0f32, 0.0f32, 1.0f32, true),
+        skin_vvec3([math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(2.0f32, 1.0f32, 0.0f32), math.Vec3.new(2.0f32, 0.0f32, 1.0f32)]),
+        skin_vvec3([up, up, up]),
+        skin_vu32([2u32, 0u32, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32]),
+        skin_vf32([0.25f32, 0.75f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32]),
+        skin_vu32([0u32, 2u32, 1u32]),
+    )
+    let prim2 = skin_prim(
+        skin_mat("matA", 1.0f32, 0.0f32, 0.0f32, false),
+        skin_vvec3([math.Vec3.new(3.0f32, 0.0f32, 0.0f32), math.Vec3.new(3.0f32, 1.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 1.0f32)]),
+        skin_vvec3([up, up, up]),
+        skin_vu32([0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32]),
+        skin_vf32([1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        skin_vu32([2u32, 1u32, 0u32]),
+    )
+    let prims: Vec<GlbRiggedPrimitive> = Vec.with_capacity<GlbRiggedPrimitive>(3u64)
+    prims.push(prim0)
+    prims.push(prim1)
+    prims.push(prim2)
+    let joints: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    joints.push(0u64)
+    joints.push(1u64)
+    joints.push(2u64)
+    joints.push(3u64)
+    let ibms: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(4u64)
+    for _i in 0..4u64 { ibms.push(math.Mat4.IDENTITY) }
+    GlbRiggedScene {
+        info: skin_info(9u64, 3u64),
+        nodes: Vec.with_capacity<GlbNode>(0u64),
+        scene_roots: Vec.with_capacity<u64>(0u64),
+        skin_joints: joints,
+        skin_ibms: ibms,
+        animations: Vec.with_capacity<GlbAnimation>(0u64),
+        primitives: prims,
+        vertex_count: 9u64,
+        triangle_count: 3u64,
+    }
+}
+
+// Scène dérivée du mini-rig avec UNE primitive remplacée (pour les tests
+// d'erreur de joint).
+fn skin_scene_with_prim(move prim: GlbRiggedPrimitive, template: GlbRiggedScene) -> GlbRiggedScene {
+    let vc = prim.vertex_count
+    let tc = prim.triangle_count
+    let prims: Vec<GlbRiggedPrimitive> = Vec.with_capacity<GlbRiggedPrimitive>(1u64)
+    prims.push(prim)
+    GlbRiggedScene {
+        info: skin_info(vc, tc),
+        nodes: Vec.with_capacity<GlbNode>(0u64),
+        scene_roots: Vec.with_capacity<u64>(0u64),
+        skin_joints: template.skin_joints.clone(),
+        skin_ibms: template.skin_ibms.clone(),
+        animations: Vec.with_capacity<GlbAnimation>(0u64),
+        primitives: prims,
+        vertex_count: vc,
+        triangle_count: tc,
+    }
+}
+
+test "gpu_skin: le builder pur fusionne, rebase, déduplique et préserve le winding" {
+    let scene = skin_mini_scene()
+    let data = gpu_model_build(scene)?
+    assert data.primitive_count == 3u64
+    assert data.joint_count == 4u64
+    assert data.vertices.len() == 9u64
+    assert data.indices.len() == 9u64
+    // Dédup matériaux : matA (prims 0 et 2) + matB (prim 1) = 2 slots.
+    assert data.materials.len() == 2u64
+    assert data.materials[0u64].base_color.x == 1.0f32
+    assert data.materials[0u64].flags == 0u32
+    assert data.materials[1u64].base_color.z == 1.0f32
+    assert data.materials[1u64].flags == GPU_MAT_DOUBLE_SIDED
+    // Indices rebasés, ordre PRÉSERVÉ (aucun winding inversé) :
+    // prim0 base 0 : (0,1,2) ; prim1 base 3 : (3,5,4) ; prim2 base 6 : (8,7,6).
+    let expected = skin_vu32([0u32, 1u32, 2u32, 3u32, 5u32, 4u32, 8u32, 7u32, 6u32])
+    for k in 0..9u64 {
+        assert data.indices[k] == expected[k]
+    }
+    // Index matériau par vertex : prim0 → 0, prim1 → 1, prim2 → 0 (dédup).
+    assert data.vertices[0u64].mat_pad.x == 0u32
+    assert data.vertices[3u64].mat_pad.x == 1u32
+    assert data.vertices[6u64].mat_pad.x == 0u32
+    // Joints et poids packés tels quels (4 influences par sommet) — lus par
+    // emprunt (GpuSkinVertex n'est pas Copy, 96 octets).
+    assert data.vertices[0u64].joints.x == 0u32 && data.vertices[0u64].joints.y == 1u32
+        && data.vertices[0u64].joints.z == 2u32 && data.vertices[0u64].joints.w == 3u32
+    assert data.vertices[0u64].weights.x == 1.0f32 && data.vertices[0u64].weights.y == 0.0f32
+    assert data.vertices[1u64].joints.x == 1u32 && data.vertices[1u64].weights.x == 0.5f32
+        && data.vertices[1u64].weights.y == 0.5f32
+    // Sommet à poids tous nuls : poids conservés à zéro (repli pose de bind
+    // côté shader), positions de bind inchangées.
+    assert data.vertices[2u64].weights.x == 0.0f32 && data.vertices[2u64].weights.y == 0.0f32
+        && data.vertices[2u64].weights.z == 0.0f32 && data.vertices[2u64].weights.w == 0.0f32
+    assert data.vertices[2u64].position.x == 0.0f32 && data.vertices[2u64].position.y == 0.0f32
+        && data.vertices[2u64].position.z == 1.0f32
+    // Pads à zéro.
+    assert data.vertices[0u64].pad0 == 0.0f32 && data.vertices[0u64].pad1 == 0.0f32
+    assert data.vertices[0u64].pad2.x == 0.0f32 && data.vertices[0u64].pad2.y == 0.0f32
+    assert data.vertices[0u64].mat_pad.y == 0u32 && data.vertices[0u64].mat_pad.z == 0u32
+        && data.vertices[0u64].mat_pad.w == 0u32
+}
+
+// Code d'erreur pour les catch explicites (28 = BadJointIndex, cf. glb_tests).
+fn skin_error_code(e: GlbError) -> u64 {
+    match e {
+        .BadJointIndex { .. } => 28u64,
+        .NoSkin => 25u64,
+        .IndexOutOfRange { .. } => 12u64,
+        _ => 999u64,
+    }
+}
+
+test "gpu_skin: le builder échoue sur un index de joint invalide à poids > 0" {
+    let scene = skin_mini_scene()
+    let p0 = scene.primitives[0u64]
+    // Poids 1.0 sur le slot 0 → joint 99 hors des 4 joints : doit échouer.
+    let joints_bad = p0.joints.clone()
+    joints_bad[0u64] = 99u32
+    let bad = skin_prim(
+        skin_mat_copy(p0.material),
+        p0.positions.clone(),
+        p0.normals.clone(),
+        joints_bad,
+        p0.weights.clone(),
+        p0.indices.clone(),
+    )
+    let code = try {
+        let _d = gpu_model_build(skin_scene_with_prim(bad, scene))?
+        0u64
+    } catch {
+        e => skin_error_code(e),
+    }
+    assert code == 28u64 // BadJointIndex, pas une autre erreur ni un silence
+    // À poids <= 0, le même index hors limites est TOLÉRÉ (règle CPU : l'index
+    // n'est lu que si w > 0). Slot 1 de poids 0.0 → joint 99 toléré.
+    let joints_ok = p0.joints.clone()
+    joints_ok[1u64] = 99u32
+    let ok = skin_prim(
+        skin_mat_copy(p0.material),
+        p0.positions.clone(),
+        p0.normals.clone(),
+        joints_ok,
+        p0.weights.clone(),
+        p0.indices.clone(),
+    )
+    let data3 = gpu_model_build(skin_scene_with_prim(ok, scene))?
+    assert data3.vertices.len() == 3u64
+    assert data3.vertices[0u64].joints.y == 99u32
+}
+
+test "gpu_skin: layout GpuSkinVertex relu mot à mot (24 mots, offsets WGSL)" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build(skin_mini_scene())?
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        // Sommet 0 : position (1,0,0) mots 0..2, pad0 mot 3, normale (0,1,0)
+        // mots 4..6, pad1 mot 7, uv (0,0) mots 8..9, pad2 mots 10..11,
+        // joints (0,1,2,3) mots 12..15, weights (1,0,0,0) mots 16..19,
+        // mat_pad (0,0,0,0) mots 20..23.
+        let w = gpu_debug_read_skin_vertex(model_id, 0u64)
+        assert w.len() == 24u64
+        assert w[0u64] == 1.0f32.to_bits().to_u64()
+        assert w[1u64] == 0u64
+        assert w[2u64] == 0u64
+        assert w[3u64] == 0u64 // pad0
+        assert w[4u64] == 0u64
+        assert w[5u64] == 1.0f32.to_bits().to_u64()
+        assert w[6u64] == 0u64
+        assert w[7u64] == 0u64 // pad1
+        assert w[8u64] == 0u64 && w[9u64] == 0u64 // uv
+        assert w[10u64] == 0u64 && w[11u64] == 0u64 // pad2
+        assert w[12u64] == 0u64 && w[13u64] == 1u64 && w[14u64] == 2u64 && w[15u64] == 3u64
+        assert w[16u64] == 1.0f32.to_bits().to_u64()
+        assert w[17u64] == 0u64 && w[18u64] == 0u64 && w[19u64] == 0u64
+        assert w[20u64] == 0u64 && w[21u64] == 0u64 && w[22u64] == 0u64 && w[23u64] == 0u64
+        // Sommet 3 (prim 1) : position (2,0,0), joints (2,0,0,0),
+        // weights (0.25,0.75,0,0), mat_pad.x = 1.
+        let w3 = gpu_debug_read_skin_vertex(model_id, 3u64)
+        assert w3.len() == 24u64
+        assert w3[0u64] == 2.0f32.to_bits().to_u64()
+        assert w3[12u64] == 2u64 && w3[13u64] == 0u64
+        assert w3[16u64] == 0.25f32.to_bits().to_u64()
+        assert w3[17u64] == 0.75f32.to_bits().to_u64()
+        assert w3[20u64] == 1u64
+        // Hors limites : lecture vide.
+        assert gpu_debug_read_skin_vertex(model_id, 9u64).len() == 0u64
+        assert gpu_debug_read_skin_vertex(999u64, 0u64).len() == 0u64
+        assert gpu_free_model(model_id)
+    }
+}
+
+test "gpu_skin: layout GpuModelMaterial relu mot à mot (12 mots)" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build(skin_mini_scene())?
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let m0 = gpu_debug_read_model_material(model_id, 0u64)
+        assert m0.len() == 12u64
+        // base_color (1,0,0,1) mots 0..3, emissive (0,0,0,1) mots 4..7,
+        // metallic 0.25 mot 8, roughness 0.75 mot 9, flags 0 mot 10, pad 0 mot 11.
+        assert m0[0u64] == 1.0f32.to_bits().to_u64()
+        assert m0[1u64] == 0u64 && m0[2u64] == 0u64
+        assert m0[3u64] == 1.0f32.to_bits().to_u64()
+        assert m0[7u64] == 1.0f32.to_bits().to_u64()
+        assert m0[8u64] == 0.25f32.to_bits().to_u64()
+        assert m0[9u64] == 0.75f32.to_bits().to_u64()
+        assert m0[10u64] == 0u64
+        assert m0[11u64] == 0u64
+        let m1 = gpu_debug_read_model_material(model_id, 1u64)
+        assert m1.len() == 12u64
+        assert m1[2u64] == 1.0f32.to_bits().to_u64() // base_color.b
+        assert m1[10u64] == 1u64 // flags = double_sided
+        assert gpu_debug_read_model_material(model_id, 2u64).len() == 0u64
+        assert gpu_free_model(model_id)
+    }
+}
+
+test "gpu_skin: indices relus après upload (rebasing dans le buffer fusionné)" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build(skin_mini_scene())?
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let expected = skin_vu32([0u32, 1u32, 2u32, 3u32, 5u32, 4u32, 8u32, 7u32, 6u32])
+        for k in 0..9u64 {
+            assert gpu_debug_read_model_index(model_id, k) == expected[k].to_u64()
+        }
+        assert gpu_debug_read_model_index(model_id, 9u64) == u64.MAX
+        // model_info : (vertices, indices, matériaux, joints, gpu_ready, instances)
+        let .Some(info) = gpu_model_info(model_id) else { assert false }
+        assert info.0 == 9u64 && info.1 == 9u64 && info.2 == 2u64 && info.3 == 4u64
+        assert info.4 == 0u64 // pas de GPU dans ce test
+        assert info.5 == 0u64
+        assert gpu_free_model(model_id)
+        assert gpu_model_info(model_id).is_none()
+        // Double free : refusé.
+        assert !gpu_free_model(model_id)
+        assert gpu_last_error() == 7u64
+    }
+}
+
+test "gpu_skin: validation des instances (palette, budget, begin_frame)" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build(skin_mini_scene())?
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let ident: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(4u64)
+        for _i in 0..4u64 { ident.push(math.Mat4.IDENTITY) }
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Palette de mauvaise taille : refusée (erreur 9).
+        let short: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(3u64)
+        for _i in 0..3u64 { short.push(math.Mat4.IDENTITY) }
+        assert !gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, short.view_of())
+        assert gpu_last_error() == 9u64
+        // Modèle inconnu : refusé.
+        assert !gpu_submit_instance(999u64, math.Mat4.IDENTITY, white, ident.view_of())
+        // Soumission valide : 1 instance comptée.
+        assert gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, ident.view_of())
+        let .Some(info1) = gpu_model_info(model_id) else { assert false }
+        assert info1.5 == 1u64
+        // begin_frame remet les instances à zéro (discipline R2).
+        gpu_begin_frame()
+        let .Some(info2) = gpu_model_info(model_id) else { assert false }
+        assert info2.5 == 0u64
+        // Budget : 256 instances max par modèle (joint_count = 4 → palette OK).
+        for _i in 0..256u64 {
+            assert gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, ident.view_of())
+        }
+        assert !gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, ident.view_of())
+        assert gpu_last_error() == 8u64
+        gpu_begin_frame()
+        assert gpu_free_model(model_id)
+        // draw_stats sans present : tout à zéro.
+        let st = gpu_draw_stats()
+        assert st.draws == 0u64 && st.instances == 0u64 && st.bytes_frame == 0u64
+    }
+}
+
+test "gpu_skin: handles générationnels — ancien id refusé après free + réupload" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build(skin_mini_scene())?
+        let id1 = gpu_upload_model(data)
+        assert id1 != 0u64
+        assert gpu_model_info(id1).is_some()
+        // free puis réupload du MÊME slot : le nouvel id diffère (génération
+        // incrémentée) et l'ANCIEN id est refusé partout.
+        assert gpu_free_model(id1)
+        let data2 = gpu_model_build(skin_mini_scene())?
+        let id2 = gpu_upload_model(data2)
+        assert id2 != 0u64
+        assert id2 != id1
+        assert gpu_model_info(id1).is_none() // ancien id : refusé
+        assert gpu_model_info(id2).is_some()
+        // L'ancien id est aussi refusé par submit_instance / free / debug.
+        let ident: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(4u64)
+        for _i in 0..4u64 { ident.push(math.Mat4.IDENTITY) }
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        assert !gpu_submit_instance(id1, math.Mat4.IDENTITY, white, ident.view_of())
+        assert !gpu_free_model(id1)
+        assert gpu_debug_read_skin_vertex(id1, 0u64).len() == 0u64
+        assert gpu_debug_read_model_index(id1, 0u64) == u64.MAX
+        // Le nouvel id fonctionne.
+        assert gpu_submit_instance(id2, math.Mat4.IDENTITY, white, ident.view_of())
+        assert gpu_debug_read_skin_vertex(id2, 0u64).len() == 24u64
+        // Ids forgés : génération nulle, slot hors plage, génération incohérente.
+        // (id = génération × 256 + slot ; slot dans 1..64)
+        assert gpu_model_info(0u64).is_none()
+        assert gpu_model_info(1u64).is_none() // génération 0 → invalide
+        assert gpu_model_info(65u64).is_none() // slot 65 hors plage (gen 0)
+        assert gpu_model_info(256u64 + 65u64).is_none() // gen 1, slot hors plage
+        assert gpu_model_info(99u64 * 256u64 + (id2 % 256u64)).is_none() // mauvaise génération
+        assert gpu_free_model(id2)
+    }
+}
+
+// ============================================================================
+// Preuve GPU (skip silencieux si aucun host GPU n'est disponible — la preuve
+// chiffrée de référence tourne via viewer --check-skin et scripts/verify) :
+// équivalence du skinning GPU (readback compute, MÊME fonction WGSL que le
+// vertex shader) vs glb_rigged_scene_skin sur le mini-rig synthétique, avec
+// cas poids nuls BIT-EXACT et compteurs draw_stats vérifiés sur GPU.
+// ============================================================================
+
+test "gpu_skin: équivalence GPU vs CPU sur mini-rig (readback compute, skip sans GPU)" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-skin-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return } // pas de GPU : skip (preuve ailleurs)
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let scene = skin_mini_scene()
+        let data = gpu_model_build(scene)?
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        defer gpu_free_model(model_id)
+        // Palette de 4 matrices distinctes (translations/rotations/échelles).
+        let palette: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(4u64)
+        palette.push(math.Mat4.from_translation(math.Vec3.new(1.0f32, 2.0f32, 3.0f32)))
+        palette.push(math.Mat4.from_scale_rotation_translation(math.Vec3.splat(2.0f32), math.Quat.from_rotation_y(0.5f32), math.Vec3.new(-1.0f32, 0.0f32, 1.0f32)))
+        palette.push(math.Mat4.from_rotation_x(0.25f32))
+        palette.push(math.Mat4.IDENTITY)
+        // Référence CPU : même scène, même palette.
+        let pose = GlbPose {
+            node_world: Vec.with_capacity<math.Mat4>(0u64),
+            joint_palette: palette.clone(),
+        }
+        let cpu = glb_rigged_scene_skin(scene, pose)?
+        // Frame GPU : instance unique, modèle identité, VP identité.
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        assert gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, palette.view_of())
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        // Readback compute (même fonction WGSL de skinning que le VS).
+        let .Some(rb) = gpu_debug_skinned(model_id, 0u64, 9u64) else { return }
+        // Comparaison vertex à vertex (même ordre de concaténation).
+        let idx = 0u64
+        let worst_dp = 0.0f32
+        let worst_dn = 0.0f32
+        for prim in cpu.primitives {
+            for i in 0..prim.vertex_count {
+                let gp = rb.positions[idx]
+                let cp = prim.positions[i]
+                let dp = (gp.x - cp.x).abs()
+                let dp = std.num.max<f32>(dp, (gp.y - cp.y).abs())
+                let dp = std.num.max<f32>(dp, (gp.z - cp.z).abs())
+                let gn = rb.normals[idx]
+                let cn = prim.normals[i]
+                let dn = (gn.x - cn.x).abs()
+                let dn = std.num.max<f32>(dn, (gn.y - cn.y).abs())
+                let dn = std.num.max<f32>(dn, (gn.z - cn.z).abs())
+                if dp > worst_dp { worst_dp = dp }
+                if dn > worst_dn { worst_dn = dn }
+                idx += 1u64
+            }
+        }
+        assert idx == 9u64
+        // Tolérance 1e-4 (la normalisation WGSL n'est pas bit-identique à
+        // celle du CPU) — mesuré bien en dessous.
+        assert worst_dp <= 0.0001f32
+        assert worst_dn <= 0.0001f32
+        // Cas poids nuls BIT-EXACT : sommet 2 de la prim 0 (poids tous nuls)
+        // doit rendre la position de bind à l'identique, bits compris.
+        let bind = scene.primitives[0u64].positions[2u64]
+        let gp2 = rb.positions[2u64]
+        assert gp2.x.to_bits() == bind.x.to_bits()
+        assert gp2.y.to_bits() == bind.y.to_bits()
+        assert gp2.z.to_bits() == bind.z.to_bits()
+        // Compteurs GPU : 1 draw, 1 instance, bytes_frame = 128 + 96 + 4×64
+        // (AUCUN octet R1, sommets non re-uploadés), bytes_static = upload unique.
+        let st = gpu_draw_stats()
+        assert st.draws == 1u64
+        assert st.instances == 1u64
+        assert st.bytes_frame == 128u64 + 96u64 + 4u64 * 64u64
+        assert st.bytes_static == 9u64 * 96u64 + 9u64 * 4u64 + 2u64 * 48u64
+        // Seconde frame identique : bytes_static NE DOIT PAS bouger (upload
+        // unique des sommets de bind), bytes_frame identique.
+        gpu_begin_frame()
+        assert gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, palette.view_of())
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let st2 = gpu_draw_stats()
+        assert st2.bytes_static == st.bytes_static
+        assert st2.bytes_frame == st.bytes_frame
+        assert st2.draws == 1u64
+    }
+}
+
+test "gpu_skin: fixture cyborg-rig.glb — 97 primitives / 3950 tris fusionnés" {
+    provide { std.sys.SystemFs } {
+        let scene = glb_load_rigged_scene_file("assets/models/cyborg-rig.glb")?
+        // Identité de la fixture versionnée (ne pas confondre avec l'armé 103/4234).
+        assert scene.primitives.len() == 97u64
+        assert scene.triangle_count == 3950u64
+        assert scene.vertex_count == 7898u64
+        assert scene.skin_joints.len() == 48u64
+        let data = gpu_model_build(scene)?
+        assert data.primitive_count == 97u64
+        assert data.joint_count == 48u64
+        assert data.vertices.len() == 7898u64
+        assert data.indices.len() == 3950u64 * 3u64
+        assert data.materials.len() > 0u64
+        assert data.materials.len() <= 97u64
+        // Rebasage + winding préservé, primitive par primitive, sur données réelles.
+        let cursor = 0u64
+        let vbase = 0u64
+        for prim in scene.primitives {
+            for k in 0..prim.indices.len() {
+                assert data.indices[cursor + k] == (vbase + prim.indices[k].to_u64()).to_u32()
+            }
+            // Index matériau de chaque vertex de la primitive < nb matériaux.
+            for i in 0..prim.vertex_count {
+                assert data.vertices[vbase + i].mat_pad.x.to_u64() < data.materials.len()
+            }
+            cursor += prim.indices.len()
+            vbase += prim.vertex_count
+        }
+        assert cursor == data.indices.len()
+        assert vbase == data.vertices.len()
+    }
+}
+
+test "gpu_skin: dogfood /tmp/cyborg-weapon.glb — 103 primitives / 4234 tris (distinct de la fixture)" {
+    provide { std.sys.SystemFs } {
+        if std.sys.Fs.exists("/tmp/cyborg-weapon.glb")? {
+            let scene = glb_load_rigged_scene_file("/tmp/cyborg-weapon.glb")?
+            // Asset ARMÉ : comptes différents de la fixture versionnée.
+            assert scene.primitives.len() == 103u64
+            assert scene.triangle_count == 4234u64
+            assert scene.vertex_count == 8470u64
+            assert scene.skin_joints.len() == 48u64
+            assert scene.primitives.len() != 97u64
+            assert scene.triangle_count != 3950u64
+            let data = gpu_model_build(scene)?
+            assert data.primitive_count == 103u64
+            assert data.vertices.len() == 8470u64
+            assert data.indices.len() == 4234u64 * 3u64
+            assert data.joint_count == 48u64
+            let cursor = 0u64
+            let vbase = 0u64
+            for prim in scene.primitives {
+                for k in 0..prim.indices.len() {
+                    assert data.indices[cursor + k] == (vbase + prim.indices[k].to_u64()).to_u32()
+                }
+                cursor += prim.indices.len()
+                vbase += prim.vertex_count
+            }
+            assert cursor == data.indices.len()
+            assert vbase == data.vertices.len()
+        }
+    }
+}
+
+// ============================================================================
+// Lot R2b — mobs legacy mono-primitives (Goblin / Giant / Fox) raccordés au
+// skinning GPU : builder pur gpu_model_build_legacy, layouts, winding, Fox non
+// indexé → indices séquentiels + normales générées préservés, et équivalence
+// GPU vs CPU par readback compute sur chaque type (skip documenté si aucun
+// host GPU ; les assets sont versionnés — un asset absent fait échouer le test
+// via `?`, jamais de skip silencieux).
+//
+// Faits assets (cf. glb_assets_tests.blood) :
+//   goblin : 2738 verts / 8736 indices (2912 tris) / 12 joints / 7 clips
+//            (Attack=0, Death=1, HitRecieve=2, Idle=3, Jump=4, Run=5, Walk=6) ;
+//   giant  : 3158 verts / 11436 indices (3812 tris) / 12 joints / 7 clips ;
+//   Fox    : 1728 verts / 1728 indices SÉQUENTIELS (576 tris) / 24 joints /
+//            3 clips (Survey=0, Walk=1, Run=2), normals_generated = vrai.
+// ============================================================================
+
+test "gpu_skin: builder legacy goblin — comptes, winding, layout, matériau default" {
+    provide { std.sys.SystemFs, sang.GpuHost } {
+        gpu_reset()
+        let model = glb_load_model_file("assets/models/goblin.glb")?
+        assert model.mesh.vertex_count == 2738u64
+        assert model.mesh.indices.len() == 8736u64
+        assert model.skin_joints.len() == 12u64
+        assert glb_clip_count(model) == 7u64
+        assert !model.mesh.normals_generated
+        let data = gpu_model_build_legacy(model)?
+        assert data.primitive_count == 1u64
+        assert data.joint_count == 12u64
+        assert data.vertices.len() == 2738u64
+        assert data.indices.len() == 8736u64
+        assert data.materials.len() == 1u64
+        // Matériau default documenté (AUCUNE parité matériau prétendue).
+        let m = data.materials[0u64]
+        assert m.base_color.x == 0.55f32 && m.base_color.y == 0.68f32 && m.base_color.z == 0.78f32
+        assert m.base_color.w == 1.0f32
+        assert m.flags == 0u32 // simple-face : proche du culling legacy
+        assert m.roughness == 0.8f32 && m.metallic == 0.0f32
+        assert m.emissive.x == 0.0f32
+        // Winding : indices recopiés DANS L'ORDRE (rebasing à zéro = identité).
+        for k in 0..data.indices.len() {
+            assert data.indices[k] == model.mesh.indices[k]
+        }
+        // Tous les vertices pointent le matériau 0 ; joints/poids/positions préservés.
+        for i in 0..data.vertices.len() {
+            assert data.vertices[i].mat_pad.x == 0u32
+        }
+        assert data.vertices[0u64].joints.x == model.mesh.joints[0u64]
+        assert data.vertices[0u64].weights.x == model.mesh.weights[0u64]
+        assert data.vertices[100u64].position.x == model.mesh.positions[100u64].x
+        assert data.vertices[100u64].normal.y == model.mesh.normals[100u64].y
+        // Upload + relectures de layout SANS GPU.
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let .Some(info) = gpu_model_info(model_id) else { assert false }
+        assert info.0 == 2738u64 && info.1 == 8736u64 && info.2 == 1u64 && info.3 == 12u64
+        assert info.4 == 0u64 // pas de GPU dans ce test
+        let w = gpu_debug_read_skin_vertex(model_id, 0u64)
+        assert w.len() == 24u64
+        assert w[0u64] == model.mesh.positions[0u64].x.to_bits().to_u64()
+        assert w[4u64] == model.mesh.normals[0u64].x.to_bits().to_u64()
+        assert w[12u64] == model.mesh.joints[0u64].to_u64()
+        assert w[16u64] == model.mesh.weights[0u64].to_bits().to_u64()
+        assert w[20u64] == 0u64 // mat_pad.x = index matériau 0
+        let mm = gpu_debug_read_model_material(model_id, 0u64)
+        assert mm.len() == 12u64
+        assert mm[0u64] == 0.55f32.to_bits().to_u64()
+        assert mm[1u64] == 0.68f32.to_bits().to_u64()
+        assert mm[2u64] == 0.78f32.to_bits().to_u64()
+        assert mm[9u64] == 0.8f32.to_bits().to_u64() // roughness
+        assert mm[10u64] == 0u64 // flags = simple-face
+        // Index relus : ordre préservé aux deux extrémités.
+        assert gpu_debug_read_model_index(model_id, 0u64) == model.mesh.indices[0u64].to_u64()
+        assert gpu_debug_read_model_index(model_id, 8735u64) == model.mesh.indices[8735u64].to_u64()
+        assert gpu_free_model(model_id)
+    }
+}
+
+test "gpu_skin: builder legacy giant — comptes et winding" {
+    provide { std.sys.SystemFs, sang.GpuHost } {
+        gpu_reset()
+        let model = glb_load_model_file("assets/models/giant.glb")?
+        assert model.mesh.vertex_count == 3158u64
+        assert model.mesh.indices.len() == 11436u64
+        assert model.skin_joints.len() == 12u64
+        assert glb_clip_count(model) == 7u64
+        let data = gpu_model_build_legacy(model)?
+        assert data.primitive_count == 1u64
+        assert data.joint_count == 12u64
+        assert data.vertices.len() == 3158u64
+        assert data.indices.len() == 11436u64
+        assert data.materials.len() == 1u64
+        for k in 0..data.indices.len() {
+            assert data.indices[k] == model.mesh.indices[k]
+        }
+        for i in 0..data.vertices.len() {
+            assert data.vertices[i].mat_pad.x == 0u32
+        }
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let .Some(info) = gpu_model_info(model_id) else { assert false }
+        assert info.0 == 3158u64 && info.1 == 11436u64 && info.3 == 12u64
+        assert gpu_free_model(model_id)
+    }
+}
+
+test "gpu_skin: builder legacy Fox — non indexé source → indices séquentiels + normales générées préservés" {
+    provide { std.sys.SystemFs, sang.GpuHost } {
+        gpu_reset()
+        let model = glb_load_model_file("assets/models/Fox.glb")?
+        assert model.mesh.normals_generated
+        assert model.mesh.vertex_count == 1728u64
+        assert model.mesh.indices.len() == 1728u64
+        assert model.skin_joints.len() == 24u64
+        assert glb_clip_count(model) == 3u64
+        // Source non indexée : le loader a créé des indices séquentiels.
+        for i in 0..1728u64 {
+            assert model.mesh.indices[i] == i.to_u32()
+        }
+        let data = gpu_model_build_legacy(model)?
+        assert data.primitive_count == 1u64
+        assert data.joint_count == 24u64
+        assert data.vertices.len() == 1728u64
+        assert data.indices.len() == 1728u64
+        // Indices séquentiels PRÉSERVÉS dans le buffer fusionné (winding intact).
+        for i in 0..1728u64 {
+            assert data.indices[i] == i.to_u32()
+        }
+        // Normales générées préservées telles quelles (échantillon).
+        for i in 0..64u64 {
+            assert data.vertices[i].normal.x == model.mesh.normals[i].x
+            assert data.vertices[i].normal.y == model.mesh.normals[i].y
+            assert data.vertices[i].normal.z == model.mesh.normals[i].z
+        }
+        // Joints/poids préservés (échantillon).
+        assert data.vertices[7u64].joints.x == model.mesh.joints[28u64]
+        assert data.vertices[7u64].weights.x == model.mesh.weights[28u64]
+        let model_id = gpu_upload_model(data)
+        assert model_id != 0u64
+        let .Some(info) = gpu_model_info(model_id) else { assert false }
+        assert info.0 == 1728u64 && info.1 == 1728u64 && info.2 == 1u64 && info.3 == 24u64
+        // Layout relu sans GPU : position et normale du vertex 7.
+        let w = gpu_debug_read_skin_vertex(model_id, 7u64)
+        assert w.len() == 24u64
+        assert w[0u64] == model.mesh.positions[7u64].x.to_bits().to_u64()
+        assert w[4u64] == model.mesh.normals[7u64].x.to_bits().to_u64()
+        assert gpu_debug_read_model_index(model_id, 1727u64) == 1727u64
+        assert gpu_free_model(model_id)
+    }
+}
+
+/// Équivalence GPU vs CPU pour un modèle LEGACY : pour chaque (clip, frac),
+/// pose CPU → instance soumise (modèle identité) → present → readback compute
+/// → comparaison à glb_skin. Rend None si aucun host GPU (skip documenté —
+/// la preuve de référence tourne via viewer --check-skin et scripts/verify,
+/// qui échouent explicitement sans GPU), sinon Some((max_dp, max_dn, échantillons)).
+/// Un asset absent ou invalide PROPAGE l'erreur (`?`) — jamais de skip silencieux.
+fn skin_gpu_equivalence_legacy(path: str, clips: [u64], fracs: [f32]) -> Option<(f32, f32, u64)> needs { ui.WindowHost, sang.GpuHost, std.sys.Fs } fails { GlbError } {
+    let model = glb_load_model_file(path)?
+    let data = gpu_model_build_legacy(model)?
+    let vertex_count = data.vertices.len()
+    let joint_count = data.joint_count
+    let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-skin-legacy-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return .None }
+    defer sh.close()
+    if !gpu_attach(ui.Window.host_handle(sh)) { return .None }
+    defer gpu_detach()
+    gpu_reset()
+    let model_id = gpu_upload_model(data)
+    if model_id == 0u64 { return .None }
+    defer gpu_free_model(model_id)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let worst_dp = 0.0f32
+    let worst_dn = 0.0f32
+    let samples = 0u64
+    for clip in clips {
+        assert clip < model.animations.len()
+        let dur = model.animations[clip].duration
+        for frac in fracs {
+            let t = dur * frac
+            let pose = glb_pose_clip_at(model, clip, t)?
+            // La palette soumise est bien celle du type : joint_count joints.
+            assert pose.joint_palette.len() == joint_count
+            let cpu = glb_skin(model, pose)?
+            gpu_begin_frame()
+            gpu_set_view_proj(math.Mat4.IDENTITY)
+            if !gpu_submit_instance(model_id, math.Mat4.IDENTITY, white, pose.joint_palette.view_of()) { return .None }
+            let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+            let rb = gpu_debug_skinned(model_id, 0u64, vertex_count)
+            if rb is .None { return .None }
+            let .Some(readback) = rb else { return .None }
+            for i in 0..vertex_count {
+                let gp = readback.positions[i]
+                let cp = cpu.positions[i]
+                let dp = (gp.x - cp.x).abs()
+                let dp = std.num.max<f32>(dp, (gp.y - cp.y).abs())
+                let dp = std.num.max<f32>(dp, (gp.z - cp.z).abs())
+                let gn = readback.normals[i]
+                let cn = cpu.normals[i]
+                let dn = (gn.x - cn.x).abs()
+                let dn = std.num.max<f32>(dn, (gn.y - cn.y).abs())
+                let dn = std.num.max<f32>(dn, (gn.z - cn.z).abs())
+                if dp > worst_dp { worst_dp = dp }
+                if dn > worst_dn { worst_dn = dn }
+            }
+            samples += 1u64
+        }
+    }
+    // Compteurs GPU de la dernière frame : 1 draw, 1 instance, formule exacte
+    // bytes_frame = 128 + 96 + joint_count×64 (aucun octet R1, sommets non re-uploadés).
+    let st = gpu_draw_stats()
+    assert st.draws == 1u64
+    assert st.instances == 1u64
+    assert st.bytes_frame == 128u64 + 96u64 + joint_count * 64u64
+    assert st.bytes_static == vertex_count * 96u64 + data.indices.len() * 4u64 + 48u64
+    .Some((worst_dp, worst_dn, samples))
+}
+
+test "gpu_skin: équivalence GPU vs CPU legacy goblin (readback, skip sans GPU)" {
+    provide { ui.WindowHost, sang.GpuHost, std.sys.SystemFs } {
+        // Clips représentatifs : Attack=0, Idle=3, Run=5, Walk=6 × 3 temps.
+        let .Some(r) = skin_gpu_equivalence_legacy("assets/models/goblin.glb", [0u64, 3u64, 5u64, 6u64], [0.0f32, 0.5f32, 0.9f32])? else { return }
+        assert r.2 == 12u64
+        assert r.0 <= 0.0001f32
+        assert r.1 <= 0.0001f32
+    }
+}
+
+test "gpu_skin: équivalence GPU vs CPU legacy giant (readback, skip sans GPU)" {
+    provide { ui.WindowHost, sang.GpuHost, std.sys.SystemFs } {
+        let .Some(r) = skin_gpu_equivalence_legacy("assets/models/giant.glb", [0u64, 3u64, 5u64, 6u64], [0.0f32, 0.5f32, 0.9f32])? else { return }
+        assert r.2 == 12u64
+        assert r.0 <= 0.0001f32
+        assert r.1 <= 0.0001f32
+    }
+}
+
+test "gpu_skin: équivalence GPU vs CPU legacy Fox (readback, skip sans GPU)" {
+    provide { ui.WindowHost, sang.GpuHost, std.sys.SystemFs } {
+        // Fox : Survey=0, Walk=1, Run=2 × 3 temps (24 joints).
+        let .Some(r) = skin_gpu_equivalence_legacy("assets/models/Fox.glb", [0u64, 1u64, 2u64], [0.0f32, 0.5f32, 0.9f32])? else { return }
+        assert r.2 == 9u64
+        assert r.0 <= 0.0001f32
+        assert r.1 <= 0.0001f32
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// R9 : maillages statiques persistants et instanciés
+// ---------------------------------------------------------------------------
+
+priv fn skin_static_scene() -> GlbStaticScene {
+    let up = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let m0 = skin_mat("statA", 0.5f32, 0.4f32, 0.3f32, false)
+    let m1 = skin_mat("statB", 0.2f32, 0.3f32, 0.4f32, true)
+    let p0 = GlbScenePrimitive {
+        positions: skin_vvec3([math.Vec3.new(0.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32)]),
+        normals: skin_vvec3([up, up, up]),
+        indices: skin_vu32([0u32, 1u32, 2u32]),
+        material: m0.clone(),
+        vertex_count: 3u64,
+        triangle_count: 1u64,
+        normals_generated: false,
+    }
+    let p1 = GlbScenePrimitive {
+        positions: skin_vvec3([math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 1.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32)]),
+        normals: skin_vvec3([up, up, up]),
+        indices: skin_vu32([0u32, 2u32, 1u32]),
+        material: m1,
+        vertex_count: 3u64,
+        triangle_count: 1u64,
+        normals_generated: false,
+    }
+    let p2 = GlbScenePrimitive {
+        positions: skin_vvec3([math.Vec3.new(2.0f32, 1.0f32, 0.0f32), math.Vec3.new(3.0f32, 1.0f32, 0.0f32), math.Vec3.new(2.0f32, 1.0f32, 1.0f32)]),
+        normals: skin_vvec3([up, up, up]),
+        indices: skin_vu32([0u32, 1u32, 2u32]),
+        material: m0.clone(),
+        vertex_count: 3u64,
+        triangle_count: 1u64,
+        normals_generated: false,
+    }
+    GlbStaticScene {
+        info: skin_info(9u64, 3u64),
+        primitives: [p0, p1, p2],
+        vertex_count: 9u64,
+        triangle_count: 3u64,
+    }
+}
+
+test "gpu_skin R9: builder statique — 0 joint, poids nuls, dédup matériaux, indices ordre préservé" {
+    let scene = skin_static_scene()
+    let data = gpu_model_build_static(scene)?
+    assert data.joint_count == 0u64
+    assert data.primitive_count == 3u64
+    assert data.vertices.len() == 9u64
+    assert data.indices.len() == 9u64
+    assert data.materials.len() == 2u64
+    assert data.materials[0u64].base_color.x == 0.5f32
+    assert data.materials[1u64].flags == GPU_MAT_DOUBLE_SIDED
+    // Rebasing des indices : prim 0 (0,1,2), prim 1 (3+0,3+2,3+1), prim 2 (6,7,8).
+    assert data.indices[0u64] == 0u32 && data.indices[1u64] == 1u32 && data.indices[2u64] == 2u32
+    assert data.indices[3u64] == 3u32 && data.indices[4u64] == 5u32 && data.indices[5u64] == 4u32
+    assert data.indices[6u64] == 6u32 && data.indices[7u64] == 7u32 && data.indices[8u64] == 8u32
+    // Tous les poids sont nuls et mat_pad porte le matériau dédupliqué (0,1,0).
+    for i in 0..data.vertices.len() {
+        assert data.vertices[i].weights.x == 0.0f32 && data.vertices[i].weights.y == 0.0f32
+        assert data.vertices[i].weights.z == 0.0f32 && data.vertices[i].weights.w == 0.0f32
+    }
+    assert data.vertices[0u64].mat_pad.x == 0u32
+    assert data.vertices[3u64].mat_pad.x == 1u32
+    assert data.vertices[6u64].mat_pad.x == 0u32
+}
+
+test "gpu_skin R9: upload statique + instances — model_info joints=0, refus palette skinnée, libération" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = gpu_model_build_static(skin_static_scene())?
+        let id = gpu_upload_static_model(data)
+        assert id != 0u64
+        let info = gpu_model_info(id)
+        assert info is .Some((9u64, 9u64, 2u64, 0u64, 0u64, 0u64))
+        let tr = ModelTransform { position: math.Vec3.new(2.0f32, 0.0f32, -3.0f32), yaw: 0.5f32, scale: 1.5f32, tint: ui.Color { r: 1.0f32, g: 0.8f32, b: 0.6f32, a: 1.0f32 } }
+        let mm = model_matrix(tr)
+        assert gpu_submit_static_instance(id, mm, tr.tint)
+        assert gpu_submit_static_instance(id, model_matrix(ModelTransform {}), ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        let info2 = gpu_model_info(id)
+        assert info2 is .Some((9u64, 9u64, 2u64, 0u64, 0u64, 2u64))
+        // Un modèle statique refuse la soumission skinnée et inversement.
+        let sk = gpu_model_build(skin_mini_scene())?
+        let sid = gpu_upload_model(sk)
+        assert sid != 0u64
+        assert !gpu_submit_static_instance(sid, mm, tr.tint)
+        let sk_info = gpu_model_info(sid)
+        assert sk_info is .Some((9u64, 9u64, 2u64, 4u64, 0u64, 0u64))
+        assert gpu_free_model(id)
+        assert gpu_free_model(sid)
+    }
+}
+
+test "gpu_skin R9: builder statique refuse scène vide" {
+    let scene = GlbStaticScene { info: skin_info(0u64, 0u64), primitives: [], vertex_count: 0u64, triangle_count: 0u64 }
+    let refused = try { let _ = gpu_model_build_static(scene)?; false } catch { _ => true }
+    assert refused
+}

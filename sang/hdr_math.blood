@@ -1,0 +1,181 @@
+namespace sang
+
+// ============================================================================
+// sang::hdr_math — maths PBR / attenuation / tonemapping PURES (lot R3A).
+//
+// Ces fonctions sont le miroir exact des formules WGSL du renderer C
+// (sang/gpu_renderer.c, passe deferred) : mêmes gardes, même ordre d_ops.
+// Elles sont pures et testables sans GPU ; les tests (sang/hdr_math_tests.blood)
+// les comparent à des valeurs de référence calculées par une implémentation
+// Python INDÉPENDANTE (spec + formules publiques), pas à elles-mêmes.
+//
+// Conventions (identiques côté WGSL) :
+//   - alpha = clamp(roughness,0,1)² borné à >= 1e-4 (évite les 0/0 de GGX) ;
+//   - nv borné à >= 1e-4, nl borné à >= 0 (retour 0 si nl <= 0) ;
+//   - normalisation avec garde (normalize_or_zero) : jamais de NaN ;
+//   - attenuation : 1/d² (d borné à >= 1e-4) × fenêtre de range lisse
+//     clamp(1-(d/range)^4,0,1)² si range > 0, sans fenêtre sinon ;
+//   - cone spot : smoothstep(cos_outer, cos_inner, cos_angle) ;
+//   - tonemap : ACES « fitted » (Narkowicz 2015) par canal après exposition.
+// ============================================================================
+
+/// Pi (même valeur que le WGSL : 3.14159265358979323846).
+pub const HDR_PI: f32 = 3.14159265f32
+
+fn hdr_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+/// ACES « fitted » (Narkowicz 2015) sur un canal : entrée HDR linéaire >= 0,
+/// sortie dans [0,1]. Les valeurs > 1 roulent off au lieu de clipper.
+pub fn hdr_aces_fit(x: f32) -> f32 {
+    let v = if x < 0.0f32 { 0.0f32 } else { x }
+    let num = v * (2.51f32 * v + 0.03f32)
+    let den = v * (2.43f32 * v + 0.59f32) + 0.14f32
+    hdr_clamp01(num / den)
+}
+
+/// Tonemapping complet : exposition puis ACES par canal (linéaire → linéaire
+/// [0,1] ; la vue sRGB du host encode ensuite une seule fois).
+pub fn hdr_tonemap(c: math.Vec3, exposure: f32) -> math.Vec3 {
+    let e = if exposure > 0.0f32 { exposure } else { 1.0f32 }
+    math.Vec3.new(
+        hdr_aces_fit(c.x * e),
+        hdr_aces_fit(c.y * e),
+        hdr_aces_fit(c.z * e),
+    )
+}
+
+/// Atténuation d'une lumière ponctuelle : 1/d² avec fenêtre de range lisse
+/// (Bornes « Unreal » : clamp(1-(d/range)^4,0,1)²). range <= 0 = sans fenêtre.
+pub fn hdr_attenuation(d: f32, range: f32) -> f32 {
+    let dd = if d > 0.0001f32 { d } else { 0.0001f32 }
+    let att = 1.0f32 / (dd * dd)
+    if range > 0.0f32 {
+        let r = dd / range
+        let r2 = r * r
+        let t = hdr_clamp01(1.0f32 - r2 * r2)
+        att * t * t
+    } else {
+        att
+    }
+}
+
+/// Cone spot doux : smoothstep(cos_outer, cos_inner, cos_angle). cos_inner >=
+/// cos_outer (angles intérieurs plus petits). Dégénéré (cos identiques) :
+/// marche franche à cos_inner.
+pub fn hdr_spot_cone(cos_angle: f32, cos_inner: f32, cos_outer: f32) -> f32 {
+    let den = cos_inner - cos_outer
+    if den.abs() <= 0.000001f32 {
+        if cos_angle >= cos_inner { 1.0f32 } else { 0.0f32 }
+    } else {
+        let t = hdr_clamp01((cos_angle - cos_outer) / den)
+        t * t * (3.0f32 - 2.0f32 * t)
+    }
+}
+
+/// Distribution GGX (Trowbridge-Reitz) : D = a² / (π · ((n·h)²·(a²-1)+1)²).
+/// `alpha` est déjà le alpha borné (roughness² >= 1e-4) — voir hdr_alpha.
+pub fn hdr_ggx_d(n_dot_h: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha
+    let nh = hdr_clamp01(n_dot_h)
+    let denom = nh * nh * (a2 - 1.0f32) + 1.0f32
+    a2 / (HDR_PI * denom * denom)
+}
+
+/// Valeur d'affichage [0,1] de la depth pour les vues debug — DEUX formules
+/// explicites selon la projection, choisies par l'appelant (jamais déduites
+/// silencieusement) :
+///   perspective (orthographic = false) : lin = (n×f) / max(f − z×(f−n), 1e-6) ;
+///   orthographique (orthographic = true) : lin = n + z×(f−n) — la depth
+///   WebGPU y est DÉJÀ linéaire en distance view (caméra iso/Directive).
+/// Retourne lin/f CLAMPÉ à [0,1] : fond z=1 → 1.0, near z=0 → n/f dans les
+/// DEUX cas. Le clamp de sortie est nécessaire : près de z=1 la formule
+/// perspective souffre d'annulation catastrophique en f32 (f − z·(f−n) ≈ n,
+/// différence de grands nombres) et peut dépasser 1 d'environ 1.5e-5 — borné
+/// à l'affichage, comme le fait matériellement la vue unorm du host.
+/// Miroir exact des branches GPU_DEBUG_DEPTH / GPU_DEBUG_DEPTH_ORTHO du
+/// composite WGSL (sang/gpu_renderer.c). Paramètres dégénérés → z clampé.
+pub fn hdr_depth_view(z: f32, near: f32, far: f32, orthographic: bool) -> f32 {
+    let zz = hdr_clamp01(z)
+    if !(near > 0.0f32) || !(far > near) { return zz }
+    let lin = if orthographic {
+        near + zz * (far - near)
+    } else {
+        let den = far - zz * (far - near)
+        (near * far) / (if den > 1e-6f32 { den } else { 1e-6f32 })
+    }
+    hdr_clamp01(lin / far)
+}
+
+/// Alpha de rugosité borné : clamp(roughness,0,1)² puis max 1e-4.
+pub fn hdr_alpha(roughness: f32) -> f32 {
+    let r = hdr_clamp01(roughness)
+    let a = r * r
+    if a > 0.0001f32 { a } else { 0.0001f32 }
+}
+
+fn hdr_smith_g1(x: f32, k: f32) -> f32 {
+    let xx = if x > 0.0f32 { x } else { 0.0f32 }
+    xx / (xx * (1.0f32 - k) + k)
+}
+
+/// Géométrie Smith-Schlick (k = alpha/2, convention éclairage direct) :
+/// G = G1(n·v) · G1(n·l).
+pub fn hdr_smith_g(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+    let k = alpha * 0.5f32
+    hdr_smith_g1(n_dot_v, k) * hdr_smith_g1(n_dot_l, k)
+}
+
+/// Fresnel Schlick : F = F0 + (1-F0)·(1-v·h)^5, par canal.
+pub fn hdr_fresnel_schlick(f0: math.Vec3, v_dot_h: f32) -> math.Vec3 {
+    let vh = hdr_clamp01(v_dot_h)
+    let m = 1.0f32 - vh
+    let m5 = m * m * m * m * m
+    math.Vec3.new(
+        f0.x + (1.0f32 - f0.x) * m5,
+        f0.y + (1.0f32 - f0.y) * m5,
+        f0.z + (1.0f32 - f0.z) * m5,
+    )
+}
+
+/// BRDF direct de Cook-Torrance complète × (n·l), radiance de la lumière
+/// EXCLUE (à multiplier par couleur×intensité×atténuation côté accumulateur).
+/// n, v, l sont normalisés ici (garde normalize_or_zero) ; v pointe VERS
+/// l'œil, l VERS la lumière. Retourne 0 si la lumière est sous l'horizon.
+/// diffuse energy-conserving : kd = (1-F)·(1-metallic), F0 = mix(0.04, base, metallic).
+pub fn hdr_brdf_direct(n_in: math.Vec3, v_in: math.Vec3, l_in: math.Vec3, base_color: math.Vec3, metallic_in: f32, roughness: f32) -> math.Vec3 {
+    let n = n_in.normalize_or_zero()
+    let v = v_in.normalize_or_zero()
+    let l = l_in.normalize_or_zero()
+    let metallic = hdr_clamp01(metallic_in)
+    let nv = n.dot(v)
+    let nv_c = if nv > 0.0001f32 { nv } else { 0.0001f32 }
+    let nl = n.dot(l)
+    if nl <= 0.0f32 { return math.Vec3.ZERO }
+    let h = v.add(l).normalize_or_zero()
+    let nh = n.dot(h)
+    let vh = v.dot(h)
+    let alpha = hdr_alpha(roughness)
+    let d = hdr_ggx_d(nh, alpha)
+    let g = hdr_smith_g(nv_c, nl, alpha)
+    let f0 = math.Vec3.new(
+        0.04f32 * (1.0f32 - metallic) + base_color.x * metallic,
+        0.04f32 * (1.0f32 - metallic) + base_color.y * metallic,
+        0.04f32 * (1.0f32 - metallic) + base_color.z * metallic,
+    )
+    let f = hdr_fresnel_schlick(f0, vh)
+    let spec_scale = d * g / (4.0f32 * nv_c * nl)
+    let inv_pi = 1.0f32 / HDR_PI
+    let kd_x = (1.0f32 - f.x) * (1.0f32 - metallic)
+    let kd_y = (1.0f32 - f.y) * (1.0f32 - metallic)
+    let kd_z = (1.0f32 - f.z) * (1.0f32 - metallic)
+    let diff_x = kd_x * base_color.x * inv_pi
+    let diff_y = kd_y * base_color.y * inv_pi
+    let diff_z = kd_z * base_color.z * inv_pi
+    math.Vec3.new(
+        (diff_x + spec_scale * f.x) * nl,
+        (diff_y + spec_scale * f.y) * nl,
+        (diff_z + spec_scale * f.z) * nl,
+    )
+}

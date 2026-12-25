@@ -49,6 +49,11 @@ pub const GLB_MAGIC: u32 = 0x46546C67u32
 pub const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32
 pub const GLB_CHUNK_BIN: u32 = 0x004E4942u32
 
+/// Sentinel R6 : `GlbMaterial.base_color_texture` vaut GLB_TEXTURE_NONE quand
+/// le matériau ne référence PAS de baseColorTexture (pas de texture à
+/// échantillonner — chemin facteur-seul, bit-identique à l'avant-R6).
+pub const GLB_TEXTURE_NONE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
 /// Erreurs de chargement GLB/glTF. Chaque refus est explicite et porte un
 /// détail exploitable par l'appelant.
 @derive(Show)
@@ -91,6 +96,24 @@ pub enum GlbError {
     AmbiguousAnimationName { name: str, matches: u64 },
     AnimationIndexOutOfRange { index: u64, count: u64 },
     BadTriangleCount { count: u64 },
+    UnsupportedTexture { count: u64 },
+    SkinOnStaticNode { node: u64 },
+    SingularNodeTransform { node: u64 },
+    UnsupportedMorphTargets { count: u64 },
+    // R6 (textures/UV) : refus explicites, jamais de fallback silencieux.
+    MissingTexcoord { material: u64 },
+    ExternalImageUri { index: u64 },
+    UnsupportedImageMime { mime: str },
+    MissingImageBufferView { index: u64 },
+    UnsupportedTexcoordSet { set: u64 },
+    BadSamplerFilter { field: str, value: u64 },
+    TooManyModelTextures { count: u64, max: u64 },
+    /// R6 : alphaMode MASK/BLEND refusé explicite à la RÉSOLUTION
+    /// baseColorTexture (mode texturé) — le shader force alpha = 1 et ne
+    /// gère ni le cutout MASK ni le blend BLEND. OPAQUE (ou absent, défaut
+    /// glTF) passe ; les matériaux SANS baseColorTexture ne sont pas
+    /// concernés (chemin facteur-seul inchangé).
+    UnsupportedAlphaMode { mode: str },
 }
 
 /// Message lisible pour une erreur (diagnostic / logs).
@@ -134,6 +157,18 @@ pub fn glb_error_message(err: GlbError) -> str {
         .AmbiguousAnimationName { name, matches } => "${matches} animations correspondent au suffixe « ${name} »: utiliser le nom complet",
         .AnimationIndexOutOfRange { index, count } => "index de clip ${index} hors limites (${count} clips)",
         .BadTriangleCount { count } => "primitive non indexée: ${count} sommets n'est pas un multiple de 3",
+        .UnsupportedTexture { count } => "${count} référence(s) de texture non supportée(s) par le chargeur de scène statique",
+        .SkinOnStaticNode { node } => "nœud ${node} rendu statiquement mais porteur d'un skin",
+        .SingularNodeTransform { node } => "matrice monde du nœud ${node} singulière: inverse-transpose impossible",
+        .UnsupportedMorphTargets { count } => "${count} cible(s) de morphing non supportée(s) par le chargeur de scène statique",
+        .MissingTexcoord { material } => "matériau ${material} exige une baseColorTexture mais la primitive n'a pas de TEXCOORD_0",
+        .ExternalImageUri { index } => "image ${index} référence une URI externe (non supportée en GLB embarqué)",
+        .UnsupportedImageMime { mime } => "mimeType d'image non supporté: ${mime} (image/png ou image/jpeg requis)",
+        .MissingImageBufferView { index } => "image ${index} sans bufferView (données embarquées requises)",
+        .UnsupportedTexcoordSet { set } => "texCoord ${set} non supporté (seul le set 0 = TEXCOORD_0 est lu)",
+        .BadSamplerFilter { field, value } => "valeur de sampler invalide: ${field}=${value}",
+        .TooManyModelTextures { count, max } => "${count} textures distinctes dans le modèle (max ${max} slots par modèle)",
+        .UnsupportedAlphaMode { mode } => "alphaMode '${mode}' non supporté en mode texturé (seul OPAQUE est géré ; MASK/BLEND refusés explicitement — alpha forcé à 1 dans le shader)",
     }
 }
 
@@ -245,6 +280,10 @@ pub struct GlbClipInfo {
 /// `weights` : 4 poids par sommet, renormalisés (somme ≈ 1) au chargement.
 /// `normals_generated` : vrai si l'attribut NORMAL était absent et que les
 /// normales lissées ont été calculées depuis la triangle-soup.
+/// R6 : `uvs` porte les coordonnées TEXCOORD_0 aplaties (2 flottants par
+/// sommet, [u0, v0, u1, v1, ...]) ; VIDE si la primitive n'a pas de
+/// TEXCOORD_0 — aucun UV factice n'est généré (le chemin texturé échoue
+/// alors explicitement avec MissingTexcoord si le matériau exige une texture).
 pub struct GlbMeshData {
     pub positions: Vec<math.Vec3>
     pub normals: Vec<math.Vec3>
@@ -254,6 +293,22 @@ pub struct GlbMeshData {
     pub vertex_count: u64
     pub triangle_count: u64
     pub normals_generated: bool
+    /// Matériau glTF de la primitive unique (lot R3A) : facteurs PBR parsés
+    /// (baseColorFactor/metallicFactor/roughnessFactor/emissiveFactor ×
+    /// KHR_materials_emissive_strength, doubleSided). Défaut glTF explicite
+    /// (blanc, metallic 1, roughness 1) si la primitive n'a pas de matériau.
+    pub material: GlbMaterial
+    /// Vrai si le matériau référence des textures (baseColorTexture, etc.).
+    /// Elles sont IGNORÉES par le chemin de rendu sans textures (jamais
+    /// samplées, UV non lus) et signalées ici plutôt que refusées : les trois
+    /// assets legacy versionnés portent tous un atlas et doivent continuer à
+    /// charger. L'albédo réel des mobs est dans cet atlas — voir la politique
+    /// de rendu documentée dans gpu_legacy_material_for (sang/gpu_skin.blood).
+    /// R6 : le chemin TEXTURÉ (flag viewer --textures) échantillonne ces
+    /// textures réellement ; ce drapeau reste le signal « le matériau en
+    /// référence ».
+    pub has_base_color_texture: bool
+    pub uvs: Vec<f32> = []
 }
 
 /// Modèle chargé : hiérarchie, skin 0, mesh 0 (primitive unique) et tous les
@@ -279,26 +334,29 @@ pub struct GlbPose {
 }
 
 /// Résultat du skinning CPU : triangle-soup en espace monde, prêt à projeter.
+/// R6 : `uvs` conserve les TEXCOORD_0 du mesh (le skinning ne les transforme
+/// pas) ; VIDE si le mesh n'en a pas.
 pub struct GlbSkinned {
     pub positions: Vec<math.Vec3>
     pub normals: Vec<math.Vec3>
     pub indices: Vec<u32>
     pub vertex_count: u64
     pub triangle_count: u64
+    pub uvs: Vec<f32> = []
 }
 
 // ---------------------------------------------------------------------------
 // Helpers JSON (DocNode emprunte le Doc, qui emprunte les octets du fichier)
 // ---------------------------------------------------------------------------
 
-fn json_get(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { GlbError } {
+priv fn json_get(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { GlbError } {
     match node.get(key) {
         .Some(v) => v,
         .None => fail .MissingField { field: key.clone() },
     }
 }
 
-fn json_array_field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { GlbError } {
+priv fn json_array_field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { GlbError } {
     let v = json_get(node, key)?
     if !v.is_array() { fail .BadFieldType { field: key.clone() } }
     v
@@ -314,7 +372,7 @@ fn json_opt_array(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> 
     }
 }
 
-fn json_u64_field(node: std.json.DocNode, key: str) -> u64 fails { GlbError } {
+priv fn json_u64_field(node: std.json.DocNode, key: str) -> u64 fails { GlbError } {
     let v = json_get(node, key)?
     match v.as_u64() {
         .Some(x) => x,
@@ -322,7 +380,7 @@ fn json_u64_field(node: std.json.DocNode, key: str) -> u64 fails { GlbError } {
     }
 }
 
-fn json_opt_u64_field(node: std.json.DocNode, key: str, fallback: u64) -> u64 fails { GlbError } {
+priv fn json_opt_u64_field(node: std.json.DocNode, key: str, fallback: u64) -> u64 fails { GlbError } {
     match node.get(key) {
         .Some(v) => match v.as_u64() {
             .Some(x) => x,
@@ -332,7 +390,7 @@ fn json_opt_u64_field(node: std.json.DocNode, key: str, fallback: u64) -> u64 fa
     }
 }
 
-fn json_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
+priv fn json_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
     let v = json_get(node, key)?
     match v.as_str() {
         .Some(s) => s,
@@ -340,7 +398,7 @@ fn json_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
     }
 }
 
-fn json_opt_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
+priv fn json_opt_str_field(node: std.json.DocNode, key: str) -> str fails { GlbError } {
     match node.get(key) {
         .Some(v) => match v.as_str() {
             .Some(s) => s,
@@ -418,7 +476,7 @@ struct GlbChunks {
     bin_length: u64
 }
 
-fn file_json_doc(file: GlbFile) -> Option<std.json.Doc> from { file } {
+priv fn file_json_doc(file: GlbFile) -> Option<std.json.Doc> from { file } {
     let all = file.bytes.view_of()
     let chunk = all[file.json_offset..file.json_offset + file.json_length]
     let parsed: Result<std.json.Doc, std.json.Bad> = try { std.json.Doc.parse_bytes(chunk)? }
@@ -428,7 +486,7 @@ fn file_json_doc(file: GlbFile) -> Option<std.json.Doc> from { file } {
     }
 }
 
-fn file_bin(file: GlbFile) -> [u8] from { file } {
+priv fn file_bin(file: GlbFile) -> [u8] from { file } {
     let all = file.bytes.view_of()
     all[file.bin_offset..file.bin_offset + file.bin_length]
 }
@@ -1010,6 +1068,36 @@ fn vec3s_from_flat(flat: Vec<f32>, field: str) -> Vec<math.Vec3> fails { GlbErro
     out
 }
 
+/// R6 : lit l'attribut TEXCOORD_0 d'une primitive en flottants aplatis
+/// (2 par sommet : [u0, v0, u1, v1, ...]). Rend un Vec VIDE si l'attribut
+/// est absent — AUCUN UV factice n'est généré (le builder texturé échouera
+/// explicitement avec MissingTexcoord si le matériau exige une texture).
+/// Validations : type VEC2, count == vertex_count, composant F32 ou entier
+/// normalisé U8/U16 (conversion [0,1] par read_f32s_at) ; tout autre
+/// composant échoue avec BadFieldType.
+priv fn read_uvs_at(root: std.json.DocNode, bin: [u8], attrs: std.json.DocNode, vertex_count: u64) -> Vec<f32> fails { GlbError } {
+    match attrs.get("TEXCOORD_0") {
+        .Some(_) => {
+            let uv_acc = json_u64_field(attrs, "TEXCOORD_0")?
+            let uv_view = accessor_view_at(root, bin, uv_acc)?
+            if uv_view.components != 2u64 { fail .BadFieldType { field: "TEXCOORD_0" } }
+            if uv_view.count != vertex_count { fail .BadFieldType { field: "TEXCOORD_0" } }
+            match uv_view.component {
+                .F32 => {},
+                .U8 => {
+                    if !uv_view.normalized { fail .BadFieldType { field: "TEXCOORD_0" } }
+                },
+                .U16 => {
+                    if !uv_view.normalized { fail .BadFieldType { field: "TEXCOORD_0" } }
+                },
+                _ => fail .BadFieldType { field: "TEXCOORD_0" },
+            }
+            read_f32s_at(root, bin, uv_acc)?
+        },
+        .None => [],
+    }
+}
+
 /// Normales lissées calculées depuis la triangle-soup (primitive sans NORMAL) :
 /// normale de face non normalisée accumulée par sommet (pondération par l'aire),
 /// puis normalisée. Sommet isolé ou dégénéré : (0, 1, 0).
@@ -1137,7 +1225,13 @@ fn parse_animation(root: std.json.DocNode, bin: [u8], anim: std.json.DocNode, no
 /// d'animation (canaux LINEAR/STEP) et la primitive unique du mesh 0 (POSITION,
 /// NORMAL ou normales générées, JOINTS_0, WEIGHTS_0 renormalisés, indices lus
 /// ou séquentiels générés pour une primitive non indexée).
-pub fn glb_load_model(file: GlbFile) -> GlbModel fails { GlbError } {
+/// N2 : implémentation partagée des chargements de modèle legacy.
+/// `textured` = false → comportement HISTORIQUE pré-R6 exact : TEXCOORD_0
+/// ignoré SANS même être validé (uvs vide), baseColorTexture non validée
+/// (seul le booléen has_base_color_texture est posé, base_color_texture
+/// reste GLB_TEXTURE_NONE). `textured` = true → mode TEXTURÉ strict :
+/// UV lus et validés, baseColorTexture parsée et validée (texCoord == 0).
+priv fn glb_load_model_impl(file: GlbFile, textured: bool) -> GlbModel fails { GlbError } {
     let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
     let root = doc.root()
     let bin = file_bin(file)
@@ -1257,6 +1351,13 @@ pub fn glb_load_model(file: GlbFile) -> GlbModel fails { GlbError } {
             normals = generate_smooth_normals(positions, indices, vertex_count)
         },
     }
+    // N2 : TEXCOORD_0 lu et validé UNIQUEMENT en mode texturé ; en mode
+    // historique, l'attribut est ignoré sans même être validé (pré-R6 exact :
+    // un TEXCOORD_0 malformé ne fait pas échouer le chargement OFF).
+    let uvs: Vec<f32> = []
+    if textured {
+        uvs = read_uvs_at(root, bin, attrs, vertex_count)?
+    }
     // Skin 0.
     let skins = json_array_field(root, "skins")?
     let .Some(skin0) = skins.at(0u64) else { fail .NoSkin }
@@ -1287,6 +1388,10 @@ pub fn glb_load_model(file: GlbFile) -> GlbModel fails { GlbError } {
     if animations.len() == 0u64 { fail .NoAnimation }
     // Compat : `animation` reste le clip sélectionné (index 0 au chargement).
     let animation = animations[0u64].clone()
+    // Matériau de la primitive unique (lot R3A) : facteurs parsés, textures
+    // ignorées signalées — voir legacy_material. N2 : la validation de la
+    // baseColorTexture n'a lieu qu'en mode texturé.
+    let mat = legacy_material(root, prim, textured)?
     GlbModel {
         info,
         nodes,
@@ -1305,14 +1410,1016 @@ pub fn glb_load_model(file: GlbFile) -> GlbModel fails { GlbError } {
             vertex_count,
             triangle_count: indices.len() / 3u64,
             normals_generated,
+            material: mat.0,
+            has_base_color_texture: mat.1,
+            uvs,
         },
     }
 }
 
-/// Charge un modèle depuis un fichier GLB sur disque.
+/// Charge un modèle legacy (mono-primitive skinnée) — mode HISTORIQUE
+/// pré-R6 exact (N2) : TEXCOORD_0 ignoré sans validation, baseColorTexture
+/// non validée (booléen has_base_color_texture + placeholder bleu-gris
+/// inchangés). Signature et comportement d'avant R6 préservés.
+pub fn glb_load_model(file: GlbFile) -> GlbModel fails { GlbError } {
+    glb_load_model_impl(file, false)?
+}
+
+/// Charge un modèle legacy en mode TEXTURÉ strict (N2) : UV TEXCOORD_0 lus
+/// et validés, baseColorTexture parsée et validée (texCoord == 0). Utilisé
+/// UNIQUEMENT par le chemin viewer --textures.
+pub fn glb_load_model_textured(file: GlbFile) -> GlbModel fails { GlbError } {
+    glb_load_model_impl(file, true)?
+}
+
+/// Charge un modèle depuis un fichier GLB sur disque (mode historique).
 pub fn glb_load_model_file(path: str) -> GlbModel needs { std.sys.Fs } fails { GlbError } {
     let file = glb_load_file(path)?
     glb_load_model(file)?
+}
+
+/// Charge un modèle depuis un fichier GLB en mode TEXTURÉ strict (N2).
+pub fn glb_load_model_file_textured(path: str) -> GlbModel needs { std.sys.Fs } fails { GlbError } {
+    let file = glb_load_file(path)?
+    glb_load_model_textured(file)?
+}
+
+// ---------------------------------------------------------------------------
+// Scène statique multi-mesh (sans skin ni animation factice)
+// ---------------------------------------------------------------------------
+
+/// Matériau glTF simplifié pour le renderer flat-shading. Les couleurs sont
+/// linéaires ; `double_sided` vient de `material.doubleSided` (défaut false).
+/// R6 : `base_color_texture` porte l'index de la texture glTF référencée par
+/// pbrMetallicRoughness.baseColorTexture (GLB_TEXTURE_NONE si absente) et
+/// `base_color_texcoord` le set d'UV exigé (0 = TEXCOORD_0, seul set lu).
+pub struct GlbMaterial {
+    pub name: str
+    pub base_color: ui.Color
+    pub emissive: ui.Color
+    pub metallic: f32
+    pub roughness: f32
+    pub double_sided: bool
+    pub base_color_texture: u64 = GLB_TEXTURE_NONE
+    pub base_color_texcoord: u64 = 0u64
+}
+
+/// Une primitive statique dont les positions et normales sont déjà en espace
+/// monde bind. Les indices restent locaux à cette primitive.
+pub struct GlbScenePrimitive {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub indices: Vec<u32>
+    pub material: GlbMaterial
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub normals_generated: bool
+    /// R6 : TEXCOORD_0 aplatis (2 flottants/sommet) ; VIDE si absent.
+    pub uvs: Vec<f32> = []
+}
+
+/// Scène statique complète : tous les nœuds mesh et toutes leurs primitives.
+pub struct GlbStaticScene {
+    pub info: GlbInfo
+    pub primitives: Vec<GlbScenePrimitive>
+    pub vertex_count: u64
+    pub triangle_count: u64
+}
+
+priv fn default_scene_material() -> GlbMaterial {
+    GlbMaterial {
+        name: "",
+        base_color: ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+        emissive: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        metallic: 1.0f32,
+        roughness: 1.0f32,
+        double_sided: false,
+    }
+}
+
+priv fn scene_f32_field(node: std.json.DocNode, key: str, fallback: f32) -> f32 fails { GlbError } {
+    match node.get(key) {
+        .Some(v) => json_num(v, key)?.to_f32(),
+        .None => fallback,
+    }
+}
+
+priv fn scene_bool_field(node: std.json.DocNode, key: str, fallback: bool) -> bool fails { GlbError } {
+    match node.get(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fail .BadFieldType { field: key.clone() },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn scene_color4_field(node: std.json.DocNode, key: str, fallback: ui.Color) -> ui.Color fails { GlbError } {
+    match node.get(key) {
+        .Some(_) => {
+            let v = json_f32_array(node, key, 4u64)?
+            ui.Color { r: v[0u64], g: v[1u64], b: v[2u64], a: v[3u64] }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn scene_color3_field(node: std.json.DocNode, key: str, fallback: ui.Color) -> ui.Color fails { GlbError } {
+    match node.get(key) {
+        .Some(_) => {
+            let v = json_f32_array(node, key, 3u64)?
+            ui.Color { r: v[0u64], g: v[1u64], b: v[2u64], a: fallback.a }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn scene_reject_textures(material: std.json.DocNode) -> () fails { GlbError } {
+    let count = 0u64
+    if material.get("normalTexture") is .Some(_) { count += 1u64 }
+    if material.get("occlusionTexture") is .Some(_) { count += 1u64 }
+    if material.get("emissiveTexture") is .Some(_) { count += 1u64 }
+    if material.get("pbrMetallicRoughness") is .Some(pbr) {
+        if pbr.get("baseColorTexture") is .Some(_) { count += 1u64 }
+        if pbr.get("metallicRoughnessTexture") is .Some(_) { count += 1u64 }
+    }
+    if count > 0u64 { fail .UnsupportedTexture { count: count } }
+}
+
+priv fn scene_emissive_strength(material: std.json.DocNode) -> f32 fails { GlbError } {
+    match material.get("extensions") {
+        .Some(extensions) => match extensions.get("KHR_materials_emissive_strength") {
+            .Some(emissive) => scene_f32_field(emissive, "emissiveStrength", 1.0f32)?,
+            .None => 1.0f32,
+        },
+        .None => 1.0f32,
+    }
+}
+
+priv fn scene_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails { GlbError } {
+    let materials = json_array_field(root, "materials")?
+    if index >= materials.len() { fail .IndexOutOfRange { index: index, len: materials.len() } }
+    let .Some(material) = materials.at(index) else { fail .IndexOutOfRange { index: index, len: materials.len() } }
+    scene_reject_textures(material)?
+    let out = default_scene_material()
+    out.name = json_opt_str_field(material, "name")?
+    out.double_sided = scene_bool_field(material, "doubleSided", false)?
+    if material.get("pbrMetallicRoughness") is .Some(pbr) {
+        out.base_color = scene_color4_field(pbr, "baseColorFactor", out.base_color)?
+        out.metallic = scene_f32_field(pbr, "metallicFactor", out.metallic)?
+        out.roughness = scene_f32_field(pbr, "roughnessFactor", out.roughness)?
+    }
+    out.emissive = scene_color3_field(material, "emissiveFactor", out.emissive)?
+    let strength = scene_emissive_strength(material)?
+    out.emissive.r *= strength
+    out.emissive.g *= strength
+    out.emissive.b *= strength
+    out
+}
+
+/// R6 : parse `pbrMetallicRoughness.baseColorTexture {index, texCoord}` dans
+/// le matériau. Valide texCoord == 0 (seul le set TEXCOORD_0 est lu — tout
+/// autre set échoue explicitement avec UnsupportedTexcoordSet). La BORNE de
+/// l'index n'est PAS validée ici : le chargeur reste permissif comme avant
+/// R6 (il signale la référence, il ne résout pas la texture) — la validation
+/// de borne explicite vit dans l'API texture (sang/glb_texture.blood,
+/// glb_textures / glb_base_color_texture) et dans gpu_model_bind_textures,
+/// c'est-à-dire au point où la texture est réellement résolue. Laisse
+/// base_color_texture à GLB_TEXTURE_NONE si absent.
+priv fn parse_base_color_texture(pbr: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
+    match pbr.get("baseColorTexture") {
+        .Some(bct) => {
+            let tex_index = json_u64_field(bct, "index")?
+            let texcoord = json_opt_u64_field(bct, "texCoord", 0u64)?
+            if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
+            out.base_color_texture = tex_index
+            out.base_color_texcoord = texcoord
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Matériau du chemin RIGGÉ multi-primitives (load_rigged_primitive, lot R6).
+/// Mêmes facteurs que scene_material, MAIS la baseColorTexture est PARSÉE
+/// (index + texCoord validés) au lieu d'être refusée : le chemin texturé R6
+/// l'échantillonne réellement. Les AUTRES maps PBR (normalTexture, occlusionTexture,
+/// emissiveTexture, metallicRoughnessTexture) restent refusées explicitement
+/// avec UnsupportedTexture — elles ne sont PAS livrées par R6 (baseColor
+/// seul), aucun pseudo-normal n'est prétendu. Le chemin STATIQUE
+/// (glb_load_scene) conserve son refus total de textures (scene_material
+/// inchangé) : hors scope R6.
+priv fn rigged_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails { GlbError } {
+    let materials = json_array_field(root, "materials")?
+    if index >= materials.len() { fail .IndexOutOfRange { index: index, len: materials.len() } }
+    let .Some(material) = materials.at(index) else { fail .IndexOutOfRange { index: index, len: materials.len() } }
+    let other = 0u64
+    if material.get("normalTexture") is .Some(_) { other += 1u64 }
+    if material.get("occlusionTexture") is .Some(_) { other += 1u64 }
+    if material.get("emissiveTexture") is .Some(_) { other += 1u64 }
+    if material.get("pbrMetallicRoughness") is .Some(pbr) {
+        if pbr.get("metallicRoughnessTexture") is .Some(_) { other += 1u64 }
+    }
+    if other > 0u64 { fail .UnsupportedTexture { count: other } }
+    let out = default_scene_material()
+    out.name = json_opt_str_field(material, "name")?
+    out.double_sided = scene_bool_field(material, "doubleSided", false)?
+    if material.get("pbrMetallicRoughness") is .Some(pbr) {
+        out.base_color = scene_color4_field(pbr, "baseColorFactor", out.base_color)?
+        out.metallic = scene_f32_field(pbr, "metallicFactor", out.metallic)?
+        out.roughness = scene_f32_field(pbr, "roughnessFactor", out.roughness)?
+        out = parse_base_color_texture(pbr, move out)?
+    }
+    out.emissive = scene_color3_field(material, "emissiveFactor", out.emissive)?
+    let strength = scene_emissive_strength(material)?
+    out.emissive.r *= strength
+    out.emissive.g *= strength
+    out.emissive.b *= strength
+    out
+}
+
+/// Matériau de la primitive unique du chemin LEGACY (glb_load_model, lot R3A).
+/// Mêmes facteurs que scene_material (baseColorFactor/metallicFactor/
+/// roughnessFactor/emissiveFactor × KHR_materials_emissive_strength,
+/// doubleSided, défaut glTF explicite si la primitive n'a pas de matériau) —
+/// MAIS les textures ne sont PAS refusées : elles sont ignorées et signalées
+/// par le booléen rendu. Raison : les trois assets legacy versionnés
+/// (Goblin/Giant/Fox) portent tous une baseColorTexture (atlas) ; les refuser
+/// casserait glb_load_model sur des assets qui doivent continuer à charger.
+/// Hors flag viewer --textures (lot R6), le chemin de rendu ne-sample rien :
+/// l'albédo réel est dans l'atlas, d'où la politique de rendu documentée dans
+/// gpu_legacy_material_for (sang/gpu_skin.blood). Depuis R6 les UV TEXCOORD_0
+/// SONT lus (champ uvs) et le build texturé gpu_model_build_legacy_textured
+/// sample l'atlas réellement. Les types de champs
+/// malformés restent des erreurs (mêmes helpers que le chemin multi).
+/// N2 : `textured` = false → comportement historique pré-R6 exact : la
+/// baseColorTexture n'est PAS validée (seul le booléen rendu has_textures
+/// est posé, base_color_texture reste GLB_TEXTURE_NONE) ; un texCoord
+/// exotique ne fait pas échouer le chargement OFF. `textured` = true →
+/// parse_base_color_texture strict (index + texCoord == 0).
+priv fn legacy_material(root: std.json.DocNode, prim: std.json.DocNode, textured: bool) -> (GlbMaterial, bool) fails { GlbError } {
+    let out = default_scene_material()
+    let has_textures = false
+    match prim.get("material") {
+        .Some(_) => {
+            let index = json_u64_field(prim, "material")?
+            let materials = json_array_field(root, "materials")?
+            if index >= materials.len() { fail .IndexOutOfRange { index: index, len: materials.len() } }
+            let .Some(material) = materials.at(index) else { fail .IndexOutOfRange { index: index, len: materials.len() } }
+            out.name = json_opt_str_field(material, "name")?
+            out.double_sided = scene_bool_field(material, "doubleSided", false)?
+            if material.get("pbrMetallicRoughness") is .Some(pbr) {
+                out.base_color = scene_color4_field(pbr, "baseColorFactor", out.base_color)?
+                out.metallic = scene_f32_field(pbr, "metallicFactor", out.metallic)?
+                out.roughness = scene_f32_field(pbr, "roughnessFactor", out.roughness)?
+                // N2 : l'index de la baseColorTexture n'est parsé et validé
+                // (texCoord == 0) qu'en mode TEXTURÉ ; en mode historique
+                // elle est ignorée comme avant R6 (booléen seul).
+                if textured {
+                    out = parse_base_color_texture(pbr, move out)?
+                }
+                if pbr.get("baseColorTexture") is .Some(_) { has_textures = true }
+                if pbr.get("metallicRoughnessTexture") is .Some(_) { has_textures = true }
+            }
+            out.emissive = scene_color3_field(material, "emissiveFactor", out.emissive)?
+            let strength = scene_emissive_strength(material)?
+            out.emissive.r *= strength
+            out.emissive.g *= strength
+            out.emissive.b *= strength
+            if material.get("normalTexture") is .Some(_) { has_textures = true }
+            if material.get("occlusionTexture") is .Some(_) { has_textures = true }
+            if material.get("emissiveTexture") is .Some(_) { has_textures = true }
+        },
+        .None => {},
+    }
+    (out, has_textures)
+}
+
+priv fn scene_indices(root: std.json.DocNode, bin: [u8], prim: std.json.DocNode, vertex_count: u64, reverse: bool) -> (Vec<u32>, bool) fails { GlbError } {
+    let indices: Vec<u32> = []
+    let indexed = true
+    match prim.get("indices") {
+        .Some(_) => {
+            let index = json_u64_field(prim, "indices")?
+            let view = accessor_view_at(root, bin, index)?
+            if view.components != 1u64 { fail .BadFieldType { field: "indices" } }
+            indices = read_u32s_at(root, bin, index)?
+        },
+        .None => {
+            indexed = false
+            if vertex_count % 3u64 != 0u64 { fail .BadTriangleCount { count: vertex_count } }
+            indices = Vec.with_capacity<u32>(vertex_count)
+            for i in 0..vertex_count { indices.push(i.to_u32()) }
+        },
+    }
+    if indices.len() % 3u64 != 0u64 { fail .BadTriangleCount { count: indices.len() } }
+    for i in 0..indices.len() {
+        if indices[i].to_u64() >= vertex_count {
+            fail .BadVertexIndex { vertex: indices[i].to_u64(), count: vertex_count }
+        }
+    }
+    if reverse {
+        let t = 0u64
+        while t + 2u64 < indices.len() {
+            let tmp = indices[t + 1u64]
+            indices[t + 1u64] = indices[t + 2u64]
+            indices[t + 2u64] = tmp
+            t += 3u64
+        }
+    }
+    (indices, indexed)
+}
+
+/// Charge tous les meshes statiques de la scène, sans exiger de skin ou de clip.
+/// Les transformations monde sont appliquées aux positions ; les normales
+/// utilisent l'inverse-transpose. Un déterminant négatif inverse le winding
+/// pour préserver les faces extérieures. Les skins sur nœuds, textures et
+/// morph targets sont refusés explicitement plutôt que mal rendus.
+pub fn glb_load_scene(file: GlbFile) -> GlbStaticScene fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let info = info_at(root, bin, file)?
+    let nodes_arr = json_array_field(root, "nodes")?
+    let nodes: Vec<GlbNode> = Vec.with_capacity<GlbNode>(nodes_arr.len())
+    for i in 0..nodes_arr.len() {
+        let .Some(node) = nodes_arr.at(i) else { fail .IndexOutOfRange { index: i, len: nodes_arr.len() } }
+        nodes.push(parse_node(node)?)
+    }
+    let node_count = nodes.len()
+    let scene_index = json_opt_u64_field(root, "scene", 0u64)?
+    let scenes = json_array_field(root, "scenes")?
+    if scene_index >= scenes.len() { fail .IndexOutOfRange { index: scene_index, len: scenes.len() } }
+    let .Some(scene) = scenes.at(scene_index) else { fail .IndexOutOfRange { index: scene_index, len: scenes.len() } }
+    let scene_roots = json_u64_array(scene, "nodes")?
+    for root_index in scene_roots {
+        if root_index >= node_count { fail .IndexOutOfRange { index: root_index, len: node_count } }
+    }
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(node_count)
+    for i in 0..node_count { locals.push(nodes[i].local) }
+    let world = compute_world_from(nodes, scene_roots, locals)?
+    let meshes = json_array_field(root, "meshes")?
+    let primitives: Vec<GlbScenePrimitive> = []
+    let total_vertices = 0u64
+    let total_indices = 0u64
+    let total_primitives = 0u64
+    let all_indexed = true
+    for node_index in 0..node_count {
+        let .Some(node_json) = nodes_arr.at(node_index) else { fail .IndexOutOfRange { index: node_index, len: nodes_arr.len() } }
+        if node_json.get("mesh") is .None { continue }
+        if node_json.get("skin") is .Some(_) { fail .SkinOnStaticNode { node: node_index } }
+        let mesh_index = json_u64_field(node_json, "mesh")?
+        if mesh_index >= meshes.len() { fail .IndexOutOfRange { index: mesh_index, len: meshes.len() } }
+        let .Some(mesh) = meshes.at(mesh_index) else { fail .IndexOutOfRange { index: mesh_index, len: meshes.len() } }
+        let prims = json_array_field(mesh, "primitives")?
+        let matrix = world[node_index]
+        let .Some(inverse) = matrix.try_inverse() else { fail .SingularNodeTransform { node: node_index } }
+        let normal_matrix = inverse.transpose()
+        let reverse = matrix.determinant() < 0.0f32
+        for prim_index in 0..prims.len() {
+            let .Some(prim) = prims.at(prim_index) else { fail .IndexOutOfRange { index: prim_index, len: prims.len() } }
+            let mode = json_opt_u64_field(prim, "mode", 4u64)?
+            if mode != 4u64 { fail .UnsupportedPrimitiveMode { mode: mode } }
+            match prim.get("targets") {
+                .Some(targets) => {
+                    if !targets.is_array() { fail .BadFieldType { field: "targets" } }
+                    if targets.len() > 0u64 { fail .UnsupportedMorphTargets { count: targets.len() } }
+                },
+                .None => {},
+            }
+            let attrs = json_get(prim, "attributes")?
+            let pos_index = json_u64_field(attrs, "POSITION")?
+            let pos_view = accessor_view_at(root, bin, pos_index)?
+            if pos_view.components != 3u64 { fail .BadFieldType { field: "POSITION" } }
+            match pos_view.component {
+                .F32 => {},
+                _ => fail .BadFieldType { field: "POSITION" },
+            }
+            let vertex_count = pos_view.count
+            let local_positions = vec3s_from_flat(read_f32s_at(root, bin, pos_index)?, "POSITION")?
+            let index_result = scene_indices(root, bin, prim, vertex_count, reverse)?
+            let indices = index_result.0
+            let indexed = index_result.1
+            let normals_generated = false
+            let local_normals: Vec<math.Vec3> = []
+            match attrs.get("NORMAL") {
+                .Some(_) => {
+                    let normal_index = json_u64_field(attrs, "NORMAL")?
+                    let normal_view = accessor_view_at(root, bin, normal_index)?
+                    if normal_view.components != 3u64 || normal_view.count != vertex_count {
+                        fail .BadFieldType { field: "NORMAL" }
+                    }
+                    match normal_view.component {
+                        .F32 => {},
+                        _ => fail .BadFieldType { field: "NORMAL" },
+                    }
+                    local_normals = vec3s_from_flat(read_f32s_at(root, bin, normal_index)?, "NORMAL")?
+                },
+                .None => {
+                    normals_generated = true
+                    local_normals = generate_smooth_normals(local_positions, indices, vertex_count)
+                },
+            }
+            let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+            let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+            for i in 0..vertex_count {
+                positions.push(matrix.transform_point3(local_positions[i]))
+                let n = normal_matrix.transform_vector3(local_normals[i]).normalize_or_zero()
+                normals.push(if n.length_sq() > 0.0f32 { n } else { math.Vec3.Y })
+            }
+            let material = match prim.get("material") {
+                .Some(_) => scene_material(root, json_u64_field(prim, "material")?)?,
+                .None => default_scene_material(),
+            }
+            // N2 : la scène STATIQUE reste historique pré-R6 exact — pas de
+            // lecture d'UV (uvs vide) et refus total de textures via
+            // scene_material inchangé. Le viewer ne texture jamais ce
+            // chemin (--textures exige --gpu-skinning/--hdr-pbr/--lineup-demo),
+            // il n'existe donc pas de variante texturée de glb_load_scene.
+            let uvs: Vec<f32> = []
+            total_vertices += vertex_count
+            total_indices += indices.len()
+            total_primitives += 1u64
+            all_indexed = all_indexed && indexed
+            primitives.push(GlbScenePrimitive {
+                positions: positions,
+                normals: normals,
+                indices: indices,
+                material: material,
+                vertex_count: vertex_count,
+                triangle_count: indices.len() / 3u64,
+                normals_generated: normals_generated,
+                uvs: uvs,
+            })
+        }
+    }
+    if primitives.len() == 0u64 { fail .NoMesh }
+    info.mesh_count = meshes.len()
+    info.primitive_count = total_primitives
+    info.vertex_count = total_vertices
+    info.index_count = total_indices
+    info.triangle_count = total_indices / 3u64
+    info.indexed = all_indexed
+    GlbStaticScene {
+        info: info,
+        primitives: primitives,
+        vertex_count: total_vertices,
+        triangle_count: total_indices / 3u64,
+    }
+}
+
+/// Charge une scène statique depuis un fichier GLB.
+pub fn glb_load_scene_file(path: str) -> GlbStaticScene needs { std.sys.Fs } fails { GlbError } {
+    let file = glb_load_file(path)?
+    glb_load_scene(file)?
+}
+
+/// Boîte englobante monde de toutes les primitives de la scène.
+pub fn glb_scene_bounds(scene: GlbStaticScene) -> (math.Vec3, math.Vec3) fails { GlbError } {
+    if scene.primitives.len() == 0u64 { fail .NoMesh }
+    if scene.primitives[0u64].positions.len() == 0u64 { fail .NoMesh }
+    let lo = scene.primitives[0u64].positions[0u64]
+    let hi = scene.primitives[0u64].positions[0u64]
+    for prim in scene.primitives {
+        for p in prim.positions {
+            lo.x = std.num.min<f32>(lo.x, p.x)
+            lo.y = std.num.min<f32>(lo.y, p.y)
+            lo.z = std.num.min<f32>(lo.z, p.z)
+            hi.x = std.num.max<f32>(hi.x, p.x)
+            hi.y = std.num.max<f32>(hi.y, p.y)
+            hi.z = std.num.max<f32>(hi.z, p.z)
+        }
+    }
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Scène riggée multi-mesh/multi-primitives (vrais joints, poids, IBM, clips)
+// ---------------------------------------------------------------------------
+
+/// Une primitive skinnée : positions/normales en espace de bind, joints et
+/// poids réels (JOINTS_0/WEIGHTS_0), indices locaux, matériau glTF.
+/// `joints` : 4 index par sommet, index dans `GlbRiggedScene.skin_joints`.
+/// `weights` : 4 poids par sommet, renormalisés (somme ≈ 1) au chargement.
+pub struct GlbRiggedPrimitive {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub joints: Vec<u32>
+    pub weights: Vec<f32>
+    pub indices: Vec<u32>
+    pub material: GlbMaterial
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub normals_generated: bool
+    /// R6 : TEXCOORD_0 aplatis (2 flottants/sommet) ; VIDE si absent.
+    pub uvs: Vec<f32> = []
+}
+
+/// Scène riggée complète : hiérarchie de nœuds, skin partagé (joints + IBMs),
+/// tous les clips d'animation, et toutes les primitives skinnées de tous les
+/// nœuds porteurs d'un mesh+sk in. Aucune donnée factice : les joints, poids,
+/// IBM et clips proviennent directement du fichier GLB.
+pub struct GlbRiggedScene {
+    pub info: GlbInfo
+    pub nodes: Vec<GlbNode>
+    pub scene_roots: Vec<u64>
+    pub skin_joints: Vec<u64>
+    pub skin_ibms: Vec<math.Mat4>
+    pub animations: Vec<GlbAnimation>
+    pub primitives: Vec<GlbRiggedPrimitive>
+    pub vertex_count: u64
+    pub triangle_count: u64
+}
+
+/// Primitive skinnée après application de la palette de joints : positions et
+/// normales en espace monde, indices locaux, matériau conservé.
+pub struct GlbSkinnedRiggedPrimitive {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub indices: Vec<u32>
+    pub material: GlbMaterial
+    pub vertex_count: u64
+    pub triangle_count: u64
+    /// R6 : TEXCOORD_0 aplatis conservés à travers le skinning (le skinning
+    /// ne transforme pas les UV) ; VIDE si la primitive n'en a pas.
+    pub uvs: Vec<f32> = []
+}
+
+/// Résultat du skinning CPU d'une scène riggée : toutes les primitives
+/// skinnées, prêtes à projeter.
+pub struct GlbSkinnedRiggedScene {
+    pub primitives: Vec<GlbSkinnedRiggedPrimitive>
+    pub vertex_count: u64
+    pub triangle_count: u64
+}
+
+/// Renormalise les 4 poids par sommet (somme ≈ 1). Sommet dégénéré (somme ≈ 0)
+/// : poids tous nuls, la position de bind brute sera conservée au skinning.
+priv fn renormalize_weights(weights_raw: Vec<f32>, vertex_count: u64) -> Vec<f32> {
+    let weights: Vec<f32> = Vec.with_capacity<f32>(weights_raw.len())
+    for i in 0..vertex_count {
+        let w0 = weights_raw[i * 4u64]
+        let w1 = weights_raw[i * 4u64 + 1u64]
+        let w2 = weights_raw[i * 4u64 + 2u64]
+        let w3 = weights_raw[i * 4u64 + 3u64]
+        let sum = w0 + w1 + w2 + w3
+        if sum > 0.000001f32 {
+            let inv = 1.0f32 / sum
+            weights.push(w0 * inv)
+            weights.push(w1 * inv)
+            weights.push(w2 * inv)
+            weights.push(w3 * inv)
+        } else {
+            weights.push(0.0f32)
+            weights.push(0.0f32)
+            weights.push(0.0f32)
+            weights.push(0.0f32)
+        }
+    }
+    weights
+}
+
+/// Charge une primitive skinnée (POSITION, NORMAL ou génération, JOINTS_0,
+/// WEIGHTS_0 renormalisés, indices lus ou séquentiels, matériau).
+/// N2 : `textured` = false → comportement HISTORIQUE pré-R6 exact :
+/// TEXCOORD_0 ignoré sans validation et matériau via scene_material
+/// (refus TOTAL de textures, baseColorTexture comprise — comme avant R6).
+/// `textured` = true → UV stricts + rigged_material (baseColorTexture
+/// parsée, autres maps PBR refusées).
+priv fn load_rigged_primitive(root: std.json.DocNode, bin: [u8], prim: std.json.DocNode, skin_joints_len: u64, textured: bool) -> GlbRiggedPrimitive fails { GlbError } {
+    let mode = json_opt_u64_field(prim, "mode", 4u64)?
+    if mode != 4u64 { fail .UnsupportedPrimitiveMode { mode } }
+    match prim.get("targets") {
+        .Some(targets) => {
+            if !targets.is_array() { fail .BadFieldType { field: "targets" } }
+            if targets.len() > 0u64 { fail .UnsupportedMorphTargets { count: targets.len() } }
+        },
+        .None => {},
+    }
+    let attrs = json_get(prim, "attributes")?
+    let pos_acc = json_u64_field(attrs, "POSITION")?
+    let jnt_acc = json_u64_field(attrs, "JOINTS_0")?
+    let wgt_acc = json_u64_field(attrs, "WEIGHTS_0")?
+    let pos_view = accessor_view_at(root, bin, pos_acc)?
+    if pos_view.components != 3u64 { fail .BadFieldType { field: "POSITION" } }
+    match pos_view.component {
+        .F32 => {},
+        _ => fail .BadFieldType { field: "POSITION" },
+    }
+    let vertex_count = pos_view.count
+    let positions = vec3s_from_flat(read_f32s_at(root, bin, pos_acc)?, "POSITION")?
+    // JOINTS_0 : 4 index par sommet, dans les bornes du skin.
+    let jnt_view = accessor_view_at(root, bin, jnt_acc)?
+    if jnt_view.components != 4u64 { fail .BadFieldType { field: "JOINTS_0" } }
+    if jnt_view.count != vertex_count { fail .BadFieldType { field: "JOINTS_0" } }
+    let joints = read_u32s_at(root, bin, jnt_acc)?
+    for i in 0..joints.len() {
+        if joints[i].to_u64() >= skin_joints_len {
+            fail .BadJointIndex { vertex: i / 4u64, joint: joints[i].to_u64() }
+        }
+    }
+    // WEIGHTS_0 : 4 poids par sommet, renormalisés.
+    let wgt_view = accessor_view_at(root, bin, wgt_acc)?
+    if wgt_view.components != 4u64 { fail .BadFieldType { field: "WEIGHTS_0" } }
+    if wgt_view.count != vertex_count { fail .BadFieldType { field: "WEIGHTS_0" } }
+    let weights_raw = read_f32s_at(root, bin, wgt_acc)?
+    let weights = renormalize_weights(weights_raw, vertex_count)
+    // Indices : lus ou séquentiels générés (non indexé).
+    let indices: Vec<u32> = []
+    match prim.get("indices") {
+        .Some(_) => {
+            let idx_acc = json_u64_field(prim, "indices")?
+            let idx_view = accessor_view_at(root, bin, idx_acc)?
+            if idx_view.components != 1u64 { fail .BadFieldType { field: "indices" } }
+            indices = read_u32s_at(root, bin, idx_acc)?
+            if indices.len() % 3u64 != 0u64 { fail .BadTriangleCount { count: indices.len() } }
+            for t in 0..indices.len() {
+                if indices[t].to_u64() >= vertex_count {
+                    fail .BadVertexIndex { vertex: indices[t].to_u64(), count: vertex_count }
+                }
+            }
+        },
+        .None => {
+            if vertex_count % 3u64 != 0u64 { fail .BadTriangleCount { count: vertex_count } }
+            indices = Vec.with_capacity<u32>(vertex_count)
+            for i in 0..vertex_count { indices.push(i.to_u32()) }
+        },
+    }
+    // Normales : lues ou lissées générées.
+    let normals_generated = false
+    let normals: Vec<math.Vec3> = []
+    match attrs.get("NORMAL") {
+        .Some(_) => {
+            let nrm_acc = json_u64_field(attrs, "NORMAL")?
+            let nrm_view = accessor_view_at(root, bin, nrm_acc)?
+            if nrm_view.components != 3u64 { fail .BadFieldType { field: "NORMAL" } }
+            if nrm_view.count != vertex_count { fail .BadFieldType { field: "NORMAL" } }
+            match nrm_view.component {
+                .F32 => {},
+                _ => fail .BadFieldType { field: "NORMAL" },
+            }
+            normals = vec3s_from_flat(read_f32s_at(root, bin, nrm_acc)?, "NORMAL")?
+        },
+        .None => {
+            normals_generated = true
+            normals = generate_smooth_normals(positions, indices, vertex_count)
+        },
+    }
+    // N2 : UV lus/validés et baseColorTexture parsée UNIQUEMENT en mode
+    // texturé ; en mode historique, TEXCOORD_0 est ignoré sans validation et
+    // scene_material refuse toute texture comme avant R6.
+    let uvs: Vec<f32> = []
+    if textured {
+        uvs = read_uvs_at(root, bin, attrs, vertex_count)?
+    }
+    let material = match prim.get("material") {
+        .Some(_) => {
+            let mat_index = json_u64_field(prim, "material")?
+            if textured {
+                rigged_material(root, mat_index)?
+            } else {
+                scene_material(root, mat_index)?
+            }
+        },
+        .None => default_scene_material(),
+    }
+    GlbRiggedPrimitive {
+        positions,
+        normals,
+        joints,
+        weights,
+        indices,
+        material,
+        vertex_count,
+        triangle_count: indices.len() / 3u64,
+        normals_generated,
+        uvs,
+    }
+}
+
+/// Charge une scène riggée multi-mesh/multi-primitives : tous les nœuds
+/// porteurs d'un mesh ET d'un skin, toutes leurs primitives (avec vrais
+/// JOINTS_0/WEIGHTS_0), le skin partagé (joints + IBMs) et tous les clips.
+/// Les transformations monde des nœuds mesh ne sont PAS appliquées aux
+/// positions : en glTF, le skinning ignore la transformation du nœud mesh,
+/// seule la palette de joints (monde(joint) * IBM) s'applique.
+/// Refuse explicitement : nœud avec skin mais sans JOINTS_0/WEIGHTS_0 sur une
+/// primitive, morph targets, mode != TRIANGLES. Textures : refus TOTAL en
+/// mode historique (scene_material), baseColorTexture acceptée en mode
+/// texturé (rigged_material, autres maps PBR refusées).
+/// N2 : implémentation partagée du chargement de scène riggée.
+/// `textured` = false → historique pré-R6 exact (voir load_rigged_primitive) ;
+/// `textured` = true → mode texturé strict (UV + baseColorTexture).
+priv fn glb_load_rigged_scene_impl(file: GlbFile, textured: bool) -> GlbRiggedScene fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let info = info_at(root, bin, file)?
+    if info.skin_count == 0u64 { fail .NoSkin }
+    if info.animation_count == 0u64 { fail .NoAnimation }
+    // Nœuds.
+    let nodes_arr = json_array_field(root, "nodes")?
+    let nodes: Vec<GlbNode> = Vec.with_capacity<GlbNode>(nodes_arr.len())
+    for i in 0..nodes_arr.len() {
+        let .Some(nd) = nodes_arr.at(i) else { fail .IndexOutOfRange { index: i, len: nodes_arr.len() } }
+        nodes.push(parse_node(nd)?)
+    }
+    let node_count = nodes.len()
+    for i in 0..node_count {
+        for c in nodes[i].children {
+            if c >= node_count { fail .IndexOutOfRange { index: c, len: node_count } }
+        }
+    }
+    // Racines de scène.
+    let scene_index = json_opt_u64_field(root, "scene", 0u64)?
+    let scenes = json_array_field(root, "scenes")?
+    if scene_index >= scenes.len() { fail .IndexOutOfRange { index: scene_index, len: scenes.len() } }
+    let .Some(scene) = scenes.at(scene_index) else { fail .IndexOutOfRange { index: scene_index, len: scenes.len() } }
+    let scene_roots = json_u64_array(scene, "nodes")?
+    for r in scene_roots {
+        if r >= node_count { fail .IndexOutOfRange { index: r, len: node_count } }
+    }
+    // Skin 0 : joints + IBMs (partagés par toutes les primitives).
+    let skins = json_array_field(root, "skins")?
+    let .Some(skin0) = skins.at(0u64) else { fail .NoSkin }
+    let skin_joints = json_u64_array(skin0, "joints")?
+    if skin_joints.len() == 0u64 { fail .NoSkin }
+    for j in skin_joints {
+        if j >= node_count { fail .IndexOutOfRange { index: j, len: node_count } }
+    }
+    let ibm_acc = json_u64_field(skin0, "inverseBindMatrices")?
+    let ibm_view = accessor_view_at(root, bin, ibm_acc)?
+    if ibm_view.components != 16u64 { fail .BadFieldType { field: "inverseBindMatrices" } }
+    if ibm_view.count != skin_joints.len() { fail .BadFieldType { field: "inverseBindMatrices" } }
+    match ibm_view.component {
+        .F32 => {},
+        _ => fail .BadFieldType { field: "inverseBindMatrices" },
+    }
+    let skin_ibms = mat4s_from_flat(read_f32s_at(root, bin, ibm_acc)?)?
+    // Tous les clips d'animation.
+    let anims = json_array_field(root, "animations")?
+    let animations: Vec<GlbAnimation> = Vec.with_capacity<GlbAnimation>(anims.len())
+    for i in 0..anims.len() {
+        let .Some(an) = anims.at(i) else { fail .IndexOutOfRange { index: i, len: anims.len() } }
+        animations.push(parse_animation(root, bin, an, node_count)?)
+    }
+    if animations.len() == 0u64 { fail .NoAnimation }
+    // Toutes les primitives des nœuds mesh+sk in.
+    let meshes = json_array_field(root, "meshes")?
+    let primitives: Vec<GlbRiggedPrimitive> = []
+    let total_vertices = 0u64
+    let total_indices = 0u64
+    for node_index in 0..node_count {
+        let .Some(node_json) = nodes_arr.at(node_index) else { fail .IndexOutOfRange { index: node_index, len: nodes_arr.len() } }
+        if node_json.get("mesh") is .None { continue }
+        if node_json.get("skin") is .None { continue }
+        // Vérifie que le skin référencé est bien le skin 0 (seul supporté).
+        let node_skin = json_u64_field(node_json, "skin")?
+        if node_skin != 0u64 { fail .IndexOutOfRange { index: node_skin, len: skins.len() } }
+        let mesh_index = json_u64_field(node_json, "mesh")?
+        if mesh_index >= meshes.len() { fail .IndexOutOfRange { index: mesh_index, len: meshes.len() } }
+        let .Some(mesh) = meshes.at(mesh_index) else { fail .IndexOutOfRange { index: mesh_index, len: meshes.len() } }
+        let prims = json_array_field(mesh, "primitives")?
+        for prim_index in 0..prims.len() {
+            let .Some(prim) = prims.at(prim_index) else { fail .IndexOutOfRange { index: prim_index, len: prims.len() } }
+            let rp = load_rigged_primitive(root, bin, prim, skin_joints.len(), textured)?
+            total_vertices += rp.vertex_count
+            total_indices += rp.indices.len()
+            primitives.push(rp)
+        }
+    }
+    if primitives.len() == 0u64 { fail .NoMesh }
+    info.mesh_count = meshes.len()
+    info.primitive_count = primitives.len()
+    info.vertex_count = total_vertices
+    info.index_count = total_indices
+    info.triangle_count = total_indices / 3u64
+    GlbRiggedScene {
+        info,
+        nodes,
+        scene_roots,
+        skin_joints,
+        skin_ibms,
+        animations,
+        primitives,
+        vertex_count: total_vertices,
+        triangle_count: total_indices / 3u64,
+    }
+}
+
+/// Charge une scène riggée multi-primitives — mode HISTORIQUE pré-R6 exact
+/// (N2) : TEXCOORD_0 ignoré sans validation, refus TOTAL de textures via
+/// scene_material (baseColorTexture comprise), comme avant R6. Signature et
+/// comportement d'avant R6 préservés.
+pub fn glb_load_rigged_scene(file: GlbFile) -> GlbRiggedScene fails { GlbError } {
+    glb_load_rigged_scene_impl(file, false)?
+}
+
+/// Charge une scène riggée en mode TEXTURÉ strict (N2) : UV lus/validés,
+/// baseColorTexture parsée (autres maps PBR toujours refusées). Utilisé
+/// UNIQUEMENT par le chemin viewer --textures.
+pub fn glb_load_rigged_scene_textured(file: GlbFile) -> GlbRiggedScene fails { GlbError } {
+    glb_load_rigged_scene_impl(file, true)?
+}
+
+/// Charge une scène riggée depuis un fichier GLB (mode historique).
+pub fn glb_load_rigged_scene_file(path: str) -> GlbRiggedScene needs { std.sys.Fs } fails { GlbError } {
+    let file = glb_load_file(path)?
+    glb_load_rigged_scene(file)?
+}
+
+/// Charge une scène riggée depuis un fichier GLB en mode TEXTURÉ strict (N2).
+pub fn glb_load_rigged_scene_file_textured(path: str) -> GlbRiggedScene needs { std.sys.Fs } fails { GlbError } {
+    let file = glb_load_file(path)?
+    glb_load_rigged_scene_textured(file)?
+}
+
+/// Liste les clips de la scène riggée (index, nom, durée, canaux).
+pub fn glb_rigged_scene_clips(scene: GlbRiggedScene) -> Vec<GlbClipInfo> {
+    let out: Vec<GlbClipInfo> = Vec.with_capacity<GlbClipInfo>(scene.animations.len())
+    for i in 0..scene.animations.len() {
+        let clip = scene.animations[i]
+        out.push(GlbClipInfo {
+            index: i,
+            name: clip.name.clone(),
+            duration: clip.duration,
+            channel_count: clip.channels.len(),
+        })
+    }
+    out
+}
+
+/// Trouve un clip par nom dans la scène riggée (mêmes règles que
+/// glb_find_clip : nom complet exact, sinon suffixe unique après '|').
+pub fn glb_rigged_scene_find_clip(scene: GlbRiggedScene, name: str) -> u64 fails { GlbError } {
+    for i in 0..scene.animations.len() {
+        if scene.animations[i].name == name { return i }
+    }
+    let found = 0u64
+    let matches = 0u64
+    for i in 0..scene.animations.len() {
+        if clip_name_matches(scene.animations[i].name, name) {
+            found = i
+            matches += 1u64
+        }
+    }
+    if matches == 0u64 { fail .NoSuchAnimation { name: name.clone() } }
+    if matches > 1u64 { fail .AmbiguousAnimationName { name: name.clone(), matches } }
+    found
+}
+
+/// Construit la pose (matrices monde + palette de joints) pour la scène
+/// riggée, en réutilisant la logique partagée de build_pose. Le GlbModel
+/// temporaire n'est qu'un adaptateur de types : les nœuds, racines, joints,
+/// IBM et clips sont ceux de la scène riggée, sans copie factice.
+priv fn rigged_scene_pose(scene: GlbRiggedScene, anim: GlbAnimation, anim_time: Option<f32>) -> GlbPose fails { GlbError } {
+    let n = scene.nodes.len()
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let node_local = scene.nodes[i].local
+        let has_trs = scene.nodes[i].has_trs
+        if anim_time is .Some(t) {
+            let tr = scene.nodes[i].translation
+            let rot = scene.nodes[i].rotation
+            let sc = scene.nodes[i].scale
+            let overridden = false
+            for ch in anim.channels {
+                if ch.node != i { continue }
+                if !has_trs { fail .MatrixNodeAnimated { node: i } }
+                overridden = true
+                match ch.path {
+                    .Translation => { tr = sample_vec3(ch, t) },
+                    .Rotation => { rot = sample_quat(ch, t) },
+                    .Scale => { sc = sample_vec3(ch, t) },
+                }
+            }
+            if overridden {
+                locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
+            } else {
+                locals.push(node_local)
+            }
+        } else {
+            locals.push(node_local)
+        }
+    }
+    let world = compute_world_from(scene.nodes, scene.scene_roots, locals)?
+    // Palette : monde(nœud du joint) * IBM[j].
+    let palette: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(scene.skin_joints.len())
+    for j in 0..scene.skin_joints.len() {
+        let node = scene.skin_joints[j]
+        if node >= world.len() { fail .IndexOutOfRange { index: node, len: world.len() } }
+        palette.push(world[node].mul(scene.skin_ibms[j]))
+    }
+    GlbPose { node_world: world, joint_palette: palette }
+}
+
+/// Pose de bind de la scène riggée (transformations statiques, sans animation).
+pub fn glb_rigged_scene_bind_pose(scene: GlbRiggedScene) -> GlbPose fails { GlbError } {
+    rigged_scene_pose(scene, scene.animations[0u64], Option.None)?
+}
+
+/// Pose animée à `time_seconds` sur le clip d'index `clip`.
+pub fn glb_rigged_scene_pose_clip_at(scene: GlbRiggedScene, clip: u64, time_seconds: f32) -> GlbPose fails { GlbError } {
+    if clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: scene.animations.len() } }
+    if !std.f32.is_finite(time_seconds) { fail .NonFiniteTime }
+    rigged_scene_pose(scene, scene.animations[clip], Option.Some(time_seconds))?
+}
+
+/// Pose animée à `time_seconds` sur le clip trouvé par nom.
+pub fn glb_rigged_scene_pose_clip_named_at(scene: GlbRiggedScene, name: str, time_seconds: f32) -> GlbPose fails { GlbError } {
+    let clip = glb_rigged_scene_find_clip(scene, name)?
+    glb_rigged_scene_pose_clip_at(scene, clip, time_seconds)?
+}
+
+/// Skinne une primitive avec la palette de joints : positions monde =
+/// Σ w_k * (palette[joint_k] * p) ; normales transformées par la partie
+/// linéaire puis renormalisées. Sommet dégénéré (somme des poids ≈ 0) :
+/// position de bind brute conservée.
+priv fn skin_rigged_primitive(prim: GlbRiggedPrimitive, palette: Vec<math.Mat4>) -> GlbSkinnedRiggedPrimitive fails { GlbError } {
+    let vertex_count = prim.vertex_count
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    for i in 0..vertex_count {
+        let p = prim.positions[i]
+        let nrm = prim.normals[i]
+        let acc_p = math.Vec3.ZERO
+        let acc_n = math.Vec3.ZERO
+        let wsum = 0.0f32
+        for k in 0..4u64 {
+            let w = prim.weights[i * 4u64 + k]
+            if w <= 0.0f32 { continue }
+            let j = prim.joints[i * 4u64 + k]
+            if j.to_u64() >= palette.len() { fail .BadJointIndex { vertex: i, joint: j.to_u64() } }
+            let m = palette[j.to_u64()]
+            acc_p = acc_p.add(m.transform_point3(p).scale(w))
+            acc_n = acc_n.add(m.transform_vector3(nrm).scale(w))
+            wsum += w
+        }
+        if wsum > 0.000001f32 {
+            let inv = 1.0f32 / wsum
+            positions.push(acc_p.scale(inv))
+            normals.push(acc_n.scale(inv).normalize_or_zero())
+        } else {
+            positions.push(p)
+            normals.push(nrm)
+        }
+    }
+    GlbSkinnedRiggedPrimitive {
+        positions,
+        normals,
+        indices: prim.indices.clone(),
+        material: GlbMaterial {
+            name: prim.material.name.clone(),
+            base_color: prim.material.base_color,
+            emissive: prim.material.emissive,
+            metallic: prim.material.metallic,
+            roughness: prim.material.roughness,
+            double_sided: prim.material.double_sided,
+            base_color_texture: prim.material.base_color_texture,
+            base_color_texcoord: prim.material.base_color_texcoord,
+        },
+        vertex_count,
+        triangle_count: prim.triangle_count,
+        uvs: prim.uvs.clone(),
+    }
+}
+
+/// Skinne toutes les primitives de la scène riggée avec la palette de la pose.
+pub fn glb_rigged_scene_skin(scene: GlbRiggedScene, pose: GlbPose) -> GlbSkinnedRiggedScene fails { GlbError } {
+    if pose.joint_palette.len() != scene.skin_joints.len() { fail .BadFieldType { field: "joint_palette" } }
+    let primitives: Vec<GlbSkinnedRiggedPrimitive> = Vec.with_capacity<GlbSkinnedRiggedPrimitive>(scene.primitives.len())
+    let total_vertices = 0u64
+    let total_triangles = 0u64
+    for prim in scene.primitives {
+        let sp = skin_rigged_primitive(prim, pose.joint_palette)?
+        total_vertices += sp.vertex_count
+        total_triangles += sp.triangle_count
+        primitives.push(sp)
+    }
+    GlbSkinnedRiggedScene {
+        primitives,
+        vertex_count: total_vertices,
+        triangle_count: total_triangles,
+    }
+}
+
+/// Boîte englobante monde de toutes les primitives skinnées.
+pub fn glb_skinned_rigged_scene_bounds(skinned: GlbSkinnedRiggedScene) -> (math.Vec3, math.Vec3) fails { GlbError } {
+    if skinned.primitives.len() == 0u64 { fail .NoMesh }
+    if skinned.primitives[0u64].positions.len() == 0u64 { fail .NoMesh }
+    let lo = skinned.primitives[0u64].positions[0u64]
+    let hi = skinned.primitives[0u64].positions[0u64]
+    for prim in skinned.primitives {
+        for p in prim.positions {
+            lo.x = std.num.min<f32>(lo.x, p.x)
+            lo.y = std.num.min<f32>(lo.y, p.y)
+            lo.z = std.num.min<f32>(lo.z, p.z)
+            hi.x = std.num.max<f32>(hi.x, p.x)
+            hi.y = std.num.max<f32>(hi.y, p.y)
+            hi.z = std.num.max<f32>(hi.z, p.z)
+        }
+    }
+    (lo, hi)
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,11 +2539,17 @@ fn sample_quat(ch: GlbChannel, t: f32) -> math.Quat {
 /// Matrices monde de tous les nœuds (BFS depuis les racines de scène ;
 /// détecte cycles et multi-parents). `locals[i]` = matrice locale du nœud i.
 fn compute_world(model: GlbModel, locals: Vec<math.Mat4>) -> Vec<math.Mat4> fails { GlbError } {
-    let n = model.nodes.len()
+    compute_world_from(model.nodes, model.scene_roots, locals)?
+}
+
+/// Variante partagée avec le chargeur de scène statique (glb_scene.blood) :
+/// nœuds et racines de scène passés directement au lieu d'un GlbModel.
+priv fn compute_world_from(nodes: Vec<GlbNode>, scene_roots: Vec<u64>, locals: Vec<math.Mat4>) -> Vec<math.Mat4> fails { GlbError } {
+    let n = nodes.len()
     let parents: Map<u64, u64> = Map.new<u64, u64>()
     let has_parent: Set<u64> = Set.new<u64>()
     for i in 0..n {
-        for c in model.nodes[i].children {
+        for c in nodes[i].children {
             if c >= n { fail .IndexOutOfRange { index: c, len: n } }
             if parents.lookup(c) is .Some(_) { fail .CycleInNodeGraph }
             parents.insert(c, i)
@@ -1445,7 +2558,7 @@ fn compute_world(model: GlbModel, locals: Vec<math.Mat4>) -> Vec<math.Mat4> fail
     }
     let roots: Vec<u64> = []
     let seen_roots: Set<u64> = Set.new<u64>()
-    for r in model.scene_roots {
+    for r in scene_roots {
         if r >= n { fail .IndexOutOfRange { index: r, len: n } }
         if !seen_roots.contains(r) {
             seen_roots.insert(r)
@@ -1469,7 +2582,7 @@ fn compute_world(model: GlbModel, locals: Vec<math.Mat4>) -> Vec<math.Mat4> fail
         if seen.contains(idx) { fail .CycleInNodeGraph }
         seen.insert(idx)
         order.push(idx)
-        for c in model.nodes[idx].children { queue.push(c) }
+        for c in nodes[idx].children { queue.push(c) }
     }
     if order.len() != n { fail .CycleInNodeGraph }
     let world: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
@@ -1603,5 +2716,6 @@ pub fn glb_skin(model: GlbModel, pose: GlbPose) -> GlbSkinned fails { GlbError }
         indices: model.mesh.indices.clone(),
         vertex_count,
         triangle_count: model.mesh.triangle_count,
+        uvs: model.mesh.uvs.clone(),
     }
 }

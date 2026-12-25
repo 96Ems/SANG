@@ -1,0 +1,367 @@
+namespace sang
+
+// Tests de la scène riggée multi-mesh/multi-primitives : chargeur, pose,
+// skinning et rendu. Fixture synthétique à 2 meshes skinnés partageant un
+// skin de 2 joints + test dogfood optionnel sur le vrai Cyborg Bob riggé.
+
+fn rs_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+// ---------------------------------------------------------------------------
+// Fixture synthétique : 2 nœuds mesh+sk in, 1 skin de 2 joints, 1 clip
+// ---------------------------------------------------------------------------
+//
+// Hiérarchie :
+//   node 0 « root »   (joint 0, racine de scène, pas de mesh)
+//   node 1 « joint »  (joint 1, enfant de 0, pas de mesh)
+//   node 2 « mesh_a » (mesh 0 + skin 0, racine de scène)
+//   node 3 « mesh_b » (mesh 1 + skin 0, racine de scène)
+//
+// Skin 0 : joints=[0, 1], IBM = identité pour les deux.
+// Mesh 0 : 1 triangle, tous les sommets pondérés joint 0 (poids 1,0,0,0).
+// Mesh 1 : 1 triangle, tous les sommets pondérés joint 1 (poids 1,0,0,0).
+// Animation « rotate » : rotation du joint 1 de l'identité vers 90° autour de Z
+// (keys t=0 et t=1). À t=1, les sommets de mesh 1 tournent de 90° autour de Z,
+// ceux de mesh 0 restent fixes.
+
+fn rigged_multi_json() -> str {
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,2,3]}],\"nodes\":[{\"name\":\"root\",\"children\":[1]},{\"name\":\"joint\",\"translation\":[1.0,0.0,0.0]},{\"name\":\"mesh_a\",\"mesh\":0,\"skin\":0},{\"name\":\"mesh_b\",\"mesh\":1,\"skin\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"material\":0}]},{\"primitives\":[{\"attributes\":{\"POSITION\":5,\"NORMAL\":6,\"JOINTS_0\":7,\"WEIGHTS_0\":8},\"indices\":9,\"material\":1}]}],\"materials\":[{\"name\":\"mat_a\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,0.0,0.0,1.0]}},{\"name\":\"mat_b\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.0,1.0,0.0,1.0]},\"doubleSided\":true}],\"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":10}],\"animations\":[{\"name\":\"rotate\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":11,\"output\":12}]}],\"buffers\":[{\"byteLength\":512}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":152,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":188,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":224,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":248,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":296,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":304,\"byteLength\":128},{\"buffer\":0,\"byteOffset\":432,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":440,\"byteLength\":32}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":5,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":6,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":7,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":9,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":10,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},{\"bufferView\":11,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":12,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}]}"
+}
+
+fn rigged_multi_bin() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // bv0 (0..36) : mesh_a positions — triangle dans le plan Z=0.
+    push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32)
+    // bv1 (36..72) : mesh_a normales (0,0,1) x3.
+    for _ in 0..3u64 {
+        push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32)
+    }
+    // bv2 (72..96) : mesh_a JOINTS_0 u16 VEC4 x3 — tous joint 0.
+    for _ in 0..3u64 {
+        w.push_u16_le(0u16); w.push_u16_le(0u16); w.push_u16_le(0u16); w.push_u16_le(0u16)
+    }
+    // bv3 (96..144) : mesh_a WEIGHTS_0 f32 VEC4 x3 — (1,0,0,0).
+    for _ in 0..3u64 {
+        push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    }
+    // bv4 (144..152) : mesh_a indices 0,1,2 (u16) + padding.
+    w.push_u16_le(0u16); w.push_u16_le(1u16); w.push_u16_le(2u16); w.push_u16_le(0u16)
+    // bv5 (152..188) : mesh_b positions — triangle décalé en X+10.
+    push_f32(mut w, 10.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 11.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 10.0f32); push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32)
+    // bv6 (188..224) : mesh_b normales (0,0,1) x3.
+    for _ in 0..3u64 {
+        push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32)
+    }
+    // bv7 (224..248) : mesh_b JOINTS_0 u16 VEC4 x3 — tous joint 1.
+    for _ in 0..3u64 {
+        w.push_u16_le(1u16); w.push_u16_le(0u16); w.push_u16_le(0u16); w.push_u16_le(0u16)
+    }
+    // bv8 (248..296) : mesh_b WEIGHTS_0 f32 VEC4 x3 — (1,0,0,0).
+    for _ in 0..3u64 {
+        push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    }
+    // bv9 (296..304) : mesh_b indices 0,1,2 (u16) + padding.
+    w.push_u16_le(0u16); w.push_u16_le(1u16); w.push_u16_le(2u16); w.push_u16_le(0u16)
+    // bv10 (304..432) : IBM x2 — colonne-major.
+    // IBM[0] = identité (joint 0 « root » a un world bind identité).
+    push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32)
+    // IBM[1] = translation(-1,0,0) (inverse du world bind du joint 1 qui est
+    // à translation [1,0,0]).
+    push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32); push_f32(mut w, 0.0f32)
+    push_f32(mut w, -1.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32)
+    // bv11 (432..440) : temps 0.0, 1.0.
+    push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32)
+    // bv12 (440..472) : rotations identité puis 90° autour de Z.
+    push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32); push_f32(mut w, 0.0f32); push_f32(mut w, 0.70710678f32); push_f32(mut w, 0.70710678f32)
+    // Padding jusqu'à 512.
+    for _ in 472..512u64 { w.push_u8(0u8) }
+    w.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Tests synthétiques
+// ---------------------------------------------------------------------------
+
+test "rigged_scene: loads all skinned primitives with real joints and weights" {
+    let file = glb_parse(build_glb(rigged_multi_json(), rigged_multi_bin()))?
+    let scene = glb_load_rigged_scene(file)?
+    // 2 primitives (une par mesh), 6 sommets, 2 triangles au total.
+    assert scene.primitives.len() == 2u64
+    assert scene.vertex_count == 6u64
+    assert scene.triangle_count == 2u64
+    assert scene.skin_joints.len() == 2u64
+    assert scene.skin_ibms.len() == 2u64
+    assert scene.animations.len() == 1u64
+    assert scene.animations[0u64].name == "rotate"
+    // Primitive 0 : matériau rouge, joints tous à 0.
+    let p0 = scene.primitives[0u64]
+    assert p0.vertex_count == 3u64
+    assert p0.triangle_count == 1u64
+    assert p0.material.name == "mat_a"
+    assert rs_near(p0.material.base_color.r, 1.0f32, 0.001f32)
+    assert !p0.material.double_sided
+    for i in 0..p0.joints.len() {
+        assert p0.joints[i] == 0u32
+    }
+    // Primitive 1 : matériau vert double-face, joints tous à 1.
+    let p1 = scene.primitives[1u64]
+    assert p1.vertex_count == 3u64
+    assert p1.material.name == "mat_b"
+    assert rs_near(p1.material.base_color.g, 1.0f32, 0.001f32)
+    assert p1.material.double_sided
+    for i in 0..p1.joints.len() {
+        if i % 4u64 == 0u64 { assert p1.joints[i] == 1u32 }
+    }
+    // Poids renormalisés : somme ≈ 1.
+    for prim in scene.primitives {
+        for i in 0..prim.vertex_count {
+            let s = prim.weights[i * 4u64] + prim.weights[i * 4u64 + 1u64] + prim.weights[i * 4u64 + 2u64] + prim.weights[i * 4u64 + 3u64]
+            assert rs_near(s, 1.0f32, 0.0001f32)
+        }
+    }
+}
+
+test "rigged_scene: clip listing and lookup by name" {
+    let file = glb_parse(build_glb(rigged_multi_json(), rigged_multi_bin()))?
+    let scene = glb_load_rigged_scene(file)?
+    let clips = glb_rigged_scene_clips(scene)
+    assert clips.len() == 1u64
+    assert clips[0u64].name == "rotate"
+    assert rs_near(clips[0u64].duration, 1.0f32, 0.0001f32)
+    assert glb_rigged_scene_find_clip(scene, "rotate")? == 0u64
+    // Nom absent : erreur explicite.
+    let missing = try {
+        let _i = glb_rigged_scene_find_clip(scene, "fly")?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+    assert missing == 35u64
+}
+
+test "rigged_scene: bind pose and animated pose skin all primitives" {
+    let file = glb_parse(build_glb(rigged_multi_json(), rigged_multi_bin()))?
+    let scene = glb_load_rigged_scene(file)?
+    // Bind pose : pas d'animation, les positions restent en espace de bind.
+    let bind = glb_rigged_scene_bind_pose(scene)?
+    assert bind.joint_palette.len() == 2u64
+    let skinned_bind = glb_rigged_scene_skin(scene, bind)?
+    assert skinned_bind.primitives.len() == 2u64
+    assert skinned_bind.vertex_count == 6u64
+    assert skinned_bind.triangle_count == 2u64
+    // À la bind pose, mesh_a est à l'origine, mesh_b à X+10.
+    let a0 = skinned_bind.primitives[0u64].positions[0u64]
+    assert rs_near(a0.x, 0.0f32, 0.001f32)
+    let b0 = skinned_bind.primitives[1u64].positions[0u64]
+    assert rs_near(b0.x, 10.0f32, 0.001f32)
+    // Pose animée à t=1.0 : le joint 1 tourne de 90° autour de Z.
+    // Les sommets de mesh_b (pondérés joint 1) tournent autour de l'origine
+    // du joint 1 (qui est à translation [1,0,0] par rapport à la racine).
+    // Le sommet (10,0,0) de mesh_b, dans l'espace du joint 1 (translation
+    // [1,0,0]), est à (9,0,0) relatif. Rotation 90° Z : (9,0,0) -> (0,9,0).
+    // Retour dans le monde : (0,9,0) + (1,0,0) = (1,9,0).
+    let pose1 = glb_rigged_scene_pose_clip_at(scene, 0u64, 1.0f32)?
+    let skinned1 = glb_rigged_scene_skin(scene, pose1)?
+    // mesh_a (joint 0, pas animé) : inchangé.
+    let a0_anim = skinned1.primitives[0u64].positions[0u64]
+    assert rs_near(a0_anim.x, 0.0f32, 0.01f32)
+    assert rs_near(a0_anim.y, 0.0f32, 0.01f32)
+    // mesh_b (joint 1, animé) : a tourné.
+    let b0_anim = skinned1.primitives[1u64].positions[0u64]
+    // Le point a bougé de manière significative.
+    let moved = b0_anim.sub(b0).length()
+    assert moved > 1.0f32
+    // Toutes les positions sont finies.
+    for prim in skinned1.primitives {
+        for p in prim.positions {
+            assert p.is_finite()
+        }
+    }
+}
+
+test "rigged_scene: pose by clip name works" {
+    let file = glb_parse(build_glb(rigged_multi_json(), rigged_multi_bin()))?
+    let scene = glb_load_rigged_scene(file)?
+    let pose = glb_rigged_scene_pose_clip_named_at(scene, "rotate", 0.5f32)?
+    assert pose.joint_palette.len() == 2u64
+    let skinned = glb_rigged_scene_skin(scene, pose)?
+    assert skinned.primitives.len() == 2u64
+}
+
+test "rigged_scene: bounds cover all primitives" {
+    let file = glb_parse(build_glb(rigged_multi_json(), rigged_multi_bin()))?
+    let scene = glb_load_rigged_scene(file)?
+    let bind = glb_rigged_scene_bind_pose(scene)?
+    let skinned = glb_rigged_scene_skin(scene, bind)?
+    let bounds = glb_skinned_rigged_scene_bounds(skinned)?
+    // mesh_a à l'origine (0..1), mesh_b à X+10 (10..11) : les bounds doivent
+    // couvrir les deux.
+    assert bounds.0.x <= 0.01f32
+    assert bounds.1.x >= 10.99f32
+}
+
+test "rigged_scene: submit produces triangles with per-primitive materials" {
+    let file = glb_parse(build_glb(rigged_multi_json(), rigged_multi_bin()))?
+    let scene = glb_load_rigged_scene(file)?
+    let bind = glb_rigged_scene_bind_pose(scene)?
+    let skinned = glb_rigged_scene_skin(scene, bind)?
+    let bounds = glb_skinned_rigged_scene_bounds(skinned)?
+    let center = bounds.0.add(bounds.1).scale(0.5f32)
+    let extent = std.num.max<f32>(bounds.1.x - bounds.0.x, std.num.max<f32>(bounds.1.y - bounds.0.y, bounds.1.z - bounds.0.z))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    let cam = ortho_camera(
+        center.add(dir.scale(e * 4.0f32)),
+        center,
+        math.Vec3.Y,
+        e * 0.75f32,
+        e * 0.01f32,
+        e * 100.0f32,
+    )
+    let tris = glb_rigged_scene_triangles_ortho(skinned, cam, 320.0f32, 240.0f32, ModelTransform {}, true)
+    // Au moins les 2 triangles de la fixture sont soumis (double-face forcé).
+    assert tris.len() >= 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Test dogfood : vrai Cyborg Bob riggé (fixture versionnée dans SANG)
+// ---------------------------------------------------------------------------
+
+/// Chemin de la fixture Cyborg versionnée (SHA-256 dans assets/models/README.md).
+const CYBORG_RIG_PATH: str = "assets/models/cyborg-rig.glb"
+
+test "rigged_scene: canonical cyborg-rig loads with real skin and 5 clips" {
+    provide { std.sys.SystemFs } {
+        let scene = glb_load_rigged_scene_file(CYBORG_RIG_PATH)?
+        // Comptes attendus du vrai asset.
+        assert scene.primitives.len() == 97u64
+        assert scene.info.mesh_count == 97u64
+        assert scene.info.material_count == 13u64
+        assert scene.skin_joints.len() == 48u64
+        assert scene.skin_ibms.len() == 48u64
+        assert scene.animations.len() == 5u64
+        assert scene.vertex_count == 7898u64
+        assert scene.triangle_count == 3950u64
+        // Clips réels nommés.
+        let clips = glb_rigged_scene_clips(scene)
+        assert clips.len() == 5u64
+        assert clips[0u64].name == "idle"
+        assert clips[1u64].name == "walk"
+        assert clips[2u64].name == "run"
+        assert clips[3u64].name == "attack"
+        assert clips[4u64].name == "death"
+        // Recherche par nom.
+        assert glb_rigged_scene_find_clip(scene, "idle")? == 0u64
+        assert glb_rigged_scene_find_clip(scene, "walk")? == 1u64
+        assert glb_rigged_scene_find_clip(scene, "run")? == 2u64
+        assert glb_rigged_scene_find_clip(scene, "attack")? == 3u64
+        assert glb_rigged_scene_find_clip(scene, "death")? == 4u64
+        // Chaque primitive a de vrais JOINTS_0/WEIGHTS_0 (pas de faux skin).
+        for prim in scene.primitives {
+            assert prim.vertex_count > 0u64
+            assert prim.joints.len() == prim.vertex_count * 4u64
+            assert prim.weights.len() == prim.vertex_count * 4u64
+            // Poids renormalisés.
+            for i in 0..prim.vertex_count {
+                let s = prim.weights[i * 4u64] + prim.weights[i * 4u64 + 1u64] + prim.weights[i * 4u64 + 2u64] + prim.weights[i * 4u64 + 3u64]
+                assert rs_near(s, 1.0f32, 0.01f32) || s < 0.001f32
+            }
+        }
+        // Au moins une primitive utilise un joint > 0 (vrai skinning).
+        let any_nonzero = false
+        for prim in scene.primitives {
+            for j in prim.joints {
+                if j > 0u32 { any_nonzero = true }
+            }
+        }
+        assert any_nonzero
+        // Bind pose + skinning : toutes les positions finies.
+        let bind = glb_rigged_scene_bind_pose(scene)?
+        assert bind.joint_palette.len() == 48u64
+        let skinned = glb_rigged_scene_skin(scene, bind)?
+        assert skinned.primitives.len() == 97u64
+        assert skinned.vertex_count == 7898u64
+        assert skinned.triangle_count == 3950u64
+        for prim in skinned.primitives {
+            for p in prim.positions {
+                assert p.is_finite()
+            }
+        }
+        // Pose animée (idle à t=2.0) : différente de la bind.
+        let pose_idle = glb_rigged_scene_pose_clip_named_at(scene, "idle", 2.0f32)?
+        let skinned_idle = glb_rigged_scene_skin(scene, pose_idle)?
+        let moved = 0.0f32
+        for pi in 0..skinned.primitives.len() {
+            let pa = skinned.primitives[pi]
+            let pb = skinned_idle.primitives[pi]
+            for vi in 0..pa.vertex_count {
+                let d = pa.positions[vi].sub(pb.positions[vi]).length()
+                if d > moved { moved = d }
+            }
+        }
+        assert moved > 0.0001f32
+        // Bounds raisonnables (personnage debout ~2 unités).
+        let bounds = glb_skinned_rigged_scene_bounds(skinned)?
+        assert bounds.1.y > 1.0f32
+        assert bounds.1.y < 10.0f32
+    }
+}
+
+test "rigged_scene: canonical cyborg-rig renders all 5 clips" {
+    provide { std.sys.SystemFs } {
+        let scene = glb_load_rigged_scene_file(CYBORG_RIG_PATH)?
+        let clip_names = ["idle", "walk", "run", "attack", "death"]
+        for ci in 0..5u64 {
+            let pose = glb_rigged_scene_pose_clip_at(scene, ci, 0.5f32)?
+            let skinned = glb_rigged_scene_skin(scene, pose)?
+            let bounds = glb_skinned_rigged_scene_bounds(skinned)?
+            let center = bounds.0.add(bounds.1).scale(0.5f32)
+            let extent = std.num.max<f32>(bounds.1.x - bounds.0.x, std.num.max<f32>(bounds.1.y - bounds.0.y, bounds.1.z - bounds.0.z))
+            let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+            let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+            let cam = ortho_camera(
+                center.add(dir.scale(e * 4.0f32)),
+                center,
+                math.Vec3.Y,
+                e * 0.75f32,
+                e * 0.01f32,
+                e * 100.0f32,
+            )
+            let tris = glb_rigged_scene_triangles_ortho(skinned, cam, 320.0f32, 240.0f32, ModelTransform {}, true)
+            // Chaque clip produit des triangles rendus.
+            assert tris.len() > 100u64
+            // Le nom du clip est correct.
+            assert scene.animations[ci].name == clip_names[ci]
+        }
+    }
+}
+
+test "rigged_scene: PNG encoding produces valid PNG signature" {
+    // Image 4x4 rouge unie.
+    let pixels: Vec<u8> = []
+    for _ in 0..16u64 {
+        pixels.push(255u8)
+        pixels.push(0u8)
+        pixels.push(0u8)
+    }
+    let png = encode_png_rgb(4u64, 4u64, pixels.view_of())
+    // Signature PNG.
+    assert png.len() > 8u64
+    assert png[0u64] == 0x89u8
+    assert png[1u64] == 0x50u8
+    assert png[2u64] == 0x4Eu8
+    assert png[3u64] == 0x47u8
+    assert png[4u64] == 0x0Du8
+    assert png[5u64] == 0x0Au8
+    assert png[6u64] == 0x1Au8
+    assert png[7u64] == 0x0Au8
+}

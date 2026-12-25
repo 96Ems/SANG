@@ -1,0 +1,342 @@
+namespace sang
+
+// ============================================================================
+// sang::procgen — génération procédurale déterministe (terrain heightfield).
+//
+// Tout est pur (aucun service, aucun état global, aucune horloge) : mêmes
+// entrées => mêmes bits f32 et mêmes buffers. Le terrain est un maillage
+// indexé Y-up centré sur l'origine, plat à base_y dans flat_radius pour le
+// gameplay, puis relief doux/vallonné/ridgé croissant vers le bord.
+//
+// Budgets : cells <= PROC_TERRAIN_MAX_CELLS (160). Défaut 96 => 97×97 = 9409
+// sommets et 96×96×2 = 18432 triangles. Aucune texture (UV à zéro côté rendu).
+// ============================================================================
+
+/// Nombre maximal de cellules par côté accepté par les générateurs.
+pub const PROC_TERRAIN_MAX_CELLS: u64 = 160u64
+
+/// Configuration d'un terrain procédural (côté size en mètres, centré sur
+/// l'origine, XZ au sol et Y vers le haut).
+@derive(Copy)
+pub struct ProcTerrainConfig {
+    /// Côté du carré terrain (mètres). Défaut 200.
+    pub size: f32 = 200.0f32
+    /// Nombre de cellules par côté (1..=160). Défaut 96.
+    pub cells: u64 = 96u64
+    /// Graine déterministe du bruit. Défaut 1.
+    pub seed: u64 = 1u64
+    /// Rayon central plat à y = base_y (mètres). Défaut 18.
+    pub flat_radius: f32 = 18.0f32
+    /// Largeur de transition entre la zone plate et les reliefs (mètres). Défaut 24.
+    pub blend: f32 = 24.0f32
+    /// Hauteur maximale des reliefs au-dessus de base_y (mètres). Défaut 14.
+    pub height: f32 = 14.0f32
+    /// Altitude de la zone plate (mètres). Défaut 0.
+    pub base_y: f32 = 0.0f32
+    /// Poids des crêtes (0 = collines douces, 1 = crêtes marquées). Défaut 0.5.
+    pub ridge: f32 = 0.5f32
+    /// Poids du détail haute fréquence (0..1). Défaut 0.5.
+    pub roughness: f32 = 0.5f32
+}
+
+/// Erreurs explicites de validation d'une configuration de terrain.
+@derive(Copy, Eq)
+pub enum ProcGenError {
+    NonFiniteConfig,
+    BadSize,
+    BadCells,
+    BadBlend,
+    BadHeight,
+}
+
+/// Message affichable d'une erreur de génération.
+pub fn procgen_error_message(err: ProcGenError) -> str {
+    match err {
+        .NonFiniteConfig => "ProcGen: configuration non finie",
+        .BadSize => "ProcGen: size doit être > 0 et flat_radius dans [0, size/2)",
+        .BadCells => "ProcGen: cells doit être dans [1, 160]",
+        .BadBlend => "ProcGen: blend doit être > 0",
+        .BadHeight => "ProcGen: height doit être >= 0",
+    }
+}
+
+/// Valide la configuration avant génération. Refuse explicitement les flottants
+/// non finis et les bornes hors budget.
+pub fn proc_terrain_validate(cfg: ProcTerrainConfig) -> () fails { ProcGenError } {
+    let all_finite = cfg.size.is_finite()
+        && cfg.flat_radius.is_finite()
+        && cfg.blend.is_finite()
+        && cfg.height.is_finite()
+        && cfg.base_y.is_finite()
+        && cfg.ridge.is_finite()
+        && cfg.roughness.is_finite()
+    if !all_finite { fail .NonFiniteConfig }
+    if cfg.size <= 0.0f32 { fail .BadSize }
+    if cfg.flat_radius < 0.0f32 || cfg.flat_radius >= cfg.size * 0.5f32 { fail .BadSize }
+    if cfg.cells < 1u64 || cfg.cells > PROC_TERRAIN_MAX_CELLS { fail .BadCells }
+    if cfg.blend <= 0.0f32 { fail .BadBlend }
+    if cfg.height < 0.0f32 { fail .BadHeight }
+    ()
+}
+
+/// Nombre de sommets du maillage (cells+1 par côté), 0 si cells hors budget.
+pub fn proc_terrain_vertex_count(cfg: ProcTerrainConfig) -> u64 {
+    if cfg.cells < 1u64 || cfg.cells > PROC_TERRAIN_MAX_CELLS { return 0u64 }
+    let side = cfg.cells + 1u64
+    side * side
+}
+
+/// Nombre de triangles du maillage (2 par cellule), 0 si cells hors budget.
+pub fn proc_terrain_triangle_count(cfg: ProcTerrainConfig) -> u64 {
+    if cfg.cells < 1u64 || cfg.cells > PROC_TERRAIN_MAX_CELLS { return 0u64 }
+    cfg.cells * cfg.cells * 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Hash et bruit déterministes
+// ---------------------------------------------------------------------------
+
+/// Hash u64 déterministe (mélange splitmix64, arithmétique modulo 2^64).
+@overflow(wrap)
+pub fn proc_hash_u64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Hash u32 déterministe (finaliseur murmur3/fmix32).
+@overflow(wrap)
+pub fn proc_hash_u32(x: u32) -> u32 {
+    let z = x
+    z = (z ^ (z >> 16u32)) * 0x7FEB_352Du32
+    z = (z ^ (z >> 15u32)) * 0x846C_A68Bu32
+    z ^ (z >> 16u32)
+}
+
+@overflow(wrap)
+priv fn proc_cell_hash(ix: i64, iz: i64, seed: u64) -> u64 {
+    let a = ix.to_u64()
+    let b = iz.to_u64()
+    proc_hash_u64(proc_hash_u64(seed) ^ proc_hash_u64(a) ^ proc_hash_u64(b + 0x9E37_79B9_7F4A_7C15u64))
+}
+
+priv fn proc_cell_unit(ix: i64, iz: i64, seed: u64) -> f32 {
+    let h = proc_cell_hash(ix, iz, seed)
+    (h & 0x00FF_FFFFu64).to_f32() / 16_777_215.0f32
+}
+
+priv fn proc_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn proc_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0
+    if span <= 0.0f32 { return if x >= edge1 { 1.0f32 } else { 0.0f32 } }
+    let t = std.num.clamp<f32>((x - edge0) / span, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Bruit de valeur 2D lissé (quintic) dans [-1, 1]. x/z sont des coordonnées
+/// de bruit (pas des mètres) ; entrées non finies => 0.
+pub fn proc_value_noise2(seed: u64, x: f32, z: f32) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return 0.0f32 }
+    let x0f = std.f32.floor(x)
+    let z0f = std.f32.floor(z)
+    let ix = x0f.to_i64()
+    let iz = z0f.to_i64()
+    let tx = x - x0f
+    let tz = z - z0f
+    let u = tx * tx * tx * (tx * (tx * 6.0f32 - 15.0f32) + 10.0f32)
+    let v = tz * tz * tz * (tz * (tz * 6.0f32 - 15.0f32) + 10.0f32)
+    let c00 = proc_cell_unit(ix, iz, seed)
+    let c10 = proc_cell_unit(ix + 1i64, iz, seed)
+    let c01 = proc_cell_unit(ix, iz + 1i64, seed)
+    let c11 = proc_cell_unit(ix + 1i64, iz + 1i64, seed)
+    let a = proc_lerp(c00, c10, u)
+    let b = proc_lerp(c01, c11, u)
+    proc_lerp(a, b, v) * 2.0f32 - 1.0f32
+}
+
+/// fBm 2D : somme d'octaves de bruit de valeur, normalisée dans [-1, 1].
+/// octaves est borné à 1..=8 (0 traité comme 1). Entrées non finies => 0.
+pub fn proc_fbm2(seed: u64, x: f32, z: f32, octaves: u64) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return 0.0f32 }
+    let n = if octaves == 0u64 { 1u64 } else if octaves > 8u64 { 8u64 } else { octaves }
+    let sum = 0.0f32
+    let amp = 1.0f32
+    let freq = 1.0f32
+    let norm = 0.0f32
+    let oct_seed = seed
+    for _ in 0..n {
+        sum += amp * proc_value_noise2(oct_seed, x * freq, z * freq)
+        norm += amp
+        oct_seed = proc_hash_u64(oct_seed ^ 0x51ED_27B3u64)
+        amp *= 0.5f32
+        freq *= 2.0f32
+    }
+    if norm <= 0.0f32 { return 0.0f32 }
+    std.num.clamp<f32>(sum / norm, -1.0f32, 1.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Hauteur du terrain
+// ---------------------------------------------------------------------------
+
+/// Hauteur (Y monde) du terrain en (x, z). Exactement base_y dans le disque
+/// r <= flat_radius ; transition lisse sur blend ; relief croissant vers
+/// l'extérieur avec une ceinture de collines/crêtes, borné dans
+/// [base_y, base_y + height]. Pure et déterministe : mêmes cfg/x/z => mêmes bits.
+pub fn proc_terrain_height(cfg: ProcTerrainConfig, x: f32, z: f32) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return cfg.base_y }
+    let r = std.f32.sqrt(x * x + z * z)
+    if r <= cfg.flat_radius { return cfg.base_y }
+    let blend = if cfg.blend > 0.0f32 { cfg.blend } else { 0.001f32 }
+    let size = if cfg.size > 0.001f32 { cfg.size } else { 0.001f32 }
+    let half = size * 0.5f32
+    let span = if half - cfg.flat_radius > 0.001f32 { half - cfg.flat_radius } else { 0.001f32 }
+    let height = if cfg.height >= 0.0f32 { cfg.height } else { 0.0f32 }
+    let ridge_w = std.num.clamp<f32>(cfg.ridge, 0.0f32, 1.0f32)
+    let rough_w = std.num.clamp<f32>(cfg.roughness, 0.0f32, 1.0f32)
+    let ramp = proc_smoothstep(cfg.flat_radius, cfg.flat_radius + blend, r)
+    let outer = std.num.clamp<f32>((r - cfg.flat_radius) / span, 0.0f32, 1.0f32)
+    // Anneau de collines : croît vers le bord sans falaise, reste haut aux coins.
+    let rim = proc_smoothstep(0.35f32, 1.0f32, outer)
+    let feature_hi = std.num.max<f32>(size * 0.18f32, 0.5f32)
+    let feature_lo = std.num.max<f32>(size * 0.055f32, 0.25f32)
+    let rolling = 0.5f32 + 0.5f32 * proc_fbm2(cfg.seed, x / feature_hi, z / feature_hi, 4u64)
+    let ridge_raw = proc_fbm2(cfg.seed ^ 0xA5A5_5A5A_1234_5678u64, x / feature_lo, z / feature_lo, 3u64)
+    let ridged = std.num.clamp<f32>(1.0f32 - ridge_raw.abs(), 0.0f32, 1.0f32)
+    let detail = proc_lerp(rolling, ridged, ridge_w)
+    let low = 0.28f32 + 0.22f32 * detail
+    let high = 0.34f32 + 0.66f32 * detail
+    let band = proc_lerp(low, high, rim)
+    let micro = (rolling - 0.5f32) * 0.12f32 * rough_w
+    let relief = ramp * (band + micro)
+    let relief01 = std.num.clamp<f32>(relief, 0.0f32, 1.0f32)
+    cfg.base_y + height * relief01
+}
+
+/// Matériau par défaut du terrain procédural (clair, non métallique, simple face).
+pub fn proc_terrain_material() -> GlbMaterial {
+    GlbMaterial {
+        name: "proc_terrain",
+        // Ardoise bleu-vert sombre (cyberpunk), lisible sans saturer sous le
+        // soleil HDR de Directive.
+        base_color: ui.Color { r: 0.012f32, g: 0.018f32, b: 0.026f32, a: 1.0f32 },
+        emissive: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+        metallic: 0.0f32,
+        roughness: 0.92f32,
+        double_sided: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scène heightfield indexée
+// ---------------------------------------------------------------------------
+
+/// Génère un mesh heightfield indexé complet (positions monde Y-up, normales
+/// lissées par différences finies centrales normalisées, winding sortant
+/// cohérent, matériau proc_terrain). Prêt pour glb_scene_bounds,
+/// gpu_submit_static_scene / gpu_submit_mesh. Refuse les configs invalides.
+pub fn proc_terrain_scene(cfg: ProcTerrainConfig) -> GlbStaticScene fails { ProcGenError } {
+    proc_terrain_validate(cfg)?
+    let n = cfg.cells
+    let side = n + 1u64
+    let vertex_count = side * side
+    let triangle_count = n * n * 2u64
+    let cell = cfg.size / n.to_f32()
+    let half = cfg.size * 0.5f32
+    let eps = cell
+
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    for j in 0..side {
+        let z = -half + j.to_f32() * cell
+        for i in 0..side {
+            let x = -half + i.to_f32() * cell
+            let y = proc_terrain_height(cfg, x, z)
+            positions.push(math.Vec3.new(x, y, z))
+        }
+    }
+
+    let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    for j in 0..side {
+        let z = -half + j.to_f32() * cell
+        for i in 0..side {
+            let x = -half + i.to_f32() * cell
+            let idx = j * side + i
+            let h_xp = if i + 1u64 < side { positions[idx + 1u64].y } else { proc_terrain_height(cfg, x + eps, z) }
+            let h_xm = if i > 0u64 { positions[idx - 1u64].y } else { proc_terrain_height(cfg, x - eps, z) }
+            let h_zp = if j + 1u64 < side { positions[idx + side].y } else { proc_terrain_height(cfg, x, z + eps) }
+            let h_zm = if j > 0u64 { positions[idx - side].y } else { proc_terrain_height(cfg, x, z - eps) }
+            let dx_span = if i > 0u64 && i + 1u64 < side { 2.0f32 * eps } else { eps }
+            let dz_span = if j > 0u64 && j + 1u64 < side { 2.0f32 * eps } else { eps }
+            let dhdx = (h_xp - h_xm) / dx_span
+            let dhdz = (h_zp - h_zm) / dz_span
+            let nrm = math.Vec3.new(-dhdx, 1.0f32, -dhdz).normalize_or_zero()
+            if nrm.y < 0.0f32 {
+                normals.push(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+            } else {
+                normals.push(nrm)
+            }
+        }
+    }
+
+    let indices: Vec<u32> = Vec.with_capacity<u32>(triangle_count * 3u64)
+    for j in 0..n {
+        for i in 0..n {
+            let i00 = (j * side + i).to_u32()
+            let i10 = (j * side + i + 1u64).to_u32()
+            let i01 = ((j + 1u64) * side + i).to_u32()
+            let i11 = ((j + 1u64) * side + i + 1u64).to_u32()
+            indices.push(i00)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i11)
+        }
+    }
+
+    let material = proc_terrain_material()
+    let primitive = GlbScenePrimitive {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        material: material,
+        vertex_count: vertex_count,
+        triangle_count: triangle_count,
+        normals_generated: false,
+    }
+    let primitives: Vec<GlbScenePrimitive> = Vec.with_capacity<GlbScenePrimitive>(1u64)
+    primitives.push(primitive)
+    let info = GlbInfo {
+        version: 2u64,
+        generator: "sang.procgen",
+        json_chunk_length: 0u64,
+        bin_chunk_length: 0u64,
+        node_count: 1u64,
+        mesh_count: 1u64,
+        primitive_count: 1u64,
+        material_count: 1u64,
+        accessor_count: 0u64,
+        buffer_view_count: 0u64,
+        skin_count: 0u64,
+        joint_count: 0u64,
+        animation_count: 0u64,
+        channel_count: 0u64,
+        key_count: 0u64,
+        animation_duration: 0.0f32,
+        vertex_count: vertex_count,
+        index_count: triangle_count * 3u64,
+        triangle_count: triangle_count,
+        indexed: true,
+        extensions_required_count: 0u64,
+    }
+    GlbStaticScene {
+        info: info,
+        primitives: primitives,
+        vertex_count: vertex_count,
+        triangle_count: triangle_count,
+    }
+}

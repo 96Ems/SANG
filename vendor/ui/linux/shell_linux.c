@@ -42,6 +42,7 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
+_Static_assert(EV_KEY_UP == UI_EV_KEY_UP, "EV_KEY_UP must match UI_EV_KEY_UP");
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
@@ -527,6 +528,26 @@ UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repe
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
     key_down_repeat(s, key, false);
+}
+
+// Release counterpart required by the shared HostEvent ABI. Linux previously
+// only emitted press/text events, so a gameplay consumer could never clear a
+// held key. Keep the named/lowercase scalar in `a` and the raw xkb keycode in
+// `b`, exactly as the macOS host does; text itself is not emitted on release.
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
+    if (!s->xkb_st) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    int32_t named = named_key_code(sym);
+    uint32_t ch = xkb_keysym_to_utf32(sym);
+    if (ch >= 'A' && ch <= 'Z') ch += 32u;
+    int32_t code = named != 0 ? named : (int32_t)ch;
+    push(s, (HostEvent){
+        .kind = EV_KEY_UP,
+        .mods = xkb_mods(s->xkb_st),
+        .a = code,
+        .b = (int32_t)key,
+        .t_ns = mono_ns(),
+    });
 }
 
 #ifdef UI_LINUX_SHELL_UNITY
@@ -1046,6 +1067,11 @@ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
     return s && s->gpu && ui_gpu_post_next(s->gpu, fn, ctx);
 }
 
+uint64_t blood_linux_pre_next(uint64_t host, UiLinuxPrePass fn, void *ctx) {
+    BORROW_SHELL(s, host);
+    return s && s->gpu && ui_gpu_pre_next(s->gpu, fn, ctx);
+}
+
 uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0uLL;
@@ -1187,7 +1213,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     old_a11y = s->a11y;
     s->a11y = NULL;
 #endif
-    if (s->gpu) (void)ui_gpu_post_next(s->gpu, NULL, NULL);
+    if (s->gpu) {
+        (void)ui_gpu_post_next(s->gpu, NULL, NULL);
+        (void)ui_gpu_pre_next(s->gpu, NULL, NULL);
+    }
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -1742,6 +1771,10 @@ uint64_t blood_linux_screenshot(uint64_t host, const uint8_t *path, uint64_t pat
 }
 
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx) {
+    (void)host; (void)fn; (void)ctx;
+    return 0;
+}
+uint64_t blood_linux_pre_next(uint64_t host, UiLinuxPrePass fn, void *ctx) {
     (void)host; (void)fn; (void)ctx;
     return 0;
 }

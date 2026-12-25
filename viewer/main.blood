@@ -3,19 +3,44 @@ namespace sang_viewer
 // ============================================================================
 // sang_viewer — viewer exécutable de démonstration, CONSOMMATEUR de la
 // bibliothèque sang (package séparé : le main et la boucle restent hors de la
-// lib). Charge un GLB riggé, liste/sélectionne un clip et l'anime à l'écran
-// dans une fenêtre native, avec une caméra isométrique orthographique Y-up.
+// lib). Charge un GLB (statique multi-mesh, riggé mono-primitive historique,
+// ou riggé multi-mesh/multi-primitives) et l'anime à l'écran dans une fenêtre
+// native, avec une caméra isométrique orthographique Y-up. Supporte aussi un
+// rendu headless PNG (--headless-render) sans fenêtre.
+//
+// Nouveau chemin GPU 3D (lot R1, --gpu-3d / --depth-demo) : la scène est soumise
+// à la passe 3D de sang::gpu (depth buffer Depth32Float natif, clipping near/far
+// matériel) qui s'encode AVANT le HUD ui sur le même device/target ; le fond root
+// devient transparent sur ce chemin pour laisser voir la 3D, le HUD reste au-
+// dessus. --depth-demo rend la géométrie synthétique de preuve (deux triangles
+// qui se croisent + un triangle traversant le near) en headless PNG via cette
+// même passe GPU, avec sondes de pixels imprimées sur stdout.
 //
 // SANS chaîne de timers : boucle explicite + sang.advance_fixed (FixedClock) ;
 // à chaque frame, game ticks `steps` fois puis rend.
 //
 // Usage :
 //   sang-viewer --model <fichier.glb> [--clip <nom|index>] [--list-clips]
-//               [--run-ms <n>] [--help]
+//               [--run-ms <n>] [--headless-render <out.png> [--frames <n>]]
+//               [--gpu-3d] [--gpu-skinning [--instances <n>]] [--check-skin]
+//               [--srgb-probe] [--depth-demo [--flip-order]] [--help]
 //
-// Touches : flèches = déplacer au sol (base au sol de la caméra), A/E = yaw,
-// T = teinte, N/P = clip suivant/précédent, Espace = pause, R = reset,
-// F = follow caméra, F12 = debug, Échap = quitter.
+// Lot R2 (--gpu-skinning / --check-skin / --srgb-probe, voir
+// viewer/gpu_skin_demo.blood) : skinning GPU 4 influences + batching — les
+// primitives de la scène riggée sont fusionnées en vertex/index buffers
+// uploadés UNE FOIS ; à chaque frame seules les instances (modèle, teinte,
+// palette_base) et les palettes de joints sont re-uploadées, et UN draw
+// indexé instancié par type de modèle dessine toutes les instances.
+// --check-skin prouve l'équivalence GPU vs CPU par readback compute ;
+// --srgb-probe vérifie l'encodage sRGB de la target (0.5 → ≈188).
+//
+// Touches (chemin classique 2D/GPU) : flèches = déplacer au sol (base au sol
+// de la caméra), A/E = yaw, T = teinte, N/P = clip suivant/précédent,
+// Espace = pause, R = reset, F = follow caméra, F12 = debug, Échap = quitter.
+// Touches (chemin --hdr-pbr fenêtré, run_hdr_window) : Échap/fermeture =
+// quitter, Espace = pause/reprise, N/P = clip suivant/précédent depuis
+// --clip ; les autres touches n'y sont PAS câblées (transitions pures et
+// testées : sang::hdr_loop_apply_key, sang/hdr_loop_tests.blood).
 // ============================================================================
 
 pub const WINDOW_WIDTH: f32 = 960.0f32
@@ -30,7 +55,68 @@ const TINTS: [ui.Color; 4] = [
     ui.Color { r: 0.45f32, g: 0.65f32, b: 1.0f32, a: 1.0f32 },
 ]
 
-const USAGE: str = "sang-viewer — viewer de démonstration de la bibliothèque sang\n  --model <fichier.glb>   modèle riggé à charger (requis)\n  --clip <nom|index>      clip à animer (défaut: 0) — nom complet ou suffixe après '|'\n  --list-clips            liste les clips du modèle et quitte (sans fenêtre)\n  --run-ms <n>            quitter après n ms et imprimer un résumé (test)\n  --help                  cette aide\nTouches : flèches = déplacer au sol, A/E = yaw, T = teinte, N/P = clip\nsuivant/précédent, Espace = pause, R = reset, F = follow caméra, F12 = debug,\nÉchap = quitter.\n"
+const USAGE: str = "sang-viewer — viewer de démonstration de la bibliothèque sang\n  --model <fichier.glb>   modèle à charger (requis sauf --depth-demo)\n  --clip <nom|index>      clip à animer (défaut: 0) — nom complet ou suffixe après '|',\n                        aussi pris en compte par --hdr-pbr (headless ET fenêtré)\n  --list-clips            liste les clips du modèle et quitte (sans fenêtre)\n  --run-ms <n>            quitter après n ms et imprimer un résumé (test) ;\n                        sans --run-ms, boucle jusqu'à Échap/fermeture\n  --headless-render <png> rendu headless PNG sans fenêtre\n  --frames <n>            nombre de frames pour --headless-render (défaut: 1)\n  --gpu-3d                chemin GPU 3D (passe depth + clipping near de sang::gpu,\n                        composée sous le HUD) au lieu du chemin 2D historique ;\n                        avec --headless-render, capture PNG via la passe GPU\n  --gpu-skinning          chemin R2 : skinning GPU 4 influences + N instances\n                        dans UN draw instancié par type de modèle (scène riggée\n                        multi-primitives requise) ; avec --headless-render,\n                        capture PNG + compteurs draw_stats vérifiés\n  --instances <n>         avec --gpu-skinning : nombre d'instances (1..256,\n                       poses/transforms/teintes différents dans le même draw)\n  --check-skin            preuve d'équivalence GPU vs CPU par readback compute\n                        (plusieurs clips/temps, max |Δ| imprimé, tolérance 1e-4)\n  --srgb-probe            preuve sRGB : 0.5 linéaire → octet ≈188 sur les\n                        chemins R1 et R2 (sans modèle requis)\n  --textures              R6 : échantillonne les baseColorTexture GLB embarquées\n                        (PNG/JPEG décodés réellement, chaîne de mipmaps\n                        complète, conversion sRGB, UVs TEXCOORD_0 réels) sur\n                        les chemins GPU 3D (--gpu-skinning, --hdr-pbr,\n                        --lineup-demo) ; fallback 1×1 EXPLICITE (slot NONE,\n                        facteur seul) pour les modèles sans UV/texture comme\n                        le Cyborg ; erreurs explicites (UV manquant, image\n                        invalide, uri externe) ; DÉSACTIVÉ par défaut\n                        (non-régression byte-à-byte prouvée par A/B SHA-256)\n  --textures-late       R6 D1 (preuve d'exécution, avec --textures\n                        --lineup-demo --hdr-pbr --headless-render) : active les\n                        textures APRES le frame 1, alors que le HDR est déjà\n                        initialisé — le pre-pass doit recréer les pipelines\n                        G-buffer texturés (fail-closed TEX_STATE sinon) ;\n                        --frames >= 2 ; le PNG final doit être bit-identique\n                        au run always-ON\n  --textures-toggle     R6 D1 (preuve d'exécution, mêmes prérequis) : cycle\n                        ON (frame 1) → OFF (frame 2, capture *.frame2-off.png)\n                        → ON (frame 3+) pendant que le HDR tourne ; --frames >= 3 ;\n                        le PNG final doit être bit-identique au always-ON et la\n                        capture du frame 2 au always-OFF\n  --textures-r1-demo    R6 R4/R5 : démo du chemin R1 (forward) TEXTURÉ sans
+                        modèle — 7 quads synthétiques + textures PNG générées,
+                        sondes de pixels discriminantes (orientation V, wrap
+                        REPEAT vs CLAMP, LOD/mipmaps minifié vs agrandi,
+                        texture × baseColorFactor, fallback slot NONE) ;
+                        première utilisatrice de gpu_set_material_textures.
+                        Avec --textures : sondes ok (rc 0) ; sans : run A/B de
+                        contrôle où les sondes texture échouent (rc 6)\n  --lineup-demo           scène de preuve multi-types : 1 Cyborg + mobs\n                        Goblin/Fox/Giant (assets versionnés), 4 draws pour\n                        4 types de modèles ; --instances N = N mobs par type\n                        (défaut 4) ; avec --headless-render <png> capture\n                        headless, sinon fenêtré (--run-ms borne la boucle)\n  --hdr-pbr               chemin R3A : HDR offscreen + G-buffer deferred +
+                        lighting PBR direct + tonemap ACES (3 passes :
+                        geometry -> G-buffer, lighting -> hdr_color HDR
+                        linéaire, composite -> host) ; avec --headless-render,
+                        capture PNG + sondes de pixels + readback hdr_color ;
+                        sinon fenêtré (--run-ms borne la boucle) ; requiert
+                        une scène riggée multi-primitives (--model)
+  --hdr-lights <preset>   avec --hdr-pbr : all|key|key_moved|fill|rim|none|rim_moved
+                        (preuve on/off/déplacement des lumières)
+  --hdr-exposure <f>      avec --hdr-pbr : exposition du tonemap (défaut 1.0)
+  --hdr-debug <vue>       avec --hdr-pbr : final|normal|albedo|depth|depth-ortho|
+                        emissive|metallic|roughness (vues G-buffer, bypass
+                        tonemap ; depth = formule perspective, depth-ortho =
+                        formule orthographique, choix explicite de l'appelant)
+  --shadows               avec --hdr-pbr : shadow map directionnelle (caster =
+                        la clé) + PCF 3x3 dans le deferred (lot R4A) ;
+                        --shadow-bias <f> / --shadow-normal-offset <f> /
+                        --shadow-size <256..4096> / --shadow-time <s> /
+                        --shadow-extents <f> règlent biais, normal-offset,
+                        taille de map, temps d'anim et half-extents lumière
+  --shadow-pcss           avec --shadows : mode PCSS (blocker search + pénombre
+                        orthographique + rayon variable) au lieu du PCF 3x3
+                        (lot R4B) ; PCF reste le défaut inchangé
+  --bloom                 avec --hdr-pbr : bloom HDR dans le pre-pass (lot R5) —
+                        bright pass à seuil soft-knee sur hdr_color, flou
+                        séparable 2 échelles (demi + quart de résolution),
+                        composite du glow AVANT exposition/tonemap ; DÉSACTIVÉ
+                        par défaut (non-régression byte-à-byte) ; les vues
+                        --hdr-debug bypassent le bloom
+  --bloom-threshold <f>   avec --bloom : seuil du bright pass (défaut 1.0)
+  --bloom-knee <f>        avec --bloom : adoucissement du seuil (défaut 0.5)
+  --bloom-intensity <f>   avec --bloom : intensité du glow (défaut 1.0)
+  --shadow-softness <f>   avec --shadow-pcss : tan(demi-angle source), défaut
+                        0.01 (≈ demi-angle 0.573°) ; pénombre ∝ distance
+                        receiver↔blocker (contact net, éloigné doux)
+  --shadow-max-radius <f> avec --shadow-pcss : borne sup du rayon de filtrage
+                        en texels (défaut 8, min 1 = contact net) ; filtrage
+                        FIXE centre+8 échantillons (qualité non configurable)
+  --shadow-lab            scène lab synthétique à géométrie connue (sol + plan
+                        suspendu, sans modèle) pour mesurer la transition de
+                        pénombre PCSS sur GPU vs Python (lot R4B)
+  --shadow-lab-height <f> avec --shadow-lab : hauteur du plan occluder (défaut
+                        0.6) — contact (bas) vs éloigné (haut)
+  --gpu-timings           avec --hdr-pbr fenêtré : timestamps GPU réels
+                        (QuerySet) échantillonnés toutes les 20 frames, min/
+                        p50/p95/max par passe imprimés (lot R4B) ; fail
+                        explicite si le device ne supporte pas les features
+  --hdr-self-test-keys   avec --hdr-pbr fenêtré (SANS --run-ms) : auto-test de
+                        bout en bout des touches — injecte Espace/N/P/'a'/Échap
+                        via post_event (API host existante) et assert les
+                        transitions ; fail explicite si la chaîne est incomplète
+  --hdr-resize-demo       preuve resize HDR 640x480 -> 800x600 -> 640x480 dans
+                        la même session d'attache (G-buffer + hdr_color +
+                        depth recréés, compteur recreations asserté)
+  --depth-demo            géométrie synthétique de preuve GPU (croisement de\n                        triangles + triangle traversant le near), headless PNG\n                        via la passe GPU + sondes de pixels sur stdout\n  --flip-order            avec --depth-demo : inverse l'ordre de soumission des\n                        meshes (l'occultation depth doit être identique)\n  --demo-hud              avec --depth-demo : compose un quad UI jaune au-dessus\n                        de la 3D (preuve de composition HUD)\n  --pick-debug <x> <y>    affiche curseur écran, rayon monde et point XZ (sans fenêtre)\n  --fx-demo               R9 : démonstrations FX transparentes (headless) — planche de formes, découpe on/off, silhouette, readback, bench\n  --fx-mode <m>           avec --fx-demo : forms|cutout_off|cutout_on|silhouette_on|readback|bench_off|bench_on\n  --hdr-env               R7 (headless --hdr-pbr) : IBL analytique (ciel/horizon/sol + intensité)\n  --hdr-neon              R7 : bande néon analytique dans l'environnement\n  --hdr-detail            R7 : détail procédural triplanaire (géométrie statique R1)\n  --hdr-wet               R7 : flaques (wetness) sur faces vers le haut (R1)\n  --hdr-fog               R7 : brouillard distance + hauteur\n  --hdr-ortho             R7/R8 : caméra iso ORTHO (vue directionnelle + fog focus + SSAO ortho)\n  --hdr-static <glb>      R7/R8 : scène statique R1 (ex. mega_tile.glb) au lieu du seul Cyborg\n  --ssao                  R8 : SSAO demi-résolution (ambiant/IBL seulement)\n  --fxaa                  R8 : FXAA après tonemap avant UI\n  --grade                 R8 : étalonnage (contraste/saturation/teintes/vignette)\n  --dither                R8 : dithering anti-banding\n  --bloom-quality <q>     R8 : classic (défaut R5) | pyramid (5 niveaux, 13 taps/tent 3×3)\n  --bloom-radius <f>      R8 : rayon des taps pyramide [0.25,4] (défaut 1.0)\n  --hdr-env-intensity/--hdr-neon-intensity/--hdr-detail-scale/--hdr-wetness/--hdr-fog-density/--ssao-radius/--ssao-intensity/--ssao-bias/--fxaa-threshold/--fxaa-subpix/--grade-contrast/--grade-saturation/--grade-vignette/--dither-strength <f> : réglages R7/R8\n  --help                  cette aide\nTouches (chemin classique) : flèches = déplacer au sol, A/E = yaw, T = teinte,\nN/P = clip suivant/précédent, Espace = pause, R = reset, F = follow caméra,\nF12 = debug, Échap = quitter.\nTouches (--hdr-pbr fenêtré) : Échap/fermeture = quitter, Espace = pause/reprise,\nN/P = clip suivant/précédent depuis --clip ; flèches/A/E/T/R/F/F12 NON câblées.\n"
 
 @derive(Copy, Eq)
 pub enum Msg {
@@ -51,10 +137,22 @@ pub enum Msg {
     ToggleMetrics
 }
 
+@derive(Copy, Eq)
+enum LoadMode {
+    Static
+    LegacyRigged
+    RiggedMulti
+}
+
 struct ViewerState {
     engine: sang.EngineState
+    mode: LoadMode
     model: Option<sang.GlbModel>
+    scene: Option<sang.GlbStaticScene>
+    rigged_scene: Option<sang.GlbRiggedScene>
     skinned: Option<sang.GlbSkinned>
+    skinned_rigged: Option<sang.GlbSkinnedRiggedScene>
+    mouse: sang.MouseState
     clip_index: u64
     clip_duration: f32
     model_time: f32
@@ -65,6 +163,18 @@ struct ViewerState {
     yaw: f32
     tint_index: u64
     follow: bool
+    gpu_3d: bool
+    // R2 (--gpu-skinning) : modèle GPU persistant + grille d'instances.
+    gpu_skinning: bool
+    gpu_model_id: u64
+    instances: u64
+    skin_lo: math.Vec3
+    skin_hi: math.Vec3
+    // R6 (--textures) : échantillonnage des baseColorTexture embarquées ;
+    // model_path permet de recharger le GlbFile dans run_window (résolution
+    // texture → image → octets → upload GPU → slots).
+    textures: bool = false
+    model_path: str = ""
 }
 
 fn print_out(text: str) -> bool needs { std.sys.Stdio } {
@@ -75,18 +185,48 @@ fn print_out(text: str) -> bool needs { std.sys.Stdio } {
 }
 
 fn clip_name(s: ViewerState) -> str {
-    if s.model is .Some(model) {
-        if s.clip_index < model.animations.len() {
-            return model.animations[s.clip_index].name.clone()
+    if s.mode is .Static { return "static" }
+    if s.mode is .LegacyRigged {
+        if s.model is .Some(model) {
+            if s.clip_index < model.animations.len() {
+                return model.animations[s.clip_index].name.clone()
+            }
+        }
+        return ""
+    }
+    // RiggedMulti
+    if s.rigged_scene is .Some(scene) {
+        if s.clip_index < scene.animations.len() {
+            return scene.animations[s.clip_index].name.clone()
         }
     }
     ""
 }
 
+fn clip_count(s: ViewerState) -> u64 {
+    if s.mode is .LegacyRigged {
+        if s.model is .Some(model) { return model.animations.len() }
+        return 0u64
+    }
+    if s.mode is .RiggedMulti {
+        if s.rigged_scene is .Some(scene) { return scene.animations.len() }
+        return 0u64
+    }
+    0u64
+}
+
 fn update_clip_duration(mut s: ViewerState) {
-    if s.model is .Some(model) {
-        if s.clip_index < model.animations.len() {
-            s.clip_duration = model.animations[s.clip_index].duration
+    if s.mode is .LegacyRigged {
+        if s.model is .Some(model) {
+            if s.clip_index < model.animations.len() {
+                s.clip_duration = model.animations[s.clip_index].duration
+            }
+        }
+    } else if s.mode is .RiggedMulti {
+        if s.rigged_scene is .Some(scene) {
+            if s.clip_index < scene.animations.len() {
+                s.clip_duration = scene.animations[s.clip_index].duration
+            }
         }
     }
 }
@@ -94,23 +234,45 @@ fn update_clip_duration(mut s: ViewerState) {
 /// Recalcule pose + skinning pour le clip et le temps courants. Les erreurs
 /// sont des données affichables, jamais un catch silencieux.
 fn update_skinned(mut s: ViewerState) {
-    if s.model is .Some(model) {
-        let outcome: Result<sang.GlbSkinned, str> = try {
-            let pose = sang.glb_pose_clip_at(model, s.clip_index, s.model_time)?
-            let skinned = sang.glb_skin(model, pose)?
-            Result.Ok { value: skinned }
-        } catch {
-            err => Result.Err { error: sang.glb_error_message(err) },
+    if s.mode is .LegacyRigged {
+        if s.model is .Some(model) {
+            let outcome: Result<sang.GlbSkinned, str> = try {
+                let pose = sang.glb_pose_clip_at(model, s.clip_index, s.model_time)?
+                let skinned = sang.glb_skin(model, pose)?
+                Result.Ok { value: skinned }
+            } catch {
+                err => Result.Err { error: sang.glb_error_message(err) },
+            }
+            match outcome {
+                .Ok(value) => {
+                    s.skinned = Option.Some { value: value }
+                    s.model_error = ""
+                },
+                .Err(error) => {
+                    s.skinned = Option.None
+                    s.model_error = error
+                },
+            }
         }
-        match outcome {
-            .Ok(value) => {
-                s.skinned = Option.Some { value: value }
-                s.model_error = ""
-            },
-            .Err(error) => {
-                s.skinned = Option.None
-                s.model_error = error
-            },
+    } else if s.mode is .RiggedMulti {
+        if s.rigged_scene is .Some(scene) {
+            let outcome: Result<sang.GlbSkinnedRiggedScene, str> = try {
+                let pose = sang.glb_rigged_scene_pose_clip_at(scene, s.clip_index, s.model_time)?
+                let skinned = sang.glb_rigged_scene_skin(scene, pose)?
+                Result.Ok { value: skinned }
+            } catch {
+                err => Result.Err { error: sang.glb_error_message(err) },
+            }
+            match outcome {
+                .Ok(value) => {
+                    s.skinned_rigged = Option.Some { value: value }
+                    s.model_error = ""
+                },
+                .Err(error) => {
+                    s.skinned_rigged = Option.None
+                    s.model_error = error
+                },
+            }
         }
     }
     s.dirty = false
@@ -148,6 +310,44 @@ fn framing_camera(skinned: sang.GlbSkinned) -> sang.OrthoCamera {
     )
 }
 
+/// Caméra iso cadrée sur une scène statique multi-primitive.
+fn framing_scene_camera(scene: sang.GlbStaticScene) -> sang.OrthoCamera fails { sang.GlbError } {
+    let bounds = sang.glb_scene_bounds(scene)?
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    sang.ortho_camera(
+        center.add(dir.scale(e * 4.0f32)),
+        center,
+        math.Vec3.Y,
+        e * 0.75f32,
+        e * 0.01f32,
+        e * 100.0f32,
+    )
+}
+
+/// Caméra iso cadrée sur une scène riggée skinnée multi-primitive.
+fn framing_rigged_camera(skinned: sang.GlbSkinnedRiggedScene) -> sang.OrthoCamera fails { sang.GlbError } {
+    let bounds = sang.glb_skinned_rigged_scene_bounds(skinned)?
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    sang.ortho_camera(
+        center.add(dir.scale(e * 4.0f32)),
+        center,
+        math.Vec3.Y,
+        e * 0.75f32,
+        e * 0.01f32,
+        e * 100.0f32,
+    )
+}
+
 fn move_ground(mut s: ViewerState, right: f32, forward: f32) {
     let mv = sang.ground_input_vector(s.cam, right, forward)
     s.position = s.position.add(mv.scale(MOVE_STEP))
@@ -158,9 +358,17 @@ fn move_ground(mut s: ViewerState, right: f32, forward: f32) {
 }
 
 fn draw(s: ViewerState, mut v: ui.View<Msg>) {
-    let background = v.style(ui.Style {
-        bg: .Some(ui.Color { r: 0.015f32, g: 0.020f32, b: 0.045f32, a: 1.0f32 }),
-    })
+    // Sur les chemins GPU 3D (--gpu-3d et --gpu-skinning), le fond root devient
+    // transparent : la passe 3D sang::gpu, encodée AVANT la passe UI sur la
+    // même target, fournit le fond ; le HUD se compose par-dessus. Sur le
+    // chemin 2D historique, rien ne change (fond opaque + triangles projetés CPU).
+    let background = if s.gpu_3d || s.gpu_skinning {
+        v.style(ui.Style {})
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color { r: 0.015f32, g: 0.020f32, b: 0.045f32, a: 1.0f32 }),
+        })
+    }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: background }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods {}, Msg.TogglePause)
@@ -178,15 +386,29 @@ fn draw(s: ViewerState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.F { n: 12u8 }, ui.Mods {}, Msg.ToggleMetrics)
 
         let size = v.vp()
-        if s.skinned is .Some(skinned) {
-            let transform = sang.ModelTransform {
-                position: s.position,
-                yaw: s.yaw,
-                scale: 1.0f32,
-                tint: TINTS[s.tint_index],
+        let transform = sang.ModelTransform {
+            position: s.position,
+            yaw: s.yaw,
+            scale: 1.0f32,
+            tint: TINTS[s.tint_index],
+        }
+        // Chemin 2D historique uniquement : sur --gpu-3d / --gpu-skinning, la
+        // passe 3D GPU dessine la scène (soumise dans run_window avant le
+        // present) et v.tris est omis.
+        if !s.gpu_3d && !s.gpu_skinning {
+            if s.scene is .Some(scene) {
+                // Preview statique : matériaux glTF et double-face pour comparer
+                // avec un path tracer qui dessine également les faces arrière.
+                let tris = sang.glb_scene_triangles_ortho(scene, s.cam, size.w, size.h, transform, true)
+                v.tris(tris.view_of())
+            } else if s.skinned_rigged is .Some(skinned_rigged) {
+                // Scène riggée multi-primitives : matériaux glTF par primitive.
+                let tris = sang.glb_rigged_scene_triangles_ortho(skinned_rigged, s.cam, size.w, size.h, transform, true)
+                v.tris(tris.view_of())
+            } else if s.skinned is .Some(skinned) {
+                let tris = sang.glb_triangles_ortho(skinned, s.cam, size.w, size.h, transform)
+                v.tris(tris.view_of())
             }
-            let tris = sang.glb_triangles_ortho(skinned, s.cam, size.w, size.h, transform)
-            v.tris(tris.view_of())
         }
 
         v.col("hud", ui.Box { pad: ui.Insets.all(16.0f32) }) { mut v =>
@@ -220,13 +442,11 @@ fn on(mut s: ViewerState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             }
         },
         .NextClip => {
-            if s.model is .Some(model) {
-                if s.clip_index + 1u64 < model.animations.len() {
-                    s.clip_index += 1u64
-                    s.model_time = 0.0f32
-                    update_clip_duration(mut s)
-                    s.dirty = true
-                }
+            if s.clip_index + 1u64 < clip_count(s) {
+                s.clip_index += 1u64
+                s.model_time = 0.0f32
+                update_clip_duration(mut s)
+                s.dirty = true
             }
         },
         .ResetAll => {
@@ -249,13 +469,126 @@ fn on(mut s: ViewerState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     move cmds
 }
 
+/// Soumet la frame 3D courante à la passe sang::gpu — appelé AVANT le present ui,
+/// qui déclenche la passe 3D via le hook pre-pass du host. Le HUD reste dessiné
+/// par draw() et se compose par-dessus (fond root transparent sur ce chemin).
+fn submit_gpu_frame(s: ViewerState) needs { sang.GpuHost } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(s.cam, WINDOW_WIDTH, WINDOW_HEIGHT)
+    sang.gpu_set_light_dir(math.Vec3.new(0.4f32, 0.8f32, 0.6f32))
+    let c = depth_demo_clear()
+    sang.gpu_set_clear_color(c.0, c.1, c.2, c.3)
+    let transform = sang.ModelTransform {
+        position: s.position,
+        yaw: s.yaw,
+        scale: 1.0f32,
+        tint: TINTS[s.tint_index],
+    }
+    if s.scene is .Some(scene) {
+        let _ = sang.gpu_submit_static_scene(scene, transform)
+    } else if s.skinned_rigged is .Some(skinned_rigged) {
+        let _ = sang.gpu_submit_rigged_scene(skinned_rigged, transform)
+    } else if s.skinned is .Some(skinned) {
+        // Modèle legacy mono-primitive sans matériau propre : gris bleuté diffus.
+        let mat = sang.GpuMaterial {
+            base_color: math.Vec4.new(0.55f32, 0.68f32, 0.78f32, 1.0f32),
+            emissive: math.Vec4.ZERO,
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+        }
+        let _ = sang.gpu_submit_skinned(skinned, mat, transform)
+    }
+}
+
 /// Boucle explicite : poll inputs → advance_fixed (pas fixe) → ticks → draw →
 /// present. Aucun timer chaîné (pas de cmds.after).
-fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+///
+/// Câblage souris : `poll_inputs_with` ne retourne pas `n` (limite de l'API
+/// vendor, non modifiable). Pour éviter de rejouer des événements périmés,
+/// le buffer est réinitialisé à des événements vides (`kind=0`) avant chaque
+/// poll ; après `poll_inputs_with`, on scanne les 32 entrées — les entrées
+/// au-delà du `n` réel sont `kind=0` et ignorées par `mouse_handle_event`.
+/// Pour une intégration qui a besoin du `n` exact, utiliser
+/// `sang.poll_window_mouse` (voir docs/API.md).
+fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let title = "SANG viewer — ${clip_name(state)}"
     let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     defer sh.close()
+    // Chemins GPU 3D (--gpu-3d / --gpu-skinning) : attache la passe 3D au host
+    // via le hook pre-pass générique. Le detach est inconditionnel en sortie de
+    // fonction : no-op si jamais attaché, et il doit précéder sh.close()
+    // (defers LIFO : déclaré après close, donc exécuté avant) car les objets
+    // GPU vivent sur le device du host.
+    if (state.gpu_3d || state.gpu_skinning) && !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_out("viewer: attache GPU 3D refusée (erreur ${sang.gpu_last_error()}) — repli sur le chemin 2D\n")
+        state.gpu_3d = false
+        state.gpu_skinning = false
+    }
+    defer sang.gpu_detach()
+    // R2 : build + upload UNIQUE du modèle GPU (sommets de bind uploadés une
+    // fois ; seules instances + palettes seront re-soumises par frame).
+    if state.gpu_skinning {
+        if state.rigged_scene is .Some(scene) {
+            // R6 : avec --textures, build TEXTURÉ (UVs réels + slots liés aux
+            // textures uploadées) ; sinon chemin R2 inchangé.
+            let outcome: Result<sang.GpuModelData, str> = if state.textures {
+                tex_build_rigged_path(scene, state.model_path)
+            } else {
+                try {
+                    let d = sang.gpu_model_build(scene)?
+                    Result.Ok { value: d }
+                } catch {
+                    err => Result.Err { error: sang.glb_error_message(err) },
+                }
+            }
+            match outcome {
+                .Ok(data) => {
+                    state.gpu_model_id = sang.gpu_upload_model(data)
+                    if state.gpu_model_id == 0u64 {
+                        let _ = print_out("viewer: upload modèle GPU refusé (erreur ${sang.gpu_last_error()}) — repli 2D\n")
+                        state.gpu_skinning = false
+                    }
+                },
+                .Err(error) => {
+                    let _ = print_out("viewer: build modèle GPU — ${error} — repli 2D\n")
+                    state.gpu_skinning = false
+                },
+            }
+        } else if state.model is .Some(model) {
+            // R2b : legacy mono-primitive (Goblin / Giant / Fox).
+            // R6 : avec --textures, build TEXTURÉ legacy (matériau glTF parsé
+            // + UVs réels + slots) ; sinon chemin R2b inchangé.
+            let outcome: Result<sang.GpuModelData, str> = if state.textures {
+                tex_build_legacy_path(model, state.model_path)
+            } else {
+                try {
+                    let d = sang.gpu_model_build_legacy(model)?
+                    Result.Ok { value: d }
+                } catch {
+                    err => Result.Err { error: sang.glb_error_message(err) },
+                }
+            }
+            match outcome {
+                .Ok(data) => {
+                    state.gpu_model_id = sang.gpu_upload_model(data)
+                    if state.gpu_model_id == 0u64 {
+                        let _ = print_out("viewer: upload modèle GPU legacy refusé (erreur ${sang.gpu_last_error()}) — repli 2D\n")
+                        state.gpu_skinning = false
+                    }
+                },
+                .Err(error) => {
+                    let _ = print_out("viewer: build modèle GPU legacy — ${error} — repli 2D\n")
+                    state.gpu_skinning = false
+                },
+            }
+        } else {
+            state.gpu_skinning = false
+        }
+    }
+    // R2 : le modèle GPU est libéré explicitement en fin de fonction (AVANT
+    // les defers detach/close) — pas de defer sur state.gpu_model_id, mutant
+    // après la déclaration du defer.
 
     let scene = ui.Scene.new<Msg>(WINDOW_WIDTH, WINDOW_HEIGHT)
     ui.dispatch_with(mut scene, mut state, Msg.Init, draw, on)
@@ -267,8 +600,16 @@ fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHo
 
     loop {
         let loop_started = std.sys.Clock.now()
+        // Réinitialise le buffer à des événements vides pour que les entrées
+        // au-delà du `n` réel soient `kind=0` (ignorées par le scanner souris).
+        for i in 0..32u64 {
+            ev_buf[i] = empty_ev
+        }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
         if !sh.poll_inputs_with(16u64, mut into, mut scene, mut state, text, draw, on) { break }
+        // Extraction souris : scanne tout le buffer ; les entrées vides
+        // (kind=0) au-delà du `n` réel sont ignorées par mouse_handle_event.
+        state.mouse = sang.mouse_handle_events(state.mouse, into, 32u64)
         if scene.quit { break }
 
         // Pas fixe : advance_fixed puis ticks de simulation, sans timer chaîné.
@@ -278,14 +619,18 @@ fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHo
         for _ in 0..next.1.steps {
             if !state.engine.paused {
                 state.engine = sang.tick(mut state.engine)
-                state.model_time += sang.FIXED_DT
-                if state.clip_duration > 0.0f32 && state.model_time >= state.clip_duration {
-                    state.model_time -= state.clip_duration
+                if state.mode is .LegacyRigged || state.mode is .RiggedMulti {
+                    state.model_time += sang.FIXED_DT
+                    if state.clip_duration > 0.0f32 && state.model_time >= state.clip_duration {
+                        state.model_time -= state.clip_duration
+                    }
+                    state.dirty = true
                 }
-                state.dirty = true
             }
         }
-        if state.dirty { update_skinned(mut state) }
+        if state.dirty {
+            if state.mode is .LegacyRigged || state.mode is .RiggedMulti { update_skinned(mut state) }
+        }
         // L'animation avance hors du système de messages ui : invalider la
         // scène explicitement pour que la frame soit redessinée et présentée
         // (remplace la chaîne de timers du spike, sans cmds.after).
@@ -296,9 +641,30 @@ fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHo
         let triangle_count = scene.slab.shown.tris.len()
         if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
             state.engine.debug.present_attempts += 1u64
+            // Chemins GPU 3D : soumettre la scène à la passe 3D avant le present
+            // (qui l'encode via le hook pre-pass), et compter ses triangles pour
+            // les métriques.
+            let gpu_tris = 0u64
+            if state.gpu_3d {
+                submit_gpu_frame(state)
+                gpu_tris = sang.gpu_frame_stats().indices / 3u64
+            } else if state.gpu_skinning {
+                // R2 : begin_frame + N instances (poses/transforms/teintes
+                // différents) → UN draw instancié par type de modèle.
+                submit_skin_frame(state)
+            }
             let submit_us = sh.present(mut scene, kind, active)
             if submit_us > 0u64 {
-                state.engine.debug = sang.record_present(mut state.engine.debug, std.sys.Clock.now(), submit_us, triangle_count)
+                // R2 : compteurs de la passe lus APRÈS le present (les instances
+                // R2 persistent jusqu'au prochain begin_frame).
+                let counted = if state.gpu_skinning {
+                    sang.gpu_draw_stats().indices / 3u64
+                } else if state.gpu_3d {
+                    gpu_tris
+                } else {
+                    triangle_count
+                }
+                state.engine.debug = sang.record_present(mut state.engine.debug, std.sys.Clock.now(), submit_us, counted)
             }
         }
         let sample_at = std.sys.Clock.now()
@@ -307,7 +673,331 @@ fn run_window(mut state: ViewerState, max_run_ns: u64) -> u8 needs { ui.WindowHo
         state.engine.debug = sang.sample_gpu(mut state.engine.debug, sample_at)
         if max_run_ns > 0u64 && loop_started > started_at && loop_started - started_at >= max_run_ns { break }
     }
+    // R2 : libère le modèle GPU AVANT les defers (detach puis close) — les
+    // buffers vivent sur le device du host.
+    if state.gpu_model_id != 0u64 {
+        let _ = sang.gpu_free_model(state.gpu_model_id)
+        state.gpu_model_id = 0u64
+    }
     0u8
+}
+
+/// Résout un argument de clip (index numérique ou nom) en index de clip pour
+/// la scène riggée multi-primitive.
+fn resolve_rigged_clip(scene: sang.GlbRiggedScene, clip_arg: str) -> u64 fails { sang.GlbError } {
+    if clip_arg.is_empty() { return 0u64 }
+    let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(clip_arg)? } } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    if parsed is .Some(idx) { return idx }
+    sang.glb_rigged_scene_find_clip(scene, clip_arg)?
+}
+
+/// Résout un argument de clip pour le modèle legacy mono-primitive.
+fn resolve_legacy_clip(model: sang.GlbModel, clip_arg: str) -> u64 fails { sang.GlbError } {
+    if clip_arg.is_empty() { return 0u64 }
+    let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(clip_arg)? } } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    if parsed is .Some(idx) { return idx }
+    sang.glb_find_clip(model, clip_arg)?
+}
+
+/// Affiche les informations de picking pour un pixel écran donné :
+/// curseur, origine/direction du rayon monde, point d'intersection XZ et
+/// direction de dash depuis l'origine monde. Retourne true si le picking a
+/// produit un point XZ valide.
+fn print_pick_debug(cam: sang.OrthoCamera, sx: f32, sy: f32, width: f32, height: f32) -> bool needs { std.sys.Stdio } {
+    let ray = sang.pick_ray_ortho(cam, sx, sy, width, height)
+    let origin = ray.0
+    let dir = ray.1
+    let hit = sang.pick_xz(cam, sx, sy, width, height)
+    let dash = sang.pick_dash_direction(cam, sx, sy, width, height, math.Vec3.ZERO)
+    let out = "pick-debug: screen=(${sx}, ${sy}) viewport=${width}x${height}\n"
+    let out = "${out}  ray.origin=(${origin.x}, ${origin.y}, ${origin.z})\n"
+    let out = "${out}  ray.dir=(${dir.x}, ${dir.y}, ${dir.z})\n"
+    match hit {
+        .Some(p) => {
+            let out = "${out}  xz.hit=(${p.x}, ${p.y}, ${p.z})\n"
+            let out = "${out}  dash.dir=(${dash.x}, ${dash.y}, ${dash.z})\n"
+            let _ = print_out(out)
+            true
+        },
+        .None => {
+            let out = "${out}  xz.hit=None (rayon parallèle ou intersection derrière)\n"
+            let _ = print_out(out)
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture headless via la passe 3D GPU (--gpu-3d / --depth-demo)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum GpuCaptureKind {
+    DepthDemo
+    DepthDemoFlipped
+    RiggedScene
+    StaticScene
+    LegacySkinned
+}
+
+struct GpuCapture {
+    kind: GpuCaptureKind
+    rigged: Option<sang.GlbSkinnedRiggedScene>
+    statik: Option<sang.GlbStaticScene>
+    legacy: Option<sang.GlbSkinned>
+    transform: sang.ModelTransform
+    hud: bool
+}
+
+fn gpu_dist2(r: u64, g: u64, b: u64, rr: u64, rg: u64, rb: u64) -> u64 {
+    let dr = if r > rr { r - rr } else { rr - r }
+    let dg = if g > rg { g - rg } else { rg - g }
+    let db = if b > rb { b - rb } else { rb - b }
+    dr * dr + dg * dg + db * db
+}
+
+/// Classe de couleur d'un pixel sRGB : 0 = fond, 1 = rouge, 2 = vert, 3 = bleu,
+/// 4 = inconnu, 5 = jaune (quad HUD de --demo-hud). Références = les émissifs de
+/// la démo encodés sRGB par la target (fond = clear 0.015/0.020/0.045 linéaire).
+/// Seuil : distance² > 3600 (~60/canal).
+fn gpu_class_of(r: u64, g: u64, b: u64) -> u64 {
+    let d_bg = gpu_dist2(r, g, b, 33u64, 39u64, 60u64)
+    let d_r = gpu_dist2(r, g, b, 255u64, 63u64, 63u64)
+    let d_g = gpu_dist2(r, g, b, 63u64, 255u64, 63u64)
+    let d_b = gpu_dist2(r, g, b, 89u64, 149u64, 255u64)
+    let d_y = gpu_dist2(r, g, b, 255u64, 255u64, 0u64)
+    let best = d_bg
+    let class = 0u64
+    if d_r < best { best = d_r
+        class = 1u64 }
+    if d_g < best { best = d_g
+        class = 2u64 }
+    if d_b < best { best = d_b
+        class = 3u64 }
+    if d_y < best { best = d_y
+        class = 5u64 }
+    if best > 3600u64 { return 4u64 }
+    class
+}
+
+fn gpu_class_name(c: u64) -> str {
+    if c == 0u64 { return "background" }
+    if c == 1u64 { return "red" }
+    if c == 2u64 { return "green" }
+    if c == 3u64 { return "blue" }
+    if c == 5u64 { return "yellow" }
+    "unknown"
+}
+
+/// Lit les pixels de la dernière frame présentée (UN readback, à la demande —
+/// jamais par frame) et imprime les sondes + les comptes par classe de couleur.
+/// Rend vrai si toutes les sondes tombent sur leur classe attendue.
+fn print_gpu_probes(sh: ui.Window, probes: Vec<DemoProbe>) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let size = ui.Window.pixel_size(sh)
+    let w = size.w.to_u64()
+    let h = size.h.to_u64()
+    if w == 0u64 || h == 0u64 {
+        let _ = print_out("probes: cible sans pixels\n")
+        return false
+    }
+    let total = w * h * 4u64
+    let buf = std.buf.filled<u8>(total, 0u8)
+    let sl: [u8] = std.buf.slice_u8_mut(mut buf, 0u64, total)
+    let n = ui.Window.read_pixels(sh, mut sl)
+    if n < total {
+        let _ = print_out("probes: read_pixels incomplet (${n} < ${total})\n")
+        return false
+    }
+    let all_ok = true
+    for p in probes {
+        if p.x >= w || p.y >= h {
+            let _ = print_out("probe ${p.name} (${p.x}, ${p.y}) HORS CIBLE ${w}x${h} MISMATCH\n")
+            all_ok = false
+            continue
+        }
+        let off = (p.y * w + p.x) * 4u64
+        // read_pixels rend du BGRA8 sRGB serré.
+        let b = buf[off].to_u64()
+        let g = buf[off + 1u64].to_u64()
+        let r = buf[off + 2u64].to_u64()
+        let class = gpu_class_of(r, g, b)
+        let ok = class == p.expect
+        if !ok { all_ok = false }
+        let verdict = if ok { "ok" } else { "MISMATCH" }
+        let _ = print_out("probe ${p.name} (${p.x}, ${p.y}) rgb=(${r}, ${g}, ${b}) class=${gpu_class_name(class)} expect=${gpu_class_name(p.expect)} ${verdict}\n")
+    }
+    // Comptes par classe sur toute l'image (preuve d'occultation indépendante de
+    // l'ordre de soumission : comparer deux runs --depth-demo / --flip-order).
+    let counts = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let px = 0u64
+    while px < w * h {
+        let off = px * 4u64
+        let class = gpu_class_of(buf[off + 2u64].to_u64(), buf[off + 1u64].to_u64(), buf[off].to_u64())
+        counts[class] += 1u64
+        px += 1u64
+    }
+    for c in 0..6u64 {
+        let _ = print_out("count ${gpu_class_name(c)} ${counts[c]}\n")
+    }
+    let verdict = if all_ok { "ok" } else { "FAILED" }
+    let _ = print_out("probes result: ${verdict}\n")
+    all_ok
+}
+
+/// Soumet un quad UI jaune (24,24 + 120x40 pt) via le `present_frame` du host —
+/// le même chemin que n'importe quel HUD ui — PENDANT que la passe 3D est armée.
+/// Preuve de composition : la passe UI s'encode après la passe 3D (loadOp Load)
+/// sur la même target, donc le quad doit apparaître au-dessus de la 3D.
+fn present_hud_quad(sh: ui.Window) needs { ui.WindowHost } {
+    let host = ui.Window.host_handle(sh)
+    if host == 0u64 { return }
+    let quads: Vec<ui.engine.QuadInst> = Vec.with_capacity<ui.engine.QuadInst>(1u64)
+    quads.push(ui.engine.quad(
+        ui.Rect.new(24.0f32, 24.0f32, 120.0f32, 40.0f32),
+        ui.Rect.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        ui.engine.QUAD_RECT,
+        0u32,
+        0.0f32,
+        0.0f32,
+        ui.Color { r: 1.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32 },
+        ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+    ))
+    let no_tris: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(0u64)
+    let no_icons: Vec<ui.engine.IconRun> = Vec.with_capacity<ui.engine.IconRun>(0u64)
+    let no_runs: Vec<ui.engine.TextRun> = Vec.with_capacity<ui.engine.TextRun>(0u64)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let no_strokes: Vec<ui.engine.StrokeInst> = Vec.with_capacity<ui.engine.StrokeInst>(0u64)
+    let no_images: Vec<ui.engine.ImageInst> = Vec.with_capacity<ui.engine.ImageInst>(0u64)
+    let no_clips: Vec<ui.engine.ClipRect> = Vec.with_capacity<ui.engine.ClipRect>(0u64)
+    let _ = ui.WindowHost.present_frame(host, quads.view_of(), no_tris.view_of(), no_icons.view_of(), no_runs.view_of(), no_text.view_of(), no_strokes.view_of(), no_images.view_of(), no_clips.view_of(), 1u64, 0u64)
+}
+
+/// Ouvre une cible headless GPU, attache la passe 3D, soumets `frames` frames via
+/// le present ui habituel (la passe 3D s'encode toute seule avant la passe UI),
+/// puis capture le PNG et les sondes. detach AVANT close (defers LIFO).
+fn run_gpu_headless_capture(title: str, png_path: str, frames: u64, width: f32, height: f32, vp: math.Mat4, eye: math.Vec3, cap: GpuCapture, probes: Vec<DemoProbe>) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let sh = ui.Window.open(width, height, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        let _ = print_out("viewer: capture GPU — ouverture de la cible headless refusée\n")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_out("viewer: capture GPU — attache refusée (erreur ${sang.gpu_last_error()})\n")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let demo_meshes: Vec<DemoMesh> = Vec.with_capacity<DemoMesh>(0u64)
+    let demo_mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(0u64)
+    if cap.kind is .DepthDemo || cap.kind is .DepthDemoFlipped {
+        demo_meshes = depth_demo_meshes()
+        demo_mats = depth_demo_materials()
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let i = 0u64
+    while i < frames {
+        sang.gpu_begin_frame()
+        sang.gpu_set_view_proj(vp)
+        sang.gpu_set_eye(eye)
+        sang.gpu_set_light_dir(math.Vec3.new(0.4f32, 0.8f32, 0.6f32))
+        let submitted = 0u64
+        match cap.kind {
+            .DepthDemo => {
+                let c = depth_demo_clear()
+                sang.gpu_set_clear_color(c.0, c.1, c.2, c.3)
+                let _ = sang.gpu_set_materials(demo_mats.view_of())
+                for m in demo_meshes {
+                    if sang.gpu_submit_mesh(m.verts.view_of(), m.indices.view_of(), sang.GPU_KEEP_MATERIAL) { submitted += 1u64 }
+                }
+            },
+            .DepthDemoFlipped => {
+                let c = depth_demo_clear()
+                sang.gpu_set_clear_color(c.0, c.1, c.2, c.3)
+                let _ = sang.gpu_set_materials(demo_mats.view_of())
+                // Ordre de soumission inversé : bleu, vert, rouge.
+                for ix in 0..demo_meshes.len() {
+                    let m = demo_meshes[demo_meshes.len() - 1u64 - ix]
+                    if sang.gpu_submit_mesh(m.verts.view_of(), m.indices.view_of(), sang.GPU_KEEP_MATERIAL) { submitted += 1u64 }
+                }
+            },
+            .RiggedScene => {
+                if cap.rigged is .Some(scene) { submitted = sang.gpu_submit_rigged_scene(scene, cap.transform) }
+            },
+            .StaticScene => {
+                if cap.statik is .Some(scene) { submitted = sang.gpu_submit_static_scene(scene, cap.transform) }
+            },
+            .LegacySkinned => {
+                if cap.legacy is .Some(skinned) {
+                    let mat = sang.GpuMaterial {
+                        base_color: math.Vec4.new(0.55f32, 0.68f32, 0.78f32, 1.0f32),
+                        emissive: math.Vec4.ZERO,
+                        metallic: 0.0f32,
+                        roughness: 0.8f32,
+                    }
+                    if sang.gpu_submit_skinned(skinned, mat, cap.transform) { submitted = 1u64 }
+                }
+            },
+        }
+        let _ = submitted
+        if cap.hud {
+            present_hud_quad(sh)
+        } else {
+            let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        }
+        i += 1u64
+    }
+    let stats = sang.gpu_frame_stats()
+    let _ = print_out("gpu.stats frames_rendered=${stats.frames_rendered} gpu_ready=${stats.gpu_ready} last_error=${sang.gpu_last_error()}\n")
+    if stats.frames_rendered == 0u64 || stats.gpu_ready == 0u64 {
+        let _ = print_out("viewer: capture GPU — la passe 3D n'a rendu aucune frame\n")
+        return 4u8
+    }
+    if !png_path.is_empty() {
+        if !ui.Window.screenshot(sh, png_path) {
+            let _ = print_out("viewer: capture GPU — échec de l'écriture PNG ${png_path}\n")
+            return 5u8
+        }
+        let _ = print_out("viewer: PNG GPU écrit — ${png_path}\n")
+    }
+    if probes.len() > 0u64 {
+        if !print_gpu_probes(sh, probes) { return 6u8 }
+    }
+    0u8
+}
+
+/// Point d'entrée --depth-demo : géométrique synthétique de preuve via la passe
+/// GPU headless, PNG + sondes de pixels. `--flip-order` inverse la soumission ;
+/// `--demo-hud` ajoute un quad UI jaune composé au-dessus de la 3D.
+fn run_depth_demo(png_path: str, frames: u64, flip_order: bool, hud: bool) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let W = 640.0f32
+    let H = 480.0f32
+    let cam = depth_demo_camera()
+    let vp = sang.view_projection(cam, W, H)
+    let probes = depth_demo_probes(vp, W, H)
+    if hud {
+        probes.push(DemoProbe { name: "hud.quad", x: 34u64, y: 34u64, expect: 5u64 })
+    }
+    let kind = if flip_order { GpuCaptureKind.DepthDemoFlipped } else { GpuCaptureKind.DepthDemo }
+    let cap = GpuCapture {
+        kind: kind,
+        rigged: Option.None,
+        statik: Option.None,
+        legacy: Option.None,
+        transform: sang.ModelTransform {},
+        hud: hud,
+    }
+    let title = if flip_order { "sang depth-demo (flip)" } else { "sang depth-demo" }
+    run_gpu_headless_capture(title, png_path, frames, W, H, vp, cam.eye, cap, probes)
 }
 
 pub fn main() -> u8 {
@@ -318,10 +1008,358 @@ pub fn main() -> u8 {
         let model_path = ""
         let clip_arg = ""
         let run_ms = 0u64
+        let headless_png = ""
+        let frames = 1u64
+        let gpu_3d = false
+        let gpu_skinning = false
+        // R6 : --textures (baseColorTexture embarquées, défault OFF).
+        let textures = false
+        // R6 D1 : modes de preuve d'exécution (0 = normal, 1 = activation
+        // tardive --textures-late, 2 = toggle OFF→ON --textures-toggle) ;
+        // exigent --textures --lineup-demo --hdr-pbr.
+        let tex_mode = 0u64
+        let instances = 1u64
+        let instances_set = false
+        let check_skin = false
+        let srgb_probe = false
+        let lineup_demo = false
+        let hdr_pbr = false
+        let hdr_resize = false
+        let hdr_lights = "all"
+        let hdr_exposure = 1.0f32
+        let hdr_debug = "final"
+        let shadows = false
+        let shadow_bias = 0.002f32
+        let shadow_normal_offset = 0.02f32
+        let shadow_size = 1024u64
+        let shadow_time = -1.0f32
+        let shadow_extents = 4.0f32
+        // R4B PCSS : mode (0=PCF défaut, 1=PCSS), softness, max_radius_texels.
+        let shadow_mode = 0u64
+        let shadow_softness = 0.01f32
+        let shadow_max_radius = 8.0f32
+        // R4B --shadow-lab : scène synthétique à géométrie connue (sans modèle).
+        let shadow_lab = false
+        let shadow_lab_height = 0.6f32
+        // R4B --gpu-timings : timestamps GPU réels à la demande (échantillonnage).
+        let gpu_timings = false
+        // Fix boucle HDR : auto-test de bout en bout des touches (post_event).
+        let hdr_self_test_keys = false
+        // R5 --bloom : bloom HDR dans le pre-pass (requiert --hdr-pbr,
+        // DÉSACTIVÉ par défaut). Seuil/knee/intensité configurables.
+        let bloom = false
+        let bloom_threshold = 1.0f32
+        let bloom_knee = 0.5f32
+        let bloom_intensity = 1.0f32
+        let depth_demo = false
+        let r1_tex_demo = false
+        let flip_order = false
+        let demo_hud = false
+        let pick_x = -1.0f32
+        let pick_y = -1.0f32
+        // R7/R8 : options étendues (headless --hdr-pbr, routées vers run_hdr_ext).
+        let hdr_ext_explicit = false
+        let hdr_env = false
+        let hdr_neon = false
+        let hdr_detail = false
+        let hdr_wet = false
+        let hdr_fog = false
+        let hdr_ortho = false
+        let hdr_static_path = ""
+        let hdr_ssao = false
+        let hdr_fxaa = false
+        let hdr_grade = false
+        let hdr_dither = false
+        let hdr_bloom_pyramid = false
+        let hdr_bloom_radius = 1.0f32
+        let hdr_env_intensity = 2.2f32
+        let hdr_neon_intensity = 4.0f32
+        let hdr_detail_scale = 3.0f32
+        let hdr_wetness = 0.40f32
+        let hdr_fog_density = 0.22f32
+        let hdr_ssao_radius = 0.5f32
+        let hdr_ssao_intensity = 1.0f32
+        let hdr_ssao_bias = 0.02f32
+        let hdr_fxaa_threshold = 0.05f32
+        let hdr_fxaa_subpix = 0.25f32
+        let hdr_grade_contrast = 1.12f32
+        let hdr_grade_saturation = 1.25f32
+        let hdr_grade_vignette = 0.35f32
+        let hdr_dither_strength = 1.0f32
+        let hdr_ext_w = 640.0f32
+        let hdr_ext_h = 480.0f32
+        // R9 : démonstrations FX (particules/rubans/décalques/découpe/silhouette).
+        let fx_demo = false
+        let fx_mode = "forms"
         let i = 0u64
         while i < args.len() {
             if args[i] == "--help" {
                 help = true
+            } else if args[i] == "--gpu-3d" {
+                gpu_3d = true
+            } else if args[i] == "--gpu-skinning" {
+                gpu_skinning = true
+            } else if args[i] == "--textures" {
+                textures = true
+            } else if args[i] == "--textures-late" {
+                tex_mode = 1u64
+            } else if args[i] == "--textures-toggle" {
+                tex_mode = 2u64
+            } else if args[i] == "--textures-r1-demo" {
+                r1_tex_demo = true
+            } else if args[i] == "--check-skin" {
+                check_skin = true
+            } else if args[i] == "--srgb-probe" {
+                srgb_probe = true
+            } else if args[i] == "--lineup-demo" {
+                lineup_demo = true
+            } else if args[i] == "--instances" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --instances attend un nombre\n")
+                    return 2u8
+                }
+                let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(args[i])? } } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --instances invalide\n")
+                    return 2u8
+                }
+                instances = parsed.unwrap_or(1u64)
+                instances_set = true
+                if instances == 0u64 || instances > 256u64 {
+                    let _ = print_out("viewer: --instances doit être dans 1..256\n")
+                    return 2u8
+                }
+            } else if args[i] == "--depth-demo" {
+                depth_demo = true
+            } else if args[i] == "--flip-order" {
+                flip_order = true
+            } else if args[i] == "--demo-hud" {
+                demo_hud = true
+            } else if args[i] == "--hdr-pbr" {
+                hdr_pbr = true
+            } else if args[i] == "--hdr-resize-demo" {
+                hdr_resize = true
+                hdr_pbr = true
+            } else if args[i] == "--hdr-lights" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-lights attend un preset (all|key|fill|rim|none|rim_moved)\n")
+                    return 2u8
+                }
+                hdr_lights = args[i].clone()
+            } else if args[i] == "--hdr-exposure" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-exposure attend un flottant\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --hdr-exposure invalide\n")
+                    return 2u8
+                }
+                hdr_exposure = parsed.unwrap_or(1.0f32)
+            } else if args[i] == "--hdr-debug" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-debug attend une vue (final|normal|albedo|depth|depth-ortho|emissive|metallic|roughness|shadow-map|shadow-vis)\n")
+                    return 2u8
+                }
+                hdr_debug = args[i].clone()
+            } else if args[i] == "--shadows" {
+                shadows = true
+            } else if args[i] == "--shadow-bias" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-bias attend un flottant\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-bias invalide\n")
+                    return 2u8
+                }
+                shadow_bias = parsed.unwrap_or(0.002f32)
+            } else if args[i] == "--shadow-normal-offset" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-normal-offset attend un flottant\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-normal-offset invalide\n")
+                    return 2u8
+                }
+                shadow_normal_offset = parsed.unwrap_or(0.02f32)
+            } else if args[i] == "--shadow-size" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-size attend un entier (256..4096)\n")
+                    return 2u8
+                }
+                let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(args[i])? } } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-size invalide\n")
+                    return 2u8
+                }
+                shadow_size = parsed.unwrap_or(1024u64)
+                if shadow_size < sang.GPU_SHADOW_SIZE_MIN || shadow_size > sang.GPU_SHADOW_SIZE_MAX {
+                    let _ = print_out("viewer: --shadow-size ${shadow_size} hors bornes [${sang.GPU_SHADOW_SIZE_MIN},${sang.GPU_SHADOW_SIZE_MAX}] — défaut ${sang.GPU_SHADOW_SIZE_DEFAULT} appliqué\n")
+                    shadow_size = sang.GPU_SHADOW_SIZE_DEFAULT
+                }
+            } else if args[i] == "--shadow-extents" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-extents attend un flottant (half-extents light camera)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-extents invalide\n")
+                    return 2u8
+                }
+                shadow_extents = parsed.unwrap_or(4.0f32)
+            } else if args[i] == "--shadow-pcss" {
+                // R4B : mode PCSS (blocker search + pénombre ortho + rayon
+                // variable). Défaut = PCF R4A inchangé. Requiert --shadows.
+                shadow_mode = sang.GPU_SHADOW_MODE_PCSS
+            } else if args[i] == "--shadow-lab" {
+                // R4B : scène lab synthétique à géométrie connue (sans modèle)
+                // pour mesurer la transition de pénombre PCSS sur GPU.
+                shadow_lab = true
+                shadows = true
+                hdr_pbr = true
+            } else if args[i] == "--gpu-timings" {
+                // R4B : timestamps GPU réels (QuerySet) échantillonnés pendant
+                // le run --hdr-pbr fenêtré. Fail explicite si non supporté.
+                gpu_timings = true
+                hdr_pbr = true
+            } else if args[i] == "--hdr-self-test-keys" {
+                // Fix boucle HDR : auto-test de bout en bout des contrôles
+                // fenêtrés — injecte Space/N/P/'a'/Échap via l'API host
+                // EXISTANTE post_event dans sa propre fenêtre et assert les
+                // transitions (chaîne post_event → poll → scanner →
+                // sang.hdr_loop_apply_key). S'utilise SANS --run-ms.
+                hdr_self_test_keys = true
+                hdr_pbr = true
+            } else if args[i] == "--bloom" {
+                // R5 : bloom HDR (bright pass + flou 2 échelles + composite
+                // du glow AVANT tonemap). Requiert --hdr-pbr. Défaut : off.
+                bloom = true
+            } else if args[i] == "--bloom-threshold" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --bloom-threshold attend un flottant (>= 0)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --bloom-threshold invalide\n")
+                    return 2u8
+                }
+                bloom_threshold = parsed.unwrap_or(1.0f32)
+            } else if args[i] == "--bloom-knee" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --bloom-knee attend un flottant (>= 0)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --bloom-knee invalide\n")
+                    return 2u8
+                }
+                bloom_knee = parsed.unwrap_or(0.5f32)
+            } else if args[i] == "--bloom-intensity" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --bloom-intensity attend un flottant (>= 0)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --bloom-intensity invalide\n")
+                    return 2u8
+                }
+                bloom_intensity = parsed.unwrap_or(1.0f32)
+            } else if args[i] == "--shadow-lab-height" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-lab-height attend un flottant (hauteur du plan occluder)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-lab-height invalide\n")
+                    return 2u8
+                }
+                shadow_lab_height = parsed.unwrap_or(0.6f32)
+            } else if args[i] == "--shadow-softness" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-softness attend un flottant (pénombre monde / distance receiver-blocker)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-softness invalide\n")
+                    return 2u8
+                }
+                shadow_softness = parsed.unwrap_or(0.01f32)
+            } else if args[i] == "--shadow-max-radius" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-max-radius attend un flottant (texels, >= 1)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-max-radius invalide\n")
+                    return 2u8
+                }
+                shadow_max_radius = parsed.unwrap_or(8.0f32)
+            } else if args[i] == "--shadow-time" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --shadow-time attend un flottant (secondes d'animation)\n")
+                    return 2u8
+                }
+                let parsed: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --shadow-time invalide\n")
+                    return 2u8
+                }
+                shadow_time = parsed.unwrap_or(-1.0f32)
             } else if args[i] == "--list-clips" {
                 list_clips = true
             } else if args[i] == "--model" {
@@ -357,6 +1395,330 @@ pub fn main() -> u8 {
                     let _ = print_out("viewer: --run-ms est limité à 3600000 ms\n")
                     return 2u8
                 }
+            } else if args[i] == "--headless-render" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --headless-render attend un chemin PNG\n")
+                    return 2u8
+                }
+                headless_png = args[i].clone()
+            } else if args[i] == "--frames" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --frames attend un nombre\n")
+                    return 2u8
+                }
+                let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(args[i])? } } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                if parsed is .None {
+                    let _ = print_out("viewer: --frames invalide\n")
+                    return 2u8
+                }
+                frames = parsed.unwrap_or(1u64)
+                if frames == 0u64 || frames > 1000u64 {
+                    let _ = print_out("viewer: --frames doit être dans 1..1000\n")
+                    return 2u8
+                }
+            } else if args[i] == "--pick-debug" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --pick-debug attend <x> <y>\n")
+                    return 2u8
+                }
+                let px: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --pick-debug attend <x> <y>\n")
+                    return 2u8
+                }
+                let py: Option<f32> = try { Option.Some { value: std.num.parse_f64(args[i])?.to_f32() } } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if px is .None || py is .None {
+                    let _ = print_out("viewer: --pick-debug coordonnées invalides\n")
+                    return 2u8
+                }
+                pick_x = px.unwrap_or(-1.0f32)
+                pick_y = py.unwrap_or(-1.0f32)
+            } else if args[i] == "--fx-demo" {
+                fx_demo = true
+            } else if args[i] == "--fx-mode" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --fx-mode attend un mode (forms|cutout_off|cutout_on|silhouette_on|readback|bench_off|bench_on)\n")
+                    return 2u8
+                }
+                fx_mode = args[i].clone()
+            } else if args[i] == "--hdr-env" {
+                hdr_env = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-neon" {
+                hdr_neon = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-detail" {
+                hdr_detail = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-wet" {
+                hdr_wet = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-fog" {
+                hdr_fog = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-ortho" {
+                hdr_ortho = true; hdr_ext_explicit = true
+            } else if args[i] == "--ssao" {
+                hdr_ssao = true; hdr_ext_explicit = true
+            } else if args[i] == "--fxaa" {
+                hdr_fxaa = true; hdr_ext_explicit = true
+            } else if args[i] == "--grade" {
+                hdr_grade = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-size" {
+                i += 1u64
+                if i + 1u64 >= args.len() {
+                    let _ = print_out("viewer: --hdr-size attend <largeur> <hauteur>\n")
+                    return 2u8
+                }
+                let pw: Option<u64> = try { Option.Some { value: std.num.parse_u64(args[i])? } } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                let ph: Option<u64> = try { Option.Some { value: std.num.parse_u64(args[i + 1u64])? } } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                if pw is .None || ph is .None {
+                    let _ = print_out("viewer: --hdr-size invalide\n")
+                    return 2u8
+                }
+                let ww = pw.unwrap_or(640u64)
+                let hh = ph.unwrap_or(480u64)
+                if ww < 16u64 || hh < 16u64 || ww > 4096u64 || hh > 4096u64 {
+                    let _ = print_out("viewer: --hdr-size doit être dans 16..4096\n")
+                    return 2u8
+                }
+                hdr_ext_w = ww.to_f32()
+                hdr_ext_h = hh.to_f32()
+                hdr_ext_explicit = true
+                i += 1u64
+            } else if args[i] == "--dither" {
+                hdr_dither = true; hdr_ext_explicit = true
+            } else if args[i] == "--hdr-static" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-static attend un fichier GLB statique\n")
+                    return 2u8
+                }
+                hdr_static_path = args[i].clone()
+                hdr_ext_explicit = true
+            } else if args[i] == "--bloom-quality" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --bloom-quality attend classic|pyramid\n")
+                    return 2u8
+                }
+                if args[i] == "pyramid" {
+                    hdr_bloom_pyramid = true
+                } else if args[i] == "classic" {
+                    hdr_bloom_pyramid = false
+                } else {
+                    let _ = print_out("viewer: --bloom-quality attend classic|pyramid\n")
+                    return 2u8
+                }
+                hdr_ext_explicit = true
+            } else if args[i] == "--hdr-env-intensity" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-env-intensity attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --hdr-env-intensity invalide\n")
+                    return 2u8
+                }
+                hdr_env_intensity = p.unwrap_or(2.2f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--hdr-neon-intensity" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-neon-intensity attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --hdr-neon-intensity invalide\n")
+                    return 2u8
+                }
+                hdr_neon_intensity = p.unwrap_or(4.0f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--hdr-detail-scale" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-detail-scale attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --hdr-detail-scale invalide\n")
+                    return 2u8
+                }
+                hdr_detail_scale = p.unwrap_or(3.0f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--hdr-wetness" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-wetness attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --hdr-wetness invalide\n")
+                    return 2u8
+                }
+                hdr_wetness = p.unwrap_or(0.40f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--hdr-fog-density" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --hdr-fog-density attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --hdr-fog-density invalide\n")
+                    return 2u8
+                }
+                hdr_fog_density = p.unwrap_or(0.22f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--ssao-radius" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --ssao-radius attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --ssao-radius invalide\n")
+                    return 2u8
+                }
+                hdr_ssao_radius = p.unwrap_or(0.5f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--ssao-intensity" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --ssao-intensity attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --ssao-intensity invalide\n")
+                    return 2u8
+                }
+                hdr_ssao_intensity = p.unwrap_or(1.0f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--ssao-bias" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --ssao-bias attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --ssao-bias invalide\n")
+                    return 2u8
+                }
+                hdr_ssao_bias = p.unwrap_or(0.02f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--fxaa-threshold" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --fxaa-threshold attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --fxaa-threshold invalide\n")
+                    return 2u8
+                }
+                hdr_fxaa_threshold = p.unwrap_or(0.05f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--fxaa-subpix" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --fxaa-subpix attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --fxaa-subpix invalide\n")
+                    return 2u8
+                }
+                hdr_fxaa_subpix = p.unwrap_or(0.25f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--grade-contrast" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --grade-contrast attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --grade-contrast invalide\n")
+                    return 2u8
+                }
+                hdr_grade_contrast = p.unwrap_or(1.12f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--grade-saturation" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --grade-saturation attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --grade-saturation invalide\n")
+                    return 2u8
+                }
+                hdr_grade_saturation = p.unwrap_or(1.25f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--grade-vignette" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --grade-vignette attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --grade-vignette invalide\n")
+                    return 2u8
+                }
+                hdr_grade_vignette = p.unwrap_or(0.35f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--bloom-radius" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --bloom-radius attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --bloom-radius invalide\n")
+                    return 2u8
+                }
+                hdr_bloom_radius = p.unwrap_or(1.0f32)
+                hdr_ext_explicit = true
+            } else if args[i] == "--dither-strength" {
+                i += 1u64
+                if i >= args.len() {
+                    let _ = print_out("viewer: --dither-strength attend un flottant\n")
+                    return 2u8
+                }
+                let p = hdr_parse_f32(args[i])
+                if p is .None {
+                    let _ = print_out("viewer: --dither-strength invalide\n")
+                    return 2u8
+                }
+                hdr_dither_strength = p.unwrap_or(1.0f32)
+                hdr_ext_explicit = true
             }
             i += 1u64
         }
@@ -364,13 +1726,562 @@ pub fn main() -> u8 {
             let _ = print_out(USAGE)
             return 0u8
         }
+        // R9 : démonstrations FX headless (le chemin HDR étendu reste intact
+        // sans --fx-demo ; --hdr-size pilote la taille de la fenêtre headless).
+        if fx_demo {
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_fx_demo(fx_mode, model_path, headless_png, frames, hdr_ext_w, hdr_ext_h) }
+            return rc
+        }
+        // R7/R8 : chemin HDR étendu headless (flags explicites uniquement).
+        if hdr_ext_explicit {
+            if !hdr_pbr {
+                let _ = print_out("viewer: les options R7/R8 (--hdr-env/detail/wet/fog/ortho/--hdr-static/--ssao/--fxaa/--grade/--dither/--bloom-quality) requièrent --hdr-pbr\n")
+                return 2u8
+            }
+            if headless_png.is_empty() {
+                let _ = print_out("viewer: les options R7/R8 requièrent --headless-render <png> (chemin étendu headless)\n")
+                return 2u8
+            }
+            if hdr_bloom_pyramid && !bloom {
+                let _ = print_out("viewer: --bloom-quality pyramid requiert --bloom\n")
+                return 2u8
+            }
+            let base = hdr_ext_default()
+            let cfg = HdrExtConfig {
+                env: hdr_env,
+                neon: hdr_neon,
+                detail: hdr_detail,
+                wet: hdr_wet,
+                fog: hdr_fog,
+                ortho: hdr_ortho,
+                ssao: hdr_ssao,
+                fxaa: hdr_fxaa,
+                grade: hdr_grade,
+                dither: hdr_dither,
+                bloom_pyramid: hdr_bloom_pyramid,
+                bloom_radius: hdr_bloom_radius,
+                static_path: hdr_static_path.clone(),
+                env_intensity: hdr_env_intensity,
+                env_sky: base.env_sky,
+                env_horizon: base.env_horizon,
+                env_ground: base.env_ground,
+                neon_color: base.neon_color,
+                neon_dir: base.neon_dir,
+                neon_intensity: hdr_neon_intensity,
+                neon_sharpness: base.neon_sharpness,
+                detail_a: base.detail_a,
+                detail_r: base.detail_r,
+                detail_n: base.detail_n,
+                detail_scale: hdr_detail_scale,
+                wetness: hdr_wetness,
+                fog_color: base.fog_color,
+                fog_density: hdr_fog_density,
+                fog_start: base.fog_start,
+                fog_end: base.fog_end,
+                fog_base: base.fog_base,
+                fog_falloff: base.fog_falloff,
+                ssao_radius: hdr_ssao_radius,
+                ssao_intensity: hdr_ssao_intensity,
+                ssao_bias: hdr_ssao_bias,
+                fxaa_threshold: hdr_fxaa_threshold,
+                fxaa_subpix: hdr_fxaa_subpix,
+                grade_contrast: hdr_grade_contrast,
+                grade_saturation: hdr_grade_saturation,
+                grade_vignette: hdr_grade_vignette,
+                grade_shadows: base.grade_shadows,
+                grade_highlights: base.grade_highlights,
+                dither_strength: hdr_dither_strength,
+            }
+            let shadow_cfg = HdrShadowConfig {
+                enabled: shadows,
+                bias: shadow_bias,
+                normal_offset: shadow_normal_offset,
+                size: shadow_size,
+                time_override: shadow_time,
+                extents: shadow_extents,
+                mode: shadow_mode,
+                softness: shadow_softness,
+                max_radius: shadow_max_radius,
+            }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_hdr_ext(model_path, clip_arg, headless_png, frames, hdr_lights, hdr_exposure, hdr_debug_view_of(hdr_debug), shadow_cfg, bloom, bloom_threshold, bloom_knee, bloom_intensity, cfg, hdr_ext_w, hdr_ext_h, gpu_timings) }
+            return rc
+        }
+        // --depth-demo ne requiert aucun modèle : géométrique synthétique de
+        // preuve via la passe 3D GPU headless (PNG + sondes de pixels).
+        if depth_demo {
+            let png = if headless_png.is_empty() { "out/depth-demo.png" } else { headless_png.clone() }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_depth_demo(png, frames, flip_order, demo_hud) }
+            return rc
+        }
+        // R6 R4/R5 : --textures-r1-demo ne requiert aucun modèle — démo du
+        // chemin R1 (forward) TEXTURÉ via gpu_set_material_textures (PNG +
+        // sondes de pixels : orientation V, wrap REPEAT/CLAMP, LOD/mipmaps,
+        // texture × facteur, fallback slot NONE). Avec --textures les sondes
+        // doivent passer (rc 0) ; sans lui, run A/B de contrôle (rc 6).
+        if r1_tex_demo {
+            let png = if headless_png.is_empty() { "out/r1-tex-demo.png" } else { headless_png.clone() }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_r1_tex_demo(png, frames, textures) }
+            return rc
+        }
+        // --srgb-probe ne requiert aucun modèle : 0.5 linéaire → ≈188 sur les
+        // chemins R1 et R2 (target sRGB du host).
+        if srgb_probe {
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_srgb_probe() }
+            return rc
+        }
+        // R4B --shadow-lab ne requiert aucun modèle : scène synthétique à
+        // géométrie connue (sol + plan suspendu à hauteur connue) pour mesurer
+        // la transition de pénombre PCSS sur GPU vs Python.
+        if shadow_lab {
+            let lab_cfg = HdrShadowConfig {
+                enabled: true,
+                bias: shadow_bias,
+                normal_offset: shadow_normal_offset,
+                size: shadow_size,
+                time_override: -1.0f32,
+                extents: shadow_extents,
+                mode: shadow_mode,
+                softness: shadow_softness,
+                max_radius: shadow_max_radius,
+            }
+            let png = if headless_png.is_empty() { "out/shadow-lab.png" } else { headless_png.clone() }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_shadow_lab(shadow_lab_height, lab_cfg, png) }
+            return rc
+        }
+        // --lineup-demo ne requiert pas --model : scène de preuve multi-types
+        // (1 Cyborg + mobs Goblin/Fox/Giant) chargée depuis les assets
+        // versionnés. --instances N = N mobs PAR TYPE legacy (défaut 4).
+        // Avec --headless-render <png> : capture headless ; sinon fenêtré
+        // (--run-ms <n> pour borner la boucle, 5 s par défaut).
+        // R6 D1 : les modes de preuve exigent --textures + --lineup-demo + --hdr-pbr.
+        if tex_mode != 0u64 && !(textures && lineup_demo && hdr_pbr) {
+            let _ = print_out("viewer: --textures-late/--textures-toggle requiert --textures --lineup-demo --hdr-pbr\n")
+            return 2u8
+        }
+        if lineup_demo {
+            let mobs = if instances_set { instances } else { 4u64 }
+            let headless = !headless_png.is_empty()
+            let png = if headless { headless_png.clone() } else { "" }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_lineup(png, frames, mobs, run_ms, headless, hdr_pbr, hdr_debug_view_of(hdr_debug), textures, tex_mode) }
+            return rc
+        }
         if model_path.is_empty() {
             let _ = print_out(USAGE)
             return 2u8
         }
 
-        // Chargement du modèle.
-        let outcome = sang.load_model_result(model_path)
+        // Inspection d'abord : déterminer le mode de chargement.
+        let file = try { sang.glb_load_file(model_path)? } catch {
+            err => {
+                let _ = print_out("viewer: erreur de lecture: ${sang.glb_error_message(err)}\n")
+                return 1u8
+            },
+        }
+        let info = try { sang.glb_info(file)? } catch {
+            err => {
+                let _ = print_out("viewer: erreur d'inspection: ${sang.glb_error_message(err)}\n")
+                return 1u8
+            },
+        }
+        let has_skin = info.skin_count > 0u64
+        let has_anims = info.animation_count > 0u64
+        let multi_mesh = info.mesh_count > 1u64
+        let mode: LoadMode = if !has_skin || !has_anims {
+            .Static
+        } else if multi_mesh {
+            .RiggedMulti
+        } else {
+            .LegacyRigged
+        }
+        // R2/R2b : --gpu-skinning / --check-skin exigent une scène riggée
+        // (multi-primitives OU legacy mono-primitive Goblin/Giant/Fox).
+        if (gpu_skinning || check_skin) && !(mode is .RiggedMulti) && !(mode is .LegacyRigged) {
+            let _ = print_out("viewer: --gpu-skinning/--check-skin requièrent une scène riggée (multi-primitives ou legacy mono-primitive)\n")
+            return 2u8
+        }
+        // R3A : --hdr-pbr / --hdr-resize-demo exigent une scène riggée
+        // MULTI-primitives (le modèle est soumis comme modèle R2 ; le sol et
+        // le billboard émissif sont soumis en R1 par la démo).
+        if hdr_pbr && !(mode is .RiggedMulti) {
+            let _ = print_out("viewer: --hdr-pbr requiert une scène riggée multi-primitives (ex. assets/models/cyborg-rig.glb)\n")
+            return 2u8
+        }
+        if shadows && !hdr_pbr {
+            let _ = print_out("viewer: --shadows requiert --hdr-pbr (shadow map dans le chemin deferred R3A)\n")
+            return 2u8
+        }
+        if bloom && !hdr_pbr {
+            let _ = print_out("viewer: --bloom requiert --hdr-pbr (le glow lit hdr_color dans le chemin deferred R3A)\n")
+            return 2u8
+        }
+        // R6 : --textures exige un chemin GPU 3D (R2 forward ou R3A deferred).
+        if textures && !gpu_skinning && !hdr_pbr && !lineup_demo {
+            let _ = print_out("viewer: --textures requiert --gpu-skinning, --hdr-pbr ou --lineup-demo (chemin GPU 3D)\n")
+            return 2u8
+        }
+        let shadow_cfg = HdrShadowConfig {
+            enabled: shadows,
+            bias: shadow_bias,
+            normal_offset: shadow_normal_offset,
+            size: shadow_size,
+            time_override: shadow_time,
+            extents: shadow_extents,
+            mode: shadow_mode,
+            softness: shadow_softness,
+            max_radius: shadow_max_radius,
+        }
+        // R5 : config bloom de la démo (défauts = ceux du renderer C).
+        let bloom_cfg = HdrBloomConfig {
+            enabled: bloom,
+            threshold: bloom_threshold,
+            knee: bloom_knee,
+            intensity: bloom_intensity,
+        }
+        if hdr_resize {
+            let prefix = if headless_png.is_empty() { "out/hdr-resize" } else { headless_png.clone() }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_hdr_resize(model_path, clip_arg, prefix, shadow_cfg, bloom_cfg, textures) }
+            return rc
+        }
+        if hdr_pbr {
+            let hdr_debug_view = hdr_debug_view_of(hdr_debug)
+            if !headless_png.is_empty() {
+                let rc = provide { ui.WindowHost, sang.GpuHost } { run_hdr_headless(model_path, clip_arg, headless_png, frames, hdr_lights, hdr_exposure, hdr_debug_view, shadow_cfg, bloom_cfg, textures) }
+                return rc
+            }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_hdr_window(model_path, clip_arg, run_ms, hdr_lights, hdr_exposure, shadow_cfg, gpu_timings, hdr_self_test_keys, bloom_cfg, textures) }
+            return rc
+        }
+
+        // ------------------------------------------------------------------
+        // Mode statique : scène multi-mesh sans skin ni animation.
+        // ------------------------------------------------------------------
+        if mode is .Static {
+            let scene = try { sang.glb_load_scene(file)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de scène statique: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            if list_clips {
+                let _ = print_out("clips (0): scène statique — ${scene.primitives.len()} primitives, ${scene.triangle_count} triangles, ${scene.info.material_count} matériaux\n")
+                return 0u8
+            }
+            if !clip_arg.is_empty() {
+                let _ = print_out("viewer: ce GLB statique n'a pas de clip d'animation\n")
+                return 1u8
+            }
+            // Capture GPU 3D (--gpu-3d --headless-render) : la même passe 3D que
+            // le chemin fenêtré, rendue headless (PNG via Window.screenshot).
+            if !headless_png.is_empty() && gpu_3d {
+                let bounds = try { sang.glb_scene_bounds(scene)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de bounds: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                let lo = bounds.0
+                let hi = bounds.1
+                let center = lo.add(hi).scale(0.5f32)
+                let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+                let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+                let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+                let cam = sang.ortho_camera(
+                    center.add(dir.scale(e * 4.0f32)),
+                    center,
+                    math.Vec3.Y,
+                    e * 0.75f32,
+                    e * 0.01f32,
+                    e * 100.0f32,
+                )
+                let W = 640.0f32
+                let H = 480.0f32
+                let vp = sang.ortho_view_projection(cam, W, H)
+                let no_probes: Vec<DemoProbe> = Vec.with_capacity<DemoProbe>(0u64)
+                let cap = GpuCapture {
+                    kind: GpuCaptureKind.StaticScene,
+                    rigged: Option.None,
+                    statik: Option.Some { value: scene },
+                    legacy: Option.None,
+                    transform: sang.ModelTransform {},
+                    hud: false,
+                }
+                let rc = provide { ui.WindowHost, sang.GpuHost } { run_gpu_headless_capture("sang static gpu", headless_png, frames, W, H, vp, cam.eye, cap, no_probes) }
+                return rc
+            }
+            // Headless render statique.
+            if !headless_png.is_empty() {
+                let bounds = try { sang.glb_scene_bounds(scene)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de bounds: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                let lo = bounds.0
+                let hi = bounds.1
+                let center = lo.add(hi).scale(0.5f32)
+                let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+                let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+                let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+                let cam = sang.ortho_camera(
+                    center.add(dir.scale(e * 4.0f32)),
+                    center,
+                    math.Vec3.Y,
+                    e * 0.75f32,
+                    e * 0.01f32,
+                    e * 100.0f32,
+                )
+                let W = 640u64
+                let H = 480u64
+                let tris = sang.glb_scene_triangles_ortho(scene, cam, W.to_f32(), H.to_f32(), sang.ModelTransform {}, true)
+                let pixels = sang.rasterize_triangles_rgb(tris, W, H, 0.015f32, 0.020f32, 0.045f32)
+                let png = sang.encode_png_rgb(W, H, pixels.view_of())
+                try { std.sys.Fs.write(headless_png, png)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur d'écriture PNG: ${std.text.show(err)}\n")
+                        return 1u8
+                    },
+                }
+                let _ = print_out("viewer: headless PNG écrit — ${headless_png} (${tris.len()} triangles, ${W}x${H})\n")
+                return 0u8
+            }
+            let cam = try { framing_scene_camera(scene)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de cadrage: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            if pick_x >= 0.0f32 {
+                let _ = print_pick_debug(cam, pick_x, pick_y, WINDOW_WIDTH, WINDOW_HEIGHT)
+                return 0u8
+            }
+            let state = ViewerState {
+                engine: sang.EngineState {},
+                mode: .Static,
+                model: Option.None,
+                scene: Option.Some { value: scene },
+                rigged_scene: Option.None,
+                skinned: Option.None,
+                skinned_rigged: Option.None,
+                mouse: sang.mouse_state_init(),
+                clip_index: 0u64,
+                clip_duration: 0.0f32,
+                model_time: 0.0f32,
+                dirty: false,
+                model_error: "",
+                cam: cam,
+                position: math.Vec3.ZERO,
+                yaw: 0.0f32,
+                tint_index: 0u64,
+                follow: false,
+                gpu_3d: gpu_3d,
+                gpu_skinning: false,
+                gpu_model_id: 0u64,
+                instances: 1u64,
+                skin_lo: math.Vec3.ZERO,
+                skin_hi: math.Vec3.ZERO,
+            }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_window(mut state, run_ms * 1_000_000u64) }
+            if run_ms > 0u64 {
+                let d = state.engine.debug
+                let _ = print_out("viewer: fin — mode=static presents=${d.total_presents} attempts=${d.present_attempts} ticks=${state.engine.tick} triangles=${d.triangles}\n")
+            }
+            return rc
+        }
+
+        // ------------------------------------------------------------------
+        // Mode riggé multi-mesh/multi-primitives (NOUVEAU).
+        // ------------------------------------------------------------------
+        if mode is .RiggedMulti {
+            // N2 : chargement historique hors --textures, texturé strict avec.
+            let scene = try { if textures { sang.glb_load_rigged_scene_textured(file)? } else { sang.glb_load_rigged_scene(file)? } } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de scène riggée: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            if list_clips {
+                let clips = sang.glb_rigged_scene_clips(scene)
+                let out = "clips (${clips.len()}): ${scene.primitives.len()} primitives, ${scene.triangle_count} triangles, ${scene.info.material_count} matériaux, ${scene.skin_joints.len()} joints\n"
+                for c in clips {
+                    out = "${out}${c.index}: ${c.name} (${c.duration} s, ${c.channel_count} canaux)\n"
+                }
+                let _ = print_out(out)
+                return 0u8
+            }
+            let clip_index = try { resolve_rigged_clip(scene, clip_arg)? } catch {
+                err => {
+                    let _ = print_out("viewer: clip introuvable: ${clip_arg} (${sang.glb_error_message(err)})\n")
+                    return 1u8
+                },
+            }
+            if clip_index >= scene.animations.len() {
+                let _ = print_out("viewer: index de clip ${clip_index} hors limites (${scene.animations.len()} clips)\n")
+                return 1u8
+            }
+            // R2 --check-skin : équivalence GPU vs CPU par readback compute.
+            if check_skin {
+                let rc = provide { ui.WindowHost, sang.GpuHost } { run_check_skin(scene, clip_index, 5u64) }
+                return rc
+            }
+            // R2 --gpu-skinning --headless-render : N instances dans UN draw
+            // instancié, PNG + compteurs draw_stats vérifiés.
+            if !headless_png.is_empty() && gpu_skinning {
+                let rc = provide { ui.WindowHost, sang.GpuHost } { run_skin_headless(scene, file, clip_index, headless_png, frames, instances, textures) }
+                return rc
+            }
+            // Capture GPU 3D (--gpu-3d --headless-render) : skinning CPU existant
+            // qui alimente la passe 3D GPU (même passe que le chemin fenêtré).
+            if !headless_png.is_empty() && gpu_3d {
+                let W = 640.0f32
+                let H = 480.0f32
+                let t = 0.0f32
+                if frames > 1u64 {
+                    let dur = scene.animations[clip_index].duration
+                    if dur > 0.0f32 { t = dur * 0.5f32 }
+                }
+                let pose = try { sang.glb_rigged_scene_pose_clip_at(scene, clip_index, t)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de pose: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                let skinned = try { sang.glb_rigged_scene_skin(scene, pose)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de skinning: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                let cam = try { framing_rigged_camera(skinned)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de cadrage: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                let vp = sang.ortho_view_projection(cam, W, H)
+                let no_probes: Vec<DemoProbe> = Vec.with_capacity<DemoProbe>(0u64)
+                let cap = GpuCapture {
+                    kind: GpuCaptureKind.RiggedScene,
+                    rigged: Option.Some { value: skinned },
+                    statik: Option.None,
+                    legacy: Option.None,
+                    transform: sang.ModelTransform {},
+                    hud: false,
+                }
+                let rc = provide { ui.WindowHost, sang.GpuHost } { run_gpu_headless_capture("sang rigged gpu", headless_png, frames, W, H, vp, cam.eye, cap, no_probes) }
+                return rc
+            }
+            // Headless render riggé multi-primitives.
+            if !headless_png.is_empty() {
+                let W = 640u64
+                let H = 480u64
+                let t = 0.0f32
+                if frames > 1u64 {
+                    let dur = scene.animations[clip_index].duration
+                    if dur > 0.0f32 { t = dur * 0.5f32 }
+                }
+                let png = try { sang.render_rigged_scene_png(scene, clip_index, t, W, H)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de rendu headless: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                try { std.sys.Fs.write(headless_png, png)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur d'écriture PNG: ${std.text.show(err)}\n")
+                        return 1u8
+                    },
+                }
+                let clip_name = scene.animations[clip_index].name.clone()
+                let _ = print_out("viewer: headless PNG écrit — ${headless_png} (clip=${clip_index}:${clip_name} t=${t}s ${W}x${H})\n")
+                return 0u8
+            }
+            // Pose initiale + caméra cadrée.
+            let pose0 = try { sang.glb_rigged_scene_pose_clip_at(scene, clip_index, 0.0f32)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de pose: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            let skinned0 = try { sang.glb_rigged_scene_skin(scene, pose0)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de skinning: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            let cam = try { framing_rigged_camera(skinned0)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de cadrage: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            // R2 --gpu-skinning fenêtré : caméra cadrée sur la grille
+            // d'instances + bounds du modèle pour le placement.
+            let skin_lo = math.Vec3.ZERO
+            let skin_hi = math.Vec3.ZERO
+            if gpu_skinning {
+                let b = try { sang.glb_skinned_rigged_scene_bounds(skinned0)? } catch {
+                    err => {
+                        let _ = print_out("viewer: erreur de bounds: ${sang.glb_error_message(err)}\n")
+                        return 1u8
+                    },
+                }
+                skin_lo = b.0
+                skin_hi = b.1
+                cam = skin_grid_camera(b.0, b.1, instances)
+            }
+            if pick_x >= 0.0f32 {
+                let _ = print_pick_debug(cam, pick_x, pick_y, WINDOW_WIDTH, WINDOW_HEIGHT)
+                return 0u8
+            }
+            let clip_duration = scene.animations[clip_index].duration
+            let state = ViewerState {
+                engine: sang.EngineState {},
+                mode: .RiggedMulti,
+                model: Option.None,
+                scene: Option.None,
+                rigged_scene: Option.Some { value: scene },
+                skinned: Option.None,
+                skinned_rigged: Option.Some { value: skinned0 },
+                mouse: sang.mouse_state_init(),
+                clip_index: clip_index,
+                clip_duration: clip_duration,
+                model_time: 0.0f32,
+                dirty: false,
+                model_error: "",
+                cam: cam,
+                position: math.Vec3.ZERO,
+                yaw: 0.0f32,
+                tint_index: 0u64,
+                follow: false,
+                gpu_3d: gpu_3d,
+                gpu_skinning: gpu_skinning,
+                gpu_model_id: 0u64,
+                instances: instances,
+                skin_lo: skin_lo,
+                skin_hi: skin_hi,
+                textures: textures,
+                model_path: model_path,
+            }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_window(mut state, run_ms * 1_000_000u64) }
+            if run_ms > 0u64 {
+                let d = state.engine.debug
+                let _ = print_out("viewer: fin — mode=rigged-multi presents=${d.total_presents} attempts=${d.present_attempts} ticks=${state.engine.tick} triangles=${d.triangles} clip=${state.clip_index}\n")
+                // R2 : draw calls et octets de la dernière frame (compteurs CPU
+                // persistants, lisibles après detach).
+                if gpu_skinning {
+                    let st = provide { sang.GpuHost } { sang.gpu_draw_stats() }
+                    let _ = print_out("viewer: fin — gpu.skin draws=${st.draws} instances=${st.instances} bytes_frame=${st.bytes_frame} bytes_static=${st.bytes_static}\n")
+                }
+            }
+            return rc
+        }
+
+        // ------------------------------------------------------------------
+        // Mode riggé legacy mono-primitive (ancien chemin préservé).
+        // ------------------------------------------------------------------
+        // N2 : chargement HISTORIQUE hors --textures (pré-R6 exact), TEXTURÉ
+        // strict avec --textures (UV + baseColorTexture validés).
+        let outcome = if textures { sang.load_model_result_textured(model_path) } else { sang.load_model_result(model_path) }
         let model = match outcome {
             .Ok(m) => m,
             .Err(e) => {
@@ -389,29 +2300,86 @@ pub fn main() -> u8 {
             return 0u8
         }
 
-        // Sélection du clip : index numérique ou nom (nom complet exact, sinon
-        // suffixe unique après '|' — règles de sang.glb_find_clip).
-        let clip_index = 0u64
-        if !clip_arg.is_empty() {
-            let parsed: Option<u64> = try { Option.Some { value: std.num.parse_u64(clip_arg)? } } catch {
-                std.Malformed { .. } => Option.None,
-                std.Overflow { .. } => Option.None,
-            }
-            if parsed is .Some(idx) {
-                clip_index = idx
-            } else {
-                let found = try { sang.glb_find_clip(model, clip_arg)? } catch {
-                    err => {
-                        let _ = print_out("viewer: clip introuvable: ${clip_arg} (${sang.glb_error_message(err)})\n")
-                        return 1u8
-                    },
-                }
-                clip_index = found
-            }
+        let clip_index = try { resolve_legacy_clip(model, clip_arg)? } catch {
+            err => {
+                let _ = print_out("viewer: clip introuvable: ${clip_arg} (${sang.glb_error_message(err)})\n")
+                return 1u8
+            },
         }
         if clip_index >= model.animations.len() {
             let _ = print_out("viewer: index de clip ${clip_index} hors limites (${model.animations.len()} clips)\n")
             return 1u8
+        }
+        // R2b --check-skin legacy : équivalence GPU vs CPU par readback compute.
+        if check_skin {
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_check_skin_legacy(model, clip_index, 7u64) }
+            return rc
+        }
+        // R2b --gpu-skinning --headless-render legacy : N instances dans UN
+        // draw instancié, PNG + compteurs draw_stats vérifiés.
+        if !headless_png.is_empty() && gpu_skinning {
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_skin_headless_legacy(model, file, clip_index, headless_png, frames, instances, textures) }
+            return rc
+        }
+
+        // Capture GPU 3D (--gpu-3d --headless-render) sur le modèle legacy.
+        if !headless_png.is_empty() && gpu_3d {
+            let pose0 = try { sang.glb_pose_clip_at(model, clip_index, 0.0f32)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de pose: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            let skinned0 = try { sang.glb_skin(model, pose0)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de skinning: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            let cam = framing_camera(skinned0)
+            let W = 640.0f32
+            let H = 480.0f32
+            let vp = sang.ortho_view_projection(cam, W, H)
+            let no_probes: Vec<DemoProbe> = Vec.with_capacity<DemoProbe>(0u64)
+            let cap = GpuCapture {
+                kind: GpuCaptureKind.LegacySkinned,
+                rigged: Option.None,
+                statik: Option.None,
+                legacy: Option.Some { value: skinned0 },
+                transform: sang.ModelTransform {},
+                hud: false,
+            }
+            let rc = provide { ui.WindowHost, sang.GpuHost } { run_gpu_headless_capture("sang legacy gpu", headless_png, frames, W, H, vp, cam.eye, cap, no_probes) }
+            return rc
+        }
+        // Headless render legacy.
+        if !headless_png.is_empty() {
+            let pose0 = try { sang.glb_pose_clip_at(model, clip_index, 0.0f32)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de pose: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            let skinned0 = try { sang.glb_skin(model, pose0)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur de skinning: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            let cam = framing_camera(skinned0)
+            let W = 640u64
+            let H = 480u64
+            let tris = sang.glb_triangles_ortho(skinned0, cam, W.to_f32(), H.to_f32(), sang.ModelTransform {})
+            let pixels = sang.rasterize_triangles_rgb(tris, W, H, 0.015f32, 0.020f32, 0.045f32)
+            let png = sang.encode_png_rgb(W, H, pixels.view_of())
+            try { std.sys.Fs.write(headless_png, png)? } catch {
+                err => {
+                    let _ = print_out("viewer: erreur d'écriture PNG: ${std.text.show(err)}\n")
+                    return 1u8
+                },
+            }
+            let _ = print_out("viewer: headless PNG écrit — ${headless_png} (${tris.len()} triangles, ${W}x${H})\n")
+            return 0u8
         }
 
         // Pose initiale + caméra cadrée sur les bounds réels du modèle.
@@ -428,11 +2396,30 @@ pub fn main() -> u8 {
             },
         }
         let cam = framing_camera(skinned0)
+        // R2b --gpu-skinning legacy fenêtré : caméra cadrée sur la grille
+        // d'instances + bounds du modèle pour le placement.
+        let skin_lo = math.Vec3.ZERO
+        let skin_hi = math.Vec3.ZERO
+        if gpu_skinning {
+            let b = skin_skinned_bounds(skinned0)
+            skin_lo = b.0
+            skin_hi = b.1
+            cam = skin_grid_camera(b.0, b.1, instances)
+        }
+        if pick_x >= 0.0f32 {
+            let _ = print_pick_debug(cam, pick_x, pick_y, WINDOW_WIDTH, WINDOW_HEIGHT)
+            return 0u8
+        }
         let clip_duration = model.animations[clip_index].duration
         let state = ViewerState {
             engine: sang.EngineState {},
+            mode: .LegacyRigged,
             model: Option.Some { value: model },
+            scene: Option.None,
+            rigged_scene: Option.None,
             skinned: Option.Some { value: skinned0 },
+            skinned_rigged: Option.None,
+            mouse: sang.mouse_state_init(),
             clip_index: clip_index,
             clip_duration: clip_duration,
             model_time: 0.0f32,
@@ -443,11 +2430,25 @@ pub fn main() -> u8 {
             yaw: 0.0f32,
             tint_index: 0u64,
             follow: false,
+            gpu_3d: gpu_3d,
+            gpu_skinning: gpu_skinning,
+            gpu_model_id: 0u64,
+            instances: instances,
+            skin_lo: skin_lo,
+            skin_hi: skin_hi,
+            textures: textures,
+            model_path: model_path,
         }
-        let rc = provide { ui.WindowHost } { run_window(mut state, run_ms * 1_000_000u64) }
+        let rc = provide { ui.WindowHost, sang.GpuHost } { run_window(mut state, run_ms * 1_000_000u64) }
         if run_ms > 0u64 {
             let d = state.engine.debug
             let _ = print_out("viewer: fin — presents=${d.total_presents} attempts=${d.present_attempts} ticks=${state.engine.tick} triangles=${d.triangles} clip=${state.clip_index}\n")
+            // R2b : draw calls et octets de la dernière frame (compteurs CPU
+            // persistants, lisibles après detach).
+            if gpu_skinning {
+                let st = provide { sang.GpuHost } { sang.gpu_draw_stats() }
+                let _ = print_out("viewer: fin — gpu.skin draws=${st.draws} instances=${st.instances} bytes_frame=${st.bytes_frame} bytes_static=${st.bytes_static}\n")
+            }
         }
         rc
     }

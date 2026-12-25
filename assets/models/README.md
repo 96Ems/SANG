@@ -36,3 +36,16 @@ Le logo/marque Cesium incorporé au modèle est soumis à des conditions sépar�
   1 728 sommets → 576 triangles, 3 clips aux noms exacts Survey / Walk / Run.
 - **Taille :** 162 852 octets. Copie de `/tmp/Fox.glb` (SHA-256 comparé par
   `scripts/verify`).
+
+## cyborg-rig.glb
+
+- **Contenu :** Cyborg Bob riggé réel — 97 meshes / 97 primitives (1 par mesh),
+  1 skin de 48 articulations, 13 matériaux, 7 898 sommets, 3 950 triangles,
+  5 clips réels nommés `idle` / `walk` / `run` / `attack` / `death`.
+  JOINTS_0 (u8 VEC4) et WEIGHTS_0 (f32 VEC4) présents sur les 97 primitives.
+- **Origine :** prototype produit par le workstream Models (AssestFactory),
+  copié depuis `/tmp/cyborg-rig.glb`. Fixture versionnée dans SANG pour des
+  tests hermétiques (ne dépend pas du chemin AssestFactory changeant).
+- **SHA-256 :** `a1167dbe8622ddca8d434e8c576fdf3284d102dfb9194036c3499a72d535435f`
+- **Taille :** 608 216 octets.
+- **Licence/provenance amont :** à documenter par le projet Directive.

@@ -1,0 +1,547 @@
+namespace sang_viewer
+
+// ============================================================================
+// viewer/hdr_ext_demo.blood — chemin HDR étendu (lots R7 + R8) pour les
+// preuves headless : environnement analytique (IBL), détail procédural +
+// wetness (géométrie statique R1), brouillard, vue directionnelle ortho, SSAO
+// (perspective/ortho), bloom pyramide, FXAA, étalonnage, dithering.
+//
+// Utilisé UNIQUEMENT quand un flag R7/R8 est présent (main.blood route vers
+// run_hdr_ext). Sans ces flags, le chemin R3A/R4/R5 existant reste intact et
+// les références SHA-256 de scripts/verify restent valides.
+// ============================================================================
+
+struct HdrExtConfig {
+    env: bool
+    neon: bool
+    detail: bool
+    wet: bool
+    fog: bool
+    ortho: bool
+    ssao: bool
+    fxaa: bool
+    grade: bool
+    dither: bool
+    bloom_pyramid: bool
+    bloom_radius: f32
+    static_path: str
+    env_intensity: f32
+    env_sky: math.Vec3
+    env_horizon: math.Vec3
+    env_ground: math.Vec3
+    neon_color: math.Vec3
+    neon_dir: math.Vec2
+    neon_intensity: f32
+    neon_sharpness: f32
+    detail_a: f32
+    detail_r: f32
+    detail_n: f32
+    detail_scale: f32
+    wetness: f32
+    fog_color: math.Vec3
+    fog_density: f32
+    fog_start: f32
+    fog_end: f32
+    fog_base: f32
+    fog_falloff: f32
+    ssao_radius: f32
+    ssao_intensity: f32
+    ssao_bias: f32
+    fxaa_threshold: f32
+    fxaa_subpix: f32
+    grade_contrast: f32
+    grade_saturation: f32
+    grade_vignette: f32
+    grade_shadows: math.Vec3
+    grade_highlights: math.Vec3
+    dither_strength: f32
+}
+
+fn hdr_ext_default() -> HdrExtConfig {
+    HdrExtConfig {
+        env: false,
+        neon: false,
+        detail: false,
+        wet: false,
+        fog: false,
+        ortho: false,
+        ssao: false,
+        fxaa: false,
+        grade: false,
+        dither: false,
+        bloom_pyramid: false,
+        bloom_radius: 1.0f32,
+        static_path: "",
+        env_intensity: 2.2f32,
+        env_sky: math.Vec3.new(0.05f32, 0.09f32, 0.22f32),
+        env_horizon: math.Vec3.new(0.26f32, 0.12f32, 0.36f32),
+        env_ground: math.Vec3.new(0.02f32, 0.025f32, 0.04f32),
+        neon_color: math.Vec3.new(1.0f32, 0.20f32, 0.75f32),
+        neon_dir: math.Vec2.new(0.7f32, 0.7f32),
+        neon_intensity: 4.0f32,
+        neon_sharpness: 6.0f32,
+        detail_a: 0.55f32,
+        detail_r: 0.45f32,
+        detail_n: 0.35f32,
+        detail_scale: 3.0f32,
+        wetness: 0.40f32,
+        fog_color: math.Vec3.new(0.06f32, 0.08f32, 0.18f32),
+        fog_density: 0.22f32,
+        fog_start: 2.0f32,
+        fog_end: 14.0f32,
+        fog_base: 0.0f32,
+        fog_falloff: 3.0f32,
+        ssao_radius: 0.5f32,
+        ssao_intensity: 1.0f32,
+        ssao_bias: 0.02f32,
+        fxaa_threshold: 0.05f32,
+        fxaa_subpix: 0.25f32,
+        grade_contrast: 1.12f32,
+        grade_saturation: 1.25f32,
+        grade_vignette: 0.35f32,
+        grade_shadows: math.Vec3.new(0.0f32, 0.01f32, 0.04f32),
+        grade_highlights: math.Vec3.new(0.04f32, 0.0f32, 0.03f32),
+        dither_strength: 1.0f32,
+    }
+}
+
+pub fn hdr_parse_f32(s: str) -> Option<f32> {
+    try { Option.Some { value: std.num.parse_f64(s)?.to_f32() } } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn hdr_ext_print_config(cfg: HdrExtConfig) needs { std.sys.Stdio } {
+    let _ = print_out("gpu.ext config env=${cfg.env} neon=${cfg.neon} detail=${cfg.detail} wet=${cfg.wet} fog=${cfg.fog} ortho=${cfg.ortho} ssao=${cfg.ssao} fxaa=${cfg.fxaa} grade=${cfg.grade} dither=${cfg.dither} bloom_pyr=${cfg.bloom_pyramid} bloom_radius=${cfg.bloom_radius} static=${cfg.static_path}\n")
+}
+
+pub fn run_hdr_ext(model_path: str, clip_arg: str, png_path: str, frames: u64, preset: str, exposure: f32, debug_view: u64, shadow: HdrShadowConfig, bloom: bool, bloom_threshold: f32, bloom_knee: f32, bloom_intensity: f32, cfg: HdrExtConfig, width: f32, height: f32, gpu_timings: bool) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    let has_static = !cfg.static_path.is_empty()
+    let has_model = !model_path.is_empty()
+    if !has_static && !has_model {
+        let _ = print_out("viewer: hdr-ext — ni --model ni --hdr-static (aucune géométrie)\n")
+        return 2u8
+    }
+    hdr_ext_print_config(cfg)
+    let static_res: Result<sang.GlbStaticScene, str> = if has_static {
+        try {
+            let sc = sang.glb_load_scene_file(cfg.static_path)?
+            Result.Ok { value: sc }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+    } else {
+        Result.Err { error: "" }
+    }
+    let static_opt: Option<sang.GlbStaticScene> = match static_res {
+        .Ok(sc) => Option.Some { value: sc },
+        .Err(e) => {
+            if has_static {
+                let _ = print_out("viewer: hdr-ext — chargement statique: ${e}\n")
+                return 1u8
+            }
+            Option.None
+        },
+    }
+    let scene_res: Result<sang.GlbRiggedScene, str> = if has_model {
+        try {
+            let sc = sang.glb_load_rigged_scene_file(model_path)?
+            Result.Ok { value: sc }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+    } else {
+        Result.Err { error: "" }
+    }
+    let scene_opt: Option<sang.GlbRiggedScene> = match scene_res {
+        .Ok(sc) => Option.Some { value: sc },
+        .Err(e) => {
+            if has_model {
+                let _ = print_out("viewer: hdr-ext — chargement modèle: ${e}\n")
+                return 1u8
+            }
+            Option.None
+        },
+    }
+    let clip_index = 0u64
+    let t = 0.0f32
+    match scene_opt {
+        .Some(sc0) => {
+            let res = hdr_resolve_clip(sc0, clip_arg)
+            match res {
+                .Ok(idx) => {
+                    clip_index = idx
+                    let dur = sc0.animations[idx].duration
+                    if shadow.time_override >= 0.0f32 {
+                        t = shadow.time_override
+                    } else {
+                        t = dur * 0.4f32
+                    }
+                },
+                .Err(e) => {
+                    let _ = print_out("viewer: hdr-ext — clip: ${e}\n")
+                    return 1u8
+                },
+            }
+        },
+        .None => (),
+    }
+    let data_res: Result<sang.GpuModelData, str> = match scene_opt {
+        .Some(sc1) => try {
+            let d = sang.gpu_model_build(sc1)?
+            Result.Ok { value: d }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        },
+        .None => Result.Err { error: "" },
+    }
+    let data_opt: Option<sang.GpuModelData> = match data_res {
+        .Ok(d) => Option.Some { value: d },
+        .Err(e) => {
+            if has_model {
+                let _ = print_out("viewer: hdr-ext — build modèle: ${e}\n")
+                return 1u8
+            }
+            Option.None
+        },
+    }
+    let lo = math.Vec3.new(-1.2f32, -0.1f32, -1.2f32)
+    let hi = math.Vec3.new(1.2f32, 2.1f32, 1.2f32)
+    match static_opt {
+        .Some(sc2) => {
+            let b = try { sang.glb_scene_bounds(sc2)? } catch {
+                err => {
+                    let _ = print_out("viewer: hdr-ext — bounds statique: ${sang.glb_error_message(err)}\n")
+                    return 1u8
+                },
+            }
+            lo = b.0
+            hi = b.1
+        },
+        .None => (),
+    }
+    let center = lo.add(hi).scale(0.5f32)
+    let extent = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let focus = math.Vec3.new(center.x, 0.0f32, center.z)
+    let W = width
+    let H = height
+    let persp_cam = if has_static {
+        let dir = math.Vec3.new(1.0f32, 0.65f32, 1.0f32).normalize_or_zero()
+        sang.Camera {
+            eye: center.add(dir.scale(e * 1.45f32)),
+            target: center,
+            up: math.Vec3.Y,
+            fov_y_rad: 0.8727f32,
+            z_near: std.num.max<f32>(e * 0.01f32, 0.05f32),
+            z_far: e * 100.0f32 + 100.0f32,
+        }
+    } else {
+        hdr_camera()
+    }
+    let iso_half = if has_static { e * 0.62f32 } else { 1.6f32 }
+    let ortho_cam = sang.iso_camera(center, e * 2.2f32, iso_half)
+    let vp = if cfg.ortho { sang.ortho_view_projection(ortho_cam, W, H) } else { sang.view_projection(persp_cam, W, H) }
+    let eye = if cfg.ortho { ortho_cam.eye } else { persp_cam.eye }
+    let view_dir = if cfg.ortho { ortho_cam.eye.sub(ortho_cam.target).normalize_or_zero() } else { math.Vec3.ZERO }
+    let near_plane = if cfg.ortho { ortho_cam.z_near } else { persp_cam.z_near }
+    let far_plane = if cfg.ortho { ortho_cam.z_far } else { persp_cam.z_far }
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(inv) => inv,
+        .None => math.Mat4.IDENTITY,
+    }
+    let lights = hdr_rig_lights(preset)
+    let cam_c = hdr_clear()
+    let bil_cam = sang.Camera {
+        eye: eye,
+        target: if cfg.ortho { ortho_cam.target } else { persp_cam.target },
+        up: math.Vec3.Y,
+        fov_y_rad: 0.8727f32,
+        z_near: near_plane,
+        z_far: far_plane,
+    }
+    let sh = ui.Window.open(W, H, "sang hdr-ext", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        let _ = print_out("viewer: hdr-ext — ouverture headless refusée\n")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_out("viewer: hdr-ext — attache refusée (erreur ${sang.gpu_last_error()})\n")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let model_id = match data_opt {
+        .Some(d0) => {
+            let id = sang.gpu_upload_model(d0)
+            if id == 0u64 {
+                let _ = print_out("viewer: hdr-ext — upload refusé (erreur ${sang.gpu_last_error()})\n")
+                return 3u8
+            }
+            id
+        },
+        .None => 0u64,
+    }
+    defer { if model_id != 0u64 { let _ = sang.gpu_free_model(model_id) } }
+    sang.gpu_hdr_set_enabled(true)
+    if gpu_timings { sang.gpu_timing_set_enabled(true) }
+    let ts_shadow: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_gbuf: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_light: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_comp: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let ts_total: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    let any_env_flag = cfg.env || cfg.neon || cfg.detail || cfg.wet || cfg.fog || cfg.ortho
+    let debug_final = debug_view == 0u64
+    let ssao_active = cfg.ssao && debug_final
+    let fxaa_active = cfg.fxaa && debug_final
+    let grade_active = cfg.grade && debug_final
+    let dither_active = cfg.dither && debug_final
+    let bloom_active = bloom && debug_final
+    let bloom_classic = bloom_active && !cfg.bloom_pyramid
+    let bloom_pyr = bloom_active && cfg.bloom_pyramid
+    let need_ext = bloom_pyr || grade_active || dither_active || fxaa_active
+    let ext_lighting = any_env_flag || ssao_active
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let r1_mats = 2u64
+    let r1_verts = 8u64
+    let r1_inds = 12u64
+    match static_opt {
+        .Some(sc3) => {
+            r1_mats = sc3.primitives.len()
+            let vcount = 0u64
+            let icount = 0u64
+            for p in sc3.primitives {
+                vcount = vcount + p.vertex_count
+                icount = icount + p.indices.len()
+            }
+            r1_verts = vcount
+            r1_inds = icount
+        },
+        .None => (),
+    }
+    let r2_inds = match data_opt {
+        .Some(d1) => d1.indices.len(),
+        .None => 0u64,
+    }
+    let r2_joints = match scene_opt {
+        .Some(sc4) => sc4.skin_joints.len(),
+        .None => 0u64,
+    }
+    let frame_i = 0u64
+    while frame_i < frames {
+        sang.gpu_begin_frame()
+        if cfg.ortho {
+            sang.gpu_set_camera_ortho(ortho_cam, W, H)
+        } else {
+            sang.gpu_set_camera(persp_cam, W, H)
+        }
+        sang.gpu_hdr_set_inv_view_proj(inv_vp)
+        sang.gpu_hdr_set_clip_planes(near_plane, far_plane)
+        let _ = sang.gpu_hdr_set_lights(lights.view_of())
+        sang.gpu_shadow_set_enabled(shadow.enabled)
+        if shadow.enabled {
+            sang.gpu_shadow_set_size(shadow.size)
+            sang.gpu_shadow_set_params(shadow.bias, shadow.normal_offset, 0.5f32, 20.0f32)
+            sang.gpu_shadow_set_mode(shadow.mode)
+            let mpt = 2.0f32 * shadow.extents / shadow.size.to_f32()
+            sang.gpu_shadow_set_pcss(shadow.softness, mpt, shadow.max_radius)
+            let target_sh = if has_static { center } else { hdr_shadow_target() }
+            let caster_set = false
+            for i in 0..lights.len() {
+                if !caster_set && lights[i].params.x == 1.0f32 {
+                    sang.gpu_shadow_set_caster(i)
+                    let d = math.Vec3.new(lights[i].dir_cone.x, lights[i].dir_cone.y, lights[i].dir_cone.z)
+                    sang.gpu_shadow_set_light_vp(sang.gpu_shadow_light_vp(target_sh, d, 8.0f32, shadow.extents, 0.5f32, 20.0f32))
+                    caster_set = true
+                }
+            }
+            if !caster_set { sang.gpu_shadow_set_caster(65535u64) }
+        }
+        sang.gpu_hdr_set_ambient(math.Vec3.new(0.30f32, 0.36f32, 0.48f32), 0.12f32)
+        sang.gpu_hdr_set_exposure(exposure)
+        sang.gpu_hdr_set_debug_view(debug_view)
+        sang.gpu_env_set_enabled(cfg.env)
+        sang.gpu_env_set_neon_enabled(cfg.neon)
+        if cfg.env {
+            sang.gpu_env_set_colors(cfg.env_sky, cfg.env_horizon, cfg.env_ground, cfg.env_intensity)
+        }
+        if cfg.neon {
+            sang.gpu_env_set_neon(cfg.neon_color, cfg.neon_dir, cfg.neon_intensity, cfg.neon_sharpness)
+        }
+        sang.gpu_env_set_view_directional(cfg.ortho)
+        if cfg.ortho {
+            sang.gpu_env_set_view_dir(view_dir)
+        }
+        sang.gpu_env_set_detail_enabled(cfg.detail)
+        // Toujours stagé : si detail est OFF, seules les forces sont inactives,
+        // mais detail_scale règle aussi la fréquence des flaques (wetness).
+        sang.gpu_env_set_detail(cfg.detail_a, cfg.detail_r, cfg.detail_n, cfg.detail_scale)
+        sang.gpu_env_set_wet_enabled(cfg.wet)
+        sang.gpu_env_set_wetness(cfg.wetness)
+        sang.gpu_env_set_fog_enabled(cfg.fog)
+        if cfg.fog {
+            sang.gpu_env_set_fog_color(cfg.fog_color, cfg.fog_density)
+            sang.gpu_env_set_fog_span(cfg.fog_start, cfg.fog_end)
+            sang.gpu_env_set_fog_height(cfg.fog_base, cfg.fog_falloff)
+            sang.gpu_env_set_fog_focus(focus)
+            sang.gpu_env_set_fog_ortho(cfg.ortho)
+        }
+        sang.gpu_post_set_ssao_enabled(cfg.ssao)
+        if cfg.ssao {
+            sang.gpu_post_set_ssao(cfg.ssao_radius, cfg.ssao_intensity, cfg.ssao_bias)
+            sang.gpu_post_set_ssao_ortho(cfg.ortho)
+        }
+        sang.gpu_post_set_fxaa_enabled(cfg.fxaa)
+        if cfg.fxaa {
+            sang.gpu_post_set_fxaa(cfg.fxaa_threshold, cfg.fxaa_subpix)
+        }
+        sang.gpu_post_set_grade_enabled(cfg.grade)
+        if cfg.grade {
+            sang.gpu_post_set_grade(cfg.grade_contrast, cfg.grade_saturation, cfg.grade_vignette)
+            sang.gpu_post_set_grade_tints(cfg.grade_shadows, cfg.grade_highlights)
+        }
+        sang.gpu_post_set_dither_enabled(cfg.dither)
+        if cfg.dither {
+            sang.gpu_post_set_dither(cfg.dither_strength)
+        }
+        sang.gpu_bloom_set_enabled(bloom)
+        if bloom {
+            sang.gpu_bloom_set_params(bloom_threshold, bloom_knee, bloom_intensity)
+            if cfg.bloom_pyramid {
+                sang.gpu_bloom_set_quality(sang.BLOOM_QUALITY_PYRAMID)
+            } else {
+                sang.gpu_bloom_set_quality(sang.BLOOM_QUALITY_CLASSIC)
+            }
+            sang.gpu_bloom_set_pyramid_radius(cfg.bloom_radius)
+        }
+        sang.gpu_set_clear_color(cam_c.0, cam_c.1, cam_c.2, cam_c.3)
+        match static_opt {
+            .Some(sc5) => {
+                let sub = sang.gpu_submit_static_scene(sc5, sang.ModelTransform {})
+                if sub == 0u64 {
+                    let _ = print_out("viewer: hdr-ext — soumission statique refusée\n")
+                    return 4u8
+                }
+            },
+            .None => {
+                let _ = hdr_submit_r1_scene(bil_cam)
+            },
+        }
+        if has_model {
+            match scene_opt {
+                .Some(sc6) => {
+                    let pose = try { sang.glb_rigged_scene_pose_clip_at(sc6, clip_index, t)? } catch {
+                        err => {
+                            let _ = print_out("viewer: hdr-ext — pose: ${sang.glb_error_message(err)}\n")
+                            return 4u8
+                        },
+                    }
+                    let tr = sang.ModelTransform { position: math.Vec3.ZERO, yaw: 0.6f32, scale: 1.0f32, tint: ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 } }
+                    let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
+                },
+                .None => (),
+            }
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        frame_i += 1u64
+        if gpu_timings && frame_i >= 20u64 && (frame_i % 20u64) == 0u64 {
+            if sang.gpu_timing_read() {
+                let ns = sang.gpu_timing_pass_ns()
+                ts_shadow.push(ns.shadow_ns)
+                ts_gbuf.push(ns.gbuffer_ns)
+                ts_light.push(ns.lighting_ns)
+                ts_comp.push(ns.composite_ns)
+                ts_total.push(ns.total_ns)
+            }
+        }
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 {
+        let _ = print_out("gpu.hdr result: FAILED (erreur GPU ${err} — fail-closed R7/R8)\n")
+        return 6u8
+    }
+    let st = sang.gpu_draw_stats()
+    let info = sang.gpu_hdr_info()
+    let einfo = sang.gpu_env_info()
+    let pinfo = sang.gpu_post_info()
+    let binfo = sang.gpu_bloom_info()
+    let lcount = lights.len()
+    let env_bits = (if cfg.env { sang.GPU_ENV_FLAG_ENV } else { 0u64 }) + (if cfg.neon { sang.GPU_ENV_FLAG_NEON } else { 0u64 }) + (if cfg.detail { sang.GPU_ENV_FLAG_DETAIL } else { 0u64 }) + (if cfg.wet { sang.GPU_ENV_FLAG_WET } else { 0u64 }) + (if cfg.fog { sang.GPU_ENV_FLAG_FOG } else { 0u64 }) + (if cfg.ortho { sang.GPU_ENV_FLAG_VIEWDIR } else { 0u64 })
+    let post_bits = (if cfg.ssao { sang.GPU_POST_FLAG_SSAO } else { 0u64 }) + (if cfg.fxaa { sang.GPU_POST_FLAG_FXAA } else { 0u64 }) + (if cfg.grade { sang.GPU_POST_FLAG_GRADE } else { 0u64 }) + (if cfg.dither { sang.GPU_POST_FLAG_DITHER } else { 0u64 })
+    let r1_bytes = r1_mats * 48u64 + r1_verts * 36u64 + r1_inds * 4u64
+    let r2_bytes = if has_model { r2_joints * 64u64 + 96u64 } else { 0u64 }
+    let shadow_has_dir = false
+    for i in 0..lights.len() {
+        if lights[i].params.x == 1.0f32 { shadow_has_dir = true }
+    }
+    let shadow_active = shadow.enabled && shadow_has_dir
+    let exp_env = if ext_lighting { 208u64 } else { 0u64 }
+    let exp_ssao_u = if ssao_active { 176u64 } else { 0u64 }
+    let exp_post_u = if need_ext { 112u64 } else { 0u64 }
+    let exp_bloom_u = if bloom_classic { 64u64 } else if bloom_pyr { 16u64 } else { 0u64 }
+    let exp_shadow_u = if shadow_active { 240u64 } else { 0u64 }
+    let exp_bytes = 128u64 + r1_bytes + r2_bytes + 144u64 + lcount * 64u64 + exp_env + exp_ssao_u + exp_post_u + exp_bloom_u + exp_shadow_u
+    let base_draws = 3u64 + (if has_model { 1u64 } else { 0u64 })
+    let exp_draws = base_draws + (if ssao_active { 2u64 } else { 0u64 }) + (if bloom_classic { 6u64 } else if bloom_pyr { 9u64 } else { 0u64 }) + (if fxaa_active { 1u64 } else { 0u64 })
+    let exp_instances = if has_model { 1u64 } else { 0u64 }
+    let exp_indices = r1_inds + (if has_model { r2_inds } else { 0u64 })
+    let sst = sang.gpu_shadow_stats()
+    let _ = print_out("gpu.ext env flags=${einfo.flags} env=${einfo.env_enabled} neon=${einfo.neon_enabled} detail=${einfo.detail_enabled} wet=${einfo.wet_enabled} fog=${einfo.fog_enabled} fog_ortho=${einfo.fog_ortho} viewdir=${einfo.view_directional}\n")
+    let _ = print_out("gpu.ext post flags=${pinfo.flags} ssao=${pinfo.ssao_enabled} fxaa=${pinfo.fxaa_enabled} grade=${pinfo.grade_enabled} dither=${pinfo.dither_enabled} ortho=${pinfo.ssao_ortho} ready=${pinfo.post_ready} bloom_pyr_ready=${pinfo.bloom_pyr_ready}\n")
+    let _ = print_out("gpu.ext bloom enabled=${binfo.enabled} ready=${binfo.ready} quality=${binfo.quality} pyramid_radius=${binfo.pyramid_radius}\n")
+    let _ = print_out("gpu.hdr draws=${st.draws} instances=${st.instances} indices=${st.indices} bytes_frame=${st.bytes_frame} gbuf=${info.gbuf_w}x${info.gbuf_h} fmt=${info.gbuf_format} shadow_draws=${sst.shadow_draws}\n")
+    let _ = print_out("gpu.hdr attendu draws=${exp_draws} instances=${exp_instances} indices=${exp_indices} bytes_frame=${exp_bytes}\n")
+    if einfo.flags != env_bits {
+        let _ = print_out("gpu.hdr result: FAILED (flags env relus ${einfo.flags} != ${env_bits})\n")
+        return 6u8
+    }
+    if pinfo.flags != post_bits {
+        let _ = print_out("gpu.hdr result: FAILED (flags post relus ${pinfo.flags} != ${post_bits})\n")
+        return 6u8
+    }
+    if st.draws != exp_draws || st.instances != exp_instances || st.indices != exp_indices || st.bytes_frame != exp_bytes {
+        let _ = print_out("gpu.hdr result: FAILED (compteurs différents de l'attendu)\n")
+        return 6u8
+    }
+    if (ssao_active || need_ext) && pinfo.post_ready != 1u64 {
+        let _ = print_out("gpu.hdr result: FAILED (post_ready != 1)\n")
+        return 6u8
+    }
+    if bloom_pyr && pinfo.bloom_pyr_ready != 1u64 {
+        let _ = print_out("gpu.hdr result: FAILED (bloom_pyr_ready != 1)\n")
+        return 6u8
+    }
+    if shadow_active && sst.shadow_draws != 1u64 + (if has_model { 1u64 } else { 0u64 }) {
+        let _ = print_out("gpu.hdr result: FAILED (stats shadow)\n")
+        return 6u8
+    }
+    if info.ready != 1u64 || info.gbuf_w != W.to_u64() || info.gbuf_h != H.to_u64() || info.hdr_color_ready != 1u64 {
+        let _ = print_out("gpu.hdr result: FAILED (G-buffer/hdr_color non prêt)\n")
+        return 6u8
+    }
+    if gpu_timings {
+        let tinfo = sang.gpu_timing_info()
+        let nsamp = ts_total.len()
+        let _ = print_out("gpu.timing supported=${tinfo.supported} ready=${tinfo.ready} period_ns=${tinfo.period_ns} samples=${nsamp} (headless, readback toutes les 20 frames — perturbation documentée)\n")
+        if nsamp == 0u64 || tinfo.supported == 0u64 {
+            let _ = print_out("gpu.hdr result: FAILED (--gpu-timings : aucun échantillon ou timestamps non supportés)\n")
+            return 6u8
+        }
+        let p50total = sang.gpu_timing_percentile(ts_total.view_of(), 50.0f32)
+        if !(p50total > 0.0f32) {
+            let _ = print_out("gpu.hdr result: FAILED (--gpu-timings : durée totale nulle)\n")
+            return 6u8
+        }
+        let _ = print_out("gpu.timing total_ns min=${sang.gpu_timing_percentile(ts_total.view_of(), 0.0f32)} p50=${p50total} p95=${sang.gpu_timing_percentile(ts_total.view_of(), 95.0f32)} max=${sang.gpu_timing_percentile(ts_total.view_of(), 100.0f32)}\n")
+        let _ = print_out("gpu.timing shadow_ns p50=${sang.gpu_timing_percentile(ts_shadow.view_of(), 50.0f32)} gbuffer_ns p50=${sang.gpu_timing_percentile(ts_gbuf.view_of(), 50.0f32)} lighting_ns p50=${sang.gpu_timing_percentile(ts_light.view_of(), 50.0f32)} composite_ns p50=${sang.gpu_timing_percentile(ts_comp.view_of(), 50.0f32)}\n")
+    }
+    if !png_path.is_empty() {
+        if !ui.Window.screenshot(sh, png_path) {
+            let _ = print_out("viewer: hdr-ext — échec PNG ${png_path}\n")
+            return 5u8
+        }
+        let _ = print_out("viewer: PNG HDR étendu écrit — ${png_path}\n")
+    }
+    let _ = print_out("gpu.hdr result: ok\n")
+    0u8
+}

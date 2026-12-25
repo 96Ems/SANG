@@ -1,0 +1,265 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_hdr — mode HDR deferred (lot R3A).
+//
+// Architecture : quand le mode est activé (gpu_hdr_set_enabled(true) — flag
+// viewer --hdr-pbr), la passe 3D du pre-pass enchaîne TROIS passes explicites
+// sur le même device/queue/target que le host ui, AVANT la passe UI (qui
+// charge par-dessus, inchangée) :
+//   1. geometry → G-buffer offscreen POSSÉDÉ PAR SANG (3 cibles HDR + depth) ;
+//   2. deferred lighting → texture hdr_color offscreen RGBA16Float (fallback
+//      RGBA32Float), usage RenderAttachment|TextureBinding|CopySrc : couleur
+//      LINÉAIRE HDR finale, émissif > 1 préservé, SANS exposition ni tonemap ;
+//   3. composite fullscreen hdr_color → target view du host : exposition +
+//      tonemap ACES, sortie LINÉAIRE vers la vue sRGB (encodage matériel une
+//      seule fois). hdr_color n'est jamais lié en texture ET en attachment
+//      dans la même passe (pas de conflit d'usage).
+// Le fond (depth == 1) : le lighting écrit clear_color LINÉAIRE dans
+// hdr_color et le composite tonemap TOUTE l'image, y compris le fond
+// (exposition cohérente — choix documenté, révisé en review R3A).
+// Le headless screenshot emprunte ce même chemin. Sans activation, le chemin
+// forward R1/R2 est strictement inchangé.
+//
+// G-buffer (formats validés à la création, fallback documenté) :
+//   - GB0 RGBA16Float : normale monde .xyz + roughness (w) ;
+//   - GB1 RGBA16Float : baseColor linéaire .rgb (teinte appliquée) + metallic (a) ;
+//   - GB2 RGBA16Float : émissif linéaire HDR .rgb (>1 préservé) + flags (a) ;
+//   - depth Depth32Float : test geometry + reconstruction de la position monde
+//     dans le deferred via inv_view_proj (textureLoad, aucun sampler).
+//   Fallback si RGBA16Float refusé : RGBA32Float (même layout). Échec des deux :
+//   erreur explicite + fail-closed (clear), JAMAIS de forward déguisé.
+//   3 attachments couleur + 1 depth = 4 (limite maxColorAttachments défaut 8).
+//   Offscreen/depth recréés au resize (compteur gpu_hdr_info.recreations).
+//
+// Lighting direct (pas d'area lights) : buffer de lumières configurable
+// (directionnelle + point + spot, 64 max), attenuation 1/d² avec fenêtre de
+// range lisse, cone spot smoothstep, ambient diffus configurable. PBR par
+// pixel : GGX + Smith-Schlick + Fresnel Schlick, diffus energy-conserving,
+// F0 = mix(0.04, baseColor, metallic). Émissif HDR ajouté après lighting,
+// avant exposition + tonemap ACES fitted (Narkowicz) — un seul tonemap en R3A.
+// Sortie LINÉAIRE vers la vue sRGB du host (encodage matériel une seule fois).
+// Clarification sRGB (review R3A) : le probe 0.5 linéaire → octet 188 reste
+// valable sur le chemin FORWARD R1/R2 (sans tonemap) et sur les vues debug
+// qui BYPASSENT le tonemap (elles écrivent du linéaire direct vers la vue
+// sRGB). Sur le chemin HDR FINAL, ACES(0.5) = 0.61630695 donc la sortie
+// attendue est sRGB(0.61630695) ≈ 206, PAS 188 — vérifié contre une valeur
+// Python indépendante par la sonde hdr.srgb du viewer et scripts/verify.
+//
+// Maths : miroir exact de sang::hdr_math (testé contre des valeurs Python
+// indépendantes) ; non-divergence prouvée par les sondes de pixels du viewer.
+//
+// Limites R3A (honnêtes) : pas d'ombres, pas de bloom/glow, pas d'area lights
+// LTC, pas de GI/réflexions (lots séparés) ; ambient diffus seulement (pas
+// d'IBL) ; un seul tonemap (ACES) ; textures non samplées (UV à zéro) ;
+// alpha/transparence hors scope ; resize VP + inv_view_proj à re-soumettre
+// par l'appelant ; 64 lumières max.
+// ============================================================================
+
+/// Types de lumière (GpuLight.params.x).
+pub const GPU_LIGHT_POINT: u32 = 0u32
+pub const GPU_LIGHT_DIRECTIONAL: u32 = 1u32
+pub const GPU_LIGHT_SPOT: u32 = 2u32
+
+/// Vues debug de la passe deferred (gpu_hdr_set_debug_view) — captures
+/// G-buffer : la vue émissif divise le HDR par 4 pour tenir à l'affichage
+/// (documenté ; une valeur > 1 reste ainsi mesurable par sonde de pixel).
+pub const GPU_DEBUG_FINAL: u64 = 0u64
+pub const GPU_DEBUG_NORMAL: u64 = 1u64
+pub const GPU_DEBUG_ALBEDO: u64 = 2u64
+pub const GPU_DEBUG_DEPTH: u64 = 3u64
+pub const GPU_DEBUG_EMISSIVE: u64 = 4u64
+pub const GPU_DEBUG_METALLIC: u64 = 5u64
+pub const GPU_DEBUG_ROUGHNESS: u64 = 6u64
+/// Depth linéarisée ORTHOGRAPHIQUE (lin = near + z×(far−near), depth WebGPU
+/// déjà linéaire en ortho — caméra iso/Directive). À choisir EXPLICITEMENT
+/// par l'appelant qui connaît sa projection : GPU_DEBUG_DEPTH (3) utilise la
+/// formule PERSPECTIVE (lin = (n·f)/(f−z·(f−n))). Les deux sont testées
+/// contre des valeurs Python indépendantes (hdr_math::hdr_depth_view) ; la
+/// projection n'est jamais déduite silencieusement. Near/far fournis par
+/// gpu_hdr_set_clip_planes.
+pub const GPU_DEBUG_DEPTH_ORTHO: u64 = 7u64
+
+/// Lumière directe configurable. Layout @repr(C) identique à SangGpuLight
+/// (64 octets, 4 vec4) — prouvé mot à mot par gpu_hdr_debug_read_light.
+/// Utiliser les constructeurs gpu_light_* plutôt que le literal brut.
+@repr(C)
+@derive(Copy)
+pub struct GpuLight {
+    pub pos_range: math.Vec4       // xyz = position (point/spot), w = range (0 = sans fenêtre)
+    pub dir_cone: math.Vec4        // xyz = direction, w = cos_inner (spot)
+    pub color_intensity: math.Vec4 // rgb = couleur linéaire, a = intensité
+    pub params: math.Vec4          // x = type, y = cos_outer, z = enabled (1.0), w = pad
+}
+
+/// Info HDR de debug (gpu_hdr_info) — resize/lifetime : dimensions courantes
+/// du G-buffer, nombre de recréations, format choisi, lumières stagées, et
+/// état de l'image hdr_color (prête + format — review orchestrateur R3A).
+/// Pas de `@derive(Copy)` : 80 octets > limite lint large_copy_struct (64).
+pub struct GpuHdrInfo {
+    pub enabled: u64
+    pub ready: u64
+    pub gbuf_w: u64
+    pub gbuf_h: u64
+    pub recreations: u64
+    pub gbuf_format: u64
+    pub light_count: u64
+    pub debug_view: u64
+    pub hdr_color_ready: u64
+    pub hdr_color_format: u64
+}
+
+// ---------------------------------------------------------------------------
+// Constructeurs de lumières (purs, testables sans GPU)
+// ---------------------------------------------------------------------------
+
+/// Lumière directionnelle : `dir` = direction VERS la lumière (convention R1),
+/// normalisée ici. Pas d'atténuation.
+pub fn gpu_light_directional(dir: math.Vec3, color: math.Vec3, intensity: f32) -> GpuLight {
+    let d = dir.normalize_or_zero()
+    GpuLight {
+        pos_range: math.Vec4.ZERO,
+        dir_cone: math.Vec4.new(d.x, d.y, d.z, 0.0f32),
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_DIRECTIONAL.to_f32(), 0.0f32, 1.0f32, 0.0f32),
+    }
+}
+
+/// Lumière ponctuelle : position, couleur linéaire, intensité, range
+/// (0 = sans fenêtre de range ; sinon attenuation 1/d² × fenêtre lisse).
+pub fn gpu_light_point(pos: math.Vec3, color: math.Vec3, intensity: f32, range: f32) -> GpuLight {
+    GpuLight {
+        pos_range: math.Vec4.new(pos.x, pos.y, pos.z, range),
+        dir_cone: math.Vec4.ZERO,
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_POINT.to_f32(), 0.0f32, 1.0f32, 0.0f32),
+    }
+}
+
+/// Spot : comme un point + cône doux. `dir` = axe du cône (direction dans
+/// laquelle le spot pointe), normalisé ici ; inner/outer en RADIANS
+/// (inner <= outer ; cos_inner >= cos_outer).
+pub fn gpu_light_spot(pos: math.Vec3, dir: math.Vec3, color: math.Vec3, intensity: f32, range: f32, inner_angle_rad: f32, outer_angle_rad: f32) -> GpuLight {
+    let d = dir.normalize_or_zero()
+    GpuLight {
+        pos_range: math.Vec4.new(pos.x, pos.y, pos.z, range),
+        dir_cone: math.Vec4.new(d.x, d.y, d.z, std.f32.cos(inner_angle_rad)),
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_SPOT.to_f32(), std.f32.cos(outer_angle_rad), 1.0f32, 0.0f32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers typés au-dessus du service FFI GpuHost
+// ---------------------------------------------------------------------------
+
+/// Active/désactive le mode HDR deferred. À appeler AVANT les frames
+/// concernées ; le désactiver rend le chemin forward R1/R2 (inchangé).
+pub fn gpu_hdr_set_enabled(on: bool) needs { GpuHost } {
+    GpuHost.hdr_set_enabled(if on { 1u64 } else { 0u64 })
+}
+
+/// Remplace la table des lumières de la frame (64 max). Rend vrai si acceptée
+/// (count conforme) ; faux si invalide (voir gpu_last_error).
+pub fn gpu_hdr_set_lights(lights: [GpuLight]) -> bool needs { GpuHost } {
+    GpuHost.hdr_set_lights(lights) == lights.len()
+}
+
+/// Inverse de la view-projection courante (reconstruction de la position
+/// monde dans le deferred). À re-soumettre à chaque changement de caméra —
+/// typiquement math.Mat4.try_inverse(vp) côté appelant.
+pub fn gpu_hdr_set_inv_view_proj(m: math.Mat4) needs { GpuHost } {
+    let cols = mat4_cols(m)
+    GpuHost.hdr_set_inv_view_proj(cols.view_of())
+}
+
+/// Exposition du tonemap (défaut 1.0 ; <= 0 ou non fini → 1.0).
+pub fn gpu_hdr_set_exposure(e: f32) needs { GpuHost } {
+    GpuHost.hdr_set_exposure(e)
+}
+
+/// Plans near/far de la caméra courante — utilisés UNIQUEMENT par la vue
+/// debug depth pour linéariser z_ndc (défauts 0.1/100). Sans effet sur le
+/// lighting. À re-soumettre si le near/far de la caméra change.
+pub fn gpu_hdr_set_clip_planes(near: f32, far: f32) needs { GpuHost } {
+    GpuHost.hdr_set_clip_planes(near, far)
+}
+
+/// Ambient diffus : couleur linéaire + intensité (défaut blanc 0.08).
+pub fn gpu_hdr_set_ambient(color: math.Vec3, intensity: f32) needs { GpuHost } {
+    let f: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    f.push(color.x)
+    f.push(color.y)
+    f.push(color.z)
+    f.push(intensity)
+    GpuHost.hdr_set_ambient(f.view_of())
+}
+
+/// Vue debug de la passe deferred (GPU_DEBUG_*). Hors plage → FINAL.
+pub fn gpu_hdr_set_debug_view(v: u64) needs { GpuHost } {
+    GpuHost.hdr_set_debug_view(v)
+}
+
+/// Mode de tonemap. R3A : UN seul implémenté (0 = ACES fitted) ; toute autre
+/// valeur retombe sur ACES (documenté).
+pub fn gpu_hdr_set_tonemap(mode: u64) needs { GpuHost } {
+    GpuHost.hdr_set_tonemap(mode)
+}
+
+/// Info HDR de debug (resize/lifetime/formats, dont hdr_color).
+pub fn gpu_hdr_info() -> GpuHdrInfo needs { GpuHost } {
+    let out = std.buf.filled<u64>(10u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 10u64)
+    let _ = GpuHost.hdr_info(mut sl)
+    GpuHdrInfo {
+        enabled: out[0u64],
+        ready: out[1u64],
+        gbuf_w: out[2u64],
+        gbuf_h: out[3u64],
+        recreations: out[4u64],
+        gbuf_format: out[5u64],
+        light_count: out[6u64],
+        debug_view: out[7u64],
+        hdr_color_ready: out[8u64],
+        hdr_color_format: out[9u64],
+    }
+}
+
+/// Relit les mots u32 bruts de la lumière stagée d'index i (16 mots = 64
+/// octets) — prouve le layout @repr(C) Blood ↔ C SANS GPU.
+pub fn gpu_hdr_debug_read_light(i: u64) -> Vec<u64> needs { GpuHost } {
+    let out = std.buf.filled<u64>(16u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 16u64)
+    let n = GpuHost.debug_read_light(i, mut sl)
+    let res: Vec<u64> = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        res.push(out[k])
+    }
+    res
+}
+
+/// Readback À LA DEMANDE d'un texel de hdr_color (couleur LINÉAIRE HDR AVANT
+/// exposition/tonemap — review orchestrateur R3A) : preuve que l'émissif > 1
+/// survit dans le HDR. Décodage half_float si RGBA16Float côté C. Rend
+/// (r, g, b, a) linéaires, ou (0,0,0,0) si indisponible (hors cible, pas de
+/// GPU, hdr non prêt).
+///
+/// ORDRE : à appeler APRÈS le present/soumission de la frame concernée — la
+/// copie est soumise sur la queue après la frame, donc ordonnée après elle.
+/// ROBUSTESSE (review R3A) : la copie lit une bande de 32 texels BORNÉE aux
+/// dimensions de l'image — largeur < 32 texels et bord droit gérés (x0 reculé,
+/// copy_texels clampé, bytesPerRow 256 ou 512 selon le format, multiple de
+/// 256, buffer dimensionné en conséquence) ; coordonnées hors dimensions →
+/// 0 mot rendu, fail-closed.
+pub fn gpu_hdr_debug_read_hdr_color(x: u64, y: u64) -> (f32, f32, f32, f32) needs { GpuHost } {
+    let out = std.buf.filled<u64>(4u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 4u64)
+    let n = GpuHost.debug_read_hdr_color(x, y, mut sl)
+    if n < 4u64 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    (
+        std.f32.from_bits(out[0u64].to_u32()),
+        std.f32.from_bits(out[1u64].to_u32()),
+        std.f32.from_bits(out[2u64].to_u32()),
+        std.f32.from_bits(out[3u64].to_u32()),
+    )
+}

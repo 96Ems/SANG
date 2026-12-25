@@ -415,8 +415,11 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
             s->rep_key = kc;
             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
         }
-    } else if (s->rep_active && s->rep_key == kc) {
-        s->rep_active = false;
+    } else {
+        key_up(s, kc);
+        if (s->rep_active && s->rep_key == kc) {
+            s->rep_active = false;
+        }
     }
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -465,7 +468,18 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     (void)p; (void)t;
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
+    int32_t code = -1;
+    if (button == 0x110u) code = 0;
+    else if (button == 0x111u) code = 1;
+    else if (button == 0x112u) code = 2;
+    if (code < 0) return;
+    ui_linux_push(s, (HostEvent){
+        .kind = state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP,
+        .mods = ((uint32_t)code) << 16,
+        .a = clamp_fp16(s->ptr_x),
+        .b = clamp_fp16(s->ptr_y),
+        .t_ns = mono_ns(),
+    });
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
