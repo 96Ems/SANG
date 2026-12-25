@@ -244,7 +244,7 @@ primitive unique) est préservée intacte.
 
 | Item | Signature |
 |---|---|
-| `GlbRiggedPrimitive` | `{ positions, normals, joints, weights, indices, material, vertex_count, triangle_count, normals_generated }` |
+| `GlbRiggedPrimitive` | `{ positions, normals, joints, weights, indices, material, vertex_count, triangle_count, normals_generated, uvs, node_index }` — `node_index` = nœud glTF propriétaire (filtrage par nom, ex. masquer `locks`) |
 | `GlbRiggedScene` | `{ info, nodes, scene_roots, skin_joints, skin_ibms, animations, primitives, vertex_count, triangle_count }` |
 | `GlbSkinnedRiggedPrimitive` | `{ positions, normals, indices, material, vertex_count, triangle_count }` |
 | `GlbSkinnedRiggedScene` | `{ primitives, vertex_count, triangle_count }` |
@@ -255,6 +255,7 @@ primitive unique) est préservée intacte.
 | `glb_rigged_scene_bind_pose` | `(scene) -> GlbPose fails { GlbError }` |
 | `glb_rigged_scene_pose_clip_at` | `(scene, clip, t) -> GlbPose fails { GlbError }` |
 | `glb_rigged_scene_pose_clip_named_at` | `(scene, name, t) -> GlbPose fails { GlbError }` |
+| `glb_rigged_scene_pose_blend_clips` | `(scene, clip_a, t_a, clip_b, t_b, blend) -> GlbPose fails { GlbError }` — fondu TRS (translation/échelle linéaires, rotation slerp plus court chemin), `blend` borné [0,1] ; erreurs explicites clips/temps/matrix node |
 | `glb_rigged_scene_skin` | `(scene, pose) -> GlbSkinnedRiggedScene fails { GlbError }` |
 | `glb_skinned_rigged_scene_bounds` | `(skinned) -> (Vec3, Vec3) fails { GlbError }` |
 | `glb_rigged_scene_triangles` | `(skinned, camera: Camera, w, h, transform, force_double_sided) -> Vec<TriInst>` |
@@ -482,7 +483,7 @@ re-soumise par l'appelant** — le resize VP est hors scope ; `doubleSided` =
 discard des backfaces simple-face (le chemin R1 ombrageait les backfaces :
 différence visuelle possible sur meshes ouverts) ; UV réels lus depuis R6
 (TEXCOORD_0, champ `uvs` des primitives) — échantillonnage baseColor opt-in
-via `--textures` (lot R6, voir section dédiée) ; 64 modèles / 256 instances par modèle /
+via `--textures` (lot R6, voir section dédiée) ; 128 modèles / 256 instances par modèle /
 16384 matrices de palette par frame (budgets documentés) ; `gpu_reset()`
 libère aussi les modèles R2 ; le skinning GPU vise les scènes riggées
 **multi-primitives** (les mobs legacy mono-primitive sont couverts par le lot
@@ -1538,14 +1539,14 @@ Fonctions (toutes `needs { GpuHost }` sauf formes pures) :
 | `fx_shape_alpha(shape, u, v, seed) -> f32` | Forme procédurale de sprite (pure, miroir WGSL, 7 formes) |
 | `fx_decal_alpha(shape, u, v, fill, seed) -> f32` | Forme de décalque (pure, miroir WGSL, 5 formes, remplissage 0..1) |
 | `fx_silhouette_alpha(u, v) -> f32` | Anneau elliptique de silhouette |
-| `fx_bayer_threshold(x, y) -> f32`, `fx_cutout_coverage(dist, radius, softness) -> f32`, `fx_cutout_discard(x, y, dist, radius, softness, between) -> bool` | Tramage ordonné Bayer 4×4 + couverture/décision (pures) |
+| `fx_bayer_threshold(x, y) -> f32` (compat), `fx_cutout_threshold(x, y) -> f32`, `fx_cutout_coverage(dist, radius, softness) -> f32`, `fx_cutout_discard(x, y, dist, radius, softness, between) -> bool` | Seuil stochastique haute fréquence (Interleaved Gradient Noise, grain par pixel sans trame 4×4 visible) + couverture/décision (pures ; miroir exact du WGSL) |
 | `fx_hash2 / fx_noise2 / fx_noise1 / fx_fbm2` | Bruit procédural déterministe (miroirs WGSL) |
 
 Comportement :
 - **Sprites** : géométrie instanciée 6 sommets/instance, zéro texture ; 7 formes procédurales (halo doux, étincelle étirée, anneau onde de choc, fumée bruitée, flamme bruitée, éclair, éclat/croix). Mode additif : `src=One, dst=One` ; mode prémultiplié : `src=One, dst=OneMinusSrcAlpha` (la sortie shader est `rgb*a, a`). Test de profondeur **manuel sans écriture** (lecture `textureLoad` de la depth du G-buffer, rejet si `z_frag > z_scene`) + **soft particles** (fondu linéaire sur `soft_distance`, perspective ou ortho). Champs : position monde, demi-taille x/y, rotation, couleur HDR, alpha, forme, graine, orientation, direction.
 - **Rubans** : segments entre points consécutifs, largeur et alpha interpolés par point, quad orienté caméra, largeur/alpha/seed par segment, soft fade profondeur. 20 rubans = 140 segments = **1 draw**.
 - **Décalques** : plan XZ à `y + decal_offset` avec rotation Y, bord doux, remplissage progressif `fill` 0..1 (disque/anneau/cône/ligne/burn s'étendent depuis le centre ou balaient l'angle/axe), test de profondeur avec tolérance `decal_offset`.
-- **Découpe d'occlusion** : uniquement géométrie **statique R1** du G-buffer dont l'`material_index` est coché (masque 1024 bits). Sont **jamais** découpés : meshes skinnés R2 (personnages/joueurs), shadow pass (depth-only), sol sauf opt-in explicite de son matériau. Fragment candidat si `z_frag < z_focus` (entre caméra et focus) et distance écran au focus dans `radius_px` ; couverture 1 dans le cœur, décroît sur `softness_px`, retirée si `bayer4x4(pixel) < couverture` (tramage ordonné, pas de blending). Pipeline/module dédiés R1 cutout (texturé et non texturé), le chemin R1 standard reste intact.
+- **Découpe d'occlusion** : uniquement géométrie **statique R1** du G-buffer dont l'`material_index` est coché (masque 1024 bits). Sont **jamais** découpés : meshes skinnés R2 (personnages/joueurs), shadow pass (depth-only), sol sauf opt-in explicite de son matériau. Fragment candidat si `z_frag < z_focus` (entre caméra et focus) et distance écran au focus dans `radius_px` ; couverture 1 dans le cœur, décroît sur `softness_px`, retirée si `fx_cutout_threshold(pixel) < couverture` (seuil stochastique par pixel, pas de blending). Pipeline/module dédiés R1 cutout (texturé et non texturé), le chemin R1 standard reste intact.
 - **Silhouette de repli** : billboard additif (anneau elliptique fin) dessiné seulement si le centre joueur est occlus (depth scène < profondeur centre − 0.02) ET sur les fragments occlus (scène < silhouette − 0.002) ; masqué par la profondeur sur les zones visibles.
 - **Ordre de rendu** (dans une seule passe `hdr_color` `loadOp=Load`, sans attachement depth) : décalques prémultipliés → rubans prémultipliés → sprites prémultipliés → décalques additifs → rubans additifs → sprites additifs → silhouette additive. Vérifié par readback (lot soumis add puis pre → résultat `pre over` puis `add` = (0.79, 0.49, 0.25) attendu (0.8,0.5,0.25)).
 - **Validation** : toute entrée non finie ou hors bornes (taille/alpha/fill/shape/orientation/direction nulle/couleur négative/near≥far/rayon≤0…) rejette le **lot entier** avec `BAD_ARG (2)` sans écriture ; dépassement de budget rejette le lot entier, `overflow++` et `FX_CAPACITY (19)` (jamais de troncature silencieuse) ; FX/découpe soumis hors chemin HDR → `FX (18)` + frame clear-only. `gpu_reset()` remet réglages, listes et overflow à zéro.
@@ -1577,11 +1578,50 @@ Comportement :
 
 - FX et découpe uniquement sur le chemin **HDR deferred** (pas de forward R1/R2 ; hors HDR → erreur 18 + frame clear-only).
 - Passe FX sans attachement depth (test manuel) : pas de tri back-to-front des sprites/rubans/décalques ; l'ordre est fixe par mode (prémultiplié puis additif) ; les décalques sont coplanaires au sol Y + offset (pas de projection sur géométrie quelconque).
-- Découpe : un seul point focal, rayon/douceur en pixels, uniquement géométrie statique R1 opt-in par matériau (≤1024 matériaux), pas de découpe des meshes skinnés ni des ombres ; le tramage 4×4 laisse un motif ordonné visible sur les bords adoucis (captures `cutout_on.png`).
+- Découpe : un seul point focal, rayon/douceur en pixels, uniquement géométrie statique R1 opt-in par matériau (≤1024 matériaux), pas de découpe des meshes skinnés ni des ombres ; le seuil stochastique IGN évite la trame 4×4 régulière sur les bords adoucis (captures `cutout_on.png`).
 - Silhouette : un seul anneau billboard (pas multi-joueurs), approximatif (ellipse), pas de contour épousant la forme exacte du personnage.
 - Budgets par mode : un lot dépassant la capacité est entièrement rejeté (pas de découpage automatique) ; 4096 points max par ruban/mode ; staging CPU recopié à chaque frame (pas de ring buffer multi-frame) ; soft particles dépendent de la depth G-buffer (pas de fade contre les autres FX).
 - Mesures sur GTX 960 partagée : p50 stable sous 1 ms pour le scénario de bench, mais pics p95 possibles ; coût dominé par le fragment shader et l'overdraw des sprites (les rubans/décalques seuls coûtent ~0.04 ms dans le même bench).
 - Les formes procédurales sont un miroir CPU/WGSL testé sur points de référence (pas une équivalence bit-à-bit GPU flottant, tolérances 2e-4) ; le hash rapide peut montrer de légers motifs sur de très grandes graines.
+
+## Capture hors écran d'une frame stagée (R10) — `gpu.blood`, `gpu_renderer.c`
+
+Pour les aperçus/portraits mis en cache (texture HUD, vignette), SANG sait
+rendre **une frame stagée** dans une petite cible hors écran puis la relire côté
+CPU, sans passer par la surface du host :
+
+```blood
+// device déjà initialisé par au moins un present depuis gpu_attach.
+// 1) stagier la scène exactement comme une frame (gpu_begin_frame,
+//    gpu_set_view_proj/eye, hdr*/env*/post*/fx*, matériaux, meshes, instances).
+// 2) capturer (synchrone, à réserver aux mises à jour rares — jamais par frame) :
+let tex = sang.gpu_offscreen_capture(256u64, 256u64)   // Option<Vec<u8>>
+match tex {
+    .Some(rgba) => {
+        // rgba : 256*256*4 octets RGBA8 sRGB straight-alpha (alpha = 255),
+        // prêt pour ui.Window.upload_image / replace_image.
+    },
+    .None => { /* repli : aucune texture partielle */ },
+}
+```
+
+- Le chemin est le **même pre-pass HDR/deferred** que le rendu présenté
+  (G-buffer, décalques, sprites, post, FXAA), dans une texture temporaire au
+  format de la cible host (BGRA8/RGBA8 géré, conversion en RGBA8).
+- Retourne `None` (fail-closed) si le device n'est pas prêt (aucun present
+  depuis `gpu_attach`), si `w`/`h` sont nuls ou > 4096, ou si la copie/map GPU
+  échoue ; `gpu_last_error()` vaut alors 2 (`BAD_ARG`) ou 20
+  (`SANG_GPU_ERR_OFFSCREEN`).
+- La frame stagée est consommée (comme après un present) ; le compteur
+  `frames_rendered` n'est **pas** incrémenté (seules les frames présentées
+  comptent) et le prochain present redimensionne automatiquement le G-buffer
+  à la surface.
+- Côté UI, la texture s'affiche sans nouvelle API : `ui.Window.upload_image` /
+  `replace_image` + `View.image` (déjà supportés par vendor/ui, shader image
+  linéaire).
+- Test : `sang.gpu R10: capture hors écran — scène stagée lisible en RGBA8,
+  frames présentées inchangées` (skip sans GPU) + validation des dimensions
+  (0 ou > 4096 → `None`).
 
 ## Touches de la boucle HDR fenêtrée — `hdr_loop.blood`
 

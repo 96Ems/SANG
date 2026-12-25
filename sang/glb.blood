@@ -1913,6 +1913,8 @@ pub struct GlbRiggedPrimitive {
     pub normals_generated: bool
     /// R6 : TEXCOORD_0 aplatis (2 flottants/sommet) ; VIDE si absent.
     pub uvs: Vec<f32> = []
+    /// Nœud glTF propriétaire de cette primitive (pour filtrage par nom).
+    pub node_index: u64 = 0u64
 }
 
 /// Scène riggée complète : hiérarchie de nœuds, skin partagé (joints + IBMs),
@@ -1986,7 +1988,7 @@ priv fn renormalize_weights(weights_raw: Vec<f32>, vertex_count: u64) -> Vec<f32
 /// (refus TOTAL de textures, baseColorTexture comprise — comme avant R6).
 /// `textured` = true → UV stricts + rigged_material (baseColorTexture
 /// parsée, autres maps PBR refusées).
-priv fn load_rigged_primitive(root: std.json.DocNode, bin: [u8], prim: std.json.DocNode, skin_joints_len: u64, textured: bool) -> GlbRiggedPrimitive fails { GlbError } {
+priv fn load_rigged_primitive(root: std.json.DocNode, bin: [u8], prim: std.json.DocNode, skin_joints_len: u64, textured: bool, node_index: u64) -> GlbRiggedPrimitive fails { GlbError } {
     let mode = json_opt_u64_field(prim, "mode", 4u64)?
     if mode != 4u64 { fail .UnsupportedPrimitiveMode { mode } }
     match prim.get("targets") {
@@ -2094,6 +2096,7 @@ priv fn load_rigged_primitive(root: std.json.DocNode, bin: [u8], prim: std.json.
         triangle_count: indices.len() / 3u64,
         normals_generated,
         uvs,
+        node_index,
     }
 }
 
@@ -2182,7 +2185,7 @@ priv fn glb_load_rigged_scene_impl(file: GlbFile, textured: bool) -> GlbRiggedSc
         let prims = json_array_field(mesh, "primitives")?
         for prim_index in 0..prims.len() {
             let .Some(prim) = prims.at(prim_index) else { fail .IndexOutOfRange { index: prim_index, len: prims.len() } }
-            let rp = load_rigged_primitive(root, bin, prim, skin_joints.len(), textured)?
+            let rp = load_rigged_primitive(root, bin, prim, skin_joints.len(), textured, node_index)?
             total_vertices += rp.vertex_count
             total_indices += rp.indices.len()
             primitives.push(rp)
@@ -2323,6 +2326,73 @@ pub fn glb_rigged_scene_pose_clip_at(scene: GlbRiggedScene, clip: u64, time_seco
     if clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: scene.animations.len() } }
     if !std.f32.is_finite(time_seconds) { fail .NonFiniteTime }
     rigged_scene_pose(scene, scene.animations[clip], Option.Some(time_seconds))?
+}
+
+/// Pose animée interpolée entre deux clips (fondu de transition, ex. 0,12 s) :
+/// chaque nœud TRS est mélangé (translation/échelle linéaires, rotation slerp
+/// plus court chemin) puis la hiérarchie et la palette sont reconstruites.
+/// `blend` est borné à [0,1] ; 0 = clip A, 1 = clip B.
+pub fn glb_rigged_scene_pose_blend_clips(scene: GlbRiggedScene, clip_a: u64, time_a: f32, clip_b: u64, time_b: f32, blend: f32) -> GlbPose fails { GlbError } {
+    if clip_a >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_a, count: scene.animations.len() } }
+    if clip_b >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_b, count: scene.animations.len() } }
+    if !std.f32.is_finite(time_a) || !std.f32.is_finite(time_b) { fail .NonFiniteTime }
+    let f = if std.f32.is_finite(blend) { std.f32.clamp(blend, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let anim_a = scene.animations[clip_a]
+    let anim_b = scene.animations[clip_b]
+    let n = scene.nodes.len()
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let nd = scene.nodes[i]
+        if !nd.has_trs {
+            // Nœud matrice : refusé dès qu'un des deux clips l'anime.
+            for ch in anim_a.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            for ch in anim_b.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            locals.push(nd.local)
+            continue
+        }
+        let tr_a = nd.translation
+        let rot_a = nd.rotation
+        let sc_a = nd.scale
+        let over_a = false
+        for ch in anim_a.channels {
+            if ch.node != i { continue }
+            over_a = true
+            match ch.path {
+                .Translation => { tr_a = sample_vec3(ch, time_a) },
+                .Rotation => { rot_a = sample_quat(ch, time_a) },
+                .Scale => { sc_a = sample_vec3(ch, time_a) },
+            }
+        }
+        let tr_b = nd.translation
+        let rot_b = nd.rotation
+        let sc_b = nd.scale
+        let over_b = false
+        for ch in anim_b.channels {
+            if ch.node != i { continue }
+            over_b = true
+            match ch.path {
+                .Translation => { tr_b = sample_vec3(ch, time_b) },
+                .Rotation => { rot_b = sample_quat(ch, time_b) },
+                .Scale => { sc_b = sample_vec3(ch, time_b) },
+            }
+        }
+        if !over_a && !over_b {
+            locals.push(nd.local)
+        } else {
+            let tr = tr_a.lerp(tr_b, f)
+            let sc = sc_a.lerp(sc_b, f)
+            let rot = math.Quat.slerp(rot_a, rot_b, f)
+            locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
+        }
+    }
+    let world = compute_world_from(scene.nodes, scene.scene_roots, locals)?
+    let palette: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(scene.skin_joints.len())
+    for j in 0..scene.skin_joints.len() {
+        let node = scene.skin_joints[j]
+        if node >= world.len() { fail .IndexOutOfRange { index: node, len: world.len() } }
+        palette.push(world[node].mul(scene.skin_ibms[j]))
+    }
+    GlbPose { node_world: world, joint_palette: palette }
 }
 
 /// Pose animée à `time_seconds` sur le clip trouvé par nom.

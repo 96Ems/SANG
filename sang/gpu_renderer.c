@@ -433,6 +433,7 @@ _Static_assert(offsetof(SangGpuSsaoFrame, params3) == 160u, "ssao params3 offset
 
 #define SANG_GPU_ERR_FX 18u          // R9 : FX/découpe demandés hors HDR ou init GPU échouée
 #define SANG_GPU_ERR_FX_CAPACITY 19u // R9 : budget FX dépassé (rejet explicite)
+#define SANG_GPU_ERR_OFFSCREEN 20u   // R10 : capture hors écran impossible (taille/état/readback)
 
 // Layouts GPU 64 octets (4 vec4), partagés C/Blood/BGSL.
 typedef struct {
@@ -550,7 +551,7 @@ typedef struct {
 #define SANG_GPU_MAX_INDICES (8u * 1024u * 1024u)
 
 // Budgets R2.
-#define SANG_GPU_MAX_MODELS 64u            // modèles GPU persistants simultanés
+#define SANG_GPU_MAX_MODELS 128u           // modèles GPU persistants simultanés
 #define SANG_GPU_MAX_INSTANCES 256u        // instances par modèle et par frame
 #define SANG_GPU_MAX_PALETTE (16384u)      // matrices de joints globales (1 Mio)
 #define SANG_GPU_MAX_MODEL_VERTS (4u * 1024u * 1024u)
@@ -3567,6 +3568,10 @@ static const char SANG_GPU_CUTOUT_FN_WGSL[] =
     "    let uy = u32(y) & 3u;\n"
     "    return FX_BAYER[uy * 4u + ux];\n"
     "}\n"
+    "fn fx_cutout_threshold(p: vec2<f32>) -> f32 {\n"
+    "    let v = fract(0.06711056 * p.x + 0.00583715 * p.y);\n"
+    "    return fract(52.9829189 * v);\n"
+    "}\n"
     "fn fx_cutout_word(mi: u32) -> u32 {\n"
     "    let wi = mi >> 5u;\n"
     "    let v = cut.mask[wi >> 2u];\n"
@@ -3604,7 +3609,7 @@ static const char SANG_GPU_CUTOUT_FN_WGSL[] =
     "        }\n"
     "    }\n"
     "    if (cov <= 0.0) { return; }\n"
-    "    if (fx_bayer_threshold(i32(floor(pf.x)), i32(floor(pf.y))) < cov) { discard; }\n"
+    "    if (fx_cutout_threshold(vec2<f32>(floor(pf.x), floor(pf.y))) < cov) { discard; }\n"
     "}\n";
 
 static const char SANG_GPU_R2_CUTOUT_FS_WGSL[] =
@@ -3629,7 +3634,7 @@ static const char SANG_GPU_R2_CUTOUT_FS_WGSL[] =
     "                    if (cut.params.y <= 0.0001) { if (dist <= radius) { cov = 1.0; } }\n"
     "                    else { let soft = clamp(cut.params.y, 0.0, radius); cov = 1.0 - fx_cut_sstep(max(radius - soft, 0.0), radius, dist); }\n"
     "                }\n"
-    "                if (cov > 0.0 && fx_bayer_threshold(i32(floor(pf.x)), i32(floor(pf.y))) < cov) { discard; }\n"
+    "                if (cov > 0.0 && fx_cutout_threshold(vec2<f32>(floor(pf.x), floor(pf.y))) < cov) { discard; }\n"
     "            }\n"
     "        }\n"
     "    }\n"
@@ -11402,6 +11407,115 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
     s->mesh_count = 0u;
 }
 
+
+// ---------------------------------------------------------------------------
+// R10 — capture hors écran d'une frame stagée (portrait HUD mis en cache).
+// Réutilise le MÊME pre-pass HDR/deferred que le rendu présenté, dans une
+// texture temporaire au format de la target host, puis copie/readback CPU.
+// Synchrone et à la demande (jamais par frame) ; le prochain present
+// redimensionne le G-buffer à la taille réelle. frames_rendered n'est pas
+// incrémenté (seules les frames présentées comptent).
+// ---------------------------------------------------------------------------
+uint64_t sang_gpu_offscreen_capture(uint64_t w, uint64_t h, uint8_t *out, uint64_t out_cap) {
+    SangGpu *s = &g_sang;
+    if (!out || w == 0uLL || h == 0uLL || w > 4096uLL || h > 4096uLL) {
+        s->last_error = SANG_GPU_ERR_BAD_ARG;
+        return 0uLL;
+    }
+    if (w > (UINT64_MAX / 4uLL) / h) { s->last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    const uint64_t tight = w * h * 4uLL;
+    if (out_cap < tight) { s->last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    if (!s->gpu_ready || !s->device || !s->queue || !s->target_fmt) {
+        s->last_error = SANG_GPU_ERR_OFFSCREEN;
+        return 0uLL;
+    }
+    WGPUDevice dev = s->device;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    td.dimension = WGPUTextureDimension_2D;
+    td.size = (WGPUExtent3D){ (uint32_t)w, (uint32_t)h, 1u };
+    td.format = s->target_fmt;
+    td.mipLevelCount = 1u;
+    td.sampleCount = 1u;
+    WGPUTexture tex = wgpuDeviceCreateTexture(dev, &td);
+    if (!tex) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0uLL; }
+    WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
+    if (!view) { wgpuTextureRelease(tex); s->last_error = SANG_GPU_ERR_GPU_INIT; return 0uLL; }
+    WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, &ed);
+    if (!enc) {
+        wgpuTextureViewRelease(view); wgpuTextureRelease(tex);
+        s->last_error = SANG_GPU_ERR_GPU_INIT; return 0uLL;
+    }
+    const uint32_t bpr = (uint32_t)(((w * 4uLL) + 255uLL) & ~255uLL);
+    const uint64_t total = (uint64_t)bpr * h;
+    WGPUBuffer rb = sang_gpu_make_buffer(dev, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, total);
+    if (!rb) {
+        wgpuCommandEncoderRelease(enc);
+        wgpuTextureViewRelease(view); wgpuTextureRelease(tex);
+        s->last_error = SANG_GPU_ERR_GPU_INIT; return 0uLL;
+    }
+    const uint64_t saved_frames = s->frames_rendered;
+    s->last_error = SANG_GPU_ERR_NONE;
+    sang_gpu_pre_pass(s, dev, enc, view, (uint32_t)w, (uint32_t)h, (uint32_t)s->target_fmt);
+    s->frames_rendered = saved_frames;
+    if (s->last_error != SANG_GPU_ERR_NONE) {
+        wgpuBufferRelease(rb);
+        wgpuCommandEncoderRelease(enc);
+        wgpuTextureViewRelease(view); wgpuTextureRelease(tex);
+        return 0uLL;
+    }
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = tex;
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = rb;
+    dst.layout.bytesPerRow = bpr;
+    dst.layout.rowsPerImage = (uint32_t)h;
+    WGPUExtent3D ext = { (uint32_t)w, (uint32_t)h, 1u };
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    if (!cb) {
+        wgpuBufferRelease(rb);
+        wgpuTextureViewRelease(view); wgpuTextureRelease(tex);
+        s->last_error = SANG_GPU_ERR_OFFSCREEN; return 0uLL;
+    }
+    wgpuQueueSubmit(s->queue, 1u, &cb);
+    wgpuCommandBufferRelease(cb);
+    SangMapWait *wait = NULL;
+    const uint8_t *data = sang_gpu_map_read(dev, rb, total, &wait);
+    if (!data || !wait) {
+        if (wait) sang_map_wait_release(wait);
+        wgpuTextureViewRelease(view); wgpuTextureRelease(tex);
+        s->last_error = SANG_GPU_ERR_OFFSCREEN; return 0uLL;
+    }
+    const int bgra = (s->target_fmt == WGPUTextureFormat_BGRA8UnormSrgb ||
+                      s->target_fmt == WGPUTextureFormat_BGRA8Unorm);
+    for (uint64_t y = 0u; y < h; y++) {
+        const uint8_t *srow = data + y * (uint64_t)bpr;
+        uint8_t *drow = out + y * (w * 4uLL);
+        if (bgra) {
+            for (uint64_t x = 0u; x < w; x++) {
+                drow[x * 4u + 0u] = srow[x * 4u + 2u];
+                drow[x * 4u + 1u] = srow[x * 4u + 1u];
+                drow[x * 4u + 2u] = srow[x * 4u + 0u];
+                drow[x * 4u + 3u] = 255u;
+            }
+        } else {
+            for (uint64_t x = 0u; x < w; x++) {
+                drow[x * 4u + 0u] = srow[x * 4u + 0u];
+                drow[x * 4u + 1u] = srow[x * 4u + 1u];
+                drow[x * 4u + 2u] = srow[x * 4u + 2u];
+                drow[x * 4u + 3u] = 255u;
+            }
+        }
+    }
+    sang_map_wait_release(wait);
+    wgpuTextureViewRelease(view);
+    wgpuTextureRelease(tex);
+    return 1uLL;
+}
+
 #else // !SANG_GPU_HAS_WGPU : stub fail-closed, la soumission CPU reste testable.
 
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
@@ -11417,6 +11531,13 @@ uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
     (void)out_nrm; (void)out_nrm_cap;
     return 0uLL; // pas de GPU : readback impossible, fail-closed
 }
+
+uint64_t sang_gpu_offscreen_capture(uint64_t w, uint64_t h, uint8_t *out, uint64_t out_cap) {
+    (void)w; (void)h; (void)out; (void)out_cap;
+    g_sang.last_error = SANG_GPU_ERR_OFFSCREEN;
+    return 0uLL;
+}
+
 
 uint64_t sang_gpu_debug_read_hdr_color(uint64_t x, uint64_t y, uint64_t *out, uint64_t out_cap) {
     (void)x; (void)y; (void)out; (void)out_cap;

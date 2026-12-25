@@ -208,6 +208,8 @@ let _ = sh.present(mut scene, kind, active)        // la passe 3D se déclenche 
 - Preuves : `viewer --depth-demo [--flip-order] [--demo-hud] --headless-render
   out.png` (sondes de pixels sur stdout ; `scripts/verify` les asserting).
 
+- **Capture hors écran R10** : `sang.gpu_offscreen_capture(w, h) -> Option<Vec<u8>>` rend la frame stagée (même chemin HDR que le pre-pass) dans une texture temporaire au format host et retourne `w*h*4` octets RGBA8 sRGB straight-alpha. Synchrone, uniquement pour portraits/aperçus mis en cache (jamais par frame) ; device requis (un present depuis `gpu_attach`), `frames_rendered` inchangé, échec `.None` (code 20) sinon. Côté UI : `ui.Window.upload_image` / `replace_image` + `View.image`.
+
 ## Skinning GPU + instancing (lot R2) — pour les vagues d'instances
 
 Quand le skinning CPU devient le goulot (beaucoup de mobs animés) : les
