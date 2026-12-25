@@ -6,8 +6,14 @@ bibliothèque `sang/` (`package.blood` + fichiers `.blood`, namespace `sang`,
 `sang_viewer.main` — consommateur de démo de la lib, avec le `main` et la boucle
 hors de la lib), dépendances vendorées dans `vendor/` montées comme membres.
 
-**Blood est pré-alpha (0.0.19).** Ce workspace Linux (Wayland/Vulkan,
+**Blood est pré-alpha (0.0.23).** Ce workspace Linux (Wayland/Vulkan,
 wgpu-native dans `~/.local/wgpu-native`) est **celui validé** sur cette machine.
+
+## Aucune rétrocompatibilité
+
+Le projet ne garantit aucune compatibilité avec une ancienne version de
+Blood ni avec une ancienne API de SANG. Remplacer franchement, supprimer
+l'ancien chemin et ses tests, sans migration ni repli.
 
 ## Références officielles
 

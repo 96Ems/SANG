@@ -19,7 +19,7 @@ Blood `0.0.23` refuse la lecture directe d’un champ `priv` hors de son package
 - `ui/s_tier_input_tests.blood`, `ui/engine_v2_integration_tests.blood` et `ui/engine_v2_review_tests.blood` : mêmes appels publics dans les assertions, comme dans `pkg/ui` `v0.0.23`.
 - `ui/engine_render_tests.blood` : l’assertion sur `Fence.serial` (champ privé de `ui.render_plan` en `0.0.23`) est remplacée par `complete(first) && !complete(first)`, correction identique à celle de `pkg/ui` `v0.0.23`.
 
-Ces changements restent compatibles avec Blood `0.0.19`. Validation effectuée avec `0.0.23` et `0.0.19` : `./scripts/blood check`, `./scripts/blood test --release sang`, `./scripts/blood lint sang` et `./scripts/blood build sang_viewer.main --release -o out/sang-viewer`.
+Validation effectuée avec Blood `0.0.23` : `./scripts/blood check`, `./scripts/blood test --release sang`, `./scripts/blood lint sang` et `./scripts/blood build sang_viewer.main --release -o out/sang-viewer`.
 
 Les neuf `package.blood` vendorés sont **identiques aux manifests officiels** : aucun `batches` personnalisé n’y est déclaré. Les batches par défaut de Blood (sources du package, tests `*_tests.blood` exclus du build) fonctionnent tels quels, y compris quand le package est monté dans un workspace imbriqué ou en submodule (par ex. `consumer/vendor/sang`). Les `c_sources` C du host sont relatifs au package et inchangés. Ne pas réintroduire de chemins propres à une racine de workspace (comme `vendor/ui/*.blood`) dans ces manifests : cela casserait la réutilisation imbriquée.
 
@@ -44,7 +44,7 @@ Validation requise après tout changement du host :
 
 ## Pourquoi des dépendances locales
 
-Blood (testé en `0.0.19` et `0.0.23`) confine les packages FFI externes à leur propre répertoire et leur ajoute `-fno-gnu-inline-asm`. Le host Linux de `pkg/ui` utilise précisément l’asm ELF `.deplibs` pour déclarer ses bibliothèques optionnelles. Une dépendance externe ne peut donc pas compiler ce host sans contourner la sandbox.
+Blood (testé en `0.0.23`) confine les packages FFI externes à leur propre répertoire et leur ajoute `-fno-gnu-inline-asm`. Le host Linux de `pkg/ui` utilise précisément l’asm ELF `.deplibs` pour déclarer ses bibliothèques optionnelles. Une dépendance externe ne peut donc pas compiler ce host sans contourner la sandbox.
 
 Les mêmes sources sont ici montées comme membres locaux du workspace. Cela conserve les garde-fous pour les vrais packages externes et évite de modifier le cache `.blood/pkgs` ou d’ajouter des drapeaux qui désactiveraient la protection.
 
