@@ -721,25 +721,25 @@ typedef struct {
     // on the FINAL debug view (debug views bypass bloom as they
     // bypassent le tonemap).
     int bloom_enabled;
-    SangGpuBloom bloom;       // config stagée (seuil/knee/intensité/poids/rayons)
+    SangGpuBloom bloom;       // staged config (threshold/knee/intensity/weights/radii)
 
-    // ---- R7 : environnement / détail / brouillard (côté CPU) ----
-    // Tous DÉSACTIVÉS par défaut (flags = 0) → chemins existants inchangés.
-    SangGpuEnv env;           // uniforme stagé (flags = bits actifs + SSAO à l'upload)
-    uint32_t env_active_flags; // copie pratique de env.flags[0] côté CPU (sans bit SSAO)
-    int env_any_ready;        // (inutilisé hors GPU) état logique R7 armé
+    // ---- R7: environment / detail / fog (CPU side) ----
+    // All DISABLED by default (flags = 0) → existing paths unchanged.
+    SangGpuEnv env;           // staged uniform (flags = active bits + SSAO at upload)
+    uint32_t env_active_flags; // handy copy of env.flags[0] on the CPU side (without SSAO bit)
+    int env_any_ready;        // (unused outside GPU) R7 logical state armed
 
-    // ---- R8 : post-process (côté CPU) ----
-    // Tous les flags sont dans post.flags (0 par défaut) ; bloom_quality = 0
-    // (classique R5) par défaut, radius pyramide = 1.0. Sans activation, le
-    // chemin R5/R3A reste strictement inchangé.
+    // ---- R8: post-process (CPU side) ----
+    // All flags are in post.flags (0 by default); bloom_quality = 0
+    // (classic R5) by default, pyramid radius = 1.0. Without activation, the
+    // R5/R3A path stays strictly unchanged.
     SangGpuPost post;
-    int bloom_quality;         // 0 = classique R5 (défaut), 1 = pyramide 5 niveaux
-    float bloom_pyr_radius;    // rayon des taps (0.25..4.0)
+    int bloom_quality;         // 0 = classic R5 (default), 1 = 5-level pyramid
+    float bloom_pyr_radius;    // radius of the taps (0.25..4.0)
 
-    // ---- R9 : FX (particules/rubans/décalques/cutout/silhouette, CPU) ----
-    // Config stagée + staging par frame (les compteurs sont remis à zéro par
-    // begin_frame et consommés par le pre-pass). Capacités fixes par mode.
+    // ---- R9: FX (particles/ribbons/decals/cutout/silhouette, CPU) ----
+    // Staged config + per-frame staging (the counters are reset to zero by
+    // begin_frame and consumed by the pre-pass). Fixed capacities per mode.
     int fx_ortho;
     float fx_view_dir[3];
     float fx_near, fx_far;
@@ -765,35 +765,35 @@ typedef struct {
     uint64_t fx_rib_pre_ribbons, fx_rib_pre_points, fx_rib_pre_segs;
     SangGpuFxDecal *fx_decals_add, *fx_decals_pre;
     uint64_t fx_decals_add_count, fx_decals_pre_count;
-    uint64_t fx_overflow; // cumulatif (capacity rejets), remis à zéro par reset
+    uint64_t fx_overflow; // cumulative (capacity rejections), reset to zero by reset
     uint64_t stat_fx_sprite_count, stat_fx_ribbon_count, stat_fx_ribbon_point_count;
     uint64_t stat_fx_ribbon_segment_count, stat_fx_decal_count;
     uint64_t stat_fx_draws, stat_fx_sprite_draws, stat_fx_ribbon_draws, stat_fx_decal_draws;
     uint64_t stat_fx_silhouette_draws, stat_fx_cutout_active;
 
-    // ---- R6 : textures baseColor (côté CPU) ----
-    // Activé uniquement par sang_gpu_set_textures_enabled (flag viewer
-    // --textures) ; DÉSACTIVÉ par défaut — sans activation, tous les chemins
-    // R1..R5 sont strictement inchangés (mêmes modules WGSL, pipelines, bind
-    // groups, uploads). Table de records + config R1 globale de slots.
+    // ---- R6: baseColor textures (CPU side) ----
+    // Enabled only by sang_gpu_set_textures_enabled (viewer flag
+    // --textures); DISABLED by default — without activation, all paths
+    // R1..R5 are strictly unchanged (same WGSL modules, pipelines, bind
+    // groups, uploads). Record table + global R1 slot config.
     int tex_enabled;
     SangGpuTexture textures[SANG_GPU_MAX_TEXTURES];
     uint64_t tex_count;         // records vivants
-    uint64_t tex_generation;    // incrémenté à chaque upload/free (invalide les bind groups)
-    // Config R1 globale (sang_gpu_set_material_textures) : parallèle à la
-    // table de matériaux R1. r1_mat_slots[m] = slot ou SANG_GPU_TEX_SLOT_NONE.
+    uint64_t tex_generation;    // incremented at each upload/free (invalidates bind groups)
+    // Global R1 config (sang_gpu_set_material_textures): parallel to the
+    // R1 material table. r1_mat_slots[m] = slot or SANG_GPU_TEX_SLOT_NONE.
     uint32_t *r1_mat_slots;
     uint64_t r1_mat_slots_count;
     uint64_t *r1_slot_textures;
     uint64_t r1_slot_textures_count;
-    uint64_t r1_tex_config_version; // incrémenté à chaque set_material_textures
+    uint64_t r1_tex_config_version; // incremented at each set_material_textures
 
 #if SANG_GPU_HAS_WGPU
-    // Objets GPU, créés paresseusement au premier pre-pass (on n'a le device qu'à
-    // cet instant). `device` est emprunté : il appartient au host, jamais libéré
-    // ici. `queue` est une référence OWNED (wgpuDeviceGetQueue est
-    // ReturnedWithOwnership) : obtenue une fois à l'init, libérée dans
-    // sang_gpu_release_gpu — jamais reprise à chaque frame.
+    // GPU objects, lazily created at the first pre-pass (we only have the device at
+    // that moment). `device` is borrowed: it belongs to the host, never freed
+    // here. `queue` is an OWNED reference (wgpuDeviceGetQueue is
+    // ReturnedWithOwnership): obtained once at init, freed in
+    // sang_gpu_release_gpu — never retaken each frame.
     WGPUDevice device;
     WGPUQueue queue;
     WGPUTextureFormat target_fmt;
@@ -815,13 +815,13 @@ typedef struct {
     // ---- R2 GPU ----
     int skin_ready;
     WGPUShaderModule skin_shader;
-    WGPUBindGroupLayout skin_bgl0;      // group 0 : uniforme frame seul
-    WGPUBindGroupLayout skin_bgl1;      // group 1 : matériaux + palette + instances
+    WGPUBindGroupLayout skin_bgl0;      // group 0: frame uniform only
+    WGPUBindGroupLayout skin_bgl1;      // group 1: materials + palette + instances
     WGPUPipelineLayout skin_pl;
     WGPURenderPipeline skin_pipeline;
-    WGPUBindGroup skin_frame_bg;        // group 0, référence uni_buf (partagé R1)
-    WGPUBuffer palette_buf;             // storage global des matrices de joints
-    // Readback compute (debug d'équivalence GPU vs CPU, créé à la demande).
+    WGPUBindGroup skin_frame_bg;        // group 0, uni_buf reference (shared R1)
+    WGPUBuffer palette_buf;             // global storage of joint matrices
+    // Compute readback (GPU vs CPU equivalence debug, created on demand).
     int compute_ready;
     WGPUShaderModule compute_shader;
     WGPUBindGroupLayout compute_bgl;
@@ -835,7 +835,7 @@ typedef struct {
     WGPUTextureView gbuf_view[SANG_GPU_GBUF_COUNT];
     uint32_t gbuf_w, gbuf_h;
     uint64_t gbuf_recreations;
-    WGPUTextureView gbuf_bg1_depth;     // depth_view utilisé dans deferred_bg1
+    WGPUTextureView gbuf_bg1_depth;     // depth_view used in deferred_bg1
     WGPUShaderModule deferred_shader;
     WGPUBindGroupLayout deferred_bgl0;  // uniform deferred + lights
     WGPUBindGroupLayout deferred_bgl1;  // 3 textures G-buffer + depth
@@ -845,7 +845,7 @@ typedef struct {
     WGPUBuffer lights_buf;
     WGPUBindGroup deferred_bg0;
     WGPUBindGroup deferred_bg1;
-    // R21 : volume de lumiere bakee (2 textures tableau 2D 128x128, 12 couches).
+    // R21: baked light volume (2 2D array textures 128x128, 12 layers).
     WGPUTexture vol_w_tex;
     WGPUTextureView vol_w_view;
     WGPUTexture vol_d_tex;
@@ -870,13 +870,13 @@ typedef struct {
     uint32_t vol_measure;
     WGPURenderPipeline r1_gbuf_pipeline; // geometry R1 → G-buffer (entry fs_gbuffer)
     WGPURenderPipeline r2_gbuf_pipeline; // geometry R2 → G-buffer (entry fs_gbuffer)
-    // R3A révisé (review) : image hdr_color HDR linéaire persistée entre la
-    // passe lighting et la passe composite (lot glow ultérieur). Jamais liée
-    // en texture ET en attachment dans la même passe.
+    // R3A revised (review): linear HDR hdr_color image persisted between the
+    // lighting pass and the composite pass (later glow lot). Never bound
+    // as texture AND as attachment in the same pass.
     WGPUTexture hdr_color_tex;           // RGBA16Float (fallback RGBA32Float)
     WGPUTextureView hdr_color_view;      // RenderAttachment|TextureBinding|CopySrc
     WGPUShaderModule composite_shader;
-    WGPUBindGroupLayout composite_bgl0;  // uniform deferred seul
+    WGPUBindGroupLayout composite_bgl0;  // deferred uniform only
     WGPUBindGroupLayout composite_bgl1; // hdr_color + 3 G-buffer + depth
     WGPUPipelineLayout composite_pl;
     WGPURenderPipeline composite_pipeline;
@@ -884,64 +884,64 @@ typedef struct {
     WGPUBindGroup composite_bg1;
 
     // ---- R4A GPU (shadow map directionnelle) ----
-    // Group 2 partagé lighting/composite : params + shadow map + sampler_comparison.
-    // Créé dans try_init_hdr_format (toujours présent, dummy quand shadows off).
+    // Shared group 2 lighting/composite: params + shadow map + sampler_comparison.
+    // Created in try_init_hdr_format (always present, dummy when shadows off).
     WGPUBindGroupLayout shadow_bgl;
     WGPUSampler shadow_sampler;        // comparison LessEqual, nearest, clamp
-    WGPUBuffer shadow_params_buf;      // SangGpuShadow réel (écrit ssi shadow actif)
-    WGPUBuffer shadow_dummy_params_buf;// zéroté à jamais (enabled = 0)
-    WGPUTexture shadow_dummy_tex;      // 1×1 Depth32Float initialisée à 1.0
+    WGPUBuffer shadow_params_buf;      // real SangGpuShadow (written iff shadow active)
+    WGPUBuffer shadow_dummy_params_buf;// zeroed forever (enabled = 0)
+    WGPUTexture shadow_dummy_tex;      // 1×1 Depth32Float initialized to 1.0
     WGPUTextureView shadow_dummy_view;
     WGPUBindGroup shadow_bg_dummy;     // params dummy + map dummy + sampler
-    // Créés paresseusement au premier frame shadow actif (init_shadow) :
+    // Lazily created at the first active shadow frame (init_shadow):
     int shadow_ready;
     WGPUTexture shadow_tex;            // Depth32Float RenderAttachment|TextureBinding
     WGPUTextureView shadow_view;
     uint32_t shadow_tex_size;
-    uint64_t shadow_recreations;       // UNIQUEMENT si taille/config change (pas au resize écran)
+    uint64_t shadow_recreations;       // ONLY if size/config changes (not at screen resize)
     WGPUBuffer shadow_uni_buf;         // layout SangGpuFrame, view_proj = light_vp (VS depth-only)
     WGPUBindGroup shadow_bg_r1;        // bgl R1 : shadow_uni_buf + mat_buf
     WGPUBindGroup shadow_bg_skin0;     // skin_bgl0 : shadow_uni_buf
-    WGPUBindGroup shadow_bg_deferred;  // shadow_bgl : params réel + map réelle + sampler
-    WGPURenderPipeline shadow_pipeline_r1; // depth-only, VS R1 réel (vs_main)
-    WGPURenderPipeline shadow_pipeline_r2; // depth-only, VS skin réel (vs_main)
+    WGPUBindGroup shadow_bg_deferred;  // shadow_bgl: real params + real map + sampler
+    WGPURenderPipeline shadow_pipeline_r1; // depth-only, real R1 VS (vs_main)
+    WGPURenderPipeline shadow_pipeline_r2; // depth-only, real skin VS (vs_main)
 
-    // ---- R4B GPU (timestamps GPU à la demande) ----
-    // QuerySet Timestamp (5 writes : début pre-pass 3D, après shadow, après
-    // G-buffer, après lighting, après composite) + buffer de resolve persistant.
-    // Le buffer de READBACK est une allocation TEMPORAIRE à chaque appel
-    // (pattern SangMapWait/sang_gpu_map_read éprouvé du fichier — jamais de
-    // buffer MapRead persistant réutilisé, jamais d'UAF sur callback tardif).
-    // Créés paresseusement (init_timing) SEULEMENT si le device a les features
-    // (TimestampQuery + InsideEncoders) ET une période non nulle ; sinon
-    // timing_supported = 0 et toute demande de timings → erreur explicite.
-    int timing_supported;           // features présentes ET period > 0
-    int timing_enabled;             // demandé par l'appelant (gpu_timing_set_enabled)
-    int timing_ready;               // QuerySet + resolve buffer créés
+    // ---- R4B GPU (GPU timestamps on demand) ----
+    // Timestamp QuerySet (5 writes: start of 3D pre-pass, after shadow, after
+    // G-buffer, after lighting, after composite) + persistent resolve buffer.
+    // The READBACK buffer is a TEMPORARY allocation at each call
+    // (proven SangMapWait/sang_gpu_map_read pattern of the file — never a
+    // reused persistent MapRead buffer, never a UAF on late callback).
+    // Lazily created (init_timing) ONLY if the device has the features
+    // (TimestampQuery + InsideEncoders) AND a period > 0; otherwise
+    // timing_supported = 0 and any timing request → explicit error.
+    int timing_supported;           // features present AND period > 0
+    int timing_enabled;             // requested by the caller (gpu_timing_set_enabled)
+    int timing_ready;               // QuerySet + resolve buffer created
     float timing_period_ns;         // wgpuQueueGetTimestampPeriod (ns/tick)
     WGPUQuerySet timing_query_set;  // 5 timestamps
     WGPUBuffer timing_resolve_buf;  // QueryResolve | CopySrc (5 × u64) — persistant
     uint64_t timing_last_ns[5];     // derniers ticks relus (bruts, avant ×period)
-    int timing_last_valid;          // les timing_last_ns sont-ils à jour ET ordonnés ?
+    int timing_last_valid;          // are the timing_last_ns up to date AND ordered?
 
-    // ---- R5 GPU (bloom HDR, DÉSACTIVÉ par défaut) ----
-    // Créés paresseusement au premier frame bloom actif (init_bloom) puis
-    // recréés au resize / quand hdr_color_view change (ensure_bloom). Jamais
-    // liés quand le bloom est off : le chemin R3A/R4A/R4B garde ses modules,
-    // pipelines et bind groups D'ORIGINE (non-régression SHA-256).
-    // Chaîne de passes (fullscreen triangles, même encoder que le pre-pass) :
-    //   bright   : hdr_color → bloom[0] (demi-résolution, seuil soft-knee)
+    // ---- R5 GPU (HDR bloom, DISABLED by default) ----
+    // Lazily created at the first active bloom frame (init_bloom) then
+    // recreated at resize / when hdr_color_view changes (ensure_bloom). Never
+    // bound when bloom is off: the R3A/R4A/R4B path keeps its modules,
+    // ORIGINAL pipelines and bind groups (SHA-256 no-regression).
+    // Pass chain (fullscreen triangles, same encoder as the pre-pass):
+    //   bright   : hdr_color → bloom[0] (half-resolution, soft-knee threshold)
     //   blur H   : bloom[0] → bloom[1] (demi)      blur V : bloom[1] → bloom[0]
     //   down     : bloom[0] → bloom[2] (quart, box 2×2)
     //   blur H   : bloom[2] → bloom[3] (quart)     blur V : bloom[3] → bloom[2]
-    //   composite+glow : hdr_color + poids×(bloom[0], bloom[2]) AVANT
-    //   exposition/tonemap → target host (pipeline SÉPARÉ bloom_composite).
+    //   composite+glow: hdr_color + weight×(bloom[0], bloom[2]) BEFORE
+    //   exposure/tonemap → host target (SEPARATE bloom_composite pipeline).
     int bloom_ready;
     WGPUShaderModule bloom_shader;           // bright + blur + downsample
-    WGPUShaderModule bloom_composite_shader; // composite + glow (module SÉPARÉ :
-    // le module composite R3A d'origine reste intact pour le chemin bloom off)
+    WGPUShaderModule bloom_composite_shader; // composite + glow (SEPARATE module:
+    // the original R3A composite module stays intact for the bloom off path)
     WGPUBindGroupLayout bloom_bgl0;          // group 0 : uniforme SangGpuBloomFrame
-    WGPUBindGroupLayout bloom_bgl1;          // group 1 : UNE texture source
+    WGPUBindGroupLayout bloom_bgl1;          // group 1: ONE source texture
     WGPUBindGroupLayout bloom_composite_bgl; // group 3 composite : uniforme + 2 textures
     WGPUPipelineLayout bloom_pl;             // passes offscreen (groupes 0+1)
     WGPUPipelineLayout bloom_composite_pl;   // composite+glow (groupes 0..3)
@@ -953,13 +953,13 @@ typedef struct {
     WGPURenderPipeline bloom_blur_v_quarter_pipeline;
     WGPURenderPipeline bloom_composite_pipeline;
     WGPUBuffer bloom_frame_buf;              // uniforme SangGpuBloomFrame (64 o)
-    WGPUBindGroup bloom_bg0;                 // group 0 partagé des passes offscreen
-    // Cibles ping-pong : [0]/[1] = demi-résolution, [2]/[3] = quart de
-    // résolution. Format = gbuf_fmt (RGBA16Float, fallback RGBA32Float).
+    WGPUBindGroup bloom_bg0;                 // group 0 shared by offscreen passes
+    // Ping-pong targets: [0]/[1] = half-resolution, [2]/[3] = quarter of
+    // resolution. Format = gbuf_fmt (RGBA16Float, fallback RGBA32Float).
     WGPUTexture bloom_tex[4];
     WGPUTextureView bloom_view[4];
-    uint32_t bloom_w, bloom_h;               // dimensions PLEIN ÉCRAN des cibles
-    WGPUTextureView bloom_src_hdr_view;      // hdr_color_view liée dans les bind groups
+    uint32_t bloom_w, bloom_h;               // FULL SCREEN dimensions of the targets
+    WGPUTextureView bloom_src_hdr_view;      // hdr_color_view bound in the bind groups
     WGPUBindGroup bloom_bg_bright;           // src = hdr_color_view
     WGPUBindGroup bloom_bg_blur_h0;          // src = view[0] → cible view[1]
     WGPUBindGroup bloom_bg_blur_v0;          // src = view[1] → cible view[0]
@@ -967,35 +967,35 @@ typedef struct {
     WGPUBindGroup bloom_bg_blur_h1;          // src = view[2] → cible view[3]
     WGPUBindGroup bloom_bg_blur_v1;          // src = view[3] → cible view[2]
     WGPUBindGroup bloom_bg_composite;        // group 3 : uniforme + view[0] + view[2]
-    uint64_t bloom_recreations;              // créations/recréations des cibles
+    uint64_t bloom_recreations;              // creations/recreations of the targets
 
-    // ---- R7 GPU (environnement analytique / détail / brouillard) ----
-    // Créés paresseusement au premier frame où une option R7 est active
-    // (init_env). Jamais liés quand tout est off → pipelines/modules R3A
-    // d'origine intacts (non-régression byte-à-byte).
+    // ---- R7 GPU (analytic environment / detail / fog) ----
+    // Lazily created at the first frame where an R7 option is active
+    // (init_env). Never bound when all is off → R3A pipelines/modules
+    // original intact (byte-to-byte no-regression).
     int env_gpu_ready;
     WGPUBindGroupLayout env_bgl;      // group 3 lighting / group 1-2 geometry R1 : env uniform + AO texture
     WGPUShaderModule lighting_ext_shader;
     WGPUPipelineLayout lighting_ext_pl; // [deferred_bgl0, deferred_bgl1, shadow_bgl, env_bgl]
     WGPURenderPipeline lighting_ext_pipeline;
     WGPUBuffer env_uni_buf;           // SangGpuEnv
-    WGPUShaderModule r1_detail_shader;     // R1 G-buffer + détail (sans textures)
-    WGPUShaderModule r1_detail_tex_shader; // R1 G-buffer + détail + textures
+    WGPUShaderModule r1_detail_shader;     // R1 G-buffer + detail (without textures)
+    WGPUShaderModule r1_detail_tex_shader; // R1 G-buffer + detail + textures
     WGPUPipelineLayout r1_detail_pl;       // [bgl, env_bgl]
     WGPUPipelineLayout r1_detail_tex_pl;   // [bgl, tex_bgl, env_bgl]
     WGPURenderPipeline r1_gbuf_detail_pipeline;
     WGPURenderPipeline r1_gbuf_detail_tex_pipeline;
     WGPUBindGroup env_bg;             // group env : env_uni_buf + vue AO (dummy si SSAO off)
-    WGPUTextureView env_bg_ao_view;   // vue AO liée (détection resize / SSAO)
-    WGPUTexture ao_dummy_tex;         // 1×1 factice (jamais échantillonnée quand SSAO off)
+    WGPUTextureView env_bg_ao_view;   // bound AO view (resize detection / SSAO)
+    WGPUTexture ao_dummy_tex;         // 1×1 fake (never sampled when SSAO off)
     WGPUTextureView ao_dummy_view;
-    WGPUSampler ao_sampler;          // linéaire (RGBA16Float) ou nearest (fallback)
+    WGPUSampler ao_sampler;          // linear (RGBA16Float) or nearest (fallback)
     uint64_t env_bg_gbuf_w, env_bg_gbuf_h;
 
-    // ---- R8 GPU (post-process : SSAO, bloom pyramide, FXAA, composite étendu) ----
-    // Créés paresseusement au premier frame où une option R8 est active
-    // (init_post / init_bloom_pyr) puis libérés par release_post (appelé par
-    // release_hdr). Jamais liés quand tout est off.
+    // ---- R8 GPU (post-process: SSAO, pyramid bloom, FXAA, extended composite) ----
+    // Lazily created at the first frame where an R8 option is active
+    // (init_post / init_bloom_pyr) then freed by release_post (called by
+    // release_hdr). Never bound when all is off.
     int post_ready;
     WGPUBindGroupLayout ssao_bgl0;    // group 0 : uniforme SSAO
     WGPUBindGroupLayout ssao_bgl1;    // group 1 : texture source (Float) + depth
@@ -1011,13 +1011,13 @@ typedef struct {
     WGPUBindGroup ssao_blur_bg;       // ssao_raw + depth
     WGPUTextureView ssao_src_gb0_view;
     WGPUTextureView ssao_src_depth_view;
-    WGPUTexture ldr_tex;              // cible tonemappée offscreen pour FXAA (format target_fmt)
+    WGPUTexture ldr_tex;              // offscreen tonemapped target for FXAA (format target_fmt)
     WGPUTextureView ldr_view;
     uint32_t post_tex_w, post_tex_h;
-    uint64_t post_epoch;              // incrémenté à chaque recréation ssao/ldr (invalide env_bg)
+    uint64_t post_epoch;              // incremented at each ssao/ldr recreation (invalidates env_bg)
     uint64_t ssao_recreations;
     uint64_t env_bg_epoch;
-    // Composite étendu / FXAA
+    // Extended composite / FXAA
     WGPUShaderModule composite_ext_shader;
     WGPUBindGroupLayout post_comp_bgl3; // group 3 : uniforme post + bloom_a + bloom_b + sampler
     WGPUPipelineLayout composite_ext_pl; // [composite_bgl0, composite_bgl1, shadow_bgl, post_comp_bgl3]
@@ -1025,7 +1025,7 @@ typedef struct {
     WGPUBuffer post_frame_buf;          // SangGpuPostFrame
     WGPUBindGroup post_ext_bg;
     WGPUTextureView post_ext_view_a, post_ext_view_b;
-    WGPUSampler post_linear_sampler;    // linéaire si gbuf_fmt filtrable, nearest sinon
+    WGPUSampler post_linear_sampler;    // linear if gbuf_fmt filterable, nearest otherwise
     WGPUShaderModule fxaa_shader;
     WGPUBindGroupLayout fxaa_bgl0;      // group 0 : uniforme post
     WGPUBindGroupLayout fxaa_bgl1;      // group 1 : ldr texture + sampler
@@ -1034,7 +1034,7 @@ typedef struct {
     WGPUBindGroup fxaa_bg0;
     WGPUBindGroup fxaa_bg1;
     WGPUTextureView fxaa_ldr_view;
-    WGPUSampler fxaa_sampler;          // linéaire clamp
+    WGPUSampler fxaa_sampler;          // linear clamp
     // Bloom pyramide 5 niveaux
     int bloom_pyr_ready;
     WGPUShaderModule bloom_pyr_shader;
@@ -1058,7 +1058,7 @@ typedef struct {
     uint32_t bloom_pyr_w, bloom_pyr_h;
     uint64_t bloom_pyr_recreations;
 
-    // ---- R9 GPU (FX transparents + découpe/silhouette) ----
+    // ---- R9 GPU (transparent FX + cutout/silhouette) ----
     int fx_gpu_ready;
     WGPUBindGroupLayout fx_bgl;
     WGPUPipelineLayout fx_pl;
@@ -1092,36 +1092,36 @@ typedef struct {
     WGPUShaderModule xray_shader;
     WGPURenderPipeline r2_gbuf_xray_pipeline;
 
-    // ---- R6 GPU (textures baseColor, DÉSACTIVÉ par défaut) ----
-    // Créés paresseusement au premier pre-pass avec tex_enabled (init_tex),
-    // puis les objets GPU des textures au fur et à mesure des draws qui les
-    // référencent (ensure_texture_gpu). Jamais liés quand tex_enabled = 0 :
-    // les modules/pipelines/bind groups d'origine restent ceux utilisés.
+    // ---- R6 GPU (baseColor textures, DISABLED by default) ----
+    // Lazily created at the first pre-pass with tex_enabled (init_tex),
+    // then the GPU objects of textures as the draws that
+    // reference them (ensure_texture_gpu). Never bound when tex_enabled = 0:
+    // the original modules/pipelines/bind groups remain the ones used.
     int tex_ready;
-    WGPUBindGroupLayout tex_bgl;             // layout partagé (group 1 R1 / group 2 R2)
-    WGPUShaderModule r1_tex_shader;          // module R1 texturé (vs_main partagé)
-    WGPUShaderModule r2_tex_shader;          // module R2 texturé (vs_main partagé)
+    WGPUBindGroupLayout tex_bgl;             // shared layout (group 1 R1 / group 2 R2)
+    WGPUShaderModule r1_tex_shader;          // textured R1 module (shared vs_main)
+    WGPUShaderModule r2_tex_shader;          // textured R2 module (shared vs_main)
     WGPUPipelineLayout r1_tex_pl;            // [bgl R1, tex_bgl]
     WGPUPipelineLayout r2_tex_pl;            // [skin_bgl0, skin_bgl1, tex_bgl]
-    WGPURenderPipeline r1_tex_pipeline;      // forward R1 texturé (fs_main_tex)
-    WGPURenderPipeline r2_tex_pipeline;      // forward R2 texturé (fs_main_tex)
-    WGPURenderPipeline r1_gbuf_tex_pipeline; // geometry R1 → G-buffer texturé
-    WGPURenderPipeline r2_gbuf_tex_pipeline; // geometry R2 → G-buffer texturé
-    int gbuf_tex_ready;                      // pipelines gbuf texturés créés (format gbuf connu)
-    // Fallback blanc 1×1 INTERNE (pas dans la table d'ids) : occupe les slots
-    // inutilisés des bind groups (WebGPU exige des vues valides partout) ; il
-    // n'est JAMAIS échantilloné pour un slot NONE (early-return shader).
+    WGPURenderPipeline r1_tex_pipeline;      // textured forward R1 (fs_main_tex)
+    WGPURenderPipeline r2_tex_pipeline;      // textured forward R2 (fs_main_tex)
+    WGPURenderPipeline r1_gbuf_tex_pipeline; // geometry R1 → textured G-buffer
+    WGPURenderPipeline r2_gbuf_tex_pipeline; // geometry R2 → textured G-buffer
+    int gbuf_tex_ready;                      // textured gbuf pipelines created (gbuf format known)
+    // INTERNAL 1×1 white fallback (not in the id table): occupies the slots
+    // unused by the bind groups (WebGPU requires valid views everywhere); it
+    // is NEVER sampled for a NONE slot (early-return shader).
     int white_ready;
     WGPUTexture white_tex;
     WGPUTextureView white_view;
     WGPUSampler white_samp;
-    // Bind group « tout NONE » partagé : mat_slots = [NONE], 8 × fallback
-    // blanc. Utilisé pour les modèles SANS config de textures et pour le R1
-    // sans config — à n'importe quel index de groupe (même layout).
+    // Shared 'all NONE' bind group: mat_slots = [NONE], 8 × fallback
+    // white. Used for models WITHOUT texture config and for R1
+    // without config — at any group index (same layout).
     WGPUBuffer dummy_mat_slots_buf;
     WGPUBuffer dummy_tex_info_buf;
     WGPUBindGroup tex_bg_dummy;
-    // R1 global : buffers + bind group texturé (group 1), reconstruit quand la
+    // Global R1: buffers + textured bind group (group 1), rebuilt when the
     // config ou la génération tex change (clé = version + génération + count).
     WGPUBuffer r1_mat_slots_buf;
     WGPUBuffer r1_tex_info_buf;
