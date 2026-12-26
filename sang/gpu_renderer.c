@@ -7148,9 +7148,9 @@ static int sang_gpu_init_skin(SangGpu *s) {
     WGPUDevice dev = s->device;
     sang_gpu_release_skin(s); // clean retry: nothing leaked from a previous attempt
     // R6: module assembled from 4 chunks (COMMON + FN + RENDER_HEAD +
-    // RENDER_FS) — concaténation byte-identique à l'ancien module monolithique
-    // (le split R6 préserve le texte exact ; RENDER_HEAD est réutilisé tel
-    // quel par le module texturé, même vs_main).
+    // RENDER_FS) — concatenation byte-identical to the old monolithic module
+    // (the R6 split preserves the exact text; RENDER_HEAD is reused as
+    // is by the textured module, same vs_main).
     char *src = sang_gpu_concat4(SANG_GPU_SKIN_COMMON_WGSL, SANG_GPU_SKIN_FN_WGSL,
                                  SANG_GPU_SKIN_RENDER_HEAD_WGSL, SANG_GPU_SKIN_RENDER_FS_WGSL);
     if (!src) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
@@ -7158,7 +7158,7 @@ static int sang_gpu_init_skin(SangGpu *s) {
     free(src);
     if (!s->skin_shader) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
-    // Group 0 : uniforme frame seul (même contenu que R1, uni_buf partagé).
+    // Group 0: frame uniform only (same content as R1, shared uni_buf).
     WGPUBindGroupLayoutEntry e0[1];
     memset(e0, 0, sizeof(e0));
     e0[0].binding = 0u;
@@ -7169,7 +7169,7 @@ static int sang_gpu_init_skin(SangGpu *s) {
     bld0.entries = e0;
     s->skin_bgl0 = wgpuDeviceCreateBindGroupLayout(dev, &bld0);
 
-    // Group 1 : matériaux (FS), palette (VS), instances (VS), vertices (VS).
+    // Group 1: materials (FS), palette (VS), instances (VS), vertices (VS).
     WGPUBindGroupLayoutEntry e1[4];
     memset(e1, 0, sizeof(e1));
     e1[0].binding = 0u;
@@ -7218,7 +7218,7 @@ static int sang_gpu_init_skin(SangGpu *s) {
     desc.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
     desc.vertex.bufferCount = 0u; // vertex pulling : aucun vertex buffer
     desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.primitive.cullMode = WGPUCullMode_None; // doubleSided géré dans le shader
+    desc.primitive.cullMode = WGPUCullMode_None; // doubleSided handled in the shader
     desc.depthStencil = &ds;
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
@@ -7241,16 +7241,16 @@ static int sang_gpu_init_skin(SangGpu *s) {
                                           (uint64_t)SANG_GPU_MAX_PALETTE * 16u * sizeof(float));
     if (!s->skin_frame_bg || !s->palette_buf) { sang_gpu_release_skin(s); s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
-    // Les bind groups des modèles référencent palette_buf : on les invalide
-    // pour qu'ils soient recréés contre CE buffer (retry après échec, ou
-    // recréation du pipeline sur un device qui change).
+    // The model bind groups reference palette_buf: we invalidate them
+    // so that they are recreated against THIS buffer (retry after failure, or
+    // pipeline recreation on a changing device).
     sang_gpu_invalidate_models_gpu(s);
     s->skin_ready = 1;
     return 1;
 }
 
-// (Re)crée le bind group group 1 d'un modèle (matériaux + palette globale +
-// instances + vertices). À rappeler quand inst_buf change de taille.
+// (Re)creates the group 1 bind group of a model (materials + global palette +
+// instances + vertices). To call again when inst_buf changes size.
 static int sang_gpu_model_bind_group(SangGpu *s, SangGpuModel *m) {
     if (m->bg) wgpuBindGroupRelease(m->bg);
     m->bg = NULL;
@@ -7277,11 +7277,11 @@ static int sang_gpu_model_bind_group(SangGpu *s, SangGpuModel *m) {
     return 1;
 }
 
-// Crée et upload UNE FOIS les buffers GPU d'un modèle depuis ses copies CPU
-// (vertices de bind, indices, matériaux), puis son bind group. Compte les
-// octets statiques uploadés. Sans effet si déjà prêt. Les buffers sont créés
-// dans des LOCALES puis assignés d'un bloc : aucun état partiel ne fuit en
-// cas d'échec (retry propre à la frame suivante).
+// Creates and uploads ONCE the GPU buffers of a model from its CPU copies
+// (bind vertices, indices, materials), then its bind group. Counts the
+// uploaded static bytes. No effect if already ready. The buffers are created
+// in LOCALS then assigned in one block: no partial state leaks on
+// failure (clean retry at the next frame).
 static int sang_gpu_ensure_model_gpu(SangGpu *s, SangGpuModel *m) {
     if (m->gpu_ready) return 1;
     WGPUDevice dev = s->device;
@@ -7312,7 +7312,7 @@ static int sang_gpu_ensure_model_gpu(SangGpu *s, SangGpuModel *m) {
     m->inst_buf = nb;
     m->inst_buf_cap = inst_cap;
     if (!sang_gpu_model_bind_group(s, m)) {
-        sang_gpu_release_model_gpu(m); // rien ne reste référé à moitié
+        sang_gpu_release_model_gpu(m); // nothing remains half-referenced
         s->last_error = SANG_GPU_ERR_GPU_INIT;
         return 0;
     }
@@ -7323,10 +7323,10 @@ static int sang_gpu_ensure_model_gpu(SangGpu *s, SangGpuModel *m) {
     return 1;
 }
 
-// Grossit le buffer d'instances d'un modèle si la frame en demande plus.
-// Crée le NOUVEAU buffer avant de libérer l'ancien : en cas d'échec, l'ancien
-// état (buffer + bind group) reste intact et valide, et l'appelant saute le
-// draw du modèle pour cette frame (frame_ok = 0) au lieu de dessiner hors
+// Grows the instance buffer of a model if the frame requests more.
+// Creates the NEW buffer before freeing the old one: on failure, the old
+// state (buffer + bind group) stays intact and valid, and the caller skips the
+// model draw for this frame (frame_ok = 0) instead of drawing out of
 // plage.
 static int sang_gpu_ensure_instance_capacity(SangGpu *s, SangGpuModel *m) {
     if (m->instance_count <= m->inst_buf_cap) return 1;
@@ -7337,7 +7337,7 @@ static int sang_gpu_ensure_instance_capacity(SangGpu *s, SangGpuModel *m) {
     if (m->inst_buf) wgpuBufferRelease(m->inst_buf);
     m->inst_buf = nb;
     m->inst_buf_cap = cap;
-    if (!sang_gpu_model_bind_group(s, m)) { // le bind group référence inst_buf
+    if (!sang_gpu_model_bind_group(s, m)) { // the bind group references inst_buf
         sang_gpu_release_model_gpu(m);
         s->last_error = SANG_GPU_ERR_GPU_INIT;
         return 0;
@@ -7345,8 +7345,8 @@ static int sang_gpu_ensure_instance_capacity(SangGpu *s, SangGpuModel *m) {
     return 1;
 }
 
-// Crée le pipeline compute de readback (même fonction de skinning que le VS).
-// Retry propre : release préalable + release sur tout échec (rien ne fuite).
+// Creates the readback compute pipeline (same skinning function as the VS).
+// Clean retry: prior release + release on any failure (nothing leaks).
 static int sang_gpu_init_compute(SangGpu *s) {
     WGPUDevice dev = s->device;
     sang_gpu_release_compute(s);
@@ -7388,8 +7388,8 @@ static int sang_gpu_init_compute(SangGpu *s) {
     return 1;
 }
 
-// Attente de map async (pattern 2-propriétaires du host ui, simplifié : les
-// buffers de readback sont créés à chaque appel debug, jamais réutilisés).
+// Async map wait (2-owner pattern of the ui host, simplified: the
+// readback buffers are created at each debug call, never reused).
 typedef struct {
     atomic_uint refs;
     atomic_bool done;
@@ -7416,12 +7416,12 @@ static void sang_on_map(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, voi
     sang_map_wait_release(w);
 }
 
-// Mappe un buffer en lecture et attend le callback (poll device). PREND
-// ownership de la référence `buf` dans TOUS les chemins : l'appelant ne doit
-// plus la libérer lui-même. En succès, rend le pointeur mappé et *out_wait
-// (à passer à sang_map_wait_release, qui unmappe et libère le buffer) ; sinon
-// rend NULL (le buffer sera libéré par le wait state, potentiellement via le
-// callback tardif en cas de timeout — jamais de double release ni d'UAF).
+// Maps a buffer for reading and waits for the callback (device poll). TAKES
+// ownership of the `buf` reference in ALL paths: the caller must
+// no longer free it itself. On success, returns the mapped pointer and *out_wait
+// (to pass to sang_map_wait_release, which unmaps and frees the buffer); otherwise
+// returns NULL (the buffer will be freed by the wait state, potentially via the
+// late callback on timeout — never a double release nor a UAF).
 static const uint8_t *sang_gpu_map_read(WGPUDevice dev, WGPUBuffer buf, uint64_t size, SangMapWait **out_wait) {
     *out_wait = NULL;
     SangMapWait *mw = (SangMapWait *)calloc(1u, sizeof(*mw));
@@ -7429,7 +7429,7 @@ static const uint8_t *sang_gpu_map_read(WGPUDevice dev, WGPUBuffer buf, uint64_t
     atomic_init(&mw->refs, 2u);
     atomic_init(&mw->done, false);
     mw->status = WGPUMapAsyncStatus_Error;
-    mw->buf = buf; // le wait state possède la référence du buffer
+    mw->buf = buf; // the wait state owns the buffer reference
     WGPUBufferMapCallbackInfo mci = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mci.mode = WGPUCallbackMode_AllowSpontaneous;
     mci.callback = sang_on_map;
@@ -7440,7 +7440,7 @@ static const uint8_t *sang_gpu_map_read(WGPUDevice dev, WGPUBuffer buf, uint64_t
         wgpuDevicePoll(dev, 1u, NULL);
     }
     if (!atomic_load_explicit(&mw->done, memory_order_acquire)) {
-        // Timeout : on droppe la réf appelant ; le callback tardif libérera.
+        // Timeout: we drop the caller ref; the late callback will free.
         sang_map_wait_release(mw);
         return NULL;
     }
@@ -7453,35 +7453,35 @@ static const uint8_t *sang_gpu_map_read(WGPUDevice dev, WGPUBuffer buf, uint64_t
         sang_map_wait_release(mw);
         return NULL;
     }
-    *out_wait = mw; // refs = 1 (appelant) ; le release final unmappe + libère buf
+    *out_wait = mw; // refs = 1 (caller); the final release unmaps + frees buf
     return mapped;
 }
 
 // ---------------------------------------------------------------------------
-// R4B readback timestamps — RÉUTILISE le pattern sang_gpu_map_read /
-// sang_map_wait_release éprouvé ci-dessus (wait state HEAP à 2 refs, buffer
-// MapRead TEMPORAIRE créé à chaque appel, callback tardif/timeout gérés sans
-// UAF ni double release). Le resolve_buf persistant reste ; le buffer de
-// readback est jetable (debug à la demande, allocation acceptable).
+// R4B readback timestamps — REUSES the sang_gpu_map_read /
+// sang_map_wait_release proven above (HEAP wait state with 2 refs, buffer
+// MapRead TEMPORARY created at each call, late callback/timeout handled without
+// UAF nor double release). The persistent resolve_buf stays; the buffer of
+// readback is disposable (debug on demand, acceptable allocation).
 //
-// À appeler APRÈS le present de la frame mesurée : la copie resolve→readback
-// est soumise MAINTENANT, ordered sur la queue APRÈS les frames précédentes —
-// elle lit les ticks de la DERNIÈRE frame résolue (documenté).
+// To call AFTER the present of the measured frame: the resolve→readback copy
+// is submitted NOW, ordered on the queue AFTER the previous frames —
+// it reads the ticks of the LAST resolved frame (documented).
 // ---------------------------------------------------------------------------
 uint64_t sang_gpu_timing_read(void) {
 #if SANG_GPU_HAS_WGPU
     SangGpu *s = &g_sang;
-    s->timing_last_valid = 0; // invalidate AVANT tout chemin d'échec (fail-closed)
+    s->timing_last_valid = 0; // invalidate BEFORE any failure path (fail-closed)
     if (!s->timing_enabled || !s->timing_ready || !s->device || !s->queue ||
         !(s->timing_period_ns > 0.0f)) {
         s->last_error = SANG_GPU_ERR_TIMING;
         return 0uLL;
     }
     const uint64_t bytes = SANG_GPU_TIMING_QUERIES * sizeof(uint64_t);
-    // Buffer de readback TEMPORAIRE (jamais réutilisé — pattern du fichier).
+    // TEMPORARY readback buffer (never reused — file pattern).
     WGPUBuffer rb = sang_gpu_make_buffer(s->device, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, bytes);
     if (!rb) { s->last_error = SANG_GPU_ERR_TIMING; return 0uLL; }
-    // Copie resolve → readback dans un encoder soumis MAINTENANT.
+    // Resolve → readback copy in an encoder submitted NOW.
     WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(s->device, &ed);
     if (!enc) { wgpuBufferRelease(rb); s->last_error = SANG_GPU_ERR_TIMING; return 0uLL; }
@@ -7492,23 +7492,23 @@ uint64_t sang_gpu_timing_read(void) {
     if (!cmd) { wgpuBufferRelease(rb); s->last_error = SANG_GPU_ERR_TIMING; return 0uLL; }
     wgpuQueueSubmit(s->queue, 1u, &cmd);
     wgpuCommandBufferRelease(cmd);
-    // Map via le pattern éprouvé : PREND ownership de rb dans TOUS les chemins.
+    // Map via the proven pattern: TAKES ownership of rb in ALL paths.
     SangMapWait *wait = NULL;
     const uint8_t *data = sang_gpu_map_read(s->device, rb, bytes, &wait);
     if (!data || !wait) {
-        // sang_gpu_map_read a déjà libéré rb (callback tardif inclus).
+        // sang_gpu_map_read already freed rb (late callback included).
         s->last_error = SANG_GPU_ERR_TIMING;
         return 0uLL;
     }
     uint64_t ticks[SANG_GPU_TIMING_QUERIES];
     memcpy(ticks, data, bytes);
-    sang_map_wait_release(wait); // unmappe + libère rb
-    // Review R4B : valider l'ORDRE des ticks AVANT de poser last_valid — un
-    // reset/valeur invalide ne doit jamais underflower en durée énorme.
+    sang_map_wait_release(wait); // unmaps + frees rb
+    // R4B review: validate the ORDER of ticks BEFORE setting last_valid — a
+    // reset/invalid value must never underflow into a huge duration.
     for (uint32_t k = 1u; k < SANG_GPU_TIMING_QUERIES; k++) {
         if (ticks[k] < ticks[k - 1u]) {
             s->last_error = SANG_GPU_ERR_TIMING;
-            return 0uLL; // last_valid déjà à 0 — durées jamais calculées
+            return 0uLL; // last_valid already at 0 — durations never computed
         }
     }
     for (uint32_t k = 0u; k < SANG_GPU_TIMING_QUERIES; k++) s->timing_last_ns[k] = ticks[k];
@@ -7520,12 +7520,12 @@ uint64_t sang_gpu_timing_read(void) {
 #endif
 }
 
-// Readback debug : réapplique le skinning GPU (compute, MÊME fonction WGSL que
-// le vertex shader) pour l'instance `instance_ix` de la DERNIÈRE frame passée et
-// écrit les positions monde skinnées (out_pos, 3 flottants par vertex) et les
-// normales monde normalisées (out_nrm, 3 flottants par vertex). Rend le nombre
-// de vertices écrits, 0 si erreur (sans GPU, modèle inconnu, instance absente,
-// capacité insuffisante). Preuve d'équivalence GPU vs glb_rigged_scene_skin.
+// Debug readback: reapplies the GPU skinning (compute, SAME WGSL function as
+// the vertex shader) for the instance `instance_ix` of the LAST passed frame and
+// writes the skinned world positions (out_pos, 3 floats per vertex) and the
+// normalized world normals (out_nrm, 3 floats per vertex). Returns the number
+// of written vertices, 0 on error (without GPU, unknown model, absent instance,
+// insufficient capacity). GPU vs glb_rigged_scene_skin equivalence proof.
 uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
                                 float *out_pos, uint64_t out_pos_cap,
                                 float *out_nrm, uint64_t out_nrm_cap) {
@@ -7575,9 +7575,9 @@ uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
         return 0uLL;
     }
 
-    // FAIL-CLOSED : enc NULL ou compute pass NULL = échec explicite. On ne
-    // encode NI copies NI submit depuis des buffers non initialisés, et on
-    // libère tout sans mapper de données invalides.
+    // FAIL-CLOSED: NULL enc or NULL compute pass = explicit failure. We
+    // encode NEITHER copies NOR submit from uninitialized buffers, and we
+    // free everything without mapping invalid data.
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, NULL);
     if (!enc) {
         wgpuBindGroupRelease(bg);
@@ -7614,8 +7614,8 @@ uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
 
     SangMapWait *wpos = NULL;
     SangMapWait *wnrm = NULL;
-    // Les deux maps sont tentés dans tous les cas : sang_gpu_map_read prend
-    // ownership du buffer dans tous les chemins (pas de fuite si l'un échoue).
+    // Both maps are attempted in all cases: sang_gpu_map_read takes
+    // ownership of the buffer in all paths (no leak if one fails).
     const uint8_t *mpos = sang_gpu_map_read(dev, rb_pos, bytes, &wpos);
     const uint8_t *mnrm = sang_gpu_map_read(dev, rb_nrm, bytes, &wnrm);
     uint64_t written = 0uLL;
@@ -7633,10 +7633,10 @@ uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
         }
         written = n;
     }
-    if (wpos) sang_map_wait_release(wpos); // unmappe + libère rb_pos
-    if (wnrm) sang_map_wait_release(wnrm); // unmappe + libère rb_nrm
-    // rb_pos/rb_nrm sont libérés par les wait states (ownership transféré à
-    // sang_gpu_map_read) : ne PAS les releasing une seconde fois ici.
+    if (wpos) sang_map_wait_release(wpos); // unmaps + frees rb_pos
+    if (wnrm) sang_map_wait_release(wnrm); // unmaps + frees rb_nrm
+    // rb_pos/rb_nrm are freed by the wait states (ownership transferred to
+    // sang_gpu_map_read): do NOT release them a second time here.
     wgpuBindGroupRelease(bg);
     wgpuBufferRelease(out_buf);
     wgpuBufferRelease(nrm_buf);
@@ -7646,15 +7646,15 @@ uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
 
 
 // ---------------------------------------------------------------------------
-// R3A — HDR deferred : release, (re)création du G-buffer au resize, init des
-// pipelines. Tout est créé dans des LOCALES puis assigné d'un bloc quand
-// possible ; en cas d'échec, sang_gpu_release_hdr remet tout à NULL (retry
-// propre à la frame suivante, aucun objet partiel ne fuit).
+// R3A — HDR deferred: release, (re)creation of the G-buffer at resize, init of
+// pipelines. Everything is created in LOCALS then assigned in one block when
+// possible; on failure, sang_gpu_release_hdr resets everything to NULL (retry
+// clean at the next frame, no partial object leaks).
 // ---------------------------------------------------------------------------
 
-// R4A : libère les objets GPU de la shadow map (créés paresseusement par
-// init_shadow). Appelez depuis release_hdr (device change/detach) et des
-// chemins d'échec d'init_shadow. Ne touche PAS au compteur recreations.
+// R4A: frees the GPU objects of the shadow map (lazily created by
+// init_shadow). Call from release_hdr (device change/detach) and from
+// init_shadow failure paths. Does NOT touch the recreations counter.
 static void sang_gpu_release_shadow(SangGpu *s) {
     if (s->shadow_bg_deferred) wgpuBindGroupRelease(s->shadow_bg_deferred);
     if (s->shadow_bg_skin0) wgpuBindGroupRelease(s->shadow_bg_skin0);
@@ -7676,13 +7676,13 @@ static void sang_gpu_release_shadow(SangGpu *s) {
     s->shadow_ready = 0;
 }
 
-// R4A : crée paresseusement la shadow map Depth32Float + les pipelines
-// depth-only R1/R2 (MÊMES vertex shaders que les passes couleur : vs_main R1
-// et vs_main skin — skinning, palettes et instances RÉELS) + les bind groups
-// shadow. La light_vp arrive déjà calculée du côté Blood dans l'uniforme
-// frame shadow (slot view_proj) — jamais de VP caméra écrasé entre passes.
-// Échec → release complet + shadow_ready = 0 + last_error : le pre-pass lie
-// alors le bind group DUMMY (aucune ombre, fail-closed, jamais de panic).
+// R4A: lazily creates the Depth32Float shadow map + the pipelines
+// depth-only R1/R2 (SAME vertex shaders as the color passes: vs_main R1
+// and vs_main skin — REAL skinning, palettes and instances) + the bind groups
+// shadow. The light_vp arrives already computed from the Blood side in the uniform
+// frame shadow (slot view_proj) — never a camera VP overwritten between passes.
+// Failure → full release + shadow_ready = 0 + last_error: the pre-pass binds
+// then the DUMMY bind group (no shadow, fail-closed, never a panic).
 static int sang_gpu_init_shadow(SangGpu *s) {
     WGPUDevice dev = s->device;
     sang_gpu_release_shadow(s);
@@ -7702,8 +7702,8 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     s->shadow_uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuFrame));
     if (!s->shadow_view || !s->shadow_uni_buf) goto fail;
 
-    // Bind group R1 shadow : même bgl que le forward R1 ; binding 0 =
-    // shadow_uni_buf (view_proj = light_vp), binding 1 = mat_buf partagé.
+    // R1 shadow bind group: same bgl as forward R1; binding 0 =
+    // shadow_uni_buf (view_proj = light_vp), binding 1 = shared mat_buf.
     WGPUBindGroupEntry rbe[2];
     memset(rbe, 0, sizeof(rbe));
     rbe[0].binding = 0u;
@@ -7730,7 +7730,7 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     kbgd.entries = kbe;
     s->shadow_bg_skin0 = wgpuDeviceCreateBindGroup(dev, &kbgd);
 
-    // Bind group deferred shadow : params réel + map réelle + sampler.
+    // Deferred shadow bind group: real params + real map + sampler.
     WGPUBindGroupEntry dbe[3];
     memset(dbe, 0, sizeof(dbe));
     dbe[0].binding = 0u;
@@ -7747,14 +7747,14 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     s->shadow_bg_deferred = wgpuDeviceCreateBindGroup(dev, &dbgd);
     if (!s->shadow_bg_r1 || !s->shadow_bg_skin0 || !s->shadow_bg_deferred) goto fail;
 
-    // Depth state partagé des deux pipelines depth-only.
+    // Depth state shared by the two depth-only pipelines.
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
     ds.format = WGPUTextureFormat_Depth32Float;
     ds.depthWriteEnabled = WGPUOptionalBool_True;
     ds.depthCompare = WGPUCompareFunction_Less;
 
-    // Pipeline R1 depth-only : même module/entry/layout vertex que le forward
-    // R1, fragment NULL (aucune couleur), cullMode None (winding préservé).
+    // R1 depth-only pipeline: same module/entry/vertex layout as the forward
+    // R1, NULL fragment (no color), cullMode None (winding preserved).
     WGPUVertexAttribute attrs[4];
     memset(attrs, 0, sizeof(attrs));
     attrs[0].format = WGPUVertexFormat_Float32x3; attrs[0].offset = 0u;  attrs[0].shaderLocation = 0u;
@@ -7781,8 +7781,8 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     // d1.fragment = NULL : depth-only.
     s->shadow_pipeline_r1 = sang_gpu_counted_pipeline(s, dev, &d1);
 
-    // Pipeline R2 depth-only : module skin (VS skinning réel, vertex pulling),
-    // layout skin_pl (group 0 = shadow_uni_buf, group 1 = m->bg réutilisé).
+    // R2 depth-only pipeline: skin module (real skinning VS, vertex pulling),
+    // skin_pl layout (group 0 = shadow_uni_buf, group 1 = reused m->bg).
     WGPURenderPipelineDescriptor d2 = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     d2.layout = s->skin_pl;
     d2.vertex.module = s->skin_shader;
@@ -7797,7 +7797,7 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     if (!s->shadow_pipeline_r1 || !s->shadow_pipeline_r2) goto fail;
 
     s->shadow_tex_size = size;
-    s->shadow_recreations += 1u; // création initiale OU changement de config
+    s->shadow_recreations += 1u; // initial creation OR config change
     s->shadow_ready = 1;
     return 1;
 fail:
@@ -7806,10 +7806,10 @@ fail:
     return 0;
 }
 
-// Libère tous les objets GPU R5 (bloom). Idempotent. Appelé depuis
-// sang_gpu_release_hdr (device change / detach / ré-init HDR) : les cibles
-// bloom dépendent du gbuf_fmt et de hdr_color_view, elles ne survivent à
-// AUCUNE de ces transitions.
+// Frees all R5 GPU objects (bloom). Idempotent. Called from
+// sang_gpu_release_hdr (device change / detach / HDR re-init): the targets
+// bloom depend on gbuf_fmt and hdr_color_view, they survive NONE of
+// these transitions.
 static void sang_gpu_release_bloom(SangGpu *s) {
     if (s->bloom_bg_composite) wgpuBindGroupRelease(s->bloom_bg_composite);
     if (s->bloom_bg_blur_v1) wgpuBindGroupRelease(s->bloom_bg_blur_v1);
@@ -7871,10 +7871,10 @@ static void sang_gpu_release_bloom(SangGpu *s) {
 
 
 // ---------------------------------------------------------------------------
-// R7 GPU — environnement analytique / détail / brouillard.
-// Créés paresseusement au premier frame où une option R7 est active. Tous les
-// objets sont libérés par release_env (appelé par release_hdr : device change,
-// detach, ré-init HDR). Échec de création → SANG_GPU_ERR_ENV + fail-closed.
+// R7 GPU — analytic environment / detail / fog.
+// Lazily created at the first frame where an R7 option is active. All the
+// objects are freed by release_env (called by release_hdr: device change,
+// detach, HDR re-init). Creation failure → SANG_GPU_ERR_ENV + fail-closed.
 // ---------------------------------------------------------------------------
 
 static void sang_gpu_release_env(SangGpu *s) {
@@ -7914,8 +7914,8 @@ static void sang_gpu_release_env(SangGpu *s) {
     s->env_gpu_ready = 0;
 }
 
-// Crée (si tex_bgl est disponible) le module + pipeline geometry R1 détail
-// TEXTURÉ (évite de le créer dans init_env quand les textures s'activent plus
+// Creates (if tex_bgl is available) the detail R1 geometry module + pipeline
+// TEXTURED (avoids creating it in init_env when textures activate later
 // tard — pre-pass D1 textuels). Idempotent.
 static int sang_gpu_ensure_detail_tex_pipeline(SangGpu *s) {
     if (s->r1_gbuf_detail_tex_pipeline) return 1;
@@ -8009,8 +8009,8 @@ static int sang_gpu_init_env(SangGpu *s) {
     WGPUTextureSampleType stex = (s->gbuf_fmt == WGPUTextureFormat_RGBA32Float)
         ? WGPUTextureSampleType_UnfilterableFloat : WGPUTextureSampleType_Float;
     // Layout env : binding 0 uniforme SangGpuEnv (fragment), binding 1 AO
-    // texture (fragment). Utilisé au group 3 du lighting étendu et au group
-    // 1/2 de la geometry R1 détail (binding 1 non déclaré dans le shader R1).
+    // texture (fragment). Used at group 3 of the extended lighting and at group
+    // 1/2 of the detail R1 geometry (binding 1 not declared in the R1 shader).
     int filterable_ao = (s->gbuf_fmt != WGPUTextureFormat_RGBA32Float);
     WGPUBindGroupLayoutEntry ee[3];
     memset(ee, 0, sizeof(ee));
@@ -8043,9 +8043,9 @@ static int sang_gpu_init_env(SangGpu *s) {
         s->ao_sampler = wgpuDeviceCreateSampler(dev, &asd);
         if (!s->ao_sampler) goto fail;
     }
-    // Texture factice 1×1 pour le binding AO quand SSAO est OFF : ne jamais
-    // lier gbuf0 (cible couleur de la passe geometry) comme ressource dans la
-    // même passe (conflit d'usage WebGPU), même si le shader ne la lit pas.
+    // 1×1 fake texture for the AO binding when SSAO is OFF: never
+    // bind gbuf0 (color target of the geometry pass) as a resource in the
+    // same pass (WebGPU usage conflict), even if the shader does not read it.
     {
         WGPUTextureDescriptor adt = WGPU_TEXTURE_DESCRIPTOR_INIT;
         adt.usage = WGPUTextureUsage_TextureBinding;
@@ -8056,7 +8056,7 @@ static int sang_gpu_init_env(SangGpu *s) {
         if (!s->ao_dummy_view) goto fail;
     }
 
-    // Lighting étendu : SHADOW (group 2) + Env + DefParams/lights/gb (groups
+    // Extended lighting: SHADOW (group 2) + Env + DefParams/lights/gb (groups
     // 0/1) + Env (group 3) + fonctions + fs_lighting_ext.
     const char *lparts[6] = {
         SANG_GPU_SHADOW_WGSL,
@@ -8098,7 +8098,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     s->lighting_ext_pipeline = sang_gpu_counted_pipeline(s, dev, &lpd);
     if (!s->lighting_ext_pipeline) goto fail;
 
-    // Geometry R1 détail (sans textures) : R1_HEAD + Env (group 1) + FS.
+    // Detail R1 geometry (without textures): R1_HEAD + Env (group 1) + FS.
     const char *dparts[6] = {
         SANG_GPU_R1_HEAD_WGSL,
         SANG_GPU_ENV_TYPES_WGSL,
@@ -8161,7 +8161,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     if (!s->r1_gbuf_detail_pipeline) goto fail;
 
     s->env_gpu_ready = 1;
-    // Pipeline texturé si les textures sont déjà prêtes (sinon lazy au pre-pass).
+    // Textured pipeline if textures are already ready (otherwise lazy at pre-pass).
     if (s->tex_enabled && s->tex_bgl && !sang_gpu_ensure_detail_tex_pipeline(s)) goto fail;
     ok = 1;
 fail:
@@ -8204,10 +8204,10 @@ static int sang_gpu_ensure_env_bg(SangGpu *s, WGPUTextureView ao_view) {
 
 
 // ---------------------------------------------------------------------------
-// R8 GPU — post-process (SSAO, bloom pyramide, FXAA, composite étendu).
-// Tous les objets sont créés paresseusement quand une option R8 est active et
-// libérés par release_post (appelé par release_hdr : device change, detach,
-// ré-init HDR ; les cibles dépendent de gbuf_fmt / target_fmt / dimensions).
+// R8 GPU — post-process (SSAO, pyramid bloom, FXAA, extended composite).
+// All objects are lazily created when an R8 option is active and
+// freed by release_post (called by release_hdr: device change, detach,
+// HDR re-init; the targets depend on gbuf_fmt / target_fmt / dimensions).
 // ---------------------------------------------------------------------------
 
 static WGPURenderPipeline sang_gpu_make_post_pipeline(SangGpu *s, WGPUShaderModule module,
@@ -8363,7 +8363,7 @@ fail:
     return ok;
 }
 
-// Bind group « 2 textures + sampler » du layout bloom_pyr_bgl1.
+// Bind group '2 textures + sampler' of the bloom_pyr_bgl1 layout.
 static WGPUBindGroup sang_gpu_make_pyr_bg2(SangGpu *s, WGPUTextureView a, WGPUTextureView b) {
     WGPUBindGroupEntry e[3];
     memset(e, 0, sizeof(e));
@@ -8384,7 +8384,7 @@ static int sang_gpu_ensure_bloom_pyr(SangGpu *s, uint32_t w, uint32_t h) {
     if (!s->bloom_pyr_ready) return 0;
     if (s->bloom_pyr_tex[0] && s->bloom_pyr_w == w && s->bloom_pyr_h == h &&
         s->bloom_pyr_src_hdr_view == s->hdr_color_view && s->bloom_pyr_bg_prefilter) return 1;
-    // Libère cibles + bind groups uniquement (conserve pipelines/module).
+    // Frees targets + bind groups only (keeps pipelines/module).
     for (uint32_t i = 0u; i < SANG_GPU_BLOOM_PYR_UPS; i++) {
         if (s->bloom_pyr_bg_up[i]) { wgpuBindGroupRelease(s->bloom_pyr_bg_up[i]); s->bloom_pyr_bg_up[i] = NULL; }
         if (s->bloom_pyr_bg_down[i]) { wgpuBindGroupRelease(s->bloom_pyr_bg_down[i]); s->bloom_pyr_bg_down[i] = NULL; }
@@ -8554,7 +8554,7 @@ static int sang_gpu_init_post(SangGpu *s) {
     s->ssao_bg0 = wgpuDeviceCreateBindGroup(dev, &sbgd0);
     if (!s->ssao_bg0) goto fail;
 
-    // ---- Composite étendu ----
+    // ---- Extended composite ----
     char *cwgsl = sang_gpu_concat_n((const char *const[]){ SANG_GPU_SHADOW_WGSL, SANG_GPU_COMPOSITE_EXT_WGSL }, 2u);
     if (!cwgsl) goto fail;
     s->composite_ext_shader = sang_gpu_make_module(dev, cwgsl);
@@ -8595,7 +8595,7 @@ static int sang_gpu_init_post(SangGpu *s) {
     // ---- FXAA ----
     s->fxaa_shader = sang_gpu_make_module(dev, SANG_GPU_FXAA_WGSL);
     if (!s->fxaa_shader) goto fail;
-    s->fxaa_bgl0 = wgpuDeviceCreateBindGroupLayout(dev, &sbld0); // même layout uniforme que SSAO
+    s->fxaa_bgl0 = wgpuDeviceCreateBindGroupLayout(dev, &sbld0); // same uniform layout as SSAO
     if (!s->fxaa_bgl0) goto fail;
     WGPUBindGroupLayoutEntry fe1[2];
     memset(fe1, 0, sizeof(fe1));
@@ -8683,7 +8683,7 @@ static int sang_gpu_ensure_post_tex(SangGpu *s, uint32_t w, uint32_t h) {
         s->post_epoch += 1u;
         s->ssao_recreations += 1u;
     }
-    // Bind groups SSAO (source G-buffer + depth, et brut + depth pour le flou).
+    // SSAO bind groups (source G-buffer + depth, and raw + depth for the blur).
     if (s->ssao_src_bg) { wgpuBindGroupRelease(s->ssao_src_bg); s->ssao_src_bg = NULL; }
     if (s->ssao_blur_bg) { wgpuBindGroupRelease(s->ssao_blur_bg); s->ssao_blur_bg = NULL; }
     WGPUBindGroupEntry e[2];
@@ -8759,7 +8759,7 @@ static int sang_gpu_ensure_fxaa_bg(SangGpu *s) {
 
 
 // ---------------------------------------------------------------------------
-// R9 GPU — passe FX (sprites/rubans/décalques/silhouette) + découpe R1.
+// R9 GPU — FX pass (sprites/ribbons/decals/silhouette) + R1 cutout.
 // ---------------------------------------------------------------------------
 
 static void sang_gpu_release_fx(SangGpu *s) {
@@ -8977,7 +8977,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
     s->cutout_bg = wgpuDeviceCreateBindGroup(dev, &cbgd);
     if (!s->cutout_bg) goto fail;
 
-    // Module R1 cutout sans textures : R1_HEAD + env (groupe 1) + cutout (groupe 2).
+    // R1 cutout module without textures: R1_HEAD + env (group 1) + cutout (group 2).
     const char *p_nont[9] = {
         SANG_GPU_R1_HEAD_WGSL,
         SANG_GPU_ENV_TYPES_WGSL,
@@ -9042,7 +9042,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
     s->r1_gbuf_cutout_pipeline = sang_gpu_counted_pipeline(s, dev, &pd);
     if (!s->r1_gbuf_cutout_pipeline) goto fail;
 
-    // Variante texturée si tex_bgl est déjà disponible.
+    // Textured variant if tex_bgl is already available.
     if (s->tex_bgl) {
         const char *p_tex[11] = {
             SANG_GPU_R1_HEAD_WGSL,
@@ -9089,7 +9089,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
         if (!s->r1_gbuf_cutout_tex_pipeline) goto fail;
     }
 
-    // R9 : variante R2/statique découpée (même VS skinning, groupe 2 cutout).
+    // R9: R2/static cutout variant (same skinning VS, group 2 cutout).
     if (s->skin_bgl0 && s->skin_bgl1) {
         const char *p_r2[8] = {
             SANG_GPU_SKIN_COMMON_WGSL,
@@ -9142,12 +9142,12 @@ fail:
 }
 
 static void sang_gpu_release_hdr(SangGpu *s) {
-    sang_gpu_release_fx(s); // R9 : pipelines FX (dépendent de gbuf_fmt/depth)
+    sang_gpu_release_fx(s); // R9: FX pipelines (depend on gbuf_fmt/depth)
     sang_gpu_release_cutout(s); // R9 : pipelines R1 cutout
     sang_gpu_release_post(s); // R8 : pipelines/cibles post + bloom pyramide
-    sang_gpu_release_env(s); // R7 : dépend des layouts HDR (deferred/composite/shadow)
+    sang_gpu_release_env(s); // R7: depends on HDR layouts (deferred/composite/shadow)
     sang_gpu_release_shadow(s);
-    sang_gpu_release_bloom(s); // R5 : les cibles bloom dépendent du G-buffer
+    sang_gpu_release_bloom(s); // R5: the bloom targets depend on the G-buffer
     if (s->shadow_bg_dummy) wgpuBindGroupRelease(s->shadow_bg_dummy);
     if (s->shadow_dummy_view) wgpuTextureViewRelease(s->shadow_dummy_view);
     if (s->shadow_dummy_tex) wgpuTextureRelease(s->shadow_dummy_tex);
@@ -9197,8 +9197,8 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     if (s->xray_bg) wgpuBindGroupRelease(s->xray_bg);
     if (s->xray_bgl) wgpuBindGroupLayoutRelease(s->xray_bgl);
     if (s->xray_uni_buf) wgpuBufferRelease(s->xray_uni_buf);
-    // R6 : les pipelines G-buffer texturés dépendent de gbuf_fmt — ils ne
-    // survivent pas à une ré-init HDR (renégociation de format, resize).
+    // R6: the textured G-buffer pipelines depend on gbuf_fmt — they do
+    // not survive an HDR re-init (format renegotiation, resize).
     if (s->r1_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_tex_pipeline);
     if (s->r2_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_tex_pipeline);
     if (s->deferred_pipeline) wgpuRenderPipelineRelease(s->deferred_pipeline);
@@ -9208,7 +9208,7 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     if (s->deferred_shader) wgpuShaderModuleRelease(s->deferred_shader);
     if (s->lights_buf) wgpuBufferRelease(s->lights_buf);
     if (s->deferred_uni_buf) wgpuBufferRelease(s->deferred_uni_buf);
-    // R3A révisé : hdr_color + passe composite.
+    // Revised R3A: hdr_color + composite pass.
     if (s->composite_bg1) wgpuBindGroupRelease(s->composite_bg1);
     if (s->composite_bg0) wgpuBindGroupRelease(s->composite_bg0);
     if (s->hdr_color_view) wgpuTextureViewRelease(s->hdr_color_view);
@@ -9253,9 +9253,9 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     s->hdr_ready = 0;
 }
 
-// (Re)crée les 3 textures G-buffer + vues + le bind group deferred 1 aux
-// dimensions de la target. Recréé au resize (compteur gbuf_recreations) et
-// quand la depth view change (même cycle de vie). Échoue proprement.
+// (Re)creates the 3 G-buffer textures + views + the deferred 1 bind group at
+// the target dimensions. Recreated at resize (gbuf_recreations counter) and
+// when the depth view changes (same life cycle). Fails cleanly.
 static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     if (s->gbuf_view[0] && s->hdr_color_view && s->gbuf_w == w && s->gbuf_h == h &&
         s->gbuf_bg1_depth == s->depth_view && s->deferred_bg1 && s->composite_bg1) return 1;
@@ -9271,8 +9271,8 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     s->hdr_color_tex = NULL;
     if (s->deferred_bg1) { wgpuBindGroupRelease(s->deferred_bg1); s->deferred_bg1 = NULL; }
     if (s->composite_bg1) { wgpuBindGroupRelease(s->composite_bg1); s->composite_bg1 = NULL; }
-    // R7 : le bind group env référence une vue G-buffer (AO ou placeholder) —
-    // il ne survit pas à la recréation des vues.
+    // R7: the env bind group references a G-buffer view (AO or placeholder) —
+    // it does not survive the recreation of the views.
     if (s->env_bg) { wgpuBindGroupRelease(s->env_bg); s->env_bg = NULL; s->env_bg_ao_view = NULL; }
     s->gbuf_bg1_depth = NULL;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -9284,10 +9284,10 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
         s->gbuf_view[i] = s->gbuf_tex[i] ? wgpuTextureCreateView(s->gbuf_tex[i], NULL) : NULL;
         if (!s->gbuf_view[i]) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
     }
-    // hdr_color : même format que le G-buffer (cohérence du fallback), usage
-    // RenderAttachment (écrite par la passe lighting) | TextureBinding (lue par
-    // la passe composite) | CopySrc (readback debug à la demande). Jamais
-    // texture ET attachment dans la même passe.
+    // hdr_color: same format as the G-buffer (fallback coherence), usage
+    // RenderAttachment (written by the lighting pass) | TextureBinding (read by
+    // the composite pass) | CopySrc (debug readback on demand). Never
+    // texture AND attachment in the same pass.
     WGPUTextureDescriptor htd = WGPU_TEXTURE_DESCRIPTOR_INIT;
     htd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     htd.size = (WGPUExtent3D){ w, h, 1u };
@@ -9296,7 +9296,7 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     s->hdr_color_view = s->hdr_color_tex ? wgpuTextureCreateView(s->hdr_color_tex, NULL) : NULL;
     if (!s->hdr_color_view) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
     // Bind group lighting : 3 vues G-buffer + depth.
-    // R21 : le volume bake doit exister avant deferred_bg1 (bindings 4/5/6).
+    // R21: the baked volume must exist before deferred_bg1 (bindings 4/5/6).
     if (!sang_gpu_ensure_vol(s)) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
     WGPUBindGroupEntry be[7];
     memset(be, 0, sizeof(be));
@@ -9342,10 +9342,10 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     return 1;
 }
 
-// Essaie de créer TOUT l'état HDR pour un format G-buffer donné (module
+// Tries to create ALL the HDR state for a given G-buffer format (module
 // deferred, BGLs, pipeline deferred, buffers, bind group 0, pipelines geometry
-// R1/R2 → G-buffer). En cas d'échec : release complet et retour 0 (l'appelant
-// tente le format de fallback puis échoue explicitement).
+// R1/R2 → G-buffer). On failure: full release and return 0 (the caller
+// tries the fallback format then fails explicitly).
 static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     WGPUDevice dev = s->device;
     s->gbuf_fmt = fmt;
@@ -9370,9 +9370,9 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     bld0.entries = e0;
     s->deferred_bgl0 = wgpuDeviceCreateBindGroupLayout(dev, &bld0);
 
-    // Group 1 : 3 textures G-buffer + depth. Le sample type suit le format :
-    // RGBA16Float est filterable (Float), RGBA32Float exige UnfilterableFloat.
-    // textureLoad ne filtre de toute façon jamais — aucun sampler créé.
+    // Group 1: 3 G-buffer textures + depth. The sample type follows the format:
+    // RGBA16Float is filterable (Float), RGBA32Float requires UnfilterableFloat.
+    // textureLoad never filters anyway — no sampler created.
     WGPUBindGroupLayoutEntry e1[7];
     memset(e1, 0, sizeof(e1));
     WGPUTextureSampleType stex = (fmt == WGPUTextureFormat_RGBA32Float)
@@ -9387,7 +9387,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     e1[3].visibility = WGPUShaderStage_Fragment;
     e1[3].texture.sampleType = WGPUTextureSampleType_Depth;
     e1[3].texture.viewDimension = WGPUTextureViewDimension_2D;
-    // R21 : volume bake — poids des 4 groupes (tableau 2D) + sampler + direction.
+    // R21: baked volume — weights of the 4 groups (2D array) + sampler + direction.
     e1[4].binding = 4u;
     e1[4].visibility = WGPUShaderStage_Fragment;
     e1[4].texture.sampleType = WGPUTextureSampleType_Float;
@@ -9404,10 +9404,10 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     bld1.entries = e1;
     s->deferred_bgl1 = wgpuDeviceCreateBindGroupLayout(dev, &bld1);
 
-    // R4A group 2 (PARTAGÉ lighting/composite) : params shadow (uniform) +
-    // shadow map (texture_depth_2d) + sampler_comparison. Toujours créé :
-    // quand les shadows sont off, le pre-pass lie le bind group DUMMY
-    // (params enabled = 0 → visibility 1.0, aucun échantillonnage).
+    // R4A group 2 (SHARED lighting/composite): shadow params (uniform) +
+    // shadow map (texture_depth_2d) + sampler_comparison. Always created:
+    // when shadows are off, the pre-pass binds the DUMMY bind group
+    // (params enabled = 0 → visibility 1.0, no sampling).
     WGPUBindGroupLayoutEntry se[3];
     memset(se, 0, sizeof(se));
     se[0].binding = 0u;
@@ -9434,8 +9434,8 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     if (!s->deferred_pl) goto fail;
 
     // Pipeline LIGHTING : fullscreen triangle vers hdr_color (format G-buffer,
-    // R3A révisé), SANS depth (la depth est lue comme texture), pas de vertex
-    // buffer. La cible host (view_fmt) est celle du pipeline COMPOSITE.
+    // revised R3A), WITHOUT depth (the depth is read as texture), no vertex
+    // buffer. The host target (view_fmt) is that of the COMPOSITE pipeline.
     WGPUColorTargetState ltarget = WGPU_COLOR_TARGET_STATE_INIT;
     ltarget.format = fmt;
     ltarget.writeMask = WGPUColorWriteMask_All;
@@ -9477,8 +9477,8 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     s->deferred_bg0 = wgpuDeviceCreateBindGroup(dev, &bgd0);
     if (!s->deferred_bg0) goto fail;
 
-    // ---- Passe composite (R3A révisé) : hdr_color -> target host ----
-    // Group 0 : uniform deferred seul (exposition/debug vivent dans def).
+    // ---- Composite pass (revised R3A): hdr_color -> host target ----
+    // Group 0: deferred uniform only (exposure/debug live in def).
     WGPUBindGroupLayoutEntry ce0[1];
     memset(ce0, 0, sizeof(ce0));
     ce0[0].binding = 0u;
@@ -9548,9 +9548,9 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     if (!s->composite_bg0) goto fail;
 
     // ---- R4A : sampler_comparison + buffers params + dummy (shadows off) ----
-    // Comparison LessEqual : ref <= stocké → 1.0 (éclairé). Filtres Nearest :
-    // le PCF 3×3 est MANUEL (9 taps textureSampleCompareLevel), pas de PCF
-    // matériel caché. ClampToEdge : les taps hors map retombent sur le bord.
+    // Comparison LessEqual: ref <= stored → 1.0 (lit). Nearest filters:
+    // the 3×3 PCF is MANUAL (9 taps textureSampleCompareLevel), no
+    // hidden hardware PCF. ClampToEdge: out-of-map taps fall back to the edge.
     WGPUSamplerDescriptor ssd = WGPU_SAMPLER_DESCRIPTOR_INIT;
     ssd.addressModeU = WGPUAddressMode_ClampToEdge;
     ssd.addressModeV = WGPUAddressMode_ClampToEdge;
@@ -9562,9 +9562,9 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     s->shadow_sampler = wgpuDeviceCreateSampler(dev, &ssd);
     s->shadow_params_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuShadow));
     s->shadow_dummy_params_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuShadow));
-    // Dummy 1×1 Depth32Float : contenu jamais lu (params dummy enabled = 0 →
-    // le shader retourne 1.0 AVANT tout échantillonnage) — il ne sert qu'à
-    // satisfaite le binding group 2 quand les shadows sont off.
+    // Dummy 1×1 Depth32Float: content never read (params dummy enabled = 0 →
+    // the shader returns 1.0 BEFORE any sampling) — it only serves to
+    // satisfy binding group 2 when shadows are off.
     WGPUTextureDescriptor dtd = WGPU_TEXTURE_DESCRIPTOR_INIT;
     dtd.usage = WGPUTextureUsage_TextureBinding;
     dtd.size = (WGPUExtent3D){ 1u, 1u, 1u };
@@ -9588,7 +9588,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     s->shadow_bg_dummy = wgpuDeviceCreateBindGroup(dev, &sbgd);
     if (!s->shadow_bg_dummy) goto fail;
 
-    // Cibles G-buffer partagées par les deux pipelines geometry.
+    // G-buffer targets shared by the two geometry pipelines.
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         gtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
@@ -9600,8 +9600,8 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     ds.depthWriteEnabled = WGPUOptionalBool_True;
     ds.depthCompare = WGPUCompareFunction_Less;
 
-    // Pipeline geometry R1 → G-buffer : même module/ VS/ layout vertex que le
-    // forward R1, entrée fragment fs_gbuffer, 3 cibles.
+    // Geometry R1 → G-buffer pipeline: same module/ VS/ vertex layout as the
+    // forward R1, fragment entry fs_gbuffer, 3 targets.
     WGPUVertexAttribute attrs[4];
     memset(attrs, 0, sizeof(attrs));
     attrs[0].format = WGPUVertexFormat_Float32x3; attrs[0].offset = 0u;  attrs[0].shaderLocation = 0u;
@@ -9634,8 +9634,8 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     s->r1_gbuf_pipeline = sang_gpu_counted_pipeline(s, dev, &gdesc1);
     if (!s->r1_gbuf_pipeline) goto fail;
 
-    // Pipeline geometry R2 → G-buffer : module skin (VS skinning partagé),
-    // vertex pulling (aucun vertex buffer), cullMode None (doubleSided géré
+    // Geometry R2 → G-buffer pipeline: skin module (shared skinning VS),
+    // vertex pulling (no vertex buffer), cullMode None (doubleSided handled
     // dans le shader, comme le forward R2).
     WGPUFragmentState gfrag2 = WGPU_FRAGMENT_STATE_INIT;
     gfrag2.module = s->skin_shader;
