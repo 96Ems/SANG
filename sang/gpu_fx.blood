@@ -3,37 +3,37 @@ namespace sang
 // ============================================================================
 // sang::gpu_fx — effets transparents et lisibilité isométrique (lot R9).
 //
-// Passe FX dans la cible HDR (hdr_color) du pre-pass deferred, APRÈS le
-// lighting et AVANT bloom/tonemap/composite (donc avant la passe UI) :
-//   1. particules instanciées (sprites procéduraux sans texture : halo doux,
+// FX pass in the HDR target (hdr_color) of the deferred pre-pass, AFTER
+// lighting and BEFORE bloom/tonemap/composite (so before the UI pass):
+//   1. instanced particles (procedural sprites without texture: soft halo,
 //      étincelle étirée, anneau d'onde de choc, fumée bruitée, flamme bruitée,
 //      éclair, éclat/croix). Modes additif (src=One,dst=One) et alpha
 //      prémultiplié (src=One,dst=OneMinusSrcAlpha) en 1 ou 2 draw calls.
-//      Orients : face caméra (billboard), à plat au sol, aligné direction.
-//      Test de profondeur sans écriture + fondu doux contre la géométrie
+//      Orients: camera-facing (billboard), flat on ground, direction-aligned.
+//      Depth test without write + soft fade against geometry
 //      (soft particles) via lecture de la depth du G-buffer.
 //   2. rubans (traînées/arcs) à partir de listes de points, largeur et alpha
-//      par point (quads caméra, bord doux, fondu de profondeur).
+//      per point (camera quads, soft edge, depth fade).
 //   3. décalques au sol (disque, anneau, cône, ligne, marque de brûlure)
 //      à plat, léger décalage de profondeur (decal_offset), bord doux,
 //      remplissage progressif fill 0..1.
-//   4. découpe d'occlusion : opt-in PAR MATÉRIAU (masque 1024 bits) sur la
-//      géométrie STATIQUE R1 du G-buffer ; les fragments entre la caméra et
-//      un point focal monde, dans un rayon écran (douceur en pixels), sont
-//      retirés par tramage ordonné (Bayer 4x4). Jamais les meshes skinnés R2
-//      (personnages), jamais la shadow pass (géométrie depth-only), et le sol
-//      n'est jamais découpé si son matériau n'est pas opt-in. Repli : fine
-//      silhouette (anneau elliptique additif) du joueur lorsqu'il reste caché.
+//   4. occlusion cutout: opt-in PER MATERIAL (1024-bit mask) on the
+//      STATIC R1 geometry of the G-buffer; fragments between the camera and
+//      a world focal point, within a screen radius (softness in pixels), are
+//      removed by ordered dithering (Bayer 4x4). Never R2 skinned meshes
+//      (characters), never the shadow pass (depth-only geometry), and the ground
+//      is never cut if its material is not opt-in. Fallback: fine
+//      silhouette (additive elliptical ring) of the player when hidden.
 //
-// OPT-IN : aucun appel = aucune passe, aucun upload, aucun draw (image
-// bit-identique à avant). Dépassements de budget (sprites 4096 par mode,
-// segments de ruban 4096 par mode, décalques 1024 par mode) : rejet explicite
+// OPT-IN: no call = no pass, no upload, no draw (image
+// bit-identical to before). Budget overflows (sprites 4096 per mode,
+// ribbon segments 4096 per mode, decals 1024 per mode): explicit rejection
 // du lot entier, gpu_last_error() = GPU_ERR_FX_CAPACITY (19) et compteur
-// stats.overflow incrémenté — jamais de troncature silencieuse. Entrées non
+// stats.overflow incremented — never silent truncation. Non-finite inputs
 // finies ou invalides refusées (GPU_ERR_BAD_ARG = 2).
 //
-// Les formes et la découpe sont des fonctions PURES (miroirs exacts du WGSL
-// SANG_GPU_FX_WGSL / CUTOUT) testées contre des références Python f64 dans
+// Shapes and cutout are PURE functions (exact mirrors of the WGSL
+// SANG_GPU_FX_WGSL / CUTOUT) tested against Python f64 references in
 // sang/gpu_fx_tests.blood.
 // ============================================================================
 
@@ -58,17 +58,17 @@ pub const FX_DECAL_CONE: u32 = 2u32
 pub const FX_DECAL_LINE: u32 = 3u32
 pub const FX_DECAL_BURN: u32 = 4u32
 
-/// Budgets (par mode additif/prémultiplié ; dépassement = rejet explicite).
+/// Budgets (per additive/premultiplied mode; overflow = explicit rejection).
 pub const FX_MAX_SPRITES: u64 = 4096u64
 pub const FX_MAX_RIBBON_SEGMENTS: u64 = 4096u64
 pub const FX_MAX_DECALS: u64 = 1024u64
 pub const FX_MAX_CUTOUT_MATERIALS: u64 = 1024u64
 
-/// Codes d'erreur FX (sang_gpu_last_error).
+/// FX error codes (sang_gpu_last_error).
 pub const GPU_ERR_FX: u64 = 18u64
 pub const GPU_ERR_FX_CAPACITY: u64 = 19u64
 
-/// Sprite de particule (CPU -> GPU packing 16 floats par le wrapper).
+/// Particle sprite (CPU -> GPU packing 16 floats by the wrapper).
 @derive(Copy)
 pub struct FxSprite {
     pub position: math.Vec3
@@ -82,7 +82,7 @@ pub struct FxSprite {
     pub direction: math.Vec3
 }
 
-/// Point d'un ruban : position monde, largeur (unités monde), alpha 0..1.
+/// Ribbon point: world position, width (world units), alpha 0..1.
 @derive(Copy)
 pub struct FxRibbonPoint {
     pub position: math.Vec3
@@ -91,7 +91,7 @@ pub struct FxRibbonPoint {
 }
 
 /// Décalque au sol : position (y = sol + offset), demi-taille XZ locale,
-/// rotation autour de Y, couleur HDR, alpha, forme, remplissage 0..1, graine.
+/// rotation around Y, HDR color, alpha, shape, fill 0..1, seed.
 @derive(Copy)
 pub struct FxDecal {
     pub position: math.Vec3
@@ -159,7 +159,7 @@ fn fx_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 fn fx_fract(x: f32) -> f32 { x - std.f32.floor(x) }
 
 /// Hash déterministe 2D rapide (miroir WGSL fx_hash2) : deux fract initiales
-/// (précision stable même pour de grandes graines) puis produit quadratique.
+/// (stable precision even for large seeds) then quadratic product.
 pub fn fx_hash2(px: f32, py: f32) -> f32 {
     let qx = fx_fract(px * 0.1031f32)
     let qy = fx_fract(py * 0.1030f32)
@@ -198,7 +198,7 @@ pub fn fx_fbm2(px: f32, py: f32) -> f32 {
     0.65f32 * n0 + 0.35f32 * n1
 }
 
-/// Alpha/intensité [0,1] d'une forme de sprite procédural en coordonnées
+/// Alpha/intensity [0,1] of a procedural sprite shape in coordinates
 /// locales u,v ∈ [-1,1]. Shape hors [0,6] → 0.
 pub fn fx_shape_alpha(shape: u32, u: f32, v: f32, seed: f32) -> f32 {
     if shape == FX_SHAPE_HALO {
@@ -267,8 +267,8 @@ pub fn fx_shape_alpha(shape: u32, u: f32, v: f32, seed: f32) -> f32 {
     0.0f32
 }
 
-/// Alpha [0,1] d'une forme de décalque au sol (disque, anneau, cône, ligne,
-/// marque de brûlure), avec remplissage progressif fill ∈ [0,1].
+/// Alpha [0,1] of a ground decal shape (disk, ring, cone, line,
+/// burn mark), with progressive fill in [0,1].
 pub fn fx_decal_alpha(shape: u32, u: f32, v: f32, fill: f32, seed: f32) -> f32 {
     let r = std.f32.sqrt(u * u + v * v)
     let fr = fx_sat(fill)
@@ -314,13 +314,13 @@ pub fn fx_decal_alpha(shape: u32, u: f32, v: f32, fill: f32, seed: f32) -> f32 {
     0.0f32
 }
 
-/// Alpha [0,1] de la silhouette fine (anneau elliptique dans uv local).
+/// Alpha [0,1] of the fine silhouette (elliptical ring in local uv).
 pub fn fx_silhouette_alpha(u: f32, v: f32) -> f32 {
     let r = std.f32.sqrt(u * u + v * v)
     fx_smoothstep(0.78f32, 0.86f32, r) * (1.0f32 - fx_smoothstep(0.94f32, 1.0f32, r))
 }
 
-/// Seuil ordonné Bayer 4x4 (0..1) pour le point pixel (x,y) — miroir du
+/// Ordered Bayer 4x4 threshold (0..1) for pixel point (x,y) — mirror of the
 /// tramage de découpe. Table classique [[0,8,2,10],[12,4,14,6],
 /// [3,11,1,9],[15,7,13,5]] → (valeur + 0.5)/16.
 pub fn fx_bayer_threshold(x: u32, y: u32) -> f32 {
@@ -335,8 +335,8 @@ pub fn fx_bayer_threshold(x: u32, y: u32) -> f32 {
     (m.to_f32() + 0.5f32) / 16.0f32
 }
 
-/// Seuil stochastique haute fréquence (Interleaved Gradient Noise) pour le
-/// bord de découpe : grain par pixel, sans trame régulière 4×4 visible.
+/// High-frequency stochastic threshold (Interleaved Gradient Noise) for the
+/// cutout edge: per-pixel grain, no visible regular 4x4 pattern.
 /// Miroir exact du WGSL `fx_cutout_threshold`.
 pub fn fx_cutout_threshold(x: u32, y: u32) -> f32 {
     let fx = x.to_f32()
@@ -347,7 +347,7 @@ pub fn fx_cutout_threshold(x: u32, y: u32) -> f32 {
     m0 - std.f32.floor(m0)
 }
 
-/// Couverture [0,1] de la découpe à distance écran dist_px : 1 dans le cœur
+/// Coverage [0,1] of the cutout at screen distance dist_px: 1 in the core
 /// (<= radius - softness), fondu doux jusqu'à radius, 0 au-delà.
 pub fn fx_cutout_coverage(dist_px: f32, radius_px: f32, softness_px: f32) -> f32 {
     if !(radius_px > 0.0f32) { return 0.0f32 }
@@ -361,23 +361,23 @@ pub fn fx_cutout_coverage(dist_px: f32, radius_px: f32, softness_px: f32) -> f32
     }
 }
 
-/// Décision de retrait par seuil stochastique : un fragment entre caméra et
-/// focus (between=true) est supprimé si le bruit de seuil < couverture.
+/// Removal decision by stochastic threshold: a fragment between camera and
+/// focus (between=true) is removed if threshold noise < coverage.
 pub fn fx_cutout_discard(x: u32, y: u32, dist_px: f32, radius_px: f32, softness_px: f32, between: bool) -> bool {
     if !between { return false }
     fx_cutout_threshold(x, y) < fx_cutout_coverage(dist_px, radius_px, softness_px)
 }
 
 // ---------------------------------------------------------------------------
-// Wrappers typés au-dessus du service FFI GpuHost
+// Typed wrappers above the GpuHost FFI service
 // ---------------------------------------------------------------------------
 
 fn fx_shape_is_valid(shape: u32) -> bool { shape <= FX_SHAPE_GLINT }
 fn fx_orient_is_valid(o: u32) -> bool { o <= FX_ORIENT_DIRECTIONAL }
 fn fx_decal_shape_is_valid(shape: u32) -> bool { shape <= FX_DECAL_BURN }
 
-/// Soumet un lot de sprites (budget 4096 par mode ; rejet explicite si
-/// dépassement ou entrée invalide/non finie — jamais de troncature).
+/// Submits a batch of sprites (budget 4096 per mode; explicit rejection if
+/// overflow or invalid/non-finite input — never truncation).
 pub fn gpu_fx_submit_sprites(sprites: [FxSprite], additive: bool) -> bool needs { GpuHost } {
     let n = sprites.len()
     let v: Vec<f32> = Vec.with_capacity<f32>(n * 16u64)
@@ -390,8 +390,8 @@ pub fn gpu_fx_submit_sprites(sprites: [FxSprite], additive: bool) -> bool needs 
     GpuHost.fx_submit_sprites(v.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
 }
 
-/// Soumet un ruban (>= 2 points, 5 floats/point côté wrapper). Couleur HDR
-/// commune ; largeur (monde) et alpha par point.
+/// Submits a ribbon (>= 2 points, 5 floats/point on wrapper side). HDR color
+/// common; width (world) and alpha per point.
 pub fn gpu_fx_submit_ribbon(points: [FxRibbonPoint], color: math.Vec3, additive: bool) -> bool needs { GpuHost } {
     let n = points.len()
     let v: Vec<f32> = Vec.with_capacity<f32>(n * 5u64)
@@ -404,7 +404,7 @@ pub fn gpu_fx_submit_ribbon(points: [FxRibbonPoint], color: math.Vec3, additive:
     GpuHost.fx_submit_ribbon(v.view_of(), c.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
 }
 
-/// Soumet un lot de décalques au sol (budget 1024 par mode).
+/// Submits a batch of ground decals (budget 1024 per mode).
 pub fn gpu_fx_submit_decals(decals: [FxDecal], additive: bool) -> bool needs { GpuHost } {
     let n = decals.len()
     let v: Vec<f32> = Vec.with_capacity<f32>(n * 16u64)
@@ -417,7 +417,7 @@ pub fn gpu_fx_submit_decals(decals: [FxDecal], additive: bool) -> bool needs { G
     GpuHost.fx_submit_decals(v.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
 }
 
-/// Caméra FX pour le depth test/soft fade : direction VERS l'observateur
+/// FX camera for depth test/soft fade: direction TOWARD the observer
 /// (utilisée en ortho) et plans near/far (linéarisation de la depth).
 pub fn gpu_fx_set_camera(view_dir: math.Vec3, near_plane: f32, far_plane: f32) needs { GpuHost } {
     let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
@@ -432,22 +432,22 @@ pub fn gpu_fx_set_orthographic(on: bool) needs { GpuHost } {
     GpuHost.fx_set_orthographic(if on { 1u64 } else { 0u64 })
 }
 
-/// Distance monde du fondu doux contre la géométrie (soft particles).
+/// World distance of soft fade against geometry (soft particles).
 pub fn gpu_fx_set_soft_distance(d: f32) needs { GpuHost } {
     GpuHost.fx_set_soft_distance(d)
 }
 
-/// Décalage monde appliqué aux décalques au sol (évite le z-fighting).
+/// World offset applied to ground decals (avoids z-fighting).
 pub fn gpu_fx_set_decal_offset(y: f32) needs { GpuHost } {
     GpuHost.fx_set_decal_offset(y)
 }
 
-/// Active la découpe d'occlusion (opt-in global, désactivée par défaut).
+/// Enables occlusion cutout (global opt-in, disabled by default).
 pub fn gpu_fx_set_cutout_enabled(on: bool) needs { GpuHost } {
     GpuHost.fx_set_cutout_enabled(if on { 1u64 } else { 0u64 })
 }
 
-/// Paramètres de découpe : point focal monde, rayon écran en pixels, douceur
+/// Cutout parameters: world focal point, screen radius in pixels, softness
 /// en pixels (0..radius). Validés (rayon > 0, douceur >= 0, finis).
 pub fn gpu_fx_set_cutout(focus: math.Vec3, radius_px: f32, softness_px: f32) needs { GpuHost } {
     let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
@@ -456,16 +456,16 @@ pub fn gpu_fx_set_cutout(focus: math.Vec3, radius_px: f32, softness_px: f32) nee
     GpuHost.fx_set_cutout(v.view_of())
 }
 
-/// Opt-in de découpe pour un index de matériau R1 [0,1024). Rend faux si
-/// l'index est hors bornes (erreur BAD_ARG).
+/// Cutout opt-in for an R1 material index [0,1024). Returns false if
+/// the index is out of bounds (BAD_ARG error).
 pub fn gpu_fx_set_cutout_material(index: u64, on: bool) -> bool needs { GpuHost } {
     GpuHost.fx_set_cutout_material(index, if on { 1u64 } else { 0u64 }) == 1u64
 }
 
-/// Active la silhouette fine de repli (visible uniquement quand le joueur
-/// est caché derrière de la géométrie).
-/// R9 : active la découpe d'occlusion pour un modèle statique persistant
-/// (bâtiments/props). Rend faux si l'id n'est pas un modèle statique.
+/// Enables the fallback fine silhouette (visible only when the player
+/// is hidden behind geometry).
+/// R9: enables occlusion cutout for a persistent static model
+/// (buildings/props). Returns false if the id is not a static model.
 pub fn gpu_fx_set_cutout_model(model_id: u64, on: bool) -> bool needs { GpuHost } {
     GpuHost.fx_set_cutout_model(model_id, if on { 1u64 } else { 0u64 }) == 1u64
 }
@@ -474,7 +474,7 @@ pub fn gpu_fx_set_silhouette_enabled(on: bool) needs { GpuHost } {
     GpuHost.fx_set_silhouette_enabled(if on { 1u64 } else { 0u64 })
 }
 
-/// Paramètres de la silhouette : centre monde, demi-largeur/hauteur, couleur
+/// Silhouette parameters: world center, half-width/height, color
 /// HDR et alpha.
 pub fn gpu_fx_set_silhouette(center: math.Vec3, half_width: f32, half_height: f32, color: math.Vec3, alpha: f32) needs { GpuHost } {
     let v: Vec<f32> = Vec.with_capacity<f32>(9u64)
