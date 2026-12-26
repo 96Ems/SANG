@@ -1,7 +1,7 @@
-// SANG audio mixer — implémentation (voir audio_mixer.h). Port fidèle du
-// mixeur Blood (sang/audio.blood) sur le fil audio dédiée : mêmes rampes,
-// mêmes politiques (throttling, vol de voix, plafond par clip, releases),
-// même limiteur doux. Aucune allocation ni verrou dans le fil audio.
+// SANG audio mixer — implementation (see audio_mixer.h). Faithful port of
+// the Blood mixer (sang/audio.blood) on the dedicated audio thread: same ramps,
+// same policies (throttling, voice stealing, per-clip ceiling, releases),
+// same soft limiter. No allocation or lock in the audio thread.
 #include "audio_mixer.h"
 #include <stdlib.h>
 #include <string.h>
@@ -181,7 +181,7 @@ static void clear_loop_mapping(SangMixer *m, uint64_t voice_slot) {
     }
 }
 
-// Port de AudioEngine.play_ex. bus forcé à EFFECTS comme l'original.
+// Port of AudioEngine.play_ex. bus forced to EFFECTS like the original.
 static uint64_t do_play(SangMixer *m, uint64_t clip_id, float gain, float pan, uint8_t priority, int vary) {
     if (clip_id >= m->clip_count) { atomic_fetch_add(&m->st_plays_refused, 1u); return 0u; }
     if (m->clips[clip_id].samples == NULL || m->clips[clip_id].len == 0u) {
@@ -274,7 +274,7 @@ static void do_play_cut(SangMixer *m, uint64_t clip_id, float gain, float pan, u
     (void)do_play(m, clip_id, gain, pan, priority, 0);
 }
 
-// Port de AudioEngine.start_loop (sans throttle ni variation).
+// Port of AudioEngine.start_loop (no throttle or variation).
 static uint64_t do_start_loop(SangMixer *m, uint64_t clip_id, float gain, float pan, uint8_t priority, uint8_t bus) {
     if (clip_id >= m->clip_count) { return 0u; }
     if (m->clips[clip_id].samples == NULL || m->clips[clip_id].len == 0u) { return 0u; }
@@ -314,9 +314,9 @@ static uint64_t do_start_loop(SangMixer *m, uint64_t clip_id, float gain, float 
     return slot + 1u;
 }
 
-// Canal de boucle idempotent : le fil principal reposte l'état voulu à chaque
-// frame ; un refus (pool plein de priorités superiores) se répare au post
-// suivant. Un changement de clip fonce l'ancienne voix (crossfade).
+// Idempotent loop channel: the main thread re-posts the desired state every
+// frame; a refusal (pool full of higher priorities) fixes itself on the next post.
+// A clip change fades the old voice (crossfade).
 static uint64_t do_loop_set(SangMixer *m, uint64_t channel, uint64_t clip_id, float gain, float pan,
                             uint8_t priority, uint8_t bus, int active) {
     uint64_t ch = channel % SANG_LOOP_CHANNELS;
@@ -346,7 +346,7 @@ static uint64_t do_loop_set(SangMixer *m, uint64_t channel, uint64_t clip_id, fl
             return 1u;
         }
         if (v->active) {
-            // changement de clip : fondu de l'ancienne, nouvelle voix dessus
+            // clip change: fade the old one, new voice on top
             v->gain_target = 0.0f;
         }
         m->loop_slot[ch] = 0u;
@@ -409,7 +409,7 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
     memset(out, 0, (size_t)(n * 2u) * sizeof(float));
 
     if (m->time_frames == 0u) {
-        // démarrage : on part directement des cibles (comme set_volumes Blood)
+        // startup: go directly from targets (like Blood set_volumes)
         m->master_cur = atomic_load(&m->master);
         for (int b = 0; b < 4; b++) { m->buses_cur[b] = atomic_load(&m->buses[b]); }
         m->duck_cur = atomic_load(&m->duck_target);
@@ -555,7 +555,7 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
         v->cursor = cursor;
     }
 
-    // musique : anneau SPSC, bus musique x ducking lissés par échantillon
+    // music: SPSC ring, music bus x ducking smoothed per sample
     {
         float mbuf[SANG_BLOCK * 2u];
         uint64_t tail = atomic_load_explicit(&m->m_tail, memory_order_relaxed);
@@ -587,7 +587,7 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
         }
     }
 
-    // master lissé + limiteur final + compteur de crêtes au-dessus du plafond
+    // smoothed master + final limiter + peak counter above ceiling
     for (uint64_t i = 0; i < n; i++) {
         float t = (float)i * inv_n;
         float master = master_start + (master_end - master_start) * t;
