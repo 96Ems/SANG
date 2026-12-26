@@ -1,10 +1,10 @@
-// SANG audio device backend (package sang, FFI C) — sortie ALSA "default",
-// fil audio dédié qui MIXE lui-même (audio_mixer.c) : le fil principal ne
-// fait que poster des événements (file SPSC sans verrou) et soumettre la
-// musique (anneau SPSC). Aucune allocation ni verrou dans le fil audio.
-// Ouverture silencieuse (retour 0) si aucun périphérique : le jeu continue
-// sans erreur. Mode « null » sans périphérique ni fil pour les tests
-// déterministes (sang_audio_open_null + sang_audio_pump + dump WAV).
+// SANG audio device backend (package sang, FFI C) — ALSA "default" output,
+// dedicated audio thread that MIXES itself (audio_mixer.c): the main thread only
+// posts events (lock-free SPSC queue) and submits the
+// music (SPSC ring). No allocation or lock in the audio thread.
+// Silent open (returns 0) if no device: the game continues
+// without error. "null" mode with no device or thread for
+// deterministic tests (sang_audio_open_null + sang_audio_pump + WAV dump).
 #define _POSIX_C_SOURCE 200809L
 #include <alsa/asoundlib.h>
 #include <pthread.h>
@@ -21,11 +21,11 @@
 #define SANG_AUDIO_WAV_PATH_MAX 1024u
 #define SANG_STATS_CAP 16u
 
-// Tampon adaptatif : le niveau monte d'un cran (base + 10 ms, max base + 20 ms)
-// après deux manques dans une fenêtre de 10 s, et redescend d'un cran après
-// deux minutes sans manque. La montée est ré-négociée au moment du xrun (le
-// tampon est alors vide : aucune coupure ajoutée) ; la descente passe par un
-// fondu sortant/entrant autour de la ré-négociation (pas de clic).
+// Adaptive buffer: level steps up (base + 10 ms, max base + 20 ms)
+// after two xruns in a 10 s window, and steps back down after
+// two minutes without xrun. Step-up is re-negotiated at xrun time (the
+// buffer is empty then: no added gap); step-down goes through a
+// fade out/in around the re-negotiation (no click).
 #define SANG_ADAPT_WINDOW_MS 10000u
 #define SANG_ADAPT_CLEAN_MS 120000u
 #define SANG_ADAPT_STEP_US 10000u
@@ -60,7 +60,7 @@ static uint64_t sang_adapt_latency_us(const SangAdapt *a) {
     return us;
 }
 
-// Retourne 1 si le niveau monte (deux manques dans la fenêtre de 10 s).
+// Returns 1 if level steps up (two xruns in the 10 s window).
 static int sang_adapt_on_xrun(SangAdapt *a, uint64_t now_ms) {
     if (now_ms - a->window_start_ms > SANG_ADAPT_WINDOW_MS) {
         a->window_start_ms = now_ms;
@@ -78,7 +78,7 @@ static int sang_adapt_on_xrun(SangAdapt *a, uint64_t now_ms) {
     return 0;
 }
 
-// Retourne 1 si le niveau descend (deux minutes sans manque).
+// Returns 1 if level steps down (two minutes without xrun).
 static int sang_adapt_tick(SangAdapt *a, uint64_t now_ms) {
     uint64_t lvl = atomic_load(&a->level);
     if (lvl > 0u && now_ms - a->last_xrun_ms >= SANG_ADAPT_CLEAN_MS) {
@@ -91,8 +91,8 @@ static int sang_adapt_tick(SangAdapt *a, uint64_t now_ms) {
     return 0;
 }
 
-// Ré-négocie la latence du périphérique (drop + set_params). À n'appeler que
-// tampon vide (xrun) ou pendant un fondu (descente).
+// Re-negotiates device latency (drop + set_params). Only call when
+// buffer is empty (xrun) or during a fade (step-down).
 static int sang_reconfigure(snd_pcm_t *pcm, uint64_t latency_us) {
     if (snd_pcm_drop(pcm) < 0) { return -1; }
     return snd_pcm_set_params(pcm, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
@@ -177,8 +177,8 @@ static void *sang_audio_thread_main(void *arg) {
         }
         uint64_t now = sang_now_ms();
         if (xrun_iter && sang_adapt_on_xrun(&g_audio.adapt, now)) {
-            // Montée de niveau : le xrun vient de vider le tampon, la
-            // ré-négociation n'ajoute aucune coupure audible.
+            // Level step-up: the xrun just emptied the buffer, the
+            // re-negotiation adds no audible gap.
             (void)sang_reconfigure(pcm, sang_adapt_latency_us(&g_audio.adapt));
             wr = snd_pcm_writei(pcm, block, SANG_BLOCK);
             if (wr > 0) {
@@ -186,8 +186,8 @@ static void *sang_audio_thread_main(void *arg) {
             }
         }
         if (g_audio.fade_dir == 0 && !g_audio.fade_done && sang_adapt_tick(&g_audio.adapt, now)) {
-            // Descente de niveau : fondu sortant ; la ré-négociation aura
-            // lieu quand le fondu sera terminé (fade_done).
+            // Level step-down: fade out; the re-negotiation will
+            // happen when the fade is done (fade_done).
             g_audio.fade_dir = -1;
             g_audio.fade_gain = 1.0f;
         }
@@ -405,13 +405,13 @@ uint64_t sang_audio_time_frames(void) {
     return g_audio.mixer.time_frames;
 }
 
-// Latence tampon courante en ms (niveau d'adaptation), pour les métriques.
+// Current buffer latency in ms (adaptation level), for metrics.
 uint64_t sang_audio_buffer_ms(void) {
     if (!g_audio.opened) { return 0u; }
     return sang_adapt_latency_us(&g_audio.adapt) / 1000u;
 }
 
-// Hook de test : pilote la machine à états d'adaptation sans périphérique.
+// Test hook: drives the adaptation state machine without a device.
 // op 0 = init(base_us), 1 = xrun(now_ms), 2 = tick(now_ms), 3 = latence_us.
 // Retourne la latence courante en µs.
 static SangAdapt g_adapt_probe;
@@ -519,7 +519,7 @@ uint64_t sang_audio_dump_wav(const uint8_t *path, uint64_t path_len) {
     return sang_write_wav_interleaved(buf, g_audio.dump, g_audio.dump_frames);
 }
 
-// Écrit un WAV PCM16 stéréo sans ouvrir aucun périphérique (dump headless).
+// Writes a stereo PCM16 WAV without opening any device (headless dump).
 uint64_t sang_audio_write_wav(const uint8_t *path, uint64_t path_len,
                               const float *left, uint64_t left_len,
                               const float *right, uint64_t right_len) {
