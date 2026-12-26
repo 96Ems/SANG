@@ -569,6 +569,9 @@ module documents in this directory.
 - gpu_xray_set_enabled (fn)
 - gpu_xray_set_params (fn)
 - gpu_draw_stats (fn)
+- gpu_cull_set_enabled (fn)
+- GpuCullStats (struct)
+- gpu_cull_stats (fn)
 - gpu_pipelines_created (fn)
 - gpu_prewarm (fn)
 - gpu_model_set_material_glow (fn)
@@ -618,6 +621,7 @@ module documents in this directory.
 ## Gpu Timing — gpu_timing.blood
 
 - GPU_ERR_TIMING (const)
+- GPU_TIMING_TICKS (const)
 - gpu_timing_set_enabled (fn)
 - GpuTimingInfo (struct)
 - gpu_timing_info (fn)

@@ -1,0 +1,114 @@
+namespace sang
+
+// ============================================================================
+// View culling: only instances outside the camera or the shadow camera are
+// skipped, a posed skinned mesh is bounded by its joints, and the image is the
+// same with culling on or off (GPU readback, skipped without a GPU).
+// ============================================================================
+
+/// One double-sided triangle of half size 0.4 around `center`, bound to joint 0
+/// when `skinned`, without any influence otherwise.
+fn cull_triangle(center: math.Vec3, skinned: bool) -> GpuModelData {
+    let w = if skinned { 1.0f32 } else { 0.0f32 }
+    let data = GpuModelData {
+        vertices: Vec.with_capacity<GpuSkinVertex>(3u64),
+        indices: [0u32, 1u32, 2u32],
+        materials: [GpuModelMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: if skinned { 1u64 } else { 0u64 },
+        primitive_count: 1u64,
+    }
+    let corners: Vec<math.Vec3> = [math.Vec3.new(-0.4f32, -0.4f32, 0.0f32), math.Vec3.new(0.4f32, -0.4f32, 0.0f32), math.Vec3.new(0.0f32, 0.4f32, 0.0f32)]
+    for c in corners {
+        data.vertices.push(GpuSkinVertex {
+            position: math.Vec3.new(center.x + c.x, center.y + c.y, center.z + c.z),
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(w, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
+fn cull_move(x: f32, y: f32, z: f32) -> math.Mat4 {
+    model_matrix(ModelTransform { position: math.Vec3.new(x, y, z) })
+}
+
+/// Stages the same frame each time: four static triangles (inside, across the
+/// right edge, far right, behind the camera) and two posed ones (moved into
+/// the view, moved out of it).
+fn cull_stage(static_id: u64, skinned_id: u64) needs { GpuHost } {
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    gpu_begin_frame()
+    gpu_set_view_proj(math.Mat4.IDENTITY)
+    gpu_set_clear_color(0.05f32, 0.02f32, 0.10f32, 1.0f32)
+    assert gpu_submit_static_instance(static_id, cull_move(0.0f32, 0.0f32, 0.5f32), white)
+    assert gpu_submit_static_instance(static_id, cull_move(5.0f32, 0.0f32, 0.5f32), white)
+    assert gpu_submit_static_instance(static_id, cull_move(1.2f32, 0.3f32, 0.4f32), white)
+    assert gpu_submit_static_instance(static_id, cull_move(0.0f32, 0.0f32, -0.5f32), white)
+    let into: Vec<math.Mat4> = [cull_move(-10.0f32, 0.0f32, 0.0f32)]
+    let away: Vec<math.Mat4> = [cull_move(-3.0f32, 0.0f32, 0.0f32)]
+    assert gpu_submit_instance(skinned_id, cull_move(-0.5f32, 0.4f32, 0.3f32), white, into.view_of())
+    assert gpu_submit_instance(skinned_id, cull_move(0.0f32, 0.0f32, 0.3f32), white, away.view_of())
+}
+
+test "gpu_cull: skips out-of-view instances, follows the pose, leaves the image unchanged" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(32.0f32, 32.0f32, "gpu-cull-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let static_id = gpu_upload_static_model(cull_triangle(math.Vec3.ZERO, false))
+        // Bound 10 m to the right: only its pose brings it into the view.
+        let skinned_id = gpu_upload_model(cull_triangle(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), true))
+        assert static_id != 0u64
+        assert skinned_id != 0u64
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        // Deferred path with a shadow camera ten times wider than the view.
+        gpu_hdr_set_enabled(true)
+        let lights: Vec<GpuLight> = [gpu_light_directional(math.Vec3.Z, math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 2.0f32)]
+        assert gpu_hdr_set_lights(lights.view_of())
+        gpu_hdr_set_inv_view_proj(math.Mat4.IDENTITY)
+        gpu_shadow_set_enabled(true)
+        gpu_shadow_set_caster(0u64)
+        gpu_shadow_set_light_vp(gpu_shadow_light_vp(math.Vec3.ZERO, math.Vec3.Z, 10.0f32, 10.0f32, 0.1f32, 20.0f32))
+
+        gpu_cull_set_enabled(true)
+        cull_stage(static_id, skinned_id)
+        let .Some(culled) = gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert gpu_last_error() == 0u64
+        let on = gpu_cull_stats()
+        assert on.submitted == 6u64
+        assert on.camera == 3u64
+        assert on.shadow == 6u64
+        assert gpu_draw_stats().instances == 3u64
+
+        gpu_cull_set_enabled(false)
+        cull_stage(static_id, skinned_id)
+        let .Some(full) = gpu_offscreen_capture(64u64, 64u64) else { return }
+        gpu_cull_set_enabled(true)
+        assert full.len() == culled.len()
+        for i in 0..full.len() { assert full[i] == culled[i] }
+        // The capture is not an empty frame: the centre differs from a corner.
+        let centre = (32u64 * 64u64 + 32u64) * 4u64
+        assert full[centre] != full[0u64] || full[centre + 1u64] != full[1u64]
+        assert gpu_free_model(static_id)
+        assert gpu_free_model(skinned_id)
+    }
+}

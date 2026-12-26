@@ -6,6 +6,9 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- View culling of uploaded models for the camera and the shadow map
+  (`gpu_cull_set_enabled`, `gpu_cull_stats`).
+- GPU timings split into nine passes (`GpuTimingPassNs`).
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.
 - Documentation checker (`scripts/check_docs`) verifying that all

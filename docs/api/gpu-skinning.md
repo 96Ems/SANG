@@ -73,6 +73,8 @@ let st = sang.gpu_draw_stats()                   // last frame counters
 | `gpu_free_model` | `(model_id: u64) -> bool` — frees CPU copies + GPU buffers; false if unknown/stale id (error 7) |
 | `gpu_submit_instance` | `(model_id, model: math.Mat4, tint: ui.Color, palette: [math.Mat4]) -> bool` — **per-instance** palette (`palette_base` in the instance); errors 9 (size != joint_count), 8 (budget 256 instances/model or 16384 matrices) |
 | `gpu_draw_stats` | `() -> GpuDrawStats` |
+| `gpu_cull_set_enabled` | `(on: bool)` — view culling, on by default |
+| `gpu_cull_stats` | `() -> GpuCullStats` (submitted, camera, shadow) |
 | `gpu_model_info` | `(model_id) -> Option<(vertices, indices, materials, joints, gpu_ready, instances)>` |
 | `gpu_debug_read_skin_vertex` / `gpu_debug_read_model_material` / `gpu_debug_read_model_index` | debug reads **without GPU** (CPU copies) — layouts proven byte-by-byte |
 | `gpu_debug_skinned` | `(model_id, instance_ix, vertex_count) -> Option<GpuSkinnedReadback>` — **GPU compute readback**: reapplies the SAME WGSL skinning as the VS for the last submitted frame's instance and reads back skinned world positions/normals (proof of equivalence vs `glb_rigged_scene_skin`) |
@@ -217,3 +219,22 @@ shader applies nothing in mode 0 -> bit-identical neutral path.
 `gpu_set_visual_time(t)` sets the global visual clock (frame.params.z),
 render-only, reset to 0 by `gpu_reset()`. Rare updates (equipment
 change/signal), no allocation.
+
+## View culling
+
+Instances of uploaded models are tested every frame against the camera and,
+when shadows are on, against the shadow camera. An instance outside the camera
+is skipped by the color passes; it still casts its shadow while it
+touches the shadow camera. Nothing has to be called: submit everything, the
+renderer keeps what is needed.
+
+- **Bounds** are built once, at upload. A static model has one box. A skinned
+  model has one box per joint, transformed by the submitted palette, so a pose
+  that moves the mesh away from its bind position is followed.
+- **The image does not change.** A box is rejected only when it lies entirely
+  behind one clip plane, and the kept instances stay in submission order.
+- `gpu_draw_stats().instances` and `.indices` count what is drawn;
+  `gpu_cull_stats` gives the submitted, camera and shadow counts.
+- **Limits**: a model is kept or skipped as a whole, so split a very large
+  static mesh to benefit; `gpu_submit_mesh` geometry is merged and not culled;
+  occluded instances are still drawn.

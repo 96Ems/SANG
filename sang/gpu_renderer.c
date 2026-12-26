@@ -20,6 +20,7 @@
 // are created on the host device).
 // _POSIX_C_SOURCE for nanosleep/timespec (readback timestamps R4B, WGPU path).
 #define _POSIX_C_SOURCE 199309L
+#include <float.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -598,6 +599,19 @@ typedef struct {
 #define SANG_GPU_ERR_INSTANCE_CAP 8u       // instance or palette budget exceeded
 #define SANG_GPU_ERR_BAD_PALETTE 9u        // palette size != model joint_count
 #define SANG_GPU_ERR_SHADOW 10u         // R4A: shadows requested but invalid caster or shadow creation failed
+// Pass boundaries stamped by the HDR pre-pass, in encoding order. Boundary k
+// closes pass k; boundary 0 is the start of the pre-pass.
+#define SANG_GPU_STAMP_START 0u
+#define SANG_GPU_STAMP_SHADOW 1u
+#define SANG_GPU_STAMP_GBUFFER 2u
+#define SANG_GPU_STAMP_SSAO 3u
+#define SANG_GPU_STAMP_LIGHTING 4u
+#define SANG_GPU_STAMP_FX 5u
+#define SANG_GPU_STAMP_BLOOM 6u
+#define SANG_GPU_STAMP_COMPOSITE 7u
+#define SANG_GPU_STAMP_FXAA 8u
+#define SANG_GPU_STAMP_UPSCALE 9u
+#define SANG_GPU_TIMING_QUERIES 10u
 #define SANG_GPU_ERR_TIMING 11u         // R4B: timestamps requested but features absent from device or creation failed
 #define SANG_GPU_ERR_BLOOM 12u          // R5: bloom requested but bloom resource creation failed
 
@@ -608,6 +622,9 @@ typedef struct {
 #define SANG_GPU_ERR_GPU_INIT 4u      // GPU resource creation failed
 #define SANG_GPU_ERR_NO_HOST 5u       // blood_linux_pre_next refused the attach
 
+
+// Axis-aligned box; empty while min[0] > max[0].
+typedef struct { float min[3], max[3]; } SangBox3;
 
 // Persistent R2 GPU model. The CPU copies are kept to allow the
 // lazy creation of GPU buffers (the device is known only at pre-pass) and
@@ -633,6 +650,15 @@ typedef struct {
     // Staging of the current frame instances (begin_frame resets to zero).
     SangGpuInstance *cpu_instances;
     uint64_t instance_count, instance_cap;
+    // Conservative culling bounds, built at upload. A skinned vertex is a convex
+    // combination of its joint matrices applied to the bind position, so the
+    // union of the posed joint boxes always contains the posed mesh.
+    SangBox3 rest_box;          // vertices without any influence (static models: all)
+    SangBox3 *joint_boxes;      // joint_count boxes of influenced bind positions
+    // Ranges of inst_buf drawn this frame. [0, instance_count) always holds the
+    // submission order; a culled view gets its own compacted copy after it.
+    uint64_t cam_first, cam_count;
+    uint64_t shadow_first, shadow_count;
     int has_xray;
     // R6: texture slot configuration (upload_model_ex). cpu_mat_slots
     // has material_count entries (SANG_GPU_TEX_SLOT_NONE if no config);
@@ -915,13 +941,16 @@ typedef struct {
     // Lazily created (init_timing) ONLY if the device has the features
     // (TimestampQuery + InsideEncoders) AND a period > 0; otherwise
     // timing_supported = 0 and any timing request → explicit error.
+    int cull_enabled;               // out-of-view instances skipped (default on)
+    uint64_t stat_cull_submitted, stat_cull_camera, stat_cull_shadow;
     int timing_supported;           // features present AND period > 0
     int timing_enabled;             // requested by the caller (gpu_timing_set_enabled)
     int timing_ready;               // QuerySet + resolve buffer created
     float timing_period_ns;         // wgpuQueueGetTimestampPeriod (ns/tick)
-    WGPUQuerySet timing_query_set;  // 5 timestamps
-    WGPUBuffer timing_resolve_buf;  // QueryResolve | CopySrc (5 × u64) — persistant
-    uint64_t timing_last_ns[5];     // derniers ticks relus (bruts, avant ×period)
+    WGPUQuerySet timing_query_set;  // SANG_GPU_TIMING_QUERIES timestamps
+    WGPUBuffer timing_resolve_buf;  // QueryResolve | CopySrc (one u64 per query) — persistent
+    uint64_t timing_last_ns[SANG_GPU_TIMING_QUERIES]; // last ticks read back (raw, before ×period)
+    int timing_frame_complete;      // every pass boundary of the current pre-pass was stamped
     int timing_last_valid;          // are the timing_last_ns up to date AND ordered?
 
     // ---- R5 GPU (HDR bloom, DISABLED by default) ----
@@ -4696,6 +4725,7 @@ static void sang_gpu_init_state(SangGpu *s) {
     s->materials[0].base_color[2] = 1.0f;
     s->materials[0].base_color[3] = 1.0f;
     s->materials[0].roughness = 0.9f;
+    s->cull_enabled = 1;
     (void)sang_gpu_fx_alloc_staging(s);
     sang_gpu_reset_frame(s);
     sang_gpu_reset_deferred(s);
@@ -4783,6 +4813,7 @@ void sang_gpu_reset(void) {
     sang_gpu_reset_post(&g_sang);
     sang_gpu_reset_fx(&g_sang);
     g_sang.hdr_enabled = 0;
+    g_sang.cull_enabled = 1;
     g_sang.light_count = 0u;
     g_sang.last_error = SANG_GPU_ERR_NONE;
     // R2: frees all models and resets the counters to zero.
@@ -5158,7 +5189,11 @@ uint64_t sang_gpu_shadow_stats(uint64_t *out, uint64_t out_cap) {
 // present (which come after the pre-pass in the same encoder).
 // ---------------------------------------------------------------------------
 
-#define SANG_GPU_TIMING_QUERIES 5u // start, after shadow, after G-buffer, after lighting, after composite
+// Stamps boundary `k` of the current pre-pass (no-op when timings are off). A
+// pass that does not run still stamps its boundary, so its duration reads 0.
+static void sang_gpu_stamp(SangGpu *s, WGPUCommandEncoder enc, uint32_t k) {
+    if (s->timing_enabled && s->timing_ready) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, k);
+}
 
 #if SANG_GPU_HAS_WGPU
 static void sang_gpu_release_timing(SangGpu *s) {
@@ -5213,7 +5248,8 @@ void sang_gpu_set_timing_enabled(uint64_t on) {
 // out[3]=period_ns (bits f32), out[4]=last_valid, out[5..9]=derniers ticks
 // raw reread (before ×period). Returns 10. WITHOUT GPU → supported=0.
 uint64_t sang_gpu_timing_info(uint64_t *out, uint64_t out_cap) {
-    if (!out || out_cap < 10uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    const uint64_t words = 5uLL + SANG_GPU_TIMING_QUERIES;
+    if (!out || out_cap < words) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
 #if SANG_GPU_HAS_WGPU
     out[0] = (uint64_t)g_sang.timing_supported;
     out[1] = (uint64_t)g_sang.timing_enabled;
@@ -5222,11 +5258,11 @@ uint64_t sang_gpu_timing_info(uint64_t *out, uint64_t out_cap) {
     memcpy(&pw, &g_sang.timing_period_ns, 4u);
     out[3] = (uint64_t)pw;
     out[4] = (uint64_t)g_sang.timing_last_valid;
-    for (int k = 0; k < 5; k++) out[5u + (uint64_t)k] = g_sang.timing_last_ns[k];
+    for (uint32_t k = 0u; k < SANG_GPU_TIMING_QUERIES; k++) out[5u + k] = g_sang.timing_last_ns[k];
 #else
-    for (int k = 0; k < 10; k++) out[k] = 0uLL;
+    for (uint64_t k = 0u; k < words; k++) out[k] = 0uLL;
 #endif
-    return 10uLL;
+    return words;
 }
 
 // Readback ON DEMAND: sang_gpu_timing_read is defined AFTER the helpers
@@ -5978,6 +6014,7 @@ static void sang_gpu_free_model_slot(SangGpuModel *m) {
     free(m->cpu_indices);
     free(m->cpu_materials);
     free(m->cpu_instances);
+    free(m->joint_boxes);
     free(m->cpu_mat_slots);      // R6
     free(m->cpu_slot_textures);  // R6
     memset(m, 0, sizeof(*m));
@@ -6040,6 +6077,106 @@ uint64_t sang_gpu_model_set_material_glow(uint64_t model_id, uint64_t index,
 // NEVER re-uploaded per frame. Returns the generational model_id
 // ((generation << 8) | (slot + 1)), 0 on error — an old id is refused
 // after free + reupload of the same slot.
+// ---------------------------------------------------------------------------
+// View culling. Every test is conservative: a box is rejected only when it lies
+// entirely behind one clip plane, so the image never depends on culling.
+// ---------------------------------------------------------------------------
+static const SangBox3 SANG_BOX3_EMPTY = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
+
+static void sang_box3_add(SangBox3 *b, const float p[3]) {
+    for (int a = 0; a < 3; a++) {
+        if (p[a] < b->min[a]) b->min[a] = p[a];
+        if (p[a] > b->max[a]) b->max[a] = p[a];
+    }
+}
+
+// Grows `out` with the box of `in` transformed by the affine column-major `m`.
+static void sang_box3_add_transformed(SangBox3 *out, const float *m, const SangBox3 *in) {
+    if (in->min[0] > in->max[0]) return;
+    float lo[3], hi[3];
+    for (int r = 0; r < 3; r++) {
+        float c = m[12 + r], e = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            c += m[k * 4 + r] * (in->min[k] + in->max[k]) * 0.5f;
+            e += fabsf(m[k * 4 + r]) * (in->max[k] - in->min[k]) * 0.5f;
+        }
+        lo[r] = c - e;
+        hi[r] = c + e;
+    }
+    sang_box3_add(out, lo);
+    sang_box3_add(out, hi);
+}
+
+// 1 if the world box may touch the clip volume of `vp` (column-major, z in [0,w]).
+// Extents are padded against rounding; NaN input compares false, hence visible.
+static int sang_box3_in_view(const SangBox3 *b, const float *vp) {
+    if (b->min[0] > b->max[0]) return 0;
+    static const float PLANE[6][3] = { // sign of the x, y or z row, and w factor
+        { 0, 1, 1 }, { 0, -1, 1 }, { 1, 1, 1 }, { 1, -1, 1 }, { 2, 1, 0 }, { 2, -1, 1 },
+    };
+    for (int i = 0; i < 6; i++) {
+        const int row = (int)PLANE[i][0];
+        float n[4];
+        for (int k = 0; k < 4; k++) n[k] = PLANE[i][1] * vp[k * 4 + row] + PLANE[i][2] * vp[k * 4 + 3];
+        float d = n[3];
+        for (int k = 0; k < 3; k++) {
+            d += n[k] * (b->min[k] + b->max[k]) * 0.5f;
+            d += fabsf(n[k]) * ((b->max[k] - b->min[k]) * 0.5f * 1.001f + 0.005f);
+        }
+        if (d < 0.0f) return 0;
+    }
+    return 1;
+}
+
+// Builds the culling bounds of a freshly uploaded model. 0 on allocation failure.
+static int sang_gpu_model_build_bounds(SangGpuModel *m) {
+    m->rest_box = SANG_BOX3_EMPTY;
+    m->joint_boxes = NULL;
+    if (m->joint_count > 0u) {
+        m->joint_boxes = (SangBox3 *)malloc((size_t)m->joint_count * sizeof(SangBox3));
+        if (!m->joint_boxes) return 0;
+        for (uint64_t j = 0u; j < m->joint_count; j++) m->joint_boxes[j] = SANG_BOX3_EMPTY;
+    }
+    for (uint64_t i = 0u; i < m->vertex_count; i++) {
+        const SangGpuSkinVertex *v = &m->cpu_verts[i];
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            if (!(v->weights[k] > 0.0f)) continue;
+            sum += v->weights[k];
+            sang_box3_add(&m->joint_boxes[v->joints[k]], v->position);
+        }
+        // Same rule as skin_vertex: without influence the bind position is kept.
+        if (!(sum > 1e-6f)) sang_box3_add(&m->rest_box, v->position);
+    }
+    return 1;
+}
+
+static SangBox3 sang_gpu_instance_box(const SangGpu *s, const SangGpuModel *m, const SangGpuInstance *inst) {
+    SangBox3 local = m->rest_box;
+    for (uint64_t j = 0u; j < m->joint_count; j++) {
+        sang_box3_add_transformed(&local, s->palette_staging + ((uint64_t)inst->palette_base + j) * 16u,
+                                  &m->joint_boxes[j]);
+    }
+    SangBox3 world = SANG_BOX3_EMPTY;
+    sang_box3_add_transformed(&world, inst->model, &local);
+    return world;
+}
+
+void sang_gpu_set_cull_enabled(uint64_t on) {
+    sang_gpu_init_state(&g_sang);
+    g_sang.cull_enabled = on ? 1 : 0;
+}
+
+// Instances of the last pre-pass: out[0] submitted, out[1] drawn for the
+// camera, out[2] drawn in the shadow map.
+uint64_t sang_gpu_cull_stats(uint64_t *out, uint64_t out_cap) {
+    if (!out || out_cap < 3uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    out[0] = g_sang.stat_cull_submitted;
+    out[1] = g_sang.stat_cull_camera;
+    out[2] = g_sang.stat_cull_shadow;
+    return 3uLL;
+}
+
 static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint64_t vert_count,
                                const uint32_t *indices, uint64_t index_count,
                                const SangGpuModelMaterial *mats, uint64_t mat_count,
@@ -6163,6 +6300,11 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
     m->instance_cap = 0u;
     m->cpu_instances = NULL;
     m->frame_ok = 0;
+    if (!sang_gpu_model_build_bounds(m)) {
+        sang_gpu_free_model_slot(m);
+        g_sang.last_error = SANG_GPU_ERR_CAPACITY;
+        return 0uLL;
+    }
     g_sang.model_count += 1u;
     // model_id = (generation << 8) | (slot + 1).
     return ((uint64_t)m->generation << 8u) | (slot + 1u);
@@ -7329,10 +7471,10 @@ static int sang_gpu_ensure_model_gpu(SangGpu *s, SangGpuModel *m) {
 // state (buffer + bind group) stays intact and valid, and the caller skips the
 // model draw for this frame (frame_ok = 0) instead of drawing out of
 // plage.
-static int sang_gpu_ensure_instance_capacity(SangGpu *s, SangGpuModel *m) {
-    if (m->instance_count <= m->inst_buf_cap) return 1;
+static int sang_gpu_ensure_instance_capacity(SangGpu *s, SangGpuModel *m, uint64_t count) {
+    if (count <= m->inst_buf_cap) return 1;
     uint64_t cap = m->inst_buf_cap;
-    while (cap < m->instance_count) cap *= 2u;
+    while (cap < count) cap *= 2u;
     WGPUBuffer nb = sang_gpu_make_buffer(s->device, WGPUBufferUsage_Storage, cap * sizeof(SangGpuInstance));
     if (!nb) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
     if (m->inst_buf) wgpuBufferRelease(m->inst_buf);
@@ -7343,6 +7485,51 @@ static int sang_gpu_ensure_instance_capacity(SangGpu *s, SangGpuModel *m) {
         s->last_error = SANG_GPU_ERR_GPU_INIT;
         return 0;
     }
+    return 1;
+}
+
+// Appends to `list` the instances whose box touches `vp`, in submission order
+// (ties in depth keep resolving the same way as without culling).
+static uint64_t sang_gpu_cull_list(const SangGpuModel *m, const SangBox3 *boxes, const float *vp,
+                                   SangGpuInstance *list) {
+    uint64_t n = 0u;
+    for (uint64_t i = 0u; i < m->instance_count; i++) {
+        if (sang_box3_in_view(&boxes[i], vp)) list[n++] = m->cpu_instances[i];
+    }
+    return n;
+}
+
+// Culls and uploads the instances of one model for this frame, and sets the
+// camera and shadow ranges. Extra lists are uploaded only when something is
+// culled, so a fully visible model uploads its instances exactly once.
+static int sang_gpu_upload_instances(SangGpu *s, SangGpuModel *m, int shadow_wanted) {
+    static SangGpuInstance lists[2u * SANG_GPU_MAX_INSTANCES];
+    const uint64_t total = m->instance_count;
+    m->cam_first = 0u;
+    m->cam_count = total;
+    m->shadow_first = 0u;
+    m->shadow_count = shadow_wanted ? total : 0u;
+    uint64_t extra = 0u;
+    if (s->cull_enabled) {
+        SangBox3 boxes[SANG_GPU_MAX_INSTANCES];
+        for (uint64_t i = 0u; i < total; i++) boxes[i] = sang_gpu_instance_box(s, m, &m->cpu_instances[i]);
+        uint64_t n = sang_gpu_cull_list(m, boxes, s->frame.view_proj, lists);
+        if (n < total) { m->cam_first = total; m->cam_count = n; extra = n; }
+        if (shadow_wanted) {
+            n = sang_gpu_cull_list(m, boxes, s->shadow.light_vp, lists + extra);
+            if (n < total) { m->shadow_first = total + extra; m->shadow_count = n; extra += n; }
+        }
+    }
+    s->stat_cull_submitted += total;
+    s->stat_cull_camera += m->cam_count;
+    s->stat_cull_shadow += m->shadow_count;
+    if (!sang_gpu_ensure_instance_capacity(s, m, total + extra)) return 0;
+    wgpuQueueWriteBuffer(s->queue, m->inst_buf, 0u, m->cpu_instances, (size_t)total * sizeof(SangGpuInstance));
+    if (extra > 0u) {
+        wgpuQueueWriteBuffer(s->queue, m->inst_buf, total * sizeof(SangGpuInstance), lists,
+                             (size_t)extra * sizeof(SangGpuInstance));
+    }
+    s->stat_bytes_frame += (total + extra) * sizeof(SangGpuInstance);
     return 1;
 }
 
@@ -10975,6 +11162,17 @@ static void sang_gpu_encode_downsample(SangGpu *s, WGPUCommandEncoder enc, WGPUT
 static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void *target_view,
                                    uint32_t width, uint32_t height, uint32_t target_format);
 
+// Closes the timing of one pre-pass: last boundary (upscale) + resolve in the
+// SAME encoder. A pre-pass that failed half-way left unwritten queries, so
+// nothing is resolved for it. The UI pass and the present are NOT measured.
+static void sang_gpu_timing_finish(SangGpu *s, WGPUCommandEncoder enc) {
+    if (!s->timing_frame_complete) return;
+    sang_gpu_stamp(s, enc, SANG_GPU_STAMP_UPSCALE);
+    wgpuCommandEncoderResolveQuerySet(enc, s->timing_query_set, 0u, SANG_GPU_TIMING_QUERIES,
+                                      s->timing_resolve_buf, 0u);
+    s->timing_frame_complete = 0;
+}
+
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
                               uint32_t width, uint32_t height, uint32_t target_format) {
     SangGpu *s = (SangGpu *)ctx;
@@ -10983,6 +11181,7 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
     g_ss_last_rw = width; g_ss_last_rh = height;
     if (!s || !device || !encoder || !target_view || width == 0u || height == 0u || (scale <= 1.01f && scale >= 0.99f)) {
         sang_gpu_pre_pass_impl(ctx, device, encoder, target_view, width, height, target_format);
+        if (s && encoder) sang_gpu_timing_finish(s, (WGPUCommandEncoder)encoder);
         return;
     }
     WGPUDevice dev = (WGPUDevice)device;
@@ -10996,11 +11195,13 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
     g_ss_last_rw = rw; g_ss_last_rh = rh;
     if (!sang_gpu_ensure_ssaa(s, dev, rw, rh, (WGPUTextureFormat)target_format)) {
         sang_gpu_pre_pass_impl(ctx, device, encoder, target_view, width, height, target_format);
+        sang_gpu_timing_finish(s, (WGPUCommandEncoder)encoder);
         return;
     }
     g_ss_last_scale = scale;
     sang_gpu_pre_pass_impl(ctx, device, encoder, (void *)g_ss_view, rw, rh, target_format);
     sang_gpu_encode_downsample(s, (WGPUCommandEncoder)encoder, (WGPUTextureView)target_view);
+    sang_gpu_timing_finish(s, (WGPUCommandEncoder)encoder);
 }
 static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void *target_view,
                                    uint32_t width, uint32_t height, uint32_t target_format) {
@@ -11017,6 +11218,9 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     s->stat_bytes_frame = 0u;
     s->stat_shadow_draws = 0u;   // R4A: SEPARATE shadow pass stats
     s->stat_shadow_indices = 0u;
+    s->stat_cull_submitted = 0u;
+    s->stat_cull_camera = 0u;
+    s->stat_cull_shadow = 0u;
     // R9: FX stats reset to zero each frame (cumulative overflow kept).
     s->stat_fx_sprite_count = 0u;
     s->stat_fx_ribbon_count = 0u;
@@ -11187,11 +11391,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             if (!m->used || m->instance_count == 0u) continue;
             // UNIQUE upload of the model buffers at the first draw (never per frame).
             if (!sang_gpu_ensure_model_gpu(s, m)) continue;
-            if (!sang_gpu_ensure_instance_capacity(s, m)) continue;
             // Only the instances are re-uploaded per frame.
-            wgpuQueueWriteBuffer(queue, m->inst_buf, 0u, m->cpu_instances,
-                                 (size_t)m->instance_count * sizeof(SangGpuInstance));
-            s->stat_bytes_frame += m->instance_count * sizeof(SangGpuInstance);
+            if (!sang_gpu_upload_instances(s, m, s->hdr_enabled && s->shadow_enabled)) continue;
             m->frame_ok = 1; // drawable for this frame
             // R6: textured bind group of the model (group 2) if the model has a
             // slot config. Failure (texture freed in the meantime, etc.) →
@@ -11473,9 +11674,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (s->timing_enabled && !s->timing_ready && s->timing_supported) {
             (void)sang_gpu_init_timing(s);
         }
-        int timing_on = s->timing_enabled && s->timing_ready;
-        // write 0: start of the 3D pre-pass (before the shadow pass).
-        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 0u);
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_START);
 #endif
 
         // ---- R4A: depth-only shadow pass BEFORE the G-buffer geometry ----
@@ -11532,15 +11731,15 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             if (r2_active && s->shadow_pipeline_r2 && s->shadow_bg_skin0) {
                 for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
                     SangGpuModel *m = &s->models[i];
-                    if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg) continue;
+                    if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->shadow_count == 0u) continue;
                     wgpuRenderPassEncoderSetPipeline(srp, s->shadow_pipeline_r2);
                     wgpuRenderPassEncoderSetBindGroup(srp, 0u, s->shadow_bg_skin0, 0u, NULL);
                     wgpuRenderPassEncoderSetBindGroup(srp, 1u, m->bg, 0u, NULL);
                     wgpuRenderPassEncoderSetIndexBuffer(srp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
                                                         m->index_count * sizeof(uint32_t));
-                    wgpuRenderPassEncoderDrawIndexed(srp, (uint32_t)m->index_count, (uint32_t)m->instance_count, 0u, 0, 0u);
+                    wgpuRenderPassEncoderDrawIndexed(srp, (uint32_t)m->index_count, (uint32_t)m->shadow_count, 0u, 0, (uint32_t)m->shadow_first);
                     s->stat_shadow_draws += 1u;
-                    s->stat_shadow_indices += m->index_count * m->instance_count;
+                    s->stat_shadow_indices += m->index_count * m->shadow_count;
                 }
             }
             wgpuRenderPassEncoderEnd(srp);
@@ -11549,7 +11748,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
 #if SANG_GPU_HAS_WGPU
         // write 1: after the shadow pass (0 ns if shadow inactive — t0/t1
         // bracket the shadow block whether it ran or not).
-        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 1u);
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_SHADOW);
 #endif
 
         // Geometry pass → G-buffer: 3 color targets cleared to 0 + depth 1.0.
@@ -11659,7 +11858,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (r2_active && s->r2_gbuf_pipeline) {
             for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
                 SangGpuModel *m = &s->models[i];
-                if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg) continue;
+                if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->cam_count == 0u) continue;
                 // R6: textured G-buffer pipeline + group 2 (bind group of the
                 // model if it has a config, 'all NONE' dummy otherwise).
                 int use_tex2 = tex_active && s->r2_gbuf_tex_pipeline;
@@ -11676,10 +11875,10 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                 }
                 wgpuRenderPassEncoderSetIndexBuffer(grp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
                                                     m->index_count * sizeof(uint32_t));
-                wgpuRenderPassEncoderDrawIndexed(grp, (uint32_t)m->index_count, (uint32_t)m->instance_count, 0u, 0, 0u);
+                wgpuRenderPassEncoderDrawIndexed(grp, (uint32_t)m->index_count, (uint32_t)m->cam_count, 0u, 0, (uint32_t)m->cam_first);
                 s->stat_draws += 1u;
-                s->stat_instances += m->instance_count;
-                s->stat_indices += m->index_count * m->instance_count;
+                s->stat_instances += m->cam_count;
+                s->stat_indices += m->index_count * m->cam_count;
             }
         }
         // XRAY: second pass of instanced models, inverted depth.
@@ -11688,21 +11887,21 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (s->xray_enabled && s->r2_gbuf_xray_pipeline && s->xray_bg && s->skin_frame_bg) {
             for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
                 SangGpuModel *m = &s->models[i];
-                if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->instance_count == 0u || !m->has_xray) continue;
+                if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->cam_count == 0u || !m->has_xray) continue;
                 wgpuRenderPassEncoderSetPipeline(grp, s->r2_gbuf_xray_pipeline);
                 wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->skin_frame_bg, 0u, NULL);
                 wgpuRenderPassEncoderSetBindGroup(grp, 1u, m->bg, 0u, NULL);
                 wgpuRenderPassEncoderSetBindGroup(grp, 2u, s->xray_bg, 0u, NULL);
                 wgpuRenderPassEncoderSetIndexBuffer(grp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
                                                     m->index_count * sizeof(uint32_t));
-                wgpuRenderPassEncoderDrawIndexed(grp, (uint32_t)m->index_count, (uint32_t)m->instance_count, 0u, 0, 0u);
+                wgpuRenderPassEncoderDrawIndexed(grp, (uint32_t)m->index_count, (uint32_t)m->cam_count, 0u, 0, (uint32_t)m->cam_first);
                 s->stat_draws += 1u;
             }
         }
         wgpuRenderPassEncoderEnd(grp);
         wgpuRenderPassEncoderRelease(grp);
 #if SANG_GPU_HAS_WGPU
-        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 2u); // after G-buffer
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_GBUFFER);
 #endif
 
         // ---- R8: half-resolution SSAO (FINAL view only) ----
@@ -11721,7 +11920,9 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_draws += 2u;
         }
 
-        // Passe LIGHTING → hdr_color offscreen : fullscreen triangle, lighting
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_SSAO);
+
+        // LIGHTING pass → hdr_color offscreen: fullscreen triangle, lighting
         // PBR + HDR emissive, LINEAR HDR output WITHOUT exposure nor tonemap
         // (orchestrator review: HDR image persisted for the glow lot).
         WGPURenderPassColorAttachment lca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -11762,7 +11963,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         wgpuRenderPassEncoderRelease(lrp);
         s->stat_draws += 1u; // passe lighting (fullscreen)
 #if SANG_GPU_HAS_WGPU
-        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 3u); // after lighting
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_LIGHTING);
 #endif
 
         // ---- R9: transparent FX pass in hdr_color (AFTER lighting, BEFORE bloom) ----
@@ -11897,6 +12098,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_fx_decal_count = s->fx_decals_add_count + s->fx_decals_pre_count;
         }
 
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_FX);
+
         // ---- R5: HDR bloom (ONLY if enabled AND debug view FINAL) ----
         // Chain: bright (soft-knee threshold on hdr_color) → separable blur
         // half-resolution (H then V) → 2×2 box downsample → quarter blur (H then
@@ -11905,8 +12108,6 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         // uploaded ONCE (the queue writes are ordered before the submission,
         // never between passes). The debug views bypass bloom (like the
         // tonemap): original R3A composite pipeline kept in this case.
-        // On the R4B timestamps side, the GPU time of bloom falls in the segment
-        // 'after lighting → after composite' (writes 3→4, unchanged).
         int bloom_active = 0;
         if (bloom_classic) {
             if (!s->bloom_ready && !sang_gpu_init_bloom(s)) {
@@ -12010,6 +12211,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_draws += 9u;
         }
 
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_BLOOM);
+
         // ---- R8: extended composite + optional FXAA (SEPARATE pipeline/module) ----
         if (need_ext_composite) {
             WGPUTextureView comp_target = fxaa_run ? s->ldr_view : view;
@@ -12058,6 +12261,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             wgpuRenderPassEncoderEnd(erp);
             wgpuRenderPassEncoderRelease(erp);
             s->stat_draws += 1u;
+            sang_gpu_stamp(s, enc, SANG_GPU_STAMP_COMPOSITE);
             if (fxaa_run) {
                 if (!sang_gpu_ensure_fxaa_bg(s)) {
                     sang_gpu_encode_clear_only(s, enc, view);
@@ -12134,17 +12338,14 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         wgpuRenderPassEncoderDraw(drp, 3u, 1u, 0u, 0u);
         wgpuRenderPassEncoderEnd(drp);
         wgpuRenderPassEncoderRelease(drp);
-        s->stat_draws += 1u; // passe composite (fullscreen)
+        s->stat_draws += 1u; // composite pass (fullscreen)
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_COMPOSITE);
         } // fin else composite R3A/R5
 #if SANG_GPU_HAS_WGPU
-        // write 4: after the composite (end of the 3D pre-pass) + resolve in the
-        // SAME encoder — the ticks are resolved in timing_resolve_buf at the
-        // submission. The following UI/present pass is NOT measured.
-        if (timing_on) {
-            wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 4u);
-            wgpuCommandEncoderResolveQuerySet(enc, s->timing_query_set, 0u, SANG_GPU_TIMING_QUERIES,
-                                              s->timing_resolve_buf, 0u);
-        }
+        // End of the pre-pass body. The upscale boundary and the resolve are
+        // encoded by the wrapper, once every boundary has been stamped.
+        sang_gpu_stamp(s, enc, SANG_GPU_STAMP_FXAA);
+        s->timing_frame_complete = s->timing_enabled && s->timing_ready;
 #endif
         s->frames_rendered += 1u;
 
@@ -12199,7 +12400,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     if (r2_active && s->skin_pipeline) {
         for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
             SangGpuModel *m = &s->models[i];
-            if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg) continue;
+            if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->cam_count == 0u) continue;
             // R6: textured forward pipeline + group 2 (model config or dummy).
             int use_tex2 = tex_active && s->r2_tex_pipeline;
             wgpuRenderPassEncoderSetPipeline(rp, use_tex2 ? s->r2_tex_pipeline : s->skin_pipeline);
@@ -12211,10 +12412,10 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             }
             wgpuRenderPassEncoderSetIndexBuffer(rp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
                                                 m->index_count * sizeof(uint32_t));
-            wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)m->index_count, (uint32_t)m->instance_count, 0u, 0, 0u);
+            wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)m->index_count, (uint32_t)m->cam_count, 0u, 0, (uint32_t)m->cam_first);
             s->stat_draws += 1u;
-            s->stat_instances += m->instance_count;
-            s->stat_indices += m->index_count * m->instance_count;
+            s->stat_instances += m->cam_count;
+            s->stat_indices += m->index_count * m->cam_count;
         }
     }
     wgpuRenderPassEncoderEnd(rp);
