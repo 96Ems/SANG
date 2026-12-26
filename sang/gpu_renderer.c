@@ -7100,6 +7100,22 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
     return 1;
 }
 
+// Forgets which views the cached bind groups were built from. A new view can
+// land at the address of a released one, so comparing addresses alone would keep
+// a bind group that still reads the previous target (effects tested against a
+// stale depth after a resolution change). Called whenever targets are recreated.
+static void sang_gpu_forget_bound_views(SangGpu *s) {
+    s->fx_bg_depth_view = NULL;
+    s->gbuf_bg1_depth = NULL;
+    s->ssao_src_depth_view = NULL;
+    s->ssao_src_gb0_view = NULL;
+    s->bloom_src_hdr_view = NULL;
+    s->bloom_pyr_src_hdr_view = NULL;
+    s->env_bg_ao_view = NULL;
+    s->post_ext_view_a = NULL;
+    s->post_ext_view_b = NULL;
+}
+
 // (Re)creates the depth texture at the target dimensions.
 static int sang_gpu_ensure_depth(SangGpu *s, uint32_t w, uint32_t h) {
     if (s->depth_view && s->depth_w == w && s->depth_h == h) return 1;
@@ -7107,6 +7123,7 @@ static int sang_gpu_ensure_depth(SangGpu *s, uint32_t w, uint32_t h) {
     if (s->depth_tex) wgpuTextureRelease(s->depth_tex);
     s->depth_view = NULL;
     s->depth_tex = NULL;
+    sang_gpu_forget_bound_views(s);
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     // R3A: TextureBinding additionally — the deferred pass rereads the depth by
     // textureLoad (reconstruction of the world position + debug depth view).
@@ -9570,7 +9587,7 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     // R7: the env bind group references a G-buffer view (AO or placeholder) —
     // it does not survive the recreation of the views.
     if (s->env_bg) { wgpuBindGroupRelease(s->env_bg); s->env_bg = NULL; s->env_bg_ao_view = NULL; }
-    s->gbuf_bg1_depth = NULL;
+    sang_gpu_forget_bound_views(s);
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     td.size = (WGPUExtent3D){ w, h, 1u };
