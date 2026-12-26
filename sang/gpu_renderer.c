@@ -1122,14 +1122,14 @@ typedef struct {
     WGPUBuffer dummy_tex_info_buf;
     WGPUBindGroup tex_bg_dummy;
     // Global R1: buffers + textured bind group (group 1), rebuilt when the
-    // config ou la génération tex change (clé = version + génération + count).
+    // config or the tex generation changes (key = version + generation + count).
     WGPUBuffer r1_mat_slots_buf;
     WGPUBuffer r1_tex_info_buf;
     WGPUBindGroup r1_tex_bg;
-    // R6 R1 : clé de validité du bind group R1 en TROIS champs comparés
-    // séparément — l'ancienne clé XOR (config_version ^ generation<<8 ^
-    // material_count<<20) avait des champs qui se chevauchaient et pouvais
-    // collisionner (faux « inchangé » → bind group périmé réutilisé).
+    // R6 R1: validity key of the R1 bind group in THREE fields compared
+    // separately — the old XOR key (config_version ^ generation<<8 ^
+    // material_count<<20) had fields that overlapped and could
+    // collide (false 'unchanged' → stale bind group reused).
     uint64_t r1_tex_bg_cfg_version;
     uint64_t r1_tex_bg_tex_generation;
     uint64_t r1_tex_bg_material_count;
@@ -1137,8 +1137,8 @@ typedef struct {
     uint64_t pipelines_created;
 } SangGpu;
 
-// Compteur de pipelines : toute création passe par ce wrapper pour que les
-// tests vérifient qu aucun pipeline n est créé au premier usage en jeu.
+// Pipeline counter: every creation goes through this wrapper so that the
+// tests check that no pipeline is created at first use in game.
 static WGPURenderPipeline sang_gpu_counted_pipeline(SangGpu *s, WGPUDevice dev,
                                                     const WGPURenderPipelineDescriptor *desc) {
     WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(dev, desc);
@@ -1153,7 +1153,7 @@ static void sang_gpu_apply_vol_uniform(SangGpu *s);
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
                               uint32_t width, uint32_t height, uint32_t target_format);
 static void sang_gpu_free_model_slot(SangGpuModel *m);
-// R6 : helpers textures (définis plus bas ; utilisés dès sang_gpu_reset).
+// R6: texture helpers (defined below; used from sang_gpu_reset).
 static SangGpuTexture *sang_gpu_tex_of(uint64_t tex_id);
 static void sang_gpu_tex_free_cpu(SangGpuTexture *t);
 #if SANG_GPU_HAS_WGPU
@@ -1169,8 +1169,8 @@ static int sang_gpu_init_shadow(SangGpu *s);
 static void sang_gpu_release_bloom(SangGpu *s);
 static int sang_gpu_init_bloom(SangGpu *s);
 static int sang_gpu_ensure_bloom(SangGpu *s, uint32_t w, uint32_t h);
-// R6 : helpers de modules/pipelines texturés (définis plus bas, utilisés par
-// init_gpu/init_skin et le pre-pass).
+// R6: textured module/pipeline helpers (defined below, used by
+// init_gpu/init_skin and the pre-pass).
 static WGPUShaderModule sang_gpu_make_module2(WGPUDevice dev, const char *prefix, const char *src);
 static char *sang_gpu_concat4(const char *a, const char *b, const char *c, const char *d);
 static char *sang_gpu_concat5(const char *a, const char *b, const char *c, const char *d, const char *e);
@@ -1178,12 +1178,12 @@ static int sang_gpu_init_tex(SangGpu *s);
 static void sang_gpu_release_tex(SangGpu *s);
 static int sang_gpu_ensure_texture_gpu(SangGpu *s, SangGpuTexture *t);
 static int sang_gpu_ensure_gbuf_tex_pipelines(SangGpu *s);
-// R7 : helpers environnement (libérés par release_hdr).
+// R7: environment helpers (freed by release_hdr).
 static void sang_gpu_release_env(SangGpu *s);
 static int sang_gpu_init_env(SangGpu *s);
 static int sang_gpu_ensure_env_bg(SangGpu *s, WGPUTextureView ao_view);
 static char *sang_gpu_concat_n(const char *const *parts, size_t count);
-// R8 : helpers post-process (libérés par release_hdr).
+// R8: post-process helpers (freed by release_hdr).
 static void sang_gpu_release_post(SangGpu *s);
 static int sang_gpu_init_post(SangGpu *s);
 static int sang_gpu_ensure_post_tex(SangGpu *s, uint32_t w, uint32_t h);
@@ -1192,7 +1192,7 @@ static int sang_gpu_ensure_fxaa_bg(SangGpu *s);
 static void sang_gpu_release_bloom_pyr(SangGpu *s);
 static int sang_gpu_init_bloom_pyr(SangGpu *s);
 static int sang_gpu_ensure_bloom_pyr(SangGpu *s, uint32_t w, uint32_t h);
-// R9 : FX + cutout (libérés par release_hdr).
+// R9: FX + cutout (freed by release_hdr).
 static void sang_gpu_release_fx(SangGpu *s);
 static int sang_gpu_init_fx(SangGpu *s);
 static int sang_gpu_ensure_fx_bg(SangGpu *s);
@@ -1203,13 +1203,13 @@ static int sang_gpu_fx_alloc_staging(SangGpu *s);
 #endif
 
 // ---------------------------------------------------------------------------
-// WGSL du renderer : positions monde → clip via view_proj (le rasterizer fait le
-// clipping near/far sur les positions clip, w inclus) ; depth test/write câblé
-// côté pipeline. Shading R1 : diffus lambertien + ambient + émissif + spéculaire
-// de Blinn approché piloté par metallic/roughness. Sortie linéaire : la target
+// Renderer WGSL: world positions → clip via view_proj (the rasterizer does the
+// near/far clipping on clip positions, w included); depth test/write wired
+// on the pipeline side. R1 shading: lambertian diffuse + ambient + emissive + specular
+// Blinn approximated driven by metallic/roughness. Linear output: the target
 // sRGB du host encode.
-// Les sources WGSL ne sont utilisées que par le chemin WGPU : gardées sous
-// #if pour que le build sans headers webgpu reste propre sous -Werror.
+// The WGSL sources are only used by the WGPU path: kept under
+// #if so that the build without webgpu headers stays clean under -Werror.
 // ---------------------------------------------------------------------------
 #if SANG_GPU_HAS_WGPU
 static const char SANG_GPU_R1_HEAD_WGSL[] =
@@ -1263,12 +1263,12 @@ static const char SANG_GPU_R1_HEAD_WGSL[] =
 static const char SANG_GPU_R1_FS_WGSL[] =
     "@fragment\n"
     "fn fs_main(in: FIn) -> @location(0) vec4<f32> {\n"
-    "    // Clamp de l'index matériau côté shader contre le compte réel (params.y),\n"
-    "    // pour qu'une soumission reste valide quel que soit l'ordre des appels.\n"
+    "    // Clamp of the material index on the shader side against the real count (params.y),\n"
+    "    // so that a submission stays valid whatever the order of calls.\n"
     "    let mat_count = max(u32(frame.params.y), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    // Normale dégénérée : length puis division seulement si > 0, sinon 0\n"
-    "    // (jamais de NaN produit par normalize d'un vecteur nul).\n"
+    "    // Degenerate normal: length then division only if > 0, otherwise 0\n"
+    "    // (never a NaN produced by normalize of a zero vector).\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
@@ -1279,8 +1279,8 @@ static const char SANG_GPU_R1_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
-    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    // Specular antialiasing (R13): widen the roughness according to the variation\n"
+    "    // of normal at the screen — softens the specular highlights (curved metal).\n"
     "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
 
     "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
@@ -1291,9 +1291,9 @@ static const char SANG_GPU_R1_FS_WGSL[] =
     "        + m.emissive.rgb + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
-    // R3A : seconde entrée fragment du module R1 — écrit le G-buffer deferred
-    // (3 cibles RGBA16Float) au lieu de shader en forward. Même VS, mêmes
-    // bind groups ; les matériaux R1 n'ont pas de flags (g2.w = 0).
+    // R3A: second fragment entry of the R1 module — writes the deferred G-buffer
+    // (3 RGBA16Float targets) instead of shading in forward. Same VS, same
+    // bind groups; R1 materials have no flags (g2.w = 0).
     "struct GOut {\n"
     "    @location(0) g0: vec4<f32>,\n"
     "    @location(1) g1: vec4<f32>,\n"
@@ -1315,23 +1315,23 @@ static const char SANG_GPU_R1_FS_WGSL[] =
     "}\n";
 
 // ---------------------------------------------------------------------------
-// WGSL R2 — skinning GPU 4 influences + instancing, en vertex pulling : le
-// vertex shader lit les sommets dans un storage buffer indexé par
-// @builtin(vertex_index) (qui, en draw indexé, vaut la valeur de l'index buffer
-// + baseVertex). AUCUN vertex buffer / attribute layout : le layout est celui
-// du struct WGSL, partagé avec le compute de readback. La fonction de skinning
-// est un UNIQUE texte C inséré dans les deux modules (render et compute) : elle
-// ne peut pas diverger. Elle référence un global nommé `palette`, déclaré par
-// chaque module à son propre group/binding.
+// WGSL R2 — GPU skinning 4 influences + instancing, in vertex pulling: the
+// vertex shader reads the vertices in a storage buffer indexed by
+// @builtin(vertex_index) (which, in indexed draw, equals the value of the index buffer
+// + baseVertex). NO vertex buffer / attribute layout: the layout is that of
+// the WGSL struct, shared with the readback compute. The skinning function
+// is a SINGLE C text inserted in both modules (render and compute): it
+// cannot diverge. It references a global named `palette`, declared by
+// each module at its own group/binding.
 //
-// Sémantique reproduite du CPU (sang/glb.blood skin_rigged_primitive) :
-//   - influences avec poids <= 0 ignorées (l'index de joint n'est lu que si w>0) ;
-//   - acc_p += (palette[base+j] * vec4(p,1)).xyz * w, idem normale avec w=0 ;
+// Semantics reproduced from the CPU (sang/glb.blood skin_rigged_primitive):
+//   - influences with weight <= 0 ignored (the joint index is read only if w>0);
+//   - acc_p += (palette[base+j] * vec4(p,1)).xyz * w, same for normal with w=0;
 //   - wsum > 1e-6 : position = acc_p * (1/wsum), normale = normalize(acc_n/wsum) ;
-//   - sinon : position et normale de BIND conservées (bit-exact).
-// Différence documentée : la normalisation WGSL (length puis division) n'est pas
-// bit-identique à la normalisation CPU scalée par max-composante ; l'équivalence
-// est mesurée avec une tolérance (1e-4), pas prétendue bit-exacte hors cas
+//   - otherwise: BIND position and normal kept (bit-exact).
+// Documented difference: WGSL normalization (length then division) is not
+// bit-identical to the CPU normalization scaled by max-component; the equivalence
+// is measured with a tolerance (1e-4), not claimed bit-exact outside cases
 // poids nuls.
 // ---------------------------------------------------------------------------
 static const char SANG_GPU_SKIN_COMMON_WGSL[] =
@@ -1355,7 +1355,7 @@ static const char SANG_GPU_SKIN_COMMON_WGSL[] =
     "    pad: u32,\n"
     "};\n"                          // 48
     "struct Instance {\n"
-    "    model: mat4x4<f32>,\n"     // 0..64, appliqué APRÈS le skinning
+    "    model: mat4x4<f32>,\n"     // 0..64, applied AFTER skinning
     "    tint: vec4<f32>,\n"        // 64..80
     "    palette_base: u32,\n"      // 80
     "    pad0: u32,\n"
@@ -1377,7 +1377,7 @@ static const char SANG_GPU_SKIN_COMMON_WGSL[] =
     "    n: vec3<f32>,\n"
     "};\n";
 
-// Fonction de skinning partagée (référence le global `palette`).
+// Shared skinning function (references the global `palette`).
 static const char SANG_GPU_SKIN_FN_WGSL[] =
     "fn accumulate(base: u32, j: u32, p: vec3<f32>, n: vec3<f32>, w: f32,\n"
     "    acc_p: ptr<function, vec3<f32>>, acc_n: ptr<function, vec3<f32>>,\n"
@@ -1417,11 +1417,11 @@ static const char SANG_GPU_SKIN_FN_WGSL[] =
     "        v.weights.x, v.weights.y, v.weights.z, v.weights.w, base);\n"
     "}\n";
 
-// Module render R2 : group 0 = uniforme frame (partagé avec R1 via uni_buf) ;
-// group 1 = matériaux du modèle (FS), palette globale (VS), instances (VS).
-// Storage buffers par stage : VS lit verts+palette+instances (3 storage +
-// 1 uniform), FS lit materials (1 storage + 1 uniform) — dans les limites
-// WebGPU par défaut (8 storage par stage).
+// R2 render module: group 0 = frame uniform (shared with R1 via uni_buf);
+// group 1 = model materials (FS), global palette (VS), instances (VS).
+// Storage buffers per stage: VS reads verts+palette+instances (3 storage +
+// 1 uniform), FS reads materials (1 storage + 1 uniform) — within the limits
+// default WebGPU (8 storage per stage).
 static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "@group(0) @binding(0) var<uniform> frame: Frame;\n"
     "@group(1) @binding(0) var<storage, read> materials: array<ModelMaterial>;\n"
@@ -1444,8 +1444,8 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "    let v = verts[vi];\n"
     "    let inst = instances[ii];\n"
     "    let sk = skin_of(v, inst.palette_base);\n"
-    "    // Transformation modèle APRÈS le skinning (comme le CPU : point complet,\n"
-    "    // normale : partie linéaire puis renormalisée).\n"
+    "    // Model transformation AFTER skinning (like the CPU: full point,\n"
+    "    // normal: linear part then renormalized).\n"
     "    let wp4 = inst.model * vec4<f32>(sk.p, 1.0);\n"
     "    let wn4 = inst.model * vec4<f32>(sk.n, 0.0);\n"
     "    var out: VOut;\n"
@@ -1491,15 +1491,15 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "    out.glow = glow;\n"
     "    let mode = u32(fx0.x + 0.5);\n"
     "    if (mode == 0u) { return out; }\n"
-    "    if (mode == 7u) { return out; } // XRAY : silhouette masquee, dessinee par fs_gbuffer_xray\n"
+    "    if (mode == 7u) { return out; } // XRAY: masked silhouette, drawn by fs_gbuffer_xray\n"
     "    let cut = fx0.y;\n"
     "    let band_w = max(fx0.z, 0.01);\n"
     "    let freq = max(fx0.w, 0.01);\n"
     "    let dark_mix = clamp(fx1.x, 0.0, 1.0);\n"
     "    let scan = fx1.yzw;\n"
     "    let edge = fx2.xyz;\n"
-    "    // fx2.w : multiplicateur global de l emissif du dessus (1.0 si <= 0),\n"
-    "    // attenue le premier plan sans toucher au bas fini ni au volume sombre.\n"
+    "    // fx2.w: global multiplier of the above emissive (1.0 if <= 0),\n"
+    "    // attenuates the first plane without touching the finished bottom nor the dark volume.\n"
     "    let fk = select(1.0, fx2.w, fx2.w > 0.0);\n"
     "    if (wp.y < cut) { return out; }\n"
     "    if (wp.y < cut + band_w) {\n"
@@ -1521,15 +1521,15 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
 static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "@fragment\n"
     "fn fs_main(in: FIn) -> @location(0) vec4<f32> {\n"
-    "    // Clamp contre le compte réel du modèle : le bind group borne le buffer\n"
-    "    // matériaux à material_count * 48 octets, arrayLength donne le compte exact.\n"
+    "    // Clamp against the real count of the model: the bind group bounds the buffer\n"
+    "    // materials to material_count * 48 bytes, arrayLength gives the exact count.\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    // doubleSided par matériau dans un draw unique : cullMode None côté\n"
-    "    // pipeline, backface discarded si le matériau est simple-face, normale\n"
-    "    // inversée sinon (front_facing).\n"
+    "    // doubleSided per material in a single draw: cullMode None on the\n"
+    "    // pipeline, backface discarded if the material is single-face, normal\n"
+    "    // inverted otherwise (front_facing).\n"
     "    if ((m.flags & 1u) == 0u && !in.front) { discard; }\n"
-    "    // Normale dégénérée : length puis division seulement si > 0, sinon 0.\n"
+    "    // Degenerate normal: length then division only if > 0, otherwise 0.\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
@@ -1540,8 +1540,8 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
-    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    // Specular antialiasing (R13): widen the roughness according to the variation\n"
+    "    // of normal at the screen — softens the specular highlights (curved metal).\n"
     "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
 
     "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
@@ -1556,9 +1556,9 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "        + fxr.glow + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
-    // R3A : seconde entrée fragment du module skin — écrit le G-buffer deferred.
-    // Même VS (skinning + instancing), même discard backface simple-face et
-    // flip de normale que fs_main ; teinte d'instance appliquée à base/émissif.
+    // R3A: second fragment entry of the skin module — writes the deferred G-buffer.
+    // Same VS (skinning + instancing), same single-face backface discard and
+    // normal flip as fs_main; instance tint applied to base/emissive.
     "struct GOut {\n"
     "    @location(0) g0: vec4<f32>,\n"
     "    @location(1) g1: vec4<f32>,\n"
@@ -1585,13 +1585,13 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "}\n";
 
 // ---------------------------------------------------------------------------
-// WGSL XRAY — silhouette masquee (mode fx 7). Redessinee dans la passe
-// G-buffer avec test de profondeur INVERSE (Greater, sans ecriture) et fusion
-// additive sur la seule cible emissive g2 (g0/g1 en writeMask None) : seuls
-// les fragments CACHES par un decor passent, la partie visible reste normale.
-// Grille stable a l'ecran, contour par Fresnel, balayage lent d'une ligne de
-// scan. Parametres globaux dans xray (group 2) ; opacite/densite par instance
-// dans fx0.y / fx0.z (mode 7, pose par sang_gpu_submit_instance_fx).
+// WGSL XRAY — masked silhouette (fx mode 7). Redrawn in the
+// G-buffer with INVERSE depth test (Greater, without write) and fusion
+// additive on the only emissive target g2 (g0/g1 in writeMask None): only
+// the fragments HIDDEN by a decor pass, the visible part stays normal.
+// Stable grid at the screen, contour by Fresnel, slow sweep of a line of
+// scan. Global parameters in xray (group 2); opacity/density per instance
+// in fx0.y / fx0.z (mode 7, set by sang_gpu_submit_instance_fx).
 // ---------------------------------------------------------------------------
 static const char SANG_GPU_XRAY_FS_WGSL[] =
     "struct XrayParams {\n"
@@ -1630,19 +1630,19 @@ static const char SANG_GPU_XRAY_FS_WGSL[] =
     "}\n";
 
 // ---------------------------------------------------------------------------
-// WGSL R6 — groupe de textures partagé (R1 : group 1 / R2 : group 2) + fonction
-// d'échantillonnage baseColor. Le numéro de groupe est injecté par la macro
+// WGSL R6 — shared texture group (R1: group 1 / R2: group 2) + function
+// baseColor sampling. The group number is injected by the macro
 // SANG_TEX_GROUP_WGSL(G). Contenu du groupe :
-//   binding 0       : uniform TexInfo (8 × vec4 : w, h, max_lod, pad par slot)
-//   binding 1       : storage mat_slots (1 u32 par matériau ; 0xFFFFFFFF=NONE)
-//   bindings 2..9   : 8 samplers (un par slot, mappés depuis les params glTF)
-//   bindings 10..17 : 8 textures 2D RGBA8UnormSrgb (décodage sRGB MATERIAL)
-// L'échantillonnage utilise textureSampleLevel à LOD EXPLICITE (calculé en tête
-// de shader depuis dpdx/dpdy en flux UNIFORME) : autorisé en flux de contrôle
-// non uniforme (le slot varie par matériau dans un même draw), contrairement à
-// textureSample à dérivés implicites. Slot NONE → early-return (1,1,1) SANS
-// échantillonner : base_color × 1.0 est bit-identique (IEEE 754) au chemin sans
-// textures — prouvé par A/B SHA-256 dans le script de preuves R6.
+//   binding 0       : uniform TexInfo (8 × vec4: w, h, max_lod, pad per slot)
+//   binding 1       : storage mat_slots (1 u32 per material; 0xFFFFFFFF=NONE)
+//   bindings 2..9   : 8 samplers (one per slot, mapped from the glTF params)
+//   bindings 10..17 : 8 2D textures RGBA8UnormSrgb (MATERIAL sRGB decoding)
+// Sampling uses textureSampleLevel at EXPLICIT LOD (computed at the head
+// of shader from dpdx/dpdy in UNIFORM flow): allowed in control flow
+// not uniform (the slot varies per material in a same draw), unlike
+// textureSample with implicit derivatives. Slot NONE → early-return (1,1,1) WITHOUT
+// sampling: base_color × 1.0 is bit-identical (IEEE 754) to the path without
+// textures — proven by A/B SHA-256 in the R6 proof script.
 // ---------------------------------------------------------------------------
 #define SANG_TEX_GROUP_WGSL(G) \
     "struct TexInfo { sizes: array<vec4<f32>, 8> };\n" \
@@ -1687,9 +1687,9 @@ static const char SANG_GPU_TEX_SAMPLE_WGSL[] =
     "    return c.rgb;\n"
     "}\n";
 
-// FS texturé R1 : mêmes calculs que fs_main/fs_gbuffer, avec la baseColor
-// multipliée par l'échantillon de texture. Slot NONE → tex = (1,1,1) et
-// fl(a × 1.0) = a (IEEE) : sortie bit-identique au chemin sans textures.
+// Textured R1 FS: same computations as fs_main/fs_gbuffer, with the baseColor
+// multiplied by the texture sample. Slot NONE → tex = (1,1,1) and
+// fl(a × 1.0) = a (IEEE): output bit-identical to the path without textures.
 static const char SANG_GPU_R1_TEX_FS_WGSL[] =
     "@fragment\n"
     "fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {\n"
@@ -1707,8 +1707,8 @@ static const char SANG_GPU_R1_TEX_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
-    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    // Specular antialiasing (R13): widen the roughness according to the variation\n"
+    "    // of normal at the screen — softens the specular highlights (curved metal).\n"
     "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
 
     "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
@@ -1743,10 +1743,10 @@ static const char SANG_GPU_R1_TEX_FS_WGSL[] =
     "    return out;\n"
     "}\n";
 
-// FS texturé R2 : mêmes calculs que fs_main/fs_gbuffer du module skin
-// (discard backface simple-face + flip de normale + teinte d'instance), avec
-// la baseColor multipliée par l'échantillon. dx/dy sont calculés AVANT le
-// discard (flux uniforme pour les dérivées). Slot NONE → bit-identique.
+// Textured R2 FS: same computations as fs_main/fs_gbuffer of the skin module
+// (single-face backface discard + normal flip + instance tint), with
+// the baseColor multiplied by the sample. dx/dy are computed BEFORE the
+// discard (uniform flow for the derivatives). Slot NONE → bit-identical.
 static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "@fragment\n"
     "fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {\n"
@@ -1765,8 +1765,8 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
-    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    // Specular antialiasing (R13): widen the roughness according to the variation\n"
+    "    // of normal at the screen — softens the specular highlights (curved metal).\n"
     "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
 
     "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
@@ -1810,9 +1810,9 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    return out;\n"
     "}\n";
 
-// Module compute R2 (debug d'équivalence) : réapplique le MÊME skinning que le
-// vertex shader (même texte de fonction) et écrit positions/normales monde
-// skinnées dans des storage buffers relus par sang_gpu_debug_skinned.
+// R2 compute module (equivalence debug): reapplies the SAME skinning as the
+// vertex shader (same function text) and writes world positions/normals
+// skinned into storage buffers reread by sang_gpu_debug_skinned.
 static const char SANG_GPU_SKIN_COMPUTE_WGSL[] =
     "struct CsParams {\n"
     "    instance_ix: u32,\n"
@@ -1841,40 +1841,40 @@ static const char SANG_GPU_SKIN_COMPUTE_WGSL[] =
     "    else { out_nrm[vi] = vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n"
     "}\n";
 // ---------------------------------------------------------------------------
-// WGSL R3A — DEUX modules séparés (review orchestrateur : image hdr_color
-// HDR linéaire persistée entre lighting et composite, pour le lot glow).
-//   1. SANG_GPU_LIGHTING_WGSL : fullscreen, lit le G-buffer + depth par
-//      textureLoad (aucun sampler), reconstruction position monde via
+// WGSL R3A — TWO separate modules (orchestrator review: hdr_color image
+// linear HDR persisted between lighting and composite, for the glow lot).
+//   1. SANG_GPU_LIGHTING_WGSL: fullscreen, reads the G-buffer + depth by
+//      textureLoad (no sampler), world position reconstruction via
 //      inv_view_proj, lighting direct PBR (GGX/Smith/Schlick, attenuation
-//      1/d² + fenêtre de range, cone spot smoothstep), ambient diffus,
-//      émissif HDR ajouté -> écrit la couleur LINÉAIRE HDR dans hdr_color
-//      (RGBA16Float, fallback RGBA32Float), SANS exposition ni tonemap.
-//      Le fond (depth == 1) y écrit clear_color linéaire : le composite
-//      tonemap TOUTE l'image, y compris le fond (exposition cohérente —
-//      choix documenté, révisé en review).
+//      1/d² + range window, spot cone smoothstep), diffuse ambient,
+//      added HDR emissive -> writes the LINEAR HDR color in hdr_color
+//      (RGBA16Float, fallback RGBA32Float), WITHOUT exposure nor tonemap.
+//      The background (depth == 1) writes linear clear_color there: the composite
+//      tonemaps the WHOLE image, including the background (coherent exposure —
+//      documented choice, revised in review).
 //   2. SANG_GPU_COMPOSITE_WGSL : fullscreen, lit hdr_color (+ G-buffer
-//      pour les vues debug) -> exposition + tonemap ACES fitted puis
-//      sortie LINÉAIRE vers la vue sRGB du host (encodage matériel une
-//      seule fois). Les vues debug lisent le G-buffer directement et
-//      BYPASSENT le tonemap. hdr_color n'est jamais lié en texture ET
-//      en attachment dans la même passe (lighting l'écrit, composite le
-//      lit) — pas de conflit d'usage.
-// Les maths sont le MIROIR de sang/hdr_math.blood (testé contre des
-// valeurs Python indépendantes) ; non-divergence prouvée par les sondes
-// de pixels end-to-end du viewer --hdr-pbr et le readback hdr_color.
+//      for the debug views) -> exposure + ACES fitted tonemap then
+//      LINEAR output to the host sRGB view (hardware encoding once
+//      only). The debug views read the G-buffer directly and
+//      BYPASS the tonemap. hdr_color is never bound as texture AND
+//      as attachment in the same pass (lighting writes it, composite
+//      reads it) — no usage conflict.
+// The maths are the MIRROR of sang/hdr_math.blood (tested against
+// independent Python values); absence of divergence proven by the probes
+// of end-to-end pixels of the viewer --hdr-pbr and the hdr_color readback.
 // ---------------------------------------------------------------------------
-// R4A : chunk WGSL shadow PARTAGÉ entre les modules lighting et composite
-// (concaténé à la création des modules — UNE seule source de vérité).
+// R4A: WGSL shadow chunk SHARED between the lighting and composite modules
+// (concatenated at module creation — ONE single source of truth).
 // Group 2 : params shadow + shadow map Depth32Float + sampler_comparison.
-// La visibility ne multiplie QUE la contribution directe de la lumière caster
-// désignée (index dans params2.z) ; ambient/émissif/autres lumières inchangés.
+// The visibility only multiplies the direct contribution of the caster light
+// designated (index in params2.z); ambient/emissive/other lights unchanged.
 static const char SANG_GPU_SHADOW_WGSL[] =
     "struct ShadowParams {\n"
     "    light_vp: mat4x4<f32>,\n"
     "    params: vec4<f32>,   // x = biais constant, y = normal_offset, z = texel_size, w = enabled\n"
     "    params2: vec4<f32>,  // x = near, y = far, z = index caster, w = taille map\n"
     "    params3: vec4<f32>,  // R4B PCSS : x = mode (0=PCF,1=PCSS), y = softness,\n"
-    "                         // z = monde_par_texel, w = max_radius_texels\n"
+    "                         // z = world_per_texel, w = max_radius_texels\n"
     "};\n"
     "@group(2) @binding(0) var<uniform> sh: ShadowParams;\n"
     "@group(2) @binding(1) var shadow_map: texture_depth_2d;\n"
@@ -1885,24 +1885,24 @@ static const char SANG_GPU_SHADOW_WGSL[] =
     "    return vec3<f32>(0.0, 0.0, 0.0);\n"
     "}\n"
     // ---- R4B PCSS (Percentage-Closer Soft Shadows, directionnel ORTHO) ----
-    // Miroir EXACT des maths pures Blood sang::gpu_pcss (testées vs Python).
-    // Lecture de profondeur BRUTE par textureLoad (nearest, coords clampées) :
-    // pas de sampler_comparison ici — on compare manuellement z_ref <= d,
-    // comme le pur. textureLoad est exempt de flux uniforme (fs_lighting a
-    // des early-returns non uniformes sur le fond).
+    // EXACT mirror of the pure Blood maths sang::gpu_pcss (tested vs Python).
+    // RAW depth read by textureLoad (nearest, clamped coords):
+    // no sampler_comparison here — we compare manually z_ref <= d,
+    // like the pure one. textureLoad is exempt from uniform flow (fs_lighting has
+    // early-returns that are not uniform on the background).
     "fn pcss_load(ouv: vec2<f32>) -> f32 {\n"
     "    let dims = vec2<i32>(textureDimensions(shadow_map));\n"
     "    let coord = clamp(vec2<i32>(ouv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));\n"
     "    return textureLoad(shadow_map, coord, 0);\n"
     "}\n"
-    // Table de disque unité (8 échantillons) — IDENTIQUE à gpu_pcss_disk.
+    // Unit disk table (8 samples) — IDENTICAL to gpu_pcss_disk.
     "const PCSS_DISK = array<vec2<f32>, 8>(\n"
     "    vec2<f32>(-0.326, -0.406), vec2<f32>(-0.840, -0.074),\n"
     "    vec2<f32>(-0.696, 0.457), vec2<f32>(-0.203, 0.621),\n"
     "    vec2<f32>(0.962, -0.195), vec2<f32>(0.473, -0.480),\n"
     "    vec2<f32>(0.519, 0.767), vec2<f32>(0.185, -0.893),\n"
     ");\n"
-    // Rayon de filtrage en texels — ORTHOGRAPHIQUE : PAS de (zr−zb)/zb
+    // Filtering radius in texels — ORTHOGRAPHIC: NO (zr−zb)/zb
     // perspective. Δd_monde = max(z_ref−avg_zb,0)×(far−near) ; pénombre =
     // Δd×softness ; rayon = clamp(pénombre/monde_par_texel, 1, max_radius).
     "fn pcss_radius(z_ref: f32, avg_zb: f32) -> f32 {\n"
