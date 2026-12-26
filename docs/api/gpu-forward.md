@@ -1,7 +1,8 @@
 # GPU Forward Path
 
 Real 3D rendering on the host's device via wgpu-native. Native depth
-buffer, hardware clipping, indexed mesh submission.
+buffer, hardware clipping, indexed mesh submission, render scale, and
+offscreen capture.
 
 ## GPU 3D pass — `gpu.blood`, `gpu_clip.blood`, `gpu_renderer.c`
 
@@ -41,6 +42,7 @@ let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 | `gpu_submit_rigged_scene` | `(skinned: GlbSkinnedRiggedScene, transform) -> u64` — material table from glTF + all primitives |
 | `gpu_submit_static_scene` | `(scene: GlbStaticScene, transform) -> u64` — same for static scenes |
 | `gpu_submit_skinned` | `(skinned: GlbSkinned, material: GpuMaterial, transform) -> bool` — legacy single-primitive model |
+| `gpu_bake_rigged_primitive` | `(prim: GlbSkinnedRiggedPrimitive, material_index, transform) -> Vec<GpuVertex>` — bakes instance transform; real UVs from TEXCOORD_0 |
 
 ### Uniforms
 
@@ -89,15 +91,14 @@ Geometric ground truth for hardware clipping ("zo" convention
 - `blood_ui_adopt` disarms the pre-pass hook (re-attach after an adopt).
 - `gpu_detach()` is required before host close.
 - The historical 2D path (`glb_triangles*`, `View.tris`,
-  `rasterize_triangles_rgb`) is **unchanged** and remains the default
-  without the GPU 3D flag.
+  `rasterize_triangles_rgb`) is **unchanged** and remains the default.
 
 ### Render scale
 
 `gpu_set_render_scale(scale: f32)` — renders the 3D scene at a scaled
 resolution then upscales. Scale 1.0 = native. Below 1.0 renders fewer
-pixels then upscales (bicubic). Accepted range 0.5..3.0. The UI stays at
-native resolution.
+pixels then upscales (bicubic Catmull-Rom). Accepted range 0.5..3.0.
+The UI stays at native resolution.
 
 ### Offscreen capture
 
