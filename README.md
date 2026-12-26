@@ -10,9 +10,9 @@ fixed-timestep simulation, glTF 2.0 loading with skeletal animation, a GPU
 procedural audio, and debugging tools. It is a library, not an application:
 your game owns the main loop and the window.
 
-![Cyborg rigged model rendered by SANG's GPU skinning path](docs/images/cyborg-gpu-skinning.png)
+![8 instanced cyborg draws in a single GPU call](docs/images/cyborg-instances.png)
 
-*Rigged cyborg model (project asset) rendered via GPU skinning. [Second image: 8 instanced draws](docs/images/cyborg-instances.png).*
+*Rigged cyborg model (project asset) — 8 instances in one instanced draw via GPU skinning.*
 
 ## What it does
 

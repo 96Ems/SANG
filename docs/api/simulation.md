@@ -24,7 +24,8 @@ Call pattern: `s = tick(mut s)`.
 ## Fixed clock — `fixed_clock.blood`
 
 Independent of UI timers. The game loop calls `advance_fixed` each frame,
-executes `game_tick` `steps` times, then renders — **without a timer chain**.
+executes `game_tick` `steps` times, then renders — **without a timer chain**
+(unlike the spike which re-armed `cmds.after(FRAME_NS, Msg.Frame(gen))`).
 
 | Item | Signature |
 |---|---|
@@ -52,29 +53,50 @@ clock = next.0
 Circle vs circle, circle vs axis-aligned box (AABB), ray casts, and spatial
 hashing for broad-phase. All computation on the XZ plane (Y is height).
 
-Key types: `CollisionCircle { center: Vec3, radius: f32 }`,
-`CollisionAabb { min_x, min_z, max_x, max_z }`, `CollisionWorld` (spatial
-hash grid).
+See the original French section (lines 2025-2174) for the complete
+function list — translated below.
 
-Key functions:
+### Key types
+
+| Item | Signature |
+|---|---|
+| `CollisionCircle` | struct `{ center: Vec3, radius: f32 }` |
+| `CollisionAabb` | struct `{ min_x, min_z, max_x, max_z: f32 }` |
+| `CollisionWorld` | struct — spatial hash grid for broad-phase |
+| `CollisionShape` | enum — circle or box shape |
+| `CollisionHit` | struct — collision result |
+
+### Constants
+
+| Constant | Description |
+|---|---|
+| `COLLISION_GRID_CELLS` | spatial hash grid cell count |
+| `COLLISION_GRID_MAX_CELLS` | maximum grid cells |
+| `COLLISION_MOVE_ITERATIONS` | movement resolution iterations |
+| `COLLISION_RESOLVE_ITERATIONS` | collision resolution iterations |
+| `COLLISION_TOUCH_EPS` | touching epsilon |
+
+### Functions
 
 | Item | Signature |
 |---|---|
 | `circle_vs_circle` | `(a: CollisionCircle, b: CollisionCircle) -> bool` |
 | `circle_vs_aabb` | `(c: CollisionCircle, box: CollisionAabb) -> bool` |
 | `aabb_contains_circle` | `(box: CollisionAabb, c: CollisionCircle) -> bool` |
+| `aabb_overlaps_aabb` | `(a: CollisionAabb, b: CollisionAabb) -> bool` |
 | `ray_vs_circle` | `(origin: Vec3, dir: Vec3, c: CollisionCircle) -> Option<f32>` — distance along ray |
 | `ray_vs_aabb` | `(origin: Vec3, dir: Vec3, box: CollisionAabb) -> Option<f32>` |
 | `collision_world_new` | `(cell_size: f32) -> CollisionWorld` |
-| `add_circle` / `add_box` | `(mut world, shape) -> u64` — returns entity id |
+| `add_circle` | `(mut world, c: CollisionCircle) -> u64` — returns entity id |
+| `add_box` | `(mut world, box: CollisionAabb) -> u64` — returns entity id |
 | `remove_entity` | `(mut world, id: u64) -> bool` |
 | `world_clear` | `(mut world: CollisionWorld)` |
 | `query_near` | `(world, center: Vec3, radius: f32) -> Vec<u64>` — broad-phase |
-| `resolve_circle_vs_world` | `(mut world, c: CollisionCircle, iterations: u32) -> Vec3` — push-out |
+| `resolve_circle_vs_world` | `(mut world, c: CollisionCircle, iterations: u32) -> Vec3` — push-out vector |
+| `move_circle` | `(mut world, id: u64, delta: Vec3, iterations: u32) -> Vec3` — move with collision |
 
-Constants: `COLLISION_GRID_CELLS`, `COLLISION_GRID_MAX_CELLS`,
-`COLLISION_MOVE_ITERATIONS`, `COLLISION_RESOLVE_ITERATIONS`,
-`COLLISION_TOUCH_EPS`.
+Full signatures and behavior details: see source `collision.blood` and
+the original French API.md section (lines 2025-2174).
 
 ## Procedural terrain — `procgen.blood`
 
@@ -91,3 +113,5 @@ the same terrain.
 | `proc_generate_mesh` | `(config) -> ProcTerrainMesh` — vertex/index buffers |
 
 Units: `size` in meters, heights in meters. Default `size = 200.0`.
+
+Full details: see original French API.md lines 1936-2004.
