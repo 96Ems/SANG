@@ -353,13 +353,13 @@ typedef struct {
     float ground[4];       // 32..48   linear rgb + pad
     float neon_color[4];   // 48..64   linear rgb + pad
     float neon_dir[4];     // 64..80   x,z = normalized horizontal direction; y = sharpness; w = active (0/1)
-    float env_params[4];   // 80..96   x = intensité env ; y = intensité néon ; z,w pad
+    float env_params[4];   // 80..96   x = env intensity; y = neon intensity; z,w pad
     float view_dir[4];     // 96..112  xyz = direction VERS l'observateur ; w = mode directionnel (0/1)
-    float detail[4];       // 112..128 x = force albedo ; y = force roughness ; z = force normale ; w = échelle
+    float detail[4];       // 112..128 x = albedo strength; y = roughness strength; z = normal strength; w = scale
     float wet[4];          // 128..144 x = wetness [0,1] ; y,z,w pad
-    float fog_color[4];    // 144..160 rgb linéaire + w = densité
-    float fog_params[4];   // 160..176 x = start ; y = end ; z = hauteur de base ; w = décroissance hauteur
-    float fog_focus[4];    // 176..192 xyz = point focal (joueur) ; w = mode ortho (1) / distance œil (0)
+    float fog_color[4];    // 144..160 linear rgb + w = density
+    float fog_params[4];   // 160..176 x = start; y = end; z = base height; w = height falloff
+    float fog_focus[4];    // 176..192 xyz = focal point (player); w = ortho mode (1) / eye distance (0)
     uint32_t flags[4];     // 192..208 x = bitmask (SANG_GPU_ENV_FLAG_*), y,z,w pad
 } SangGpuEnv;              // 208 octets
 
@@ -379,9 +379,9 @@ _Static_assert(offsetof(SangGpuEnv, fog_focus) == 176u, "env fog_focus offset");
 _Static_assert(offsetof(SangGpuEnv, flags) == 192u, "env flags offset");
 
 // ---------------------------------------------------------------------------
-// Types R8 (post-process : SSAO, bloom pyramide, FXAA, étalonnage, dithering).
-// DÉSACTIVÉS par défaut ; pipeline/module SÉPARÉS quand actifs pour laisser le
-// chemin off textuellement et byte-à-byte inchangé.
+// R8 types (post-process: SSAO, pyramid bloom, FXAA, grading, dithering).
+// DISABLED by default; SEPARATE pipeline/module when active to leave the
+// off path textually and byte-to-byte unchanged.
 // ---------------------------------------------------------------------------
 
 #define SANG_GPU_POST_FLAG_SSAO 1u
@@ -397,7 +397,7 @@ _Static_assert(offsetof(SangGpuEnv, flags) == 192u, "env flags offset");
 #define SANG_GPU_BLOOM_PYR_UPS 4u
 #define SANG_GPU_SSAO_SAMPLES 8u
 
-// Config post stagée côté CPU (non liée telle quelle au GPU).
+// Post config staged on the CPU side (not bound as is to the GPU).
 typedef struct {
     uint32_t flags;
     int ssao_ortho;              // 1 = projection orthographique (explicite)
@@ -406,35 +406,35 @@ typedef struct {
     float ssao_bias;             // biais monde
     float fxaa_threshold;        // seuil de range luma (luma sqrt)
     float fxaa_subpix;           // [0,1]
-    float grade_contrast;        // > 0 (défaut 1)
-    float grade_saturation;      // >= 0 (défaut 1)
-    float grade_vignette;        // [0,1] (défaut 0)
-    float shadows_tint[3];       // teinte ajoutée aux ombres
-    float highlights_tint[3];    // teinte ajoutée aux hautes lumières
-    float dither_strength;       // [0,4] (défaut 1)
+    float grade_contrast;        // > 0 (default 1)
+    float grade_saturation;      // >= 0 (default 1)
+    float grade_vignette;        // [0,1] (default 0)
+    float shadows_tint[3];       // tint added to shadows
+    float highlights_tint[3];    // tint added to highlights
+    float dither_strength;       // [0,4] (default 1)
 } SangGpuPost;
 
-// Uniforme composite étendu / FXAA : 112 octets (7 vec4). Layout WGSL-natif.
+// Extended composite / FXAA uniform: 112 bytes (7 vec4). WGSL-native layout.
 typedef struct {
     float params[4];         // 0..16   x contraste, y saturation, z vignette, w dither (0/1)
-    float shadows_tint[4];   // 16..32  rgb + w grade activé (0/1)
+    float shadows_tint[4];   // 16..32  rgb + w grade enabled (0/1)
     float highlights_tint[4];// 32..48  rgb + pad
-    float bloom[4];          // 48..64  x intensité, y poids_a, z poids_b, w mode (0 none,1 classic,2 pyramid)
-    float fxaa[4];           // 64..80  x seuil, y subpix, z activé, w pad
+    float bloom[4];          // 48..64  x intensity, y weight_a, z weight_b, w mode (0 none,1 classic,2 pyramid)
+    float fxaa[4];           // 64..80  x threshold, y subpix, z enabled, w pad
     float dither[4];         // 80..96  x force, y,z,w pad
     float dims[4];           // 96..112 x w, y h, z 1/w, w 1/h
 } SangGpuPostFrame;          // 112 octets
 
-// Uniforme SSAO (passes demi-résolution + flou bilatéral) : 176 octets.
+// SSAO uniform (half-resolution passes + bilateral blur): 176 bytes.
 typedef struct {
     float view_proj[16];     // 0..64
     float inv_view_proj[16]; // 64..128
-    float params[4];         // 128..144 x rayon, y biais, z intensité, w near
+    float params[4];         // 128..144 x radius, y bias, z intensity, w near
     float params2[4];        // 144..160 x far, y ortho (1/0), z full_w, w full_h
     float params3[4];        // 160..176 x half_w, y half_h, z,w pad
 } SangGpuSsaoFrame;          // 176 octets
 
-// Uniforme de la passe bloom pyramide : 16 octets.
+// Uniform of the pyramid bloom pass: 16 bytes.
 typedef struct {
     float params[4];         // x threshold, y knee, z radius, w pad
 } SangGpuBloomPyrFrame;      // 16 octets
@@ -454,23 +454,23 @@ _Static_assert(offsetof(SangGpuSsaoFrame, params2) == 144u, "ssao params2 offset
 _Static_assert(offsetof(SangGpuSsaoFrame, params3) == 160u, "ssao params3 offset");
 
 // ---------------------------------------------------------------------------
-// Types R9 (effets transparents + lisibilité isométrique) : particules,
-// rubans, décalques, découpe d'occlusion, silhouette. DÉSACTIVÉS par défaut
-// (aucun appel = aucune passe/upload/draw : image bit-identique).
+// R9 types (transparent effects + isometric readability): particles,
+// ribbons, decals, occlusion cutout, silhouette. DISABLED by default
+// (no call = no pass/upload/draw: bit-identical image).
 // ---------------------------------------------------------------------------
 
-#define SANG_GPU_FX_MAX_SPRITES 4096u          // par mode (add/prémult)
-#define SANG_GPU_FX_MAX_RIBBON_SEGMENTS 4096u  // par mode
-#define SANG_GPU_FX_MAX_RIBBON_POINTS 4096u    // par mode
-#define SANG_GPU_FX_MAX_DECALS 1024u           // par mode
+#define SANG_GPU_FX_MAX_SPRITES 4096u          // per mode (add/premult)
+#define SANG_GPU_FX_MAX_RIBBON_SEGMENTS 4096u  // per mode
+#define SANG_GPU_FX_MAX_RIBBON_POINTS 4096u    // per mode
+#define SANG_GPU_FX_MAX_DECALS 1024u           // per mode
 #define SANG_GPU_FX_MAX_CUTOUT_MATERIALS 1024u // 32 mots u32
 
-#define SANG_GPU_ERR_FX 18u          // R9 : FX/découpe demandés hors HDR ou init GPU échouée
-#define SANG_GPU_ERR_FX_CAPACITY 19u // R9 : budget FX dépassé (rejet explicite)
-#define SANG_GPU_ERR_OFFSCREEN 20u   // R10 : capture hors écran impossible (taille/état/readback)
-#define SANG_GPU_ERR_BAKE 21u          // R21 : bake du volume de lumiere echoue
+#define SANG_GPU_ERR_FX 18u          // R9: FX/cutout requested outside HDR or GPU init failed
+#define SANG_GPU_ERR_FX_CAPACITY 19u // R9: FX budget exceeded (explicit rejection)
+#define SANG_GPU_ERR_OFFSCREEN 20u   // R10: offscreen capture impossible (size/state/readback)
+#define SANG_GPU_ERR_BAKE 21u          // R21: light volume bake failed
 
-// Layouts GPU 64 octets (4 vec4), partagés C/Blood/BGSL.
+// GPU layouts 64 bytes (4 vec4), shared C/Blood/BGSL.
 typedef struct {
     float pos[4];   // xyz position monde, w seed
     float size[4];  // x = half_w, y = half_h, z = rotation, w = shape (0..6)
@@ -504,12 +504,12 @@ typedef struct {
     float sil_color[4];  // 160..176 rgb HDR, w pad
 } SangGpuFxFrame;        // 176 octets
 
-// Uniforme découpe d'occlusion : 176 octets (align 16).
+// Occlusion cutout uniform: 176 bytes (align 16).
 typedef struct {
     float focus[4];    // 0..16   xyz point focal monde, w = enabled (0/1)
     float params[4];   // 16..32  x radius_px, y softness_px, z viewport_w, w viewport_h
     float params2[4];  // 32..48  x enabled, y/z/w pad
-    uint32_t mask[32]; // 48..176 1024 bits (matériaux R1 opt-in)
+    uint32_t mask[32]; // 48..176 1024 bits (R1 materials opt-in)
 } SangGpuCutoutParams; // 176 octets
 
 _Static_assert(sizeof(SangGpuFxSprite) == 64u, "SangGpuFxSprite must stay 64 bytes");
@@ -527,32 +527,32 @@ _Static_assert(offsetof(SangGpuCutoutParams, params) == 16u, "cutout params offs
 _Static_assert(offsetof(SangGpuCutoutParams, params2) == 32u, "cutout params2 offset");
 _Static_assert(offsetof(SangGpuCutoutParams, mask) == 48u, "cutout mask offset");
 
-// R8 : type public SSAO/grade/etc. — ce fichier C n'expose que des fonctions
-// sang_gpu_set_post_* / debug_read_post (pas de struct partagé Blood).
+// R8: public type SSAO/grade/etc. — this C file only exposes functions
+// sang_gpu_set_post_* / debug_read_post (no shared Blood struct).
 
 // ---------------------------------------------------------------------------
-// Types R6 (textures/UV PBR) : records de textures uploadées, params de
-// sampler glTF, slots par matériau. Le décodage PNG/JPEG et la génération de
-// mipmaps vivent dans gpu_textures.c (fonctions pures sang_gpu_tex_*) ; ici :
-// table de records (copies CPU des niveaux + objets GPU paresseux), upload,
-// bind groups texturés et pipelines. DÉSACTIVÉ par défaut (tex_enabled = 0) :
-// sans activation, tous les chemins R1..R5 sont strictement inchangés.
+// R6 types (textures/UV PBR): records of uploaded textures, params of
+// glTF sampler, slots per material. PNG/JPEG decoding and generation of
+// mipmaps live in gpu_textures.c (pure functions sang_gpu_tex_*); here:
+// record table (CPU copies of levels + lazy GPU objects), upload,
+// textured bind groups and pipelines. DISABLED by default (tex_enabled = 0):
+// without activation, all R1..R5 paths are strictly unchanged.
 // ---------------------------------------------------------------------------
 
-#define SANG_GPU_MAX_TEXTURES 64u         // textures vivantes simultanées
-#define SANG_GPU_TEX_MAX_SLOTS 8u         // slots de texture par modèle/R1
-#define SANG_GPU_TEX_MAX_LEVELS 16u       // chaîne de mips max (16384 → 15)
-#define SANG_GPU_TEX_SLOT_NONE 0xFFFFFFFFu // mat_slots[m] = NONE → facteur seul
+#define SANG_GPU_MAX_TEXTURES 64u         // simultaneous live textures
+#define SANG_GPU_TEX_MAX_SLOTS 8u         // texture slots per model/R1
+#define SANG_GPU_TEX_MAX_LEVELS 16u       // max mip chain (16384 → 15)
+#define SANG_GPU_TEX_SLOT_NONE 0xFFFFFFFFu // mat_slots[m] = NONE → factor only
 
-// Codes d'erreur R6 (sang_gpu_last_error), au-delà des 0..12 existants :
-#define SANG_GPU_ERR_TEX 13u        // upload/décodage de texture échoué
+// R6 error codes (sang_gpu_last_error), beyond the existing 0..12:
+#define SANG_GPU_ERR_TEX 13u        // texture upload/decoding failed
 #define SANG_GPU_ERR_TEX_SLOTS 14u  // configuration de slots invalide
-#define SANG_GPU_ERR_TEX_STATE 15u  // textures demandées mais init GPU échouée
-#define SANG_GPU_ERR_ENV 16u        // R7 : environnement/détail demandé mais création GPU échouée
-#define SANG_GPU_ERR_POST 17u       // R8 : post-process demandé mais création GPU échouée
+#define SANG_GPU_ERR_TEX_STATE 15u  // textures requested but GPU init failed
+#define SANG_GPU_ERR_ENV 16u        // R7: environment/detail requested but GPU creation failed
+#define SANG_GPU_ERR_POST 17u       // R8: post-process requested but GPU creation failed
 
-// Params de sampler glTF (valeurs brutes des enums glTF, validées à l'upload
-// puis mappées vers WGPU à la création GPU paresseuse).
+// glTF sampler params (raw values of glTF enums, validated at upload
+// then mapped to WGPU at lazy GPU creation).
 typedef struct {
     uint32_t mag_filter;  // 9728 NEAREST | 9729 LINEAR
     uint32_t min_filter;  // 9728 | 9729 | 9984..9987
@@ -560,10 +560,10 @@ typedef struct {
     uint32_t wrap_t;
 } SangGpuTexSamplerParams;
 
-// Record d'une texture uploadée. Les copies CPU de TOUS les niveaux sont
-// conservées (debug sans GPU + upload paresseux au pre-pass, le device n'étant
-// connu qu'à cet instant — même pattern que les modèles R2). L'id public est
-// générationnel ((génération << 8) | (slot + 1)) comme les modèles R2.
+// Record of an uploaded texture. The CPU copies of ALL levels are
+// kept (debug without GPU + lazy upload at pre-pass, the device being
+// known only at that moment — same pattern as R2 models). The public id is
+// generational ((generation << 8) | (slot + 1)) like R2 models.
 typedef struct {
     int used;
     uint32_t generation;
@@ -575,54 +575,54 @@ typedef struct {
 #if SANG_GPU_HAS_WGPU
     int gpu_ready;
     WGPUTexture tex;           // RGBA8UnormSrgb, mipLevelCount = levels
-    WGPUTextureView view;      // chaîne complète (sampling à lod explicite)
-    WGPUSampler samp;          // mappé depuis les params glTF
+    WGPUTextureView view;      // full chain (sampling at explicit lod)
+    WGPUSampler samp;          // mapped from the glTF params
 #endif
 } SangGpuTexture;
 
-#define SANG_GPU_KEEP_MATERIAL 0xFFFFFFFFu // submit_mesh : garde le material_index des vertices
+#define SANG_GPU_KEEP_MATERIAL 0xFFFFFFFFu // submit_mesh: keeps the material_index of vertices
 #define SANG_GPU_MAX_MATERIALS 1024u
 #define SANG_GPU_MAX_VERTS (4u * 1024u * 1024u)
 #define SANG_GPU_MAX_INDICES (8u * 1024u * 1024u)
 
 // Budgets R2.
-#define SANG_GPU_MAX_MODELS 192u           // modèles GPU persistants simultanés (R12)
-#define SANG_GPU_MAX_INSTANCES 256u        // instances par modèle et par frame
+#define SANG_GPU_MAX_MODELS 192u           // simultaneous persistent GPU models (R12)
+#define SANG_GPU_MAX_INSTANCES 256u        // instances per model and per frame
 #define SANG_GPU_MAX_PALETTE (16384u)      // matrices de joints globales (1 Mio)
 #define SANG_GPU_MAX_MODEL_VERTS (4u * 1024u * 1024u)
 #define SANG_GPU_MAX_MODEL_INDICES (8u * 1024u * 1024u)
 
-// Codes d'erreur R2 supplémentaires (sang_gpu_last_error) :
-#define SANG_GPU_ERR_MODEL_SLOTS 6u        // plus de slot modèle libre
+// Additional R2 error codes (sang_gpu_last_error):
+#define SANG_GPU_ERR_MODEL_SLOTS 6u        // no free model slot left
 #define SANG_GPU_ERR_BAD_MODEL 7u          // model_id inconnu / free double
-#define SANG_GPU_ERR_INSTANCE_CAP 8u       // budget instances ou palette dépassé
-#define SANG_GPU_ERR_BAD_PALETTE 9u        // taille de palette != joint_count du modèle
-#define SANG_GPU_ERR_SHADOW 10u         // R4A : ombres demandées mais caster invalide ou création shadow échouée
-#define SANG_GPU_ERR_TIMING 11u         // R4B : timestamps demandés mais features absentes du device ou création échouée
-#define SANG_GPU_ERR_BLOOM 12u          // R5 : bloom demandé mais création des ressources bloom échouée
+#define SANG_GPU_ERR_INSTANCE_CAP 8u       // instance or palette budget exceeded
+#define SANG_GPU_ERR_BAD_PALETTE 9u        // palette size != model joint_count
+#define SANG_GPU_ERR_SHADOW 10u         // R4A: shadows requested but invalid caster or shadow creation failed
+#define SANG_GPU_ERR_TIMING 11u         // R4B: timestamps requested but features absent from device or creation failed
+#define SANG_GPU_ERR_BLOOM 12u          // R5: bloom requested but bloom resource creation failed
 
-// Codes d'erreur (sang_gpu_last_error) : 0 = aucun.
+// Error codes (sang_gpu_last_error): 0 = none.
 #define SANG_GPU_ERR_NONE 0u
-#define SANG_GPU_ERR_CAPACITY 1u      // budget vertices/indices/matériaux dépassé
-#define SANG_GPU_ERR_BAD_ARG 2u       // longueurs de slices ou indices invalides
-#define SANG_GPU_ERR_GPU_INIT 4u      // échec de création des ressources GPU
-#define SANG_GPU_ERR_NO_HOST 5u       // blood_linux_pre_next a refusé l'attache
+#define SANG_GPU_ERR_CAPACITY 1u      // vertices/indices/materials budget exceeded
+#define SANG_GPU_ERR_BAD_ARG 2u       // slice lengths or indices invalid
+#define SANG_GPU_ERR_GPU_INIT 4u      // GPU resource creation failed
+#define SANG_GPU_ERR_NO_HOST 5u       // blood_linux_pre_next refused the attach
 
 
-// Modèle GPU persistant R2. Les copies CPU sont conservées pour permettre la
-// création paresseuse des buffers GPU (le device n'est connu qu'au pre-pass) et
-// leur recréation si le device change. Les buffers GPU ne sont (re)créés qu'au
-// premier draw du modèle — upload UNIQUE, jamais re-uploadé par frame.
+// Persistent R2 GPU model. The CPU copies are kept to allow the
+// lazy creation of GPU buffers (the device is known only at pre-pass) and
+// their recreation if the device changes. The GPU buffers are (re)created only at
+// the model's first draw — UNIQUE upload, never re-uploaded per frame.
 typedef struct {
     int used;
-    // Génération du slot : incrémentée à CHAQUE upload, préservée par free.
-    // Le model_id public encode (génération << 8) | (slot + 1) — un ancien id
-    // ne peut jamais désigner silencieusement un nouveau modèle réutilisant
-    // le slot (validation des DEUX composantes dans sang_gpu_model_of).
+    // Slot generation: incremented at EVERY upload, preserved by free.
+    // The public model_id encodes (generation << 8) | (slot + 1) — an old id
+    // can never silently designate a new model reusing
+    // the slot (validation of BOTH components in sang_gpu_model_of).
     uint32_t generation;
     uint64_t joint_count;
-    // R9 : modèle statique (aucun joint, aucune palette par instance) et
-    // opt-in découpe d'occlusion pour les modèles statiques (bâtiments/props).
+    // R9: static model (no joint, no palette per instance) and
+    // opt-in occlusion cutout for static models (buildings/props).
     int is_static;
     int cutout_enabled;
     uint64_t vertex_count, index_count, material_count;
@@ -630,20 +630,20 @@ typedef struct {
     SangGpuSkinVertex *cpu_verts;
     uint32_t *cpu_indices;
     SangGpuModelMaterial *cpu_materials;
-    // Staging des instances de la frame courante (begin_frame remet à zéro).
+    // Staging of the current frame instances (begin_frame resets to zero).
     SangGpuInstance *cpu_instances;
     uint64_t instance_count, instance_cap;
     int has_xray;
-    // R6 : configuration de slots de textures (upload_model_ex). cpu_mat_slots
-    // a material_count entrées (SANG_GPU_TEX_SLOT_NONE si aucune config) ;
-    // cpu_slot_textures a slot_textures_count ids générationnels résolus à
-    // nouveau à la création du bind group (une texture libérée entre-temps →
-    // échec explicite TEX_STATE, draw sauté — jamais de texture périmée).
+    // R6: texture slot configuration (upload_model_ex). cpu_mat_slots
+    // has material_count entries (SANG_GPU_TEX_SLOT_NONE if no config);
+    // cpu_slot_textures has slot_textures_count generational ids resolved at
+    // again at bind group creation (a texture freed in the meantime →
+    // explicit TEX_STATE failure, draw skipped — never a stale texture).
     uint32_t *cpu_mat_slots;
     uint64_t *cpu_slot_textures;
     uint64_t slot_textures_count;
     int has_tex_config;
-    // Drawable pour la frame en cours (préparatif pre-pass réussi).
+    // Drawable for the current frame (pre-pass preparation succeeded).
     int frame_ok;
 #if SANG_GPU_HAS_WGPU
     int gpu_ready;
@@ -652,12 +652,12 @@ typedef struct {
     WGPUBuffer mat_buf;       // storage | CopyDst (taille exacte = material_count)
     WGPUBuffer inst_buf;      // storage | CopyDst
     uint64_t inst_buf_cap;
-    WGPUBindGroup bg;         // group 1 : matériaux + palette globale + instances
-    // R6 : bind group texturé (group 2) + ses buffers.
+    WGPUBindGroup bg;         // group 1: materials + global palette + instances
+    // R6: textured bind group (group 2) + its buffers.
     WGPUBuffer mat_slots_buf;   // storage | CopyDst (material_count × u32)
     WGPUBuffer tex_info_buf;    // uniform | CopyDst (8 × vec4 : w, h, max_lod, pad)
-    WGPUBindGroup tex_bg;       // group 2 (layout tex_bgl partagé)
-    uint64_t tex_bg_generation; // génération tex globale à la création du bg
+    WGPUBindGroup tex_bg;       // group 2 (shared tex_bgl layout)
+    uint64_t tex_bg_generation; // global tex generation at bg creation
 #endif
 } SangGpuModel;
 
@@ -667,8 +667,8 @@ typedef struct {
     int initialized;
     uint64_t last_error;
 
-    // Soumission de la frame courante (côté CPU), consommée par la passe à chaque
-    // present. La caméra, les matériaux et le clear persistent entre les frames.
+    // Submission of the current frame (CPU side), consumed by the pass at each
+    // present. The camera, materials and clear persist between frames.
     SangGpuFrame frame;
     SangGpuVertex *verts;
     uint64_t vert_count, vert_cap;
@@ -679,46 +679,46 @@ typedef struct {
     uint64_t mesh_count;
     uint64_t frames_rendered;
 
-    // ---- R2 : modèles GPU persistants + instances skinnées ----
-    // Les modèles sont uploadés UNE FOIS (upload_model) et persistent jusqu'à
-    // free_model ; seules les instances et les palettes de joints sont
-    // re-soumises à chaque frame (begin_frame réinitialise les compteurs R2,
-    // la passe NE consomme PAS les instances R2 — discipline begin_frame
-    // explicite, documentée dans sang/gpu_skin.blood).
+    // ---- R2: persistent GPU models + skinned instances ----
+    // Models are uploaded ONCE (upload_model) and persist until
+    // free_model; only the instances and joint palettes are
+    // re-submitted each frame (begin_frame resets the R2 counters,
+    // the pass does NOT consume the R2 instances — begin_frame discipline
+    // explicit, documented in sang/gpu_skin.blood).
     SangGpuModel models[SANG_GPU_MAX_MODELS];
     uint64_t model_count;
-    // Staging global des palettes de joints de la frame (mat4 column-major).
+    // Global staging of the frame joint palettes (mat4 column-major).
     float *palette_staging;
-    uint64_t palette_count, palette_cap; // palette_count = matrices stagées
+    uint64_t palette_count, palette_cap; // palette_count = staged matrices
 
-    // Stats de la DERNIÈRE frame passée (remises à zéro au début de chaque
-    // pre-pass) + cumul statique (uploads de modèles, une fois chacun).
+    // Stats of the LAST passed frame (reset at the start of each
+    // pre-pass) + static cumulative (model uploads, once each).
     uint64_t stat_draws, stat_instances, stat_indices, stat_bytes_frame;
     uint64_t stat_bytes_static;
 
-    // ---- R3A : mode HDR deferred (côté CPU) ----
-    // Activé uniquement par sang_gpu_set_hdr_enabled (flag viewer --hdr-pbr) ;
-    // sinon le chemin forward R1/R2 est strictement inchangé.
+    // ---- R3A: HDR deferred mode (CPU side) ----
+    // Enabled only by sang_gpu_set_hdr_enabled (viewer flag --hdr-pbr);
+    // otherwise the forward R1/R2 path is strictly unchanged.
     int hdr_enabled;
     SangGpuLight lights[SANG_GPU_MAX_LIGHTS];
     uint64_t light_count;
     SangGpuDeferred deferred; // params persistants (exposition, ambient, debug...)
 
-    // ---- R4A : shadow map directionnelle (côté CPU) ----
-    // Activée uniquement par sang_gpu_set_shadow_enabled (flag viewer --shadows,
-    // combiné à --hdr-pbr) ; sinon tous les chemins R1/R2/R3A sont inchangés.
+    // ---- R4A: directional shadow map (CPU side) ----
+    // Enabled only by sang_gpu_set_shadow_enabled (viewer flag --shadows,
+    // combined with --hdr-pbr); otherwise all R1/R2/R3A paths are unchanged.
     int shadow_enabled;
-    uint64_t shadow_caster;   // index dans lights[] — DOIT désigner une directionnelle
+    uint64_t shadow_caster;   // index into lights[] — MUST designate a directional
     SangGpuShadow shadow;     // light_vp + biais/normal_offset/near/far persistants
-    uint64_t shadow_size;     // borné [256, 4096], 1024 par défaut
-    uint64_t stat_shadow_draws, stat_shadow_indices; // stats passe shadow SÉPARÉES
+    uint64_t shadow_size;     // bounded [256, 4096], 1024 by default
+    uint64_t stat_shadow_draws, stat_shadow_indices; // SEPARATE shadow pass stats
 
-    // ---- R5 : bloom HDR (côté CPU) ----
-    // Activé uniquement par sang_gpu_set_bloom_enabled (flag viewer --bloom,
-    // combiné à --hdr-pbr) ; DÉSACTIVÉ par défaut — sans activation, tous les
-    // chemins R1/R2/R3A/R4A/R4B sont strictement inchangés. Ne produit d'effet
-    // QUE dans le chemin HDR deferred (hdr_color n'existe que là) et SEULEMENT
-    // sur la vue debug FINAL (les vues debug bypassent le bloom comme elles
+    // ---- R5: HDR bloom (CPU side) ----
+    // Enabled only by sang_gpu_set_bloom_enabled (viewer flag --bloom,
+    // combined with --hdr-pbr); DISABLED by default — without activation, all
+    // R1/R2/R3A/R4A/R4B paths are strictly unchanged. Produces an effect
+    // ONLY in the HDR deferred path (hdr_color exists only there) and ONLY
+    // on the FINAL debug view (debug views bypass bloom as they
     // bypassent le tonemap).
     int bloom_enabled;
     SangGpuBloom bloom;       // config stagée (seuil/knee/intensité/poids/rayons)
