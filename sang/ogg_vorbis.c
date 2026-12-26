@@ -21,12 +21,12 @@
 
 typedef struct {
     OggVorbis_File vf;
-    uint8_t *data;      // copie des octets source
+    uint8_t *data;      // copy of the source bytes
     uint64_t len;
-    uint64_t pos;       // curseur des callbacks mémoire
+    uint64_t pos;       // memory callback cursor
     uint64_t total_frames;
-    uint64_t loops;     // bouclages effectués
-    uint64_t error;     // dernière erreur de décodage (0 = aucune)
+    uint64_t loops;     // loops completed
+    uint64_t error;     // last decoding error (0 = none)
     uint64_t rate;
     int channels;
     int live;
@@ -63,7 +63,7 @@ static long sang_ogg_tell_cb(void *datasource) {
 
 static int sang_ogg_close_cb(void *datasource) {
     (void)datasource;
-    return 0; // la copie est libérée par sang_ogg_close
+    return 0; // the copy is released by sang_ogg_close
 }
 
 // err[0] = error code, err[1] = sample rate read, err[2] = channels read.

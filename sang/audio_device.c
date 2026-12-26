@@ -111,7 +111,7 @@ typedef struct {
     int fade_dir;      // fil audio : 0 aucun, -1 fondu sortant, +1 fondu entrant
     float fade_gain;
     int fade_done;
-    // dump du mode null (sortie mixée entrelacée)
+    // null mode dump (interleaved mixed output)
     float *dump;
     uint64_t dump_frames;
     uint64_t dump_cap;
@@ -125,7 +125,7 @@ static void *sang_audio_thread_main(void *arg) {
     while (atomic_load_explicit(&g_audio.running, memory_order_acquire)) {
         sang_mixer_process_events(&g_audio.mixer);
         sang_mixer_render_block(&g_audio.mixer, block);
-        // Fondu de descente/montée du tampon (fil audio uniquement).
+        // Buffer fade-down/fade-up (audio thread only).
         if (g_audio.fade_dir != 0) {
             float step = (float)SANG_BLOCK / (float)SANG_FADE_FRAMES;
             for (uint64_t i = 0u; i < SANG_BLOCK * 2u; i++) { block[i] *= g_audio.fade_gain; }
@@ -287,7 +287,7 @@ uint64_t sang_audio_opened(void) {
     return g_audio.opened ? 1u : 0u;
 }
 
-// Mode null : pompe N blocs de mixage de façon synchrone et déterministe.
+// Null mode: pumps N mix blocks synchronously and deterministically.
 uint64_t sang_audio_pump(uint64_t blocks) {
     if (!g_audio.opened || !g_audio.null_mode) { return 0u; }
     g_audio.mixer.clips_locked = 1;
@@ -311,7 +311,7 @@ uint64_t sang_audio_pump(uint64_t blocks) {
     return blocks;
 }
 
-// Active le dump du mode null (capacité initiale en frames).
+// Enables null mode dump (initial capacity in frames).
 uint64_t sang_audio_dump_enable(uint64_t cap_frames) {
     if (!g_audio.opened || !g_audio.null_mode) { return 0u; }
     free(g_audio.dump);
@@ -413,7 +413,7 @@ uint64_t sang_audio_buffer_ms(void) {
 
 // Test hook: drives the adaptation state machine without a device.
 // op 0 = init(base_us), 1 = xrun(now_ms), 2 = tick(now_ms), 3 = latence_us.
-// Retourne la latence courante en µs.
+// Returns the current latency in µs.
 static SangAdapt g_adapt_probe;
 uint64_t sang_audio_adapt_probe(uint64_t op, uint64_t arg) {
     switch (op) {
@@ -510,7 +510,7 @@ static uint64_t sang_write_wav_interleaved(const char *path, const float *inter,
     return 1u;
 }
 
-// Dump du mode null (sortie mixée) en WAV PCM16 stéréo.
+// Null mode dump (mixed output) to stereo PCM16 WAV.
 uint64_t sang_audio_dump_wav(const uint8_t *path, uint64_t path_len) {
     if (!g_audio.opened || !g_audio.null_mode || path == NULL || path_len == 0u || path_len >= SANG_AUDIO_WAV_PATH_MAX) { return 0u; }
     char buf[SANG_AUDIO_WAV_PATH_MAX];

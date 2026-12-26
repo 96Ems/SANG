@@ -128,7 +128,7 @@ void sang_mixer_set_duck(SangMixer *m, int ducked) {
     atomic_store(&m->duck_target, ducked ? SANG_DUCK_FACTOR : 1.0f);
 }
 
-// --- politique de voix (port de sang/audio.blood) ---
+// --- voice policy (port of sang/audio.blood) ---
 
 static int throttle_allow(SangMixer *m, uint64_t clip_id) {
     uint64_t key = clip_id + 1u;
@@ -400,7 +400,7 @@ void sang_mixer_process_events(SangMixer *m) {
     atomic_store_explicit(&m->q_tail, tail, memory_order_release);
 }
 
-// --- rendu d'un bloc (port de AudioEngine.render, n = SANG_BLOCK) ---
+// --- rendering of one block (port of AudioEngine.render, n = SANG_BLOCK) ---
 
 void sang_mixer_render_block(SangMixer *m, float *out) {
     const uint64_t n = SANG_BLOCK;
@@ -500,7 +500,7 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
         }
     }
 
-    // files de libération (fondu 5 ms)
+    // release queues (5 ms fade)
     for (uint64_t ri = 0; ri < SANG_MAX_RELEASES; ri++) {
         SangVoice *v = &m->releases[ri];
         if (!v->active) { continue; }
