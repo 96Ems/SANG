@@ -5843,7 +5843,7 @@ void sang_gpu_set_fx_silhouette(const float *v, uint64_t n) {
     g_sang.fx_sil_alpha = v[8];
 }
 
-// 24 mots : flags/états + bits f32 des paramètres (layout documenté).
+// 24 words: flags/states + f32 bits of parameters (documented layout).
 uint64_t sang_gpu_fx_info(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 24uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     out[0] = (uint64_t)g_sang.fx_ortho;
@@ -5884,8 +5884,8 @@ uint64_t sang_gpu_fx_stats(uint64_t *out, uint64_t out_cap) {
     return 12uLL;
 }
 
-// 52 mots u32 bruts de l'uniforme SangGpuEnv stagé (208 o) — preuve de layout
-// Blood ↔ C SANS GPU. Rend 52 (ou 0 si cap < 52).
+// 52 raw u32 words of the staged SangGpuEnv uniform (208 o) — layout proof
+// Blood ↔ C WITHOUT GPU. Returns 52 (or 0 if cap < 52).
 uint64_t sang_gpu_debug_read_env(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 52uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     const uint32_t *w = (const uint32_t *)&g_sang.env;
@@ -5893,8 +5893,8 @@ uint64_t sang_gpu_debug_read_env(uint64_t *out, uint64_t out_cap) {
     return 52uLL;
 }
 
-// Mots u32 bruts de la lumière stagée d'index i (16 mots = 64 octets) — prouve
-// le layout @repr(C) Blood ↔ C sans GPU.
+// Raw u32 words of the staged light of index i (16 words = 64 bytes) — proves
+// the @repr(C) Blood ↔ C layout without GPU.
 uint64_t sang_gpu_debug_read_light(uint64_t i, uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 16uLL || i >= g_sang.light_count) return 0uLL;
     const float *f = (const float *)&g_sang.lights[i];
@@ -5931,21 +5931,21 @@ uint64_t sang_gpu_debug_hdr_info(uint64_t *out, uint64_t out_cap) {
 }
 
 // ---------------------------------------------------------------------------
-// R2 — modèles GPU persistants, instances skinnées, stats. Les fonctions CPU
-// (upload/free/submit/stats/debug layout) fonctionnent SANS GPU : les copies CPU
-// sont relues mot à mot par les debug_read_* pour les tests de layout.
+// R2 — persistent GPU models, skinned instances, stats. The CPU functions
+// (upload/free/submit/stats/debug layout) work WITHOUT GPU: the CPU copies
+// are reread word by word by the debug_read_* for the layout tests.
 // ---------------------------------------------------------------------------
 
 #if SANG_GPU_HAS_WGPU
-// Libère les objets GPU d'un modèle (buffers + bind group) sans toucher aux
-// copies CPU : le modèle sera recréé paresseusement au prochain draw.
+// Frees the GPU objects of a model (buffers + bind group) without touching the
+// CPU copies: the model will be lazily recreated at the next draw.
 static void sang_gpu_release_model_gpu(SangGpuModel *m) {
     if (m->bg) wgpuBindGroupRelease(m->bg);
     if (m->inst_buf) wgpuBufferRelease(m->inst_buf);
     if (m->mat_buf) wgpuBufferRelease(m->mat_buf);
     if (m->index_buf) wgpuBufferRelease(m->index_buf);
     if (m->vert_buf) wgpuBufferRelease(m->vert_buf);
-    // R6 : objets GPU texturés du modèle.
+    // R6: textured GPU objects of the model.
     if (m->tex_bg) wgpuBindGroupRelease(m->tex_bg);
     if (m->mat_slots_buf) wgpuBufferRelease(m->mat_slots_buf);
     if (m->tex_info_buf) wgpuBufferRelease(m->tex_info_buf);
@@ -5964,9 +5964,9 @@ static void sang_gpu_release_model_gpu(SangGpuModel *m) {
 }
 #endif
 
-// Libère un slot modèle (copies CPU + buffers GPU le cas échéant) et le remet
-// à zéro, EN PRÉSERVANT la génération : un model_id déjà émis reste invalide
-// jusqu'à ce que la génération boucle (2^32 uploads du même slot).
+// Frees a model slot (CPU copies + GPU buffers if any) and resets it
+// to zero, WHILE PRESERVING the generation: an already emitted model_id stays invalid
+// until the generation wraps (2^32 uploads of the same slot).
 static void sang_gpu_free_model_slot(SangGpuModel *m) {
     if (!m || !m->used) return;
     uint32_t gen = m->generation;
@@ -5983,10 +5983,10 @@ static void sang_gpu_free_model_slot(SangGpuModel *m) {
     m->generation = gen;
 }
 
-// Décode et valide un model_id générationnel : (génération << 8) | (slot + 1).
-// Rend NULL si le slot est hors plage, si la génération est nulle, si le slot
-// est libre, ou si la génération ne correspond pas (ancien id après free +
-// réupload : refusé).
+// Decodes and validates a generational model_id: (generation << 8) | (slot + 1).
+// Returns NULL if the slot is out of range, if the generation is zero, if the slot
+// is free, or if the generation does not match (old id after free +
+// reupload: refused).
 static SangGpuModel *sang_gpu_model_of(uint64_t model_id) {
     uint64_t slot_part = model_id & 0xFFuLL;
     uint64_t gen = model_id >> 8u;
@@ -5996,9 +5996,9 @@ static SangGpuModel *sang_gpu_model_of(uint64_t model_id) {
     return m;
 }
 
-// R11 : met à jour la lueur d'un matériau d'un modèle R2 (copie CPU + buffer
-// GPU si déjà créé). Validation stricte : aucune écriture partielle en cas
-// d'argument invalide. Le GPU write est ordonné sur la queue avant le present.
+// R11: updates the glow of a material of an R2 model (CPU copy + buffer
+// GPU if already created). Strict validation: no partial write in case
+// of invalid argument. The GPU write is ordered on the queue before the present.
 uint64_t sang_gpu_model_set_material_glow(uint64_t model_id, uint64_t index,
                                           const float *emissive, uint64_t n,
                                           uint64_t mode, float phase) {
@@ -6017,9 +6017,9 @@ uint64_t sang_gpu_model_set_material_glow(uint64_t model_id, uint64_t index,
     }
     SangGpuModelMaterial *mm = &m->cpu_materials[index];
     for (int i = 0; i < 4; i++) mm->emissive[i] = emissive[i];
-    // flags : bit0 double_sided conservé, bits 1..2 = mode de lueur.
+    // flags: bit0 double_sided kept, bits 1..2 = glow mode.
     mm->flags = (mm->flags & ~6u) | ((uint32_t)(mode & 3uLL) << 1u);
-    // pad : phase en milliradians (0..6283), lue par le shader via f32(pad)*0.001.
+    // pad: phase in milliradians (0..6283), read by the shader via f32(pad)*0.001.
     double ph = fmod((double)phase, 6.283185307179586);
     if (ph < 0.0) ph += 6.283185307179586;
     mm->pad = (uint32_t)lround(ph * 1000.0);
@@ -6033,12 +6033,12 @@ uint64_t sang_gpu_model_set_material_glow(uint64_t model_id, uint64_t index,
     return 1uLL;
 }
 
-// Upload UNIQUE d'un modèle : copie les vertices de bind (position, normale, UV,
-// joints, 4 poids, index matériau), les indices et les matériaux dans un slot
-// persistant. Les buffers GPU sont créés paresseusement au premier draw et ne
-// sont JAMAIS re-uploadés par frame. Rend le model_id générationnel
-// ((génération << 8) | (slot + 1)), 0 si erreur — un ancien id est refusé
-// après free + réupload du même slot.
+// UNIQUE upload of a model: copies the bind vertices (position, normal, UV,
+// joints, 4 weights, material index), the indices and the materials into a slot
+// persistent. The GPU buffers are lazily created at the first draw and are
+// NEVER re-uploaded per frame. Returns the generational model_id
+// ((generation << 8) | (slot + 1)), 0 on error — an old id is refused
+// after free + reupload of the same slot.
 static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint64_t vert_count,
                                const uint32_t *indices, uint64_t index_count,
                                const SangGpuModelMaterial *mats, uint64_t mat_count,
@@ -6061,8 +6061,8 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
     for (uint64_t i = 0u; i < index_count; i++) {
         if (indices[i] >= vert_count) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     }
-    // Validation des index de joints : seuls comptes les influences à poids > 0
-    // (même règle que le CPU, qui ne lit l'index que si w > 0).
+    // Validation of joint indices: only count influences with weight > 0
+    // (same rule as the CPU, which only reads the index if w > 0).
     for (uint64_t i = 0u; i < vert_count; i++) {
         for (int k = 0; k < 4; k++) {
             if (verts[i].weights[k] > 0.0f && (allow_static || verts[i].joints[k] >= joint_count)) {
@@ -6071,12 +6071,12 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
             }
         }
     }
-    // R6 : validation EXPLICITE de la configuration de slots de textures.
-    // slots_count == 0 → aucun slot (comportement avant-R6 strictement
-    // préservé). Sinon : slots_count doit égaler mat_count, chaque slot dans
-    // [0, SANG_GPU_TEX_MAX_SLOTS) ou NONE, au plus MAX_SLOTS textures, et
-    // chaque id doit résoudre vers une texture VIVANTE (génération valide) —
-    // jamais de texture factice ni d'id périmé accepté silencieusement.
+    // R6: EXPLICIT validation of the texture slot configuration.
+    // slots_count == 0 → no slot (pre-R6 behavior strictly
+    // preserved). Otherwise: slots_count must equal mat_count, each slot in
+    // [0, SANG_GPU_TEX_MAX_SLOTS) or NONE, at most MAX_SLOTS textures, and
+    // each id must resolve to a LIVING texture (valid generation) —
+    // never a fake texture nor a stale id silently accepted.
     if (slots_count > 0uLL || textures_count > 0uLL) {
         if (!mat_slots || slots_count != mat_count ||
             textures_count > SANG_GPU_TEX_MAX_SLOTS ||
@@ -6085,9 +6085,9 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
             return 0uLL;
         }
         for (uint64_t i = 0u; i < slots_count; i++) {
-            // Slot hors plage OU référençant un slot sans texture associée
-            // (slot >= textures_count) → erreur explicite, jamais de slot
-            // factice retombant silencieusement sur le fallback blanc.
+            // Slot out of range OR referencing a slot without associated texture
+            // (slot >= textures_count) → explicit error, never a slot
+            // fake silently falling back to the white fallback.
             if (mat_slots[i] != SANG_GPU_TEX_SLOT_NONE &&
                 (mat_slots[i] >= SANG_GPU_TEX_MAX_SLOTS || mat_slots[i] >= textures_count)) {
                 g_sang.last_error = SANG_GPU_ERR_TEX_SLOTS;
@@ -6112,7 +6112,7 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
     m->cpu_indices = (uint32_t *)malloc((size_t)index_count * sizeof(uint32_t));
     m->cpu_materials = (SangGpuModelMaterial *)malloc((size_t)mat_count * sizeof(SangGpuModelMaterial));
     if (!m->cpu_verts || !m->cpu_indices || !m->cpu_materials) {
-        // used pas encore à 1 : free_model_slot retournerait tôt — libérer ici.
+        // used not yet at 1: free_model_slot would return early — free here.
         free(m->cpu_verts);
         free(m->cpu_indices);
         free(m->cpu_materials);
@@ -6125,7 +6125,7 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
     memcpy(m->cpu_verts, verts, (size_t)vert_count * sizeof(SangGpuSkinVertex));
     memcpy(m->cpu_indices, indices, (size_t)index_count * sizeof(uint32_t));
     memcpy(m->cpu_materials, mats, (size_t)mat_count * sizeof(SangGpuModelMaterial));
-    // R6 : copie des slots de textures (NULL si aucune config).
+    // R6: copy of the texture slots (NULL if no config).
     m->cpu_mat_slots = NULL;
     m->cpu_slot_textures = NULL;
     m->slot_textures_count = 0u;
@@ -6149,8 +6149,8 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
         m->has_tex_config = 1;
     }
     m->used = 1;
-    // Génération incrémentée à chaque upload (jamais 0 : 0 est invalide) ;
-    // préservée par free, donc un ancien id reste refusé après free + réupload.
+    // Generation incremented at each upload (never 0: 0 is invalid);
+    // preserved by free, so an old id stays refused after free + reupload.
     m->generation += 1u;
     if (m->generation == 0u) m->generation = 1u;
     m->joint_count = joint_count;
@@ -6163,11 +6163,11 @@ static uint64_t sang_gpu_upload_model_impl(const SangGpuSkinVertex *verts, uint6
     m->cpu_instances = NULL;
     m->frame_ok = 0;
     g_sang.model_count += 1u;
-    // model_id = (génération << 8) | (slot + 1).
+    // model_id = (generation << 8) | (slot + 1).
     return ((uint64_t)m->generation << 8u) | (slot + 1u);
 }
 
-// API historique R2 : upload SANS slots de textures (comportement avant-R6).
+// Historical R2 API: upload WITHOUT texture slots (pre-R6 behavior).
 uint64_t sang_gpu_upload_model(const SangGpuSkinVertex *verts, uint64_t vert_count,
                                const uint32_t *indices, uint64_t index_count,
                                const SangGpuModelMaterial *mats, uint64_t mat_count,
@@ -6176,7 +6176,7 @@ uint64_t sang_gpu_upload_model(const SangGpuSkinVertex *verts, uint64_t vert_cou
                                       joint_count, NULL, 0uLL, NULL, 0uLL, 0);
 }
 
-// R9 : upload d'un modèle statique (joint_count = 0, poids nuls, aucune palette).
+// R9: upload of a static model (joint_count = 0, zero weights, no palette).
 uint64_t sang_gpu_upload_static_model(const SangGpuSkinVertex *verts, uint64_t vert_count,
                                       const uint32_t *indices, uint64_t index_count,
                                       const SangGpuModelMaterial *mats, uint64_t mat_count) {
@@ -6184,7 +6184,7 @@ uint64_t sang_gpu_upload_static_model(const SangGpuSkinVertex *verts, uint64_t v
                                       0uLL, NULL, 0uLL, NULL, 0uLL, 1);
 }
 
-// R6 : upload AVEC slots de textures (mat_slots par matériau + ids par slot).
+// R6: upload WITH texture slots (mat_slots per material + ids per slot).
 uint64_t sang_gpu_upload_model_ex(const SangGpuSkinVertex *verts, uint64_t vert_count,
                                   const uint32_t *indices, uint64_t index_count,
                                   const SangGpuModelMaterial *mats, uint64_t mat_count,
@@ -6195,7 +6195,7 @@ uint64_t sang_gpu_upload_model_ex(const SangGpuSkinVertex *verts, uint64_t vert_
                                       joint_count, mat_slots, slots_count, slot_textures, textures_count, 0);
 }
 
-// Libère un modèle (copies CPU + buffers GPU). Rend 1 si le modèle existait.
+// Frees a model (CPU copies + GPU buffers). Returns 1 if the model existed.
 uint64_t sang_gpu_free_model(uint64_t model_id) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
     SangGpuModel *m = sang_gpu_model_of(model_id);
@@ -6205,15 +6205,15 @@ uint64_t sang_gpu_free_model(uint64_t model_id) {
     return 1uLL;
 }
 
-// Soumet une instance skinnée de la frame courante : transformation modèle
-// (appliquée APRÈS le skinning), teinte, et palette de joints DE CETTE instance
-// (palette_base dans l'instance). La palette est copiée dans le staging global ;
-// seuls instances + palettes + uniformes sont re-uploadés par frame. Rend 1 si
-// accepté, 0 si erreur (voir sang_gpu_last_error).
+// Submits a skinned instance of the current frame: model transformation
+// (applied AFTER skinning), tint, and joint palette OF THIS instance
+// (palette_base in the instance). The palette is copied into the global staging;
+// only instances + palettes + uniforms are re-uploaded per frame. Returns 1 if
+// accepted, 0 on error (see sang_gpu_last_error).
 // ---------------------------------------------------------------------------
-// R6 — API textures (côté CPU ; les objets GPU sont créés paresseusement au
-// pre-pass). Le décodage et les mipmaps sont délégués aux fonctions pures de
-// gpu_textures.c ; ici : table de records, ids générationnels, debug sans GPU.
+// R6 — textures API (CPU side; the GPU objects are lazily created at the
+// pre-pass). Decoding and mipmaps are delegated to the pure functions of
+// gpu_textures.c; here: record table, generational ids, debug without GPU.
 // ---------------------------------------------------------------------------
 
 static SangGpuTexture *sang_gpu_tex_of(uint64_t tex_id) {
@@ -6225,8 +6225,8 @@ static SangGpuTexture *sang_gpu_tex_of(uint64_t tex_id) {
     return t;
 }
 
-// Validation défensive des params de sampler glTF (déjà validés côté Blood
-// par glb_sampler — double contrôle, jamais de valeur invalide silencieuse).
+// Defensive validation of glTF sampler params (already validated on the Blood
+// side by glb_sampler — double check, never a silently invalid value).
 static int sang_gpu_tex_sampler_ok(uint64_t mag, uint64_t minf, uint64_t ws, uint64_t wt) {
     int mag_ok = (mag == 9728uLL || mag == 9729uLL);
     int min_ok = (minf == 9728uLL || minf == 9729uLL || minf == 9984uLL || minf == 9985uLL ||
@@ -6236,7 +6236,7 @@ static int sang_gpu_tex_sampler_ok(uint64_t mag, uint64_t minf, uint64_t ws, uin
     return mag_ok && min_ok && wrap_ok;
 }
 
-// Libère les copies CPU d'un record de texture (tous les niveaux).
+// Frees the CPU copies of a texture record (all levels).
 static void sang_gpu_tex_free_cpu(SangGpuTexture *t) {
     for (uint64_t i = 0u; i < SANG_GPU_TEX_MAX_LEVELS; i++) {
         free(t->cpu_levels[i]);
@@ -6244,11 +6244,11 @@ static void sang_gpu_tex_free_cpu(SangGpuTexture *t) {
     }
 }
 
-// Upload d'une texture depuis les octets d'une image PNG/JPEG embarquée.
-// Décodage RÉEL (gpu_textures.c) + chaîne de mipmaps COMPLÈTE générée en
-// espace linéaire ; copies CPU conservées pour le debug et l'upload GPU
-// paresseux. Rend l'id générationnel ou 0 (last_error : 13 = décodage/format,
-// 14 = plus de slot, 2 = argument invalide).
+// Upload of a texture from the bytes of an embedded PNG/JPEG image.
+// REAL decoding (gpu_textures.c) + COMPLETE mipmap chain generated in
+// linear space; CPU copies kept for debug and lazy GPU upload
+// Returns the generational id or 0 (last_error: 13 = decoding/format,
+// 14 = no free slot, 2 = invalid argument).
 uint64_t sang_gpu_upload_texture(const uint8_t *bytes, uint64_t len, uint64_t declared_format,
                                  uint64_t mag_filter, uint64_t min_filter,
                                  uint64_t wrap_s, uint64_t wrap_t) {
@@ -6267,15 +6267,15 @@ uint64_t sang_gpu_upload_texture(const uint8_t *bytes, uint64_t len, uint64_t de
     if (!found) { g_sang.last_error = SANG_GPU_ERR_TEX_SLOTS; return 0uLL; }
     SangGpuTexture *t = &g_sang.textures[slot];
 
-    // Probe (en-têtes) puis décodage complet en RGBA8.
+    // Probe (headers) then full decoding to RGBA8.
     uint64_t info[4] = { 0u, 0u, 0u, 0u };
     uint64_t rc = sang_gpu_tex_probe(bytes, len, info, 4u);
     if (rc != 0uLL) { g_sang.last_error = SANG_GPU_ERR_TEX; return 0uLL; }
     uint64_t w = info[0], h = info[1];
     uint64_t need = w * h * 4u;
-    // R6 R2 : plafond d'octets AVANT toute allocation (le probe refuse déjà
-    // les dimensions au-delà de SANG_TEX_MAX_DIM / SANG_TEX_MAX_LEVEL0_BYTES ;
-    // double contrôle ici avant le malloc du niveau 0).
+    // R6 R2: byte cap BEFORE any allocation (the probe already refuses
+    // dimensions beyond SANG_TEX_MAX_DIM / SANG_TEX_MAX_LEVEL0_BYTES;
+    // double check here before the level 0 malloc).
     if (need == 0uLL || need > SANG_TEX_MAX_LEVEL0_BYTES) {
         g_sang.last_error = SANG_GPU_ERR_TEX;
         return 0uLL;
@@ -6295,7 +6295,7 @@ uint64_t sang_gpu_upload_texture(const uint8_t *bytes, uint64_t len, uint64_t de
         g_sang.last_error = SANG_GPU_ERR_TEX;
         return 0uLL;
     }
-    // Remplit le record : niveau 0 + chaque niveau généré (box 2×2 linéaire).
+    // Fills the record: level 0 + each generated level (linear 2×2 box).
     memset(t->cpu_levels, 0, sizeof(t->cpu_levels));
     t->cpu_levels[0] = level0;
     t->level_w[0] = w;
@@ -6341,11 +6341,11 @@ uint64_t sang_gpu_upload_texture(const uint8_t *bytes, uint64_t len, uint64_t de
     t->samp = NULL;
 #endif
     g_sang.tex_count += 1u;
-    g_sang.tex_generation += 1u; // invalide les bind groups texturés existants
+    g_sang.tex_generation += 1u; // invalidates the existing textured bind groups
     return ((uint64_t)t->generation << 8u) | (slot + 1u);
 }
 
-// Libère une texture (copies CPU + objets GPU le cas échéant).
+// Frees a texture (CPU copies + GPU objects if any).
 uint64_t sang_gpu_free_texture(uint64_t tex_id) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
     sang_gpu_init_state(&g_sang);
@@ -6363,26 +6363,26 @@ uint64_t sang_gpu_free_texture(uint64_t tex_id) {
     sang_gpu_tex_free_cpu(t);
     uint32_t gen = t->generation;
     memset(t, 0, sizeof(*t));
-    t->generation = gen; // préservée : un ancien id reste refusé
+    t->generation = gen; // preserved: an old id stays refused
     g_sang.tex_count -= 1u;
     g_sang.tex_generation += 1u;
     return 1uLL;
 }
 
-// Arme/désarme les pipelines texturés (défaut : désactivé).
+// Arms/disarms the textured pipelines (default: disabled).
 void sang_gpu_set_textures_enabled(uint64_t on) {
     sang_gpu_init_state(&g_sang);
     g_sang.tex_enabled = on ? 1 : 0;
 #if SANG_GPU_HAS_WGPU
     if (!g_sang.tex_enabled) {
-        // Libère les objets GPU texturés : retour exact aux pipelines d'origine.
+        // Frees the textured GPU objects: exact return to the original pipelines.
         sang_gpu_release_tex(&g_sang);
     }
 #endif
 }
 
-// Configure les slots de texture du chemin R1 (table globale parallèle aux
-// matériaux). Validation explicite ; rend 1 si accepté, 0 sinon (last_error).
+// Configures the texture slots of the R1 path (global table parallel to the
+// materials). Explicit validation; returns 1 if accepted, 0 otherwise (last_error).
 uint64_t sang_gpu_set_material_textures(const uint32_t *mat_slots, uint64_t slots_count,
                                         const uint64_t *slot_textures, uint64_t textures_count) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
@@ -6435,14 +6435,14 @@ uint64_t sang_gpu_set_material_textures(const uint32_t *mat_slots, uint64_t slot
     return 1uLL;
 }
 
-// Nombre de textures vivantes.
+// Number of living textures.
 uint64_t sang_gpu_tex_count(void) {
     sang_gpu_init_state(&g_sang);
     return g_sang.tex_count;
 }
 
-// Debug SANS GPU : infos d'une texture (w, h, levels, format, gpu_ready,
-// génération). Rend 6 si trouvé, 0 sinon.
+// Debug WITHOUT GPU: infos of a texture (w, h, levels, format, gpu_ready,
+// generation). Returns 6 if found, 0 otherwise.
 uint64_t sang_gpu_tex_debug_info(uint64_t tex_id, uint64_t *out, uint64_t out_cap) {
     sang_gpu_init_state(&g_sang);
     if (!out || out_cap < 6uLL) return 0uLL;
@@ -6461,8 +6461,8 @@ uint64_t sang_gpu_tex_debug_info(uint64_t tex_id, uint64_t *out, uint64_t out_ca
     return 6uLL;
 }
 
-// Debug SANS GPU : relit les 4 octets RGBA d'un texel d'un niveau de mip
-// (copie CPU). Rend 4 si dans les bornes, 0 sinon (fail-closed).
+// Debug WITHOUT GPU: rereads the 4 RGBA bytes of a texel of a mip level
+// (CPU copy). Returns 4 if in bounds, 0 otherwise (fail-closed).
 uint64_t sang_gpu_tex_debug_read_pixel(uint64_t tex_id, uint64_t level, uint64_t x, uint64_t y,
                                        uint64_t *out, uint64_t out_cap) {
     sang_gpu_init_state(&g_sang);
@@ -6478,21 +6478,21 @@ uint64_t sang_gpu_tex_debug_read_pixel(uint64_t tex_id, uint64_t level, uint64_t
     return 4uLL;
 }
 
-// Debug SANS GPU : relit la configuration de slots d'un modèle uploadé.
-// Layout de sortie : [0]=count mat_slots, puis les slots u32, puis
-// [base]=count slot_textures, puis les ids u64. Rend le nombre de mots
-// écrits (borné à out_cap), 0 si modèle inconnu.
+// Debug WITHOUT GPU: rereads the slot configuration of an uploaded model.
+// Output layout: [0]=count mat_slots, then the u32 slots, then
+// [base]=count slot_textures, then the u64 ids. Returns the number of words
+// written (bounded to out_cap), 0 if unknown model.
 uint64_t sang_gpu_debug_read_model_tex_slots(uint64_t model_id, uint64_t *out, uint64_t out_cap) {
     sang_gpu_init_state(&g_sang);
     if (!out || out_cap == 0uLL) return 0uLL;
     SangGpuModel *m = sang_gpu_model_of(model_id);
     if (!m) return 0uLL;
     uint64_t mc = m->has_tex_config ? m->material_count : 0uLL;
-    // D3 : capacité calculée AVANT toute écriture. Si le layout requis
-    // dépasse out_cap → échec EXPLICITE (last_error + retour 0, AUCUNE
-    // écriture) : jamais de dépassement de buffer, jamais de n gonflé au-delà
-    // des écritures réelles (l'ancien code incrémentait n même quand
-    // l'écriture était sautée → lecture hors buffer côté appelant).
+    // D3: capacity computed BEFORE any write. If the required layout
+    // exceeds out_cap → EXPLICIT failure (last_error + return 0, NO
+    // write): never a buffer overflow, never an n inflated beyond
+    // the real writes (the old code incremented n even when
+    // the write was skipped → out-of-buffer read on the caller side).
     uint64_t needed = 2uLL + mc + m->slot_textures_count;
     if (needed > out_cap) {
         g_sang.last_error = SANG_GPU_ERR_TEX_SLOTS;
@@ -6525,7 +6525,7 @@ uint64_t sang_gpu_submit_instance(uint64_t model_id,
         g_sang.last_error = SANG_GPU_ERR_INSTANCE_CAP;
         return 0uLL;
     }
-    // Staging palette global (capacité croissante, jamais rétrécie).
+    // Global palette staging (growing capacity, never shrunk).
     if (g_sang.palette_count + m->joint_count > g_sang.palette_cap) {
         uint64_t cap = g_sang.palette_cap ? g_sang.palette_cap : 1024u;
         while (cap < g_sang.palette_count + m->joint_count) cap *= 2u;
@@ -6534,7 +6534,7 @@ uint64_t sang_gpu_submit_instance(uint64_t model_id,
         g_sang.palette_staging = next;
         g_sang.palette_cap = cap;
     }
-    // Staging instances du modèle.
+    // Model instance staging.
     if (m->instance_count >= m->instance_cap) {
         uint64_t cap = m->instance_cap ? m->instance_cap * 2u : 16u;
         SangGpuInstance *next = (SangGpuInstance *)realloc(m->cpu_instances, (size_t)cap * sizeof(SangGpuInstance));
@@ -6554,9 +6554,9 @@ uint64_t sang_gpu_submit_instance(uint64_t model_id,
     return 1uLL;
 }
 
-// XRAY : soumission skinnée avec effets par instance — même contrat que
-// sang_gpu_submit_instance, plus 12 flottants fx copiés dans l'instance
-// (mode 7 = silhouette masquée, opacité fx[1], densité fx[2]).
+// XRAY: skinned submission with per-instance effects — same contract as
+// sang_gpu_submit_instance, with 12 fx floats copied into the instance
+// (mode 7 = masked silhouette, opacity fx[1], density fx[2]).
 uint64_t sang_gpu_submit_instance_fx(uint64_t model_id,
                                      const float *model, uint64_t model_n,
                                      const float *tint, uint64_t tint_n,
@@ -6575,8 +6575,8 @@ uint64_t sang_gpu_submit_instance_fx(uint64_t model_id,
     return 1uLL;
 }
 
-// R12 : soumission statique avec effets par instance. fx = 12 flottants
-// (layout documenté sur SangGpuInstance) ; fx nul ou fx_n == 0 = aucun effet.
+// R12: static submission with per-instance effects. fx = 12 floats
+// (layout documented on SangGpuInstance); null fx or fx_n == 0 = no effect.
 uint64_t sang_gpu_submit_static_instance_fx(uint64_t model_id,
                                             const float *model, uint64_t model_n,
                                             const float *tint, uint64_t tint_n,
@@ -6611,18 +6611,18 @@ uint64_t sang_gpu_submit_static_instance_fx(uint64_t model_id,
     m->instance_count += 1u;
     return 1uLL;
 }
-// R9 : soumet une instance de modèle statique (aucune palette). Même budget
-// de 256 instances par modèle ; bytes_frame ne contient que l'instance (96 o).
+// R9: submits a static model instance (no palette). Same budget
+// of 256 instances per model; bytes_frame only contains the instance (96 o).
 uint64_t sang_gpu_submit_static_instance(uint64_t model_id,
                                          const float *model, uint64_t model_n,
                                          const float *tint, uint64_t tint_n) {
     return sang_gpu_submit_static_instance_fx(model_id, model, model_n, tint, tint_n, 0, 0uLL);
 }
-// Stats de la DERNIÈRE frame passée + cumul statique :
-// out[0]=draws, out[1]=instances, out[2]=indices dessinés, out[3]=octets uploadés
-// pendant la frame (uniformes + instances + palettes + soumission R1),
-// out[4]=octets statiques cumulés (uploads de modèles, une fois chacun),
-// out[5]=modèles vivants, out[6]=frames rendues.
+// Stats of the LAST passed frame + static cumulative:
+// out[0]=draws, out[1]=instances, out[2]=drawn indices, out[3]=uploaded bytes
+// during the frame (uniforms + instances + palettes + R1 submission),
+// out[4]=cumulative static bytes (model uploads, once each),
+// out[5]=living models, out[6]=rendered frames.
 uint64_t sang_gpu_draw_stats(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 7uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     out[0] = g_sang.stat_draws;
@@ -6635,8 +6635,8 @@ uint64_t sang_gpu_draw_stats(uint64_t *out, uint64_t out_cap) {
     return 7uLL;
 }
 
-// Infos d'un modèle : out[0]=vertices, out[1]=indices, out[2]=matériaux,
-// out[3]=joints, out[4]=gpu_ready, out[5]=instances de la frame courante.
+// Infos of a model: out[0]=vertices, out[1]=indices, out[2]=materials,
+// out[3]=joints, out[4]=gpu_ready, out[5]=instances of the current frame.
 uint64_t sang_gpu_model_info(uint64_t model_id, uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 6uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     SangGpuModel *m = sang_gpu_model_of(model_id);
@@ -6654,10 +6654,10 @@ uint64_t sang_gpu_model_info(uint64_t model_id, uint64_t *out, uint64_t out_cap)
     return 6uLL;
 }
 
-// Relit les 24 mots u32 du vertex de bind stocké d'index `i` d'un modèle (96
+// Rereads the 24 u32 words of the stored bind vertex of index `i` of a model (96
 // octets) : position[3], pad0, normal[3], pad1, uv[2], pad2[2], joints[4],
-// weights[4], mat_pad[4]. Prouve le layout Blood ↔ C ↔ WGSL octet par octet,
-// SANS GPU (lecture de la copie CPU).
+// weights[4], mat_pad[4]. Proves the Blood ↔ C ↔ WGSL layout byte by byte,
+// WITHOUT GPU (read of the CPU copy).
 uint64_t sang_gpu_debug_read_skin_vertex(uint64_t model_id, uint64_t i, uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 24uLL) return 0uLL;
     SangGpuModel *m = sang_gpu_model_of(model_id);
@@ -6690,7 +6690,7 @@ uint64_t sang_gpu_debug_read_skin_vertex(uint64_t model_id, uint64_t i, uint64_t
     return 24uLL;
 }
 
-// Relit les 12 mots u32 du matériau stocké d'index `i` d'un modèle (48 octets) :
+// Rereads the 12 u32 words of the stored material of index `i` of a model (48 bytes):
 // base_color[4], emissive[4], metallic, roughness, flags, pad.
 uint64_t sang_gpu_debug_read_model_material(uint64_t model_id, uint64_t i, uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 12uLL) return 0uLL;
@@ -6706,7 +6706,7 @@ uint64_t sang_gpu_debug_read_model_material(uint64_t model_id, uint64_t i, uint6
     return 12uLL;
 }
 
-// Index stocké d'index `i` d'un modèle (u64 max si hors limites).
+// Stored index of index `i` of a model (u64 max if out of range).
 uint64_t sang_gpu_debug_read_model_index(uint64_t model_id, uint64_t i) {
     SangGpuModel *m = sang_gpu_model_of(model_id);
     if (!m || i >= m->index_count) return UINT64_MAX;
@@ -6716,7 +6716,7 @@ uint64_t sang_gpu_debug_read_model_index(uint64_t model_id, uint64_t i) {
 #if SANG_GPU_HAS_WGPU
 
 static void sang_gpu_release_gpu(SangGpu *s) {
-    // R6 : libère d'abord les objets texturés (ils référencent le device/queue).
+    // R6: frees the textured objects first (they reference the device/queue).
     sang_gpu_release_tex(s);
     if (s->queue) wgpuQueueRelease(s->queue);
     if (s->bind_group) wgpuBindGroupRelease(s->bind_group);
@@ -6730,7 +6730,7 @@ static void sang_gpu_release_gpu(SangGpu *s) {
     if (s->pipeline_layout) wgpuPipelineLayoutRelease(s->pipeline_layout);
     if (s->bgl) wgpuBindGroupLayoutRelease(s->bgl);
     if (s->shader) wgpuShaderModuleRelease(s->shader);
-    // R2 : pipeline skin, palette globale, compute de readback, buffers des modèles.
+    // R2: skin pipeline, global palette, readback compute, model buffers.
     sang_gpu_release_compute(s);
     sang_gpu_release_skin(s);
     // R3A : G-buffer, passe deferred, pipelines geometry → G-buffer.
@@ -6740,7 +6740,7 @@ static void sang_gpu_release_gpu(SangGpu *s) {
     for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
         SangGpuModel *m = &s->models[i];
         if (!m->used) continue;
-        sang_gpu_release_model_gpu(m); // recréé paresseusement depuis les copies CPU
+        sang_gpu_release_model_gpu(m); // lazily recreated from the CPU copies
     }
     s->bind_group = NULL;
     s->depth_view = NULL;
@@ -6758,8 +6758,8 @@ static void sang_gpu_release_gpu(SangGpu *s) {
     s->gpu_ready = 0;
     s->vert_buf_cap = s->index_buf_cap = s->mat_buf_cap = 0u;
     s->depth_w = s->depth_h = 0u;
-    // Les champs R2 sont déjà nullifiés par sang_gpu_release_skin /
-    // sang_gpu_release_compute / sang_gpu_release_model_gpu ci-dessus.
+    // The R2 fields are already nullified by sang_gpu_release_skin /
+    // sang_gpu_release_compute / sang_gpu_release_model_gpu above.
 }
 
 static WGPUBuffer sang_gpu_make_buffer(WGPUDevice dev, WGPUBufferUsage usage, uint64_t size) {
@@ -6769,9 +6769,9 @@ static WGPUBuffer sang_gpu_make_buffer(WGPUDevice dev, WGPUBufferUsage usage, ui
     return wgpuDeviceCreateBuffer(dev, &bd);
 }
 
-// Encode une passe qui ne fait que clearer la couleur (fail-closed : utilisée
-// quand les ressources GPU ne sont pas prêtes, pour ne jamais laisser de contenu
-// périmé sous la passe UI qui charge la target).
+// Encodes a pass that only clears the color (fail-closed: used
+// when the GPU resources are not ready, to never leave stale content
+// under the UI pass which loads the target).
 static void sang_gpu_encode_clear_only(SangGpu *s, WGPUCommandEncoder enc, WGPUTextureView view) {
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view;
@@ -6790,21 +6790,21 @@ static void sang_gpu_encode_clear_only(SangGpu *s, WGPUCommandEncoder enc, WGPUT
     wgpuRenderPassEncoderRelease(rp);
 }
 
-// Crée le shader, le pipeline (depth Depth32Float, test Less, write activé) et les
-// buffers pour le format de target reçu du hook. Échoue proprement (gpu_ready = 0).
+// Creates the shader, the pipeline (depth Depth32Float, test Less, write enabled) and the
+// buffers for the target format received from the hook. Fails cleanly (gpu_ready = 0).
 static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) {
     sang_gpu_release_gpu(s);
     s->device = dev;
     s->target_fmt = fmt;
-    // Référence owned, conservée pour toutes les frames jusqu'à release_gpu.
+    // Owned reference, kept for all frames until release_gpu.
     s->queue = wgpuDeviceGetQueue(dev);
     if (!s->queue) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
-    // R4B : détection du support des timestamps GPU sur CE device (le host ui
-    // active les features conditionnellement — voir vendor/wgpu_linux.c).
-    // writeTimestamp sur l'encoder exige TimestampQuery + InsideEncoders
-    // (wgpu-native 29). Review R4B : supported exige AUSSI une période NON
-    // NULLE (period == 0 → pas de conversion ticks→ns possible → non supporté).
+    // R4B: detection of GPU timestamp support on THIS device (the ui host
+    // activates the features conditionally — see vendor/wgpu_linux.c).
+    // writeTimestamp on the encoder requires TimestampQuery + InsideEncoders
+    // (wgpu-native 29). R4B review: supported also requires a period
+    // different from 0 (period == 0 → no ticks→ns conversion possible → not supported).
     s->timing_supported = 0;
     s->timing_period_ns = 0.0f;
     s->timing_ready = 0;
@@ -6817,18 +6817,18 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
             s->timing_period_ns = period;
         }
     }
-    // Review R4B : si les timings ont été demandés AVANT l'init du device et
-    // que CE device n'a pas les features (ou une période nulle) → fail
-    // EXPLICITE posé ici (le viewer sort non zéro via gpu_last_error).
+    // R4B review: if timings were requested BEFORE the device init and
+    // that THIS device does not have the features (or a zero period) → fail
+    // EXPLICIT set here (the viewer exits with code != 0 via gpu_last_error).
     if (s->timing_enabled && !s->timing_supported) {
         s->last_error = SANG_GPU_ERR_TIMING;
     }
 
-    // R6 : le module R1 est assemblé depuis DEUX chunks (HEAD = structs +
-    // vs_main + FIn, FS = fs_main + fs_gbuffer) dont la concaténation est
-    // byte-identique à l'ancien SANG_GPU_WGSL monolithique — le chunk HEAD est
-    // réutilisé tel quel par le module TEXTURÉ R6 (même vs_main, une seule
-    // source de vérité).
+    // R6: the R1 module is assembled from TWO chunks (HEAD = structs +
+    // vs_main + FIn, FS = fs_main + fs_gbuffer) whose concatenation is
+    // byte-identical to the old monolithic SANG_GPU_WGSL — the HEAD chunk is
+    // reused as is by the TEXTURED R6 module (same vs_main, a single
+    // source of truth).
     s->shader = sang_gpu_make_module2(dev, SANG_GPU_R1_HEAD_WGSL, SANG_GPU_R1_FS_WGSL);
     if (!s->shader) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
@@ -6873,7 +6873,7 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = fmt;
     target.writeMask = WGPUColorWriteMask_All;
-    // R1 : pas de blend (sortie opaque, alpha forcé à 1 dans le shader).
+    // R1: no blend (opaque output, alpha forced to 1 in the shader).
 
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
     frag.module = s->shader;
@@ -6888,7 +6888,7 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
     desc.vertex.bufferCount = 1u;
     desc.vertex.buffers = &vbl;
     desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.primitive.cullMode = WGPUCullMode_None; // R1 : pas de culling configuré
+    desc.primitive.cullMode = WGPUCullMode_None; // R1: no configured culling
     desc.depthStencil = &ds;
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
@@ -6927,7 +6927,7 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
     return 1;
 }
 
-// (Re)crée la texture de profondeur aux dimensions de la target.
+// (Re)creates the depth texture at the target dimensions.
 static int sang_gpu_ensure_depth(SangGpu *s, uint32_t w, uint32_t h) {
     if (s->depth_view && s->depth_w == w && s->depth_h == h) return 1;
     if (s->depth_view) wgpuTextureViewRelease(s->depth_view);
@@ -6935,8 +6935,8 @@ static int sang_gpu_ensure_depth(SangGpu *s, uint32_t w, uint32_t h) {
     s->depth_view = NULL;
     s->depth_tex = NULL;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    // R3A : TextureBinding en plus — la passe deferred relit la depth par
-    // textureLoad (reconstruction de la position monde + vue debug depth).
+    // R3A: TextureBinding additionally — the deferred pass rereads the depth by
+    // textureLoad (reconstruction of the world position + debug depth view).
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     td.size = (WGPUExtent3D){ w, h, 1u };
     td.format = WGPUTextureFormat_Depth32Float;
@@ -6948,7 +6948,7 @@ static int sang_gpu_ensure_depth(SangGpu *s, uint32_t w, uint32_t h) {
     return 1;
 }
 
-// Grossit les buffers GPU si la soumission CPU a grandi depuis leur création.
+// Grows the GPU buffers if the CPU submission has grown since their creation.
 static int sang_gpu_ensure_capacity(SangGpu *s) {
     if (s->vert_count > s->vert_buf_cap) {
         uint64_t cap = s->vert_buf_cap;
@@ -6967,7 +6967,7 @@ static int sang_gpu_ensure_capacity(SangGpu *s) {
         s->index_buf_cap = cap;
     }
     if (s->material_count > s->mat_buf_cap) {
-        // Le bind group référence mat_buf : il faut le recréer avec le bind group.
+        // The bind group references mat_buf: it must be recreated with the bind group.
         uint64_t cap = s->mat_buf_cap;
         while (cap < s->material_count) cap *= 2u;
         if (s->mat_buf) wgpuBufferRelease(s->mat_buf);
@@ -6989,7 +6989,7 @@ static int sang_gpu_ensure_capacity(SangGpu *s) {
         bgd.entries = be;
         s->bind_group = wgpuDeviceCreateBindGroup(s->device, &bgd);
         if (!s->bind_group) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
-        // R4A : shadow_bg_r1 référence mat_buf — le recréer aussi.
+        // R4A: shadow_bg_r1 references mat_buf — recreate it too.
         if (s->shadow_bg_r1) {
             wgpuBindGroupRelease(s->shadow_bg_r1);
             WGPUBindGroupEntry rbe[2];
@@ -7012,11 +7012,11 @@ static int sang_gpu_ensure_capacity(SangGpu *s) {
 }
 
 // ---------------------------------------------------------------------------
-// R2 GPU — pipeline skin (vertex pulling), buffers de modèle persistants,
-// readback compute pour la preuve d'équivalence GPU vs CPU.
+// R2 GPU — skin pipeline (vertex pulling), persistent model buffers,
+// readback compute for the GPU vs CPU equivalence proof.
 // ---------------------------------------------------------------------------
 
-// Concatène trois textes WGSL en un module (sources statiques, pas de format).
+// Concatenates three WGSL texts into one module (static sources, no format).
 static char *sang_gpu_concat3(const char *a, const char *b, const char *c) {
     size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
     char *out = (char *)malloc(la + lb + lc + 1u);
@@ -7028,8 +7028,8 @@ static char *sang_gpu_concat3(const char *a, const char *b, const char *c) {
     return out;
 }
 
-// R6 : concaténation de 4 chunks WGSL (modules texturés : COMMON + FN + HEAD
-// + groupe de textures + FS texturé se fait en deux appels imbriqués).
+// R6: concatenation of 4 WGSL chunks (textured modules: COMMON + FN + HEAD
+// + texture group + textured FS is done in two nested calls).
 static char *sang_gpu_concat5(const char *a, const char *b, const char *c, const char *d, const char *e) {
     size_t la = strlen(a), lb = strlen(b), lc = strlen(c), ld = strlen(d), le = strlen(e);
     char *out = (char *)malloc(la + lb + lc + ld + le + 1u);
@@ -7055,7 +7055,7 @@ static char *sang_gpu_concat4(const char *a, const char *b, const char *c, const
     return out;
 }
 
-// Concatène N chunks WGSL (assemblage des modules étendus R7/R8).
+// Concatenates N WGSL chunks (assembly of the extended R7/R8 modules).
 static char *sang_gpu_concat_n(const char *const *parts, size_t count) {
     size_t total = 0u;
     for (size_t i = 0u; i < count; i++) total += parts[i] ? strlen(parts[i]) : 0u;
@@ -7080,8 +7080,8 @@ static WGPUShaderModule sang_gpu_make_module(WGPUDevice dev, const char *src) {
     return wgpuDeviceCreateShaderModule(dev, &smd);
 }
 
-// Module = chunk partagé + source propre (UNE source de vérité pour le chunk
-// shadow R4A, concaténé aux modules lighting et composite à la création).
+// Module = shared chunk + own source (ONE source of truth for the chunk
+// shadow R4A, concatenated to the lighting and composite modules at creation).
 static WGPUShaderModule sang_gpu_make_module2(WGPUDevice dev, const char *prefix, const char *src) {
     size_t lp = strlen(prefix);
     size_t ls = strlen(src);
@@ -7094,16 +7094,16 @@ static WGPUShaderModule sang_gpu_make_module2(WGPUDevice dev, const char *prefix
     return m;
 }
 
-// Crée le pipeline skin R2 (vertex pulling, depth Less + write, cullMode None :
-// le doubleSided par matériau est géré dans le shader par discard + flip de
-// normale), le bind group du group 0 (uniforme frame partagé avec R1) et le
-// buffer global de palettes de joints. Échoue proprement (skin_ready = 0) SANS
-// fuiter les objets déjà créés : tout échec passe par sang_gpu_release_skin,
-// et un retry à la frame suivante repart d'un état propre.
+// Creates the R2 skin pipeline (vertex pulling, depth Less + write, cullMode None:
+// doubleSided per material is handled in the shader by discard + flip of
+// normal), the group 0 bind group (frame uniform shared with R1) and the
+// global joint palette buffer. Fails cleanly (skin_ready = 0) WITHOUT
+// leaking already created objects: every failure goes through sang_gpu_release_skin,
+// and a retry at the next frame starts from a clean state.
 
-// Libère tous les objets R2 « skin » (pipeline, layouts, palette). Idempotent.
-// Les modèles référencent palette_buf dans leur bind group : l'appelant doit
-// les invalider (sang_gpu_release_model_gpu) après un release skin.
+// Frees all R2 'skin' objects (pipeline, layouts, palette). Idempotent.
+// The models reference palette_buf in their bind group: the caller must
+// invalidate them (sang_gpu_release_model_gpu) after a skin release.
 static void sang_gpu_release_skin(SangGpu *s) {
     if (s->skin_frame_bg) wgpuBindGroupRelease(s->skin_frame_bg);
     if (s->skin_pipeline) wgpuRenderPipelineRelease(s->skin_pipeline);
@@ -7122,7 +7122,7 @@ static void sang_gpu_release_skin(SangGpu *s) {
     s->skin_ready = 0;
 }
 
-// Libère tous les objets du compute de readback. Idempotent.
+// Frees all readback compute objects. Idempotent.
 static void sang_gpu_release_compute(SangGpu *s) {
     if (s->compute_pipeline) wgpuComputePipelineRelease(s->compute_pipeline);
     if (s->compute_pl) wgpuPipelineLayoutRelease(s->compute_pl);
@@ -7135,9 +7135,9 @@ static void sang_gpu_release_compute(SangGpu *s) {
     s->compute_ready = 0;
 }
 
-// Invalide l'état GPU de tous les modèles (ils seront recréés depuis leurs
-// copies CPU au prochain draw) — nécessaire après un (re)create du pipeline
-// skin, car leurs bind groups référencent palette_buf.
+// Invalidates the GPU state of all models (they will be recreated from their
+// CPU copies at the next draw) — necessary after a (re)create of the pipeline
+// skin, because their bind groups reference palette_buf.
 static void sang_gpu_invalidate_models_gpu(SangGpu *s) {
     for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
         if (s->models[i].used) sang_gpu_release_model_gpu(&s->models[i]);
@@ -7146,8 +7146,8 @@ static void sang_gpu_invalidate_models_gpu(SangGpu *s) {
 
 static int sang_gpu_init_skin(SangGpu *s) {
     WGPUDevice dev = s->device;
-    sang_gpu_release_skin(s); // retry propre : rien de fuité d'un essai précédent
-    // R6 : module assemblé depuis 4 chunks (COMMON + FN + RENDER_HEAD +
+    sang_gpu_release_skin(s); // clean retry: nothing leaked from a previous attempt
+    // R6: module assembled from 4 chunks (COMMON + FN + RENDER_HEAD +
     // RENDER_FS) — concaténation byte-identique à l'ancien module monolithique
     // (le split R6 préserve le texte exact ; RENDER_HEAD est réutilisé tel
     // quel par le module texturé, même vs_main).
