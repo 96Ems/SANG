@@ -3,41 +3,41 @@ namespace sang
 // ============================================================================
 // sang::gpu_skin — lot R2 : skinning GPU 4 influences + batching/instancing.
 //
-// Un MODÈLE GPU persistant (upload_model) fusionne toutes les primitives d'une
-// scène riggée en vertex/index buffers avec index matériau par vertex ; les
-// sommets de bind (position, normale, UV, joints, 4 poids) sont uploadés UNE
-// FOIS. À chaque frame, seules les instances (transformation modèle, teinte,
-// palette_base) et les palettes de joints sont re-uploadées — jamais les
-// sommets. Le vertex shader fait le skinning (somme de 4 influences, poids
-// renormalisés, repli sur la pose de bind si wsum <= 1e-6 — même sémantique que
-// glb_rigged_scene_skin) PUIS applique la transformation modèle de l'instance.
-// UN draw indexé instancié par TYPE de modèle dessine toutes ses instances
-// (transforms/tints/poses différents) dans le même draw.
+// A persistent GPU MODEL (upload_model) merges all the primitives of a
+// rigged scene into vertex/index buffers with a material index per vertex; the
+// bind vertices (position, normal, UV, joints, 4 weights) are uploaded ONCE.
+// Each frame, only the instances (model transform, tint,
+// palette_base) and the joint palettes are re-uploaded — never the
+// vertices. The vertex shader does the skinning (sum of 4 influences, weights
+// renormalized, fallback to the bind pose if wsum <= 1e-6 — same semantics as
+// glb_rigged_scene_skin) THEN applies the instance's model transform.
+// ONE instanced indexed draw per model TYPE draws all its instances
+// (different transforms/tints/poses) in the same draw.
 //
-// Architecture : vertex pulling en storage — le vertex shader lit les sommets
-// dans un storage buffer indexé par @builtin(vertex_index) (en draw indexé,
-// c'est la valeur de l'index buffer). Aucun vertex buffer / attribute layout :
-// le layout est celui du struct WGSL SkinVertex (96 octets, padding explicite,
-// JAMAIS de array<vec3> en storage). Le compute de readback debug réutilise la
-// MÊME fonction WGSL de skinning (même texte source) pour la preuve
-// d'équivalence GPU vs CPU.
+// Architecture: vertex pulling in storage — the vertex shader reads the vertices
+// from a storage buffer indexed by @builtin(vertex_index) (in an indexed draw,
+// it is the index buffer value). No vertex buffer / attribute layout:
+// the layout is that of the WGSL SkinVertex struct (96 bytes, explicit padding,
+// NEVER array<vec3> in storage). The debug readback compute reuses the
+// SAME WGSL skinning function (same source text) for the proof
+// of GPU vs CPU equivalence.
 //
-// Discipline de frame R2 (diffère de R1, documenté) : la passe NE consomme PAS
-// les instances R2 — gpu_begin_frame() est EXIGÉ à chaque frame sur le chemin
-// R2 (il remet à zéro les instances et les palettes stagées). Cela permet au
-// readback debug d'accéder à la dernière frame réellement dessinée après le
-// present. gpu_submit_rigged_scene (R1) reste la référence CPU.
+// R2 frame discipline (differs from R1, documented): the pass does NOT consume
+// the R2 instances — gpu_begin_frame() is REQUIRED each frame on the
+// R2 path (it resets the staged instances and palettes). This allows the
+// debug readback to access the last actually drawn frame after the
+// present. gpu_submit_rigged_scene (R1) remains the CPU reference.
 //
-// Limites R2 assumées : alpha/transparence hors scope (sortie opaque) ; pas de
-// shadow/PBR complet/glow/GI ; le redimensionnement recrée le depth mais la
-// view-projection est à re-soumettre par l'appelant (VP hors scope du resize) ;
-// la normalisation WGSL n'est pas bit-identique à celle du CPU (équivalence
-// mesurée à tolérance 1e-4, cas poids nuls bit-exact) ; doubleSided par
-// matériau = discard des backfaces simple-face + flip de normale (cullMode
-// None), ce qui diffère du chemin R1 qui ombrageait les backfaces.
+// Assumed R2 limits: alpha/transparency out of scope (opaque output); no
+// full shadow/PBR/glow/GI; resizing recreates the depth but the
+// view-projection must be re-submitted by the caller (VP out of resize scope);
+// WGSL normalization is not bit-identical to the CPU one (equivalence
+// measured at 1e-4 tolerance, zero-weight case bit-exact); doubleSided per
+// material = discard of single-face backfaces + normal flip (cullMode
+// None), which differs from the R1 path that shaded backfaces.
 // ============================================================================
 
-/// 4 mots u32 contigus (16 octets, @repr(C)) — joints ou mat_pad d'un sommet.
+/// 4 contiguous u32 words (16 bytes, @repr(C)) — joints or mat_pad of a vertex.
 @repr(C)
 @derive(Copy)
 pub struct GpuU32x4 {
@@ -47,13 +47,13 @@ pub struct GpuU32x4 {
     pub w: u32
 }
 
-/// Sommet de bind d'un modèle GPU R2. Layout @repr(C) identical au struct WGSL
-/// SkinVertex et à SangGpuSkinVertex (96 octets) : position vec3 + pad,
+/// Bind vertex of an R2 GPU model. @repr(C) layout identical to the WGSL struct
+/// SkinVertex and to SangGpuSkinVertex (96 bytes): position vec3 + pad,
 /// normale vec3 + pad, uv vec2 + pad, joints vec4<u32>, weights vec4<f32>,
-/// mat_pad vec4<u32> (x = index matériau). Prouvé octet par octet par
+/// mat_pad vec4<u32> (x = material index). Proven byte by byte by
 /// gpu_debug_read_skin_vertex (24 mots) — offsets 0/16/32/48/64/80.
-/// Pas de @derive(Copy) (96 octets > limite lint large_copy_struct) : les
-/// sommets se déplacent (push) et se lisent par emprunt (indexation).
+/// No @derive(Copy) (96 bytes > large_copy_struct lint limit): the
+/// vertices are moved (push) and read by borrowing (indexing).
 @repr(C)
 pub struct GpuSkinVertex {
     pub position: math.Vec3
@@ -67,9 +67,9 @@ pub struct GpuSkinVertex {
     pub mat_pad: GpuU32x4
 }
 
-/// Matériau d'un modèle R2 (48 octets, layout WGSL ModelMaterial).
-/// flags bit0 = double_sided (backfaces conservées + normale inversée ;
-/// simple-face : backface discarded dans le shader, draw unique).
+/// Material of an R2 model (48 bytes, WGSL ModelMaterial layout).
+/// flags bit0 = double_sided (backfaces kept + inverted normal;
+/// single-face: backface discarded in the shader, single draw).
 @repr(C)
 @derive(Copy)
 pub struct GpuModelMaterial {
@@ -81,30 +81,30 @@ pub struct GpuModelMaterial {
     pub pad: u32
 }
 
-/// Drapeau double_sided dans GpuModelMaterial.flags (bit 0).
+/// double_sided flag in GpuModelMaterial.flags (bit 0).
 pub const GPU_MAT_DOUBLE_SIDED: u32 = 1u32
 
-// Bits 1..2 de GpuModelMaterial.flags : mode d'animation de l'émissif
-// (mise à jour par modèle via gpu_model_set_material_glow). 0 = fixe.
-// Le bit de poids faible reste réservé à double_sided.
-/// Émission fixe (aucune modulation temporelle).
+// Bits 1..2 of GpuModelMaterial.flags: emissive animation mode
+// (updated per model via gpu_model_set_material_glow). 0 = fixed.
+// The low bit remains reserved for double_sided.
+/// Fixed emission (no temporal modulation).
 pub const GPU_GLOW_STEADY: u32 = 0u32
-/// Respiration lente : sinusoïde ~2.4 rad/s autour de 70..100 %.
+/// Slow breathing: sinusoid ~2.4 rad/s around 70..100 %.
 pub const GPU_GLOW_BREATHE: u32 = 1u32
-/// Flux circulant : bande lumineuse mouvante le long de la position monde.
+/// Circulating flux: moving light band along the world position.
 pub const GPU_GLOW_FLOW: u32 = 2u32
-/// Surcharge : scintillement rapide (déclenchement de pouvoir légendaire).
+/// Overcharge: fast flicker (legendary power trigger).
 pub const GPU_GLOW_OVERDRIVE: u32 = 3u32
 
-/// Modèle GPU fusionné prêt à uploader : sommets de bind, indices rebasés,
-/// matériaux dédupliqués, compte de joints. Construit PUREMENT par
-/// gpu_model_build (testable sans GPU).
+/// Merged GPU model ready to upload: bind vertices, rebased indices,
+/// deduplicated materials, joint count. Built PURELY by
+/// gpu_model_build (testable without GPU).
 ///
-/// R6 (textures) : `mat_gltf_textures[m]` = index de texture glTF + 1 du
-/// matériau dédupliqué m (0 = aucune texture) — rempli par les builders depuis
-/// GlbMaterial.base_color_texture. `mat_slots` / `slot_textures` sont remplis
-/// par gpu_model_bind_textures (pure) : mat_slots[m] = slot 0..7 ou
-/// GPU_TEX_SLOT_NONE, slot_textures[s] = id GPU de la texture du slot s.
+/// R6 (textures): `mat_gltf_textures[m]` = glTF texture index + 1 of the
+/// deduplicated material m (0 = no texture) — filled by the builders from
+/// GlbMaterial.base_color_texture. `mat_slots` / `slot_textures` are filled
+/// by gpu_model_bind_textures (pure): mat_slots[m] = slot 0..7 or
+/// GPU_TEX_SLOT_NONE, slot_textures[s] = GPU id of the slot s texture.
 pub struct GpuModelData {
     pub vertices: Vec<GpuSkinVertex>
     pub indices: Vec<u32>
@@ -116,47 +116,47 @@ pub struct GpuModelData {
     pub slot_textures: Vec<u64> = []
 }
 
-/// R6 : slot « aucune texture » dans mat_slots — le shader texturé retourne
-/// alors (1,1,1) SANS échantillonner (facteur seul, bit-identique à l'avant-R6).
+/// R6: 'no texture' slot in mat_slots — the textured shader returns
+/// then (1,1,1) WITHOUT sampling (factor only, bit-identical to pre-R6).
 pub const GPU_TEX_SLOT_NONE: u32 = 0xFFFFFFFFu32
 
-/// R6 : nombre maximal de textures distinctes par modèle (slots fixes du
-/// bind group texte ; au-delà, gpu_model_bind_textures échoue explicitement
-/// avec TooManyModelTextures — jamais de texture tronquée silencieusement).
+/// R6: maximum number of distinct textures per model (fixed slots of the
+/// texture bind group; beyond that, gpu_model_bind_textures fails explicitly
+/// with TooManyModelTextures — never a silently truncated texture).
 pub const GPU_TEX_MAX_SLOTS: u64 = 8u64
 
-/// Compteurs de la dernière frame passée + cumul statique (gpu_draw_stats).
+/// Counters of the last submitted frame + static cumulative (gpu_draw_stats).
 ///
-/// Formule EXACTE de bytes_frame (preuve « seuls VP+instances+palettes sont
-/// uploadés par frame sur le chemin R2 ») :
-///   - uniforme frame 128 o : ssi un draw R1 ou R2 a lieu (partagé R1+R2) ;
-///   - uploads R1 (matériaux 48 o/u + vertices 36 o/u + indices 4 o/u) : ssi
-///     un draw R1 a lieu — AUCUN octet R1 (même pas le matériau default de
-///     48 o) sur une frame 100 % R2 ;
+/// EXACT bytes_frame formula (proof that 'only VP+instances+palettes are
+/// uploaded per frame on the R2 path)':
+///   - frame uniform 128 B: iff an R1 or R2 draw takes place (shared R1+R2);
+///   - R1 uploads (materials 48 B/u + vertices 36 B/u + indices 4 B/u): iff
+///     an R1 draw takes place — NO R1 byte (not even the default material of
+///     48 B) on a 100% R2 frame;
 ///   - R2 : palettes 64 o × palette_count + instances 96 o × instance_count
-///     par modèle — JAMAIS les vertices/indices de bind (upload unique,
-///     comptés dans bytes_static).
-/// Sur une frame R2 pure avec N instances d'un modèle à J joints :
+///     per model — NEVER the bind vertices/indices (single upload,
+///     counted in bytes_static).
+/// On a pure R2 frame with N instances of a model with J joints:
 ///   bytes_frame = 128 + N × 96 + N × J × 64.
 @derive(Copy)
 pub struct GpuDrawStats {
-    pub draws: u64            // draws de la dernière frame (R1 + 1 par modèle R2)
-    pub instances: u64        // instances R2 dessinées dans la dernière frame
-    pub indices: u64          // indices traités (index_count × instances pour R2)
-    pub bytes_frame: u64      // octets uploadés PENDANT la dernière frame
-    pub bytes_static: u64     // octets statiques cumulés (uploads de modèles)
-    pub models: u64           // modèles vivants
+    pub draws: u64            // draws of the last frame (R1 + 1 per R2 model)
+    pub instances: u64        // R2 instances drawn in the last frame
+    pub indices: u64          // indices processed (index_count × instances for R2)
+    pub bytes_frame: u64      // bytes uploaded DURING the last frame
+    pub bytes_static: u64     // cumulative static bytes (model uploads)
+    pub models: u64           // live models
     pub frames_rendered: u64
 }
 
-/// Résultat du readback debug GPU : positions et normales monde skinnées.
+/// Result of the GPU debug readback: skinned world positions and normals.
 pub struct GpuSkinnedReadback {
     pub positions: Vec<math.Vec3>
     pub normals: Vec<math.Vec3>
 }
 
 // ---------------------------------------------------------------------------
-// Builder pur : fusion des primitives d'une scène riggée en un modèle GPU.
+// Pure builder: merge of the primitives of a rigged scene into one GPU model.
 // ---------------------------------------------------------------------------
 
 priv fn gpu_mat_key_eq(a: GlbMaterial, b: GlbMaterial) -> bool {
@@ -167,15 +167,15 @@ priv fn gpu_mat_key_eq(a: GlbMaterial, b: GlbMaterial) -> bool {
         && a.emissive.b == b.emissive.b && a.emissive.a == b.emissive.a
         && a.metallic == b.metallic && a.roughness == b.roughness
         && a.double_sided == b.double_sided
-        // R6 : la référence de texture fait partie de la clé de déduplication
-        // — deux matériaux ne différant QUE par leur texture ne doivent pas
-        // être fusionnés (sinon l'un hériterait de la texture de l'autre).
+        // R6: the texture reference is part of the deduplication key
+        // — two materials differing ONLY by their texture must not
+        // be merged (otherwise one would inherit the other's texture).
         && a.base_color_texture == b.base_color_texture
         && a.base_color_texcoord == b.base_color_texcoord
 }
 
-/// Convertit un matériau glTF en GpuModelMaterial (couleurs linéaires, teinte
-/// NON appliquée : la teinte est portée par l'instance, comme le chemin R1).
+/// Converts a glTF material to GpuModelMaterial (linear colors, tint
+/// NOT applied: the tint is carried by the instance, like the R1 path).
 pub fn gpu_model_material_from_glb(m: GlbMaterial) -> GpuModelMaterial {
     GpuModelMaterial {
         base_color: math.Vec4.new(m.base_color.r, m.base_color.g, m.base_color.b, m.base_color.a),
@@ -188,14 +188,14 @@ pub fn gpu_model_material_from_glb(m: GlbMaterial) -> GpuModelMaterial {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers purs partagés par les builders multi-primitives ET legacy.
+// Pure helpers shared by the multi-primitive AND legacy builders.
 // ---------------------------------------------------------------------------
 
-/// Packe un sommet de bind en GpuSkinVertex 96 o et valide les index de joints
-/// avec la règle CPU exacte : l'index n'est lu (donc validé) que si w > 0.
-/// Échoue .BadJointIndex sinon. R6 : `uv` porte les vraies coordonnées
-/// TEXCOORD_0 (Vec2.ZERO uniquement quand la primitive n'a pas d'UV — le
-/// matériau est alors sans texture, slot NONE, rien n'échantillonne ces UV).
+/// Packs a bind vertex into a 96 B GpuSkinVertex and validates the joint indices
+/// with the exact CPU rule: the index is read (thus validated) only if w > 0.
+/// Fails .BadJointIndex otherwise. R6: `uv` carries the real coordinates
+/// TEXCOORD_0 (Vec2.ZERO only when the primitive has no UV — the
+/// material is then without texture, slot NONE, nothing samples these UVs).
 priv fn gpu_pack_skin_vertex(position: math.Vec3, normal: math.Vec3, uv: math.Vec2, j0: u32, j1: u32, j2: u32, j3: u32, w0: f32, w1: f32, w2: f32, w3: f32, mat_ix: u32, joint_count: u64, vertex_ix: u64) -> GpuSkinVertex fails { GlbError } {
     if w0 > 0.0f32 && j0.to_u64() >= joint_count { fail .BadJointIndex { vertex: vertex_ix, joint: j0.to_u64() } }
     if w1 > 0.0f32 && j1.to_u64() >= joint_count { fail .BadJointIndex { vertex: vertex_ix, joint: j1.to_u64() } }
@@ -214,9 +214,9 @@ priv fn gpu_pack_skin_vertex(position: math.Vec3, normal: math.Vec3, uv: math.Ve
     }
 }
 
-/// Append les indices d'une primitive dans le buffer fusionné : valider
-/// (index < vertex_count de la primitive) puis rebaser par `base`. L'ORDRE est
-/// préservé tel quel — aucun winding inversé.
+/// Appends the indices of a primitive into the merged buffer: validate
+/// (index < vertex_count of the primitive) then rebase by `base`. The ORDER is
+/// preserved as is — no inverted winding.
 priv fn gpu_append_indices(mut out: Vec<u32>, indices: [u32], base: u32, vertex_count: u64) fails { GlbError } {
     for ix in indices {
         if ix.to_u64() >= vertex_count { fail .IndexOutOfRange { index: ix.to_u64(), len: vertex_count } }
@@ -224,7 +224,7 @@ priv fn gpu_append_indices(mut out: Vec<u32>, indices: [u32], base: u32, vertex_
     }
 }
 
-/// Construit le GpuModelData final à partir des buffers fusionnés.
+/// Builds the final GpuModelData from the merged buffers.
 priv fn gpu_model_data(move vertices: Vec<GpuSkinVertex>, move indices: Vec<u32>, move materials: Vec<GpuModelMaterial>, joint_count: u64, primitive_count: u64, move mat_gltf_textures: Vec<u64>) -> GpuModelData {
     GpuModelData {
         vertices,
@@ -236,38 +236,38 @@ priv fn gpu_model_data(move vertices: Vec<GpuSkinVertex>, move indices: Vec<u32>
     }
 }
 
-/// R6 : UV du sommet i d'une primitive (Vec2.ZERO si la primitive n'a pas de
-/// TEXCOORD_0 — dans ce cas le matériau est sans texture et rien ne les
-/// échantillonne).
+/// R6: UV of vertex i of a primitive (Vec2.ZERO if the primitive has no
+/// TEXCOORD_0 — in that case the material is without texture and nothing
+/// samples them).
 priv fn prim_uv_at(uvs: [f32], i: u64) -> math.Vec2 {
     if uvs.len() == 0u64 { return math.Vec2.ZERO }
     math.Vec2.new(uvs[i * 2u64], uvs[i * 2u64 + 1u64])
 }
 
-/// R6 : index glTF de texture + 1 pour la table mat_gltf_textures (0 = aucune).
+/// R6: glTF texture index + 1 for the mat_gltf_textures table (0 = none).
 priv fn gltf_texture_key(m: GlbMaterial) -> u64 {
     if m.base_color_texture == GLB_TEXTURE_NONE { 0u64 } else { m.base_color_texture + 1u64 }
 }
 
-/// Implémentation partagée des builds riggés (politique d'UV EXPLICITE) :
-/// - sommets de bind concaténés (position, normale, UV, joints et 4 poids
-///   tels quels, index matériau dédupliqué par vertex) ;
-/// - indices RECOPIÉS DANS L'ORDRE (aucun winding inversé) et rebasés par
-///   addition de la base de la primitive ;
-/// - matériaux dédupliqués par valeur (linear scan, clé complète INCLUANT la
-///   référence de texture R6) ;
-/// - mat_gltf_textures parallèle aux matériaux (index glTF + 1, 0 = aucune) —
-///   métadonnée sans effet de rendu tant que gpu_model_bind_textures n'est
-///   pas appelé ;
-/// - politique `require_uv` : build TEXTURÉ → UV RÉELS packés et échec
-///   .MissingTexcoord si un matériau exige une baseColorTexture sans
-///   TEXCOORD_0 (erreur explicite, jamais d'UV factice) ; build HISTORIQUE →
-///   comportement pré-R6 EXACT : UV à zéro, aucun refus ;
-/// - échoue .BadJointIndex si une influence à poids > 0 référence un joint
-///   hors de skin_joints (même règle que le skinning CPU).
-/// Pur : aucun GPU, aucun effet de bord. Ne pas confondre les fixtures :
+/// Shared implementation of the rigged builds (EXPLICIT UV policy):
+/// - concatenated bind vertices (position, normal, UV, joints and 4 weights
+///   as is, deduplicated material index per vertex);
+/// - indices COPIED IN ORDER (no inverted winding) and rebased by
+///   adding the base of the primitive;
+/// - materials deduplicated by value (linear scan, complete key INCLUDING the
+///   R6 texture reference);
+/// - mat_gltf_textures parallel to the materials (glTF index + 1, 0 = none) —
+///   metadata with no rendering effect as long as gpu_model_bind_textures is
+///   not called;
+/// - `require_uv` policy: TEXTURED build → REAL UVs packed and failure
+///   .MissingTexcoord if a material requires a baseColorTexture without
+///   TEXCOORD_0 (explicit error, never fake UVs); HISTORICAL build →
+///   EXACT pre-R6 behavior: zero UVs, no refusal;
+/// - fails .BadJointIndex if an influence with weight > 0 references a joint
+///   outside skin_joints (same rule as CPU skinning).
+/// Pure: no GPU, no side effect. Do not confuse the fixtures:
 /// assets/models/cyborg-rig.glb = 97 primitives / 3950 triangles ;
-/// /tmp/cyborg-weapon.glb (armé) = 103 primitives / 4234 triangles.
+/// /tmp/cyborg-weapon.glb (armed) = 103 primitives / 4234 triangles.
 priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuModelData fails { GlbError } {
     let joint_count = scene.skin_joints.len()
     if joint_count == 0u64 { fail .NoSkin }
@@ -277,7 +277,7 @@ priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuMode
     let mat_glb: Vec<GlbMaterial> = Vec.with_capacity<GlbMaterial>(scene.primitives.len())
     let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
     for prim in scene.primitives {
-        // Index matériau dédupliqué (for...else : found = vrai si break).
+        // Deduplicated material index (for...else: found = true if break).
         let mat_ix = 0u64
         let found = for k in 0..materials.len() {
             if gpu_mat_key_eq(mat_glb[k], prim.material) {
@@ -302,15 +302,15 @@ priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuMode
             })
             mat_gltf_textures.push(gltf_texture_key(prim.material))
         }
-        // R6 : refus MissingTexcoord UNIQUEMENT dans le build texturé
-        // (require_uv) — le build historique accepte comme avant R6.
+        // R6: MissingTexcoord refusal ONLY in the textured build
+        // (require_uv) — the historical build accepts as before R6.
         if require_uv && prim.material.base_color_texture != GLB_TEXTURE_NONE && prim.uvs.len() == 0u64 {
             fail .MissingTexcoord { material: mat_ix }
         }
         let base = vertices.len().to_u32()
         for i in 0..prim.vertex_count {
-            // UV RÉELS uniquement dans le build texturé ; zéro dans le build
-            // historique (comportement pré-R6 exact, sommets bit-identiques).
+            // REAL UVs only in the textured build; zero in the
+            // historical build (exact pre-R6 behavior, bit-identical vertices).
             let uv = if require_uv { prim_uv_at(prim.uvs.view_of(), i) } else { math.Vec2.ZERO }
             vertices.push(gpu_pack_skin_vertex(
                 prim.positions[i],
@@ -334,19 +334,19 @@ priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuMode
     gpu_model_data(vertices, indices, materials, joint_count, scene.primitives.len(), mat_gltf_textures)
 }
 
-/// Builder riggé HISTORIQUE — comportement pré-R6 EXACT : UV à zéro dans les
-/// sommets, AUCUN refus MissingTexcoord (accepte tout ce qu'avant R6
-/// acceptait). C'est le build utilisé par tout chemin sans --textures ;
-/// le rendu est inchangé et les sommets sont bit-identiques à l'avant-R6.
+/// HISTORICAL rigged builder — EXACT pre-R6 behavior: zero UVs in the
+/// vertices, NO MissingTexcoord refusal (accepts everything that pre-R6
+/// accepted). This is the build used by any path without --textures;
+/// the rendering is unchanged and the vertices are bit-identical to pre-R6.
 pub fn gpu_model_build(scene: GlbRiggedScene) -> GpuModelData fails { GlbError } {
     gpu_model_build_impl(scene, false)?
 }
 
-/// R6 : build riggé TEXTURÉ explicite — packe les UV RÉELS et refuse
-/// .MissingTexcoord (43) si un matériau exige une baseColorTexture sans
-/// TEXCOORD_0. À utiliser avec gpu_model_bind_textures et textures activées
-/// (flag viewer --textures) : c'est le SEUL build riggé qui échantillera
-/// réellement une texture.
+/// R6: explicit TEXTURED rigged build — packs the REAL UVs and refuses
+/// .MissingTexcoord (43) if a material requires a baseColorTexture without
+/// TEXCOORD_0. To combine with gpu_model_bind_textures and enabled textures
+/// (viewer flag --textures): this is the ONLY rigged build that will sample
+/// a texture for real.
 pub fn gpu_model_build_textured(scene: GlbRiggedScene) -> GpuModelData fails { GlbError } {
     gpu_model_build_impl(scene, true)?
 }
@@ -355,15 +355,15 @@ pub fn gpu_model_build_textured(scene: GlbRiggedScene) -> GpuModelData fails { G
 // Builder legacy mono-primitive (GlbModel : Goblin / Giant / Fox).
 // ---------------------------------------------------------------------------
 
-/// Matériau DEFAULT des modèles legacy mono-primitives : bleu-gris
-/// (0.55, 0.68, 0.78) linéaire, rugosité 0.8, métal 0 — proche de l'apparence
-/// du chemin 2D historique (`model_face_color` de glb_render.blood) et du
-/// défaut R1 du viewer. **Simple-face** (flags = 0) : proche du culling
+/// DEFAULT material of legacy mono-primitive models: blue-grey
+/// (0.55, 0.68, 0.78) linear, roughness 0.8, metal 0 — close to the appearance
+/// of the historical 2D path (`model_face_color` of glb_render.blood) and of
+/// the viewer's R1 default. **Single-face** (flags = 0): close to the culling
 /// backface du chemin 2D legacy.
 ///
-/// LIMITES HONNÊTES : `GlbMeshData` ne porte PAS de matériau glTF — le parsing
-/// des matériaux legacy (baseColorFactor par primitive) reste pour le lot PBR.
-/// AUCUNE parité matériau n'est prétendue avec le rendu glTF complet.
+/// HONEST LIMITS: `GlbMeshData` does NOT carry a glTF material — the parsing
+/// of legacy materials (baseColorFactor per primitive) remains for the PBR lot.
+/// NO material parity is claimed with the full glTF rendering.
 pub fn gpu_legacy_default_material() -> GpuModelMaterial {
     GpuModelMaterial {
         base_color: math.Vec4.new(0.55f32, 0.68f32, 0.78f32, 1.0f32),
@@ -375,14 +375,14 @@ pub fn gpu_legacy_default_material() -> GpuModelMaterial {
     }
 }
 
-/// Matériau de RENDU d'un `GlbModel` legacy sur le chemin GPU sans textures
-/// (lot R3A). Les facteurs parsés par le loader sont utilisés (metallic,
-/// roughness, émissif HDR × KHR_materials_emissive_strength, doubleSided) ;
-/// pour base_color : si la primitive porte une baseColorTexture, l'albédo
-/// réel est dans l'atlas NON samplé — on conserve le défaut bleu-gris
-/// documenté de `gpu_legacy_default_material` (politique explicite, AUCUNE
-/// parité texture prétendue) ; sinon la baseColorFactor parsée est utilisée
-/// telle quelle. À passer à `gpu_model_build_legacy_with`.
+/// RENDER material of a legacy `GlbModel` on the GPU path without textures
+/// (R3A lot). The factors parsed by the loader are used (metallic,
+/// roughness, HDR emissive × KHR_materials_emissive_strength, doubleSided);
+/// for base_color: if the primitive carries a baseColorTexture, the albedo
+/// real is in the unsampled atlas — we keep the blue-grey default
+/// documented in `gpu_legacy_default_material` (explicit policy, NO
+/// texture parity claimed); otherwise the parsed baseColorFactor is used
+/// as is. To hand to `gpu_model_build_legacy_with`.
 pub fn gpu_legacy_material_for(model: GlbModel) -> GpuModelMaterial {
     let out = gpu_model_material_from_glb(model.mesh.material)
     if model.mesh.has_base_color_texture {
@@ -391,7 +391,7 @@ pub fn gpu_legacy_material_for(model: GlbModel) -> GpuModelMaterial {
     out
 }
 
-/// Builder pur legacy : convertit la primitive unique d'un `GlbModel`
+/// Pure legacy builder: converts the single primitive of a `GlbModel`
 /// (Goblin / Giant / Fox) en GpuModelData avec les MÊMES validations que
 /// `gpu_model_build` (helpers partagés) : sommets de bind packés en
 /// GpuSkinVertex 96 o (joints = index dans skin_joints, 4/vertex, poids tels
