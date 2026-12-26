@@ -1903,21 +1903,21 @@ static const char SANG_GPU_SHADOW_WGSL[] =
     "    vec2<f32>(0.519, 0.767), vec2<f32>(0.185, -0.893),\n"
     ");\n"
     // Filtering radius in texels — ORTHOGRAPHIC: NO (zr−zb)/zb
-    // perspective. Δd_monde = max(z_ref−avg_zb,0)×(far−near) ; pénombre =
-    // Δd×softness ; rayon = clamp(pénombre/monde_par_texel, 1, max_radius).
+    // perspective. Δd_world = max(z_ref−avg_zb,0)×(far−near); penumbra =
+    // Δd×softness; radius = clamp(penumbra/world-per-texel, 1, max_radius).
     "fn pcss_radius(z_ref: f32, avg_zb: f32) -> f32 {\n"
     "    let mpt = sh.params3.z;\n"
     "    let maxr = sh.params3.w;\n"
     "    if (mpt <= 0.0 || sh.params2.y <= sh.params2.x || maxr < 1.0) { return 1.0; }\n"
     "    let dz = max(z_ref - avg_zb, 0.0);\n"
-    "    let dist_monde = dz * (sh.params2.y - sh.params2.x);\n"
-    "    let r = dist_monde * sh.params3.y / mpt;\n"
+    "    let dist_world = dz * (sh.params2.y - sh.params2.x);\n"
+    "    let r = dist_world * sh.params3.y / mpt;\n"
     "    return clamp(r, 1.0, maxr);\n"
     "}\n"
-    // PCSS complet : blocker search (grille 4×4 dans le carré de rayon
-    // max_radius texels) → profondeur moyenne des blockers → rayon variable →
-    // filtrage centre + 8 disque. Aucun blocker → 1.0 EXACT. Contact (dz→0) →
-    // rayon min 1 texel (net) ; blocker lointain → rayon plus grand (doux).
+    // Full PCSS: blocker search (4×4 grid in the radius square
+    // max_radius texels) → average depth of blockers → variable radius →
+    // filtering center + 8 disk. No blocker → 1.0 EXACT. Contact (dz→0) →
+    // min radius 1 texel (sharp); distant blocker → larger radius (soft).
     "fn shadow_visibility_pcss(wp: vec3<f32>, n: vec3<f32>) -> f32 {\n"
     "    if (sh.params.w < 0.5) { return 1.0; }\n"
     "    let offset_pos = wp + n * sh.params.y;\n"
@@ -1932,7 +1932,7 @@ static const char SANG_GPU_SHADOW_WGSL[] =
     "    if (z_ref < 0.0 || z_ref > 1.0) { return 1.0; }\n"
     "    let texel = sh.params.z;\n"
     "    let search_uv = sh.params3.w * texel;\n"
-    // Blocker search : grille 4×4 ; taps hors map ignorés (pas des blockers).
+    // Blocker search: 4×4 grid; taps outside map ignored (not blockers).
     "    var sum = 0.0;\n"
     "    var count = 0.0;\n"
     "    for (var j = 0; j < 4; j = j + 1) {\n"
@@ -1949,14 +1949,14 @@ static const char SANG_GPU_SHADOW_WGSL[] =
     "    if (count < 0.5) { return 1.0; }\n"
     "    let avg_zb = sum / count;\n"
     "    let radius = pcss_radius(z_ref, avg_zb);\n"
-    // Filtrage : centre + 8 disque à l'échelle du rayon variable.
+    // Filtering: center + 8 disk at the scale of the variable radius.
     "    var fs = 0.0;\n"
     "    let dc = pcss_load(uv);\n"
     "    if (z_ref <= dc) { fs = fs + 1.0; }\n"
     "    for (var k = 0; k < 8; k = k + 1) {\n"
     "        let ouv = uv + PCSS_DISK[k] * radius * texel;\n"
-    // R4A review (conservée en PCSS) : CHAQUE tap hors [0,1] → 1.0 (éclairé),
-    // JAMAIS de clamp-to-edge réutilisant la depth du bord.
+    // R4A review (kept in PCSS): EVERY tap outside [0,1] → 1.0 (lit),
+    // NEVER clamp-to-edge reusing the edge depth.
     "        if (ouv.x < 0.0 || ouv.x > 1.0 || ouv.y < 0.0 || ouv.y > 1.0) {\n"
     "            fs = fs + 1.0;\n"
     "        } else {\n"
@@ -1966,19 +1966,19 @@ static const char SANG_GPU_SHADOW_WGSL[] =
     "    }\n"
     "    return fs / 9.0;\n"
     "}\n"
-    // Visibilité PCF 3×3 du caster. Comportement EXPLICITE et sûr hors map :
-    // derrière la light camera (w <= 0) ou hors [0,1]³ en ndc → 1.0 (éclairé),
-    // jamais de NaN. textureSampleCompareLevel (level explicite 0) : exempt de
-    // l'exigence de flux uniforme (fs_lighting a des early-returns non
-    // uniformes sur le fond). Biais CONSTANT soustrait à la référence +
-    // normal-offset monde appliqué à la position (slope-scale non implémenté
-    // en R4A — limite documentée).
+    // PCF 3×3 visibility of the caster. EXPLICIT and safe behavior outside map:
+    // behind the light camera (w <= 0) or outside [0,1]³ in ndc → 1.0 (lit),
+    // never NaN. textureSampleCompareLevel (explicit level 0): exempt from
+    // the uniform flow requirement (fs_lighting has early-returns not
+    // uniform on the background). CONSTANT bias subtracted from the reference +
+    // world normal-offset applied to the position (slope-scale not implemented
+    // in R4A — documented limit).
     "fn shadow_visibility(wp: vec3<f32>, n: vec3<f32>) -> f32 {\n"
-    // R4B : dispatch de mode EN TÊTE — quand le mode est PCF (params3.x = 0,
-    // défaut), ce if est faux et le code PCF R4A ci-dessous s'exécute
-    // TEXTUELLEMENT IDENTIQUE (non-régression byte-à-byte prouvée par SHA-256
-    // dans scripts/verify — leçon fma R4A : ne jamais modifier l'expression
-    // PCF elle-même). fs_lighting et fs_composite sont INCHANGÉS.
+    // R4B: mode dispatch AT THE HEAD — when the mode is PCF (params3.x = 0,
+    // default), this if is false and the R4A PCF code below executes
+    // TEXTUALLY IDENTICAL (byte-to-byte no-regression proven by SHA-256
+    // in scripts/verify — R4A fma lesson: never change the expression
+    // PCF itself). fs_lighting and fs_composite are UNCHANGED.
     "    if (sh.params3.x > 0.5) { return shadow_visibility_pcss(wp, n); }\n"
     "    if (sh.params.w < 0.5) { return 1.0; }\n"
     "    let offset_pos = wp + n * sh.params.y;\n"
@@ -1990,18 +1990,18 @@ static const char SANG_GPU_SHADOW_WGSL[] =
     "    }\n"
     "    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);\n"
     "    let z_ref = ndc.z - sh.params.x;\n"
-    // R4A review : z_ref hors [0,1] APRÈS biais → éclairé explicite (1.0),
-    // jamais de comparaison dégénérée.
+    // R4A review: z_ref outside [0,1] AFTER bias → explicit lit (1.0),
+    // never a degenerate comparison.
     "    if (z_ref < 0.0 || z_ref > 1.0) { return 1.0; }\n"
     "    let t = sh.params.z;\n"
     "    var sum = 0.0;\n"
     "    for (var dy = -1; dy <= 1; dy = dy + 1) {\n"
     "        for (var dx = -1; dx <= 1; dx = dx + 1) {\n"
     "            let ouv = uv + vec2<f32>(f32(dx), f32(dy)) * t;\n"
-    // R4A review : CHAQUE tap hors [0,1] contribue 1.0 (éclairé) — JAMAIS de
-    // clamp-to-edge qui réutiliserait la depth du bord et créerait une fausse
-    // ombre hors map. Le centre est déjà validé au-dessus ; ici ce sont les
-    // 8 taps voisins près des bords/coins de la light camera.
+    // R4A review: EVERY tap outside [0,1] contributes 1.0 (lit) — NEVER
+    // clamp-to-edge that would reuse the edge depth and create a false
+    // shadow outside map. The center is already validated above; here these are the
+    // 8 neighbor taps near the edges/corners of the light camera.
     "            if (ouv.x < 0.0 || ouv.x > 1.0 || ouv.y < 0.0 || ouv.y > 1.0) {\n"
     "                sum = sum + 1.0;\n"
     "            } else {\n"
@@ -2147,8 +2147,8 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "    let n = norm_guard(g0.xyz);\n"
     "    let rough = clamp01(g0.a);\n"
 
-    "    // Anticrénelage spéculaire (R13) : rugosité élargie par la variation de\n"
-    "    // normale écran lue dans le G-buffer.\n"
+    "    // Specular antialiasing (R13): roughness widened by the variation of\n"
+    "    // screen normal read in the G-buffer.\n"
 
     "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
 
@@ -2210,14 +2210,14 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "        }\n"
     "        if (att <= 0.0) { continue; }\n"
     "        let radiance = L.color_intensity.rgb * (L.color_intensity.a * att);\n"
-    // R4A : la visibility PCF ne multiplie QUE la contribution directe de la
-    // lumière caster désignée (index params2.z). vis = 1.0 exact quand les
-    // shadows sont off → multiplication par 1.0 bit-identique en f32 (les
-    // preuves R3A restent strictement inchangées).
-    // R4A review fix 3 : le chemin SANS ombre garde l'expression R3A
-    // TEXTUELLEMENT IDENTIQUE (branche else) — la non-régression byte-à-byte
-    // est prouvée par SHA-256 dans scripts/verify (un simple « × vis » avec
-    // vis=1.0 changeait 1 octet sur 1,2 M par contraction fma différente).
+    // R4A: the PCF visibility only multiplies the direct contribution of the
+    // designated caster light (index params2.z). vis = 1.0 exact when the
+    // shadows are off → multiplication by 1.0 bit-identical in f32 (the
+    // R3A proofs stay strictly unchanged).
+    // R4A review fix 3: the path WITHOUT shadow keeps the R3A expression
+    // TEXTUALLY IDENTICAL (else branch) — the byte-to-byte no-regression
+    // is proven by SHA-256 in scripts/verify (a simple '× vis' with
+    // vis=1.0 changed 1 byte out of 1.2 M due to different fma contraction).
     "        if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {\n"
     "            let vis = shadow_visibility(wp, n);\n"
     "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance * vis;\n"
@@ -2281,7 +2281,7 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "        return vec4<f32>(g1.rgb, 1.0);\n"
     "    }\n"
     "    if (debug_view == 3u) {\n"
-    "        // Depth PERSPECTIVE linéarisée : lin = (n·f)/(f − z·(f−n)).\n"
+    "        // Depth PERSPECTIVE linearized: lin = (n·f)/(f − z·(f−n)).\n"
     "        let z = textureLoad(gb_depth, coord, 0);\n"
     "        let n = def.params2.z;\n"
     "        let f = def.params2.w;\n"
@@ -2289,9 +2289,9 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "        return vec4<f32>(vec3<f32>(clamp01(lin / f)), 1.0);\n"
     "    }\n"
     "    if (debug_view == 7u) {\n"
-    "        // Depth ORTHOGRAPHIQUE : déjà linéaire, lin = n + z·(f−n).\n"
-    "        // Formule EXPLICITE choisie par l'appelant (caméra iso/Directive) —\n"
-    "        // jamais déduite silencieusement de la matrice.\n"
+    "        // Depth ORTHOGRAPHIC: already linear, lin = n + z·(f−n).\n"
+    "        // EXPLICIT formula chosen by the caller (iso/Directive camera) —\n"
+    "        // never silently deduced from the matrix.\n"
     "        let z = textureLoad(gb_depth, coord, 0);\n"
     "        let n = def.params2.z;\n"
     "        let f = def.params2.w;\n"
@@ -2310,8 +2310,8 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "        let g0 = textureLoad(gb0, coord, 0);\n"
     "        return vec4<f32>(vec3<f32>(g0.a), 1.0);\n"
     "    }\n"
-    // R4A vue 8 : shadow map (depth lumière linéarisée ORTHO near/far — la
-    // light camera est orthographique, depth déjà linéaire). Noire si off.
+    // R4A view 8: shadow map (light depth linearized ORTHO near/far — the
+    // light camera is orthographic, depth already linear). Black if off.
     "    if (debug_view == 8u) {\n"
     "        if (sh.params.w < 0.5) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n"
     "        let size = sh.params2.w;\n"
@@ -2323,8 +2323,8 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "        let lin = sn + d * (sf - sn);\n"
     "        return vec4<f32>(vec3<f32>(clamp01(lin / sf)), 1.0);\n"
     "    }\n"
-    // R4A vue 9 : visibilité PCF du caster recalculée ici (MÊME fonction que
-    // le lighting). Fond (depth >= 1) = éclairé (1.0). Blanche si off.
+    // R4A view 9: PCF visibility of the caster recomputed here (SAME function as
+    // the lighting). Background (depth >= 1) = lit (1.0). White if off.
     "    if (debug_view == 9u) {\n"
     "        if (sh.params.w < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
     "        let g0 = textureLoad(gb0, coord, 0);\n"
@@ -2342,16 +2342,16 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "    return vec4<f32>(aces_fit(exposed.r), aces_fit(exposed.g), aces_fit(exposed.b), 1.0);\n"
     "}\n";
 
-// WGSL R5 — bloom HDR (DÉSACTIVÉ par défaut). Module unique pour les passes
-// offscreen (bright / flou séparable 9 taps / downsample box 2×2). La direction
-// H/V et l'échelle demi/quart sont des ENTRY POINTS distincts : les queue
-// writes sont ordonnés AVANT la soumission du command buffer, on ne peut donc
-// PAS re-écrire un uniforme entre deux passes du même encoder. Miroir exact
-// des maths pures sang::gpu_bloom (seuil soft-knee, poids du flou) — testées
-// contre des valeurs Python indépendantes dans sang/gpu_bloom_tests.blood.
+// WGSL R5 — HDR bloom (DISABLED by default). Single module for the passes
+// offscreen (bright / separable blur 9 taps / downsample box 2×2). The direction
+// H/V and the half/quarter scale are distinct ENTRY POINTS: the queue
+// writes are ordered BEFORE the command buffer submission, so we cannot
+// rewrite a uniform between two passes of the same encoder. Exact mirror
+// of the pure maths sang::gpu_bloom (soft-knee threshold, blur weights) — tested
+// against independent Python values in sang/gpu_bloom_tests.blood.
 static const char SANG_GPU_BLOOM_WGSL[] =
     "struct BloomFrame {\n"
-    "    params: vec4<f32>,\n"   // seuil, knee, intensité, enabled
+    "    params: vec4<f32>,\n"   // threshold, knee, intensity, enabled
     "    params2: vec4<f32>,\n"  // poids_demi, poids_quart, pleine_w, pleine_h
     "    params3: vec4<f32>,\n"  // demi_w, demi_h, quart_w, quart_h
     "    params4: vec4<f32>,\n"  // rayon_demi, rayon_quart, pad, pad
@@ -2371,7 +2371,7 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     // Seuil soft-knee — MIROIR EXACT de sang::gpu_bloom_soft_knee :
     //   soft = clamp(b − seuil + knee, 0, 2·knee)² / (4·knee + 1e-5)
     //   contribution = clamp(max(soft, b − seuil) / max(b, 1e-4), 0, 1)
-    // b et knee bornés à >= 0 (gardes identiques côté Blood).
+    // b and knee bounded to >= 0 (identical guards on the Blood side).
     "fn bloom_soft_knee(b_in: f32, threshold: f32, knee_in: f32) -> f32 {\n"
     "    let b = max(b_in, 0.0);\n"
     "    let knee = max(knee_in, 0.0);\n"
@@ -2380,8 +2380,8 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     "    let contrib = max(soft, b - threshold) / max(b, 0.0001);\n"
     "    return clamp(contrib, 0.0, 1.0);\n"
     "}\n"
-    // Passe BRIGHT (cible demi-résolution, source hdr_color pleine résolution) :
-    // brightness = canal max (préserve la teinte par mise à l'échelle).
+    // BRIGHT pass (half-resolution target, full-resolution hdr_color source):
+    // brightness = max channel (preserves the tint by scaling).
     "@fragment\n"
     "fn fs_bright(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {\n"
     "    let dst_dims = vec2<f32>(bl.params3.x, bl.params3.y);\n"
@@ -2394,9 +2394,9 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     "    let contrib = bloom_soft_knee(brightness, bl.params.x, bl.params.y);\n"
     "    return vec4<f32>(c.rgb * contrib, 1.0);\n"
     "}\n"
-    // Flou gaussien séparable 9 taps (poids classiques, somme = 1) — MIROIR de
-    // sang::gpu_bloom_convolve9. textureLoad + clamp aux bords : AUCUN sampler
-    // (fonctionne aussi sur le fallback RGBA32Float non filtrable).
+    // Separable gaussian blur 9 taps (classic weights, sum = 1) — MIRROR of
+    // sang::gpu_bloom_convolve9. textureLoad + clamp at edges: NO sampler
+    // (also works on the RGBA32Float fallback which is not filterable).
     "fn blur9(coord: vec2<i32>, dims: vec2<i32>, step: vec2<i32>) -> vec3<f32> {\n"
     "    var w = array<f32, 5>(0.2270270270, 0.1945945946, 0.1216216216, 0.0540540541, 0.0162162162);\n"
     "    let maxc = dims - vec2<i32>(1, 1);\n"
@@ -2409,8 +2409,8 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     "    }\n"
     "    return sum;\n"
     "}\n"
-    // QUATRE entry points de flou : direction (H/V) × échelle (demi/quart).
-    // dims et rayon lus dans l'uniforme de frame (UNE écriture par frame).
+    // FOUR blur entry points: direction (H/V) × scale (half/quarter).
+    // dims and radius read in the frame uniform (ONE write per frame).
     "@fragment\n"
     "fn fs_blur_h_half(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {\n"
     "    let dims = vec2<i32>(i32(bl.params3.x), i32(bl.params3.y));\n"
@@ -2439,8 +2439,8 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     "    let r = i32(bl.params4.y);\n"
     "    return vec4<f32>(blur9(coord, dims, vec2<i32>(0, r)), 1.0);\n"
     "}\n"
-    // Downsample demi → quart : box 2×2 bornée aux bords (textureLoad, aucun
-    // sampler). La source est le résultat FLOUTÉ de l'échelle demi (pyramide).
+    // Downsample half → quarter: 2×2 box bounded at edges (textureLoad, no
+    // sampler). The source is the BLURRED result of the half scale (pyramid).
     "@fragment\n"
     "fn fs_downsample(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {\n"
     "    let dst_dims = vec2<f32>(bl.params3.z, bl.params3.w);\n"
@@ -2455,15 +2455,15 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     "    return vec4<f32>((c00 + c10 + c01 + c11) * 0.25, 1.0);\n"
     "}\n";
 
-// WGSL R5 — composite + glow (module SÉPARÉ du composite R3A d'origine, qui
-// reste intact pour le chemin bloom off — non-régression byte-à-byte). UTILISÉ
-// UNIQUEMENT quand le bloom est actif ET la vue debug FINAL (sélection du
-// pipeline côté pre-pass) : les vues debug gardent le pipeline R3A (elles
-// bypassent tonemap ET bloom). Le glow est ajouté AVANT exposition/tonemap :
-// col = hdr + (glow_demi×poids_demi + glow_quart×poids_quart) × intensité —
+// WGSL R5 — composite + glow (SEPARATE module from the original R3A composite, which
+// stays intact for the bloom off path — byte-to-byte no-regression). USED
+// ONLY when bloom is active AND the debug view FINAL (selection of the
+// pipeline on the pre-pass side): the debug views keep the R3A pipeline (they
+// bypass tonemap AND bloom). The glow is added BEFORE exposure/tonemap:
+// col = hdr + (glow_demi×poids_demi + glow_quart×poids_quart) × intensity —
 // MIROIR exact de sang::gpu_bloom_combine. Groupes : 0 = uniforme deferred
-// (réutilisé), 1 = hdr_color + G-buffer (réutilisé), 2 = bloom (uniforme +
-// les DEUX échelles floutées).
+// (reused), 1 = hdr_color + G-buffer (reused), 2 = bloom (uniform +
+// the TWO blurred scales).
 static const char SANG_GPU_COMPOSITE_BLOOM_WGSL[] =
     "struct DefParams {\n"
     "    inv_view_proj: mat4x4<f32>,\n"
@@ -2544,7 +2544,7 @@ static const char SANG_GPU_ENV_TYPES_WGSL[] =
     "    flags: vec4<u32>,\n"
     "};\n";
 
-// R7 — WGSL : environnement analytique (dégradé ciel/horizon/sol, néon, irradiance, EnvBRDFApprox de Karis, brouillard). Miroir des fonctions pures de sang/gpu_env.blood.
+// R7 — WGSL: analytic environment (sky/horizon/ground gradient, neon, irradiance, EnvBRDFApprox of Karis, fog). Mirror of the pure functions of sang/gpu_env.blood.
 static const char SANG_GPU_ENV_FN_WGSL[] =
     "fn env_norm(v: vec3<f32>) -> vec3<f32> {\n"
     "    let l = length(v);\n"
@@ -2633,7 +2633,7 @@ static const char SANG_GPU_ENV_FN_WGSL[] =
     "    return clamp(1.0 - (1.0 - fdist) * (1.0 - fh), 0.0, 1.0);\n"
     "}\n";
 
-// R7 — WGSL : détail procédural triplanaire (value/fBm), micro-relief, flaques (wetness) — appliqué dans le G-buffer R1 seulement (jamais les meshes skinnés R2).
+// R7 — WGSL: triplanar procedural detail (value/fBm), micro-relief, puddles (wetness) — applied in the R1 G-buffer only (never the R2 skinned meshes).
 static const char SANG_GPU_ENV_DETAIL_FN_WGSL[] =
     "fn env_hash21(p: vec2<f32>) -> f32 {\n"
     "    let q = fract(p * vec2<f32>(0.1031, 0.1030));\n"
@@ -2725,8 +2725,8 @@ static const char SANG_GPU_ENV_DETAIL_FN_WGSL[] =
     "    let up = env_smoothstep(0.15, 0.75, env_norm(n).y);\n"
     "    if (up <= 0.0) { return 0.0; }\n"
     "    let scale = max(env.detail.w, 0.0001);\n"
-    "    // Grandes flaques irrégulières : bruit basse fréquence déformé par un warp,\n"
-    "    // deux octaves, seuil haut et transition large (bord doux irrégulier).\n"
+    "    // Large irregular puddles: low-frequency noise deformed by a warp,\n"
+    "    // two octaves, high threshold and wide transition (soft irregular edge).\n"
     "    let p = vec2<f32>(wp.x, wp.z) * (scale * 0.06);\n"
     "    let q = vec2<f32>(p.x * 0.92 + p.y * 0.39, p.y * 0.88 - p.x * 0.28) + vec2<f32>(11.3, 5.1);\n"
     "    let nz = env_noise2(q);\n"
@@ -2961,8 +2961,8 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "    let n = norm_guard(g0.xyz);\n"
     "    let rough = clamp01(g0.a);\n"
 
-    "    // Anticrénelage spéculaire (R13) : rugosité élargie par la variation de\n"
-    "    // normale écran lue dans le G-buffer.\n"
+    "    // Specular antialiasing (R13): roughness widened by the variation of\n"
+    "    // screen normal read in the G-buffer.\n"
 
     "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
 
@@ -3060,7 +3060,7 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "    return vec4<f32>(col, 1.0);\n"
     "}\n";
 
-// R8 — WGSL : SSAO demi-résolution 12 échantillons spirale + rotation bruit (monde, ortho ou perspective explicite) + flou bilatéral 3×3 sensible à la profondeur.
+// R8 — WGSL: half-resolution SSAO 12 spiral samples + noise rotation (world, ortho or explicit perspective) + 3×3 bilateral blur sensitive to depth.
 static const char SANG_GPU_SSAO_WGSL[] =
     "struct SsaoFrame {\n"
     "    view_proj: mat4x4<f32>,\n"
@@ -3463,7 +3463,7 @@ static const char SANG_GPU_SSAO_WGSL[] =
     "    return vec4<f32>(ao, ao, ao, 1.0);\n"
     "}\n";
 
-// R8 — WGSL : composite étendu (bloom classique ou pyramide, ACES, étalonnage contraste/saturation/teintes ombres-hautes/vignette, dithering) + toutes les vues debug R3A/R4A.
+// R8 — WGSL: extended composite (classic or pyramid bloom, ACES, grading contrast/saturation/shadow-highlight tints/vignette, dithering) + all R3A/R4A debug views.
 static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "struct DefParams {\n"
     "    inv_view_proj: mat4x4<f32>,\n"
@@ -3477,7 +3477,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "    params: vec4<f32>,          // x contraste, y saturation, z vignette, w dither\n"
     "    shadows_tint: vec4<f32>,    // rgb, w grade\n"
     "    highlights_tint: vec4<f32>, // rgb, w pad\n"
-    "    bloom: vec4<f32>,           // x intensité, y poids_a, z poids_b, w mode\n"
+    "    bloom: vec4<f32>,           // x intensity, y weight_a, z weight_b, w mode\n"
     "    fxaa: vec4<f32>,            // x seuil, y subpix, z actif, w pad\n"
     "    dither: vec4<f32>,          // x force\n"
     "    dims: vec4<f32>,            // x w, y h, z 1/w, w 1/h\n"
@@ -3646,7 +3646,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "    return vec4<f32>(ldr, 1.0);\n"
     "}\n";
 
-// R8 — WGSL : FXAA (luma sqrt, 5 taps + recherche directionnelle + mélange subpix) + dithering final.
+// R8 — WGSL: FXAA (luma sqrt, 5 taps + directional search + subpix blend) + final dithering.
 static const char SANG_GPU_FXAA_WGSL[] =
     "struct PostParams {\n"
     "    params: vec4<f32>,\n"
@@ -3751,7 +3751,7 @@ static const char SANG_GPU_FXAA_WGSL[] =
     "    return vec4<f32>(col, 1.0);\n"
     "}\n";
 
-// R8 — WGSL : bloom pyramide 5 niveaux — prefilter/downsample 13 taps + upsample tent 3×3 additif (sampler linéaire fourni, format RGBA16Float filtrable).
+// R8 — WGSL: 5-level pyramid bloom — prefilter/downsample 13 taps + additive 3×3 upsample (provided linear sampler, filterable RGBA16Float format).
 static const char SANG_GPU_BLOOM_PYR_WGSL[] =
     "struct BloomPyr {\n"
     "    params: vec4<f32>, // x threshold, y knee, z radius, w pad\n"
@@ -3849,10 +3849,10 @@ static const char SANG_GPU_BLOOM_PYR_WGSL[] =
     "    return vec4<f32>(base + g, 1.0);\n"
     "}\n";
 
-// R9 — WGSL : uniforme de découpe d'occlusion (176 o, miroir SangGpuCutoutParams).
+// R9 — WGSL: occlusion cutout uniform (176 o, mirror SangGpuCutoutParams).
 static const char SANG_GPU_CUTOUT_TYPES_WGSL[] =
     "struct CutoutParams {\n"
-    "    focus: vec4<f32>,   // xyz point focal monde, w enabled\n"
+    "    focus: vec4<f32>,   // xyz world focal point, w enabled\n"
     "    params: vec4<f32>,  // x radius_px, y softness_px, z viewport_w, w viewport_h\n"
     "    params2: vec4<f32>, // x enabled (0/1), y,z,w pad\n"
     "    mask: array<vec4<u32>, 8>,\n"
@@ -3864,7 +3864,7 @@ static const char SANG_GPU_CUTOUT_BIND_G2_WGSL[] =
 static const char SANG_GPU_CUTOUT_BIND_G3_WGSL[] =
     "@group(3) @binding(0) var<uniform> cut: CutoutParams;\n";
 
-// R9 — WGSL : tramage ordonné Bayer 4x4 + découpe des fragments statiques R1 entre caméra et point focal dans un rayon écran (mode projection quelconque via view_proj).
+// R9 — WGSL: ordered Bayer 4x4 dithering + cutout of static R1 fragments between camera and focal point within a screen radius (any projection mode via view_proj).
 static const char SANG_GPU_CUTOUT_FN_WGSL[] =
     "fn fx_cut_sstep(e0: f32, e1: f32, x: f32) -> f32 {\n"
     "    let d = e1 - e0;\n"
@@ -3925,7 +3925,7 @@ static const char SANG_GPU_CUTOUT_FN_WGSL[] =
     "            cov = 1.0 - fx_cut_sstep(max(radius - soft, 0.0), radius, dist);\n"
     "        }\n"
     "    }\n"
-    "    // Base des murs conservee dans la bulle : pas d'interieur vide.\n"
+    "    // Wall base kept in the bubble: no empty interior.\n"
     "    cov = cov * fx_cut_sstep(0.30, 0.95, wp.y);\n"
     "    if (cov <= 0.0) { return; }\n"
     "    if (fx_cutout_threshold(vec2<f32>(floor(pf.x), floor(pf.y))) < cov) { discard; }\n"
@@ -4023,10 +4023,10 @@ static const char SANG_GPU_R1_CUTOUT_TEX_FS_WGSL[] =
     "    return out;\n"
     "}\n";
 
-// R9 — WGSL : particules procédurales (7 formes), rubans, décalques au sol (5 formes), silhouette de repli ; depth test sans écriture + soft fade via depth G-buffer, modes additif/prémultiplié via pipelines séparés.
+// R9 — WGSL: procedural particles (7 shapes), ribbons, ground decals (5 shapes), fallback silhouette; depth test without write + soft fade via depth G-buffer, additive/premultiplied modes via separate pipelines.
 static const char SANG_GPU_FX_WGSL[] =
     "struct FxSprite {\n"
-    "    pos: vec4<f32>,   // xyz position monde, w seed\n"
+    "    pos: vec4<f32>,   // xyz world position, w seed\n"
     "    size: vec4<f32>,  // x half_w, y half_h, z rotation, w shape\n"
     "    color: vec4<f32>, // rgb HDR, w alpha\n"
     "    dir: vec4<f32>,   // xyz direction, w orientation (0 billboard,1 ground,2 dir)\n"
@@ -4319,8 +4319,8 @@ static const char SANG_GPU_FX_WGSL[] =
     "    return sprite_vertex(sprites_p[ii], vi);\n"
     "}\n"
     "fn fx_xray_hidden(fc: vec4<f32>, rgb: vec3<f32>, a: f32) -> vec4<f32> {\n"
-    "    // FX cache par un decor : visible a travers, trame stable a l ecran\n"
-    "    // (hash par pixel), dans sa propre couleur, attenue.\n"
+    "    // FX hidden by a decor: visible through, stable pattern at the screen\n"
+    "    // (hash per pixel), in its own color, attenuated.\n"
     "    let d = fx_hash2(floor(fc.x), floor(fc.y));\n"
     "    if (d > 0.30) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n"
     "    return vec4<f32>(rgb * a * 0.85, a * 0.85);\n"
@@ -4398,7 +4398,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    if (a <= 0.0001) { discard; }\n"
     "    return vec4<f32>(in.color.rgb * a, a);\n"
     "}\n"
-    "// ---- décalques ----\n"
+    "// ---- decals ----\n"
     "struct DecalOut {\n"
     "    @builtin(position) clip: vec4<f32>,\n"
     "    @location(0) uv: vec2<f32>,\n"
@@ -4506,11 +4506,11 @@ static const char SANG_GPU_FX_WGSL[] =
 
 #endif // SANG_GPU_HAS_WGPU (sources WGSL)
 
-// Valeur par défaut des uniformes : view-projection identité, caméra à l'origine
-// regardant -Z, lumière directionnelle haut-droite-devant, clear sombre opaque.
-// Valeurs par défaut des paramètres deferred R3A : inv_view_proj identité,
+// Default value of uniforms: identity view-projection, camera at the origin
+// looking -Z, directional light top-right-front, dark opaque clear.
+// Default values of deferred R3A parameters: inv_view_proj identity,
 // ambient blanc faible (0.08), exposition 1, tonemap ACES, vue debug finale.
-// R9 : défauts FX (tout OFF) + paramètres caméra/découpe/silhouette.
+// R9: FX defaults (all OFF) + camera/cutout/silhouette parameters.
 static void sang_gpu_reset_fx(SangGpu *s) {
     s->fx_ortho = 0;
     s->fx_view_dir[0] = 0.0f; s->fx_view_dir[1] = 0.0f; s->fx_view_dir[2] = 1.0f;
@@ -4566,7 +4566,7 @@ static int sang_gpu_fx_alloc_staging(SangGpu *s) {
            s->fx_decals_add && s->fx_decals_pre;
 }
 
-// R8 : défauts (tout OFF) du post-process. bloom_quality = classique R5.
+// R8: defaults (all OFF) of post-process. bloom_quality = classic R5.
 static void sang_gpu_reset_post(SangGpu *s) {
     memset(&s->post, 0, sizeof(s->post));
     s->post.ssao_ortho = 0;
@@ -4583,7 +4583,7 @@ static void sang_gpu_reset_post(SangGpu *s) {
     s->bloom_pyr_radius = 1.0f;
 }
 
-// R7 : défauts (tout OFF) de l'environnement / détail / brouillard.
+// R7: defaults (all OFF) of environment / detail / fog.
 static void sang_gpu_reset_env(SangGpu *s) {
     memset(&s->env, 0, sizeof(s->env));
     s->env.sky[0] = 0.12f; s->env.sky[1] = 0.16f; s->env.sky[2] = 0.28f;
@@ -4613,13 +4613,13 @@ static void sang_gpu_reset_deferred(SangGpu *s) {
     s->deferred.ambient[2] = 1.0f;
     s->deferred.ambient[3] = 0.08f;
     s->deferred.params[0] = 1.0f; // exposition
-    s->deferred.params[1] = 0.0f; // tonemap ACES (seul implémenté en R3A)
+    s->deferred.params[1] = 0.0f; // tonemap ACES (only implemented in R3A)
     s->deferred.params[2] = 0.0f; // vue debug finale
-    s->deferred.params2[2] = 0.1f;   // near (linéarisation vue debug depth)
+    s->deferred.params2[2] = 0.1f;   // near (debug depth view linearization)
     s->deferred.params2[3] = 100.0f; // far
 
-    // R4A : défauts shadow CPU (biais/normal_offset justifiés par le sweep
-    // mesuré du viewer --shadows — voir docs/API.md section R4A).
+    // R4A: CPU shadow defaults (bias/normal_offset justified by the sweep
+    // measured of the viewer --shadows — see docs/API.md section R4A).
     s->shadow_enabled = 0;
     s->shadow_caster = 0u;
     s->shadow_size = SANG_GPU_SHADOW_SIZE_DEFAULT;
@@ -4628,40 +4628,40 @@ static void sang_gpu_reset_deferred(SangGpu *s) {
     s->shadow.light_vp[5] = 1.0f;
     s->shadow.light_vp[10] = 1.0f;
     s->shadow.light_vp[15] = 1.0f;
-    s->shadow.params[0] = 0.002f;  // biais constant (défaut mesuré, sweep R4A)
-    s->shadow.params[1] = 0.02f;   // normal_offset monde (défaut mesuré)
-    s->shadow.params2[0] = 0.5f;   // near lumière (défaut démo)
-    s->shadow.params2[1] = 20.0f;  // far lumière
-    // R4B : défauts PCSS — mode PCF (R4A inchangé), softness réaliste
+    s->shadow.params[0] = 0.002f;  // constant bias (measured default, R4A sweep)
+    s->shadow.params[1] = 0.02f;   // world normal_offset (measured default)
+    s->shadow.params2[0] = 0.5f;   // near light (demo default)
+    s->shadow.params2[1] = 20.0f;  // far light
+    // R4B: PCSS defaults — PCF mode (R4A unchanged), realistic softness
     // softness = tan(demi-angle source) : 0.01 ≈ demi-angle 0.573° ;
-    // monde_par_texel de la démo (half_extents 4/1024),
-    // max_radius 8 texels. Tant que le mode est PCF, params3 n'est pas lu par
-    // le chemin PCF (non-régression byte-à-byte prouvée par SHA-256).
-    s->shadow.params3[0] = 0.0f;   // mode 0 = PCF (défaut R4A)
+    // world-per-texel of the demo (half_extents 4/1024),
+    // max_radius 8 texels. While the mode is PCF, params3 is not read by
+    // the PCF path (byte-to-byte no-regression proven by SHA-256).
+    s->shadow.params3[0] = 0.0f;   // mode 0 = PCF (R4A default)
     s->shadow.params3[1] = 0.01f;  // softness
     s->shadow.params3[2] = 0.0078125f; // monde_par_texel (2*4/1024)
     s->shadow.params3[3] = 8.0f;   // max_radius_texels
     s->stat_shadow_draws = 0u;
     s->stat_shadow_indices = 0u;
 
-    // R5 : défauts bloom — OFF par défaut (non-régression byte-à-byte des
-    // gates R3A/R4A/R4B prouvée par SHA-256 dans scripts/verify ; l'activation
-    // se fait par --bloom). Seuil 1.0 (seul le HDR > 1 glow), knee 0.5,
-    // intensité 1.0, poids 0.6 (demi) / 0.4 (quart), rayons 2 texels.
+    // R5: bloom defaults — OFF by default (byte-to-byte no-regression of the
+    // R3A/R4A/R4B gates proven by SHA-256 in scripts/verify; activation
+    // is done by --bloom). Threshold 1.0 (only HDR > 1 glows), knee 0.5,
+    // intensity 1.0, weights 0.6 (half) / 0.4 (quarter), radii 2 texels.
     s->bloom_enabled = 0;
     memset(&s->bloom, 0, sizeof(s->bloom));
     s->bloom.params[0] = 1.0f;   // threshold
     s->bloom.params[1] = 0.5f;   // knee
     s->bloom.params[2] = 1.0f;   // intensity
-    s->bloom.params2[0] = 0.6f;  // poids demi-résolution
-    s->bloom.params2[1] = 0.4f;  // poids quart de résolution
+    s->bloom.params2[0] = 0.6f;  // half-resolution weight
+    s->bloom.params2[1] = 0.4f;  // quarter-resolution weight
     s->bloom.params2[2] = 2.0f;  // rayon flou demi (texels)
     s->bloom.params2[3] = 2.0f;  // rayon flou quart (texels)
 }
 
 static void sang_gpu_reset_frame(SangGpu *s) {
     memset(&s->frame, 0, sizeof(s->frame));
-    // Identité column-major.
+    // Column-major identity.
     s->frame.view_proj[0] = 1.0f;
     s->frame.view_proj[5] = 1.0f;
     s->frame.view_proj[10] = 1.0f;
@@ -4687,8 +4687,8 @@ static void sang_gpu_init_state(SangGpu *s) {
     s->verts = (SangGpuVertex *)calloc((size_t)s->vert_cap, sizeof(SangGpuVertex));
     s->indices = (uint32_t *)calloc((size_t)s->index_cap, sizeof(uint32_t));
     s->materials = (SangGpuMaterial *)calloc((size_t)s->material_cap, sizeof(SangGpuMaterial));
-    // Matériau 0 par défaut : blanc diffus, pour qu'une soumission sans table de
-    // matériaux reste visible et que le buffer matériaux ne soit jamais vide.
+    // Material 0 by default: diffuse white, so that a submission without table of
+    // materials stays visible and that the material buffer is never empty.
     s->material_count = 1u;
     s->materials[0].base_color[0] = 1.0f;
     s->materials[0].base_color[1] = 1.0f;
@@ -4738,15 +4738,15 @@ uint64_t sang_gpu_detach(void) {
 }
 
 void sang_gpu_begin_frame(void) {
-    // Réinitialise la soumission de la frame (sommets, indices, meshes). La caméra,
-    // les matériaux et le clear persistent jusqu'à leur prochain set. La passe
-    // consomme aussi la soumission après chaque present : begin_frame est donc
-    // idempotent et optionnel si chaque frame présente exactement une fois.
+    // Resets the frame submission (vertices, indices, meshes). The camera,
+    // the materials and the clear persist until their next set. The pass
+    // also consumes the submission after each present: begin_frame is thus
+    // idempotent and optional if each frame presents exactly once.
     g_sang.vert_count = 0u;
     g_sang.index_count = 0u;
     g_sang.mesh_count = 0u;
-    // R2 : réinitialise les instances et les palettes stagées. CONTRAIREMENT à la
-    // soumission R1, la passe NE consomme pas les instances R2 (sinon le debug
+    // R2: resets the instances and staged palettes. UNLIKE the
+    // R1 submission, the pass does NOT consume the R2 instances (otherwise the debug
     // readback après present ne retrouverait plus la frame dessinée) : le chemin
     // R2 EXIGE un begin_frame par frame — documenté dans sang/gpu_skin.blood.
     for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
