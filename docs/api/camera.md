@@ -92,3 +92,9 @@ let ortho = orbit_to_ortho(cam) // -> gpu_set_camera_ortho, picking, HUD project
 
 `iso_camera` (ortho_camera.blood) remains the convenience constructor for
 classic iso (direction (1,1,1)); the dynamic path is `orbit_camera`.
+Everything that assumed a fixed angle already derives from the current
+camera: ground basis and picking (current VP), billboards via
+`gpu_fx_set_camera(view_dir, ...)`, fog via `gpu_env_set_view_dir`, shadow
+via `gpu_shadow_light_vp(target, dir, ...)`, SSAO via depth + inverse VP.
+`render_rigged_scene_png` (glb_render.blood) keeps its own iso preview
+camera (headless utility, outside gameplay).
