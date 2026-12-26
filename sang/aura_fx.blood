@@ -1,0 +1,244 @@
+/// SANG — émetteurs d aura génériques : trajets lumineux, émetteurs attachés
+/// à un os, éventails de rayons, éclats tombants, anneaux et lignes au sol,
+/// budget global de particules. API purement visuelle et déterministe :
+/// mêmes entrées → mêmes sprites, aucune source aléatoire, aucun nom de jeu.
+/// La distorsion d image est volontairement absente : une passe de réfraction
+/// plein écran coûterait plus cher que toute la passe FX sur le GPU cible ;
+/// le tremblement d air se fait avec des sprites fins (fx_emit_fan).
+namespace sang
+
+/// Budget global de sprites partagé entre émetteurs sur une frame.
+/// Se prélève via fx_budget_take, borné par le restant.
+pub struct FxBudget {
+    pub remaining: u64
+}
+
+/// Nouveau budget de cap slots.
+pub fn fx_budget(cap: u64) -> FxBudget {
+    FxBudget { remaining: cap }
+}
+
+/// Préleve want slots (borné par le restant) ; retourne le nombre accordé.
+pub fn fx_budget_take(mut b: FxBudget, want: u64) -> u64 {
+    let n = std.num.min<u64>(want, b.remaining)
+    b.remaining = b.remaining - n
+    n
+}
+
+/// Longueur d arc totale d une polyligne (0 si moins de 2 points).
+pub fn fx_path_length(points: [math.Vec3]) -> f32 {
+    if points.len() < 2u64 { return 0.0f32 }
+    let total = 0.0f32
+    for i in 1..points.len() {
+        total += std.f32.sqrt(points[i].sub(points[i - 1u64]).length_sq())
+    }
+    total
+}
+
+/// Point à distance d le long de la polyligne, clampé aux extrémités.
+pub fn fx_path_sample(points: [math.Vec3], d: f32) -> math.Vec3 {
+    if points.len() == 0u64 { return math.Vec3.ZERO }
+    if points.len() == 1u64 { return points[0u64] }
+    let remaining = d
+    let last = points.len() - 1u64
+    for i in 1..points.len() {
+        let a = points[i - 1u64]
+        let b = points[i]
+        let seg = b.sub(a)
+        let len = std.f32.sqrt(seg.length_sq())
+        if remaining <= len || i == last {
+            if len <= 0.000001f32 { return b }
+            let t = std.f32.clamp(remaining / len, 0.0f32, 1.0f32)
+            return a.lerp(b, t)
+        }
+        remaining = remaining - len
+    }
+    points[last]
+}
+
+/// Tangente normalisée du segment courant à distance d (ZERO si dégénéré).
+pub fn fx_path_tangent(points: [math.Vec3], d: f32) -> math.Vec3 {
+    if points.len() < 2u64 { return math.Vec3.ZERO }
+    let remaining = d
+    let last = points.len() - 1u64
+    for i in 1..points.len() {
+        let a = points[i - 1u64]
+        let b = points[i]
+        let seg = b.sub(a)
+        let len = std.f32.sqrt(seg.length_sq())
+        if remaining <= len || i == last {
+            if len <= 0.000001f32 { return math.Vec3.ZERO }
+            return seg.scale(1.0f32 / len)
+        }
+        remaining = remaining - len
+    }
+    math.Vec3.ZERO
+}
+
+/// Impulsion lumineuse le long d un trajet : jusqu à count sprites fins entre
+/// la tête (distance head) et head - tail, alignés sur la tangente
+/// (orientation DIRECTIONAL, forme SPARK). La tête est plus lumineuse que la
+/// queue. Déterministe, borné par le budget. Retourne le nombre émis.
+pub fn fx_emit_path_pulse(mut out: Vec<FxSprite>, mut budget: FxBudget, points: [math.Vec3], head: f32, tail: f32, count: u64, color: math.Vec3, half_w: f32, half_l: f32, alpha: f32, seed: f32) -> u64 {
+    let n = fx_budget_take(mut budget, count)
+    if n == 0u64 || points.len() < 2u64 { return 0u64 }
+    let total = fx_path_length(points)
+    if total <= 0.0001f32 { return 0u64 }
+    let h = std.f32.clamp(head, 0.0f32, total)
+    let t0 = std.f32.max(0.0f32, h - std.f32.max(0.0f32, tail))
+    let emitted = 0u64
+    for i in 0..n {
+        let f = if n <= 1u64 { 1.0f32 } else { i.to_f32() / (n - 1u64).to_f32() }
+        let d = t0 + (h - t0) * f
+        let p = fx_path_sample(points, d)
+        let dir0 = fx_path_tangent(points, d)
+        let dir = if dir0.length_sq() > 0.0001f32 { dir0 } else { math.Vec3.Y }
+        let fade = 0.30f32 + 0.70f32 * f
+        out.push(FxSprite {
+            position: p,
+            half_size: math.Vec2.new(half_w, half_l * (0.55f32 + 0.45f32 * f)),
+            rotation: 0.0f32,
+            color: color,
+            alpha: alpha * fade,
+            shape: FX_SHAPE_SPARK,
+            seed: seed + i.to_f32() * 0.17f32,
+            orientation: FX_ORIENT_DIRECTIONAL,
+            direction: dir,
+        })
+        emitted += 1u64
+    }
+    emitted
+}
+
+/// Point monde attaché à un os : model_m × node_world[node] × local.
+/// Hors bornes → repli explicite sur model_m seul (pas de trap).
+pub fn fx_bone_point(model_m: math.Mat4, pose: GlbPose, node: u64, local: math.Vec3) -> math.Vec3 {
+    if node >= pose.node_world.len() { return model_m.transform_point3(local) }
+    model_m.transform_point3(pose.node_world[node].transform_point3(local))
+}
+
+/// Émetteur orbital attaché à un os : count sprites sur un cercle horizontal
+/// de rayon radius autour du point d attache (os node, offset local),
+/// phase = time × speed + seed. Déterministe, borné par le budget.
+pub fn fx_emit_bone_orbit(mut out: Vec<FxSprite>, mut budget: FxBudget, model_m: math.Mat4, pose: GlbPose, node: u64, local: math.Vec3, time: f32, speed: f32, radius: f32, count: u64, color: math.Vec3, size: f32, alpha: f32, shape: u32, seed: f32) -> u64 {
+    let n = fx_budget_take(mut budget, count)
+    if n == 0u64 { return 0u64 }
+    let c = fx_bone_point(model_m, pose, node, local)
+    let emitted = 0u64
+    for i in 0..n {
+        let ang = time * speed + seed + i.to_f32() * 6.2831853f32 / n.to_f32()
+        let bob = 0.03f32 * std.f32.sin(time * 2.1f32 + i.to_f32() * 2.4f32 + seed)
+        out.push(FxSprite {
+            position: math.Vec3 { x: c.x + std.f32.cos(ang) * radius, y: c.y + bob, z: c.z + std.f32.sin(ang) * radius },
+            half_size: math.Vec2.new(size, size),
+            rotation: ang,
+            color: color,
+            alpha: alpha,
+            shape: shape,
+            seed: seed + i.to_f32() * 0.31f32,
+            orientation: FX_ORIENT_BILLBOARD,
+            direction: math.Vec3.ZERO,
+        })
+        emitted += 1u64
+    }
+    emitted
+}
+
+/// Éclats qui se détachent d un point et tombent : count sprites dont l âge
+/// cycle (âge = fract(time / cadence + phase)), dérive latérale déterministe
+/// puis chute accélérée, fondu entrée/sortie. Déterministe, borné par le
+/// budget. Retourne le nombre émis.
+pub fn fx_emit_falling_shards(mut out: Vec<FxSprite>, mut budget: FxBudget, origin: math.Vec3, time: f32, cadence: f32, count: u64, fall: f32, drift: f32, color: math.Vec3, half_w: f32, half_l: f32, alpha: f32, shape: u32, seed: f32) -> u64 {
+    let n = fx_budget_take(mut budget, count)
+    if n == 0u64 || cadence <= 0.0001f32 { return 0u64 }
+    let emitted = 0u64
+    for i in 0..n {
+        let fi = i.to_f32()
+        let phase = fx_hash2(seed + fi * 1.37f32, fi * 0.71f32 + seed * 0.3f32)
+        let cyc = time / cadence + phase
+        let age = cyc - std.f32.floor(cyc)
+        let fin = std.f32.clamp(age / 0.12f32, 0.0f32, 1.0f32)
+        let fout = std.f32.clamp((1.0f32 - age) / 0.55f32, 0.0f32, 1.0f32)
+        let fade = fin * fout
+        let ang = phase * 6.2831853f32
+        let dx = std.f32.cos(ang) * drift * age
+        let dz = std.f32.sin(ang) * drift * age
+        let y = origin.y - fall * age * age
+        let vel = math.Vec3 { x: std.f32.cos(ang) * drift, y: -2.0f32 * fall * age, z: std.f32.sin(ang) * drift }
+        let dir = if vel.length_sq() > 0.0001f32 { vel.normalize_or_zero() } else { math.Vec3 { x: 0.0f32, y: -1.0f32, z: 0.0f32 } }
+        let py = if y < 0.03f32 { 0.03f32 } else { y }
+        out.push(FxSprite {
+            position: math.Vec3 { x: origin.x + dx, y: py, z: origin.z + dz },
+            half_size: math.Vec2.new(half_w, half_l),
+            rotation: ang + age * 2.4f32,
+            color: color,
+            alpha: alpha * fade,
+            shape: shape,
+            seed: seed + fi * 0.23f32,
+            orientation: FX_ORIENT_DIRECTIONAL,
+            direction: dir,
+        })
+        emitted += 1u64
+    }
+    emitted
+}
+
+/// Éventail de rayons fins depuis un point : count sprites DIRECTIONAL dont la
+/// direction balaie l arc [ang0, ang1] dans le plan (axis_u, axis_v), longueur
+/// interpolée len0..len1, battement flap piloté par time. Sert aux ailes,
+/// couronnes et éventails lumineux. Déterministe, borné par le budget.
+pub fn fx_emit_fan(mut out: Vec<FxSprite>, mut budget: FxBudget, origin: math.Vec3, axis_u: math.Vec3, axis_v: math.Vec3, ang0: f32, ang1: f32, len0: f32, len1: f32, time: f32, flap: f32, count: u64, color: math.Vec3, half_w: f32, alpha: f32, seed: f32) -> u64 {
+    let n = fx_budget_take(mut budget, count)
+    if n == 0u64 { return 0u64 }
+    let emitted = 0u64
+    for i in 0..n {
+        let f = if n <= 1u64 { 0.5f32 } else { i.to_f32() / (n - 1u64).to_f32() }
+        let a = ang0 + (ang1 - ang0) * f + flap * std.f32.sin(time * 2.3f32 + seed + i.to_f32() * 1.7f32)
+        let dir = axis_u.scale(std.f32.cos(a)).add(axis_v.scale(std.f32.sin(a)))
+        let dl = std.f32.sqrt(dir.length_sq())
+        let dirn = if dl > 0.0001f32 { dir.scale(1.0f32 / dl) } else { axis_u }
+        let len = len0 + (len1 - len0) * f
+        out.push(FxSprite {
+            position: origin.add(dirn.scale(len * 0.5f32)),
+            half_size: math.Vec2.new(half_w, len * 0.5f32),
+            rotation: 0.0f32,
+            color: color,
+            alpha: alpha * (0.55f32 + 0.45f32 * f),
+            shape: FX_SHAPE_SPARK,
+            seed: seed + i.to_f32() * 0.29f32,
+            orientation: FX_ORIENT_DIRECTIONAL,
+            direction: dirn,
+        })
+        emitted += 1u64
+    }
+    emitted
+}
+
+/// Anneau au sol fin (décalque RING) — constructeur pur. y = hauteur du sol
+/// (le moteur ajoute son decal_offset).
+pub fn fx_ground_ring(x: f32, y: f32, z: f32, radius: f32, rotation: f32, color: math.Vec3, alpha: f32, seed: f32) -> FxDecal {
+    FxDecal {
+        position: math.Vec3 { x: x, y: y, z: z },
+        half_size: math.Vec2.new(radius, radius),
+        rotation: rotation,
+        color: color,
+        alpha: alpha,
+        shape: FX_DECAL_RING,
+        fill: 1.0f32,
+        seed: seed,
+    }
+}
+
+/// Ligne au sol (décalque LINE : fissure, ligne de vitesse) — constructeur pur.
+pub fn fx_ground_line(x: f32, y: f32, z: f32, half_len: f32, half_w: f32, rotation: f32, color: math.Vec3, alpha: f32, seed: f32) -> FxDecal {
+    FxDecal {
+        position: math.Vec3 { x: x, y: y, z: z },
+        half_size: math.Vec2.new(half_len, half_w),
+        rotation: rotation,
+        color: color,
+        alpha: alpha,
+        shape: FX_DECAL_LINE,
+        fill: 1.0f32,
+        seed: seed,
+    }
+}
