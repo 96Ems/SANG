@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -132,18 +133,26 @@ typedef struct {
     uint32_t pad;            // 44
 } SangGpuModelMaterial;      // 48 octets
 
-// Instance R2 : 96 octets. model est appliqué APRÈS le skinning (T*R*S du
+// Instance R2 : 144 octets. model est appliqué APRÈS le skinning (T*R*S du
 // ModelTransform Blood) ; palette_base indexe la palette globale de joints.
+// fx (R12) : effets par instance, 12 flottants = 3 vec4 WGSL.
+//   fx[0..4]  = (mode, cut_y, band_w, grid_freq)
+//   fx[4..8]  = (dark_mix, scan_r, scan_g, scan_b)
+//   fx[8..12] = (edge_r, edge_g, edge_b, pad)
+// mode 0 = aucun effet (défaut memset) ; mode 1 = reconstruction (découpe par
+// hauteur + bande de balayage + grille d aretes, sans transparence).
 typedef struct {
     float model[16];         // 0..64   mat4 column-major
     float tint[4];           // 64..80  (linéaire RGBA)
     uint32_t palette_base;   // 80      première matrice de la palette de CETTE instance
     uint32_t pad[3];         // 84..96
-} SangGpuInstance;           // 96 octets
+    float fx[12];            // 96..144 effets par instance (0 = aucun)
+} SangGpuInstance;           // 144 octets
 
 _Static_assert(sizeof(SangGpuSkinVertex) == 96u, "SangGpuSkinVertex must stay 96 bytes");
 _Static_assert(sizeof(SangGpuModelMaterial) == 48u, "SangGpuModelMaterial must stay 48 bytes");
-_Static_assert(sizeof(SangGpuInstance) == 96u, "SangGpuInstance must stay 96 bytes");
+_Static_assert(sizeof(SangGpuInstance) == 144u, "SangGpuInstance must stay 144 bytes");
+_Static_assert(offsetof(SangGpuInstance, fx) == 96u, "instance fx offset");
 _Static_assert(offsetof(SangGpuSkinVertex, normal) == 16u, "skin normal offset");
 _Static_assert(offsetof(SangGpuSkinVertex, uv) == 32u, "skin uv offset");
 _Static_assert(offsetof(SangGpuSkinVertex, joints) == 48u, "skin joints offset");
@@ -182,6 +191,11 @@ _Static_assert(offsetof(SangGpuInstance, palette_base) == 80u, "instance palette
 #define SANG_GPU_SHADOW_SIZE_MAX 4096u
 
 #define SANG_GPU_MAX_LIGHTS 64u
+#define SANG_GPU_VOL_RES 128u
+#define SANG_GPU_VOL_LAYERS 12u
+#define SANG_GPU_VOL_MAX_LIGHTS 256u
+#define SANG_GPU_VOL_MAX_BOXES 512u
+#define SANG_GPU_VOL_CAP 4.0f
 #define SANG_GPU_GBUF_COUNT 3u
 
 // Lumière directe : 64 octets (4 vec4). Conventions :
@@ -198,7 +212,13 @@ typedef struct {
     float params[4];          // 48..64  x = type, y = cos_outer, z = enabled, w = pad
 } SangGpuLight;               // 64 octets
 
-// Uniforme de la passe deferred : 144 octets.
+// Boite d occlusion pour le bake R21 : AABB monde (min/max + pad).
+typedef struct {
+    float bmin[4];
+    float bmax[4];
+} SangGpuBox;                // 32 octets
+
+// Uniforme de la passe deferred : 256 octets (144 R3A + 112 volume R21).
 typedef struct {
     float inv_view_proj[16]; // 0..64    inverse view-projection (reconstruction position monde)
     float eye[4];            // 64..80   xyz œil + pad
@@ -206,7 +226,14 @@ typedef struct {
     float clear_color[4];    // 96..112  fond linéaire (pixels sans géométrie, SANS tonemap)
     float params[4];         // 112..128 x = exposition, y = tonemap (0 = ACES), z = debug_view, w = light_count
     float params2[4];        // 128..144 x = largeur px, y = hauteur px, z = near, w = far (vues debug depth 3=persp/7=ortho)
-} SangGpuDeferred;           // 144 octets
+    float vol_xform[4];   // 144..160 xyz = origine monde du volume, w = pad (R21)
+    float vol_inv[4];      // 160..176 xyz = 1/taille (x, hauteur, z), w = offset normale anti-fuite
+    float vol_gain[4];     // 176..192 gain live de chaque groupe de lampes
+    float vol_col0[4];     // 192..208 rgb groupe 0, w = wrap (part ambient directionnelle)
+    float vol_col1[4];     // 208..224 rgb groupe 1, w = enabled
+    float vol_col2[4];     // 224..240 rgb groupe 2, w = pad
+    float vol_col3[4];     // 240..256 rgb groupe 3, w = pad
+} SangGpuDeferred;           // 256 octets (144 R3A + 112 R21)
 
 // R4A : params de la shadow map directionnelle (uniform lighting/composite).
 // light_vp est calculée côté Blood (math.Mat4.look_at_rh + orthographic_rh_zo,
@@ -232,7 +259,7 @@ _Static_assert(sizeof(SangGpuShadow) == 112u, "SangGpuShadow must stay 112 bytes
 _Static_assert(offsetof(SangGpuShadow, params) == 64u, "shadow params offset");
 _Static_assert(offsetof(SangGpuShadow, params2) == 80u, "shadow params2 offset");
 _Static_assert(offsetof(SangGpuShadow, params3) == 96u, "shadow params3 offset (R4B)");
-_Static_assert(sizeof(SangGpuDeferred) == 144u, "SangGpuDeferred must stay 144 bytes");
+_Static_assert(sizeof(SangGpuDeferred) == 256u, "SangGpuDeferred must stay 256 bytes (144 R3A + 112 R21)");
 _Static_assert(offsetof(SangGpuLight, dir_cone) == 16u, "light dir_cone offset");
 _Static_assert(offsetof(SangGpuLight, color_intensity) == 32u, "light color offset");
 _Static_assert(offsetof(SangGpuLight, params) == 48u, "light params offset");
@@ -241,6 +268,13 @@ _Static_assert(offsetof(SangGpuDeferred, ambient) == 80u, "deferred ambient offs
 _Static_assert(offsetof(SangGpuDeferred, clear_color) == 96u, "deferred clear offset");
 _Static_assert(offsetof(SangGpuDeferred, params) == 112u, "deferred params offset");
 _Static_assert(offsetof(SangGpuDeferred, params2) == 128u, "deferred params2 offset");
+_Static_assert(offsetof(SangGpuDeferred, vol_xform) == 144u, "deferred vol_xform offset (R21)");
+_Static_assert(offsetof(SangGpuDeferred, vol_inv) == 160u, "deferred vol_inv offset (R21)");
+_Static_assert(offsetof(SangGpuDeferred, vol_gain) == 176u, "deferred vol_gain offset (R21)");
+_Static_assert(offsetof(SangGpuDeferred, vol_col0) == 192u, "deferred vol_col0 offset (R21)");
+_Static_assert(offsetof(SangGpuDeferred, vol_col1) == 208u, "deferred vol_col1 offset (R21)");
+_Static_assert(offsetof(SangGpuDeferred, vol_col2) == 224u, "deferred vol_col2 offset (R21)");
+_Static_assert(offsetof(SangGpuDeferred, vol_col3) == 240u, "deferred vol_col3 offset (R21)");
 
 // ---------------------------------------------------------------------------
 // Types R5 (bloom HDR dans le pre-pass, DÉSACTIVÉ par défaut) : config stagée
@@ -434,6 +468,7 @@ _Static_assert(offsetof(SangGpuSsaoFrame, params3) == 160u, "ssao params3 offset
 #define SANG_GPU_ERR_FX 18u          // R9 : FX/découpe demandés hors HDR ou init GPU échouée
 #define SANG_GPU_ERR_FX_CAPACITY 19u // R9 : budget FX dépassé (rejet explicite)
 #define SANG_GPU_ERR_OFFSCREEN 20u   // R10 : capture hors écran impossible (taille/état/readback)
+#define SANG_GPU_ERR_BAKE 21u          // R21 : bake du volume de lumiere echoue
 
 // Layouts GPU 64 octets (4 vec4), partagés C/Blood/BGSL.
 typedef struct {
@@ -551,7 +586,7 @@ typedef struct {
 #define SANG_GPU_MAX_INDICES (8u * 1024u * 1024u)
 
 // Budgets R2.
-#define SANG_GPU_MAX_MODELS 128u           // modèles GPU persistants simultanés
+#define SANG_GPU_MAX_MODELS 192u           // modèles GPU persistants simultanés (R12)
 #define SANG_GPU_MAX_INSTANCES 256u        // instances par modèle et par frame
 #define SANG_GPU_MAX_PALETTE (16384u)      // matrices de joints globales (1 Mio)
 #define SANG_GPU_MAX_MODEL_VERTS (4u * 1024u * 1024u)
@@ -598,6 +633,7 @@ typedef struct {
     // Staging des instances de la frame courante (begin_frame remet à zéro).
     SangGpuInstance *cpu_instances;
     uint64_t instance_count, instance_cap;
+    int has_xray;
     // R6 : configuration de slots de textures (upload_model_ex). cpu_mat_slots
     // a material_count entrées (SANG_GPU_TEX_SLOT_NONE si aucune config) ;
     // cpu_slot_textures a slot_textures_count ids générationnels résolus à
@@ -710,6 +746,7 @@ typedef struct {
     float fx_soft_distance;
     float fx_decal_offset;
     int fx_cutout_enabled;
+    int fx_xray;
     float fx_cutout_focus[3];
     float fx_cutout_radius_px;
     float fx_cutout_softness_px;
@@ -808,6 +845,29 @@ typedef struct {
     WGPUBuffer lights_buf;
     WGPUBindGroup deferred_bg0;
     WGPUBindGroup deferred_bg1;
+    // R21 : volume de lumiere bakee (2 textures tableau 2D 128x128, 12 couches).
+    WGPUTexture vol_w_tex;
+    WGPUTextureView vol_w_view;
+    WGPUTexture vol_d_tex;
+    WGPUTextureView vol_d_view;
+    WGPUSampler vol_sampler;
+    WGPUShaderModule vol_shader;
+    WGPUBindGroupLayout vol_bgl;
+    WGPUPipelineLayout vol_pl;
+    WGPURenderPipeline vol_pipeline;
+    WGPUBuffer vol_uni_buf;
+    WGPUBuffer vol_lights_buf;
+    WGPUBuffer vol_boxes_buf;
+    WGPUBindGroup vol_bg;
+    WGPUTextureView vol_layer_w[SANG_GPU_VOL_LAYERS];
+    WGPUTextureView vol_layer_d[SANG_GPU_VOL_LAYERS];
+    float vol_ox, vol_oy, vol_oz, vol_isx, vol_isy, vol_isz, vol_noff;
+    float vol_gain[4];
+    float vol_col[4][3];
+    float vol_wrap;
+    float vol_last_ms;
+    uint32_t vol_enabled;
+    uint32_t vol_measure;
     WGPURenderPipeline r1_gbuf_pipeline; // geometry R1 → G-buffer (entry fs_gbuffer)
     WGPURenderPipeline r2_gbuf_pipeline; // geometry R2 → G-buffer (entry fs_gbuffer)
     // R3A révisé (review) : image hdr_color HDR linéaire persistée entre la
@@ -1021,6 +1081,17 @@ typedef struct {
     WGPUPipelineLayout r1_cutout_pl, r1_cutout_tex_pl, r2_cutout_pl;
     WGPURenderPipeline r1_gbuf_cutout_pipeline, r1_gbuf_cutout_tex_pipeline, r2_gbuf_cutout_pipeline;
 
+    // ---- XRAY : silhouette masquee (mode fx 7), passe a profondeur inversee ----
+    int xray_enabled;
+    float xray_color[3];
+    float xray_params[4];
+    WGPUBindGroupLayout xray_bgl;
+    WGPUBindGroup xray_bg;
+    WGPUBuffer xray_uni_buf;
+    WGPUPipelineLayout xray_pl;
+    WGPUShaderModule xray_shader;
+    WGPURenderPipeline r2_gbuf_xray_pipeline;
+
     // ---- R6 GPU (textures baseColor, DÉSACTIVÉ par défaut) ----
     // Créés paresseusement au premier pre-pass avec tex_enabled (init_tex),
     // puis les objets GPU des textures au fur et à mesure des draws qui les
@@ -1063,9 +1134,21 @@ typedef struct {
     uint64_t r1_tex_bg_tex_generation;
     uint64_t r1_tex_bg_material_count;
 #endif
+    uint64_t pipelines_created;
 } SangGpu;
 
+// Compteur de pipelines : toute création passe par ce wrapper pour que les
+// tests vérifient qu aucun pipeline n est créé au premier usage en jeu.
+static WGPURenderPipeline sang_gpu_counted_pipeline(SangGpu *s, WGPUDevice dev,
+                                                    const WGPURenderPipelineDescriptor *desc) {
+    WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(dev, desc);
+    if (p) s->pipelines_created += 1uLL;
+    return p;
+}
+
 static SangGpu g_sang;
+static int sang_gpu_ensure_vol(SangGpu *s);
+static void sang_gpu_apply_vol_uniform(SangGpu *s);
 
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
                               uint32_t width, uint32_t height, uint32_t target_format);
@@ -1090,6 +1173,7 @@ static int sang_gpu_ensure_bloom(SangGpu *s, uint32_t w, uint32_t h);
 // init_gpu/init_skin et le pre-pass).
 static WGPUShaderModule sang_gpu_make_module2(WGPUDevice dev, const char *prefix, const char *src);
 static char *sang_gpu_concat4(const char *a, const char *b, const char *c, const char *d);
+static char *sang_gpu_concat5(const char *a, const char *b, const char *c, const char *d, const char *e);
 static int sang_gpu_init_tex(SangGpu *s);
 static void sang_gpu_release_tex(SangGpu *s);
 static int sang_gpu_ensure_texture_gpu(SangGpu *s, SangGpuTexture *t);
@@ -1195,8 +1279,14 @@ static const char SANG_GPU_R1_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    let spec_power = 8.0 + 120.0 * (1.0 - rough);\n"
-    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough);\n"
+    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
+    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
+
+    "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
+
+    "    let spec_power = 8.0 + 120.0 * (1.0 - rough_aa);\n"
+    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough_aa);\n"
     "    let lit = m.base_color.rgb * (ambient + (1.0 - ambient) * ndl)\n"
     "        + m.emissive.rgb + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
@@ -1271,7 +1361,10 @@ static const char SANG_GPU_SKIN_COMMON_WGSL[] =
     "    pad0: u32,\n"
     "    pad1: u32,\n"
     "    pad2: u32,\n"
-    "};\n"                          // 96
+    "    fx0: vec4<f32>,\n"         // 96..112 (mode, cut_y, band_w, grid_freq)
+    "    fx1: vec4<f32>,\n"         // 112..128 (dark_mix, scan rgb)
+    "    fx2: vec4<f32>,\n"         // 128..144 (edge rgb, pad)
+    "};\n"                          // 144
     "struct Frame {\n"
     "    view_proj: mat4x4<f32>,\n"
     "    eye: vec4<f32>,\n"
@@ -1342,6 +1435,9 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "    @location(2) uv: vec2<f32>,\n"
     "    @location(3) @interpolate(flat) mat_ix: u32,\n"
     "    @location(4) tint: vec4<f32>,\n"
+    "    @location(5) @interpolate(flat) fx0: vec4<f32>,\n"
+    "    @location(6) @interpolate(flat) fx1: vec4<f32>,\n"
+    "    @location(7) @interpolate(flat) fx2: vec4<f32>,\n"
     "};\n"
     "@vertex\n"
     "fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {\n"
@@ -1361,6 +1457,9 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "    out.uv = v.uv;\n"
     "    out.mat_ix = v.mat_pad.x;\n"
     "    out.tint = inst.tint;\n"
+    "    out.fx0 = inst.fx0;\n"
+    "    out.fx1 = inst.fx1;\n"
+    "    out.fx2 = inst.fx2;\n"
     "    return out;\n"
     "}\n"
     "struct FIn {\n"
@@ -1369,6 +1468,9 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "    @location(2) uv: vec2<f32>,\n"
     "    @location(3) @interpolate(flat) mat_ix: u32,\n"
     "    @location(4) tint: vec4<f32>,\n"
+    "    @location(5) @interpolate(flat) fx0: vec4<f32>,\n"
+    "    @location(6) @interpolate(flat) fx1: vec4<f32>,\n"
+    "    @location(7) @interpolate(flat) fx2: vec4<f32>,\n"
     "    @builtin(front_facing) front: bool,\n"
     "};\n"
     "fn skin_glow_emissive(base: vec3<f32>, flags: u32, pad: u32, pos: vec3<f32>, t: f32) -> vec3<f32> {\n"
@@ -1381,6 +1483,39 @@ static const char SANG_GPU_SKIN_RENDER_HEAD_WGSL[] =
     "        return base * (0.18 + 0.82 * flow * flow);\n"
     "    }\n"
     "    return base * (1.0 + 0.32 * sin(t * 24.0 + ph));\n"
+    "}\n"
+    "struct FxOut { base: vec3<f32>, glow: vec3<f32> };\n"
+    "fn apply_instance_fx(base: vec3<f32>, glow: vec3<f32>, wp: vec3<f32>, fx0: vec4<f32>, fx1: vec4<f32>, fx2: vec4<f32>, t: f32) -> FxOut {\n"
+    "    var out: FxOut;\n"
+    "    out.base = base;\n"
+    "    out.glow = glow;\n"
+    "    let mode = u32(fx0.x + 0.5);\n"
+    "    if (mode == 0u) { return out; }\n"
+    "    if (mode == 7u) { return out; } // XRAY : silhouette masquee, dessinee par fs_gbuffer_xray\n"
+    "    let cut = fx0.y;\n"
+    "    let band_w = max(fx0.z, 0.01);\n"
+    "    let freq = max(fx0.w, 0.01);\n"
+    "    let dark_mix = clamp(fx1.x, 0.0, 1.0);\n"
+    "    let scan = fx1.yzw;\n"
+    "    let edge = fx2.xyz;\n"
+    "    // fx2.w : multiplicateur global de l emissif du dessus (1.0 si <= 0),\n"
+    "    // attenue le premier plan sans toucher au bas fini ni au volume sombre.\n"
+    "    let fk = select(1.0, fx2.w, fx2.w > 0.0);\n"
+    "    if (wp.y < cut) { return out; }\n"
+    "    if (wp.y < cut + band_w) {\n"
+    "        let k = 1.0 - (wp.y - cut) / band_w;\n"
+    "        out.glow = (glow + scan * (0.5 + 1.7 * k * k)) * fk;\n"
+    "        return out;\n"
+    "    }\n"
+    "    out.base = mix(base, vec3<f32>(0.02, 0.03, 0.05), dark_mix);\n"
+    "    let gx = abs(fract(wp.x * freq) - 0.5);\n"
+    "    let gy = abs(fract(wp.y * freq) - 0.5);\n"
+    "    let gz = abs(fract(wp.z * freq) - 0.5);\n"
+    "    var grid = 0.0;\n"
+    "    if (gx > 0.46 || gy > 0.46 || gz > 0.46) { grid = 1.0; }\n"
+    "    let pulse = 0.75 + 0.25 * sin(t * 2.0 + wp.y * 0.7);\n"
+    "    out.glow = (glow + edge * (grid * pulse)) * fk;\n"
+    "    return out;\n"
     "}\n";
 
 static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
@@ -1405,13 +1540,20 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    let spec_power = 8.0 + 120.0 * (1.0 - rough);\n"
-    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough);\n"
+    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
+    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
+
+    "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
+
+    "    let spec_power = 8.0 + 120.0 * (1.0 - rough_aa);\n"
+    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough_aa);\n"
     "    let base = m.base_color * in.tint;\n"
     "    let emis = m.emissive * in.tint;\n"
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
-    "    let lit = base.rgb * (ambient + (1.0 - ambient) * ndl)\n"
-    "        + glow + vec3<f32>(spec * 0.25);\n"
+    "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
+    "    let lit = fxr.base * (ambient + (1.0 - ambient) * ndl)\n"
+    "        + fxr.glow + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
     // R3A : seconde entrée fragment du module skin — écrit le G-buffer deferred.
@@ -1434,10 +1576,56 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    let base = m.base_color * in.tint;\n"
     "    let emis = m.emissive * in.tint;\n"
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
+    "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
     "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
-    "    out.g1 = vec4<f32>(base.rgb, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(glow, f32(m.flags));\n"
+    "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
+    "    out.g2 = vec4<f32>(fxr.glow, f32(m.flags));\n"
+    "    return out;\n"
+    "}\n";
+
+// ---------------------------------------------------------------------------
+// WGSL XRAY — silhouette masquee (mode fx 7). Redessinee dans la passe
+// G-buffer avec test de profondeur INVERSE (Greater, sans ecriture) et fusion
+// additive sur la seule cible emissive g2 (g0/g1 en writeMask None) : seuls
+// les fragments CACHES par un decor passent, la partie visible reste normale.
+// Grille stable a l'ecran, contour par Fresnel, balayage lent d'une ligne de
+// scan. Parametres globaux dans xray (group 2) ; opacite/densite par instance
+// dans fx0.y / fx0.z (mode 7, pose par sang_gpu_submit_instance_fx).
+// ---------------------------------------------------------------------------
+static const char SANG_GPU_XRAY_FS_WGSL[] =
+    "struct XrayParams {\n"
+    "    color: vec4<f32>,\n"
+    "    params: vec4<f32>,\n"
+    "    params2: vec4<f32>,\n"
+    "};\n"
+    "@group(2) @binding(0) var<uniform> xray: XrayParams;\n"
+    "@fragment\n"
+    "fn fs_gbuffer_xray(in: FIn, @builtin(position) pf: vec4<f32>) -> GOut {\n"
+    "    var out: GOut;\n"
+    "    out.g0 = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n"
+    "    out.g1 = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n"
+    "    out.g2 = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n"
+    "    if (xray.color.w < 0.5) { return out; }\n"
+    "    let mode = u32(in.fx0.x + 0.5);\n"
+    "    if (mode != 7u) { return out; }\n"
+    "    let op = clamp(in.fx0.y, 0.0, 1.0);\n"
+    "    if (op <= 0.004) { return out; }\n"
+    "    let dens = max(in.fx0.z, 0.05);\n"
+    "    let pitch = max(2.0, xray.params.x / dens);\n"
+    "    let gx = abs(fract(pf.x / pitch) - 0.5);\n"
+    "    let gy = abs(fract(pf.y / pitch) - 0.5);\n"
+    "    let line = smoothstep(0.38, 0.47, max(gx, gy));\n"
+    "    var n = in.normal;\n"
+    "    let nl = length(n);\n"
+    "    if (nl > 0.0001) { n = n / nl; } else { n = vec3<f32>(0.0, 1.0, 0.0); }\n"
+    "    let v = normalize(frame.eye.xyz - in.world_pos);\n"
+    "    let fres = pow(1.0 - abs(dot(n, v)), max(xray.params2.z, 0.5));\n"
+    "    let scan_y = fract(xray.params.w * xray.params.y) * xray.params2.y;\n"
+    "    let scan = 1.0 - smoothstep(0.0, 24.0, abs(pf.y - scan_y));\n"
+    "    let pattern = clamp(line * 0.95 + fres * xray.params.z + scan * 0.40, 0.0, 1.0) * op;\n"
+    "    out.g1 = vec4<f32>(0.0, 0.0, 0.0, pattern);\n"
+    "    out.g2 = vec4<f32>(xray.color.rgb * pattern, 0.0);\n"
     "    return out;\n"
     "}\n";
 
@@ -1519,8 +1707,14 @@ static const char SANG_GPU_R1_TEX_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    let spec_power = 8.0 + 120.0 * (1.0 - rough);\n"
-    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough);\n"
+    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
+    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
+
+    "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
+
+    "    let spec_power = 8.0 + 120.0 * (1.0 - rough_aa);\n"
+    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough_aa);\n"
     "    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);\n"
     "    let lit = (m.base_color.rgb * tex) * (ambient + (1.0 - ambient) * ndl)\n"
     "        + m.emissive.rgb + vec3<f32>(spec * 0.25);\n"
@@ -1571,14 +1765,21 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let ambient = clamp(frame.params.x, 0.0, 1.0);\n"
     "    let rough = clamp(m.roughness, 0.0, 1.0);\n"
     "    let h = normalize(l + v);\n"
-    "    let spec_power = 8.0 + 120.0 * (1.0 - rough);\n"
-    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough);\n"
+    "    // Anticrénelage spéculaire (R13) : élargir la rugosité selon la variation\n"
+    "    // de normale à l écran — adoucit les highlights aliquotes (métal courbé).\n"
+    "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
+
+    "    let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);\n"
+
+    "    let spec_power = 8.0 + 120.0 * (1.0 - rough_aa);\n"
+    "    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough_aa);\n"
     "    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);\n"
     "    let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);\n"
     "    let emis = m.emissive * in.tint;\n"
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
-    "    let lit = base.rgb * (ambient + (1.0 - ambient) * ndl)\n"
-    "        + glow + vec3<f32>(spec * 0.25);\n"
+    "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
+    "    let lit = fxr.base * (ambient + (1.0 - ambient) * ndl)\n"
+    "        + fxr.glow + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
     "struct GOut {\n"
@@ -1601,10 +1802,11 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);\n"
     "    let emis = m.emissive * in.tint;\n"
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
+    "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
     "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
-    "    out.g1 = vec4<f32>(base.rgb, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(glow, f32(m.flags));\n"
+    "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
+    "    out.g2 = vec4<f32>(fxr.glow, f32(m.flags));\n"
     "    return out;\n"
     "}\n";
 
@@ -1818,6 +2020,13 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "    clear_color: vec4<f32>,\n"
     "    params: vec4<f32>,\n"
     "    params2: vec4<f32>,\n"
+    "    vol_xform: vec4<f32>,\n"
+    "    vol_inv: vec4<f32>,\n"
+    "    vol_gain: vec4<f32>,\n"
+    "    vol_col0: vec4<f32>,\n"
+    "    vol_col1: vec4<f32>,\n"
+    "    vol_col2: vec4<f32>,\n"
+    "    vol_col3: vec4<f32>,\n"
     "};\n"
     "struct Light {\n"
     "    pos_range: vec4<f32>,\n"
@@ -1831,6 +2040,9 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "@group(1) @binding(1) var gb1: texture_2d<f32>;\n"
     "@group(1) @binding(2) var gb2: texture_2d<f32>;\n"
     "@group(1) @binding(3) var gb_depth: texture_depth_2d;\n"
+    "@group(1) @binding(4) var vol_w: texture_2d_array<f32>;\n"
+    "@group(1) @binding(5) var vol_samp: sampler;\n"
+    "@group(1) @binding(6) var vol_d: texture_2d_array<f32>;\n"
     "struct VOut {\n"
     "    @builtin(position) pos: vec4<f32>,\n"
     "};\n"
@@ -1934,10 +2146,45 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "    let wp = wp4.xyz / wp4.w;\n"
     "    let n = norm_guard(g0.xyz);\n"
     "    let rough = clamp01(g0.a);\n"
+
+    "    // Anticrénelage spéculaire (R13) : rugosité élargie par la variation de\n"
+    "    // normale écran lue dans le G-buffer.\n"
+
+    "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
+
+    "    let rough_aa = clamp01(rough + nvar * 0.8);\n"
     "    let base = g1.rgb;\n"
     "    let metallic = clamp01(g1.a);\n"
     "    let v = norm_guard(def.eye.xyz - wp);\n"
     "    var col = base * def.ambient.rgb * (def.ambient.a * (1.0 - metallic));\n"
+    "    var vol = vec3<f32>(0.0, 0.0, 0.0);\n"
+    "    if (def.vol_col1.w > 0.5) {\n"
+    "        let rel = wp + n * def.vol_inv.w - def.vol_xform.xyz;\n"
+    "        let ux = rel.x * def.vol_inv.x;\n"
+    "        let uy = rel.y * def.vol_inv.y;\n"
+    "        let uz = rel.z * def.vol_inv.z;\n"
+    "        if (ux >= 0.0 && ux <= 1.0 && uy >= 0.0 && uy <= 1.0 && uz >= 0.0 && uz <= 1.0) {\n"
+    "            let lz = uy * 11.0;\n"
+    "            let z0 = floor(lz);\n"
+    "            let z1 = min(z0 + 1.0, 11.0);\n"
+    "            let fz = lz - z0;\n"
+    "            let w0 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);\n"
+    "            let w1 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);\n"
+    "            let ww = mix(w0, w1, fz);\n"
+    "            let d0 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);\n"
+    "            let d1 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);\n"
+    "            let dm = mix(d0, d1, fz);\n"
+    "            let dirv = normalize(dm.xyz * 2.0 - vec3<f32>(1.0, 1.0, 1.0) + vec3<f32>(0.0001, 0.0001, 0.0001));\n"
+    "            let lc = ww.x * def.vol_gain.x * def.vol_col0.rgb\n"
+    "                   + ww.y * def.vol_gain.y * def.vol_col1.rgb\n"
+    "                   + ww.z * def.vol_gain.z * def.vol_col2.rgb\n"
+    "                   + ww.w * def.vol_gain.w * def.vol_col3.rgb;\n"
+    "            let wrap = def.vol_col0.w;\n"
+    "            let ndl = dot(n, dirv);\n"
+    "            vol = lc * (wrap + (1.0 - wrap) * max(ndl, 0.0)) * (1.0 - metallic);\n"
+    "        }\n"
+    "    }\n"
+    "    if (u32(def.params.z) == 10u) { return vec4<f32>(vol * base, 1.0); }\n"
     "    let count = min(u32(def.params.w), arrayLength(&lights));\n"
     "    for (var i = 0u; i < count; i = i + 1u) {\n"
     "        let L = lights[i];\n"
@@ -1950,6 +2197,9 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "        } else {\n"
     "            let to_light = L.pos_range.xyz - wp;\n"
     "            let dist = length(to_light);\n"
+    "            let rng = L.pos_range.w;\n"
+    "            let dd = max(dist, 0.0001);\n"
+    "            if (rng > 0.0 && dd >= rng) { continue; }\n"
     "            l_dir = to_light / max(dist, 0.0001);\n"
     "            att = attenuation(dist, L.pos_range.w);\n"
     "            if (ltype == 2u) {\n"
@@ -1958,6 +2208,7 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "                att = att * spot_cone(cos_a, L.dir_cone.w, L.params.y);\n"
     "            }\n"
     "        }\n"
+    "        if (att <= 0.0) { continue; }\n"
     "        let radiance = L.color_intensity.rgb * (L.color_intensity.a * att);\n"
     // R4A : la visibility PCF ne multiplie QUE la contribution directe de la
     // lumière caster désignée (index params2.z). vis = 1.0 exact quand les
@@ -1969,11 +2220,12 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     // vis=1.0 changeait 1 octet sur 1,2 M par contraction fma différente).
     "        if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {\n"
     "            let vis = shadow_visibility(wp, n);\n"
-    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough) * radiance * vis;\n"
+    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance * vis;\n"
     "        } else {\n"
-    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough) * radiance;\n"
+    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance;\n"
     "        }\n"
     "    }\n"
+    "    col = col + vol * base;\n"
     "    col = col + g2.rgb;\n"
     "    return vec4<f32>(col, 1.0);\n"
     "}\n";
@@ -2577,6 +2829,13 @@ static const char SANG_GPU_LIGHTING_EXT_HEAD_WGSL[] =
     "    clear_color: vec4<f32>,\n"
     "    params: vec4<f32>,\n"
     "    params2: vec4<f32>,\n"
+    "    vol_xform: vec4<f32>,\n"
+    "    vol_inv: vec4<f32>,\n"
+    "    vol_gain: vec4<f32>,\n"
+    "    vol_col0: vec4<f32>,\n"
+    "    vol_col1: vec4<f32>,\n"
+    "    vol_col2: vec4<f32>,\n"
+    "    vol_col3: vec4<f32>,\n"
     "};\n"
     "struct Light {\n"
     "    pos_range: vec4<f32>,\n"
@@ -2590,6 +2849,9 @@ static const char SANG_GPU_LIGHTING_EXT_HEAD_WGSL[] =
     "@group(1) @binding(1) var gb1: texture_2d<f32>;\n"
     "@group(1) @binding(2) var gb2: texture_2d<f32>;\n"
     "@group(1) @binding(3) var gb_depth: texture_depth_2d;\n"
+    "@group(1) @binding(4) var vol_w: texture_2d_array<f32>;\n"
+    "@group(1) @binding(5) var vol_samp: sampler;\n"
+    "@group(1) @binding(6) var vol_d: texture_2d_array<f32>;\n"
     "@group(3) @binding(0) var<uniform> env: Env;\n"
     "@group(3) @binding(1) var ao_tex: texture_2d<f32>;\n"
     "@group(3) @binding(2) var ao_samp: sampler;\n"
@@ -2698,6 +2960,13 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "    let wp = wp4.xyz / wp4.w;\n"
     "    let n = norm_guard(g0.xyz);\n"
     "    let rough = clamp01(g0.a);\n"
+
+    "    // Anticrénelage spéculaire (R13) : rugosité élargie par la variation de\n"
+    "    // normale écran lue dans le G-buffer.\n"
+
+    "    let nvar = length(dpdx(n)) + length(dpdy(n));\n"
+
+    "    let rough_aa = clamp01(rough + nvar * 0.8);\n"
     "    let base = g1.rgb;\n"
     "    let metallic = clamp01(g1.a);\n"
     "    var v = norm_guard(def.eye.xyz - wp);\n"
@@ -2711,13 +2980,41 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "        ao = clamp(textureSampleLevel(ao_tex, ao_samp, uv, 0.0).r, 0.0, 1.0);\n"
     "    }\n"
     "    var col = vec3<f32>(0.0, 0.0, 0.0);\n"
+    "    var vol = vec3<f32>(0.0, 0.0, 0.0);\n"
+    "    if (def.vol_col1.w > 0.5) {\n"
+    "        let rel = wp + n * def.vol_inv.w - def.vol_xform.xyz;\n"
+    "        let ux = rel.x * def.vol_inv.x;\n"
+    "        let uy = rel.y * def.vol_inv.y;\n"
+    "        let uz = rel.z * def.vol_inv.z;\n"
+    "        if (ux >= 0.0 && ux <= 1.0 && uy >= 0.0 && uy <= 1.0 && uz >= 0.0 && uz <= 1.0) {\n"
+    "            let lz = uy * 11.0;\n"
+    "            let z0 = floor(lz);\n"
+    "            let z1 = min(z0 + 1.0, 11.0);\n"
+    "            let fz = lz - z0;\n"
+    "            let w0 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);\n"
+    "            let w1 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);\n"
+    "            let ww = mix(w0, w1, fz);\n"
+    "            let d0 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);\n"
+    "            let d1 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);\n"
+    "            let dm = mix(d0, d1, fz);\n"
+    "            let dirv = normalize(dm.xyz * 2.0 - vec3<f32>(1.0, 1.0, 1.0) + vec3<f32>(0.0001, 0.0001, 0.0001));\n"
+    "            let lc = ww.x * def.vol_gain.x * def.vol_col0.rgb\n"
+    "                   + ww.y * def.vol_gain.y * def.vol_col1.rgb\n"
+    "                   + ww.z * def.vol_gain.z * def.vol_col2.rgb\n"
+    "                   + ww.w * def.vol_gain.w * def.vol_col3.rgb;\n"
+    "            let wrap = def.vol_col0.w;\n"
+    "            let ndl = dot(n, dirv);\n"
+    "            vol = lc * (wrap + (1.0 - wrap) * max(ndl, 0.0)) * (1.0 - metallic);\n"
+    "        }\n"
+    "    }\n"
+    "    if (u32(def.params.z) == 10u) { return vec4<f32>(vol * base, 1.0); }\n"
     "    if ((env.flags.x & 1u) != 0u) {\n"
     "        let f0 = vec3<f32>(0.04) * (1.0 - metallic) + base * metallic;\n"
     "        let r = norm_guard(reflect(-v, n));\n"
     "        let f_env = fresnel_schlick(f0, nv);\n"
     "        let kd = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);\n"
     "        let diffuse_ibl = env_irradiance(n) * base * kd;\n"
-    "        let spec_ibl = env_radiance(r, rough) * env_brdf_approx(f0, rough, nv);\n"
+    "        let spec_ibl = env_radiance(r, rough_aa) * env_brdf_approx(f0, rough_aa, nv);\n"
     "        col = (diffuse_ibl + spec_ibl) * ao;\n"
     "    } else {\n"
     "        col = base * def.ambient.rgb * (def.ambient.a * (1.0 - metallic)) * ao;\n"
@@ -2734,6 +3031,9 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "        } else {\n"
     "            let to_light = L.pos_range.xyz - wp;\n"
     "            let dist = length(to_light);\n"
+    "            let rng = L.pos_range.w;\n"
+    "            let dd = max(dist, 0.0001);\n"
+    "            if (rng > 0.0 && dd >= rng) { continue; }\n"
     "            l_dir = to_light / max(dist, 0.0001);\n"
     "            att = attenuation(dist, L.pos_range.w);\n"
     "            if (ltype == 2u) {\n"
@@ -2742,14 +3042,16 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "                att = att * spot_cone(cos_a, L.dir_cone.w, L.params.y);\n"
     "            }\n"
     "        }\n"
+    "        if (att <= 0.0) { continue; }\n"
     "        let radiance = L.color_intensity.rgb * (L.color_intensity.a * att);\n"
     "        if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {\n"
     "            let vis = shadow_visibility(wp, n);\n"
-    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough) * radiance * vis;\n"
+    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance * vis;\n"
     "        } else {\n"
-    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough) * radiance;\n"
+    "            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance;\n"
     "        }\n"
     "    }\n"
+    "    col = col + vol * base;\n"
     "    col = col + g2.rgb;\n"
     "    if ((env.flags.x & 8u) != 0u) {\n"
     "        let fg = env_fog_factor(wp, def.eye.xyz);\n"
@@ -3623,6 +3925,8 @@ static const char SANG_GPU_CUTOUT_FN_WGSL[] =
     "            cov = 1.0 - fx_cut_sstep(max(radius - soft, 0.0), radius, dist);\n"
     "        }\n"
     "    }\n"
+    "    // Base des murs conservee dans la bulle : pas d'interieur vide.\n"
+    "    cov = cov * fx_cut_sstep(0.30, 0.95, wp.y);\n"
     "    if (cov <= 0.0) { return; }\n"
     "    if (fx_cutout_threshold(vec2<f32>(floor(pf.x), floor(pf.y))) < cov) { discard; }\n"
     "}\n";
@@ -4014,6 +4318,13 @@ static const char SANG_GPU_FX_WGSL[] =
     "fn vs_sprite_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SpriteOut {\n"
     "    return sprite_vertex(sprites_p[ii], vi);\n"
     "}\n"
+    "fn fx_xray_hidden(fc: vec4<f32>, rgb: vec3<f32>, a: f32) -> vec4<f32> {\n"
+    "    // FX cache par un decor : visible a travers, trame stable a l ecran\n"
+    "    // (hash par pixel), dans sa propre couleur, attenue.\n"
+    "    let d = fx_hash2(floor(fc.x), floor(fc.y));\n"
+    "    if (d > 0.30) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n"
+    "    return vec4<f32>(rgb * a * 0.85, a * 0.85);\n"
+    "}\n"
     "@fragment\n"
     "fn fs_sprite(in: SpriteIn) -> @location(0) vec4<f32> {\n"
     "    let shape = u32(in.shape + 0.5);\n"
@@ -4140,7 +4451,10 @@ static const char SANG_GPU_FX_WGSL[] =
     "    if (scene_z >= 0.99999) { discard; }\n"
     "    let fl = fx_lin_depth(in.fc.z);\n"
     "    let sl = fx_lin_depth(scene_z);\n"
-    "    if (fl > sl + max(fx.params.w, 0.0001)) { discard; }\n"
+    "    if (fl > sl + max(fx.params.w, 0.0001)) {\n"
+    "        if (fx.params2.z < 0.5) { discard; }\n"
+    "        return fx_xray_hidden(in.fc, in.color.rgb, a);\n"
+    "    }\n"
     "    return vec4<f32>(in.color.rgb * a, a);\n"
     "}\n"
     "// ---- silhouette de repli ----\n"
@@ -4202,6 +4516,7 @@ static void sang_gpu_reset_fx(SangGpu *s) {
     s->fx_view_dir[0] = 0.0f; s->fx_view_dir[1] = 0.0f; s->fx_view_dir[2] = 1.0f;
     s->fx_near = 0.1f;
     s->fx_far = 100.0f;
+    s->fx_xray = 0;
     s->fx_soft_distance = 0.5f;
     s->fx_decal_offset = 0.02f;
     s->fx_cutout_enabled = 0;
@@ -4436,6 +4751,7 @@ void sang_gpu_begin_frame(void) {
     // R2 EXIGE un begin_frame par frame — documenté dans sang/gpu_skin.blood.
     for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
         g_sang.models[i].instance_count = 0u;
+        g_sang.models[i].has_xray = 0;
     }
     g_sang.palette_count = 0u;
     // R9 : soumissions FX consommées par frame (comme R1).
@@ -4923,7 +5239,12 @@ void sang_gpu_hdr_set_ambient(const float *v, uint64_t n) {
 
 void sang_gpu_set_debug_view(uint64_t view) {
     // 0..6 = vues G-buffer + FINAL, 7 = depth ortho, 8 = shadow map, 9 =
-    // visibilité PCF (R4A). La projection depth n'est jamais déduite.
+    // visibilite PCF (R4A), 10 = contribution du volume de lumiere seul (R21).
+    // La projection depth n'est jamais deduite.
+    if (view == 10u) {
+        g_sang.deferred.params[2] = 10.0f;
+        return;
+    }
     g_sang.deferred.params[2] = (float)(view > (uint64_t)SANG_GPU_DEBUG_SHADOW_VIS ? SANG_GPU_DEBUG_FINAL : view);
 }
 
@@ -5457,6 +5778,16 @@ void sang_gpu_set_fx_decal_offset(float y) {
 }
 
 void sang_gpu_set_fx_cutout_enabled(uint64_t on) { g_sang.fx_cutout_enabled = on ? 1 : 0; }
+
+// XRAY : passe de silhouettes masquees (mode fx 7). color = rgb (3 flottants),
+// params = pitch_px, scan_speed, contour, time (4 flottants).
+void sang_gpu_xray_set_enabled(uint64_t on) { g_sang.xray_enabled = on ? 1 : 0; }
+void sang_gpu_set_fx_xray(uint64_t on) { g_sang.fx_xray = on ? 1 : 0; }
+void sang_gpu_xray_set_params(const float *color, uint64_t color_n, const float *params, uint64_t params_n) {
+    if (!color || color_n < 3uLL || !params || params_n < 4uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
+    memcpy(g_sang.xray_color, color, 3u * sizeof(float));
+    memcpy(g_sang.xray_params, params, 4u * sizeof(float));
+}
 
 void sang_gpu_set_fx_cutout(const float *v, uint64_t n) {
     if (!v || n < 5uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
@@ -6223,14 +6554,40 @@ uint64_t sang_gpu_submit_instance(uint64_t model_id,
     return 1uLL;
 }
 
-// R9 : soumet une instance de modèle statique (aucune palette). Même budget
-// de 256 instances par modèle ; bytes_frame ne contient que l'instance (96 o).
-uint64_t sang_gpu_submit_static_instance(uint64_t model_id,
-                                         const float *model, uint64_t model_n,
-                                         const float *tint, uint64_t tint_n) {
+// XRAY : soumission skinnée avec effets par instance — même contrat que
+// sang_gpu_submit_instance, plus 12 flottants fx copiés dans l'instance
+// (mode 7 = silhouette masquée, opacité fx[1], densité fx[2]).
+uint64_t sang_gpu_submit_instance_fx(uint64_t model_id,
+                                     const float *model, uint64_t model_n,
+                                     const float *tint, uint64_t tint_n,
+                                     const float *palette, uint64_t palette_count,
+                                     const float *fx, uint64_t fx_n) {
+    if (fx && fx_n != 12uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    uint64_t ok = sang_gpu_submit_instance(model_id, model, model_n, tint, tint_n, palette, palette_count);
+    if (!ok) { return 0uLL; }
+    if (fx) {
+        SangGpuModel *m = sang_gpu_model_of(model_id);
+        if (m && m->instance_count > 0u) {
+            memcpy(m->cpu_instances[m->instance_count - 1u].fx, fx, 12u * sizeof(float));
+            if (fx[0] > 6.5f && fx[0] < 7.5f) { m->has_xray = 1; }
+        }
+    }
+    return 1uLL;
+}
+
+// R12 : soumission statique avec effets par instance. fx = 12 flottants
+// (layout documenté sur SangGpuInstance) ; fx nul ou fx_n == 0 = aucun effet.
+uint64_t sang_gpu_submit_static_instance_fx(uint64_t model_id,
+                                            const float *model, uint64_t model_n,
+                                            const float *tint, uint64_t tint_n,
+                                            const float *fx, uint64_t fx_n) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
     SangGpuModel *m = sang_gpu_model_of(model_id);
     if (!m || !m->is_static || !model || model_n != 16uLL || !tint || tint_n < 4uLL) {
+        g_sang.last_error = SANG_GPU_ERR_BAD_ARG;
+        return 0uLL;
+    }
+    if (fx && fx_n != 12uLL) {
         g_sang.last_error = SANG_GPU_ERR_BAD_ARG;
         return 0uLL;
     }
@@ -6250,10 +6607,17 @@ uint64_t sang_gpu_submit_static_instance(uint64_t model_id,
     memcpy(inst->model, model, 16u * sizeof(float));
     memcpy(inst->tint, tint, 4u * sizeof(float));
     inst->palette_base = 0u;
+    if (fx) { memcpy(inst->fx, fx, 12u * sizeof(float)); }
     m->instance_count += 1u;
     return 1uLL;
 }
-
+// R9 : soumet une instance de modèle statique (aucune palette). Même budget
+// de 256 instances par modèle ; bytes_frame ne contient que l'instance (96 o).
+uint64_t sang_gpu_submit_static_instance(uint64_t model_id,
+                                         const float *model, uint64_t model_n,
+                                         const float *tint, uint64_t tint_n) {
+    return sang_gpu_submit_static_instance_fx(model_id, model, model_n, tint, tint_n, 0, 0uLL);
+}
 // Stats de la DERNIÈRE frame passée + cumul statique :
 // out[0]=draws, out[1]=instances, out[2]=indices dessinés, out[3]=octets uploadés
 // pendant la frame (uniformes + instances + palettes + soumission R1),
@@ -6529,7 +6893,7 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    s->pipeline = wgpuDeviceCreateRenderPipeline(dev, &desc);
+    s->pipeline = sang_gpu_counted_pipeline(s, dev, &desc);
     if (!s->pipeline) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
     s->uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuFrame));
@@ -6666,6 +7030,19 @@ static char *sang_gpu_concat3(const char *a, const char *b, const char *c) {
 
 // R6 : concaténation de 4 chunks WGSL (modules texturés : COMMON + FN + HEAD
 // + groupe de textures + FS texturé se fait en deux appels imbriqués).
+static char *sang_gpu_concat5(const char *a, const char *b, const char *c, const char *d, const char *e) {
+    size_t la = strlen(a), lb = strlen(b), lc = strlen(c), ld = strlen(d), le = strlen(e);
+    char *out = (char *)malloc(la + lb + lc + ld + le + 1u);
+    if (!out) { return NULL; }
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb);
+    memcpy(out + la + lb, c, lc);
+    memcpy(out + la + lb + lc, d, ld);
+    memcpy(out + la + lb + lc + ld, e, le);
+    out[la + lb + lc + ld + le] = '\0';
+    return out;
+}
+
 static char *sang_gpu_concat4(const char *a, const char *b, const char *c, const char *d) {
     size_t la = strlen(a), lb = strlen(b), lc = strlen(c), ld = strlen(d);
     char *out = (char *)malloc(la + lb + lc + ld + 1u);
@@ -6846,7 +7223,7 @@ static int sang_gpu_init_skin(SangGpu *s) {
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    s->skin_pipeline = wgpuDeviceCreateRenderPipeline(dev, &desc);
+    s->skin_pipeline = sang_gpu_counted_pipeline(s, dev, &desc);
     if (!s->skin_pipeline) { sang_gpu_release_skin(s); s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
     WGPUBindGroupEntry be0[1];
@@ -7402,7 +7779,7 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     d1.multisample.count = 1u;
     d1.multisample.mask = 0xFFFFFFFFu;
     // d1.fragment = NULL : depth-only.
-    s->shadow_pipeline_r1 = wgpuDeviceCreateRenderPipeline(dev, &d1);
+    s->shadow_pipeline_r1 = sang_gpu_counted_pipeline(s, dev, &d1);
 
     // Pipeline R2 depth-only : module skin (VS skinning réel, vertex pulling),
     // layout skin_pl (group 0 = shadow_uni_buf, group 1 = m->bg réutilisé).
@@ -7416,7 +7793,7 @@ static int sang_gpu_init_shadow(SangGpu *s) {
     d2.depthStencil = &ds;
     d2.multisample.count = 1u;
     d2.multisample.mask = 0xFFFFFFFFu;
-    s->shadow_pipeline_r2 = wgpuDeviceCreateRenderPipeline(dev, &d2);
+    s->shadow_pipeline_r2 = sang_gpu_counted_pipeline(s, dev, &d2);
     if (!s->shadow_pipeline_r1 || !s->shadow_pipeline_r2) goto fail;
 
     s->shadow_tex_size = size;
@@ -7607,7 +7984,7 @@ static int sang_gpu_ensure_detail_tex_pipeline(SangGpu *s) {
     pd.multisample.count = 1u;
     pd.multisample.mask = 0xFFFFFFFFu;
     pd.fragment = &frag;
-    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(dev, &pd);
+    WGPURenderPipeline pipe = sang_gpu_counted_pipeline(s, dev, &pd);
     if (!pipe) {
         wgpuPipelineLayoutRelease(pl);
         wgpuShaderModuleRelease(mod);
@@ -7718,7 +8095,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     lpd.multisample.count = 1u;
     lpd.multisample.mask = 0xFFFFFFFFu;
     lpd.fragment = &lfrag;
-    s->lighting_ext_pipeline = wgpuDeviceCreateRenderPipeline(dev, &lpd);
+    s->lighting_ext_pipeline = sang_gpu_counted_pipeline(s, dev, &lpd);
     if (!s->lighting_ext_pipeline) goto fail;
 
     // Geometry R1 détail (sans textures) : R1_HEAD + Env (group 1) + FS.
@@ -7780,7 +8157,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     dpd.multisample.count = 1u;
     dpd.multisample.mask = 0xFFFFFFFFu;
     dpd.fragment = &dfrag;
-    s->r1_gbuf_detail_pipeline = wgpuDeviceCreateRenderPipeline(dev, &dpd);
+    s->r1_gbuf_detail_pipeline = sang_gpu_counted_pipeline(s, dev, &dpd);
     if (!s->r1_gbuf_detail_pipeline) goto fail;
 
     s->env_gpu_ready = 1;
@@ -7854,7 +8231,7 @@ static WGPURenderPipeline sang_gpu_make_post_pipeline(SangGpu *s, WGPUShaderModu
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    return wgpuDeviceCreateRenderPipeline(s->device, &desc);
+    return sang_gpu_counted_pipeline(s, s->device, &desc);
 }
 
 static WGPUSampler sang_gpu_make_sampler(SangGpu *s, int linear) {
@@ -8470,7 +8847,7 @@ static WGPURenderPipeline sang_gpu_make_fx_pipeline(SangGpu *s, WGPUShaderModule
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    return wgpuDeviceCreateRenderPipeline(s->device, &desc);
+    return sang_gpu_counted_pipeline(s, s->device, &desc);
 }
 
 static int sang_gpu_init_fx(SangGpu *s) {
@@ -8662,7 +9039,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
     pd.multisample.count = 1u;
     pd.multisample.mask = 0xFFFFFFFFu;
     pd.fragment = &frag;
-    s->r1_gbuf_cutout_pipeline = wgpuDeviceCreateRenderPipeline(dev, &pd);
+    s->r1_gbuf_cutout_pipeline = sang_gpu_counted_pipeline(s, dev, &pd);
     if (!s->r1_gbuf_cutout_pipeline) goto fail;
 
     // Variante texturée si tex_bgl est déjà disponible.
@@ -8708,7 +9085,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
         tpd.multisample.count = 1u;
         tpd.multisample.mask = 0xFFFFFFFFu;
         tpd.fragment = &tfrag;
-        s->r1_gbuf_cutout_tex_pipeline = wgpuDeviceCreateRenderPipeline(dev, &tpd);
+        s->r1_gbuf_cutout_tex_pipeline = sang_gpu_counted_pipeline(s, dev, &tpd);
         if (!s->r1_gbuf_cutout_tex_pipeline) goto fail;
     }
 
@@ -8751,7 +9128,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
         r2pd.multisample.count = 1u;
         r2pd.multisample.mask = 0xFFFFFFFFu;
         r2pd.fragment = &r2frag;
-        s->r2_gbuf_cutout_pipeline = wgpuDeviceCreateRenderPipeline(dev, &r2pd);
+        s->r2_gbuf_cutout_pipeline = sang_gpu_counted_pipeline(s, dev, &r2pd);
         if (!s->r2_gbuf_cutout_pipeline) goto fail;
     }
     s->cutout_gpu_ready = 1;
@@ -8786,6 +9163,25 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     s->shadow_sampler = NULL;
     s->shadow_bgl = NULL;
     if (s->deferred_bg1) wgpuBindGroupRelease(s->deferred_bg1);
+    if (s->vol_bg) { wgpuBindGroupRelease(s->vol_bg); s->vol_bg = NULL; }
+    if (s->vol_pipeline) { wgpuRenderPipelineRelease(s->vol_pipeline); s->vol_pipeline = NULL; }
+    if (s->vol_pl) { wgpuPipelineLayoutRelease(s->vol_pl); s->vol_pl = NULL; }
+    if (s->vol_bgl) { wgpuBindGroupLayoutRelease(s->vol_bgl); s->vol_bgl = NULL; }
+    if (s->vol_shader) { wgpuShaderModuleRelease(s->vol_shader); s->vol_shader = NULL; }
+    if (s->vol_uni_buf) { wgpuBufferRelease(s->vol_uni_buf); s->vol_uni_buf = NULL; }
+    if (s->vol_lights_buf) { wgpuBufferRelease(s->vol_lights_buf); s->vol_lights_buf = NULL; }
+    if (s->vol_boxes_buf) { wgpuBufferRelease(s->vol_boxes_buf); s->vol_boxes_buf = NULL; }
+    for (uint32_t z = 0u; z < SANG_GPU_VOL_LAYERS; z++) {
+        if (s->vol_layer_w[z]) { wgpuTextureViewRelease(s->vol_layer_w[z]); s->vol_layer_w[z] = NULL; }
+        if (s->vol_layer_d[z]) { wgpuTextureViewRelease(s->vol_layer_d[z]); s->vol_layer_d[z] = NULL; }
+    }
+    if (s->vol_w_view) { wgpuTextureViewRelease(s->vol_w_view); s->vol_w_view = NULL; }
+    if (s->vol_d_view) { wgpuTextureViewRelease(s->vol_d_view); s->vol_d_view = NULL; }
+    if (s->vol_w_tex) { wgpuTextureRelease(s->vol_w_tex); s->vol_w_tex = NULL; }
+    if (s->vol_d_tex) { wgpuTextureRelease(s->vol_d_tex); s->vol_d_tex = NULL; }
+    if (s->vol_sampler) { wgpuSamplerRelease(s->vol_sampler); s->vol_sampler = NULL; }
+    s->vol_enabled = 0u;
+    s->vol_last_ms = 0.0f;
     if (s->deferred_bg0) wgpuBindGroupRelease(s->deferred_bg0);
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         if (s->gbuf_view[i]) wgpuTextureViewRelease(s->gbuf_view[i]);
@@ -8795,6 +9191,12 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     }
     if (s->r1_gbuf_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_pipeline);
     if (s->r2_gbuf_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_pipeline);
+    if (s->r2_gbuf_xray_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_xray_pipeline);
+    if (s->xray_shader) wgpuShaderModuleRelease(s->xray_shader);
+    if (s->xray_pl) wgpuPipelineLayoutRelease(s->xray_pl);
+    if (s->xray_bg) wgpuBindGroupRelease(s->xray_bg);
+    if (s->xray_bgl) wgpuBindGroupLayoutRelease(s->xray_bgl);
+    if (s->xray_uni_buf) wgpuBufferRelease(s->xray_uni_buf);
     // R6 : les pipelines G-buffer texturés dépendent de gbuf_fmt — ils ne
     // survivent pas à une ré-init HDR (renégociation de format, resize).
     if (s->r1_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_tex_pipeline);
@@ -8829,6 +9231,12 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     s->deferred_bg0 = NULL;
     s->r1_gbuf_pipeline = NULL;
     s->r2_gbuf_pipeline = NULL;
+    s->r2_gbuf_xray_pipeline = NULL;
+    s->xray_shader = NULL;
+    s->xray_pl = NULL;
+    s->xray_bg = NULL;
+    s->xray_bgl = NULL;
+    s->xray_uni_buf = NULL;
     s->r1_gbuf_tex_pipeline = NULL;
     s->r2_gbuf_tex_pipeline = NULL;
     s->gbuf_tex_ready = 0;
@@ -8888,7 +9296,9 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     s->hdr_color_view = s->hdr_color_tex ? wgpuTextureCreateView(s->hdr_color_tex, NULL) : NULL;
     if (!s->hdr_color_view) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
     // Bind group lighting : 3 vues G-buffer + depth.
-    WGPUBindGroupEntry be[4];
+    // R21 : le volume bake doit exister avant deferred_bg1 (bindings 4/5/6).
+    if (!sang_gpu_ensure_vol(s)) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+    WGPUBindGroupEntry be[7];
     memset(be, 0, sizeof(be));
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         be[i].binding = i;
@@ -8896,9 +9306,15 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     }
     be[3].binding = 3u;
     be[3].textureView = s->depth_view;
+    be[4].binding = 4u;
+    be[4].textureView = s->vol_w_view;
+    be[5].binding = 5u;
+    be[5].sampler = s->vol_sampler;
+    be[6].binding = 6u;
+    be[6].textureView = s->vol_d_view;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = s->deferred_bgl1;
-    bgd.entryCount = 4u;
+    bgd.entryCount = 7u;
     bgd.entries = be;
     s->deferred_bg1 = wgpuDeviceCreateBindGroup(s->device, &bgd);
     if (!s->deferred_bg1) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
@@ -8957,7 +9373,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     // Group 1 : 3 textures G-buffer + depth. Le sample type suit le format :
     // RGBA16Float est filterable (Float), RGBA32Float exige UnfilterableFloat.
     // textureLoad ne filtre de toute façon jamais — aucun sampler créé.
-    WGPUBindGroupLayoutEntry e1[4];
+    WGPUBindGroupLayoutEntry e1[7];
     memset(e1, 0, sizeof(e1));
     WGPUTextureSampleType stex = (fmt == WGPUTextureFormat_RGBA32Float)
         ? WGPUTextureSampleType_UnfilterableFloat : WGPUTextureSampleType_Float;
@@ -8971,8 +9387,20 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     e1[3].visibility = WGPUShaderStage_Fragment;
     e1[3].texture.sampleType = WGPUTextureSampleType_Depth;
     e1[3].texture.viewDimension = WGPUTextureViewDimension_2D;
+    // R21 : volume bake — poids des 4 groupes (tableau 2D) + sampler + direction.
+    e1[4].binding = 4u;
+    e1[4].visibility = WGPUShaderStage_Fragment;
+    e1[4].texture.sampleType = WGPUTextureSampleType_Float;
+    e1[4].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+    e1[5].binding = 5u;
+    e1[5].visibility = WGPUShaderStage_Fragment;
+    e1[5].sampler.type = WGPUSamplerBindingType_Filtering;
+    e1[6].binding = 6u;
+    e1[6].visibility = WGPUShaderStage_Fragment;
+    e1[6].texture.sampleType = WGPUTextureSampleType_Float;
+    e1[6].texture.viewDimension = WGPUTextureViewDimension_2DArray;
     WGPUBindGroupLayoutDescriptor bld1 = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld1.entryCount = 4u;
+    bld1.entryCount = 7u;
     bld1.entries = e1;
     s->deferred_bgl1 = wgpuDeviceCreateBindGroupLayout(dev, &bld1);
 
@@ -9026,7 +9454,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     ddesc.multisample.count = 1u;
     ddesc.multisample.mask = 0xFFFFFFFFu;
     ddesc.fragment = &dfrag;
-    s->deferred_pipeline = wgpuDeviceCreateRenderPipeline(dev, &ddesc);
+    s->deferred_pipeline = sang_gpu_counted_pipeline(s, dev, &ddesc);
     if (!s->deferred_pipeline) goto fail;
 
     s->deferred_uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuDeferred));
@@ -9104,7 +9532,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     cdesc.multisample.count = 1u;
     cdesc.multisample.mask = 0xFFFFFFFFu;
     cdesc.fragment = &cfrag;
-    s->composite_pipeline = wgpuDeviceCreateRenderPipeline(dev, &cdesc);
+    s->composite_pipeline = sang_gpu_counted_pipeline(s, dev, &cdesc);
     if (!s->composite_pipeline) goto fail;
 
     WGPUBindGroupEntry cbe0[1];
@@ -9203,7 +9631,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     gdesc1.multisample.count = 1u;
     gdesc1.multisample.mask = 0xFFFFFFFFu;
     gdesc1.fragment = &gfrag1;
-    s->r1_gbuf_pipeline = wgpuDeviceCreateRenderPipeline(dev, &gdesc1);
+    s->r1_gbuf_pipeline = sang_gpu_counted_pipeline(s, dev, &gdesc1);
     if (!s->r1_gbuf_pipeline) goto fail;
 
     // Pipeline geometry R2 → G-buffer : module skin (VS skinning partagé),
@@ -9225,8 +9653,93 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     gdesc2.multisample.count = 1u;
     gdesc2.multisample.mask = 0xFFFFFFFFu;
     gdesc2.fragment = &gfrag2;
-    s->r2_gbuf_pipeline = wgpuDeviceCreateRenderPipeline(dev, &gdesc2);
+    s->r2_gbuf_pipeline = sang_gpu_counted_pipeline(s, dev, &gdesc2);
     if (!s->r2_gbuf_pipeline) goto fail;
+
+    // XRAY : pipeline de silhouette masquée (mode fx 7). Même VS skin que le
+    // G-buffer R2, FS dédié, profondeur INVERSÉE (Greater, sans écriture) et
+    // fusion additive sur la seule cible émissive g2 (g0/g1 writeMask None) :
+    // seuls les fragments cachés par un décor passent le test.
+    {
+        s->xray_uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, 48u);
+        WGPUBindGroupLayoutEntry xe[1];
+        memset(xe, 0, sizeof(xe));
+        xe[0].binding = 0u;
+        xe[0].visibility = WGPUShaderStage_Fragment;
+        xe[0].buffer.type = WGPUBufferBindingType_Uniform;
+        WGPUBindGroupLayoutDescriptor xbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        xbld.entryCount = 1u;
+        xbld.entries = xe;
+        s->xray_bgl = wgpuDeviceCreateBindGroupLayout(dev, &xbld);
+        WGPUBindGroupEntry xbe[1];
+        memset(xbe, 0, sizeof(xbe));
+        xbe[0].binding = 0u;
+        xbe[0].buffer = s->xray_uni_buf;
+        xbe[0].size = 48u;
+        WGPUBindGroupDescriptor xbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        xbgd.layout = s->xray_bgl;
+        xbgd.entryCount = 1u;
+        xbgd.entries = xbe;
+        s->xray_bg = wgpuDeviceCreateBindGroup(dev, &xbgd);
+        WGPUBindGroupLayout xlayouts[3] = { s->skin_bgl0, s->skin_bgl1, s->xray_bgl };
+        WGPUPipelineLayoutDescriptor xpld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        xpld.bindGroupLayoutCount = 3u;
+        xpld.bindGroupLayouts = xlayouts;
+        s->xray_pl = wgpuDeviceCreatePipelineLayout(dev, &xpld);
+        char *xsrc = sang_gpu_concat5(SANG_GPU_SKIN_COMMON_WGSL, SANG_GPU_SKIN_FN_WGSL,
+                                      SANG_GPU_SKIN_RENDER_HEAD_WGSL, SANG_GPU_SKIN_RENDER_FS_WGSL,
+                                      SANG_GPU_XRAY_FS_WGSL);
+        s->xray_shader = xsrc ? sang_gpu_make_module(dev, xsrc) : NULL;
+        free(xsrc);
+        WGPUColorTargetState xtargets[SANG_GPU_GBUF_COUNT];
+        for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
+            xtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
+            xtargets[i].format = fmt;
+            xtargets[i].writeMask = WGPUColorWriteMask_None;
+        }
+        WGPUBlendState xblend;
+        memset(&xblend, 0, sizeof(xblend));
+        xblend.color.operation = WGPUBlendOperation_Add;
+        xblend.color.srcFactor = WGPUBlendFactor_One;
+        xblend.color.dstFactor = WGPUBlendFactor_One;
+        xblend.alpha.operation = WGPUBlendOperation_Add;
+        xblend.alpha.srcFactor = WGPUBlendFactor_One;
+        xblend.alpha.dstFactor = WGPUBlendFactor_One;
+        xtargets[1].writeMask = WGPUColorWriteMask_All;
+        WGPUBlendState xblend1;
+        memset(&xblend1, 0, sizeof(xblend1));
+        xblend1.color.operation = WGPUBlendOperation_Add;
+        xblend1.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+        xblend1.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        xblend1.alpha.operation = WGPUBlendOperation_Add;
+        xblend1.alpha.srcFactor = WGPUBlendFactor_Zero;
+        xblend1.alpha.dstFactor = WGPUBlendFactor_One;
+        xtargets[1].blend = &xblend1;
+        xtargets[2].writeMask = WGPUColorWriteMask_All;
+        xtargets[2].blend = &xblend;
+        WGPUDepthStencilState xds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        xds.format = WGPUTextureFormat_Depth32Float;
+        xds.depthWriteEnabled = WGPUOptionalBool_False;
+        xds.depthCompare = WGPUCompareFunction_Greater;
+        WGPUFragmentState xfrag = WGPU_FRAGMENT_STATE_INIT;
+        xfrag.module = s->xray_shader;
+        xfrag.entryPoint = (WGPUStringView){ .data = "fs_gbuffer_xray", .length = 15u };
+        xfrag.targetCount = SANG_GPU_GBUF_COUNT;
+        xfrag.targets = xtargets;
+        WGPURenderPipelineDescriptor xdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        xdesc.layout = s->xray_pl;
+        xdesc.vertex.module = s->xray_shader;
+        xdesc.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
+        xdesc.vertex.bufferCount = 0u;
+        xdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        xdesc.primitive.cullMode = WGPUCullMode_None;
+        xdesc.depthStencil = &xds;
+        xdesc.multisample.count = 1u;
+        xdesc.multisample.mask = 0xFFFFFFFFu;
+        xdesc.fragment = &xfrag;
+        s->r2_gbuf_xray_pipeline = wgpuDeviceCreateRenderPipeline(dev, &xdesc);
+        if (!s->xray_uni_buf || !s->xray_bgl || !s->xray_bg || !s->xray_pl || !s->xray_shader || !s->r2_gbuf_xray_pipeline) goto fail;
+    }
 
     // R6 : pipelines G-buffer TEXTURÉS (mêmes cibles gbuf_fmt, modules et
     // layouts texte créés par init_tex plus tôt dans le pre-pass). Créés ICI
@@ -9290,7 +9803,7 @@ static WGPURenderPipeline sang_gpu_make_bloom_pipeline(SangGpu *s, WGPUShaderMod
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    return wgpuDeviceCreateRenderPipeline(s->device, &desc);
+    return sang_gpu_counted_pipeline(s, s->device, &desc);
 }
 
 // Bind group « source unique » (group 1 des passes offscreen bloom).
@@ -10059,7 +10572,7 @@ static int sang_gpu_init_tex(SangGpu *s) {
     d1.multisample.count = 1u;
     d1.multisample.mask = 0xFFFFFFFFu;
     d1.fragment = &frag1;
-    s->r1_tex_pipeline = wgpuDeviceCreateRenderPipeline(dev, &d1);
+    s->r1_tex_pipeline = sang_gpu_counted_pipeline(s, dev, &d1);
 
     // Pipeline forward R2 texturé (vertex pulling, cullMode None).
     WGPUFragmentState frag2 = WGPU_FRAGMENT_STATE_INIT;
@@ -10078,7 +10591,7 @@ static int sang_gpu_init_tex(SangGpu *s) {
     d2.multisample.count = 1u;
     d2.multisample.mask = 0xFFFFFFFFu;
     d2.fragment = &frag2;
-    s->r2_tex_pipeline = wgpuDeviceCreateRenderPipeline(dev, &d2);
+    s->r2_tex_pipeline = sang_gpu_counted_pipeline(s, dev, &d2);
     if (!s->r1_tex_pipeline || !s->r2_tex_pipeline) {
         sang_gpu_release_tex(s);
         s->last_error = SANG_GPU_ERR_TEX_STATE;
@@ -10151,7 +10664,7 @@ static int sang_gpu_ensure_gbuf_tex_pipelines(SangGpu *s) {
     // DOUBLE succès ; en échec, release des locales créées et champs laissés
     // NULL (jamais de leak par frame d'erreur ni de pointeur résiduel : le
     // pre-pass D1 réessaiera au frame suivant depuis un état propre).
-    WGPURenderPipeline p1 = wgpuDeviceCreateRenderPipeline(dev, &g1);
+    WGPURenderPipeline p1 = sang_gpu_counted_pipeline(s, dev, &g1);
     WGPUFragmentState gfrag2 = WGPU_FRAGMENT_STATE_INIT;
     gfrag2.module = s->r2_tex_shader;
     gfrag2.entryPoint = (WGPUStringView){ .data = "fs_gbuffer_tex", .length = 14u };
@@ -10168,7 +10681,7 @@ static int sang_gpu_ensure_gbuf_tex_pipelines(SangGpu *s) {
     g2.multisample.count = 1u;
     g2.multisample.mask = 0xFFFFFFFFu;
     g2.fragment = &gfrag2;
-    WGPURenderPipeline p2 = wgpuDeviceCreateRenderPipeline(dev, &g2);
+    WGPURenderPipeline p2 = sang_gpu_counted_pipeline(s, dev, &g2);
     if (!p1 || !p2) {
         if (p1) wgpuRenderPipelineRelease(p1);
         if (p2) wgpuRenderPipelineRelease(p2);
@@ -10273,8 +10786,223 @@ static int sang_gpu_encode_fs_target(SangGpu *s, WGPUCommandEncoder enc, WGPURen
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// R14 : suréchantillonnage (SSAA) de la scène 3D.
+// Le host appelle sang_gpu_pre_pass AVANT la passe UI sur la surface native ;
+// offscreen_capture passe par la même fonction. Quand render_scale > 1, le
+// wrapper rend la frame 3D dans une cible intermédiaire S× (toutes les passes
+// internes suivent via les dims passées à pre_pass_impl : gbuffer, depth, hdr,
+// ssao, bloom, ldr, fxaa), puis downsample dans la cible native par un
+// fullscreen triangle à uv interpolée + sampler linéaire (box exact pour S=2).
+// S = 1 : bypass strict, chemin d origine inchangé. UI native (dessinée par le
+// host après pre_pass).
+// ---------------------------------------------------------------------------
+static float g_render_scale = 1.0f;
+static float g_ss_last_scale = 1.0f;
+static WGPUTexture g_ss_tex = NULL;
+static WGPUTextureView g_ss_view = NULL;
+static uint32_t g_ss_w = 0u;
+static uint32_t g_ss_h = 0u;
+static WGPUTextureFormat g_ss_fmt = WGPUTextureFormat_Undefined;
+static WGPUShaderModule g_ss_shader = NULL;
+static WGPUBindGroupLayout g_ss_bgl = NULL;
+static WGPUPipelineLayout g_ss_pl = NULL;
+static WGPURenderPipeline g_ss_pipeline = NULL;
+static WGPURenderPipeline g_ss_pipeline_sharp = NULL;
+static WGPURenderPipeline g_ss_pipeline_bicubic = NULL;
+static int g_upscale_mode = 0;
+static uint32_t g_ss_last_rw = 0u;
+static uint32_t g_ss_last_rh = 0u;
+static WGPUBindGroup g_ss_bg = NULL;
+static WGPUSampler g_ss_sampler = NULL;
+
+void sang_gpu_set_render_scale(float scale) {
+    if (!isfinite(scale) || scale < 0.5f) { scale = 0.5f; }
+    if (scale > 3.0f) { scale = 3.0f; }
+    g_render_scale = scale;
+}
+
+float sang_gpu_get_render_scale(void) { return g_render_scale; }
+
+void sang_gpu_set_upscale_mode(uint32_t mode) { g_upscale_mode = (mode <= 2u) ? (int)mode : 0; }
+uint32_t sang_gpu_get_upscale_mode(void) { return (uint32_t)g_upscale_mode; }
+uint64_t sang_gpu_internal_width(void) { return (uint64_t)g_ss_last_rw; }
+uint64_t sang_gpu_internal_height(void) { return (uint64_t)g_ss_last_rh; }
+
+float sang_gpu_last_render_scale(void) { return g_ss_last_scale; }
+
+static const char SANG_GPU_DOWN_SAMPLE_WGSL[] =
+    "struct VOut {\n"
+    "    @builtin(position) pos: vec4<f32>,\n"
+    "    @location(0) uv: vec2<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+    "@group(0) @binding(1) var samp: sampler;\n"
+    "@vertex\n"
+    "fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {\n"
+    "    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+    "    var o: VOut;\n"
+    "    o.pos = vec4<f32>(p[vi], 0.0, 1.0);\n"
+    "    o.uv = vec2<f32>(p[vi].x * 0.5 + 0.5, 0.5 - p[vi].y * 0.5);\n"
+    "    return o;\n"
+    "}\n"
+    "@fragment\n"
+    "fn fs_downsample(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n"
+    "    return textureSampleLevel(src, samp, uv, 0.0);\n"
+    "}\n"
+    "@fragment\n"
+    "fn fs_downsample_sharp(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n"
+    "    let dims = vec2<f32>(textureDimensions(src));\n"
+    "    let tx = 1.0 / dims;\n"
+    "    let c = textureSampleLevel(src, samp, uv, 0.0);\n"
+    "    let n = textureSampleLevel(src, samp, uv + vec2<f32>(0.0, -tx.y), 0.0)\n"
+    "        + textureSampleLevel(src, samp, uv + vec2<f32>(0.0, tx.y), 0.0)\n"
+    "        + textureSampleLevel(src, samp, uv + vec2<f32>(-tx.x, 0.0), 0.0)\n"
+    "        + textureSampleLevel(src, samp, uv + vec2<f32>(tx.x, 0.0), 0.0);\n"
+    "    return clamp(c * 1.36 - n * 0.09, vec4<f32>(0.0), vec4<f32>(1.0));\n"
+    "}\n"
+    "@fragment\n"
+    "fn fs_upscale_bicubic(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n"
+    "    let dims = vec2<f32>(textureDimensions(src));\n"
+    "    let tx = 1.0 / dims;\n"
+    "    let pos = uv * dims - vec2<f32>(0.5, 0.5);\n"
+    "    let base = floor(pos);\n"
+    "    let f = pos - base;\n"
+    "    var wx = array<f32, 4>(\n"
+    "        f.x * (-0.5 + f.x * (1.0 - 0.5 * f.x)),\n"
+    "        f.x * f.x * (1.5 * f.x - 2.5) + 1.0,\n"
+    "        f.x * (0.5 + f.x * (2.0 - 1.5 * f.x)),\n"
+    "        f.x * f.x * (0.5 * f.x - 0.5));\n"
+    "    var wy = array<f32, 4>(\n"
+    "        f.y * (-0.5 + f.y * (1.0 - 0.5 * f.y)),\n"
+    "        f.y * f.y * (1.5 * f.y - 2.5) + 1.0,\n"
+    "        f.y * (0.5 + f.y * (2.0 - 1.5 * f.y)),\n"
+    "        f.y * f.y * (0.5 * f.y - 0.5));\n"
+    "    let lo = tx * 0.5;\n"
+    "    let hi = vec2<f32>(1.0, 1.0) - tx * 0.5;\n"
+    "    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n"
+    "    for (var j = 0; j < 4; j = j + 1) {\n"
+    "        for (var i = 0; i < 4; i = i + 1) {\n"
+    "            let off = vec2<f32>(f32(i) - 1.0, f32(j) - 1.0);\n"
+    "            let suv = clamp((base + off + vec2<f32>(0.5, 0.5)) * tx, lo, hi);\n"
+    "            acc = acc + textureSampleLevel(src, samp, suv, 0.0) * (wx[i] * wy[j]);\n"
+    "        }\n"
+    "    }\n"
+    "    return acc;\n"
+    "}\n";
+
+static int sang_gpu_ensure_ssaa(SangGpu *s, WGPUDevice dev, uint32_t w, uint32_t h, WGPUTextureFormat fmt) {
+    if (g_ss_view && g_ss_w == w && g_ss_h == h && g_ss_fmt == fmt && g_ss_pipeline && g_ss_pipeline_sharp && g_ss_pipeline_bicubic && g_ss_bg) return 1;
+    if (g_ss_bg) { wgpuBindGroupRelease(g_ss_bg); g_ss_bg = NULL; }
+    if (g_ss_view) { wgpuTextureViewRelease(g_ss_view); g_ss_view = NULL; }
+    if (g_ss_tex) { wgpuTextureRelease(g_ss_tex); g_ss_tex = NULL; }
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+    td.size = (WGPUExtent3D){ w, h, 1u };
+    td.format = fmt;
+    g_ss_tex = wgpuDeviceCreateTexture(dev, &td);
+    g_ss_view = g_ss_tex ? wgpuTextureCreateView(g_ss_tex, NULL) : NULL;
+    if (!g_ss_view) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+    g_ss_w = w; g_ss_h = h; g_ss_fmt = fmt;
+    if (!g_ss_pipeline) {
+        g_ss_shader = sang_gpu_make_module(dev, SANG_GPU_DOWN_SAMPLE_WGSL);
+        if (!g_ss_shader) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+        WGPUBindGroupLayoutEntry le[2];
+        memset(le, 0, sizeof(le));
+        le[0].binding = 0u;
+        le[0].visibility = WGPUShaderStage_Fragment;
+        le[0].texture.sampleType = WGPUTextureSampleType_Float;
+        le[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+        le[1].binding = 1u;
+        le[1].visibility = WGPUShaderStage_Fragment;
+        le[1].sampler.type = WGPUSamplerBindingType_Filtering;
+        WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        bld.entryCount = 2u;
+        bld.entries = le;
+        g_ss_bgl = wgpuDeviceCreateBindGroupLayout(dev, &bld);
+        if (!g_ss_bgl) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pld.bindGroupLayoutCount = 1u;
+        pld.bindGroupLayouts = &g_ss_bgl;
+        g_ss_pl = wgpuDeviceCreatePipelineLayout(dev, &pld);
+        if (!g_ss_pl) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+        g_ss_sampler = sang_gpu_make_sampler(s, 1);
+        if (!g_ss_sampler) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+        g_ss_pipeline = sang_gpu_make_post_pipeline(s, g_ss_shader, g_ss_pl, "fs_downsample", fmt);
+        if (!g_ss_pipeline) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+        g_ss_pipeline_sharp = sang_gpu_make_post_pipeline(s, g_ss_shader, g_ss_pl, "fs_downsample_sharp", fmt);
+        if (!g_ss_pipeline_sharp) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+        g_ss_pipeline_bicubic = sang_gpu_make_post_pipeline(s, g_ss_shader, g_ss_pl, "fs_upscale_bicubic", fmt);
+        if (!g_ss_pipeline_bicubic) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+    }
+    WGPUBindGroupEntry e[2];
+    memset(e, 0, sizeof(e));
+    e[0].binding = 0u;
+    e[0].textureView = g_ss_view;
+    e[1].binding = 1u;
+    e[1].sampler = g_ss_sampler;
+    WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bd.layout = g_ss_bgl;
+    bd.entryCount = 2u;
+    bd.entries = e;
+    g_ss_bg = wgpuDeviceCreateBindGroup(dev, &bd);
+    if (!g_ss_bg) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+    return 1;
+}
+
+static void sang_gpu_encode_downsample(SangGpu *s, WGPUCommandEncoder enc, WGPUTextureView target) {
+    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    ca.view = target;
+    ca.loadOp = WGPULoadOp_Clear;
+    ca.storeOp = WGPUStoreOp_Store;
+    ca.clearValue = (WGPUColor){ 0.0, 0.0, 0.0, 1.0 };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1u;
+    rpd.colorAttachments = &ca;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    if (!rp) { s->last_error = SANG_GPU_ERR_POST; return; }
+    WGPURenderPipeline up = g_ss_pipeline;
+    if (g_upscale_mode == 1 && g_ss_pipeline_sharp) { up = g_ss_pipeline_sharp; }
+    if (g_upscale_mode == 2 && g_ss_pipeline_bicubic) { up = g_ss_pipeline_bicubic; }
+    wgpuRenderPassEncoderSetPipeline(rp, up);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0u, g_ss_bg, 0u, NULL);
+    wgpuRenderPassEncoderDraw(rp, 3u, 1u, 0u, 0u);
+    wgpuRenderPassEncoderEnd(rp);
+    wgpuRenderPassEncoderRelease(rp);
+}
+
+static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void *target_view,
+                                   uint32_t width, uint32_t height, uint32_t target_format);
+
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
                               uint32_t width, uint32_t height, uint32_t target_format) {
+    SangGpu *s = (SangGpu *)ctx;
+    float scale = g_render_scale;
+    g_ss_last_scale = 1.0f;
+    g_ss_last_rw = width; g_ss_last_rh = height;
+    if (!s || !device || !encoder || !target_view || width == 0u || height == 0u || (scale <= 1.01f && scale >= 0.99f)) {
+        sang_gpu_pre_pass_impl(ctx, device, encoder, target_view, width, height, target_format);
+        return;
+    }
+    WGPUDevice dev = (WGPUDevice)device;
+    if (!s->gpu_ready || s->device != dev || s->target_fmt != (WGPUTextureFormat)target_format) {
+        (void)sang_gpu_init_gpu(s, dev, (WGPUTextureFormat)target_format);
+    }
+    uint32_t rw = (uint32_t)((float)width * scale + 0.5f);
+    uint32_t rh = (uint32_t)((float)height * scale + 0.5f);
+    if (rw == 0u) { rw = 1u; }
+    if (rh == 0u) { rh = 1u; }
+    g_ss_last_rw = rw; g_ss_last_rh = rh;
+    if (!sang_gpu_ensure_ssaa(s, dev, rw, rh, (WGPUTextureFormat)target_format)) {
+        sang_gpu_pre_pass_impl(ctx, device, encoder, target_view, width, height, target_format);
+        return;
+    }
+    g_ss_last_scale = scale;
+    sang_gpu_pre_pass_impl(ctx, device, encoder, (void *)g_ss_view, rw, rh, target_format);
+    sang_gpu_encode_downsample(s, (WGPUCommandEncoder)encoder, (WGPUTextureView)target_view);
+}
+static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void *target_view,
+                                   uint32_t width, uint32_t height, uint32_t target_format) {
     SangGpu *s = (SangGpu *)ctx;
     WGPUDevice dev = (WGPUDevice)device;
     WGPUCommandEncoder enc = (WGPUCommandEncoder)encoder;
@@ -10641,6 +11369,7 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
         s->deferred.params[3] = (float)s->light_count;
         s->deferred.params2[0] = (float)width;
         s->deferred.params2[1] = (float)height;
+        sang_gpu_apply_vol_uniform(s); // R21 : parametres volume persists
         wgpuQueueWriteBuffer(queue, s->deferred_uni_buf, 0u, &s->deferred, sizeof(SangGpuDeferred));
         s->stat_bytes_frame += sizeof(SangGpuDeferred);
         if (s->light_count > 0u) {
@@ -10670,6 +11399,18 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
             memcpy(cp.mask, s->fx_cutout_mask, sizeof(cp.mask));
             wgpuQueueWriteBuffer(queue, s->cutout_uni_buf, 0u, &cp, sizeof(SangGpuCutoutParams));
             s->stat_bytes_frame += sizeof(SangGpuCutoutParams);
+        }
+        if (s->xray_enabled && s->xray_uni_buf) {
+            float xp[12];
+            memset(xp, 0, sizeof(xp));
+            memcpy(xp, s->xray_color, 3u * sizeof(float));
+            xp[3] = 1.0f;
+            memcpy(xp + 4, s->xray_params, 4u * sizeof(float));
+            xp[8] = (float)width;
+            xp[9] = (float)height;
+            xp[10] = 2.0f;
+            wgpuQueueWriteBuffer(queue, s->xray_uni_buf, 0u, xp, sizeof(xp));
+            s->stat_bytes_frame += sizeof(xp);
         }
         if (ssao_run) {
             uint32_t hw = width / 2u; if (hw == 0u) hw = 1u;
@@ -10940,6 +11681,23 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
                 s->stat_indices += m->index_count * m->instance_count;
             }
         }
+        // XRAY : seconde passe des modèles instanciés, profondeur inversée.
+        // Le FS ne dessine que les instances en mode fx 7 (opacité fx0.y) et
+        // seulement leurs fragments cachés ; fusion additive sur g2 seul.
+        if (s->xray_enabled && s->r2_gbuf_xray_pipeline && s->xray_bg && s->skin_frame_bg) {
+            for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
+                SangGpuModel *m = &s->models[i];
+                if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->instance_count == 0u || !m->has_xray) continue;
+                wgpuRenderPassEncoderSetPipeline(grp, s->r2_gbuf_xray_pipeline);
+                wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->skin_frame_bg, 0u, NULL);
+                wgpuRenderPassEncoderSetBindGroup(grp, 1u, m->bg, 0u, NULL);
+                wgpuRenderPassEncoderSetBindGroup(grp, 2u, s->xray_bg, 0u, NULL);
+                wgpuRenderPassEncoderSetIndexBuffer(grp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
+                                                    m->index_count * sizeof(uint32_t));
+                wgpuRenderPassEncoderDrawIndexed(grp, (uint32_t)m->index_count, (uint32_t)m->instance_count, 0u, 0, 0u);
+                s->stat_draws += 1u;
+            }
+        }
         wgpuRenderPassEncoderEnd(grp);
         wgpuRenderPassEncoderRelease(grp);
 #if SANG_GPU_HAS_WGPU
@@ -11038,6 +11796,7 @@ static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *targ
             fxf.params[3] = s->fx_decal_offset;
             fxf.params2[0] = (float)width;
             fxf.params2[1] = (float)height;
+            fxf.params2[2] = (float)s->fx_xray;
             fxf.sil_pos[3] = s->fx_sil_hw;
             fxf.sil_params[0] = s->fx_sil_hh;
             fxf.sil_params[1] = s->fx_sil_alpha;
@@ -11577,6 +12336,457 @@ uint64_t sang_gpu_offscreen_capture(uint64_t w, uint64_t h, uint8_t *out, uint64
     return 1uLL;
 }
 
+uint64_t sang_gpu_pipelines_created(void) {
+    return g_sang.pipelines_created;
+}
+
+// Préchauffage : force la création de tous les pipelines paresseux (hdr, env,
+// tex, shadow, compute, fx, cutout, post, bloom, gbuf texturé) pour qu aucun
+// ne soit créé au premier usage en jeu. Best-effort : chaque init est gardée
+// par son drapeau ready, last_error est préservé, et les inits dont l état
+// n est pas prêt (formats, dimensions) resteront à leur chemin paresseux.
+uint64_t sang_gpu_prewarm(void) {
+    if (!g_sang.gpu_ready) return 0uLL;
+    uint64_t saved_error = g_sang.last_error;
+    uint64_t ok = 0uLL;
+    if (!g_sang.hdr_ready) ok |= (uint64_t)sang_gpu_init_hdr(&g_sang);
+    if (!g_sang.env_gpu_ready) ok |= (uint64_t)sang_gpu_init_env(&g_sang);
+    if (!g_sang.tex_ready) ok |= (uint64_t)sang_gpu_init_tex(&g_sang);
+    if (!g_sang.shadow_ready) ok |= (uint64_t)sang_gpu_init_shadow(&g_sang);
+    if (!g_sang.compute_ready) ok |= (uint64_t)sang_gpu_init_compute(&g_sang);
+    if (!g_sang.fx_gpu_ready) ok |= (uint64_t)sang_gpu_init_fx(&g_sang);
+    if (!g_sang.cutout_gpu_ready) ok |= (uint64_t)sang_gpu_init_cutout(&g_sang);
+    if (!g_sang.post_ready) ok |= (uint64_t)sang_gpu_init_post(&g_sang);
+    if (!g_sang.bloom_ready) ok |= (uint64_t)sang_gpu_init_bloom(&g_sang);
+    if (!g_sang.bloom_pyr_ready) ok |= (uint64_t)sang_gpu_init_bloom_pyr(&g_sang);
+    if (!g_sang.gbuf_tex_ready) ok |= (uint64_t)sang_gpu_ensure_gbuf_tex_pipelines(&g_sang);
+    g_sang.last_error = saved_error;
+    return ok;
+}
+// ---------------------------------------------------------------------------
+// R21 : volume de lumiere bakee — remplace la carte 2D (qui ignorait hauteur
+// et orientation : facades et toits ne recevaient rien). 2 textures tableau
+// 2D 128x128 x 12 couches RGBA16F (3,1 Mo au total) :
+//   vol_w : RGBA = poids scalaire de chacun des 4 groupes de lampes ;
+//   vol_d : RGB = direction dominante (x0.5+0.5), A = poids total.
+// Bake : une passe fullscreen par couche (12 submits, un write uniform par
+// couche AVANT chaque submit), MRT 2 cibles, occlusion ray-box contre les AABB
+// du decor fournies par l application. Echantillonnage deferred : 2 samples
+// tableau + lerp manuel entre couches (trilineaire), decalage le long de la
+// normale contre les fuites (vol_inv.w).
+// ---------------------------------------------------------------------------
+
+static const char SANG_GPU_VOL_BAKE_WGSL[] =
+    "struct VolParams {\n"
+    "    origin: vec4<f32>,\n"
+    "    inv_size: vec4<f32>,\n"
+    "    counts: vec4<f32>,\n"
+    "};\n"
+    "struct Light {\n"
+    "    pos_range: vec4<f32>,\n"
+    "    dir_cone: vec4<f32>,\n"
+    "    color_intensity: vec4<f32>,\n"
+    "    params: vec4<f32>,\n"
+    "};\n"
+    "struct Box {\n"
+    "    bmin: vec4<f32>,\n"
+    "    bmax: vec4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> vp: VolParams;\n"
+    "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
+    "@group(0) @binding(2) var<storage, read> boxes: array<Box>;\n"
+    "struct VOut {\n"
+    "    @builtin(position) pos: vec4<f32>,\n"
+    "};\n"
+    "@vertex\n"
+    "fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {\n"
+    "    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+    "    var out: VOut;\n"
+    "    out.pos = vec4<f32>(p[vi], 0.0, 1.0);\n"
+    "    return out;\n"
+    "}\n"
+    "fn ray_box(o: vec3<f32>, d: vec3<f32>, tmax: f32, bmin: vec3<f32>, bmax: vec3<f32>) -> bool {\n"
+    "    var t0 = 0.0;\n"
+    "    var t1 = tmax;\n"
+    "    if (abs(d.x) < 0.00001) {\n"
+    "        if (o.x < bmin.x || o.x > bmax.x) { return false; }\n"
+    "    } else {\n"
+    "        let iv = 1.0 / d.x;\n"
+    "        var ta = (bmin.x - o.x) * iv;\n"
+    "        var tb = (bmax.x - o.x) * iv;\n"
+    "        if (ta > tb) { let tmp = ta; ta = tb; tb = tmp; }\n"
+    "        t0 = max(t0, ta);\n"
+    "        t1 = min(t1, tb);\n"
+    "        if (t0 > t1) { return false; }\n"
+    "    }\n"
+    "    if (abs(d.y) < 0.00001) {\n"
+    "        if (o.y < bmin.y || o.y > bmax.y) { return false; }\n"
+    "    } else {\n"
+    "        let iv = 1.0 / d.y;\n"
+    "        var ta = (bmin.y - o.y) * iv;\n"
+    "        var tb = (bmax.y - o.y) * iv;\n"
+    "        if (ta > tb) { let tmp = ta; ta = tb; tb = tmp; }\n"
+    "        t0 = max(t0, ta);\n"
+    "        t1 = min(t1, tb);\n"
+    "        if (t0 > t1) { return false; }\n"
+    "    }\n"
+    "    if (abs(d.z) < 0.00001) {\n"
+    "        if (o.z < bmin.z || o.z > bmax.z) { return false; }\n"
+    "    } else {\n"
+    "        let iv = 1.0 / d.z;\n"
+    "        var ta = (bmin.z - o.z) * iv;\n"
+    "        var tb = (bmax.z - o.z) * iv;\n"
+    "        if (ta > tb) { let tmp = ta; ta = tb; tb = tmp; }\n"
+    "        t0 = max(t0, ta);\n"
+    "        t1 = min(t1, tb);\n"
+    "        if (t0 > t1) { return false; }\n"
+    "    }\n"
+    "    return true;\n"
+    "}\n"
+    "struct VolOut {\n"
+    "    @location(0) w: vec4<f32>,\n"
+    "    @location(1) d: vec4<f32>,\n"
+    "};\n"
+    "@fragment\n"
+    "fn fs_vol_bake(@builtin(position) fc: vec4<f32>) -> VolOut {\n"
+    "    let uv = fc.xy / vp.counts.zw;\n"
+    "    let wp = vec3<f32>(vp.origin.x + uv.x / vp.inv_size.x, vp.origin.y, vp.origin.z + uv.y / vp.inv_size.z);\n"
+    "    var w = vec4<f32>(0.0, 0.0, 0.0, 0.0);\n"
+    "    var dacc = vec3<f32>(0.0, 0.0, 0.0);\n"
+    "    let nl = u32(vp.counts.x);\n"
+    "    let nb = u32(vp.counts.y);\n"
+    "    for (var i = 0u; i < nl; i = i + 1u) {\n"
+    "        let L = lights[i];\n"
+    "        if (L.params.x != 0.0) { continue; }\n"
+    "        if (L.params.z < 0.5) { continue; }\n"
+    "        let to_l = L.pos_range.xyz - wp;\n"
+    "        let dist = length(to_l);\n"
+    "        let range = L.pos_range.w;\n"
+    "        if (range > 0.0 && dist >= range) { continue; }\n"
+    "        let dd = max(dist, 0.0001);\n"
+    "        var att = 1.0 / (dd * dd);\n"
+    "        if (range > 0.0) {\n"
+    "            let r = dd / range;\n"
+    "            let r2 = r * r;\n"
+    "            let t = clamp(1.0 - r2 * r2, 0.0, 1.0);\n"
+    "            att = att * t * t;\n"
+    "        }\n"
+    "        let dirl = to_l / dd;\n"
+    "        var vis = true;\n"
+    "        for (var b = 0u; b < nb; b = b + 1u) {\n"
+    "            let B = boxes[b];\n"
+    "            let bc = (B.bmin.xyz + B.bmax.xyz) * 0.5;\n"
+    "            let rc = length(bc - wp);\n"
+    "            let br = length(B.bmax.xyz - B.bmin.xyz);\n"
+    "            if (rc > dd + br) { continue; }\n"
+    "            if (ray_box(wp, dirl, dd, B.bmin.xyz, B.bmax.xyz)) { vis = false; break; }\n"
+    "        }\n"
+    "        if (!vis) { continue; }\n"
+    "        let e = att * L.color_intensity.a;\n"
+    "        let g = u32(L.params.w);\n"
+    "        if (g == 0u) { w.x = w.x + e; }\n"
+    "        else if (g == 1u) { w.y = w.y + e; }\n"
+    "        else if (g == 2u) { w.z = w.z + e; }\n"
+    "        else { w.w = w.w + e; }\n"
+    "        dacc = dacc + dirl * e;\n"
+    "    }\n"
+    "    let cap = vp.inv_size.w;\n"
+    "    w = min(w, vec4<f32>(cap, cap, cap, cap));\n"
+    "    var dout = vec3<f32>(0.0, 1.0, 0.0);\n"
+    "    let dl = length(dacc);\n"
+    "    if (dl > 0.00001) { dout = dacc / dl; }\n"
+    "    var o: VolOut;\n"
+    "    o.w = w;\n"
+    "    o.d = vec4<f32>(dout * 0.5 + vec3<f32>(0.5, 0.5, 0.5), w.x + w.y + w.z + w.w);\n"
+    "    return o;\n"
+    "}\n";
+
+static int sang_gpu_ensure_vol(SangGpu *s) {
+    if (s->vol_pipeline && s->vol_bg && s->vol_w_view && s->vol_d_view && s->vol_sampler && s->vol_uni_buf && s->vol_lights_buf && s->vol_boxes_buf) return 1;
+    WGPUDevice dev = s->device;
+    if (!dev) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+    if (!s->vol_w_view) {
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
+        td.size = (WGPUExtent3D){ SANG_GPU_VOL_RES, SANG_GPU_VOL_RES, SANG_GPU_VOL_LAYERS };
+        td.format = WGPUTextureFormat_RGBA16Float;
+        s->vol_w_tex = wgpuDeviceCreateTexture(dev, &td);
+        s->vol_d_tex = wgpuDeviceCreateTexture(dev, &td);
+        s->vol_w_view = s->vol_w_tex ? wgpuTextureCreateView(s->vol_w_tex, NULL) : NULL;
+        s->vol_d_view = s->vol_d_tex ? wgpuTextureCreateView(s->vol_d_tex, NULL) : NULL;
+        if (!s->vol_w_view || !s->vol_d_view) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        for (uint32_t z = 0u; z < SANG_GPU_VOL_LAYERS; z++) {
+            WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+            vd.dimension = WGPUTextureViewDimension_2D;
+            vd.baseArrayLayer = z;
+            vd.arrayLayerCount = 1u;
+            s->vol_layer_w[z] = wgpuTextureCreateView(s->vol_w_tex, &vd);
+            s->vol_layer_d[z] = wgpuTextureCreateView(s->vol_d_tex, &vd);
+            if (!s->vol_layer_w[z] || !s->vol_layer_d[z]) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        }
+        s->vol_sampler = sang_gpu_make_sampler(s, 1);
+        if (!s->vol_sampler) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        if (s->vol_noff == 0.0f) { s->vol_noff = 0.35f; }
+        if (s->vol_wrap == 0.0f) { s->vol_wrap = 0.25f; }
+    }
+    if (!s->vol_pipeline) {
+        s->vol_shader = sang_gpu_make_module(dev, SANG_GPU_VOL_BAKE_WGSL);
+        if (!s->vol_shader) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        WGPUBindGroupLayoutEntry le[3];
+        memset(le, 0, sizeof(le));
+        le[0].binding = 0u;
+        le[0].visibility = WGPUShaderStage_Fragment;
+        le[0].buffer.type = WGPUBufferBindingType_Uniform;
+        le[1].binding = 1u;
+        le[1].visibility = WGPUShaderStage_Fragment;
+        le[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        le[2].binding = 2u;
+        le[2].visibility = WGPUShaderStage_Fragment;
+        le[2].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        bld.entryCount = 3u;
+        bld.entries = le;
+        s->vol_bgl = wgpuDeviceCreateBindGroupLayout(dev, &bld);
+        if (!s->vol_bgl) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pld.bindGroupLayoutCount = 1u;
+        pld.bindGroupLayouts = &s->vol_bgl;
+        s->vol_pl = wgpuDeviceCreatePipelineLayout(dev, &pld);
+        if (!s->vol_pl) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        s->vol_uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, 48u);
+        s->vol_lights_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Storage,
+            (uint64_t)SANG_GPU_VOL_MAX_LIGHTS * sizeof(SangGpuLight));
+        s->vol_boxes_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Storage,
+            (uint64_t)SANG_GPU_VOL_MAX_BOXES * sizeof(SangGpuBox));
+        if (!s->vol_uni_buf || !s->vol_lights_buf || !s->vol_boxes_buf) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        WGPUBindGroupEntry be[3];
+        memset(be, 0, sizeof(be));
+        be[0].binding = 0u;
+        be[0].buffer = s->vol_uni_buf;
+        be[0].size = 48u;
+        be[1].binding = 1u;
+        be[1].buffer = s->vol_lights_buf;
+        be[1].size = (uint64_t)SANG_GPU_VOL_MAX_LIGHTS * sizeof(SangGpuLight);
+        be[2].binding = 2u;
+        be[2].buffer = s->vol_boxes_buf;
+        be[2].size = (uint64_t)SANG_GPU_VOL_MAX_BOXES * sizeof(SangGpuBox);
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = s->vol_bgl;
+        bgd.entryCount = 3u;
+        bgd.entries = be;
+        s->vol_bg = wgpuDeviceCreateBindGroup(dev, &bgd);
+        if (!s->vol_bg) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+        WGPUFragmentState dfrag;
+        memset(&dfrag, 0, sizeof(dfrag));
+        dfrag.module = s->vol_shader;
+        dfrag.entryPoint = (WGPUStringView){ .data = "fs_vol_bake", .length = 11u };
+        WGPUColorTargetState tgts[2];
+        memset(tgts, 0, sizeof(tgts));
+        tgts[0].format = WGPUTextureFormat_RGBA16Float;
+        tgts[0].writeMask = WGPUColorWriteMask_All;
+        tgts[1].format = WGPUTextureFormat_RGBA16Float;
+        tgts[1].writeMask = WGPUColorWriteMask_All;
+        dfrag.targetCount = 2u;
+        dfrag.targets = tgts;
+        WGPURenderPipelineDescriptor ddesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        ddesc.layout = s->vol_pl;
+        ddesc.vertex.module = s->vol_shader;
+        ddesc.vertex.entryPoint = (WGPUStringView){ .data = "vs_fullscreen", .length = 13u };
+        ddesc.vertex.bufferCount = 0u;
+        ddesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        ddesc.primitive.cullMode = WGPUCullMode_None;
+        ddesc.multisample.count = 1u;
+        ddesc.multisample.mask = 0xFFFFFFFFu;
+        ddesc.fragment = &dfrag;
+        s->vol_pipeline = wgpuDeviceCreateRenderPipeline(dev, &ddesc);
+        if (!s->vol_pipeline) { s->last_error = SANG_GPU_ERR_BAKE; return 0; }
+    }
+    return 1;
+}
+
+static void sang_gpu_apply_vol_uniform(SangGpu *s) {
+    s->deferred.vol_xform[0] = s->vol_ox;
+    s->deferred.vol_xform[1] = s->vol_oy;
+    s->deferred.vol_xform[2] = s->vol_oz;
+    s->deferred.vol_xform[3] = 0.0f;
+    s->deferred.vol_inv[0] = s->vol_isx;
+    s->deferred.vol_inv[1] = s->vol_isy;
+    s->deferred.vol_inv[2] = s->vol_isz;
+    s->deferred.vol_inv[3] = s->vol_noff;
+    for (uint32_t i = 0u; i < 4u; i++) { s->deferred.vol_gain[i] = s->vol_gain[i]; }
+    s->deferred.vol_col0[0] = s->vol_col[0][0];
+    s->deferred.vol_col0[1] = s->vol_col[0][1];
+    s->deferred.vol_col0[2] = s->vol_col[0][2];
+    s->deferred.vol_col0[3] = s->vol_wrap;
+    s->deferred.vol_col1[0] = s->vol_col[1][0];
+    s->deferred.vol_col1[1] = s->vol_col[1][1];
+    s->deferred.vol_col1[2] = s->vol_col[1][2];
+    s->deferred.vol_col1[3] = s->vol_enabled ? 1.0f : 0.0f;
+    s->deferred.vol_col2[0] = s->vol_col[2][0];
+    s->deferred.vol_col2[1] = s->vol_col[2][1];
+    s->deferred.vol_col2[2] = s->vol_col[2][2];
+    s->deferred.vol_col2[3] = 0.0f;
+    s->deferred.vol_col3[0] = s->vol_col[3][0];
+    s->deferred.vol_col3[1] = s->vol_col[3][1];
+    s->deferred.vol_col3[2] = s->vol_col[3][2];
+    s->deferred.vol_col3[3] = 0.0f;
+}
+
+uint64_t sang_gpu_bake_volume(const SangGpuLight *lights, uint64_t count, const SangGpuBox *boxes, uint64_t box_count,
+                              float ox, float oy, float oz, float sx, float sy, float sz) {
+    SangGpu *s = &g_sang;
+    s->last_error = SANG_GPU_ERR_NONE;
+    if (count > (uint64_t)SANG_GPU_VOL_MAX_LIGHTS || box_count > (uint64_t)SANG_GPU_VOL_MAX_BOXES
+        || (count > 0uLL && !lights) || (box_count > 0uLL && !boxes)) {
+        s->last_error = SANG_GPU_ERR_BAD_ARG;
+        return 0uLL;
+    }
+    if (!isfinite(ox) || !isfinite(oy) || !isfinite(oz) || !isfinite(sx) || !isfinite(sy) || !isfinite(sz)
+        || sx <= 0.0f || sy <= 0.0f || sz <= 0.0f) {
+        s->last_error = SANG_GPU_ERR_BAD_ARG;
+        return 0uLL;
+    }
+    if (!s->device || !s->queue) { s->last_error = SANG_GPU_ERR_BAKE; return 0uLL; }
+    if (!sang_gpu_ensure_vol(s)) return 0uLL;
+    s->vol_ox = ox; s->vol_oy = oy; s->vol_oz = oz;
+    s->vol_isx = 1.0f / sx; s->vol_isy = 1.0f / sy; s->vol_isz = 1.0f / sz;
+    s->vol_enabled = 1u;
+    sang_gpu_apply_vol_uniform(s);
+    if (count > 0uLL) {
+        wgpuQueueWriteBuffer(s->queue, s->vol_lights_buf, 0u, lights, (size_t)count * sizeof(SangGpuLight));
+    }
+    if (box_count > 0uLL) {
+        wgpuQueueWriteBuffer(s->queue, s->vol_boxes_buf, 0u, boxes, (size_t)box_count * sizeof(SangGpuBox));
+    }
+    struct timespec t0;
+    struct timespec t1;
+    int measuring = s->vol_measure ? 1 : 0;
+    if (measuring) { clock_gettime(CLOCK_MONOTONIC, &t0); }
+    for (uint32_t z = 0u; z < SANG_GPU_VOL_LAYERS; z++) {
+        float uni[12];
+        uni[0] = ox;
+        uni[1] = oy + ((float)z + 0.5f) * sy / (float)SANG_GPU_VOL_LAYERS;
+        uni[2] = oz;
+        uni[3] = 0.0f;
+        uni[4] = s->vol_isx;
+        uni[5] = s->vol_isy;
+        uni[6] = s->vol_isz;
+        uni[7] = SANG_GPU_VOL_CAP;
+        uni[8] = (float)count;
+        uni[9] = (float)box_count;
+        uni[10] = (float)SANG_GPU_VOL_RES;
+        uni[11] = (float)SANG_GPU_VOL_RES;
+        wgpuQueueWriteBuffer(s->queue, s->vol_uni_buf, 0u, uni, sizeof(uni));
+        WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(s->device, &ed);
+        if (!enc) { s->last_error = SANG_GPU_ERR_BAKE; return 0uLL; }
+        WGPURenderPassColorAttachment ca0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca0.view = s->vol_layer_w[z];
+        ca0.loadOp = WGPULoadOp_Clear;
+        ca0.storeOp = WGPUStoreOp_Store;
+        ca0.clearValue = (WGPUColor){ 0.0, 0.0, 0.0, 1.0 };
+        WGPURenderPassColorAttachment ca1 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca1.view = s->vol_layer_d[z];
+        ca1.loadOp = WGPULoadOp_Clear;
+        ca1.storeOp = WGPUStoreOp_Store;
+        ca1.clearValue = (WGPUColor){ 0.0, 0.0, 0.0, 1.0 };
+        WGPURenderPassColorAttachment cas[2];
+        cas[0] = ca0;
+        cas[1] = ca1;
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = 2u;
+        rpd.colorAttachments = cas;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        if (!rp) {
+            wgpuCommandEncoderRelease(enc);
+            s->last_error = SANG_GPU_ERR_BAKE;
+            return 0uLL;
+        }
+        wgpuRenderPassEncoderSetPipeline(rp, s->vol_pipeline);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0u, s->vol_bg, 0u, NULL);
+        wgpuRenderPassEncoderDraw(rp, 3u, 1u, 0u, 0u);
+        wgpuRenderPassEncoderEnd(rp);
+        wgpuRenderPassEncoderRelease(rp);
+        WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+        wgpuCommandEncoderRelease(enc);
+        if (!cmd) { s->last_error = SANG_GPU_ERR_BAKE; return 0uLL; }
+        wgpuQueueSubmit(s->queue, 1u, &cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+    if (measuring) {
+        WGPUBuffer rb = sang_gpu_make_buffer(s->device, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, 1024u);
+        if (rb) {
+            WGPUCommandEncoderDescriptor ed2 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+            WGPUCommandEncoder enc2 = wgpuDeviceCreateCommandEncoder(s->device, &ed2);
+            if (enc2) {
+                WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+                src.texture = s->vol_w_tex;
+                src.origin = (WGPUOrigin3D){ 0u, 0u, 0u };
+                WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+                dst.layout.bytesPerRow = 1024u;
+                dst.layout.rowsPerImage = 1u;
+                dst.buffer = rb;
+                WGPUExtent3D ext = { SANG_GPU_VOL_RES, 1u, 1u };
+                wgpuCommandEncoderCopyTextureToBuffer(enc2, &src, &dst, &ext);
+                WGPUCommandBufferDescriptor cbd2 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+                WGPUCommandBuffer cmd2 = wgpuCommandEncoderFinish(enc2, &cbd2);
+                wgpuCommandEncoderRelease(enc2);
+                if (cmd2) {
+                    wgpuQueueSubmit(s->queue, 1u, &cmd2);
+                    wgpuCommandBufferRelease(cmd2);
+                    SangMapWait *wait = NULL;
+                    const uint8_t *mapped = sang_gpu_map_read(s->device, rb, 1024u, &wait);
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    s->vol_last_ms = (float)(t1.tv_sec - t0.tv_sec) * 1000.0f
+                        + (float)(t1.tv_nsec - t0.tv_nsec) / 1000000.0f;
+                    if (s->vol_measure) {
+                        printf("sang: bake volume ms=%.3f\n", s->vol_last_ms);
+                    }
+                    if (mapped && wait) { sang_map_wait_release(wait); }
+                } else {
+                    wgpuBufferRelease(rb);
+                }
+            } else {
+                wgpuBufferRelease(rb);
+            }
+        }
+    }
+    return count;
+}
+
+void sang_gpu_set_vol_group(uint64_t idx, float gain) {
+    if (idx >= 4uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
+    g_sang.vol_gain[idx] = (isfinite(gain) && gain >= 0.0f) ? gain : 0.0f;
+    sang_gpu_apply_vol_uniform(&g_sang);
+}
+
+void sang_gpu_set_vol_color(uint64_t idx, float r, float g, float b) {
+    if (idx >= 4uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
+    g_sang.vol_col[idx][0] = isfinite(r) ? r : 0.0f;
+    g_sang.vol_col[idx][1] = isfinite(g) ? g : 0.0f;
+    g_sang.vol_col[idx][2] = isfinite(b) ? b : 0.0f;
+    sang_gpu_apply_vol_uniform(&g_sang);
+}
+
+void sang_gpu_set_vol_wrap(float w) {
+    g_sang.vol_wrap = (isfinite(w) && w >= 0.0f && w <= 1.0f) ? w : 0.25f;
+    sang_gpu_apply_vol_uniform(&g_sang);
+}
+
+void sang_gpu_set_vol_noffset(float m) {
+    g_sang.vol_noff = (isfinite(m) && m >= 0.0f) ? m : 0.35f;
+    sang_gpu_apply_vol_uniform(&g_sang);
+}
+
+void sang_gpu_set_vol_measure(uint64_t on) {
+    g_sang.vol_measure = on ? 1u : 0u;
+}
+
+float sang_gpu_vol_last_ms(void) {
+    return g_sang.vol_last_ms;
+}
+
 #else // !SANG_GPU_HAS_WGPU : stub fail-closed, la soumission CPU reste testable.
 
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
@@ -11604,5 +12814,22 @@ uint64_t sang_gpu_debug_read_hdr_color(uint64_t x, uint64_t y, uint64_t *out, ui
     (void)x; (void)y; (void)out; (void)out_cap;
     return 0uLL; // pas de GPU : readback impossible, fail-closed
 }
+
+uint64_t sang_gpu_pipelines_created(void) { return 0uLL; }
+uint64_t sang_gpu_prewarm(void) { return 0uLL; }
+
+// R21 : stubs fail-closed (branche sans GPU).
+uint64_t sang_gpu_bake_volume(const SangGpuLight *lights, uint64_t count, const SangGpuBox *boxes, uint64_t box_count,
+                              float ox, float oy, float oz, float sx, float sy, float sz) {
+    (void)lights; (void)count; (void)boxes; (void)box_count;
+    (void)ox; (void)oy; (void)oz; (void)sx; (void)sy; (void)sz;
+    return 0uLL; // pas de GPU : bake impossible, fail-closed
+}
+void sang_gpu_set_vol_group(uint64_t idx, float gain) { (void)idx; (void)gain; }
+void sang_gpu_set_vol_color(uint64_t idx, float r, float g, float b) { (void)idx; (void)r; (void)g; (void)b; }
+void sang_gpu_set_vol_wrap(float w) { (void)w; }
+void sang_gpu_set_vol_noffset(float m) { (void)m; }
+void sang_gpu_set_vol_measure(uint64_t on) { (void)on; }
+float sang_gpu_vol_last_ms(void) { return 0.0f; }
 
 #endif // SANG_GPU_HAS_WGPU

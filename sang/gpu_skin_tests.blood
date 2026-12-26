@@ -645,12 +645,14 @@ test "gpu_skin: équivalence GPU vs CPU sur mini-rig (readback compute, skip san
         assert gp2.x.to_bits() == bind.x.to_bits()
         assert gp2.y.to_bits() == bind.y.to_bits()
         assert gp2.z.to_bits() == bind.z.to_bits()
-        // Compteurs GPU : 1 draw, 1 instance, bytes_frame = 128 + 96 + 4×64
+        // Compteurs GPU : 1 draw, 1 instance, bytes_frame = 128 + 144 + 4×64
+        // R12 : stride instance 96 -> 144 octets (fx[12] : mode, coupe, bande,
+        // grille, couleurs scan/bord) ; bytes_frame suit le nouveau stride.
         // (AUCUN octet R1, sommets non re-uploadés), bytes_static = upload unique.
         let st = gpu_draw_stats()
         assert st.draws == 1u64
         assert st.instances == 1u64
-        assert st.bytes_frame == 128u64 + 96u64 + 4u64 * 64u64
+        assert st.bytes_frame == 128u64 + 144u64 + 4u64 * 64u64
         assert st.bytes_static == 9u64 * 96u64 + 9u64 * 4u64 + 2u64 * 48u64
         // Seconde frame identique : bytes_static NE DOIT PAS bouger (upload
         // unique des sommets de bind), bytes_frame identique.
@@ -938,11 +940,12 @@ fn skin_gpu_equivalence_legacy(path: str, clips: [u64], fracs: [f32]) -> Option<
         }
     }
     // Compteurs GPU de la dernière frame : 1 draw, 1 instance, formule exacte
-    // bytes_frame = 128 + 96 + joint_count×64 (aucun octet R1, sommets non re-uploadés).
+    // bytes_frame = 128 + 144 + joint_count×64 (aucun octet R1, sommets non re-uploadés).
+    // R12 : stride instance 96 -> 144 octets (fx[12]) ; bytes_frame suit.
     let st = gpu_draw_stats()
     assert st.draws == 1u64
     assert st.instances == 1u64
-    assert st.bytes_frame == 128u64 + 96u64 + joint_count * 64u64
+    assert st.bytes_frame == 128u64 + 144u64 + joint_count * 64u64
     assert st.bytes_static == vertex_count * 96u64 + data.indices.len() * 4u64 + 48u64
     .Some((worst_dp, worst_dn, samples))
 }
@@ -1084,4 +1087,339 @@ test "gpu_skin R9: builder statique refuse scène vide" {
         }
     }
     assert refused
+}
+
+
+// ============================================================================
+// R12 — effets par instance sur modèles statiques (reconstruction).
+// Preuve GPU par readback (skip silencieux sans host GPU), sur le mini-triangle
+// plein cadre du test de lueur R11. Layout fx documenté dans docs/API.md.
+// ============================================================================
+
+fn fxij_push12(mut v: Vec<f32>, mode: f32, cut: f32, band: f32, freq: f32, dark: f32, sr: f32, sg: f32, sb: f32, er: f32, eg: f32, eb: f32) {
+    v.push(mode)
+    v.push(cut)
+    v.push(band)
+    v.push(freq)
+    v.push(dark)
+    v.push(sr)
+    v.push(sg)
+    v.push(sb)
+    v.push(er)
+    v.push(eg)
+    v.push(eb)
+    v.push(0.0f32)
+}
+
+fn fxij_push12k(mut v: Vec<f32>, mode: f32, cut: f32, band: f32, freq: f32, dark: f32, sr: f32, sg: f32, sb: f32, er: f32, eg: f32, eb: f32, k: f32) {
+    v.push(mode)
+    v.push(cut)
+    v.push(band)
+    v.push(freq)
+    v.push(dark)
+    v.push(sr)
+    v.push(sg)
+    v.push(sb)
+    v.push(er)
+    v.push(eg)
+    v.push(eb)
+    v.push(k)
+}
+
+test "gpu_fx_instance: reconstruction R12 — mode 0 invariant, dessus assombri, bande lumineuse (readback GPU)" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(32.0f32, 32.0f32, "gpu-inst-fx-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let scene = GlbStaticScene {
+            info: skin_info(3u64, 1u64),
+            primitives: Vec.with_capacity<GlbScenePrimitive>(1u64),
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+        }
+        let mesh: GlbScenePrimitive = GlbScenePrimitive {
+            positions: skin_vvec3([math.Vec3.new(-0.8f32, -0.8f32, 0.0f32), math.Vec3.new(0.8f32, -0.8f32, 0.0f32), math.Vec3.new(0.0f32, 0.8f32, 0.0f32)]),
+            normals: skin_vvec3([math.Vec3.Z, math.Vec3.Z, math.Vec3.Z]),
+            indices: skin_vu32([0u32, 1u32, 2u32]),
+            material: GlbMaterial {
+                name: "fx".clone(),
+                base_color: ui.Color { r: 0.5f32, g: 0.5f32, b: 0.5f32, a: 1.0f32 },
+                emissive: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+                metallic: 0.0f32,
+                roughness: 0.8f32,
+                double_sided: true,
+            },
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+            normals_generated: false,
+        }
+        scene.primitives.push(mesh)
+        let data = gpu_model_build_static(scene)?
+        let model_id = gpu_upload_static_model(data)
+        assert model_id != 0u64
+        defer gpu_free_model(model_id)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        gpu_set_visual_time(0.0f32)
+        gpu_set_ambient(1.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance(model_id, math.Mat4.IDENTITY, white)
+        let .Some(px0) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        let ci = (8u64 * 16u64 + 8u64) * 4u64
+        assert px0[ci] > 100u8
+        let fx_below: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12(mut fx_below, 1.0f32, 100.0f32, 0.35f32, 1.6f32, 0.9f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model_id, math.Mat4.IDENTITY, white, fx_below)
+        let .Some(px1) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px1[ci] > px0[ci] - 12u8 && px1[ci] < px0[ci] + 12u8
+        let fx_dark: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12(mut fx_dark, 1.0f32, -100.0f32, 0.35f32, 1.6f32, 0.9f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model_id, math.Mat4.IDENTITY, white, fx_dark)
+        let .Some(px2) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px2[ci] + 40u8 < px0[ci]
+        let fx_band: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12(mut fx_band, 1.0f32, -0.5f32, 2.0f32, 1.6f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model_id, math.Mat4.IDENTITY, white, fx_band)
+        let .Some(px3) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px3[ci + 2u64] > px0[ci + 2u64] + 40u8
+
+        // fx2.w (k_global) : multiplie l emissif total du dessus. Preuve sur
+        // le terme de grille (modele 1) puis sur l emissif materiau (modele 2).
+        let fx_e1: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12k(mut fx_e1, 1.0f32, -100.0f32, 0.35f32, 1.6f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.6f32, 1.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model_id, math.Mat4.IDENTITY, white, fx_e1)
+        let .Some(pxa) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        let fx_eh: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12k(mut fx_eh, 1.0f32, -100.0f32, 0.35f32, 1.6f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.6f32, 0.5f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model_id, math.Mat4.IDENTITY, white, fx_eh)
+        let .Some(pxb) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert pxb[ci + 2u64] + 25u8 < pxa[ci + 2u64]
+        assert pxb[ci + 2u64] > px0[ci + 2u64] + 10u8
+        let scene2 = GlbStaticScene {
+            info: skin_info(3u64, 1u64),
+            primitives: Vec.with_capacity<GlbScenePrimitive>(1u64),
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+        }
+        let mesh2: GlbScenePrimitive = GlbScenePrimitive {
+            positions: skin_vvec3([math.Vec3.new(-0.8f32, -0.8f32, 0.0f32), math.Vec3.new(0.8f32, -0.8f32, 0.0f32), math.Vec3.new(0.0f32, 0.8f32, 0.0f32)]),
+            normals: skin_vvec3([math.Vec3.Z, math.Vec3.Z, math.Vec3.Z]),
+            indices: skin_vu32([0u32, 1u32, 2u32]),
+            material: GlbMaterial {
+                name: "fxk".clone(),
+                base_color: ui.Color { r: 0.1f32, g: 0.1f32, b: 0.1f32, a: 1.0f32 },
+                emissive: ui.Color { r: 0.0f32, g: 0.0f32, b: 0.7f32, a: 1.0f32 },
+                metallic: 0.0f32,
+                roughness: 0.8f32,
+                double_sided: true,
+            },
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+            normals_generated: false,
+        }
+        scene2.primitives.push(mesh2)
+        let data2 = gpu_model_build_static(scene2)?
+        let model2 = gpu_upload_static_model(data2)
+        assert model2 != 0u64
+        defer gpu_free_model(model2)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance(model2, math.Mat4.IDENTITY, white)
+        let .Some(pxe0) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        let fx_k1: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12k(mut fx_k1, 1.0f32, -100.0f32, 0.35f32, 1.6f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model2, math.Mat4.IDENTITY, white, fx_k1)
+        let .Some(pxe1) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert pxe1[ci + 2u64] > pxe0[ci + 2u64] - 12u8 && pxe1[ci + 2u64] < pxe0[ci + 2u64] + 12u8
+        let fx_kh: Vec<f32> = Vec.with_capacity<f32>(12u64)
+        fxij_push12k(mut fx_kh, 1.0f32, -100.0f32, 0.35f32, 1.6f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert gpu_submit_static_instance_fx(model2, math.Mat4.IDENTITY, white, fx_kh)
+        let .Some(pxe2) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert pxe2[ci + 2u64] + 12u8 < pxe1[ci + 2u64]
+        assert pxe2[ci + 2u64] > pxe2[ci] + 8u8
+
+    }
+}
+
+test "gpu R14: render scale — capture native inchangee, chemin SSAA prouve a 2x (readback GPU)" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-scale-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return } // pas de GPU : skip (preuve ailleurs)
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        // Initialise le device par une frame presientee.
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let ci = (8u64 * 16u64 + 8u64) * 4u64
+        // Echelle 1 : chemin natif direct.
+        gpu_set_render_scale(1.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let .Some(px1) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px1.len() == 1024u64
+        assert gpu_last_render_scale() == 1.0f32
+        assert px1[ci] > 20u8
+        // Echelle 2 : rendu 32x32 puis reduction ; capture TOUJOURS 16x16.
+        gpu_set_render_scale(2.0f32)
+        assert gpu_get_render_scale() == 2.0f32
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let .Some(px2) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px2.len() == 1024u64
+        assert gpu_last_render_scale() == 2.0f32
+        assert px2[ci] > 20u8
+        // Champ uniforme : la reduction lineaire conserve la couleur.
+        let d: u8 = 0u8
+        if px1[ci] > px2[ci] { d = px1[ci] - px2[ci] } else { d = px2[ci] - px1[ci] }
+        assert d <= 6u8
+        // Bornes : 9 -> 3, 0.5 desormais valide, 0.3 -> 0.5.
+        gpu_set_render_scale(9.0f32)
+        assert gpu_get_render_scale() == 3.0f32
+        gpu_set_render_scale(0.5f32)
+        assert gpu_get_render_scale() == 0.5f32
+        gpu_set_render_scale(0.3f32)
+        assert gpu_get_render_scale() == 0.5f32
+        // Retour au natif : bypass prouve.
+        gpu_set_render_scale(1.0f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let .Some(px3) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert gpu_last_render_scale() == 1.0f32
+        assert px3.len() == 1024u64
+    }
+}
+
+test "gpu R17: echelle sous 1.0, taille interne lisible, mode agrandissement" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-scale2-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        gpu_set_render_scale(0.75f32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let .Some(px) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px.len() == 1024u64
+        assert gpu_last_render_scale() == 0.75f32
+        assert gpu_internal_width() == 12u64
+        assert gpu_internal_height() == 12u64
+        let ci = (8u64 * 16u64 + 8u64) * 4u64
+        assert px[ci] > 20u8
+        gpu_set_upscale_mode(1u32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let .Some(px2) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px2.len() == 1024u64
+        assert px2[ci] > 20u8
+        gpu_set_upscale_mode(0u32)
+        gpu_set_render_scale(1.0f32)
+    }
+}
+
+test "gpu R21: volume de lumiere bakee (groupes, occlusion, direction)" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-vol-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let lights = Vec.with_capacity<GpuLight>(2u64)
+        lights.push(gpu_light_point_group(math.Vec3 { x: 0.0f32, y: 4.0f32, z: 0.0f32 }, math.Vec3 { x: 1.0f32, y: 0.6f32, z: 0.2f32 }, 8.0f32, 12.0f32, 0u32))
+        lights.push(gpu_light_point_group(math.Vec3 { x: 6.0f32, y: 3.0f32, z: -4.0f32 }, math.Vec3 { x: 0.2f32, y: 0.5f32, z: 1.0f32 }, 5.0f32, 9.0f32, 1u32))
+        let boxes = Vec.with_capacity<GpuBox>(1u64)
+        boxes.push(GpuBox { bmin: math.Vec4.new(2.0f32, 0.0f32, -1.0f32, 0.0f32), bmax: math.Vec4.new(3.0f32, 3.0f32, 1.0f32, 0.0f32) })
+        assert gpu_bake_volume(lights.view_of(), boxes.view_of(), -44.0f32, 0.0f32, -44.0f32, 88.0f32, 12.0f32, 88.0f32)
+        assert gpu_last_error() == 0u64
+        gpu_set_vol_group(0u64, 1.5f32)
+        gpu_set_vol_color(0u64, 1.0f32, 0.5f32, 0.16f32)
+        gpu_set_vol_wrap(0.25f32)
+        gpu_set_vol_noffset(0.35f32)
+        assert gpu_bake_volume(lights.view_of(), boxes.view_of(), -44.0f32, 0.0f32, -44.0f32, 88.0f32, 12.0f32, 88.0f32)
+        assert gpu_last_error() == 0u64
+        assert !gpu_bake_volume(lights.view_of(), boxes.view_of(), 0.0f32, 0.0f32, 0.0f32, -1.0f32, 12.0f32, 88.0f32)
+    }
+}
+
+test "gpu R18: agrandissement bicubique (mode 2)" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-bicubic-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        gpu_set_render_scale(0.75f32)
+        gpu_set_upscale_mode(2u32)
+        gpu_begin_frame()
+        gpu_set_view_proj(math.Mat4.IDENTITY)
+        gpu_set_clear_color(0.30f32, 0.15f32, 0.06f32, 1.0f32)
+        let .Some(px) = gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px.len() == 1024u64
+        assert gpu_last_render_scale() == 0.75f32
+        assert gpu_internal_width() == 12u64
+        assert gpu_internal_height() == 12u64
+        let ci = (8u64 * 16u64 + 8u64) * 4u64
+        assert px[ci] > 20u8
+        gpu_set_upscale_mode(0u32)
+        gpu_set_render_scale(1.0f32)
+    }
 }
