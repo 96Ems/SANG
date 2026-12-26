@@ -73,6 +73,9 @@ struct ClipRect {
 @group(0) @binding(1) var<storage, read> quads: array<QuadInst>;
 @group(0) @binding(2) var<storage, read> glyphs: array<GlyphInst>;
 @group(0) @binding(3) var<storage, read> clips: array<ClipRect>;
+// The blurred host scene, a 1x1 stand-in in frames or on surfaces without one.
+@group(0) @binding(9) var backdrop_tex: texture_2d<f32>;
+@group(0) @binding(10) var backdrop_smp: sampler;
 @group(0) @binding(4) var<storage, read> strokes: array<StrokeInst>;
 @group(0) @binding(5) var<storage, read> images: array<ImageInst>;
 @group(0) @binding(6) var atlas: texture_2d<f32>;
@@ -215,6 +218,18 @@ fn ign_dither_srgb(pixel_pos: vec2<f32>, premul: vec4<f32>) -> vec3<f32> {
     return max(premul.rgb + d * slope * premul.a, vec3<f32>(0.0));
 }
 
+// Scene frost under a box, premultiplied at coverage `a`: highlights are compressed so light text
+// stays readable over lamps and flames, colour is kept, and a static grain hides the upscale.
+fn scene_backdrop(pos: vec2<f32>, a: f32) -> vec4<f32> {
+    let uv = pos / max(u.viewport_pt * u.scale, vec2<f32>(1.0));
+    let c = textureSampleLevel(backdrop_tex, backdrop_smp, uv, 0.0).rgb;
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    var rgb = max(mix(vec3<f32>(luma), c, 1.25), vec3<f32>(0.0)) / (1.0 + 4.0 * luma);
+    let grain = fract(sin(dot(floor(pos), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+    rgb = max(rgb + grain * (vec3<f32>(0.005) + 0.08 * rgb), vec3<f32>(0.0));
+    return vec4<f32>(rgb * a, a);
+}
+
 struct QuadVOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) pt: vec2<f32>,
@@ -243,7 +258,16 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 @fragment
 fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
-    let fill = f16x4(q.fill);
+    // Scene frost (flag 128): `frost` thins the box's own fill, `frost_a` is the backdrop's
+    // opacity (border.w). Without a blurred scene both stay 0 and the box paints as declared.
+    var frost = 0.0;
+    var frost_a = 0.0;
+    if ((q.flags & 128u) != 0u && textureDimensions(backdrop_tex).x > 1u) {
+        let glass_kind = q.kind == 2u || q.kind == 3u;
+        frost = clamp(select(f16x4(q.border).y, f16x4(q.shadow).w, glass_kind), 0.0, 1.0);
+        frost_a = clamp(f16x4(q.border).w, 0.0, 1.0);
+    }
+    let fill = f16x4(q.fill) * (1.0 - frost);
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {
@@ -334,6 +358,9 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
             }
             col = bc + col * (1.0 - clamp(bc.a, 0.0, 1.0));
         }
+        if (frost_a > 0.0) {
+            col = col + scene_backdrop(in.pos.xy, frost_a * fill_cov) * (1.0 - clamp(col.a, 0.0, 1.0));
+        }
         col = col * clip_cov;
         if (col.a <= 0.0005) { discard; }
         return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
@@ -347,13 +374,17 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let tx = clamp((in.pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
         let ty = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
         let t = select(tx, ty, gsh.x > 0.5);
-        let grad = mix(fill, f16x4(q.second_ink), t);
+        let grad = mix(fill, f16x4(q.second_ink) * (1.0 - frost), t);
         var ra = 0.0;
         if (gb.x > 0.01 && gsh.y > 0.001) {
             let ring = clamp(fill_cov - clamp(0.5 - (d + gb.x) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
             ra = clamp(gsh.y * ring, 0.0, 1.0);
         }
-        let gcol = (vec4<f32>(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
+        var gcol = vec4<f32>(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0);
+        if (frost_a > 0.0) {
+            gcol = gcol + scene_backdrop(in.pos.xy, frost_a * fill_cov) * (1.0 - clamp(gcol.a, 0.0, 1.0));
+        }
+        gcol = gcol * clip_cov;
         if (gcol.a <= 0.0005) { discard; }
         return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
     }
@@ -374,7 +405,11 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let inner_cov = clamp(0.5 - (d + bw) / (2.0 * aa), 0.0, 1.0);
         bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
     }
-    let quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
+    var quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
+    // Over the shadow: a frosted box hides the part of its own shadow that falls inside it.
+    if (frost_a > 0.0) {
+        quad_col = quad_col + scene_backdrop(in.pos.xy, frost_a * fill_cov) * (1.0 - clamp(quad_col.a, 0.0, 1.0));
+    }
     out_col = quad_col + out_col * (1.0 - clamp(quad_col.a, 0.0, 1.0));
     out_col = out_col * clip_cov;
     if (out_col.a <= 0.0005) { discard; }

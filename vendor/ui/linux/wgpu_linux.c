@@ -93,6 +93,20 @@ struct UiGpu {
     WGPUSampler         nearest;
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
+    // Scene frost: the pre-pass shrunk to 1/4, 1/8 and 1/16 and blurred back up into the first,
+    // only in frames that draw a QUAD_SCENE_FROST quad. frame_bg_frost is frame_bg with that
+    // texture in place of the 1x1 stand-in.
+    WGPUShaderModule    bd_shader;
+    WGPUPipelineLayout  bd_pl;
+    WGPURenderPipeline  bd_shrink_pso, bd_down_pso, bd_up_pso;
+    WGPUTexture         bd_tex[3], bd_none_tex;
+    WGPUTextureView     bd_view[3], bd_none_view;
+    WGPUBindGroup       bd_src_bg[3];
+    WGPUBindGroup       frame_bg_frost;
+    // Whichever of the two this frame's UI pass binds: image draws must restore it.
+    WGPUBindGroup       pass_bg;
+    uint32_t            bd_w, bd_h;
+    bool                sampleable;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
@@ -119,6 +133,9 @@ struct UiGpu {
     StrokeInst         *strokes;
     ImageInst          *imgs;
 };
+
+// ui.engine.QUAD_SCENE_FROST (gpu/abi.blood).
+#define UI_QUAD_SCENE_FROST 128u
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
@@ -294,6 +311,7 @@ static void choose_surface_format(UiGpu *g) {
         g->surface_fmt = pick;
         g->view_fmt = srgb_of(pick);
     }
+    g->sampleable = (caps.usages & WGPUTextureUsage_TextureBinding) != 0;
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
         if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
@@ -361,7 +379,7 @@ static bool configure_targets(UiGpu *g) {
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
-    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    cfg.usage = WGPUTextureUsage_RenderAttachment | (g->sampleable ? WGPUTextureUsage_TextureBinding : 0);
     cfg.width = pw;
     cfg.height = ph;
     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
@@ -390,6 +408,133 @@ static bool configure_targets(UiGpu *g) {
     return true;
 }
 
+static void drop_backdrop(UiGpu *g) {
+    if (g->frame_bg_frost) wgpuBindGroupRelease(g->frame_bg_frost);
+    g->frame_bg_frost = NULL;
+    for (int i = 0; i < 3; i++) {
+        if (g->bd_src_bg[i]) wgpuBindGroupRelease(g->bd_src_bg[i]);
+        if (g->bd_view[i]) wgpuTextureViewRelease(g->bd_view[i]);
+        if (g->bd_tex[i]) wgpuTextureRelease(g->bd_tex[i]);
+        g->bd_src_bg[i] = NULL; g->bd_view[i] = NULL; g->bd_tex[i] = NULL;
+    }
+    g->bd_w = 0; g->bd_h = 0;
+}
+
+static WGPURenderPipeline make_backdrop_pso(UiGpu *g, const char *fs) {
+    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+    target.format = g->view_fmt;
+    target.writeMask = WGPUColorWriteMask_All;
+    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+    frag.module = g->bd_shader;
+    frag.entryPoint = sv(fs);
+    frag.targetCount = 1;
+    frag.targets = &target;
+    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    desc.layout = g->bd_pl;
+    desc.vertex.module = g->bd_shader;
+    desc.vertex.entryPoint = sv("full_vs");
+    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    desc.primitive.cullMode = WGPUCullMode_None;
+    desc.multisample.count = 1;
+    desc.multisample.mask = 0xFFFFFFFFu;
+    desc.fragment = &frag;
+    return wgpuDeviceCreateRenderPipeline(g->device, &desc);
+}
+
+static WGPUBindGroup make_texture_bg(UiGpu *g, WGPUTextureView view) {
+    WGPUBindGroupEntry e[2];
+    memset(e, 0, sizeof(e));
+    e[0].binding = 0; e[0].textureView = view;
+    e[1].binding = 1; e[1].sampler = g->linear;
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = g->image_bgl; d.entryCount = 2; d.entries = e;
+    return wgpuDeviceCreateBindGroup(g->device, &d);
+}
+
+// The three blur levels for the current pixel size, built on the first frosted frame.
+static bool backdrop_ensure(UiGpu *g) {
+    if (g->frame_bg_frost && g->bd_w == g->px_w && g->bd_h == g->px_h) return true;
+    drop_backdrop(g);
+    if (!g->bd_shader) {
+        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+        wgsl.code = (WGPUStringView){ .data = ui_backdrop_wgsl, .length = sizeof(ui_backdrop_wgsl) - 1 };
+        WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        smd.nextInChain = &wgsl.chain;
+        g->bd_shader = wgpuDeviceCreateShaderModule(g->device, &smd);
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g->image_bgl;
+        g->bd_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
+        if (!g->bd_shader || !g->bd_pl) return false;
+        g->bd_shrink_pso = make_backdrop_pso(g, "shrink_fs");
+        g->bd_down_pso = make_backdrop_pso(g, "down_fs");
+        g->bd_up_pso = make_backdrop_pso(g, "up_fs");
+    }
+    if (!g->bd_shrink_pso || !g->bd_down_pso || !g->bd_up_pso) return false;
+    for (int i = 0; i < 3; i++) {
+        uint32_t w = g->px_w >> (2 + i), h = g->px_h >> (2 + i);
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        // At least 2 wide: a 1x1 binding is how the quad shader knows there is no blur.
+        td.size = (WGPUExtent3D){ w > 2u ? w : 2u, h > 2u ? h : 2u, 1 };
+        td.format = g->view_fmt;
+        g->bd_tex[i] = wgpuDeviceCreateTexture(g->device, &td);
+        g->bd_view[i] = g->bd_tex[i] ? wgpuTextureCreateView(g->bd_tex[i], NULL) : NULL;
+        if (!g->bd_view[i]) return false;
+        g->bd_src_bg[i] = make_texture_bg(g, g->bd_view[i]);
+        if (!g->bd_src_bg[i]) return false;
+    }
+    WGPUBindGroupEntry be[11];
+    memset(be, 0, sizeof(be));
+    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+    for (uint32_t b = 0; b < 6; b++) {
+        be[b].binding = b;
+        be[b].buffer = bufs[b];
+        be[b].size = wgpuBufferGetSize(bufs[b]);
+    }
+    be[6].binding = 6; be[6].textureView = g->atlas_view;
+    be[7].binding = 7; be[7].sampler = g->nearest;
+    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
+    be[9].binding = 9; be[9].textureView = g->bd_view[0];
+    be[10].binding = 10; be[10].sampler = g->linear;
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 11; bgd.entries = be;
+    g->frame_bg_frost = wgpuDeviceCreateBindGroup(g->device, &bgd);
+    g->bd_w = g->px_w; g->bd_h = g->px_h;
+    return g->frame_bg_frost != NULL;
+}
+
+static bool backdrop_pass(WGPUCommandEncoder enc, WGPURenderPipeline pso, WGPUBindGroup src, WGPUTextureView dst) {
+    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    ca.view = dst;
+    ca.loadOp = WGPULoadOp_Clear;
+    ca.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &ca;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    if (!rp) return false;
+    wgpuRenderPassEncoderSetPipeline(rp, pso);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, src, 0, NULL);
+    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    wgpuRenderPassEncoderRelease(rp);
+    return true;
+}
+
+// Blurs what `view` holds (the pre-pass, before any UI) into bd_view[0].
+static bool encode_backdrop(UiGpu *g, WGPUCommandEncoder enc, WGPUTextureView view) {
+    if (!backdrop_ensure(g)) return false;
+    WGPUBindGroup scene = make_texture_bg(g, view);
+    if (!scene) return false;
+    bool ok = backdrop_pass(enc, g->bd_shrink_pso, scene, g->bd_view[0])
+        && backdrop_pass(enc, g->bd_down_pso, g->bd_src_bg[0], g->bd_view[1])
+        && backdrop_pass(enc, g->bd_down_pso, g->bd_src_bg[1], g->bd_view[2])
+        && backdrop_pass(enc, g->bd_up_pso, g->bd_src_bg[2], g->bd_view[1])
+        && backdrop_pass(enc, g->bd_up_pso, g->bd_src_bg[1], g->bd_view[0]);
+    wgpuBindGroupRelease(scene);
+    return ok;
+}
+
 static bool make_pipelines(UiGpu *g) {
     WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     wgsl.code = (WGPUStringView){ .data = ui_shaders_wgsl, .length = sizeof(ui_shaders_wgsl) - 1 };
@@ -399,7 +544,7 @@ static bool make_pipelines(UiGpu *g) {
     if (!g->shader) return false;
 
     // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas.
-    WGPUBindGroupLayoutEntry fe[9];
+    WGPUBindGroupLayoutEntry fe[11];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 6; b++) {
         fe[b].binding = b;
@@ -411,7 +556,9 @@ static bool make_pipelines(UiGpu *g) {
     fe[7].binding = 7; fe[7].visibility = WGPUShaderStage_Fragment; fe[7].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     fe[8] = fe[1]; fe[8].binding = 8;
-    fd.entryCount = 9; fd.entries = fe;
+    fe[9] = fe[6]; fe[9].binding = 9;
+    fe[10] = fe[7]; fe[10].binding = 10;
+    fd.entryCount = 11; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
     // Group 1, images only: the image's texture and a linear sampler.
@@ -472,7 +619,15 @@ static bool make_resources(UiGpu *g) {
     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
     if (!g->atlas_view || !g->nearest || !g->linear) return false;
 
-    WGPUBindGroupEntry be[9];
+    WGPUTextureDescriptor nd = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    nd.usage = WGPUTextureUsage_TextureBinding;
+    nd.size = (WGPUExtent3D){ 1, 1, 1 };
+    nd.format = WGPUTextureFormat_RGBA8Unorm;
+    g->bd_none_tex = wgpuDeviceCreateTexture(g->device, &nd);
+    g->bd_none_view = g->bd_none_tex ? wgpuTextureCreateView(g->bd_none_tex, NULL) : NULL;
+    if (!g->bd_none_view) return false;
+
+    WGPUBindGroupEntry be[11];
     memset(be, 0, sizeof(be));
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (uint32_t b = 0; b < 6; b++) {
@@ -484,7 +639,9 @@ static bool make_resources(UiGpu *g) {
     be[6].binding = 6; be[6].textureView = g->atlas_view;
     be[7].binding = 7; be[7].sampler = g->nearest;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+    be[9].binding = 9; be[9].textureView = g->bd_none_view;
+    be[10].binding = 10; be[10].sampler = g->linear;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 11; bgd.entries = be;
     g->frame_bg = wgpuDeviceCreateBindGroup(g->device, &bgd);
 
     g->quads = calloc(MAX_QUADS, sizeof(QuadInst));
@@ -711,7 +868,7 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
 static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
     if (count == 0) return;
     wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->pass_bg, 0, NULL);
     uint32_t i = first, end = first + count;
     while (i < end) {
         uint32_t img = g->imgs[i].image;
@@ -1107,6 +1264,18 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
 
+    // Scene frost costs nothing unless this frame draws a flagged quad over a pre-pass on a
+    // target that can be sampled.
+    bool frosted = false;
+    if (g->pre_next && (g->headless || g->sampleable)) {
+        for (uint32_t i = 0; i < qn; i++) {
+            if ((g->quads[i].flags & UI_QUAD_SCENE_FROST) != 0u) {
+                frosted = encode_backdrop(g, enc, view);
+                break;
+            }
+        }
+    }
+
     // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24). When a pre-pass
     // is armed the UI pass loads the target instead of clearing it, so the pre-pass content stays
     // visible under the UI; the clear value only applies to the clearing (unarmed) path.
@@ -1124,7 +1293,8 @@ uint64_t ui_gpu_render_scene(
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+    g->pass_bg = frosted ? g->frame_bg_frost : g->frame_bg;
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->pass_bg, 0, NULL);
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
         base_max_band, base_mask, base_g_mask,
@@ -1555,6 +1725,13 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
     if (g->target_view) wgpuTextureViewRelease(g->target_view);
     if (g->target_tex) wgpuTextureRelease(g->target_tex);
+    drop_backdrop(g);
+    if (g->bd_none_view) wgpuTextureViewRelease(g->bd_none_view);
+    if (g->bd_none_tex) wgpuTextureRelease(g->bd_none_tex);
+    WGPURenderPipeline bd_psos[3] = { g->bd_shrink_pso, g->bd_down_pso, g->bd_up_pso };
+    for (int i = 0; i < 3; i++) if (bd_psos[i]) wgpuRenderPipelineRelease(bd_psos[i]);
+    if (g->bd_pl) wgpuPipelineLayoutRelease(g->bd_pl);
+    if (g->bd_shader) wgpuShaderModuleRelease(g->bd_shader);
     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
     if (g->linear) wgpuSamplerRelease(g->linear);
     if (g->nearest) wgpuSamplerRelease(g->nearest);
