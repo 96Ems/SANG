@@ -11153,10 +11153,10 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     //                             carry VP/eye/light/clear — needed from
     //                             qu'un shader tourne) ;
     //   R1 (materials 48 o/u + verts 36 o/u + indices 4 o/u) : iff r1_draw —
-    //                             AUCUN upload R1 (même pas le matériau default
-    //                             de 48 o) sur une frame 100 % R2 ;
+    //                             NO R1 upload (not even the default material
+    //                             of 48 o) on a 100% R2 frame;
     //   R2 : palettes (64 o/matrice × palette_count) + instances (96 o/instance
-    //        × instance_count par modèle) — jamais les vertices/indices de bind.
+    //        × instance_count per model) — never the bind vertices/indices.
     if (r1_draw || r2_active) {
         wgpuQueueWriteBuffer(queue, s->uni_buf, 0u, &s->frame, sizeof(SangGpuFrame));
         s->stat_bytes_frame += sizeof(SangGpuFrame);
@@ -11175,7 +11175,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     }
 
     if (r2_active) {
-        // Palettes de joints de la frame (staging global → buffer GPU global).
+        // Frame joint palettes (global staging → global GPU buffer).
         if (s->palette_count > 0u) {
             wgpuQueueWriteBuffer(queue, s->palette_buf, 0u, s->palette_staging,
                                  (size_t)s->palette_count * 16u * sizeof(float));
@@ -11184,31 +11184,31 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
             SangGpuModel *m = &s->models[i];
             if (!m->used || m->instance_count == 0u) continue;
-            // Upload UNIQUE des buffers du modèle au premier draw (jamais par frame).
+            // UNIQUE upload of the model buffers at the first draw (never per frame).
             if (!sang_gpu_ensure_model_gpu(s, m)) continue;
             if (!sang_gpu_ensure_instance_capacity(s, m)) continue;
-            // Seules les instances sont re-uploadées par frame.
+            // Only the instances are re-uploaded per frame.
             wgpuQueueWriteBuffer(queue, m->inst_buf, 0u, m->cpu_instances,
                                  (size_t)m->instance_count * sizeof(SangGpuInstance));
             s->stat_bytes_frame += m->instance_count * sizeof(SangGpuInstance);
-            m->frame_ok = 1; // drawable pour cette frame
-            // R6 : bind group texturé du modèle (group 2) si le modèle a une
-            // config de slots. Échec (texture libérée entre-temps, etc.) →
-            // frame_ok = 0 : draw sauté, last_error déjà posé — jamais de
-            // texture périmée ou factice utilisée silencieusement.
+            m->frame_ok = 1; // drawable for this frame
+            // R6: textured bind group of the model (group 2) if the model has a
+            // slot config. Failure (texture freed in the meantime, etc.) →
+            // frame_ok = 0: draw skipped, last_error already set — never a
+            // stale or fake texture silently used.
             if (tex_active && m->has_tex_config) {
                 if (!sang_gpu_model_tex_bind_group(s, m)) { m->frame_ok = 0; }
             }
         }
     }
 
-    // ---- R3A : mode HDR deferred (activé uniquement par --hdr-pbr) ----
-    // Geometry → G-buffer offscreen possédé par SANG (3 cibles HDR + depth),
-    // puis passe deferred lighting/tonemap → target host, AVANT la passe UI
-    // (qui charge par-dessus). Le headless screenshot utilise ce même chemin.
+    // ---- R3A: HDR deferred mode (enabled only by --hdr-pbr) ----
+    // Geometry → G-buffer offscreen owned by SANG (3 HDR targets + depth),
+    // then deferred lighting/tonemap pass → host target, BEFORE the UI pass
+    // (which loads on top). The headless screenshot uses this same path.
     if (s->hdr_enabled) {
         if (!s->hdr_ready && !sang_gpu_init_hdr(s)) {
-            // Fail-closed explicite : clear couleur sous la passe UI.
+            // Explicit fail-closed: color clear under the UI pass.
             sang_gpu_encode_clear_only(s, enc, view);
             s->vert_count = 0u;
             s->index_count = 0u;
@@ -11222,10 +11222,10 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->mesh_count = 0u;
             return;
         }
-        // R6 D1 : défense en profondeur au moment du draw deferred — si les
-        // textures sont actives et que les pipelines G-buffer texturés
-        // manquent encore, échec EXPLICITE au lieu du repli silencieux sur
-        // les pipelines non texturés (use_tex1/use_tex2 plus bas).
+        // R6 D1: defense in depth at the deferred draw — if the
+        // textures are active and the textured G-buffer pipelines
+        // are still missing, EXPLICIT failure instead of silent fallback to
+        // the untextured pipelines (use_tex1/use_tex2 below).
         if (tex_active && !s->gbuf_tex_ready) {
             if (s->last_error == SANG_GPU_ERR_NONE) s->last_error = SANG_GPU_ERR_TEX_STATE;
             sang_gpu_encode_clear_only(s, enc, view);
@@ -11234,9 +11234,9 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->mesh_count = 0u;
             return;
         }
-        // ---- R7/R8 : préparation des options (toutes OFF par défaut) ----
-        // Si tous les flags sont nuls, ce bloc est inerte et les pipelines
-        // R3A/R5 d'origine restent utilisés (non-régression byte-à-byte).
+        // ---- R7/R8: preparation of options (all OFF by default) ----
+        // If all flags are zero, this block is inert and the pipelines
+        // original R3A/R5 stay used (byte-to-byte no-regression).
         uint32_t env_flags = s->env_active_flags;
         uint32_t post_flags = s->post.flags;
         int debug_final = (s->deferred.params[2] == 0.0f);
@@ -11326,12 +11326,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_fx_cutout_active = 1u;
         }
 
-        // ---- R4A review : validation shadow AVANT les uploads ----
-        // Dummy UNIQUEMENT quand les ombres sont OFF (enabled = 0 →
-        // visibility 1.0, R3A préservé bit-à-bit). Si l'utilisateur DEMANDE
-        // les ombres et que le caster est absent/non directionnel ou que la
-        // création échoue : last_error EXPLICITE + fail-closed VISIBLE (clear
-        // comme les erreurs HDR) — jamais de rendu silencieux sans ombre.
+        // ---- R4A review: shadow validation BEFORE the uploads ----
+        // Dummy ONLY when shadows are OFF (enabled = 0 →
+        // visibility 1.0, R3A preserved bit-to-bit). If the user REQUESTS
+        // shadows and the caster is absent/not directional or that the
+        // creation fails: EXPLICIT last_error + VISIBLE fail-closed (clear
+        // like HDR errors) — never a silent render without shadow.
         int shadow_active = 0;
         if (s->shadow_enabled) {
             int caster_ok = s->shadow_caster < s->light_count
@@ -11359,11 +11359,11 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         }
         WGPUBindGroup shadow_bg2 = shadow_active ? s->shadow_bg_deferred : s->shadow_bg_dummy;
 
-        // Uniform deferred de la frame : params persistants (inv_view_proj,
-        // exposition, ambient, debug) + clear_color/eye recopiés de la frame +
-        // dimensions courantes + light_count. Formule bytes_frame étendue :
+        // Frame deferred uniform: persistent params (inv_view_proj,
+        // exposure, ambient, debug) + clear_color/eye copied from the frame +
+        // current dimensions + light_count. Extended bytes_frame formula:
         // + sizeof(SangGpuDeferred) + light_count × sizeof(SangGpuLight)
-        // UNIQUEMENT quand le mode HDR est actif (chemins existants inchangés).
+        // ONLY when HDR mode is active (existing paths unchanged).
         memcpy(s->deferred.clear_color, s->frame.clear_color, 4u * sizeof(float));
         memcpy(s->deferred.eye, s->frame.eye, 3u * sizeof(float));
         s->deferred.params[3] = (float)s->light_count;
@@ -11377,8 +11377,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                                  (size_t)s->light_count * sizeof(SangGpuLight));
             s->stat_bytes_frame += s->light_count * sizeof(SangGpuLight);
         }
-        // R7/R8 : uniformes étendus, UNIQUEMENT quand une option correspondante
-        // est active (chemins off strictement inchangés).
+        // R7/R8: extended uniforms, ONLY when a corresponding option
+        // is active (off paths strictly unchanged).
         if (ext_lighting || cutout_active) {
             SangGpuEnv envu = s->env;
             envu.flags[0] = (uint32_t)s->env_active_flags |
@@ -11462,31 +11462,31 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_bytes_frame += sizeof(SangGpuPostFrame);
         }
 
-        // ---- R4B : timestamps GPU à la demande ----
-        // Init paresseuse si demandés. Échec → last_error=TIMING (fail
-        // explicite détecté par l'appelant via gpu_last_error/timing_info) ;
-        // PAS de clear ici (les timings sont du debug, pas du rendu) — on
-        // continue simplement SANS writes. Le viewer sort en erreur si
-        // --gpu-timings est demandé et que ready=0 / last_error=TIMING.
+        // ---- R4B: GPU timestamps on demand ----
+        // Lazy init if requested. Failure → last_error=TIMING (fail
+        // explicit detected by the caller via gpu_last_error/timing_info);
+        // NO clear here (timings are debug, not rendering) — we
+        // simply continue WITHOUT writes. The viewer exits with error if
+        // --gpu-timings is requested and ready=0 / last_error=TIMING.
 #if SANG_GPU_HAS_WGPU
         if (s->timing_enabled && !s->timing_ready && s->timing_supported) {
             (void)sang_gpu_init_timing(s);
         }
         int timing_on = s->timing_enabled && s->timing_ready;
-        // write 0 : début du pre-pass 3D (avant la passe shadow).
+        // write 0: start of the 3D pre-pass (before the shadow pass).
         if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 0u);
 #endif
 
-        // ---- R4A : passe shadow depth-only AVANT la geometry G-buffer ----
-        // shadow_active/shadow_bg2 validés plus haut (échec explicite si
-        // ombres demandées et caster invalide). La shadow map n'est PAS
-        // recréée au resize écran : init_shadow ne tourne que à la première
-        // frame active ou si la TAILLE de config change.
+        // ---- R4A: depth-only shadow pass BEFORE the G-buffer geometry ----
+        // shadow_active/shadow_bg2 validated above (explicit failure if
+        // shadows requested and invalid caster). The shadow map is NOT
+        // recreated at screen resize: init_shadow only runs at the first
+        // active frame or if the config SIZE changes.
         if (shadow_active && (r1_draw || r2_active)) {
-            // Uniforme frame shadow (view_proj = light_vp dans le slot 0) +
-            // params shadow. Formule bytes_frame étendue R4A :
-            // + sizeof(SangGpuFrame) + sizeof(SangGpuShadow) UNIQUEMENT les
-            // frames avec shadow actif ET géométrie soumise (documenté).
+            // Shadow frame uniform (view_proj = light_vp in slot 0) +
+            // shadow params. Extended R4A bytes_frame formula:
+            // + sizeof(SangGpuFrame) + sizeof(SangGpuShadow) ONLY the
+            // frames with active shadow AND submitted geometry (documented).
             SangGpuFrame shadow_frame;
             memset(&shadow_frame, 0, sizeof(shadow_frame));
             memcpy(shadow_frame.view_proj, s->shadow.light_vp, 16u * sizeof(float));
@@ -11499,8 +11499,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             wgpuQueueWriteBuffer(queue, s->shadow_params_buf, 0u, &s->shadow, sizeof(SangGpuShadow));
             s->stat_bytes_frame += sizeof(SangGpuShadow);
 
-            // Passe depth-only → shadow map : AUCUNE cible couleur, depth
-            // clear 1.0 (far) + store. Mêmes géométries que la passe couleur.
+            // Depth-only pass → shadow map: NO color target, depth
+            // clear 1.0 (far) + store. Same geometries as the color pass.
             WGPURenderPassDepthStencilAttachment sda = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
             sda.view = s->shadow_view;
             sda.depthLoadOp = WGPULoadOp_Clear;
@@ -11546,12 +11546,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             wgpuRenderPassEncoderRelease(srp);
         }
 #if SANG_GPU_HAS_WGPU
-        // write 1 : après la passe shadow (0 ns si shadow inactif — t0/t1
-        // encadrent le bloc shadow qu'il ait tourné ou non).
+        // write 1: after the shadow pass (0 ns if shadow inactive — t0/t1
+        // bracket the shadow block whether it ran or not).
         if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 1u);
 #endif
 
-        // Passe geometry → G-buffer : 3 cibles couleur clearées à 0 + depth 1.0.
+        // Geometry pass → G-buffer: 3 color targets cleared to 0 + depth 1.0.
         WGPURenderPassColorAttachment gca[SANG_GPU_GBUF_COUNT];
         for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
             gca[i] = (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -11579,12 +11579,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->mesh_count = 0u;
             return;
         }
-        // R1 : un draw indexé fusionné via le pipeline G-buffer (mêmes buffers
-        // et bind groups que le forward — seuls pipeline et cibles changent).
+        // R1: one merged indexed draw via the G-buffer pipeline (same buffers
+        // and bind groups as the forward — only pipeline and targets change).
         if (r1_draw && s->r1_gbuf_pipeline) {
             if (cutout_active && s->r1_gbuf_cutout_pipeline && s->env_bg && s->cutout_bg) {
-                // R9 : géométrie statique R1 avec découpe d'occlusion opt-in
-                // par matériau (tramage ordonné Bayer 4x4 dans le FS).
+                // R9: static R1 geometry with opt-in occlusion cutout
+                // per material (ordered Bayer 4x4 dithering in the FS).
                 if (tex_active && s->r1_gbuf_cutout_tex_pipeline) {
                     wgpuRenderPassEncoderSetPipeline(grp, s->r1_gbuf_cutout_tex_pipeline);
                     wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->bind_group, 0u, NULL);
@@ -11612,8 +11612,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                 s->stat_draws += 1u;
                 s->stat_indices += s->index_count;
             } else if (detail_geo && s->r1_gbuf_detail_pipeline && s->env_bg) {
-                // R7 : détail procédural + wetness dans le G-buffer R1 seulement
-                // (jamais sur les meshes skinnés R2). Pipeline et module séparés.
+                // R7: procedural detail + wetness in the R1 G-buffer only
+                // (never on R2 skinned meshes). Separate pipeline and module.
                 if (tex_active && s->r1_gbuf_detail_tex_pipeline) {
                     wgpuRenderPassEncoderSetPipeline(grp, s->r1_gbuf_detail_tex_pipeline);
                     wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->bind_group, 0u, NULL);
@@ -11624,7 +11624,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                     wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->bind_group, 0u, NULL);
                     wgpuRenderPassEncoderSetBindGroup(grp, 1u, s->env_bg, 0u, NULL);
                 } else {
-                    // textures actives sans pipeline texturé : fail-closed explicite
+                    // active textures without textured pipeline: explicit fail-closed
                     s->last_error = SANG_GPU_ERR_ENV;
                     wgpuRenderPassEncoderEnd(grp);
                     wgpuRenderPassEncoderRelease(grp);
@@ -11640,8 +11640,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                 s->stat_draws += 1u;
                 s->stat_indices += s->index_count;
             } else {
-                // R6 : pipeline G-buffer texturé si textures actives (le bind
-                // group 1 n'est lié que dans CE cas — cohérent avec le layout).
+                // R6: textured G-buffer pipeline if textures active (the bind
+                // group 1 is bound only in THIS case — coherent with the layout).
                 int use_tex1 = tex_active && s->r1_gbuf_tex_pipeline;
                 wgpuRenderPassEncoderSetPipeline(grp, use_tex1 ? s->r1_gbuf_tex_pipeline : s->r1_gbuf_pipeline);
                 wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->bind_group, 0u, NULL);
@@ -11653,14 +11653,14 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                 s->stat_indices += s->index_count;
             }
         }
-        // R2 : UN draw indexé instancié par type de modèle via le pipeline
-        // G-buffer skin (même VS skinning, entrée fs_gbuffer).
+        // R2: ONE instanced indexed draw per model type via the pipeline
+        // G-buffer skin (same skinning VS, fs_gbuffer entry).
         if (r2_active && s->r2_gbuf_pipeline) {
             for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
                 SangGpuModel *m = &s->models[i];
                 if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg) continue;
-                // R6 : pipeline G-buffer texturé + group 2 (bind group du
-                // modèle s'il a une config, dummy « tout NONE » sinon).
+                // R6: textured G-buffer pipeline + group 2 (bind group of the
+                // model if it has a config, 'all NONE' dummy otherwise).
                 int use_tex2 = tex_active && s->r2_gbuf_tex_pipeline;
                 int use_cut2 = cutout_active && m->cutout_enabled && s->r2_gbuf_cutout_pipeline;
                 wgpuRenderPassEncoderSetPipeline(grp, use_cut2 ? s->r2_gbuf_cutout_pipeline
@@ -11681,9 +11681,9 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                 s->stat_indices += m->index_count * m->instance_count;
             }
         }
-        // XRAY : seconde passe des modèles instanciés, profondeur inversée.
-        // Le FS ne dessine que les instances en mode fx 7 (opacité fx0.y) et
-        // seulement leurs fragments cachés ; fusion additive sur g2 seul.
+        // XRAY: second pass of instanced models, inverted depth.
+        // The FS only draws instances in fx mode 7 (opacity fx0.y) and
+        // only their hidden fragments; additive fusion on g2 alone.
         if (s->xray_enabled && s->r2_gbuf_xray_pipeline && s->xray_bg && s->skin_frame_bg) {
             for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
                 SangGpuModel *m = &s->models[i];
@@ -11701,12 +11701,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         wgpuRenderPassEncoderEnd(grp);
         wgpuRenderPassEncoderRelease(grp);
 #if SANG_GPU_HAS_WGPU
-        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 2u); // après G-buffer
+        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 2u); // after G-buffer
 #endif
 
-        // ---- R8 : SSAO demi-résolution (uniquement vue FINALE) ----
-        // 2 passes offscreen AVANT le lighting : brut 12 échantillons spirale
-        // (monde, ortho/perspective explicite) puis flou bilatéral 3×3.
+        // ---- R8: half-resolution SSAO (FINAL view only) ----
+        // 2 offscreen passes BEFORE lighting: raw 12 spiral samples
+        // (world, explicit ortho/perspective) then 3×3 bilateral blur.
         if (ssao_run) {
             if (!sang_gpu_encode_fs_target(s, enc, s->ssao_pipeline, s->ssao_bg0, s->ssao_src_bg, s->ssao_raw_view, 1) ||
                 !sang_gpu_encode_fs_target(s, enc, s->ssao_blur_pipeline, s->ssao_bg0, s->ssao_blur_bg, s->ssao_blur_view, 1)) {
@@ -11721,8 +11721,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         }
 
         // Passe LIGHTING → hdr_color offscreen : fullscreen triangle, lighting
-        // PBR + émissif HDR, sortie LINÉAIRE HDR SANS exposition ni tonemap
-        // (review orchestrateur : image HDR persistée pour le lot glow).
+        // PBR + HDR emissive, LINEAR HDR output WITHOUT exposure nor tonemap
+        // (orchestrator review: HDR image persisted for the glow lot).
         WGPURenderPassColorAttachment lca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         lca.view = s->hdr_color_view;
         lca.loadOp = WGPULoadOp_Clear;
@@ -11744,7 +11744,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             return;
         }
         if (ext_lighting && s->lighting_ext_pipeline && s->env_bg) {
-            // R7 : lighting étendu (IBL analytique, vue directionnelle, fog, AO).
+            // R7: extended lighting (analytic IBL, directional view, fog, AO).
             wgpuRenderPassEncoderSetPipeline(lrp, s->lighting_ext_pipeline);
             wgpuRenderPassEncoderSetBindGroup(lrp, 0u, s->deferred_bg0, 0u, NULL);
             wgpuRenderPassEncoderSetBindGroup(lrp, 1u, s->deferred_bg1, 0u, NULL);
@@ -11761,10 +11761,10 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         wgpuRenderPassEncoderRelease(lrp);
         s->stat_draws += 1u; // passe lighting (fullscreen)
 #if SANG_GPU_HAS_WGPU
-        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 3u); // après lighting
+        if (timing_on) wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 3u); // after lighting
 #endif
 
-        // ---- R9 : passe FX transparente dans hdr_color (APRÈS lighting, AVANT bloom) ----
+        // ---- R9: transparent FX pass in hdr_color (AFTER lighting, BEFORE bloom) ----
         if (fx_active) {
             if (!s->fx_gpu_ready && !sang_gpu_init_fx(s)) {
                 if (s->last_error == SANG_GPU_ERR_NONE) s->last_error = SANG_GPU_ERR_FX;
@@ -11845,7 +11845,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             }
             wgpuRenderPassEncoderSetBindGroup(fxrp, 0u, s->fx_bg, 0u, NULL);
             uint64_t fx_draws = 0u, spr_draws = 0u, rib_draws = 0u, dec_draws = 0u, sil_draws = 0u;
-            // Prémultiplié d'abord (alpha over), puis additif par-dessus.
+            // Premultiplied first (alpha over), then additive on top.
             if (s->fx_decals_pre_count > 0u) {
                 wgpuRenderPassEncoderSetPipeline(fxrp, s->fx_decal_pre_pipeline);
                 wgpuRenderPassEncoderDraw(fxrp, 6u, (uint32_t)s->fx_decals_pre_count, 0u, 0u);
@@ -11896,16 +11896,16 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_fx_decal_count = s->fx_decals_add_count + s->fx_decals_pre_count;
         }
 
-        // ---- R5 : bloom HDR (UNIQUEMENT si activé ET vue debug FINAL) ----
-        // Chaîne : bright (seuil soft-knee sur hdr_color) → flou séparable
-        // demi-résolution (H puis V) → downsample box 2×2 → flou quart (H puis
-        // V) → le composite+glow additionne les DEUX échelles AVANT
+        // ---- R5: HDR bloom (ONLY if enabled AND debug view FINAL) ----
+        // Chain: bright (soft-knee threshold on hdr_color) → separable blur
+        // half-resolution (H then V) → 2×2 box downsample → quarter blur (H then
+        // V) → the composite+glow adds the TWO scales BEFORE
         // exposition/tonemap. 6 passes fullscreen + 1 uniforme de 64 octets
-        // uploadé UNE fois (les queue writes sont ordonnés avant la soumission,
-        // jamais entre passes). Les vues debug bypassent le bloom (comme le
-        // tonemap) : pipeline composite R3A d'origine conservé dans ce cas.
-        // Côté timestamps R4B, le temps GPU du bloom tombe dans le segment
-        // « après lighting → après composite » (writes 3→4, inchangés).
+        // uploaded ONCE (the queue writes are ordered before the submission,
+        // never between passes). The debug views bypass bloom (like the
+        // tonemap): original R3A composite pipeline kept in this case.
+        // On the R4B timestamps side, the GPU time of bloom falls in the segment
+        // 'after lighting → after composite' (writes 3→4, unchanged).
         int bloom_active = 0;
         if (bloom_classic) {
             if (!s->bloom_ready && !sang_gpu_init_bloom(s)) {
@@ -11922,8 +11922,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                 s->mesh_count = 0u;
                 return;
             }
-            // Uniforme de frame bloom : config stagée + dimensions courantes
-            // (dimensions bornées à >= 1, identiques à ensure_bloom).
+            // Bloom frame uniform: staged config + current dimensions
+            // (dimensions bounded to >= 1, identical to ensure_bloom).
             SangGpuBloomFrame bf;
             memset(&bf, 0, sizeof(bf));
             uint32_t bhw = width / 2u; if (bhw == 0u) bhw = 1u;
@@ -11946,7 +11946,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             bf.params4[1] = s->bloom.params2[3]; // rayon quart (texels)
             wgpuQueueWriteBuffer(queue, s->bloom_frame_buf, 0u, &bf, sizeof(SangGpuBloomFrame));
             s->stat_bytes_frame += sizeof(SangGpuBloomFrame);
-            // 6 passes offscreen (draws comptés comme les passes lighting et
+            // 6 offscreen passes (draws counted like the lighting passes and
             // composite : fullscreen triangles du pre-pass 3D).
             if (!sang_gpu_encode_bloom_pass(s, enc, s->bloom_bright_pipeline, s->bloom_bg_bright, s->bloom_view[0]) ||
                 !sang_gpu_encode_bloom_pass(s, enc, s->bloom_blur_h_half_pipeline, s->bloom_bg_blur_h0, s->bloom_view[1]) ||
@@ -11965,7 +11965,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             bloom_active = 1;
         } else if (bloom_pyr) {
             // ---- R8 : bloom pyramide 5 niveaux ----
-            // prefilter/downsample 13 taps (sampler linéaire) → upsample tent
+            // prefilter/downsample 13 taps (linear sampler) → triangular upsample
             // 3×3 additif ; 9 passes fullscreen, uniforme 16 o unique.
             if (!s->bloom_pyr_ready && !sang_gpu_init_bloom_pyr(s)) {
                 sang_gpu_encode_clear_only(s, enc, view);
@@ -12009,7 +12009,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->stat_draws += 9u;
         }
 
-        // ---- R8 : composite étendu + FXAA optionnel (pipeline/module SÉPARÉS) ----
+        // ---- R8: extended composite + optional FXAA (SEPARATE pipeline/module) ----
         if (need_ext_composite) {
             WGPUTextureView comp_target = fxaa_run ? s->ldr_view : view;
             WGPUTextureView bo_a = s->gbuf_view[0];
@@ -12092,8 +12092,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             }
         } else {
         // Passe COMPOSITE → target host : fullscreen triangle, lit hdr_color,
-        // applique exposition + tonemap ACES, sortie linéaire (la vue sRGB du
-        // host encode une seule fois). Les vues debug bypassent le tonemap.
+        // applies exposure + ACES tonemap, linear output (the host sRGB view
+        // encodes once). The debug views bypass the tonemap.
         WGPURenderPassColorAttachment dca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         dca.view = view;
         dca.loadOp = WGPULoadOp_Clear;
@@ -12113,12 +12113,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             s->mesh_count = 0u;
             return;
         }
-        // R5 : bloom actif → pipeline composite+glow (module SÉPARÉ, group 2 =
-        // uniforme bloom + les deux échelles floutées ; les groupes 0/1 sont
-        // les bind groups composite R3A réutilisés). Bloom off → pipeline
-        // composite R3A D'ORIGINE avec ses bind groups d'origine : les
-        // commandes encodées sont strictement identiques (non-régression
-        // byte-à-byte prouvée par SHA-256 dans scripts/verify).
+        // R5: active bloom → composite+glow pipeline (SEPARATE module, group 2 =
+        // bloom uniform + the two blurred scales; groups 0/1 are
+        // the reused R3A composite bind groups). Bloom off → pipeline
+        // ORIGINAL R3A composite with its original bind groups: the
+        // encoded commands are strictly identical (no-regression
+        // byte-to-byte proven by SHA-256 in scripts/verify).
         if (bloom_active) {
             wgpuRenderPassEncoderSetPipeline(drp, s->bloom_composite_pipeline);
             wgpuRenderPassEncoderSetBindGroup(drp, 0u, s->composite_bg0, 0u, NULL);
@@ -12136,9 +12136,9 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         s->stat_draws += 1u; // passe composite (fullscreen)
         } // fin else composite R3A/R5
 #if SANG_GPU_HAS_WGPU
-        // write 4 : après le composite (fin du pre-pass 3D) + resolve dans le
-        // MÊME encoder — les ticks sont résolus dans timing_resolve_buf à la
-        // soumission. Le pass UI/present qui suit n'est PAS mesuré.
+        // write 4: after the composite (end of the 3D pre-pass) + resolve in the
+        // SAME encoder — the ticks are resolved in timing_resolve_buf at the
+        // submission. The following UI/present pass is NOT measured.
         if (timing_on) {
             wgpuCommandEncoderWriteTimestamp(enc, s->timing_query_set, 4u);
             wgpuCommandEncoderResolveQuerySet(enc, s->timing_query_set, 0u, SANG_GPU_TIMING_QUERIES,
@@ -12147,7 +12147,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
 #endif
         s->frames_rendered += 1u;
 
-        // Soumission R1 consommée ; instances R2 persistent (begin_frame).
+        // R1 submission consumed; R2 instances persist (begin_frame).
         s->vert_count = 0u;
         s->index_count = 0u;
         s->mesh_count = 0u;
@@ -12155,9 +12155,9 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         return;
     }
 
-    // La passe 3D possède le clear : couleur (linéaire, la target sRGB encode) et
-    // depth à 1.0 (far). Le clipping near/far est fait par le rasterizer sur les
-    // positions clip produites par les vertex shaders (w inclus).
+    // The 3D pass owns the clear: color (linear, the sRGB target encodes) and
+    // depth at 1.0 (far). The near/far clipping is done by the rasterizer on the
+    // clip positions produced by the vertex shaders (w included).
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view;
     ca.loadOp = WGPULoadOp_Clear;
@@ -12178,10 +12178,10 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     rpd.depthStencilAttachment = &da;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     if (!rp) { s->last_error = SANG_GPU_ERR_GPU_INIT; return; }
-    // R1 : un draw indexé fusionné pour tous les meshes soumis.
+    // R1: one merged indexed draw for all submitted meshes.
     if (r1_draw) {
-        // R6 : pipeline forward texturé si textures actives (group 1 lié
-        // uniquement dans ce cas).
+        // R6: textured forward pipeline if textures active (group 1 bound
+        // only in this case).
         int use_tex1 = tex_active && s->r1_tex_pipeline;
         wgpuRenderPassEncoderSetPipeline(rp, use_tex1 ? s->r1_tex_pipeline : s->pipeline);
         wgpuRenderPassEncoderSetBindGroup(rp, 0u, s->bind_group, 0u, NULL);
@@ -12192,14 +12192,14 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         s->stat_draws += 1u;
         s->stat_indices += s->index_count;
     }
-    // R2 : UN draw indexé instancié par type de modèle (toutes ses instances,
-    // transforms/tints/poses différents, dans le même draw). frame_ok garantit
-    // que le préparatif (buffers + upload instances) a réussi pour CETTE frame.
+    // R2: ONE instanced indexed draw per model type (all its instances,
+    // different transforms/tints/poses, in the same draw). frame_ok guarantees
+    // that the preparation (buffers + instance upload) succeeded for THIS frame.
     if (r2_active && s->skin_pipeline) {
         for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
             SangGpuModel *m = &s->models[i];
             if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg) continue;
-            // R6 : pipeline forward texturé + group 2 (config modèle ou dummy).
+            // R6: textured forward pipeline + group 2 (model config or dummy).
             int use_tex2 = tex_active && s->r2_tex_pipeline;
             wgpuRenderPassEncoderSetPipeline(rp, use_tex2 ? s->r2_tex_pipeline : s->skin_pipeline);
             wgpuRenderPassEncoderSetBindGroup(rp, 0u, s->skin_frame_bg, 0u, NULL);
@@ -12220,8 +12220,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     wgpuRenderPassEncoderRelease(rp);
     s->frames_rendered += 1u;
 
-    // La soumission R1 est consommée par la passe. Les instances R2 persistent
-    // jusqu'au prochain begin_frame (voir sang_gpu_begin_frame).
+    // The R1 submission is consumed by the pass. The R2 instances persist
+    // until the next begin_frame (see sang_gpu_begin_frame).
     s->vert_count = 0u;
     s->index_count = 0u;
     s->mesh_count = 0u;
@@ -12229,12 +12229,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
 
 
 // ---------------------------------------------------------------------------
-// R10 — capture hors écran d'une frame stagée (portrait HUD mis en cache).
-// Réutilise le MÊME pre-pass HDR/deferred que le rendu présenté, dans une
-// texture temporaire au format de la target host, puis copie/readback CPU.
-// Synchrone et à la demande (jamais par frame) ; le prochain present
-// redimensionne le G-buffer à la taille réelle. frames_rendered n'est pas
-// incrémenté (seules les frames présentées comptent).
+// R10 — offscreen capture of a staged frame (cached HUD portrait).
+// Reuses the SAME HDR/deferred pre-pass as the presented render, in a
+// temporary texture at the host target format, then CPU copy/readback.
+// Synchronous and on demand (never per frame); the next present
+// resizes the G-buffer to the real size. frames_rendered is not
+// incremented (only presented frames count).
 // ---------------------------------------------------------------------------
 uint64_t sang_gpu_offscreen_capture(uint64_t w, uint64_t h, uint8_t *out, uint64_t out_cap) {
     SangGpu *s = &g_sang;
@@ -12340,11 +12340,11 @@ uint64_t sang_gpu_pipelines_created(void) {
     return g_sang.pipelines_created;
 }
 
-// Préchauffage : force la création de tous les pipelines paresseux (hdr, env,
-// tex, shadow, compute, fx, cutout, post, bloom, gbuf texturé) pour qu aucun
-// ne soit créé au premier usage en jeu. Best-effort : chaque init est gardée
-// par son drapeau ready, last_error est préservé, et les inits dont l état
-// n est pas prêt (formats, dimensions) resteront à leur chemin paresseux.
+// Warmup: forces the creation of all lazy pipelines (hdr, env,
+// tex, shadow, compute, fx, cutout, post, bloom, textured gbuf) so that none
+// is created at first use in game. Best-effort: each init is guarded
+// by its ready flag, last_error is preserved, and the inits whose state
+// is not ready (formats, dimensions) will stay on their lazy path.
 uint64_t sang_gpu_prewarm(void) {
     if (!g_sang.gpu_ready) return 0uLL;
     uint64_t saved_error = g_sang.last_error;
@@ -12364,16 +12364,16 @@ uint64_t sang_gpu_prewarm(void) {
     return ok;
 }
 // ---------------------------------------------------------------------------
-// R21 : volume de lumiere bakee — remplace la carte 2D (qui ignorait hauteur
-// et orientation : facades et toits ne recevaient rien). 2 textures tableau
+// R21: baked light volume — replaces the 2D map (which ignored height
+// and orientation: facades and roofs received nothing). 2 array textures
 // 2D 128x128 x 12 couches RGBA16F (3,1 Mo au total) :
-//   vol_w : RGBA = poids scalaire de chacun des 4 groupes de lampes ;
+//   vol_w : RGBA = scalar weight of each of the 4 lamp groups;
 //   vol_d : RGB = direction dominante (x0.5+0.5), A = poids total.
-// Bake : une passe fullscreen par couche (12 submits, un write uniform par
-// couche AVANT chaque submit), MRT 2 cibles, occlusion ray-box contre les AABB
-// du decor fournies par l application. Echantillonnage deferred : 2 samples
-// tableau + lerp manuel entre couches (trilineaire), decalage le long de la
-// normale contre les fuites (vol_inv.w).
+// Bake: one fullscreen pass per layer (12 submits, one uniform write per
+// layer BEFORE each submit), MRT 2 targets, ray-box occlusion against the AABBs
+// of decor provided by the application. Deferred sampling: 2 samples
+// array + manual lerp between layers (trilinear), offset along the
+// normal against leaks (vol_inv.w).
 // ---------------------------------------------------------------------------
 
 static const char SANG_GPU_VOL_BAKE_WGSL[] =
@@ -12800,7 +12800,7 @@ uint64_t sang_gpu_debug_skinned(uint64_t model_id, uint64_t instance_ix,
                                 float *out_nrm, uint64_t out_nrm_cap) {
     (void)model_id; (void)instance_ix; (void)out_pos; (void)out_pos_cap;
     (void)out_nrm; (void)out_nrm_cap;
-    return 0uLL; // pas de GPU : readback impossible, fail-closed
+    return 0uLL; // no GPU: readback impossible, fail-closed
 }
 
 uint64_t sang_gpu_offscreen_capture(uint64_t w, uint64_t h, uint8_t *out, uint64_t out_cap) {
@@ -12812,18 +12812,18 @@ uint64_t sang_gpu_offscreen_capture(uint64_t w, uint64_t h, uint8_t *out, uint64
 
 uint64_t sang_gpu_debug_read_hdr_color(uint64_t x, uint64_t y, uint64_t *out, uint64_t out_cap) {
     (void)x; (void)y; (void)out; (void)out_cap;
-    return 0uLL; // pas de GPU : readback impossible, fail-closed
+    return 0uLL; // no GPU: readback impossible, fail-closed
 }
 
 uint64_t sang_gpu_pipelines_created(void) { return 0uLL; }
 uint64_t sang_gpu_prewarm(void) { return 0uLL; }
 
-// R21 : stubs fail-closed (branche sans GPU).
+// R21: fail-closed stubs (branch without GPU).
 uint64_t sang_gpu_bake_volume(const SangGpuLight *lights, uint64_t count, const SangGpuBox *boxes, uint64_t box_count,
                               float ox, float oy, float oz, float sx, float sy, float sz) {
     (void)lights; (void)count; (void)boxes; (void)box_count;
     (void)ox; (void)oy; (void)oz; (void)sx; (void)sy; (void)sz;
-    return 0uLL; // pas de GPU : bake impossible, fail-closed
+    return 0uLL; // no GPU: bake impossible, fail-closed
 }
 void sang_gpu_set_vol_group(uint64_t idx, float gain) { (void)idx; (void)gain; }
 void sang_gpu_set_vol_color(uint64_t idx, float r, float g, float b) { (void)idx; (void)r; (void)g; (void)b; }
