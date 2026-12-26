@@ -24,8 +24,7 @@ Call pattern: `s = tick(mut s)`.
 ## Fixed clock — `fixed_clock.blood`
 
 Independent of UI timers. The game loop calls `advance_fixed` each frame,
-executes `game_tick` `steps` times, then renders — **without a timer chain**
-(unlike the spike which re-armed `cmds.after(FRAME_NS, Msg.Frame(gen))`).
+executes `game_tick` `steps` times, then renders — **without a timer chain**.
 
 | Item | Signature |
 |---|---|
@@ -48,70 +47,219 @@ render(state)                          // then render
 clock = next.0
 ```
 
-## 2D collisions on the XZ plane — `collision.blood`
+## 2D XZ collisions — `collision.blood`
 
-Circle vs circle, circle vs axis-aligned box (AABB), ray casts, and spatial
-hashing for broad-phase. All computation on the XZ plane (Y is height).
+Pure CPU module (no GPU/UI dependency, no service): deterministic
+collisions in the XZ plane (Y-up) for the static world, circle entities
+and swept projectiles. Same inputs => same bits; every hit returns `t` in
+`[0, 1]`, smallest `t` first, ties broken by increasing index then circle
+before box. Normals point from the obstacle toward the moving circle
+(push direction). Overlaps/containment include contact (edges included);
+inverted boxes are explicitly normalized.
 
-See the original French section (lines 2025-2174) for the complete
-function list — translated below.
+```blood
+@derive(Copy)
+pub struct CollisionCircle { pub x: f32, pub z: f32, pub radius: f32 }
 
-### Key types
+@derive(Copy)
+pub struct CollisionAabb { pub min_x: f32, pub min_z: f32, pub max_x: f32, pub max_z: f32 }
 
-| Item | Signature |
-|---|---|
-| `CollisionCircle` | struct `{ center: Vec3, radius: f32 }` |
-| `CollisionAabb` | struct `{ min_x, min_z, max_x, max_z: f32 }` |
-| `CollisionWorld` | struct — spatial hash grid for broad-phase |
-| `CollisionShape` | enum — circle or box shape |
-| `CollisionHit` | struct — collision result |
+@derive(Copy)
+pub struct CollisionHit {
+    pub t: f32              // [0, 1] along the sweep/segment
+    pub index: u64          // stable collider index (0 for local tests)
+    pub is_box: bool
+    pub normal_x: f32       // push normal (unit)
+    pub normal_z: f32
+}
 
-### Constants
+@derive(Copy)
+pub enum CollisionShape {
+    Circle { circle: CollisionCircle }
+    Box { box: CollisionAabb }
+}
 
-| Constant | Description |
-|---|---|
-| `COLLISION_GRID_CELLS` | spatial hash grid cell count |
-| `COLLISION_GRID_MAX_CELLS` | maximum grid cells |
-| `COLLISION_MOVE_ITERATIONS` | movement resolution iterations |
-| `COLLISION_RESOLVE_ITERATIONS` | collision resolution iterations |
-| `COLLISION_TOUCH_EPS` | touching epsilon |
+pub struct CollisionWorld { /* bounded dense grid + Vec of colliders */ }
 
-### Functions
+pub const COLLISION_GRID_CELLS: u64 = 128u64
+pub const COLLISION_GRID_MAX_CELLS: u64 = 256u64
+pub const COLLISION_RESOLVE_ITERATIONS: u64 = 8u64
+pub const COLLISION_MOVE_ITERATIONS: u64 = 8u64
+pub const COLLISION_TOUCH_EPS: f32 = 0.00001f32
 
-| Item | Signature |
-|---|---|
-| `circle_vs_circle` | `(a: CollisionCircle, b: CollisionCircle) -> bool` |
-| `circle_vs_aabb` | `(c: CollisionCircle, box: CollisionAabb) -> bool` |
-| `aabb_contains_circle` | `(box: CollisionAabb, c: CollisionCircle) -> bool` |
-| `aabb_overlaps_aabb` | `(a: CollisionAabb, b: CollisionAabb) -> bool` |
-| `ray_vs_circle` | `(origin: Vec3, dir: Vec3, c: CollisionCircle) -> Option<f32>` — distance along ray |
-| `ray_vs_aabb` | `(origin: Vec3, dir: Vec3, box: CollisionAabb) -> Option<f32>` |
-| `collision_world_new` | `(cell_size: f32) -> CollisionWorld` |
-| `add_circle` | `(mut world, c: CollisionCircle) -> u64` — returns entity id |
-| `add_box` | `(mut world, box: CollisionAabb) -> u64` — returns entity id |
-| `remove_entity` | `(mut world, id: u64) -> bool` |
-| `world_clear` | `(mut world: CollisionWorld)` |
-| `query_near` | `(world, center: Vec3, radius: f32) -> Vec<u64>` — broad-phase |
-| `resolve_circle_vs_world` | `(mut world, c: CollisionCircle, iterations: u32) -> Vec3` — push-out vector |
-| `move_circle` | `(mut world, id: u64, delta: Vec3, iterations: u32) -> Vec3` — move with collision |
+// Constructors / normalization
+pub fn collision_circle(x: f32, z: f32, radius: f32) -> CollisionCircle
+pub fn collision_aabb(min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> CollisionAabb
+pub fn collision_aabb_normalize(box: CollisionAabb) -> CollisionAabb
 
-Full signatures and behavior details: see source `collision.blood` and
-the original French API.md section (lines 2025-2174).
+// Overlaps, containment, closest point, normals
+pub fn circles_overlap(a: CollisionCircle, b: CollisionCircle) -> bool
+pub fn circle_aabb_overlap(circle: CollisionCircle, box: CollisionAabb) -> bool
+pub fn aabb_overlap(a: CollisionAabb, b: CollisionAabb) -> bool
+pub fn circle_contains_point(circle: CollisionCircle, x: f32, z: f32) -> bool
+pub fn circle_contains_circle(outer: CollisionCircle, inner: CollisionCircle) -> bool
+pub fn aabb_contains_point(box: CollisionAabb, x: f32, z: f32) -> bool
+pub fn aabb_contains_aabb(outer: CollisionAabb, inner: CollisionAabb) -> bool
+pub fn aabb_contains_circle(box: CollisionAabb, circle: CollisionCircle) -> bool
+pub fn closest_point_aabb(x: f32, z: f32, box: CollisionAabb) -> (f32, f32)
+pub fn circle_circle_normal(moving: CollisionCircle, obstacle: CollisionCircle) -> (f32, f32)
+pub fn circle_aabb_normal(circle: CollisionCircle, box: CollisionAabb) -> (f32, f32)
 
-## Procedural terrain — `procgen.blood`
+// Anti-tunneling sweeps (t in [0, 1]) and raycast/segment
+pub fn sweep_circle_circle(from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32, obstacle: CollisionCircle) -> Option<CollisionHit>
+pub fn sweep_circle_aabb(from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32, box: CollisionAabb) -> Option<CollisionHit>
+pub fn ray_circle(origin_x: f32, origin_z: f32, dx: f32, dz: f32, circle: CollisionCircle) -> Option<CollisionHit>
+pub fn ray_aabb(origin_x: f32, origin_z: f32, dx: f32, dz: f32, box: CollisionAabb) -> Option<CollisionHit>
+pub fn segment_aabb(ax: f32, az: f32, bx: f32, bz: f32, box: CollisionAabb) -> Option<CollisionHit>
 
-Deterministic height maps from integer seeds. Same seed always produces
-the same terrain.
+// Local resolution and bounds
+pub fn resolve_circle_circle(x: f32, z: f32, radius: f32, obstacle: CollisionCircle) -> (f32, f32)
+pub fn resolve_circle_aabb(x: f32, z: f32, radius: f32, box: CollisionAabb) -> (f32, f32)
+pub fn clamp_circle_to_aabb(x: f32, z: f32, radius: f32, bounds: CollisionAabb) -> (f32, f32)
 
-| Item | Signature |
-|---|---|
-| `ProcTerrainConfig` | struct `{ size: f32 = 200.0, ... }` — terrain square side in meters |
-| `proc_hash_u32` | `(x: u32) -> u32` — deterministic hash |
-| `proc_value_noise` | `(x: f32, z: f32, seed: u32) -> f32` — value noise in [0,1] |
-| `proc_fbm` | `(x: f32, z: f32, seed: u32, octaves: u32) -> f32` — fractal Brownian motion |
-| `proc_height_at` | `(config, x: f32, z: f32) -> f32` — terrain height at world position |
-| `proc_generate_mesh` | `(config) -> ProcTerrainMesh` — vertex/index buffers |
+// Static world + bounded dense spatial grid
+pub fn collision_world_new(cell_size: f32) -> CollisionWorld
+pub fn collision_world_new_bounds(cell_size: f32, origin_x: f32, origin_z: f32, cells_x: u64, cells_z: u64) -> CollisionWorld
+pub fn add_circle(mut world: CollisionWorld, circle: CollisionCircle) -> u64
+pub fn add_box(mut world: CollisionWorld, box: CollisionAabb) -> u64
+pub fn world_clear(mut world: CollisionWorld) -> ()
+pub fn world_count(world: CollisionWorld) -> u64
+pub fn collision_world_count(world: CollisionWorld) -> u64
+pub fn world_collider(world: CollisionWorld, index: u64) -> Option<CollisionShape>
+pub fn world_set_bounds(mut world: CollisionWorld, bounds: CollisionAabb) -> ()
+pub fn world_clear_bounds(mut world: CollisionWorld) -> ()
+pub fn query_circle(world: CollisionWorld, x: f32, z: f32, radius: f32) -> Vec<u64>
+pub fn sweep_circle(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit>
+pub fn sweep_circle_world(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit>
+pub fn raycast(world: CollisionWorld, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit>
+pub fn resolve_circle_world(world: CollisionWorld, x: f32, z: f32, radius: f32) -> (f32, f32)
+pub fn move_circle(world: CollisionWorld, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> (f32, f32, bool)
+```
 
-Units: `size` in meters, heights in meters. Default `size = 200.0`.
+Example: world + buildings/rocks + entity movement + swept projectile:
 
-Full details: see original French API.md lines 1936-2004.
+```blood
+let world = sang.collision_world_new(4.0f32) // 128x128 centered grid, [-256, 256)
+sang.world_set_bounds(mut world, sang.collision_aabb(-100.0f32, -100.0f32, 100.0f32, 100.0f32))
+let building = sang.add_box(mut world, sang.collision_aabb(10.0f32, -4.0f32, 20.0f32, 4.0f32))
+let rock = sang.add_circle(mut world, sang.collision_circle(-6.0f32, 8.0f32, 1.5f32))
+
+// Circle entity: slides along walls, bounded to world, anti-tunneling.
+let moved = sang.move_circle(world, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 0.5f32)
+let next_x = moved.0
+let next_z = moved.1
+let hit_something = moved.2
+
+// Projectile: first hit over the whole movement (t in [0, 1]).
+let shot = sang.sweep_circle(world, 0.0f32, 0.0f32, 30.0f32, 0.0f32, 0.25f32)
+match shot {
+    .Some(h) => {
+        // h.t, h.index (building or rock), h.is_box, h.normal_x/z
+        let impact_x = 0.0f32 + 30.0f32 * h.t
+        let impact_z = 0.0f32
+    },
+    .None => (), // no obstacle on the segment
+}
+
+// Sorted duplicate-free local candidates for a game radius/zone.
+let near = sang.query_circle(world, 0.0f32, 0.0f32, 6.0f32)
+```
+
+- **Grid**: bounded dense `cells_x * cells_z` (default 128x128, max 256x256
+  per side), integer cells, chained lists stored in `Vec`s (no HashMap).
+  `add_circle`/`add_box` insert the collider into all cells overlapped by
+  its AABB (a collider straddling multiple cells is therefore found
+  everywhere). Each insertion adds O(covered cells) nodes, memory size
+  bounded by collider count x covered cells. `query_circle` returns the
+  increasing-sorted duplicate-free indices of colliders in cells overlapped
+  by the circle's AABB (broad-phase, may include cell neighbors, no false
+  negatives). Out-of-grid coordinates are clamped to edge cells.
+- **Movement**: `move_circle` first de-penetrates via `resolve_circle_world`
+  (iterative bounded to 8 iterations, clamped to bounds if
+  `world_set_bounds`), then performs a continuous sweep of the remaining
+  movement, removes the incoming component along the normal (sliding) and
+  repeats at most 8 times. `move_circle(...).2` is `true` if there was
+  contact, de-penetration or clamp. `resolve_circle_world` also pushes out
+  of obstacles but without swept sliding.
+- **Degenerate cases**: radius <= 0 or non-finite cleaned to 0; inverted
+  box normalized; `dx = dz = 0` without overlap => `.None`, with overlap =>
+  `t = 0`; initially penetrating contact => `t = 0`; tangential/grazing
+  sweep touch => `.None` (sliding is not blocked); ray/segment with origin
+  inside or on the shape => `t = 0`. `circle_aabb_normal` and
+  `resolve_circle_aabb` choose the closest face with fixed tie order min_x,
+  max_x, min_z, max_z.
+- **Costs/limits**: queries O(overlapped cells + candidate colliders)
+  instead of O(N); grid initialized in O(cells_x * cells_z) (128x128 by
+  default); movement bounded to 8 sweep iterations and 8 de-penetration
+  iterations; no rotating box or Y slope (pure XZ). For a world larger
+  than the default grid, use `collision_world_new_bounds` with an adapted
+  `cell_size`.
+
+## Procedural terrain generation — `procgen.blood`
+
+Pure and deterministic module (no service, no clock) to produce an indexed
+heightfield terrain, mixable with GLB assets.
+
+```blood
+@derive(Copy)
+pub struct ProcTerrainConfig {
+    pub size: f32 = 200.0f32       // side of the square centered on origin
+    pub cells: u64 = 96u64         // 1..=160
+    pub seed: u64 = 1u64
+    pub flat_radius: f32 = 18.0f32 // central flat disk at y = base_y
+    pub blend: f32 = 24.0f32       // transition width (smooth)
+    pub height: f32 = 14.0f32      // max relief above base_y
+    pub base_y: f32 = 0.0f32
+    pub ridge: f32 = 0.5f32        // 0 soft, 1 ridges
+    pub roughness: f32 = 0.5f32
+}
+
+@derive(Copy, Eq)
+pub enum ProcGenError {
+    NonFiniteConfig, BadSize, BadCells, BadBlend, BadHeight,
+}
+
+pub const PROC_TERRAIN_MAX_CELLS: u64 = 160u64
+
+pub fn procgen_error_message(err: ProcGenError) -> str
+pub fn proc_terrain_validate(cfg: ProcTerrainConfig) -> () fails { ProcGenError }
+pub fn proc_terrain_vertex_count(cfg: ProcTerrainConfig) -> u64
+pub fn proc_terrain_triangle_count(cfg: ProcTerrainConfig) -> u64
+
+pub fn proc_hash_u64(x: u64) -> u64
+pub fn proc_hash_u32(x: u32) -> u32
+pub fn proc_value_noise2(seed: u64, x: f32, z: f32) -> f32 // [-1, 1]
+pub fn proc_fbm2(seed: u64, x: f32, z: f32, octaves: u64) -> f32 // [-1, 1]
+
+pub fn proc_terrain_height(cfg: ProcTerrainConfig, x: f32, z: f32) -> f32
+pub fn proc_terrain_material() -> GlbMaterial
+pub fn proc_terrain_scene(cfg: ProcTerrainConfig) -> GlbStaticScene fails { ProcGenError }
+```
+
+Call example:
+
+```blood
+let cfg = sang.ProcTerrainConfig { seed: 42u64, cells: 96u64, size: 200.0f32 }
+let y = sang.proc_terrain_height(cfg, 35.0f32, -20.0f32) // same input => same f32 bits
+let scene = sang.proc_terrain_scene(cfg)?
+let (lo, hi) = sang.glb_scene_bounds(scene)?
+// scene.primitives[0].material.name == "proc_terrain" (light base_color,
+// roughness 0.92, metallic 0, double_sided false); UVs at zero at render.
+```
+
+- **Determinism**: f32 hash/grid + `@overflow(wrap)` for u64/u32 mixes;
+  same `cfg` + coordinates => same bits. `proc_terrain_height` is exactly
+  `base_y` within `r <= flat_radius`, rises smoothly over `blend`, then
+  forms hills/ridges growing toward the edge (ring) bounded within
+  `[base_y, base_y + height]`.
+- **Scene**: Y-up world positions, normals smoothed by normalized central
+  finite differences, indices with outward winding (+Y), coherent
+  `GlbInfo` (`indexed = true`, vertex/index/triangle counts, 1 mesh /
+  1 primitive / 1 material). Suitable for `gpu_submit_static_scene` /
+  `gpu_submit_mesh`.
+- **Limits/budgets**: `cells <= 160` (default 96 => 9409 vertices, 18432
+  triangles); `cells = 1` gives 4 vertices / 2 triangles. Typed validation
+  refuses size <= 0, flat_radius outside `[0, size/2)`, blend <= 0,
+  height < 0 and non-finite floats. Non-finite noise/height inputs => safe
+  fallback (0 or `base_y`). No texture; `normals_generated = false` because
+  normals are explicitly provided.
