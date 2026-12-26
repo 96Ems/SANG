@@ -89,6 +89,58 @@ Formules :
 - `ground_move` : `normalize(right * input_right + forward * input_forward)` —
   les flèches/WASD restent visuellement cohérents quelle que soit l'orientation.
 
+## Caméra orbitale dynamique — `orbit_camera.blood`
+
+Caméra orbitale pilotée par le jeu, image par image : cible, yaw, inclinaison
+(pitch), distance et zoom se lisent et se changent à chaque frame, avec avance
+lissée (dt, vitesse) vers la valeur demandée — le yaw par le chemin angulaire
+le plus court. Les **limites sont des paramètres du jeu** (`OrbitLimits`) ;
+le moteur n'impose que ses garde-fous mathématiques (horizon et verticale),
+avec erreur claire (`OrbitError`). Aucune valeur de jeu dans le moteur.
+
+| Item | Signature |
+|---|---|
+| `OrbitError` | enum Copy Eq : `NonFinite PitchBelowGuard PitchAboveGuard ZoomNotPositive DistanceNotPositive HalfHeightNotPositive LimitsInvalid` |
+| `OrbitLimits` | struct Copy `{ pitch_min_rad, pitch_max_rad, zoom_min, zoom_max, yaw_bounded, yaw_min_rad, yaw_max_rad }` — limites données par le jeu |
+| `OrbitCamera` | struct Copy `{ target, yaw_rad, pitch_rad, distance, half_height, zoom, want_yaw_rad, want_pitch_rad, want_zoom, z_near, z_far }` — courant + demandé ; demi-hauteur effective = `half_height / zoom` |
+| `ORBIT_PITCH_GUARD_MIN_RAD / MAX_RAD` | garde-fous moteur (horizon / verticale), ~1° / ~89° |
+| `ORBIT_SNAP_EPS` | seuil de snap de l'avance lissée |
+| `orbit_dir` | `(yaw_rad, pitch_rad) -> Vec3` — direction de l'œil |
+| `orbit_yaw_delta_shortest` | `(from, to) -> f32` — écart dans [-π, π[ (chemin le plus court) |
+| `orbit_wrap_yaw` | `(yaw_rad) -> f32` — ramène dans [0, 2π[ |
+| `orbit_camera` | `(target, yaw, pitch, distance, half_height, zoom, z_near, z_far) -> OrbitCamera fails { OrbitError }` — constructeur validé |
+| `orbit_to_ortho` | `(cam) -> OrthoCamera` — conversion pure (valeurs courantes) |
+| `orbit_set_target` | `(cam, target) -> OrbitCamera fails { OrbitError }` |
+| `orbit_request_yaw / pitch / zoom` | `(cam, v) -> OrbitCamera fails { OrbitError }` — valeur demandée (want_*) |
+| `orbit_set_distance / half_height` | `(cam, v) -> OrbitCamera fails { OrbitError }` |
+| `orbit_clamp_to_limits` | `(cam, limits) -> OrbitCamera fails { OrbitError }` — borne courant + demandé dans les limites du jeu ; `LimitsInvalid` si les limites violent les garde-fous |
+| `orbit_step` | `(cam, dt, speed) -> OrbitCamera` — avance lissée `k = 1 - exp(-speed*dt)`, yaw par plus court chemin, snap sous `ORBIT_SNAP_EPS` ; `speed <= 0` → snap, `dt <= 0` → rien |
+
+Exemple court (limites et valeurs propres au jeu, jamais dans le moteur) :
+
+```blood
+let limits = OrbitLimits {
+    pitch_min_rad: 0.4363323f32, pitch_max_rad: 0.8726646f32, // 25°..50° (jeu)
+    zoom_min: 1.0f32, zoom_max: 1.5f32,                       // jeu
+    yaw_bounded: false, yaw_min_rad: 0.0f32, yaw_max_rad: 0.0f32,
+}
+let cam = orbit_camera(player_pos, 0.7853982f32, 0.6154797f32, 60.0f32, 7.8f32, 1.0f32, 0.1f32, 260.0f32)?
+// à chaque image :
+cam = orbit_set_target(mut cam, player_pos)?
+cam = orbit_request_yaw(mut cam, wanted_yaw)?
+cam = orbit_clamp_to_limits(mut cam, limits)?
+cam = orbit_step(mut cam, dt, 14.0f32)
+let ortho = orbit_to_ortho(cam) // → gpu_set_camera_ortho, picking, projections HUD
+```
+
+`iso_camera` (ortho_camera.blood) reste le constructeur de commodité « iso
+classic » (direction (1,1,1)) ; la voie dynamique est `orbit_camera`.
+Tout ce qui supposait un angle fixe dérive déjà de la caméra courante :
+base au sol et picking (VP courante), billboards via `gpu_fx_set_camera(view_dir, …)`,
+brouillard via `gpu_env_set_view_dir`, ombre via `gpu_shadow_light_vp(target, dir, …)`,
+SSAO via depth + VP inverse. `render_rigged_scene_png` (glb_render.blood) garde sa
+propre caméra iso de prévisualisation (utilitaire headless, hors gameplay).
+
 ## Souris native et picking écran→XZ — `mouse.blood`
 
 État souris dérivé du flux brut `ui.engine.HostEvent` (EV_MOVE=3 / EV_DOWN=4 /
@@ -256,6 +308,9 @@ primitive unique) est préservée intacte.
 | `glb_rigged_scene_pose_clip_at` | `(scene, clip, t) -> GlbPose fails { GlbError }` |
 | `glb_rigged_scene_pose_clip_named_at` | `(scene, name, t) -> GlbPose fails { GlbError }` |
 | `glb_rigged_scene_pose_blend_clips` | `(scene, clip_a, t_a, clip_b, t_b, blend) -> GlbPose fails { GlbError }` — fondu TRS (translation/échelle linéaires, rotation slerp plus court chemin), `blend` borné [0,1] ; erreurs explicites clips/temps/matrix node |
+| `glb_rigged_scene_pose_retarget` | `(source, clip, t, target) -> GlbPose fails { GlbError }` — rétargetage par nom d'os : les locaux du clip source sont transférés aux nœuds cibles de même nom ; joint du skin cible sans homologue → `NoSuchBone` nommant l'os ; nœud hors skin sans homologue garde son repos |
+| `glb_rigged_scene_pose_upper_body` | `(scene, lower_clip, t_lower, upper_clip, t_upper, split_bone) -> GlbPose fails { GlbError }` — calques : `split_bone` + descendants suivent le clip upper (haut du corps), le reste suit lower (jambes) ; `NoSuchBone` si l'os de séparation est absent |
+| `glb_rigged_scene_pose_mask` | `(scene, base_clip, t_base, overlay_clip, t_overlay, bones: [str], blend) -> GlbPose fails { GlbError }` — masque d'os quelconque : les os de `bones` et leurs descendants suivent le clip overlay, tous les autres le clip de base, hiérarchie et palette reconstruites ; `blend` (borné 0..1) mélange les TRS des nœuds masqués (fondu de calque) ; `NoSuchBone` nommant l'os absent |
 | `glb_rigged_scene_skin` | `(scene, pose) -> GlbSkinnedRiggedScene fails { GlbError }` |
 | `glb_skinned_rigged_scene_bounds` | `(skinned) -> (Vec3, Vec3) fails { GlbError }` |
 | `glb_rigged_scene_triangles` | `(skinned, camera: Camera, w, h, transform, force_double_sided) -> Vec<TriInst>` |
@@ -279,6 +334,16 @@ transformation du nœud mesh).
 (fonction de transfert piecewise) sur les facteurs glTF, avec ambient relevé
 (0.42) pour lisibilité des matériaux sombres. Sans cette conversion, les
 baseColor très sombres (ex. 0.01) restent quasi noires.
+
+**Rétargetage et calques** : `glb_rigged_scene_pose_retarget` joue un clip lu
+dans une scène source (ex. vane.glb) sur une autre scène partageant le même
+squelette — les os sont associés **par nom** ; un joint du skin cible sans
+homologue nommé lève `NoSuchBone { name }` (message nommant l'os) et les nœuds
+hors skin sans homologue gardent leur transformation de repos. Cela évite de
+reconstruire les clips dans chaque GLB d'armure. `glb_rigged_scene_pose_upper_body`
+superpose un clip du haut du corps (l'os `split_bone` et ses descendants) sur un
+clip du bas (jambes) — ex. garde ou tir pendant la marche. Ces deux fonctions
+échouent aussi sur clip hors limites, temps non fini et nœud matrice animé.
 
 ## Transformation d'instance — `model_transform.blood`
 
@@ -483,7 +548,7 @@ re-soumise par l'appelant** — le resize VP est hors scope ; `doubleSided` =
 discard des backfaces simple-face (le chemin R1 ombrageait les backfaces :
 différence visuelle possible sur meshes ouverts) ; UV réels lus depuis R6
 (TEXCOORD_0, champ `uvs` des primitives) — échantillonnage baseColor opt-in
-via `--textures` (lot R6, voir section dédiée) ; 128 modèles / 256 instances par modèle /
+via `--textures` (lot R6, voir section dédiée) ; 192 modèles / 256 instances par modèle /
 16384 matrices de palette par frame (budgets documentés) ; `gpu_reset()`
 libère aussi les modèles R2 ; le skinning GPU vise les scènes riggées
 **multi-primitives** (les mobs legacy mono-primitive sont couverts par le lot
@@ -495,7 +560,7 @@ Les décors statiques (dalles, bâtiments, props) passent par le même chemin
 persistant/instancié que R2, **sans peau ni palette** : une scène statique est
 fusionnée une fois en GpuModelData (joint_count = 0, poids nuls), les
 sommets/indices/matériaux sont uploadés une fois, puis seules les instances
-(transformation + teinte, 96 octets) sont ré-uploadées par frame et dessinées
+(transformation + teinte + fx, 144 octets) sont ré-uploadées par frame et dessinées
 en **un draw indexé instancié par type de modèle**. Aucun sommet n'est
 renvoyé par frame (contrairement à gpu_submit_mesh).
 
@@ -639,7 +704,7 @@ sRGB(0.61630695) ≈ **206**, PAS 188 — vérifié contre Python indépendant
 | `gpu_hdr_set_inv_view_proj` | `(m: Mat4)` — `math.Mat4.try_inverse(vp)` côté appelant, re-soumis à chaque changement de caméra |
 | `gpu_hdr_set_clip_planes` | `(near: f32, far: f32)` — POUR LES VUES DEBUG depth uniquement (défauts 0.1/100), sans effet sur le lighting |
 | `gpu_hdr_set_exposure` / `gpu_hdr_set_ambient` / `gpu_hdr_set_tonemap` | exposition (>0 sinon 1.0) ; ambient rgb + intensité (diffus seulement, ×(1−metallic)) ; ACES seul (toute autre valeur retombe sur ACES, documenté) |
-| `gpu_hdr_set_debug_view` | `(view: u64)` — 0 FINAL, 1 NORMAL, 2 ALBEDO, 3 DEPTH (formule **perspective**), 4 EMISSIVE (HDR÷4 pour l'affichage), 5 METALLIC, 6 ROUGHNESS, 7 DEPTH_ORTHO (formule **orthographique**) ; >7 → FINAL |
+| `gpu_hdr_set_debug_view` | `(view: u64)` — 0 FINAL, 1 NORMAL, 2 ALBEDO, 3 DEPTH (formule **perspective**), 4 EMISSIVE (HDR÷4 pour l'affichage), 5 METALLIC, 6 ROUGHNESS, 7 DEPTH_ORTHO (formule **orthographique**) ; 8 SHADOW, 9 PCF, 10 VOLUME seul (R21) ; hors plage → FINAL |
 | `gpu_hdr_info` | `() -> GpuHdrInfo` (10 champs : enabled, ready, gbuf_w/h, recreations, gbuf_format, light_count, debug_view, hdr_color_ready, hdr_color_format) |
 | `gpu_hdr_debug_read_hdr_color` | `(x: u64, y: u64) -> (f32, f32, f32, f32)` — texel de `hdr_color` **AVANT tonemap** (décodage half si RGBA16Float) ; à appeler **APRÈS le present** de la frame (copie soumise sur la queue après elle) ; bande de 32 texels **bornée aux dimensions** (largeur <32 et bord droit gérés, bytesPerRow 256/512 aligné) ; hors dimensions → (0,0,0,0) fail-closed |
 | `hdr_depth_view` | `(z, near, far, orthographic: bool) -> f32` (pur, `hdr_math.blood`) — miroir testé des deux formules de vue depth : perspective `lin=(n·f)/max(f−z·(f−n),1e-6)`, ortho `lin=n+z·(f−n)` (depth WebGPU déjà linéaire en ortho), retour `lin/f` **clampé [0,1]** (annulation f32 près de z=1 bornée à l'affichage) ; la projection est un **choix explicite de l'appelant**, jamais déduite |
@@ -1584,6 +1649,51 @@ Comportement :
 - Mesures sur GTX 960 partagée : p50 stable sous 1 ms pour le scénario de bench, mais pics p95 possibles ; coût dominé par le fragment shader et l'overdraw des sprites (les rubans/décalques seuls coûtent ~0.04 ms dans le même bench).
 - Les formes procédurales sont un miroir CPU/WGSL testé sur points de référence (pas une équivalence bit-à-bit GPU flottant, tolérances 2e-4) ; le hash rapide peut montrer de légers motifs sur de très grandes graines.
 
+## Auras et émetteurs génériques — aura_fx.blood
+
+API purement visuelle et déterministe pour les auras de puissance : trajets
+lumineux, émetteurs attachés à un os, éventails de rayons, éclats tombants,
+anneaux/lignes au sol et budget global de particules. Aucun nom de jeu dans
+le moteur ; mêmes entrées → mêmes sprites (aucune source aléatoire).
+Piège de validation côté hôte : sang_gpu_fx_submit_sprites/decals refusent
+TOUT le lot si UN seul élément est invalide (alpha hors [0,1], couleur ou
+half_size négative, shape/orientation hors bornes, direction nulle en
+DIRECTIONAL). Borner les alphas à 1.0 et les directions non nulles.
+
+- FxBudget { remaining: u64 }, fx_budget(cap), fx_budget_take(mut b, want) -> u64 :
+  budget global de sprites partagé entre émetteurs sur une frame (prélèvement
+  borné par le restant).
+- fx_path_length(points) -> f32, fx_path_sample(points, d) -> Vec3,
+  fx_path_tangent(points, d) -> Vec3 : polyligne échantillonnée par longueur
+  d arc, clampée aux extrémités.
+- fx_emit_path_pulse(mut out, mut budget, points, head, tail, count, color, half_w, half_l, alpha, seed) -> u64 :
+  impulsion le long d un trajet (tête lumineuse, queue de comète, sprites
+  DIRECTIONAL/SPARK alignés sur la tangente).
+- fx_bone_point(model_m, pose, node, local) -> Vec3 : point monde attaché à
+  un os (model_m × node_world[node] × local ; repli explicite sur model_m
+  seul si l indice est hors bornes).
+- fx_emit_bone_orbit(...) -> u64 : cercle de sprites autour d un point d os,
+  phase pilotée par le temps.
+- fx_emit_falling_shards(...) -> u64 : éclats qui se détachent et tombent
+  (âge cyclique déterministe, chute accélérée, fondu entrée/sortie).
+- fx_emit_fan(...) -> u64 : éventail de rayons fins (ailes, couronnes) dans
+  un plan (axis_u, axis_v), arc [ang0, ang1], battement piloté par le temps.
+- fx_ground_ring(...) -> FxDecal, fx_ground_line(...) -> FxDecal :
+  constructeurs purs de décalques au sol (RING / LINE).
+
+Contrat : fonctions pures (hors mut out / mut budget), déterministes et
+bornées par le budget passé. Elles n émettent que des FxSprite/FxDecal
+existants — aucune nouvelle forme WGSL ; les lots sont soumis par l appelant
+via gpu_fx_submit_sprites / gpu_fx_submit_decals.
+
+Limites honnêtes : pas de distorsion/refraction (une passe plein écran
+coûterait plus cher que toute la passe FX sur le GPU cible ; le tremblement
+d air se fait avec des sprites fins) ; échantillonnage linéaire par segment
+(pas de spline) ; le budget compte des sprites, pas des pixels (l overdraw
+reste à la charge de l appelant).
+
+Tests : sang/aura_fx_tests.blood (budget, échantillonnage, déterminisme,
+replis hors bornes, constructeurs de décalques).
 ## Lueur par matériau des modèles R2 (R11) — gpu.blood, gpu_skin.blood, gpu_renderer.c
 
 Les modèles R2 (skinnés ou statiques, ex. équipement de Vane) peuvent piloter
@@ -1660,6 +1770,53 @@ match tex {
 - Test : `sang.gpu R10: capture hors écran — scène stagée lisible en RGBA8,
   frames présentées inchangées` (skip sans GPU) + validation des dimensions
   (0 ou > 4096 → `None`).
+
+## Verre dépoli sur la scène — `ui.Style.scene_frost`, Linux/wgpu
+
+Un panneau d'interface laisse voir la scène 3D **floutée** derrière lui.
+
+| Élément | Signature / valeur |
+|---|---|
+| `ui.Style.scene_frost` | `f32` 0..1, défaut 0 (éteint) : fraction dont le remplissage **propre** de la boîte s'efface au profit de la scène floutée |
+| `ui.QUAD_SCENE_FROST` | `128u32`, drapeau du quad encodé (avec `QUAD_FROST`) |
+| `ui.engine.scene_frosted` | `(q: QuadInst, frost: f32, opacity: f32) -> QuadInst` |
+
+```blood
+let verre = v.style(ui.Style {
+    bg: .Some(ui.Color.srgb(14u8, 21u8, 30u8, 0.80f32)), // rendu de remplacement
+    scene_frost: 0.6f32,                                  // avec flou : 0,80 × 0,4 de teinte
+    glass: ui.Glass.Surface,
+    radius: 7.0f32,
+})
+```
+
+**Contrat.** La couleur déclarée est le rendu **sans** flou. Avec flou, le
+remplissage est multiplié par `1 - scene_frost` et la scène floutée est posée
+dessous ; liserés, reflets, lueur et enfants gardent leur force. La boîte se
+peint exactement comme déclarée quand le flou n'existe pas : pas de pre-pass
+armé (`blood_linux_pre_next`, donc pas de renderer 3D), surface de fenêtre sans
+usage `TextureBinding`, ou autre backend. L'application éteint l'effet (qualité
+basse) en déclarant `scene_frost: 0` : il n'y a pas de réglage global.
+
+**Ce qui est flouté.** Uniquement ce que le pre-pass a dessiné. L'UI située sous
+la boîte n'y figure pas : à `scene_frost` élevé, un panneau posé sur un autre
+montre la scène, pas le panneau du dessous. Les hautes lumières sont compressées
+(`rgb / (1 + 4 × luminance)`) pour qu'un texte clair reste lisible au-dessus d'un
+lampadaire ou d'une flamme ; un grain fixe masque l'agrandissement.
+
+**Coût.** Nul si aucun quad de la frame ne porte le drapeau. Sinon, **une seule
+fois par frame**, quel que soit le nombre de panneaux : cible → 1/4 → 1/8 → 1/16
+→ 1/8 → 1/4 (cinq petites passes, filtrage « dual »), puis un échantillon par
+pixel de panneau, dans le quad lui-même. La pyramide du bloom n'est pas
+réutilisée : elle ne contient que les hautes lumières HDR seuillées, pas l'image
+de la scène, et le bloom est éteint par défaut.
+
+**Sur Mac**, un quad overlay dépoli reçoit le flou `QUAD_FROST` à l'opacité de la
+boîte ; la couche de base est inchangée. `scene_frost` n'a pas été compilé ni
+vérifié sur Mac et Windows.
+
+Tests : `sang/gpu_backdrop_tests.blood` (encodage des voies ; preuve pixel sur
+une pre-pass réelle, et remplacement exact sans pre-pass).
 
 ## Touches de la boucle HDR fenêtrée — `hdr_loop.blood`
 
@@ -2059,3 +2216,290 @@ let near = sang.query_circle(world, 0.0f32, 0.0f32, 6.0f32)
   dépénétration ; pas de rotating box ni de pente Y (XZ pur). Pour un monde
   plus grand que la grille par défaut, utiliser `collision_world_new_bounds`
   avec un `cell_size` adapté.
+
+## Audio procédural, mixeur 32 voix et périphérique — `audio.blood`
+
+Package `sang`, namespace `sang`. Deux chemins complémentaires : le mixeur
+Blood `AudioEngine` (table ci-dessous) mixe dans le fil appelant via
+`AudioEngine.render` — référence hors ligne pour les dumps (`--audio-dump`)
+et les tests, déterministe, sans périphérique. Le chemin temps réel porte le
+mixeur en C (`audio_mixer.c`) dans le fil audio dédié d’`audio_device.c` :
+le fil principal poste des événements (play, play_cut, boucles par canal,
+stop_all) dans une file SPSC sans verrou et soumet la musique dans un anneau
+SPSC avec avance (capacité 6 s) ; le fil audio mélange voix + musique,
+applique bus/duck/master/limiteur et écrit ALSA `default`, sans allocation
+ni verrou. Sans périphérique, `AudioHost.open()` retourne 0 : muet silencieux.
+Latence ALSA demandée 25 ms (env `SANG_AUDIO_LATENCY_US`, 5000..60000) ;
+latence d’un tir = prise en charge de l’événement (≤ 1 bloc, ~1 ms mesuré)
++ tampon ALSA (26,7 ms max mesuré) + quantum PipeWire (1024 = 21,3 ms).
+
+| Item | Signature / contrat |
+|---|---|
+| constantes | `AUDIO_SAMPLE_RATE = 48000`, `AUDIO_BLOCK_FRAMES = 512`, `AUDIO_MAX_VOICES = 32`, bus `AUDIO_BUS_EFFECTS/MUSIC/INTERFACE/AMBIENCE`, `AUDIO_THROTTLE_WINDOW_FRAMES = 2880` (60 ms) et `AUDIO_THROTTLE_MAX = 3`, `AUDIO_MAX_VOICES_PER_CLIP = 6` (plafond de voix simultanées par clip), `AUDIO_DUCK_FACTOR = 0.35` |
+| `AudioWave` | enum Copy : `Sine Square Saw Triangle Noise` |
+| `AudioTone` | struct Copy : `wave, freq_start, freq_end, duration, volume, attack, decay, fm_ratio, fm_index, noise_mix, lowpass, drive, seed` |
+| `audio_render_tone(tone) -> Vec<f32>` | synthèse mono 48 kHz : oscillateurs lissés (carré/scie/triangle en séries d'harmoniques bornées, sans saut d'échantillon), FM, bruit déterministe, filtre passe-bas 1 pôle, enveloppe d'attaque C1 (smoothstep) + decay, fondu de bords 5 ms max, drive doux ; début et fin exactement à zéro ; jamais de NaN/infini |
+| `audio_mix_into(mut dst, src, offset_frames, gain)` | mixage additif d'un buffer dans un autre |
+| `audio_reverb_mono(samples, wet, feedback, delay_ms) -> Vec<f32>` | réverbération courte déterministe (deux peignes) |
+| `audio_loop_wrap(samples, fade_frames) -> Vec<f32>` | boucle sans clic par fondu croisé fin→début |
+| `audio_limit(x) -> f32` | limiteur doux : transparent sous 0,66, asymptote < 0,82 (crête échantillon < -1,7 dBFS, crête réelle < -1 dBTP), NaN → 0 |
+| `AudioClip` | `{ samples: Vec<f32>, looped: bool }` |
+| `AudioEngine` | 32 voix + clips + master + 4 bus + ducking + throttling + plafond de voix par clip + variation + écouteur XZ ; `audio_engine_new()` |
+| `AudioEngine.add_clip(move clip) -> u64` | identifiant stable 0..n-1 ; `clip_count()` |
+| `audio_engine_set_volumes(mut e, master, effects, music, interface, ambience)` | volumes bornés 0..1 ; au démarrage appliqués directement, ensuite lissés sur 50 ms par `render` |
+| `audio_engine_set_duck(mut e, ducked)` | cible musique 35 % (rampe 120 ms) ; `duck_active(e)` |
+| `audio_engine_set_listener(mut e, x, z, right_x, right_z)` | position et axe droit pour `play_at` |
+| `AudioEngine.play_ex(clip, gain, pan, priority, vary) -> u64` | choix voix libre sinon vol de la priorité la plus basse (refus si trop faible), throttling ≤ 3/60 ms, plafond `AUDIO_MAX_VOICES_PER_CLIP` voix simultanées par clip (la plus ancienne s'éteint en fondu de 40 ms), variation ±2,5 % hauteur / ±7 % gain ; handle voix+1 ou 0 |
+| `AudioEngine.play(...)` / `play_at(clip, x, z, gain, priority)` | variante standard variée / spatialisée (atténuation 1−d/28 au carré, panoramique projeté) |
+| `AudioEngine.play_at_ex(clip, x, z, gain, priority, vary)` | spatialisée à variation contrôlable : `vary=false` joue la prise à l'identique (hauteur 1.0, gain fixe) |
+| `AudioEngine.play_cut(clip, gain, pan, priority, fade_frames)` | rafale : rejoue le clip sans variation en coupant la queue de toute voix active sur le même clip par un fondu linéaire de `fade_frames` trames (15 ms = 720 à 48 kHz) |
+| `AudioEngine.start_loop(...)` / `set_loop(handle, gain, pan, active)` / `stop_all()` | boucles ambiance/moteur sans throttling, fondu d'entrée 10 ms, arrêt par rampe de gain 40 ms ; `active_voices()`, `voice_at(handle)` |
+| `AudioEngine.render(mut e, frames, music: [f32]) -> Vec<f32>` | bloc stéréo entrelacé (frames×2) : voix (voix×gain×bus), musique externe×bus×duck, master, limiteur final ; toutes les rampes gain/pan/bus/master/duck sont lissées par échantillon, voix volées/arrêtées en queue de libération 5 ms ; `music` même format, vide autorisé |
+| `audio_wav_bytes(left, right) -> Vec<u8>` | encodeur WAV PCM16 stéréo 48 kHz |
+| `AudioHost` | `pub extern service` (symboles `sang_audio_*`) : service temps réel du fil audio dédié — fonctions détaillées dans le contrat ci-dessous |
+
+**Service `AudioHost` (temps réel)** : `open()` ouvre ALSA `default` et
+initialise le mixeur sans lancer le fil (0 si aucun périphérique) ;
+`start()` verrouille les clips et lance le fil de mixage (à appeler après
+l’upload) ; `open_null()` mode « null » déterministe sans périphérique ni fil
+(pour les tests) ; `close()`/`opened()` ; `set_clip(id, samples, looped)`
+upload un clip mono (copie, refusé après `start`) ; `play(clip, gain, pan,
+prio, vary)` poste un one-shot (bus effets) ; `play_cut(..., fade)` rafale
+avec coupe de queue ; `loop_set(channel, clip, gain, pan, prio, bus, active)`
+boucle par canal 0..7, idempotente (repostée à chaque frame, un refus se
+répare au post suivant, changement de clip = crossfade) ; `stop_all()` ;
+`set_volumes(master, fx, music, iface, amb)` et `set_duck(ducked)` cibles de
+jaugeage atomiques lissées par le fil audio ; `submit_music(samples)`
+soumet des frames stéréo entrelacées à l’anneau musique (retourne les frames
+acceptées) ; `music_buffered()` frames en avance ; `time_frames()` horloge du
+mixeur ; `stats(mut out)` 16 compteurs `[opened, frames_written, xruns,
+event_drops, music_buffered, music_gaps, peaks_over_ceil, plays_accepted,
+plays_refused, voices_active, plug_delay_max, time_frames, music_submitted,
+blocks_rendered, mode, clip_count]` ; `pump(blocks)` mixe N blocs synchrones
+en mode null ; `dump_enable(cap)`/`dump_wav(path)` accumulent et écrivent la
+sortie mixée en WAV ; `write_wav(path, left, right)` écrit un WAV PCM16 sans
+ouvrir de périphérique (dumps headless).
+
+**Tampon adaptatif** : `buffer_ms()` retourne la latence tampon courante en
+ms. Le niveau monte d'un cran (+10 ms, max +20 ms au-dessus de la base
+`SANG_AUDIO_LATENCY_US`, 25 ms par défaut) après deux manques (`xruns`) dans
+une fenêtre de 10 s, et redescend d'un cran après deux minutes sans manque.
+La montée est ré-négociée au moment du xrun (tampon vide : aucune coupure
+ajoutée) ; la descente passe par un fondu sortant/entrant de 40 ms autour de
+la ré-négociation (pas de clic). `adapt_probe(op, arg)` est un hook de test
+(op 0 = init(base_us), 1 = xrun(now_ms), 2 = tick(now_ms), 3 = latence_us ;
+retourne la latence en µs) qui pilote la machine à états sans périphérique.
+
+**Contrat temps réel** : file d’événements SPSC 512 entrées et anneau musique
+SPSC 6 s, sans verrou (atomiques acquire/release) ; événement perdu →
+`event_drops`, bloc sans musique → `music_gaps`, échantillon pré-limiteur
+au-dessus de 0,82 → `peaks_over_ceil`. Le fil audio n’alloue jamais : blocs
+sur pile, clips et anneaux pré-alloués. Politiques de voix portées à
+l’identique du mixeur Blood (throttling 3/60 ms, plafond 6 voix/clip, vol par
+priorité, releases 5 ms, fondus 24/480 trames, variation ±2,5 %/+7 %).
+Tests : `audio_tests.blood` (mixeur Blood) et `audio_rt_tests.blood` (mixeur
+C en mode null, comparaison échantillon par échantillon avec la référence
+Blood). **Déterministe** : chaque clip dépend uniquement de ses paramètres et
+de sa seed ; le mixeur n’utilise pas le RNG de simulation.
+
+## Décodage WAV PCM16 — `wav.blood`
+
+| API | Contrat |
+|---|---|
+| `wav_decode(bytes) -> AudioClip` | décode un WAV RIFF PCM16 mono ou stéréo 48 kHz en clip mono (stéréo mixée (L+R)/2) ; erreurs typées `WavError` : en-tête ou chunk tronqué, magic/form invalide, taille RIFF incohérente, fmt/data manquant, format non PCM, canaux autres que 1/2, fréquence autre que 48000, profondeur autre que 16, données non alignées ou vides — jamais de silence muet |
+| `wav_load_file(path) -> AudioClip` | lit le fichier (`needs { std.sys.Fs }`) puis décode ; erreur `Io` explicite si le fichier est absent |
+| `wav_error_message(err) -> str` / `wav_error_code(err) -> u32` | message lisible / code stable (WAV_ERR_*) pour logs et tests |
+
+Tests : `wav_tests.blood` (mono, stéréo, tronqué, format non PCM, vide, magie, fréquence, profondeur, canaux, fichier absent).
+
+## Décodage OGG Vorbis — `ogg.blood` + `ogg_vorbis.c`
+
+Décodage à la volée de fichiers OGG Vorbis (libvorbisfile système, liée via
+`package.blood`) en flux stéréo entrelacé f32 48 kHz. Le handle C copie les
+octets à l'ouverture (le tampon source peut être libéré après l'appel) ; le
+décodage est incrémental par blocs sur le fil appelant et boucle
+automatiquement en fin de flux — les assets sont préparés avec un fondu de
+boucle cuit (voir `audio_loop_wrap`), le raccord est continu par construction.
+
+| Item | Signature / contrat |
+|---|---|
+| `OggError` | erreurs typées : `Io { message }`, `Format`, `UnsupportedRate { rate }`, `UnsupportedChannels { count }`, `Empty`, `Decode { code }` ; `ogg_error_code` / `ogg_error_message` |
+| `OggHost` | `pub extern service` (symboles `sang_ogg_*`) : `open(data, err)`, `decode(handle, out, max_frames)`, `total_frames`, `channels`, `loops`, `error`, `close` |
+| `OggStream` | `{ total_frames, channels }` + handle privé ; `ogg_stream_none()` valeur neutre |
+| `ogg_open(bytes)` | ouvre un flux depuis les octets ; 48000 Hz requis, 1 ou 2 canaux (mono dupliqué L=R) ; erreurs typées, jamais de silence muet |
+| `ogg_stream_decode(mut s, max_frames)` | décode jusqu'à `max_frames` trames (2 flottants par trame), boucle en fin de flux ; retourne un `Vec<f32>` stéréo entrelacé |
+| `ogg_stream_loops(s)` / `ogg_stream_close(mut s)` | compteur de bouclages / fermeture idempotente du handle C |
+| `ogg_load_file(path)` | lit le fichier (`needs { std.sys.Fs }`) puis ouvre le flux ; erreur `Io` explicite si absent |
+| `ogg_decode_all(bytes)` | décode le flux entier (sans boucler) puis referme : tests et vérification de raccord |
+
+Contrat : aucun décodage dans le fil audio temps réel (appelé par le fil
+principal, pompe musique) ; aucune lecture disque pendant le décodage.
+Tests : `ogg_tests.blood` (fixtures `assets/ogg/`, erreurs typées,
+déterminisme, bouclage, raccord sur échantillons).
+## Effets par instance sur modèles statiques — gpu_submit_static_instance_fx (R12)
+
+| Item | Signature |
+|---|---|
+| gpu_submit_static_instance_fx | (model_id: u64, model: Mat4, tint: ui.Color, fx: Vec<f32>) -> bool — instance statique avec 12 flottants d effet ; gpu_submit_static_instance reste l entrée sans effet (forward C). |
+
+Layout fx (12 flottants = 3 vec4 WGSL dans SangGpuInstance.fx, struct passée de 96 à 144 octets) :
+
+- fx[0..4] = (mode, cut_y, band_w, grid_freq)
+- fx[4..8] = (dark_mix, scan_r, scan_g, scan_b)
+- fx[8..12] = (edge_r, edge_g, edge_b, k_global)
+
+mode 0 = aucun effet (défaut, memset). mode 1 = reconstruction, appliquée dans
+le shader fragment sur la position monde wp (aucune transparence) :
+
+- wp.y < cut_y : rendu normal (bas fini) ;
+- cut_y <= wp.y < cut_y + band_w : bande de balayage horizontale, émissif
+  scan * (0.5 + 1.7 k²) avec k = 1 - (wp.y - cut_y)/band_w ;
+- wp.y >= cut_y + band_w : volume assombri (mix(base, sombre, dark_mix)) +
+  grille d aretes émissive edge sur les lignes de la grille 3D de pas
+  1/grid_freq, pulsation lente via le temps de frame.
+
+fx[11] (k_global) multiplie l emissif total du dessus — bande de balayage,
+grille d aretes et emissif materiau compris : valeur <= 0 = 1.0 (defaut),
+sinon la valeur connue. Sert a attenuer le premier plan (ex. grille divisee
+par deux sous la barre d action) sans toucher au bas fini ni a l assombrissement.
+
+L effet est câblé dans les 4 variantes fragment R2 (forward/gbuffer,
+texturé/non texturé) via apply_instance_fx ; les instances sans fx restent à
+zéro (memset) donc inchangées. Preuve GPU : test gpu_fx_instance dans
+gpu_skin_tests.blood (readback offscreen, etendu au multiplicateur k_global).
+
+## Anticrénelage spéculaire par variation de normale (R13)
+
+Dans les fragment shaders forward (4 variantes) et les passes deferred
+(fs_lighting, fs_lighting_ext), la rugosité effective du spéculaire est
+élargie selon la variation de normale à l écran :
+
+    nvar = length(dpdx(n)) + length(dpdy(n))
+    rough_aa = clamp(rough + nvar * 0.8, 0, 1)
+
+rough_aa remplace rough dans spec_power/spec (forward), dans les appels
+brdf_direct (deferred) et dans le spéculaire IBL (env_radiance /
+env_brdf_approx). Sur une surface plane nvar = 0 donc rough_aa = rough :
+rendu inchangé (les tests readback existants, ex. gpu_fx_instance,
+exercent ces shaders avec des normales constantes). But : adoucir les
+highlights aliquotes sur les métaux courbés (bottes, écailles) que FXAA
+ne corrige pas. Constante 0.8 écrite dans les shaders (gpu_renderer.c).
+
+
+
+## Suréchantillonnage de la scène 3D (R14) — gpu_set_render_scale
+
+gpu_set_render_scale(v) (sang::gpu, needs GpuHost) fixe l echelle de
+rendu 3D : 1.0 = natif (chemin inchange, octet pour octet), >1 = la scene
+3D entiere est rendue dans une cible intermediaire a (largeur*v, hauteur*v)
+puis reduite dans la cible native par une passe plein ecran (triangle
+fullscreen, uv interpole par le vertex shader, textureSampleLevel avec
+sampler lineaire clamp). L interface (passe UI du host) reste TOUJOURS a
+la resolution native. v est borne a [0.5, 3] ; non fini ou <0.5 donne 0.5.
+Une echelle <1 rend la scene 3D en dessous de la resolution native puis
+l agrandit dans la cible native (meme passe, echantillonnage lineaire) ;
+seul un scale dans [0.99, 1.01] court-circuite le wrapper (chemin natif).
+
+- gpu_get_render_scale() : echelle demandee (bornee).
+- gpu_last_render_scale() : echelle reellement appliquee au dernier
+  pre_pass (1.0 = chemin natif) — preuve de chemin pour les tests.
+- Le wrapper sang_gpu_pre_pass (gpu_renderer.c) aiguille : scale <= 1.01
+  appelle directement l implementation ; sinon rendu impl dans g_ss_view
+  (reutilise, recree si dimensions ou format changent) puis downsample.
+- sang_gpu_offscreen_capture(w, h, ...) passe par le meme wrapper : la
+  capture reste en w*h natif quelle que soit l echelle.
+- Cout : memoire et fill rate croissent en v^2 (gbuffer, HDR, depth a
+  resolution v fois) ; a mesurer par scene.
+- Test : gpu R14 render scale (gpu_skin_tests.blood) — capture 16x16 de
+  memes dimensions a 1x et 2x, chemin SSAA prouve par
+  gpu_last_render_scale, champ uniforme conserve par la reduction
+  (tolerance 6/255), bornes 9 vers 3, 0.5 desormais valide (voir R17).
+
+
+
+## Echelles sous 1.0, agrandissement et taille interne (R17)
+
+- sang_gpu_set_render_scale accepte desormais [0.5, 3] : une echelle <1 rend
+  la scene 3D en dessous du natif puis l agrandit dans la cible native.
+- sang_gpu_set_upscale_mode(0|1) : 0 = echantillonnage lineaire, 1 = variante
+  « nettete » 5 taps (centre 1.36 - voisins 0.09, via textureDimensions,
+  aucun uniform supplementaire) — agrandissement de qualite, pas un flou.
+- sang_gpu_internal_width/height : taille interne reellement rendue au
+  dernier pre_pass (lisible pour un controle d echelle dynamique).
+- Cote Blood : gpu_set_upscale_mode, gpu_internal_width/height.
+- Test : gpu R17 (gpu_skin_tests.blood) — scale 0.75 -> interne 12x12 pour
+  une capture 16x16, mode nettete capturee sans erreur.
+
+## Silhouette masquée XRAY (mode fx 7) — gpu_skin.blood, gpu_renderer.c
+
+Passe de « scan » pour les instances CACHÉES par un décor : seconde passe des
+modèles instanciés dans le G-buffer, test de profondeur INVERSÉ (Greater, sans
+écriture) et fusion additive sur la seule cible émissive g2 (g0/g1 en
+writeMask None). Seuls les fragments derrière un décor passent ; la partie
+visible de l'instance reste rendue normalement. Grille stable à l'écran,
+contour par Fresnel, balayage lent d'une ligne de scan. Aucun discard dans
+le FS (early-z conservé) : le coût fragment se limite aux zones cachées.
+
+- gpu_xray_set_enabled(on: bool) — active la passe (défaut : désactivée).
+- gpu_xray_set_params(color: math.Vec3, grid_pitch_px: f32, scan_speed: f32, contour: f32, time: f32) —
+  couleur rgb de la trame, pas de grille en pixels écran (divisé par la
+  densité par instance), vitesse du balayage en cycles/s, intensité du
+  contour, temps courant pour l'animation du scan.
+- gpu_xray_fx(opacity: f32, density: f32) -> Vec<f32> — construit les 12
+  flottants fx d'une instance : mode 7 en fx[0], opacité bornée 0..1 en fx[1],
+  densité (min 0.05) en fx[2], reste à zéro.
+- gpu_submit_instance_fx(model_id, model, tint, palette, fx) — soumission
+  skinnée avec fx (contrat de gpu_submit_instance + 12 flottants copiés
+  dans l'instance).
+
+Exemple (ennemi caché, opacité lissée côté jeu) :
+
+  sang.gpu_xray_set_enabled(true)
+  sang.gpu_xray_set_params(math.Vec3.new(1.0f32, 0.18f32, 0.50f32), 7.0f32, 0.10f32, 0.85f32, fx_time)
+  let fx = sang.gpu_xray_fx(opacity, if elite { 1.6f32 } else { 1.0f32 })
+  let ok = sang.gpu_submit_instance_fx(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of(), fx)
+
+L'instance en mode 7 est rendue NORMALEMENT par la passe opaque
+(apply_instance_fx retourne inchangé pour ce mode) et en scan par la passe
+xray ; une opacité <= 0.004 ne dessine rien dans la passe xray. Coût : un draw
+indexé par modèle instancié, fragments limités aux zones cachées. Le mode 7 est
+réservé au scan ; les modes 0 (aucun) et 1 (reconstruction) sont inchangés.
+Tests : gpu_xray_tests.blood (packing, bornes) ; la preuve GPU vit dans les
+captures du jeu.
+
+
+## Agrandissement bicubique (R18)
+
+- sang_gpu_set_upscale_mode accepte desormais 0 (lineaire), 1 (nettete 5 taps)
+  et 2 (bicubique Catmull-Rom 4x4, poids negatifs legers, bords clampes) :
+  l agrandissement sous le natif reste lisse sur les lignes fines sans halo
+  de nettete ni flou de box.
+- Test : gpu R18 (gpu_skin_tests.blood) — mode 2 a scale 0.75, capture 16x16,
+  interne 12x12 lisible.
+
+
+## R21 — Volume de lumiere bakee
+
+Bake au chargement de zone d un volume 3D basse resolution (128 x 128 x 12
+couches, RGBA16F, zone 88 x 88 m sur 12 m de haut) contenant par cellule :
+- texture W : poids scalaires des 4 groupes de lampes (RGBA) ;
+- texture D : direction dominante codee (RGB = dir * 0.5 + 0.5) + poids total.
+
+Le bake lance un rayon de chaque cellule vers chaque lampe ponctuelle et
+teste l occlusion contre des AABB 3D du decor (footprints + hauteur).
+12 submits (une couche par submit), mesure optionnelle par readback.
+
+Echantillonnage dans fs_lighting / fs_lighting_ext : interpolation
+trilinéaire manuelle entre 2 couches du texture array, decalage le long de
+la normale (vol_noffset, defaut 0.35 m) contre les fuites, terme wrap
+(defaut 0.25), N.L avec la direction dominante. Couleurs et gains des
+groupes venant des uniforms (live, pour l onde « pouls »).
+
+API Blood (sang) : gpu_bake_volume(lights, boxes, ox, oy, oz, sx, sy, sz),
+gpu_light_point_group(pos, color, intensity, range, group),
+gpu_set_vol_group(idx, gain), gpu_set_vol_color(idx, r, g, b),
+gpu_set_vol_wrap(w), gpu_set_vol_noffset(m), gpu_set_vol_measure(on),
+gpu_vol_last_ms(). Structure GpuBox { bmin: Vec4, bmax: Vec4 }.
+
+Memoire video : 2 x 128 x 128 x 12 x 8 o = 3,1 Mo + buffers lumieres/boites.
+Debug : vue composite 10 = contribution du volume seule.
