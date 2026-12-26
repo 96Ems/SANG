@@ -1,19 +1,15 @@
 # Getting Started with SANG
 
-This guide takes you from an empty directory to a window displaying an
-animated 3D model, using SANG as a library.
+This guide takes you from an empty directory to running code that uses
+SANG's simulation, clock, and camera APIs.
 
 ## Prerequisites
 
-Install the following before starting:
-
-- **Blood** 0.0.23 — see [blood-lang.org](https://blood-lang.org) for
-  installation instructions.
-- **Clang** (C23 support) for compiling FFI C sources.
+- **Blood** 0.0.23 — see [blood-lang.org](https://blood-lang.org)
+- **Clang** (C23) for FFI C sources
 - **Vulkan** driver and **wgpu-native** 29.0.1.1
-  (libwgpu_native.so).
-- **ALSA** development files (libasound2-dev on Debian/Ubuntu).
-- **libjpeg, libpng, zlib** development files.
+- **ALSA** development files
+- **libjpeg, libpng, zlib** development files
 
 Verify your Blood installation:
 
@@ -24,29 +20,25 @@ blood --version
 
 ## Step 1: Create your game package
 
-Create a directory for your game:
-
 ```sh
 mkdir my_game && cd my_game
 ```
 
-Create package.blood:
+Create `package.blood`:
 
 ```
 Package {
     name: "my_game"
     deps: [
-        Dep { name: "sang" },
+        Dep { name: "sang", caps: [.Fs, .Process] },
         Dep { name: "math" },
-        Dep { name: "ui", allow_ffi: true },
     ]
 }
 ```
 
 ## Step 2: Set up the workspace
 
-Create workspace.blood at the root, listing your game and SANG as
-members. Adjust paths to point at your SANG checkout:
+Create `workspace.blood` at the root:
 
 ```
 Workspace {
@@ -61,82 +53,71 @@ Workspace {
 }
 ```
 
-## Step 3: Write the game loop
+## Step 3: Write your first simulation
 
-Create main.blood in your package. This example opens a window,
-loads a rigged GLB model, and animates it with a fixed-timestep loop:
+Create `main.blood`. This example demonstrates deterministic
+fixed-timestep simulation — the foundation of every SANG game:
 
 ```blood
 namespace my_game
 
-use sang
-use ui
-
-pub fn main() needs { ui.WindowHost, std.sys.Stdio } {
-    let sh = ui.Window.open(960.0f32, 600.0f32, "My Game",
-        ui.tokens.Theme.Dark, ui.SurfaceMode.Windowed {})
-    defer sh.close()
-
-    // Fixed-timestep clock: 60 Hz simulation, bounded catch-up.
-    let clock = sang.fixed_clock(0u64, 4u64)
+fn simulate(steps: u64) -> sang.EngineState {
     let state = sang.EngineState {}
+    let state = sang.apply_input(mut state, .Right)
+    for _ in 0..steps { state = sang.tick(mut state) }
+    let state = sang.apply_input(mut state, .Up)
+    for _ in 0..steps { state = sang.tick(mut state) }
+    state
+}
 
-    // Load a rigged GLB scene (multi-primitive, with clips).
-    let scene_result = sang.glb_load_rigged_scene_file("assets/model.glb")
-    let scene = match scene_result {
-        .Ok(s) => s,
-        .Err(e) => {
-            let _ = print_out("load failed: " + sang.glb_error_message(e) + "\n")
-            return
-        },
-    }
+test "my_game: simulation is deterministic" {
+    let a = simulate(30u64)
+    let b = simulate(30u64)
+    assert sang.same_state(a, b)
+    assert a.tick == 60u64
+}
 
-    // Attach the GPU 3D pass to the window device.
-    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
-        let _ = print_out("gpu attach failed: " + sang.gpu_last_error() + "\n")
-        return
-    }
-    defer sang.gpu_detach()
+test "my_game: fixed clock bounds catch-up" {
+    let clock = sang.fixed_clock(0u64, 4u64)
+    let (next_clock, advance) = sang.advance_fixed(mut clock, 100_000_000u64)
+    assert advance.steps <= 4u64
+    assert advance.steps > 0u64
+}
 
-    let running = true
-    while running {
-        let now = std.sys.monotonic_ns()
-        let (next_clock, advance) = sang.advance_fixed(mut clock, now)
-        clock = next_clock
-
-        // Run zero or more fixed simulation steps.
-        for _ in 0..advance.steps {
-            state = sang.tick(mut state)
-        }
-
-        // Submit the animated scene to the GPU 3D pass.
-        sang.gpu_begin_frame()
-        let cam = sang.iso_camera(math.Vec3.ZERO, 8.0f32, 4.0f32)
-        let vp = sang.ortho_view_projection(cam, 960.0f32, 600.0f32)
-        sang.gpu_set_view_proj(vp)
-        let transform = sang.ModelTransform {}
-        let _ = sang.gpu_submit_rigged_scene(scene, transform)
-
-        // Present (3D pass encodes before the UI pass).
-        let no_text: Vec<u8> = []
-        let _ = ui.Window.flush(mut sh, no_text.view_of(),
-            ui.engine.FrameKind.Paint {}, true)
-    }
+test "my_game: isometric camera projects world to screen" {
+    let cam = sang.iso_camera(math.Vec3.ZERO, 10.0f32, 5.0f32)
+    let vp = sang.ortho_view_projection(cam, 960.0f32, 600.0f32)
+    let p = sang.project_point(vp, math.Vec3.ZERO, 960.0f32, 600.0f32)
+    assert p.visible
 }
 ```
 
 ## Step 4: Build and run
 
 ```sh
-blood build my_game.main --release -o out/my_game
-env -u LD_LIBRARY_PATH ./out/my_game
+blood test --release my_game
+```
+
+All tests pass. The simulation is deterministic: same inputs always
+produce the same state, bit for bit.
+
+## Step 5: Add rendering
+
+To display 3D models, attach the GPU pass to a window. See
+[`examples/minimal/`](../examples/minimal/) for a complete example and
+the demo viewer (`viewer/`) in the SANG repository for every rendering
+path:
+
+```sh
+./scripts/blood build sang_viewer.main --release -o out/sang-viewer
+env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb
 ```
 
 ## Next steps
 
-- Read [docs/ARCHITECTURE.md](ARCHITECTURE.md) to understand the engine
-  layers and the frame path.
-- Read [docs/API.md](API.md) for the full API reference.
-- Look at viewer/main.blood in the SANG repository for a complete
-  example with input handling, camera controls, and multiple rendering
-  paths.
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) for the engine layers and
+  frame path.
+- Read [API.md](API.md) for the full API reference, organized by module
+  in [`api/`](api/).
+- Explore `viewer/main.blood` in the SANG repository for input handling,
+  camera controls, and all rendering paths.

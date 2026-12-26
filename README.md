@@ -10,9 +10,9 @@ fixed-timestep simulation, glTF 2.0 loading with skeletal animation, a GPU
 procedural audio, and debugging tools. It is a library, not an application:
 your game owns the main loop and the window.
 
-![CesiumMan rendered by SANG's GPU 3D path](docs/images/cesiumman-gpu3d.png)
+![Cyborg rigged model rendered by SANG's GPU skinning path](docs/images/cyborg-gpu-skinning.png)
 
-*CesiumMan (CC-BY-4.0, (c) Cesium) via [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets).*
+*Rigged cyborg model (project asset) rendered via GPU skinning. [Second image: 8 instanced draws](docs/images/cyborg-instances.png).*
 
 ## What it does
 
@@ -83,20 +83,34 @@ your game owns the main loop and the window.
 
 ## Minimal example
 
+A compilable, tested example lives in [`examples/minimal/`](examples/minimal/).
+It demonstrates deterministic fixed-timestep simulation, the fixed clock,
+and isometric camera projection:
+
 ```blood
-namespace my_game
+fn simulate(steps: u64) -> sang.EngineState {
+    let state = sang.EngineState {}
+    let state = sang.apply_input(mut state, .Right)
+    for _ in 0..steps { state = sang.tick(mut state) }
+    state
+}
 
-use sang
+test "minimal: fixed-timestep simulation is deterministic" {
+    let a = simulate(30u64)
+    let b = simulate(30u64)
+    assert sang.same_state(a, b)
+    assert a.tick == 30u64
+}
+```
 
-// In your main loop, once per frame:
-//   let (next_clock, advance) = advance_fixed(mut clock, now_ns)
-//   for _ in 0..advance.steps { state = game_tick(mut state, input) }
-//   render(state)
-//   clock = next_clock
+Run it with:
+
+```sh
+blood test --release minimal
 ```
 
 See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for a complete
-example that opens a window and displays an animated model.
+guide from empty directory to animated model.
 
 ## Prerequisites
 
