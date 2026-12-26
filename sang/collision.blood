@@ -813,6 +813,16 @@ priv fn col_sort_unique(mut ids: Vec<u64>) -> Vec<u64> {
     out
 }
 
+/// Une forme est candidate si son AABB (carré englobant pour un cercle)
+/// recoupe l'AABB de requête, bords inclus : un hit impose ce recouvrement,
+/// donc ce filtre ne retire aucun vrai hit (résultat identique), il retire
+/// seulement les faux positifs des cellules visitées avant tri et narrowphase.
+priv fn col_shape_overlaps_aabb(shape: CollisionShape, lo_x: f32, lo_z: f32, hi_x: f32, hi_z: f32) -> bool {
+    match shape {
+        .Circle { circle } => circle.x + circle.radius >= lo_x && circle.x - circle.radius <= hi_x && circle.z + circle.radius >= lo_z && circle.z - circle.radius <= hi_z,
+        .Box { box } => box.max_x >= lo_x && box.min_x <= hi_x && box.max_z >= lo_z && box.min_z <= hi_z,
+    }
+}
 priv fn col_query_aabb(world: CollisionWorld, min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Vec<u64> {
     let lo_x = if min_x <= max_x { min_x } else { max_x }
     let hi_x = if min_x <= max_x { max_x } else { min_x }
@@ -832,7 +842,10 @@ priv fn col_query_aabb(world: CollisionWorld, min_x: f32, min_z: f32, max_x: f32
             let node = head
             while node >= 0i64 {
                 let ni = node.to_u64()
-                ids.push(world.node_shape[ni])
+                let si = world.node_shape[ni]
+                if col_shape_overlaps_aabb(world.colliders[si], lo_x, lo_z, hi_x, hi_z) {
+                    ids.push(si)
+                }
                 node = world.node_next[ni]
             }
             ix += 1u64
@@ -847,6 +860,89 @@ priv fn col_query_aabb(world: CollisionWorld, min_x: f32, min_z: f32, max_x: f32
 /// peut inclure des voisins de cellule, aucun faux négatif si le cercle touche
 /// le collider. La grille est bornée : les coordonnées hors grille sont
 /// ramenées aux cellules de bord.
+/// Ramassage broad-phase le long d'un segment : cellules croisées par la ligne
+/// (Bresenham en espace cellule) + anneau de marge k = floor(r/cs)+1 cases.
+/// Garantie : toute cellule contenant un point à distance <= r du segment est
+/// à au plus k cases (Chebyshev) d'une cellule croisée, donc toute boîte
+/// touchable par le cercle balayé est candidate (aucun faux négatif ; le
+/// clamping des cellules est le même qu'à l'insertion). Petit span (<= 2
+/// cellules par axe) ou marge énorme (k > 8) : chemin AABB historique.
+/// Résultat : ids triés croissants sans doublons, comme col_query_aabb.
+priv fn col_query_segment(world: CollisionWorld, fx: f32, fz: f32, tx: f32, tz: f32, r: f32) -> Vec<u64> {
+    let rr = col_clean_radius(r)
+    let min_x = if fx <= tx { fx } else { tx }
+    let max_x = if fx <= tx { tx } else { fx }
+    let min_z = if fz <= tz { fz } else { tz }
+    let max_z = if fz <= tz { tz } else { fz }
+    let cx0 = col_clamp_cell_x(world, fx).to_i64()
+    let cz0 = col_clamp_cell_z(world, fz).to_i64()
+    let cx1 = col_clamp_cell_x(world, tx).to_i64()
+    let cz1 = col_clamp_cell_z(world, tz).to_i64()
+    let span_x = if cx1 >= cx0 { cx1 - cx0 } else { cx0 - cx1 }
+    let span_z = if cz1 >= cz0 { cz1 - cz0 } else { cz0 - cz1 }
+    let cs = world.cell_size
+    let kf = std.f32.floor(rr / cs) + 1.0f32
+    if (span_x <= 2i64 && span_z <= 2i64) || kf > 8.0f32 {
+        return col_query_aabb(world, min_x - rr, min_z - rr, max_x + rr, max_z + rr)
+    }
+    let k = kf.to_i64()
+    let lo_x = min_x - rr
+    let hi_x = max_x + rr
+    let lo_z = min_z - rr
+    let hi_z = max_z + rr
+    let ids: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let dx = cx1 - cx0
+    let dz = cz1 - cz0
+    let sx = if dx > 0i64 { 1i64 } else if dx < 0i64 { 0i64 - 1i64 } else { 0i64 }
+    let sz = if dz > 0i64 { 1i64 } else if dz < 0i64 { 0i64 - 1i64 } else { 0i64 }
+    let adx = if dx >= 0i64 { dx } else { 0i64 - dx }
+    let adz = if dz >= 0i64 { dz } else { 0i64 - dz }
+    let cx = cx0
+    let cz = cz0
+    let err = adx - adz
+    let nx = world.cells_x.to_i64()
+    let nz = world.cells_z.to_i64()
+    let done = false
+    while !done {
+        let oz = 0i64 - k
+        while oz <= k {
+            let gz = cz + oz
+            let gzc = if gz < 0i64 { 0i64 } else if gz >= nz { nz - 1i64 } else { gz }
+            let ox = 0i64 - k
+            while ox <= k {
+                let gx = cx + ox
+                let gxc = if gx < 0i64 { 0i64 } else if gx >= nx { nx - 1i64 } else { gx }
+                let cell = gzc.to_u64() * world.cells_x + gxc.to_u64()
+                let cur = world.cell_heads[cell]
+                while cur >= 0i64 {
+                    let ni = cur.to_u64()
+                    let si = world.node_shape[ni]
+                    if col_shape_overlaps_aabb(world.colliders[si], lo_x, lo_z, hi_x, hi_z) {
+                        ids.push(si)
+                    }
+                    cur = world.node_next[ni]
+                }
+                ox += 1i64
+            }
+            oz += 1i64
+        }
+        if cx == cx1 && cz == cz1 {
+            done = true
+        } else {
+            let e2 = 2i64 * err
+            if e2 > 0i64 - adz {
+                err -= adz
+                cx += sx
+            }
+            if e2 < adx {
+                err += adx
+                cz += sz
+            }
+        }
+    }
+    col_sort_unique(mut ids)
+}
+
 pub fn query_circle(world: CollisionWorld, x: f32, z: f32, radius: f32) -> Vec<u64> {
     let r = col_clean_radius(radius)
     let cx = col_clean_finite(x)
@@ -866,6 +962,8 @@ priv fn col_hit_better(a: CollisionHit, b: CollisionHit) -> bool {
 /// Sweep d'un cercle mobile contre tous les colliders du monde. Retourne le
 /// premier hit (plus petit t dans [0,1]) ; égalité : index plus petit puis
 /// cercle avant boîte. Anti-tunneling : teste tout le déplacement.
+/// Broad-phase : cellules croisées par le segment (+ anneau de marge de
+/// rayon), pas le rectangle englobant — candidats réduits, hits identiques.
 pub fn sweep_circle(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit> {
     if !std.f32.is_finite(from_x) || !std.f32.is_finite(from_z) || !std.f32.is_finite(dx) || !std.f32.is_finite(dz) {
         return Option.None
@@ -873,11 +971,7 @@ pub fn sweep_circle(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz
     let r = col_clean_radius(radius)
     let end_x = from_x + dx
     let end_z = from_z + dz
-    let min_x = if from_x <= end_x { from_x } else { end_x }
-    let max_x = if from_x <= end_x { end_x } else { from_x }
-    let min_z = if from_z <= end_z { from_z } else { end_z }
-    let max_z = if from_z <= end_z { end_z } else { from_z }
-    let ids = col_query_aabb(world, min_x - r, min_z - r, max_x + r, max_z + r)
+    let ids = col_query_segment(world, from_x, from_z, end_x, end_z, r)
     let best: Option<CollisionHit> = Option.None
     for idx in ids {
         match world.colliders[idx] {
@@ -921,11 +1015,7 @@ pub fn raycast(world: CollisionWorld, origin_x: f32, origin_z: f32, dx: f32, dz:
     }
     let end_x = origin_x + dx
     let end_z = origin_z + dz
-    let min_x = if origin_x <= end_x { origin_x } else { end_x }
-    let max_x = if origin_x <= end_x { end_x } else { origin_x }
-    let min_z = if origin_z <= end_z { origin_z } else { end_z }
-    let max_z = if origin_z <= end_z { end_z } else { origin_z }
-    let ids = col_query_aabb(world, min_x, min_z, max_x, max_z)
+    let ids = col_query_segment(world, origin_x, origin_z, end_x, end_z, 0.0f32)
     let best: Option<CollisionHit> = Option.None
     for idx in ids {
         match world.colliders[idx] {

@@ -114,6 +114,8 @@ pub enum GlbError {
     /// glTF) passe ; les matériaux SANS baseColorTexture ne sont pas
     /// concernés (chemin facteur-seul inchangé).
     UnsupportedAlphaMode { mode: str },
+    /// Rétargetage / calques par nom : os requis absent de la scène.
+    NoSuchBone { name: str },
 }
 
 /// Message lisible pour une erreur (diagnostic / logs).
@@ -169,6 +171,7 @@ pub fn glb_error_message(err: GlbError) -> str {
         .BadSamplerFilter { field, value } => "valeur de sampler invalide: ${field}=${value}",
         .TooManyModelTextures { count, max } => "${count} textures distinctes dans le modèle (max ${max} slots par modèle)",
         .UnsupportedAlphaMode { mode } => "alphaMode '${mode}' non supporté en mode texturé (seul OPAQUE est géré ; MASK/BLEND refusés explicitement — alpha forcé à 1 dans le shader)",
+        .NoSuchBone { name } => "os « ${name} » absent de la scène (association par nom requise)",
     }
 }
 
@@ -2393,6 +2396,244 @@ pub fn glb_rigged_scene_pose_blend_clips(scene: GlbRiggedScene, clip_a: u64, tim
         palette.push(world[node].mul(scene.skin_ibms[j]))
     }
     GlbPose { node_world: world, joint_palette: palette }
+}
+
+/// Locaux échantillonnés d'un clip : TRS de repos de chaque nœud, surchargés
+/// par les canaux du clip à `t`. Partagé par le rétargetage et les calques.
+priv fn rigged_scene_clip_locals(scene: GlbRiggedScene, anim: GlbAnimation, t: f32) -> Vec<math.Mat4> fails { GlbError } {
+    let n = scene.nodes.len()
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let nd = scene.nodes[i]
+        if !nd.has_trs {
+            for ch in anim.channels {
+                if ch.node == i { fail .MatrixNodeAnimated { node: i } }
+            }
+            locals.push(nd.local)
+            continue
+        }
+        let tr = nd.translation
+        let rot = nd.rotation
+        let sc = nd.scale
+        let overridden = false
+        for ch in anim.channels {
+            if ch.node != i { continue }
+            overridden = true
+            match ch.path {
+                .Translation => { tr = sample_vec3(ch, t) },
+                .Rotation => { rot = sample_quat(ch, t) },
+                .Scale => { sc = sample_vec3(ch, t) },
+            }
+        }
+        if overridden {
+            locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
+        } else {
+            locals.push(nd.local)
+        }
+    }
+    locals
+}
+
+/// Pose de `target` pilotée par un clip de `source` (rétargetage par nom) :
+/// les locaux échantillonnés dans `source` sont transférés aux nœuds de
+/// `target` portant le MÊME nom ; les nœuds sans homologue (meshes, nœuds
+/// propres à la cible) gardent leur transformation de repos. Un joint du
+/// skin de `target` sans homologue nommé dans `source` est une erreur
+/// explicite `NoSuchBone` nommant l'os manquant. Sert à jouer un clip lu
+/// dans vane.glb sur toute pièce partageant le même squelette, sans
+/// reconstruire les clips dans chaque GLB.
+pub fn glb_rigged_scene_pose_retarget(source: GlbRiggedScene, clip: u64, time_seconds: f32, target: GlbRiggedScene) -> GlbPose fails { GlbError } {
+    if clip >= source.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: source.animations.len() } }
+    if !std.f32.is_finite(time_seconds) { fail .NonFiniteTime }
+    let anim = source.animations[clip]
+    let src_locals = rigged_scene_clip_locals(source, anim, time_seconds)?
+    let sn = source.nodes.len()
+    let tn = target.nodes.len()
+    let is_joint: Vec<bool> = Vec.with_capacity<bool>(tn)
+    for i in 0..tn {
+        is_joint.push(false)
+    }
+    for j in 0..target.skin_joints.len() {
+        let node = target.skin_joints[j]
+        if node < tn { is_joint[node] = true }
+    }
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(tn)
+    for k in 0..tn {
+        let nd = target.nodes[k]
+        let name = nd.name
+        let local = nd.local
+        let found = false
+        let sj = 0u64
+        while sj < sn {
+            if source.nodes[sj].name == name {
+                local = src_locals[sj]
+                found = true
+                break
+            }
+            sj += 1u64
+        }
+        if is_joint[k] && !found { fail .NoSuchBone { name: name.clone() } }
+        locals.push(local)
+    }
+    let world = compute_world_from(target.nodes, target.scene_roots, locals)?
+    let palette: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(target.skin_joints.len())
+    for m in 0..target.skin_joints.len() {
+        let node = target.skin_joints[m]
+        if node >= world.len() { fail .IndexOutOfRange { index: node, len: world.len() } }
+        palette.push(world[node].mul(target.skin_ibms[m]))
+    }
+    GlbPose { node_world: world, joint_palette: palette }
+}
+
+/// Pose à calques : `upper_clip` pilote le haut du corps — l'os `split_bone`
+/// et tous ses descendants dans la hiérarchie — pendant que `lower_clip`
+/// pilote le reste (bassin, jambes). Sert à jouer un clip du haut du corps
+/// (garde, tir, coup d'épée) pendant que les jambes marchent. Délègue au
+/// masque général `glb_rigged_scene_pose_mask` (sous-arbre de `split_bone`,
+/// blend 1). Erreur explicite `NoSuchBone` si `split_bone` est absent de la scène.
+pub fn glb_rigged_scene_pose_upper_body(scene: GlbRiggedScene, lower_clip: u64, lower_time: f32, upper_clip: u64, upper_time: f32, split_bone: str) -> GlbPose fails { GlbError } {
+    if lower_clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: lower_clip, count: scene.animations.len() } }
+    if upper_clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: upper_clip, count: scene.animations.len() } }
+    if !std.f32.is_finite(lower_time) || !std.f32.is_finite(upper_time) { fail .NonFiniteTime }
+    let n = scene.nodes.len()
+    let split = n
+    let si = 0u64
+    while si < n && split == n {
+        if scene.nodes[si].name == split_bone { split = si }
+        si += 1u64
+    }
+    if split == n { fail .NoSuchBone { name: split_bone.clone() } }
+    let roots: Vec<u64> = Vec.with_capacity<u64>(1u64)
+    roots.push(split)
+    let masked = rigged_scene_subtree_mask(scene, roots)
+    rigged_scene_pose_masked(scene, lower_clip, lower_time, upper_clip, upper_time, masked, 1.0f32)?
+}
+
+/// Masque de sous-arbres : union des nœuds racines donnés et de tous leurs
+/// descendants, parcours en largeur protégé contre les cycles par marquage.
+priv fn rigged_scene_subtree_mask(scene: GlbRiggedScene, roots: Vec<u64>) -> Vec<bool> {
+    let n = scene.nodes.len()
+    let masked: Vec<bool> = Vec.with_capacity<bool>(n)
+    for k in 0..n {
+        masked.push(false)
+    }
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+    for r in roots {
+        if r < n { queue.push(r) }
+    }
+    let qi = 0u64
+    while qi < queue.len() {
+        let cur = queue[qi]
+        qi += 1u64
+        if masked[cur] { continue }
+        masked[cur] = true
+        let nd = scene.nodes[cur]
+        for c in nd.children {
+            queue.push(c)
+        }
+    }
+    masked
+}
+
+
+/// TRS d'un nœud à l'instant `t` du clip `anim` : repos du nœud surchargé
+/// par les canaux du clip. Nœud matrice (`has_trs` faux) : erreur explicite
+/// si le clip l'anime.
+priv fn rigged_scene_node_trs(scene: GlbRiggedScene, anim: GlbAnimation, t: f32, i: u64) -> (math.Vec3, math.Quat, math.Vec3) fails { GlbError } {
+    let nd = scene.nodes[i]
+    if !nd.has_trs {
+        for ch in anim.channels {
+            if ch.node == i { fail .MatrixNodeAnimated { node: i } }
+        }
+        return (nd.translation, nd.rotation, nd.scale)
+    }
+    let tr = nd.translation
+    let rot = nd.rotation
+    let sc = nd.scale
+    for ch in anim.channels {
+        if ch.node != i { continue }
+        match ch.path {
+            .Translation => { tr = sample_vec3(ch, t) },
+            .Rotation => { rot = sample_quat(ch, t) },
+            .Scale => { sc = sample_vec3(ch, t) },
+        }
+    }
+    (tr, rot, sc)
+}
+
+
+/// Cœur des poses à masque : locaux de `base_clip` partout, locaux de
+/// `overlay_clip` sur les nœuds masqués (TRS mélangés par `blend`), puis
+/// hiérarchie monde et palette reconstruites.
+priv fn rigged_scene_pose_masked(scene: GlbRiggedScene, base_clip: u64, base_time: f32, overlay_clip: u64, overlay_time: f32, masked: Vec<bool>, blend: f32) -> GlbPose fails { GlbError } {
+    if base_clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: base_clip, count: scene.animations.len() } }
+    if overlay_clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: overlay_clip, count: scene.animations.len() } }
+    if !std.f32.is_finite(base_time) || !std.f32.is_finite(overlay_time) { fail .NonFiniteTime }
+    let n = scene.nodes.len()
+    let f = if std.f32.is_finite(blend) { std.f32.clamp(blend, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let anim_base = scene.animations[base_clip]
+    let anim_overlay = scene.animations[overlay_clip]
+    let locals_base = rigged_scene_clip_locals(scene, anim_base, base_time)?
+    let locals_overlay = rigged_scene_clip_locals(scene, anim_overlay, overlay_time)?
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        if !masked[i] {
+            locals.push(locals_base[i])
+            continue
+        }
+        let nd = scene.nodes[i]
+        if !nd.has_trs || f >= 1.0f32 {
+            locals.push(locals_overlay[i])
+            continue
+        }
+        if f <= 0.0f32 {
+            locals.push(locals_base[i])
+            continue
+        }
+        let (tr_b, rot_b, sc_b) = rigged_scene_node_trs(scene, anim_base, base_time, i)?
+        let (tr_o, rot_o, sc_o) = rigged_scene_node_trs(scene, anim_overlay, overlay_time, i)?
+        let tr = tr_b.lerp(tr_o, f)
+        let sc = sc_b.lerp(sc_o, f)
+        let rot = math.Quat.slerp(rot_b, rot_o, f)
+        locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
+    }
+    let world = compute_world_from(scene.nodes, scene.scene_roots, locals)?
+    let palette: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(scene.skin_joints.len())
+    for j in 0..scene.skin_joints.len() {
+        let node = scene.skin_joints[j]
+        if node >= world.len() { fail .IndexOutOfRange { index: node, len: world.len() } }
+        palette.push(world[node].mul(scene.skin_ibms[j]))
+    }
+    GlbPose { node_world: world, joint_palette: palette }
+}
+
+
+/// Pose à masque d'os quelconque : les os de `bones` et tous leurs
+/// descendants suivent `overlay_clip` à `overlay_time`, tous les autres
+/// nœuds suivent `base_clip` à `base_time`, puis la hiérarchie et la palette
+/// sont reconstruites. `blend` (borné [0,1] ; 0 = base pur, 1 = overlay pur
+/// sur les os masqués) mélange les TRS des nœuds masqués — fondu d'entrée
+/// ou de sortie d'un calque (ailes, haut du corps en course). Généralise
+/// `glb_rigged_scene_pose_upper_body`. Erreur explicite `NoSuchBone` nommant
+/// l'os absent de la scène.
+pub fn glb_rigged_scene_pose_mask(scene: GlbRiggedScene, base_clip: u64, base_time: f32, overlay_clip: u64, overlay_time: f32, bones: [str], blend: f32) -> GlbPose fails { GlbError } {
+    if base_clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: base_clip, count: scene.animations.len() } }
+    if overlay_clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: overlay_clip, count: scene.animations.len() } }
+    if !std.f32.is_finite(base_time) || !std.f32.is_finite(overlay_time) { fail .NonFiniteTime }
+    let n = scene.nodes.len()
+    let roots: Vec<u64> = Vec.with_capacity<u64>(bones.len())
+    for b in bones {
+        let found = n
+        let si = 0u64
+        while si < n && found == n {
+            if scene.nodes[si].name == b { found = si }
+            si += 1u64
+        }
+        if found == n { fail .NoSuchBone { name: b.clone() } }
+        roots.push(found)
+    }
+    let masked = rigged_scene_subtree_mask(scene, roots)
+    rigged_scene_pose_masked(scene, base_clip, base_time, overlay_clip, overlay_time, masked, blend)?
 }
 
 /// Pose animée à `time_seconds` sur le clip trouvé par nom.
