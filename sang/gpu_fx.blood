@@ -1,21 +1,21 @@
 namespace sang
 
 // ============================================================================
-// sang::gpu_fx — effets transparents et lisibilité isométrique (lot R9).
+// sang::gpu_fx — transparent effects and isometric readability (R9 batch).
 //
 // FX pass in the HDR target (hdr_color) of the deferred pre-pass, AFTER
 // lighting and BEFORE bloom/tonemap/composite (so before the UI pass):
 //   1. instanced particles (procedural sprites without texture: soft halo,
-//      étincelle étirée, anneau d'onde de choc, fumée bruitée, flamme bruitée,
-//      éclair, éclat/croix). Modes additif (src=One,dst=One) et alpha
-//      prémultiplié (src=One,dst=OneMinusSrcAlpha) en 1 ou 2 draw calls.
+//      stretched spark, shockwave ring, noisy smoke, noisy flame,
+//      lightning, glint/cross). Additive modes (src=One,dst=One) and alpha
+//      premultiplied (src=One,dst=OneMinusSrcAlpha) in 1 or 2 draw calls.
 //      Orients: camera-facing (billboard), flat on ground, direction-aligned.
 //      Depth test without write + soft fade against geometry
-//      (soft particles) via lecture de la depth du G-buffer.
-//   2. rubans (traînées/arcs) à partir de listes de points, largeur et alpha
+//      (soft particles) via reading the G-buffer depth.
+//   2. ribbons (trails/arcs) from point lists, width and alpha
 //      per point (camera quads, soft edge, depth fade).
-//   3. décalques au sol (disque, anneau, cône, ligne, marque de brûlure)
-//      à plat, léger décalage de profondeur (decal_offset), bord doux,
+//   3. ground decals (disc, ring, cone, line, burn mark)
+//      flat, slight depth offset (decal_offset), soft edge,
 //      remplissage progressif fill 0..1.
 //   4. occlusion cutout: opt-in PER MATERIAL (1024-bit mask) on the
 //      STATIC R1 geometry of the G-buffer; fragments between the camera and
@@ -28,30 +28,30 @@ namespace sang
 // OPT-IN: no call = no pass, no upload, no draw (image
 // bit-identical to before). Budget overflows (sprites 4096 per mode,
 // ribbon segments 4096 per mode, decals 1024 per mode): explicit rejection
-// du lot entier, gpu_last_error() = GPU_ERR_FX_CAPACITY (19) et compteur
-// stats.overflow incremented — never silent truncation. Non-finite inputs
-// finies ou invalides refusées (GPU_ERR_BAD_ARG = 2).
+// of the whole batch, gpu_last_error() = GPU_ERR_FX_CAPACITY (19) and counter
+// stats.overflow incremented — never silent truncation. Nonfinite inputs
+// finite or invalid refused (GPU_ERR_BAD_ARG = 2).
 //
 // Shapes and cutout are PURE functions (exact mirrors of the WGSL
 // SANG_GPU_FX_WGSL / CUTOUT) tested against Python f64 references in
 // sang/gpu_fx_tests.blood.
 // ============================================================================
 
-/// Formes de sprites procéduraux.
+/// Procedural sprite shapes.
 pub const FX_SHAPE_HALO: u32 = 0u32      // halo doux radial
-pub const FX_SHAPE_SPARK: u32 = 1u32     // étincelle étirée (selon orientation)
+pub const FX_SHAPE_SPARK: u32 = 1u32     // stretched spark (depending on orientation)
 pub const FX_SHAPE_RING: u32 = 2u32      // anneau d'onde de choc
-pub const FX_SHAPE_SMOKE: u32 = 3u32     // fumée bruitée
-pub const FX_SHAPE_FLAME: u32 = 4u32     // flamme bruitée
-pub const FX_SHAPE_LIGHTNING: u32 = 5u32 // éclair
-pub const FX_SHAPE_GLINT: u32 = 6u32     // éclat/croix
+pub const FX_SHAPE_SMOKE: u32 = 3u32     // noisy smoke
+pub const FX_SHAPE_FLAME: u32 = 4u32     // noisy flame
+pub const FX_SHAPE_LIGHTNING: u32 = 5u32 // lightning
+pub const FX_SHAPE_GLINT: u32 = 6u32     // glint/cross
 
 /// Orientations de sprites.
-pub const FX_ORIENT_BILLBOARD: u32 = 0u32 // face caméra
-pub const FX_ORIENT_GROUND: u32 = 1u32    // à plat au sol (XZ)
-pub const FX_ORIENT_DIRECTIONAL: u32 = 2u32 // aligné sur direction (étincelles)
+pub const FX_ORIENT_BILLBOARD: u32 = 0u32 // camera-facing
+pub const FX_ORIENT_GROUND: u32 = 1u32    // flat on the ground (XZ)
+pub const FX_ORIENT_DIRECTIONAL: u32 = 2u32 // aligned on direction (sparks)
 
-/// Formes de décalques au sol.
+/// Ground decal shapes.
 pub const FX_DECAL_DISK: u32 = 0u32
 pub const FX_DECAL_RING: u32 = 1u32
 pub const FX_DECAL_CONE: u32 = 2u32
@@ -90,7 +90,7 @@ pub struct FxRibbonPoint {
     pub alpha: f32
 }
 
-/// Décalque au sol : position (y = sol + offset), demi-taille XZ locale,
+/// Ground decal: position (y = ground + offset), local XZ half-size,
 /// rotation around Y, HDR color, alpha, shape, fill 0..1, seed.
 @derive(Copy)
 pub struct FxDecal {
@@ -104,7 +104,7 @@ pub struct FxDecal {
     pub seed: f32
 }
 
-/// État de configuration FX relu côté C (gpu_fx_info). Pas de Copy (>64 o).
+/// FX config state read back on the C side (gpu_fx_info). No Copy (>64 bytes).
 pub struct GpuFxInfo {
     pub orthographic: u64
     pub view_dir: math.Vec3
@@ -120,7 +120,7 @@ pub struct GpuFxInfo {
     pub silhouette_enabled: u64
 }
 
-/// Statistiques FX de la dernière frame + overflow cumulatif (gpu_fx_stats).
+/// FX stats of the last frame + cumulative overflow (gpu_fx_stats).
 pub struct GpuFxStats {
     pub sprite_count: u64
     pub ribbon_count: u64
@@ -158,7 +158,7 @@ fn fx_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 
 fn fx_fract(x: f32) -> f32 { x - std.f32.floor(x) }
 
-/// Hash déterministe 2D rapide (miroir WGSL fx_hash2) : deux fract initiales
+/// Fast deterministic 2D hash (WGSL fx_hash2 mirror): two initial fract
 /// (stable precision even for large seeds) then quadratic product.
 pub fn fx_hash2(px: f32, py: f32) -> f32 {
     let qx = fx_fract(px * 0.1031f32)
@@ -181,7 +181,7 @@ pub fn fx_noise2(px: f32, py: f32) -> f32 {
     fx_mixf(fx_mixf(a, b, ux), fx_mixf(c, d, ux), uy)
 }
 
-/// Bruit value 1D [0,1] (miroir WGSL fx_noise1) : deux hashes au lieu de quatre.
+/// 1D value noise [0,1] (WGSL fx_noise1 mirror): two hashes instead of four.
 pub fn fx_noise1(px: f32, salt: f32) -> f32 {
     let ix = std.f32.floor(px)
     let t = px - ix
@@ -321,8 +321,8 @@ pub fn fx_silhouette_alpha(u: f32, v: f32) -> f32 {
 }
 
 /// Ordered Bayer 4x4 threshold (0..1) for pixel point (x,y) — mirror of the
-/// tramage de découpe. Table classique [[0,8,2,10],[12,4,14,6],
-/// [3,11,1,9],[15,7,13,5]] → (valeur + 0.5)/16.
+/// cutout dithering. Classic table [[0,8,2,10],[12,4,14,6],
+/// [3,11,1,9],[15,7,13,5]] → (value + 0.5)/16.
 pub fn fx_bayer_threshold(x: u32, y: u32) -> f32 {
     let ix = x & 3u32
     let iy = y & 3u32
@@ -348,7 +348,7 @@ pub fn fx_cutout_threshold(x: u32, y: u32) -> f32 {
 }
 
 /// Coverage [0,1] of the cutout at screen distance dist_px: 1 in the core
-/// (<= radius - softness), fondu doux jusqu'à radius, 0 au-delà.
+/// (<= radius - softness), soft fade up to radius, 0 beyond.
 pub fn fx_cutout_coverage(dist_px: f32, radius_px: f32, softness_px: f32) -> f32 {
     if !(radius_px > 0.0f32) { return 0.0f32 }
     let soft = softness_px
@@ -377,7 +377,7 @@ fn fx_orient_is_valid(o: u32) -> bool { o <= FX_ORIENT_DIRECTIONAL }
 fn fx_decal_shape_is_valid(shape: u32) -> bool { shape <= FX_DECAL_BURN }
 
 /// Submits a batch of sprites (budget 4096 per mode; explicit rejection if
-/// overflow or invalid/non-finite input — never truncation).
+/// overflow or invalid/nonfinite input — never truncation).
 pub fn gpu_fx_submit_sprites(sprites: [FxSprite], additive: bool) -> bool needs { GpuHost } {
     let n = sprites.len()
     let v: Vec<f32> = Vec.with_capacity<f32>(n * 16u64)
@@ -418,7 +418,7 @@ pub fn gpu_fx_submit_decals(decals: [FxDecal], additive: bool) -> bool needs { G
 }
 
 /// FX camera for depth test/soft fade: direction TOWARD the observer
-/// (utilisée en ortho) et plans near/far (linéarisation de la depth).
+/// (used in ortho) and near/far planes (depth linearization).
 pub fn gpu_fx_set_camera(view_dir: math.Vec3, near_plane: f32, far_plane: f32) needs { GpuHost } {
     let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
     v.push(view_dir.x); v.push(view_dir.y); v.push(view_dir.z)
@@ -426,8 +426,8 @@ pub fn gpu_fx_set_camera(view_dir: math.Vec3, near_plane: f32, far_plane: f32) n
     GpuHost.fx_set_camera(v.view_of())
 }
 
-/// Mode de projection FX (explicite) : true = orthographique (depth linéaire),
-/// false = perspective (défaut).
+/// FX projection mode (explicit): true = orthographic (linear depth),
+/// false = perspective (default).
 pub fn gpu_fx_set_orthographic(on: bool) needs { GpuHost } {
     GpuHost.fx_set_orthographic(if on { 1u64 } else { 0u64 })
 }
@@ -448,7 +448,7 @@ pub fn gpu_fx_set_cutout_enabled(on: bool) needs { GpuHost } {
 }
 
 /// Cutout parameters: world focal point, screen radius in pixels, softness
-/// en pixels (0..radius). Validés (rayon > 0, douceur >= 0, finis).
+/// in pixels (0..radius). Validated (radius > 0, softness >= 0, finite).
 pub fn gpu_fx_set_cutout(focus: math.Vec3, radius_px: f32, softness_px: f32) needs { GpuHost } {
     let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
     v.push(focus.x); v.push(focus.y); v.push(focus.z)
@@ -485,7 +485,7 @@ pub fn gpu_fx_set_silhouette(center: math.Vec3, half_width: f32, half_height: f3
     GpuHost.fx_set_silhouette(v.view_of())
 }
 
-/// Info de configuration FX relue côté C (24 mots).
+/// FX config info read back on the C side (24 words).
 pub fn gpu_fx_info() -> GpuFxInfo needs { GpuHost } {
     let out = std.buf.filled<u64>(24u64, 0u64)
     let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 24u64)
@@ -512,7 +512,7 @@ pub fn gpu_fx_info() -> GpuFxInfo needs { GpuHost } {
     }
 }
 
-/// Statistiques de la dernière frame + overflow cumulatif (12 mots u64).
+/// Stats of the last frame + cumulative overflow (12 u64 words).
 pub fn gpu_fx_stats() -> GpuFxStats needs { GpuHost } {
     let out = std.buf.filled<u64>(12u64, 0u64)
     let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)

@@ -93,7 +93,7 @@ static int sang_tex_png_dims(const uint8_t *bytes, uint64_t len, uint32_t *out_w
 // JPEG dimensions: marker walk to the first SOF (baseline,
 // extended or progressive). Bounded by len, handles markers without length.
 static int sang_tex_jpeg_dims(const uint8_t *bytes, uint64_t len, uint32_t *out_w, uint32_t *out_h) {
-    uint64_t off = 2u; // après SOI (FFD8)
+    uint64_t off = 2u; // after SOI (FFD8)
     while (off + 4u <= len) {
         if (bytes[off] != 0xFFu) { off += 1u; continue; }
         uint8_t marker = bytes[off + 1u];
