@@ -1,80 +1,100 @@
 # Audio
 
-Procedural audio, 32-voice mixer, WAV decoding, and audio device output.
+Procedural audio, 32-voice mixer, real-time audio device, and WAV
+decoding.
 
-## Procedural audio and mixer — `audio.blood`
+## Procedural audio, 32-voice mixer and device — `audio.blood`
 
-Synthesized sound effects and music with a 32-voice mixer.
+Package `sang`, namespace `sang`. Two complementary paths: the Blood
+mixer `AudioEngine` (table below) mixes in the calling thread via
+`AudioEngine.render` — offline reference for dumps (`--audio-dump`) and
+tests, deterministic, without device. The real-time path carries the mixer
+in C (`audio_mixer.c`) in the dedicated audio thread of `audio_device.c`:
+the main thread posts events (play, play_cut, channel loops, stop_all)
+into a lock-free SPSC queue and submits music into an SPSC ring with
+headroom (6 s capacity); the audio thread mixes voices + music, applies
+bus/duck/master/limiter and writes ALSA `default`, without allocation or
+lock. Without a device, `AudioHost.open()` returns 0: silent mute.
+Requested ALSA latency 25 ms (env `SANG_AUDIO_LATENCY_US`, 5000..60000);
+shot latency = event handling (<= 1 block, ~1 ms measured) + ALSA buffer
+(26.7 ms max measured) + PipeWire quantum (1024 = 21.3 ms).
 
-### Key types
-
-| Item | Signature |
+| Item | Signature / contract |
 |---|---|
-| `AudioClip` | struct — PCM samples + metadata |
-| `AudioVoice` | struct — playing voice state |
-| `AudioMixer` | struct — 32-voice mixer state |
+| constants | `AUDIO_SAMPLE_RATE = 48000`, `AUDIO_BLOCK_FRAMES = 512`, `AUDIO_MAX_VOICES = 32`, buses `AUDIO_BUS_EFFECTS/MUSIC/INTERFACE/AMBIENCE`, `AUDIO_THROTTLE_WINDOW_FRAMES = 2880` (60 ms) and `AUDIO_THROTTLE_MAX = 3`, `AUDIO_MAX_VOICES_PER_CLIP = 6` (simultaneous voice ceiling per clip), `AUDIO_DUCK_FACTOR = 0.35` |
+| `AudioWave` | enum Copy: `Sine Square Saw Triangle Noise` |
+| `AudioTone` | struct Copy: `wave, freq_start, freq_end, duration, volume, attack, decay, fm_ratio, fm_index, noise_mix, lowpass, drive, seed` |
+| `audio_render_tone(tone) -> Vec<f32>` | mono 48 kHz synthesis: smoothed oscillators (square/saw/triangle in bounded harmonic series, no sample jump), FM, deterministic noise, 1-pole lowpass, C1 attack envelope (smoothstep) + decay, max 5 ms edge fade, soft drive; start and end exactly at zero; never NaN/infinite |
+| `audio_mix_into(mut dst, src, offset_frames, gain)` | additive mixing of one buffer into another |
+| `audio_reverb_mono(samples, wet, feedback, delay_ms) -> Vec<f32>` | short deterministic reverb (two combs) |
+| `audio_loop_wrap(samples, fade_frames) -> Vec<f32>` | click-free loop by end->start crossfade |
+| `audio_limit(x) -> f32` | soft limiter: transparent below 0.66, asymptote < 0.82 (sample peak < -1.7 dBFS, true peak < -1 dBTP), NaN -> 0 |
+| `AudioClip` | `{ samples: Vec<f32>, looped: bool }` |
+| `AudioEngine` | 32 voices + clips + master + 4 buses + ducking + throttling + per-clip voice ceiling + variation + XZ listener; `audio_engine_new()` |
+| `AudioEngine.add_clip(move clip) -> u64` | stable identifier 0..n-1; `clip_count()` |
+| `audio_engine_set_volumes(mut e, master, effects, music, interface, ambience)` | volumes bounded 0..1; applied directly at startup, then smoothed over 50 ms by `render` |
+| `audio_engine_set_duck(mut e, ducked)` | music target 35% (120 ms ramp); `duck_active(e)` |
+| `audio_engine_set_listener(mut e, x, z, right_x, right_z)` | position and right axis for `play_at` |
+| `AudioEngine.play_ex(clip, gain, pan, priority, vary) -> u64` | picks a free voice otherwise steals the lowest priority (refused if too low), throttling <= 3/60 ms, `AUDIO_MAX_VOICES_PER_CLIP` simultaneous voice ceiling per clip (oldest fades out over 40 ms), variation +/-2.5% pitch / +/-7% gain; voice handle+1 or 0 |
+| `AudioEngine.play(...)` / `play_at(clip, x, z, gain, priority)` | standard varied variant / spatialized (1-d/28 squared attenuation, projected panning) |
+| `AudioEngine.play_at_ex(clip, x, z, gain, priority, vary)` | spatialized with controllable variation: `vary=false` plays the take identically (pitch 1.0, fixed gain) |
+| `AudioEngine.play_cut(clip, gain, pan, priority, fade_frames)` | burst: replays the clip without variation, cutting the tail of any active voice on the same clip by a linear `fade_frames` fade (15 ms = 720 at 48 kHz) |
+| `AudioEngine.start_loop(...)` / `set_loop(handle, gain, pan, active)` / `stop_all()` | ambience/engine loops without throttling, 10 ms entry fade, stop by 40 ms gain ramp; `active_voices()`, `voice_at(handle)` |
+| `AudioEngine.render(mut e, frames, music: [f32]) -> Vec<f32>` | interleaved stereo block (frames x 2): voices (voice x gain x bus), external music x bus x duck, master, final limiter; all gain/pan/bus/master/duck ramps are per-sample smoothed, stolen/stopped voices in 5 ms release tail; `music` same format, empty allowed |
+| `audio_wav_bytes(left, right) -> Vec<u8>` | stereo 48 kHz PCM16 WAV encoder |
+| `AudioHost` | `pub extern service` (`sang_audio_*` symbols): real-time service of the dedicated audio thread — functions detailed in the contract below |
 
-### Constants
+**`AudioHost` service (real-time)**: `open()` opens ALSA `default` and
+initializes the mixer without starting the thread (0 if no device);
+`start()` locks the clips and launches the mixing thread (to call after
+upload); `open_null()` deterministic "null" mode without device or thread
+(for tests); `close()`/`opened()`; `set_clip(id, samples, looped)` uploads
+a mono clip (copy, refused after `start`); `play(clip, gain, pan, prio,
+vary)` posts a one-shot (effects bus); `play_cut(..., fade)` burst with
+tail cut; `loop_set(channel, clip, gain, pan, prio, bus, active)` channel
+loop 0..7, idempotent (reposted every frame, a refusal repairs at the next
+post, clip change = crossfade); `stop_all()`; `set_volumes(master, fx,
+music, iface, amb)` and `set_duck(ducked)` atomic gauge targets smoothed
+by the audio thread; `submit_music(samples)` submits interleaved stereo
+frames to the music ring (returns accepted frames); `music_buffered()`
+frames ahead; `time_frames()` mixer clock; `stats(mut out)` 16 counters
+`[opened, frames_written, xruns, event_drops, music_buffered, music_gaps,
+peaks_over_ceil, plays_accepted, plays_refused, voices_active,
+plug_delay_max, time_frames, music_submitted, blocks_rendered, mode,
+clip_count]`; `pump(blocks)` mixes N synchronous blocks in null mode;
+`dump_enable(cap)`/`dump_wav(path)` accumulate and write the mixed output
+as WAV; `write_wav(path, left, right)` writes a PCM16 WAV without opening
+a device (headless dumps).
 
-| Constant | Value | Description |
-|---|---|---|
-| `AUDIO_SAMPLE_RATE` | 44100 | Hz |
-| `AUDIO_MAX_VOICES` | 32 | mixer voices |
-| `AUDIO_MAX_VOICES_PER_CLIP` | — | per-clip voice limit |
-| `AUDIO_BLOCK_FRAMES` | — | processing block size |
-| `AUDIO_BUS_COUNT` | — | number of buses |
-| `AUDIO_BUS_MUSIC` | — | music bus index |
-| `AUDIO_BUS_EFFECTS` | — | effects bus index |
-| `AUDIO_BUS_AMBIENCE` | — | ambience bus index |
-| `AUDIO_BUS_INTERFACE` | — | interface bus index |
-| `AUDIO_MASTER_RAMP_FRAMES` | — | master fade frames |
-| `AUDIO_VOICE_RAMP_FRAMES` | — | per-voice fade frames |
-| `AUDIO_RELEASE_FRAMES` | — | release phase frames |
-| `AUDIO_LOOP_FADE_FRAMES` | — | loop crossfade frames |
-| `AUDIO_DUCK_FACTOR` | — | ducking amount |
-| `AUDIO_DUCK_RAMP_SECONDS` | — | ducking ramp time |
-| `AUDIO_LIMIT_CEIL` | — | limiter ceiling |
-| `AUDIO_LIMIT_KNEE` | — | limiter knee |
-| `AUDIO_THROTTLE_MAX` | — | max voices per throttle window |
-| `AUDIO_THROTTLE_WINDOW_FRAMES` | — | throttle window size |
+**Adaptive buffer**: `buffer_ms()` returns the current buffer latency in
+ms. The level rises one notch (+10 ms, max +20 ms above the
+`SANG_AUDIO_LATENCY_US` base, 25 ms default) after two misses (`xruns`)
+within a 10 s window, and falls one notch after two minutes without a
+miss. The rise is re-negotiated at xrun time (empty buffer: no added
+cut); the descent goes through a 40 ms outgoing/incoming fade around the
+re-negotiation (no click). `adapt_probe(op, arg)` is a test hook (op 0 =
+init(base_us), 1 = xrun(now_ms), 2 = tick(now_ms), 3 = latency_us;
+returns latency in us) that drives the state machine without a device.
 
-### Key functions
+**Real-time contract**: 512-entry SPSC event queue and 6 s SPSC music
+ring, lock-free (acquire/release atomics); lost event -> `event_drops`,
+block without music -> `music_gaps`, pre-limiter sample above 0.82 ->
+`peaks_over_ceil`. The audio thread never allocates: stack blocks,
+pre-allocated clips and rings. Voice policies carried identically from
+the Blood mixer (throttling 3/60 ms, 6 voices/clip ceiling, priority
+stealing, 5 ms releases, 24/480-frame fades, +/-2.5%/+7% variation).
+Tests: `audio_tests.blood` (Blood mixer) and `audio_rt_tests.blood` (C
+mixer in null mode, sample-by-sample comparison with the Blood
+reference). **Deterministic**: each clip depends only on its parameters
+and seed; the mixer does not use the simulation RNG.
 
-| Item | Signature |
+## WAV PCM16 decoding — `wav.blood`
+
+| API | Contract |
 |---|---|
-| `audio_mixer_new` | `() -> AudioMixer` |
-| `audio_play` | `(mut mixer, clip, bus, gain, pan, pitch) -> u64` — returns voice id |
-| `audio_stop` | `(mut mixer, voice_id) -> bool` |
-| `audio_set_gain` | `(mut mixer, voice_id, gain: f32)` |
-| `audio_set_pan` | `(mut mixer, voice_id, pan: f32)` — -1 left .. +1 right |
-| `audio_set_pitch` | `(mut mixer, voice_id, pitch: f32)` — 1.0 = original |
-| `audio_mix_block` | `(mut mixer, out: [f32]) -> u64` — mix one block |
-| `audio_synth_tone` | `(freq: f32, duration: f32, waveform) -> AudioClip` |
-| `audio_synth_noise` | `(duration: f32, seed: u32) -> AudioClip` |
-| `audio_synth_sweep` | `(f0: f32, f1: f32, duration: f32) -> AudioClip` |
+| `wav_decode(bytes) -> AudioClip` | decodes a RIFF PCM16 mono or stereo 48 kHz WAV into a mono clip (stereo mixed (L+R)/2); typed `WavError` errors: truncated header or chunk, invalid magic/form, inconsistent RIFF size, missing fmt/data, non-PCM format, channels other than 1/2, frequency other than 48000, depth other than 16, unaligned or empty data — never silent mute |
+| `wav_load_file(path) -> AudioClip` | reads the file (`needs { std.sys.Fs }`) then decodes; explicit `Io` error if the file is absent |
+| `wav_error_message(err) -> str` / `wav_error_code(err) -> u32` | readable message / stable code (`WAV_ERR_*`) for logs and tests |
 
-### Adaptive buffer
-
-The audio device (`audio_device.c`) uses an adaptive buffer that adjusts
-to the host's consumption rate, preventing underruns and overruns.
-Buffer size adapts dynamically based on measured latency.
-
-## WAV decoding — `wav.blood`
-
-| Item | Signature |
-|---|---|
-| `wav_decode` | `(move bytes: Vec<u8>) -> AudioClip fails { WavError }` — PCM16 WAV |
-| `wav_decode_file` | `(path) -> AudioClip needs { std.sys.Fs } fails { WavError }` |
-
-Supported: PCM16 mono/stereo, standard WAV header. Errors: `BadMagic`,
-`UnsupportedFormat`, `TruncatedData`, `BadSampleRate`.
-
-## Audio device — `audio_device.c`, `audio_mixer.c`
-
-ALSA output on Linux. The C mixer (`audio_mixer.c`) performs the final
-32-voice mix with per-voice gain/pan/pitch, bus routing, ducking, and
-limiting. The device (`audio_device.c`) handles ALSA PCM output with an
-adaptive buffer.
-
-Deterministic offline rendering is available for tests (no audio device
-required).
+Tests: `wav_tests.blood` (mono, stereo, truncated, non-PCM format, empty,
+magic, frequency, depth, channels, absent file).
