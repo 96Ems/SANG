@@ -1,53 +1,53 @@
 namespace sang
 
 // ============================================================================
-// sang::gpu_shadow — shadow map directionnelle + PCF 3×3 (lot R4A).
+// sang::gpu_shadow — directional shadow map + 3×3 PCF.
 //
-// UN directional light désigné « caster » projette la géométrie R1 + R2
-// (skinning réel) dans une shadow map Depth32Float orthographique possédée
-// par SANG (passe depth-only AVANT la geometry G-buffer, même device/
-// encoder), puis la passe deferred lighting R3A multiplie UNIQUEMENT la
-// contribution directe du caster par la visibilité PCF 3×3 (normal-offset +
-// biais constant documentés). Ambient/émissif/autres lumières inchangés.
+// ONE directional light designated "caster" projects R1 + R2 geometry
+// (real skinning) into an orthographic Depth32Float shadow map owned
+// by SANG (depth-only pass BEFORE the geometry G-buffer, same device/
+// encoder), then the deferred lighting pass multiplies ONLY the
+// caster's direct contribution by 3×3 PCF visibility (normal-offset +
+// documented constant bias). Ambient/emissive/other lights unchanged.
 //
-// Activation : gpu_shadow_set_enabled(true) — combiné au mode HDR R3A
-// (gpu_hdr_set_enabled). Sans activation, tous les chemins R1/R2/R3A sont
-// strictement inchangés (bind group dummy, visibility 1.0 bit-identique).
+// Activation: gpu_shadow_set_enabled(true) — combined with HDR mode
+// (gpu_hdr_set_enabled). Without activation, all paths are
+// strictly unchanged (dummy bind group, bit-identical 1.0 visibility).
 //
-// La light_vp est calculée ICI (pur, math.Mat4.look_at_rh +
-// orthographic_rh_zo) puis uploadée telle quelle : le renderer C ne duplique
-// jamais la maths de matrice. La caméra lumière est EXPLICITE : target,
-// direction vers la lumière, distance, half-extents, near/far.
+// light_vp is computed HERE (pure, math.Mat4.look_at_rh +
+// orthographic_rh_zo) then uploaded as-is: the C renderer never duplicates
+// matrix maths. The light camera is EXPLICIT: target,
+// direction toward light, distance, half-extents, near/far.
 //
-// Limites R4A (honnêtes) : UN seul caster directionnel (pas de point/spot
-// shadows) ; biais CONSTANT + normal-offset (pas de slope-scale) ; PCF 3×3
-// manuel (9 taps, sampler comparison LessEqual nearest) ; pas de PCSS/
-// contact shadows (R4B) ; hors shadow map ou derrière near/far → éclairé
-// (1.0), jamais de NaN ; la shadow map n'est PAS recréée au resize écran
-// (seulement si la taille de config change) ; échec de création → dummy
-// (aucune ombre) + last_error, fail-closed.
+// Honest limits: ONE directional caster (no point/spot
+// shadows); CONSTANT bias + normal-offset (no slope-scale); manual 3×3 PCF
+// (9 taps, LessEqual nearest comparison sampler); no PCSS/
+// contact shadows; outside shadow map or behind near/far → lit
+// (1.0), never NaN; shadow map is NOT recreated on screen resize
+// (only if config size changes); creation failure → dummy
+// (no shadow) + last_error, fail-closed.
 // ============================================================================
 
-/// Vues debug R4A (gpu_hdr_set_debug_view) : 8 = shadow map (depth lumière
-/// linéarisée ortho near/far), 9 = visibilité PCF du caster recalculée.
+/// Debug views (gpu_hdr_set_debug_view): 8 = shadow map (ortho near/far
+/// linearized light depth), 9 = recomputed caster PCF visibility.
 pub const GPU_DEBUG_SHADOW_MAP: u64 = 8u64
 pub const GPU_DEBUG_SHADOW_VIS: u64 = 9u64
 
-/// Taille de shadow map : défaut 1024, bornée [256, 4096] (hors bornes la
-/// demande est ignorée côté C — défaut conservé).
+/// Shadow map size: default 1024, bounded [256, 4096] (out-of-bounds
+/// requests are ignored on C side — default preserved).
 pub const GPU_SHADOW_SIZE_DEFAULT: u64 = 1024u64
 pub const GPU_SHADOW_SIZE_MIN: u64 = 256u64
 pub const GPU_SHADOW_SIZE_MAX: u64 = 4096u64
 
 // ---------------------------------------------------------------------------
-// Maths pures (testables SANS GPU, comparées à Python indépendant)
+// Pure maths (testable WITHOUT GPU, compared against independent Python)
 // ---------------------------------------------------------------------------
 
-/// Caméra lumière orthographique PURE. eye = target + dir_vers_lumière
-/// normalisée × distance ; view = look_at_rh(eye, target, up) ; proj =
-/// orthographic_rh_zo(-ext, ext, -ext, ext, near, far) ; rendu proj × view.
-/// `up` = Y monde, sauf si |dir.y| > 0.99 → X monde (base stable documentée,
-/// jamais de roll blow-up). Entrées dégénérées → Mat4.IDENTITY (documenté).
+/// PURE orthographic light camera. eye = target + normalized dir_toward_light
+/// × distance; view = look_at_rh(eye, target, up); proj =
+/// orthographic_rh_zo(-ext, ext, -ext, ext, near, far); rendered proj × view.
+/// `up` = world Y, unless |dir.y| > 0.99 → world X (documented stable base,
+/// never roll blow-up). Degenerate inputs → Mat4.IDENTITY (documented).
 pub fn gpu_shadow_light_vp(target: math.Vec3, dir_toward_light: math.Vec3, distance: f32, half_extents: f32, z_near: f32, z_far: f32) -> math.Mat4 {
     let d = dir_toward_light.normalize_or_zero()
     if d.x == 0.0f32 && d.y == 0.0f32 && d.z == 0.0f32 { return math.Mat4.IDENTITY }
@@ -60,11 +60,11 @@ pub fn gpu_shadow_light_vp(target: math.Vec3, dir_toward_light: math.Vec3, dista
     proj.mul(view)
 }
 
-/// Coordonnées shadow pures : position monde → (u, v, z_ndc) dans la light
-/// camera (u/v dans [0,1] = dans la map, v vers le bas comme les textures).
-/// None si clip.w <= 0 (derrière la camera — pour une projection
-/// ORTHOGRAPHIQUE w vaut toujours 1 : le cas « derrière » se manifeste par
-/// z hors [0,1], que l'appelant traite comme éclairé, documenté).
+/// Pure shadow coordinates: world position → (u, v, z_ndc) in the light
+/// camera (u/v in [0,1] = in map, v down like textures).
+/// None if clip.w <= 0 (behind camera — for an ORTHOGRAPHIC
+/// projection w is always 1: the "behind" case manifests as
+/// z outside [0,1], which the caller treats as lit, documented).
 pub fn gpu_shadow_coord(light_vp: math.Mat4, wp: math.Vec3) -> Option<(f32, f32, f32)> {
     let clip = light_vp.mul_vec4(math.Vec4.new(wp.x, wp.y, wp.z, 1.0f32))
     if clip.w <= 0.0f32 { return .None }
@@ -74,10 +74,10 @@ pub fn gpu_shadow_coord(light_vp: math.Mat4, wp: math.Vec3) -> Option<(f32, f32,
     .Some((nx * 0.5f32 + 0.5f32, 0.5f32 - ny * 0.5f32, nz))
 }
 
-/// PCF 3×3 pur : moyenne de 9 comparaisons « z_ref <= stocké ? 1 : 0 » —
-/// miroir exact de shadow_visibility WGSL (sampler comparison LessEqual,
-/// z_ref déjà biaisée par l'appelant). `taps` = 9 profondeurs stockées
-/// row-major (dy -1..1 puis dx -1..1). Longueur != 9 → 1.0 (éclairé, sûr).
+/// Pure 3×3 PCF: average of 9 "z_ref <= stored ? 1 : 0" comparisons —
+/// exact mirror of shadow_visibility WGSL (LessEqual comparison sampler,
+/// z_ref already biased by caller). `taps` = 9 stored depths
+/// row-major (dy -1..1 then dx -1..1). Length != 9 → 1.0 (lit, safe).
 pub fn gpu_shadow_pcf3x3(taps: [f32], z_ref: f32) -> f32 {
     if taps.len() != 9u64 { return 1.0f32 }
     let sum = 0.0f32
@@ -87,12 +87,12 @@ pub fn gpu_shadow_pcf3x3(taps: [f32], z_ref: f32) -> f32 {
     sum / 9.0f32
 }
 
-/// PCF 3×3 pur AVEC gestion explicite des bords (review R4A) — miroir exact
-/// de shadow_visibility WGSL : pour CHAQUE tap, si son uv sort de [0,1] →
-/// contribution 1.0 (éclairé) — JAMAIS de clamp-to-edge qui réutiliserait la
-/// depth du bord (fausse ombre hors map) ; z_ref hors [0,1] après biais →
-/// 1.0 (éclairé explicite). `taps` = 9 profondeurs stockées row-major
-/// (dy -1..1 puis dx -1..1), (u, v) = uv du centre, texel = 1/taille map.
+/// Pure 3×3 PCF WITH explicit edge handling — exact mirror
+/// of shadow_visibility WGSL: for EACH tap, if its uv goes outside [0,1] →
+/// contribution 1.0 (lit) — NEVER clamp-to-edge which would reuse the
+/// edge depth (false shadow outside map); z_ref outside [0,1] after bias →
+/// 1.0 (explicit lit). `taps` = 9 stored depths row-major
+/// (dy -1..1 then dx -1..1), (u, v) = center uv, texel = 1/map size.
 pub fn gpu_shadow_pcf3x3_uv(taps: [f32], z_ref: f32, u: f32, v: f32, texel: f32) -> f32 {
     if taps.len() != 9u64 { return 1.0f32 }
     if z_ref < 0.0f32 || z_ref > 1.0f32 { return 1.0f32 }
@@ -113,48 +113,48 @@ pub fn gpu_shadow_pcf3x3_uv(taps: [f32], z_ref: f32, u: f32, v: f32, texel: f32)
 }
 
 // ---------------------------------------------------------------------------
-// Wrappers typés au-dessus du service FFI GpuHost
+// Typed wrappers above the GpuHost FFI service
 // ---------------------------------------------------------------------------
 
-/// Active/désactive la shadow map. À combiner avec le mode HDR R3A ; le
-/// caster doit désigner une lumière DIRECTIONNELLE existante (validé à la
-/// frame côté C, sinon passe shadow sautée — fail-closed documenté).
+/// Enables/disables the shadow map. To combine with HDR mode; the
+/// caster must designate an existing DIRECTIONAL light (validated at
+/// frame on C side, otherwise shadow pass skipped — documented fail-closed).
 pub fn gpu_shadow_set_enabled(on: bool) needs { GpuHost } {
     GpuHost.shadow_set_enabled(if on { 1u64 } else { 0u64 })
 }
 
-/// Index de la lumière caster dans la table soumise par gpu_hdr_set_lights.
+/// Index of the caster light in the table submitted by gpu_hdr_set_lights.
 pub fn gpu_shadow_set_caster(index: u64) needs { GpuHost } {
     GpuHost.shadow_set_caster(index)
 }
 
-/// light_vp de la frame shadow (gpu_shadow_light_vp). À re-soumettre quand la
-/// caméra lumière change (déplacement du caster = ombre qui se déplace).
+/// Frame shadow light_vp (gpu_shadow_light_vp). Must be re-submitted when the
+/// light camera changes (caster movement = moving shadow).
 pub fn gpu_shadow_set_light_vp(m: math.Mat4) needs { GpuHost } {
     let cols = mat4_cols(m)
     GpuHost.shadow_set_light_vp(cols.view_of())
 }
 
-/// Biais constant (soustrait à la profondeur de référence), normal-offset
-/// monde (position décalée le long de la normale avant projection) et
-/// near/far de la light camera (vues debug shadow map). Défauts C :
-/// biais 0.002, normal_offset 0.02 — justifiés par le sweep mesuré du viewer
-/// (--shadow-bias/--shadow-normal-offset, voir docs/API.md section R4A).
+/// Constant bias (subtracted from reference depth), world normal-offset
+/// (position shifted along normal before projection) and
+/// light camera near/far (shadow map debug views). C defaults:
+/// bias 0.002, normal_offset 0.02 — justified by the viewer's measured sweep
+/// (--shadow-bias/--shadow-normal-offset, see docs/API.md).
 pub fn gpu_shadow_set_params(bias: f32, normal_offset: f32, z_near: f32, z_far: f32) needs { GpuHost } {
     GpuHost.shadow_set_params(bias, normal_offset, z_near, z_far)
 }
 
-/// Taille de la shadow map (bornée [256, 4096]). Un changement de taille
-/// recrée la map à la frame suivante (compteur recreations) — JAMAIS au
-/// resize écran.
+/// Shadow map size (bounded [256, 4096]). A size change
+/// recreates the map at the next frame (recreation counter) — NEVER on
+/// screen resize.
 pub fn gpu_shadow_set_size(size: u64) needs { GpuHost } {
     GpuHost.shadow_set_size(size)
 }
 
-/// Stats de la passe shadow SÉPARÉES des draws couleur (jamais cachées dans
-/// gpu_draw_stats) : shadow_draws/shadow_indices de la dernière frame, taille
-/// map, recreations (créations de map : 1 à la première, +1 par changement de
-/// config — jamais au resize écran), ready, enabled, caster.
+/// Shadow pass stats SEPARATE from color draws (never hidden in
+/// gpu_draw_stats): shadow_draws/shadow_indices of the last frame, map
+/// size, recreations (map creations: 1 at first, +1 per config
+/// change — never on screen resize), ready, enabled, caster.
 @derive(Copy)
 pub struct GpuShadowStats {
     pub shadow_draws: u64
@@ -164,13 +164,13 @@ pub struct GpuShadowStats {
     pub ready: u64
     pub enabled: u64
     pub caster: u64
-    pub error: u64 // last_error — détecte l'échec EXPLICITE R4A (review) :
-                   // ombres demandées + caster invalide/création échouée →
-                   // pre-pass fail-closed visible (clear) + code non nul.
+    pub error: u64 // last_error — detects EXPLICIT failure:
+                   // requested shadows + invalid caster/failed creation →
+                   // visible fail-closed pre-pass (clear) + non-zero code.
 }
 
-/// Code d'erreur R4A : ombres demandées mais caster absent/non directionnel
-/// ou création de la shadow map échouée (SANG_GPU_ERR_SHADOW côté C).
+/// Error code: requested shadows but absent/non-directional caster
+/// or shadow map creation failed (SANG_GPU_ERR_SHADOW on C side).
 pub const GPU_ERR_SHADOW: u64 = 10u64
 
 pub fn gpu_shadow_stats() -> GpuShadowStats needs { GpuHost } {
@@ -189,13 +189,13 @@ pub fn gpu_shadow_stats() -> GpuShadowStats needs { GpuHost } {
     }
 }
 
-/// Mots u32 bruts de l'état shadow stagé — prouve le layout Blood ↔ C SANS
-/// GPU : mots 0..15 = light_vp, 16..19 = params (biais, normal_offset,
-/// texel_size et enabled ÉCRITS À LA FRAME par le pre-pass → 0 ici),
-/// 20..23 = params2 (near, far, caster_float et taille_float écrits à la
-/// frame → 0 ici), 24 = enabled, 25 = caster, 26 = size (positions R4A
-/// PRÉSERVÉES). R4B : mots 27..30 = params3 (mode, softness,
-/// monde_par_texel, max_radius_texels). Rend 31 mots (27 en R4A).
+/// Raw u32 words of staged shadow state — proves Blood ↔ C layout WITHOUT
+/// GPU: words 0..15 = light_vp, 16..19 = params (bias, normal_offset,
+/// texel_size and enabled WRITTEN AT FRAME by pre-pass → 0 here),
+/// 20..23 = params2 (near, far, caster_float and size_float written at
+/// frame → 0 here), 24 = enabled, 25 = caster, 26 = size (positions
+/// PRESERVED). PCSS: words 27..30 = params3 (mode, softness,
+/// monde_par_texel, max_radius_texels). Returns 31 words.
 pub fn gpu_shadow_debug_read() -> Vec<u64> needs { GpuHost } {
     let out = std.buf.filled<u64>(31u64, 0u64)
     let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 31u64)
