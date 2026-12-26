@@ -8,6 +8,8 @@ not guarantee backward compatibility before 1.0.
 ### Added
 - View culling of uploaded models for the camera and the shadow map
   (`gpu_cull_set_enabled`, `gpu_cull_stats`).
+- Uploaded models draw single-sided triangles with back-face culling, without
+  any fragment discard; the cutout only applies to the instances it touches.
 - GPU timings split into nine passes (`GpuTimingPassNs`).
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.

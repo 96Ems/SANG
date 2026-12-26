@@ -25,9 +25,10 @@ skinning function is a **single source text** inserted into render and
 compute modules: it cannot diverge. Storage buffers per stage: VS reads
 verts+palette+instances (3 storage + 1 uniform), FS reads materials
 (1 storage + 1 uniform) — within default WebGPU limits (8/stage).
-`doubleSided` remains **per material** in a single draw: `cullMode None`
-+ `discard` of single-sided backfaces + normal flip via `front_facing`
-(differs from the forward path which shaded backfaces). The model
+`doubleSided` is **per material**: single-sided triangles use a pipeline
+with back-face culling, double-sided ones a pipeline without culling that
+flips the normal via `front_facing` (differs from the forward path which
+shaded backfaces). The model
 transform is applied **after** skinning.
 
 Frame discipline (differs from forward): the pass **does not consume**
@@ -109,7 +110,7 @@ triangles (> TriInst ceiling 65536) at ~60 FPS, presents == attempts.
 - No shadow/full PBR/glow/GI/HDR (separate modules).
 - Resize recreates depth (shared forward behavior) but the **view-projection
   must be re-submitted by the caller** — resize VP is out of scope.
-- `doubleSided` = discard of single-sided backfaces (the forward path
+- `doubleSided`: single-sided backfaces are culled (the forward path
   shaded backfaces: possible visual difference on open meshes).
 - Real UVs read from TEXCOORD_0 (`uvs` field of primitives) — baseColor
   sampling opt-in via the texture flag.
@@ -238,3 +239,15 @@ renderer keeps what is needed.
 - **Limits**: a model is kept or skipped as a whole, so split a very large
   static mesh to benefit; `gpu_submit_mesh` geometry is merged and not culled;
   occluded instances are still drawn.
+
+## Single-sided and double-sided materials
+
+At upload the triangles of a model are grouped by the `double_sided` flag of
+their material. Single-sided triangles are drawn with back-face culling,
+double-sided ones without: a model that mixes both costs two draws per pass
+instead of one. No fragment is discarded for its facing, so the GPU can write
+the depth before shading.
+
+A cutout model is drawn with the cutout only for the instances whose bounds
+touch the cutout disc in front of its focus. The others use the ordinary
+pipelines.

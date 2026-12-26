@@ -623,6 +623,9 @@ typedef struct {
 #define SANG_GPU_ERR_NO_HOST 5u       // blood_linux_pre_next refused the attach
 
 
+#define SANG_FACES_ONE 0  // single-sided materials: back faces culled
+#define SANG_FACES_BOTH 1 // double-sided materials: nothing culled
+
 // Axis-aligned box; empty while min[0] > max[0].
 typedef struct { float min[3], max[3]; } SangBox3;
 
@@ -658,6 +661,8 @@ typedef struct {
     // Ranges of inst_buf drawn this frame. [0, instance_count) always holds the
     // submission order; a culled view gets its own compacted copy after it.
     uint64_t cam_first, cam_count;
+    uint64_t cut_count;         // last instances of the camera range, near the cutout
+    uint64_t one_sided_indices; // index_buf holds single-sided triangles first
     uint64_t shadow_first, shadow_count;
     int has_xray;
     // R6: texture slot configuration (upload_model_ex). cpu_mat_slots
@@ -844,7 +849,9 @@ typedef struct {
     WGPUBindGroupLayout skin_bgl0;      // group 0: frame uniform only
     WGPUBindGroupLayout skin_bgl1;      // group 1: materials + palette + instances
     WGPUPipelineLayout skin_pl;
-    WGPURenderPipeline skin_pipeline;
+    // R2 pipelines come in pairs, indexed by SANG_FACES_*: no fragment discard is
+    // needed for back faces, so the depth is written before shading.
+    WGPURenderPipeline skin_pipeline[2];
     WGPUBindGroup skin_frame_bg;        // group 0, uni_buf reference (shared R1)
     WGPUBuffer palette_buf;             // global storage of joint matrices
     // Compute readback (GPU vs CPU equivalence debug, created on demand).
@@ -895,7 +902,7 @@ typedef struct {
     uint32_t vol_enabled;
     uint32_t vol_measure;
     WGPURenderPipeline r1_gbuf_pipeline; // geometry R1 → G-buffer (entry fs_gbuffer)
-    WGPURenderPipeline r2_gbuf_pipeline; // geometry R2 → G-buffer (entry fs_gbuffer)
+    WGPURenderPipeline r2_gbuf_pipeline[2]; // geometry R2 → G-buffer (entry fs_gbuffer)
     // R3A revised (review): linear HDR hdr_color image persisted between the
     // lighting pass and the composite pass (later glow lot). Never bound
     // as texture AND as attachment in the same pass.
@@ -1108,7 +1115,8 @@ typedef struct {
     WGPUBuffer cutout_uni_buf;
     WGPUShaderModule r1_cutout_shader, r1_cutout_tex_shader, r2_cutout_shader;
     WGPUPipelineLayout r1_cutout_pl, r1_cutout_tex_pl, r2_cutout_pl;
-    WGPURenderPipeline r1_gbuf_cutout_pipeline, r1_gbuf_cutout_tex_pipeline, r2_gbuf_cutout_pipeline;
+    WGPURenderPipeline r1_gbuf_cutout_pipeline, r1_gbuf_cutout_tex_pipeline;
+    WGPURenderPipeline r2_gbuf_cutout_pipeline[2];
 
     // ---- XRAY: masked silhouette (fx mode 7), pass with inverted depth ----
     int xray_enabled;
@@ -1133,9 +1141,9 @@ typedef struct {
     WGPUPipelineLayout r1_tex_pl;            // [bgl R1, tex_bgl]
     WGPUPipelineLayout r2_tex_pl;            // [skin_bgl0, skin_bgl1, tex_bgl]
     WGPURenderPipeline r1_tex_pipeline;      // textured forward R1 (fs_main_tex)
-    WGPURenderPipeline r2_tex_pipeline;      // textured forward R2 (fs_main_tex)
+    WGPURenderPipeline r2_tex_pipeline[2];      // textured forward R2 (fs_main_tex)
     WGPURenderPipeline r1_gbuf_tex_pipeline; // geometry R1 → textured G-buffer
-    WGPURenderPipeline r2_gbuf_tex_pipeline; // geometry R2 → textured G-buffer
+    WGPURenderPipeline r2_gbuf_tex_pipeline[2]; // geometry R2 → textured G-buffer
     int gbuf_tex_ready;                      // textured gbuf pipelines created (gbuf format known)
     // INTERNAL 1×1 white fallback (not in the id table): occupies the slots
     // unused by the bind groups (WebGPU requires valid views everywhere); it
@@ -1173,6 +1181,32 @@ static WGPURenderPipeline sang_gpu_counted_pipeline(SangGpu *s, WGPUDevice dev,
     WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(dev, desc);
     if (p) s->pipelines_created += 1uLL;
     return p;
+}
+
+// Builds the SANG_FACES_ONE / SANG_FACES_BOTH pair of an R2 pipeline. On failure
+// both slots stay NULL and 0 is returned.
+static int sang_gpu_make_faces(SangGpu *s, WGPUDevice dev, WGPURenderPipelineDescriptor *desc,
+                               WGPURenderPipeline out[2]) {
+    desc->primitive.cullMode = WGPUCullMode_Back;
+    WGPURenderPipeline one = sang_gpu_counted_pipeline(s, dev, desc);
+    desc->primitive.cullMode = WGPUCullMode_None;
+    WGPURenderPipeline both = sang_gpu_counted_pipeline(s, dev, desc);
+    if (!one || !both) {
+        if (one) wgpuRenderPipelineRelease(one);
+        if (both) wgpuRenderPipelineRelease(both);
+        out[SANG_FACES_ONE] = out[SANG_FACES_BOTH] = NULL;
+        return 0;
+    }
+    out[SANG_FACES_ONE] = one;
+    out[SANG_FACES_BOTH] = both;
+    return 1;
+}
+
+static void sang_gpu_release_faces(WGPURenderPipeline p[2]) {
+    for (int i = 0; i < 2; i++) {
+        if (p[i]) wgpuRenderPipelineRelease(p[i]);
+        p[i] = NULL;
+    }
 }
 
 static SangGpu g_sang;
@@ -1554,11 +1588,8 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    // materials to material_count * 48 bytes, arrayLength gives the exact count.\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    // doubleSided per material in a single draw: cullMode None on the\n"
-    "    // pipeline, backface discarded if the material is single-face, normal\n"
-    "    // inverted otherwise (front_facing).\n"
-    "    if ((m.flags & 1u) == 0u && !in.front) { discard; }\n"
-    "    // Degenerate normal: length then division only if > 0, otherwise 0.\n"
+    "    // Back faces of single-sided materials never get here: they are culled by\n"
+    "    // the pipeline. An inverted face can only be a double-sided material.\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
@@ -1597,7 +1628,6 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "fn fs_gbuffer(in: FIn) -> GOut {\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    if ((m.flags & 1u) == 0u && !in.front) { discard; }\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
@@ -1783,7 +1813,6 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let dy = dpdy(in.uv);\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    if ((m.flags & 1u) == 0u && !in.front) { discard; }\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
@@ -1822,7 +1851,6 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let dy = dpdy(in.uv);\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    if ((m.flags & 1u) == 0u && !in.front) { discard; }\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
@@ -3988,17 +4016,18 @@ static const char SANG_GPU_R2_CUTOUT_FS_WGSL[] =
     "    }\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
-    "    if ((m.flags & 1u) == 0u && !in.front) { discard; }\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
     "    let nl = length(in.normal);\n"
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
     "    if (!in.front) { n = -n; }\n"
     "    let base = m.base_color * in.tint;\n"
     "    let emis = m.emissive * in.tint;\n"
+    "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
+    "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
     "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
-    "    out.g1 = vec4<f32>(base.rgb, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(emis.rgb, f32(m.flags));\n"
+    "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
+    "    out.g2 = vec4<f32>(fxr.glow, f32(m.flags));\n"
     "    return out;\n"
     "}\n";
 
@@ -7237,9 +7266,8 @@ static WGPUShaderModule sang_gpu_make_module2(WGPUDevice dev, const char *prefix
     return m;
 }
 
-// Creates the R2 skin pipeline (vertex pulling, depth Less + write, cullMode None:
-// doubleSided per material is handled in the shader by discard + flip of
-// normal), the group 0 bind group (frame uniform shared with R1) and the
+// Creates the R2 skin pipelines (vertex pulling, depth Less + write, one per
+// face mode), the group 0 bind group (frame uniform shared with R1) and the
 // global joint palette buffer. Fails cleanly (skin_ready = 0) WITHOUT
 // leaking already created objects: every failure goes through sang_gpu_release_skin,
 // and a retry at the next frame starts from a clean state.
@@ -7249,14 +7277,13 @@ static WGPUShaderModule sang_gpu_make_module2(WGPUDevice dev, const char *prefix
 // invalidate them (sang_gpu_release_model_gpu) after a skin release.
 static void sang_gpu_release_skin(SangGpu *s) {
     if (s->skin_frame_bg) wgpuBindGroupRelease(s->skin_frame_bg);
-    if (s->skin_pipeline) wgpuRenderPipelineRelease(s->skin_pipeline);
+    sang_gpu_release_faces(s->skin_pipeline);
     if (s->skin_pl) wgpuPipelineLayoutRelease(s->skin_pl);
     if (s->skin_bgl1) wgpuBindGroupLayoutRelease(s->skin_bgl1);
     if (s->skin_bgl0) wgpuBindGroupLayoutRelease(s->skin_bgl0);
     if (s->skin_shader) wgpuShaderModuleRelease(s->skin_shader);
     if (s->palette_buf) wgpuBufferRelease(s->palette_buf);
     s->skin_frame_bg = NULL;
-    s->skin_pipeline = NULL;
     s->skin_pl = NULL;
     s->skin_bgl1 = NULL;
     s->skin_bgl0 = NULL;
@@ -7361,13 +7388,11 @@ static int sang_gpu_init_skin(SangGpu *s) {
     desc.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
     desc.vertex.bufferCount = 0u; // vertex pulling : aucun vertex buffer
     desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.primitive.cullMode = WGPUCullMode_None; // doubleSided handled in the shader
     desc.depthStencil = &ds;
     desc.multisample.count = 1u;
     desc.multisample.mask = 0xFFFFFFFFu;
     desc.fragment = &frag;
-    s->skin_pipeline = sang_gpu_counted_pipeline(s, dev, &desc);
-    if (!s->skin_pipeline) { sang_gpu_release_skin(s); s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
+    if (!sang_gpu_make_faces(s, dev, &desc, s->skin_pipeline)) { sang_gpu_release_skin(s); s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
 
     WGPUBindGroupEntry be0[1];
     memset(be0, 0, sizeof(be0));
@@ -7447,7 +7472,30 @@ static int sang_gpu_ensure_model_gpu(SangGpu *s, SangGpuModel *m) {
     }
     WGPUQueue q = s->queue;
     wgpuQueueWriteBuffer(q, vb, 0u, m->cpu_verts, (size_t)m->vertex_count * sizeof(SangGpuSkinVertex));
-    wgpuQueueWriteBuffer(q, ib, 0u, m->cpu_indices, (size_t)m->index_count * sizeof(uint32_t));
+    // Triangles grouped by face mode, in source order inside each group. The
+    // material of a triangle is that of its first vertex (flat interpolation).
+    uint32_t *grouped = (uint32_t *)malloc((size_t)m->index_count * sizeof(uint32_t));
+    if (!grouped) {
+        wgpuBufferRelease(vb);
+        wgpuBufferRelease(ib);
+        wgpuBufferRelease(mb);
+        wgpuBufferRelease(nb);
+        s->last_error = SANG_GPU_ERR_CAPACITY;
+        return 0;
+    }
+    uint64_t at = 0u;
+    for (uint32_t both = 0u; both < 2u; both++) {
+        for (uint64_t i = 0u; i < m->index_count; i += 3u) {
+            uint64_t mat = m->cpu_verts[m->cpu_indices[i]].mat_pad[0];
+            if (mat >= m->material_count) mat = m->material_count - 1u; // same clamp as the shader
+            if ((m->cpu_materials[mat].flags & 1u) != both) continue;
+            memcpy(&grouped[at], &m->cpu_indices[i], 3u * sizeof(uint32_t));
+            at += 3u;
+        }
+        if (both == 0u) m->one_sided_indices = at;
+    }
+    wgpuQueueWriteBuffer(q, ib, 0u, grouped, (size_t)m->index_count * sizeof(uint32_t));
+    free(grouped);
     wgpuQueueWriteBuffer(q, mb, 0u, m->cpu_materials, (size_t)m->material_count * sizeof(SangGpuModelMaterial));
     m->vert_buf = vb;
     m->index_buf = ib;
@@ -7499,14 +7547,62 @@ static uint64_t sang_gpu_cull_list(const SangGpuModel *m, const SangBox3 *boxes,
     return n;
 }
 
+// 1 if the cutout may remove a fragment of the world box: conservative on the
+// screen disc and on the depth of the focus. Same projection as the shaders.
+static int sang_gpu_box_near_cutout(const SangGpu *s, const SangBox3 *b, uint32_t width, uint32_t height) {
+    const float *vp = s->frame.view_proj;
+    float f[4];
+    for (int r = 0; r < 4; r++) {
+        f[r] = vp[r] * s->fx_cutout_focus[0] + vp[4 + r] * s->fx_cutout_focus[1] +
+               vp[8 + r] * s->fx_cutout_focus[2] + vp[12 + r];
+    }
+    if (!(f[3] > 0.00001f)) return 1;
+    float lo[3] = { FLT_MAX, FLT_MAX, FLT_MAX }, hi[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    for (int c = 0; c < 8; c++) {
+        const float x = (c & 1) ? b->max[0] : b->min[0];
+        const float y = (c & 2) ? b->max[1] : b->min[1];
+        const float z = (c & 4) ? b->max[2] : b->min[2];
+        float p[4];
+        for (int r = 0; r < 4; r++) p[r] = vp[r] * x + vp[4 + r] * y + vp[8 + r] * z + vp[12 + r];
+        if (!(p[3] > 0.00001f)) return 1; // crosses the eye plane: keep the exact test
+        for (int a = 0; a < 3; a++) {
+            const float q = p[a] / p[3];
+            if (q < lo[a]) lo[a] = q;
+            if (q > hi[a]) hi[a] = q;
+        }
+    }
+    const float rx = (s->fx_cutout_radius_px + 2.0f) * 2.0f / (float)width;
+    const float ry = (s->fx_cutout_radius_px + 2.0f) * 2.0f / (float)height;
+    const float cx = f[0] / f[3], cy = f[1] / f[3], cz = f[2] / f[3];
+    return !(lo[0] > cx + rx || hi[0] < cx - rx || lo[1] > cy + ry || hi[1] < cy - ry || lo[2] > cz);
+}
+
+// Camera list of a cutout model: the instances the cutout cannot touch first,
+// drawn without its discard, then the others. Returns the list length.
+static uint64_t sang_gpu_split_cutout(const SangGpu *s, SangGpuModel *m, const SangBox3 *boxes, uint64_t count,
+                                      uint32_t width, uint32_t height, SangGpuInstance *list) {
+    uint64_t n = 0u;
+    for (int near_cutout = 0; near_cutout < 2; near_cutout++) {
+        for (uint64_t i = 0u; i < m->instance_count; i++) {
+            if (!sang_box3_in_view(&boxes[i], s->frame.view_proj)) continue;
+            if (sang_gpu_box_near_cutout(s, &boxes[i], width, height) != near_cutout) continue;
+            list[n++] = m->cpu_instances[i];
+        }
+        if (!near_cutout) m->cut_count = count - n;
+    }
+    return n;
+}
+
 // Culls and uploads the instances of one model for this frame, and sets the
 // camera and shadow ranges. Extra lists are uploaded only when something is
 // culled, so a fully visible model uploads its instances exactly once.
-static int sang_gpu_upload_instances(SangGpu *s, SangGpuModel *m, int shadow_wanted) {
+static int sang_gpu_upload_instances(SangGpu *s, SangGpuModel *m, int shadow_wanted, int cutout,
+                                     uint32_t width, uint32_t height) {
     static SangGpuInstance lists[2u * SANG_GPU_MAX_INSTANCES];
     const uint64_t total = m->instance_count;
     m->cam_first = 0u;
     m->cam_count = total;
+    m->cut_count = cutout ? total : 0u;
     m->shadow_first = 0u;
     m->shadow_count = shadow_wanted ? total : 0u;
     uint64_t extra = 0u;
@@ -7514,7 +7610,8 @@ static int sang_gpu_upload_instances(SangGpu *s, SangGpuModel *m, int shadow_wan
         SangBox3 boxes[SANG_GPU_MAX_INSTANCES];
         for (uint64_t i = 0u; i < total; i++) boxes[i] = sang_gpu_instance_box(s, m, &m->cpu_instances[i]);
         uint64_t n = sang_gpu_cull_list(m, boxes, s->frame.view_proj, lists);
-        if (n < total) { m->cam_first = total; m->cam_count = n; extra = n; }
+        if (cutout) n = sang_gpu_split_cutout(s, m, boxes, n, width, height, lists);
+        if (n < total || (m->cut_count > 0u && m->cut_count < n)) { m->cam_first = total; m->cam_count = n; extra = n; }
         if (shadow_wanted) {
             n = sang_gpu_cull_list(m, boxes, s->shadow.light_vp, lists + extra);
             if (n < total) { m->shadow_first = total + extra; m->shadow_count = n; extra += n; }
@@ -7531,6 +7628,21 @@ static int sang_gpu_upload_instances(SangGpu *s, SangGpuModel *m, int shadow_wan
     }
     s->stat_bytes_frame += (total + extra) * sizeof(SangGpuInstance);
     return 1;
+}
+
+// Draws `count` instances from `first`, one draw per face mode the model uses.
+// Bind groups and index buffer are already set.
+static void sang_gpu_draw_faces(SangGpu *s, WGPURenderPassEncoder pass, const SangGpuModel *m,
+                                WGPURenderPipeline const pipes[2], uint64_t first, uint64_t count) {
+    const uint64_t one = m->one_sided_indices;
+    const uint64_t start[2] = { 0u, one }, len[2] = { one, m->index_count - one };
+    for (int f = 0; f < 2; f++) {
+        if (len[f] == 0u || count == 0u) continue;
+        wgpuRenderPassEncoderSetPipeline(pass, pipes[f]);
+        wgpuRenderPassEncoderDrawIndexed(pass, (uint32_t)len[f], (uint32_t)count, (uint32_t)start[f], 0, (uint32_t)first);
+        s->stat_draws += 1u;
+        s->stat_indices += len[f] * count;
+    }
 }
 
 // Creates the readback compute pipeline (same skinning function as the VS).
@@ -8986,7 +9098,7 @@ static void sang_gpu_release_fx(SangGpu *s) {
 static void sang_gpu_release_cutout(SangGpu *s) {
     if (s->r1_gbuf_cutout_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_cutout_pipeline);
     if (s->r1_gbuf_cutout_tex_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_cutout_tex_pipeline);
-    if (s->r2_gbuf_cutout_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_cutout_pipeline);
+    sang_gpu_release_faces(s->r2_gbuf_cutout_pipeline);
     if (s->r1_cutout_pl) wgpuPipelineLayoutRelease(s->r1_cutout_pl);
     if (s->r1_cutout_tex_pl) wgpuPipelineLayoutRelease(s->r1_cutout_tex_pl);
     if (s->r2_cutout_pl) wgpuPipelineLayoutRelease(s->r2_cutout_pl);
@@ -8998,7 +9110,6 @@ static void sang_gpu_release_cutout(SangGpu *s) {
     if (s->cutout_bgl) wgpuBindGroupLayoutRelease(s->cutout_bgl);
     s->r1_gbuf_cutout_pipeline = NULL;
     s->r1_gbuf_cutout_tex_pipeline = NULL;
-    s->r2_gbuf_cutout_pipeline = NULL;
     s->r1_cutout_pl = NULL; s->r1_cutout_tex_pl = NULL; s->r2_cutout_pl = NULL;
     s->r1_cutout_shader = NULL; s->r1_cutout_tex_shader = NULL; s->r2_cutout_shader = NULL;
     s->cutout_bg = NULL; s->cutout_uni_buf = NULL; s->cutout_bgl = NULL;
@@ -9311,13 +9422,11 @@ static int sang_gpu_init_cutout(SangGpu *s) {
         r2pd.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
         r2pd.vertex.bufferCount = 0u;
         r2pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        r2pd.primitive.cullMode = WGPUCullMode_None;
         r2pd.depthStencil = &ds;
         r2pd.multisample.count = 1u;
         r2pd.multisample.mask = 0xFFFFFFFFu;
         r2pd.fragment = &r2frag;
-        s->r2_gbuf_cutout_pipeline = sang_gpu_counted_pipeline(s, dev, &r2pd);
-        if (!s->r2_gbuf_cutout_pipeline) goto fail;
+        if (!sang_gpu_make_faces(s, dev, &r2pd, s->r2_gbuf_cutout_pipeline)) goto fail;
     }
     s->cutout_gpu_ready = 1;
     ok = 1;
@@ -9378,7 +9487,7 @@ static void sang_gpu_release_hdr(SangGpu *s) {
         s->gbuf_tex[i] = NULL;
     }
     if (s->r1_gbuf_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_pipeline);
-    if (s->r2_gbuf_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_pipeline);
+    sang_gpu_release_faces(s->r2_gbuf_pipeline);
     if (s->r2_gbuf_xray_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_xray_pipeline);
     if (s->xray_shader) wgpuShaderModuleRelease(s->xray_shader);
     if (s->xray_pl) wgpuPipelineLayoutRelease(s->xray_pl);
@@ -9388,7 +9497,7 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     // R6: the textured G-buffer pipelines depend on gbuf_fmt — they do
     // not survive an HDR re-init (format renegotiation, resize).
     if (s->r1_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_tex_pipeline);
-    if (s->r2_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_tex_pipeline);
+    sang_gpu_release_faces(s->r2_gbuf_tex_pipeline);
     if (s->deferred_pipeline) wgpuRenderPipelineRelease(s->deferred_pipeline);
     if (s->deferred_pl) wgpuPipelineLayoutRelease(s->deferred_pl);
     if (s->deferred_bgl1) wgpuBindGroupLayoutRelease(s->deferred_bgl1);
@@ -9418,7 +9527,6 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     s->deferred_bg1 = NULL;
     s->deferred_bg0 = NULL;
     s->r1_gbuf_pipeline = NULL;
-    s->r2_gbuf_pipeline = NULL;
     s->r2_gbuf_xray_pipeline = NULL;
     s->xray_shader = NULL;
     s->xray_pl = NULL;
@@ -9426,7 +9534,6 @@ static void sang_gpu_release_hdr(SangGpu *s) {
     s->xray_bgl = NULL;
     s->xray_uni_buf = NULL;
     s->r1_gbuf_tex_pipeline = NULL;
-    s->r2_gbuf_tex_pipeline = NULL;
     s->gbuf_tex_ready = 0;
     s->deferred_pipeline = NULL;
     s->deferred_pl = NULL;
@@ -9823,8 +9930,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     if (!s->r1_gbuf_pipeline) goto fail;
 
     // Geometry R2 → G-buffer pipeline: skin module (shared skinning VS),
-    // vertex pulling (no vertex buffer), cullMode None (doubleSided handled
-    // in the shader, like the forward R2).
+    // vertex pulling (no vertex buffer).
     WGPUFragmentState gfrag2 = WGPU_FRAGMENT_STATE_INIT;
     gfrag2.module = s->skin_shader;
     gfrag2.entryPoint = (WGPUStringView){ .data = "fs_gbuffer", .length = 10u };
@@ -9836,13 +9942,11 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     gdesc2.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
     gdesc2.vertex.bufferCount = 0u;
     gdesc2.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    gdesc2.primitive.cullMode = WGPUCullMode_None;
     gdesc2.depthStencil = &ds;
     gdesc2.multisample.count = 1u;
     gdesc2.multisample.mask = 0xFFFFFFFFu;
     gdesc2.fragment = &gfrag2;
-    s->r2_gbuf_pipeline = sang_gpu_counted_pipeline(s, dev, &gdesc2);
-    if (!s->r2_gbuf_pipeline) goto fail;
+    if (!sang_gpu_make_faces(s, dev, &gdesc2, s->r2_gbuf_pipeline)) goto fail;
 
     // XRAY: masked silhouette pipeline (fx mode 7). Same skin VS as the
     // R2 G-buffer, dedicated FS, INVERTED depth (Greater, without write) and
@@ -10762,7 +10866,7 @@ static int sang_gpu_init_tex(SangGpu *s) {
     d1.fragment = &frag1;
     s->r1_tex_pipeline = sang_gpu_counted_pipeline(s, dev, &d1);
 
-    // Textured forward R2 pipeline (vertex pulling, cullMode None).
+    // Textured forward R2 pipeline (vertex pulling).
     WGPUFragmentState frag2 = WGPU_FRAGMENT_STATE_INIT;
     frag2.module = s->r2_tex_shader;
     frag2.entryPoint = (WGPUStringView){ .data = "fs_main_tex", .length = 11u };
@@ -10774,13 +10878,11 @@ static int sang_gpu_init_tex(SangGpu *s) {
     d2.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
     d2.vertex.bufferCount = 0u;
     d2.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    d2.primitive.cullMode = WGPUCullMode_None;
     d2.depthStencil = &ds;
     d2.multisample.count = 1u;
     d2.multisample.mask = 0xFFFFFFFFu;
     d2.fragment = &frag2;
-    s->r2_tex_pipeline = sang_gpu_counted_pipeline(s, dev, &d2);
-    if (!s->r1_tex_pipeline || !s->r2_tex_pipeline) {
+    if (!s->r1_tex_pipeline || !sang_gpu_make_faces(s, dev, &d2, s->r2_tex_pipeline)) {
         sang_gpu_release_tex(s);
         s->last_error = SANG_GPU_ERR_TEX_STATE;
         return 0;
@@ -10807,7 +10909,7 @@ static int sang_gpu_ensure_gbuf_tex_pipelines(SangGpu *s) {
     // assigned the fields directly and could leave r1_gbuf_tex_pipeline
     // not NULL after a partial failure R1 ok / R2 ko).
     if (s->r1_gbuf_tex_pipeline) { wgpuRenderPipelineRelease(s->r1_gbuf_tex_pipeline); s->r1_gbuf_tex_pipeline = NULL; }
-    if (s->r2_gbuf_tex_pipeline) { wgpuRenderPipelineRelease(s->r2_gbuf_tex_pipeline); s->r2_gbuf_tex_pipeline = NULL; }
+    sang_gpu_release_faces(s->r2_gbuf_tex_pipeline);
     WGPUDevice dev = s->device;
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
@@ -10864,21 +10966,17 @@ static int sang_gpu_ensure_gbuf_tex_pipelines(SangGpu *s) {
     g2.vertex.entryPoint = (WGPUStringView){ .data = "vs_main", .length = 7u };
     g2.vertex.bufferCount = 0u;
     g2.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    g2.primitive.cullMode = WGPUCullMode_None;
     g2.depthStencil = &ds;
     g2.multisample.count = 1u;
     g2.multisample.mask = 0xFFFFFFFFu;
     g2.fragment = &gfrag2;
-    WGPURenderPipeline p2 = sang_gpu_counted_pipeline(s, dev, &g2);
-    if (!p1 || !p2) {
+    if (!p1 || !sang_gpu_make_faces(s, dev, &g2, s->r2_gbuf_tex_pipeline)) {
         if (p1) wgpuRenderPipelineRelease(p1);
-        if (p2) wgpuRenderPipelineRelease(p2);
         s->gbuf_tex_ready = 0;
         s->last_error = SANG_GPU_ERR_TEX_STATE;
         return 0;
     }
     s->r1_gbuf_tex_pipeline = p1;
-    s->r2_gbuf_tex_pipeline = p2;
     s->gbuf_tex_ready = 1;
     return 1;
 }
@@ -10929,13 +11027,11 @@ static void sang_gpu_release_tex(SangGpu *s) {
     s->white_tex = NULL;
     s->white_ready = 0;
     if (s->r1_tex_pipeline) wgpuRenderPipelineRelease(s->r1_tex_pipeline);
-    if (s->r2_tex_pipeline) wgpuRenderPipelineRelease(s->r2_tex_pipeline);
+    sang_gpu_release_faces(s->r2_tex_pipeline);
     if (s->r1_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r1_gbuf_tex_pipeline);
-    if (s->r2_gbuf_tex_pipeline) wgpuRenderPipelineRelease(s->r2_gbuf_tex_pipeline);
+    sang_gpu_release_faces(s->r2_gbuf_tex_pipeline);
     s->r1_tex_pipeline = NULL;
-    s->r2_tex_pipeline = NULL;
     s->r1_gbuf_tex_pipeline = NULL;
-    s->r2_gbuf_tex_pipeline = NULL;
     s->gbuf_tex_ready = 0;
     if (s->r1_tex_pl) wgpuPipelineLayoutRelease(s->r1_tex_pl);
     if (s->r2_tex_pl) wgpuPipelineLayoutRelease(s->r2_tex_pl);
@@ -11392,7 +11488,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             // UNIQUE upload of the model buffers at the first draw (never per frame).
             if (!sang_gpu_ensure_model_gpu(s, m)) continue;
             // Only the instances are re-uploaded per frame.
-            if (!sang_gpu_upload_instances(s, m, s->hdr_enabled && s->shadow_enabled)) continue;
+            if (!sang_gpu_upload_instances(s, m, s->hdr_enabled && s->shadow_enabled,
+                                           cutout_active && m->cutout_enabled, width, height)) continue;
             m->frame_ok = 1; // drawable for this frame
             // R6: textured bind group of the model (group 2) if the model has a
             // slot config. Failure (texture freed in the meantime, etc.) →
@@ -11855,30 +11952,31 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         }
         // R2: ONE instanced indexed draw per model type via the pipeline
         // G-buffer skin (same skinning VS, fs_gbuffer entry).
-        if (r2_active && s->r2_gbuf_pipeline) {
+        if (r2_active && s->r2_gbuf_pipeline[0]) {
             for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
                 SangGpuModel *m = &s->models[i];
                 if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->cam_count == 0u) continue;
                 // R6: textured G-buffer pipeline + group 2 (bind group of the
                 // model if it has a config, 'all NONE' dummy otherwise).
-                int use_tex2 = tex_active && s->r2_gbuf_tex_pipeline;
-                int use_cut2 = cutout_active && m->cutout_enabled && s->r2_gbuf_cutout_pipeline;
-                wgpuRenderPassEncoderSetPipeline(grp, use_cut2 ? s->r2_gbuf_cutout_pipeline
-                    : (use_tex2 ? s->r2_gbuf_tex_pipeline : s->r2_gbuf_pipeline));
+                int use_tex2 = tex_active && s->r2_gbuf_tex_pipeline[0];
                 wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->skin_frame_bg, 0u, NULL);
                 wgpuRenderPassEncoderSetBindGroup(grp, 1u, m->bg, 0u, NULL);
-                if (use_cut2) {
-                    wgpuRenderPassEncoderSetBindGroup(grp, 2u, s->cutout_bg, 0u, NULL);
-                } else if (use_tex2) {
-                    wgpuRenderPassEncoderSetBindGroup(grp, 2u,
-                        m->has_tex_config ? m->tex_bg : s->tex_bg_dummy, 0u, NULL);
-                }
                 wgpuRenderPassEncoderSetIndexBuffer(grp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
                                                     m->index_count * sizeof(uint32_t));
-                wgpuRenderPassEncoderDrawIndexed(grp, (uint32_t)m->index_count, (uint32_t)m->cam_count, 0u, 0, (uint32_t)m->cam_first);
-                s->stat_draws += 1u;
+                const uint64_t plain = m->cam_count - m->cut_count;
+                if (plain > 0u) {
+                    if (use_tex2) {
+                        wgpuRenderPassEncoderSetBindGroup(grp, 2u,
+                            m->has_tex_config ? m->tex_bg : s->tex_bg_dummy, 0u, NULL);
+                    }
+                    sang_gpu_draw_faces(s, grp, m, use_tex2 ? s->r2_gbuf_tex_pipeline : s->r2_gbuf_pipeline,
+                                        m->cam_first, plain);
+                }
+                if (m->cut_count > 0u) {
+                    wgpuRenderPassEncoderSetBindGroup(grp, 2u, s->cutout_bg, 0u, NULL);
+                    sang_gpu_draw_faces(s, grp, m, s->r2_gbuf_cutout_pipeline, m->cam_first + plain, m->cut_count);
+                }
                 s->stat_instances += m->cam_count;
-                s->stat_indices += m->index_count * m->cam_count;
             }
         }
         // XRAY: second pass of instanced models, inverted depth.
@@ -12397,13 +12495,12 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
     // R2: ONE instanced indexed draw per model type (all its instances,
     // different transforms/tints/poses, in the same draw). frame_ok guarantees
     // that the preparation (buffers + instance upload) succeeded for THIS frame.
-    if (r2_active && s->skin_pipeline) {
+    if (r2_active && s->skin_pipeline[0]) {
         for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
             SangGpuModel *m = &s->models[i];
             if (!m->used || !m->frame_ok || !m->gpu_ready || !m->bg || m->cam_count == 0u) continue;
             // R6: textured forward pipeline + group 2 (model config or dummy).
-            int use_tex2 = tex_active && s->r2_tex_pipeline;
-            wgpuRenderPassEncoderSetPipeline(rp, use_tex2 ? s->r2_tex_pipeline : s->skin_pipeline);
+            int use_tex2 = tex_active && s->r2_tex_pipeline[0];
             wgpuRenderPassEncoderSetBindGroup(rp, 0u, s->skin_frame_bg, 0u, NULL);
             wgpuRenderPassEncoderSetBindGroup(rp, 1u, m->bg, 0u, NULL);
             if (use_tex2) {
@@ -12412,10 +12509,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             }
             wgpuRenderPassEncoderSetIndexBuffer(rp, m->index_buf, WGPUIndexFormat_Uint32, 0u,
                                                 m->index_count * sizeof(uint32_t));
-            wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)m->index_count, (uint32_t)m->cam_count, 0u, 0, (uint32_t)m->cam_first);
-            s->stat_draws += 1u;
+            sang_gpu_draw_faces(s, rp, m, use_tex2 ? s->r2_tex_pipeline : s->skin_pipeline, m->cam_first, m->cam_count);
             s->stat_instances += m->cam_count;
-            s->stat_indices += m->index_count * m->cam_count;
         }
     }
     wgpuRenderPassEncoderEnd(rp);
