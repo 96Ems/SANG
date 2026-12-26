@@ -1,24 +1,24 @@
-// SANG GPU renderer (package sang, FFI C) — première vraie passe 3D GPU du moteur :
-// depth buffer Depth32Float natif, depth test/write, clipping near/far matériel par le
-// rasterizer (positions clip avec w), soumission de meshes indexés (position monde,
-// normale, UV, index matériau) et uniformes caméra.
+// SANG GPU renderer (package sang, FFI C) — first real 3D GPU pass of the engine:
+// depth buffer Depth32Float native, depth test/write, hardware near/far clipping by the
+// rasterizer (clip positions with w), submission of indexed meshes (world position,
+// normal, UV, material index) and camera uniforms.
 //
-// Architecture : ce renderer ne crée NI device NI surface. Il s'attache au host ui via le
-// hook générique `blood_linux_pre_next` (vendor/ui/linux/ui_linux.h) : à chaque frame
-// présentée, le host appelle `sang_gpu_pre_pass` AVANT la passe UI, sur le même
-// WGPUDevice, le même command encoder et la même target view. La passe 3D clear la
-// couleur + le depth puis dessine les meshes ; la passe UI charge ensuite la target
-// (loadOp Load) et compose le HUD par-dessus. Aucun readback CPU ni upload d'image
-// entre les deux passes.
+// Architecture: this renderer creates NEITHER device NOR surface. It attaches to the ui host via the
+// generic hook `blood_linux_pre_next` (vendor/ui/linux/ui_linux.h): at each frame
+// presented, the host calls `sang_gpu_pre_pass` BEFORE the UI pass, on the same
+// WGPUDevice, the same command encoder and the same target view. The 3D pass clears the
+// color + the depth then draws the meshes; the UI pass then loads the target
+// (loadOp Load) and composes the HUD on top. No CPU readback nor image upload
+// between the two passes.
 //
-// Limites R1 assumées : un seul renderer par processus (singleton) ; pas de
-// transparency blending (sortie opaque) ; pas de culling configuré (cullMode None,
-// les faces arrière sont ombrées avec la normale inversée) ; shading diffus +
-// émissif + terme spéculaire approché (metallic/roughness circulent jusqu'au shader)
-// — le PBR complet, les ombres, le glow et le HDR/bloom sont hors lot R1.
-// Le cycle de vie exige sang_gpu_detach() AVANT la fermeture du host (les objets GPU
-// sont créés sur le device du host).
-// _POSIX_C_SOURCE pour nanosleep/timespec (readback timestamps R4B, chemin WGPU).
+// Assumed R1 limits: a single renderer per process (singleton); no
+// transparency blending (opaque output); no configured culling (cullMode None,
+// back faces are shaded with the inverted normal); diffuse shading +
+// emissive + approximated specular term (metallic/roughness flow up to the shader)
+// — full PBR, shadows, glow and HDR/bloom are out of the R1 lot.
+// The life cycle requires sang_gpu_detach() BEFORE closing the host (the GPU objects
+// are created on the host device).
+// _POSIX_C_SOURCE for nanosleep/timespec (readback timestamps R4B, WGPU path).
 #define _POSIX_C_SOURCE 199309L
 #include <math.h>
 #include <stdatomic.h>
@@ -44,31 +44,31 @@
 #endif
 
 // ---------------------------------------------------------------------------
-// Hook générique du host ui. Définition autoritaire : vendor/ui/linux/ui_linux.h
-// (UiLinuxPrePass + blood_linux_pre_next). Déclaré ici pour que le build du package
-// sang ne dépende pas de la disposition des includes vendor ; un test sang vérifie
-// que cette déclaration reste identique à l'en-tête du host.
+// Generic hook of the ui host. Authoritative definition: vendor/ui/linux/ui_linux.h
+// (UiLinuxPrePass + blood_linux_pre_next). Declared here so that the package build
+// sang does not depend on the layout of vendor includes; a sang test checks
+// that this declaration stays identical to the host header.
 // ---------------------------------------------------------------------------
 typedef void (*SangUiLinuxPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,
                                      uint32_t width, uint32_t height, uint32_t target_format);
 extern uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx);
 
-// Fonctions PURES de sang/gpu_textures.c (décodage PNG/JPEG réel via
-// libpng/libjpeg, conversion sRGB, mipmaps) — déclarées ici pour que le
-// renderer les appelle sans inclure d'en-tête dédié.
+// PURE functions of sang/gpu_textures.c (real PNG/JPEG decoding via
+// libpng/libjpeg, sRGB conversion, mipmaps) — declared here so that the
+// renderer calls them without including a dedicated header.
 uint64_t sang_gpu_tex_probe(const uint8_t *bytes, uint64_t len, uint64_t *out_info, uint64_t out_cap);
 uint64_t sang_gpu_tex_decode(const uint8_t *bytes, uint64_t len, uint8_t *out_rgba, uint64_t cap,
                              uint64_t declared_format, uint64_t *out_info, uint64_t out_cap);
 uint64_t sang_gpu_tex_mip_levels(uint64_t w, uint64_t h);
 uint64_t sang_gpu_tex_generate_mip(const uint8_t *src, uint64_t src_len, uint64_t src_w, uint64_t src_h,
                                    uint8_t *dst, uint64_t dst_cap);
-// R6 R2 : miroir du plafond de sang/gpu_textures.c (unités séparées, pas
-// d'en-tête partagé) — 64 MiB level0, dimensions ≤ 4096 (voir gpu_textures.c).
+// R6 R2: mirror of the cap of sang/gpu_textures.c (separate units, no
+// shared header) — 64 MiB level0, dimensions ≤ 4096 (see gpu_textures.c).
 #define SANG_TEX_MAX_LEVEL0_BYTES (64uLL * 1024u * 1024u)
 
 // ---------------------------------------------------------------------------
-// Types partagés avec Blood (@repr(C) dans sang/gpu.blood). Tailles vérifiées par
-// _Static_assert et par les tests de layout Blood (sang_gpu_debug_read_*).
+// Types shared with Blood (@repr(C) in sang/gpu.blood). Sizes verified by
+// _Static_assert and by the Blood layout tests (sang_gpu_debug_read_*).
 // ---------------------------------------------------------------------------
 typedef struct { float x, y, z; } SangVec3; // 12 octets, align 4
 typedef struct { float x, y; } SangVec2;    // 8 octets, align 4
@@ -81,8 +81,8 @@ typedef struct {
 } SangGpuVertex;             // 36 octets
 
 typedef struct {
-    float base_color[4]; // 0..16  (linéaire RGBA)
-    float emissive[4];   // 16..32 (linéaire RGBA)
+    float base_color[4]; // 0..16  (linear RGBA)
+    float emissive[4];   // 16..32 (linear RGBA)
     float metallic;      // 32
     float roughness;     // 36
     float pad0;          // 40
@@ -92,8 +92,8 @@ typedef struct {
 typedef struct {
     float view_proj[16];  // 0..64   mat4x4 column-major (layout math.Mat4)
     float eye[4];         // 64..80  xyz + pad
-    float light_dir[4];   // 80..96  direction VERS la lumière, xyz + pad
-    float clear_color[4]; // 96..112 linéaire RGBA
+    float light_dir[4];   // 80..96  direction TOWARD the light, xyz + pad
+    float clear_color[4]; // 96..112 linear RGBA
     float params[4];      // 112..128 x = ambient
 } SangGpuFrame;           // 128 octets
 
@@ -102,15 +102,15 @@ _Static_assert(sizeof(SangGpuMaterial) == 48u, "SangGpuMaterial must stay 48 byt
 _Static_assert(sizeof(SangGpuFrame) == 128u, "SangGpuFrame must stay 128 bytes");
 
 // ---------------------------------------------------------------------------
-// Types R2 (skinning GPU + instancing). Layouts WGSL-natifs : chaque membre
-// tombe à l'offset que WGSL lui donnerait (vec3 align 16, vec4 align 16,
-// mat4x4 align 16), avec padding explicite — JAMAIS de array<vec3> en storage
-// (stride WGSL 16 contre 12 en C). Vérifiés par _Static_assert et relus mot à
-// mot côté Blood via sang_gpu_debug_read_skin_vertex / _model_material.
+// R2 types (GPU skinning + instancing). WGSL-native layouts: each member
+// lands at the offset WGSL would give it (vec3 align 16, vec4 align 16,
+// mat4x4 align 16), with explicit padding — NEVER array<vec3> in storage
+// (WGSL stride 16 against 12 in C). Verified by _Static_assert and reread word by
+// word on the Blood side via sang_gpu_debug_read_skin_vertex / _model_material.
 // ---------------------------------------------------------------------------
 
-// Sommet de bind d'un modèle GPU R2 : 96 octets, layout identique au struct
-// WGSL SkinVertex (vertex pulling en storage, pas d'attributes vertex).
+// Bind vertex of an R2 GPU model: 96 bytes, layout identical to the struct
+// WGSL SkinVertex (vertex pulling in storage, no vertex attributes).
 typedef struct {
     float position[3];       // 0..12
     float pad0;              // 12..16
@@ -123,30 +123,30 @@ typedef struct {
     uint32_t mat_pad[4];     // 80..96  (x = material_index)
 } SangGpuSkinVertex;         // 96 octets
 
-// Matériau d'un modèle R2 : 48 octets. flags bit0 = double_sided.
+// Material of an R2 model: 48 bytes. flags bit0 = double_sided.
 typedef struct {
-    float base_color[4];     // 0..16  (linéaire RGBA)
-    float emissive[4];       // 16..32 (linéaire RGBA)
+    float base_color[4];     // 0..16  (linear RGBA)
+    float emissive[4];       // 16..32 (linear RGBA)
     float metallic;          // 32
     float roughness;         // 36
     uint32_t flags;          // 40     bit0 = double_sided
     uint32_t pad;            // 44
 } SangGpuModelMaterial;      // 48 octets
 
-// Instance R2 : 144 octets. model est appliqué APRÈS le skinning (T*R*S du
-// ModelTransform Blood) ; palette_base indexe la palette globale de joints.
-// fx (R12) : effets par instance, 12 flottants = 3 vec4 WGSL.
+// R2 instance: 144 bytes. model is applied AFTER skinning (T*R*S of the
+// Blood ModelTransform); palette_base indexes the global joint palette.
+// fx (R12): per-instance effects, 12 floats = 3 WGSL vec4.
 //   fx[0..4]  = (mode, cut_y, band_w, grid_freq)
 //   fx[4..8]  = (dark_mix, scan_r, scan_g, scan_b)
 //   fx[8..12] = (edge_r, edge_g, edge_b, pad)
-// mode 0 = aucun effet (défaut memset) ; mode 1 = reconstruction (découpe par
-// hauteur + bande de balayage + grille d aretes, sans transparence).
+// mode 0 = no effect (memset default); mode 1 = reconstruction (cut by
+// height + sweep band + edge grid, without transparency).
 typedef struct {
     float model[16];         // 0..64   mat4 column-major
-    float tint[4];           // 64..80  (linéaire RGBA)
-    uint32_t palette_base;   // 80      première matrice de la palette de CETTE instance
+    float tint[4];           // 64..80  (linear RGBA)
+    uint32_t palette_base;   // 80      first matrix of the palette of THIS instance
     uint32_t pad[3];         // 84..96
-    float fx[12];            // 96..144 effets par instance (0 = aucun)
+    float fx[12];            // 96..144 per-instance effects (0 = none)
 } SangGpuInstance;           // 144 octets
 
 _Static_assert(sizeof(SangGpuSkinVertex) == 96u, "SangGpuSkinVertex must stay 96 bytes");
@@ -162,18 +162,18 @@ _Static_assert(offsetof(SangGpuInstance, tint) == 64u, "instance tint offset");
 _Static_assert(offsetof(SangGpuInstance, palette_base) == 80u, "instance palette_base offset");
 
 // ---------------------------------------------------------------------------
-// Types R3A (lot HDR deferred) : lumières directes configurables + uniforme de
-// la passe deferred. Layouts WGSL-natifs (vec4 align 16), vérifiés par
-// _Static_assert et relus mot à mot côté Blood (sang_gpu_debug_read_light /
+// R3A types (HDR deferred lot): configurable direct lights + uniform of
+// the deferred pass. WGSL-native layouts (vec4 align 16), verified by
+// _Static_assert and reread word by word on the Blood side (sang_gpu_debug_read_light /
 // sang_gpu_debug_hdr_info + tests de layout).
 // ---------------------------------------------------------------------------
 
-// Types de lumière (params.x) :
+// Light types (params.x):
 #define SANG_GPU_LIGHT_POINT 0u
 #define SANG_GPU_LIGHT_DIRECTIONAL 1u
 #define SANG_GPU_LIGHT_SPOT 2u
 
-// Vues debug de la passe deferred (deferred.params.z) :
+// Debug views of the deferred pass (deferred.params.z):
 #define SANG_GPU_DEBUG_FINAL 0u
 #define SANG_GPU_DEBUG_NORMAL 1u
 #define SANG_GPU_DEBUG_ALBEDO 2u
@@ -182,10 +182,10 @@ _Static_assert(offsetof(SangGpuInstance, palette_base) == 80u, "instance palette
 #define SANG_GPU_DEBUG_METALLIC 5u
 #define SANG_GPU_DEBUG_ROUGHNESS 6u
 #define SANG_GPU_DEBUG_DEPTH_ORTHO 7u
-#define SANG_GPU_DEBUG_SHADOW_MAP 8u  // R4A : depth de la shadow map (linéarisée ortho)
-#define SANG_GPU_DEBUG_SHADOW_VIS 9u  // R4A : visibilité PCF du caster recalculée
+#define SANG_GPU_DEBUG_SHADOW_MAP 8u  // R4A: depth of the shadow map (ortho linearized)
+#define SANG_GPU_DEBUG_SHADOW_VIS 9u  // R4A: PCF visibility of the recalculated caster
 
-// R4A : bornes de la taille de shadow map (config bornée, documentée).
+// R4A: bounds of the shadow map size (bounded config, documented).
 #define SANG_GPU_SHADOW_SIZE_DEFAULT 1024u
 #define SANG_GPU_SHADOW_SIZE_MIN 256u
 #define SANG_GPU_SHADOW_SIZE_MAX 4096u
@@ -198,59 +198,59 @@ _Static_assert(offsetof(SangGpuInstance, palette_base) == 80u, "instance palette
 #define SANG_GPU_VOL_CAP 4.0f
 #define SANG_GPU_GBUF_COUNT 3u
 
-// Lumière directe : 64 octets (4 vec4). Conventions :
-//   - directionnel : dir_cone.xyz = direction VERS la lumière (comme R1), pas
-//     d'atténuation ; pos_range ignoré.
-//   - point : pos_range.xyz = position, pos_range.w = range (0 = sans fenêtre) ;
-//     atténuation 1/d² × fenêtre de range lisse.
-//   - spot : comme point + dir_cone.xyz = axe du cône (direction dans laquelle
+// Direct light: 64 bytes (4 vec4). Conventions:
+//   - directional: dir_cone.xyz = direction TOWARD the light (as R1), no
+//     attenuation; pos_range ignored.
+//   - point: pos_range.xyz = position, pos_range.w = range (0 = without window);
+//     attenuation 1/d² × smooth range window.
+//   - spot: as point + dir_cone.xyz = cone axis (direction in which
 //     le spot pointe), dir_cone.w = cos_inner, params.y = cos_outer.
 typedef struct {
     float pos_range[4];       // 0..16
     float dir_cone[4];        // 16..32
-    float color_intensity[4]; // 32..48  rgb linéaire, a = intensité
+    float color_intensity[4]; // 32..48  linear rgb, a = intensity
     float params[4];          // 48..64  x = type, y = cos_outer, z = enabled, w = pad
 } SangGpuLight;               // 64 octets
 
-// Boite d occlusion pour le bake R21 : AABB monde (min/max + pad).
+// Occlusion box for the R21 bake: world AABB (min/max + pad).
 typedef struct {
     float bmin[4];
     float bmax[4];
 } SangGpuBox;                // 32 octets
 
-// Uniforme de la passe deferred : 256 octets (144 R3A + 112 volume R21).
+// Uniform of the deferred pass: 256 bytes (144 R3A + 112 volume R21).
 typedef struct {
     float inv_view_proj[16]; // 0..64    inverse view-projection (reconstruction position monde)
-    float eye[4];            // 64..80   xyz œil + pad
-    float ambient[4];        // 80..96   rgb linéaire + intensité en a (diffus seulement)
-    float clear_color[4];    // 96..112  fond linéaire (pixels sans géométrie, SANS tonemap)
+    float eye[4];            // 64..80   xyz eye + pad
+    float ambient[4];        // 80..96   linear rgb + intensity in a (diffuse only)
+    float clear_color[4];    // 96..112  linear background (pixels without geometry, WITHOUT tonemap)
     float params[4];         // 112..128 x = exposition, y = tonemap (0 = ACES), z = debug_view, w = light_count
-    float params2[4];        // 128..144 x = largeur px, y = hauteur px, z = near, w = far (vues debug depth 3=persp/7=ortho)
+    float params2[4];        // 128..144 x = width px, y = height px, z = near, w = far (debug views depth 3=persp/7=ortho)
     float vol_xform[4];   // 144..160 xyz = origine monde du volume, w = pad (R21)
-    float vol_inv[4];      // 160..176 xyz = 1/taille (x, hauteur, z), w = offset normale anti-fuite
-    float vol_gain[4];     // 176..192 gain live de chaque groupe de lampes
+    float vol_inv[4];      // 160..176 xyz = 1/size (x, height, z), w = anti-leak normal offset
+    float vol_gain[4];     // 176..192 live gain of each lamp group
     float vol_col0[4];     // 192..208 rgb groupe 0, w = wrap (part ambient directionnelle)
     float vol_col1[4];     // 208..224 rgb groupe 1, w = enabled
     float vol_col2[4];     // 224..240 rgb groupe 2, w = pad
     float vol_col3[4];     // 240..256 rgb groupe 3, w = pad
 } SangGpuDeferred;           // 256 octets (144 R3A + 112 R21)
 
-// R4A : params de la shadow map directionnelle (uniform lighting/composite).
-// light_vp est calculée côté Blood (math.Mat4.look_at_rh + orthographic_rh_zo,
-// fonction pure gpu_shadow_light_vp) puis uploadée telle quelle — le C ne
-// duplique JAMAIS la maths de matrice.
-// R4B : params3 ajouté (PCSS) — les 96 premiers octets R4A sont INCHANGÉS
-// (mêmes offsets), seule la taille passe de 96 à 112 octets.
+// R4A: params of the directional shadow map (uniform lighting/composite).
+// light_vp is computed on the Blood side (math.Mat4.look_at_rh + orthographic_rh_zo,
+// pure function gpu_shadow_light_vp) then uploaded as is — the C does
+// NEVER duplicate the matrix math.
+// R4B: params3 added (PCSS) — the first 96 R4A bytes are UNCHANGED
+// (same offsets), only the size goes from 96 to 112 bytes.
 typedef struct {
     float light_vp[16];   // 0..64   mat4 column-major (layout math.Mat4)
     float params[4];      // 64..80  x = biais constant, y = normal_offset monde,
                           //          z = texel_size (1/taille), w = enabled (frame)
-    float params2[4];     // 80..96  x = near lumière, y = far lumière,
+    float params2[4];     // 80..96  x = near light, y = far light,
                           //          z = index caster (float), w = taille (float)
     float params3[4];     // 96..112 R4B PCSS : x = mode (0=PCF R4A, 1=PCSS),
-                          //          y = softness (pénombre monde / distance
-                          //          receiver↔blocker), z = monde_par_texel
-                          //          (2·half_extents/taille, précalculé Blood),
+                          //          y = softness (world penumbra / distance
+                          //          receiver↔blocker), z = world-per-texel
+                          //          (2·half_extents/size, precomputed Blood),
                           //          w = max_radius_texels (min = 1 fixe)
 } SangGpuShadow;          // 112 octets (96 en R4A + 16 params3 R4B)
 
@@ -277,42 +277,42 @@ _Static_assert(offsetof(SangGpuDeferred, vol_col2) == 224u, "deferred vol_col2 o
 _Static_assert(offsetof(SangGpuDeferred, vol_col3) == 240u, "deferred vol_col3 offset (R21)");
 
 // ---------------------------------------------------------------------------
-// Types R5 (bloom HDR dans le pre-pass, DÉSACTIVÉ par défaut) : config stagée
-// côté CPU + uniforme GPU de frame. Layouts WGSL-natifs (vec4 align 16),
-// vérifiés par _Static_assert et relus mot à mot côté Blood
-// (sang_gpu_debug_read_bloom + tests de layout SANS GPU).
+// R5 types (HDR bloom in the pre-pass, DISABLED by default): staged config
+// on the CPU side + frame GPU uniform. WGSL-native layouts (vec4 align 16),
+// verified by _Static_assert and reread word by word on the Blood side
+// (sang_gpu_debug_read_bloom + layout tests WITHOUT GPU).
 //
-// Insertion minimale : le bloom ne tourne QUE dans le chemin HDR deferred
-// (hdr_enabled), entre la passe LIGHTING (hdr_color) et la passe COMPOSITE,
-// et UNIQUEMENT quand bloom_enabled ET vue debug FINAL. Quand il est off,
-// le chemin R3A/R4A/R4B est strictement inchangé : mêmes modules WGSL, mêmes
-// pipelines, mêmes bind groups, mêmes uploads (non-régression byte-à-byte
-// prouvée par SHA-256 dans scripts/verify).
+// Minimal insertion: the bloom runs ONLY in the HDR deferred path
+// (hdr_enabled), between the LIGHTING pass (hdr_color) and the COMPOSITE pass,
+// and ONLY when bloom_enabled AND debug view FINAL. When it is off,
+// the R3A/R4A/R4B path is strictly unchanged: same WGSL modules, same
+// pipelines, same bind groups, same uploads (no-regression byte-to-byte
+// proven by SHA-256 in scripts/verify).
 // ---------------------------------------------------------------------------
 
-// Bornes de la config bloom (bornée, documentée).
+// Bounds of the bloom config (bounded, documented).
 #define SANG_GPU_BLOOM_RADIUS_MIN 1.0f
 #define SANG_GPU_BLOOM_RADIUS_MAX 8.0f
 
-// Config bloom stagée côté CPU : 32 octets (2 vec4).
+// Bloom config staged on the CPU side: 32 bytes (2 vec4).
 //   params  : x = seuil (threshold), y = knee (adoucissement du seuil),
-//             z = intensité du glow, w = pad (enabled vit dans bloom_enabled)
-//   params2 : x = poids de l'échelle demi-résolution, y = poids de l'échelle
-//             quart de résolution, z = rayon du flou demi (texels, entier),
+//             z = glow intensity, w = pad (enabled lives in bloom_enabled)
+//   params2: x = weight of the half-resolution scale, y = weight of the scale
+//             quarter resolution, z = radius of the half blur (texels, integer),
 //             w = rayon du flou quart (texels, entier)
 typedef struct {
     float params[4];   // 0..16
     float params2[4];  // 16..32
 } SangGpuBloom;         // 32 octets
 
-// Uniforme GPU de la frame bloom : 64 octets (4 vec4), construit à CHAQUE
-// frame depuis SangGpuBloom + les dimensions courantes. UNE seule écriture
-// par frame (les queue writes sont ordonnés AVANT la soumission du command
-// buffer — jamais entre deux passes du même encoder) : direction H/V et
-// échelle demi/quart sont donc des entry points WGSL distincts, pas des
-// uniformes re-écrits entre passes.
-//   params  : x = seuil, y = knee, z = intensité, w = enabled (1.0)
-//   params2 : x = poids demi, y = poids quart, z = largeur px, w = hauteur px
+// GPU uniform of the bloom frame: 64 bytes (4 vec4), built EVERY
+// frame from SangGpuBloom + the current dimensions. ONE single write
+// per frame (the queue writes are ordered BEFORE the submission of the command
+// buffer — never between two passes of the same encoder): H/V direction and
+// half/quarter scale are thus distinct WGSL entry points, not
+// uniforms rewritten between passes.
+//   params  : x = threshold, y = knee, z = intensity, w = enabled (1.0)
+//   params2: x = half weight, y = quarter weight, z = width px, w = height px
 //   params3 : x = demi_w, y = demi_h, z = quart_w, w = quart_h
 //   params4 : x = rayon demi (texels), y = rayon quart (texels), z/w = pad
 typedef struct {
@@ -326,33 +326,33 @@ _Static_assert(sizeof(SangGpuBloom) == 32u, "SangGpuBloom must stay 32 bytes");
 _Static_assert(sizeof(SangGpuBloomFrame) == 64u, "SangGpuBloomFrame must stay 64 bytes");
 
 // ---------------------------------------------------------------------------
-// Types R7 (environnement analytique / détail procédural / brouillard) :
-// DÉSACTIVÉS par défaut (flags = 0 → chemin R1..R6 strictement inchangé).
-// Uniforme unique SangGpuEnv (13 vec4 = 208 octets, align 16) partagé entre le
-// pipeline geometry R1 (détail + wetness dans fs_gbuffer) et le pipeline
-// lighting étendu (IBL analytique, direction de vue ortho, brouillard, AO).
+// R7 types (analytic environment / procedural detail / fog):
+// DISABLED by default (flags = 0 → R1..R6 path strictly unchanged).
+// Single uniform SangGpuEnv (13 vec4 = 208 bytes, align 16) shared between the
+// R1 geometry pipeline (detail + wetness in fs_gbuffer) and the
+// extended lighting (analytic IBL, ortho view direction, fog, AO).
 // ---------------------------------------------------------------------------
 
 // Bits de SangGpuEnv.flags[0] :
-#define SANG_GPU_ENV_FLAG_ENV 1u       // IBL analytique (ciel/horizon/sol + néon)
-#define SANG_GPU_ENV_FLAG_DETAIL 2u    // détail procédural triplanaire (R1)
-#define SANG_GPU_ENV_FLAG_WET 4u       // flaques (wetness) sur faces vers le haut
-#define SANG_GPU_ENV_FLAG_FOG 8u       // brouillard distance + hauteur
-#define SANG_GPU_ENV_FLAG_VIEWDIR 16u  // direction de vue constante (ortho)
+#define SANG_GPU_ENV_FLAG_ENV 1u       // analytic IBL (sky/horizon/ground + neon)
+#define SANG_GPU_ENV_FLAG_DETAIL 2u    // triplanar procedural detail (R1)
+#define SANG_GPU_ENV_FLAG_WET 4u       // puddles (wetness) on upward faces
+#define SANG_GPU_ENV_FLAG_FOG 8u       // distance fog + height
+#define SANG_GPU_ENV_FLAG_VIEWDIR 16u  // constant view direction (ortho)
 #define SANG_GPU_ENV_FLAG_SSAO 32u     // interne C : applique l'AO au terme ambiant/IBL
-#define SANG_GPU_ENV_FLAG_NEON 64u     // bande néon analytique
+#define SANG_GPU_ENV_FLAG_NEON 64u     // analytic neon band
 
-// Bornes validées côté Blood (setters) et C.
+// Bounds validated on the Blood side (setters) and C.
 #define SANG_GPU_ENV_DETAIL_SCALE_MIN 0.0001f
 
-// Uniforme R7 (208 octets). Layout WGSL-natif (vec4 align 16), vérifié par
+// R7 uniform (208 bytes). WGSL-native layout (vec4 align 16), verified by
 // _Static_assert + tests de layout (sang_gpu_debug_read_env).
 typedef struct {
-    float sky[4];          // 0..16    rgb linéaire + pad
-    float horizon[4];      // 16..32   rgb linéaire + pad
-    float ground[4];       // 32..48   rgb linéaire + pad
-    float neon_color[4];   // 48..64   rgb linéaire + pad
-    float neon_dir[4];     // 64..80   x,z = direction horizontale normalisée ; y = netteté ; w = actif (0/1)
+    float sky[4];          // 0..16    linear rgb + pad
+    float horizon[4];      // 16..32   linear rgb + pad
+    float ground[4];       // 32..48   linear rgb + pad
+    float neon_color[4];   // 48..64   linear rgb + pad
+    float neon_dir[4];     // 64..80   x,z = normalized horizontal direction; y = sharpness; w = active (0/1)
     float env_params[4];   // 80..96   x = intensité env ; y = intensité néon ; z,w pad
     float view_dir[4];     // 96..112  xyz = direction VERS l'observateur ; w = mode directionnel (0/1)
     float detail[4];       // 112..128 x = force albedo ; y = force roughness ; z = force normale ; w = échelle
