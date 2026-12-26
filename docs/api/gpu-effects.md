@@ -476,7 +476,7 @@ byte-identical).
   added BEFORE exposure/tonemap. **Linear clamp** sampler on filterable
   `RGBA16Float` (RGBA32Float fallback: non-filtering nearest sampler,
   documented). Intensity via `gpu_bloom_set_params`, **radius**
-  `gpu_bloom_set_pyramid_radius` [0.25, 4.0] (out-of-bounds ignored).
+  `gpu_bloom_set_pyramid_radius` — radius bounded to 0.25..4.0, out-of-bounds ignored.
   9 passes (+9 draws) +16 B uniform; CLASSIC mode unchanged (6 passes,
   +64 B).
 - **FXAA**: after tonemap, **before the UI pass**: the extended composite
@@ -1004,3 +1004,13 @@ indexed draw per instanced model, fragments limited to hidden areas. Mode
 7 is reserved for the scan; modes 0 (none) and 1 (reconstruction) are
 unchanged. Tests: `gpu_xray_tests.blood` (packing, bounds); the GPU proof
 lives in the game captures.
+### Upscale mode (new, post-base addition)
+
+The following functions were added after the base SHA `6a1207b` and are
+documented here ahead of the original API.md update:
+
+| Item | Signature |
+|---|---|
+| `gpu_set_upscale_mode` | `(m: u32) needs { GpuHost }` — upscale filter mode: 0 = linear, 1 = sharpness (5 taps). Generic, applies to the render-scale reduction pass. |
+| `gpu_internal_width` | `() -> u64 needs { GpuHost }` — actual internal width rendered at the last pre_pass (differs from native when render scale != 1.0). |
+| `gpu_internal_height` | `() -> u64 needs { GpuHost }` — actual internal height rendered at the last pre_pass. |

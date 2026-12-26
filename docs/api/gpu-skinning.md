@@ -189,7 +189,7 @@ packed and the baseColorTexture is resolved/uploaded/bound — without the
 flag, the documented fallback to the default color remains (**no texture
 parity claimed** outside the flag); single-sided by default; alpha out
 of scope; resize VP caller (unchanged); assets do not share the same
-unit (Fox exported ~75 units tall / ~141 long vs Cyborg ~2) — the viewer
+unit (Fox exported ~75 units tall / ~141 units in length vs Cyborg ~2) — the viewer
 lineup normalizes sizes **by height** via `ModelTransform.scale`
 (applied after skinning), it is a proof staging, not a game rule.
 
