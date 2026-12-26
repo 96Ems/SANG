@@ -4747,22 +4747,22 @@ void sang_gpu_begin_frame(void) {
     g_sang.mesh_count = 0u;
     // R2: resets the instances and staged palettes. UNLIKE the
     // R1 submission, the pass does NOT consume the R2 instances (otherwise the debug
-    // readback après present ne retrouverait plus la frame dessinée) : le chemin
-    // R2 EXIGE un begin_frame par frame — documenté dans sang/gpu_skin.blood.
+    // readback after present would no longer find the drawn frame): the path
+    // R2 REQUIRES a begin_frame per frame — documented in sang/gpu_skin.blood.
     for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
         g_sang.models[i].instance_count = 0u;
         g_sang.models[i].has_xray = 0;
     }
     g_sang.palette_count = 0u;
-    // R9 : soumissions FX consommées par frame (comme R1).
+    // R9: FX submissions consumed per frame (like R1).
     sang_gpu_fx_clear_staging(&g_sang);
 }
 
-// Reset complet de l'état CPU (soumission, uniformes, matériaux, compteurs) ;
-// libère aussi les modèles R2 (copies CPU et buffers GPU). Sans effet sur les
-// autres objets GPU déjà créés ni sur l'attache. Surtout pour les tests.
-// Note : sang_gpu_init_state ne memsets que lors du tout premier appel, où rien
-// n'est encore attaché ni créé — rien à préserver dans ce cas.
+// Full reset of the CPU state (submission, uniforms, materials, counters);
+// also frees the R2 models (CPU copies and GPU buffers). No effect on the
+// other GPU objects already created nor on the attach. Mainly for tests.
+// Note: sang_gpu_init_state only memsets at the very first call, where nothing
+// is yet attached nor created — nothing to preserve in that case.
 void sang_gpu_reset(void) {
     sang_gpu_init_state(&g_sang);
     g_sang.vert_count = 0u;
@@ -4784,7 +4784,7 @@ void sang_gpu_reset(void) {
     g_sang.hdr_enabled = 0;
     g_sang.light_count = 0u;
     g_sang.last_error = SANG_GPU_ERR_NONE;
-    // R2 : libère tous les modèles et remet les compteurs à zéro.
+    // R2: frees all models and resets the counters to zero.
     for (uint64_t i = 0u; i < SANG_GPU_MAX_MODELS; i++) {
         sang_gpu_free_model_slot(&g_sang.models[i]);
     }
@@ -4795,7 +4795,7 @@ void sang_gpu_reset(void) {
     g_sang.stat_indices = 0u;
     g_sang.stat_bytes_frame = 0u;
     g_sang.stat_bytes_static = 0u;
-    // R6 : libère toutes les textures et la config de slots R1.
+    // R6: frees all textures and the R1 slot config.
     for (uint64_t i = 0u; i < SANG_GPU_MAX_TEXTURES; i++) {
         SangGpuTexture *t = &g_sang.textures[i];
         if (!t->used) continue;
@@ -4845,8 +4845,8 @@ void sang_gpu_set_ambient(float ambient) {
     g_sang.frame.params[0] = isfinite(ambient) ? ambient : 0.35f;
 }
 
-// R11 : horloge visuelle globale pour les modes de lueur R2 (BREATHE/FLOW/
-// OVERDRIVE). Stockée dans frame.params.z (libre dans les shaders R1/R2).
+// R11: global visual clock for the R2 glow modes (BREATHE/FLOW/
+// OVERDRIVE). Stored in frame.params.z (free in the R1/R2 shaders).
 void sang_gpu_set_visual_time(float t) {
     if (!isfinite(t)) { g_sang.frame.params[2] = 0.0f; return; }
     double d = fmod((double)t, 3600.0);
@@ -4907,9 +4907,9 @@ uint64_t sang_gpu_submit_mesh(const SangGpuVertex *verts, uint64_t vert_count,
     uint32_t base = (uint32_t)g_sang.vert_count;
     for (uint64_t i = 0u; i < vert_count; i++) {
         SangGpuVertex v = verts[i];
-        // Pas de clamp CPU de material_index : le shader le borne contre le compte
-        // réel de la table (frame.params.y), quel que soit l'ordre set_materials /
-        // submit_mesh. Seul le stamp explicite remplace la valeur des vertices.
+        // No CPU clamp of material_index: the shader bounds it against the count
+        // real of the table (frame.params.y), whatever the order set_materials /
+        // submit_mesh. Only the explicit stamp replaces the value of vertices.
         if (material_index != SANG_GPU_KEEP_MATERIAL) v.material_index = material_index;
         g_sang.verts[g_sang.vert_count + i] = v;
     }
@@ -4924,9 +4924,9 @@ uint64_t sang_gpu_submit_mesh(const SangGpuVertex *verts, uint64_t vert_count,
     return 1uLL;
 }
 
-// Stats de la frame courante + compteurs globaux, pour les tests sans GPU :
-// out[0]=vertices, out[1]=indices, out[2]=meshes, out[3]=matériaux,
-// out[4]=frames rendues par la passe GPU, out[5]=gpu_ready.
+// Stats of the current frame + global counters, for tests without GPU:
+// out[0]=vertices, out[1]=indices, out[2]=meshes, out[3]=materials,
+// out[4]=frames rendered by the GPU pass, out[5]=gpu_ready.
 uint64_t sang_gpu_frame_stats(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 6uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     out[0] = g_sang.vert_count;
@@ -4946,9 +4946,9 @@ uint64_t sang_gpu_last_error(void) {
     return g_sang.last_error;
 }
 
-// Lectures de debug pour les tests de layout Blood (aucun GPU requis) : rendent
-// les mots u32 bruts du vertex/matériau stocké (un float par mot u64, bits dans
-// les 32 bits bas), prouvant que le layout @repr(C) Blood correspond octet pour
+// Debug reads for the Blood layout tests (no GPU required): return
+// the raw u32 words of the stored vertex/material (one float per u64 word, bits in
+// the low 32 bits), proving that the Blood @repr(C) layout matches byte for
 // octet au layout C.
 static uint64_t sang_f32_word(float f) {
     uint32_t u = 0u;
@@ -4983,14 +4983,14 @@ uint64_t sang_gpu_debug_read_material(uint64_t i, uint64_t *out, uint64_t out_ca
     return 12uLL;
 }
 
-// Index rebasé stocké d'index `i` (prouve le rebasing des indices locaux au mesh).
+// Stored rebased index of index `i` (proves the rebasing of indices local to the mesh).
 uint64_t sang_gpu_debug_read_index(uint64_t i) {
     if (i >= g_sang.index_count) return UINT64_MAX;
     return (uint64_t)g_sang.indices[i];
 }
 
-// Mots u32 bruts des uniformes frame (32 mots = 128 octets, un float par mot) :
-// prouve le packing column-major de la view-projection et la place de chaque
+// Raw u32 words of the frame uniforms (32 words = 128 bytes, one float per word):
+// proves the column-major packing of the view-projection and the place of each
 // uniforme.
 uint64_t sang_gpu_debug_read_frame(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 32uLL) return 0uLL;
@@ -5000,8 +5000,8 @@ uint64_t sang_gpu_debug_read_frame(uint64_t *out, uint64_t out_cap) {
 }
 
 // ---------------------------------------------------------------------------
-// R3A — mode HDR deferred : activation, lumières, paramètres deferred, debug.
-// Les setters CPU fonctionnent SANS GPU (staging relu par les debug_*).
+// R3A — HDR deferred mode: activation, lights, deferred parameters, debug.
+// The CPU setters work WITHOUT GPU (staging reread by the debug_*).
 // ---------------------------------------------------------------------------
 
 void sang_gpu_set_hdr_enabled(uint64_t enabled) {
@@ -5029,9 +5029,9 @@ void sang_gpu_set_exposure(float e) {
 }
 
 void sang_gpu_set_clip_planes(float near_plane, float far_plane) {
-    // Utilisé UNIQUEMENT par la vue debug depth (linéarisation de z_ndc).
-    // Borné pour éviter une division dégénérée dans le shader ; sans effet
-    // sur le lighting (qui ne reconstruct pas la position depuis la depth).
+    // Used ONLY by the debug depth view (linearization of z_ndc).
+    // Bounded to avoid a degenerate division in the shader; no effect
+    // on the lighting (which does not reconstruct the position from the depth).
     if (!isfinite(near_plane) || !isfinite(far_plane)) return;
     if (!(near_plane > 0.0f) || !(far_plane > near_plane)) return;
     g_sang.deferred.params2[2] = near_plane;
@@ -5039,8 +5039,8 @@ void sang_gpu_set_clip_planes(float near_plane, float far_plane) {
 }
 
 // ---------------------------------------------------------------------------
-// R4A — shadow map directionnelle : API CPU (état stagé, relu mot à mot par
-// sang_gpu_debug_read_shadow pour les tests de layout SANS GPU).
+// R4A — directional shadow map: CPU API (staged state, reread word by word by
+// sang_gpu_debug_read_shadow for the layout tests WITHOUT GPU).
 // ---------------------------------------------------------------------------
 
 void sang_gpu_set_shadow_enabled(uint64_t on) {
@@ -5048,14 +5048,14 @@ void sang_gpu_set_shadow_enabled(uint64_t on) {
 }
 
 void sang_gpu_set_shadow_caster(uint64_t index) {
-    // Validé à la frame : doit désigner une lumière DIRECTIONNELLE existante,
-    // sinon la passe shadow est sautée (fail-closed documenté).
+    // Validated at the frame: must designate an existing DIRECTIONAL light,
+    // otherwise the shadow pass is skipped (documented fail-closed).
     g_sang.shadow_caster = index;
 }
 
 void sang_gpu_set_shadow_light_vp(const float *m, uint64_t n) {
-    // light_vp calculée côté Blood (gpu_shadow_light_vp, pur) — le C ne
-    // duplique pas la maths de matrice.
+    // light_vp computed on the Blood side (gpu_shadow_light_vp, pure) — the C does
+    // not duplicate the matrix maths.
     if (!m || n != 16uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     memcpy(g_sang.shadow.light_vp, m, 16u * sizeof(float));
 }
@@ -5071,24 +5071,24 @@ void sang_gpu_set_shadow_params(float bias, float normal_offset, float near_plan
 }
 
 void sang_gpu_set_shadow_size(uint64_t size) {
-    // Borné : hors bornes la demande est ignorée (défaut conservé).
+    // Bounded: out-of-bounds requests are ignored (default kept).
     if (size < (uint64_t)SANG_GPU_SHADOW_SIZE_MIN || size > (uint64_t)SANG_GPU_SHADOW_SIZE_MAX) return;
     g_sang.shadow_size = size;
 }
 
-// R4B — mode de filtrage shadow : 0 = PCF 3×3 (défaut R4A inchangé),
-// 1 = PCSS (blocker search + pénombre orthographique + rayon variable).
-// Toute autre valeur retombe sur PCF (défaut sûr).
+// R4B — shadow filtering mode: 0 = PCF 3×3 (R4A default unchanged),
+// 1 = PCSS (blocker search + orthographic penumbra + variable radius).
+// Any other value falls back to PCF (safe default).
 void sang_gpu_set_shadow_mode(uint64_t mode) {
     g_sang.shadow.params3[0] = (mode == 1uLL) ? 1.0f : 0.0f;
 }
 
-// R4B — réglages PCSS : softness (largeur de pénombre monde par unité de
-// distance receiver↔blocker le long de la dir lumière ; softness =
-// tan(demi-angle source)), monde_par_texel (largeur monde couverte par 1 texel de shadow map
-// = 2·half_extents/taille, PRÉCALCULÉ côté appelant), max_radius_texels
-// (borne sup du rayon de filtrage ; min = 1 texel fixe, contact net).
-// Entrées non finies ou dégénérées ignorées (défauts conservés).
+// R4B — PCSS settings: softness (width of world penumbra per unit of
+// distance receiver↔blocker along the light dir; softness =
+// tan(half-angle source)), world-per-texel (world width covered by 1 shadow map texel
+// = 2·half_extents/size, PRECOMPUTED on the caller side), max_radius_texels
+// (upper bound of the filtering radius; min = 1 fixed texel, sharp contact).
+// Inputs not finite or degenerate ignored (defaults kept).
 void sang_gpu_set_shadow_pcss(float softness, float monde_par_texel, float max_radius_texels) {
     if (!isfinite(softness) || !isfinite(monde_par_texel) || !isfinite(max_radius_texels)) return;
     if (softness < 0.0f || !(monde_par_texel > 0.0f) || max_radius_texels < 1.0f) return;
@@ -5097,12 +5097,12 @@ void sang_gpu_set_shadow_pcss(float softness, float monde_par_texel, float max_r
     g_sang.shadow.params3[3] = max_radius_texels;
 }
 
-// Mots u32 bruts de l'état shadow stagé — prouve le layout Blood ↔ C SANS GPU.
-// R4A (27 mots, positions PRÉSERVÉES en R4B) : out[0..15] = light_vp,
+// Raw u32 words of the staged shadow state — proves the Blood ↔ C layout WITHOUT GPU.
+// R4A (27 words, positions PRESERVED in R4B): out[0..15] = light_vp,
 // out[16..19] = params, out[20..23] = params2, out[24] = enabled,
 // out[25] = caster, out[26] = size.
-// R4B (4 mots ajoutés À LA FIN) : out[27..30] = params3 (mode, softness,
-// monde_par_texel, max_radius_texels). Rend 31.
+// R4B (4 words added AT THE END): out[27..30] = params3 (mode, softness,
+// world-per-texel, max_radius_texels). Returns 31.
 uint64_t sang_gpu_debug_read_shadow(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 31uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     const float *f = (const float *)&g_sang.shadow;
@@ -5114,7 +5114,7 @@ uint64_t sang_gpu_debug_read_shadow(uint64_t *out, uint64_t out_cap) {
     out[24] = (uint64_t)g_sang.shadow_enabled;
     out[25] = g_sang.shadow_caster;
     out[26] = g_sang.shadow_size;
-    // R4B : params3 (4 floats aux offsets 96..112 de SangGpuShadow).
+    // R4B: params3 (4 floats at offsets 96..112 of SangGpuShadow).
     for (uint64_t k = 0u; k < 4uLL; k++) {
         uint32_t w;
         memcpy(&w, &g_sang.shadow.params3[k], 4u);
@@ -5123,10 +5123,10 @@ uint64_t sang_gpu_debug_read_shadow(uint64_t *out, uint64_t out_cap) {
     return 31uLL;
 }
 
-// Stats de la passe shadow SÉPARÉES des draws couleur (jamais cachées dans
+// Shadow pass stats SEPARATE from color draws (never hidden in
 // draw_stats) : out[0] = shadow_draws, out[1] = shadow_indices,
 // out[2] = taille map, out[3] = recreations, out[4] = ready, out[5] = enabled,
-// out[6] = caster, out[7] = last_error (détecte l'échec explicite R4A review).
+// out[6] = caster, out[7] = last_error (detects the explicit R4A review failure).
 // Rend 8.
 uint64_t sang_gpu_shadow_stats(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 8uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
@@ -5147,17 +5147,17 @@ uint64_t sang_gpu_shadow_stats(uint64_t *out, uint64_t out_cap) {
 }
 
 // ---------------------------------------------------------------------------
-// R4B — timestamps GPU à la demande. Mesure les passes 3D du pre-pass HDR
+// R4B — GPU timestamps on demand. Measures the 3D passes of the HDR pre-pass
 // (shadow, G-buffer, lighting, composite + total) via un QuerySet Timestamp.
-// Les writes ont lieu dans l'encoder du pre-pass (features TimestampQuery +
-// InsideEncoders) ; le resolve est encodé en fin de pre-pass. Le READBACK
-// (mapAsync) ne se fait QU'à la demande (sang_gpu_timing_read), APRÈS present,
-// ordered sur la queue — jamais dans les frames normales (pas de stall).
-// Le temps mesuré est le temps GPU des passes 3D, SANS le pass UI ni le
-// present (qui viennent après le pre-pass dans le même encoder).
+// The writes take place in the pre-pass encoder (features TimestampQuery +
+// InsideEncoders); the resolve is encoded at the end of the pre-pass. The READBACK
+// (mapAsync) only happens ON demand (sang_gpu_timing_read), AFTER present,
+// ordered on the queue — never in normal frames (no stall).
+// The measured time is the GPU time of the 3D passes, WITHOUT the UI pass nor the
+// present (which come after the pre-pass in the same encoder).
 // ---------------------------------------------------------------------------
 
-#define SANG_GPU_TIMING_QUERIES 5u // début, après shadow, après G-buffer, après lighting, après composite
+#define SANG_GPU_TIMING_QUERIES 5u // start, after shadow, after G-buffer, after lighting, after composite
 
 #if SANG_GPU_HAS_WGPU
 static void sang_gpu_release_timing(SangGpu *s) {
@@ -5169,7 +5169,7 @@ static void sang_gpu_release_timing(SangGpu *s) {
 
 static int sang_gpu_init_timing(SangGpu *s) {
     if (s->timing_ready) return 1;
-    // supported exige features PRÉSENTES et période NON NULLE (review R4B).
+    // supported requires features PRESENT and period > 0 (R4B review).
     if (!s->timing_supported || !(s->timing_period_ns > 0.0f) || !s->device) {
         s->last_error = SANG_GPU_ERR_TIMING;
         return 0;
@@ -5192,10 +5192,10 @@ static int sang_gpu_init_timing(SangGpu *s) {
 }
 #endif
 
-// Active/désactive l'écriture des timestamps dans le pre-pass. Si demandé
-// alors que le device n'a PAS les features → last_error = SANG_GPU_ERR_TIMING
-// (fail-closed explicite, jamais de temps simulé). L'écriture effective est
-// paresseuse (init_timing au premier pre-pass HDR où c'est activé).
+// Activates/deactivates the writing of timestamps in the pre-pass. If requested
+// while the device does NOT have the features → last_error = SANG_GPU_ERR_TIMING
+// (explicit fail-closed, never simulated time). The effective writing is
+// lazy (init_timing at the first HDR pre-pass where it is activated).
 void sang_gpu_set_timing_enabled(uint64_t on) {
 #if SANG_GPU_HAS_WGPU
     g_sang.timing_enabled = on ? 1 : 0;
@@ -5210,7 +5210,7 @@ void sang_gpu_set_timing_enabled(uint64_t on) {
 
 // Info timestamps : out[0]=supported, out[1]=enabled, out[2]=ready,
 // out[3]=period_ns (bits f32), out[4]=last_valid, out[5..9]=derniers ticks
-// bruts relus (avant ×period). Rend 10. SANS GPU → supported=0.
+// raw reread (before ×period). Returns 10. WITHOUT GPU → supported=0.
 uint64_t sang_gpu_timing_info(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 10uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
 #if SANG_GPU_HAS_WGPU
@@ -5228,9 +5228,9 @@ uint64_t sang_gpu_timing_info(uint64_t *out, uint64_t out_cap) {
     return 10uLL;
 }
 
-// Readback À LA DEMANDE : sang_gpu_timing_read est défini APRÈS les helpers
-// sang_gpu_map_read / sang_map_wait_release (pattern 2-propriétaires éprouvé
-// du fichier) qu'il réutilise — voir plus bas, section « R4B readback ».
+// Readback ON DEMAND: sang_gpu_timing_read is defined AFTER the helpers
+// sang_gpu_map_read / sang_map_wait_release (proven 2-owner pattern
+// of the file) that it reuses — see below, section 'R4B readback'.
 
 void sang_gpu_hdr_set_ambient(const float *v, uint64_t n) {
     if (!v || n < 4uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
@@ -5239,8 +5239,8 @@ void sang_gpu_hdr_set_ambient(const float *v, uint64_t n) {
 
 void sang_gpu_set_debug_view(uint64_t view) {
     // 0..6 = vues G-buffer + FINAL, 7 = depth ortho, 8 = shadow map, 9 =
-    // visibilite PCF (R4A), 10 = contribution du volume de lumiere seul (R21).
-    // La projection depth n'est jamais deduite.
+    // PCF visibility (R4A), 10 = contribution of the light volume alone (R21).
+    // The depth projection is never deduced.
     if (view == 10u) {
         g_sang.deferred.params[2] = 10.0f;
         return;
@@ -5249,25 +5249,25 @@ void sang_gpu_set_debug_view(uint64_t view) {
 }
 
 void sang_gpu_set_tonemap(uint64_t mode) {
-    // R3A : UN seul tonemap implémenté (0 = ACES fitted, Narkowicz). Toute
-    // autre valeur retombe sur ACES — documenté, pas de pseudo-AgX silencieux.
+    // R3A: ONE single tonemap implemented (0 = ACES fitted, Narkowicz). Any
+    // other value falls back to ACES — documented, no silent pseudo-AgX.
     (void)mode;
     g_sang.deferred.params[1] = 0.0f;
 }
 
 // ---------------------------------------------------------------------------
-// R5 — bloom HDR : API CPU (état stagé, relu mot à mot par
-// sang_gpu_debug_read_bloom pour les tests de layout SANS GPU). Le bloom ne
-// produit d'effet QUE dans le chemin HDR deferred, vue debug FINAL ; DÉSACTIVÉ
-// par défaut (tous les chemins existants strictement inchangés sans activation).
+// R5 — HDR bloom: CPU API (staged state, reread word by word by
+// sang_gpu_debug_read_bloom for the layout tests WITHOUT GPU). The bloom does
+// produce an effect ONLY in the HDR deferred path, debug view FINAL; DISABLED
+// by default (all existing paths strictly unchanged without activation).
 // ---------------------------------------------------------------------------
 
 void sang_gpu_set_bloom_enabled(uint64_t on) {
     g_sang.bloom_enabled = on ? 1 : 0;
 }
 
-// Seuil / knee / intensité du glow. Entrées non finies ou négatives ignorées
-// (défauts conservés) — jamais de NaN injecté dans l'uniforme GPU.
+// Threshold / knee / intensity of the glow. Inputs not finite or negative ignored
+// (defaults kept) — never a NaN injected into the GPU uniform.
 void sang_gpu_set_bloom_params(float threshold, float knee, float intensity) {
     if (!isfinite(threshold) || !isfinite(knee) || !isfinite(intensity)) return;
     if (threshold < 0.0f || knee < 0.0f || intensity < 0.0f) return;
@@ -5276,17 +5276,17 @@ void sang_gpu_set_bloom_params(float threshold, float knee, float intensity) {
     g_sang.bloom.params[2] = intensity;
 }
 
-// Poids des deux échelles + rayons du flou (texels, ENTIERS bornés [1, 8]).
-// Mêmes gardes : non fini / négatif / hors bornes → ignoré.
+// Weights of the two scales + blur radii (texels, INTEGERS bounded [1, 8]).
+// Same guards: not finite / negative / out-of-bounds → ignored.
 void sang_gpu_set_bloom_shape(float weight_half, float weight_quarter, float radius_half, float radius_quarter) {
     if (!isfinite(weight_half) || !isfinite(weight_quarter) ||
         !isfinite(radius_half) || !isfinite(radius_quarter)) return;
     if (weight_half < 0.0f || weight_quarter < 0.0f) return;
     if (radius_half < SANG_GPU_BLOOM_RADIUS_MIN || radius_half > SANG_GPU_BLOOM_RADIUS_MAX ||
         radius_quarter < SANG_GPU_BLOOM_RADIUS_MIN || radius_quarter > SANG_GPU_BLOOM_RADIUS_MAX) return;
-    // Le contrat est « rayon entier en texels » : refuser une valeur
-    // fractionnaire au lieu de la tronquer silencieusement dans WGSL.
-    // Le cast est sûr ici car les bornes ci-dessus garantissent 1..8.
+    // The contract is 'integer radius in texels': refuse a value
+    // fractional instead of silently truncating it in WGSL.
+    // The cast is safe here because the bounds above guarantee 1..8.
     if ((float)(uint32_t)radius_half != radius_half ||
         (float)(uint32_t)radius_quarter != radius_quarter) return;
     g_sang.bloom.params2[0] = weight_half;
@@ -5295,8 +5295,8 @@ void sang_gpu_set_bloom_shape(float weight_half, float weight_quarter, float rad
     g_sang.bloom.params2[3] = radius_quarter;
 }
 
-// Mots u32 bruts de la config bloom stagée — prouve le layout Blood ↔ C SANS
-// GPU. out[0..3] = params (seuil, knee, intensité, pad), out[4..7] = params2
+// Raw u32 words of the staged bloom config — proves the Blood ↔ C layout WITHOUT
+// GPU. out[0..3] = params (threshold, knee, intensity, pad), out[4..7] = params2
 // (poids_demi, poids_quart, rayon_demi, rayon_quart), out[8] = enabled,
 // out[9] = ready GPU. Rend 10.
 uint64_t sang_gpu_debug_read_bloom(uint64_t *out, uint64_t out_cap) {
@@ -5311,9 +5311,9 @@ uint64_t sang_gpu_debug_read_bloom(uint64_t *out, uint64_t out_cap) {
 #else
     out[9] = 0uLL;
 #endif
-    // R8 : compatibilité ascendante — les 10 premiers mots sont inchangés ;
-    // quality (0 classique / 1 pyramide) et rayon pyramide s'ajoutent à partir
-    // de out[10]/out[11] quand l'appelant fournit 12 mots.
+    // R8: backward compatibility — the first 10 words are unchanged;
+    // quality (0 classic / 1 pyramid) and pyramid radius are added starting
+    // from out[10]/out[11] when the caller provides 12 words.
     if (out_cap >= 12uLL) {
         out[10] = (uint64_t)g_sang.bloom_quality;
         out[11] = sang_f32_word(g_sang.bloom_pyr_radius);
@@ -5324,9 +5324,9 @@ uint64_t sang_gpu_debug_read_bloom(uint64_t *out, uint64_t out_cap) {
 
 
 // ---------------------------------------------------------------------------
-// R7 — environnement analytique / détail / brouillard (API CPU stagée, relue
-// par sang_gpu_debug_read_env / sang_gpu_env_info pour les tests SANS GPU).
-// Tous les bits sont DÉSACTIVÉS par défaut (reset → flags = 0).
+// R7 — analytic environment / detail / fog (staged CPU API, reread
+// by sang_gpu_debug_read_env / sang_gpu_env_info for the tests WITHOUT GPU).
+// All bits are DISABLED by default (reset → flags = 0).
 // ---------------------------------------------------------------------------
 
 static void sang_gpu_env_sync(SangGpu *s) {
@@ -5348,8 +5348,8 @@ void sang_gpu_set_env_view_directional(uint64_t on) {
     g_sang.env.view_dir[3] = on ? 1.0f : 0.0f;
 }
 
-// 10 flottants : sky.rgb, horizon.rgb, ground.rgb, intensité. Non finis ou
-// négatifs → appel ignoré (défauts conservés). n < 10 → BAD_ARG.
+// 10 floats: sky.rgb, horizon.rgb, ground.rgb, intensity. Not finite or
+// negative → call ignored (defaults kept). n < 10 → BAD_ARG.
 void sang_gpu_set_env_colors(const float *v, uint64_t n) {
     if (!v || n < 10uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     for (int i = 0; i < 10; i++) {
@@ -5363,8 +5363,8 @@ void sang_gpu_set_env_colors(const float *v, uint64_t n) {
     g_sang.env.env_params[0] = v[9];
 }
 
-// 7 flottants : couleur.rgb, dir_x, dir_z, intensité, netteté. La direction
-// horizontale est normalisée (garde : longueur nulle → appel ignoré).
+// 7 floats: color.rgb, dir_x, dir_z, intensity, sharpness. The direction
+// horizontal is normalized (guard: zero length → call ignored).
 void sang_gpu_set_env_neon(const float *v, uint64_t n) {
     if (!v || n < 7uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     for (int i = 0; i < 7; i++) {
@@ -5376,12 +5376,12 @@ void sang_gpu_set_env_neon(const float *v, uint64_t n) {
     for (int i = 0; i < 3; i++) g_sang.env.neon_color[i] = v[i];
     g_sang.env.neon_dir[0] = dx / l;
     g_sang.env.neon_dir[1] = dz / l;
-    g_sang.env.neon_dir[2] = v[6]; // netteté
+    g_sang.env.neon_dir[2] = v[6]; // sharpness
     g_sang.env.neon_dir[3] = 0.0f;
     g_sang.env.env_params[1] = v[5];
 }
 
-// 3 flottants : direction VERS l'observateur (normalisée avec garde).
+// 3 floats: direction TOWARD the observer (normalized with guard).
 void sang_gpu_set_env_view_dir(const float *v, uint64_t n) {
     if (!v || n < 3uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) return;
@@ -5393,7 +5393,7 @@ void sang_gpu_set_env_view_dir(const float *v, uint64_t n) {
 }
 
 // 4 flottants : force albedo [0,1], force roughness [0,1], force normale
-// [0,1], échelle > 0. Tout le lot est ignoré si une valeur est invalide.
+// [0,1], scale > 0. The whole lot is ignored if a value is invalid.
 void sang_gpu_set_env_detail(const float *v, uint64_t n) {
     if (!v || n < 4uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     for (int i = 0; i < 4; i++) {
@@ -5408,7 +5408,7 @@ void sang_gpu_set_env_wetness(float w) {
     g_sang.env.wet[0] = w;
 }
 
-// 4 flottants : rgb linéaire + densité (>= 0). Ignoré si invalide.
+// 4 floats: linear rgb + density (>= 0). Ignored if invalid.
 void sang_gpu_set_env_fog_color(const float *v, uint64_t n) {
     if (!v || n < 4uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     for (int i = 0; i < 4; i++) {
@@ -5417,35 +5417,35 @@ void sang_gpu_set_env_fog_color(const float *v, uint64_t n) {
     for (int i = 0; i < 4; i++) g_sang.env.fog_color[i] = v[i];
 }
 
-// start/end : fin > début (sinon ignoré).
+// start/end: end > start (otherwise ignored).
 void sang_gpu_set_env_fog_span(float start, float end) {
     if (!isfinite(start) || !isfinite(end) || !(end > start)) return;
     g_sang.env.fog_params[0] = start;
     g_sang.env.fog_params[1] = end;
 }
 
-// base = hauteur de référence, falloff > 0 (décroissance verticale).
+// base = reference height, falloff > 0 (vertical decrease).
 void sang_gpu_set_env_fog_height(float base, float falloff) {
     if (!isfinite(base) || !isfinite(falloff) || !(falloff > 0.0f)) return;
     g_sang.env.fog_params[2] = base;
     g_sang.env.fog_params[3] = falloff;
 }
 
-// 3 flottants : point focal (joueur) du brouillard ortho.
+// 3 floats: focal point (player) of the ortho fog.
 void sang_gpu_set_env_fog_focus(const float *v, uint64_t n) {
     if (!v || n < 3uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) return;
     for (int i = 0; i < 3; i++) g_sang.env.fog_focus[i] = v[i];
 }
 
-// Mode de distance du brouillard : 1 = distance horizontale au point focal
-// (caméra orthographique), 0 = distance 3D à l'œil (perspective). Explicite.
+// Fog distance mode: 1 = horizontal distance to the focal point
+// (orthographic camera), 0 = 3D distance to the eye (perspective). Explicit.
 void sang_gpu_set_env_fog_ortho(uint64_t on) {
     g_sang.env.fog_focus[3] = on ? 1.0f : 0.0f;
 }
 
 // 12 mots : flags, env, neon, viewdir, detail, wet, fog, fog_ortho, puis bits
-// des flottants wetness, intensité env, échelle détail, densité fog. Rend 12.
+// of floats wetness, env intensity, detail scale, fog density. Returns 12.
 uint64_t sang_gpu_env_info(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 12uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     uint32_t fl = (uint32_t)g_sang.env_active_flags;
@@ -5466,8 +5466,8 @@ uint64_t sang_gpu_env_info(uint64_t *out, uint64_t out_cap) {
 
 
 // ---------------------------------------------------------------------------
-// R8 — post-process : SSAO, FXAA, étalonnage, dithering, bloom pyramide.
-// Config stagée côté CPU, relue par sang_gpu_post_info / debug_read_post.
+// R8 — post-process: SSAO, FXAA, grading, dithering, pyramid bloom.
+// Config staged on the CPU side, reread by sang_gpu_post_info / debug_read_post.
 // ---------------------------------------------------------------------------
 
 static void sang_gpu_post_toggle(SangGpu *s, uint32_t bit, uint64_t on) {
@@ -5479,7 +5479,7 @@ void sang_gpu_set_post_fxaa_enabled(uint64_t on) { sang_gpu_post_toggle(&g_sang,
 void sang_gpu_set_post_grade_enabled(uint64_t on) { sang_gpu_post_toggle(&g_sang, SANG_GPU_POST_FLAG_GRADE, on); }
 void sang_gpu_set_post_dither_enabled(uint64_t on) { sang_gpu_post_toggle(&g_sang, SANG_GPU_POST_FLAG_DITHER, on); }
 
-// SSAO : rayon monde > 0, intensité >= 0, biais >= 0 (non finis ignorés).
+// SSAO: world radius > 0, intensity >= 0, bias >= 0 (not finite ignored).
 void sang_gpu_set_post_ssao(float radius, float intensity, float bias) {
     if (!isfinite(radius) || !isfinite(intensity) || !isfinite(bias)) return;
     if (!(radius > 0.0f) || intensity < 0.0f || bias < 0.0f) return;
@@ -5493,7 +5493,7 @@ void sang_gpu_set_post_ssao_ortho(uint64_t on) {
     g_sang.post.ssao_ortho = on ? 1 : 0;
 }
 
-// FXAA : seuil de range luma [0,1] et subpix [0,1].
+// FXAA: luma range threshold [0,1] and subpix [0,1].
 void sang_gpu_set_post_fxaa(float threshold, float subpix) {
     if (!isfinite(threshold) || !isfinite(subpix)) return;
     if (threshold < 0.0f || threshold > 1.0f || subpix < 0.0f || subpix > 1.0f) return;
@@ -5501,7 +5501,7 @@ void sang_gpu_set_post_fxaa(float threshold, float subpix) {
     g_sang.post.fxaa_subpix = subpix;
 }
 
-// Étalonnage : contraste > 0, saturation >= 0, vignette [0,1].
+// Grading: contrast > 0, saturation >= 0, vignette [0,1].
 void sang_gpu_set_post_grade(float contrast, float saturation, float vignette) {
     if (!isfinite(contrast) || !isfinite(saturation) || !isfinite(vignette)) return;
     if (!(contrast > 0.0f) || saturation < 0.0f || vignette < 0.0f || vignette > 1.0f) return;
@@ -5510,7 +5510,7 @@ void sang_gpu_set_post_grade(float contrast, float saturation, float vignette) {
     g_sang.post.grade_vignette = vignette;
 }
 
-// 6 flottants : teinte linéaire ajoutée aux ombres (rgb) puis hautes lumières (rgb).
+// 6 floats: linear tint added to shadows (rgb) then highlights (rgb).
 void sang_gpu_set_post_grade_tints(const float *v, uint64_t n) {
     if (!v || n < 6uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     for (int i = 0; i < 6; i++) {
@@ -5528,15 +5528,15 @@ void sang_gpu_set_post_dither(float strength) {
     g_sang.post.dither_strength = strength;
 }
 
-// Bloom : mode qualité explicite (0 = classique 2 échelles R5, 1 = pyramide
-// 5 niveaux R8). Toute autre valeur est ignorée (défaut conservé).
+// Bloom: explicit quality mode (0 = classic 2 scales R5, 1 = pyramid
+// 5 levels R8). Any other value is ignored (default kept).
 void sang_gpu_set_bloom_quality(uint64_t mode) {
     if (mode > 1uLL) return;
     g_sang.bloom_quality = (int)mode;
 }
 
-// Rayon des taps de la pyramide bloom [0.25, 4.0] (entrées hors bornes/non
-// finies ignorées — jamais de troncature).
+// Radius of the pyramid bloom taps [0.25, 4.0] (out-of-bounds/not
+// finite inputs ignored — never truncation).
 void sang_gpu_set_bloom_pyramid_radius(float radius) {
     if (!isfinite(radius)) return;
     if (radius < SANG_GPU_BLOOM_PYR_RADIUS_MIN || radius > SANG_GPU_BLOOM_PYR_RADIUS_MAX) return;
@@ -5566,9 +5566,9 @@ uint64_t sang_gpu_post_info(uint64_t *out, uint64_t out_cap) {
     return 10uLL;
 }
 
-// 20 mots : flags, ortho, puis bits f32 (rayon, intensité, biais, fxaa seuil,
-// subpix, contraste, saturation, vignette, ombres rgb, hautes lumières rgb,
-// dither force). Preuve de config SANS GPU. Rend 20.
+// 20 words: flags, ortho, then f32 bits (radius, intensity, bias, fxaa threshold,
+// subpix, contrast, saturation, vignette, shadows rgb, highlights rgb,
+// dither force). Config proof WITHOUT GPU. Returns 20.
 uint64_t sang_gpu_debug_read_post(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 20uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     const SangGpuPost *p = &g_sang.post;
@@ -5595,9 +5595,9 @@ uint64_t sang_gpu_debug_read_post(uint64_t *out, uint64_t out_cap) {
 
 
 // ---------------------------------------------------------------------------
-// R9 — API FX (particules/rubans/décalques/cutout/silhouette). Validation
-// stricte : non fini/invalide → BAD_ARG (2) sans écriture ; budget → rejet du
-// lot entier + FX_CAPACITY (19) + overflow++; jamais de troncature silencieuse.
+// R9 — FX API (particles/ribbons/decals/cutout/silhouette). Validation
+// strict: not finite/invalid → BAD_ARG (2) without write; budget → rejection of the
+// whole lot + FX_CAPACITY (19) + overflow++; never silent truncation.
 // ---------------------------------------------------------------------------
 
 static int sang_gpu_fx_int_range(float x, int lo, int hi) {
@@ -5815,7 +5815,7 @@ uint64_t sang_gpu_set_fx_cutout_material(uint64_t index, uint64_t on) {
 
 static SangGpuModel *sang_gpu_model_of(uint64_t model_id);
 
-// R9 : opt-in découpe pour un modèle statique persistant (bâtiment/prop).
+// R9: opt-in cutout for a persistent static model (building/prop).
 uint64_t sang_gpu_set_fx_cutout_model(uint64_t model_id, uint64_t on) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
     SangGpuModel *m = sang_gpu_model_of(model_id);
