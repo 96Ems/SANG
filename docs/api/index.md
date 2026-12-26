@@ -1,0 +1,33 @@
+# SANG API Reference
+
+Package `sang`, namespace `sang`, library with no entry point. All items
+below are `pub` in `sang/*.blood`. Internal helpers (`priv`) are not
+documented here.
+
+## Modules
+
+| Module | File | Description |
+|---|---|---|
+| Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, procedural terrain |
+| Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
+| Input & Debug | [input.md](input.md) | Native mouse, picking, interaction, metrics |
+| Assets & Animation | [assets.md](assets.md) | glTF 2.0 loader, clips, skinning, triangle submission, instance transforms |
+| GPU Forward | [gpu-forward.md](gpu-forward.md) | 3D pass, depth buffer, clipping, mesh submission |
+| GPU Skinning | [gpu-skinning.md](gpu-skinning.md) | GPU skinning, instancing, bone mask posing |
+| GPU HDR | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR, tonemapping |
+| GPU Shadows | [gpu-shadows.md](gpu-shadows.md) | Shadow maps, PCF, PCSS, contact shadows, GPU timing |
+| GPU Effects | [gpu-effects.md](gpu-effects.md) | Bloom, environment, post-processing, transparent FX, textures |
+| Audio | [audio.md](audio.md) | Procedural audio, mixer, WAV decoding, adaptive buffer |
+| Viewer & Tools | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, render scale |
+| Complete Reference | [reference.md](reference.md) | Every public item, auto-generated from source |
+| Section Mapping | [MAPPING.md](MAPPING.md) | Original French sections -> new locations |
+
+## Conventions
+
+- **Units**: distances in world units (meters by convention), angles in
+  radians, times in seconds or nanoseconds as indicated, colors in linear
+  space unless marked sRGB.
+- **Errors**: functions that can fail declare `fails { ErrorType }` and
+  return `Result<T, ErrorType>`. Error variants are listed per function.
+- **Call order**: where order matters (e.g. `gpu_begin_frame()` before
+  submissions, `gpu_detach()` before host close), it is stated explicitly.
