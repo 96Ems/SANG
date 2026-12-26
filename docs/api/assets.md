@@ -32,7 +32,7 @@ clip — historical compat, clip 0 at load), `mesh: GlbMeshData`
 (`positions`, `normals`, `joints`, `weights` renormalized, `indices`,
 `vertex_count`, `triangle_count`, **`normals_generated`**).
 
-### Non-indexed primitives and missing normals
+### Primitives without indices and missing normals
 
 - Without `indices` field: sequential indices `0..vertex_count-1` generated;
   `vertex_count` must be a multiple of 3 (TRIANGLES mode), otherwise
