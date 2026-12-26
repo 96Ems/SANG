@@ -863,7 +863,7 @@ typedef struct {
 
     // ---- R3A GPU (HDR deferred) ----
     int hdr_ready;
-    WGPUTextureFormat gbuf_fmt;         // RGBA16Float, fallback RGBA32Float
+    WGPUTextureFormat gbuf_fmt;         // HDR color: RGBA16Float, fallback RGBA32Float
     WGPUTexture gbuf_tex[SANG_GPU_GBUF_COUNT];
     WGPUTextureView gbuf_view[SANG_GPU_GBUF_COUNT];
     uint32_t gbuf_w, gbuf_h;
@@ -1202,6 +1202,14 @@ static int sang_gpu_make_faces(SangGpu *s, WGPUDevice dev, WGPURenderPipelineDes
     return 1;
 }
 
+// Format of G-buffer target `i` (layout: see SANG_GBUF_OUT_WGSL).
+static WGPUTextureFormat sang_gpu_gbuf_format(const SangGpu *s, uint32_t i) {
+    if (i == 0u) return WGPUTextureFormat_RGB10A2Unorm;
+    if (i == 1u) return WGPUTextureFormat_RGBA8UnormSrgb;
+    return wgpuDeviceHasFeature(s->device, WGPUFeatureName_RG11B10UfloatRenderable)
+        ? WGPUTextureFormat_RG11B10Ufloat : s->gbuf_fmt;
+}
+
 static void sang_gpu_release_faces(WGPURenderPipeline p[2]) {
     for (int i = 0; i < 2; i++) {
         if (p[i]) wgpuRenderPipelineRelease(p[i]);
@@ -1275,6 +1283,37 @@ static int sang_gpu_fx_alloc_staging(SangGpu *s);
 // #if so that the build without webgpu headers stays clean under -Werror.
 // ---------------------------------------------------------------------------
 #if SANG_GPU_HAS_WGPU
+// G-buffer layout, 12 bytes per pixel:
+//   g0 RGB10A2Unorm   : octahedral normal (xy), roughness (z), 1 if the normal is set (w)
+//   g1 RGBA8UnormSrgb : base color (rgb), metallic (a)
+//   g2 RG11B10Ufloat  : emissive HDR; the HDR color format on adapters that
+//                       cannot render to RG11B10
+#define SANG_GBUF_OUT_WGSL \
+    "struct GOut {\n" \
+    "    @location(0) g0: vec4<f32>,\n" \
+    "    @location(1) g1: vec4<f32>,\n" \
+    "    @location(2) g2: vec4<f32>,\n" \
+    "};\n" \
+    "fn gbuf_pack(n: vec3<f32>, rough: f32) -> vec4<f32> {\n" \
+    "    let s = abs(n.x) + abs(n.y) + abs(n.z);\n" \
+    "    if (!(s > 0.0)) { return vec4<f32>(0.0, 0.0, rough, 0.0); }\n" \
+    "    var o = n.xy / s;\n" \
+    "    if (n.z < 0.0) {\n" \
+    "        o = (1.0 - abs(o.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), o >= vec2<f32>(0.0));\n" \
+    "    }\n" \
+    "    // 1022 steps: 0 and +-1 are exact, so axis-aligned faces keep their normal.\n" \
+    "    return vec4<f32>((o * 511.0 + 511.0) / 1023.0, rough, 1.0);\n" \
+    "}\n"
+#define SANG_GBUF_UNPACK_WGSL \
+    "fn gbuf_unpack(g: vec4<f32>) -> vec4<f32> {\n" \
+    "    if (g.w < 0.5) { return vec4<f32>(0.0, 0.0, 0.0, g.z); }\n" \
+    "    let o = (g.xy * 1023.0 - 511.0) / 511.0;\n" \
+    "    var n = vec3<f32>(o, 1.0 - abs(o.x) - abs(o.y));\n" \
+    "    let k = max(-n.z, 0.0);\n" \
+    "    n = vec3<f32>(n.xy + select(vec2<f32>(k), vec2<f32>(-k), n.xy >= vec2<f32>(0.0)), n.z);\n" \
+    "    return vec4<f32>(normalize(n), g.z);\n" \
+    "}\n"
+
 static const char SANG_GPU_R1_HEAD_WGSL[] =
     "struct Frame {\n"
     "    view_proj: mat4x4<f32>,\n"
@@ -1355,13 +1394,9 @@ static const char SANG_GPU_R1_FS_WGSL[] =
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
     // R3A: second fragment entry of the R1 module — writes the deferred G-buffer
-    // (3 RGBA16Float targets) instead of shading in forward. Same VS, same
-    // bind groups; R1 materials have no flags (g2.w = 0).
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    // (3 targets, see SANG_GBUF_OUT_WGSL) instead of shading in forward. Same VS, same
+    // bind groups.
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer(in: FIn) -> GOut {\n"
     "    let mat_count = max(u32(frame.params.y), 1u);\n"
@@ -1371,7 +1406,7 @@ static const char SANG_GPU_R1_FS_WGSL[] =
     "    if (nl > 0.0) { n = in.normal / nl; }\n"
     "    if (!in.front) { n = -n; }\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(m.base_color.rgb, clamp(m.metallic, 0.0, 1.0));\n"
     "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
     "    return out;\n"
@@ -1619,11 +1654,7 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     // R3A: second fragment entry of the skin module — writes the deferred G-buffer.
     // Same VS (skinning + instancing), same single-face backface discard and
     // normal flip as fs_main; instance tint applied to base/emissive.
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer(in: FIn) -> GOut {\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
@@ -1637,9 +1668,9 @@ static const char SANG_GPU_SKIN_RENDER_FS_WGSL[] =
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(fxr.glow, f32(m.flags));\n"
+    "    out.g2 = vec4<f32>(fxr.glow, 0.0);\n"
     "    return out;\n"
     "}\n";
 
@@ -1779,11 +1810,7 @@ static const char SANG_GPU_R1_TEX_FS_WGSL[] =
     "        + m.emissive.rgb + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_tex(in: FIn) -> GOut {\n"
     "    let dx = dpdx(in.uv);\n"
@@ -1796,7 +1823,7 @@ static const char SANG_GPU_R1_TEX_FS_WGSL[] =
     "    if (!in.front) { n = -n; }\n"
     "    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(m.base_color.rgb * tex, clamp(m.metallic, 0.0, 1.0));\n"
     "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
     "    return out;\n"
@@ -1840,11 +1867,7 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "        + fxr.glow + vec3<f32>(spec * 0.25);\n"
     "    return vec4<f32>(lit, 1.0);\n"
     "}\n"
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_tex(in: FIn) -> GOut {\n"
     "    let dx = dpdx(in.uv);\n"
@@ -1861,9 +1884,9 @@ static const char SANG_GPU_SKIN_RENDER_TEX_FS_WGSL[] =
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(fxr.glow, f32(m.flags));\n"
+    "    out.g2 = vec4<f32>(fxr.glow, 0.0);\n"
     "    return out;\n"
     "}\n";
 
@@ -2094,6 +2117,7 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "@group(0) @binding(0) var<uniform> def: DefParams;\n"
     "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
     "@group(1) @binding(0) var gb0: texture_2d<f32>;\n"
+    SANG_GBUF_UNPACK_WGSL
     "@group(1) @binding(1) var gb1: texture_2d<f32>;\n"
     "@group(1) @binding(2) var gb2: texture_2d<f32>;\n"
     "@group(1) @binding(3) var gb_depth: texture_depth_2d;\n"
@@ -2190,7 +2214,7 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {\n"
     "        return vec4<f32>(def.clear_color.rgb, 1.0);\n"
     "    }\n"
-    "    let g0 = textureLoad(gb0, coord, 0);\n"
+    "    let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "    let g1 = textureLoad(gb1, coord, 0);\n"
     "    let g2 = textureLoad(gb2, coord, 0);\n"
     "    let depth = textureLoad(gb_depth, coord, 0);\n"
@@ -2299,6 +2323,7 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "@group(0) @binding(0) var<uniform> def: DefParams;\n"
     "@group(1) @binding(0) var hdr_color: texture_2d<f32>;\n"
     "@group(1) @binding(1) var gb0: texture_2d<f32>;\n"
+    SANG_GBUF_UNPACK_WGSL
     "@group(1) @binding(2) var gb1: texture_2d<f32>;\n"
     "@group(1) @binding(3) var gb2: texture_2d<f32>;\n"
     "@group(1) @binding(4) var gb_depth: texture_depth_2d;\n"
@@ -2330,7 +2355,7 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "    }\n"
     "    let debug_view = u32(def.params.z);\n"
     "    if (debug_view == 1u) {\n"
-    "        let g0 = textureLoad(gb0, coord, 0);\n"
+    "        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "        return vec4<f32>(g0.xyz * 0.5 + vec3<f32>(0.5), 1.0);\n"
     "    }\n"
     "    if (debug_view == 2u) {\n"
@@ -2364,7 +2389,7 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     "        return vec4<f32>(vec3<f32>(g1.a), 1.0);\n"
     "    }\n"
     "    if (debug_view == 6u) {\n"
-    "        let g0 = textureLoad(gb0, coord, 0);\n"
+    "        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "        return vec4<f32>(vec3<f32>(g0.a), 1.0);\n"
     "    }\n"
     // R4A view 8: shadow map (light depth linearized ORTHO near/far — the
@@ -2384,7 +2409,7 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
     // the lighting). Background (depth >= 1) = lit (1.0). White if off.
     "    if (debug_view == 9u) {\n"
     "        if (sh.params.w < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
-    "        let g0 = textureLoad(gb0, coord, 0);\n"
+    "        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "        let depth = textureLoad(gb_depth, coord, 0);\n"
     "        if (depth >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
     "        let uv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);\n"
@@ -2831,11 +2856,7 @@ static const char SANG_GPU_R1_DETAIL_BIND2_WGSL[] =
     "@group(2) @binding(0) var<uniform> env: Env;\n";
 
 static const char SANG_GPU_R1_DETAIL_FS_WGSL[] =
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_detail(in: FIn) -> GOut {\n"
     "    let mat_count = max(u32(frame.params.y), 1u);\n"
@@ -2846,18 +2867,14 @@ static const char SANG_GPU_R1_DETAIL_FS_WGSL[] =
     "    if (!in.front) { n = -n; }\n"
     "    let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0));\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));\n"
     "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
     "    return out;\n"
     "}\n";
 
 static const char SANG_GPU_R1_DETAIL_TEX_FS_WGSL[] =
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_detail_tex(in: FIn) -> GOut {\n"
     "    let dx = dpdx(in.uv);\n"
@@ -2872,7 +2889,7 @@ static const char SANG_GPU_R1_DETAIL_TEX_FS_WGSL[] =
     "    let base = m.base_color.rgb * tex;\n"
     "    let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0));\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));\n"
     "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
     "    return out;\n"
@@ -2903,6 +2920,7 @@ static const char SANG_GPU_LIGHTING_EXT_HEAD_WGSL[] =
     "@group(0) @binding(0) var<uniform> def: DefParams;\n"
     "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
     "@group(1) @binding(0) var gb0: texture_2d<f32>;\n"
+    SANG_GBUF_UNPACK_WGSL
     "@group(1) @binding(1) var gb1: texture_2d<f32>;\n"
     "@group(1) @binding(2) var gb2: texture_2d<f32>;\n"
     "@group(1) @binding(3) var gb_depth: texture_depth_2d;\n"
@@ -3004,7 +3022,7 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {\n"
     "        return vec4<f32>(def.clear_color.rgb, 1.0);\n"
     "    }\n"
-    "    let g0 = textureLoad(gb0, coord, 0);\n"
+    "    let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "    let g1 = textureLoad(gb1, coord, 0);\n"
     "    let g2 = textureLoad(gb2, coord, 0);\n"
     "    let depth = textureLoad(gb_depth, coord, 0);\n"
@@ -3129,6 +3147,7 @@ static const char SANG_GPU_SSAO_WGSL[] =
     "@group(0) @binding(0) var<uniform> sp: SsaoFrame;\n"
     "@group(1) @binding(0) var src_tex: texture_2d<f32>;\n"
     "@group(1) @binding(1) var depth_tex: texture_depth_2d;\n"
+    SANG_GBUF_UNPACK_WGSL
     "struct VOut {\n"
     "    @builtin(position) pos: vec4<f32>,\n"
     "};\n"
@@ -3175,7 +3194,7 @@ static const char SANG_GPU_SSAO_WGSL[] =
     "    let full = ssao_full_of(coord);\n"
     "    let depth = textureLoad(depth_tex, full, 0);\n"
     "    if (depth >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
-    "    let g0 = textureLoad(src_tex, full, 0);\n"
+    "    let g0 = gbuf_unpack(textureLoad(src_tex, full, 0));\n"
     "    let n = ssao_norm(g0.xyz);\n"
     "    if (dot(n, n) < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
     "    let uv = vec2<f32>((f32(full.x) + 0.5) / f32(full_w), (f32(full.y) + 0.5) / f32(full_h));\n"
@@ -3542,6 +3561,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "@group(0) @binding(0) var<uniform> def: DefParams;\n"
     "@group(1) @binding(0) var hdr_color: texture_2d<f32>;\n"
     "@group(1) @binding(1) var gb0: texture_2d<f32>;\n"
+    SANG_GBUF_UNPACK_WGSL
     "@group(1) @binding(2) var gb1: texture_2d<f32>;\n"
     "@group(1) @binding(3) var gb2: texture_2d<f32>;\n"
     "@group(1) @binding(4) var gb_depth: texture_depth_2d;\n"
@@ -3602,7 +3622,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "    }\n"
     "    let debug_view = u32(def.params.z);\n"
     "    if (debug_view == 1u) {\n"
-    "        let g0 = textureLoad(gb0, coord, 0);\n"
+    "        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "        return vec4<f32>(g0.xyz * 0.5 + vec3<f32>(0.5), 1.0);\n"
     "    }\n"
     "    if (debug_view == 2u) {\n"
@@ -3632,7 +3652,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "        return vec4<f32>(vec3<f32>(g1.a), 1.0);\n"
     "    }\n"
     "    if (debug_view == 6u) {\n"
-    "        let g0 = textureLoad(gb0, coord, 0);\n"
+    "        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "        return vec4<f32>(vec3<f32>(g0.a), 1.0);\n"
     "    }\n"
     "    if (debug_view == 8u) {\n"
@@ -3648,7 +3668,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "    }\n"
     "    if (debug_view == 9u) {\n"
     "        if (sh.params.w < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
-    "        let g0 = textureLoad(gb0, coord, 0);\n"
+    "        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));\n"
     "        let depth = textureLoad(gb_depth, coord, 0);\n"
     "        if (depth >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }\n"
     "        let uv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);\n"
@@ -4025,18 +4045,14 @@ static const char SANG_GPU_R2_CUTOUT_FS_WGSL[] =
     "    let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);\n"
     "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(n, clamp(m.roughness, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(fxr.glow, f32(m.flags));\n"
+    "    out.g2 = vec4<f32>(fxr.glow, 0.0);\n"
     "    return out;\n"
     "}\n";
 
 static const char SANG_GPU_R1_CUTOUT_FS_WGSL[] =
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_cutout(in: FIn) -> GOut {\n"
     "    fx_cutout_maybe_discard(in.world_pos, in.mat_ix);\n"
@@ -4048,18 +4064,14 @@ static const char SANG_GPU_R1_CUTOUT_FS_WGSL[] =
     "    if (!in.front) { n = -n; }\n"
     "    let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0));\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));\n"
     "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
     "    return out;\n"
     "}\n";
 
 static const char SANG_GPU_R1_CUTOUT_TEX_FS_WGSL[] =
-    "struct GOut {\n"
-    "    @location(0) g0: vec4<f32>,\n"
-    "    @location(1) g1: vec4<f32>,\n"
-    "    @location(2) g2: vec4<f32>,\n"
-    "};\n"
+    SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_cutout_tex(in: FIn) -> GOut {\n"
     "    let dx = dpdx(in.uv);\n"
@@ -4075,7 +4087,7 @@ static const char SANG_GPU_R1_CUTOUT_TEX_FS_WGSL[] =
     "    let base = m.base_color.rgb * tex;\n"
     "    let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0));\n"
     "    var out: GOut;\n"
-    "    out.g0 = vec4<f32>(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
+    "    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0));\n"
     "    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));\n"
     "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
     "    return out;\n"
@@ -8248,7 +8260,7 @@ static int sang_gpu_ensure_detail_tex_pipeline(SangGpu *s) {
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         gtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-        gtargets[i].format = s->gbuf_fmt;
+        gtargets[i].format = sang_gpu_gbuf_format(s, i);
         gtargets[i].writeMask = WGPUColorWriteMask_All;
     }
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -8421,7 +8433,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         gtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-        gtargets[i].format = s->gbuf_fmt;
+        gtargets[i].format = sang_gpu_gbuf_format(s, i);
         gtargets[i].writeMask = WGPUColorWriteMask_All;
     }
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -9302,7 +9314,7 @@ static int sang_gpu_init_cutout(SangGpu *s) {
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         gtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-        gtargets[i].format = s->gbuf_fmt;
+        gtargets[i].format = sang_gpu_gbuf_format(s, i);
         gtargets[i].writeMask = WGPUColorWriteMask_All;
     }
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -9573,8 +9585,8 @@ static int sang_gpu_ensure_gbuf(SangGpu *s, uint32_t w, uint32_t h) {
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     td.size = (WGPUExtent3D){ w, h, 1u };
-    td.format = s->gbuf_fmt;
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
+        td.format = sang_gpu_gbuf_format(s, i);
         s->gbuf_tex[i] = wgpuDeviceCreateTexture(s->device, &td);
         s->gbuf_view[i] = s->gbuf_tex[i] ? wgpuTextureCreateView(s->gbuf_tex[i], NULL) : NULL;
         if (!s->gbuf_view[i]) { s->last_error = SANG_GPU_ERR_GPU_INIT; return 0; }
@@ -9887,7 +9899,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         gtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-        gtargets[i].format = fmt;
+        gtargets[i].format = sang_gpu_gbuf_format(s, i);
         gtargets[i].writeMask = WGPUColorWriteMask_All;
     }
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -9986,7 +9998,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
         WGPUColorTargetState xtargets[SANG_GPU_GBUF_COUNT];
         for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
             xtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-            xtargets[i].format = fmt;
+            xtargets[i].format = sang_gpu_gbuf_format(s, i);
             xtargets[i].writeMask = WGPUColorWriteMask_None;
         }
         WGPUBlendState xblend;
@@ -10914,7 +10926,7 @@ static int sang_gpu_ensure_gbuf_tex_pipelines(SangGpu *s) {
     WGPUColorTargetState gtargets[SANG_GPU_GBUF_COUNT];
     for (uint32_t i = 0u; i < SANG_GPU_GBUF_COUNT; i++) {
         gtargets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-        gtargets[i].format = s->gbuf_fmt;
+        gtargets[i].format = sang_gpu_gbuf_format(s, i);
         gtargets[i].writeMask = WGPUColorWriteMask_All;
     }
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
