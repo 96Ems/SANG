@@ -1,0 +1,128 @@
+namespace sang
+
+// Verre dépoli sur la scène (`ui.Style.scene_frost`, Linux/wgpu) : encodage des quads et
+// preuve pixel sur une pré-passe 3D réelle (moitié noire, moitié blanche).
+
+priv enum BdMsg { Tick }
+
+priv struct BdApp {
+    frost: f32 = 0.0f32
+    /// Image transparente sous le panneau (0 : aucune). Le recouvrement place le panneau
+    /// dans une bande dessinée après elle, donc après un changement de groupe de liaisons.
+    image: u32 = 0u32
+    /// Panneau en verre éclairé (`ui.Glass.Surface`) plutôt qu'en aplat.
+    glass: bool = false
+}
+
+impl ui.App<BdMsg> for BdApp {
+    fn draw(a: BdApp, mut v: ui.View<BdMsg>) {
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.30f32)),
+            scene_frost: a.frost,
+            glass: if a.glass { ui.Glass.Surface } else { ui.Glass.Flat },
+        })
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, |mut v| {
+            if a.image != 0u32 { v.image("before", ui.Size { w: 128.0f32, h: 64.0f32 }, ui.ImageId { raw: a.image }) }
+            v.col("pad", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, pad: ui.Insets { left: 32.0f32, top: 16.0f32, right: 32.0f32, bottom: 16.0f32, specified: true } }, |mut v| {
+                v.col("panel", ui.Box { w: ui.Sizing.fixed(64.0f32), h: ui.Sizing.fixed(32.0f32), style: st }, |mut _v| {})
+            })
+        })
+    }
+    fn on(mut s: BdApp, msg: BdMsg, mut cmds: ui.Cmds<BdMsg>) {}
+}
+
+/// Pré-passe : fond noir et moitié droite blanche, bord net au milieu de l'écran.
+priv fn bd_stage_scene() needs { GpuHost } {
+    gpu_begin_frame()
+    gpu_set_view_proj(math.Mat4.IDENTITY)
+    gpu_set_eye(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    gpu_set_light_dir(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    gpu_set_ambient(1.0f32)
+    gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let mats: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(1u64)
+    mats.push(GpuMaterial {
+        base_color: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        emissive: math.Vec4.new(0.8f32, 0.8f32, 0.8f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 1.0f32,
+    })
+    let _ = gpu_set_materials(mats.view_of())
+    let verts: Vec<GpuVertex> = Vec.with_capacity<GpuVertex>(4u64)
+    for p in [(0.0f32, -1.0f32), (1.0f32, -1.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32)] {
+        verts.push(GpuVertex { position: math.Vec3.new(p.0, p.1, 0.5f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, material_index: 0u32 })
+    }
+    let idx: Vec<u32> = Vec.with_capacity<u32>(6u64)
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { idx.push(i) }
+    let _ = gpu_submit_mesh(verts.view_of(), idx.view_of(), GPU_KEEP_MATERIAL)
+}
+
+priv fn bd_green(buf: Vec<u8>, x: u64, y: u64) -> u8 { buf[(y * 128u64 + x) * 4u64 + 1u64] }
+
+/// Rend une frame 128×64 et rend la luminosité (canal vert) aux abscisses demandées,
+/// sur la ligne médiane du panneau puis sur une ligne hors panneau.
+priv fn bd_render(mut sh: ui.Window, frost: f32, scene: bool, image: u32 = 0u32, glass: bool = false) -> (u8, u8, u8, u8) needs { ui.WindowHost, GpuHost } {
+    let app = BdApp { frost: frost, image: image, glass: glass }
+    let view = ui.Scene.open<BdMsg>(16, 128.0f32, 64.0f32)
+    let _ = view.step_host(app, mut sh)
+    let kind = view.step_host(app, mut sh)
+    if scene { bd_stage_scene() }
+    let _ = sh.present_offscreen(mut view, kind, true)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(128u64 * 64u64 * 4u64)
+    for _ in 0..128u64 * 64u64 * 4u64 { buf.push(0u8) }
+    let _ = sh.read_pixels(mut buf)
+    (bd_green(buf, 61u64, 32u64), bd_green(buf, 66u64, 32u64), bd_green(buf, 61u64, 4u64), bd_green(buf, 66u64, 4u64))
+}
+
+test "gpu backdrop: les voies du quad portent l'effacement et l'opacité sans toucher au reste" {
+    let clear = ui.Color.clear()
+    let rect = ui.Rect.new(0.0f32, 0.0f32, 10.0f32, 10.0f32)
+    let q = ui.engine.quad(rect, rect, ui.engine.QUAD_RECT, 0u32, 4.0f32, 1.0f32, clear, clear, 9.0f32, 4.0f32, 0.5f32, 1.0f32)
+    let f = ui.engine.scene_frosted(q, 0.75f32, 0.5f32)
+    assert (f.flags & ui.engine.QUAD_SCENE_FROST) != 0u32 && (f.flags & ui.engine.QUAD_FROST) != 0u32
+    let b = std.simd.f16x4.to_array(f.border)
+    let s = std.simd.f16x4.to_array(f.shadow)
+    assert b[0u64].to_f32() == 1.0f32 && b[1u64].to_f32() == 0.75f32 && b[3u64].to_f32() == 0.5f32
+    assert s[0u64].to_f32() == 9.0f32 && s[3u64].to_f32() == 0.5f32
+    let g = ui.engine.glass_quad(rect, rect, ui.engine.QUAD_GLASS, 0u32, 4.0f32, clear, clear,
+        ui.GlassRim { width: 1.0f32, glow_spread: 16.0f32, glow: 0.25f32 }, 1.0f32)
+    let fg = ui.engine.scene_frosted(g, 0.75f32, 1.0f32)
+    let gb = std.simd.f16x4.to_array(fg.border)
+    let gs = std.simd.f16x4.to_array(fg.shadow)
+    assert gb[1u64].to_f32() == 16.0f32 && gb[3u64].to_f32() == 1.0f32
+    assert gs[3u64].to_f32() == 0.75f32
+}
+
+test "gpu backdrop: le panneau dépoli floute la pré-passe et se peint tel quel sans elle" {
+    provide { ui.WindowHost, sang.GpuHost } {
+        let sh = ui.Window.open(128.0f32, 64.0f32, "gpu-backdrop-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        // Sans pré-passe : un panneau dépoli est exactement le panneau déclaré.
+        let plain = bd_render(mut sh, 0.0f32, false)
+        let fallback = bd_render(mut sh, 1.0f32, false)
+        assert plain.0 == fallback.0 && plain.1 == fallback.1
+        if !gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer gpu_detach()
+        gpu_reset()
+        // Effet éteint : le bord de la scène reste net sous le panneau.
+        let sharp = bd_render(mut sh, 0.0f32, true)
+        assert sharp.2 < 24u8 && sharp.3 > 180u8
+        assert sharp.1 > sharp.0 + 100u8
+        // Effet actif : hors panneau rien ne change, dessous le bord est fondu.
+        let frosted = bd_render(mut sh, 1.0f32, true)
+        assert frosted.2 == sharp.2 && frosted.3 == sharp.3
+        assert frosted.0 > sharp.0 + 30u8
+        assert frosted.1 < sharp.1
+        let step = if frosted.1 > frosted.0 { frosted.1 - frosted.0 } else { frosted.0 - frosted.1 }
+        assert step < 60u8
+        // Verre éclairé dessiné après une image : le flou doit suivre.
+        let dot: Vec<u8> = Vec.with_capacity<u8>(4u64)
+        for c in [0u8, 0u8, 0u8, 0u8] { dot.push(c) }
+        let image = ui.Window.upload_image(mut sh, dot.view_of(), 1u64, 1u64).raw
+        assert image != 0u32
+        let glass_sharp = bd_render(mut sh, 0.0f32, true, image, true)
+        let glass = bd_render(mut sh, 1.0f32, true, image, true)
+        assert glass_sharp.1 > glass_sharp.0 + 60u8
+        assert glass.0 > glass_sharp.0 + 30u8
+    }
+}
