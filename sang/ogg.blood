@@ -1,0 +1,160 @@
+/// SANG — décodage OGG Vorbis en flux stéréo entrelacé 48 kHz (libvorbisfile
+/// via FFI C, voir ogg_vorbis.c). Erreurs typées et explicites : un fichier
+/// illisible ou non géré est refusé avec sa cause, jamais remplacé par un
+/// silence muet. Le décodage est incrémental (par blocs, sur le fil appelant)
+/// et boucle automatiquement en fin de flux ; les assets sont préparés avec
+/// un fondu de boucle cuit (voir audio_loop_wrap), le raccord est continu par
+/// construction et vérifié par les tests sur échantillons.
+namespace sang
+
+pub const OGG_ERR_FORMAT: u32 = 1u32
+pub const OGG_ERR_RATE: u32 = 2u32
+pub const OGG_ERR_CHANNELS: u32 = 3u32
+pub const OGG_ERR_EMPTY: u32 = 4u32
+pub const OGG_ERR_DECODE: u32 = 5u32
+pub const OGG_ERR_MEMORY: u32 = 6u32
+pub const OGG_ERR_IO: u32 = 7u32
+
+pub enum OggError {
+    Io { message: str },
+    Format,
+    UnsupportedRate { rate: u64 },
+    UnsupportedChannels { count: u64 },
+    Empty,
+    Decode { code: u64 },
+}
+
+/// Code stable d'une erreur (tests, logs).
+pub fn ogg_error_code(err: OggError) -> u32 {
+    match err {
+        .Io { message } => OGG_ERR_IO,
+        .Format => OGG_ERR_FORMAT,
+        .UnsupportedRate { rate } => OGG_ERR_RATE,
+        .UnsupportedChannels { count } => OGG_ERR_CHANNELS,
+        .Empty => OGG_ERR_EMPTY,
+        .Decode { code } => OGG_ERR_DECODE,
+    }
+}
+
+/// Message lisible pour une erreur (diagnostic / logs).
+pub fn ogg_error_message(err: OggError) -> str {
+    match err {
+        .Io { message } => "lecture fichier impossible : ${message}",
+        .Format => "flux OGG Vorbis illisible (en-tête ou pages invalides)",
+        .UnsupportedRate { rate } => "fréquence non gérée : ${rate} Hz (48000 requis)",
+        .UnsupportedChannels { count } => "canaux non gérés : ${count} (1 ou 2 requis)",
+        .Empty => "flux sans aucun échantillon",
+        .Decode { code } => "erreur de décodage vorbis (code ${code})",
+    }
+}
+
+/// Service FFI du décodeur (symboles sang_ogg_*, déclarés dans package.blood).
+pub extern service OggHost {
+    fn open(data: [u8], mut err: [u64]) -> u64 = "sang_ogg_open"
+    fn decode(handle: u64, mut out: [f32], max_frames: u64) -> u64 = "sang_ogg_decode"
+    fn total_frames(handle: u64) -> u64 = "sang_ogg_total_frames"
+    fn channels(handle: u64) -> u64 = "sang_ogg_channels"
+    fn loops(handle: u64) -> u64 = "sang_ogg_loops"
+    fn error(handle: u64) -> u64 = "sang_ogg_error"
+    fn close(handle: u64) -> u64 = "sang_ogg_close"
+}
+
+/// Flux de décodage d'un OGG Vorbis. Le handle C copie les octets à
+/// l'ouverture : le tampon source peut être libéré après ogg_open.
+/// Sortie : stéréo entrelacé f32 48 kHz (mono dupliqué L=R).
+/// À refermer avec ogg_stream_close, sinon le handle C fuit.
+pub struct OggStream {
+    priv handle: u64,
+    pub total_frames: u64,
+    pub channels: u64,
+}
+
+/// Flux vide (aucune piste) : valeur neutre pour les structures joueur.
+pub fn ogg_stream_none() -> OggStream {
+    OggStream { handle: 0u64, total_frames: 0u64, channels: 0u64 }
+}
+
+/// Ouvre un flux depuis les octets d'un fichier OGG Vorbis 48 kHz mono ou
+/// stéréo. Toute anomalie est une erreur typée, jamais un silence.
+pub fn ogg_open(bytes: [u8]) -> OggStream needs { OggHost } fails { OggError } {
+    let err = std.buf.filled<u64>(4u64, 0u64)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut err, 0u64, 4u64)
+    let h = OggHost.open(bytes, mut sl)
+    if h == 0u64 {
+        let code = err[0u64]
+        if code == 1u64 { fail .Format }
+        if code == 2u64 { fail .UnsupportedRate { rate: err[1u64] } }
+        if code == 3u64 { fail .UnsupportedChannels { count: err[2u64] } }
+        if code == 4u64 { fail .Empty }
+        fail .Decode { code: code }
+    }
+    OggStream { handle: h, total_frames: OggHost.total_frames(h), channels: OggHost.channels(h) }
+}
+
+/// Décode jusqu'à max_frames trames (stéréo entrelacé, 2 flottants par trame)
+/// en bouclant automatiquement en fin de flux. Retourne les échantillons
+/// produits (toujours un nombre pair). Erreur typée si le flux est en échec.
+pub fn ogg_stream_decode(mut s: OggStream, max_frames: u64) -> Vec<f32> needs { OggHost } fails { OggError } {
+    if max_frames == 0u64 { return [] }
+    if s.handle == 0u64 { fail .Decode { code: 0u64 } }
+    let cap = max_frames * 2u64
+    let buf = std.buf.filled<f32>(cap, 0.0f32)
+    let sl: [f32] = std.buf.slice_mut<f32>(mut buf, 0u64, cap)
+    let n = OggHost.decode(s.handle, mut sl, max_frames)
+    let err = OggHost.error(s.handle)
+    if err != 0u64 && n == 0u64 { fail .Decode { code: err } }
+    let out: Vec<f32> = []
+    let i = 0u64
+    let total = n * 2u64
+    while i < total {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Nombre de bouclages effectués depuis l'ouverture (tests, métriques).
+pub fn ogg_stream_loops(s: OggStream) -> u64 needs { OggHost } {
+    if s.handle == 0u64 { return 0u64 }
+    OggHost.loops(s.handle)
+}
+
+/// Referme le flux (libère le handle C). Idempotent.
+pub fn ogg_stream_close(mut s: OggStream) needs { OggHost } {
+    if s.handle != 0u64 {
+        let _ = OggHost.close(s.handle)
+        s.handle = 0u64
+    }
+}
+
+/// Ouvre un fichier OGG depuis le disque puis le flux. La lecture disque
+/// n'a lieu qu'à l'ouverture ; le décodage ensuite ne touche plus le disque.
+pub fn ogg_load_file(path: str) -> OggStream needs { std.sys.Fs, OggHost } fails { OggError } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path)? }
+    match read {
+        .Ok(bytes) => ogg_open(bytes.view_of())?,
+        .Err(err) => fail .Io { message: std.text.show(err) },
+    }
+}
+
+/// Décode un flux entier (total_frames trames, sans boucler) puis le referme :
+/// tests et vérifications de raccord de boucle sur échantillons.
+pub fn ogg_decode_all(bytes: [u8]) -> Vec<f32> needs { OggHost } fails { OggError } {
+    let s = ogg_open(bytes)?
+    let out: Vec<f32> = []
+    let done = 0u64
+    let failed = false
+    while done < s.total_frames && !failed {
+        let want = std.num.min<u64>(65536u64, s.total_frames - done)
+        let block = ogg_stream_decode(mut s, want) ?? []
+        if block.len() == 0u64 {
+            failed = true
+        } else {
+            for v in block { out.push(v) }
+            done += block.len() / 2u64
+        }
+    }
+    ogg_stream_close(mut s)
+    if failed { fail .Decode { code: 0u64 } }
+    out
+}
