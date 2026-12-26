@@ -1,7 +1,7 @@
 # Input and Debug
 
-Native mouse handling, screen-to-XZ picking, interaction helpers, and
-debug metrics.
+Native mouse handling, screen-to-XZ picking, interaction helpers, reference
+meshes, and debug metrics.
 
 ## Native mouse and screen-to-XZ picking — `mouse.blood`
 
@@ -42,10 +42,11 @@ let aim = pick_xz(cam, mouse.x, mouse.y, width, height)
 let dash_dir = pick_dash_direction(cam, mouse.x, mouse.y, width, height, state.position)
 ```
 
-## Interaction helpers — `interaction.blood`
+## Reference mesh — `mesh.blood`
 
-Input state aggregation helpers for game loops. See source for the
-complete list of 24 public items.
+`CubeTri`, `CUBE_VERTICES` (8), `CUBE_TRIANGLES` (12, outward winding),
+`cube_mesh(yaw, pitch, camera, width, height) -> Vec<ui.engine.TriInst>`
+(backface culling + flat shading; submit via `View.tris` on the game side).
 
 ## Debug metrics — `debug.blood`
 
@@ -62,8 +63,7 @@ Constants: `DEBUG_RING_CAP = 128`, `DEBUG_SAMPLE_NS = 500 ms`,
 **FPS contract**: only `present()` calls whose return is strictly greater
 than zero count — never draw calls or ticks.
 
-## Reference mesh — `mesh.blood`
+## Interaction helpers — `interaction.blood`
 
-`CubeTri`, `CUBE_VERTICES` (8), `CUBE_TRIANGLES` (12, outward winding),
-`cube_mesh(yaw, pitch, camera, width, height) -> Vec<ui.engine.TriInst>`
-(backface culling + flat shading; submit via `View.tris` on the game side).
+Input state aggregation helpers for game loops. 24 public items; see
+source for the complete list.
