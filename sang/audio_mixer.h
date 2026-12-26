@@ -1,10 +1,10 @@
-// SANG audio mixer (package sang, FFI C) — mixeur temps réel qui vit dans le
-// fil audio dédié : voix, boucles par canal, anneau musique, jaugeage
-// (bus/duck/master/limiteur) et statistiques. Le fil principal ne fait que
-// poster des événements dans une file SPSC sans verrou et soumettre des
-// blocs de musique dans un anneau SPSC ; aucun mutex, aucune allocation dans
-// le fil audio. Le mode « null » (sans périphérique ni fil) permet des tests
-// déterministes pilotés par sang_audio_pump.
+// SANG audio mixer (package sang, C FFI) — real-time mixer living in the
+// dedicated audio thread: voices, per-channel loops, music ring, gain staging
+// (bus/duck/master/limiter) and statistics. The main thread only
+// posts events in a lock-free SPSC queue and submits
+// music blocks in an SPSC ring; no mutex, no allocation in
+// the audio thread. The "null" mode (no device nor thread) allows deterministic
+// tests driven by sang_audio_pump.
 #ifndef SANG_AUDIO_MIXER_H
 #define SANG_AUDIO_MIXER_H
 
@@ -50,8 +50,8 @@ typedef struct {
     uint64_t clip;
     float gain;
     float pan;
-    uint64_t a;      // fade_frames (PLAY_CUT) ou canal (LOOP_SET)
-    uint64_t b;      // bus (LOOP_SET) ou prio étendu
+    uint64_t a;      // fade_frames (PLAY_CUT) or channel (LOOP_SET)
+    uint64_t b;      // bus (LOOP_SET) or extended prio
     uint32_t type;
     uint8_t prio;
     uint8_t bus;
@@ -87,28 +87,28 @@ typedef struct {
 typedef struct {
     SangClip clips[SANG_MAX_CLIPS];
     uint64_t clip_count;
-    int clips_locked;          // 1 une fois le fil démarré : plus d'upload
+    int clips_locked;          // 1 once the thread starts: no more uploads
     SangVoice voices[SANG_MAX_VOICES];
     SangVoice releases[SANG_MAX_RELEASES];
     SangThrottle throttle[SANG_THROTTLE_SLOTS];
     uint64_t throttle_next;
-    uint64_t loop_slot[SANG_LOOP_CHANNELS];   // voice slot + 1, 0 = aucun
+    uint64_t loop_slot[SANG_LOOP_CHANNELS];   // voice slot + 1, 0 = none
     uint64_t loop_clip[SANG_LOOP_CHANNELS];
-    // cibles de jaugeage (atomiques, écrites par le fil principal)
+    // gain staging targets (atomics, written by the main thread)
     _Atomic float master;
     _Atomic float buses[4];
     _Atomic float duck_target;
-    // valeurs courantes lissées (fil audio uniquement)
+    // current smoothed values (audio thread only)
     float master_cur;
     float buses_cur[4];
     float duck_cur;
     uint64_t time_frames;
     uint64_t variation_state;
-    // file d'événements SPSC : tête écrite par le producteur, queue par le consumer
+    // SPSC event queue: head written by producer, tail by consumer
     SangEvent queue[SANG_EVENT_QUEUE];
     _Atomic uint64_t q_head;
     _Atomic uint64_t q_tail;
-    // anneau musique SPSC (stéréo entrelacé, en frames)
+    // SPSC music ring (interleaved stereo, in frames)
     float *music;
     _Atomic uint64_t m_head;
     _Atomic uint64_t m_tail;
@@ -129,20 +129,20 @@ typedef struct {
 void sang_mixer_init(SangMixer *m);
 void sang_mixer_destroy(SangMixer *m);
 
-// Upload de clip (fil principal, avant sang_audio_start) : copie les samples.
+// Clip upload (main thread, before sang_audio_start): copies samples.
 uint64_t sang_mixer_set_clip(SangMixer *m, uint64_t id, const float *samples, uint64_t count, int looped);
 
-// Producteur (fil principal) : poste un événement, 1 si posté, 0 si file pleine.
+// Producer (main thread): posts an event, 1 if posted, 0 if queue full.
 uint64_t sang_mixer_post(SangMixer *m, const SangEvent *ev);
-// Producteur : soumet des frames musique stéréo entrelacées, retourne le nombre accepté.
+// Producer: submits interleaved stereo music frames, returns the accepted count.
 uint64_t sang_mixer_submit_music(SangMixer *m, const float *samples, uint64_t frames);
 uint64_t sang_mixer_music_buffered(SangMixer *m);
 
-// Consommateur (fil audio ou pump) :
+// Consumer (audio thread or pump):
 void sang_mixer_process_events(SangMixer *m);
 void sang_mixer_render_block(SangMixer *m, float *out /* SANG_BLOCK * 2 */);
 
-// Jaugeage (fil principal, atomiques) :
+// Gain staging (main thread, atomics):
 void sang_mixer_set_volumes(SangMixer *m, float master, float fx, float music, float iface, float amb);
 void sang_mixer_set_duck(SangMixer *m, int ducked);
 
