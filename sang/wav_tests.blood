@@ -1,0 +1,121 @@
+/// Tests SANG wav : décodage PCM16 mono/stéréo et erreurs typées explicites
+/// (tronqué, format non géré, vide, magie invalide, fréquence, profondeur,
+/// canaux, fichier absent). Jamais de silence muet : chaque refus est vérifié.
+namespace sang
+
+/// Construit un WAV PCM16 de test ; samples sont entrelacés selon channels.
+/// code, rate et bits ne changent que l'en-tête (cas d'erreur).
+priv fn wt_wav(code: u32, channels: u32, rate: u32, bits: u32, samples: [f32]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for b in std.bytes.of_str("RIFF") { w.push_u8(b) }
+    let data_len = samples.len() * 2u64
+    w.push_u32_le((36u64 + data_len).to_u32())
+    for b in std.bytes.of_str("WAVE") { w.push_u8(b) }
+    for b in std.bytes.of_str("fmt ") { w.push_u8(b) }
+    w.push_u32_le(16u32)
+    w.push_u16_le(code.to_u16())
+    w.push_u16_le(channels.to_u16())
+    w.push_u32_le(rate)
+    w.push_u32_le(rate * channels * 2u32)
+    w.push_u16_le((channels * 2u32).to_u16())
+    w.push_u16_le(bits.to_u16())
+    for b in std.bytes.of_str("data") { w.push_u8(b) }
+    w.push_u32_le(data_len.to_u32())
+    for s in samples {
+        let q = (std.f32.clamp(s, -1.0f32, 1.0f32) * 32767.0f32).round().to_i32()
+        let u = if q < 0 { (q + 65536i32).to_u16() } else { q.to_u16() }
+        w.push_u16_le(u)
+    }
+    w.into_vec()
+}
+
+priv fn wt_expect_err(move bytes: Vec<u8>, code: u32) {
+    let res: Result<AudioClip, WavError> = try { wav_decode(move bytes)? }
+    match res {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert wav_error_code(e) == code },
+    }
+}
+
+test "wav : mono PCM16 48 kHz décodé échantillon par échantillon" {
+    let b = wt_wav(1u32, 1u32, 48000u32, 16u32, [0.0f32, 0.5f32, -0.5f32, 0.25f32])
+    let clip = wav_decode(move b)?
+    assert clip.samples.len() == 4u64
+    assert !clip.looped
+    assert clip.samples[0u64] == 0.0f32
+    assert clip.samples[1u64] == 0.5f32
+    assert clip.samples[2u64] == -0.5f32
+    assert clip.samples[3u64] == 0.25f32
+}
+
+test "wav : stéréo mixée en mono par (L+R)/2" {
+    let b = wt_wav(1u32, 2u32, 48000u32, 16u32, [0.5f32, 0.25f32, 0.25f32, 0.5f32])
+    let clip = wav_decode(move b)?
+    assert clip.samples.len() == 2u64
+    assert clip.samples[0u64] == 0.375f32
+    assert clip.samples[1u64] == 0.375f32
+}
+
+test "wav : en-tête tronqué refusé" {
+    let w = std.bytes.Writer.new()
+    for b in std.bytes.of_str("RIFF") { w.push_u8(b) }
+    w.push_u32_le(4u32)
+    let b = w.into_vec()
+    wt_expect_err(move b, WAV_ERR_TRUNCATED_HEADER)
+}
+
+test "wav : chunk tronqué refusé" {
+    let w = std.bytes.Writer.new()
+    for b in std.bytes.of_str("RIFF") { w.push_u8(b) }
+    w.push_u32_le(16u32)
+    for b in std.bytes.of_str("WAVE") { w.push_u8(b) }
+    for b in std.bytes.of_str("fmt ") { w.push_u8(b) }
+    w.push_u32_le(16u32)
+    w.push_u32_le(1u32)
+    let b = w.into_vec()
+    wt_expect_err(move b, WAV_ERR_TRUNCATED_CHUNK)
+}
+
+test "wav : magic invalide refusé" {
+    let w = std.bytes.Writer.new()
+    for b in std.bytes.of_str("RIFX") { w.push_u8(b) }
+    w.push_u32_le(36u32)
+    for b in std.bytes.of_str("WAVE") { w.push_u8(b) }
+    let b = w.into_vec()
+    wt_expect_err(move b, WAV_ERR_BAD_MAGIC)
+}
+
+test "wav : format non PCM refusé" {
+    let b = wt_wav(3u32, 1u32, 48000u32, 16u32, [0.5f32])
+    wt_expect_err(move b, WAV_ERR_FORMAT)
+}
+
+test "wav : fréquence non gérée refusée" {
+    let b = wt_wav(1u32, 1u32, 44100u32, 16u32, [0.5f32])
+    wt_expect_err(move b, WAV_ERR_SAMPLE_RATE)
+}
+
+test "wav : profondeur non gérée refusée" {
+    let b = wt_wav(1u32, 1u32, 48000u32, 8u32, [0.5f32])
+    wt_expect_err(move b, WAV_ERR_BITS)
+}
+
+test "wav : canaux non gérés refusés" {
+    let b = wt_wav(1u32, 3u32, 48000u32, 16u32, [0.5f32, 0.5f32, 0.5f32])
+    wt_expect_err(move b, WAV_ERR_CHANNELS)
+}
+
+test "wav : données vides refusées" {
+    let b = wt_wav(1u32, 1u32, 48000u32, 16u32, [])
+    wt_expect_err(move b, WAV_ERR_EMPTY_DATA)
+}
+
+test "wav : fichier absent -> erreur Io explicite" {
+    provide { std.sys.SystemFs } {
+        let res: Result<AudioClip, WavError> = try { wav_load_file("assets/sounds/fichier-inexistant.wav")? }
+        match res {
+            .Ok(_) => { assert false },
+            .Err(e) => { assert wav_error_code(e) == WAV_ERR_IO },
+        }
+    }
+}

@@ -1,0 +1,172 @@
+/// Tests du mixeur temps réel C (fil audio dédié, audio_mixer.c) en mode
+/// « null » déterministe : open_null + set_clip + événements SPSC + pump +
+/// stats + dump WAV, avec comparaison échantillon par échantillon au mixeur
+/// Blood de référence (AudioEngine.render). Un seul test touche le device
+/// global pour éviter toute course entre tests.
+namespace sang
+
+priv fn rt_sine(freq: f32, frames: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < frames {
+        v.push(std.f32.sin(2.0f32 * std.f32.PI * freq * i.to_f32() / 48000.0f32) * amp)
+        i += 1u64
+    }
+    v
+}
+
+priv fn rt_stats() -> Vec<u64> needs { sang.AudioHost } {
+    let st: Vec<u64> = []
+    let i = 0u64
+    while i < 16u64 {
+        st.push(0u64)
+        i += 1u64
+    }
+    let _ = sang.AudioHost.stats(mut st)
+    st
+}
+
+test "audio rt : mixeur C null — play, boucles, musique, stats, référence Blood" {
+    provide { sang.AudioHost, std.sys.SystemFs } {
+        assert sang.AudioHost.open_null() == 1u64
+        defer sang.AudioHost.close()
+        assert sang.AudioHost.opened() == 1u64
+
+        let tone = rt_sine(440.0f32, 4800u64, 0.5f32)
+        assert sang.AudioHost.set_clip(0u64, tone.view_of(), 0u64) == 1u64
+        let loop_tone = rt_sine(220.0f32, 9600u64, 0.3f32)
+        assert sang.AudioHost.set_clip(1u64, loop_tone.view_of(), 1u64) == 1u64
+
+        sang.AudioHost.set_volumes(1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        let e = audio_engine_new()
+        let _ = e.add_clip(AudioClip { samples: tone.clone(), looped: false })
+        audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+
+        // play + pump : compteurs
+        assert sang.AudioHost.play(0u64, 0.5f32, 0.0f32, 100u64, 0u64) == 1u64
+        assert sang.AudioHost.dump_enable(96000u64) == 1u64
+        assert sang.AudioHost.pump(4u64) == 4u64
+        let st = rt_stats()
+        assert st[0u64] == 1u64
+        assert st[7u64] == 1u64
+        assert st[11u64] == 2048u64
+        assert st[1u64] == 2048u64
+        assert st[9u64] == 1u64
+
+        // comparaison échantillon par échantillon avec le mixeur Blood
+        let href = e.play_ex(0u64, 0.5f32, 0.0f32, 100u8, false)
+        assert href != 0u64
+        let ref = e.render(2048u64, [])
+        assert sang.AudioHost.dump_wav(std.bytes.of_str("/tmp/sang_rt_dump.wav")) == 1u64
+        let bytes = std.sys.Fs.read("/tmp/sang_rt_dump.wav")?
+        let clip = wav_decode(move bytes)?
+        assert clip.samples.len() == 2048u64
+        let maxdiff = 0.0f32
+        let i = 0u64
+        while i < 2048u64 {
+            let rm = (ref[i * 2u64] + ref[i * 2u64 + 1u64]) * 0.5f32
+            let d = std.f32.abs(rm - clip.samples[i])
+            if d > maxdiff { maxdiff = d }
+            i += 1u64
+        }
+        assert maxdiff < 0.01f32
+
+        // canal de boucle idempotent : démarrage, mise à jour, arrêt
+        assert sang.AudioHost.loop_set(3u64, 1u64, 0.4f32, 0.0f32, 45u64, 0u64, 1u64) == 1u64
+        assert sang.AudioHost.pump(2u64) == 2u64
+        let st2 = rt_stats()
+        assert st2[9u64] == 2u64
+        assert sang.AudioHost.loop_set(3u64, 1u64, 0.1f32, 0.5f32, 45u64, 0u64, 1u64) == 1u64
+        assert sang.AudioHost.pump(2u64) == 2u64
+        let st2b = rt_stats()
+        assert st2b[9u64] == 2u64
+        assert sang.AudioHost.loop_set(3u64, 1u64, 0.0f32, 0.0f32, 45u64, 0u64, 0u64) == 1u64
+        assert sang.AudioHost.pump(8u64) == 8u64
+        let st3 = rt_stats()
+        assert st3[9u64] == 0u64
+
+        // anneau musique : soumission, consommation, aucun nouveau trou
+        let st4 = rt_stats()
+        let gaps_avant = st4[5u64]
+        let music: Vec<f32> = []
+        let j = 0u64
+        while j < 4096u64 {
+            music.push(0.25f32)
+            music.push(0.25f32)
+            j += 1u64
+        }
+        assert sang.AudioHost.submit_music(music.view_of()) == 4096u64
+        assert sang.AudioHost.music_buffered() == 4096u64
+        assert sang.AudioHost.pump(2u64) == 2u64
+        assert sang.AudioHost.music_buffered() == 3072u64
+        let st5 = rt_stats()
+        assert st5[5u64] == gaps_avant
+
+        // compteur de crêtes au-dessus du plafond du limiteur
+        let st6 = rt_stats()
+        let peaks_avant = st6[6u64]
+        assert sang.AudioHost.play(0u64, 4.0f32, 0.0f32, 200u64, 0u64) == 1u64
+        assert sang.AudioHost.pump(2u64) == 2u64
+        let st7 = rt_stats()
+        assert st7[6u64] > peaks_avant
+
+        // saturation de la file d'événements SPSC
+        let st8 = rt_stats()
+        let drops_avant = st8[3u64]
+        let k = 0u64
+        while k < 600u64 {
+            let _ = sang.AudioHost.play(0u64, 0.1f32, 0.0f32, 50u64, 0u64)
+            k += 1u64
+        }
+        let st9 = rt_stats()
+        assert st9[3u64] > drops_avant
+        assert sang.AudioHost.pump(1u64) == 1u64
+
+        // stop_all éteint toutes les voix
+        assert sang.AudioHost.loop_set(2u64, 1u64, 0.3f32, 0.0f32, 45u64, 0u64, 1u64) == 1u64
+        assert sang.AudioHost.pump(1u64) == 1u64
+        assert sang.AudioHost.stop_all() == 1u64
+        assert sang.AudioHost.pump(8u64) == 8u64
+        let st10 = rt_stats()
+        assert st10[9u64] == 0u64
+
+        // ducking : setters sans erreur
+        assert sang.AudioHost.set_duck(1u64) == 1u64
+        assert sang.AudioHost.set_duck(0u64) == 1u64
+    }
+}
+
+/// Tampon adaptatif : la machine à états monte d'un cran après deux manques
+/// dans une fenêtre de 10 s (base + 10 ms, max base + 20 ms) et redescend
+/// d'un cran après deux minutes sans manque. Pilotée par le hook adapt_probe,
+/// sans périphérique ni fil (instance dédiée, aucune course avec le device).
+test "audio rt : tampon adaptatif — montée après 2 manques en 10 s, descente après 2 min propres" {
+    provide { sang.AudioHost } {
+        // base 25 ms
+        assert sang.AudioHost.adapt_probe(0u64, 25000u64) == 25000u64
+        // un manque isolé ne monte pas
+        assert sang.AudioHost.adapt_probe(1u64, 1000u64) == 25000u64
+        // deuxième manque dans les 10 s → 35 ms
+        assert sang.AudioHost.adapt_probe(1u64, 5000u64) == 35000u64
+        // manque isolé après la fenêtre → pas de montée
+        assert sang.AudioHost.adapt_probe(1u64, 20000u64) == 35000u64
+        // deuxième manque dans les 10 s → 45 ms (max)
+        assert sang.AudioHost.adapt_probe(1u64, 25000u64) == 45000u64
+        // au max, d'autres manques ne montent plus
+        assert sang.AudioHost.adapt_probe(1u64, 26000u64) == 45000u64
+        assert sang.AudioHost.adapt_probe(1u64, 27000u64) == 45000u64
+        // deux minutes propres → descente d'un cran (35 ms)
+        assert sang.AudioHost.adapt_probe(2u64, 147000u64) == 35000u64
+        // pas encore deux minutes → pas de descente
+        assert sang.AudioHost.adapt_probe(2u64, 200000u64) == 35000u64
+        // deux minutes de plus → 25 ms
+        assert sang.AudioHost.adapt_probe(2u64, 267000u64) == 25000u64
+        // au niveau de base, le tick ne descend pas
+        assert sang.AudioHost.adapt_probe(2u64, 400000u64) == 25000u64
+        // deux manques espacés de plus de 10 s ne montent jamais
+        assert sang.AudioHost.adapt_probe(0u64, 25000u64) == 25000u64
+        assert sang.AudioHost.adapt_probe(1u64, 1000u64) == 25000u64
+        assert sang.AudioHost.adapt_probe(1u64, 12000u64) == 25000u64
+        assert sang.AudioHost.adapt_probe(1u64, 23000u64) == 25000u64
+    }
+}

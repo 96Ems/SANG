@@ -1,0 +1,928 @@
+/// SANG — audio : synthèse procédurale déterministe, mixeur 32 voix et
+/// encodeur WAV. Aucun sample externe, aucune allocation dans le fil audio
+/// (le thread ALSA vit dans `audio_device.c` et ne consomme que des blocs
+/// stéréo déjà rendus côté Blood).
+namespace sang
+
+pub const AUDIO_SAMPLE_RATE: u32 = 48000u32
+pub const AUDIO_BLOCK_FRAMES: u64 = 512u64
+pub const AUDIO_MAX_VOICES: u64 = 32u64
+pub const AUDIO_BUS_COUNT: u64 = 4u64
+
+/// Bus du mixeur : effets, musique, interface, ambiance.
+pub const AUDIO_BUS_EFFECTS: u8 = 0u8
+pub const AUDIO_BUS_MUSIC: u8 = 1u8
+pub const AUDIO_BUS_INTERFACE: u8 = 2u8
+pub const AUDIO_BUS_AMBIENCE: u8 = 3u8
+
+/// Limiteur final : genou à 0,66 puis asymptote sous 0,82 (jamais 1,0).
+/// Marge de sécurité : crête échantillon < -1,7 dBFS, crête réelle < -1 dBTP.
+pub const AUDIO_LIMIT_KNEE: f32 = 0.66f32
+pub const AUDIO_LIMIT_CEIL: f32 = 0.82f32
+/// Anti-répétition : au plus 3 déclenchements du même son par 60 ms.
+pub const AUDIO_THROTTLE_WINDOW_FRAMES: u64 = 2880u64
+pub const AUDIO_THROTTLE_MAX: u32 = 3u32
+/// Plafond de voix simultanées audibles par clip dans play_ex : au-delà, la
+/// voix la plus ancienne du même clip est éteinte en fondu (rampe voix 40 ms)
+/// pour laisser place à la nouvelle — rafales denses sans clic.
+pub const AUDIO_MAX_VOICES_PER_CLIP: u64 = 6u64
+pub const AUDIO_DUCK_FACTOR: f32 = 0.35f32
+pub const AUDIO_DUCK_RAMP_SECONDS: f32 = 0.12f32
+/// Rampes anti-clic : gains/voix 40 ms, master/bus 50 ms, fondu boucle 10 ms,
+/// libération de voix volée 5 ms.
+pub const AUDIO_VOICE_RAMP_FRAMES: f32 = 1920.0f32
+pub const AUDIO_MASTER_RAMP_FRAMES: f32 = 2400.0f32
+pub const AUDIO_RELEASE_FRAMES: u32 = 240u32
+pub const AUDIO_LOOP_FADE_FRAMES: u32 = 480u32
+
+@derive(Copy)
+pub enum AudioWave {
+    Sine
+    Square
+    Saw
+    Triangle
+    Noise
+}
+
+/// Recette de synthèse d'un son (oscillateur + FM + bruit filtré + enveloppe).
+/// Tous les champs sont bornés par le rendu ; aucune allocation hors de la
+/// sortie Vec<f32> demandée.
+@derive(Copy)
+pub struct AudioTone {
+    pub wave: AudioWave = .Sine
+    pub freq_start: f32 = 440.0f32
+    pub freq_end: f32 = 440.0f32
+    pub duration: f32 = 0.2f32
+    pub volume: f32 = 0.5f32
+    pub attack: f32 = 0.004f32
+    /// Exposant de décroissance : 0 = tenu, 0,5 doux, 2–8 percussif.
+    pub decay: f32 = 1.0f32
+    pub fm_ratio: f32 = 1.0f32
+    pub fm_index: f32 = 0.0f32
+    /// Mélange de bruit déterministe (0 = aucun, 1 = bruit pur).
+    pub noise_mix: f32 = 0.0f32
+    /// Filtre passe-bas une-pôle (Hz, 0 = désactivé).
+    pub lowpass: f32 = 0.0f32
+    /// Drive doux (1 = neutre, >1 saturé).
+    pub drive: f32 = 1.0f32
+    pub seed: u64 = 1u64
+}
+
+pub struct AudioClip {
+    pub samples: Vec<f32> = []
+    pub looped: bool = false
+}
+
+@derive(Copy)
+pub struct AudioVoice {
+    pub active: bool = false
+    pub clip: u64 = 0u64
+    pub cursor: f32 = 0.0f32
+    /// Gain/pan courants (lissés par render vers les cibles).
+    pub gain: f32 = 1.0f32
+    pub pan: f32 = 0.0f32
+    pub gain_target: f32 = 1.0f32
+    pub pan_target: f32 = 0.0f32
+    pub priority: u8 = 0u8
+    pub bus: u8 = 0u8
+    pub looped: bool = false
+    pub started_frame: u64 = 0u64
+    pub pitch: f32 = 1.0f32
+    /// Fondu d'entrée (boucles) et fondu de libération (vol de voix).
+    pub fade_in_left: u32 = 0u32
+    pub fade_in_total: u32 = 0u32
+    pub release_left: u32 = 0u32
+    pub release_total: u32 = 0u32
+}
+
+@derive(Copy)
+pub struct AudioThrottle {
+    pub key: u64 = 0u64
+    pub window_start: u64 = 0u64
+    pub count: u32 = 0u32
+}
+
+/// Mixeur : 32 voix, priorité + vol de voix, pan/volume, bus, ducking musique,
+/// limiteur final. `render` reçoit la musique générée par le jeu (stéréo
+/// entrelacée) et la somme sur le bus musique avant le limiteur.
+pub struct AudioEngine {
+    pub clips: Vec<AudioClip> = []
+    pub voices: Vec<AudioVoice> = []
+    pub master: f32 = 0.80f32
+    pub buses: [f32; 4] = [0.80f32, 0.60f32, 0.75f32, 0.65f32]
+    /// Valeurs lissées effectivement mixées (rampes douces sans clic).
+    pub master_cur: f32 = 0.80f32
+    pub buses_cur: [f32; 4] = [0.80f32, 0.60f32, 0.75f32, 0.65f32]
+    /// Voix en cours de libération après vol/arrêt (fondu court, hors 32 voix).
+    pub releases: Vec<AudioVoice> = []
+    pub duck_current: f32 = 1.0f32
+    pub duck_target: f32 = 1.0f32
+    pub time_frames: u64 = 0u64
+    pub variation_state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    pub throttle: Vec<AudioThrottle> = []
+    pub throttle_next: u64 = 0u64
+    pub listener_x: f32 = 0.0f32
+    pub listener_z: f32 = 0.0f32
+    pub listener_right_x: f32 = 1.0f32
+    pub listener_right_z: f32 = 0.0f32
+}
+
+pub fn audio_engine_new() -> AudioEngine {
+    let e = AudioEngine {}
+    let i = 0u64
+    while i < AUDIO_MAX_VOICES {
+        e.voices.push(AudioVoice {})
+        i += 1u64
+    }
+    let j = 0u64
+    while j < 64u64 {
+        e.throttle.push(AudioThrottle {})
+        j += 1u64
+    }
+    let k = 0u64
+    while k < 6u64 {
+        e.releases.push(AudioVoice {})
+        k += 1u64
+    }
+    e
+}
+
+pub fn AudioEngine.clip_count(e: AudioEngine) -> u64 { e.clips.len() }
+
+/// Ajoute un clip (mono) et retourne son identifiant stable 0..n-1.
+pub fn AudioEngine.add_clip(mut e: AudioEngine, move clip: AudioClip) -> u64 {
+    let id = e.clips.len()
+    e.clips.push(move clip)
+    id
+}
+
+pub fn audio_engine_set_volumes(mut e: AudioEngine, master: f32, effects: f32, music: f32, interface: f32, ambience: f32) {
+    e.master = std.f32.clamp(master, 0.0f32, 1.0f32)
+    e.buses[0u64] = std.f32.clamp(effects, 0.0f32, 1.0f32)
+    e.buses[1u64] = std.f32.clamp(music, 0.0f32, 1.0f32)
+    e.buses[2u64] = std.f32.clamp(interface, 0.0f32, 1.0f32)
+    e.buses[3u64] = std.f32.clamp(ambience, 0.0f32, 1.0f32)
+    // Au démarrage (aucun échantillon rendu), on part directement des cibles :
+    // aucun fondu initial nécessaire. Ensuite render lisse vers les cibles.
+    if e.time_frames == 0u64 {
+        e.master_cur = e.master
+        e.buses_cur = e.buses
+    }
+}
+
+/// Baisse la musique pendant un dialogue (cible 35 %, rampe 120 ms).
+pub fn audio_engine_set_duck(mut e: AudioEngine, ducked: bool) {
+    e.duck_target = if ducked { AUDIO_DUCK_FACTOR } else { 1.0f32 }
+}
+
+pub fn audio_engine_duck_active(e: AudioEngine) -> f32 { e.duck_current }
+
+pub fn audio_engine_set_listener(mut e: AudioEngine, x: f32, z: f32, right_x: f32, right_z: f32) {
+    e.listener_x = x
+    e.listener_z = z
+    e.listener_right_x = right_x
+    e.listener_right_z = right_z
+}
+
+@overflow(wrap)
+priv fn audio_next_u64(state: u64) -> (u64, f32) {
+    let next = state * 6364136223846793005u64 + 1442695040888963407u64
+    let unit = (next >> 40u64).to_f32() / 16_777_216.0f32
+    (next, unit)
+}
+
+priv fn audio_frac(x: f32) -> f32 {
+    let xi = x.to_u64().to_f32()
+    x - xi
+}
+
+/// Rampe C1 (smoothstep) : valeur ET pente nulles aux deux bouts, donc aucun
+/// coin de dérivée au début/fin d'attaque ou de fondu.
+priv fn audio_smooth(x: f32) -> f32 {
+    let s = std.f32.clamp(x, 0.0f32, 1.0f32)
+    s * s * (3.0f32 - 2.0f32 * s)
+}
+
+/// Oscillateurs sans saut d'échantillon : carré et scie sont des sommes
+/// d'harmoniques bornées (pas de bord vertical), le triangle reste continu.
+priv fn audio_osc(wave: AudioWave, phase: f32) -> f32 {
+    let x = audio_frac(phase)
+    let p = x * 2.0f32 * std.f32.PI
+    match wave {
+        .Sine => std.f32.sin(p),
+        .Square => {
+            let s1 = std.f32.sin(p)
+            let s3 = std.f32.sin(p * 3.0f32) / 3.0f32
+            let s5 = std.f32.sin(p * 5.0f32) / 5.0f32
+            let s7 = std.f32.sin(p * 7.0f32) / 7.0f32
+            (s1 + s3 + s5 + s7) * 1.306f32
+        },
+        .Saw => {
+            let s1 = std.f32.sin(p)
+            let s2 = std.f32.sin(p * 2.0f32) * 0.5f32
+            let s3 = std.f32.sin(p * 3.0f32) / 3.0f32
+            let s4 = std.f32.sin(p * 4.0f32) * 0.25f32
+            let s5 = std.f32.sin(p * 5.0f32) * 0.2f32
+            (s1 + s2 + s3 + s4 + s5) * 0.675f32
+        },
+        .Triangle => {
+            // Triangle band-limité (5 harmoniques impaires, série de Fourier) :
+            // même timbre doux mais coins remplacés par des courbes C1.
+            let s1 = std.f32.sin(p)
+            let s3 = std.f32.sin(p * 3.0f32) / 9.0f32
+            let s5 = std.f32.sin(p * 5.0f32) / 25.0f32
+            let s7 = std.f32.sin(p * 7.0f32) / 49.0f32
+            let s9 = std.f32.sin(p * 9.0f32) / 81.0f32
+            (s1 - s3 + s5 - s7 + s9) * 0.81057f32
+        },
+        .Noise => 0.0f32,
+    }
+}
+
+/// Rend une recette de synthèse en mono 48 kHz. Déterministe : même recette et
+/// même seed donnent exactement les mêmes échantillons. Jamais de NaN/infini.
+pub fn audio_render_tone(tone: AudioTone) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let dur = std.f32.max(0.001f32, std.f32.min(tone.duration, 8.0f32))
+    let count = (dur * AUDIO_SAMPLE_RATE.to_f32()).to_u64()
+    if count == 0u64 { return out }
+    let inv_sr = 1.0f32 / AUDIO_SAMPLE_RATE.to_f32()
+    let f0 = std.f32.max(0.0f32, tone.freq_start)
+    let f1 = std.f32.max(0.0f32, tone.freq_end)
+    let attack = std.f32.max(0.0f32, tone.attack)
+    let decay = std.f32.max(0.0f32, tone.decay)
+    let noise_mix = std.f32.clamp(tone.noise_mix, 0.0f32, 1.0f32)
+    let lp_on = tone.lowpass > 0.0f32
+    let w = 2.0f32 * std.f32.PI * std.f32.max(0.0f32, tone.lowpass) * inv_sr
+    let lp_coeff = if lp_on { std.f32.clamp(w / (1.0f32 + w), 0.0f32, 1.0f32) } else { 1.0f32 }
+    let drive = std.f32.max(0.0f32, tone.drive)
+    // Fondu de bord universel (5 ms max, jamais plus d'un huitième du clip) :
+    // tout clip commence et finit exactement à zéro, même avec decay = 0.
+    let edge = std.num.min<u64>(240u64, count / 8u64)
+    let edge_f = edge.to_f32()
+    let mut_phase = 0.0f32
+    let mut_lp = 0.0f32
+    let mut_seed = if tone.seed == 0u64 { 1u64 } else { tone.seed }
+    for i in 0..count {
+        let t = i.to_f32() * inv_sr
+        let x = if count > 1u64 { i.to_f32() / (count - 1u64).to_f32() } else { 0.0f32 }
+        let freq = f0 + (f1 - f0) * x
+        mut_phase += freq * inv_sr
+        let r = audio_next_u64(mut_seed)
+        mut_seed = r.0
+        let noise = r.1 * 2.0f32 - 1.0f32
+        let base = if tone.wave is .Noise {
+            noise
+        } else {
+            let fm = if tone.fm_index != 0.0f32 {
+                std.f32.sin(mut_phase * tone.fm_ratio * 2.0f32 * std.f32.PI) * tone.fm_index
+            } else {
+                0.0f32
+            }
+            let osc = audio_osc(tone.wave, mut_phase + fm)
+            osc * (1.0f32 - noise_mix) + noise * noise_mix
+        }
+        let filt = if lp_on {
+            mut_lp += lp_coeff * (base - mut_lp)
+            mut_lp
+        } else {
+            base
+        }
+        let env_a = if attack > 0.0f32 { audio_smooth(t / attack) } else { 1.0f32 }
+        let env_d = if decay > 0.0f32 { std.f32.pow(std.f32.max(0.0f32, 1.0f32 - x), decay) } else { 1.0f32 }
+        let mut_s = filt * env_a * env_d * tone.volume
+        if drive > 1.0f32 {
+            mut_s = mut_s * drive
+            mut_s = mut_s / (1.0f32 + std.f32.abs(mut_s))
+        } else if drive >= 0.0f32 && drive < 1.0f32 {
+            mut_s = mut_s * drive
+        }
+        if edge > 0u64 {
+            if i < edge { mut_s = mut_s * audio_smooth(i.to_f32() / edge_f) }
+            let rem = count - 1u64 - i
+            if rem < edge { mut_s = mut_s * audio_smooth(rem.to_f32() / edge_f) }
+        }
+        if !std.f32.is_finite(mut_s) { mut_s = 0.0f32 }
+        out.push(std.f32.clamp(mut_s, -1.5f32, 1.5f32))
+    }
+    out
+}
+
+/// Ajoute `src` dans `dst` à partir de `offset_frames` (allocation seulement
+/// au démarrage pour construire la banque).
+pub fn audio_mix_into(mut dst: Vec<f32>, src: [f32], offset_frames: u64, gain: f32) {
+    let need = offset_frames + src.len()
+    while dst.len() < need { dst.push(0.0f32) }
+    for i in 0..src.len() {
+        let idx = offset_frames + i
+        dst[idx] = dst[idx] + src[i] * gain
+    }
+}
+
+/// Réverbération courte déterministe (deux lignes à retard en peigne).
+pub fn audio_reverb_mono(samples: [f32], wet: f32, feedback: f32, delay_ms: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if samples.len() == 0u64 { return out }
+    let d1 = std.num.max<u64>(1u64, (std.f32.max(1.0f32, delay_ms) * 0.001f32 * AUDIO_SAMPLE_RATE.to_f32()).to_u64())
+    let d2 = std.num.max<u64>(1u64, (std.f32.max(1.0f32, delay_ms * 1.63f32) * 0.001f32 * AUDIO_SAMPLE_RATE.to_f32()).to_u64())
+    let b1: Vec<f32> = []
+    let b2: Vec<f32> = []
+    for _ in 0..d1 { b1.push(0.0f32) }
+    for _ in 0..d2 { b2.push(0.0f32) }
+    let w = std.f32.clamp(wet, 0.0f32, 1.0f32)
+    let fb = std.f32.clamp(feedback, 0.0f32, 0.92f32)
+    let n = samples.len()
+    let edge = std.num.min<u64>(480u64, n / 8u64)
+    let edge_f = edge.to_f32()
+    for i in 0..n {
+        let dry = samples[i]
+        let i1 = i % d1
+        let i2 = i % d2
+        let x1 = b1[i1]
+        let x2 = b2[i2]
+        b1[i1] = dry + x1 * fb
+        b2[i2] = dry + x2 * fb * 0.9f32
+        let mut_y = dry + (x1 + x2) * 0.5f32 * w
+        // La queue de réverbération s'éteint avant la fin du clip (pas de coupe).
+        if edge > 0u64 {
+            let rem = n - 1u64 - i
+            if rem < edge { mut_y = mut_y * audio_smooth(rem.to_f32() / edge_f) }
+        }
+        out.push(std.f32.clamp(mut_y, -1.5f32, 1.5f32))
+    }
+    out
+}
+
+/// Boucle sans clic : replie la fin sur le début par fondu croisé.
+pub fn audio_loop_wrap(samples: [f32], fade_frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = samples.len()
+    if n == 0u64 { return out }
+    let f = std.num.min<u64>(fade_frames, n / 2u64)
+    if f == 0u64 {
+        for s in samples { out.push(s) }
+        return out
+    }
+    let len = n - f
+    for i in 0..len {
+        if i < f {
+            let t = i.to_f32() / f.to_f32()
+            let a = samples[i]
+            let b = samples[len + i]
+            out.push(a * t + b * (1.0f32 - t))
+        } else {
+            out.push(samples[i])
+        }
+    }
+    out
+}
+
+/// Limiteur final : transparent sous 0,80, sature doucement vers 0,98 sans
+/// jamais dépasser 1,0 (testé sur des entrées monstrueuses et NaN).
+pub fn audio_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0f32 }
+    let a = std.f32.abs(x)
+    if a <= AUDIO_LIMIT_KNEE { return x }
+    let over = a - AUDIO_LIMIT_KNEE
+    let room = AUDIO_LIMIT_CEIL - AUDIO_LIMIT_KNEE
+    let y = AUDIO_LIMIT_KNEE + over / (1.0f32 + over / room)
+    if x < 0.0f32 { -y } else { y }
+}
+
+priv fn audio_engine_throttle_allow(mut e: AudioEngine, clip_id: u64) -> bool {
+    if e.throttle.len() == 0u64 { return true }
+    let key = clip_id + 1u64
+    for i in 0..e.throttle.len() {
+        if e.throttle[i].key == key {
+            if e.time_frames >= e.throttle[i].window_start + AUDIO_THROTTLE_WINDOW_FRAMES {
+                e.throttle[i].window_start = e.time_frames
+                e.throttle[i].count = 1u32
+                return true
+            }
+            if e.throttle[i].count >= AUDIO_THROTTLE_MAX {
+                return false
+            }
+            e.throttle[i].count += 1u32
+            return true
+        }
+    }
+    let slot = e.throttle_next % e.throttle.len()
+    e.throttle_next += 1u64
+    e.throttle[slot].key = key
+    e.throttle[slot].window_start = e.time_frames
+    e.throttle[slot].count = 1u32
+    true
+}
+
+/// Recopie une voix active dans les queues de libération (fondu 5 ms) pour
+/// qu'un vol de voix ou un arrêt ne coupe jamais un échantillon non nul.
+priv fn audio_engine_release_voice_fade(mut e: AudioEngine, v: AudioVoice, fade_frames: u32) {
+    if !v.active || e.releases.len() == 0u64 { return }
+    let slot = 0u64
+    let found = false
+    for i in 0..e.releases.len() {
+        if !e.releases[i].active {
+            slot = i
+            found = true
+            break
+        }
+    }
+    if !found { slot = 0u64 }
+    let rv = v
+    rv.active = true
+    rv.fade_in_left = 0u32
+    rv.fade_in_total = 0u32
+    let fade = std.num.max<u32>(fade_frames, 1u32)
+    rv.release_left = fade
+    rv.release_total = fade
+    rv.gain_target = rv.gain
+    rv.pan_target = rv.pan
+    e.releases[slot] = rv
+}
+
+priv fn audio_engine_release_voice(mut e: AudioEngine, v: AudioVoice) {
+    audio_engine_release_voice_fade(mut e, v, AUDIO_RELEASE_FRAMES)
+}
+
+/// Déclenche un clip avec priorité, vol de voix, throttling, plafond de voix
+/// simultanées par clip (AUDIO_MAX_VOICES_PER_CLIP, la plus ancienne s'éteint
+/// en fondu) et variation légère de hauteur/volume. Retourne un handle
+/// (voice+1) ou 0 si refusé.
+pub fn AudioEngine.play_ex(mut e: AudioEngine, clip_id: u64, gain: f32, pan: f32, priority: u8, vary: bool) -> u64 {
+    if clip_id >= e.clips.len() { return 0u64 }
+    if e.clips[clip_id].samples.len() == 0u64 { return 0u64 }
+    if !audio_engine_throttle_allow(mut e, clip_id) { return 0u64 }
+    if e.voices.len() == 0u64 { return 0u64 }
+    // Plafond de voix par clip : compte les voix du même clip encore audibles
+    // (gain_target > 0) ; au-delà du plafond, éteint la plus ancienne en fondu
+    // de rampe voix pour faire place à la nouvelle.
+    let same = 0u64
+    for ci in 0..e.voices.len() {
+        let vc = e.voices[ci]
+        if vc.active && vc.clip == clip_id && vc.gain_target > 0.0001f32 { same += 1u64 }
+    }
+    while same >= AUDIO_MAX_VOICES_PER_CLIP {
+        let mut_old = 0u64
+        let mut_old_frame = 0u64
+        let mut_found = false
+        for oi in 0..e.voices.len() {
+            let vo = e.voices[oi]
+            if vo.active && vo.clip == clip_id && vo.gain_target > 0.0001f32 {
+                if !mut_found || vo.started_frame < mut_old_frame {
+                    mut_old = oi
+                    mut_old_frame = vo.started_frame
+                    mut_found = true
+                }
+            }
+        }
+        if !mut_found { break }
+        e.voices[mut_old].gain_target = 0.0f32
+        same = same - 1u64
+    }
+    let vgain = std.f32.clamp(if std.f32.is_finite(gain) { gain } else { 0.0f32 }, 0.0f32, 4.0f32)
+    let vpan = std.f32.clamp(if std.f32.is_finite(pan) { pan } else { 0.0f32 }, -1.0f32, 1.0f32)
+    let mut_pitch = 1.0f32
+    let mut_gain = vgain
+    if vary {
+        let r1 = audio_next_u64(e.variation_state)
+        e.variation_state = r1.0
+        let r2 = audio_next_u64(e.variation_state)
+        e.variation_state = r2.0
+        mut_pitch = 0.975f32 + r1.1 * 0.05f32
+        mut_gain = vgain * (0.93f32 + r2.1 * 0.14f32)
+    }
+    let mut_slot = 0u64
+    let free = false
+    let mut_best_prio = 255u8
+    let mut_best_frame = 0u64
+    let mut_best_slot = 0u64
+    for i in 0..e.voices.len() {
+        let v = e.voices[i]
+        if !v.active {
+            mut_slot = i
+            free = true
+            break
+        }
+        if v.priority < mut_best_prio || (v.priority == mut_best_prio && v.started_frame < mut_best_frame) {
+            mut_best_prio = v.priority
+            mut_best_frame = v.started_frame
+            mut_best_slot = i
+        }
+    }
+    if !free {
+        if priority < mut_best_prio { return 0u64 }
+        mut_slot = mut_best_slot
+        audio_engine_release_voice(mut e, e.voices[mut_slot])
+    }
+    let looped = e.clips[clip_id].looped
+    let bus = AUDIO_BUS_EFFECTS
+    e.voices[mut_slot] = AudioVoice {
+        active: true,
+        clip: clip_id,
+        cursor: 0.0f32,
+        gain: mut_gain,
+        pan: vpan,
+        gain_target: mut_gain,
+        pan_target: vpan,
+        priority: priority,
+        bus: bus,
+        looped: looped,
+        started_frame: e.time_frames,
+        pitch: mut_pitch,
+        fade_in_left: 24u32,
+        fade_in_total: 24u32,
+    }
+    mut_slot + 1u64
+}
+
+/// Variante standard : variation active, bus effets par défaut.
+pub fn AudioEngine.play(mut e: AudioEngine, clip_id: u64, gain: f32, pan: f32, priority: u8) -> u64 {
+    e.play_ex(clip_id, gain, pan, priority, true)
+}
+
+/// Déclenche un clip spatialisé selon la distance à l'écouteur (atténuation
+/// 1/d² jusqu'à 28 m, panoramique projeté sur l'axe droit de l'écouteur).
+/// vary=false joue la prise à l'identique (hauteur et gain fixes).
+pub fn AudioEngine.play_at_ex(mut e: AudioEngine, clip_id: u64, x: f32, z: f32, gain: f32, priority: u8, vary: bool) -> u64 {
+    let dx = x - e.listener_x
+    let dz = z - e.listener_z
+    let d2 = dx * dx + dz * dz
+    let max_d = 28.0f32
+    if d2 >= max_d * max_d { return 0u64 }
+    let d = std.f32.sqrt(d2)
+    let norm = 1.0f32 - d / max_d
+    let att = norm * norm
+    let lateral = std.f32.clamp((dx * e.listener_right_x + dz * e.listener_right_z) / std.f32.max(d, 0.0001f32), -1.0f32, 1.0f32)
+    let pan = lateral * 0.85f32
+    e.play_ex(clip_id, gain * att, pan, priority, vary)
+}
+
+/// Variante spatialisée standard (variation active).
+pub fn AudioEngine.play_at(mut e: AudioEngine, clip_id: u64, x: f32, z: f32, gain: f32, priority: u8) -> u64 {
+    e.play_at_ex(clip_id, x, z, gain, priority, true)
+}
+
+/// Rafale : rejoue le clip à l'identique (sans variation) en coupant la queue
+/// de toute voix active sur le même clip par un fondu linéaire de
+/// fade_frames trames (15 ms = 720 trames à 48 kHz).
+pub fn AudioEngine.play_cut(mut e: AudioEngine, clip_id: u64, gain: f32, pan: f32, priority: u8, fade_frames: u32) -> u64 {
+    if clip_id < e.clips.len() {
+        for i in 0..e.voices.len() {
+            if e.voices[i].active && e.voices[i].clip == clip_id {
+                audio_engine_release_voice_fade(mut e, e.voices[i], fade_frames)
+                e.voices[i].active = false
+            }
+        }
+    }
+    e.play_ex(clip_id, gain, pan, priority, false)
+}
+
+/// Démarre une boucle (ambiance, moteur, nappe) sans throttling ni variation
+/// de hauteur. Retourne un handle (voice+1) ou 0.
+pub fn AudioEngine.start_loop(mut e: AudioEngine, clip_id: u64, gain: f32, pan: f32, priority: u8, bus: u8) -> u64 {
+    if clip_id >= e.clips.len() { return 0u64 }
+    if e.clips[clip_id].samples.len() == 0u64 { return 0u64 }
+    if e.voices.len() == 0u64 { return 0u64 }
+    let mut_slot = 0u64
+    let free = false
+    let mut_best_prio = 255u8
+    let mut_best_slot = 0u64
+    for i in 0..e.voices.len() {
+        let v = e.voices[i]
+        if !v.active {
+            mut_slot = i
+            free = true
+            break
+        }
+        if v.priority < mut_best_prio {
+            mut_best_prio = v.priority
+            mut_best_slot = i
+        }
+    }
+    if !free {
+        if priority < mut_best_prio { return 0u64 }
+        mut_slot = mut_best_slot
+        audio_engine_release_voice(mut e, e.voices[mut_slot])
+    }
+    let g = std.f32.clamp(gain, 0.0f32, 4.0f32)
+    let p = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    e.voices[mut_slot] = AudioVoice {
+        active: true,
+        clip: clip_id,
+        cursor: 0.0f32,
+        gain: g,
+        pan: p,
+        gain_target: g,
+        pan_target: p,
+        priority: priority,
+        bus: std.num.min<u8>(bus, 3u8),
+        looped: true,
+        started_frame: e.time_frames,
+        pitch: 1.0f32,
+        fade_in_left: AUDIO_LOOP_FADE_FRAMES,
+        fade_in_total: AUDIO_LOOP_FADE_FRAMES,
+    }
+    mut_slot + 1u64
+}
+
+/// Met à jour une boucle existante (handle de start_loop) ; active=false la
+/// libère.
+pub fn AudioEngine.set_loop(mut e: AudioEngine, handle: u64, gain: f32, pan: f32, active: bool) {
+    if handle == 0u64 || handle > e.voices.len() { return }
+    let idx = handle - 1u64
+    if active {
+        if !e.voices[idx].active { return }
+        e.voices[idx].gain_target = std.f32.clamp(gain, 0.0f32, 4.0f32)
+        e.voices[idx].pan_target = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    } else {
+        // Fondu de sortie : la voix s'éteint en 40 ms puis se libère.
+        e.voices[idx].gain_target = 0.0f32
+        if e.voices[idx].gain <= 0.0001f32 { e.voices[idx].active = false }
+    }
+}
+
+pub fn AudioEngine.stop_all(mut e: AudioEngine) {
+    for i in 0..e.voices.len() {
+        if e.voices[i].active {
+            e.voices[i].gain_target = 0.0f32
+            if e.voices[i].gain <= 0.0001f32 { e.voices[i].active = false }
+        }
+    }
+}
+
+pub fn AudioEngine.active_voices(e: AudioEngine) -> u64 {
+    let n = 0u64
+    for v in e.voices { if v.active { n += 1u64 } }
+    n
+}
+
+pub fn AudioEngine.voice_at(e: AudioEngine, handle: u64) -> Option<AudioVoice> {
+    if handle == 0u64 || handle > e.voices.len() { return .None }
+    let v = e.voices[handle - 1u64]
+    if v.active { .Some(v) } else { .None }
+}
+
+priv fn audio_move_toward(cur: f32, target: f32, max_delta: f32) -> f32 {
+    if max_delta <= 0.0f32 { return cur }
+    if cur < target { std.f32.min(target, cur + max_delta) }
+    else if cur > target { std.f32.max(target, cur - max_delta) }
+    else { cur }
+}
+
+/// Rend un bloc stéréo entrelacé (frames × 2) : voix du mixeur + musique
+/// externe optionnelle (même format), puis master et limiteur final. Toutes
+/// les variations de gain/pan/bus/master/ducking sont lissées par rampes
+/// linéaires (aucun saut d'échantillon) ; les voix volées ou arrêtées passent
+/// par une queue de libération de 5 ms.
+pub fn AudioEngine.render(mut e: AudioEngine, frames: u64, music: [f32]) -> Vec<f32> {
+    let n = std.num.min<u64>(frames, 4096u64)
+    let out: Vec<f32> = []
+    let need = n * 2u64
+    if need > 0u64 {
+        for _ in 0..need { out.push(0.0f32) }
+    }
+    if n == 0u64 { return out }
+    let nf = n.to_f32()
+    let inv_n = 1.0f32 / nf
+    // Cibles de fin de bloc, atteintes par rampe depuis les valeurs courantes.
+    let bus_start = e.buses_cur
+    let bus_end = e.buses_cur
+    for bi in 0..4u64 {
+        bus_end[bi] = audio_move_toward(bus_start[bi], e.buses[bi], nf / AUDIO_MASTER_RAMP_FRAMES)
+    }
+    let master_start = e.master_cur
+    let master_end = audio_move_toward(master_start, e.master, nf / AUDIO_MASTER_RAMP_FRAMES)
+    let duck_start = e.duck_current
+    let duck_span = if AUDIO_DUCK_RAMP_SECONDS > 0.0f32 {
+        AUDIO_DUCK_RAMP_SECONDS * AUDIO_SAMPLE_RATE.to_f32()
+    } else { 1.0f32 }
+    let duck_end = audio_move_toward(duck_start, e.duck_target, nf / duck_span)
+
+    // Voix actives (32 max).
+    for vi in 0..e.voices.len() {
+        let v = e.voices[vi]
+        if !v.active { continue }
+        if v.clip >= e.clips.len() { e.voices[vi].active = false; continue }
+        let sample_count = e.clips[v.clip].samples.len()
+        if sample_count == 0u64 { e.voices[vi].active = false; continue }
+        if v.gain_target <= 0.00001f32 && v.gain <= 0.00001f32 {
+            e.voices[vi].active = false
+            continue
+        }
+        let new_gain = audio_move_toward(v.gain, v.gain_target, nf / AUDIO_VOICE_RAMP_FRAMES)
+        let new_pan = audio_move_toward(v.pan, v.pan_target, 2.0f32 * nf / AUDIO_VOICE_RAMP_FRAMES)
+        let bus_idx = std.num.min<u64>(v.bus.to_u64(), 3u64)
+        let bg0 = bus_start[bus_idx]
+        let bg1 = bus_end[bus_idx]
+        let ang0 = (v.pan + 1.0f32) * (std.f32.PI * 0.25f32)
+        let ang1 = (new_pan + 1.0f32) * (std.f32.PI * 0.25f32)
+        let gl0 = std.f32.cos(ang0) * v.gain * bg0
+        let gr0 = std.f32.sin(ang0) * v.gain * bg0
+        let gl1 = std.f32.cos(ang1) * new_gain * bg1
+        let gr1 = std.f32.sin(ang1) * new_gain * bg1
+        let dgl = (gl1 - gl0) * inv_n
+        let dgr = (gr1 - gr0) * inv_n
+        let mut_cursor = v.cursor
+        let mut_ended = false
+        let nfclip = sample_count.to_f32()
+        let fade_total = v.fade_in_total.to_f32()
+        let mut_fade = v.fade_in_left
+        for i in 0..n {
+            if mut_ended { break }
+            let idx0 = mut_cursor.to_u64()
+            if idx0 >= sample_count {
+                if v.looped {
+                    mut_cursor -= nfclip
+                    continue
+                } else {
+                    mut_ended = true
+                    break
+                }
+            }
+            let idx1 = if idx0 + 1u64 < sample_count { idx0 + 1u64 } else if v.looped { 0u64 } else { idx0 }
+            let frac = mut_cursor - idx0.to_f32()
+            let s0 = e.clips[v.clip].samples[idx0]
+            let s1 = e.clips[v.clip].samples[idx1]
+            let s = s0 + (s1 - s0) * frac
+            let fi = i.to_f32()
+            let fade = if mut_fade > 0u32 {
+                let rem = if mut_fade > i.to_u32() { mut_fade - i.to_u32() } else { 0u32 }
+                std.f32.clamp(1.0f32 - rem.to_f32() / std.f32.max(fade_total, 1.0f32), 0.0f32, 1.0f32)
+            } else { 1.0f32 }
+            let gl = (gl0 + dgl * fi) * fade
+            let gr = (gr0 + dgr * fi) * fade
+            let base = i * 2u64
+            out[base] = out[base] + s * gl
+            out[base + 1u64] = out[base + 1u64] + s * gr
+            mut_cursor += v.pitch
+            if mut_cursor >= nfclip {
+                if v.looped {
+                    mut_cursor -= nfclip
+                }
+            }
+        }
+        if mut_fade > n.to_u32() { mut_fade -= n.to_u32(); } else { mut_fade = 0u32 }
+        e.voices[vi].gain = new_gain
+        e.voices[vi].pan = new_pan
+        e.voices[vi].fade_in_left = mut_fade
+        if mut_ended {
+            e.voices[vi].active = false
+        } else if mut_cursor >= nfclip {
+            if v.looped {
+                let m = mut_cursor - (mut_cursor / nfclip).to_u64().to_f32() * nfclip
+                e.voices[vi].cursor = std.f32.max(0.0f32, m)
+            } else {
+                e.voices[vi].active = false
+            }
+        } else {
+            e.voices[vi].cursor = mut_cursor
+        }
+    }
+
+    // Queues de libération (fondu 5 ms) : aucun clic au vol/arrêt d'une voix.
+    for ri in 0..e.releases.len() {
+        let v = e.releases[ri]
+        if !v.active { continue }
+        if v.clip >= e.clips.len() { e.releases[ri].active = false; continue }
+        let sample_count = e.clips[v.clip].samples.len()
+        if sample_count == 0u64 || v.release_left == 0u32 { e.releases[ri].active = false; continue }
+        let bus_idx = std.num.min<u64>(v.bus.to_u64(), 3u64)
+        let bg0 = bus_start[bus_idx]
+        let bg1 = bus_end[bus_idx]
+        let ang = (v.pan + 1.0f32) * (std.f32.PI * 0.25f32)
+        let gl0 = std.f32.cos(ang) * v.gain * bg0
+        let gr0 = std.f32.sin(ang) * v.gain * bg0
+        let gl1 = gl0 / std.f32.max(bg0, 0.00001f32) * bg1
+        let gr1 = gr0 / std.f32.max(bg0, 0.00001f32) * bg1
+        let dgl = (gl1 - gl0) * inv_n
+        let dgr = (gr1 - gr0) * inv_n
+        let mut_cursor = v.cursor
+        let mut_ended = false
+        let nfclip = sample_count.to_f32()
+        let total_f = std.f32.max(1.0f32, v.release_total.to_f32())
+        let rem0 = v.release_left
+        for i in 0..n {
+            if mut_ended { break }
+            let idx0 = mut_cursor.to_u64()
+            if idx0 >= sample_count {
+                if v.looped {
+                    mut_cursor -= nfclip
+                    continue
+                } else {
+                    mut_ended = true
+                    break
+                }
+            }
+            let idx1 = if idx0 + 1u64 < sample_count { idx0 + 1u64 } else if v.looped { 0u64 } else { idx0 }
+            let frac = mut_cursor - idx0.to_f32()
+            let s0 = e.clips[v.clip].samples[idx0]
+            let s1 = e.clips[v.clip].samples[idx1]
+            let s = s0 + (s1 - s0) * frac
+            let rem = if rem0 > i.to_u32() { rem0 - i.to_u32() } else { 0u32 }
+            let fade = std.f32.clamp(rem.to_f32() / total_f, 0.0f32, 1.0f32)
+            let fi = i.to_f32()
+            let gl = (gl0 + dgl * fi) * fade
+            let gr = (gr0 + dgr * fi) * fade
+            let base = i * 2u64
+            out[base] = out[base] + s * gl
+            out[base + 1u64] = out[base + 1u64] + s * gr
+            mut_cursor += v.pitch
+            if mut_cursor >= nfclip && v.looped { mut_cursor -= nfclip }
+        }
+        if rem0 <= n.to_u32() {
+            e.releases[ri].active = false
+        } else {
+            e.releases[ri].release_left = rem0 - n.to_u32()
+        }
+        e.releases[ri].cursor = mut_cursor
+    }
+
+    // Musique externe : bus musique × ducking, tous deux lissés par échantillon.
+    let bus_m0 = bus_start[1u64]
+    let bus_m1 = bus_end[1u64]
+    if music.len() >= need {
+        for i in 0..n {
+            let t = i.to_f32() * inv_n
+            let duck = duck_start + (duck_end - duck_start) * t
+            let bus_m = bus_m0 + (bus_m1 - bus_m0) * t
+            let mg = duck * bus_m
+            let base = i * 2u64
+            out[base] = out[base] + music[base] * mg
+            out[base + 1u64] = out[base + 1u64] + music[base + 1u64] * mg
+        }
+    }
+    // Master lissé + limiteur final.
+    for i in 0..n {
+        let t = i.to_f32() * inv_n
+        let master = master_start + (master_end - master_start) * t
+        let base = i * 2u64
+        out[base] = audio_limit(out[base] * master)
+        out[base + 1u64] = audio_limit(out[base + 1u64] * master)
+    }
+    e.master_cur = master_end
+    e.buses_cur = bus_end
+    e.duck_current = duck_end
+    e.time_frames += n
+    out
+}
+
+/// Encode un bloc PCM 16 bits stéréo en WAV (RIFF) dans un Vec<u8>.
+pub fn audio_wav_bytes(left: [f32], right: [f32]) -> Vec<u8> {
+    let frames = std.num.min<u64>(left.len(), right.len())
+    let data_len = frames * 4u64
+    let w = std.bytes.Writer.new()
+    for b in std.bytes.of_str("RIFF") { w.push_u8(b) }
+    w.push_u32_le((36u64 + data_len).to_u32())
+    for b in std.bytes.of_str("WAVE") { w.push_u8(b) }
+    for b in std.bytes.of_str("fmt ") { w.push_u8(b) }
+    w.push_u32_le(16u32)
+    w.push_u16_le(1u16) // PCM
+    w.push_u16_le(2u16) // stéréo
+    w.push_u32_le(AUDIO_SAMPLE_RATE)
+    w.push_u32_le(AUDIO_SAMPLE_RATE * 4u32)
+    w.push_u16_le(4u16)
+    w.push_u16_le(16u16)
+    for b in std.bytes.of_str("data") { w.push_u8(b) }
+    w.push_u32_le(data_len.to_u32())
+    for i in 0..frames {
+        let l = std.f32.clamp(left[i], -1.0f32, 1.0f32)
+        let r = std.f32.clamp(right[i], -1.0f32, 1.0f32)
+        let li = (l * 32767.0f32).round().to_i32()
+        let ri = (r * 32767.0f32).round().to_i32()
+        let lu = if li < 0 { (li + 65536i32).to_u16() } else { li.to_u16() }
+        let ru = if ri < 0 { (ri + 65536i32).to_u16() } else { ri.to_u16() }
+        w.push_u16_le(lu)
+        w.push_u16_le(ru)
+    }
+    w.into_vec()
+}
+
+/// Service FFI du périphérique audio Linux (ALSA) : le fil audio dédié MIXE
+/// lui-même (audio_mixer.c) ; le fil principal poste des événements dans une
+/// file SPSC sans verrou et soumet la musique dans un anneau SPSC avec avance.
+/// Ouverture muette si aucun périphérique. Mode « null » déterministe pour les
+/// tests (open_null + pump + dump_wav), sans périphérique ni fil.
+pub extern service AudioHost {
+    fn open() -> u64 = "sang_audio_open"
+    fn start() -> u64 = "sang_audio_start"
+    fn open_null() -> u64 = "sang_audio_open_null"
+    fn close() -> u64 = "sang_audio_close"
+    fn opened() -> u64 = "sang_audio_opened"
+    fn pump(blocks: u64) -> u64 = "sang_audio_pump"
+    fn dump_enable(cap_frames: u64) -> u64 = "sang_audio_dump_enable"
+    fn set_clip(id: u64, samples: [f32], looped: u64) -> u64 = "sang_audio_set_clip"
+    fn play(clip: u64, gain: f32, pan: f32, prio: u64, vary: u64) -> u64 = "sang_audio_play"
+    fn play_cut(clip: u64, gain: f32, pan: f32, prio: u64, fade: u64) -> u64 = "sang_audio_play_cut"
+    fn loop_set(channel: u64, clip: u64, gain: f32, pan: f32, prio: u64, bus: u64, active: u64) -> u64 = "sang_audio_loop_set"
+    fn stop_all() -> u64 = "sang_audio_stop_all"
+    fn set_volumes(master: f32, fx: f32, music: f32, iface: f32, amb: f32) -> u64 = "sang_audio_set_volumes"
+    fn set_duck(ducked: u64) -> u64 = "sang_audio_set_duck"
+    fn submit_music(samples: [f32]) -> u64 = "sang_audio_submit_music"
+    fn music_buffered() -> u64 = "sang_audio_music_buffered"
+    fn time_frames() -> u64 = "sang_audio_time_frames"
+    fn buffer_ms() -> u64 = "sang_audio_buffer_ms"
+    fn adapt_probe(op: u64, arg: u64) -> u64 = "sang_audio_adapt_probe"
+    fn stats(mut out: [u64]) -> u64 = "sang_audio_stats"
+    fn dump_wav(path: [u8]) -> u64 = "sang_audio_dump_wav"
+    fn write_wav(path: [u8], left: [f32], right: [f32]) -> u64 = "sang_audio_write_wav"
+}
