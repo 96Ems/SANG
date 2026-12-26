@@ -97,7 +97,6 @@ and seed; the mixer does not use the simulation RNG.
 | `wav_error_message(err) -> str` / `wav_error_code(err) -> u32` | readable message / stable code (`WAV_ERR_*`) for logs and tests |
 
 Tests: `wav_tests.blood` (mono, stereo, truncated, non-PCM format, empty,
-magic, frequency, depth, channels, absent file).cat: ~/Work/blood-tmp/doc-ogg.md: No such file or directory
 
 
 ## Ogg Vorbis streaming decoding — `ogg.blood` + `ogg_vorbis.c`
