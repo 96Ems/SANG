@@ -1014,3 +1014,42 @@ documented here ahead of the original API.md update:
 | `gpu_set_upscale_mode` | `(m: u32) needs { GpuHost }` — upscale filter mode: 0 = linear, 1 = sharpness (5 taps). Generic, applies to the render-scale reduction pass. |
 | `gpu_internal_width` | `() -> u64 needs { GpuHost }` — actual internal width rendered at the last pre_pass (differs from native when render scale != 1.0). |
 | `gpu_internal_height` | `() -> u64 needs { GpuHost }` — actual internal height rendered at the last pre_pass. |
+
+### Upscale modes and internal size (R17/R18)
+
+- `gpu_set_render_scale` accepts [0.5, 3]: a scale <1 renders the 3D scene
+  below native then enlarges it into the native target.
+- `gpu_set_upscale_mode(0|1|2)`: 0 = linear sampling, 1 = 5-tap
+  sharpness variant (center 1.36, neighbors 0.09, via `textureDimensions`,
+  no extra uniform); 2 = bicubic Catmull-Rom 4x4 (slight negative weights,
+  clamped edges) — sub-native enlargement stays smooth on fine lines.
+- `gpu_internal_width` / `gpu_internal_height`: actual internal size rendered
+  at the last pre_pass (readable for dynamic scale control).
+
+
+## Baked volumetric light volume (R21)
+
+Baked at zone load into a low-resolution 3D volume (128 x 128 x 12 layers,
+RGBA16F, 88 x 88 m area over 12 m height) containing per cell:
+- W texture: scalar weights of the 4 lamp groups (RGBA);
+- D texture: encoded dominant direction (RGB = dir * 0.5 + 0.5) + total weight.
+
+The bake casts a ray from each cell toward each point light and tests
+occlusion against 3D AABBs of the scenery (footprints + height).
+12 submits (one layer per submit), optional measurement by readback.
+
+Sampling in `fs_lighting` / `fs_lighting_ext`: manual trilinear
+interpolation between 2 layers of the texture array, offset along the
+normal (`vol_noffset`, default 0.35 m) against leaks, wrap term (default
+0.25), N.L with the dominant direction. Group colors and gains come from
+uniforms (live, for the pulse wave).
+
+Blood API (`sang`): `gpu_bake_volume(lights, boxes, ox, oy, oz, sx, sy, sz)`,
+`gpu_light_point_group(pos, color, intensity, range, group)`,
+`gpu_set_vol_group(idx, gain)`, `gpu_set_vol_color(idx, r, g, b)`,
+`gpu_set_vol_wrap(w)`, `gpu_set_vol_noffset(m)`, `gpu_set_vol_measure(on)`,
+`gpu_vol_last_ms()`. struct `GpuBox { bmin: Vec4, bmax: Vec4 }`.
+
+Video memory: 2 x 128 x 128 x 12 x 8 B = 3.1 MB + light/box buffers.
+Debug: composite view 10 = volume contribution alone
+(constant `GPU_DEBUG_VOLUME = 10` in `gpu_hdr.blood`, set via`gpu_hdr_set_debug_view`).

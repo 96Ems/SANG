@@ -117,7 +117,7 @@ env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb
 
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) for the engine layers and
   frame path.
-- Read [API.md](API.md) for the full API reference, organized by module
+- Read [API reference](api/index.md) for the full API reference, organized by module
   in [`api/`](api/).
 - Explore `viewer/main.blood` in the SANG repository for input handling,
   camera controls, and all rendering paths.

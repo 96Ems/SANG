@@ -97,4 +97,34 @@ and seed; the mixer does not use the simulation RNG.
 | `wav_error_message(err) -> str` / `wav_error_code(err) -> u32` | readable message / stable code (`WAV_ERR_*`) for logs and tests |
 
 Tests: `wav_tests.blood` (mono, stereo, truncated, non-PCM format, empty,
-magic, frequency, depth, channels, absent file).
+magic, frequency, depth, channels, absent file).cat: ~/Work/blood-tmp/doc-ogg.md: No such file or directory
+
+
+## Ogg Vorbis streaming decoding — `ogg.blood` + `ogg_vorbis.c`
+
+On-the-fly decoding of OGG Vorbis files (system libvorbisfile, linked via
+`package.blood`) to interleaved stereo f32 48 kHz stream. The C handle
+copies the bytes at open (the source buffer can be freed after the call);
+decoding is incremental in blocks on the calling thread and loops
+automatically at end of stream — assets are prepared with a baked loop
+fade (see `audio_loop_wrap`), the seam is continuous by construction.
+
+| Item | Signature / contract |
+|---|---|
+| `OggError` | typed errors: `Io { message }`, `Format`, `UnsupportedRate { rate }`, `UnsupportedChannels { count }`, `Empty`, `Decode { code }`; `ogg_error_code` / `ogg_error_message` |
+| `OggHost` | `pub extern service` (`sang_ogg_*` symbols): `open(data, err)`, `decode(handle, out, max_frames)`, `total_frames`, `channels`, `loops`, `error`, `close` |
+| `OggStream` | `{ total_frames, channels }` + private handle; `ogg_stream_none()` neutral value |
+| `ogg_open(bytes)` | opens a stream from bytes; 48000 Hz required, 1 or 2 channels (mono duplicated L=R); typed errors, never silent mute |
+| `ogg_stream_decode(mut s, max_frames)` | decodes up to `max_frames` frames (2 floats per frame), loops at end of stream; returns an interleaved stereo `Vec<f32>` |
+| `ogg_stream_loops(s)` / `ogg_stream_close(mut s)` | loop counter / idempotent C handle close |
+| `ogg_load_file(path)` | reads the file (`needs { std.sys.Fs }`) then opens the stream; explicit `Io` error if absent |
+| `ogg_decode_all(bytes)` | decodes the entire stream (without looping) then closes: tests and seam verification |
+
+Contract: no decoding in the real-time audio thread (called by the main
+thread, music pump); no disk reads during decoding. Tests:
+`ogg_tests.blood` (fixtures `assets/ogg/`, typed errors, determinism,
+looping, sample-level seam).
+
+
+Error codes: `OGG_ERR_FORMAT`=1, `OGG_ERR_RATE`=2, `OGG_ERR_CHANNELS`=3,
+`OGG_ERR_EMPTY`=4, `OGG_ERR_DECODE`=5, `OGG_ERR_MEMORY`=6, `OGG_ERR_IO`=7.
