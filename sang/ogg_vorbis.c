@@ -1,10 +1,10 @@
-// SANG — décodage OGG Vorbis (libvorbisfile système) en flux stéréo 48 kHz.
-// Ouverture depuis un tampon mémoire (copié dans le handle : le tampon source
-// peut être libéré après l'appel), décodage incrémental par blocs sur le fil
-// appelant, bouclage automatique en fin de flux. Les assets sont préparés avec
-// un fondu de boucle cuit (voir audio_loop_wrap) : le raccord de boucle est
-// continu par construction, aucun trou audible. Ce décodeur est appelé par le
-// fil principal (pompe musique), jamais par le fil de mixage temps réel.
+// SANG — OGG Vorbis decoding (system libvorbisfile) to stereo 48 kHz stream.
+// Opens from a memory buffer (copied into the handle: the source buffer
+// may be freed after the call), incremental block decoding on the
+// calling thread, automatic looping at end of stream. Assets are prepared with
+// a baked loop fade (see audio_loop_wrap): the loop junction is
+// continuous by construction, no audible gap. This decoder is called by the
+// main thread (music pump), never by the real-time mixing thread.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,7 +66,7 @@ static int sang_ogg_close_cb(void *datasource) {
     return 0; // la copie est libérée par sang_ogg_close
 }
 
-// err[0] = code d'erreur, err[1] = fréquence lue, err[2] = canaux lus.
+// err[0] = error code, err[1] = sample rate read, err[2] = channels read.
 uint64_t sang_ogg_open(const uint8_t *data, uint64_t len, uint64_t *err, uint64_t err_cap) {
     if (err && err_cap > 0u) { err[0] = 0u; err[1] = 0u; err[2] = 0u; }
     if (!data || len == 0u) {
@@ -144,8 +144,8 @@ uint64_t sang_ogg_open(const uint8_t *data, uint64_t len, uint64_t *err, uint64_
     return (uint64_t)(uintptr_t)s;
 }
 
-// Décode jusqu'à max_frames trames dans out (stéréo entrelacé, out_count
-// flottants disponibles). Boucle au début du flux en fin de fichier.
+// Decodes up to max_frames frames into out (interleaved stereo, out_count
+// floats available). Loops back to start of stream at end of file.
 uint64_t sang_ogg_decode(uint64_t handle, float *out, uint64_t out_count, uint64_t max_frames) {
     SangOgg *s = (SangOgg *)(uintptr_t)handle;
     if (!s || !s->live || !out) return 0u;
@@ -168,7 +168,7 @@ uint64_t sang_ogg_decode(uint64_t handle, float *out, uint64_t out_count, uint64
             written += (uint64_t)n;
             zero_wraps = 0;
         } else if (rc == 0) {
-            // Fin de flux : retour au début (fondu de boucle cuit dans l'asset).
+            // End of stream: return to start (loop fade baked into the asset).
             if (ov_pcm_seek(&s->vf, 0) != 0) { s->error = SANG_OGG_ERR_DECODE; break; }
             s->loops += 1u;
             zero_wraps += 1;
