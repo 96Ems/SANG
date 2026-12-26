@@ -119,7 +119,7 @@ typedef struct {
     float uv[2];             // 32..40
     float pad2[2];           // 40..48
     uint32_t joints[4];      // 48..64  (indices de joints, 4 influences)
-    float weights[4];        // 64..80  (poids, 4 influences)
+    float weights[4];        // 64..80  (weights, 4 influences)
     uint32_t mat_pad[4];     // 80..96  (x = material_index)
 } SangGpuSkinVertex;         // 96 octets
 
@@ -220,13 +220,13 @@ typedef struct {
 
 // Uniform of the deferred pass: 256 bytes (144 R3A + 112 volume R21).
 typedef struct {
-    float inv_view_proj[16]; // 0..64    inverse view-projection (reconstruction position monde)
+    float inv_view_proj[16]; // 0..64    inverse view-projection (world position reconstruction)
     float eye[4];            // 64..80   xyz eye + pad
     float ambient[4];        // 80..96   linear rgb + intensity in a (diffuse only)
     float clear_color[4];    // 96..112  linear background (pixels without geometry, WITHOUT tonemap)
     float params[4];         // 112..128 x = exposition, y = tonemap (0 = ACES), z = debug_view, w = light_count
     float params2[4];        // 128..144 x = width px, y = height px, z = near, w = far (debug views depth 3=persp/7=ortho)
-    float vol_xform[4];   // 144..160 xyz = origine monde du volume, w = pad (R21)
+    float vol_xform[4];   // 144..160 xyz = world origin of the volume, w = pad (R21)
     float vol_inv[4];      // 160..176 xyz = 1/size (x, height, z), w = anti-leak normal offset
     float vol_gain[4];     // 176..192 live gain of each lamp group
     float vol_col0[4];     // 192..208 rgb groupe 0, w = wrap (part ambient directionnelle)
@@ -243,7 +243,7 @@ typedef struct {
 // (same offsets), only the size goes from 96 to 112 bytes.
 typedef struct {
     float light_vp[16];   // 0..64   mat4 column-major (layout math.Mat4)
-    float params[4];      // 64..80  x = biais constant, y = normal_offset monde,
+    float params[4];      // 64..80  x = constant bias, y = world normal_offset,
                           //          z = texel_size (1/taille), w = enabled (frame)
     float params2[4];     // 80..96  x = near light, y = far light,
                           //          z = index caster (float), w = taille (float)
@@ -295,11 +295,11 @@ _Static_assert(offsetof(SangGpuDeferred, vol_col3) == 240u, "deferred vol_col3 o
 #define SANG_GPU_BLOOM_RADIUS_MAX 8.0f
 
 // Bloom config staged on the CPU side: 32 bytes (2 vec4).
-//   params  : x = seuil (threshold), y = knee (adoucissement du seuil),
+//   params  : x = threshold, y = knee (threshold softening),
 //             z = glow intensity, w = pad (enabled lives in bloom_enabled)
 //   params2: x = weight of the half-resolution scale, y = weight of the scale
 //             quarter resolution, z = radius of the half blur (texels, integer),
-//             w = rayon du flou quart (texels, entier)
+//             w = quarter blur radius (texels, integer)
 typedef struct {
     float params[4];   // 0..16
     float params2[4];  // 16..32
@@ -313,8 +313,8 @@ typedef struct {
 // uniforms rewritten between passes.
 //   params  : x = threshold, y = knee, z = intensity, w = enabled (1.0)
 //   params2: x = half weight, y = quarter weight, z = width px, w = height px
-//   params3 : x = demi_w, y = demi_h, z = quart_w, w = quart_h
-//   params4 : x = rayon demi (texels), y = rayon quart (texels), z/w = pad
+//   params3 : x = half_w, y = half_h, z = quarter_w, w = quarter_h
+//   params4 : x = half radius (texels), y = quarter radius (texels), z/w = pad
 typedef struct {
     float params[4];   // 0..16
     float params2[4];  // 16..32
@@ -401,10 +401,10 @@ _Static_assert(offsetof(SangGpuEnv, flags) == 192u, "env flags offset");
 typedef struct {
     uint32_t flags;
     int ssao_ortho;              // 1 = projection orthographique (explicite)
-    float ssao_radius;           // rayon monde
+    float ssao_radius;           // world radius
     float ssao_intensity;        // [0,1]
-    float ssao_bias;             // biais monde
-    float fxaa_threshold;        // seuil de range luma (luma sqrt)
+    float ssao_bias;             // world bias
+    float fxaa_threshold;        // luma range threshold (luma sqrt)
     float fxaa_subpix;           // [0,1]
     float grade_contrast;        // > 0 (default 1)
     float grade_saturation;      // >= 0 (default 1)
@@ -472,14 +472,14 @@ _Static_assert(offsetof(SangGpuSsaoFrame, params3) == 160u, "ssao params3 offset
 
 // GPU layouts 64 bytes (4 vec4), shared C/Blood/BGSL.
 typedef struct {
-    float pos[4];   // xyz position monde, w seed
+    float pos[4];   // xyz world position, w seed
     float size[4];  // x = half_w, y = half_h, z = rotation, w = shape (0..6)
     float color[4]; // rgb HDR, w alpha
     float dir[4];   // xyz direction (orientation 2), w orientation (0/1/2)
 } SangGpuFxSprite;  // 64 octets
 
 typedef struct {
-    float p0[4];        // xyz, w = width0 (largeur totale monde)
+    float p0[4];        // xyz, w = width0 (total world width)
     float p1[4];        // xyz, w = width1
     float alpha_seed[4];// x = alpha0, y = alpha1, z = seed, w pad
     float color[4];     // rgb HDR, w pad
@@ -506,7 +506,7 @@ typedef struct {
 
 // Occlusion cutout uniform: 176 bytes (align 16).
 typedef struct {
-    float focus[4];    // 0..16   xyz point focal monde, w = enabled (0/1)
+    float focus[4];    // 0..16   xyz world focal point, w = enabled (0/1)
     float params[4];   // 16..32  x radius_px, y softness_px, z viewport_w, w viewport_h
     float params2[4];  // 32..48  x enabled, y/z/w pad
     uint32_t mask[32]; // 48..176 1024 bits (R1 materials opt-in)
@@ -709,7 +709,7 @@ typedef struct {
     // combined with --hdr-pbr); otherwise all R1/R2/R3A paths are unchanged.
     int shadow_enabled;
     uint64_t shadow_caster;   // index into lights[] — MUST designate a directional
-    SangGpuShadow shadow;     // light_vp + biais/normal_offset/near/far persistants
+    SangGpuShadow shadow;     // light_vp + persistent bias/normal_offset/near/far
     uint64_t shadow_size;     // bounded [256, 4096], 1024 by default
     uint64_t stat_shadow_draws, stat_shadow_indices; // SEPARATE shadow pass stats
 
@@ -931,9 +931,9 @@ typedef struct {
     // ORIGINAL pipelines and bind groups (SHA-256 no-regression).
     // Pass chain (fullscreen triangles, same encoder as the pre-pass):
     //   bright   : hdr_color → bloom[0] (half-resolution, soft-knee threshold)
-    //   blur H   : bloom[0] → bloom[1] (demi)      blur V : bloom[1] → bloom[0]
-    //   down     : bloom[0] → bloom[2] (quart, box 2×2)
-    //   blur H   : bloom[2] → bloom[3] (quart)     blur V : bloom[3] → bloom[2]
+    //   blur H   : bloom[0] → bloom[1] (half)      blur V : bloom[1] → bloom[0]
+    //   down     : bloom[0] → bloom[2] (quarter, box 2×2)
+    //   blur H   : bloom[2] → bloom[3] (quarter)     blur V : bloom[3] → bloom[2]
     //   composite+glow: hdr_color + weight×(bloom[0], bloom[2]) BEFORE
     //   exposure/tonemap → host target (SEPARATE bloom_composite pipeline).
     int bloom_ready;
@@ -1081,7 +1081,7 @@ typedef struct {
     WGPUPipelineLayout r1_cutout_pl, r1_cutout_tex_pl, r2_cutout_pl;
     WGPURenderPipeline r1_gbuf_cutout_pipeline, r1_gbuf_cutout_tex_pipeline, r2_gbuf_cutout_pipeline;
 
-    // ---- XRAY : silhouette masquee (mode fx 7), passe a profondeur inversee ----
+    // ---- XRAY: masked silhouette (fx mode 7), pass with inverted depth ----
     int xray_enabled;
     float xray_color[3];
     float xray_params[4];
@@ -1332,7 +1332,7 @@ static const char SANG_GPU_R1_FS_WGSL[] =
 // Documented difference: WGSL normalization (length then division) is not
 // bit-identical to the CPU normalization scaled by max-component; the equivalence
 // is measured with a tolerance (1e-4), not claimed bit-exact outside cases
-// poids nuls.
+// zero weights.
 // ---------------------------------------------------------------------------
 static const char SANG_GPU_SKIN_COMMON_WGSL[] =
     "struct SkinVertex {\n"
@@ -1871,7 +1871,7 @@ static const char SANG_GPU_SKIN_COMPUTE_WGSL[] =
 static const char SANG_GPU_SHADOW_WGSL[] =
     "struct ShadowParams {\n"
     "    light_vp: mat4x4<f32>,\n"
-    "    params: vec4<f32>,   // x = biais constant, y = normal_offset, z = texel_size, w = enabled\n"
+    "    params: vec4<f32>,   // x = constant bias, y = normal_offset, z = texel_size, w = enabled\n"
     "    params2: vec4<f32>,  // x = near, y = far, z = index caster, w = taille map\n"
     "    params3: vec4<f32>,  // R4B PCSS : x = mode (0=PCF,1=PCSS), y = softness,\n"
     "                         // z = world_per_texel, w = max_radius_texels\n"
@@ -2352,9 +2352,9 @@ static const char SANG_GPU_COMPOSITE_WGSL[] =
 static const char SANG_GPU_BLOOM_WGSL[] =
     "struct BloomFrame {\n"
     "    params: vec4<f32>,\n"   // threshold, knee, intensity, enabled
-    "    params2: vec4<f32>,\n"  // poids_demi, poids_quart, pleine_w, pleine_h
-    "    params3: vec4<f32>,\n"  // demi_w, demi_h, quart_w, quart_h
-    "    params4: vec4<f32>,\n"  // rayon_demi, rayon_quart, pad, pad
+    "    params2: vec4<f32>,\n"  // weight_half, weight_quarter, full_w, full_h
+    "    params3: vec4<f32>,\n"  // half_w, half_h, quarter_w, quarter_h
+    "    params4: vec4<f32>,\n"  // half_radius, quarter_radius, pad, pad
     "};\n"
     "@group(0) @binding(0) var<uniform> bl: BloomFrame;\n"
     "@group(1) @binding(0) var src: texture_2d<f32>;\n"
@@ -2368,7 +2368,7 @@ static const char SANG_GPU_BLOOM_WGSL[] =
     "    out.pos = vec4<f32>(p[vi], 0.0, 1.0);\n"
     "    return out;\n"
     "}\n"
-    // Seuil soft-knee — MIROIR EXACT de sang::gpu_bloom_soft_knee :
+    // Soft-knee threshold — EXACT MIRROR of sang::gpu_bloom_soft_knee:
     //   soft = clamp(b − seuil + knee, 0, 2·knee)² / (4·knee + 1e-5)
     //   contribution = clamp(max(soft, b − seuil) / max(b, 1e-4), 0, 1)
     // b and knee bounded to >= 0 (identical guards on the Blood side).
@@ -2460,8 +2460,8 @@ static const char SANG_GPU_BLOOM_WGSL[] =
 // ONLY when bloom is active AND the debug view FINAL (selection of the
 // pipeline on the pre-pass side): the debug views keep the R3A pipeline (they
 // bypass tonemap AND bloom). The glow is added BEFORE exposure/tonemap:
-// col = hdr + (glow_demi×poids_demi + glow_quart×poids_quart) × intensity —
-// MIROIR exact de sang::gpu_bloom_combine. Groupes : 0 = uniforme deferred
+// col = hdr + (glow_half×weight_half + glow_quarter×weight_quarter) × intensity —
+// EXACT mirror of sang::gpu_bloom_combine. Groups: 0 = deferred uniform
 // (reused), 1 = hdr_color + G-buffer (reused), 2 = bloom (uniform +
 // the TWO blurred scales).
 static const char SANG_GPU_COMPOSITE_BLOOM_WGSL[] =
@@ -2526,7 +2526,7 @@ static const char SANG_GPU_COMPOSITE_BLOOM_WGSL[] =
     "    return vec4<f32>(aces_fit(exposed.r), aces_fit(exposed.g), aces_fit(exposed.b), 1.0);\n"
     "}\n";
 
-// R7 — WGSL : struct Env (uniforme 208 o, miroir exact de SangGpuEnv).
+// R7 — WGSL: Env struct (208 o uniform, exact mirror of SangGpuEnv).
 static const char SANG_GPU_ENV_TYPES_WGSL[] =
     "struct Env {\n"
     "    sky: vec4<f32>,\n"
@@ -3478,7 +3478,7 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "    shadows_tint: vec4<f32>,    // rgb, w grade\n"
     "    highlights_tint: vec4<f32>, // rgb, w pad\n"
     "    bloom: vec4<f32>,           // x intensity, y weight_a, z weight_b, w mode\n"
-    "    fxaa: vec4<f32>,            // x seuil, y subpix, z actif, w pad\n"
+    "    fxaa: vec4<f32>,            // x threshold, y subpix, z active, w pad\n"
     "    dither: vec4<f32>,          // x force\n"
     "    dims: vec4<f32>,            // x w, y h, z 1/w, w 1/h\n"
     "};\n"
@@ -4338,7 +4338,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    if (a <= 0.0001) { discard; }\n"
     "    return vec4<f32>(in.color.rgb * a, a);\n"
     "}\n"
-    "// ---- rubans ----\n"
+    "// ---- ribbons ----\n"
     "struct RibbonOut {\n"
     "    @builtin(position) clip: vec4<f32>,\n"
     "    @location(0) uv: vec2<f32>,\n"
@@ -4457,7 +4457,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    }\n"
     "    return vec4<f32>(in.color.rgb * a, a);\n"
     "}\n"
-    "// ---- silhouette de repli ----\n"
+    "// ---- fallback silhouette ----\n"
     "struct SilOut {\n"
     "    @builtin(position) clip: vec4<f32>,\n"
     "    @location(0) uv: vec2<f32>,\n"
@@ -4509,7 +4509,7 @@ static const char SANG_GPU_FX_WGSL[] =
 // Default value of uniforms: identity view-projection, camera at the origin
 // looking -Z, directional light top-right-front, dark opaque clear.
 // Default values of deferred R3A parameters: inv_view_proj identity,
-// ambient blanc faible (0.08), exposition 1, tonemap ACES, vue debug finale.
+// faint white ambient (0.08), exposure 1, ACES tonemap, final debug view.
 // R9: FX defaults (all OFF) + camera/cutout/silhouette parameters.
 static void sang_gpu_reset_fx(SangGpu *s) {
     s->fx_ortho = 0;
@@ -4633,13 +4633,13 @@ static void sang_gpu_reset_deferred(SangGpu *s) {
     s->shadow.params2[0] = 0.5f;   // near light (demo default)
     s->shadow.params2[1] = 20.0f;  // far light
     // R4B: PCSS defaults — PCF mode (R4A unchanged), realistic softness
-    // softness = tan(demi-angle source) : 0.01 ≈ demi-angle 0.573° ;
+    // softness = tan(half-angle source): 0.01 ≈ half-angle 0.573°;
     // world-per-texel of the demo (half_extents 4/1024),
     // max_radius 8 texels. While the mode is PCF, params3 is not read by
     // the PCF path (byte-to-byte no-regression proven by SHA-256).
     s->shadow.params3[0] = 0.0f;   // mode 0 = PCF (R4A default)
     s->shadow.params3[1] = 0.01f;  // softness
-    s->shadow.params3[2] = 0.0078125f; // monde_par_texel (2*4/1024)
+    s->shadow.params3[2] = 0.0078125f; // world-per-texel (2*4/1024)
     s->shadow.params3[3] = 8.0f;   // max_radius_texels
     s->stat_shadow_draws = 0u;
     s->stat_shadow_indices = 0u;
@@ -4655,8 +4655,8 @@ static void sang_gpu_reset_deferred(SangGpu *s) {
     s->bloom.params[2] = 1.0f;   // intensity
     s->bloom.params2[0] = 0.6f;  // half-resolution weight
     s->bloom.params2[1] = 0.4f;  // quarter-resolution weight
-    s->bloom.params2[2] = 2.0f;  // rayon flou demi (texels)
-    s->bloom.params2[3] = 2.0f;  // rayon flou quart (texels)
+    s->bloom.params2[2] = 2.0f;  // half blur radius (texels)
+    s->bloom.params2[3] = 2.0f;  // quarter blur radius (texels)
 }
 
 static void sang_gpu_reset_frame(SangGpu *s) {
@@ -5297,7 +5297,7 @@ void sang_gpu_set_bloom_shape(float weight_half, float weight_quarter, float rad
 
 // Raw u32 words of the staged bloom config — proves the Blood ↔ C layout WITHOUT
 // GPU. out[0..3] = params (threshold, knee, intensity, pad), out[4..7] = params2
-// (poids_demi, poids_quart, rayon_demi, rayon_quart), out[8] = enabled,
+// (weight_half, weight_quarter, half_radius, quarter_radius), out[8] = enabled,
 // out[9] = ready GPU. Rend 10.
 uint64_t sang_gpu_debug_read_bloom(uint64_t *out, uint64_t out_cap) {
     if (!out || out_cap < 10uLL) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
@@ -7258,7 +7258,7 @@ static int sang_gpu_model_bind_group(SangGpu *s, SangGpuModel *m) {
     memset(be, 0, sizeof(be));
     be[0].binding = 0u;
     be[0].buffer = m->mat_buf;
-    be[0].size = m->material_count * sizeof(SangGpuModelMaterial); // compte exact → arrayLength
+    be[0].size = m->material_count * sizeof(SangGpuModelMaterial); // exact count → arrayLength
     be[1].binding = 1u;
     be[1].buffer = s->palette_buf;
     be[1].size = (uint64_t)SANG_GPU_MAX_PALETTE * 16u * sizeof(float);
@@ -11942,8 +11942,8 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
             bf.params3[1] = (float)bhh;
             bf.params3[2] = (float)bqw;
             bf.params3[3] = (float)bqh;
-            bf.params4[0] = s->bloom.params2[2]; // rayon demi (texels)
-            bf.params4[1] = s->bloom.params2[3]; // rayon quart (texels)
+            bf.params4[0] = s->bloom.params2[2]; // half radius (texels)
+            bf.params4[1] = s->bloom.params2[3]; // quarter radius (texels)
             wgpuQueueWriteBuffer(queue, s->bloom_frame_buf, 0u, &bf, sizeof(SangGpuBloomFrame));
             s->stat_bytes_frame += sizeof(SangGpuBloomFrame);
             // 6 offscreen passes (draws counted like the lighting passes and
@@ -12368,7 +12368,7 @@ uint64_t sang_gpu_prewarm(void) {
 // and orientation: facades and roofs received nothing). 2 array textures
 // 2D 128x128 x 12 couches RGBA16F (3,1 Mo au total) :
 //   vol_w : RGBA = scalar weight of each of the 4 lamp groups;
-//   vol_d : RGB = direction dominante (x0.5+0.5), A = poids total.
+//   vol_d : RGB = dominant direction (x0.5+0.5), A = total weight.
 // Bake: one fullscreen pass per layer (12 submits, one uniform write per
 // layer BEFORE each submit), MRT 2 targets, ray-box occlusion against the AABBs
 // of decor provided by the application. Deferred sampling: 2 samples
@@ -12787,7 +12787,7 @@ float sang_gpu_vol_last_ms(void) {
     return g_sang.vol_last_ms;
 }
 
-#else // !SANG_GPU_HAS_WGPU : stub fail-closed, la soumission CPU reste testable.
+#else // !SANG_GPU_HAS_WGPU: fail-closed stub, CPU submission remains testable.
 
 static void sang_gpu_pre_pass(void *ctx, void *device, void *encoder, void *target_view,
                               uint32_t width, uint32_t height, uint32_t target_format) {
