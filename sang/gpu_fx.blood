@@ -17,13 +17,12 @@ namespace sang
 //   3. ground decals (disc, ring, cone, line, burn mark)
 //      flat, slight depth offset (decal_offset), soft edge,
 //      remplissage progressif fill 0..1.
-//   4. occlusion cutout: opt-in PER MATERIAL (1024-bit mask) on the
-//      STATIC R1 geometry of the G-buffer; fragments between the camera and
-//      a world focal point, within a screen radius (softness in pixels), are
-//      removed by ordered dithering (Bayer 4x4). Never R2 skinned meshes
-//      (characters), never the shadow pass (depth-only geometry), and the ground
-//      is never cut if its material is not opt-in. Fallback: fine
-//      silhouette (additive elliptical ring) of the player when hidden.
+//   4. occlusion cutout of opted-in static geometry (R1 per material, R2 per
+//      model): what hides a disc around a focal point or a path on the ground
+//      is removed inside one smooth outline, darkened along its edge, without
+//      grain. Never skinned meshes (characters), never the shadow pass.
+//      Fallback: fine silhouette (additive elliptical ring) of the player
+//      when hidden.
 //
 // OPT-IN: no call = no pass, no upload, no draw (image
 // bit-identical to before). Budget overflows (sprites 4096 per mode,
@@ -32,8 +31,8 @@ namespace sang
 // stats.overflow incremented — never silent truncation. Nonfinite inputs
 // finite or invalid refused (GPU_ERR_BAD_ARG = 2).
 //
-// Shapes and cutout are PURE functions (exact mirrors of the WGSL
-// SANG_GPU_FX_WGSL / CUTOUT) tested against Python f64 references in
+// Shapes are PURE functions (exact mirrors of the WGSL SANG_GPU_FX_WGSL)
+// tested against Python f64 references in
 // sang/gpu_fx_tests.blood.
 // ============================================================================
 
@@ -102,6 +101,10 @@ pub struct FxDecal {
     pub shape: u32
     pub fill: f32
     pub seed: f32
+    /// Shown dimmed through fixed scenery (static models that take the world-space
+    /// materials), once gpu_fx_xray_set is on. Off: hidden by whatever stands in
+    /// front. A skinned model always hides it, whatever its size.
+    pub reveal: bool = false
 }
 
 /// FX config state read back on the C side (gpu_fx_info). No Copy (>64 bytes).
@@ -320,54 +323,6 @@ pub fn fx_silhouette_alpha(u: f32, v: f32) -> f32 {
     fx_smoothstep(0.78f32, 0.86f32, r) * (1.0f32 - fx_smoothstep(0.94f32, 1.0f32, r))
 }
 
-/// Ordered Bayer 4x4 threshold (0..1) for pixel point (x,y) — mirror of the
-/// cutout dithering. Classic table [[0,8,2,10],[12,4,14,6],
-/// [3,11,1,9],[15,7,13,5]] → (value + 0.5)/16.
-pub fn fx_bayer_threshold(x: u32, y: u32) -> f32 {
-    let ix = x & 3u32
-    let iy = y & 3u32
-    let idx = (iy * 4u32 + ix) & 15u32
-    let m = 0u32
-    if idx == 0u32 { m = 0u32 } else if idx == 1u32 { m = 8u32 } else if idx == 2u32 { m = 2u32 } else if idx == 3u32 { m = 10u32 }
-    else if idx == 4u32 { m = 12u32 } else if idx == 5u32 { m = 4u32 } else if idx == 6u32 { m = 14u32 } else if idx == 7u32 { m = 6u32 }
-    else if idx == 8u32 { m = 3u32 } else if idx == 9u32 { m = 11u32 } else if idx == 10u32 { m = 1u32 } else if idx == 11u32 { m = 9u32 }
-    else if idx == 12u32 { m = 15u32 } else if idx == 13u32 { m = 7u32 } else if idx == 14u32 { m = 13u32 } else { m = 5u32 }
-    (m.to_f32() + 0.5f32) / 16.0f32
-}
-
-/// High-frequency stochastic threshold (Interleaved Gradient Noise) for the
-/// cutout edge: per-pixel grain, no visible regular 4x4 pattern.
-/// Exact mirror of the WGSL `fx_cutout_threshold`.
-pub fn fx_cutout_threshold(x: u32, y: u32) -> f32 {
-    let fx = x.to_f32()
-    let fy = y.to_f32()
-    let v0 = 0.06711056f32 * fx + 0.00583715f32 * fy
-    let v = v0 - std.f32.floor(v0)
-    let m0 = 52.9829189f32 * v
-    m0 - std.f32.floor(m0)
-}
-
-/// Coverage [0,1] of the cutout at screen distance dist_px: 1 in the core
-/// (<= radius - softness), soft fade up to radius, 0 beyond.
-pub fn fx_cutout_coverage(dist_px: f32, radius_px: f32, softness_px: f32) -> f32 {
-    if !(radius_px > 0.0f32) { return 0.0f32 }
-    let soft = softness_px
-    if soft < 0.0f32 { soft = 0.0f32 }
-    if soft > radius_px { soft = radius_px }
-    if soft <= 0.0001f32 {
-        if dist_px <= radius_px { 1.0f32 } else { 0.0f32 }
-    } else {
-        1.0f32 - fx_smoothstep(radius_px - soft, radius_px, dist_px)
-    }
-}
-
-/// Removal decision by stochastic threshold: a fragment between camera and
-/// focus (between=true) is removed if threshold noise < coverage.
-pub fn fx_cutout_discard(x: u32, y: u32, dist_px: f32, radius_px: f32, softness_px: f32, between: bool) -> bool {
-    if !between { return false }
-    fx_cutout_threshold(x, y) < fx_cutout_coverage(dist_px, radius_px, softness_px)
-}
-
 // ---------------------------------------------------------------------------
 // Typed wrappers above the GpuHost FFI service
 // ---------------------------------------------------------------------------
@@ -412,7 +367,7 @@ pub fn gpu_fx_submit_decals(decals: [FxDecal], additive: bool) -> bool needs { G
         v.push(d.position.x); v.push(d.position.y); v.push(d.position.z); v.push(d.seed)
         v.push(d.half_size.x); v.push(d.half_size.y); v.push(d.rotation); v.push(d.shape.to_f32())
         v.push(d.color.x); v.push(d.color.y); v.push(d.color.z); v.push(d.alpha)
-        v.push(d.fill); v.push(0.0f32); v.push(0.0f32); v.push(0.0f32)
+        v.push(d.fill); v.push(if d.reveal { 1.0f32 } else { 0.0f32 }); v.push(0.0f32); v.push(0.0f32)
     }
     GpuHost.fx_submit_decals(v.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
 }
@@ -447,13 +402,30 @@ pub fn gpu_fx_set_cutout_enabled(on: bool) needs { GpuHost } {
     GpuHost.fx_set_cutout_enabled(if on { 1u64 } else { 0u64 })
 }
 
-/// Cutout parameters: world focal point, screen radius in pixels, softness
-/// in pixels (0..radius). Validated (radius > 0, softness >= 0, finite).
+/// Round part of the cutout: world focal point, screen radius in pixels (below
+/// 1 = no disc) and half width in pixels of the ramp around it, where it merges
+/// with the path and where the meshes darken. Validated (>= 0, finite).
 pub fn gpu_fx_set_cutout(focus: math.Vec3, radius_px: f32, softness_px: f32) needs { GpuHost } {
     let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
     v.push(focus.x); v.push(focus.y); v.push(focus.z)
     v.push(radius_px); v.push(softness_px)
     GpuHost.fx_set_cutout(v.view_of())
+}
+
+/// Texels per side of the cutout path field.
+pub const FX_CUTOUT_PATH_SIZE: u64 = 64u64
+
+/// Long part of the cutout: a walkable path that opted-in meshes must not hide.
+/// `field` holds FX_CUTOUT_PATH_SIZE squared bytes, rows along +z, over the
+/// ground square of side `span` whose lowest corner is (x, z): 0 = keep, 128 =
+/// edge of the opening, 255 = open. A mesh opens where a view ray crosses the
+/// path between the ground and `height`, and only if it stands in front of it.
+/// The values add up with the disc: smooth fields give one continuous outline.
+/// Props (gpu_fx_set_cutout_prop) stay whole below `prop_height`.
+/// An empty field removes the path. False, without any change, on bad values.
+pub fn gpu_fx_set_cutout_path(field: Vec<u8>, x: f32, z: f32, span: f32, height: f32, prop_height: f32) -> bool needs { GpuHost } {
+    let area: Vec<f32> = [x, z, span, height, prop_height]
+    GpuHost.fx_set_cutout_path(field.view_of(), area.view_of()) == 1u64
 }
 
 /// Cutout opt-in for an R1 material index [0,1024). Returns false if
@@ -462,14 +434,20 @@ pub fn gpu_fx_set_cutout_material(index: u64, on: bool) -> bool needs { GpuHost 
     GpuHost.fx_set_cutout_material(index, if on { 1u64 } else { 0u64 }) == 1u64
 }
 
-/// Enables the fallback fine silhouette (visible only when the player
-/// is hidden behind geometry).
+/// Marks an opted-in model as a prop: standing in the path, it does not hide it
+/// and is left whole near the ground. Returns false for an unknown id.
+pub fn gpu_fx_set_cutout_prop(model_id: u64, on: bool) -> bool needs { GpuHost } {
+    GpuHost.fx_set_cutout_prop(model_id, if on { 1u64 } else { 0u64 }) == 1u64
+}
+
 /// R9: enables occlusion cutout for a persistent static model
 /// (buildings/props). Returns false if the id is not a static model.
 pub fn gpu_fx_set_cutout_model(model_id: u64, on: bool) -> bool needs { GpuHost } {
     GpuHost.fx_set_cutout_model(model_id, if on { 1u64 } else { 0u64 }) == 1u64
 }
 
+/// Enables the fallback fine silhouette (visible only when the player
+/// is hidden behind geometry).
 pub fn gpu_fx_set_silhouette_enabled(on: bool) needs { GpuHost } {
     GpuHost.fx_set_silhouette_enabled(if on { 1u64 } else { 0u64 })
 }

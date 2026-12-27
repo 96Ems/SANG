@@ -249,5 +249,5 @@ instead of one. No fragment is discarded for its facing, so the GPU can write
 the depth before shading.
 
 A cutout model is drawn with the cutout only for the instances whose bounds
-touch the cutout disc in front of its focus. The others use the ordinary
+may hide the disc or the path. The others use the ordinary
 pipelines.

@@ -25,6 +25,14 @@ not guarantee backward compatibility before 1.0.
 - Speech channel in the real-time audio mixer: one mono 48 kHz stream at a
   time, cut with a short fade, pausable, ducking music and ambience, with a
   measured output level (`AudioHost.submit_speech` and related methods).
+- Occlusion cutout along a ground path (`gpu_fx_set_cutout_path`,
+  `gpu_fx_set_cutout_prop`): what hides a lane opens up to a given height, in
+  one outline with the disc. The edge is smooth and darkened, no longer
+  dithered; `fx_bayer_threshold`, `fx_cutout_threshold`, `fx_cutout_coverage`
+  and `fx_cutout_discard` are gone.
+- `FxDecal.reveal`: only flagged ground decals show behind fixed scenery, as an
+  even tint. Every hidden decal used to be redrawn in grain through anything
+  more than 2.5 m in front of it, large characters included.
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.
 - Documentation checker (`scripts/check_docs`) verifying that all
