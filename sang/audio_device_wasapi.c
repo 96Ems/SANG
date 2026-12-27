@@ -18,16 +18,19 @@
 // same latency. If the new device cannot be opened, the thread stops and
 // close() still joins cleanly.
 //
-// initguid.h comes first: guiddef.h only emits GUID definitions when
-// INITGUID is already defined at its first inclusion (objbase.h would
-// otherwise lock DEFINE_GUID in declaration-only mode and the WASAPI
-// GUIDs stay undefined at link).
 // COM: open initializes COM on the calling thread (COINIT_MULTITHREADED) and
 // the device thread initializes it too; close undoes what open did.
+//
+// GUIDs: the SDK declares the WASAPI GUIDs extern in mmdeviceapi.h and
+// audioclient.h, and their definitions live in uuid.lib, which the Blood
+// package Link does not use. initguid.h does not help here (those headers do
+// not define their GUIDs through DEFINE_GUID under the Microsoft SDK), so the
+// public constant values are defined below with internal linkage: no SDK
+// library needed, no duplicate-symbol risk. Values from the public SDK
+// headers (also mirrored in the Wine headers).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _WIN32_WINNT 0x0A00
-#include <initguid.h>
 #include <windows.h>
 #include <mmreg.h>
 #include <objbase.h>
@@ -36,6 +39,19 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "audio_device.h"
+
+static const GUID sang_clsid_mmdevice_enumerator =
+    { 0xBCDE0395u, 0xE52Fu, 0x467Cu, { 0x8Eu, 0x3Du, 0xC4u, 0x57u, 0x92u, 0x91u, 0x69u, 0x2Eu } };
+static const GUID sang_iid_immdevice_enumerator =
+    { 0xA95664D2u, 0x9614u, 0x4F35u, { 0xA7u, 0x46u, 0xDEu, 0x8Du, 0xB6u, 0x36u, 0x17u, 0xE6u } };
+static const GUID sang_iid_audio_client =
+    { 0x1CB9AD4Cu, 0xDBFAu, 0x4C32u, { 0xB1u, 0x78u, 0xC2u, 0xF5u, 0x68u, 0xA7u, 0x03u, 0xB2u } };
+static const GUID sang_iid_audio_render_client =
+    { 0xF294ACFCu, 0x3146u, 0x4483u, { 0xA7u, 0xBFu, 0xADu, 0xDCu, 0xA7u, 0xC2u, 0x60u, 0xE2u } };
+static const GUID sang_iid_immnotification_client =
+    { 0x7991EEC9u, 0x7E89u, 0x4D85u, { 0x83u, 0x90u, 0x6Cu, 0x70u, 0x3Cu, 0xECu, 0x60u, 0xC0u } };
+static const GUID sang_iid_unknown =
+    { 0x00000000u, 0x0000u, 0x0000u, { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u } };
 
 typedef struct {
     const IMMNotificationClientVtbl *lpVtbl;
@@ -64,7 +80,7 @@ static SangNotify g_notify;
 
 static HRESULT STDMETHODCALLTYPE sang_notify_query_interface(IMMNotificationClient *This, REFIID riid, void **ppv) {
     if (ppv == NULL) { return E_POINTER; }
-    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IMMNotificationClient)) {
+    if (IsEqualGUID(riid, &sang_iid_unknown) || IsEqualGUID(riid, &sang_iid_immnotification_client)) {
         *ppv = This;
         InterlockedIncrement(&((SangNotify *)This)->refs);
         return S_OK;
@@ -157,8 +173,7 @@ static void sang_wasapi_release_stream(void) {
 }
 
 /* (Re)initialize the stream on the current device at the given latency.
-   Does not start the stream. Leaves the previous configuration untouched on
-   failure as far as possible; the caller decides whether to retry. */
+   Does not start the stream. */
 static int sang_wasapi_configure(uint64_t latency_us) {
     IAudioClient *client = g_wasapi.client;
     IAudioRenderClient *render = NULL;
@@ -179,7 +194,7 @@ static int sang_wasapi_configure(uint64_t latency_us) {
     if (FAILED(hr)) { return 0; }
     hr = client->lpVtbl->GetBufferSize(client, &frames);
     if (FAILED(hr) || frames < SANG_AUDIO_BLOCK) { return 0; }
-    hr = client->lpVtbl->GetService(client, &IID_IAudioRenderClient, (void **)&render);
+    hr = client->lpVtbl->GetService(client, &sang_iid_audio_render_client, (void **)&render);
     if (FAILED(hr) || render == NULL) { return 0; }
     g_wasapi.render = render;
     g_wasapi.buffer_frames = frames;
@@ -206,7 +221,7 @@ static int sang_wasapi_reopen(void) {
     sang_wasapi_release_stream();
     hr = g_wasapi.enumerator->lpVtbl->GetDefaultAudioEndpoint(g_wasapi.enumerator, eRender, eConsole, &device);
     if (FAILED(hr) || device == NULL) { return 0; }
-    hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+    hr = device->lpVtbl->Activate(device, &sang_iid_audio_client, CLSCTX_ALL, NULL, (void **)&client);
     if (FAILED(hr) || client == NULL) {
         device->lpVtbl->Release(device);
         return 0;
@@ -285,8 +300,8 @@ int sang_audio_device_open(uint64_t latency_us) {
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { return 0; }
     g_wasapi.com_init = SUCCEEDED(hr) ? 1 : 0;
-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                          &IID_IMMDeviceEnumerator, (void **)&g_wasapi.enumerator);
+    hr = CoCreateInstance(&sang_clsid_mmdevice_enumerator, NULL, CLSCTX_ALL,
+                          &sang_iid_immdevice_enumerator, (void **)&g_wasapi.enumerator);
     if (FAILED(hr) || g_wasapi.enumerator == NULL) { goto fail; }
     g_notify.lpVtbl = &sang_notify_vtbl;
     g_notify.refs = 1;
@@ -295,7 +310,7 @@ int sang_audio_device_open(uint64_t latency_us) {
     if (FAILED(hr)) { goto fail; }
     hr = g_wasapi.enumerator->lpVtbl->GetDefaultAudioEndpoint(g_wasapi.enumerator, eRender, eConsole, &device);
     if (FAILED(hr) || device == NULL) { goto fail; }   /* no output device: clean failure */
-    hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+    hr = device->lpVtbl->Activate(device, &sang_iid_audio_client, CLSCTX_ALL, NULL, (void **)&client);
     if (FAILED(hr) || client == NULL) { goto fail; }
     hr = client->lpVtbl->GetMixFormat(client, &mix);
     if (FAILED(hr) || !sang_wasapi_format_ok(mix)) { goto fail; }
