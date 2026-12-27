@@ -6,6 +6,7 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Visual physics demo and benchmark (`examples/physics`): CPU-only renderer that poses a delivered rig with and without the contact pipeline (PNG pair and a measured penetration report) and times each pipeline phase per character in release (100 characters, engaged and open worlds).
 - Visual weapon contact (weapon_contact.blood): capsule vs solids with bounded read-only searches — the weapon raises (barrel up) or retracts along the contact normal, the two-hand grip is kept through the grip offset, elbows stay on their pole side, and the caller-owned smoothed state gives hysteresis and a progressive return. Worst measured residual over 293 engaged seeded scenarios: 0.0 (limit 1 cm).
 - Visual limb IK and body contact (body_contact.blood): two-bone IK transposed from the asset-pipeline solver (common hinge axis, bounded reach, deterministic fallbacks), pose writes that update whole subtrees including half nodes, feet planted on the ground with bounded smoothed pelvis drop and slope-limited sole pitch, hands pushed out of solids along the contact normal. Validated against the Python reference (500 cases, max deviation 4e-7) and 5000 seeded random cases.
 - Deterministic 3D volumes for visual physics (solids.blood): yaw-oriented boxes with height, ground height queries that never climb roofs, sphere and capsule contacts, sphere sweeps and rays, and an XZ grid broad-phase with reusable scratch buffers.

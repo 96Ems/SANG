@@ -125,3 +125,27 @@ blend decays, the last correction keeps being applied scaled by blend).
 All searches are bounded (WEAPON_SEARCH_STEPS) and read-only. Measured
 worst residual penetration over 293 engaged seeded wall scenarios: 0.0
 (requirement: at most 1 cm).
+
+## Example and benchmark
+
+`examples/physics` (package `physics`, entry `physics.main`) is a
+CPU-only demo built on the delivered `assets/models/cyborg-rig.glb`:
+
+- `physics-demo render [without.png] [with.png]` poses the rig on a small
+  scenery (ground slab, stair step, wall), writes both PNGs (clip pose only,
+  then the full pipeline: feet, weapon, hands) with an orange proxy prism for
+  the weapon capsule, and prints measured penetration depths (weapon capsule
+  and hand spheres) before and after the solve, plus the chosen weapon mode
+  and the feet solution.
+- `physics-demo bench [reps]` times each pipeline phase over 100 characters
+  in release after a warm-up, in two worlds: engaged (500 solids with a wall
+  in contact) and open (one ground slab, no contact).
+
+Build and run from the workspace root:
+
+```sh
+./scripts/blood build physics.main --release -o out/physics-demo
+./out/physics-demo render /tmp/without.png /tmp/with.png
+./out/physics-demo bench 20
+```
+
