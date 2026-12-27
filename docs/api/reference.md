@@ -919,6 +919,7 @@ Total: 684 public items.
 
 - WEAPON_SEARCH_STEPS (const)
 - WEAPON_CLEAR_MARGIN (const)
+- WEAPON_REFINE_STEPS (const)
 - WeaponMode (enum)
 - WeaponRig (struct)
 - WeaponState (struct)

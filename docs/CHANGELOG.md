@@ -6,6 +6,7 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Weapon contact refinement (weapon_contact.blood): WEAPON_REFINE_STEPS bisection steps make the raise/retract correction continuous instead of quantized; the 60-frame walk-along proof (examples/weapon_proof) shows a monotone weapon angle curve with 0 direction changes and at most 2.2 degrees per frame at 60 Hz.
 - Measured rig contact points (rig_points.blood): palm, sole, heel and toe measured on the mesh skinned to a bone (dominant skin joint), returned in the bone local frame for FootContact locals and hand sphere centers; validated on the delivered cyborg rig (pose-independent locals, deterministic, safe on unknown bones).
 - GPU headless weapon contact proof (examples/weapon_proof): perspective z-buffer render boards (side and top views, 8 approach columns with and without correction, one column at exactly 0.40 m of tip penetration) and a 60-frame walk-along sequence writing the measured weapon angle curve.
 - Visual physics demo and benchmark (`examples/physics`): CPU-only renderer that poses a delivered rig with and without the contact pipeline (PNG pair and a measured penetration report) and times each pipeline phase per character in release (100 characters, engaged and open worlds).

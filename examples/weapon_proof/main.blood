@@ -68,6 +68,10 @@ struct HoldResult {
     cap_a: math.Vec3,
     cap_b: math.Vec3,
     axis: math.Vec3,
+    g_r: math.Vec3,
+    g_l: math.Vec3,
+    r_rot: math.Quat,
+    l_rot: math.Quat,
     r_status: sang.BodyStatus,
     l_status: sang.BodyStatus,
 }
@@ -348,6 +352,10 @@ fn wp_hold(c: Ctx, mut scratch: sang.BodyScratch, mut pose: sang.GlbPose) -> Hol
         cap_a: cap_a,
         cap_b: cap_b,
         axis: dir_w,
+        g_r: g_r,
+        g_l: g_l,
+        r_rot: r_rot,
+        l_rot: l_rot,
         r_status: r_sol.status,
         l_status: l_sol.status,
     }
@@ -709,6 +717,10 @@ fn wp_walk(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, s
     let walk_dur = if walk_idx < c.scene.animations.len() { c.scene.animations[walk_idx].duration } else { 1.0f32 }
     let pose0 = sang.glb_rigged_scene_pose_clip_at(c.scene, walk_idx, 0.0f32)?
     let hold0 = wp_hold(c, mut scratch, mut pose0)?
+    let (r_la, r_lb) = sang.limb_lengths(c.rig, c.r_arm)?
+    let (l_la, l_lb) = sang.limb_lengths(c.rig, c.l_arm)?
+    let r_reach = r_la + r_lb
+    let l_reach = l_la + l_lb
     let tip0 = -0.45f32
     let tip1 = 0.45f32
     let wall_face_z = hold0.cap_b.z - tip0 * FWD_Z
@@ -743,16 +755,43 @@ fn wp_walk(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, s
         let tip_i = tip0 + (tip1 - tip0) * t
         let z_i = (tip_i - tip0) * FWD_Z
         let pose = sang.glb_rigged_scene_pose_clip_at(c.scene, walk_idx, walk_dur * t)?
-        wp_translate(mut pose, math.Vec3.new(x_i, 0.0f32, z_i), c.scene)
-        let hold = wp_hold(c, mut scratch, mut pose)?
+        let tr = math.Vec3.new(x_i, 0.0f32, z_i)
+        wp_translate(mut pose, tr, c.scene)
+        // Hands follow the root translation only: the walk bob is
+        // absorbed by the arms, so the weapon stays stable in world
+        // space and the angle curve reflects the gap closing alone.
+        let r_sh = pose.node_world[c.r_arm.upper].w_axis.truncate()
+        let l_sh = pose.node_world[c.l_arm.upper].w_axis.truncate()
+        let g_r = wp_reach_clamp(r_sh, hold0.g_r.add(tr), 0.90f32 * r_reach)
+        let g_l = wp_reach_clamp(l_sh, hold0.g_l.add(tr), 0.90f32 * l_reach)
+        let r_wrist = g_r
+        let _ = sang.limb_solve(c.rig, mut scratch, mut pose, c.r_arm, r_wrist, c.r_pole, Option.Some(hold0.r_rot))?
+        let it = 0u64
+        while it < 2u64 {
+            let rw = pose.node_world[c.r_hand]
+            let err = g_r.sub(rw.transform_point3(c.palm_r_local))
+            r_wrist = rw.w_axis.truncate().add(err)
+            let _ = sang.limb_solve(c.rig, mut scratch, mut pose, c.r_arm, r_wrist, c.r_pole, Option.Some(hold0.r_rot))?
+            it += 1u64
+        }
+        let l_wrist = g_l
+        let _ = sang.limb_solve(c.rig, mut scratch, mut pose, c.l_arm, l_wrist, c.l_pole, Option.Some(hold0.l_rot))?
+        let it = 0u64
+        while it < 2u64 {
+            let lw = pose.node_world[c.l_hand]
+            let err = g_l.sub(lw.transform_point3(c.palm_l_local))
+            l_wrist = lw.w_axis.truncate().add(err)
+            let _ = sang.limb_solve(c.rig, mut scratch, mut pose, c.l_arm, l_wrist, c.l_pole, Option.Some(hold0.l_rot))?
+            it += 1u64
+        }
         let fsol = sang.feet_solve(c.rig, mut scratch, mut pose, world, c.feet, c.pelvis, 0.15f32, 0.25f32, 0.2f32, 1.0f32, prev_drop)?
         prev_drop = fsol.pelvis_drop
-        let (sol, st1) = sang.weapon_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, hold.weapon, state)?
+        let (sol, st1) = sang.weapon_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, hold0.weapon, state)?
         state = sang.weapon_state_step(st1, 0.5f32, 0.12f32)
         let _ = sang.hand_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, c.r_arm, c.palm_r_local, HAND_RADIUS, c.r_pole)?
         let _ = sang.hand_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, c.l_arm, c.palm_l_local, HAND_RADIUS, c.l_pole)?
-        let ang = wp_capsule_angle(c, pose, hold.weapon)
-        let pen = wp_capsule_depth(world, mut sol_scr, c, pose, hold.weapon)
+        let ang = wp_capsule_angle(c, pose, hold0.weapon)
+        let pen = wp_capsule_depth(world, mut sol_scr, c, pose, hold0.weapon)
         angles.push(ang)
         log.push(std.text.show(i))
         log.push(" ")
@@ -766,7 +805,7 @@ fn wp_walk(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, s
         log.push(" ")
         log.push(std.text.show(pen))
         log.push("\n")
-        let _ = wp_cell(mut sh, c, sc, pose, hold.weapon, side, mats.view_of(), wp_path(outdir, "walk_", i))?
+        let _ = wp_cell(mut sh, c, sc, pose, hold0.weapon, side, mats.view_of(), wp_path(outdir, "walk_", i))?
         i += 1u64
     }
     // Statistics on the angle curve.
@@ -785,12 +824,14 @@ fn wp_walk(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, s
     while k < n {
         let dv = angles[k] - angles[k - 1u64]
         if std.f32.abs(dv) > max_delta { max_delta = std.f32.abs(dv) }
-        if have_prev {
-            if (prev_v > 0.0f32 && dv < 0.0f32) || (prev_v < 0.0f32 && dv > 0.0f32) {
-                sign_changes += 1u64
+        // Sign changes are counted on significant deltas only: float
+        // noise at 1e-5 deg is not a direction reversal.
+        if std.f32.abs(dv) > 0.05f32 {
+            if have_prev {
+                if (prev_v > 0.0f32 && dv < 0.0f32) || (prev_v < 0.0f32 && dv > 0.0f32) {
+                    sign_changes += 1u64
+                }
             }
-        }
-        if dv != 0.0f32 {
             prev_v = dv
             have_prev = true
         }

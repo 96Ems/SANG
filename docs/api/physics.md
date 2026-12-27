@@ -109,7 +109,7 @@ stay on their pole side.
 
 | Item | Signature |
 |---|---|
-| Constants | WEAPON_SEARCH_STEPS = 16, WEAPON_CLEAR_MARGIN = 0.002 |
+| Constants | WEAPON_SEARCH_STEPS = 16, WEAPON_CLEAR_MARGIN = 0.002, WEAPON_REFINE_STEPS = 4 |
 | WeaponMode | enum Copy: None, Raise, Retract |
 | WeaponRig | struct Copy { right_arm, left_arm: Limb, capsule_a, capsule_b: Vec3, radius: f32, grip_offset: Vec3, grip_rotation: Quat, right_pole, left_pole: Vec3, max_raise_rad, raise_pref_rad: f32 } |
 | WeaponState | struct Copy { blend: f32, hand_delta_rot: Quat, hand_delta_pos: Vec3, target_blend: f32, mode: WeaponMode } — caller-owned smoothed state |
@@ -122,7 +122,7 @@ The engagement state is owned by the caller: blend ramps toward
 target_blend with weapon_state_step (fast engage, slow release — no
 jitter when walking along a wall), and the return is progressive (while
 blend decays, the last correction keeps being applied scaled by blend).
-All searches are bounded (WEAPON_SEARCH_STEPS) and read-only. Measured
+All searches are bounded (WEAPON_SEARCH_STEPS) and read-only; the clearing pitch is then refined by WEAPON_REFINE_STEPS bisection steps so the correction is continuous instead of quantized. Measured
 worst residual penetration over 293 engaged seeded wall scenarios: 0.0
 (requirement: at most 1 cm).
 
