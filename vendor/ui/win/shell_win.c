@@ -501,6 +501,14 @@ static void inbox_drop_resize_locked(WinShell *s) {
 }
 
 static bool push_event_shell(WinShell *s, HostEvent ev) {
+    // Lot 5 runner proof: UI_WIN_LOG_EVENTS=1 journals every HostEvent the shell emits
+    // (kind/mods/a/b) so input injected with SendInput can be verified in the log.
+    static int log_events = -1;
+    if (log_events < 0) log_events = getenv("UI_WIN_LOG_EVENTS") ? 1 : 0;
+    if (log_events) {
+        fprintf(stderr, "ui win event: kind=%u mods=%u a=%d b=%d\n",
+            (unsigned)ev.kind, (unsigned)ev.mods, (int)ev.a, (int)ev.b);
+    }
     AcquireSRWLockExclusive(&s->mu);
     bool ok = push_locked(s, ev);
     ReleaseSRWLockExclusive(&s->mu);
@@ -614,6 +622,17 @@ int32_t ui_win_vk_to_key(uint32_t vk) {
     }
 }
 
+// Physical (layout-independent) identity of a key for game consumers: Win32 virtual-key
+// codes for A..Z and 0..9 name the US-layout POSITION of the key, so the same physical key
+// yields the same code on AZERTY and QWERTY. Named keys keep their UI_KEY_* code. Returns 0
+// when the key has no game identity (modifiers, OEM/punctuation keys, which stay text-only).
+static int32_t win_physical_key_code(uint32_t vk) {
+    int32_t named = ui_win_vk_to_key(vk);
+    if (named != 0) return named;
+    if (vk >= (uint32_t)'A' && vk <= (uint32_t)'Z') return (int32_t)(vk + 32u);
+    if (vk >= (uint32_t)'0' && vk <= (uint32_t)'9') return (int32_t)vk;
+    return 0;
+}
 uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam) {
     if (!pending_high) return 0u;
     if (wparam <= 0xFFFFu) {
@@ -1331,13 +1350,48 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     return 0;
                 }
             }
+            // Plain letter/digit press with no shortcut modifier: emit EV_KEY with the
+            // physical (position-based) identity so AZERTY and QWERTY give the same game
+            // keys. Typed text still arrives separately as EV_TEXT from WM_CHAR.
+            if (!win_is_altgr() && (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) == 0u) {
+                int32_t code = win_physical_key_code(vk);
+                if (code != 0) {
+                    (void)push_event_shell(s, (HostEvent){
+                        .kind = EV_KEY,
+                        .mods = mods | win_repeat_mod(lp),
+                        .a = code,
+                        .t_ns = ts,
+                    });
+                    return 0;
+                }
+            }
             return msg == WM_SYSKEYDOWN ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
         }
 
         case WM_KEYUP:
-        case WM_SYSKEYUP:
-            maybe_push_mods(s, win_current_mods(), mono_ns());
+        case WM_SYSKEYUP: {
+            uint64_t ts = mono_ns();
+            uint32_t vk = (uint32_t)wp;
+            uint32_t mods = win_current_mods();
+            maybe_push_mods(s, mods, ts);
+            // Release counterpart required by the shared HostEvent ABI: without it a gameplay
+            // consumer can never clear a held key. Same identity as the press (physical for
+            // letters/digits, UI_KEY_* for named keys), raw scan code in b, as the Linux
+            // host key_up emits. Shift releases name Shift_L/Shift_R like the Linux host.
+            int32_t code = win_physical_key_code(vk);
+            if (vk == VK_SHIFT || vk == VK_LSHIFT) code = 65505;
+            else if (vk == VK_RSHIFT) code = 65506;
+            if (code != 0) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = UI_EV_KEY_UP,
+                    .mods = mods,
+                    .a = code,
+                    .b = (int32_t)((lp >> 16) & 0xFFu),
+                    .t_ns = ts,
+                });
+            }
             return msg == WM_SYSKEYUP ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
+        }
 
         case WM_CHAR: {
             uint32_t mods = win_current_mods();
