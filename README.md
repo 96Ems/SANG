@@ -185,7 +185,6 @@ sang/          the library package (namespace sang, no entry point)
 viewer/        demo viewer executable (namespace sang_viewer)
 docs/          documentation (API reference, guides)
 assets/        test models (GLB fixtures with their licenses)
-preview/       prebuilt viewer binary
 scripts/       build, verification, and documentation scripts
 skills/        agent skill documentation
 tools/         compiler wrapper (wgpu-cc)
