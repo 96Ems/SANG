@@ -11,7 +11,7 @@ not guarantee backward compatibility before 1.0.
 - Uploaded models draw single-sided triangles with back-face culling, without
   any fragment discard; the cutout only applies to the instances it touches.
 - G-buffer reduced from 24 to 12 bytes per pixel, and light terms shared by all
-  the lights computed once per pixel.
+  the lights computed once per pixel. The deferred lights are now a uniform buffer.
 - GPU timings split into nine passes (`GpuTimingPassNs`).
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.

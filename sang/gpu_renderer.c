@@ -191,7 +191,7 @@ _Static_assert(offsetof(SangGpuInstance, palette_base) == 80u, "instance palette
 #define SANG_GPU_SHADOW_SIZE_MIN 256u
 #define SANG_GPU_SHADOW_SIZE_MAX 4096u
 
-#define SANG_GPU_MAX_LIGHTS 64u
+#define SANG_GPU_MAX_LIGHTS 64u // same bound in the WGSL `lights` arrays
 #define SANG_GPU_VOL_RES 128u
 #define SANG_GPU_VOL_LAYERS 12u
 #define SANG_GPU_VOL_MAX_LIGHTS 256u
@@ -2115,7 +2115,7 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "    params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> def: DefParams;\n"
-    "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
+    "@group(0) @binding(1) var<uniform> lights: array<Light, 64>;\n"
     "@group(1) @binding(0) var gb0: texture_2d<f32>;\n"
     SANG_GBUF_UNPACK_WGSL
     "@group(1) @binding(1) var gb1: texture_2d<f32>;\n"
@@ -2266,7 +2266,7 @@ static const char SANG_GPU_LIGHTING_WGSL[] =
     "        }\n"
     "    }\n"
     "    if (u32(def.params.z) == 10u) { return vec4<f32>(vol * base, 1.0); }\n"
-    "    let count = min(u32(def.params.w), arrayLength(&lights));\n"
+    "    let count = min(u32(def.params.w), 64u);\n"
     "    for (var i = 0u; i < count; i = i + 1u) {\n"
     "        let L = lights[i];\n"
     "        if (L.params.z < 0.5) { continue; }\n"
@@ -2918,7 +2918,7 @@ static const char SANG_GPU_LIGHTING_EXT_HEAD_WGSL[] =
     "    params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> def: DefParams;\n"
-    "@group(0) @binding(1) var<storage, read> lights: array<Light>;\n"
+    "@group(0) @binding(1) var<uniform> lights: array<Light, 64>;\n"
     "@group(1) @binding(0) var gb0: texture_2d<f32>;\n"
     SANG_GBUF_UNPACK_WGSL
     "@group(1) @binding(1) var gb1: texture_2d<f32>;\n"
@@ -3085,7 +3085,7 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "        col = base * def.ambient.rgb * (def.ambient.a * (1.0 - metallic)) * ao;\n"
     "    }\n"
     "    let surf = brdf_surf(n, v, f0, base, metallic, rough_aa);\n"
-    "    let count = min(u32(def.params.w), arrayLength(&lights));\n"
+    "    let count = min(u32(def.params.w), 64u);\n"
     "    for (var i = 0u; i < count; i = i + 1u) {\n"
     "        let L = lights[i];\n"
     "        if (L.params.z < 0.5) { continue; }\n"
@@ -9669,7 +9669,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     s->composite_shader = sang_gpu_make_module2(dev, SANG_GPU_SHADOW_WGSL, SANG_GPU_COMPOSITE_WGSL);
     if (!s->composite_shader) goto fail;
 
-    // Group 0 : uniform deferred + lights (storage en lecture, stage fragment).
+    // Group 0 : deferred uniform + lights uniform (fragment stage).
     WGPUBindGroupLayoutEntry e0[2];
     memset(e0, 0, sizeof(e0));
     e0[0].binding = 0u;
@@ -9677,7 +9677,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     e0[0].buffer.type = WGPUBufferBindingType_Uniform;
     e0[1].binding = 1u;
     e0[1].visibility = WGPUShaderStage_Fragment;
-    e0[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    e0[1].buffer.type = WGPUBufferBindingType_Uniform; // 4 KiB, read for every pixel
     WGPUBindGroupLayoutDescriptor bld0 = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bld0.entryCount = 2u;
     bld0.entries = e0;
@@ -9771,7 +9771,7 @@ static int sang_gpu_try_init_hdr_format(SangGpu *s, WGPUTextureFormat fmt) {
     if (!s->deferred_pipeline) goto fail;
 
     s->deferred_uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuDeferred));
-    s->lights_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Storage,
+    s->lights_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform,
                                          (uint64_t)SANG_GPU_MAX_LIGHTS * sizeof(SangGpuLight));
     if (!s->deferred_uni_buf || !s->lights_buf) goto fail;
 
