@@ -144,7 +144,7 @@ view.tris(tris.view_of())
 ## GPU 3D pass — native depth + hardware near clipping
 
 Alternative to the 2D path for games that want a real depth buffer.
-The C renderer (`sang/gpu_renderer.c`) attaches to the ui host: the 3D
+The renderer (`sang/gpu_frame.blood`) attaches to the ui host: the 3D
 pass encodes **before** the HUD on the same device/queue/target, with no
 CPU readback or per-frame image upload.
 
@@ -261,7 +261,7 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
 ## Textures / baseColor UVs
 
 Opt-in, disabled by default: samples embedded GLB `baseColorTexture`
-(PNG/JPEG decoded by `gpu_textures.c` via libpng/libjpeg, full mipmaps in
+(PNG/JPEG decoded in Blood by `tex_image.blood`, full mipmaps in
 linear space, `RGBA8UnormSrgb`) with real `TEXCOORD_0` UVs.
 
 ```blood
@@ -273,7 +273,7 @@ sang.gpu_set_textures_enabled(true)                 // default false
 `audio.blood` provides synthesized sound effects, a 32-voice mixer with
 per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 `wav.blood` decodes PCM16 WAV files. Audio output via ALSA on Linux
-(`audio_device.c`, `audio_mixer.c`).
+(`audio_rt.blood` behind `audio_host.c` and `audio_alsa.c`).
 
 ## 2D collisions and procedural terrain
 

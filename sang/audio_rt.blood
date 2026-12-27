@@ -1,0 +1,348 @@
+namespace sang
+
+// ============================================================================
+// sang::audio_rt — the audio thread's side: events, loop channels, music,
+// speech, latency adaptation. Runs `AudioMix` (audio_mix.blood) once per block.
+//
+// `audio_host.c` owns what must be native: the rings and their atomics, the
+// memory of the clips, the device and its thread. It keeps one `AudioRt`,
+// opaque to it, and calls the `sang_audio_rt_*` functions below. No allocation,
+// no lock and no FFI call back into C happen here.
+// ============================================================================
+
+const RT_EVENT_PLAY: u32 = 1u32
+const RT_EVENT_PLAY_CUT: u32 = 2u32
+const RT_EVENT_LOOP_SET: u32 = 3u32
+const RT_EVENT_STOP_ALL: u32 = 4u32
+const RT_LOOP_CHANNELS: u64 = 8u64
+
+/// Speech: 50 ms cut fade, 30 ms pause fade, music and ambience lowered in
+/// 200 ms and restored in 700 ms.
+const RT_SPEECH_CUT_FRAMES: f32 = 2400.0f32
+const RT_SPEECH_PAUSE_FRAMES: f32 = 1440.0f32
+const RT_SPEECH_DUCK_MUSIC: f32 = 0.42f32
+const RT_SPEECH_DUCK_AMBIENCE: f32 = 0.55f32
+const RT_SPEECH_ATTACK_FRAMES: f32 = 9600.0f32
+const RT_SPEECH_RELEASE_FRAMES: f32 = 33600.0f32
+
+/// Order posted by the game. Mirror of `SangEvent` (audio_host.c).
+@repr(C)
+@derive(Copy)
+pub struct AudioEvent {
+    pub clip: u64
+    /// Fade frames (PLAY_CUT) or loop channel (LOOP_SET).
+    pub arg: u64
+    pub gain: f32
+    pub pan: f32
+    pub kind: u32
+    pub priority: u8
+    pub bus: u8
+    pub vary: u8
+    pub active: u8
+}
+
+/// A clip inside the bank. Mirror of `SangClipRef` (audio_host.c).
+@repr(C)
+@derive(Copy)
+pub struct AudioClipRef {
+    pub offset: u64
+    pub len: u64
+    pub looped: u64
+}
+
+/// What a block reads from and gives back to the rings. Heads and tails count
+/// items since the start; C loads the heads before the call and publishes the
+/// tails after it. Mirror of `SangAudioIo` (audio_host.c).
+@repr(C)
+@derive(Copy)
+pub struct AudioRtIo {
+    pub events_head: u64
+    pub events_tail: u64
+    pub music_head: u64
+    pub music_tail: u64
+    pub speech_head: u64
+    pub speech_tail: u64
+    /// Speech submitted before this point is dropped.
+    pub speech_cut: u64
+    pub master: f32
+    pub buses: [f32; 4]
+    pub speech_gain: f32
+    pub ducked: u32
+    pub speech_paused: u32
+    // Results.
+    /// RMS of the speech of the block, in millionths.
+    pub speech_level: u64
+    pub time_frames: u64
+    pub voices_active: u64
+    pub music_gaps: u64
+    pub peaks_over_ceil: u64
+    pub plays_accepted: u64
+    pub plays_refused: u64
+    pub blocks_rendered: u64
+}
+
+/// Everything the audio thread remembers between two blocks.
+@repr(C)
+@derive(Copy)
+pub struct AudioRt {
+    pub mix: AudioMix = AudioMix {}
+    pub speech_cut_gain: f32 = 1.0f32
+    pub speech_pause_gain: f32 = 1.0f32
+    pub speech_duck_music: f32 = 1.0f32
+    pub speech_duck_ambience: f32 = 1.0f32
+    pub music_gaps: u64 = 0u64
+    pub peaks_over_ceil: u64 = 0u64
+    pub plays_accepted: u64 = 0u64
+    pub plays_refused: u64 = 0u64
+    pub blocks_rendered: u64 = 0u64
+    pub adapt: AudioAdapt = AudioAdapt {}
+    /// Fade around a device change: 0 none, 1 out, 2 out done, 3 in.
+    pub fade_phase: u32 = 0u32
+    pub fade_gain: f32 = 1.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive latency
+// ---------------------------------------------------------------------------
+
+const ADAPT_WINDOW_MS: u64 = 10000u64
+const ADAPT_CLEAN_MS: u64 = 120000u64
+const ADAPT_STEP_US: u64 = 10000u64
+const ADAPT_MAX_LEVEL: u64 = 2u64
+const ADAPT_MAX_US: u64 = 60000u64
+const ADAPT_FADE_FRAMES: f32 = 1920.0f32
+
+/// The device buffer grows by 10 ms (20 ms at most) after two misses within
+/// 10 s, and shrinks back after two minutes without any.
+@repr(C)
+@derive(Copy)
+pub struct AudioAdapt {
+    pub base_us: u64 = 25000u64
+    pub level: u64 = 0u64
+    pub window_start_ms: u64 = 0u64
+    pub window_misses: u64 = 0u64
+    pub last_miss_ms: u64 = 0u64
+}
+
+pub fn AudioAdapt.latency_us(a: AudioAdapt) -> u64 {
+    std.num.min<u64>(a.base_us + a.level * ADAPT_STEP_US, ADAPT_MAX_US)
+}
+
+/// Records a miss. Returns whether the buffer must grow.
+pub fn AudioAdapt.miss(mut a: AudioAdapt, now_ms: u64) -> bool {
+    if now_ms - a.window_start_ms > ADAPT_WINDOW_MS {
+        a.window_start_ms = now_ms
+        a.window_misses = 0u64
+    }
+    a.window_misses += 1u64
+    a.last_miss_ms = now_ms
+    if a.window_misses < 2u64 || a.level >= ADAPT_MAX_LEVEL { return false }
+    a.level += 1u64
+    a.window_start_ms = now_ms
+    a.window_misses = 0u64
+    true
+}
+
+/// Returns whether the buffer must shrink.
+pub fn AudioAdapt.tick(mut a: AudioAdapt, now_ms: u64) -> bool {
+    if a.level == 0u64 || now_ms - a.last_miss_ms < ADAPT_CLEAN_MS { return false }
+    a.level -= 1u64
+    a.last_miss_ms = now_ms
+    a.window_start_ms = now_ms
+    a.window_misses = 0u64
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// Samples of a clip, empty if it does not exist.
+fn rt_clip(bank: [f32], clips: [AudioClipRef], clip: u64) -> [f32] {
+    if clip >= clips.len() { return bank[0u64..0u64] }
+    let c = clips[clip]
+    if c.offset + c.len > bank.len() { return bank[0u64..0u64] }
+    bank[c.offset..c.offset + c.len]
+}
+
+fn rt_play(mut rt: AudioRt, clips: [AudioClipRef], ev: AudioEvent, vary: bool) {
+    let played = ev.clip < clips.len() && clips[ev.clip].len > 0u64
+        && mix_play(mut rt.mix, ev.clip, clips[ev.clip].looped != 0u64, ev.gain, ev.pan, ev.priority, vary) != 0u64
+    if played { rt.plays_accepted += 1u64 } else { rt.plays_refused += 1u64 }
+}
+
+/// Idempotent loop channel: the game posts the wanted state every frame, so a
+/// refusal (every voice matters more) fixes itself on a later post. Changing
+/// the clip crossfades.
+fn rt_loop_set(mut rt: AudioRt, clips: [AudioClipRef], ev: AudioEvent) {
+    let channel = (ev.arg % RT_LOOP_CHANNELS).to_u32() + 1u32
+    for slot in 0..AUDIO_MAX_VOICES {
+        let v = rt.mix.voices[slot]
+        if !v.active || v.channel != channel { continue }
+        if ev.active == 0u8 { mix_stop(mut rt.mix, slot); return }
+        if v.clip == ev.clip { mix_steer(mut rt.mix, slot, ev.gain, ev.pan); return }
+        rt.mix.voices[slot].gain_target = 0.0f32
+        rt.mix.voices[slot].channel = 0u32
+        break
+    }
+    if ev.active == 0u8 { return }
+    let playable = ev.clip < clips.len() && clips[ev.clip].len > 0u64
+    if !playable || mix_start_loop(mut rt.mix, ev.clip, ev.gain, ev.pan, ev.priority, ev.bus, channel) == 0u64 {
+        rt.plays_refused += 1u64
+    }
+}
+
+fn rt_events(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], clips: [AudioClipRef]) {
+    while io.events_tail < io.events_head {
+        let ev = events[io.events_tail % events.len()]
+        io.events_tail += 1u64
+        if ev.kind == RT_EVENT_PLAY {
+            rt_play(mut rt, clips, ev, ev.vary != 0u8)
+        } else if ev.kind == RT_EVENT_PLAY_CUT {
+            if ev.clip < clips.len() { mix_cut(mut rt.mix, ev.clip, ev.arg.to_u32()) }
+            rt_play(mut rt, clips, ev, false)
+        } else if ev.kind == RT_EVENT_LOOP_SET {
+            rt_loop_set(mut rt, clips, ev)
+        } else if ev.kind == RT_EVENT_STOP_ALL {
+            mix_stop_all(mut rt.mix)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Speech
+// ---------------------------------------------------------------------------
+
+/// Adds one block of speech (mono) to `out`. A pending cut fades the old frames
+/// then jumps to the first one submitted after it: two lines never overlap.
+fn rt_speech(mut rt: AudioRt, mut io: AudioRtIo, ring: [f32], frames: u64, mut out: [f32]) {
+    let energy = 0.0f32
+    let paused = io.speech_paused != 0u32
+    let gain = mix_bounded(io.speech_gain, 0.0f32, 2.0f32)
+    let read = if ring.len() > 0u64 { frames } else { 0u64 }
+    for i in 0..read {
+        rt.speech_pause_gain = mix_toward(rt.speech_pause_gain, if paused { 0.0f32 } else { 1.0f32 }, 1.0f32 / RT_SPEECH_PAUSE_FRAMES)
+        let cutting = io.speech_tail < io.speech_cut
+        if cutting {
+            rt.speech_cut_gain -= 1.0f32 / RT_SPEECH_CUT_FRAMES
+            if rt.speech_cut_gain <= 0.0f32 || rt.speech_pause_gain <= 0.0f32 {
+                io.speech_tail = io.speech_cut
+                rt.speech_cut_gain = 1.0f32
+                cutting = false
+            }
+        }
+        if io.speech_tail >= io.speech_head || rt.speech_pause_gain <= 0.0f32 {
+            rt.speech_cut_gain = 1.0f32
+            continue
+        }
+        let s = ring[io.speech_tail % ring.len()] * rt.speech_pause_gain * (if cutting { rt.speech_cut_gain } else { 1.0f32 })
+        io.speech_tail += 1u64
+        energy += s * s
+        out[i * 2u64] += s * gain
+        out[i * 2u64 + 1u64] += s * gain
+    }
+    io.speech_level = (std.f32.sqrt(energy / frames.to_f32()) * 1000000.0f32).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// One block
+// ---------------------------------------------------------------------------
+
+fn rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f32], speech: [f32], bank: [f32], clips: [AudioClipRef], mut out: [f32]) {
+    let n = out.len() / 2u64
+    if n == 0u64 { return }
+    for x in mut out { x = 0.0f32 }
+    rt_events(mut rt, mut io, events, clips)
+
+    mix_set_volumes(mut rt.mix, io.master, io.buses)
+    rt.mix.duck_target = if io.ducked != 0u32 { AUDIO_DUCK_FACTOR } else { 1.0f32 }
+    if rt.mix.time_frames == 0u64 { rt.mix.duck_current = rt.mix.duck_target }
+
+    // Speech sidechain: music and ambience drop while a line is heard.
+    let speaking = io.speech_head > std.num.max<u64>(io.speech_tail, io.speech_cut) && io.speech_paused == 0u32
+    let rate = n.to_f32() / (if speaking { RT_SPEECH_ATTACK_FRAMES } else { RT_SPEECH_RELEASE_FRAMES })
+    let ramps = MixRamps {
+        ambience0: rt.speech_duck_ambience,
+        ambience1: mix_toward(rt.speech_duck_ambience, if speaking { RT_SPEECH_DUCK_AMBIENCE } else { 1.0f32 }, rate),
+        music0: rt.speech_duck_music,
+        music1: mix_toward(rt.speech_duck_music, if speaking { RT_SPEECH_DUCK_MUSIC } else { 1.0f32 }, rate),
+        ..mix_begin(rt.mix, n)
+    }
+
+    for slot in 0..MIX_SLOTS {
+        let v = mix_slot(rt.mix, slot)
+        if v.active { mix_voice(mut rt.mix, slot, rt_clip(bank, clips, v.clip), ramps, mut out) }
+    }
+
+    let ready = std.num.min<u64>(io.music_head - io.music_tail, n)
+    if ready < n { rt.music_gaps += 1u64 }
+    mix_music(ramps, music, io.music_tail, ready, mut out)
+    io.music_tail += ready
+
+    rt_speech(mut rt, mut io, speech, n, mut out)
+    rt.speech_duck_music = ramps.music1
+    rt.speech_duck_ambience = ramps.ambience1
+
+    rt.peaks_over_ceil += mix_end(mut rt.mix, ramps, mut out)
+    rt.blocks_rendered += 1u64
+    rt_device_fade(mut rt, n, mut out)
+
+    io.time_frames = rt.mix.time_frames
+    io.voices_active = mix_active_voices(rt.mix)
+    io.music_gaps = rt.music_gaps
+    io.peaks_over_ceil = rt.peaks_over_ceil
+    io.plays_accepted = rt.plays_accepted
+    io.plays_refused = rt.plays_refused
+    io.blocks_rendered = rt.blocks_rendered
+}
+
+/// Fades the output out before the device buffer shrinks, and back in after.
+fn rt_device_fade(mut rt: AudioRt, frames: u64, mut out: [f32]) {
+    if rt.fade_phase == 0u32 { return }
+    for x in mut out { x = x * rt.fade_gain }
+    let step = frames.to_f32() / ADAPT_FADE_FRAMES
+    if rt.fade_phase == 1u32 {
+        rt.fade_gain = std.f32.max(0.0f32, rt.fade_gain - step)
+        if rt.fade_gain == 0.0f32 { rt.fade_phase = 2u32 }
+    } else if rt.fade_phase == 3u32 {
+        rt.fade_gain = std.f32.min(1.0f32, rt.fade_gain + step)
+        if rt.fade_gain == 1.0f32 { rt.fade_phase = 0u32 }
+    }
+}
+
+/// Called after each write to the device. Returns the latency to negotiate now
+/// in microseconds, 0 to leave the device alone. Growing happens on the miss
+/// itself, when the buffer is empty; shrinking waits for a fade-out.
+fn rt_feedback(mut rt: AudioRt, now_ms: u64, missed: bool) -> u64 {
+    if missed && rt.adapt.miss(now_ms) { return rt.adapt.latency_us() }
+    if rt.fade_phase == 2u32 {
+        rt.fade_phase = 3u32
+        return rt.adapt.latency_us()
+    }
+    if rt.fade_phase == 0u32 && rt.adapt.tick(now_ms) { rt.fade_phase = 1u32 }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Entry points of audio_host.c
+// ---------------------------------------------------------------------------
+
+/// Bytes to allocate for an `AudioRt`.
+@export("sang_audio_rt_size")
+pub fn sang_audio_rt_size() -> u64 { std.mem.size_of<AudioRt>() }
+
+@export("sang_audio_rt_init")
+pub fn sang_audio_rt_init(mut rt: AudioRt, latency_us: u64) {
+    rt = AudioRt { adapt: AudioAdapt { base_us: latency_us } }
+}
+
+/// Mixes one block (`out` is interleaved stereo).
+@export("sang_audio_rt_block")
+pub fn sang_audio_rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f32], speech: [f32], bank: [f32], clips: [AudioClipRef], mut out: [f32]) {
+    rt_block(mut rt, mut io, events, music, speech, bank, clips, mut out)
+}
+
+@export("sang_audio_rt_feedback")
+pub fn sang_audio_rt_feedback(mut rt: AudioRt, now_ms: u64, missed: u32) -> u64 {
+    rt_feedback(mut rt, now_ms, missed != 0u32)
+}

@@ -1,0 +1,286 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_graph — the renderer of one frame, and how it creates GPU objects.
+//
+// GpuGraph is loaded at the start of the frame, handed from pass to pass, and
+// stored at the end. Passes append to its command stream; nothing reaches the
+// GPU before the frame is complete, so a pass that fails leaves a clean screen
+// and an error code instead of half a picture.
+//
+// GPU objects are created the first time a frame needs them and kept in
+// GpuRenderer, one struct per pass. Each group of objects has a scope: opening
+// the scope again releases the group as a whole.
+// ============================================================================
+
+/// Stops the frame. `code` becomes `gpu_last_error`.
+struct GpuFail {
+    pub code: u64
+}
+
+struct GpuGraph {
+    pub r: GpuRenderer
+    pub cmd: GpuCommands = GpuCommands {}
+    pub stats: GpuStats
+    pub scene: GpuScene
+    pub session: GpuSession
+    pub shadow: GpuShadowSettings
+    pub bloom: GpuBloomSettings
+    pub env: GpuEnvSettings
+    pub post: GpuPostSettings
+    pub fx: GpuFxSettings
+    pub cutout: GpuCutoutSettings
+    pub models: Vec<GpuModel>
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// The frame went through every pass: its timestamps can be resolved.
+    pub complete: bool = false
+}
+
+/// GPU objects of every pass. All zero until a device is there.
+@repr(C)
+struct GpuRenderer {
+    /// Device these objects belong to.
+    pub epoch: u32 = 0
+    pub window_format: u32 = 0
+    pub device: GpuDevice = GpuDevice {}
+    /// Bumped when the depth or G-buffer views change: groups that bind them
+    /// compare it, since a handle can be reused.
+    pub views: u32 = 1
+    pub depth: GpuDepthTarget = GpuDepthTarget {}
+    pub core: GpuCore = GpuCore {}
+    pub skin: GpuSkinning = GpuSkinning {}
+    pub textures: GpuTexturing = GpuTexturing {}
+    pub gbuffer: GpuGbuffer = GpuGbuffer {}
+    pub lighting: GpuLighting = GpuLighting {}
+    pub shadow: GpuShadowPass = GpuShadowPass {}
+    pub env: GpuEnvPass = GpuEnvPass {}
+    pub reflections: GpuReflections = GpuReflections {}
+    pub cutout: GpuCutoutPass = GpuCutoutPass {}
+    pub fx: GpuFxPass = GpuFxPass {}
+    pub post: GpuPostPass = GpuPostPass {}
+    pub bloom: GpuBloomPass = GpuBloomPass {}
+    pub pyramid: GpuBloomPyramid = GpuBloomPyramid {}
+    pub scaling: GpuScaling = GpuScaling {}
+    pub timing: GpuTiming = GpuTiming {}
+    pub volume: GpuVolumeBake = GpuVolumeBake {}
+}
+
+// --- Scopes ------------------------------------------------------------------
+
+const GPU_SCOPE_CORE: u32 = 1
+const GPU_SCOPE_DEPTH: u32 = 2
+const GPU_SCOPE_VERTICES: u32 = 3
+const GPU_SCOPE_INDICES: u32 = 4
+const GPU_SCOPE_MATERIALS: u32 = 5
+const GPU_SCOPE_SKIN: u32 = 6
+const GPU_SCOPE_INSTANCES: u32 = 7
+const GPU_SCOPE_GBUFFER: u32 = 8
+const GPU_SCOPE_LIGHTING: u32 = 9
+const GPU_SCOPE_SHADOW: u32 = 10
+const GPU_SCOPE_SHADOW_MAP: u32 = 11
+const GPU_SCOPE_TEXTURES: u32 = 12
+const GPU_SCOPE_TEXTURES_GBUFFER: u32 = 13
+const GPU_SCOPE_MATERIAL_TEXTURES: u32 = 14
+const GPU_SCOPE_ENV: u32 = 15
+const GPU_SCOPE_ENV_TEXTURED: u32 = 16
+const GPU_SCOPE_ENV_GROUP: u32 = 17
+const GPU_SCOPE_GROUND: u32 = 18
+const GPU_SCOPE_REFLECTIONS: u32 = 19
+const GPU_SCOPE_REFLECTIONS_TARGET: u32 = 20
+const GPU_SCOPE_CUTOUT: u32 = 21
+const GPU_SCOPE_FX: u32 = 22
+const GPU_SCOPE_FX_GROUP: u32 = 23
+const GPU_SCOPE_POST: u32 = 24
+const GPU_SCOPE_POST_TARGETS: u32 = 25
+const GPU_SCOPE_POST_BLOOM: u32 = 26
+const GPU_SCOPE_BLOOM: u32 = 27
+const GPU_SCOPE_BLOOM_TARGETS: u32 = 28
+const GPU_SCOPE_PYRAMID: u32 = 29
+const GPU_SCOPE_PYRAMID_TARGETS: u32 = 30
+const GPU_SCOPE_SCALING: u32 = 31
+const GPU_SCOPE_SCALING_TARGET: u32 = 32
+const GPU_SCOPE_TIMING: u32 = 33
+const GPU_SCOPE_VOLUME: u32 = 34
+/// Objects that live for one operation: bakes, readbacks.
+const GPU_SCOPE_TEMPORARY: u32 = 35
+const GPU_SCOPE_SHADOW_MATERIALS: u32 = 36
+const GPU_SCOPE_CAPTURE: u32 = 37
+
+fn gpu_model_scope(slot: u64) -> u32 { 64 + slot.to_u32() }
+fn gpu_texture_scope(slot: u64) -> u32 { 400 + slot.to_u32() }
+fn gpu_model_textures_scope(slot: u64) -> u32 { 500 + slot.to_u32() }
+fn gpu_model_group_scope(slot: u64) -> u32 { 900 + slot.to_u32() }
+
+// --- Load and store ------------------------------------------------------------
+
+/// Everything the renderer knows. The device must be the one of the renderer:
+/// see `gpu_follow_device`.
+fn gpu_graph() -> GpuGraph needs { GpuHost } {
+    GpuGraph {
+        r: gpu_renderer(),
+        stats: gpu_stats(),
+        scene: gpu_scene(),
+        session: gpu_session(),
+        shadow: gpu_shadow_settings(),
+        bloom: gpu_bloom_settings(),
+        env: gpu_env_settings(),
+        post: gpu_post_settings(),
+        fx: gpu_fx_settings(),
+        cutout: gpu_cutout_settings(),
+        models: gpu_models(),
+    }
+}
+
+/// Keeps what a frame changes: objects, counters, scene and model table.
+fn gpu_put_graph(g: GpuGraph) needs { GpuHost } {
+    gpu_put_renderer(g.r)
+    gpu_put_stats(g.stats)
+    gpu_put_scene(g.scene)
+    let _ = GpuHost.set_models(GPU_A_MODELS, std.mem.size_of<GpuModel>(), g.models.view_of())
+}
+
+/// Starts over when the window host brings another device or another format.
+fn gpu_follow_device(window_format: u32) needs { GpuHost } {
+    let device = GpuDevice {}
+    GpuHost.device_info(mut device)
+    let r = gpu_renderer()
+    if r.epoch == device.epoch && r.window_format == window_format { return }
+    GpuHost.release_all()
+    gpu_forget_device()
+    gpu_put_renderer(GpuRenderer { epoch: device.epoch, window_format, device })
+}
+
+/// Drops every handle, after the objects themselves are gone. The models and
+/// textures stay in memory: the next frame uploads them again.
+fn gpu_forget_device() needs { GpuHost } {
+    GpuHost.array_clear(GPU_A_RENDERER)
+    GpuHost.array_clear(GPU_A_TICKS)
+    let models = gpu_models()
+    for slot in 0..models.len() {
+        let m = models[slot]
+        m.vertices = 0
+        m.indices = 0
+        m.materials = 0
+        m.group = 0
+        m.texture_group = 0
+        gpu_put_model(slot, m)
+    }
+    let textures = gpu_textures()
+    for slot in 0..textures.len() {
+        let t = textures[slot]
+        t.view = 0
+        t.sampler = 0
+        gpu_put_texture(slot, t)
+    }
+}
+
+// --- Creation --------------------------------------------------------------------
+
+/// `handle`, or the failure `code` when the creation gave none.
+fn gpu_need(handle: u32, code: u64) -> u32 fails { GpuFail } {
+    if handle == 0 { fail GpuFail { code } }
+    handle
+}
+
+/// One module from WGSL chunks.
+fn gpu_shader(chunks: [str], code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    let source: Vec<u8> = []
+    for c in chunks { source.push_bytes(std.bytes.of_str(c).view_of()) }
+    gpu_need(GpuHost.shader(source.view_of()), code)?
+}
+
+fn gpu_buffer(usage: u32, size: u64, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    gpu_need(GpuHost.buffer(usage, size), code)?
+}
+
+fn gpu_bind_layout(entries: [u32], code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    gpu_need(GpuHost.bind_layout(entries), code)?
+}
+
+fn gpu_pipeline_layout(layouts: [u32], code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    gpu_need(GpuHost.pipeline_layout(layouts), code)?
+}
+
+fn gpu_bind_group(layout: u32, handles: [u32], code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    gpu_need(GpuHost.bind_group(layout, handles), code)?
+}
+
+fn gpu_sampler(desc: GpuSamplerDesc, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    gpu_need(GpuHost.sampler(desc), code)?
+}
+
+/// Clamped sampler of the screen passes.
+fn gpu_screen_sampler(linear: bool, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    let on: u32 = if linear { 1 } else { 0 }
+    gpu_sampler(GpuSamplerDesc { mag_linear: on, min_linear: on }, code)?
+}
+
+/// A texture that passes draw into and read, seen whole.
+fn gpu_target(width: u32, height: u32, format: u32, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    let texture = GpuHost.texture(GpuTextureDesc { width, height, format, usage: GPU_TEX_TARGET | GPU_TEX_BINDING })
+    gpu_need(GpuHost.view(gpu_need(texture, code)?), code)?
+}
+
+/// Which targets a geometry pipeline writes.
+enum GpuOutput { Window, Gbuffer }
+
+/// Geometry pipeline: depth tested and written. `merged` reads the vertex buffer
+/// of the merged geometry, otherwise the shader fetches its vertices itself.
+fn GpuGraph.geometry_pipeline(mut g: GpuGraph, layout: u32, shader: u32, entry: str, merged: bool, cull_back: bool, output: GpuOutput, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    let desc = GpuPipelineDesc { layout, shader, cull_back: if cull_back { 1 } else { 0 }, depth: GPU_DEPTH_WRITE }
+    match output {
+        .Window => { desc.formats[0] = g.r.window_format }
+        .Gbuffer => {
+            desc.target_count = 3
+            desc.formats = g.r.gbuffer.formats
+        }
+    }
+    if merged { desc.read_merged_vertices() }
+    g.pipeline(desc, "vs_main", entry, code)?
+}
+
+/// Position, normal, texture coordinates and material of GpuVertex.
+fn GpuPipelineDesc.read_merged_vertices(mut d: GpuPipelineDesc) {
+    d.vertex_stride = 36
+    d.attribute_count = 4
+    d.attribute_formats = [GPU_VERTEX_F32X3, GPU_VERTEX_F32X3, GPU_VERTEX_F32X2, GPU_VERTEX_U32]
+    d.attribute_offsets = [0, 12, 24, 32]
+}
+
+/// Pipelines of a model: single-sided triangles, then double-sided ones.
+fn GpuGraph.model_pipelines(mut g: GpuGraph, layout: u32, shader: u32, entry: str, output: GpuOutput, code: u64) -> [u32; 2] needs { GpuHost } fails { GpuFail } {
+    let one = g.geometry_pipeline(layout, shader, entry, false, true, output, code)?
+    let both = g.geometry_pipeline(layout, shader, entry, false, false, output, code)?
+    [one, both]
+}
+
+/// Fullscreen pipeline with one target.
+fn GpuGraph.screen_pipeline(mut g: GpuGraph, layout: u32, shader: u32, entry: str, format: u32, blend: u32, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    let desc = GpuPipelineDesc { layout, shader }
+    desc.formats[0] = format
+    desc.blends[0] = blend
+    g.pipeline(desc, "vs_fullscreen", entry, code)?
+}
+
+fn GpuGraph.pipeline(mut g: GpuGraph, desc: GpuPipelineDesc, vertex: str, fragment: str, code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
+    g.stats.pipelines += 1
+    gpu_need(GpuHost.render_pipeline(desc, std.bytes.of_str(vertex).view_of(), std.bytes.of_str(fragment).view_of()), code)?
+}
+
+// --- Uploads of a frame ------------------------------------------------------------
+
+/// Uploads a uniform made of floats and counts its bytes.
+fn GpuGraph.send(mut g: GpuGraph, buffer: u32, values: Vec<f32>) needs { GpuHost } {
+    GpuHost.upload_f32(buffer, 0, 4, values.view_of())
+    g.stats.bytes_frame += values.len() * 4
+}
+
+fn gpu_push_mat4(mut out: Vec<f32>, m: math.Mat4) {
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for v in [c.x, c.y, c.z, c.w] { out.push(v) } }
+}
+
+fn gpu_push_floats(mut out: Vec<f32>, values: [f32]) { for v in values { out.push(v) } }
+
+/// Half of a size, never 0.
+fn gpu_halved(size: u32) -> u32 { std.num.max(size / 2, 1) }

@@ -28,8 +28,6 @@ module documents in this directory.
 - AudioWave (enum)
 - AudioTone (struct)
 - AudioClip (struct)
-- AudioVoice (struct)
-- AudioThrottle (struct)
 - AudioEngine (struct)
 - audio_engine_new (fn)
 - AudioEngine (fn)
@@ -42,7 +40,6 @@ module documents in this directory.
 - audio_mix_into (fn)
 - audio_reverb_mono (fn)
 - audio_loop_wrap (fn)
-- audio_limit (fn)
 - AudioEngine (fn)
 - AudioEngine (fn)
 - AudioEngine (fn)
@@ -55,6 +52,30 @@ module documents in this directory.
 - AudioEngine (fn)
 - AudioEngine (fn)
 - audio_wav_bytes (fn)
+- audio_write_wav (fn)
+
+## Audio Mix — audio_mix.blood
+
+- AUDIO_MAX_RELEASES (const)
+- AudioVoice (struct)
+- AudioThrottle (struct)
+- AudioMix (struct)
+- audio_limit (fn)
+
+## Audio Rt — audio_rt.blood
+
+- AudioEvent (struct)
+- AudioClipRef (struct)
+- AudioRtIo (struct)
+- AudioRt (struct)
+- AudioAdapt (struct)
+- AudioAdapt.latency_us (fn)
+- AudioAdapt.miss (fn)
+- AudioAdapt.tick (fn)
+- sang_audio_rt_size (fn)
+- sang_audio_rt_init (fn)
+- sang_audio_rt_block (fn)
+- sang_audio_rt_feedback (fn)
 
 ## Aura Fx — aura_fx.blood
 
@@ -252,6 +273,15 @@ module documents in this directory.
 - glb_pose_clip_named_at (fn)
 - glb_skin (fn)
 
+## Glb Dress — glb_dress.blood
+
+- glb_find_node (fn)
+- glb_dress_joint_map (fn)
+- glb_dress_palette (fn)
+- glb_dress_piece_palette (fn)
+- glb_dress_without_node (fn)
+- glb_dress_set_material (fn)
+
 ## Glb Render — glb_render.blood
 
 - load_model_result (fn)
@@ -402,6 +432,10 @@ module documents in this directory.
 - gpu_env_set_fog_ortho (fn)
 - gpu_env_info (fn)
 - gpu_env_debug_read (fn)
+
+## Gpu Frame — gpu_frame.blood
+
+- gpu_render_window (fn)
 
 ## Gpu Fx — gpu_fx.blood
 
@@ -603,7 +637,7 @@ module documents in this directory.
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)
 
-## Gpu Tex — gpu_tex.blood
+## Tex Image — tex_image.blood
 
 - GPU_TEX_OK (const)
 - GPU_TEX_ERR_ARG (const)
@@ -625,6 +659,9 @@ module documents in this directory.
 - gpu_tex_mip_next_dims (fn)
 - gpu_tex_generate_mip (fn)
 - gpu_tex_generate_mip_chain (fn)
+
+## Gpu Tex — gpu_tex.blood
+
 - GPU_ERR_TEX (const)
 - GPU_ERR_TEX_SLOTS (const)
 - GPU_ERR_TEX_STATE (const)

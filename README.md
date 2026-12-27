@@ -35,8 +35,8 @@ your game owns the main loop and the window.
   building detail, street grid queries.
 
 ### Rendering
-- **GPU 3D pass** (`gpu.blood` + `gpu_renderer.c`): real 3D on the host's
-  device via wgpu-native. Native depth buffer, hardware clipping, indexed
+- **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
+  device via wgpu-native, driven from Blood through command buffers. Native depth buffer, hardware clipping, indexed
   meshes. Encoded before the UI HUD on the same encoder.
 - **GPU skinning + instancing** (`gpu_skin.blood`): 4-influence skinning,
   batched instanced draws (up to 256 instances per model type).
@@ -82,7 +82,7 @@ your game owns the main loop and the window.
 - **Procedural audio** (`audio.blood`): synthesized effects, 32-voice mixer
   with per-voice gain/pan/pitch.
 - **WAV decoding** (`wav.blood`): PCM16 WAV loading.
-- **Audio device** (`audio_device.c`, `audio_mixer.c`): ALSA output on Linux.
+- **Audio device** (`audio_rt.blood`, `audio_host.c`, `audio_alsa.c`): ALSA output on Linux.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -126,9 +126,9 @@ guide from empty directory to animated model.
 - **Linux x86-64** with Wayland or XCB
 - **Vulkan** driver
 - **wgpu-native** 29.0.1.1 (`libwgpu_native.so`)
-- **Clang** (C23) for FFI C sources
+- **Clang** 19 or later (C23, `#embed`) for FFI C sources
 - **ALSA** development files (audio)
-- **libjpeg, libpng, zlib** (texture decoding)
+- **libvorbis** development files (OGG music)
 
 ## Installation as a dependency
 
@@ -139,6 +139,7 @@ Workspace {
     members: [
         "my_game",
         "path/to/sang/sang",
+        "path/to/sang/vendor/image",
         "path/to/sang/vendor/math",
         "path/to/sang/vendor/ui",
     ]
@@ -179,7 +180,8 @@ compatibility is guaranteed before 1.0.
 
 Known limits:
 
-- Linux only. No Windows or macOS port exists.
+- Linux only. No Windows or macOS port exists; what one has to add is listed in
+  [Architecture](docs/ARCHITECTURE.md).
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output is ALSA-only on Linux.
 - The software rasterizer is a fallback for headless captures.

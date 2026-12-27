@@ -4,7 +4,7 @@ Bloom, textures, environment lighting, post-processing, transparent
 effects, per-material glow, offscreen capture, static instance effects,
 specular antialiasing, render scale, and XRAY silhouettes.
 
-## HDR bloom in the pre-pass — `gpu_bloom.blood`, `gpu_renderer.c`
+## HDR bloom in the pre-pass — `gpu_bloom.blood`, `gpu_effects.blood`
 
 A true HDR bloom **inside the existing 3D pass**, inserted between lighting
 and composite of the deferred path — **BEFORE the UI pass** (the
@@ -35,7 +35,7 @@ resource creation failure -> `last_error=BLOOM (12)` + fail-closed (clear),
 explicitly detected by the viewer — never a silent pseudo-glow.
 
 Counters when bloom is active (measured, asserted in verify): **draws 4 ->
-10** (+6 fullscreen passes), **bytes_frame +64** (`SangGpuBloomFrame`
+10** (+6 fullscreen passes), **bytes_frame +64** (bloom
 uniform, one write per frame); `bytes_static` unchanged. On the timestamp
 side, bloom GPU time falls in the "after lighting -> after composite"
 segment (writes 3->4 unchanged).
@@ -58,7 +58,7 @@ separate unchanged); `--bloom` without `--hdr-pbr` explicitly refused
 | `gpu_bloom_set_enabled` | `(on: bool) needs { GpuHost }` — default **false**; only affects the HDR deferred path, FINAL view |
 | `gpu_bloom_set_params` | `(threshold: f32, knee: f32, intensity: f32)` — defaults 1.0 / 0.5 / 1.0; non-finite or negative -> ignored |
 | `gpu_bloom_set_shape` | `(weight_half, weight_quarter, radius_half, radius_quarter: f32)` — defaults 0.6 / 0.4 / 2 / 2; integer radii bounded [1, 8], fractional value -> ignored (never truncated in WGSL) |
-| `gpu_bloom_info` | `() -> GpuBloomInfo` — staged config read back word for word on the C side (layout proven without GPU) + enabled/ready |
+| `gpu_bloom_info` | `() -> GpuBloomInfo` — staged config read back without GPU + enabled/ready |
 | Pure maths | `gpu_bloom_soft_knee`, `gpu_bloom_bright`, `gpu_bloom_convolve9`, `gpu_bloom_combine`, `gpu_bloom_scale_dims` — exact WGSL mirror |
 | Constants | `BLOOM_W0..W4` (classic 9-tap weights, sum = 1 — **not** an exact normalized sigma=2 gaussian), `BLOOM_RADIUS_MIN/MAX` = 1/8; `GPU_ERR_BLOOM = 12`; `SangGpuBloom` 32 B staged, `SangGpuBloomFrame` 64 B uploaded |
 | Viewer flags | `--bloom`, `--bloom-threshold <f>`, `--bloom-knee <f>`, `--bloom-intensity <f>` (requires `--hdr-pbr`) |
@@ -72,7 +72,7 @@ emissive flats; bloom is not enabled by default — the A/B captures above
 justify the rendering, but the default stays OFF to preserve byte-for-byte
 non-regression of existing gates.
 
-## Textures / UV PBR baseColor — `glb_texture.blood`, `gpu_tex.blood`, `gpu_textures.c`, `gpu_renderer.c`, `viewer/tex_load.blood`
+## Textures / UV PBR baseColor — `glb_texture.blood`, `tex_image.blood`, `gpu_tex.blood`, `gpu_textures.blood`, `viewer/tex_load.blood`
 
 REAL sampling of embedded GLB `baseColorTexture` (PNG + JPEG), `TEXCOORD_0`
 UVs really read, exact sRGB conversion, full mipmap chain, integration
@@ -112,15 +112,19 @@ by the rigged loader; not promised elsewhere).
   variant of `glb_load_scene` (the viewer never textures the static path).
 - `sang/glb_texture.blood`: validated image/texture/sampler resolution —
   see API table below.
-- `sang/gpu_textures.c`: REAL PNG decoding (simplified libpng API) and
-  JPEG (libjpeg `jpeg_mem_src`, handles CesiumMan progressive SOF2 via
-  setjmp handler); exact sRGB<->linear conversion (internal double, clamp
-  [0,1], IEC 61966-2-1); COMPLETE box 2x2 mipmap chain **in linear space**
-  (clamped edges, half-up rounding `floor(x*255+0.5)`). Validated
-  byte-identical to ImageMagick on the 4 embedded images and to an
-  independent Python f64 reference on all levels.
-- `sang/gpu_tex.blood`: typed wrappers over the `GpuHost` FFI service
-  (codes `GPU_TEX_ERR_*` 1..8, formats `GPU_TEX_FMT_PNG/JPEG`).
+- `sang/tex_image.blood`: PNG and JPEG decoding in pure Blood (package
+  `image`, progressive JPEG included), without GPU nor FFI; exact
+  sRGB<->linear conversion (internal f64, clamp [0,1], IEC 61966-2-1);
+  COMPLETE box 2x2 mipmap chain **in linear space** (clamped edges, half-up
+  rounding `floor(x*255+0.5)`). Bytes identical to the former
+  libpng/libjpeg-turbo path, pinned by digests in `tex_image_tests.blood`.
+  Two differences, both wanted: 16-bit PNGs are read as sRGB (glTF) and no
+  longer as linear light, and a truncated or corrupt JPEG is refused where
+  libjpeg filled the missing part with gray. Codes `GPU_TEX_ERR_*` 1..8,
+  formats `GPU_TEX_FMT_PNG/JPEG`.
+- `sang/gpu_tex.blood`: upload and lifecycle. `gpu_upload_texture` hands the
+  packed chain to the renderer in ONE call, which keeps a copy and creates the GPU objects at
+  the next frame.
 - `sang/gpu_skin.blood`: `GpuModelData` carries `mat_gltf_textures`
   (key = glTF index + 1, 0 = none), `mat_slots`, `slot_textures`;
   **explicit UV policy per build**: HISTORICAL builders
@@ -135,15 +139,13 @@ by the rigged loader; not promised elsewhere).
   is called); `gpu_model_bind_textures` (pure, testable without GPU) maps
   GPU ids to slots (dedup by texture, `GPU_TEX_SLOT_NONE = 0xFFFFFFFF` for
   materials without texture, `TooManyModelTextures` 49 beyond
-  `GPU_TEX_MAX_SLOTS = 8`); `gpu_upload_model` -> `upload_model_ex` (C
-  validation: slot < 8 AND < textures_count, ids resolved — otherwise
+  `GPU_TEX_MAX_SLOTS = 8`); `gpu_upload_model` (validation: slot < 8 AND < textures_count, ids resolved — otherwise
   error 14, never a silent fallback).
-- `sang/gpu_renderer.c`: text bind group (18 entries: tex_info uniform +
+- `sang/gpu_textures.blood`: text bind group (18 entries: tex_info uniform +
   mat_slots storage + 8 samplers + 8 textures); WGSL `sample_base_color`
   with `textureSampleLevel` (explicit LOD from dpdx/dy at shader top) and
   early-return `(1,1,1)` on slot NONE; textured pipelines forward AND
-  deferred G-buffer (created in `sang_gpu_try_init_hdr_format` where
-  `gbuf_fmt` is known); `RGBA8UnormSrgb` texture (hardware sRGB conversion
+  deferred G-buffer; `RGBA8UnormSrgb` texture (hardware sRGB conversion
   at sampling) + sampler mapped from glTF params; internal white 1x1
   fallback; dummy "all NONE" bind group for models without config.
   **The shadow pass does NOT sample baseColor** (pipeline unchanged —
@@ -175,7 +177,7 @@ by the rigged loader; not promised elsewhere).
 | `gpu_model_build_textured` | `(scene) -> GpuModelData fails { GlbError }` — TEXTURED rigged build: real UVs + `MissingTexcoord` 43 if texture required without UVs (vs `gpu_model_build`, exact historical) |
 | `gpu_model_build_legacy_textured` / `gpu_legacy_material_textured` | TEXTURED legacy build: parsed glTF material (real factors) + real UVs; `MissingTexcoord` 43 if texture required without UVs (historical `gpu_model_build_legacy[_with]` refuses NOTHING and packs UV = 0) |
 | `gpu_model_bind_textures` | `(data, tex_ids: [u64]) -> GpuModelData fails { GlbError }` — pure; `tex_ids[i]` = GPU id of glTF texture at index i (0 invalid if referenced -> 12) |
-| `gpu_model_tex_slots` | `(model_id) -> (Vec<u32>, Vec<u64>)` — slots read back on the C side |
+| `gpu_model_tex_slots` | `(model_id) -> (Vec<u32>, Vec<u64>)` — slots read back |
 | `gpu_set_material_textures` | global config (parallel to `gpu_set_materials`) |
 | `uvs` fields | `GlbMeshData` / `GlbScenePrimitive` / `GlbRiggedPrimitive` / `GlbSkinnedRiggedPrimitive` / `GlbSkinned` — flattened TEXCOORD_0 (2 f32/vertex), EMPTY if absent |
 
@@ -237,26 +239,13 @@ by the rigged loader; not promised elsewhere).
   OFF-frame captures bit-identical between themselves and different from
   always-ON — the OFF frame is truly untextured, no silent fallback.
   `last_error=0` at every frame of proof modes.
-- **Dead JPEG feature test**: `#if defined(JCS_EXT_RGBA)` was dead
-  (`JCS_EXT_RGBA` is an enum, not a macro). Replaced by `#ifdef
-  JCS_EXTENSIONS` (portable libjpeg-turbo macro); decoding remains
-  byte-identical to ImageMagick on the 4 images (CesiumMan progressive
-  JPEG included).
-- **Debug readback out of capacity**: `sang_gpu_debug_read_model_tex_slots`
-  incremented `n` even when the write was skipped (-> `n > out_cap`,
-  `out[64]` read / Blood trap with >= 64 materials). Fixed on both sides:
-  C computes `needed = 2 + mc + slot_textures_count` BEFORE any write and
-  fails explicitly (error 14, return 0, NO write) if `needed > out_cap`;
-  the Blood wrapper sizes its buffer from `gpu_model_info` (`cap = 2 +
-  mats + 8`). Test: 70-material model -> 70 slots + 1 id read back WITHOUT
+- **Debug readback**: sized from the model. Test: 70-material model -> 70 slots + 1 id read back WITHOUT
   trap or truncation.
 - **Bind group XOR key collision**: `config_version ^ (tex_generation<<8) ^
   (material_count<<20)` collided (overlapping fields). Replaced by three
   separately compared fields.
-- **Memory ceiling BEFORE allocation**: `SANG_TEX_MAX_DIM = 4096` (was
-  16384 -> ~1 GiB malloc before check) + `SANG_TEX_MAX_LEVEL0_BYTES =
-  64 MiB`, verified at PROBE (PNG and JPEG) then re-verified in
-  `sang_gpu_upload_texture` before the level-0 malloc. 4096x4096 = 64 MiB
+- **Memory ceiling BEFORE allocation**: `TEX_MAX_DIM = 4096`, verified at
+  PROBE (PNG and JPEG) before anything is allocated. 4096x4096 = 64 MiB
   exactly remains ACCEPTED (inclusive limit). Tests: 8192x8192 and 4097x1
   probes -> `DIM` 6; 4096x4096 probe -> OK; giant upload -> id 0 + error
   13 without consuming a slot; end-to-end: 8192x8192 fixture -> exit 1
@@ -276,9 +265,6 @@ by the rigged loader; not promised elsewhere).
   factor-only path (without baseColorTexture) is unchanged; versioned
   OPAQUE assets pass. Tests + end-to-end proof (MASK fixture -> exit 1 +
   explicit message).
-- **Build contract**: libpng, libjpeg-turbo and zlib are required at LINK
-  time even with textures OFF (libs `"jpeg", "png", "z"` of the sang
-  package; the `optional=` variant does not work for system libs).
 - **Leak on partial textured G-buffer pipeline failure**:
   `sang_gpu_ensure_gbuf_tex_pipelines` assigned `r1_gbuf_tex_pipeline` /
   `r2_gbuf_tex_pipeline` directly; if R1 succeeded and R2 failed, the R1
@@ -294,10 +280,6 @@ by the rigged loader; not promised elsewhere).
   bad-texcoord fixtures OFF -> exit 0 + PNG **bit-identical to the
   original OFF goblin and the real pre-textures binary**, ON -> exit 1 +
   explicit message + no PNG.
-- **Defensive JPEG check**: after `jpeg_start_decompress`,
-  `cinfo.output_components == 4` required in the `JCS_EXTENSIONS` path
-  (and == 3 in the RGB + expansion path) before any write — explicit
-  `SANG_TEX_ERR_JPEG` error otherwise, never out-of-format writes.
 
 ### Honest limits
 
@@ -354,7 +336,7 @@ by the rigged loader; not promised elsewhere).
   normalized U8/U16, errors 43..50, bind slots, upload without GPU,
   require_uv policy, memory ceilings, alphaMode, 70-material readback,
   historical/textured loading modes.
-## Environment lighting — `gpu_env.blood`, `gpu_renderer.c`
+## Environment lighting — `gpu_env.blood`, `gpu_lighting.blood`
 
 **DISABLED by default**: without activation, modules, pipelines, bind groups
 and uploads remain intact — proven by the neutral path producing the
@@ -399,9 +381,9 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    distance to the provided focal point** (`gpu_env_set_fog_focus`, e.g.
    the player); otherwise 3D distance to the eye.
 
-`SangGpuEnv` uniform `@repr(C)` 208 bytes (13 vec4, align 16) verified by
-`_Static_assert` + layout tests (52 words read back without GPU); flag bits
-`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal C), NEON=64`.
+`GpuEnv` uniform `@repr(C)` 752 bytes (47 vec4, align 16), whose size is
+checked by a test; flag bits
+`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64`.
 Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 
 | Item | Signature |
@@ -409,7 +391,7 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 | `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, wetness, intensity, detail_scale, fog_density |
 | `gpu_env_set_enabled` / `set_neon_enabled` / `set_detail_enabled` / `set_wet_enabled` / `set_fog_enabled` / `set_view_directional` | `(on: bool) needs { GpuHost }` |
 | `gpu_env_set_colors` | `(sky, horizon, ground: math.Vec3, intensity: f32)` — linear colors, negative/NaN ignored |
-| `gpu_env_set_neon` | `(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32)` — direction normalized on C side, zero/negative/NaN ignored |
+| `gpu_env_set_neon` | `(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32)` — direction normalized, zero/negative/NaN ignored |
 | `gpu_env_set_view_dir` | `(dir: math.Vec3)` — direction TOWARD the observer, normalized with guard |
 | `gpu_env_set_detail` | `(albedo, roughness, normal, scale: f32)` — strengths in [0,1], scale > 0, whole batch ignored if invalid |
 | `gpu_env_set_wetness` | `(w: f32)` — [0,1], out-of-bounds/NaN ignored |
@@ -449,7 +431,7 @@ procedural noise (no textures); puddles only appear on `n.y > 0.15` faces;
 fog applied before tonemap (background/clear is not fogged); environment
 is not "darkened" by shadows (no ambient occlusion — see SSAO below).
 
-### Environment map and world-space materials — `gpu_surface.blood`, `gpu_surface.h`
+### Environment map and world-space materials — `gpu_surface.blood`, `gpu_lighting.blood`
 
 The map replaces the analytic sky in the extended lighting: sky gradient
 (`gpu_env_set_colors`), city skyline with lit windows, and up to 24 light cards.
@@ -480,7 +462,7 @@ darker than the ground around it and only shows what outshines the sky.
 | `gpu_post_set_filmic` | tone curve with a soft toe (`hdr_filmic_fit`) instead of `hdr_aces_fit` |
 
 All of them are off by default and need `gpu_env_set_enabled(true)` on the HDR path.
-## Post-processing — `gpu_post.blood`, `gpu_bloom.blood`, `gpu_renderer.c`
+## Post-processing — `gpu_post.blood`, `gpu_bloom.blood`, `gpu_effects.blood`
 
 **DISABLED by default**; **SEPARATE** pipelines/modules when active.
 `gpu_bloom_set_quality` preserves the classic API (CLASSIC mode = default
@@ -593,7 +575,7 @@ linear<->sRGB by pow; all these options only apply to the HDR deferred
 path (FINAL view); the extended composite duplicates debug views (tested
 by unchanged scripts/verify).
 
-## Transparent effects + occlusion cutout — `gpu_fx.blood`, `gpu_renderer.c`
+## Transparent effects + occlusion cutout — `gpu_fx.blood`, `gpu_effects.blood`
 
 Transparent FX pass into `hdr_color` (after lighting, before
 bloom/tonemap/composite), occlusion cutout of static geometry and
@@ -630,7 +612,7 @@ Structures:
   Vec2` (local XZ), `rotation: f32` (Y yaw), `color: Vec3` HDR, `alpha:
   f32`, `shape: u32`, `fill: f32` (0..1), `seed: f32`, `reveal: bool`
   (false by default).
-- `GpuFxInfo` (C readback): `orthographic, view_dir: Vec3, near, far,
+- `GpuFxInfo`: `orthographic, view_dir: Vec3, near, far,
   soft_distance, decal_offset, cutout_enabled, cutout_focus: Vec3,
   cutout_radius_px, cutout_softness_px, cutout_material_count,
   silhouette_enabled`.
@@ -657,7 +639,7 @@ Functions (all `needs { GpuHost }` except pure shapes):
 | `gpu_fx_set_cutout_material(index: u64, on: bool) -> bool` | **Per-material** opt-in (index < 1024), false if out of bounds |
 | `gpu_fx_set_silhouette_enabled(on: bool)` | Enables the player fine silhouette fallback |
 | `gpu_fx_set_silhouette(center: Vec3, half_width: f32, half_height: f32, color: Vec3, alpha: f32)` | Additive elliptical ring (world center, half-sizes, HDR color, alpha) |
-| `gpu_fx_info() -> GpuFxInfo` | Reads back the C configuration |
+| `gpu_fx_info() -> GpuFxInfo` | Reads back the configuration |
 | `gpu_fx_stats() -> GpuFxStats` | Last frame counters + overflow |
 | `fx_shape_alpha(shape, u, v, seed) -> f32` | Procedural sprite shape (pure, WGSL mirror, 7 shapes) |
 | `fx_decal_alpha(shape, u, v, fill, seed) -> f32` | Decal shape (pure, WGSL mirror, 5 shapes, fill 0..1) |
@@ -848,7 +830,7 @@ sprites, not pixels (overdraw remains the caller responsibility).
 Tests: `sang/aura_fx_tests.blood` (budget, sampling, determinism,
 out-of-bounds fallbacks, decal constructors).
 
-## Per-material glow on models — `gpu.blood`, `gpu_skin.blood`, `gpu_renderer.c`
+## Per-material glow on models — `gpu.blood`, `gpu_skin.blood`, `gpu_geometry.blood`
 
 Models (skinned or static) can drive the emission of ONE material without
 re-uploading the model: linear color + animation mode + phase. The
@@ -882,7 +864,7 @@ Behavior:
 
 Tests: `sang/gpu_skin_tests.blood` — per-material glow validation.
 
-## Offscreen capture of a staged frame — `gpu.blood`, `gpu_renderer.c`
+## Offscreen capture of a staged frame — `gpu.blood`, `gpu_frame.blood`
 
 For cached previews/portraits (HUD texture, vignette), SANG can render **a
 staged frame** into a small offscreen target then read it back on the CPU,
@@ -973,7 +955,7 @@ rough_aa = clamp(rough + nvar * 0.8, 0, 1)
 rendering unchanged (existing readback tests exercise these shaders with
 constant normals). Goal: soften aliased highlights on curved metals
 (boots, scales) that FXAA does not correct. Constant 0.8 written in the
-shaders (`gpu_renderer.c`).
+shaders (`gpu_wgsl_geometry.blood`, `gpu_wgsl_lighting.blood`).
 
 ## 3D scene supersampling — `gpu_set_render_scale`
 
@@ -991,11 +973,10 @@ into the native target (same pass, linear sampling); only a scale in
 - `gpu_get_render_scale()`: requested (bounded) scale.
 - `gpu_last_render_scale()`: scale actually applied to the last pre_pass
   (1.0 = native path) — path proof for tests.
-- The `sang_gpu_pre_pass` wrapper (`gpu_renderer.c`) dispatches: scale <=
-  1.01 calls the implementation directly; otherwise impl render into
-  `g_ss_view` (reused, recreated if dimensions or format change) then
-  downsample.
-- `sang_gpu_offscreen_capture(w, h, ...)` goes through the same wrapper:
+- `gpu_render` (`gpu_frame.blood`) dispatches: native scale draws straight into
+  the target; otherwise into an intermediate target (reused, recreated if
+  dimensions or format change), then resamples.
+- `gpu_offscreen_capture(w, h, ...)` goes through the same path:
   the capture stays at native w*h regardless of scale.
 - Cost: memory and fill rate grow in v^2 (gbuffer, HDR, depth at v-times
   resolution); to be measured per scene.
@@ -1004,7 +985,7 @@ into the native target (same pass, linear sampling); only a scale in
   uniform field preserved by the reduction (tolerance 6/255), bounds 9
   toward 3 and 0.5 toward 1.
 
-## Masked XRAY silhouette (fx mode 7) — `gpu_skin.blood`, `gpu_renderer.c`
+## Masked XRAY silhouette (fx mode 7) — `gpu_skin.blood`, `gpu_geometry.blood`
 
 Scan pass for instances HIDDEN by scenery: second pass of instanced
 models in the G-buffer, INVERTED depth test (Greater, no write) and

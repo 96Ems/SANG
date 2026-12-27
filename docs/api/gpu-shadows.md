@@ -3,7 +3,7 @@
 Directional shadow mapping with PCF 3x3 filtering, optional PCSS soft
 shadows, and GPU timestamp queries.
 
-## Directional shadow map + PCF 3x3 — `gpu_shadow.blood`, `gpu_renderer.c`
+## Directional shadow map + PCF 3x3 — `gpu_shadow.blood`, `gpu_geometry.blood`
 
 Viewer flag `--shadows`, **combined with `--hdr-pbr`** (refused alone).
 Without it, all forward/skinning/HDR paths are strictly unchanged —
@@ -105,11 +105,11 @@ map or `z_ref` outside [0,1] -> **lit** (documented safe behavior, no
 NaN); no recreation on screen resize (by design); no GPU timestamps
 without the timing feature (GPU time unmeasured); the map's GPU memory
 (4 MiB at 1024^2) does not appear in CPU RSS; out-of-bounds size silently
-ignored on the C side (the viewer warns); `wgpuQueueWriteBuffer` cannot
+ignored (the viewer warns); `wgpuQueueWriteBuffer` cannot
 change a uniform between two passes of the same encoder — hence the
 separate shadow buffers.
 
-## Directional PCSS + GPU timestamps — `gpu_pcss.blood`, `gpu_timing.blood`, `gpu_renderer.c`
+## Directional PCSS + GPU timestamps — `gpu_pcss.blood`, `gpu_timing.blood`
 
 Two additions **enabled only by explicit flag**; without them, the shadow
 paths are strictly unchanged — proven **byte-for-byte** in

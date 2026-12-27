@@ -83,6 +83,8 @@ pub struct GpuModelMaterial {
 
 /// double_sided flag in GpuModelMaterial.flags (bit 0).
 pub const GPU_MAT_DOUBLE_SIDED: u32 = 1u32
+/// Flag of a material that takes the world-space materials of gpu_surface.
+const GPU_MAT_SURFACE: u32 = 8
 
 // Bits 1..2 of GpuModelMaterial.flags: emissive animation mode
 // (updated per model via gpu_model_set_material_glow). 0 = fixed.
@@ -530,17 +532,6 @@ pub fn gpu_model_bind_textures(move data: GpuModelData, tex_ids: [u64]) -> GpuMo
 // Typed wrappers above the GpuHost FFI service (sang_gpu_* symbols).
 // ---------------------------------------------------------------------------
 
-priv fn skin_mat4_cols(m: math.Mat4) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity<f32>(16u64)
-    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
-        out.push(c.x)
-        out.push(c.y)
-        out.push(c.z)
-        out.push(c.w)
-    }
-    out
-}
-
 /// Builds a PERSISTENT and INSTANCABLE static model from a scene
 /// GlbStaticScene: no skin, no joint (joint_count = 0), zero weights,
 /// real UVs, indices rebased in order and materials deduplicated by value.
@@ -602,20 +593,16 @@ pub fn gpu_model_build_static(scene: GlbStaticScene) -> GpuModelData fails { Glb
 /// gpu_free_model). Returns a generational id or 0 if data is not static
 /// (joint_count != 0) or on GPU error.
 pub fn gpu_upload_static_model(data: GpuModelData) -> u64 needs { GpuHost } {
-    if data.joint_count != 0u64 { return 0u64 }
-    GpuHost.upload_static_model(data.vertices.view_of(), data.indices.view_of(), data.materials.view_of())
+    if data.joint_count != 0 { return 0 }
+    let id = gpu_model_add(data, true)
+    if id != 0 { let _ = gpu_model_set_surface(id, true) }
+    id
 }
 
 /// Submits an instance of a static model (model transform + tint,
 /// NO joint palette uploaded). Requires gpu_begin_frame() per frame.
 pub fn gpu_submit_static_instance(model_id: u64, model: math.Mat4, tint: ui.Color) -> bool needs { GpuHost } {
-    let cols = skin_mat4_cols(model)
-    let t: Vec<f32> = Vec.with_capacity<f32>(4u64)
-    t.push(tint.r)
-    t.push(tint.g)
-    t.push(tint.b)
-    t.push(tint.a)
-    GpuHost.submit_static_instance(model_id, cols.view_of(), t.view_of()) == 1u64
+    gpu_instance_add(model_id, model, tint, .None, [])
 }
 
 /// Submits a static instance with per-instance effects (R12): fx = 12
@@ -623,30 +610,25 @@ pub fn gpu_submit_static_instance(model_id: u64, model: math.Mat4, tint: ui.Colo
 /// mode 0 = no effect; mode 1 = reconstruction (height cut + band
 /// + grid of edges, without transparency). Requires gpu_begin_frame() per frame.
 pub fn gpu_submit_static_instance_fx(model_id: u64, model: math.Mat4, tint: ui.Color, fx: Vec<f32>) -> bool needs { GpuHost } {
-    let cols = skin_mat4_cols(model)
-    let t: Vec<f32> = Vec.with_capacity<f32>(4u64)
-    t.push(tint.r)
-    t.push(tint.g)
-    t.push(tint.b)
-    t.push(tint.a)
-    GpuHost.submit_static_instance_fx(model_id, cols.view_of(), t.view_of(), fx.view_of()) == 1u64
+    gpu_instance_add(model_id, model, tint, .None, fx.view_of())
 }
 
 /// UNIQUE upload of a GPU model (bind vertices + indices + materials +
 /// R6: texture slots). Returns the GENERATIONAL model_id
-/// ((generation << 8) | (slot + 1)) — an old id is refused after free +
+/// ((generation << 16) | (slot + 1)) — an old id is refused after free +
 /// re-upload of the same slot — or 0 on error (see gpu_last_error: 6 = no more
 /// slot, 2 = invalid argument, 1 = capacity, 14 = texture slots
 /// invalid). GPU buffers are created at the first draw and never
 /// re-uploaded per frame. Without slots (empty mat_slots): behavior
 /// strictly identical to pre-R6.
-pub fn gpu_upload_model(data: GpuModelData) -> u64 needs { GpuHost } {
-    GpuHost.upload_model_ex(data.vertices.view_of(), data.indices.view_of(), data.materials.view_of(), data.joint_count, data.mat_slots.view_of(), data.slot_textures.view_of())
-}
+pub fn gpu_upload_model(data: GpuModelData) -> u64 needs { GpuHost } { gpu_model_add(data, false) }
 
 /// Frees a model (CPU copies + GPU buffers). Returns false if model_id unknown.
 pub fn gpu_free_model(model_id: u64) -> bool needs { GpuHost } {
-    GpuHost.free_model(model_id) == 1u64
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(model_id) else { return gpu_refuse(GPU_ERR_BAD_MODEL) }
+    gpu_model_drop(gpu_id_slot(model_id), m)
+    true
 }
 
 /// Submits a skinned instance of the current frame: model transform
@@ -659,13 +641,7 @@ pub fn gpu_free_model(model_id: u64) -> bool needs { GpuHost } {
 /// (9 = palette size != model joint_count, 8 = instance budget or
 /// palette exceeded).
 pub fn gpu_submit_instance(model_id: u64, model: math.Mat4, tint: ui.Color, palette: [math.Mat4]) -> bool needs { GpuHost } {
-    let cols = skin_mat4_cols(model)
-    let t: Vec<f32> = Vec.with_capacity<f32>(4u64)
-    t.push(tint.r)
-    t.push(tint.g)
-    t.push(tint.b)
-    t.push(tint.a)
-    GpuHost.submit_instance(model_id, cols.view_of(), t.view_of(), palette) == 1u64
+    gpu_instance_add(model_id, model, tint, .Some(palette), [])
 }
 
 /// Submits a skinned instance with per-instance effects (XRAY): same
@@ -674,13 +650,7 @@ pub fn gpu_submit_instance(model_id: u64, model: math.Mat4, tint: ui.Color, pale
 /// fx[1] = opacity (0..1), fx[2] = grid density (1.0 = normal,
 /// > 1 = denser, elites/boss). See gpu_xray_fx to build the block.
 pub fn gpu_submit_instance_fx(model_id: u64, model: math.Mat4, tint: ui.Color, palette: [math.Mat4], fx: Vec<f32>) -> bool needs { GpuHost } {
-    let cols = skin_mat4_cols(model)
-    let t: Vec<f32> = Vec.with_capacity<f32>(4u64)
-    t.push(tint.r)
-    t.push(tint.g)
-    t.push(tint.b)
-    t.push(tint.a)
-    GpuHost.submit_instance_fx(model_id, cols.view_of(), t.view_of(), palette, fx.view_of()) == 1u64
+    gpu_instance_add(model_id, model, tint, .Some(palette), fx.view_of())
 }
 
 /// Builds the 12 fx floats of a masked silhouette (mode 7):
@@ -697,45 +667,43 @@ pub fn gpu_xray_fx(opacity: f32, density: f32) -> Vec<f32> {
 /// Shows the ground decals flagged `reveal` through the fixed scenery that
 /// hides them, as an even tint at half strength (off by default).
 pub fn gpu_fx_xray_set(on: bool) needs { GpuHost } {
-    GpuHost.fx_set_xray(if on { 1u64 } else { 0u64 })
+    let s = gpu_fx_settings()
+    s.xray = if on { 1 } else { 0 }
+    gpu_put_fx_settings(s)
 }
 
 /// Enables/disables the masked silhouette pass (fx mode 7).
 pub fn gpu_xray_set_enabled(on: bool) needs { GpuHost } {
-    GpuHost.xray_set_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_session()
+    s.xray = if on { 1 } else { 0 }
+    gpu_put_session(s)
 }
 
 /// Global parameters of the xray pass: rgb color of the frame, no
 /// screen-pixel grid, scan speed (cycles/s), intensity of the
 /// contour (Fresnel) and current time (s) for the scan animation.
 pub fn gpu_xray_set_params(color: math.Vec3, grid_pitch_px: f32, scan_speed: f32, contour: f32, time: f32) needs { GpuHost } {
-    let c: Vec<f32> = Vec.with_capacity<f32>(3u64)
-    c.push(color.x)
-    c.push(color.y)
-    c.push(color.z)
-    let p: Vec<f32> = Vec.with_capacity<f32>(4u64)
-    p.push(grid_pitch_px)
-    p.push(scan_speed)
-    p.push(contour)
-    p.push(time)
-    GpuHost.xray_set_params(c.view_of(), p.view_of())
+    let s = gpu_session()
+    s.xray_color = [color.x, color.y, color.z]
+    s.xray_params = [grid_pitch_px, scan_speed, contour, time]
+    gpu_put_session(s)
 }
 
 /// Counters of the last submitted frame + static cumulative. For the proof of
 /// batching: draws == 1 per model type for N instances, and bytes_frame
 /// contains ONLY uniforms + instances + palettes (not the vertices).
 pub fn gpu_draw_stats() -> GpuDrawStats needs { GpuHost } {
-    let out = std.buf.filled<u64>(7u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 7u64)
-    let _ = GpuHost.draw_stats(mut sl)
+    let s = gpu_stats()
+    let models = 0u64
+    for m in gpu_models() { models += m.used.to_u64() }
     GpuDrawStats {
-        draws: out[0u64],
-        instances: out[1u64],
-        indices: out[2u64],
-        bytes_frame: out[3u64],
-        bytes_static: out[4u64],
-        models: out[5u64],
-        frames_rendered: out[6u64],
+        draws: s.draws,
+        instances: s.instances,
+        indices: s.indices,
+        bytes_frame: s.bytes_frame,
+        bytes_static: s.bytes_static,
+        models,
+        frames_rendered: s.frames,
     }
 }
 
@@ -745,7 +713,9 @@ pub fn gpu_draw_stats() -> GpuDrawStats needs { GpuHost } {
 /// are conservative, so the image is the same either way: turn it off only to
 /// measure or debug. The merged geometry of `gpu_submit_mesh` is not culled.
 pub fn gpu_cull_set_enabled(on: bool) needs { GpuHost } {
-    GpuHost.set_cull_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_scene()
+    s.cull = if on { 1 } else { 0 }
+    gpu_put_scene(s)
 }
 
 /// Instance counts of the last rendered frame.
@@ -760,24 +730,14 @@ pub struct GpuCullStats {
 }
 
 pub fn gpu_cull_stats() -> GpuCullStats needs { GpuHost } {
-    let out = std.buf.filled<u64>(3u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 3u64)
-    let _ = GpuHost.cull_stats(mut sl)
-    GpuCullStats { submitted: out[0u64], camera: out[1u64], shadow: out[2u64] }
+    let s = gpu_stats()
+    GpuCullStats { submitted: s.cull_submitted, camera: s.cull_camera, shadow: s.cull_shadow }
 }
 
 /// Number of GPU pipelines created since attach (C host counter):
 /// used by tests that verify no pipeline is created on first use.
-pub fn gpu_pipelines_created() -> u64 needs { GpuHost } {
-    GpuHost.pipelines_created()
-}
+pub fn gpu_pipelines_created() -> u64 needs { GpuHost } { gpu_stats().pipelines }
 
-/// Preheating: forces the creation of all lazy pipelines (post,
-/// bloom, fx, cutout, env, tex, shadow, compute, textured gbuf) — to call at
-/// loading so that none is created on first use in game.
-pub fn gpu_prewarm() -> u64 needs { GpuHost } {
-    GpuHost.prewarm()
-}
 
 /// Info of a model: (vertices, indices, materials, joints, gpu_ready,
 /// instances of the current frame). Empty option if model_id unknown.
@@ -791,23 +751,44 @@ pub fn gpu_prewarm() -> u64 needs { GpuHost } {
 /// if model/index unknown, nonfinite/negative component, mode > 3 or phase
 /// nonfinite. An absent material is handled on the caller side (do not call).
 pub fn gpu_model_set_material_glow(model_id: u64, material_index: u64, emissive: math.Vec4, mode: u32, phase: f32) -> bool needs { GpuHost } {
-    let vals: [f32; 4] = [emissive.x, emissive.y, emissive.z, emissive.w]
-    GpuHost.model_set_material_glow(model_id, material_index, vals, mode.to_u64(), phase) == 1u64
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(model_id) else { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if material_index >= m.material_count || mode > GPU_GLOW_OVERDRIVE || !std.f32.is_finite(phase)
+        || !gpu_positive([emissive.x, emissive.y, emissive.z, emissive.w]) {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    let size = std.mem.size_of<GpuModelMaterial>()
+    let one: [GpuModelMaterial; 1] = [gpu_model_material_none()]
+    let _ = GpuHost.read_model_materials(m.a_materials, size, material_index, mut one)
+    let turn = std.f64.rem_euclid(phase.to_f64(), 6.283185307179586)
+    let mat = GpuModelMaterial {
+        emissive,
+        flags: (one[0].flags & ~6u32) | (mode << 1),
+        pad: std.f64.floor(turn * 1000.0 + 0.5).to_u32(),
+        ..one[0]
+    }
+    let _ = GpuHost.write_model_material(m.a_materials, size, material_index, mat, 1)
+    if m.materials != 0 { GpuHost.upload_model_material(m.materials, material_index * size, size, mat, 1) }
+    true
 }
 
 /// R11: visual clock (seconds) used by the BREATHE/FLOW/
 /// OVERDRIVE modes of R2 materials. Purely rendering: affects neither the simulation nor
 /// the frame counters; persistent between frames like the materials.
 pub fn gpu_set_visual_time(t: f32) needs { GpuHost } {
-    GpuHost.set_visual_time(t)
+    let s = gpu_scene()
+    s.frame.params[2] = if std.f32.is_finite(t) { std.f64.rem_euclid(t.to_f64(), 3600.0).to_f32() } else { 0.0 }
+    gpu_put_scene(s)
 }
 
 pub fn gpu_model_info(model_id: u64) -> Option<(u64, u64, u64, u64, u64, u64)> needs { GpuHost } {
-    let out = std.buf.filled<u64>(6u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 6u64)
-    let n = GpuHost.model_info(model_id, mut sl)
-    if n != 6u64 { return .None }
-    .Some((out[0u64], out[1u64], out[2u64], out[3u64], out[4u64], out[5u64]))
+    let .Some(m) = gpu_model_of(model_id) else {
+        gpu_set_error(GPU_ERR_BAD_MODEL)
+        return .None
+    }
+    let ready: u64 = if m.vertices != 0 { 1 } else { 0 }
+    let drawn = gpu_model_use(gpu_id_slot(model_id)) & GPU_USE_COUNT
+    .Some((m.vertex_count, m.index_count, m.material_count, m.joint_count, ready, drawn.to_u64()))
 }
 
 // ---------------------------------------------------------------------------
@@ -819,54 +800,42 @@ pub fn gpu_model_info(model_id: u64) -> Option<(u64, u64, u64, u64, u64, u64)> n
 /// weights[4], mat_pad[4]. WITHOUT GPU (CPU copy) — proves the layout
 /// Blood ↔ C ↔ WGSL byte by byte. Empty vec if out of range.
 pub fn gpu_debug_read_skin_vertex(model_id: u64, i: u64) -> Vec<u64> needs { GpuHost } {
-    let out = std.buf.filled<u64>(24u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 24u64)
-    let n = GpuHost.debug_read_skin_vertex(model_id, i, mut sl)
-    let res: Vec<u64> = Vec.with_capacity<u64>(n)
-    for k in 0..n {
-        res.push(out[k])
-    }
-    res
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    if i >= m.vertex_count { return [] }
+    let one = Vec.with_capacity<GpuSkinVertex>(1)
+    one.push(gpu_skin_vertex_none())
+    let _ = GpuHost.read_skin_vertices(m.a_vertices, std.mem.size_of<GpuSkinVertex>(), i, mut one.slice_mut(0, 1))
+    let p = one[0].position
+    let n = one[0].normal
+    let out = gpu_words([p.x, p.y, p.z, one[0].pad0, n.x, n.y, n.z, one[0].pad1, one[0].uv.x, one[0].uv.y, one[0].pad2.x, one[0].pad2.y])
+    let j = one[0].joints
+    for k in [j.x, j.y, j.z, j.w] { out.push(k.to_u64()) }
+    gpu_push_vec4(mut out, one[0].weights)
+    let mat = one[0].mat_pad
+    for k in [mat.x, mat.y, mat.z, mat.w] { out.push(k.to_u64()) }
+    out
 }
 
 /// Reads back the 12 u32 words of the stored material of index `i` of a model (48 bytes):
 /// base_color[4], emissive[4], metallic, roughness, flags, pad.
 pub fn gpu_debug_read_model_material(model_id: u64, i: u64) -> Vec<u64> needs { GpuHost } {
-    let out = std.buf.filled<u64>(12u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)
-    let n = GpuHost.debug_read_model_material(model_id, i, mut sl)
-    let res: Vec<u64> = Vec.with_capacity<u64>(n)
-    for k in 0..n {
-        res.push(out[k])
-    }
-    res
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    let mats = gpu_model_materials(m)
+    if i >= mats.len() { return [] }
+    let mat = mats[i]
+    let out: Vec<u64> = []
+    gpu_push_vec4(mut out, mat.base_color)
+    gpu_push_vec4(mut out, mat.emissive)
+    gpu_push_words(mut out, [mat.metallic, mat.roughness])
+    out.push(mat.flags.to_u64())
+    out.push(mat.pad.to_u64())
+    out
 }
 
 /// Stored index of index `i` of a model (u64 max if out of range) — proves the
 /// rebasing of the indices in the merged buffer.
 pub fn gpu_debug_read_model_index(model_id: u64, i: u64) -> u64 needs { GpuHost } {
-    GpuHost.debug_read_model_index(model_id, i)
+    let .Some(m) = gpu_model_of(model_id) else { return 0xFFFFFFFFFFFFFFFF }
+    gpu_array_index(m.a_indices, i)
 }
 
-/// GPU readback of skinning: reapplies the SAME WGSL skinning as the vertex
-/// shader (compute) for the instance `instance_ix` of the LAST submitted frame and
-/// reads back skinned world positions and normals. To compare with
-/// glb_rigged_scene_skin (then model_matrix/transform_point for the
-/// model transform). Empty option if unavailable (without GPU, model not
-/// drawn, instance absent from the last frame).
-pub fn gpu_debug_skinned(model_id: u64, instance_ix: u64, vertex_count: u64) -> Option<GpuSkinnedReadback> needs { GpuHost } {
-    if vertex_count == 0u64 { return .None }
-    let pos = std.buf.filled<f32>(vertex_count * 3u64, 0.0f32)
-    let nrm = std.buf.filled<f32>(vertex_count * 3u64, 0.0f32)
-    let pos_sl: [f32] = std.buf.slice_mut<f32>(mut pos, 0u64, vertex_count * 3u64)
-    let nrm_sl: [f32] = std.buf.slice_mut<f32>(mut nrm, 0u64, vertex_count * 3u64)
-    let n = GpuHost.debug_skinned(model_id, instance_ix, mut pos_sl, mut nrm_sl)
-    if n != vertex_count { return .None }
-    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
-    let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
-    for i in 0..n {
-        positions.push(math.Vec3.new(pos[i * 3u64], pos[i * 3u64 + 1u64], pos[i * 3u64 + 2u64]))
-        normals.push(math.Vec3.new(nrm[i * 3u64], nrm[i * 3u64 + 1u64], nrm[i * 3u64 + 2u64]))
-    }
-    .Some(GpuSkinnedReadback { positions, normals })
-}

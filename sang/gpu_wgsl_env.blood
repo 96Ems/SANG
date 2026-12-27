@@ -1,0 +1,742 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_wgsl_env — shaders of the environment, surface detail and reflections.
+//
+// Each constant is a chunk; `gpu_shader` (gpu_host.blood) joins chunks into a
+// module. WGSL does not care about the order of declarations.
+// ============================================================================
+
+/// R7 — WGSL: Env struct (208 o uniform, exact mirror of SangGpuEnv).
+const WGSL_ENV_TYPES: str = r"
+struct Env {
+    sky: vec4<f32>,
+    horizon: vec4<f32>,
+    ground: vec4<f32>,
+    neon_color: vec4<f32>,
+    neon_dir: vec4<f32>,
+    env_params: vec4<f32>,
+    view_dir: vec4<f32>,
+    detail: vec4<f32>,
+    wet: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_focus: vec4<f32>,
+    flags: vec4<u32>,
+    ground_rect: vec4<f32>,
+    rain: vec4<f32>,
+    dry: array<vec4<f32>, 32>,
+};
+"
+
+/// R7 — WGSL: analytic environment (sky/horizon/ground gradient, neon, irradiance, EnvBRDFApprox of Karis, fog). Mirror of the pure functions of sang/gpu_env.blood.
+const WGSL_ENV_FN: str = r"
+fn env_norm(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    if (l > 0.0) { return v / l; }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+fn env_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0;
+    if (abs(d) <= 0.000001) {
+        if (x >= e1) { return 1.0; }
+        return 0.0;
+    }
+    let t = clamp((x - e0) / d, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn env_gradient(dir: vec3<f32>, blur: f32) -> vec3<f32> {
+    let y = clamp(dir.y, -1.0, 1.0);
+    let soft = mix(0.04, 1.0, clamp(blur, 0.0, 1.0));
+    let up = env_smoothstep(0.0, soft, y);
+    let dn = env_smoothstep(0.0, soft, -y);
+    return env.horizon.rgb + (env.sky.rgb - env.horizon.rgb) * up + (env.ground.rgb - env.horizon.rgb) * dn;
+}
+fn env_neon_az(dir: vec3<f32>, sharp: f32) -> f32 {
+    let az = length(dir.xz);
+    if (az < 0.0001) { return 0.0; }
+    let c = dot(dir.xz / az, env.neon_dir.xz);
+    return pow(clamp(c, 0.0, 1.0), max(sharp, 0.01));
+}
+fn env_neon_radiance(dir: vec3<f32>, blur: f32) -> vec3<f32> {
+    if ((env.flags.x & 64u) == 0u) { return vec3<f32>(0.0, 0.0, 0.0); }
+    let b = clamp(blur, 0.0, 1.0);
+    let sharp = max(env.neon_dir.y, 0.01) / (1.0 + b * 3.0);
+    let az = env_neon_az(dir, sharp);
+    let bw = mix(0.10, 0.65, b);
+    let yb = (dir.y - 0.06) / bw;
+    let band = exp(-yb * yb);
+    let atten = 1.0 / (1.0 + b * 2.0);
+    return env.neon_color.rgb * (env.env_params.y * atten * az * band);
+}
+fn env_radiance(dir_in: vec3<f32>, blur: f32) -> vec3<f32> {
+    let dir = env_norm(dir_in);
+    return env_gradient(dir, blur) * env.env_params.x + env_neon_radiance(dir, blur);
+}
+fn env_irradiance(n_in: vec3<f32>) -> vec3<f32> {
+    let n = env_norm(n_in);
+    let t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let w_sky = t * t;
+    let w_gnd = (1.0 - t) * (1.0 - t);
+    let w_hor = 1.0 - w_sky - w_gnd;
+    var e = (env.sky.rgb * w_sky + env.horizon.rgb * w_hor + env.ground.rgb * w_gnd) * env.env_params.x;
+    if ((env.flags.x & 64u) != 0u) {
+        let azn = env_neon_az(n, max(env.neon_dir.y, 0.01) * 0.5);
+        e = e + env.neon_color.rgb * (env.env_params.y * 0.03 * azn * (0.25 + 0.75 * t));
+    }
+    return e;
+}
+fn env_brdf_approx(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = vec4<f32>(roughness) * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * clamp(n_dot_v, 0.0, 1.0))) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
+fn env_fog_factor(wp: vec3<f32>, eye_pos: vec3<f32>) -> f32 {
+    if ((env.flags.x & 8u) == 0u) { return 0.0; }
+    let density = max(env.fog_color.w, 0.0);
+    if (density <= 0.0) { return 0.0; }
+    let start = env.fog_params.x;
+    let end = env.fog_params.y;
+    var d = length(wp - eye_pos);
+    if (env.fog_focus.w > 0.5) {
+        d = length(wp.xz - env.fog_focus.xz);
+    }
+    let span = end - start;
+    var tdist = 0.0;
+    if (span > 0.0001) {
+        tdist = clamp((d - start) / span, 0.0, 1.0);
+    } else if (d >= end) {
+        tdist = 1.0;
+    }
+    let fdist = 1.0 - exp(-density * tdist);
+    let falloff = max(env.fog_params.w, 0.0001);
+    let hgt = exp(-max(wp.y - env.fog_params.z, 0.0) / falloff);
+    let fh = 1.0 - exp(-density * 0.5 * hgt * tdist);
+    return clamp(1.0 - (1.0 - fdist) * (1.0 - fh), 0.0, 1.0);
+}
+"
+
+/// R7 — WGSL: triplanar procedural detail (value/fBm), micro-relief, puddles (wetness) — applied in the R1 G-buffer only (never the R2 skinned meshes).
+const WGSL_ENV_DETAIL_FN: str = r"
+fn env_hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let a = fract(q.x * 12.9898 + q.y * 78.233);
+    let b = fract(q.y * 39.346 + q.x * 11.135);
+    return fract(a * 13.17 + b * 7.91);
+}
+fn env_noise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = env_hash21(i);
+    let b = env_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = env_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = env_hash21(i + vec2<f32>(1.0, 1.0));
+    let k0 = a;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = a - b - c + d;
+    return k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+}
+fn env_noise2_d(p: vec2<f32>) -> vec3<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = f * (1.0 - f) * 6.0;
+    let a = env_hash21(i);
+    let b = env_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = env_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = env_hash21(i + vec2<f32>(1.0, 1.0));
+    let k0 = a;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = a - b - c + d;
+    let val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    let ddx = (k1 + k3 * u.y) * du.x;
+    let ddy = (k2 + k3 * u.x) * du.y;
+    return vec3<f32>(val, ddx, ddy);
+}
+fn env_tri_weights(n: vec3<f32>) -> vec3<f32> {
+    let w = abs(n);
+    let w2 = w * w;
+    return w2 / vec3<f32>(max(w2.x + w2.y + w2.z, 0.0001));
+}
+struct EnvTri {
+    v: f32,
+    g: vec3<f32>,
+};
+fn env_triplanar_d(p: vec3<f32>, n: vec3<f32>, octaves: u32) -> EnvTri {
+    let ws = env_tri_weights(n);
+    var sum = 0.0;
+    var grad = vec3<f32>(0.0, 0.0, 0.0);
+    var amp = 1.0;
+    var freq = 1.0;
+    var norm = 0.0;
+    for (var o = 0u; o < octaves; o = o + 1u) {
+        let q = p * freq;
+        let ofs = f32(o + 1u);
+        var v = 0.0;
+        var g = vec3<f32>(0.0, 0.0, 0.0);
+        if (ws.x > 0.05) {
+            let r = env_noise2_d(vec2<f32>(q.z, q.y) + vec2<f32>(13.1, 7.7) * ofs);
+            v = v + r.x * ws.x;
+            g = g + vec3<f32>(0.0, r.z, r.y) * (ws.x * freq);
+        }
+        if (ws.y > 0.05) {
+            let r = env_noise2_d(vec2<f32>(q.x, q.z) + vec2<f32>(3.7, 21.3) * ofs);
+            v = v + r.x * ws.y;
+            g = g + vec3<f32>(r.y, 0.0, r.z) * (ws.y * freq);
+        }
+        if (ws.z > 0.05) {
+            let r = env_noise2_d(vec2<f32>(q.x, q.y) + vec2<f32>(9.2, 17.4) * ofs);
+            v = v + r.x * ws.z;
+            g = g + vec3<f32>(r.y, r.z, 0.0) * (ws.z * freq);
+        }
+        sum = sum + v * amp;
+        grad = grad + g * amp;
+        norm = norm + amp;
+        amp = amp * 0.5;
+        freq = freq * 2.03;
+    }
+    return EnvTri(sum / max(norm, 0.0001), grad / max(norm, 0.0001));
+}
+fn env_detail_albedo_factor(noise: f32, amount: f32) -> f32 {
+    return mix(1.0, 0.82 + 0.36 * clamp(noise, 0.0, 1.0), clamp(amount, 0.0, 1.0));
+}
+fn env_puddle_mask(wp: vec3<f32>, n: vec3<f32>, wetness: f32) -> f32 {
+    if (wetness <= 0.0) { return 0.0; }
+    let up = env_smoothstep(0.15, 0.75, env_norm(n).y);
+    if (up <= 0.0) { return 0.0; }
+    let scale = max(env.detail.w, 0.0001);
+    // Large irregular puddles: low-frequency noise deformed by a warp,
+    // two octaves, high threshold and wide transition (soft irregular edge).
+    let p = vec2<f32>(wp.x, wp.z) * (scale * 0.06);
+    let q = vec2<f32>(p.x * 0.92 + p.y * 0.39, p.y * 0.88 - p.x * 0.28) + vec2<f32>(11.3, 5.1);
+    let nz = env_noise2(q);
+    let w = clamp(wetness, 0.0, 1.0);
+    let th = mix(0.80, 0.34, w);
+    let strength = mix(0.40, 1.0, w);
+    return up * env_smoothstep(th, th + 0.32, nz) * strength;
+}
+struct EnvSurf {
+    base: vec3<f32>,
+    rough: f32,
+    n: vec3<f32>,
+};
+fn env_tri_v(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let ws = env_tri_weights(n);
+    var v = 0.0;
+    if (ws.x > 0.05) { v = v + env_noise2(vec2<f32>(p.z, p.y) + vec2<f32>(13.1, 7.7)) * ws.x; }
+    if (ws.y > 0.05) { v = v + env_noise2(vec2<f32>(p.x, p.z) + vec2<f32>(3.7, 21.3)) * ws.y; }
+    if (ws.z > 0.05) { v = v + env_noise2(vec2<f32>(p.x, p.y) + vec2<f32>(9.2, 17.4)) * ws.z; }
+    return v;
+}
+fn env_apply_detail(wp: vec3<f32>, n_in: vec3<f32>, base_in: vec3<f32>, rough_in: f32) -> EnvSurf {
+    var n = env_norm(n_in);
+    var base = base_in;
+    var rough = clamp(rough_in, 0.0, 1.0);
+    if ((env.flags.x & 2u) != 0u) {
+        let p = wp * (max(env.detail.w, 0.0001) * 2.4);
+        let tv = env_tri_v(p, n);
+        base = base * env_detail_albedo_factor(tv, env.detail.x);
+        rough = clamp(rough + (tv - 0.5) * env.detail.y * 0.25, 0.04, 1.0);
+    }
+    if ((env.flags.x & 4u) != 0u) {
+        let puddle = env_puddle_mask(wp, n, env.wet.x);
+        base = mix(base, base * 0.38, puddle);
+        rough = mix(rough, 0.16, puddle);
+        n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.72));
+    }
+    return EnvSurf(base, rough, n);
+}
+"
+
+const WGSL_R1_DETAIL_BIND1: str = r"
+@group(1) @binding(0) var<uniform> env: Env;
+"
+
+const WGSL_R1_DETAIL_BIND2: str = r"
+@group(2) @binding(0) var<uniform> env: Env;
+"
+
+const WGSL_R1_DETAIL_FS: str = r"
+@fragment
+fn fs_gbuffer_detail(in: FIn) -> GOut {
+    let mat_count = max(u32(frame.params.y), 1u);
+    let m = materials[min(in.mat_ix, mat_count - 1u)];
+    var n = vec3<f32>(0.0, 0.0, 0.0);
+    let nl = length(in.normal);
+    if (nl > 0.0) { n = in.normal / nl; }
+    if (!in.front) { n = -n; }
+    let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0));
+    var out: GOut;
+    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false);
+    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));
+    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);
+    return out;
+}
+"
+
+const WGSL_R1_DETAIL_TEX_FS: str = r"
+@fragment
+fn fs_gbuffer_detail_tex(in: FIn) -> GOut {
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let mat_count = max(u32(frame.params.y), 1u);
+    let m = materials[min(in.mat_ix, mat_count - 1u)];
+    var n = vec3<f32>(0.0, 0.0, 0.0);
+    let nl = length(in.normal);
+    if (nl > 0.0) { n = in.normal / nl; }
+    if (!in.front) { n = -n; }
+    let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
+    let base = m.base_color.rgb * tex;
+    let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0));
+    var out: GOut;
+    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false);
+    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));
+    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);
+    return out;
+}
+"
+
+/// Fullscreen triangle; the instance index carries the layer or the mip level.
+const WGSL_SURF_VS: str = r"
+struct SurfVOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) slot: u32,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SurfVOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return SurfVOut(vec4<f32>(p[vi], 0.0, 1.0), ii);
+}
+"
+
+/// Material layers: slope (xy), albedo factor (z), roughness offset (w).
+const WGSL_MAT_BAKE: str = r"
+// Every noise wraps on the texture, so the layers tile.
+fn mh(p: vec2<i32>, per: vec2<i32>, seed: u32) -> f32 {
+    let q = ((p % per) + per) % per;
+    var x = u32(q.x) * 374761393u + u32(q.y) * 668265263u + seed * 2246822519u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    return f32((x ^ (x >> 16u)) & 0xffffu) / 65535.0;
+}
+fn vnoise(uv: vec2<f32>, per: vec2<i32>, seed: u32) -> f32 {
+    let p = uv * vec2<f32>(per);
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = mix(mh(i, per, seed), mh(i + vec2<i32>(1, 0), per, seed), u.x);
+    let b = mix(mh(i + vec2<i32>(0, 1), per, seed), mh(i + vec2<i32>(1, 1), per, seed), u.x);
+    return mix(a, b, u.y);
+}
+fn fbm(uv: vec2<f32>, per: vec2<i32>, octaves: i32, seed: u32) -> f32 {
+    var s = 0.0;
+    var a = 0.5;
+    var n = 0.0;
+    var q = per;
+    for (var o = 0; o < octaves; o = o + 1) {
+        s = s + a * vnoise(uv, q, seed + u32(o));
+        n = n + a;
+        a = a * 0.5;
+        q = q * 2;
+    }
+    return s / n;
+}
+// Distances to the nearest and second nearest cell point.
+fn cells(uv: vec2<f32>, per: i32, seed: u32) -> vec2<f32> {
+    let p = uv * f32(per);
+    let i = vec2<i32>(floor(p));
+    var d = vec2<f32>(9.0, 9.0);
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let c = i + vec2<i32>(x, y);
+            let q = vec2<f32>(c) + vec2<f32>(mh(c, vec2<i32>(per), seed), mh(c, vec2<i32>(per), seed + 7u));
+            let l = distance(p, q);
+            if (l < d.x) { d = vec2<f32>(l, d.x); } else if (l < d.y) { d.y = l; }
+        }
+    }
+    return d;
+}
+fn cracks(uv: vec2<f32>, per: i32, seed: u32, width: f32) -> f32 {
+    let w = vec2<f32>(fbm(uv, vec2<i32>(8), 4, seed + 11u), fbm(uv, vec2<i32>(8), 4, seed + 23u)) - 0.5;
+    let c = cells(uv + w * 0.10, per, seed);
+    let some = smoothstep(0.52, 0.62, fbm(uv, vec2<i32>(3), 3, seed + 31u));
+    return (1.0 - smoothstep(0.0, width, c.y - c.x)) * some;
+}
+// x = height, y = albedo factor (0.5 neutral), z = roughness offset (0.5 neutral)
+fn mat_at(uv: vec2<f32>, layer: u32) -> vec3<f32> {
+    if (layer == 0u) {
+        // Concrete: soft waves, pores, a few cracks, uneven tone.
+        let waves = fbm(uv, vec2<i32>(6), 5, 1u);
+        let pit = 1.0 - smoothstep(0.08, 0.22, cells(uv, 44, 5u).x);
+        let crack = cracks(uv, 4, 9u, 0.030);
+        let tone = fbm(uv, vec2<i32>(5), 4, 40u);
+        return vec3<f32>(waves * 1.1 - pit * 0.18 - crack * 0.35,
+                         0.5 + (tone - 0.5) * 0.70 - pit * 0.06 - crack * 0.16,
+                         0.5 + (waves - 0.5) * 0.5 + crack * 0.2);
+    }
+    if (layer == 1u) {
+        // Metal: brushed grain, dents, worn and tarnished patches.
+        let grain = vnoise(uv, vec2<i32>(6, 256), 3u) * 0.6 + vnoise(uv, vec2<i32>(12, 128), 4u) * 0.4;
+        let dents = fbm(uv, vec2<i32>(7), 3, 6u);
+        let worn = smoothstep(0.50, 0.66, fbm(uv, vec2<i32>(5), 5, 60u));
+        return vec3<f32>(dents * 1.2 + grain * 0.05,
+                         0.5 + (grain - 0.5) * 0.18 - worn * 0.20,
+                         0.5 + (grain - 0.5) * 0.35 + worn * 0.42);
+    }
+    if (layer == 2u) {
+        // Ground: aggregate, patches, cracks.
+        let grit = vnoise(uv, vec2<i32>(170), 13u) * 0.6 + vnoise(uv, vec2<i32>(90), 14u) * 0.4;
+        let waves = fbm(uv, vec2<i32>(19), 4, 15u);
+        let crack = cracks(uv, 5, 17u, 0.036);
+        return vec3<f32>(waves * 0.32 + grit * 0.10 - crack * 0.25,
+                         0.5 + (grit - 0.5) * 0.28 + (waves - 0.5) * 0.30 - crack * 0.12,
+                         0.5 + (grit - 0.5) * 0.35);
+    }
+    // Large scale: x = puddle level, y = grime, z = vertical streaks.
+    let w = vec2<f32>(fbm(uv, vec2<i32>(6), 3, 70u), fbm(uv, vec2<i32>(6), 3, 75u)) - 0.5;
+    let puddle = fbm(uv + w * 0.10, vec2<i32>(8), 5, 80u);
+    let grime = fbm(uv, vec2<i32>(4), 5, 90u);
+    let streak = fbm(uv, vec2<i32>(48, 3), 3, 95u);
+    return vec3<f32>(puddle, grime, streak);
+}
+@fragment
+fn fs_mat_bake(in: SurfVOut) -> @location(0) vec4<f32> {
+    let uv = in.pos.xy / 512.0;
+    let c = mat_at(uv, in.slot);
+    if (in.slot == 3u) { return vec4<f32>(clamp((c - 0.5) * 1.6 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
+    let e = 1.0 / 512.0;
+    let dx = mat_at(uv + vec2<f32>(e, 0.0), in.slot).x - mat_at(uv - vec2<f32>(e, 0.0), in.slot).x;
+    let dy = mat_at(uv + vec2<f32>(0.0, e), in.slot).x - mat_at(uv - vec2<f32>(0.0, e), in.slot).x;
+    let slope = clamp(vec2<f32>(dx, dy) * 7.0, vec2<f32>(-1.0), vec2<f32>(1.0));
+    return vec4<f32>(slope * 0.5 + 0.5, clamp(c.yz, vec2<f32>(0.0), vec2<f32>(1.0)));
+}
+"
+
+/// 2x2 box reduction for the mip chain of the material layers.
+const WGSL_MAT_DOWN: str = r"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@fragment
+fn fs_mat_down(in: SurfVOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(in.pos.xy) * 2;
+    return 0.25 * (textureLoad(src, p, 0) + textureLoad(src, p + vec2<i32>(1, 0), 0)
+                 + textureLoad(src, p + vec2<i32>(0, 1), 0) + textureLoad(src, p + vec2<i32>(1, 1), 0));
+}
+"
+
+/// Octahedral mapping shared by the bake and the lighting.
+const WGSL_ENV_OCT: str = r"
+// Octahedral map, +Y in the center: the seam stays below the horizon.
+fn env_oct_uv(d: vec3<f32>) -> vec2<f32> {
+    var o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
+    if (d.y < 0.0) { o = (1.0 - abs(o.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), o >= vec2<f32>(0.0)); }
+    return o * 0.5 + 0.5;
+}
+fn env_oct_dir(uv: vec2<f32>) -> vec3<f32> {
+    let o = uv * 2.0 - 1.0;
+    var n = vec3<f32>(o.x, 1.0 - abs(o.x) - abs(o.y), o.y);
+    if (n.y < 0.0) {
+        let h = (1.0 - abs(o.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), o >= vec2<f32>(0.0));
+        n = vec3<f32>(h.x, n.y, h.y);
+    }
+    return normalize(n);
+}
+"
+
+/// One level per roughness: each light card is blurred analytically.
+const WGSL_ENV_BAKE: str = r"
+struct EnvBake {
+    sky: vec4<f32>,
+    horizon: vec4<f32>,
+    ground: vec4<f32>,
+    city: vec4<f32>,      // skyline height (rad), window intensity, card count, seed
+    window_a: vec4<f32>,
+    window_b: vec4<f32>,
+    cards: array<vec4<f32>, 48>, // (direction, half width) (color, half height)
+};
+@group(0) @binding(0) var<uniform> bake: EnvBake;
+fn bh(p: vec2<i32>) -> f32 {
+    var x = u32(p.x) * 374761393u + u32(p.y) * 668265263u + u32(bake.city.w) * 2246822519u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    return f32((x ^ (x >> 16u)) & 0xffffu) / 65535.0;
+}
+// Coverage of |x| < half by a lobe of width s.
+fn band(x: f32, half: f32, s: f32) -> f32 {
+    return 0.5 * (tanh((half - x) / s) + tanh((half + x) / s));
+}
+@fragment
+fn fs_env_bake(in: SurfVOut) -> @location(0) vec4<f32> {
+    let size = 256.0 / f32(1u << in.slot);
+    let dir = env_oct_dir(in.pos.xy / size);
+    let rough = f32(in.slot) / 5.0;
+    let s = max(rough * rough * 1.15, 0.008); // half angle of the reflection lobe
+    let soft = mix(0.10, 1.0, rough);
+    let up = smoothstep(0.0, soft, dir.y);
+    let dn = smoothstep(0.0, soft, -dir.y);
+    var c = bake.horizon.rgb + (bake.sky.rgb - bake.horizon.rgb) * up + (bake.ground.rgb - bake.horizon.rgb) * dn;
+    let az = atan2(dir.z, dir.x) / 6.2831853 + 0.5;
+    let el = asin(clamp(dir.y, -1.0, 1.0));
+    if (bake.city.x > 0.0) {
+        // Skyline: blocks of uneven height, lit windows on the sharp levels.
+        let bx = az * 46.0;
+        let b = i32(floor(bx));
+        let top = bake.city.x * (0.25 + 0.75 * bh(vec2<i32>(b, 1)));
+        let mean = bake.city.x * 0.62;
+        let sharp = 1.0 - smoothstep(0.15, 0.5, rough);
+        let h = mix(mean, top, sharp);
+        let wall = clamp(0.5 + 0.5 * (h - el) / max(s, 0.006), 0.0, 1.0) * smoothstep(-0.06, 0.02, el);
+        var face = bake.horizon.rgb * mix(0.85, 0.34, sharp);
+        let cell = vec2<i32>(i32(floor(az * 46.0 * 7.0)), i32(floor(el * 58.0)));
+        let gx = abs(fract(az * 46.0 * 7.0) - 0.5);
+        let gy = abs(fract(el * 58.0) - 0.5);
+        let r = bh(cell + vec2<i32>(13, 57));
+        let lit = select(0.0, 1.0, r > 0.80 && gx < 0.30 && gy < 0.28);
+        let wc = mix(bake.window_a.rgb, bake.window_b.rgb, step(0.94, r));
+        face = face + mix(bake.window_a.rgb * 0.06, wc * lit, sharp) * bake.city.y;
+        c = mix(c, face, wall);
+    }
+    let n = i32(bake.city.z);
+    for (var i = 0; i < n; i = i + 1) {
+        let k = bake.cards[i * 2];
+        let e = bake.cards[i * 2 + 1];
+        let f = dot(dir, k.xyz);
+        if (f <= -0.2) { continue; }
+        let t = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), k.xyz) + vec3<f32>(0.00001, 0.0, 0.0));
+        let v = cross(k.xyz, t);
+        let x = asin(clamp(dot(dir, t), -1.0, 1.0));
+        let y = asin(clamp(dot(dir, v), -1.0, 1.0));
+        c = c + e.rgb * (1.0 - 0.95 * smoothstep(0.6, 1.0, rough)) * (band(x, k.w, s) * band(y, e.w, s) * smoothstep(-0.2, 0.2, f));
+    }
+    return vec4<f32>(c, 1.0);
+}
+"
+
+/// Lighting side: map lookups and material evaluation.
+const WGSL_SURFACE: str = r"
+@group(3) @binding(3) var env_map: texture_2d<f32>;
+@group(3) @binding(4) var env_map_samp: sampler;
+@group(3) @binding(5) var mat_tex: texture_2d_array<f32>;
+@group(3) @binding(6) var mat_samp: sampler;
+@group(3) @binding(7) var ground_map: texture_2d<f32>;
+fn env_map_at(dir: vec3<f32>, rough: f32) -> vec3<f32> {
+    return textureSampleLevel(env_map, env_map_samp, env_oct_uv(dir), rough * 5.0).rgb * env.env_params.w;
+}
+// Reflections see the map on a ceiling fixed in the world, so they slide over
+// flat ground instead of being one color (orthographic view: one direction).
+fn env_map_reflect(wp: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
+    let tri = (abs(fract(wp.xz / 80.0) * 2.0 - 1.0) * 2.0 - 1.0) * (20.0 / max(env.env_params.z, 1.0));
+    let up = clamp(r.y * 4.0, 0.0, 1.0);
+    let d = normalize(r + vec3<f32>(tri.x, 0.0, tri.y) * (up * max(r.y, 0.0)));
+    return env_map_at(d, rough);
+}
+fn surf_hash(p: vec2<f32>) -> vec2<f32> {
+    let i = vec2<i32>(p);
+    var x = u32(i.x) * 374761393u + u32(i.y) * 668265263u + 17u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    x = x ^ (x >> 16u);
+    return vec2<f32>(f32(x & 0xffffu), f32((x >> 8u) & 0xffffu)) / 65535.0;
+}
+// Expanding rings of rain drops: slope (xy) and crest (z).
+fn rain_rings(p: vec2<f32>) -> vec3<f32> {
+    var s = vec3<f32>(0.0);
+    for (var k = 0; k < 2; k = k + 1) {
+        let q = p / 0.55 + vec2<f32>(0.37, 0.71) * f32(k);
+        let c = floor(q);
+        let h = surf_hash(c + vec2<f32>(0.0, f32(k) * 91.0));
+        let age = fract(env.rain.x * 1.1 + h.x + f32(k) * 0.5);
+        let o = (q - c - 0.5 - (h - 0.5) * 0.3) * 0.55;
+        let l = length(o);
+        let x = (l - age * 0.18) / 0.016;
+        let e = exp(-x * x) * (1.0 - age) * step(0.35, h.y);
+        s = s + vec3<f32>(o / max(l, 0.001) * (x * e), e);
+    }
+    return s;
+}
+// 0 inside the zones that must stay dry.
+fn dry_mask(p: vec2<f32>) -> f32 {
+    var k = 1.0;
+    for (var i = 0; i < i32(env.rain.z); i = i + 1) {
+        let z = env.dry[i];
+        let l = distance(p, z.xy);
+        k = min(k, max(smoothstep(z.z + 0.05, z.z + 0.45, l), 1.0 - smoothstep(z.w - 0.45, z.w - 0.05, l)));
+    }
+    return k;
+}
+struct Surface {
+    base: vec3<f32>,
+    rough: f32,
+    n: vec3<f32>,
+    pool: f32,
+    crest: f32, // rain rings
+};
+// World-space materials of the static models: concrete, metal or ground,
+// large-scale grime, then water on upward faces.
+fn surface_apply(wp: vec3<f32>, n: vec3<f32>, base: vec3<f32>, metallic: f32, rough: f32, nv: f32, px: f32) -> Surface {
+    let a = abs(n);
+    var uv = wp.xy;
+    var t = vec3<f32>(1.0, 0.0, 0.0);
+    var b = vec3<f32>(0.0, 1.0, 0.0);
+    let flat_face = a.y >= max(a.x, a.z);
+    if (flat_face) {
+        uv = wp.xz;
+        b = vec3<f32>(0.0, 0.0, 1.0);
+    } else if (a.x > a.z) {
+        uv = wp.zy;
+        t = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let per = env.sky.w;
+    let lod = log2(max(px * per * 512.0, 0.0001)) - 0.5 * log2(max(nv, 0.1));
+    var layer = 0;
+    if (metallic > 0.35) { layer = 1; } else if (n.y > 0.7) { layer = 2; }
+    let d = textureSampleLevel(mat_tex, mat_samp, uv * per, layer, max(lod, 0.0));
+    let ground = layer == 2 && wp.y < 0.3;
+    var m = vec3<f32>(0.5);
+    if (!ground) {
+        m = textureSampleLevel(mat_tex, mat_samp, uv * (per / 6.0) + vec2<f32>(0.37, 0.11), 3, max(lod - 2.6, 0.0)).rgb;
+    }
+    let ka = env.wet.y;
+    let kr = env.wet.z;
+    var out: Surface;
+    out.pool = 0.0;
+    out.crest = 0.0;
+    var level = 0.0;
+    var tone = 0.30 + 1.40 * d.z;
+    if (ground) {
+        // Ground: wear follows the passages, dirt gathers along the slab joints.
+        let g = textureSampleLevel(ground_map, env_map_samp, (wp.xz - env.ground_rect.xy) * env.ground_rect.zw, 0.0);
+        let slab = env.horizon.w;
+        let q = wp.xz / slab;
+        let e = (0.5 - abs(fract(q) - 0.5)) * slab;
+        let h = surf_hash(floor(q) + 512.0);
+        let grit = d.z - 0.5;
+        let joint = (1.0 - smoothstep(0.02, 0.20 + 0.30 * grit, min(e.x, e.y))) * g.z;
+        tone = tone * (0.80 + 0.36 * g.y) * (1.0 + (h.x - 0.5) * 0.10 * g.z) * (1.0 - 0.14 * joint);
+        out.rough = rough + kr * ((d.w - 0.5) * 0.7 + (0.5 - g.y) * 0.34 + (h.y - 0.5) * 0.26 * g.z + joint * 0.15);
+        level = g.x + grit * 0.22 * smoothstep(0.05, 0.3, g.x);
+    } else {
+        tone = tone * (0.76 + 0.48 * m.y);
+        out.rough = rough + (d.w - 0.5) * 0.7 * kr + (m.y - 0.5) * 0.35 * kr;
+    }
+    out.base = base * mix(1.0, tone, ka);
+    let slope = (d.xy * 2.0 - 1.0) * env.wet.w;
+    var nn = n - t * slope.x - b * slope.y;
+    if (!flat_face) {
+        // Rain streaks, and dirt gathering at the foot of the walls.
+        let foot = 1.0 - smoothstep(0.0, 1.6, wp.y + (m.y - 0.5) * 1.2);
+        out.base = out.base * (1.0 - ka * (0.30 * foot + 0.60 * max(m.z - 0.5, 0.0)));
+        out.rough = out.rough - kr * 0.5 * max(m.z - 0.52, 0.0) * step(0.001, env.wet.x);
+    }
+    if ((env.flags.x & 4u) != 0u && level > 0.05) {
+        // Water fills the hollows of the ground map: a wide damp rim, then a
+        // dark smooth surface.
+        let edge = mix(0.86, 0.50, env.wet.x);
+        let dry = dry_mask(wp.xz);
+        let damp = dry * smoothstep(edge - 0.42, edge, level);
+        let pool = dry * smoothstep(edge, edge + 0.10, level);
+        out.base = out.base * (1.0 - 0.34 * damp) * (1.0 - 0.60 * pool);
+        out.rough = mix(mix(out.rough, 0.30, damp * 0.8), 0.05, pool);
+        out.pool = pool;
+        nn = mix(nn, n, pool * 0.97);
+        if (pool > 0.05 && env.rain.y > 0.0) {
+            let r = rain_rings(wp.xz) * (env.rain.y * pool);
+            nn = nn - t * (r.x * 0.45) - b * (r.y * 0.45);
+            out.crest = r.z;
+        }
+    }
+    out.rough = clamp(out.rough, 0.05, 1.0);
+    out.n = normalize(nn);
+    return out;
+}
+"
+
+/// Quads over the wet tiles of the ground map, shared by both reflection passes
+/// (the entry point keeps the name every post pipeline expects).
+const WGSL_SSR_VS: str = r"
+struct SurfVOut {
+    @builtin(position) pos: vec4<f32>,
+};
+struct SsrFrame {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    view_dir: vec4<f32>,  // toward the viewer, w = depth range in meters
+    params: vec4<f32>,    // full size (xy), strength, max distance
+    tile: vec4<f32>,      // size of a wet tile (xz)
+    tiles: array<vec4<f32>, 512>, // corners of two tiles each
+};
+@group(0) @binding(0) var<uniform> ssr: SsrFrame;
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SurfVOut {
+    let c = ssr.tiles[ii / 2u];
+    var q = array<vec2<f32>, 6>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+                                vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0));
+    let p = select(c.zw, c.xy, (ii & 1u) == 0u) + q[vi] * ssr.tile.xy;
+    let h = ssr.view_proj * vec4<f32>(p.x, 0.03, p.y, 1.0);
+    return SurfVOut(vec4<f32>(h.xy, 0.0, h.w));
+}
+"
+
+/// Half-resolution ray march of the depth buffer, for water only (HDR alpha).
+const WGSL_SSR: str = r"
+@group(0) @binding(1) var ssr_hdr: texture_2d<f32>;
+@group(0) @binding(2) var ssr_depth: texture_depth_2d;
+@fragment
+fn fs_ssr(in: SurfVOut) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(in.pos.xy) * 2;
+    if (textureLoad(ssr_hdr, c, 0).a < 0.02) { return vec4<f32>(0.0); }
+    let z = textureLoad(ssr_depth, c, 0);
+    let ndc = vec3<f32>((f32(c.x) + 0.5) / ssr.params.x * 2.0 - 1.0, 1.0 - (f32(c.y) + 0.5) / ssr.params.y * 2.0, z);
+    // Water is flat and the view orthographic: every ray shares one direction.
+    let r = reflect(-ssr.view_dir.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    let d = (ssr.view_proj * vec4<f32>(r, 0.0)).xyz * ssr.params.w;
+    let noise = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    var last = 0.0;
+    for (var i = 0; i < 14; i = i + 1) {
+        let s = (f32(i) + noise) / 14.0;
+        let t = s * s * 0.96 + 0.012;
+        let p = ndc + d * t;
+        if (abs(p.x) >= 1.0 || abs(p.y) >= 1.0) { break; }
+        let q = vec2<i32>(vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) * ssr.params.xy);
+        let behind = (p.z - textureLoad(ssr_depth, q, 0)) * ssr.view_dir.w;
+        if (behind > 0.02 && behind < 0.5 + ssr.params.w * (t - last) * 2.5) {
+            var a = last;
+            var b = t;
+            for (var k = 0; k < 4; k = k + 1) {
+                let m = 0.5 * (a + b);
+                let pm = ndc + d * m;
+                let qm = vec2<i32>(vec2<f32>(pm.x * 0.5 + 0.5, 0.5 - pm.y * 0.5) * ssr.params.xy);
+                if ((pm.z - textureLoad(ssr_depth, qm, 0)) * ssr.view_dir.w > 0.02) { b = m; } else { a = m; }
+            }
+            let ph = ndc + d * b;
+            let qh = vec2<i32>(vec2<f32>(ph.x * 0.5 + 0.5, 0.5 - ph.y * 0.5) * ssr.params.xy);
+            let hit = textureLoad(ssr_hdr, qh, 0);
+            let border = min(1.0 - abs(ph.x), 1.0 - abs(ph.y));
+            let fade = (1.0 - b * b) * smoothstep(0.0, 0.12, border);
+            let l = dot(hit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            return vec4<f32>(min(hit.rgb, vec3<f32>(6.0)) * (fade * ssr.params.z * l / (l + 0.08)), 1.0);
+        }
+        last = t;
+    }
+    return vec4<f32>(0.0);
+}
+"
+
+/// Adds the reflections to the HDR color, weighted by its alpha.
+const WGSL_SSR_ADD: str = r"
+@group(0) @binding(1) var ssr_tex: texture_2d<f32>;
+@group(0) @binding(2) var ssr_samp: sampler;
+@fragment
+fn fs_ssr_add(in: SurfVOut) -> @location(0) vec4<f32> {
+    let px = 0.5 / vec2<f32>(textureDimensions(ssr_tex));
+    let uv = in.pos.xy * px;
+    // Water smears reflections vertically.
+    var c = textureSampleLevel(ssr_tex, ssr_samp, uv, 0.0) * 0.4;
+    if (c.a <= 0.0) { discard; }
+    c = c + textureSampleLevel(ssr_tex, ssr_samp, uv + vec2<f32>(0.6, 1.8) * px * 2.0, 0.0) * 0.3
+          + textureSampleLevel(ssr_tex, ssr_samp, uv - vec2<f32>(0.6, 1.8) * px * 2.0, 0.0) * 0.3;
+    return vec4<f32>(c.rgb, 1.0);
+}
+"

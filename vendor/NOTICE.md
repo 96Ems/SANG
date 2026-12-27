@@ -8,6 +8,8 @@ The `abi`, `math`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan
 - License: MIT, see `LICENSE`.
 - Origin: eight packages fetched and verified by the initial `package.lock`; `verify` extracted from the Git archive of the same tag to satisfy the `test_deps` of `ui`.
 
+`image` comes from the same repository at tag `v0.0.23` (`pkg/image`), sources unmodified. Its tests, fixtures and C ABI subpackage (`cabi`) are left out: they weigh 2 MB and are run upstream. To update it, extract `pkg/image` from the new tag and remove the same files.
+
 ## Local adaptations
 
 ### Blood `0.0.23` compatibility

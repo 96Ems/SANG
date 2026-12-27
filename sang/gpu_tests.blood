@@ -2,7 +2,7 @@ namespace sang
 
 // ============================================================================
 // Tests of sang::gpu — submission, @repr(C) Blood ↔ C bit-exact layouts,
-// index rebasing, errors. No GPU required: the C renderer maintains the
+// index rebasing, errors. No GPU required: the renderer maintains the
 // submission on the CPU side and debug reads read it back word by word.
 // ============================================================================
 
@@ -54,7 +54,7 @@ test "gpu: GpuVertex Blood layout matches C, bit by bit and offset by offset" {
     }
 }
 
-test "gpu: the GpuMaterial Blood layout matches the C one (48 bytes, 12 words)" {
+test "gpu: the GpuMaterial layout is the one shaders read (48 bytes, 12 words)" {
     provide { sang.GpuHost } {
         gpu_reset()
         let mats: Vec<GpuMaterial> = Vec.with_capacity<GpuMaterial>(2u64)
@@ -223,13 +223,12 @@ test "gpu: camera uniforms — column-major view-projection and place of each un
         assert gpu_f32_of(w[26u64]) == 0.33f32
         assert gpu_f32_of(w[27u64]) == 1.0f32
         assert gpu_f32_of(w[28u64]) == 0.5f32
-        // Wrong-length slice: clean refusal (view_proj requires 16 floats).
-        let short: Vec<f32> = Vec.with_capacity<f32>(3u64)
-        short.push(1.0f32)
-        short.push(0.0f32)
-        short.push(0.0f32)
-        GpuHost.set_view_proj(short.view_of())
+        // Indices that are not whole triangles: clean refusal, uniforms kept.
+        let vertices: [GpuVertex; 1] = [GpuVertex { position: math.Vec3.ZERO, normal: math.Vec3.ZERO, uv: math.Vec2.ZERO, material_index: 0 }]
+        let indices: [u32; 2] = [0, 0]
+        assert !gpu_submit_mesh(vertices, indices, 0)
         assert gpu_last_error() == 2u64
+        assert gpu_debug_read_frame().view_of().eq(w.view_of())
     }
 }
 
@@ -285,34 +284,38 @@ test "gpu: glTF bridges — material and skinned primitive converted without los
     }
 }
 
-test "gpu: the pre-pass hook declaration in gpu_renderer.c stays identical to ui_linux.h" {
+test "gpu: the pre-pass hook declaration in gpu_window.h stays identical to ui_linux.h" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
-        let c: str = std.sys.Fs.read_text("sang/gpu_renderer.c")?
+        let c: str = std.sys.Fs.read_text("sang/gpu_rhi.c")?
+        let w: str = std.sys.Fs.read_text("sang/gpu_window.h")?
+        let linux: str = std.sys.Fs.read_text("sang/gpu_window_linux.c")?
         let h: str = std.sys.Fs.read_text("vendor/ui/linux/ui_linux.h")?
         // The callback signature declared on the sang side must match the host UiLinuxPrePass.
         assert h.contains("typedef void (*UiLinuxPrePass)(void *ctx, void *device, void *encoder, void *target_view,\n                               uint32_t width, uint32_t height, uint32_t target_format);")
-        assert c.contains("typedef void (*SangUiLinuxPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,\n                                     uint32_t width, uint32_t height, uint32_t target_format);")
-        assert c.contains("extern uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx);")
+        assert w.contains("typedef void (*SangPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,\n                              uint32_t width, uint32_t height, uint32_t target_format);")
+        assert linux.contains("extern uint64_t blood_linux_pre_next(uint64_t host, SangPrePassFn fn, void *ctx);")
         assert h.contains("uint64_t blood_linux_pre_next(uint64_t host, UiLinuxPrePass fn, void *ctx);")
+        // One file alone knows the system of the window.
+        assert !c.contains("blood_linux")
         // The renderer creates neither device nor surface: it borrows the host's.
         assert !c.contains("wgpuCreateInstance(")
         assert !c.contains("wgpuInstanceCreateSurface(")
         assert !c.contains("wgpuAdapterRequestDevice(")
         // Native Depth32Float depth, Less test, write enabled, clear at 1.0.
-        assert c.contains("ds.format = WGPUTextureFormat_Depth32Float;")
-        assert c.contains("ds.depthWriteEnabled = WGPUOptionalBool_True;")
-        assert c.contains("ds.depthCompare = WGPUCompareFunction_Less;")
-        assert c.contains("da.depthClearValue = 1.0f;")
-        // The queue is an owned reference kept between frames (no
-        // wgpuDeviceGetQueue per frame) and released in release_gpu.
-        assert c.contains("s->queue = wgpuDeviceGetQueue(dev);")
-        assert c.contains("if (s->queue) wgpuQueueRelease(s->queue);")
-        // In the BODY of the pre-pass (definition, not the forward declaration), the
-        // queue is never taken back: it is s->queue, owned once.
-        let pre_ix = c.find("uint32_t width, uint32_t height, uint32_t target_format) {") ?? 0
-        assert pre_ix > 0u64
-        let pre_src: str = c[pre_ix..c.len].clone()
-        assert !pre_src.contains("wgpuDeviceGetQueue(")
+        assert c.contains("depth.format = WGPUTextureFormat_Depth32Float;")
+        assert c.contains("depth.depthWriteEnabled = in->depth == 1u ? WGPUOptionalBool_True : WGPUOptionalBool_False;")
+        assert c.contains("depth.depthCompare = in->depth == 1u ? WGPUCompareFunction_Less : WGPUCompareFunction_Greater;")
+        assert c.contains("depth.depthClearValue = 1.0f;")
+        // The queue is an owned reference, taken once per device and released
+        // with it: never in the hook, which runs every frame.
+        assert c.contains("g.queue = device ? wgpuDeviceGetQueue(device) : NULL;")
+        assert c.contains("if (g.queue) wgpuQueueRelease(g.queue);")
+        let hook = c.find("static void pre_pass(") ?? 0
+        assert hook > 0u64
+        assert !c[hook..c.len].contains("wgpuDeviceGetQueue(")
+        // Rendering lives in Blood: no shader source on the native side.
+        assert !c.contains("@fragment")
+        assert !c.contains("@vertex")
     }
 }
 

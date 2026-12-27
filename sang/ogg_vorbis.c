@@ -68,7 +68,7 @@ static int sang_ogg_close_cb(void *datasource) {
 
 // err[0] = error code, err[1] = sample rate read, err[2] = channels read.
 uint64_t sang_ogg_open(const uint8_t *data, uint64_t len, uint64_t *err, uint64_t err_cap) {
-    if (err && err_cap > 0u) { err[0] = 0u; err[1] = 0u; err[2] = 0u; }
+    for (uint64_t i = 0u; err && i < err_cap && i < 3u; i++) err[i] = 0u;
     if (!data || len == 0u) {
         if (err && err_cap > 0u) err[0] = SANG_OGG_ERR_EMPTY;
         return 0u;
