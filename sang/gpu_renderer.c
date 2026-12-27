@@ -56,18 +56,9 @@ typedef void (*SangUiLinuxPrePassFn)(void *ctx, void *device, void *encoder, voi
                                      uint32_t width, uint32_t height, uint32_t target_format);
 extern uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx);
 
-// PURE functions of sang/gpu_textures.c (real PNG/JPEG decoding via
-// libpng/libjpeg, sRGB conversion, mipmaps) — declared here so that the
-// renderer calls them without including a dedicated header.
-uint64_t sang_gpu_tex_probe(const uint8_t *bytes, uint64_t len, uint64_t *out_info, uint64_t out_cap);
-uint64_t sang_gpu_tex_decode(const uint8_t *bytes, uint64_t len, uint8_t *out_rgba, uint64_t cap,
-                             uint64_t declared_format, uint64_t *out_info, uint64_t out_cap);
-uint64_t sang_gpu_tex_mip_levels(uint64_t w, uint64_t h);
-uint64_t sang_gpu_tex_generate_mip(const uint8_t *src, uint64_t src_len, uint64_t src_w, uint64_t src_h,
-                                   uint8_t *dst, uint64_t dst_cap);
-// R6 R2: mirror of the cap of sang/gpu_textures.c (separate units, no
-// shared header) — 64 MiB level0, dimensions ≤ 4096 (see gpu_textures.c).
-#define SANG_TEX_MAX_LEVEL0_BYTES (64uLL * 1024u * 1024u)
+// Mirror of TEX_MAX_DIM (tex_image.blood), which decodes the images and builds
+// the mipmaps: 4096x4096 in RGBA8 is 64 MiB.
+#define SANG_TEX_MAX_DIM 4096u
 
 // ---------------------------------------------------------------------------
 // Types shared with Blood (@repr(C) in sang/gpu.blood). Sizes verified by
@@ -564,7 +555,7 @@ _Static_assert(offsetof(SangGpuCutoutParams, mask) == 64u, "cutout mask offset")
 // ---------------------------------------------------------------------------
 // R6 types (textures/UV PBR): records of uploaded textures, params of
 // glTF sampler, slots per material. PNG/JPEG decoding and generation of
-// mipmaps live in gpu_textures.c (pure functions sang_gpu_tex_*); here:
+// mipmaps live in tex_image.blood; here:
 // record table (CPU copies of levels + lazy GPU objects), upload,
 // textured bind groups and pipelines. DISABLED by default (tex_enabled = 0):
 // without activation, all R1..R5 paths are strictly unchanged.
@@ -600,7 +591,7 @@ typedef struct {
     uint32_t generation;
     uint64_t width, height, levels, format; // format : 1 = PNG, 2 = JPEG
     SangGpuTexSamplerParams sampler;
-    uint8_t *cpu_levels[SANG_GPU_TEX_MAX_LEVELS];
+    uint8_t *cpu_levels[SANG_GPU_TEX_MAX_LEVELS]; // into one block owned by level 0
     uint64_t level_w[SANG_GPU_TEX_MAX_LEVELS];
     uint64_t level_h[SANG_GPU_TEX_MAX_LEVELS];
 #if SANG_GPU_HAS_WGPU
@@ -6673,8 +6664,8 @@ uint64_t sang_gpu_free_model(uint64_t model_id) {
 // accepted, 0 on error (see sang_gpu_last_error).
 // ---------------------------------------------------------------------------
 // R6 — textures API (CPU side; the GPU objects are lazily created at the
-// pre-pass). Decoding and mipmaps are delegated to the pure functions of
-// gpu_textures.c; here: record table, generational ids, debug without GPU.
+// pre-pass). Images arrive decoded with their mipmaps (tex_image.blood);
+// here: record table, generational ids, debug without GPU.
 // ---------------------------------------------------------------------------
 
 static SangGpuTexture *sang_gpu_tex_of(uint64_t tex_id) {
@@ -6697,92 +6688,56 @@ static int sang_gpu_tex_sampler_ok(uint64_t mag, uint64_t minf, uint64_t ws, uin
     return mag_ok && min_ok && wrap_ok;
 }
 
-// Frees the CPU copies of a texture record (all levels).
+// Frees the CPU copy of a texture record: one block, level 0 at its start.
 static void sang_gpu_tex_free_cpu(SangGpuTexture *t) {
-    for (uint64_t i = 0u; i < SANG_GPU_TEX_MAX_LEVELS; i++) {
-        free(t->cpu_levels[i]);
-        t->cpu_levels[i] = NULL;
-    }
+    free(t->cpu_levels[0]);
+    memset(t->cpu_levels, 0, sizeof(t->cpu_levels));
 }
 
-// Upload of a texture from the bytes of an embedded PNG/JPEG image.
-// REAL decoding (gpu_textures.c) + COMPLETE mipmap chain generated in
-// linear space; CPU copies kept for debug and lazy GPU upload
-// Returns the generational id or 0 (last_error: 13 = decoding/format,
-// 14 = no free slot, 2 = invalid argument).
-uint64_t sang_gpu_upload_texture(const uint8_t *bytes, uint64_t len, uint64_t declared_format,
+// Stores a finished mipmap chain (tex_image.blood): RGBA8 sRGB levels packed
+// one after the other down to 1x1. The copy serves debug and the lazy GPU
+// upload. Returns the generational id or 0 (last_error: 2 = invalid sampler,
+// 13 = chain empty or inconsistent with w x h, 14 = no free slot).
+uint64_t sang_gpu_upload_texture(const uint8_t *chain, uint64_t len, uint64_t w, uint64_t h, uint64_t format,
                                  uint64_t mag_filter, uint64_t min_filter,
                                  uint64_t wrap_s, uint64_t wrap_t) {
     g_sang.last_error = SANG_GPU_ERR_NONE;
     sang_gpu_init_state(&g_sang);
-    if (!bytes || len == 0uLL ||
-        !sang_gpu_tex_sampler_ok(mag_filter, min_filter, wrap_s, wrap_t)) {
+    if (!sang_gpu_tex_sampler_ok(mag_filter, min_filter, wrap_s, wrap_t)) {
         g_sang.last_error = SANG_GPU_ERR_BAD_ARG;
         return 0uLL;
     }
     uint64_t slot = 0uLL;
-    int found = 0;
-    for (uint64_t i = 0u; i < SANG_GPU_MAX_TEXTURES; i++) {
-        if (!g_sang.textures[i].used) { slot = i; found = 1; break; }
-    }
-    if (!found) { g_sang.last_error = SANG_GPU_ERR_TEX_SLOTS; return 0uLL; }
-    SangGpuTexture *t = &g_sang.textures[slot];
+    while (slot < SANG_GPU_MAX_TEXTURES && g_sang.textures[slot].used) slot++;
+    if (slot == SANG_GPU_MAX_TEXTURES) { g_sang.last_error = SANG_GPU_ERR_TEX_SLOTS; return 0uLL; }
 
-    // Probe (headers) then full decoding to RGBA8.
-    uint64_t info[4] = { 0u, 0u, 0u, 0u };
-    uint64_t rc = sang_gpu_tex_probe(bytes, len, info, 4u);
-    if (rc != 0uLL) { g_sang.last_error = SANG_GPU_ERR_TEX; return 0uLL; }
-    uint64_t w = info[0], h = info[1];
-    uint64_t need = w * h * 4u;
-    // R6 R2: byte cap BEFORE any allocation (the probe already refuses
-    // dimensions beyond SANG_TEX_MAX_DIM / SANG_TEX_MAX_LEVEL0_BYTES;
-    // double check here before the level 0 malloc).
-    if (need == 0uLL || need > SANG_TEX_MAX_LEVEL0_BYTES) {
-        g_sang.last_error = SANG_GPU_ERR_TEX;
-        return 0uLL;
+    // Layout of the levels; the total must be exactly what was given.
+    uint64_t level_w[SANG_GPU_TEX_MAX_LEVELS] = { 0u }, level_h[SANG_GPU_TEX_MAX_LEVELS] = { 0u };
+    uint64_t offsets[SANG_GPU_TEX_MAX_LEVELS] = { 0u };
+    uint64_t levels = 0uLL, total = 0uLL;
+    if (chain && w > 0uLL && h > 0uLL && w <= SANG_TEX_MAX_DIM && h <= SANG_TEX_MAX_DIM) {
+        uint64_t lw = w, lh = h;
+        while (levels < SANG_GPU_TEX_MAX_LEVELS) {
+            level_w[levels] = lw;
+            level_h[levels] = lh;
+            offsets[levels++] = total;
+            total += lw * lh * 4u;
+            if (lw == 1uLL && lh == 1uLL) break;
+            lw = lw > 1u ? lw / 2u : 1u;
+            lh = lh > 1u ? lh / 2u : 1u;
+        }
     }
-    uint8_t *level0 = (uint8_t *)malloc((size_t)need);
-    if (!level0) { g_sang.last_error = SANG_GPU_ERR_CAPACITY; return 0uLL; }
-    uint64_t oinfo[4] = { 0u, 0u, 0u, 0u };
-    rc = sang_gpu_tex_decode(bytes, len, level0, need, declared_format, oinfo, 4u);
-    if (rc != 0uLL) {
-        free(level0);
-        g_sang.last_error = SANG_GPU_ERR_TEX;
-        return 0uLL;
-    }
-    uint64_t levels = sang_gpu_tex_mip_levels(w, h);
-    if (levels == 0uLL || levels > SANG_GPU_TEX_MAX_LEVELS) {
-        free(level0);
-        g_sang.last_error = SANG_GPU_ERR_TEX;
-        return 0uLL;
-    }
-    // Fills the record: level 0 + each generated level (linear 2×2 box).
+    if (levels == 0uLL || total != len) { g_sang.last_error = SANG_GPU_ERR_TEX; return 0uLL; }
+    uint8_t *copy = (uint8_t *)malloc((size_t)total);
+    if (!copy) { g_sang.last_error = SANG_GPU_ERR_CAPACITY; return 0uLL; }
+    memcpy(copy, chain, (size_t)total);
+
+    SangGpuTexture *t = &g_sang.textures[slot];
     memset(t->cpu_levels, 0, sizeof(t->cpu_levels));
-    t->cpu_levels[0] = level0;
-    t->level_w[0] = w;
-    t->level_h[0] = h;
-    uint64_t cw = w, ch = h;
-    for (uint64_t lv = 1u; lv < levels; lv++) {
-        uint64_t dw = cw > 1u ? cw / 2u : 1u;
-        uint64_t dh = ch > 1u ? ch / 2u : 1u;
-        uint8_t *next = (uint8_t *)malloc((size_t)(dw * dh * 4u));
-        if (!next) {
-            sang_gpu_tex_free_cpu(t);
-            g_sang.last_error = SANG_GPU_ERR_CAPACITY;
-            return 0uLL;
-        }
-        rc = sang_gpu_tex_generate_mip(t->cpu_levels[lv - 1u], cw * ch * 4u, cw, ch, next, dw * dh * 4u);
-        if (rc != 0uLL) {
-            free(next);
-            sang_gpu_tex_free_cpu(t);
-            g_sang.last_error = SANG_GPU_ERR_TEX;
-            return 0uLL;
-        }
-        t->cpu_levels[lv] = next;
-        t->level_w[lv] = dw;
-        t->level_h[lv] = dh;
-        cw = dw;
-        ch = dh;
+    for (uint64_t lv = 0u; lv < levels; lv++) {
+        t->cpu_levels[lv] = copy + offsets[lv];
+        t->level_w[lv] = level_w[lv];
+        t->level_h[lv] = level_h[lv];
     }
     t->used = 1;
     t->generation += 1u;
@@ -6790,7 +6745,7 @@ uint64_t sang_gpu_upload_texture(const uint8_t *bytes, uint64_t len, uint64_t de
     t->width = w;
     t->height = h;
     t->levels = levels;
-    t->format = oinfo[2];
+    t->format = format;
     t->sampler.mag_filter = (uint32_t)mag_filter;
     t->sampler.min_filter = (uint32_t)min_filter;
     t->sampler.wrap_s = (uint32_t)wrap_s;
