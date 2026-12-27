@@ -13,6 +13,9 @@ not guarantee backward compatibility before 1.0.
 - G-buffer reduced from 24 to 12 bytes per pixel, and light terms shared by all
   the lights computed once per pixel. The deferred lights are now a uniform buffer.
 - GPU timings split into nine passes (`GpuTimingPassNs`).
+- Speech channel in the real-time audio mixer: one mono 48 kHz stream at a
+  time, cut with a short fade, pausable, ducking music and ambience, with a
+  measured output level (`AudioHost.submit_speech` and related methods).
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.
 - Documentation checker (`scripts/check_docs`) verifying that all
