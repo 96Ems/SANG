@@ -889,3 +889,16 @@ Total: 684 public items.
 - weapon_state_new (fn)
 - weapon_state_step (fn)
 - weapon_solve (fn)
+
+---
+
+## Measured rig points — rig_points.blood
+
+- RP_SOLE_BAND (const)
+- RP_EDGE_BAND (const)
+- RP_SOLE_SCAN_MAX (const)
+- FootMeshPoints (struct)
+- PalmMeshPoint (struct)
+- foot_mesh_points (fn)
+- palm_mesh_point (fn)
+

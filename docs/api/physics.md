@@ -135,7 +135,7 @@ CPU-only demo built on the delivered `assets/models/cyborg-rig.glb`:
   scenery (ground slab, stair step, wall), writes both PNGs (clip pose only,
   then the full pipeline: feet, weapon, hands) with an orange proxy prism for
   the weapon capsule, and prints measured penetration depths (weapon capsule
-  and hand spheres) before and after the solve, plus the chosen weapon mode
+  and hand spheres) before and after the solve, and the chosen weapon mode
   and the feet solution.
 - `physics-demo bench [reps]` times each pipeline phase over 100 characters
   in release after a warm-up, in two worlds: engaged (500 solids with a wall
@@ -148,4 +148,22 @@ Build and run from the workspace root:
 ./out/physics-demo render /tmp/without.png /tmp/with.png
 ./out/physics-demo bench 20
 ```
+
+
+## Measured rig points — rig_points.blood
+
+Real contact points measured on the mesh skinned to a bone, instead of
+estimated offsets. A vertex belongs to a bone when that bone is its
+dominant skin joint (argmax of the four skin weights). Points are returned
+in the bone local frame of the given pose. These are setup-time queries
+(each call skins the scene once); hot paths call them once and reuse the
+returned locals.
+
+| Item | Signature |
+|---|---|
+| Constants | RP_SOLE_BAND = 0.02, RP_EDGE_BAND = 0.01, RP_SOLE_SCAN_MAX = 256 |
+| FootMeshPoints | struct Copy { sole_local, heel_local, toe_local: Vec3, count: u64 } — count 0 when the bone owns no vertex |
+| PalmMeshPoint | struct Copy { center_local: Vec3, count: u64 } |
+| foot_mesh_points | (scene, pose, foot_node) -> FootMeshPoints fails { GlbError } — sole is the centroid of the vertices within RP_SOLE_BAND of the lowest bone vertex; heel and toe are the endpoints of the longest chord of that sole cluster, the toe farthest from the bone origin (the ankle) |
+| palm_mesh_point | (scene, pose, hand_node) -> PalmMeshPoint fails { GlbError } — centroid of the dominated vertices, usable as the hand sphere center |
 

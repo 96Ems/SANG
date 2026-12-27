@@ -1,0 +1,852 @@
+namespace weapon_proof
+
+// ============================================================================
+// weapon_proof — GPU headless proof of the visual weapon contact
+// (sang::weapon_contact) on the delivered cyborg-rig.glb.
+//
+// Renders through the real GPU 3D pass (z-buffer, ui.SurfaceMode.Headless,
+// same path as sang_viewer --headless-render): no painter sort, no window.
+// Cameras are far perspective (quasi-orthographic, dist 20 m): the GPU depth
+// occlusion was verified with perspective view-projection matrices; one
+// flush per frame (a second flush presents a UI-only frame and erases 3D).
+//
+// board <outdir>: 8 approach columns parametrized by the uncorrected tip
+//   penetration past the wall face (tip_past from -0.60 m to +0.55 m, one
+//   column at exactly +0.40 m). Top row: hold pose without correction.
+//   Bottom row: full pipeline (feet, weapon, hands) with blend = 1. Each
+//   column is rendered in side view (profile) and top view. The weapon is a
+//   1.1 m two-handed capsule whose axis passes through both measured palms.
+//   Prints per column: grip-to-wall distance, tip_past, contact depth,
+//   chosen mode, residual penetration, capsule angle (deg), palm-to-capsule
+//   distances, arm reach statuses.
+// walk <outdir>: 60 frames at 60 Hz walking along the wall (walk clip, legs
+//   animated), tip_past going linearly from -0.45 m to +0.45 m. The
+//   caller-owned WeaponState is stepped each frame (engage 0.5, release
+//   0.12). Renders every frame in side view, prints the per-frame angle and
+//   writes angle_curve.svg + walk_stats.txt with the angular-velocity sign
+//   changes and the max per-frame delta.
+//
+// All contact points (palms, soles, heels, toes) are measured on the mesh
+// skinned to the bone (sang::rig_points), never estimated. Arm targets are
+// computed from the measured bone lengths (limb_lengths), never guessed.
+// ============================================================================
+
+const MODEL: str = "assets/models/cyborg-rig.glb"
+const CELL_W: f32 = 480.0f32
+const CELL_H: f32 = 360.0f32
+const WEAPON_LEN: f32 = 1.1f32
+const BUTT_BACK: f32 = 0.22f32
+const WEAPON_RADIUS: f32 = 0.03f32
+const HAND_RADIUS: f32 = 0.055f32
+const FWD_Z: f32 = 1.0f32
+const WALK_FRAMES: u64 = 60u64
+const CAM_DIST: f32 = 20.0f32
+
+struct Ctx {
+    scene: sang.GlbRiggedScene,
+    rig: sang.BodyRig,
+    feet: [sang.FootContact; 2],
+    pelvis: u64,
+    r_arm: sang.Limb,
+    l_arm: sang.Limb,
+    r_hand: u64,
+    l_hand: u64,
+    chest: u64,
+    palm_r_local: math.Vec3,
+    palm_l_local: math.Vec3,
+    ground_y: f32,
+    r_pole: math.Vec3,
+    l_pole: math.Vec3,
+    knee_pole: math.Vec3,
+    side_r: f32,
+    side_l: f32,
+}
+
+struct HoldResult {
+    weapon: sang.WeaponRig,
+    grip: math.Vec3,
+    cap_a: math.Vec3,
+    cap_b: math.Vec3,
+    axis: math.Vec3,
+    r_status: sang.BodyStatus,
+    l_status: sang.BodyStatus,
+}
+
+struct WPScene {
+    ground_c: math.Vec3,
+    ground_h: math.Vec3,
+    wall_c: math.Vec3,
+    wall_h: math.Vec3,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn wp_find(scene: sang.GlbRiggedScene, name: str) -> u64 {
+    let i = 0u64
+    while i < scene.nodes.len() {
+        if scene.nodes[i].name == name { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+fn wp_print(move msg: str) -> () needs { std.sys.Stdio } {
+    let s = msg
+    s.push("\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+    ()
+}
+
+fn wp_path(dir: str, prefix: str, i: u64) -> str {
+    let s = dir.clone()
+    s.push("/")
+    s.push(prefix)
+    s.push(std.text.show(i))
+    s.push(".png")
+    s
+}
+
+fn wp_show3(v: math.Vec3) -> str {
+    let s = "("
+    s.push(std.text.show(v.x))
+    s.push(", ")
+    s.push(std.text.show(v.y))
+    s.push(", ")
+    s.push(std.text.show(v.z))
+    s.push(")")
+    s
+}
+
+fn wp_mode_str(m: sang.WeaponMode) -> str {
+    if m is sang.WeaponMode.Raise { return "raise" }
+    if m is sang.WeaponMode.Retract { return "retract" }
+    "none"
+}
+
+fn wp_status_str(s: sang.BodyStatus) -> str {
+    if s is sang.BodyStatus.Ok { return "ok" }
+    if s is sang.BodyStatus.Clamped { return "clamped" }
+    "degenerate"
+}
+
+// ---------------------------------------------------------------------------
+// Setup: rig, measured contact points, poles
+// ---------------------------------------------------------------------------
+
+fn wp_setup() -> Ctx needs { std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError } {
+    let scene = sang.glb_load_rigged_scene_file(MODEL)?
+    let bind = sang.glb_rigged_scene_bind_pose(scene)?
+    let rig = sang.body_rig(scene, bind)?
+    let base = sang.glb_rigged_scene_pose_clip_named_at(scene, "idle", 0.6f32)?
+    let pelvis = wp_find(scene, "Hips")
+    let chest = wp_find(scene, "Chest")
+    let r_hand = wp_find(scene, "RightHand")
+    let l_hand = wp_find(scene, "LeftHand")
+    let r_arm = sang.Limb {
+        upper: wp_find(scene, "RightUpperArm"),
+        mid: wp_find(scene, "RightLowerArm"),
+        end: r_hand,
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    }
+    let l_arm = sang.Limb {
+        upper: wp_find(scene, "LeftUpperArm"),
+        mid: wp_find(scene, "LeftLowerArm"),
+        end: l_hand,
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    }
+    let l_leg = sang.Limb {
+        upper: wp_find(scene, "LeftUpperLeg"),
+        mid: wp_find(scene, "LeftLowerLeg"),
+        end: wp_find(scene, "LeftFoot"),
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    }
+    let r_leg = sang.Limb {
+        upper: wp_find(scene, "RightUpperLeg"),
+        mid: wp_find(scene, "RightLowerLeg"),
+        end: wp_find(scene, "RightFoot"),
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    }
+    // Real contact points measured on the mesh skinned to each bone.
+    let fl = sang.foot_mesh_points(scene, base, l_leg.end)?
+    let fr = sang.foot_mesh_points(scene, base, r_leg.end)?
+    let pr = sang.palm_mesh_point(scene, base, r_hand)?
+    let pl = sang.palm_mesh_point(scene, base, l_hand)?
+    let (r_la, r_lb) = sang.limb_lengths(rig, r_arm)?
+    let (l_la, l_lb) = sang.limb_lengths(rig, l_arm)?
+    let knee_pole = math.Vec3.new(0.0f32, 0.0f32, FWD_Z)
+    let feet: [sang.FootContact; 2] = [
+        sang.FootContact { limb: l_leg, sole_local: fl.sole_local, heel_local: fl.heel_local, toe_local: fl.toe_local, pole: knee_pole, weight: 1.0f32 },
+        sang.FootContact { limb: r_leg, sole_local: fr.sole_local, heel_local: fr.heel_local, toe_local: fr.toe_local, pole: knee_pole, weight: 1.0f32 },
+    ]
+    let l_sole_w = base.node_world[l_leg.end].transform_point3(fl.sole_local)
+    let r_sole_w = base.node_world[r_leg.end].transform_point3(fr.sole_local)
+    let ground_y = std.f32.min(l_sole_w.y, r_sole_w.y)
+    // Elbow poles: down and slightly outward, from the measured shoulders.
+    let chest_w = base.node_world[chest].w_axis.truncate()
+    let r_sh = base.node_world[r_arm.upper].w_axis.truncate()
+    let l_sh = base.node_world[l_arm.upper].w_axis.truncate()
+    let side_r = if r_sh.x >= chest_w.x { 1.0f32 } else { -1.0f32 }
+    let side_l = if l_sh.x >= chest_w.x { 1.0f32 } else { -1.0f32 }
+    let r_pole = math.Vec3.new(side_r * 0.35f32, -1.0f32, 0.0f32).normalize_or_zero()
+    let l_pole = math.Vec3.new(side_l * 0.35f32, -1.0f32, 0.0f32).normalize_or_zero()
+    let msg = "setup: ground_y="
+    msg.push(std.text.show(ground_y))
+    msg.push(" sole_l=")
+    msg.push(wp_show3(fl.sole_local))
+    msg.push(" heel_l=")
+    msg.push(wp_show3(fl.heel_local))
+    msg.push(" toe_l=")
+    msg.push(wp_show3(fl.toe_local))
+    msg.push(" palm_r=")
+    msg.push(wp_show3(pr.center_local))
+    msg.push(" palm_l=")
+    msg.push(wp_show3(pl.center_local))
+    msg.push(" arm_r_len=")
+    msg.push(std.text.show(r_la + r_lb))
+    msg.push(" arm_l_len=")
+    msg.push(std.text.show(l_la + l_lb))
+    msg.push(" counts=")
+    msg.push(std.text.show(fl.count))
+    msg.push("/")
+    msg.push(std.text.show(pr.count))
+    wp_print(move msg)
+    Ctx {
+        scene: scene,
+        rig: rig,
+        feet: feet,
+        pelvis: pelvis,
+        r_arm: r_arm,
+        l_arm: l_arm,
+        r_hand: r_hand,
+        l_hand: l_hand,
+        chest: chest,
+        palm_r_local: pr.center_local,
+        palm_l_local: pl.center_local,
+        ground_y: ground_y,
+        r_pole: r_pole,
+        l_pole: l_pole,
+        knee_pole: knee_pole,
+        side_r: side_r,
+        side_l: side_l,
+    }
+}
+
+/// Standard rotation-matrix to quaternion conversion (deterministic).
+fn wp_quat_from_mat4(m: math.Mat4) -> math.Quat {
+    let m00 = m.x_axis.x
+    let m01 = m.y_axis.x
+    let m02 = m.z_axis.x
+    let m10 = m.x_axis.y
+    let m11 = m.y_axis.y
+    let m12 = m.z_axis.y
+    let m20 = m.x_axis.z
+    let m21 = m.y_axis.z
+    let m22 = m.z_axis.z
+    let trace = m00 + m11 + m22
+    if trace > 0.0f32 {
+        let s = std.f32.sqrt(trace + 1.0f32) * 2.0f32
+        return math.Quat.from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, s * 0.25f32)
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(1.0f32 + m00 - m11 - m22) * 2.0f32
+        return math.Quat.from_xyzw(s * 0.25f32, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    }
+    if m11 > m22 {
+        let s = std.f32.sqrt(1.0f32 + m11 - m00 - m22) * 2.0f32
+        return math.Quat.from_xyzw((m01 + m10) / s, s * 0.25f32, (m12 + m21) / s, (m02 - m20) / s)
+    }
+    let s = std.f32.sqrt(1.0f32 + m22 - m00 - m11) * 2.0f32
+    math.Quat.from_xyzw((m02 + m20) / s, (m12 + m21) / s, s * 0.25f32, (m10 - m01) / s)
+}
+
+// Clamps a target to max_reach from the shoulder along the same direction.
+fn wp_reach_clamp(sh: math.Vec3, g: math.Vec3, max_reach: f32) -> math.Vec3 {
+    let d = g.sub(sh)
+    let len = d.length()
+    if len > max_reach && len > 0.0001f32 {
+        return sh.add(d.scale(max_reach / len))
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Two-handed weapon hold: midline targets, capsule through both palms
+// ---------------------------------------------------------------------------
+
+fn wp_hold(c: Ctx, mut scratch: sang.BodyScratch, mut pose: sang.GlbPose) -> HoldResult fails { sang.BodyError } {
+    let fwd = math.Vec3.new(0.0f32, 0.0f32, FWD_Z)
+    let chest_w = pose.node_world[c.chest].w_axis.truncate()
+    let r_sh = pose.node_world[c.r_arm.upper].w_axis.truncate()
+    let l_sh = pose.node_world[c.l_arm.upper].w_axis.truncate()
+    let (r_la, r_lb) = sang.limb_lengths(c.rig, c.r_arm)?
+    let (l_la, l_lb) = sang.limb_lengths(c.rig, c.l_arm)?
+    // Both hands on the body midline, one behind the other along the
+    // forward axis: rear grip (right) and fore-end (left). Targets are
+    // chest-relative and clamped to 90 percent of the measured reach.
+    let g_r0 = math.Vec3.new(chest_w.x, c.ground_y + 1.06f32, chest_w.z + 0.16f32 * FWD_Z)
+    let g_l0 = math.Vec3.new(chest_w.x, c.ground_y + 1.06f32, chest_w.z + 0.40f32 * FWD_Z)
+    let g_r = wp_reach_clamp(r_sh, g_r0, 0.90f32 * (r_la + r_lb))
+    let g_l = wp_reach_clamp(l_sh, g_l0, 0.90f32 * (l_la + l_lb))
+    // Freeze both hand orientations so the palm offset stays constant in
+    // world space: the palm iteration then converges in one step and the
+    // capsule axis through both palms stays on the body midline.
+    let r_rot = wp_quat_from_mat4(pose.node_world[c.r_hand])
+    let l_rot = wp_quat_from_mat4(pose.node_world[c.l_hand])
+    let r_wrist = g_r
+    let r_sol = sang.limb_solve(c.rig, mut scratch, mut pose, c.r_arm, r_wrist, c.r_pole, Option.Some(r_rot))?
+    let it = 0u64
+    while it < 3u64 {
+        let rw = pose.node_world[c.r_hand]
+        let palm_r0 = rw.transform_point3(c.palm_r_local)
+        let err = g_r.sub(palm_r0)
+        r_wrist = rw.w_axis.truncate().add(err)
+        r_sol = sang.limb_solve(c.rig, mut scratch, mut pose, c.r_arm, r_wrist, c.r_pole, Option.Some(r_rot))?
+        it += 1u64
+    }
+    let palm_r = pose.node_world[c.r_hand].transform_point3(c.palm_r_local)
+    let l_wrist = g_l
+    let l_sol = sang.limb_solve(c.rig, mut scratch, mut pose, c.l_arm, l_wrist, c.l_pole, Option.Some(l_rot))?
+    let it = 0u64
+    while it < 3u64 {
+        let lw = pose.node_world[c.l_hand]
+        let palm_l0 = lw.transform_point3(c.palm_l_local)
+        let err = g_l.sub(palm_l0)
+        l_wrist = lw.w_axis.truncate().add(err)
+        l_sol = sang.limb_solve(c.rig, mut scratch, mut pose, c.l_arm, l_wrist, c.l_pole, Option.Some(l_rot))?
+        it += 1u64
+    }
+    let palm_l = pose.node_world[c.l_hand].transform_point3(c.palm_l_local)
+    // Capsule axis through both measured palms: both hands are on the weapon
+    // by construction.
+    let axis = palm_l.sub(palm_r)
+    let dir_w = if axis.length_sq() > 0.00000001f32 { axis.normalize_or_zero() } else { fwd }
+    let cap_a = palm_r.sub(dir_w.scale(BUTT_BACK))
+    let cap_b = cap_a.add(dir_w.scale(WEAPON_LEN))
+    let lw = pose.node_world[c.l_hand]
+    let inv_r = match math.Mat4.try_inverse(pose.node_world[c.r_hand]) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let weapon = sang.WeaponRig {
+        right_arm: c.r_arm,
+        left_arm: c.l_arm,
+        capsule_a: inv_r.transform_point3(cap_a),
+        capsule_b: inv_r.transform_point3(cap_b),
+        radius: WEAPON_RADIUS,
+        grip_offset: inv_r.transform_point3(lw.w_axis.truncate()),
+        grip_rotation: math.Quat.IDENTITY,
+        right_pole: c.r_pole,
+        left_pole: c.l_pole,
+        max_raise_rad: 1.45f32,
+        raise_pref_rad: 1.45f32,
+    }
+    HoldResult {
+        weapon: weapon,
+        grip: palm_r,
+        cap_a: cap_a,
+        cap_b: cap_b,
+        axis: dir_w,
+        r_status: r_sol.status,
+        l_status: l_sol.status,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measurements on a pose
+// ---------------------------------------------------------------------------
+
+fn wp_capsule_world(c: Ctx, pose: sang.GlbPose, w: sang.WeaponRig) -> (math.Vec3, math.Vec3) {
+    let wh = pose.node_world[c.r_hand]
+    (wh.transform_point3(w.capsule_a), wh.transform_point3(w.capsule_b))
+}
+
+fn wp_capsule_depth(world: sang.SolidWorld, mut sol_scr: sang.SolidsScratch, c: Ctx, pose: sang.GlbPose, w: sang.WeaponRig) -> f32 {
+    let (a, b) = wp_capsule_world(c, pose, w)
+    match sang.capsule_contact_world(world, mut sol_scr, a, b, w.radius) {
+        .Some(ct) => ct.depth,
+        .None => 0.0f32,
+    }
+}
+
+/// Signed capsule angle above horizontal, in degrees.
+fn wp_capsule_angle(c: Ctx, pose: sang.GlbPose, w: sang.WeaponRig) -> f32 {
+    let (a, b) = wp_capsule_world(c, pose, w)
+    let d = b.sub(a).normalize_or_zero()
+    let h = std.f32.sqrt(d.x * d.x + d.z * d.z)
+    std.f32.atan2(d.y, h) * 180.0f32 / std.f32.PI
+}
+
+/// Distance from a point to the capsule segment.
+fn wp_seg_dist(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let len2 = ab.length_sq()
+    if len2 <= 0.000000001f32 { return p.sub(a).length() }
+    let t = std.f32.clamp(p.sub(a).dot(ab) / len2, 0.0f32, 1.0f32)
+    p.sub(a.add(ab.scale(t))).length()
+}
+
+fn wp_palm_dist(c: Ctx, pose: sang.GlbPose, w: sang.WeaponRig, right: bool) -> f32 {
+    let (a, b) = wp_capsule_world(c, pose, w)
+    let hand = if right { c.r_hand } else { c.l_hand }
+    let local = if right { c.palm_r_local } else { c.palm_l_local }
+    let p = pose.node_world[hand].transform_point3(local)
+    wp_seg_dist(p, a, b)
+}
+
+// ---------------------------------------------------------------------------
+// GPU headless rendering (z-buffer, no painter sort)
+// ---------------------------------------------------------------------------
+
+fn wp_mat(r: f32, g: f32, b: f32, em: f32) -> sang.GpuMaterial {
+    sang.GpuMaterial {
+        base_color: math.Vec4.new(r, g, b, 1.0f32),
+        emissive: math.Vec4.new(r * em, g * em, b * em, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.9f32,
+    }
+}
+
+fn wp_materials(c: Ctx) -> Vec<sang.GpuMaterial> {
+    let mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(3u64 + c.scene.primitives.len())
+    mats.push(wp_mat(0.30f32, 0.38f32, 0.28f32, 0.05f32))
+    mats.push(wp_mat(0.42f32, 0.50f32, 0.62f32, 0.05f32))
+    mats.push(wp_mat(0.90f32, 0.45f32, 0.10f32, 0.30f32))
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    for prim in c.scene.primitives {
+        mats.push(sang.gpu_material_from_glb(prim.material, white))
+    }
+    mats
+}
+
+/// Emits a 6-face prism from 8 corners, fixing each face normal outward.
+fn wp_prism(mut verts: Vec<sang.GpuVertex>, mut idx: Vec<u32>, corners: [math.Vec3; 8], center: math.Vec3, mat: u32) {
+    let quads: [u64; 24] = [
+        0u64, 4u64, 6u64, 2u64,
+        1u64, 3u64, 7u64, 5u64,
+        0u64, 1u64, 5u64, 4u64,
+        2u64, 6u64, 7u64, 3u64,
+        0u64, 2u64, 3u64, 1u64,
+        4u64, 5u64, 7u64, 6u64,
+    ]
+    let q = 0u64
+    while q < 24u64 {
+        let p0 = corners[quads[q]]
+        let p1 = corners[quads[q + 1u64]]
+        let p2 = corners[quads[q + 2u64]]
+        let p3 = corners[quads[q + 3u64]]
+        let n = p1.sub(p0).cross(p2.sub(p0))
+        let fc = p0.add(p1).add(p2).add(p3).scale(0.25f32)
+        let flip = n.dot(fc.sub(center)) < 0.0f32
+        let nn = if flip { n.scale(-1.0f32).normalize_or_zero() } else { n.normalize_or_zero() }
+        let base = verts.len().to_u32()
+        if flip {
+            verts.push(sang.GpuVertex { position: p0, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p3, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p2, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p1, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+        } else {
+            verts.push(sang.GpuVertex { position: p0, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p1, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p2, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p3, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+        }
+        idx.push(base)
+        idx.push(base + 1u32)
+        idx.push(base + 2u32)
+        idx.push(base)
+        idx.push(base + 2u32)
+        idx.push(base + 3u32)
+        q += 4u64
+    }
+}
+
+/// Yawed box centered at c with half extents h.
+fn wp_box(mut verts: Vec<sang.GpuVertex>, mut idx: Vec<u32>, c: math.Vec3, h: math.Vec3, yaw: f32, mat: u32) {
+    let (s, co) = std.f32.sin_cos(yaw)
+    let corners: [math.Vec3; 8] = [
+        math.Vec3.new(c.x - co * h.x - s * h.z, c.y - h.y, c.z + s * h.x - co * h.z),
+        math.Vec3.new(c.x + co * h.x - s * h.z, c.y - h.y, c.z - s * h.x - co * h.z),
+        math.Vec3.new(c.x - co * h.x - s * h.z, c.y + h.y, c.z + s * h.x - co * h.z),
+        math.Vec3.new(c.x + co * h.x - s * h.z, c.y + h.y, c.z - s * h.x - co * h.z),
+        math.Vec3.new(c.x - co * h.x + s * h.z, c.y - h.y, c.z + s * h.x + co * h.z),
+        math.Vec3.new(c.x + co * h.x + s * h.z, c.y - h.y, c.z - s * h.x + co * h.z),
+        math.Vec3.new(c.x - co * h.x + s * h.z, c.y + h.y, c.z + s * h.x + co * h.z),
+        math.Vec3.new(c.x + co * h.x + s * h.z, c.y + h.y, c.z - s * h.x + co * h.z),
+    ]
+    wp_prism(mut verts, mut idx, corners, c, mat)
+}
+
+/// Box around the segment a-b with radius r (weapon proxy).
+fn wp_seg(mut verts: Vec<sang.GpuVertex>, mut idx: Vec<u32>, a: math.Vec3, b: math.Vec3, r: f32, mat: u32) {
+    let d = b.sub(a)
+    if d.length_sq() <= 0.000000001f32 { return }
+    let dir = d.normalize_or_zero()
+    let up = if dir.y < 0.9f32 && dir.y > -0.9f32 { math.Vec3.Y } else { math.Vec3.X }
+    let u = dir.cross(up).normalize_or_zero().scale(r)
+    let v = dir.cross(u.normalize_or_zero()).normalize_or_zero().scale(r)
+    let corners: [math.Vec3; 8] = [
+        a.add(u).add(v), a.add(u).sub(v), a.sub(u).add(v), a.sub(u).sub(v),
+        b.add(u).add(v), b.add(u).sub(v), b.sub(u).add(v), b.sub(u).sub(v),
+    ]
+    let center = a.add(b).scale(0.5f32)
+    wp_prism(mut verts, mut idx, corners, center, mat)
+}
+
+/// Renders one cell: scene boxes + character (CPU-skinned solved pose) +
+/// weapon proxy, through the GPU 3D pass, then screenshots to path.
+fn wp_cell(mut sh: ui.Window, c: Ctx, sc: WPScene, pose: sang.GlbPose, w: sang.WeaponRig, cam: sang.Camera, mats: [sang.GpuMaterial], path: str) -> bool needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } fails { sang.GlbError } {
+    let vp = sang.view_projection(cam, CELL_W, CELL_H)
+    sang.gpu_begin_frame()
+    sang.gpu_set_view_proj(vp)
+    sang.gpu_set_eye(cam.eye)
+    sang.gpu_set_light_dir(math.Vec3.new(0.35f32, 0.85f32, 0.4f32).normalize_or_zero())
+    sang.gpu_set_clear_color(0.52f32, 0.57f32, 0.64f32, 1.0f32)
+    sang.gpu_set_ambient(0.45f32)
+    let _ = sang.gpu_set_materials(mats)
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(64u64)
+    let idx: Vec<u32> = Vec.with_capacity<u32>(72u64)
+    wp_box(mut verts, mut idx, sc.ground_c, sc.ground_h, 0.0f32, 0u32)
+    wp_box(mut verts, mut idx, sc.wall_c, sc.wall_h, 0.0f32, 1u32)
+    let (wa, wb) = wp_capsule_world(c, pose, w)
+    wp_seg(mut verts, mut idx, wa, wb, WEAPON_RADIUS * 1.3f32, 2u32)
+    let ok_scene = sang.gpu_submit_mesh(verts.view_of(), idx.view_of(), sang.GPU_KEEP_MATERIAL)
+    let skinned = sang.glb_rigged_scene_skin(c.scene, pose)?
+    let submitted = 0u64
+    let pi = 0u64
+    while pi < skinned.primitives.len() {
+        let prim = skinned.primitives[pi]
+        let vv = sang.gpu_vertices_from_skinned(prim, (3u64 + pi).to_u32(), sang.ModelTransform {})
+        if sang.gpu_submit_mesh(vv.view_of(), prim.indices.view_of(), sang.GPU_KEEP_MATERIAL) {
+            submitted += 1u64
+        }
+        pi += 1u64
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let ok_shot = ui.Window.screenshot(sh, path)
+    if !ok_scene || !ok_shot || submitted == 0u64 {
+        let msg = "cell failed: "
+        msg.push(path)
+        msg.push(" err=")
+        msg.push(std.text.show(sang.gpu_last_error()))
+        wp_print(move msg)
+    }
+    ok_scene && ok_shot
+}
+
+fn wp_side_cam(c: Ctx, grip: math.Vec3) -> sang.Camera {
+    let target = math.Vec3.new(0.0f32, c.ground_y + 0.95f32, grip.z + 0.45f32 * FWD_Z)
+    let eye = target.add(math.Vec3.new(0.0f32 - CAM_DIST, 0.0f32, 0.0f32))
+    let half = 1.35f32
+    let fov = 2.0f32 * std.f32.atan2(half, CAM_DIST)
+    sang.Camera {
+        eye: eye,
+        target: target,
+        up: math.Vec3.Y,
+        fov_y_rad: fov,
+        z_near: 0.5f32,
+        z_far: 60.0f32,
+    }
+}
+
+fn wp_top_cam(c: Ctx, grip: math.Vec3, wall_face_z: f32) -> sang.Camera {
+    let z_lo = grip.z - 0.45f32 * FWD_Z
+    let z_hi = wall_face_z + 0.15f32 * FWD_Z
+    let target = math.Vec3.new(0.0f32, c.ground_y, (z_lo + z_hi) * 0.5f32)
+    let eye = target.add(math.Vec3.new(0.0f32, CAM_DIST, 0.0f32))
+    let half_z = (z_hi - z_lo) * 0.5f32 + 0.15f32
+    let half = if half_z > 1.05f32 { half_z } else { 1.05f32 }
+    let fov = 2.0f32 * std.f32.atan2(half, CAM_DIST)
+    sang.Camera {
+        eye: eye,
+        target: target,
+        up: math.Vec3.new(0.0f32, 0.0f32, FWD_Z),
+        fov_y_rad: fov,
+        z_near: 0.5f32,
+        z_far: 60.0f32,
+    }
+}
+
+fn wp_world(c: Ctx, sc: WPScene) -> sang.SolidWorld {
+    let world = sang.solids_world_new(2.0f32)
+    world.ground_y = c.ground_y
+    let _ = sang.add_solid(mut world, sang.solid_box(sc.ground_c.x, sc.ground_c.z, sc.ground_h.x, sc.ground_h.z, c.ground_y - 0.2f32, c.ground_y, 0.0f32))
+    let _ = sang.add_solid(mut world, sang.solid_box(sc.wall_c.x, sc.wall_c.z, sc.wall_h.x, sc.wall_h.z, c.ground_y, c.ground_y + 2.0f32 * sc.wall_h.y, 0.0f32))
+    world
+}
+
+// ---------------------------------------------------------------------------
+// board mode
+// ---------------------------------------------------------------------------
+
+fn wp_board(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError } {
+    let c = wp_setup()?
+    let scratch = sang.body_scratch(c.rig)
+    let sol_scr = sang.solids_scratch()
+    let base = sang.glb_rigged_scene_pose_clip_named_at(c.scene, "idle", 0.6f32)?
+    let hold = wp_hold(c, mut scratch, mut base)?
+    let mats = wp_materials(c)
+    let head = "board hold: grip="
+    head.push(wp_show3(hold.grip))
+    head.push(" axis=")
+    head.push(wp_show3(hold.axis))
+    head.push(" cap_b=")
+    head.push(wp_show3(hold.cap_b))
+    head.push(" arm_r=")
+    head.push(wp_status_str(hold.r_status))
+    head.push(" arm_l=")
+    head.push(wp_status_str(hold.l_status))
+    wp_print(move head)
+    let sh = ui.Window.open(CELL_W, CELL_H, "weapon-proof", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        wp_print("board: headless opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        wp_print("board: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    // Columns parametrized by the uncorrected tip penetration past the wall
+    // face; one column is exactly +0.40 m.
+    let tips: [f32; 8] = [-0.60f32, -0.40f32, -0.20f32, -0.05f32, 0.10f32, 0.25f32, 0.40f32, 0.55f32]
+    let ci = 0u64
+    while ci < 8u64 {
+        let tip = tips[ci]
+        let wall_face_z = hold.cap_b.z - tip * FWD_Z
+        let d = (wall_face_z - hold.grip.z) * FWD_Z
+        let sc = WPScene {
+            ground_c: math.Vec3.new(0.0f32, c.ground_y - 0.1f32, hold.grip.z + 0.5f32 * FWD_Z),
+            ground_h: math.Vec3.new(6.0f32, 0.1f32, 6.0f32),
+            wall_c: math.Vec3.new(0.0f32, c.ground_y + 1.1f32, wall_face_z + 0.06f32 * FWD_Z),
+            wall_h: math.Vec3.new(1.2f32, 1.1f32, 0.06f32),
+        }
+        let world = wp_world(c, sc)
+        let side = wp_side_cam(c, hold.grip)
+        let top = wp_top_cam(c, hold.grip, wall_face_z)
+        // Without correction.
+        let pose_w = base.clone()
+        let pen_w = wp_capsule_depth(world, mut sol_scr, c, pose_w, hold.weapon)
+        let ang_w = wp_capsule_angle(c, pose_w, hold.weapon)
+        let _ = wp_cell(mut sh, c, sc, pose_w, hold.weapon, side, mats.view_of(), wp_path(outdir, "side_without_", ci))?
+        let _ = wp_cell(mut sh, c, sc, pose_w, hold.weapon, top, mats.view_of(), wp_path(outdir, "top_without_", ci))?
+        // With the full pipeline, blend = 1.
+        let pose_c = base.clone()
+        let _ = sang.feet_solve(c.rig, mut scratch, mut pose_c, world, c.feet, c.pelvis, 0.15f32, 0.25f32, 0.2f32, 1.0f32, 0.0f32)?
+        let state = sang.WeaponState { blend: 1.0f32, ..sang.weapon_state_new() }
+        let (sol, st1) = sang.weapon_solve(c.rig, mut scratch, mut pose_c, world, mut sol_scr, hold.weapon, state)?
+        let _ = st1
+        let _ = sang.hand_solve(c.rig, mut scratch, mut pose_c, world, mut sol_scr, c.r_arm, c.palm_r_local, HAND_RADIUS, c.r_pole)?
+        let _ = sang.hand_solve(c.rig, mut scratch, mut pose_c, world, mut sol_scr, c.l_arm, c.palm_l_local, HAND_RADIUS, c.l_pole)?
+        let pen_c = wp_capsule_depth(world, mut sol_scr, c, pose_c, hold.weapon)
+        let ang_c = wp_capsule_angle(c, pose_c, hold.weapon)
+        let pr_d = wp_palm_dist(c, pose_c, hold.weapon, true)
+        let pl_d = wp_palm_dist(c, pose_c, hold.weapon, false)
+        let _ = wp_cell(mut sh, c, sc, pose_c, hold.weapon, side, mats.view_of(), wp_path(outdir, "side_with_", ci))?
+        let _ = wp_cell(mut sh, c, sc, pose_c, hold.weapon, top, mats.view_of(), wp_path(outdir, "top_with_", ci))?
+        let msg = "board col="
+        msg.push(std.text.show(ci))
+        msg.push(" d=")
+        msg.push(std.text.show(d))
+        msg.push(" tip_past=")
+        msg.push(std.text.show(tip))
+        msg.push(" pen_without=")
+        msg.push(std.text.show(pen_w))
+        msg.push(" mode=")
+        msg.push(wp_mode_str(sol.mode))
+        msg.push(" residual=")
+        msg.push(std.text.show(pen_c))
+        msg.push(" ang_without=")
+        msg.push(std.text.show(ang_w))
+        msg.push(" ang_with=")
+        msg.push(std.text.show(ang_c))
+        msg.push(" palm_r=")
+        msg.push(std.text.show(pr_d))
+        msg.push(" palm_l=")
+        msg.push(std.text.show(pl_d))
+        wp_print(move msg)
+        ci += 1u64
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// walk mode
+// ---------------------------------------------------------------------------
+
+fn wp_translate(mut pose: sang.GlbPose, t: math.Vec3, scene: sang.GlbRiggedScene) {
+    let n = 0u64
+    while n < pose.node_world.len() {
+        let m = pose.node_world[n]
+        m.w_axis = m.w_axis.add(t.extend(0.0f32))
+        pose.node_world[n] = m
+        n += 1u64
+    }
+    let j = 0u64
+    while j < scene.skin_joints.len() {
+        pose.joint_palette[j] = pose.node_world[scene.skin_joints[j]].mul(scene.skin_ibms[j])
+        j += 1u64
+    }
+}
+
+fn wp_clip_index(scene: sang.GlbRiggedScene, name: str) -> u64 {
+    let i = 0u64
+    while i < scene.animations.len() {
+        if scene.animations[i].name == name { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+fn wp_walk(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    let c = wp_setup()?
+    let scratch = sang.body_scratch(c.rig)
+    let sol_scr = sang.solids_scratch()
+    let walk_idx = wp_clip_index(c.scene, "walk")
+    let walk_dur = if walk_idx < c.scene.animations.len() { c.scene.animations[walk_idx].duration } else { 1.0f32 }
+    let pose0 = sang.glb_rigged_scene_pose_clip_at(c.scene, walk_idx, 0.0f32)?
+    let hold0 = wp_hold(c, mut scratch, mut pose0)?
+    let tip0 = -0.45f32
+    let tip1 = 0.45f32
+    let wall_face_z = hold0.cap_b.z - tip0 * FWD_Z
+    let sc = WPScene {
+        ground_c: math.Vec3.new(0.0f32, c.ground_y - 0.1f32, hold0.grip.z + 0.5f32 * FWD_Z),
+        ground_h: math.Vec3.new(6.0f32, 0.1f32, 6.0f32),
+        wall_c: math.Vec3.new(0.0f32, c.ground_y + 1.1f32, wall_face_z + 0.06f32 * FWD_Z),
+        wall_h: math.Vec3.new(2.5f32, 1.1f32, 0.06f32),
+    }
+    let world = wp_world(c, sc)
+    let mats = wp_materials(c)
+    let side = wp_side_cam(c, hold0.grip)
+    let sh = ui.Window.open(CELL_W, CELL_H, "weapon-proof-walk", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        wp_print("walk: headless opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        wp_print("walk: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let state = sang.weapon_state_new()
+    let prev_drop = 0.0f32
+    let angles: Vec<f32> = Vec.with_capacity<f32>(WALK_FRAMES)
+    let log: str = "i tip_past mode blend ang_deg pen\n"
+    let i = 0u64
+    while i < WALK_FRAMES {
+        let t = i.to_f32() / (WALK_FRAMES - 1u64).to_f32()
+        let x_i = -0.6f32 + 1.2f32 * t
+        let tip_i = tip0 + (tip1 - tip0) * t
+        let z_i = (tip_i - tip0) * FWD_Z
+        let pose = sang.glb_rigged_scene_pose_clip_at(c.scene, walk_idx, walk_dur * t)?
+        wp_translate(mut pose, math.Vec3.new(x_i, 0.0f32, z_i), c.scene)
+        let hold = wp_hold(c, mut scratch, mut pose)?
+        let fsol = sang.feet_solve(c.rig, mut scratch, mut pose, world, c.feet, c.pelvis, 0.15f32, 0.25f32, 0.2f32, 1.0f32, prev_drop)?
+        prev_drop = fsol.pelvis_drop
+        let (sol, st1) = sang.weapon_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, hold.weapon, state)?
+        state = sang.weapon_state_step(st1, 0.5f32, 0.12f32)
+        let _ = sang.hand_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, c.r_arm, c.palm_r_local, HAND_RADIUS, c.r_pole)?
+        let _ = sang.hand_solve(c.rig, mut scratch, mut pose, world, mut sol_scr, c.l_arm, c.palm_l_local, HAND_RADIUS, c.l_pole)?
+        let ang = wp_capsule_angle(c, pose, hold.weapon)
+        let pen = wp_capsule_depth(world, mut sol_scr, c, pose, hold.weapon)
+        angles.push(ang)
+        log.push(std.text.show(i))
+        log.push(" ")
+        log.push(std.text.show(tip_i))
+        log.push(" ")
+        log.push(wp_mode_str(sol.mode))
+        log.push(" ")
+        log.push(std.text.show(state.blend))
+        log.push(" ")
+        log.push(std.text.show(ang))
+        log.push(" ")
+        log.push(std.text.show(pen))
+        log.push("\n")
+        let _ = wp_cell(mut sh, c, sc, pose, hold.weapon, side, mats.view_of(), wp_path(outdir, "walk_", i))?
+        i += 1u64
+    }
+    // Statistics on the angle curve.
+    let n = angles.len()
+    let max_delta = 0.0f32
+    let ang_max = 0.0f32
+    let sign_changes = 0u64
+    let prev_v = 0.0f32
+    let have_prev = false
+    let k = 0u64
+    while k < n {
+        if angles[k] > ang_max { ang_max = angles[k] }
+        k += 1u64
+    }
+    let k = 1u64
+    while k < n {
+        let dv = angles[k] - angles[k - 1u64]
+        if std.f32.abs(dv) > max_delta { max_delta = std.f32.abs(dv) }
+        if have_prev {
+            if (prev_v > 0.0f32 && dv < 0.0f32) || (prev_v < 0.0f32 && dv > 0.0f32) {
+                sign_changes += 1u64
+            }
+        }
+        if dv != 0.0f32 {
+            prev_v = dv
+            have_prev = true
+        }
+        k += 1u64
+    }
+    let summary = "walk summary frames="
+    summary.push(std.text.show(n))
+    summary.push(" max_delta_deg=")
+    summary.push(std.text.show(max_delta))
+    summary.push(" sign_changes=")
+    summary.push(std.text.show(sign_changes))
+    summary.push(" ang_max_deg=")
+    summary.push(std.text.show(ang_max))
+    summary.push(" ang_final_deg=")
+    summary.push(std.text.show(angles[n - 1u64]))
+    wp_print(summary.clone())
+    // Files: per-frame log, stats, angle curve SVG.
+    let log_path = outdir.clone()
+    log_path.push("/walk_stats.txt")
+    let contents = log.clone()
+    contents.push(summary)
+    std.sys.Fs.write(log_path, std.bytes.of_str(contents))?
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"220\"><rect width=\"480\" height=\"220\" fill=\"white\"/><polyline fill=\"none\" stroke=\"black\" points=\""
+    let k = 0u64
+    while k < n {
+        let x = 10.0f32 + 460.0f32 * k.to_f32() / (n - 1u64).to_f32()
+        let y = 200.0f32 - 180.0f32 * angles[k] / (ang_max + 0.001f32)
+        svg.push(std.text.show(x))
+        svg.push(",")
+        svg.push(std.text.show(y))
+        svg.push(" ")
+        k += 1u64
+    }
+    svg.push("\"/></svg>")
+    let svg_path = outdir.clone()
+    svg_path.push("/angle_curve.svg")
+    std.sys.Fs.write(svg_path, std.bytes.of_str(svg))?
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 needs { std.sys.Host } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if args.len() > 0u64 { args[0u64] } else { "board" }
+        let outdir = if args.len() > 1u64 { args[1u64] } else { "out/weapon-proof" }
+        let rc = provide { ui.WindowHost, sang.GpuHost } {
+            if mode == "walk" {
+                wp_walk(outdir)?
+            } else {
+                wp_board(outdir)?
+            }
+        }
+        rc
+    }
+}
