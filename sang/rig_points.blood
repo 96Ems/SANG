@@ -1,0 +1,193 @@
+namespace sang
+
+// ============================================================================
+// sang::rig_points — real contact points measured on the mesh skinned to a
+// bone (palm, sole, heel, toe), instead of estimated offsets.
+//
+// Pure CPU, deterministic: same scene + pose give the same f32 bits. A vertex
+// belongs to a bone when that bone is its dominant skin joint (argmax of the
+// four skin weights). Points are returned in the bone local frame of the
+// given pose, ready to be used as FootContact locals or as a hand sphere
+// center. This is a setup-time query (it skins the scene once per call); hot
+// per-frame paths must call it once and reuse the returned locals.
+// ============================================================================
+
+/// Half-band above the lowest bone vertex that defines the sole cluster
+/// (bone-local units).
+pub const RP_SOLE_BAND: f32 = 0.02f32
+/// Half-band around the extreme sole vertices used for heel and toe.
+pub const RP_EDGE_BAND: f32 = 0.01f32
+/// Maximum number of sole vertices scanned for the heel-toe diameter.
+pub const RP_SOLE_SCAN_MAX: u64 = 256u64
+
+/// Real foot contact points measured on the mesh, in the foot bone local
+/// frame. count is 0 when the bone owns no vertex (locals are then ZERO).
+@derive(Copy)
+pub struct FootMeshPoints {
+    pub sole_local: math.Vec3
+    pub heel_local: math.Vec3
+    pub toe_local: math.Vec3
+    pub count: u64
+}
+
+/// Real palm center measured on the mesh, in the hand bone local frame.
+@derive(Copy)
+pub struct PalmMeshPoint {
+    pub center_local: math.Vec3
+    pub count: u64
+}
+
+/// Collects the bone-local positions of the vertices dominated by bone_node
+/// into a fresh buffer. Returns an empty buffer when the bone is not a skin
+/// joint, is out of range, owns no vertex, or has a world matrix that
+/// cannot be inverted.
+priv fn rp_bone_vertices(scene: GlbRiggedScene, pose: GlbPose, bone_node: u64) -> Vec<math.Vec3> fails { GlbError } {
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(64u64)
+    if bone_node >= pose.node_world.len() { return out }
+    let joint = 0u64
+    let found = false
+    let j = 0u64
+    while j < scene.skin_joints.len() {
+        if scene.skin_joints[j] == bone_node {
+            joint = j
+            found = true
+        }
+        j += 1u64
+    }
+    if !found { return out }
+    let inv = match math.Mat4.try_inverse(pose.node_world[bone_node]) {
+        .Some(m) => m,
+        .None => return out,
+    }
+    let skinned = glb_rigged_scene_skin(scene, pose)?
+    let pi = 0u64
+    while pi < scene.primitives.len() {
+        let prim = scene.primitives[pi]
+        let sk = skinned.primitives[pi]
+        let v = 0u64
+        while v < prim.vertex_count {
+            let b = v * 4u64
+            let best = 0u64
+            let best_w = -1.0f32
+            let k = 0u64
+            while k < 4u64 {
+                let w = prim.weights[b + k]
+                if w > best_w {
+                    best_w = w
+                    best = k
+                }
+                k += 1u64
+            }
+            if prim.joints[b + best].to_u64() == joint {
+                out.push(inv.transform_point3(sk.positions[v]))
+            }
+            v += 1u64
+        }
+        pi += 1u64
+    }
+    out
+}
+
+/// Measures the real foot contact points (sole, heel, toe) on the mesh
+/// skinned to foot_node, in the foot bone local frame of pose.
+///
+/// The sole is the centroid of the vertices within RP_SOLE_BAND of the
+/// lowest bone vertex. Heel and toe are the endpoints of the longest chord
+/// of that sole cluster (the foot long axis, rig-agnostic): the toe is the
+/// endpoint farthest from the bone origin (the ankle), the heel the other.
+pub fn foot_mesh_points(scene: GlbRiggedScene, pose: GlbPose, foot_node: u64) -> FootMeshPoints fails { GlbError } {
+    let loc = rp_bone_vertices(scene, pose, foot_node)?
+    let n = loc.len()
+    if n == 0u64 {
+        return FootMeshPoints {
+            sole_local: math.Vec3.ZERO,
+            heel_local: math.Vec3.ZERO,
+            toe_local: math.Vec3.ZERO,
+            count: 0u64,
+        }
+    }
+    let min_y = loc[0u64].y
+    let i = 1u64
+    while i < n {
+        if loc[i].y < min_y { min_y = loc[i].y }
+        i += 1u64
+    }
+    let band = min_y + RP_SOLE_BAND
+    let sx = 0.0f32
+    let sy = 0.0f32
+    let sz = 0.0f32
+    let sole_n = 0u64
+    let i = 0u64
+    while i < n {
+        if loc[i].y <= band {
+            sx += loc[i].x
+            sy += loc[i].y
+            sz += loc[i].z
+            sole_n += 1u64
+        }
+        i += 1u64
+    }
+    let sole_local = if sole_n > 0u64 {
+        let inv_n = 1.0f32 / sole_n.to_f32()
+        math.Vec3.new(sx * inv_n, sy * inv_n, sz * inv_n)
+    } else {
+        loc[0u64]
+    }
+    // Heel-toe: longest chord of the sole cluster (stride-capped scan).
+    let stride = if sole_n > RP_SOLE_SCAN_MAX { sole_n / RP_SOLE_SCAN_MAX + 1u64 } else { 1u64 }
+    let ai = 0u64
+    let bi = 0u64
+    let best_d = -1.0f32
+    let i = 0u64
+    while i < n {
+        if loc[i].y <= band {
+            let j = i + stride
+            while j < n {
+                if loc[j].y <= band {
+                    let d = loc[i].sub(loc[j]).length_sq()
+                    if d > best_d {
+                        best_d = d
+                        ai = i
+                        bi = j
+                    }
+                }
+                j += stride
+            }
+        }
+        i += stride
+    }
+    // The toe is the endpoint farthest from the bone origin (the ankle).
+    let heel_local = if loc[ai].length_sq() >= loc[bi].length_sq() { loc[bi] } else { loc[ai] }
+    let toe_local = if loc[ai].length_sq() >= loc[bi].length_sq() { loc[ai] } else { loc[bi] }
+    FootMeshPoints {
+        sole_local: sole_local,
+        heel_local: heel_local,
+        toe_local: toe_local,
+        count: n,
+    }
+}
+
+/// Measures the real palm center on the mesh skinned to hand_node, in the
+/// hand bone local frame of pose (centroid of the dominated vertices).
+pub fn palm_mesh_point(scene: GlbRiggedScene, pose: GlbPose, hand_node: u64) -> PalmMeshPoint fails { GlbError } {
+    let loc = rp_bone_vertices(scene, pose, hand_node)?
+    let n = loc.len()
+    if n == 0u64 {
+        return PalmMeshPoint { center_local: math.Vec3.ZERO, count: 0u64 }
+    }
+    let sx = 0.0f32
+    let sy = 0.0f32
+    let sz = 0.0f32
+    let i = 0u64
+    while i < n {
+        sx += loc[i].x
+        sy += loc[i].y
+        sz += loc[i].z
+        i += 1u64
+    }
+    let inv_n = 1.0f32 / n.to_f32()
+    PalmMeshPoint {
+        center_local: math.Vec3.new(sx * inv_n, sy * inv_n, sz * inv_n),
+        count: n,
+    }
+}

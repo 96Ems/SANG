@@ -1,0 +1,340 @@
+namespace sang
+
+// ============================================================================
+// sang::debris — visual rigid box debris on top of solids.blood.
+//
+// Pure CPU, deterministic: same inputs give the same f32 bits. Fixed step
+// (DEBRIS_DT = 1/60 s), gravity, contacts of the 8 box corners against the
+// ground and the SolidWorld, impulses with restitution and Coulomb friction,
+// bounded position correction, bounded substepping against tunneling,
+// fast reject (one broadphase sphere query while far from everything),
+// resting freeze (a settled body is held still, never jitters, then falls
+// asleep and costs nothing), lifetime
+// with a caller-read fade factor. No debris-debris contact. Fixed reserve
+// (DEBRIS_CAP); when full, the oldest slot yields its place. Visual only:
+// never reads or writes the game simulation.
+// ============================================================================
+
+pub const DEBRIS_CAP: u64 = 128u64
+pub const DEBRIS_DT: f32 = 0.016666667f32
+pub const DEBRIS_RESTITUTION: f32 = 0.22f32
+/// Impact speed below which the contact is perfectly inelastic (resting
+/// contacts must not micro-bounce, otherwise the body never sleeps).
+pub const DEBRIS_RESTITUTION_MIN: f32 = 0.8f32
+pub const DEBRIS_FRICTION: f32 = 0.55f32
+pub const DEBRIS_CORNER_RADIUS: f32 = 0.01f32
+pub const DEBRIS_MAX_CORRECTION: f32 = 0.02f32
+pub const DEBRIS_CORRECTION_SLOP: f32 = 0.004f32
+pub const DEBRIS_SLEEP_TIME: f32 = 0.40f32
+/// A body in contact this quiet and this shallow is held still (resting):
+/// it never jitters and falls asleep after DEBRIS_SLEEP_TIME.
+pub const DEBRIS_REST_LIN: f32 = 0.05f32
+pub const DEBRIS_REST_ANG: f32 = 0.25f32
+pub const DEBRIS_REST_DEPTH: f32 = 0.012f32
+pub const DEBRIS_LIFE: f32 = 6.0f32
+pub const DEBRIS_FADE_TIME: f32 = 1.5f32
+pub const DEBRIS_DENSITY: f32 = 350.0f32
+pub const DEBRIS_SPAWN_SPIN: f32 = 5.0f32
+pub const DEBRIS_SUBSTEP_MAX: u64 = 8u64
+pub const DEBRIS_SUBSTEP_LEN: f32 = 0.04f32
+pub const DEBRIS_CONTACT_ITER: u64 = 2u64
+/// Below these post-solve speeds, a body in contact is damped hard so
+/// resting micro-rocking cannot sustain a limit cycle that blocks sleep.
+pub const DEBRIS_SETTLE_LIN: f32 = 0.15f32
+pub const DEBRIS_SETTLE_ANG: f32 = 0.6f32
+pub const DEBRIS_SETTLE_DAMP: f32 = 0.5f32
+
+/// One visual rigid box debris. All fields are public so the caller can
+/// read the state for rendering; advance it only through debris_step.
+@derive(Copy)
+pub struct DebrisBody {
+    pub pos: math.Vec3
+    pub rot: math.Quat
+    pub vel: math.Vec3
+    pub ang: math.Vec3
+    pub half: math.Vec3
+    pub inv_mass: f32
+    pub inv_inertia: f32
+    pub sleep_timer: f32
+    pub asleep: bool
+    pub resting: bool
+    pub age: f32
+    pub active: bool
+    pub seed: u64
+}
+
+/// Fixed reserve of debris bodies, the ring cursor and gravity.
+pub struct DebrisWorld {
+    pub bodies: Vec<DebrisBody>
+    pub cursor: u64
+    pub gravity: f32
+    pub time: f32
+}
+
+fn db_next(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+fn db_unit(s: u64) -> f32 {
+    (s >> 40u64).to_f32() / 16777216.0f32
+}
+
+/// Creates the fixed reserve (all slots inactive), gravity -9.81.
+pub fn debris_world_new() -> DebrisWorld {
+    let bodies: Vec<DebrisBody> = Vec.with_capacity<DebrisBody>(DEBRIS_CAP)
+    let i = 0u64
+    while i < DEBRIS_CAP {
+        bodies.push(DebrisBody {
+            pos: math.Vec3.ZERO,
+            rot: math.Quat.IDENTITY,
+            vel: math.Vec3.ZERO,
+            ang: math.Vec3.ZERO,
+            half: math.Vec3.ZERO,
+            inv_mass: 0.0f32,
+            inv_inertia: 0.0f32,
+            sleep_timer: 0.0f32,
+            asleep: false,
+            resting: false,
+            age: 0.0f32,
+            active: false,
+            seed: 0u64,
+        })
+        i += 1u64
+    }
+    DebrisWorld { bodies: bodies, cursor: 0u64, gravity: -9.81f32, time: 0.0f32 }
+}
+
+/// Spawns a debris from its box half extents, world position and orientation,
+/// initial linear velocity and a seed (deterministic initial spin). When the
+/// reserve is full the oldest slot yields its place. Returns the slot index.
+pub fn debris_spawn(mut world: DebrisWorld, half: math.Vec3, pos: math.Vec3, rot: math.Quat, vel: math.Vec3, seed: u64) -> u64 {
+    let slot = world.cursor
+    world.cursor = (world.cursor + 1u64) % DEBRIS_CAP
+    let volume = 8.0f32 * half.x * half.y * half.z
+    let mass = if volume > 0.000001f32 { volume * DEBRIS_DENSITY } else { 1.0f32 }
+    let inertia = mass * (half.x * half.x + half.y * half.y + half.z * half.z) * 0.6666667f32
+    let inv_inertia = if inertia > 0.000001f32 { 1.0f32 / inertia } else { 0.0f32 }
+    let s1 = db_next(seed)
+    let s2 = db_next(s1)
+    let s3 = db_next(s2)
+    let ang = math.Vec3.new(
+        (db_unit(s1) - 0.5f32) * 2.0f32 * DEBRIS_SPAWN_SPIN,
+        (db_unit(s2) - 0.5f32) * 2.0f32 * DEBRIS_SPAWN_SPIN,
+        (db_unit(s3) - 0.5f32) * 2.0f32 * DEBRIS_SPAWN_SPIN,
+    )
+    world.bodies[slot] = DebrisBody {
+        pos: pos,
+        rot: rot.normalize_or_identity(),
+        vel: vel,
+        ang: ang,
+        half: half,
+        inv_mass: 1.0f32 / mass,
+        inv_inertia: inv_inertia,
+        sleep_timer: 0.0f32,
+        asleep: false,
+        resting: false,
+        age: 0.0f32,
+        active: true,
+        seed: seed,
+    }
+    slot
+}
+
+/// World position of corner i (0..8) of the box.
+fn db_corner(b: DebrisBody, i: u64) -> math.Vec3 {
+    let sx = if i % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+    let sy = if (i / 2u64) % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+    let sz = if i < 4u64 { -1.0f32 } else { 1.0f32 }
+    let local = math.Vec3.new(sx * b.half.x, sy * b.half.y, sz * b.half.z)
+    b.pos.add(b.rot.mul_vec3(local))
+}
+
+/// Applies one contact impulse (normal + Coulomb friction) and the bounded
+/// position correction at a corner with the given outward normal and depth.
+fn db_apply_contact(b: DebrisBody, corner: math.Vec3, n: math.Vec3, depth: f32) -> DebrisBody {
+    let r = corner.sub(b.pos)
+    let pen = depth - DEBRIS_CORRECTION_SLOP
+    let corr = if pen > 0.0f32 { std.f32.min(pen, DEBRIS_MAX_CORRECTION) * 0.3f32 } else { 0.0f32 }
+    let pos = b.pos.add(n.scale(corr))
+    let v = b.vel.add(b.ang.cross(r))
+    let vn = v.dot(n)
+    if vn >= 0.0f32 {
+        return DebrisBody { pos: pos, rot: b.rot, vel: b.vel, ang: b.ang, half: b.half, inv_mass: b.inv_mass, inv_inertia: b.inv_inertia, sleep_timer: b.sleep_timer, asleep: b.asleep, resting: b.resting, age: b.age, active: b.active, seed: b.seed }
+    }
+    let rn = r.cross(n)
+    let denom = b.inv_mass + b.inv_inertia * rn.length_sq()
+    let e = if vn < 0.0f32 - DEBRIS_RESTITUTION_MIN { DEBRIS_RESTITUTION } else { 0.0f32 }
+    let jn_raw = (0.0f32 - (1.0f32 + e) * vn) / denom
+    let jn = if jn_raw > 0.0f32 { jn_raw } else { 0.0f32 }
+    let vel = b.vel.add(n.scale(jn * b.inv_mass))
+    let ang = b.ang.add(r.cross(n.scale(jn)).scale(b.inv_inertia))
+    // Coulomb friction on the tangential corner velocity.
+    let v2 = vel.add(ang.cross(r))
+    let vt = v2.sub(n.scale(v2.dot(n)))
+    let vt_len = vt.length()
+    if vt_len <= 0.0001f32 || jn <= 0.0f32 {
+        return DebrisBody { pos: pos, rot: b.rot, vel: vel, ang: ang, half: b.half, inv_mass: b.inv_mass, inv_inertia: b.inv_inertia, sleep_timer: b.sleep_timer, asleep: b.asleep, resting: b.resting, age: b.age, active: b.active, seed: b.seed }
+    }
+    let t = vt.scale(1.0f32 / vt_len)
+    let rt = r.cross(t)
+    let denom_t = b.inv_mass + b.inv_inertia * rt.length_sq()
+    let jt_raw = (0.0f32 - vt_len) / denom_t
+    let jt_max = DEBRIS_FRICTION * jn
+    let jt = if jt_raw < 0.0f32 - jt_max { 0.0f32 - jt_max } else { jt_raw }
+    let vel2 = vel.add(t.scale(jt * b.inv_mass))
+    let ang2 = ang.add(r.cross(t.scale(jt)).scale(b.inv_inertia))
+    DebrisBody { pos: pos, rot: b.rot, vel: vel2, ang: ang2, half: b.half, inv_mass: b.inv_mass, inv_inertia: b.inv_inertia, sleep_timer: b.sleep_timer, asleep: b.asleep, resting: b.resting, age: b.age, active: b.active, seed: b.seed }
+}
+
+/// Resolves the corner contacts of one body (bounded iterations).
+/// Returns the body, whether any contact fired, and the deepest contact.
+fn db_contacts(mut b: DebrisBody, world: SolidWorld, mut scratch: SolidsScratch) -> (DebrisBody, bool, f32) {
+    let hit = false
+    let max_depth = 0.0f32
+    let it = 0u64
+    while it < DEBRIS_CONTACT_ITER {
+        let i = 0u64
+        while i < 8u64 {
+            let corner = db_corner(b, i)
+            // Only surfaces at or barely above the corner count as ground: a
+            // box top higher than the skin must not teleport the debris on top
+            // of it (the side contact is handled by sphere_contact_world).
+            let g = ground_height_at(world, corner.x, corner.z, corner.y + DEBRIS_CORNER_RADIUS)
+            if corner.y - DEBRIS_CORNER_RADIUS < g {
+                hit = true
+                let d = g - (corner.y - DEBRIS_CORNER_RADIUS)
+                if d > max_depth { max_depth = d }
+                b = db_apply_contact(b, corner, math.Vec3.Y, d)
+            }
+            match sphere_contact_world(world, mut scratch, corner, DEBRIS_CORNER_RADIUS) {
+                .Some(ct) => {
+                    hit = true
+                    if ct.depth > max_depth { max_depth = ct.depth }
+                    b = db_apply_contact(b, corner, ct.normal, ct.depth)
+                },
+                .None => {},
+            }
+            i += 1u64
+        }
+        it += 1u64
+    }
+    (b, hit, max_depth)
+}
+
+/// Advances one active, awake body by dt with bounded substepping.
+/// A resting body is frozen exactly (no gravity, no integration, no contact
+/// queries): it never jitters and falls asleep after DEBRIS_SLEEP_TIME.
+fn db_step_body(mut b: DebrisBody, world: SolidWorld, mut scratch: SolidsScratch, dt: f32, gravity: f32) -> DebrisBody {
+    let r_max = b.half.length()
+    let speed = b.vel.length() + b.ang.length() * r_max
+    let raw = speed * dt / DEBRIS_SUBSTEP_LEN
+    let n_raw = raw.floor().to_u64() + 1u64
+    let n_sub = if n_raw < 1u64 { 1u64 } else { if n_raw > DEBRIS_SUBSTEP_MAX { DEBRIS_SUBSTEP_MAX } else { n_raw } }
+    let h = dt / n_sub.to_f32()
+    let s = 0u64
+    while s < n_sub {
+        if b.resting {
+            b.sleep_timer = b.sleep_timer + h
+            if b.sleep_timer >= DEBRIS_SLEEP_TIME {
+                b.asleep = true
+            }
+        } else {
+            b.vel = b.vel.add(math.Vec3.new(0.0f32, gravity * h, 0.0f32))
+            b.pos = b.pos.add(b.vel.scale(h))
+            b.rot = math.Quat.integrate(b.rot, b.ang, h).normalize_or_identity()
+            // Fast reject: far from the ground plane and from every solid,
+            // one broadphase sphere query replaces the 8 corner queries.
+            // Exact: any corner contact implies a solid point within
+            // r_max + skin of the center, inside the broadphase radius.
+            let skin = DEBRIS_CORNER_RADIUS
+            let far_ground = b.pos.y - r_max - skin >= world.ground_y
+            let broad = r_max + skin + 0.002f32
+            let near_solid = match sphere_contact_world(world, mut scratch, b.pos, broad) {
+                .Some(ct) => { let _ = ct; true },
+                .None => false,
+            }
+            if far_ground && !near_solid {
+                b.sleep_timer = 0.0f32
+            } else {
+            let (b2, hit, max_depth) = db_contacts(mut b, world, mut scratch)
+            b = b2
+            if hit && max_depth <= DEBRIS_REST_DEPTH && b.vel.length() < DEBRIS_REST_LIN && b.ang.length() < DEBRIS_REST_ANG {
+                // Settled: freeze exactly so the resting debris never jitters.
+                b.resting = true
+                b.vel = math.Vec3.ZERO
+                b.ang = math.Vec3.ZERO
+                b.sleep_timer = b.sleep_timer + h
+            } else {
+                b.sleep_timer = 0.0f32
+                // Settle damping: a slow body in contact loses half its
+                // remaining motion each substep so rocking decays.
+                if hit && b.vel.length() < DEBRIS_SETTLE_LIN && b.ang.length() < DEBRIS_SETTLE_ANG {
+                    b.vel = b.vel.scale(DEBRIS_SETTLE_DAMP)
+                    b.ang = b.ang.scale(DEBRIS_SETTLE_DAMP)
+                }
+            }
+            }
+        }
+        s += 1u64
+    }
+    b
+}
+
+/// Advances every active body by one fixed step. Sleeping bodies only age
+/// (they are frozen exactly and cost almost nothing); a body whose lifetime
+/// is over frees its slot.
+pub fn debris_step(mut world: DebrisWorld, solids: SolidWorld, mut scratch: SolidsScratch) -> () {
+    world.time = world.time + DEBRIS_DT
+    let i = 0u64
+    while i < DEBRIS_CAP {
+        let b = world.bodies[i]
+        if b.active {
+            if b.asleep {
+                let aged = DebrisBody { age: b.age + DEBRIS_DT, ..b }
+                world.bodies[i] = if aged.age >= DEBRIS_LIFE { DebrisBody { active: false, ..aged } } else { aged }
+            } else {
+                let stepped = db_step_body(mut b, solids, mut scratch, DEBRIS_DT, world.gravity)
+                let aged = DebrisBody { age: stepped.age + DEBRIS_DT, ..stepped }
+                world.bodies[i] = if aged.age >= DEBRIS_LIFE { DebrisBody { active: false, ..aged } } else { aged }
+            }
+        }
+        i += 1u64
+    }
+    ()
+}
+
+/// Number of active (spawned, not yet expired) bodies.
+pub fn debris_active_count(world: DebrisWorld) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < DEBRIS_CAP {
+        if world.bodies[i].active { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Reads one slot (None when out of range).
+pub fn debris_body(world: DebrisWorld, slot: u64) -> Option<DebrisBody> {
+    if slot >= DEBRIS_CAP { return Option.None }
+    Option.Some(world.bodies[slot])
+}
+
+/// World matrix (rotation + translation, unit scale) of a body for rendering.
+pub fn debris_matrix(b: DebrisBody) -> math.Mat4 {
+    let m = b.rot.to_mat4()
+    m.w_axis = math.Vec4.new(b.pos.x, b.pos.y, b.pos.z, 1.0f32)
+    m
+}
+
+/// Fade factor for the caller: 1 while young, ramping to 0 over the last
+/// DEBRIS_FADE_TIME seconds of life; 0 when the slot is inactive.
+pub fn debris_fade(b: DebrisBody) -> f32 {
+    if !b.active { return 0.0f32 }
+    let remaining = DEBRIS_LIFE - b.age
+    if remaining >= DEBRIS_FADE_TIME { return 1.0f32 }
+    if remaining <= 0.0f32 { return 0.0f32 }
+    remaining / DEBRIS_FADE_TIME
+}
