@@ -243,6 +243,19 @@ bool     ui_win_clamp_rect_to_work(
 );
 // Maps a Win32 VK_* virtual-key code to a UI_KEY_* wire code (else 0).
 int32_t  ui_win_vk_to_key(uint32_t vk);
+// Pure key translation (win/key_win.c), lot 5 fix: the Linux host contract
+// (shell_linux.c key_down_sym_repeat / key_up) reproduced exactly, drivable without a
+// window against the shared US/FR table (vendor/ui/key_events_table.h). Press: named
+// key -> one UI_EV_KEY; Ctrl/Win chord -> one UI_EV_KEY with the lowercased active-layout
+// character; any other key -> 0 events (its single UI_EV_TEXT arrives from WM_CHAR).
+// Release: one UI_EV_KEY_UP with a = the same identity as the press (named code,
+// modifier xkb code, or the lowercased layout character remembered at press) and b =
+// the hardware scan code. Answers the number of events written to out (0 or 1).
+uint32_t ui_win_key_events(uint32_t vk, uint32_t scan, uint32_t mods, bool chord, bool is_up,
+                           uint32_t layout_ch, int32_t stored_ch, HostEvent *out, uint64_t ts);
+// The character the active layout produces for this key right now (dead keys included;
+// 0 when the key types nothing at all). Never mutates the keyboard state.
+uint32_t win_layout_char(uint32_t vk, uint32_t scan);
 // Returns UI_MOD_REPEAT when WM_KEYDOWN/WM_CHAR lParam has bit 30 (previous state down) set
 // and bit 31 (transition state / released) clear; 0 otherwise.
 uint32_t ui_win_repeat_mod(uint64_t lparam_bits);
