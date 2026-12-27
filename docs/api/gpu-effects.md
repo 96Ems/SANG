@@ -72,7 +72,7 @@ emissive flats; bloom is not enabled by default — the A/B captures above
 justify the rendering, but the default stays OFF to preserve byte-for-byte
 non-regression of existing gates.
 
-## Textures / UV PBR baseColor — `glb_texture.blood`, `gpu_tex.blood`, `gpu_textures.c`, `gpu_renderer.c`, `viewer/tex_load.blood`
+## Textures / UV PBR baseColor — `glb_texture.blood`, `tex_image.blood`, `gpu_tex.blood`, `gpu_renderer.c`, `viewer/tex_load.blood`
 
 REAL sampling of embedded GLB `baseColorTexture` (PNG + JPEG), `TEXCOORD_0`
 UVs really read, exact sRGB conversion, full mipmap chain, integration
@@ -112,15 +112,19 @@ by the rigged loader; not promised elsewhere).
   variant of `glb_load_scene` (the viewer never textures the static path).
 - `sang/glb_texture.blood`: validated image/texture/sampler resolution —
   see API table below.
-- `sang/gpu_textures.c`: REAL PNG decoding (simplified libpng API) and
-  JPEG (libjpeg `jpeg_mem_src`, handles CesiumMan progressive SOF2 via
-  setjmp handler); exact sRGB<->linear conversion (internal double, clamp
-  [0,1], IEC 61966-2-1); COMPLETE box 2x2 mipmap chain **in linear space**
-  (clamped edges, half-up rounding `floor(x*255+0.5)`). Validated
-  byte-identical to ImageMagick on the 4 embedded images and to an
-  independent Python f64 reference on all levels.
-- `sang/gpu_tex.blood`: typed wrappers over the `GpuHost` FFI service
-  (codes `GPU_TEX_ERR_*` 1..8, formats `GPU_TEX_FMT_PNG/JPEG`).
+- `sang/tex_image.blood`: PNG and JPEG decoding in pure Blood (package
+  `image`, progressive JPEG included), without GPU nor FFI; exact
+  sRGB<->linear conversion (internal f64, clamp [0,1], IEC 61966-2-1);
+  COMPLETE box 2x2 mipmap chain **in linear space** (clamped edges, half-up
+  rounding `floor(x*255+0.5)`). Bytes identical to the former
+  libpng/libjpeg-turbo path, pinned by digests in `tex_image_tests.blood`.
+  Two differences, both wanted: 16-bit PNGs are read as sRGB (glTF) and no
+  longer as linear light, and a truncated or corrupt JPEG is refused where
+  libjpeg filled the missing part with gray. Codes `GPU_TEX_ERR_*` 1..8,
+  formats `GPU_TEX_FMT_PNG/JPEG`.
+- `sang/gpu_tex.blood`: upload and lifecycle. `gpu_upload_texture` hands the
+  packed chain to the renderer in ONE call; C keeps a copy and creates the
+  GPU objects.
 - `sang/gpu_skin.blood`: `GpuModelData` carries `mat_gltf_textures`
   (key = glTF index + 1, 0 = none), `mat_slots`, `slot_textures`;
   **explicit UV policy per build**: HISTORICAL builders
@@ -237,11 +241,6 @@ by the rigged loader; not promised elsewhere).
   OFF-frame captures bit-identical between themselves and different from
   always-ON — the OFF frame is truly untextured, no silent fallback.
   `last_error=0` at every frame of proof modes.
-- **Dead JPEG feature test**: `#if defined(JCS_EXT_RGBA)` was dead
-  (`JCS_EXT_RGBA` is an enum, not a macro). Replaced by `#ifdef
-  JCS_EXTENSIONS` (portable libjpeg-turbo macro); decoding remains
-  byte-identical to ImageMagick on the 4 images (CesiumMan progressive
-  JPEG included).
 - **Debug readback out of capacity**: `sang_gpu_debug_read_model_tex_slots`
   incremented `n` even when the write was skipped (-> `n > out_cap`,
   `out[64]` read / Blood trap with >= 64 materials). Fixed on both sides:
@@ -253,10 +252,8 @@ by the rigged loader; not promised elsewhere).
 - **Bind group XOR key collision**: `config_version ^ (tex_generation<<8) ^
   (material_count<<20)` collided (overlapping fields). Replaced by three
   separately compared fields.
-- **Memory ceiling BEFORE allocation**: `SANG_TEX_MAX_DIM = 4096` (was
-  16384 -> ~1 GiB malloc before check) + `SANG_TEX_MAX_LEVEL0_BYTES =
-  64 MiB`, verified at PROBE (PNG and JPEG) then re-verified in
-  `sang_gpu_upload_texture` before the level-0 malloc. 4096x4096 = 64 MiB
+- **Memory ceiling BEFORE allocation**: `TEX_MAX_DIM = 4096`, verified at
+  PROBE (PNG and JPEG) before anything is allocated. 4096x4096 = 64 MiB
   exactly remains ACCEPTED (inclusive limit). Tests: 8192x8192 and 4097x1
   probes -> `DIM` 6; 4096x4096 probe -> OK; giant upload -> id 0 + error
   13 without consuming a slot; end-to-end: 8192x8192 fixture -> exit 1
@@ -276,9 +273,6 @@ by the rigged loader; not promised elsewhere).
   factor-only path (without baseColorTexture) is unchanged; versioned
   OPAQUE assets pass. Tests + end-to-end proof (MASK fixture -> exit 1 +
   explicit message).
-- **Build contract**: libpng, libjpeg-turbo and zlib are required at LINK
-  time even with textures OFF (libs `"jpeg", "png", "z"` of the sang
-  package; the `optional=` variant does not work for system libs).
 - **Leak on partial textured G-buffer pipeline failure**:
   `sang_gpu_ensure_gbuf_tex_pipelines` assigned `r1_gbuf_tex_pipeline` /
   `r2_gbuf_tex_pipeline` directly; if R1 succeeded and R2 failed, the R1
@@ -294,10 +288,6 @@ by the rigged loader; not promised elsewhere).
   bad-texcoord fixtures OFF -> exit 0 + PNG **bit-identical to the
   original OFF goblin and the real pre-textures binary**, ON -> exit 1 +
   explicit message + no PNG.
-- **Defensive JPEG check**: after `jpeg_start_decompress`,
-  `cinfo.output_components == 4` required in the `JCS_EXTENSIONS` path
-  (and == 3 in the RGB + expansion path) before any write — explicit
-  `SANG_TEX_ERR_JPEG` error otherwise, never out-of-format writes.
 
 ### Honest limits
 

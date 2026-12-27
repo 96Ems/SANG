@@ -581,7 +581,7 @@ module documents in this directory.
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)
 
-## Gpu Tex — gpu_tex.blood
+## Tex Image — tex_image.blood
 
 - GPU_TEX_OK (const)
 - GPU_TEX_ERR_ARG (const)
@@ -603,6 +603,9 @@ module documents in this directory.
 - gpu_tex_mip_next_dims (fn)
 - gpu_tex_generate_mip (fn)
 - gpu_tex_generate_mip_chain (fn)
+
+## Gpu Tex — gpu_tex.blood
+
 - GPU_ERR_TEX (const)
 - GPU_ERR_TEX_SLOTS (const)
 - GPU_ERR_TEX_STATE (const)

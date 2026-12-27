@@ -126,9 +126,9 @@ guide from empty directory to animated model.
 - **Linux x86-64** with Wayland or XCB
 - **Vulkan** driver
 - **wgpu-native** 29.0.1.1 (`libwgpu_native.so`)
-- **Clang** (C23) for FFI C sources
+- **Clang** 19 or later (C23, `#embed`) for FFI C sources
 - **ALSA** development files (audio)
-- **libjpeg, libpng, zlib** (texture decoding)
+- **libvorbis** development files (OGG music)
 
 ## Installation as a dependency
 
@@ -139,6 +139,7 @@ Workspace {
     members: [
         "my_game",
         "path/to/sang/sang",
+        "path/to/sang/vendor/image",
         "path/to/sang/vendor/math",
         "path/to/sang/vendor/ui",
     ]

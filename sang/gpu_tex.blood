@@ -1,157 +1,10 @@
 namespace sang
 
 // ============================================================================
-// sang::gpu_tex — R6 "textures/UV PBR": REAL decoding of PNG /
-// JPEG embedded in GLBs, exact sRGB conversion and generation of
-// mipmaps. Decoding functions live in sang/gpu_textures.c (libpng +
-// system libjpeg) and are PURE on C side: no GPU device is required, the
-// Blood tests call them via `provide { sang.GpuHost }`.
-//
-// Contracts (mirror of tests and Python reference of the proof script):
-//   - decoded output: RGBA8, sRGB bytes as stored in the file;
-//     sRGB->linear conversion at sampling is done by the format
-//     WGPU RGBA8UnormSrgb (hardware), not by these functions;
-//   - srgb_to_linear / linear_to_srgb : piecewise IEC 61966-2-1 exact,
-//     domain [0,1] (out-of-domain clamped), internal computation in double;
-//   - mipmaps: full chain down to 1×1, 2×2 box in LINEAR space
-//     (edges replicated by clamp), half-up rounding floor(x*255+0.5).
-//
-// Error codes (C function return, 0 = success):
-//   1 ARG (pointeurs/longueurs invalides), 2 FORMAT (magic ni PNG ni JPEG),
-//   3 PNG (libpng failure), 4 JPEG (libjpeg failure), 5 CAP (buffer too small,
-//   dimensions read back in out_info), 6 DIM (invalid/overflow dimensions),
-//   7 MEMORY, 8 MIME (detected magic != declared format).
+// sang::gpu_tex — textures on the GPU side: upload, lifecycle, slots, debug.
+// Decoding, sRGB and mipmaps are in `tex_image.blood`; the renderer receives
+// finished levels and never sees a PNG or a JPEG.
 // ============================================================================
-
-pub const GPU_TEX_OK: u64 = 0u64
-pub const GPU_TEX_ERR_ARG: u64 = 1u64
-pub const GPU_TEX_ERR_FORMAT: u64 = 2u64
-pub const GPU_TEX_ERR_PNG: u64 = 3u64
-pub const GPU_TEX_ERR_JPEG: u64 = 4u64
-pub const GPU_TEX_ERR_CAP: u64 = 5u64
-pub const GPU_TEX_ERR_DIM: u64 = 6u64
-pub const GPU_TEX_ERR_MEMORY: u64 = 7u64
-pub const GPU_TEX_ERR_MIME: u64 = 8u64
-
-pub const GPU_TEX_FMT_PNG: u64 = 1u64
-pub const GPU_TEX_FMT_JPEG: u64 = 2u64
-
-/// Decoded image: dimensions, detected format and RGBA8 pixels (encoded sRGB,
-/// alpha 255 if the file has none).
-pub struct GpuTexImage {
-    pub width: u64
-    pub height: u64
-    pub format: u64
-    pub rgba: Vec<u8>
-}
-
-/// Probes headers WITHOUT full decoding. Returns (width, height, format)
-/// ou .Err(code) — 2 = magic inconnu, 6 = dimensions invalides.
-pub fn gpu_tex_probe(bytes: [u8]) -> Result<(u64, u64, u64), u64> needs { GpuHost } {
-    let info = std.buf.filled<u64>(4u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut info, 0u64, 4u64)
-    let rc = GpuHost.tex_probe(bytes, mut sl)
-    if rc != GPU_TEX_OK {
-        return Result.Err { error: rc }
-    }
-    Result.Ok { value: (info[0u64], info[1u64], info[2u64]) }
-}
-
-/// Decodes a PNG or JPEG image (detected magic) to RGBA8.
-/// `declared_format`: 0 = no check, GPU_TEX_FMT_PNG / GPU_TEX_FMT_JPEG
-/// = require this format (GPU_TEX_ERR_MIME error if magic differs — check
-/// of the mimeType declared in the glTF JSON). Returns the image or .Err(code).
-pub fn gpu_tex_decode(bytes: [u8], declared_format: u64) -> Result<GpuTexImage, u64> needs { GpuHost } {
-    let probed = gpu_tex_probe(bytes)
-    match probed {
-        .Err(code) => Result.Err { error: code },
-        .Ok(dims) => {
-            let need = dims.0 * dims.1 * 4u64
-            let rgba = std.bytes.Bytes.zeroed(need)
-            let rgba_sl: [u8] = rgba.slice_mut(0u64, need)
-            let info = std.buf.filled<u64>(4u64, 0u64)
-            let info_sl: [u64] = std.buf.slice_mut<u64>(mut info, 0u64, 4u64)
-            let rc = GpuHost.tex_decode(bytes, mut rgba_sl, declared_format, mut info_sl)
-            if rc != GPU_TEX_OK {
-                return Result.Err { error: rc }
-            }
-            Result.Ok { value: GpuTexImage {
-                width: info[0u64],
-                height: info[1u64],
-                format: info[2u64],
-                rgba: rgba.into_vec(),
-            } }
-        },
-    }
-}
-
-/// sRGB → linear conversion (exact piecewise, domain [0,1] clamped).
-pub fn gpu_tex_srgb_to_linear(c: f32) -> f32 needs { GpuHost } {
-    GpuHost.tex_srgb_to_linear(c)
-}
-
-/// Linear → sRGB conversion (exact piecewise, domain [0,1] clamped).
-pub fn gpu_tex_linear_to_srgb(c: f32) -> f32 needs { GpuHost } {
-    GpuHost.tex_linear_to_srgb(c)
-}
-
-/// Number of levels of the complete mipmap chain (level 0 included):
-/// division by two (floor, min 1 per axis) until 1x1. 0 if w or h is zero.
-pub fn gpu_tex_mip_levels(w: u64, h: u64) -> u64 needs { GpuHost } {
-    GpuHost.tex_mip_levels(w, h)
-}
-
-/// Dimensions of the next mip level (floor, min 1 per axis).
-pub fn gpu_tex_mip_next_dims(w: u64, h: u64) -> (u64, u64) needs { GpuHost } {
-    let out = std.buf.filled<u64>(2u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 2u64)
-    let _ = GpuHost.tex_mip_next_dims(w, h, mut sl)
-    (out[0u64], out[1u64])
-}
-
-/// Generates ONE mip level from the parent level `src` (RGBA8 sRGB,
-/// src_w * src_h). Returns the bytes of the next level (dims = mip_next_dims)
-/// or .Err(code). 2×2 box filtering in linear space, clamped edges,
-/// half-up rounding — exact contract documented in gpu_textures.c.
-pub fn gpu_tex_generate_mip(src: [u8], src_w: u64, src_h: u64) -> Result<Vec<u8>, u64> needs { GpuHost } {
-    if src_w == 0u64 || src_h == 0u64 {
-        return Result.Err { error: GPU_TEX_ERR_ARG }
-    }
-    let dims = gpu_tex_mip_next_dims(src_w, src_h)
-    let need = dims.0 * dims.1 * 4u64
-    let dst = std.bytes.Bytes.zeroed(need)
-    let dst_sl: [u8] = dst.slice_mut(0u64, need)
-    let rc = GpuHost.tex_generate_mip(src, src_w, src_h, mut dst_sl)
-    if rc != GPU_TEX_OK {
-        return Result.Err { error: rc }
-    }
-    Result.Ok { value: dst.into_vec() }
-}
-
-/// Generates the COMPLETE mipmap chain of a decoded image: returns the list
-/// of levels (level 0 = image rgba, then each generated level).
-/// .Err(code) if a generation fails.
-pub fn gpu_tex_generate_mip_chain(img: GpuTexImage) -> Result<Vec<Vec<u8>>, u64> needs { GpuHost } {
-    let levels = gpu_tex_mip_levels(img.width, img.height)
-    let chain: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(levels)
-    chain.push(img.rgba.clone())
-    let cur_w = img.width
-    let cur_h = img.height
-    for _ in 1..levels {
-        let prev = chain[chain.len() - 1u64]
-        let next = gpu_tex_generate_mip(prev.view_of(), cur_w, cur_h)
-        match next {
-            .Err(code) => return Result.Err { error: code },
-            .Ok(bytes) => {
-                chain.push(bytes)
-                let d = gpu_tex_mip_next_dims(cur_w, cur_h)
-                cur_w = d.0
-                cur_h = d.1
-            },
-        }
-    }
-    Result.Ok { value: chain }
-}
 
 // ---------------------------------------------------------------------------
 // R6 — GPU textures (upload, lifecycle, debug without GPU)
@@ -183,17 +36,23 @@ pub struct GpuTexInfo {
     pub generation: u64
 }
 
-/// Uploads a GPU texture from the bytes of an embedded PNG/JPEG image.
-/// The C side REALLY decodes (libpng/libjpeg), generates the mipmap chain
-/// COMPLETE in linear space and keeps CPU copies; GPU objects
-/// (RGBA8UnormSrgb texture + view + sampler mapped from glTF params)
-/// are created lazily at pre-pass. `declared_format` controls the
+/// Uploads a GPU texture from the bytes of an embedded PNG/JPEG image:
+/// decodes it, builds the COMPLETE mipmap chain in linear space and hands all
+/// levels to the renderer in one call. The renderer keeps a CPU copy and
+/// creates the GPU objects (RGBA8UnormSrgb texture + view + sampler mapped
+/// from glTF params) lazily at pre-pass. `declared_format` controls the
 /// magic vs declared mimeType (GPU_TEX_FMT_PNG / GPU_TEX_FMT_JPEG, or 0 for
 /// no check). Returns the GENERATIONAL id ((generation << 8) | (slot+1))
-/// or 0 on error (gpu_last_error: 13 = decoding/format, 15 = argument,
+/// or 0 on error (gpu_last_error: 2 = invalid sampler, 13 = decoding/format,
 /// 14 = no more free slot).
 pub fn gpu_upload_texture(bytes: [u8], declared_format: u64, sampler: GlbSamplerInfo) -> u64 needs { GpuHost } {
-    GpuHost.upload_texture(bytes, declared_format, sampler.mag_filter, sampler.min_filter, sampler.wrap_s, sampler.wrap_t)
+    // A refused image goes through as an empty chain: the renderer owns
+    // gpu_last_error and reports 13 after checking the sampler and the slots.
+    let (w, h, format, chain) = match move gpu_tex_decode(bytes, declared_format) {
+        .Ok(img) => (img.width, img.height, img.format, tex_packed_chain(move img)),
+        .Err(_) => (0u64, 0u64, 0u64, Vec.with_capacity<u8>(0u64)),
+    }
+    GpuHost.upload_texture(chain.view_of(), w, h, format, sampler.mag_filter, sampler.min_filter, sampler.wrap_s, sampler.wrap_t)
 }
 
 /// Frees a texture (CPU copies + GPU objects). False if unknown/stale id.

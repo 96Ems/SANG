@@ -261,7 +261,7 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
 ## Textures / baseColor UVs
 
 Opt-in, disabled by default: samples embedded GLB `baseColorTexture`
-(PNG/JPEG decoded by `gpu_textures.c` via libpng/libjpeg, full mipmaps in
+(PNG/JPEG decoded in Blood by `tex_image.blood`, full mipmaps in
 linear space, `RGBA8UnormSrgb`) with real `TEXCOORD_0` UVs.
 
 ```blood

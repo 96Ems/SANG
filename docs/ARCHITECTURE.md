@@ -31,10 +31,10 @@ the window, and the game state.
 |  debug, interaction,       |  metrics, input aggregation
 |  hdr_loop, hdr_math        |  HDR loop helpers
 +---------------------------+
-|  FFI C sources             |  gpu_renderer.c, gpu_textures.c,
-|  (sang/*.c)                |  audio_device.c, audio_mixer.c
+|  FFI C sources             |  gpu_renderer.c, audio_device.c,
+|  (sang/*.c)                |  audio_mixer.c, ogg_vorbis.c
 +---------------------------+
-|  Vendored dependencies     |  math, ui, abi, verify (vendor/)
+|  Vendored dependencies     |  image, math, ui, abi, verify (vendor/)
 +---------------------------+
 |  Host platform             |  Linux, Wayland/XCB, Vulkan,
 |                            |  wgpu-native, ALSA
@@ -80,16 +80,16 @@ Blood via FFI:
 | C file | Role | FFI symbols |
 |---|---|---|
 | `gpu_renderer.c` | GPU 3D pipeline (wgpu-native) | `sang_gpu_*` |
-| `gpu_textures.c` | Texture upload, mipmap generation | `sang_gpu_*` |
 | `audio_device.c` | ALSA audio output | `sang_audio_*` |
 | `audio_mixer.c` | 32-voice software mixer | `sang_audio_*` |
+| `ogg_vorbis.c` | OGG/Vorbis decoding (libvorbisfile) | `sang_ogg_*` |
 
 The FFI boundary is declared in `sang/package.blood`. The sandbox is
 not disabled; C sources are compiled with the workspace's compiler
 wrapper (`tools/wgpu-cc`).
 
 All game-facing logic — simulation, cameras, GLB parsing, scene
-graph, animation sampling — is pure Blood. C is used only where
+graph, animation sampling, texture decoding and mipmaps — is pure Blood. C is used only where
 direct hardware access (GPU, audio device) requires it.
 
 ## Workspace layout

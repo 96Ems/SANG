@@ -58,5 +58,15 @@ Directive project's engine spike.
 - 2D collisions on the XZ plane and procedural terrain generation.
 - Demo viewer with headless PNG capture.
 
+### Changed
+- Textures are decoded in Blood (`tex_image.blood`, vendored `image` package):
+  `gpu_textures.c`, libpng, libjpeg and zlib are gone. Same bytes, faster
+  decoding and mipmaps, no system library to install. `gpu_tex_probe`,
+  `gpu_tex_decode` and the sRGB/mipmap functions no longer need `GpuHost`.
+  16-bit PNGs are now read as sRGB, CMYK JPEGs are accepted, and a truncated
+  JPEG is refused instead of being completed with gray.
+  **To upgrade**: add `vendor/sang/vendor/image` to the members of your
+  `workspace.blood`.
+
 ### Platform
 - Linux x86-64, Wayland/XCB, Vulkan (wgpu-native 29.0.1.1).

@@ -1,0 +1,299 @@
+namespace sang
+
+// ============================================================================
+// sang::tex_image — PNG/JPEG decoding, exact sRGB conversion and mipmaps.
+// Pure Blood, without GPU: `gpu_tex.blood` hands the finished levels to the
+// renderer. Entropy decoding comes from Blood's `image` package.
+//
+// Contracts:
+//   - decoded output: RGBA8, sRGB bytes as stored in the file. gAMA and iCCP
+//     are ignored, as glTF requires; 16-bit samples keep their high byte.
+//     The sRGB->linear conversion at sampling belongs to RGBA8UnormSrgb;
+//   - srgb_to_linear / linear_to_srgb: exact IEC 61966-2-1 piecewise,
+//     domain [0,1] (out-of-domain clamped), internal computation in f64;
+//   - mipmaps: full chain down to 1x1, 2x2 box in LINEAR space (edges
+//     replicated by clamp), half-up rounding floor(x*255+0.5);
+//   - a truncated or corrupt file is refused, never half decoded.
+// ============================================================================
+
+pub const GPU_TEX_OK: u64 = 0u64
+/// Empty input, zero dimensions or a length that does not match them.
+pub const GPU_TEX_ERR_ARG: u64 = 1u64
+/// The magic is neither PNG nor JPEG.
+pub const GPU_TEX_ERR_FORMAT: u64 = 2u64
+/// The PNG is corrupt or truncated.
+pub const GPU_TEX_ERR_PNG: u64 = 3u64
+/// The JPEG is corrupt, truncated or of an unsupported kind.
+pub const GPU_TEX_ERR_JPEG: u64 = 4u64
+/// Output too small. No longer produced: outputs are allocated here.
+pub const GPU_TEX_ERR_CAP: u64 = 5u64
+/// Invalid header, or dimensions beyond the ceilings.
+pub const GPU_TEX_ERR_DIM: u64 = 6u64
+/// Allocation refused. No longer produced: Blood stops the program instead.
+pub const GPU_TEX_ERR_MEMORY: u64 = 7u64
+/// The magic differs from the declared format.
+pub const GPU_TEX_ERR_MIME: u64 = 8u64
+
+pub const GPU_TEX_FMT_PNG: u64 = 1u64
+pub const GPU_TEX_FMT_JPEG: u64 = 2u64
+
+/// Largest accepted side. 4096x4096 in RGBA8 is exactly 64 MiB, so this also
+/// bounds level 0, before any allocation; the full chain adds a third.
+const TEX_MAX_DIM: u64 = 4096u64
+
+/// Decoded image: dimensions, detected format and RGBA8 pixels (encoded sRGB,
+/// alpha 255 if the file has none).
+pub struct GpuTexImage {
+    pub width: u64
+    pub height: u64
+    pub format: u64
+    pub rgba: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Headers
+// ---------------------------------------------------------------------------
+
+/// Format from the magic; 0 if it is neither PNG nor JPEG.
+fn tex_sniff(bytes: [u8]) -> u64 {
+    if bytes.len() >= 8u64
+        && bytes[0u64] == 0x89u8 && bytes[1u64] == 0x50u8 && bytes[2u64] == 0x4Eu8 && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8 && bytes[5u64] == 0x0Au8 && bytes[6u64] == 0x1Au8 && bytes[7u64] == 0x0Au8
+    {
+        return GPU_TEX_FMT_PNG
+    }
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8 {
+        return GPU_TEX_FMT_JPEG
+    }
+    0u64
+}
+
+fn tex_u16_be(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 256u64 + bytes[at + 1u64].to_u64()
+}
+
+/// Dimensions if both are within the ceilings.
+fn tex_checked_dims(w: u64, h: u64) -> Option<(u64, u64)> {
+    if w == 0u64 || h == 0u64 || w > TEX_MAX_DIM || h > TEX_MAX_DIM { return .None }
+    .Some((w, h))
+}
+
+/// PNG dimensions: IHDR sits at a fixed offset and is 13 bytes long.
+fn tex_png_dims(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 33u64 { return .None }
+    if tex_u16_be(bytes, 8u64) != 0u64 || tex_u16_be(bytes, 10u64) != 13u64 { return .None }
+    // "IHDR"
+    if tex_u16_be(bytes, 12u64) != 0x4948u64 || tex_u16_be(bytes, 14u64) != 0x4452u64 { return .None }
+    let w = tex_u16_be(bytes, 16u64) * 65536u64 + tex_u16_be(bytes, 18u64)
+    let h = tex_u16_be(bytes, 20u64) * 65536u64 + tex_u16_be(bytes, 22u64)
+    tex_checked_dims(w, h)
+}
+
+/// JPEG dimensions: walks the markers up to the first frame header (SOF).
+fn tex_jpeg_dims(bytes: [u8]) -> Option<(u64, u64)> {
+    let len = bytes.len()
+    let off = 2u64 // after SOI
+    while off + 4u64 <= len {
+        let marker = bytes[off + 1u64]
+        // Not a marker yet, or fill bytes.
+        if bytes[off] != 0xFFu8 || marker == 0xFFu8 { off += 1u64; continue }
+        // Markers without a length: SOI, TEM, RSTn.
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { off += 2u64; continue }
+        // EOI or SOS before any SOF.
+        if marker == 0xD9u8 || marker == 0xDAu8 { return .None }
+        let seg = tex_u16_be(bytes, off + 2u64)
+        if seg < 2u64 { return .None }
+        // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC).
+        if marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8 {
+            if seg < 8u64 || off + 2u64 + seg > len { return .None }
+            return tex_checked_dims(tex_u16_be(bytes, off + 7u64), tex_u16_be(bytes, off + 5u64))
+        }
+        off += 2u64 + seg
+    }
+    .None
+}
+
+/// Probes headers WITHOUT decoding. Returns (width, height, format)
+/// or .Err(code): GPU_TEX_ERR_FORMAT for an unknown magic, GPU_TEX_ERR_DIM for
+/// an invalid header or dimensions beyond 4096.
+pub fn gpu_tex_probe(bytes: [u8]) -> Result<(u64, u64, u64), u64> {
+    if bytes.len() == 0u64 { return Result.Err { error: GPU_TEX_ERR_ARG } }
+    let format = tex_sniff(bytes)
+    if format == 0u64 { return Result.Err { error: GPU_TEX_ERR_FORMAT } }
+    let dims = if format == GPU_TEX_FMT_PNG { tex_png_dims(bytes) } else { tex_jpeg_dims(bytes) }
+    match dims {
+        .None => Result.Err { error: GPU_TEX_ERR_DIM },
+        .Some(d) => Result.Ok { value: (d.0, d.1, format) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+/// Decodes a PNG or JPEG image (detected magic) to RGBA8.
+/// `declared_format`: 0 = no check, GPU_TEX_FMT_PNG / GPU_TEX_FMT_JPEG
+/// = require this format (GPU_TEX_ERR_MIME error if magic differs — check
+/// of the mimeType declared in the glTF JSON). Returns the image or .Err(code).
+pub fn gpu_tex_decode(bytes: [u8], declared_format: u64) -> Result<GpuTexImage, u64> {
+    let (w, h, format) = match gpu_tex_probe(bytes) {
+        .Err(code) => { return Result.Err { error: code } },
+        .Ok(probed) => probed,
+    }
+    if declared_format != 0u64 && declared_format != format {
+        return Result.Err { error: GPU_TEX_ERR_MIME }
+    }
+    // A large PNG written in 8 KiB pieces exceeds the default 4096 chunks.
+    let caps = image.Caps { max_pixels: TEX_MAX_DIM * TEX_MAX_DIM, max_chunks: 65536u64 }
+    let decoded: Result<image.Image, image.Error> = try { Result.Ok { value: image.decode(bytes, caps)? } } catch {
+        err => Result.Err { error: err },
+    }
+    match move decoded {
+        .Ok(img) => {
+            if img.w.to_u64() != w || img.h.to_u64() != h { return Result.Err { error: GPU_TEX_ERR_DIM } }
+            Result.Ok { value: GpuTexImage { width: w, height: h, format, rgba: move img.pixels } }
+        },
+        .Err(err) => Result.Err { error: match err {
+            .PixelLimit { w: _, h: _ } => GPU_TEX_ERR_DIM,
+            _ => if format == GPU_TEX_FMT_PNG { GPU_TEX_ERR_PNG } else { GPU_TEX_ERR_JPEG },
+        } },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sRGB <-> linear
+// ---------------------------------------------------------------------------
+
+fn tex_to_linear(c: f64) -> f64 {
+    if c <= 0.0 { return 0.0 }
+    if c >= 1.0 { return 1.0 }
+    if c <= 0.04045 { return c / 12.92 }
+    std.f64.pow((c + 0.055) / 1.055, 2.4)
+}
+
+fn tex_to_srgb(c: f64) -> f64 {
+    if c <= 0.0 { return 0.0 }
+    if c >= 1.0 { return 1.0 }
+    if c <= 0.0031308 { return c * 12.92 }
+    1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+}
+
+/// sRGB → linear conversion (exact piecewise, domain [0,1] clamped).
+pub fn gpu_tex_srgb_to_linear(c: f32) -> f32 { tex_to_linear(c.to_f64()).to_f32() }
+
+/// Linear → sRGB conversion (exact piecewise, domain [0,1] clamped).
+pub fn gpu_tex_linear_to_srgb(c: f32) -> f32 { tex_to_srgb(c.to_f64()).to_f32() }
+
+// ---------------------------------------------------------------------------
+// Mipmaps
+// ---------------------------------------------------------------------------
+
+/// Number of levels of the complete mipmap chain (level 0 included):
+/// division by two (floor, min 1 per axis) until 1x1. 0 if w or h is zero.
+pub fn gpu_tex_mip_levels(w: u64, h: u64) -> u64 {
+    if w == 0u64 || h == 0u64 { return 0u64 }
+    let levels = 1u64
+    let side = std.num.max<u64>(w, h)
+    while side > 1u64 {
+        side = side / 2u64
+        levels += 1u64
+    }
+    levels
+}
+
+/// Dimensions of the next mip level (floor, min 1 per axis). (0, 0) if w or h
+/// is zero.
+pub fn gpu_tex_mip_next_dims(w: u64, h: u64) -> (u64, u64) {
+    if w == 0u64 || h == 0u64 { return (0u64, 0u64) }
+    (std.num.max<u64>(w / 2u64, 1u64), std.num.max<u64>(h / 2u64, 1u64))
+}
+
+/// Linear value of each of the 256 sRGB bytes: the chain then only pays one
+/// power per output channel.
+fn tex_linear_lut() -> Vec<f64> {
+    let lut = Vec.with_capacity<f64>(256u64)
+    for i in 0..256u64 { lut.push(tex_to_linear(i.to_f64() / 255.0)) }
+    lut
+}
+
+fn tex_quantize(x: f64) -> u8 { std.f64.floor(x * 255.0 + 0.5).to_u8() }
+
+/// The level below `src`, which is `w`x`h`. The caller has checked its length.
+fn tex_mip(src: [u8], w: u64, h: u64, lin: [f64]) -> Vec<u8> {
+    let (dw, dh) = gpu_tex_mip_next_dims(w, h)
+    let out = Vec.filled<u8>(dw * dh * 4u64, 0u8)
+    for y in 0..dh {
+        let row0 = std.num.min<u64>(y * 2u64, h - 1u64) * w * 4u64
+        let row1 = std.num.min<u64>(y * 2u64 + 1u64, h - 1u64) * w * 4u64
+        for x in 0..dw {
+            let x0 = std.num.min<u64>(x * 2u64, w - 1u64) * 4u64
+            let x1 = std.num.min<u64>(x * 2u64 + 1u64, w - 1u64) * 4u64
+            let (a, b, c, d) = (row0 + x0, row0 + x1, row1 + x0, row1 + x1)
+            let o = (y * dw + x) * 4u64
+            for k in 0..3u64 {
+                let sum = lin[src[a + k].to_u64()] + lin[src[b + k].to_u64()]
+                    + lin[src[c + k].to_u64()] + lin[src[d + k].to_u64()]
+                out[o + k] = tex_quantize(tex_to_srgb(sum * 0.25))
+            }
+            // Alpha is already linear.
+            let alpha = src[a + 3u64].to_f64() / 255.0 + src[b + 3u64].to_f64() / 255.0
+                + src[c + 3u64].to_f64() / 255.0 + src[d + 3u64].to_f64() / 255.0
+            out[o + 3u64] = tex_quantize(alpha * 0.25)
+        }
+    }
+    out
+}
+
+/// Generates ONE mip level from the parent level `src` (RGBA8 sRGB,
+/// src_w * src_h). Returns the bytes of the next level (dims = mip_next_dims)
+/// or .Err(code). 2×2 box filtering in linear space, clamped edges,
+/// half-up rounding.
+pub fn gpu_tex_generate_mip(src: [u8], src_w: u64, src_h: u64) -> Result<Vec<u8>, u64> {
+    if src_w == 0u64 || src_h == 0u64 { return Result.Err { error: GPU_TEX_ERR_ARG } }
+    if src_w > TEX_MAX_DIM || src_h > TEX_MAX_DIM { return Result.Err { error: GPU_TEX_ERR_DIM } }
+    if src.len() < src_w * src_h * 4u64 { return Result.Err { error: GPU_TEX_ERR_ARG } }
+    let lin = tex_linear_lut()
+    Result.Ok { value: tex_mip(src, src_w, src_h, lin.view_of()) }
+}
+
+/// The COMPLETE chain of a decoded image packed in one buffer, level 0 first,
+/// each level right after its parent: what the renderer uploads in one call.
+fn tex_packed_chain(move img: GpuTexImage) -> Vec<u8> {
+    let w = img.width
+    let h = img.height
+    let chain = move img.rgba
+    // The levels below add at most a third, plus one texel per thin level.
+    chain.reserve(chain.len() / 2u64 + 64u64)
+    let lin = tex_linear_lut()
+    let src = 0u64
+    for _ in 1..gpu_tex_mip_levels(w, h) {
+        let level = tex_mip(chain[src..chain.len()], w, h, lin.view_of())
+        src = chain.len()
+        chain.push_bytes(level.view_of())
+        let next = gpu_tex_mip_next_dims(w, h)
+        w = next.0
+        h = next.1
+    }
+    chain
+}
+
+/// Generates the COMPLETE mipmap chain of a decoded image: returns the list
+/// of levels (level 0 = image rgba, then each generated level).
+/// .Err(code) if the dimensions do not match the pixels.
+pub fn gpu_tex_generate_mip_chain(img: GpuTexImage) -> Result<Vec<Vec<u8>>, u64> {
+    let levels = gpu_tex_mip_levels(img.width, img.height)
+    let chain: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(levels)
+    chain.push(img.rgba.clone())
+    let w = img.width
+    let h = img.height
+    for _ in 1..levels {
+        match gpu_tex_generate_mip(chain[chain.len() - 1u64].view_of(), w, h) {
+            .Err(code) => { return Result.Err { error: code } },
+            .Ok(level) => chain.push(move level),
+        }
+        let next = gpu_tex_mip_next_dims(w, h)
+        w = next.0
+        h = next.1
+    }
+    Result.Ok { value: chain }
+}
