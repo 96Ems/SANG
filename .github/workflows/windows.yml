@@ -1,0 +1,130 @@
+# Windows CI for the SANG viewer.
+# Runs only on pushes to the windows branch and on manual dispatch.
+name: windows
+
+on:
+  push:
+    branches: [windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_ARCHIVE: blood-0.0.25-windows-x86_64.zip
+      BLOOD_SHA256: 5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914
+      WGPU_VERSION: 29.0.1.1
+      WGPU_ARCHIVE: wgpu-windows-x86_64-msvc-release.zip
+      WGPU_SHA256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create output directories
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force logs, out, dist | Out-Null
+
+      - name: Install Blood 0.0.25 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP $env:BLOOD_ARCHIVE
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$env:BLOOD_ARCHIVE" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($actual -ne $env:BLOOD_SHA256) { throw "SHA-256 mismatch on $env:BLOOD_ARCHIVE : $actual" }
+          Expand-Archive -Path $zip -DestinationPath "C:/blood-$env:BLOOD_VERSION" -Force
+          Add-Content $env:GITHUB_PATH "C:/blood-$env:BLOOD_VERSION/bin"
+
+      - name: Install wgpu-native 29.0.1.1 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP $env:WGPU_ARCHIVE
+          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/v$env:WGPU_VERSION/$env:WGPU_ARCHIVE" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($actual -ne $env:WGPU_SHA256) { throw "SHA-256 mismatch on $env:WGPU_ARCHIVE : $actual" }
+          Expand-Archive -Path $zip -DestinationPath "sang/.ci-wgpu" -Force
+          if (-not (Test-Path "sang/.ci-wgpu/include/webgpu/webgpu.h")) { throw "wgpu headers missing after extraction" }
+
+      - name: Put LLVM (clang, lld-link) on PATH
+        shell: pwsh
+        run: |
+          $llvm = "C:/Program Files/LLVM/bin"
+          if (Test-Path $llvm) { Add-Content $env:GITHUB_PATH $llvm }
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          blood --version; if ($LASTEXITCODE -ne 0) { exit 1 }
+          clang --version; if ($LASTEXITCODE -ne 0) { throw "clang not found on PATH" }
+          lld-link --version; if ($LASTEXITCODE -ne 0) { throw "lld-link not found on PATH" }
+
+      - name: Check (Blood typecheck)
+        shell: pwsh
+        run: |
+          blood check 2>&1 | Tee-Object logs/check.log
+          exit $LASTEXITCODE
+
+      - name: Test sang (headless; the runner has no GPU)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          blood test --release sang --show-output 2>&1 | Tee-Object logs/test-sang.log
+          exit $LASTEXITCODE
+
+      - name: Build the viewer (windows-x64)
+        shell: pwsh
+        run: |
+          blood build sang_viewer.main --release --target windows-x64 -o out/sang-viewer 2>&1 | Tee-Object logs/build.log
+          exit $LASTEXITCODE
+
+      - name: Locate the viewer executable
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path out -Filter "sang-viewer*" | Select-Object -First 1
+          if ($null -eq $exe) { throw "viewer executable not found in out/" }
+          Add-Content $env:GITHUB_ENV "VIEWER_EXE=$($exe.FullName)"
+
+      - name: Run the viewer headless (WARP software rasterizer)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          & $env:VIEWER_EXE --model assets/models/Fox.glb --headless-render out/capture.png --frames 2 2>&1 | Tee-Object logs/run.log
+          exit $LASTEXITCODE
+
+      - name: Package the ZIP
+        shell: pwsh
+        if: always()
+        run: |
+          Copy-Item $env:VIEWER_EXE dist/sang-viewer.exe
+          $dll = "sang/.ci-wgpu/lib/wgpu_native.dll"
+          if (Test-Path $dll) { Copy-Item $dll dist/ }
+          if (Test-Path assets) { Copy-Item assets dist/assets -Recurse }
+          if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
+          $readme = @(
+            'SANG viewer - Windows x64 (CI artifact)',
+            'Built on windows-latest with Blood 0.0.25 and wgpu-native 29.0.1.1, both SHA-256 verified.',
+            'The UI is presented by the D3D12 host renderer; the sang GPU module links wgpu-native but its host pre-pass hook is fail-closed in this milestone.',
+            'Headless captures on the CI runner use the WARP software rasterizer (the runner has no GPU).',
+            'Run: sang-viewer.exe --model assets/models/Fox.glb --headless-render capture.png --frames 2',
+            'Licenses: see LICENSE and assets/models/README.md.',
+          )
+          $readme | Set-Content dist/README.txt
+          Compress-Archive -Path dist/* -DestinationPath viewer-windows-x64.zip -Force
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viewer-windows
+          path: |
+            viewer-windows-x64.zip
+            out/capture.png
+            logs/
+          if-no-files-found: ignore

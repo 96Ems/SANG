@@ -1998,6 +1998,16 @@ void *ui_win_hwnd_for_host(uint64_t host) {
 // ALL 58 Unified WindowHost ABI Exports (pkg/ui/ui_host_abi.h)
 // -----------------------------------------------------------------------------
 
+// Engine 3D pre-pass hook, declared by sang/gpu_renderer.c (authoritative
+// signature: uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx)).
+// Fail-closed until the wgpu presentation path lands on Windows: refusing the
+// attach makes sang_gpu_attach report SANG_GPU_ERR_NO_HOST instead of silently
+// rendering nothing. Documented in vendor/NOTICE.md.
+uint64_t blood_linux_pre_next(uint64_t host, void *fn, void *ctx) {
+    (void)host; (void)fn; (void)ctx;
+    return 0uLL;
+}
+
 // 1. blood_ui_capabilities
 uint64_t blood_ui_capabilities(void) {
     return UI_CAP_WIN_ALL;

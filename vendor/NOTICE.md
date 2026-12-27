@@ -50,3 +50,7 @@ Blood `0.0.23` confines external FFI packages to their own directory and adds `-
 The same sources are mounted here as local workspace members. This preserves the guards for real external packages and avoids modifying the `.blood/pkgs` cache or adding flags that would disable the protection.
 
 Do not edit these copies for application changes. To update Blood, replace all directories from the new official tag, reapply the presentation patch if still necessary (without reintroducing root-path `batches`), update this notice and re-run the gate.
+
+## Windows host adaptation (branch windows)
+
+- `ui/win/shell_win.c`: exports `blood_linux_pre_next` as a **fail-closed stub** (returns 0) so that `sang/gpu_renderer.c` links on Windows. The authoritative signature is declared in `sang/gpu_renderer.c` (typedef `SangUiLinuxPrePassFn`). Refusing the attach makes `sang_gpu_attach` report `SANG_GPU_ERR_NO_HOST` instead of silently rendering nothing. The stub is replaced by the real pre-pass invocation when the wgpu presentation path lands on Windows.

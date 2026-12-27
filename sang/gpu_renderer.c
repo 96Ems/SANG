@@ -54,7 +54,11 @@
 // ---------------------------------------------------------------------------
 typedef void (*SangUiLinuxPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,
                                      uint32_t width, uint32_t height, uint32_t target_format);
+// The host hook exists on Linux and on any build that compiles the wgpu path;
+// elsewhere sang_gpu_attach fails closed with SANG_GPU_ERR_NO_HOST (see below).
+#if SANG_GPU_HAS_WGPU
 extern uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx);
+#endif
 
 // PURE functions of sang/gpu_textures.c (real PNG/JPEG decoding via
 // libpng/libjpeg, sRGB conversion, mipmaps) — declared here so that the
@@ -4886,6 +4890,7 @@ uint64_t sang_gpu_attach(uint64_t host) {
         return 0uLL;
     }
     g_sang.host = host;
+#if SANG_GPU_HAS_WGPU
     if (!blood_linux_pre_next(host, sang_gpu_pre_pass, &g_sang)) {
         g_sang.last_error = SANG_GPU_ERR_NO_HOST;
         g_sang.host = 0uLL;
@@ -4893,6 +4898,12 @@ uint64_t sang_gpu_attach(uint64_t host) {
     }
     g_sang.armed = 1;
     return 1uLL;
+#else
+    // No host pre-pass hook on this platform build: fail closed.
+    g_sang.last_error = SANG_GPU_ERR_NO_HOST;
+    g_sang.host = 0uLL;
+    return 0uLL;
+#endif
 }
 
 uint64_t sang_gpu_attached(void) {
@@ -4901,7 +4912,9 @@ uint64_t sang_gpu_attached(void) {
 
 uint64_t sang_gpu_detach(void) {
     if (g_sang.host != 0uLL && g_sang.armed) {
+#if SANG_GPU_HAS_WGPU
         (void)blood_linux_pre_next(g_sang.host, NULL, NULL);
+#endif
     }
     g_sang.armed = 0;
     g_sang.host = 0uLL;
