@@ -60,16 +60,20 @@ jobs:
           # exits 53 (low byte of 0xC0000135 STATUS_DLL_NOT_FOUND; to confirm by this run).
           # Put the DLL directory on the job PATH so the loader finds it everywhere.
           Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE/sang/.ci-wgpu/lib"
+          # Diagnostic measure: also place wgpu_native.dll in System32 (admin runner) so
+          # every child process finds it regardless of PATH inheritance; remove once the
+          # exit-53 root cause is identified.
+          Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll" "$env:SystemRoot/System32/" -Force -ErrorAction SilentlyContinue
+          $bs = [char]92
+          $wgpuPath = ($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", $bs
+          "wgpu PATH entry: $wgpuPath"
           # wgpu dx12 backend loads dxcompiler.dll at runtime for shader compilation
           # (string confirmed in the PE); the wgpu zip does not ship it. Copy it and
           # dxil.dll from the Windows SDK into the directory already on PATH.
-          $sdkbin = Get-ChildItem "C:/Program Files (x86)/Windows Kits/10/bin" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-          if ($sdkbin) {
-            $dxc = Join-Path $sdkbin.FullName "x64/dxcompiler.dll"
-            $dxil = Join-Path $sdkbin.FullName "x64/dxil.dll"
-            if (Test-Path $dxc) { Copy-Item $dxc "sang/.ci-wgpu/lib/" -Force; "dxcompiler: $dxc" } else { "dxcompiler.dll NOT found in SDK" }
-            if (Test-Path $dxil) { Copy-Item $dxil "sang/.ci-wgpu/lib/" -Force }
-          } else { "Windows SDK bin dir not found" }
+          $dxc = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxcompiler.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dxc) { Copy-Item $dxc.FullName "sang/.ci-wgpu/lib/" -Force; "dxcompiler: $($dxc.FullName)" } else { "dxcompiler.dll not found under Windows Kits" }
+          $dxil = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxil.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dxil) { Copy-Item $dxil.FullName "sang/.ci-wgpu/lib/" -Force }
 
       - name: Put LLVM (clang, lld-link) on PATH
         shell: pwsh
@@ -95,6 +99,7 @@ jobs:
         continue-on-error: true
         run: |
           $env:BLOOD_NO_VERDICT_CACHE = "1"
+          $env:PATH += ";" + (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
           Remove-Item "logs/test-sang.log","logs/test-sang-err.log" -ErrorAction SilentlyContinue
           $proc = Start-Process -FilePath "blood" -ArgumentList "test","--release","sang","--show-output" -NoNewWindow -PassThru -RedirectStandardOutput "logs/test-sang.log" -RedirectStandardError "logs/test-sang-err.log"
           $found = @{}
@@ -105,7 +110,7 @@ jobs:
               ForEach-Object {
                 if (-not $found.ContainsKey($_.FullName)) {
                   $found[$_.FullName] = $_
-                  Copy-Item $_.FullName ("logs/probe-{0}.exe" -f $found.Count) -Force -ErrorAction SilentlyContinue
+                  try { Copy-Item $_.FullName ("logs/probe-{0}.exe" -f $found.Count) -Force -ErrorAction Stop } catch { }
                 }
               }
           }
@@ -121,6 +126,13 @@ jobs:
           $llvm = "C:/Program Files/LLVM/bin/llvm-readobj.exe"
           if (-not (Test-Path $llvm)) { "llvm-readobj not found"; exit 0 }
           $dirs = ($env:PATH -split ";") + "$env:SystemRoot/System32"
+          foreach ($exe in Get-ChildItem "logs/probe-*.exe" -ErrorAction SilentlyContinue | Select-Object -First 2) {
+            "=== direct run $($exe.Name)"
+            try {
+              $o = & $exe.FullName 2>&1 | Out-String
+              "direct exit=$LASTEXITCODE out=$($o.Substring(0, [Math]::Min(200, $o.Length)))"
+            } catch { "direct run error: $_" }
+          }
           foreach ($exe in Get-ChildItem "logs/probe-*.exe" -ErrorAction SilentlyContinue) {
             "=== imports of $($exe.Name)"
             $imports = & $llvm --coff-imports $exe.FullName 2>&1 | Select-String "DLL Name" | ForEach-Object { ($_.Line -split "DLL Name:")[-1].Trim() }
