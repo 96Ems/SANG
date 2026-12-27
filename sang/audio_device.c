@@ -375,7 +375,41 @@ uint64_t sang_audio_stop_all(void) {
     SangEvent ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = SANG_EV_STOP_ALL;
+    sang_mixer_cut_speech(&g_audio.mixer);
     return sang_mixer_post(&g_audio.mixer, &ev);
+}
+
+uint64_t sang_audio_submit_speech(const float *samples, uint64_t count) {
+    if (!g_audio.opened || samples == NULL) { return 0u; }
+    return sang_mixer_submit_speech(&g_audio.mixer, samples, count);
+}
+
+uint64_t sang_audio_speech_buffered(void) {
+    if (!g_audio.opened) { return 0u; }
+    return sang_mixer_speech_buffered(&g_audio.mixer);
+}
+
+uint64_t sang_audio_cut_speech(void) {
+    if (!g_audio.opened) { return 0u; }
+    sang_mixer_cut_speech(&g_audio.mixer);
+    return 1u;
+}
+
+uint64_t sang_audio_pause_speech(uint64_t paused) {
+    if (!g_audio.opened) { return 0u; }
+    sang_mixer_pause_speech(&g_audio.mixer, paused ? 1 : 0);
+    return 1u;
+}
+
+uint64_t sang_audio_set_speech_gain(float gain) {
+    if (!g_audio.opened) { return 0u; }
+    sang_mixer_set_speech_gain(&g_audio.mixer, gain);
+    return 1u;
+}
+
+uint64_t sang_audio_speech_level(void) {
+    if (!g_audio.opened) { return 0u; }
+    return atomic_load(&g_audio.mixer.s_level);
 }
 
 uint64_t sang_audio_set_volumes(float master, float fx, float music, float iface, float amb) {

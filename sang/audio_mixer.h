@@ -34,6 +34,16 @@
 #define SANG_DUCK_RAMP (0.12f * 48000.0f)
 #define SANG_DUCK_FACTOR 0.35f
 
+// Speech channel: one mono stream (at most one voice at a time by
+// construction), cut with a short fade, pausable, ducking music and ambience.
+#define SANG_SPEECH_CAP_FRAMES (4u * 48000u)
+#define SANG_SPEECH_CUT_FADE 2400u
+#define SANG_SPEECH_PAUSE_FADE 1440u
+#define SANG_SPEECH_DUCK_MUSIC 0.42f
+#define SANG_SPEECH_DUCK_AMBIENCE 0.55f
+#define SANG_SPEECH_DUCK_ATTACK (0.20f * 48000.0f)
+#define SANG_SPEECH_DUCK_RELEASE (0.70f * 48000.0f)
+
 #define SANG_BUS_EFFECTS 0u
 #define SANG_BUS_MUSIC 1u
 #define SANG_BUS_INTERFACE 2u
@@ -112,6 +122,16 @@ typedef struct {
     float *music;
     _Atomic uint64_t m_head;
     _Atomic uint64_t m_tail;
+    // SPSC speech ring (mono): frames before s_cut are faded out and dropped
+    float *speech;
+    _Atomic uint64_t s_head;
+    _Atomic uint64_t s_tail;
+    _Atomic uint64_t s_cut;
+    _Atomic int s_paused;
+    _Atomic float s_gain;
+    _Atomic uint64_t s_level;  // RMS of the last block, in millionths
+    float s_cut_gain, s_pause_gain;             // audio thread only
+    float s_duck_music, s_duck_ambience;        // audio thread only
     // statistiques atomiques
     _Atomic uint64_t st_frames_written;
     _Atomic uint64_t st_xruns;
@@ -137,6 +157,14 @@ uint64_t sang_mixer_post(SangMixer *m, const SangEvent *ev);
 // Producer: submits interleaved stereo music frames, returns the accepted count.
 uint64_t sang_mixer_submit_music(SangMixer *m, const float *samples, uint64_t frames);
 uint64_t sang_mixer_music_buffered(SangMixer *m);
+
+// Producer: speech channel. Submit returns the accepted mono frames; buffered
+// counts the frames still to be heard since the last cut.
+uint64_t sang_mixer_submit_speech(SangMixer *m, const float *samples, uint64_t frames);
+uint64_t sang_mixer_speech_buffered(SangMixer *m);
+void sang_mixer_cut_speech(SangMixer *m);
+void sang_mixer_pause_speech(SangMixer *m, int paused);
+void sang_mixer_set_speech_gain(SangMixer *m, float gain);
 
 // Consumer (audio thread or pump):
 void sang_mixer_process_events(SangMixer *m);

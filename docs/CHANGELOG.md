@@ -6,6 +6,9 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Speech channel in the real-time audio mixer: one mono 48 kHz stream at a
+  time, cut with a short fade, pausable, ducking music and ambience, with a
+  measured output level (`AudioHost.submit_speech` and related methods).
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.
 - Documentation checker (`scripts/check_docs`) verifying that all

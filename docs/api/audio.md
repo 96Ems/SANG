@@ -57,7 +57,17 @@ post, clip change = crossfade); `stop_all()`; `set_volumes(master, fx,
 music, iface, amb)` and `set_duck(ducked)` atomic gauge targets smoothed
 by the audio thread; `submit_music(samples)` submits interleaved stereo
 frames to the music ring (returns accepted frames); `music_buffered()`
-frames ahead; `time_frames()` mixer clock; `stats(mut out)` 16 counters
+frames ahead; `submit_speech(samples)` queues mono 48 kHz frames on the
+speech channel (returns accepted frames; 4 s ring) and `speech_buffered()`
+counts the frames still to be heard since the last cut; `cut_speech()` fades
+the pending speech out in 50 ms and frames submitted after it start once the
+fade is over, so two lines are never heard together; `pause_speech(paused)`
+holds the line where it is (30 ms fade); `set_speech_gain(gain)` sets the
+speech level (0..2, before master and limiter); `speech_level()` returns the
+RMS of the speech in the last mixed block, in millionths, for meters and
+waveforms. While speech is heard, the music drops to 0.42 and the ambience
+bus to 0.55 (200 ms attack, 700 ms release); effects are not ducked.
+`stop_all()` also cuts the speech. `time_frames()` mixer clock; `stats(mut out)` 16 counters
 `[opened, frames_written, xruns, event_drops, music_buffered, music_gaps,
 peaks_over_ceil, plays_accepted, plays_refused, voices_active,
 plug_delay_max, time_frames, music_submitted, blocks_rendered, mode,

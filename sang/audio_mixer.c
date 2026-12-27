@@ -53,6 +53,12 @@ void sang_mixer_init(SangMixer *m) {
     m->variation_state = 0x9E3779B97F4A7C15ULL;
     m->music = (float *)malloc((size_t)SANG_MUSIC_CAP_FRAMES * 2u * sizeof(float));
     if (m->music == NULL) { m->music = NULL; }
+    atomic_store(&m->s_gain, 1.0f);
+    m->s_cut_gain = 1.0f;
+    m->s_pause_gain = 1.0f;
+    m->s_duck_music = 1.0f;
+    m->s_duck_ambience = 1.0f;
+    m->speech = (float *)malloc((size_t)SANG_SPEECH_CAP_FRAMES * sizeof(float));
 }
 
 void sang_mixer_destroy(SangMixer *m) {
@@ -62,6 +68,76 @@ void sang_mixer_destroy(SangMixer *m) {
     }
     free(m->music);
     m->music = NULL;
+    free(m->speech);
+    m->speech = NULL;
+}
+
+uint64_t sang_mixer_submit_speech(SangMixer *m, const float *samples, uint64_t frames) {
+    if (m->speech == NULL || samples == NULL || frames == 0u) { return 0u; }
+    uint64_t head = atomic_load_explicit(&m->s_head, memory_order_relaxed);
+    uint64_t tail = atomic_load_explicit(&m->s_tail, memory_order_acquire);
+    uint64_t free_frames = SANG_SPEECH_CAP_FRAMES - (head - tail);
+    uint64_t n = frames < free_frames ? frames : free_frames;
+    for (uint64_t i = 0u; i < n; i++) {
+        m->speech[(head + i) % SANG_SPEECH_CAP_FRAMES] = samples[i];
+    }
+    atomic_store_explicit(&m->s_head, head + n, memory_order_release);
+    return n;
+}
+
+uint64_t sang_mixer_speech_buffered(SangMixer *m) {
+    uint64_t head = atomic_load_explicit(&m->s_head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(&m->s_tail, memory_order_acquire);
+    uint64_t cut = atomic_load_explicit(&m->s_cut, memory_order_acquire);
+    uint64_t from = tail > cut ? tail : cut;
+    return head > from ? head - from : 0u;
+}
+
+void sang_mixer_cut_speech(SangMixer *m) {
+    atomic_store_explicit(&m->s_cut, atomic_load_explicit(&m->s_head, memory_order_relaxed), memory_order_release);
+}
+
+void sang_mixer_pause_speech(SangMixer *m, int paused) {
+    atomic_store(&m->s_paused, paused ? 1 : 0);
+}
+
+void sang_mixer_set_speech_gain(SangMixer *m, float gain) {
+    atomic_store(&m->s_gain, gain > 0.0f ? (gain < 2.0f ? gain : 2.0f) : 0.0f);
+}
+
+// Mixes one block of speech into out (before master and limiter). A pending
+// cut fades the old frames, then resumes at the first frame submitted after it,
+// so two lines are never heard together.
+static void render_speech(SangMixer *m, float *out) {
+    uint64_t cut = atomic_load_explicit(&m->s_cut, memory_order_acquire);
+    uint64_t head = atomic_load_explicit(&m->s_head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(&m->s_tail, memory_order_relaxed);
+    int paused = atomic_load(&m->s_paused);
+    float gain = atomic_load(&m->s_gain);
+    float energy = 0.0f;
+    for (uint64_t i = 0u; i < SANG_BLOCK && m->speech != NULL; i++) {
+        m->s_pause_gain = move_toward(m->s_pause_gain, paused ? 0.0f : 1.0f, 1.0f / (float)SANG_SPEECH_PAUSE_FADE);
+        int cutting = tail < cut;
+        if (cutting) {
+            m->s_cut_gain -= 1.0f / (float)SANG_SPEECH_CUT_FADE;
+            if (m->s_cut_gain <= 0.0f || m->s_pause_gain <= 0.0f) {
+                tail = cut;
+                m->s_cut_gain = 1.0f;
+                cutting = 0;
+            }
+        }
+        if (tail >= head || m->s_pause_gain <= 0.0f) {
+            m->s_cut_gain = 1.0f;
+            continue;
+        }
+        float s = m->speech[tail % SANG_SPEECH_CAP_FRAMES] * m->s_pause_gain * (cutting ? m->s_cut_gain : 1.0f);
+        tail += 1u;
+        energy += s * s;
+        out[i * 2u] += s * gain;
+        out[i * 2u + 1u] += s * gain;
+    }
+    atomic_store_explicit(&m->s_tail, tail, memory_order_release);
+    atomic_store(&m->s_level, (uint64_t)(sqrtf(energy / (float)SANG_BLOCK) * 1000000.0f));
 }
 
 uint64_t sang_mixer_set_clip(SangMixer *m, uint64_t id, const float *samples, uint64_t count, int looped) {
@@ -426,6 +502,14 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
     float duck_start = m->duck_cur;
     float duck_end = move_toward(duck_start, atomic_load(&m->duck_target), nf / SANG_DUCK_RAMP);
 
+    // speech sidechain: music and ambience drop while a line is heard
+    int speaking = sang_mixer_speech_buffered(m) > 0u && !atomic_load(&m->s_paused);
+    float sm0 = m->s_duck_music;
+    float sa0 = m->s_duck_ambience;
+    float speech_rate = nf / (speaking ? SANG_SPEECH_DUCK_ATTACK : SANG_SPEECH_DUCK_RELEASE);
+    float sm1 = move_toward(sm0, speaking ? SANG_SPEECH_DUCK_MUSIC : 1.0f, speech_rate);
+    float sa1 = move_toward(sa0, speaking ? SANG_SPEECH_DUCK_AMBIENCE : 1.0f, speech_rate);
+
     // voix actives
     for (uint64_t vi = 0; vi < SANG_MAX_VOICES; vi++) {
         SangVoice *v = &m->voices[vi];
@@ -438,8 +522,8 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
         float new_gain = move_toward(v->gain, v->gain_target, nf / SANG_VOICE_RAMP);
         float new_pan = move_toward(v->pan, v->pan_target, 2.0f * nf / SANG_VOICE_RAMP);
         uint64_t bus_idx = v->bus > 3u ? 3u : v->bus;
-        float bg0 = bus_start[bus_idx];
-        float bg1 = bus_end[bus_idx];
+        float bg0 = bus_start[bus_idx] * (bus_idx == SANG_BUS_AMBIENCE ? sa0 : 1.0f);
+        float bg1 = bus_end[bus_idx] * (bus_idx == SANG_BUS_AMBIENCE ? sa1 : 1.0f);
         float ang0 = (v->pan + 1.0f) * (SANG_PI * 0.25f);
         float ang1 = (new_pan + 1.0f) * (SANG_PI * 0.25f);
         float gl0 = cosf(ang0) * v->gain * bg0;
@@ -509,8 +593,8 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
         uint64_t sample_count = clip->len;
         if (sample_count == 0u || clip->samples == NULL || v->release_left == 0u) { v->active = 0; continue; }
         uint64_t bus_idx = v->bus > 3u ? 3u : v->bus;
-        float bg0 = bus_start[bus_idx];
-        float bg1 = bus_end[bus_idx];
+        float bg0 = bus_start[bus_idx] * (bus_idx == SANG_BUS_AMBIENCE ? sa0 : 1.0f);
+        float bg1 = bus_end[bus_idx] * (bus_idx == SANG_BUS_AMBIENCE ? sa1 : 1.0f);
         float ang = (v->pan + 1.0f) * (SANG_PI * 0.25f);
         float gl0 = cosf(ang) * v->gain * bg0;
         float gr0 = sinf(ang) * v->gain * bg0;
@@ -580,12 +664,17 @@ void sang_mixer_render_block(SangMixer *m, float *out) {
         for (uint64_t i = 0; i < n_avail; i++) {
             float t = (float)i * inv_n;
             float duck = duck_start + (duck_end - duck_start) * t;
+            duck = fminf(duck, sm0 + (sm1 - sm0) * t);
             float bm = bm0 + (bm1 - bm0) * t;
             float mg = duck * bm;
             out[i * 2u] += mbuf[i * 2u] * mg;
             out[i * 2u + 1u] += mbuf[i * 2u + 1u] * mg;
         }
     }
+
+    render_speech(m, out);
+    m->s_duck_music = sm1;
+    m->s_duck_ambience = sa1;
 
     // smoothed master + final limiter + peak counter above ceiling
     for (uint64_t i = 0; i < n; i++) {
