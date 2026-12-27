@@ -531,19 +531,23 @@ typedef struct {
     float sil_color[4];  // 160..176 rgb HDR, w pad
 } SangGpuFxFrame;        // 176 octets
 
-// Occlusion cutout uniform: 176 bytes (align 16).
+// Occlusion cutout uniform: 192 bytes (align 16).
 typedef struct {
-    float focus[4];    // 0..16   xyz world focal point, w = enabled (0/1)
+    float focus[4];    // 0..16   focal point in NDC, w = lowest height the path opens
     float params[4];   // 16..32  x radius_px, y softness_px, z viewport_w, w viewport_h
-    float params2[4];  // 32..48  x enabled, y/z/w pad
-    uint32_t mask[32]; // 48..176 1024 bits (R1 materials opt-in)
-} SangGpuCutoutParams; // 176 octets
+    float path[4];     // 32..48  field origin x, z, 1 / span, 3 / path height (0 = none)
+    float ray[4];      // 48..64  ground travelled along the view ray per metre down, pad
+    uint32_t mask[32]; // 64..192 1024 bits (R1 materials opt-in)
+} SangGpuCutoutParams; // 192 octets
+
+// Ground field of the cutout path, in texels per side.
+#define SANG_GPU_CUTOUT_PATH_SIZE 64u
 
 _Static_assert(sizeof(SangGpuFxSprite) == 64u, "SangGpuFxSprite must stay 64 bytes");
 _Static_assert(sizeof(SangGpuFxRibbonSeg) == 64u, "SangGpuFxRibbonSeg must stay 64 bytes");
 _Static_assert(sizeof(SangGpuFxDecal) == 64u, "SangGpuFxDecal must stay 64 bytes");
 _Static_assert(sizeof(SangGpuFxFrame) == 176u, "SangGpuFxFrame must stay 176 bytes");
-_Static_assert(sizeof(SangGpuCutoutParams) == 176u, "SangGpuCutoutParams must stay 176 bytes");
+_Static_assert(sizeof(SangGpuCutoutParams) == 192u, "SangGpuCutoutParams must stay 192 bytes");
 _Static_assert(offsetof(SangGpuFxFrame, view_dir) == 80u, "fx view_dir offset");
 _Static_assert(offsetof(SangGpuFxFrame, params) == 96u, "fx params offset");
 _Static_assert(offsetof(SangGpuFxFrame, params2) == 112u, "fx params2 offset");
@@ -551,8 +555,8 @@ _Static_assert(offsetof(SangGpuFxFrame, sil_pos) == 128u, "fx sil_pos offset");
 _Static_assert(offsetof(SangGpuFxFrame, sil_params) == 144u, "fx sil_params offset");
 _Static_assert(offsetof(SangGpuFxFrame, sil_color) == 160u, "fx sil_color offset");
 _Static_assert(offsetof(SangGpuCutoutParams, params) == 16u, "cutout params offset");
-_Static_assert(offsetof(SangGpuCutoutParams, params2) == 32u, "cutout params2 offset");
-_Static_assert(offsetof(SangGpuCutoutParams, mask) == 48u, "cutout mask offset");
+_Static_assert(offsetof(SangGpuCutoutParams, path) == 32u, "cutout path offset");
+_Static_assert(offsetof(SangGpuCutoutParams, mask) == 64u, "cutout mask offset");
 
 // R8: public type SSAO/grade/etc. — this C file only exposes functions
 // sang_gpu_set_post_* / debug_read_post (no shared Blood struct).
@@ -672,6 +676,7 @@ typedef struct {
     // opt-in occlusion cutout for static models (buildings/props).
     int is_static;
     int cutout_enabled;
+    int cutout_prop;            // stands in the path: opened only above the prop height
     uint64_t vertex_count, index_count, material_count;
     // Copies CPU (upload_model).
     SangGpuSkinVertex *cpu_verts;
@@ -819,6 +824,15 @@ typedef struct {
     float fx_cutout_softness_px;
     uint32_t fx_cutout_mask[32];
     int fx_cutout_mask_any;
+    float fx_cutout_path[4];                 // origin x, z, span, height (0 = none)
+    float fx_cutout_prop_height;
+    float fx_cutout_path_box[4];             // ground min x, z, max x, z hidden by whatever hides it
+    int fx_cutout_path_texels[4];            // first and last open texel of the field
+    float fx_cutout_slope[2];                // ground travelled along the view ray per metre down
+    uint8_t fx_cutout_sweep[SANG_GPU_CUTOUT_PATH_SIZE * SANG_GPU_CUTOUT_PATH_SIZE * 4u];
+    int fx_cutout_swept, fx_cutout_sweep_dirty;
+    uint8_t fx_cutout_path_px[SANG_GPU_CUTOUT_PATH_SIZE * SANG_GPU_CUTOUT_PATH_SIZE];
+    int fx_cutout_path_dirty;
     uint64_t fx_cutout_material_count;
     int fx_silhouette_enabled;
     float fx_sil_pos[3];
@@ -1163,8 +1177,11 @@ typedef struct {
     WGPUBuffer fx_decals_add_buf, fx_decals_pre_buf;
     int cutout_gpu_ready;
     WGPUBindGroupLayout cutout_bgl;
-    WGPUBindGroup cutout_bg;
-    WGPUBuffer cutout_uni_buf;
+    WGPUBindGroup cutout_bg, cutout_prop_bg;
+    WGPUBuffer cutout_uni_buf, cutout_prop_buf;
+    WGPUTexture cutout_path_tex;
+    WGPUTextureView cutout_path_view;
+    WGPUSampler cutout_path_samp;
     WGPUShaderModule r1_cutout_shader, r1_cutout_tex_shader, r2_cutout_shader;
     WGPUPipelineLayout r1_cutout_pl, r1_cutout_tex_pl, r2_cutout_pl;
     WGPURenderPipeline r1_gbuf_cutout_pipeline, r1_gbuf_cutout_tex_pipeline;
@@ -4027,114 +4044,74 @@ static const char SANG_GPU_BLOOM_PYR_WGSL[] =
     "    return vec4<f32>(base + g, 1.0);\n"
     "}\n";
 
-// R9 — WGSL: occlusion cutout uniform (176 o, mirror SangGpuCutoutParams).
+// R9 — WGSL: occlusion cutout uniform (192 o, mirror SangGpuCutoutParams).
 static const char SANG_GPU_CUTOUT_TYPES_WGSL[] =
     "struct CutoutParams {\n"
-    "    focus: vec4<f32>,   // xyz world focal point, w enabled\n"
+    "    focus: vec4<f32>,   // xyz focal point in NDC, w lowest height the path opens\n"
     "    params: vec4<f32>,  // x radius_px, y softness_px, z viewport_w, w viewport_h\n"
-    "    params2: vec4<f32>, // x enabled (0/1), y,z,w pad\n"
+    "    path: vec4<f32>,    // x,y field origin (world x,z), z 1/span, w 3/height (0 = none)\n"
+    "    ray: vec4<f32>,     // x,y ground travelled along the view ray per metre down\n"
     "    mask: array<vec4<u32>, 8>,\n"
     "};\n";
 
 static const char SANG_GPU_CUTOUT_BIND_G2_WGSL[] =
-    "@group(2) @binding(0) var<uniform> cut: CutoutParams;\n";
+    "@group(2) @binding(0) var<uniform> cut: CutoutParams;\n"
+    "@group(2) @binding(1) var cut_path: texture_2d<f32>;\n"
+    "@group(2) @binding(2) var cut_samp: sampler;\n";
 
 static const char SANG_GPU_CUTOUT_BIND_G3_WGSL[] =
-    "@group(3) @binding(0) var<uniform> cut: CutoutParams;\n";
+    "@group(3) @binding(0) var<uniform> cut: CutoutParams;\n"
+    "@group(3) @binding(1) var cut_path: texture_2d<f32>;\n"
+    "@group(3) @binding(2) var cut_samp: sampler;\n";
 
-// R9 — WGSL: ordered Bayer 4x4 dithering + cutout of static R1 fragments between camera and focal point within a screen radius (any projection mode via view_proj).
+// R9 — WGSL: opening cut through the opted-in static meshes, between the camera
+// and what they hide. One smooth value adds a screen disc around the focus and a
+// walkable path read from a ground field; the mesh is removed above 0.5 and
+// darkens just before, so both shapes share one clean edge without any noise.
 static const char SANG_GPU_CUTOUT_FN_WGSL[] =
-    "fn fx_cut_sstep(e0: f32, e1: f32, x: f32) -> f32 {\n"
-    "    let d = e1 - e0;\n"
-    "    if (abs(d) <= 0.000001) {\n"
-    "        if (x >= e1) { return 1.0; }\n"
-    "        return 0.0;\n"
-    "    }\n"
-    "    let t = clamp((x - e0) / d, 0.0, 1.0);\n"
-    "    return t * t * (3.0 - 2.0 * t);\n"
-    "}\n"
-    "const FX_BAYER = array<f32, 16>(\n"
-    "    0.5 / 16.0, 8.5 / 16.0, 2.5 / 16.0, 10.5 / 16.0,\n"
-    "    12.5 / 16.0, 4.5 / 16.0, 14.5 / 16.0, 6.5 / 16.0,\n"
-    "    3.5 / 16.0, 11.5 / 16.0, 1.5 / 16.0, 9.5 / 16.0,\n"
-    "    15.5 / 16.0, 7.5 / 16.0, 13.5 / 16.0, 5.5 / 16.0);\n"
-    "fn fx_bayer_threshold(x: i32, y: i32) -> f32 {\n"
-    "    let ux = u32(x) & 3u;\n"
-    "    let uy = u32(y) & 3u;\n"
-    "    return FX_BAYER[uy * 4u + ux];\n"
-    "}\n"
-    "fn fx_cutout_threshold(p: vec2<f32>) -> f32 {\n"
-    "    let v = fract(0.06711056 * p.x + 0.00583715 * p.y);\n"
-    "    return fract(52.9829189 * v);\n"
-    "}\n"
-    "fn fx_cutout_word(mi: u32) -> u32 {\n"
-    "    let wi = mi >> 5u;\n"
-    "    let v = cut.mask[wi >> 2u];\n"
-    "    let k = wi & 3u;\n"
-    "    if (k == 0u) { return v.x; }\n"
-    "    if (k == 1u) { return v.y; }\n"
-    "    if (k == 2u) { return v.z; }\n"
-    "    return v.w;\n"
-    "}\n"
-    "fn fx_cutout_maybe_discard(wp: vec3<f32>, mat_ix: u32) {\n"
-    "    if (cut.params2.x < 0.5) { return; }\n"
+    "fn fx_cutout_opted(mat_ix: u32) -> bool {\n"
     "    let mi = min(mat_ix, 1023u);\n"
-    "    let word = fx_cutout_word(mi);\n"
-    "    if (((word >> (mi & 31u)) & 1u) == 0u) { return; }\n"
-    "    let clip_f = frame.view_proj * vec4<f32>(wp, 1.0);\n"
-    "    let clip_c = frame.view_proj * vec4<f32>(cut.focus.xyz, 1.0);\n"
-    "    if (clip_f.w <= 0.00001 || clip_c.w <= 0.00001) { return; }\n"
-    "    let ndc_f = clip_f.xy / clip_f.w;\n"
-    "    let ndc_c = clip_c.xy / clip_c.w;\n"
-    "    let zf = clip_f.z / clip_f.w;\n"
-    "    let zc = clip_c.z / clip_c.w;\n"
-    "    if (!(zf < zc - 0.0001)) { return; }\n"
-    "    let vw = vec2<f32>(cut.params.z, cut.params.w);\n"
-    "    let pf = vec2<f32>((ndc_f.x * 0.5 + 0.5) * vw.x, (0.5 - ndc_f.y * 0.5) * vw.y);\n"
-    "    let pc = vec2<f32>((ndc_c.x * 0.5 + 0.5) * vw.x, (0.5 - ndc_c.y * 0.5) * vw.y);\n"
-    "    let dist = length(pf - pc);\n"
-    "    let radius = max(cut.params.x, 0.0);\n"
-    "    var cov = 0.0;\n"
-    "    if (radius > 0.0) {\n"
-    "        if (cut.params.y <= 0.0001) {\n"
-    "            if (dist <= radius) { cov = 1.0; }\n"
-    "        } else {\n"
-    "            let soft = clamp(cut.params.y, 0.0, radius);\n"
-    "            cov = 1.0 - fx_cut_sstep(max(radius - soft, 0.0), radius, dist);\n"
-    "        }\n"
+    "    let wi = mi >> 5u;\n"
+    "    return ((cut.mask[wi >> 2u][wi & 3u] >> (mi & 31u)) & 1u) != 0u;\n"
+    "}\n"
+    // Round part at a screen place, whatever the depth.
+    "fn fx_cutout_disc(ndc: vec2<f32>) -> f32 {\n"
+    "    let dist = length((ndc - cut.focus.xy) * 0.5 * cut.params.zw);\n"
+    "    return 1.0 - smoothstep(cut.params.x - cut.params.y, cut.params.x + cut.params.y, dist);\n"
+    "}\n"
+    // Path as seen from the ground point behind a place: see sang_gpu_sweep_path.
+    "fn fx_cutout_path(ground: vec2<f32>) -> vec4<f32> {\n"
+    "    let uv = (ground - cut.path.xy) * cut.path.z;\n"
+    "    return textureSampleLevel(cut_path, cut_samp, uv, 0.0);\n"
+    "}\n"
+    "fn fx_cutout_value(wp: vec3<f32>) -> f32 {\n"
+    "    var value = 0.0;\n"
+    "    if (cut.params.x >= 1.0) {\n"
+    "        let clip = frame.view_proj * vec4<f32>(wp, 1.0);\n"
+    "        let ndc = clip.xyz / max(clip.w, 0.00001);\n"
+    "        if (ndc.z < cut.focus.z - 0.0001) { value = fx_cutout_disc(ndc.xy); }\n"
     "    }\n"
-    "    // Wall base kept in the bubble: no empty interior.\n"
-    "    cov = cov * fx_cut_sstep(0.30, 0.95, wp.y);\n"
-    "    if (cov <= 0.0) { return; }\n"
-    "    if (fx_cutout_threshold(vec2<f32>(floor(pf.x), floor(pf.y))) < cov) { discard; }\n"
+    "    let y = wp.y - 0.1;\n" // what lies on the path itself stays
+    "    if (cut.path.w > 0.0 && y >= max(cut.focus.w, 0.0)) {\n"
+    "        let open = fx_cutout_path(wp.xz + cut.ray.xy * wp.y);\n"
+    "        let t = min(y * cut.path.w, 3.0);\n"
+    "        var low = open.x;\n"
+    "        var high = open.y;\n"
+    "        if (t >= 2.0) { low = open.z; high = open.w; } else if (t >= 1.0) { low = open.y; high = open.z; }\n"
+    "        value += mix(low, high, t - min(floor(t), 2.0));\n"
+    "    }\n"
+    "    return value;\n"
+    "}\n"
+    "fn fx_cutout_edge(value: f32) -> f32 {\n"
+    "    return 1.0 - 0.5 * smoothstep(0.25, 0.5, value);\n"
     "}\n";
 
 static const char SANG_GPU_R2_CUTOUT_FS_WGSL[] =
     "@fragment\n"
     "fn fs_gbuffer_cutout_skin(in: FIn) -> GOut {\n"
-    "    if (cut.params2.x >= 0.5) {\n"
-    "        let clip_f = frame.view_proj * vec4<f32>(in.world_pos, 1.0);\n"
-    "        let clip_c = frame.view_proj * vec4<f32>(cut.focus.xyz, 1.0);\n"
-    "        if (clip_f.w > 0.00001 && clip_c.w > 0.00001) {\n"
-    "            let ndc_f = clip_f.xy / clip_f.w;\n"
-    "            let ndc_c = clip_c.xy / clip_c.w;\n"
-    "            let zf = clip_f.z / clip_f.w;\n"
-    "            let zc = clip_c.z / clip_c.w;\n"
-    "            if (zf < zc - 0.0001) {\n"
-    "                let vw = vec2<f32>(cut.params.z, cut.params.w);\n"
-    "                let pf = vec2<f32>((ndc_f.x * 0.5 + 0.5) * vw.x, (0.5 - ndc_f.y * 0.5) * vw.y);\n"
-    "                let pc = vec2<f32>((ndc_c.x * 0.5 + 0.5) * vw.x, (0.5 - ndc_c.y * 0.5) * vw.y);\n"
-    "                let dist = length(pf - pc);\n"
-    "                let radius = max(cut.params.x, 0.0);\n"
-    "                var cov = 0.0;\n"
-    "                if (radius > 0.0) {\n"
-    "                    if (cut.params.y <= 0.0001) { if (dist <= radius) { cov = 1.0; } }\n"
-    "                    else { let soft = clamp(cut.params.y, 0.0, radius); cov = 1.0 - fx_cut_sstep(max(radius - soft, 0.0), radius, dist); }\n"
-    "                }\n"
-    "                if (cov > 0.0 && fx_cutout_threshold(vec2<f32>(floor(pf.x), floor(pf.y))) < cov) { discard; }\n"
-    "            }\n"
-    "        }\n"
-    "    }\n"
+    "    let value = fx_cutout_value(in.world_pos);\n"
+    "    if (value > 0.5) { discard; }\n"
+    "    let edge = fx_cutout_edge(value);\n"
     "    let mat_count = max(arrayLength(&materials), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
@@ -4147,8 +4124,8 @@ static const char SANG_GPU_R2_CUTOUT_FS_WGSL[] =
     "    let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);\n"
     "    var out: GOut;\n"
     "    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u);\n"
-    "    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(fxr.glow, 0.0);\n"
+    "    out.g1 = vec4<f32>(fxr.base * edge, clamp(m.metallic, 0.0, 1.0));\n"
+    "    out.g2 = vec4<f32>(fxr.glow * edge, 0.0);\n"
     "    return out;\n"
     "}\n";
 
@@ -4156,7 +4133,10 @@ static const char SANG_GPU_R1_CUTOUT_FS_WGSL[] =
     SANG_GBUF_OUT_WGSL
     "@fragment\n"
     "fn fs_gbuffer_cutout(in: FIn) -> GOut {\n"
-    "    fx_cutout_maybe_discard(in.world_pos, in.mat_ix);\n"
+    "    var value = 0.0;\n"
+    "    if (fx_cutout_opted(in.mat_ix)) { value = fx_cutout_value(in.world_pos); }\n"
+    "    if (value > 0.5) { discard; }\n"
+    "    let edge = fx_cutout_edge(value);\n"
     "    let mat_count = max(u32(frame.params.y), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
@@ -4166,8 +4146,8 @@ static const char SANG_GPU_R1_CUTOUT_FS_WGSL[] =
     "    let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0));\n"
     "    var out: GOut;\n"
     "    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false);\n"
-    "    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
+    "    out.g1 = vec4<f32>(surf.base * edge, clamp(m.metallic, 0.0, 1.0));\n"
+    "    out.g2 = vec4<f32>(m.emissive.rgb * edge, 0.0);\n"
     "    return out;\n"
     "}\n";
 
@@ -4177,7 +4157,10 @@ static const char SANG_GPU_R1_CUTOUT_TEX_FS_WGSL[] =
     "fn fs_gbuffer_cutout_tex(in: FIn) -> GOut {\n"
     "    let dx = dpdx(in.uv);\n"
     "    let dy = dpdy(in.uv);\n"
-    "    fx_cutout_maybe_discard(in.world_pos, in.mat_ix);\n"
+    "    var value = 0.0;\n"
+    "    if (fx_cutout_opted(in.mat_ix)) { value = fx_cutout_value(in.world_pos); }\n"
+    "    if (value > 0.5) { discard; }\n"
+    "    let edge = fx_cutout_edge(value);\n"
     "    let mat_count = max(u32(frame.params.y), 1u);\n"
     "    let m = materials[min(in.mat_ix, mat_count - 1u)];\n"
     "    var n = vec3<f32>(0.0, 0.0, 0.0);\n"
@@ -4189,8 +4172,8 @@ static const char SANG_GPU_R1_CUTOUT_TEX_FS_WGSL[] =
     "    let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0));\n"
     "    var out: GOut;\n"
     "    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false);\n"
-    "    out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));\n"
-    "    out.g2 = vec4<f32>(m.emissive.rgb, 0.0);\n"
+    "    out.g1 = vec4<f32>(surf.base * edge, clamp(m.metallic, 0.0, 1.0));\n"
+    "    out.g2 = vec4<f32>(m.emissive.rgb * edge, 0.0);\n"
     "    return out;\n"
     "}\n";
 
@@ -4697,6 +4680,7 @@ static void sang_gpu_reset_fx(SangGpu *s) {
     s->fx_cutout_softness_px = 30.0f;
     memset(s->fx_cutout_mask, 0, sizeof(s->fx_cutout_mask));
     s->fx_cutout_mask_any = 0;
+    s->fx_cutout_path[3] = 0.0f;
     s->fx_cutout_material_count = 0u;
     s->fx_silhouette_enabled = 0;
     s->fx_sil_pos[0] = 0.0f; s->fx_sil_pos[1] = 1.0f; s->fx_sil_pos[2] = 0.0f;
@@ -6121,10 +6105,44 @@ void sang_gpu_set_fx_cutout(const float *v, uint64_t n) {
     for (int i = 0; i < 5; i++) {
         if (!isfinite(v[i])) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     }
-    if (!(v[3] > 0.0f) || v[4] < 0.0f) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
+    if (v[3] < 0.0f || v[4] < 0.0f) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return; }
     for (int i = 0; i < 3; i++) g_sang.fx_cutout_focus[i] = v[i];
     g_sang.fx_cutout_radius_px = v[3];
     g_sang.fx_cutout_softness_px = v[4];
+}
+
+// Path of the cutout: SIZE x SIZE bytes over a ground square, v = origin x,
+// origin z, span, height, prop height. n = 0 removes it.
+uint64_t sang_gpu_set_fx_cutout_path(const uint8_t *px, uint64_t n, const float *v, uint64_t vn) {
+    SangGpu *s = &g_sang;
+    const uint32_t size = SANG_GPU_CUTOUT_PATH_SIZE;
+    if (n == 0uLL) { s->fx_cutout_path[3] = 0.0f; return 1uLL; }
+    int ok = px && v && vn == 5uLL && n == (uint64_t)size * size;
+    for (int i = 0; ok && i < 5; i++) ok = isfinite(v[i]);
+    if (!ok || !(v[2] > 0.0f) || !(v[3] > 0.0f)) { s->last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    uint32_t lo[2] = { size, size }, hi[2] = { 0u, 0u };
+    for (uint32_t j = 0u; j < size; j++) {
+        for (uint32_t i = 0u; i < size; i++) {
+            if (px[j * size + i] == 0u) continue;
+            if (i < lo[0]) lo[0] = i;
+            if (j < lo[1]) lo[1] = j;
+            if (i > hi[0]) hi[0] = i;
+            if (j > hi[1]) hi[1] = j;
+        }
+    }
+    if (lo[0] == size) { s->fx_cutout_path[3] = 0.0f; return 1uLL; } // nothing open
+    if (memcmp(s->fx_cutout_path, v, 4u * sizeof(float)) != 0) s->fx_cutout_path_dirty = 1;
+    memcpy(s->fx_cutout_path, v, 4u * sizeof(float));
+    s->fx_cutout_prop_height = v[4];
+    for (int a = 0; a < 2; a++) {
+        s->fx_cutout_path_texels[a] = (int)lo[a];
+        s->fx_cutout_path_texels[2 + a] = (int)hi[a];
+    }
+    if (memcmp(s->fx_cutout_path_px, px, sizeof(s->fx_cutout_path_px)) != 0) {
+        memcpy(s->fx_cutout_path_px, px, sizeof(s->fx_cutout_path_px));
+        s->fx_cutout_path_dirty = 1;
+    }
+    return 1uLL;
 }
 
 uint64_t sang_gpu_set_fx_cutout_material(uint64_t index, uint64_t on) {
@@ -6141,6 +6159,13 @@ uint64_t sang_gpu_set_fx_cutout_material(uint64_t index, uint64_t on) {
 }
 
 static SangGpuModel *sang_gpu_model_of(uint64_t model_id);
+
+uint64_t sang_gpu_set_fx_cutout_prop(uint64_t model_id, uint64_t on) {
+    SangGpuModel *m = sang_gpu_model_of(model_id);
+    if (!m) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    m->cutout_prop = on ? 1 : 0;
+    return 1uLL;
+}
 
 // R9: opt-in cutout for a persistent static model (building/prop).
 uint64_t sang_gpu_set_fx_cutout_model(uint64_t model_id, uint64_t on) {
@@ -7829,9 +7854,93 @@ static uint64_t sang_gpu_cull_list(const SangGpuModel *m, const SangBox3 *boxes,
     return n;
 }
 
+// Turns the path given on the ground into what the view rays need. A ray that
+// reaches the ground at a texel crossed the path earlier, up to its height: each
+// texel keeps the widest opening met on the ground, then up to 1/3, 2/3 and all
+// of the height. One bilinear read per fragment replaces a walk along the ray.
+// The rays are parallel: orthographic views only.
+static void sang_gpu_sweep_path(SangGpu *s) {
+    enum { N = SANG_GPU_CUTOUT_PATH_SIZE };
+    const float *vp = s->frame.view_proj;
+    s->fx_cutout_swept = 0;
+    if (!(s->fx_cutout_path[3] > 0.0f) || vp[3] != 0.0f || vp[7] != 0.0f || vp[11] != 0.0f) return;
+    const float ray[3] = {
+        vp[4] * vp[9] - vp[8] * vp[5], vp[8] * vp[1] - vp[0] * vp[9], vp[0] * vp[5] - vp[4] * vp[1],
+    };
+    if (fabsf(ray[1]) < 1e-9f) return;
+    const float slope[2] = { -ray[0] / ray[1], -ray[2] / ray[1] };
+    s->fx_cutout_swept = 1;
+    if (!s->fx_cutout_path_dirty && memcmp(slope, s->fx_cutout_slope, sizeof(slope)) == 0) return;
+    memcpy(s->fx_cutout_slope, slope, sizeof(slope));
+    s->fx_cutout_path_dirty = 0;
+    s->fx_cutout_sweep_dirty = 1;
+    memset(s->fx_cutout_sweep, 0, sizeof(s->fx_cutout_sweep));
+    int lo[2] = { N, N }, hi[2] = { -1, -1 };
+    const float texel = s->fx_cutout_path[2] / (float)N;
+    for (int k = 0; k <= 12; k++) {
+        // The path at this height is the ground field moved along the rays.
+        const float h = s->fx_cutout_path[3] * (float)k / 12.0f;
+        const float mx = slope[0] * h / texel, mz = slope[1] * h / texel;
+        const int ix = (int)floorf(mx), iz = (int)floorf(mz);
+        const int fx = (int)((mx - (float)ix) * 256.0f), fz = (int)((mz - (float)iz) * 256.0f);
+        const int *b = s->fx_cutout_path_texels;
+        for (int j = b[1] + iz; j <= b[3] + iz + 1; j++) {
+            if (j < 1 || j >= N - 1) continue; // the border stays closed
+            for (int i = b[0] + ix; i <= b[2] + ix + 1; i++) {
+                if (i < 1 || i >= N - 1) continue;
+                const int u = i - ix, v = j - iz;
+                #define SANG_AT(x, y) (((x) < 0 || (y) < 0 || (x) >= N || (y) >= N) ? 0 : (int)s->fx_cutout_path_px[(y) * N + (x)])
+                const int a = SANG_AT(u, v) * (256 - fx) + SANG_AT(u - 1, v) * fx;
+                const int c = SANG_AT(u, v - 1) * (256 - fx) + SANG_AT(u - 1, v - 1) * fx;
+                #undef SANG_AT
+                const uint8_t open = (uint8_t)((a * (256 - fz) + c * fz) >> 16);
+                uint8_t *out = &s->fx_cutout_sweep[(j * N + i) * 4];
+                for (int q = (k + 3) / 4; q < 4; q++) if (open > out[q]) out[q] = open;
+                if (open < 60u) continue; // below the darkened edge
+                if (i < lo[0]) lo[0] = i;
+                if (j < lo[1]) lo[1] = j;
+                if (i > hi[0]) hi[0] = i;
+                if (j > hi[1]) hi[1] = j;
+            }
+        }
+    }
+    for (int a = 0; a < 2; a++) {
+        s->fx_cutout_path_box[a] = s->fx_cutout_path[a] + ((float)lo[a] - 0.5f) * texel;
+        s->fx_cutout_path_box[2 + a] = s->fx_cutout_path[a] + ((float)hi[a] + 1.5f) * texel;
+    }
+}
+
+// 1 if the world box may hide the open path: its shadow along the view rays,
+// down to the ground, reaches the open part of the swept field.
+static int sang_gpu_box_near_path(const SangGpu *s, const SangBox3 *b) {
+    if (!s->fx_cutout_swept) return 0;
+    const float *box = s->fx_cutout_path_box, *slope = s->fx_cutout_slope;
+    // The box and its shadow must also meet across the view.
+    for (int a = 0; a < 2; a++) {
+        const float move = slope[a] * (b->max[1] > 0.0f ? b->max[1] : 0.0f);
+        const float lo = b->min[a * 2] + (move < 0.0f ? move : 0.0f);
+        const float hi = b->max[a * 2] + (move > 0.0f ? move : 0.0f);
+        if (hi < box[a] || lo > box[2 + a]) return 0;
+    }
+    const float n[2] = { -slope[1], slope[0] };
+    float r[2][2] = { { FLT_MAX, -FLT_MAX }, { FLT_MAX, -FLT_MAX } };
+    for (int c = 0; c < 4; c++) {
+        const float at[2] = {
+            n[0] * ((c & 1) ? b->max[0] : b->min[0]) + n[1] * ((c & 2) ? b->max[2] : b->min[2]),
+            n[0] * ((c & 1) ? box[2] : box[0]) + n[1] * ((c & 2) ? box[3] : box[1]),
+        };
+        for (int q = 0; q < 2; q++) {
+            if (at[q] < r[q][0]) r[q][0] = at[q];
+            if (at[q] > r[q][1]) r[q][1] = at[q];
+        }
+    }
+    return r[0][0] <= r[1][1] && r[1][0] <= r[0][1];
+}
 // 1 if the cutout may remove a fragment of the world box: conservative on the
 // screen disc and on the depth of the focus. Same projection as the shaders.
 static int sang_gpu_box_near_cutout(const SangGpu *s, const SangBox3 *b, uint32_t width, uint32_t height) {
+    if (sang_gpu_box_near_path(s, b)) return 1;
+    if (s->fx_cutout_radius_px < 1.0f) return 0;
     const float *vp = s->frame.view_proj;
     float f[4];
     for (int r = 0; r < 4; r++) {
@@ -7853,8 +7962,9 @@ static int sang_gpu_box_near_cutout(const SangGpu *s, const SangBox3 *b, uint32_
             if (q > hi[a]) hi[a] = q;
         }
     }
-    const float rx = (s->fx_cutout_radius_px + 2.0f) * 2.0f / (float)width;
-    const float ry = (s->fx_cutout_radius_px + 2.0f) * 2.0f / (float)height;
+    const float reach = s->fx_cutout_radius_px + s->fx_cutout_softness_px + 2.0f;
+    const float rx = reach * 2.0f / (float)width;
+    const float ry = reach * 2.0f / (float)height;
     const float cx = f[0] / f[3], cy = f[1] / f[3], cz = f[2] / f[3];
     return !(lo[0] > cx + rx || hi[0] < cx - rx || lo[1] > cy + ry || hi[1] < cy - ry || lo[2] > cz);
 }
@@ -7872,6 +7982,17 @@ static uint64_t sang_gpu_split_cutout(const SangGpu *s, SangGpuModel *m, const S
         }
         if (!near_cutout) m->cut_count = count - n;
     }
+    // Nearest first: a discard gives up the early depth write, so the order is
+    // what still spares the hidden faces.
+    const float *vp = s->frame.view_proj;
+    #define SANG_DEPTH(q) (vp[2] * (q).model[12] + vp[6] * (q).model[13] + vp[10] * (q).model[14])
+    for (uint64_t i = count - m->cut_count + 1u; i < count; i++) {
+        const SangGpuInstance held = list[i];
+        uint64_t j = i;
+        for (; j > count - m->cut_count && SANG_DEPTH(list[j - 1u]) > SANG_DEPTH(held); j--) list[j] = list[j - 1u];
+        list[j] = held;
+    }
+    #undef SANG_DEPTH
     return n;
 }
 
@@ -9869,7 +9990,14 @@ static void sang_gpu_release_cutout(SangGpu *s) {
     if (s->r1_cutout_tex_shader) wgpuShaderModuleRelease(s->r1_cutout_tex_shader);
     if (s->r2_cutout_shader) wgpuShaderModuleRelease(s->r2_cutout_shader);
     if (s->cutout_bg) wgpuBindGroupRelease(s->cutout_bg);
+    if (s->cutout_prop_bg) wgpuBindGroupRelease(s->cutout_prop_bg);
+    if (s->cutout_prop_buf) wgpuBufferRelease(s->cutout_prop_buf);
+    s->cutout_prop_bg = NULL; s->cutout_prop_buf = NULL;
     if (s->cutout_uni_buf) wgpuBufferRelease(s->cutout_uni_buf);
+    if (s->cutout_path_samp) wgpuSamplerRelease(s->cutout_path_samp);
+    if (s->cutout_path_view) wgpuTextureViewRelease(s->cutout_path_view);
+    if (s->cutout_path_tex) wgpuTextureRelease(s->cutout_path_tex);
+    s->cutout_path_samp = NULL; s->cutout_path_view = NULL; s->cutout_path_tex = NULL;
     if (s->cutout_bgl) wgpuBindGroupLayoutRelease(s->cutout_bgl);
     s->r1_gbuf_cutout_pipeline = NULL;
     s->r1_gbuf_cutout_tex_pipeline = NULL;
@@ -10015,29 +10143,55 @@ static int sang_gpu_init_cutout(SangGpu *s) {
     }
     WGPUDevice dev = s->device;
     int ok = 0;
-    WGPUBindGroupLayoutEntry ce[1];
+    WGPUBindGroupLayoutEntry ce[3];
     memset(ce, 0, sizeof(ce));
     ce[0].binding = 0u;
     ce[0].visibility = WGPUShaderStage_Fragment;
     ce[0].buffer.type = WGPUBufferBindingType_Uniform;
+    ce[1].binding = 1u;
+    ce[1].visibility = WGPUShaderStage_Fragment;
+    ce[1].texture.sampleType = WGPUTextureSampleType_Float;
+    ce[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+    ce[2].binding = 2u;
+    ce[2].visibility = WGPUShaderStage_Fragment;
+    ce[2].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor cbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    cbld.entryCount = 1u;
+    cbld.entryCount = 3u;
     cbld.entries = ce;
     s->cutout_bgl = wgpuDeviceCreateBindGroupLayout(dev, &cbld);
     if (!s->cutout_bgl) goto fail;
     s->cutout_uni_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuCutoutParams));
-    if (!s->cutout_uni_buf) goto fail;
-    WGPUBindGroupEntry cbe[1];
+    s->cutout_prop_buf = sang_gpu_make_buffer(dev, WGPUBufferUsage_Uniform, sizeof(SangGpuCutoutParams));
+    if (!s->cutout_uni_buf || !s->cutout_prop_buf) goto fail;
+    WGPUTextureDescriptor ptd = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    ptd.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    ptd.size = (WGPUExtent3D){ SANG_GPU_CUTOUT_PATH_SIZE, SANG_GPU_CUTOUT_PATH_SIZE, 1u };
+    ptd.format = WGPUTextureFormat_RGBA8Unorm;
+    s->cutout_path_tex = wgpuDeviceCreateTexture(dev, &ptd);
+    s->cutout_path_view = s->cutout_path_tex ? wgpuTextureCreateView(s->cutout_path_tex, NULL) : NULL;
+    WGPUSamplerDescriptor psd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    psd.magFilter = WGPUFilterMode_Linear;
+    psd.minFilter = WGPUFilterMode_Linear;
+    s->cutout_path_samp = wgpuDeviceCreateSampler(dev, &psd);
+    if (!s->cutout_path_view || !s->cutout_path_samp) goto fail;
+    s->fx_cutout_sweep_dirty = 1;
+    WGPUBindGroupEntry cbe[3];
     memset(cbe, 0, sizeof(cbe));
     cbe[0].binding = 0u;
     cbe[0].buffer = s->cutout_uni_buf;
     cbe[0].size = sizeof(SangGpuCutoutParams);
+    cbe[1].binding = 1u;
+    cbe[1].textureView = s->cutout_path_view;
+    cbe[2].binding = 2u;
+    cbe[2].sampler = s->cutout_path_samp;
     WGPUBindGroupDescriptor cbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     cbgd.layout = s->cutout_bgl;
-    cbgd.entryCount = 1u;
+    cbgd.entryCount = 3u;
     cbgd.entries = cbe;
     s->cutout_bg = wgpuDeviceCreateBindGroup(dev, &cbgd);
-    if (!s->cutout_bg) goto fail;
+    cbe[0].buffer = s->cutout_prop_buf;
+    s->cutout_prop_bg = wgpuDeviceCreateBindGroup(dev, &cbgd);
+    if (!s->cutout_bg || !s->cutout_prop_bg) goto fail;
 
     // R1 cutout module without textures: R1_HEAD + env (group 1) + cutout (group 2).
     const char *p_nont[9] = {
@@ -12115,6 +12269,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (s->models[mi].used && s->models[mi].cutout_enabled) { any_model_cutout = 1; break; }
     }
     int cutout_active = s->fx_cutout_enabled && (s->fx_cutout_mask_any || any_model_cutout);
+    if (cutout_active) sang_gpu_sweep_path(s);
     if ((fx_active || cutout_active) && !s->hdr_enabled) {
         // FX/cutout effects require the HDR deferred path (HDR target).
         s->last_error = SANG_GPU_ERR_FX;
@@ -12453,16 +12608,40 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (cutout_active) {
             SangGpuCutoutParams cp;
             memset(&cp, 0, sizeof(cp));
-            for (int i = 0; i < 3; i++) cp.focus[i] = s->fx_cutout_focus[i];
-            cp.focus[3] = 1.0f;
-            cp.params[0] = s->fx_cutout_radius_px;
-            cp.params[1] = s->fx_cutout_softness_px;
+            const float *vp = s->frame.view_proj, *f = s->fx_cutout_focus;
+            float fc[4];
+            for (int r = 0; r < 4; r++) fc[r] = vp[r] * f[0] + vp[4 + r] * f[1] + vp[8 + r] * f[2] + vp[12 + r];
+            if (fc[3] > 0.00001f) {
+                for (int i = 0; i < 3; i++) cp.focus[i] = fc[i] / fc[3];
+                cp.params[0] = s->fx_cutout_radius_px;
+            }
+            cp.params[1] = s->fx_cutout_softness_px > 0.5f ? s->fx_cutout_softness_px : 0.5f;
             cp.params[2] = (float)width;
             cp.params[3] = (float)height;
-            cp.params2[0] = 1.0f;
+            if (s->fx_cutout_swept) {
+                cp.path[0] = s->fx_cutout_path[0];
+                cp.path[1] = s->fx_cutout_path[1];
+                cp.path[2] = 1.0f / s->fx_cutout_path[2];
+                cp.path[3] = 3.0f / s->fx_cutout_path[3];
+                cp.ray[0] = s->fx_cutout_slope[0];
+                cp.ray[1] = s->fx_cutout_slope[1];
+                if (s->fx_cutout_sweep_dirty) {
+                    WGPUTexelCopyTextureInfo pdst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+                    pdst.texture = s->cutout_path_tex;
+                    WGPUTexelCopyBufferLayout play = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+                    play.bytesPerRow = SANG_GPU_CUTOUT_PATH_SIZE * 4u;
+                    play.rowsPerImage = SANG_GPU_CUTOUT_PATH_SIZE;
+                    const WGPUExtent3D pext = { SANG_GPU_CUTOUT_PATH_SIZE, SANG_GPU_CUTOUT_PATH_SIZE, 1u };
+                    wgpuQueueWriteTexture(queue, &pdst, s->fx_cutout_sweep, sizeof(s->fx_cutout_sweep), &play, &pext);
+                    s->stat_bytes_frame += sizeof(s->fx_cutout_sweep);
+                    s->fx_cutout_sweep_dirty = 0;
+                }
+            }
             memcpy(cp.mask, s->fx_cutout_mask, sizeof(cp.mask));
             wgpuQueueWriteBuffer(queue, s->cutout_uni_buf, 0u, &cp, sizeof(SangGpuCutoutParams));
-            s->stat_bytes_frame += sizeof(SangGpuCutoutParams);
+            cp.focus[3] = s->fx_cutout_prop_height;
+            wgpuQueueWriteBuffer(queue, s->cutout_prop_buf, 0u, &cp, sizeof(SangGpuCutoutParams));
+            s->stat_bytes_frame += 2u * sizeof(SangGpuCutoutParams);
         }
         if (s->xray_enabled && s->xray_uni_buf) {
             float xp[12];
@@ -12647,7 +12826,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (r1_draw && s->r1_gbuf_pipeline) {
             if (cutout_active && s->r1_gbuf_cutout_pipeline && s->env_bg && s->cutout_bg) {
                 // R9: static R1 geometry with opt-in occlusion cutout
-                // per material (ordered Bayer 4x4 dithering in the FS).
+                // per material (smooth outline, no dithering).
                 if (tex_active && s->r1_gbuf_cutout_tex_pipeline) {
                     wgpuRenderPassEncoderSetPipeline(grp, s->r1_gbuf_cutout_tex_pipeline);
                     wgpuRenderPassEncoderSetBindGroup(grp, 0u, s->bind_group, 0u, NULL);
@@ -12739,7 +12918,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
                                         m->cam_first, plain);
                 }
                 if (m->cut_count > 0u) {
-                    wgpuRenderPassEncoderSetBindGroup(grp, 2u, s->cutout_bg, 0u, NULL);
+                    wgpuRenderPassEncoderSetBindGroup(grp, 2u, m->cutout_prop ? s->cutout_prop_bg : s->cutout_bg, 0u, NULL);
                     sang_gpu_draw_faces(s, grp, m, s->r2_gbuf_cutout_pipeline, m->cam_first + plain, m->cut_count);
                 }
                 s->stat_instances += m->cam_count;

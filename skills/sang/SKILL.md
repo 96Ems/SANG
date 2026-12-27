@@ -253,7 +253,7 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
 - Fixed order in the FX pass: premultiplied (decals -> ribbons -> sprites)
   then additive (decals -> ribbons -> sprites) then silhouette.
 - Cutout: static geometry only, never skinned, never shadow pass, ground
-  never cut by default. Ordered Bayer 4x4 dithering.
+  never cut by default. One smooth outline, no dithering.
 - Strict validation: non-finite/out-of-bounds -> entire batch rejected.
 
 ## Textures / baseColor UVs

@@ -596,7 +596,7 @@ by unchanged scripts/verify).
 ## Transparent effects + occlusion cutout — `gpu_fx.blood`, `gpu_renderer.c`
 
 Transparent FX pass into `hdr_color` (after lighting, before
-bloom/tonemap/composite), dithered occlusion cutout of static geometry and
+bloom/tonemap/composite), occlusion cutout of static geometry and
 fallback silhouette. **Everything is opt-in**: without any `gpu_fx_*` call,
 no FX resource/pass/draw is created, `stat_fx_draws` stays 0 and the image
 is **bit-identical** (neutral path SHA-256 == reference, verified by
@@ -650,7 +650,9 @@ Functions (all `needs { GpuHost }` except pure shapes):
 | `gpu_fx_set_soft_distance(d: f32)` | World distance of soft fade against geometry (>0) |
 | `gpu_fx_set_decal_offset(y: f32)` | Decal Y offset (>=0, default 0.02) |
 | `gpu_fx_set_cutout_enabled(on: bool)` | Enables occlusion cutout (global opt-in) |
-| `gpu_fx_set_cutout(focus: Vec3, radius_px: f32, softness_px: f32)` | World focal point + screen radius + softness (pixels) |
+| `gpu_fx_set_cutout(focus: Vec3, radius_px: f32, softness_px: f32)` | Disc: world focal point, screen radius (below 1 = no disc), half width in pixels of the ramp around the radius |
+| `gpu_fx_set_cutout_path(field: Vec<u8>, x: f32, z: f32, span: f32, height: f32, prop_height: f32) -> bool` | Ground path that must not be hidden: `FX_CUTOUT_PATH_SIZE` squared bytes (64x64, rows along +z) over the square of side `span` whose lowest corner is (x, z); 0 = keep, 128 = edge, 255 = open. Cleared up to `height` meters. Empty field = no path; false without any change on bad values |
+| `gpu_fx_set_cutout_prop(model_id: u64, on: bool) -> bool` | Prop standing in the path: whole below `prop_height` |
 | `gpu_fx_set_cutout_material(index: u64, on: bool) -> bool` | **Per-material** opt-in (index < 1024), false if out of bounds |
 | `gpu_fx_set_silhouette_enabled(on: bool)` | Enables the player fine silhouette fallback |
 | `gpu_fx_set_silhouette(center: Vec3, half_width: f32, half_height: f32, color: Vec3, alpha: f32)` | Additive elliptical ring (world center, half-sizes, HDR color, alpha) |
@@ -659,7 +661,6 @@ Functions (all `needs { GpuHost }` except pure shapes):
 | `fx_shape_alpha(shape, u, v, seed) -> f32` | Procedural sprite shape (pure, WGSL mirror, 7 shapes) |
 | `fx_decal_alpha(shape, u, v, fill, seed) -> f32` | Decal shape (pure, WGSL mirror, 5 shapes, fill 0..1) |
 | `fx_silhouette_alpha(u, v) -> f32` | Silhouette elliptical ring |
-| `fx_bayer_threshold(x, y) -> f32` (compat), `fx_cutout_threshold(x, y) -> f32`, `fx_cutout_coverage(dist, radius, softness) -> f32`, `fx_cutout_discard(x, y, dist, radius, softness, between) -> bool` | High-frequency stochastic threshold (Interleaved Gradient Noise, per-pixel grain without visible 4x4 pattern) + coverage/decision (pure; exact WGSL mirror) |
 | `fx_hash2` / `fx_noise2` / `fx_noise1` / `fx_fbm2` | Deterministic procedural noise (WGSL mirrors) |
 
 Behavior:
@@ -678,16 +679,16 @@ Behavior:
 - **Decals**: XZ plane at `y + decal_offset` with Y rotation, soft edge,
   progressive `fill` 0..1 (disk/ring/cone/line/burn extend from center or
   sweep angle/axis), depth test with `decal_offset` tolerance.
-- **Occlusion cutout**: only **static geometry** of the G-buffer whose
-  `material_index` is checked (1024-bit mask). **Never** cut: skinned
-  meshes (characters/players), shadow pass (depth-only), ground unless
-  explicit opt-in of its material. Candidate fragment if `z_frag <
-  z_focus` (between camera and focus) and screen distance to focus within
-  `radius_px`; coverage 1 in the core, decays over `softness_px`, removed
-  if `fx_cutout_threshold(pixel) < coverage` (per-pixel stochastic
-  threshold, no blending). Dedicated cutout pipelines/modules (textured
-  and untextured), the standard path remains intact.
-- **Fallback silhouette**: additive billboard (fine elliptical ring) drawn
+- **Occlusion cutout**: opted-in **static geometry** only (R1 material checked
+  in the 1024-bit mask, or R2 model through `gpu_fx_set_cutout_model`), never
+  skinned meshes nor the shadow pass. Two parts add up to one smooth value,
+  hence one outline: the disc (fragments in front of the focal point) and the
+  path (fragments whose view ray crosses the path between the ground and
+  `height`, and that stand in front of it). Above 0.5 the fragment is removed;
+  from 0.25 to 0.5 it darkens, by half at most. No grain. What lies less than
+  0.1 m above the ground stays. The path is swept along the view rays on the
+  CPU, only when it changes, so a fragment pays one texture read:
+  **orthographic** views only.- **Fallback silhouette**: additive billboard (fine elliptical ring) drawn
   only if the player center is occluded (scene depth < center depth -
   0.02) AND on occluded fragments (scene < silhouette - 0.002); masked by
   depth on visible areas.
@@ -735,8 +736,9 @@ Behavior:
   for wave/telegraph.
 - Occlusion cutout: `cutout_enabled(true)`; `focus = player center`;
   `radius_px ~ 110-180` at 960x600 (proportional to viewport), `softness_px
-  ~ 25-45`; only enable static wall/prop materials (mask), **never** the
-  ground or characters; combine with the fallback silhouette: center =
+  ~ 0.3 x radius`; a path field that is already smooth gives a continuous
+  outline; only opt in static walls and props, **never** the ground or
+  characters; combine with the fallback silhouette: center =
   player, half-sizes 0.6-1.2, cyan/teal color (0.15, 0.85, 1.0), alpha
   0.9.
 - Environment/post settings remain those of the previous sections; the FX
@@ -746,7 +748,7 @@ Behavior:
 
 - Unit tests: 256 green tests including `gpu_fx_tests.blood`: default
   state/setter validation, CPU parity of the 7 sprite shapes + 5 decals +
-  silhouette + noise (Python f64 refs), Bayer/coverage/decision, budgets
+  silhouette + noise (Python f64 refs), cutout path (GPU readback), budgets
   4096/4096/1024 + explicit rejection + invalid inputs + mixed batch +
   overflow/reset.
 - `scripts/verify-r9` (green, outputs `out/r9/`): GPU `hdr_color` readback
@@ -779,10 +781,8 @@ Behavior:
   of sprites/ribbons/decals; order is fixed per mode (premultiplied then
   additive); decals are coplanar to ground Y + offset (no projection on
   arbitrary geometry).
-- Cutout: single focal point, radius/softness in pixels, only opt-in static
-  geometry per material (<=1024 materials), no cutout of skinned meshes or
-  shadows; the IGN stochastic threshold avoids the regular 4x4 pattern on
-  softened edges.
+- Cutout: one disc and one path, the path in orthographic views only, only
+  opt-in static geometry, no cutout of skinned meshes or shadows.
 - Silhouette: single billboard ring (not multi-player), approximate
   (ellipse), no contour hugging the exact character shape.
 - Budgets per mode: a batch exceeding capacity is entirely rejected (no
