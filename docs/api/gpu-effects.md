@@ -628,7 +628,8 @@ Structures:
   f32` (0..1).
 - `FxDecal`: `position: Vec3` (y = ground + `decal_offset`), `half_size:
   Vec2` (local XZ), `rotation: f32` (Y yaw), `color: Vec3` HDR, `alpha:
-  f32`, `shape: u32`, `fill: f32` (0..1), `seed: f32`.
+  f32`, `shape: u32`, `fill: f32` (0..1), `seed: f32`, `reveal: bool`
+  (false by default).
 - `GpuFxInfo` (C readback): `orthographic, view_dir: Vec3, near, far,
   soft_distance, decal_offset, cutout_enabled, cutout_focus: Vec3,
   cutout_radius_px, cutout_softness_px, cutout_material_count,
@@ -678,7 +679,13 @@ Behavior:
   segment, depth soft fade. 20 ribbons = 140 segments = **1 draw**.
 - **Decals**: XZ plane at `y + decal_offset` with Y rotation, soft edge,
   progressive `fill` 0..1 (disk/ring/cone/line/burn extend from center or
-  sweep angle/axis), depth test with `decal_offset` tolerance.
+  sweep angle/axis), depth test with `decal_offset` tolerance. A hidden
+  decal is not drawn, unless it is flagged `reveal` and `gpu_fx_xray_set(true)`
+  is on: it then shows at half strength, as an even tint without grain, through
+  fixed scenery only. Fixed scenery means static models that take the
+  world-space materials, marked per pixel in the G-buffer (`g0.w` = 2/3). A
+  skinned model always hides it, whatever its size; a static model that moves
+  must turn `gpu_model_set_surface` off.
 - **Occlusion cutout**: opted-in **static geometry** only (R1 material checked
   in the 1024-bit mask, or R2 model through `gpu_fx_set_cutout_model`), never
   skinned meshes nor the shadow pass. Two parts add up to one smooth value,

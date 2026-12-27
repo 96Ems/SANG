@@ -254,6 +254,8 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
   then additive (decals -> ribbons -> sprites) then silhouette.
 - Cutout: static geometry only, never skinned, never shadow pass, ground
   never cut by default. One smooth outline, no dithering.
+- Hidden decals stay hidden, unless flagged `reveal` with `gpu_fx_xray_set(true)`:
+  an even tint through static scenery, never through a skinned model.
 - Strict validation: non-finite/out-of-bounds -> entire batch rejected.
 
 ## Textures / baseColor UVs

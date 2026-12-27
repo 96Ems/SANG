@@ -516,7 +516,7 @@ typedef struct {
     float pos_seed[4]; // xyz, w seed
     float size[4];     // x = half_w, y = half_h, z = rotation Y, w = shape (0..4)
     float color[4];    // rgb HDR, w alpha
-    float params[4];   // x = fill 0..1, y/z/w pad
+    float params[4];   // x = fill 0..1, y = 1 if shown behind fixed scenery, z/w pad
 } SangGpuFxDecal;      // 64 octets
 
 // Uniforme de frame FX : 176 octets (11 vec4), align 16.
@@ -1166,7 +1166,7 @@ typedef struct {
     WGPUPipelineLayout fx_pl;
     WGPUShaderModule fx_shader;
     WGPUBindGroup fx_bg;
-    WGPUTextureView fx_bg_depth_view;
+    WGPUTextureView fx_bg_depth_view, fx_bg_g0_view;
     WGPURenderPipeline fx_sprite_add_pipeline, fx_sprite_pre_pipeline;
     WGPURenderPipeline fx_ribbon_add_pipeline, fx_ribbon_pre_pipeline;
     WGPURenderPipeline fx_decal_add_pipeline, fx_decal_pre_pipeline;
@@ -1359,7 +1359,8 @@ static int sang_gpu_fx_alloc_staging(SangGpu *s);
 #if SANG_GPU_HAS_WGPU
 // G-buffer layout, 12 bytes per pixel:
 //   g0 RGB10A2Unorm   : octahedral normal (xy), roughness (z), w in thirds:
-//                       0 = no normal, 1 = plain, 2 = takes the world-space materials
+//                       0 = no normal, 1 = plain, 2 = fixed scenery (static model):
+//                       takes the world-space materials, reveals flagged decals
 //   g1 RGBA8UnormSrgb : base color (rgb), metallic (a)
 //   g2 RG11B10Ufloat  : emissive HDR; the HDR color format on adapters that
 //                       cannot render to RG11B10
@@ -4195,7 +4196,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    pos_seed: vec4<f32>,\n"
     "    size: vec4<f32>,   // half_w, half_h, rotation, shape\n"
     "    color: vec4<f32>,  // rgb, alpha\n"
-    "    params: vec4<f32>, // fill\n"
+    "    params: vec4<f32>, // fill, reveal\n"
     "};\n"
     "struct FxFrame {\n"
     "    view_proj: mat4x4<f32>,\n"
@@ -4209,6 +4210,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "};\n"
     "@group(0) @binding(0) var<uniform> fx: FxFrame;\n"
     "@group(0) @binding(1) var scene_depth: texture_depth_2d;\n"
+    "@group(0) @binding(8) var scene_g0: texture_2d<f32>;\n"
     "@group(0) @binding(2) var<storage, read> sprites_a: array<FxSprite>;\n"
     "@group(0) @binding(3) var<storage, read> sprites_p: array<FxSprite>;\n"
     "@group(0) @binding(4) var<storage, read> ribbons_a: array<FxRibbonSeg>;\n"
@@ -4472,13 +4474,6 @@ static const char SANG_GPU_FX_WGSL[] =
     "fn vs_sprite_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SpriteOut {\n"
     "    return sprite_vertex(sprites_p[ii], vi);\n"
     "}\n"
-    "fn fx_xray_hidden(fc: vec4<f32>, rgb: vec3<f32>, a: f32) -> vec4<f32> {\n"
-    "    // FX hidden by a decor: visible through, stable pattern at the screen\n"
-    "    // (hash per pixel), in its own color, attenuated.\n"
-    "    let d = fx_hash2(floor(fc.x), floor(fc.y));\n"
-    "    if (d > 0.30) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n"
-    "    return vec4<f32>(rgb * a * 0.85, a * 0.85);\n"
-    "}\n"
     "@fragment\n"
     "fn fs_sprite(in: SpriteIn) -> @location(0) vec4<f32> {\n"
     "    let shape = u32(in.shape + 0.5);\n"
@@ -4560,6 +4555,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    @location(2) seed: f32,\n"
     "    @location(3) shape: f32,\n"
     "    @location(4) fill: f32,\n"
+    "    @location(5) @interpolate(flat) reveal: f32,\n"
     "};\n"
     "struct DecalIn {\n"
     "    @builtin(position) fc: vec4<f32>,\n"
@@ -4568,6 +4564,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    @location(2) seed: f32,\n"
     "    @location(3) shape: f32,\n"
     "    @location(4) fill: f32,\n"
+    "    @location(5) @interpolate(flat) reveal: f32,\n"
     "};\n"
     "fn decal_vertex(d: FxDecal, vi: u32) -> DecalOut {\n"
     "    let q = FX_QUAD[vi];\n"
@@ -4585,6 +4582,7 @@ static const char SANG_GPU_FX_WGSL[] =
     "    out.seed = d.pos_seed.w;\n"
     "    out.shape = d.size.w;\n"
     "    out.fill = d.params.x;\n"
+    "    out.reveal = d.params.y * fx.params2.z;\n"
     "    return out;\n"
     "}\n"
     "@vertex\n"
@@ -4606,9 +4604,11 @@ static const char SANG_GPU_FX_WGSL[] =
     "    let fl = fx_lin_depth(in.fc.z);\n"
     "    let sl = fx_lin_depth(scene_z);\n"
     "    if (fl > sl + max(fx.params.w, 0.0001)) {\n"
-    "        // A nearby occluder is a character standing on the decal, not a wall.\n"
-    "        if (fx.params2.z < 0.5 || fl - sl < 2.5) { discard; }\n"
-    "        return fx_xray_hidden(in.fc, in.color.rgb, a);\n"
+    "        // Hidden: only a flagged decal shows, only through fixed scenery (g0.w\n"
+    "        // = 2/3), as an even tint. A character hides it whatever its size.\n"
+    "        if (in.reveal < 0.5 || textureLoad(scene_g0, coord, 0).w < 0.5) { discard; }\n"
+    "        let dim = a * 0.5;\n"
+    "        return vec4<f32>(in.color.rgb * dim, dim);\n"
     "    }\n"
     "    return vec4<f32>(in.color.rgb * a, a);\n"
     "}\n"
@@ -6051,7 +6051,8 @@ uint64_t sang_gpu_fx_submit_decals(const float *data, uint64_t n, uint64_t addit
         ok = ok && isfinite(f[10]) && f[10] >= 0.0f;
         ok = ok && isfinite(f[11]) && f[11] >= 0.0f && f[11] <= 1.0f;
         ok = ok && isfinite(f[12]) && f[12] >= 0.0f && f[12] <= 1.0f; // fill
-        ok = ok && isfinite(f[13]) && isfinite(f[14]) && isfinite(f[15]);
+        ok = ok && (f[13] == 0.0f || f[13] == 1.0f); // reveal
+        ok = ok && isfinite(f[14]) && isfinite(f[15]);
         if (!ok) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
     }
     memcpy(dst + *cnt, data, (size_t)count * sizeof(SangGpuFxDecal));
@@ -7393,6 +7394,7 @@ static int sang_gpu_init_gpu(SangGpu *s, WGPUDevice dev, WGPUTextureFormat fmt) 
 // stale depth after a resolution change). Called whenever targets are recreated.
 static void sang_gpu_forget_bound_views(SangGpu *s) {
     s->fx_bg_depth_view = NULL;
+    s->fx_bg_g0_view = NULL;
     s->gbuf_bg1_depth = NULL;
     s->ssao_src_depth_view = NULL;
     s->ssao_src_gb0_view = NULL;
@@ -9976,6 +9978,7 @@ static void sang_gpu_release_fx(SangGpu *s) {
     s->fx_sprite_pre_pipeline = NULL; s->fx_sprite_add_pipeline = NULL;
     s->fx_pl = NULL; s->fx_bgl = NULL; s->fx_shader = NULL;
     s->fx_bg_depth_view = NULL;
+    s->fx_bg_g0_view = NULL;
     s->fx_gpu_ready = 0;
 }
 
@@ -10051,7 +10054,7 @@ static int sang_gpu_init_fx(SangGpu *s) {
     int ok = 0;
     s->fx_shader = sang_gpu_make_module(dev, SANG_GPU_FX_WGSL);
     if (!s->fx_shader) goto fail;
-    WGPUBindGroupLayoutEntry e[8];
+    WGPUBindGroupLayoutEntry e[9];
     memset(e, 0, sizeof(e));
     e[0].binding = 0u;
     e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
@@ -10065,8 +10068,12 @@ static int sang_gpu_init_fx(SangGpu *s) {
         e[i].visibility = WGPUShaderStage_Vertex;
         e[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     }
+    e[8].binding = 8u;
+    e[8].visibility = WGPUShaderStage_Fragment;
+    e[8].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    e[8].texture.viewDimension = WGPUTextureViewDimension_2D;
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entryCount = 8u;
+    bld.entryCount = 9u;
     bld.entries = e;
     s->fx_bgl = wgpuDeviceCreateBindGroupLayout(dev, &bld);
     if (!s->fx_bgl) goto fail;
@@ -10107,13 +10114,13 @@ fail:
 }
 
 static int sang_gpu_ensure_fx_bg(SangGpu *s) {
-    if (s->fx_bg && s->fx_bg_depth_view == s->depth_view) return 1;
+    if (s->fx_bg && s->fx_bg_depth_view == s->depth_view && s->fx_bg_g0_view == s->gbuf_view[0]) return 1;
     if (s->fx_bg) { wgpuBindGroupRelease(s->fx_bg); s->fx_bg = NULL; }
-    if (!s->fx_gpu_ready || !s->fx_bgl || !s->fx_frame_buf || !s->depth_view) {
+    if (!s->fx_gpu_ready || !s->fx_bgl || !s->fx_frame_buf || !s->depth_view || !s->gbuf_view[0]) {
         s->last_error = SANG_GPU_ERR_FX;
         return 0;
     }
-    WGPUBindGroupEntry e[8];
+    WGPUBindGroupEntry e[9];
     memset(e, 0, sizeof(e));
     e[0].binding = 0u; e[0].buffer = s->fx_frame_buf; e[0].size = sizeof(SangGpuFxFrame);
     e[1].binding = 1u; e[1].textureView = s->depth_view;
@@ -10123,13 +10130,15 @@ static int sang_gpu_ensure_fx_bg(SangGpu *s) {
     e[5].binding = 5u; e[5].buffer = s->fx_ribbons_pre_buf; e[5].size = (uint64_t)SANG_GPU_FX_MAX_RIBBON_SEGMENTS * sizeof(SangGpuFxRibbonSeg);
     e[6].binding = 6u; e[6].buffer = s->fx_decals_add_buf; e[6].size = (uint64_t)SANG_GPU_FX_MAX_DECALS * sizeof(SangGpuFxDecal);
     e[7].binding = 7u; e[7].buffer = s->fx_decals_pre_buf; e[7].size = (uint64_t)SANG_GPU_FX_MAX_DECALS * sizeof(SangGpuFxDecal);
+    e[8].binding = 8u; e[8].textureView = s->gbuf_view[0];
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bd.layout = s->fx_bgl;
-    bd.entryCount = 8u;
+    bd.entryCount = 9u;
     bd.entries = e;
     s->fx_bg = wgpuDeviceCreateBindGroup(s->device, &bd);
     if (!s->fx_bg) { s->last_error = SANG_GPU_ERR_FX; return 0; }
     s->fx_bg_depth_view = s->depth_view;
+    s->fx_bg_g0_view = s->gbuf_view[0];
     return 1;
 }
 

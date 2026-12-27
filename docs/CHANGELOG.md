@@ -30,6 +30,9 @@ not guarantee backward compatibility before 1.0.
   one outline with the disc. The edge is smooth and darkened, no longer
   dithered; `fx_bayer_threshold`, `fx_cutout_threshold`, `fx_cutout_coverage`
   and `fx_cutout_discard` are gone.
+- `FxDecal.reveal`: only flagged ground decals show behind fixed scenery, as an
+  even tint. Every hidden decal used to be redrawn in grain through anything
+  more than 2.5 m in front of it, large characters included.
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.
 - Documentation checker (`scripts/check_docs`) verifying that all
