@@ -30,6 +30,26 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(_WIN32)
+// UCRT provides no clock_gettime: map CLOCK_MONOTONIC to QueryPerformanceCounter,
+// the monotonic high-resolution clock on Windows. Used only by the volumetric
+// pass timing (R4B readback timestamps). Linux keeps clock_gettime.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static void sang_gpu_clock_monotonic(struct timespec *ts) {
+    LARGE_INTEGER freq;
+    LARGE_INTEGER ctr;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    ts->tv_sec = (time_t)(ctr.QuadPart / freq.QuadPart);
+    ts->tv_nsec = (long)((ctr.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+}
+#define CLOCK_MONOTONIC 0
+#define clock_gettime(clock_id, ts) sang_gpu_clock_monotonic(ts)
+#endif
+
 #include "gpu_surface.h"
 
 #if defined(__has_include)
