@@ -70,6 +70,10 @@ jobs:
           if ($dxc) { Copy-Item $dxc.FullName "sang/.ci-wgpu/lib/" -Force; "dxcompiler: $($dxc.FullName)" } else { "dxcompiler.dll (x64) not found under Windows Kits" }
           $dxil = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxil.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
           if ($dxil) { Copy-Item $dxil.FullName "sang/.ci-wgpu/lib/" -Force }
+          # The ui package compiles its own wgpu host (vendor/ui/win/wgpu_win.c):
+          # give it the same headers and import library (swapped above).
+          Copy-Item -Recurse "sang/.ci-wgpu" "vendor/ui/.ci-wgpu" -Force
+          if (-not (Test-Path "vendor/ui/.ci-wgpu/include/webgpu/webgpu.h")) { throw "wgpu headers missing for vendor/ui" }
 
       - name: Put LLVM (clang, lld-link) on PATH
         shell: pwsh
@@ -167,13 +171,32 @@ jobs:
           if ($null -eq $exe) { throw "viewer executable not found in out/" }
           Add-Content $env:GITHUB_ENV "VIEWER_EXE=$($exe.FullName)"
           Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll" "out/" -Force
+          # The wgpu dx12 backend loads dxcompiler.dll/dxil.dll at runtime for
+          # shader compilation; keep them next to the exe for the GPU captures.
+          foreach ($d in @("dxcompiler.dll", "dxil.dll")) {
+            $p = "sang/.ci-wgpu/lib/$d"
+            if (Test-Path $p) { Copy-Item $p "out/" -Force }
+          }
 
       - name: Run the viewer headless (WARP software rasterizer)
         shell: pwsh
         continue-on-error: true
         run: |
           & $env:VIEWER_EXE --model assets/models/Fox.glb --headless-render out/capture.png --frames 2 2>&1 | Tee-Object logs/run.log
-          exit $LASTEXITCODE
+          "capture-2d exit=$LASTEXITCODE"
+          & $env:VIEWER_EXE --depth-demo --headless-render out/capture-gpu-depth.png --frames 2 2>&1 | Tee-Object logs/run-gpu-depth.log
+          "capture-gpu-depth exit=$LASTEXITCODE"
+          & $env:VIEWER_EXE --model assets/models/Fox.glb --gpu-3d --headless-render out/capture-gpu-3d.png --frames 2 2>&1 | Tee-Object logs/run-gpu-3d.log
+          "capture-gpu-3d exit=$LASTEXITCODE"
+          exit 0
+
+      - name: Verify GPU captures exist
+        shell: pwsh
+        run: |
+          foreach ($f in @("out/capture-gpu-depth.png", "out/capture-gpu-3d.png")) {
+            if (-not (Test-Path $f)) { throw "missing GPU capture: $f (see logs/run-gpu-*.log)" }
+            "OK $f ($((Get-Item $f).Length) bytes)"
+          }
 
       - name: Package the ZIP
         shell: pwsh
@@ -182,14 +205,19 @@ jobs:
           Copy-Item $env:VIEWER_EXE dist/sang-viewer.exe
           $dll = "sang/.ci-wgpu/lib/wgpu_native.dll"
           if (Test-Path $dll) { Copy-Item $dll dist/ }
+          foreach ($d in @("dxcompiler.dll", "dxil.dll")) {
+            $p = "sang/.ci-wgpu/lib/$d"
+            if (Test-Path $p) { Copy-Item $p dist/ -Force }
+          }
           if (Test-Path assets) { Copy-Item assets dist/assets -Recurse }
           if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
           $readme = @(
             'SANG viewer - Windows x64 (CI artifact)',
             'Built on windows-latest with Blood 0.0.25 and wgpu-native 29.0.1.1, both SHA-256 verified.',
-            'The UI is presented by the D3D12 host renderer; the sang GPU module links wgpu-native but its host pre-pass hook is fail-closed in this milestone.',
+            'The sang GPU module renders through wgpu-native (D3D12 backend) via the host pre-pass hook; UI primitive drawing and windowed presentation land in a later milestone.',
             'Headless captures on the CI runner use the WARP software rasterizer (the runner has no GPU).',
             'Run: sang-viewer.exe --model assets/models/Fox.glb --headless-render capture.png --frames 2',
+            'GPU pass: sang-viewer.exe --depth-demo --headless-render capture-gpu.png --frames 2',
             'Licenses: see LICENSE and assets/models/README.md.'
           )
           $readme | Set-Content dist/README.txt
@@ -203,5 +231,7 @@ jobs:
           path: |
             viewer-windows-x64.zip
             out/capture.png
+            out/capture-gpu-depth.png
+            out/capture-gpu-3d.png
             logs/
           if-no-files-found: ignore

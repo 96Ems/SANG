@@ -2000,12 +2000,12 @@ void *ui_win_hwnd_for_host(uint64_t host) {
 
 // Engine 3D pre-pass hook, declared by sang/gpu_renderer.c (authoritative
 // signature: uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx)).
-// Fail-closed until the wgpu presentation path lands on Windows: refusing the
-// attach makes sang_gpu_attach report SANG_GPU_ERR_NO_HOST instead of silently
-// rendering nothing. Documented in vendor/NOTICE.md.
-uint64_t blood_linux_pre_next(uint64_t host, void *fn, void *ctx) {
-    (void)host; (void)fn; (void)ctx;
-    return 0uLL;
+// Arms the wgpu host pre-pass (vendor/ui/win/wgpu_win.c): while armed, the UI
+// pass loads the target instead of clearing it, so the sang 3D pass composites
+// under the UI exactly like on Linux. NULL disarms (sang_gpu_detach).
+uint64_t blood_linux_pre_next(uint64_t host, UiWinPrePass fn, void *ctx) {
+    BORROW_SHELL(s, host);
+    return s && s->gpu && ui_gpu_pre_next(s->gpu, fn, ctx);
 }
 
 // 1. blood_ui_capabilities

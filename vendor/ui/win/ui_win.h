@@ -165,6 +165,16 @@ uint64_t ui_gpu_render(
     float sidebar_w_pt,
     uint64_t flags
 );
+
+// Generic app pre-pass hook (authoritative definition: vendor/ui/linux/ui_linux.h,
+// UiLinuxPrePass + blood_linux_pre_next; identical signature). Armed by
+// sang/gpu_renderer.c at sang_gpu_attach through the blood_linux_pre_next export
+// in shell_win.c. While armed, ui_gpu_render loads the target instead of
+// clearing it, so an app-owned pass (e.g. the sang 3D scene) composites under
+// the UI. Persistent until replaced; NULL disarms. Headless in this milestone.
+typedef void (*UiWinPrePass)(void *ctx, void *device, void *encoder, void *target_view,
+                             uint32_t width, uint32_t height, uint32_t target_format);
+bool     ui_gpu_pre_next(UiGpu *g, UiWinPrePass fn, void *ctx);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
