@@ -6,6 +6,7 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Deterministic 3D volumes for visual physics (solids.blood): yaw-oriented boxes with height, ground height queries that never climb roofs, sphere and capsule contacts, sphere sweeps and rays, and an XZ grid broad-phase with reusable scratch buffers.
 - View culling of uploaded models for the camera and the shadow map
   (`gpu_cull_set_enabled`, `gpu_cull_stats`).
 - Uploaded models draw single-sided triangles with back-face culling, without

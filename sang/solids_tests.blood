@@ -1,0 +1,653 @@
+namespace sang
+
+// Tests of the solids.blood module (deterministic 3D volumes for visual
+// physics). Naming convention: "solids: ...".
+// Random cases come from a fixed-seed xorshift64 PRNG (bit ops only, no
+// overflow trap, no std dependency): same seed, same cases, same bits.
+
+fn st_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn st_next(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+/// Next state + unit f32 in [0, 1).
+fn st_unit(s: u64) -> (u64, f32) {
+    let n = st_next(s)
+    (n, (n >> 40u64).to_f32() / 16777216.0f32)
+}
+
+fn st_range(s: u64, lo: f32, hi: f32) -> (u64, f32) {
+    let (n, u) = st_unit(s)
+    (n, lo + u * (hi - lo))
+}
+
+/// Builds a world of count random boxes (centers in [-20, 20], half
+/// extents in [0.1, 3], tops in [-1, 6], yaw in [-3.15, 3.15]).
+fn st_random_world(state: u64, count: u64) -> (u64, SolidWorld) {
+    let world = solids_world_new(2.0f32)
+    let s = state
+    let i = 0u64
+    while i < count {
+        let (s1, cx) = st_range(s, -20.0f32, 20.0f32)
+        s = s1
+        let (s2, cz) = st_range(s, -20.0f32, 20.0f32)
+        s = s2
+        let (s3, hx) = st_range(s, 0.1f32, 3.0f32)
+        s = s3
+        let (s4, hz) = st_range(s, 0.1f32, 3.0f32)
+        s = s4
+        let (s5, y0) = st_range(s, -1.0f32, 3.0f32)
+        s = s5
+        let (s6, h) = st_range(s, 0.1f32, 3.0f32)
+        s = s6
+        let (s7, yaw) = st_range(s, -3.15f32, 3.15f32)
+        s = s7
+        let _ = add_solid(mut world, solid_box(cx, cz, hx, hz, y0, y0 + h, yaw))
+        i += 1u64
+    }
+    (s, world)
+}
+
+// ---------------------------------------------------------------------------
+// Brute-force references: linear scans over all boxes (no grid). They
+// validate the grid broad-phase of the world queries (no false negative,
+// same winner, same tie-break).
+// ---------------------------------------------------------------------------
+
+fn st_brute_sphere(world: SolidWorld, center: math.Vec3, radius: f32) -> Option<SolidContact> {
+    let best_depth = 0.0f32
+    let best_normal = math.Vec3.ZERO
+    let best_index = 0u64
+    let found = false
+    let i = 0u64
+    while i < solids_count(world) {
+        match solid_at(world, i) {
+            .Some(b) => {
+                match sphere_solid_contact(b, center, radius) {
+                    .Some(hit) => {
+                        if !found || hit.0 > best_depth {
+                            found = true
+                            best_depth = hit.0
+                            best_normal = hit.1
+                            best_index = i
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if found {
+        Option.Some(SolidContact { depth: best_depth, normal: best_normal, index: best_index })
+    } else {
+        Option.None
+    }
+}
+
+fn st_brute_capsule(world: SolidWorld, a: math.Vec3, b: math.Vec3, radius: f32) -> Option<SolidContact> {
+    let best_depth = 0.0f32
+    let best_normal = math.Vec3.ZERO
+    let best_index = 0u64
+    let found = false
+    let i = 0u64
+    while i < solids_count(world) {
+        match solid_at(world, i) {
+            .Some(box) => {
+                match capsule_solid_contact(box, a, b, radius) {
+                    .Some(hit) => {
+                        if !found || hit.0 > best_depth {
+                            found = true
+                            best_depth = hit.0
+                            best_normal = hit.1
+                            best_index = i
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if found {
+        Option.Some(SolidContact { depth: best_depth, normal: best_normal, index: best_index })
+    } else {
+        Option.None
+    }
+}
+
+fn st_brute_ground(world: SolidWorld, x: f32, z: f32, from_y: f32) -> f32 {
+    let best = world.ground_y
+    let i = 0u64
+    while i < solids_count(world) {
+        match solid_at(world, i) {
+            .Some(b) => {
+                match solid_ground_height(b, x, z, from_y) {
+                    .Some(top) => { if top > best { best = top } },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    best
+}
+
+fn st_brute_sweep(world: SolidWorld, from: math.Vec3, delta: math.Vec3, radius: f32) -> Option<SolidHit> {
+    let best_t = 2.0f32
+    let best_normal = math.Vec3.ZERO
+    let best_index = 0u64
+    let found = false
+    let i = 0u64
+    while i < solids_count(world) {
+        match solid_at(world, i) {
+            .Some(b) => {
+                match sweep_sphere_solid(b, from, delta, radius) {
+                    .Some(hit) => {
+                        if hit.0 < best_t {
+                            found = true
+                            best_t = hit.0
+                            best_normal = hit.1
+                            best_index = i
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if found {
+        Option.Some(SolidHit { t: best_t, normal: best_normal, index: best_index })
+    } else {
+        Option.None
+    }
+}
+
+fn st_brute_ray(world: SolidWorld, origin: math.Vec3, dir: math.Vec3) -> Option<SolidHit> {
+    let best_t = 2.0f32
+    let best_normal = math.Vec3.ZERO
+    let best_index = 0u64
+    let found = false
+    let i = 0u64
+    while i < solids_count(world) {
+        match solid_at(world, i) {
+            .Some(b) => {
+                match ray_solid(b, origin, dir) {
+                    .Some(hit) => {
+                        if hit.0 < best_t {
+                            found = true
+                            best_t = hit.0
+                            best_normal = hit.1
+                            best_index = i
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if found {
+        Option.Some(SolidHit { t: best_t, normal: best_normal, index: best_index })
+    } else {
+        Option.None
+    }
+}
+
+fn st_contact_eq(a: Option<SolidContact>, b: Option<SolidContact>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.index == y.index && st_near(x.depth, y.depth, 0.00001f32) && x.normal.dot(y.normal) > 0.9999f32,
+        (.Some(_), .None) => false,
+        (.None, .Some(_)) => false,
+    }
+}
+
+fn st_hit_eq(a: Option<SolidHit>, b: Option<SolidHit>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.index == y.index && st_near(x.t, y.t, 0.00001f32) && x.normal.dot(y.normal) > 0.9999f32,
+        (.Some(_), .None) => false,
+        (.None, .Some(_)) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic cases
+// ---------------------------------------------------------------------------
+
+test "solids: box cleaning, footprint and analytic sphere contacts" {
+    // Negative halves become absolute, inverted y swaps, nonfinite -> 0.
+    let b = solid_box(1.0f32, 2.0f32, -3.0f32, 0.5f32, 5.0f32, -1.0f32, 0.0f32)
+    assert b.half_x == 3.0f32 && b.half_z == 0.5f32
+    assert b.min_y == -1.0f32 && b.max_y == 5.0f32
+    let nan = std.f32.from_bits(0x7FC0_1234u32)
+    let c = solid_box(nan, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, nan)
+    assert c.center_x == 0.0f32 && c.yaw == 0.0f32
+
+    // Unit box: center (0,0), half extents 1, y in [0, 2], no yaw.
+    let box = solid_box(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 2.0f32, 0.0f32)
+    // Face contact: center (1.5, 1, 0), radius 1 -> depth 0.5, normal +X.
+    match sphere_solid_contact(box, math.Vec3.new(1.5f32, 1.0f32, 0.0f32), 1.0f32) {
+        .Some(hit) => {
+            assert st_near(hit.0, 0.5f32, 0.0001f32)
+            assert hit.1.x > 0.99f32 && hit.1.y.abs() < 0.01f32 && hit.1.z.abs() < 0.01f32
+        },
+        .None => { assert false },
+    }
+    // Touching exactly: center (2, 1, 0), radius 1 -> depth 0.
+    match sphere_solid_contact(box, math.Vec3.new(2.0f32, 1.0f32, 0.0f32), 1.0f32) {
+        .Some(hit) => { assert st_near(hit.0, 0.0f32, 0.0001f32) },
+        .None => { assert false },
+    }
+    // Clear: center (2.01, 1, 0), radius 1.
+    assert sphere_solid_contact(box, math.Vec3.new(2.01f32, 1.0f32, 0.0f32), 1.0f32) is .None
+    // Center inside: least-penetration axis x (tie x, y, z), sign +X.
+    match sphere_solid_contact(box, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.5f32) {
+        .Some(hit) => {
+            assert st_near(hit.0, 1.5f32, 0.0001f32)
+            assert hit.1.x > 0.99f32
+        },
+        .None => { assert false },
+    }
+    // Above the top: touching at distance 1 -> depth 0, normal +Y.
+    match sphere_solid_contact(box, math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 1.0f32) {
+        .Some(hit) => {
+            assert st_near(hit.0, 0.0f32, 0.0001f32)
+            assert hit.1.y > 0.99f32
+        },
+        .None => { assert false },
+    }
+    assert sphere_solid_contact(box, math.Vec3.new(0.0f32, 3.01f32, 0.0f32), 1.0f32) is .None
+    // Corner: center (2, 3, 0) radius 1.5 -> closest corner (1, 2, 0).
+    match sphere_solid_contact(box, math.Vec3.new(2.0f32, 3.0f32, 0.0f32), 1.5f32) {
+        .Some(hit) => {
+            assert hit.0 > 0.0f32 && hit.0 < 0.1f32
+            assert hit.1.x > 0.5f32 && hit.1.y > 0.5f32
+        },
+        .None => { assert false },
+    }
+    // Nonfinite center refused, negative radius cleaned to 0: a point
+    // at distance 0.5 does not touch, a point on the surface does (depth 0).
+    assert sphere_solid_contact(box, math.Vec3.new(nan, 0.0f32, 0.0f32), 1.0f32) is .None
+    assert sphere_solid_contact(box, math.Vec3.new(1.5f32, 1.0f32, 0.0f32), -2.0f32) is .None
+    match sphere_solid_contact(box, math.Vec3.new(1.0f32, 1.0f32, 0.0f32), 0.0f32) {
+        .Some(hit) => { assert st_near(hit.0, 0.0f32, 0.0001f32) },
+        .None => { assert false },
+    }
+}
+
+test "solids: yaw rotation moves the footprint" {
+    // Long axis along X, then rotated 90 degrees: long axis along Z.
+    let box = solid_box(0.0f32, 0.0f32, 2.0f32, 0.5f32, 0.0f32, 1.0f32, std.f32.HALF_PI)
+    // (0.4, 0) is inside after rotation (local z = 0.4 <= 0.5).
+    match solid_ground_height(box, 0.4f32, 0.0f32, 2.0f32) {
+        .Some(top) => { assert st_near(top, 1.0f32, 0.0001f32) },
+        .None => { assert false },
+    }
+    // (1.0, 0) is outside after rotation (local z = 1.0 > 0.5).
+    assert solid_ground_height(box, 1.0f32, 0.0f32, 2.0f32) is .None
+    // (0, 1.0) is inside after rotation (local x = -1.0, |x| <= 2).
+    assert solid_ground_height(box, 0.0f32, 1.0f32, 2.0f32) is .Some(_)
+    // Without yaw the same points swap roles.
+    let flat = solid_box(0.0f32, 0.0f32, 2.0f32, 0.5f32, 0.0f32, 1.0f32, 0.0f32)
+    assert solid_ground_height(flat, 1.0f32, 0.0f32, 2.0f32) is .Some(_)
+    assert solid_ground_height(flat, 0.0f32, 1.0f32, 2.0f32) is .None
+}
+
+test "solids: analytic ground, ray, sweep and capsule cases" {
+    let box = solid_box(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 2.0f32, 0.0f32)
+    // Ground: top 2 under the point when from_y allows it.
+    match solid_ground_height(box, 0.0f32, 0.0f32, 2.5f32) {
+        .Some(top) => { assert st_near(top, 2.0f32, 0.0001f32) },
+        .None => { assert false },
+    }
+    // Roof climbing refused: top 2 above from_y 1.
+    assert solid_ground_height(box, 0.0f32, 0.0f32, 1.0f32) is .None
+    // Outside the footprint.
+    assert solid_ground_height(box, 5.0f32, 0.0f32, 2.5f32) is .None
+
+    // Ray along +X from (-3, 1, 0): enters at x = -1, t = 2/6, normal -X.
+    match ray_solid(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(6.0f32, 0.0f32, 0.0f32)) {
+        .Some(hit) => {
+            assert st_near(hit.0, 0.3333333f32, 0.0001f32)
+            assert hit.1.x < -0.99f32
+        },
+        .None => { assert false },
+    }
+    // Ray missing the box (passes at x = -3 along Z).
+    assert ray_solid(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 6.0f32)) is .None
+    // Origin inside -> t = 0 with the least-penetration normal.
+    match ray_solid(box, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32)) {
+        .Some(hit) => { assert st_near(hit.0, 0.0f32, 0.0001f32) },
+        .None => { assert false },
+    }
+    // Zero dir: inside -> t = 0, outside -> None.
+    assert ray_solid(box, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.ZERO) is .Some(_)
+    assert ray_solid(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.ZERO) is .None
+
+    // Sweep along +X from (-3, 1, 0), radius 0.5: contact at x = -1.5, t = 0.25.
+    match sweep_sphere_solid(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(6.0f32, 0.0f32, 0.0f32), 0.5f32) {
+        .Some(hit) => {
+            assert st_near(hit.0, 0.25f32, 0.001f32)
+            assert hit.1.x < -0.99f32
+        },
+        .None => { assert false },
+    }
+    // Sweep passing wide of the box.
+    assert sweep_sphere_solid(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 6.0f32), 0.5f32) is .None
+    // Initial overlap -> t = 0.
+    match sweep_sphere_solid(box, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.5f32) {
+        .Some(hit) => { assert st_near(hit.0, 0.0f32, 0.0001f32) },
+        .None => { assert false },
+    }
+    // Stationary sphere outside -> None.
+    assert sweep_sphere_solid(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.ZERO, 0.5f32) is .None
+
+    // Capsule through the box along X, radius 0.5: entry contact at x = -1,
+    // depth = radius, normal -X (the way it came).
+    match capsule_solid_contact(box, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(3.0f32, 1.0f32, 0.0f32), 0.5f32) {
+        .Some(hit) => {
+            assert st_near(hit.0, 0.5f32, 0.0001f32)
+            assert hit.1.x < -0.99f32
+        },
+        .None => { assert false },
+    }
+    // Capsule above the top face, parallel to it: depth = radius - gap.
+    match capsule_solid_contact(box, math.Vec3.new(-3.0f32, 2.4f32, 0.0f32), math.Vec3.new(3.0f32, 2.4f32, 0.0f32), 0.5f32) {
+        .Some(hit) => {
+            assert st_near(hit.0, 0.1f32, 0.0001f32)
+            assert hit.1.y > 0.99f32
+        },
+        .None => { assert false },
+    }
+    // Capsule clear of the box.
+    assert capsule_solid_contact(box, math.Vec3.new(-3.0f32, 5.0f32, 0.0f32), math.Vec3.new(3.0f32, 5.0f32, 0.0f32), 0.5f32) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Grid broad-phase against brute force, 2000 fixed-seed cases per query
+// ---------------------------------------------------------------------------
+
+test "solids: sphere world query matches brute force on 2000 seeded cases" {
+    let (state, world) = st_random_world(101u64, 24u64)
+    let scratch = solids_scratch()
+    let s = state
+    let i = 0u64
+    while i < 2000u64 {
+        let (s1, cx) = st_range(s, -150.0f32, 150.0f32)
+        s = s1
+        let (s2, cy) = st_range(s, -3.0f32, 8.0f32)
+        s = s2
+        let (s3, cz) = st_range(s, -150.0f32, 150.0f32)
+        s = s3
+        let (s4, r) = st_range(s, 0.0f32, 2.0f32)
+        s = s4
+        let center = math.Vec3.new(cx, cy, cz)
+        let q = sphere_contact_world(world, mut scratch, center, r)
+        let b = st_brute_sphere(world, center, r)
+        assert st_contact_eq(q, b)
+        i += 1u64
+    }
+}
+
+test "solids: capsule world query matches brute force on 2000 seeded cases" {
+    let (state, world) = st_random_world(202u64, 24u64)
+    let scratch = solids_scratch()
+    let s = state
+    let i = 0u64
+    while i < 2000u64 {
+        let (s1, ax) = st_range(s, -150.0f32, 150.0f32)
+        s = s1
+        let (s2, ay) = st_range(s, -3.0f32, 8.0f32)
+        s = s2
+        let (s3, az) = st_range(s, -150.0f32, 150.0f32)
+        s = s3
+        let (s4, bx) = st_range(s, -150.0f32, 150.0f32)
+        s = s4
+        let (s5, by) = st_range(s, -3.0f32, 8.0f32)
+        s = s5
+        let (s6, bz) = st_range(s, -150.0f32, 150.0f32)
+        s = s6
+        let (s7, r) = st_range(s, 0.05f32, 1.5f32)
+        s = s7
+        let a = math.Vec3.new(ax, ay, az)
+        let b = math.Vec3.new(bx, by, bz)
+        let q = capsule_contact_world(world, mut scratch, a, b, r)
+        let ref = st_brute_capsule(world, a, b, r)
+        assert st_contact_eq(q, ref)
+        i += 1u64
+    }
+}
+
+test "solids: ground height matches brute force on 2000 seeded cases without roof climbing" {
+    let (state, world) = st_random_world(303u64, 24u64)
+    let s = state
+    let i = 0u64
+    while i < 2000u64 {
+        let (s1, x) = st_range(s, -150.0f32, 150.0f32)
+        s = s1
+        let (s2, z) = st_range(s, -150.0f32, 150.0f32)
+        s = s2
+        let (s3, from_y) = st_range(s, -2.0f32, 8.0f32)
+        s = s3
+        let q = ground_height_at(world, x, z, from_y)
+        let ref = st_brute_ground(world, x, z, from_y)
+        assert st_near(q, ref, 0.000001f32)
+        // No roof climbing: a box top above from_y is never returned.
+        assert q == world.ground_y || q <= from_y + SOLIDS_TOUCH_EPS
+        i += 1u64
+    }
+}
+
+test "solids: sweep world query matches brute force on 2000 seeded cases" {
+    let (state, world) = st_random_world(404u64, 24u64)
+    let scratch = solids_scratch()
+    let s = state
+    let i = 0u64
+    while i < 2000u64 {
+        let (s1, fx) = st_range(s, -150.0f32, 150.0f32)
+        s = s1
+        let (s2, fy) = st_range(s, -2.0f32, 6.0f32)
+        s = s2
+        let (s3, fz) = st_range(s, -150.0f32, 150.0f32)
+        s = s3
+        let (s4, dx) = st_range(s, -8.0f32, 8.0f32)
+        s = s4
+        let (s5, dy) = st_range(s, -4.0f32, 4.0f32)
+        s = s5
+        let (s6, dz) = st_range(s, -8.0f32, 8.0f32)
+        s = s6
+        let (s7, r) = st_range(s, 0.05f32, 1.5f32)
+        s = s7
+        let from = math.Vec3.new(fx, fy, fz)
+        let delta = math.Vec3.new(dx, dy, dz)
+        let q = sweep_sphere_world(world, mut scratch, from, delta, r)
+        let ref = st_brute_sweep(world, from, delta, r)
+        assert st_hit_eq(q, ref)
+        // Anti-tunneling: the reported t is a real contact (within 0.2 mm)
+        // and no deep penetration happens before it.
+        match ref {
+            .Some(h) => {
+                match solid_at(world, h.index) {
+                    .Some(box) => {
+                        let p = from.add(delta.scale(h.t))
+                        assert sphere_solid_contact(box, p, r + 0.0002f32) is .Some(_)
+                        let len = delta.length()
+                        if len > 0.001f32 && h.t * len > 0.05f32 {
+                            let pb = from.add(delta.scale(h.t - 0.05f32 / len))
+                            match sphere_solid_contact(box, pb, r) {
+                                .Some(c) => { assert c.0 <= 0.01f32 },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => { assert false },
+                }
+            },
+            .None => {
+                // No hit: 256 samples along the sweep must stay clear
+                // (tolerance 1 mm for grazing passes).
+                let k = 0u64
+                while k <= 256u64 {
+                    let p = from.add(delta.scale(k.to_f32() / 256.0f32))
+                    match st_brute_sphere(world, p, r) {
+                        .Some(c) => { assert c.depth <= 0.001f32 },
+                        .None => {},
+                    }
+                    k += 1u64
+                }
+            },
+        }
+        i += 1u64
+    }
+}
+
+test "solids: ray world query matches brute force on 2000 seeded cases" {
+    let (state, world) = st_random_world(505u64, 24u64)
+    let scratch = solids_scratch()
+    let s = state
+    let i = 0u64
+    while i < 2000u64 {
+        let (s1, ox) = st_range(s, -150.0f32, 150.0f32)
+        s = s1
+        let (s2, oy) = st_range(s, -2.0f32, 6.0f32)
+        s = s2
+        let (s3, oz) = st_range(s, -150.0f32, 150.0f32)
+        s = s3
+        let (s4, dx) = st_range(s, -8.0f32, 8.0f32)
+        s = s4
+        let (s5, dy) = st_range(s, -4.0f32, 4.0f32)
+        s = s5
+        let (s6, dz) = st_range(s, -8.0f32, 8.0f32)
+        s = s6
+        let origin = math.Vec3.new(ox, oy, oz)
+        let dir = math.Vec3.new(dx, dy, dz)
+        let q = raycast_world(world, mut scratch, origin, dir)
+        let ref = st_brute_ray(world, origin, dir)
+        assert st_hit_eq(q, ref)
+        match ref {
+            .Some(h) => {
+                match solid_at(world, h.index) {
+                    .Some(box) => {
+                        // The reported point is inside or on the box (0.2 mm).
+                        let p = origin.add(dir.scale(h.t))
+                        assert sphere_solid_contact(box, p, 0.0002f32) is .Some(_)
+                        // 5 cm before: at most 1 mm inside (grazing tolerance).
+                        let len = dir.length()
+                        if len > 0.001f32 && h.t * len > 0.05f32 {
+                            let pb = origin.add(dir.scale(h.t - 0.05f32 / len))
+                            match sphere_solid_contact(box, pb, 0.0f32) {
+                                .Some(c) => { assert c.0 <= 0.001f32 },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => { assert false },
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+}
+
+test "solids: push_sphere_out reduces penetration on 500 seeded cases" {
+    let (state, world) = st_random_world(606u64, 24u64)
+    let scratch = solids_scratch()
+    let s = state
+    let hits = 0u64
+    let i = 0u64
+    while i < 500u64 {
+        let (s1, cx) = st_range(s, -20.0f32, 20.0f32)
+        s = s1
+        let (s2, cy) = st_range(s, -1.0f32, 6.0f32)
+        s = s2
+        let (s3, cz) = st_range(s, -20.0f32, 20.0f32)
+        s = s3
+        let (s4, r) = st_range(s, 0.1f32, 1.0f32)
+        s = s4
+        let center = math.Vec3.new(cx, cy, cz)
+        match sphere_contact_world(world, mut scratch, center, r) {
+            .Some(c) => {
+                hits += 1u64
+                match push_sphere_out(world, mut scratch, center, r) {
+                    .Some(pushed) => {
+                        // The push moves along the normal by depth + eps.
+                        let moved = pushed.sub(center)
+                        assert st_near(moved.length(), c.depth + SOLIDS_TOUCH_EPS, 0.0001f32)
+                        assert moved.normalize_or_zero().dot(c.normal) > 0.999f32
+                        // Residual contact is strictly shallower or gone.
+                        match sphere_contact_world(world, mut scratch, pushed, r) {
+                            .Some(c2) => { assert c2.depth < c.depth },
+                            .None => {},
+                        }
+                    },
+                    .None => { assert false },
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    assert hits > 0u64
+}
+
+test "solids: queries are deterministic and far boxes stay reachable through clamping" {
+    let world = solids_world_new(2.0f32)
+    let _ = add_solid(mut world, solid_box(500.0f32, 0.0f32, 5.0f32, 5.0f32, 0.0f32, 3.0f32, 0.0f32))
+    let _ = add_solid(mut world, solid_box(-500.0f32, 0.0f32, 5.0f32, 5.0f32, 0.0f32, 1.5f32, 0.0f32))
+    let _ = add_solid(mut world, solid_box(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.5f32, 0.0f32))
+    // Far boxes are found through the clamped edge cells.
+    assert st_near(ground_height_at(world, 500.0f32, 0.0f32, 10.0f32), 3.0f32, 0.0001f32)
+    assert st_near(ground_height_at(world, -500.0f32, 0.0f32, 10.0f32), 1.5f32, 0.0001f32)
+    // The middle query does not see the far boxes.
+    assert st_near(ground_height_at(world, 0.0f32, 0.0f32, 10.0f32), 0.5f32, 0.0001f32)
+    let scratch = solids_scratch()
+    let center = math.Vec3.new(500.0f32, 4.0f32, 0.0f32)
+    let a = sphere_contact_world(world, mut scratch, center, 1.5f32)
+    let b = sphere_contact_world(world, mut scratch, center, 1.5f32)
+    assert st_contact_eq(a, b)
+    match a {
+        .Some(c) => {
+            assert c.index == 0u64
+            assert st_near(c.depth, 0.5f32, 0.0001f32)
+            // Bits, not rounded floats.
+            match b {
+                .Some(c2) => {
+                    assert c.depth.to_bits() == c2.depth.to_bits()
+                    assert c.normal.x.to_bits() == c2.normal.x.to_bits()
+                },
+                .None => { assert false },
+            }
+        },
+        .None => { assert false },
+    }
+    // Sweep and ray determinism on the same world.
+    let from = math.Vec3.new(490.0f32, 1.5f32, 0.0f32)
+    let delta = math.Vec3.new(20.0f32, 0.0f32, 0.0f32)
+    let s1 = sweep_sphere_world(world, mut scratch, from, delta, 1.0f32)
+    let s2 = sweep_sphere_world(world, mut scratch, from, delta, 1.0f32)
+    assert st_hit_eq(s1, s2)
+    let r1 = raycast_world(world, mut scratch, from, delta)
+    let r2 = raycast_world(world, mut scratch, from, delta)
+    assert st_hit_eq(r1, r2)
+    match r1 {
+        .Some(h) => { assert h.index == 0u64 },
+        .None => { assert false },
+    }
+    // clear_solids empties the world but keeps the grid.
+    clear_solids(mut world)
+    assert solids_count(world) == 0u64
+    assert st_near(ground_height_at(world, 500.0f32, 0.0f32, 10.0f32), 0.0f32, 0.0001f32)
+    assert sphere_contact_world(world, mut scratch, center, 1.5f32) is .None
+}
