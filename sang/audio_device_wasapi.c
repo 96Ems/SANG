@@ -18,15 +18,19 @@
 // same latency. If the new device cannot be opened, the thread stops and
 // close() still joins cleanly.
 //
+// initguid.h comes first: guiddef.h only emits GUID definitions when
+// INITGUID is already defined at its first inclusion (objbase.h would
+// otherwise lock DEFINE_GUID in declaration-only mode and the WASAPI
+// GUIDs stay undefined at link).
 // COM: open initializes COM on the calling thread (COINIT_MULTITHREADED) and
 // the device thread initializes it too; close undoes what open did.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _WIN32_WINNT 0x0A00
+#include <initguid.h>
 #include <windows.h>
 #include <mmreg.h>
 #include <objbase.h>
-#include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <stdatomic.h>
