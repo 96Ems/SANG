@@ -134,7 +134,11 @@ orientation, linear and angular velocities) simulated against the ground
 and the SolidWorld through its 8 corners: sequential impulses with
 restitution (applied only above DEBRIS_RESTITUTION_MIN impact speed, so
 resting contacts do not micro-bounce) and Coulomb friction, bounded
-position correction, and bounded substepping against tunneling. A body
+position correction, and bounded substepping against tunneling (substeps only
+when the speed requires them). A fast reject skips the corner queries while
+the body is far from everything: one broadphase sphere query (body center,
+radius r_max + skin) plus a ground-plane check replace the 8 corner queries.
+A body
 that settles (in contact, shallow, slow) is frozen exactly, so it never
 jitters, and falls asleep after DEBRIS_SLEEP_TIME; a sleeping body only
 ages and costs nothing. The lifetime DEBRIS_LIFE then frees the slot and
@@ -156,10 +160,13 @@ yields its place.
 | debris_fade | (body) -> f32 — 1 while young, ramps to 0 over the last DEBRIS_FADE_TIME seconds, 0 when inactive |
 
 Measured in release (examples/physics debris mode, this machine): 128
-awake bodies cost 609 microseconds per step (worst case, all in free
-fall), 128 sleeping bodies cost 1.4 microseconds per step for the whole
-world. 1000 seeded throws all fall asleep within 5 s with no corner
-more than 1 cm inside a solid once settled.
+awake bodies cost 53 microseconds per step with the fast reject (worst
+case, all in free fall; 609 microseconds before it), 128 sleeping bodies
+cost 1.4 microseconds per step for the whole world. 1000 seeded throws
+all fall asleep within 5 s with no corner more than 1 cm inside a solid
+once settled. A GPU headless board (examples/debris_proof) renders 12
+debris of different sizes projected against a wall and a step, 8 frames
+from launch to rest, orthographic camera.
 
 ## Example and benchmark
 

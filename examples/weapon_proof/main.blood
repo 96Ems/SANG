@@ -6,9 +6,10 @@ namespace weapon_proof
 //
 // Renders through the real GPU 3D pass (z-buffer, ui.SurfaceMode.Headless,
 // same path as sang_viewer --headless-render): no painter sort, no window.
-// Cameras are far perspective (quasi-orthographic, dist 20 m): the GPU depth
-// occlusion was verified with perspective view-projection matrices; one
-// flush per frame (a second flush presents a UI-only frame and erases 3D).
+// Cameras are orthographic (sang::ortho_camera): GPU depth occlusion in
+// orthographic projection is verified by the orthotest mode (minimal
+// reproduction: the near red box must occlude the far blue box). One flush
+// per frame (a second flush presents a UI-only frame and erases 3D).
 //
 // board <outdir>: 8 approach columns parametrized by the uncorrected tip
 //   penetration past the wall face (tip_past from -0.60 m to +0.55 m, one
@@ -25,6 +26,9 @@ namespace weapon_proof
 //   0.12). Renders every frame in side view, prints the per-frame angle and
 //   writes angle_curve.svg + walk_stats.txt with the angular-velocity sign
 //   changes and the max per-frame delta.
+// orthotest <outdir>: minimal depth-occlusion reproduction (orthographic vs
+//   perspective cameras, near red box vs far blue box), PNGs to pixel-probe
+//   from the shell.
 //
 // All contact points (palms, soles, heels, toes) are measured on the mesh
 // skinned to the bone (sang::rig_points), never estimated. Arm targets are
@@ -504,8 +508,8 @@ fn wp_seg(mut verts: Vec<sang.GpuVertex>, mut idx: Vec<u32>, a: math.Vec3, b: ma
 
 /// Renders one cell: scene boxes + character (CPU-skinned solved pose) +
 /// weapon proxy, through the GPU 3D pass, then screenshots to path.
-fn wp_cell(mut sh: ui.Window, c: Ctx, sc: WPScene, pose: sang.GlbPose, w: sang.WeaponRig, cam: sang.Camera, mats: [sang.GpuMaterial], path: str) -> bool needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } fails { sang.GlbError } {
-    let vp = sang.view_projection(cam, CELL_W, CELL_H)
+fn wp_cell(mut sh: ui.Window, c: Ctx, sc: WPScene, pose: sang.GlbPose, w: sang.WeaponRig, cam: sang.OrthoCamera, mats: [sang.GpuMaterial], path: str) -> bool needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } fails { sang.GlbError } {
+    let vp = sang.ortho_view_projection(cam, CELL_W, CELL_H)
     sang.gpu_begin_frame()
     sang.gpu_set_view_proj(vp)
     sang.gpu_set_eye(cam.eye)
@@ -544,37 +548,20 @@ fn wp_cell(mut sh: ui.Window, c: Ctx, sc: WPScene, pose: sang.GlbPose, w: sang.W
     ok_scene && ok_shot
 }
 
-fn wp_side_cam(c: Ctx, grip: math.Vec3) -> sang.Camera {
+fn wp_side_cam(c: Ctx, grip: math.Vec3) -> sang.OrthoCamera {
     let target = math.Vec3.new(0.0f32, c.ground_y + 0.95f32, grip.z + 0.45f32 * FWD_Z)
     let eye = target.add(math.Vec3.new(0.0f32 - CAM_DIST, 0.0f32, 0.0f32))
-    let half = 1.35f32
-    let fov = 2.0f32 * std.f32.atan2(half, CAM_DIST)
-    sang.Camera {
-        eye: eye,
-        target: target,
-        up: math.Vec3.Y,
-        fov_y_rad: fov,
-        z_near: 0.5f32,
-        z_far: 60.0f32,
-    }
+    sang.ortho_camera(eye, target, math.Vec3.Y, 1.35f32, 0.5f32, 60.0f32)
 }
 
-fn wp_top_cam(c: Ctx, grip: math.Vec3, wall_face_z: f32) -> sang.Camera {
+fn wp_top_cam(c: Ctx, grip: math.Vec3, wall_face_z: f32) -> sang.OrthoCamera {
     let z_lo = grip.z - 0.45f32 * FWD_Z
     let z_hi = wall_face_z + 0.15f32 * FWD_Z
     let target = math.Vec3.new(0.0f32, c.ground_y, (z_lo + z_hi) * 0.5f32)
     let eye = target.add(math.Vec3.new(0.0f32, CAM_DIST, 0.0f32))
     let half_z = (z_hi - z_lo) * 0.5f32 + 0.15f32
     let half = if half_z > 1.05f32 { half_z } else { 1.05f32 }
-    let fov = 2.0f32 * std.f32.atan2(half, CAM_DIST)
-    sang.Camera {
-        eye: eye,
-        target: target,
-        up: math.Vec3.new(0.0f32, 0.0f32, FWD_Z),
-        fov_y_rad: fov,
-        z_near: 0.5f32,
-        z_far: 60.0f32,
-    }
+    sang.ortho_camera(eye, target, math.Vec3.new(0.0f32, 0.0f32, FWD_Z), half, 0.5f32, 60.0f32)
 }
 
 fn wp_world(c: Ctx, sc: WPScene) -> sang.SolidWorld {
@@ -876,6 +863,68 @@ fn wp_walk(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, s
 // main
 // ---------------------------------------------------------------------------
 
+/// Renders the depth-occlusion test scene through the forward GPU path:
+/// a ground slab, a far blue box and a near red box aligned with the view
+/// axis (the far box is offset in x so part of it stays visible).
+fn wp_depth_cell(mut sh: ui.Window, vp: math.Mat4, eye: math.Vec3, mats: [sang.GpuMaterial], path: str) -> bool needs { ui.WindowHost, sang.GpuHost } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_view_proj(vp)
+    sang.gpu_set_eye(eye)
+    sang.gpu_set_light_dir(math.Vec3.new(0.3f32, 0.9f32, 0.5f32).normalize_or_zero())
+    sang.gpu_set_clear_color(0.52f32, 0.57f32, 0.64f32, 1.0f32)
+    sang.gpu_set_ambient(0.45f32)
+    let _ = sang.gpu_set_materials(mats)
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(64u64)
+    let idx: Vec<u32> = Vec.with_capacity<u32>(72u64)
+    wp_box(mut verts, mut idx, math.Vec3.new(0.0f32, -0.1f32, 0.0f32), math.Vec3.new(4.0f32, 0.1f32, 4.0f32), 0.0f32, 0u32)
+    wp_box(mut verts, mut idx, math.Vec3.new(0.5f32, 0.5f32, -1.5f32), math.Vec3.new(0.7f32, 0.5f32, 0.1f32), 0.0f32, 2u32)
+    wp_box(mut verts, mut idx, math.Vec3.new(0.0f32, 0.5f32, 1.5f32), math.Vec3.new(0.7f32, 0.5f32, 0.1f32), 0.0f32, 1u32)
+    let _ = sang.gpu_submit_mesh(verts.view_of(), idx.view_of(), sang.GPU_KEEP_MATERIAL)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    ui.Window.screenshot(sh, path)
+}
+
+/// Minimal depth-occlusion reproduction (orthographic vs perspective).
+/// Probe points: screen (240,169) is the overlap (near red must win),
+/// screen (352,169) shows the far blue box only.
+fn wp_orthotest(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let sh = ui.Window.open(CELL_W, CELL_H, "ortho-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        wp_print("orthotest: headless opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        wp_print("orthotest: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(3u64)
+    mats.push(wp_mat(0.45f32, 0.45f32, 0.45f32, 0.05f32))
+    mats.push(wp_mat(0.85f32, 0.15f32, 0.10f32, 0.25f32))
+    mats.push(wp_mat(0.10f32, 0.20f32, 0.85f32, 0.25f32))
+    let eye = math.Vec3.new(0.0f32, 1.4f32, 6.0f32)
+    let target = math.Vec3.new(0.0f32, 0.4f32, 0.0f32)
+    let oc = sang.ortho_camera(eye, target, math.Vec3.Y, 1.6f32, 0.1f32, 50.0f32)
+    let ovp = sang.ortho_view_projection(oc, CELL_W, CELL_H)
+    let fov = 2.0f32 * std.f32.atan2(1.6f32, 6.0f32)
+    let pc = sang.Camera { eye: eye, target: target, up: math.Vec3.Y, fov_y_rad: fov, z_near: 0.1f32, z_far: 50.0f32 }
+    let pvp = sang.view_projection(pc, CELL_W, CELL_H)
+    let po = outdir.clone()
+    po.push("/ortho.png")
+    let pp = outdir.clone()
+    pp.push("/persp.png")
+    let ok_o = wp_depth_cell(mut sh, ovp, eye, mats.view_of(), po)
+    let ok_p = wp_depth_cell(mut sh, pvp, eye, mats.view_of(), pp)
+    let msg = "orthotest ortho_shot="
+    msg.push(if ok_o { "ok" } else { "fail" })
+    msg.push(" persp_shot=")
+    msg.push(if ok_p { "ok" } else { "fail" })
+    wp_print(move msg)
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Host } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -884,6 +933,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails { sang.GlbError, sang.BodyError
         let rc = provide { ui.WindowHost, sang.GpuHost } {
             if mode == "walk" {
                 wp_walk(outdir)?
+            } else if mode == "orthotest" {
+                wp_orthotest(outdir)
             } else {
                 wp_board(outdir)?
             }
