@@ -914,11 +914,12 @@ module documents in this directory.
 
 ---
 
-Total: 684 public items.
+Total: 869 public items.
 ## Weapon contact — weapon_contact.blood
 
 - WEAPON_SEARCH_STEPS (const)
 - WEAPON_CLEAR_MARGIN (const)
+- WEAPON_REFINE_STEPS (const)
 - WeaponMode (enum)
 - WeaponRig (struct)
 - WeaponState (struct)
@@ -926,3 +927,50 @@ Total: 684 public items.
 - weapon_state_new (fn)
 - weapon_state_step (fn)
 - weapon_solve (fn)
+
+---
+
+## Measured rig points — rig_points.blood
+
+- RP_SOLE_BAND (const)
+- RP_EDGE_BAND (const)
+- RP_SOLE_SCAN_MAX (const)
+- FootMeshPoints (struct)
+- PalmMeshPoint (struct)
+- foot_mesh_points (fn)
+- palm_mesh_point (fn)
+
+## Debris — debris.blood
+
+- DEBRIS_CAP (const)
+- DEBRIS_DT (const)
+- DEBRIS_RESTITUTION (const)
+- DEBRIS_RESTITUTION_MIN (const)
+- DEBRIS_FRICTION (const)
+- DEBRIS_CORNER_RADIUS (const)
+- DEBRIS_MAX_CORRECTION (const)
+- DEBRIS_CORRECTION_SLOP (const)
+- DEBRIS_SLEEP_TIME (const)
+- DEBRIS_REST_LIN (const)
+- DEBRIS_REST_ANG (const)
+- DEBRIS_REST_DEPTH (const)
+- DEBRIS_SETTLE_LIN (const)
+- DEBRIS_SETTLE_ANG (const)
+- DEBRIS_SETTLE_DAMP (const)
+- DEBRIS_LIFE (const)
+- DEBRIS_FADE_TIME (const)
+- DEBRIS_DENSITY (const)
+- DEBRIS_SPAWN_SPIN (const)
+- DEBRIS_SUBSTEP_MAX (const)
+- DEBRIS_SUBSTEP_LEN (const)
+- DEBRIS_CONTACT_ITER (const)
+- DebrisBody (struct)
+- DebrisWorld (struct)
+- debris_world_new (fn)
+- debris_spawn (fn)
+- debris_step (fn)
+- debris_active_count (fn)
+- debris_body (fn)
+- debris_matrix (fn)
+- debris_fade (fn)
+

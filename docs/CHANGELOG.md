@@ -6,14 +6,22 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Weapon contact refinement (weapon_contact.blood): WEAPON_REFINE_STEPS bisection steps make the raise/retract correction continuous instead of quantized; the 60-frame walk-along proof (examples/weapon_proof) shows a monotone weapon angle curve with 0 direction changes and at most 2.2 degrees per frame at 60 Hz.
+- Visual rigid box debris (debris.blood): fixed-step visual rigid bodies (box, quaternion, linear and angular velocities) with 8-corner contacts against solids.blood, restitution above an impact-speed threshold, Coulomb friction, bounded position correction and substepping, exact resting freeze (a settled debris never jitters) then sleep, lifetime with a caller-read fade factor, fixed reserve of 128 where the oldest slot yields. Tests cover energy, tunneling at 20 m/s through a 10 cm wall, determinism, rest stability to 1e-5 over 600 steps, 1000 seeded throws asleep within 5 s, the reserve ring and the fade. Measured in release: 53 microseconds per step for 128 awake bodies (fast reject: one broadphase sphere query while far from everything; 609 before it), 1.4 microseconds for 128 asleep.
+- GPU headless debris board (examples/debris_proof): 12 debris of different sizes projected against a wall and a step, 8 frames from launch to rest through the GPU 3D pass (orthographic camera, z-buffer).
+- Orthographic GPU depth occlusion verified by a minimal reproduction (examples/weapon_proof orthotest mode: the near red box occludes the far blue box, pixel-probed); the weapon proof boards now render with orthographic cameras (sang::ortho_camera).
+- Measured rig contact points (rig_points.blood): palm, sole, heel and toe measured on the mesh skinned to a bone (dominant skin joint), returned in the bone local frame for FootContact locals and hand sphere centers; validated on the delivered cyborg rig (pose-independent locals, deterministic, safe on unknown bones).
+- GPU headless weapon contact proof (examples/weapon_proof): perspective z-buffer render boards (side and top views, 8 approach columns with and without correction, one column at exactly 0.40 m of tip penetration) and a 60-frame walk-along sequence writing the measured weapon angle curve.
 - Visual physics demo and benchmark (`examples/physics`): CPU-only renderer that poses a delivered rig with and without the contact pipeline (PNG pair and a measured penetration report) and times each pipeline phase per character in release (100 characters, engaged and open worlds).
 - Visual weapon contact (weapon_contact.blood): capsule vs solids with bounded read-only searches — the weapon raises (barrel up) or retracts along the contact normal, the two-hand grip is kept through the grip offset, elbows stay on their pole side, and the caller-owned smoothed state gives hysteresis and a progressive return. Worst measured residual over 293 engaged seeded scenarios: 0.0 (limit 1 cm).
 - Visual limb IK and body contact (body_contact.blood): two-bone IK transposed from the asset-pipeline solver (common hinge axis, bounded reach, deterministic fallbacks), pose writes that update whole subtrees including half nodes, feet planted on the ground with bounded smoothed pelvis drop and slope-limited sole pitch, hands pushed out of solids along the contact normal. Validated against the Python reference (500 cases, max deviation 4e-7) and 5000 seeded random cases.
 - Deterministic 3D volumes for visual physics (solids.blood): yaw-oriented boxes with height, ground height queries that never climb roofs, sphere and capsule contacts, sphere sweeps and rays, and an XZ grid broad-phase with reusable scratch buffers.
 - `examples/crowd`: procedural ground map (water, wear, slab joints),
   world-space surface materials, environment map with skyline and light
-  cards, puddle reflections, lamp-post light rig, three-rank deterministic
-  placement, and effect ablation flags (`--no-shadow` to `--no-dither`).
+  cards, puddle reflections, lamp-post light rig, irregular deterministic
+  placement (density decay, minimum distance from the mean extent, groups
+  and gaps), effect ablation flags (`--no-shadow` to `--no-dither`) and
+  study flags (`--lights`, `--shadow-size`, `--render-scale`, `--shadow-pcss`).
   Game-specific materials moved out of the example source into mix files
   (`material` directive); the example now tunes only shipped models.
 - `examples/crowd`: staged crowd example that doubles as a GPU benchmark
@@ -24,6 +32,10 @@ not guarantee backward compatibility before 1.0.
   `glb_dress_piece_palette`, `glb_dress_without_node`, `glb_dress_set_material`).
 - `scripts/benchmark`: release build and repeated bench runs, writing Markdown
   and JSON reports under `out/bench/`.
+- `examples/crowd` re-measured on the Blood renderer: results, per-pass,
+  ablation and C-vs-Blood before/after tables in `docs/BENCHMARKS.md`
+  (6 runs per case; CPU frame preparation median 6-12% lower and p95 up to
+  42% lower depending on the case; GPU at parity to -12% with load).
 - Documentation: `docs/BENCHMARKS.md` (method and limits) and
   `docs/api/glb-dress.md`.
 - View culling of uploaded models for the camera and the shadow map

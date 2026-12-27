@@ -109,7 +109,7 @@ stay on their pole side.
 
 | Item | Signature |
 |---|---|
-| Constants | WEAPON_SEARCH_STEPS = 16, WEAPON_CLEAR_MARGIN = 0.002 |
+| Constants | WEAPON_SEARCH_STEPS = 16, WEAPON_CLEAR_MARGIN = 0.002, WEAPON_REFINE_STEPS = 4 |
 | WeaponMode | enum Copy: None, Raise, Retract |
 | WeaponRig | struct Copy { right_arm, left_arm: Limb, capsule_a, capsule_b: Vec3, radius: f32, grip_offset: Vec3, grip_rotation: Quat, right_pole, left_pole: Vec3, max_raise_rad, raise_pref_rad: f32 } |
 | WeaponState | struct Copy { blend: f32, hand_delta_rot: Quat, hand_delta_pos: Vec3, target_blend: f32, mode: WeaponMode } — caller-owned smoothed state |
@@ -122,9 +122,51 @@ The engagement state is owned by the caller: blend ramps toward
 target_blend with weapon_state_step (fast engage, slow release — no
 jitter when walking along a wall), and the return is progressive (while
 blend decays, the last correction keeps being applied scaled by blend).
-All searches are bounded (WEAPON_SEARCH_STEPS) and read-only. Measured
+All searches are bounded (WEAPON_SEARCH_STEPS) and read-only; the clearing pitch is then refined by WEAPON_REFINE_STEPS bisection steps so the correction is continuous instead of quantized. Measured
 worst residual penetration over 293 engaged seeded wall scenarios: 0.0
 (requirement: at most 1 cm).
+
+## Visual debris — debris.blood
+
+Visual rigid box debris on top of solids.blood (pure CPU, deterministic,
+fixed step DEBRIS_DT = 1/60 s). Each body is a box (position, quaternion
+orientation, linear and angular velocities) simulated against the ground
+and the SolidWorld through its 8 corners: sequential impulses with
+restitution (applied only above DEBRIS_RESTITUTION_MIN impact speed, so
+resting contacts do not micro-bounce) and Coulomb friction, bounded
+position correction, and bounded substepping against tunneling (substeps only
+when the speed requires them). A fast reject skips the corner queries while
+the body is far from everything: one broadphase sphere query (body center,
+radius r_max + skin) plus a ground-plane check replace the 8 corner queries.
+A body
+that settles (in contact, shallow, slow) is frozen exactly, so it never
+jitters, and falls asleep after DEBRIS_SLEEP_TIME; a sleeping body only
+ages and costs nothing. The lifetime DEBRIS_LIFE then frees the slot and
+the caller reads a fade factor for the disappearance. No debris-debris
+contact. Fixed reserve DEBRIS_CAP = 128; when full, the oldest slot
+yields its place.
+
+| Item | Signature |
+|---|---|
+| Constants | DEBRIS_CAP = 128, DEBRIS_DT = 0.016666667, DEBRIS_RESTITUTION = 0.22, DEBRIS_RESTITUTION_MIN = 0.8, DEBRIS_FRICTION = 0.55, DEBRIS_CORNER_RADIUS = 0.01, DEBRIS_MAX_CORRECTION = 0.02, DEBRIS_CORRECTION_SLOP = 0.004, DEBRIS_SLEEP_TIME = 0.4, DEBRIS_REST_LIN = 0.05, DEBRIS_REST_ANG = 0.25, DEBRIS_REST_DEPTH = 0.012, DEBRIS_SETTLE_LIN = 0.15, DEBRIS_SETTLE_ANG = 0.6, DEBRIS_SETTLE_DAMP = 0.5, DEBRIS_LIFE = 6.0, DEBRIS_FADE_TIME = 1.5, DEBRIS_DENSITY = 350, DEBRIS_SPAWN_SPIN = 5, DEBRIS_SUBSTEP_MAX = 8, DEBRIS_SUBSTEP_LEN = 0.04, DEBRIS_CONTACT_ITER = 2 |
+| DebrisBody | struct Copy { pos, vel, ang, half: Vec3, rot: Quat, inv_mass, inv_inertia, sleep_timer, age: f32, asleep, resting, active: bool, seed: u64 } — fields public for rendering; advance only through debris_step |
+| DebrisWorld | struct { bodies: Vec<DebrisBody>, cursor: u64, gravity: f32, time: f32 } — fixed reserve pre-filled at creation |
+| debris_world_new | () -> DebrisWorld — fixed reserve, gravity -9.81 |
+| debris_spawn | (mut world, half, pos, rot, vel, seed) -> u64 — ring cursor, deterministic initial spin from the seed, returns the slot |
+| debris_step | (mut world, solids, mut scratch) -> () — one fixed step for every active body |
+| debris_active_count | (world) -> u64 — spawned, not yet expired bodies |
+| debris_body | (world, slot) -> Option<DebrisBody> — None when out of range |
+| debris_matrix | (body) -> Mat4 — rotation + translation, unit scale, for rendering |
+| debris_fade | (body) -> f32 — 1 while young, ramps to 0 over the last DEBRIS_FADE_TIME seconds, 0 when inactive |
+
+Measured in release (examples/physics debris mode, this machine): 128
+awake bodies cost 53 microseconds per step with the fast reject (worst
+case, all in free fall; 609 microseconds before it), 128 sleeping bodies
+cost 1.4 microseconds per step for the whole world. 1000 seeded throws
+all fall asleep within 5 s with no corner more than 1 cm inside a solid
+once settled. A GPU headless board (examples/debris_proof) renders 12
+debris of different sizes projected against a wall and a step, 8 frames
+from launch to rest, orthographic camera.
 
 ## Example and benchmark
 
@@ -135,11 +177,14 @@ CPU-only demo built on the delivered `assets/models/cyborg-rig.glb`:
   scenery (ground slab, stair step, wall), writes both PNGs (clip pose only,
   then the full pipeline: feet, weapon, hands) with an orange proxy prism for
   the weapon capsule, and prints measured penetration depths (weapon capsule
-  and hand spheres) before and after the solve, plus the chosen weapon mode
+  and hand spheres) before and after the solve, and the chosen weapon mode
   and the feet solution.
 - `physics-demo bench [reps]` times each pipeline phase over 100 characters
   in release after a warm-up, in two worlds: engaged (500 solids with a wall
   in contact) and open (one ground slab, no contact).
+- `physics-demo debris [reps]` times one fixed step of the debris reserve
+  (128 bodies) in two phases, awake (falling) then asleep, and prints both
+  per-step costs plus the settle time.
 
 Build and run from the workspace root:
 
@@ -148,4 +193,22 @@ Build and run from the workspace root:
 ./out/physics-demo render /tmp/without.png /tmp/with.png
 ./out/physics-demo bench 20
 ```
+
+
+## Measured rig points — rig_points.blood
+
+Real contact points measured on the mesh skinned to a bone, instead of
+estimated offsets. A vertex belongs to a bone when that bone is its
+dominant skin joint (argmax of the four skin weights). Points are returned
+in the bone local frame of the given pose. These are setup-time queries
+(each call skins the scene once); hot paths call them once and reuse the
+returned locals.
+
+| Item | Signature |
+|---|---|
+| Constants | RP_SOLE_BAND = 0.02, RP_EDGE_BAND = 0.01, RP_SOLE_SCAN_MAX = 256 |
+| FootMeshPoints | struct Copy { sole_local, heel_local, toe_local: Vec3, count: u64 } — count 0 when the bone owns no vertex |
+| PalmMeshPoint | struct Copy { center_local: Vec3, count: u64 } |
+| foot_mesh_points | (scene, pose, foot_node) -> FootMeshPoints fails { GlbError } — sole is the centroid of the vertices within RP_SOLE_BAND of the lowest bone vertex; heel and toe are the endpoints of the longest chord of that sole cluster, the toe farthest from the bone origin (the ankle) |
+| palm_mesh_point | (scene, pose, hand_node) -> PalmMeshPoint fails { GlbError } — centroid of the dominated vertices, usable as the hand sphere center |
 
