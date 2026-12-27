@@ -6,6 +6,12 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- `examples/crowd`: procedural ground map (water, wear, slab joints),
+  world-space surface materials, environment map with skyline and light
+  cards, puddle reflections, lamp-post light rig, three-rank deterministic
+  placement, and effect ablation flags (`--no-shadow` to `--no-dither`).
+  Game-specific materials moved out of the example source into mix files
+  (`material` directive); the example now tunes only shipped models.
 - `examples/crowd`: staged crowd example that doubles as a GPU benchmark
   (multi-model stagings via `--model` / `--mix`, skinned and rigid attachments,
   headless PNG capture, `--bench` matrix with real GPU timestamps).
