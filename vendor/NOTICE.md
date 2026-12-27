@@ -8,6 +8,8 @@ The `abi`, `math`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan
 - License: MIT, see `LICENSE`.
 - Origin: eight packages fetched and verified by the initial `package.lock`; `verify` extracted from the Git archive of the same tag to satisfy the `test_deps` of `ui`.
 
+`image` comes from the same repository at tag `v0.0.23` (`pkg/image`), sources unmodified. Its tests, fixtures and C ABI subpackage (`cabi`) are left out: they weigh 2 MB and are run upstream. To update it, extract `pkg/image` from the new tag and remove the same files.
+
 ## Local adaptations
 
 ### Blood `0.0.23` compatibility
@@ -50,3 +52,10 @@ Blood `0.0.23` confines external FFI packages to their own directory and adds `-
 The same sources are mounted here as local workspace members. This preserves the guards for real external packages and avoids modifying the `.blood/pkgs` cache or adding flags that would disable the protection.
 
 Do not edit these copies for application changes. To update Blood, replace all directories from the new official tag, reapply the presentation patch if still necessary (without reintroducing root-path `batches`), update this notice and re-run the gate.
+
+## Windows host adaptation (branch windows)
+
+- `ui/win/wgpu_win.c` (new): wgpu-native GPU host for Windows (D3D12 backend), compiled in place of `win/d3d12_win.c` (which stays in the repo as the reference D3D12 host). Headless offscreen target (BGRA8UnormSrgb) plus the generic app pre-pass hook, so the sang renderer (`sang/gpu_rhi.c` + the Blood `gpu_*` modules, forwarded by `sang/gpu_window_win.c`) renders its 3D pass through wgpu/dx12 exactly like on Linux; device features, readback and the bundled PNG encoder mirror `ui/linux/wgpu_linux.c` so Linux and Windows captures are byte-comparable. Not yet implemented (lot 5), failing loudly: windowed surfaces (HWND/DComp create returns NULL with a stderr message) and UI primitive drawing (a frame submitting primitives is refused with a stderr message and no submit).
+- `ui/win/shell_win.c`: exports `blood_linux_pre_next` for real (arms `ui_gpu_pre_next` on the wgpu host; NULL disarms). The authoritative signature is declared in `sang/gpu_window.h` (typedef `SangPrePassFn`), forwarded by `sang/gpu_window_win.c`, and mirrored in `ui/win/ui_win.h` (typedef `UiWinPrePass`). The hook keeps its historical `blood_linux_*` prefix for now (a neutral `blood_ui_*` rename is future cleanup; both are allowlisted by the package FFI symbols).
+- `ui/package.blood`: the Windows link compiles `win/wgpu_win.c` instead of `win/d3d12_win.c` and adds `.ci-wgpu/include`, `.ci-wgpu/lib` and `wgpu_native` (CI copies the SHA-256-verified wgpu-native tree there; a local Windows build must provide it the same way).
+- `sang/package.blood`: the Windows link compiles `gpu_rhi.c`, `gpu_window_win.c`, `audio_host.c` and `audio_device_none.c` (null audio: open fails, null mode keeps working) against the same `.ci-wgpu` tree. `ogg_vorbis.c` is not compiled yet (it needs system vorbisfile headers the runner does not provide); the ogg tests stay visibly refused until pinned vorbis sources land with the audio lot. The Linux link is untouched.

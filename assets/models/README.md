@@ -33,8 +33,13 @@ rights in any other context. Upstream documentation is preserved in
   NORMAL present.
 - **giant**: 3,158 vertices, 11,436 indices (3,812 triangles), indexed,
   NORMAL present.
-- **Origin**: working assets from the Directive project (dogfood).
-  Upstream license/provenance to be documented by the project.
+- **Work**: _Goblin_ and _Giant_ by Quaternius, via Poly Pizza.
+- **Source**: https://poly.pizza/m/OdCOFSmEhl (goblin),
+  https://poly.pizza/m/BldaiPtyJa (giant); files kept byte-for-byte.
+- **License**: CC0 1.0 Universal (public domain dedication).
+- **SHA-256**: goblin
+  `189c34c4ae369d0e722f5555fc214fd6a3757f4babc71b864c3a5d686d3cae14`, giant
+  `09f2fc7a7d8e9504bea781df0730de0f9e479d04be10af134ae618a158f7abb1`.
 
 ## Fox.glb
 
@@ -46,6 +51,10 @@ rights in any other context. Upstream documentation is preserved in
   1,728 vertices -> 576 triangles, 3 clips with exact names
   Survey / Walk / Run.
 - **Size**: 162,852 bytes.
+- **License**: model by PixelMannen, CC0 1.0; rigging and animation by
+  tomkranis, CC-BY-4.0; glTF conversion by @AsoboStudio and @scurest,
+  CC-BY-4.0 (full text in `CC-BY-4.0.txt`). File kept byte-for-byte.
+- **SHA-256**: `d97044e701822bac5a62696459b27d7b375aada5de8574ed4362edbba94771f7`
 
 ## cyborg-rig.glb
 
@@ -58,4 +67,4 @@ rights in any other context. Upstream documentation is preserved in
   changing AssestFactory path).
 - **SHA-256**: `a1167dbe8622ddca8d434e8c576fdf3284d102dfb9194036c3499a72d535435f`
 - **Size**: 608,216 bytes.
-- **Upstream license/provenance**: to be documented by the Directive project.
+- **License**: original work of this project, MIT (see the root `LICENSE`).

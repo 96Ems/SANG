@@ -1,5 +1,15 @@
 # SANG
 
+![A golden cyborg facing a giant mechanical chimera in a rainy city street](docs/images/directive-chimera.jpg)
+
+| | |
+|---|---|
+| ![A rooftop fight against a crowd of machines](docs/images/directive-crowd.jpg) | ![A fight in an underground laboratory](docs/images/directive-lab.jpg) |
+
+*In-engine captures from **Directive**, an action RPG in development built
+entirely on SANG: skinned characters, dynamic lights, shadows, bloom,
+particles and rain. Nothing is retouched beyond cropping and resizing.*
+
 **SANG** — *System for Authoring Native Games* — is a game engine library
 written in [Blood](https://blood-lang.org). The name is also the French word
 for "blood", a wink to the language it is built with.
@@ -9,10 +19,6 @@ fixed-timestep simulation, glTF 2.0 loading with skeletal animation, a GPU
 3D rendering pipeline (forward and deferred HDR), cameras, input handling,
 procedural audio, and debugging tools. It is a library, not an application:
 your game owns the main loop and the window.
-
-![8 instanced cyborg draws in a single GPU call](docs/images/cyborg-instances.png)
-
-*Rigged cyborg model (project asset) — 8 instances in one instanced draw via GPU skinning.*
 
 ## What it does
 
@@ -29,8 +35,8 @@ your game owns the main loop and the window.
   building detail, street grid queries.
 
 ### Rendering
-- **GPU 3D pass** (`gpu.blood` + `gpu_renderer.c`): real 3D on the host's
-  device via wgpu-native. Native depth buffer, hardware clipping, indexed
+- **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
+  device via wgpu-native, driven from Blood through command buffers. Native depth buffer, hardware clipping, indexed
   meshes. Encoded before the UI HUD on the same encoder.
 - **GPU skinning + instancing** (`gpu_skin.blood`): 4-influence skinning,
   batched instanced draws (up to 256 instances per model type).
@@ -76,7 +82,7 @@ your game owns the main loop and the window.
 - **Procedural audio** (`audio.blood`): synthesized effects, 32-voice mixer
   with per-voice gain/pan/pitch.
 - **WAV decoding** (`wav.blood`): PCM16 WAV loading.
-- **Audio device** (`audio_device.c`, `audio_mixer.c`): ALSA output on Linux.
+- **Audio device** (`audio_rt.blood`, `audio_host.c`, `audio_alsa.c`): ALSA output on Linux.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -120,9 +126,9 @@ guide from empty directory to animated model.
 - **Linux x86-64** with Wayland or XCB
 - **Vulkan** driver
 - **wgpu-native** 29.0.1.1 (`libwgpu_native.so`)
-- **Clang** (C23) for FFI C sources
+- **Clang** 19 or later (C23, `#embed`) for FFI C sources
 - **ALSA** development files (audio)
-- **libjpeg, libpng, zlib** (texture decoding)
+- **libvorbis** development files (OGG music)
 
 ## Installation as a dependency
 
@@ -133,6 +139,7 @@ Workspace {
     members: [
         "my_game",
         "path/to/sang/sang",
+        "path/to/sang/vendor/image",
         "path/to/sang/vendor/math",
         "path/to/sang/vendor/ui",
     ]
@@ -173,7 +180,8 @@ compatibility is guaranteed before 1.0.
 
 Known limits:
 
-- Linux only. No Windows or macOS port exists.
+- Linux only. No Windows or macOS port exists; what one has to add is listed in
+  [Architecture](docs/ARCHITECTURE.md).
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output is ALSA-only on Linux.
 - The software rasterizer is a fallback for headless captures.
@@ -185,7 +193,6 @@ sang/          the library package (namespace sang, no entry point)
 viewer/        demo viewer executable (namespace sang_viewer)
 docs/          documentation (API reference, guides)
 assets/        test models (GLB fixtures with their licenses)
-preview/       prebuilt viewer binary
 scripts/       build, verification, and documentation scripts
 skills/        agent skill documentation
 tools/         compiler wrapper (wgpu-cc)

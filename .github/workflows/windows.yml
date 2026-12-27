@@ -1,0 +1,239 @@
+# Windows CI for the SANG viewer.
+# Runs only on pushes to the windows branch and on manual dispatch.
+name: windows
+
+on:
+  push:
+    branches: [windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_ARCHIVE: blood-0.0.25-windows-x86_64.zip
+      BLOOD_SHA256: 5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914
+      WGPU_VERSION: 29.0.1.1
+      WGPU_ARCHIVE: wgpu-windows-x86_64-msvc-release.zip
+      WGPU_SHA256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create output directories
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force logs, out, dist | Out-Null
+
+      - name: Install Blood 0.0.25 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP $env:BLOOD_ARCHIVE
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$env:BLOOD_ARCHIVE" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($actual -ne $env:BLOOD_SHA256) { throw "SHA-256 mismatch on $env:BLOOD_ARCHIVE : $actual" }
+          Expand-Archive -Path $zip -DestinationPath "C:/blood-$env:BLOOD_VERSION" -Force
+          Add-Content $env:GITHUB_PATH "C:/blood-$env:BLOOD_VERSION/bin"
+
+      - name: Install wgpu-native 29.0.1.1 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP $env:WGPU_ARCHIVE
+          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/v$env:WGPU_VERSION/$env:WGPU_ARCHIVE" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($actual -ne $env:WGPU_SHA256) { throw "SHA-256 mismatch on $env:WGPU_ARCHIVE : $actual" }
+          Expand-Archive -Path $zip -DestinationPath "sang/.ci-wgpu" -Force
+          if (-not (Test-Path "sang/.ci-wgpu/include/webgpu/webgpu.h")) { throw "wgpu headers missing after extraction" }
+          # Link the import library, not the static one: the static wgpu_native.lib
+          # drags in Rust std objects referencing dllimport symbols (NtReadFile,
+          # NtWriteFile, ...) that lld-link cannot resolve without ntdll.
+          Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll.lib" "sang/.ci-wgpu/lib/wgpu_native.lib" -Force
+          # Test executables are linked into a temp directory, not next to out/, so their
+          # hard import of wgpu_native.dll does not resolve there and every executed test
+          # exits 53 (low byte of 0xC0000135 STATUS_DLL_NOT_FOUND; to confirm by this run).
+          # Put the DLL directory on the job PATH so the loader finds it everywhere.
+          Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE/sang/.ci-wgpu/lib"
+          $bs = [char]92
+          $wgpuPath = ($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", $bs
+          "wgpu PATH entry: $wgpuPath"
+          # wgpu dx12 backend loads dxcompiler.dll at runtime for shader compilation
+          # (string confirmed in the PE); the wgpu zip does not ship it. Copy it and
+          # dxil.dll from the Windows SDK into the directory already on PATH.
+          $dxc = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxcompiler.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if ($dxc) { Copy-Item $dxc.FullName "sang/.ci-wgpu/lib/" -Force; "dxcompiler: $($dxc.FullName)" } else { "dxcompiler.dll (x64) not found under Windows Kits" }
+          $dxil = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxil.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if ($dxil) { Copy-Item $dxil.FullName "sang/.ci-wgpu/lib/" -Force }
+          # The ui package compiles its own wgpu host (vendor/ui/win/wgpu_win.c):
+          # give it the same headers and import library (swapped above).
+          Copy-Item -Recurse "sang/.ci-wgpu" "vendor/ui/.ci-wgpu" -Force
+          if (-not (Test-Path "vendor/ui/.ci-wgpu/include/webgpu/webgpu.h")) { throw "wgpu headers missing for vendor/ui" }
+
+      - name: Put LLVM (clang, lld-link) on PATH
+        shell: pwsh
+        run: |
+          $llvm = "C:/Program Files/LLVM/bin"
+          if (Test-Path $llvm) { Add-Content $env:GITHUB_PATH $llvm }
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          blood --version; if ($LASTEXITCODE -ne 0) { exit 1 }
+          clang --version; if ($LASTEXITCODE -ne 0) { throw "clang not found on PATH" }
+          lld-link --version; if ($LASTEXITCODE -ne 0) { throw "lld-link not found on PATH" }
+
+      - name: Check (Blood typecheck)
+        shell: pwsh
+        run: |
+          blood check 2>&1 | Tee-Object logs/check.log
+          exit $LASTEXITCODE
+
+      - name: Test sang (headless; the runner has no GPU)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:BLOOD_NO_VERDICT_CACHE = "1"
+          $env:PATH += ";" + (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
+          Remove-Item "logs/test-sang.log","logs/test-sang-err.log" -ErrorAction SilentlyContinue
+          $proc = Start-Process -FilePath "blood" -ArgumentList "test","--release","sang","--show-output" -NoNewWindow -PassThru -RedirectStandardOutput "logs/test-sang.log" -RedirectStandardError "logs/test-sang-err.log"
+          $found = @{}
+          $probes = 0
+          while (-not $proc.HasExited) {
+            Start-Sleep -Milliseconds 300
+            Get-ChildItem "$env:TEMP" -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like ".k2-test*" } |
+              ForEach-Object {
+                $dir = $_.FullName
+                if (-not $found.ContainsKey($dir)) {
+                  $found[$dir] = $true
+                  try {
+                    Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll" $dir -Force -ErrorAction Stop
+                    if (Test-Path "sang/.ci-wgpu/lib/dxcompiler.dll") { Copy-Item "sang/.ci-wgpu/lib/dxcompiler.dll" $dir -Force -ErrorAction Stop }
+                  } catch { }
+                  Get-ChildItem $dir -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
+                    if ($probes -lt 6) {
+                      $probes++
+                      try { Copy-Item $_.FullName ("logs/probe-{0}.exe" -f $probes) -Force -ErrorAction Stop } catch { }
+                    }
+                  }
+                }
+              }
+          }
+          $proc.WaitForExit()
+          "blood test exit code: $($proc.ExitCode)"
+          exit $proc.ExitCode
+
+      - name: Diagnose test exe imports (exit 53 investigation)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          "PATH= $env:PATH"
+          "CWD= $(Get-Location)"
+          foreach ($dll in @("wgpu_native.dll","VCRUNTIME140.dll","d3d12.dll","DWrite.dll","dbghelp.dll")) {
+            $w = where.exe $dll 2>&1 | Out-String
+            "where $dll => $($w.Trim())"
+          }
+          $llvm = "C:/Program Files/LLVM/bin/llvm-readobj.exe"
+          if (-not (Test-Path $llvm)) { "llvm-readobj not found"; exit 0 }
+          $dirs = ($env:PATH -split ";") + "$env:SystemRoot/System32"
+          foreach ($exe in Get-ChildItem "logs/probe-*.exe" -ErrorAction SilentlyContinue | Select-Object -First 2) {
+            "=== direct run $($exe.Name)"
+            try {
+              $o = & $exe.FullName 2>&1 | Out-String
+              "direct exit=$LASTEXITCODE out=$($o.Substring(0, [Math]::Min(200, $o.Length)))"
+            } catch { "direct run error: $_" }
+          }
+          foreach ($exe in Get-ChildItem "logs/probe-*.exe" -ErrorAction SilentlyContinue) {
+            "=== imports of $($exe.Name)"
+            $imports = & $llvm --coff-imports $exe.FullName 2>&1 | Select-String "DLL Name" | ForEach-Object { ($_.Line -split "DLL Name:")[-1].Trim() }
+            foreach ($dll in $imports) {
+              $hit = $null
+              foreach ($d in $dirs) { $p = Join-Path $d $dll; if (Test-Path $p) { $hit = $p; break } }
+              if ($hit) { "  OK      $dll" } else { "  MISSING $dll" }
+            }
+          }
+      - name: Build the viewer (windows-x64)
+        shell: pwsh
+        run: |
+          blood build sang_viewer.main --release --target windows-x64 -o out/sang-viewer 2>&1 | Tee-Object logs/build.log
+          exit $LASTEXITCODE
+
+      - name: Locate the viewer executable
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path out -Filter "sang-viewer*" | Select-Object -First 1
+          if ($null -eq $exe) { throw "viewer executable not found in out/" }
+          Add-Content $env:GITHUB_ENV "VIEWER_EXE=$($exe.FullName)"
+          Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll" "out/" -Force
+          # The wgpu dx12 backend loads dxcompiler.dll/dxil.dll at runtime for
+          # shader compilation; keep them next to the exe for the GPU captures.
+          foreach ($d in @("dxcompiler.dll", "dxil.dll")) {
+            $p = "sang/.ci-wgpu/lib/$d"
+            if (Test-Path $p) { Copy-Item $p "out/" -Force }
+          }
+
+      - name: Run the viewer headless (WARP software rasterizer)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          & $env:VIEWER_EXE --model assets/models/Fox.glb --headless-render out/capture.png --frames 2 2>&1 | Tee-Object logs/run.log
+          "capture-2d exit=$LASTEXITCODE"
+          & $env:VIEWER_EXE --depth-demo --headless-render out/capture-gpu-depth.png --frames 2 2>&1 | Tee-Object logs/run-gpu-depth.log
+          "capture-gpu-depth exit=$LASTEXITCODE"
+          & $env:VIEWER_EXE --model assets/models/Fox.glb --gpu-3d --headless-render out/capture-gpu-3d.png --frames 2 2>&1 | Tee-Object logs/run-gpu-3d.log
+          "capture-gpu-3d exit=$LASTEXITCODE"
+          exit 0
+
+      - name: Verify GPU captures exist
+        shell: pwsh
+        run: |
+          foreach ($f in @("out/capture-gpu-depth.png", "out/capture-gpu-3d.png")) {
+            if (-not (Test-Path $f)) { throw "missing GPU capture: $f (see logs/run-gpu-*.log)" }
+            "OK $f ($((Get-Item $f).Length) bytes)"
+          }
+
+      - name: Package the ZIP
+        shell: pwsh
+        if: always()
+        run: |
+          Copy-Item $env:VIEWER_EXE dist/sang-viewer.exe
+          $dll = "sang/.ci-wgpu/lib/wgpu_native.dll"
+          if (Test-Path $dll) { Copy-Item $dll dist/ }
+          foreach ($d in @("dxcompiler.dll", "dxil.dll")) {
+            $p = "sang/.ci-wgpu/lib/$d"
+            if (Test-Path $p) { Copy-Item $p dist/ -Force }
+          }
+          if (Test-Path assets) { Copy-Item assets dist/assets -Recurse }
+          if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
+          $readme = @(
+            'SANG viewer - Windows x64 (CI artifact)',
+            'Built on windows-latest with Blood 0.0.25 and wgpu-native 29.0.1.1, both SHA-256 verified.',
+            'The sang GPU module renders through wgpu-native (D3D12 backend) via the host pre-pass hook; UI primitive drawing and windowed presentation land in a later milestone.',
+            'Headless captures on the CI runner use the WARP software rasterizer (the runner has no GPU).',
+            'Run: sang-viewer.exe --model assets/models/Fox.glb --headless-render capture.png --frames 2',
+            'GPU pass: sang-viewer.exe --depth-demo --headless-render capture-gpu.png --frames 2',
+            'Licenses: see LICENSE and assets/models/README.md.'
+          )
+          $readme | Set-Content dist/README.txt
+          Compress-Archive -Path dist/* -DestinationPath viewer-windows-x64.zip -Force
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viewer-windows
+          path: |
+            viewer-windows-x64.zip
+            out/capture.png
+            out/capture-gpu-depth.png
+            out/capture-gpu-3d.png
+            out/cull-culled.bin
+            out/cull-full.bin
+            logs/
+          if-no-files-found: ignore

@@ -1,0 +1,2336 @@
+namespace crowd
+
+// ===========================================================================
+// examples/crowd — a staged battle scene on the full SANG GPU path, with a
+// benchmark mode that measures real GPU timestamps.
+//
+// Several rigged models share one scene (--model, repeatable, or a --mix
+// file): a hero at the center, enemies in a tight spiral crowd turned toward
+// the center, an optional boss. Skinned pieces (armor) attach to the hero by
+// bone name (--attach piece.glb), rigid pieces (weapons) attach to a bone
+// (--attach piece.glb@Bone:tx,ty,tz,rx), and body parts hide under armor
+// (--hide node). The stage is procedural (sang procgen): dark wet ground,
+// volumes with emissive strips, night fog, cyan/gold/magenta lights, and
+// halo and spark sprites. Render path: HDR deferred, PCF shadows, SSAO,
+// pyramid bloom, grading, dithering, FXAA, isometric orthographic camera.
+//
+// Modes:
+//   (no args)            windowed animation, Esc or window close quits
+//   --headless <png>     offscreen PNG capture, nothing opens on screen
+//   --bench              benchmark matrix, headless, real GPU timestamps
+//
+// The default scene uses only models shipped with SANG. Production models
+// are not shipped: pass your own with --model or --mix.
+//
+// Build and run from the repository root:
+//   ./scripts/blood build crowd.main --release -o out/crowd
+//   env -u LD_LIBRARY_PATH ./out/crowd --bench
+// ===========================================================================
+
+const MAX_INSTANCES: u64 = 256u64
+const MAX_GROUPS: u64 = 16u64
+const GOLDEN_ANGLE: f32 = 2.39996f32
+const PI: f32 = 3.14159265f32
+const SPACING_FACTOR: f32 = 1.12f32
+const ESC_KEY: i32 = 27
+const NL: str = "\n"
+
+const BENCH_NS: [u64; 4] = [20u64, 60u64, 120u64, 250u64]
+const BENCH_W: [f32; 2] = [1920.0f32, 2560.0f32]
+const BENCH_H: [f32; 2] = [1080.0f32, 1440.0f32]
+
+const DEFAULT_HERO: str = "assets/models/cyborg-rig.glb"
+
+@derive(Copy)
+enum CrowdMode { Window, Headless, Bench }
+
+@derive(Copy, Eq)
+enum CrowdRole { Enemy, Hero, Boss }
+
+struct ModelSpec {
+    path: str
+    count: u64
+    scale: f32
+    clip: str
+    role: CrowdRole
+    yaw0: f32
+}
+
+struct AttachSpec {
+    path: str
+    bone: str
+    tx: f32
+    ty: f32
+    tz: f32
+    rx: f32
+}
+
+struct CrowdOptions {
+    mode: CrowdMode = .Window
+    png_path: str = ""
+    specs: Vec<ModelSpec> = []
+    mix_path: str = ""
+    attaches: Vec<AttachSpec> = []
+    hides: Vec<str> = []
+    materials: Vec<MatOverride> = []
+    hero_yaw: f32 = -1.0f32
+    zoom: f32 = 1.15f32
+    zoom_set: bool = false
+    bright: f32 = 0.7f32
+    no_shadow: bool = false
+    no_ssao: bool = false
+    no_bloom: bool = false
+    no_fxaa: bool = false
+    no_fx: bool = false
+    no_reflect: bool = false
+    no_grade: bool = false
+    no_dither: bool = false
+    lights: u64 = 0u64
+    shadow_size: u64 = 0u64
+    render_scale: f32 = 0.0f32
+    shadow_pcss: bool = false
+    enemies: u64 = 0u64
+    enemies_set: bool = false
+    width: f32 = 1280.0f32
+    height: f32 = 720.0f32
+    size_set: bool = false
+    frames: u64 = 2u64
+    time_s: f32 = -1.0f32
+    warmup: u64 = 30u64
+    bench_frames: u64 = 300u64
+    help: bool = false
+}
+
+struct MixData {
+    specs: Vec<ModelSpec>
+    attaches: Vec<AttachSpec>
+    hides: Vec<str>
+    hero_yaw: f32
+    zoom: f32
+    bright: f32
+    materials: Vec<MatOverride>
+}
+
+fn print_out(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+fn print_line(text: str) -> bool needs { std.sys.Stdio } {
+    if !print_out(text) { return false }
+    print_out(NL)
+}
+
+fn print_usage() -> bool needs { std.sys.Stdio } {
+    let _ = print_line("crowd — SANG staged battle scene and GPU benchmark")
+    let _ = print_line("  (no args)                windowed animation (Esc or close quits)")
+    let _ = print_line("  --headless <out.png>     offscreen PNG capture, nothing on screen")
+    let _ = print_line("  --bench                  benchmark matrix (headless, GPU timestamps)")
+    let _ = print_line("  --model <spec>           model group path[:count[:scale[:clip[:role[:yaw0]]]]]")
+    let _ = print_line("                         role = enemy|hero|boss (default enemy); repeatable")
+    let _ = print_line("  --mix <file>             scene file with model/attach/hide/set/material lines")
+    let _ = print_line("  --attach <spec>          hero piece: path (skinned, bones by name)")
+    let _ = print_line("                         or path@bone[:tx,ty,tz,rx] (rigid); repeatable")
+    let _ = print_line("  --hide <node>            drop hero primitives owned by this node; repeatable")
+    let _ = print_line("  --yaw <deg>              hero yaw override (default: three-quarters to camera)")
+    let _ = print_line("  --zoom <f>               camera zoom (default 1.15, higher is closer)")
+    let _ = print_line("  --enemies <n>            enemy total override (scales enemy groups)")
+    let _ = print_line("  --width <px>             target width (default 1280)")
+    let _ = print_line("  --height <px>            target height (default 720)")
+    let _ = print_line("  --frames <n>             frames for --headless (default 2)")
+    let _ = print_line("  --time <seconds>         frozen animation time for --headless")
+    let _ = print_line("  --warmup <n>             ignored warmup frames per bench case (default 30)")
+    let _ = print_line("  --bench-frames <n>       measured frames per bench case (default 300)")
+    let _ = print_line("  --no-shadow --no-ssao --no-bloom --no-fxaa --no-fx --no-reflect")
+    let _ = print_line("                               cut one effect for ablation runs")
+    let _ = print_line("  --lights <n>           cap active lights (0 = all); study flag")
+    let _ = print_line("  --shadow-size <n>      shadow map size; study flag")
+    let _ = print_line("  --render-scale <f>     render scale (0.5..3.0); study flag")
+    let _ = print_line("  --shadow-pcss          PCSS soft shadows instead of PCF; study flag")
+    let _ = print_line("  --help                   show this text")
+    let _ = print_line("Default scene: shipped SANG models only. Production models are not" )
+    let _ = print_line("shipped; pass your own with --model or --mix.")
+    true
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+fn parse_f32_opt(s: str) -> Option<f32> {
+    try { Option.Some { value: std.num.parse_f64(s)?.to_f32() } } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn short_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0u64 { return path.clone() }
+    parts[parts.len() - 1u64].clone()
+}
+
+fn parse_role(s: str) -> Result<CrowdRole, str> {
+    if s == "enemy" { return Result.Ok { value: .Enemy } }
+    if s == "hero" { return Result.Ok { value: .Hero } }
+    if s == "boss" { return Result.Ok { value: .Boss } }
+    Result.Err { error: "role must be enemy, hero or boss, got ${s}" }
+}
+
+fn parse_model_spec(s: str) -> Result<ModelSpec, str> {
+    let parts = s.split(":")
+    if parts.len() < 1u64 || parts.len() > 6u64 {
+        return Result.Err { error: "model spec is path[:count[:scale[:clip[:role[:yaw0]]]]], got ${s}" }
+    }
+    let spec = ModelSpec { path: parts[0u64].clone(), count: 1u64, scale: 1.0f32, clip: "", role: .Enemy, yaw0: 0.0f32 }
+    if spec.path.is_empty() { return Result.Err { error: "model spec needs a path" } }
+    if parts.len() > 1u64 {
+        let v = parse_u64_opt(parts[1u64])
+        if v is .None { return Result.Err { error: "model count is not a number in ${s}" } }
+        spec.count = v.unwrap_or(1u64)
+    }
+    if parts.len() > 2u64 {
+        let v = parse_f32_opt(parts[2u64])
+        if v is .None { return Result.Err { error: "model scale is not a number in ${s}" } }
+        spec.scale = v.unwrap_or(1.0f32)
+    }
+    if parts.len() > 3u64 { spec.clip = parts[3u64].clone() }
+    if parts.len() > 4u64 {
+        let r = parse_role(parts[4u64])
+        match move r {
+            .Ok(role) => { spec.role = role },
+            .Err(e) => { return Result.Err { error: e } },
+        }
+    }
+    if parts.len() > 5u64 {
+        let v = parse_f32_opt(parts[5u64])
+        if v is .None { return Result.Err { error: "model yaw0 is not a number in ${s}" } }
+        spec.yaw0 = v.unwrap_or(0.0f32)
+    }
+    if spec.count == 0u64 || spec.count > MAX_INSTANCES {
+        return Result.Err { error: "model count must be within 1..256 (engine budget per model), got ${spec.count}" }
+    }
+    if !(spec.scale > 0.0f32) { return Result.Err { error: "model scale must be positive in ${s}" } }
+    Result.Ok { value: spec }
+}
+
+fn parse_attach_spec(s: str) -> Result<AttachSpec, str> {
+    let parts = s.split("@")
+    if parts.len() < 1u64 || parts.len() > 2u64 {
+        return Result.Err { error: "attach spec is path[@bone[:tx,ty,tz,rx]], got ${s}" }
+    }
+    let spec = AttachSpec { path: parts[0u64].clone(), bone: "", tx: 0.0f32, ty: 0.0f32, tz: 0.0f32, rx: 0.0f32 }
+    if spec.path.is_empty() { return Result.Err { error: "attach spec needs a path" } }
+    if parts.len() == 2u64 {
+        let rest = parts[1u64].split(":")
+        if rest.len() < 1u64 || rest.len() > 2u64 {
+            return Result.Err { error: "attach bone part is bone[:tx,ty,tz,rx] in ${s}" }
+        }
+        spec.bone = rest[0u64].clone()
+        if spec.bone.is_empty() { return Result.Err { error: "attach needs a bone name after @ in ${s}" } }
+        if rest.len() == 2u64 {
+            let nums = rest[1u64].split(",")
+            if nums.len() != 4u64 {
+                return Result.Err { error: "attach local offset needs tx,ty,tz,rx in ${s}" }
+            }
+            let tx = parse_f32_opt(nums[0u64])
+            let ty = parse_f32_opt(nums[1u64])
+            let tz = parse_f32_opt(nums[2u64])
+            let rx = parse_f32_opt(nums[3u64])
+            if tx is .None || ty is .None || tz is .None || rx is .None {
+                return Result.Err { error: "attach local offset is not numeric in ${s}" }
+            }
+            spec.tx = tx.unwrap_or(0.0f32)
+            spec.ty = ty.unwrap_or(0.0f32)
+            spec.tz = tz.unwrap_or(0.0f32)
+            spec.rx = rx.unwrap_or(0.0f32)
+        }
+    }
+    Result.Ok { value: spec }
+}
+
+fn join_colons(toks: [str], from: u64) -> str {
+    let out = ""
+    for i in from..toks.len() {
+        if i > from { out.push(":") }
+        out.push(toks[i])
+    }
+    out
+}
+
+fn mix_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(8u64)
+    for tok in line.split(" ") {
+        if !tok.is_empty() { out.push(tok.clone()) }
+    }
+    out
+}
+
+fn parse_mix_text(text: str) -> Result<MixData, str> {
+    let specs: Vec<ModelSpec> = Vec.with_capacity<ModelSpec>(8u64)
+    let attaches: Vec<AttachSpec> = Vec.with_capacity<AttachSpec>(8u64)
+    let hides: Vec<str> = Vec.with_capacity<str>(4u64)
+    let materials: Vec<MatOverride> = Vec.with_capacity<MatOverride>(16u64)
+    let hero_yaw = -1.0f32
+    let zoom = 0.0f32
+    let bright = -1.0f32
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        if line.starts_with("#") { continue }
+        let toks = mix_tokens(line)
+        if toks.len() == 0u64 { continue }
+        let head = toks[0u64]
+        if head == "model" {
+            if toks.len() < 2u64 { return Result.Err { error: "mix line ${li}: model needs a path" } }
+            let r = parse_model_spec(join_colons(toks.view_of(), 1u64))
+            match move r {
+                .Ok(spec) => { specs.push(spec) },
+                .Err(e) => { return Result.Err { error: "mix line ${li}: ${e}" } },
+            }
+        } else if head == "material" {
+            if toks.len() != 10u64 { return Result.Err { error: "mix line ${li}: material needs a name and 8 numbers" } }
+            let nums: Vec<f32> = Vec.with_capacity<f32>(8u64)
+            for k in 2u64..10u64 {
+                let v = parse_f32_opt(toks[k])
+                if v is .None { return Result.Err { error: "mix line ${li}: material value is not a number" } }
+                nums.push(v.unwrap_or(0.0f32))
+            }
+            materials.push(MatOverride { name: toks[1u64].clone(), mat: tm(nums[0u64], nums[1u64], nums[2u64], nums[3u64], nums[4u64], nums[5u64], nums[6u64], nums[7u64]) })
+        } else if head == "attach" {
+            if toks.len() != 2u64 { return Result.Err { error: "mix line ${li}: attach needs one spec" } }
+            let r = parse_attach_spec(toks[1u64])
+            match move r {
+                .Ok(a) => { attaches.push(a) },
+                .Err(e) => { return Result.Err { error: "mix line ${li}: ${e}" } },
+            }
+        } else if head == "hide" {
+            if toks.len() != 2u64 { return Result.Err { error: "mix line ${li}: hide needs one node name" } }
+            hides.push(toks[1u64].clone())
+        } else if head == "set" {
+            if toks.len() != 3u64 { return Result.Err { error: "mix line ${li}: set needs a key and a value" } }
+            if toks[1u64] == "yaw" {
+                let v = parse_f32_opt(toks[2u64])
+                if v is .None { return Result.Err { error: "mix line ${li}: yaw is not a number" } }
+                hero_yaw = v.unwrap_or(-1.0f32)
+            } else if toks[1u64] == "zoom" {
+                let v = parse_f32_opt(toks[2u64])
+                if v is .None { return Result.Err { error: "mix line ${li}: zoom is not a number" } }
+                zoom = v.unwrap_or(0.0f32)
+            } else if toks[1u64] == "bright" {
+                let v = parse_f32_opt(toks[2u64])
+                if v is .None { return Result.Err { error: "mix line ${li}: bright is not a number" } }
+                bright = v.unwrap_or(-1.0f32)
+            } else {
+                return Result.Err { error: "mix line ${li}: unknown set key ${toks[1u64]}" }
+            }
+        } else {
+            return Result.Err { error: "mix line ${li}: unknown directive ${head}" }
+        }
+    }
+    Result.Ok { value: MixData { specs: specs, attaches: attaches, hides: hides, hero_yaw: hero_yaw, zoom: zoom, bright: bright, materials: materials } }
+}
+
+fn default_specs() -> Vec<ModelSpec> {
+    let v: Vec<ModelSpec> = Vec.with_capacity<ModelSpec>(4u64)
+    v.push(ModelSpec { path: DEFAULT_HERO, count: 1u64, scale: 1.0f32, clip: "idle", role: .Hero, yaw0: 0.0f32 })
+    v.push(ModelSpec { path: DEFAULT_HERO, count: 8u64, scale: 1.0f32, clip: "walk", role: .Enemy, yaw0: 0.0f32 })
+    v.push(ModelSpec { path: DEFAULT_HERO, count: 4u64, scale: 1.0f32, clip: "run", role: .Enemy, yaw0: 0.0f32 })
+    v
+}
+fn parse_args(args: [str]) -> Result<CrowdOptions, str> {
+    let opts = CrowdOptions {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" {
+            opts.help = true
+        } else if a == "--headless" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--headless expects a PNG path" } }
+            opts.mode = .Headless
+            opts.png_path = args[i].clone()
+        } else if a == "--bench" {
+            opts.mode = .Bench
+        } else if a == "--model" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--model expects a spec" } }
+            let r = parse_model_spec(args[i])
+            match move r {
+                .Ok(spec) => { opts.specs.push(spec) },
+                .Err(e) => { return Result.Err { error: e } },
+            }
+        } else if a == "--mix" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--mix expects a file path" } }
+            opts.mix_path = args[i].clone()
+        } else if a == "--attach" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--attach expects a spec" } }
+            let r = parse_attach_spec(args[i])
+            match move r {
+                .Ok(spec) => { opts.attaches.push(spec) },
+                .Err(e) => { return Result.Err { error: e } },
+            }
+        } else if a == "--hide" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--hide expects a node name" } }
+            opts.hides.push(args[i].clone())
+        } else if a == "--yaw" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--yaw expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--yaw expects a number, got ${bad}" } }
+            opts.hero_yaw = v.unwrap_or(-1.0f32)
+        } else if a == "--zoom" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--zoom expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--zoom expects a number, got ${bad}" } }
+            opts.zoom = v.unwrap_or(1.0f32)
+            opts.zoom_set = true
+        } else if a == "--enemies" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--enemies expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--enemies expects a number, got ${bad}" } }
+            opts.enemies = v.unwrap_or(0u64)
+            opts.enemies_set = true
+        } else if a == "--width" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--width expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--width expects a number, got ${bad}" } }
+            opts.width = v.unwrap_or(0.0f32)
+            opts.size_set = true
+        } else if a == "--height" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--height expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--height expects a number, got ${bad}" } }
+            opts.height = v.unwrap_or(0.0f32)
+            opts.size_set = true
+        } else if a == "--frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--frames expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--frames expects a number, got ${bad}" } }
+            opts.frames = v.unwrap_or(0u64)
+        } else if a == "--time" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--time expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--time expects a number, got ${bad}" } }
+            opts.time_s = v.unwrap_or(-1.0f32)
+        } else if a == "--warmup" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--warmup expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--warmup expects a number, got ${bad}" } }
+            opts.warmup = v.unwrap_or(0u64)
+        } else if a == "--bench-frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--bench-frames expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--bench-frames expects a number, got ${bad}" } }
+            opts.bench_frames = v.unwrap_or(0u64)
+        } else if a == "--no-shadow" {
+            opts.no_shadow = true
+        } else if a == "--no-ssao" {
+            opts.no_ssao = true
+        } else if a == "--no-bloom" {
+            opts.no_bloom = true
+        } else if a == "--no-fxaa" {
+            opts.no_fxaa = true
+        } else if a == "--no-fx" {
+            opts.no_fx = true
+        } else if a == "--no-reflect" {
+            opts.no_reflect = true
+        } else if a == "--no-grade" {
+            opts.no_grade = true
+        } else if a == "--no-dither" {
+            opts.no_dither = true
+        } else if a == "--lights" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--lights expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--lights expects a number, got ${bad}" } }
+            opts.lights = v.unwrap_or(0u64)
+        } else if a == "--shadow-size" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--shadow-size expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--shadow-size expects a number, got ${bad}" } }
+            opts.shadow_size = v.unwrap_or(0u64)
+        } else if a == "--render-scale" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--render-scale expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--render-scale expects a number, got ${bad}" } }
+            opts.render_scale = v.unwrap_or(0.0f32)
+        } else if a == "--shadow-pcss" {
+            opts.shadow_pcss = true
+        } else {
+            return Result.Err { error: "unknown option ${a} (see --help)" }
+        }
+        i += 1u64
+    }
+    if opts.enemies_set && opts.enemies == 0u64 {
+        return Result.Err { error: "--enemies must be at least 1" }
+    }
+    if opts.zoom_set && !(opts.zoom > 0.0f32) {
+        return Result.Err { error: "--zoom must be positive" }
+    }
+    if !(opts.width > 0.0f32) || !(opts.height > 0.0f32) {
+        return Result.Err { error: "--width and --height must be positive" }
+    }
+    if opts.frames == 0u64 {
+        return Result.Err { error: "--frames must be at least 1" }
+    }
+    if opts.bench_frames == 0u64 {
+        return Result.Err { error: "--bench-frames must be at least 1" }
+    }
+    if opts.mode is .Headless && opts.png_path.is_empty() {
+        return Result.Err { error: "--headless expects a PNG path" }
+    }
+    Result.Ok { value: opts }
+}
+
+fn resolve_options(move opts: CrowdOptions) -> Result<CrowdOptions, str> needs { std.sys.Fs } {
+    if !opts.mix_path.is_empty() {
+        let text = try { std.sys.Fs.read_text(opts.mix_path)? } catch {
+            std.sys.IoError { .. } => return Result.Err { error: "mix file unreadable: ${short_name(opts.mix_path)}" },
+            std.Malformed { .. } => return Result.Err { error: "mix file unreadable: ${short_name(opts.mix_path)}" },
+        }
+        let parsed = parse_mix_text(text)
+        let mix = match move parsed {
+            .Ok(m) => m,
+            .Err(e) => { return Result.Err { error: e } },
+        }
+        let specs: Vec<ModelSpec> = Vec.with_capacity<ModelSpec>(mix.specs.len() + opts.specs.len())
+        for i in 0..mix.specs.len() { specs.push(mix.specs[i].clone()) }
+        for i in 0..opts.specs.len() { specs.push(opts.specs[i].clone()) }
+        opts.specs = specs
+        let attaches: Vec<AttachSpec> = Vec.with_capacity<AttachSpec>(mix.attaches.len() + opts.attaches.len())
+        for i in 0..mix.attaches.len() { attaches.push(mix.attaches[i].clone()) }
+        for i in 0..opts.attaches.len() { attaches.push(opts.attaches[i].clone()) }
+        opts.attaches = attaches
+        let hides: Vec<str> = Vec.with_capacity<str>(mix.hides.len() + opts.hides.len())
+        for i in 0..mix.hides.len() { hides.push(mix.hides[i].clone()) }
+        for i in 0..opts.hides.len() { hides.push(opts.hides[i].clone()) }
+        opts.hides = hides
+        if opts.hero_yaw < 0.0f32 && mix.hero_yaw >= 0.0f32 { opts.hero_yaw = mix.hero_yaw }
+        if !opts.zoom_set && mix.zoom > 0.0f32 { opts.zoom = mix.zoom }
+        if mix.bright > 0.0f32 { opts.bright = mix.bright }
+        let materials: Vec<MatOverride> = Vec.with_capacity<MatOverride>(mix.materials.len() + opts.materials.len())
+        for i in 0..mix.materials.len() { materials.push(mix.materials[i].clone()) }
+        for i in 0..opts.materials.len() { materials.push(opts.materials[i].clone()) }
+        opts.materials = materials
+    }
+    if opts.specs.len() == 0u64 {
+        opts.specs = default_specs()
+    }
+    if opts.specs.len() > MAX_GROUPS {
+        return Result.Err { error: "at most ${MAX_GROUPS} model groups" }
+    }
+    let heroes = 0u64
+    for i in 0..opts.specs.len() {
+        if opts.specs[i].role is .Hero { heroes += 1u64 }
+    }
+    if heroes > 1u64 { return Result.Err { error: "at most one hero group" } }
+    if opts.attaches.len() > 0u64 && heroes == 0u64 {
+        return Result.Err { error: "--attach needs a hero group (role hero)" }
+    }
+    Result.Ok { value: opts }
+}
+
+// ---------------------------------------------------------------------------
+// Pure scene logic (tested without GPU)
+// ---------------------------------------------------------------------------
+
+fn crowd_extent_of(lo: math.Vec3, hi: math.Vec3) -> f32 {
+    let e = std.num.max<f32>(hi.x - lo.x, std.num.max<f32>(hi.y - lo.y, hi.z - lo.z))
+    if e > 0.0001f32 { e } else { 1.0f32 }
+}
+
+fn crowd_hash01(x: u64) -> f32 {
+    let h = (x % 1009u64) * 37u64 + 11u64
+    let m = h % 997u64
+    m.to_f32() / 997.0f32
+}
+
+/// Enemy group counts scaled to an exact total, largest remainder rounding.
+/// Hero and boss groups keep their own count.
+fn scale_enemy_counts(specs: [ModelSpec], total: u64) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.with_capacity<u64>(specs.len())
+    let fracs: Vec<u64> = Vec.with_capacity<u64>(specs.len())
+    let boosted: Vec<bool> = Vec.with_capacity<bool>(specs.len())
+    let weight = 0u64
+    for i in 0..specs.len() {
+        counts.push(specs[i].count)
+        fracs.push(0u64)
+        boosted.push(false)
+        if specs[i].role is .Enemy { weight += specs[i].count }
+    }
+    if weight == 0u64 || total == 0u64 { return counts }
+    let assigned = 0u64
+    for i in 0..specs.len() {
+        if specs[i].role is .Enemy {
+            let num = total * specs[i].count
+            let q = num / weight
+            counts[i] = q
+            assigned += q
+            fracs[i] = num % weight
+        }
+    }
+    let left = total - assigned
+    for _k in 0..left {
+        let best = 0u64
+        let best_frac = 0u64
+        let found = false
+        for i in 0..specs.len() {
+            if specs[i].role is .Enemy && !boosted[i] {
+                if !found || fracs[i] > best_frac {
+                    best = i
+                    best_frac = fracs[i]
+                    found = true
+                }
+            }
+        }
+        if found {
+            counts[best] += 1u64
+            boosted[best] = true
+        }
+    }
+    counts
+}
+
+/// Sunflower spiral placement: even tight packing, deterministic.
+/// Irregular deterministic placement: density decays with distance, minimum
+/// distance derived from the mean extent, a few groups around anchors and two
+/// gap sectors; the minimum distance is capped by what the density allows.
+/// Computed once per case view so submission stays cheap.
+fn crowd_too_close(x: f32, z: f32, out: [(f32, f32, f32)], min2: f32) -> bool {
+    for k in 0..out.len() {
+        let dx = x - out[k].0
+        let dz = z - out[k].1
+        if dx * dx + dz * dz < min2 { return true }
+    }
+    false
+}
+
+fn crowd_place_all(n: u64, r_inner: f32, radius: f32, mean_extent: f32) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = Vec.with_capacity<(f32, f32, f32)>(n)
+    let anchors: Vec<(f32, f32, f32)> = Vec.with_capacity<(f32, f32, f32)>(n / 5u64 + 1u64)
+    // Minimum distance from the mean extent, capped by what the density allows.
+    let area = PI * (radius * radius - r_inner * r_inner)
+    let spacing = std.f32.sqrt(area / n.to_f32())
+    let min_dist = std.f32.min(mean_extent * 1.15f32, spacing * 0.75f32)
+    let free2 = min_dist * min_dist
+    let group2 = (min_dist * 0.55f32) * (min_dist * 0.55f32)
+    for i in 0..n {
+        let h1 = crowd_hash01(i * 5u64 + 1u64)
+        let h2 = crowd_hash01(i * 5u64 + 2u64)
+        let h5 = crowd_hash01(i * 5u64 + 5u64)
+        let x = r_inner
+        let z = 0.0f32
+        let ang = 0.0f32
+        let ok = false
+        let attempt = 0u64
+        while attempt < 24u64 && !ok {
+            let ha = crowd_hash01(i * 31u64 + attempt * 7u64 + 11u64)
+            let hb = crowd_hash01(i * 31u64 + attempt * 7u64 + 12u64)
+            if anchors.len() > 0u64 && h1 < 0.30f32 {
+                let ai = (h2 * 1000.0f32).to_u64() % anchors.len()
+                let a = anchors[ai]
+                let ra = std.f32.sqrt(a.0 * a.0 + a.1 * a.1)
+                let off = std.f32.min((0.60f32 + 0.50f32 * ha) * mean_extent, ra * 0.30f32)
+                let oa = a.2 + (hb - 0.5f32) * 1.1f32
+                x = a.0 + off * std.f32.cos(oa)
+                z = a.1 + off * std.f32.sin(oa)
+                ang = oa
+                let rr = std.f32.sqrt(x * x + z * z)
+                ok = rr > r_inner * 0.5f32 && !crowd_too_close(x, z, out, group2)
+            } else {
+                // Area-fraction sampling with a mild inward bias: surface
+                // density decays with distance without starving the outer ring.
+                let u = ha
+                let f = 0.5f32 * u + 0.5f32 * u * u
+                let r = std.f32.sqrt(r_inner * r_inner + (radius * radius - r_inner * r_inner) * f)
+                let a2 = hb * 2.0f32 * PI
+                let in_gap = (a2 > 1.05f32 && a2 < 1.35f32) || (a2 > 4.15f32 && a2 < 4.45f32)
+                if !in_gap {
+                    x = r * std.f32.cos(a2)
+                    z = r * std.f32.sin(a2)
+                    ang = a2
+                    ok = !crowd_too_close(x, z, out, free2)
+                }
+            }
+            attempt += 1u64
+        }
+        if !ok {
+            // Deterministic fallback: scan an outer ring at the golden angle.
+            let k = 0u64
+            while k < 12u64 && !ok {
+                let a2 = i.to_f32() * 2.39996f32 + k.to_f32() * 0.5236f32
+                let r = radius * 1.03f32
+                x = r * std.f32.cos(a2)
+                z = r * std.f32.sin(a2)
+                ang = a2
+                ok = !crowd_too_close(x, z, out, free2)
+                k += 1u64
+            }
+        }
+        out.push((x, z, ang))
+        if h5 < 0.22f32 { anchors.push((x, z, ang)) }
+    }
+    out
+}
+
+/// Fixed slot for the boss: behind the hero, off the camera axis.
+fn crowd_boss_slot(r_inner: f32, r_step: f32) -> (f32, f32, f32) {
+    let a = PI * 0.85f32
+    let r = r_inner + r_step * 2.5f32
+    (r * std.f32.cos(a), r * std.f32.sin(a), -a - PI * 0.5f32)
+}
+
+fn crowd_instance_time(t: f32, dur: f32, n: u64, i: u64) -> f32 {
+    if n == 0u64 || !(dur > 0.0f32) { return t }
+    let ti = t + dur * i.to_f32() / n.to_f32()
+    if ti >= dur { ti - dur } else { ti }
+}
+
+fn crowd_hero_time(t: f32, dur: f32) -> f32 {
+    if dur > 0.0f32 {
+        return t - std.f32.floor(t / dur) * dur
+    }
+    t
+}
+
+fn crowd_tint(i: u64) -> ui.Color {
+    let k = i % 4u64
+    if k == 0u64 { return ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 } }
+    if k == 1u64 { return ui.Color { r: 0.90f32, g: 0.95f32, b: 1.0f32, a: 1.0f32 } }
+    if k == 2u64 { return ui.Color { r: 1.0f32, g: 0.96f32, b: 0.90f32, a: 1.0f32 } }
+    ui.Color { r: 0.92f32, g: 1.0f32, b: 0.95f32, a: 1.0f32 }
+}
+
+fn clip_short_name(name: str) -> str {
+    let parts = name.split("|")
+    if parts.len() == 0u64 { return name.clone() }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Clip by exact name, by short name after the last '|', or by index.
+fn resolve_clip(scene: sang.GlbRiggedScene, arg: str) -> Result<u64, str> {
+    let clips = sang.glb_rigged_scene_clips(scene)
+    if clips.len() == 0u64 { return Result.Err { error: "the scene has no animation clip" } }
+    if arg.is_empty() { return Result.Ok { value: 0u64 } }
+    for i in 0..clips.len() {
+        if clips[i].name == arg { return Result.Ok { value: clips[i].index } }
+        if clip_short_name(clips[i].name) == arg { return Result.Ok { value: clips[i].index } }
+    }
+    let idx = parse_u64_opt(arg)
+    if idx is .Some(v) {
+        if v < clips.len() { return Result.Ok { value: v } }
+        return Result.Err { error: "clip index ${v} out of range (${clips.len()} clips)" }
+    }
+    Result.Err { error: "clip ${arg} not found (${clips.len()} clips)" }
+}
+
+fn crowd_camera(center: math.Vec3, radius: f32, hero_h: f32, zoom: f32) -> sang.OrthoCamera {
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    let target = center.add(math.Vec3.new(0.0f32, hero_h * 0.52f32, 0.0f32))
+    let z = zoom
+    if !(z > 0.05f32) { z = 1.0f32 }
+    let half_h = (radius * 0.50f32 + hero_h * 0.85f32) / z
+    let dist = radius * 5.0f32 + hero_h * 10.0f32 + 20.0f32
+    sang.ortho_camera(
+        target.add(dir.scale(dist)),
+        target,
+        math.Vec3.Y,
+        half_h,
+        0.05f32,
+        dist * 4.0f32 + radius * 4.0f32,
+    )
+}
+
+struct CaseView {
+    counts: Vec<u64>
+    enemies: u64
+    planned: u64
+    cam: sang.OrthoCamera
+    center: math.Vec3
+    radius: f32
+    r_inner: f32
+    r_step: f32
+    positions: Vec<(f32, f32, f32)>
+    hero_yaw: f32
+}
+
+fn crowd_case_view(extents: [f32], heights: [f32], specs: [ModelSpec], enemies: u64, zoom: f32, hero_yaw_arg: f32) -> CaseView {
+    let counts = scale_enemy_counts(specs, enemies)
+    let planned = 0u64
+    let hero_h = 1.8f32
+    let hero_extent = 1.0f32
+    let mean_extent = 0.0f32
+    let enemy_groups = 0u64
+    let hero_ix = specs.len()
+    for i in 0..specs.len() {
+        planned += counts[i]
+        if specs[i].role is .Hero {
+            hero_ix = i
+            hero_h = heights[i]
+            hero_extent = extents[i]
+        }
+        if specs[i].role is .Enemy {
+            mean_extent += extents[i]
+            enemy_groups += 1u64
+        }
+    }
+    if enemy_groups > 0u64 { mean_extent = mean_extent / enemy_groups.to_f32() }
+    if !(mean_extent > 0.0f32) { mean_extent = 1.0f32 }
+    let n_enemies = 0u64
+    for i in 0..specs.len() {
+        if specs[i].role is .Enemy { n_enemies += counts[i] }
+    }
+    let r_inner = hero_extent * 1.05f32 + mean_extent * 0.25f32
+    let r_step = mean_extent * SPACING_FACTOR * 0.56f32
+    let radius = r_inner + r_step * std.f32.sqrt(n_enemies.to_f32() + 1.0f32)
+    let center = math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    let yaw = hero_yaw_arg
+    if yaw < 0.0f32 {
+        yaw = PI * 0.25f32 - 0.55f32
+        if hero_ix < specs.len() { yaw += specs[hero_ix].yaw0 }
+    }
+    let positions = crowd_place_all(n_enemies, r_inner, radius, mean_extent)
+    let cam = crowd_camera(center, radius, hero_h, zoom)
+    CaseView {
+        counts: counts,
+        enemies: n_enemies,
+        planned: planned,
+        cam: cam,
+        center: center,
+        radius: radius,
+        r_inner: r_inner,
+        r_step: r_step,
+        positions: positions,
+        hero_yaw: yaw,
+    }
+}
+
+@derive(Copy)
+struct BenchCase {
+    enemies: u64
+    w: f32
+    h: f32
+}
+
+fn bench_cases() -> Vec<BenchCase> {
+    let cases: Vec<BenchCase> = Vec.with_capacity<BenchCase>(8u64)
+    for n in BENCH_NS {
+        for ri in 0..2u64 {
+            cases.push(BenchCase { enemies: n, w: BENCH_W[ri], h: BENCH_H[ri] })
+        }
+    }
+    cases
+}
+
+@derive(Copy)
+struct SampleStats {
+    count: u64
+    min: f32
+    p50: f32
+    p95: f32
+    max: f32
+}
+
+fn summarize(samples: [f32]) -> SampleStats {
+    if samples.len() == 0u64 {
+        return SampleStats { count: 0u64, min: 0.0f32, p50: 0.0f32, p95: 0.0f32, max: 0.0f32 }
+    }
+    SampleStats {
+        count: samples.len(),
+        min: sang.gpu_timing_percentile(samples, 0.0f32),
+        p50: sang.gpu_timing_percentile(samples, 50.0f32),
+        p95: sang.gpu_timing_percentile(samples, 95.0f32),
+        max: sang.gpu_timing_percentile(samples, 100.0f32),
+    }
+}
+
+/// GPU-bound rate derived from a GPU frame time; not a displayed frame rate.
+fn fps_of_ns(ns: f32) -> f32 {
+    if ns > 0.0f32 { 1000000000.0f32 / ns } else { 0.0f32 }
+}
+
+fn crowd_extents_of(groups: [CpuGroup]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(groups.len())
+    for i in 0..groups.len() { out.push(groups[i].extent) }
+    out
+}
+
+fn crowd_heights_of(groups: [CpuGroup]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(groups.len())
+    for i in 0..groups.len() { out.push(groups[i].height) }
+    out
+}
+
+fn crowd_hero_height(groups: [CpuGroup], hero_ix: u64) -> f32 {
+    if hero_ix < groups.len() { return groups[hero_ix].height }
+    1.8f32
+}
+// ---------------------------------------------------------------------------
+// Look of the scene: night staging on the full HDR deferred path.
+// ---------------------------------------------------------------------------
+
+struct CrowdLook {
+    exposure: f32
+    clear_r: f32
+    clear_g: f32
+    clear_b: f32
+    ambient_color: math.Vec3
+    ambient_intensity: f32
+    env_sky: math.Vec3
+    env_horizon: math.Vec3
+    env_ground: math.Vec3
+    env_intensity: f32
+    neon_enabled: bool
+    neon_color: math.Vec3
+    neon_dir: math.Vec2
+    neon_intensity: f32
+    neon_sharpness: f32
+    wet_enabled: bool
+    wetness: f32
+    detail_enabled: bool
+    detail_albedo: f32
+    detail_roughness: f32
+    detail_scale: f32
+    fog_enabled: bool
+    fog_color: math.Vec3
+    fog_density: f32
+    fog_start: f32
+    fog_end: f32
+    fog_base: f32
+    fog_falloff: f32
+    fog_focus: math.Vec3
+    shadow_enabled: bool
+    shadow_bias: f32
+    shadow_normal_offset: f32
+    shadow_size: u64
+    shadow_target: math.Vec3
+    shadow_extents: f32
+    shadow_distance: f32
+    shadow_near: f32
+    shadow_far: f32
+    ssao_enabled: bool
+    ssao_radius: f32
+    ssao_intensity: f32
+    ssao_bias: f32
+    fxaa_enabled: bool
+    fxaa_threshold: f32
+    fxaa_subpix: f32
+    grade_enabled: bool
+    grade_contrast: f32
+    grade_saturation: f32
+    grade_vignette: f32
+    grade_shadows: math.Vec3
+    grade_highlights: math.Vec3
+    dither_enabled: bool
+    dither_strength: f32
+    bloom_enabled: bool
+    bloom_threshold: f32
+    bloom_knee: f32
+    bloom_intensity: f32
+    bloom_radius: f32
+    reflections: f32
+    rain: f32
+    filmic: bool
+    surface_on: bool
+    env_map_on: bool
+    fx_on: bool
+    light_scale: f32
+    light_cap: u64
+    render_scale: f32
+    shadow_pcss: bool
+}
+
+fn crowd_look_default() -> CrowdLook {
+    CrowdLook {
+        exposure: 1.35f32,
+        clear_r: 0.020f32,
+        clear_g: 0.024f32,
+        clear_b: 0.038f32,
+        ambient_color: math.Vec3.new(0.34f32, 0.35f32, 0.40f32),
+        ambient_intensity: 0.30f32,
+        env_sky: math.Vec3.new(0.06f32, 0.07f32, 0.11f32),
+        env_horizon: math.Vec3.new(0.14f32, 0.11f32, 0.20f32),
+        env_ground: math.Vec3.new(0.035f32, 0.036f32, 0.042f32),
+        env_intensity: 1.10f32,
+        neon_enabled: true,
+        neon_color: math.Vec3.new(1.0f32, 0.30f32, 0.75f32),
+        neon_dir: math.Vec2.new(0.7f32, -0.7f32),
+        neon_intensity: 0.25f32,
+        neon_sharpness: 8.0f32,
+        wet_enabled: true,
+        wetness: 0.55f32,
+        detail_enabled: true,
+        detail_albedo: 0.35f32,
+        detail_roughness: 0.35f32,
+        detail_scale: 1.0f32,
+        fog_enabled: true,
+        fog_color: math.Vec3.new(0.030f32, 0.036f32, 0.055f32),
+        fog_density: 0.022f32,
+        fog_start: 4.0f32,
+        fog_end: 60.0f32,
+        fog_base: 0.5f32,
+        fog_falloff: 1.5f32,
+        fog_focus: math.Vec3.ZERO,
+        shadow_enabled: true,
+        shadow_bias: 0.0025f32,
+        shadow_normal_offset: 0.03f32,
+        shadow_size: 2048u64,
+        shadow_target: math.Vec3.ZERO,
+        shadow_extents: 8.0f32,
+        shadow_distance: 20.0f32,
+        shadow_near: 0.5f32,
+        shadow_far: 60.0f32,
+        ssao_enabled: true,
+        ssao_radius: 0.6f32,
+        ssao_intensity: 1.0f32,
+        ssao_bias: 0.02f32,
+        fxaa_enabled: true,
+        fxaa_threshold: 0.05f32,
+        fxaa_subpix: 0.25f32,
+        grade_enabled: true,
+        grade_contrast: 1.14f32,
+        grade_saturation: 1.05f32,
+        grade_vignette: 0.30f32,
+        grade_shadows: math.Vec3.new(0.012f32, 0.012f32, 0.014f32),
+        grade_highlights: math.Vec3.new(0.03f32, 0.0f32, 0.025f32),
+        dither_enabled: true,
+        dither_strength: 1.0f32,
+        bloom_enabled: true,
+        bloom_threshold: 1.0f32,
+        bloom_knee: 0.4f32,
+        bloom_intensity: 0.9f32,
+        bloom_radius: 1.0f32,
+        reflections: 1.0f32,
+        rain: 0.22f32,
+        filmic: true,
+        surface_on: true,
+        env_map_on: true,
+        fx_on: true,
+        light_scale: 1.0f32,
+        light_cap: 0u64,
+        render_scale: 1.0f32,
+        shadow_pcss: false,
+    }
+}
+
+fn crowd_look_for(center: math.Vec3, radius: f32, hero_h: f32, bright: f32) -> CrowdLook {
+    let look = crowd_look_default()
+    look.shadow_target = center
+    look.shadow_extents = radius * 1.25f32 + hero_h
+    look.shadow_distance = look.shadow_extents * 2.2f32
+    look.shadow_near = 0.5f32
+    look.shadow_far = look.shadow_distance + look.shadow_extents * 2.0f32
+    look.fog_focus = center
+    look.fog_start = radius * 0.35f32
+    look.fog_end = radius * 2.4f32 + 10.0f32
+    look.env_intensity = look.env_intensity * bright
+    look.ambient_intensity = look.ambient_intensity * bright
+    look.light_scale = bright
+    look
+}
+
+
+/// Eleven lights, cyan/gold/magenta only: key and rim directionals (the key
+/// is first, so it casts the shadow), two gold points on the hero, three cyan
+/// and three magenta points around the arena, one soft cyan top fill.
+/// Lamp posts around the action: deterministic slots shared by the stage
+/// geometry and the light rig. Warm and cyan only.
+fn crowd_lamp_slots(radius: f32) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = Vec.with_capacity<(f32, f32, f32, f32)>(6u64)
+    let ring = radius * 0.82f32 + 2.5f32
+    for k in 0..6u64 {
+        let a = GOLDEN_ANGLE * k.to_f32() + 0.4f32
+        if std.f32.cos(a) + std.f32.sin(a) <= 1.2f32 {
+            let r = ring * (0.85f32 + 0.3f32 * crowd_hash01(k * 11u64 + 3u64))
+            let h = 3.4f32 + 1.2f32 * crowd_hash01(k * 17u64 + 9u64)
+            let warm = crowd_hash01(k * 23u64 + 5u64)
+            out.push((r * std.f32.cos(a), r * std.f32.sin(a), h, warm))
+        }
+    }
+    out
+}
+
+fn crowd_lights(center: math.Vec3, radius: f32, hero_h: f32, bright: f32) -> Vec<sang.GpuLight> {
+    let lights: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(12u64)
+    // Moon: cold directional, first so it casts the shadow.
+    lights.push(sang.gpu_light_directional(
+        math.Vec3.new(-0.42f32, 0.78f32, 0.46f32),
+        math.Vec3.new(0.88f32, 0.90f32, 0.97f32),
+        3.6f32 * bright,
+    ))
+    // Rim: magenta directional from behind, low.
+    lights.push(sang.gpu_light_directional(
+        math.Vec3.new(0.55f32, 0.32f32, -0.67f32),
+        math.Vec3.new(1.0f32, 0.40f32, 0.80f32),
+        0.7f32 * bright,
+    ))
+    // Lamp posts near the action: warm gold and cyan points at head height.
+    let slots = crowd_lamp_slots(radius)
+    for k in 0..slots.len() {
+        let s = slots[k]
+        let col = if s.3 > 0.5f32 {
+            math.Vec3.new(1.0f32, 0.70f32, 0.36f32)
+        } else {
+            math.Vec3.new(0.35f32, 0.80f32, 1.0f32)
+        }
+        lights.push(sang.gpu_light_point(
+            center.add(math.Vec3.new(s.0, s.2, s.1)),
+            col,
+            34.0f32 * bright,
+            16.0f32,
+        ))
+    }
+    // Two soft gold points above the hero.
+    lights.push(sang.gpu_light_point(
+        center.add(math.Vec3.new(1.1f32, hero_h * 2.2f32, 1.1f32)),
+        math.Vec3.new(1.0f32, 0.72f32, 0.34f32),
+        5.0f32 * bright,
+        14.0f32,
+    ))
+    lights.push(sang.gpu_light_point(
+        center.add(math.Vec3.new(-1.4f32, hero_h * 1.9f32, -1.4f32)),
+        math.Vec3.new(1.0f32, 0.64f32, 0.28f32),
+        3.5f32 * bright,
+        12.0f32,
+    ))
+    lights
+}
+
+/// Procedural stage: one dark wet ground quad, a ring of dark volumes with
+/// emissive cyan/magenta strips, and four tanks further out. Built with the
+// sang procgen batch API; submitted as one static model.
+fn crowd_stage(radius: f32) -> sang.GlbStaticScene {
+    let b = sang.proc_batch_new()
+    let g = radius * 3.0f32 + 24.0f32
+    // Ground: mid gray-blue; the surface system adds slabs, wear and water.
+    let m_ground = sang.proc_batch_material(mut b, "ground", math.Vec3.new(0.105f32, 0.105f32, 0.110f32), math.Vec3.ZERO, 0.0f32, 0.55f32)
+    sang.proc_batch_rect(mut b, m_ground, 0.0f32, 0.0f32, g, g, 0.0f32, 0.0f32)
+    // Worn dashed markings across the ground.
+    let m_paint = sang.proc_batch_material(mut b, "road_paint", math.Vec3.new(0.32f32, 0.30f32, 0.22f32), math.Vec3.ZERO, 0.0f32, 0.70f32)
+    let mark = radius * 1.6f32 + 6.0f32
+    sang.proc_batch_dashes(mut b, m_paint, 0.0f32 - mark, 0.0f32 - mark * 0.35f32, mark, mark * 0.65f32, 0.16f32, 1.1f32, 0.7f32, 0.012f32, 0.55f32, 7u64)
+    sang.proc_batch_dashes(mut b, m_paint, 0.0f32 - mark * 0.8f32, mark * 0.5f32, mark * 0.9f32, 0.0f32 - mark * 0.4f32, 0.12f32, 0.9f32, 0.6f32, 0.012f32, 0.65f32, 13u64)
+    // Walls: lighter blue-gray so the lamps and moon read on them.
+    let m_wall = sang.proc_batch_material(mut b, "wall", math.Vec3.new(0.170f32, 0.175f32, 0.190f32), math.Vec3.ZERO, 0.10f32, 0.60f32)
+    let m_cyan = sang.proc_batch_material(mut b, "strip_cyan", math.Vec3.new(0.02f32, 0.05f32, 0.07f32), math.Vec3.new(0.50f32, 1.70f32, 2.0f32), 0.0f32, 0.40f32)
+    let m_mag = sang.proc_batch_material(mut b, "strip_magenta", math.Vec3.new(0.06f32, 0.02f32, 0.05f32), math.Vec3.new(2.0f32, 0.60f32, 1.50f32), 0.0f32, 0.40f32)
+    let m_lamp_warm = sang.proc_batch_material(mut b, "lamp_warm", math.Vec3.new(0.10f32, 0.07f32, 0.03f32), math.Vec3.new(2.20f32, 1.50f32, 0.70f32), 0.0f32, 0.40f32)
+    let m_lamp_cool = sang.proc_batch_material(mut b, "lamp_cool", math.Vec3.new(0.03f32, 0.06f32, 0.09f32), math.Vec3.new(0.60f32, 1.60f32, 2.20f32), 0.0f32, 0.40f32)
+    let m_post = sang.proc_batch_material(mut b, "post", math.Vec3.new(0.045f32, 0.050f32, 0.065f32), math.Vec3.ZERO, 0.60f32, 0.45f32)
+    let ring = radius * 1.02f32 + 2.5f32
+    for k in 0..10u64 {
+        let a = GOLDEN_ANGLE * k.to_f32()
+        // Skip the quadrant toward the camera: no volume in the foreground.
+        if std.f32.cos(a) + std.f32.sin(a) <= 1.1f32 {
+            let x = ring * std.f32.cos(a)
+            let z = ring * std.f32.sin(a)
+            let h = 2.5f32 + crowd_hash01(k * 13u64 + 5u64) * 5.0f32
+            let hx = 0.8f32 + crowd_hash01(k * 29u64 + 7u64) * 1.2f32
+            let hz = 0.8f32 + crowd_hash01(k * 31u64 + 9u64) * 1.2f32
+            sang.proc_batch_box(mut b, m_wall, x, z, hx, hz, 0.0f32, h, a)
+            let strip = if k % 2u64 == 0u64 { m_cyan } else { m_mag }
+            sang.proc_batch_box(mut b, strip, x, z, hx * 1.02f32, hz * 0.18f32, h - 0.25f32, h - 0.05f32, a)
+            sang.proc_batch_box(mut b, strip, x, z, hx * 1.02f32, hz * 0.18f32, h * 0.45f32, h * 0.45f32 + 0.18f32, a)
+        }
+    }
+    // Low crates between the crowd and the lamps: depth inside the frame.
+    for k in 0..5u64 {
+        let a = GOLDEN_ANGLE * (k.to_f32() + 0.35f32) + 1.1f32
+        if std.f32.cos(a) + std.f32.sin(a) <= 1.25f32 {
+            let r = radius * 0.72f32 + 1.5f32
+            let x = r * std.f32.cos(a)
+            let z = r * std.f32.sin(a)
+            let h = 0.7f32 + 0.5f32 * crowd_hash01(k * 19u64 + 2u64)
+            sang.proc_batch_box(mut b, m_wall, x, z, 0.55f32, 0.45f32, 0.0f32, h, a)
+        }
+    }
+    // Lamp posts: geometry shared with the light rig slots.
+    let slots = crowd_lamp_slots(radius)
+    for k in 0..slots.len() {
+        let s = slots[k]
+        sang.proc_batch_cylinder(mut b, m_post, s.0, s.1, 0.07f32, 0.0f32, s.2, 8u64)
+        let head = if s.3 > 0.5f32 { m_lamp_warm } else { m_lamp_cool }
+        sang.proc_batch_box(mut b, head, s.0, s.1, 0.16f32, 0.16f32, s.2 - 0.12f32, s.2 + 0.10f32, 0.0f32)
+    }
+    sang.proc_batch_scene(b)
+}
+
+/// Material tuning applied to every loaded rigged scene. Values mirror the
+// game render tuning: gold and ivory keep their hue, glow materials carry
+// HDR emissive, plates stay dark so the colored lights read on them. Cyan
+// and magenta accents only; no red-orange anywhere.
+@derive(Copy)
+struct TunedMat {
+    base: ui.Color
+    em: ui.Color
+    met: f32
+    rough: f32
+}
+
+struct MatOverride {
+    name: str
+    mat: TunedMat
+}
+
+fn tm(r: f32, g: f32, b: f32, er: f32, eg: f32, eb: f32, met: f32, rough: f32) -> TunedMat {
+    TunedMat {
+        base: ui.Color { r: r, g: g, b: b, a: 1.0f32 },
+        em: ui.Color { r: er, g: eg, b: eb, a: 1.0f32 },
+        met: met,
+        rough: rough,
+    }
+}
+
+/// Material tuning table, after the upload-time values used by the game.
+/// Gear glow materials stay dark smoked glass; a still capture lights them
+/// with a constant emissive instead of the runtime effect level. One table
+/// serves every model of the scene (the game picks per model style).
+fn crowd_tuned_material(name: str) -> Option<TunedMat> {
+    if name == "armor" { return .Some(tm(0.280f32, 0.320f32, 0.380f32, 0.0f32, 0.0f32, 0.0f32, 0.60f32, 0.38f32)) }
+    if name == "neon_cyan" { return .Some(tm(0.040f32, 0.045f32, 0.052f32, 0.300f32, 1.400f32, 1.800f32, 0.0f32, 0.40f32)) }
+    if name == "neon_red" { return .Some(tm(0.040f32, 0.045f32, 0.052f32, 1.600f32, 0.150f32, 1.200f32, 0.0f32, 0.40f32)) }
+    if name == "orange_paint" { return .Some(tm(0.050f32, 0.070f32, 0.100f32, 0.0f32, 0.0f32, 0.0f32, 0.30f32, 0.50f32)) }
+    if name == "skin" { return .Some(tm(0.160f32, 0.100f32, 0.075f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.60f32)) }
+    if name == "leather" { return .Some(tm(0.030f32, 0.022f32, 0.018f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.68f32)) }
+    if name == "chrome" { return .Some(tm(0.350f32, 0.370f32, 0.420f32, 0.0f32, 0.0f32, 0.0f32, 0.90f32, 0.25f32)) }
+    if name == "steel" { return .Some(tm(0.340f32, 0.362f32, 0.400f32, 0.0f32, 0.0f32, 0.0f32, 0.88f32, 0.26f32)) }
+    .None
+}
+
+fn crowd_apply_overrides(mut scene: sang.GlbRiggedScene, overrides: [MatOverride]) {
+    for oi in 0..overrides.len() {
+        for i in 0..scene.primitives.len() {
+            if scene.primitives[i].material.name == overrides[oi].name {
+                scene.primitives[i].material.base_color = overrides[oi].mat.base
+                scene.primitives[i].material.emissive = overrides[oi].mat.em
+                scene.primitives[i].material.metallic = overrides[oi].mat.met
+                scene.primitives[i].material.roughness = overrides[oi].mat.rough
+            }
+        }
+    }
+}
+
+fn crowd_apply_overrides_static(mut scene: sang.GlbStaticScene, overrides: [MatOverride]) {
+    for oi in 0..overrides.len() {
+        for i in 0..scene.primitives.len() {
+            if scene.primitives[i].material.name == overrides[oi].name {
+                scene.primitives[i].material.base_color = overrides[oi].mat.base
+                scene.primitives[i].material.emissive = overrides[oi].mat.em
+                scene.primitives[i].material.metallic = overrides[oi].mat.met
+                scene.primitives[i].material.roughness = overrides[oi].mat.rough
+            }
+        }
+    }
+}
+
+fn crowd_tune_scene(mut scene: sang.GlbRiggedScene) {
+    for i in 0..scene.primitives.len() {
+        let nm = scene.primitives[i].material.name.clone()
+        match move crowd_tuned_material(nm) {
+            .Some(v) => {
+                scene.primitives[i].material.base_color = v.base
+                scene.primitives[i].material.emissive = v.em
+                scene.primitives[i].material.metallic = v.met
+                scene.primitives[i].material.roughness = v.rough
+            },
+            .None => {},
+        }
+    }
+}
+
+fn crowd_tune_static(mut scene: sang.GlbStaticScene) {
+    for i in 0..scene.primitives.len() {
+        let nm = scene.primitives[i].material.name.clone()
+        match move crowd_tuned_material(nm) {
+            .Some(v) => {
+                scene.primitives[i].material.base_color = v.base
+                scene.primitives[i].material.emissive = v.em
+                scene.primitives[i].material.metallic = v.met
+                scene.primitives[i].material.roughness = v.rough
+            },
+            .None => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU load: scenes, clips, bounds, bone maps. No GPU here.
+// ---------------------------------------------------------------------------
+
+struct CpuGroup {
+    spec: ModelSpec
+    file: sang.GlbFile
+    scene: sang.GlbRiggedScene
+    clip: u64
+    dur: f32
+    lo: math.Vec3
+    hi: math.Vec3
+    extent: f32
+    height: f32
+    tris: u64
+    joints: u64
+}
+
+struct CpuSkinnedAttach {
+    spec: AttachSpec
+    file: sang.GlbFile
+    scene: sang.GlbRiggedScene
+    map: Vec<u64>
+    tris: u64
+}
+
+struct CpuRigidAttach {
+    spec: AttachSpec
+    scene: sang.GlbStaticScene
+    bone_node: u64
+    tris: u64
+}
+
+struct CpuSetup {
+    groups: Vec<CpuGroup>
+    skinned: Vec<CpuSkinnedAttach>
+    rigid: Vec<CpuRigidAttach>
+    hero_ix: u64
+    hero_tris: u64
+    base_enemies: u64
+}
+
+fn crowd_load_group(spec: ModelSpec, hides: [str], is_hero: bool, overrides: [MatOverride]) -> Result<CpuGroup, str> needs { std.sys.Fs } {
+    let file = try { sang.glb_load_file(spec.path)? } catch {
+        err => return Result.Err { error: "load ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+    }
+    let scene0 = try { sang.glb_load_rigged_scene_textured(file)? } catch {
+        err => return Result.Err { error: "load ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+    }
+    let scene1 = scene0
+    if is_hero {
+        for i in 0..hides.len() {
+            scene1 = sang.glb_dress_without_node(scene1, hides[i])
+        }
+    }
+    crowd_tune_scene(mut scene1)
+    crowd_apply_overrides(mut scene1, overrides)
+    let clip_res = resolve_clip(scene1, spec.clip)
+    let clip_ix = match move clip_res {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: "${short_name(spec.path)}: ${e}" } },
+    }
+    let dur = if clip_ix < scene1.animations.len() { scene1.animations[clip_ix].duration } else { 0.0f32 }
+    let pose0 = try { sang.glb_rigged_scene_pose_clip_at(scene1, clip_ix, 0.0f32)? } catch {
+        err => return Result.Err { error: "pose ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+    }
+    let skinned0 = try { sang.glb_rigged_scene_skin(scene1, pose0)? } catch {
+        err => return Result.Err { error: "skin ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+    }
+    let bounds = try { sang.glb_skinned_rigged_scene_bounds(skinned0)? } catch {
+        err => return Result.Err { error: "bounds ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+    }
+    let lo = bounds.0
+    let hi = bounds.1
+    let tris = scene1.triangle_count
+    let joints = scene1.skin_joints.len()
+    Result.Ok { value: CpuGroup {
+        spec: spec.clone(),
+        file: file,
+        scene: scene1,
+        clip: clip_ix,
+        dur: dur,
+        lo: lo,
+        hi: hi,
+        extent: crowd_extent_of(lo, hi),
+        height: hi.y - lo.y,
+        tris: tris,
+        joints: joints,
+    } }
+}
+
+fn crowd_load_attaches(opts: CrowdOptions, groups: [CpuGroup], hero_ix: u64) -> Result<(Vec<CpuSkinnedAttach>, Vec<CpuRigidAttach>, u64), str> needs { std.sys.Fs } {
+    let skinned: Vec<CpuSkinnedAttach> = Vec.with_capacity<CpuSkinnedAttach>(opts.attaches.len())
+    let rigid: Vec<CpuRigidAttach> = Vec.with_capacity<CpuRigidAttach>(opts.attaches.len())
+    let hero_tris = 0u64
+    if hero_ix < groups.len() { hero_tris = groups[hero_ix].tris }
+    if opts.attaches.len() > 0u64 && hero_ix >= groups.len() {
+        return Result.Err { error: "attaches need a hero group" }
+    }
+    for ai in 0..opts.attaches.len() {
+        let spec = opts.attaches[ai].clone()
+        if spec.bone.is_empty() {
+            let pfile = try { sang.glb_load_file(spec.path)? } catch {
+                err => return Result.Err { error: "load attach ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+            }
+            let piece = try { sang.glb_load_rigged_scene_textured(pfile)? } catch {
+                err => return Result.Err { error: "load attach ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+            }
+            crowd_tune_scene(mut piece)
+            crowd_apply_overrides(mut piece, opts.materials.view_of())
+            let map = try { sang.glb_dress_joint_map(groups[hero_ix].scene, piece)? } catch {
+                err => return Result.Err { error: "attach ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+            }
+            let tris = piece.triangle_count
+            skinned.push(CpuSkinnedAttach { spec: spec, file: pfile, scene: piece, map: map, tris: tris })
+            hero_tris += tris
+        } else {
+            let rscene = try { sang.glb_load_scene_file(spec.path)? } catch {
+                err => return Result.Err { error: "load attach ${short_name(spec.path)}: ${sang.glb_error_message(err)}" },
+            }
+            crowd_tune_static(mut rscene)
+            crowd_apply_overrides_static(mut rscene, opts.materials.view_of())
+            let bone_node = try { sang.glb_find_node(groups[hero_ix].scene, spec.bone)? } catch {
+                err => return Result.Err { error: "attach ${short_name(spec.path)} bone ${spec.bone}: ${sang.glb_error_message(err)}" },
+            }
+            let tris = rscene.triangle_count
+            rigid.push(CpuRigidAttach { spec: spec, scene: rscene, bone_node: bone_node, tris: tris })
+            hero_tris += tris
+        }
+    }
+    Result.Ok { value: (skinned, rigid, hero_tris) }
+}
+
+fn crowd_load_cpu(opts: CrowdOptions) -> Result<CpuSetup, str> needs { std.sys.Fs } {
+    let groups: Vec<CpuGroup> = Vec.with_capacity<CpuGroup>(opts.specs.len())
+    let hero_ix = opts.specs.len()
+    let base_enemies = 0u64
+    for gi in 0..opts.specs.len() {
+        let spec = opts.specs[gi].clone()
+        let is_hero = if spec.role is .Hero { true } else { false }
+        let g = crowd_load_group(spec, opts.hides.view_of(), is_hero, opts.materials.view_of())
+        let group = match move g {
+            .Ok(v) => v,
+            .Err(e) => { return Result.Err { error: e } },
+        }
+        if is_hero && hero_ix == opts.specs.len() { hero_ix = gi }
+        if group.spec.role is .Enemy { base_enemies += group.spec.count }
+        groups.push(group)
+    }
+    let att = crowd_load_attaches(opts, groups.view_of(), hero_ix)
+    let parts = match move att {
+        .Ok(v) => v,
+        .Err(e) => { return Result.Err { error: e } },
+    }
+    Result.Ok { value: CpuSetup {
+        groups: groups,
+        skinned: parts.0,
+        rigid: parts.1,
+        hero_ix: hero_ix,
+        hero_tris: parts.2,
+        base_enemies: base_enemies,
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// GPU upload. Model ids order: groups, skinned attaches, rigid attaches,
+// stage. Base-color textures are uploaded per model file and freed with
+// the models.
+// ---------------------------------------------------------------------------
+
+struct UploadIds {
+    models: Vec<u64>
+    textures: Vec<u64>
+}
+
+/// Upload every baseColor texture referenced by the GLB materials of one
+/// file. Returns ids indexed by glTF texture index (0 = none uploaded).
+fn crowd_upload_textures(file: sang.GlbFile) -> Result<Vec<u64>, str> needs { sang.GpuHost } {
+    let info = try { sang.glb_info(file)? } catch {
+        err => return Result.Err { error: "textures info: ${sang.glb_error_message(err)}" },
+    }
+    let texs = try { sang.glb_textures(file)? } catch {
+        err => return Result.Err { error: "textures list: ${sang.glb_error_message(err)}" },
+    }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(texs.len())
+    for _ in 0..texs.len() { ids.push(0u64) }
+    for m in 0..info.material_count {
+        let resolved = try { sang.glb_resolve_base_color(file, m)? } catch {
+            err => return Result.Err { error: "textures resolve: ${sang.glb_error_message(err)}" },
+        }
+        match resolved {
+            .None => {},
+            .Some(r) => {
+                if ids[r.texture] == 0u64 {
+                    let bytes = try { sang.glb_image_bytes(file, r.image)? } catch {
+                        err => return Result.Err { error: "textures bytes: ${sang.glb_error_message(err)}" },
+                    }
+                    let id = sang.gpu_upload_texture(bytes.view_of(), sang.gpu_tex_format_of_mime(r.mime), r.sampler)
+                    if id == 0u64 {
+                        return Result.Err { error: "texture ${r.texture} upload refused (error ${sang.gpu_last_error()})" }
+                    }
+                    ids[r.texture] = id
+                }
+            },
+        }
+    }
+    Result.Ok { value: ids }
+}
+
+struct GroundMapInfo {
+    px: Vec<u8>
+    w: u64
+    h: u64
+    x0: f32
+    z0: f32
+    sx: f32
+    sz: f32
+}
+
+/// Smooth value noise on a lattice of `cell` meters, deterministic hash.
+fn crowd_vnoise(x: f32, z: f32, cell: f32, seed: u64) -> f32 {
+    let lx = x / cell
+    let lz = z / cell
+    let ix = std.f32.floor(lx)
+    let iz = std.f32.floor(lz)
+    let fx = lx - ix
+    let fz = lz - iz
+    let ux = fx * fx * (3.0f32 - 2.0f32 * fx)
+    let uz = fz * fz * (3.0f32 - 2.0f32 * fz)
+    let kx = ix.to_i64().to_u64() % 1024u64
+    let kz = iz.to_i64().to_u64() % 1024u64
+    let k00 = crowd_hash01(kx * 131u64 + kz * 17u64 + seed)
+    let k10 = crowd_hash01(((ix + 1.0f32).to_i64().to_u64() % 1024u64) * 131u64 + kz * 17u64 + seed)
+    let k01 = crowd_hash01(kx * 131u64 + ((iz + 1.0f32).to_i64().to_u64() % 1024u64) * 17u64 + seed)
+    let k11 = crowd_hash01(((ix + 1.0f32).to_i64().to_u64() % 1024u64) * 131u64 + ((iz + 1.0f32).to_i64().to_u64() % 1024u64) * 17u64 + seed)
+    let a = k00 + (k10 - k00) * ux
+    let b = k01 + (k11 - k01) * ux
+    a + (b - a) * uz
+}
+
+/// Ground map texels: water level, wear, slab strength (4 bytes per texel).
+/// Deterministic; slabs and joints come from the surface system.
+fn crowd_ground_map(radius: f32) -> GroundMapInfo {
+    let w = 192u64
+    let h = 192u64
+    let size = radius * 2.8f32 + 20.0f32
+    let x0 = 0.0f32 - size * 0.5f32
+    let z0 = 0.0f32 - size * 0.5f32
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let cell = size / w.to_f32()
+    for j in 0..h {
+        for i in 0..w {
+            let wx = x0 + (i.to_f32() + 0.5f32) * cell
+            let wz = z0 + (j.to_f32() + 0.5f32) * cell
+            let n1 = crowd_vnoise(wx, wz, 3.4f32, 11u64)
+            let n2 = crowd_vnoise(wx, wz, 1.4f32, 23u64)
+            let n = n1 * 0.65f32 + n2 * 0.35f32
+            let dist = std.f32.sqrt(wx * wx + wz * wz)
+            let shore = std.f32.min(1.0f32, dist / (radius * 0.9f32 + 2.0f32))
+            let water = std.f32.max(0.0f32, n - 0.54f32) * 2.0f32 * (1.0f32 - shore * 0.5f32)
+            let ring = 1.0f32 - std.f32.min(1.0f32, (dist - radius * 0.30f32) / (radius * 0.55f32 + 1.0f32))
+            let wear = std.f32.max(0.0f32, ring) * 0.30f32 + 0.10f32 * crowd_hash01(i * 7u64 + j * 131u64 + 3u64)
+            let sx = wx / 1.6f32
+            let sz = wz / 1.6f32
+            let fx = sx - std.f32.floor(sx)
+            let fz = sz - std.f32.floor(sz)
+            let ex = std.f32.min(fx, 1.0f32 - fx) * 1.6f32
+            let ez = std.f32.min(fz, 1.0f32 - fz) * 1.6f32
+            let edge = std.f32.min(ex, ez)
+            let joint = if edge < 0.09f32 { 0.05f32 } else { 1.0f32 }
+            let slab = joint * (0.88f32 + 0.12f32 * crowd_hash01((i / 6u64) * 97u64 + (j / 6u64) * 57u64 + 9u64))
+            px.push((std.f32.min(std.f32.max(water, 0.0f32), 1.0f32) * 255.0f32).to_u8())
+            px.push((std.f32.min(std.f32.max(wear, 0.0f32), 1.0f32) * 255.0f32).to_u8())
+            px.push((std.f32.min(std.f32.max(slab, 0.0f32), 1.0f32) * 255.0f32).to_u8())
+            px.push(0u8)
+        }
+    }
+    GroundMapInfo { px: px, w: w, h: h, x0: x0, z0: z0, sx: size, sz: size }
+}
+
+fn crowd_upload_all(cpu: CpuSetup, stage: sang.GlbStaticScene, radius: f32) -> Result<UploadIds, str> needs { sang.GpuHost } {
+    sang.gpu_set_textures_enabled(true)
+    let models: Vec<u64> = Vec.with_capacity<u64>(cpu.groups.len() + cpu.skinned.len() + cpu.rigid.len() + 1u64)
+    let textures: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    for i in 0..cpu.groups.len() {
+        let up = crowd_upload_textures(cpu.groups[i].file)
+        let tids = match move up {
+            .Ok(v) => v,
+            .Err(e) => { return Result.Err { error: "group ${i}: ${e}" } },
+        }
+        for t in 0..tids.len() { if tids[t] != 0u64 { textures.push(tids[t]) } }
+        let data = try { sang.gpu_model_build_textured(cpu.groups[i].scene)? } catch {
+            err => return Result.Err { error: "build group ${i}: ${sang.glb_error_message(err)}" },
+        }
+        let bound = try { sang.gpu_model_bind_textures(move data, tids.view_of())? } catch {
+            err => return Result.Err { error: "bind group ${i}: ${sang.glb_error_message(err)}" },
+        }
+        let id = sang.gpu_upload_model(bound)
+        if id == 0u64 { return Result.Err { error: "upload group ${i} refused (error ${sang.gpu_last_error()})" } }
+        models.push(id)
+    }
+    for i in 0..cpu.skinned.len() {
+        let up = crowd_upload_textures(cpu.skinned[i].file)
+        let tids = match move up {
+            .Ok(v) => v,
+            .Err(e) => { return Result.Err { error: "attach ${i}: ${e}" } },
+        }
+        for t in 0..tids.len() { if tids[t] != 0u64 { textures.push(tids[t]) } }
+        let data = try { sang.gpu_model_build_textured(cpu.skinned[i].scene)? } catch {
+            err => return Result.Err { error: "build attach ${i}: ${sang.glb_error_message(err)}" },
+        }
+        let bound = try { sang.gpu_model_bind_textures(move data, tids.view_of())? } catch {
+            err => return Result.Err { error: "bind attach ${i}: ${sang.glb_error_message(err)}" },
+        }
+        let id = sang.gpu_upload_model(bound)
+        if id == 0u64 { return Result.Err { error: "upload attach ${i} refused (error ${sang.gpu_last_error()})" } }
+        models.push(id)
+    }
+    for i in 0..cpu.rigid.len() {
+        let data = try { sang.gpu_model_build_static(cpu.rigid[i].scene)? } catch {
+            err => return Result.Err { error: "build rigid ${i}: ${sang.glb_error_message(err)}" },
+        }
+        let id = sang.gpu_upload_static_model(data)
+        if id == 0u64 { return Result.Err { error: "upload rigid ${i} refused (error ${sang.gpu_last_error()})" } }
+        models.push(id)
+    }
+    let sdata = try { sang.gpu_model_build_static(stage)? } catch {
+        err => return Result.Err { error: "build stage: ${sang.glb_error_message(err)}" },
+    }
+    let sid = sang.gpu_upload_static_model(sdata)
+    if sid == 0u64 { return Result.Err { error: "upload stage refused (error ${sang.gpu_last_error()})" } }
+    models.push(sid)
+    // Environment map: skyline with lit windows and three light cards.
+    let cards: Vec<sang.GpuEnvCard> = Vec.with_capacity<sang.GpuEnvCard>(3u64)
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(-0.45f32, 0.30f32, -0.84f32), half_width: 0.16f32, half_height: 0.30f32, color: math.Vec3.new(0.25f32, 0.85f32, 1.70f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(0.72f32, 0.22f32, -0.66f32), half_width: 0.12f32, half_height: 0.26f32, color: math.Vec3.new(1.70f32, 0.30f32, 1.30f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(0.15f32, 0.18f32, 0.97f32), half_width: 0.20f32, half_height: 0.22f32, color: math.Vec3.new(1.80f32, 1.15f32, 0.55f32) })
+    let em = sang.GpuEnvMap { intensity: 1.0f32, skyline: 0.20f32, windows: 1.0f32, window_main: math.Vec3.new(1.0f32, 0.72f32, 0.42f32), window_rare: math.Vec3.new(0.35f32, 0.85f32, 1.0f32), seed: 7u32, reflection_height: 12.0f32, cards: cards }
+    let _ = sang.gpu_env_set_map(em)
+    sang.gpu_env_set_map_enabled(true)
+    // World-space materials on the stage: slabs, wear, dirt, puddles.
+    sang.gpu_env_set_surface(sang.GpuSurface { repeat: 0.5f32, albedo: 0.9f32, roughness: 1.0f32, relief: 0.5f32, slab: 1.6f32 })
+    sang.gpu_env_set_surface_enabled(true)
+    let _ = sang.gpu_model_set_surface(sid, true)
+    let _ = sang.gpu_model_set_shadow(sid, false)
+    // Ground map: water, wear and slab strength per texel.
+    let gm = crowd_ground_map(radius)
+    let _ = sang.gpu_env_set_ground_map(gm.px.view_of(), gm.w, gm.h, gm.x0, gm.z0, gm.sx, gm.sz)
+    Result.Ok { value: UploadIds { models: models, textures: textures } }
+}
+
+fn crowd_free_all(ids: UploadIds) -> () needs { sang.GpuHost } {
+    for i in 0..ids.models.len() { let _ = sang.gpu_free_model(ids.models[i]) }
+    for i in 0..ids.textures.len() { let _ = sang.gpu_free_texture(ids.textures[i]) }
+}
+
+// ---------------------------------------------------------------------------
+// FX sprites around the hero: soft gold halo and orbiting and falling sparks.
+// ---------------------------------------------------------------------------
+
+fn crowd_fx(center: math.Vec3, hero_h: f32, scale: f32, t: f32) -> Vec<sang.FxSprite> {
+    let out: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(64u64)
+    let s = scale
+    if !(s > 0.0f32) { s = 1.0f32 }
+    // Orbiting sparks around the hero.
+    for k in 0..22u64 {
+        let a = t * 1.1f32 + GOLDEN_ANGLE * k.to_f32()
+        let r = (0.55f32 + 0.12f32 * crowd_hash01(k * 17u64 + 1u64)) * s
+        let y = center.y + hero_h * s * 0.45f32 + 0.35f32 * s * std.f32.sin(t * 1.7f32 + k.to_f32())
+        let p = math.Vec3.new(center.x + r * std.f32.cos(a), y, center.z + r * std.f32.sin(a))
+        out.push(sang.FxSprite {
+            position: p,
+            half_size: math.Vec2.new(0.012f32 * s, 0.05f32 * s),
+            rotation: a,
+            color: math.Vec3.new(1.0f32, 0.78f32, 0.38f32),
+            alpha: 0.75f32,
+            shape: sang.FX_SHAPE_SPARK,
+            seed: k.to_f32(),
+            orientation: sang.FX_ORIENT_DIRECTIONAL,
+            direction: math.Vec3.new(0.0f32 - std.f32.sin(a), 0.0f32, std.f32.cos(a)),
+        })
+    }
+    // Falling sparks.
+    for k in 0..28u64 {
+        let ph = crowd_hash01(k * 23u64 + 5u64)
+        let u = t * 0.9f32 + ph * 3.0f32
+        let cyc = u - std.f32.floor(u / 3.0f32) * 3.0f32
+        let ang = GOLDEN_ANGLE * k.to_f32() + 0.4f32
+        let r = (0.7f32 + 0.5f32 * crowd_hash01(k * 31u64 + 11u64)) * s
+        let y = center.y + hero_h * s * 1.05f32 - cyc * (hero_h * s * 0.5f32)
+        let p = math.Vec3.new(center.x + r * std.f32.cos(ang), y, center.z + r * std.f32.sin(ang))
+        out.push(sang.FxSprite {
+            position: p,
+            half_size: math.Vec2.new(0.010f32 * s, 0.045f32 * s),
+            rotation: ang,
+            color: math.Vec3.new(1.0f32, 0.70f32, 0.30f32),
+            alpha: 0.65f32 * (1.0f32 - cyc / 3.0f32),
+            shape: sang.FX_SHAPE_SPARK,
+            seed: k.to_f32() + 40.0f32,
+            orientation: sang.FX_ORIENT_DIRECTIONAL,
+            direction: math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        })
+    }
+    out
+}
+// ---------------------------------------------------------------------------
+// Frame submission: full engine path, hero with attached pieces, spiral crowd.
+// ---------------------------------------------------------------------------
+
+fn crowd_submit_frame(cpu: CpuSetup, ids: [u64], view: CaseView, stage_id: u64, inv_vp: math.Mat4, w: f32, h: f32, t: f32, lights: [sang.GpuLight], look: CrowdLook) -> u64 needs { sang.GpuHost } fails { sang.GlbError } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(view.cam, w, h)
+    sang.gpu_hdr_set_inv_view_proj(inv_vp)
+    sang.gpu_hdr_set_clip_planes(view.cam.z_near, view.cam.z_far)
+    let fx_dir = view.cam.eye.sub(view.cam.target).normalize_or_zero()
+    sang.gpu_fx_set_camera(fx_dir, view.cam.z_near, view.cam.z_far)
+    sang.gpu_fx_set_orthographic(true)
+    sang.gpu_fx_set_soft_distance(0.5f32)
+    sang.gpu_fx_set_decal_offset(0.02f32)
+    sang.gpu_fx_set_cutout_enabled(false)
+    sang.gpu_fx_set_silhouette_enabled(false)
+    let cap = look.light_cap
+    let nl = if cap > 0u64 && cap < lights.len() { cap } else { lights.len() }
+    let base: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(nl)
+    for li in 0..nl { base.push(lights[li]) }
+    let _ = sang.gpu_hdr_set_lights(base.view_of())
+    sang.gpu_shadow_set_enabled(look.shadow_enabled)
+    if look.shadow_enabled {
+        sang.gpu_shadow_set_size(look.shadow_size)
+        sang.gpu_shadow_set_params(look.shadow_bias, look.shadow_normal_offset, look.shadow_near, look.shadow_far)
+        sang.gpu_shadow_set_mode(if look.shadow_pcss { sang.GPU_SHADOW_MODE_PCSS } else { sang.GPU_SHADOW_MODE_PCF })
+        let caster_set = false
+        for i in 0..base.len() {
+            if !caster_set && base[i].params.x == 1.0f32 {
+                sang.gpu_shadow_set_caster(i)
+                let d = math.Vec3.new(base[i].dir_cone.x, base[i].dir_cone.y, base[i].dir_cone.z)
+                sang.gpu_shadow_set_light_vp(sang.gpu_shadow_light_vp(look.shadow_target, d, look.shadow_distance, look.shadow_extents, look.shadow_near, look.shadow_far))
+                caster_set = true
+            }
+        }
+        if !caster_set { sang.gpu_shadow_set_caster(65535u64) }
+    }
+    sang.gpu_hdr_set_ambient(look.ambient_color, look.ambient_intensity)
+    sang.gpu_hdr_set_exposure(look.exposure)
+    sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+    sang.gpu_env_set_enabled(true)
+    sang.gpu_env_set_colors(look.env_sky, look.env_horizon, look.env_ground, look.env_intensity)
+    sang.gpu_env_set_view_directional(true)
+    sang.gpu_env_set_view_dir(view.cam.eye.sub(view.cam.target).normalize_or_zero())
+    sang.gpu_env_set_neon_enabled(look.neon_enabled)
+    if look.neon_enabled {
+        sang.gpu_env_set_neon(look.neon_color, look.neon_dir, look.neon_intensity, look.neon_sharpness)
+    }
+    sang.gpu_env_set_wet_enabled(look.wet_enabled)
+    if look.wet_enabled { sang.gpu_env_set_wetness(look.wetness) }
+    sang.gpu_env_set_detail_enabled(look.detail_enabled)
+    if look.detail_enabled { sang.gpu_env_set_detail(look.detail_albedo, look.detail_roughness, 0.0f32, look.detail_scale) }
+    sang.gpu_env_set_fog_enabled(look.fog_enabled)
+    if look.fog_enabled {
+        sang.gpu_env_set_fog_color(look.fog_color, look.fog_density)
+        sang.gpu_env_set_fog_span(look.fog_start, look.fog_end)
+        sang.gpu_env_set_fog_height(look.fog_base, look.fog_falloff)
+        sang.gpu_env_set_fog_focus(look.fog_focus)
+        sang.gpu_env_set_fog_ortho(true)
+    }
+    if look.reflections > 0.0f32 { sang.gpu_env_set_reflections(look.reflections * look.light_scale) }
+    if look.rain > 0.0f32 { sang.gpu_env_set_rain(t, look.rain) }
+    sang.gpu_post_set_filmic(look.filmic)
+    sang.gpu_set_render_scale(look.render_scale)
+    sang.gpu_post_set_ssao_enabled(look.ssao_enabled)
+    if look.ssao_enabled {
+        sang.gpu_post_set_ssao(look.ssao_radius, look.ssao_intensity, look.ssao_bias)
+        sang.gpu_post_set_ssao_ortho(true)
+    }
+    sang.gpu_post_set_fxaa_enabled(look.fxaa_enabled)
+    if look.fxaa_enabled { sang.gpu_post_set_fxaa(look.fxaa_threshold, look.fxaa_subpix) }
+    sang.gpu_post_set_grade_enabled(look.grade_enabled)
+    if look.grade_enabled {
+        sang.gpu_post_set_grade(look.grade_contrast, look.grade_saturation, look.grade_vignette)
+        sang.gpu_post_set_grade_tints(look.grade_shadows, look.grade_highlights)
+    }
+    sang.gpu_post_set_dither_enabled(look.dither_enabled)
+    if look.dither_enabled { sang.gpu_post_set_dither(look.dither_strength) }
+    sang.gpu_bloom_set_enabled(look.bloom_enabled)
+    if look.bloom_enabled {
+        sang.gpu_bloom_set_params(look.bloom_threshold, look.bloom_knee, look.bloom_intensity)
+        sang.gpu_bloom_set_quality(sang.BLOOM_QUALITY_PYRAMID)
+        sang.gpu_bloom_set_pyramid_radius(look.bloom_radius)
+    }
+    sang.gpu_set_clear_color(look.clear_r, look.clear_g, look.clear_b, 1.0f32)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let stage_tr = sang.ModelTransform { position: math.Vec3.ZERO, yaw: 0.0f32, scale: 1.0f32, tint: white }
+    let _ = sang.gpu_submit_static_instance(stage_id, sang.model_matrix(stage_tr), white)
+    let submitted = 0u64
+    let blade_pos = math.Vec3.ZERO
+    let has_blade = false
+    if cpu.hero_ix < cpu.groups.len() {
+        let gi = cpu.hero_ix
+        let ht = crowd_hero_time(t, cpu.groups[gi].dur)
+        let pose = sang.glb_rigged_scene_pose_clip_at(cpu.groups[gi].scene, cpu.groups[gi].clip, ht)?
+        let hero_scale = cpu.groups[gi].spec.scale
+        let tr = sang.ModelTransform {
+            position: view.center,
+            yaw: view.hero_yaw,
+            scale: hero_scale,
+            tint: white,
+        }
+        let model_m = sang.model_matrix(tr)
+        if sang.gpu_submit_instance(ids[gi], model_m, tr.tint, pose.joint_palette.view_of()) { submitted += 1u64 }
+        let sk_base = cpu.groups.len()
+        for ai in 0..cpu.skinned.len() {
+            let pal = sang.glb_dress_palette(pose, cpu.skinned[ai].map.view_of(), cpu.skinned[ai].scene.skin_ibms.view_of())?
+            if sang.gpu_submit_instance(ids[sk_base + ai], model_m, tr.tint, pal.view_of()) { submitted += 1u64 }
+        }
+        let rg_base = sk_base + cpu.skinned.len()
+        for ai in 0..cpu.rigid.len() {
+            let bone_node = cpu.rigid[ai].bone_node
+            if bone_node < pose.node_world.len() {
+                let hand = pose.node_world[bone_node]
+                let local = math.Mat4.from_scale_rotation_translation(
+                    math.Vec3.splat(hero_scale),
+                    math.Quat.from_rotation_x(cpu.rigid[ai].spec.rx),
+                    math.Vec3.new(cpu.rigid[ai].spec.tx, cpu.rigid[ai].spec.ty, cpu.rigid[ai].spec.tz),
+                )
+                let world = model_m.mul(hand).mul(local)
+                if ai == 0u64 {
+                    blade_pos = world.transform_point3(math.Vec3.ZERO).add(math.Vec3.new(0.0f32, 0.35f32, 0.0f32))
+                    has_blade = true
+                }
+                if sang.gpu_submit_static_instance(ids[rg_base + ai], world, tr.tint) { submitted += 1u64 }
+            }
+        }
+        if look.fx_on {
+            let sprites = crowd_fx(view.center, cpu.groups[gi].height, hero_scale, t)
+            if sprites.len() > 0u64 {
+                let _ = sang.gpu_fx_submit_sprites(sprites.view_of(), true)
+            }
+        }
+    }
+    if has_blade && (look.light_cap == 0u64 || base.len() < look.light_cap) {
+        let fl: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(base.len() + 1u64)
+        for li in 0..base.len() { fl.push(base[li]) }
+        fl.push(sang.gpu_light_point(blade_pos, math.Vec3.new(1.0f32, 0.75f32, 0.45f32), 1.8f32 * look.light_scale, 5.0f32))
+        let _ = sang.gpu_hdr_set_lights(fl.view_of())
+    }
+    let ei = 0u64
+    for gi in 0..cpu.groups.len() {
+        let role = cpu.groups[gi].spec.role
+        if role is .Hero { continue }
+        let count = view.counts[gi]
+        let gid = ids[gi]
+        let gdur = cpu.groups[gi].dur
+        let gscale = cpu.groups[gi].spec.scale
+        let gyaw0 = cpu.groups[gi].spec.yaw0
+        if role is .Boss {
+            let slot = crowd_boss_slot(view.r_inner, view.r_step)
+            let tr = sang.ModelTransform {
+                position: math.Vec3.new(slot.0, 0.0f32, slot.1),
+                yaw: slot.2 + gyaw0,
+                scale: gscale,
+                tint: crowd_tint(view.enemies),
+            }
+            let ti = crowd_instance_time(t, gdur, count, 0u64)
+            let pose = sang.glb_rigged_scene_pose_clip_at(cpu.groups[gi].scene, cpu.groups[gi].clip, ti)?
+            if sang.gpu_submit_instance(gid, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of()) { submitted += 1u64 }
+            continue
+        }
+        for i in 0..count {
+            let p = view.positions[ei]
+            let tr = sang.ModelTransform {
+                position: math.Vec3.new(p.0, 0.0f32, p.1),
+                yaw: 0.0f32 - p.2 - PI * 0.5f32 + gyaw0 + (crowd_hash01(ei * 7u64 + 3u64) - 0.5f32) * 0.52f32,
+                scale: gscale,
+                tint: crowd_tint(ei),
+            }
+            let ti = crowd_instance_time(t, gdur, count, i)
+            let pose = sang.glb_rigged_scene_pose_clip_at(cpu.groups[gi].scene, cpu.groups[gi].clip, ti)?
+            if sang.gpu_submit_instance(gid, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of()) { submitted += 1u64 }
+            ei += 1u64
+        }
+    }
+    submitted
+}
+// ---------------------------------------------------------------------------
+// Run modes
+// ---------------------------------------------------------------------------
+
+fn run_headless(opts: CrowdOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    let loaded = crowd_load_cpu(opts)
+    let cpu = match move loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = print_line("crowd: ${e}")
+            return 1u8
+        },
+    }
+    let enemies = if opts.enemies_set { opts.enemies } else { cpu.base_enemies }
+    let extents = crowd_extents_of(cpu.groups.view_of())
+    let heights = crowd_heights_of(cpu.groups.view_of())
+    let view = crowd_case_view(extents.view_of(), heights.view_of(), opts.specs.view_of(), enemies, opts.zoom, opts.hero_yaw)
+    let w = opts.width
+    let h = opts.height
+    let vp = sang.ortho_view_projection(view.cam, w, h)
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let hero_h = crowd_hero_height(cpu.groups.view_of(), cpu.hero_ix)
+    let lights = crowd_lights(view.center, view.radius, hero_h, opts.bright)
+    let look = crowd_look_for(view.center, view.radius, hero_h, opts.bright)
+    if opts.no_shadow { look.shadow_enabled = false }
+    look.light_cap = opts.lights
+    if opts.shadow_size > 0u64 { look.shadow_size = opts.shadow_size }
+    if opts.render_scale > 0.0f32 { look.render_scale = opts.render_scale }
+    look.shadow_pcss = opts.shadow_pcss
+    if opts.no_ssao { look.ssao_enabled = false }
+    if opts.no_bloom { look.bloom_enabled = false }
+    if opts.no_fxaa { look.fxaa_enabled = false }
+    if opts.no_fx { look.fx_on = false }
+    if opts.no_reflect { look.reflections = 0.0f32 }
+    if opts.no_grade { look.grade_enabled = false }
+    if opts.no_dither { look.dither_enabled = false }
+    let stage = crowd_stage(view.radius)
+    let sh = ui.Window.open(w, h, "sang crowd", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        let _ = print_line("crowd: headless opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_line("crowd: attach refused (error ${sang.gpu_last_error()})")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let up = crowd_upload_all(cpu, stage, view.radius)
+    let ids = match move up {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = print_line("crowd: ${e}")
+            return 3u8
+        },
+    }
+    defer crowd_free_all(ids)
+    sang.gpu_hdr_set_enabled(true)
+    let stage_id = ids.models[ids.models.len() - 1u64]
+    let t = if opts.time_s >= 0.0f32 { opts.time_s } else { 0.6f32 }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let submitted = 0u64
+    for _f in 0..opts.frames {
+        let outcome: Result<u64, str> = try {
+            let k = crowd_submit_frame(cpu, ids.models.view_of(), view, stage_id, inv_vp, w, h, t, lights.view_of(), look)?
+            Result.Ok { value: k }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+        match outcome {
+            .Ok(k) => { submitted = k },
+            .Err(e) => {
+                let _ = print_line("crowd: submission: ${e}")
+                return 4u8
+            },
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 {
+        let _ = print_line("crowd: FAILED (GPU error ${err})")
+        return 6u8
+    }
+    let st = sang.gpu_draw_stats()
+    let sst = sang.gpu_shadow_stats()
+    let cst = sang.gpu_cull_stats()
+    let info = sang.gpu_hdr_info()
+    let _ = print_line("crowd.headless enemies=${view.enemies} w=${w} h=${h} submitted=${submitted} draws=${st.draws} instances=${st.instances} triangles=${st.indices / 3u64} shadow_draws=${sst.shadow_draws} shadow_triangles=${sst.shadow_indices / 3u64} cull_submitted=${cst.submitted} cull_camera=${cst.camera} hero_tris=${cpu.hero_tris} gbuf=${info.gbuf_w}x${info.gbuf_h} ready=${info.ready}")
+    if !opts.png_path.is_empty() {
+        if !ui.Window.screenshot(sh, opts.png_path) {
+            let _ = print_line("crowd: PNG failure")
+            return 5u8
+        }
+        let _ = print_line("crowd: PNG written")
+    }
+    0u8
+}
+
+fn run_window(opts: CrowdOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let loaded = crowd_load_cpu(opts)
+    let cpu = match move loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = print_line("crowd: ${e}")
+            return 1u8
+        },
+    }
+    let enemies = if opts.enemies_set { opts.enemies } else { cpu.base_enemies }
+    let extents = crowd_extents_of(cpu.groups.view_of())
+    let heights = crowd_heights_of(cpu.groups.view_of())
+    let view = crowd_case_view(extents.view_of(), heights.view_of(), opts.specs.view_of(), enemies, opts.zoom, opts.hero_yaw)
+    let hero_h = crowd_hero_height(cpu.groups.view_of(), cpu.hero_ix)
+    let lights = crowd_lights(view.center, view.radius, hero_h, opts.bright)
+    let look = crowd_look_for(view.center, view.radius, hero_h, opts.bright)
+    if opts.no_shadow { look.shadow_enabled = false }
+    look.light_cap = opts.lights
+    if opts.shadow_size > 0u64 { look.shadow_size = opts.shadow_size }
+    if opts.render_scale > 0.0f32 { look.render_scale = opts.render_scale }
+    look.shadow_pcss = opts.shadow_pcss
+    if opts.no_ssao { look.ssao_enabled = false }
+    if opts.no_bloom { look.bloom_enabled = false }
+    if opts.no_fxaa { look.fxaa_enabled = false }
+    if opts.no_fx { look.fx_on = false }
+    if opts.no_reflect { look.reflections = 0.0f32 }
+    if opts.no_grade { look.grade_enabled = false }
+    if opts.no_dither { look.dither_enabled = false }
+    let stage = crowd_stage(view.radius)
+    let sh = ui.Window.open(opts.width, opts.height, "sang crowd", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        let _ = print_line("crowd: windowed opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_line("crowd: attach refused (error ${sang.gpu_last_error()})")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let up = crowd_upload_all(cpu, stage, view.radius)
+    let ids = match move up {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = print_line("crowd: ${e}")
+            return 3u8
+        },
+    }
+    defer crowd_free_all(ids)
+    sang.gpu_hdr_set_enabled(true)
+    let stage_id = ids.models[ids.models.len() - 1u64]
+    let size = ui.Window.pixel_size(sh)
+    let w = size.w.to_f32()
+    let h = size.h.to_f32()
+    let vp = sang.ortho_view_projection(view.cam, w, h)
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let clock = sang.fixed_clock(std.sys.Clock.now(), 5u64)
+    let t = 0.0f32
+    let looping = true
+    let attempts = 0u64
+    let presents = 0u64
+    while looping {
+        for i in 0..32u64 { ev_buf[i] = empty_ev }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let n_ev = sh.poll(0u64, mut into)
+        for i in 0..n_ev {
+            let ev = into[i]
+            if ev.kind == ui.engine.EV_QUIT {
+                looping = false
+            } else if ev.kind == ui.engine.EV_KEY && ev.a == ESC_KEY {
+                looping = false
+            } else if ev.kind == ui.engine.EV_RESIZE {
+                let size2 = ui.Window.pixel_size(sh)
+                w = size2.w.to_f32()
+                h = size2.h.to_f32()
+                let vp2 = sang.ortho_view_projection(view.cam, w, h)
+                inv_vp = match math.Mat4.try_inverse(vp2) {
+                    .Some(m) => m,
+                    .None => math.Mat4.IDENTITY,
+                }
+            }
+        }
+        if !looping { break }
+        let now = std.sys.Clock.now()
+        let next = sang.advance_fixed(mut clock, now)
+        clock = next.0
+        for _ in 0..next.1.steps {
+            t += sang.FIXED_DT
+        }
+        let outcome: Result<u64, str> = try {
+            let k = crowd_submit_frame(cpu, ids.models.view_of(), view, stage_id, inv_vp, w, h, t, lights.view_of(), look)?
+            Result.Ok { value: k }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = print_line("crowd: submission: ${e}")
+                return 4u8
+            },
+        }
+        attempts += 1u64
+        let accepted = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        if accepted > 0u64 { presents += 1u64 }
+    }
+    let st = sang.gpu_draw_stats()
+    let _ = print_line("crowd.window presents=${presents} attempts=${attempts} draws=${st.draws} instances=${st.instances} triangles=${st.indices / 3u64}")
+    0u8
+}
+
+fn run_bench_case(cpu: CpuSetup, opts: CrowdOptions, c: BenchCase, extents: [f32], heights: [f32]) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Clock, std.sys.Stdio } {
+    let n = c.enemies
+    let w = c.w
+    let h = c.h
+    let _ = print_line("crowd.bench.case.start enemies=${n} w=${w} h=${h} warmup=${opts.warmup} frames=${opts.bench_frames}")
+    let view = crowd_case_view(extents, heights, opts.specs.view_of(), n, opts.zoom, opts.hero_yaw)
+    let vp = sang.ortho_view_projection(view.cam, w, h)
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let hero_h = crowd_hero_height(cpu.groups.view_of(), cpu.hero_ix)
+    let lights = crowd_lights(view.center, view.radius, hero_h, opts.bright)
+    let look = crowd_look_for(view.center, view.radius, hero_h, opts.bright)
+    if opts.no_shadow { look.shadow_enabled = false }
+    look.light_cap = opts.lights
+    if opts.shadow_size > 0u64 { look.shadow_size = opts.shadow_size }
+    if opts.render_scale > 0.0f32 { look.render_scale = opts.render_scale }
+    look.shadow_pcss = opts.shadow_pcss
+    if opts.no_ssao { look.ssao_enabled = false }
+    if opts.no_bloom { look.bloom_enabled = false }
+    if opts.no_fxaa { look.fxaa_enabled = false }
+    if opts.no_fx { look.fx_on = false }
+    if opts.no_reflect { look.reflections = 0.0f32 }
+    if opts.no_grade { look.grade_enabled = false }
+    if opts.no_dither { look.dither_enabled = false }
+    let stage = crowd_stage(view.radius)
+    let sh = ui.Window.open(w, h, "sang crowd bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=open_refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=attach_refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let up = crowd_upload_all(cpu, stage, view.radius)
+    let ids = match move up {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=upload_failed reason=${e}")
+            return 3u8
+        },
+    }
+    defer crowd_free_all(ids)
+    sang.gpu_hdr_set_enabled(true)
+    sang.gpu_timing_set_enabled(true)
+    let stage_id = ids.models[ids.models.len() - 1u64]
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    for _f in 0..opts.warmup {
+        let outcome: Result<u64, str> = try {
+            let k = crowd_submit_frame(cpu, ids.models.view_of(), view, stage_id, inv_vp, w, h, 0.0f32, lights.view_of(), look)?
+            Result.Ok { value: k }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=submit_failed reason=${e}")
+                return 4u8
+            },
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    }
+    let err0 = sang.gpu_last_error()
+    let timing_err = err0 == sang.GPU_ERR_TIMING
+    if err0 != 0u64 && !timing_err {
+        let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=gpu_error reason=${err0}")
+        return 6u8
+    }
+    let tinfo = sang.gpu_timing_info()
+    let gpu_ok = !timing_err && tinfo.supported == 1u64 && tinfo.ready == 1u64
+    if !gpu_ok {
+        let _ = print_line("crowd.bench.note enemies=${n} w=${w} h=${h} GPU timestamps unavailable (supported=${tinfo.supported} ready=${tinfo.ready} last_error=${sang.gpu_last_error()}); GPU times are not invented, CPU times and counters are still measured")
+    }
+    let cap = opts.bench_frames
+    let ts_shadow: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_gbuf: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_ssao: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_light: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_reflect: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_fx: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_bloom: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_comp: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_fxaa: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_upscale: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let ts_total: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let cpu_submit: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let cpu_present: Vec<f32> = Vec.with_capacity<f32>(cap)
+    let t = 0.0f32
+    let submitted = 0u64
+    for _f in 0..opts.bench_frames {
+        let t0 = std.sys.Clock.now()
+        let outcome: Result<u64, str> = try {
+            let k = crowd_submit_frame(cpu, ids.models.view_of(), view, stage_id, inv_vp, w, h, t, lights.view_of(), look)?
+            Result.Ok { value: k }
+        } catch {
+            err => Result.Err { error: sang.glb_error_message(err) },
+        }
+        let t1 = std.sys.Clock.now()
+        match outcome {
+            .Ok(k) => { submitted = k },
+            .Err(e) => {
+                let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=submit_failed reason=${e}")
+                return 4u8
+            },
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let t2 = std.sys.Clock.now()
+        cpu_submit.push((t1 - t0).to_f32())
+        cpu_present.push((t2 - t1).to_f32())
+        if gpu_ok {
+            if sang.gpu_timing_read() {
+                let ns = sang.gpu_timing_pass_ns()
+                ts_shadow.push(ns.shadow_ns)
+                ts_gbuf.push(ns.gbuffer_ns)
+                ts_ssao.push(ns.ssao_ns)
+                ts_light.push(ns.lighting_ns)
+                ts_reflect.push(ns.reflect_ns)
+                ts_fx.push(ns.fx_ns)
+                ts_bloom.push(ns.bloom_ns)
+                ts_comp.push(ns.composite_ns)
+                ts_fxaa.push(ns.fxaa_ns)
+                ts_upscale.push(ns.upscale_ns)
+                ts_total.push(ns.total_ns)
+            }
+        }
+        t += sang.FIXED_DT
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 && !(err == sang.GPU_ERR_TIMING && !gpu_ok) {
+        let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} status=gpu_error reason=${err}")
+        return 6u8
+    }
+    let st = sang.gpu_draw_stats()
+    let sst = sang.gpu_shadow_stats()
+    let cst = sang.gpu_cull_stats()
+    let pinfo = sang.gpu_post_info()
+    let cpu_s = summarize(cpu_submit.view_of())
+    let cpu_p = summarize(cpu_present.view_of())
+    let samples_ok = gpu_ok && ts_total.len() > 0u64
+    let status = "no_gpu_timestamps"
+    if gpu_ok { status = "no_gpu_samples" }
+    if samples_ok { status = "ok" }
+    let planned_total = view.planned + cpu.skinned.len() + cpu.rigid.len()
+    if submitted < planned_total {
+        let _ = print_line("crowd.bench.note enemies=${n} w=${w} h=${h} engine refused ${planned_total - submitted} instance(s); measured with ${submitted} of ${planned_total} (budgets: 256 instances per model, 16384 palette matrices per frame)")
+    }
+    if samples_ok {
+        let st_total = summarize(ts_total.view_of())
+        let st_shadow = summarize(ts_shadow.view_of())
+        let st_gbuf = summarize(ts_gbuf.view_of())
+        let st_ssao = summarize(ts_ssao.view_of())
+        let st_light = summarize(ts_light.view_of())
+        let st_reflect = summarize(ts_reflect.view_of())
+        let st_fx = summarize(ts_fx.view_of())
+        let st_bloom = summarize(ts_bloom.view_of())
+        let st_comp = summarize(ts_comp.view_of())
+        let st_fxaa = summarize(ts_fxaa.view_of())
+        let st_upscale = summarize(ts_upscale.view_of())
+        let fps50 = fps_of_ns(st_total.p50)
+        let fps95 = fps_of_ns(st_total.p95)
+        let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} warmup=${opts.warmup} frames=${opts.bench_frames} samples=${ts_total.len()} status=${status} period_ns=${tinfo.period_ns} fps_p50=${fps50} fps_p95=${fps95} gpu_total_p50_ns=${st_total.p50} gpu_total_p95_ns=${st_total.p95} gpu_shadow_p50_ns=${st_shadow.p50} gpu_shadow_p95_ns=${st_shadow.p95} gpu_gbuffer_p50_ns=${st_gbuf.p50} gpu_gbuffer_p95_ns=${st_gbuf.p95} gpu_ssao_p50_ns=${st_ssao.p50} gpu_ssao_p95_ns=${st_ssao.p95} gpu_lighting_p50_ns=${st_light.p50} gpu_lighting_p95_ns=${st_light.p95} gpu_reflect_p50_ns=${st_reflect.p50} gpu_reflect_p95_ns=${st_reflect.p95} gpu_fx_p50_ns=${st_fx.p50} gpu_fx_p95_ns=${st_fx.p95} gpu_bloom_p50_ns=${st_bloom.p50} gpu_bloom_p95_ns=${st_bloom.p95} gpu_composite_p50_ns=${st_comp.p50} gpu_composite_p95_ns=${st_comp.p95} gpu_fxaa_p50_ns=${st_fxaa.p50} gpu_fxaa_p95_ns=${st_fxaa.p95} gpu_upscale_p50_ns=${st_upscale.p50} gpu_upscale_p95_ns=${st_upscale.p95} cpu_submit_p50_ns=${cpu_s.p50} cpu_submit_p95_ns=${cpu_s.p95} cpu_present_p50_ns=${cpu_p.p50} draws=${st.draws} instances_submitted=${cst.submitted} instances_drawn=${st.instances} triangles_drawn=${st.indices / 3u64} shadow_draws=${sst.shadow_draws} shadow_triangles=${sst.shadow_indices / 3u64} bytes_frame=${st.bytes_frame} post_flags=${pinfo.flags} submitted=${submitted} planned=${planned_total}")
+    } else {
+        let _ = print_line("crowd.bench.case enemies=${n} w=${w} h=${h} warmup=${opts.warmup} frames=${opts.bench_frames} samples=${ts_total.len()} status=${status} cpu_submit_p50_ns=${cpu_s.p50} cpu_submit_p95_ns=${cpu_s.p95} cpu_present_p50_ns=${cpu_p.p50} draws=${st.draws} instances_submitted=${cst.submitted} instances_drawn=${st.instances} triangles_drawn=${st.indices / 3u64} shadow_draws=${sst.shadow_draws} shadow_triangles=${sst.shadow_indices / 3u64} bytes_frame=${st.bytes_frame} post_flags=${pinfo.flags} submitted=${submitted} planned=${planned_total}")
+    }
+    if status == "ok" { 0u8 } else { 7u8 }
+}
+
+fn run_bench(opts: CrowdOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let loaded = crowd_load_cpu(opts)
+    let cpu = match move loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = print_line("crowd: ${e}")
+            return 1u8
+        },
+    }
+    let extents = crowd_extents_of(cpu.groups.view_of())
+    let heights = crowd_heights_of(cpu.groups.view_of())
+    let cases: Vec<BenchCase> = Vec.with_capacity<BenchCase>(8u64)
+    if opts.enemies_set || opts.size_set {
+        let n = if opts.enemies_set { opts.enemies } else { cpu.base_enemies }
+        cases.push(BenchCase { enemies: n, w: opts.width, h: opts.height })
+    } else {
+        let all = bench_cases()
+        for i in 0..all.len() { cases.push(all[i]) }
+    }
+    let _ = print_line("crowd.bench.matrix cases=${cases.len()} warmup=${opts.warmup} frames=${opts.bench_frames}")
+    let _ = print_line("crowd.bench.note hero_tris=${cpu.hero_tris} groups=${cpu.groups.len()} skinned_attaches=${cpu.skinned.len()} rigid_attaches=${cpu.rigid.len()} base_enemies=${cpu.base_enemies}")
+    let ok_count = 0u64
+    let degraded_count = 0u64
+    let fail_count = 0u64
+    for i in 0..cases.len() {
+        let rc = run_bench_case(cpu, opts, cases[i], extents.view_of(), heights.view_of())
+        if rc == 0u8 {
+            ok_count += 1u64
+        } else if rc == 7u8 {
+            degraded_count += 1u64
+        } else {
+            fail_count += 1u64
+        }
+    }
+    let _ = print_line("crowd.bench.summary cases=${cases.len()} ok=${ok_count} degraded=${degraded_count} failed=${fail_count}")
+    if fail_count > 0u64 { return 6u8 }
+    if degraded_count > 0u64 { return 7u8 }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = parse_args(args.view_of())
+        match move parsed {
+            .Ok(opts0) => {
+                if opts0.help {
+                    let _ = print_usage()
+                    0u8
+                } else {
+                    let resolved = resolve_options(move opts0)
+                    match move resolved {
+                        .Ok(opts) => {
+                            let mode = opts.mode
+                            provide { ui.WindowHost, sang.GpuHost } {
+                                match mode {
+                                    .Window => run_window(opts),
+                                    .Headless => run_headless(opts),
+                                    .Bench => run_bench(opts),
+                                }
+                            }
+                        },
+                        .Err(e) => {
+                            let _ = print_line("crowd: ${e}")
+                            2u8
+                        },
+                    }
+                }
+            },
+            .Err(e) => {
+                let _ = print_line("crowd: ${e}")
+                let _ = print_line("crowd: see --help")
+                2u8
+            },
+        }
+    }
+}

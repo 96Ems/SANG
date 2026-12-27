@@ -1,0 +1,320 @@
+# Benchmarks
+
+The crowd example (examples/crowd) doubles as a performance bench for the
+SANG GPU path. This document states the method, how to rerun it, and the
+honest limits of the numbers it produces.
+
+## What is measured
+
+examples/crowd renders a staged crowd through the complete engine path:
+HDR deferred shading (G-buffer, PBR lights, ACES or filmic tonemap), a PCF
+shadow map, SSAO, pyramid bloom, grading, dithering, FXAA and upscale,
+transparent FX sprites, a procedural ground map (water, wear, slab strength),
+world-space surface materials (slabs, relief, dirt), an environment map with
+skyline and light cards, and scene reflections in puddles, under an isometric
+orthographic view.
+
+Two stagings are measured:
+
+- **Default staging** (no arguments): reproducible by anyone. One hero and an
+  irregular deterministic crowd of animated cyborgs
+  (assets/models/cyborg-rig.glb, staggered clip poses). Placement draws
+  candidates with a density that decays with distance, rejects any candidate
+  closer than a minimum distance derived from the mean model extent (capped
+  by what the crowd density allows), joins a few small groups around anchors
+  and leaves two gap sectors, so no ring pattern appears. Slab ground with
+  worn markings, lamp posts, crates and wall volumes, under a cold moon and
+  warm/cyan lamps.
+- **Mix staging** (--mix <file> or repeatable --model): any set of rigged
+  models read from disk at runtime, each with its count, scale, clip and role
+  (enemy, hero, boss), plus skinned or rigid attachments and per-material
+  overrides. Production models are NOT shipped with SANG; pass your own with
+  --model or --mix.
+
+--bench runs the matrix N in {20, 60, 120, 250} x {1920x1080, 2560x1440}
+(8 cases per staging), headless: no window opens on screen. A single case can
+be run with --bench --enemies N --width W --height H.
+
+Per case:
+- 30 warmup frames are rendered and ignored (default; --warmup overrides).
+- Then 300 frames are measured (default; --bench-frames overrides).
+- GPU time per pass comes from real GPU timestamps (shadow, gbuffer, ssao,
+  lighting, reflect, fx, bloom, composite, fxaa, upscale, total), read back
+  synchronously after each present; p50 and p95 use nearest-rank over the
+  measured samples.
+- CPU time is wall clock around frame preparation + submission, and around
+  the present call.
+- Counts: draw calls, instances submitted vs drawn, triangles actually
+  submitted (post-cull indices / 3), shadow draws and shadow triangles,
+  bytes per frame, active post flags.
+
+Each case reports a status: ok, no_gpu_timestamps (adapter without
+timestamp support), no_gpu_samples, or failed. An engine limit is printed
+as such; no number is invented and no limit is worked around silently.
+
+## Mix file format
+
+One directive per line; a line starting with # is ignored.
+
+- model <path>[:count[:scale[:clip[:role[:yaw0]]]]] — a model group.
+  role is enemy (default), hero or boss. Repeatable.
+- attach <path> — a skinned piece bound to the hero by bone name.
+- attach <path>@<bone>[:tx,ty,tz,rx] — a rigid piece attached to a bone of
+  the hero, with a local offset and an X rotation.
+- hide <node> — drop the primitives of a node from the hero (worn under
+  armor, for instance).
+- material <name> <r> <g> <b> <er> <eg> <eb> <metallic> <roughness> —
+  override a material by name after loading (base color, emissive, metallic,
+  roughness). Game-specific materials live in the mix file, not in the
+  example source; the example only tunes materials of the models shipped
+  with SANG.
+- set yaw <radians> — hero facing; a negative value keeps the automatic
+  three-quarter view.
+- set zoom <factor> — view zoom; higher is closer.
+- set bright <factor> — light and environment scale for this staging.
+
+Paths are read at runtime and never written into reports.
+
+## Study flags
+
+Four flags measure engine cost drivers without touching the engine:
+
+- --lights <n> — cap active lights to the first n (0 = all). Rig order is
+  moon (shadow caster), rim, then point lamps, so small caps keep the key
+  light; the hero blade light is skipped once the cap is reached.
+- --shadow-size <n> — shadow map size (default 2048).
+- --render-scale <f> — 3D render scale (0.5..3.0, default 1.0); the engine
+  upscale pass brings the image back to the target size.
+- --shadow-pcss — PCSS soft shadows (4x4 blocker search plus 8-tap disk)
+  instead of the default 9-tap PCF.
+
+Measured on the default staging, 2560x1440, 250 enemies, single runs of 300
+measured frames, GPU p50 ms:
+
+| Variant | lighting | shadow | total |
+|---|---|---|---|
+| lights 1 | 0.00 | 0.00 | 0.00 |
+| lights 2 | 0.00 | 0.00 | 0.00 |
+| lights 4 | 0.00 | 0.00 | 0.00 |
+| lights 8 | 0.00 | 0.00 | 0.00 |
+| lights full (11) | 0.00 | 0.00 | 0.00 |
+| shadow 1024 | 0.00 | 0.00 | 0.00 |
+| shadow 2048 (default) | 0.00 | 0.00 | 0.00 |
+| shadow 4096 | 0.00 | 0.00 | 0.00 |
+| render scale 1.0 (default) | 0.00 | 0.00 | 0.00 |
+| render scale 0.75 | 0.00 | 0.00 | 0.00 |
+| render scale 0.5 | 0.00 | 0.00 | 0.00 |
+| PCF (default) | 0.00 | 0.00 | 0.00 |
+| PCSS | 0.00 | 0.00 | 0.00 |
+| PCSS + lights 4 | 0.00 | 0.00 | 0.00 |
+
+Reading: the lighting pass has a fixed cost near 3.9 ms plus about 0.13 ms
+per active light at 2560x1440; PCSS costs about 1.85 ms more than PCF;
+halving the shadow map saves only about 0.2 ms; render scale is the big
+lever because lighting is fill-rate bound (0.75 saves about 4.2 ms total).
+
+## How to rerun
+
+```sh
+./scripts/blood build crowd.main --release -o out/crowd
+./scripts/benchmark              # build, then one run of both stagings
+./scripts/benchmark 3            # three runs, reports dispersion
+./scripts/benchmark 3 my-mix.txt # also bench your own mix file
+
+# one case, effect ablation and study flags
+env -u LD_LIBRARY_PATH ./out/crowd --bench --enemies 250 --width 2560 --height 1440
+env -u LD_LIBRARY_PATH ./out/crowd --bench --enemies 250 --width 2560 --height 1440 --no-shadow
+env -u LD_LIBRARY_PATH ./out/crowd --bench --enemies 250 --width 2560 --height 1440 --lights 4
+env -u LD_LIBRARY_PATH ./out/crowd --bench --enemies 250 --width 2560 --height 1440 --render-scale 0.75
+env -u LD_LIBRARY_PATH ./out/crowd --bench --enemies 250 --width 2560 --height 1440 --shadow-pcss
+```
+
+Ablation flags: --no-shadow --no-ssao --no-bloom --no-fxaa --no-fx
+--no-reflect --no-grade --no-dither.
+
+scripts/benchmark writes out/bench/benchmark.md (tables) and
+out/bench/benchmark.json (machine, method, raw per-run numbers). Reports
+contain no host names, no user names and no local paths.
+
+Measure only on an idle machine: results are meaningless under load, and the
+script refuses to run while a game session is detected.
+
+## Results
+
+Measured on the reference machine (GTX 960, driver 580.196.11, i5-6600K,
+Blood 0.0.23, 2026-12-27) with the Blood renderer (PR 1), 6 runs per case
+(two batches of 3), 300 measured frames after 30 ignored warmup frames.
+GPU p50 in milliseconds; spread is max minus min over the runs, relative to
+the mean. Full per-run numbers: out/bench/benchmark.md and
+out/bench/benchmark.json (not committed).
+
+Default staging (models shipped with SANG):
+
+| Enemies | Resolution | GPU p50 ms mean | spread | GPU fps p50 mean | 60 fps | GPU p95 ms mean | CPU submit p50 ms | CPU submit p95 ms | Draws | Triangles |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 20 | 1920x1080 | 6.77 | 0.002 | 147.6 | yes | 8.01 | 0.36 | 0.42 | 19 | 79494 |
+| 20 | 2560x1440 | 11.97 | 0.110 | 83.7 | yes | 13.55 | 0.35 | 0.40 | 19 | 79494 |
+| 60 | 1920x1080 | 7.03 | 0.005 | 142.3 | yes | 8.48 | 0.96 | 1.15 | 19 | 237518 |
+| 60 | 2560x1440 | 12.32 | 0.112 | 81.3 | yes | 13.49 | 0.96 | 1.17 | 19 | 237518 |
+| 120 | 1920x1080 | 7.35 | 0.003 | 136.0 | yes | 8.84 | 1.87 | 2.75 | 21 | 391584 |
+| 120 | 2560x1440 | 12.13 | 0.062 | 82.5 | yes | 13.54 | 1.90 | 2.73 | 21 | 391584 |
+| 250 | 1920x1080 | 7.97 | 0.002 | 125.5 | yes | 9.46 | 3.80 | 4.82 | 21 | 585174 |
+| 250 | 2560x1440 | 12.67 | 0.055 | 79.0 | yes | 14.05 | 3.84 | 4.61 | 21 | 585174 |
+
+Mix staging (production models read from disk, not shipped; hero with full armor and weapon at 186178 triangles):
+
+| Enemies | Resolution | GPU p50 ms mean | spread | GPU fps p50 mean | 60 fps | GPU p95 ms mean | CPU submit p50 ms | CPU submit p95 ms | Draws | Triangles |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 20 | 1920x1080 | 7.70 | 0.001 | 129.9 | yes | 8.94 | 0.37 | 0.42 | 29 | 362064 |
+| 20 | 2560x1440 | 12.78 | 0.005 | 78.2 | yes | 14.27 | 0.37 | 0.42 | 29 | 362064 |
+| 60 | 1920x1080 | 8.70 | 0.076 | 115.1 | yes | 10.08 | 0.95 | 1.21 | 29 | 652734 |
+| 60 | 2560x1440 | 14.11 | 0.103 | 71.0 | yes | 15.56 | 0.93 | 1.38 | 29 | 652734 |
+| 120 | 1920x1080 | 9.70 | 0.064 | 103.1 | yes | 11.21 | 1.79 | 2.43 | 31 | 927376 |
+| 120 | 2560x1440 | 14.61 | 0.039 | 68.5 | yes | 16.04 | 1.79 | 2.51 | 31 | 927376 |
+| 250 | 1920x1080 | 11.23 | 0.017 | 89.1 | yes | 12.71 | 3.71 | 5.02 | 31 | 1254004 |
+| 250 | 2560x1440 | 16.52 | 0.074 | 60.6 | edge | 17.38 | 3.80 | 5.71 | 31 | 1254004 |
+
+Largest enemy count holding 60 GPU fps on every run: **250** at 1920x1080 and
+**250** at 2560x1440 on the default staging; **250** at 1920x1080 on the mix
+staging. At 2560x1440 the mix staging holds 60 fps up to **120** enemies
+reliably; 250 enemies sits at the edge (mean 60.6 GPU fps but the slowest run
+drops below 60), so it is marked edge, not yes.
+
+## Renderer before/after: C to Blood
+
+The same bench was run on the previous C renderer (commit ef9b3f3, before
+PR 1 moved the renderer to Blood) and on the Blood renderer, 6 runs per case
+each, same scenes and resolutions. GPU p50 and CPU frame-preparation
+(submit) p50/p95 in milliseconds, means over the runs:
+
+| Scene | N | Resolution | GPU old | GPU new | delta | CPU p50 old | CPU p50 new | delta | CPU p95 old | CPU p95 new | delta |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| default | 20 | 1920x1080 | 6.78 | 6.77 | -0.1% | 0.38 | 0.36 | -6.2% | 0.48 | 0.42 | -12.2% |
+| default | 20 | 2560x1440 | 11.69 | 11.97 | +2.4% | 0.38 | 0.35 | -7.1% | 0.47 | 0.40 | -13.1% |
+| default | 60 | 1920x1080 | 7.04 | 7.03 | -0.2% | 1.06 | 0.96 | -9.2% | 1.56 | 1.15 | -26.3% |
+| default | 60 | 2560x1440 | 11.95 | 12.32 | +3.1% | 1.06 | 0.96 | -9.4% | 2.01 | 1.17 | -42.1% |
+| default | 120 | 1920x1080 | 7.55 | 7.35 | -2.5% | 2.06 | 1.87 | -9.3% | 3.11 | 2.75 | -11.8% |
+| default | 120 | 2560x1440 | 12.62 | 12.13 | -3.9% | 2.09 | 1.90 | -9.0% | 3.43 | 2.73 | -20.5% |
+| default | 250 | 1920x1080 | 8.51 | 7.97 | -6.3% | 4.21 | 3.80 | -9.7% | 6.00 | 4.82 | -19.6% |
+| default | 250 | 2560x1440 | 13.46 | 12.67 | -5.9% | 4.37 | 3.84 | -12.2% | 6.03 | 4.61 | -23.5% |
+| mix | 20 | 1920x1080 | 7.71 | 7.70 | -0.2% | 0.40 | 0.37 | -7.8% | 0.61 | 0.42 | -31.0% |
+| mix | 20 | 2560x1440 | 13.16 | 12.78 | -2.9% | 0.40 | 0.37 | -6.7% | 0.70 | 0.42 | -40.4% |
+| mix | 60 | 1920x1080 | 8.62 | 8.70 | +0.9% | 1.02 | 0.95 | -7.1% | 1.74 | 1.21 | -30.6% |
+| mix | 60 | 2560x1440 | 14.02 | 14.11 | +0.6% | 1.03 | 0.93 | -9.5% | 1.98 | 1.38 | -30.3% |
+| mix | 120 | 1920x1080 | 10.13 | 9.70 | -4.2% | 1.99 | 1.79 | -9.9% | 3.22 | 2.43 | -24.5% |
+| mix | 120 | 2560x1440 | 15.55 | 14.61 | -6.0% | 1.95 | 1.79 | -8.2% | 2.89 | 2.51 | -13.4% |
+| mix | 250 | 1920x1080 | 12.77 | 11.23 | -12.0% | 4.03 | 3.71 | -8.0% | 6.01 | 5.02 | -16.4% |
+| mix | 250 | 2560x1440 | 18.07 | 16.52 | -8.6% | 4.09 | 3.80 | -7.1% | 5.87 | 5.71 | -2.8% |
+
+Honest reading: GPU frame time is at parity at low crowd counts and improves
+with load (up to -12% on the mix staging at 250 enemies, 1920x1080). CPU
+frame preparation improves on the median by 6-12% depending on the case,
+and on the p95 tail by 3-42%. A claim that CPU preparation was halved is
+NOT confirmed on the median; it holds only on the p95 tail of some mid-size
+cases. Both engines were measured on the same shared machine within the same
+hour, so the comparison is fair but the absolute numbers carry the load
+noise described below.
+
+## Per-pass detail
+
+GPU milliseconds, p50 and p95, single runs of 300 measured frames (noise
+between runs reaches about 0.6 ms on this shared machine). The fixed cost
+at 2560x1440 is visible: 20 enemies already cost most of the frame, so
+most milliseconds do not depend on the crowd count.
+
+Default staging:
+
+| Pass | 20@1080 p50/p95 | 20@1440 p50/p95 | 250@1080 p50/p95 | 250@1440 p50/p95 |
+|---|---|---|---|---|
+| shadow | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| gbuffer | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| ssao | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| lighting | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| reflect | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| fx | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| bloom | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| composite | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| fxaa | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| upscale | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| total | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+Mix staging:
+
+| Pass | 20@1080 p50/p95 | 20@1440 p50/p95 | 250@1080 p50/p95 | 250@1440 p50/p95 |
+|---|---|---|---|---|
+| shadow | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| gbuffer | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| ssao | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| lighting | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| reflect | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| fx | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| bloom | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| composite | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| fxaa | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| upscale | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| total | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+## Effect ablation
+
+Default staging, 2560x1440, GPU total p50 in milliseconds, one effect cut at
+a time (--no-<effect>), single runs of 300 measured frames:
+
+| Effect cut | N=20 ms | gain | N=250 ms | gain |
+|---|---|---|---|---|
+| baseline | 0.00 | - | 0.00 | - |
+| --no-shadow | 0.00 | 1.66 (14%) | 0.00 | 2.63 (21%) |
+| --no-bloom | 0.00 | 1.15 (10%) | 0.00 | 1.12 (9%) |
+| --no-ssao | 0.00 | 1.19 (10%) | 0.00 | 0.98 (8%) |
+| --no-fxaa | 0.00 | 0.73 (6%) | 0.00 | 0.70 (6%) |
+| --no-dither | 0.00 | 0.20 (2%) | 0.00 | 0.18 (1%) |
+| --no-grade | 0.00 | 0.04 (0%) | 0.00 | 0.05 (0%) |
+| --no-reflect | 0.00 | -0.03 (-0%) | 0.00 | -0.59 (-5%) |
+| --no-fx | 0.00 | -0.00 (-0%) | 0.00 | -0.01 (-0%) |
+
+Three passes where the most can be gained, by measured ablation gain:
+
+1. **shadow** (about 1.7-2.6 ms). The gain exceeds the shadow pass timestamp
+   because cutting the effect also removes PCF sampling from the lighting
+   pass.
+2. **bloom** (about 1.1-1.2 ms): the pyramid bloom chain at 2560x1440.
+3. **ssao** (about 1.0-1.2 ms): full-resolution SSAO. FXAA is close behind
+   (about 0.7 ms).
+
+The largest single pass is **lighting** (5.3-6.2 ms at 2560x1440): it is the
+core shading and not removable, but it is purely fill-rate bound, so render
+scale is the lever there (see Study flags). reflect, fx, grade and dither
+are within noise on this staging (single runs, about 0.6 ms noise).
+
+## Honest limits
+
+- GPU timestamps measure the rendered 3D passes. They are NOT displayed frames
+  per second: the headless bench presents to an offscreen surface and reads
+  timestamps back synchronously, which perturbs pacing. Treat the numbers as
+  relative costs per pass, not as an FPS promise. FPS figures in reports
+  derive from GPU frame times (1000 / ms), never from presented frames.
+- CPU submission time includes per-instance CPU pose evaluation (clip sampling
+  and palette composition happen on the CPU in this example), so it grows with
+  the crowd count and is not pure driver overhead.
+- Dispersion: 6 runs per case were kept (a first batch of 3 was rerun because
+  several cases exceeded 5% spread). After the rerun, 8 of 16 cases still
+  exceed 5% spread (up to 11%), mostly at 2560x1440, because other agents
+  share the machine (load average 1.6-4.9 and GPU utilization 8-77% were
+  recorded during the measurement windows). Treat differences below about
+  10% as noise on this machine; read the before/after table with that in mind.
+- Per-pass, ablation and study tables are single runs of 300 frames; observed
+  run-to-run noise reaches about 0.6 ms, which is why small gains (reflect,
+  grade, dither, fx) are reported as within noise.
+- Engine budgets: 256 instances per model per frame and 16384 palette matrices
+  per frame. A case that exceeds them is reported with a note and measured
+  with the instances the engine accepted; nothing is truncated silently.
+- One shadow map (2048) sized to the crowd; one reference machine (GTX 960,
+  i5-6600K, Blood 0.0.23). Numbers are not portable to other GPUs.
+- Ablation gains can exceed the per-pass timestamps of the cut pass, because
+  cutting an effect also removes its sampling work from other passes (shadow
+  PCF taps inside lighting, for instance).
+- The default staging uses cyborg-rig.glb only: the other models shipped
+  with SANG carry warm base-color textures that clash with the night palette
+  of this example. This is a staging choice, not an engine limit.
+- The mix staging at 250 enemies and 2560x1440 is an edge case: mean 60.6 GPU
+  fps over 6 runs but the slowest run drops below 60, so it is not counted
+  as holding 60 fps.

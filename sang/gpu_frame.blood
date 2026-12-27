@@ -1,0 +1,410 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_frame — the frame from start to end.
+//
+//   forward:   geometry -> window
+//   deferred:  shadow -> G-buffer -> ambient occlusion -> lighting
+//              -> reflections -> effects -> bloom -> composite -> FXAA -> window
+//
+// The window host opens a command encoder and calls `gpu_render_window`. The
+// frame is prepared here, then executed by the native side in one call.
+// ============================================================================
+
+/// Called by the window host before it draws the interface. The two slices are
+/// the instances and palettes submitted since `gpu_begin_frame`.
+@export("sang_gpu_frame")
+pub fn gpu_render_window(width: u32, height: u32, window_format: u32, instances: [GpuInstance], palettes: [math.Mat4]) needs { GpuHost } {
+    let words = gpu_render(width, height, window_format, GPU_TARGET, instances, palettes)
+    if GpuHost.record(words.view_of()) == 0 { gpu_set_error(GPU_ERR_GPU_INIT) }
+}
+
+/// Prepares a frame into `target` and returns its commands. Consumes the merged
+/// geometry and the effects; instances stay until the next `gpu_begin_frame`.
+fn gpu_render(width: u32, height: u32, window_format: u32, target: u32, instances: [GpuInstance], palettes: [math.Mat4]) -> Vec<u32> needs { GpuHost } {
+    gpu_follow_device(window_format)
+    let g = gpu_graph()
+    let scale = g.session.render_scale
+    let w = width
+    let h = height
+    let scaled = false
+    if scale > 1.01 || scale < 0.99 {
+        w = std.num.max((width.to_f32() * scale + 0.5).to_u32(), 1)
+        h = std.num.max((height.to_f32() * scale + 0.5).to_u32(), 1)
+        scaled = try {
+            g.need_scaling(w, h)?
+            true
+        } catch { GpuFail { code } => gpu_refuse(code) }
+    }
+    g.width = if scaled { w } else { width }
+    g.height = if scaled { h } else { height }
+    let into = if scaled { g.r.scaling.target } else { target }
+    g.start_stats(if scaled { scale } else { 1.0 })
+    let done = try {
+        g.frame(into, instances, palettes)?
+        true
+    } catch { GpuFail { code } => gpu_refuse(code) }
+    if done { g.stats.frames += 1 } else {
+        // Nothing of the frame is kept: the screen shows the clear color.
+        g.complete = false
+        g.cmd = GpuCommands {}
+        g.cmd.begin(into, 0, g.scene.frame.clear_color)
+        g.cmd.end()
+    }
+    if scaled { g.resample(target) }
+    if g.complete && g.session.timing != 0 && g.r.timing.queries != 0 {
+        g.stamp(GPU_STAMP_UPSCALE)
+        g.cmd.resolve(g.r.timing.queries, GPU_TIMING_TICKS.to_u32(), g.r.timing.buffer)
+    }
+    GpuHost.array_clear(GPU_A_VERTICES)
+    GpuHost.array_clear(GPU_A_INDICES)
+    g.scene.meshes = 0
+    gpu_put_graph(g)
+    gpu_fx_clear()
+    g.cmd.words
+}
+
+/// Clears the counters of the last frame, keeps the others.
+priv fn GpuGraph.start_stats(mut g: GpuGraph, scale: f32) {
+    let s = g.stats
+    g.stats = GpuStats {
+        bytes_static: s.bytes_static,
+        frames: s.frames,
+        fx_overflow: s.fx_overflow,
+        pipelines: s.pipelines,
+        gbuffer_builds: s.gbuffer_builds,
+        shadow_builds: s.shadow_builds,
+        width: g.width.to_u64(),
+        height: g.height.to_u64(),
+        render_scale: scale,
+    }
+}
+
+priv fn GpuGraph.frame(mut g: GpuGraph, target: u32, instances: [GpuInstance], palettes: [math.Mat4]) needs { GpuHost } fails { GpuFail } {
+    g.need_core()?
+    g.need_depth()?
+    let hdr = g.scene.hdr != 0
+    let textured = g.scene.textured != 0
+    let effects = g.has_fx()
+    let cutout = g.cutout.enabled != 0 && (g.cutout.materials != 0 || g.models.view_of().any({ m => m.used != 0 && m.cutout != 0 }))
+    if (effects || cutout) && !hdr { fail GpuFail { code: GPU_ERR_FX } }
+    if instances.len() != 0 || hdr || textured { g.need_skinning()? }
+    if textured { g.need_textures()? }
+    if hdr { g.need_lighting()? }
+    if cutout {
+        // The culling needs to know where the path opens.
+        g.need_env()?
+        g.need_cutout()?
+        if g.path_slope() is .Some(slope) { g.sweep_path(slope) }
+    }
+
+    let merged = GpuHost.array_count(GPU_A_INDICES) != 0
+    let materials = gpu_scene_materials()
+    g.scene.frame.params[1] = materials.len().to_f32()
+    if merged || instances.len() != 0 {
+        GpuHost.upload_frame(g.r.core.uniform, 0, std.mem.size_of<GpuFrame>(), g.scene.frame, 1)
+        g.stats.bytes_frame += std.mem.size_of<GpuFrame>()
+    }
+    if merged {
+        GpuHost.upload_materials(g.r.core.materials, 0, std.mem.size_of<GpuMaterial>(), materials.view_of())
+        GpuHost.upload_array(g.r.core.vertices, GPU_A_VERTICES)
+        GpuHost.upload_array(g.r.core.indices, GPU_A_INDICES)
+        g.stats.bytes_frame += materials.len() * std.mem.size_of<GpuMaterial>()
+            + GpuHost.array_count(GPU_A_VERTICES) * std.mem.size_of<GpuVertex>() + GpuHost.array_count(GPU_A_INDICES) * 4
+        if textured { g.need_material_textures(materials.len())? }
+    }
+    let batches: Vec<GpuBatch> = if instances.len() != 0 { g.gather(instances, palettes, cutout)? } else { [] }
+    if textured { for b in batches { g.need_model_textures(b.slot)? } }
+
+    if hdr { g.deferred(target, merged, textured, cutout, effects, batches.view_of())? } else { g.forward(target, merged, textured, batches.view_of()) }
+}
+
+// --- Forward ------------------------------------------------------------------------
+
+priv fn GpuGraph.forward(mut g: GpuGraph, target: u32, merged: bool, textured: bool, batches: [GpuBatch]) needs { GpuHost } {
+    let t = g.r.textures
+    g.cmd.begin(target, g.r.depth.view, g.scene.frame.clear_color)
+    if merged {
+        g.cmd.pipeline(if textured { t.merged_pipeline } else { g.r.core.pipeline })
+        g.cmd.bind(0, g.r.core.group)
+        if textured { g.cmd.bind(1, t.group) }
+        g.draw_merged()
+    }
+    g.draw_batches(batches, if textured { t.model_pipelines } else { g.r.skin.pipelines }, textured)
+    g.cmd.end()
+}
+
+/// Draws the plain instances of each model, then those the cutout opens.
+priv fn GpuGraph.draw_batches(mut g: GpuGraph, batches: [GpuBatch], pipelines: [u32; 2], textured: bool) {
+    for b in batches {
+        if b.plain + b.opened == 0 { continue }
+        let m = g.models[b.slot]
+        g.bind_model(m, g.r.skin.frame_group)
+        if b.plain != 0 {
+            if textured { g.cmd.bind(2, m.texture_group) }
+            g.draw_model(m, pipelines, b.first, b.plain)
+        }
+        if b.opened != 0 {
+            let c = g.r.cutout
+            g.cmd.bind(2, if m.cutout_prop != 0 { c.prop_group } else { c.group })
+            g.draw_model(m, c.model_pipelines, b.first + b.plain, b.opened)
+        }
+        g.stats.instances += b.plain + b.opened
+    }
+}
+
+// --- Deferred ------------------------------------------------------------------------
+
+priv fn GpuGraph.deferred(mut g: GpuGraph, target: u32, merged: bool, textured: bool, cutout: bool, effects: bool, batches: [GpuBatch]) needs { GpuHost } fails { GpuFail } {
+    // What this frame runs. A debug view shows its buffer without post passes.
+    let final = g.scene.deferred.params[2] == 0.0
+    let flags = g.env.env.flags[0].to_u64()
+    let post = if final { g.post.flags.to_u64() } else { 0 }
+    let occlusion = post & GPU_POST_FLAG_SSAO != 0
+    let fxaa = post & GPU_POST_FLAG_FXAA != 0
+    let bloom = if !final || g.bloom.enabled == 0 { GPU_BLOOM_NONE } else if g.bloom.quality == 0 { GPU_BLOOM_TWO_LEVELS } else { GPU_BLOOM_PYRAMID }
+    let extended_composite = fxaa || bloom == GPU_BLOOM_PYRAMID || post & (GPU_POST_FLAG_GRADE | GPU_POST_FLAG_DITHER) != 0
+    let detail = flags & (GPU_ENV_FLAG_DETAIL | GPU_ENV_FLAG_WET) != 0
+    let extended = flags != 0 || occlusion
+    let shadows = g.shadow.enabled != 0
+
+    g.need_gbuffer()?
+    if textured { g.need_textured_gbuffer()? }
+    if extended { g.need_env()? }
+    if detail && textured { g.need_textured_env()? }
+    if occlusion || extended_composite {
+        g.need_post()?
+        if bloom == GPU_BLOOM_PYRAMID { g.need_pyramid()? }
+        g.need_post_targets()?
+    }
+    if extended || cutout { g.refresh_env(occlusion)? }
+    if shadows {
+        if !gpu_is_directional(g.shadow.caster) { fail GpuFail { code: GPU_ERR_SHADOW } }
+        g.need_shadow()?
+    }
+    let shadow_group = if shadows { g.r.shadow.light_group } else { g.r.lighting.no_shadow_group }
+    g.lighting_uniforms()
+    if cutout {
+        g.cutout_uniforms()
+        g.stats.fx_cutout = 1
+    }
+    if g.session.xray != 0 { g.xray_uniform() }
+    g.need_timing()
+
+    g.stamp(GPU_STAMP_START)
+    if shadows && (merged || batches.len() != 0) { g.shadow_pass(merged, batches) }
+    g.stamp(GPU_STAMP_SHADOW)
+    g.gbuffer_pass(merged, textured, cutout, detail, batches)
+    g.stamp(GPU_STAMP_GBUFFER)
+    if occlusion { g.occlusion_pass() }
+    g.stamp(GPU_STAMP_OCCLUSION)
+    g.lighting_pass(extended, shadow_group)
+    g.stamp(GPU_STAMP_LIGHTING)
+    if final && g.reflects() { g.reflection_pass()? }
+    g.stamp(GPU_STAMP_REFLECTIONS)
+    if effects { g.fx_pass()? }
+    g.stamp(GPU_STAMP_FX)
+    if bloom == GPU_BLOOM_TWO_LEVELS { g.bloom_pass()? }
+    if bloom == GPU_BLOOM_PYRAMID { g.pyramid_pass()? }
+    g.stamp(GPU_STAMP_BLOOM)
+    if extended_composite {
+        g.composite_extended(target, bloom, fxaa, shadow_group)?
+    } else {
+        let l = g.r.lighting
+        let b = g.r.bloom
+        let two_levels = bloom == GPU_BLOOM_TWO_LEVELS
+        g.cmd.fullscreen(target, g.scene.frame.clear_color, if two_levels { b.composite } else { l.composite },
+            [l.composite_frame_group, l.composite_image_group, if two_levels { b.mix_group } else { shadow_group }])
+        g.stats.draws += 1
+        g.stamp(GPU_STAMP_COMPOSITE)
+    }
+    g.stamp(GPU_STAMP_FXAA)
+    g.complete = true
+}
+
+/// Whether light `index` exists and is directional: only those cast a shadow.
+priv fn gpu_is_directional(index: u64) -> bool needs { GpuHost } {
+    let one: [GpuLight; 1] = [GpuLight { pos_range: math.Vec4.ZERO, dir_cone: math.Vec4.ZERO, color_intensity: math.Vec4.ZERO, params: math.Vec4.ZERO }]
+    GpuHost.read_lights(GPU_A_LIGHTS, std.mem.size_of<GpuLight>(), index, mut one) == 1 && one[0].params.x == GPU_LIGHT_DIRECTIONAL.to_f32()
+}
+
+priv fn GpuGraph.gbuffer_pass(mut g: GpuGraph, merged: bool, textured: bool, cutout: bool, detail: bool, batches: [GpuBatch]) needs { GpuHost } {
+    let b = g.r.gbuffer
+    let e = g.r.env
+    let c = g.r.cutout
+    let l = g.r.lighting
+    let t = g.r.textures
+    g.cmd.begin_many(b.targets, g.r.depth.view, [0.0, 0.0, 0.0, 0.0])
+    if merged {
+        g.cmd.pipeline(
+            if cutout { if textured { c.merged_textured_pipeline } else { c.merged_pipeline } }
+            else if detail { if textured { e.detail_textured_pipeline } else { e.detail_pipeline } }
+            else if textured { t.merged_gbuffer } else { l.merged_pipeline }
+        )
+        // Groups in this order: frame, textures, environment, cutout.
+        let groups: Vec<u32> = []
+        groups.push(g.r.core.group)
+        if textured { groups.push(t.group) }
+        if cutout || detail { groups.push(e.group) }
+        if cutout { groups.push(c.group) }
+        for i in 0..groups.len() { g.cmd.bind(i.to_u32(), groups[i]) }
+        g.draw_merged()
+    }
+    g.draw_batches(batches, if textured { t.model_gbuffer } else { l.model_pipelines }, textured)
+    if g.session.xray != 0 {
+        for x in batches {
+            let count = x.plain + x.opened
+            if !x.xray || count == 0 { continue }
+            let m = g.models[x.slot]
+            g.cmd.pipeline(l.xray_pipeline)
+            g.bind_model(m, g.r.skin.frame_group)
+            g.cmd.bind(2, l.xray_group)
+            g.cmd.draw_indexed(m.index_count, count, 0, x.first)
+            g.stats.draws += 1
+        }
+    }
+    g.cmd.end()
+}
+
+// --- On demand ---------------------------------------------------------------------------
+
+/// Preheating: creates every pipeline that a frame would create on first use
+/// (post, bloom, effects, cutout, environment, textures, shadow). To call while
+/// loading, after a first frame. Returns 1 when something was created.
+pub fn gpu_prewarm() -> u64 needs { GpuHost } {
+    if gpu_renderer().core.ready == 0 { return 0 }
+    let error = gpu_last_error()
+    let g = gpu_graph()
+    let before = g.stats.pipelines
+    // A part that this device refuses must not stop the others.
+    let ready = try {
+        g.need_skinning()?
+        g.need_lighting()?
+        true
+    } catch { GpuFail { .. } => false }
+    if ready {
+        let _ = try {
+            g.need_env()?
+            g.need_cutout()?
+            true
+        } catch { GpuFail { .. } => false }
+        let _ = try {
+            g.need_textures()?
+            g.need_textured_gbuffer()?
+            true
+        } catch { GpuFail { .. } => false }
+        let _ = try { g.need_shadow()?; true } catch { GpuFail { .. } => false }
+        let _ = try { g.need_post()?; true } catch { GpuFail { .. } => false }
+        let _ = try { g.need_bloom()?; true } catch { GpuFail { .. } => false }
+        let _ = try { g.need_pyramid()?; true } catch { GpuFail { .. } => false }
+        let _ = try { g.need_fx_pipelines()?; true } catch { GpuFail { .. } => false }
+    }
+    gpu_put_graph(g)
+    gpu_set_error(error)
+    if g.stats.pipelines != before { 1 } else { 0 }
+}
+
+/// Offscreen capture of the currently staged frame (same passes as the
+/// presented one) to a tight RGBA8 buffer, size `w * h`.
+/// Fails cleanly (`.None`, no partial buffer) if the device is not
+/// initialized (no frame presented since `gpu_attach`), if `w`/`h` are
+/// zero or > 4096, or if the GPU read fails (code 20 in `gpu_last_error`).
+/// The staged frame is consumed like after a present; to call outside the
+/// UI pre-pass (G-buffer resources are resized at the next
+/// present). The result is in sRGB straight-alpha, ready for
+/// `ui.Window.upload_image` / `replace_image`.
+pub fn gpu_offscreen_capture(w: u64, h: u64) -> Option<Vec<u8>> needs { GpuHost } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { gpu_set_error(GPU_ERR_BAD_ARG); return .None }
+    let r = gpu_renderer()
+    if r.core.ready == 0 { gpu_set_error(GPU_ERR_OFFSCREEN); return .None }
+    let width = w.to_u32()
+    let height = h.to_u32()
+    GpuHost.scope(GPU_SCOPE_CAPTURE)
+    let texture = GpuHost.texture(GpuTextureDesc { width, height, format: r.window_format, usage: GPU_TEX_TARGET | GPU_TEX_COPY_SRC })
+    let view = GpuHost.view(texture)
+    if view == 0 { gpu_set_error(GPU_ERR_GPU_INIT); return .None }
+    gpu_set_error(GPU_ERR_NONE)
+    let frames = gpu_stats().frames
+    let words = gpu_render(width, height, r.window_format, view, gpu_read_instances().view_of(), gpu_read_palettes().view_of())
+    // A capture is not a frame of the application.
+    let stats = gpu_stats()
+    stats.frames = frames
+    gpu_put_stats(stats)
+    let out = Vec.filled(w * h * 4, 0u8)
+    if gpu_last_error() == GPU_ERR_NONE {
+        let size = out.len()
+        if GpuHost.run(words.view_of()) == 0 || GpuHost.download_texture(texture, 0, 0, width, height, mut out.slice_mut(0, size)) == 0 { gpu_set_error(GPU_ERR_OFFSCREEN) }
+    }
+    GpuHost.scope(GPU_SCOPE_CAPTURE)
+    if gpu_last_error() != GPU_ERR_NONE { return .None }
+    let swap = r.device.target_bgra != 0
+    for i in 0..w * h {
+        let at = i * 4
+        if swap {
+            let blue = out[at]
+            out[at] = out[at + 2]
+            out[at + 2] = blue
+        }
+        out[at + 3] = 255
+    }
+    .Some(out)
+}
+
+/// GPU readback of skinning: reapplies the SAME WGSL skinning as the vertex
+/// shader (compute) for the instance `instance_ix` of the submitted frame and
+/// reads back skinned world positions and normals. To compare with
+/// glb_rigged_scene_skin (then model_matrix/transform_point for the
+/// model transform). `.None` if unavailable (without GPU, model not drawn yet,
+/// instance absent from the frame).
+pub fn gpu_debug_skinned(model_id: u64, instance_ix: u64, vertex_count: u64) -> Option<GpuSkinnedReadback> needs { GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { gpu_set_error(GPU_ERR_BAD_MODEL); return .None }
+    if vertex_count == 0 || vertex_count != m.vertex_count || m.vertices == 0 { return .None }
+    let slot = gpu_id_slot(model_id)
+    let seen = 0u64
+    for item in gpu_read_instances() {
+        if item.slot.to_u64() != slot { continue }
+        if seen == instance_ix {
+            return try { .Some(read_skinned(m, item)?) } catch { GpuFail { code } => { gpu_set_error(code); .None } }
+        }
+        seen += 1
+    }
+    .None
+}
+
+priv fn read_skinned(m: GpuModel, item: GpuInstance) -> GpuSkinnedReadback needs { GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_GPU_INIT
+    let count = m.vertex_count
+    GpuHost.scope(GPU_SCOPE_CAPTURE)
+    let shader = gpu_shader([WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_COMPUTE], code)?
+    let read = GPU_BIND_STORAGE | GPU_IN_COMPUTE
+    let write = GPU_BIND_STORAGE_RW | GPU_IN_COMPUTE
+    let group_layout = gpu_bind_layout([read, read, read, write, write, GPU_BIND_UNIFORM | GPU_IN_COMPUTE], code)?
+    let layout = gpu_pipeline_layout([group_layout], code)?
+    let pipeline = gpu_need(GpuHost.compute_pipeline(layout, shader, std.bytes.of_str("cs_main").view_of()), code)?
+    let palettes = gpu_buffer(GPU_BUF_STORAGE, std.num.max(GpuHost.array_count(GPU_A_PALETTES), 1) * std.mem.size_of<math.Mat4>(), code)?
+    GpuHost.upload_array(palettes, GPU_A_PALETTES)
+    let size = std.mem.size_of<GpuInstance>()
+    let instance = gpu_buffer(GPU_BUF_STORAGE, size, code)?
+    let one: [GpuInstance; 1] = [item]
+    GpuHost.upload_instances(instance, 0, size, one)
+    let positions = gpu_buffer(GPU_BUF_STORAGE | GPU_BUF_COPY_SRC, count * 16, code)?
+    let normals = gpu_buffer(GPU_BUF_STORAGE | GPU_BUF_COPY_SRC, count * 16, code)?
+    let params = gpu_buffer(GPU_BUF_UNIFORM, 16, code)?
+    let sizes: [u32; 4] = [0, count.to_u32(), 0, 0]
+    GpuHost.upload_u32(params, 0, 4, sizes)
+    let group = gpu_bind_group(group_layout, [m.vertices, palettes, instance, positions, normals, params], code)?
+    let cmd = GpuCommands {}
+    cmd.compute(pipeline, group, ((count + 63) / 64).to_u32())
+    let _ = gpu_need(GpuHost.run(cmd.words.view_of()), code)?
+    let out = GpuSkinnedReadback { positions: read_vec3(positions, count)?, normals: read_vec3(normals, count)? }
+    GpuHost.scope(GPU_SCOPE_CAPTURE)
+    out
+}
+
+priv fn read_vec3(buffer: u32, count: u64) -> Vec<math.Vec3> needs { GpuHost } fails { GpuFail } {
+    let values = Vec.filled(count * 4, 0.0f32)
+    let _ = gpu_need(GpuHost.download_f32(buffer, 4, mut values.slice_mut(0, count * 4)), GPU_ERR_GPU_INIT)?
+    let out: Vec<math.Vec3> = Vec.with_capacity(count)
+    for i in 0..count { out.push(math.Vec3.new(values[i * 4], values[i * 4 + 1], values[i * 4 + 2])) }
+    out
+}

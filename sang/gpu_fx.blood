@@ -17,13 +17,12 @@ namespace sang
 //   3. ground decals (disc, ring, cone, line, burn mark)
 //      flat, slight depth offset (decal_offset), soft edge,
 //      remplissage progressif fill 0..1.
-//   4. occlusion cutout: opt-in PER MATERIAL (1024-bit mask) on the
-//      STATIC R1 geometry of the G-buffer; fragments between the camera and
-//      a world focal point, within a screen radius (softness in pixels), are
-//      removed by ordered dithering (Bayer 4x4). Never R2 skinned meshes
-//      (characters), never the shadow pass (depth-only geometry), and the ground
-//      is never cut if its material is not opt-in. Fallback: fine
-//      silhouette (additive elliptical ring) of the player when hidden.
+//   4. occlusion cutout of opted-in static geometry (R1 per material, R2 per
+//      model): what hides a disc around a focal point or a path on the ground
+//      is removed inside one smooth outline, darkened along its edge, without
+//      grain. Never skinned meshes (characters), never the shadow pass.
+//      Fallback: fine silhouette (additive elliptical ring) of the player
+//      when hidden.
 //
 // OPT-IN: no call = no pass, no upload, no draw (image
 // bit-identical to before). Budget overflows (sprites 4096 per mode,
@@ -32,8 +31,8 @@ namespace sang
 // stats.overflow incremented — never silent truncation. Nonfinite inputs
 // finite or invalid refused (GPU_ERR_BAD_ARG = 2).
 //
-// Shapes and cutout are PURE functions (exact mirrors of the WGSL
-// SANG_GPU_FX_WGSL / CUTOUT) tested against Python f64 references in
+// Shapes are PURE functions (exact mirrors of the WGSL SANG_GPU_FX_WGSL)
+// tested against Python f64 references in
 // sang/gpu_fx_tests.blood.
 // ============================================================================
 
@@ -102,9 +101,13 @@ pub struct FxDecal {
     pub shape: u32
     pub fill: f32
     pub seed: f32
+    /// Shown dimmed through fixed scenery (static models that take the world-space
+    /// materials), once gpu_fx_xray_set is on. Off: hidden by whatever stands in
+    /// front. A skinned model always hides it, whatever its size.
+    pub reveal: bool = false
 }
 
-/// FX config state read back on the C side (gpu_fx_info). No Copy (>64 bytes).
+/// FX config state read back by gpu_fx_info. No Copy (>64 bytes).
 pub struct GpuFxInfo {
     pub orthographic: u64
     pub view_dir: math.Vec3
@@ -320,54 +323,6 @@ pub fn fx_silhouette_alpha(u: f32, v: f32) -> f32 {
     fx_smoothstep(0.78f32, 0.86f32, r) * (1.0f32 - fx_smoothstep(0.94f32, 1.0f32, r))
 }
 
-/// Ordered Bayer 4x4 threshold (0..1) for pixel point (x,y) — mirror of the
-/// cutout dithering. Classic table [[0,8,2,10],[12,4,14,6],
-/// [3,11,1,9],[15,7,13,5]] → (value + 0.5)/16.
-pub fn fx_bayer_threshold(x: u32, y: u32) -> f32 {
-    let ix = x & 3u32
-    let iy = y & 3u32
-    let idx = (iy * 4u32 + ix) & 15u32
-    let m = 0u32
-    if idx == 0u32 { m = 0u32 } else if idx == 1u32 { m = 8u32 } else if idx == 2u32 { m = 2u32 } else if idx == 3u32 { m = 10u32 }
-    else if idx == 4u32 { m = 12u32 } else if idx == 5u32 { m = 4u32 } else if idx == 6u32 { m = 14u32 } else if idx == 7u32 { m = 6u32 }
-    else if idx == 8u32 { m = 3u32 } else if idx == 9u32 { m = 11u32 } else if idx == 10u32 { m = 1u32 } else if idx == 11u32 { m = 9u32 }
-    else if idx == 12u32 { m = 15u32 } else if idx == 13u32 { m = 7u32 } else if idx == 14u32 { m = 13u32 } else { m = 5u32 }
-    (m.to_f32() + 0.5f32) / 16.0f32
-}
-
-/// High-frequency stochastic threshold (Interleaved Gradient Noise) for the
-/// cutout edge: per-pixel grain, no visible regular 4x4 pattern.
-/// Exact mirror of the WGSL `fx_cutout_threshold`.
-pub fn fx_cutout_threshold(x: u32, y: u32) -> f32 {
-    let fx = x.to_f32()
-    let fy = y.to_f32()
-    let v0 = 0.06711056f32 * fx + 0.00583715f32 * fy
-    let v = v0 - std.f32.floor(v0)
-    let m0 = 52.9829189f32 * v
-    m0 - std.f32.floor(m0)
-}
-
-/// Coverage [0,1] of the cutout at screen distance dist_px: 1 in the core
-/// (<= radius - softness), soft fade up to radius, 0 beyond.
-pub fn fx_cutout_coverage(dist_px: f32, radius_px: f32, softness_px: f32) -> f32 {
-    if !(radius_px > 0.0f32) { return 0.0f32 }
-    let soft = softness_px
-    if soft < 0.0f32 { soft = 0.0f32 }
-    if soft > radius_px { soft = radius_px }
-    if soft <= 0.0001f32 {
-        if dist_px <= radius_px { 1.0f32 } else { 0.0f32 }
-    } else {
-        1.0f32 - fx_smoothstep(radius_px - soft, radius_px, dist_px)
-    }
-}
-
-/// Removal decision by stochastic threshold: a fragment between camera and
-/// focus (between=true) is removed if threshold noise < coverage.
-pub fn fx_cutout_discard(x: u32, y: u32, dist_px: f32, radius_px: f32, softness_px: f32, between: bool) -> bool {
-    if !between { return false }
-    fx_cutout_threshold(x, y) < fx_cutout_coverage(dist_px, radius_px, softness_px)
-}
-
 // ---------------------------------------------------------------------------
 // Typed wrappers above the GpuHost FFI service
 // ---------------------------------------------------------------------------
@@ -376,159 +331,305 @@ fn fx_shape_is_valid(shape: u32) -> bool { shape <= FX_SHAPE_GLINT }
 fn fx_orient_is_valid(o: u32) -> bool { o <= FX_ORIENT_DIRECTIONAL }
 fn fx_decal_shape_is_valid(shape: u32) -> bool { shape <= FX_DECAL_BURN }
 
+// Blended effects stay in the first array of a kind, additive ones in the next.
+priv fn fx_array(kind: u32, additive: bool) -> u32 { if additive { kind + 1 } else { kind } }
+
+priv fn fx_has_room(array: u32, more: u64, max: u64) -> bool needs { GpuHost } {
+    GpuHost.array_count(array) / 16 + more <= max
+}
+
+priv fn fx_overflow() -> bool needs { GpuHost } {
+    let s = gpu_stats()
+    s.fx_overflow += 1
+    gpu_put_stats(s)
+    gpu_refuse(GPU_ERR_FX_CAPACITY)
+}
+
+/// Forgets the effects staged for the frame.
+fn gpu_fx_clear() needs { GpuHost } {
+    for id in [GPU_A_SPRITES, GPU_A_RIBBONS, GPU_A_DECALS] {
+        GpuHost.array_clear(id)
+        GpuHost.array_clear(id + 1)
+    }
+    let s = gpu_fx_settings()
+    s.ribbons = [0, 0]
+    s.ribbon_points = [0, 0]
+    gpu_put_fx_settings(s)
+}
+
 /// Submits a batch of sprites (budget 4096 per mode; explicit rejection if
 /// overflow or invalid/nonfinite input — never truncation).
 pub fn gpu_fx_submit_sprites(sprites: [FxSprite], additive: bool) -> bool needs { GpuHost } {
-    let n = sprites.len()
-    let v: Vec<f32> = Vec.with_capacity<f32>(n * 16u64)
+    gpu_set_error(GPU_ERR_NONE)
+    if sprites.len() == 0 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let array = fx_array(GPU_A_SPRITES, additive)
+    if !fx_has_room(array, sprites.len(), GPU_FX_MAX_SPRITES) { return fx_overflow() }
+    let v: Vec<f32> = Vec.with_capacity(sprites.len() * 16)
     for s in sprites {
+        let d = s.direction
+        let valid = gpu_finite([s.position.x, s.position.y, s.position.z, s.seed, s.rotation, d.x, d.y, d.z])
+            && gpu_positive([s.half_size.x, s.half_size.y, s.color.x, s.color.y, s.color.z, s.alpha]) && s.alpha <= 1.0
+            && fx_shape_is_valid(s.shape) && fx_orient_is_valid(s.orientation)
+            && (s.orientation != FX_ORIENT_DIRECTIONAL || d.x * d.x + d.y * d.y + d.z * d.z > 0.000001)
+        if !valid { return gpu_refuse(GPU_ERR_BAD_ARG) }
         v.push(s.position.x); v.push(s.position.y); v.push(s.position.z); v.push(s.seed)
         v.push(s.half_size.x); v.push(s.half_size.y); v.push(s.rotation); v.push(s.shape.to_f32())
         v.push(s.color.x); v.push(s.color.y); v.push(s.color.z); v.push(s.alpha)
-        v.push(s.direction.x); v.push(s.direction.y); v.push(s.direction.z); v.push(s.orientation.to_f32())
+        v.push(d.x); v.push(d.y); v.push(d.z); v.push(s.orientation.to_f32())
     }
-    GpuHost.fx_submit_sprites(v.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
+    GpuHost.push_f32(array, 4, v.view_of()) == 1
 }
 
 /// Submits a ribbon (>= 2 points, 5 floats/point on wrapper side). HDR color
 /// common; width (world) and alpha per point.
 pub fn gpu_fx_submit_ribbon(points: [FxRibbonPoint], color: math.Vec3, additive: bool) -> bool needs { GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
     let n = points.len()
-    let v: Vec<f32> = Vec.with_capacity<f32>(n * 5u64)
-    for p in points {
-        v.push(p.position.x); v.push(p.position.y); v.push(p.position.z)
-        v.push(p.width); v.push(p.alpha)
+    if n < 2 || !gpu_positive([color.x, color.y, color.z]) { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let array = fx_array(GPU_A_RIBBONS, additive)
+    let s = gpu_fx_settings()
+    let k: u64 = if additive { 1 } else { 0 }
+    if s.ribbon_points[k].to_u64() + n > GPU_FX_MAX_RIBBON_POINTS || !fx_has_room(array, n - 1, GPU_FX_MAX_RIBBON_SEGMENTS) {
+        return fx_overflow()
     }
-    let c: Vec<f32> = Vec.with_capacity<f32>(4u64)
-    c.push(color.x); c.push(color.y); c.push(color.z); c.push(0.0f32)
-    GpuHost.fx_submit_ribbon(v.view_of(), c.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
+    for p in points {
+        let valid = gpu_finite([p.position.x, p.position.y, p.position.z]) && gpu_positive([p.width, p.alpha]) && p.alpha <= 1.0
+        if !valid { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    }
+    let seed = 0.37 * (s.ribbons[k] + 1).to_f32() + 0.11
+    let v: Vec<f32> = Vec.with_capacity((n - 1) * 16)
+    for i in 0..n - 1 {
+        for j in [i, i + 1] {
+            let p = points[j]
+            v.push(p.position.x); v.push(p.position.y); v.push(p.position.z); v.push(p.width)
+        }
+        v.push(points[i].alpha); v.push(points[i + 1].alpha); v.push(seed + 0.11 * i.to_f32()); v.push(0.0)
+        v.push(color.x); v.push(color.y); v.push(color.z); v.push(0.0)
+    }
+    s.ribbons[k] += 1
+    s.ribbon_points[k] += n.to_u32()
+    gpu_put_fx_settings(s)
+    GpuHost.push_f32(array, 4, v.view_of()) == 1
 }
 
 /// Submits a batch of ground decals (budget 1024 per mode).
 pub fn gpu_fx_submit_decals(decals: [FxDecal], additive: bool) -> bool needs { GpuHost } {
-    let n = decals.len()
-    let v: Vec<f32> = Vec.with_capacity<f32>(n * 16u64)
+    gpu_set_error(GPU_ERR_NONE)
+    if decals.len() == 0 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let array = fx_array(GPU_A_DECALS, additive)
+    if !fx_has_room(array, decals.len(), GPU_FX_MAX_DECALS) { return fx_overflow() }
+    let v: Vec<f32> = Vec.with_capacity(decals.len() * 16)
     for d in decals {
+        let valid = gpu_finite([d.position.x, d.position.y, d.position.z, d.seed, d.rotation])
+            && gpu_positive([d.half_size.x, d.half_size.y, d.color.x, d.color.y, d.color.z, d.alpha, d.fill])
+            && d.alpha <= 1.0 && d.fill <= 1.0 && fx_decal_shape_is_valid(d.shape)
+        if !valid { return gpu_refuse(GPU_ERR_BAD_ARG) }
         v.push(d.position.x); v.push(d.position.y); v.push(d.position.z); v.push(d.seed)
         v.push(d.half_size.x); v.push(d.half_size.y); v.push(d.rotation); v.push(d.shape.to_f32())
         v.push(d.color.x); v.push(d.color.y); v.push(d.color.z); v.push(d.alpha)
-        v.push(d.fill); v.push(0.0f32); v.push(0.0f32); v.push(0.0f32)
+        v.push(d.fill); v.push(if d.reveal { 1.0 } else { 0.0 }); v.push(0.0); v.push(0.0)
     }
-    GpuHost.fx_submit_decals(v.view_of(), if additive { 1u64 } else { 0u64 }) == 1u64
+    GpuHost.push_f32(array, 4, v.view_of()) == 1
 }
 
 /// FX camera for depth test/soft fade: direction TOWARD the observer
 /// (used in ortho) and near/far planes (depth linearization).
 pub fn gpu_fx_set_camera(view_dir: math.Vec3, near_plane: f32, far_plane: f32) needs { GpuHost } {
-    let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
-    v.push(view_dir.x); v.push(view_dir.y); v.push(view_dir.z)
-    v.push(near_plane); v.push(far_plane)
-    GpuHost.fx_set_camera(v.view_of())
+    let .Some(d) = gpu_unit(view_dir) else { gpu_set_error(GPU_ERR_BAD_ARG); return }
+    if !gpu_finite([near_plane, far_plane]) || !(near_plane > 0.0) || !(far_plane > near_plane) {
+        gpu_set_error(GPU_ERR_BAD_ARG)
+        return
+    }
+    let s = gpu_fx_settings()
+    s.view_dir = [d.x, d.y, d.z]
+    s.near = near_plane
+    s.far = far_plane
+    gpu_put_fx_settings(s)
 }
 
 /// FX projection mode (explicit): true = orthographic (linear depth),
 /// false = perspective (default).
 pub fn gpu_fx_set_orthographic(on: bool) needs { GpuHost } {
-    GpuHost.fx_set_orthographic(if on { 1u64 } else { 0u64 })
+    let s = gpu_fx_settings()
+    s.ortho = if on { 1 } else { 0 }
+    gpu_put_fx_settings(s)
 }
 
 /// World distance of soft fade against geometry (soft particles).
 pub fn gpu_fx_set_soft_distance(d: f32) needs { GpuHost } {
-    GpuHost.fx_set_soft_distance(d)
+    if !std.f32.is_finite(d) || !(d > 0.0) { gpu_set_error(GPU_ERR_BAD_ARG); return }
+    let s = gpu_fx_settings()
+    s.soft_distance = d
+    gpu_put_fx_settings(s)
 }
 
 /// World offset applied to ground decals (avoids z-fighting).
 pub fn gpu_fx_set_decal_offset(y: f32) needs { GpuHost } {
-    GpuHost.fx_set_decal_offset(y)
+    if !gpu_positive([y]) { gpu_set_error(GPU_ERR_BAD_ARG); return }
+    let s = gpu_fx_settings()
+    s.decal_offset = y
+    gpu_put_fx_settings(s)
 }
 
 /// Enables occlusion cutout (global opt-in, disabled by default).
 pub fn gpu_fx_set_cutout_enabled(on: bool) needs { GpuHost } {
-    GpuHost.fx_set_cutout_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_cutout_settings()
+    s.enabled = if on { 1 } else { 0 }
+    gpu_put_cutout_settings(s)
 }
 
-/// Cutout parameters: world focal point, screen radius in pixels, softness
-/// in pixels (0..radius). Validated (radius > 0, softness >= 0, finite).
+/// Round part of the cutout: world focal point, screen radius in pixels (below
+/// 1 = no disc) and half width in pixels of the ramp around it, where it merges
+/// with the path and where the meshes darken. Validated (>= 0, finite).
 pub fn gpu_fx_set_cutout(focus: math.Vec3, radius_px: f32, softness_px: f32) needs { GpuHost } {
-    let v: Vec<f32> = Vec.with_capacity<f32>(5u64)
-    v.push(focus.x); v.push(focus.y); v.push(focus.z)
-    v.push(radius_px); v.push(softness_px)
-    GpuHost.fx_set_cutout(v.view_of())
+    if !gpu_finite([focus.x, focus.y, focus.z]) || !gpu_positive([radius_px, softness_px]) {
+        gpu_set_error(GPU_ERR_BAD_ARG)
+        return
+    }
+    let s = gpu_cutout_settings()
+    s.focus = [focus.x, focus.y, focus.z]
+    s.radius_px = radius_px
+    s.softness_px = softness_px
+    gpu_put_cutout_settings(s)
+}
+
+/// Texels per side of the cutout path field.
+pub const FX_CUTOUT_PATH_SIZE: u64 = 64u64
+
+/// Long part of the cutout: a walkable path that opted-in meshes must not hide.
+/// `field` holds FX_CUTOUT_PATH_SIZE squared bytes, rows along +z, over the
+/// ground square of side `span` whose lowest corner is (x, z): 0 = keep, 128 =
+/// edge of the opening, 255 = open. A mesh opens where a view ray crosses the
+/// path between the ground and `height`, and only if it stands in front of it.
+/// The values add up with the disc: smooth fields give one continuous outline.
+/// Props (gpu_fx_set_cutout_prop) stay whole below `prop_height`.
+/// An empty field removes the path. False, without any change, on bad values.
+pub fn gpu_fx_set_cutout_path(field: Vec<u8>, x: f32, z: f32, span: f32, height: f32, prop_height: f32) -> bool needs { GpuHost } {
+    let s = gpu_cutout_settings()
+    let size = FX_CUTOUT_PATH_SIZE
+    if field.len() != 0 && (field.len() != size * size || !gpu_finite([x, z, span, height, prop_height]) || !(span > 0.0) || !(height > 0.0)) {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    let first_x = size
+    let first_z = size
+    let last_x = 0u64
+    let last_z = 0u64
+    for i in 0..field.len() {
+        if field[i] == 0 { continue }
+        first_x = std.num.min(first_x, i % size)
+        last_x = std.num.max(last_x, i % size)
+        first_z = std.num.min(first_z, i / size)
+        last_z = std.num.max(last_z, i / size)
+    }
+    if first_x == size {
+        s.path[3] = 0.0
+        gpu_put_cutout_settings(s)
+        return true
+    }
+    let old = Vec.filled(size * size, 0u8)
+    let _ = GpuHost.read_u8(GPU_A_CUTOUT_PATH, 1, 0, mut old.slice_mut(0, size * size))
+    let area: [f32; 4] = [x, z, span, height]
+    if !gpu_same(area, s.path) || !old.view_of().eq(field.view_of()) { s.path_version += 1 }
+    let _ = GpuHost.set_u8(GPU_A_CUTOUT_PATH, 1, field.view_of())
+    s.path = area
+    s.prop_height = prop_height
+    s.path_texels = [first_x.to_i32(), first_z.to_i32(), last_x.to_i32(), last_z.to_i32()]
+    gpu_put_cutout_settings(s)
+    true
 }
 
 /// Cutout opt-in for an R1 material index [0,1024). Returns false if
 /// the index is out of bounds (BAD_ARG error).
 pub fn gpu_fx_set_cutout_material(index: u64, on: bool) -> bool needs { GpuHost } {
-    GpuHost.fx_set_cutout_material(index, if on { 1u64 } else { 0u64 }) == 1u64
+    if index >= GPU_MAX_MATERIALS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let s = gpu_cutout_settings()
+    let bit = 1u32 << (index % 32).to_u32()
+    let word = s.mask[index / 32]
+    if on && word & bit == 0 { s.materials += 1 }
+    if !on && word & bit != 0 { s.materials -= 1 }
+    s.mask[index / 32] = if on { word | bit } else { word & ~bit }
+    gpu_put_cutout_settings(s)
+    true
+}
+
+/// Marks an opted-in model as a prop: standing in the path, it does not hide it
+/// and is left whole near the ground. Returns false for an unknown id.
+pub fn gpu_fx_set_cutout_prop(model_id: u64, on: bool) -> bool needs { GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    m.cutout_prop = if on { 1 } else { 0 }
+    gpu_put_model(gpu_id_slot(model_id), m)
+    true
+}
+
+/// R9: enables occlusion cutout for a persistent static model
+/// (buildings/props). Returns false if the id is not a static model.
+pub fn gpu_fx_set_cutout_model(model_id: u64, on: bool) -> bool needs { GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(model_id) else { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if m.rigid == 0 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    m.cutout = if on { 1 } else { 0 }
+    gpu_put_model(gpu_id_slot(model_id), m)
+    true
 }
 
 /// Enables the fallback fine silhouette (visible only when the player
 /// is hidden behind geometry).
-/// R9: enables occlusion cutout for a persistent static model
-/// (buildings/props). Returns false if the id is not a static model.
-pub fn gpu_fx_set_cutout_model(model_id: u64, on: bool) -> bool needs { GpuHost } {
-    GpuHost.fx_set_cutout_model(model_id, if on { 1u64 } else { 0u64 }) == 1u64
-}
-
 pub fn gpu_fx_set_silhouette_enabled(on: bool) needs { GpuHost } {
-    GpuHost.fx_set_silhouette_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_fx_settings()
+    s.silhouette = if on { 1 } else { 0 }
+    gpu_put_fx_settings(s)
 }
 
 /// Silhouette parameters: world center, half-width/height, color
 /// HDR et alpha.
 pub fn gpu_fx_set_silhouette(center: math.Vec3, half_width: f32, half_height: f32, color: math.Vec3, alpha: f32) needs { GpuHost } {
-    let v: Vec<f32> = Vec.with_capacity<f32>(9u64)
-    v.push(center.x); v.push(center.y); v.push(center.z)
-    v.push(half_width); v.push(half_height)
-    v.push(color.x); v.push(color.y); v.push(color.z)
-    v.push(alpha)
-    GpuHost.fx_set_silhouette(v.view_of())
+    let valid = gpu_finite([center.x, center.y, center.z]) && gpu_positive([half_width, half_height, color.x, color.y, color.z, alpha])
+        && half_width > 0.0 && half_height > 0.0 && alpha <= 1.0
+    if !valid { gpu_set_error(GPU_ERR_BAD_ARG); return }
+    let s = gpu_fx_settings()
+    s.sil_pos = [center.x, center.y, center.z]
+    s.sil_half_width = half_width
+    s.sil_half_height = half_height
+    s.sil_color = [color.x, color.y, color.z]
+    s.sil_alpha = alpha
+    gpu_put_fx_settings(s)
 }
 
-/// FX config info read back on the C side (24 words).
+/// Reads back the FX configuration in effect.
 pub fn gpu_fx_info() -> GpuFxInfo needs { GpuHost } {
-    let out = std.buf.filled<u64>(24u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 24u64)
-    let _ = GpuHost.fx_info(mut sl)
+    let s = gpu_fx_settings()
+    let c = gpu_cutout_settings()
     GpuFxInfo {
-        orthographic: out[0u64],
-        view_dir: math.Vec3.new(
-            std.f32.from_bits(out[8u64].to_u32()),
-            std.f32.from_bits(out[9u64].to_u32()),
-            std.f32.from_bits(out[10u64].to_u32())),
-        near: std.f32.from_bits(out[4u64].to_u32()),
-        far: std.f32.from_bits(out[5u64].to_u32()),
-        soft_distance: std.f32.from_bits(out[6u64].to_u32()),
-        decal_offset: std.f32.from_bits(out[7u64].to_u32()),
-        cutout_enabled: out[1u64],
-        cutout_focus: math.Vec3.new(
-            std.f32.from_bits(out[11u64].to_u32()),
-            std.f32.from_bits(out[12u64].to_u32()),
-            std.f32.from_bits(out[13u64].to_u32())),
-        cutout_radius_px: std.f32.from_bits(out[14u64].to_u32()),
-        cutout_softness_px: std.f32.from_bits(out[15u64].to_u32()),
-        cutout_material_count: out[2u64],
-        silhouette_enabled: out[3u64],
+        orthographic: s.ortho.to_u64(),
+        view_dir: math.Vec3.new(s.view_dir[0], s.view_dir[1], s.view_dir[2]),
+        near: s.near,
+        far: s.far,
+        soft_distance: s.soft_distance,
+        decal_offset: s.decal_offset,
+        cutout_enabled: c.enabled.to_u64(),
+        cutout_focus: math.Vec3.new(c.focus[0], c.focus[1], c.focus[2]),
+        cutout_radius_px: c.radius_px,
+        cutout_softness_px: c.softness_px,
+        cutout_material_count: c.materials.to_u64(),
+        silhouette_enabled: s.silhouette.to_u64(),
     }
 }
 
 /// Stats of the last frame + cumulative overflow (12 u64 words).
 pub fn gpu_fx_stats() -> GpuFxStats needs { GpuHost } {
-    let out = std.buf.filled<u64>(12u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)
-    let _ = GpuHost.fx_stats(mut sl)
+    let s = gpu_stats()
     GpuFxStats {
-        sprite_count: out[0u64],
-        ribbon_count: out[1u64],
-        ribbon_point_count: out[2u64],
-        ribbon_segment_count: out[3u64],
-        decal_count: out[4u64],
-        fx_draws: out[5u64],
-        sprite_draws: out[6u64],
-        ribbon_draws: out[7u64],
-        decal_draws: out[8u64],
-        silhouette_draws: out[9u64],
-        cutout_active: out[10u64],
-        overflow: out[11u64],
+        sprite_count: s.fx_sprites,
+        ribbon_count: s.fx_ribbons,
+        ribbon_point_count: s.fx_ribbon_points,
+        ribbon_segment_count: s.fx_ribbon_segments,
+        decal_count: s.fx_decals,
+        fx_draws: s.fx_draws,
+        sprite_draws: s.fx_sprite_draws,
+        ribbon_draws: s.fx_ribbon_draws,
+        decal_draws: s.fx_decal_draws,
+        silhouette_draws: s.fx_silhouette_draws,
+        cutout_active: s.fx_cutout,
+        overflow: s.fx_overflow,
     }
 }

@@ -1998,6 +1998,16 @@ void *ui_win_hwnd_for_host(uint64_t host) {
 // ALL 58 Unified WindowHost ABI Exports (pkg/ui/ui_host_abi.h)
 // -----------------------------------------------------------------------------
 
+// Engine 3D pre-pass hook, declared by sang/gpu_renderer.c (authoritative
+// signature: uint64_t blood_linux_pre_next(uint64_t host, SangUiLinuxPrePassFn fn, void *ctx)).
+// Arms the wgpu host pre-pass (vendor/ui/win/wgpu_win.c): while armed, the UI
+// pass loads the target instead of clearing it, so the sang 3D pass composites
+// under the UI exactly like on Linux. NULL disarms (sang_gpu_detach).
+uint64_t blood_linux_pre_next(uint64_t host, UiWinPrePass fn, void *ctx) {
+    BORROW_SHELL(s, host);
+    return s && s->gpu && ui_gpu_pre_next(s->gpu, fn, ctx);
+}
+
 // 1. blood_ui_capabilities
 uint64_t blood_ui_capabilities(void) {
     return UI_CAP_WIN_ALL;

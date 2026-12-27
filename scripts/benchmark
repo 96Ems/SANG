@@ -1,0 +1,274 @@
+#!/bin/sh
+# benchmark — build the crowd example in release, run its --bench matrix
+# REP times on the default scene (models shipped with SANG) and, when a mix
+# file is given, on that scene too, then write out/bench/benchmark.md plus
+# out/bench/benchmark.json.
+#
+# Usage: ./scripts/benchmark [REP] [MIXFILE]     (default REP=3)
+#
+# The report records GPU name, driver, CPU, OS, Blood version and git commit
+# (plus a worktree-dirty flag). It never records host names, user names or
+# file paths. GPU times come from real timestamp queries and cover the 3D
+# pre-pass only (no UI pass, no present): they are not displayed frame rates.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+
+REP=${1:-3}
+MIX=${2:-}
+OUT=out/bench
+BIN=out/crowd
+mkdir -p "$OUT"
+
+echo "benchmark: building crowd (release)"
+./scripts/blood build crowd.main --release -o "$BIN"
+
+GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)
+DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || true)
+CPU=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//' || true)
+OS=$(uname -srm 2>/dev/null || true)
+BLOOD_VERSION=$(./scripts/blood --version 2>/dev/null | head -1 || true)
+COMMIT=$(git rev-parse HEAD 2>/dev/null || true)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then DIRTY=yes; else DIRTY=no; fi
+DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)
+
+run=1
+while [ "$run" -le "$REP" ]; do
+    echo "benchmark: default scene run $run of $REP"
+    env -u LD_LIBRARY_PATH "./$BIN" --bench > "$OUT/repro-$run.txt" 2>&1 || true
+    if [ -n "$MIX" ]; then
+        echo "benchmark: mix scene run $run of $REP"
+        env -u LD_LIBRARY_PATH "./$BIN" --bench --mix "$MIX" > "$OUT/mix-$run.txt" 2>&1 || true
+    fi
+    run=$((run + 1))
+done
+
+python3 - "$OUT" "$REP" "$GPU" "$DRIVER" "$CPU" "$OS" "$BLOOD_VERSION" "$COMMIT" "$DATE" "$DIRTY" <<'PYEOF'
+import json, os, sys
+
+out_dir, rep = sys.argv[1], int(sys.argv[2])
+gpu, driver, cpu, os_name, blood_version, commit, date, dirty = sys.argv[3:11]
+
+def parse_run(path):
+    cases = {}
+    notes = []
+    if not os.path.exists(path):
+        return cases, notes
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line.startswith("crowd.bench.case "):
+                kv = {}
+                for tok in line.split():
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        kv[k] = v
+                key = (kv.get("enemies"), kv.get("w"), kv.get("h"))
+                cases[key] = kv
+            elif line.startswith("crowd.bench.note "):
+                notes.append(line)
+    return cases, notes
+
+def fnum(kv, name):
+    v = kv.get(name)
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+def inum(kv, name):
+    v = kv.get(name)
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except ValueError:
+        try:
+            return int(float(v))
+        except ValueError:
+            return None
+
+PASS_KEYS = [
+    "gpu_shadow_p50_ns", "gpu_gbuffer_p50_ns", "gpu_ssao_p50_ns",
+    "gpu_lighting_p50_ns", "gpu_reflect_p50_ns", "gpu_fx_p50_ns",
+    "gpu_bloom_p50_ns", "gpu_composite_p50_ns", "gpu_fxaa_p50_ns",
+    "gpu_upscale_p50_ns",
+]
+
+def build_records(runs):
+    keys = []
+    for cases in runs:
+        for k in cases:
+            if k not in keys:
+                keys.append(k)
+    records = []
+    for k in keys:
+        per_run = [cases.get(k, {}) for cases in runs]
+        first = per_run[0]
+        rec = {
+            "enemies": inum(first, "enemies"),
+            "width": inum(first, "w"),
+            "height": inum(first, "h"),
+            "status": first.get("status", "missing"),
+            "runs": [],
+        }
+        for kv in per_run:
+            row = {
+                "status": kv.get("status"),
+                "samples": inum(kv, "samples"),
+                "fps_p50": fnum(kv, "fps_p50"),
+                "fps_p95": fnum(kv, "fps_p95"),
+                "gpu_total_p50_ns": fnum(kv, "gpu_total_p50_ns"),
+                "gpu_total_p95_ns": fnum(kv, "gpu_total_p95_ns"),
+                "cpu_submit_p50_ns": fnum(kv, "cpu_submit_p50_ns"),
+                "cpu_submit_p95_ns": fnum(kv, "cpu_submit_p95_ns"),
+                "cpu_present_p50_ns": fnum(kv, "cpu_present_p50_ns"),
+                "draws": inum(kv, "draws"),
+                "instances_submitted": inum(kv, "instances_submitted"),
+                "instances_drawn": inum(kv, "instances_drawn"),
+                "triangles_drawn": inum(kv, "triangles_drawn"),
+                "shadow_draws": inum(kv, "shadow_draws"),
+                "shadow_triangles": inum(kv, "shadow_triangles"),
+                "planned": inum(kv, "planned"),
+                "submitted": inum(kv, "submitted"),
+            }
+            for pk in PASS_KEYS:
+                row[pk] = fnum(kv, pk)
+            rec["runs"].append(row)
+        p50s = [r["gpu_total_p50_ns"] for r in rec["runs"] if r["gpu_total_p50_ns"] is not None]
+        if p50s:
+            rec["gpu_total_p50_ns_min"] = min(p50s)
+            rec["gpu_total_p50_ns_max"] = max(p50s)
+            rec["gpu_total_p50_ns_mean"] = sum(p50s) / len(p50s)
+        fps = [r["fps_p50"] for r in rec["runs"] if r["fps_p50"] is not None]
+        if fps:
+            rec["fps_p50_mean"] = sum(fps) / len(fps)
+        records.append(rec)
+    return records
+
+def ms(ns):
+    if ns is None:
+        return "n/a"
+    return "%.3f" % (ns / 1e6)
+
+def scene_table(title, records, rep):
+    lines = []
+    lines.append("### " + title)
+    lines.append("")
+    lines.append("| Enemies | Resolution | Status | Runs | GPU p50 ms (per run) | mean | spread | GPU fps p50 mean | 60 fps | GPU p95 ms mean | CPU submit p50 ms mean | Draws | Triangles |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for rec in records:
+        res = "%dx%d" % (rec["width"], rec["height"]) if rec["width"] else "?"
+        p50s = [r["gpu_total_p50_ns"] for r in rec["runs"] if r["gpu_total_p50_ns"] is not None]
+        p95s = [r["gpu_total_p95_ns"] for r in rec["runs"] if r["gpu_total_p95_ns"] is not None]
+        cpus = [r["cpu_submit_p50_ns"] for r in rec["runs"] if r["cpu_submit_p50_ns"] is not None]
+        fps = [r["fps_p50"] for r in rec["runs"] if r["fps_p50"] is not None]
+        per_run = ", ".join(ms(v) for v in p50s) if p50s else "n/a"
+        mean = ms(sum(p50s) / len(p50s)) if p50s else "n/a"
+        spread = ms(max(p50s) - min(p50s)) if len(p50s) > 1 else "0.000"
+        fpsm = "%.1f" % (sum(fps) / len(fps)) if fps else "n/a"
+        hold = "n/a"
+        if fps and rec["status"] == "ok":
+            hold = "yes" if (sum(fps) / len(fps)) >= 60.0 else "no"
+        p95 = ms(sum(p95s) / len(p95s)) if p95s else "n/a"
+        cpum = ms(sum(cpus) / len(cpus)) if cpus else "n/a"
+        draws = rec["runs"][0].get("draws")
+        tris = rec["runs"][0].get("triangles_drawn")
+        lines.append("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            rec["enemies"], res, rec["status"], len(rec["runs"]), per_run, mean, spread,
+            fpsm, hold, p95, cpum,
+            draws if draws is not None else "n/a",
+            tris if tris is not None else "n/a"))
+    lines.append("")
+    best = {}
+    for rec in records:
+        if rec["status"] != "ok":
+            continue
+        fps = [r["fps_p50"] for r in rec["runs"] if r["fps_p50"] is not None]
+        if not fps or (sum(fps) / len(fps)) < 60.0:
+            continue
+        res = (rec["width"], rec["height"])
+        e = rec["enemies"]
+        if res not in best or e > best[res]:
+            best[res] = e
+    for res in sorted(best.keys()):
+        lines.append("Largest enemy count holding 60 GPU fps at %dx%d: **%d** (mean of p50-derived rates over %d runs)." % (res[0], res[1], best[res], rep))
+    if not best:
+        lines.append("No case holds 60 GPU fps on this machine.")
+    lines.append("")
+    return lines
+
+scenes = {}
+notes_all = []
+for name, prefix in [("default", "repro"), ("mix", "mix")]:
+    runs = []
+    for i in range(1, rep + 1):
+        p = os.path.join(out_dir, "%s-%d.txt" % (prefix, i))
+        if not os.path.exists(p):
+            continue
+        cases, notes = parse_run(p)
+        runs.append(cases)
+        notes_all.extend(notes)
+    if runs:
+        scenes[name] = build_records(runs)
+
+report = {
+    "machine": {
+        "gpu": gpu, "driver": driver, "cpu": cpu, "os": os_name,
+        "blood_version": blood_version, "commit": commit,
+        "date_utc": date, "worktree_dirty": dirty,
+    },
+    "method": {
+        "warmup_frames_ignored": 30,
+        "measured_frames_per_case": 300,
+        "readback": "after each present (synchronous, perturbs pacing)",
+        "gpu_time_scope": "3D pre-pass only, without UI pass or present",
+        "fps_derivation": "1e9 / GPU frame time ns; GPU-bound rate, not displayed fps",
+        "percentile": "nearest-rank over per-frame samples",
+        "case_matrix": "enemies in {20,60,120,250} x {1920x1080, 2560x1440}",
+    },
+    "scenes": scenes,
+    "notes": sorted(set(notes_all)),
+}
+
+with open(os.path.join(out_dir, "benchmark.json"), "w") as f:
+    json.dump(report, f, indent=2)
+    f.write("\n")
+
+lines = []
+lines.append("# Crowd benchmark")
+lines.append("")
+lines.append("Machine: GPU %s (driver %s), CPU %s, OS %s" % (gpu, driver, cpu, os_name))
+lines.append("Blood: %s — commit %s%s — %s" % (blood_version, commit, " (worktree dirty)" if dirty == "yes" else "", date))
+lines.append("")
+lines.append("GPU times are real timestamp queries over the 3D pre-pass only (no UI")
+lines.append("pass, no present). They are not displayed frame rates; fps values derive")
+lines.append("from GPU frame times (1e9 / ns) and describe GPU-bound rate only.")
+lines.append("Warmup frames are ignored; each case measures 300 frames with a")
+lines.append("synchronous readback after each present (documented pacing cost).")
+lines.append("fps_p95 derives from the p95 frame time (slow tail).")
+lines.append("")
+titles = {"default": "Scene: default (models shipped with SANG)", "mix": "Scene: mix file (production models, not shipped)"}
+for name in ["default", "mix"]:
+    if name in scenes:
+        lines.extend(scene_table(titles[name], scenes[name], rep))
+if report["notes"]:
+    lines.append("Notes emitted by the bench:")
+    lines.append("")
+    for n in report["notes"]:
+        lines.append("- " + n)
+    lines.append("")
+
+with open(os.path.join(out_dir, "benchmark.md"), "w") as f:
+    f.write("\n".join(lines) + "\n")
+
+print("benchmark: wrote %s and %s (%d scenes)" % (
+    os.path.join(out_dir, "benchmark.md"),
+    os.path.join(out_dir, "benchmark.json"),
+    len(scenes)))
+PYEOF
+
+echo "benchmark: done — see $OUT/benchmark.md and $OUT/benchmark.json"

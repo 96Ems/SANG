@@ -28,8 +28,6 @@ module documents in this directory.
 - AudioWave (enum)
 - AudioTone (struct)
 - AudioClip (struct)
-- AudioVoice (struct)
-- AudioThrottle (struct)
 - AudioEngine (struct)
 - audio_engine_new (fn)
 - AudioEngine (fn)
@@ -42,7 +40,6 @@ module documents in this directory.
 - audio_mix_into (fn)
 - audio_reverb_mono (fn)
 - audio_loop_wrap (fn)
-- audio_limit (fn)
 - AudioEngine (fn)
 - AudioEngine (fn)
 - AudioEngine (fn)
@@ -55,6 +52,30 @@ module documents in this directory.
 - AudioEngine (fn)
 - AudioEngine (fn)
 - audio_wav_bytes (fn)
+- audio_write_wav (fn)
+
+## Audio Mix — audio_mix.blood
+
+- AUDIO_MAX_RELEASES (const)
+- AudioVoice (struct)
+- AudioThrottle (struct)
+- AudioMix (struct)
+- audio_limit (fn)
+
+## Audio Rt — audio_rt.blood
+
+- AudioEvent (struct)
+- AudioClipRef (struct)
+- AudioRtIo (struct)
+- AudioRt (struct)
+- AudioAdapt (struct)
+- AudioAdapt.latency_us (fn)
+- AudioAdapt.miss (fn)
+- AudioAdapt.tick (fn)
+- sang_audio_rt_size (fn)
+- sang_audio_rt_init (fn)
+- sang_audio_rt_block (fn)
+- sang_audio_rt_feedback (fn)
 
 ## Aura Fx — aura_fx.blood
 
@@ -72,6 +93,28 @@ module documents in this directory.
 - fx_ground_ring (fn)
 - fx_ground_line (fn)
 
+## Body contact — body_contact.blood
+
+- BODY_REACH_MARGIN (const)
+- BODY_REACH_SAFE (const)
+- BODY_EPS (const)
+- BODY_MAX_SOLE_PITCH (const)
+- BodyStatus (enum)
+- BodyError (enum)
+- Limb (struct)
+- LimbSolution (struct)
+- BodyRig (struct)
+- BodyScratch (struct)
+- FootContact (struct)
+- FeetSolution (struct)
+- HandSolution (struct)
+- body_rig (fn)
+- body_scratch (fn)
+- limb_lengths (fn)
+- limb_ik (fn)
+- limb_solve (fn)
+- feet_solve (fn)
+- hand_solve (fn)
 ## Camera — camera.blood
 
 - Camera (struct)
@@ -230,6 +273,15 @@ module documents in this directory.
 - glb_pose_clip_named_at (fn)
 - glb_skin (fn)
 
+## Glb Dress — glb_dress.blood
+
+- glb_find_node (fn)
+- glb_dress_joint_map (fn)
+- glb_dress_palette (fn)
+- glb_dress_piece_palette (fn)
+- glb_dress_without_node (fn)
+- glb_dress_set_material (fn)
+
 ## Glb Render — glb_render.blood
 
 - load_model_result (fn)
@@ -381,6 +433,10 @@ module documents in this directory.
 - gpu_env_info (fn)
 - gpu_env_debug_read (fn)
 
+## Gpu Frame — gpu_frame.blood
+
+- gpu_render_window (fn)
+
 ## Gpu Fx — gpu_fx.blood
 
 - FX_SHAPE_HALO (const)
@@ -416,10 +472,6 @@ module documents in this directory.
 - fx_shape_alpha (fn)
 - fx_decal_alpha (fn)
 - fx_silhouette_alpha (fn)
-- fx_bayer_threshold (fn)
-- fx_cutout_threshold (fn)
-- fx_cutout_coverage (fn)
-- fx_cutout_discard (fn)
 - gpu_fx_submit_sprites (fn)
 - gpu_fx_submit_ribbon (fn)
 - gpu_fx_submit_decals (fn)
@@ -428,7 +480,10 @@ module documents in this directory.
 - gpu_fx_set_soft_distance (fn)
 - gpu_fx_set_decal_offset (fn)
 - gpu_fx_set_cutout_enabled (fn)
+- FX_CUTOUT_PATH_SIZE (const)
 - gpu_fx_set_cutout (fn)
+- gpu_fx_set_cutout_path (fn)
+- gpu_fx_set_cutout_prop (fn)
 - gpu_fx_set_cutout_material (fn)
 - gpu_fx_set_cutout_model (fn)
 - gpu_fx_set_silhouette_enabled (fn)
@@ -582,7 +637,7 @@ module documents in this directory.
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)
 
-## Gpu Tex — gpu_tex.blood
+## Tex Image — tex_image.blood
 
 - GPU_TEX_OK (const)
 - GPU_TEX_ERR_ARG (const)
@@ -604,6 +659,9 @@ module documents in this directory.
 - gpu_tex_mip_next_dims (fn)
 - gpu_tex_generate_mip (fn)
 - gpu_tex_generate_mip_chain (fn)
+
+## Gpu Tex — gpu_tex.blood
+
 - GPU_ERR_TEX (const)
 - GPU_ERR_TEX_SLOTS (const)
 - GPU_ERR_TEX_STATE (const)
@@ -802,6 +860,36 @@ module documents in this directory.
 - proc_grid_run (fn)
 - proc_grid_variants (fn)
 
+## Solids — solids.blood
+
+- SOLIDS_GRID_CELLS (const)
+- SOLIDS_GRID_MAX_CELLS (const)
+- SOLIDS_TOUCH_EPS (const)
+- SOLIDS_SWEEP_ITERATIONS (const)
+- SolidBox (struct)
+- SolidContact (struct)
+- SolidHit (struct)
+- SolidWorld (struct)
+- SolidsScratch (struct)
+- solid_box (fn)
+- solid_ground_height (fn)
+- sphere_solid_contact (fn)
+- capsule_solid_contact (fn)
+- sweep_sphere_solid (fn)
+- ray_solid (fn)
+- solids_world_new (fn)
+- solids_world_new_bounds (fn)
+- solids_scratch (fn)
+- add_solid (fn)
+- solid_at (fn)
+- solids_count (fn)
+- clear_solids (fn)
+- ground_height_at (fn)
+- sphere_contact_world (fn)
+- capsule_contact_world (fn)
+- push_sphere_out (fn)
+- sweep_sphere_world (fn)
+- raycast_world (fn)
 ## Wav — wav.blood
 
 - WAV_ERR_IO (const)
@@ -826,4 +914,63 @@ module documents in this directory.
 
 ---
 
-Total: 684 public items.
+Total: 869 public items.
+## Weapon contact — weapon_contact.blood
+
+- WEAPON_SEARCH_STEPS (const)
+- WEAPON_CLEAR_MARGIN (const)
+- WEAPON_REFINE_STEPS (const)
+- WeaponMode (enum)
+- WeaponRig (struct)
+- WeaponState (struct)
+- WeaponSolution (struct)
+- weapon_state_new (fn)
+- weapon_state_step (fn)
+- weapon_solve (fn)
+
+---
+
+## Measured rig points — rig_points.blood
+
+- RP_SOLE_BAND (const)
+- RP_EDGE_BAND (const)
+- RP_SOLE_SCAN_MAX (const)
+- FootMeshPoints (struct)
+- PalmMeshPoint (struct)
+- foot_mesh_points (fn)
+- palm_mesh_point (fn)
+
+## Debris — debris.blood
+
+- DEBRIS_CAP (const)
+- DEBRIS_DT (const)
+- DEBRIS_RESTITUTION (const)
+- DEBRIS_RESTITUTION_MIN (const)
+- DEBRIS_FRICTION (const)
+- DEBRIS_CORNER_RADIUS (const)
+- DEBRIS_MAX_CORRECTION (const)
+- DEBRIS_CORRECTION_SLOP (const)
+- DEBRIS_SLEEP_TIME (const)
+- DEBRIS_REST_LIN (const)
+- DEBRIS_REST_ANG (const)
+- DEBRIS_REST_DEPTH (const)
+- DEBRIS_SETTLE_LIN (const)
+- DEBRIS_SETTLE_ANG (const)
+- DEBRIS_SETTLE_DAMP (const)
+- DEBRIS_LIFE (const)
+- DEBRIS_FADE_TIME (const)
+- DEBRIS_DENSITY (const)
+- DEBRIS_SPAWN_SPIN (const)
+- DEBRIS_SUBSTEP_MAX (const)
+- DEBRIS_SUBSTEP_LEN (const)
+- DEBRIS_CONTACT_ITER (const)
+- DebrisBody (struct)
+- DebrisWorld (struct)
+- debris_world_new (fn)
+- debris_spawn (fn)
+- debris_step (fn)
+- debris_active_count (fn)
+- debris_body (fn)
+- debris_matrix (fn)
+- debris_fade (fn)
+
