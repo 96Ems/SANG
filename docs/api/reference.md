@@ -273,6 +273,15 @@ module documents in this directory.
 - glb_pose_clip_named_at (fn)
 - glb_skin (fn)
 
+## Glb Dress — glb_dress.blood
+
+- glb_find_node (fn)
+- glb_dress_joint_map (fn)
+- glb_dress_palette (fn)
+- glb_dress_piece_palette (fn)
+- glb_dress_without_node (fn)
+- glb_dress_set_material (fn)
+
 ## Glb Render — glb_render.blood
 
 - load_model_result (fn)
