@@ -49,3 +49,50 @@ returns a top above from_y + SOLIDS_TOUCH_EPS (no roof climbing); the grid
 clamps out-of-bounds coordinates to the edge cells, so far boxes stay
 reachable. Every world query is validated against a brute-force linear
 scan on 2000 fixed-seed cases (sang/solids_tests.blood).
+
+## Limb IK and body contact — body_contact.blood
+
+Visual posing of rigged scenes: two-bone IK transposed from the validated
+asset-pipeline solver, feet planted on the ground, hands pushed out of
+walls. Pure CPU: reads a GlbPose, writes a GlbPose; never touches the
+simulation. The hinge axis cross(u, pole) is common to both bones; the
+reach is clamped to [|la - lb| + BODY_REACH_MARGIN, BODY_REACH_SAFE *
+(la + lb)]; degenerate inputs (zero-length bone, target on the root,
+pole parallel to the reach) take deterministic fallbacks — no NaN.
+Pose writes apply world-space deltas to whole subtrees, so every
+descendant (half nodes included) follows, and the joint palette is
+recomputed for the affected joints only. Hot paths take reusable
+scratch buffers (pass with mut): no allocation per call.
+
+| Item | Signature |
+|---|---|
+| Constants | BODY_REACH_MARGIN = 0.03, BODY_REACH_SAFE = 0.995, BODY_EPS = 1e-6, BODY_MAX_SOLE_PITCH = 30 degrees |
+| BodyStatus | enum Copy: Ok, Clamped, Degenerate |
+| BodyError | enum Copy: IndexOutOfRange, PoseSizeMismatch, MultiParent |
+| Limb | struct Copy { upper, mid, end: u64, rest_pole: Vec3 } — node indices + model-space rest hinge reference |
+| LimbSolution | struct Copy { status, end, mid: Vec3, upper_rotation, mid_rotation: Quat, bend_rad: f32 } |
+| BodyRig | cached hierarchy + bind pose, built once per scene |
+| BodyScratch | reusable buffers for the pose writes |
+| FootContact | struct Copy { limb, sole_local, heel_local, toe_local: Vec3, pole: Vec3, weight: f32 } |
+| FeetSolution | struct Copy { pelvis_drop: f32, planted: u64, residual: f32 } |
+| HandSolution | struct Copy { status, pushed: bool, correction: Vec3, residual: f32 } |
+| body_rig | (scene: GlbRiggedScene, bind: GlbPose) -> BodyRig fails { BodyError } |
+| body_scratch | (rig: BodyRig) -> BodyScratch |
+| limb_lengths | (rig, limb) -> (f32, f32) fails { BodyError } — rest lengths from the bind pose |
+| limb_ik | (rig, pose, limb, target: Vec3, pole: Vec3) -> LimbSolution fails { BodyError } — read-only solve |
+| limb_solve | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>) -> LimbSolution fails { BodyError } — writes the pose, updates descendants |
+| feet_solve | (rig, mut scratch, mut pose, world: SolidWorld, feet: [FootContact], pelvis: u64, max_drop, step_up, aerial_height, smooth, prev_drop: f32) -> FeetSolution fails { BodyError } |
+| hand_solve | (rig, mut scratch, mut pose, world, mut solids_scratch, limb, hand_local: Vec3, radius: f32, pole: Vec3) -> HandSolution fails { BodyError } |
+
+feet_solve plants each weighted foot on the ground under it, lowers the
+pelvis by the shortfall of the lowest foot (bounded by max_drop, smoothed
+from prev_drop), and pitches the sole along the ground slope (bounded to
+BODY_MAX_SOLE_PITCH). The plant weight fades to 0 with the foot height
+above the ground (aerial_height): a foot in aerial phase is never glued.
+On flat ground with feet already planted and no drop, the pose is left
+strictly unchanged (bit for bit). hand_solve moves the limb target out
+along the contact normal when the hand sphere penetrates a solid, and
+leaves a clear hand untouched. The IK is validated against the Python
+reference solver on 500 exported cases (max deviation 4e-7) and against
+5000 seeded random cases for bone lengths (1e-4), bend side and
+continuity (1 cm target move rotates no bone more than 12 degrees).

@@ -72,6 +72,28 @@ module documents in this directory.
 - fx_ground_ring (fn)
 - fx_ground_line (fn)
 
+## Body contact — body_contact.blood
+
+- BODY_REACH_MARGIN (const)
+- BODY_REACH_SAFE (const)
+- BODY_EPS (const)
+- BODY_MAX_SOLE_PITCH (const)
+- BodyStatus (enum)
+- BodyError (enum)
+- Limb (struct)
+- LimbSolution (struct)
+- BodyRig (struct)
+- BodyScratch (struct)
+- FootContact (struct)
+- FeetSolution (struct)
+- HandSolution (struct)
+- body_rig (fn)
+- body_scratch (fn)
+- limb_lengths (fn)
+- limb_ik (fn)
+- limb_solve (fn)
+- feet_solve (fn)
+- hand_solve (fn)
 ## Camera — camera.blood
 
 - Camera (struct)
