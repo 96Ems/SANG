@@ -1,0 +1,1059 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_wgsl_post — shaders of the post passes: bloom, SSAO, composite, FXAA, upscale.
+//
+// Each constant is a chunk; `gpu_shader` (gpu_host.blood) joins chunks into a
+// module. WGSL does not care about the order of declarations.
+// ============================================================================
+
+/// WGSL R5 — HDR bloom (DISABLED by default). Single module for the passes
+/// offscreen (bright / separable blur 9 taps / downsample box 2×2). The direction
+/// H/V and the half/quarter scale are distinct ENTRY POINTS: the queue
+/// writes are ordered BEFORE the command buffer submission, so we cannot
+/// rewrite a uniform between two passes of the same encoder. Exact mirror
+/// of the pure maths sang::gpu_bloom (soft-knee threshold, blur weights) — tested
+/// against independent Python values in sang/gpu_bloom_tests.blood.
+const WGSL_BLOOM: str = r"
+struct BloomFrame {
+    params: vec4<f32>,  // threshold, knee, intensity, enabled
+    params2: vec4<f32>,  // weight_half, weight_quarter, full_w, full_h
+    params3: vec4<f32>,  // half_w, half_h, quarter_w, quarter_h
+    params4: vec4<f32>,  // half_radius, quarter_radius, pad, pad
+};
+@group(0) @binding(0) var<uniform> bl: BloomFrame;
+@group(1) @binding(0) var src: texture_2d<f32>;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+// Soft-knee threshold — EXACT MIRROR of sang::gpu_bloom_soft_knee:
+//   soft = clamp(b − seuil + knee, 0, 2·knee)² / (4·knee + 1e-5)
+//   contribution = clamp(max(soft, b − seuil) / max(b, 1e-4), 0, 1)
+// b and knee bounded to >= 0 (identical guards on the Blood side).
+fn bloom_soft_knee(b_in: f32, threshold: f32, knee_in: f32) -> f32 {
+    let b = max(b_in, 0.0);
+    let knee = max(knee_in, 0.0);
+    var soft = clamp(b - threshold + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee + 0.00001);
+    let contrib = max(soft, b - threshold) / max(b, 0.0001);
+    return clamp(contrib, 0.0, 1.0);
+}
+// BRIGHT pass (half-resolution target, full-resolution hdr_color source):
+// brightness = max channel (preserves the tint by scaling).
+@fragment
+fn fs_bright(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dst_dims = vec2<f32>(bl.params3.x, bl.params3.y);
+    let src_dims = vec2<f32>(bl.params2.z, bl.params2.w);
+    let uv = (vec2<f32>(fc.x, fc.y) + vec2<f32>(0.5, 0.5)) / dst_dims;
+    let maxc = vec2<i32>(src_dims) - vec2<i32>(1, 1);
+    let scoord = clamp(vec2<i32>(floor(uv * src_dims)), vec2<i32>(0, 0), maxc);
+    let c = textureLoad(src, scoord, 0);
+    let brightness = max(c.r, max(c.g, c.b));
+    let contrib = bloom_soft_knee(brightness, bl.params.x, bl.params.y);
+    return vec4<f32>(c.rgb * contrib, 1.0);
+}
+// Separable gaussian blur 9 taps (classic weights, sum = 1) — MIRROR of
+// sang::gpu_bloom_convolve9. textureLoad + clamp at edges: NO sampler
+// (also works on the RGBA32Float fallback which is not filterable).
+fn blur9(coord: vec2<i32>, dims: vec2<i32>, step: vec2<i32>) -> vec3<f32> {
+    var w = array<f32, 5>(0.2270270270, 0.1945945946, 0.1216216216, 0.0540540541, 0.0162162162);
+    let maxc = dims - vec2<i32>(1, 1);
+    var sum = textureLoad(src, coord, 0).rgb * w[0];
+    for (var i = 1; i < 5; i = i + 1) {
+        let off = step * i;
+        let wp = clamp(coord + off, vec2<i32>(0, 0), maxc);
+        let wm = clamp(coord - off, vec2<i32>(0, 0), maxc);
+        sum = sum + (textureLoad(src, wp, 0).rgb + textureLoad(src, wm, 0).rgb) * w[i];
+    }
+    return sum;
+}
+// FOUR blur entry points: direction (H/V) × scale (half/quarter).
+// dims and radius read in the frame uniform (ONE write per frame).
+@fragment
+fn fs_blur_h_half(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(bl.params3.x), i32(bl.params3.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    let r = i32(bl.params4.x);
+    return vec4<f32>(blur9(coord, dims, vec2<i32>(r, 0)), 1.0);
+}
+@fragment
+fn fs_blur_v_half(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(bl.params3.x), i32(bl.params3.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    let r = i32(bl.params4.x);
+    return vec4<f32>(blur9(coord, dims, vec2<i32>(0, r)), 1.0);
+}
+@fragment
+fn fs_blur_h_quarter(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(bl.params3.z), i32(bl.params3.w));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    let r = i32(bl.params4.y);
+    return vec4<f32>(blur9(coord, dims, vec2<i32>(r, 0)), 1.0);
+}
+@fragment
+fn fs_blur_v_quarter(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(bl.params3.z), i32(bl.params3.w));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    let r = i32(bl.params4.y);
+    return vec4<f32>(blur9(coord, dims, vec2<i32>(0, r)), 1.0);
+}
+// Downsample half → quarter: 2×2 box bounded at edges (textureLoad, no
+// sampler). The source is the BLURRED result of the half scale (pyramid).
+@fragment
+fn fs_downsample(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dst_dims = vec2<f32>(bl.params3.z, bl.params3.w);
+    let src_dims = vec2<f32>(bl.params3.x, bl.params3.y);
+    let uv = (vec2<f32>(fc.x, fc.y) + vec2<f32>(0.5, 0.5)) / dst_dims;
+    let maxc = vec2<i32>(src_dims) - vec2<i32>(1, 1);
+    let base = clamp(vec2<i32>(floor(uv * src_dims)), vec2<i32>(0, 0), maxc);
+    let c00 = textureLoad(src, base, 0).rgb;
+    let c10 = textureLoad(src, clamp(base + vec2<i32>(1, 0), vec2<i32>(0, 0), maxc), 0).rgb;
+    let c01 = textureLoad(src, clamp(base + vec2<i32>(0, 1), vec2<i32>(0, 0), maxc), 0).rgb;
+    let c11 = textureLoad(src, clamp(base + vec2<i32>(1, 1), vec2<i32>(0, 0), maxc), 0).rgb;
+    return vec4<f32>((c00 + c10 + c01 + c11) * 0.25, 1.0);
+}
+"
+
+/// WGSL R5 — composite + glow (SEPARATE module from the original R3A composite, which
+/// stays intact for the bloom off path — byte-to-byte no-regression). USED
+/// ONLY when bloom is active AND the debug view FINAL (selection of the
+/// pipeline on the pre-pass side): the debug views keep the R3A pipeline (they
+/// bypass tonemap AND bloom). The glow is added BEFORE exposure/tonemap:
+/// col = hdr + (glow_half×weight_half + glow_quarter×weight_quarter) × intensity —
+/// EXACT mirror of sang::gpu_bloom_combine. Groups: 0 = deferred uniform
+/// (reused), 1 = hdr_color + G-buffer (reused), 2 = bloom (uniform +
+/// the TWO blurred scales).
+const WGSL_COMPOSITE_BLOOM: str = r"
+struct DefParams {
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    ambient: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+};
+struct BloomFrame {
+    params: vec4<f32>,
+    params2: vec4<f32>,
+    params3: vec4<f32>,
+    params4: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> def: DefParams;
+@group(1) @binding(0) var hdr_color: texture_2d<f32>;
+@group(2) @binding(0) var<uniform> bl: BloomFrame;
+@group(2) @binding(1) var bloom_half: texture_2d<f32>;
+@group(2) @binding(2) var bloom_quarter: texture_2d<f32>;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn clamp01(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+fn aces_fit(x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    let num = x * (2.51 * x + 0.03);
+    let den = x * (2.43 * x + 0.59) + 0.14;
+    return clamp01(num / den);
+}
+@fragment
+fn fs_composite_bloom(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(def.params2.x), i32(def.params2.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let hdr = textureLoad(hdr_color, coord, 0);
+    let full = vec2<f32>(bl.params2.z, bl.params2.w);
+    let uv = (vec2<f32>(fc.x, fc.y) + vec2<f32>(0.5, 0.5)) / full;
+    let half_dims = vec2<f32>(bl.params3.x, bl.params3.y);
+    let quart_dims = vec2<f32>(bl.params3.z, bl.params3.w);
+    let hmax = vec2<i32>(half_dims) - vec2<i32>(1, 1);
+    let qmax = vec2<i32>(quart_dims) - vec2<i32>(1, 1);
+    let hcoord = clamp(vec2<i32>(floor(uv * half_dims)), vec2<i32>(0, 0), hmax);
+    let qcoord = clamp(vec2<i32>(floor(uv * quart_dims)), vec2<i32>(0, 0), qmax);
+    let glow = textureLoad(bloom_half, hcoord, 0).rgb * bl.params2.x
+             + textureLoad(bloom_quarter, qcoord, 0).rgb * bl.params2.y;
+    let col = hdr.rgb + glow * bl.params.z;
+    let exposed = col * def.params.x;
+    return vec4<f32>(aces_fit(exposed.r), aces_fit(exposed.g), aces_fit(exposed.b), 1.0);
+}
+"
+
+/// R8 — WGSL: half-resolution SSAO 12 spiral samples + noise rotation (world, ortho or explicit perspective) + 3×3 bilateral blur sensitive to depth.
+const WGSL_SSAO: str = r"
+struct SsaoFrame {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+    params3: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> sp: SsaoFrame;
+@group(1) @binding(0) var src_tex: texture_2d<f32>;
+@group(1) @binding(1) var depth_tex: texture_depth_2d;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+const SSAO_SPIRAL = array<vec3<f32>, 8>(vec3<f32>(0.250000, 0.000000, 0.968246), vec3<f32>(-0.319290, 0.292496, 0.901388), vec3<f32>(0.048872, -0.556877, 0.829156), vec3<f32>(0.402444, 0.524918, 0.750000), vec3<f32>(-0.738535, -0.130636, 0.661438), vec3<f32>(0.699605, -0.445031, 0.559017), vec3<f32>(-0.234004, 0.870484, 0.433013), vec3<f32>(-0.446271, -0.859268, 0.250000));
+fn ssao_norm(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    if (l > 0.0) { return v / l; }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+fn ssao_hash(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let a = fract(q.x * 12.9898 + q.y * 78.233);
+    let b = fract(q.y * 39.346 + q.x * 11.135);
+    return fract(a * 13.17 + b * 7.91);
+}
+fn ssao_depth_linear(z: f32) -> f32 {
+    let n = sp.params.w;
+    let f = sp.params2.x;
+    if (sp.params2.y > 0.5) { return n + z * (f - n); }
+    let den = f - z * (f - n);
+    return (n * f) / max(den, 0.000001);
+}
+fn ssao_full_of(hc: vec2<i32>) -> vec2<i32> {
+    let fwd = vec2<i32>(i32(sp.params2.z), i32(sp.params2.w));
+    return clamp(hc * 2 + vec2<i32>(1, 1), vec2<i32>(0, 0), fwd - vec2<i32>(1, 1));
+}
+@fragment
+fn fs_ssao(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let hw = i32(sp.params3.x);
+    let hh = i32(sp.params3.y);
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= hw || coord.y >= hh) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    let full_w = i32(sp.params2.z);
+    let full_h = i32(sp.params2.w);
+    let full = ssao_full_of(coord);
+    let depth = textureLoad(depth_tex, full, 0);
+    if (depth >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+    let g0 = gbuf_unpack(textureLoad(src_tex, full, 0));
+    let n = ssao_norm(g0.xyz);
+    if (dot(n, n) < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+    let uv = vec2<f32>((f32(full.x) + 0.5) / f32(full_w), (f32(full.y) + 0.5) / f32(full_h));
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let wp4 = sp.inv_view_proj * ndc;
+    let wp = wp4.xyz / wp4.w;
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.99);
+    let tx = ssao_norm(cross(up, n));
+    let ty = cross(n, tx);
+    let rot = ssao_hash(vec2<f32>(f32(coord.x), f32(coord.y))) * 6.2831853;
+    let cr = cos(rot);
+    let sr = sin(rot);
+    let radius = max(sp.params.x, 0.0001);
+    let bias = max(sp.params.y, 0.0);
+    let fw = vec2<f32>(f32(full_w), f32(full_h));
+    let fw_i = vec2<i32>(full_w, full_h);
+    let scene_lin = ssao_depth_linear(depth);
+    let zn = sp.params.w;
+    let zf = sp.params2.x;
+    let v0 = sp.view_proj[0].xyz;
+    let v1 = sp.view_proj[1].xyz;
+    let v2 = sp.view_proj[2].xyz;
+    let v3 = sp.view_proj[3].xyz;
+    let clip_wp = sp.view_proj * vec4<f32>(wp, 1.0);
+    var slope = zf - zn;
+    if (sp.params2.y < 0.5) {
+        slope = scene_lin * scene_lin * (zf - zn) / max(zn * zf, 0.000001);
+    }
+    var occ = 0.0;
+    if (sp.params2.y > 0.5) {
+    {
+        let sp3 = SSAO_SPIRAL[0];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.2031250);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[1];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.3093750);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[2];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.4156250);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[3];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.5218750);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[4];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.6281250);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[5];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.7343750);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[6];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.8406250);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[7];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.9468750);
+        let sndc = vec3<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off));
+        let cw_ok = true;
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    } else {
+    {
+        let sp3 = SSAO_SPIRAL[0];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.2031250);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[1];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.3093750);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[2];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.4156250);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[3];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.5218750);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[4];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.6281250);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[5];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.7343750);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[6];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.8406250);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    {
+        let sp3 = SSAO_SPIRAL[7];
+        let rx = sp3.x * cr - sp3.y * sr;
+        let ry = sp3.x * sr + sp3.y * cr;
+        let dir_w = tx * rx + ty * ry + n * sp3.z;
+        let off = dir_w * (radius * 0.9468750);
+        let clip = vec4<f32>(clip_wp.x + dot(v0, off), clip_wp.y + dot(v1, off), clip_wp.z + dot(v2, off), clip_wp.w + dot(v3, off));
+        let cw_ok = clip.w > 0.00001;
+        let sndc = clip.xyz / max(clip.w, 0.00001);
+        let suv = vec2<f32>(sndc.x * 0.5 + 0.5, 0.5 - sndc.y * 0.5);
+        let scoord = clamp(vec2<i32>(floor(suv * fw)), vec2<i32>(0, 0), fw_i - vec2<i32>(1, 1));
+        let sdepth = textureLoad(depth_tex, scoord, 0);
+        let inb = cw_ok && sndc.z >= 0.0 && sndc.z <= 1.0 && suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && sdepth < 1.0;
+        let dlt = (sndc.z - sdepth) * slope;
+        let wgt = clamp(1.0 - (dlt - bias) / (radius * 1.5), 0.0, 1.0);
+        occ = occ + select(0.0, wgt, inb && dlt > bias);
+    }
+    }
+    let ao = clamp(1.0 - (occ / 8.0) * max(sp.params.z, 0.0), 0.0, 1.0);
+    return vec4<f32>(ao, ao, ao, 1.0);
+}
+@fragment
+fn fs_ssao_blur(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let hw = i32(sp.params3.x);
+    let hh = i32(sp.params3.y);
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= hw || coord.y >= hh) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    let cfd = textureLoad(depth_tex, ssao_full_of(coord), 0);
+    if (cfd >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+    let center_d = ssao_depth_linear(cfd);
+    let zn = sp.params.w;
+    let zf = sp.params2.x;
+    var slope = zf - zn;
+    if (sp.params2.y < 0.5) {
+        slope = center_d * center_d * (zf - zn) / max(zn * zf, 0.000001);
+    }
+    let radius = max(sp.params.x, 0.0001);
+    let sigma = max(radius * 0.15, 0.002);
+    var sum = textureLoad(src_tex, coord, 0).r * 2.0;
+    var wsum = 2.0;
+    let c1 = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0, 0), vec2<i32>(hw - 1, hh - 1));
+    let c2 = clamp(coord + vec2<i32>(-1, 0), vec2<i32>(0, 0), vec2<i32>(hw - 1, hh - 1));
+    let c3 = clamp(coord + vec2<i32>(0, 1), vec2<i32>(0, 0), vec2<i32>(hw - 1, hh - 1));
+    let c4 = clamp(coord + vec2<i32>(0, -1), vec2<i32>(0, 0), vec2<i32>(hw - 1, hh - 1));
+    let f1 = textureLoad(depth_tex, ssao_full_of(c1), 0);
+    let f2 = textureLoad(depth_tex, ssao_full_of(c2), 0);
+    let f3 = textureLoad(depth_tex, ssao_full_of(c3), 0);
+    let f4 = textureLoad(depth_tex, ssao_full_of(c4), 0);
+    let x1 = abs(f1 - cfd) * slope / sigma;
+    let x2 = abs(f2 - cfd) * slope / sigma;
+    let x3 = abs(f3 - cfd) * slope / sigma;
+    let x4 = abs(f4 - cfd) * slope / sigma;
+    let w1 = select(0.0, 1.0 / (1.0 + x1 * x1), f1 < 1.0);
+    let w2 = select(0.0, 1.0 / (1.0 + x2 * x2), f2 < 1.0);
+    let w3 = select(0.0, 1.0 / (1.0 + x3 * x3), f3 < 1.0);
+    let w4 = select(0.0, 1.0 / (1.0 + x4 * x4), f4 < 1.0);
+    let a1 = textureLoad(src_tex, c1, 0).r;
+    let a2 = textureLoad(src_tex, c2, 0).r;
+    let a3 = textureLoad(src_tex, c3, 0).r;
+    let a4 = textureLoad(src_tex, c4, 0).r;
+    let ao = (sum + a1 * w1 + a2 * w2 + a3 * w3 + a4 * w4) / max(2.0 + w1 + w2 + w3 + w4, 0.0001);
+    return vec4<f32>(ao, ao, ao, 1.0);
+}
+"
+
+/// R8 — WGSL: extended composite (classic or pyramid bloom, ACES, grading contrast/saturation/shadow-highlight tints/vignette, dithering) + all R3A/R4A debug views.
+const WGSL_COMPOSITE_EXT: str = r"
+struct DefParams {
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    ambient: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+};
+struct PostParams {
+    params: vec4<f32>,          // x contraste, y saturation, z vignette, w dither
+    shadows_tint: vec4<f32>,    // rgb, w grade
+    highlights_tint: vec4<f32>, // rgb, w pad
+    bloom: vec4<f32>,           // x intensity, y weight_a, z weight_b, w mode
+    fxaa: vec4<f32>,            // x threshold, y subpix, z active, w pad
+    dither: vec4<f32>,          // x force
+    dims: vec4<f32>,            // x w, y h, z 1/w, w 1/h
+};
+@group(0) @binding(0) var<uniform> def: DefParams;
+@group(1) @binding(0) var hdr_color: texture_2d<f32>;
+@group(1) @binding(1) var gb0: texture_2d<f32>;
+@group(1) @binding(2) var gb1: texture_2d<f32>;
+@group(1) @binding(3) var gb2: texture_2d<f32>;
+@group(1) @binding(4) var gb_depth: texture_depth_2d;
+@group(3) @binding(0) var<uniform> post: PostParams;
+@group(3) @binding(1) var bloom_a: texture_2d<f32>;
+@group(3) @binding(2) var bloom_b: texture_2d<f32>;
+@group(3) @binding(3) var bloom_samp: sampler;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn clamp01(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+fn aces_fit(x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    let num = x * (2.51 * x + 0.03);
+    let den = x * (2.43 * x + 0.59) + 0.14;
+    return clamp01(num / den);
+}
+// Same mid tones and shoulder as the ACES fit, 1.5 times more light in the
+// deep shadows (mirror of hdr_filmic_fit).
+fn filmic_fit(x: vec3<f32>) -> vec3<f32> {
+    let v = max(x, vec3<f32>(0.0));
+    return clamp(v * (2.51 * v + 0.14) / (v * (2.43 * v + 0.67) + 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn post_hash12(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let a = fract(q.x * 12.9898 + q.y * 78.233);
+    let b = fract(q.y * 39.346 + q.x * 11.135);
+    return fract(a * 13.17 + b * 7.91);
+}
+fn post_lin_to_srgb(x_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    if (x <= 0.0031308) { return x * 12.92; }
+    return 1.055 * pow(x, 0.4166667) - 0.055;
+}
+fn post_srgb_to_lin(x_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    if (x <= 0.04045) { return x / 12.92; }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+fn post_dither(c: vec3<f32>, pixel: vec2<f32>, strength: f32) -> vec3<f32> {
+    let n1 = post_hash12(pixel);
+    let n2 = post_hash12(pixel + vec2<f32>(17.0, 31.0));
+    let d = (n1 + n2 - 1.0) * (0.5 / 255.0) * max(strength, 0.0);
+    let sr = clamp(post_lin_to_srgb(c.r) + d, 0.0, 1.0);
+    let sg = clamp(post_lin_to_srgb(c.g) + d, 0.0, 1.0);
+    let sb = clamp(post_lin_to_srgb(c.b) + d, 0.0, 1.0);
+    return vec3<f32>(post_srgb_to_lin(sr), post_srgb_to_lin(sg), post_srgb_to_lin(sb));
+}
+@fragment
+fn fs_composite_ext(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(def.params2.x), i32(def.params2.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let debug_view = u32(def.params.z);
+    if (debug_view == 1u) {
+        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+        return vec4<f32>(g0.xyz * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+    if (debug_view == 2u) {
+        let g1 = textureLoad(gb1, coord, 0);
+        return vec4<f32>(g1.rgb, 1.0);
+    }
+    if (debug_view == 3u) {
+        let z = textureLoad(gb_depth, coord, 0);
+        let n = def.params2.z;
+        let f = def.params2.w;
+        let lin = (n * f) / max(f - z * (f - n), 1e-6);
+        return vec4<f32>(vec3<f32>(clamp01(lin / f)), 1.0);
+    }
+    if (debug_view == 7u) {
+        let z = textureLoad(gb_depth, coord, 0);
+        let n = def.params2.z;
+        let f = def.params2.w;
+        let lin = n + z * (f - n);
+        return vec4<f32>(vec3<f32>(clamp01(lin / f)), 1.0);
+    }
+    if (debug_view == 4u) {
+        let g2 = textureLoad(gb2, coord, 0);
+        return vec4<f32>(g2.rgb * 0.25, 1.0);
+    }
+    if (debug_view == 5u) {
+        let g1 = textureLoad(gb1, coord, 0);
+        return vec4<f32>(vec3<f32>(g1.a), 1.0);
+    }
+    if (debug_view == 6u) {
+        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+        return vec4<f32>(vec3<f32>(g0.a), 1.0);
+    }
+    if (debug_view == 8u) {
+        if (sh.params.w < 0.5) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        let size = sh.params2.w;
+        let suv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);
+        let scoord = vec2<i32>(i32(suv.x * size), i32(suv.y * size));
+        let d = textureLoad(shadow_map, scoord, 0);
+        let sn = sh.params2.x;
+        let sf = sh.params2.y;
+        let lin = sn + d * (sf - sn);
+        return vec4<f32>(vec3<f32>(clamp01(lin / sf)), 1.0);
+    }
+    if (debug_view == 9u) {
+        if (sh.params.w < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+        let depth = textureLoad(gb_depth, coord, 0);
+        if (depth >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+        let uv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);
+        let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+        let wp4 = def.inv_view_proj * ndc;
+        let wp = wp4.xyz / wp4.w;
+        let vis = shadow_visibility(wp, shadow_norm(g0.xyz));
+        return vec4<f32>(vec3<f32>(vis), 1.0);
+    }
+    let hdr = textureLoad(hdr_color, coord, 0);
+    var col = hdr.rgb;
+    let full = vec2<f32>(post.dims.x, post.dims.y);
+    let uv = fc.xy / full;
+    if (post.bloom.w > 0.5) {
+        if (post.bloom.w > 1.5) {
+            let g = textureSampleLevel(bloom_a, bloom_samp, uv, 0.0).rgb;
+            col = col + g * post.bloom.x;
+        } else {
+            let hw = max(i32(post.dims.x) / 2, 1);
+            let hh = max(i32(post.dims.y) / 2, 1);
+            let qw = max(i32(post.dims.x) / 4, 1);
+            let qh = max(i32(post.dims.y) / 4, 1);
+            let hcoord = clamp(vec2<i32>(floor(uv * vec2<f32>(f32(hw), f32(hh)))),
+                               vec2<i32>(0, 0), vec2<i32>(hw - 1, hh - 1));
+            let qcoord = clamp(vec2<i32>(floor(uv * vec2<f32>(f32(qw), f32(qh)))),
+                               vec2<i32>(0, 0), vec2<i32>(qw - 1, qh - 1));
+            let glow = textureLoad(bloom_a, hcoord, 0).rgb * post.bloom.y
+                     + textureLoad(bloom_b, qcoord, 0).rgb * post.bloom.z;
+            col = col + glow * post.bloom.x;
+        }
+    }
+    let exposed = col * def.params.x;
+    var ldr = vec3<f32>(aces_fit(exposed.r), aces_fit(exposed.g), aces_fit(exposed.b));
+    if (post.dither.y > 0.5) {
+        // Applied to the luminance: lifted shadows keep their hue.
+        let l = vec3<f32>(dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        ldr = ldr * (filmic_fit(l).x / max(aces_fit(l.x), 0.00001));
+    }
+    if (post.shadows_tint.w > 0.5) {
+        ldr = (ldr - vec3<f32>(0.5)) * post.params.x + vec3<f32>(0.5);
+        let luma = dot(ldr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        ldr = mix(vec3<f32>(luma), ldr, post.params.y);
+        let l2 = clamp(dot(ldr, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        let ws = (1.0 - l2) * (1.0 - l2);
+        let wh = l2 * l2;
+        ldr = ldr + post.shadows_tint.rgb * ws + post.highlights_tint.rgb * wh;
+        if (post.params.z > 0.0) {
+            let d2 = length(uv - vec2<f32>(0.5, 0.5)) * 1.41421356;
+            let vg = 1.0 - clamp(post.params.z, 0.0, 1.0) * smoothstep(0.35, 1.0, d2);
+            ldr = ldr * max(vg, 0.0);
+        }
+        ldr = clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (post.params.w > 0.5 && post.fxaa.z < 0.5) {
+        ldr = post_dither(ldr, fc.xy, post.dither.x);
+    }
+    return vec4<f32>(ldr, 1.0);
+}
+"
+
+/// R8 — WGSL: FXAA (luma sqrt, 5 taps + directional search + subpix blend) + final dithering.
+const WGSL_FXAA: str = r"
+struct PostParams {
+    params: vec4<f32>,
+    shadows_tint: vec4<f32>,
+    highlights_tint: vec4<f32>,
+    bloom: vec4<f32>,
+    fxaa: vec4<f32>,
+    dither: vec4<f32>,
+    dims: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> post: PostParams;
+@group(1) @binding(0) var ldr_tex: texture_2d<f32>;
+@group(1) @binding(1) var ldr_samp: sampler;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn post_hash12(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let a = fract(q.x * 12.9898 + q.y * 78.233);
+    let b = fract(q.y * 39.346 + q.x * 11.135);
+    return fract(a * 13.17 + b * 7.91);
+}
+fn post_lin_to_srgb(x_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    if (x <= 0.0031308) { return x * 12.92; }
+    return 1.055 * pow(x, 0.4166667) - 0.055;
+}
+fn post_srgb_to_lin(x_in: f32) -> f32 {
+    let x = clamp(x_in, 0.0, 1.0);
+    if (x <= 0.04045) { return x / 12.92; }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+fn post_dither(c: vec3<f32>, pixel: vec2<f32>, strength: f32) -> vec3<f32> {
+    let n1 = post_hash12(pixel);
+    let n2 = post_hash12(pixel + vec2<f32>(17.0, 31.0));
+    let d = (n1 + n2 - 1.0) * (0.5 / 255.0) * max(strength, 0.0);
+    let sr = clamp(post_lin_to_srgb(c.r) + d, 0.0, 1.0);
+    let sg = clamp(post_lin_to_srgb(c.g) + d, 0.0, 1.0);
+    let sb = clamp(post_lin_to_srgb(c.b) + d, 0.0, 1.0);
+    return vec3<f32>(post_srgb_to_lin(sr), post_srgb_to_lin(sg), post_srgb_to_lin(sb));
+}
+fn fxaa_luma(c: vec3<f32>) -> f32 {
+    let s = vec3<f32>(sqrt(max(c.r, 0.0)), sqrt(max(c.g, 0.0)), sqrt(max(c.b, 0.0)));
+    return dot(s, vec3<f32>(0.299, 0.587, 0.114));
+}
+@fragment
+fn fs_fxaa(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || f32(coord.x) >= post.dims.x || f32(coord.y) >= post.dims.y) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let inv = vec2<f32>(post.dims.z, post.dims.w);
+    let uv = fc.xy * inv;
+    let rgbM = textureSampleLevel(ldr_tex, ldr_samp, uv, 0.0).rgb;
+    let lumaM = fxaa_luma(rgbM);
+    let rgbNW = textureSampleLevel(ldr_tex, ldr_samp, uv + vec2<f32>(-1.0, -1.0) * inv, 0.0).rgb;
+    let rgbNE = textureSampleLevel(ldr_tex, ldr_samp, uv + vec2<f32>(1.0, -1.0) * inv, 0.0).rgb;
+    let rgbSW = textureSampleLevel(ldr_tex, ldr_samp, uv + vec2<f32>(-1.0, 1.0) * inv, 0.0).rgb;
+    let rgbSE = textureSampleLevel(ldr_tex, ldr_samp, uv + vec2<f32>(1.0, 1.0) * inv, 0.0).rgb;
+    let lumaNW = fxaa_luma(rgbNW);
+    let lumaNE = fxaa_luma(rgbNE);
+    let lumaSW = fxaa_luma(rgbSW);
+    let lumaSE = fxaa_luma(rgbSE);
+    let lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    let lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    var col = rgbM;
+    let edge_th = max(post.fxaa.x, 0.0001);
+    if ((lumaMax - lumaMin) >= edge_th) {
+        let dir0 = vec2<f32>(
+            -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+            (lumaNW + lumaSW) - (lumaNE + lumaSE),
+        );
+        let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.125), 0.0078125);
+        let rcp = 1.0 / (min(abs(dir0.x), abs(dir0.y)) + dirReduce);
+        let dir = clamp(dir0 * rcp, vec2<f32>(-8.0, -8.0), vec2<f32>(8.0, 8.0)) * inv;
+        let rgbA = 0.5 * (
+            textureSampleLevel(ldr_tex, ldr_samp, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+            textureSampleLevel(ldr_tex, ldr_samp, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
+        );
+        let rgbB = rgbA * 0.5 + 0.25 * (
+            textureSampleLevel(ldr_tex, ldr_samp, uv + dir * -0.5, 0.0).rgb +
+            textureSampleLevel(ldr_tex, ldr_samp, uv + dir * 0.5, 0.0).rgb
+        );
+        let lumaB = fxaa_luma(rgbB);
+        if (lumaB < lumaMin || lumaB > lumaMax) { col = rgbA; } else { col = rgbB; }
+        let sp = clamp(post.fxaa.y, 0.0, 1.0);
+        if (sp > 0.0) {
+            let avg = (rgbNW + rgbNE + rgbSW + rgbSE + rgbM) * 0.2;
+            col = mix(col, avg, sp * 0.35);
+        }
+    }
+    if (post.params.w > 0.5) {
+        col = post_dither(col, fc.xy, post.dither.x);
+    }
+    return vec4<f32>(col, 1.0);
+}
+"
+
+/// R8 — WGSL: 5-level pyramid bloom — prefilter/downsample 13 taps + additive 3×3 upsample (provided linear sampler, filterable RGBA16Float format).
+const WGSL_BLOOM_PYR: str = r"
+struct BloomPyr {
+    params: vec4<f32>, // x threshold, y knee, z radius, w pad
+};
+@group(0) @binding(0) var<uniform> bp: BloomPyr;
+@group(1) @binding(0) var src_tex: texture_2d<f32>;
+@group(1) @binding(1) var base_tex: texture_2d<f32>;
+@group(1) @binding(2) var lin_samp: sampler;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn bp_soft_knee(b_in: f32, threshold: f32, knee_in: f32) -> f32 {
+    let b = max(b_in, 0.0);
+    let knee = max(knee_in, 0.0);
+    var soft = clamp(b - threshold + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee + 0.00001);
+    let contrib = max(soft, b - threshold) / max(b, 0.0001);
+    return clamp(contrib, 0.0, 1.0);
+}
+fn bp_bright(c: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
+    let b = max(c.r, max(c.g, c.b));
+    return c * bp_soft_knee(b, threshold, knee);
+}
+fn bp_tap(uv: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(src_tex, lin_samp, uv, 0.0).rgb;
+}
+fn bp_down13(uv: vec2<f32>, t: vec2<f32>) -> vec3<f32> {
+    let A = bp_tap(uv + vec2<f32>(-2.0, -2.0) * t);
+    let B = bp_tap(uv + vec2<f32>(0.0, -2.0) * t);
+    let C = bp_tap(uv + vec2<f32>(2.0, -2.0) * t);
+    let D = bp_tap(uv + vec2<f32>(-2.0, 0.0) * t);
+    let E = bp_tap(uv);
+    let F = bp_tap(uv + vec2<f32>(2.0, 0.0) * t);
+    let G = bp_tap(uv + vec2<f32>(-2.0, 2.0) * t);
+    let H = bp_tap(uv + vec2<f32>(0.0, 2.0) * t);
+    let I = bp_tap(uv + vec2<f32>(2.0, 2.0) * t);
+    let J = bp_tap(uv + vec2<f32>(-1.0, -1.0) * t);
+    let K = bp_tap(uv + vec2<f32>(1.0, -1.0) * t);
+    let L = bp_tap(uv + vec2<f32>(-1.0, 1.0) * t);
+    let M = bp_tap(uv + vec2<f32>(1.0, 1.0) * t);
+    return E * 0.125 + (A + C + G + I) * 0.03125 + (B + D + F + H) * 0.0625 + (J + K + L + M) * 0.125;
+}
+@fragment
+fn fs_prefilter(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let src_dims = vec2<f32>(textureDimensions(src_tex, 0));
+    let dst_dims = max(floor(src_dims * 0.5), vec2<f32>(1.0, 1.0));
+    let uv = fc.xy / dst_dims;
+    let t = (vec2<f32>(1.0, 1.0) / src_dims) * max(bp.params.z, 0.01);
+    let col = bp_down13(uv, t);
+    return vec4<f32>(bp_bright(col, bp.params.x, bp.params.y), 1.0);
+}
+@fragment
+fn fs_down(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let src_dims = vec2<f32>(textureDimensions(src_tex, 0));
+    let dst_dims = max(floor(src_dims * 0.5), vec2<f32>(1.0, 1.0));
+    let uv = fc.xy / dst_dims;
+    let t = (vec2<f32>(1.0, 1.0) / src_dims) * max(bp.params.z, 0.01);
+    return vec4<f32>(bp_down13(uv, t), 1.0);
+}
+@fragment
+fn fs_up(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dst_dims = vec2<f32>(textureDimensions(base_tex, 0));
+    let src_dims = vec2<f32>(textureDimensions(src_tex, 0));
+    let uv = fc.xy / dst_dims;
+    let rad = max(bp.params.z, 0.01);
+    let t = (vec2<f32>(1.0, 1.0) / src_dims) * rad;
+    var g = vec3<f32>(0.0, 0.0, 0.0);
+    if (abs(rad - 1.0) < 0.001) {
+        let h = t * 0.5;
+        let c00 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(-h.x, -h.y), 0.0).rgb;
+        let c10 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(h.x, -h.y), 0.0).rgb;
+        let c01 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(-h.x, h.y), 0.0).rgb;
+        let c11 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(h.x, h.y), 0.0).rgb;
+        g = (c00 + c10 + c01 + c11) * 0.25;
+    } else {
+        let c00 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(-t.x, -t.y), 0.0).rgb;
+        let c10 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(0.0, -t.y), 0.0).rgb;
+        let c20 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(t.x, -t.y), 0.0).rgb;
+        let c01 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(-t.x, 0.0), 0.0).rgb;
+        let c11 = textureSampleLevel(src_tex, lin_samp, uv, 0.0).rgb;
+        let c21 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(t.x, 0.0), 0.0).rgb;
+        let c02 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(-t.x, t.y), 0.0).rgb;
+        let c12 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(0.0, t.y), 0.0).rgb;
+        let c22 = textureSampleLevel(src_tex, lin_samp, uv + vec2<f32>(t.x, t.y), 0.0).rgb;
+        g = (c00 + c20 + c02 + c22 + 2.0 * (c10 + c01 + c21 + c12) + 4.0 * c11) / 16.0;
+    }
+    let base = textureSampleLevel(base_tex, lin_samp, uv, 0.0).rgb;
+    return vec4<f32>(base + g, 1.0);
+}
+"
+
+const WGSL_DOWN_SAMPLE: str = r"
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var o: VOut;
+    o.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    o.uv = vec2<f32>(p[vi].x * 0.5 + 0.5, 0.5 - p[vi].y * 0.5);
+    return o;
+}
+@fragment
+fn fs_downsample(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return textureSampleLevel(src, samp, uv, 0.0);
+}
+@fragment
+fn fs_downsample_sharp(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(src));
+    let tx = 1.0 / dims;
+    let c = textureSampleLevel(src, samp, uv, 0.0);
+    let n = textureSampleLevel(src, samp, uv + vec2<f32>(0.0, -tx.y), 0.0)
+        + textureSampleLevel(src, samp, uv + vec2<f32>(0.0, tx.y), 0.0)
+        + textureSampleLevel(src, samp, uv + vec2<f32>(-tx.x, 0.0), 0.0)
+        + textureSampleLevel(src, samp, uv + vec2<f32>(tx.x, 0.0), 0.0);
+    return clamp(c * 1.36 - n * 0.09, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+@fragment
+fn fs_upscale_bicubic(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(src));
+    let tx = 1.0 / dims;
+    let pos = uv * dims - vec2<f32>(0.5, 0.5);
+    let base = floor(pos);
+    let f = pos - base;
+    var wx = array<f32, 4>(
+        f.x * (-0.5 + f.x * (1.0 - 0.5 * f.x)),
+        f.x * f.x * (1.5 * f.x - 2.5) + 1.0,
+        f.x * (0.5 + f.x * (2.0 - 1.5 * f.x)),
+        f.x * f.x * (0.5 * f.x - 0.5));
+    var wy = array<f32, 4>(
+        f.y * (-0.5 + f.y * (1.0 - 0.5 * f.y)),
+        f.y * f.y * (1.5 * f.y - 2.5) + 1.0,
+        f.y * (0.5 + f.y * (2.0 - 1.5 * f.y)),
+        f.y * f.y * (0.5 * f.y - 0.5));
+    let lo = tx * 0.5;
+    let hi = vec2<f32>(1.0, 1.0) - tx * 0.5;
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var j = 0; j < 4; j = j + 1) {
+        for (var i = 0; i < 4; i = i + 1) {
+            let off = vec2<f32>(f32(i) - 1.0, f32(j) - 1.0);
+            let suv = clamp((base + off + vec2<f32>(0.5, 0.5)) * tx, lo, hi);
+            acc = acc + textureSampleLevel(src, samp, suv, 0.0) * (wx[i] * wy[j]);
+        }
+    }
+    return acc;
+}
+"

@@ -39,6 +39,7 @@ not guarantee backward compatibility before 1.0.
   public items are documented and no French text remains.
 
 ### Changed
+<<<<<<< ours
 - Textures are decoded in Blood (`tex_image.blood`, vendored `image` package):
   `gpu_textures.c`, libpng, libjpeg and zlib are gone. Same bytes, faster
   decoding and mipmaps, no system library to install. `gpu_tex_probe`,
@@ -56,6 +57,19 @@ not guarantee backward compatibility before 1.0.
   `engine.mix.voices`, and so on). `AudioHost.write_wav` is replaced by
   `audio_write_wav`, `AudioHost.dump_wav` by `dump_frames`/`dump_read`, and
   `AudioHost.adapt_probe` by `AudioAdapt`.
+=======
+- The renderer is written in Blood. `gpu_rhi.c`, about 900 lines, replaces
+  `gpu_renderer.c` and `gpu_surface.h`: it creates GPU objects and replays the
+  command buffers that Blood records. Shaders, passes, culling, batching and
+  uploads are in `gpu_*.blood`. The public API is unchanged.
+- Culled instances are no longer uploaded, so `bytes_frame` counts the instances
+  drawn.
+- The window hook sits behind `gpu_window.h`, as the audio output does behind
+  `audio_device.h`; `gpu_window_none.c` and `audio_device_none.c` are the starting
+  point of a port.
+- A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
+  models.
+>>>>>>> theirs
 
 ## 0.1.0
 

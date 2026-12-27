@@ -3,7 +3,7 @@
 GPU-side skeletal animation with batched instanced draws, legacy
 single-primitive models, and persistent static meshes.
 
-## GPU skinning + instancing — `gpu_skin.blood`, `gpu_renderer.c`
+## GPU skinning + instancing — `gpu_skin.blood`, `gpu_models.blood`, `gpu_geometry.blood`
 
 Moves skinning out of the hot frame and batches instance waves: primitives
 of a rigged scene are **merged into vertex/index buffers with per-vertex
@@ -20,7 +20,7 @@ Architecture: **vertex pulling in storage** — the vertex shader reads
 vertices from a storage buffer indexed by `@builtin(vertex_index)`; no
 vertex buffer or attribute layout. Layout is the WGSL struct `SkinVertex`
 (**96 bytes, explicit padding — never `array<vec3>` in storage**, WGSL
-stride 16 vs 12 in C), shared with the readback compute. The WGSL
+stride 16 vs 12 in host memory), shared with the readback compute. The WGSL
 skinning function is a **single source text** inserted into render and
 compute modules: it cannot diverge. Storage buffers per stage: VS reads
 verts+palette+instances (3 storage + 1 uniform), FS reads materials
@@ -70,7 +70,7 @@ let st = sang.gpu_draw_stats()                   // last frame counters
 | Item | Signature |
 |---|---|
 | `gpu_model_build` | `(scene: GlbRiggedScene) -> GpuModelData fails { GlbError }` — **pure**: concatenates bind-pose vertices (joints/weights as-is), indices **copied in order** (no winding reversal) and rebased, materials deduplicated by value; fails `.BadJointIndex` if a >0-weight influence references a joint outside `skin_joints` (at weight <= 0 the index is not validated, like CPU) |
-| `gpu_upload_model` | `(data: GpuModelData) -> u64` — generational model_id `((generation << 8) \| (slot+1))`: a stale id is **refused** after free + reupload of the same slot; 0 on error (6 = no more slots, 2 = invalid argument) |
+| `gpu_upload_model` | `(data: GpuModelData) -> u64` — generational model_id `((generation << 16) \| (slot+1))`: a stale id is **refused** after free + reupload of the same slot; 0 on error (6 = no more slots, 2 = invalid argument) |
 | `gpu_free_model` | `(model_id: u64) -> bool` — frees CPU copies + GPU buffers; false if unknown/stale id (error 7) |
 | `gpu_submit_instance` | `(model_id, model: math.Mat4, tint: ui.Color, palette: [math.Mat4]) -> bool` — **per-instance** palette (`palette_base` in the instance); errors 9 (size != joint_count), 8 (budget 256 instances/model or 16384 matrices) |
 | `gpu_draw_stats` | `() -> GpuDrawStats` |
@@ -87,9 +87,9 @@ Proof that only VP+instances+palettes are uploaded per frame: frame
 uniform 128 bytes **iff an R1 or R2 draw occurs**; R1 uploads (materials
 48 B/each + vertices 36 B/each + indices 4 B/each) **iff an R1 draw
 occurs** — no R1 bytes (not even the 48 B default material) on a 100% R2
-frame; R2: palettes 64 B x `palette_count` + instances 96 B x
-`instance_count` per model. Pure R2 frame with N instances of a
-J-joint model: `bytes_frame = 128 + N*96 + N*J*64`. `bytes_static` =
+frame; R2: palettes 64 B x `palette_count` + instances 144 B x
+the instances drawn, culled ones excluded. Pure R2 frame with N instances of a
+J-joint model: `bytes_frame = 128 + N*144 + N*J*64`. `bytes_static` =
 one-time upload (vertices*96 + indices*4 + materials*48), constant
 between frames.
 
@@ -146,7 +146,7 @@ let _ = sang.gpu_submit_static_instance(model_id, sang.model_matrix(tr), tr.tint
 | `gpu_submit_static_instance` | `(model_id, model: math.Mat4, tint: ui.Color) -> bool` — no palette; budget 256 instances/model; explicit refusal if model is not static (2) or budget exceeded (8) |
 
 **Exact static `bytes_frame` formula**: 128 (frame uniform, if a draw
-occurs) + N*96 (instances) and **no palette or geometry bytes**;
+occurs) + N*144 (instances drawn, culled ones excluded) and **no palette or geometry bytes**;
 `bytes_static` = vertices*96 + indices*4 + materials*48, constant between
 frames. One draw per static model, even for N instances. Static models
 are freed by `gpu_free_model` and `gpu_reset()`; they remain opaque and
