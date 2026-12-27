@@ -60,19 +60,15 @@ jobs:
           # exits 53 (low byte of 0xC0000135 STATUS_DLL_NOT_FOUND; to confirm by this run).
           # Put the DLL directory on the job PATH so the loader finds it everywhere.
           Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE/sang/.ci-wgpu/lib"
-          # Diagnostic measure: also place wgpu_native.dll in System32 (admin runner) so
-          # every child process finds it regardless of PATH inheritance; remove once the
-          # exit-53 root cause is identified.
-          Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll" "$env:SystemRoot/System32/" -Force -ErrorAction SilentlyContinue
           $bs = [char]92
           $wgpuPath = ($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", $bs
           "wgpu PATH entry: $wgpuPath"
           # wgpu dx12 backend loads dxcompiler.dll at runtime for shader compilation
           # (string confirmed in the PE); the wgpu zip does not ship it. Copy it and
           # dxil.dll from the Windows SDK into the directory already on PATH.
-          $dxc = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxcompiler.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($dxc) { Copy-Item $dxc.FullName "sang/.ci-wgpu/lib/" -Force; "dxcompiler: $($dxc.FullName)" } else { "dxcompiler.dll not found under Windows Kits" }
-          $dxil = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxil.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $dxc = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxcompiler.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if ($dxc) { Copy-Item $dxc.FullName "sang/.ci-wgpu/lib/" -Force; "dxcompiler: $($dxc.FullName)" } else { "dxcompiler.dll (x64) not found under Windows Kits" }
+          $dxil = Get-ChildItem "C:/Program Files (x86)/Windows Kits" -Recurse -Filter "dxil.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
           if ($dxil) { Copy-Item $dxil.FullName "sang/.ci-wgpu/lib/" -Force }
 
       - name: Put LLVM (clang, lld-link) on PATH
@@ -103,14 +99,25 @@ jobs:
           Remove-Item "logs/test-sang.log","logs/test-sang-err.log" -ErrorAction SilentlyContinue
           $proc = Start-Process -FilePath "blood" -ArgumentList "test","--release","sang","--show-output" -NoNewWindow -PassThru -RedirectStandardOutput "logs/test-sang.log" -RedirectStandardError "logs/test-sang-err.log"
           $found = @{}
-          while (-not $proc.HasExited -and $found.Count -lt 6) {
+          $probes = 0
+          while (-not $proc.HasExited) {
             Start-Sleep -Milliseconds 300
-            Get-ChildItem "$env:TEMP" -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match "k2-test" } |
+            Get-ChildItem "$env:TEMP" -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like ".k2-test*" } |
               ForEach-Object {
-                if (-not $found.ContainsKey($_.FullName)) {
-                  $found[$_.FullName] = $_
-                  try { Copy-Item $_.FullName ("logs/probe-{0}.exe" -f $found.Count) -Force -ErrorAction Stop } catch { }
+                $dir = $_.FullName
+                if (-not $found.ContainsKey($dir)) {
+                  $found[$dir] = $true
+                  try {
+                    Copy-Item "sang/.ci-wgpu/lib/wgpu_native.dll" $dir -Force -ErrorAction Stop
+                    if (Test-Path "sang/.ci-wgpu/lib/dxcompiler.dll") { Copy-Item "sang/.ci-wgpu/lib/dxcompiler.dll" $dir -Force -ErrorAction Stop }
+                  } catch { }
+                  Get-ChildItem $dir -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
+                    if ($probes -lt 6) {
+                      $probes++
+                      try { Copy-Item $_.FullName ("logs/probe-{0}.exe" -f $probes) -Force -ErrorAction Stop } catch { }
+                    }
+                  }
                 }
               }
           }
@@ -123,6 +130,11 @@ jobs:
         continue-on-error: true
         run: |
           "PATH= $env:PATH"
+          "CWD= $(Get-Location)"
+          foreach ($dll in @("wgpu_native.dll","VCRUNTIME140.dll","d3d12.dll","DWrite.dll","dbghelp.dll")) {
+            $w = where.exe $dll 2>&1 | Out-String
+            "where $dll => $($w.Trim())"
+          }
           $llvm = "C:/Program Files/LLVM/bin/llvm-readobj.exe"
           if (-not (Test-Path $llvm)) { "llvm-readobj not found"; exit 0 }
           $dirs = ($env:PATH -split ";") + "$env:SystemRoot/System32"
