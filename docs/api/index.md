@@ -9,6 +9,7 @@ documented here.
 | Module | File | Description |
 |---|---|---|
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, procedural terrain and surfaces |
+| Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
 | Input & Debug | [input.md](input.md) | Native mouse, picking, interaction, metrics |
 | Assets & Animation | [assets.md](assets.md) | glTF 2.0 loader, clips, skinning, triangle submission, instance transforms |

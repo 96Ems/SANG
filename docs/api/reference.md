@@ -93,6 +93,28 @@ module documents in this directory.
 - fx_ground_ring (fn)
 - fx_ground_line (fn)
 
+## Body contact — body_contact.blood
+
+- BODY_REACH_MARGIN (const)
+- BODY_REACH_SAFE (const)
+- BODY_EPS (const)
+- BODY_MAX_SOLE_PITCH (const)
+- BodyStatus (enum)
+- BodyError (enum)
+- Limb (struct)
+- LimbSolution (struct)
+- BodyRig (struct)
+- BodyScratch (struct)
+- FootContact (struct)
+- FeetSolution (struct)
+- HandSolution (struct)
+- body_rig (fn)
+- body_scratch (fn)
+- limb_lengths (fn)
+- limb_ik (fn)
+- limb_solve (fn)
+- feet_solve (fn)
+- hand_solve (fn)
 ## Camera — camera.blood
 
 - Camera (struct)
@@ -829,6 +851,36 @@ module documents in this directory.
 - proc_grid_run (fn)
 - proc_grid_variants (fn)
 
+## Solids — solids.blood
+
+- SOLIDS_GRID_CELLS (const)
+- SOLIDS_GRID_MAX_CELLS (const)
+- SOLIDS_TOUCH_EPS (const)
+- SOLIDS_SWEEP_ITERATIONS (const)
+- SolidBox (struct)
+- SolidContact (struct)
+- SolidHit (struct)
+- SolidWorld (struct)
+- SolidsScratch (struct)
+- solid_box (fn)
+- solid_ground_height (fn)
+- sphere_solid_contact (fn)
+- capsule_solid_contact (fn)
+- sweep_sphere_solid (fn)
+- ray_solid (fn)
+- solids_world_new (fn)
+- solids_world_new_bounds (fn)
+- solids_scratch (fn)
+- add_solid (fn)
+- solid_at (fn)
+- solids_count (fn)
+- clear_solids (fn)
+- ground_height_at (fn)
+- sphere_contact_world (fn)
+- capsule_contact_world (fn)
+- push_sphere_out (fn)
+- sweep_sphere_world (fn)
+- raycast_world (fn)
 ## Wav — wav.blood
 
 - WAV_ERR_IO (const)
@@ -854,3 +906,14 @@ module documents in this directory.
 ---
 
 Total: 684 public items.
+## Weapon contact — weapon_contact.blood
+
+- WEAPON_SEARCH_STEPS (const)
+- WEAPON_CLEAR_MARGIN (const)
+- WeaponMode (enum)
+- WeaponRig (struct)
+- WeaponState (struct)
+- WeaponSolution (struct)
+- weapon_state_new (fn)
+- weapon_state_step (fn)
+- weapon_solve (fn)
