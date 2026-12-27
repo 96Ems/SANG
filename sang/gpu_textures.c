@@ -30,14 +30,35 @@
 //     averaged directly (already linear) with the same rounding.
 
 #include <math.h>
-#include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+// Windows has no system libpng/libjpeg: decode with stb_image instead
+// (public domain / MIT dual license, vendored at third-party/stb_image.h,
+// pinned commit 21866938dc8288aec83f31bb02e655a0d3847cd7, SHA-256
+// dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020).
+// Only the PNG and JPEG decoders are compiled in. Same decoded contract:
+// RGBA8 out, sRGB bytes as stored in the file. Byte-parity with the
+// libpng/libjpeg reference is checked by the texture test lot.
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_NO_BMP
+#define STBI_NO_PSD
+#define STBI_NO_TGA
+#define STBI_NO_GIF
+#define STBI_NO_HDR
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#define STBI_NO_LINEAR
+#include "stb_image.h"
+#else
+#include <setjmp.h>
 #include <png.h>
 #include <jpeglib.h>
+#endif
 
 // Return codes (0 = success) — documented in docs/API.md.
 #define SANG_TEX_OK 0u
@@ -145,6 +166,7 @@ uint64_t sang_gpu_tex_probe(const uint8_t *bytes, uint64_t len, uint64_t *out_in
     return SANG_TEX_OK;
 }
 
+#if !defined(_WIN32)
 // libjpeg error handler: longjmp instead of exit() (never silent
 // process exit from a library).
 struct SangJpegErr {
@@ -156,9 +178,35 @@ static void sang_jpeg_error_exit(j_common_ptr cinfo) {
     struct SangJpegErr *err = (struct SangJpegErr *)cinfo->err;
     longjmp(err->jb, 1);
 }
+#endif
+
+#if defined(_WIN32)
+// stb_image backend (Windows): same contract as the libpng/libjpeg path —
+// RGBA8 out, sRGB bytes as stored, explicit error codes, dimensions
+// re-checked against the probe. stbi_load_from_memory takes an int length.
+static uint64_t sang_tex_decode_stb(const uint8_t *bytes, uint64_t len, uint8_t *out_rgba, uint64_t cap,
+                                    uint32_t w, uint32_t h, uint64_t err) {
+    uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
+    if (cap < need) return SANG_TEX_ERR_CAP;
+    if (len > (uint64_t)0x7FFFFFFF) return SANG_TEX_ERR_ARG;
+    int sw = 0, sh = 0, sn = 0;
+    stbi_uc *decoded = stbi_load_from_memory(bytes, (int)len, &sw, &sh, &sn, 4);
+    if (!decoded) return err;
+    if (sw != (int)w || sh != (int)h || sw <= 0 || sh <= 0) {
+        stbi_image_free(decoded);
+        return SANG_TEX_ERR_DIM;
+    }
+    memcpy(out_rgba, decoded, (size_t)need);
+    stbi_image_free(decoded);
+    return SANG_TEX_OK;
+}
+#endif
 
 static uint64_t sang_tex_decode_png(const uint8_t *bytes, uint64_t len, uint8_t *out_rgba, uint64_t cap,
                                     uint32_t w, uint32_t h) {
+#if defined(_WIN32)
+    return sang_tex_decode_stb(bytes, len, out_rgba, cap, w, h, SANG_TEX_ERR_PNG);
+#else
     png_image img;
     memset(&img, 0, sizeof(img));
     img.version = PNG_IMAGE_VERSION;
@@ -178,12 +226,16 @@ static uint64_t sang_tex_decode_png(const uint8_t *bytes, uint64_t len, uint8_t 
     }
     png_image_free(&img);
     return SANG_TEX_OK;
+#endif
 }
 
 static uint64_t sang_tex_decode_jpeg(const uint8_t *bytes, uint64_t len, uint8_t *out_rgba, uint64_t cap,
                                      uint32_t w, uint32_t h) {
     uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
     if (cap < need) return SANG_TEX_ERR_CAP;
+#if defined(_WIN32)
+    return sang_tex_decode_stb(bytes, len, out_rgba, cap, w, h, SANG_TEX_ERR_JPEG);
+#else
     struct jpeg_decompress_struct cinfo;
     struct SangJpegErr jerr;
     memset(&cinfo, 0, sizeof(cinfo));
@@ -265,6 +317,7 @@ static uint64_t sang_tex_decode_jpeg(const uint8_t *bytes, uint64_t len, uint8_t
     }
     jpeg_destroy_decompress(&cinfo);
     return SANG_TEX_OK;
+#endif
 }
 
 // Decodes a PNG or JPEG image (detected by magic) to RGBA8.
