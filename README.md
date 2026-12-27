@@ -1,5 +1,15 @@
 # SANG
 
+![A golden cyborg facing a giant mechanical chimera in a rainy city street](docs/images/directive-chimera.jpg)
+
+| | |
+|---|---|
+| ![A rooftop fight against a crowd of machines](docs/images/directive-crowd.jpg) | ![A fight in an underground laboratory](docs/images/directive-lab.jpg) |
+
+*In-engine captures from **Directive**, an action RPG in development built
+entirely on SANG: skinned characters, dynamic lights, shadows, bloom,
+particles and rain. Nothing is retouched beyond cropping and resizing.*
+
 **SANG** — *System for Authoring Native Games* — is a game engine library
 written in [Blood](https://blood-lang.org). The name is also the French word
 for "blood", a wink to the language it is built with.
@@ -9,10 +19,6 @@ fixed-timestep simulation, glTF 2.0 loading with skeletal animation, a GPU
 3D rendering pipeline (forward and deferred HDR), cameras, input handling,
 procedural audio, and debugging tools. It is a library, not an application:
 your game owns the main loop and the window.
-
-![8 instanced cyborg draws in a single GPU call](docs/images/cyborg-instances.png)
-
-*Rigged cyborg model (project asset) — 8 instances in one instanced draw via GPU skinning.*
 
 ## What it does
 
