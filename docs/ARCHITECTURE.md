@@ -81,6 +81,7 @@ exposed to Blood via FFI:
 | C file | Role | FFI symbols |
 |---|---|---|
 | `gpu_rhi.c` | Execution layer over wgpu-native: creates objects from descriptors, replays command buffers | `sang_gpu_*` |
+| `gpu_window_linux.c` | Pre-pass hook of the Linux window, behind `gpu_window.h` | none |
 | `audio_host.c` | Lock-free rings, clip memory, null mode; hands blocks to the Blood mixer | `sang_audio_*` |
 | `audio_alsa.c` | Linux output and its thread, behind `audio_device.h` | none |
 | `ogg_vorbis.c` | OGG/Vorbis decoding (libvorbisfile) | `sang_ogg_*` |
@@ -121,7 +122,23 @@ Three rules keep the boundary cheap:
 - **Objects belong to scopes.** Every GPU object is created in a numbered scope,
   and releasing a scope releases what it holds. Losing the device releases all.
 
-A backend other than wgpu-native replaces `gpu_rhi.c` and nothing else.
+A backend other than wgpu-native replaces `gpu_rhi.c`; if it does not read WGSL,
+it also has to translate the shaders.
+
+## Porting to another system
+
+Only Linux is built and tested. What depends on the system is behind two
+headers, so that a port adds files instead of changing the engine:
+
+| Interface | Linux | Without an implementation |
+|---|---|---|
+| `gpu_window.h`: run a function before the interface is drawn, on the device, encoder and target of the window | `gpu_window_linux.c` | `gpu_window_none.c`: `gpu_attach` fails with `GPU_ERR_NO_HOST` |
+| `audio_device.h`: open, start and close a 48 kHz stereo output that pulls blocks from its own thread | `audio_alsa.c` | `audio_device_none.c`: `AudioHost.open` fails, null mode works |
+
+A port adds its section to `sang/package.blood` with `gpu_rhi.c`,
+`audio_host.c`, `ogg_vorbis.c` and one file per interface. The larger part of
+the work is in the window host of `vendor/ui`: it presents with Metal on macOS
+and Direct3D 12 on Windows, and has to offer a WebGPU device for the 3D pass.
 
 ## Workspace layout
 

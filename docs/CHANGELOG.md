@@ -45,6 +45,9 @@ not guarantee backward compatibility before 1.0.
   uploads are in `gpu_*.blood`. The public API is unchanged.
 - Culled instances are no longer uploaded, so `bytes_frame` counts the instances
   drawn.
+- The window hook sits behind `gpu_window.h`, as the audio output does behind
+  `audio_device.h`; `gpu_window_none.c` and `audio_device_none.c` are the starting
+  point of a port.
 - A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
   models.
 

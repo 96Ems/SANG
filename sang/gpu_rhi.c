@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "gpu_window.h"
 
 #if defined(__has_include)
 #  if __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
@@ -30,10 +31,6 @@
 #endif
 
 // ---- window host -------------------------------------------------------------
-
-typedef void (*SangPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,
-                              uint32_t width, uint32_t height, uint32_t target_format);
-extern uint64_t blood_linux_pre_next(uint64_t host, SangPrePassFn fn, void *ctx);
 
 // Blood export (gpu_frame.blood). The two slices are host arrays 1 and 2.
 extern void sang_gpu_frame(uint32_t width, uint32_t height, uint32_t target_format,
@@ -852,7 +849,7 @@ static void pre_pass(void *ctx, void *device, void *encoder, void *target_view,
 }
 
 uint64_t sang_gpu_attach(uint64_t host) {
-	if (!blood_linux_pre_next(host, pre_pass, NULL)) return 0u;
+	if (!sang_window_pre_pass(host, pre_pass)) return 0u;
 	g.host = host;
 	return 1u;
 }
@@ -862,7 +859,7 @@ uint64_t sang_gpu_attached(void) {
 }
 
 void sang_gpu_detach(void) {
-	if (g.host != 0u) (void)blood_linux_pre_next(g.host, NULL, NULL);
+	if (g.host != 0u) (void)sang_window_pre_pass(g.host, NULL);
 	g.host = 0u;
 	sang_gpu_release_all();
 	set_device(NULL);
@@ -873,7 +870,7 @@ void sang_gpu_detach(void) {
 static uint64_t g_host;
 
 uint64_t sang_gpu_attach(uint64_t host) {
-	if (!blood_linux_pre_next(host, NULL, NULL)) return 0u;
+	if (!sang_window_pre_pass(host, NULL)) return 0u;
 	g_host = host;
 	return 1u;
 }

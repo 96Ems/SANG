@@ -180,7 +180,8 @@ compatibility is guaranteed before 1.0.
 
 Known limits:
 
-- Linux only. No Windows or macOS port exists.
+- Linux only. No Windows or macOS port exists; what one has to add is listed in
+  [Architecture](docs/ARCHITECTURE.md).
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output is ALSA-only on Linux.
 - The software rasterizer is a fallback for headless captures.
