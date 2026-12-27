@@ -351,11 +351,11 @@ _Static_assert(sizeof(SangGpuBloomFrame) == 64u, "SangGpuBloomFrame must stay 64
 // Bounds validated on the Blood side (setters) and C.
 #define SANG_GPU_ENV_DETAIL_SCALE_MIN 0.0001f
 
-// R7 uniform (208 bytes). WGSL-native layout (vec4 align 16), verified by
+// R7 uniform (752 bytes). WGSL-native layout (vec4 align 16), verified by
 // _Static_assert + tests de layout (sang_gpu_debug_read_env).
 typedef struct {
     float sky[4];          // 0..16    linear rgb + material repeats per meter
-    float horizon[4];      // 16..32   linear rgb + pad
+    float horizon[4];      // 16..32   linear rgb + slab size in meters
     float ground[4];       // 32..48   linear rgb + pad
     float neon_color[4];   // 48..64   linear rgb + pad
     float neon_dir[4];     // 64..80   x,z = normalized horizontal direction; y = sharpness; w = active (0/1)
@@ -367,7 +367,10 @@ typedef struct {
     float fog_params[4];   // 160..176 x = start; y = end; z = base height; w = height falloff
     float fog_focus[4];    // 176..192 xyz = focal point (player); w = ortho mode (1) / eye distance (0)
     uint32_t flags[4];     // 192..208 x = bitmask (SANG_GPU_ENV_FLAG_*), y,z,w pad
-} SangGpuEnv;              // 208 octets
+    float ground_rect[4];  // 208..224 ground map: x0, z0, 1/size_x, 1/size_z
+    float rain[4];         // 224..240 x = time; y = ring strength; z = dry zone count
+    float dry[SANG_ENV_DRY_MAX][4]; // 240..752 x, z, outer radius, inner radius
+} SangGpuEnv;              // 752 bytes
 
 // Environment map description (WGSL struct EnvBake).
 typedef struct {
@@ -382,9 +385,11 @@ typedef struct {
     float view_proj[16], inv_view_proj[16];
     float view_dir[4]; // toward the viewer, depth range
     float params[4];   // full size, strength, max distance
+    float tile[4];     // size of a wet tile
+    float tiles[SANG_SSR_TILES_MAX][2];
 } SangGpuSsrFrame;
 
-_Static_assert(sizeof(SangGpuEnv) == 208u, "SangGpuEnv must stay 208 bytes");
+_Static_assert(sizeof(SangGpuEnv) == 752u, "SangGpuEnv must match the WGSL struct Env");
 _Static_assert(offsetof(SangGpuEnv, sky) == 0u, "env sky offset");
 _Static_assert(offsetof(SangGpuEnv, horizon) == 16u, "env horizon offset");
 _Static_assert(offsetof(SangGpuEnv, ground) == 32u, "env ground offset");
@@ -780,6 +785,12 @@ typedef struct {
     // All DISABLED by default (flags = 0) → existing paths unchanged.
     SangGpuEnv env;           // staged uniform (flags = active bits + SSAO at upload)
     SangGpuEnvBake env_bake;
+    uint8_t *ground_cpu; // ground map, RGBA8
+    uint32_t ground_w, ground_h;
+    int ground_dirty;
+    float ssr_tiles[SANG_SSR_TILES_MAX][2]; // corners of the wet tiles
+    uint32_t ssr_tile_count;
+    float ssr_tiles_wet; // wetness they were listed for, < 0 = to do
     float ssr_strength; // reflections of the scene in water, 0 = off
     uint32_t env_active_flags; // handy copy of env.flags[0] on the CPU side (without SSAO bit)
     int env_any_ready;        // (unused outside GPU) R7 logical state armed
@@ -1053,6 +1064,8 @@ typedef struct {
     WGPUBindGroup env_map_bg;
     WGPURenderPipeline env_map_pipeline;
     int env_map_dirty;
+    WGPUTexture ground_tex;                // from ground_cpu
+    WGPUTextureView ground_view;
     WGPUTexture ssr_tex;                   // half-resolution scene reflections
     WGPUTextureView ssr_view;
     WGPUBuffer ssr_buf;                    // SangGpuSsrFrame
@@ -2668,6 +2681,9 @@ static const char SANG_GPU_ENV_TYPES_WGSL[] =
     "    fog_params: vec4<f32>,\n"
     "    fog_focus: vec4<f32>,\n"
     "    flags: vec4<u32>,\n"
+    "    ground_rect: vec4<f32>,\n"
+    "    rain: vec4<f32>,\n"
+    "    dry: array<vec4<f32>, 32>,\n"
     "};\n";
 
 // R7 — WGSL: analytic environment (sky/horizon/ground gradient, neon, irradiance, EnvBRDFApprox of Karis, fog). Mirror of the pure functions of sang/gpu_env.blood.
@@ -3092,6 +3108,7 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "        if (dot(vd, vd) > 0.5) { v = vd; }\n"
     "    }\n"
     "    var pool = 0.0;\n"
+    "    var crest = 0.0;\n"
     "    if ((env.flags.x & 256u) != 0u && raw0.w > 0.5) {\n"
     "        let px = 2.0 * length(def.inv_view_proj[0].xyz) / (def.params2.x * wp4.w);\n"
     "        let sf = surface_apply(wp, n, base, metallic, rough_aa, abs(dot(n, v)), px);\n"
@@ -3099,6 +3116,7 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "        base = sf.base;\n"
     "        rough_aa = sf.rough;\n"
     "        pool = sf.pool;\n"
+    "        crest = sf.crest;\n"
     "    }\n"
     "    let nv = max(dot(n, v), 0.0);\n"
     "    let f0 = vec3<f32>(0.04) * (1.0 - metallic) + base * metallic;\n"
@@ -3136,7 +3154,7 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "            vol = lc * (wrap + (1.0 - wrap) * max(ndl, 0.0)) * (1.0 - metallic);\n"
     // The lamps also shine on metal and wet ground: one highlight per pixel,
     // in the dominant direction of the volume.
-    "            if ((env.flags.x & 128u) != 0u && ndl > 0.0) {\n"
+    "            if ((env.flags.x & 128u) != 0u && ndl > 0.0 && max(lc.r, max(lc.g, lc.b)) > 0.02) {\n"
     "                let soft = brdf_surf(n, v, f0, base, metallic, max(rough_aa, 0.34));\n"
     "                vol_spec = min(brdf_spec(soft, dirv, ndl) * lc, vec3<f32>(0.6));\n"
     "            }\n"
@@ -3149,7 +3167,17 @@ static const char SANG_GPU_LIGHTING_EXT_FS_WGSL[] =
     "        let kd = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);\n"
     "        let env_f = env_brdf_approx(f0, rough_aa, nv);\n"
     "        if ((env.flags.x & 128u) != 0u) {\n"
-    "            col = (env_map_at(n, 1.0) * base * kd + env_map_reflect(wp, r, rough_aa) * (env_f + vec3<f32>(0.15 * pool))) * ao;\n"
+    "            // Lamp-lit areas keep their color: the ambient light yields to them.\n"
+    "            let fill = 1.0 / (1.0 + 2.5 * dot(vol, vec3<f32>(0.2126, 0.7152, 0.0722)));\n"
+    "            let refl = env_map_reflect(wp, r, rough_aa);\n"
+    "            col = (env_map_at(n, 1.0) * base * kd * fill + mix(refl, min(refl, env.sky.rgb * env.env_params.w), pool) * env_f) * ao;\n"
+    "            // Water at this angle reflects 4 %: only what outshines the sky is\n"
+    "            // pushed, so a puddle stays darker than the ground around it.\n"
+    "            if (pool > 0.0) {\n"
+    "                let sky = env.sky.rgb * env.env_params.w;\n"
+    "                let hi = max(refl - sky * 3.0, vec3<f32>(0.0)) * (0.20 * pool);\n"
+    "                col = col + sky * (0.045 * pool) + hi / (1.0 + 6.0 * max(hi.r, max(hi.g, hi.b))) + (sky + vol * 0.5) * (0.30 * crest);\n"
+    "            }\n"
     "        } else {\n"
     "            col = (env_irradiance(n) * base * kd + env_radiance(r, rough_aa) * env_f) * ao;\n"
     "        }\n"
@@ -3769,7 +3797,11 @@ static const char SANG_GPU_COMPOSITE_EXT_WGSL[] =
     "    }\n"
     "    let exposed = col * def.params.x;\n"
     "    var ldr = vec3<f32>(aces_fit(exposed.r), aces_fit(exposed.g), aces_fit(exposed.b));\n"
-    "    if (post.dither.y > 0.5) { ldr = filmic_fit(exposed); }\n"
+    "    if (post.dither.y > 0.5) {\n"
+    "        // Applied to the luminance: lifted shadows keep their hue.\n"
+    "        let l = vec3<f32>(dot(exposed, vec3<f32>(0.2126, 0.7152, 0.0722)));\n"
+    "        ldr = ldr * (filmic_fit(l).x / max(aces_fit(l.x), 0.00001));\n"
+    "    }\n"
     "    if (post.shadows_tint.w > 0.5) {\n"
     "        ldr = (ldr - vec3<f32>(0.5)) * post.params.x + vec3<f32>(0.5);\n"
     "        let luma = dot(ldr, vec3<f32>(0.2126, 0.7152, 0.0722));\n"
@@ -4818,6 +4850,7 @@ static void sang_gpu_reset_frame(SangGpu *s) {
 
 static void sang_gpu_init_state(SangGpu *s) {
     if (s->initialized) return;
+    free(s->ground_cpu);
     memset(s, 0, sizeof(*s));
     s->initialized = 1;
     s->vert_cap = 4096u;
@@ -5556,11 +5589,14 @@ uint64_t sang_gpu_set_env_map(const float *v, uint64_t n, const float *cards, ui
 }
 void sang_gpu_set_env_map_enabled(uint64_t on) { sang_gpu_env_toggle(&g_sang, SANG_GPU_ENV_FLAG_MAP, on); }
 
-// World-space materials: repeats per meter, albedo, roughness and relief strengths.
-void sang_gpu_set_env_surface(float repeat, float albedo, float rough, float relief) {
+// World-space materials: repeats per meter, albedo, roughness and
+// relief strengths, slab size of the ground in meters.
+void sang_gpu_set_env_surface(float repeat, float albedo, float rough, float relief, float slab) {
+    if (!isfinite(slab) || slab < 0.1f) return;
     if (!isfinite(repeat) || !(repeat > 0.0f) || !isfinite(albedo) || !isfinite(rough) || !isfinite(relief)) return;
     if (albedo < 0.0f || albedo > 1.0f || rough < 0.0f || rough > 1.0f || relief < 0.0f || relief > 2.0f) return;
     g_sang.env.sky[3] = repeat;
+    g_sang.env.horizon[3] = slab;
     g_sang.env.wet[1] = albedo;
     g_sang.env.wet[2] = rough;
     g_sang.env.wet[3] = relief;
@@ -5569,6 +5605,57 @@ void sang_gpu_set_env_surface_enabled(uint64_t on) { sang_gpu_env_toggle(&g_sang
 
 static SangGpuModel *sang_gpu_model_of(uint64_t model_id);
 
+// Ground map seen from above, w × h texels of 4 bytes over the rectangle
+// (x0, z0, size_x, size_z): water level, wear, slab strength, unused.
+// w = 0 removes the map.
+uint64_t sang_gpu_set_env_ground_map(const uint8_t *px, uint64_t n, uint64_t w, uint64_t h,
+                                     float x0, float z0, float size_x, float size_z) {
+    SangGpu *s = &g_sang;
+    if (w == 0uLL) {
+        free(s->ground_cpu);
+        s->ground_cpu = NULL;
+        s->ground_dirty = 1;
+        s->ssr_tiles_wet = -1.0f;
+        return 1uLL;
+    }
+    if (!px || h == 0uLL || w > 2048uLL || h > 2048uLL || n != w * h * 4uLL || !isfinite(x0) || !isfinite(z0)
+        || !isfinite(size_x) || !isfinite(size_z) || size_x <= 0.0f || size_z <= 0.0f) {
+        s->last_error = SANG_GPU_ERR_BAD_ARG;
+        return 0uLL;
+    }
+    uint8_t *copy = (uint8_t *)malloc((size_t)n);
+    if (!copy) { s->last_error = SANG_GPU_ERR_CAPACITY; return 0uLL; }
+    memcpy(copy, px, (size_t)n);
+    free(s->ground_cpu);
+    s->ground_cpu = copy;
+    s->ground_w = (uint32_t)w;
+    s->ground_h = (uint32_t)h;
+    s->ground_dirty = 1;
+    s->ssr_tiles_wet = -1.0f;
+    s->env.ground_rect[0] = x0;
+    s->env.ground_rect[1] = z0;
+    s->env.ground_rect[2] = 1.0f / size_x;
+    s->env.ground_rect[3] = 1.0f / size_z;
+    return 1uLL;
+}
+
+// Rings where the ground stays dry: 4 floats each (x, z, outer, inner radius;
+// inner < 0 = full disc). Zones past the capacity are ignored.
+void sang_gpu_set_env_dry_zones(const float *v, uint64_t n) {
+    uint64_t count = 0uLL;
+    for (uint64_t i = 0u; v && i + 4uLL <= n && count < (uint64_t)SANG_ENV_DRY_MAX; i += 4uLL) {
+        if (!isfinite(v[i]) || !isfinite(v[i + 1uLL]) || !isfinite(v[i + 2uLL]) || !isfinite(v[i + 3uLL])) continue;
+        memcpy(g_sang.env.dry[count++], &v[i], 4u * sizeof(float));
+    }
+    g_sang.env.rain[2] = (float)count;
+}
+
+// Rain rings on water: time in seconds and strength (0 = still water).
+void sang_gpu_set_env_rain(float time, float strength) {
+    if (!isfinite(time) || !isfinite(strength) || strength < 0.0f || strength > 1.0f) return;
+    g_sang.env.rain[0] = time;
+    g_sang.env.rain[1] = strength;
+}
 // Strength of the scene reflections in water, 0..1 (0 = off).
 void sang_gpu_set_env_reflections(float strength) {
     if (!isfinite(strength) || strength < 0.0f || strength > 1.0f) return;
@@ -8369,6 +8456,10 @@ static void sang_gpu_release_bloom(SangGpu *s) {
 // ---------------------------------------------------------------------------
 
 static void sang_gpu_release_surface(SangGpu *s) {
+    if (s->ground_view) wgpuTextureViewRelease(s->ground_view);
+    if (s->ground_tex) wgpuTextureRelease(s->ground_tex);
+    s->ground_view = NULL;
+    s->ground_tex = NULL;
     if (s->env_map_bg) wgpuBindGroupRelease(s->env_map_bg);
     if (s->env_map_pipeline) wgpuRenderPipelineRelease(s->env_map_pipeline);
     if (s->env_map_bgl) wgpuBindGroupLayoutRelease(s->env_map_bgl);
@@ -8558,6 +8649,33 @@ static int sang_gpu_init_surface(SangGpu *s) {
     return ok && s->env_map_bg && s->env_map_pipeline;
 }
 
+// Uploads the ground map if it changed; one neutral texel without any map.
+static int sang_gpu_refresh_ground_map(SangGpu *s) {
+    if (s->ground_view && !s->ground_dirty) return 1;
+    static const uint8_t neutral[4] = { 0u, 128u, 0u, 0u };
+    const uint8_t *px = s->ground_cpu ? s->ground_cpu : neutral;
+    const uint32_t w = s->ground_cpu ? s->ground_w : 1u, h = s->ground_cpu ? s->ground_h : 1u;
+    if (s->env_bg) wgpuBindGroupRelease(s->env_bg);
+    if (s->ground_view) wgpuTextureViewRelease(s->ground_view);
+    if (s->ground_tex) wgpuTextureRelease(s->ground_tex);
+    s->env_bg = NULL;
+    s->ground_view = NULL;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    td.size = (WGPUExtent3D){ w, h, 1u };
+    td.format = WGPUTextureFormat_RGBA8Unorm;
+    s->ground_tex = wgpuDeviceCreateTexture(s->device, &td);
+    if (!s->ground_tex) return 0;
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = s->ground_tex;
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.bytesPerRow = w * 4u;
+    layout.rowsPerImage = h;
+    wgpuQueueWriteTexture(s->queue, &dst, px, (size_t)w * h * 4u, &layout, &td.size);
+    s->ground_view = wgpuTextureCreateView(s->ground_tex, NULL);
+    s->ground_dirty = 0;
+    return s->ground_view != NULL;
+}
 // Renders the environment map again if its description changed.
 static int sang_gpu_refresh_env_map(SangGpu *s) {
     if (!s->env_map_dirty) return 1;
@@ -8623,6 +8741,7 @@ static int sang_gpu_init_ssr(SangGpu *s) {
         e[i].binding = i;
         e[i].visibility = WGPUShaderStage_Fragment;
     }
+    e[0].visibility |= WGPUShaderStage_Vertex;
     e[0].buffer.type = WGPUBufferBindingType_Uniform;
     e[1].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
     e[1].texture.viewDimension = WGPUTextureViewDimension_2D;
@@ -8632,19 +8751,21 @@ static int sang_gpu_init_ssr(SangGpu *s) {
     bld.entryCount = 3u;
     bld.entries = e;
     s->ssr_bgl = wgpuDeviceCreateBindGroupLayout(dev, &bld);
-    WGPUBindGroupLayoutEntry ae[2];
+    WGPUBindGroupLayoutEntry ae[3];
     memset(ae, 0, sizeof(ae));
-    ae[0].visibility = WGPUShaderStage_Fragment;
-    ae[0].texture.sampleType = WGPUTextureSampleType_Float;
-    ae[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+    ae[0] = e[0];
     ae[1].binding = 1u;
     ae[1].visibility = WGPUShaderStage_Fragment;
-    ae[1].sampler.type = WGPUSamplerBindingType_Filtering;
-    bld.entryCount = 2u;
+    ae[1].texture.sampleType = WGPUTextureSampleType_Float;
+    ae[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+    ae[2].binding = 2u;
+    ae[2].visibility = WGPUShaderStage_Fragment;
+    ae[2].sampler.type = WGPUSamplerBindingType_Filtering;
+    bld.entryCount = 3u;
     bld.entries = ae;
     s->ssr_add_bgl = wgpuDeviceCreateBindGroupLayout(dev, &bld);
-    WGPUShaderModule m0 = sang_gpu_make_module2(dev, SANG_SURF_VS_WGSL, SANG_SSR_WGSL);
-    WGPUShaderModule m1 = sang_gpu_make_module2(dev, SANG_SURF_VS_WGSL, SANG_SSR_ADD_WGSL);
+    WGPUShaderModule m0 = sang_gpu_make_module2(dev, SANG_SSR_VS_WGSL, SANG_SSR_WGSL);
+    WGPUShaderModule m1 = sang_gpu_make_module2(dev, SANG_SSR_VS_WGSL, SANG_SSR_ADD_WGSL);
     WGPUPipelineLayout p0 = s->ssr_bgl ? sang_gpu_single_group_layout(s, s->ssr_bgl) : NULL;
     WGPUPipelineLayout p1 = s->ssr_add_bgl ? sang_gpu_single_group_layout(s, s->ssr_add_bgl) : NULL;
     if (s->ssr_buf && m0 && m1 && p0 && p1) {
@@ -8693,21 +8814,49 @@ static int sang_gpu_ensure_ssr_target(SangGpu *s) {
     bd.entryCount = 3u;
     bd.entries = e;
     s->ssr_bg = wgpuDeviceCreateBindGroup(s->device, &bd);
-    WGPUBindGroupEntry ae[2];
+    WGPUBindGroupEntry ae[3];
     memset(ae, 0, sizeof(ae));
-    ae[0].textureView = s->ssr_view;
+    ae[0] = e[0];
     ae[1].binding = 1u;
-    ae[1].sampler = s->env_map_samp;
+    ae[1].textureView = s->ssr_view;
+    ae[2].binding = 2u;
+    ae[2].sampler = s->env_map_samp;
     bd.layout = s->ssr_add_bgl;
-    bd.entryCount = 2u;
+    bd.entryCount = 3u;
     bd.entries = ae;
     s->ssr_add_bg = wgpuDeviceCreateBindGroup(s->device, &bd);
     return s->ssr_bg && s->ssr_add_bg;
 }
 
+// Lists the tiles of the ground map holding water, so that the reflection
+// passes only touch those.
+static void sang_gpu_find_wet_tiles(SangGpu *s) {
+    if (s->ssr_tiles_wet == s->env.wet[0]) return;
+    s->ssr_tiles_wet = s->env.wet[0];
+    s->ssr_tile_count = 0u;
+    if (!s->ground_cpu) return;
+    const uint32_t side = SANG_SSR_TILES_SIDE;
+    // Same water level as surface_apply, minus the grain of the ground.
+    const float edge = 0.86f - 0.36f * s->env.wet[0] - 0.12f;
+    for (uint32_t t = 0u; t < side * side && s->ssr_tile_count < SANG_SSR_TILES_MAX; t++) {
+        const uint32_t tx = t % side, tz = t / side;
+        int wet = 0;
+        for (uint32_t y = tz * s->ground_h / side; !wet && y < (tz + 1u) * s->ground_h / side; y++) {
+            for (uint32_t x = tx * s->ground_w / side; !wet && x < (tx + 1u) * s->ground_w / side; x++) {
+                wet = (float)s->ground_cpu[(y * s->ground_w + x) * 4u] >= edge * 255.0f;
+            }
+        }
+        if (!wet) continue;
+        float *o = s->ssr_tiles[s->ssr_tile_count++];
+        o[0] = s->env.ground_rect[0] + (float)tx / ((float)side * s->env.ground_rect[2]);
+        o[1] = s->env.ground_rect[1] + (float)tz / ((float)side * s->env.ground_rect[3]);
+    }
+}
 // Encodes both passes. On failure the frame simply has no reflections and
 // last_error is set.
 static void sang_gpu_encode_ssr(SangGpu *s, WGPUCommandEncoder enc) {
+    sang_gpu_find_wet_tiles(s);
+    if (s->ssr_tile_count == 0u) return;
     if (!sang_gpu_init_ssr(s) || !sang_gpu_ensure_ssr_target(s)) {
         s->last_error = SANG_GPU_ERR_ENV;
         return;
@@ -8722,23 +8871,28 @@ static void sang_gpu_encode_ssr(SangGpu *s, WGPUCommandEncoder enc) {
     f.params[1] = (float)s->gbuf_h;
     f.params[2] = s->ssr_strength;
     f.params[3] = 16.0f;
-    wgpuQueueWriteBuffer(s->queue, s->ssr_buf, 0u, &f, sizeof(f));
-    s->stat_bytes_frame += sizeof(f);
-    if (!sang_gpu_bake_pass(enc, s->ssr_view, s->ssr_pipeline, s->ssr_bg, 0u)) return;
-    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    ca.view = s->hdr_color_view;
-    ca.loadOp = WGPULoadOp_Load;
-    ca.storeOp = WGPUStoreOp_Store;
-    WGPURenderPassDescriptor pd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    pd.colorAttachmentCount = 1u;
-    pd.colorAttachments = &ca;
-    WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &pd);
-    if (!p) return;
-    wgpuRenderPassEncoderSetPipeline(p, s->ssr_add_pipeline);
-    wgpuRenderPassEncoderSetBindGroup(p, 0u, s->ssr_add_bg, 0u, NULL);
-    wgpuRenderPassEncoderDraw(p, 3u, 1u, 0u, 0u);
-    wgpuRenderPassEncoderEnd(p);
-    wgpuRenderPassEncoderRelease(p);
+    f.tile[0] = 1.0f / ((float)SANG_SSR_TILES_SIDE * s->env.ground_rect[2]);
+    f.tile[1] = 1.0f / ((float)SANG_SSR_TILES_SIDE * s->env.ground_rect[3]);
+    memcpy(f.tiles, s->ssr_tiles, s->ssr_tile_count * sizeof(f.tiles[0]));
+    const size_t used = offsetof(SangGpuSsrFrame, tiles) + ((s->ssr_tile_count + 1u) / 2u) * 2u * sizeof(f.tiles[0]);
+    wgpuQueueWriteBuffer(s->queue, s->ssr_buf, 0u, &f, used);
+    s->stat_bytes_frame += used;
+    for (int pass = 0; pass < 2; pass++) {
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = pass == 0 ? s->ssr_view : s->hdr_color_view;
+        ca.loadOp = pass == 0 ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        ca.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor pd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        pd.colorAttachmentCount = 1u;
+        pd.colorAttachments = &ca;
+        WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &pd);
+        if (!p) return;
+        wgpuRenderPassEncoderSetPipeline(p, pass == 0 ? s->ssr_pipeline : s->ssr_add_pipeline);
+        wgpuRenderPassEncoderSetBindGroup(p, 0u, pass == 0 ? s->ssr_bg : s->ssr_add_bg, 0u, NULL);
+        wgpuRenderPassEncoderDraw(p, 6u, s->ssr_tile_count, 0u, 0u);
+        wgpuRenderPassEncoderEnd(p);
+        wgpuRenderPassEncoderRelease(p);
+    }
     s->stat_draws += 2u;
 }
 #endif
@@ -8879,7 +9033,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     // texture (fragment). Used at group 3 of the extended lighting and at group
     // 1/2 of the detail R1 geometry (binding 1 not declared in the R1 shader).
     int filterable_ao = (s->gbuf_fmt != WGPUTextureFormat_RGBA32Float);
-    WGPUBindGroupLayoutEntry ee[7];
+    WGPUBindGroupLayoutEntry ee[8];
     memset(ee, 0, sizeof(ee));
     ee[0].binding = 0u;
     ee[0].visibility = WGPUShaderStage_Fragment;
@@ -8892,7 +9046,7 @@ static int sang_gpu_init_env(SangGpu *s) {
     ee[2].visibility = WGPUShaderStage_Fragment;
     ee[2].sampler.type = filterable_ao ? WGPUSamplerBindingType_Filtering : WGPUSamplerBindingType_NonFiltering;
     WGPUBindGroupLayoutDescriptor ebd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    for (uint32_t i = 3u; i < 7u; i++) {
+    for (uint32_t i = 3u; i < 8u; i++) {
         ee[i].binding = i;
         ee[i].visibility = WGPUShaderStage_Fragment;
     }
@@ -8902,7 +9056,9 @@ static int sang_gpu_init_env(SangGpu *s) {
     ee[5].texture.sampleType = WGPUTextureSampleType_Float;
     ee[5].texture.viewDimension = WGPUTextureViewDimension_2DArray;
     ee[6].sampler.type = WGPUSamplerBindingType_Filtering;
-    ebd.entryCount = 7u;
+    ee[7].texture.sampleType = WGPUTextureSampleType_Float;
+    ee[7].texture.viewDimension = WGPUTextureViewDimension_2D;
+    ebd.entryCount = 8u;
     ebd.entries = ee;
     s->env_bgl = wgpuDeviceCreateBindGroupLayout(dev, &ebd);
     if (!s->env_bgl) goto fail;
@@ -9061,8 +9217,10 @@ static int sang_gpu_ensure_env_bg(SangGpu *s, WGPUTextureView ao_view) {
         s->last_error = SANG_GPU_ERR_ENV;
         return 0;
     }
-    WGPUBindGroupEntry e[7];
+    WGPUBindGroupEntry e[8];
     memset(e, 0, sizeof(e));
+    e[7].binding = 7u;
+    e[7].textureView = s->ground_view;
     e[3].binding = 3u;
     e[3].textureView = s->env_map_view;
     e[4].binding = 4u;
@@ -9080,7 +9238,7 @@ static int sang_gpu_ensure_env_bg(SangGpu *s, WGPUTextureView ao_view) {
     e[2].sampler = s->ao_sampler;
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bd.layout = s->env_bgl;
-    bd.entryCount = 7u;
+    bd.entryCount = 8u;
     bd.entries = e;
     s->env_bg = wgpuDeviceCreateBindGroup(s->device, &bd);
     if (!s->env_bg) { s->last_error = SANG_GPU_ERR_ENV; return 0; }
@@ -12193,7 +12351,7 @@ static void sang_gpu_pre_pass_impl(void *ctx, void *device, void *encoder, void 
         if (ext_lighting || cutout_active) {
             WGPUTextureView ao_view = ssao_run ? s->ssao_blur_view : s->ao_dummy_view;
             const int map_on = (env_flags & (uint32_t)SANG_GPU_ENV_FLAG_MAP) != 0u;
-            if ((map_on && !sang_gpu_refresh_env_map(s)) || !sang_gpu_ensure_env_bg(s, ao_view)) {
+            if (!sang_gpu_refresh_ground_map(s) || (map_on && !sang_gpu_refresh_env_map(s)) || !sang_gpu_ensure_env_bg(s, ao_view)) {
                 if (s->last_error == SANG_GPU_ERR_NONE) s->last_error = SANG_GPU_ERR_ENV;
                 sang_gpu_encode_clear_only(s, enc, view);
                 s->vert_count = 0u;

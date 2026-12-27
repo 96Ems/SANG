@@ -461,8 +461,10 @@ direction, so reflections are read on a ceiling fixed in the world.
 
 The materials give every static model relief, wear and dirt from its world
 position, without texture coordinates: metal above 0.35 metallic, ground on
-upward faces, concrete elsewhere. With wetness on, upward faces also get damp
-areas and puddles. They are evaluated once per pixel in the lighting pass.
+upward faces, concrete elsewhere. They are evaluated once per pixel in the
+lighting pass. Below 0.3 m the ground map says where water gathers (its level is
+the wetness), where people walk and where slabs lie: no map, no water. Water is
+darker than the ground around it and only shows what outshines the sky.
 
 | API | Effect |
 |---|---|
@@ -470,6 +472,9 @@ areas and puddles. They are evaluated once per pixel in the lighting pass.
 | `GpuEnvCard` | light rectangle: direction, half sizes in radians, linear color |
 | `gpu_env_set_surface` / `gpu_env_set_surface_enabled` | `(GpuSurface)` — repeats per meter, albedo, roughness and relief strengths |
 | `gpu_model_set_surface` | `(model_id, on) -> bool` — static uploads take the materials; turn it off for a static model that moves |
+| `gpu_env_set_ground_map` | `(px, w, h, x0, z0, size_x, size_z) -> bool` — 4 bytes per texel: water level, wear, slab strength, unused |
+| `gpu_env_set_dry_zones` | `(zones: [f32])` — up to 32 rings (x, z, outer, inner radius) without water nor reflections, set every frame |
+| `gpu_env_set_rain` | `(time, strength)` — rain rings on the water |
 | `gpu_env_set_reflections` | `(strength)` — half-resolution reflections of the scene in puddles; needs materials, wetness and the directional view |
 | `gpu_post_set_filmic` | tone curve with a soft toe (`hdr_filmic_fit`) instead of `hdr_aces_fit` |
 
