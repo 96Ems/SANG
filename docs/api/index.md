@@ -9,9 +9,11 @@ documented here.
 | Module | File | Description |
 |---|---|---|
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, procedural terrain and surfaces |
+| Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
 | Input & Debug | [input.md](input.md) | Native mouse, picking, interaction, metrics |
 | Assets & Animation | [assets.md](assets.md) | glTF 2.0 loader, clips, skinning, triangle submission, instance transforms |
+| Glb Dress | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
 | GPU Forward | [gpu-forward.md](gpu-forward.md) | 3D pass, depth buffer, clipping, mesh submission |
 | GPU Skinning | [gpu-skinning.md](gpu-skinning.md) | GPU skinning, instancing, bone mask posing |
 | GPU HDR | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR, tonemapping |

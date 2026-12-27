@@ -26,14 +26,18 @@ namespace sang
 // ============================================================================
 
 /// Error code: timestamps requested but features absent from device
-/// or QuerySet/buffer creation failed (SANG_GPU_ERR_TIMING on C side).
+/// or QuerySet/buffer creation failed on this device.
 pub const GPU_ERR_TIMING: u64 = 11u64
 
 /// Enables/disables timestamp writing in the HDR pre-pass. Must be enabled
 /// BEFORE measured frames. If the device does not support the features →
 /// gpu_last_error() = GPU_ERR_TIMING (explicit fail-closed).
 pub fn gpu_timing_set_enabled(on: bool) needs { GpuHost } {
-    GpuHost.timing_set_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_session()
+    s.timing = if on { 1 } else { 0 }
+    gpu_put_session(s)
+    let r = gpu_renderer()
+    if on && r.epoch != 0 && r.device.timestamps == 0 { gpu_set_error(GPU_ERR_TIMING) }
 }
 
 /// Timestamp support/state info (WITHOUT readback):
@@ -50,16 +54,13 @@ pub struct GpuTimingInfo {
 }
 
 pub fn gpu_timing_info() -> GpuTimingInfo needs { GpuHost } {
-    let words = 5u64 + GPU_TIMING_TICKS
-    let out = std.buf.filled<u64>(words, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, words)
-    let _ = GpuHost.timing_info(mut sl)
+    let r = gpu_renderer()
     GpuTimingInfo {
-        supported: out[0u64],
-        enabled: out[1u64],
-        ready: out[2u64],
-        period_ns: std.f32.from_bits(out[3u64].to_u32()),
-        last_valid: out[4u64],
+        supported: r.device.timestamps.to_u64(),
+        enabled: gpu_session().timing.to_u64(),
+        ready: if r.timing.queries != 0 { 1 } else { 0 },
+        period_ns: r.device.timestamp_period,
+        last_valid: if GpuHost.array_count(GPU_A_TICKS) != 0 { 1 } else { 0 },
     }
 }
 
@@ -68,7 +69,16 @@ pub fn gpu_timing_info() -> GpuTimingInfo needs { GpuHost } {
 /// (documented). Returns true if ticks were read back, false otherwise
 /// (gpu_last_error() = GPU_ERR_TIMING).
 pub fn gpu_timing_read() -> bool needs { GpuHost } {
-    GpuHost.timing_read() != 0u64
+    GpuHost.array_clear(GPU_A_TICKS)
+    let r = gpu_renderer()
+    if gpu_session().timing == 0 || r.timing.queries == 0 { return gpu_refuse(GPU_ERR_TIMING) }
+    let ticks: [u64; 11] = [0u64; 11]
+    if GpuHost.download_u64(r.timing.buffer, 8, mut ticks) == 0 { return gpu_refuse(GPU_ERR_TIMING) }
+    for i in 1..GPU_TIMING_TICKS {
+        if ticks[i] < ticks[i - 1] { return gpu_refuse(GPU_ERR_TIMING) }
+    }
+    let _ = GpuHost.set_u64(GPU_A_TICKS, 8, ticks)
+    true
 }
 
 /// Number of raw ticks of one measured pre-pass: the start, then the end of
@@ -129,16 +139,9 @@ pub fn gpu_timing_durations_ns(ticks: [u64], period_ns: f32) -> GpuTimingPassNs 
 }
 
 pub fn gpu_timing_pass_ns() -> GpuTimingPassNs needs { GpuHost } {
-    let words = 5u64 + GPU_TIMING_TICKS
-    let out = std.buf.filled<u64>(words, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, words)
-    let _ = GpuHost.timing_info(mut sl)
-    if out[4u64] == 0u64 { return GpuTimingPassNs {} }
-    let period = std.f32.from_bits(out[3u64].to_u32())
-    // Delegates to the pure function that guards order (double C+Blood barrier).
-    let ticks: Vec<u64> = Vec.with_capacity<u64>(GPU_TIMING_TICKS)
-    for k in 0..GPU_TIMING_TICKS { ticks.push(out[5u64 + k]) }
-    gpu_timing_durations_ns(ticks.view_of(), period)
+    let ticks: [u64; 11] = [0u64; 11]
+    if GpuHost.read_u64(GPU_A_TICKS, 8, 0, mut ticks) != GPU_TIMING_TICKS { return GpuTimingPassNs {} }
+    gpu_timing_durations_ns(ticks, gpu_renderer().device.timestamp_period)
 }
 
 // ---------------------------------------------------------------------------

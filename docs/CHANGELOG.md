@@ -6,6 +6,26 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Visual physics demo and benchmark (`examples/physics`): CPU-only renderer that poses a delivered rig with and without the contact pipeline (PNG pair and a measured penetration report) and times each pipeline phase per character in release (100 characters, engaged and open worlds).
+- Visual weapon contact (weapon_contact.blood): capsule vs solids with bounded read-only searches — the weapon raises (barrel up) or retracts along the contact normal, the two-hand grip is kept through the grip offset, elbows stay on their pole side, and the caller-owned smoothed state gives hysteresis and a progressive return. Worst measured residual over 293 engaged seeded scenarios: 0.0 (limit 1 cm).
+- Visual limb IK and body contact (body_contact.blood): two-bone IK transposed from the asset-pipeline solver (common hinge axis, bounded reach, deterministic fallbacks), pose writes that update whole subtrees including half nodes, feet planted on the ground with bounded smoothed pelvis drop and slope-limited sole pitch, hands pushed out of solids along the contact normal. Validated against the Python reference (500 cases, max deviation 4e-7) and 5000 seeded random cases.
+- Deterministic 3D volumes for visual physics (solids.blood): yaw-oriented boxes with height, ground height queries that never climb roofs, sphere and capsule contacts, sphere sweeps and rays, and an XZ grid broad-phase with reusable scratch buffers.
+- `examples/crowd`: procedural ground map (water, wear, slab joints),
+  world-space surface materials, environment map with skyline and light
+  cards, puddle reflections, lamp-post light rig, three-rank deterministic
+  placement, and effect ablation flags (`--no-shadow` to `--no-dither`).
+  Game-specific materials moved out of the example source into mix files
+  (`material` directive); the example now tunes only shipped models.
+- `examples/crowd`: staged crowd example that doubles as a GPU benchmark
+  (multi-model stagings via `--model` / `--mix`, skinned and rigid attachments,
+  headless PNG capture, `--bench` matrix with real GPU timestamps).
+- `sang/glb_dress.blood`: bone-name dressing API for rigged characters
+  (`glb_find_node`, `glb_dress_joint_map`, `glb_dress_palette`,
+  `glb_dress_piece_palette`, `glb_dress_without_node`, `glb_dress_set_material`).
+- `scripts/benchmark`: release build and repeated bench runs, writing Markdown
+  and JSON reports under `out/bench/`.
+- Documentation: `docs/BENCHMARKS.md` (method and limits) and
+  `docs/api/glb-dress.md`.
 - View culling of uploaded models for the camera and the shadow map
   (`gpu_cull_set_enabled`, `gpu_cull_stats`).
 - Uploaded models draw single-sided triangles with back-face culling, without
@@ -25,10 +45,54 @@ not guarantee backward compatibility before 1.0.
 - Speech channel in the real-time audio mixer: one mono 48 kHz stream at a
   time, cut with a short fade, pausable, ducking music and ambience, with a
   measured output level (`AudioHost.submit_speech` and related methods).
+- Occlusion cutout along a ground path (`gpu_fx_set_cutout_path`,
+  `gpu_fx_set_cutout_prop`): what hides a lane opens up to a given height, in
+  one outline with the disc. The edge is smooth and darkened, no longer
+  dithered; `fx_bayer_threshold`, `fx_cutout_threshold`, `fx_cutout_coverage`
+  and `fx_cutout_discard` are gone.
+- `FxDecal.reveal`: only flagged ground decals show behind fixed scenery, as an
+  even tint. Every hidden decal used to be redrawn in grain through anything
+  more than 2.5 m in front of it, large characters included.
 - English documentation: README, Getting Started, Architecture,
   Contributing, and API reference reorganized by module.
 - Documentation checker (`scripts/check_docs`) verifying that all
   public items are documented and no French text remains.
+- Crowd example and GPU benchmark (`examples/crowd/`, `scripts/benchmark`): N animated
+  cyborgs with staggered poses in one instanced draw on the full HDR deferred path
+  (shadow map, pyramid bloom, SSAO, FXAA, grading, dithering, isometric camera), with
+  windowed, headless PNG and `--bench` matrix modes reporting per-pass GPU timestamps,
+  CPU submit times, draw calls and submitted triangles; method and limits in
+  `docs/BENCHMARKS.md`.
+
+### Changed
+- Textures are decoded in Blood (`tex_image.blood`, vendored `image` package):
+  `gpu_textures.c`, libpng, libjpeg and zlib are gone. Same bytes, faster
+  decoding and mipmaps, no system library to install. `gpu_tex_probe`,
+  `gpu_tex_decode` and the sRGB/mipmap functions no longer need `GpuHost`.
+  16-bit PNGs are now read as sRGB, CMYK JPEGs are accepted, and a truncated
+  JPEG is refused instead of being completed with gray.
+  **To upgrade**: add `vendor/sang/vendor/image` to the members of your
+  `workspace.blood`.
+- One audio mixer, in Blood (`audio_mix.blood`), for the offline engine and the
+  audio thread. The C copy (`audio_mixer.c`) is gone; `audio_host.c` keeps the
+  rings and hands over one block per call, `audio_alsa.c` the Linux device.
+  Same sound, slightly less time per block.
+  **To upgrade**: the mixer state moved to `AudioEngine.mix`
+  (`engine.time_frames` is now `engine.time_frames()`, `engine.voices` is
+  `engine.mix.voices`, and so on). `AudioHost.write_wav` is replaced by
+  `audio_write_wav`, `AudioHost.dump_wav` by `dump_frames`/`dump_read`, and
+  `AudioHost.adapt_probe` by `AudioAdapt`.
+- The renderer is written in Blood. `gpu_rhi.c`, about 900 lines, replaces
+  `gpu_renderer.c` and `gpu_surface.h`: it creates GPU objects and replays the
+  command buffers that Blood records. Shaders, passes, culling, batching and
+  uploads are in `gpu_*.blood`. The public API is unchanged.
+- Culled instances are no longer uploaded, so `bytes_frame` counts the instances
+  drawn.
+- The window hook sits behind `gpu_window.h`, as the audio output does behind
+  `audio_device.h`; `gpu_window_none.c` and `audio_device_none.c` are the starting
+  point of a port.
+- A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
+  models.
 
 ## 0.1.0
 

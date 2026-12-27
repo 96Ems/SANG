@@ -1,0 +1,596 @@
+namespace physics
+
+// ============================================================================
+// physics — visual physics demo and benchmark for the sang library
+// (solids.blood, body_contact.blood, weapon_contact.blood).
+//
+// Render mode (default): loads the delivered cyborg-rig.glb, poses it on a
+// small scenery (ground, stair step, wall) and writes two PNGs:
+//   - without contact solving (clip pose only),
+//   - with feet planted on the step, hands out of the wall and the weapon
+//     corrected (full visual physics pipeline).
+// A proxy mesh (orange prism) shows the weapon capsule so the correction can
+// be judged visually. The mode also prints measured penetration depths
+// (weapon capsule and hand spheres) before and after the solve.
+// Bench mode: 100 characters, measures the per-character cost of each
+// pipeline phase (feet, weapon, hands) in microseconds, release build,
+// after a warm-up, in two worlds: engaged (500 solids with a wall in
+// contact) and open (one ground slab, no contact).
+//
+// Usage (from the workspace root, release build):
+//   ./out/physics-demo render [without.png] [with.png]
+//   ./out/physics-demo bench [reps]
+// ============================================================================
+
+const DEMO_MODEL: str = "assets/models/cyborg-rig.glb"
+const IMAGE_W: u64 = 900u64
+const IMAGE_H: u64 = 700u64
+const HAND_RADIUS: f32 = 0.06f32
+
+struct WTri {
+    depth: f32,
+    inst: ui.engine.TriInst,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn px_next(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+fn px_range(s: u64, lo: f32, hi: f32) -> (u64, f32) {
+    let n = px_next(s)
+    let u = (n >> 40u64).to_f32() / 16777216.0f32
+    (n, lo + u * (hi - lo))
+}
+
+fn px_find(scene: sang.GlbRiggedScene, name: str) -> u64 {
+    let i = 0u64
+    while i < scene.nodes.len() {
+        if scene.nodes[i].name == name { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+fn px_print(move msg: str) -> () needs { std.sys.Stdio } {
+    let s = msg
+    s.push("\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+    ()
+}
+
+fn px_stats(move s: Vec<u64>) -> (f32, f32) {
+    s.sort()
+    let n = s.len()
+    (s[n / 2u64].to_f32() / 1000.0f32, s[n - 1u64].to_f32() / 1000.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// CPU rendering: flat-shaded triangles, painter sort, PNG output
+// ---------------------------------------------------------------------------
+
+/// World corners of a solid box (yaw around Y, solids convention).
+fn px_corner(b: sang.SolidBox, i: u64) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(b.yaw)
+    let lx = if i % 2u64 == 0u64 { 0.0f32 - b.half_x } else { b.half_x }
+    let ly = if i % 4u64 < 2u64 { b.min_y } else { b.max_y }
+    let lz = if i < 4u64 { 0.0f32 - b.half_z } else { b.half_z }
+    math.Vec3.new(b.center_x + c * lx + s * lz, ly, b.center_z - s * lx + c * lz)
+}
+
+/// Appends one triangle (projected, flat shaded, painter depth).
+fn px_tri(mut items: Vec<WTri>, a: math.Vec3, b: math.Vec3, c: math.Vec3, vp: math.Mat4, view_dir: math.Vec3, light: math.Vec3, w: f32, h: f32, base: ui.Color) {
+    let n_raw = b.sub(a).cross(c.sub(a))
+    if n_raw.length_sq() <= 0.000000001f32 { return }
+    let n = n_raw.normalize_or_zero()
+    let n = if n.dot(view_dir) > 0.0f32 { n.scale(0.0f32 - 1.0f32) } else { n }
+    let pa = sang.project_point(vp, a, w, h)
+    let pb = sang.project_point(vp, b, w, h)
+    let pc = sang.project_point(vp, c, w, h)
+    if !pa.visible || !pb.visible || !pc.visible { return }
+    let shade = 0.45f32 + 0.55f32 * std.f32.max(n.dot(light), 0.0f32)
+    let ink = ui.Color { r: base.r * shade, g: base.g * shade, b: base.b * shade, a: 1.0f32 }
+    let depth = (pa.z + pb.z + pc.z) / 3.0f32
+    let inst = ui.engine.tri_solid(pa.x, pa.y, pb.x, pb.y, pc.x, pc.y, ink, 1.0f32, ui.engine.NO_CLIP, 0u32)
+    items.push(WTri { depth: depth, inst: inst })
+}
+
+/// Appends the 12 triangles of a solid box.
+fn px_box(mut items: Vec<WTri>, b: sang.SolidBox, vp: math.Mat4, view_dir: math.Vec3, light: math.Vec3, w: f32, h: f32, base: ui.Color) {
+    let corners: [math.Vec3; 8] = [
+        px_corner(b, 0u64), px_corner(b, 1u64), px_corner(b, 2u64), px_corner(b, 3u64),
+        px_corner(b, 4u64), px_corner(b, 5u64), px_corner(b, 6u64), px_corner(b, 7u64),
+    ]
+    let faces: [u64; 36] = [
+        0u64, 2u64, 6u64, 0u64, 6u64, 4u64,
+        1u64, 5u64, 7u64, 1u64, 7u64, 3u64,
+        0u64, 1u64, 5u64, 0u64, 5u64, 4u64,
+        2u64, 6u64, 7u64, 2u64, 7u64, 3u64,
+        0u64, 2u64, 3u64, 0u64, 3u64, 1u64,
+        4u64, 6u64, 7u64, 4u64, 7u64, 5u64,
+    ]
+    let f = 0u64
+    while f < 36u64 {
+        px_tri(mut items, corners[faces[f]], corners[faces[f + 1u64]], corners[faces[f + 2u64]], vp, view_dir, light, w, h, base)
+        f += 3u64
+    }
+}
+
+/// Appends a prism around the segment a-b: the visible proxy of a weapon
+/// capsule, drawn in the hand frame of the current pose.
+fn px_weapon(mut items: Vec<WTri>, a: math.Vec3, b: math.Vec3, radius: f32, vp: math.Mat4, view_dir: math.Vec3, light: math.Vec3, w: f32, h: f32) {
+    let dir = b.sub(a)
+    if dir.length_sq() <= 0.000000001f32 { return }
+    let d = dir.normalize_or_zero()
+    let up = if d.y < 0.9f32 && d.y > -0.9f32 { math.Vec3.Y } else { math.Vec3.X }
+    let u = d.cross(up).normalize_or_zero()
+    let v = d.cross(u).normalize_or_zero()
+    let ru = u.scale(radius)
+    let rv = v.scale(radius)
+    let corners: [math.Vec3; 8] = [
+        a.add(ru).add(rv), a.add(ru).sub(rv), a.sub(ru).add(rv), a.sub(ru).sub(rv),
+        b.add(ru).add(rv), b.add(ru).sub(rv), b.sub(ru).add(rv), b.sub(ru).sub(rv),
+    ]
+    let faces: [u64; 36] = [
+        0u64, 1u64, 5u64, 0u64, 5u64, 4u64,
+        2u64, 6u64, 7u64, 2u64, 7u64, 3u64,
+        0u64, 4u64, 6u64, 0u64, 6u64, 2u64,
+        1u64, 3u64, 7u64, 1u64, 7u64, 5u64,
+        0u64, 2u64, 3u64, 0u64, 3u64, 1u64,
+        4u64, 5u64, 7u64, 4u64, 7u64, 6u64,
+    ]
+    let base = ui.Color { r: 0.85f32, g: 0.45f32, b: 0.15f32, a: 1.0f32 }
+    let f = 0u64
+    while f < 36u64 {
+        px_tri(mut items, corners[faces[f]], corners[faces[f + 1u64]], corners[faces[f + 2u64]], vp, view_dir, light, w, h, base)
+        f += 3u64
+    }
+}
+
+/// Renders a pose and the solids world and the weapon proxy into a PNG file.
+fn px_render(scene: sang.GlbRiggedScene, pose: sang.GlbPose, world: sang.SolidWorld, hand_node: u64, weapon: sang.WeaponRig, out_path: str) -> () needs { std.sys.Fs } fails { sang.GlbError, std.sys.IoError } {
+    let skinned = sang.glb_rigged_scene_skin(scene, pose)?
+    let bounds = sang.glb_skinned_rigged_scene_bounds(skinned)?
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let extent = std.f32.max(hi.x - lo.x, std.f32.max(hi.y - lo.y, hi.z - lo.z))
+    let e = if extent > 0.001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 0.75f32, 1.0f32).normalize_or_zero()
+    let cam = sang.ortho_camera(center.add(dir.scale(e * 3.0f32 + 2.0f32)), center, math.Vec3.Y, e * 0.8f32 + 0.2f32, 0.05f32, 100.0f32)
+    let w = IMAGE_W.to_f32()
+    let h = IMAGE_H.to_f32()
+    let vp = sang.ortho_view_projection(cam, w, h)
+    let view_dir = center.sub(cam.eye).normalize_or_zero()
+    let light = math.Vec3.new(0.4f32, 0.8f32, 0.6f32).normalize_or_zero()
+    let items: Vec<WTri> = Vec.with_capacity<WTri>(4096u64)
+    // Character: flat-shaded skinned triangles.
+    let char_base = ui.Color { r: 0.55f32, g: 0.68f32, b: 0.78f32, a: 1.0f32 }
+    for prim in skinned.primitives {
+        let t = 0u64
+        while t < prim.triangle_count {
+            let at = t * 3u64
+            let ia = prim.indices[at].to_u64()
+            let ib = prim.indices[at + 1u64].to_u64()
+            let ic = prim.indices[at + 2u64].to_u64()
+            px_tri(mut items, prim.positions[ia], prim.positions[ib], prim.positions[ic], vp, view_dir, light, w, h, char_base)
+            t += 1u64
+        }
+    }
+    // Weapon proxy: the capsule carried by the right hand in this pose.
+    let wh = pose.node_world[hand_node]
+    let wa = wh.transform_point3(weapon.capsule_a)
+    let wb = wh.transform_point3(weapon.capsule_b)
+    px_weapon(mut items, wa, wb, weapon.radius * 1.6f32, vp, view_dir, light, w, h)
+    // Solids: ground slab, step, wall (submission order = color table order).
+    let colors: [ui.Color; 3] = [
+        ui.Color { r: 0.24f32, g: 0.26f32, b: 0.22f32, a: 1.0f32 },
+        ui.Color { r: 0.45f32, g: 0.32f32, b: 0.2f32, a: 1.0f32 },
+        ui.Color { r: 0.5f32, g: 0.5f32, b: 0.55f32, a: 1.0f32 },
+    ]
+    let i = 0u64
+    while i < sang.solids_count(world) {
+        match sang.solid_at(world, i) {
+            .Some(b) => {
+                let ci = if i < 3u64 { i } else { 2u64 }
+                px_box(mut items, b, vp, view_dir, light, w, h, colors[ci])
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    // Painter sort: farthest first.
+    items.sort_by(|x: WTri, y: WTri| -> std.Ordering {
+        if x.depth > y.depth { std.Ordering.Less }
+        else if x.depth < y.depth { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let tris: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(items.len())
+    for it in move items {
+        tris.push(it.inst)
+    }
+    let pixels = sang.rasterize_triangles_rgb(tris, IMAGE_W, IMAGE_H, 0.09f32, 0.10f32, 0.13f32)
+    let png = sang.encode_png_rgb(IMAGE_W, IMAGE_H, pixels.view_of())
+    std.sys.Fs.write(out_path, png)?
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Scene setup shared by render and bench
+// ---------------------------------------------------------------------------
+
+struct DemoSetup {
+    scene: sang.GlbRiggedScene,
+    rig: sang.BodyRig,
+    pose0: sang.GlbPose,
+    world: sang.SolidWorld,
+    feet: [sang.FootContact; 2],
+    pelvis: u64,
+    right_arm: sang.Limb,
+    left_arm: sang.Limb,
+    weapon: sang.WeaponRig,
+    hand_local: math.Vec3,
+}
+
+fn px_setup() -> DemoSetup needs { std.sys.Fs } fails { sang.GlbError, sang.BodyError } {
+    let scene = sang.glb_load_rigged_scene_file(DEMO_MODEL)?
+    let bind = sang.glb_rigged_scene_bind_pose(scene)?
+    let rig = sang.body_rig(scene, bind)?
+    let pose0 = sang.glb_rigged_scene_pose_clip_named_at(scene, "idle", 0.6f32)?
+    let pelvis = px_find(scene, "Hips")
+    let l_leg = sang.Limb {
+        upper: px_find(scene, "LeftUpperLeg"),
+        mid: px_find(scene, "LeftLowerLeg"),
+        end: px_find(scene, "LeftFoot"),
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    }
+    let r_leg = sang.Limb {
+        upper: px_find(scene, "RightUpperLeg"),
+        mid: px_find(scene, "RightLowerLeg"),
+        end: px_find(scene, "RightFoot"),
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    }
+    let r_arm = sang.Limb {
+        upper: px_find(scene, "RightUpperArm"),
+        mid: px_find(scene, "RightLowerArm"),
+        end: px_find(scene, "RightHand"),
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    }
+    let l_arm = sang.Limb {
+        upper: px_find(scene, "LeftUpperArm"),
+        mid: px_find(scene, "LeftLowerArm"),
+        end: px_find(scene, "LeftHand"),
+        rest_pole: math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+    }
+    // Sole samples in the foot local frame (estimated ankle-to-sole offset).
+    let sole = math.Vec3.new(0.0f32, -0.1f32, 0.0f32)
+    let heel = math.Vec3.new(0.0f32, -0.1f32, -0.12f32)
+    let toe = math.Vec3.new(0.0f32, -0.1f32, 0.12f32)
+    let knee_pole = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let feet: [sang.FootContact; 2] = [
+        sang.FootContact { limb: l_leg, sole_local: sole, heel_local: heel, toe_local: toe, pole: knee_pole, weight: 1.0f32 },
+        sang.FootContact { limb: r_leg, sole_local: sole, heel_local: heel, toe_local: toe, pole: knee_pole, weight: 1.0f32 },
+    ]
+    // Ground at the lowest sole of the clip pose.
+    let l_sole = pose0.node_world[l_leg.end].transform_point3(sole)
+    let r_sole = pose0.node_world[r_leg.end].transform_point3(sole)
+    let ground_y = std.f32.min(l_sole.y, r_sole.y)
+    let world = sang.solids_world_new(2.0f32)
+    world.ground_y = ground_y
+    // Visual ground slab, a stair step under the left foot, a wall in front
+    // of the hands (submission order fixes the render colors).
+    let _ = sang.add_solid(mut world, sang.solid_box(0.0f32, 0.0f32, 8.0f32, 8.0f32, ground_y - 0.2f32, ground_y, 0.0f32))
+    let _ = sang.add_solid(mut world, sang.solid_box(l_sole.x, l_sole.z, 0.22f32, 0.22f32, ground_y, ground_y + 0.12f32, 0.3f32))
+    let r_hand = pose0.node_world[r_arm.end].w_axis.truncate()
+    let _ = sang.add_solid(mut world, sang.solid_box(r_hand.x - 0.1f32, r_hand.z + 0.3f32, 0.35f32, 0.04f32, ground_y, ground_y + 1.5f32, 0.15f32))
+    // Weapon capsule in the right-hand local frame, pointing forward (+Z)
+    // in the clip pose.
+    let w_hand = pose0.node_world[r_arm.end]
+    let inv_hand = match math.Mat4.try_inverse(w_hand) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let hand_pos = w_hand.w_axis.truncate()
+    let capsule_a = inv_hand.transform_point3(hand_pos.add(math.Vec3.new(0.0f32, 0.0f32, -0.05f32)))
+    let capsule_b = inv_hand.transform_point3(hand_pos.add(math.Vec3.new(0.0f32, 0.0f32, 0.4f32)))
+    // Two-hand grip target: a point on the capsule, offset toward the support
+    // hand side (estimated for this demo rig, the idle clip has no grip).
+    let grip_offset = capsule_a.add(capsule_b.sub(capsule_a).scale(0.45f32)).add(math.Vec3.new(-0.14f32, 0.0f32, 0.0f32))
+    let weapon = sang.WeaponRig {
+        right_arm: r_arm,
+        left_arm: l_arm,
+        capsule_a: capsule_a,
+        capsule_b: capsule_b,
+        radius: 0.025f32,
+        grip_offset: grip_offset,
+        grip_rotation: math.Quat.IDENTITY,
+        right_pole: math.Vec3.new(0.3f32, -1.0f32, 0.0f32),
+        left_pole: math.Vec3.new(-0.3f32, -1.0f32, 0.0f32),
+        max_raise_rad: 1.4f32,
+        raise_pref_rad: 0.9f32,
+    }
+    DemoSetup {
+        scene: scene,
+        rig: rig,
+        pose0: pose0,
+        world: world,
+        feet: feet,
+        pelvis: pelvis,
+        right_arm: r_arm,
+        left_arm: l_arm,
+        weapon: weapon,
+        hand_local: math.Vec3.ZERO,
+    }
+}
+
+/// Solutions returned by the full pipeline, for the demo report.
+struct DemoReport {
+    feet: sang.FeetSolution,
+    weapon: sang.WeaponSolution,
+    hand_r: sang.HandSolution,
+    hand_l: sang.HandSolution,
+}
+
+/// Applies the full visual physics pipeline to a pose.
+fn px_solve(d: DemoSetup, mut scratch: sang.BodyScratch, mut sol_scr: sang.SolidsScratch, mut pose: sang.GlbPose) -> DemoReport fails { sang.BodyError } {
+    let feet = sang.feet_solve(d.rig, mut scratch, mut pose, d.world, d.feet, d.pelvis, 0.15f32, 0.25f32, 0.2f32, 1.0f32, 0.0f32)?
+    let state0 = sang.WeaponState { blend: 1.0f32, ..sang.weapon_state_new() }
+    let (weapon, state1) = sang.weapon_solve(d.rig, mut scratch, mut pose, d.world, mut sol_scr, d.weapon, state0)?
+    let _ = state1
+    let hand_r = sang.hand_solve(d.rig, mut scratch, mut pose, d.world, mut sol_scr, d.right_arm, d.hand_local, HAND_RADIUS, d.weapon.right_pole)?
+    let hand_l = sang.hand_solve(d.rig, mut scratch, mut pose, d.world, mut sol_scr, d.left_arm, d.hand_local, HAND_RADIUS, d.weapon.left_pole)?
+    DemoReport { feet: feet, weapon: weapon, hand_r: hand_r, hand_l: hand_l }
+}
+
+/// Deepest contact depth of the weapon capsule in the given pose (0 if clear).
+fn px_weapon_depth(d: DemoSetup, pose: sang.GlbPose, mut sol_scr: sang.SolidsScratch) -> f32 {
+    let wh = pose.node_world[d.right_arm.end]
+    let wa = wh.transform_point3(d.weapon.capsule_a)
+    let wb = wh.transform_point3(d.weapon.capsule_b)
+    match sang.capsule_contact_world(d.world, mut sol_scr, wa, wb, d.weapon.radius) {
+        .Some(c) => c.depth,
+        .None => 0.0f32,
+    }
+}
+
+/// Deepest contact depth of a hand sphere in the given pose (0 if clear).
+fn px_hand_depth(d: DemoSetup, pose: sang.GlbPose, limb: sang.Limb, mut sol_scr: sang.SolidsScratch) -> f32 {
+    let c = pose.node_world[limb.end].transform_point3(d.hand_local)
+    match sang.sphere_contact_world(d.world, mut sol_scr, c, HAND_RADIUS) {
+        .Some(c2) => c2.depth,
+        .None => 0.0f32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+fn px_render_pair(out_without: str, out_with: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    let d = px_setup()?
+    let scratch = sang.body_scratch(d.rig)
+    let sol_scr = sang.solids_scratch()
+    let pose_without = d.pose0.clone()
+    let w_before = px_weapon_depth(d, pose_without, mut sol_scr)
+    let hr_before = px_hand_depth(d, pose_without, d.right_arm, mut sol_scr)
+    let hl_before = px_hand_depth(d, pose_without, d.left_arm, mut sol_scr)
+    px_render(d.scene, pose_without, d.world, d.right_arm.end, d.weapon, out_without)?
+    let pose_with = d.pose0.clone()
+    let report = px_solve(d, mut scratch, mut sol_scr, mut pose_with)?
+    let w_after = px_weapon_depth(d, pose_with, mut sol_scr)
+    let hr_after = px_hand_depth(d, pose_with, d.right_arm, mut sol_scr)
+    let hl_after = px_hand_depth(d, pose_with, d.left_arm, mut sol_scr)
+    px_render(d.scene, pose_with, d.world, d.right_arm.end, d.weapon, out_with)?
+    let mode_str = if report.weapon.mode is sang.WeaponMode.Raise { "raise" } else if report.weapon.mode is sang.WeaponMode.Retract { "retract" } else { "none" }
+    let msg = "render: wrote "
+    msg.push(out_without)
+    msg.push(" and ")
+    msg.push(out_with)
+    msg.push("\nreport: weapon_mode=")
+    msg.push(mode_str)
+    msg.push(" weapon_depth_before=")
+    msg.push(std.text.show(w_before))
+    msg.push(" weapon_depth_after=")
+    msg.push(std.text.show(w_after))
+    msg.push(" hand_r_before=")
+    msg.push(std.text.show(hr_before))
+    msg.push(" hand_r_after=")
+    msg.push(std.text.show(hr_after))
+    msg.push(" hand_l_before=")
+    msg.push(std.text.show(hl_before))
+    msg.push(" hand_l_after=")
+    msg.push(std.text.show(hl_after))
+    msg.push(" feet_planted=")
+    msg.push(std.text.show(report.feet.planted))
+    msg.push(" pelvis_drop=")
+    msg.push(std.text.show(report.feet.pelvis_drop))
+    msg.push(" feet_residual=")
+    msg.push(std.text.show(report.feet.residual))
+    px_print(move msg)
+    ()
+}
+
+/// Median and worst microseconds per phase over chars x reps solves.
+@derive(Copy)
+struct BenchStats {
+    feet_med: f32,
+    feet_worst: f32,
+    weapon_med: f32,
+    weapon_worst: f32,
+    hands_med: f32,
+    hands_worst: f32,
+    total_med: f32,
+    total_worst: f32,
+}
+
+fn px_time_loop(bench: DemoSetup, chars: u64, reps: u64, mut scratch: sang.BodyScratch, mut sol_scr: sang.SolidsScratch) -> BenchStats needs { std.sys.Clock } fails { sang.BodyError } {
+    // Warm-up: allocator and caches hot before any timing.
+    let w = 0u64
+    while w < 3u64 {
+        let c = 0u64
+        while c < chars {
+            let pose = bench.pose0.clone()
+            let _ = px_solve(bench, mut scratch, mut sol_scr, mut pose)?
+            c += 1u64
+        }
+        w += 1u64
+    }
+    let s_feet: Vec<u64> = Vec.with_capacity<u64>(chars * reps)
+    let s_weapon: Vec<u64> = Vec.with_capacity<u64>(chars * reps)
+    let s_hands: Vec<u64> = Vec.with_capacity<u64>(chars * reps)
+    let s_total: Vec<u64> = Vec.with_capacity<u64>(chars * reps)
+    let rep = 0u64
+    while rep < reps {
+        let c = 0u64
+        while c < chars {
+            let pose = bench.pose0.clone()
+            let state = sang.WeaponState { blend: 1.0f32, ..sang.weapon_state_new() }
+            let t0 = std.sys.Clock.now()
+            let _ = sang.feet_solve(bench.rig, mut scratch, mut pose, bench.world, bench.feet, bench.pelvis, 0.15f32, 0.25f32, 0.2f32, 1.0f32, 0.0f32)?
+            let t1 = std.sys.Clock.now()
+            let _ = sang.weapon_solve(bench.rig, mut scratch, mut pose, bench.world, mut sol_scr, bench.weapon, state)?
+            let t2 = std.sys.Clock.now()
+            let _ = sang.hand_solve(bench.rig, mut scratch, mut pose, bench.world, mut sol_scr, bench.right_arm, bench.hand_local, HAND_RADIUS, bench.weapon.right_pole)?
+            let _ = sang.hand_solve(bench.rig, mut scratch, mut pose, bench.world, mut sol_scr, bench.left_arm, bench.hand_local, HAND_RADIUS, bench.weapon.left_pole)?
+            let t3 = std.sys.Clock.now()
+            s_feet.push(t1 - t0)
+            s_weapon.push(t2 - t1)
+            s_hands.push(t3 - t2)
+            s_total.push(t3 - t0)
+            c += 1u64
+        }
+        rep += 1u64
+    }
+    let (feet_med, feet_worst) = px_stats(s_feet)
+    let (weapon_med, weapon_worst) = px_stats(s_weapon)
+    let (hands_med, hands_worst) = px_stats(s_hands)
+    let (total_med, total_worst) = px_stats(s_total)
+    BenchStats {
+        feet_med: feet_med,
+        feet_worst: feet_worst,
+        weapon_med: weapon_med,
+        weapon_worst: weapon_worst,
+        hands_med: hands_med,
+        hands_worst: hands_worst,
+        total_med: total_med,
+        total_worst: total_worst,
+    }
+}
+
+fn px_print_stats(move label: str, solids: u64, st: BenchStats) -> () needs { std.sys.Stdio } {
+    let msg = label
+    msg.push(" solids=")
+    msg.push(std.text.show(solids))
+    msg.push("\n  feet   median_us=")
+    msg.push(std.text.show(st.feet_med))
+    msg.push(" worst_us=")
+    msg.push(std.text.show(st.feet_worst))
+    msg.push("\n  weapon median_us=")
+    msg.push(std.text.show(st.weapon_med))
+    msg.push(" worst_us=")
+    msg.push(std.text.show(st.weapon_worst))
+    msg.push("\n  hands  median_us=")
+    msg.push(std.text.show(st.hands_med))
+    msg.push(" worst_us=")
+    msg.push(std.text.show(st.hands_worst))
+    msg.push("\n  total  median_us=")
+    msg.push(std.text.show(st.total_med))
+    msg.push(" worst_us=")
+    msg.push(std.text.show(st.total_worst))
+    px_print(move msg)
+    ()
+}
+
+fn px_bench(reps: u64) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sang.GlbError, sang.BodyError } {
+    let d = px_setup()?
+    let chars = 100u64
+    let scratch = sang.body_scratch(d.rig)
+    let sol_scr = sang.solids_scratch()
+    // Engaged world: 499 random boxes and one wall in front of the hands so
+    // the weapon contact path is exercised every iteration.
+    let world = sang.solids_world_new(2.0f32)
+    world.ground_y = 0.0f32
+    let s = 20260227u64
+    let i = 0u64
+    while i < 499u64 {
+        let (s1, cx) = px_range(s, -8.0f32, 8.0f32)
+        s = s1
+        let (s2, cz) = px_range(s, -8.0f32, 8.0f32)
+        s = s2
+        let (s3, hx) = px_range(s, 0.1f32, 1.5f32)
+        s = s3
+        let (s4, hz) = px_range(s, 0.1f32, 1.5f32)
+        s = s4
+        let (s5, y0) = px_range(s, 0.0f32, 1.5f32)
+        s = s5
+        let (s6, h) = px_range(s, 0.1f32, 1.5f32)
+        s = s6
+        let (s7, yaw) = px_range(s, -3.15f32, 3.15f32)
+        s = s7
+        let _ = sang.add_solid(mut world, sang.solid_box(cx, cz, hx, hz, y0, y0 + h, yaw))
+        i += 1u64
+    }
+    let r_hand = d.pose0.node_world[d.right_arm.end].w_axis.truncate()
+    let _ = sang.add_solid(mut world, sang.solid_box(r_hand.x - 0.1f32, r_hand.z + 0.3f32, 0.35f32, 0.04f32, 0.0f32, 1.5f32, 0.15f32))
+    let scene_c = d.scene.clone()
+    let rig_c = d.rig.clone()
+    let pose0_c = d.pose0.clone()
+    let engaged = DemoSetup {
+        scene: d.scene,
+        rig: d.rig,
+        pose0: d.pose0,
+        world: world,
+        feet: d.feet,
+        pelvis: d.pelvis,
+        right_arm: d.right_arm,
+        left_arm: d.left_arm,
+        weapon: d.weapon,
+        hand_local: d.hand_local,
+    }
+    let st_engaged = px_time_loop(engaged, chars, reps, mut scratch, mut sol_scr)?
+    let label1 = "bench engaged characters=100 reps="
+    label1.push(std.text.show(reps))
+    px_print_stats(move label1, sang.solids_count(engaged.world), st_engaged)
+    // Open world: one ground slab only, no contact (common case).
+    let open_world = sang.solids_world_new(2.0f32)
+    open_world.ground_y = 0.0f32
+    let _ = sang.add_solid(mut open_world, sang.solid_box(0.0f32, 0.0f32, 8.0f32, 8.0f32, -0.2f32, 0.0f32, 0.0f32))
+    let open = DemoSetup {
+        scene: scene_c,
+        rig: rig_c,
+        pose0: pose0_c,
+        world: open_world,
+        feet: d.feet,
+        pelvis: d.pelvis,
+        right_arm: d.right_arm,
+        left_arm: d.left_arm,
+        weapon: d.weapon,
+        hand_local: d.hand_local,
+    }
+    let st_open = px_time_loop(open, chars, reps, mut scratch, mut sol_scr)?
+    let label2 = "bench open characters=100 reps="
+    label2.push(std.text.show(reps))
+    px_print_stats(move label2, sang.solids_count(open.world), st_open)
+    ()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0u64] == "bench" {
+            let reps = if args.len() > 1u64 { std.num.parse_u64(args[1u64]) ?? 20u64 } else { 20u64 }
+            px_bench(reps)?
+            0u8
+        } else {
+            let out_without = if args.len() > 1u64 { args[1u64] } else { "physics_without.png" }
+            let out_with = if args.len() > 2u64 { args[2u64] } else { "physics_with.png" }
+            px_render_pair(out_without, out_with)?
+            0u8
+        }
+    }
+}

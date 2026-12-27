@@ -28,7 +28,7 @@ namespace sang
 // passes of the same encoder): H/V direction and half/quarter scale are distinct
 // WGSL entry points, not uniforms re-written between passes.
 //
-// Maths: exact mirror of WGSL formulas in sang/gpu_renderer.c; pure
+// Maths: exact mirror of WGSL formulas in sang/gpu_wgsl_post.blood; pure
 // functions testable without GPU, compared against independent Python values
 // (sang/gpu_bloom_tests.blood). The blur uses textureLoad + clamp at edges
 // (NO sampler — also works on the unfilterable RGBA32Float fallback).
@@ -120,7 +120,7 @@ pub fn gpu_bloom_combine(hdr: math.Vec3, glow_half: math.Vec3, glow_quarter: mat
 }
 
 /// Bloom target dimensions derived from full-screen dimensions — MIRROR
-/// of frame uniform construction on C side: half = max(1, w/2),
+/// of the frame uniform construction: half = max(1, w/2),
 /// quarter = max(1, w/4) (INTEGER division, clamped to 1 for tiny
 /// windows). Returns (half_w, half_h, quarter_w, quarter_h).
 pub fn gpu_bloom_scale_dims(w: u64, h: u64) -> (u64, u64, u64, u64) {
@@ -139,8 +139,8 @@ pub fn gpu_bloom_scale_dims(w: u64, h: u64) -> (u64, u64, u64, u64) {
 // Typed wrappers above the GpuHost FFI service
 // ---------------------------------------------------------------------------
 
-/// Bloom debug info (gpu_bloom_info) — staged config read back word by word
-/// on C side (Blood ↔ C layout proof WITHOUT GPU) + activation state.
+/// Bloom debug info (gpu_bloom_info) — staged config read back
+/// WITHOUT GPU + activation state.
 /// 48 bytes < lint limit large_copy_struct (64) → @derive(Copy).
 @derive(Copy)
 pub struct GpuBloomInfo {
@@ -162,54 +162,67 @@ pub struct GpuBloomInfo {
 /// Enables/disables HDR bloom. Has effect ONLY in the deferred HDR path
 /// (gpu_hdr_set_enabled(true)) and on the FINAL debug view. Default: disabled.
 pub fn gpu_bloom_set_enabled(on: bool) needs { GpuHost } {
-    GpuHost.bloom_set_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_bloom_settings()
+    s.enabled = if on { 1 } else { 0 }
+    gpu_put_bloom_settings(s)
 }
 
 /// Glow threshold / knee / intensity. Infinite or NaN inputs ignored
-/// on C side (defaults preserved) — see gpu_bloom_info to read back real state.
+/// (defaults preserved) — see gpu_bloom_info to read back real state.
 pub fn gpu_bloom_set_params(threshold: f32, knee: f32, intensity: f32) needs { GpuHost } {
-    GpuHost.bloom_set_params(threshold, knee, intensity)
+    if !gpu_positive([threshold, knee, intensity]) { return }
+    let s = gpu_bloom_settings()
+    s.params = [threshold, knee, intensity, 0.0]
+    gpu_put_bloom_settings(s)
 }
 
 /// Weights of both scales + blur radii (texels, integers bounded
-/// [BLOOM_RADIUS_MIN, BLOOM_RADIUS_MAX]). Same guards on C side; a
+/// [BLOOM_RADIUS_MIN, BLOOM_RADIUS_MAX]). A
 /// fractional radius is ignored rather than silently truncated in WGSL.
 pub fn gpu_bloom_set_shape(weight_half: f32, weight_quarter: f32, radius_half: f32, radius_quarter: f32) needs { GpuHost } {
-    GpuHost.bloom_set_shape(weight_half, weight_quarter, radius_half, radius_quarter)
+    if !gpu_positive([weight_half, weight_quarter, radius_half, radius_quarter]) { return }
+    for r in [radius_half, radius_quarter] {
+        if r < BLOOM_RADIUS_MIN || r > BLOOM_RADIUS_MAX || std.f32.floor(r) != r { return }
+    }
+    let s = gpu_bloom_settings()
+    s.params2 = [weight_half, weight_quarter, radius_half, radius_quarter]
+    gpu_put_bloom_settings(s)
 }
 
-/// Reads back staged bloom config on C side (12 words: 8 floats + enabled + ready
-/// + quality + pyramid radius; the first 10 words are the classic layout).
+/// Reads back staged bloom config.
 pub fn gpu_bloom_info() -> GpuBloomInfo needs { GpuHost } {
-    let out = std.buf.filled<u64>(12u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 12u64)
-    let n = GpuHost.bloom_debug_read(mut sl)
-    let quality = if n >= 12u64 { out[10u64] } else { 0u64 }
-    let pyr_radius = if n >= 12u64 { std.f32.from_bits(out[11u64].to_u32()) } else { 1.0f32 }
+    let s = gpu_bloom_settings()
+    let r = gpu_renderer()
     GpuBloomInfo {
-        threshold: std.f32.from_bits(out[0u64].to_u32()),
-        knee: std.f32.from_bits(out[1u64].to_u32()),
-        intensity: std.f32.from_bits(out[2u64].to_u32()),
-        weight_half: std.f32.from_bits(out[4u64].to_u32()),
-        weight_quarter: std.f32.from_bits(out[5u64].to_u32()),
-        radius_half: std.f32.from_bits(out[6u64].to_u32()),
-        radius_quarter: std.f32.from_bits(out[7u64].to_u32()),
-        enabled: out[8u64],
-        ready: out[9u64],
-        quality: quality,
-        pyramid_radius: pyr_radius,
+        threshold: s.params[0],
+        knee: s.params[1],
+        intensity: s.params[2],
+        weight_half: s.params2[0],
+        weight_quarter: s.params2[1],
+        radius_half: s.params2[2],
+        radius_quarter: s.params2[3],
+        enabled: s.enabled.to_u64(),
+        ready: (r.bloom.ready | r.pyramid.ready).to_u64(),
+        quality: s.quality.to_u64(),
+        pyramid_radius: s.pyramid_radius,
     }
 }
 
 /// Explicitly selects the bloom quality mode (BLOOM_QUALITY_CLASSIC
 /// = old path unchanged, BLOOM_QUALITY_PYRAMID = 5-level pyramid).
-/// Any other value is ignored on C side (mode preserved).
+/// Any other value is ignored (mode preserved).
 pub fn gpu_bloom_set_quality(mode: u64) needs { GpuHost } {
-    GpuHost.bloom_set_quality(mode)
+    if mode > BLOOM_QUALITY_PYRAMID { return }
+    let s = gpu_bloom_settings()
+    s.quality = mode.to_u32()
+    gpu_put_bloom_settings(s)
 }
 
 /// Pyramid tap radius (13-tap downsample + tent upsample),
 /// bounded [BLOOM_PYR_RADIUS_MIN, BLOOM_PYR_RADIUS_MAX]; out of bounds ignored.
 pub fn gpu_bloom_set_pyramid_radius(radius: f32) needs { GpuHost } {
-    GpuHost.bloom_set_pyramid_radius(radius)
+    if !(radius >= BLOOM_PYR_RADIUS_MIN && radius <= BLOOM_PYR_RADIUS_MAX) { return }
+    let s = gpu_bloom_settings()
+    s.pyramid_radius = radius
+    gpu_put_bloom_settings(s)
 }

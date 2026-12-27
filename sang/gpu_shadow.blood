@@ -15,7 +15,7 @@ namespace sang
 // strictly unchanged (dummy bind group, bit-identical 1.0 visibility).
 //
 // light_vp is computed HERE (pure, math.Mat4.look_at_rh +
-// orthographic_rh_zo) then uploaded as-is: the C renderer never duplicates
+// orthographic_rh_zo) then uploaded as-is: the renderer never repeats
 // matrix maths. The light camera is EXPLICIT: target,
 // direction toward light, distance, half-extents, near/far.
 //
@@ -34,7 +34,7 @@ pub const GPU_DEBUG_SHADOW_MAP: u64 = 8u64
 pub const GPU_DEBUG_SHADOW_VIS: u64 = 9u64
 
 /// Shadow map size: default 1024, bounded [256, 4096] (out-of-bounds
-/// requests are ignored on C side — default preserved).
+/// requests are ignored — default preserved).
 pub const GPU_SHADOW_SIZE_DEFAULT: u64 = 1024u64
 pub const GPU_SHADOW_SIZE_MIN: u64 = 256u64
 pub const GPU_SHADOW_SIZE_MAX: u64 = 4096u64
@@ -118,21 +118,26 @@ pub fn gpu_shadow_pcf3x3_uv(taps: [f32], z_ref: f32, u: f32, v: f32, texel: f32)
 
 /// Enables/disables the shadow map. To combine with HDR mode; the
 /// caster must designate an existing DIRECTIONAL light (validated at
-/// frame on C side, otherwise shadow pass skipped — documented fail-closed).
+/// frame, otherwise shadow pass skipped — documented fail-closed).
 pub fn gpu_shadow_set_enabled(on: bool) needs { GpuHost } {
-    GpuHost.shadow_set_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_shadow_settings()
+    s.enabled = if on { 1 } else { 0 }
+    gpu_put_shadow_settings(s)
 }
 
 /// Index of the caster light in the table submitted by gpu_hdr_set_lights.
 pub fn gpu_shadow_set_caster(index: u64) needs { GpuHost } {
-    GpuHost.shadow_set_caster(index)
+    let s = gpu_shadow_settings()
+    s.caster = index
+    gpu_put_shadow_settings(s)
 }
 
 /// Frame shadow light_vp (gpu_shadow_light_vp). Must be re-submitted when the
 /// light camera changes (caster movement = moving shadow).
 pub fn gpu_shadow_set_light_vp(m: math.Mat4) needs { GpuHost } {
-    let cols = mat4_cols(m)
-    GpuHost.shadow_set_light_vp(cols.view_of())
+    let s = gpu_shadow_settings()
+    s.uniform.light_vp = m
+    gpu_put_shadow_settings(s)
 }
 
 /// Constant bias (subtracted from reference depth), world normal-offset
@@ -141,14 +146,23 @@ pub fn gpu_shadow_set_light_vp(m: math.Mat4) needs { GpuHost } {
 /// bias 0.002, normal_offset 0.02 — justified by the viewer's measured sweep
 /// (--shadow-bias/--shadow-normal-offset, see docs/API.md).
 pub fn gpu_shadow_set_params(bias: f32, normal_offset: f32, z_near: f32, z_far: f32) needs { GpuHost } {
-    GpuHost.shadow_set_params(bias, normal_offset, z_near, z_far)
+    if !gpu_positive([bias, normal_offset, z_near, z_far]) || !(z_near > 0.0) || !(z_far > z_near) { return }
+    let s = gpu_shadow_settings()
+    s.uniform.params[0] = bias
+    s.uniform.params[1] = normal_offset
+    s.uniform.params2[0] = z_near
+    s.uniform.params2[1] = z_far
+    gpu_put_shadow_settings(s)
 }
 
 /// Shadow map size (bounded [256, 4096]). A size change
 /// recreates the map at the next frame (recreation counter) — NEVER on
 /// screen resize.
 pub fn gpu_shadow_set_size(size: u64) needs { GpuHost } {
-    GpuHost.shadow_set_size(size)
+    if size < GPU_SHADOW_SIZE_MIN || size > GPU_SHADOW_SIZE_MAX { return }
+    let s = gpu_shadow_settings()
+    s.size = size.to_u32()
+    gpu_put_shadow_settings(s)
 }
 
 /// Shadow pass stats SEPARATE from color draws (never hidden in
@@ -170,22 +184,21 @@ pub struct GpuShadowStats {
 }
 
 /// Error code: requested shadows but absent or wrong-type caster
-/// or shadow map creation failed (SANG_GPU_ERR_SHADOW on C side).
+/// or shadow map creation failed.
 pub const GPU_ERR_SHADOW: u64 = 10u64
 
 pub fn gpu_shadow_stats() -> GpuShadowStats needs { GpuHost } {
-    let out = std.buf.filled<u64>(8u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 8u64)
-    let _ = GpuHost.shadow_stats(mut sl)
+    let s = gpu_shadow_settings()
+    let stats = gpu_stats()
     GpuShadowStats {
-        shadow_draws: out[0u64],
-        shadow_indices: out[1u64],
-        size: out[2u64],
-        recreations: out[3u64],
-        ready: out[4u64],
-        enabled: out[5u64],
-        caster: out[6u64],
-        error: out[7u64],
+        shadow_draws: stats.shadow_draws,
+        shadow_indices: stats.shadow_indices,
+        size: s.size.to_u64(),
+        recreations: stats.shadow_builds,
+        ready: gpu_renderer().shadow.ready.to_u64(),
+        enabled: s.enabled.to_u64(),
+        caster: s.caster,
+        error: gpu_last_error(),
     }
 }
 
@@ -197,12 +210,13 @@ pub fn gpu_shadow_stats() -> GpuShadowStats needs { GpuHost } {
 /// PRESERVED). PCSS: words 27..30 = params3 (mode, softness,
 /// world_per_texel, max_radius_texels). Returns 31 words.
 pub fn gpu_shadow_debug_read() -> Vec<u64> needs { GpuHost } {
-    let out = std.buf.filled<u64>(31u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 31u64)
-    let n = GpuHost.shadow_debug_read(mut sl)
-    let res: Vec<u64> = Vec.with_capacity<u64>(n)
-    for k in 0..n {
-        res.push(out[k])
-    }
-    res
+    let s = gpu_shadow_settings()
+    let out = gpu_words(mat4_cols(s.uniform.light_vp).view_of())
+    gpu_push_words(mut out, s.uniform.params)
+    gpu_push_words(mut out, s.uniform.params2)
+    out.push(s.enabled.to_u64())
+    out.push(s.caster)
+    out.push(s.size.to_u64())
+    gpu_push_words(mut out, s.uniform.params3)
+    out
 }

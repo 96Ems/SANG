@@ -4,9 +4,10 @@ Real 3D rendering on the host's device via wgpu-native. Native depth
 buffer, hardware clipping, indexed mesh submission, render scale, and
 offscreen capture.
 
-## GPU 3D pass — `gpu.blood`, `gpu_clip.blood`, `gpu_renderer.c`
+## GPU 3D pass — `gpu.blood`, `gpu_clip.blood`, `gpu_frame.blood`
 
-The C renderer (`sang/gpu_renderer.c`) attaches to the ui host via the
+The renderer (`sang/gpu_frame.blood`, see
+[Architecture](../ARCHITECTURE.md)) attaches to the ui host via the
 generic `blood_linux_pre_next` hook: the 3D pass encodes **before** the HUD
 on the same device/queue/target (the UI pass does `loadOp Load`), with no
 CPU readback or per-frame image upload. Headless PNG goes through this
