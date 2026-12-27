@@ -1,6 +1,7 @@
 // Internal C interface for Blood's owned Windows D3D12 + DirectWrite renderer (pkg/ui/win/).
 // Shared between d3d12_win.c, text_win.c, smoke_win.c, and the Win32/DComp shell (shell_win.c).
 #pragma once
+#include <windows.h>
 #include "../ui_host_abi.h"
 #include <math.h>
 #include <stdbool.h>
@@ -254,8 +255,13 @@ int32_t  ui_win_vk_to_key(uint32_t vk);
 uint32_t ui_win_key_events(uint32_t vk, uint32_t scan, uint32_t mods, bool chord, bool is_up,
                            uint32_t layout_ch, int32_t stored_ch, HostEvent *out, uint64_t ts);
 // The character the active layout produces for this key right now (dead keys included;
-// 0 when the key types nothing at all). Never mutates the keyboard state.
-uint32_t win_layout_char(uint32_t vk, uint32_t scan);
+// 0 when the key types nothing at all). Never mutates the keyboard state. chord clears
+// Ctrl/Win from the state first (like xkb, they do not change the keysym character,
+// only the typed text).
+uint32_t win_layout_char(uint32_t vk, uint32_t scan, bool chord);
+// Same translation through an explicit keyboard state and layout (hkl NULL = the
+// thread layout): pure, drivable without a window by the key contract test.
+uint32_t win_layout_char_ex(uint32_t vk, uint32_t scan, const BYTE *state, bool chord, HKL hkl);
 // Returns UI_MOD_REPEAT when WM_KEYDOWN/WM_CHAR lParam has bit 30 (previous state down) set
 // and bit 31 (transition state / released) clear; 0 otherwise.
 uint32_t ui_win_repeat_mod(uint64_t lparam_bits);

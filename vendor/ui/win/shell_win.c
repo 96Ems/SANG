@@ -1289,7 +1289,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             uint32_t scan = (uint32_t)((lp >> 16) & 0xFFu);
             bool altgr = win_is_altgr();
             bool chord = !altgr && (mods & (UI_MOD_CMD | UI_MOD_CTRL)) != 0u;
-            uint32_t layout_ch = win_layout_char(vk, scan);
+            uint32_t layout_ch = win_layout_char(vk, scan, chord);
             if (ui_win_vk_to_key(vk) != 0) {
                 // Named key: remember its scan so WM_CHAR never double-emits it as text.
                 uint32_t kscan = (uint32_t)((lp >> 16) & 0x1FFu);

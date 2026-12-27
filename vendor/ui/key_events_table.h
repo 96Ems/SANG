@@ -21,8 +21,12 @@
 // and b = 0 means the runners assert b against their own hardware code for the
 // key (scan & 0xFF on Windows, the evdev code on Linux).
 //
-// Scenario fields: vk/scan are the Windows virtual key and set-1 scan code
-// (bit 8 of scan = extended key); evdev is the Linux evdev keycode (0 = search
+// Scenario fields: scan is the Windows set-1 scan code (bit 8 = extended key)
+// and identifies the PHYSICAL key; vk is the virtual key Windows delivers in
+// WM_KEYDOWN for that physical key under this layout (layout-resolved: on FR
+// the physical W position delivers VK 0x5A, the key that types z). The Windows
+// runner re-resolves it authoritatively via MapVirtualKeyEx(MAPVK_VSC_TO_VK_EX)
+// and falls back to this value; evdev is the Linux evdev keycode (0 = search
 // the keymap for xkb_name instead, used for the dead-key scenario); xkb_name is
 // the expected keysym name for named keys and dead keys ("" otherwise); a name
 // starting with "dead_" means the press types nothing (WM_DEADCHAR, not
@@ -90,11 +94,11 @@ static const KeyTabScenario k_key_events_table[] = {
     { "us-w-phys",   KEYTAB_US, 0x57, 0x11,  17, "",          0, 0, 0, 119, 0, 0,
       { KT_TEXT(0, 119), KT_UP(0, 119), KT_END } },
     // --- FR layout (azerty): the host reports the ACTIVE LAYOUT character ------
-    { "fr-w-phys",   KEYTAB_FR, 0x57, 0x11,  17, "",          0, 0, 0, 122, 0, 0,
+    { "fr-w-phys",   KEYTAB_FR, 0x5A, 0x11,  17, "",          0, 0, 0, 122, 0, 0,
       { KT_TEXT(0, 122), KT_UP(0, 122), KT_END } }, // physical W position types z on FR
-    { "fr-z-phys",   KEYTAB_FR, 0x5A, 0x2C,  44, "",          0, 0, 0, 119, 0, 0,
+    { "fr-z-phys",   KEYTAB_FR, 0x57, 0x2C,  44, "",          0, 0, 0, 119, 0, 0,
       { KT_TEXT(0, 119), KT_UP(0, 119), KT_END } }, // physical Z position types w on FR
-    { "fr-q-phys",   KEYTAB_FR, 0x51, 0x10,  16, "",          0, 0, 0,  97, 0, 0,
+    { "fr-q-phys",   KEYTAB_FR, 0x41, 0x10,  16, "",          0, 0, 0,  97, 0, 0,
       { KT_TEXT(0, 97), KT_UP(0, 97), KT_END } },  // physical Q position types a on FR
     { "fr-1-plain",  KEYTAB_FR, 0x31, 0x02,   2, "",          0, 0, 0,  38, 0, 0,
       { KT_TEXT(0, 38), KT_UP(0, 38), KT_END } },  // FR digit row unshifted: &

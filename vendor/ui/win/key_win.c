@@ -80,14 +80,32 @@ static int32_t win_modifier_code(uint32_t vk) {
 // with a = 0 (its key_up has no zero check); the press itself types nothing
 // (WM_DEADCHAR, not WM_CHAR). Flag bit 0 keeps ToUnicode from mutating the
 // keyboard state, so this probe never eats a pending dead key.
-uint32_t win_layout_char(uint32_t vk, uint32_t scan) {
-    BYTE state[256];
-    if (!GetKeyboardState(state)) return 0u;
+//
+// chord clears Ctrl and Win from the keyboard state before translating: like
+// xkb, they do not change the keysym character, only the typed text, and
+// ToUnicode would otherwise answer a control code (Ctrl+A -> 0x01) instead of
+// the layout character. AltGr is never a chord (it types text), so its Ctrl
+// stays and the AltGr level character (euro, ...) is still produced. hkl != NULL
+// translates through that layout (ToUnicodeEx); NULL uses the thread layout.
+uint32_t win_layout_char_ex(uint32_t vk, uint32_t scan, const BYTE *state, bool chord, HKL hkl) {
+    BYTE masked[256];
+    memcpy(masked, state, sizeof(masked));
+    if (chord) {
+        masked[VK_CONTROL] = 0; masked[VK_LCONTROL] = 0; masked[VK_RCONTROL] = 0;
+        masked[VK_LWIN] = 0;    masked[VK_RWIN] = 0;
+    }
     wchar_t buf[8];
     memset(buf, 0, sizeof(buf));
-    int n = ToUnicode(vk, scan, state, buf, 8, 1u);
+    int n = hkl ? ToUnicodeEx(vk, scan, masked, buf, 8, 1u, hkl)
+                : ToUnicode(vk, scan, masked, buf, 8, 1u);
     if (n <= 0) return 0u; // dead key or no translation: 0, like xkb
     return (uint32_t)buf[0];
+}
+
+uint32_t win_layout_char(uint32_t vk, uint32_t scan, bool chord) {
+    BYTE state[256];
+    if (!GetKeyboardState(state)) return 0u;
+    return win_layout_char_ex(vk, scan, state, chord, NULL);
 }
 
 // Pure key translation, lot 5 fix (see the file header for the contract).
