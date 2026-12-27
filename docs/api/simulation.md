@@ -263,3 +263,70 @@ let (lo, hi) = sang.glb_scene_bounds(scene)?
   height < 0 and non-finite floats. Non-finite noise/height inputs => safe
   fallback (0 or `base_y`). No texture; `normals_generated = false` because
   normals are explicitly provided.
+
+## Procedural surfaces — `procgen_surface.blood`
+
+Pure and deterministic module (no service, no clock) for ground and building
+detail: hashes, a triangle batcher bucketed by material, and a street grid
+with the queries needed to lay detail out according to the place. The batch
+becomes a regular `GlbStaticScene`, ready for `gpu_model_build_static`: one
+upload per area, one instance per frame.
+
+Conventions: Y is up, the ground is XZ, quads are wound counter-clockwise seen
+from their front face, and yaw follows `model_matrix`. Colors are linear.
+
+```blood
+pub fn proc_hash4(seed: u64, a: u64, b: u64, c: u64) -> u64
+pub fn proc_unit(h: u64, lane: u64) -> f32 // [0, 1), lane 0..7
+pub fn proc_span(h: u64, lane: u64, lo: f32, hi: f32) -> f32
+
+pub struct ProcBucket { material, positions, normals, indices }
+pub struct ProcBatch { pub buckets: Vec<ProcBucket> = [] }
+
+pub fn proc_batch_new() -> ProcBatch
+pub fn proc_batch_material(mut b: ProcBatch, name: str, color: math.Vec3, emissive: math.Vec3, metallic: f32, roughness: f32) -> u64
+pub fn proc_frame_point(x: f32, z: f32, yaw: f32, lx: f32, y: f32, lz: f32) -> math.Vec3
+
+// Surfaces; `material` is the handle returned by proc_batch_material.
+pub fn proc_batch_quad(mut b, material, p0, p1, p2, p3)
+pub fn proc_batch_rect(mut b, material, x, z, hx, hz, y, yaw)
+pub fn proc_batch_box(mut b, material, x, z, hx, hz, y0, y1, yaw)      // no bottom
+pub fn proc_batch_beam(mut b, material, from, to, half)
+pub fn proc_batch_disc(mut b, material, x, z, radius, y, segments)
+pub fn proc_batch_blob(mut b, material, x, z, rx, rz, y, seed, segments)
+pub fn proc_batch_ring(mut b, material, x, z, inner, outer, y, segments)
+pub fn proc_batch_cylinder(mut b, material, x, z, radius, y0, y1, segments)
+pub fn proc_batch_dashes(mut b, material, x0, z0, x1, z1, width, dash, gap, y, wear, seed)
+
+pub fn proc_batch_vertex_count(b: ProcBatch) -> u64
+pub fn proc_batch_triangle_count(b: ProcBatch) -> u64
+pub fn proc_batch_scene(b: ProcBatch) -> GlbStaticScene
+
+pub const PROC_SIDE_NEG_Z: u32 = 1u32  // also POS_X = 2, POS_Z = 4, NEG_X = 8
+
+pub struct ProcGrid { cols, rows, cell, min_x, min_z, open: Vec<bool> }
+
+pub fn proc_grid_new(cols: u32, rows: u32, cell: f32, min_x: f32, min_z: f32) -> ProcGrid
+pub fn proc_grid_open_at(mut g: ProcGrid, x: f32, z: f32)
+pub fn proc_grid_is_open(g: ProcGrid, col: i64, row: i64) -> bool
+pub fn proc_grid_center(g: ProcGrid, col: i64, row: i64) -> math.Vec3
+pub fn proc_grid_wall_mask(g: ProcGrid, col: i64, row: i64) -> u32
+pub fn proc_grid_run(g: ProcGrid, col: i64, row: i64, along_x: bool) -> u32
+pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
+```
+
+- **Refused input**: an unknown material or a degenerate surface adds nothing;
+  points outside the grid are ignored and count as solid.
+- **Variants**: two cells touching by a side or a corner never share one
+  (guaranteed for `count >= 5`).
+- **Cost**: draw order inside a model follows material declaration order;
+  declare the upper layers first so depth testing rejects covered fragments.
+- **Empty batch**: gives a scene without primitives, which
+  `gpu_model_build_static` refuses; check `proc_batch_triangle_count` first.
+
+```blood
+let b = sang.proc_batch_new()
+let road = sang.proc_batch_material(mut b, "road", math.Vec3 { x: 0.04f32, y: 0.05f32, z: 0.07f32 }, math.Vec3.ZERO, 0.0f32, 0.8f32)
+sang.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32)
+let scene = sang.proc_batch_scene(b)
+```

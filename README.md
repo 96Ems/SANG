@@ -25,6 +25,8 @@ your game owns the main loop and the window.
 - **2D collisions** (`collision.blood`): circle/AABB tests, ray casts,
   spatial hashing on the XZ plane.
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
+- **Procedural surfaces** (`procgen_surface.blood`): batched ground and
+  building detail, street grid queries.
 
 ### Rendering
 - **GPU 3D pass** (`gpu.blood` + `gpu_renderer.c`): real 3D on the host's
