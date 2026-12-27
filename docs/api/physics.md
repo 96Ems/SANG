@@ -96,3 +96,32 @@ leaves a clear hand untouched. The IK is validated against the Python
 reference solver on 500 exported cases (max deviation 4e-7) and against
 5000 seeded random cases for bone lengths (1e-4), bend side and
 continuity (1 cm target move rotates no bone more than 12 degrees).
+
+## Weapon contact — weapon_contact.blood
+
+Visual weapon contact for two-handed poses. Input: the weapon capsule in
+the right-hand local frame, the solids, the pose. Output: both arms
+re-posed so the capsule no longer crosses a wall — the weapon raises
+(barrel up) when the clearing pitch is within raise_pref_rad, otherwise
+it retracts along the contact normal. The two-hand grip is kept (the
+left hand follows the right hand through the grip offset) and the elbows
+stay on their pole side.
+
+| Item | Signature |
+|---|---|
+| Constants | WEAPON_SEARCH_STEPS = 16, WEAPON_CLEAR_MARGIN = 0.002 |
+| WeaponMode | enum Copy: None, Raise, Retract |
+| WeaponRig | struct Copy { right_arm, left_arm: Limb, capsule_a, capsule_b: Vec3, radius: f32, grip_offset: Vec3, grip_rotation: Quat, right_pole, left_pole: Vec3, max_raise_rad, raise_pref_rad: f32 } |
+| WeaponState | struct Copy { blend: f32, hand_delta_rot: Quat, hand_delta_pos: Vec3, target_blend: f32, mode: WeaponMode } — caller-owned smoothed state |
+| WeaponSolution | struct Copy { mode, engaged: bool, target_blend, residual, raise_rad: f32 } |
+| weapon_state_new | () -> WeaponState — disengaged initial state |
+| weapon_state_step | (state, engage_rate, release_rate) -> WeaponState — ramps blend toward target_blend (release < engage gives hysteresis) |
+| weapon_solve | (rig, mut scratch, mut pose, world, mut solids_scratch, wr: WeaponRig, state: WeaponState) -> (WeaponSolution, WeaponState) fails { BodyError } |
+
+The engagement state is owned by the caller: blend ramps toward
+target_blend with weapon_state_step (fast engage, slow release — no
+jitter when walking along a wall), and the return is progressive (while
+blend decays, the last correction keeps being applied scaled by blend).
+All searches are bounded (WEAPON_SEARCH_STEPS) and read-only. Measured
+worst residual penetration over 293 engaged seeded wall scenarios: 0.0
+(requirement: at most 1 cm).

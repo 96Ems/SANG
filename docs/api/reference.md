@@ -878,3 +878,14 @@ module documents in this directory.
 ---
 
 Total: 684 public items.
+## Weapon contact — weapon_contact.blood
+
+- WEAPON_SEARCH_STEPS (const)
+- WEAPON_CLEAR_MARGIN (const)
+- WeaponMode (enum)
+- WeaponRig (struct)
+- WeaponState (struct)
+- WeaponSolution (struct)
+- weapon_state_new (fn)
+- weapon_state_step (fn)
+- weapon_solve (fn)
