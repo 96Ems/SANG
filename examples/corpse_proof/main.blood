@@ -1,0 +1,641 @@
+namespace corpse_proof
+
+// ============================================================================
+// corpse_proof — GPU headless boards for sang::corpse (minimal death slide).
+// The cyborg death clip keeps playing; corpse moves only the root (slide,
+// yaw along walls, ground height and tilt). Witnesses are read from the
+// pose: head, hips, feet and hands.
+//
+// Modes:
+//   wall_front <outdir>  slide into a wall facing the fall
+//   wall_side <outdir>   slide along a wall on the side
+//   corner <outdir>      slide into a corner (two walls)
+//   step <outdir>        slide onto a step
+//   seeds <outdir>       6 final poses from different hit angles
+//   bench                cost of 48 corpses (active then settled)
+//   trace                print the wall_front timeline every 5 frames
+// ============================================================================
+
+const MODEL: str = "assets/models/cyborg-rig.glb"
+const CELL_W: f32 = 480.0f32
+const CELL_H: f32 = 480.0f32
+const CAPTURES: [u64; 8] = [0u64, 15u64, 30u64, 45u64, 60u64, 80u64, 100u64, 130u64]
+const FRAMES: u64 = 130u64
+
+fn cp_print(move msg: str) -> () needs { std.sys.Stdio } {
+    let s = msg
+    s.push("\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+    ()
+}
+
+fn cp_find(scene: sang.GlbRiggedScene, name: str) -> u64 {
+    let i = 0u64
+    while i < scene.nodes.len() {
+        if scene.nodes[i].name == name { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+fn cp_mat(r: f32, g: f32, b: f32, em: f32) -> sang.GpuMaterial {
+    sang.GpuMaterial {
+        base_color: math.Vec4.new(r, g, b, 1.0f32),
+        emissive: math.Vec4.new(r * em, g * em, b * em, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.9f32,
+    }
+}
+
+fn cp_prism(mut verts: Vec<sang.GpuVertex>, mut idx: Vec<u32>, corners: [math.Vec3; 8], center: math.Vec3, mat: u32) {
+    let quads: [u64; 24] = [
+        0u64, 4u64, 6u64, 2u64,
+        1u64, 3u64, 7u64, 5u64,
+        0u64, 1u64, 5u64, 4u64,
+        2u64, 6u64, 7u64, 3u64,
+        0u64, 2u64, 3u64, 1u64,
+        4u64, 5u64, 7u64, 6u64,
+    ]
+    let q = 0u64
+    while q < 24u64 {
+        let p0 = corners[quads[q]]
+        let p1 = corners[quads[q + 1u64]]
+        let p2 = corners[quads[q + 2u64]]
+        let p3 = corners[quads[q + 3u64]]
+        let n = p1.sub(p0).cross(p2.sub(p0))
+        let fc = p0.add(p1).add(p2).add(p3).scale(0.25f32)
+        let flip = n.dot(fc.sub(center)) < 0.0f32
+        let nn = if flip { n.scale(-1.0f32).normalize_or_zero() } else { n.normalize_or_zero() }
+        let base = verts.len().to_u32()
+        if flip {
+            verts.push(sang.GpuVertex { position: p0, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p3, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p2, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p1, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+        } else {
+            verts.push(sang.GpuVertex { position: p0, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p1, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p2, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+            verts.push(sang.GpuVertex { position: p3, normal: nn, uv: math.Vec2.ZERO, material_index: mat })
+        }
+        idx.push(base)
+        idx.push(base + 1u32)
+        idx.push(base + 2u32)
+        idx.push(base)
+        idx.push(base + 2u32)
+        idx.push(base + 3u32)
+        q += 4u64
+    }
+}
+
+fn cp_box(mut verts: Vec<sang.GpuVertex>, mut idx: Vec<u32>, c: math.Vec3, h: math.Vec3, mat: u32) {
+    let corners: [math.Vec3; 8] = [
+        c.add(math.Vec3.new(h.x, h.y, -h.z)),
+        c.add(math.Vec3.new(h.x, -h.y, -h.z)),
+        c.add(math.Vec3.new(-h.x, h.y, -h.z)),
+        c.add(math.Vec3.new(-h.x, -h.y, -h.z)),
+        c.add(math.Vec3.new(h.x, h.y, h.z)),
+        c.add(math.Vec3.new(h.x, -h.y, h.z)),
+        c.add(math.Vec3.new(-h.x, h.y, h.z)),
+        c.add(math.Vec3.new(-h.x, -h.y, h.z)),
+    ]
+    cp_prism(mut verts, mut idx, corners, c, mat)
+}
+
+struct CpSetup {
+    scene: sang.GlbRiggedScene,
+    rig: sang.BodyRig,
+    death_clip: u64,
+    death_dur: f32,
+    hips: u64,
+    ground_y: f32,
+    def: sang.CorpseDef,
+}
+
+fn cp_setup() -> CpSetup needs { std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError } {
+    let scene = sang.glb_load_rigged_scene_file(MODEL)?
+    let bind = sang.glb_rigged_scene_bind_pose(scene)?
+    let rig = sang.body_rig(scene, bind)?
+    let base = sang.glb_rigged_scene_pose_clip_named_at(scene, "idle", 0.6f32)?
+    let clips = sang.glb_rigged_scene_clips(scene)
+    let death_clip = 0u64
+    let death_dur = 1.0f32
+    let found = false
+    let ci = 0u64
+    while ci < clips.len() {
+        if clips[ci].name == "death" {
+            death_clip = clips[ci].index
+            death_dur = clips[ci].duration
+            found = true
+        }
+        ci += 1u64
+    }
+    if !found { cp_print("corpse-proof: no death clip, using clip 0") }
+    let hips = cp_find(scene, "Hips")
+    let head = cp_find(scene, "Head")
+    let foot_l = cp_find(scene, "LeftFoot")
+    let foot_r = cp_find(scene, "RightFoot")
+    let hand_l = cp_find(scene, "LeftHand")
+    let hand_r = cp_find(scene, "RightHand")
+    let foot_l_w = base.node_world[foot_l].w_axis.truncate()
+    let foot_r_w = base.node_world[foot_r].w_axis.truncate()
+    let ground_y = std.f32.min(foot_l_w.y, foot_r_w.y) - 0.05f32
+    let def = sang.corpse_def_new()
+    def.witnesses.push(sang.CorpseWitness { node: head, radius: 0.11f32 })
+    def.witnesses.push(sang.CorpseWitness { node: hips, radius: 0.13f32 })
+    def.witnesses.push(sang.CorpseWitness { node: foot_l, radius: 0.07f32 })
+    def.witnesses.push(sang.CorpseWitness { node: foot_r, radius: 0.07f32 })
+    def.witnesses.push(sang.CorpseWitness { node: hand_l, radius: 0.06f32 })
+    def.witnesses.push(sang.CorpseWitness { node: hand_r, radius: 0.06f32 })
+    let final = sang.glb_rigged_scene_pose_clip_at(scene, death_clip, death_dur)?
+    def.final_root = final.node_world[hips].w_axis.truncate()
+    def.final_witnesses.push(final.node_world[head].w_axis.truncate())
+    def.final_witnesses.push(final.node_world[hips].w_axis.truncate())
+    def.final_witnesses.push(final.node_world[foot_l].w_axis.truncate())
+    def.final_witnesses.push(final.node_world[foot_r].w_axis.truncate())
+    def.final_witnesses.push(final.node_world[hand_l].w_axis.truncate())
+    def.final_witnesses.push(final.node_world[hand_r].w_axis.truncate())
+    let msg = "setup: ground_y="
+    msg.push(std.text.show(ground_y))
+    msg.push(" death_dur=")
+    msg.push(std.text.show(death_dur))
+    msg.push(" hips=")
+    msg.push(std.text.show(hips))
+    cp_print(move msg)
+    CpSetup { scene: scene, rig: rig, death_clip: death_clip, death_dur: death_dur, hips: hips, ground_y: ground_y, def: def }
+}
+
+fn cp_solids(gy: f32, mode: str) -> sang.SolidWorld {
+    let s = sang.solids_world_new(2.0f32)
+    s.ground_y = gy
+    let _ = sang.add_solid(mut s, sang.solid_box(0.0f32, 0.0f32, 8.0f32, 8.0f32, gy - 0.2f32, gy, 0.0f32))
+    if mode == "wall_front" || mode == "corner" {
+        let _ = sang.add_solid(mut s, sang.solid_box(0.0f32, 2.0f32, 3.0f32, 0.05f32, gy, gy + 2.0f32, 0.0f32))
+    }
+    if mode == "wall_side" {
+        let _ = sang.add_solid(mut s, sang.solid_box(1.3f32, 0.0f32, 0.05f32, 3.0f32, gy, gy + 2.0f32, 0.0f32))
+    }
+    if mode == "corner" {
+        let _ = sang.add_solid(mut s, sang.solid_box(1.5f32, 0.0f32, 0.05f32, 3.0f32, gy, gy + 2.0f32, 0.0f32))
+    }
+    if mode == "step" {
+        let _ = sang.add_solid(mut s, sang.solid_box(0.0f32, 1.2f32, 0.9f32, 0.6f32, gy, gy + 0.25f32, 0.0f32))
+    }
+    s
+}
+
+fn cp_hit(mode: str) -> sang.CorpseHit {
+    if mode == "wall_side" {
+        sang.CorpseHit { dir: math.Vec3.new(0.3f32, 0.0f32, 1.0f32), speed: 2.6f32 }
+    } else if mode == "corner" {
+        sang.CorpseHit { dir: math.Vec3.new(0.5f32, 0.0f32, 1.0f32), speed: 2.8f32 }
+    } else if mode == "step" {
+        sang.CorpseHit { dir: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), speed: 2.2f32 }
+    } else {
+        sang.CorpseHit { dir: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), speed: 3.0f32 }
+    }
+}
+
+fn cp_center(gy: f32, mode: str) -> math.Vec3 {
+    if mode == "wall_side" {
+        math.Vec3.new(0.6f32, gy + 0.7f32, 0.8f32)
+    } else if mode == "corner" {
+        math.Vec3.new(0.7f32, gy + 0.7f32, 1.0f32)
+    } else if mode == "step" {
+        math.Vec3.new(0.0f32, gy + 0.6f32, 0.9f32)
+    } else {
+        math.Vec3.new(0.0f32, gy + 0.7f32, 1.0f32)
+    }
+}
+
+fn cp_mats(st: CpSetup) -> Vec<sang.GpuMaterial> {
+    let mats: Vec<sang.GpuMaterial> = Vec.with_capacity<sang.GpuMaterial>(3u64 + st.scene.primitives.len())
+    mats.push(cp_mat(0.34f32, 0.42f32, 0.30f32, 0.05f32))
+    mats.push(cp_mat(0.46f32, 0.54f32, 0.66f32, 0.05f32))
+    mats.push(cp_mat(0.48f32, 0.38f32, 0.26f32, 0.05f32))
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let pi = 0u64
+    while pi < st.scene.primitives.len() {
+        let prim = st.scene.primitives[pi]
+        mats.push(sang.gpu_material_from_glb(prim.material, white))
+        pi += 1u64
+    }
+    mats
+}
+
+fn cp_render(mut sh: ui.Window, st: CpSetup, pose: sang.GlbPose, mats: [sang.GpuMaterial], path: str, mode: str) -> bool needs { ui.WindowHost, sang.GpuHost } fails { sang.GlbError, sang.BodyError } {
+    let gy = st.ground_y
+    let c = cp_center(gy, mode)
+    // Camera on the body side of every wall: a fixed offset put the side
+    // walls between the eye and the body, hiding it.
+    let eye_off = if mode == "wall_front" {
+        math.Vec3.new(-5.2f32, 3.9f32, -5.4f32)
+    } else if mode == "wall_side" {
+        math.Vec3.new(-5.5f32, 3.9f32, -5.0f32)
+    } else if mode == "corner" {
+        math.Vec3.new(-5.5f32, 3.9f32, -5.5f32)
+    } else {
+        math.Vec3.new(4.6f32, 3.9f32, -6.8f32)
+    }
+    let eye = c.add(eye_off)
+    let cam = sang.ortho_camera(eye, c, math.Vec3.Y, 2.6f32, 0.5f32, 80.0f32)
+    let vp = sang.ortho_view_projection(cam, CELL_W, CELL_H)
+    sang.gpu_begin_frame()
+    sang.gpu_set_view_proj(vp)
+    sang.gpu_set_eye(eye)
+    sang.gpu_set_light_dir(math.Vec3.new(0.4f32, 0.9f32, 0.3f32).normalize_or_zero())
+    sang.gpu_set_clear_color(0.62f32, 0.66f32, 0.72f32, 1.0f32)
+    sang.gpu_set_ambient(0.55f32)
+    let _ = sang.gpu_set_materials(mats)
+    let verts: Vec<sang.GpuVertex> = Vec.with_capacity<sang.GpuVertex>(64u64)
+    let idx: Vec<u32> = Vec.with_capacity<u32>(72u64)
+    cp_box(mut verts, mut idx, math.Vec3.new(0.0f32, gy - 0.1f32, 0.0f32), math.Vec3.new(25.0f32, 0.1f32, 25.0f32), 0u32)
+    if mode == "wall_front" || mode == "corner" {
+        cp_box(mut verts, mut idx, math.Vec3.new(0.0f32, gy + 1.0f32, 2.0f32), math.Vec3.new(3.0f32, 1.0f32, 0.05f32), 1u32)
+    }
+    if mode == "wall_side" {
+        cp_box(mut verts, mut idx, math.Vec3.new(1.3f32, gy + 1.0f32, 0.0f32), math.Vec3.new(0.05f32, 1.0f32, 3.0f32), 1u32)
+    }
+    if mode == "corner" {
+        cp_box(mut verts, mut idx, math.Vec3.new(1.5f32, gy + 1.0f32, 0.0f32), math.Vec3.new(0.05f32, 1.0f32, 3.0f32), 1u32)
+    }
+    if mode == "step" {
+        cp_box(mut verts, mut idx, math.Vec3.new(0.0f32, gy + 0.125f32, 1.2f32), math.Vec3.new(0.9f32, 0.125f32, 0.6f32), 2u32)
+    }
+    let _ = sang.gpu_submit_mesh(verts.view_of(), idx.view_of(), sang.GPU_KEEP_MATERIAL)
+    let skinned = sang.glb_rigged_scene_skin(st.scene, pose)?
+    let pi = 0u64
+    while pi < skinned.primitives.len() {
+        let prim = skinned.primitives[pi]
+        let vv = sang.gpu_vertices_from_skinned(prim, (3u64 + pi).to_u32(), sang.ModelTransform {})
+        let _ = sang.gpu_submit_mesh(vv.view_of(), prim.indices.view_of(), sang.GPU_KEEP_MATERIAL)
+        pi += 1u64
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    ui.Window.screenshot(sh, path)
+}
+
+fn cp_trace_line(world: sang.CorpseWorld, slot: u64, frame: u64) -> () needs { std.sys.Stdio } {
+    let off = sang.corpse_root_offset(world, slot)
+    let msg = "f="
+    msg.push(std.text.show(frame))
+    msg.push(" off=")
+    msg.push(std.text.show(off.x))
+    msg.push(",")
+    msg.push(std.text.show(off.y))
+    msg.push(",")
+    msg.push(std.text.show(off.z))
+    msg.push(" yaw=")
+    msg.push(std.text.show(sang.corpse_yaw(world, slot) * 57.29578f32))
+    msg.push(" sp=")
+    msg.push(std.text.show(sang.corpse_speed(world, slot)))
+    msg.push(" settled=")
+    msg.push(if sang.corpse_body_settled(world, slot) { "1" } else { "0" })
+    cp_print(move msg)
+    ()
+}
+
+fn cp_run(mode: str, outdir: str, trace: bool) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    let st = cp_setup()?
+    let solids = cp_solids(st.ground_y, mode)
+    let world = sang.corpse_world_new()
+    let slot = sang.corpse_spawn(mut world, st.def, cp_hit(mode), 77u64)
+    let sscratch = sang.solids_scratch()
+    let bscratch = sang.body_scratch(st.rig)
+    let sh = ui.Window.open(CELL_W, CELL_H, "corpse-proof", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        cp_print("corpse-proof: headless opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        cp_print("corpse-proof: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let mats = cp_mats(st)
+    let last = sang.glb_rigged_scene_pose_clip_at(st.scene, st.death_clip, 0.0f32)?
+    let frame = 0u64
+    let ci = 0u64
+    while frame <= FRAMES {
+        let t = std.f32.min(frame.to_f32() * sang.CORPSE_DT, st.death_dur)
+        let pose = sang.glb_rigged_scene_pose_clip_at(st.scene, st.death_clip, t)?
+        if sang.corpse_body_settled(world, slot) {
+            pose = last.clone()
+        } else {
+            sang.corpse_apply(st.rig, mut bscratch, mut pose, mut world, slot, solids, mut sscratch, st.hips)?
+            last = pose.clone()
+        }
+        if trace && frame % 5u64 == 0u64 {
+            cp_trace_line(world, slot, frame)
+        }
+        if !trace && ci < 8u64 && frame == CAPTURES[ci] {
+            let path = outdir.clone()
+            path.push("/")
+            path.push(mode.clone())
+            path.push("_")
+            path.push(std.text.show(ci))
+            path.push(".png")
+            let ok = cp_render(mut sh, st, pose, mats.view_of(), path, mode)?
+            let msg = mode.clone()
+            msg.push(" frame=")
+            msg.push(std.text.show(frame))
+            msg.push(" settled=")
+            msg.push(if sang.corpse_body_settled(world, slot) { "1" } else { "0" })
+            msg.push(" shot=")
+            msg.push(if ok { "ok" } else { "fail" })
+            cp_print(move msg)
+            ci += 1u64
+        }
+        frame += 1u64
+    }
+    0u8
+}
+
+fn cp_seeds(outdir: str) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    let st = cp_setup()?
+    let sh = ui.Window.open(CELL_W, CELL_H, "corpse-proof", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        cp_print("corpse-proof: headless opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        cp_print("corpse-proof: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let mats = cp_mats(st)
+    let solids = cp_solids(st.ground_y, "free")
+    let s = 1u64
+    while s <= 6u64 {
+        let world = sang.corpse_world_new()
+        let ang = s.to_f32() * 1.0471976f32
+        let hit = sang.CorpseHit { dir: math.Vec3.new(std.f32.cos(ang), 0.0f32, std.f32.sin(ang)), speed: 2.6f32 }
+        let slot = sang.corpse_spawn(mut world, st.def, hit, 500u64 + s)
+        let sscratch = sang.solids_scratch()
+        let bscratch = sang.body_scratch(st.rig)
+        let last = sang.glb_rigged_scene_pose_clip_at(st.scene, st.death_clip, 0.0f32)?
+        let frame = 0u64
+        while frame <= 150u64 {
+            let t = std.f32.min(frame.to_f32() * sang.CORPSE_DT, st.death_dur)
+            let pose = sang.glb_rigged_scene_pose_clip_at(st.scene, st.death_clip, t)?
+            if sang.corpse_body_settled(world, slot) {
+                pose = last.clone()
+            } else {
+                sang.corpse_apply(st.rig, mut bscratch, mut pose, mut world, slot, solids, mut sscratch, st.hips)?
+                last = pose.clone()
+            }
+            frame += 1u64
+        }
+        let path = outdir.clone()
+        path.push("/seeds_")
+        path.push(std.text.show(s))
+        path.push(".png")
+        let ok = cp_render(mut sh, st, last, mats.view_of(), path, "free")?
+        let msg = "seeds seed="
+        msg.push(std.text.show(s))
+        msg.push(" settled=")
+        msg.push(if sang.corpse_body_settled(world, slot) { "1" } else { "0" })
+        msg.push(" shot=")
+        msg.push(if ok { "ok" } else { "fail" })
+        cp_print(move msg)
+        s += 1u64
+    }
+    0u8
+}
+
+fn cp_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { sang.GlbError, sang.BodyError } {
+    let st = cp_setup()?
+    let solids = cp_solids(st.ground_y, "free")
+    let world = sang.corpse_world_new()
+    let scratch = sang.solids_scratch()
+    let i = 0u64
+    while i < sang.CORPSE_CAP {
+        let hit = sang.CorpseHit { dir: math.Vec3.new(0.2f32, 0.0f32, 1.0f32), speed: 2.0f32 + 0.02f32 * i.to_f32() }
+        let _ = sang.corpse_spawn(mut world, st.def, hit, 900u64 + i)
+        i += 1u64
+    }
+    let stand: [math.Vec3; 6] = [
+        math.Vec3.new(0.0f32, 1.60f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.95f32, 0.0f32),
+        math.Vec3.new(0.12f32, 0.08f32, 0.0f32),
+        math.Vec3.new(-0.12f32, 0.08f32, 0.0f32),
+        math.Vec3.new(0.25f32, 0.85f32, 0.0f32),
+        math.Vec3.new(-0.25f32, 0.85f32, 0.0f32),
+    ]
+    let lie: [math.Vec3; 6] = [
+        math.Vec3.new(0.0f32, 0.12f32, -0.55f32),
+        math.Vec3.new(0.0f32, 0.14f32, 0.0f32),
+        math.Vec3.new(0.12f32, 0.10f32, 0.75f32),
+        math.Vec3.new(-0.12f32, 0.10f32, 0.75f32),
+        math.Vec3.new(0.30f32, 0.10f32, 0.10f32),
+        math.Vec3.new(-0.30f32, 0.10f32, 0.10f32),
+    ]
+    let wclip: [math.Vec3; 8] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    // Active phase, open field: 30 timed rounds while the bodies slide.
+    let ta0 = std.sys.Clock.now()
+    let ra = 0u64
+    while ra < 30u64 {
+        let ka = std.f32.clamp(ra.to_f32() / 45.0f32, 0.0f32, 1.0f32)
+        let ja = 0u64
+        while ja < 6u64 {
+            wclip[ja] = stand[ja].add(lie[ja].sub(stand[ja]).scale(ka))
+            ja += 1u64
+        }
+        let root_a = math.Vec3.new(0.0f32, 0.95f32 + (0.14f32 - 0.95f32) * ka, 0.0f32)
+        let ba = 0u64
+        while ba < sang.CORPSE_CAP {
+            sang.corpse_step(mut world, ba, solids, mut scratch, root_a, wclip, 6u64)
+            ba += 1u64
+        }
+        ra += 1u64
+    }
+    let ta1 = std.sys.Clock.now()
+    let active_us = (ta1 - ta0).to_f32() / 1000.0f32 / 30.0f32
+    // Active phase against a wall: contact queries fire every frame.
+    let solids_w = cp_solids(st.ground_y, "wall_front")
+    let world_w = sang.corpse_world_new()
+    let i2 = 0u64
+    while i2 < sang.CORPSE_CAP {
+        let hit_w = sang.CorpseHit { dir: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), speed: 2.0f32 + 0.02f32 * i2.to_f32() }
+        let _ = sang.corpse_spawn(mut world_w, st.def, hit_w, 900u64 + i2)
+        i2 += 1u64
+    }
+    let tw0 = std.sys.Clock.now()
+    let rw = 0u64
+    while rw < 30u64 {
+        let kw = std.f32.clamp(rw.to_f32() / 45.0f32, 0.0f32, 1.0f32)
+        let jw = 0u64
+        while jw < 6u64 {
+            wclip[jw] = stand[jw].add(lie[jw].sub(stand[jw]).scale(kw))
+            jw += 1u64
+        }
+        let root_w = math.Vec3.new(0.0f32, 0.95f32 + (0.14f32 - 0.95f32) * kw, 0.0f32)
+        let bw = 0u64
+        while bw < sang.CORPSE_CAP {
+            sang.corpse_step(mut world_w, bw, solids_w, mut scratch, root_w, wclip, 6u64)
+            bw += 1u64
+        }
+        rw += 1u64
+    }
+    let tw1 = std.sys.Clock.now()
+    let wall_us = (tw1 - tw0).to_f32() / 1000.0f32 / 30.0f32
+    let step_fn = 30u64
+    while step_fn < 200u64 {
+        let k = std.f32.clamp(step_fn.to_f32() / 45.0f32, 0.0f32, 1.0f32)
+        let j = 0u64
+        while j < 6u64 {
+            wclip[j] = stand[j].add(lie[j].sub(stand[j]).scale(k))
+            j += 1u64
+        }
+        let root = math.Vec3.new(0.0f32, 0.95f32 + (0.14f32 - 0.95f32) * k, 0.0f32)
+        let b = 0u64
+        while b < sang.CORPSE_CAP {
+            sang.corpse_step(mut world, b, solids, mut scratch, root, wclip, 6u64)
+            b += 1u64
+        }
+        step_fn += 1u64
+    }
+    let settled_count = 0u64
+    let b2 = 0u64
+    while b2 < sang.CORPSE_CAP {
+        if sang.corpse_body_settled(world, b2) { settled_count = settled_count + 1u64 }
+        b2 += 1u64
+    }
+    let t0 = std.sys.Clock.now()
+    let r = 0u64
+    while r < 60u64 {
+        let b3 = 0u64
+        while b3 < sang.CORPSE_CAP {
+            sang.corpse_step(mut world, b3, solids, mut scratch, math.Vec3.new(0.0f32, 0.14f32, 0.0f32), wclip, 6u64)
+            b3 += 1u64
+        }
+        r += 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    let total_us = (t1 - t0).to_f32() / 1000.0f32
+    let msg = "bench corpse bodies=48 active_free_us="
+    msg.push(std.text.show(active_us))
+    msg.push(" active_wall_us=")
+    msg.push(std.text.show(wall_us))
+    msg.push(" settled=")
+    msg.push(std.text.show(settled_count))
+    msg.push(" settled_step_us=")
+    msg.push(std.text.show(total_us / 60.0f32))
+    cp_print(move msg)
+    0u8
+}
+
+fn cp_xform(m: math.Mat4, v: math.Vec3) -> math.Vec3 {
+    m.x_axis.truncate().scale(v.x).add(m.y_axis.truncate().scale(v.y)).add(m.z_axis.truncate().scale(v.z))
+}
+
+fn cp_trace2() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let solids = sang.solids_world_new(2.0f32)
+    solids.ground_y = 0.0f32
+    let _ = sang.add_solid(mut solids, sang.solid_box(0.0f32, 1.5f32, 3.0f32, 0.05f32, 0.0f32, 2.0f32, 0.0f32))
+    let def = sang.corpse_def_new()
+    let radii: [f32; 5] = [0.10f32, 0.12f32, 0.07f32, 0.07f32, 0.06f32]
+    let i = 0u64
+    while i < 5u64 {
+        def.witnesses.push(sang.CorpseWitness { node: i, radius: radii[i] })
+        i += 1u64
+    }
+    def.final_root = math.Vec3.new(0.0f32, 0.14f32, 0.0f32)
+    let lie: [math.Vec3; 5] = [
+        math.Vec3.new(0.0f32, 0.12f32, -0.55f32),
+        math.Vec3.new(0.0f32, 0.14f32, 0.0f32),
+        math.Vec3.new(0.12f32, 0.10f32, 0.75f32),
+        math.Vec3.new(-0.12f32, 0.10f32, 0.75f32),
+        math.Vec3.new(0.30f32, 0.10f32, 0.10f32),
+    ]
+    let j = 0u64
+    while j < 5u64 {
+        def.final_witnesses.push(lie[j])
+        j += 1u64
+    }
+    let stand: [math.Vec3; 5] = [
+        math.Vec3.new(0.0f32, 1.60f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.95f32, 0.0f32),
+        math.Vec3.new(0.12f32, 0.08f32, 0.0f32),
+        math.Vec3.new(-0.12f32, 0.08f32, 0.0f32),
+        math.Vec3.new(0.25f32, 0.85f32, 0.0f32),
+    ]
+    let world = sang.corpse_world_new()
+    let slot = sang.corpse_spawn(mut world, def, sang.CorpseHit { dir: math.Vec3.new(0.0f32, 0.0f32, 1.0f32), speed: 3.0f32 }, 7u64)
+    let scratch = sang.solids_scratch()
+    let wclip: [math.Vec3; 8] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let f = 0u64
+    while f <= 150u64 {
+        let t = f.to_f32() * sang.CORPSE_DT
+        let k = std.f32.clamp(t / 0.75f32, 0.0f32, 1.0f32)
+        let q = 0u64
+        while q < 5u64 {
+            wclip[q] = stand[q].add(lie[q].sub(stand[q]).scale(k))
+            q += 1u64
+        }
+        let root = math.Vec3.new(0.0f32, 0.95f32 + (0.14f32 - 0.95f32) * k, 0.0f32)
+        sang.corpse_step(mut world, slot, solids, mut scratch, root, wclip, 5u64)
+        if f % 5u64 == 0u64 {
+            let off = sang.corpse_root_offset(world, slot)
+            let rot = sang.corpse_rotation(world, slot)
+            let msg = "f="
+            msg.push(std.text.show(f))
+            msg.push(" off=")
+            msg.push(std.text.show(off.x))
+            msg.push(",")
+            msg.push(std.text.show(off.y))
+            msg.push(",")
+            msg.push(std.text.show(off.z))
+            msg.push(" yaw=")
+            msg.push(std.text.show(sang.corpse_yaw(world, slot) * 57.29578f32))
+            msg.push(" sp=")
+            msg.push(std.text.show(sang.corpse_speed(world, slot)))
+            msg.push(" wz=")
+            let w2 = 0u64
+            while w2 < 5u64 {
+                let w = cp_xform(rot, wclip[w2].sub(root)).add(root).add(off)
+                msg.push(std.text.show(w.z))
+                msg.push(" ")
+                w2 += 1u64
+            }
+            msg.push(" settled=")
+            msg.push(if sang.corpse_body_settled(world, slot) { "1" } else { "0" })
+            cp_print(move msg)
+        }
+        f += 1u64
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { sang.GlbError, sang.BodyError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if args.len() > 0u64 { args[0u64] } else { "wall_front" }
+        let outdir = if args.len() > 1u64 { args[1u64] } else { "out/corpse-proof" }
+        if mode == "bench" {
+            cp_bench()?
+            0u8
+        } else if mode == "trace2" {
+            cp_trace2()
+            0u8
+        } else if mode == "trace" {
+            let rc = provide { ui.WindowHost, sang.GpuHost } {
+                cp_run("wall_front", outdir, true)?
+            }
+            rc
+        } else if mode == "seeds" {
+            let rc = provide { ui.WindowHost, sang.GpuHost } {
+                cp_seeds(outdir)?
+            }
+            rc
+        } else {
+            let rc = provide { ui.WindowHost, sang.GpuHost } {
+                cp_run(mode, outdir, false)?
+            }
+            rc
+        }
+    }
+}
