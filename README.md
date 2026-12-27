@@ -35,8 +35,8 @@ your game owns the main loop and the window.
   building detail, street grid queries.
 
 ### Rendering
-- **GPU 3D pass** (`gpu.blood` + `gpu_renderer.c`): real 3D on the host's
-  device via wgpu-native. Native depth buffer, hardware clipping, indexed
+- **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
+  device via wgpu-native, driven from Blood through command buffers. Native depth buffer, hardware clipping, indexed
   meshes. Encoded before the UI HUD on the same encoder.
 - **GPU skinning + instancing** (`gpu_skin.blood`): 4-influence skinning,
   batched instanced draws (up to 256 instances per model type).

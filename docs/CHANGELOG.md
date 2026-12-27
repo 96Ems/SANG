@@ -38,6 +38,16 @@ not guarantee backward compatibility before 1.0.
 - Documentation checker (`scripts/check_docs`) verifying that all
   public items are documented and no French text remains.
 
+### Changed
+- The renderer is written in Blood. `gpu_rhi.c`, about 900 lines, replaces
+  `gpu_renderer.c` and `gpu_surface.h`: it creates GPU objects and replays the
+  command buffers that Blood records. Shaders, passes, culling, batching and
+  uploads are in `gpu_*.blood`. The public API is unchanged.
+- Culled instances are no longer uploaded, so `bytes_frame` counts the instances
+  drawn.
+- A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
+  models.
+
 ## 0.1.0
 
 Initial public version of the SANG library, extracted from the

@@ -23,7 +23,7 @@ pub fn gpu_tex_format_of_mime(mime: str) -> u64 {
     if mime == GLB_MIME_PNG { GPU_TEX_FMT_PNG } else { GPU_TEX_FMT_JPEG }
 }
 
-/// Info of an uploaded GPU texture (read back on C side, WITHOUT GPU required:
+/// Info of an uploaded GPU texture (WITHOUT GPU required:
 /// CPU copies of levels are kept for debug and upload
 /// paresseux au pre-pass).
 @derive(Copy)
@@ -46,18 +46,48 @@ pub struct GpuTexInfo {
 /// or 0 on error (gpu_last_error: 2 = invalid sampler, 13 = decoding/format,
 /// 14 = no more free slot).
 pub fn gpu_upload_texture(bytes: [u8], declared_format: u64, sampler: GlbSamplerInfo) -> u64 needs { GpuHost } {
-    // A refused image goes through as an empty chain: the renderer owns
-    // gpu_last_error and reports 13 after checking the sampler and the slots.
-    let (w, h, format, chain) = match move gpu_tex_decode(bytes, declared_format) {
+    gpu_set_error(GPU_ERR_NONE)
+    if !tex_sampler_valid(sampler) { gpu_set_error(GPU_ERR_BAD_ARG); return 0 }
+    let table = gpu_textures()
+    let slot = 0u64
+    while slot < table.len() && table[slot].used != 0 { slot += 1 }
+    if slot == GPU_MAX_TEXTURES { gpu_set_error(GPU_ERR_TEX_SLOTS); return 0 }
+    let decoded = gpu_tex_decode(bytes, declared_format)
+    let (width, height, format, chain) = match move decoded {
         .Ok(img) => (img.width, img.height, img.format, tex_packed_chain(move img)),
         .Err(_) => (0u64, 0u64, 0u64, Vec.with_capacity<u8>(0u64)),
     }
-    GpuHost.upload_texture(chain.view_of(), w, h, format, sampler.mag_filter, sampler.min_filter, sampler.wrap_s, sampler.wrap_t)
+    let levels = tex_level_count(width, height)
+    if levels == 0 || chain.len() != tex_level_offset(width, height, levels) { gpu_set_error(GPU_ERR_TEX); return 0 }
+    let pixels = GpuHost.array_new()
+    if pixels == 0 || GpuHost.set_u8(pixels, 1, chain.view_of()) == 0 { gpu_set_error(GPU_ERR_CAPACITY); return 0 }
+    let generation = gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0 })
+    gpu_put_texture(slot, GpuTexture {
+        used: 1,
+        generation,
+        width,
+        height,
+        levels,
+        format,
+        mag_filter: sampler.mag_filter,
+        min_filter: sampler.min_filter,
+        wrap_s: sampler.wrap_s,
+        wrap_t: sampler.wrap_t,
+        a_pixels: pixels,
+    })
+    gpu_textures_changed()
+    gpu_id(slot, generation)
 }
 
 /// Frees a texture (CPU copies + GPU objects). False if unknown/stale id.
 pub fn gpu_free_texture(tex_id: u64) -> bool needs { GpuHost } {
-    GpuHost.free_texture(tex_id) == 1u64
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(t) = gpu_texture_of(tex_id) else { return gpu_refuse(GPU_ERR_BAD_MODEL) }
+    GpuHost.array_free(t.a_pixels)
+    GpuHost.scope(gpu_texture_scope(gpu_id_slot(tex_id)))
+    gpu_put_texture(gpu_id_slot(tex_id), GpuTexture { generation: t.generation })
+    gpu_textures_changed()
+    true
 }
 
 /// Arms/disarms TEXTURED pipelines (viewer --textures flag). DISABLED
@@ -65,7 +95,9 @@ pub fn gpu_free_texture(tex_id: u64) -> bool needs { GpuHost } {
 /// unchanged (same WGSL modules, pipelines, bind groups — no regression
 /// byte-for-byte proven by SHA-256 in scripts/verify).
 pub fn gpu_set_textures_enabled(on: bool) needs { GpuHost } {
-    GpuHost.textures_set_enabled(if on { 1u64 } else { 0u64 })
+    let s = gpu_scene()
+    s.textured = if on { 1 } else { 0 }
+    gpu_put_scene(s)
 }
 
 /// Configures the texture slots of the R1 path (global table parallel to
@@ -74,80 +106,81 @@ pub fn gpu_set_textures_enabled(on: bool) needs { GpuHost } {
 /// (0 = internal 1×1 white fallback). Returns false if invalid configuration
 /// (slot >= 8 outside NONE, more than 8 slots, unknown id).
 pub fn gpu_set_material_textures(mat_slots: [u32], slot_textures: [u64]) -> bool needs { GpuHost } {
-    GpuHost.set_material_textures(mat_slots, slot_textures) == 1u64
+    gpu_set_error(GPU_ERR_NONE)
+    if !gpu_slots_valid(mat_slots, slot_textures) { return gpu_refuse(GPU_ERR_TEX_SLOTS) }
+    let _ = GpuHost.set_u32(GPU_A_MATERIAL_SLOTS, 4, mat_slots)
+    GpuHost.array_clear(GPU_A_SLOT_TEXTURES)
+    if mat_slots.len() != 0 { let _ = GpuHost.set_u64(GPU_A_SLOT_TEXTURES, 8, slot_textures) }
+    let s = gpu_session()
+    s.material_textures_version += 1
+    gpu_put_session(s)
+    true
 }
 
 /// Number of live textures (global table, max 64).
 pub fn gpu_tex_count() -> u64 needs { GpuHost } {
-    GpuHost.tex_count()
+    let count = 0u64
+    for t in gpu_textures() { count += t.used.to_u64() }
+    count
 }
 
 /// Info of an uploaded texture. .None if unknown/stale id.
 pub fn gpu_tex_info(tex_id: u64) -> Option<GpuTexInfo> needs { GpuHost } {
-    let out = std.buf.filled<u64>(6u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 6u64)
-    let n = GpuHost.tex_info(tex_id, mut sl)
-    if n != 6u64 { return .None }
+    let .Some(t) = gpu_texture_of(tex_id) else { return .None }
     .Some(GpuTexInfo {
-        width: out[0u64],
-        height: out[1u64],
-        levels: out[2u64],
-        format: out[3u64],
-        gpu_ready: out[4u64],
-        generation: out[5u64],
+        width: t.width,
+        height: t.height,
+        levels: t.levels,
+        format: t.format,
+        gpu_ready: if t.view != 0 { 1 } else { 0 },
+        generation: t.generation.to_u64(),
     })
 }
 
 /// Reads back the 4 RGBA bytes of a texel of a mip level (CPU copy — WITHOUT
 /// GPU). .None if id/level/coordinates out of bounds.
 pub fn gpu_tex_read_pixel(tex_id: u64, level: u64, x: u64, y: u64) -> Option<(u64, u64, u64, u64)> needs { GpuHost } {
-    let out = std.buf.filled<u64>(4u64, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, 4u64)
-    let n = GpuHost.tex_read_pixel(tex_id, level, x, y, mut sl)
-    if n != 4u64 { return .None }
-    .Some((out[0u64], out[1u64], out[2u64], out[3u64]))
+    let .Some(t) = gpu_texture_of(tex_id) else { return .None }
+    if level >= t.levels { return .None }
+    let width = tex_level_size(t.width, level)
+    if x >= width || y >= tex_level_size(t.height, level) { return .None }
+    let px: [u8; 4] = [0u8; 4]
+    let _ = GpuHost.read_u8(t.a_pixels, 1, tex_level_offset(t.width, t.height, level) + (y * width + x) * 4, mut px)
+    .Some((px[0].to_u64(), px[1].to_u64(), px[2].to_u64(), px[3].to_u64()))
 }
 
 /// Reads back the slot configuration of an uploaded model: returns
 /// (mat_slots, slot_textures). Empty vecs if unknown model.
-/// D3: the readback buffer is sized DYNAMICALLY from the
-/// model material count (2 + materials + 8 ids max) — the old
-/// fixed 64-word buffer could be exceeded with ≥64 materials (the C
-/// incremented n beyond the writes → out-of-buffer read). The C
-/// now explicitly refuses (return 0 + last_error TEX_SLOTS) if the
-/// required layout exceeds out_cap, with no write at all; here the sizing
-/// dynamic makes this case impossible by construction.
+/// Sized from the model, whatever its number of materials.
 pub fn gpu_model_tex_slots(model_id: u64) -> (Vec<u32>, Vec<u64>) needs { GpuHost } {
-    let mat_slots: Vec<u32> = []
-    let slot_textures: Vec<u64> = []
-    // Model material count (None → unknown model → empty vecs).
-    let info = gpu_model_info(model_id)
-    let mats = match info {
-        .None => { return (mat_slots, slot_textures) },
-        .Some(t) => t.2,
-    }
-    // 2 count words + mat slots + 8 ids max (GPU_TEX_MAX_SLOTS).
-    let cap = 2u64 + mats + 8u64
-    let out = std.buf.filled<u64>(cap, 0u64)
-    let sl: [u64] = std.buf.slice_mut<u64>(mut out, 0u64, cap)
-    let n = GpuHost.model_tex_slots(model_id, mut sl)
-    // Read-back layout: [0] = mat_slots count, then the slots, then [..] = count
-    // slot_textures, then the ids — see sang_gpu_debug_read_model_tex_slots.
-    // n counts ONLY real writes and never exceeds cap (bounded C).
-    if n >= 1u64 && n <= cap {
-        let mc = out[0u64]
-        if 1u64 + mc <= n {
-            for i in 0..mc {
-                if 1u64 + i < n { mat_slots.push(out[1u64 + i].to_u32()) }
-            }
-        }
-        let base = 1u64 + mc
-        if base < n {
-            let tc = out[base]
-            for i in 0..tc {
-                if base + 1u64 + i < n { slot_textures.push(out[base + 1u64 + i]) }
-            }
-        }
-    }
-    (mat_slots, slot_textures)
+    let .Some(m) = gpu_model_of(model_id) else { return ([], []) }
+    (gpu_read_all_u32(m.a_slots), gpu_read_all_u64(m.a_textures))
 }
+
+// ---------------------------------------------------------------------------
+// Layout of a packed mipmap chain
+// ---------------------------------------------------------------------------
+
+fn tex_level_size(size: u64, level: u64) -> u64 { std.num.max(size >> level.to_u32(), 1) }
+
+/// First byte of a level, RGBA8.
+fn tex_level_offset(width: u64, height: u64, level: u64) -> u64 {
+    let at = 0u64
+    for l in 0..level { at += tex_level_size(width, l) * tex_level_size(height, l) * 4 }
+    at
+}
+
+/// Levels of a full chain, 0 for a size that cannot be uploaded.
+priv fn tex_level_count(width: u64, height: u64) -> u64 {
+    if width == 0 || height == 0 || width > TEX_MAX_DIM || height > TEX_MAX_DIM { return 0 }
+    gpu_tex_mip_levels(width, height)
+}
+
+/// Filters and wraps with the values of glTF.
+priv fn tex_sampler_valid(s: GlbSamplerInfo) -> bool {
+    let min = s.min_filter
+    (s.mag_filter == 9728 || s.mag_filter == 9729) && (min == 9728 || min == 9729 || min >= 9984 && min <= 9987)
+        && tex_wrap_known(s.wrap_s) && tex_wrap_known(s.wrap_t)
+}
+
+priv fn tex_wrap_known(code: u64) -> bool { code == 33071 || code == 33648 || code == 10497 }

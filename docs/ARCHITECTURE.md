@@ -31,7 +31,7 @@ the window, and the game state.
 |  debug, interaction,       |  metrics, input aggregation
 |  hdr_loop, hdr_math        |  HDR loop helpers
 +---------------------------+
-|  FFI C sources             |  gpu_renderer.c, audio_host.c,
+|  FFI C sources             |  gpu_rhi.c, audio_host.c,
 |  (sang/*.c)                |  audio_alsa.c, ogg_vorbis.c
 +---------------------------+
 |  Vendored dependencies     |  image, math, ui, abi, verify (vendor/)
@@ -80,7 +80,7 @@ exposed to Blood via FFI:
 
 | C file | Role | FFI symbols |
 |---|---|---|
-| `gpu_renderer.c` | GPU 3D pipeline (wgpu-native) | `sang_gpu_*` |
+| `gpu_rhi.c` | Execution layer over wgpu-native: creates objects from descriptors, replays command buffers | `sang_gpu_*` |
 | `audio_host.c` | Lock-free rings, clip memory, null mode; hands blocks to the Blood mixer | `sang_audio_*` |
 | `audio_alsa.c` | Linux output and its thread, behind `audio_device.h` | none |
 | `ogg_vorbis.c` | OGG/Vorbis decoding (libvorbisfile) | `sang_ogg_*` |
@@ -90,8 +90,38 @@ not disabled; C sources are compiled with the workspace's compiler
 wrapper (`tools/wgpu-cc`).
 
 All game-facing logic — simulation, cameras, GLB parsing, scene
-graph, animation sampling, texture decoding and mipmaps — is pure Blood. C is used only where
-direct hardware access (GPU, audio device) requires it.
+graph, animation sampling, texture decoding and mipmaps — is pure Blood, and
+so is the whole renderer. C is used only where direct hardware access (GPU,
+audio device) requires it.
+
+## Renderer
+
+Blood owns the frame: which passes run, with which pipelines, what is culled,
+sorted, batched and uploaded, and every shader. `gpu_rhi.c` holds no shader and
+takes no rendering decision; it is the only file that names wgpu-native.
+
+| File | Role |
+|---|---|
+| `gpu_host.blood` | The FFI service: descriptors, format and state codes, command buffer |
+| `gpu_graph.blood` | State of a frame, creation helpers, lifetime scopes, pipeline builders |
+| `gpu_frame.blood` | Entry point of the hook, order of the passes, prewarm, offscreen capture |
+| `gpu_geometry.blood` | Static and skinned geometry, culling, batching, shadow map, cutout |
+| `gpu_textures.blood` | Texture objects and their bind groups |
+| `gpu_lighting.blood` | G-buffer, deferred lighting, environment, reflections, light volume |
+| `gpu_effects.blood` | Post-processing, bloom, transparent effects, render scale, timestamps |
+| `gpu_models.blood`, `gpu_state.blood`, `gpu_values.blood` | Uploaded models, settings and counters, input checks |
+| `gpu_wgsl_*.blood` | Shaders |
+
+Three rules keep the boundary cheap:
+
+- **Commands are grouped.** A pass is recorded in Blood as `u32` words
+  (`GpuCommands`) and replayed by one `run` call, whatever the number of draws.
+- **Bulk data does not cross twice.** Meshes, instances and palettes are handed
+  over as slices; per-frame arrays are uploaded in one write each.
+- **Objects belong to scopes.** Every GPU object is created in a numbered scope,
+  and releasing a scope releases what it holds. Losing the device releases all.
+
+A backend other than wgpu-native replaces `gpu_rhi.c` and nothing else.
 
 ## Workspace layout
 

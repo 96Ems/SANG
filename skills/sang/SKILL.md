@@ -144,7 +144,7 @@ view.tris(tris.view_of())
 ## GPU 3D pass — native depth + hardware near clipping
 
 Alternative to the 2D path for games that want a real depth buffer.
-The C renderer (`sang/gpu_renderer.c`) attaches to the ui host: the 3D
+The renderer (`sang/gpu_frame.blood`) attaches to the ui host: the 3D
 pass encodes **before** the HUD on the same device/queue/target, with no
 CPU readback or per-frame image upload.
 

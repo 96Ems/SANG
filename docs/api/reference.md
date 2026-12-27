@@ -402,6 +402,10 @@ module documents in this directory.
 - gpu_env_info (fn)
 - gpu_env_debug_read (fn)
 
+## Gpu Frame — gpu_frame.blood
+
+- gpu_render_window (fn)
+
 ## Gpu Fx — gpu_fx.blood
 
 - FX_SHAPE_HALO (const)
