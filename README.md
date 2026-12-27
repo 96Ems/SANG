@@ -82,7 +82,7 @@ your game owns the main loop and the window.
 - **Procedural audio** (`audio.blood`): synthesized effects, 32-voice mixer
   with per-voice gain/pan/pitch.
 - **WAV decoding** (`wav.blood`): PCM16 WAV loading.
-- **Audio device** (`audio_device.c`, `audio_mixer.c`): ALSA output on Linux.
+- **Audio device** (`audio_rt.blood`, `audio_host.c`, `audio_alsa.c`): ALSA output on Linux.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,

@@ -67,6 +67,15 @@ Directive project's engine spike.
   JPEG is refused instead of being completed with gray.
   **To upgrade**: add `vendor/sang/vendor/image` to the members of your
   `workspace.blood`.
+- One audio mixer, in Blood (`audio_mix.blood`), for the offline engine and the
+  audio thread. The C copy (`audio_mixer.c`) is gone; `audio_host.c` keeps the
+  rings and hands over one block per call, `audio_alsa.c` the Linux device.
+  Same sound, slightly less time per block.
+  **To upgrade**: the mixer state moved to `AudioEngine.mix`
+  (`engine.time_frames` is now `engine.time_frames()`, `engine.voices` is
+  `engine.mix.voices`, and so on). `AudioHost.write_wav` is replaced by
+  `audio_write_wav`, `AudioHost.dump_wav` by `dump_frames`/`dump_read`, and
+  `AudioHost.adapt_probe` by `AudioAdapt`.
 
 ### Platform
 - Linux x86-64, Wayland/XCB, Vulkan (wgpu-native 29.0.1.1).

@@ -28,8 +28,6 @@ module documents in this directory.
 - AudioWave (enum)
 - AudioTone (struct)
 - AudioClip (struct)
-- AudioVoice (struct)
-- AudioThrottle (struct)
 - AudioEngine (struct)
 - audio_engine_new (fn)
 - AudioEngine (fn)
@@ -42,7 +40,6 @@ module documents in this directory.
 - audio_mix_into (fn)
 - audio_reverb_mono (fn)
 - audio_loop_wrap (fn)
-- audio_limit (fn)
 - AudioEngine (fn)
 - AudioEngine (fn)
 - AudioEngine (fn)
@@ -55,6 +52,30 @@ module documents in this directory.
 - AudioEngine (fn)
 - AudioEngine (fn)
 - audio_wav_bytes (fn)
+- audio_write_wav (fn)
+
+## Audio Mix — audio_mix.blood
+
+- AUDIO_MAX_RELEASES (const)
+- AudioVoice (struct)
+- AudioThrottle (struct)
+- AudioMix (struct)
+- audio_limit (fn)
+
+## Audio Rt — audio_rt.blood
+
+- AudioEvent (struct)
+- AudioClipRef (struct)
+- AudioRtIo (struct)
+- AudioRt (struct)
+- AudioAdapt (struct)
+- AudioAdapt.latency_us (fn)
+- AudioAdapt.miss (fn)
+- AudioAdapt.tick (fn)
+- sang_audio_rt_size (fn)
+- sang_audio_rt_init (fn)
+- sang_audio_rt_block (fn)
+- sang_audio_rt_feedback (fn)
 
 ## Aura Fx — aura_fx.blood
 

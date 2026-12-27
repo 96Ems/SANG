@@ -1,7 +1,7 @@
-/// Tests of the C real-time mixer (dedicated audio thread, audio_mixer.c) in
+/// Tests of the real-time mixer (audio_rt.blood behind audio_host.c) in
 /// deterministic "null" mode: open_null + set_clip + SPSC events + pump +
-/// stats + WAV dump, with sample-by-sample comparison against the reference
-/// Blood mixer (AudioEngine.render). A single test touches the global
+/// stats + WAV dump, with sample-by-sample comparison against the offline
+/// engine (AudioEngine.render). A single test touches the global
 /// device to avoid any race between tests.
 namespace sang
 
@@ -25,11 +25,14 @@ priv fn rt_flat(value: f32, samples: u64) -> Vec<f32> {
     v
 }
 
-priv fn rt_dump() -> Vec<f32> needs { sang.AudioHost, std.sys.Fs } fails { std.sys.IoError, WavError } {
-    assert sang.AudioHost.dump_wav(std.bytes.of_str("/tmp/sang_rt_speech.wav")) == 1u64
-    let bytes = std.sys.Fs.read("/tmp/sang_rt_speech.wav")?
-    let clip = wav_decode(move bytes)?
-    clip.samples.clone()
+/// Left channel of the recorded blocks.
+priv fn rt_dump() -> Vec<f32> needs { sang.AudioHost } {
+    let frames = sang.AudioHost.dump_frames()
+    let both = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    assert sang.AudioHost.dump_read(mut both) == frames
+    let left = Vec.with_capacity<f32>(frames)
+    for i in 0..frames { left.push(both[i * 2u64]) }
+    left
 }
 
 priv fn rt_stats() -> Vec<u64> needs { sang.AudioHost } {
@@ -43,8 +46,8 @@ priv fn rt_stats() -> Vec<u64> needs { sang.AudioHost } {
     st
 }
 
-test "audio rt: null C mixer — play, loops, music, stats, Blood reference" {
-    provide { sang.AudioHost, std.sys.SystemFs } {
+test "audio rt: null device — play, loops, music, stats, Blood reference" {
+    provide { sang.AudioHost } {
         assert sang.AudioHost.open_null() == 1u64
         defer sang.AudioHost.close()
         assert sang.AudioHost.opened() == 1u64
@@ -70,23 +73,17 @@ test "audio rt: null C mixer — play, loops, music, stats, Blood reference" {
         assert st[1u64] == 2048u64
         assert st[9u64] == 1u64
 
-        // sample-by-sample comparison with the Blood mixer
+        // sample-by-sample comparison with the offline engine
         let href = e.play_ex(0u64, 0.5f32, 0.0f32, 100u8, false)
         assert href != 0u64
         let ref = e.render(2048u64, [])
-        assert sang.AudioHost.dump_wav(std.bytes.of_str("/tmp/sang_rt_dump.wav")) == 1u64
-        let bytes = std.sys.Fs.read("/tmp/sang_rt_dump.wav")?
-        let clip = wav_decode(move bytes)?
-        assert clip.samples.len() == 2048u64
-        let maxdiff = 0.0f32
-        let i = 0u64
-        while i < 2048u64 {
-            let rm = (ref[i * 2u64] + ref[i * 2u64 + 1u64]) * 0.5f32
-            let d = std.f32.abs(rm - clip.samples[i])
-            if d > maxdiff { maxdiff = d }
-            i += 1u64
+        let mixed = rt_dump()
+        assert mixed.len() == 2048u64
+        for i in 0..2048u64 {
+            // The engine ramps over one block of 2048 frames, the device over
+            // four of 512: nothing moves here, so they agree exactly.
+            assert std.f32.abs(mixed[i] - ref[i * 2u64]) < 0.000001f32
         }
-        assert maxdiff < 0.01f32
 
         // idempotent loop channel: start, update, stop
         assert sang.AudioHost.loop_set(3u64, 1u64, 0.4f32, 0.0f32, 45u64, 0u64, 1u64) == 1u64
@@ -167,7 +164,7 @@ test "audio rt: null C mixer — play, loops, music, stats, Blood reference" {
         assert sang.AudioHost.speech_buffered() == 4096u64
         assert sang.AudioHost.dump_enable(96000u64) == 1u64
         assert sang.AudioHost.pump(16u64) == 16u64
-        let cut = rt_dump()?
+        let cut = rt_dump()
         assert std.f32.abs(cut[0u64] - 0.2f32) < 0.01f32
         assert std.f32.abs(cut[1200u64] - 0.1f32) < 0.01f32
         let n = 1u64
@@ -201,7 +198,7 @@ test "audio rt: null C mixer — play, loops, music, stats, Blood reference" {
         assert sang.AudioHost.submit_music(bed.view_of()) == 48000u64
         assert sang.AudioHost.dump_enable(96000u64) == 1u64
         assert sang.AudioHost.pump(40u64) == 40u64
-        let ducked = rt_dump()?
+        let ducked = rt_dump()
         assert std.f32.abs(ducked[20000u64] - 0.25f32 * 0.42f32) < 0.01f32
         assert sang.AudioHost.set_speech_gain(0.0f32) == 1u64
     }
@@ -209,35 +206,78 @@ test "audio rt: null C mixer — play, loops, music, stats, Blood reference" {
 
 /// Adaptive buffer: the state machine steps up after two misses
 /// within a 10 s window (base + 10 ms, max base + 20 ms) and steps back down
-/// after two clean minutes. Driven by the adapt_probe hook,
-/// without device nor thread (dedicated instance, no race with the device).
+/// after two clean minutes.
 test "audio rt: adaptive buffer — step up after 2 misses in 10 s, step down after 2 clean min" {
-    provide { sang.AudioHost } {
-        // base 25 ms
-        assert sang.AudioHost.adapt_probe(0u64, 25000u64) == 25000u64
-        // isolated miss does not step up
-        assert sang.AudioHost.adapt_probe(1u64, 1000u64) == 25000u64
-        // second miss within 10 s → 35 ms
-        assert sang.AudioHost.adapt_probe(1u64, 5000u64) == 35000u64
-        // isolated miss after the window → no step up
-        assert sang.AudioHost.adapt_probe(1u64, 20000u64) == 35000u64
-        // second miss within 10 s → 45 ms (max)
-        assert sang.AudioHost.adapt_probe(1u64, 25000u64) == 45000u64
-        // at max, further misses do not step up
-        assert sang.AudioHost.adapt_probe(1u64, 26000u64) == 45000u64
-        assert sang.AudioHost.adapt_probe(1u64, 27000u64) == 45000u64
-        // two clean minutes → step down one level (35 ms)
-        assert sang.AudioHost.adapt_probe(2u64, 147000u64) == 35000u64
-        // not yet two minutes → no step down
-        assert sang.AudioHost.adapt_probe(2u64, 200000u64) == 35000u64
-        // two more minutes → 25 ms
-        assert sang.AudioHost.adapt_probe(2u64, 267000u64) == 25000u64
-        // at base level, tick does not step down
-        assert sang.AudioHost.adapt_probe(2u64, 400000u64) == 25000u64
-        // two misses spaced more than 10 s apart never step up
-        assert sang.AudioHost.adapt_probe(0u64, 25000u64) == 25000u64
-        assert sang.AudioHost.adapt_probe(1u64, 1000u64) == 25000u64
-        assert sang.AudioHost.adapt_probe(1u64, 12000u64) == 25000u64
-        assert sang.AudioHost.adapt_probe(1u64, 23000u64) == 25000u64
+    let a = AudioAdapt { base_us: 25000u64 }
+    assert !a.miss(1000u64) // an isolated miss changes nothing
+    assert a.miss(5000u64) && a.latency_us() == 35000u64
+    assert !a.miss(20000u64)
+    assert a.miss(25000u64) && a.latency_us() == 45000u64
+    assert !a.miss(26000u64) && !a.miss(27000u64) // at the maximum
+    assert a.latency_us() == 45000u64
+    assert a.tick(147000u64) && a.latency_us() == 35000u64
+    assert !a.tick(200000u64) // not yet two minutes
+    assert a.tick(267000u64) && a.latency_us() == 25000u64
+    assert !a.tick(400000u64)
+    // Misses more than 10 s apart never step up.
+    let b = AudioAdapt { base_us: 25000u64 }
+    assert !b.miss(1000u64) && !b.miss(12000u64) && !b.miss(23000u64)
+    assert AudioAdapt { base_us: 55000u64, level: 2u64 }.latency_us() == 60000u64
+}
+
+/// The device protocol around a change of latency: at once on a miss, behind a
+/// fade-out and a fade-in when the buffer shrinks.
+test "audio rt: the output fades around a shrinking buffer" {
+    let rt = AudioRt { adapt: AudioAdapt { base_us: 25000u64 } }
+    let block = rt_flat(1.0f32, 1024u64)
+    assert rt_feedback(mut rt, 1000u64, true) == 0u64
+    assert rt_feedback(mut rt, 2000u64, true) == 35000u64
+    assert rt_feedback(mut rt, 100000u64, false) == 0u64
+    assert rt.fade_phase == 0u32
+    assert rt_feedback(mut rt, 130000u64, false) == 0u64
+    assert rt.fade_phase == 1u32
+    let blocks = 0u64
+    let latency = 0u64
+    while latency == 0u64 && blocks < 10u64 {
+        block = rt_flat(1.0f32, 1024u64)
+        rt_device_fade(mut rt, 512u64, mut block)
+        latency = rt_feedback(mut rt, 130001u64, false)
+        blocks += 1u64
     }
+    assert latency == 25000u64 && blocks == 4u64
+    // Silence first, then back to full scale.
+    block = rt_flat(1.0f32, 1024u64)
+    rt_device_fade(mut rt, 512u64, mut block)
+    assert block[0u64] == 0.0f32
+    for _ in 0..4u64 { rt_device_fade(mut rt, 512u64, mut block) }
+    assert rt.fade_phase == 0u32 && rt.fade_gain == 1.0f32
+}
+
+/// The mixing thread must never touch the allocator.
+test "audio rt: a block allocates nothing and copies no buffer" {
+    let bank = rt_sine(330.0f32, 4800u64, 0.4f32)
+    let clips = [AudioClipRef { offset: 0u64, len: 4800u64, looped: 1u64 }]
+    let events = [
+        AudioEvent { clip: 0u64, arg: 0u64, gain: 0.5f32, pan: 0.2f32, kind: RT_EVENT_PLAY, priority: 9u8, bus: 0u8, vary: 1u8, active: 0u8 },
+        AudioEvent { clip: 0u64, arg: 2u64, gain: 0.5f32, pan: -0.2f32, kind: RT_EVENT_LOOP_SET, priority: 9u8, bus: 3u8, vary: 0u8, active: 1u8 },
+        AudioEvent { clip: 0u64, arg: 300u64, gain: 0.5f32, pan: 0.0f32, kind: RT_EVENT_PLAY_CUT, priority: 9u8, bus: 0u8, vary: 0u8, active: 0u8 },
+    ]
+    let ring = rt_flat(0.1f32, 4096u64)
+    let out = rt_flat(0.0f32, 1024u64)
+    let rt = AudioRt {}
+    let io = AudioRtIo {
+        events_head: 3u64, events_tail: 0u64, music_head: 2048u64, music_tail: 0u64,
+        speech_head: 1500u64, speech_tail: 0u64, speech_cut: 0u64,
+        master: 1.0f32, buses: [1.0f32, 1.0f32, 1.0f32, 1.0f32], speech_gain: 1.0f32, ducked: 0u32, speech_paused: 0u32,
+        speech_level: 0u64, time_frames: 0u64, voices_active: 0u64, music_gaps: 0u64, peaks_over_ceil: 0u64,
+        plays_accepted: 0u64, plays_refused: 0u64, blocks_rendered: 0u64,
+    }
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    for _ in 0..8u64 { rt_block(mut rt, mut io, events, ring, ring, bank, clips, mut out) }
+    assert std.perf.heap_allocs() == allocs
+    assert std.perf.buffer_copies() == copies
+    assert io.plays_accepted == 2u64 && io.voices_active == 1u64
+    assert io.events_tail == 3u64 && io.music_tail == 2048u64 && io.speech_tail == 1500u64
+    assert io.music_gaps == 4u64 && io.blocks_rendered == 8u64
 }

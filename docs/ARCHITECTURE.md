@@ -31,8 +31,8 @@ the window, and the game state.
 |  debug, interaction,       |  metrics, input aggregation
 |  hdr_loop, hdr_math        |  HDR loop helpers
 +---------------------------+
-|  FFI C sources             |  gpu_renderer.c, audio_device.c,
-|  (sang/*.c)                |  audio_mixer.c, ogg_vorbis.c
+|  FFI C sources             |  gpu_renderer.c, audio_host.c,
+|  (sang/*.c)                |  audio_alsa.c, ogg_vorbis.c
 +---------------------------+
 |  Vendored dependencies     |  image, math, ui, abi, verify (vendor/)
 +---------------------------+
@@ -57,7 +57,8 @@ the window, and the game state.
    presents. The 3D pass encodes before the UI HUD on the same
    encoder — no CPU readback, no per-frame image upload.
 5. **Audio**: the game triggers sounds; `audio.blood` mixes them into
-   the output stream via `audio_mixer.c` and `audio_device.c`.
+   the output stream: `audio_rt.blood` runs `audio_mix.blood` in the thread
+   of the device, one call per block.
 
 ## Determinism
 
@@ -74,14 +75,14 @@ that drives it is.
 
 ## C / Blood boundary
 
-Performance-critical paths are implemented in C (C23) and exposed to
-Blood via FFI:
+C (C23) holds what needs a native handle or a thread boundary, and is
+exposed to Blood via FFI:
 
 | C file | Role | FFI symbols |
 |---|---|---|
 | `gpu_renderer.c` | GPU 3D pipeline (wgpu-native) | `sang_gpu_*` |
-| `audio_device.c` | ALSA audio output | `sang_audio_*` |
-| `audio_mixer.c` | 32-voice software mixer | `sang_audio_*` |
+| `audio_host.c` | Lock-free rings, clip memory, null mode; hands blocks to the Blood mixer | `sang_audio_*` |
+| `audio_alsa.c` | Linux output and its thread, behind `audio_device.h` | none |
 | `ogg_vorbis.c` | OGG/Vorbis decoding (libvorbisfile) | `sang_ogg_*` |
 
 The FFI boundary is declared in `sang/package.blood`. The sandbox is

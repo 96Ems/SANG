@@ -273,7 +273,7 @@ sang.gpu_set_textures_enabled(true)                 // default false
 `audio.blood` provides synthesized sound effects, a 32-voice mixer with
 per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 `wav.blood` decodes PCM16 WAV files. Audio output via ALSA on Linux
-(`audio_device.c`, `audio_mixer.c`).
+(`audio_rt.blood` behind `audio_host.c` and `audio_alsa.c`).
 
 ## 2D collisions and procedural terrain
 
