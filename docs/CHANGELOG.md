@@ -12,8 +12,10 @@ not guarantee backward compatibility before 1.0.
 - Deterministic 3D volumes for visual physics (solids.blood): yaw-oriented boxes with height, ground height queries that never climb roofs, sphere and capsule contacts, sphere sweeps and rays, and an XZ grid broad-phase with reusable scratch buffers.
 - `examples/crowd`: procedural ground map (water, wear, slab joints),
   world-space surface materials, environment map with skyline and light
-  cards, puddle reflections, lamp-post light rig, three-rank deterministic
-  placement, and effect ablation flags (`--no-shadow` to `--no-dither`).
+  cards, puddle reflections, lamp-post light rig, irregular deterministic
+  placement (density decay, minimum distance from the mean extent, groups
+  and gaps), effect ablation flags (`--no-shadow` to `--no-dither`) and
+  study flags (`--lights`, `--shadow-size`, `--render-scale`, `--shadow-pcss`).
   Game-specific materials moved out of the example source into mix files
   (`material` directive); the example now tunes only shipped models.
 - `examples/crowd`: staged crowd example that doubles as a GPU benchmark
@@ -24,6 +26,10 @@ not guarantee backward compatibility before 1.0.
   `glb_dress_piece_palette`, `glb_dress_without_node`, `glb_dress_set_material`).
 - `scripts/benchmark`: release build and repeated bench runs, writing Markdown
   and JSON reports under `out/bench/`.
+- `examples/crowd` re-measured on the Blood renderer: results, per-pass,
+  ablation and C-vs-Blood before/after tables in `docs/BENCHMARKS.md`
+  (6 runs per case; CPU frame preparation median 6-12% lower and p95 up to
+  42% lower depending on the case; GPU at parity to -12% with load).
 - Documentation: `docs/BENCHMARKS.md` (method and limits) and
   `docs/api/glb-dress.md`.
 - View culling of uploaded models for the camera and the shadow map

@@ -85,6 +85,10 @@ struct CrowdOptions {
     no_reflect: bool = false
     no_grade: bool = false
     no_dither: bool = false
+    lights: u64 = 0u64
+    shadow_size: u64 = 0u64
+    render_scale: f32 = 0.0f32
+    shadow_pcss: bool = false
     enemies: u64 = 0u64
     enemies_set: bool = false
     width: f32 = 1280.0f32
@@ -141,6 +145,10 @@ fn print_usage() -> bool needs { std.sys.Stdio } {
     let _ = print_line("  --bench-frames <n>       measured frames per bench case (default 300)")
     let _ = print_line("  --no-shadow --no-ssao --no-bloom --no-fxaa --no-fx --no-reflect")
     let _ = print_line("                               cut one effect for ablation runs")
+    let _ = print_line("  --lights <n>           cap active lights (0 = all); study flag")
+    let _ = print_line("  --shadow-size <n>      shadow map size; study flag")
+    let _ = print_line("  --render-scale <f>     render scale (0.5..3.0); study flag")
+    let _ = print_line("  --shadow-pcss          PCSS soft shadows instead of PCF; study flag")
     let _ = print_line("  --help                   show this text")
     let _ = print_line("Default scene: shipped SANG models only. Production models are not" )
     let _ = print_line("shipped; pass your own with --model or --mix.")
@@ -456,6 +464,29 @@ fn parse_args(args: [str]) -> Result<CrowdOptions, str> {
             opts.no_grade = true
         } else if a == "--no-dither" {
             opts.no_dither = true
+        } else if a == "--lights" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--lights expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--lights expects a number, got ${bad}" } }
+            opts.lights = v.unwrap_or(0u64)
+        } else if a == "--shadow-size" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--shadow-size expects a number" } }
+            let bad = args[i]
+            let v = parse_u64_opt(bad)
+            if v is .None { return Result.Err { error: "--shadow-size expects a number, got ${bad}" } }
+            opts.shadow_size = v.unwrap_or(0u64)
+        } else if a == "--render-scale" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--render-scale expects a number" } }
+            let bad = args[i]
+            let v = parse_f32_opt(bad)
+            if v is .None { return Result.Err { error: "--render-scale expects a number, got ${bad}" } }
+            opts.render_scale = v.unwrap_or(0.0f32)
+        } else if a == "--shadow-pcss" {
+            opts.shadow_pcss = true
         } else {
             return Result.Err { error: "unknown option ${a} (see --help)" }
         }
@@ -592,28 +623,85 @@ fn scale_enemy_counts(specs: [ModelSpec], total: u64) -> Vec<u64> {
 }
 
 /// Sunflower spiral placement: even tight packing, deterministic.
-fn crowd_place_angle(i: u64) -> f32 {
-    let rank = i % 3u64
-    GOLDEN_ANGLE * i.to_f32() + rank.to_f32() * 0.9f32 + (crowd_hash01(i * 3u64 + 1u64) - 0.5f32) * 0.44f32
+/// Irregular deterministic placement: density decays with distance, minimum
+/// distance derived from the mean extent, a few groups around anchors and two
+/// gap sectors; the minimum distance is capped by what the density allows.
+/// Computed once per case view so submission stays cheap.
+fn crowd_too_close(x: f32, z: f32, out: [(f32, f32, f32)], min2: f32) -> bool {
+    for k in 0..out.len() {
+        let dx = x - out[k].0
+        let dz = z - out[k].1
+        if dx * dx + dz * dz < min2 { return true }
+    }
+    false
 }
 
-/// Three-rank deterministic placement with jitter: irregular radii and
-/// angles, no perfect circles. Rank phases keep the ranks from lining up.
-fn crowd_place(i: u64, r_inner: f32, r_step: f32, radius: f32) -> (f32, f32) {
-    let rank = i % 3u64
-    let fracs: [f32; 3] = [0.16f32, 0.55f32, 0.97f32]
-    let base_r = r_inner + (radius - r_inner) * fracs[rank]
-    let a = crowd_place_angle(i)
-    let r = base_r + (crowd_hash01(i * 3u64 + 2u64) - 0.5f32) * r_step * 0.44f32
-    (r * std.f32.cos(a), r * std.f32.sin(a))
-}
-
-/// Yaw that turns an enemy toward the center (model forward is +Z), and a
-/// small deterministic jitter and the group yaw offset.
-fn crowd_enemy_yaw(i: u64, yaw0: f32) -> f32 {
-    let a = crowd_place_angle(i)
-    let jitter = (crowd_hash01(i * 7u64 + 3u64) - 0.5f32) * 0.52f32
-    -a - PI * 0.5f32 + yaw0 + jitter
+fn crowd_place_all(n: u64, r_inner: f32, radius: f32, mean_extent: f32) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = Vec.with_capacity<(f32, f32, f32)>(n)
+    let anchors: Vec<(f32, f32, f32)> = Vec.with_capacity<(f32, f32, f32)>(n / 5u64 + 1u64)
+    // Minimum distance from the mean extent, capped by what the density allows.
+    let area = PI * (radius * radius - r_inner * r_inner)
+    let spacing = std.f32.sqrt(area / n.to_f32())
+    let min_dist = std.f32.min(mean_extent * 1.15f32, spacing * 0.75f32)
+    let free2 = min_dist * min_dist
+    let group2 = (min_dist * 0.55f32) * (min_dist * 0.55f32)
+    for i in 0..n {
+        let h1 = crowd_hash01(i * 5u64 + 1u64)
+        let h2 = crowd_hash01(i * 5u64 + 2u64)
+        let h5 = crowd_hash01(i * 5u64 + 5u64)
+        let x = r_inner
+        let z = 0.0f32
+        let ang = 0.0f32
+        let ok = false
+        let attempt = 0u64
+        while attempt < 24u64 && !ok {
+            let ha = crowd_hash01(i * 31u64 + attempt * 7u64 + 11u64)
+            let hb = crowd_hash01(i * 31u64 + attempt * 7u64 + 12u64)
+            if anchors.len() > 0u64 && h1 < 0.30f32 {
+                let ai = (h2 * 1000.0f32).to_u64() % anchors.len()
+                let a = anchors[ai]
+                let ra = std.f32.sqrt(a.0 * a.0 + a.1 * a.1)
+                let off = std.f32.min((0.60f32 + 0.50f32 * ha) * mean_extent, ra * 0.30f32)
+                let oa = a.2 + (hb - 0.5f32) * 1.1f32
+                x = a.0 + off * std.f32.cos(oa)
+                z = a.1 + off * std.f32.sin(oa)
+                ang = oa
+                let rr = std.f32.sqrt(x * x + z * z)
+                ok = rr > r_inner * 0.5f32 && !crowd_too_close(x, z, out, group2)
+            } else {
+                // Area-fraction sampling with a mild inward bias: surface
+                // density decays with distance without starving the outer ring.
+                let u = ha
+                let f = 0.5f32 * u + 0.5f32 * u * u
+                let r = std.f32.sqrt(r_inner * r_inner + (radius * radius - r_inner * r_inner) * f)
+                let a2 = hb * 2.0f32 * PI
+                let in_gap = (a2 > 1.05f32 && a2 < 1.35f32) || (a2 > 4.15f32 && a2 < 4.45f32)
+                if !in_gap {
+                    x = r * std.f32.cos(a2)
+                    z = r * std.f32.sin(a2)
+                    ang = a2
+                    ok = !crowd_too_close(x, z, out, free2)
+                }
+            }
+            attempt += 1u64
+        }
+        if !ok {
+            // Deterministic fallback: scan an outer ring at the golden angle.
+            let k = 0u64
+            while k < 12u64 && !ok {
+                let a2 = i.to_f32() * 2.39996f32 + k.to_f32() * 0.5236f32
+                let r = radius * 1.03f32
+                x = r * std.f32.cos(a2)
+                z = r * std.f32.sin(a2)
+                ang = a2
+                ok = !crowd_too_close(x, z, out, free2)
+                k += 1u64
+            }
+        }
+        out.push((x, z, ang))
+        if h5 < 0.22f32 { anchors.push((x, z, ang)) }
+    }
+    out
 }
 
 /// Fixed slot for the boss: behind the hero, off the camera axis.
@@ -693,6 +781,7 @@ struct CaseView {
     radius: f32
     r_inner: f32
     r_step: f32
+    positions: Vec<(f32, f32, f32)>
     hero_yaw: f32
 }
 
@@ -731,6 +820,7 @@ fn crowd_case_view(extents: [f32], heights: [f32], specs: [ModelSpec], enemies: 
         yaw = PI * 0.25f32 - 0.55f32
         if hero_ix < specs.len() { yaw += specs[hero_ix].yaw0 }
     }
+    let positions = crowd_place_all(n_enemies, r_inner, radius, mean_extent)
     let cam = crowd_camera(center, radius, hero_h, zoom)
     CaseView {
         counts: counts,
@@ -741,6 +831,7 @@ fn crowd_case_view(extents: [f32], heights: [f32], specs: [ModelSpec], enemies: 
         radius: radius,
         r_inner: r_inner,
         r_step: r_step,
+        positions: positions,
         hero_yaw: yaw,
     }
 }
@@ -875,6 +966,9 @@ struct CrowdLook {
     env_map_on: bool
     fx_on: bool
     light_scale: f32
+    light_cap: u64
+    render_scale: f32
+    shadow_pcss: bool
 }
 
 fn crowd_look_default() -> CrowdLook {
@@ -944,6 +1038,9 @@ fn crowd_look_default() -> CrowdLook {
         env_map_on: true,
         fx_on: true,
         light_scale: 1.0f32,
+        light_cap: 0u64,
+        render_scale: 1.0f32,
+        shadow_pcss: false,
     }
 }
 
@@ -1608,17 +1705,21 @@ fn crowd_submit_frame(cpu: CpuSetup, ids: [u64], view: CaseView, stage_id: u64, 
     sang.gpu_fx_set_decal_offset(0.02f32)
     sang.gpu_fx_set_cutout_enabled(false)
     sang.gpu_fx_set_silhouette_enabled(false)
-    let _ = sang.gpu_hdr_set_lights(lights)
+    let cap = look.light_cap
+    let nl = if cap > 0u64 && cap < lights.len() { cap } else { lights.len() }
+    let base: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(nl)
+    for li in 0..nl { base.push(lights[li]) }
+    let _ = sang.gpu_hdr_set_lights(base.view_of())
     sang.gpu_shadow_set_enabled(look.shadow_enabled)
     if look.shadow_enabled {
         sang.gpu_shadow_set_size(look.shadow_size)
         sang.gpu_shadow_set_params(look.shadow_bias, look.shadow_normal_offset, look.shadow_near, look.shadow_far)
-        sang.gpu_shadow_set_mode(sang.GPU_SHADOW_MODE_PCF)
+        sang.gpu_shadow_set_mode(if look.shadow_pcss { sang.GPU_SHADOW_MODE_PCSS } else { sang.GPU_SHADOW_MODE_PCF })
         let caster_set = false
-        for i in 0..lights.len() {
-            if !caster_set && lights[i].params.x == 1.0f32 {
+        for i in 0..base.len() {
+            if !caster_set && base[i].params.x == 1.0f32 {
                 sang.gpu_shadow_set_caster(i)
-                let d = math.Vec3.new(lights[i].dir_cone.x, lights[i].dir_cone.y, lights[i].dir_cone.z)
+                let d = math.Vec3.new(base[i].dir_cone.x, base[i].dir_cone.y, base[i].dir_cone.z)
                 sang.gpu_shadow_set_light_vp(sang.gpu_shadow_light_vp(look.shadow_target, d, look.shadow_distance, look.shadow_extents, look.shadow_near, look.shadow_far))
                 caster_set = true
             }
@@ -1651,6 +1752,7 @@ fn crowd_submit_frame(cpu: CpuSetup, ids: [u64], view: CaseView, stage_id: u64, 
     if look.reflections > 0.0f32 { sang.gpu_env_set_reflections(look.reflections * look.light_scale) }
     if look.rain > 0.0f32 { sang.gpu_env_set_rain(t, look.rain) }
     sang.gpu_post_set_filmic(look.filmic)
+    sang.gpu_set_render_scale(look.render_scale)
     sang.gpu_post_set_ssao_enabled(look.ssao_enabled)
     if look.ssao_enabled {
         sang.gpu_post_set_ssao(look.ssao_radius, look.ssao_intensity, look.ssao_bias)
@@ -1721,9 +1823,9 @@ fn crowd_submit_frame(cpu: CpuSetup, ids: [u64], view: CaseView, stage_id: u64, 
             }
         }
     }
-    if has_blade {
-        let fl: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(lights.len() + 1u64)
-        for li in 0..lights.len() { fl.push(lights[li]) }
+    if has_blade && (look.light_cap == 0u64 || base.len() < look.light_cap) {
+        let fl: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(base.len() + 1u64)
+        for li in 0..base.len() { fl.push(base[li]) }
         fl.push(sang.gpu_light_point(blade_pos, math.Vec3.new(1.0f32, 0.75f32, 0.45f32), 1.8f32 * look.light_scale, 5.0f32))
         let _ = sang.gpu_hdr_set_lights(fl.view_of())
     }
@@ -1742,19 +1844,18 @@ fn crowd_submit_frame(cpu: CpuSetup, ids: [u64], view: CaseView, stage_id: u64, 
                 position: math.Vec3.new(slot.0, 0.0f32, slot.1),
                 yaw: slot.2 + gyaw0,
                 scale: gscale,
-                tint: crowd_tint(ei),
+                tint: crowd_tint(view.enemies),
             }
             let ti = crowd_instance_time(t, gdur, count, 0u64)
             let pose = sang.glb_rigged_scene_pose_clip_at(cpu.groups[gi].scene, cpu.groups[gi].clip, ti)?
             if sang.gpu_submit_instance(gid, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of()) { submitted += 1u64 }
-            ei += 1u64
             continue
         }
         for i in 0..count {
-            let pos = crowd_place(ei, view.r_inner, view.r_step, view.radius)
+            let p = view.positions[ei]
             let tr = sang.ModelTransform {
-                position: math.Vec3.new(pos.0, 0.0f32, pos.1),
-                yaw: crowd_enemy_yaw(ei, gyaw0),
+                position: math.Vec3.new(p.0, 0.0f32, p.1),
+                yaw: 0.0f32 - p.2 - PI * 0.5f32 + gyaw0 + (crowd_hash01(ei * 7u64 + 3u64) - 0.5f32) * 0.52f32,
                 scale: gscale,
                 tint: crowd_tint(ei),
             }
@@ -1794,6 +1895,10 @@ fn run_headless(opts: CrowdOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, s
     let lights = crowd_lights(view.center, view.radius, hero_h, opts.bright)
     let look = crowd_look_for(view.center, view.radius, hero_h, opts.bright)
     if opts.no_shadow { look.shadow_enabled = false }
+    look.light_cap = opts.lights
+    if opts.shadow_size > 0u64 { look.shadow_size = opts.shadow_size }
+    if opts.render_scale > 0.0f32 { look.render_scale = opts.render_scale }
+    look.shadow_pcss = opts.shadow_pcss
     if opts.no_ssao { look.ssao_enabled = false }
     if opts.no_bloom { look.bloom_enabled = false }
     if opts.no_fxaa { look.fxaa_enabled = false }
@@ -1880,6 +1985,10 @@ fn run_window(opts: CrowdOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std
     let lights = crowd_lights(view.center, view.radius, hero_h, opts.bright)
     let look = crowd_look_for(view.center, view.radius, hero_h, opts.bright)
     if opts.no_shadow { look.shadow_enabled = false }
+    look.light_cap = opts.lights
+    if opts.shadow_size > 0u64 { look.shadow_size = opts.shadow_size }
+    if opts.render_scale > 0.0f32 { look.render_scale = opts.render_scale }
+    look.shadow_pcss = opts.shadow_pcss
     if opts.no_ssao { look.ssao_enabled = false }
     if opts.no_bloom { look.bloom_enabled = false }
     if opts.no_fxaa { look.fxaa_enabled = false }
@@ -1991,6 +2100,10 @@ fn run_bench_case(cpu: CpuSetup, opts: CrowdOptions, c: BenchCase, extents: [f32
     let lights = crowd_lights(view.center, view.radius, hero_h, opts.bright)
     let look = crowd_look_for(view.center, view.radius, hero_h, opts.bright)
     if opts.no_shadow { look.shadow_enabled = false }
+    look.light_cap = opts.lights
+    if opts.shadow_size > 0u64 { look.shadow_size = opts.shadow_size }
+    if opts.render_scale > 0.0f32 { look.render_scale = opts.render_scale }
+    look.shadow_pcss = opts.shadow_pcss
     if opts.no_ssao { look.ssao_enabled = false }
     if opts.no_bloom { look.bloom_enabled = false }
     if opts.no_fxaa { look.fxaa_enabled = false }
