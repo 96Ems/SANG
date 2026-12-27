@@ -613,7 +613,7 @@ typedef struct {
 #define SANG_GPU_MAX_INDICES (8u * 1024u * 1024u)
 
 // Budgets R2.
-#define SANG_GPU_MAX_MODELS 192u           // simultaneous persistent GPU models (R12)
+#define SANG_GPU_MAX_MODELS 320u           // simultaneous persistent GPU models (R12)
 #define SANG_GPU_MAX_INSTANCES 256u        // instances per model and per frame
 #define SANG_GPU_MAX_PALETTE (16384u)      // matrices de joints globales (1 Mio)
 #define SANG_GPU_MAX_MODEL_VERTS (4u * 1024u * 1024u)
@@ -687,6 +687,7 @@ typedef struct {
     SangBox3 *joint_boxes;      // joint_count boxes of influenced bind positions
     // Ranges of inst_buf drawn this frame. [0, instance_count) always holds the
     // submission order; a culled view gets its own compacted copy after it.
+    int no_shadow;              // never drawn in the shadow map
     uint64_t cam_first, cam_count;
     uint64_t cut_count;         // last instances of the camera range, near the cutout
     uint64_t one_sided_indices; // index_buf holds single-sided triangles first
@@ -5662,6 +5663,14 @@ void sang_gpu_set_env_reflections(float strength) {
     g_sang.ssr_strength = strength;
 }
 
+// Whether the model casts a shadow (default).
+uint64_t sang_gpu_model_set_shadow(uint64_t model_id, uint64_t on) {
+    SangGpuModel *m = sang_gpu_model_of(model_id);
+    if (!m) { g_sang.last_error = SANG_GPU_ERR_BAD_ARG; return 0uLL; }
+    m->no_shadow = on ? 0 : 1;
+    return 1uLL;
+}
+
 // Whether the model takes the world-space materials (static uploads do).
 uint64_t sang_gpu_model_set_surface(uint64_t model_id, uint64_t on) {
     SangGpuModel *m = sang_gpu_model_of(model_id);
@@ -7873,6 +7882,7 @@ static int sang_gpu_upload_instances(SangGpu *s, SangGpuModel *m, int shadow_wan
                                      uint32_t width, uint32_t height) {
     static SangGpuInstance lists[2u * SANG_GPU_MAX_INSTANCES];
     const uint64_t total = m->instance_count;
+    if (m->no_shadow) shadow_wanted = 0;
     m->cam_first = 0u;
     m->cam_count = total;
     m->cut_count = cutout ? total : 0u;

@@ -788,6 +788,7 @@ module documents in this directory.
 - proc_batch_vertex_count (fn)
 - proc_batch_triangle_count (fn)
 - proc_batch_scene (fn)
+- proc_batch_split (fn)
 - PROC_SIDE_NEG_Z (const)
 - PROC_SIDE_POS_X (const)
 - PROC_SIDE_POS_Z (const)

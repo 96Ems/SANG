@@ -18,7 +18,10 @@ not guarantee backward compatibility before 1.0.
   with a soft toe (`gpu_surface.blood`, `hdr_filmic_fit`).
 - Procedural surfaces (`procgen_surface.blood`): deterministic hashes, a
   triangle batcher bucketed by material that yields a `GlbStaticScene`, and a
-  street grid with wall, run and variant queries.
+  street grid with wall, run and variant queries. `proc_batch_split` cuts a batch
+  into tiles culled on their own, highest surfaces first.
+- Models can be left out of the shadow map (`gpu_model_set_shadow`); up to 320
+  models at once.
 - Speech channel in the real-time audio mixer: one mono 48 kHz stream at a
   time, cut with a short fade, pausable, ducking music and ambience, with a
   measured output level (`AudioHost.submit_speech` and related methods).

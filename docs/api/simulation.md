@@ -301,6 +301,7 @@ pub fn proc_batch_dashes(mut b, material, x0, z0, x1, z1, width, dash, gap, y, w
 pub fn proc_batch_vertex_count(b: ProcBatch) -> u64
 pub fn proc_batch_triangle_count(b: ProcBatch) -> u64
 pub fn proc_batch_scene(b: ProcBatch) -> GlbStaticScene
+pub fn proc_batch_split(b: ProcBatch, x0: f32, z0: f32, size: f32, n: u64) -> Vec<ProcBatch>
 
 pub const PROC_SIDE_NEG_Z: u32 = 1u32  // also POS_X = 2, POS_Z = 4, NEG_X = 8
 
@@ -321,6 +322,8 @@ pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
   (guaranteed for `count >= 5`).
 - **Cost**: draw order inside a model follows material declaration order;
   declare the upper layers first so depth testing rejects covered fragments.
+  `proc_batch_split` does it by itself, and its `n` × `n` tiles are culled one by
+  one once uploaded as separate models.
 - **Empty batch**: gives a scene without primitives, which
   `gpu_model_build_static` refuses; check `proc_batch_triangle_count` first.
 
