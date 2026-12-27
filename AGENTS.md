@@ -6,7 +6,7 @@ library package `sang/` (`package.blood` + `.blood` files, namespace `sang`,
 `sang_viewer.main` — demo consumer of the library, with the `main` and the
 loop outside the lib), vendored dependencies in `vendor/` mounted as members.
 
-**Blood is pre-alpha (0.0.23).** This Linux workspace (Wayland/Vulkan,
+**Blood is pre-alpha (0.0.25).** This Linux workspace (Wayland/Vulkan,
 wgpu-native) is the validated configuration.
 
 ## No backward compatibility

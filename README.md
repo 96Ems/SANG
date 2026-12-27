@@ -116,7 +116,7 @@ guide from empty directory to animated model.
 
 ## Prerequisites
 
-- **Blood** 0.0.23 (pre-alpha)
+- **Blood** 0.0.25 (pre-alpha)
 - **Linux x86-64** with Wayland or XCB
 - **Vulkan** driver
 - **wgpu-native** 29.0.1.1 (`libwgpu_native.so`)
@@ -167,7 +167,7 @@ Tests are colocated with sources in `*_tests.blood` files.
 
 ## Status and limits
 
-SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.23).
+SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.25).
 Expect breaking changes between any two versions. No backward
 compatibility is guaranteed before 1.0.
 

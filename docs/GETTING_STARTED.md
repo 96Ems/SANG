@@ -5,7 +5,7 @@ SANG's simulation, clock, and camera APIs.
 
 ## Prerequisites
 
-- **Blood** 0.0.23 — see [blood-lang.org](https://blood-lang.org)
+- **Blood** 0.0.25 — see [blood-lang.org](https://blood-lang.org)
 - **Clang** (C23) for FFI C sources
 - **Vulkan** driver and **wgpu-native** 29.0.1.1
 - **ALSA** development files
@@ -15,7 +15,7 @@ Verify your Blood installation:
 
 ```sh
 blood --version
-# expected: 0.0.23
+# expected: 0.0.25
 ```
 
 ## Step 1: Create your game package
