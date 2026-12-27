@@ -156,7 +156,7 @@ ui host device enables `TimestampQuery` + `TimestampQueryInsideEncoders`
 features **only if the adapter supports them** (minimal conditional
 vendor change in `vendor/ui/linux/wgpu_linux.c`, documented in
 `vendor/NOTICE.md`). Renderer side: Timestamp QuerySet (one write at
-the start of the pre-pass, one after each pass, `GPU_TIMING_TICKS` = 10 in
+the start of the pre-pass, one after each pass, `GPU_TIMING_TICKS` = 11 in
 total) + ResolveQuerySet **in the same encoder**, skipped for a pre-pass
 that failed half-way;
 `wgpuQueueGetTimestampPeriod` (1.0 ns/tick on the dev machine). Readback
@@ -176,10 +176,10 @@ present**; no FPS promise. Robust frame-pacing stats: later work.
 | `gpu_timing_set_enabled` | `(on: bool) needs { GpuHost }` |
 | `gpu_timing_info` | `() -> GpuTimingInfo` (supported, ready, period_ns, last_valid) |
 | `gpu_timing_read` | `() -> bool` — readback of the last resolved frame (after present) |
-| `gpu_timing_pass_ns` | `() -> GpuTimingPassNs` (shadow_ns, gbuffer_ns, ssao_ns, lighting_ns, fx_ns, bloom_ns, composite_ns, fxaa_ns, upscale_ns, total_ns); a pass that did not run reads about 0 |
+| `gpu_timing_pass_ns` | `() -> GpuTimingPassNs` (shadow_ns, gbuffer_ns, ssao_ns, lighting_ns, reflect_ns, fx_ns, bloom_ns, composite_ns, fxaa_ns, upscale_ns, total_ns); a pass that did not run reads about 0 |
 | `gpu_timing_durations_ns` | `(ticks: [u64], period_ns: f32) -> GpuTimingPassNs`, **pure**; **anti-underflow guard**: wrong tick count, unordered ticks or period<=0 -> all zero |
 | `gpu_timing_percentile` | pure — nearest-rank percentile on a sorted copy |
-| Constants | `GPU_ERR_TIMING = 11`, `GPU_TIMING_TICKS = 10` |
+| Constants | `GPU_ERR_TIMING = 11`, `GPU_TIMING_TICKS = 11` |
 
 **Honest limits**: PCSS = **8 fixed samples, non-configurable quality**;
 no point/spot shadows, no area lights, no glow/GI/SSR; timestamps =

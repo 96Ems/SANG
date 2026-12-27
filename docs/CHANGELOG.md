@@ -12,7 +12,10 @@ not guarantee backward compatibility before 1.0.
   any fragment discard; the cutout only applies to the instances it touches.
 - G-buffer reduced from 24 to 12 bytes per pixel, and light terms shared by all
   the lights computed once per pixel. The deferred lights are now a uniform buffer.
-- GPU timings split into nine passes (`GpuTimingPassNs`).
+- GPU timings split into ten passes (`GpuTimingPassNs`).
+- Environment map with a skyline and light cards, world-space materials with
+  puddles on static models, reflections of the scene in water, and a tone curve
+  with a soft toe (`gpu_surface.blood`, `hdr_filmic_fit`).
 - Speech channel in the real-time audio mixer: one mono 48 kHz stream at a
   time, cut with a short fade, pausable, ducking music and ambience, with a
   measured output level (`AudioHost.submit_speech` and related methods).

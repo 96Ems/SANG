@@ -449,6 +449,31 @@ procedural noise (no textures); puddles only appear on `n.y > 0.15` faces;
 fog applied before tonemap (background/clear is not fogged); environment
 is not "darkened" by shadows (no ambient occlusion — see SSAO below).
 
+### Environment map and world-space materials — `gpu_surface.blood`, `gpu_surface.h`
+
+The map replaces the analytic sky in the extended lighting: sky gradient
+(`gpu_env_set_colors`), city skyline with lit windows, and up to 24 light cards.
+It is an octahedral 256² texture whose six levels are blurred analytically, one
+per roughness; it is rendered again only when its description changes. Diffuse
+ambient light reads the last level, reflections the level of the roughness. On
+flat ground seen by an orthographic camera every pixel reflects the same
+direction, so reflections are read on a ceiling fixed in the world.
+
+The materials give every static model relief, wear and dirt from its world
+position, without texture coordinates: metal above 0.35 metallic, ground on
+upward faces, concrete elsewhere. With wetness on, upward faces also get damp
+areas and puddles. They are evaluated once per pixel in the lighting pass.
+
+| API | Effect |
+|---|---|
+| `gpu_env_set_map` / `gpu_env_set_map_enabled` | `(GpuEnvMap) -> bool` — false on invalid values or more than `GPU_ENV_CARDS_MAX` cards |
+| `GpuEnvCard` | light rectangle: direction, half sizes in radians, linear color |
+| `gpu_env_set_surface` / `gpu_env_set_surface_enabled` | `(GpuSurface)` — repeats per meter, albedo, roughness and relief strengths |
+| `gpu_model_set_surface` | `(model_id, on) -> bool` — static uploads take the materials; turn it off for a static model that moves |
+| `gpu_env_set_reflections` | `(strength)` — half-resolution reflections of the scene in puddles; needs materials, wetness and the directional view |
+| `gpu_post_set_filmic` | tone curve with a soft toe (`hdr_filmic_fit`) instead of `hdr_aces_fit` |
+
+All of them are off by default and need `gpu_env_set_enabled(true)` on the HDR path.
 ## Post-processing — `gpu_post.blood`, `gpu_bloom.blood`, `gpu_renderer.c`
 
 **DISABLED by default**; **SEPARATE** pipelines/modules when active.
