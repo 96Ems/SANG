@@ -5,62 +5,65 @@
 /// game keeps calling resource_poll and no file is ever opened for
 /// watching.
 ///
-/// Change detection: each reload_poll fingerprints every watched file
-/// (length plus FNV-1a of the first and last 4 KiB, read through
-/// std.sys.Fs) and requests a reload through the same request channel when
-/// the fingerprint changes. The reload streams through the same per-frame
-/// send budget as any resource, so there is no frame spike; the old
-/// version stays active until the new one is Active, then the old GPU
-/// model and textures are freed (gpu_free_model / gpu_free_texture) and
-/// the watch swaps to the new id. An invalid file leaves the old version
-/// active and records the error message for the game to display
-/// (reload_message); saving a valid file again triggers a new reload on
-/// the next fingerprint change.
+/// Change detection: reload_poll fingerprints watched files with the
+/// BLAKE3 hash of the ENTIRE content (std.hash.Blake3, streamed in 64 KiB
+/// chunks through std.sys.Fs; the first 8 digest bytes are kept). The scan
+/// is bounded: at most one file per call, round-robin, and at most one scan
+/// per cadence_ns (default 500 ms, about two scans per second; tune with
+/// reload_set_cadence). Hashing stays on the calling thread on purpose: the
+/// single worker is kept for loads only, so hash requests never queue
+/// behind multi-megabyte loads and delay activation; the measured cost of
+/// the bounded scan is reported by the slow measurement test.
+///
+/// A reload streams through the same per-frame send budget as any resource
+/// (no frame spike); the old version stays active until the new one is
+/// Active, then the old GPU model and textures are freed (gpu_free_model /
+/// gpu_free_texture) and the watch swaps to the new id. An invalid file
+/// leaves the old version active and records the error message for the game
+/// to display (reload_message); saving a valid file again triggers a new
+/// reload on the next scan and clears the message.
 namespace sang
 
 /// Slot answer of reload_watch when the resource id is unknown.
 pub const RELOAD_NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64
 priv const RL_SENTINEL: u64 = 0xFFFFFFFFFFFFFFFFu64
-priv const RL_SAMPLE: u64 = 4096u64
+priv const RL_CHUNK: u64 = 65536u64
+priv const RL_CADENCE_NS: u64 = 500000000u64
 
 /// One watched file: the resource id to draw (current), the reload in
-/// flight (pending, 0 when none), the last fingerprint and the last error
+/// flight (pending, 0 when none), the last content hash and the last error
 /// message.
 pub struct ReloadWatch {
     pub path: str
     pub current: u64
     pub pending: u64
-    pub len: u64
-    pub head: u64
-    pub tail: u64
+    pub hash: u64
     pub message: str
 }
 
-/// The watched files of a game. Empty by default: no cost.
+/// The watched files of a game plus the scan schedule. Empty by default:
+/// no cost.
 pub struct ReloadSet {
     pub watches: Vec<ReloadWatch>
-}
-
-priv struct RlPrint {
-    len: u64
-    head: u64
-    tail: u64
+    pub last_scan_ns: u64
+    pub next_slot: u64
+    pub cadence_ns: u64
 }
 
 @overflow(wrap)
-priv fn rl_fnv(bytes: [u8]) -> u64 {
-    let h = 0xcbf29ce484222325u64
+priv fn rl_digest_u64(d: [u8; 32]) -> u64 {
+    let r = 0u64
     let i = 0u64
-    while i < bytes.len() {
-        h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64
+    while i < 8u64 {
+        r = r | (d[i].to_u64() << (i * 8u64))
         i += 1u64
     }
-    h
+    r
 }
 
-/// Length + head/tail fingerprint of a file, or .None when it cannot be
-/// read right now (missing, mid-write).
-priv fn rl_fingerprint(path: str) -> Option<RlPrint> needs { std.sys.Fs } {
+/// BLAKE3 of the entire file content (first 8 digest bytes, little endian),
+/// or .None when the file cannot be read right now (missing, mid-write).
+priv fn rl_fingerprint(path: str) -> Option<u64> needs { std.sys.Fs } {
     let opened: Option<std.os.Fd> = try {
         let fd = std.sys.Fs.open(path, .Read)?
         .Some(fd)
@@ -71,21 +74,26 @@ priv fn rl_fingerprint(path: str) -> Option<RlPrint> needs { std.sys.Fs } {
         .Some(f) => f,
         .None => return .None,
     }
-    let res: Option<RlPrint> = try {
+    let res: Option<u64> = try {
         let len = std.sys.Fs.size(fd)?
-        let hlen = len
-        if hlen > RL_SAMPLE {
-            hlen = RL_SAMPLE
+        let h = std.hash.Blake3.new()
+        let buf = std.bytes.Bytes.new()
+        let off = 0u64
+        while off < len {
+            let want = len - off
+            if want > RL_CHUNK {
+                want = RL_CHUNK
+            }
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, off, want, mut buf)?
+            if n == 0u64 {
+                break
+            }
+            h.update(buf.view_of())
+            off += n
         }
-        let head = std.bytes.Bytes.new()
-        let _ = std.sys.Fs.read_at(fd, 0u64, hlen, mut head)?
-        let tail = std.bytes.Bytes.new()
-        let t_at = 0u64
-        if len > hlen {
-            t_at = len - hlen
-        }
-        let _ = std.sys.Fs.read_at(fd, t_at, hlen, mut tail)?
-        .Some(RlPrint { len: len, head: rl_fnv(head.view_of()), tail: rl_fnv(tail.view_of()) })
+        let digest = h.finish()
+        .Some(rl_digest_u64(digest))
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -94,13 +102,24 @@ priv fn rl_fingerprint(path: str) -> Option<RlPrint> needs { std.sys.Fs } {
 }
 
 pub fn reload_set_new() -> ReloadSet {
-    ReloadSet { watches: Vec.with_capacity<ReloadWatch>(4u64) }
+    ReloadSet {
+        watches: Vec.with_capacity<ReloadWatch>(4u64),
+        last_scan_ns: 0u64,
+        next_slot: 0u64,
+        cadence_ns: RL_CADENCE_NS,
+    }
+}
+
+/// Sets the minimum delay between two scans, in nanoseconds (default
+/// 500 ms, about two scans per second). 0 scans one file per call.
+pub fn reload_set_cadence(mut set: ReloadSet, ns: u64) {
+    set.cadence_ns = ns
 }
 
 /// Opts the file behind a resource id into hot reload and answers the watch
 /// slot, or RELOAD_NO_SLOT when the id is unknown. Watching the same path
-/// twice answers the existing slot. The first reload_poll records the
-/// fingerprint as the baseline without requesting anything.
+/// twice answers the existing slot. The first scan of a file records the
+/// baseline hash without requesting anything.
 pub fn reload_watch(mut set: ReloadSet, reg: ResourceRegistry, id: u64) -> u64 {
     let i = 0u64
     while i < reg.entries.len() {
@@ -115,7 +134,7 @@ pub fn reload_watch(mut set: ReloadSet, reg: ResourceRegistry, id: u64) -> u64 {
             }
             set.watches.push(ReloadWatch {
                 path: path, current: id, pending: 0u64,
-                len: RL_SENTINEL, head: RL_SENTINEL, tail: RL_SENTINEL, message: "",
+                hash: RL_SENTINEL, message: "",
             })
             return set.watches.len() - 1u64
         }
@@ -190,34 +209,36 @@ priv fn rl_swap(mut set: ReloadSet, mut reg: ResourceRegistry, slot: u64) needs 
     set.watches[slot].message = ""
 }
 
-/// Per frame, when hot reload is enabled: fingerprints the watched files,
-/// requests reloads through the same channel and single worker, drives the
-/// registry with the same send budget as resource_poll, and swaps (freeing
-/// the old GPU objects) or records the error when a reload finishes.
-/// Answers the bytes sent this frame, like resource_poll.
-pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<ResourceRequest>, res: std.sync.Channel<ResourceResult>, budget_bytes: u64) -> u64 needs { std.sys.Fs, GpuHost } {
-    let s = 0u64
-    while s < set.watches.len() {
-        let fp = rl_fingerprint(set.watches[s].path)
+/// Per frame, when hot reload is enabled: on cadence, scans ONE watched
+/// file (round-robin) and requests a reload through the same channel and
+/// single worker when its content hash changed; then drives the registry
+/// with the same send budget as resource_poll, and swaps (freeing the old
+/// GPU objects) or records the error when a reload finishes. Answers the
+/// bytes sent this frame, like resource_poll.
+pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<ResourceRequest>, res: std.sync.Channel<ResourceResult>, budget_bytes: u64) -> u64 needs { std.sys.Fs, GpuHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if set.watches.len() > 0u64 && now >= set.last_scan_ns && now - set.last_scan_ns >= set.cadence_ns {
+        set.last_scan_ns = now
+        let idx = set.next_slot
+        if idx >= set.watches.len() {
+            idx = 0u64
+        }
+        set.next_slot = idx + 1u64
+        let fp = rl_fingerprint(set.watches[idx].path)
         if fp is .Some {
-            let p = fp ?? RlPrint { len: 0u64, head: 0u64, tail: 0u64 }
-            if set.watches[s].len == RL_SENTINEL {
-                set.watches[s].len = p.len
-                set.watches[s].head = p.head
-                set.watches[s].tail = p.tail
-            } else if p.len != set.watches[s].len || p.head != set.watches[s].head || p.tail != set.watches[s].tail {
-                set.watches[s].len = p.len
-                set.watches[s].head = p.head
-                set.watches[s].tail = p.tail
-                if set.watches[s].pending == 0u64 {
-                    let nid = resource_request(mut reg, req, set.watches[s].path.clone())
+            let h = fp ?? 0u64
+            if set.watches[idx].hash == RL_SENTINEL {
+                set.watches[idx].hash = h
+            } else if h != set.watches[idx].hash {
+                set.watches[idx].hash = h
+                if set.watches[idx].pending == 0u64 {
+                    let nid = resource_request(mut reg, req, set.watches[idx].path.clone())
                     if nid != 0u64 {
-                        set.watches[s].pending = nid
+                        set.watches[idx].pending = nid
                     }
                 }
             }
         }
-        s += 1u64
     }
     let sent = resource_poll(mut reg, res, budget_bytes)
     let s2 = 0u64

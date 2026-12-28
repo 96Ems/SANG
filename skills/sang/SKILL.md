@@ -356,7 +356,7 @@ let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
 // draw sang.reload_current(set, slot); show sang.reload_message(set, slot) if not ""
 ```
 
-- `reload.blood`: fingerprint = length + FNV-1a of first/last 4 KiB (std.sys.Fs), checked per reload_poll; the reload goes through the same channel, single worker and send budget as resource_poll (no frame spike); the old version stays active until the new one is Active, then the old GPU model/textures are freed and the watch swaps; invalid file = old kept + message recorded (reload_message), a valid save reloads again; tested with 50 reloads, every superseded GPU object freed.
+- `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), scanned at most once per cadence (default 500 ms, one file per call round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.
 
 ## Build and test commands
 
