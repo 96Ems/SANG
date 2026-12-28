@@ -82,9 +82,10 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
   `UnsupportedTexture`.
 
 - The model-level stream `GpuModelData.tangents` is filled by
-  `gpu_model_build_impl` only when at least one primitive carries a
-  full tangent stream (fallback frames keep it parallel to the vertices
-  otherwise); unmapped models keep an empty stream.
+  `gpu_model_build_impl` (rigged) and `gpu_model_build_legacy_impl`
+  (legacy) only when the primitives carry a full tangent stream
+  (fallback frames keep it parallel to the vertices otherwise);
+  unmapped models keep an empty stream.
 
 ## Normal map textures — `tex_normal.blood`
 
