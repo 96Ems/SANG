@@ -34,22 +34,56 @@ pub const AUDIO_MASTER_RAMP_FRAMES: f32 = 2400.0f32
 pub const AUDIO_RELEASE_FRAMES: u32 = 240u32
 pub const AUDIO_LOOP_FADE_FRAMES: u32 = 480u32
 
-/// Occlusion mapping floors: a fully walled source keeps this share of its
-/// gain and this lowpass coefficient (discreet defaults, no caricature).
-pub const AUDIO_OCCL_GAIN_MIN: f32 = 0.3f32
-pub const AUDIO_OCCL_LP_MIN: f32 = 0.02f32
+/// Occlusion tuning: what a wall does to a source. The defaults put a simple
+/// wall near -7.5 dB in the lows with the highs cut toward 1.5 kHz, a thick
+/// wall or two walls near -12 dB, and a 150 ms transition.
+@repr(C)
+@derive(Copy)
+pub struct AudioOcclTuning {
+    /// Gain kept at open = 0 for a simple wall (lows): 0.42 is about -7.5 dB.
+    pub wall_gain: f32 = 0.42f32
+    /// One-pole coefficient at open = 0 for a simple wall: 0.20 is about 1.5 kHz.
+    pub wall_lp: f32 = 0.20f32
+    /// Gain kept at open = 0 with heavy = 1 (thick wall, two walls): about -12 dB.
+    pub heavy_gain: f32 = 0.25f32
+    /// One-pole coefficient with heavy = 1: 0.09 is about 700 Hz.
+    pub heavy_lp: f32 = 0.09f32
+    /// Frames for an occlusion change to settle: 7200 is 150 ms at 48 kHz.
+    pub transition_frames: f32 = 7200.0f32
+}
+
+/// Default wall floors, kept as constants for callers and tests.
+pub const AUDIO_OCCL_GAIN_MIN: f32 = 0.42f32
+pub const AUDIO_OCCL_LP_MIN: f32 = 0.20f32
 
 /// Gain multiplier for an occlusion open factor (0 = walled, 1 = open).
-pub fn audio_occlusion_gain(open: f32) -> f32 {
+/// heavy (0..1) blends from the simple-wall profile to the thick or double
+/// wall one; the caller picks it from the wall count or material. Open = 1
+/// gives exactly 1.0 and open = 0 gives exactly the wall floor.
+pub fn audio_occlusion_gain_ex(open: f32, heavy: f32, t: AudioOcclTuning) -> f32 {
     let o = mix_bounded(open, 0.0f32, 1.0f32)
-    AUDIO_OCCL_GAIN_MIN + (1.0f32 - AUDIO_OCCL_GAIN_MIN) * o
+    if o >= 1.0f32 { return 1.0f32 }
+    let wall = mix_bounded(t.wall_gain, 0.0f32, 1.0f32)
+    let base = wall + (mix_bounded(t.heavy_gain, 0.0f32, 1.0f32) - wall) * mix_bounded(heavy, 0.0f32, 1.0f32)
+    if o <= 0.0f32 { return base }
+    base + (1.0f32 - base) * o
 }
 
-/// One-pole lowpass coefficient for an occlusion open factor.
-pub fn audio_occlusion_lp(open: f32) -> f32 {
+/// One-pole lowpass coefficient for an occlusion open factor, same shape as
+/// audio_occlusion_gain_ex: open = 1 gives exactly 1.0 (fully open).
+pub fn audio_occlusion_lp_ex(open: f32, heavy: f32, t: AudioOcclTuning) -> f32 {
     let o = mix_bounded(open, 0.0f32, 1.0f32)
-    AUDIO_OCCL_LP_MIN + (1.0f32 - AUDIO_OCCL_LP_MIN) * o
+    if o >= 1.0f32 { return 1.0f32 }
+    let wall = mix_bounded(t.wall_lp, 0.0f32, 1.0f32)
+    let base = wall + (mix_bounded(t.heavy_lp, 0.0f32, 1.0f32) - wall) * mix_bounded(heavy, 0.0f32, 1.0f32)
+    if o <= 0.0f32 { return base }
+    base + (1.0f32 - base) * o
 }
+
+/// Default-tuning variants (simple wall, heavy = 0).
+pub fn audio_occlusion_gain(open: f32) -> f32 { audio_occlusion_gain_ex(open, 0.0f32, AudioOcclTuning {}) }
+
+pub fn audio_occlusion_lp(open: f32) -> f32 { audio_occlusion_lp_ex(open, 0.0f32, AudioOcclTuning {}) }
 
 @derive(Copy)
 pub enum AudioWave {
@@ -369,9 +403,15 @@ pub fn AudioEngine.play_ex_lp(mut e: AudioEngine, clip_id: u64, gain: f32, pan: 
 }
 
 /// Spatialized play with an occlusion open factor (0 = walled, 1 = open):
-/// the gain drops toward AUDIO_OCCL_GAIN_MIN and a one-pole lowpass closes
-/// toward AUDIO_OCCL_LP_MIN, both smoothed by the mixer ramps (no click).
+/// the mixer applies the gain and lowpass mapping on the open factor (see
+/// audio_occlusion_gain_ex), smoothed over the tuning transition (no click).
 pub fn AudioEngine.play_at_occluded(mut e: AudioEngine, clip_id: u64, x: f32, z: f32, gain: f32, priority: u8, open: f32) -> u64 {
+    e.play_at_occluded_ex(clip_id, x, z, gain, priority, open, 0.0f32)
+}
+
+/// Same as play_at_occluded with a heavy factor (thick wall, two walls).
+pub fn AudioEngine.play_at_occluded_ex(mut e: AudioEngine, clip_id: u64, x: f32, z: f32, gain: f32, priority: u8, open: f32, heavy: f32) -> u64 {
+    if !e.playable(clip_id) { return 0u64 }
     let dx = x - e.listener_x
     let dz = z - e.listener_z
     let d2 = dx * dx + dz * dz
@@ -382,7 +422,8 @@ pub fn AudioEngine.play_at_occluded(mut e: AudioEngine, clip_id: u64, x: f32, z:
     let att = norm * norm
     let lateral = std.f32.clamp((dx * e.listener_right_x + dz * e.listener_right_z) / std.f32.max(d, 0.0001f32), -1.0f32, 1.0f32)
     let pan = lateral * 0.85f32
-    e.play_ex_lp(clip_id, gain * att * audio_occlusion_gain(open), pan, priority, true, audio_occlusion_lp(open))
+    let looped = e.clips[clip_id].looped
+    mix_play_occl(mut e.mix, clip_id, looped, gain * att, pan, priority, true, open, heavy)
 }
 
 /// Burst: replays the clip identically (without variation) by cutting the tail
@@ -408,15 +449,26 @@ pub fn AudioEngine.set_loop(mut e: AudioEngine, handle: u64, gain: f32, pan: f32
     if active { mix_steer(mut e.mix, handle - 1u64, gain, pan) } else { mix_stop(mut e.mix, handle - 1u64) }
 }
 
-/// Same as set_loop with an occlusion open factor: gain and lowpass follow
-/// audio_occlusion_gain/open, smoothed by the mixer ramps.
+/// Same as set_loop with an occlusion open factor: the mixer ramps the open
+/// factor over the tuning transition and applies the gain and lowpass mapping
+/// on it (no click).
 pub fn AudioEngine.set_loop_ex(mut e: AudioEngine, handle: u64, gain: f32, pan: f32, active: bool, open: f32) {
+    e.set_loop_occl(handle, gain, pan, active, open, 0.0f32)
+}
+
+/// Same as set_loop_ex with a heavy factor (thick wall, two walls).
+pub fn AudioEngine.set_loop_occl(mut e: AudioEngine, handle: u64, gain: f32, pan: f32, active: bool, open: f32, heavy: f32) {
     if handle == 0u64 || handle > AUDIO_MAX_VOICES || !e.mix.voices[handle - 1u64].active { return }
     if active {
-        mix_steer_lp(mut e.mix, handle - 1u64, gain * audio_occlusion_gain(open), pan, audio_occlusion_lp(open))
+        mix_steer_occl(mut e.mix, handle - 1u64, gain, pan, open, heavy)
     } else {
         mix_stop(mut e.mix, handle - 1u64)
     }
+}
+
+/// Caller tuning of the occlusion mapping and of its transition.
+pub fn audio_engine_set_occl_tuning(mut e: AudioEngine, t: AudioOcclTuning) {
+    e.mix.occl_tuning = t
 }
 
 /// Per-bus lowpass coefficient (1 = open); caps the per-voice lowpass of every

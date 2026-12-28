@@ -42,6 +42,11 @@ pub struct AudioVoice {
     pub lp: f32 = 1.0f32
     pub lp_target: f32 = 1.0f32
     pub lp_state: f32 = 0.0f32
+    /// Smoothed occlusion open factor (1 = open), its target, and the heavy
+    /// blend (thick wall). Mapped to gain and lowpass per block.
+    pub occl: f32 = 1.0f32
+    pub occl_target: f32 = 1.0f32
+    pub heavy: f32 = 0.0f32
     /// Fade-in (loops) and release fade (voice steal).
     pub fade_in_left: u32 = 0u32
     pub fade_in_total: u32 = 0u32
@@ -78,6 +83,8 @@ pub struct AudioMix {
     /// Steers the per-voice lowpass of every voice on the bus (minimum wins).
     pub bus_lp: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
     pub bus_lp_cur: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    /// Caller tuning of the occlusion mapping and transition.
+    pub occl_tuning: AudioOcclTuning = AudioOcclTuning {}
 }
 
 /// Gains of one block, from its first to its last frame.
@@ -274,6 +281,20 @@ fn mix_play_lp(mut m: AudioMix, clip: u64, looped: bool, gain: f32, pan: f32, pr
     slot + 1u64
 }
 
+/// Same as mix_play_lp but the occlusion comes from the smoothed open factor:
+/// the voice starts at open (already mapped) and the mixer applies
+/// audio_occlusion_gain_ex/lp_ex on it per block.
+fn mix_play_occl(mut m: AudioMix, clip: u64, looped: bool, gain: f32, pan: f32, priority: u8, vary: bool, open: f32, heavy: f32) -> u64 {
+    let h = mix_play_lp(mut m, clip, looped, gain, pan, priority, vary, 1.0f32)
+    if h == 0u64 { return 0u64 }
+    let slot = h - 1u64
+    let o = mix_bounded(open, 0.0f32, 1.0f32)
+    m.voices[slot].occl = o
+    m.voices[slot].occl_target = o
+    m.voices[slot].heavy = mix_bounded(heavy, 0.0f32, 1.0f32)
+    h
+}
+
 /// Moves every voice of `clip` to the release queue.
 fn mix_cut(mut m: AudioMix, clip: u64, fade_frames: u32) {
     for i in 0..AUDIO_MAX_VOICES {
@@ -326,6 +347,17 @@ fn mix_steer_lp(mut m: AudioMix, slot: u64, gain: f32, pan: f32, lp: f32) {
     m.voices[slot].lp_target = mix_bounded(lp, 0.0f32, 1.0f32)
 }
 
+/// Same as mix_steer_lp but steering the smoothed occlusion open factor: the
+/// gain stays the dry base and the mixer applies the occlusion mapping on the
+/// ramping open factor (transition_frames, no click).
+fn mix_steer_occl(mut m: AudioMix, slot: u64, gain: f32, pan: f32, open: f32, heavy: f32) {
+    m.voices[slot].gain_target = std.f32.clamp(gain, 0.0f32, 4.0f32)
+    m.voices[slot].pan_target = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    m.voices[slot].lp_target = 1.0f32
+    m.voices[slot].occl_target = mix_bounded(open, 0.0f32, 1.0f32)
+    m.voices[slot].heavy = mix_bounded(heavy, 0.0f32, 1.0f32)
+}
+
 /// Fades a voice out over 40 ms; frees it at once if it is already silent.
 fn mix_stop(mut m: AudioMix, slot: u64) {
     if !m.voices[slot].active { return }
@@ -375,7 +407,7 @@ fn mix_voice(mut m: AudioMix, slot: u64, samples: [f32], ramps: MixRamps, mut ou
     let bus = std.num.min<u64>(v.bus.to_u64(), 3u64)
     let lp_cap = m.bus_lp_cur[bus]
     let after = v
-    after.active = mix_voice_run(mut after, releasing, samples, ramps, lp_cap, mut out)
+    after.active = mix_voice_run(mut after, releasing, samples, ramps, lp_cap, m.occl_tuning, mut out)
     if releasing { m.releases[slot - AUDIO_MAX_VOICES] = after } else { m.voices[slot] = after }
 }
 
@@ -391,13 +423,14 @@ fn mix_add_plain(samples: [f32], gl0: f32, dgl: f32, gr0: f32, dgr: f32, mut out
 }
 
 /// Returns whether the voice is still active after the block.
-fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixRamps, lp_cap: f32, mut out: [f32]) -> bool {
+fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixRamps, lp_cap: f32, t: AudioOcclTuning, mut out: [f32]) -> bool {
     let count = samples.len()
     if count == 0u64 { return false }
     let n = ramps.frames
     let nf = n.to_f32()
     let inv_n = 1.0f32 / nf
     let bus = std.num.min<u64>(v.bus.to_u64(), 3u64)
+    let occl0 = v.occl
     let ambient = bus == AUDIO_BUS_AMBIENCE.to_u64()
     let bg0 = ramps.bus0[bus] * (if ambient { ramps.ambience0 } else { 1.0f32 })
     let bg1 = ramps.bus1[bus] * (if ambient { ramps.ambience1 } else { 1.0f32 })
@@ -423,15 +456,25 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
         v.gain = mix_toward(v.gain, v.gain_target, nf / AUDIO_VOICE_RAMP_FRAMES)
         v.pan = mix_toward(v.pan, v.pan_target, 2.0f32 * nf / AUDIO_VOICE_RAMP_FRAMES)
         v.lp = mix_toward(v.lp, v.lp_target, nf / AUDIO_VOICE_RAMP_FRAMES)
+        v.occl = mix_toward(v.occl, v.occl_target, nf / std.f32.max(t.transition_frames, 1.0f32))
         let ang1 = (v.pan + 1.0f32) * quarter
         gl1 = std.f32.cos(ang1) * v.gain * bg1
         gr1 = std.f32.sin(ang1) * v.gain * bg1
         fade_left = v.fade_in_left
         fade_total = std.f32.max(1.0f32, v.fade_in_total.to_f32())
     }
-    // Effective lowpass: the voice coefficient capped by its bus filter.
-    let lp_eff = std.f32.min(v.lp, lp_cap)
-    let filtering = lp_eff < 0.999f32 || v.lp_target < 0.999f32 || lp_cap < 0.999f32
+    // Occlusion mapping on the smoothed open factor: the gain folds into the
+    // block gains, the lowpass caps the voice coefficient.
+    let og0 = audio_occlusion_gain_ex(occl0, v.heavy, t)
+    let og1 = audio_occlusion_gain_ex(v.occl, v.heavy, t)
+    gl0 = gl0 * og0
+    gr0 = gr0 * og0
+    gl1 = gl1 * og1
+    gr1 = gr1 * og1
+    let olp = audio_occlusion_lp_ex(v.occl, v.heavy, t)
+    // Effective lowpass: the voice coefficient capped by occlusion and bus.
+    let lp_eff = std.f32.min(std.f32.min(v.lp, olp), lp_cap)
+    let filtering = lp_eff < 0.999f32 || v.lp_target < 0.999f32 || lp_cap < 0.999f32 || v.occl_target < 0.999f32
     let dgl = (gl1 - gl0) * inv_n
     let dgr = (gr1 - gr0) * inv_n
     let length = count.to_f32()

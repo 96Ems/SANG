@@ -36,11 +36,14 @@ Linux and Windows share all of this code; only the device backend differs
   frames. Main thread only, deterministic, no allocation, fixed size
   (64 sources, explicit refusal when full).
 - The mixer applies the open factor per voice as a one-pole lowpass plus a
-  gain drop, both smoothed by the existing 40 ms voice ramps (no click):
-  gain x (0.3 + 0.7 x open), lowpass coefficient 0.02 + 0.98 x open
-  (AUDIO_OCCL_GAIN_MIN / AUDIO_OCCL_LP_MIN, audio_occlusion_gain /
-  audio_occlusion_lp). Discreet defaults: a fully walled source keeps 30 %
-  level, heavily muffled.
+  gain drop, mapped by AudioOcclTuning (audio_occlusion_gain_ex /
+  audio_occlusion_lp_ex) on the open factor smoothed over the tuning
+  transition (150 ms by default, no click, retargetable mid-transition).
+  Defaults: a simple wall near -7.5 dB in the lows with the highs cut toward
+  1.5 kHz, a thick wall or two walls (heavy = 1) near -12 dB.
+  audio_occlusion_gain / audio_occlusion_lp are the default-tuning variants
+  and audio_engine_set_occl_tuning changes profile and transition. Measured
+  per band on broadband noise in audio_spatial_tests.blood.
 - Offline API: AudioEngine.play_at_occluded(clip, x, z, gain, priority, open),
   AudioEngine.play_ex_lp(...) and AudioEngine.set_loop_ex(handle, gain, pan,
   active, open) for continuous sources. Real-time API: AudioHost.play_occluded
@@ -81,7 +84,7 @@ Linux and Windows share all of this code; only the device backend differs
   Run from the repository root: ./out/spatial.
 
 ## Tests
-- audio_spatial_tests.blood (7 tests): mapping bounds and monotonicity;
+- audio_spatial_tests.blood (11 tests): mapping bounds and monotonicity;
   walled vs open level with no invalid sample and no saturation; click-free
   wall slam on a loop; bus lowpass muffle and reopen; ray occlusion against
   a wall and tracker determinism (a full tracker refuses explicitly);
