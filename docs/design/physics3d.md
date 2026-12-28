@@ -1,0 +1,152 @@
+# SANG 3D Physics — Design (lot 0)
+
+Status: design approved for lots 1-4. Package `sang_physics` (`caps: []`, zero FFI, dep: `math` only).
+Units: meters, kilograms, seconds. Y up. Quaternions and yaw conventions match `math` and `solids.blood`.
+
+## Goals
+
+A general-purpose deterministic 3D rigid-body engine for SANG, usable without a GPU:
+static / kinematic / dynamic bodies, convex and compound shapes, static triangle
+meshes and heightfields, TGS-style soft-constraint solver, islands and sleeping,
+speculative contacts and bullet CCD, contact and sensor events, and (later lots)
+joints, queries, a kinematic character, ragdolls, XPBD cables/cloth, snapshots,
+a plane-lock mode for 2D/2.5D games, and a playable example.
+
+Non-goals for lots 1-4: joints, character controller, ragdoll, cloth, snapshots,
+parallel islands. No external library, no C: pure Blood.
+
+## Determinism contract
+
+- Same inputs -> same f32 bits, on one machine, across runs.
+- Canonical order everywhere: bodies, pairs and islands are processed sorted by
+  stable slot index; no address, clock, hash-order or randomness anywhere.
+- Transcendentals only from `math`/`std.f32`; no fast-math, no FMA contraction
+  differences (verified by the checksum test of lot 4; cross-platform equality
+  is a CI job run by the maintainer, with the expected value committed).
+- NaN/Inf inputs are refused at the API boundary (typed error) or cleaned;
+  no NaN can enter the simulation state.
+- Zero heap allocation inside `step` and inside queries: all buffers are
+  reserved at world creation; proved by a `@budget(max_heap_allocs: 0)` test.
+- Capacity full = explicit typed error, never silent loss.
+
+## Contract with the static-geometry merge
+
+Another branch merges `collision.blood` and `solids.blood` into one static
+geometry world. `sang_physics` does not modify those files and does not create
+a third isolated system: it exposes one narrow import entry
+(`World.add_static`) taking (shape, pose, vertical extent, layer, material,
+stable external id). The bridge is written after the merge. `debris` and
+`corpse` will move onto this engine through that bridge.
+
+## Prior art
+
+- **Fletch** (`pkg/fletch_physics3d`, MIT/Apache-2.0, Blood 0.0.22): architecture
+  study only — generational ids, TGS softness, dynamic BVH, GJK/EPA, speculative
+  contacts, island sleeping. No file or function is copied or line-translated.
+  Its 28 adversarial reviews (`docs/ADVERSARIAL-REVIEW-*.md`) are our defect
+  checklist, turned into tests here (see each lot).
+- **Box2D v3.x** (MIT): determinism by construction (bit-array workers, canonical
+  contact order, no fast-math/FMA, `-ffp-contract=off`), "Falling Hinges" CI
+  checksum test, opaque generational ids.
+- **Jolt Physics** (MIT): TGS sub-stepping, soft constraints, speculative
+  contacts, `EAllowedDOFs::Plane2D` precedent for our plane-lock mode,
+  cross-platform determinism option and its ~8% cost.
+- **Rapier** (Apache-2.0): enhanced-determinism notes, 4-contact manifolds,
+  parallel islands bit-identical to sequential.
+- **Erin Catto's GDC papers** on TGS Soft and continuous collision; **Gilbert–Johnson–Keerthi**
+  and **Expanding Polytope Algorithm** for convex distance/penetration;
+  **Sutherland–Hodgman** clipping for contact manifolds.
+
+## Brick by brick: Fletch, its known defects, our choice
+
+### 1. Bodies and shapes (lot 1)
+- Fletch: `Body3DId` generational, `Shape3D` enum (sphere, box, capsule,
+  tapered capsule, cylinder, convex hull, compound), `Body3DDef` builders,
+  DOF locks as masks, per-body gravity scale.
+- Defects found by their reviews: subnormal/NaN/negative mass accepted
+  (M23 R03: `inv_mass = +inf` or tunneling); `clear()` resurrecting retired
+  slots and wrapping generations (M37 P01); huge-coordinate inertia overflowing
+  to +Inf and freezing rotation (M45 H04); static bodies with non-zero velocity
+  injecting phantom velocity into joints (M39 J09).
+- Ours: generational ids with explicit retirement (generation never wraps to a
+  live value; stale id -> typed error or `.None`, never another body's data);
+  mass/geometry validated at creation (finite, positive, bounded magnitude);
+  impossible states unrepresentable (`BodyKind` enum, not boolean soup);
+  locks as per-axis enums; static import entry narrow and explicit.
+
+### 2. Broad phase (lot 2)
+- Fletch: SAP then dual-tree `QuadBvh3D` (4-wide SIMD SoA), statics separate.
+- Defects: pair cap counting zero-contact overlaps and truncating pre-canonical
+  order, breaking brute parity (M37 S01); static-static pairs flooding the cap
+  and starving dynamic contacts (M25 A08); unsorted contact order causing
+  Gauss-Seidel drift (M25 A09); kinematic-vs-sleeping pairs skipped (M90 A1-03);
+  NaN AABBs poisoning sibling lanes (M90 A1-05); insertion sort O(N^2) (M37 S06).
+- Ours: one dynamic BVH with fattened (margin) AABBs for moving bodies plus a
+  separate static BVH built once per static change; pairs emitted in canonical
+  sorted order; capacity full = explicit error; parity test vs brute force on
+  seeded random worlds (same pair set, same order).
+
+### 3. Narrow phase (lot 3)
+- Fletch: analytical sphere/box/capsule pairs, SAT + face clipping for boxes,
+  GJK+EPA for convexes, heightfield and trimesh contacts.
+- Defects: unclipped incident corners instead of Sutherland-Hodgman (M37 P02);
+  plane tolerance scaling with box size emitting hovering contacts (M37 P03);
+  GJK/EPA false hits and tunneling from scale-dependent thresholds, missing
+  progress checks, non-enclosing initial tetrahedron (M45 G01-G06, G10);
+  capsule-capsule parallel branch skipping closest-segment computation (M45 G07);
+  ghost collisions at internal edges (M91 A1-02/A1-06, M48 C2-07); trimesh
+  emitting a single contact per mesh (M50 WS1-02); contact reduction
+  order-sensitive (M83 P2).
+- Ours: analytical cases first (sphere, capsule, box vs sphere/capsule/box),
+  SAT box-box with proper face clipping, GJK (with Voronoi-region simplex
+  update and progress checks) + EPA for convex-convex, manifolds capped at
+  4 points with persistent feature ids, canonical reduction order, and
+  internal-edge (ghost) handling for trimesh/heightfield via edge-adjacency
+  (Voronoi region of the feature, not just the triangle plane).
+
+### 4. Solver (lot 4)
+- Fletch: sequential impulses then TGS with softness (hertz/zeta), warm
+  starting, graph coloring, 8-wide SIMD AoSoA, islands and sleeping.
+- Defects: multi-contact Baumgarte pushing each corner independently (1.8x
+  depth, M37 S02); missing accumulated impulse clamping (M37 S03); friction
+  ignoring off-diagonal coupling (M37 S09); warm-start cache looked up before
+  stamp advance giving 0% hit rate (M90 A2-02); relaxation destroying
+  restitution (M90 A2-04); contact recycling overwriting reference pose,
+  unbounded drift (M90 A2-01); sensor-only contacts freezing positions
+  (M91 A2-01); sleep/wake island integrity holes (M91 A2-11).
+- Ours: TGS-style sub-stepped soft constraints (no Baumgarte velocity hacks;
+  bias from softness parameters), accumulated normal + coupled 2-axis friction
+  clamping, separate restitution pass (no energy added), warm starting keyed by
+  persistent feature ids, islands built in canonical order, sleeping with
+  correct wake rules (support removed, kinematic moved, touch by awake body),
+  speculative contacts for fast bodies plus sweep-based CCD for "bullet" bodies,
+  contact/sensor begin-stay-end events carrying the applied impulse.
+
+### 5-12. Later lots (after maintainer review of lots 1-4)
+Joints (distance/spring/ball/hinge/slider/weld/wheel, breakable), queries
+(ray/sweep/overlap, closest point), kinematic character (move-and-slide, steps,
+slopes, moving platforms), ragdoll with partial blending, XPBD cables/cloth,
+snapshots with per-step checksum, debug draw and per-phase timings, plane-lock
+mode, and the `examples/physics_yard` scene. Fletch defects already catalogued
+for these (M39 J01-J10, M41 ragdoll, M43/M50 cloth, M48 C3-22 mover) become
+tests when we get there.
+
+## Proof plan (lots 1-4)
+
+- Analytical: free fall vs `y = y0 + v0 t - g t^2/2`; pendulum period vs formula;
+  box on inclined plane holds below the friction threshold and slides above it;
+  inertia tensors vs exact closed forms (sphere, box, cylinder) and vs
+  deterministic numerical integration (capsule, convex hull); momentum
+  conservation in a frictionless collision.
+- Stacks: 10-crate stack and base-10 pyramid, 10 s simulated: standing, drift
+  under 1 cm, asleep at the end; 1:100 mass ratio without explosion.
+- CCD: 500 m/s ball vs 5 cm wall, never tunneled, over an angle sweep.
+- Rolling: sphere and capsule on triangle-soup and box-grid ground, no bounce
+  at seams (ghost-collision regression tests from Fletch M91/M48).
+- Determinism: 10,000 steps of a mixed world, same checksum across two runs and
+  after unrelated body insertion/removal; expected value committed for CI.
+- Robustness: seeded random worlds, no NaN, no energy growth, no body out of
+  bounds.
+- Performance: 64/256/1024 moving bodies then asleep (near-zero cost), same
+  scenes as Fletch `docs/BENCHMARKS.md` for order-of-magnitude comparison,
+  stating that machines differ. No invented numbers; machine load noted.
