@@ -57,7 +57,7 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 
 ## glTF reading (current increment)
 
-- `normalTexture` is parsed on the rigged textured path: `index`,
+- `normalTexture` is parsed on the rigged and legacy textured paths: `index`,
   `texCoord` (only set 0, otherwise `UnsupportedTexcoordSet`) and
   `scale` (default 1, must be finite) are stored on `GlbMaterial`
   (`normal_texture`, `normal_texcoord`, `normal_scale`).
@@ -81,12 +81,18 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
   `metallicRoughnessTexture` remain refused with
   `UnsupportedTexture`.
 
+- The model-level stream `GpuModelData.tangents` is filled by
+  `gpu_model_build_impl` only when at least one primitive carries a
+  full tangent stream (fallback frames keep it parallel to the vertices
+  otherwise); unmapped models keep an empty stream.
+
 ## Status
 
-Done: tangent math (`tangent.blood`) and glTF reading
-(`glb.blood`, rigged textured path). Next increments: texture import
-(linear data, renormalized mips, Toksvig roughness), rendering in the
-direct and HDR deferred paths with a separate zero-cost vertex stream,
-then `metallicRoughnessTexture` / `occlusionTexture` /
+Done: tangent math (`tangent.blood`), glTF reading on the rigged and
+legacy textured paths (`glb.blood`), and the model-level tangent
+stream (`gpu_skin.blood`). Next increments: texture import (linear
+data, renormalized mips, Toksvig roughness), rendering in the direct and
+HDR deferred paths with a separate zero-cost vertex stream, then
+`metallicRoughnessTexture` / `occlusionTexture` /
 `emissiveTexture`. Unhandled texture maps stay refused with a
 clear error.
