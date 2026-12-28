@@ -145,14 +145,40 @@ transfer at sampling; a normal map bypasses both.
   hardware bilinear inside a level averages the stamped alphas (a Jensen
   gap, second order); level-0 alpha overwrites the authored alpha.
 
+## GPU tangent stream (2b)
+
+- `GpuModelData.tangents` (filled by the rigged and legacy builders
+  only when a primitive carries a normal map) is stored by
+  `gpu_model_add` in its own host array (`GpuModel.a_tangents`, one
+  `vec4` per vertex, length validated against the vertex count) and
+  uploaded once by `need_model` into a separate storage buffer, bound
+  as group(1) binding 4 of the model layout. Models without a stream
+  bind a shared 1-vec4 dummy (`GpuSkinning.tangents_dummy`, the R6
+  white-texel precedent): zero per-model cost, and `g.stats.bytes_static`
+  accounts the uploaded stream.
+- `vs_main` reads `tangents[min(vertex_index, arrayLength - 1)]` (the
+  clamp makes the dummy read index 0), skins the tangent through the
+  same four joint influences as the normal (rotation part only),
+  transforms it by the linear part of `instance.model`, renormalizes,
+  and outputs it at `@location(8)` with the handedness `w` flat at
+  `@location(9)`, flipped when `determinant(instance.model) < 0`
+  (mirroring model matrices). The compute skinning path passes a
+  constant tangent and outputs none.
+- `gpu_debug_read_tangent(model_id, i)` reads the stored frame back
+  without GPU, proving the stream Blood/C/WGSL.
+- The merged static path (`GpuVertex`, `WGSL_R1_*`) is unchanged:
+  `scene_reject_textures` still refuses textures there, and the staged
+  resource loader does not carry tangents yet (follow-up with hot
+  reload).
+
 ## Status
 
 Done: tangent math (`tangent.blood`), glTF reading on the rigged and
 legacy textured paths (`glb.blood`), the model-level tangent
-stream (`gpu_skin.blood`), and normal-map textures as linear data
+stream (`gpu_skin.blood`), normal-map textures as linear data
 (`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
-`gpu_upload_normal_texture`). Next increments: rendering in the direct
-and HDR deferred paths with a separate zero-cost vertex stream, then
-`metallicRoughnessTexture` / `occlusionTexture` /
-`emissiveTexture`. Unhandled texture maps stay refused with a
-clear error.
+`gpu_upload_normal_texture`), and the GPU tangent stream (2b, above).
+Next increments: sampling and the TBN basis in the direct and HDR
+deferred paths with Toksvig (2c), then `metallicRoughnessTexture` /
+`occlusionTexture` / `emissiveTexture`. Unhandled texture maps stay
+refused with a clear error.

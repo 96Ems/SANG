@@ -284,6 +284,11 @@ let fb = sang.tangent_fallback_for_normal(n)
   against the normal, handedness from the accumulated bitangent; mirrored
   UVs flip `w` and keep the same world bitangent (relief not inverted).
 - A flat map `(0, 0, 1)` returns the normal exactly.
+- GPU stream (2b): the builders carry it in `GpuModelData.tangents`,
+  stored apart by `gpu_model_add` and bound by `need_model` as group(1)
+  binding 4 (shared 1-vec4 dummy without a map); `vs_main` skins it like
+  the normal and flips `w` when `determinant(model) < 0`. Sampling and
+  the TBN basis come with 2c. Debug: `gpu_debug_read_tangent`.
 - Full page: `docs/api/normal-maps.md`. Prior art: the MIT-licensed
   Fletch engine (c) 2026 Jonathan Peris.
 

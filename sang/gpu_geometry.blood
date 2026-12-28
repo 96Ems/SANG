@@ -53,6 +53,8 @@ struct GpuSkinning {
     pub frame_group: u32 = 0
     pub palettes: u32 = 0
     pub instances: u32 = 0
+    /// Shared 1-vec4 tangent stream bound for models without one.
+    pub tangents_dummy: u32 = 0
     /// Bumped when `instances` is replaced: model groups bind it.
     pub version: u32 = 0
     pub instance_capacity: u64 = 0
@@ -173,11 +175,16 @@ fn GpuGraph.need_skinning(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
     s.shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_SKIN_RENDER_FS], code)?
     let read = GPU_BIND_STORAGE | GPU_IN_VERTEX
     s.frame_layout = gpu_bind_layout([GPU_BIND_UNIFORM | GPU_IN_VERTEX | GPU_IN_FRAGMENT], code)?
-    s.model_layout = gpu_bind_layout([GPU_BIND_STORAGE | GPU_IN_FRAGMENT, read, read, read], code)?
+    s.model_layout = gpu_bind_layout([GPU_BIND_STORAGE | GPU_IN_FRAGMENT, read, read, read, read], code)?
     s.layout = gpu_pipeline_layout([s.frame_layout, s.model_layout], code)?
     s.pipelines = g.model_pipelines(s.layout, s.shader, "fs_main", .Window, code)?
     s.frame_group = gpu_bind_group(s.frame_layout, [g.r.core.uniform], code)?
     s.palettes = gpu_buffer(GPU_BUF_STORAGE, GPU_MAX_PALETTE * std.mem.size_of<math.Mat4>(), code)?
+    // Dummy tangent stream (t = +X, w = +1) for models without a normal map:
+    // one shared 16-byte buffer, the R6 white-texel precedent.
+    s.tangents_dummy = gpu_buffer(GPU_BUF_STORAGE, 16, code)?
+    GpuHost.upload_f32(s.tangents_dummy, 0, 4, [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    g.stats.bytes_static += 16
     s.version = g.r.skin.version
     s.ready = 1
     g.r.skin = s
@@ -197,6 +204,12 @@ fn GpuGraph.need_model(mut g: GpuGraph, slot: u64) needs { GpuHost } fails { Gpu
         m.materials = gpu_buffer(GPU_BUF_STORAGE, material_bytes, code)?
         GpuHost.upload_array(vertices, m.a_vertices)
         GpuHost.upload_array(m.materials, m.a_materials)
+        if m.a_tangents != 0u32 && GpuHost.array_count(m.a_tangents) != 0u64 {
+            let tangent_bytes = GpuHost.array_count(m.a_tangents) * std.mem.size_of<math.Vec4>()
+            m.tangents = gpu_buffer(GPU_BUF_STORAGE, tangent_bytes, code)?
+            GpuHost.upload_array(m.tangents, m.a_tangents)
+            g.stats.bytes_static += tangent_bytes
+        }
         let split = model_split_faces(m)
         GpuHost.upload_u32(m.indices, 0, 4, split.indices.view_of())
         m.one_sided = split.one_sided
@@ -204,7 +217,8 @@ fn GpuGraph.need_model(mut g: GpuGraph, slot: u64) needs { GpuHost } fails { Gpu
         g.stats.bytes_static += vertex_bytes + m.index_count * 4 + material_bytes
     }
     GpuHost.scope(gpu_model_group_scope(slot))
-    m.group = gpu_bind_group(g.r.skin.model_layout, [m.materials, g.r.skin.palettes, g.r.skin.instances, m.vertices], code)?
+    let tangent_buf: u32 = if m.tangents != 0u32 { m.tangents } else { g.r.skin.tangents_dummy }
+    m.group = gpu_bind_group(g.r.skin.model_layout, [m.materials, g.r.skin.palettes, g.r.skin.instances, m.vertices, tangent_buf], code)?
     m.group_version = g.r.skin.version
     g.models[slot] = m
 }

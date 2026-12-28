@@ -182,30 +182,33 @@ struct Frame {
 struct Skinned {
     p: vec3<f32>,
     n: vec3<f32>,
+    t: vec3<f32>,
 };
 "
 
 /// Shared skinning function (references the global `palette`).
 const WGSL_SKIN_FN: str = r"
-fn accumulate(base: u32, j: u32, p: vec3<f32>, n: vec3<f32>, w: f32,
-    acc_p: ptr<function, vec3<f32>>, acc_n: ptr<function, vec3<f32>>,
+fn accumulate(base: u32, j: u32, p: vec3<f32>, n: vec3<f32>, t: vec3<f32>, w: f32,
+    acc_p: ptr<function, vec3<f32>>, acc_n: ptr<function, vec3<f32>>, acc_t: ptr<function, vec3<f32>>,
     wsum: ptr<function, f32>) {
     if (w <= 0.0) { return; }
     let m = palette[base + j];
     *acc_p = *acc_p + (m * vec4<f32>(p, 1.0)).xyz * w;
     *acc_n = *acc_n + (m * vec4<f32>(n, 0.0)).xyz * w;
+    *acc_t = *acc_t + (m * vec4<f32>(t, 0.0)).xyz * w;
     *wsum = *wsum + w;
 }
-fn skin_vertex(position: vec3<f32>, normal: vec3<f32>,
+fn skin_vertex(position: vec3<f32>, normal: vec3<f32>, tangent: vec3<f32>,
     j0: u32, j1: u32, j2: u32, j3: u32,
     w0: f32, w1: f32, w2: f32, w3: f32, base: u32) -> Skinned {
     var acc_p = vec3<f32>(0.0, 0.0, 0.0);
     var acc_n = vec3<f32>(0.0, 0.0, 0.0);
+    var acc_t = vec3<f32>(0.0, 0.0, 0.0);
     var wsum = 0.0;
-    accumulate(base, j0, position, normal, w0, &acc_p, &acc_n, &wsum);
-    accumulate(base, j1, position, normal, w1, &acc_p, &acc_n, &wsum);
-    accumulate(base, j2, position, normal, w2, &acc_p, &acc_n, &wsum);
-    accumulate(base, j3, position, normal, w3, &acc_p, &acc_n, &wsum);
+    accumulate(base, j0, position, normal, tangent, w0, &acc_p, &acc_n, &acc_t, &wsum);
+    accumulate(base, j1, position, normal, tangent, w1, &acc_p, &acc_n, &acc_t, &wsum);
+    accumulate(base, j2, position, normal, tangent, w2, &acc_p, &acc_n, &acc_t, &wsum);
+    accumulate(base, j3, position, normal, tangent, w3, &acc_p, &acc_n, &acc_t, &wsum);
     var out: Skinned;
     if (wsum > 1e-6) {
         let inv = 1.0 / wsum;
@@ -213,30 +216,36 @@ fn skin_vertex(position: vec3<f32>, normal: vec3<f32>,
         let nn = acc_n * inv;
         let nl = length(nn);
         if (nl > 0.0) { out.n = nn / nl; } else { out.n = vec3<f32>(0.0, 0.0, 0.0); }
+        let tt = acc_t * inv;
+        let tl = length(tt);
+        if (tl > 0.0) { out.t = tt / tl; } else { out.t = tangent; }
     } else {
         out.p = position;
         out.n = normal;
+        out.t = tangent;
     }
     return out;
 }
-fn skin_of(v: SkinVertex, base: u32) -> Skinned {
-    return skin_vertex(v.position, v.normal,
+fn skin_of(v: SkinVertex, base: u32, tangent: vec3<f32>) -> Skinned {
+    return skin_vertex(v.position, v.normal, tangent,
         v.joints.x, v.joints.y, v.joints.z, v.joints.w,
         v.weights.x, v.weights.y, v.weights.z, v.weights.w, base);
 }
 "
 
 /// R2 render module: group 0 = frame uniform (shared with R1 via uni_buf);
-/// group 1 = model materials (FS), global palette (VS), instances (VS).
-/// Storage buffers per stage: VS reads verts+palette+instances (3 storage +
-/// 1 uniform), FS reads materials (1 storage + 1 uniform) — within the limits
-/// default WebGPU (8 storage per stage).
+/// group 1 = model materials (FS), global palette (VS), instances (VS),
+/// tangents (VS).
+/// Storage buffers per stage: VS reads verts+palette+instances+tangents (4
+/// storage + 1 uniform), FS reads materials (1 storage + 1 uniform) — within
+/// the limits default WebGPU (8 storage per stage).
 const WGSL_SKIN_RENDER_HEAD: str = r"
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<storage, read> materials: array<ModelMaterial>;
 @group(1) @binding(1) var<storage, read> palette: array<mat4x4<f32>>;
 @group(1) @binding(2) var<storage, read> instances: array<Instance>;
 @group(1) @binding(3) var<storage, read> verts: array<SkinVertex>;
+@group(1) @binding(4) var<storage, read> tangents: array<vec4<f32>>;
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
@@ -247,22 +256,36 @@ struct VOut {
     @location(5) @interpolate(flat) fx0: vec4<f32>,
     @location(6) @interpolate(flat) fx1: vec4<f32>,
     @location(7) @interpolate(flat) fx2: vec4<f32>,
+    @location(8) tangent: vec3<f32>,
+    @location(9) @interpolate(flat) tangent_w: f32,
 };
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
     let v = verts[vi];
     let inst = instances[ii];
-    let sk = skin_of(v, inst.palette_base);
+    // Separate tangent stream, clamped to its length: the shared 1-vec4
+    // dummy of stream-less models then reads index 0.
+    let tcount = arrayLength(&tangents);
+    let tv = tangents[min(vi, tcount - 1u)];
+    let sk = skin_of(v, inst.palette_base, tv.xyz);
     // Model transformation AFTER skinning (like the CPU: full point,
-    // normal: linear part then renormalized).
+    // normal and tangent: linear part then renormalized).
     let wp4 = inst.model * vec4<f32>(sk.p, 1.0);
     let wn4 = inst.model * vec4<f32>(sk.n, 0.0);
+    let wt4 = inst.model * vec4<f32>(sk.t, 0.0);
     var out: VOut;
     out.clip = frame.view_proj * wp4;
     out.world_pos = wp4.xyz;
     let wn = wn4.xyz;
     let wnl = length(wn);
     if (wnl > 0.0) { out.normal = wn / wnl; } else { out.normal = vec3<f32>(0.0, 0.0, 0.0); }
+    let wt = wt4.xyz;
+    let wtl = length(wt);
+    if (wtl > 0.0) { out.tangent = wt / wtl; } else { out.tangent = vec3<f32>(0.0, 0.0, 0.0); }
+    // Handedness of the frame, flipped by a mirroring model matrix.
+    var tw = tv.w;
+    if (determinant(inst.model) < 0.0) { tw = -tw; }
+    out.tangent_w = tw;
     out.uv = v.uv;
     out.mat_ix = v.mat_pad.x;
     out.tint = inst.tint;
@@ -280,6 +303,8 @@ struct FIn {
     @location(5) @interpolate(flat) fx0: vec4<f32>,
     @location(6) @interpolate(flat) fx1: vec4<f32>,
     @location(7) @interpolate(flat) fx2: vec4<f32>,
+    @location(8) tangent: vec3<f32>,
+    @location(9) @interpolate(flat) tangent_w: f32,
     @builtin(front_facing) front: bool,
 };
 fn skin_glow_emissive(base: vec3<f32>, flags: u32, pad: u32, pos: vec3<f32>, t: f32) -> vec3<f32> {
@@ -628,7 +653,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (vi >= cs_params.vertex_count) { return; }
     let v = verts[vi];
     let inst = instances[cs_params.instance_ix];
-    let sk = skin_of(v, inst.palette_base);
+    let sk = skin_of(v, inst.palette_base, vec3<f32>(1.0, 0.0, 0.0));
     let wp = inst.model * vec4<f32>(sk.p, 1.0);
     let wn = (inst.model * vec4<f32>(sk.n, 0.0)).xyz;
     let wnl = length(wn);
