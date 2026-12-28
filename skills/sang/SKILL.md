@@ -287,6 +287,23 @@ let fb = sang.tangent_fallback_for_normal(n)
 - Full page: `docs/api/normal-maps.md`. Prior art: the MIT-licensed
   Fletch engine (c) 2026 Jonathan Peris.
 
+## Normal map textures
+
+```blood
+// Normal maps are linear DATA, never sRGB: level 0 keeps the authored RGB
+// bytes, mips are renormalized in normal space and the detail lost by
+// filtering rides in alpha as the Toksvig factor (tex_normal.blood).
+let id = sang.gpu_upload_normal_texture(png_bytes, sang.GPU_TEX_FMT_PNG, sampler)
+let info = sang.gpu_tex_info(id)                         // info.normal == 1
+let r = sang.normal_toksvig_roughness(0.5f32, 0.8f32)     // lost detail -> rougher
+```
+
+- Chain builders: `sang.gpu_tex_normal_chain(image)`, `sang.gpu_tex_normal_mip(src, w, h)`;
+  the renderer creates the texture `RGBA8Unorm` (flag `normal` on `GpuTexture`
+  and `GpuTexInfo`), never `RGBA8UnormSrgb`.
+- Full page: `docs/api/normal-maps.md`. Nothing samples normal maps yet
+  (rendering increment).
+
 ## Procedural audio and mixer
 
 `audio.blood` provides synthesized sound effects, a 32-voice mixer with

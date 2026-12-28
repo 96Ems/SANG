@@ -86,13 +86,72 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
   full tangent stream (fallback frames keep it parallel to the vertices
   otherwise); unmapped models keep an empty stream.
 
+## Normal map textures — `tex_normal.blood`
+
+A normal map stores directions, not light: it is sampled as **linear data,
+never sRGB**. The color path (`tex_image.blood`) keeps sRGB bytes and the
+renderer creates `RGBA8UnormSrgb` textures so the hardware applies the sRGB
+transfer at sampling; a normal map bypasses both.
+
+| Item | Signature |
+|---|---|
+| `gpu_tex_normal_chain` | `(move img: GpuTexImage) -> Vec<u8>` — complete packed chain, level 0 first |
+| `gpu_tex_normal_mip` | `(src: [u8], src_w: u64, src_h: u64) -> Result<Vec<u8>, u64>` — one level from its parent |
+| `normal_toksvig_roughness` | `(roughness: f32, filtered_len: f32) -> f32` — Toksvig roughness transfer |
+| `gpu_upload_normal_texture` | `(bytes: [u8], declared_format: u64, sampler: GlbSamplerInfo) -> u64` — upload flagged as linear data (`gpu_tex.blood`) |
+
+- **Level 0** keeps the authored RGB **byte-identical** (no sRGB decode, no
+  re-encode); its alpha is stamped with the clamped length of the authored
+  normal (255 for a well-formed unit normal). glTF assigns no meaning to
+  `normalTexture.alpha`, so repurposing alpha is spec-safe.
+- **Levels >= 1** are box-filtered in **normal space** (decode byte ->
+  [-1,1], 2x2 average, clamped edges) and **renormalized to unit length**,
+  then re-encoded half-up: a minified normal stays a direction instead of
+  shrinking toward zero. A filtered length below `NORMAL_EPSILON` (1e-4)
+  falls back to the flat normal `(128,128,255)` with alpha 0: deterministic,
+  never NaN.
+- **Toksvig factor in alpha**: each texel of each level carries in alpha the
+  length of its filtered normal *before* renormalization (1 = no detail lost,
+  0 = fully cancelled). `normal_toksvig_roughness(r, l)` transfers that lost
+  detail into roughness against specular shimmer:
+  `min(1, sqrt(r^2 + max(0, 1 - l^2)))` — identity at `l = 1` (a flat map
+  changes nothing), fully rough at `l = 0`. The WGSL shaders of the
+  rendering increment mirror this function: sample rgb + alpha, renormalize
+  rgb, `r_eff = normal_toksvig_roughness(r, alpha)`.
+- **Upload**: `gpu_upload_normal_texture` shares the slot lifecycle of
+  `gpu_upload_texture` but builds the normal chain and stamps the `normal`
+  flag on `GpuTexture` / `GpuStagedTexture` / `GpuTexInfo`; the renderer
+  creates the GPU texture `RGBA8Unorm` (`GPU_FMT_RGBA8`) instead of
+  `RGBA8UnormSrgb`. Nothing samples normal maps yet (rendering increment).
+- **Memory (measured by `tex_normal_tests.blood`)**: the chain layout is the
+  color one — RGBA8, full chain, about `4/3 x w x h x 4` bytes; the Toksvig
+  factor rides in the existing alpha, so a normal map costs exactly what a
+  color map of the same size costs, on CPU (kept copy) and GPU (uploaded
+  levels) alike:
+
+  | Size | Levels | Chain bytes | MiB (one copy) |
+  |---|---|---|---|
+  | 512x512 | 10 | 1,398,100 | 1.33 |
+  | 1024x1024 | 11 | 5,592,404 | 5.33 |
+  | 2048x2048 | 12 | 22,369,620 | 21.33 |
+  | 4096x4096 | 13 | 89,478,484 | 85.33 (formula) |
+
+  CPU copy + GPU copy = 2x the table. On the reference GTX 960 (2-4 GB),
+  sixteen 1024x1024 normal maps cost about 171 MiB total (< 9% of 2 GB);
+  `g.stats.bytes_static` accounts the uploaded levels like any texture.
+- **Approximations, documented**: each level filters its *renormalized*
+  parent, so the Toksvig factor compounds approximately down the chain;
+  hardware bilinear inside a level averages the stamped alphas (a Jensen
+  gap, second order); level-0 alpha overwrites the authored alpha.
+
 ## Status
 
 Done: tangent math (`tangent.blood`), glTF reading on the rigged and
-legacy textured paths (`glb.blood`), and the model-level tangent
-stream (`gpu_skin.blood`). Next increments: texture import (linear
-data, renormalized mips, Toksvig roughness), rendering in the direct and
-HDR deferred paths with a separate zero-cost vertex stream, then
+legacy textured paths (`glb.blood`), the model-level tangent
+stream (`gpu_skin.blood`), and normal-map textures as linear data
+(`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
+`gpu_upload_normal_texture`). Next increments: rendering in the direct
+and HDR deferred paths with a separate zero-cost vertex stream, then
 `metallicRoughnessTexture` / `occlusionTexture` /
 `emissiveTexture`. Unhandled texture maps stay refused with a
 clear error.
