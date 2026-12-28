@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "audio_device.h"
+#include "cpu_scope.h"
 
 #define SANG_MAX_CLIPS 128u
 #define SANG_EVENT_QUEUE 512u
@@ -103,10 +104,12 @@ void sang_audio_host_block(float *out) {
     };
     for (int b = 0; b < 4; b++) { io.buses[b] = atomic_load(&g_audio.buses[b]); }
 
+    uint64_t scope_t0 = sang_cpu_scope_begin(SANG_CPU_SCOPE_AUDIO_MIX);
     sang_audio_rt_block(g_audio.rt, &io, g_audio.events, SANG_EVENT_QUEUE,
                         g_audio.music, SANG_MUSIC_FRAMES * 2u, g_audio.speech, SANG_SPEECH_FRAMES,
                         g_audio.bank, g_audio.bank_len, g_audio.clips, g_audio.clip_count,
                         out, SANG_AUDIO_BLOCK * 2u);
+    sang_cpu_scope_end(SANG_CPU_SCOPE_AUDIO_MIX, scope_t0);
 
     atomic_store_explicit(&g_audio.events_tail, io.events_tail, memory_order_release);
     atomic_store_explicit(&g_audio.music_tail, io.music_tail, memory_order_release);

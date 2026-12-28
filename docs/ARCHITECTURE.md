@@ -53,7 +53,7 @@ benchmarks (docs/BENCHMARKS.md).
 |  audio, audio_mix,         |  procedural audio, the mixer, the
 |  audio_rt, wav, ogg        |  real-time thread side, WAV and Ogg decode
 |  procgen, procgen_surface  |  terrain generation
-|  debug, aura_fx            |  metrics, extra effects
+|  debug, aura_fx, cpu_scope |  metrics, extra effects, per-system CPU scopes
 +---------------------------+
 |  FFI C sources (sang/*.c)  |  gpu_rhi.c (wgpu-native RHI), gpu_window_*
 |  and headers (*.h)         |  .c (window system glue), audio_host.c

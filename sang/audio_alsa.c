@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "audio_device.h"
+#include "cpu_scope.h"
 
 // Consecutive failed blocks before the device is declared durably lost.
 #define SANG_ALSA_MAX_FAILS 32u
@@ -36,7 +37,9 @@ static void *sang_alsa_thread(void *arg) {
     while (atomic_load_explicit(&g_alsa.running, memory_order_acquire)) {
         sang_audio_host_block(block);
         uint64_t misses = 0u;
+        uint64_t write_t0 = sang_cpu_scope_begin(SANG_CPU_SCOPE_AUDIO_WRITE);
         snd_pcm_sframes_t wrote = snd_pcm_writei(pcm, block, SANG_AUDIO_BLOCK);
+        sang_cpu_scope_end(SANG_CPU_SCOPE_AUDIO_WRITE, write_t0);
         if (wrote < 0) {
             misses += (wrote == -EPIPE || wrote == -ESTRPIPE) ? 1u : 0u;
             if (snd_pcm_recover(pcm, (int)wrote, 1) >= 0) {
