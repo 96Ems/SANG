@@ -86,4 +86,6 @@ rasterizer rounding.
 
 The test models live in `assets/models/`; see
 [`assets/models/README.md`](../assets/models/README.md) for sources, licenses
-and SHA-256 hashes.- normal_map : normal map visual proofs, 8 headless captures (see docs/api/normal-maps.md).
+and SHA-256 hashes.
+
+- normal_map : armoured-door normal-map proof, reproducible Blood bake and 9 HDR captures; legacy grid proof with --grid (see docs/api/normal-maps.md).

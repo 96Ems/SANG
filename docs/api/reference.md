@@ -685,6 +685,7 @@ module documents in this directory.
 - gpu_tex_format_of_mime (fn)
 - GpuTexInfo (struct)
 - gpu_upload_texture (fn)
+- gpu_upload_normal_texture (fn)
 - gpu_free_texture (fn)
 - gpu_set_textures_enabled (fn)
 - gpu_set_material_textures (fn)
@@ -692,6 +693,24 @@ module documents in this directory.
 - gpu_tex_info (fn)
 - gpu_tex_read_pixel (fn)
 - gpu_model_tex_slots (fn)
+
+## Normal Maps — tangent.blood, tex_normal.blood
+
+- compute_mesh_tangents (fn)
+- tangent_fallback_for_normal (fn)
+- tangent_bitangent (fn)
+- tangent_normal_to_world (fn)
+- gpu_upload_normal_texture (fn)
+- gpu_tex_normal_mip (fn)
+- gpu_tex_normal_chain (fn)
+- normal_toksvig_roughness (fn)
+- gpu_debug_read_tangent (fn)
+- gpu_debug_read_normal_params (fn)
+
+Normal maps use linear RGB data, UV tangent frames and renormalized mips;
+alpha carries the Toksvig roughness factor. See normal-maps.md for the
+textured-model-path contract and examples/normal_map for the reproducible
+armoured-door bake and HDR comparison.
 
 ## Gpu Timing — gpu_timing.blood
 

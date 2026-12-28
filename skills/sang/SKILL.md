@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -310,8 +310,14 @@ let r = sang.normal_toksvig_roughness(0.5f32, 0.8f32)     // lost detail -> roug
 - Chain builders: `sang.gpu_tex_normal_chain(image)`, `sang.gpu_tex_normal_mip(src, w, h)`;
   the renderer creates the texture `RGBA8Unorm` (flag `normal` on `GpuTexture`
   and `GpuTexInfo`), never `RGBA8UnormSrgb`.
-- Full page: `docs/api/normal-maps.md`. Nothing samples normal maps yet
-  (rendering increment).
+- Full page: `docs/api/normal-maps.md`. The textured model
+  shaders sample the map with the TBN frame; merged R1, cutout passes and the
+  staged resource loader remain explicit limits.
+- Reproducible proof: `examples/normal_map/door_bake.blood` bakes the
+  detailed door mesh with an orthographic z-buffer, and
+  `examples/normal_map/door_render.blood` renders the 66-triangle
+  mapped cage against the 51,234-triangle detailed mesh in HDR with shadows
+  and neon light. Use `--bake-only` to regenerate only the PNG.
 
 ## Procedural audio and mixer
 
@@ -464,8 +470,9 @@ let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
 - Write portable code: `save_location` for user files, never a hard-coded
   `~/.local`; named actions instead of raw key codes.
 - Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
-- Not supported yet anywhere: normal maps, joints and stacking rigid bodies,
-  macOS.
+- Not supported yet anywhere: joints and stacking rigid bodies, macOS.
+  Normal maps are limited to the textured model path, not merged R1, cutout
+  passes or staged loading.
 
 ## Build and test commands
 
