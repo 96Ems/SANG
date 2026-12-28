@@ -104,6 +104,22 @@ Tests: `audio_tests.blood` (offline engine) and `audio_rt_tests.blood` (null
 mode through the C host, sample-by-sample comparison with the engine). **Deterministic**: each clip depends only on its parameters
 and seed; the mixer does not use the simulation RNG.
 
+**Device loss and reopen**: if the output device is unplugged or fails
+durably, the device thread detects it (-ENODEV/-EBADFD, a streak of 32
+failed blocks, or a refused latency renegotiation), reports it through
+`sang_audio_host_device_lost` — an atomic store only, no allocation, no
+lock, no blocking in the real-time callback — and exits instead of
+spinning. The main thread calls `AudioHost.maintain(now_ms)` once per
+frame (monotonic milliseconds): it reopens the output through the system
+hook `sang_audio_device_reopen` (declared in `audio_device.h`, implemented per
+system — ALSA today, a WASAPI backend can implement the same contract),
+at most one attempt per 250 ms, the first one backoff after the loss,
+until the device comes back. `AudioHost.device_lost()` reports the loss,
+`reopen_attempts()` / `reopen_ok()` count the attempts. In null mode
+`notify_device_lost(now_ms)` simulates the loss and
+`test_fail_reopen(1)` forces a failed reopen (test hooks). Test:
+`audio_rt_tests.blood` ("simulated device loss").
+
 ## WAV PCM16 decoding — `wav.blood`
 
 | API | Contract |

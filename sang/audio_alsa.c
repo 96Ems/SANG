@@ -7,6 +7,9 @@
 #include <time.h>
 #include "audio_device.h"
 
+// Consecutive failed blocks before the device is declared durably lost.
+#define SANG_ALSA_MAX_FAILS 32u
+
 static struct {
     snd_pcm_t *pcm;
     pthread_t thread;
@@ -29,6 +32,7 @@ static void *sang_alsa_thread(void *arg) {
     (void)arg;
     snd_pcm_t *pcm = g_alsa.pcm;
     float block[SANG_AUDIO_BLOCK * 2u];
+    uint64_t fails = 0u;
     while (atomic_load_explicit(&g_alsa.running, memory_order_acquire)) {
         sang_audio_host_block(block);
         uint64_t misses = 0u;
@@ -42,13 +46,31 @@ static void *sang_alsa_thread(void *arg) {
             }
         }
         if (wrote <= 0) { misses += 1u; }
+        // Durable loss: unplugged device (-ENODEV/-EBADFD) or a long streak of
+        // failed blocks. The thread reports it and stops — no spin, no blocking,
+        // no allocation in this real-time loop; the main thread reopens the
+        // device through sang_audio_device_reopen (see audio_device.h).
+        if (wrote < 0) {
+            int err = (int)wrote;
+            fails += 1u;
+            if (err == -ENODEV || err == -EBADFD || fails >= SANG_ALSA_MAX_FAILS) {
+                sang_audio_host_device_lost(sang_alsa_now_ms());
+                break;
+            }
+        } else {
+            fails = 0u;
+        }
         snd_pcm_sframes_t queued = 0;
         if (wrote <= 0 || snd_pcm_delay(pcm, &queued) != 0 || queued < 0) { queued = 0; }
 
         uint64_t latency_us = sang_audio_host_written(sang_alsa_now_ms(), wrote > 0 ? (uint64_t)wrote : 0u,
                                                       misses, (uint64_t)queued);
         if (latency_us != 0u && snd_pcm_drop(pcm) >= 0) {
-            (void)sang_alsa_negotiate(pcm, latency_us);
+            if (sang_alsa_negotiate(pcm, latency_us) < 0) {
+                // The device refused the new latency: durable loss.
+                sang_audio_host_device_lost(sang_alsa_now_ms());
+                break;
+            }
             // After a miss the drop lost this block: play it again.
             if (misses > 0u) {
                 wrote = snd_pcm_writei(pcm, block, SANG_AUDIO_BLOCK);
@@ -93,4 +115,23 @@ void sang_audio_device_close(void) {
         snd_pcm_close(g_alsa.pcm);
         g_alsa.pcm = NULL;
     }
+}
+
+// Main thread only, after a durable loss reported by the device thread: join
+// it, close the dead handle, open and negotiate a new one, restart the thread.
+// Returns 1 when the device thread runs again, 0 when the device is still
+// gone (the host retries later, backoff-gated). May block and allocate: it is
+// not the real-time callback.
+int sang_audio_device_reopen(uint64_t latency_us) {
+    if (g_alsa.started) {
+        atomic_store_explicit(&g_alsa.running, 0, memory_order_release);
+        pthread_join(g_alsa.thread, NULL);
+        g_alsa.started = 0;
+    }
+    if (g_alsa.pcm != NULL) {
+        snd_pcm_close(g_alsa.pcm);
+        g_alsa.pcm = NULL;
+    }
+    if (!sang_audio_device_open(latency_us)) { return 0; }
+    return sang_audio_device_start();
 }

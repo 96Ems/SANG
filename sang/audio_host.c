@@ -19,6 +19,7 @@
 #define SANG_SPEECH_FRAMES (4u * SANG_AUDIO_RATE)
 #define SANG_LATENCY_US 25000u
 #define SANG_STATS_CAP 16u
+#define SANG_REOPEN_BACKOFF_MS 250u
 
 enum { SANG_EV_PLAY = 1, SANG_EV_PLAY_CUT = 2, SANG_EV_LOOP_SET = 3, SANG_EV_STOP_ALL = 4 };
 
@@ -72,6 +73,8 @@ static struct {
     _Atomic uint64_t speech_level, time_frames, voices_active, music_gaps, peaks_over_ceil;
     _Atomic uint64_t plays_accepted, plays_refused, blocks_rendered;
     _Atomic uint64_t frames_written, misses, queued_max, latency_us;
+    // Device loss and reopen: published by the device thread, driven by maintain.
+    _Atomic uint64_t device_lost_ms, last_reopen_ms, reopen_attempts, reopen_ok, null_reopen_fail;
     // Published by the producer.
     _Atomic uint64_t event_drops, music_submitted;
     // Recording of the null mode, interleaved.
@@ -200,6 +203,62 @@ uint64_t sang_audio_close(void) {
 }
 
 uint64_t sang_audio_opened(void) { return g_audio.opened ? 1u : 0u; }
+
+// ---------------------------------------------------------------------------
+// Device loss and reopen
+// ---------------------------------------------------------------------------
+// The device thread reports a durable loss through sang_audio_host_device_lost
+// (atomic store only) and exits; the main thread calls sang_audio_maintain once
+// per frame, which reopens the output through the system hook
+// sang_audio_device_reopen, at most one attempt per SANG_REOPEN_BACKOFF_MS.
+// Neither path allocates, locks or blocks in the real-time callback.
+
+// Device thread side (and tests): record a durable loss. No allocation, no
+// lock, no blocking.
+uint64_t sang_audio_host_device_lost(uint64_t now_ms) {
+    atomic_store(&g_audio.device_lost_ms, now_ms != 0u ? now_ms : 1u);
+    return 1u;
+}
+
+uint64_t sang_audio_device_lost(void) { return atomic_load(&g_audio.device_lost_ms) != 0u ? 1u : 0u; }
+
+uint64_t sang_audio_reopen_attempts(void) { return atomic_load(&g_audio.reopen_attempts); }
+
+uint64_t sang_audio_reopen_ok(void) { return atomic_load(&g_audio.reopen_ok); }
+
+// Test hook, null mode only: 1 makes the simulated reopen fail, 0 (default)
+// lets it succeed.
+uint64_t sang_audio_test_fail_reopen(uint64_t fail) {
+    atomic_store(&g_audio.null_reopen_fail, fail != 0u ? 1u : 0u);
+    return 1u;
+}
+
+// Main-thread heartbeat, to call once per frame with a monotonic milliseconds
+// clock. When a durable loss was reported, tries to reopen the output — first
+// attempt one backoff after the loss, then at most one attempt per backoff —
+// so a dead device never spins. Returns 1 when the device is back.
+uint64_t sang_audio_maintain(uint64_t now_ms) {
+    if (!g_audio.opened) { return 0u; }
+    uint64_t lost_ms = atomic_load(&g_audio.device_lost_ms);
+    if (lost_ms == 0u) { return 0u; }
+    uint64_t last = atomic_load(&g_audio.last_reopen_ms);
+    uint64_t base = lost_ms > last ? lost_ms : last;
+    if (now_ms < base || now_ms - base < SANG_REOPEN_BACKOFF_MS) { return 0u; }
+    atomic_store(&g_audio.last_reopen_ms, now_ms);
+    atomic_fetch_add(&g_audio.reopen_attempts, 1u);
+    int ok = 0;
+    if (g_audio.null_mode) {
+        ok = atomic_load(&g_audio.null_reopen_fail) == 0u ? 1 : 0;
+    } else {
+        ok = sang_audio_device_reopen(atomic_load(&g_audio.latency_us));
+    }
+    if (ok) {
+        atomic_store(&g_audio.device_lost_ms, 0u);
+        atomic_fetch_add(&g_audio.reopen_ok, 1u);
+        return 1u;
+    }
+    return 0u;
+}
 
 // Null mode: mixes N blocks now, in the calling thread.
 uint64_t sang_audio_pump(uint64_t blocks) {

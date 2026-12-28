@@ -281,3 +281,45 @@ test "audio rt: a block allocates nothing and copies no buffer" {
     assert io.events_tail == 3u64 && io.music_tail == 2048u64 && io.speech_tail == 1500u64
     assert io.music_gaps == 4u64 && io.blocks_rendered == 8u64
 }
+
+/// Simulated device loss in null mode: the loss is recorded, reopen attempts
+/// are backoff-gated (a dead device never spins), a failed attempt keeps the
+/// loss, and the device coming back clears it. The real ALSA path needs
+/// hardware; the state machine driven here is the same one maintain runs.
+test "audio host: simulated device loss — backoff-gated reopen until the device returns" {
+    provide { sang.AudioHost } {
+        assert sang.AudioHost.open_null() == 1u64
+        defer sang.AudioHost.close()
+        assert sang.AudioHost.pump(2u64) == 2u64
+        assert sang.AudioHost.device_lost() == 0u64
+        // The device thread detects a durable loss at t = 1000 ms.
+        assert sang.AudioHost.notify_device_lost(1000u64) == 1u64
+        assert sang.AudioHost.device_lost() == 1u64
+        // Within the 250 ms backoff after the loss: no attempt, no spin.
+        assert sang.AudioHost.maintain(1100u64) == 0u64
+        assert sang.AudioHost.maintain(1249u64) == 0u64
+        assert sang.AudioHost.reopen_attempts() == 0u64
+        // First attempt at loss + 250 ms; force it to fail (device still gone).
+        assert sang.AudioHost.test_fail_reopen(1u64) == 1u64
+        assert sang.AudioHost.maintain(1250u64) == 0u64
+        assert sang.AudioHost.reopen_attempts() == 1u64
+        assert sang.AudioHost.device_lost() == 1u64
+        // Within the backoff of the last attempt: nothing.
+        assert sang.AudioHost.maintain(1400u64) == 0u64
+        assert sang.AudioHost.reopen_attempts() == 1u64
+        // The device comes back: the next attempt after the backoff succeeds.
+        assert sang.AudioHost.test_fail_reopen(0u64) == 1u64
+        assert sang.AudioHost.maintain(1500u64) == 1u64
+        assert sang.AudioHost.reopen_attempts() == 2u64
+        assert sang.AudioHost.reopen_ok() == 1u64
+        assert sang.AudioHost.device_lost() == 0u64
+        // Mixing still works after the recovery.
+        assert sang.AudioHost.pump(2u64) == 2u64
+        // A second loss/recovery cycle behaves the same.
+        assert sang.AudioHost.notify_device_lost(2000u64) == 1u64
+        assert sang.AudioHost.maintain(2100u64) == 0u64
+        assert sang.AudioHost.maintain(2250u64) == 1u64
+        assert sang.AudioHost.device_lost() == 0u64
+        assert sang.AudioHost.reopen_ok() == 2u64
+    }
+}
