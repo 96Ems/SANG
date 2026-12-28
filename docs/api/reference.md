@@ -629,6 +629,7 @@ module documents in this directory.
 - gpu_cull_stats (fn)
 - gpu_pipelines_created (fn)
 - gpu_prewarm (fn)
+- gpu_model_materialize (fn)
 - gpu_model_set_material_glow (fn)
 - gpu_set_visual_time (fn)
 - gpu_model_info (fn)
