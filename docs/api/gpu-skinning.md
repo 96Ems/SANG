@@ -202,10 +202,12 @@ readback — goblin 28 samples (7 clips x 4 times) x 2738 vertices max
 x 1728 max |dp| = 1.5e-5 (positions ~141 units: larger absolute float32
 error, still 6x under the 1e-4 tolerance); max |dn| = 1.8e-7 everywhere;
 `draws == 1` for 4 instances of each mob; `bytes_frame` follows the
-formula by joint count (goblin/giant 12 joints: 128 + 4*96 + 4*12*64 =
-3584; Fox 24 joints: 6656); mixed lineup 1 Cyborg + 4 Goblin + 4 Fox +
-4 Giant = 13 entities, **draws = 4** (one per type), bytes_frame =
-16736; native runs 12 instances per mob and windowed lineup: presents ==
+rule by joint count, with the instance stride exposed by the engine
+(gpu_instance_stride(), printed as stride= in the viewer stats lines):
+128 + 4*stride + 4*joints*64 per mob; mixed lineup 1 Cyborg + 4 Goblin +
+4 Fox + 4 Giant = 13 entities, **draws = 4** (one per type), bytes_frame
+= 128 + Σ count*(stride + joints*64); native runs 12 instances per mob
+and windowed lineup: presents ==
 attempts (~60 FPS vsync, lineup mailbox ~3800 presents/s).
 
 ### Material glow
