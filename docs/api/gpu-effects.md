@@ -584,6 +584,15 @@ no FX resource/pass/draw is created, `stat_fx_draws` stays 0 and the image
 is **bit-identical** (neutral path SHA-256 == reference, verified by
 `scripts/verify-r9`).
 
+The merged (R1) draw uses the cutout shader only when at least one R1
+material is opted in (`gpu_fx_set_cutout_material`, so
+`cutout_material_count > 0`): that shader discards, which disables
+early-Z, so a cutout active only for models (per-batch opt-in in
+`draw_batches`) must not pay it on the merged draw. For non-opted
+materials the cutout shader returns bit-identical values to the plain
+detail pipeline (edge factor exactly 1.0), so the choice never changes
+a pixel.
+
 ### Public API (`sang::gpu_fx`, re-exported by `sang::gpu`)
 
 Constants:

@@ -79,6 +79,14 @@ not guarantee backward compatibility before 1.0.
   `docs/BENCHMARKS.md`.
 
 ### Changed
+- Occlusion cutout no longer costs the merged (R1) draw its early-Z when no
+  R1 material is opted in (`gpu_frame.blood`): the merged draw keeps the
+  plain/detail pipeline unless `cutout_material_count > 0`, model cutout
+  staying per batch in `draw_batches`. The cutout shader returns
+  bit-identical values for non-opted materials (edge factor exactly 1.0),
+  so no pixel changes. Measured at 2560x1440 on two deferred scenes with
+  the cutout active for models only: gbuffer p50 4.06 -> 3.54 ms and
+  4.01 -> 3.46 ms (6 alternating pairs per scene, captures byte-identical).
 - Textures are decoded in Blood (`tex_image.blood`, vendored `image` package):
   `gpu_textures.c`, libpng, libjpeg and zlib are gone. Same bytes, faster
   decoding and mipmaps, no system library to install. `gpu_tex_probe`,
