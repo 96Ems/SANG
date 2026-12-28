@@ -1,0 +1,366 @@
+namespace street
+
+// ============================================================================
+// examples/street — night street slice written for SANG.
+//
+// Build and run from the repository root:
+//   ./scripts/blood build street.main --release -o out/street
+//   env -u LD_LIBRARY_PATH ./out/street
+//   env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --height 720
+//   env -u LD_LIBRARY_PATH ./out/street --timings --width 2560 --height 1440
+//
+// Windowed mode animates on a fixed 60 Hz clock (Esc or close quits).
+// Headless mode loads asynchronously through the resource worker, renders at
+// a fixed tick and writes a PNG. --timings reads real GPU timestamps per pass.
+// ============================================================================
+
+const ESC_KEY: i32 = 27
+const NL: str = "\n"
+
+struct StreetOptions {
+    headless: bool = false
+    png: str = ""
+    width: f32 = 1280.0f32
+    height: f32 = 720.0f32
+    time: f32 = STREET_DEFAULT_TIME
+    shadow_size: u64 = 2048u64
+    frames: u64 = 2u64
+    sync: bool = false
+    timings: bool = false
+    warmup: u64 = 12u64
+    timing_frames: u64 = 120u64
+    help: bool = false
+}
+
+fn print_out(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+fn print_line(text: str) -> bool needs { std.sys.Stdio } {
+    if !print_out(text) { return false }
+    print_out(NL)
+}
+
+fn print_usage() -> bool needs { std.sys.Stdio } {
+    let _ = print_line("street — SANG night street scene example")
+    let _ = print_line("  (no args)                windowed animation (Esc or close quits)")
+    let _ = print_line("  --headless <out.png>     offscreen PNG capture, nothing opens on screen")
+    let _ = print_line("  --width <px>             target width (default 1280)")
+    let _ = print_line("  --height <px>            target height (default 720)")
+    let _ = print_line("  --time <seconds>         fixed capture time (default 3.0)")
+    let _ = print_line("  --shadow-size <n>        shadow map size 256..4096 (default 2048)")
+    let _ = print_line("  --frames <n>             presented frames for --headless (default 2)")
+    let _ = print_line("  --sync                   synchronous loading (worker path by default)")
+    let _ = print_line("  --timings                headless GPU timestamp run, prints p50/p95 per pass")
+    let _ = print_line("  --warmup <n>             ignored warmup frames for --timings (default 12)")
+    let _ = print_line("  --timing-frames <n>      measured frames for --timings (default 120)")
+    let _ = print_line("  --help                   this help")
+    let _ = print_line("Controls (windowed): Esc or window close quits.")
+    true
+}
+
+fn parse_u64(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn parse_f32(s: str) -> Option<f32> {
+    try { Option.Some { value: std.num.parse_f64(s)?.to_f32() } } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn parse_args(args: [str]) -> Result<StreetOptions, str> {
+    let o = StreetOptions {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--headless expects a PNG path" } }
+            o.headless = true
+            o.png = args[i].clone()
+        } else if a == "--width" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--width expects a number" } }
+            let v = parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--width expects a number" } }
+            o.width = v.unwrap_or(0.0f32)
+        } else if a == "--height" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--height expects a number" } }
+            let v = parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--height expects a number" } }
+            o.height = v.unwrap_or(0.0f32)
+        } else if a == "--time" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--time expects seconds" } }
+            let v = parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--time expects seconds" } }
+            o.time = v.unwrap_or(0.0f32)
+        } else if a == "--shadow-size" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--shadow-size expects a number" } }
+            let v = parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--shadow-size expects a number" } }
+            o.shadow_size = v.unwrap_or(2048u64)
+        } else if a == "--frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--frames expects a number" } }
+            let v = parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--frames expects a number" } }
+            o.frames = v.unwrap_or(2u64)
+        } else if a == "--sync" {
+            o.sync = true
+        } else if a == "--timings" {
+            o.timings = true
+        } else if a == "--warmup" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--warmup expects a number" } }
+            let v = parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--warmup expects a number" } }
+            o.warmup = v.unwrap_or(12u64)
+        } else if a == "--timing-frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--timing-frames expects a number" } }
+            let v = parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--timing-frames expects a number" } }
+            o.timing_frames = v.unwrap_or(120u64)
+        } else if a == "--help" {
+            o.help = true
+        } else {
+            return Result.Err { error: "unknown argument ${a}" }
+        }
+        i += 1u64
+    }
+    if o.width < 64.0f32 || o.height < 64.0f32 {
+        return Result.Err { error: "width and height must be at least 64" }
+    }
+    Result.Ok { value: o }
+}
+
+fn submit_and_present(loaded: StreetLoaded, state: StreetState, w: f32, h: f32, shadow_size: u64, mut sh: ui.Window) -> Result<bool, str> needs { ui.WindowHost, sang.GpuHost } {
+    let res: Result<bool, str> = try {
+        let sent = street_submit_frame(loaded, state, w, h, shadow_size)?
+        Result.Ok { value: sent }
+    } catch {
+        err => Result.Err { error: "pose: ${sang.glb_error_message(err)}" },
+    }
+    let ok = match move res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: e },
+    }
+    if !ok { return Result.Err { error: "submission refused (error ${sang.gpu_last_error()})" } }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    Result.Ok { value: true }
+}
+
+fn load_scene(mut sh: ui.Window, sync_mode: bool) -> Result<StreetLoaded, str> needs { ui.WindowHost, sang.GpuHost, std.tasks.Tasks, std.sys.Fs } {
+    if sync_mode {
+        street_present_clear(mut sh)
+        return street_load_sync()
+    }
+    street_load_async(mut sh)
+}
+
+fn run_headless(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let sh = ui.Window.open(opts.width, opts.height, "sang street", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { let _ = print_line("street: headless window refused"); return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { let _ = print_line("street: gpu attach refused (error ${sang.gpu_last_error()})"); return 3u8 }
+    defer sang.gpu_detach()
+    let loaded_res = load_scene(mut sh, opts.sync)
+    let loaded = match move loaded_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = print_line("street: load failed: ${e}"); return 4u8 },
+    }
+    defer street_free(loaded)
+    street_configure(opts.shadow_size)
+    let tick = street_tick_at_time(opts.time)
+    let state = street_state(tick)
+    for _ in 0..opts.frames {
+        let sent = submit_and_present(loaded, state, opts.width, opts.height, opts.shadow_size, mut sh)
+        match move sent {
+            .Ok(_) => (),
+            .Err(e) => { let _ = print_line("street: ${e}"); return 4u8 },
+        }
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 { let _ = print_line("street: FAILED (GPU error ${err})"); return 6u8 }
+    let st = sang.gpu_draw_stats()
+    let sst = sang.gpu_shadow_stats()
+    let cst = sang.gpu_cull_stats()
+    let info = sang.gpu_hdr_info()
+    let _ = print_line("street.headless w=${opts.width} h=${opts.height} time=${state.time} tick=${state.tick} draws=${st.draws} instances=${st.instances} lights=${info.light_count} triangles=${st.indices / 3u64} shadow_draws=${sst.shadow_draws} shadow_triangles=${sst.shadow_indices / 3u64} cull_submitted=${cst.submitted} cull_camera=${cst.camera} cull_shadow=${cst.shadow} models=${st.models} key_regions=${street_key_boxes(state).len()}")
+    if !ui.Window.screenshot(sh, opts.png) { let _ = print_line("street: PNG failure (${opts.png})"); return 5u8 }
+    let _ = print_line("street: PNG written ${opts.png}")
+    0u8
+}
+
+fn street_ms(samples: [f32], p: f32) -> f32 {
+    sang.gpu_timing_percentile(samples, p) / 1_000_000.0f32
+}
+
+fn run_timings(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let sh = ui.Window.open(opts.width, opts.height, "sang street timings", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { let _ = print_line("street.timings status=open_refused"); return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { let _ = print_line("street.timings status=attach_refused"); return 3u8 }
+    defer sang.gpu_detach()
+    let loaded_res = load_scene(mut sh, opts.sync)
+    let loaded = match move loaded_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = print_line("street.timings status=load_failed reason=${e}"); return 4u8 },
+    }
+    defer street_free(loaded)
+    street_configure(opts.shadow_size)
+    sang.gpu_timing_set_enabled(true)
+    let tick = street_tick_at_time(opts.time)
+    for wf in 0..opts.warmup {
+        let sent = submit_and_present(loaded, street_state(tick + wf), opts.width, opts.height, opts.shadow_size, mut sh)
+        match move sent {
+            .Ok(_) => (),
+            .Err(e) => { let _ = print_line("street.timings status=submit_failed reason=${e}"); return 4u8 },
+        }
+    }
+    let err0 = sang.gpu_last_error()
+    let info_t = sang.gpu_timing_info()
+    let timing_ok = err0 != sang.GPU_ERR_TIMING && info_t.supported == 1u64 && info_t.ready == 1u64
+    if !timing_ok {
+        let _ = print_line("street.timings status=no_gpu_timestamps supported=${info_t.supported} ready=${info_t.ready} last_error=${err0}")
+        return 0u8
+    }
+    let n = if opts.timing_frames > 0u64 { opts.timing_frames } else { 1u64 }
+    let ts_shadow: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_gbuf: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_ssao: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_light: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_reflect: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_fx: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_bloom: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_comp: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_fxaa: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_upscale: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ts_total: Vec<f32> = Vec.with_capacity<f32>(n)
+    for f in 0..n {
+        let sent = submit_and_present(loaded, street_state(tick + opts.warmup + f), opts.width, opts.height, opts.shadow_size, mut sh)
+        match move sent {
+            .Ok(_) => (),
+            .Err(e) => { let _ = print_line("street.timings status=submit_failed reason=${e}"); return 4u8 },
+        }
+        if sang.gpu_timing_read() {
+            let ns = sang.gpu_timing_pass_ns()
+            ts_shadow.push(ns.shadow_ns)
+            ts_gbuf.push(ns.gbuffer_ns)
+            ts_ssao.push(ns.ssao_ns)
+            ts_light.push(ns.lighting_ns)
+            ts_reflect.push(ns.reflect_ns)
+            ts_fx.push(ns.fx_ns)
+            ts_bloom.push(ns.bloom_ns)
+            ts_comp.push(ns.composite_ns)
+            ts_fxaa.push(ns.fxaa_ns)
+            ts_upscale.push(ns.upscale_ns)
+            ts_total.push(ns.total_ns)
+        }
+    }
+    if ts_total.len() == 0u64 {
+        let _ = print_line("street.timings status=no_gpu_samples");
+        return 0u8
+    }
+    let err = sang.gpu_last_error()
+    let st = sang.gpu_draw_stats()
+    let cst = sang.gpu_cull_stats()
+    let _ = print_line("street.timings status=ok w=${opts.width} h=${opts.height} samples=${ts_total.len()} period_ns=${info_t.period_ns} draws=${st.draws} instances=${st.instances} shadow_draws=${sang.gpu_shadow_stats().shadow_draws} cull_submitted=${cst.submitted} cull_camera=${cst.camera} error=${err} total_p50_ms=${street_ms(ts_total.view_of(), 50.0f32)} total_p95_ms=${street_ms(ts_total.view_of(), 95.0f32)} shadow_p50_ms=${street_ms(ts_shadow.view_of(), 50.0f32)} shadow_p95_ms=${street_ms(ts_shadow.view_of(), 95.0f32)} gbuffer_p50_ms=${street_ms(ts_gbuf.view_of(), 50.0f32)} gbuffer_p95_ms=${street_ms(ts_gbuf.view_of(), 95.0f32)} ssao_p50_ms=${street_ms(ts_ssao.view_of(), 50.0f32)} ssao_p95_ms=${street_ms(ts_ssao.view_of(), 95.0f32)} lighting_p50_ms=${street_ms(ts_light.view_of(), 50.0f32)} lighting_p95_ms=${street_ms(ts_light.view_of(), 95.0f32)} reflect_p50_ms=${street_ms(ts_reflect.view_of(), 50.0f32)} reflect_p95_ms=${street_ms(ts_reflect.view_of(), 95.0f32)} fx_p50_ms=${street_ms(ts_fx.view_of(), 50.0f32)} fx_p95_ms=${street_ms(ts_fx.view_of(), 95.0f32)} bloom_p50_ms=${street_ms(ts_bloom.view_of(), 50.0f32)} bloom_p95_ms=${street_ms(ts_bloom.view_of(), 95.0f32)} composite_p50_ms=${street_ms(ts_comp.view_of(), 50.0f32)} composite_p95_ms=${street_ms(ts_comp.view_of(), 95.0f32)} fxaa_p50_ms=${street_ms(ts_fxaa.view_of(), 50.0f32)} fxaa_p95_ms=${street_ms(ts_fxaa.view_of(), 95.0f32)} upscale_p50_ms=${street_ms(ts_upscale.view_of(), 50.0f32)} upscale_p95_ms=${street_ms(ts_upscale.view_of(), 95.0f32)}")
+    0u8
+}
+
+fn run_window(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let sh = ui.Window.open(opts.width, opts.height, "SANG street", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { let _ = print_line("street: windowed opening refused"); return 2u8 }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) { let _ = print_line("street: attach refused (error ${sang.gpu_last_error()})"); return 3u8 }
+    defer sang.gpu_detach()
+    let loaded_res = load_scene(mut sh, opts.sync)
+    let loaded = match move loaded_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = print_line("street: load failed: ${e}"); return 4u8 },
+    }
+    defer street_free(loaded)
+    street_configure(opts.shadow_size)
+    let size = ui.Window.pixel_size(sh)
+    let width = size.w.to_f32()
+    let height = size.h.to_f32()
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let clock = sang.fixed_clock(std.sys.Clock.now(), 5u64)
+    let tick = 0u64
+    let looping = true
+    let presents = 0u64
+    let attempts = 0u64
+    while looping {
+        for i in 0..32u64 { ev_buf[i] = empty_ev }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let n_ev = sh.poll(0u64, mut into)
+        for i in 0..n_ev {
+            let ev = into[i]
+            if ev.kind == ui.engine.EV_QUIT {
+                looping = false
+            } else if ev.kind == ui.engine.EV_KEY && ev.a == ESC_KEY {
+                looping = false
+            } else if ev.kind == ui.engine.EV_RESIZE {
+                let size2 = ui.Window.pixel_size(sh)
+                width = size2.w.to_f32()
+                height = size2.h.to_f32()
+            }
+        }
+        if !looping { break }
+        let now = std.sys.Clock.now()
+        let next = sang.advance_fixed(mut clock, now)
+        clock = next.0
+        tick += next.1.steps
+        let state = street_state(tick)
+        let res: Result<bool, str> = try {
+            let sent = street_submit_frame(loaded, state, width, height, opts.shadow_size)?
+            Result.Ok { value: sent }
+        } catch {
+            err => Result.Err { error: "pose: ${sang.glb_error_message(err)}" },
+        }
+        let ok = match move res {
+            .Ok(v) => v,
+            .Err(e) => { let _ = print_line("street: ${e}"); return 4u8 },
+        }
+        if !ok { let _ = print_line("street: submission refused (error ${sang.gpu_last_error()})"); return 4u8 }
+        attempts += 1u64
+        if ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true) > 0u64 { presents += 1u64 }
+    }
+    let st = sang.gpu_draw_stats()
+    let _ = print_line("street.window presents=${presents} attempts=${attempts} draws=${st.draws} instances=${st.instances} triangles=${st.indices / 3u64}");
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = parse_args(args.view_of())
+        let opts = match move parsed {
+            .Ok(v) => v,
+            .Err(e) => { let _ = print_line("street: ${e}"); return 1u8 },
+        }
+        if opts.help {
+            let _ = print_usage()
+            return 0u8
+        }
+        provide { ui.WindowHost, sang.GpuHost, std.tasks.PoolTasks } {
+            if opts.timings { return run_timings(opts) }
+            if opts.headless { return run_headless(opts) }
+            return run_window(opts)
+        }
+    }
+}

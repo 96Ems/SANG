@@ -1,0 +1,417 @@
+namespace street
+
+// ============================================================================
+// Tests of examples/street: pure fixed-step state, deterministic ground map
+// and FX, camera framing, and a real rendered scene test (skipped cleanly when
+// no GPU window can be opened, like the other GPU tests).
+//
+// The rendered test uses a small 256x144 target and a 256 shadow map so a
+// software rasterizer stays well under 10 seconds. It never compares pixels
+// against hard-coded values: contrast and colour thresholds have wide margins
+// for software rounding.
+// ============================================================================
+
+const TEST_W: u64 = 256u64
+const TEST_H: u64 = 144u64
+const TEST_SHADOW: u64 = 256u64
+
+fn test_rect_project(vp: math.Mat4, lo: math.Vec3, hi: math.Vec3, w: u64, h: u64) -> (u64, u64, u64, u64) {
+    let xs: [f32; 2] = [lo.x, hi.x]
+    let ys: [f32; 2] = [lo.y, hi.y]
+    let zs: [f32; 2] = [lo.z, hi.z]
+    let first = true
+    let min_x = 0.0f32
+    let max_x = 0.0f32
+    let min_y = 0.0f32
+    let max_y = 0.0f32
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let p = sang.project_point(vp, math.Vec3.new(x, y, z), w.to_f32(), h.to_f32())
+                if first {
+                    min_x = p.x
+                    max_x = p.x
+                    min_y = p.y
+                    max_y = p.y
+                    first = false
+                } else {
+                    if p.x < min_x { min_x = p.x }
+                    if p.x > max_x { max_x = p.x }
+                    if p.y < min_y { min_y = p.y }
+                    if p.y > max_y { max_y = p.y }
+                }
+            }
+        }
+    }
+    let fx0 = std.num.clamp<f32>(std.f32.floor(min_x), 0.0f32, (w - 1u64).to_f32())
+    let fx1 = std.num.clamp<f32>(std.f32.ceil(max_x), 0.0f32, (w - 1u64).to_f32())
+    let fy0 = std.num.clamp<f32>(std.f32.floor(min_y), 0.0f32, (h - 1u64).to_f32())
+    let fy1 = std.num.clamp<f32>(std.f32.ceil(max_y), 0.0f32, (h - 1u64).to_f32())
+    (fx0.to_u64(), fy0.to_u64(), fx1.to_u64(), fy1.to_u64())
+}
+
+@derive(Copy)
+struct TestRegion {
+    min_luma: f32
+    max_luma: f32
+    count: u64
+    cyan: u64
+    magenta: u64
+    warm: u64
+}
+
+fn test_region_stats(img: [u8], w: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> TestRegion {
+    let min_l = 1000.0f32
+    let max_l = -1000.0f32
+    let count = 0u64
+    let cyan = 0u64
+    let magenta = 0u64
+    let warm = 0u64
+    for y in y0..y1 + 1u64 {
+        for x in x0..x1 + 1u64 {
+            let i = (y * w + x) * 4u64
+            let r = img[i].to_f32()
+            let g = img[i + 1u64].to_f32()
+            let b = img[i + 2u64].to_f32()
+            let l = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+            if l < min_l { min_l = l }
+            if l > max_l { max_l = l }
+            count += 1u64
+            if b > r + 25.0f32 && g > r + 15.0f32 { cyan += 1u64 }
+            if r > g + 20.0f32 && b > g + 10.0f32 { magenta += 1u64 }
+            if r > b + 20.0f32 && l > 100.0f32 { warm += 1u64 }
+        }
+    }
+    TestRegion { min_luma: min_l, max_luma: max_l, count: count, cyan: cyan, magenta: magenta, warm: warm }
+}
+
+@derive(Copy)
+struct TestImageStats {
+    mean: f32
+    std: f32
+    dark_frac: f32
+    saturated_frac: f32
+    bright_frac: f32
+}
+
+fn test_image_stats(img: [u8], w: u64, h: u64) -> TestImageStats {
+    let n = w * h
+    let sum = 0.0f32
+    let sum_sq = 0.0f32
+    let dark = 0u64
+    let saturated = 0u64
+    let bright = 0u64
+    for py in 0..h {
+        for px in 0..w {
+            let i = (py * w + px) * 4u64
+            let r = img[i].to_f32()
+            let g = img[i + 1u64].to_f32()
+            let b = img[i + 2u64].to_f32()
+            let l = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+            sum += l
+            sum_sq += l * l
+            if l < 4.0f32 { dark += 1u64 }
+            if r >= 250.0f32 && g >= 250.0f32 && b >= 250.0f32 { saturated += 1u64 }
+            if l >= 245.0f32 { bright += 1u64 }
+        }
+    }
+    let nf = n.to_f32()
+    let mean = sum / nf
+    let variance = sum_sq / nf - mean * mean
+    let stdv = if variance > 0.0f32 { std.f32.sqrt(variance) } else { 0.0f32 }
+    TestImageStats {
+        mean: mean, std: stdv,
+        dark_frac: dark.to_f32() / nf,
+        saturated_frac: saturated.to_f32() / nf,
+        bright_frac: bright.to_f32() / nf,
+    }
+}
+
+fn test_palette_diff(a: [math.Mat4], b: [math.Mat4]) -> f32 {
+    let max_d = 0.0f32
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ma = a[i]
+        let mb = b[i]
+        let da = [
+            std.f32.abs(ma.x_axis.x - mb.x_axis.x), std.f32.abs(ma.x_axis.y - mb.x_axis.y), std.f32.abs(ma.x_axis.z - mb.x_axis.z),
+            std.f32.abs(ma.y_axis.x - mb.y_axis.x), std.f32.abs(ma.y_axis.y - mb.y_axis.y), std.f32.abs(ma.y_axis.z - mb.y_axis.z),
+            std.f32.abs(ma.z_axis.x - mb.z_axis.x), std.f32.abs(ma.z_axis.y - mb.z_axis.y), std.f32.abs(ma.z_axis.z - mb.z_axis.z),
+            std.f32.abs(ma.w_axis.x - mb.w_axis.x), std.f32.abs(ma.w_axis.y - mb.w_axis.y), std.f32.abs(ma.w_axis.z - mb.w_axis.z),
+        ]
+        for d in da {
+            if d > max_d { max_d = d }
+        }
+    }
+    max_d
+}
+
+// ---------------------------------------------------------------------------
+// Pure tests (no GPU)
+// ---------------------------------------------------------------------------
+
+test "street: fixed-step state is deterministic and visits idle, walk and attack" {
+    let a = street_state(180u64)
+    let b = street_state(180u64)
+    assert a.time == b.time
+    assert a.hound.position.x.to_bits() == b.hound.position.x.to_bits()
+    assert a.hound.position.z.to_bits() == b.hound.position.z.to_bits()
+    assert a.hound.yaw.to_bits() == b.hound.yaw.to_bits()
+    assert a.wasp.position.x.to_bits() == b.wasp.position.x.to_bits()
+    assert a.wasp.position.y.to_bits() == b.wasp.position.y.to_bits()
+    assert a.wasp.yaw.to_bits() == b.wasp.yaw.to_bits()
+    assert a.hound.position.y == 0.0f32
+    assert a.wasp.position.y > 1.8f32
+    assert street_tick_at_time(3.0f32) == 180u64
+    assert street_tick_at_time(0.0f32) == 0u64
+
+    let idle = street_state(30u64)
+    let walk = street_state(180u64)
+    let attack = street_state(288u64)
+    assert idle.hound.clip_a is .Idle && idle.hound.blend == 0.0f32
+    assert walk.hound.clip_a is .Walk && walk.hound.blend == 0.0f32
+    assert attack.hound.clip_a is .Attack && attack.hound.blend == 0.0f32
+    assert idle.wasp.clip_a is .Idle && idle.wasp.blend == 0.0f32
+    assert walk.wasp.clip_a is .Walk && walk.wasp.blend == 0.0f32
+    assert attack.wasp.clip_a is .Attack && attack.wasp.blend == 0.0f32
+    assert idle.time == 30.0f32 * sang.FIXED_DT
+
+    // Crossfade window: idle -> walk uses a blend strictly between 0 and 1.
+    let mix = street_state(78u64)
+    assert mix.hound.clip_a is .Idle && mix.hound.clip_b is .Walk
+    assert mix.hound.blend > 0.1f32 && mix.hound.blend < 0.9f32
+    assert mix.hound.position.x > idle.hound.position.x
+    assert mix.hound.position.x < walk.hound.position.x
+}
+
+test "street: ground map, lights and FX sprites are deterministic and valid" {
+    let gm = street_ground_map()
+    let gm2 = street_ground_map()
+    assert gm.w == gm2.w && gm.h == gm2.h
+    assert gm.px.len() == gm.w * gm.h * 4u64
+    assert gm.px.len() == gm2.px.len()
+    let water_hi = 0u64
+    let seams = 0u64
+    for i in 0..gm.w * gm.h {
+        assert gm.px[i * 4u64] == gm2.px[i * 4u64]
+        assert gm.px[i * 4u64 + 1u64] == gm2.px[i * 4u64 + 1u64]
+        assert gm.px[i * 4u64 + 2u64] == gm2.px[i * 4u64 + 2u64]
+        if gm.px[i * 4u64] > 180u8 { water_hi += 1u64 }
+        if gm.px[i * 4u64 + 2u64] > 230u8 { seams += 1u64 }
+    }
+    assert water_hi > 100u64
+    assert seams > 100u64
+
+    let state = street_state(180u64)
+    let lights = street_lights(state)
+    assert lights.len() == STREET_LIGHT_COUNT
+    assert lights[0u64].params.x == 1.0f32
+    assert lights[1u64].params.x == 1.0f32
+    for i in 2..lights.len() {
+        assert lights[i].params.x == 0.0f32
+        assert lights[i].color_intensity.w > 0.0f32
+        assert lights[i].pos_range.w > 0.0f32
+    }
+
+    let fx = street_fx_sprites(state)
+    let fx2 = street_fx_sprites(state)
+    assert fx.len() == fx2.len()
+    assert fx.len() == STREET_RAIN_COUNT + 11u64
+    for i in 0..fx.len() {
+        let s = fx[i]
+        assert s.alpha > 0.0f32 && s.alpha <= 1.0f32
+        assert s.half_size.x > 0.0f32 && s.half_size.y > 0.0f32
+        assert s.color.x >= 0.0f32 && s.color.y >= 0.0f32 && s.color.z >= 0.0f32
+        assert std.f32.is_finite(s.position.x) && std.f32.is_finite(s.position.y) && std.f32.is_finite(s.position.z)
+        if s.orientation == sang.FX_ORIENT_DIRECTIONAL {
+            assert s.direction.length_sq() > 0.5f32
+        }
+        assert s.position.x == fx2[i].position.x
+        assert s.position.y == fx2[i].position.y
+        assert s.alpha == fx2[i].alpha
+    }
+    let later = street_fx_sprites(street_state(181u64))
+    let moved = false
+    for i in 0..fx.len() {
+        if fx[i].position.y != later[i].position.y { moved = true; break }
+    }
+    assert moved
+}
+
+test "street: isometric camera frames every key element" {
+    let cam = street_camera()
+    let vp = sang.ortho_view_projection(cam, TEST_W.to_f32(), TEST_H.to_f32())
+    for tick in [30u64, 180u64, 288u64] {
+        let state = street_state(tick)
+        let boxes = street_key_boxes(state)
+        assert boxes.len() == 11u64
+        for b in boxes {
+            let (x0, y0, x1, y1) = test_rect_project(vp, b.lo, b.hi, TEST_W, TEST_H)
+            assert x1 > x0 && y1 > y0
+            let area = (x1 - x0 + 1u64) * (y1 - y0 + 1u64)
+            assert area >= 100u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendered scene test (skipped cleanly without a GPU window)
+// ---------------------------------------------------------------------------
+
+test "street: rendered scene checks counters, key regions, pose changes and unload/reload" {
+    provide { ui.WindowHost, sang.GpuHost, std.sys.SystemFs } {
+        let sh = ui.Window.open(TEST_W.to_f32(), TEST_H.to_f32(), "street-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !sang.gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer sang.gpu_detach()
+        sang.gpu_reset()
+        street_present_clear(mut sh)
+        let base_models = sang.gpu_draw_stats().models
+        assert base_models == 0u64
+
+        let loaded_res = street_load_sync()
+        let loaded = match move loaded_res {
+            .Ok(v) => v,
+            .Err(e) => { let _ = e; assert false; return },
+        }
+        street_configure(TEST_SHADOW)
+        assert loaded.ids.len() == STREET_MODEL_COUNT
+        assert loaded.ground_id != 0u64 && loaded.fixtures_id != 0u64
+        assert sang.gpu_draw_stats().models == STREET_MODEL_COUNT + 2u64
+
+        let vp = sang.ortho_view_projection(street_camera(), TEST_W.to_f32(), TEST_H.to_f32())
+        let ticks: [u64; 3] = [30u64, 180u64, 288u64]
+        let images: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+        let poses_h: Vec<sang.GlbPose> = Vec.with_capacity<sang.GlbPose>(3u64)
+        let poses_w: Vec<sang.GlbPose> = Vec.with_capacity<sang.GlbPose>(3u64)
+        for tick in ticks {
+            let state = street_state(tick)
+            let ok = street_submit_frame(loaded, state, TEST_W.to_f32(), TEST_H.to_f32(), TEST_SHADOW)?
+            assert ok
+            let shot = sang.gpu_offscreen_capture(TEST_W, TEST_H)
+            let img = match move shot {
+                .Some(v) => v,
+                .None => { assert sang.gpu_frame_stats().gpu_ready == 0u64; return },
+            }
+            assert sang.gpu_last_error() == 0u64
+            assert img.len() == TEST_W * TEST_H * 4u64
+
+            let st = sang.gpu_draw_stats()
+            let hs = sang.gpu_hdr_info()
+            let cs = sang.gpu_cull_stats()
+            let ss = sang.gpu_shadow_stats()
+            assert st.draws == STREET_VISIBLE_MODEL_TYPES + 17u64
+            assert st.instances == STREET_VISIBLE_INSTANCES
+            assert hs.light_count == STREET_LIGHT_COUNT
+            assert cs.submitted == STREET_SUBMITTED_INSTANCES
+            assert cs.camera == STREET_VISIBLE_INSTANCES
+            assert cs.shadow == STREET_SHADOW_INSTANCES
+            assert ss.shadow_draws == STREET_VISIBLE_MODEL_TYPES - 1u64
+            assert st.models == STREET_MODEL_COUNT + 2u64
+            assert st.indices > 0u64
+
+            // Image not empty, not saturated.
+            let stats = test_image_stats(img.view_of(), TEST_W, TEST_H)
+            assert stats.mean > 12.0f32 && stats.mean < 190.0f32
+            assert stats.std > 8.0f32
+            assert stats.dark_frac < 0.70f32
+            assert stats.saturated_frac < 0.02f32
+            assert stats.bright_frac < 0.10f32
+
+            // Every key element occupies its screen region with contrast.
+            for b in street_key_boxes(state) {
+                let (x0, y0, x1, y1) = test_rect_project(vp, b.lo, b.hi, TEST_W, TEST_H)
+                let rs = test_region_stats(img.view_of(), TEST_W, x0, y0, x1, y1)
+                assert rs.count >= 150u64
+                assert rs.max_luma - rs.min_luma >= 35.0f32
+                assert rs.max_luma >= 60.0f32
+                if b.name == "neon_cyan" {
+                    assert rs.cyan >= 40u64
+                } else if b.name == "neon_magenta" {
+                    assert rs.magenta >= 40u64
+                } else if b.name == "lamp" {
+                    assert rs.warm >= 20u64
+                }
+            }
+            let hp = street_actor_pose(loaded.hound, state.hound)?
+            let wp = street_actor_pose(loaded.wasp, state.wasp)?
+            poses_h.push(hp)
+            poses_w.push(wp)
+            images.push(img)
+        }
+
+        // The hound and the wasp change pose between the three fixed instants.
+        assert test_palette_diff(poses_h[0u64].joint_palette.view_of(), poses_h[1u64].joint_palette.view_of()) > 0.01f32
+        assert test_palette_diff(poses_h[1u64].joint_palette.view_of(), poses_h[2u64].joint_palette.view_of()) > 0.01f32
+        assert test_palette_diff(poses_w[0u64].joint_palette.view_of(), poses_w[1u64].joint_palette.view_of()) > 0.01f32
+        assert test_palette_diff(poses_w[1u64].joint_palette.view_of(), poses_w[2u64].joint_palette.view_of()) > 0.01f32
+
+        // Pose blending is active during the idle -> walk crossfade.
+        let blend_state = street_state(78u64)
+        assert blend_state.hound.clip_a is .Idle && blend_state.hound.clip_b is .Walk
+        assert blend_state.hound.blend > 0.1f32 && blend_state.hound.blend < 0.9f32
+        let blend_pose = street_actor_pose(loaded.hound, blend_state.hound)?
+        assert test_palette_diff(blend_pose.joint_palette.view_of(), poses_h[0u64].joint_palette.view_of()) > 0.01f32
+        assert test_palette_diff(blend_pose.joint_palette.view_of(), poses_h[1u64].joint_palette.view_of()) > 0.01f32
+
+        // Unload: live model count returns to baseline and old ids are refused.
+        let old_hound = loaded.ids[MODEL_HOUND]
+        let old_ground = loaded.ground_id
+        street_free(loaded)
+        assert sang.gpu_draw_stats().models == base_models
+        assert sang.gpu_model_info(old_hound) is .None
+        assert sang.gpu_model_info(old_ground) is .None
+
+        // Reload: same memory footprint and the same image (small tolerance for
+        // software rasterizer rounding; no cross-machine pixel equality is assumed).
+        let loaded2_res = street_load_sync()
+        let loaded2 = match move loaded2_res {
+            .Ok(v) => v,
+            .Err(e) => { let _ = e; assert false; return },
+        }
+        street_configure(TEST_SHADOW)
+        assert sang.gpu_draw_stats().models == STREET_MODEL_COUNT + 2u64
+        let state_mid = street_state(180u64)
+        let ok2 = street_submit_frame(loaded2, state_mid, TEST_W.to_f32(), TEST_H.to_f32(), TEST_SHADOW)?
+        assert ok2
+        let shot2 = sang.gpu_offscreen_capture(TEST_W, TEST_H)
+        let img2 = match move shot2 {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let ref = images[1u64]
+        assert img2.len() == ref.len()
+        let max_gap = 0u64
+        let sum_gap = 0u64
+        for i in 0..img2.len() {
+            let d = if img2[i] > ref[i] { (img2[i] - ref[i]).to_u64() } else { (ref[i] - img2[i]).to_u64() }
+            if d > max_gap { max_gap = d }
+            sum_gap += d
+        }
+        assert max_gap <= 6u64
+        let mean_gap = sum_gap.to_f32() / img2.len().to_f32()
+        assert mean_gap <= 0.5f32
+        street_free(loaded2)
+        assert sang.gpu_draw_stats().models == base_models
+    }
+}
+test "street: asynchronous worker load returns all models" {
+    provide { ui.WindowHost, sang.GpuHost, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "street-async-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !sang.gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer sang.gpu_detach()
+        sang.gpu_reset()
+        let res = street_load_async(mut sh)
+        let loaded = match move res {
+            .Ok(v) => v,
+            .Err(e) => { let _ = e; assert false; return },
+        }
+        assert loaded.ids.len() == STREET_MODEL_COUNT
+        for id in loaded.ids { assert id != 0u64 }
+        assert loaded.ground_id != 0u64 && loaded.fixtures_id != 0u64
+        street_free(loaded)
+    }
+}

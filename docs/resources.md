@@ -4,6 +4,12 @@ Status: design page for the resource system (feuille de route step 2).
 The first slice (GLB models + textures, one kept std.tasks worker, chunked
 send on the main thread) implements the sections marked [slice 1].
 
+Both rigged GLBs (skin and animation clips, with embedded base-color
+textures) and static GLB scenes (no skin, no animation, untextured) load
+through the same pipeline. A static model arrives with an empty palette
+and is submitted with `gpu_submit_static_instance`; `glb_load_scene` keeps
+its explicit refusal of textures for static scenes.
+
 ## Goals
 
 - Never block the main thread on file I/O, GLB parsing, image decoding or

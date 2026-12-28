@@ -242,6 +242,14 @@ jobs:
           "blood test exit code: $($proc.ExitCode)"
           exit $proc.ExitCode
 
+      - name: Test the street example (headless; skips cleanly without a GPU)
+        shell: pwsh
+        run: |
+          $env:BLOOD_NO_VERDICT_CACHE = "1"
+          $env:PATH += ";" + (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
+          blood test --release street --timeout 120 --show-output 2>&1 | Tee-Object logs/test-street.log
+          exit $LASTEXITCODE
+
       - name: Diagnose test exe imports (exit 53 investigation)
         shell: pwsh
         continue-on-error: true
@@ -277,6 +285,16 @@ jobs:
           blood build sang_viewer.main --release --target windows-x64 -o out/sang-viewer 2>&1 | Tee-Object logs/build.log
           exit $LASTEXITCODE
 
+      - name: Build the street example (windows-x64)
+        shell: pwsh
+        run: |
+          blood build street.main --release --target windows-x64 -o out/street 2>&1 | Tee-Object logs/build-street.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem -Path out -Filter "street*" | Where-Object { $_.Extension -eq ".exe" } | Select-Object -First 1
+          if ($null -eq $exe) { throw "street executable not found in out/ (see logs/build-street.log)" }
+          Add-Content $env:GITHUB_ENV "STREET_EXE=$($exe.FullName)"
+          "street executable: $($exe.FullName)"
+
       - name: Locate the viewer executable
         shell: pwsh
         run: |
@@ -310,6 +328,22 @@ jobs:
             if (-not (Test-Path $f)) { throw "missing GPU capture: $f (see logs/run-gpu-*.log)" }
             "OK $f ($((Get-Item $f).Length) bytes)"
           }
+
+      - name: Render the street scene headless (1280x720, WARP software rasterizer)
+        shell: pwsh
+        run: |
+          $lib = "sang/.ci-wgpu/lib"
+          foreach ($d in @("wgpu_native.dll", "dxcompiler.dll", "dxil.dll")) {
+            $src = Join-Path $lib $d
+            if (Test-Path $src) { Copy-Item $src "out/" -Force }
+          }
+          $env:PATH += ";" + (($env:GITHUB_WORKSPACE + "/" + $lib) -replace "/", [char]92)
+          & $env:STREET_EXE --headless out/street.png --width 1280 --height 720 --time 3.0 --frames 2 2>&1 | Tee-Object logs/run-street.log
+          $code = $LASTEXITCODE
+          "street headless exit=$code"
+          if ($code -ne 0) { exit $code }
+          if (-not (Test-Path "out/street.png")) { throw "missing street capture: out/street.png (see logs/run-street.log)" }
+          "OK out/street.png ($((Get-Item out/street.png).Length) bytes)"
 
       - name: Run the viewer windowed (lot 5 proof)
         shell: pwsh
@@ -358,14 +392,93 @@ jobs:
           "inject Left down/up by VK 0x25: $([WinInject]::Key(0x25, 0, $false)) $([WinInject]::Key(0x25, 0, $true))"
           "inject Shift down/up by scan code 0x2A: $([WinInject]::Key(0x10, 0x2A, $false)) $([WinInject]::Key(0x10, 0x2A, $true))"
           "inject mouse move/click/wheel: $([WinInject]::Mouse(10, 10, [WinInject]::MOUSEEVENTF_MOVE, 0)) $([WinInject]::Mouse(0, 0, [WinInject]::MOUSEEVENTF_LEFTDOWN, 0)) $([WinInject]::Mouse(0, 0, [WinInject]::MOUSEEVENTF_LEFTUP, 0)) $([WinInject]::Mouse(0, 0, [WinInject]::MOUSEEVENTF_WHEEL, 120))"
-          "=== desktop screen capture attempt (session 0 may refuse; logged either way) ==="
+          "=== bring the viewer window to the foreground and prove it is visible ==="
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public class WinProof {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int max);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+            [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+            [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+            public static bool BringToFront(IntPtr h) {
+              ShowWindow(h, 9);
+              ShowWindow(h, 5);
+              SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004);
+              BringWindowToTop(h);
+              bool ok = SetForegroundWindow(h);
+              if (!ok) {
+                IntPtr fg = GetForegroundWindow();
+                uint fgPid;
+                uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+                uint myThread = GetCurrentThreadId();
+                AttachThreadInput(myThread, fgThread, true);
+                ok = SetForegroundWindow(h);
+                AttachThreadInput(myThread, fgThread, false);
+              }
+              return ok;
+            }
+            public static string Describe(IntPtr h) {
+              var sb = new StringBuilder(256);
+              GetWindowText(h, sb, 256);
+              RECT r;
+              bool hasRect = GetWindowRect(h, out r);
+              return "hwnd=" + h.ToInt64() + " visible=" + IsWindowVisible(h) + " foreground=" + (GetForegroundWindow() == h) + " title='" + sb.ToString() + "' rect=" + (hasRect ? (r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom) : "none");
+            }
+            public static RECT Rect(IntPtr h) { RECT r; GetWindowRect(h, out r); return r; }
+          }
+          "@
+          $hwnd = [IntPtr]$proc.MainWindowHandle
+          for ($wi = 0; $wi -lt 10 -and $hwnd -eq [IntPtr]::Zero; $wi++) {
+            Start-Sleep -Milliseconds 200
+            $proc.Refresh()
+            $hwnd = [IntPtr]$proc.MainWindowHandle
+          }
+          $fgBefore = [WinProof]::GetForegroundWindow()
+          $setFg = $false
+          if ($hwnd -ne [IntPtr]::Zero) {
+            $setFg = [WinProof]::BringToFront($hwnd)
+            Start-Sleep -Milliseconds 900
+            $proof = [WinProof]::Describe($hwnd)
+          } else {
+            $proof = "hwnd=0 (no window handle on process $($proc.Id))"
+          }
+          "window proof: $proof set_foreground=$setFg foreground_before=$($fgBefore.ToInt64())"
+          $proofLine = "viewer_window $proof set_foreground=$setFg foreground_before=$($fgBefore.ToInt64()) pid=$($proc.Id)"
+          $proofLine | Set-Content "logs/windowed-proof.txt"
+          "=== desktop screen capture (primary screen, actual bounds) ==="
           try {
             Add-Type -AssemblyName System.Drawing
-            $bmp = New-Object System.Drawing.Bitmap 1280, 720
+            Add-Type -AssemblyName System.Windows.Forms
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
             $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+            $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bmp.Size)
             $bmp.Save("$env:GITHUB_WORKSPACE/out/capture-windowed-screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
-            "screen capture OK"
+            $g.Dispose(); $bmp.Dispose()
+            "screen capture OK $($bounds.Width)x$($bounds.Height)"
+            if ($hwnd -ne [IntPtr]::Zero) {
+              $r = [WinProof]::Rect($hwnd)
+              $cx0 = [Math]::Max($bounds.X, $r.Left); $cy0 = [Math]::Max($bounds.Y, $r.Top)
+              $cx1 = [Math]::Min($bounds.X + $bounds.Width, $r.Right); $cy1 = [Math]::Min($bounds.Y + $bounds.Height, $r.Bottom)
+              if ($cx1 -gt $cx0 + 4 -and $cy1 -gt $cy0 + 4) {
+                $bmp2 = New-Object System.Drawing.Bitmap ($cx1 - $cx0), ($cy1 - $cy0)
+                $g2 = [System.Drawing.Graphics]::FromImage($bmp2)
+                $g2.CopyFromScreen($cx0, $cy0, 0, 0, $bmp2.Size)
+                $bmp2.Save("$env:GITHUB_WORKSPACE/out/capture-windowed-window.png", [System.Drawing.Imaging.ImageFormat]::Png)
+                $g2.Dispose(); $bmp2.Dispose()
+                "window-only capture OK $($cx1 - $cx0)x$($cy1 - $cy0)"
+              } else { "window-only capture skipped: invalid rect" }
+            }
           } catch { "screen capture failed: $_" }
           $proc.WaitForExit()
           "viewer exit=$($proc.ExitCode)"
@@ -422,6 +535,8 @@ jobs:
             out/capture-gpu-3d.png
             out/capture-windowed.png
             out/capture-windowed-screen.png
+            out/capture-windowed-window.png
+            out/street.png
             logs/
           if-no-files-found: ignore
           retention-days: 7

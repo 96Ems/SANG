@@ -117,8 +117,25 @@ Run it with:
 blood test --release minimal
 ```
 
-See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for a complete
-guide from empty directory to animated model.
+## Night street example
+
+![A wet night street with a lamp post, two neon signs, a hound automaton and a hovering wasp drone](docs/images/street.jpg)
+
+[`examples/street/`](examples/street/) is a small playable showcase written
+for SANG: asynchronous GLB loading, model materialization, blended skeletal
+poses, instances, dynamic lights, a directional shadow map, wet ground with
+puddles and reflections, light fog, bloom, rain sprites and view culling on
+the public API only.
+
+```sh
+./scripts/blood build street.main --release -o out/street
+env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --height 720
+./scripts/blood test --release street --show-output
+```
+
+See [examples/README.md](examples/README.md) for the command list and what
+the scene test checks, and [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
+for a complete guide from empty directory to animated model.
 
 ## Prerequisites
 
@@ -165,7 +182,9 @@ Package {
 ./scripts/blood test --release sang
 ```
 
-Tests are colocated with sources in `*_tests.blood` files.
+Tests are colocated with sources in `*_tests.blood` files. The example
+packages have their own tests (`./scripts/blood test --release street`,
+`./scripts/blood test --release crowd`).
 
 ## Platforms tested
 

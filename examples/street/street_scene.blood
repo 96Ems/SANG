@@ -1,0 +1,996 @@
+namespace street
+
+// ============================================================================
+// examples/street — a small night street slice written for SANG.
+//
+// Public library example: asynchronous GLB loading (resource worker), model
+// materialization, blended skeletal poses, static and skinned instances,
+// deferred HDR night lighting with a directional shadow map, wet ground with
+// puddles and reflections, light rain through the existing FX sprites, bloom
+// and view culling. Everything here uses the public sang API only.
+//
+// The simulation is deterministic: a fixed 60 Hz tick (sang.FIXED_DT) and a
+// fixed seed drive both actors and rain. Same tick -> same state, bit for bit.
+// ============================================================================
+
+const PI: f32 = 3.14159265f32
+
+/// Seed of every deterministic hash in the scene (ground map, rain).
+pub const STREET_SEED: u64 = 0x5713E7u64
+
+/// Number of lights staged every frame (2 directional + 5 point).
+pub const STREET_LIGHT_COUNT: u64 = 7u64
+
+/// Number of additive rain streaks emitted each frame.
+pub const STREET_RAIN_COUNT: u64 = 156u64
+
+pub const STREET_MODEL_COUNT: u64 = 12u64
+pub const MODEL_HOUND: u64 = 0u64
+pub const MODEL_WASP: u64 = 1u64
+pub const MODEL_TOWER: u64 = 2u64
+pub const MODEL_SHOP: u64 = 3u64
+pub const MODEL_BLOCK: u64 = 4u64
+pub const MODEL_WALL: u64 = 5u64
+pub const MODEL_DUMPSTER: u64 = 6u64
+pub const MODEL_CART: u64 = 7u64
+pub const MODEL_AC: u64 = 8u64
+pub const MODEL_CABLE: u64 = 9u64
+pub const MODEL_CAN: u64 = 10u64
+pub const MODEL_BRAZIER: u64 = 11u64
+
+/// Static instances submitted each frame: 2 procedural stages, 4 visible
+/// buildings, 2 off-screen buildings (culled), 5 visible props with one extra
+/// can, plus the two animated actors.
+pub const STREET_STATIC_INSTANCES: u64 = 15u64
+pub const STREET_VISIBLE_STATIC: u64 = 13u64
+pub const STREET_OFFSCREEN_INSTANCES: u64 = 2u64
+
+pub const STREET_ACTORS: u64 = 2u64
+/// Visible instances drawn: visible static + two actors.
+pub const STREET_VISIBLE_INSTANCES: u64 = STREET_VISIBLE_STATIC + STREET_ACTORS
+/// Instances submitted before view culling: all static + two actors.
+pub const STREET_SUBMITTED_INSTANCES: u64 = STREET_STATIC_INSTANCES + STREET_ACTORS
+/// Shadow caster instances: every visible instance except the ground.
+pub const STREET_SHADOW_INSTANCES: u64 = STREET_VISIBLE_INSTANCES - 1u64
+/// One draw per visible model type (14).
+pub const STREET_VISIBLE_MODEL_TYPES: u64 = 14u64
+
+/// Default headless capture time (seconds, on the fixed 60 Hz grid).
+pub const STREET_DEFAULT_TIME: f32 = 3.0f32
+
+@derive(Copy, Eq)
+pub enum StreetClip {
+    Idle
+    Walk
+    Attack
+}
+
+@derive(Copy)
+pub struct StreetActorState {
+    pub position: math.Vec3
+    pub yaw: f32
+    pub clip_a: StreetClip
+    pub clip_b: StreetClip
+    pub time_a: f32
+    pub time_b: f32
+    pub blend: f32
+}
+
+pub struct StreetState {
+    pub tick: u64
+    pub time: f32
+    pub hound: StreetActorState
+    pub wasp: StreetActorState
+}
+
+pub struct StreetRig {
+    pub scene: sang.GlbRiggedScene
+    pub idle: u64
+    pub walk: u64
+    pub attack: u64
+    pub idle_dur: f32
+    pub walk_dur: f32
+    pub attack_dur: f32
+}
+
+pub struct StreetLoaded {
+    pub ids: Vec<u64>
+    pub ground_id: u64
+    pub fixtures_id: u64
+    pub hound: StreetRig
+    pub wasp: StreetRig
+}
+
+pub struct StreetGroundMap {
+    pub px: Vec<u8>
+    pub w: u64
+    pub h: u64
+    pub x0: f32
+    pub z0: f32
+    pub sx: f32
+    pub sz: f32
+}
+
+pub struct StreetKeyBox {
+    pub name: str
+    pub lo: math.Vec3
+    pub hi: math.Vec3
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic hash and smooth value noise (pure)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn street_mix(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+pub fn street_hash01(x: u64) -> f32 {
+    let h = street_mix(x)
+    (h >> 40u64).to_f32() / 16_777_216.0f32
+}
+
+fn street_unit(h: u64, lane: u64) -> f32 {
+    street_hash01(h ^ (lane * 0x9E3779B1u64))
+}
+
+pub fn street_vnoise(x: f32, z: f32, cell: f32, seed: u64) -> f32 {
+    let lx = x / cell
+    let lz = z / cell
+    let ix = std.f32.floor(lx)
+    let iz = std.f32.floor(lz)
+    let fx = lx - ix
+    let fz = lz - iz
+    let ux = fx * fx * (3.0f32 - 2.0f32 * fx)
+    let uz = fz * fz * (3.0f32 - 2.0f32 * fz)
+    let kx = ix.to_i64().to_u64() % 1024u64
+    let kz = iz.to_i64().to_u64() % 1024u64
+    let kx1 = (ix + 1.0f32).to_i64().to_u64() % 1024u64
+    let kz1 = (iz + 1.0f32).to_i64().to_u64() % 1024u64
+    let k00 = street_hash01(kx * 131u64 + kz * 17u64 + seed)
+    let k10 = street_hash01(kx1 * 131u64 + kz * 17u64 + seed)
+    let k01 = street_hash01(kx * 131u64 + kz1 * 17u64 + seed)
+    let k11 = street_hash01(kx1 * 131u64 + kz1 * 17u64 + seed)
+    let a = k00 + (k10 - k00) * ux
+    let b = k01 + (k11 - k01) * ux
+    a + (b - a) * uz
+}
+
+fn street_smooth(x: f32) -> f32 {
+    let t = std.num.clamp<f32>(x, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn street_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 == e0 { return if x < e0 { 0.0f32 } else { 1.0f32 } }
+    street_smooth((x - e0) / (e1 - e0))
+}
+
+// ---------------------------------------------------------------------------
+// Model files (relative to the workspace root)
+// ---------------------------------------------------------------------------
+
+pub fn street_model_paths() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(STREET_MODEL_COUNT)
+    v.push("assets/models/mob_molosse.glb")
+    v.push("assets/models/mob_guepe.glb")
+    v.push("assets/models/bld_tower.glb")
+    v.push("assets/models/bld_shop.glb")
+    v.push("assets/models/bld_block.glb")
+    v.push("assets/models/bld_wall.glb")
+    v.push("assets/models/prop_a1_dumpster_lo.glb")
+    v.push("assets/models/prop_a1_scav_cart_lo.glb")
+    v.push("assets/models/prop_a1_ac_units_lo.glb")
+    v.push("assets/models/prop_a1_debris_cable_puddle_lo.glb")
+    v.push("assets/models/prop_a1_debris_can_lo.glb")
+    v.push("assets/models/prop_a1_brazier_lo.glb")
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic fixed-step animation state
+// ---------------------------------------------------------------------------
+
+fn street_idle_state(pos: math.Vec3, yaw: f32, t: f32) -> StreetActorState {
+    StreetActorState {
+        position: pos, yaw: yaw,
+        clip_a: .Idle, clip_b: .Idle, time_a: t, time_b: t, blend: 0.0f32,
+    }
+}
+
+fn street_mix_state(pos: math.Vec3, yaw: f32, a: StreetClip, ta: f32, b: StreetClip, tb: f32, blend: f32) -> StreetActorState {
+    StreetActorState {
+        position: pos, yaw: yaw,
+        clip_a: a, clip_b: b, time_a: ta, time_b: tb, blend: blend,
+    }
+}
+
+/// Hound patrol on the fixed 10.8 s loop: idle, walk right, attack, turn,
+/// walk back, turn. Crossfades between clips use pose blending.
+pub fn street_hound(t: f32) -> StreetActorState {
+    let period = 10.8f32
+    let u = t - std.f32.floor(t / period) * period
+    let xa = -2.4f32
+    let xb = 0.4f32
+    let z = -0.4f32
+    let yf = PI * 0.5f32
+    let yb = -PI * 0.5f32
+    let pos = math.Vec3 { x: xa, y: 0.0f32, z: z }
+    if u < 1.2f32 {
+        return street_idle_state(pos, yf, u)
+    }
+    if u < 4.2f32 {
+        let p = (u - 1.2f32) / 3.0f32
+        pos.x = xa + (xb - xa) * p
+        let wt = u - 1.2f32
+        if u < 1.45f32 {
+            let f = (u - 1.2f32) / 0.25f32
+            return street_mix_state(pos, yf, .Idle, u, .Walk, wt, f)
+        }
+        return street_mix_state(pos, yf, .Walk, wt, .Walk, wt, 0.0f32)
+    }
+    if u < 5.5f32 {
+        pos.x = xb
+        let at = u - 4.2f32
+        if u < 4.4f32 {
+            let f = (u - 4.2f32) / 0.2f32
+            return street_mix_state(pos, yf, .Walk, 3.0f32, .Attack, at, f)
+        }
+        if u < 5.1f32 {
+            return street_mix_state(pos, yf, .Attack, at, .Attack, at, 0.0f32)
+        }
+        let f = (u - 5.1f32) / 0.25f32
+        return street_mix_state(pos, yf, .Attack, at, .Idle, u, f)
+    }
+    if u < 6.0f32 {
+        pos.x = xb
+        return street_idle_state(pos, yf, u)
+    }
+    if u < 6.5f32 {
+        pos.x = xb
+        let f = street_smooth((u - 6.0f32) / 0.5f32)
+        return street_idle_state(pos, yf + (yb - yf) * f, u)
+    }
+    if u < 9.5f32 {
+        let p = (u - 6.5f32) / 3.0f32
+        pos.x = xb + (xa - xb) * p
+        let wt = u - 6.5f32
+        if u < 6.75f32 {
+            let f = (u - 6.5f32) / 0.25f32
+            return street_mix_state(pos, yb, .Idle, u, .Walk, wt, f)
+        }
+        if u < 9.25f32 {
+            return street_mix_state(pos, yb, .Walk, wt, .Walk, wt, 0.0f32)
+        }
+        let f = (u - 9.25f32) / 0.25f32
+        return street_mix_state(pos, yb, .Walk, wt, .Idle, u, f)
+    }
+    pos.x = xa
+    if u < 10.2f32 {
+        return street_idle_state(pos, yb, u)
+    }
+    let f = street_smooth((u - 10.2f32) / 0.6f32)
+    street_idle_state(pos, yb + (yf - yb) * f, u)
+}
+
+/// Wasp hovering loop on the fixed 9.6 s period, facing the hound.
+pub fn street_wasp(t: f32) -> StreetActorState {
+    let period = 9.6f32
+    let u = t - std.f32.floor(t / period) * period
+    let a = math.Vec3 { x: -1.8f32, y: 1.95f32, z: -3.0f32 }
+    let b = math.Vec3 { x: -0.35f32, y: 2.15f32, z: -2.45f32 }
+    let pos = math.Vec3 { x: a.x, y: a.y, z: a.z }
+    if u < 1.4f32 {
+        pos.y = a.y + 0.07f32 * std.f32.sin(u * 2.6f32)
+    } else if u < 4.2f32 {
+        let p = (u - 1.4f32) / 2.8f32
+        pos.x = a.x + (b.x - a.x) * p
+        pos.z = a.z + (b.z - a.z) * p + 0.16f32 * std.f32.sin(p * PI)
+        pos.y = a.y + (b.y - a.y) * p + 0.07f32 * std.f32.sin(u * 2.6f32)
+    } else if u < 5.5f32 {
+        pos.x = b.x
+        pos.z = b.z
+        pos.y = b.y + 0.07f32 * std.f32.sin(u * 2.6f32)
+    } else if u < 5.8f32 {
+        pos.x = b.x
+        pos.z = b.z
+        pos.y = b.y + 0.07f32 * std.f32.sin(u * 2.6f32)
+    } else if u < 8.6f32 {
+        let p = (u - 5.8f32) / 2.8f32
+        pos.x = b.x + (a.x - b.x) * p
+        pos.z = b.z + (a.z - b.z) * p + 0.16f32 * std.f32.sin((1.0f32 - p) * PI)
+        pos.y = b.y + (a.y - b.y) * p + 0.07f32 * std.f32.sin(u * 2.6f32)
+    } else {
+        pos.y = a.y + 0.07f32 * std.f32.sin(u * 2.6f32)
+    }
+    let hound = street_hound(t)
+    let yaw = std.f32.atan2(hound.position.x - pos.x, hound.position.z - pos.z)
+    if u < 1.4f32 {
+        return street_idle_state(pos, yaw, u)
+    }
+    if u < 4.2f32 {
+        let wt = u - 1.4f32
+        if u < 1.65f32 {
+            let f = (u - 1.4f32) / 0.25f32
+            return street_mix_state(pos, yaw, .Idle, u, .Walk, wt, f)
+        }
+        return street_mix_state(pos, yaw, .Walk, wt, .Walk, wt, 0.0f32)
+    }
+    if u < 5.5f32 {
+        let at = u - 4.2f32
+        if u < 4.4f32 {
+            let f = (u - 4.2f32) / 0.2f32
+            return street_mix_state(pos, yaw, .Walk, 2.8f32, .Attack, at, f)
+        }
+        if u < 5.1f32 {
+            return street_mix_state(pos, yaw, .Attack, at, .Attack, at, 0.0f32)
+        }
+        let f = (u - 5.1f32) / 0.25f32
+        return street_mix_state(pos, yaw, .Attack, at, .Idle, u, f)
+    }
+    if u < 5.8f32 {
+        return street_idle_state(pos, yaw, u)
+    }
+    if u < 8.6f32 {
+        let wt = u - 5.8f32
+        if u < 6.05f32 {
+            let f = (u - 5.8f32) / 0.25f32
+            return street_mix_state(pos, yaw, .Idle, u, .Walk, wt, f)
+        }
+        if u < 8.35f32 {
+            return street_mix_state(pos, yaw, .Walk, wt, .Walk, wt, 0.0f32)
+        }
+        let f = (u - 8.35f32) / 0.25f32
+        return street_mix_state(pos, yaw, .Walk, wt, .Idle, u, f)
+    }
+    street_idle_state(pos, yaw, u)
+}
+
+pub fn street_state(tick: u64) -> StreetState {
+    let t = tick.to_f32() * sang.FIXED_DT
+    StreetState { tick: tick, time: t, hound: street_hound(t), wasp: street_wasp(t) }
+}
+
+/// Tick on the fixed 60 Hz grid nearest to a time in seconds.
+pub fn street_tick_at_time(seconds: f32) -> u64 {
+    if !(seconds > 0.0f32) { return 0u64 }
+    (seconds / sang.FIXED_DT + 0.5f32).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Pose sampling with blends
+// ---------------------------------------------------------------------------
+
+fn street_clip_index(rig: StreetRig, clip: StreetClip) -> u64 {
+    match clip {
+        .Idle => rig.idle,
+        .Walk => rig.walk,
+        .Attack => rig.attack,
+    }
+}
+
+fn street_clip_duration(rig: StreetRig, clip: StreetClip) -> f32 {
+    match clip {
+        .Idle => rig.idle_dur,
+        .Walk => rig.walk_dur,
+        .Attack => rig.attack_dur,
+    }
+}
+
+fn street_wrap_time(t: f32, dur: f32) -> f32 {
+    if !(dur > 0.0001f32) { return 0.0f32 }
+    let u = t - std.f32.floor(t / dur) * dur
+    if u < 0.0f32 { u + dur } else { u }
+}
+
+pub fn street_actor_pose(rig: StreetRig, actor: StreetActorState) -> sang.GlbPose fails { sang.GlbError } {
+    let ia = street_clip_index(rig, actor.clip_a)
+    let ib = street_clip_index(rig, actor.clip_b)
+    let ta = street_wrap_time(actor.time_a, street_clip_duration(rig, actor.clip_a))
+    let tb = street_wrap_time(actor.time_b, street_clip_duration(rig, actor.clip_b))
+    if actor.blend <= 0.0001f32 {
+        let p = sang.glb_rigged_scene_pose_clip_at(rig.scene, ia, ta)?
+        return p
+    }
+    if actor.blend >= 0.9999f32 {
+        let p = sang.glb_rigged_scene_pose_clip_at(rig.scene, ib, tb)?
+        return p
+    }
+    let p = sang.glb_rigged_scene_pose_blend_clips(rig.scene, ia, ta, ib, tb, actor.blend)?
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Scene layout: camera, key regions, procedural stage
+// ---------------------------------------------------------------------------
+
+pub fn street_camera() -> sang.OrthoCamera {
+    sang.iso_camera(math.Vec3.new(-1.0f32, 3.35f32, -2.6f32), 42.0f32, 6.95f32)
+}
+
+fn street_key_boxes(state: StreetState) -> Vec<StreetKeyBox> {
+    let out: Vec<StreetKeyBox> = Vec.with_capacity<StreetKeyBox>(11u64)
+    let h = state.hound.position
+    let w = state.wasp.position
+    out.push(StreetKeyBox { name: "tower", lo: math.Vec3.new(-11.2f32, 0.3f32, -7.0f32), hi: math.Vec3.new(-4.2f32, 5.2f32, -6.2f32) })
+    out.push(StreetKeyBox { name: "shop", lo: math.Vec3.new(-3.3f32, 0.2f32, -6.95f32), hi: math.Vec3.new(2.3f32, 4.2f32, -6.1f32) })
+    out.push(StreetKeyBox { name: "block", lo: math.Vec3.new(3.4f32, 0.2f32, -6.9f32), hi: math.Vec3.new(10.8f32, 6.5f32, -6.0f32) })
+    out.push(StreetKeyBox { name: "wall", lo: math.Vec3.new(-15.0f32, 0.2f32, -6.5f32), hi: math.Vec3.new(-11.9f32, 2.9f32, -5.9f32) })
+    out.push(StreetKeyBox { name: "lamp", lo: math.Vec3.new(-4.4f32, 0.0f32, 0.3f32), hi: math.Vec3.new(-2.6f32, 4.98f32, 0.9f32) })
+    out.push(StreetKeyBox { name: "neon_cyan", lo: math.Vec3.new(6.3f32, 4.72f32, -6.7f32), hi: math.Vec3.new(8.9f32, 5.48f32, -6.3f32) })
+    out.push(StreetKeyBox { name: "neon_magenta", lo: math.Vec3.new(-10.7f32, 2.02f32, -6.7f32), hi: math.Vec3.new(-9.4f32, 4.08f32, -6.3f32) })
+    out.push(StreetKeyBox { name: "hound", lo: math.Vec3.new(h.x - 1.15f32, 0.02f32, h.z - 1.15f32), hi: math.Vec3.new(h.x + 1.15f32, 1.5f32, h.z + 1.15f32) })
+    out.push(StreetKeyBox { name: "wasp", lo: math.Vec3.new(w.x - 0.8f32, w.y - 0.05f32, w.z - 0.8f32), hi: math.Vec3.new(w.x + 0.8f32, w.y + 1.1f32, w.z + 0.8f32) })
+    out.push(StreetKeyBox { name: "ground", lo: math.Vec3.new(0.8f32, 0.0f32, -3.8f32), hi: math.Vec3.new(4.2f32, 0.05f32, 0.6f32) })
+    out.push(StreetKeyBox { name: "brazier", lo: math.Vec3.new(-4.3f32, 0.0f32, 1.8f32), hi: math.Vec3.new(-2.7f32, 1.35f32, 3.4f32) })
+    out
+}
+
+pub fn street_ground_map() -> StreetGroundMap {
+    let w = 252u64
+    let h = 180u64
+    let x0 = -24.0f32
+    let z0 = -16.0f32
+    let sx = 42.0f32
+    let sz = 30.0f32
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let cell_x = sx / w.to_f32()
+    let cell_z = sz / h.to_f32()
+    for j in 0..h {
+        for i in 0..w {
+            let wx = x0 + (i.to_f32() + 0.5f32) * cell_x
+            let wz = z0 + (j.to_f32() + 0.5f32) * cell_z
+            let n = street_vnoise(wx, wz, 4.8f32, STREET_SEED + 11u64) * 0.62f32
+                + street_vnoise(wx, wz, 1.9f32, STREET_SEED + 23u64) * 0.38f32
+            let street_open = 0.20f32 + 0.80f32 * street_smoothstep(-7.2f32, -5.6f32, wz)
+            let d_cyan = (wx - 7.6f32) * (wx - 7.6f32) + (wz + 3.4f32) * (wz + 3.4f32)
+            let d_mag = (wx + 10.0f32) * (wx + 10.0f32) + (wz + 3.8f32) * (wz + 3.8f32)
+            let d_shop = (wx + 0.5f32) * (wx + 0.5f32) + (wz + 4.2f32) * (wz + 4.2f32)
+            let d_lamp = (wx + 2.5f32) * (wx + 2.5f32) + (wz - 1.8f32) * (wz - 1.8f32)
+            let pools = 0.16f32 / (1.0f32 + 0.22f32 * d_cyan) + 0.14f32 / (1.0f32 + 0.22f32 * d_mag)
+                + 0.12f32 / (1.0f32 + 0.20f32 * d_shop) + 0.10f32 / (1.0f32 + 0.25f32 * d_lamp)
+            let water = std.num.clamp<f32>((n - 0.35f32) * 2.2f32 + pools, 0.0f32, 1.0f32) * street_open
+            let lane = street_smoothstep(3.2f32, 0.0f32, std.f32.abs(wz + 1.6f32))
+            let wear = std.num.clamp<f32>(0.22f32 + 0.42f32 * lane + 0.26f32 * street_hash01(i * 7u64 + j * 131u64 + 3u64), 0.0f32, 1.0f32)
+            let sxu = wx / 1.45f32
+            let szu = wz / 1.45f32
+            let fx = sxu - std.f32.floor(sxu)
+            let fz = szu - std.f32.floor(szu)
+            let ex = std.f32.min(fx, 1.0f32 - fx) * 1.45f32
+            let ez = std.f32.min(fz, 1.0f32 - fz) * 1.45f32
+            let edge = std.f32.min(ex, ez)
+            let seam = 1.0f32 - street_smoothstep(0.02f32, 0.16f32, edge)
+            let slab = 0.15f32 + 0.85f32 * seam
+            px.push((water * 255.0f32).to_u8())
+            px.push((wear * 255.0f32).to_u8())
+            px.push((std.num.clamp<f32>(slab, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            px.push(0u8)
+        }
+    }
+    StreetGroundMap { px: px, w: w, h: h, x0: x0, z0: z0, sx: sx, sz: sz }
+}
+
+fn street_ground_scene() -> sang.GlbStaticScene {
+    let b = sang.proc_batch_new()
+    let m_ground = sang.proc_batch_material(mut b, "wet_ground", math.Vec3.new(0.062f32, 0.066f32, 0.078f32), math.Vec3.ZERO, 0.0f32, 0.42f32)
+    let m_paint = sang.proc_batch_material(mut b, "road_paint", math.Vec3.new(0.19f32, 0.17f32, 0.125f32), math.Vec3.ZERO, 0.0f32, 0.65f32)
+    let m_seam = sang.proc_batch_material(mut b, "slab_seam", math.Vec3.new(0.030f32, 0.032f32, 0.040f32), math.Vec3.ZERO, 0.0f32, 0.55f32)
+    sang.proc_batch_rect(mut b, m_ground, -3.0f32, -1.0f32, 21.0f32, 15.0f32, 0.0f32, 0.0f32)
+    let slab = 1.45f32
+    for k in 0i64..18i64 {
+        let x = k.to_f32() * slab - 13.05f32
+        sang.proc_batch_rect(mut b, m_seam, x, -1.0f32, 0.020f32, 7.6f32, 0.008f32, 0.0f32)
+    }
+    for k in 0i64..12i64 {
+        let z = k.to_f32() * slab - 9.425f32
+        sang.proc_batch_rect(mut b, m_seam, -3.0f32, z, 10.5f32, 0.020f32, 0.008f32, 0.0f32)
+    }
+    sang.proc_batch_dashes(mut b, m_paint, -13.0f32, -1.9f32, 12.5f32, -1.9f32, 0.17f32, 1.35f32, 1.15f32, 0.015f32, 0.55f32, 5u64)
+    sang.proc_batch_scene(b)
+}
+
+fn street_fixtures_scene() -> sang.GlbStaticScene {
+    let b = sang.proc_batch_new()
+    let m_post = sang.proc_batch_material(mut b, "lamp_metal", math.Vec3.new(0.045f32, 0.050f32, 0.062f32), math.Vec3.ZERO, 0.55f32, 0.45f32)
+    let m_lamp = sang.proc_batch_material(mut b, "lamp_emit", math.Vec3.new(0.055f32, 0.038f32, 0.012f32), math.Vec3.new(3.0f32, 2.05f32, 0.95f32), 0.0f32, 0.40f32)
+    let m_back = sang.proc_batch_material(mut b, "sign_back", math.Vec3.new(0.018f32, 0.020f32, 0.026f32), math.Vec3.ZERO, 0.30f32, 0.60f32)
+    let m_cyan = sang.proc_batch_material(mut b, "neon_cyan", math.Vec3.new(0.015f32, 0.045f32, 0.060f32), math.Vec3.new(0.35f32, 2.1f32, 2.8f32), 0.0f32, 0.35f32)
+    let m_mag = sang.proc_batch_material(mut b, "neon_magenta", math.Vec3.new(0.055f32, 0.015f32, 0.040f32), math.Vec3.new(2.8f32, 0.35f32, 1.7f32), 0.0f32, 0.35f32)
+
+    // Lamp post: grounded base, pole, arm, housing and glowing panel.
+    sang.proc_batch_cylinder(mut b, m_post, -4.2f32, 0.6f32, 0.24f32, 0.0f32, 0.20f32, 10u64)
+    sang.proc_batch_cylinder(mut b, m_post, -4.2f32, 0.6f32, 0.09f32, 0.20f32, 4.62f32, 10u64)
+    sang.proc_batch_beam(mut b, m_post, math.Vec3.new(-4.2f32, 4.62f32, 0.6f32), math.Vec3.new(-3.05f32, 4.86f32, 0.6f32), 0.055f32)
+    sang.proc_batch_box(mut b, m_post, -2.95f32, 0.6f32, 0.24f32, 0.22f32, 4.80f32, 4.98f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_lamp, -2.95f32, 0.6f32, 0.19f32, 0.18f32, 4.68f32, 4.80f32, 0.0f32)
+
+    // Magenta neon: frame mounted on the tower podium wall with standoffs.
+    sang.proc_batch_box(mut b, m_back, -10.05f32, -6.57f32, 0.62f32, 0.07f32, 2.05f32, 4.05f32, 0.0f32)
+    sang.proc_batch_beam(mut b, m_post, math.Vec3.new(-10.05f32, 2.25f32, -6.70f32), math.Vec3.new(-10.05f32, 2.25f32, -6.62f32), 0.035f32)
+    sang.proc_batch_beam(mut b, m_post, math.Vec3.new(-10.05f32, 3.85f32, -6.70f32), math.Vec3.new(-10.05f32, 3.85f32, -6.62f32), 0.035f32)
+    sang.proc_batch_box(mut b, m_mag, -10.05f32, -6.47f32, 0.46f32, 0.03f32, 3.88f32, 3.98f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_mag, -10.05f32, -6.47f32, 0.46f32, 0.03f32, 2.12f32, 2.22f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_mag, -10.48f32, -6.47f32, 0.045f32, 0.03f32, 2.22f32, 3.88f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_mag, -9.62f32, -6.47f32, 0.045f32, 0.03f32, 2.22f32, 3.88f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_mag, -10.05f32, -6.47f32, 0.055f32, 0.03f32, 2.52f32, 3.58f32, 0.0f32)
+
+    // Cyan neon: horizontal sign mounted on the block facade with standoffs.
+    sang.proc_batch_box(mut b, m_back, 7.6f32, -6.67f32, 1.42f32, 0.07f32, 4.75f32, 5.45f32, 0.0f32)
+    sang.proc_batch_beam(mut b, m_post, math.Vec3.new(6.4f32, 4.95f32, -6.80f32), math.Vec3.new(6.4f32, 4.95f32, -6.72f32), 0.035f32)
+    sang.proc_batch_beam(mut b, m_post, math.Vec3.new(8.8f32, 4.95f32, -6.80f32), math.Vec3.new(8.8f32, 4.95f32, -6.72f32), 0.035f32)
+    sang.proc_batch_box(mut b, m_cyan, 7.6f32, -6.56f32, 1.15f32, 0.03f32, 5.33f32, 5.40f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_cyan, 7.6f32, -6.56f32, 1.15f32, 0.03f32, 4.80f32, 4.87f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_cyan, 6.48f32, -6.56f32, 0.045f32, 0.03f32, 4.87f32, 5.33f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_cyan, 8.72f32, -6.56f32, 0.045f32, 0.03f32, 4.87f32, 5.33f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_cyan, 7.25f32, -6.56f32, 0.055f32, 0.03f32, 4.97f32, 5.23f32, 0.0f32)
+    sang.proc_batch_box(mut b, m_cyan, 7.95f32, -6.56f32, 0.055f32, 0.03f32, 4.97f32, 5.23f32, 0.0f32)
+    sang.proc_batch_scene(b)
+}
+
+// ---------------------------------------------------------------------------
+// Lights and FX sprites (pure, deterministic)
+// ---------------------------------------------------------------------------
+
+pub fn street_lights(state: StreetState) -> Vec<sang.GpuLight> {
+    let lights: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(STREET_LIGHT_COUNT)
+    lights.push(sang.gpu_light_directional(math.Vec3.new(-0.55f32, 0.78f32, 0.30f32), math.Vec3.new(0.62f32, 0.74f32, 0.98f32), 2.35f32))
+    lights.push(sang.gpu_light_directional(math.Vec3.new(0.45f32, 0.45f32, 0.77f32), math.Vec3.new(0.40f32, 0.48f32, 0.78f32), 0.38f32))
+    let lamp_flicker = 0.94f32 + 0.06f32 * std.f32.sin(state.time * 5.2f32)
+    lights.push(sang.gpu_light_point(math.Vec3.new(-2.95f32, 4.55f32, 0.6f32), math.Vec3.new(1.0f32, 0.70f32, 0.36f32), 42.0f32 * lamp_flicker, 17.0f32))
+    let cyan_pulse = 0.93f32 + 0.07f32 * std.f32.sin(state.time * 2.1f32 + 0.7f32)
+    lights.push(sang.gpu_light_point(math.Vec3.new(7.6f32, 4.95f32, -5.75f32), math.Vec3.new(0.12f32, 0.80f32, 1.0f32), 30.0f32 * cyan_pulse, 13.0f32))
+    let mag_pulse = 0.93f32 + 0.07f32 * std.f32.sin(state.time * 1.7f32 + 2.3f32)
+    lights.push(sang.gpu_light_point(math.Vec3.new(-10.05f32, 3.05f32, -5.75f32), math.Vec3.new(1.0f32, 0.20f32, 0.68f32), 24.0f32 * mag_pulse, 12.0f32))
+    lights.push(sang.gpu_light_point(math.Vec3.new(-0.4f32, 3.05f32, -6.2f32), math.Vec3.new(1.0f32, 0.45f32, 0.16f32), 12.0f32, 9.0f32))
+    let fire = 0.82f32 + 0.18f32 * std.f32.sin(state.time * 9.3f32 + 1.1f32) * std.f32.sin(state.time * 3.7f32)
+    lights.push(sang.gpu_light_point(math.Vec3.new(-3.5f32, 1.1f32, 2.6f32), math.Vec3.new(1.0f32, 0.48f32, 0.16f32), 12.0f32 * fire, 7.0f32))
+    lights
+}
+
+fn street_halo(pos: math.Vec3, hx: f32, hy: f32, color: math.Vec3, alpha: f32, seed: f32) -> sang.FxSprite {
+    sang.FxSprite {
+        position: pos,
+        half_size: math.Vec2.new(hx, hy),
+        rotation: 0.0f32,
+        color: color,
+        alpha: alpha,
+        shape: sang.FX_SHAPE_HALO,
+        seed: seed,
+        orientation: sang.FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    }
+}
+
+pub fn street_fx_sprites(state: StreetState) -> Vec<sang.FxSprite> {
+    let out: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(STREET_RAIN_COUNT + 12u64)
+    out.push(street_halo(math.Vec3.new(-2.95f32, 4.84f32, 0.6f32), 0.85f32, 0.85f32, math.Vec3.new(2.4f32, 1.7f32, 0.9f32), 0.30f32, 1.0f32))
+    out.push(street_halo(math.Vec3.new(7.6f32, 5.05f32, -6.45f32), 1.7f32, 0.85f32, math.Vec3.new(0.3f32, 1.7f32, 2.2f32), 0.30f32, 2.0f32))
+    out.push(street_halo(math.Vec3.new(-10.05f32, 3.05f32, -6.4f32), 0.85f32, 1.3f32, math.Vec3.new(2.2f32, 0.45f32, 1.35f32), 0.30f32, 3.0f32))
+    out.push(street_halo(math.Vec3.new(-0.5f32, 3.1f32, -6.6f32), 1.0f32, 0.55f32, math.Vec3.new(1.7f32, 0.8f32, 0.3f32), 0.22f32, 4.0f32))
+    out.push(street_halo(math.Vec3.new(-3.5f32, 1.05f32, 2.6f32), 0.72f32, 0.62f32, math.Vec3.new(2.0f32, 0.85f32, 0.24f32), 0.18f32, 5.0f32))
+    for k in 0..6u64 {
+        let phase = k.to_f32() * 1.37f32
+        let wob = std.f32.sin(state.time * 7.3f32 + phase) * 0.045f32
+        let flick = 0.78f32 + 0.22f32 * std.f32.sin(state.time * 11.0f32 + phase * 2.0f32)
+        let spread = (k % 3u64).to_f32() - 1.0f32
+        let fpos = math.Vec3.new(-3.5f32 + spread * 0.07f32 + wob, 0.66f32 + 0.065f32 * k.to_f32() + wob * 0.5f32, 2.6f32 + wob * 0.4f32)
+        out.push(sang.FxSprite {
+            position: fpos,
+            half_size: math.Vec2.new(0.075f32 + 0.012f32 * (k % 3u64).to_f32(), 0.22f32 - 0.018f32 * k.to_f32()),
+            rotation: 0.0f32,
+            color: math.Vec3.new(1.9f32, 0.58f32 + 0.09f32 * k.to_f32(), 0.12f32),
+            alpha: 0.38f32 * flick,
+            shape: sang.FX_SHAPE_FLAME,
+            seed: 20.0f32 + k.to_f32(),
+            orientation: sang.FX_ORIENT_BILLBOARD,
+            direction: math.Vec3.ZERO,
+        })
+    }
+    for i in 0..STREET_RAIN_COUNT {
+        let h = street_mix(STREET_SEED ^ (i * 4u64 + 7u64))
+        let x0 = -11.0f32 + 22.0f32 * street_unit(h, 1u64)
+        let z0 = -8.0f32 + 15.0f32 * street_unit(h, 2u64)
+        let ph = street_unit(h, 3u64)
+        let sp = street_unit(h, 4u64)
+        let speed = 11.0f32 + 6.0f32 * sp
+        let u = state.time * speed / 7.5f32 + ph
+        let frac = u - std.f32.floor(u)
+        let y = 8.4f32 - frac * 7.6f32
+        let x = x0 + (8.4f32 - y) * 0.06f32
+        let alpha = 0.55f32 * (0.35f32 + 0.65f32 * frac)
+        out.push(sang.FxSprite {
+            position: math.Vec3.new(x, y, z0),
+            half_size: math.Vec2.new(0.009f32, 0.13f32),
+            rotation: 0.0f32,
+            color: math.Vec3.new(0.70f32, 0.80f32, 0.98f32),
+            alpha: alpha,
+            shape: sang.FX_SHAPE_SPARK,
+            seed: i.to_f32(),
+            orientation: sang.FX_ORIENT_DIRECTIONAL,
+            direction: math.Vec3.new(0.06f32, -1.0f32, 0.0f32),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Loading: asynchronous worker (example) and synchronous twin (tests)
+// ---------------------------------------------------------------------------
+
+fn street_clip_dur(scene: sang.GlbRiggedScene, idx: u64) -> f32 {
+    if idx < scene.animations.len() { scene.animations[idx].duration } else { 0.0f32 }
+}
+
+fn street_load_rig(path: str) -> Result<StreetRig, str> needs { std.sys.Fs } {
+    let scene = try { sang.glb_load_rigged_scene_file(path)? } catch {
+        err => return Result.Err { error: "${path}: ${sang.glb_error_message(err)}" },
+    }
+    let idle = try { sang.glb_rigged_scene_find_clip(scene, "idle")? } catch {
+        err => return Result.Err { error: "${path} idle: ${sang.glb_error_message(err)}" },
+    }
+    let walk = try { sang.glb_rigged_scene_find_clip(scene, "walk")? } catch {
+        err => return Result.Err { error: "${path} walk: ${sang.glb_error_message(err)}" },
+    }
+    let attack = try { sang.glb_rigged_scene_find_clip(scene, "attack")? } catch {
+        err => return Result.Err { error: "${path} attack: ${sang.glb_error_message(err)}" },
+    }
+    Result.Ok { value: StreetRig {
+        scene: scene,
+        idle: idle,
+        walk: walk,
+        attack: attack,
+        idle_dur: street_clip_dur(scene, idle),
+        walk_dur: street_clip_dur(scene, walk),
+        attack_dur: street_clip_dur(scene, attack),
+    } }
+}
+
+fn street_build_loaded(move ids: Vec<u64>) -> Result<StreetLoaded, str> needs { sang.GpuHost, std.sys.Fs } {
+    let ground_scene = street_ground_scene()
+    let ground_data = try { sang.gpu_model_build_static(ground_scene)? } catch {
+        err => return Result.Err { error: "ground: ${sang.glb_error_message(err)}" },
+    }
+    let ground_id = sang.gpu_upload_static_model(ground_data)
+    if ground_id == 0u64 { return Result.Err { error: "ground upload refused (error ${sang.gpu_last_error()})" } }
+    let _ = sang.gpu_model_set_shadow(ground_id, false)
+    if !sang.gpu_model_materialize(ground_id) {
+        let _ = sang.gpu_free_model(ground_id)
+        return Result.Err { error: "ground materialization refused (error ${sang.gpu_last_error()})" }
+    }
+    let fixtures_scene = street_fixtures_scene()
+    let fixtures_data = try { sang.gpu_model_build_static(fixtures_scene)? } catch {
+        err => { let _ = sang.gpu_free_model(ground_id); return Result.Err { error: "fixtures: ${sang.glb_error_message(err)}" } },
+    }
+    let fixtures_id = sang.gpu_upload_static_model(fixtures_data)
+    if fixtures_id == 0u64 {
+        let _ = sang.gpu_free_model(ground_id)
+        return Result.Err { error: "fixtures upload refused (error ${sang.gpu_last_error()})" }
+    }
+    if !sang.gpu_model_materialize(fixtures_id) {
+        let _ = sang.gpu_free_model(ground_id)
+        let _ = sang.gpu_free_model(fixtures_id)
+        return Result.Err { error: "fixtures materialization refused (error ${sang.gpu_last_error()})" }
+    }
+    let hound_res = street_load_rig("assets/models/mob_molosse.glb")
+    let hound = match move hound_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = sang.gpu_free_model(ground_id); let _ = sang.gpu_free_model(fixtures_id); return Result.Err { error: e } },
+    }
+    let wasp_res = street_load_rig("assets/models/mob_guepe.glb")
+    let wasp = match move wasp_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = sang.gpu_free_model(ground_id); let _ = sang.gpu_free_model(fixtures_id); return Result.Err { error: e } },
+    }
+    Result.Ok { value: StreetLoaded {
+        ids: ids, ground_id: ground_id, fixtures_id: fixtures_id, hound: hound, wasp: wasp,
+    } }
+}
+
+fn street_materialize_all(ids: [u64]) -> bool needs { sang.GpuHost } {
+    for id in ids {
+        if id == 0u64 { return false }
+        if !sang.gpu_model_materialize(id) { return false }
+    }
+    true
+}
+
+/// Synchronous load: same pipeline as the worker path minus the channels.
+/// The GPU device must already be initialized (one present after gpu_attach).
+pub fn street_load_sync() -> Result<StreetLoaded, str> needs { sang.GpuHost, std.sys.Fs } {
+    let paths = street_model_paths()
+    let ids: Vec<u64> = Vec.with_capacity<u64>(paths.len())
+    for i in 0..paths.len() {
+        let r = sang.resource_load_sync(paths[i], i + 1u64)
+        if r.err != sang.RES_ERR_NONE {
+            for id in ids { let _ = sang.gpu_free_model(id) }
+            return Result.Err { error: "load ${paths[i]}: ${r.message}" }
+        }
+        if r.model_id == 0u64 {
+            for id in ids { let _ = sang.gpu_free_model(id) }
+            return Result.Err { error: "load ${paths[i]}: no model id" }
+        }
+        ids.push(r.model_id)
+    }
+    if !street_materialize_all(ids.view_of()) {
+        for id in ids { let _ = sang.gpu_free_model(id) }
+        return Result.Err { error: "model materialization refused (error ${sang.gpu_last_error()})" }
+    }
+    street_build_loaded(move ids)
+}
+
+/// One blank present: initializes the wgpu device so model materialization and
+/// offscreen captures are allowed.
+pub fn street_present_clear(mut sh: ui.Window) needs { ui.WindowHost, sang.GpuHost } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_view_proj(math.Mat4.IDENTITY)
+    sang.gpu_set_clear_color(0.016f32, 0.020f32, 0.034f32, 1.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+}
+
+/// Asynchronous load through the kept resource worker: requests all models,
+/// streams their payloads within 256 KiB per frame while presenting clear
+/// frames, then materializes every model before returning.
+pub fn street_load_async(mut sh: ui.Window) -> Result<StreetLoaded, str> needs { ui.WindowHost, sang.GpuHost, std.tasks.Tasks, std.sys.Fs } {
+    street_present_clear(mut sh)
+    let paths = street_model_paths()
+    let n = paths.len()
+    let reg = sang.resource_registry_new()
+    let req = std.sync.Channel.new<sang.ResourceRequest>(16u64)
+    let res = std.sync.Channel.new<sang.ResourceResult>(16u64)
+    let rids: Vec<u64> = Vec.filled(n, 0u64)
+    let mids: Vec<u64> = Vec.filled(n, 0u64)
+    let failed: Vec<bool> = Vec.filled(n, false)
+    let err_count = 0u64
+    let err_msg = ""
+    scope {
+        let worker = fork {
+            try {
+                let _ = sang.resource_worker_loop(req, res)?
+                0u64
+            } catch {
+                std.sync.ChannelClosed { .. } => 1u64,
+            }
+        }
+        for i in 0..n {
+            rids[i] = sang.resource_request(mut reg, req, paths[i])
+            if rids[i] == 0u64 { err_count += 1u64; err_msg = "request channel full" }
+        }
+        let frames = 0u64
+        let pending = n
+        while pending > 0u64 && frames < 60000u64 && err_count == 0u64 {
+            let _ = sang.resource_poll(mut reg, res, 262144u64)
+            let active = 0u64
+            for i in 0..n {
+                if mids[i] != 0u64 {
+                    active += 1u64
+                    continue
+                }
+                if failed[i] { continue }
+                let st = sang.resource_state(reg, rids[i])
+                if st == sang.RES_ACTIVE {
+                    let mid = sang.resource_model_id(reg, rids[i])
+                    if mid == 0u64 {
+                        failed[i] = true
+                        err_count += 1u64
+                        err_msg = "empty model id for ${paths[i]}"
+                    } else {
+                        mids[i] = mid
+                        active += 1u64
+                    }
+                } else if st == sang.RES_ERROR {
+                    let (_, msg) = sang.resource_error(reg, rids[i])
+                    failed[i] = true
+                    err_count += 1u64
+                    err_msg = "${paths[i]}: ${msg}"
+                }
+            }
+            if active >= n || err_count > 0u64 { break }
+            pending = n - active
+            street_present_clear(mut sh)
+            frames += 1u64
+        }
+        if frames >= 60000u64 && err_count == 0u64 {
+            for i in 0..n { if mids[i] == 0u64 { err_count += 1u64; err_msg = "resource loading timed out" } }
+        }
+        sang.resource_shutdown(reg, req)
+        let _ = std.tasks.Task.join(move worker)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+    if err_count > 0u64 {
+        for id in mids { if id != 0u64 { let _ = sang.gpu_free_model(id) } }
+        return Result.Err { error: err_msg }
+    }
+    if !street_materialize_all(mids.view_of()) {
+        for id in mids { if id != 0u64 { let _ = sang.gpu_free_model(id) } }
+        return Result.Err { error: "model materialization refused (error ${sang.gpu_last_error()})" }
+    }
+    street_build_loaded(move mids)
+}
+
+pub fn street_free(loaded: StreetLoaded) needs { sang.GpuHost } {
+    for id in loaded.ids {
+        if id != 0u64 { let _ = sang.gpu_free_model(id) }
+    }
+    if loaded.ground_id != 0u64 { let _ = sang.gpu_free_model(loaded.ground_id) }
+    if loaded.fixtures_id != 0u64 { let _ = sang.gpu_free_model(loaded.fixtures_id) }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent render configuration
+// ---------------------------------------------------------------------------
+
+pub fn street_configure(shadow_size: u64) needs { sang.GpuHost } {
+    let size = if shadow_size >= sang.GPU_SHADOW_SIZE_MIN && shadow_size <= sang.GPU_SHADOW_SIZE_MAX {
+        shadow_size
+    } else {
+        sang.GPU_SHADOW_SIZE_DEFAULT
+    }
+    sang.gpu_cull_set_enabled(true)
+    sang.gpu_hdr_set_enabled(true)
+    sang.gpu_shadow_set_enabled(true)
+    sang.gpu_shadow_set_caster(0u64)
+    sang.gpu_shadow_set_size(size)
+    sang.gpu_shadow_set_mode(sang.GPU_SHADOW_MODE_PCF)
+
+    let cam = street_camera()
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    sang.gpu_env_set_enabled(true)
+    sang.gpu_env_set_colors(
+        math.Vec3.new(0.036f32, 0.050f32, 0.105f32),
+        math.Vec3.new(0.115f32, 0.087f32, 0.172f32),
+        math.Vec3.new(0.016f32, 0.019f32, 0.031f32),
+        1.02f32,
+    )
+    sang.gpu_env_set_view_directional(true)
+    sang.gpu_env_set_view_dir(to_eye)
+    sang.gpu_env_set_neon_enabled(false)
+    let cards: Vec<sang.GpuEnvCard> = Vec.with_capacity<sang.GpuEnvCard>(7u64)
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(0.85f32, 0.42f32, -0.30f32), half_width: 0.24f32, half_height: 0.18f32, color: math.Vec3.new(0.25f32, 1.60f32, 2.20f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(-0.78f32, 0.22f32, -0.35f32), half_width: 0.18f32, half_height: 0.28f32, color: math.Vec3.new(1.80f32, 0.30f32, 1.20f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(-0.30f32, 0.62f32, 0.50f32), half_width: 0.26f32, half_height: 0.26f32, color: math.Vec3.new(2.00f32, 1.30f32, 0.60f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(0.15f32, 0.36f32, -0.90f32), half_width: 0.30f32, half_height: 0.16f32, color: math.Vec3.new(1.60f32, 0.70f32, 0.25f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(-0.56f32, 0.58f32, -0.59f32), half_width: 0.34f32, half_height: 0.22f32, color: math.Vec3.new(1.20f32, 0.35f32, 1.10f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(-0.72f32, 0.49f32, -0.49f32), half_width: 0.22f32, half_height: 0.16f32, color: math.Vec3.new(0.25f32, 1.25f32, 1.75f32) })
+    cards.push(sang.GpuEnvCard { dir: math.Vec3.new(-0.42f32, 0.54f32, -0.73f32), half_width: 0.20f32, half_height: 0.14f32, color: math.Vec3.new(1.50f32, 0.82f32, 0.34f32) })
+    let map = sang.GpuEnvMap {
+        intensity: 1.0f32,
+        skyline: 0.18f32,
+        windows: 1.0f32,
+        window_main: math.Vec3.new(1.0f32, 0.72f32, 0.42f32),
+        window_rare: math.Vec3.new(0.35f32, 0.85f32, 1.0f32),
+        seed: 11u32,
+        reflection_height: 12.0f32,
+        cards: cards,
+    }
+    let _ = sang.gpu_env_set_map(map)
+    sang.gpu_env_set_map_enabled(true)
+    sang.gpu_env_set_detail_enabled(true)
+    sang.gpu_env_set_detail(0.16f32, 0.24f32, 0.0f32, 1.25f32)
+    sang.gpu_env_set_wet_enabled(true)
+    sang.gpu_env_set_wetness(0.74f32)
+    sang.gpu_env_set_surface_enabled(true)
+    sang.gpu_env_set_surface(sang.GpuSurface { repeat: 0.35f32, albedo: 0.72f32, roughness: 0.82f32, relief: 0.28f32, slab: 1.45f32 })
+    let gm = street_ground_map()
+    let _ = sang.gpu_env_set_ground_map(gm.px.view_of(), gm.w, gm.h, gm.x0, gm.z0, gm.sx, gm.sz)
+    sang.gpu_env_set_reflections(1.0f32)
+    sang.gpu_env_set_fog_enabled(true)
+    sang.gpu_env_set_fog_color(math.Vec3.new(0.032f32, 0.042f32, 0.072f32), 0.006f32)
+    sang.gpu_env_set_fog_span(8.0f32, 48.0f32)
+    sang.gpu_env_set_fog_height(0.4f32, 1.5f32)
+    sang.gpu_env_set_fog_focus(cam.target)
+    sang.gpu_env_set_fog_ortho(true)
+    sang.gpu_post_set_filmic(true)
+    sang.gpu_post_set_ssao_enabled(true)
+    sang.gpu_post_set_ssao(0.55f32, 0.9f32, 0.02f32)
+    sang.gpu_post_set_ssao_ortho(true)
+    sang.gpu_post_set_fxaa_enabled(true)
+    sang.gpu_post_set_fxaa(0.05f32, 0.25f32)
+    sang.gpu_post_set_grade_enabled(true)
+    sang.gpu_post_set_grade(1.12f32, 1.08f32, 0.28f32)
+    sang.gpu_post_set_grade_tints(math.Vec3.new(0.010f32, 0.010f32, 0.014f32), math.Vec3.new(0.025f32, 0.0f32, 0.020f32))
+    sang.gpu_post_set_dither_enabled(true)
+    sang.gpu_post_set_dither(1.0f32)
+    sang.gpu_bloom_set_enabled(true)
+    sang.gpu_bloom_set_quality(sang.BLOOM_QUALITY_PYRAMID)
+    sang.gpu_bloom_set_pyramid_radius(1.1f32)
+    sang.gpu_bloom_set_params(1.05f32, 0.38f32, 0.66f32)
+    sang.gpu_fx_set_orthographic(true)
+    sang.gpu_fx_set_soft_distance(0.6f32)
+    sang.gpu_fx_set_decal_offset(0.02f32)
+    sang.gpu_fx_set_cutout_enabled(false)
+    sang.gpu_fx_set_silhouette_enabled(false)
+}
+
+fn street_white() -> ui.Color {
+    ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+}
+
+fn street_place(id: u64, x: f32, z: f32, yaw: f32, white: ui.Color) -> bool needs { sang.GpuHost } {
+    let tr = sang.ModelTransform {
+        position: math.Vec3.new(x, 0.0f32, z), yaw: yaw, scale: 1.0f32, tint: white,
+    }
+    sang.gpu_submit_static_instance(id, sang.model_matrix(tr), white)
+}
+
+fn street_submit_static(loaded: StreetLoaded, white: ui.Color) -> bool needs { sang.GpuHost } {
+    let ok = true
+    if !street_place(loaded.ground_id, 0.0f32, 0.0f32, 0.0f32, white) { ok = false }
+    if !street_place(loaded.fixtures_id, 0.0f32, 0.0f32, 0.0f32, white) { ok = false }
+    // Buildings: one row facing the street (+z), keeping the facade line.
+    if !street_place(loaded.ids[MODEL_TOWER], -7.7f32, -10.7f32, 0.0f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_SHOP], -0.5f32, -9.35f32, 0.0f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_BLOCK], 7.1f32, -10.8f32, 0.0f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_WALL], -14.75f32, -6.4f32, 0.0f32, white) { ok = false }
+    // Street props, grounded on the pavement.
+    if !street_place(loaded.ids[MODEL_DUMPSTER], 4.6f32, -5.3f32, 0.12f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_CART], -7.2f32, 1.2f32, 0.5f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_AC], 9.4f32, -6.02f32, 0.0f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_CABLE], 2.6f32, -4.0f32, 0.6f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_CAN], 1.2f32, -2.0f32, 0.4f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_CAN], 4.2f32, -4.3f32, 1.2f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_BRAZIER], -3.5f32, 2.6f32, 0.0f32, white) { ok = false }
+    // Two far instances of the street's own models: submitted every frame and
+    // eliminated by the view culler (camera and shadow map).
+    if !street_place(loaded.ids[MODEL_BLOCK], 34.0f32, -10.8f32, 0.0f32, white) { ok = false }
+    if !street_place(loaded.ids[MODEL_WALL], -30.0f32, -6.4f32, 0.0f32, white) { ok = false }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Frame submission
+// ---------------------------------------------------------------------------
+
+pub fn street_submit_frame(loaded: StreetLoaded, state: StreetState, w: f32, h: f32, shadow_size: u64) -> bool needs { sang.GpuHost } fails { sang.GlbError } {
+    let cam = street_camera()
+    let vp = sang.ortho_view_projection(cam, w, h)
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let size = if shadow_size >= sang.GPU_SHADOW_SIZE_MIN && shadow_size <= sang.GPU_SHADOW_SIZE_MAX {
+        shadow_size
+    } else {
+        sang.GPU_SHADOW_SIZE_DEFAULT
+    }
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(cam, w, h)
+    sang.gpu_hdr_set_inv_view_proj(inv_vp)
+    sang.gpu_hdr_set_clip_planes(cam.z_near, cam.z_far)
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    sang.gpu_fx_set_camera(to_eye, cam.z_near, cam.z_far)
+    sang.gpu_shadow_set_enabled(true)
+    sang.gpu_shadow_set_size(size)
+    sang.gpu_shadow_set_params(0.0025f32, 0.03f32, 0.5f32, 55.0f32)
+    let moon_dir = math.Vec3.new(-0.55f32, 0.78f32, 0.30f32).normalize_or_zero()
+    let light_vp = sang.gpu_shadow_light_vp(
+        math.Vec3.new(-1.0f32, 0.5f32, -3.0f32), moon_dir, 22.0f32, 14.5f32, 0.5f32, 55.0f32,
+    )
+    sang.gpu_shadow_set_caster(0u64)
+    sang.gpu_shadow_set_light_vp(light_vp)
+    let lights = street_lights(state)
+    let lights_ok = sang.gpu_hdr_set_lights(lights.view_of())
+    sang.gpu_hdr_set_ambient(math.Vec3.new(0.22f32, 0.25f32, 0.32f32), 0.30f32)
+    sang.gpu_hdr_set_exposure(1.62f32)
+    sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+    sang.gpu_env_set_rain(state.time, 0.55f32)
+    sang.gpu_set_clear_color(0.016f32, 0.020f32, 0.034f32, 1.0f32)
+    sang.gpu_set_visual_time(state.time)
+
+    let white = street_white()
+    let ok = lights_ok && street_submit_static(loaded, white)
+    let hound_pose = street_actor_pose(loaded.hound, state.hound)?
+    let hound_tr = sang.ModelTransform { position: state.hound.position, yaw: state.hound.yaw, scale: 1.0f32, tint: white }
+    if !sang.gpu_submit_instance(loaded.ids[MODEL_HOUND], sang.model_matrix(hound_tr), white, hound_pose.joint_palette.view_of()) { ok = false }
+    let wasp_pose = street_actor_pose(loaded.wasp, state.wasp)?
+    let wasp_tr = sang.ModelTransform { position: state.wasp.position, yaw: state.wasp.yaw, scale: 1.0f32, tint: white }
+    if !sang.gpu_submit_instance(loaded.ids[MODEL_WASP], sang.model_matrix(wasp_tr), white, wasp_pose.joint_palette.view_of()) { ok = false }
+    let sprites = street_fx_sprites(state)
+    if !sang.gpu_fx_submit_sprites(sprites.view_of(), true) { ok = false }
+    ok
+}

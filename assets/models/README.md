@@ -68,3 +68,26 @@ rights in any other context. Upstream documentation is preserved in
 - **SHA-256**: `a1167dbe8622ddca8d434e8c576fdf3284d102dfb9194036c3499a72d535435f`
 - **Size**: 608,216 bytes.
 - **License**: original work of this project, MIT (see the root `LICENSE`).
+
+## Street scene models (`examples/street`)
+
+The twelve GLBs below are original works produced with AssestFactory for the
+Directive project, released under the MIT license (c) 2026 96Ems (see the
+root `LICENSE`). They are kept byte-for-byte as delivered and are used by
+`examples/street` (animated hound and wasp, buildings, street props) and its
+test. Source: original 3D assets of this project; no third-party content.
+
+| File | Bytes | SHA-256 | Content and use |
+|---|---|---|---|
+| `mob_molosse.glb` | 891,380 | `33e6c8969466a843d32d9dbf11e7d3a8ce5296e4fdf7855ade65e70324b71758` | Rigged hound automaton: 118 nodes, 76 primitives, 8,996 triangles, 40 joints, 5 clips (`idle`, `walk`, `run`, `attack`, `death`). Animated walker in `examples/street`. |
+| `mob_guepe.glb` | 697,220 | `a1f80b7d46e3c282f29ed3b02ce7c12940f0ed9cd1fc4df8f511c1c35ddc0ec1` | Rigged flying wasp drone: 86 nodes, 66 primitives, 8,154 triangles, 18 joints, 5 clips (`idle`, `walk`, `run`, `attack`, `death`). Animated hoverer in `examples/street`. |
+| `bld_block.glb` | 262,504 | `0a5969c3084f0e0b64867e66ad74ff88382bcbfe5353eee8591264debbe8ee8e` | Static building block: 154 primitives, 3,420 triangles, 10 materials, 8.0 x 9.7 x 8.4 m footprint. Street backdrop. |
+| `bld_shop.glb` | 181,496 | `cab11a94b13b55f4ed820b160fb71c425668dce52c4a0277f489ad46e3c51d9b` | Static corner shop: 106 primitives, 2,308 triangles, 10 materials, 6.0 x 4.3 x 5.8 m footprint. Street backdrop. |
+| `bld_tower.glb` | 289,712 | `801fdbec018a0b95a459a64d17e3a6763703fde043287eeb55ef8feb0a90dc91` | Static stepped tower: 171 primitives, 3,616 triangles, 10 materials, up to 14.7 m tall. Street backdrop. |
+| `bld_wall.glb` | 72,888 | `ab5a993781a77aa2602d99b602014e206a906fe1f791dccba6eb83b950dc5340` | Static 6 m wall section: 39 primitives, 828 triangles, 7 materials. Closes the street row. |
+| `prop_a1_dumpster_lo.glb` | 121,080 | `c76e27290bf98f6cb25d8752be2c4ec5cb63a10a44faa4bbdf5dcc4ef7db4079` | Static dumpster prop: 42 primitives, 1,664 triangles. Grounded street prop. |
+| `prop_a1_scav_cart_lo.glb` | 119,008 | `be7050b845d84f7f784bec4f37680633a36557ade79d93e780384ce56f515f89` | Static wheeled cart prop: 1,584 triangles. Grounded foreground prop. |
+| `prop_a1_ac_units_lo.glb` | 135,856 | `3b0e78f8c3ac1e80949421ea1404412a1633aa8d20518ca53b2fe9d544380134` | Static air-conditioning units: 35 primitives, 1,976 triangles. Grounded by the facade. |
+| `prop_a1_debris_cable_puddle_lo.glb` | 12,364 | `710bd97aeb8a952163fc0bd3d4d42ec8bf32a70f3e410f19bc8f3226b1ea4810` | Static coil of cable and puddle debris: 164 triangles. Grounded street debris. |
+| `prop_a1_debris_can_lo.glb` | 16,444 | `05a73ea446bdaef82ef021aae3386c4136ad001b741b591b32deaafb60e8c0dc` | Static crushed can: 192 triangles. Grounded street debris. |
+| `prop_a1_brazier_lo.glb` | 73,228 | `eef6c23069f605152f0e67216a4efcc6fdf6e674550feecf8818180e038b4638` | Static brazier drum with logs: 23 primitives, 1,012 triangles. Grounded foreground prop with flame sprites. |
