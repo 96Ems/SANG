@@ -1,9 +1,15 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 // SANG cpu_scope — see cpu_scope.h. Fixed registry, atomics only: no
 // allocation and no lock on the record path, in any thread.
 #include <stdatomic.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 #include "cpu_scope.h"
 
 typedef struct {
@@ -17,9 +23,16 @@ static ScopeSlot g_scopes[SANG_CPU_SCOPE_SLOTS];
 static _Atomic uint64_t g_enabled = 0;
 
 static uint64_t scope_now_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (uint64_t)(now.QuadPart * 1000000000ull / (uint64_t)freq.QuadPart);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 // Exported for hosts that time their own sections (audio mix cost).
