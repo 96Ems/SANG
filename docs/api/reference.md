@@ -636,6 +636,7 @@ module documents in this directory.
 - gpu_model_info (fn)
 - gpu_debug_read_skin_vertex (fn)
 - gpu_debug_read_tangent (fn)
+- gpu_debug_read_normal_params (fn)
 - gpu_debug_read_model_material (fn)
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)

@@ -120,6 +120,15 @@ pub struct GpuModelData {
     /// the vertices array, filled by the builders ONLY when at least one
     /// primitive carries a normal map (empty stream = zero cost otherwise).
     pub tangents: Vec<math.Vec4> = []
+    /// Rendering increment (2c): glTF texture index + 1 of each material
+    /// normalTexture (0 = none), parallel to the deduplicated materials.
+    pub mat_gltf_normal_textures: Vec<u64> = []
+    /// Rendering increment (2c): normalTexture.scale of each material.
+    pub mat_normal_scales: Vec<f32> = []
+    /// Rendering increment (2c): slot of each material normal map in the
+    /// shared texture pool (GPU_TEX_SLOT_NONE = no sampling), filled by
+    /// gpu_model_bind_textures like mat_slots.
+    pub mat_normal_slots: Vec<u32> = []
 }
 
 /// R6: 'no texture' slot in mat_slots — the textured shader returns
@@ -260,6 +269,11 @@ priv fn gltf_texture_key(m: GlbMaterial) -> u64 {
     if m.base_color_texture == GLB_TEXTURE_NONE { 0u64 } else { m.base_color_texture + 1u64 }
 }
 
+/// 2c: glTF texture index + 1 of the normalTexture (0 = none).
+priv fn gltf_normal_texture_key(m: GlbMaterial) -> u64 {
+    if m.normal_texture == GLB_TEXTURE_NONE { 0u64 } else { m.normal_texture + 1u64 }
+}
+
 /// Shared implementation of the rigged builds (EXPLICIT UV policy):
 /// - concatenated bind vertices (position, normal, UV, joints and 4 weights
 ///   as is, deduplicated material index per vertex);
@@ -287,6 +301,8 @@ priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuMode
     let materials: Vec<GpuModelMaterial> = Vec.with_capacity<GpuModelMaterial>(scene.primitives.len())
     let mat_glb: Vec<GlbMaterial> = Vec.with_capacity<GlbMaterial>(scene.primitives.len())
     let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_gltf_normal_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(scene.primitives.len())
     // Normal-maps reading increment: model-level tangent stream, parallel
     // to the vertices array. Filled only when at least one primitive carries
     // a full tangent stream; primitives without one then contribute fallback
@@ -327,6 +343,8 @@ priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuMode
                 normal_scale: prim.material.normal_scale,
             })
             mat_gltf_textures.push(gltf_texture_key(prim.material))
+            mat_gltf_normal_textures.push(gltf_normal_texture_key(prim.material))
+            mat_normal_scales.push(prim.material.normal_scale)
         }
         // R6: MissingTexcoord refusal ONLY in the textured build
         // (require_uv) — the historical build accepts as before R6.
@@ -374,6 +392,8 @@ priv fn gpu_model_build_impl(scene: GlbRiggedScene, require_uv: bool) -> GpuMode
     }
     let data = gpu_model_data(vertices, indices, materials, joint_count, scene.primitives.len(), mat_gltf_textures)
     data.tangents = model_tangents
+    data.mat_gltf_normal_textures = mat_gltf_normal_textures
+    data.mat_normal_scales = mat_normal_scales
     data
 }
 
@@ -490,7 +510,13 @@ priv fn gpu_model_build_legacy_impl(model: GlbModel, material: GpuModelMaterial,
     materials.push(material)
     let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(1u64)
     mat_gltf_textures.push(gltf_texture_key(model.mesh.material))
+    let mat_gltf_normal_textures: Vec<u64> = Vec.with_capacity<u64>(1u64)
+    mat_gltf_normal_textures.push(gltf_normal_texture_key(model.mesh.material))
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(1u64)
+    mat_normal_scales.push(model.mesh.material.normal_scale)
     let data = gpu_model_data(vertices, indices, materials, joint_count, 1u64, mat_gltf_textures)
+    data.mat_gltf_normal_textures = mat_gltf_normal_textures
+    data.mat_normal_scales = mat_normal_scales
     // Normal-maps reading increment: same policy as the rigged builder —
     // the model-level stream exists only when the mesh carries a full
     // tangent stream (read or computed only when the material has a
@@ -572,7 +598,40 @@ pub fn gpu_model_bind_textures(move data: GpuModelData, tex_ids: [u64]) -> GpuMo
         }
         mat_slots.push(slot.to_u32())
     }
+    // 2c: normal maps share the same slot pool and dedup policy as the base
+    // color — a material without normalTexture gets GPU_TEX_SLOT_NONE (no
+    // sampling, pixel-identical path).
+    let mat_normal_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
+    for m in 0..data.mat_gltf_textures.len() {
+        let nkey = if m < data.mat_gltf_normal_textures.len() { data.mat_gltf_normal_textures[m] } else { 0u64 }
+        if nkey == 0u64 {
+            mat_normal_slots.push(GPU_TEX_SLOT_NONE)
+            continue
+        }
+        let g = nkey - 1u64
+        if g >= tex_ids.len() { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
+        let id = tex_ids[g]
+        if id == 0u64 { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
+        let slot = 0u64
+        let found = for s in 0..slot_textures.len() {
+            if slot_textures[s] == id {
+                slot = s
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
+                fail .TooManyModelTextures { count: slot_textures.len() + 1u64, max: GPU_TEX_MAX_SLOTS }
+            }
+            slot = slot_textures.len()
+            slot_textures.push(id)
+        }
+        mat_normal_slots.push(slot.to_u32())
+    }
     data.mat_slots = mat_slots
+    data.mat_normal_slots = mat_normal_slots
     data.slot_textures = slot_textures
     data
 }
@@ -593,6 +652,16 @@ pub fn gpu_model_build_static(scene: GlbStaticScene) -> GpuModelData fails { Glb
     let materials: Vec<GpuModelMaterial> = Vec.with_capacity<GpuModelMaterial>(scene.primitives.len())
     let mat_glb: Vec<GlbMaterial> = Vec.with_capacity<GlbMaterial>(scene.primitives.len())
     let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_gltf_normal_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(scene.primitives.len())
+    // 2c: model-level tangent stream, same policy as the rigged builder.
+    let any_tangents = false
+    for pi in 0..scene.primitives.len() {
+        if scene.primitives[pi].vertex_count > 0u64 && scene.primitives[pi].tangents.len() == scene.primitives[pi].vertex_count {
+            any_tangents = true
+        }
+    }
+    let model_tangents: Vec<math.Vec4> = Vec.with_capacity(scene.vertex_count)
     for prim in scene.primitives {
         if prim.positions.len() != prim.vertex_count || prim.normals.len() != prim.vertex_count {
             fail .BadVertexIndex { vertex: prim.vertex_count, count: prim.positions.len() }
@@ -623,6 +692,8 @@ pub fn gpu_model_build_static(scene: GlbStaticScene) -> GpuModelData fails { Glb
                 normal_scale: prim.material.normal_scale,
             })
             mat_gltf_textures.push(gltf_texture_key(prim.material))
+            mat_gltf_normal_textures.push(gltf_normal_texture_key(prim.material))
+            mat_normal_scales.push(prim.material.normal_scale)
         }
         let base = vertices.len().to_u32()
         for i in 0..prim.vertex_count {
@@ -637,8 +708,27 @@ pub fn gpu_model_build_static(scene: GlbStaticScene) -> GpuModelData fails { Glb
             )?)
         }
         gpu_append_indices(mut indices, prim.indices.view_of(), base, prim.vertex_count)?
+        if any_tangents {
+            if prim.tangents.len() == prim.vertex_count {
+                let ti = 0u64
+                while ti < prim.tangents.len() {
+                    model_tangents.push(prim.tangents[ti])
+                    ti += 1u64
+                }
+            } else {
+                let ti = 0u64
+                while ti < prim.vertex_count {
+                    model_tangents.push(tangent_fallback_for_normal(prim.normals[ti]))
+                    ti += 1u64
+                }
+            }
+        }
     }
-    gpu_model_data(vertices, indices, materials, 0u64, scene.primitives.len(), mat_gltf_textures)
+    let data = gpu_model_data(vertices, indices, materials, 0u64, scene.primitives.len(), mat_gltf_textures)
+    data.tangents = model_tangents
+    data.mat_gltf_normal_textures = mat_gltf_normal_textures
+    data.mat_normal_scales = mat_normal_scales
+    data
 }
 
 /// UNIQUE upload of a persistent static model (to free with
@@ -896,6 +986,17 @@ pub fn gpu_debug_read_tangent(model_id: u64, i: u64) -> Vec<u64> needs { GpuHost
     if got == 0u64 { return [] }
     let out: Vec<u64> = []
     gpu_push_vec4(mut out, one[0])
+    out
+}
+
+/// Reads back the per-material normal params of a model (4 u32 per material:
+/// slot, scale bits, 0, 0) — proves the 2c storage without GPU. Empty vec
+/// when the model samples no normal map.
+pub fn gpu_debug_read_normal_params(model_id: u64) -> Vec<u64> needs { GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    let words = gpu_read_all_u32(m.a_normals)
+    let out: Vec<u64> = []
+    for w in words { out.push(w.to_u64()) }
     out
 }
 

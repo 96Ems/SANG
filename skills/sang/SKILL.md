@@ -287,8 +287,12 @@ let fb = sang.tangent_fallback_for_normal(n)
 - GPU stream (2b): the builders carry it in `GpuModelData.tangents`,
   stored apart by `gpu_model_add` and bound by `need_model` as group(1)
   binding 4 (shared 1-vec4 dummy without a map); `vs_main` skins it like
-  the normal and flips `w` when `determinant(model) < 0`. Sampling and
-  the TBN basis come with 2c. Debug: `gpu_debug_read_tangent`.
+  the normal and flips `w` when `determinant(model) < 0`.
+- Sampling (2c): `gpu_model_bind_textures` also maps each material
+  normalTexture into the shared slot pool; the textured model shaders
+  (direct `fs_main_tex`, deferred `fs_gbuffer_tex`) build the TBN and apply
+  the Toksvig roughness from the map alpha. Slot NONE = unchanged path.
+  Debug: `gpu_debug_read_tangent`, `gpu_debug_read_normal_params`.
 - Full page: `docs/api/normal-maps.md`. Prior art: the MIT-licensed
   Fletch engine (c) 2026 Jonathan Peris.
 

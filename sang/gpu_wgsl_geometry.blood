@@ -474,6 +474,7 @@ struct TexInfo { sizes: array<vec4<f32>, 8> };
 @group(1) @binding(15) var tex5: texture_2d<f32>;
 @group(1) @binding(16) var tex6: texture_2d<f32>;
 @group(1) @binding(17) var tex7: texture_2d<f32>;
+@group(1) @binding(18) var<storage, read> mat_normals: array<vec4<u32>>;
 "
 
 /// Eight base-color slots, bound as group 2.
@@ -497,6 +498,7 @@ struct TexInfo { sizes: array<vec4<f32>, 8> };
 @group(2) @binding(15) var tex5: texture_2d<f32>;
 @group(2) @binding(16) var tex6: texture_2d<f32>;
 @group(2) @binding(17) var tex7: texture_2d<f32>;
+@group(2) @binding(18) var<storage, read> mat_normals: array<vec4<u32>>;
 "
 
 const WGSL_TEX_SAMPLE: str = r"
@@ -519,6 +521,59 @@ fn sample_base_color(mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -
     if (slot == 6u) { c = textureSampleLevel(tex6, samp6, uv, lod); }
     if (slot == 7u) { c = textureSampleLevel(tex7, samp7, uv, lod); }
     return c.rgb;
+}
+
+/// 2c: RGBA sample of a normal map at slot (same LOD rule as the base color).
+/// The alpha carries the Toksvig factor stamped by tex_normal.
+fn sample_normal_map(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let info = tex_info.sizes[min(slot, 7u)];
+    let scale = max(info.x, info.y);
+    let lod = clamp(log2(max(length(dx), length(dy)) * scale), 0.0, info.z);
+    var c = textureSampleLevel(tex0, samp0, uv, lod);
+    if (slot == 1u) { c = textureSampleLevel(tex1, samp1, uv, lod); }
+    if (slot == 2u) { c = textureSampleLevel(tex2, samp2, uv, lod); }
+    if (slot == 3u) { c = textureSampleLevel(tex3, samp3, uv, lod); }
+    if (slot == 4u) { c = textureSampleLevel(tex4, samp4, uv, lod); }
+    if (slot == 5u) { c = textureSampleLevel(tex5, samp5, uv, lod); }
+    if (slot == 6u) { c = textureSampleLevel(tex6, samp6, uv, lod); }
+    if (slot == 7u) { c = textureSampleLevel(tex7, samp7, uv, lod); }
+    return c;
+}
+
+/// 2c: Toksvig roughness — mirror of normal_toksvig_roughness (tex_normal.blood).
+fn normal_toksvig_roughness(r: f32, l: f32) -> f32 {
+    return min(1.0, sqrt(r * r + max(0.0, 1.0 - l * l)));
+}
+
+struct NMOut { n: vec3<f32>, rough: f32 };
+
+/// 2c: perturbs the shading normal with the material normal map and widens
+/// the roughness by the Toksvig factor. Slot NONE returns the inputs
+/// unchanged (bit-identical path without a map). The scale multiplies the
+/// tangent-space XY only (scaling all three components would cancel in the
+/// renormalization).
+fn apply_normal_map(n: vec3<f32>, t_in: vec3<f32>, w: f32, mat_ix: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, rough: f32) -> NMOut {
+    var out: NMOut;
+    out.n = n;
+    out.rough = rough;
+    let count = max(arrayLength(&mat_normals), 1u);
+    let e = mat_normals[min(mat_ix, count - 1u)];
+    if (e.x == 0xFFFFFFFFu) { return out; }
+    let map = sample_normal_map(e.x, uv, dx, dy);
+    let scale = bitcast<f32>(e.y);
+    let decoded = map.rgb * 2.0 - vec3<f32>(1.0, 1.0, 1.0);
+    var map_n = vec3<f32>(decoded.x * scale, decoded.y * scale, decoded.z);
+    let ml = length(map_n);
+    if (ml > 0.0) { map_n = map_n / ml; } else { map_n = vec3<f32>(0.0, 0.0, 1.0); }
+    var t = t_in - n * dot(n, t_in);
+    let tl = length(t);
+    if (tl > 0.0) { t = t / tl; } else { t = vec3<f32>(1.0, 0.0, 0.0); }
+    let b = cross(n, t) * w;
+    let perturbed = t * map_n.x + b * map_n.y + n * map_n.z;
+    let pl = length(perturbed);
+    if (pl > 0.0) { out.n = perturbed / pl; }
+    out.rough = normal_toksvig_roughness(rough, map.a);
+    return out;
 }
 "
 
@@ -587,11 +642,13 @@ fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {
     let nl = length(in.normal);
     if (nl > 0.0) { n = in.normal / nl; }
     if (!in.front) { n = -n; }
+    let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0));
+    n = nm.n;
     let l = normalize(frame.light_dir.xyz);
     let v = normalize(frame.eye.xyz - in.world_pos);
     let ndl = max(dot(n, l), 0.0);
     let ambient = clamp(frame.params.x, 0.0, 1.0);
-    let rough = clamp(m.roughness, 0.0, 1.0);
+    let rough = nm.rough;
     let h = normalize(l + v);
     // Specular antialiasing (R13): widen the roughness according to the variation
     // of normal at the screen — softens the specular highlights (curved metal).
@@ -618,13 +675,15 @@ fn fs_gbuffer_tex(in: FIn) -> GOut {
     let nl = length(in.normal);
     if (nl > 0.0) { n = in.normal / nl; }
     if (!in.front) { n = -n; }
+    let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0));
+    n = nm.n;
     let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
     let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);
     let emis = m.emissive * in.tint;
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
     var out: GOut;
-    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u);
+    out.g0 = gbuf_pack(n, nm.rough, (m.flags & 8u) != 0u);
     out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(fxr.glow, 0.0);
     return out;

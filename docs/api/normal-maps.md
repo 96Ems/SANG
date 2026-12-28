@@ -171,14 +171,39 @@ transfer at sampling; a normal map bypasses both.
   resource loader does not carry tangents yet (follow-up with hot
   reload).
 
+## Normal map sampling (2c)
+
+- `gpu_model_bind_textures` maps each material normalTexture into the
+  SAME slot pool as the base color (dedup included): `mat_normal_slots[m]`
+  is the slot or `GPU_TEX_SLOT_NONE`. One texture shared by base color and
+  normal reuses one slot; the 8-slot pool overflow stays an explicit
+  `TooManyModelTextures` error.
+- The texture bind group gains binding 18: per-material normal params
+  (slot + scale bits, 4 u32 per material), stored by `gpu_model_add` in
+  `GpuModel.a_normals` only when a material samples a map; groups without
+  maps bind a shared NONE buffer (`GpuTexturing.none_normals`).
+- `apply_normal_map` (WGSL_TEX_SAMPLE) builds the TBN from the
+  interpolated tangent (re-orthogonalized against the normal) and the flat
+  handedness `w`, decodes the map (`rgb * 2 - 1`, scale on the tangent-space
+  XY only, renormalized) and returns the perturbed normal plus the Toksvig
+  roughness `min(1, sqrt(r^2 + max(0, 1 - alpha^2)))` — the WGSL mirror of
+  `normal_toksvig_roughness`. Slot NONE returns the inputs unchanged.
+- Wired in the model path only: `fs_main_tex` (direct) and `fs_gbuffer_tex`
+  (HDR deferred G-buffer) of WGSL_SKIN_RENDER_TEX_FS — rigid, instanced and
+  animated models alike. The merged R1 path and the cutout passes are
+  unchanged; the historical static load (glb_load_scene) stays pre-R6.
+- `gpu_debug_read_normal_params(model_id)` reads the stored params back
+  without GPU.
+
 ## Status
 
 Done: tangent math (`tangent.blood`), glTF reading on the rigged and
 legacy textured paths (`glb.blood`), the model-level tangent
 stream (`gpu_skin.blood`), normal-map textures as linear data
 (`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
-`gpu_upload_normal_texture`), and the GPU tangent stream (2b, above).
-Next increments: sampling and the TBN basis in the direct and HDR
-deferred paths with Toksvig (2c), then `metallicRoughnessTexture` /
-`occlusionTexture` / `emissiveTexture`. Unhandled texture maps stay
+`gpu_upload_normal_texture`), the GPU tangent stream (2b) and the normal-map
+sampling with TBN and Toksvig (2c, above) on the model path.
+Next increments: byte-identical proof without a map (2d, reference hashes),
+image proofs, the `examples/normal_map` demo, then `metallicRoughnessTexture`
+/ `occlusionTexture` / `emissiveTexture`. Unhandled texture maps stay
 refused with a clear error.
