@@ -38,6 +38,7 @@ benchmarks (docs/BENCHMARKS.md).
 |  actions                   |  named input actions (keys, mouse, pad)
 |  glb, glb_dress, glb_render,|  glTF 2.0 loading, animation clips, pose
 |  glb_texture, mesh,        |  evaluation, dressing, textures, materials
+|  tangent                   |  normal-map tangent frames: deterministic computation, fallback, TBN transform (tangent.blood)
 |  model_transform           |  instance transforms
 |  gpu_state, gpu_host,      |  GPU 3D pipeline: limits and @repr(C)
 |  gpu_graph, gpu_frame,     |  structs, FFI declarations, renderer and

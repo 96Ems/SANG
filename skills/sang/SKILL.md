@@ -268,6 +268,25 @@ linear space, `RGBA8UnormSrgb`) with real `TEXCOORD_0` UVs.
 sang.gpu_set_textures_enabled(true)                 // default false
 ```
 
+## Normal map tangents
+
+```blood
+// Deterministic per-vertex tangent frames (xyz + handedness w) for normal
+// mapping, from positions, normals, UVs and indices (glTF conventions,
+// OpenGL +Y up). Degenerate vertices get a finite fallback, never NaN.
+let tangents = sang.compute_mesh_tangents(positions, normals, uvs, indices)
+let b = sang.tangent_bitangent(n, tangents[i])
+let wn = sang.tangent_normal_to_world(map_n, tangents[i], n)
+let fb = sang.tangent_fallback_for_normal(n)
+```
+
+- Corner-angle weighting like MikkTSpace, Gram-Schmidt orthogonalized
+  against the normal, handedness from the accumulated bitangent; mirrored
+  UVs flip `w` and keep the same world bitangent (relief not inverted).
+- A flat map `(0, 0, 1)` returns the normal exactly.
+- Full page: `docs/api/normal-maps.md`. Prior art: the MIT-licensed
+  Fletch engine (c) 2026 Jonathan Peris.
+
 ## Procedural audio and mixer
 
 `audio.blood` provides synthesized sound effects, a 32-voice mixer with
