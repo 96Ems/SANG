@@ -329,6 +329,22 @@ let dir = sang.flow_step(field, nav, agent_x, agent_z)
 
 - `navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
 
+## Save files (atomic, versioned, migratable)
+
+```blood
+// Per-user folder (APPDATA on Windows, XDG_DATA_HOME or ~/.local/share on Linux):
+let loc = sang.save_location("My Game")
+if loc is .Some {
+    let l = loc ?? sang.SaveLocation { dir: "", windows: false }
+    sang.save_ensure_dir(l)?
+    let path = l.path("slot1")
+    sang.save_write(path, 3u32, state.view_of())?
+    let r = sang.save_read(path, 3u32, migrate)?
+}
+```
+
+- `saves.blood`: envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
+
 ## Build and test commands
 
 ```sh

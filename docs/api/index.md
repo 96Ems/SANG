@@ -23,6 +23,7 @@ documented here.
 | Audio | [audio.md](audio.md) | Procedural audio, mixer, WAV decoding, adaptive buffer |
 | Profiling | [cpu-scope.md](cpu-scope.md) | Per-system CPU scopes, P50/P95/P99 and worst frame, CSV export |
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
+| Saves | [saves.md](saves.md) | Versioned atomic save files, backup copy, corruption detection, explicit migration, Linux and Windows save folders |
 | Viewer & Tools | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, render scale |
 | Complete Reference | [reference.md](reference.md) | Every public item, auto-generated from source |
 | Section Mapping | [MAPPING.md](MAPPING.md) | Original French sections -> new locations |
