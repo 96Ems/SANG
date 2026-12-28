@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+
+# Scene CLI gate: help JSON manifest, clean street, 20 broken scenes detected,
+# reversible --fix preview/apply, headless street render.
+
+cd "$(dirname "$0")/.."
+mkdir -p out/verify
+
+./scripts/blood build sang_cli.main --release -o out/sang
+env -u LD_LIBRARY_PATH ./out/sang help --json > out/verify/sang-help.json
+python3 - <<'PY'
+import json
+from pathlib import Path
+m = json.loads(Path("out/verify/sang-help.json").read_text())
+assert m["schema_version"] == 1
+names = {c["name"] for c in m["commands"]}
+for want in ("help", "new", "scene list", "scene check", "scene edit", "scene export", "scene render"):
+    assert want in names, (want, names)
+assert "0" in m["exit_codes"] and "4" in m["exit_codes"]
+print("verify-scenes: sang help --json ok")
+PY
+
+env -u LD_LIBRARY_PATH ./out/sang scene check examples/street/street.scene > out/verify/scene-check-street.txt
+grep -q "0 error(s), 0 warning(s)" out/verify/scene-check-street.txt
+python3 - <<'PY'
+import json, re, subprocess
+from pathlib import Path
+files = sorted(Path("examples/scenes/broken").glob("*.scene"))
+assert len(files) == 20, len(files)
+for p in files:
+    comment = p.read_text().splitlines()[0]
+    m = re.search(r"expected: (\w+)", comment)
+    assert m, p
+    want = m.group(1)
+    r = subprocess.run(["./out/sang", "scene", "check", str(p), "--json"], capture_output=True, text=True)
+    data = json.loads(r.stdout)
+    assert r.returncode == 4, (p, r.returncode, r.stdout, r.stderr)
+    rules = {f["rule"] for f in data["findings"]}
+    assert want in rules, (p, want, rules)
+print(f"verify-scenes: 20 broken scenes detected ({len(files)})")
+PY
+
+printf 'format 1\n\nhalo ghost {\n  position = (0.0, 2.0, 0.0)\n  size = (0.5, 0.5)\n  color = (1.0, 1.0, 1.0)\n  alpha = 0.2\n}\n' > out/verify/scene-fix.scene
+cp out/verify/scene-fix.scene out/verify/scene-fix-orig.scene
+if env -u LD_LIBRARY_PATH ./out/sang scene check out/verify/scene-fix.scene --fix --dry-run --json > out/verify/scene-fix-dry.json; then
+    echo "verify-scenes: dry-run should fail while findings remain" >&2
+    exit 1
+fi
+cmp out/verify/scene-fix.scene out/verify/scene-fix-orig.scene
+env -u LD_LIBRARY_PATH ./out/sang scene check out/verify/scene-fix.scene --fix --json > out/verify/scene-fix-apply.json
+env -u LD_LIBRARY_PATH ./out/sang scene check out/verify/scene-fix.scene > out/verify/scene-fix-after.txt
+grep -q "0 error(s), 0 warning(s)" out/verify/scene-fix-after.txt
+
+env -u LD_LIBRARY_PATH ./out/sang scene render examples/street/street.scene --out out/verify/scene-street.png --width 640 --height 360 > out/verify/scene-render.txt
+python3 - <<'PY'
+from pathlib import Path
+d = Path("out/verify/scene-street.png").read_bytes()
+assert d[:8] == b"\x89PNG\r\n\x1a\n" and len(d) > 10000
+print(f"verify-scenes: render ok ({len(d)} bytes)")
+PY

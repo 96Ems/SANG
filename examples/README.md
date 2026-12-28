@@ -16,7 +16,19 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
 
-## street — night street slice
+## street
+
+The street layout is stored in [`street/street.scene`](street/street.scene)
+(models, instances, groups, prefab, lights, halos, camera, exceptions). The
+example loads it at startup; animation (actors, flicker, rain, impacts) stays
+in `street_scene.blood`. Check/render it with the CLI:
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./out/sang scene check examples/street/street.scene
+./out/sang scene render examples/street/street.scene --out out/street-scene.png
+```
+ — night street slice
 
 ![Night street scene rendered by SANG](../docs/images/street.jpg)
 

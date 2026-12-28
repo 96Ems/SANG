@@ -52,7 +52,7 @@ thousands of dependency tests.
 
 ## Documentation
 
-Public API changes require updating `docs/API.md`. Run the
+Public API changes require updating `docs/api/index.md` (and the matching module page). Run the
 documentation checker to verify coverage:
 
 ```sh

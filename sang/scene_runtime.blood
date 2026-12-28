@@ -15,6 +15,7 @@ pub struct SceneXform {
     pub scale: f32
 }
 
+@derive(Copy, Eq)
 pub enum SceneProjection {
     Ortho
     Perspective
@@ -95,11 +96,9 @@ pub struct SceneColliderPlan {
     pub solid: bool
 }
 
-/// Resolved water volume (rect min/size on XZ, level on Y).
+/// Resolved water volume: a level in a terrain basin (cuvette).
 pub struct SceneWaterPlan {
     pub id: str
-    pub min: math.Vec2
-    pub size: math.Vec2
     pub level: f32
     pub basin: str
 }
@@ -426,16 +425,12 @@ fn scene_plan_collider(block: SceneBlock, id: str, xform: SceneXform) -> SceneCo
 }
 
 fn scene_plan_water(block: SceneBlock, id: str) -> Option<SceneWaterPlan> {
-    let min = scene_get_vec2(block.clone(), "min")
-    let size = scene_get_vec2(block.clone(), "size")
     let level = scene_get_f32(block.clone(), "level")
-    if min is .None || size is .None || level is .None { return Option.None }
+    if level is .None { return Option.None }
     Option.Some { value: SceneWaterPlan {
         id: id.clone(),
-        min: min??math.Vec2.ZERO,
-        size: size??math.Vec2.ZERO,
         level: level??0.0f32,
-        basin: scene_get_ident(block, "basin") ?? "",
+        basin: scene_get_ident(block.clone(), "basin") ?? "",
     } }
 }
 
@@ -485,9 +480,93 @@ fn scene_plan_instance_block(block: SceneBlock, source_id: str, id: str, xform: 
     }
 }
 
-fn scene_plan_add_block_children(scene: SceneDoc, prefab: SceneBlock, inst_id: str, parent: SceneXform, mut plan: SceneRuntimePlan) {
-    for child in prefab.children {
-        if child.kind == .Properties { continue }
+fn scene_find_overrides_block(block: SceneBlock) -> Option<SceneBlock> {
+    for c in block.children {
+        if c.kind == .Overrides { return Option.Some { value: c.clone() } }
+    }
+    Option.None
+}
+
+fn scene_apply_child_overrides(child: SceneBlock, overrides: SceneBlock) -> SceneBlock {
+    let out = child.clone()
+    for p in overrides.props {
+        if scene_key_valid(p.key.clone()) {
+            let dot = 0u64
+            let i = 0u64
+            while i < p.key.len() {
+                if p.key.byte(i) == 46u8 { dot = i; break }
+                i += 1u64
+            }
+            if dot > 0u64 && dot + 1u64 < p.key.len() {
+                let child_id = p.key[0u64..dot].clone()
+                let prop_key = p.key[dot + 1u64..p.key.len()].clone()
+                if child_id == out.id {
+                    out = scene_block_set(out, prop_key, p.value.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scene_row_points(block: SceneBlock) -> Vec<math.Vec3> {
+    let pts: Vec<math.Vec3> = []
+    let from = scene_get_vec3(block.clone(), "from") ?? math.Vec3.ZERO
+    let to = scene_get_vec3(block.clone(), "to") ?? math.Vec3.ZERO
+    let spacing = scene_get_f32(block.clone(), "spacing") ?? 0.0f32
+    let delta = to.sub(from)
+    let length = delta.length()
+    if spacing <= 0.0f32 || length <= 0.000001f32 { return pts }
+    let dir = delta.scale(1.0f32 / length)
+    let count_raw = std.f32.floor(length / spacing)
+    let count = if count_raw > 4095.0f32 { 4096u64 } else { count_raw.to_u64() + 1u64 }
+    for k in 0..count {
+        let d = spacing * k.to_f32()
+        if d > length + 0.0001f32 { break }
+        pts.push(from.add(dir.scale(d)))
+    }
+    pts
+}
+
+fn scene_plan_row(scene: SceneDoc, block: SceneBlock, mut plan: SceneRuntimePlan) -> Result<(), SceneError> {
+    let pts = scene_row_points(block.clone())
+    let yaw = scene_get_f32(block.clone(), "yaw") ?? 0.0f32
+    let model = scene_get_ident(block.clone(), "model") ?? ""
+    let prefab_id = scene_get_ident(block.clone(), "prefab") ?? ""
+    if !prefab_id.is_empty() {
+        let pb = scene_find_block_in(scene.clone(), prefab_id.clone())
+        match pb {
+            .Some(prefab) => {
+                for k in 0..pts.len() {
+                    let inst_id = "${block.id}_${k + 1u64}"
+                    let xf = SceneXform { position: pts[k], yaw_deg: yaw, scale: 1.0f32 }
+                    scene_plan_add_block_children(scene.clone(), prefab.clone(), block.clone(), inst_id, xf, mut plan)
+                }
+            },
+            .None => {
+                return Result.Err { error: SceneError { file: "", line: block.pos.line, col: block.pos.col, kind: "reference", message: "row '${block.id}' references unknown prefab '${prefab_id}'", remedy: "declare prefab '${prefab_id}' or fix the id" } }
+            },
+        }
+    } else if !model.is_empty() {
+        for k in 0..pts.len() {
+            plan.instances.push(SceneInstancePlan {
+                id: "${block.id}_${k + 1u64}", source_id: block.id.clone(), model: model.clone(),
+                position: pts[k], yaw_deg: yaw, scale: 1.0f32, clip: "",
+                tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+            })
+        }
+    }
+    Result.Ok { value: () }
+}
+
+fn scene_plan_add_block_children(scene: SceneDoc, prefab: SceneBlock, instance: SceneBlock, inst_id: str, parent: SceneXform, mut plan: SceneRuntimePlan) {
+    let over_opt = scene_find_overrides_block(instance.clone())
+    for raw_child in prefab.children {
+        if raw_child.kind == .Properties || raw_child.kind == .Overrides { continue }
+        let child = match over_opt {
+            .Some(ov) => scene_apply_child_overrides(raw_child.clone(), ov.clone()),
+            .None => raw_child.clone(),
+        }
         let child_id = "${inst_id}.${child.id}"
         let local = scene_block_xform(child.clone())
         let world = scene_xform_mul(parent, local)
@@ -509,7 +588,7 @@ fn scene_plan_add_block_children(scene: SceneDoc, prefab: SceneBlock, inst_id: s
             .Collider => {
                 plan.colliders.push(scene_plan_collider(child, child_id, world))
             },
-            .Water | .Basin | .Model | .Prefab | .Group | .Camera | .Exception | .Ambient | .World | .Properties => {},
+            .Water | .Basin | .Model | .Prefab | .Group | .Camera | .Exception | .Ambient | .World | .Properties | .Terrain | .Row | .Overrides => {},
         }
     }
 }
@@ -544,7 +623,7 @@ pub fn scene_plan(scene: SceneDoc) -> Result<SceneRuntimePlan, SceneError> {
                             if prefab.kind != .Prefab {
                                 return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "'${blk.id}' references '${prefab_id}', which is not a prefab", remedy: "set prefab = <prefab id>" } }
                             }
-                            scene_plan_add_block_children(scene.clone(), prefab, blk.id.clone(), world, mut plan)
+                            scene_plan_add_block_children(scene.clone(), prefab, blk.clone(), blk.id.clone(), world, mut plan)
                         },
                         .None => {
                             return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "instance '${blk.id}' references unknown prefab '${prefab_id}'", remedy: "declare 'prefab ${prefab_id} { ... }' or fix the id" } }
@@ -577,6 +656,12 @@ pub fn scene_plan(scene: SceneDoc) -> Result<SceneRuntimePlan, SceneError> {
                 let world = scene_block_world_xform(scene.clone(), blk.clone(), 0u64)
                 plan.colliders.push(scene_plan_collider(blk.clone(), blk.id.clone(), world))
             },
+            .Row => {
+                match scene_plan_row(scene.clone(), blk.clone(), mut plan) {
+                    .Ok(_) => {},
+                    .Err(e) => return Result.Err { error: e },
+                }
+            },
             .Water => {
                 if scene_plan_water(blk.clone(), blk.id.clone()) is .Some(w) {
                     plan.waters.push(w)
@@ -592,10 +677,47 @@ pub fn scene_plan(scene: SceneDoc) -> Result<SceneRuntimePlan, SceneError> {
                     plan.cameras.push(c)
                 }
             },
-            .Ambient | .World | .Group | .Exception | .Properties => {},
+            .Ambient | .World | .Group | .Exception | .Properties | .Terrain | .Overrides => {},
         }
     }
     Result.Ok { value: plan }
+}
+
+
+/// Materializes every top-level row rule into ordinary instance blocks, with
+/// stable ids <row>_1, <row>_2, ... Generates the same plan as the rule.
+pub fn scene_expand_rows(scene: SceneDoc) -> Result<SceneDoc, SceneError> {
+    let out = scene.clone()
+    let blocks: Vec<SceneBlock> = []
+    for b in scene.blocks {
+        if b.kind != .Row {
+            blocks.push(b.clone())
+            continue
+        }
+        let pts = scene_row_points(b.clone())
+        let yaw = scene_get_f32(b.clone(), "yaw") ?? 0.0f32
+        let model = scene_get_ident(b.clone(), "model") ?? ""
+        let prefab = scene_get_ident(b.clone(), "prefab") ?? ""
+        if model.is_empty() && prefab.is_empty() {
+            return Result.Err { error: SceneError { file: "", line: b.pos.line, col: b.pos.col, kind: "reference", message: "row '${b.id}' has neither model nor prefab", remedy: "add model = <id> or prefab = <id>" } }
+        }
+        for k in 0..pts.len() {
+            let inst = scene_block_new(.Instance, "${b.id}_${k + 1u64}")
+            let mut_i = inst
+            if !model.is_empty() {
+                mut_i = scene_block_set(mut_i, "model", SceneValue.Ident(model.clone()))
+            } else {
+                mut_i = scene_block_set(mut_i, "prefab", SceneValue.Ident(prefab.clone()))
+            }
+            let xs: Vec<f32> = [pts[k].x, pts[k].y, pts[k].z]
+            mut_i = scene_block_set(mut_i, "position", SceneValue.Tuple(xs))
+            mut_i = scene_block_set(mut_i, "yaw", SceneValue.Float(yaw))
+            if k == 0u64 { mut_i.comments = b.comments.clone() }
+            blocks.push(move mut_i)
+        }
+    }
+    out.blocks = move blocks
+    Result.Ok { value: out }
 }
 
 /// Instance transform as the engine ModelTransform (yaw radians, tint color).
@@ -653,8 +775,8 @@ pub fn scene_camera_perspective(cam: SceneCameraPlan) -> Camera {
 /// Resolves a relative model path against the scene directory (forward
 /// slashes in the file; std.path.join handles the host separator).
 pub fn scene_resolve_path(base_dir: str, rel: str) -> str {
-    if base_dir.is_empty() { return rel.clone() }
-    std.path.join(base_dir, rel)
+    if base_dir.is_empty() { return std.path.normalize(rel.clone()) }
+    std.path.normalize(std.path.join(base_dir, rel))
 }
 
 /// Model files declared by the scene, path resolved against base_dir.

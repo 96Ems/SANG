@@ -85,6 +85,35 @@ pub fn scene_edit(mut h: SceneHistory, move op: SceneOp) -> Result<(), SceneErro
     }
 }
 
+/// Applies operations in order to a document. On error nothing is committed
+/// to the caller because a fresh copy is returned only on success.
+pub fn scene_apply_batch(doc: SceneDoc, ops: Vec<SceneOp>) -> Result<SceneDoc, SceneError> {
+    let next = doc.clone()
+    for op in ops {
+        let step = scene_apply(next, op.clone())
+        next = match move step {
+            .Ok(d) => d,
+            .Err(e) => return Result.Err { error: e },
+        }
+    }
+    Result.Ok { value: next }
+}
+
+/// Applies a batch of operations as one undoable history step.
+pub fn scene_edit_batch(mut h: SceneHistory, ops: Vec<SceneOp>) -> Result<(), SceneError> {
+    let res = scene_apply_batch(h.present.clone(), ops)
+    match move res {
+        .Ok(doc) => {
+            let before = h.present.clone()
+            h.past.push(move before)
+            h.future.clear()
+            h.present = move doc
+            Result.Ok { value: () }
+        },
+        .Err(e) => Result.Err { error: e },
+    }
+}
+
 fn scene_edit_err(kind: str, message: str, remedy: str) -> SceneError {
     SceneError { file: "", line: 1u64, col: 1u64, kind: kind.clone(), message: message.clone(), remedy: remedy.clone() }
 }
@@ -170,6 +199,46 @@ pub fn scene_block_unset_free(block: SceneBlock, key: str) -> (SceneBlock, bool)
     (out, removed)
 }
 
+fn scene_block_overrides_index(block: SceneBlock) -> u64 {
+    let i = 0u64
+    while i < block.children.len() {
+        if block.children[i].kind == .Overrides { return i }
+        i += 1u64
+    }
+    block.children.len()
+}
+
+/// Sets a named prefab override (key is child.property) in a nested block.
+pub fn scene_block_set_override(block: SceneBlock, key: str, value: SceneValue) -> SceneBlock {
+    let out = block.clone()
+    let i = scene_block_overrides_index(block)
+    if i >= out.children.len() {
+        let child = scene_block_new(.Overrides, "")
+        let child2 = scene_block_set(child, key, value)
+        out.children.push(move child2)
+    } else {
+        let child = out.children[i].clone()
+        let changed = scene_block_set(child, key, value)
+        out.children[i] = move changed
+    }
+    out
+}
+
+/// Removes a named prefab override; returns the new block and whether it existed.
+pub fn scene_block_unset_override(block: SceneBlock, key: str) -> (SceneBlock, bool) {
+    let out = block.clone()
+    let i = scene_block_overrides_index(block)
+    if i >= out.children.len() { return (out, false) }
+    let child = out.children[i].clone()
+    let (changed, removed) = scene_block_unset(child, key)
+    if changed.props.len() == 0u64 && changed.children.len() == 0u64 && changed.comments.len() == 0u64 && changed.end_comments.len() == 0u64 {
+        scene_vec_drop(mut out.children, i)
+    } else {
+        out.children[i] = move changed
+    }
+    (out, removed)
+}
+
 fn scene_kind_is_named(kind: SceneKind) -> bool {
     match kind {
         .Ambient => false,
@@ -187,6 +256,9 @@ fn scene_kind_is_named(kind: SceneKind) -> bool {
         .Basin => true,
         .Halo => true,
         .Exception => true,
+        .Terrain => true,
+        .Row => true,
+        .Overrides => false,
     }
 }
 
@@ -206,6 +278,9 @@ fn scene_kind_has_position(kind: SceneKind) -> bool {
         .Water => false,
         .Basin => false,
         .Exception => false,
+        .Terrain => false,
+        .Row => false,
+        .Overrides => false,
         .Properties => false,
     }
 }
@@ -226,6 +301,9 @@ fn scene_kind_has_yaw(kind: SceneKind) -> bool {
         .Basin => false,
         .Halo => false,
         .Exception => false,
+        .Terrain => false,
+        .Row => false,
+        .Overrides => false,
         .Properties => false,
     }
 }
@@ -431,7 +509,13 @@ pub fn scene_apply(doc: SceneDoc, move op: SceneOp) -> Result<SceneDoc, SceneErr
                 return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
             }
             let b = next.blocks[idx].clone()
-            if key.starts_with("properties.") {
+            if key.starts_with("overrides.") {
+                let ok_key = key[10u64..key.len()].clone()
+                if !scene_key_valid(ok_key.clone()) || !ok_key.contains(".") {
+                    return Result.Err { error: scene_edit_err("edit", "invalid override key '${ok_key}'", "use child.property, e.g. glow.intensity") }
+                }
+                next.blocks[idx] = scene_block_set_override(b, ok_key, value)
+            } else if key.starts_with("properties.") {
                 let free_key = key[11u64..key.len()].clone()
                 if !scene_ident_valid(free_key) {
                     return Result.Err { error: scene_edit_err("edit", "invalid property key '${free_key}'", "use letters, digits, '_' or '-', starting with a letter or '_'") }
@@ -451,7 +535,14 @@ pub fn scene_apply(doc: SceneDoc, move op: SceneOp) -> Result<SceneDoc, SceneErr
                 return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
             }
             let b = next.blocks[idx].clone()
-            if key.starts_with("properties.") {
+            if key.starts_with("overrides.") {
+                let ok_key = key[10u64..key.len()].clone()
+                let (changed, removed) = scene_block_unset_override(b, ok_key)
+                if !removed {
+                    return Result.Err { error: scene_edit_err("edit", "override '${key}' not found on '${id}'", "list overrides in the scene file") }
+                }
+                next.blocks[idx] = move changed
+            } else if key.starts_with("properties.") {
                 let free_key = key[11u64..key.len()].clone()
                 let (changed, removed) = scene_block_unset_free(b, free_key)
                 if !removed {

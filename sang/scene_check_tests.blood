@@ -115,18 +115,23 @@ test "scene check: halo without light and light without fixture" {
     }
 }
 
-test "scene check: water above ground must be retained by a basin" {
+test "scene check: water stays under its basin rim" {
     provide { std.sys.SystemFs } {
-        let water = "format 1\n\nwater pond {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  level = 0.4\n}\n"
-        let r = check_text(water)
+        let water = "format 1\n\nbasin bed {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  rim = 0.5\n}\n\nwater pond {\n  level = LVAL\n  basin = bed\n}\n"
+        assert clean_report(check_text(water.replace("LVAL", "0.4")))
+        let r = check_text(water.replace("LVAL", "0.6"))
         assert has_rule(r, "water_unretained")
         assert r.errors == 1u64
-        let with_basin = "${water}\nbasin bed {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  rim = 0.5\n}\n"
-        assert clean_report(check_text(with_basin))
-        let low_basin = "${water}\nbasin bed {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  rim = 0.2\n}\n"
-        assert has_rule(check_text(low_basin), "water_unretained")
-        let below = water.replace("level = 0.4", "level = -0.2")
-        assert clean_report(check_text(below))
+        let edge = check_text(water.replace("LVAL", "0.5"))
+        assert has_rule(edge, "water_unretained")
+        let old_shape = "format 1\n\nwater pond {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  level = 0.4\n}\n"
+        assert has_rule(check_text(old_shape), "invalid_property")
+        let no_basin = "format 1\n\nwater pond {\n  level = 0.4\n}\n"
+        assert has_rule(check_text(no_basin), "invalid_property")
+        let bad_basin = "format 1\n\nwater pond {\n  level = 0.4\n  basin = nope\n}\n"
+        assert has_rule(check_text(bad_basin), "unknown_reference")
+        let with_terrain = "format 1\n\nterrain landform {\n  note = \"reserved relief\"\n}\n\nbasin bed {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  rim = 0.5\n  terrain = landform\n}\n\nwater pond {\n  level = 0.4\n  basin = bed\n}\n"
+        assert clean_report(check_text(with_terrain))
     }
 }
 
@@ -197,5 +202,119 @@ test "scene check: street scene round-trips and passes clean" {
         assert r.lights == 7u64
         assert r.triangles == 21040u64
         assert r.exceptions_used >= 2u64
+    }
+}
+test "scene check: prefab overrides resolve and orphan overrides are fixed" {
+    provide { std.sys.SystemFs } {
+        let base = "format 1\n\nmodel box {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nprefab kit {\n  instance body {\n    model = box\n  }\n  light glow {\n    type = point\n    position = (0.0, 3.0, 0.0)\n    color = (1.0, 0.5, 0.25)\n    intensity = 5.0\n    range = 7.0\n  }\n  halo shine {\n    position = (0.0, 3.0, 0.0)\n    size = (0.3, 0.3)\n    color = (1.0, 1.0, 1.0)\n    alpha = 0.2\n  }\n}\n\ninstance lamp {\n  prefab = kit\n  position = (0.0, 0.0, 0.0)\n  overrides {\n    glow.intensity = 9.0\n    ghost.intensity = 2.0\n  }\n}\n"
+        let r = check_text(base)
+        assert has_rule(r, "prefab_override_orphan")
+        let ops = scene_check_fix_ops(r.clone())
+        assert ops.len() == 1u64
+        let parsed = scene_parse(base)
+        let doc = match move parsed { .Ok(d) => d, .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } } }
+        let h = scene_history_new(doc)
+        let edited = scene_edit_batch(mut h, ops)
+        assert edited.is_ok()
+        let r2 = scene_check(h.present.clone(), "")
+        assert r2.errors == 0u64 && r2.warnings == 0u64
+        let plan = match scene_plan(h.present.clone()) { .Ok(p) => p, .Err(_) => { assert false; SceneRuntimePlan { ambient: scene_ambient_default(), world: scene_world_default(), models: [], cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [] } } }
+        assert plan.lights.len() == 1u64
+        assert plan.lights[0u64].intensity == 9.0f32
+        assert scene_undo(mut h)
+        assert scene_write(h.present.clone()) == base
+        let ok_override = "format 1\n\nmodel box {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nprefab kit {\n  instance body {\n    model = box\n  }\n}\n\ninstance one {\n  prefab = kit\n  overrides {\n    body.yaw = 45.0\n  }\n}\n"
+        assert clean_report(check_text(ok_override))
+    }
+}
+
+test "scene check: row rule expands to ordinary objects" {
+    provide { std.sys.SystemFs } {
+        let row = "format 1\n\nmodel wall {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nrow fence {\n  model = wall\n  from = (0.0, 0.0, 0.0)\n  to = (12.0, 0.0, 0.0)\n  spacing = 12.0\n}\n"
+        let r = check_text(row)
+        assert clean_report(r)
+        assert r.triangles == 1656u64
+        let parsed = scene_parse(row)
+        let doc = match move parsed { .Ok(d) => d, .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } } }
+        let expanded_res = scene_expand_rows(doc.clone())
+        let expanded = match move expanded_res { .Ok(d) => d, .Err(_) => { assert false; doc.clone() } }
+        assert expanded.blocks.len() == 3u64
+        let p1 = match scene_plan(doc) { .Ok(p) => p, .Err(_) => { assert false; SceneRuntimePlan { ambient: scene_ambient_default(), world: scene_world_default(), models: [], cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [] } } }
+        let p2 = match scene_plan(expanded) { .Ok(p) => p, .Err(_) => { assert false; p1.clone() } }
+        assert p1.instances.len() == 2u64
+        assert p2.instances.len() == 2u64
+        assert p1.instances[0u64].id == "fence_1"
+        assert p2.instances[0u64].id == "fence_1"
+        assert std.f32.abs(p2.instances[1u64].position.x - 12.0f32) < 0.001f32
+        let bad_spacing = "format 1\n\nmodel wall {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nrow fence {\n  model = wall\n  from = (0.0, 0.0, 0.0)\n  to = (12.0, 0.0, 0.0)\n  spacing = 0.0\n}\n"
+        assert has_rule(check_text(bad_spacing), "invalid_property")
+        let prefab_row = "format 1\n\nmodel wall {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nprefab post {\n  instance body {\n    model = wall\n  }\n}\n\nrow posts {\n  prefab = post\n  from = (0.0, 0.0, 0.0)\n  to = (0.0, 0.0, 20.0)\n  spacing = 10.0\n}\n"
+        let rp = check_text(prefab_row)
+        assert rp.errors == 0u64 && rp.warnings == 0u64
+        assert rp.triangles == 2484u64
+    }
+}
+
+test "scene check: repairs apply through reversible operations and undo restores bytes" {
+    provide { std.sys.SystemFs } {
+        let broken = "# broken for repair test\nformat 1\n\nmodel wall {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nmodel rig {\n  path = \"assets/models/cyborg-rig.glb\"\n}\n\nbasin bed {\n  min = (-1.0, -1.0)\n  size = (2.0, 2.0)\n  rim = 0.5\n}\n\nwater pond {\n  level = 0.6\n  basin = bed\n}\n\ninstance floaty {\n  model = wall\n  position = (0.0, 0.5, 0.0)\n}\n\ninstance sunk {\n  model = wall\n  position = (10.0, -0.3, 0.0)\n}\n\ninstance big {\n  model = wall\n  position = (20.0, 0.0, 0.0)\n  scale = 20.0\n}\n\ninstance actor {\n  model = rig\n  position = (0.0, 0.0, 10.0)\n  clip = \"dance\"\n}\n\ninstance faraway {\n  model = wall\n  position = (100.0, 0.0, 0.0)\n}\n\ninstance ov_a {\n  model = wall\n  position = (40.0, 0.0, 0.0)\n}\n\ninstance ov_b {\n  model = wall\n  position = (41.0, 0.0, 0.0)\n}\n\nhalo ghost {\n  position = (0.0, 5.0, 5.0)\n  size = (0.4, 0.4)\n  color = (1.0, 1.0, 1.0)\n  alpha = 0.2\n}\n\nlight solo {\n  type = point\n  position = (30.0, 2.0, 30.0)\n  color = (1.0, 0.8, 0.5)\n  intensity = 5.0\n  range = 6.0\n}\n"
+        let parsed = scene_parse(broken)
+        let doc = match move parsed { .Ok(d) => d, .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } } }
+        let report = scene_check(doc.clone(), "")
+        assert has_rule(report.clone(), "floating_object")
+        assert has_rule(report.clone(), "sunk_object")
+        assert has_rule(report.clone(), "suspicious_scale")
+        assert has_rule(report.clone(), "clip_missing")
+        assert has_rule(report.clone(), "outside_world")
+        assert has_rule(report.clone(), "overlap")
+        assert has_rule(report.clone(), "halo_without_light")
+        assert has_rule(report.clone(), "light_without_fixture")
+        assert has_rule(report.clone(), "water_unretained")
+        let ops = scene_check_fix_ops(report.clone())
+        assert ops.len() >= 9u64
+        let h = scene_history_new(doc)
+        let applied = scene_edit_batch(mut h, ops)
+        assert applied.is_ok()
+        let after = scene_check(h.present.clone(), "")
+        assert clean_report(after)
+        assert scene_undo(mut h)
+        assert scene_write(h.present.clone()) == broken
+        assert scene_redo(mut h)
+        let after2 = scene_check(h.present.clone(), "")
+        assert clean_report(after2)
+    }
+}
+
+test "scene check: 20 deliberately broken scenes are all detected" {
+    provide { std.sys.SystemFs } {
+        let names: [str; 20] = [
+            "01_missing_model.scene", "02_invalid_model.scene", "03_missing_clip.scene",
+            "04_unknown_reference.scene", "05_duplicate_id.scene", "06_invalid_property.scene",
+            "07_bad_type.scene", "08_bad_exception.scene", "09_orphan_override.scene",
+            "10_floating.scene", "11_sunk.scene", "12_overlap.scene",
+            "13_halo_no_light.scene", "14_light_no_fixture.scene", "15_water_above_rim.scene",
+            "16_suspicious_scale.scene", "17_outside_world.scene", "18_triangle_budget.scene",
+            "19_light_budget.scene", "20_row_bad_spacing.scene",
+        ]
+        let rules: [str; 20] = [
+            "model_missing", "model_invalid", "clip_missing",
+            "unknown_reference", "duplicate_id", "invalid_property",
+            "invalid_property", "invalid_exception", "prefab_override_orphan",
+            "floating_object", "sunk_object", "overlap",
+            "halo_without_light", "light_without_fixture", "water_unretained",
+            "suspicious_scale", "outside_world", "triangle_budget",
+            "light_budget", "invalid_property",
+        ]
+        for i in 0..20u64 {
+            let path = "examples/scenes/broken/${names[i]}"
+            let loaded = scene_load_file(path.clone())
+            let doc = match move loaded {
+                .Ok(d) => d,
+                .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+            }
+            let r = scene_check(doc, "examples/scenes/broken")
+            assert r.findings.len() > 0u64
+            assert has_rule(r, rules[i].clone())
+        }
     }
 }

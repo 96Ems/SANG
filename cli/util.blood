@@ -1,0 +1,268 @@
+namespace sang_cli
+
+// ============================================================================
+// sang_cli::util — output helpers, stable JSON encoding, path and error
+// formatting. All machine output is one JSON object on stdout; human text
+// goes to stdout for results and stderr for errors.
+// ============================================================================
+
+pub const CLI_SCHEMA_VERSION: u64 = 1u64
+
+pub fn cli_out(text: str) needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn cli_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn cli_json_push_escaped(mut out: str, text: str) {
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 34u8 { out.push("\\\"") } else if c == 92u8 { out.push("\\\\") } else if c == 10u8 { out.push("\\n") } else if c == 13u8 { out.push("\\r") } else if c == 9u8 { out.push("\\t") } else if c < 32u8 {
+            out.push("?")
+        } else {
+            let start = i
+            i += 1u64
+            while i < text.len() {
+                let d = text.byte(i)
+                if d == 34u8 || d == 92u8 || d < 32u8 { break }
+                i += 1u64
+            }
+            out.push(text[start..i])
+            continue
+        }
+        i += 1u64
+    }
+}
+
+pub fn cli_json_str(text: str) -> str {
+    let out: str = "\""
+    cli_json_push_escaped(mut out, text)
+    out.push("\"")
+    out
+}
+
+pub fn cli_json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn cli_value_json(v: sang.SceneValue) -> str {
+    match v {
+        .Float(x) => "${x}",
+        .Bool(b) => cli_json_bool(b),
+        .Ident(s) => cli_json_str(s),
+        .Text(s) => cli_json_str(s),
+        .Tuple(xs) => {
+            let out: str = "["
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push("${xs[i]}")
+            }
+            out.push("]")
+            out
+        },
+        .List(xs) => {
+            let out: str = "["
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(cli_value_json(xs[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+pub fn cli_prop_json(p: sang.SceneProp) -> str {
+    let out: str = "{\"key\": "
+    out.push(cli_json_str(p.key.clone()))
+    out.push(", \"value\": ")
+    out.push(cli_value_json(p.value.clone()))
+    out.push("}")
+    out
+}
+
+pub fn cli_block_json(b: sang.SceneBlock) -> str {
+    let out: str = "{\"kind\": "
+    out.push(cli_json_str(sang.scene_kind_name(b.kind)))
+    out.push(", \"id\": ")
+    out.push(cli_json_str(b.id.clone()))
+    out.push(", \"line\": ${b.pos.line}, \"col\": ${b.pos.col}, \"props\": [")
+    for i in 0..b.props.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(cli_prop_json(b.props[i].clone()))
+    }
+    out.push("]")
+    if b.children.len() > 0u64 {
+        out.push(", \"children\": [")
+        for i in 0..b.children.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(cli_block_json(b.children[i].clone()))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn cli_op_json(op: sang.SceneOp) -> str {
+    match op {
+        .Add { block } => {
+            let out: str = "{\"op\": \"add\", \"block\": "
+            out.push(cli_block_json(block))
+            out.push("}")
+            out
+        },
+        .Remove { id } => "{\"op\": \"remove\", \"id\": ${cli_json_str(id)}}",
+        .Move { id, dx, dy, dz } => "{\"op\": \"move\", \"id\": ${cli_json_str(id)}, \"dx\": ${dx}, \"dy\": ${dy}, \"dz\": ${dz}}",
+        .MoveTo { id, x, y, z } => "{\"op\": \"move_to\", \"id\": ${cli_json_str(id)}, \"x\": ${x}, \"y\": ${y}, \"z\": ${z}}",
+        .Rotate { id, delta_deg } => "{\"op\": \"rotate\", \"id\": ${cli_json_str(id)}, \"delta_deg\": ${delta_deg}}",
+        .Scale { id, scale } => "{\"op\": \"scale\", \"id\": ${cli_json_str(id)}, \"scale\": ${scale}}",
+        .Duplicate { id, new_id } => "{\"op\": \"duplicate\", \"id\": ${cli_json_str(id)}, \"new_id\": ${cli_json_str(new_id)}}",
+        .SetProperty { id, key, value } => "{\"op\": \"set\", \"id\": ${cli_json_str(id)}, \"key\": ${cli_json_str(key)}, \"value\": ${cli_value_json(value)}}",
+        .UnsetProperty { id, key } => "{\"op\": \"unset\", \"id\": ${cli_json_str(id)}, \"key\": ${cli_json_str(key)}}",
+    }
+}
+
+pub fn cli_ops_json(ops: Vec<sang.SceneOp>) -> str {
+    let out: str = "["
+    for i in 0..ops.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(cli_op_json(ops[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+pub fn cli_op_human(op: sang.SceneOp) -> str {
+    match op {
+        .Add { block } => "add ${sang.scene_kind_name(block.kind)} ${block.id}",
+        .Remove { id } => "remove ${id}",
+        .Move { id, dx, dy, dz } => "move ${id} (${dx}, ${dy}, ${dz})",
+        .MoveTo { id, x, y, z } => "move ${id} to (${x}, ${y}, ${z})",
+        .Rotate { id, delta_deg } => "rotate ${id} by ${delta_deg} deg",
+        .Scale { id, scale } => "set scale of ${id} to ${scale}",
+        .Duplicate { id, new_id } => "duplicate ${id} as ${new_id}",
+        .SetProperty { id, key, value } => "set ${id}.${key} = ${cli_value_human(value)}",
+        .UnsetProperty { id, key } => "unset ${id}.${key}",
+    }
+}
+
+pub fn cli_value_human(v: sang.SceneValue) -> str {
+    match v {
+        .Float(x) => "${x}",
+        .Bool(b) => cli_json_bool(b),
+        .Ident(s) => s.clone(),
+        .Text(s) => "\"${s}\"",
+        .Tuple(xs) => {
+            let out: str = "("
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push("${xs[i]}")
+            }
+            out.push(")")
+            out
+        },
+        .List(xs) => {
+            let out: str = "["
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(cli_value_human(xs[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+pub fn cli_diag_json(d: sang.SceneDiagnostic, file: str) -> str {
+    let out: str = "{\"at\": "
+    let at = "${file}:${d.line}:${d.col}"
+    out.push(cli_json_str(at))
+    out.push(", \"line\": ${d.line}, \"col\": ${d.col}, \"rule\": ")
+    out.push(cli_json_str(d.rule.clone()))
+    out.push(", \"level\": ")
+    out.push(cli_json_str(d.level.clone()))
+    out.push(", \"target\": ")
+    out.push(cli_json_str(d.target.clone()))
+    out.push(", \"message\": ")
+    out.push(cli_json_str(d.message.clone()))
+    out.push(", \"remedy\": ")
+    out.push(cli_json_str(d.remedy.clone()))
+    out.push(", \"fix\": ")
+    out.push(cli_ops_json(d.fix))
+    out.push("}")
+    out
+}
+
+pub fn cli_diags_json(findings: Vec<sang.SceneDiagnostic>, file: str) -> str {
+    let out: str = "["
+    for i in 0..findings.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(cli_diag_json(findings[i].clone(), file.clone()))
+    }
+    out.push("]")
+    out
+}
+
+pub fn cli_error_json(command: str, code: u8, kind: str, file: str, line: u64, col: u64, message: str, remedy: str) -> str {
+    let out: str = "{\"schema_version\": ${CLI_SCHEMA_VERSION}, \"ok\": false, \"command\": "
+    out.push(cli_json_str(command))
+    out.push(", \"code\": ${code}, \"error\": {\"kind\": ")
+    out.push(cli_json_str(kind))
+    out.push(", \"at\": ")
+    out.push(cli_json_str("${file}:${line}:${col}"))
+    out.push(", \"file\": ")
+    out.push(cli_json_str(file))
+    out.push(", \"line\": ${line}, \"col\": ${col}, \"message\": ")
+    out.push(cli_json_str(message))
+    out.push(", \"remedy\": ")
+    out.push(cli_json_str(remedy))
+    out.push("}}")
+    out
+}
+
+pub fn cli_scene_error_json(command: str, code: u8, e: sang.SceneError, fallback_file: str) -> str {
+    let file = if !e.file.is_empty() { e.file } else { fallback_file }
+    cli_error_json(command, code, e.kind, file, e.line, e.col, e.message, e.remedy)
+}
+
+pub fn cli_scene_base_dir(path: str) -> str {
+    let p = std.path.parent(path.clone()) ?? ""
+    if p == "." { return "" }
+    p
+}
+
+pub fn cli_parse_f32(s: str) -> Option<f32> {
+    let v: f64 = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return Option.None }
+    let x = v.to_f32()
+    if !std.f32.is_finite(x) { return Option.None }
+    Option.Some { value: x }
+}
+
+pub fn cli_parse_u64(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+}
+
+pub fn cli_path_join(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    std.path.join(base, child)
+}
+
+pub fn cli_forward_slashes(path: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    let start = 0u64
+    while i < path.len() {
+        if path.byte(i) == 92u8 {
+            out.push(path[start..i])
+            out.push("/")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(path[start..path.len()])
+    out
+}

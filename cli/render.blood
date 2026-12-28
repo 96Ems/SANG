@@ -1,0 +1,235 @@
+namespace sang_cli
+
+// ============================================================================
+// sang_cli::render — headless PNG render of a scene file through the public
+// SANG library (ambient, camera, lights, halos, static instances). No window
+// opens; works on a machine without a display.
+// ============================================================================
+
+fn render_out(text: str) needs { std.sys.Stdio } {
+    cli_out(text)
+}
+
+fn render_present_clear(mut sh: ui.Window, clear: math.Vec3) needs { ui.WindowHost, sang.GpuHost } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_view_proj(math.Mat4.IDENTITY)
+    sang.gpu_set_clear_color(clear.x, clear.y, clear.z, 1.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+}
+
+fn render_configure_ambient(amb: sang.SceneAmbient, cam: sang.SceneCameraPlan, ortho: bool) needs { sang.GpuHost } {
+    sang.gpu_cull_set_enabled(true)
+    sang.gpu_hdr_set_enabled(true)
+    sang.gpu_env_set_enabled(true)
+    sang.gpu_env_set_colors(amb.sky_color, amb.horizon_color, amb.ground_color, amb.env_intensity)
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    sang.gpu_env_set_view_directional(true)
+    sang.gpu_env_set_view_dir(to_eye)
+    sang.gpu_env_set_neon_enabled(false)
+    if amb.wetness > 0.0f32 {
+        sang.gpu_env_set_wet_enabled(true)
+        sang.gpu_env_set_wetness(amb.wetness)
+    }
+    if amb.reflections > 0.0f32 {
+        sang.gpu_env_set_reflections(amb.reflections)
+    }
+    sang.gpu_env_set_fog_enabled(amb.fog)
+    if amb.fog {
+        sang.gpu_env_set_fog_color(amb.fog_color, amb.fog_density)
+        sang.gpu_env_set_fog_span(amb.fog_near, amb.fog_far)
+        sang.gpu_env_set_fog_height(amb.fog_height_base, amb.fog_height_scale)
+        sang.gpu_env_set_fog_focus(cam.target)
+        sang.gpu_env_set_fog_ortho(ortho)
+    }
+    sang.gpu_post_set_filmic(true)
+    sang.gpu_post_set_fxaa_enabled(true)
+    sang.gpu_post_set_fxaa(0.05f32, 0.25f32)
+    sang.gpu_hdr_set_light_radius(0.75f32)
+    sang.gpu_bloom_set_enabled(amb.bloom)
+    if amb.bloom {
+        sang.gpu_bloom_set_quality(sang.BLOOM_QUALITY_PYRAMID)
+        sang.gpu_bloom_set_pyramid_radius(1.1f32)
+        sang.gpu_bloom_set_params(amb.bloom_threshold, amb.bloom_knee, amb.bloom_intensity)
+    }
+    sang.gpu_fx_set_orthographic(ortho)
+    sang.gpu_fx_set_soft_distance(0.6f32)
+    sang.gpu_fx_set_decal_offset(0.02f32)
+    sang.gpu_fx_set_cutout_enabled(false)
+    sang.gpu_fx_set_silhouette_enabled(false)
+}
+
+fn render_camera_find(plan: sang.SceneRuntimePlan, want: str) -> Option<sang.SceneCameraPlan> {
+    if !want.is_empty() {
+        for c in plan.cameras {
+            if c.id == want { return Option.Some { value: c.clone() } }
+        }
+        return Option.None
+    }
+    if plan.cameras.len() == 1u64 { return Option.Some { value: plan.cameras[0u64].clone() } }
+    Option.None
+}
+
+fn render_emit_error(json: bool, command: str, code: u8, kind: str, file: str, line: u64, col: u64, message: str, remedy: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        cli_out(cli_error_json(command, code, kind, file, line, col, message, remedy))
+        cli_out("\n")
+    } else {
+        cli_err("${file}:${line}:${col}: ${kind}: ${message} (fix: ${remedy})")
+    }
+    code
+}
+
+pub fn cmd_scene_render(scene_path: str, out_png: str, cam_id: str, width: u64, height: u64, json: bool) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    if width < 64u64 || height < 64u64 {
+        return render_emit_error(json, "scene.render", 2u8, "usage", scene_path.clone(), 1u64, 1u64, "render width and height must be at least 64", "pass --width 1280 --height 720")
+    }
+    let loaded_doc = sang.scene_load_file(scene_path.clone())
+    let doc = match move loaded_doc {
+        .Ok(d) => d,
+        .Err(e) => {
+            if json { cli_out(cli_scene_error_json("scene.render", 4u8, e.clone(), scene_path.clone())); cli_out("\n") } else { cli_err(sang.scene_error_format(e, scene_path.clone())) }
+            return 4u8
+        },
+    }
+    let plan_res = sang.scene_plan(doc.clone())
+    let plan = match move plan_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            if json { cli_out(cli_scene_error_json("scene.render", 4u8, e.clone(), scene_path.clone())); cli_out("\n") } else { cli_err(sang.scene_error_format(e, scene_path.clone())) }
+            return 4u8
+        },
+    }
+    if plan.cameras.len() == 0u64 {
+        return render_emit_error(json, "scene.render", 4u8, "render", scene_path.clone(), 1u64, 1u64, "scene has no camera", "add 'camera main { projection = ortho eye = (...) target = (...) half_height = ... }'")
+    }
+    let cam_opt = render_camera_find(plan.clone(), cam_id.clone())
+    let cam = match move cam_opt {
+        .Some(c) => c,
+        .None => {
+            if !cam_id.is_empty() {
+                return render_emit_error(json, "scene.render", 3u8, "not_found", scene_path.clone(), 1u64, 1u64, "camera '${cam_id}' not found", "use one of the camera ids in the scene")
+            }
+            return render_emit_error(json, "scene.render", 2u8, "usage", scene_path.clone(), 1u64, 1u64, "scene has several cameras", "choose one with --camera <id>")
+        },
+    }
+    let base_dir = cli_scene_base_dir(scene_path.clone())
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let sh = ui.Window.open(wf, hf, "sang scene", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, "headless window refused", "check the graphics driver and wgpu-native installation")
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, "GPU attach refused (error ${sang.gpu_last_error()})", "check the Vulkan driver and wgpu-native installation")
+    }
+    defer sang.gpu_detach()
+    render_present_clear(mut sh, plan.ambient.clear_color)
+    let models_res = sang.scene_load_models_sync(doc.clone(), base_dir.clone())
+    let loaded = match move models_res {
+        .Ok(m) => m,
+        .Err(msg) => return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the model files referenced by the scene")
+    }
+    defer sang.scene_loaded_models_free(loaded)
+
+    let is_ortho = cam.projection == .Ortho
+    let env = plan.ambient.clone()
+    render_configure_ambient(env.clone(), cam.clone(), is_ortho)
+    if env.shadows {
+        sang.gpu_shadow_set_enabled(true)
+        sang.gpu_shadow_set_size(env.shadow_size)
+        sang.gpu_shadow_set_mode(sang.GPU_SHADOW_MODE_PCF)
+    } else {
+        sang.gpu_shadow_set_enabled(false)
+    }
+    let gpu_lights: Vec<sang.GpuLight> = Vec.with_capacity<sang.GpuLight>(plan.lights.len())
+    let has_dir = false
+    let dir_idx = 0u64
+    for i in 0..plan.lights.len() {
+        let l = plan.lights[i].clone()
+        gpu_lights.push(sang.scene_light_gpu(l.clone()))
+        if l.light_type == .Directional && !has_dir {
+            has_dir = true
+            dir_idx = i
+        }
+    }
+    let caster_ok = env.shadows && has_dir
+    if env.shadows && !has_dir { sang.gpu_shadow_set_enabled(false) }
+
+    let halos: Vec<sang.FxSprite> = Vec.with_capacity<sang.FxSprite>(plan.halos.len())
+    for h in plan.halos { halos.push(sang.scene_halo_sprite(h.clone())) }
+
+    let frames = 2u64
+    for _ in 0..frames {
+        let vp = if is_ortho {
+            let oc = sang.scene_camera_ortho(cam.clone())
+            sang.gpu_begin_frame()
+            sang.gpu_set_camera_ortho(oc, wf, hf)
+            sang.ortho_view_projection(oc, wf, hf)
+        } else {
+            let pc = sang.scene_camera_perspective(cam.clone())
+            sang.gpu_begin_frame()
+            sang.gpu_set_camera(pc, wf, hf)
+            sang.view_projection(pc, wf, hf)
+        }
+        let inv_vp = match math.Mat4.try_inverse(vp) {
+            .Some(m) => m,
+            .None => math.Mat4.IDENTITY,
+        }
+        sang.gpu_hdr_set_inv_view_proj(inv_vp)
+        sang.gpu_hdr_set_clip_planes(cam.near, cam.far)
+        let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+        sang.gpu_fx_set_camera(to_eye, cam.near, cam.far)
+        if caster_ok {
+            sang.gpu_shadow_set_enabled(true)
+            sang.gpu_shadow_set_caster(dir_idx)
+            let dir_light = plan.lights[dir_idx].clone()
+            let span = std.num.max<f32>(22.0f32, cam.half_height * 3.0f32)
+            let light_vp = sang.gpu_shadow_light_vp(cam.target, dir_light.direction, span * 1.5f32, span, 0.5f32, span * 3.0f32)
+            sang.gpu_shadow_set_params(0.0025f32, 0.03f32, 0.5f32, span * 3.0f32)
+            sang.gpu_shadow_set_light_vp(light_vp)
+        }
+        let lights_ok = sang.gpu_hdr_set_lights(gpu_lights.view_of())
+        sang.gpu_hdr_set_ambient(env.ambient_color, env.ambient_intensity)
+        sang.gpu_hdr_set_exposure(env.exposure)
+        sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+        sang.gpu_env_set_rain(0.0f32, 0.0f32)
+        sang.gpu_set_clear_color(env.clear_color.x, env.clear_color.y, env.clear_color.z, 1.0f32)
+        sang.gpu_set_visual_time(0.0f32)
+        let mut_ok = lights_ok
+        if !sang.scene_submit_static(plan.clone(), loaded.clone()) { mut_ok = false }
+        if halos.len() > 0u64 {
+            if !sang.gpu_fx_submit_sprites(halos.view_of(), true) { mut_ok = false }
+        }
+        if !mut_ok {
+            return render_emit_error(json, "scene.render", 1u8, "gpu", scene_path.clone(), 1u64, 1u64, "scene submission refused (GPU error ${sang.gpu_last_error()})", "check the lights, instance count and GPU limits")
+        }
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    }
+    let err = sang.gpu_last_error()
+    if err != 0u64 {
+        return render_emit_error(json, "scene.render", 1u8, "gpu", scene_path.clone(), 1u64, 1u64, "GPU error ${err}", "check the scene budgets and driver")
+    }
+    if !ui.Window.screenshot(sh, out_png.clone()) {
+        return render_emit_error(json, "scene.render", 1u8, "io", scene_path.clone(), 1u64, 1u64, "PNG write failed (${out_png})", "check the output directory and permissions")
+    }
+    let st = sang.gpu_draw_stats()
+    if json {
+        let out: str = "{\"schema_version\": ${CLI_SCHEMA_VERSION}, \"ok\": true, \"command\": \"scene.render\", \"code\": 0, \"scene\": "
+        out.push(cli_json_str(scene_path.clone()))
+        out.push(", \"png\": ")
+        out.push(cli_json_str(out_png.clone()))
+        out.push(", \"width\": ${width}, \"height\": ${height}, \"camera\": ")
+        out.push(cli_json_str(cam.id.clone()))
+        out.push(", \"projection\": ")
+        out.push(cli_json_str(if is_ortho { "ortho" } else { "perspective" }))
+        out.push(", \"instances\": ${plan.instances.len()}, \"lights\": ${plan.lights.len()}, \"halos\": ${plan.halos.len()}, \"draws\": ${st.draws}, \"triangles\": ${st.indices / 3u64}}")
+        cli_out(out)
+        cli_out("\n")
+    } else {
+        cli_out("sang: rendered ${out_png} (${width}x${height}, camera ${cam.id}, instances ${plan.instances.len()}, lights ${plan.lights.len()}, triangles ${st.indices / 3u64})\n")
+    }
+    0u8
+}

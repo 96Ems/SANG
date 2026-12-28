@@ -133,6 +133,19 @@ env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --hei
 ./scripts/blood test --release street --show-output
 ```
 
+The street layout (models, instances, lights, camera, halos, groups, prefab,
+prefab overrides, exceptions) lives in [`examples/street/street.scene`](examples/street/street.scene);
+its animation logic stays in Blood. The scene format and check rules are in
+[docs/SCENES.md](docs/SCENES.md), the `sang` command reference in
+[docs/CLI.md](docs/CLI.md), and the API in
+[docs/api/scene.md](docs/api/scene.md).
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./out/sang scene check examples/street/street.scene
+./out/sang scene render examples/street/street.scene --out out/street-scene.png
+```
+
 See [examples/README.md](examples/README.md) for the command list and what
 the scene test checks, and [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
 for a complete guide from empty directory to animated model.
@@ -210,7 +223,8 @@ Known limits:
 ```
 sang/          the library package (namespace sang, no entry point)
 viewer/        demo viewer executable (namespace sang_viewer)
-docs/          documentation (API reference, guides)
+cli/           'sang' command-line application (namespace sang_cli)
+docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)
 scripts/       build, verification, and documentation scripts
 skills/        agent skill documentation
