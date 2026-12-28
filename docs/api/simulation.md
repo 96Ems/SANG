@@ -47,15 +47,27 @@ render(state)                          // then render
 clock = next.0
 ```
 
-## 2D XZ collisions — `collision.blood`
+## Unified static geometry world — `collision.blood` + `solids.blood`
 
-Pure CPU module (no GPU/UI dependency, no service): deterministic
-collisions in the XZ plane (Y-up) for the static world, circle entities
-and swept projectiles. Same inputs => same bits; every hit returns `t` in
-`[0, 1]`, smallest `t` first, ties broken by increasing index then circle
-before box. Normals point from the obstacle toward the moving circle
-(push direction). Overlaps/containment include contact (edges included);
-inverted boxes are explicitly normalized.
+Pure CPU module (no GPU/UI dependency, no service, no clock): one static
+`CollisionWorld` stores every collider in one `Vec` (stable id) and one
+bounded dense XZ grid (per-layer chained cell heads). A collider carries a
+shape (circle / vertical cylinder, exact XZ-aligned box, or yaw-oriented box),
+a vertical extent (`min_y..max_y`), a layer bit (`COLLIDER_LAYER_SIMULATION`
+or `COLLIDER_LAYER_VISUAL`) and a stable id. Two query families read the same
+storage: XZ queries in `collision.blood` (simulation layer by default, the
+game path) and 3D queries in `solids.blood` (sphere, capsule, ray, ground;
+visual layer by default). Layer-mask variants query any mask and return the
+global collider id.
+
+The 2D XZ path is **bit-for-bit identical** to the historical collision world:
+same formulas, grid cell size, cell traversal and tie-break (smallest `t`,
+then ascending layer index, then circle before box). Layers never renumber
+each other: XZ queries return simulation-layer indices (0, 1, ...), 3D queries
+return visual-layer indices (0, 1, ...), and `collider_count` /
+`collider_at` enumerate all colliders with their global stable id. An aligned
+box uses exact `min_x/min_z/max_x/max_z` arithmetic and never passes through
+`sin/cos` of a zero yaw.
 
 ```blood
 @derive(Copy)
@@ -67,7 +79,7 @@ pub struct CollisionAabb { pub min_x: f32, pub min_z: f32, pub max_x: f32, pub m
 @derive(Copy)
 pub struct CollisionHit {
     pub t: f32              // [0, 1] along the sweep/segment
-    pub index: u64          // stable collider index (0 for local tests)
+    pub index: u64          // layer index (legacy XZ/3D) or global id (layer variants)
     pub is_box: bool
     pub normal_x: f32       // push normal (unit)
     pub normal_z: f32
@@ -79,13 +91,32 @@ pub enum CollisionShape {
     Box { box: CollisionAabb }
 }
 
-pub struct CollisionWorld { /* bounded dense grid + Vec of colliders */ }
+@derive(Copy)
+pub enum ColliderShape {
+    Circle { circle: CollisionCircle }
+    AlignedBox { box: CollisionAabb }
+    OrientedBox { center_x: f32, center_z: f32, half_x: f32, half_z: f32, yaw: f32 }
+}
+
+@derive(Copy)
+pub struct Collider {
+    pub shape: ColliderShape
+    pub min_y: f32
+    pub max_y: f32
+    pub layer: u32
+    pub id: u64
+}
+
+pub struct CollisionWorld { /* one Vec<Collider> + one bounded dense grid */ }
 
 pub const COLLISION_GRID_CELLS: u64 = 128u64
 pub const COLLISION_GRID_MAX_CELLS: u64 = 256u64
 pub const COLLISION_RESOLVE_ITERATIONS: u64 = 8u64
 pub const COLLISION_MOVE_ITERATIONS: u64 = 8u64
 pub const COLLISION_TOUCH_EPS: f32 = 0.00001f32
+pub const COLLIDER_LAYER_SIMULATION: u32 = 1u32
+pub const COLLIDER_LAYER_VISUAL: u32 = 2u32
+pub const COLLIDER_LAYER_ALL: u32 = 3u32
 
 // Constructors / normalization
 pub fn collision_circle(x: f32, z: f32, radius: f32) -> CollisionCircle
@@ -117,26 +148,35 @@ pub fn resolve_circle_circle(x: f32, z: f32, radius: f32, obstacle: CollisionCir
 pub fn resolve_circle_aabb(x: f32, z: f32, radius: f32, box: CollisionAabb) -> (f32, f32)
 pub fn clamp_circle_to_aabb(x: f32, z: f32, radius: f32, bounds: CollisionAabb) -> (f32, f32)
 
-// Static world + bounded dense spatial grid
+// Static world + bounded dense spatial grid + layers
 pub fn collision_world_new(cell_size: f32) -> CollisionWorld
 pub fn collision_world_new_bounds(cell_size: f32, origin_x: f32, origin_z: f32, cells_x: u64, cells_z: u64) -> CollisionWorld
 pub fn add_circle(mut world: CollisionWorld, circle: CollisionCircle) -> u64
 pub fn add_box(mut world: CollisionWorld, box: CollisionAabb) -> u64
+pub fn add_collider(mut world: CollisionWorld, layer: u32, shape: ColliderShape, min_y: f32, max_y: f32) -> u64
 pub fn world_clear(mut world: CollisionWorld) -> ()
 pub fn world_count(world: CollisionWorld) -> u64
 pub fn collision_world_count(world: CollisionWorld) -> u64
+pub fn collider_count(world: CollisionWorld) -> u64
+pub fn collider_at(world: CollisionWorld, index: u64) -> Option<Collider>
 pub fn world_collider(world: CollisionWorld, index: u64) -> Option<CollisionShape>
 pub fn world_set_bounds(mut world: CollisionWorld, bounds: CollisionAabb) -> ()
 pub fn world_clear_bounds(mut world: CollisionWorld) -> ()
 pub fn query_circle(world: CollisionWorld, x: f32, z: f32, radius: f32) -> Vec<u64>
+pub fn query_circle_layer(world: CollisionWorld, mask: u32, x: f32, z: f32, radius: f32) -> Vec<u64>
 pub fn sweep_circle(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit>
 pub fn sweep_circle_world(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit>
+pub fn sweep_circle_layer(world: CollisionWorld, mask: u32, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit>
 pub fn raycast(world: CollisionWorld, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit>
+pub fn raycast_layer(world: CollisionWorld, mask: u32, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit>
 pub fn resolve_circle_world(world: CollisionWorld, x: f32, z: f32, radius: f32) -> (f32, f32)
+pub fn resolve_circle_world_layer(world: CollisionWorld, mask: u32, x: f32, z: f32, radius: f32) -> (f32, f32)
 pub fn move_circle(world: CollisionWorld, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> (f32, f32, bool)
+pub fn move_circle_layer(world: CollisionWorld, mask: u32, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> (f32, f32, bool)
 ```
 
-Example: world + buildings/rocks + entity movement + swept projectile:
+Example: world + buildings/rocks + entity movement + swept projectile +
+3D read API:
 
 ```blood
 let world = sang.collision_world_new(4.0f32) // 128x128 centered grid, [-256, 256)
@@ -163,24 +203,37 @@ match shot {
 
 // Sorted duplicate-free local candidates for a game radius/zone.
 let near = sang.query_circle(world, 0.0f32, 0.0f32, 6.0f32)
+
+// 3D consumer read API: count, then shape / pose / extent / layer / id.
+let total = sang.collider_count(world)
+let i = 0u64
+while i < total {
+    match sang.collider_at(world, i) {
+        .Some(c) => { let _ = c.id; let _ = c.layer; let _ = c.shape; let _ = c.min_y; let _ = c.max_y },
+        .None => {},
+    }
+    i += 1u64
+}
 ```
 
 - **Grid**: bounded dense `cells_x * cells_z` (default 128x128, max 256x256
   per side), integer cells, chained lists stored in `Vec`s (no HashMap).
-  `add_circle`/`add_box` insert the collider into all cells overlapped by
-  its AABB (a collider straddling multiple cells is therefore found
-  everywhere). Each insertion adds O(covered cells) nodes, memory size
-  bounded by collider count x covered cells. `query_circle` returns the
-  increasing-sorted duplicate-free indices of colliders in cells overlapped
-  by the circle's AABB (broad-phase, may include cell neighbors, no false
-  negatives). Out-of-grid coordinates are clamped to edge cells.
+  Each layer has its own cell head chain inside the same grid; `add_circle`
+  and `add_box` add simulation-layer colliders (vertical extent defaults to
+  0..0), `add_solid` / `add_collider(..., COLLIDER_LAYER_VISUAL, ...)` add
+  visual-layer colliders with explicit extent. Each insertion adds O(covered
+  cells) nodes, memory size bounded by collider count x covered cells.
+  `query_circle` returns the increasing-sorted duplicate-free simulation
+  indices; `query_circle_layer` returns global ids for any mask. Out-of-grid
+  coordinates are clamped to edge cells.
 - **Movement**: `move_circle` first de-penetrates via `resolve_circle_world`
   (iterative bounded to 8 iterations, clamped to bounds if
   `world_set_bounds`), then performs a continuous sweep of the remaining
   movement, removes the incoming component along the normal (sliding) and
   repeats at most 8 times. `move_circle(...).2` is `true` if there was
   contact, de-penetration or clamp. `resolve_circle_world` also pushes out
-  of obstacles but without swept sliding.
+  of obstacles but without swept sliding. The `_layer` variants take a
+  layer mask.
 - **Degenerate cases**: radius <= 0 or non-finite cleaned to 0; inverted
   box normalized; `dx = dz = 0` without overlap => `.None`, with overlap =>
   `t = 0`; initially penetrating contact => `t = 0`; tangential/grazing

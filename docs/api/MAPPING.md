@@ -1,6 +1,6 @@
 # API.md Section Mapping
 
-This document maps each section of the original French `docs/API.md`
+This document maps each section of the original French API document
 (2,382 lines, 176 KB) to its new location in the English documentation,
 proving no content was lost.
 

@@ -28,8 +28,9 @@ your game owns the main loop and the window.
   advancing time, preserving bit-exact replays.
 - **Reusable fixed clock** (`fixed_clock.blood`): `advance_fixed()` converts
   elapsed nanoseconds into bounded steps, independent of UI timers.
-- **2D collisions** (`collision.blood`): circle/AABB tests, ray casts,
-  spatial hashing on the XZ plane.
+- **Static geometry world** (`collision.blood`, `solids.blood`): one bounded
+  dense grid and collider store with simulation (XZ) and visual (3D) layers;
+  circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries.
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.
@@ -146,6 +147,22 @@ env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --hei
 ./scripts/blood test --release street --show-output
 ```
 
+The street layout (materials, wet ground and puddles, shapes, environment
+cards, models, instances, lights, camera, halos, groups, prefab, prefab
+overrides, exceptions) lives in [`examples/street/street.scene`](examples/street/street.scene);
+its animation logic stays in Blood and shares the single `sang.scene_render_*`
+render path with the CLI (`examples/street --frozen` matches `sang scene
+render` byte for byte). The scene format and check rules are in
+[docs/SCENES.md](docs/SCENES.md), the `sang` command reference in
+[docs/CLI.md](docs/CLI.md), and the API in
+[docs/api/scene.md](docs/api/scene.md).
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./out/sang scene check examples/street/street.scene
+./out/sang scene render examples/street/street.scene --out out/street-scene.png
+```
+
 See [examples/README.md](examples/README.md) for the command list and what
 the scene test checks, and [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
 for a complete guide from empty directory to animated model.
@@ -223,7 +240,8 @@ Known limits:
 ```
 sang/          the library package (namespace sang, no entry point)
 viewer/        demo viewer executable (namespace sang_viewer)
-docs/          documentation (API reference, guides)
+cli/           'sang' command-line application (namespace sang_cli)
+docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)
 scripts/       build, verification, and documentation scripts
 skills/        agent skill documentation

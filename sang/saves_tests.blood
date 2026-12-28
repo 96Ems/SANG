@@ -1,0 +1,315 @@
+/// Tests of SANG save files: envelope round trip, corruption detection,
+/// explicit migration, backup fallback, save folders with accents and
+/// spaces, and writes cut at every byte.
+namespace sang
+
+priv fn sv_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sv_no_migrate(_v: u32, _p: [u8]) -> Option<Vec<u8>> {
+    .None
+}
+
+priv fn sv_migrate_v1(v: u32, p: [u8]) -> Option<Vec<u8>> {
+    if v != 1u32 {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(p)
+    b.push_byte(255u8)
+    .Some(b.into_vec())
+}
+
+priv fn sv_code_of(e: SaveError) -> u64 {
+    match e {
+        .BadMagic => 1u64,
+        .Truncated => 2u64,
+        .BadLength { .. } => 3u64,
+        .Corrupt => 4u64,
+        .BadFormat { .. } => 5u64,
+        .NoMigration { .. } => 6u64,
+    }
+}
+
+priv fn sv_decode_code(bytes: std.bytes.Bytes, current: u32) -> u64 {
+    try {
+        let _ = save_decode(bytes, current, sv_no_migrate)?
+        0u64
+    } catch {
+        e => sv_code_of(e),
+    }
+}
+
+/// Reads with the backup fallback and answers 0 on success, 1 on an io
+/// error, 2 on a save error. The expected failures are named so no arm
+/// drops one silently.
+priv fn sv_read_code(path: str, current: u32) -> u64 needs { std.sys.Fs } {
+    try {
+        let _ = save_read(path, current, sv_no_migrate)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+        SaveError.BadMagic | SaveError.Truncated | SaveError.BadLength { .. } | SaveError.Corrupt | SaveError.BadFormat { .. } | SaveError.NoMigration { .. } => 2u64,
+    }
+}
+
+/// Writes and answers 0 on success, 1 on an io error.
+priv fn sv_write_code(path: str, version: u32, payload: [u8]) -> u64 needs { std.sys.Fs } {
+    try {
+        save_write(path, version, payload)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+/// Runs the real-filesystem round trip and always consumes the TempDir,
+/// on success and on error; answers 0 on success, 1 on an io error, 2 on
+/// a save error.
+priv fn sv_real_round_trip(move td: std.r#test.TempDir) -> u64 needs { std.sys.Fs } {
+    let code = try {
+        let root = td.path()
+        let dir = "${root}/Données Été"
+        let loc = SaveLocation { dir: "${dir}/Mon Jeu Été", windows: false }
+        save_ensure_dir(loc)?
+        let path = loc.path("slot 1")
+        let p = std.bytes.of_str("réel été")
+        save_write(path, 3u32, p.view_of())?
+        let r = save_read(path, 3u32, sv_no_migrate)?
+        assert !r.recovered
+        assert r.version == 3u32
+        assert sv_bytes_eq(r.payload.view_of(), p.view_of())
+        td.close_quiet()
+        0u64
+    } catch {
+        std.sys.IoError { .. } => {
+            td.close_quiet()
+            1u64
+        },
+        SaveError.BadMagic | SaveError.Truncated | SaveError.BadLength { .. } | SaveError.Corrupt | SaveError.BadFormat { .. } | SaveError.NoMigration { .. } => {
+            td.close_quiet()
+            2u64
+        },
+    }
+    code
+}
+
+test "saves: encode then decode round trip keeps version and payload" {
+    let p = std.bytes.of_str("level 3 hp 42")
+    let enc = save_encode(7u32, p.view_of())
+    let d = save_decode(std.bytes.Bytes.from_vec(enc), 7u32, sv_no_migrate)?
+    assert d.version == 7u32
+    assert sv_bytes_eq(d.payload.view_of(), p.view_of())
+}
+
+test "saves: decode refuses bad magic, truncation, length lies, corruption and bad format" {
+    let p = std.bytes.of_str("level 3 hp 42")
+    let enc = save_encode(7u32, p.view_of())
+    let bad = std.bytes.Bytes.from_vec(enc.clone())
+    bad.set(0u64, 88u8)
+    assert sv_decode_code(bad, 7u32) == 1u64
+    let t = std.bytes.Bytes.from_vec(enc.clone())
+    t.truncate(20u64)
+    assert sv_decode_code(t, 7u32) == 2u64
+    let l = std.bytes.Bytes.from_vec(enc.clone())
+    l.push_byte(0u8)
+    assert sv_decode_code(l, 7u32) == 3u64
+    let c = std.bytes.Bytes.from_vec(enc.clone())
+    c.set(32u64, 9u8)
+    assert sv_decode_code(c, 7u32) == 4u64
+    let f = std.bytes.Bytes.new()
+    let j = 0u64
+    while j < 8u64 {
+        f.push_byte(SAVE_MAGIC[j])
+        j += 1u64
+    }
+    f.push_u32_le(99u32)
+    f.push_u32_le(7u32)
+    f.push_u64_le(0u64)
+    f.push_u64_le(0u64)
+    assert sv_decode_code(f, 7u32) == 5u64
+}
+
+test "saves: migration runs only across versions and can refuse" {
+    let p = std.bytes.of_str("v1 payload")
+    let enc = save_encode(1u32, p.view_of())
+    let d = save_decode(std.bytes.Bytes.from_vec(enc.clone()), 1u32, sv_no_migrate)?
+    assert d.version == 1u32
+    assert sv_bytes_eq(d.payload.view_of(), p.view_of())
+    let d2 = save_decode(std.bytes.Bytes.from_vec(enc.clone()), 2u32, sv_migrate_v1)?
+    assert d2.version == 1u32
+    let e = std.bytes.Bytes.new()
+    e.push_bytes(p.view_of())
+    e.push_byte(255u8)
+    let ev = e.into_vec()
+    assert sv_bytes_eq(d2.payload.view_of(), ev.view_of())
+    assert sv_decode_code(std.bytes.Bytes.from_vec(enc), 2u32) == 6u64
+}
+
+test "saves: write then read round trip keeps the previous version in the backup" {
+    provide { std.sys.MemFs } {
+        let p1 = std.bytes.of_str("first")
+        let p2 = std.bytes.of_str("second")
+        save_write("sv1.sav", 1u32, p1.view_of())?
+        let r1 = save_read("sv1.sav", 1u32, sv_no_migrate)?
+        assert !r1.recovered
+        assert r1.version == 1u32
+        assert sv_bytes_eq(r1.payload.view_of(), p1.view_of())
+        save_write("sv1.sav", 2u32, p2.view_of())?
+        let r2 = save_read("sv1.sav", 2u32, sv_no_migrate)?
+        assert !r2.recovered
+        assert sv_bytes_eq(r2.payload.view_of(), p2.view_of())
+        let b = save_read_file("sv1.sav.bak", 1u32, sv_no_migrate)?
+        assert b.version == 1u32
+        assert sv_bytes_eq(b.payload.view_of(), p1.view_of())
+    }
+}
+
+test "saves: a write cut at every byte always leaves a readable version" {
+    provide { std.sys.MemFs } {
+        let p1 = std.bytes.of_str("old version payload")
+        let p2 = std.bytes.of_str("new version payload, longer")
+        let e1 = save_encode(1u32, p1.view_of())
+        let e2 = save_encode(2u32, p2.view_of())
+        let m = std.bytes.Bytes.new()
+        m.push_bytes(p1.view_of())
+        m.push_byte(255u8)
+        let e1m = m.into_vec()
+        let total = e1.len() + e2.len() + 1u64
+        let budget = 0u64
+        while budget <= total {
+            let d = "c"
+            std.text.push_u64(mut d, budget)
+            let path = "${d}.sav"
+            save_write(path, 1u32, p1.view_of())?
+            save_write_budget(path, 2u32, p2.view_of(), budget)?
+            let r = save_read_file(path, 2u32, sv_migrate_v1)?
+            if budget == total {
+                assert r.version == 2u32
+                assert sv_bytes_eq(r.payload.view_of(), p2.view_of())
+            } else {
+                assert r.version == 1u32
+                assert sv_bytes_eq(r.payload.view_of(), e1m.view_of())
+            }
+            let r2 = save_read(path, 2u32, sv_migrate_v1)?
+            assert sv_bytes_eq(r2.payload.view_of(), r.payload.view_of())
+            budget += 1u64
+        }
+        assert budget > total
+    }
+}
+
+test "saves: a first save cut short never leaves a corrupt file" {
+    provide { std.sys.MemFs } {
+        let p = std.bytes.of_str("brand new")
+        let e = save_encode(1u32, p.view_of())
+        let total = e.len() + 1u64
+        let budget = 0u64
+        while budget <= total {
+            let d = "f"
+            std.text.push_u64(mut d, budget)
+            let path = "${d}.sav"
+            save_write_budget(path, 1u32, p.view_of(), budget)?
+            let code = try {
+                let r = save_read_file(path, 1u32, sv_no_migrate)?
+                assert sv_bytes_eq(r.payload.view_of(), p.view_of())
+                0u64
+            } catch {
+                std.sys.IoError { .. } => 1u64,
+                SaveError.BadMagic | SaveError.Truncated | SaveError.BadLength { .. } | SaveError.Corrupt | SaveError.BadFormat { .. } | SaveError.NoMigration { .. } => 2u64,
+            }
+            assert code == 0u64 || code == 1u64
+            if budget == total {
+                assert code == 0u64
+            }
+            budget += 1u64
+        }
+        assert budget > total
+    }
+}
+
+test "saves: a corrupt or missing main file falls back to the backup" {
+    provide { std.sys.MemFs } {
+        let p1 = std.bytes.of_str("good old")
+        let p2 = std.bytes.of_str("good new")
+        save_write("fb.sav", 2u32, p1.view_of())?
+        save_write("fb.sav", 2u32, p2.view_of())?
+        let bad = save_encode(2u32, p2.view_of())
+        bad[32u64] = 7u8
+        std.sys.Fs.write("fb.sav", bad)?
+        let r = save_read("fb.sav", 2u32, sv_no_migrate)?
+        assert r.recovered
+        assert r.version == 2u32
+        assert sv_bytes_eq(r.payload.view_of(), p1.view_of())
+        std.sys.Fs.write("fb.sav", std.bytes.of_str("x"))?
+        let r2 = save_read("fb.sav", 2u32, sv_no_migrate)?
+        assert r2.recovered
+        assert sv_bytes_eq(r2.payload.view_of(), p1.view_of())
+        std.sys.Fs.write("fb.sav.bak", std.bytes.of_str("y"))?
+        assert sv_read_code("fb.sav", 2u32) == 2u64
+        assert sv_read_code("absent.sav", 2u32) == 1u64
+    }
+}
+
+test "saves: a failed write keeps the previous version readable" {
+    provide { std.sys.MemFs } {
+        let p1 = std.bytes.of_str("stable")
+        let p2 = std.bytes.of_str("replacement")
+        save_write("fl.sav", 1u32, p1.view_of())?
+        // the backup target is a directory: the backup commit fails and the
+        // main file must be left untouched
+        std.sys.Fs.make_dir_all("fl.sav.bak")?
+        assert sv_write_code("fl.sav", 2u32, p2.view_of()) == 1u64
+        let r = save_read_file("fl.sav", 1u32, sv_no_migrate)?
+        assert sv_bytes_eq(r.payload.view_of(), p1.view_of())
+        // a target inside a regular file fails cleanly
+        std.sys.Fs.write("blk", std.bytes.of_str("i am a file"))?
+        assert sv_write_code("blk/fl.sav", 2u32, p2.view_of()) == 1u64
+    }
+}
+
+test "saves: save folder follows APPDATA, XDG_DATA_HOME, HOME, or none" {
+    provide { std.sys.Env.Test } {
+        let app = "Mon Jeu Été 2026"
+        std.sys.Env.Test.set("APPDATA", "C:\\Users\\José María\\AppData\\Roaming")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("HOME", "")
+        let wo = save_location(app)
+        assert wo is .Some
+        let w = wo ?? SaveLocation { dir: "", windows: false }
+        assert w.windows
+        assert w.dir == "C:\\Users\\José María\\AppData\\Roaming\\Mon Jeu Été 2026"
+        assert w.path("slot 1") == "C:\\Users\\José María\\AppData\\Roaming\\Mon Jeu Été 2026\\slot 1.sav"
+        std.sys.Env.Test.set("APPDATA", "")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/home/jean/Données Été")
+        let x = save_location(app) ?? SaveLocation { dir: "", windows: false }
+        assert !x.windows
+        assert x.dir == "/home/jean/Données Été/Mon Jeu Été 2026"
+        assert x.path("slot 1") == "/home/jean/Données Été/Mon Jeu Été 2026/slot 1.sav"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        std.sys.Env.Test.set("HOME", "/home/jean")
+        let h = save_location(app) ?? SaveLocation { dir: "", windows: false }
+        assert h.dir == "/home/jean/.local/share/Mon Jeu Été 2026"
+        std.sys.Env.Test.set("HOME", "")
+        assert save_location(app) is .None
+    }
+}
+
+test "saves: real filesystem round trip with accents and spaces" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang saves ")?
+        let code = sv_real_round_trip(move td)
+        assert code == 0u64
+    }
+}
