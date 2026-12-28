@@ -34,6 +34,23 @@ pub const AUDIO_MASTER_RAMP_FRAMES: f32 = 2400.0f32
 pub const AUDIO_RELEASE_FRAMES: u32 = 240u32
 pub const AUDIO_LOOP_FADE_FRAMES: u32 = 480u32
 
+/// Occlusion mapping floors: a fully walled source keeps this share of its
+/// gain and this lowpass coefficient (discreet defaults, no caricature).
+pub const AUDIO_OCCL_GAIN_MIN: f32 = 0.3f32
+pub const AUDIO_OCCL_LP_MIN: f32 = 0.02f32
+
+/// Gain multiplier for an occlusion open factor (0 = walled, 1 = open).
+pub fn audio_occlusion_gain(open: f32) -> f32 {
+    let o = mix_bounded(open, 0.0f32, 1.0f32)
+    AUDIO_OCCL_GAIN_MIN + (1.0f32 - AUDIO_OCCL_GAIN_MIN) * o
+}
+
+/// One-pole lowpass coefficient for an occlusion open factor.
+pub fn audio_occlusion_lp(open: f32) -> f32 {
+    let o = mix_bounded(open, 0.0f32, 1.0f32)
+    AUDIO_OCCL_LP_MIN + (1.0f32 - AUDIO_OCCL_LP_MIN) * o
+}
+
 @derive(Copy)
 pub enum AudioWave {
     Sine
@@ -344,6 +361,30 @@ pub fn AudioEngine.play_at(mut e: AudioEngine, clip_id: u64, x: f32, z: f32, gai
     e.play_at_ex(clip_id, x, z, gain, priority, true)
 }
 
+/// Same as play_ex with an occlusion lowpass coefficient (1 = open).
+pub fn AudioEngine.play_ex_lp(mut e: AudioEngine, clip_id: u64, gain: f32, pan: f32, priority: u8, vary: bool, lp: f32) -> u64 {
+    if !e.playable(clip_id) { return 0u64 }
+    let looped = e.clips[clip_id].looped
+    mix_play_lp(mut e.mix, clip_id, looped, gain, pan, priority, vary, lp)
+}
+
+/// Spatialized play with an occlusion open factor (0 = walled, 1 = open):
+/// the gain drops toward AUDIO_OCCL_GAIN_MIN and a one-pole lowpass closes
+/// toward AUDIO_OCCL_LP_MIN, both smoothed by the mixer ramps (no click).
+pub fn AudioEngine.play_at_occluded(mut e: AudioEngine, clip_id: u64, x: f32, z: f32, gain: f32, priority: u8, open: f32) -> u64 {
+    let dx = x - e.listener_x
+    let dz = z - e.listener_z
+    let d2 = dx * dx + dz * dz
+    let max_d = 28.0f32
+    if d2 >= max_d * max_d { return 0u64 }
+    let d = std.f32.sqrt(d2)
+    let norm = 1.0f32 - d / max_d
+    let att = norm * norm
+    let lateral = std.f32.clamp((dx * e.listener_right_x + dz * e.listener_right_z) / std.f32.max(d, 0.0001f32), -1.0f32, 1.0f32)
+    let pan = lateral * 0.85f32
+    e.play_ex_lp(clip_id, gain * att * audio_occlusion_gain(open), pan, priority, true, audio_occlusion_lp(open))
+}
+
 /// Burst: replays the clip identically (without variation) by cutting the tail
 /// of any active voice on the same clip by a linear fade of
 /// fade_frames frames (15 ms = 720 frames at 48 kHz).
@@ -365,6 +406,24 @@ pub fn AudioEngine.start_loop(mut e: AudioEngine, clip_id: u64, gain: f32, pan: 
 pub fn AudioEngine.set_loop(mut e: AudioEngine, handle: u64, gain: f32, pan: f32, active: bool) {
     if handle == 0u64 || handle > AUDIO_MAX_VOICES || !e.mix.voices[handle - 1u64].active { return }
     if active { mix_steer(mut e.mix, handle - 1u64, gain, pan) } else { mix_stop(mut e.mix, handle - 1u64) }
+}
+
+/// Same as set_loop with an occlusion open factor: gain and lowpass follow
+/// audio_occlusion_gain/open, smoothed by the mixer ramps.
+pub fn AudioEngine.set_loop_ex(mut e: AudioEngine, handle: u64, gain: f32, pan: f32, active: bool, open: f32) {
+    if handle == 0u64 || handle > AUDIO_MAX_VOICES || !e.mix.voices[handle - 1u64].active { return }
+    if active {
+        mix_steer_lp(mut e.mix, handle - 1u64, gain * audio_occlusion_gain(open), pan, audio_occlusion_lp(open))
+    } else {
+        mix_stop(mut e.mix, handle - 1u64)
+    }
+}
+
+/// Per-bus lowpass coefficient (1 = open); caps the per-voice lowpass of every
+/// voice on the bus. Smoothed by the mixer over ~40 ms.
+pub fn AudioEngine.set_bus_filter(mut e: AudioEngine, bus: u64, coef: f32) {
+    if bus >= AUDIO_BUS_COUNT { return }
+    e.mix.bus_lp[bus] = mix_bounded(coef, 0.0f32, 1.0f32)
 }
 
 pub fn AudioEngine.stop_all(mut e: AudioEngine) { mix_stop_all(mut e.mix) }
@@ -451,6 +510,18 @@ pub extern service AudioHost {
     fn play(clip: u64, gain: f32, pan: f32, prio: u64, vary: u64) -> u64 = "sang_audio_play"
     fn play_cut(clip: u64, gain: f32, pan: f32, prio: u64, fade: u64) -> u64 = "sang_audio_play_cut"
     fn loop_set(channel: u64, clip: u64, gain: f32, pan: f32, prio: u64, bus: u64, active: u64) -> u64 = "sang_audio_loop_set"
+    /// Same as play with an occlusion lowpass coefficient (1 = open).
+    fn play_occluded(clip: u64, gain: f32, pan: f32, prio: u64, vary: u64, lp: f32) -> u64 = "sang_audio_play_occluded"
+    /// Same as loop_set with an occlusion lowpass coefficient (1 = open).
+    fn loop_set_occluded(channel: u64, clip: u64, gain: f32, pan: f32, prio: u64, bus: u64, active: u64, lp: f32) -> u64 = "sang_audio_loop_set_occluded"
+    /// Per-bus lowpass coefficient (1 = open), smoothed by the audio thread.
+    fn set_bus_filter(bus: u64, coef: f32) -> u64 = "sang_audio_set_bus_filter"
+    /// Mix cost of the last block, in microseconds.
+    fn mix_us_last() -> u64 = "sang_audio_mix_us_last"
+    /// Worst mix cost since open, in microseconds.
+    fn mix_us_worst() -> u64 = "sang_audio_mix_us_worst"
+    /// Blocks whose mix exceeded the buffer deadline (512 frames at 48 kHz).
+    fn blocks_over_deadline() -> u64 = "sang_audio_blocks_over_deadline"
     fn stop_all() -> u64 = "sang_audio_stop_all"
     fn set_volumes(master: f32, fx: f32, music: f32, iface: f32, amb: f32) -> u64 = "sang_audio_set_volumes"
     fn set_duck(ducked: u64) -> u64 = "sang_audio_set_duck"
@@ -470,6 +541,21 @@ pub extern service AudioHost {
     fn speech_level() -> u64 = "sang_audio_speech_level"
     fn time_frames() -> u64 = "sang_audio_time_frames"
     fn buffer_ms() -> u64 = "sang_audio_buffer_ms"
+    /// Main-thread heartbeat, to call once per frame with a monotonic
+    /// milliseconds clock: after a durable loss reported by the device thread,
+    /// reopens the output (at most one attempt per 250 ms, first attempt one
+    /// backoff after the loss). Returns 1 when the device is back.
+    fn maintain(now_ms: u64) -> u64 = "sang_audio_maintain"
+    /// 1 while the output is durably lost (unplugged), 0 otherwise.
+    fn device_lost() -> u64 = "sang_audio_device_lost"
+    /// Reopen attempts and successes since open, for observability.
+    fn reopen_attempts() -> u64 = "sang_audio_reopen_attempts"
+    fn reopen_ok() -> u64 = "sang_audio_reopen_ok"
+    /// Device-thread side: records a durable loss (atomic store only). Tests
+    /// simulate the loss through this entry point.
+    fn notify_device_lost(now_ms: u64) -> u64 = "sang_audio_host_device_lost"
+    /// Test hook, null mode only: 1 makes the simulated reopen fail.
+    fn test_fail_reopen(fail: u64) -> u64 = "sang_audio_test_fail_reopen"
     fn stats(mut out: [u64]) -> u64 = "sang_audio_stats"
     fn dump_frames() -> u64 = "sang_audio_dump_frames"
     fn dump_read(mut out: [f32]) -> u64 = "sang_audio_dump_read"

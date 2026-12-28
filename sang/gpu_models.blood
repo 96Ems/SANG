@@ -4,7 +4,7 @@ namespace sang
 // sang::gpu_models — tables of uploaded models and textures, submitted instances.
 //
 // Nothing here touches the GPU: gpu_geometry.blood and gpu_textures.blood create
-// the GPU side of a model or texture the first time a frame needs it.
+// the GPU side on first use, directly or through gpu_model_materialize.
 // ============================================================================
 
 // Ids given to the caller: slot + 1 in the low 16 bits, generation above, so a
@@ -135,6 +135,65 @@ fn gpu_model_add(data: GpuModelData, rigid: bool) -> u64 needs { GpuHost } {
     gpu_id(slot, m.generation)
 }
 
+/// Bounds of a model's vertices (pure): the resource worker computes them
+/// off the main thread. Returns (rest bounds, per-joint bounds).
+pub fn gpu_model_compute_bounds(vertices: [GpuSkinVertex], joint_count: u64) -> (GpuBounds, Vec<GpuBounds>) {
+    let rest = GpuBounds {}
+    let joints = Vec.filled(joint_count, GpuBounds {})
+    gpu_model_bounds(vertices, mut rest, mut joints.slice_mut(0u64, joint_count))
+    (rest, joints)
+}
+
+/// A model whose host arrays were filled incrementally (resource loader):
+/// gpu_model_register_staged publishes it in one call.
+pub struct GpuStagedModel {
+    pub rigid: bool
+    pub has_textures: bool
+    pub joint_count: u64
+    pub vertex_count: u64
+    pub index_count: u64
+    pub material_count: u64
+    pub rest: GpuBounds
+    pub a_vertices: u32
+    pub a_indices: u32
+    pub a_materials: u32
+    pub a_joint_bounds: u32
+    pub a_slots: u32
+    pub a_textures: u32
+}
+
+/// Publishes a staged model: free slot, fresh generation, generational id
+/// (0 on error — see gpu_last_error). Static models get the persistent-
+/// surface flag like gpu_upload_static_model.
+pub fn gpu_model_register_staged(m: GpuStagedModel) -> u64 needs { GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let table = gpu_models()
+    let slot = 0u64
+    while slot < table.len() && table[slot].used != 0u32 { slot += 1u64 }
+    if slot == GPU_MAX_MODELS { gpu_set_error(GPU_ERR_MODEL_SLOTS); return 0u64 }
+    let generation = gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0u32 })
+    gpu_put_model(slot, GpuModel {
+        used: 1u32,
+        generation: generation,
+        rigid: if m.rigid { 1u32 } else { 0u32 },
+        has_textures: if m.has_textures { 1u32 } else { 0u32 },
+        joint_count: m.joint_count,
+        vertex_count: m.vertex_count,
+        index_count: m.index_count,
+        material_count: m.material_count,
+        rest: m.rest,
+        a_vertices: m.a_vertices,
+        a_indices: m.a_indices,
+        a_materials: m.a_materials,
+        a_joint_bounds: m.a_joint_bounds,
+        a_slots: m.a_slots,
+        a_textures: m.a_textures,
+    })
+    let id = gpu_id(slot, generation)
+    if m.rigid { let _ = gpu_model_set_surface(id, true) }
+    id
+}
+
 priv fn gpu_model_free_arrays(m: GpuModel) needs { GpuHost } {
     for id in [m.a_vertices, m.a_indices, m.a_materials, m.a_joint_bounds, m.a_slots, m.a_textures] { GpuHost.array_free(id) }
 }
@@ -251,6 +310,79 @@ fn gpu_instance_add(id: u64, model: math.Mat4, tint: ui.Color, palette: Option<[
     let xray = m.rigid == 0 && item.fx[0] > 6.5 && item.fx[0] < 7.5
     gpu_set_model_use(slot, (used + 1) | (if xray { GPU_USE_XRAY } else { 0 }))
     true
+}
+
+fn gpu_refuse_count(code: u64) -> u64 needs { GpuHost } {
+    let _ = gpu_refuse(code)
+    0u64
+}
+
+/// Batch variant of gpu_instance_add for static (rigid) models: one model
+/// lookup, one cap check, ONE instance push and ONE use update for the whole
+/// batch. Returns how many instances were accepted; when fewer than
+/// models.len() were accepted, gpu_last_error() says why (cap reached).
+fn gpu_instance_add_batch_static(id: u64, models: [math.Mat4], tints: [ui.Color]) -> u64 needs { GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if models.len() == 0u64 || models.len() != tints.len() { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    let .Some(m) = gpu_model_of(id) else { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    if m.rigid == 0 { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    let slot = gpu_id_slot(id)
+    let used = gpu_model_use(slot)
+    let count = (used & GPU_USE_COUNT).to_u64()
+    if count >= GPU_MAX_INSTANCES { return gpu_refuse_count(GPU_ERR_INSTANCE_CAP) }
+    let room = GPU_MAX_INSTANCES - count
+    let n = if models.len() < room { models.len() } else { room }
+    let items: Vec<GpuInstance> = Vec.with_capacity<GpuInstance>(n)
+    let i = 0u64
+    while i < n {
+        let t = tints[i]
+        items.push(GpuInstance { model: models[i], tint: [t.r, t.g, t.b, t.a], slot: slot.to_u32() })
+        i += 1u64
+    }
+    if GpuHost.push_instances(GPU_A_INSTANCES, std.mem.size_of<GpuInstance>(), items.view_of()) == 0u64 { return gpu_refuse_count(GPU_ERR_CAPACITY) }
+    gpu_set_model_use(slot, used + n.to_u32())
+    if n < models.len() { let _ = gpu_refuse(GPU_ERR_INSTANCE_CAP) }
+    n
+}
+
+/// Batch variant of gpu_instance_add for skinned models: palettes holds the
+/// flat joint matrices of every instance (models.len() * joint_count long,
+/// in instance order). ONE palette push, ONE instance push, ONE use update.
+fn gpu_instance_add_batch_skinned(id: u64, models: [math.Mat4], tints: [ui.Color], palettes: [math.Mat4]) -> u64 needs { GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(id) else { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    if m.rigid != 0 { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    let jc = m.joint_count
+    if jc == 0u64 || models.len() == 0u64 || models.len() != tints.len() || palettes.len() != models.len() * jc { return gpu_refuse_count(GPU_ERR_BAD_PALETTE) }
+    let slot = gpu_id_slot(id)
+    let used = gpu_model_use(slot)
+    let count = (used & GPU_USE_COUNT).to_u64()
+    if count >= GPU_MAX_INSTANCES { return gpu_refuse_count(GPU_ERR_INSTANCE_CAP) }
+    let base = GpuHost.array_count(GPU_A_PALETTES)
+    let room = GPU_MAX_INSTANCES - count
+    let n = models.len()
+    let by_palette = if base + n * jc > GPU_MAX_PALETTE { (GPU_MAX_PALETTE - base) / jc } else { n }
+    let accept = if n < room { n } else { room }
+    let accept2 = if accept < by_palette { accept } else { by_palette }
+    if accept2 == 0u64 { return gpu_refuse_count(GPU_ERR_INSTANCE_CAP) }
+    let pal: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(accept2 * jc)
+    let pi = 0u64
+    while pi < accept2 * jc {
+        pal.push(palettes[pi])
+        pi += 1u64
+    }
+    if GpuHost.push_mat4(GPU_A_PALETTES, std.mem.size_of<math.Mat4>(), pal.view_of()) == 0u64 { return gpu_refuse_count(GPU_ERR_CAPACITY) }
+    let items: Vec<GpuInstance> = Vec.with_capacity<GpuInstance>(accept2)
+    let i = 0u64
+    while i < accept2 {
+        let t = tints[i]
+        items.push(GpuInstance { model: models[i], tint: [t.r, t.g, t.b, t.a], slot: slot.to_u32(), palette_base: (base + i * jc).to_u32() })
+        i += 1u64
+    }
+    if GpuHost.push_instances(GPU_A_INSTANCES, std.mem.size_of<GpuInstance>(), items.view_of()) == 0u64 { return gpu_refuse_count(GPU_ERR_CAPACITY) }
+    gpu_set_model_use(slot, used + accept2.to_u32())
+    if accept2 < n { let _ = gpu_refuse(GPU_ERR_INSTANCE_CAP) }
+    accept2
 }
 
 fn gpu_read_instances() -> Vec<GpuInstance> needs { GpuHost } {

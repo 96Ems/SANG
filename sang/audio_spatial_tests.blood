@@ -1,0 +1,238 @@
+/// Tests of the spatial audio helpers (audio_spatial.blood) and of the
+/// occlusion path of the mixer and of the real-time host: levels with and
+/// without a wall, bus lowpass, click-free transitions, determinism, mix cost
+/// readback, and generated WAV output. Every sound is synthesized here; no
+/// game asset is used and no audio file is written to disk.
+namespace sang
+
+priv fn sp_sine(freq: f32, frames: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < frames {
+        v.push(std.f32.sin(2.0f32 * std.f32.PI * freq * i.to_f32() / 48000.0f32) * amp)
+        i += 1u64
+    }
+    v
+}
+
+priv fn sp_rms(samples: [f32]) -> f32 {
+    if samples.len() == 0u64 { return 0.0f32 }
+    let energy = 0.0f32
+    for s in samples { energy += s * s }
+    std.f32.sqrt(energy / samples.len().to_f32())
+}
+
+priv fn sp_max_abs(samples: [f32]) -> f32 {
+    let m = 0.0f32
+    for s in samples {
+        let a = std.f32.abs(s)
+        if a > m { m = a }
+    }
+    m
+}
+
+priv fn sp_max_step(samples: [f32]) -> f32 {
+    let m = 0.0f32
+    let i = 1u64
+    while i < samples.len() {
+        let d = std.f32.abs(samples[i] - samples[i - 1u64])
+        if d > m { m = d }
+        i += 1u64
+    }
+    m
+}
+
+priv fn sp_finite(samples: [f32]) -> bool {
+    for s in samples { if !std.f32.is_finite(s) { return false } }
+    true
+}
+
+priv fn sp_close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001f32 }
+
+/// An engine with one synthesized clip and flat volumes.
+priv fn sp_engine(freq: f32, frames: u64, amp: f32, looped: bool) -> AudioEngine {
+    let e = audio_engine_new()
+    let tone = sp_sine(freq, frames, amp)
+    let _ = e.add_clip(AudioClip { samples: tone, looped: looped })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    e
+}
+
+test "audio spatial: occlusion mapping is bounded, monotonic and finite" {
+    assert sp_close(audio_occlusion_gain(1.0f32), 1.0f32)
+    assert sp_close(audio_occlusion_gain(0.0f32), AUDIO_OCCL_GAIN_MIN)
+    assert sp_close(audio_occlusion_lp(1.0f32), 1.0f32)
+    assert sp_close(audio_occlusion_lp(0.0f32), AUDIO_OCCL_LP_MIN)
+    assert audio_occlusion_gain(0.75f32) > audio_occlusion_gain(0.5f32)
+    assert audio_occlusion_gain(0.5f32) > audio_occlusion_gain(0.25f32)
+    assert audio_occlusion_lp(0.75f32) > audio_occlusion_lp(0.5f32)
+    assert audio_occlusion_lp(0.5f32) > audio_occlusion_lp(0.25f32)
+    // Out-of-range and huge inputs clamp; the result stays finite.
+    assert sp_close(audio_occlusion_gain(2.0f32), 1.0f32)
+    assert sp_close(audio_occlusion_gain(-3.0f32), AUDIO_OCCL_GAIN_MIN)
+    assert sp_close(audio_occlusion_lp(1.0e30f32), 1.0f32)
+    assert std.f32.is_finite(audio_occlusion_gain(1.0e30f32))
+    assert std.f32.is_finite(audio_occlusion_lp(-1.0e30f32))
+}
+
+test "audio spatial: a walled source is quieter and duller, without invalid samples" {
+    let open_e = sp_engine(6000.0f32, 9600u64, 0.5f32, false)
+    let wall_e = sp_engine(6000.0f32, 9600u64, 0.5f32, false)
+    audio_engine_set_listener(mut open_e, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    audio_engine_set_listener(mut wall_e, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    assert open_e.play_at_occluded(0u64, 4.0f32, 0.0f32, 0.5f32, 200u8, 1.0f32) != 0u64
+    assert wall_e.play_at_occluded(0u64, 4.0f32, 0.0f32, 0.5f32, 200u8, 0.0f32) != 0u64
+    let a = open_e.render(4096u64, [])
+    let b = wall_e.render(4096u64, [])
+    let ra = sp_rms(a.view_of())
+    let rb = sp_rms(b.view_of())
+    assert ra > 0.001f32
+    assert rb < ra * 0.5f32
+    assert rb > 0.00001f32
+    // No saturation, no invalid value on either path.
+    assert sp_finite(a.view_of()) && sp_finite(b.view_of())
+    assert sp_max_abs(a.view_of()) <= 1.0f32
+    assert sp_max_abs(b.view_of()) <= 1.0f32
+}
+
+test "audio spatial: slamming the wall on a loop is smoothed (no click)" {
+    let e = sp_engine(440.0f32, 48000u64, 0.4f32, true)
+    let h = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    assert h != 0u64
+    let before = e.render(2048u64, [])
+    e.set_loop_ex(h, 0.5f32, 0.0f32, true, 0.0f32)
+    let b = e.render(4096u64, [])
+    assert sp_finite(b.view_of())
+    // No sample-to-sample jump: the gain and lowpass ramps absorb the slam.
+    assert sp_max_step(b.view_of()) < 0.25f32
+    let _ = e.render(4096u64, [])
+    let after = e.render(4096u64, [])
+    assert sp_rms(after.view_of()) < sp_rms(before.view_of()) * 0.5f32
+}
+
+test "audio spatial: a bus lowpass muffles every voice on the bus and reopens" {
+    let e = sp_engine(6000.0f32, 48000u64, 0.4f32, true)
+    let h = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    assert h != 0u64
+    let _ = e.render(2048u64, [])
+    let before = e.render(4096u64, [])
+    e.set_bus_filter(0u64, 0.02f32)
+    let _ = e.render(4096u64, [])
+    let after = e.render(4096u64, [])
+    assert sp_rms(after.view_of()) < sp_rms(before.view_of()) * 0.5f32
+    e.set_bus_filter(0u64, 1.0f32)
+    let _ = e.render(4096u64, [])
+    let restored = e.render(4096u64, [])
+    assert sp_rms(restored.view_of()) > sp_rms(after.view_of()) * 2.0f32
+    assert sp_finite(restored.view_of())
+}
+
+test "audio spatial: occlusion rays see a wall and the tracker is deterministic" {
+    let world = collision_world_new(4.0f32)
+    let _ = add_box(mut world, collision_aabb(4.5f32, -2.0f32, 5.5f32, 2.0f32))
+    // Listener at the origin, source at (10, 0): the wall crosses every ray.
+    assert audio_occlusion(world, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 3u64) == 0.0f32
+    // Without the wall the line is clear.
+    let empty = collision_world_new(4.0f32)
+    assert audio_occlusion(empty, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 3u64) == 1.0f32
+    // A source behind the listener is untouched by the wall.
+    assert audio_occlusion(world, 0.0f32, 0.0f32, -10.0f32, 0.0f32, 3u64) == 1.0f32
+    // Tracker: no ray cast yet means open; updates converge; same entries,
+    // same result.
+    let o = AudioOccluder {}
+    let idx = audio_occluder_add(mut o, 10.0f32, 0.0f32)
+    assert idx == 0u64
+    assert audio_occluder_open(o, idx) == 1.0f32
+    audio_occluder_update(mut o, world, 0.0f32, 0.0f32, 3u64)
+    audio_occluder_update(mut o, world, 0.0f32, 0.0f32, 3u64)
+    audio_occluder_update(mut o, world, 0.0f32, 0.0f32, 3u64)
+    let walled = audio_occluder_open(o, idx)
+    assert walled == 0.0f32
+    let o2 = AudioOccluder {}
+    let j = audio_occluder_add(mut o2, 10.0f32, 0.0f32)
+    audio_occluder_update(mut o2, world, 0.0f32, 0.0f32, 9u64)
+    assert audio_occluder_open(o2, j) == walled
+    // A full tracker refuses explicitly, never silently.
+    let full = AudioOccluder {}
+    let k = 0u64
+    while k < AUDIO_OCCL_CAP {
+        assert audio_occluder_add(mut full, 1.0f32, 1.0f32) == k
+        k += 1u64
+    }
+    assert audio_occluder_add(mut full, 1.0f32, 1.0f32) == AUDIO_OCCL_CAP
+}
+
+test "audio spatial: same entries give bit-identical samples and a valid generated WAV" {
+    let e1 = sp_engine(330.0f32, 9600u64, 0.5f32, false)
+    let e2 = sp_engine(330.0f32, 9600u64, 0.5f32, false)
+    audio_engine_set_listener(mut e1, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    audio_engine_set_listener(mut e2, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let _ = e1.play_at_occluded(0u64, 3.0f32, 1.0f32, 0.6f32, 200u8, 0.4f32)
+    let _ = e2.play_at_occluded(0u64, 3.0f32, 1.0f32, 0.6f32, 200u8, 0.4f32)
+    let a = e1.render(4096u64, [])
+    let b = e2.render(4096u64, [])
+    assert a.len() == b.len()
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+    // Generated WAV, in memory only: canonical header and exact size.
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let f = 0u64
+    while f < 2048u64 {
+        left.push(a[f * 2u64])
+        right.push(a[f * 2u64 + 1u64])
+        f += 1u64
+    }
+    let wav = audio_wav_bytes(left.view_of(), right.view_of())
+    assert wav.len() == 44u64 + 4u64 * 2048u64
+    assert wav[0u64] == 82u8
+    assert wav[1u64] == 73u8
+    assert wav[8u64] == 87u8
+}
+
+test "audio spatial: the real-time path carries the occlusion lowpass and the mix cost" {
+    provide { sang.AudioHost } {
+        assert sang.AudioHost.open_null() == 1u64
+        defer sang.AudioHost.close()
+        let tone = sp_sine(6000.0f32, 4096u64, 0.5f32)
+        assert sang.AudioHost.set_clip(0u64, tone.view_of(), 0u64) == 1u64
+        sang.AudioHost.set_volumes(1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        assert sang.AudioHost.set_bus_filter(0u64, 1.0f32) == 1u64
+        assert sang.AudioHost.dump_enable(65536u64) == 1u64
+        // Open reference: the tone lasts exactly 8 blocks of 512 frames.
+        assert sang.AudioHost.play_occluded(0u64, 0.5f32, 0.0f32, 200u64, 0u64, 1.0f32) == 1u64
+        assert sang.AudioHost.pump(8u64) == 8u64
+        // Walled: same gain, lowpass closed.
+        assert sang.AudioHost.play_occluded(0u64, 0.5f32, 0.0f32, 200u64, 0u64, 0.02f32) == 1u64
+        assert sang.AudioHost.pump(8u64) == 8u64
+        let frames = sang.AudioHost.dump_frames()
+        assert frames >= 8192u64
+        let both = Vec.filled<f32>(frames * 2u64, 0.0f32)
+        assert sang.AudioHost.dump_read(mut both) == frames
+        let open_energy = 0.0f32
+        let wall_energy = 0.0f32
+        let i = 0u64
+        while i < 4096u64 {
+            let s = both[i * 2u64]
+            open_energy += s * s
+            let w = both[(4096u64 + i) * 2u64]
+            wall_energy += w * w
+            i += 1u64
+        }
+        let open_rms = std.f32.sqrt(open_energy / 4096.0f32)
+        let wall_rms = std.f32.sqrt(wall_energy / 4096.0f32)
+        assert open_rms > 0.01f32
+        assert wall_rms < open_rms * 0.5f32
+        // Measurement: the mix cost is read back, no deadline overrun here.
+        assert sang.AudioHost.mix_us_worst() > 0u64
+        assert sang.AudioHost.blocks_over_deadline() == 0u64
+        // Loop channel with occlusion: posted, steered, released cleanly.
+        assert sang.AudioHost.loop_set_occluded(0u64, 0u64, 0.3f32, 0.0f32, 100u64, 0u64, 1u64, 0.5f32) == 1u64
+        assert sang.AudioHost.pump(2u64) == 2u64
+        assert sang.AudioHost.loop_set_occluded(0u64, 0u64, 0.3f32, 0.0f32, 100u64, 0u64, 0u64, 1.0f32) == 1u64
+        assert sang.AudioHost.pump(2u64) == 2u64
+    }
+}

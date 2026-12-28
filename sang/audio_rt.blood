@@ -34,6 +34,9 @@ pub struct AudioEvent {
     pub arg: u64
     pub gain: f32
     pub pan: f32
+    /// Occlusion lowpass coefficient (1 = open). Posters set it explicitly;
+    /// 0 (unset) is read as open by the consumer.
+    pub lp: f32
     pub kind: u32
     pub priority: u8
     pub bus: u8
@@ -79,6 +82,8 @@ pub struct AudioRtIo {
     pub plays_accepted: u64
     pub plays_refused: u64
     pub blocks_rendered: u64
+    /// Wanted per-bus lowpass coefficients (1 = open), clamped by the consumer.
+    pub bus_lp: [f32; 4]
 }
 
 /// Everything the audio thread remembers between two blocks.
@@ -165,9 +170,14 @@ fn rt_clip(bank: [f32], clips: [AudioClipRef], clip: u64) -> [f32] {
     bank[c.offset..c.offset + c.len]
 }
 
+/// Occlusion lowpass of an event; 0 (a poster that left it unset) means open.
+fn rt_event_lp(ev: AudioEvent) -> f32 {
+    if ev.lp <= 0.0f32 { 1.0f32 } else { std.f32.min(ev.lp, 1.0f32) }
+}
+
 fn rt_play(mut rt: AudioRt, clips: [AudioClipRef], ev: AudioEvent, vary: bool) {
     let played = ev.clip < clips.len() && clips[ev.clip].len > 0u64
-        && mix_play(mut rt.mix, ev.clip, clips[ev.clip].looped != 0u64, ev.gain, ev.pan, ev.priority, vary) != 0u64
+        && mix_play_lp(mut rt.mix, ev.clip, clips[ev.clip].looped != 0u64, ev.gain, ev.pan, ev.priority, vary, rt_event_lp(ev)) != 0u64
     if played { rt.plays_accepted += 1u64 } else { rt.plays_refused += 1u64 }
 }
 
@@ -176,18 +186,19 @@ fn rt_play(mut rt: AudioRt, clips: [AudioClipRef], ev: AudioEvent, vary: bool) {
 /// the clip crossfades.
 fn rt_loop_set(mut rt: AudioRt, clips: [AudioClipRef], ev: AudioEvent) {
     let channel = (ev.arg % RT_LOOP_CHANNELS).to_u32() + 1u32
+    let lp = rt_event_lp(ev)
     for slot in 0..AUDIO_MAX_VOICES {
         let v = rt.mix.voices[slot]
         if !v.active || v.channel != channel { continue }
         if ev.active == 0u8 { mix_stop(mut rt.mix, slot); return }
-        if v.clip == ev.clip { mix_steer(mut rt.mix, slot, ev.gain, ev.pan); return }
+        if v.clip == ev.clip { mix_steer_lp(mut rt.mix, slot, ev.gain, ev.pan, lp); return }
         rt.mix.voices[slot].gain_target = 0.0f32
         rt.mix.voices[slot].channel = 0u32
         break
     }
     if ev.active == 0u8 { return }
     let playable = ev.clip < clips.len() && clips[ev.clip].len > 0u64
-    if !playable || mix_start_loop(mut rt.mix, ev.clip, ev.gain, ev.pan, ev.priority, ev.bus, channel) == 0u64 {
+    if !playable || mix_start_loop_lp(mut rt.mix, ev.clip, ev.gain, ev.pan, ev.priority, ev.bus, channel, lp) == 0u64 {
         rt.plays_refused += 1u64
     }
 }
@@ -255,6 +266,9 @@ fn rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f3
     rt_events(mut rt, mut io, events, clips)
 
     mix_set_volumes(mut rt.mix, io.master, io.buses)
+    for b in 0..AUDIO_BUS_COUNT {
+        rt.mix.bus_lp[b] = mix_bounded(io.bus_lp[b], 0.0f32, 1.0f32)
+    }
     rt.mix.duck_target = if io.ducked != 0u32 { AUDIO_DUCK_FACTOR } else { 1.0f32 }
     if rt.mix.time_frames == 0u64 { rt.mix.duck_current = rt.mix.duck_target }
 

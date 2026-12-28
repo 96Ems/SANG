@@ -104,6 +104,22 @@ Tests: `audio_tests.blood` (offline engine) and `audio_rt_tests.blood` (null
 mode through the C host, sample-by-sample comparison with the engine). **Deterministic**: each clip depends only on its parameters
 and seed; the mixer does not use the simulation RNG.
 
+**Device loss and reopen**: if the output device is unplugged or fails
+durably, the device thread detects it (-ENODEV/-EBADFD, a streak of 32
+failed blocks, or a refused latency renegotiation), reports it through
+`sang_audio_host_device_lost` — an atomic store only, no allocation, no
+lock, no blocking in the real-time callback — and exits instead of
+spinning. The main thread calls `AudioHost.maintain(now_ms)` once per
+frame (monotonic milliseconds): it reopens the output through the system
+hook `sang_audio_device_reopen` (declared in `audio_device.h`, implemented per
+system — ALSA today, a WASAPI backend can implement the same contract),
+at most one attempt per 250 ms, the first one backoff after the loss,
+until the device comes back. `AudioHost.device_lost()` reports the loss,
+`reopen_attempts()` / `reopen_ok()` count the attempts. In null mode
+`notify_device_lost(now_ms)` simulates the loss and
+`test_fail_reopen(1)` forces a failed reopen (test hooks). Test:
+`audio_rt_tests.blood` ("simulated device loss").
+
 ## WAV PCM16 decoding — `wav.blood`
 
 | API | Contract |
@@ -143,3 +159,22 @@ looping, sample-level seam).
 
 Error codes: `OGG_ERR_FORMAT`=1, `OGG_ERR_RATE`=2, `OGG_ERR_CHANNELS`=3,
 `OGG_ERR_EMPTY`=4, `OGG_ERR_DECODE`=5, `OGG_ERR_MEMORY`=6, `OGG_ERR_IO`=7.
+
+## Spatial audio — occlusion, bus filter, mix cost (audio_spatial.blood, audio_mix.blood, audio_host.c)
+
+Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood.
+
+| API | Contract |
+|---|---|
+| audio_occlusion(world, lx, lz, sx, sz, rays) -> f32 | open factor (1 = clear, 0 = walled): fraction of rays segments from the listener toward the source that reach it against the CollisionWorld (a hit with t < 0.98 blocks); deterministic, main thread |
+| AudioOccluder + audio_occluder_add/move/update/open | fixed-size (64 sources) per-source tracker; update spends a ray budget round-robin so a few rays per frame cover many sources over several frames; open returns 1 before any ray; a full tracker returns AUDIO_OCCL_CAP, never silent |
+| audio_occlusion_gain(open) / audio_occlusion_lp(open) | mapping with floors AUDIO_OCCL_GAIN_MIN = 0.3 / AUDIO_OCCL_LP_MIN = 0.02; clamped and finite for any input |
+| AudioEngine.play_at_occluded(clip, x, z, gain, priority, open) | spatialized play (1/d^2 up to 28 m, pan on the listener right axis) with occlusion gain and one-pole lowpass, both smoothed by the voice ramps (no click) |
+| AudioEngine.play_ex_lp(clip, gain, pan, priority, vary, lp) | play with a direct lowpass coefficient (1 = open) |
+| AudioEngine.set_loop_ex(handle, gain, pan, active, open) | loop steering with occlusion; release stays click-free |
+| AudioEngine.set_bus_filter(bus, coef) | per-bus lowpass coefficient (1 = open), smoothed ~40 ms; caps the per-voice lowpass of every voice on the bus |
+| AudioHost.play_occluded(clip, gain, pan, prio, vary, lp) | real-time post through the SPSC event queue; dedicated lp field on the event (AudioEvent 32 -> 40 bytes, static-asserted in C); existing posters send lp = 1.0 and a 0 is read as open |
+| AudioHost.loop_set_occluded(channel, clip, gain, pan, prio, bus, active, lp) | real-time loop steering with occlusion |
+| AudioHost.set_bus_filter(bus, coef) | atomic wanted per-bus coefficient, read by each block, clamped in C |
+| AudioHost.mix_us_last() / mix_us_worst() / blocks_over_deadline() | mix cost of the last block / worst since open, in microseconds; blocks over the 10.67 ms deadline (512 frames at 48 kHz); measured in audio_host.c around every block, atomics only |
+

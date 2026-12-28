@@ -1,0 +1,287 @@
+namespace resload
+
+// ============================================================================
+// examples/resload — asynchronous resource loading demo (docs/resources.md).
+//
+// Loads the GLB models of assets/models/ into a headless scene, in one of two
+// modes:
+//   ./out/resload --sync              whole pipeline on the main thread, frame 0
+//   ./out/resload --async             one kept std.tasks worker reads and decodes
+//                                     off the main thread; the main thread sends
+//                                     the payloads in chunks within --budget bytes
+//                                     per frame (default 262144), in request order
+//
+// Every frame time is recorded; the run prints one machine-readable line
+//   resload.result mode=... budget=... frames=... models=... active=... failed=...
+//   worst_frame_ns=... worst_load_ns=... load_frames=... bytes_read=... bytes_sent=...
+// one more resload.model line per model, and writes the offscreen capture of
+// the final frame to out/resload-<mode>.rgba so the two modes can be compared
+// byte for byte (cmp out/resload-sync.rgba out/resload-async.rgba).
+// ============================================================================
+
+const MODE_SYNC: u64 = 0u64
+const MODE_ASYNC: u64 = 1u64
+
+struct Opts {
+    mode: u64 = MODE_ASYNC
+    budget: u64 = 262144u64
+    frames: u64 = 240u64
+    width: f32 = 1280.0f32
+    height: f32 = 720.0f32
+    trace: str = ""
+}
+
+fn rl_parse_u64(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch { err => .None }
+}
+
+fn rl_parse_f32(s: str) -> Option<f32> {
+    try { Option.Some { value: std.num.parse_f64(s)?.to_f32() } } catch { err => .None }
+}
+
+fn rl_parse_args(args: [str]) -> Result<Opts, str> {
+    let o = Opts { mode: MODE_ASYNC }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--sync" {
+            o.mode = MODE_SYNC
+        } else if a == "--async" {
+            o.mode = MODE_ASYNC
+        } else if a == "--budget" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--budget expects a number" } }
+            let v = rl_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--budget expects a number" } }
+            o.budget = v.unwrap_or(0u64)
+        } else if a == "--frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--frames expects a number" } }
+            let v = rl_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--frames expects a number" } }
+            o.frames = v.unwrap_or(0u64)
+        } else if a == "--width" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--width expects a number" } }
+            let v = rl_parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--width expects a number" } }
+            o.width = v.unwrap_or(0.0f32)
+        } else if a == "--height" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--height expects a number" } }
+            let v = rl_parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--height expects a number" } }
+            o.height = v.unwrap_or(0.0f32)
+        } else if a == "--trace" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--trace expects a path" } }
+            o.trace = args[i].clone()
+        } else {
+            return Result.Err { error: "unknown argument ${a}" }
+        }
+        i += 1u64
+    }
+    Result.Ok { value: o }
+}
+
+fn rl_models() -> Vec<str> {
+    let m: Vec<str> = Vec.with_capacity<str>(5u64)
+    m.push("assets/models/CesiumMan.glb")
+    m.push("assets/models/Fox.glb")
+    m.push("assets/models/cyborg-rig.glb")
+    m.push("assets/models/giant.glb")
+    m.push("assets/models/goblin.glb")
+    m
+}
+
+fn rl_run(o: Opts) -> u8 needs { ui.WindowHost, sang.GpuHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let models = rl_models()
+    let n = models.len()
+    let sh = ui.Window.open(o.width, o.height, "sang resload", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("resload: headless open refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        std.sys.Stdio.eprintln("resload: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let eye = math.Vec3.new(0.0f32, 6.0f32, -14.0f32)
+    let cam = sang.ortho_camera(eye, math.Vec3.ZERO, math.Vec3.Y, 8.0f32, 0.5f32, 100.0f32)
+    let vp = sang.ortho_view_projection(cam, o.width, o.height)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let reg = sang.resource_registry_new()
+    let req = std.sync.Channel.new<sang.ResourceRequest>(16u64)
+    let res = std.sync.Channel.new<sang.ResourceResult>(16u64)
+    let ids: Vec<u64> = Vec.with_capacity<u64>(n)
+    let mids: Vec<u64> = Vec.with_capacity<u64>(n)
+    let pals: Vec<Vec<math.Mat4>> = Vec.with_capacity<Vec<math.Mat4>>(n)
+    let i = 0u64
+    while i < n {
+        ids.push(0u64)
+        mids.push(0u64)
+        pals.push([])
+        i += 1u64
+    }
+    let worst_all = 0u64
+    let worst_load = 0u64
+    let worst_steady = 0u64
+    let worst_poll = 0u64
+    let trace_lines: Vec<str> = Vec.with_capacity<str>(o.frames + 64u64)
+    let load_frames = 0u64
+    let pending = 1u64
+    scope {
+        let t = fork {
+            try { sang.resource_worker_loop(req, res)? } catch { std.sync.ChannelClosed { .. } => std.sys.Stdio.eprintln("resload: worker channel closed") }
+        }
+        let f = 0u64
+        while f < o.frames + 20000u64 && (f < o.frames || pending > 0u64) {
+            let t0 = std.sys.Clock.now()
+            sang.gpu_begin_frame()
+            sang.gpu_set_view_proj(vp)
+            sang.gpu_set_eye(eye)
+            sang.gpu_set_light_dir(math.Vec3.new(0.35f32, 0.85f32, 0.4f32).normalize_or_zero())
+            sang.gpu_set_clear_color(0.52f32, 0.57f32, 0.64f32, 1.0f32)
+            sang.gpu_set_ambient(0.45f32)
+            if f == 0u64 {
+                let k = 0u64
+                while k < n {
+                    let mp = models[k]
+                    if o.mode == MODE_SYNC {
+                        let r = sang.resource_load_sync(mp, k + 1u64)
+                        if r.err == sang.RES_ERR_NONE {
+                            ids[k] = k + 1u64
+                            mids[k] = r.model_id
+                            pals[k] = r.palette
+                        } else {
+                            std.sys.Stdio.eprintln("resload: sync load failed ${mp}: ${r.message}")
+                        }
+                    } else {
+                        ids[k] = sang.resource_request(mut reg, req, mp)
+                    }
+                    k += 1u64
+                }
+            }
+            let pdt = 0u64
+            if o.mode == MODE_ASYNC {
+                let p0 = std.sys.Clock.now()
+                let _ = sang.resource_poll(mut reg, res, o.budget)
+                let p1 = std.sys.Clock.now()
+                pdt = p1 - p0
+                if pdt > worst_poll { worst_poll = pdt }
+                let k = 0u64
+                while k < n {
+                    if ids[k] != 0u64 && mids[k] == 0u64 && sang.resource_state(reg, ids[k]) == sang.RES_ACTIVE {
+                        mids[k] = sang.resource_model_id(reg, ids[k])
+                        pals[k] = sang.resource_palette(reg, ids[k])
+                    }
+                    k += 1u64
+                }
+            }
+            let k = 0u64
+            while k < n {
+                if mids[k] != 0u64 {
+                    let x = (k.to_f32() - (n.to_f32() - 1.0f32) * 0.5f32) * 3.0f32
+                    let tr = sang.ModelTransform { position: math.Vec3.new(x, 0.0f32, 0.0f32), yaw: 0.0f32, scale: 1.0f32, tint: white }
+                    let m = sang.model_matrix(tr)
+                    if pals[k].len() == 0u64 {
+                        let _ = sang.gpu_submit_static_instance(mids[k], m, white)
+                    } else {
+                        let _ = sang.gpu_submit_instance(mids[k], m, white, pals[k].view_of())
+                    }
+                }
+                k += 1u64
+            }
+            let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+            let t1 = std.sys.Clock.now()
+            let dt = t1 - t0
+            if dt > worst_all { worst_all = dt }
+            pending = 0u64
+            if o.mode == MODE_SYNC {
+                if f == 0u64 { pending = 1u64 }
+            } else {
+                let k = 0u64
+                while k < n {
+                    if ids[k] != 0u64 {
+                        let st = sang.resource_state(reg, ids[k])
+                        if st != sang.RES_ACTIVE && st != sang.RES_ERROR && st != sang.RES_RELEASED { pending += 1u64 }
+                    }
+                    k += 1u64
+                }
+            }
+            if load_frames == 0u64 && pending == 0u64 { load_frames = f + 1u64 }
+            if load_frames == 0u64 || f < load_frames {
+                if dt > worst_load { worst_load = dt }
+            }
+            if load_frames > 0u64 && f >= load_frames + 30u64 {
+                if dt > worst_steady { worst_steady = dt }
+            }
+            if o.trace != "" {
+                let bb = sang.resource_bytes(reg)
+                trace_lines.push("${f} ${dt} ${pdt} ${bb.0} ${bb.1} ${pending}")
+            }
+            f += 1u64
+        }
+        let mode_name = if o.mode == MODE_SYNC { "sync" } else { "async" }
+        let shot = sang.gpu_offscreen_capture(o.width.to_u32().to_u64(), o.height.to_u32().to_u64())
+        match shot {
+            .Some(bytes) => {
+                let path = "out/resload-${mode_name}.rgba"
+                let _ = try { std.sys.Fs.write(path, bytes)? } catch { err => std.sys.Stdio.eprintln("resload: capture write failed") }
+            },
+            .None => { std.sys.Stdio.eprintln("resload: offscreen capture refused") },
+        }
+        sang.resource_shutdown(reg, req)
+        let _ = std.tasks.Task.join(move t)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+    if o.trace != "" {
+        let content = ""
+        for line in trace_lines {
+            content.push(line)
+            content.push("\n")
+        }
+        let _ = try { std.sys.Fs.write(o.trace, std.bytes.of_str(content))? } catch { err => std.sys.Stdio.eprintln("resload: trace write failed") }
+    }
+    let active = 0u64
+    let k = 0u64
+    while k < n {
+        if mids[k] != 0u64 { active += 1u64 }
+        let mp = models[k]
+        let st = 0u64
+        if o.mode == MODE_ASYNC {
+            if ids[k] != 0u64 { st = sang.resource_state(reg, ids[k]) } else { st = sang.RES_ERROR }
+        } else {
+            if ids[k] != 0u64 { st = sang.RES_ACTIVE } else { st = sang.RES_ERROR }
+        }
+        std.sys.Stdio.eprintln("resload.model path=${mp} id=${ids[k]} state=${st} model_id=${mids[k]}")
+        k += 1u64
+    }
+    let mode_name = if o.mode == MODE_SYNC { "sync" } else { "async" }
+    let b = sang.resource_bytes(reg)
+    std.sys.Stdio.eprintln("resload.result mode=${mode_name} budget=${o.budget} frames=${o.frames} models=${n} active=${active} failed=${n - active} worst_frame_ns=${worst_all} worst_load_ns=${worst_load} worst_steady_ns=${worst_steady} worst_poll_ns=${worst_poll} load_frames=${load_frames} bytes_read=${b.0} bytes_sent=${b.1}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = rl_parse_args(args.view_of())
+        match move parsed {
+            .Ok(o) => {
+                provide { ui.WindowHost, sang.GpuHost, std.tasks.PoolTasks } {
+                    rl_run(o)
+                }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("resload: ${e}")
+                std.sys.Stdio.eprintln("resload: usage: resload [--sync|--async] [--budget B] [--frames N] [--width W] [--height H]")
+                2u8
+            },
+        }
+    }
+}

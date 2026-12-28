@@ -2,76 +2,121 @@
 
 ## Overview
 
-SANG is a library package (namespace `sang`, no entry point) in a Blood
-workspace. A game consumes it as a dependency and owns the main loop,
-the window, and the game state.
+SANG is a library package (namespace sang, no entry point) in a Blood
+workspace of 19 members (workspace.blood): the sang library itself, the
+viewer, seven examples (minimal, physics, weapon_proof, debris_proof,
+corpse_proof, crowd, scale), and the vendored dependencies under
+vendor/ (abi, image, math, ui and the ui.* satellite packages, verify).
+A game consumes SANG as a dependency and owns the main loop, the window
+and the game state. Blood 0.0.23, release builds on the reference
+machine (dev builds fail there with a TLS error).
+
+Repository layout: sang/ is the library (Blood modules + the FFI C
+sources), examples/ are runnable boards and benchmarks, viewer/ is the
+model viewer, vendor/ holds the vendored dependencies, scripts/ the
+build and verification entry points (scripts/blood wrapper, verify,
+benchmark), docs/ this document, the API reference (docs/api/) and the
+benchmarks (docs/BENCHMARKS.md).
 
 ## Layers
 
-```
+~~~
 +---------------------------+
 |  Game (your code)          |  main loop, game state, input mapping
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
-|  collision, procgen        |  2D XZ physics, terrain generation
-|  camera, ortho_camera,     |  perspective, isometric, orbit cameras
-|  orbit_camera, mouse       |  input and picking
-|  glb, glb_render,          |  glTF 2.0 loading, animation, skinning
-|  glb_texture,              |  textures and materials
+|  collision                 |  2D XZ circles/AABBs, intrusive grid world
+|  solids, debris, corpse,   |  3D visual physics: yaw boxes with height,
+|  body_contact,             |  visual rigid debris, corpse slide, limb IK,
+|  weapon_contact, rig_points|  weapon contact, measured rig contact points
+|  camera, ortho_camera,     |  perspective, isometric, orbit cameras,
+|  orbit_camera, mouse,      |  input and picking
+|  interaction               |
+|  glb, glb_dress, glb_render,|  glTF 2.0 loading, animation clips, pose
+|  glb_texture, mesh,        |  evaluation, dressing, textures, materials
 |  model_transform           |  instance transforms
-|  gpu, gpu_skin, gpu_hdr,   |  GPU 3D pipeline (forward + deferred)
-|  gpu_shadow, gpu_pcss,     |  shadows, bloom, environment, post-FX
-|  gpu_bloom, gpu_env,       |
-|  gpu_post, gpu_fx,         |
-|  gpu_tex, gpu_timing,      |
-|  gpu_clip                  |
-|  audio, wav                |  procedural audio, mixer, WAV decoding
-|  debug, interaction,       |  metrics, input aggregation
-|  hdr_loop, hdr_math        |  HDR loop helpers
+|  gpu_state, gpu_host,      |  GPU 3D pipeline: limits and @repr(C)
+|  gpu_graph, gpu_frame,     |  structs, FFI declarations, renderer and
+|  gpu_geometry, gpu_models, |  pipelines, frame loop, gather/cull/sort,
+|  gpu_skin, gpu_lighting,   |  models and instances, GPU skinning and
+|  gpu_shadow, gpu_pcss,     |  instancing API (single + batched), G-buffer
+|  gpu_env, gpu_bloom,       |  and lighting, shadows (PCF/PCSS), environment,
+|  gpu_post, gpu_effects,    |  bloom, post-FX (SSAO, FXAA, grading, dither),
+|  gpu_hdr, gpu_fx,          |  HDR deferred path, sprites and effects
+|  gpu_tex, gpu_textures,    |  textures and image decode (tex_image),
+|  tex_image, gpu_timing,    |  GPU timestamps, clip, surface, values,
+|  gpu_clip, gpu_surface,    |  WGSL shaders (gpu_wgsl_*)
+|  gpu_values, gpu_wgsl_*,   |
+|  hdr_loop, hdr_math        |  and HDR loop helpers
+|  audio, audio_mix,         |  procedural audio, the mixer, the
+|  audio_rt, wav, ogg        |  real-time thread side, WAV and Ogg decode
+|  procgen, procgen_surface  |  terrain generation
+|  debug, aura_fx, cpu_scope, resources |  metrics, extra effects, CPU scopes, async loading
 +---------------------------+
-|  FFI C sources             |  gpu_rhi.c, audio_host.c,
-|  (sang/*.c)                |  audio_alsa.c, ogg_vorbis.c
+|  FFI C sources (sang/*.c)  |  gpu_rhi.c (wgpu-native RHI), gpu_window_*
+|  and headers (*.h)         |  .c (window system glue), audio_host.c
+|                            |  (portable audio host), audio_alsa.c
+|                            |  (ALSA device), audio_device_none.c,
+|                            |  ogg_vorbis.c (Vorbis, main thread only);
+|                            |  audio_device.h (host/device contract),
+|                            |  gpu_window.h
 +---------------------------+
 |  Vendored dependencies     |  image, math, ui, abi, verify (vendor/)
 +---------------------------+
-|  Host platform             |  Linux, Wayland/XCB, Vulkan,
-|                            |  wgpu-native, ALSA
+|  Host platform             |  Linux first (Vulkan via wgpu-native,
+|                            |  ALSA), Windows stubs present
 +---------------------------+
-```
+~~~
 
 ## Path of a frame
 
-1. **Input**: the host delivers raw events. `mouse.blood` derives
-   mouse state; the game maps inputs to actions.
-2. **Simulation**: `advance_fixed()` converts elapsed time into a
-   bounded number of fixed steps. Each step calls the game's tick
-   function, which uses `engine.blood` primitives. Simulation is
-   deterministic: same seed + same inputs = same final state.
-3. **Animation**: the game advances animation clip time and computes
-   bone matrices (CPU skinning via `glb.blood`, or GPU skinning via
-   `gpu_skin.blood`).
-4. **Rendering**: the game calls `gpu_begin_frame()`, sets camera
-   uniforms, submits meshes (static, skinned, or rigged scenes), then
-   presents. The 3D pass encodes before the UI HUD on the same
-   encoder — no CPU readback, no per-frame image upload.
-5. **Audio**: the game triggers sounds; `audio.blood` mixes them into
-   the output stream: `audio_rt.blood` runs `audio_mix.blood` in the thread
-   of the device, one call per block.
+1. **Input**: the host delivers raw events; mouse.blood derives mouse
+   state and the game maps inputs to actions.
+2. **Simulation**: advance_fixed() (fixed_clock.blood) converts elapsed
+   time into a bounded number of fixed 60 Hz steps (sang.FIXED_DT); each
+   step calls the game tick, which uses engine.blood primitives and the
+   physics modules.
+3. **Animation and CPU submit**: the game advances clip time and evaluates
+   poses (glb_rigged_scene_pose_clip_at, glb.blood; GPU skinning does the
+   blending in the vertex shader, gpu_skin.blood), then submits instances
+   between gpu_begin_frame() and the flush — per instance
+   (gpu_submit_static_instance / gpu_submit_instance) or per batch of one
+   model (gpu_submit_static_instances / gpu_submit_instances). Measured on
+   the reference machine: ~14-15 us per skinned pose (cyborg-rig, 48
+   joints), ~74-94 ns per statically submitted instance single vs ~17-24 ns
+   batched (3.5-4.8x faster on static scenes; no significant win on skinned
+   characters, where pose evaluation dominates).
+4. **Rendering**: the game sets camera uniforms and presents
+   (ui.Window.flush). The renderer runs either the simple forward path
+   (gpu_set_view_proj, one directional light) or the HDR deferred path
+   (gpu_hdr_*: shadow, gbuffer, ssao, lighting, reflect, fx, bloom,
+   composite, fxaa, upscale). The 3D pass encodes before the UI HUD on the
+   same encoder — no CPU readback, no per-frame image upload. Real GPU
+   timestamps are readable through gpu_timing_read/gpu_timing_pass_ns on
+   the HDR path; the simple forward path reports cpu_only.
+5. **Audio**: the game triggers sounds; audio_rt.blood runs audio_mix.blood
+   in the device thread, one call per block (see Audio architecture).
+
+At crowd scale the CPU submit crossed 464 native C calls per frame before
+batching, 94 percent of them HostArray staging operations (measured with a
+temporary instrumented build, audit section c).
 
 ## Determinism
 
-The simulation layer (`engine.blood`, `fixed_clock.blood`,
-`collision.blood`, `procgen.blood`) is fully deterministic:
+The simulation layer (engine.blood, fixed_clock.blood, collision.blood,
+procgen.blood) is fully deterministic:
 
 - Fixed 60 Hz timestep — no variable delta time in simulation.
-- `same_state()` compares state bits for replay verification.
-- `procgen.blood` generates terrain from integer seeds.
+- same_state() compares state bits for replay verification.
+- procgen.blood generates terrain from integer seeds.
 - Catch-up is bounded; excess time is dropped, never spirals.
 
-Rendering is not bit-deterministic across GPUs, but the simulation
-that drives it is.
+Rendering is not bit-deterministic across GPUs, but the simulation that
+drives it is. Parallel pose evaluation (std.tasks.par_map) was measured
+bit-identical to the sequential evaluation on the same inputs (audit
+section f.4).
 
 ## C / Blood boundary
 
@@ -80,78 +125,178 @@ exposed to Blood via FFI:
 
 | C file | Role | FFI symbols |
 |---|---|---|
-| `gpu_rhi.c` | Execution layer over wgpu-native: creates objects from descriptors, replays command buffers | `sang_gpu_*` |
-| `gpu_window_linux.c` | Pre-pass hook of the Linux window, behind `gpu_window.h` | none |
-| `audio_host.c` | Lock-free rings, clip memory, null mode; hands blocks to the Blood mixer | `sang_audio_*` |
-| `audio_alsa.c` | Linux output and its thread, behind `audio_device.h` | none |
-| `ogg_vorbis.c` | OGG/Vorbis decoding (libvorbisfile) | `sang_ogg_*` |
+| gpu_rhi.c | Execution layer over wgpu-native: creates objects from descriptors, replays command buffers; the only file that names wgpu-native | sang_gpu_* |
+| gpu_window_linux.c / gpu_window_win.c / gpu_window_none.c | Pre-pass hook of the window system, behind gpu_window.h | none |
+| audio_host.c | Lock-free rings, clip memory, null mode, device-loss state machine; hands blocks to the Blood mixer | sang_audio_* |
+| audio_alsa.c | Linux output and its thread, behind audio_device.h | none (calls the host) |
+| audio_device_none.c | No-output stub behind audio_device.h | none |
+| ogg_vorbis.c | OGG/Vorbis decoding (libvorbisfile), main thread only | sang_ogg_* |
 
-The FFI boundary is declared in `sang/package.blood`. The sandbox is
-not disabled; C sources are compiled with the workspace's compiler
-wrapper (`tools/wgpu-cc`).
-
-All game-facing logic — simulation, cameras, GLB parsing, scene
-graph, animation sampling, texture decoding and mipmaps — is pure Blood, and
-so is the whole renderer. C is used only where direct hardware access (GPU,
+The FFI boundary is declared in sang/package.blood. The sandbox is not
+disabled; C sources are compiled with the workspace's compiler wrapper
+(tools/wgpu-cc). All game-facing logic — simulation, cameras, GLB parsing,
+animation sampling, texture decoding and mipmaps — is pure Blood, and so
+is the whole renderer. C is used only where direct hardware access (GPU,
 audio device) requires it.
-
-## Renderer
-
-Blood owns the frame: which passes run, with which pipelines, what is culled,
-sorted, batched and uploaded, and every shader. `gpu_rhi.c` holds no shader and
-takes no rendering decision; it is the only file that names wgpu-native.
-
-| File | Role |
-|---|---|
-| `gpu_host.blood` | The FFI service: descriptors, format and state codes, command buffer |
-| `gpu_graph.blood` | State of a frame, creation helpers, lifetime scopes, pipeline builders |
-| `gpu_frame.blood` | Entry point of the hook, order of the passes, prewarm, offscreen capture |
-| `gpu_geometry.blood` | Static and skinned geometry, culling, batching, shadow map, cutout |
-| `gpu_textures.blood` | Texture objects and their bind groups |
-| `gpu_lighting.blood` | G-buffer, deferred lighting, environment, reflections, light volume |
-| `gpu_effects.blood` | Post-processing, bloom, transparent effects, render scale, timestamps |
-| `gpu_models.blood`, `gpu_state.blood`, `gpu_values.blood` | Uploaded models, settings and counters, input checks |
-| `gpu_wgsl_*.blood` | Shaders |
 
 Three rules keep the boundary cheap:
 
-- **Commands are grouped.** A pass is recorded in Blood as `u32` words
-  (`GpuCommands`) and replayed by one `run` call, whatever the number of draws.
-- **Bulk data does not cross twice.** Meshes, instances and palettes are handed
-  over as slices; per-frame arrays are uploaded in one write each.
-- **Objects belong to scopes.** Every GPU object is created in a numbered scope,
-  and releasing a scope releases what it holds. Losing the device releases all.
+- **Commands are grouped.** A pass is recorded in Blood as u32 words
+  (GpuCommands) and replayed by one run call, whatever the number of draws
+  (measured: 1 record + 1 run per frame at crowd scale).
+- **Bulk data does not cross twice.** Meshes, instances and palettes are
+  handed over as slices; per-frame arrays are uploaded in one write each.
+  Instance submission additionally offers batched APIs
+  (gpu_submit_static_instances / gpu_submit_instances) that push a whole
+  model's instances in one call — measured 3.5-4.8x faster CPU submit on
+  static scenes (50k objects: 4.18 ms -> 1.18 ms p50) with identical
+  draws and bytes.
+- **Objects belong to scopes.** Every GPU object is created in a numbered
+  scope, and releasing a scope releases what it holds. Losing the device
+  releases all.
 
-A backend other than wgpu-native replaces `gpu_rhi.c`; if it does not read WGSL,
-it also has to translate the shaders.
+A backend other than wgpu-native replaces gpu_rhi.c; if it does not read
+WGSL, it also has to translate the shaders.
+
+## Renderer
+
+Blood owns the frame: which passes run, with which pipelines, what is
+culled, sorted, batched and uploaded, and every shader. gpu_rhi.c holds
+no shader and takes no rendering decision.
+
+| File | Role |
+|---|---|
+| gpu_host.blood | The FFI service: descriptors, format and state codes, array and command buffer declarations (single-item and slice wrappers) |
+| gpu_graph.blood | State of a frame, creation helpers, lifetime scopes, pipeline builders |
+| gpu_frame.blood | Entry point of the hook, order of the passes, prewarm, offscreen capture; gpu_begin_frame clears the per-frame arrays |
+| gpu_geometry.blood | Static and skinned geometry, culling, batching, shadow map, cutout |
+| gpu_models.blood / gpu_skin.blood | Uploaded models, instances and palettes; single and batched submission APIs; draw and cull stats |
+| gpu_state.blood / gpu_values.blood | Limits, @repr(C) structs, settings and counters, input checks |
+| gpu_textures.blood / gpu_tex.blood / tex_image.blood | Texture objects, bind groups, image decode and mip chains |
+| gpu_lighting.blood | G-buffer, deferred lighting, environment, reflections, light volume |
+| gpu_shadow.blood / gpu_pcss.blood | Shadow map, PCF and PCSS filtering |
+| gpu_env.blood / gpu_bloom.blood | Environment map, sky, fog, wet surfaces; bloom pyramid |
+| gpu_post.blood / gpu_effects.blood | Post-processing (SSAO, FXAA, grading, dither), bloom composite, transparent effects, render scale |
+| gpu_hdr.blood / hdr_loop.blood / hdr_math.blood | HDR deferred path and its loop helpers |
+| gpu_fx.blood / aura_fx.blood | Sprites, ribbons, decals, extra effects |
+| gpu_timing.blood | GPU timestamp queries and percentiles (HDR path) |
+| gpu_clip.blood / gpu_surface.blood | Clip planes, surface flags |
+| gpu_wgsl_*.blood | Shaders |
+
+## Engine budgets (gpu_state.blood, debris.blood, corpse.blood)
+
+| Budget | Value |
+|---|---|
+| materials | 1024 |
+| vertices / indices (global arrays) | 4 194 304 / 8 388 608 |
+| models | 320 |
+| instances per model per frame | 256 |
+| joint palette matrices per frame (all instances) | 16 384 |
+| lights (HDR path) | 64 |
+| textures | 64 |
+| fx sprites / ribbon points / segments / decals | 4096 / 4096 / 4096 / 1024 |
+| debris bodies (DEBRIS_CAP) | 128 |
+| corpses (fixed reserve) | 48 |
+
+Scale consequences, measured with examples/scale (reference machine,
+loaded): 50 000 objects need 196 model slots (256 instances each), 196
+instanced draws per pass, 600 000 triangles and 7.2 MB of instance upload
+per frame (144 B per instance); CPU submit 4.18 ms p50 single-submit,
+1.18 ms p50 batched. Animated characters are capped by the palette budget
+(16384 / joints, e.g. 341 characters of the 48-joint cyborg-rig) and by
+256 instances per model, whichever comes first; 340 characters submit
+cleanly over 2 model slots. GPU timestamps are not wired on the simple
+forward path, so these scenes report CPU times and counters (status
+cpu_only); per-pass GPU times come from crowd --bench on the HDR path.
+
+## Audio architecture
+
+- audio_mix.blood is the mixer (fixed size, never allocates); two
+  callers: AudioEngine (offline, calling thread) and AudioRt (device
+  thread, audio_rt.blood).
+- audio_host.c (portable C) owns the lock-free SPSC rings and their
+  atomics, the clip memory, and the opaque AudioRt state; the game
+  thread produces events and music/speech, the device thread consumes.
+- audio_device.h is the contract between host and one system backend:
+  the backend opens/starts/closes the device, runs the thread that pulls
+  blocks (sang_audio_host_block) and reports writes
+  (sang_audio_host_written), reports a durable loss through
+  sang_audio_host_device_lost, and reopens through
+  sang_audio_device_reopen. ALSA is implemented (audio_alsa.c);
+  audio_device_none.c is the no-output stub; a WASAPI backend implements
+  the same contract.
+- Device loss: the device thread detects a durable loss (unplug,
+  -ENODEV/-EBADFD, a streak of 32 failed blocks, refused latency
+  renegotiation), reports it with an atomic store only (no allocation,
+  no lock, no blocking in the real-time callback) and exits instead of
+  spinning. The main thread calls sang_audio_maintain(now_ms) once per
+  frame, which reopens at most once per 250 ms until the device returns.
+  Queries: sang_audio_device_lost, sang_audio_reopen_attempts,
+  sang_audio_reopen_ok.
+- Latency: 25 ms requested (SANG_AUDIO_LATENCY_US, 5000..60000), adaptive
+  buffer (AudioAdapt) steps up after two misses in 10 s and back down
+  after two clean minutes; 512-frame blocks at 48 kHz.
+- Null mode (open_null + pump + dump_read) runs the same mixer without
+  device or thread, for deterministic tests.
 
 ## Porting to another system
 
-Only Linux is built and tested. What depends on the system is behind two
-headers, so that a port adds files instead of changing the engine:
+Linux is the built and tested system; Windows has stubs and an active
+port workstream. What depends on the system is behind two headers, so
+that a port adds files instead of changing the engine:
 
 | Interface | Linux | Without an implementation |
 |---|---|---|
-| `gpu_window.h`: run a function before the interface is drawn, on the device, encoder and target of the window | `gpu_window_linux.c` | `gpu_window_none.c`: `gpu_attach` fails with `GPU_ERR_NO_HOST` |
-| `audio_device.h`: open, start and close a 48 kHz stereo output that pulls blocks from its own thread | `audio_alsa.c` | `audio_device_none.c`: `AudioHost.open` fails, null mode works |
+| gpu_window.h: run a function before the interface is drawn, on the device, encoder and target of the window | gpu_window_linux.c | gpu_window_none.c: gpu_attach fails with GPU_ERR_NO_HOST |
+| audio_device.h: open, start, close, reopen a 48 kHz stereo output that pulls blocks from its own thread, and report durable loss | audio_alsa.c | audio_device_none.c: AudioHost.open fails, null mode works, reopen fails |
 
-A port adds its section to `sang/package.blood` with `gpu_rhi.c`,
-`audio_host.c`, `ogg_vorbis.c` and one file per interface. The larger part of
-the work is in the window host of `vendor/ui`: it presents with Metal on macOS
-and Direct3D 12 on Windows, and has to offer a WebGPU device for the 3D pass.
+A port adds its section to sang/package.blood with gpu_rhi.c,
+audio_host.c, ogg_vorbis.c and one file per interface. The larger part of
+the work is in the window host of vendor/ui: it presents with Metal on
+macOS and Direct3D 12 on Windows, and has to offer a WebGPU device for
+the 3D pass.
+
+## Testing and benchmarks
+
+- Tests live in sibling *_tests.blood files; the sang suite runs 406
+  tests. scripts/verify runs check, the sang test suite, lint, and
+  viewer smoke boards.
+- Examples double as headless GPU boards and benchmarks: crowd --bench
+  (per-pass GPU timestamps on the HDR path, P50/P95, study flags
+  --lights/--shadow-size/--render-scale/--shadow-pcss) and examples/scale
+  (objects 1k/10k/50k, animated characters up to the palette budget,
+  physical bodies, P50/P95/P99, with a --batch A/B flag for the
+  submission path). scripts/benchmark drives the crowd matrix.
+- Headless captures do not prove native keyboard focus; manual validation
+  stays separate.
+
+## Platforms
+
+Linux first (gpu_window_linux.c, audio_alsa.c, Vulkan through
+wgpu-native 29.x). Windows has gpu_window_win.c and the no-output audio
+stub; the WASAPI backend plugs into the same audio_device.h contract.
+The wgpu-native feature set actually proven on the reference GPU
+(GTX 960, driver 580.196.11): timestamp queries (inside and outside
+passes), occlusion queries, compute, drawIndirect, multiDrawIndirect and
+multiDrawIndirectCount, timestamp period 1 ns.
 
 ## Workspace layout
 
-```
-workspace.blood          members: sang, viewer, vendor/*
+~~~
+workspace.blood          19 members: sang, viewer, examples/*, vendor/*
 sang/                    the library package
-  package.blood          deps: math, ui (allow_ffi)
-  *.blood                Blood sources and *_tests.blood
-  *.c, *.h               FFI C sources
+  package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
+  *.blood                Blood sources and *_tests.blood siblings
+  *.c, *.h               FFI C sources and interface headers
+examples/                minimal, physics, weapon_proof, debris_proof,
+                         corpse_proof, crowd (GPU bench), scale (scale bench)
 viewer/                  demo executable (sang_viewer.main)
 vendor/                  vendored dependencies
   math/                  math types (Vec3, Mat4, ...)
-  ui/                    window, 2D rendering, text
+  ui/                    window, 2D rendering, text (+ ui.* satellites)
+  image/                 image decode
   abi/                   host ABI definitions
   verify/                verification helpers
-```
+scripts/                 blood wrapper, verify, verify-native, benchmark
+docs/                    ARCHITECTURE.md, api/, BENCHMARKS.md, CHANGELOG.md
+~~~

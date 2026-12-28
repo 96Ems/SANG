@@ -37,6 +37,11 @@ pub struct AudioVoice {
     pub pan: f32 = 0.0f32
     pub gain_target: f32 = 1.0f32
     pub pan_target: f32 = 0.0f32
+    /// One-pole lowpass coefficient (1 = open, small = muffled), its target,
+    /// and the filter memory. Smoothed by render toward lp_target.
+    pub lp: f32 = 1.0f32
+    pub lp_target: f32 = 1.0f32
+    pub lp_state: f32 = 0.0f32
     /// Fade-in (loops) and release fade (voice steal).
     pub fade_in_left: u32 = 0u32
     pub fade_in_total: u32 = 0u32
@@ -69,6 +74,10 @@ pub struct AudioMix {
     pub buses_cur: [f32; 4] = [0.80f32, 0.60f32, 0.75f32, 0.65f32]
     pub duck_target: f32 = 1.0f32
     pub duck_current: f32 = 1.0f32
+    /// Per-bus lowpass coefficient (1 = open) and its smoothed current value.
+    /// Steers the per-voice lowpass of every voice on the bus (minimum wins).
+    pub bus_lp: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    pub bus_lp_cur: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
 }
 
 /// Gains of one block, from its first to its last frame.
@@ -224,6 +233,11 @@ fn mix_make_room(mut m: AudioMix, clip: u64) {
 /// Triggers a clip on the effects bus. The caller has checked that the clip
 /// exists and is not empty. Returns the voice + 1, or 0 if refused.
 fn mix_play(mut m: AudioMix, clip: u64, looped: bool, gain: f32, pan: f32, priority: u8, vary: bool) -> u64 {
+    mix_play_lp(mut m, clip, looped, gain, pan, priority, vary, 1.0f32)
+}
+
+/// Same as mix_play with an occlusion lowpass coefficient (1 = open).
+fn mix_play_lp(mut m: AudioMix, clip: u64, looped: bool, gain: f32, pan: f32, priority: u8, vary: bool, lp: f32) -> u64 {
     if !mix_throttle_allow(mut m, clip) { return 0u64 }
     mix_make_room(mut m, clip)
     let level = mix_bounded(gain, 0.0f32, 4.0f32)
@@ -252,6 +266,8 @@ fn mix_play(mut m: AudioMix, clip: u64, looped: bool, gain: f32, pan: f32, prior
         pan: place,
         gain_target: level,
         pan_target: place,
+        lp: mix_bounded(lp, 0.0f32, 1.0f32),
+        lp_target: mix_bounded(lp, 0.0f32, 1.0f32),
         fade_in_left: MIX_PLAY_FADE_FRAMES,
         fade_in_total: MIX_PLAY_FADE_FRAMES,
     }
@@ -267,6 +283,11 @@ fn mix_cut(mut m: AudioMix, clip: u64, fade_frames: u32) {
 
 /// Starts a loop, without throttling nor variation. Same contract as mix_play.
 fn mix_start_loop(mut m: AudioMix, clip: u64, gain: f32, pan: f32, priority: u8, bus: u8, channel: u32) -> u64 {
+    mix_start_loop_lp(mut m, clip, gain, pan, priority, bus, channel, 1.0f32)
+}
+
+/// Same as mix_start_loop with an occlusion lowpass coefficient (1 = open).
+fn mix_start_loop_lp(mut m: AudioMix, clip: u64, gain: f32, pan: f32, priority: u8, bus: u8, channel: u32, lp: f32) -> u64 {
     let slot = match mix_take_slot(mut m, priority, false) {
         .None => { return 0u64 },
         .Some(free) => free,
@@ -285,6 +306,8 @@ fn mix_start_loop(mut m: AudioMix, clip: u64, gain: f32, pan: f32, priority: u8,
         pan: place,
         gain_target: level,
         pan_target: place,
+        lp: mix_bounded(lp, 0.0f32, 1.0f32),
+        lp_target: mix_bounded(lp, 0.0f32, 1.0f32),
         fade_in_left: AUDIO_LOOP_FADE_FRAMES,
         fade_in_total: AUDIO_LOOP_FADE_FRAMES,
     }
@@ -292,8 +315,15 @@ fn mix_start_loop(mut m: AudioMix, clip: u64, gain: f32, pan: f32, priority: u8,
 }
 
 fn mix_steer(mut m: AudioMix, slot: u64, gain: f32, pan: f32) {
+    let lp = m.voices[slot].lp_target
+    mix_steer_lp(mut m, slot, gain, pan, lp)
+}
+
+/// Same as mix_steer, also steering the occlusion lowpass target.
+fn mix_steer_lp(mut m: AudioMix, slot: u64, gain: f32, pan: f32, lp: f32) {
     m.voices[slot].gain_target = std.f32.clamp(gain, 0.0f32, 4.0f32)
     m.voices[slot].pan_target = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    m.voices[slot].lp_target = mix_bounded(lp, 0.0f32, 1.0f32)
 }
 
 /// Fades a voice out over 40 ms; frees it at once if it is already silent.
@@ -342,8 +372,10 @@ fn mix_slot(m: AudioMix, slot: u64) -> AudioVoice {
 fn mix_voice(mut m: AudioMix, slot: u64, samples: [f32], ramps: MixRamps, mut out: [f32]) {
     let v = mix_slot(m, slot)
     let releasing = slot >= AUDIO_MAX_VOICES
+    let bus = std.num.min<u64>(v.bus.to_u64(), 3u64)
+    let lp_cap = m.bus_lp_cur[bus]
     let after = v
-    after.active = mix_voice_run(mut after, releasing, samples, ramps, mut out)
+    after.active = mix_voice_run(mut after, releasing, samples, ramps, lp_cap, mut out)
     if releasing { m.releases[slot - AUDIO_MAX_VOICES] = after } else { m.voices[slot] = after }
 }
 
@@ -359,7 +391,7 @@ fn mix_add_plain(samples: [f32], gl0: f32, dgl: f32, gr0: f32, dgr: f32, mut out
 }
 
 /// Returns whether the voice is still active after the block.
-fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixRamps, mut out: [f32]) -> bool {
+fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixRamps, lp_cap: f32, mut out: [f32]) -> bool {
     let count = samples.len()
     if count == 0u64 { return false }
     let n = ramps.frames
@@ -390,12 +422,16 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
         if v.gain_target <= 0.00001f32 && v.gain <= 0.00001f32 { return false }
         v.gain = mix_toward(v.gain, v.gain_target, nf / AUDIO_VOICE_RAMP_FRAMES)
         v.pan = mix_toward(v.pan, v.pan_target, 2.0f32 * nf / AUDIO_VOICE_RAMP_FRAMES)
+        v.lp = mix_toward(v.lp, v.lp_target, nf / AUDIO_VOICE_RAMP_FRAMES)
         let ang1 = (v.pan + 1.0f32) * quarter
         gl1 = std.f32.cos(ang1) * v.gain * bg1
         gr1 = std.f32.sin(ang1) * v.gain * bg1
         fade_left = v.fade_in_left
         fade_total = std.f32.max(1.0f32, v.fade_in_total.to_f32())
     }
+    // Effective lowpass: the voice coefficient capped by its bus filter.
+    let lp_eff = std.f32.min(v.lp, lp_cap)
+    let filtering = lp_eff < 0.999f32 || v.lp_target < 0.999f32 || lp_cap < 0.999f32
     let dgl = (gl1 - gl0) * inv_n
     let dgr = (gr1 - gr0) * inv_n
     let length = count.to_f32()
@@ -408,7 +444,7 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
         if reach > 0.0f32 { plain = std.num.min<u64>(n, reach.to_u32().to_u64()) }
         let first = cursor.to_u32().to_u64()
         let exact = v.pitch == 1.0f32 && first.to_f32() == cursor
-        if exact {
+        if exact && !filtering {
             mix_add_plain(samples[first..first + plain], gl0, dgl, gr0, dgr, mut out)
             cursor += plain.to_f32()
         } else {
@@ -416,9 +452,11 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
                 let i0 = cursor.to_u32().to_u64()
                 let pair = samples[i0..i0 + 2u64]
                 let s = pair[0u64] + (pair[1u64] - pair[0u64]) * (cursor - i0.to_f32())
+                if filtering { v.lp_state += lp_eff * (s - v.lp_state) }
+                let fs = if filtering { v.lp_state } else { s }
                 let fi = i.to_f32()
-                out[i * 2u64] += s * (gl0 + dgl * fi)
-                out[i * 2u64 + 1u64] += s * (gr0 + dgr * fi)
+                out[i * 2u64] += fs * (gl0 + dgl * fi)
+                out[i * 2u64 + 1u64] += fs * (gr0 + dgr * fi)
                 cursor += v.pitch
             }
         }
@@ -433,6 +471,8 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
         let i1 = if i0 + 1u64 < count { i0 + 1u64 } else if v.looped { 0u64 } else { i0 }
         let s0 = samples[i0]
         let s = s0 + (samples[i1] - s0) * (cursor - i0.to_f32())
+        if filtering { v.lp_state += lp_eff * (s - v.lp_state) }
+        let fs = if filtering { v.lp_state } else { s }
         let left = if fade_left > i.to_u32() { fade_left - i.to_u32() } else { 0u32 }
         let fade = if releasing {
             std.f32.clamp(left.to_f32() / fade_total, 0.0f32, 1.0f32)
@@ -440,8 +480,8 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
             std.f32.clamp(1.0f32 - left.to_f32() / fade_total, 0.0f32, 1.0f32)
         } else { 1.0f32 }
         let fi = i.to_f32()
-        out[i * 2u64] += s * ((gl0 + dgl * fi) * fade)
-        out[i * 2u64 + 1u64] += s * ((gr0 + dgr * fi) * fade)
+        out[i * 2u64] += fs * ((gl0 + dgl * fi) * fade)
+        out[i * 2u64 + 1u64] += fs * ((gr0 + dgr * fi) * fade)
         cursor += v.pitch
         if cursor >= length && v.looped { cursor -= length }
     }
@@ -497,6 +537,9 @@ fn mix_end(mut m: AudioMix, ramps: MixRamps, mut out: [f32]) -> u64 {
     m.master_cur = ramps.master1
     m.buses_cur = ramps.bus1
     m.duck_current = ramps.duck1
+    for i in 0..4u64 {
+        m.bus_lp_cur[i] = mix_toward(m.bus_lp_cur[i], m.bus_lp[i], ramps.frames.to_f32() / AUDIO_VOICE_RAMP_FRAMES)
+    }
     m.time_frames += ramps.frames
     over
 }

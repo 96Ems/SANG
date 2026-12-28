@@ -59,7 +59,7 @@ jobs:
           # hard import of wgpu_native.dll does not resolve there and every executed test
           # exits 53 (low byte of 0xC0000135 STATUS_DLL_NOT_FOUND; to confirm by this run).
           # Put the DLL directory on the job PATH so the loader finds it everywhere.
-          Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE/sang/.ci-wgpu/lib"
+          Add-Content $env:GITHUB_PATH (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
           $bs = [char]92
           $wgpuPath = ($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", $bs
           "wgpu PATH entry: $wgpuPath"
@@ -88,12 +88,115 @@ jobs:
           clang --version; if ($LASTEXITCODE -ne 0) { throw "clang not found on PATH" }
           lld-link --version; if ($LASTEXITCODE -ne 0) { throw "lld-link not found on PATH" }
 
+      - name: Run the pure key contract test (shared US/FR table)
+        shell: pwsh
+        run: |
+          # Windowless proof of the key contract against the real Windows layout
+          # machinery (ToUnicodeEx with the US and FR layouts). Needs the Windows
+          # SDK headers/libs: enter the VS developer shell when available, and
+          # link user32/kernel32 explicitly (clang adds the CRT default libs itself).
+          $vs = Get-ChildItem "C:/Program Files/Microsoft Visual Studio/2022" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          $mod = if ($vs) { Join-Path $vs.FullName "Common7/Tools/Microsoft.VisualStudio.DevShell.dll" } else { $null }
+          if ($mod -and (Test-Path $mod)) {
+            Import-Module $mod
+            Enter-VsDevShell -VsInstallPath $vs.FullName -DevCmdArguments "-arch=x64 -no_logo" | Out-Null
+            "VS developer shell entered: $($vs.FullName)"
+          } else {
+            "VS dev shell module not found; relying on clang auto-detection"
+          }
+          clang -std=c23 -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I vendor/ui -I vendor/ui/win vendor/ui/win/key_events_test_win.c vendor/ui/win/key_win.c -o out/key_events_test_win.exe -luser32 -lkernel32 2>&1 | Tee-Object logs/keytest-build.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & out/key_events_test_win.exe 2>&1 | Tee-Object logs/keytest-run.log
+          exit $LASTEXITCODE
+
+      - name: Run the headless text wrap and width-cache probe (no window)
+        shell: pwsh
+        run: |
+          # Windowless proof that native wrapped breaks match the host wrap rule at
+          # scales 0.8 to 1.6 and that the shaped-glyph width cache keeps close
+          # scales (1.0 vs 1.01) distinct. DirectWrite shaping only: no HWND, no GPU.
+          $vs = Get-ChildItem "C:/Program Files/Microsoft Visual Studio/2022" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          $mod = if ($vs) { Join-Path $vs.FullName "Common7/Tools/Microsoft.VisualStudio.DevShell.dll" } else { $null }
+          if ($mod -and (Test-Path $mod)) {
+            Import-Module $mod
+            Enter-VsDevShell -VsInstallPath $vs.FullName -DevCmdArguments "-arch=x64 -no_logo" | Out-Null
+            "VS developer shell entered: $($vs.FullName)"
+          } else {
+            "VS dev shell module not found; relying on clang auto-detection"
+          }
+          clang -std=c23 -O1 -Wall -Wextra -Wshadow -Werror -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DCOBJMACROS vendor/ui/win/text_wrap_test_win.c -o out/text_wrap_test_win.exe -ldwrite -lole32 -luser32 2>&1 | Tee-Object logs/textwrap-build.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & out/text_wrap_test_win.exe 2>&1 | Tee-Object logs/textwrap-run.log
+          exit $LASTEXITCODE
+
       - name: Check (Blood typecheck)
         shell: pwsh
         run: |
           blood check 2>&1 | Tee-Object logs/check.log
           exit $LASTEXITCODE
 
+      - name: Probe one test exe (exit 53 ground truth, full hex code)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:BLOOD_NO_VERDICT_CACHE = "1"
+          $env:PATH += ";" + (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
+          # Run one pure-logic test through blood so a real test exe exists in a
+          # random %TEMP%/.k2-test* dir, exactly like the full test step does.
+          blood test 'sang.collision: a circle wedged in a gap narrower than itself can walk out' --engine native --release 2>&1 | Tee-Object logs/probe-test.log
+          "probe blood exit: $LASTEXITCODE"
+          $exe = Get-ChildItem "$env:TEMP" -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match "\.k2-test" } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($null -eq $exe) { $exe = Get-ChildItem "$env:LOCALAPPDATA\blood" -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+          if ($null -eq $exe) { "PROBE: no test exe found"; exit 0 }
+          "PROBE exe: $($exe.FullName)"
+          Copy-Item $exe.FullName "logs/probe-test.exe" -Force
+          $p = Start-Process -FilePath $exe.FullName -NoNewWindow -PassThru -Wait
+          $c = [uint32]$p.ExitCode
+          "PROBE direct run with full PATH, exit: 0x{0:X8} ({1})" -f $c, $c
+          $save = $env:PATH
+          $env:PATH = "C:\Windows\System32"
+          $p2 = Start-Process -FilePath $exe.FullName -NoNewWindow -PassThru -Wait
+          $c2 = [uint32]$p2.ExitCode
+          $env:PATH = $save
+          "PROBE run with scrubbed PATH (System32 only), exit: 0x{0:X8} ({1})" -f $c2, $c2
+          $llvm = "C:/Program Files/LLVM/bin/llvm-readobj.exe"
+          if (Test-Path $llvm) {
+            $raw = (& $llvm --coff-imports $exe.FullName 2>&1 | Out-String)
+            $raw | Set-Content "logs/probe-imports-raw.txt"
+            $imports = $raw -split "\r?\n" | Where-Object { $_ -match "Name:\s+\S+\.dll\s*$" } | ForEach-Object { (($_ -split "Name:\s+")[-1]).Trim() } | Sort-Object -Unique
+            foreach ($dll in $imports) {
+              $hit = $null
+              foreach ($d in (($env:PATH -split ";") + "$env:SystemRoot/System32" + $exe.DirectoryName)) {
+                $q = Join-Path $d $dll
+                if (Test-Path $q) { $hit = $q; break }
+              }
+              if ($hit) { "  OK      $dll => $hit" } else { "  MISSING $dll" }
+            }
+          } else { "llvm-readobj not found" }
+          exit 0
+      - name: Stage runtime DLLs in System32 for test exes
+        shell: pwsh
+        run: |
+          # blood test links every test exe into a random %TEMP%/.k2-test* dir and
+          # runs it immediately. The only non-system DLL in their import table is
+          # wgpu_native.dll; PATH does not reliably reach those child processes and
+          # the 300 ms copy loop of the test step loses the race against fast links,
+          # so exes die at load with 0xC0000135 (STATUS_DLL_NOT_FOUND, reported as
+          # exit 53). The loader searches System32 for every process: staging the
+          # runtime DLLs there makes test exes independent of their directory and
+          # of inherited PATH. The delivered zip is unchanged (DLLs next to the exe).
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          "admin: $admin"
+          foreach ($d in @("wgpu_native.dll", "dxcompiler.dll", "dxil.dll")) {
+            $src = Join-Path "sang/.ci-wgpu/lib" $d
+            if (Test-Path $src) {
+              try {
+                Copy-Item $src (Join-Path "C:\Windows\System32" $d) -Force -ErrorAction Stop
+                "staged $d in System32"
+              } catch { "WARN: cannot stage " + $d + " : $_" }
+            } else { "WARN: missing " + $src }
+          }
+          exit 0
       - name: Test sang (headless; the runner has no GPU)
         shell: pwsh
         continue-on-error: true
@@ -151,7 +254,7 @@ jobs:
           }
           foreach ($exe in Get-ChildItem "logs/probe-*.exe" -ErrorAction SilentlyContinue) {
             "=== imports of $($exe.Name)"
-            $imports = & $llvm --coff-imports $exe.FullName 2>&1 | Select-String "DLL Name" | ForEach-Object { ($_.Line -split "DLL Name:")[-1].Trim() }
+            $imports = & $llvm --coff-imports $exe.FullName 2>&1 | Select-String "Name: " | ForEach-Object { ($_.Line -split "Name: ")[-1].Trim() }
             foreach ($dll in $imports) {
               $hit = $null
               foreach ($d in $dirs) { $p = Join-Path $d $dll; if (Test-Path $p) { $hit = $p; break } }
@@ -198,6 +301,80 @@ jobs:
             "OK $f ($((Get-Item $f).Length) bytes)"
           }
 
+      - name: Run the viewer windowed (lot 5 proof)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:UI_WIN_PROFILE = "1"
+          $env:UI_WIN_LOG_EVENTS = "1"
+          $env:UI_WIN_CAPTURE_PATH = "$env:GITHUB_WORKSPACE/out/capture-windowed.png"
+          $env:UI_WIN_CAPTURE_FRAME = "30"
+          "=== lot 5 windowed proof: 12 s HWND window (WARP software rasterizer on this GPU-less runner) ==="
+          $proc = Start-Process -FilePath $env:VIEWER_EXE -ArgumentList "--model","assets/models/Fox.glb","--run-ms","12000" -NoNewWindow -PassThru -RedirectStandardOutput "logs/run-windowed.log" -RedirectStandardError "logs/run-windowed-err.log"
+          Start-Sleep -Seconds 4
+          "=== SendInput injection (keyboard by scan code, mouse move/click/wheel) ==="
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class WinInject {
+            [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+            [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+            [StructLayout(LayoutKind.Explicit)] public struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
+            [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+            public const uint INPUT_MOUSE = 0;
+            public const uint INPUT_KEYBOARD = 1;
+            public const uint KEYEVENTF_KEYUP = 0x0002;
+            public const uint KEYEVENTF_SCANCODE = 0x0008;
+            public const uint MOUSEEVENTF_MOVE = 0x0001;
+            public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+            public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+            public const uint MOUSEEVENTF_WHEEL = 0x0800;
+            public static uint Key(ushort vk, ushort scan, bool up) {
+              INPUT[] i = new INPUT[1];
+              i[0].type = INPUT_KEYBOARD;
+              i[0].ki.wVk = vk; i[0].ki.wScan = scan;
+              i[0].ki.dwFlags = (scan != 0 ? KEYEVENTF_SCANCODE : 0u) | (up ? KEYEVENTF_KEYUP : 0u);
+              return SendInput(1, i, Marshal.SizeOf(typeof(INPUT)));
+            }
+            public static uint Mouse(int dx, int dy, uint flags, uint data) {
+              INPUT[] i = new INPUT[1];
+              i[0].type = INPUT_MOUSE;
+              i[0].mi.dx = dx; i[0].mi.dy = dy; i[0].mi.dwFlags = flags; i[0].mi.mouseData = data;
+              return SendInput(1, i, Marshal.SizeOf(typeof(INPUT)));
+            }
+          }
+          "@
+          "inject A down/up by scan code 0x1E: $([WinInject]::Key(0x41, 0x1E, $false)) $([WinInject]::Key(0x41, 0x1E, $true))"
+          "inject Left down/up by VK 0x25: $([WinInject]::Key(0x25, 0, $false)) $([WinInject]::Key(0x25, 0, $true))"
+          "inject Shift down/up by scan code 0x2A: $([WinInject]::Key(0x10, 0x2A, $false)) $([WinInject]::Key(0x10, 0x2A, $true))"
+          "inject mouse move/click/wheel: $([WinInject]::Mouse(10, 10, [WinInject]::MOUSEEVENTF_MOVE, 0)) $([WinInject]::Mouse(0, 0, [WinInject]::MOUSEEVENTF_LEFTDOWN, 0)) $([WinInject]::Mouse(0, 0, [WinInject]::MOUSEEVENTF_LEFTUP, 0)) $([WinInject]::Mouse(0, 0, [WinInject]::MOUSEEVENTF_WHEEL, 120))"
+          "=== desktop screen capture attempt (session 0 may refuse; logged either way) ==="
+          try {
+            Add-Type -AssemblyName System.Drawing
+            $bmp = New-Object System.Drawing.Bitmap 1280, 720
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+            $bmp.Save("$env:GITHUB_WORKSPACE/out/capture-windowed-screen.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            "screen capture OK"
+          } catch { "screen capture failed: $_" }
+          $proc.WaitForExit()
+          "viewer exit=$($proc.ExitCode)"
+          $err = @(Get-Content "logs/run-windowed-err.log" -ErrorAction SilentlyContinue)
+          $prof = @($err | Select-String "ui profile")
+          "profile lines: $($prof.Count)"
+          $prof | Select-Object -Last 3 | ForEach-Object { $_.Line }
+          $ev = @($err | Select-String "ui win event")
+          "events journaled: $($ev.Count)"
+          $ev | Select-Object -First 30 | ForEach-Object { $_.Line }
+          $k7 = @($ev | Where-Object { $_.Line -match "kind=7 mods=\d+ a=97 " }).Count
+          $k8 = @($ev | Where-Object { $_.Line -match "kind=8 mods=\d+ a=0 b=97" }).Count
+          $k18 = @($ev | Where-Object { $_.Line -match "kind=18 mods=\d+ a=97 " }).Count
+          "letter A contract: EV_KEY=$k7 EV_TEXT=$k8 EV_KEY_UP=$k18 (expect 0 1 1)"
+          if ($k7 -ne 0 -or $k8 -ne 1 -or $k18 -ne 1) { "KEY CONTRACT VIOLATION: a letter press must be exactly one press event and one release" } else { "key contract OK: exactly one press event and one release" }
+          if (Test-Path "out/capture-windowed.png") { "windowed frame capture OK: $((Get-Item out/capture-windowed.png).Length) bytes" } else { "windowed frame capture MISSING (see logs/run-windowed-err.log)" }
+          Get-Content "logs/run-windowed.log" -ErrorAction SilentlyContinue | Select-Object -Last 15
+          exit 0
+
       - name: Package the ZIP
         shell: pwsh
         if: always()
@@ -214,7 +391,7 @@ jobs:
           $readme = @(
             'SANG viewer - Windows x64 (CI artifact)',
             'Built on windows-latest with Blood 0.0.25 and wgpu-native 29.0.1.1, both SHA-256 verified.',
-            'The sang GPU module renders through wgpu-native (D3D12 backend) via the host pre-pass hook; UI primitive drawing and windowed presentation land in a later milestone.',
+            'The sang GPU module renders through wgpu-native (D3D12 backend) via the host pre-pass hook; the ui host draws the full UI primitive set and presents to a Win32 window (HWND swapchain, lot 5).',
             'Headless captures on the CI runner use the WARP software rasterizer (the runner has no GPU).',
             'Run: sang-viewer.exe --model assets/models/Fox.glb --headless-render capture.png --frames 2',
             'GPU pass: sang-viewer.exe --depth-demo --headless-render capture-gpu.png --frames 2',
@@ -233,7 +410,7 @@ jobs:
             out/capture.png
             out/capture-gpu-depth.png
             out/capture-gpu-3d.png
-            out/cull-culled.bin
-            out/cull-full.bin
+            out/capture-windowed.png
+            out/capture-windowed-screen.png
             logs/
           if-no-files-found: ignore

@@ -1,0 +1,107 @@
+namespace sang
+
+// ===========================================================================
+// sang::audio_spatial — spatial audio helpers: occlusion computed from the
+// existing collision shapes, and a per-source ray tracker that spreads a few
+// rays over several frames. Main thread only: the game loop calls these;
+// nothing here runs in the audio thread (no allocation, no lock, no wait).
+// ===========================================================================
+
+/// Rays cast per source before its open factor is complete.
+pub const AUDIO_OCCL_RAYS: u64 = 3u64
+
+/// Max sources tracked by AudioOccluder (fixed size, no allocation).
+pub const AUDIO_OCCL_CAP: u64 = 64u64
+
+/// Occlusion open factor (1 = clear line, 0 = fully walled) between a listener
+/// and a source, from the existing collision shapes: rays segments are cast
+/// from the listener toward the source with small perpendicular offsets; the
+/// open factor is the fraction of rays that reach the source. Deterministic:
+/// same world, same positions, same result. A hit strictly before the source
+/// (t < 0.98) blocks the ray.
+pub fn audio_occlusion(world: CollisionWorld, lx: f32, lz: f32, sx: f32, sz: f32, rays: u64) -> f32 {
+    if rays == 0u64 { return 1.0f32 }
+    let dx = sx - lx
+    let dz = sz - lz
+    let d2 = dx * dx + dz * dz
+    if d2 <= 0.000001f32 { return 1.0f32 }
+    let d = std.f32.sqrt(d2)
+    let px = -dz / d
+    let pz = dx / d
+    let spread = std.f32.min(d * 0.15f32, 1.5f32)
+    let clear = 0u64
+    for i in 0..rays {
+        let t = if rays > 1u64 { i.to_f32() / (rays - 1u64).to_f32() * 2.0f32 - 1.0f32 } else { 0.0f32 }
+        let hit = raycast(world, lx + px * spread * t, lz + pz * spread * t, dx, dz)
+        let blocked = false
+        if hit is .Some(h) { blocked = h.t < 0.98f32 }
+        if !blocked { clear += 1u64 }
+    }
+    clear.to_f32() / rays.to_f32()
+}
+
+/// Per-source occlusion tracker: keeps one open factor per source and spends
+/// a ray budget per update, round-robin, so a few rays per frame cover many
+/// sources over several frames. Fixed size, no allocation, deterministic.
+pub struct AudioOccluder {
+    pub count: u64 = 0u64
+    pub xs: [f32; 64] = [0.0f32; 64]
+    pub zs: [f32; 64] = [0.0f32; 64]
+    pub clear: [u64; 64] = [0u64; 64]
+    pub seen: [u64; 64] = [0u64; 64]
+    pub cursor: u64 = 0u64
+}
+
+/// Registers a source at a position; returns its stable index, or
+/// AUDIO_OCCL_CAP when the tracker is full (explicit, never silent).
+pub fn audio_occluder_add(mut o: AudioOccluder, x: f32, z: f32) -> u64 {
+    if o.count >= AUDIO_OCCL_CAP { return AUDIO_OCCL_CAP }
+    let i = o.count
+    o.xs[i] = x
+    o.zs[i] = z
+    o.count += 1u64
+    i
+}
+
+/// Moves a tracked source.
+pub fn audio_occluder_move(mut o: AudioOccluder, index: u64, x: f32, z: f32) {
+    if index >= o.count { return }
+    o.xs[index] = x
+    o.zs[index] = z
+}
+
+/// Spends budget rays this frame, round-robin over the tracked sources: each
+/// ray updates one source clear/seen counters (the ray index cycles through
+/// AUDIO_OCCL_RAYS offsets), so the open factors converge over several frames.
+pub fn audio_occluder_update(mut o: AudioOccluder, world: CollisionWorld, lx: f32, lz: f32, budget: u64) {
+    if o.count == 0u64 { return }
+    for _ in 0..budget {
+        let i = o.cursor % o.count
+        o.cursor += 1u64
+        let ray = o.seen[i] % AUDIO_OCCL_RAYS
+        let dx = o.xs[i] - lx
+        let dz = o.zs[i] - lz
+        let d2 = dx * dx + dz * dz
+        if d2 <= 0.000001f32 {
+            o.seen[i] += 1u64
+            o.clear[i] += 1u64
+            continue
+        }
+        let d = std.f32.sqrt(d2)
+        let px = -dz / d
+        let pz = dx / d
+        let spread = std.f32.min(d * 0.15f32, 1.5f32)
+        let t = ray.to_f32() / (AUDIO_OCCL_RAYS - 1u64).to_f32() * 2.0f32 - 1.0f32
+        let hit = raycast(world, lx + px * spread * t, lz + pz * spread * t, dx, dz)
+        let blocked = false
+        if hit is .Some(h) { blocked = h.t < 0.98f32 }
+        o.seen[i] += 1u64
+        if !blocked { o.clear[i] += 1u64 }
+    }
+}
+
+/// Current open factor of a source (1 when no ray has been cast yet).
+pub fn audio_occluder_open(o: AudioOccluder, index: u64) -> f32 {
+    if index >= o.count || o.seen[index] == 0u64 { return 1.0f32 }
+    o.clear[index].to_f32() / o.seen[index].to_f32()
+}

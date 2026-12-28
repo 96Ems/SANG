@@ -8,7 +8,7 @@
 // - UTF-16 IDWriteFontFallback::MapCharacters (Segoe UI / Cascadia Mono / Consolas + custom
 //   .ttf/.otf files via IDWriteFontSetBuilder1::AddFontFile + IDWriteFontFamily::GetFamilyNames
 //   for CJK/symbol fallback), reusable shaping scratch buffers (0 per-frame calloc/free),
-//   and a bounded <= 4 MB shaped-glyph + width cache keyed by (face_slot, slot_rev, em_q4, utf8_hash).
+//   and a bounded <= 4 MB shaped-glyph + width cache keyed by (face_slot, slot_rev, em_q4, scale, utf8_hash).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -93,6 +93,7 @@ typedef struct ShapeCacheEntry {
     uint32_t face_slot;
     uint32_t slot_rev;
     uint32_t em_q4;
+    uint32_t scale_bits;
     uint32_t text_off;
     uint32_t text_len;
     uint32_t glyph_off;
@@ -1008,16 +1009,17 @@ static uint32_t shape_utf16(
     return out_n;
 }
 
-static uint32_t shape_cache_home(uint32_t face_slot, uint32_t slot_rev, uint32_t em_q4, uint64_t utf8_hash) {
+static uint32_t shape_cache_home(uint32_t face_slot, uint32_t slot_rev, uint32_t em_q4, uint32_t scale_bits, uint64_t utf8_hash) {
     uint64_t k = utf8_hash;
     k ^= ((uint64_t)face_slot << 48) ^ ((uint64_t)slot_rev << 24) ^ (uint64_t)em_q4;
+    k ^= (uint64_t)scale_bits * 0x9E3779B97F4A7C15uLL;
     k *= 0x9E3779B97F4A7C15uLL;
     return (uint32_t)(k >> (64u - SHAPE_CACHE_BITS));
 }
 
 static uint32_t shape_cached(
     UiText *t, uint32_t face_slot, const uint8_t *utf8, uint32_t utf8_len,
-    float em_px, const ShapedGlyph **out_glyphs, float *out_width_px
+    float em_px, float scale, const ShapedGlyph **out_glyphs, float *out_width_px
 ) {
     *out_glyphs = t->shaped;
     *out_width_px = 0.0f;
@@ -1026,8 +1028,10 @@ static uint32_t shape_cached(
     }
     uint32_t rev = t->slot_rev[face_slot];
     uint32_t em_q4 = quantize_em_q4(em_px);
+    uint32_t scale_bits;
+    memcpy(&scale_bits, &scale, sizeof scale_bits);
     uint64_t h = hash_utf8_bytes(utf8, utf8_len);
-    uint32_t home = shape_cache_home(face_slot, rev, em_q4, h);
+    uint32_t home = shape_cache_home(face_slot, rev, em_q4, scale_bits, h);
 
     uint32_t empty_ix = SHAPE_CACHE_SLOTS;
     for (uint32_t probe = 0u; probe < SHAPE_CACHE_PROBES; probe++) {
@@ -1038,7 +1042,7 @@ static uint32_t shape_cached(
             break;
         }
         if (e->hash == h && e->face_slot == face_slot && e->slot_rev == rev
-            && e->em_q4 == em_q4 && e->text_len == utf8_len
+            && e->em_q4 == em_q4 && e->scale_bits == scale_bits && e->text_len == utf8_len
             && memcmp(t->sc_text + e->text_off, utf8, utf8_len) == 0) {
             t->shape_cache_hits++;
             *out_glyphs = t->sc_glyphs + e->glyph_off;
@@ -1077,6 +1081,7 @@ static uint32_t shape_cached(
             .face_slot = face_slot,
             .slot_rev = rev,
             .em_q4 = em_q4,
+            .scale_bits = scale_bits,
             .text_off = t_off,
             .text_len = utf8_len,
             .glyph_off = g_off,
@@ -1145,7 +1150,7 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
     float tw = 0.0f;
     const ShapedGlyph *glyphs = NULL;
-    uint32_t n = shape_cached(t, fslot, utf8, utf8_len, em_px, &glyphs, &tw);
+    uint32_t n = shape_cached(t, fslot, utf8, utf8_len, em_px, sc, &glyphs, &tw);
     uint32_t keep = n;
     UINT16 ell_gid = 0u;
     float ell_adv = 0.0f;
@@ -1184,6 +1189,31 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     }
 }
 
+typedef struct {
+    uint32_t end;
+    uint32_t next;
+} WinWrapBreak;
+
+// Locate the next greedy line break over the shaped paragraph. Keeping this
+// calculation separate lets the native regression probe exercise the exact
+// breaks used for drawing without rasterizing glyphs. A space is recorded
+// before testing its advance: when that trailing space crosses the box, it is
+// still the break opportunity after the word that just fit, not the previous one.
+static WinWrapBreak win_wrapped_break(const ShapedGlyph *glyphs, uint32_t n, uint32_t start, float box_w) {
+    float w = 0.0f;
+    uint32_t i = start, brk = UINT32_MAX;
+    while (i < n) {
+        float a = glyphs[i].adv;
+        if ((glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u) brk = i;
+        if (w + a > box_w && i > start) break;
+        w += a;
+        i++;
+    }
+    WinWrapBreak out = { .end = i, .next = i };
+    if (i < n && brk != UINT32_MAX && brk > start) { out.end = brk; out.next = brk + 1u; }
+    return out;
+}
+
 static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
     const FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
@@ -1200,25 +1230,15 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         while (p1 < utf8_len && utf8[p1] != '\n') p1++;
         float pw = 0.0f;
         const ShapedGlyph *glyphs = NULL;
-        uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, &glyphs, &pw) : 0u;
+        uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, sc, &glyphs, &pw) : 0u;
         uint32_t start = 0u;
         do {
             if (base + desc > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
-            uint32_t i = start, brk = UINT32_MAX;
-            while (i < n) {
-                float a = glyphs[i].adv;
-                if (w + a > box_w && i > start) break;
-                if ((glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u) brk = i;
-                w += a;
-                i++;
-            }
-            uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
-            emit_range(t, em, glyphs, start, end, box_x, base);
+            WinWrapBreak br = win_wrapped_break(glyphs, n, start, box_w);
+            emit_range(t, em, glyphs, start, br.end, box_x, base);
             lines++;
             base += pitch;
-            start = next;
+            start = br.next;
         } while (start < n);
         if (p1 >= utf8_len) break;
         p0 = p1 + 1u;
@@ -1434,7 +1454,7 @@ float ui_text_measure(
     float width_px = 0.0f;
     if (!release_temp) {
         const ShapedGlyph *glyphs = NULL;
-        (void)shape_cached(t, fslot, text, (uint32_t)text_len, em_px, &glyphs, &width_px);
+        (void)shape_cached(t, fslot, text, (uint32_t)text_len, em_px, sc, &glyphs, &width_px);
     } else {
         if (ensure_u16_scratch(t, (uint32_t)text_len + 1u)) {
             uint32_t wlen = 0u;
