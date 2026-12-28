@@ -70,8 +70,23 @@ pub struct SolidHit {
     pub index: u64
 }
 
+/// Optional height field: a bilinear grid of absolute ground heights over
+/// XZ. Points outside the grid fall back to the owning world's ground_y.
+/// Empty (cells_x or cells_z = 0) behaves exactly like flat ground.
+pub struct GroundField {
+    pub origin_x: f32
+    pub origin_z: f32
+    pub cell_size: f32
+    pub cells_x: u64
+    pub cells_z: u64
+    pub base_y: f32
+    priv heights: Vec<f32>
+    priv max_y: f32
+}
+
 /// Static world of solids: boxes with stable index + bounded dense XZ grid
-/// (integer cells, chained lists, no HashMap) + a base ground height.
+/// (integer cells, chained lists, no HashMap) + a base ground height, with
+/// an optional GroundField for variable terrain (inactive by default).
 pub struct SolidWorld {
     pub cell_size: f32
     pub origin_x: f32
@@ -79,6 +94,7 @@ pub struct SolidWorld {
     pub cells_x: u64
     pub cells_z: u64
     pub ground_y: f32
+    priv ground: GroundField
     priv boxes: Vec<SolidBox>
     priv cell_heads: Vec<i64>
     priv node_box: Vec<u64>
@@ -527,6 +543,7 @@ pub fn solids_world_new_bounds(cell_size: f32, origin_x: f32, origin_z: f32, cel
         cells_x: cx,
         cells_z: cz,
         ground_y: 0.0f32,
+        ground: ground_field_new(0.0f32, 0.0f32, 1.0f32, 0u64, 0u64, 0.0f32),
         boxes: Vec.with_capacity<SolidBox>(0u64),
         cell_heads: heads,
         node_box: Vec.with_capacity<u64>(0u64),
@@ -537,6 +554,98 @@ pub fn solids_world_new_bounds(cell_size: f32, origin_x: f32, origin_z: f32, cel
 /// Creates a reusable candidate buffer for the multi-cell world queries.
 pub fn solids_scratch() -> SolidsScratch {
     SolidsScratch { ids: Vec.with_capacity<u64>(64u64) }
+}
+
+/// Creates a GroundField of cells_x * cells_z cells (each of cell_size
+/// metres) with vertices at (origin_x + i * cell_size, origin_z + j *
+/// cell_size), i in 0..=cells_x, j in 0..=cells_z. All vertices start at
+/// base_y. A zero cell count returns an empty field (flat ground).
+pub fn ground_field_new(origin_x: f32, origin_z: f32, cell_size: f32, cells_x: u64, cells_z: u64, base_y: f32) -> GroundField {
+    let ox = sol_clean_finite(origin_x)
+    let oz = sol_clean_finite(origin_z)
+    let cs = if sol_clean_finite(cell_size) > 0.0001f32 { sol_clean_finite(cell_size) } else { 1.0f32 }
+    let by = sol_clean_finite(base_y)
+    let cx = if cells_x > 512u64 { 512u64 } else { cells_x }
+    let cz = if cells_z > 512u64 { 512u64 } else { cells_z }
+    let heights: Vec<f32> = Vec.with_capacity<f32>(if cx == 0u64 || cz == 0u64 { 0u64 } else { (cx + 1u64) * (cz + 1u64) })
+    if cx > 0u64 && cz > 0u64 {
+        let n = (cx + 1u64) * (cz + 1u64)
+        let i = 0u64
+        while i < n {
+            heights.push(by)
+            i += 1u64
+        }
+    }
+    GroundField {
+        origin_x: ox,
+        origin_z: oz,
+        cell_size: cs,
+        cells_x: cx,
+        cells_z: cz,
+        base_y: by,
+        heights: heights,
+        max_y: by,
+    }
+}
+
+/// Sets one vertex height of a GroundField (out-of-range indices ignored).
+pub fn ground_field_set(mut field: GroundField, ix: u64, iz: u64, y: f32) {
+    if field.cells_x == 0u64 || field.cells_z == 0u64 { return }
+    if ix > field.cells_x || iz > field.cells_z { return }
+    let v = sol_clean_finite(y)
+    let idx = iz * (field.cells_x + 1u64) + ix
+    field.heights[idx] = v
+    if v > field.max_y { field.max_y = v }
+}
+
+/// True when (x, z) lies inside the grid of an active GroundField.
+pub fn ground_field_covers(field: GroundField, x: f32, z: f32) -> bool {
+    if field.cells_x == 0u64 || field.cells_z == 0u64 { return false }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return false }
+    let x1 = field.origin_x + field.cells_x.to_f32() * field.cell_size
+    let z1 = field.origin_z + field.cells_z.to_f32() * field.cell_size
+    x >= field.origin_x && x <= x1 && z >= field.origin_z && z <= z1
+}
+
+/// Bilinear height of an active GroundField at (x, z); base_y outside the
+/// grid or for an empty field.
+pub fn ground_field_at(field: GroundField, x: f32, z: f32) -> f32 {
+    if !ground_field_covers(field, x, z) { return field.base_y }
+    let gx = (x - field.origin_x) / field.cell_size
+    let gz = (z - field.origin_z) / field.cell_size
+    let ix_raw = gx.floor()
+    let iz_raw = gz.floor()
+    let ix0 = if ix_raw < 0.0f32 { 0u64 } else if ix_raw >= field.cells_x.to_f32() { field.cells_x - 1u64 } else { ix_raw.to_u64() }
+    let iz0 = if iz_raw < 0.0f32 { 0u64 } else if iz_raw >= field.cells_z.to_f32() { field.cells_z - 1u64 } else { iz_raw.to_u64() }
+    let tx = std.f32.clamp(gx - ix0.to_f32(), 0.0f32, 1.0f32)
+    let tz = std.f32.clamp(gz - iz0.to_f32(), 0.0f32, 1.0f32)
+    let stride = field.cells_x + 1u64
+    let i00 = iz0 * stride + ix0
+    let i10 = i00 + 1u64
+    let i01 = i00 + stride
+    let i11 = i01 + 1u64
+    let a = field.heights[i00] + (field.heights[i10] - field.heights[i00]) * tx
+    let b = field.heights[i01] + (field.heights[i11] - field.heights[i01]) * tx
+    a + (b - a) * tz
+}
+
+/// Attaches (a copy of) an optional GroundField to a SolidWorld. All
+/// ground_height_at queries then treat it as the base ground inside its grid;
+/// existing callers that never call this keep flat ground_y.
+pub fn solid_world_set_ground(mut world: SolidWorld, field: GroundField) {
+    world.ground = field.clone()
+}
+
+/// Removes the variable terrain from a SolidWorld (flat ground_y again).
+pub fn solid_world_clear_ground(mut world: SolidWorld) {
+    world.ground = ground_field_new(0.0f32, 0.0f32, 1.0f32, 0u64, 0u64, 0.0f32)
+}
+
+/// Upper bound on every ground height in the world (base ground_y or
+/// terrain grid), used by fast-reject paths.
+pub fn ground_upper_bound(world: SolidWorld) -> f32 {
+    let g = if world.ground.cells_x > 0u64 && world.ground.cells_z > 0u64 { world.ground.max_y } else { world.ground_y }
+    if world.ground_y > g { world.ground_y } else { g }
 }
 
 priv fn sol_clamp_cell_x(world: SolidWorld, x: f32) -> u64 {
@@ -686,14 +795,15 @@ priv fn sol_query_aabb(mut scratch: SolidsScratch, world: SolidWorld, min_x: f32
 }
 
 /// Height of the ground under (x, z): the highest box top not above
-/// from_y + SOLIDS_TOUCH_EPS whose footprint contains the point, or the
-/// world base ground_y when none. Single-cell walk: no scratch needed.
+/// from_y + SOLIDS_TOUCH_EPS whose footprint contains the point, over the
+/// optional terrain grid (when attached and covering the point) or the
+/// world base ground_y. Single-cell walk: no scratch needed.
 pub fn ground_height_at(world: SolidWorld, x: f32, z: f32, from_y: f32) -> f32 {
     if !std.f32.is_finite(x) || !std.f32.is_finite(z) || !std.f32.is_finite(from_y) { return world.ground_y }
     let ix = sol_clamp_cell_x(world, x)
     let iz = sol_clamp_cell_z(world, z)
     let cell = iz * world.cells_x + ix
-    let best = world.ground_y
+    let best = if ground_field_covers(world.ground, x, z) { ground_field_at(world.ground, x, z) } else { world.ground_y }
     let node = world.cell_heads[cell]
     while node >= 0i64 {
         let ni = node.to_u64()
