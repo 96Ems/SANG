@@ -1,0 +1,235 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::mass — mass properties: total mass, center of mass and
+// inertia tensor per shape and per compound, in the body local frame.
+//
+// Formulas are the exact closed forms for sphere, box, cylinder and capsule
+// (capsule derived as cylinder + two hemispheres via the parallel axis
+// theorem); convex hulls use tetrahedron decomposition of their faces
+// (second-moment formula verified against exact integration); compounds
+// combine parts with the parallel axis theorem, distributing mass
+// proportionally to part volumes. Tests check every formula against exact
+// values or deterministic numerical integration.
+// ============================================================================
+
+/// Mass properties of a shape or body in its local frame: total mass,
+/// center of mass and inertia tensor about the center of mass.
+@derive(Copy)
+pub struct MassProperties {
+    pub mass: f32
+    pub inv_mass: f32
+    pub center: math.Vec3
+    pub inertia: math.Mat3
+    pub inv_inertia: math.Mat3
+}
+
+priv fn mat3_scale(m: math.Mat3, s: f32) -> math.Mat3 {
+    math.Mat3.from_cols(m.x_axis.scale(s), m.y_axis.scale(s), m.z_axis.scale(s))
+}
+
+priv fn mat3_add(a: math.Mat3, b: math.Mat3) -> math.Mat3 {
+    math.Mat3.from_cols(a.x_axis.add(b.x_axis), a.y_axis.add(b.y_axis), a.z_axis.add(b.z_axis))
+}
+
+/// Inertia tensor of a point mass m at offset r (parallel axis theorem):
+/// m * (|r|^2 * I - r r^T).
+priv fn point_inertia(m: f32, r: math.Vec3) -> math.Mat3 {
+    let r2 = r.length_sq()
+    math.Mat3.from_cols(
+        math.Vec3.new(m * (r2 - r.x * r.x), -m * r.x * r.y, -m * r.x * r.z),
+        math.Vec3.new(-m * r.y * r.x, m * (r2 - r.y * r.y), -m * r.y * r.z),
+        math.Vec3.new(-m * r.z * r.x, -m * r.z * r.y, m * (r2 - r.z * r.z)),
+    )
+}
+
+/// Builds mass properties from mass, center and inertia about the center.
+/// Fails with PhysicsError.InvalidMass on non-finite or non-positive mass,
+/// non-finite center, or a non-invertible inertia tensor.
+pub fn MassProperties.new(mass: f32, center: math.Vec3, inertia: math.Mat3) -> MassProperties fails { PhysicsError } {
+    if !std.f32.is_finite(mass) || mass <= 0.0f32 { fail .InvalidMass }
+    if !center.is_finite() { fail .InvalidMass }
+    if !inertia.is_finite() { fail .InvalidMass }
+    let inv_opt = inertia.try_inverse()
+    let .Some(inv_inertia) = inv_opt else { fail .InvalidMass }
+    MassProperties {
+        mass: mass,
+        inv_mass: 1.0f32 / mass,
+        center: center,
+        inertia: inertia,
+        inv_inertia: inv_inertia,
+    }
+}
+
+/// Exact mass properties of a solid sphere.
+pub fn mass_sphere(radius: f32, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !std.f32.is_finite(radius) || radius <= 0.0f32 { fail .InvalidShape }
+    let i = 0.4f32 * mass * radius * radius
+    MassProperties.new(mass, math.Vec3.ZERO, math.Mat3.from_diagonal(math.Vec3.splat(i)))?
+}
+
+/// Exact mass properties of a solid box with the given half extents.
+pub fn mass_box(he: math.Vec3, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !he.is_finite() || he.x <= 0.0f32 || he.y <= 0.0f32 || he.z <= 0.0f32 { fail .InvalidShape }
+    let x = he.x * he.x
+    let y = he.y * he.y
+    let z = he.z * he.z
+    let f = mass / 3.0f32
+    let inertia = math.Mat3.from_diagonal(math.Vec3.new(f * (y + z), f * (x + z), f * (x + y)))
+    MassProperties.new(mass, math.Vec3.ZERO, inertia)?
+}
+
+/// Exact mass properties of a solid cylinder, axis along local Y.
+pub fn mass_cylinder(radius: f32, half_height: f32, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !std.f32.is_finite(radius) || radius <= 0.0f32 { fail .InvalidShape }
+    if !std.f32.is_finite(half_height) || half_height <= 0.0f32 { fail .InvalidShape }
+    let r2 = radius * radius
+    let h2 = half_height * half_height
+    let iyy = 0.5f32 * mass * r2
+    let ixx = mass * (3.0f32 * r2 + 4.0f32 * h2) / 12.0f32
+    let inertia = math.Mat3.from_diagonal(math.Vec3.new(ixx, iyy, ixx))
+    MassProperties.new(mass, math.Vec3.ZERO, inertia)?
+}
+
+/// Exact mass properties of a solid capsule, axis along local Y, with
+/// cylindrical half height half_height and radius radius. Derived as
+/// cylinder + two hemispheres via the parallel axis theorem; reduces to
+/// the sphere formula when half_height is 0.
+pub fn mass_capsule(radius: f32, half_height: f32, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !std.f32.is_finite(radius) || radius <= 0.0f32 { fail .InvalidShape }
+    if !std.f32.is_finite(half_height) || half_height < 0.0f32 { fail .InvalidShape }
+    let r2 = radius * radius
+    let h = half_height
+    let vol = 2.0f32 * std.f32.PI * r2 * h + 4.0f32 / 3.0f32 * std.f32.PI * r2 * radius
+    let rho = mass / vol
+    let iyy = std.f32.PI * rho * r2 * r2 * (h + 8.0f32 * radius / 15.0f32)
+    // Each hemisphere: inertia about its own center of mass (83/320 m r^2)
+    // plus the parallel axis shift from its center of mass, at distance
+    // h + 3r/8 from the capsule center. Expanded: m_h (h^2 + 3/4 h r + 2/5 r^2).
+    let m_hemi = 2.0f32 / 3.0f32 * std.f32.PI * radius * r2 * rho
+    let i_hemi = m_hemi * (h * h + 0.75f32 * h * radius + 0.4f32 * r2)
+    let i_cyl = std.f32.PI * rho * r2 * h * (3.0f32 * r2 + 4.0f32 * h * h) / 6.0f32
+    let ixx = i_cyl + 2.0f32 * i_hemi
+    let inertia = math.Mat3.from_diagonal(math.Vec3.new(ixx, iyy, ixx))
+    MassProperties.new(mass, math.Vec3.ZERO, inertia)?
+}
+
+/// Mass properties of a convex hull with the given total mass, by
+/// tetrahedron decomposition of its faces around its centroid. The
+/// second-moment formula per tetra (0, a, b, c) is
+/// integral of r r^T = V/20 * (aa^T + bb^T + cc^T + (a+b+c)(a+b+c)^T),
+/// verified against exact integration; the box-corner hull test reproduces
+/// the exact box inertia.
+pub fn mass_hull(hull: ConvexHull, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !std.f32.is_finite(mass) || mass <= 0.0f32 { fail .InvalidMass }
+    if !std.f32.is_finite(hull.volume) || hull.volume <= 0.0f32 { fail .InvalidShape }
+    let rho = mass / hull.volume
+    let c = hull.centroid
+    let mxx = 0.0f32
+    let myy = 0.0f32
+    let mzz = 0.0f32
+    let mxy = 0.0f32
+    let mxz = 0.0f32
+    let myz = 0.0f32
+    for face in hull.faces {
+        let a = hull.points[face[0].to_u64()].sub(c)
+        let b = hull.points[face[1].to_u64()].sub(c)
+        let d = hull.points[face[2].to_u64()].sub(c)
+        let v6 = a.dot(b.cross(d))
+        let w = v6 / 6.0f32 * rho / 20.0f32
+        let s = a.add(b).add(d)
+        mxx = mxx + w * (a.x * a.x + b.x * b.x + d.x * d.x + s.x * s.x)
+        myy = myy + w * (a.y * a.y + b.y * b.y + d.y * d.y + s.y * s.y)
+        mzz = mzz + w * (a.z * a.z + b.z * b.z + d.z * d.z + s.z * s.z)
+        mxy = mxy + w * (a.x * a.y + b.x * b.y + d.x * d.y + s.x * s.y)
+        mxz = mxz + w * (a.x * a.z + b.x * b.z + d.x * d.z + s.x * s.z)
+        myz = myz + w * (a.y * a.z + b.y * b.z + d.y * d.z + s.y * s.z)
+    }
+    let tr = mxx + myy + mzz
+    let inertia = math.Mat3.from_cols(
+        math.Vec3.new(tr - mxx, -mxy, -mxz),
+        math.Vec3.new(-mxy, tr - myy, -myz),
+        math.Vec3.new(-mxz, -myz, tr - mzz),
+    )
+    MassProperties.new(mass, c, inertia)?
+}
+
+/// One part mass contribution for compound combination: mass, center in
+/// the compound frame and inertia about that center, expressed in the
+/// compound frame.
+@derive(Copy)
+pub struct PartMass {
+    pub mass: f32
+    pub center: math.Vec3
+    pub inertia: math.Mat3
+}
+
+/// Combines part masses into one mass properties with the parallel axis
+/// theorem. Fails with PhysicsError.InvalidMass on empty or invalid input.
+pub fn combine_part_masses(parts: [PartMass]) -> MassProperties fails { PhysicsError } {
+    if parts.len() == 0u64 { fail .InvalidMass }
+    let total = 0.0f32
+    for p in parts { total = total + p.mass }
+    if !std.f32.is_finite(total) || total <= 0.0f32 { fail .InvalidMass }
+    let cx = 0.0f32
+    let cy = 0.0f32
+    let cz = 0.0f32
+    for p in parts {
+        cx = cx + p.mass * p.center.x
+        cy = cy + p.mass * p.center.y
+        cz = cz + p.mass * p.center.z
+    }
+    let center = math.Vec3.new(cx / total, cy / total, cz / total)
+    let inertia = math.Mat3.ZERO
+    for p in parts {
+        let shift = point_inertia(p.mass, p.center.sub(center))
+        inertia = mat3_add(inertia, mat3_add(p.inertia, shift))
+    }
+    MassProperties.new(total, center, inertia)?
+}
+
+priv fn mass_compound(store: ShapeStore, id: CompoundId, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !store.compounds.valid(id.slot, id.gen) { fail .StaleId }
+    let s = store.compounds.slots[id.slot.to_u64()]
+    let .Some(c) = s.value else { fail .StaleId }
+    let vol_opt = shape_volume(store, Shape.Compound { compound: id })
+    let .Some(total_vol) = vol_opt else { fail .InvalidShape }
+    if !std.f32.is_finite(total_vol) || total_vol <= 0.0f32 { fail .InvalidShape }
+    let parts_mass: Vec<PartMass> = Vec.with_capacity(c.parts.len())
+    for part in c.parts {
+        let v_opt = shape_volume(store, part.shape)
+        let .Some(v) = v_opt else { fail .InvalidShape }
+        let part_mass = mass * v / total_vol
+        let mp = mass_properties_shape(store, part.shape, part_mass)?
+        let q = if part.rotation.is_finite() { part.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+        let r = q.to_mat3()
+        let rotated = math.Mat3.mul(math.Mat3.mul(r, mp.inertia), r.transpose())
+        let center = q.mul_vec3(mp.center).add(part.offset)
+        parts_mass.push(PartMass { mass: part_mass, center: center, inertia: rotated })
+    }
+    combine_part_masses(parts_mass.view_of())?
+}
+
+/// Mass properties of a shape with the given total mass, in the shape local
+/// frame. Compound parts share the mass proportionally to their volumes.
+/// Fails with PhysicsError.UnsupportedShape for static-only shapes
+/// (trimesh, heightfield), PhysicsError.StaleId for stale shape ids,
+/// InvalidShape/InvalidMass on invalid input.
+pub fn mass_properties_shape(store: ShapeStore, shape: Shape, mass: f32) -> MassProperties fails { PhysicsError } {
+    if !std.f32.is_finite(mass) || mass <= 0.0f32 { fail .InvalidMass }
+    match shape {
+        Shape.Sphere { radius } => mass_sphere(radius, mass)?,
+        Shape.Capsule { radius, half_height } => mass_capsule(radius, half_height, mass)?,
+        Shape.Box { half_extents } => mass_box(half_extents, mass)?,
+        Shape.Cylinder { radius, half_height } => mass_cylinder(radius, half_height, mass)?,
+        Shape.ConvexHull { hull } => {
+            if !store.hulls.valid(hull.slot, hull.gen) { fail .StaleId }
+            let s = store.hulls.slots[hull.slot.to_u64()]
+            let .Some(h) = s.value else { fail .StaleId }
+            mass_hull(h, mass)?
+        }
+        Shape.Compound { compound } => mass_compound(store, compound, mass)?,
+        Shape.TriMesh { .. } => fail .UnsupportedShape,
+        Shape.Heightfield { .. } => fail .UnsupportedShape,
+    }
+}

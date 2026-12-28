@@ -1,0 +1,215 @@
+namespace sang_physics
+
+// Tests of the world: body lifecycle, stale-id safety, capacity errors,
+// static import, mass distribution over colliders (sensors excluded),
+// exact impulse formulas, axis locks, layer/mask filtering and validation
+// errors.
+
+
+priv fn one_collider(shape: Shape) -> Vec<ColliderDef> {
+    let v: Vec<ColliderDef> = Vec.with_capacity(1u64)
+    v.push(ColliderDef.new(shape))
+    v
+}
+
+priv fn test_collider(layer: u32, mask: u32) -> Collider {
+    Collider {
+        body_slot: 0u32,
+        shape: Shape.Sphere { radius: 1.0f32 },
+        offset: math.Vec3.ZERO,
+        rotation: math.Quat.IDENTITY,
+        material: Material.DEFAULT,
+        is_sensor: false,
+        layer: layer,
+        mask: mask,
+        seq: 0u64,
+        world_aabb: math.Aabb.EMPTY,
+    }
+}
+
+test "world: add, query and remove a body; stale ids never resolve" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let def = BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        mass: 2.0f32,
+    }
+    let id = w.add_body(def, one_collider(Shape.Sphere { radius: 1.0f32 }).view_of())?
+    assert w.body_count() == 1u64
+    assert w.collider_count() == 1u64
+    assert w.body_kind(id) == .Some(BodyKind.Dynamic)
+    assert v3_near(w.body_position(id) ?? math.Vec3.ZERO, math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 1e-6f32)
+    assert near32(w.body_mass(id) ?? 0.0f32, 2.0f32, 1e-6f32)
+    assert w.body_collider_count(id) == .Some(1u32)
+    w.remove_body(id)?
+    assert w.body_count() == 0u64
+    assert w.collider_count() == 0u64
+    assert w.body_position(id) is .None
+    assert w.body_kind(id) is .None
+    let e1: Option<PhysicsError> = try {
+        w.set_body_position(id, math.Vec3.ZERO)?
+        .None
+    } catch { e => .Some(e) }
+    assert e1 == .Some(PhysicsError.StaleId)
+    let e2: Option<PhysicsError> = try {
+        w.remove_body(id)?
+        .None
+    } catch { e => .Some(e) }
+    assert e2 == .Some(PhysicsError.StaleId)
+    // A new body reusing the slot does not alias the stale id.
+    let id2 = w.add_body(def, one_collider(Shape.Sphere { radius: 1.0f32 }).view_of())?
+    assert id2.slot == id.slot
+    assert w.body_position(id) is .None
+    assert w.body_position(id2) is .Some(_)
+}
+
+test "world: impulse changes velocities by the exact rigid-body formulas" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let id = w.add_body(BodyDef { kind: BodyKind.Dynamic, mass: 2.0f32 }, one_collider(Shape.Sphere { radius: 1.0f32 }).view_of())?
+    // Through the center of mass: pure linear change, dv = J / m.
+    w.apply_impulse(id, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), math.Vec3.ZERO)?
+    assert v3_near(w.body_linear_velocity(id) ?? math.Vec3.ZERO, math.Vec3.new(1.5f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert v3_near(w.body_angular_velocity(id) ?? math.Vec3.ZERO, math.Vec3.ZERO, 1e-6f32)
+    // Off-center: dw = I^-1 (r x J). Sphere r=1 m=2: I = 0.8, I^-1 = 1.25.
+    // J = (0,0,1) at (1,0,0): r x J = (0,-1,0) -> dw = (0,-1.25,0).
+    w.apply_impulse(id, math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32))?
+    assert v3_near(w.body_linear_velocity(id) ?? math.Vec3.ZERO, math.Vec3.new(1.5f32, 0.0f32, 0.5f32), 1e-5f32)
+    assert v3_near(w.body_angular_velocity(id) ?? math.Vec3.ZERO, math.Vec3.new(0.0f32, -1.25f32, 0.0f32), 1e-4f32)
+}
+
+test "world: axis locks zero the locked velocity components" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let def = BodyDef {
+        kind: BodyKind.Dynamic,
+        mass: 1.0f32,
+        translation_locks: AxisMask { x: true, y: false, z: false },
+        rotation_locks: AxisMask.ALL,
+    }
+    let id = w.add_body(def, one_collider(Shape.Sphere { radius: 1.0f32 }).view_of())?
+    w.apply_impulse(id, math.Vec3.new(1.0f32, 2.0f32, 3.0f32), math.Vec3.ZERO)?
+    assert v3_near(w.body_linear_velocity(id) ?? math.Vec3.ZERO, math.Vec3.new(0.0f32, 2.0f32, 3.0f32), 1e-5f32)
+    // Off-center impulse would spin the body; rotation locks forbid it.
+    w.apply_impulse(id, math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32))?
+    assert v3_near(w.body_angular_velocity(id) ?? math.Vec3.ZERO, math.Vec3.ZERO, 1e-6f32)
+}
+
+test "world: capacity exhaustion is an explicit error, never a silent loss" {
+    let config = WorldConfig { max_bodies: 1u64, ..WorldConfig.DEFAULT }
+    let w = World.new(config)
+    let def = BodyDef { kind: BodyKind.Static }
+    let cols = one_collider(Shape.Sphere { radius: 1.0f32 })
+    let _id1 = w.add_body(def, cols.view_of())?
+    let e: Option<PhysicsError> = try {
+        let _ = w.add_body(def, cols.view_of())?
+        .None
+    } catch { e2 => .Some(e2) }
+    assert e == .Some(PhysicsError.CapacityFull)
+    assert w.body_count() == 1u64
+}
+
+test "world: static import creates a static body with the external id" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let imp = StaticImport {
+        shape: Shape.Box { half_extents: math.Vec3.new(5.0f32, 0.5f32, 5.0f32) },
+        position: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+        external_id: 42u64,
+    }
+    let id = w.add_static(imp)?
+    assert w.body_kind(id) == .Some(BodyKind.Static)
+    assert w.body_user_data(id) == .Some(42u64)
+    assert w.body_collider_count(id) == .Some(1u32)
+    // Static bodies ignore impulses.
+    w.apply_impulse(id, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), math.Vec3.ZERO)?
+    assert v3_near(w.body_linear_velocity(id) ?? math.Vec3.ZERO, math.Vec3.ZERO, 1e-6f32)
+    // The collider world AABB is cached at creation.
+    let cid = w.body_collider(id, 0u64) ?? ColliderId.NONE
+    let aabb = w.collider_world_aabb(cid) ?? math.Aabb.EMPTY
+    assert v3_near(aabb.min, math.Vec3.new(-5.0f32, -1.0f32, -5.0f32), 1e-4f32)
+    assert v3_near(aabb.max, math.Vec3.new(5.0f32, 0.0f32, 5.0f32), 1e-4f32)
+    // Moving the body refreshes the cached AABB.
+    w.set_body_position(id, math.Vec3.new(10.0f32, 0.0f32, 0.0f32))?
+    let aabb2 = w.collider_world_aabb(cid) ?? math.Aabb.EMPTY
+    assert v3_near(aabb2.min, math.Vec3.new(5.0f32, -0.5f32, -5.0f32), 1e-4f32)
+    assert v3_near(aabb2.max, math.Vec3.new(15.0f32, 0.5f32, 5.0f32), 1e-4f32)
+}
+
+test "world: sensors do not contribute mass; colliders share it by volume" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let cols: Vec<ColliderDef> = [
+        ColliderDef.new(Shape.Box { half_extents: math.Vec3.splat(1.0f32) }),
+        ColliderDef { shape: Shape.Sphere { radius: 5.0f32 }, is_sensor: true },
+    ]
+    let id = w.add_body(BodyDef { kind: BodyKind.Dynamic, mass: 3.0f32 }, cols.view_of())?
+    assert near32(w.body_mass(id) ?? 0.0f32, 3.0f32, 1e-5f32)
+    assert w.body_collider_count(id) == .Some(2u32)
+    // Two equal boxes at +/-2 on X: center of mass at the origin.
+    let cols2: Vec<ColliderDef> = [
+        ColliderDef { shape: Shape.Box { half_extents: math.Vec3.splat(1.0f32) }, offset: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32) },
+        ColliderDef { shape: Shape.Box { half_extents: math.Vec3.splat(1.0f32) }, offset: math.Vec3.new(2.0f32, 0.0f32, 0.0f32) },
+    ]
+    let id2 = w.add_body(BodyDef { kind: BodyKind.Dynamic, mass: 4.0f32 }, cols2.view_of())?
+    assert v3_near(w.body_world_center(id2) ?? math.Vec3.ZERO, math.Vec3.ZERO, 1e-5f32)
+    assert v3_near(w.body_center_local(id2) ?? math.Vec3.ZERO, math.Vec3.ZERO, 1e-5f32)
+}
+
+test "world: layers and masks filter interactions" {
+    let a = test_collider(1u32, 0xFFFFFFFFu32)
+    let b = test_collider(2u32, 0xFFFFFFFFu32)
+    assert colliders_interact(a, b)
+    let c = test_collider(1u32, 2u32)
+    let d = test_collider(2u32, 1u32)
+    assert colliders_interact(c, d)
+    let e = test_collider(1u32, 4u32)
+    let f = test_collider(2u32, 4u32)
+    assert !colliders_interact(e, f)
+    // One-way masking: e sees layer 4, but g (layer 4) only sees layer 2.
+    let g = test_collider(4u32, 2u32)
+    assert !colliders_interact(e, g)
+    // Mutual: e sees layer 4 and h (layer 4) sees layer 1.
+    let h = test_collider(4u32, 1u32)
+    assert colliders_interact(e, h)
+}
+
+test "world: invalid creations are explicit errors" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let sphere = one_collider(Shape.Sphere { radius: 1.0f32 })
+    let e1: Option<PhysicsError> = try {
+        let _ = w.add_body(BodyDef { position: math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32) }, sphere.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    assert e1 == .Some(PhysicsError.InvalidInput)
+    let empty: Vec<ColliderDef> = []
+    let e2: Option<PhysicsError> = try {
+        let _ = w.add_body(BodyDef { kind: BodyKind.Dynamic }, empty.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    assert e2 == .Some(PhysicsError.InvalidInput)
+    let sensor: Vec<ColliderDef> = [ColliderDef { shape: Shape.Sphere { radius: 1.0f32 }, is_sensor: true }]
+    let e3: Option<PhysicsError> = try {
+        let _ = w.add_body(BodyDef { kind: BodyKind.Dynamic }, sensor.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    assert e3 == .Some(PhysicsError.InvalidInput)
+    let e4: Option<PhysicsError> = try {
+        let _ = w.add_body(BodyDef { kind: BodyKind.Dynamic, mass: 0.0f32 }, sphere.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    assert e4 == .Some(PhysicsError.InvalidMass)
+    let verts: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y]
+    let idx: Vec<u32> = [0u32, 1u32, 2u32]
+    let mid = w.add_mesh(verts.view_of(), idx.view_of())?
+    let mesh_col: Vec<ColliderDef> = [ColliderDef.new(Shape.TriMesh { mesh: mid })]
+    let e5: Option<PhysicsError> = try {
+        let _ = w.add_body(BodyDef { kind: BodyKind.Dynamic }, mesh_col.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    assert e5 == .Some(PhysicsError.StaticShapeOnDynamicBody)
+    let sid = w.add_body(BodyDef { kind: BodyKind.Static }, mesh_col.view_of())?
+    assert w.body_kind(sid) == .Some(BodyKind.Static)
+    // Non-finite gravity is refused.
+    let e6: Option<PhysicsError> = try {
+        w.set_gravity(math.Vec3.new(0.0f32, std.f32.INFINITY, 0.0f32))?
+        .None
+    } catch { e => .Some(e) }
+    assert e6 == .Some(PhysicsError.InvalidInput)
+}

@@ -1,0 +1,262 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::hull — convex hull construction from a point cloud.
+//
+// Incremental beneath-beyond algorithm, deterministic: points are processed
+// in index order and every tie breaks by lowest index. Construction happens
+// in centroid-relative coordinates to avoid cancellation on far-from-origin
+// clouds. The result is validated before it is returned: every input point
+// must lie inside or on the hull within a relative tolerance, faces must be
+// non-degenerate and the volume positive. Any violation is an explicit
+// PhysicsError, never a silently wrong hull (Fletch M45 H01-class defects:
+// winding flips on rotated prisms, scale-dependent thresholds).
+// ============================================================================
+
+/// Relative tolerance for deduplication and visibility tests.
+priv const HULL_REL_TOL: f32 = 1e-9f32
+/// Relative tolerance for final inside-validation (looser than construction).
+priv const HULL_VALIDATE_REL_TOL: f32 = 1e-6f32
+
+priv fn lex_less(a: math.Vec3, b: math.Vec3) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    a.z < b.z
+}
+
+/// Signed 6x volume of the tetra (a, b, c, d): positive when d is on the
+/// positive side of the plane (a, b, c) wound counter-clockwise.
+priv fn tetra_vol6(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> f32 {
+    b.sub(a).dot(c.sub(a).cross(d.sub(a)))
+}
+
+/// Builds a convex hull from a point cloud. Fails with
+/// PhysicsError.InvalidInput (non-finite point, fewer than 4 points) or
+/// PhysicsError.InvalidShape (degenerate cloud: collinear, coplanar, or a
+/// construction/validation failure). The returned hull only keeps vertices
+/// that appear in at least one face.
+pub fn build_convex_hull(points: [math.Vec3]) -> ConvexHull fails { PhysicsError } {
+    if points.len() < 4u64 { fail .InvalidInput }
+    for p in points {
+        if !p.is_finite() { fail .InvalidInput }
+    }
+    // Work in bbox-center-relative coordinates for numerical stability.
+    let bmin = points[0u64]
+    let bmax = points[0u64]
+    for p in points {
+        bmin = bmin.min(p)
+        bmax = bmax.max(p)
+    }
+    let center = bmin.add(bmax).scale(0.5f32)
+    let q: Vec<math.Vec3> = Vec.with_capacity(points.len())
+    for p in points {
+        q.push(p.sub(center))
+    }
+    let scale = std.f32.max(bmax.sub(bmin).length(), 1e-30f32)
+    let tol = scale * HULL_REL_TOL
+    let tol2 = tol * tol
+    // Deduplicate points closer than tol (keep the lowest index).
+    let u: Vec<math.Vec3> = Vec.with_capacity(q.len())
+    for p in q {
+        let dup = false
+        let i = 0u64
+        while i < u.len() {
+            if p.distance_sq(u[i]) <= tol2 { dup = true }
+            i = i + 1u64
+        }
+        if !dup { u.push(p) }
+    }
+    if u.len() < 4u64 { fail .InvalidShape }
+    // Initial tetrahedron: lexicographic min, then farthest point, farthest
+    // from the line, farthest from the plane. Ties break by lowest index.
+    let i0 = 0u64
+    for i in 1..u.len() {
+        if lex_less(u[i], u[i0]) { i0 = i }
+    }
+    let i1 = 0u64
+    let d1 = -1.0f32
+    for i in 0..u.len() {
+        if i == i0 { continue }
+        let d = u[i].distance_sq(u[i0])
+        if d > d1 { d1 = d; i1 = i }
+    }
+    if d1 <= tol2 { fail .InvalidShape }
+    let line = u[i1].sub(u[i0])
+    let line_len2 = line.length_sq()
+    let i2 = 0u64
+    let d2 = -1.0f32
+    for i in 0..u.len() {
+        if i == i0 || i == i1 { continue }
+        let rel = u[i].sub(u[i0])
+        let proj = rel.dot(line) / line_len2
+        let perp = rel.sub(line.scale(proj))
+        let d = perp.length_sq()
+        if d > d2 { d2 = d; i2 = i }
+    }
+    if d2 <= tol2 { fail .InvalidShape }
+    let n = u[i1].sub(u[i0]).cross(u[i2].sub(u[i0]))
+    let n_len = n.length()
+    if n_len <= tol { fail .InvalidShape }
+    let n_hat = n.scale(1.0f32 / n_len)
+    let i3 = 0u64
+    let d3 = -1.0f32
+    for i in 0..u.len() {
+        if i == i0 || i == i1 || i == i2 { continue }
+        let d = n_hat.dot(u[i].sub(u[i0])).abs()
+        if d > d3 { d3 = d; i3 = i }
+    }
+    if d3 <= tol { fail .InvalidShape }
+    // Orient the tetrahedron positive; swap b and c if negative.
+    let b_idx = i1
+    let c_idx = i2
+    if tetra_vol6(u[i0], u[i1], u[i2], u[i3]) < 0.0f32 {
+        b_idx = i2
+        c_idx = i1
+    }
+    let a_p = u[i0]
+    let b_p = u[b_idx]
+    let c_p = u[c_idx]
+    let d_p = u[i3]
+    if tetra_vol6(a_p, b_p, c_p, d_p) <= 0.0f32 { fail .InvalidShape }
+    // Outward-wound faces of a positive tetra (A, B, C, D).
+    let faces: Vec<[u32; 3]> = Vec.with_capacity(u.len() * 2u64)
+    let alive: Vec<bool> = Vec.with_capacity(u.len() * 2u64)
+    faces.push([i0.to_u32(), c_idx.to_u32(), b_idx.to_u32()])
+    faces.push([i0.to_u32(), b_idx.to_u32(), i3.to_u32()])
+    faces.push([b_idx.to_u32(), c_idx.to_u32(), i3.to_u32()])
+    faces.push([i0.to_u32(), i3.to_u32(), c_idx.to_u32()])
+    alive.push(true)
+    alive.push(true)
+    alive.push(true)
+    alive.push(true)
+    // Incremental insertion in index order.
+    for k in 0..u.len() {
+        if k == i0 || k == b_idx || k == c_idx || k == i3 { continue }
+        let p = u[k]
+        let vis: Vec<u64> = Vec.with_capacity(faces.len())
+        for f in 0..faces.len() {
+            if alive[f] {
+                let face = faces[f]
+                let fa = u[face[0].to_u64()]
+                let fnorm = u[face[1].to_u64()].sub(fa).cross(u[face[2].to_u64()].sub(fa))
+                let flen = fnorm.length()
+                if flen > 0.0f32 {
+                    let dist = fnorm.scale(1.0f32 / flen).dot(p.sub(fa))
+                    if dist > tol { vis.push(f) }
+                }
+            }
+        }
+        if vis.len() > 0u64 {
+            // Horizon edges: directed edges of visible faces whose reverse
+            // is not directed in any visible face.
+            let horizon: Vec<(u32, u32)> = Vec.with_capacity(vis.len() * 3u64)
+            for f in vis {
+                let face = faces[f]
+                for e in 0..3u64 {
+                    let ea = face[e]
+                    let eb = face[(e + 1u64) % 3u64]
+                    let rev = false
+                    for g in vis {
+                        let gf = faces[g]
+                        for e2 in 0..3u64 {
+                            if gf[e2] == eb && gf[(e2 + 1u64) % 3u64] == ea { rev = true }
+                        }
+                    }
+                    if !rev { horizon.push((ea, eb)) }
+                }
+            }
+            for f in vis { alive[f] = false }
+            for h in horizon {
+                faces.push([h.0, h.1, k.to_u32()])
+                alive.push(true)
+            }
+        }
+    }
+    // Validate: every point inside or on every live face within tolerance,
+    // and no degenerate face. Any violation refuses the hull.
+    let val_tol = scale * HULL_VALIDATE_REL_TOL
+    for k in 0..u.len() {
+        let p = u[k]
+        for f in 0..faces.len() {
+            if alive[f] {
+                let face = faces[f]
+                let fa = u[face[0].to_u64()]
+                let fnorm = u[face[1].to_u64()].sub(fa).cross(u[face[2].to_u64()].sub(fa))
+                let flen = fnorm.length()
+                if flen <= 0.0f32 { fail .InvalidShape }
+                let dist = fnorm.scale(1.0f32 / flen).dot(p.sub(fa))
+                if dist > val_tol { fail .InvalidShape }
+            }
+        }
+    }
+    // Compact to vertices actually used by a live face, remapping indices.
+    let used: Vec<bool> = Vec.with_capacity(u.len())
+    for i in 0..u.len() { used.push(false) }
+    for f in 0..faces.len() {
+        if alive[f] {
+            let face = faces[f]
+            used[face[0].to_u64()] = true
+            used[face[1].to_u64()] = true
+            used[face[2].to_u64()] = true
+        }
+    }
+    let remap: Vec<u32> = Vec.with_capacity(u.len())
+    let next = 0u32
+    for i in 0..u.len() {
+        if used[i] {
+            remap.push(next)
+            next = next + 1u32
+        } else {
+            remap.push(0xFFFFFFFFu32)
+        }
+    }
+    let hull_points: Vec<math.Vec3> = Vec.with_capacity(next.to_u64())
+    for i in 0..u.len() {
+        if used[i] { hull_points.push(u[i].add(center)) }
+    }
+    let hull_faces: Vec<[u32; 3]> = Vec.with_capacity(faces.len())
+    for f in 0..faces.len() {
+        if alive[f] {
+            let face = faces[f]
+            hull_faces.push([
+                remap[face[0].to_u64()],
+                remap[face[1].to_u64()],
+                remap[face[2].to_u64()],
+            ])
+        }
+    }
+    // Volume and centroid by tetra decomposition in relative coordinates.
+    let vol6 = 0.0f32
+    let cx = 0.0f32
+    let cy = 0.0f32
+    let cz = 0.0f32
+    for face in hull_faces {
+        let a = hull_points[face[0].to_u64()].sub(center)
+        let b = hull_points[face[1].to_u64()].sub(center)
+        let c = hull_points[face[2].to_u64()].sub(center)
+        let v6 = a.dot(b.cross(c))
+        vol6 = vol6 + v6
+        cx = cx + v6 * (a.x + b.x + c.x) * 0.25f32
+        cy = cy + v6 * (a.y + b.y + c.y) * 0.25f32
+        cz = cz + v6 * (a.z + b.z + c.z) * 0.25f32
+    }
+    if vol6 <= 0.0f32 { fail .InvalidShape }
+    let centroid = math.Vec3.new(cx / vol6, cy / vol6, cz / vol6).add(center)
+    let volume = vol6 / 6.0f32
+    let amin = hull_points[0u64]
+    let amax = hull_points[0u64]
+    let bound = 0.0f32
+    for p in hull_points {
+        amin = amin.min(p)
+        amax = amax.max(p)
+        bound = std.f32.max(bound, p.distance(centroid))
+    }
+    ConvexHull {
+        points: hull_points,
+        faces: hull_faces,
+        local_aabb: math.Aabb.new(amin, amax),
+        bound_radius: bound,
+        volume: volume,
+        centroid: centroid,
+    }
+}

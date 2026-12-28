@@ -1,0 +1,222 @@
+namespace sang_physics
+
+// Tests of shapes: validation, support mapping, bounds, volumes, convex
+// hull construction (including Fletch M45 H01-class regressions: rotated
+// prisms far from origin, duplicate points, degenerate clouds) and store
+// additions with their explicit errors.
+
+
+priv fn hull_err(points: [math.Vec3]) -> Option<PhysicsError> {
+    try {
+        let _ = build_convex_hull(points)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn cube_corners(h: f32) -> Vec<math.Vec3> {
+    let pts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+    for i in 0..8u64 {
+        let x = if (i & 1u64) == 0u64 { -h } else { h }
+        let y = if (i & 2u64) == 0u64 { -h } else { h }
+        let z = if (i & 4u64) == 0u64 { -h } else { h }
+        pts.push(math.Vec3.new(x, y, z))
+    }
+    pts
+}
+
+test "shape: inline validation accepts positive finite dims and refuses the rest" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    assert validate_shape(store, Shape.Sphere { radius: 1.0f32 })
+    assert !validate_shape(store, Shape.Sphere { radius: 0.0f32 })
+    assert !validate_shape(store, Shape.Sphere { radius: -1.0f32 })
+    assert !validate_shape(store, Shape.Sphere { radius: std.f32.NAN })
+    assert validate_shape(store, Shape.Capsule { radius: 1.0f32, half_height: 0.0f32 })
+    assert !validate_shape(store, Shape.Capsule { radius: 1.0f32, half_height: -0.5f32 })
+    assert validate_shape(store, Shape.Box { half_extents: math.Vec3.new(1.0f32, 2.0f32, 3.0f32) })
+    assert !validate_shape(store, Shape.Box { half_extents: math.Vec3.new(1.0f32, 0.0f32, 3.0f32) })
+    assert validate_shape(store, Shape.Cylinder { radius: 1.0f32, half_height: 2.0f32 })
+    assert !validate_shape(store, Shape.Cylinder { radius: 1.0f32, half_height: 0.0f32 })
+    // Stale ids do not validate.
+    assert !validate_shape(store, Shape.ConvexHull { hull: HullId.NONE })
+    assert !validate_shape(store, Shape.TriMesh { mesh: MeshId.NONE })
+    assert shape_is_static_only(Shape.TriMesh { mesh: MeshId.NONE })
+    assert shape_is_static_only(Shape.Heightfield { field: HeightfieldId.NONE })
+    assert !shape_is_static_only(Shape.Sphere { radius: 1.0f32 })
+}
+
+test "shape: support mapping gives exact extreme points" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let s = shape_support_local(store, Shape.Sphere { radius: 2.0f32 }, math.Vec3.new(3.0f32, 0.0f32, 0.0f32))
+    assert s is .Some(_)
+    assert v3_near(s ?? math.Vec3.ZERO, math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 1e-6f32)
+    let s2 = shape_support_local(store, Shape.Sphere { radius: 2.0f32 }, math.Vec3.new(0.0f32, -5.0f32, 0.0f32))
+    assert v3_near(s2 ?? math.Vec3.ZERO, math.Vec3.new(0.0f32, -2.0f32, 0.0f32), 1e-6f32)
+    let b = shape_support_local(store, Shape.Box { half_extents: math.Vec3.new(1.0f32, 2.0f32, 3.0f32) }, math.Vec3.new(-1.0f32, 5.0f32, -2.0f32))
+    assert v3_near(b ?? math.Vec3.ZERO, math.Vec3.new(-1.0f32, 2.0f32, -3.0f32), 1e-6f32)
+    let c = shape_support_local(store, Shape.Capsule { radius: 1.0f32, half_height: 2.0f32 }, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    assert v3_near(c ?? math.Vec3.ZERO, math.Vec3.new(0.0f32, 3.0f32, 0.0f32), 1e-6f32)
+    let c2 = shape_support_local(store, Shape.Capsule { radius: 1.0f32, half_height: 2.0f32 }, math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    assert v3_near(c2 ?? math.Vec3.ZERO, math.Vec3.new(0.0f32, -3.0f32, 0.0f32), 1e-6f32)
+    let cy = shape_support_local(store, Shape.Cylinder { radius: 1.0f32, half_height: 2.0f32 }, math.Vec3.new(3.0f32, 4.0f32, 0.0f32))
+    assert v3_near(cy ?? math.Vec3.ZERO, math.Vec3.new(1.0f32, 2.0f32, 0.0f32), 1e-6f32)
+    // Static-only shapes have no convex support mapping.
+    assert shape_support_local(store, Shape.TriMesh { mesh: MeshId.NONE }, math.Vec3.X) is .None
+}
+
+test "shape: local and world AABBs are exact for simple shapes" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let a = shape_local_aabb(store, Shape.Sphere { radius: 2.0f32 }) ?? math.Aabb.EMPTY
+    assert v3_near(a.min, math.Vec3.splat(-2.0f32), 1e-6f32)
+    assert v3_near(a.max, math.Vec3.splat(2.0f32), 1e-6f32)
+    let cap = shape_local_aabb(store, Shape.Capsule { radius: 1.0f32, half_height: 2.0f32 }) ?? math.Aabb.EMPTY
+    assert v3_near(cap.min, math.Vec3.new(-1.0f32, -3.0f32, -1.0f32), 1e-6f32)
+    assert v3_near(cap.max, math.Vec3.new(1.0f32, 3.0f32, 1.0f32), 1e-6f32)
+    // Box rotated 90 degrees about Y at (10, 0, 0): extents swap X and Z.
+    let q = math.Quat.from_rotation_y(std.f32.HALF_PI)
+    let w = shape_world_aabb(store, Shape.Box { half_extents: math.Vec3.new(1.0f32, 2.0f32, 3.0f32) }, math.Vec3.new(10.0f32, 0.0f32, 0.0f32), q) ?? math.Aabb.EMPTY
+    assert v3_near(w.min, math.Vec3.new(7.0f32, -2.0f32, -1.0f32), 1e-4f32)
+    assert v3_near(w.max, math.Vec3.new(13.0f32, 2.0f32, 1.0f32), 1e-4f32)
+}
+
+test "shape: volumes match the closed forms" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let vs = shape_volume(store, Shape.Sphere { radius: 2.0f32 }) ?? 0.0f32
+    assert near32(vs, 4.0f32 / 3.0f32 * std.f32.PI * 8.0f32, 1e-4f32)
+    let vb = shape_volume(store, Shape.Box { half_extents: math.Vec3.new(1.0f32, 2.0f32, 3.0f32) }) ?? 0.0f32
+    assert near32(vb, 48.0f32, 1e-4f32)
+    let vc = shape_volume(store, Shape.Cylinder { radius: 2.0f32, half_height: 3.0f32 }) ?? 0.0f32
+    assert near32(vc, 2.0f32 * std.f32.PI * 4.0f32 * 3.0f32, 1e-3f32)
+    let vp = shape_volume(store, Shape.Capsule { radius: 1.0f32, half_height: 2.0f32 }) ?? 0.0f32
+    assert near32(vp, 2.0f32 * std.f32.PI * 2.0f32 + 4.0f32 / 3.0f32 * std.f32.PI, 1e-4f32)
+}
+
+test "hull: cube corners give 8 vertices, 12 faces, exact volume and centroid" {
+    let pts = cube_corners(1.0f32)
+    let h = build_convex_hull(pts.view_of())?
+    assert h.points.len() == 8u64
+    assert h.faces.len() == 12u64
+    assert near32(h.volume, 8.0f32, 1e-4f32)
+    assert v3_near(h.centroid, math.Vec3.ZERO, 1e-5f32)
+    // Manifoldness: every directed edge appears exactly once.
+    for f in 0..h.faces.len() {
+        let face = h.faces[f]
+        for e in 0..3u64 {
+            let a = face[e]
+            let b = face[(e + 1u64) % 3u64]
+            let count = 0u64
+            for g in 0..h.faces.len() {
+                let gf = h.faces[g]
+                for e2 in 0..3u64 {
+                    if gf[e2] == a && gf[(e2 + 1u64) % 3u64] == b { count = count + 1u64 }
+                }
+            }
+            assert count == 1u64
+        }
+    }
+    // Support along (1,1,1) is the corner (1,1,1).
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let hid = store.add_hull(pts.view_of())?
+    let s = shape_support_local(store, Shape.ConvexHull { hull: hid }, math.Vec3.new(1.0f32, 1.0f32, 1.0f32)) ?? math.Vec3.ZERO
+    assert v3_near(s, math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1e-5f32)
+}
+
+test "hull: duplicate and interior points do not change the hull" {
+    let base = cube_corners(1.0f32)
+    let pts: Vec<math.Vec3> = Vec.with_capacity(32u64)
+    for p in base {
+        pts.push(p)
+        pts.push(p)
+        pts.push(p)
+    }
+    pts.push(math.Vec3.ZERO)
+    pts.push(math.Vec3.new(0.5f32, 0.5f32, 0.5f32))
+    let h = build_convex_hull(pts.view_of())?
+    assert h.points.len() == 8u64
+    assert h.faces.len() == 12u64
+    assert near32(h.volume, 8.0f32, 1e-4f32)
+}
+
+test "hull: rotated prism far from origin stays valid (Fletch M45 H01 class)" {
+    // 24-gon prism, radius 1, height 4, rotated by an arbitrary quaternion
+    // and translated far from the origin: winding flips and scale-dependent
+    // thresholds used to break this class of input in Fletch.
+    let n = 24u64
+    let pts: Vec<math.Vec3> = Vec.with_capacity(n * 2u64)
+    let q = math.Quat.from_axis_angle(math.Vec3.new(1.0f32, 2.0f32, 3.0f32).normalize_or_zero(), 0.7f32)
+    let offset = math.Vec3.new(1000.0f32, -500.0f32, 250.0f32)
+    for i in 0..n {
+        let ang = (i.to_f32()) * 2.0f32 * std.f32.PI / (n.to_f32())
+        let x = std.f32.cos(ang)
+        let z = std.f32.sin(ang)
+        pts.push(q.mul_vec3(math.Vec3.new(x, -2.0f32, z)).add(offset))
+        pts.push(q.mul_vec3(math.Vec3.new(x, 2.0f32, z)).add(offset))
+    }
+    let h = build_convex_hull(pts.view_of())?
+    // The hull of the prism points is the prism: 48 vertices, 24*2 side
+    // triangles + 2*22 cap triangles = 92 faces.
+    assert h.points.len() == 48u64
+    assert h.faces.len() == 92u64
+    let polygon_area = 12.0f32 * std.f32.sin(2.0f32 * std.f32.PI / 24.0f32)
+    assert near32(h.volume, polygon_area * 4.0f32, 0.01f32)
+    assert v3_near(h.centroid, offset, 0.01f32)
+}
+
+test "hull: degenerate clouds are explicit errors" {
+    let three: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y]
+    assert hull_err(three.view_of()) == .Some(PhysicsError.InvalidInput)
+    let nan_pts: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32)]
+    assert hull_err(nan_pts.view_of()) == .Some(PhysicsError.InvalidInput)
+    let collinear: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 0.0f32)]
+    assert hull_err(collinear.view_of()) == .Some(PhysicsError.InvalidShape)
+    let coplanar: Vec<math.Vec3> = [
+        math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+    ]
+    assert hull_err(coplanar.view_of()) == .Some(PhysicsError.InvalidShape)
+}
+
+test "store: compound, mesh and heightfield additions validate and compute bounds" {
+    let mut_store = ShapeStore.new(WorldConfig.DEFAULT)
+    let store = mut_store
+    // Compound of two spheres.
+    let parts: Vec<CompoundPart> = [
+        CompoundPart { shape: Shape.Sphere { radius: 1.0f32 }, offset: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY },
+        CompoundPart { shape: Shape.Sphere { radius: 1.0f32 }, offset: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY },
+    ]
+    let cid = store.add_compound(parts.view_of())?
+    let ca = shape_local_aabb(store, Shape.Compound { compound: cid }) ?? math.Aabb.EMPTY
+    assert v3_near(ca.min, math.Vec3.new(-3.0f32, -1.0f32, -1.0f32), 1e-5f32)
+    assert v3_near(ca.max, math.Vec3.new(3.0f32, 1.0f32, 1.0f32), 1e-5f32)
+    let cv = shape_volume(store, Shape.Compound { compound: cid }) ?? 0.0f32
+    assert near32(cv, 8.0f32 / 3.0f32 * std.f32.PI, 1e-4f32)
+    // Nested compound is refused.
+    let nested: Vec<CompoundPart> = [CompoundPart { shape: Shape.Compound { compound: cid }, offset: math.Vec3.ZERO, rotation: math.Quat.IDENTITY }]
+    let nested_err: Option<PhysicsError> = try {
+        let _ = store.add_compound(nested.view_of())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert nested_err == .Some(PhysicsError.InvalidShape)
+    // Mesh: one triangle.
+    let verts: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y]
+    let idx: Vec<u32> = [0u32, 1u32, 2u32]
+    let mid = store.add_mesh(verts.view_of(), idx.view_of())?
+    let ma = shape_local_aabb(store, Shape.TriMesh { mesh: mid }) ?? math.Aabb.EMPTY
+    assert v3_near(ma.max, math.Vec3.new(1.0f32, 1.0f32, 0.0f32), 1e-6f32)
+    // Heightfield 3x3, cell 1, heights 0..8.
+    let heights: Vec<f32> = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let fid = store.add_heightfield(heights.view_of(), 3u32, 3u32, 1.0f32)?
+    let fa = shape_local_aabb(store, Shape.Heightfield { field: fid }) ?? math.Aabb.EMPTY
+    assert v3_near(fa.min, math.Vec3.new(-1.0f32, 0.0f32, -1.0f32), 1e-6f32)
+    assert v3_near(fa.max, math.Vec3.new(1.0f32, 8.0f32, 1.0f32), 1e-6f32)
+    // Bad heightfield dimensions are refused.
+    let bad_err: Option<PhysicsError> = try {
+        let _ = store.add_heightfield(heights.view_of(), 2u32, 2u32, 1.0f32)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_err == .Some(PhysicsError.InvalidInput)
+}

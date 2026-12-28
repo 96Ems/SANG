@@ -1,0 +1,137 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::store — validated, capacity-checked additions of id-referenced
+// shapes (hulls, compounds, meshes, heightfields) to the ShapeStore. Every
+// failure is explicit: invalid input, invalid shape, stale id or full
+// capacity. Nothing is ever silently truncated.
+// ============================================================================
+
+/// Adds a convex hull built from the given points. Fails with
+/// PhysicsError.CapacityFull (too many points or hulls), InvalidInput
+/// (non-finite point, fewer than 4 points) or InvalidShape (degenerate
+/// cloud or construction failure).
+pub fn ShapeStore.add_hull(mut store: ShapeStore, points: [math.Vec3]) -> HullId fails { PhysicsError } {
+    if points.len() > store.max_hull_points { fail .CapacityFull }
+    let hull = build_convex_hull(points)?
+    let slot_opt = store.hulls.insert(move hull)
+    let .Some(slot) = slot_opt else { fail .CapacityFull }
+    let gen = store.hulls.slots[slot.to_u64()].gen
+    HullId { slot: slot, gen: gen }
+}
+
+/// Adds a compound shape from ordered parts with local poses. Parts may be
+/// simple shapes or convex hulls; nested compounds and static-only shapes
+/// are refused. Fails with PhysicsError.InvalidInput (empty, over capacity,
+/// non-finite pose), InvalidShape (invalid part) or CapacityFull.
+pub fn ShapeStore.add_compound(mut store: ShapeStore, parts: [CompoundPart]) -> CompoundId fails { PhysicsError } {
+    if parts.len() == 0u64 { fail .InvalidInput }
+    if parts.len() > store.max_compound_parts { fail .CapacityFull }
+    for part in parts {
+        match part.shape {
+            Shape.Sphere { .. } => {},
+            Shape.Capsule { .. } => {},
+            Shape.Box { .. } => {},
+            Shape.Cylinder { .. } => {},
+            Shape.ConvexHull { .. } => {},
+            Shape.Compound { .. } => fail .InvalidShape,
+            Shape.TriMesh { .. } => fail .StaticShapeOnDynamicBody,
+            Shape.Heightfield { .. } => fail .StaticShapeOnDynamicBody,
+        }
+        if !validate_shape(store, part.shape) { fail .InvalidShape }
+        if !part.offset.is_finite() { fail .InvalidInput }
+        if !part.rotation.is_finite() { fail .InvalidInput }
+    }
+    let owned: Vec<CompoundPart> = Vec.with_capacity(parts.len())
+    for part in parts { owned.push(part) }
+    let aabb0_opt = shape_world_aabb(store, owned[0u64].shape, owned[0u64].offset, owned[0u64].rotation)
+    let .Some(aabb0) = aabb0_opt else { fail .InvalidShape }
+    let acc_min = aabb0.min
+    let acc_max = aabb0.max
+    for i in 1..owned.len() {
+        let part = owned[i]
+        let aabb_opt = shape_world_aabb(store, part.shape, part.offset, part.rotation)
+        let .Some(aabb) = aabb_opt else { fail .InvalidShape }
+        acc_min = acc_min.min(aabb.min)
+        acc_max = acc_max.max(aabb.max)
+    }
+    let compound = CompoundShape {
+        parts: owned,
+        local_aabb: math.Aabb.new(acc_min, acc_max),
+    }
+    let slot_opt = store.compounds.insert(move compound)
+    let .Some(slot) = slot_opt else { fail .CapacityFull }
+    let gen = store.compounds.slots[slot.to_u64()].gen
+    CompoundId { slot: slot, gen: gen }
+}
+
+/// Adds a static triangle mesh. Indices are triangle triples into vertices.
+/// Fails with PhysicsError.InvalidInput (bad counts, non-finite vertex,
+/// out-of-range index) or CapacityFull.
+pub fn ShapeStore.add_mesh(mut store: ShapeStore, vertices: [math.Vec3], indices: [u32]) -> MeshId fails { PhysicsError } {
+    if vertices.len() < 3u64 { fail .InvalidInput }
+    if indices.len() < 3u64 || indices.len() % 3u64 != 0u64 { fail .InvalidInput }
+    if indices.len() > store.max_mesh_indices { fail .CapacityFull }
+    for v in vertices {
+        if !v.is_finite() { fail .InvalidInput }
+    }
+    for idx in indices {
+        if idx.to_u64() >= vertices.len() { fail .InvalidInput }
+    }
+    let verts: Vec<math.Vec3> = Vec.with_capacity(vertices.len())
+    let vmin = vertices[0u64]
+    let vmax = vertices[0u64]
+    for v in vertices {
+        verts.push(v)
+        vmin = vmin.min(v)
+        vmax = vmax.max(v)
+    }
+    let inds: Vec<u32> = Vec.with_capacity(indices.len())
+    for idx in indices { inds.push(idx) }
+    let mesh = TriMeshShape {
+        vertices: verts,
+        indices: inds,
+        local_aabb: math.Aabb.new(vmin, vmax),
+    }
+    let slot_opt = store.meshes.insert(move mesh)
+    let .Some(slot) = slot_opt else { fail .CapacityFull }
+    let gen = store.meshes.slots[slot.to_u64()].gen
+    MeshId { slot: slot, gen: gen }
+}
+
+/// Adds a static heightfield: rows * cols heights, row-major, centered in
+/// XZ, cell_size meters per cell, heights in meters along local Y. Fails
+/// with PhysicsError.InvalidInput (bad dimensions, non-finite height or
+/// cell size) or CapacityFull.
+pub fn ShapeStore.add_heightfield(mut store: ShapeStore, heights: [f32], cols: u32, rows: u32, cell_size: f32) -> HeightfieldId fails { PhysicsError } {
+    if cols < 2u32 || rows < 2u32 { fail .InvalidInput }
+    if !std.f32.is_finite(cell_size) || cell_size <= 0.0f32 { fail .InvalidInput }
+    let cells = cols.to_u64() * rows.to_u64()
+    if heights.len() != cells { fail .InvalidInput }
+    if cells > store.max_heightfield_cells { fail .CapacityFull }
+    let hmin = heights[0u64]
+    let hmax = heights[0u64]
+    let owned: Vec<f32> = Vec.with_capacity(cells)
+    for h in heights {
+        if !std.f32.is_finite(h) { fail .InvalidInput }
+        owned.push(h)
+        hmin = std.f32.min(hmin, h)
+        hmax = std.f32.max(hmax, h)
+    }
+    let half_x = (cols.to_u64() - 1u64).to_f32() * cell_size * 0.5f32
+    let half_z = (rows.to_u64() - 1u64).to_f32() * cell_size * 0.5f32
+    let field = HeightfieldShape {
+        heights: owned,
+        cols: cols,
+        rows: rows,
+        cell_size: cell_size,
+        local_aabb: math.Aabb.new(
+            math.Vec3.new(-half_x, hmin, -half_z),
+            math.Vec3.new(half_x, hmax, half_z),
+        ),
+    }
+    let slot_opt = store.heightfields.insert(move field)
+    let .Some(slot) = slot_opt else { fail .CapacityFull }
+    let gen = store.heightfields.slots[slot.to_u64()].gen
+    HeightfieldId { slot: slot, gen: gen }
+}

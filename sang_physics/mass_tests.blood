@@ -1,0 +1,158 @@
+namespace sang_physics
+
+// Tests of mass properties: exact closed forms (sphere, box, cylinder),
+// capsule against deterministic numerical integration, convex hull inertia
+// against the exact box tensor (validates the tetrahedron second-moment
+// formula) including rotated hulls, compound combination with the parallel
+// axis theorem, and explicit errors.
+
+
+priv fn box_corners(he: math.Vec3) -> Vec<math.Vec3> {
+    let pts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+    for i in 0..8u64 {
+        let x = if (i & 1u64) == 0u64 { -he.x } else { he.x }
+        let y = if (i & 2u64) == 0u64 { -he.y } else { he.y }
+        let z = if (i & 4u64) == 0u64 { -he.z } else { he.z }
+        pts.push(math.Vec3.new(x, y, z))
+    }
+    pts
+}
+
+test "mass: sphere, box and cylinder match the exact closed forms" {
+    let s = mass_sphere(2.0f32, 3.0f32)?
+    assert near32(s.inertia.x_axis.x, 4.8f32, 1e-5f32)
+    assert near32(s.inertia.y_axis.y, 4.8f32, 1e-5f32)
+    assert near32(s.inertia.z_axis.z, 4.8f32, 1e-5f32)
+    assert near32(s.inv_mass, 1.0f32 / 3.0f32, 1e-6f32)
+    assert near32(s.inv_inertia.x_axis.x, 1.0f32 / 4.8f32, 1e-5f32)
+    assert v3_near(s.center, math.Vec3.ZERO, 1e-6f32)
+    let b = mass_box(math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 6.0f32)?
+    assert near32(b.inertia.x_axis.x, 26.0f32, 1e-4f32)
+    assert near32(b.inertia.y_axis.y, 20.0f32, 1e-4f32)
+    assert near32(b.inertia.z_axis.z, 10.0f32, 1e-4f32)
+    assert near32(b.inertia.x_axis.y, 0.0f32, 1e-6f32)
+    let c = mass_cylinder(2.0f32, 3.0f32, 5.0f32)?
+    assert near32(c.inertia.x_axis.x, 20.0f32, 1e-3f32)
+    assert near32(c.inertia.y_axis.y, 10.0f32, 1e-3f32)
+    assert near32(c.inertia.z_axis.z, 20.0f32, 1e-3f32)
+}
+
+test "mass: capsule inertia matches deterministic numerical integration" {
+    let r = 1.0f32
+    let h = 2.0f32
+    let m = 4.0f32
+    let mp = mass_capsule(r, h, m)?
+    // Midpoint-rule integration over the bounding box, per unit density,
+    // then scaled so the total mass matches exactly.
+    let n = 48u64
+    let dx = 2.0f32 * r / n.to_f32()
+    let dy = 2.0f32 * (h + r) / (2u64 * n).to_f32()
+    let dV = dx * dy * dx
+    let vol = 0.0f32
+    let ixx = 0.0f32
+    let iyy = 0.0f32
+    let izz = 0.0f32
+    for i in 0..n {
+        let x = -r + (i.to_f32() + 0.5f32) * dx
+        for j in 0..2u64 * n {
+            let y = 0.0f32 - h - r + (j.to_f32() + 0.5f32) * dy
+            let cy = std.f32.min(std.f32.max(y, -h), h)
+            for k in 0..n {
+                let z = -r + (k.to_f32() + 0.5f32) * dx
+                let dy2 = y - cy
+                let d2 = x * x + dy2 * dy2 + z * z
+                if d2 <= r * r {
+                    vol = vol + dV
+                    ixx = ixx + (y * y + z * z) * dV
+                    iyy = iyy + (x * x + z * z) * dV
+                    izz = izz + (x * x + y * y) * dV
+                }
+            }
+        }
+    }
+    let rho = m / vol
+    let num_ixx = ixx * rho
+    let num_iyy = iyy * rho
+    let num_izz = izz * rho
+    assert near32(mp.inertia.x_axis.x, num_ixx, 0.02f32 * num_ixx)
+    assert near32(mp.inertia.y_axis.y, num_iyy, 0.02f32 * num_iyy)
+    assert near32(mp.inertia.z_axis.z, num_izz, 0.02f32 * num_izz)
+    // A capsule with zero cylindrical half height is a sphere.
+    let sph = mass_capsule(r, 0.0f32, m)?
+    let exact = mass_sphere(r, m)?
+    assert m3_near(sph.inertia, exact.inertia, 1e-4f32)
+}
+
+test "mass: hull of box corners reproduces the exact box inertia" {
+    let he = math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let pts = box_corners(he)
+    let hull = build_convex_hull(pts.view_of())?
+    assert near32(hull.volume, 48.0f32, 1e-3f32)
+    let mp = mass_hull(hull, 6.0f32)?
+    let box = mass_box(he, 6.0f32)?
+    assert m3_near(mp.inertia, box.inertia, 1e-3f32)
+    assert v3_near(mp.center, box.center, 1e-4f32)
+    assert near32(mp.mass, 6.0f32, 1e-5f32)
+}
+
+test "mass: rotated box hull inertia equals R I R^T" {
+    let he = math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let axis = math.Vec3.new(1.0f32, 1.0f32, 0.5f32).normalize_or_zero()
+    let q = math.Quat.from_axis_angle(axis, 0.9f32)
+    let base = box_corners(he)
+    let pts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+    for c in base { pts.push(q.mul_vec3(c)) }
+    let hull = build_convex_hull(pts.view_of())?
+    let mp = mass_hull(hull, 6.0f32)?
+    let box = mass_box(he, 6.0f32)?
+    let r = q.to_mat3()
+    let expected = math.Mat3.mul(math.Mat3.mul(r, box.inertia), r.transpose())
+    assert m3_near(mp.inertia, expected, 2e-2f32)
+    assert v3_near(mp.center, math.Vec3.ZERO, 1e-3f32)
+}
+
+test "mass: compound of two boxes combines with the parallel axis theorem" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let parts: Vec<CompoundPart> = [
+        CompoundPart { shape: Shape.Box { half_extents: math.Vec3.splat(1.0f32) }, offset: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY },
+        CompoundPart { shape: Shape.Box { half_extents: math.Vec3.splat(1.0f32) }, offset: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY },
+    ]
+    let cid = store.add_compound(parts.view_of())?
+    let mp = mass_properties_shape(store, Shape.Compound { compound: cid }, 4.0f32)?
+    // Each box: mass 2, own inertia 4/3 per axis. Combined center at origin.
+    // Ixx = 2 * 4/3 = 8/3; Iyy = Izz = 2 * (4/3 + 2 * 4) = 56/3.
+    assert near32(mp.mass, 4.0f32, 1e-5f32)
+    assert v3_near(mp.center, math.Vec3.ZERO, 1e-5f32)
+    assert near32(mp.inertia.x_axis.x, 8.0f32 / 3.0f32, 1e-4f32)
+    assert near32(mp.inertia.y_axis.y, 56.0f32 / 3.0f32, 1e-3f32)
+    assert near32(mp.inertia.z_axis.z, 56.0f32 / 3.0f32, 1e-3f32)
+}
+
+test "mass: invalid inputs are explicit errors" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let e1: Option<PhysicsError> = try {
+        let _ = mass_sphere(0.0f32, 1.0f32)?
+        .None
+    } catch { e => .Some(e) }
+    assert e1 == .Some(PhysicsError.InvalidShape)
+    let e2: Option<PhysicsError> = try {
+        let _ = mass_sphere(1.0f32, 0.0f32)?
+        .None
+    } catch { e => .Some(e) }
+    assert e2 == .Some(PhysicsError.InvalidMass)
+    let e3: Option<PhysicsError> = try {
+        let _ = mass_sphere(1.0f32, std.f32.NAN)?
+        .None
+    } catch { e => .Some(e) }
+    assert e3 == .Some(PhysicsError.InvalidMass)
+    let e4: Option<PhysicsError> = try {
+        let _ = mass_properties_shape(store, Shape.TriMesh { mesh: MeshId.NONE }, 1.0f32)?
+        .None
+    } catch { e => .Some(e) }
+    assert e4 == .Some(PhysicsError.UnsupportedShape)
+    let e5: Option<PhysicsError> = try {
+        let _ = mass_properties_shape(store, Shape.ConvexHull { hull: HullId.NONE }, 1.0f32)?
+        .None
+    } catch { e => .Some(e) }
+    assert e5 == .Some(PhysicsError.StaleId)
+}

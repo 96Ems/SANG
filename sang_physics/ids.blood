@@ -1,0 +1,198 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::ids — generational identifiers and the fixed-capacity slot
+// map backing them.
+//
+// A stale identifier never resolves to another live element: removing a slot
+// bumps its generation and a reused slot keeps the bumped generation, so an
+// old id fails the generation check. Capacities are fixed at creation:
+// inserting into a full map returns .None, which callers turn into the
+// explicit PhysicsError.CapacityFull — never a silent loss.
+// ============================================================================
+
+/// Every failure of the physics API is explicit and typed.
+@derive(Copy, Eq, Show)
+pub enum PhysicsError {
+    /// A fixed capacity was reached (bodies, colliders, hulls, pairs...).
+    CapacityFull,
+    /// Shape geometry is invalid (non-finite, non-positive, degenerate).
+    InvalidShape,
+    /// Mass properties are invalid (non-finite or non-positive mass).
+    InvalidMass,
+    /// An input value is invalid (non-finite pose, empty point set...).
+    InvalidInput,
+    /// The identifier is stale or was never valid in this world.
+    StaleId,
+    /// A static-only shape (trimesh, heightfield) on a non-static body.
+    StaticShapeOnDynamicBody,
+    /// The operation is not supported for that shape or body kind.
+    UnsupportedShape,
+}
+
+// --- Generational identifiers ----------------------------------------------
+
+/// Generational identifier of a rigid body.
+@derive(Copy, Eq, Show)
+pub struct BodyId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const BodyId.NONE: BodyId = BodyId { slot: 0u32, gen: 0u32 }
+
+pub fn BodyId.is_none(id: BodyId) -> bool { id.gen == 0u32 }
+
+/// Generational identifier of a collider (shape attached to a body).
+@derive(Copy, Eq, Show)
+pub struct ColliderId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const ColliderId.NONE: ColliderId = ColliderId { slot: 0u32, gen: 0u32 }
+
+pub fn ColliderId.is_none(id: ColliderId) -> bool { id.gen == 0u32 }
+
+/// Generational identifier of a joint (lot 5+; defined here so apis stay stable).
+@derive(Copy, Eq, Show)
+pub struct JointId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const JointId.NONE: JointId = JointId { slot: 0u32, gen: 0u32 }
+
+pub fn JointId.is_none(id: JointId) -> bool { id.gen == 0u32 }
+
+/// Generational identifier of a convex hull (point cloud envelope).
+@derive(Copy, Eq, Show)
+pub struct HullId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const HullId.NONE: HullId = HullId { slot: 0u32, gen: 0u32 }
+
+pub fn HullId.is_none(id: HullId) -> bool { id.gen == 0u32 }
+
+/// Generational identifier of a compound shape (ordered parts with local poses).
+@derive(Copy, Eq, Show)
+pub struct CompoundId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const CompoundId.NONE: CompoundId = CompoundId { slot: 0u32, gen: 0u32 }
+
+pub fn CompoundId.is_none(id: CompoundId) -> bool { id.gen == 0u32 }
+
+/// Generational identifier of a static triangle mesh.
+@derive(Copy, Eq, Show)
+pub struct MeshId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const MeshId.NONE: MeshId = MeshId { slot: 0u32, gen: 0u32 }
+
+pub fn MeshId.is_none(id: MeshId) -> bool { id.gen == 0u32 }
+
+/// Generational identifier of a static heightfield.
+@derive(Copy, Eq, Show)
+pub struct HeightfieldId {
+    pub slot: u32
+    pub gen: u32
+}
+
+pub const HeightfieldId.NONE: HeightfieldId = HeightfieldId { slot: 0u32, gen: 0u32 }
+
+pub fn HeightfieldId.is_none(id: HeightfieldId) -> bool { id.gen == 0u32 }
+
+// --- Fixed-capacity generational slot map -----------------------------------
+
+/// One slot: generation counter plus payload (.None while dead).
+/// A slot is alive exactly when its payload is .Some.
+pub struct Slot<T: Discard> {
+    pub gen: u32
+    pub value: Option<T>
+}
+
+/// Fixed-capacity generational slot map. All storage is reserved at
+/// creation; insert returns .None when full instead of growing, and
+/// remove bumps the generation so stale ids stop resolving. Freed slots
+/// are reused LIFO (deterministic); a slot whose generation would wrap is
+/// retired permanently instead of aliasing a stale id.
+pub struct SlotMap<T: Discard> {
+    priv slots: Vec<Slot<T>>
+    priv free: Vec<u32>
+    priv capacity: u64
+    priv live: u64
+}
+
+/// Creates a map with room for capacity elements, all reserved up front.
+pub fn SlotMap.new<T>(capacity: u64) -> SlotMap<T> {
+    SlotMap {
+        slots: Vec.with_capacity<Slot<T>>(capacity),
+        free: Vec.with_capacity<u32>(capacity),
+        capacity: capacity,
+        live: 0u64,
+    }
+}
+
+/// Number of live elements.
+pub fn SlotMap.len<T>(map: SlotMap<T>) -> u64 { map.live }
+
+/// Fixed capacity of the map.
+pub fn SlotMap.capacity<T>(map: SlotMap<T>) -> u64 { map.capacity }
+
+/// High-water mark of used slots (live + retired + free-listed).
+pub fn SlotMap.slot_count<T>(map: SlotMap<T>) -> u64 { map.slots.len() }
+
+/// Whether the (slot, gen) pair currently resolves to a live element.
+pub fn SlotMap.valid<T>(map: SlotMap<T>, slot: u32, gen: u32) -> bool {
+    if gen == 0u32 { return false }
+    let i = slot.to_u64()
+    if i >= map.slots.len() { return false }
+    let s = map.slots[i]
+    if s.gen != gen { return false }
+    s.value is .Some(_)
+}
+
+/// Inserts a value, reusing a freed slot when possible. Returns the slot
+/// index, or .None when the map is at capacity (no allocation happens).
+pub fn SlotMap.insert<T>(mut map: SlotMap<T>, move value: T) -> Option<u32> {
+    if map.free.len() > 0u64 {
+        let slot = map.free.pop() ?? 0u32
+        let i = slot.to_u64()
+        let gen = map.slots[i].gen
+        map.slots[i] = Slot { gen: gen, value: .Some(value) }
+        map.live = map.live + 1u64
+        return .Some(slot)
+    }
+    if map.slots.len() >= map.capacity { return .None }
+    let slot = map.slots.len().to_u32()
+    map.slots.push(Slot { gen: 1u32, value: .Some(value) })
+    map.live = map.live + 1u64
+    .Some(slot)
+}
+
+/// Removes the element at slot when alive, bumping its generation so stale
+/// ids stop resolving. Returns whether something was removed. A slot whose
+/// generation would wrap past u32::MAX is retired permanently (never reused).
+pub fn SlotMap.remove<T>(mut map: SlotMap<T>, slot: u32) -> bool {
+    let i = slot.to_u64()
+    if i >= map.slots.len() { return false }
+    let s = map.slots[i]
+    if !(s.value is .Some(_)) { return false }
+    let gen = s.gen
+    if gen == 0xFFFFFFFFu32 {
+        // Retire: keep the slot dead forever so no stale id can alias it.
+        map.slots[i] = Slot { gen: gen, value: .None }
+    } else {
+        map.slots[i] = Slot { gen: gen + 1u32, value: .None }
+        map.free.push(slot)
+    }
+    map.live = map.live - 1u64
+    true
+}

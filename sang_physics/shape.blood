@@ -1,0 +1,379 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::shape — collision shapes, their storage, validation, bounds,
+// support mapping and volumes.
+//
+// Conventions: capsule and cylinder axes are the local Y axis; a capsule
+// half_height is the half length of its cylindrical segment (total height is
+// 2 * (half_height + radius)). Heightfields are centered on the local origin
+// in XZ, row-major (heights[row * cols + col]), heights in meters along Y.
+// Triangle meshes and heightfields are static-only: attaching them to a
+// non-static body is a typed error (PhysicsError.StaticShapeOnDynamicBody).
+// ============================================================================
+
+/// Maximum colliders attached to one body (fixed array, zero alloc).
+pub const MAX_COLLIDERS_PER_BODY: u64 = 8u64
+
+/// A collision shape. Simple shapes carry their dimensions inline; hulls,
+/// compounds, meshes and heightfields reference world storage by
+/// generational id. All variants are Copy.
+@derive(Copy)
+pub enum Shape {
+    Sphere { radius: f32 },
+    Capsule { radius: f32, half_height: f32 },
+    Box { half_extents: math.Vec3 },
+    Cylinder { radius: f32, half_height: f32 },
+    ConvexHull { hull: HullId },
+    Compound { compound: CompoundId },
+    TriMesh { mesh: MeshId },
+    Heightfield { field: HeightfieldId },
+}
+
+/// Whether a shape may only be attached to a static body.
+pub fn shape_is_static_only(shape: Shape) -> bool {
+    match shape {
+        Shape.Sphere { .. } => false,
+        Shape.Capsule { .. } => false,
+        Shape.Box { .. } => false,
+        Shape.Cylinder { .. } => false,
+        Shape.ConvexHull { .. } => false,
+        Shape.Compound { .. } => false,
+        Shape.TriMesh { .. } => true,
+        Shape.Heightfield { .. } => true,
+    }
+}
+
+// --- Stored shapes ---------------------------------------------------------
+
+/// Convex hull built from a point cloud: deduplicated vertices, outward-wound
+/// triangle faces (counter-clockwise seen from outside) and precomputed
+/// bounds, volume and centroid.
+pub struct ConvexHull {
+    pub points: Vec<math.Vec3>
+    pub faces: Vec<[u32; 3]>
+    pub local_aabb: math.Aabb
+    pub bound_radius: f32
+    pub volume: f32
+    pub centroid: math.Vec3
+}
+
+/// One part of a compound shape: a simple or hull shape with a local pose.
+/// Nested compounds, meshes and heightfields are refused at construction.
+@derive(Copy)
+pub struct CompoundPart {
+    pub shape: Shape
+    pub offset: math.Vec3
+    pub rotation: math.Quat
+}
+
+/// Compound shape: an ordered list of parts with local poses.
+pub struct CompoundShape {
+    pub parts: Vec<CompoundPart>
+    pub local_aabb: math.Aabb
+}
+
+/// Static triangle mesh (static bodies only). Indices are triangle triples.
+pub struct TriMeshShape {
+    pub vertices: Vec<math.Vec3>
+    pub indices: Vec<u32>
+    pub local_aabb: math.Aabb
+}
+
+/// Static heightfield: rows * cols heights, row-major, centered in XZ,
+/// cell_size meters per cell, heights in meters along local Y.
+pub struct HeightfieldShape {
+    pub heights: Vec<f32>
+    pub cols: u32
+    pub rows: u32
+    pub cell_size: f32
+    pub local_aabb: math.Aabb
+}
+
+// --- Capacity configuration -------------------------------------------------
+
+/// Capacity configuration of a World. All storage is reserved up front;
+/// exceeding any capacity is an explicit PhysicsError.CapacityFull, never a
+/// silent loss.
+@derive(Copy)
+pub struct WorldConfig {
+    pub max_bodies: u64
+    pub max_colliders: u64
+    pub max_hulls: u64
+    pub max_compounds: u64
+    pub max_meshes: u64
+    pub max_heightfields: u64
+    pub max_hull_points: u64
+    pub max_compound_parts: u64
+    pub max_mesh_indices: u64
+    pub max_heightfield_cells: u64
+}
+
+/// Default capacities, sized for a mid-size game scene.
+pub const WorldConfig.DEFAULT: WorldConfig = WorldConfig {
+    max_bodies: 1024u64,
+    max_colliders: 2048u64,
+    max_hulls: 64u64,
+    max_compounds: 64u64,
+    max_meshes: 16u64,
+    max_heightfields: 16u64,
+    max_hull_points: 4096u64,
+    max_compound_parts: 32u64,
+    max_mesh_indices: 300000u64,
+    max_heightfield_cells: 1000000u64,
+}
+
+/// Storage for id-referenced shapes, owned by the World. Capacities are
+/// fixed at creation; every add is validated and explicit on failure.
+pub struct ShapeStore {
+    priv hulls: SlotMap<ConvexHull>
+    priv compounds: SlotMap<CompoundShape>
+    priv meshes: SlotMap<TriMeshShape>
+    priv heightfields: SlotMap<HeightfieldShape>
+    priv max_hull_points: u64
+    priv max_compound_parts: u64
+    priv max_mesh_indices: u64
+    priv max_heightfield_cells: u64
+}
+
+pub fn ShapeStore.new(config: WorldConfig) -> ShapeStore {
+    ShapeStore {
+        hulls: SlotMap.new(config.max_hulls),
+        compounds: SlotMap.new(config.max_compounds),
+        meshes: SlotMap.new(config.max_meshes),
+        heightfields: SlotMap.new(config.max_heightfields),
+        max_hull_points: config.max_hull_points,
+        max_compound_parts: config.max_compound_parts,
+        max_mesh_indices: config.max_mesh_indices,
+        max_heightfield_cells: config.max_heightfield_cells,
+    }
+}
+
+// --- Validation --------------------------------------------------------------
+
+/// Full validation of a shape against the store: inline dimensions finite
+/// and positive, id shapes resolving to live storage entries.
+pub fn validate_shape(store: ShapeStore, shape: Shape) -> bool {
+    match shape {
+        Shape.Sphere { radius } => std.f32.is_finite(radius) && radius > 0.0f32,
+        Shape.Capsule { radius, half_height } =>
+            std.f32.is_finite(radius) && radius > 0.0f32
+            && std.f32.is_finite(half_height) && half_height >= 0.0f32,
+        Shape.Box { half_extents } =>
+            half_extents.is_finite()
+            && half_extents.x > 0.0f32 && half_extents.y > 0.0f32 && half_extents.z > 0.0f32,
+        Shape.Cylinder { radius, half_height } =>
+            std.f32.is_finite(radius) && radius > 0.0f32
+            && std.f32.is_finite(half_height) && half_height > 0.0f32,
+        Shape.ConvexHull { hull } => store.hulls.valid(hull.slot, hull.gen),
+        Shape.Compound { compound } => store.compounds.valid(compound.slot, compound.gen),
+        Shape.TriMesh { mesh } => store.meshes.valid(mesh.slot, mesh.gen),
+        Shape.Heightfield { field } => store.heightfields.valid(field.slot, field.gen),
+    }
+}
+
+// --- Bounds ------------------------------------------------------------------
+
+priv fn hull_local_aabb(store: ShapeStore, id: HullId) -> Option<math.Aabb> {
+    if !store.hulls.valid(id.slot, id.gen) { return .None }
+    let s = store.hulls.slots[id.slot.to_u64()]
+    let .Some(h) = s.value else { return .None }
+    .Some(h.local_aabb)
+}
+
+priv fn compound_local_aabb(store: ShapeStore, id: CompoundId) -> Option<math.Aabb> {
+    if !store.compounds.valid(id.slot, id.gen) { return .None }
+    let s = store.compounds.slots[id.slot.to_u64()]
+    let .Some(c) = s.value else { return .None }
+    .Some(c.local_aabb)
+}
+
+priv fn mesh_local_aabb(store: ShapeStore, id: MeshId) -> Option<math.Aabb> {
+    if !store.meshes.valid(id.slot, id.gen) { return .None }
+    let s = store.meshes.slots[id.slot.to_u64()]
+    let .Some(m) = s.value else { return .None }
+    .Some(m.local_aabb)
+}
+
+priv fn heightfield_local_aabb(store: ShapeStore, id: HeightfieldId) -> Option<math.Aabb> {
+    if !store.heightfields.valid(id.slot, id.gen) { return .None }
+    let s = store.heightfields.slots[id.slot.to_u64()]
+    let .Some(h) = s.value else { return .None }
+    .Some(h.local_aabb)
+}
+
+/// Local-space AABB of a shape (before the body pose). Id shapes use their
+/// precomputed bounds. Returns .None for stale ids.
+pub fn shape_local_aabb(store: ShapeStore, shape: Shape) -> Option<math.Aabb> {
+    match shape {
+        Shape.Sphere { radius } =>
+            .Some(math.Aabb.new(math.Vec3.splat(-radius), math.Vec3.splat(radius))),
+        Shape.Capsule { radius, half_height } => .Some(math.Aabb.new(
+            math.Vec3.new(-radius, 0.0f32 - half_height - radius, -radius),
+            math.Vec3.new(radius, half_height + radius, radius))),
+        Shape.Box { half_extents } =>
+            .Some(math.Aabb.new(half_extents.neg(), half_extents)),
+        Shape.Cylinder { radius, half_height } => .Some(math.Aabb.new(
+            math.Vec3.new(-radius, -half_height, -radius),
+            math.Vec3.new(radius, half_height, radius))),
+        Shape.ConvexHull { hull } => hull_local_aabb(store, hull),
+        Shape.Compound { compound } => compound_local_aabb(store, compound),
+        Shape.TriMesh { mesh } => mesh_local_aabb(store, mesh),
+        Shape.Heightfield { field } => heightfield_local_aabb(store, field),
+    }
+}
+
+/// World-space AABB of a shape at a pose (position + rotation), computed
+/// from the 8 transformed corners of the local AABB: conservative for
+/// rotated shapes, which is what the broadphase needs. .None on stale id.
+pub fn shape_world_aabb(store: ShapeStore, shape: Shape, position: math.Vec3, rotation: math.Quat) -> Option<math.Aabb> {
+    let local_opt = shape_local_aabb(store, shape)
+    let .Some(local) = local_opt else { return .None }
+    if !position.is_finite() { return .None }
+    let q = if rotation.is_finite() { rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let mn = local.min
+    let mx = local.max
+    let out_min = position
+    let out_max = position
+    for i in 0..8u64 {
+        let cx = if (i & 1u64) == 0u64 { mn.x } else { mx.x }
+        let cy = if (i & 2u64) == 0u64 { mn.y } else { mx.y }
+        let cz = if (i & 4u64) == 0u64 { mn.z } else { mx.z }
+        let world = q.mul_vec3(math.Vec3.new(cx, cy, cz)).add(position)
+        out_min = out_min.min(world)
+        out_max = out_max.max(world)
+    }
+    .Some(math.Aabb.new(out_min, out_max))
+}
+
+// --- Support mapping ----------------------------------------------------------
+
+priv fn support_sphere(radius: f32, dir: math.Vec3) -> math.Vec3 {
+    let d = dir.try_normalize() ?? math.Vec3.X
+    d.scale(radius)
+}
+
+priv fn support_capsule(radius: f32, half_height: f32, dir: math.Vec3) -> math.Vec3 {
+    let d = dir.try_normalize() ?? math.Vec3.Y
+    let ey = if dir.y >= 0.0f32 { half_height } else { -half_height }
+    math.Vec3.new(d.x * radius, ey + d.y * radius, d.z * radius)
+}
+
+priv fn support_box(he: math.Vec3, dir: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(
+        if dir.x >= 0.0f32 { he.x } else { -he.x },
+        if dir.y >= 0.0f32 { he.y } else { -he.y },
+        if dir.z >= 0.0f32 { he.z } else { -he.z },
+    )
+}
+
+priv fn support_cylinder(radius: f32, half_height: f32, dir: math.Vec3) -> math.Vec3 {
+    let ey = if dir.y >= 0.0f32 { half_height } else { -half_height }
+    let radial = std.f32.sqrt(dir.x * dir.x + dir.z * dir.z)
+    if radial <= 0.0f32 { return math.Vec3.new(0.0f32, ey, 0.0f32) }
+    math.Vec3.new(dir.x / radial * radius, ey, dir.z / radial * radius)
+}
+
+priv fn hull_support(store: ShapeStore, id: HullId, dir: math.Vec3) -> Option<math.Vec3> {
+    if !store.hulls.valid(id.slot, id.gen) { return .None }
+    let s = store.hulls.slots[id.slot.to_u64()]
+    let .Some(h) = s.value else { return .None }
+    let pts = h.points
+    if pts.len() == 0u64 { return .None }
+    let best = pts[0u64]
+    let best_dot = best.dot(dir)
+    for i in 1..pts.len() {
+        let p = pts[i]
+        let d = p.dot(dir)
+        if d > best_dot {
+            best = p
+            best_dot = d
+        }
+    }
+    .Some(best)
+}
+
+priv fn compound_part_support(store: ShapeStore, part: CompoundPart, dir: math.Vec3) -> Option<math.Vec3> {
+    let q = if part.rotation.is_finite() { part.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let local_dir = q.conjugate().mul_vec3(dir)
+    let local_opt = shape_support_local(store, part.shape, local_dir)
+    let .Some(s) = local_opt else { return .None }
+    .Some(q.mul_vec3(s).add(part.offset))
+}
+
+priv fn compound_support(store: ShapeStore, id: CompoundId, dir: math.Vec3) -> Option<math.Vec3> {
+    if !store.compounds.valid(id.slot, id.gen) { return .None }
+    let s = store.compounds.slots[id.slot.to_u64()]
+    let .Some(c) = s.value else { return .None }
+    if c.parts.len() == 0u64 { return .None }
+    let first_opt = compound_part_support(store, c.parts[0u64], dir)
+    let .Some(first) = first_opt else { return .None }
+    let best = first
+    let best_dot = first.dot(dir)
+    for i in 1..c.parts.len() {
+        let p_opt = compound_part_support(store, c.parts[i], dir)
+        let .Some(p) = p_opt else { continue }
+        let d = p.dot(dir)
+        if d > best_dot {
+            best = p
+            best_dot = d
+        }
+    }
+    .Some(best)
+}
+
+/// Support point of a shape in local space along dir (not necessarily
+/// normalized): the point maximizing dot(point, dir). Ties break by lowest
+/// index (deterministic). Returns .None for stale ids and for static-only
+/// shapes (trimesh, heightfield), which have no convex support mapping.
+pub fn shape_support_local(store: ShapeStore, shape: Shape, dir: math.Vec3) -> Option<math.Vec3> {
+    match shape {
+        Shape.Sphere { radius } => .Some(support_sphere(radius, dir)),
+        Shape.Capsule { radius, half_height } => .Some(support_capsule(radius, half_height, dir)),
+        Shape.Box { half_extents } => .Some(support_box(half_extents, dir)),
+        Shape.Cylinder { radius, half_height } => .Some(support_cylinder(radius, half_height, dir)),
+        Shape.ConvexHull { hull } => hull_support(store, hull, dir),
+        Shape.Compound { compound } => compound_support(store, compound, dir),
+        Shape.TriMesh { .. } => .None,
+        Shape.Heightfield { .. } => .None,
+    }
+}
+
+// --- Volumes -------------------------------------------------------------------
+
+/// Volume of a shape in local space, used to distribute mass over compound
+/// parts proportionally to volume. .None for stale ids and static-only
+/// shapes (trimesh, heightfield have no dynamic volume).
+pub fn shape_volume(store: ShapeStore, shape: Shape) -> Option<f32> {
+    match shape {
+        Shape.Sphere { radius } =>
+            .Some(4.0f32 / 3.0f32 * std.f32.PI * radius * radius * radius),
+        Shape.Capsule { radius, half_height } =>
+            .Some(2.0f32 * std.f32.PI * radius * radius * half_height
+                + 4.0f32 / 3.0f32 * std.f32.PI * radius * radius * radius),
+        Shape.Box { half_extents } =>
+            .Some(8.0f32 * half_extents.x * half_extents.y * half_extents.z),
+        Shape.Cylinder { radius, half_height } =>
+            .Some(2.0f32 * std.f32.PI * radius * radius * half_height),
+        Shape.ConvexHull { hull } => {
+            if !store.hulls.valid(hull.slot, hull.gen) { return .None }
+            let s = store.hulls.slots[hull.slot.to_u64()]
+            let .Some(h) = s.value else { return .None }
+            .Some(h.volume)
+        }
+        Shape.Compound { compound } => {
+            if !store.compounds.valid(compound.slot, compound.gen) { return .None }
+            let s = store.compounds.slots[compound.slot.to_u64()]
+            let .Some(c) = s.value else { return .None }
+            let total = 0.0f32
+            for part in c.parts {
+                let v_opt = shape_volume(store, part.shape)
+                let .Some(v) = v_opt else { return .None }
+                total = total + v
+            }
+            .Some(total)
+        }
+        Shape.TriMesh { .. } => .None,
+        Shape.Heightfield { .. } => .None,
+    }
+}

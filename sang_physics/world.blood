@@ -1,0 +1,497 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::world — the fixed-capacity physics world.
+//
+// All storage is reserved at creation. Every id-based operation on a stale
+// identifier either fails with PhysicsError.StaleId (mutations) or returns
+// .None (queries); it never resolves to another element. Capacity exhaustion
+// is an explicit PhysicsError.CapacityFull, never a silent loss.
+//
+// The narrow entry point for the merged static-geometry world (the
+// collision.blood + solids.blood fusion) is World.add_static: one call
+// imports one static collider with shape, pose, layer, material and a
+// stable external identifier. The bridge itself is written after the merge.
+// ============================================================================
+
+/// Narrow import entry for static geometry: one static collider with
+/// shape, pose, layer, material and a stable external identifier. The
+/// vertical extent is carried by the shape itself (box half extents,
+/// capsule half height); the bridge maps the merged world boxes onto it.
+@derive(Copy)
+pub struct StaticImport {
+    pub shape: Shape
+    pub position: math.Vec3
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub material: Material = Material.DEFAULT
+    pub layer: u32 = 1u32
+    pub mask: u32 = 0xFFFFFFFFu32
+    pub external_id: u64 = 0u64
+}
+
+/// Fixed-capacity physics world. Owns all body, collider and shape
+/// storage; every buffer is reserved at creation.
+pub struct World {
+    priv config: WorldConfig
+    priv bodies: SlotMap<Body>
+    priv colliders: SlotMap<Collider>
+    priv store: ShapeStore
+    priv next_seq: u64
+    priv gravity: math.Vec3
+}
+
+/// Creates a world with all storage reserved up front. Default gravity is
+/// -9.81 m/s^2 along Y.
+pub fn World.new(config: WorldConfig) -> World {
+    World {
+        config: config,
+        bodies: SlotMap.new(config.max_bodies),
+        colliders: SlotMap.new(config.max_colliders),
+        store: ShapeStore.new(config),
+        next_seq: 1u64,
+        gravity: math.Vec3.new(0.0f32, -9.81f32, 0.0f32),
+    }
+}
+
+/// Number of live bodies.
+pub fn World.body_count(w: World) -> u64 { w.bodies.len() }
+
+/// Number of live colliders.
+pub fn World.collider_count(w: World) -> u64 { w.colliders.len() }
+
+/// Gravity of the world (m/s^2).
+pub fn World.gravity(w: World) -> math.Vec3 { w.gravity }
+
+/// Sets gravity. Fails with PhysicsError.InvalidInput on non-finite input.
+pub fn World.set_gravity(mut w: World, g: math.Vec3) fails { PhysicsError } {
+    if !g.is_finite() { fail .InvalidInput }
+    w.gravity = g
+}
+
+// --- Shape storage passthrough ------------------------------------------------
+
+/// Adds a convex hull to the world storage. See ShapeStore.add_hull.
+pub fn World.add_hull(mut w: World, points: [math.Vec3]) -> HullId fails { PhysicsError } {
+    w.store.add_hull(points)?
+}
+
+/// Adds a compound shape to the world storage. See ShapeStore.add_compound.
+pub fn World.add_compound(mut w: World, parts: [CompoundPart]) -> CompoundId fails { PhysicsError } {
+    w.store.add_compound(parts)?
+}
+
+/// Adds a static triangle mesh to the world storage. See ShapeStore.add_mesh.
+pub fn World.add_mesh(mut w: World, vertices: [math.Vec3], indices: [u32]) -> MeshId fails { PhysicsError } {
+    w.store.add_mesh(vertices, indices)?
+}
+
+/// Adds a static heightfield to the world storage. See ShapeStore.add_heightfield.
+pub fn World.add_heightfield(mut w: World, heights: [f32], cols: u32, rows: u32, cell_size: f32) -> HeightfieldId fails { PhysicsError } {
+    w.store.add_heightfield(heights, cols, rows, cell_size)?
+}
+
+// --- Internal helpers -----------------------------------------------------------
+
+priv fn body_of(w: World, id: BodyId) -> Option<Body> {
+    if !w.bodies.valid(id.slot, id.gen) { return .None }
+    let s = w.bodies.slots[id.slot.to_u64()]
+    s.value
+}
+
+priv fn collider_of(w: World, id: ColliderId) -> Option<Collider> {
+    if !w.colliders.valid(id.slot, id.gen) { return .None }
+    let s = w.colliders.slots[id.slot.to_u64()]
+    s.value
+}
+
+/// World pose of a collider given its body: position and rotation.
+priv fn collider_world_pose(b: Body, c: Collider) -> (math.Vec3, math.Quat) {
+    let qb = b.rotation.normalize_or_identity()
+    let qc = c.rotation.normalize_or_identity()
+    let pos = qb.mul_vec3(c.offset).add(b.position)
+    let rot = qb.mul(qc)
+    (pos, rot)
+}
+
+/// Recomputes the cached world AABB of every collider of a body.
+priv fn refresh_body_colliders(mut w: World, body_slot: u32) fails { PhysicsError } {
+    let b_opt = body_of(w, BodyId { slot: body_slot, gen: w.bodies.slots[body_slot.to_u64()].gen })
+    let .Some(b) = b_opt else { fail .StaleId }
+    for k in 0..b.collider_count.to_u64() {
+        let cid = b.colliders[k]
+        let c_opt = collider_of(w, cid)
+        let .Some(c) = c_opt else { fail .StaleId }
+        let pose = collider_world_pose(b, c)
+        let aabb_opt = shape_world_aabb(w.store, c.shape, pose.0, pose.1)
+        let .Some(aabb) = aabb_opt else { fail .InvalidShape }
+        let updated = Collider { world_aabb: aabb, ..c }
+        w.colliders.slots[cid.slot.to_u64()].value = .Some(updated)
+    }
+}
+
+/// Writes a whole body back to its slot (read-modify-write of a Copy payload).
+priv fn put_body(mut w: World, id: BodyId, b: Body) fails { PhysicsError } {
+    if !w.bodies.valid(id.slot, id.gen) { fail .StaleId }
+    w.bodies.slots[id.slot.to_u64()].value = .Some(b)
+}
+
+// --- Body creation and removal ---------------------------------------------------
+
+/// Adds a body with its colliders. Validates poses, shapes, filters and
+/// mass; computes mass properties for dynamic bodies (mass distributed
+/// over non-sensor colliders proportionally to volumes); caches collider
+/// world AABBs. Fails with PhysicsError.InvalidInput (non-finite pose, no
+/// collider, too many colliders, dynamic body without solid collider),
+/// InvalidShape, InvalidMass, StaticShapeOnDynamicBody, StaleId (stale
+/// shape id) or CapacityFull.
+pub fn World.add_body(mut w: World, def: BodyDef, collider_defs: [ColliderDef]) -> BodyId fails { PhysicsError } {
+    if !def.position.is_finite() { fail .InvalidInput }
+    if !def.rotation.is_finite() { fail .InvalidInput }
+    if !def.linear_velocity.is_finite() || !def.angular_velocity.is_finite() { fail .InvalidInput }
+    if collider_defs.len() == 0u64 { fail .InvalidInput }
+    if collider_defs.len() > MAX_COLLIDERS_PER_BODY { fail .CapacityFull }
+    let solid_count = 0u64
+    for cd in collider_defs {
+        if shape_is_static_only(cd.shape) && def.kind != BodyKind.Static { fail .StaticShapeOnDynamicBody }
+        if !validate_shape(w.store, cd.shape) { fail .InvalidShape }
+        if !cd.offset.is_finite() || !cd.rotation.is_finite() { fail .InvalidInput }
+        if !cd.is_sensor { solid_count = solid_count + 1u64 }
+    }
+    if def.kind == BodyKind.Dynamic && solid_count == 0u64 { fail .InvalidInput }
+    // Mass properties for dynamic bodies; infinite mass otherwise.
+    let mass = 0.0f32
+    let inv_mass = 0.0f32
+    let center_local = math.Vec3.ZERO
+    let inv_inertia_local = math.Mat3.ZERO
+    if def.kind == BodyKind.Dynamic {
+        if !std.f32.is_finite(def.mass) || def.mass <= 0.0f32 { fail .InvalidMass }
+        let total_vol = 0.0f32
+        for cd in collider_defs {
+            if !cd.is_sensor {
+                let v_opt = shape_volume(w.store, cd.shape)
+                let .Some(v) = v_opt else { fail .InvalidShape }
+                total_vol = total_vol + v
+            }
+        }
+        if !std.f32.is_finite(total_vol) || total_vol <= 0.0f32 { fail .InvalidShape }
+        let parts: Vec<PartMass> = Vec.with_capacity(collider_defs.len())
+        for cd in collider_defs {
+            if !cd.is_sensor {
+                let v_opt = shape_volume(w.store, cd.shape)
+                let .Some(v) = v_opt else { fail .InvalidShape }
+                let part_mass = def.mass * v / total_vol
+                let mp = mass_properties_shape(w.store, cd.shape, part_mass)?
+                let q = cd.rotation.normalize_or_identity()
+                let r = q.to_mat3()
+                let rotated = math.Mat3.mul(math.Mat3.mul(r, mp.inertia), r.transpose())
+                let center = q.mul_vec3(mp.center).add(cd.offset)
+                parts.push(PartMass { mass: part_mass, center: center, inertia: rotated })
+            }
+        }
+        let combined = combine_part_masses(parts.view_of())?
+        mass = combined.mass
+        inv_mass = combined.inv_mass
+        center_local = combined.center
+        inv_inertia_local = combined.inv_inertia
+    }
+    // Cleaned scalars.
+    let lin_damp = if std.f32.is_finite(def.linear_damping) && def.linear_damping > 0.0f32 { def.linear_damping } else { 0.0f32 }
+    let ang_damp = if std.f32.is_finite(def.angular_damping) && def.angular_damping > 0.0f32 { def.angular_damping } else { 0.0f32 }
+    let grav_scale = if std.f32.is_finite(def.gravity_scale) { def.gravity_scale } else { 1.0f32 }
+    // Insert the body first (colliders reference its slot), then patch it.
+    let body_seq = w.next_seq
+    w.next_seq = w.next_seq + 1u64
+    let body = Body {
+        kind: def.kind,
+        position: def.position,
+        rotation: def.rotation.normalize_or_identity(),
+        linear_velocity: apply_locks_vec(def.linear_velocity, def.translation_locks),
+        angular_velocity: apply_locks_vec(def.angular_velocity, def.rotation_locks),
+        force: math.Vec3.ZERO,
+        torque: math.Vec3.ZERO,
+        mass: mass,
+        inv_mass: inv_mass,
+        center_local: center_local,
+        inv_inertia_local: inv_inertia_local,
+        linear_damping: lin_damp,
+        angular_damping: ang_damp,
+        gravity_scale: grav_scale,
+        translation_locks: def.translation_locks,
+        rotation_locks: def.rotation_locks,
+        can_sleep: def.can_sleep,
+        sleeping: false,
+        sleep_time: 0.0f32,
+        ccd: def.ccd,
+        seq: body_seq,
+        user_data: def.user_data,
+        colliders: [ColliderId.NONE; 8],
+        collider_count: 0u32,
+    }
+    let body_slot_opt = w.bodies.insert(body)
+    let .Some(body_slot) = body_slot_opt else { fail .CapacityFull }
+    let body_gen = w.bodies.slots[body_slot.to_u64()].gen
+    let body_id = BodyId { slot: body_slot, gen: body_gen }
+    // Insert colliders.
+    let ids: [ColliderId; 8] = [ColliderId.NONE; 8]
+    let count = 0u32
+    for cd in collider_defs {
+        let cseq = w.next_seq
+        w.next_seq = w.next_seq + 1u64
+        let collider = Collider {
+            body_slot: body_slot,
+            shape: cd.shape,
+            offset: cd.offset,
+            rotation: cd.rotation.normalize_or_identity(),
+            material: cd.material,
+            is_sensor: cd.is_sensor,
+            layer: cd.layer,
+            mask: cd.mask,
+            seq: cseq,
+            world_aabb: math.Aabb.EMPTY,
+        }
+        let cslot_opt = w.colliders.insert(collider)
+        let .Some(cslot) = cslot_opt else { fail .CapacityFull }
+        let cgen = w.colliders.slots[cslot.to_u64()].gen
+        ids[count.to_u64()] = ColliderId { slot: cslot, gen: cgen }
+        count = count + 1u32
+    }
+    let b_opt = body_of(w, body_id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    put_body(mut w, body_id, Body { colliders: ids, collider_count: count, ..b })?
+    refresh_body_colliders(mut w, body_slot)?
+    body_id
+}
+
+/// Removes a body and its colliders. Fails with PhysicsError.StaleId on a
+/// stale identifier.
+pub fn World.remove_body(mut w: World, id: BodyId) fails { PhysicsError } {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    for k in 0..b.collider_count.to_u64() {
+        let cid = b.colliders[k]
+        let _ = w.colliders.remove(cid.slot)
+    }
+    let _ = w.bodies.remove(id.slot)
+}
+
+/// Narrow import entry for the merged static-geometry world: adds one
+/// static body with one collider. The external identifier is kept in
+/// user_data. See StaticImport.
+pub fn World.add_static(mut w: World, imp: StaticImport) -> BodyId fails { PhysicsError } {
+    let def = BodyDef {
+        kind: BodyKind.Static,
+        position: imp.position,
+        rotation: imp.rotation,
+        user_data: imp.external_id,
+    }
+    let cd = ColliderDef {
+        shape: imp.shape,
+        material: imp.material,
+        layer: imp.layer,
+        mask: imp.mask,
+    }
+    let cds: Vec<ColliderDef> = Vec.with_capacity(1u64)
+    cds.push(cd)
+    w.add_body(def, cds.view_of())?
+}
+
+// --- Queries (Option on stale id) ------------------------------------------------
+
+/// Position of a body, or .None on stale id.
+pub fn World.body_position(w: World, id: BodyId) -> Option<math.Vec3> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.position)
+}
+
+/// Rotation of a body, or .None on stale id.
+pub fn World.body_rotation(w: World, id: BodyId) -> Option<math.Quat> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.rotation)
+}
+
+/// Linear velocity of a body, or .None on stale id.
+pub fn World.body_linear_velocity(w: World, id: BodyId) -> Option<math.Vec3> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.linear_velocity)
+}
+
+/// Angular velocity of a body, or .None on stale id.
+pub fn World.body_angular_velocity(w: World, id: BodyId) -> Option<math.Vec3> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.angular_velocity)
+}
+
+/// Kind of a body, or .None on stale id.
+pub fn World.body_kind(w: World, id: BodyId) -> Option<BodyKind> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.kind)
+}
+
+/// Whether a body is sleeping, or .None on stale id.
+pub fn World.body_sleeping(w: World, id: BodyId) -> Option<bool> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.sleeping)
+}
+
+/// External identifier (user_data) of a body, or .None on stale id.
+pub fn World.body_user_data(w: World, id: BodyId) -> Option<u64> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.user_data)
+}
+
+/// Mass of a body (0 for static and kinematic), or .None on stale id.
+pub fn World.body_mass(w: World, id: BodyId) -> Option<f32> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.mass)
+}
+
+/// Center of mass in the body local frame, or .None on stale id.
+pub fn World.body_center_local(w: World, id: BodyId) -> Option<math.Vec3> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.center_local)
+}
+
+/// World-space center of mass, or .None on stale id.
+pub fn World.body_world_center(w: World, id: BodyId) -> Option<math.Vec3> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.world_center())
+}
+
+/// Number of colliders of a body, or .None on stale id.
+pub fn World.body_collider_count(w: World, id: BodyId) -> Option<u32> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    .Some(b.collider_count)
+}
+
+/// The k-th collider id of a body, or .None on stale id or out of range.
+pub fn World.body_collider(w: World, id: BodyId, k: u64) -> Option<ColliderId> {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { return .None }
+    if k >= b.collider_count.to_u64() { return .None }
+    .Some(b.colliders[k])
+}
+
+/// Shape of a collider, or .None on stale id.
+pub fn World.collider_shape(w: World, id: ColliderId) -> Option<Shape> {
+    let c_opt = collider_of(w, id)
+    let .Some(c) = c_opt else { return .None }
+    .Some(c.shape)
+}
+
+/// Cached world AABB of a collider, or .None on stale id.
+pub fn World.collider_world_aabb(w: World, id: ColliderId) -> Option<math.Aabb> {
+    let c_opt = collider_of(w, id)
+    let .Some(c) = c_opt else { return .None }
+    .Some(c.world_aabb)
+}
+
+// --- Mutations (StaleId error) -----------------------------------------------------
+
+/// Sets the position of a body and refreshes its collider AABBs. Wakes the
+/// body. Fails with StaleId or InvalidInput (non-finite).
+pub fn World.set_body_position(mut w: World, id: BodyId, position: math.Vec3) fails { PhysicsError } {
+    if !position.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    put_body(mut w, id, Body { position: position, sleeping: false, sleep_time: 0.0f32, ..b })?
+    refresh_body_colliders(mut w, id.slot)?
+}
+
+/// Sets the rotation of a body and refreshes its collider AABBs. Wakes the
+/// body. Fails with StaleId or InvalidInput (non-finite).
+pub fn World.set_body_rotation(mut w: World, id: BodyId, rotation: math.Quat) fails { PhysicsError } {
+    if !rotation.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    put_body(mut w, id, Body { rotation: rotation.normalize_or_identity(), sleeping: false, sleep_time: 0.0f32, ..b })?
+    refresh_body_colliders(mut w, id.slot)?
+}
+
+/// Sets the linear velocity of a body (locks applied). Wakes the body.
+/// Fails with StaleId or InvalidInput (non-finite).
+pub fn World.set_body_linear_velocity(mut w: World, id: BodyId, v: math.Vec3) fails { PhysicsError } {
+    if !v.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    put_body(mut w, id, Body {
+        linear_velocity: apply_locks_vec(v, b.translation_locks),
+        sleeping: false,
+        sleep_time: 0.0f32,
+        ..b
+    })?
+}
+
+/// Sets the angular velocity of a body (locks applied). Wakes the body.
+/// Fails with StaleId or InvalidInput (non-finite).
+pub fn World.set_body_angular_velocity(mut w: World, id: BodyId, v: math.Vec3) fails { PhysicsError } {
+    if !v.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    put_body(mut w, id, Body {
+        angular_velocity: apply_locks_vec(v, b.rotation_locks),
+        sleeping: false,
+        sleep_time: 0.0f32,
+        ..b
+    })?
+}
+
+/// Wakes a body. Fails with StaleId on stale id.
+pub fn World.wake_body(mut w: World, id: BodyId) fails { PhysicsError } {
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    put_body(mut w, id, Body { sleeping: false, sleep_time: 0.0f32, ..b })?
+}
+
+/// Accumulates a force (N) on a dynamic body, applied at the next step
+/// (lot 4) and cleared after. Static and kinematic bodies ignore it.
+/// Fails with StaleId or InvalidInput (non-finite).
+pub fn World.apply_force(mut w: World, id: BodyId, force: math.Vec3) fails { PhysicsError } {
+    if !force.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    if b.kind != BodyKind.Dynamic { return }
+    put_body(mut w, id, Body { force: b.force.add(force), sleeping: false, sleep_time: 0.0f32, ..b })?
+}
+
+/// Accumulates a torque (N·m) on a dynamic body. Fails with StaleId or
+/// InvalidInput (non-finite).
+pub fn World.apply_torque(mut w: World, id: BodyId, torque: math.Vec3) fails { PhysicsError } {
+    if !torque.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    if b.kind != BodyKind.Dynamic { return }
+    put_body(mut w, id, Body { torque: b.torque.add(torque), sleeping: false, sleep_time: 0.0f32, ..b })?
+}
+
+/// Applies an impulse (N·s) at a world point to a dynamic body, changing
+/// its velocities immediately: dv = inv_mass * J and
+/// dw = inv_inertia_world * (r x J) with r = point - world center of mass.
+/// Locks are respected; static and kinematic bodies are unaffected. Wakes
+/// the body. Fails with StaleId or InvalidInput (non-finite).
+pub fn World.apply_impulse(mut w: World, id: BodyId, impulse: math.Vec3, point: math.Vec3) fails { PhysicsError } {
+    if !impulse.is_finite() || !point.is_finite() { fail .InvalidInput }
+    let b_opt = body_of(w, id)
+    let .Some(b) = b_opt else { fail .StaleId }
+    if b.kind != BodyKind.Dynamic || b.inv_mass <= 0.0f32 { return }
+    let r = point.sub(b.world_center())
+    let dv = impulse.scale(b.inv_mass)
+    let dw = b.inv_inertia_world().mul_vec3(r.cross(impulse))
+    put_body(mut w, id, Body {
+        linear_velocity: apply_locks_vec(b.linear_velocity.add(dv), b.translation_locks),
+        angular_velocity: apply_locks_vec(b.angular_velocity.add(dw), b.rotation_locks),
+        sleeping: false,
+        sleep_time: 0.0f32,
+        ..b
+    })?
+}
