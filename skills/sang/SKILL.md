@@ -277,8 +277,10 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 
 ## 2D collisions and procedural terrain
 
-- `collision.blood`: circle vs circle, circle vs AABB, ray casts, spatial
-  hashing on the XZ plane.
+- `collision.blood` + `solids.blood`: one unified static CollisionWorld
+  (one collider Vec, one bounded dense grid) with simulation XZ and visual
+  3D layers; circle/cylinder, aligned box, yaw box; ray casts, sphere,
+  capsule, ground queries; collider_count/collider_at read API.
 - `procgen.blood`: deterministic height maps from integer seeds.
 - `procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `GlbStaticScene`), street grid queries.

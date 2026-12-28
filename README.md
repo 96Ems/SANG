@@ -28,8 +28,9 @@ your game owns the main loop and the window.
   advancing time, preserving bit-exact replays.
 - **Reusable fixed clock** (`fixed_clock.blood`): `advance_fixed()` converts
   elapsed nanoseconds into bounded steps, independent of UI timers.
-- **2D collisions** (`collision.blood`): circle/AABB tests, ray casts,
-  spatial hashing on the XZ plane.
+- **Static geometry world** (`collision.blood`, `solids.blood`): one bounded
+  dense grid and collider store with simulation (XZ) and visual (3D) layers;
+  circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries.
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.

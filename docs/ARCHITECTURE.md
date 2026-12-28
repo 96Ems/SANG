@@ -27,9 +27,9 @@ benchmarks (docs/BENCHMARKS.md).
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
-|  collision                 |  2D XZ circles/AABBs, intrusive grid world
+|  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
-|  solids, debris, corpse,   |  3D visual physics: yaw boxes with height,
+|  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
 |  body_contact,             |  visual rigid debris, corpse slide, limb IK,
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points
 |  camera, ortho_camera,     |  perspective, isometric, orbit cameras,
