@@ -28,6 +28,7 @@ benchmarks (docs/BENCHMARKS.md).
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
 |  collision                 |  2D XZ circles/AABBs, intrusive grid world
+|  navgrid                   |  grid navigation: A* paths, shared flow fields
 |  solids, debris, corpse,   |  3D visual physics: yaw boxes with height,
 |  body_contact,             |  visual rigid debris, corpse slide, limb IK,
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points

@@ -8,7 +8,7 @@ documented here.
 
 | Module | File | Description |
 |---|---|---|
-| Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, procedural terrain and surfaces |
+| Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
