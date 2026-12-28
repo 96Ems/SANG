@@ -71,6 +71,7 @@ let st = sang.gpu_draw_stats()                   // last frame counters
 |---|---|
 | `gpu_model_build` | `(scene: GlbRiggedScene) -> GpuModelData fails { GlbError }` — **pure**: concatenates bind-pose vertices (joints/weights as-is), indices **copied in order** (no winding reversal) and rebased, materials deduplicated by value; fails `.BadJointIndex` if a >0-weight influence references a joint outside `skin_joints` (at weight <= 0 the index is not validated, like CPU) |
 | `gpu_upload_model` | `(data: GpuModelData) -> u64` — generational model_id `((generation << 16) \| (slot+1))`: a stale id is **refused** after free + reupload of the same slot; 0 on error (6 = no more slots, 2 = invalid argument) |
+| `gpu_model_materialize` | `(model_id: u64) -> bool` — creates geometry/material buffers, shared instance storage and the model bind group without a draw; call while loading after the first frame; idempotent; false on unknown/stale id or GPU error; material textures keep their first-use path |
 | `gpu_free_model` | `(model_id: u64) -> bool` — frees CPU copies + GPU buffers; false if unknown/stale id (error 7) |
 | `gpu_submit_instance` | `(model_id, model: math.Mat4, tint: ui.Color, palette: [math.Mat4]) -> bool` — **per-instance** palette (`palette_base` in the instance); errors 9 (size != joint_count), 8 (budget 256 instances/model or 16384 matrices) |
 | `gpu_draw_stats` | `() -> GpuDrawStats` |
