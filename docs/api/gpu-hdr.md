@@ -80,7 +80,8 @@ and dims a single-pixel burnt highlight into a soft source reflection.
 GPU test in `gpu_hdr_tests.blood`: a point light mirrored into the centre of a
 smooth plane peaks above 4.0 HDR with radius 0 and below 1.5 HDR (less than
 20 % of the peak) at radius 0.5 m; returning to 0 restores the same HDR values
-and the byte-identical LDR capture; negative radius also restores 0. Pure
+and the LDR capture within software-rasterizer rounding bounds (byte-identical
+on hardware); negative radius also restores 0. Pure
 mirror: `hdr_alpha_for_source` in `hdr_math.blood`.
 
 ### Measured proofs
