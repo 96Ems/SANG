@@ -27,11 +27,11 @@ benchmarks (docs/BENCHMARKS.md).
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
-|  collision                 |  2D XZ circles/AABBs, intrusive grid world
+|  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
 |  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
 |  reload                     |  dev-time hot reload of models and textures on the resource registry
-|  solids, debris, corpse,   |  3D visual physics: yaw boxes with height,
+|  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
 |  body_contact,             |  visual rigid debris, corpse slide, limb IK,
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points
 |  camera, ortho_camera,     |  perspective, isometric, orbit cameras,
@@ -71,8 +71,8 @@ benchmarks (docs/BENCHMARKS.md).
 +---------------------------+
 |  Vendored dependencies     |  image, math, ui, abi, verify (vendor/)
 +---------------------------+
-|  Host platform             |  Linux first (Vulkan via wgpu-native,
-|                            |  ALSA), Windows stubs present
+|  Host platform             |  Linux (Vulkan, ALSA) and Windows
+|                            |  (Direct3D 12, WASAPI), via wgpu-native
 +---------------------------+
 ~~~
 
@@ -250,25 +250,25 @@ cpu_only); per-pass GPU times come from crowd --bench on the HDR path.
 
 ## Porting to another system
 
-Linux is the built and tested system; Windows has stubs and an active
-port workstream. What depends on the system is behind two headers, so
-that a port adds files instead of changing the engine:
+Linux is the reference system; Windows is built and tested by CI. What
+depends on the system is behind two headers, so that a port adds files
+instead of changing the engine:
 
-| Interface | Linux | Without an implementation |
-|---|---|---|
-| gpu_window.h: run a function before the interface is drawn, on the device, encoder and target of the window | gpu_window_linux.c | gpu_window_none.c: gpu_attach fails with GPU_ERR_NO_HOST |
-| audio_device.h: open, start, close, reopen a 48 kHz stereo output that pulls blocks from its own thread, and report durable loss | audio_alsa.c | audio_device_none.c: AudioHost.open fails, null mode works, reopen fails |
+| Interface | Linux | Windows | Without an implementation |
+|---|---|---|---|
+| gpu_window.h: run a function before the interface is drawn, on the device, encoder and target of the window | gpu_window_linux.c | gpu_window_win.c | gpu_window_none.c: gpu_attach fails with GPU_ERR_NO_HOST |
+| audio_device.h: open, start, close, reopen a 48 kHz stereo output that pulls blocks from its own thread, and report durable loss | audio_alsa.c | audio_device_wasapi.c | audio_device_none.c: AudioHost.open fails, null mode works, reopen fails |
 
 A port adds its section to sang/package.blood with gpu_rhi.c,
 audio_host.c, ogg_vorbis.c and one file per interface. The larger part of
-the work is in the window host of vendor/ui: it presents with Metal on
-macOS and Direct3D 12 on Windows, and has to offer a WebGPU device for
-the 3D pass.
+the work is in the window host of vendor/ui, which has to offer a WebGPU
+device for the 3D pass. That is done on Linux and Windows; on macOS the
+host presents with Metal and does not offer one yet.
 
 ## Testing and benchmarks
 
-- Tests live in sibling *_tests.blood files; the sang suite runs 406
-  tests. scripts/verify runs check, the sang test suite, lint, and
+- Tests live in sibling *_tests.blood files; run them
+  with blood test --release sang. scripts/verify runs check, the sang test suite, lint, and
   viewer smoke boards.
 - Examples double as headless GPU boards and benchmarks: crowd --bench
   (per-pass GPU timestamps on the HDR path, P50/P95, study flags
@@ -282,8 +282,9 @@ the 3D pass.
 ## Platforms
 
 Linux first (gpu_window_linux.c, audio_alsa.c, Vulkan through
-wgpu-native 29.x). Windows has gpu_window_win.c and the no-output audio
-stub; the WASAPI backend plugs into the same audio_device.h contract.
+wgpu-native 29.x). Windows uses gpu_window_win.c, Direct3D 12 through the
+same wgpu-native, audio_device_wasapi.c and gamepad_win.c. Its CI has no
+GPU, sound card or gamepad, so real hardware is not proven there.
 The wgpu-native feature set actually proven on the reference GPU
 (GTX 960, driver 580.196.11): timestamp queries (inside and outside
 passes), occlusion queries, compute, drawIndirect, multiDrawIndirect and

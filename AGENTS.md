@@ -77,6 +77,23 @@ consumer package.
 - After editing, `blood check` and `blood test` resync the disk
   automatically.
 
+## Documentation is part of every feature
+
+A feature is not finished until its documentation is. In the SAME branch as
+the code, for every feature, new limit, removed limit or platform change:
+
+1. `README.md`: add or correct the line in "What it does", and correct
+   "Platforms tested" and "Known limits". This is the public front page.
+2. `skills/sang/SKILL.md`: how an agent uses the feature (short example,
+   traps), and its `description` when the feature should trigger the skill.
+3. `docs/api/<module>.md`, `docs/api/index.md`, `docs/CHANGELOG.md`, and
+   `docs/ARCHITECTURE.md` when a module or a system layer changes.
+
+Search the README and the skill for sentences the change makes false ("not
+supported", "only", version numbers), not just for a place to add a line.
+Write what is proven, and say what is not. An internal fix with no visible
+effect needs only the changelog.
+
 ## Repository constraints
 
 - Do not modify `.blood/pkgs`; do not disable the FFI sandbox; do not

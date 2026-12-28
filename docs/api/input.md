@@ -112,8 +112,8 @@ write access) and `O_RDONLY` otherwise (no rumble then); a rescan of
 (usually group `input`) — without it the game simply sees zero gamepads.
 Devices are never grabbed. Windows: XInput is loaded at runtime
 (`xinput1_4`/`xinput1_3`/`xinput9_1_0.dll`), so no import library is needed
-and hot-plug is native. **The Windows backend has not been compiled or tested
-on the Linux reference workspace.**
+and hot-plug is native. The Windows backend is compiled and
+its tests run in CI; **it has not been tried with a real gamepad.**
 
 ## Named actions `actions.blood`
 
