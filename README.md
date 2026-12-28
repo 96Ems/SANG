@@ -89,6 +89,19 @@ your game owns the main loop and the window.
   headless PNG capture. Demonstrates every rendering path.
 - **GPU timing** (`gpu_timing.blood`): real GPU timestamps (p50/p95 per pass).
 
+## Native code and permissions
+
+SANG asks for more than a pure Blood package, for these reasons:
+
+- **Native code (FFI)**: a small C layer drives the window hook, the GPU host
+  (wgpu-native), audio devices, gamepads, OGG decoding and CPU timers. Everything
+  else is Blood. Packages that depend on `sang` or `ui` must grant FFI explicitly.
+- **Files (`.Fs`)**: loading assets and saving user settings.
+- **Processes (`.Process`)**: only the debug panel (`debug.blood`), which runs
+  `nvidia-smi` with fixed arguments, and only while the panel is visible.
+- **BLAKE3** in `vendor/image` identifies cached images. It protects nothing.
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 ## Minimal example
 
 A compilable, tested example lives in [`examples/minimal/`](examples/minimal/).
