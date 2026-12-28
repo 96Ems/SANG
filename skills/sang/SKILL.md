@@ -329,6 +329,37 @@ let dir = sang.flow_step(field, nav, agent_x, agent_z)
 
 - `navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
 
+## 3D rigid-body physics (package `sang_physics`)
+
+Optional workspace package `sang_physics` (namespace `sang_physics`, dependency
+`math` only, no FFI, no GPU): deterministic 3D rigid bodies. Full reference:
+`docs/api/physics3d.md`; design and proofs: `docs/design/physics3d.md`.
+
+```blood
+// Names below are qualified with the sang_physics namespace in a game package.
+let w = World.new(WorldConfig.DEFAULT)
+let ground = w.add_static(StaticImport {
+    shape: Shape.Box { half_extents: math.Vec3.new(50.0f32, 0.5f32, 50.0f32) },
+    position: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+})?
+let ball = w.add_body(BodyDef {
+    kind: BodyKind.Dynamic,
+    position: math.Vec3.new(0.0f32, 5.0f32, 0.0f32),
+    mass: 1.0f32,
+}, [ColliderDef.new(Shape.Sphere { radius: 0.5f32 })])?
+// Each fixed tick:
+w.step(1.0f32 / 60.0f32)?
+let p = w.body_position(ball)          // Option<math.Vec3>, .None if stale
+for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
+```
+
+- Ids are generational: a stale id gives `.None` (getters) or `StaleId`
+  (mutations). Capacities are fixed at `World.new`; exhaustion gives
+  `CapacityFull`. `step` allocates zero heap (test-proven); a sleeping world
+  costs ~10–165 µs/step depending on body count.
+- Tests: `./scripts/blood test --release sang_physics` (always `--release`,
+  always target the package).
+
 ## Build and test commands
 
 ```sh

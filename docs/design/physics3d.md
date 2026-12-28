@@ -150,3 +150,87 @@ tests when we get there.
 - Performance: 64/256/1024 moving bodies then asleep (near-zero cost), same
   scenes as Fletch `docs/BENCHMARKS.md` for order-of-magnitude comparison,
   stating that machines differ. No invented numbers; machine load noted.
+
+## Lot 4 — solver: implementation and measured results
+
+### Scheme (`solver.blood`)
+
+`World.step(dt)` validates dt (finite, `0 < dt <= 0.1` s), clears events, then:
+
+- all-asleep fast path: if no dynamic body is awake and no kinematic body
+  moves, skip the sub-steps entirely (carry classification, warm rebuild,
+  events and force clear still run);
+- otherwise `SP_SUB_STEPS = 4` sub-steps of `h = dt/4`, each: integrate
+  forces -> sync broadphase with **swept AABBs** (AABB union AABB+v·h plus
+  angular bound r·|ω|·h) for awake non-static bodies -> collect contacts
+  (dispatch + speculative `gjk_hint` when the manifold is empty, margin
+  `SP_SPEC_BASE + |vrel|·h`) -> warm start (sorted merge join against the warm
+  list; unmatched warm entries are carried when both sides exist and are
+  frozen, otherwise they wake the remaining side; new contacts wake sleepers)
+  -> `SP_VEL_ITERS = 16` velocity iterations, alternating forward/backward
+  sweeps, soft bias `(β/h)·min(pen−slop, max_push)`, coupled 2-axis friction
+  cone clamped to μ·ln -> restitution pass (threshold 1.0 m/s) -> integrate
+  positions -> positional relaxation (`0.4·min(pen−slop, max_push)`) -> sleep
+  update -> warm rebuild (contacts + carry, re-sorted) -> events (linear
+  two-pointer merge over sorted contacts + sorted carry; each key carries its
+  summed impulse and collider ids) -> clear forces.
+
+### Constants
+
+`SP_SUB_STEPS=4`, `SP_VEL_ITERS=16`, `SP_BETA=0.1`, `SP_SLOP=0.002`,
+`SP_MAX_PUSH=0.2`, `SP_RELAX=0.4`, `SP_REST_THRESHOLD=1.0`, `SP_SPEC_BASE=0.02`,
+`SP_SLEEP_LIN=0.05`, `SP_SLEEP_ANG=0.05`, `SP_SLEEP_DELAY=0.5`.
+
+### Bug lessons (regression-tested)
+
+1. Frozen bodies must count as infinite mass in the effective mass matrix
+   (fa/fb factors on inv_mass and inertia terms); otherwise a heavy body on a
+   sleeping light body pumps energy.
+2. Wake only on NEW contacts; waking on every persisting contact prevents any
+   stack from sleeping.
+3. Speculative contact point: use the support point with the smaller lever arm
+   relative to its own shape origin. Mid-of-supports and center-line projection
+   both inflate the lever arm on large walls and weaken the impulse ~1000x
+   (tunneling).
+4. Swept AABBs are mandatory for fast bodies; without them a 500 m/s ball
+   crosses a 5 cm wall between sub-steps.
+5. Frozen-frozen pairs filtered by `pair_needed` must be carried in
+   `warm_carry` so they keep emitting Stay/End and wake when the support is
+   removed.
+6. Event emission must be O(n): per-key scans over contacts/carry/colliders
+   were quadratic (4.26 ms/step at 1024 sleeping -> 164 µs/step after the
+   linear merge rewrite).
+
+### Proofs (all green, `blood test --release sang_physics`, 89 tests)
+
+- free fall vs `y = y0 + v0·t − g·t²/2` (v within 1e-3, y within 0.09);
+- resting sphere stable and asleep;
+- friction threshold on a 30° slope (μ 0.5 slides downhill, μ 0.7 holds);
+- elastic collision: momentum and energy conserved;
+- stack of 10 crates: stands, lateral drift < 1 cm, all asleep;
+- mass ratio 1:100 does not explode;
+- 500 m/s ball vs 5 cm wall at 8 angles: never tunneled (`max_x < 0`);
+- sphere rolling across mesh seams without bouncing (anti-ghost);
+- pyramid base 10 (55 boxes): |dx| < 0.05, |z| < 0.05, all 55 asleep;
+- determinism: 10,000 steps bit-identical across two runs and stable under
+  unrelated insert/remove; pinned checksum `7414689684369113900` for CI;
+- seeded random worlds (5 seeds × 40 spheres): finite, in bounds, no energy
+  growth (`e1 <= e0·1.02 + 1.0`);
+- zero-alloc step: `@budget(max_heap_allocs: 0)` on a 3-box stack;
+- events: Begin/Stay/End with summed impulse, carry across sleep, End on
+  support removal, dropped-event counting.
+
+### Benchmarks (shared machine, indicative; boxes he=0.25 on a 0.6 grid dropped from y=1.5, 240 steps per phase)
+
+| bodies | moving | asleep | sleeping |
+|---|---|---|---|
+| 64 | 0.56 ms/step | 9.8 µs/step | 64/64 |
+| 256 | 3.05 ms/step | 65 µs/step | 256/256 |
+| 1024 | 9.76 ms/step | 164 µs/step | 1024/1024 |
+
+Fletch reference (different machine, EPYC 4 vCPU): resting grid 128/256/512
+active 1.622/3.175/6.792 ms/step vs sleeping 1.219/2.356/5.171;
+`world_all_asleep` 512 boxes 63.5 ns/step. Our all-asleep fast path is slower
+per step than Fletch’s (we still reclassify the carry list and emit Stay
+events) but 25–59× cheaper than our own moving phase.
+

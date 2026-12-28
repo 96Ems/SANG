@@ -10,6 +10,7 @@ documented here.
 |---|---|---|
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
+| 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
 | Input & Debug | [input.md](input.md) | Native mouse and keyboard, gamepad, named actions, picking, interaction, metrics |

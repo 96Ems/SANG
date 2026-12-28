@@ -1,0 +1,166 @@
+# 3D rigid-body physics — package `sang_physics`
+
+Deterministic, CPU-only 3D rigid-body engine. Pure Blood: no FFI, no GPU,
+no clock, no global randomness; the only dependency is `math`. Units are
+meters, kilograms, seconds; Y is up. All storage has fixed capacity chosen
+at world creation; `step` performs zero heap allocations (proven by a
+`@budget(max_heap_allocs: 0)` test).
+
+## Guarantees
+
+- **Determinism**: canonical ordering by creation sequence, sorted pairs and
+  contacts, no addresses/clocks/randomness. Same inputs give the same f32
+  bits; `World.checksum` pins a 10,000-step mixed world for CI.
+- **Generational ids**: `BodyId`, `ColliderId`, `HullId`, `CompoundId`,
+  `MeshId`, `HeightfieldId`, `JointId` carry a generation; a stale id returns
+  `.None` from getters or `PhysicsError.StaleId` from mutations.
+- **Capacity**: every buffer is reserved at creation; exhaustion returns
+  `PhysicsError.CapacityFull`, never a silent drop (except contact events,
+  counted in `World.events_dropped`).
+- **Input validation**: non-finite or degenerate geometry is refused at the
+  boundary (`InvalidShape`, `InvalidMass`, `InvalidInput`).
+
+## World — `world.blood`, `solver.blood`
+
+| Item | Signature |
+|---|---|
+| `World.new` | `(config: WorldConfig) -> World` — reserves all buffers |
+| `World.add_hull` | `(mut w, points: [math.Vec3]) -> HullId fails { PhysicsError }` |
+| `World.add_compound` | `(mut w, parts: [CompoundPart]) -> CompoundId fails { PhysicsError }` |
+| `World.add_mesh` | `(mut w, vertices: [math.Vec3], indices: [u32]) -> MeshId fails { PhysicsError }` |
+| `World.add_heightfield` | `(mut w, heights: [f32], cols: u32, rows: u32, cell_size: f32) -> HeightfieldId fails { PhysicsError }` |
+| `World.add_body` | `(mut w, def: BodyDef, collider_defs: [ColliderDef]) -> BodyId fails { PhysicsError }` |
+| `World.add_static` | `(mut w, imp: StaticImport) -> BodyId fails { PhysicsError }` — narrow static import (terrain, walls) |
+| `World.remove_body` | `(mut w, id: BodyId) fails { PhysicsError }` — also removes its colliders |
+| `World.step` | `(mut w, dt: f32) fails { PhysicsError }` — advances the simulation (see below) |
+| `World.contact_events` | `(w) -> [ContactEvent]` — events of the last step |
+| `World.events_dropped` | `(w) -> u64` |
+| `World.step_count` | `(w) -> u64` |
+| `World.contact_count` | `(w) -> u64` — contacts of the last sub-step |
+| `World.checksum` | `(w) -> u64` — order-independent hash of all body states |
+| counts | `body_count`, `collider_count`, `gravity`, `set_gravity` |
+
+Getters (all `(w, id) -> Option<T>`, `.None` on a stale id): `body_position`,
+`body_rotation`, `body_linear_velocity`, `body_angular_velocity`, `body_kind`,
+`body_sleeping`, `body_user_data`, `body_mass`, `body_center_local`,
+`body_world_center`, `body_collider_count`, `body_collider`, `collider_shape`,
+`collider_world_aabb`.
+
+Mutations (all `fails { PhysicsError }`): `set_body_position`,
+`set_body_rotation`, `set_body_linear_velocity`, `set_body_angular_velocity`,
+`wake_body`, `apply_force`, `apply_torque`, `apply_impulse`.
+
+### Stepping
+
+`World.step(dt)` validates `dt` (finite, `0 < dt <= 0.1`), then runs
+`SP_SUB_STEPS = 4` sub-steps of `h = dt/4`. Each sub-step: force integration,
+broadphase sync with **swept AABBs** (union of the current AABB and
+AABB + v·h plus an angular bound) for awake non-static bodies, contact
+collection (narrowphase dispatch + speculative GJK hint contacts when the
+manifold is empty, margin `0.02 + |vrel|·h`), warm starting, 16 velocity
+iterations (alternating forward/backward sweeps, soft bias, coupled 2-axis
+friction cone), restitution pass, position integration, positional
+relaxation, sleep update, warm-start rebuild, event emission, force clear.
+
+When no body is awake (no awake dynamic, no moving kinematic), the sub-steps
+are skipped entirely: carried contacts are reclassified, the warm start is
+rebuilt and events are still emitted — measured 9.8 µs/step at 64 sleeping
+bodies and 164 µs/step at 1024 (see `docs/design/physics3d.md`).
+
+### Contact events
+
+`ContactEvent { a: ColliderId, b: ColliderId, kind: ContactEventKind, impulse: f32 }`
+with `ContactEventKind { Begin, Stay, End }`. `impulse` is the summed normal
+impulse of the pair during the last sub-step (0 for `End`). Sleeping pairs
+keep generating `Stay` events through the carry list and produce `End` when
+the support is removed. Emission is a linear merge over the sorted contacts
+and the sorted carry list (O(n) per step).
+
+## Bodies and colliders — `body.blood`
+
+- `BodyKind { Static, Kinematic, Dynamic }`.
+- `BodyDef`: `kind`, `position`, `rotation`, `linear_velocity`,
+  `angular_velocity`, `mass`, `linear_damping`, `angular_damping`,
+  `gravity_scale`, `translation_locks`, `rotation_locks` (`AxisMask`),
+  `can_sleep`, `ccd` (swept AABBs + speculative contacts), `user_data`.
+- `ColliderDef`: `shape`, `offset`, `rotation`, `material`, `is_sensor`,
+  `layer`, `mask`. Two colliders interact when `(a.layer & b.mask) != 0` and
+  `(b.layer & a.mask) != 0`. `MAX_COLLIDERS_PER_BODY = 8`.
+  `ColliderDef.new(shape)` builds a default definition.
+- `Body` (runtime, `@derive(Copy)`): pose, velocities, mass properties, sleep
+  state; `Body.world_center`, `Body.inv_inertia_world`.
+
+## Shapes — `shape.blood`, `store.blood`, `hull.blood`
+
+`Shape` variants: `Sphere { radius }`, `Capsule { radius, half_height }`,
+`Box { half_extents }`, `Cylinder { radius, half_height }`,
+`ConvexHull { hull: HullId }`, `Compound { compound: CompoundId }`,
+`TriMesh { mesh: MeshId }`, `Heightfield { field: HeightfieldId }`.
+`TriMesh` and `Heightfield` are static-only (`shape_is_static_only`, refused
+on dynamic bodies with `StaticShapeOnDynamicBody`).
+
+`WorldConfig` fixes every capacity (`max_bodies`, `max_colliders`, `max_hulls`,
+`max_compounds`, `max_meshes`, `max_heightfields`, `max_hull_points`,
+`max_compound_parts`, `max_mesh_indices`, `max_heightfield_cells`, `max_pairs`,
+`max_contacts`, `broadphase_margin`); `WorldConfig.DEFAULT` sizes a mid-size
+scene.
+
+Queries: `validate_shape`, `shape_local_aabb`, `shape_world_aabb`,
+`shape_support_local`, `shape_volume`. `build_convex_hull(points)`
+(deterministic quickhull). `ShapeStore.add_*` mirror the `World.add_*` shape
+register.
+
+## Materials — `material.blood`
+
+`Material { friction, restitution, friction_combine, restitution_combine }`,
+`CombineRule { Average, Min, Max, Multiply }`, `Material.DEFAULT` (medium
+friction, no bounce, average). `Material.new(friction, restitution)`,
+`Material.contact(a, b)` returns the combined `ContactMaterial`;
+`clean_friction` / `clean_restitution` clamp non-finite inputs.
+
+## Mass properties — `mass.blood`
+
+`mass_sphere`, `mass_box`, `mass_cylinder`, `mass_capsule`, `mass_hull`
+(exact closed forms; capsule and hull by deterministic numerical integration),
+`combine_part_masses` (compounds), `mass_properties_shape` (dispatch on
+`Shape`). All `fails { PhysicsError }` on invalid input.
+
+## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `dispatch.blood`
+
+- `ContactPoint { point, normal, penetration, feature }` — `normal` points
+  from A to B; `feature` is a persistent id used for warm starting.
+- `Manifold` (up to 4 points), `ShapePose { position, rotation }`.
+- Analytical pairs: sphere-sphere, sphere/capsule/box vs sphere, capsule, box,
+  cylinder, `collide_box_box` (SAT + clipping, up to 4 points), sphere and
+  capsule vs `TriMesh` and vs `Heightfield` (`terrain_contact.blood`,
+  anti-ghost seam handling).
+- Generic convex path: `gjk_distance` (f64 GJK, `GjkDistance { Separated { distance }, Contact }`),
+  `collide_convex` (GJK + EPA, `EpaResult { Touching { normal }, Overlap { normal, depth }, Degenerate }`),
+  `gjk_hint` (speculative contact within a margin; uses the support point with
+  the smaller lever arm).
+- `collide_shapes(store, a_shape, a_pose, b_shape, b_pose) -> ShapeManifold` —
+  canonical dispatch by shape rank; pair order is normalized by creation
+  sequence so results do not depend on argument order.
+
+## Broadphase — `broadphase.blood`, `pairs.blood`
+
+`BvhTree` (AVL AABB tree with margins: `insert` / `remove` / `update` /
+`query_into`, `BVH_STACK_CAP = 128`), a static tree for static geometry, and
+a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
+
+## Errors — `ids.blood`
+
+`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape }`.
+
+## Known gaps (later lots)
+
+- Box vs heightfield and box vs trimesh contacts are not wired yet
+  (`collide_shapes` returns an empty manifold for those pairs).
+- The generic convex-convex EPA path places the contact point at the middle
+  of the support points; on very large shapes the lever arm inflates the
+  effective mass (the speculative hint path already uses the smaller-lever
+  support point).
+- No rolling resistance: spheres on flat ground roll for a long time before
+  sleeping.
+- No joints, queries (ray/sweep/overlap), character controller, ragdoll,
+  cloth or snapshots yet.

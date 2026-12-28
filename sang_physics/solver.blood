@@ -1,0 +1,944 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::solver — sub-stepped soft-constraint solver and World.step.
+//
+// Scheme (validated offline against analytical references before the port):
+// fixed sub-steps, soft normal constraints (beta/slop/max_push bias),
+// speculative contacts with a velocity-aware margin (no tunneling at
+// 500 m/s in the reference prototype), coupled 2-axis friction cone,
+// separate restitution pass that only fires when the contact closes
+// within the sub-step (never adds energy), warm starting keyed by
+// (a_seq, b_seq, feature) with a canonical merge join, direct positional
+// relaxation, swept AABBs for pair discovery (fast bodies cannot tunnel
+// through thin obstacles), and sleeping with wake on touch, on kinematic
+// motion and on support removal; contacts of frozen pairs persist through
+// a carry list so sleeping bodies stay asleep and keep their Stay events.
+// Contact begin/stay/end events carry the normal impulse.
+//
+// Determinism: contacts are sorted by (a_seq, b_seq, feature), islands are
+// not reordered, no address/clock/randomness anywhere. All buffers are
+// reserved at construction; exceeding a capacity is an explicit
+// PhysicsError.CapacityFull (contacts) or a counted drop (events).
+//
+// Known limitations (documented): sensor pairs are skipped by the solver
+// (sensor events are a follow-up); speculative hints exist for convex
+// pairs only (terrain speculative margin is a follow-up); box-box goes
+// through the allocating scratch Vec until the fixed-capacity refactor.
+// ============================================================================
+
+priv const SP_SUB_STEPS: u64 = 4u64
+priv const SP_VEL_ITERS: u64 = 16u64
+priv const SP_BETA: f32 = 0.1f32
+priv const SP_SLOP: f32 = 0.002f32
+priv const SP_MAX_PUSH: f32 = 0.2f32
+priv const SP_RELAX: f32 = 0.4f32
+priv const SP_REST_THRESHOLD: f32 = 1.0f32
+priv const SP_SPEC_BASE: f32 = 0.02f32
+priv const SP_SLEEP_LIN: f32 = 0.05f32
+priv const SP_SLEEP_ANG: f32 = 0.05f32
+priv const SP_SLEEP_DELAY: f32 = 0.5f32
+
+/// One contact with its precomputed effective masses and warm-start state.
+@derive(Copy)
+priv struct SolverContact {
+    pub a_slot: u32
+    pub b_slot: u32
+    pub a_col: ColliderId
+    pub b_col: ColliderId
+    pub a_seq: u64
+    pub b_seq: u64
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub penetration: f32
+    pub feature: u32
+    pub friction: f32
+    pub restitution: f32
+    pub ra: math.Vec3
+    pub rb: math.Vec3
+    pub t1: math.Vec3
+    pub t2: math.Vec3
+    pub kn: f32
+    pub k11: f32
+    pub k22: f32
+    pub k12: f32
+    pub ln: f32
+    pub lt1: f32
+    pub lt2: f32
+    pub vn0: f32
+}
+
+@derive(Copy)
+priv struct WarmEntry {
+    pub a_seq: u64
+    pub b_seq: u64
+    pub feature: u32
+    pub a_col: ColliderId
+    pub b_col: ColliderId
+    pub ln: f32
+    pub lt1: f32
+    pub lt2: f32
+}
+
+@derive(Copy)
+priv struct ContactKey {
+    pub a_seq: u64
+    pub b_seq: u64
+    pub impulse: f32
+    pub a: ColliderId
+    pub b: ColliderId
+}
+
+/// Contact event kind: begin, stay (persisting) or end of a contact pair.
+@derive(Copy, Eq, Show)
+pub enum ContactEventKind {
+    Begin,
+    Stay,
+    End,
+}
+
+/// One contact event of a step. impulse is the summed normal impulse of
+/// the pair during the last sub-step (0 for End).
+@derive(Copy)
+pub struct ContactEvent {
+    pub a: ColliderId
+    pub b: ColliderId
+    pub kind: ContactEventKind
+    pub impulse: f32
+}
+
+/// Solver state owned by the World. All buffers reserved at construction.
+pub struct Solver {
+    priv broadphase: Broadphase
+    priv contacts: Vec<SolverContact>
+    priv contacts_cap: u64
+    priv warm: Vec<WarmEntry>
+    priv warm_next: Vec<WarmEntry>
+    priv warm_carry: Vec<WarmEntry>
+    priv bb_scratch: Vec<ContactPoint>
+    priv bp_items: Vec<BpItem>
+    priv prev_keys: Vec<ContactKey>
+    priv cur_keys: Vec<ContactKey>
+    priv events: Vec<ContactEvent>
+    priv events_cap: u64
+    priv events_dropped: u64
+    priv step_count: u64
+    priv last_h: f32
+}
+
+pub fn Solver.new(config: WorldConfig) -> Solver {
+    let cap = std.num.max(config.max_colliders, 1u64)
+    let ccap = std.num.max(config.max_contacts, 1u64)
+    let pcap = std.num.max(config.max_pairs, 1u64)
+    // Warm entries are keyed per (pair, feature): at most 4 features per
+    // pair and at most pcap live pairs, plus ccap contact-derived entries.
+    let wcap = ccap + 4u64 * pcap
+    Solver {
+        broadphase: Broadphase.new(cap, config.max_pairs, config.broadphase_margin),
+        contacts: Vec.with_capacity(ccap),
+        contacts_cap: ccap,
+        warm: Vec.with_capacity(wcap),
+        warm_next: Vec.with_capacity(wcap),
+        warm_carry: Vec.with_capacity(wcap),
+        bb_scratch: Vec.with_capacity(8u64),
+        bp_items: Vec.with_capacity(cap),
+        prev_keys: Vec.with_capacity(2u64 * pcap),
+        cur_keys: Vec.with_capacity(2u64 * pcap),
+        events: Vec.with_capacity(2u64 * pcap + ccap),
+        events_cap: 2u64 * pcap + ccap,
+        events_dropped: 0u64,
+        step_count: 0u64,
+        last_h: 0.0f32,
+    }
+}
+
+// --- Body access helpers ----------------------------------------------------
+
+priv fn sp_body(w: World, slot: u32) -> Option<Body> {
+    if slot.to_u64() >= w.bodies.slot_count() { return .None }
+    w.bodies.slots[slot.to_u64()].value
+}
+
+priv fn sp_put(mut w: World, slot: u32, b: Body) {
+    if slot.to_u64() >= w.bodies.slot_count() { return }
+    w.bodies.slots[slot.to_u64()].value = .Some(b)
+}
+
+priv fn sp_wake(mut w: World, slot: u32) {
+    let b_opt = sp_body(w, slot)
+    let .Some(b) = b_opt else { return }
+    if b.kind == BodyKind.Dynamic && b.sleeping {
+        sp_put(mut w, slot, Body { sleeping: false, sleep_time: 0.0f32, ..b })
+    }
+}
+
+// Apply an impulse at offset r: A bodies take -imp, B bodies take +imp.
+priv fn sp_apply(mut w: World, slot: u32, imp: math.Vec3, r: math.Vec3, s: f32) {
+    let b_opt = sp_body(w, slot)
+    let .Some(b) = b_opt else { return }
+    if b.kind != BodyKind.Dynamic || b.sleeping { return }
+    let dv = imp.scale(s * b.inv_mass)
+    let dw = b.inv_inertia_world().mul_vec3(r.cross(imp)).scale(s)
+    sp_put(mut w, slot, Body {
+        linear_velocity: apply_locks_vec(b.linear_velocity.add(dv), b.translation_locks),
+        angular_velocity: apply_locks_vec(b.angular_velocity.add(dw), b.rotation_locks),
+        ..b
+    })
+}
+
+priv fn sp_move(mut w: World, slot: u32, delta: math.Vec3) {
+    let b_opt = sp_body(w, slot)
+    let .Some(b) = b_opt else { return }
+    if b.kind != BodyKind.Dynamic || b.sleeping { return }
+    sp_put(mut w, slot, Body { position: b.position.add(delta), ..b })
+}
+
+// Relative velocity at the contact: B minus A. Static bodies contribute
+// zero; kinematic bodies contribute their velocity (infinite mass).
+priv fn sp_rel_vel(w: World, c: SolverContact) -> math.Vec3 {
+    let va = math.Vec3.ZERO
+    let vb = math.Vec3.ZERO
+    let ba_opt = sp_body(w, c.a_slot)
+    let .Some(ba) = ba_opt else { return math.Vec3.ZERO }
+    let bb_opt = sp_body(w, c.b_slot)
+    let .Some(bb) = bb_opt else { return math.Vec3.ZERO }
+    let va2 = if ba.kind == BodyKind.Static { math.Vec3.ZERO } else { ba.linear_velocity.add(ba.angular_velocity.cross(c.ra)) }
+    let vb2 = if bb.kind == BodyKind.Static { math.Vec3.ZERO } else { bb.linear_velocity.add(bb.angular_velocity.cross(c.rb)) }
+    let _ = va
+    let _ = vb
+    vb2.sub(va2)
+}
+
+priv fn sp_tangent_basis(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    let a = if ax <= ay && ax <= az { math.Vec3.X } else if ay <= az { math.Vec3.Y } else { math.Vec3.Z }
+    let t1 = n.cross(a).normalize_or_zero()
+    let t1b = if t1.length_sq() <= 1e-12f32 { math.Vec3.X } else { t1 }
+    (t1b, n.cross(t1b))
+}
+
+// --- Force integration and position integration ------------------------------
+
+priv fn sp_integrate_forces(mut w: World, h: f32) {
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        if b.kind != BodyKind.Dynamic || b.sleeping { continue }
+        let acc = w.gravity.scale(b.gravity_scale).add(b.force.scale(b.inv_mass))
+        let nv0 = b.linear_velocity.add(acc.scale(h))
+        let nw0 = b.angular_velocity.add(b.inv_inertia_world().mul_vec3(b.torque).scale(h))
+        let nv = apply_locks_vec(nv0.scale(1.0f32 / (1.0f32 + h * b.linear_damping)), b.translation_locks)
+        let nw = apply_locks_vec(nw0.scale(1.0f32 / (1.0f32 + h * b.angular_damping)), b.rotation_locks)
+        sp_put(mut w, i.to_u32(), Body { linear_velocity: nv, angular_velocity: nw, ..b })
+    }
+}
+
+priv fn sp_integrate_positions(mut w: World, h: f32) {
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        if b.kind == BodyKind.Static { continue }
+        if b.kind == BodyKind.Dynamic && b.sleeping { continue }
+        let np = b.position.add(b.linear_velocity.scale(h))
+        let nr = b.rotation.integrate(b.angular_velocity, h)
+        sp_put(mut w, i.to_u32(), Body { position: np, rotation: nr, ..b })
+    }
+}
+
+// --- Broadphase sync ---------------------------------------------------------
+
+// Swept AABB for pair discovery: the union of the collider box at the
+// current pose and at the pose reached after this sub-step (linear motion
+// plus a conservative angular bound from the box half-diagonal). Without
+// it a fast body jumps over a thin obstacle between two sub-steps and no
+// pair is ever emitted (tunneling). Static and sleeping bodies do not
+// move, so their box stays tight.
+priv fn sp_swept_aabb(aabb: math.Aabb, b: Body, h: f32) -> math.Aabb {
+    let m = b.linear_velocity.scale(h)
+    let lo = math.Vec3.new(std.f32.min(aabb.min.x, aabb.min.x + m.x), std.f32.min(aabb.min.y, aabb.min.y + m.y), std.f32.min(aabb.min.z, aabb.min.z + m.z))
+    let hi = math.Vec3.new(std.f32.max(aabb.max.x, aabb.max.x + m.x), std.f32.max(aabb.max.y, aabb.max.y + m.y), std.f32.max(aabb.max.z, aabb.max.z + m.z))
+    let r = aabb.max.sub(aabb.min).length() * 0.5f32
+    let e = r * b.angular_velocity.length() * h
+    if e > 0.0f32 {
+        lo = lo.sub(math.Vec3.new(e, e, e))
+        hi = hi.add(math.Vec3.new(e, e, e))
+    }
+    math.Aabb.new(lo, hi)
+}
+
+priv fn sp_sync_broadphase(mut w: World, h: f32) fails { PhysicsError } {
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        if b.kind == BodyKind.Static { continue }
+        refresh_body_colliders(mut w, std.u64.to_u32(i))?
+    }
+    w.solver.bp_items.clear()
+    for i in 0..w.colliders.slot_count() {
+        let c_opt = w.colliders.slots[i].value
+        let .Some(c) = c_opt else { continue }
+        let b_opt = sp_body(w, c.body_slot)
+        let .Some(b) = b_opt else { continue }
+        let swept = if b.kind != BodyKind.Static && !(b.kind == BodyKind.Dynamic && b.sleeping) {
+            sp_swept_aabb(c.world_aabb, b, h)
+        } else {
+            c.world_aabb
+        }
+        let item = BpItem {
+            collider: ColliderId { slot: std.u64.to_u32(i), gen: w.colliders.slots[i].gen },
+            body_slot: c.body_slot,
+            aabb: swept,
+            is_static: b.kind == BodyKind.Static,
+            is_dynamic: b.kind == BodyKind.Dynamic,
+            is_sleeping: b.sleeping,
+            is_sensor: c.is_sensor,
+            layer: c.layer,
+            mask: c.mask,
+            seq: c.seq,
+        }
+        w.solver.bp_items.push(item)
+    }
+    w.solver.broadphase.sync(w.solver.bp_items.view_of())?
+    let _ = w.solver.broadphase.collect_pairs()?
+}
+
+// --- Narrowphase wiring -------------------------------------------------------
+
+priv fn sp_active(b: Body) -> bool {
+    if b.kind == BodyKind.Dynamic { return !b.sleeping }
+    if b.kind == BodyKind.Kinematic {
+        return b.linear_velocity.length_sq() > 1e-8f32 || b.angular_velocity.length_sq() > 1e-8f32
+    }
+    false
+}
+
+priv fn sp_make_contact(w: World, ba: Body, bb: Body, ca: Collider, cb: Collider, cp: ContactPoint, cm: ContactMaterial, a_seq: u64, b_seq: u64, a_col: ColliderId, b_col: ColliderId) -> SolverContact {
+    let ra = cp.point.sub(ba.world_center())
+    let rb = cp.point.sub(bb.world_center())
+    let n = cp.normal
+    let tb = sp_tangent_basis(n)
+    // A frozen body (static or sleeping) is an infinite mass: it contributes
+    // nothing to the effective mass matrix, exactly like sp_apply ignores
+    // its impulses. Without this a heavy body resting on a sleeping light
+    // body pumps energy (the solve under-corrects by the mass ratio).
+    let fa = if ba.kind == BodyKind.Static || (ba.kind == BodyKind.Dynamic && ba.sleeping) { 0.0f32 } else { 1.0f32 }
+    let fb = if bb.kind == BodyKind.Static || (bb.kind == BodyKind.Dynamic && bb.sleeping) { 0.0f32 } else { 1.0f32 }
+    let ia = ba.inv_inertia_world()
+    let ib = bb.inv_inertia_world()
+    let imsum = ba.inv_mass * fa + bb.inv_mass * fb
+    let ra_n = ra.cross(n)
+    let rb_n = rb.cross(n)
+    let kn = imsum + fa * ia.mul_vec3(ra_n).dot(ra_n) + fb * ib.mul_vec3(rb_n).dot(rb_n)
+    let ra_t1 = ra.cross(tb.0)
+    let rb_t1 = rb.cross(tb.0)
+    let ra_t2 = ra.cross(tb.1)
+    let rb_t2 = rb.cross(tb.1)
+    let k11 = imsum + fa * ia.mul_vec3(ra_t1).dot(ra_t1) + fb * ib.mul_vec3(rb_t1).dot(rb_t1)
+    let k22 = imsum + fa * ia.mul_vec3(ra_t2).dot(ra_t2) + fb * ib.mul_vec3(rb_t2).dot(rb_t2)
+    let k12 = fa * ia.mul_vec3(ra_t1).dot(ra_t2) + fb * ib.mul_vec3(rb_t1).dot(rb_t2)
+    SolverContact {
+        a_slot: ca.body_slot,
+        b_slot: cb.body_slot,
+        a_col: a_col,
+        b_col: b_col,
+        a_seq: a_seq,
+        b_seq: b_seq,
+        point: cp.point,
+        normal: n,
+        penetration: cp.penetration,
+        feature: cp.feature,
+        friction: cm.friction,
+        restitution: cm.restitution,
+        ra: ra,
+        rb: rb,
+        t1: tb.0,
+        t2: tb.1,
+        kn: kn,
+        k11: k11,
+        k22: k22,
+        k12: k12,
+        ln: 0.0f32,
+        lt1: 0.0f32,
+        lt2: 0.0f32,
+        vn0: 0.0f32,
+    }
+}
+
+priv fn sp_push_contact(mut w: World, sc: SolverContact) fails { PhysicsError } {
+    if w.solver.contacts.len() >= w.solver.contacts_cap { fail .CapacityFull }
+    w.solver.contacts.push(sc)
+}
+
+priv fn sp_collect_contacts(mut w: World, h: f32) fails { PhysicsError } {
+    w.solver.contacts.clear()
+    let npairs = w.solver.broadphase.pair_count()
+    for pi in 0..npairs {
+        let p = w.solver.broadphase.pairs()[pi]
+        let ca_opt = collider_of(w, p.a)
+        let cb_opt = collider_of(w, p.b)
+        let .Some(ca) = ca_opt else { continue }
+        let .Some(cb) = cb_opt else { continue }
+        if ca.is_sensor || cb.is_sensor { continue }
+        let ba_opt = sp_body(w, ca.body_slot)
+        let bb_opt = sp_body(w, cb.body_slot)
+        let .Some(ba) = ba_opt else { continue }
+        let .Some(bb) = bb_opt else { continue }
+        let pa = collider_world_pose(ba, ca)
+        let pb = collider_world_pose(bb, cb)
+        let a_pose = ShapePose { position: pa.0, rotation: pa.1 }
+        let b_pose = ShapePose { position: pb.0, rotation: pb.1 }
+        let m = dp_collide_scratch(w.store, ca.shape, a_pose, cb.shape, b_pose, mut w.solver.bb_scratch)
+        let cm = ca.material.contact(cb.material)
+        if m.count == 0u32 {
+            // Speculative hint for convex pairs (velocity-aware margin).
+            if dp_rank(ca.shape) <= 4u32 && dp_rank(cb.shape) <= 4u32 {
+                let va = if ba.kind == BodyKind.Static { math.Vec3.ZERO } else { ba.linear_velocity }
+                let vb = if bb.kind == BodyKind.Static { math.Vec3.ZERO } else { bb.linear_velocity }
+                let margin = SP_SPEC_BASE + vb.sub(va).length() * h
+                let hint = gjk_hint(w.store, ca.shape, a_pose, cb.shape, b_pose, std.f32.to_f64(margin))
+                let .Some(hc) = hint else { continue }
+                let ba2_opt = sp_body(w, ca.body_slot)
+                let bb2_opt = sp_body(w, cb.body_slot)
+                let .Some(ba2) = ba2_opt else { continue }
+                let .Some(bb2) = bb2_opt else { continue }
+                let sc = sp_make_contact(w, ba2, bb2, ca, cb, hc, cm, p.a_seq, p.b_seq, p.a, p.b)
+                sp_push_contact(mut w, sc)?
+            }
+            continue
+        }
+        let ba2_opt = sp_body(w, ca.body_slot)
+        let bb2_opt = sp_body(w, cb.body_slot)
+        let .Some(ba2) = ba2_opt else { continue }
+        let .Some(bb2) = bb2_opt else { continue }
+        for k in 0..m.count.to_u64() {
+            let cp = m.points[k]
+            let sc = sp_make_contact(w, ba2, bb2, ca, cb, cp, cm, p.a_seq, p.b_seq, p.a, p.b)
+            sp_push_contact(mut w, sc)?
+        }
+    }
+}
+
+// Wake a frozen side of a NEW contact (no warm entry) when the other side
+// is an active body. Persisting contacts must not wake: otherwise a stack
+// can never fall asleep, each crate waking its neighbour every sub-step.
+// Speculative contacts (negative penetration) wake only when closing.
+priv fn sp_wake_new_contact(mut w: World, c: SolverContact) {
+    let ba_opt = sp_body(w, c.a_slot)
+    let bb_opt = sp_body(w, c.b_slot)
+    let .Some(ba) = ba_opt else { return }
+    let .Some(bb) = bb_opt else { return }
+    let closing = c.penetration >= 0.0f32 || sp_rel_vel(w, c).dot(c.normal) < 0.0f32
+    if !closing { return }
+    if ba.kind == BodyKind.Dynamic && ba.sleeping && sp_active(bb) {
+        sp_wake(mut w, c.a_slot)
+    }
+    if bb.kind == BodyKind.Dynamic && bb.sleeping && sp_active(ba) {
+        sp_wake(mut w, c.b_slot)
+    }
+}
+
+// --- Warm starting ------------------------------------------------------------
+
+priv fn sp_contact_less(a: SolverContact, b: SolverContact) -> bool {
+    if a.a_seq != b.a_seq { return a.a_seq < b.a_seq }
+    if a.b_seq != b.b_seq { return a.b_seq < b.b_seq }
+    a.feature < b.feature
+}
+
+priv fn sp_sort_contacts(mut w: World) {
+    let n = w.solver.contacts.len()
+    let i = 1u64
+    while i < n {
+        let key = w.solver.contacts[i]
+        let j = i
+        while j > 0u64 && sp_contact_less(key, w.solver.contacts[j - 1u64]) {
+            w.solver.contacts[j] = w.solver.contacts[j - 1u64]
+            j = j - 1u64
+        }
+        w.solver.contacts[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn sp_warm_less(we: WarmEntry, a_seq: u64, b_seq: u64, feature: u32) -> bool {
+    if we.a_seq != a_seq { return we.a_seq < a_seq }
+    if we.b_seq != b_seq { return we.b_seq < b_seq }
+    we.feature < feature
+}
+
+priv fn sp_warm_eq(we: WarmEntry, a_seq: u64, b_seq: u64, feature: u32) -> bool {
+    we.a_seq == a_seq && we.b_seq == b_seq && we.feature == feature
+}
+
+// Merge join between sorted contacts and the sorted warm cache: carry
+// impulses (scaled by the sub-step ratio) and apply them. Unmatched entries
+// go through sp_classify_unmatched (frozen pairs are carried, real support
+// changes wake their bodies).
+priv fn sp_warm_start(mut w: World, h: f32) {
+    sp_sort_contacts(mut w)
+    let scale = if w.solver.last_h > 0.0f32 { h / w.solver.last_h } else { 1.0f32 }
+    w.solver.warm_carry.clear()
+    let i = 0u64
+    let j = 0u64
+    while i < w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        while j < w.solver.warm.len() && sp_warm_less(w.solver.warm[j], c.a_seq, c.b_seq, c.feature) {
+            sp_classify_unmatched(mut w, w.solver.warm[j])
+            j = j + 1u64
+        }
+        if j < w.solver.warm.len() && sp_warm_eq(w.solver.warm[j], c.a_seq, c.b_seq, c.feature) {
+            let we = w.solver.warm[j]
+            let ln = we.ln * scale
+            let lt1 = we.lt1 * scale
+            let lt2 = we.lt2 * scale
+            w.solver.contacts[i] = SolverContact { ln: ln, lt1: lt1, lt2: lt2, ..c }
+            let imp = c.normal.scale(ln).add(c.t1.scale(lt1)).add(c.t2.scale(lt2))
+            sp_apply(mut w, c.a_slot, imp, c.ra, -1.0f32)
+            sp_apply(mut w, c.b_slot, imp, c.rb, 1.0f32)
+            j = j + 1u64
+        } else {
+            sp_wake_new_contact(mut w, c)
+        }
+        i = i + 1u64
+    }
+    while j < w.solver.warm.len() {
+        sp_classify_unmatched(mut w, w.solver.warm[j])
+        j = j + 1u64
+    }
+}
+
+// An unmatched warm entry means the pair was not collected this sub-step.
+// When both sides still exist and both are frozen (static or sleeping),
+// the contact still physically exists — the broadphase merely filters
+// frozen pairs — so the entry is carried over unchanged and nothing wakes
+// (this is what keeps a sleeping stack asleep). Otherwise the support
+// really changed (body removed, kinematic support moved away): wake every
+// side that still exists so gravity takes over again.
+priv fn sp_classify_unmatched(mut w: World, we: WarmEntry) {
+    let ca_opt = collider_of(w, we.a_col)
+    let cb_opt = collider_of(w, we.b_col)
+    let .Some(ca) = ca_opt else {
+        sp_wake_opt(mut w, cb_opt)
+        return
+    }
+    let .Some(cb) = cb_opt else {
+        sp_wake(mut w, ca.body_slot)
+        return
+    }
+    if sp_body_frozen(w, ca) && sp_body_frozen(w, cb) {
+        w.solver.warm_carry.push(we)
+        return
+    }
+    sp_wake(mut w, ca.body_slot)
+    sp_wake(mut w, cb.body_slot)
+}
+
+// Wake the body of c_opt when it still resolves.
+priv fn sp_wake_opt(mut w: World, c_opt: Option<Collider>) {
+    let .Some(c) = c_opt else { return }
+    sp_wake(mut w, c.body_slot)
+}
+
+priv fn sp_body_frozen(w: World, c: Collider) -> bool {
+    let b_opt = sp_body(w, c.body_slot)
+    let .Some(b) = b_opt else { return true }
+    b.kind == BodyKind.Static || (b.kind == BodyKind.Dynamic && b.sleeping)
+}
+
+priv fn sp_warm_entry_less(a: WarmEntry, b: WarmEntry) -> bool {
+    if a.a_seq != b.a_seq { return a.a_seq < b.a_seq }
+    if a.b_seq != b.b_seq { return a.b_seq < b.b_seq }
+    a.feature < b.feature
+}
+
+priv fn sp_rebuild_warm(mut w: World) {
+    w.solver.warm_next.clear()
+    for i in 0..w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        w.solver.warm_next.push(WarmEntry {
+            a_seq: c.a_seq,
+            b_seq: c.b_seq,
+            feature: c.feature,
+            a_col: c.a_col,
+            b_col: c.b_col,
+            ln: c.ln,
+            lt1: c.lt1,
+            lt2: c.lt2,
+        })
+    }
+    // Contacts of frozen pairs stay alive through the carry list.
+    for i in 0..w.solver.warm_carry.len() {
+        let e = w.solver.warm_carry[i]
+        w.solver.warm_next.push(e)
+    }
+    // Both parts are sorted; restore the global canonical order.
+    let n = w.solver.warm_next.len()
+    let i = 1u64
+    while i < n {
+        let key = w.solver.warm_next[i]
+        let j = i
+        while j > 0u64 && sp_warm_entry_less(key, w.solver.warm_next[j - 1u64]) {
+            w.solver.warm_next[j] = w.solver.warm_next[j - 1u64]
+            j = j - 1u64
+        }
+        w.solver.warm_next[j] = key
+        i = i + 1u64
+    }
+    w.solver.warm.clear()
+    for i in 0..w.solver.warm_next.len() {
+        let e = w.solver.warm_next[i]
+        w.solver.warm.push(e)
+    }
+}
+
+// --- Velocity solve ------------------------------------------------------------
+
+priv fn sp_solve_velocities(mut w: World, h: f32) {
+    for i in 0..w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        let rv = sp_rel_vel(w, c)
+        w.solver.contacts[i] = SolverContact { vn0: rv.dot(c.normal), ..c }
+    }
+    let it = 0u64
+    while it < SP_VEL_ITERS {
+        // Alternate the sweep direction: symmetric Gauss-Seidel converges
+        // far better on long contact chains (stacks) than one-directional.
+        let n = w.solver.contacts.len()
+        let forward = it % 2u64 == 0u64
+        let k = 0u64
+        while k < n {
+            let i = if forward { k } else { n - 1u64 - k }
+            let c = w.solver.contacts[i]
+            if c.kn <= 1e-12f32 { k = k + 1u64; continue }
+            let rv = sp_rel_vel(w, c)
+            let vn = rv.dot(c.normal)
+            let bias = if c.penetration <= 0.0f32 {
+                c.penetration / h
+            } else {
+                (SP_BETA / h) * std.f32.min(c.penetration - SP_SLOP, SP_MAX_PUSH)
+            }
+            let lambda = (bias - vn) / c.kn
+            let old = c.ln
+            let nl = std.f32.max(old + lambda, 0.0f32)
+            let dl = nl - old
+            if dl != 0.0f32 {
+                sp_apply(mut w, c.a_slot, c.normal.scale(dl), c.ra, -1.0f32)
+                sp_apply(mut w, c.b_slot, c.normal.scale(dl), c.rb, 1.0f32)
+                w.solver.contacts[i] = SolverContact { ln: nl, ..c }
+            }
+            let c2 = w.solver.contacts[i]
+            let rv2 = sp_rel_vel(w, c2)
+            let vt1 = rv2.dot(c2.t1)
+            let vt2 = rv2.dot(c2.t2)
+            let det = c2.k11 * c2.k22 - c2.k12 * c2.k12
+            let x = 0.0f32
+            let y = 0.0f32
+            if det.abs() > 1e-12f32 {
+                x = (-vt1 * c2.k22 + vt2 * c2.k12) / det
+                y = (-vt2 * c2.k11 + vt1 * c2.k12) / det
+            }
+            let nlt1 = c2.lt1 + x
+            let nlt2 = c2.lt2 + y
+            let maxf = c2.friction * c2.ln
+            let mag = std.f32.sqrt(nlt1 * nlt1 + nlt2 * nlt2)
+            let cl1 = nlt1
+            let cl2 = nlt2
+            if mag > maxf && mag > 1e-12f32 {
+                cl1 = nlt1 * (maxf / mag)
+                cl2 = nlt2 * (maxf / mag)
+            }
+            let dx = cl1 - c2.lt1
+            let dy = cl2 - c2.lt2
+            if dx != 0.0f32 || dy != 0.0f32 {
+                let imp = c2.t1.scale(dx).add(c2.t2.scale(dy))
+                sp_apply(mut w, c2.a_slot, imp, c2.ra, -1.0f32)
+                sp_apply(mut w, c2.b_slot, imp, c2.rb, 1.0f32)
+                w.solver.contacts[i] = SolverContact { lt1: cl1, lt2: cl2, ..c2 }
+            }
+            k = k + 1u64
+        }
+        it = it + 1u64
+    }
+}
+
+// Separate restitution pass: only when the contact touches or closes the
+// gap within this sub-step, targeting -e * vn0 (never adds energy).
+priv fn sp_restitution(mut w: World, h: f32) {
+    for i in 0..w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        if c.restitution <= 0.0f32 || c.vn0 >= -SP_REST_THRESHOLD { continue }
+        if c.kn <= 1e-12f32 { continue }
+        let rv = sp_rel_vel(w, c)
+        let vn = rv.dot(c.normal)
+        let gap = -c.penetration
+        let closes = c.penetration >= 0.0f32 || (vn < 0.0f32 && -vn * h >= gap)
+        if !closes { continue }
+        let target = -c.restitution * c.vn0
+        if vn < target {
+            let lambda = (target - vn) / c.kn
+            if lambda > 0.0f32 {
+                sp_apply(mut w, c.a_slot, c.normal.scale(lambda), c.ra, -1.0f32)
+                sp_apply(mut w, c.b_slot, c.normal.scale(lambda), c.rb, 1.0f32)
+            }
+        }
+    }
+}
+
+// --- Positional relaxation and sleeping ----------------------------------------
+
+priv fn sp_relax(mut w: World) {
+    for i in 0..w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        if c.penetration <= SP_SLOP { continue }
+        let ba_opt = sp_body(w, c.a_slot)
+        let bb_opt = sp_body(w, c.b_slot)
+        let .Some(ba) = ba_opt else { continue }
+        let .Some(bb) = bb_opt else { continue }
+        let wa = if ba.kind == BodyKind.Dynamic && !ba.sleeping { ba.inv_mass } else { 0.0f32 }
+        let wb = if bb.kind == BodyKind.Dynamic && !bb.sleeping { bb.inv_mass } else { 0.0f32 }
+        let total = wa + wb
+        if total <= 0.0f32 { continue }
+        let corr = std.f32.min(c.penetration - SP_SLOP, SP_MAX_PUSH) * SP_RELAX
+        sp_move(mut w, c.a_slot, c.normal.scale(-corr * (wa / total)))
+        sp_move(mut w, c.b_slot, c.normal.scale(corr * (wb / total)))
+    }
+}
+
+priv fn sp_update_sleep(mut w: World, h: f32) {
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        if b.kind != BodyKind.Dynamic { continue }
+        let low = b.linear_velocity.length_sq() < SP_SLEEP_LIN * SP_SLEEP_LIN
+            && b.angular_velocity.length_sq() < SP_SLEEP_ANG * SP_SLEEP_ANG
+        if low && b.can_sleep {
+            let st = b.sleep_time + h
+            if st >= SP_SLEEP_DELAY {
+                sp_put(mut w, std.u64.to_u32(i), Body {
+                    sleeping: true,
+                    sleep_time: st,
+                    linear_velocity: math.Vec3.ZERO,
+                    angular_velocity: math.Vec3.ZERO,
+                    ..b
+                })
+            } else {
+                sp_put(mut w, std.u64.to_u32(i), Body { sleep_time: st, ..b })
+            }
+        } else if b.sleeping || b.sleep_time > 0.0f32 {
+            sp_put(mut w, std.u64.to_u32(i), Body { sleeping: false, sleep_time: 0.0f32, ..b })
+        }
+    }
+}
+
+// --- Events ---------------------------------------------------------------------
+
+priv fn sp_push_event(mut w: World, ev: ContactEvent) {
+    if w.solver.events.len() >= w.solver.events_cap {
+        w.solver.events_dropped = w.solver.events_dropped + 1u64
+        return
+    }
+    w.solver.events.push(ev)
+}
+
+// Begin/stay/end events from the sorted key sets of this step and the
+// previous one. Impulse is the summed normal impulse of the pair.
+priv fn sp_seq_less(a1: u64, b1: u64, a2: u64, b2: u64) -> bool {
+    if a1 != a2 { return a1 < a2 }
+    b1 < b2
+}
+
+priv fn sp_events(mut w: World) {
+    // One linear merge over the sorted contacts and the sorted carry list:
+    // each key carries its summed normal impulse and its collider ids, so
+    // no per-key scan remains (the previous per-key scans were quadratic).
+    w.solver.cur_keys.clear()
+    let i = 0u64
+    let j = 0u64
+    let nc = w.solver.contacts.len()
+    let nr = w.solver.warm_carry.len()
+    while i < nc || j < nr {
+        let use_c = i < nc && (j >= nr || sp_seq_less(w.solver.contacts[i].a_seq, w.solver.contacts[i].b_seq, w.solver.warm_carry[j].a_seq, w.solver.warm_carry[j].b_seq))
+        let a_seq = if use_c { w.solver.contacts[i].a_seq } else { w.solver.warm_carry[j].a_seq }
+        let b_seq = if use_c { w.solver.contacts[i].b_seq } else { w.solver.warm_carry[j].b_seq }
+        let impulse = 0.0f32
+        let ca = ColliderId.NONE
+        let cb = ColliderId.NONE
+        while i < nc && w.solver.contacts[i].a_seq == a_seq && w.solver.contacts[i].b_seq == b_seq {
+            let c = w.solver.contacts[i]
+            impulse = impulse + c.ln
+            ca = c.a_col
+            cb = c.b_col
+            i = i + 1u64
+        }
+        while j < nr && w.solver.warm_carry[j].a_seq == a_seq && w.solver.warm_carry[j].b_seq == b_seq {
+            let e = w.solver.warm_carry[j]
+            impulse = impulse + e.ln
+            ca = e.a_col
+            cb = e.b_col
+            j = j + 1u64
+        }
+        w.solver.cur_keys.push(ContactKey { a_seq: a_seq, b_seq: b_seq, impulse: impulse, a: ca, b: cb })
+    }
+    let ci = 0u64
+    let pi = 0u64
+    while ci < w.solver.cur_keys.len() || pi < w.solver.prev_keys.len() {
+        if pi >= w.solver.prev_keys.len() || (ci < w.solver.cur_keys.len() && sp_key_less(w.solver.cur_keys[ci], w.solver.prev_keys[pi])) {
+            let key = w.solver.cur_keys[ci]
+            sp_push_event(mut w, ContactEvent { a: key.a, b: key.b, kind: .Begin, impulse: key.impulse })
+            ci = ci + 1u64
+        } else if ci >= w.solver.cur_keys.len() || sp_key_less(w.solver.prev_keys[pi], w.solver.cur_keys[ci]) {
+            let key = w.solver.prev_keys[pi]
+            sp_push_event(mut w, ContactEvent { a: key.a, b: key.b, kind: .End, impulse: 0.0f32 })
+            pi = pi + 1u64
+        } else {
+            let key = w.solver.cur_keys[ci]
+            sp_push_event(mut w, ContactEvent { a: key.a, b: key.b, kind: .Stay, impulse: key.impulse })
+            ci = ci + 1u64
+            pi = pi + 1u64
+        }
+    }
+    w.solver.prev_keys.clear()
+    for i in 0..w.solver.cur_keys.len() {
+        let k = w.solver.cur_keys[i]
+        w.solver.prev_keys.push(k)
+    }
+}
+
+priv fn sp_key_less(a: ContactKey, b: ContactKey) -> bool {
+    if a.a_seq != b.a_seq { return a.a_seq < b.a_seq }
+    a.b_seq < b.b_seq
+}
+
+
+
+// --- Public step entry point ----------------------------------------------------
+
+/// Advances the world by dt seconds (fixed sub-steps inside). Fails with
+/// PhysicsError.InvalidInput on non-finite or non-positive dt, or
+/// CapacityFull when the contact capacity is exceeded.
+/// Any body that can still move: an awake dynamic, or a kinematic with
+/// non-zero velocity (a moving platform can create new contacts).
+priv fn sp_any_awake(w: World) -> bool {
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        if b.kind == BodyKind.Dynamic && !b.sleeping { return true }
+        if b.kind == BodyKind.Kinematic {
+            if b.linear_velocity.length_sq() > 1e-8f32 || b.angular_velocity.length_sq() > 1e-8f32 { return true }
+        }
+    }
+    false
+}
+
+priv fn sp_clear_forces(mut w: World) {
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        if b.force != math.Vec3.ZERO || b.torque != math.Vec3.ZERO {
+            sp_put(mut w, std.u64.to_u32(i), Body { force: math.Vec3.ZERO, torque: math.Vec3.ZERO, ..b })
+        }
+    }
+}
+
+pub fn World.step(mut w: World, dt: f32) fails { PhysicsError } {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { fail .InvalidInput }
+    w.solver.events.clear()
+    let h = dt / SP_SUB_STEPS.to_f32()
+    if !sp_any_awake(w) {
+        // All dynamic bodies asleep and no kinematic moving: nothing can move
+        // and no new contact can form. Run one classification pass so removed
+        // supports still wake their neighbours and End events still fire,
+        // then skip the sub-steps entirely (all-asleep fast-path; Stay events
+        // stay alive through the carry list).
+        w.solver.contacts.clear()
+        sp_warm_start(mut w, h)
+        if !sp_any_awake(w) {
+            sp_rebuild_warm(mut w)
+            sp_events(mut w)
+            sp_clear_forces(mut w)
+            w.solver.last_h = h
+            w.solver.step_count = w.solver.step_count + 1u64
+            return
+        }
+        // Something woke up: drop the warm cache so the first sub-step does
+        // not apply stored impulses twice, then run the normal sub-steps.
+        w.solver.warm.clear()
+    }
+    let s = 0u64
+    while s < SP_SUB_STEPS {
+        sp_integrate_forces(mut w, h)
+        sp_sync_broadphase(mut w, h)?
+        sp_collect_contacts(mut w, h)?
+        sp_warm_start(mut w, h)
+        sp_solve_velocities(mut w, h)
+        sp_restitution(mut w, h)
+        sp_integrate_positions(mut w, h)
+        sp_relax(mut w)
+        sp_update_sleep(mut w, h)
+        sp_rebuild_warm(mut w)
+        s = s + 1u64
+    }
+    sp_events(mut w)
+    sp_clear_forces(mut w)
+    w.solver.last_h = h
+    w.solver.step_count = w.solver.step_count + 1u64
+}
+
+/// Contact events of the last step (begin / stay / end with impulse).
+pub fn World.contact_events(w: World) -> [ContactEvent] { w.solver.events.view_of() }
+
+/// Number of events dropped because the event capacity was reached.
+pub fn World.events_dropped(w: World) -> u64 { w.solver.events_dropped }
+
+/// Number of steps simulated so far.
+pub fn World.step_count(w: World) -> u64 { w.solver.step_count }
+
+/// Contacts of the last sub-step (debug and tests).
+pub fn World.contact_count(w: World) -> u64 { w.solver.contacts.len() }
+
+/// Deterministic checksum of all body states in creation-sequence order.
+/// Wrapping mix of position, rotation and velocity bits. Query only
+/// (allocates its sort buffer); used by the determinism proofs.
+@overflow(wrap)
+pub fn World.checksum(w: World) -> u64 {
+    let entries: Vec<(u64, u32)> = Vec.with_capacity(w.bodies.len())
+    for i in 0..w.bodies.slot_count() {
+        let s_opt = w.bodies.slots[i].value
+        let .Some(b) = s_opt else { continue }
+        entries.push((b.seq, std.u64.to_u32(i)))
+    }
+    let n = entries.len()
+    let i = 1u64
+    while i < n {
+        let key = entries[i]
+        let j = i
+        while j > 0u64 && entries[j - 1u64].0 > key.0 {
+            entries[j] = entries[j - 1u64]
+            j = j - 1u64
+        }
+        entries[j] = key
+        i = i + 1u64
+    }
+    let h = 14695981039346656037u64
+    for e in entries {
+        let b_opt = sp_body(w, e.1)
+        let .Some(b) = b_opt else { continue }
+        h = (h ^ b.position.x.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.position.y.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.position.z.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.rotation.x.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.rotation.y.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.rotation.z.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.rotation.w.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.linear_velocity.x.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.linear_velocity.y.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.linear_velocity.z.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.angular_velocity.x.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.angular_velocity.y.to_bits().to_u64()) * 1099511628211u64
+        h = (h ^ b.angular_velocity.z.to_bits().to_u64()) * 1099511628211u64
+    }
+    h
+}
+

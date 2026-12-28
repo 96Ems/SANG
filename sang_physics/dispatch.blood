@@ -12,9 +12,9 @@ namespace sang_physics
 //
 // Documented gaps (tracked for the box-terrain follow-up lot): box, cylinder
 // and hull vs trimesh/heightfield return an empty manifold. Static-static
-// pairs never collide. box-box goes through collide_box_box with a scratch
-// Vec, which allocates: the fixed-capacity refactor lands with the lot 4
-// solver wiring (zero-alloc step proof).
+// pairs never collide. The box-box scratch buffer is threaded from the
+// caller (dp_collide_scratch) so World.step allocates zero heap; the pub
+// collide_shapes wrapper still allocates one for direct external callers.
 // ============================================================================
 
 priv fn dp_rank(shape: Shape) -> u32 {
@@ -51,8 +51,10 @@ priv fn dp_pose_compose(parent: ShapePose, local_pos: math.Vec3, local_rot: math
     }
 }
 
-// Ordered dispatch: rank(a) <= rank(b), normal from a to b.
-priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+// Ordered dispatch: rank(a) <= rank(b), normal from a to b. The scratch
+// buffer serves the box-box clipping path (cleared per call, reserved
+// capacity never exceeded).
+priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, mut scratch: Vec<ContactPoint>) -> ShapeManifold {
     let ra = dp_rank(a_shape)
     let rb = dp_rank(b_shape)
     if ra == 0u32 {
@@ -103,7 +105,7 @@ priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape
         let Shape.Box { half_extents: ah } = a_shape else { return ShapeManifold.EMPTY }
         if rb == 2u32 {
             let Shape.Box { half_extents: bh } = b_shape else { return ShapeManifold.EMPTY }
-            let scratch: Vec<ContactPoint> = Vec.with_capacity(8u64)
+            scratch.clear()
             let m = collide_box_box(a_pose.position, a_pose.rotation, ah, b_pose.position, b_pose.rotation, bh, ColliderId.NONE, ColliderId.NONE, mut scratch)
             return ShapeManifold { points: m.points, count: m.count }
         }
@@ -116,7 +118,7 @@ priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape
 }
 
 // Expand the compound side (either or both) and merge part contacts.
-priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, mut scratch: Vec<ContactPoint>) -> ShapeManifold {
     if dp_rank(a_shape) == 5u32 {
         let Shape.Compound { compound: cid } = a_shape else { return ShapeManifold.EMPTY }
         if !store.compounds.valid(cid.slot, cid.gen) { return ShapeManifold.EMPTY }
@@ -126,7 +128,7 @@ priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shap
         let raw_count = 0u64
         for part in cs.parts {
             let pp = dp_pose_compose(a_pose, part.offset, part.rotation)
-            let m = collide_shapes(store, part.shape, pp, b_shape, b_pose)
+            let m = dp_collide_scratch(store, part.shape, pp, b_shape, b_pose, mut scratch)
             for k in 0..m.count.to_u64() {
                 if raw_count < 16u64 {
                     raw[raw_count] = m.points[k]
@@ -144,7 +146,7 @@ priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shap
     let raw_count = 0u64
     for part in cs.parts {
         let pp = dp_pose_compose(b_pose, part.offset, part.rotation)
-        let m = collide_shapes(store, a_shape, a_pose, part.shape, pp)
+        let m = dp_collide_scratch(store, a_shape, a_pose, part.shape, pp, mut scratch)
         for k in 0..m.count.to_u64() {
             if raw_count < 16u64 {
                 raw[raw_count] = m.points[k]
@@ -155,19 +157,30 @@ priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shap
     sm_reduce(raw, raw_count)
 }
 
-/// Universal contact dispatch between two shapes in world poses. Normal
-/// from A to B, mid-surface points, penetration >= 0. Empty manifold for
+/// Universal contact dispatch between two shapes in world poses, threading
+/// the caller's box-box scratch buffer (zero heap allocation). Normal from
+/// A to B, mid-surface points, penetration >= 0. Empty manifold for
 /// static-static pairs, stale ids, non-finite poses and the documented
 /// box/cylinder/hull-vs-terrain gap.
-pub fn collide_shapes(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+priv fn dp_collide_scratch(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, mut scratch: Vec<ContactPoint>) -> ShapeManifold {
     let ra = dp_rank(a_shape)
     let rb = dp_rank(b_shape)
     if ra >= 6u32 && rb >= 6u32 { return ShapeManifold.EMPTY }
     if ra == 5u32 || rb == 5u32 {
-        return dp_compound(store, a_shape, a_pose, b_shape, b_pose)
+        return dp_compound(store, a_shape, a_pose, b_shape, b_pose, mut scratch)
     }
     if ra <= rb {
-        return dp_ordered(store, a_shape, a_pose, b_shape, b_pose)
+        return dp_ordered(store, a_shape, a_pose, b_shape, b_pose, mut scratch)
     }
-    sm_flip(dp_ordered(store, b_shape, b_pose, a_shape, a_pose))
+    sm_flip(dp_ordered(store, b_shape, b_pose, a_shape, a_pose, mut scratch))
+}
+
+/// Universal contact dispatch between two shapes in world poses. Normal
+/// from A to B, mid-surface points, penetration >= 0. Empty manifold for
+/// static-static pairs, stale ids, non-finite poses and the documented
+/// box/cylinder/hull-vs-terrain gap. Allocates one small scratch Vec for
+/// the box-box path; World.step uses dp_collide_scratch instead (zero alloc).
+pub fn collide_shapes(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+    let scratch: Vec<ContactPoint> = Vec.with_capacity(8u64)
+    dp_collide_scratch(store, a_shape, a_pose, b_shape, b_pose, mut scratch)
 }

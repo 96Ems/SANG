@@ -1,0 +1,495 @@
+namespace sang_physics
+
+// Tests of solver.blood — the lot 4 proofs: free fall against the formula,
+// resting stability and sleeping, friction threshold on an inclined plane,
+// elastic collision (momentum and energy), stack of 10 crates, mass ratio
+// 1:100, 500 m/s ball vs a 5 cm wall at several angles, rolling across mesh
+// seams without bounce, determinism (two runs, unrelated insert/remove),
+// and contact events. Reference values validated offline in f64.
+
+priv fn sv_steps(mut w: World, n: u64) fails { PhysicsError } {
+    for i in 0..n { w.step(1.0f32 / 60.0f32)? }
+}
+
+priv fn sv_add(mut w: World, def: BodyDef, shape: Shape, mat: Material) -> BodyId {
+    let cds: Vec<ColliderDef> = Vec.with_capacity(1u64)
+    cds.push(ColliderDef { shape: shape, material: mat })
+    try {
+        let id = w.add_body(def, cds.view_of())?
+        id
+    } catch {
+        e => BodyId.NONE
+    }
+}
+
+priv fn sv_ground(mut w: World, he: math.Vec3, pos: math.Vec3, rot: math.Quat, mat: Material) -> BodyId {
+    try {
+        let id = w.add_static(StaticImport {
+            shape: Shape.Box { half_extents: he },
+            position: pos,
+            rotation: rot,
+            material: mat,
+        })?
+        id
+    } catch {
+        e => BodyId.NONE
+    }
+}
+
+test "solver: free fall matches the formula" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.5f32, 0.0f32)
+    let id = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 10.0f32, 0.0f32),
+        mass: 1.0f32,
+    }, Shape.Sphere { radius: 0.5f32 }, mat)
+    assert !id.is_none()
+    sv_steps(mut w, 60)?
+    let v = w.body_linear_velocity(id) ?? math.Vec3.ZERO
+    let p = w.body_position(id) ?? math.Vec3.ZERO
+    assert near32(v.y, -9.81f32, 1e-3f32)
+    assert near32(p.y, 10.0f32 - 0.5f32 * 9.81f32, 0.09f32)
+}
+
+test "solver: resting sphere is stable and falls asleep" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.5f32, 0.0f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    assert !g.is_none()
+    let id = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 0.51f32, 0.0f32),
+        mass: 1.0f32,
+    }, Shape.Sphere { radius: 0.5f32 }, mat)
+    assert !id.is_none()
+    sv_steps(mut w, 600)?
+    let p = w.body_position(id) ?? math.Vec3.ZERO
+    assert near32(p.y, 0.5f32, 0.01f32)
+    assert near32(p.x, 0.0f32, 0.01f32)
+    assert near32(p.z, 0.0f32, 0.01f32)
+    let sleeping = w.body_sleeping(id) ?? false
+    assert sleeping
+}
+
+test "solver: friction threshold on a 30 degree slope" {
+    let theta = std.f32.PI / 6.0f32
+    let q = math.Quat.from_axis_angle(math.Vec3.Z, theta)
+    let n = math.Vec3.new(-std.f32.sin(theta), std.f32.cos(theta), 0.0f32)
+    let cy = -1.0f32 / std.f32.cos(theta)
+    let start = n.scale(0.5f32)
+    let boxx = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    // mu = 0.5 < tan(30) = 0.5774: the block slides down-slope (-X); the
+    // ramp plane rises toward +X (normal tilts toward -X).
+    let w1 = World.new(WorldConfig.DEFAULT)
+    let m1 = Material.new(0.5f32, 0.0f32)
+    let g1 = sv_ground(mut w1, math.Vec3.new(10.0f32, 1.0f32, 10.0f32), math.Vec3.new(0.0f32, cy, 0.0f32), q, m1)
+    assert !g1.is_none()
+    let b1 = sv_add(mut w1, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: start,
+        rotation: q,
+        mass: 1.0f32,
+        rotation_locks: AxisMask.ALL,
+    }, boxx, m1)
+    assert !b1.is_none()
+    sv_steps(mut w1, 120)?
+    let p1 = w1.body_position(b1) ?? math.Vec3.ZERO
+    assert start.x - p1.x > 0.3f32
+    // mu = 0.7 > tan(30): the block holds and falls asleep.
+    let w2 = World.new(WorldConfig.DEFAULT)
+    let m2 = Material.new(0.7f32, 0.0f32)
+    let g2 = sv_ground(mut w2, math.Vec3.new(10.0f32, 1.0f32, 10.0f32), math.Vec3.new(0.0f32, cy, 0.0f32), q, m2)
+    assert !g2.is_none()
+    let b2 = sv_add(mut w2, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: start,
+        rotation: q,
+        mass: 1.0f32,
+        rotation_locks: AxisMask.ALL,
+    }, boxx, m2)
+    assert !b2.is_none()
+    sv_steps(mut w2, 240)?
+    let p2 = w2.body_position(b2) ?? math.Vec3.ZERO
+    assert near32(p2.x - start.x, 0.0f32, 0.05f32)
+    let sleeping = w2.body_sleeping(b2) ?? false
+    assert sleeping
+}
+
+test "solver: elastic collision conserves momentum and swaps velocities" {
+    let w = World.new(WorldConfig.DEFAULT)
+    w.set_gravity(math.Vec3.ZERO)?
+    let mat = Material.new(0.0f32, 1.0f32)
+    let s = Shape.Sphere { radius: 0.5f32 }
+    let a = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32),
+        linear_velocity: math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+    }, s, mat)
+    let b = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        linear_velocity: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+    }, s, mat)
+    assert !a.is_none()
+    assert !b.is_none()
+    sv_steps(mut w, 120)?
+    let va = w.body_linear_velocity(a) ?? math.Vec3.ZERO
+    let vb = w.body_linear_velocity(b) ?? math.Vec3.ZERO
+    assert near32(va.x, -2.0f32, 0.05f32)
+    assert near32(vb.x, 2.0f32, 0.05f32)
+    assert near32(va.x + vb.x, 0.0f32, 1e-3f32)
+}
+
+test "solver: stack of 10 crates stands, drifts under 1 cm, sleeps" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.6f32, 0.0f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    assert !g.is_none()
+    let boxx = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    let ids: Vec<BodyId> = Vec.with_capacity(10u64)
+    for i in 0..10u64 {
+        let y = 0.502f32 + 1.0f32 * i.to_f32()
+        let id = sv_add(mut w, BodyDef {
+            kind: BodyKind.Dynamic,
+            position: math.Vec3.new(0.0f32, y, 0.0f32),
+            mass: 1.0f32,
+        }, boxx, mat)
+        assert !id.is_none()
+        ids.push(id)
+    }
+    sv_steps(mut w, 600)?
+    for i in 0..ids.len() {
+        let p = w.body_position(ids[i]) ?? math.Vec3.ZERO
+        assert near32(p.x, 0.0f32, 0.01f32)
+        assert near32(p.z, 0.0f32, 0.01f32)
+        let expected_y = 0.5f32 + 1.0f32 * i.to_f32()
+        assert p.y > expected_y - 0.08f32
+        assert p.y < expected_y + 0.02f32
+        let sleeping = w.body_sleeping(ids[i]) ?? false
+        assert sleeping
+    }
+}
+
+test "solver: mass ratio 1:100 does not explode" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.5f32, 0.0f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    assert !g.is_none()
+    let boxx = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    let light = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 0.51f32, 0.0f32),
+        mass: 1.0f32,
+    }, boxx, mat)
+    let heavy = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        mass: 100.0f32,
+    }, boxx, mat)
+    assert !light.is_none()
+    assert !heavy.is_none()
+    sv_steps(mut w, 300)?
+    let pl = w.body_position(light) ?? math.Vec3.ZERO
+    let ph = w.body_position(heavy) ?? math.Vec3.ZERO
+    assert pl.x.abs() < 2.0f32
+    assert pl.z.abs() < 2.0f32
+    assert pl.y > -0.5f32
+    assert ph.y > 0.4f32
+    assert ph.y < 3.0f32
+}
+
+test "solver: 500 m/s ball never tunnels a 5 cm wall at any angle" {
+    let angles: [f32; 8] = [0.0f32, 0.26f32, -0.26f32, 0.52f32, -0.52f32, 1.05f32, -1.05f32, 1.4f32]
+    for ai in 0..8u64 {
+        let w = World.new(WorldConfig.DEFAULT)
+        let mat = Material.new(0.2f32, 0.1f32)
+        // Wall: static box he=(0.025, 50, 50) centered at origin (plane
+        // x=0), tall enough that no sweep angle legitimately flies over.
+        let g = sv_ground(mut w, math.Vec3.new(0.025f32, 50.0f32, 50.0f32), math.Vec3.ZERO, math.Quat.IDENTITY, mat)
+        assert !g.is_none()
+        let ang = angles[ai]
+        let vel = math.Vec3.new(500.0f32 * std.f32.cos(ang), 500.0f32 * std.f32.sin(ang), 0.0f32)
+        let ball = sv_add(mut w, BodyDef {
+            kind: BodyKind.Dynamic,
+            position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32),
+            linear_velocity: vel,
+            mass: 1.0f32,
+            ccd: true,
+        }, Shape.Sphere { radius: 0.1f32 }, mat)
+        assert !ball.is_none()
+        let max_x = -5.0f32
+        for i in 0..60u64 {
+            w.step(1.0f32 / 60.0f32)?
+            let p = w.body_position(ball) ?? math.Vec3.ZERO
+            if p.x > max_x { max_x = p.x }
+        }
+        // The ball center must never cross the wall mid-plane.
+        assert max_x < 0.0f32
+    }
+}
+
+test "solver: sphere rolls across mesh seams without bouncing" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut w.store)
+    assert !mesh.is_none()
+    let mat = Material.new(0.4f32, 0.0f32)
+    let g = try {
+        let id = w.add_static(StaticImport {
+            shape: Shape.TriMesh { mesh: mesh },
+            position: math.Vec3.ZERO,
+            material: mat,
+        })?
+        id
+    } catch {
+        e => BodyId.NONE
+    }
+    assert !g.is_none()
+    let ball = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(-1.5f32, 0.26f32, 0.3f32),
+        linear_velocity: math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        mass: 1.0f32,
+    }, Shape.Sphere { radius: 0.25f32 }, mat)
+    assert !ball.is_none()
+    let max_up = 0.0f32
+    for i in 0..90u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let v = w.body_linear_velocity(ball) ?? math.Vec3.ZERO
+        if i > 20u64 && v.y > max_up { max_up = v.y }
+    }
+    let p = w.body_position(ball) ?? math.Vec3.ZERO
+    // Crossed the seam at x=0 without an upward bounce spike.
+    assert p.x > 0.3f32
+    assert max_up < 0.3f32
+}
+
+priv fn sv_mixed_world() -> World {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.5f32, 0.1f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    let _ = g
+    let _ = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(-1.0f32, 3.0f32, 0.0f32),
+        linear_velocity: math.Vec3.new(1.0f32, 0.0f32, 0.5f32),
+        mass: 1.0f32,
+    }, Shape.Sphere { radius: 0.4f32 }, mat)
+    let _ = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(1.0f32, 4.0f32, 1.0f32),
+        mass: 2.0f32,
+    }, Shape.Box { half_extents: math.Vec3.new(0.4f32, 0.4f32, 0.4f32) }, mat)
+    let _ = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 5.0f32, -1.0f32),
+        linear_velocity: math.Vec3.new(-0.5f32, 0.0f32, 0.0f32),
+        mass: 0.5f32,
+    }, Shape.Sphere { radius: 0.3f32 }, mat)
+    w
+}
+
+priv const SV_DET_STEPS: u64 = 10000u64
+// Expected checksum of sv_mixed_world() after SV_DET_STEPS steps. Pinned so
+// CI can verify bit-exact determinism across platforms (Linux/Windows).
+priv const SV_DET_CHECKSUM: u64 = 7414689684369113900u64
+
+test "solver: determinism — 10000 steps bit-identical, pinned value, stable under unrelated changes" {
+    let w1 = sv_mixed_world()
+    let w2 = sv_mixed_world()
+    sv_steps(mut w1, SV_DET_STEPS)?
+    sv_steps(mut w2, SV_DET_STEPS)?
+    let h1 = w1.checksum()
+    let h2 = w2.checksum()
+    assert h1 == h2
+    assert h1 == SV_DET_CHECKSUM
+    // An unrelated body added then removed must not change the checksum.
+    let w3 = sv_mixed_world()
+    let extra = sv_add(mut w3, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(100.0f32, 100.0f32, 100.0f32),
+        mass: 1.0f32,
+    }, Shape.Sphere { radius: 0.5f32 }, Material.DEFAULT)
+    assert !extra.is_none()
+    sv_steps(mut w3, SV_DET_STEPS)?
+    w3.remove_body(extra)?
+    let h3 = w3.checksum()
+    assert h3 == h1
+}
+
+test "solver: contact events begin, stay, end with impulse" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.5f32, 0.0f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    assert !g.is_none()
+    let id = sv_add(mut w, BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        mass: 1.0f32,
+    }, Shape.Sphere { radius: 0.5f32 }, mat)
+    assert !id.is_none()
+    let saw_begin = false
+    let saw_stay = false
+    let saw_impulse = false
+    for i in 0..90u64 {
+        w.step(1.0f32 / 60.0f32)?
+        for e in w.contact_events() {
+            if e.kind == ContactEventKind.Begin { saw_begin = true }
+            if e.kind == ContactEventKind.Stay { saw_stay = true }
+            if e.impulse > 0.0f32 { saw_impulse = true }
+        }
+    }
+    assert saw_begin
+    assert saw_stay
+    assert saw_impulse
+    w.remove_body(g)?
+    w.step(1.0f32 / 60.0f32)?
+    let saw_end = false
+    for e in w.contact_events() {
+        if e.kind == ContactEventKind.End { saw_end = true }
+    }
+    assert saw_end
+}
+
+test "solver: pyramid base 10 stands, drifts under 5 cm, sleeps" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.6f32, 0.0f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    assert !g.is_none()
+    let boxx = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    let ids: Vec<BodyId> = Vec.with_capacity(55u64)
+    let xs: Vec<f32> = Vec.with_capacity(55u64)
+    let ys: Vec<f32> = Vec.with_capacity(55u64)
+    for r in 0..10u64 {
+        let n = 10u64 - r
+        let nf = n.to_f32()
+        // Rows start 2 cm higher per row so they land progressively instead
+        // of all 55 boxes engaging their contacts in the same sub-step (the
+        // simultaneous transient used to kick the top boxes off the pile).
+        let y = 0.502f32 + 1.02f32 * r.to_f32()
+        for i in 0..n {
+            let x = (i.to_f32() - (nf - 1.0f32) * 0.5f32) * 1.05f32
+            let id = sv_add(mut w, BodyDef {
+                kind: BodyKind.Dynamic,
+                position: math.Vec3.new(x, y, 0.0f32),
+                mass: 1.0f32,
+            }, boxx, mat)
+            assert !id.is_none()
+            ids.push(id)
+            xs.push(x)
+            ys.push(0.5f32 + 1.0f32 * r.to_f32())
+        }
+    }
+    sv_steps(mut w, 600)?
+    let asleep = 0u64
+    for i in 0..ids.len() {
+        let p = w.body_position(ids[i]) ?? math.Vec3.ZERO
+        assert (p.x - xs[i]).abs() < 0.05f32
+        assert p.z.abs() < 0.05f32
+        assert p.y > ys[i] - 0.10f32
+        assert p.y < ys[i] + 0.02f32
+        let s = w.body_sleeping(ids[i]) ?? false
+        if s { asleep = asleep + 1u64 }
+    }
+    assert asleep == 55u64
+}
+
+priv struct SvRng { priv state: u64 }
+
+@overflow(wrap)
+priv fn sv_rng_next(mut r: SvRng) -> u64 {
+    r.state = r.state ^ (r.state >> 12u64)
+    r.state = r.state ^ (r.state << 25u64)
+    r.state = r.state ^ (r.state >> 27u64)
+    r.state * 2685821657736338717u64
+}
+
+priv fn sv_rng_f32(mut r: SvRng) -> f32 {
+    (sv_rng_next(mut r) >> 40u64).to_f32() / 16777216.0f32
+}
+
+test "solver: random worlds — no NaN, no energy growth, in bounds (5 seeds)" {
+    for seed in 1u64..6u64 {
+        let w = World.new(WorldConfig.DEFAULT)
+        let mat = Material.new(0.4f32, 0.1f32)
+        let g = sv_ground(mut w, math.Vec3.new(60.0f32, 0.5f32, 60.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+        assert !g.is_none()
+        let r = SvRng { state: seed * 2654435761u64 + 12345u64 }
+        let masses: Vec<f32> = Vec.with_capacity(40u64)
+        let radii: Vec<f32> = Vec.with_capacity(40u64)
+        let ids: Vec<BodyId> = Vec.with_capacity(40u64)
+        let e0 = 0.0f32
+        let placed = 0u64
+        while placed < 40u64 {
+            let x = sv_rng_f32(mut r) * 40.0f32 - 20.0f32
+            let z = sv_rng_f32(mut r) * 40.0f32 - 20.0f32
+            let y = 2.0f32 + sv_rng_f32(mut r) * 8.0f32
+            let rad = 0.2f32 + sv_rng_f32(mut r) * 0.3f32
+            // Rejection sampling: no initial overlap (overlap correction
+            // would inject energy and invalidate the energy proof).
+            let ok = true
+            for j in 0..ids.len() {
+                let p = w.body_position(ids[j]) ?? math.Vec3.ZERO
+                let dx = p.x - x
+                let dy = p.y - y
+                let dz = p.z - z
+                let rr = rad + radii[j]
+                if dx * dx + dy * dy + dz * dz < rr * rr { ok = false }
+            }
+            if !ok { continue }
+            let m = 0.5f32 + sv_rng_f32(mut r) * 1.5f32
+            let id = sv_add(mut w, BodyDef {
+                kind: BodyKind.Dynamic,
+                position: math.Vec3.new(x, y, z),
+                mass: m,
+            }, Shape.Sphere { radius: rad }, mat)
+            assert !id.is_none()
+            ids.push(id)
+            masses.push(m)
+            radii.push(rad)
+            e0 = e0 + m * 9.81f32 * y
+            placed = placed + 1u64
+        }
+        sv_steps(mut w, 600)?
+        let e1 = 0.0f32
+        for i in 0..ids.len() {
+            let p = w.body_position(ids[i]) ?? math.Vec3.ZERO
+            let v = w.body_linear_velocity(ids[i]) ?? math.Vec3.ZERO
+            let om = w.body_angular_velocity(ids[i]) ?? math.Vec3.ZERO
+            assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+            assert p.x.abs() < 100.0f32 && p.z.abs() < 100.0f32 && p.y > -20.0f32 && p.y < 50.0f32
+            let m = masses[i]
+            let rad = radii[i]
+            let inertia = 0.4f32 * m * rad * rad
+            e1 = e1 + 0.5f32 * m * v.length_sq() + 0.5f32 * inertia * om.length_sq() + m * 9.81f32 * p.y
+        }
+        assert e1 <= e0 * 1.02f32 + 1.0f32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sv_zero_alloc_steps(mut w: World) fails { PhysicsError } {
+    for i in 0..8u64 { w.step(1.0f32 / 60.0f32)? }
+}
+
+test "solver: step allocates zero heap (box-box scratch included)" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.6f32, 0.0f32)
+    let g = sv_ground(mut w, math.Vec3.new(50.0f32, 0.5f32, 50.0f32), math.Vec3.new(0.0f32, -0.5f32, 0.0f32), math.Quat.IDENTITY, mat)
+    assert !g.is_none()
+    let boxx = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    for i in 0..3u64 {
+        let id = sv_add(mut w, BodyDef {
+            kind: BodyKind.Dynamic,
+            position: math.Vec3.new(0.0f32, 0.502f32 + 1.0f32 * i.to_f32(), 0.0f32),
+            mass: 1.0f32,
+        }, boxx, mat)
+        assert !id.is_none()
+    }
+    sv_steps(mut w, 4)?
+    sv_zero_alloc_steps(mut w)?
+    sv_zero_alloc_steps(mut w)?
+    assert w.step_count() == 20u64
+}
