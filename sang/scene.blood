@@ -1,0 +1,1128 @@
+namespace sang
+
+// ============================================================================
+// sang::scene — SANG scene text format (version 1): data model, parser,
+// canonical writer, value helpers and id lookup. Pure and GPU-free.
+//
+// One source of truth for humans, agents and the visual editor: one entity
+// per block, comments preserved, stable order, shortest f32 round-trip
+// numbers. See docs/SCENES.md for the grammar and rules.
+// ============================================================================
+
+/// 1-based source position of a block or property.
+@derive(Copy, Eq)
+pub struct ScenePos {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Typed value of a scene property.
+pub enum SceneValue {
+    Float(f32)
+    Bool(bool)
+    Ident(str)
+    Text(str)
+    ColorHex(str)
+    Tuple(Vec<f32>)
+    List(Vec<SceneValue>)
+}
+
+/// One key = value property line, with its attached comments.
+pub struct SceneProp {
+    pub key: str
+    pub value: SceneValue
+    pub comments: Vec<str>
+    pub trailing: str
+    pub pos: ScenePos
+}
+
+/// Block kinds of scene format 1.
+@derive(Copy, Eq, Show)
+pub enum SceneKind {
+    Ambient
+    World
+    Model
+    Prefab
+    Instance
+    Group
+    Light
+    Camera
+    Collider
+    Marker
+    Water
+    Basin
+    Halo
+    Exception
+    Terrain
+    Row
+    Overrides
+    Material
+    Ground
+    Shape
+    Puddle
+    EnvCard
+    Properties
+}
+
+/// One block of the scene (top level or nested prefab/properties block).
+pub struct SceneBlock {
+    pub kind: SceneKind
+    pub id: str
+    pub props: Vec<SceneProp>
+    pub children: Vec<SceneBlock>
+    pub comments: Vec<str>
+    pub trailing: str
+    pub end_comments: Vec<str>
+    pub pos: ScenePos
+}
+
+/// Parsed scene document. Canonical output is scene_write(doc).
+pub struct SceneDoc {
+    pub format: u64
+    pub format_comments: Vec<str>
+    pub format_trailing: str
+    pub blocks: Vec<SceneBlock>
+    pub trailing_comments: Vec<str>
+}
+
+/// Diagnostics shared by parser and scene check.
+pub struct SceneDiagnostic {
+    pub line: u64
+    pub col: u64
+    pub rule: str
+    pub level: str
+    pub target: str
+    pub message: str
+    pub remedy: str
+    pub fix: Vec<SceneOp>
+}
+
+/// Parse or I/O error with file:line:col, cause and remedy.
+@derive(Show)
+pub struct SceneError {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub kind: str
+    pub message: str
+    pub remedy: str
+}
+
+pub const SCENE_FORMAT_VERSION: u64 = 1u64
+
+pub fn scene_kind_name(kind: SceneKind) -> str {
+    match kind {
+        .Ambient => "ambient",
+        .World => "world",
+        .Model => "model",
+        .Prefab => "prefab",
+        .Instance => "instance",
+        .Group => "group",
+        .Light => "light",
+        .Camera => "camera",
+        .Collider => "collider",
+        .Marker => "marker",
+        .Water => "water",
+        .Basin => "basin",
+        .Halo => "halo",
+        .Exception => "exception",
+        .Terrain => "terrain",
+        .Row => "row",
+        .Overrides => "overrides",
+        .Material => "material",
+        .Ground => "ground",
+        .Shape => "shape",
+        .Puddle => "puddle",
+        .EnvCard => "env_card",
+        .Properties => "properties",
+    }
+}
+
+/// Public lookup of a block kind by its file name.
+pub fn scene_kind_parse(name: str) -> Option<SceneKind> {
+    scene_kind_from_name(name)
+}
+
+fn scene_kind_from_name(name: str) -> Option<SceneKind> {
+    if name == "ambient" { return Option.Some { value: .Ambient } }
+    if name == "world" { return Option.Some { value: .World } }
+    if name == "model" { return Option.Some { value: .Model } }
+    if name == "prefab" { return Option.Some { value: .Prefab } }
+    if name == "instance" { return Option.Some { value: .Instance } }
+    if name == "group" { return Option.Some { value: .Group } }
+    if name == "light" { return Option.Some { value: .Light } }
+    if name == "camera" { return Option.Some { value: .Camera } }
+    if name == "collider" { return Option.Some { value: .Collider } }
+    if name == "marker" { return Option.Some { value: .Marker } }
+    if name == "water" { return Option.Some { value: .Water } }
+    if name == "basin" { return Option.Some { value: .Basin } }
+    if name == "halo" { return Option.Some { value: .Halo } }
+    if name == "exception" { return Option.Some { value: .Exception } }
+    if name == "terrain" { return Option.Some { value: .Terrain } }
+    if name == "row" { return Option.Some { value: .Row } }
+    if name == "overrides" { return Option.Some { value: .Overrides } }
+    if name == "material" { return Option.Some { value: .Material } }
+    if name == "ground" { return Option.Some { value: .Ground } }
+    if name == "shape" { return Option.Some { value: .Shape } }
+    if name == "puddle" { return Option.Some { value: .Puddle } }
+    if name == "env_card" { return Option.Some { value: .EnvCard } }
+    if name == "properties" { return Option.Some { value: .Properties } }
+    Option.None
+}
+
+/// Whether s is a valid scene identifier ([A-Za-z_][A-Za-z0-9_-]*).
+pub fn scene_ident_valid(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = if i == 0u64 {
+            (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        } else {
+            (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        }
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+
+/// Converts #rrggbb (sRGB) to a linear RGB triple (SANG colour convention).
+pub fn scene_hex_linear(text: str) -> Option<math.Vec3> {
+    let hex = scene_hex_digits(text)
+    if hex.len() != 6u64 { return Option.None }
+    let r = scene_hex_byte(hex, 0u64) ?? 0u8
+    let g = scene_hex_byte(hex, 2u64) ?? 0u8
+    let b = scene_hex_byte(hex, 4u64) ?? 0u8
+    Option.Some { value: math.Vec3.new(scene_srgb_to_linear(r), scene_srgb_to_linear(g), scene_srgb_to_linear(b)) }
+}
+
+fn scene_hex_digits(text: str) -> str {
+    if text.len() != 7u64 || text.byte(0u64) != 35u8 { return "" }
+    text[1u64..7u64].clone()
+}
+
+fn scene_hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i32() + 10i32 }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+fn scene_hex_byte(hex: str, at: u64) -> Option<u8> {
+    if at + 2u64 > hex.len() { return Option.None }
+    let hi = scene_hex_nibble(hex.byte(at))
+    let lo = scene_hex_nibble(hex.byte(at + 1u64))
+    if hi < 0i32 || lo < 0i32 { return Option.None }
+    Option.Some { value: (hi * 16i32 + lo).to_u8() }
+}
+
+fn scene_hex_valid(text: str) -> bool {
+    if text.len() != 7u64 || text.byte(0u64) != 35u8 { return false }
+    let i = 1u64
+    while i < 7u64 {
+        if scene_hex_nibble(text.byte(i)) < 0i32 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn scene_srgb_to_linear(c: u8) -> f32 {
+    let s = c.to_f32() / 255.0f32
+    if s <= 0.04045f32 { return s / 12.92f32 }
+    std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32)
+}
+
+/// Whether s is a valid property key: identifiers separated by single dots
+/// (dotted keys are used by prefab override lines: child.property).
+pub fn scene_key_valid(s: str) -> bool {
+    if s.is_empty() { return false }
+    let seg_start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 46u8 {
+            if i == seg_start { return false }
+            let seg = s[seg_start..i]
+            if !scene_ident_valid(seg) { return false }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start >= s.len() { return false }
+    scene_ident_valid(s[seg_start..s.len()])
+}
+
+fn scene_err(line: u64, col: u64, kind: str, message: str, remedy: str) -> SceneError {
+    SceneError { file: "", line: line, col: col, kind: kind.clone(), message: message.clone(), remedy: remedy.clone() }
+}
+
+/// Formats a diagnostic as file:line:col: level [rule]: message (fix: ...).
+pub fn scene_diagnostic_line(file: str, d: SceneDiagnostic) -> str {
+    let name = if file.is_empty() { "<scene>" } else { file }
+    let out: str = ""
+    out.push(name)
+    out.push(":")
+    out.push("${d.line}")
+    out.push(":")
+    out.push("${d.col}")
+    out.push(": ")
+    out.push(d.level)
+    out.push(" [")
+    out.push(d.rule)
+    out.push("]: ")
+    out.push(d.message)
+    if !d.remedy.is_empty() {
+        out.push(" (fix: ")
+        out.push(d.remedy)
+        out.push(")")
+    }
+    out
+}
+
+/// Formats an error with file:line:col: kind: message (fix: remedy).
+pub fn scene_error_format(err: SceneError, fallback_file: str) -> str {
+    let name = if !err.file.is_empty() { err.file } else if !fallback_file.is_empty() { fallback_file } else { "<scene>" }
+    let out: str = ""
+    out.push(name)
+    out.push(":")
+    out.push("${err.line}")
+    out.push(":")
+    out.push("${err.col}")
+    out.push(": ")
+    out.push(err.kind)
+    out.push(": ")
+    out.push(err.message)
+    if !err.remedy.is_empty() {
+        out.push(" (fix: ")
+        out.push(err.remedy)
+        out.push(")")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+// ---------------------------------------------------------------------------
+
+fn scene_prop_index(block: SceneBlock, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < block.props.len() {
+        if block.props[i].key == key { return Option.Some { value: i } }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// First property with key in block, if any.
+pub fn scene_prop(block: SceneBlock, key: str) -> Option<SceneValue> {
+    let found = scene_prop_index(block, key)
+    if found is .Some(i) {
+        return Option.Some { value: block.props[i].value.clone() }
+    }
+    Option.None
+}
+
+/// Float property, or None if absent or not a float.
+pub fn scene_get_f32(block: SceneBlock, key: str) -> Option<f32> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Float(x)) => Option.Some { value: x },
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// Bool property, or None if absent or not a bool.
+pub fn scene_get_bool(block: SceneBlock, key: str) -> Option<bool> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Bool(x)) => Option.Some { value: x },
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// Quoted text property (paths, clips, reasons), or None.
+pub fn scene_get_text(block: SceneBlock, key: str) -> Option<str> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Text(x)) => Option.Some { value: x },
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// Bare identifier property (kinds, enums), or None.
+pub fn scene_get_ident(block: SceneBlock, key: str) -> Option<str> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Ident(x)) => Option.Some { value: x },
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// Tuple property (2 or more floats).
+pub fn scene_get_tuple(block: SceneBlock, key: str) -> Option<Vec<f32>> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Tuple(xs)) => Option.Some { value: xs },
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// 3-component tuple property.
+pub fn scene_get_vec3(block: SceneBlock, key: str) -> Option<math.Vec3> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Tuple(xs)) => {
+            if xs.len() == 3u64 { Option.Some { value: math.Vec3.new(xs[0u64], xs[1u64], xs[2u64]) } } else { Option.None }
+        },
+        .Some(.ColorHex(hex)) => scene_hex_linear(hex),
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// 2-component tuple property.
+pub fn scene_get_vec2(block: SceneBlock, key: str) -> Option<math.Vec2> {
+    let t = scene_get_tuple(block, key)
+    match t {
+        .Some(xs) => {
+            if xs.len() == 2u64 { Option.Some { value: math.Vec2.new(xs[0u64], xs[1u64]) } } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+/// List property of identifiers (e.g. group members).
+pub fn scene_get_idents(block: SceneBlock, key: str) -> Option<Vec<str>> {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.List(items)) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for it in items {
+                match it {
+                    .Ident(x) => out.push(x.clone()),
+                    _ => return Option.None,
+                }
+            }
+            Option.Some { value: out }
+        },
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+/// Finds a named top-level block by id.
+pub fn scene_find(doc: SceneDoc, id: str) -> Option<SceneBlock> {
+    for b in doc.blocks {
+        if b.id == id && !b.id.is_empty() {
+            return Option.Some { value: b.clone() }
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Value parsing (one line, recursive)
+// ---------------------------------------------------------------------------
+
+struct SceneValParser {
+    text: str
+    at: u64
+    line: u64
+    col0: u64
+}
+
+fn scene_val_err(p: SceneValParser, message: str, remedy: str) -> SceneError {
+    let col = p.col0 + p.at
+    scene_err(p.line, col, "syntax", message, remedy)
+}
+
+fn scene_val_skip_ws(mut p: SceneValParser) {
+    while p.at < p.text.len() {
+        let b = p.text.byte(p.at)
+        if b == 32u8 || b == 9u8 { p.at += 1u64 } else { break }
+    }
+}
+
+fn scene_val_peek(p: SceneValParser) -> u8 {
+    if p.at < p.text.len() { p.text.byte(p.at) } else { 0u8 }
+}
+
+fn scene_val_parse(mut p: SceneValParser) -> SceneValue fails { SceneError } {
+    scene_val_skip_ws(mut p)
+    let b = scene_val_peek(p)
+    if p.at >= p.text.len() {
+        fail scene_val_err(p, "missing value", "write a value after '=' (number, string, ident, tuple or list)")
+    }
+    if b == 35u8 {
+        let start = p.at
+        p.at += 1u64
+        while p.at < p.text.len() {
+            let c = p.text.byte(p.at)
+            if (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8) { p.at += 1u64 } else { break }
+        }
+        let token = p.text[start..p.at]
+        if !scene_hex_valid(token.clone()) {
+            fail scene_val_err(p, "invalid colour '${token}'", "write a sRGB colour #rrggbb (6 hexadecimal digits), or a linear (r, g, b) tuple")
+        }
+        let next = if p.at < p.text.len() { p.text.byte(p.at) } else { 0u8 }
+        if !(p.at >= p.text.len() || next == 32u8 || next == 9u8 || next == 44u8 || next == 41u8 || next == 93u8) {
+            fail scene_val_err(p, "invalid colour '${token}'", "write a sRGB colour #rrggbb (6 hexadecimal digits), or a linear (r, g, b) tuple")
+        }
+        return SceneValue.ColorHex(token.clone())
+    }
+    if b == 34u8 {
+        return scene_val_parse_string(mut p)?
+    }
+    if b == 40u8 {
+        return scene_val_parse_tuple(mut p)?
+    }
+    if b == 91u8 {
+        return scene_val_parse_list(mut p)?
+    }
+    let start = p.at
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        if c == 32u8 || c == 9u8 || c == 44u8 || c == 41u8 || c == 93u8 { break }
+        p.at += 1u64
+    }
+    let tok = p.text[start..p.at]
+    if tok.is_empty() {
+        fail scene_val_err(p, "empty value", "write a number, true/false, identifier, quoted string, tuple or list")
+    }
+    if tok == "true" { return SceneValue.Bool(true) }
+    if tok == "false" { return SceneValue.Bool(false) }
+    let first = tok.byte(0u64)
+    let numeric = (first >= 48u8 && first <= 57u8) || first == 45u8 || first == 43u8 || first == 46u8
+    if numeric {
+        let parsed: f64 = try { std.num.parse_f64(tok)? } catch {
+            std.Malformed { .. } => fail scene_val_err(p, "invalid number '${tok}'", "write a decimal number such as -1.5 or 42.0"),
+        }
+        let x = parsed.to_f32()
+        if !std.f32.is_finite(x) {
+            fail scene_val_err(p, "number out of range '${tok}'", "use a finite 32-bit float value")
+        }
+        return SceneValue.Float(x)
+    }
+    if !scene_ident_valid(tok) {
+        fail scene_val_err(p, "invalid value '${tok}'", "quote text with double quotes, or write a valid identifier")
+    }
+    SceneValue.Ident(tok.clone())
+}
+
+fn scene_val_parse_string(mut p: SceneValParser) -> SceneValue fails { SceneError } {
+    p.at += 1u64
+    let out: str = ""
+    let raw_start = p.at
+    let closed = false
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        if c == 34u8 {
+            if p.at > raw_start { out.push(p.text[raw_start..p.at]) }
+            p.at += 1u64
+            closed = true
+            break
+        }
+        if c == 92u8 {
+            if p.at > raw_start { out.push(p.text[raw_start..p.at]) }
+            p.at += 1u64
+            if p.at >= p.text.len() {
+                fail scene_val_err(p, "unterminated escape in string", "close the string with a double quote")
+            }
+            let e = p.text.byte(p.at)
+            p.at += 1u64
+            if e == 110u8 { out.push("\n") } else if e == 116u8 { out.push("\t") } else if e == 114u8 { out.push("\r") } else if e == 34u8 { out.push("\"") } else if e == 92u8 { out.push("\\") } else {
+                fail scene_val_err(p, "unknown string escape", "use \\n, \\t, \\r, \\\" or \\\\")
+            }
+            raw_start = p.at
+            continue
+        }
+        if c == 10u8 || c == 13u8 {
+            fail scene_val_err(p, "newline inside string", "keep a string on one line; use \\n for a line break")
+        }
+        p.at += 1u64
+    }
+    if !closed {
+        fail scene_val_err(p, "unterminated string", "close the string with a double quote")
+    }
+    SceneValue.Text(out)
+}
+
+fn scene_val_parse_number_item(mut p: SceneValParser, closer: u8) -> f32 fails { SceneError } {
+    scene_val_skip_ws(mut p)
+    let start = p.at
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        if c == 32u8 || c == 9u8 || c == 44u8 || c == closer || c == 41u8 || c == 93u8 { break }
+        p.at += 1u64
+    }
+    let tok = p.text[start..p.at]
+    if tok.is_empty() {
+        fail scene_val_err(p, "missing number in tuple", "write comma-separated numbers such as (-1.0, 0.0, 2.0)")
+    }
+    let parsed: f64 = try { std.num.parse_f64(tok)? } catch {
+        std.Malformed { .. } => fail scene_val_err(p, "invalid number '${tok}' in tuple", "write only numbers separated by commas"),
+    }
+    let x = parsed.to_f32()
+    if !std.f32.is_finite(x) {
+        fail scene_val_err(p, "number out of range '${tok}'", "use a finite 32-bit float value")
+    }
+    x
+}
+
+fn scene_val_parse_tuple(mut p: SceneValParser) -> SceneValue fails { SceneError } {
+    p.at += 1u64
+    let items: Vec<f32> = []
+    let expect_value = true
+    let done = false
+    while !done {
+        scene_val_skip_ws(mut p)
+        if p.at >= p.text.len() {
+            fail scene_val_err(p, "unterminated tuple", "close the tuple with ')'")
+        }
+        if scene_val_peek(p) == 41u8 {
+            p.at += 1u64
+            done = true
+            break
+        }
+        if !expect_value {
+            if scene_val_peek(p) != 44u8 {
+                fail scene_val_err(p, "expected ',' in tuple", "separate tuple components with commas")
+            }
+            p.at += 1u64
+        }
+        let x = scene_val_parse_number_item(mut p, 41u8)?
+        items.push(x)
+        expect_value = false
+    }
+    if items.len() == 0u64 {
+        fail scene_val_err(p, "empty tuple", "write at least two numbers such as (1.0, 2.0)")
+    }
+    SceneValue.Tuple(items)
+}
+
+fn scene_val_parse_list(mut p: SceneValParser) -> SceneValue fails { SceneError } {
+    p.at += 1u64
+    let items: Vec<SceneValue> = []
+    let expect_value = true
+    let done = false
+    while !done {
+        scene_val_skip_ws(mut p)
+        if p.at >= p.text.len() {
+            fail scene_val_err(p, "unterminated list", "close the list with ']'")
+        }
+        if scene_val_peek(p) == 93u8 {
+            p.at += 1u64
+            done = true
+            break
+        }
+        if !expect_value {
+            if scene_val_peek(p) != 44u8 {
+                fail scene_val_err(p, "expected ',' in list", "separate list items with commas")
+            }
+            p.at += 1u64
+            scene_val_skip_ws(mut p)
+        }
+        if scene_val_peek(p) == 93u8 {
+            fail scene_val_err(p, "missing list item", "remove the trailing comma or add an item")
+        }
+        let item = scene_val_parse(mut p)?
+        items.push(move item)
+        expect_value = false
+    }
+    SceneValue.List(items)
+}
+
+fn scene_val_parse_full(text: str, line: u64, col0: u64) -> SceneValue fails { SceneError } {
+    let p = SceneValParser { text: text.clone(), at: 0u64, line: line, col0: col0 }
+    let v = scene_val_parse(mut p)?
+    scene_val_skip_ws(mut p)
+    if p.at < p.text.len() {
+        fail scene_val_err(p, "trailing text after value", "one value per property line")
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Line scanning helpers
+// ---------------------------------------------------------------------------
+
+/// Splits a line into trimmed code and its trailing comment (#...), honoring strings.
+fn scene_split_comment(line: str) -> (str, str) {
+    let in_string = false
+    let escaped = false
+    let i = 0u64
+    let last_nonspace = 0u8
+    while i < line.len() {
+        let c = line.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == 34u8 {
+                in_string = false
+            }
+        } else {
+            if c == 34u8 {
+                in_string = true
+            } else if c == 35u8 {
+                if last_nonspace == 61u8 {
+                    let is_hex_value = i + 7u64 <= line.len() && scene_hex_valid(line[i..i + 7u64].clone())
+                    if is_hex_value {
+                        let after = if i + 7u64 < line.len() { line.byte(i + 7u64) } else { 0u8 }
+                        if i + 7u64 == line.len() || after == 32u8 || after == 9u8 || after == 35u8 {
+                            last_nonspace = 0u8
+                            i += 7u64
+                            continue
+                        }
+                    }
+                    last_nonspace = c
+                    i += 1u64
+                    continue
+                }
+                let code = line[0u64..i].trim()
+                let comment = line[i..line.len()].trim()
+                return (code, comment)
+            }
+            if c != 32u8 && c != 9u8 { last_nonspace = c }
+        }
+        i += 1u64
+    }
+    (line.trim(), "")
+}
+
+fn scene_find_byte(s: str, want: u8) -> u64 {
+    let in_string = false
+    let escaped = false
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_string {
+            if escaped { escaped = false } else if c == 92u8 { escaped = true } else if c == 34u8 { in_string = false }
+        } else {
+            if c == 34u8 { in_string = true } else if c == want { return i }
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+fn scene_strip_line_end(line: str) -> str {
+    if line.ends_with("\r") && line.len() > 0u64 {
+        return line[0u64..line.len() - 1u64].clone()
+    }
+    line.clone()
+}
+
+fn scene_leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 32u8 { i += 1u64 } else if c == 9u8 { i += 4u64 } else { break }
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+struct SceneParser {
+    lines: Vec<str>
+    at: u64
+}
+
+fn scene_parse_block_header(code: str, line: u64, col0: u64) -> (SceneKind, str) fails { SceneError } {
+    let brace = scene_find_byte(code, 123u8)
+    if brace >= code.len() {
+        fail scene_err(line, col0, "syntax", "expected '{' at the end of a block header", "write '<kind> <id> {' (or '<kind> {' for ambient, world and properties)")
+    }
+    let tail = code[brace + 1u64..code.len()].trim()
+    if !tail.is_empty() {
+        fail scene_err(line, col0 + brace + 1u64, "syntax", "text after '{' on a block header", "put properties on their own lines inside the block")
+    }
+    let head = code[0u64..brace].trim()
+    let parts = head.split(" ")
+    let toks: Vec<str> = []
+    for part in parts {
+        let t = part.trim()
+        if !t.is_empty() { toks.push(t.clone()) }
+    }
+    if toks.len() == 0u64 {
+        fail scene_err(line, col0, "syntax", "missing block kind", "write a block kind before '{'")
+    }
+    let kind_opt = scene_kind_from_name(toks[0u64])
+    let kind = match kind_opt {
+        .Some(k) => k,
+        .None => fail scene_err(line, col0, "syntax", "unknown block kind '${toks[0u64]}'", "use ambient, world, model, prefab, instance, group, light, camera, collider, marker, water, basin, halo, exception, terrain, row, material, ground, shape, puddle, env_card or properties"),
+    }
+    let needs_id = match kind {
+        .Ambient => false,
+        .World => false,
+        .Properties => false,
+        .Model => true,
+        .Prefab => true,
+        .Instance => true,
+        .Group => true,
+        .Light => true,
+        .Camera => true,
+        .Collider => true,
+        .Marker => true,
+        .Water => true,
+        .Basin => true,
+        .Halo => true,
+        .Exception => true,
+        .Terrain => true,
+        .Row => true,
+        .Overrides => false,
+        .Material => true,
+        .Ground => true,
+        .Shape => true,
+        .Puddle => true,
+        .EnvCard => true,
+    }
+    if needs_id {
+        if toks.len() != 2u64 {
+            fail scene_err(line, col0, "syntax", "block '${toks[0u64]}' needs exactly one identifier", "write '${toks[0u64]} <id> {'")
+        }
+        if !scene_ident_valid(toks[1u64]) {
+            fail scene_err(line, col0, "syntax", "invalid identifier '${toks[1u64]}'", "use letters, digits, '_' or '-', starting with a letter or '_'")
+        }
+        (kind, toks[1u64].clone())
+    } else {
+        if toks.len() != 1u64 {
+            fail scene_err(line, col0, "syntax", "block '${toks[0u64]}' takes no identifier", "write '${toks[0u64]} {'")
+        }
+        (kind, "")
+    }
+}
+
+fn scene_parse_prop_line(code: str, line: u64, col0: u64) -> SceneProp fails { SceneError } {
+    let eq = scene_find_byte(code, 61u8)
+    if eq >= code.len() {
+        fail scene_err(line, col0, "syntax", "expected 'key = value'", "write one 'key = value' property per line")
+    }
+    let key = code[0u64..eq].trim()
+    if !scene_key_valid(key) {
+        fail scene_err(line, col0, "syntax", "invalid property key '${key}'", "use letters, digits, '_' or '-', starting with a letter or '_' (dots only in overrides: child.property)")
+    }
+    let val_text = code[eq + 1u64..code.len()].trim()
+    let val_col = col0 + eq + 2u64
+    let value = scene_val_parse_full(val_text, line, val_col)?
+    SceneProp { key: key.clone(), value: value, comments: [], trailing: "", pos: ScenePos { line: line, col: col0 } }
+}
+
+fn scene_parse_block(mut p: SceneParser, kind: SceneKind, id: str, comments: Vec<str>, trailing: str, pos: ScenePos, depth: u64) -> SceneBlock fails { SceneError } {
+    if depth > 8u64 {
+        fail scene_err(pos.line, pos.col, "syntax", "blocks nested too deeply", "flatten the scene; only prefab entities and properties nest one level")
+    }
+    let props: Vec<SceneProp> = []
+    let children: Vec<SceneBlock> = []
+    let pending: Vec<str> = []
+    while p.at < p.lines.len() {
+        let line_no = p.at + 1u64
+        let raw = p.lines[p.at]
+        p.at += 1u64
+        let col0 = scene_leading_spaces(raw) + 1u64
+        let (code, comment) = scene_split_comment(raw)
+        if code.is_empty() {
+            if !comment.is_empty() { pending.push(comment) }
+            continue
+        }
+        if code == "}" {
+            if !comment.is_empty() { pending.push(comment) }
+            return SceneBlock {
+                kind: kind, id: id.clone(), props: move props, children: move children, comments: comments.clone(),
+                trailing: trailing.clone(), end_comments: move pending, pos: pos,
+            }
+        }
+        if code.byte(code.len() - 1u64) == 123u8 {
+            let (ckind, cid) = scene_parse_block_header(code, line_no, col0)?
+            let child_comments = move pending
+            pending = []
+            let child = scene_parse_block(mut p, ckind, cid, child_comments, comment, ScenePos { line: line_no, col: col0 }, depth + 1u64)?
+            children.push(move child)
+            continue
+        }
+        let prop = scene_parse_prop_line(code, line_no, col0)?
+        let prop_m = prop
+        prop_m.comments = move pending
+        pending = []
+        prop_m.trailing = comment
+        props.push(move prop_m)
+    }
+    fail scene_err(pos.line, pos.col, "syntax", "unterminated '${scene_kind_name(kind)}' block", "add a closing '}' on its own line")
+}
+
+fn scene_parse_format_line(code: str, line: u64, col0: u64) -> u64 fails { SceneError } {
+    let parts = code.split(" ")
+    let toks: Vec<str> = []
+    for part in parts {
+        let t = part.trim()
+        if !t.is_empty() { toks.push(t.clone()) }
+    }
+    if toks.len() != 2u64 || toks[0u64] != "format" {
+        fail scene_err(line, col0, "syntax", "expected 'format 1' as the first line", "start the file with 'format 1'")
+    }
+    let parsed: u64 = try { std.num.parse_u64(toks[1u64])? } catch {
+        std.Malformed { .. } => fail scene_err(line, col0, "syntax", "invalid format version '${toks[1u64]}'", "write 'format 1'"),
+        std.Overflow { .. } => fail scene_err(line, col0, "syntax", "format version out of range", "write 'format 1'"),
+    }
+    if parsed != SCENE_FORMAT_VERSION {
+        fail scene_err(line, col0, "format_version", "unsupported scene format version ${parsed}", "this SANG build reads format ${SCENE_FORMAT_VERSION}; update SANG or write 'format ${SCENE_FORMAT_VERSION}'")
+    }
+    parsed
+}
+
+fn scene_normalize_bom(text: str) -> str {
+    if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        return text[3u64..text.len()].clone()
+    }
+    text.clone()
+}
+
+fn scene_parse_fails(text: str) -> SceneDoc fails { SceneError } {
+    let clean = scene_normalize_bom(text)
+    let raw_lines = clean.split("\n")
+    let lines: Vec<str> = Vec.with_capacity<str>(raw_lines.len())
+    for raw in raw_lines {
+        lines.push(scene_strip_line_end(raw))
+    }
+    let p = SceneParser { lines: move lines, at: 0u64 }
+    let format_comments: Vec<str> = []
+    let pending: Vec<str> = []
+    let blocks: Vec<SceneBlock> = []
+    let seen_format = false
+    let format = SCENE_FORMAT_VERSION
+    let format_trailing = ""
+    while p.at < p.lines.len() {
+        let line_no = p.at + 1u64
+        let raw = p.lines[p.at]
+        p.at += 1u64
+        let col0 = scene_leading_spaces(raw) + 1u64
+        let (code, comment) = scene_split_comment(raw)
+        if code.is_empty() {
+            if !comment.is_empty() { pending.push(comment) }
+            continue
+        }
+        if !seen_format {
+            if code.starts_with("format") {
+                format = scene_parse_format_line(code, line_no, col0)?
+                format_comments = move pending
+                pending = []
+                format_trailing = comment
+                seen_format = true
+                continue
+            }
+            fail scene_err(line_no, col0, "syntax", "missing 'format 1' header", "start the file with 'format 1' before any block")
+        }
+        if code.byte(code.len() - 1u64) != 123u8 {
+            if code == "}" {
+                fail scene_err(line_no, col0, "syntax", "unexpected '}'", "remove this stray closing brace")
+            }
+            fail scene_err(line_no, col0, "syntax", "expected a block header ending with '{'", "write '<kind> <id> {' at column 1")
+        }
+        let (kind, id) = scene_parse_block_header(code, line_no, col0)?
+        if kind == .Properties {
+            fail scene_err(line_no, col0, "syntax", "'properties' block outside an entity", "nest 'properties { ... }' inside an entity block")
+        }
+        if kind == .Overrides {
+            fail scene_err(line_no, col0, "syntax", "'overrides' block outside a prefab instance", "nest 'overrides { ... }' inside a prefab instance block")
+        }
+        if kind == .Puddle {
+            fail scene_err(line_no, col0, "syntax", "'puddle' block outside a ground block", "nest 'puddle <id> { ... }' inside the ground block")
+        }
+        if kind == .EnvCard {
+            fail scene_err(line_no, col0, "syntax", "'env_card' block outside an ambient block", "nest 'env_card <id> { ... }' inside the ambient block")
+        }
+        let block_comments = move pending
+        pending = []
+        let blk = scene_parse_block(mut p, kind, id, block_comments, comment, ScenePos { line: line_no, col: col0 }, 0u64)?
+        blocks.push(move blk)
+    }
+    if !seen_format {
+        fail scene_err(1u64, 1u64, "syntax", "missing 'format 1' header", "start the file with 'format 1'")
+    }
+    SceneDoc {
+        format: format, format_comments: move format_comments, format_trailing: format_trailing,
+        blocks: move blocks, trailing_comments: move pending,
+    }
+}
+
+/// Parses scene text (LF or CRLF, optional UTF-8 BOM). Returns a typed error
+/// with line, column, cause and remedy; comments are preserved.
+pub fn scene_parse(text: str) -> Result<SceneDoc, SceneError> {
+    let res: Result<SceneDoc, SceneError> = try { Result.Ok { value: scene_parse_fails(text)? } } catch {
+        err => Result.Err { error: err },
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Canonical writer
+// ---------------------------------------------------------------------------
+
+fn scene_push_indent(mut out: str, level: u64) {
+    let i = 0u64
+    while i < level {
+        out.push("  ")
+        i += 1u64
+    }
+}
+
+fn scene_push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 34u8 { out.push("\\\"") } else if c == 92u8 { out.push("\\\\") } else if c == 10u8 { out.push("\\n") } else if c == 13u8 { out.push("\\r") } else if c == 9u8 { out.push("\\t") } else {
+            let start = i
+            i += 1u64
+            while i < text.len() {
+                let d = text.byte(i)
+                if d == 34u8 || d == 92u8 || d == 10u8 || d == 13u8 || d == 9u8 { break }
+                i += 1u64
+            }
+            out.push(text[start..i])
+            continue
+        }
+        i += 1u64
+    }
+    out.push("\"")
+}
+
+fn scene_write_value(mut out: str, value: SceneValue) {
+    match value {
+        .Float(x) => out.push("${x}"),
+        .Bool(x) => out.push(if x { "true" } else { "false" }),
+        .Ident(x) => out.push(x),
+        .Text(x) => scene_push_quoted(mut out, x),
+        .ColorHex(x) => out.push(x),
+        .Tuple(xs) => {
+            out.push("(")
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push("${xs[i]}")
+            }
+            out.push(")")
+        },
+        .List(xs) => {
+            out.push("[")
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                scene_write_value(mut out, xs[i].clone())
+            }
+            out.push("]")
+        },
+    }
+}
+
+fn scene_write_line_comments(mut out: str, comments: Vec<str>, level: u64) {
+    for c in comments {
+        scene_push_indent(mut out, level)
+        out.push(c)
+        out.push("\n")
+    }
+}
+
+fn scene_write_prop(mut out: str, prop: SceneProp, level: u64) {
+    scene_push_indent(mut out, level)
+    out.push(prop.key)
+    out.push(" = ")
+    scene_write_value(mut out, prop.value.clone())
+    if !prop.trailing.is_empty() {
+        out.push(" ")
+        out.push(prop.trailing)
+    }
+    out.push("\n")
+}
+
+fn scene_write_block(mut out: str, block: SceneBlock, level: u64) {
+    scene_write_line_comments(mut out, block.comments.clone(), level)
+    scene_push_indent(mut out, level)
+    out.push(scene_kind_name(block.kind))
+    if !block.id.is_empty() {
+        out.push(" ")
+        out.push(block.id)
+    }
+    out.push(" {")
+    if !block.trailing.is_empty() {
+        out.push(" ")
+        out.push(block.trailing)
+    }
+    out.push("\n")
+    for prop in block.props {
+        scene_write_line_comments(mut out, prop.comments.clone(), level + 1u64)
+        scene_write_prop(mut out, prop.clone(), level + 1u64)
+    }
+    for child in block.children {
+        scene_write_block(mut out, child.clone(), level + 1u64)
+    }
+    scene_write_line_comments(mut out, block.end_comments.clone(), level + 1u64)
+    scene_push_indent(mut out, level)
+    out.push("}\n")
+}
+
+/// Canonical writer: LF endings, 2-space indentation, one blank line between
+/// top-level blocks, comments in place. scene_write(scene_parse(t)) == t
+/// for every canonical file.
+pub fn scene_write(doc: SceneDoc) -> str {
+    let out: str = ""
+    scene_write_line_comments(mut out, doc.format_comments.clone(), 0u64)
+    out.push("format ${doc.format}")
+    if !doc.format_trailing.is_empty() {
+        out.push(" ")
+        out.push(doc.format_trailing)
+    }
+    out.push("\n")
+    for b in doc.blocks {
+        out.push("\n")
+        scene_write_block(mut out, b.clone(), 0u64)
+    }
+    if doc.trailing_comments.len() > 0u64 {
+        out.push("\n")
+        scene_write_line_comments(mut out, doc.trailing_comments.clone(), 0u64)
+    }
+    out
+}
+
+/// Reads and parses a scene file. I/O failures come back as SceneError too.
+pub fn scene_load_file(path: str) -> Result<SceneDoc, SceneError> needs { std.sys.Fs } {
+    let text_res: Result<str, SceneError> = try {
+        let t = std.sys.Fs.read_text(path)?
+        Result.Ok { value: t }
+    } catch {
+        std.sys.IoError { .. } => Result.Err { error: SceneError { file: path.clone(), line: 1u64, col: 1u64, kind: "io", message: "cannot read scene file", remedy: "check the path and permissions" } },
+        std.Malformed { .. } => Result.Err { error: SceneError { file: path.clone(), line: 1u64, col: 1u64, kind: "io", message: "scene file is not valid UTF-8", remedy: "save the file as UTF-8" } },
+    }
+    let text = match move text_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let parsed = scene_parse(text)
+    match move parsed {
+        .Ok(doc) => Result.Ok { value: doc },
+        .Err(e) => {
+            e.file = path.clone()
+            Result.Err { error: e }
+        },
+    }
+}
+
+/// Writes a scene in canonical form (atomic replace).
+pub fn scene_save_file(doc: SceneDoc, path: str) -> Result<(), SceneError> needs { std.sys.Fs } {
+    let text = scene_write(doc)
+    let res: Result<(), SceneError> = try {
+        std.sys.write_text(path, text)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { .. } => Result.Err { error: SceneError { file: path.clone(), line: 1u64, col: 1u64, kind: "io", message: "cannot write scene file", remedy: "check the directory exists and is writable" } },
+    }
+    res
+}

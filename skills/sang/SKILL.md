@@ -7,7 +7,7 @@ description: Use the SANG game engine library (Blood package `sang`, namespace `
 
 Blood package `sang` (namespace `sang`, no entry point): engine library
 for a game. The `main`, CLI, and window loop stay in the game.
-Full reference: `docs/API.md` in the SANG repository. Blood is
+Full reference: `docs/api/index.md` in the SANG repository. Blood is
 **pre-alpha**; always use **`--release`** and **target the package** for
 tests.
 
@@ -290,6 +290,54 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 `debug.blood` — `DebugState`: FPS counted only on presents accepted by
 the host, never on draw calls or ticks.
 
+## Scenes without a UI: write, check, render, look, fix
+
+SANG scenes are text data files (`*.scene`, format 1). Blood code stays the
+game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
+(commands, JSON contract) and `docs/api/scene.md` (`sang.scene_*` API).
+
+```sh
+# build the CLI once
+./scripts/blood build sang_cli.main --release -o out/sang
+
+# create a minimal standalone project that loads a scene
+./out/sang new /path/to/project
+
+# 1. write or edit: one block per entity, one value per line, stable ids
+./out/sang scene edit my.scene add instance wall_a model=wall "position=(0, 0, 0)"
+./out/sang scene edit my.scene move wall_a 2 0 0 -- rotate wall_a 30
+
+# 2. check; every finding is file:line:col with cause and remedy
+./out/sang scene check my.scene
+./out/sang scene check my.scene --fix --dry-run --json   # show reversible repairs
+./out/sang scene check my.scene --fix                    # apply one undoable batch
+
+# 3. render headless, 4. look at the PNG with your image reader
+./out/sang scene render my.scene --out preview.png --width 1280 --height 720
+
+# 5. fix the scene from what you saw, then check again
+./out/sang scene export my.scene /path/to/exported_folder
+```
+
+Rules: identifiers are explicit and never regenerated; comments survive
+round-trips; model paths are relative to the scene file with forward slashes;
+`--json` prints one stable object on stdout and `sang help --json` is the
+command manifest. Check exit code 0 means clean; 4 means findings remain.
+Colours accept linear `(r, g, b)` tuples or sRGB `#rrggbb`, and the writer
+keeps the form you wrote. Fixed decor belongs in the scene: `material`,
+`ground` (with nested `puddle`), `shape` (`box`, `cylinder`, `beam`,
+`surface`, `dashes`) and `env_card` nested in `ambient`; blood keeps only
+animated/playing things. `sang scene edit ... rename <old> <new>` rewrites
+every reference in one undoable operation. Prefabs have at most two levels
+and named `overrides { child.prop = value }`; orphan overrides are reported.
+Water is a level in a terrain `basin` and must stay below its rim; relief is
+reserved through the `terrain` block kind. A `row` rule repeats a model/prefab
+along a line and expands to ordinary instances with frozen ids `<row>_<n>`
+(`n` starts at 1; `sang scene expand`). A light with a halo needs a model or
+emissive-material surface within 2 m (`halo_without_source`). `examples/street`
+and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
+renders the same static frame as the CLI (byte-identical PNG).
+
 ## Gamepad and named actions
 
 ```blood
@@ -330,6 +378,35 @@ let dir = sang.flow_step(field, nav, agent_x, agent_z)
 ```
 
 - `navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
+
+## Save files (atomic, versioned, migratable)
+
+```blood
+// Per-user folder (APPDATA on Windows, XDG_DATA_HOME or ~/.local/share on Linux):
+let loc = sang.save_location("My Game")
+if loc is .Some {
+    let l = loc ?? sang.SaveLocation { dir: "", windows: false }
+    sang.save_ensure_dir(l)?
+    let path = l.path("slot1")
+    sang.save_write(path, 3u32, state.view_of())?
+    let r = sang.save_read(path, 3u32, migrate)?
+}
+```
+
+- `saves.blood`: envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
+
+## Hot reload (dev only)
+
+```blood
+// opt-in per resource; a shipped game never calls reload_poll:
+let set = sang.reload_set_new()
+let slot = sang.reload_watch(mut set, reg, model_id)
+// per frame, instead of resource_poll:
+let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
+// draw sang.reload_current(set, slot); show sang.reload_message(set, slot) if not ""
+```
+
+- `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), every file checked about once per cadence (default 500 ms, at most one file per call, round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.
 
 ## Build and test commands
 

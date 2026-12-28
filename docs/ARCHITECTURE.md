@@ -29,6 +29,8 @@ benchmarks (docs/BENCHMARKS.md).
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
 |  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
+|  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
+|  reload                     |  dev-time hot reload of models and textures on the resource registry
 |  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
 |  body_contact,             |  visual rigid debris, corpse slide, limb IK,
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points
