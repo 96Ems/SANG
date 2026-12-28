@@ -159,3 +159,22 @@ looping, sample-level seam).
 
 Error codes: `OGG_ERR_FORMAT`=1, `OGG_ERR_RATE`=2, `OGG_ERR_CHANNELS`=3,
 `OGG_ERR_EMPTY`=4, `OGG_ERR_DECODE`=5, `OGG_ERR_MEMORY`=6, `OGG_ERR_IO`=7.
+
+## Spatial audio — occlusion, bus filter, mix cost (audio_spatial.blood, audio_mix.blood, audio_host.c)
+
+Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood.
+
+| API | Contract |
+|---|---|
+| audio_occlusion(world, lx, lz, sx, sz, rays) -> f32 | open factor (1 = clear, 0 = walled): fraction of rays segments from the listener toward the source that reach it against the CollisionWorld (a hit with t < 0.98 blocks); deterministic, main thread |
+| AudioOccluder + audio_occluder_add/move/update/open | fixed-size (64 sources) per-source tracker; update spends a ray budget round-robin so a few rays per frame cover many sources over several frames; open returns 1 before any ray; a full tracker returns AUDIO_OCCL_CAP, never silent |
+| audio_occlusion_gain(open) / audio_occlusion_lp(open) | mapping with floors AUDIO_OCCL_GAIN_MIN = 0.3 / AUDIO_OCCL_LP_MIN = 0.02; clamped and finite for any input |
+| AudioEngine.play_at_occluded(clip, x, z, gain, priority, open) | spatialized play (1/d^2 up to 28 m, pan on the listener right axis) with occlusion gain and one-pole lowpass, both smoothed by the voice ramps (no click) |
+| AudioEngine.play_ex_lp(clip, gain, pan, priority, vary, lp) | play with a direct lowpass coefficient (1 = open) |
+| AudioEngine.set_loop_ex(handle, gain, pan, active, open) | loop steering with occlusion; release stays click-free |
+| AudioEngine.set_bus_filter(bus, coef) | per-bus lowpass coefficient (1 = open), smoothed ~40 ms; caps the per-voice lowpass of every voice on the bus |
+| AudioHost.play_occluded(clip, gain, pan, prio, vary, lp) | real-time post through the SPSC event queue; dedicated lp field on the event (AudioEvent 32 -> 40 bytes, static-asserted in C); existing posters send lp = 1.0 and a 0 is read as open |
+| AudioHost.loop_set_occluded(channel, clip, gain, pan, prio, bus, active, lp) | real-time loop steering with occlusion |
+| AudioHost.set_bus_filter(bus, coef) | atomic wanted per-bus coefficient, read by each block, clamped in C |
+| AudioHost.mix_us_last() / mix_us_worst() / blocks_over_deadline() | mix cost of the last block / worst since open, in microseconds; blocks over the 10.67 ms deadline (512 frames at 48 kHz); measured in audio_host.c around every block, atomics only |
+

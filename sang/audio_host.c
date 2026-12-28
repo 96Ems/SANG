@@ -28,10 +28,11 @@ enum { SANG_EV_PLAY = 1, SANG_EV_PLAY_CUT = 2, SANG_EV_LOOP_SET = 3, SANG_EV_STO
 typedef struct {
     uint64_t clip, arg;
     float gain, pan;
+    float lp; // occlusion lowpass coefficient, 1 = open; 0 (unset) reads as open
     uint32_t kind;
     uint8_t priority, bus, vary, active;
 } SangEvent;
-static_assert(sizeof(SangEvent) == 32u);
+static_assert(sizeof(SangEvent) == 40u);
 
 typedef struct { uint64_t offset, len, looped; } SangClipRef;
 
@@ -41,8 +42,9 @@ typedef struct {
     uint32_t ducked, speech_paused;
     uint64_t speech_level, time_frames, voices_active, music_gaps, peaks_over_ceil;
     uint64_t plays_accepted, plays_refused, blocks_rendered;
+    float bus_lp[4]; // wanted per-bus lowpass coefficients (1 = open)
 } SangAudioIo;
-static_assert(sizeof(SangAudioIo) == 152u);
+static_assert(sizeof(SangAudioIo) == 168u);
 
 // audio_rt.blood. The state is opaque: Blood gives its size and fills it.
 extern uint64_t sang_audio_rt_size(void);
@@ -68,12 +70,14 @@ static struct {
     _Atomic uint64_t events_head, events_tail, music_head, music_tail, speech_head, speech_tail;
     _Atomic uint64_t speech_cut;
     // Wanted state, read by each block.
-    _Atomic float master, buses[4], speech_gain;
+    _Atomic float master, buses[4], speech_gain, bus_lp[4];
     _Atomic uint32_t ducked, speech_paused;
     // Published by the consumer.
     _Atomic uint64_t speech_level, time_frames, voices_active, music_gaps, peaks_over_ceil;
     _Atomic uint64_t plays_accepted, plays_refused, blocks_rendered;
     _Atomic uint64_t frames_written, misses, queued_max, latency_us;
+    // Mix cost measured on every block (ns) and deadline overruns.
+    _Atomic uint64_t mix_ns_last, mix_ns_worst, blocks_over;
     // Device loss and reopen: published by the device thread, driven by maintain.
     _Atomic uint64_t device_lost_ms, last_reopen_ms, reopen_attempts, reopen_ok, null_reopen_fail;
     // Published by the producer.
@@ -103,13 +107,24 @@ void sang_audio_host_block(float *out) {
         .speech_paused = atomic_load(&g_audio.speech_paused),
     };
     for (int b = 0; b < 4; b++) { io.buses[b] = atomic_load(&g_audio.buses[b]); }
+    for (int b = 0; b < 4; b++) { io.bus_lp[b] = atomic_load(&g_audio.bus_lp[b]); }
 
     uint64_t scope_t0 = sang_cpu_scope_begin(SANG_CPU_SCOPE_AUDIO_MIX);
+    uint64_t mix_t0 = sang_cpu_scope_now_ns();
     sang_audio_rt_block(g_audio.rt, &io, g_audio.events, SANG_EVENT_QUEUE,
                         g_audio.music, SANG_MUSIC_FRAMES * 2u, g_audio.speech, SANG_SPEECH_FRAMES,
                         g_audio.bank, g_audio.bank_len, g_audio.clips, g_audio.clip_count,
                         out, SANG_AUDIO_BLOCK * 2u);
     sang_cpu_scope_end(SANG_CPU_SCOPE_AUDIO_MIX, scope_t0);
+    uint64_t mix_dt = sang_cpu_scope_now_ns() - mix_t0;
+    atomic_store_explicit(&g_audio.mix_ns_last, mix_dt, memory_order_relaxed);
+    uint64_t worst = atomic_load_explicit(&g_audio.mix_ns_worst, memory_order_relaxed);
+    while (mix_dt > worst &&
+           !atomic_compare_exchange_weak_explicit(&g_audio.mix_ns_worst, &worst, mix_dt,
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+    if (mix_dt > (uint64_t)SANG_AUDIO_BLOCK * 1000000000ull / SANG_AUDIO_RATE) {
+        atomic_fetch_add_explicit(&g_audio.blocks_over, 1u, memory_order_relaxed);
+    }
 
     atomic_store_explicit(&g_audio.events_tail, io.events_tail, memory_order_release);
     atomic_store_explicit(&g_audio.music_tail, io.music_tail, memory_order_release);
@@ -168,6 +183,7 @@ static int sang_audio_prepare(void) {
     atomic_store(&g_audio.buses[1], 0.60f);
     atomic_store(&g_audio.buses[2], 0.75f);
     atomic_store(&g_audio.buses[3], 0.65f);
+    for (int b = 0; b < 4; b++) { atomic_store(&g_audio.bus_lp[b], 1.0f); }
     atomic_store(&g_audio.speech_gain, 1.0f);
     return 1;
 }
@@ -342,21 +358,49 @@ static uint64_t sang_audio_post(SangEvent ev) {
 static uint8_t sang_audio_byte(uint64_t v) { return (uint8_t)(v > 255u ? 255u : v); }
 
 uint64_t sang_audio_play(uint64_t clip, float gain, float pan, uint64_t prio, uint64_t vary) {
-    return sang_audio_post((SangEvent){ .kind = SANG_EV_PLAY, .clip = clip, .gain = gain, .pan = pan,
+    return sang_audio_post((SangEvent){ .kind = SANG_EV_PLAY, .clip = clip, .gain = gain, .pan = pan, .lp = 1.0f,
+                                        .priority = sang_audio_byte(prio), .vary = vary ? 1u : 0u });
+}
+
+uint64_t sang_audio_play_occluded(uint64_t clip, float gain, float pan, uint64_t prio, uint64_t vary, float lp) {
+    return sang_audio_post((SangEvent){ .kind = SANG_EV_PLAY, .clip = clip, .gain = gain, .pan = pan, .lp = lp,
                                         .priority = sang_audio_byte(prio), .vary = vary ? 1u : 0u });
 }
 
 uint64_t sang_audio_play_cut(uint64_t clip, float gain, float pan, uint64_t prio, uint64_t fade) {
-    return sang_audio_post((SangEvent){ .kind = SANG_EV_PLAY_CUT, .clip = clip, .gain = gain, .pan = pan,
+    return sang_audio_post((SangEvent){ .kind = SANG_EV_PLAY_CUT, .clip = clip, .gain = gain, .pan = pan, .lp = 1.0f,
                                         .priority = sang_audio_byte(prio), .arg = fade });
 }
 
 uint64_t sang_audio_loop_set(uint64_t channel, uint64_t clip, float gain, float pan,
                              uint64_t prio, uint64_t bus, uint64_t active) {
-    return sang_audio_post((SangEvent){ .kind = SANG_EV_LOOP_SET, .clip = clip, .gain = gain, .pan = pan,
+    return sang_audio_post((SangEvent){ .kind = SANG_EV_LOOP_SET, .clip = clip, .gain = gain, .pan = pan, .lp = 1.0f,
                                         .priority = sang_audio_byte(prio), .arg = channel,
                                         .bus = sang_audio_byte(bus), .active = active ? 1u : 0u });
 }
+
+uint64_t sang_audio_loop_set_occluded(uint64_t channel, uint64_t clip, float gain, float pan,
+                                      uint64_t prio, uint64_t bus, uint64_t active, float lp) {
+    return sang_audio_post((SangEvent){ .kind = SANG_EV_LOOP_SET, .clip = clip, .gain = gain, .pan = pan, .lp = lp,
+                                        .priority = sang_audio_byte(prio), .arg = channel,
+                                        .bus = sang_audio_byte(bus), .active = active ? 1u : 0u });
+}
+
+// Per-bus lowpass coefficient (1 = open), read by each block.
+uint64_t sang_audio_set_bus_filter(uint64_t bus, float coef) {
+    if (bus > 3u || coef != coef) { return 0u; }
+    float c = coef < 0.0f ? 0.0f : (coef > 1.0f ? 1.0f : coef);
+    atomic_store(&g_audio.bus_lp[bus], c);
+    return sang_audio_opened();
+}
+
+// Mix cost of the last block and worst since open, in microseconds.
+uint64_t sang_audio_mix_us_last(void) { return atomic_load(&g_audio.mix_ns_last) / 1000u; }
+
+uint64_t sang_audio_mix_us_worst(void) { return atomic_load(&g_audio.mix_ns_worst) / 1000u; }
+
+// Blocks whose mix exceeded the buffer deadline (512 frames at 48 kHz).
+uint64_t sang_audio_blocks_over_deadline(void) { return atomic_load(&g_audio.blocks_over); }
 
 // Appends to a ring what fits and returns it. `width` floats per frame.
 static uint64_t sang_audio_push(float *ring, uint64_t cap, uint64_t width, _Atomic uint64_t *head_at,
@@ -408,7 +452,7 @@ uint64_t sang_audio_cut_speech(void) {
 
 uint64_t sang_audio_stop_all(void) {
     (void)sang_audio_cut_speech();
-    return sang_audio_post((SangEvent){ .kind = SANG_EV_STOP_ALL });
+    return sang_audio_post((SangEvent){ .kind = SANG_EV_STOP_ALL, .lp = 1.0f });
 }
 
 uint64_t sang_audio_pause_speech(uint64_t paused) {

@@ -1,0 +1,142 @@
+namespace spatial
+
+// ============================================================================
+// examples/spatial - spatial audio demo (docs/SPATIAL-AUDIO.md).
+//
+// Synthetic sounds only (no game asset): a listener at the origin and a
+// source behind a wall built from the collision shapes. The demo renders the
+// scene twice (open line, walled line), writes both takes as WAV files, check
+// that the walled take is quieter and duller without any click, and renders
+// the walled take a second time to prove bit-exact determinism. A bus lowpass
+// sweep on a loop is rendered too.
+//
+// Run from the repository root:  ./out/spatial
+// Writes: out/spatial-open.wav, out/spatial-walled.wav, out/spatial-bus.wav
+// Prints one machine-readable line (levels in millionths):
+//   spatial.result open_rms=... walled_rms=... bus_rms=... max_step=...
+//   deterministic=... frames=... open=... walled=...
+// ============================================================================
+
+const SP_FRAMES: u64 = 12288u64
+
+fn sp_sine(freq: f32, frames: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < frames {
+        v.push(std.f32.sin(2.0f32 * std.f32.PI * freq * i.to_f32() / 48000.0f32) * amp)
+        i += 1u64
+    }
+    v
+}
+
+fn sp_rms(samples: [f32]) -> f32 {
+    if samples.len() == 0u64 { return 0.0f32 }
+    let energy = 0.0f32
+    for s in samples { energy += s * s }
+    std.f32.sqrt(energy / samples.len().to_f32())
+}
+
+fn sp_max_step(samples: [f32]) -> f32 {
+    let m = 0.0f32
+    let i = 1u64
+    while i < samples.len() {
+        let d = std.f32.abs(samples[i] - samples[i - 1u64])
+        if d > m { m = d }
+        i += 1u64
+    }
+    m
+}
+
+/// An engine with one clip, flat volumes and a listener at the origin.
+fn sp_engine(samples: Vec<f32>, looped: bool) -> sang.AudioEngine {
+    let e = sang.audio_engine_new()
+    let _ = e.add_clip(sang.AudioClip { samples: samples.clone(), looped: looped })
+    sang.audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    sang.audio_engine_set_listener(mut e, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e
+}
+
+/// Renders frames in blocks of at most 4096 (the render cap).
+fn sp_render_all(mut e: sang.AudioEngine, frames: u64) -> Vec<f32> {
+    let all: Vec<f32> = []
+    let done = 0u64
+    while done < frames {
+        let block = e.render(std.num.min<u64>(4096u64, frames - done), [])
+        let i = 0u64
+        while i < block.len() {
+            all.push(block[i])
+            i += 1u64
+        }
+        done += block.len() / 2u64
+    }
+    all
+}
+
+/// Encodes an interleaved stereo block as a WAV (RIFF) in memory.
+fn sp_wav(stereo: [f32]) -> Vec<u8> {
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let f = 0u64
+    while f * 2u64 + 1u64 < stereo.len() {
+        left.push(stereo[f * 2u64])
+        right.push(stereo[f * 2u64 + 1u64])
+        f += 1u64
+    }
+    sang.audio_wav_bytes(left.view_of(), right.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        // Scene: listener at the origin, source at (10, 0), a wall across
+        // the segment. The open factor comes from the collision shapes.
+        let world = sang.collision_world_new(4.0f32)
+        let _ = sang.add_box(mut world, sang.collision_aabb(4.5f32, -2.0f32, 5.5f32, 2.0f32))
+        let walled = sang.audio_occlusion(world, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 3u64)
+        let empty = sang.collision_world_new(4.0f32)
+        let open = sang.audio_occlusion(empty, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 3u64)
+
+        // Two takes of the same synthetic source: open line, walled line.
+        let tone = sp_sine(6000.0f32, SP_FRAMES, 0.5f32)
+        let e_open = sp_engine(tone.clone(), false)
+        let _ = e_open.play_at_occluded(0u64, 10.0f32, 0.0f32, 0.5f32, 200u8, open)
+        let a = sp_render_all(mut e_open, SP_FRAMES)
+        let e_wall = sp_engine(tone.clone(), false)
+        let _ = e_wall.play_at_occluded(0u64, 10.0f32, 0.0f32, 0.5f32, 200u8, walled)
+        let b = sp_render_all(mut e_wall, SP_FRAMES)
+
+        // Determinism: the same walled take rendered again, bit for bit.
+        let e_wall2 = sp_engine(tone.clone(), false)
+        let _ = e_wall2.play_at_occluded(0u64, 10.0f32, 0.0f32, 0.5f32, 200u8, walled)
+        let b2 = sp_render_all(mut e_wall2, SP_FRAMES)
+        let deterministic = 1u64
+        let i = 0u64
+        while i < b.len() {
+            if b[i] != b2[i] { deterministic = 0u64 }
+            i += 1u64
+        }
+
+        // Bus lowpass on a loop: closed, then the level is measured.
+        let e_bus = sp_engine(sp_sine(6000.0f32, 48000u64, 0.4f32), true)
+        let _ = e_bus.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+        let _ = e_bus.render(2048u64, [])
+        e_bus.set_bus_filter(0u64, 0.02f32)
+        let _ = e_bus.render(4096u64, [])
+        let bus = sp_render_all(mut e_bus, 4096u64)
+
+        let open_rms = sp_rms(a.view_of())
+        let walled_rms = sp_rms(b.view_of())
+        let bus_rms = sp_rms(bus.view_of())
+        let max_step = sp_max_step(b.view_of())
+
+        let wav_open = sp_wav(a.view_of())
+        let wav_walled = sp_wav(b.view_of())
+        let wav_bus = sp_wav(bus.view_of())
+        let _ = try { std.sys.Fs.write("out/spatial-open.wav", wav_open)? } catch { err => std.sys.Stdio.eprintln("spatial: open WAV write failed") }
+        let _ = try { std.sys.Fs.write("out/spatial-walled.wav", wav_walled)? } catch { err => std.sys.Stdio.eprintln("spatial: walled WAV write failed") }
+        let _ = try { std.sys.Fs.write("out/spatial-bus.wav", wav_bus)? } catch { err => std.sys.Stdio.eprintln("spatial: bus WAV write failed") }
+
+        std.sys.Stdio.eprintln("spatial: wrote out/spatial-open.wav out/spatial-walled.wav out/spatial-bus.wav")
+        std.sys.Stdio.eprintln("spatial.result open_rms=${(open_rms * 1000000.0f32).to_u64()} walled_rms=${(walled_rms * 1000000.0f32).to_u64()} bus_rms=${(bus_rms * 1000000.0f32).to_u64()} max_step=${(max_step * 1000000.0f32).to_u64()} deterministic=${deterministic} frames=${SP_FRAMES} open=${(open * 1000.0f32).to_u64()} walled=${(walled * 1000.0f32).to_u64()}")
+        0u8
+    }
+}

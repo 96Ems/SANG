@@ -34,6 +34,7 @@ uint64_t sang_cpu_scope_enabled(void);
 
 // Begin returns a start timestamp in nanoseconds (CLOCK_MONOTONIC), or 0 when
 // scopes are disabled or the slot is invalid. Pass it to end.
+uint64_t sang_cpu_scope_now_ns(void);
 uint64_t sang_cpu_scope_begin(uint64_t slot);
 void sang_cpu_scope_end(uint64_t slot, uint64_t t0);
 

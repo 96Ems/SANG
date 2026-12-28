@@ -22,6 +22,9 @@ static uint64_t scope_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+// Exported for hosts that time their own sections (audio mix cost).
+uint64_t sang_cpu_scope_now_ns(void) { return scope_now_ns(); }
+
 static void scope_record(uint64_t slot, uint64_t delta) {
     ScopeSlot *s = &g_scopes[slot];
     uint64_t w = atomic_fetch_add_explicit(&s->write, 1u, memory_order_relaxed);
