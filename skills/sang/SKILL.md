@@ -377,6 +377,35 @@ let dir = sang.flow_step(field, nav, agent_x, agent_z)
 
 - `navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
 
+## Save files (atomic, versioned, migratable)
+
+```blood
+// Per-user folder (APPDATA on Windows, XDG_DATA_HOME or ~/.local/share on Linux):
+let loc = sang.save_location("My Game")
+if loc is .Some {
+    let l = loc ?? sang.SaveLocation { dir: "", windows: false }
+    sang.save_ensure_dir(l)?
+    let path = l.path("slot1")
+    sang.save_write(path, 3u32, state.view_of())?
+    let r = sang.save_read(path, 3u32, migrate)?
+}
+```
+
+- `saves.blood`: envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
+
+## Hot reload (dev only)
+
+```blood
+// opt-in per resource; a shipped game never calls reload_poll:
+let set = sang.reload_set_new()
+let slot = sang.reload_watch(mut set, reg, model_id)
+// per frame, instead of resource_poll:
+let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
+// draw sang.reload_current(set, slot); show sang.reload_message(set, slot) if not ""
+```
+
+- `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), every file checked about once per cadence (default 500 ms, at most one file per call, round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.
+
 ## Build and test commands
 
 ```sh

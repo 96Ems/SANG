@@ -24,6 +24,8 @@ documented here.
 | Profiling | [cpu-scope.md](cpu-scope.md) | Per-system CPU scopes, P50/P95/P99 and worst frame, CSV export |
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
 | Scene | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, runtime plans, resource loading |
+| Saves | [saves.md](saves.md) | Versioned atomic save files, backup copy, corruption detection, explicit migration, Linux and Windows save folders |
+| Hot reload | [reload.md](reload.md) | Development-time reloading of models and textures on the resource registry |
 | Viewer & Tools | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, render scale |
 | Complete Reference | [reference.md](reference.md) | Every public item, auto-generated from source |
 | Section Mapping | [MAPPING.md](MAPPING.md) | Original French sections -> new locations |
