@@ -1,0 +1,173 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::dispatch — universal contact dispatch between two shapes in
+// world poses.
+//
+// Canonical internal ordering by shape rank (sphere 0, capsule 1, box 2,
+// cylinder 3, hull 4, compound 5, trimesh 6, heightfield 7) so both argument
+// orders share one code path; the returned normal always points from A to B.
+// Compounds are expanded part by part (nested compounds are refused at
+// construction, so recursion depth is bounded) and their contacts merged.
+//
+// Documented gaps (tracked for the box-terrain follow-up lot): box, cylinder
+// and hull vs trimesh/heightfield return an empty manifold. Static-static
+// pairs never collide. box-box goes through collide_box_box with a scratch
+// Vec, which allocates: the fixed-capacity refactor lands with the lot 4
+// solver wiring (zero-alloc step proof).
+// ============================================================================
+
+priv fn dp_rank(shape: Shape) -> u32 {
+    match shape {
+        Shape.Sphere { .. } => 0u32,
+        Shape.Capsule { .. } => 1u32,
+        Shape.Box { .. } => 2u32,
+        Shape.Cylinder { .. } => 3u32,
+        Shape.ConvexHull { .. } => 4u32,
+        Shape.Compound { .. } => 5u32,
+        Shape.TriMesh { .. } => 6u32,
+        Shape.Heightfield { .. } => 7u32,
+    }
+}
+
+priv fn dp_single(cp: Option<ContactPoint>) -> ShapeManifold {
+    match cp {
+        .Some(p) => ShapeManifold {
+            points: [p, ContactPoint.ZERO, ContactPoint.ZERO, ContactPoint.ZERO],
+            count: 1u32,
+        },
+        .None => ShapeManifold.EMPTY,
+    }
+}
+
+// World pose of a compound part: parent pose composed with the local part
+// pose (position rotated then translated, rotations multiplied).
+priv fn dp_pose_compose(parent: ShapePose, local_pos: math.Vec3, local_rot: math.Quat) -> ShapePose {
+    let pq = if parent.rotation.is_finite() { parent.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let lq = if local_rot.is_finite() { local_rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+    ShapePose {
+        position: pq.mul_vec3(local_pos).add(parent.position),
+        rotation: pq.mul(lq),
+    }
+}
+
+// Ordered dispatch: rank(a) <= rank(b), normal from a to b.
+priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+    let ra = dp_rank(a_shape)
+    let rb = dp_rank(b_shape)
+    if ra == 0u32 {
+        let Shape.Sphere { radius: ar } = a_shape else { return ShapeManifold.EMPTY }
+        if rb == 0u32 {
+            let Shape.Sphere { radius: br } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_sphere_sphere(a_pose.position, ar, b_pose.position, br))
+        }
+        if rb == 1u32 {
+            let Shape.Capsule { radius: br, half_height: bh } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_sphere_capsule(a_pose.position, ar, b_pose.position, b_pose.rotation, br, bh))
+        }
+        if rb == 2u32 {
+            let Shape.Box { half_extents: bh } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_sphere_box(a_pose.position, ar, b_pose.position, b_pose.rotation, bh))
+        }
+        if rb == 6u32 {
+            let Shape.TriMesh { mesh: mid } = b_shape else { return ShapeManifold.EMPTY }
+            return collide_sphere_trimesh(store, a_pose.position, ar, mid, b_pose)
+        }
+        if rb == 7u32 {
+            let Shape.Heightfield { field: fid } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_sphere_heightfield(store, a_pose.position, ar, fid, b_pose))
+        }
+        return dp_single(collide_convex(store, a_shape, a_pose, b_shape, b_pose))
+    }
+    if ra == 1u32 {
+        let Shape.Capsule { radius: ar, half_height: ah } = a_shape else { return ShapeManifold.EMPTY }
+        if rb == 1u32 {
+            let Shape.Capsule { radius: br, half_height: bh } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_capsule_capsule(a_pose.position, a_pose.rotation, ar, ah, b_pose.position, b_pose.rotation, br, bh))
+        }
+        if rb == 2u32 {
+            let Shape.Box { half_extents: bh } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_capsule_box(a_pose.position, a_pose.rotation, ar, ah, b_pose.position, b_pose.rotation, bh))
+        }
+        if rb == 6u32 {
+            let Shape.TriMesh { mesh: mid } = b_shape else { return ShapeManifold.EMPTY }
+            return collide_capsule_trimesh(store, a_pose.position, a_pose.rotation, ar, ah, mid, b_pose)
+        }
+        if rb == 7u32 {
+            let Shape.Heightfield { field: fid } = b_shape else { return ShapeManifold.EMPTY }
+            return dp_single(collide_capsule_heightfield(store, a_pose.position, a_pose.rotation, ar, ah, fid, b_pose))
+        }
+        return dp_single(collide_convex(store, a_shape, a_pose, b_shape, b_pose))
+    }
+    if ra == 2u32 {
+        let Shape.Box { half_extents: ah } = a_shape else { return ShapeManifold.EMPTY }
+        if rb == 2u32 {
+            let Shape.Box { half_extents: bh } = b_shape else { return ShapeManifold.EMPTY }
+            let scratch: Vec<ContactPoint> = Vec.with_capacity(8u64)
+            let m = collide_box_box(a_pose.position, a_pose.rotation, ah, b_pose.position, b_pose.rotation, bh, ColliderId.NONE, ColliderId.NONE, mut scratch)
+            return ShapeManifold { points: m.points, count: m.count }
+        }
+        if rb >= 6u32 { return ShapeManifold.EMPTY }
+        return dp_single(collide_convex(store, a_shape, a_pose, b_shape, b_pose))
+    }
+    if ra >= 6u32 { return ShapeManifold.EMPTY }
+    if rb >= 6u32 { return ShapeManifold.EMPTY }
+    dp_single(collide_convex(store, a_shape, a_pose, b_shape, b_pose))
+}
+
+// Expand the compound side (either or both) and merge part contacts.
+priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+    if dp_rank(a_shape) == 5u32 {
+        let Shape.Compound { compound: cid } = a_shape else { return ShapeManifold.EMPTY }
+        if !store.compounds.valid(cid.slot, cid.gen) { return ShapeManifold.EMPTY }
+        let s = store.compounds.slots[cid.slot.to_u64()]
+        let .Some(cs) = s.value else { return ShapeManifold.EMPTY }
+        let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
+        let raw_count = 0u64
+        for part in cs.parts {
+            let pp = dp_pose_compose(a_pose, part.offset, part.rotation)
+            let m = collide_shapes(store, part.shape, pp, b_shape, b_pose)
+            for k in 0..m.count.to_u64() {
+                if raw_count < 16u64 {
+                    raw[raw_count] = m.points[k]
+                    raw_count = raw_count + 1u64
+                }
+            }
+        }
+        return sm_reduce(raw, raw_count)
+    }
+    let Shape.Compound { compound: cid } = b_shape else { return ShapeManifold.EMPTY }
+    if !store.compounds.valid(cid.slot, cid.gen) { return ShapeManifold.EMPTY }
+    let s = store.compounds.slots[cid.slot.to_u64()]
+    let .Some(cs) = s.value else { return ShapeManifold.EMPTY }
+    let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
+    let raw_count = 0u64
+    for part in cs.parts {
+        let pp = dp_pose_compose(b_pose, part.offset, part.rotation)
+        let m = collide_shapes(store, a_shape, a_pose, part.shape, pp)
+        for k in 0..m.count.to_u64() {
+            if raw_count < 16u64 {
+                raw[raw_count] = m.points[k]
+                raw_count = raw_count + 1u64
+            }
+        }
+    }
+    sm_reduce(raw, raw_count)
+}
+
+/// Universal contact dispatch between two shapes in world poses. Normal
+/// from A to B, mid-surface points, penetration >= 0. Empty manifold for
+/// static-static pairs, stale ids, non-finite poses and the documented
+/// box/cylinder/hull-vs-terrain gap.
+pub fn collide_shapes(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold {
+    let ra = dp_rank(a_shape)
+    let rb = dp_rank(b_shape)
+    if ra >= 6u32 && rb >= 6u32 { return ShapeManifold.EMPTY }
+    if ra == 5u32 || rb == 5u32 {
+        return dp_compound(store, a_shape, a_pose, b_shape, b_pose)
+    }
+    if ra <= rb {
+        return dp_ordered(store, a_shape, a_pose, b_shape, b_pose)
+    }
+    sm_flip(dp_ordered(store, b_shape, b_pose, a_shape, a_pose))
+}

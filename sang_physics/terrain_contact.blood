@@ -1,0 +1,628 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::terrain_contact — contacts between dynamic shapes (sphere,
+// capsule) and static terrain (triangle mesh, heightfield).
+//
+// Anti-ghost rules (Fletch M91 A1-02/A1-06 and M48 C2-07 defect classes):
+// when the closest feature is an internal edge or vertex, the contact uses
+// the plane of the neighboring triangle the center actually rests on
+// (smallest signed distance), never the tilted edge normal that catches
+// rolling bodies at seams. A center behind a candidate plane within reach
+// is pushed out along that plane normal (anti-tunneling). Heightfields are
+// continuous by construction: bilinear height plus analytic cell gradient,
+// so they cannot produce seam ghosts at all.
+//
+// Conventions: terrain is collider A, the dynamic shape is B; the normal
+// points from the terrain toward the dynamic shape (out of the surface),
+// the point is mid-surface, penetration >= 0 with touching included.
+// Flipped wrappers (collide_sphere_trimesh etc.) negate the normal so both
+// orders share one code path. Meshes are one-sided solids: the front face
+// (counter-clockwise winding) is the outside.
+//
+// Known limitations (documented, not silent): triangle iteration is linear
+// per query (the world broadphase prefilters pairs; a mesh BVH comes with
+// the query lot); box-vs-terrain contacts are not implemented yet; capsule
+// vs heightfield samples the segment by ternary search (approximation).
+// ============================================================================
+
+/// Contact manifold between two shapes, before collider ids are attached.
+@derive(Copy)
+pub struct ShapeManifold {
+    pub points: [ContactPoint; 4]
+    pub count: u32
+}
+
+pub const ShapeManifold.EMPTY: ShapeManifold = ShapeManifold {
+    points: [ContactPoint.ZERO; 4],
+    count: 0u32,
+}
+
+priv const TC_MARGIN: f32 = 1e-5f32
+priv const TC_EDGE_EPS: f32 = 1e-5f32
+priv const TC_MAX_RAW: u64 = 16u64
+
+priv fn tc_feature(tri: u64, kind: u32) -> u32 { (std.u64.to_u32(tri) << 2u32) | kind }
+
+// Dedup (same normal and point) and reduce to the 4 deepest contacts,
+// deterministically (insertion order, lowest index wins ties).
+priv fn sm_reduce(raw: [ContactPoint; 16], raw_count: u64) -> ShapeManifold {
+    let pts: [ContactPoint; 4] = [ContactPoint.ZERO; 4]
+    let oc = 0u64
+    for i in 0..raw_count {
+        let cp = raw[i]
+        let found = false
+        let dup = 0u64
+        for j in 0..oc {
+            let e = pts[j]
+            if e.normal.dot(cp.normal) > 0.999999f32 && e.point.sub(cp.point).length() < 1e-5f32 {
+                found = true
+                dup = j
+            }
+        }
+        if found {
+            if cp.penetration > pts[dup].penetration { pts[dup] = cp }
+            continue
+        }
+        if oc < 4u64 {
+            pts[oc] = cp
+            oc = oc + 1u64
+        } else {
+            let worst = 0u64
+            for j in 1..4u64 {
+                if pts[j].penetration < pts[worst].penetration { worst = j }
+            }
+            if cp.penetration > pts[worst].penetration { pts[worst] = cp }
+        }
+    }
+    ShapeManifold { points: pts, count: std.u64.to_u32(oc) }
+}
+
+priv fn sm_flip(m: ShapeManifold) -> ShapeManifold {
+    let pts: [ContactPoint; 4] = [ContactPoint.ZERO; 4]
+    for i in 0..m.count.to_u64() {
+        let cp = m.points[i]
+        pts[i] = ContactPoint {
+            point: cp.point,
+            normal: cp.normal.neg(),
+            penetration: cp.penetration,
+            feature: cp.feature,
+        }
+    }
+    ShapeManifold { points: pts, count: m.count }
+}
+
+// --- Closest point on a triangle, with barycentric coordinates --------------
+
+@derive(Copy)
+priv struct TcTri {
+    pub q: math.Vec3
+    pub b0: f32
+    pub b1: f32
+    pub b2: f32
+}
+
+priv fn tc_closest_tri(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> TcTri {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 { return TcTri { q: a, b0: 1.0f32, b1: 0.0f32, b2: 0.0f32 } }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 { return TcTri { q: b, b0: 0.0f32, b1: 1.0f32, b2: 0.0f32 } }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let t = d1 / (d1 - d3)
+        return TcTri { q: a.add(ab.scale(t)), b0: 1.0f32 - t, b1: t, b2: 0.0f32 }
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 { return TcTri { q: c, b0: 0.0f32, b1: 0.0f32, b2: 1.0f32 } }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let t = d2 / (d2 - d6)
+        return TcTri { q: a.add(ac.scale(t)), b0: 1.0f32 - t, b1: 0.0f32, b2: t }
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return TcTri { q: b.add(c.sub(b).scale(t)), b0: 0.0f32, b1: 1.0f32 - t, b2: t }
+    }
+    let denom = 1.0f32 / (va + vb + vc)
+    let u = vb * denom
+    let w = vc * denom
+    TcTri { q: a.add(ab.scale(u)).add(ac.scale(w)), b0: 1.0f32 - u - w, b1: u, b2: w }
+}
+
+
+// Raw (unclamped) barycentric coordinates of p in the triangle plane:
+// p = a + u*(b-a) + w*(c-a). Inside iff u >= 0, w >= 0 and u + w <= 1.
+priv fn tc_bary_raw(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Vec2 {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let d20 = v2.dot(v0)
+    let d21 = v2.dot(v1)
+    let denom = d00 * d11 - d01 * d01
+    if denom <= 1e-20f32 { return math.Vec2.new(-1.0f32, -1.0f32) }
+    let u = (d11 * d20 - d01 * d21) / denom
+    let w = (d00 * d21 - d01 * d20) / denom
+    math.Vec2.new(u, w)
+}
+// --- Contact construction helpers (local input, world output) ---------------
+
+// Plane contact: center cl (local), plane normal n (local, unit, pointing
+// out of the terrain), signed distance sd of cl to the plane. Point is the
+// mid-surface between the plane foot and the shape surface.
+priv fn tc_plane_contact(cl: math.Vec3, n: math.Vec3, sd: f32, r: f32, feature: u32, pose: ShapePose, rot: math.Quat) -> ContactPoint {
+    let depth = r - sd
+    let depthc = if depth < 0.0f32 { 0.0f32 } else { depth }
+    let mid_local = cl.sub(n.scale((sd + r) * 0.5f32))
+    ContactPoint {
+        point: np_to_world(pose.position, rot, mid_local),
+        normal: rot.mul_vec3(n),
+        penetration: depthc,
+        feature: feature,
+    }
+}
+
+// Edge fallback contact: closest points cl (on the shape) and q (on the
+// triangle), distance d. Normal from q toward cl.
+priv fn tc_edge_contact(cl: math.Vec3, q: math.Vec3, d: f32, r: f32, feature: u32, pose: ShapePose, rot: math.Quat) -> ContactPoint {
+    let n = if d > 1e-12f32 { cl.sub(q).scale(1.0f32 / d) } else { math.Vec3.Y }
+    let depth = r - d
+    let depthc = if depth < 0.0f32 { 0.0f32 } else { depth }
+    let mid_local = q.add(cl.sub(q).scale(0.5f32)).sub(n.scale(r * 0.5f32))
+    ContactPoint {
+        point: np_to_world(pose.position, rot, mid_local),
+        normal: rot.mul_vec3(n),
+        penetration: depthc,
+        feature: feature,
+    }
+}
+
+// Candidate planes for an edge/vertex feature of triangle t: t itself plus
+// every triangle sharing at least 2 vertices (exact match). Fills ns, sds
+// (signed distances of cl) and ids; returns the count (cap 9, lowest
+// triangle indices first).
+priv fn tc_edge_planes(mesh: TriMeshShape, t: u64, cl: math.Vec3, mut ns: [math.Vec3; 9], mut sds: [f32; 9], mut ids: [u64; 9]) -> u64 {
+    let tri_count = mesh.indices.len() / 3u64
+    let a = mesh.vertices[mesh.indices[t * 3u64].to_u64()]
+    let b = mesh.vertices[mesh.indices[t * 3u64 + 1u64].to_u64()]
+    let c = mesh.vertices[mesh.indices[t * 3u64 + 2u64].to_u64()]
+    let count = 0u64
+    let n0 = b.sub(a).cross(c.sub(a))
+    let nl = n0.length()
+    if nl > 1e-12f32 {
+        ns[0u64] = n0.scale(1.0f32 / nl)
+        sds[0u64] = cl.sub(a).dot(ns[0u64])
+        ids[0u64] = t
+        count = 1u64
+    }
+    for j in 0..tri_count {
+        if j == t { continue }
+        let va = mesh.vertices[mesh.indices[j * 3u64].to_u64()]
+        let vb = mesh.vertices[mesh.indices[j * 3u64 + 1u64].to_u64()]
+        let vc = mesh.vertices[mesh.indices[j * 3u64 + 2u64].to_u64()]
+        let shared = 0u64
+        if va == a || va == b || va == c { shared = shared + 1u64 }
+        if vb == a || vb == b || vb == c { shared = shared + 1u64 }
+        if vc == a || vc == b || vc == c { shared = shared + 1u64 }
+        if shared < 2u64 { continue }
+        let jn = vb.sub(va).cross(vc.sub(va))
+        let jl = jn.length()
+        if jl <= 1e-12f32 { continue }
+        if count < 9u64 {
+            ns[count] = jn.scale(1.0f32 / jl)
+            sds[count] = cl.sub(va).dot(ns[count])
+            ids[count] = j
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+@derive(Copy)
+priv struct TcFeatureInput {
+    pub t: u64
+    pub a: math.Vec3
+    pub n: math.Vec3
+    pub cl: math.Vec3
+    pub q: math.Vec3
+    pub d: f32
+    pub b0: f32
+    pub b1: f32
+    pub b2: f32
+}
+
+// Resolve one triangle feature into zero or one contact, appended to raw.
+// Interior feature: face plane contact, or pushout when the center is
+// behind the plane. Edge/vertex feature: pushout along the deepest plane
+// behind the center, else the smooth contact on the closest plane, else
+// the tilted edge normal as a last resort.
+priv fn tc_resolve(mesh: TriMeshShape, inp: TcFeatureInput, r: f32, pose: ShapePose, rot: math.Quat, mut raw: [ContactPoint; 16], mut raw_count: u64) -> u64 {
+    let on_edge = inp.b0 <= TC_EDGE_EPS || inp.b1 <= TC_EDGE_EPS || inp.b2 <= TC_EDGE_EPS
+    let sd = inp.cl.sub(inp.a).dot(inp.n)
+    if !on_edge {
+        if sd < -r { return raw_count }
+        if raw_count < TC_MAX_RAW {
+            let kind = if sd < 0.0f32 { 2u32 } else { 0u32 }
+            raw[raw_count] = tc_plane_contact(inp.cl, inp.n, sd, r, tc_feature(inp.t, kind), pose, rot)
+            raw_count = raw_count + 1u64
+        }
+        return raw_count
+    }
+    let ns: [math.Vec3; 9] = [math.Vec3.ZERO; 9]
+    let sds: [f32; 9] = [0.0f32; 9]
+    let ids: [u64; 9] = [0u64; 9]
+    let pcount = tc_edge_planes(mesh, inp.t, inp.cl, mut ns, mut sds, mut ids)
+    if pcount == 0u64 { return raw_count }
+    let has_push = false
+    let push_i = 0u64
+    let push_sd = 0.0f32
+    for i in 0..pcount {
+        if sds[i] < 0.0f32 && sds[i] > -r {
+            if !has_push || sds[i] < push_sd {
+                has_push = true
+                push_sd = sds[i]
+                push_i = i
+            }
+        }
+    }
+    if has_push {
+        if raw_count < TC_MAX_RAW {
+            raw[raw_count] = tc_plane_contact(inp.cl, ns[push_i], push_sd, r, tc_feature(ids[push_i], 2u32), pose, rot)
+            raw_count = raw_count + 1u64
+        }
+        return raw_count
+    }
+    let min_i = 0u64
+    let min_sd = sds[0u64]
+    for i in 1..pcount {
+        if sds[i] < min_sd {
+            min_sd = sds[i]
+            min_i = i
+        }
+    }
+    if min_sd <= r + TC_MARGIN {
+        if raw_count < TC_MAX_RAW {
+            raw[raw_count] = tc_plane_contact(inp.cl, ns[min_i], min_sd, r, tc_feature(ids[min_i], 1u32), pose, rot)
+            raw_count = raw_count + 1u64
+        }
+        return raw_count
+    }
+    if raw_count < TC_MAX_RAW {
+        raw[raw_count] = tc_edge_contact(inp.cl, inp.q, inp.d, r, tc_feature(inp.t, 3u32), pose, rot)
+        raw_count = raw_count + 1u64
+    }
+    raw_count
+}
+
+// --- Triangle mesh ----------------------------------------------------------
+
+/// Triangle mesh (A) vs sphere (B). Normal from the mesh toward the sphere.
+/// .EMPTY for stale ids, non-finite input or no contact.
+pub fn collide_trimesh_sphere(store: ShapeStore, mesh: MeshId, mesh_pose: ShapePose, sphere_pos: math.Vec3, sphere_r: f32) -> ShapeManifold {
+    if !sphere_pos.is_finite() || !std.f32.is_finite(sphere_r) || sphere_r <= 0.0f32 { return ShapeManifold.EMPTY }
+    if !mesh_pose.position.is_finite() { return ShapeManifold.EMPTY }
+    if !store.meshes.valid(mesh.slot, mesh.gen) { return ShapeManifold.EMPTY }
+    let s = store.meshes.slots[mesh.slot.to_u64()]
+    let .Some(m) = s.value else { return ShapeManifold.EMPTY }
+    let rot = if mesh_pose.rotation.is_finite() { mesh_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let pose = ShapePose { position: mesh_pose.position, rotation: rot }
+    let cl = np_to_local(pose.position, rot, sphere_pos)
+    let r = sphere_r
+    let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
+    let raw_count = 0u64
+    let tri_count = m.indices.len() / 3u64
+    for t in 0..tri_count {
+        let a = m.vertices[m.indices[t * 3u64].to_u64()]
+        let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+        let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+        let tmin = a.min(b).min(c)
+        let tmax = a.max(b).max(c)
+        if cl.x < tmin.x - r - TC_MARGIN || cl.x > tmax.x + r + TC_MARGIN { continue }
+        if cl.y < tmin.y - r - TC_MARGIN || cl.y > tmax.y + r + TC_MARGIN { continue }
+        if cl.z < tmin.z - r - TC_MARGIN || cl.z > tmax.z + r + TC_MARGIN { continue }
+        let n0 = b.sub(a).cross(c.sub(a))
+        let nl = n0.length()
+        if nl <= 1e-12f32 { continue }
+        let n = n0.scale(1.0f32 / nl)
+        let ct = tc_closest_tri(cl, a, b, c)
+        let d = cl.sub(ct.q).length()
+        if d >= r + TC_MARGIN { continue }
+        let inp = TcFeatureInput {
+            t: t, a: a, n: n, cl: cl, q: ct.q, d: d,
+            b0: ct.b0, b1: ct.b1, b2: ct.b2,
+        }
+        let _ = tc_resolve(m, inp, r, pose, rot, mut raw, mut raw_count)
+    }
+    sm_reduce(raw, raw_count)
+}
+
+/// Sphere (A) vs triangle mesh (B). Flipped wrapper: normal from the sphere
+/// toward the mesh.
+pub fn collide_sphere_trimesh(store: ShapeStore, sphere_pos: math.Vec3, sphere_r: f32, mesh: MeshId, mesh_pose: ShapePose) -> ShapeManifold {
+    sm_flip(collide_trimesh_sphere(store, mesh, mesh_pose, sphere_pos, sphere_r))
+}
+
+/// Triangle mesh (A) vs capsule (B, axis = local Y of cap_rot). Normal from
+/// the mesh toward the capsule. Segment-triangle distance uses endpoint and
+/// edge closest points plus plane crossing; the anti-ghost rules then apply
+/// at the closest segment point.
+pub fn collide_trimesh_capsule(store: ShapeStore, mesh: MeshId, mesh_pose: ShapePose, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32) -> ShapeManifold {
+    if !cap_pos.is_finite() || !std.f32.is_finite(cap_r) || cap_r <= 0.0f32 || !std.f32.is_finite(cap_hh) || cap_hh < 0.0f32 { return ShapeManifold.EMPTY }
+    if !mesh_pose.position.is_finite() { return ShapeManifold.EMPTY }
+    if !store.meshes.valid(mesh.slot, mesh.gen) { return ShapeManifold.EMPTY }
+    let s = store.meshes.slots[mesh.slot.to_u64()]
+    let .Some(m) = s.value else { return ShapeManifold.EMPTY }
+    let rot = if mesh_pose.rotation.is_finite() { mesh_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let pose = ShapePose { position: mesh_pose.position, rotation: rot }
+    let cq = if cap_rot.is_finite() { cap_rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let axis_w = cq.mul_vec3(math.Vec3.Y)
+    let s0 = np_to_local(pose.position, rot, cap_pos.sub(axis_w.scale(cap_hh)))
+    let s1 = np_to_local(pose.position, rot, cap_pos.add(axis_w.scale(cap_hh)))
+    let r = cap_r
+    let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
+    let raw_count = 0u64
+    let tri_count = m.indices.len() / 3u64
+    let smin = s0.min(s1)
+    let smax = s0.max(s1)
+    for t in 0..tri_count {
+        let a = m.vertices[m.indices[t * 3u64].to_u64()]
+        let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+        let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+        let tmin = a.min(b).min(c)
+        let tmax = a.max(b).max(c)
+        if smax.x < tmin.x - r - TC_MARGIN || smin.x > tmax.x + r + TC_MARGIN { continue }
+        if smax.y < tmin.y - r - TC_MARGIN || smin.y > tmax.y + r + TC_MARGIN { continue }
+        if smax.z < tmin.z - r - TC_MARGIN || smin.z > tmax.z + r + TC_MARGIN { continue }
+        let n0 = b.sub(a).cross(c.sub(a))
+        let nl = n0.length()
+        if nl <= 1e-12f32 { continue }
+        let n = n0.scale(1.0f32 / nl)
+        // Plane crossing inside the triangle: pushout along the face normal.
+        let sd0 = s0.sub(a).dot(n)
+        let sd1 = s1.sub(a).dot(n)
+        if sd0 != sd1 && ((sd0 > 0.0f32) != (sd1 > 0.0f32) || sd0 == 0.0f32 || sd1 == 0.0f32) {
+            let tt = sd0 / (sd0 - sd1)
+            if tt >= 0.0f32 && tt <= 1.0f32 {
+                let qx = s0.add(s1.sub(s0).scale(tt))
+                let bary = tc_bary_raw(qx, a, b, c)
+                if bary.x >= -TC_EDGE_EPS && bary.y >= -TC_EDGE_EPS && bary.x + bary.y <= 1.0f32 + TC_EDGE_EPS {
+                    let min_sd = if sd0 < sd1 { sd0 } else { sd1 }
+                    if raw_count < TC_MAX_RAW {
+                        raw[raw_count] = tc_plane_contact(qx, n, min_sd, r, tc_feature(t, 2u32), pose, rot)
+                        raw_count = raw_count + 1u64
+                    }
+                    continue
+                }
+            }
+        }
+        // Closest segment-triangle pair: endpoints, then edges.
+        let best_d = 0.0f32
+        let best_pa = s0
+        let best_q = a
+        let best_b0 = 1.0f32
+        let best_b1 = 0.0f32
+        let best_b2 = 0.0f32
+        let found = false
+        let ct0 = tc_closest_tri(s0, a, b, c)
+        let d0 = s0.sub(ct0.q).length()
+        if d0 < r + TC_MARGIN {
+            found = true
+            best_d = d0
+            best_pa = s0
+            best_q = ct0.q
+            best_b0 = ct0.b0
+            best_b1 = ct0.b1
+            best_b2 = ct0.b2
+        }
+        let ct1 = tc_closest_tri(s1, a, b, c)
+        let d1 = s1.sub(ct1.q).length()
+        if d1 < r + TC_MARGIN && (!found || d1 < best_d) {
+            found = true
+            best_d = d1
+            best_pa = s1
+            best_q = ct1.q
+            best_b0 = ct1.b0
+            best_b1 = ct1.b1
+            best_b2 = ct1.b2
+        }
+        let e0 = a
+        let e1 = b
+        let e2 = c
+        for k in 0..3u64 {
+            let ea = if k == 0u64 { e0 } else if k == 1u64 { e1 } else { e2 }
+            let eb = if k == 0u64 { e1 } else if k == 1u64 { e2 } else { e0 }
+            let cp = math.closest_seg_seg(s0, s1, ea, eb)
+            let dd = cp.point_a.sub(cp.point_b).length()
+            if dd < r + TC_MARGIN && (!found || dd < best_d) {
+                let cte = tc_closest_tri(cp.point_b, a, b, c)
+                found = true
+                best_d = dd
+                best_pa = cp.point_a
+                best_q = cp.point_b
+                best_b0 = cte.b0
+                best_b1 = cte.b1
+                best_b2 = cte.b2
+            }
+        }
+        if !found { continue }
+        let inp = TcFeatureInput {
+            t: t, a: a, n: n, cl: best_pa, q: best_q, d: best_d,
+            b0: best_b0, b1: best_b1, b2: best_b2,
+        }
+        let _ = tc_resolve(m, inp, r, pose, rot, mut raw, mut raw_count)
+    }
+    sm_reduce(raw, raw_count)
+}
+
+/// Capsule (A) vs triangle mesh (B). Flipped wrapper.
+pub fn collide_capsule_trimesh(store: ShapeStore, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32, mesh: MeshId, mesh_pose: ShapePose) -> ShapeManifold {
+    sm_flip(collide_trimesh_capsule(store, mesh, mesh_pose, cap_pos, cap_rot, cap_r, cap_hh))
+}
+
+// --- Heightfield ------------------------------------------------------------
+
+@derive(Copy)
+priv struct TcHfSample {
+    pub h: f32
+    pub dhdx: f32
+    pub dhdz: f32
+    pub c0: u64
+    pub r0: u64
+}
+
+// Bilinear height and analytic gradient at local (lx, lz). Queries outside
+// the grid clamp to the border cell (documented border extension).
+priv fn tc_hf_sample(hf: HeightfieldShape, lx: f32, lz: f32) -> TcHfSample {
+    let cell = hf.cell_size
+    let cols = hf.cols.to_u64()
+    let rows = hf.rows.to_u64()
+    let fx = lx / cell + (cols - 1u64).to_f32() * 0.5f32
+    let fz = lz / cell + (rows - 1u64).to_f32() * 0.5f32
+    let c0f = std.f32.floor(fx)
+    let r0f = std.f32.floor(fz)
+    let cmax = (cols - 2u64).to_f32()
+    let rmax = (rows - 2u64).to_f32()
+    let c0c = if c0f < 0.0f32 { 0.0f32 } else if c0f > cmax { cmax } else { c0f }
+    let r0c = if r0f < 0.0f32 { 0.0f32 } else if r0f > rmax { rmax } else { r0f }
+    let c0 = std.f32.to_u64(c0c)
+    let r0 = std.f32.to_u64(r0c)
+    let u = fx - c0f
+    let uc = if u < 0.0f32 { 0.0f32 } else if u > 1.0f32 { 1.0f32 } else { u }
+    let w = fz - r0f
+    let wc = if w < 0.0f32 { 0.0f32 } else if w > 1.0f32 { 1.0f32 } else { w }
+    let h00 = hf.heights[r0 * cols + c0]
+    let h10 = hf.heights[r0 * cols + c0 + 1u64]
+    let h01 = hf.heights[(r0 + 1u64) * cols + c0]
+    let h11 = hf.heights[(r0 + 1u64) * cols + c0 + 1u64]
+    let h = h00 * (1.0f32 - uc) * (1.0f32 - wc) + h10 * uc * (1.0f32 - wc) + h01 * (1.0f32 - uc) * wc + h11 * uc * wc
+    let dhdx = ((h10 - h00) * (1.0f32 - wc) + (h11 - h01) * wc) / cell
+    let dhdz = ((h01 - h00) * (1.0f32 - uc) + (h11 - h10) * uc) / cell
+    TcHfSample { h: h, dhdx: dhdx, dhdz: dhdz, c0: c0, r0: r0 }
+}
+
+// Heightfield contact at local center cl with sample smp: mid-surface point
+// between the vertical surface point and the shape surface.
+priv fn tc_hf_contact(cl: math.Vec3, smp: TcHfSample, n_local: math.Vec3, sd: f32, r: f32, pose: ShapePose, rot: math.Quat) -> ContactPoint {
+    let depth = r - sd
+    let depthc = if depth < 0.0f32 { 0.0f32 } else { depth }
+    let p_local = math.Vec3.new(cl.x, smp.h, cl.z)
+    let s_local = cl.sub(n_local.scale(r))
+    let mid_local = p_local.add(s_local).scale(0.5f32)
+    let feature = (std.u64.to_u32(smp.r0) << 16u32) | std.u64.to_u32(smp.c0)
+    ContactPoint {
+        point: np_to_world(pose.position, rot, mid_local),
+        normal: rot.mul_vec3(n_local),
+        penetration: depthc,
+        feature: feature,
+    }
+}
+
+/// Heightfield (A) vs sphere (B). Normal from the field toward the sphere.
+/// .None for stale ids, non-finite input or no contact.
+pub fn collide_heightfield_sphere(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, sphere_pos: math.Vec3, sphere_r: f32) -> Option<ContactPoint> {
+    if !sphere_pos.is_finite() || !std.f32.is_finite(sphere_r) || sphere_r <= 0.0f32 { return .None }
+    if !field_pose.position.is_finite() { return .None }
+    if !store.heightfields.valid(field.slot, field.gen) { return .None }
+    let s = store.heightfields.slots[field.slot.to_u64()]
+    let .Some(hf) = s.value else { return .None }
+    let rot = if field_pose.rotation.is_finite() { field_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let pose = ShapePose { position: field_pose.position, rotation: rot }
+    let cl = np_to_local(pose.position, rot, sphere_pos)
+    let r = sphere_r
+    let smp = tc_hf_sample(hf, cl.x, cl.z)
+    let n_local = math.Vec3.new(-smp.dhdx, 1.0f32, -smp.dhdz).normalize_or_zero()
+    let sd = (cl.y - smp.h) * n_local.y
+    if sd >= r + TC_MARGIN || sd <= -r { return .None }
+    .Some(tc_hf_contact(cl, smp, n_local, sd, r, pose, rot))
+}
+
+/// Sphere (A) vs heightfield (B). Flipped wrapper.
+pub fn collide_sphere_heightfield(store: ShapeStore, sphere_pos: math.Vec3, sphere_r: f32, field: HeightfieldId, field_pose: ShapePose) -> Option<ContactPoint> {
+    let r = collide_heightfield_sphere(store, field, field_pose, sphere_pos, sphere_r)
+    match r {
+        .Some(cp) => .Some(ContactPoint {
+            point: cp.point,
+            normal: cp.normal.neg(),
+            penetration: cp.penetration,
+            feature: cp.feature,
+        }),
+        .None => .None,
+    }
+}
+
+/// Heightfield (A) vs capsule (B). The segment is sampled by ternary search
+/// on the vertical gap plus both endpoints (approximation, documented); the
+/// contact uses the sample at the closest segment point.
+pub fn collide_heightfield_capsule(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32) -> Option<ContactPoint> {
+    if !cap_pos.is_finite() || !std.f32.is_finite(cap_r) || cap_r <= 0.0f32 || !std.f32.is_finite(cap_hh) || cap_hh < 0.0f32 { return .None }
+    if !field_pose.position.is_finite() { return .None }
+    if !store.heightfields.valid(field.slot, field.gen) { return .None }
+    let s = store.heightfields.slots[field.slot.to_u64()]
+    let .Some(hf) = s.value else { return .None }
+    let rot = if field_pose.rotation.is_finite() { field_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let pose = ShapePose { position: field_pose.position, rotation: rot }
+    let cq = if cap_rot.is_finite() { cap_rot.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let axis_w = cq.mul_vec3(math.Vec3.Y)
+    let s0 = np_to_local(pose.position, rot, cap_pos.sub(axis_w.scale(cap_hh)))
+    let s1 = np_to_local(pose.position, rot, cap_pos.add(axis_w.scale(cap_hh)))
+    let r = cap_r
+    let seg = s1.sub(s0)
+    let lo = 0.0f32
+    let hi = 1.0f32
+    let it = 0u64
+    while it < 48u64 {
+        let m1 = lo + (hi - lo) / 3.0f32
+        let m2 = hi - (hi - lo) / 3.0f32
+        let p1 = s0.add(seg.scale(m1))
+        let p2 = s0.add(seg.scale(m2))
+        let g1 = p1.y - tc_hf_sample(hf, p1.x, p1.z).h
+        let g2 = p2.y - tc_hf_sample(hf, p2.x, p2.z).h
+        if g1 < g2 { hi = m2 } else { lo = m1 }
+        it = it + 1u64
+    }
+    let best_t = 0.0f32
+    let best_g = 0.0f32
+    let found = false
+    for k in 0..3u64 {
+        let t = if k == 0u64 { 0.0f32 } else if k == 1u64 { 1.0f32 } else { (lo + hi) * 0.5f32 }
+        let p = s0.add(seg.scale(t))
+        let g = p.y - tc_hf_sample(hf, p.x, p.z).h
+        if !found || g < best_g {
+            found = true
+            best_g = g
+            best_t = t
+        }
+    }
+    if !found { return .None }
+    let p = s0.add(seg.scale(best_t))
+    let smp = tc_hf_sample(hf, p.x, p.z)
+    let n_local = math.Vec3.new(-smp.dhdx, 1.0f32, -smp.dhdz).normalize_or_zero()
+    let sd = best_g * n_local.y
+    if sd >= r + TC_MARGIN || sd <= -r { return .None }
+    .Some(tc_hf_contact(p, smp, n_local, sd, r, pose, rot))
+}
+
+/// Capsule (A) vs heightfield (B). Flipped wrapper.
+pub fn collide_capsule_heightfield(store: ShapeStore, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32, field: HeightfieldId, field_pose: ShapePose) -> Option<ContactPoint> {
+    let r = collide_heightfield_capsule(store, field, field_pose, cap_pos, cap_rot, cap_r, cap_hh)
+    match r {
+        .Some(cp) => .Some(ContactPoint {
+            point: cp.point,
+            normal: cp.normal.neg(),
+            penetration: cp.penetration,
+            feature: cp.feature,
+        }),
+        .None => .None,
+    }
+}

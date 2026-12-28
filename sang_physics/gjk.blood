@@ -1,0 +1,712 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::gjk — GJK distance and EPA penetration depth between convex
+// shapes, computed in f64 internally.
+//
+// Why f64: Fletch M45 defect class (G03/G07) — f32 GJK/EPA misses shallow
+// overlaps and can return non-minimal translation directions. All internal
+// geometry here is f64; shapes and poses enter as f32 and supports are
+// evaluated through shape_support_local, so support points are quantized to
+// f32 inputs. Convergence tolerances are set above that quantization
+// (1e-6) and below the f32 output resolution of ContactPoint.
+//
+// Conventions (shared with narrowphase.blood): the contact normal is unit
+// and points from A toward B (the solver pushes B along +normal); the point
+// is the mid-surface point between the two support points along the normal;
+// penetration >= 0 and touching (depth 0) is a contact, not a miss.
+//
+// Zero heap allocation: fixed-capacity arrays everywhere. Exceeding a
+// capacity or a degenerate polytope returns an explicit EpaResult.Degenerate
+// and collide_convex falls back to an explicit center-direction contact,
+// never a silent miss.
+// ============================================================================
+
+/// f64 vector for GJK/EPA internals.
+@derive(Copy)
+priv struct GVec {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+priv const GV_ZERO: GVec = GVec { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+priv const GV_X: GVec = GVec { x: 1.0f64, y: 0.0f64, z: 0.0f64 }
+priv const GV_NX: GVec = GVec { x: -1.0f64, y: 0.0f64, z: 0.0f64 }
+priv const GV_Y: GVec = GVec { x: 0.0f64, y: 1.0f64, z: 0.0f64 }
+priv const GV_NY: GVec = GVec { x: 0.0f64, y: -1.0f64, z: 0.0f64 }
+priv const GV_Z: GVec = GVec { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+priv const GV_NZ: GVec = GVec { x: 0.0f64, y: 0.0f64, z: -1.0f64 }
+
+priv fn g_add(a: GVec, b: GVec) -> GVec { GVec { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+priv fn g_sub(a: GVec, b: GVec) -> GVec { GVec { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn g_scale(a: GVec, s: f64) -> GVec { GVec { x: a.x * s, y: a.y * s, z: a.z * s } }
+priv fn g_dot(a: GVec, b: GVec) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn g_cross(a: GVec, b: GVec) -> GVec {
+    GVec {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+priv fn g_len(a: GVec) -> f64 { std.f64.sqrt(g_dot(a, a)) }
+priv fn g_neg(a: GVec) -> GVec { g_scale(a, -1.0f64) }
+priv fn g_norm(a: GVec) -> GVec {
+    let l = g_len(a)
+    if l > 0.0f64 { return g_scale(a, 1.0f64 / l) }
+    GV_X
+}
+priv fn g_from_v3(v: math.Vec3) -> GVec {
+    GVec { x: std.f32.to_f64(v.x), y: std.f32.to_f64(v.y), z: std.f32.to_f64(v.z) }
+}
+priv fn g_to_v3(g: GVec) -> math.Vec3 {
+    math.Vec3.new(std.f64.to_f32(g.x), std.f64.to_f32(g.y), std.f64.to_f32(g.z))
+}
+
+// Rotate v by quat q (q * v * q^-1), in f64 so poses keep full precision.
+priv fn g_quat_rot(q: math.Quat, v: GVec) -> GVec {
+    let qv = GVec { x: std.f32.to_f64(q.x), y: std.f32.to_f64(q.y), z: std.f32.to_f64(q.z) }
+    let qw = std.f32.to_f64(q.w)
+    let t = g_scale(g_cross(qv, v), 2.0f64)
+    g_add(g_add(v, g_scale(t, qw)), g_cross(qv, t))
+}
+priv fn g_quat_rot_inv(q: math.Quat, v: GVec) -> GVec {
+    let qv = GVec { x: -std.f32.to_f64(q.x), y: -std.f32.to_f64(q.y), z: -std.f32.to_f64(q.z) }
+    let qw = std.f32.to_f64(q.w)
+    let t = g_scale(g_cross(qv, v), 2.0f64)
+    g_add(g_add(v, g_scale(t, qw)), g_cross(qv, t))
+}
+
+/// World-space support point of a shape along dir, in f64. .None for stale
+/// ids and static-only shapes (no convex support mapping).
+priv fn g_support(store: ShapeStore, shape: Shape, pose: ShapePose, dir: GVec) -> Option<GVec> {
+    if !pose.position.is_finite() { return .None }
+    let q = if pose.rotation.is_finite() { pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let local_dir = g_quat_rot_inv(q, dir)
+    let local_opt = shape_support_local(store, shape, g_to_v3(local_dir))
+    let .Some(local) = local_opt else { return .None }
+    .Some(g_add(g_quat_rot(q, g_from_v3(local)), g_from_v3(pose.position)))
+}
+
+/// Support point of the Minkowski difference A - B along dir.
+priv fn g_mink(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, dir: GVec) -> Option<GVec> {
+    let pa_opt = g_support(store, a_shape, a_pose, dir)
+    let pb_opt = g_support(store, b_shape, b_pose, g_neg(dir))
+    let .Some(pa) = pa_opt else { return .None }
+    let .Some(pb) = pb_opt else { return .None }
+    .Some(g_sub(pa, pb))
+}
+
+// --- Closest point helpers (origin as query point) -------------------------
+
+priv fn g_closest_seg(a: GVec, b: GVec) -> GVec {
+    let ab = g_sub(b, a)
+    let d = g_dot(ab, ab)
+    if d <= 0.0f64 { return a }
+    let t = g_dot(g_neg(a), ab) / d
+    let tc = if t < 0.0f64 { 0.0f64 } else if t > 1.0f64 { 1.0f64 } else { t }
+    g_add(a, g_scale(ab, tc))
+}
+
+priv fn g_closest_tri(a: GVec, b: GVec, c: GVec) -> GVec {
+    let ab = g_sub(b, a)
+    let ac = g_sub(c, a)
+    let ap = g_neg(a)
+    let d1 = g_dot(ab, ap)
+    let d2 = g_dot(ac, ap)
+    if d1 <= 0.0f64 && d2 <= 0.0f64 { return a }
+    let bp = g_neg(b)
+    let d3 = g_dot(ab, bp)
+    let d4 = g_dot(ac, bp)
+    if d3 >= 0.0f64 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f64 && d1 >= 0.0f64 && d3 <= 0.0f64 {
+        return g_add(a, g_scale(ab, d1 / (d1 - d3)))
+    }
+    let cp = g_neg(c)
+    let d5 = g_dot(ab, cp)
+    let d6 = g_dot(ac, cp)
+    if d6 >= 0.0f64 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f64 && d2 >= 0.0f64 && d6 <= 0.0f64 {
+        return g_add(a, g_scale(ac, d2 / (d2 - d6)))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f64 && (d4 - d3) >= 0.0f64 && (d5 - d6) >= 0.0f64 {
+        return g_add(b, g_scale(g_sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))))
+    }
+    let denom = 1.0f64 / (va + vb + vc)
+    g_add(a, g_add(g_scale(ab, vb * denom), g_scale(ac, vc * denom)))
+}
+
+// --- GJK -------------------------------------------------------------------
+
+/// Result of a GJK distance query between two convex shapes.
+@derive(Copy)
+pub enum GjkDistance {
+    Separated { distance: f64 },
+    Contact,
+}
+
+priv const GJK_MAX_ITER: u64 = 128u64
+priv const GJK_CONTACT_D2: f64 = 1e-24f64
+priv const GJK_CONVERGE_REL: f64 = 1e-7f64
+priv const GJK_DUP_EPS: f64 = 1e-9f64
+/// Gaps below this width report a zero-depth touching contact, so resting
+/// contacts survive f32 pose quantization.
+priv const GJK_TOUCH_MARGIN: f64 = 1e-5f64
+
+/// Internal GJK state: simplex (up to 4 points), its size and the closest
+/// point of the simplex to the origin.
+@derive(Copy)
+priv struct GjkState {
+    pub simplex: [GVec; 4]
+    pub count: u64
+    pub closest: GVec
+}
+
+/// Outcome of a GJK run: the distance verdict plus the final simplex (used
+/// as EPA starting candidates on contact).
+@derive(Copy)
+priv struct GjkOutcome {
+    pub dist: GjkDistance
+    pub simplex: [GVec; 4]
+    pub count: u64
+    pub closest: GVec
+}
+
+priv fn gjk_reduce2(s: GjkState) -> GjkState {
+    let p0 = s.simplex[0u64]
+    let p1 = s.simplex[1u64]
+    let closest = g_closest_seg(p0, p1)
+    let ab = g_sub(p1, p0)
+    let dd = g_dot(ab, ab)
+    let t = if dd > 0.0f64 { g_dot(g_sub(closest, p0), ab) / dd } else { 0.0f64 }
+    if t <= 0.0f64 {
+        GjkState { simplex: [p0, GV_ZERO, GV_ZERO, GV_ZERO], count: 1u64, closest: closest }
+    } else if t >= 1.0f64 {
+        GjkState { simplex: [p1, GV_ZERO, GV_ZERO, GV_ZERO], count: 1u64, closest: closest }
+    } else {
+        GjkState { simplex: [p0, p1, GV_ZERO, GV_ZERO], count: 2u64, closest: closest }
+    }
+}
+
+// Reduce a triangle simplex to its closest feature (triangle, edge or point).
+priv fn gjk_reduce3(s: GjkState) -> GjkState {
+    let p0 = s.simplex[0u64]
+    let p1 = s.simplex[1u64]
+    let p2 = s.simplex[2u64]
+    let closest = g_closest_tri(p0, p1, p2)
+    let c0 = g_closest_seg(p0, p1)
+    let c1 = g_closest_seg(p1, p2)
+    let c2 = g_closest_seg(p2, p0)
+    let d_tri = g_len(closest)
+    let d0 = g_len(c0)
+    let d1 = g_len(c1)
+    let d2 = g_len(c2)
+    let m = if d_tri < d0 { d_tri } else { d0 }
+    let m2 = if d1 < m { d1 } else { m }
+    let m3 = if d2 < m2 { d2 } else { m2 }
+    if m3 == d0 && d0 < d_tri - 1e-15f64 {
+        GjkState { simplex: [p0, p1, GV_ZERO, GV_ZERO], count: 2u64, closest: c0 }
+    } else if m3 == d1 && d1 < d_tri - 1e-15f64 {
+        GjkState { simplex: [p1, p2, GV_ZERO, GV_ZERO], count: 2u64, closest: c1 }
+    } else if m3 == d2 && d2 < d_tri - 1e-15f64 {
+        GjkState { simplex: [p2, p0, GV_ZERO, GV_ZERO], count: 2u64, closest: c2 }
+    } else {
+        GjkState { simplex: [p0, p1, p2, GV_ZERO], count: 3u64, closest: closest }
+    }
+}
+
+priv enum GjkReduce4 {
+    Contact,
+    Reduced { state: GjkState },
+}
+
+// Reduce a tetrahedron simplex: Contact when the origin is strictly inside
+// a non-degenerate tetra, otherwise the closest face (then edge) reduction.
+priv fn gjk_reduce4(s: GjkState) -> GjkReduce4 {
+    let a = s.simplex[0u64]
+    let b = s.simplex[1u64]
+    let c = s.simplex[2u64]
+    let d = s.simplex[3u64]
+    let vol = std.f64.abs(g_dot(g_sub(b, a), g_cross(g_sub(c, a), g_sub(d, a)))) / 6.0f64
+    // Faces as (f0, f1, f2, opposite) index quadruples into [a, b, c, d].
+    let quads: [[u64; 4]; 4] = [
+        [0u64, 1u64, 2u64, 3u64],
+        [0u64, 2u64, 3u64, 1u64],
+        [0u64, 3u64, 1u64, 2u64],
+        [1u64, 3u64, 2u64, 0u64],
+    ]
+    let pts: [GVec; 4] = [a, b, c, d]
+    let inside = vol > 1e-12f64
+    let best_dist = 0.0f64
+    let best_quad = 0u64
+    let found = false
+    for qi in 0..4u64 {
+        let q = quads[qi]
+        let f0 = pts[q[0u64]]
+        let f1 = pts[q[1u64]]
+        let f2 = pts[q[2u64]]
+        let opp = pts[q[3u64]]
+        let n0 = g_cross(g_sub(f1, f0), g_sub(f2, f0))
+        let nl = g_len(n0)
+        if nl <= 0.0f64 { continue }
+        let nn = g_scale(n0, 1.0f64 / nl)
+        let outward = if g_dot(nn, g_sub(opp, f0)) > 0.0f64 { g_neg(nn) } else { nn }
+        let sd = g_dot(outward, g_neg(f0))
+        if sd > 1e-12f64 {
+            inside = false
+            let cp = g_closest_tri(f0, f1, f2)
+            let cd = g_len(cp)
+            if !found || cd < best_dist {
+                found = true
+                best_dist = cd
+                best_quad = qi
+            }
+        }
+    }
+    if inside { return .Contact }
+    let qi = if found { best_quad } else { 0u64 }
+    // Degenerate tetra with no face clearly outside: reduce to the closest
+    // triangle overall (deterministic: lowest quad index on ties).
+    let q = quads[qi]
+    if !found {
+        let bd = 0.0f64
+        let bq = 0u64
+        let bfound = false
+        for qj in 0..4u64 {
+            let q2 = quads[qj]
+            let cp = g_closest_tri(pts[q2[0u64]], pts[q2[1u64]], pts[q2[2u64]])
+            let cd = g_len(cp)
+            if !bfound || cd < bd {
+                bfound = true
+                bd = cd
+                bq = qj
+            }
+        }
+        let q3 = quads[bq]
+        let tri = GjkState {
+            simplex: [pts[q3[0u64]], pts[q3[1u64]], pts[q3[2u64]], GV_ZERO],
+            count: 3u64,
+            closest: g_closest_tri(pts[q3[0u64]], pts[q3[1u64]], pts[q3[2u64]]),
+        }
+        return .Reduced { state: gjk_reduce3(tri) }
+    }
+    let tri = GjkState {
+        simplex: [pts[q[0u64]], pts[q[1u64]], pts[q[2u64]], GV_ZERO],
+        count: 3u64,
+        closest: g_closest_tri(pts[q[0u64]], pts[q[1u64]], pts[q[2u64]]),
+    }
+    .Reduced { state: gjk_reduce3(tri) }
+}
+
+priv fn gjk_run(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> Option<GjkOutcome> {
+    let first_opt = g_mink(store, a_shape, a_pose, b_shape, b_pose, GV_X)
+    let .Some(first) = first_opt else { return .None }
+    let state = GjkState {
+        simplex: [first, GV_ZERO, GV_ZERO, GV_ZERO],
+        count: 1u64,
+        closest: first,
+    }
+    let it = 0u64
+    while it < GJK_MAX_ITER {
+        let d2 = g_dot(state.closest, state.closest)
+        if d2 <= GJK_CONTACT_D2 {
+            return .Some(GjkOutcome { dist: .Contact, simplex: state.simplex, count: state.count, closest: state.closest })
+        }
+        let dir = g_neg(state.closest)
+        let w_opt = g_mink(store, a_shape, a_pose, b_shape, b_pose, dir)
+        let .Some(w) = w_opt else { return .None }
+        let base = if d2 > 1.0f64 { d2 } else { 1.0f64 }
+        let prog = g_dot(w, dir) - g_dot(state.closest, dir)
+        if prog <= GJK_CONVERGE_REL * base {
+            return .Some(GjkOutcome {
+                dist: .Separated { distance: std.f64.sqrt(d2) },
+                simplex: state.simplex,
+                count: state.count,
+                closest: state.closest,
+            })
+        }
+        let dup = false
+        for i in 0..state.count {
+            if g_len(g_sub(w, state.simplex[i])) <= GJK_DUP_EPS { dup = true }
+        }
+        if dup {
+            return .Some(GjkOutcome {
+                dist: .Separated { distance: std.f64.sqrt(d2) },
+                simplex: state.simplex,
+                count: state.count,
+                closest: state.closest,
+            })
+        }
+        if state.count >= 4u64 { return .None }
+        state.simplex[state.count] = w
+        state.count = state.count + 1u64
+        if state.count == 2u64 {
+            state = gjk_reduce2(state)
+        } else if state.count == 3u64 {
+            state = gjk_reduce3(state)
+        } else if state.count == 4u64 {
+            let r = gjk_reduce4(state)
+            match r {
+                GjkReduce4.Contact => {
+                    return .Some(GjkOutcome { dist: .Contact, simplex: state.simplex, count: 4u64, closest: state.closest })
+                }
+                GjkReduce4.Reduced { state: ns } => { state = ns }
+            }
+        }
+        it = it + 1u64
+    }
+    // Iteration cap: explicit verdict from the current closest point.
+    .Some(GjkOutcome {
+        dist: .Separated { distance: g_len(state.closest) },
+        simplex: state.simplex,
+        count: state.count,
+        closest: state.closest,
+    })
+}
+
+/// GJK distance between two convex shapes in world poses. .None when a
+/// shape has no convex support (stale id, trimesh, heightfield) or a pose
+/// is non-finite.
+pub fn gjk_distance(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> Option<GjkDistance> {
+    let outcome_opt = gjk_run(store, a_shape, a_pose, b_shape, b_pose)
+    let .Some(outcome) = outcome_opt else { return .None }
+    .Some(outcome.dist)
+}
+
+// --- EPA -------------------------------------------------------------------
+
+/// Result of an EPA penetration query.
+@derive(Copy)
+pub enum EpaResult {
+    Touching { normal: math.Vec3 },
+    Overlap { normal: math.Vec3, depth: f64 },
+    Degenerate,
+}
+
+priv const EPA_MAX_ITER: u64 = 128u64
+priv const EPA_TOL: f64 = 1e-6f64
+priv const EPA_TOUCH_DEPTH: f64 = 1e-6f64
+priv const EPA_MAX_VERTS: u64 = 32u64
+priv const EPA_MAX_FACES: u64 = 64u64
+priv const EPA_MAX_HORIZON: u64 = 192u64
+
+@derive(Copy)
+priv struct GFace {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub n: GVec
+    pub d: f64
+}
+
+priv const GF_ZERO: GFace = GFace { a: 0u64, b: 0u64, c: 0u64, n: GV_ZERO, d: 0.0f64 }
+
+// Face through verts (i, j, k) with outward normal (away from the origin);
+// .None when degenerate. Winding swaps when the normal pointed inward.
+priv fn g_epa_face(a: GVec, b: GVec, c: GVec, i: u64, j: u64, k: u64) -> Option<GFace> {
+    let n0 = g_cross(g_sub(b, a), g_sub(c, a))
+    let nl = g_len(n0)
+    if nl < 1e-14f64 { return .None }
+    let n = g_scale(n0, 1.0f64 / nl)
+    let dd = g_dot(n, a)
+    if dd < 0.0f64 {
+        return .Some(GFace { a: i, b: k, c: j, n: g_neg(n), d: -dd })
+    }
+    .Some(GFace { a: i, b: j, c: k, n: n, d: dd })
+}
+
+@derive(Copy)
+priv struct GTetra {
+    pub pts: [GVec; 4]
+}
+
+// Build a tetrahedron containing the origin from candidate points. Pass 1
+// requires the origin strictly inside; pass 2 accepts it on the boundary
+// (touching configurations). Deterministic: first combination in index order.
+priv fn g_build_tetra(cands: [GVec; 10], ccount: u64) -> Option<GTetra> {
+    let pts: [GVec; 10] = [GV_ZERO; 10]
+    let n = 0u64
+    for i in 0..ccount {
+        let c = cands[i]
+        let dup = false
+        for j in 0..n {
+            if g_len(g_sub(c, pts[j])) < 1e-9f64 { dup = true }
+        }
+        if !dup && n < 10u64 {
+            pts[n] = c
+            n = n + 1u64
+        }
+    }
+    if n < 4u64 { return .None }
+    let pass = 0u64
+    while pass < 2u64 {
+        let strict = pass == 0u64
+        let i = 0u64
+        while i < n {
+            let j = i + 1u64
+            while j < n {
+                let k = j + 1u64
+                while k < n {
+                    let l = k + 1u64
+                    while l < n {
+                        let t0 = pts[i]
+                        let t1 = pts[j]
+                        let t2 = pts[k]
+                        let t3 = pts[l]
+                        let vol = std.f64.abs(g_dot(g_sub(t1, t0), g_cross(g_sub(t2, t0), g_sub(t3, t0)))) / 6.0f64
+                        if vol > 1e-12f64 {
+                            let quads: [[u64; 4]; 4] = [
+                                [0u64, 1u64, 2u64, 3u64],
+                                [0u64, 2u64, 3u64, 1u64],
+                                [0u64, 3u64, 1u64, 2u64],
+                                [1u64, 3u64, 2u64, 0u64],
+                            ]
+                            let tp: [GVec; 4] = [t0, t1, t2, t3]
+                            let ok = true
+                            for qi in 0..4u64 {
+                                let q = quads[qi]
+                                let fa = tp[q[0u64]]
+                                let fb = tp[q[1u64]]
+                                let fc = tp[q[2u64]]
+                                let fo = tp[q[3u64]]
+                                let nn = g_norm(g_cross(g_sub(fb, fa), g_sub(fc, fa)))
+                                let nn2 = if g_dot(nn, g_sub(fo, fa)) > 0.0f64 { g_neg(nn) } else { nn }
+                                let sd = g_dot(nn2, g_neg(fa))
+                                let bad = if strict { sd > -1e-9f64 } else { sd > 1e-9f64 }
+                                if bad { ok = false }
+                            }
+                            if ok {
+                                return .Some(GTetra { pts: [t0, t1, t2, t3] })
+                            }
+                        }
+                        l = l + 1u64
+                    }
+                    k = k + 1u64
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        pass = pass + 1u64
+    }
+    .None
+}
+
+priv fn g_epa_verdict(n: GVec, d: f64) -> EpaResult {
+    if d <= EPA_TOUCH_DEPTH {
+        return .Touching { normal: g_to_v3(g_norm(n)) }
+    }
+    .Overlap { normal: g_to_v3(g_norm(n)), depth: d }
+}
+
+priv fn epa_run(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, simplex: [GVec; 4], scount: u64) -> EpaResult {
+    let cands: [GVec; 10] = [GV_ZERO; 10]
+    let ccount = 0u64
+    for i in 0..scount {
+        if ccount < 10u64 {
+            cands[ccount] = simplex[i]
+            ccount = ccount + 1u64
+        }
+    }
+    let axes: [GVec; 6] = [GV_X, GV_NX, GV_Y, GV_NY, GV_Z, GV_NZ]
+    for ai in 0..6u64 {
+        let p_opt = g_mink(store, a_shape, a_pose, b_shape, b_pose, axes[ai])
+        let .Some(p) = p_opt else { return .Degenerate }
+        if ccount < 10u64 {
+            cands[ccount] = p
+            ccount = ccount + 1u64
+        }
+    }
+    let tet_opt = g_build_tetra(cands, ccount)
+    let .Some(tet) = tet_opt else { return .Degenerate }
+    let verts: [GVec; 32] = [GV_ZERO; 32]
+    verts[0u64] = tet.pts[0u64]
+    verts[1u64] = tet.pts[1u64]
+    verts[2u64] = tet.pts[2u64]
+    verts[3u64] = tet.pts[3u64]
+    let vcount = 4u64
+    let faces: [GFace; 64] = [GF_ZERO; 64]
+    let fcount = 0u64
+    let f0 = g_epa_face(verts[0u64], verts[1u64], verts[2u64], 0u64, 1u64, 2u64)
+    let f1 = g_epa_face(verts[0u64], verts[3u64], verts[1u64], 0u64, 3u64, 1u64)
+    let f2 = g_epa_face(verts[0u64], verts[2u64], verts[3u64], 0u64, 2u64, 3u64)
+    let f3 = g_epa_face(verts[1u64], verts[3u64], verts[2u64], 1u64, 3u64, 2u64)
+    let .Some(fa) = f0 else { return .Degenerate }
+    let .Some(fb) = f1 else { return .Degenerate }
+    let .Some(fc) = f2 else { return .Degenerate }
+    let .Some(fd) = f3 else { return .Degenerate }
+    faces[0u64] = fa
+    faces[1u64] = fb
+    faces[2u64] = fc
+    faces[3u64] = fd
+    fcount = 4u64
+    let it = 0u64
+    while it < EPA_MAX_ITER {
+        let min_d = 0.0f64
+        let fi = 0u64
+        let first = true
+        for i in 0..fcount {
+            if first || faces[i].d < min_d {
+                first = false
+                min_d = faces[i].d
+                fi = i
+            }
+        }
+        let f = faces[fi]
+        let p_opt = g_mink(store, a_shape, a_pose, b_shape, b_pose, f.n)
+        let .Some(p) = p_opt else { return .Degenerate }
+        let dp = g_dot(f.n, p)
+        if dp - f.d < EPA_TOL {
+            return g_epa_verdict(f.n, f.d)
+        }
+        if vcount >= EPA_MAX_VERTS { return .Degenerate }
+        let vi = vcount
+        verts[vi] = p
+        vcount = vcount + 1u64
+        let horizon: [[u64; 2]; 192] = [[0u64, 0u64]; 192]
+        let hcount = 0u64
+        let kept: [GFace; 64] = [GF_ZERO; 64]
+        let kcount = 0u64
+        for i in 0..fcount {
+            let g = faces[i]
+            if g_dot(g.n, g_sub(p, verts[g.a])) > 1e-12f64 {
+                if hcount + 3u64 > EPA_MAX_HORIZON { return .Degenerate }
+                horizon[hcount] = [g.a, g.b]
+                horizon[hcount + 1u64] = [g.b, g.c]
+                horizon[hcount + 2u64] = [g.c, g.a]
+                hcount = hcount + 3u64
+            } else {
+                if kcount >= EPA_MAX_FACES { return .Degenerate }
+                kept[kcount] = g
+                kcount = kcount + 1u64
+            }
+        }
+        let new_faces: [GFace; 64] = [GF_ZERO; 64]
+        let nfcount = 0u64
+        for e in 0..hcount {
+            let x = horizon[e][0u64]
+            let y = horizon[e][1u64]
+            let cnt = 0u64
+            for e2 in 0..hcount {
+                let x2 = horizon[e2][0u64]
+                let y2 = horizon[e2][1u64]
+                if (x == x2 && y == y2) || (x == y2 && y == x2) { cnt = cnt + 1u64 }
+            }
+            if cnt == 1u64 {
+                let nf = g_epa_face(verts[x], verts[y], verts[vi], x, y, vi)
+                let .Some(face) = nf else { continue }
+                if nfcount >= EPA_MAX_FACES { return .Degenerate }
+                new_faces[nfcount] = face
+                nfcount = nfcount + 1u64
+            }
+        }
+        if kcount + nfcount > EPA_MAX_FACES { return .Degenerate }
+        for i in 0..kcount { faces[i] = kept[i] }
+        for i in 0..nfcount { faces[kcount + i] = new_faces[i] }
+        fcount = kcount + nfcount
+        if fcount == 0u64 { return .Degenerate }
+        it = it + 1u64
+    }
+    .Degenerate
+}
+
+// --- Public contact entry point --------------------------------------------
+
+// Mid-surface contact from a normal: support points of A along +n and of B
+// along -n, averaged. Lies on the contact surface (at the patch boundary
+// for face contacts, where box_box.blood provides the full manifold).
+priv fn g_make_contact(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, n: GVec, depth: f64) -> Option<ContactPoint> {
+    let pa_opt = g_support(store, a_shape, a_pose, n)
+    let pb_opt = g_support(store, b_shape, b_pose, g_neg(n))
+    let .Some(pa) = pa_opt else { return .None }
+    let .Some(pb) = pb_opt else { return .None }
+    let mid = g_scale(g_add(pa, pb), 0.5f64)
+    .Some(ContactPoint {
+        point: g_to_v3(mid),
+        normal: g_to_v3(g_norm(n)),
+        penetration: std.f64.to_f32(depth),
+        feature: 0u32,
+    })
+}
+
+// Explicit fallback when EPA degenerates: center-direction normal and
+// support-based depth along it. Never a silent miss.
+priv fn g_fallback_contact(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> Option<ContactPoint> {
+    let d = g_sub(g_from_v3(b_pose.position), g_from_v3(a_pose.position))
+    let dist = g_len(d)
+    let n = if dist > 1e-12f64 { g_scale(d, 1.0f64 / dist) } else { GV_X }
+    let pa_opt = g_support(store, a_shape, a_pose, n)
+    let pb_opt = g_support(store, b_shape, b_pose, g_neg(n))
+    let .Some(pa) = pa_opt else { return .None }
+    let .Some(pb) = pb_opt else { return .None }
+    let depth = g_dot(g_sub(pa, pb), n)
+    if depth <= 0.0f64 { return .None }
+    let mid = g_scale(g_add(pa, pb), 0.5f64)
+    .Some(ContactPoint {
+        point: g_to_v3(mid),
+        normal: g_to_v3(n),
+        penetration: std.f64.to_f32(depth),
+        feature: 0u32,
+    })
+}
+
+/// Speculative contact hint: when GJK separates the shapes by at most
+/// margin, returns a contact whose penetration is the negated gap
+/// (negative = separated) and whose normal points from A to B (derived
+/// from the closest Minkowski point). .None when the gap exceeds margin,
+/// when the shapes touch or overlap (use collide_convex), or on stale ids.
+pub fn gjk_hint(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, margin: f64) -> Option<ContactPoint> {
+    let outcome_opt = gjk_run(store, a_shape, a_pose, b_shape, b_pose)
+    let .Some(outcome) = outcome_opt else { return .None }
+    match outcome.dist {
+        GjkDistance.Contact => .None,
+        GjkDistance.Separated { distance } => {
+            if distance > margin { return .None }
+            let n = g_neg(g_norm(outcome.closest))
+            let pa_opt = g_support(store, a_shape, a_pose, n)
+            let pb_opt = g_support(store, b_shape, b_pose, g_neg(n))
+            let .Some(pa) = pa_opt else { return .None }
+            let .Some(pb) = pb_opt else { return .None }
+            let mid = g_scale(g_add(pa, pb), 0.5f64)
+            .Some(ContactPoint {
+                point: g_to_v3(mid),
+                normal: g_to_v3(n),
+                penetration: -std.f64.to_f32(distance),
+                feature: 0u32,
+            })
+        }
+    }
+}
+
+/// Full convex-convex contact: GJK then EPA. Normal from A to B,
+/// mid-surface point, penetration >= 0 (touching included). .None when
+/// separated, when a shape has no convex support (stale id, trimesh,
+/// heightfield) or a pose is non-finite.
+pub fn collide_convex(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> Option<ContactPoint> {
+    let outcome_opt = gjk_run(store, a_shape, a_pose, b_shape, b_pose)
+    let .Some(outcome) = outcome_opt else { return .None }
+    let separated = match outcome.dist {
+        GjkDistance.Separated { distance } => distance,
+        GjkDistance.Contact => -1.0f64,
+    }
+    if separated >= 0.0f64 {
+        if separated > GJK_TOUCH_MARGIN { return .None }
+        // Touching within tolerance: zero-depth contact, normal from the
+        // closest Minkowski point (points from B to A, so negate).
+        let n = g_neg(g_norm(outcome.closest))
+        return g_make_contact(store, a_shape, a_pose, b_shape, b_pose, n, 0.0f64)
+    }
+    let epa = epa_run(store, a_shape, a_pose, b_shape, b_pose, outcome.simplex, outcome.count)
+    match epa {
+        EpaResult.Degenerate => g_fallback_contact(store, a_shape, a_pose, b_shape, b_pose),
+        EpaResult.Touching { normal } => {
+            g_make_contact(store, a_shape, a_pose, b_shape, b_pose, g_from_v3(normal), 0.0f64)
+        }
+        EpaResult.Overlap { normal, depth } => {
+            g_make_contact(store, a_shape, a_pose, b_shape, b_pose, g_from_v3(normal), depth)
+        }
+    }
+}

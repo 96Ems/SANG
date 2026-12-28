@@ -1,0 +1,201 @@
+namespace sang_physics
+
+// Tests of terrain_contact.blood — anti-ghost seam rules (Fletch M91
+// A1-02/A1-06 classes), pushout anti-tunneling, heightfield gradient
+// contacts, flipped wrappers and stale ids. Expected values validated
+// offline in f64 before the port.
+
+// Flat quad y=0, x,z in [-2,2], seam along z at x=0, normals +Y.
+priv fn tc_quad(mut store: ShapeStore) -> MeshId {
+    let verts: Vec<math.Vec3> = Vec.with_capacity(6u64)
+    verts.push(math.Vec3.new(-2.0f32, 0.0f32, -2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, -2.0f32))
+    verts.push(math.Vec3.new(-2.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(2.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(2.0f32, 0.0f32, -2.0f32))
+    let idx: Vec<u32> = Vec.with_capacity(12u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(4u32)
+    idx.push(5u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(4u32)
+    try {
+        let id = store.add_mesh(verts.view_of(), idx.view_of())?
+        id
+    } catch {
+        e => MeshId.NONE
+    }
+}
+
+// Flat 5x5 heightfield, cell 0.5, all heights 0.
+priv fn tc_flat_field(mut store: ShapeStore) -> HeightfieldId {
+    let heights: Vec<f32> = Vec.with_capacity(25u64)
+    for i in 0..25u64 { heights.push(0.0f32) }
+    try {
+        let id = store.add_heightfield(heights.view_of(), 5u32, 5u32, 0.5f32)?
+        id
+    } catch {
+        e => HeightfieldId.NONE
+    }
+}
+
+// Ramp heightfield: h = 0.1 * x (slope along X), 5x5, cell 0.5.
+priv fn tc_ramp_field(mut store: ShapeStore) -> HeightfieldId {
+    let heights: Vec<f32> = Vec.with_capacity(25u64)
+    for r in 0..5u64 {
+        for c in 0..5u64 {
+            let x = (c.to_f32() - 2.0f32) * 0.5f32
+            heights.push(0.1f32 * x)
+        }
+    }
+    try {
+        let id = store.add_heightfield(heights.view_of(), 5u32, 5u32, 0.5f32)?
+        id
+    } catch {
+        e => HeightfieldId.NONE
+    }
+}
+
+priv fn tc_max_depth(m: ShapeManifold) -> f32 {
+    let d = 0.0f32
+    for k in 0..m.count.to_u64() {
+        if m.points[k].penetration > d { d = m.points[k].penetration }
+    }
+    d
+}
+
+test "terrain: sphere sweeping a seam keeps the face normal (anti-ghost)" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut store)
+    assert !mesh.is_none()
+    let pose = ShapePose.IDENTITY
+    let r = 0.5f32
+    let bad = 0u64
+    let i = 0u64
+    while i < 21u64 {
+        let x = -0.5f32 + 0.05f32 * i.to_f32()
+        let m = collide_trimesh_sphere(store, mesh, pose, math.Vec3.new(x, r - 0.01f32, 0.3f32), r)
+        if m.count == 0u32 { bad = bad + 1u64 }
+        for k in 0..m.count.to_u64() {
+            let cp = m.points[k]
+            if !v3_near(cp.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32) { bad = bad + 1u64 }
+            if !near32(cp.penetration, 0.01f32, 1e-4f32) { bad = bad + 1u64 }
+        }
+        i = i + 1u64
+    }
+    assert bad == 0u64
+}
+
+test "terrain: sphere below the mesh is pushed out along the face normal" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut store)
+    let pose = ShapePose.IDENTITY
+    let m = collide_trimesh_sphere(store, mesh, pose, math.Vec3.new(0.3f32, -0.1f32, 0.3f32), 0.5f32)
+    assert m.count >= 1u32
+    for k in 0..m.count.to_u64() {
+        assert m.points[k].normal.y > 0.9f32
+    }
+    // depth = r - sd = 0.5 - (-0.1) = 0.6
+    assert near32(tc_max_depth(m), 0.6f32, 1e-3f32)
+}
+
+test "terrain: capsule sliding across the seam keeps the face normal" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut store)
+    let pose = ShapePose.IDENTITY
+    // Capsule axis along X: rotate local Y by -90 degrees about Z.
+    let q = math.Quat.from_axis_angle(math.Vec3.Z, -std.f32.PI / 2.0f32)
+    let m = collide_trimesh_capsule(store, mesh, pose, math.Vec3.new(0.0f32, 0.19f32, 0.3f32), q, 0.2f32, 0.3f32)
+    assert m.count >= 1u32
+    for k in 0..m.count.to_u64() {
+        let cp = m.points[k]
+        assert v3_near(cp.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+        assert near32(cp.penetration, 0.01f32, 1e-4f32)
+    }
+}
+
+test "terrain: capsule poking through the mesh is pushed out" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut store)
+    let pose = ShapePose.IDENTITY
+    // Vertical capsule, segment from (0.3,-0.05,0.3) to (0.3,0.15,0.3), r=0.2.
+    let m = collide_trimesh_capsule(store, mesh, pose, math.Vec3.new(0.3f32, 0.05f32, 0.3f32), math.Quat.IDENTITY, 0.2f32, 0.1f32)
+    assert m.count >= 1u32
+    for k in 0..m.count.to_u64() {
+        assert m.points[k].normal.y > 0.9f32
+    }
+    // depth = r - min(sd) = 0.2 - (-0.05) = 0.25
+    assert near32(tc_max_depth(m), 0.25f32, 1e-3f32)
+}
+
+test "terrain: heightfield flat contact and ramp gradient" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let flat = tc_flat_field(mut store)
+    let ramp = tc_ramp_field(mut store)
+    assert !flat.is_none()
+    assert !ramp.is_none()
+    let pose = ShapePose.IDENTITY
+    // Flat: sphere 1 cm into the ground.
+    let c1 = collide_heightfield_sphere(store, flat, pose, math.Vec3.new(0.0f32, 0.19f32, 0.0f32), 0.2f32)
+    assert c1 is .Some(_)
+    let cp1 = c1 ?? ContactPoint.ZERO
+    assert v3_near(cp1.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+    assert near32(cp1.penetration, 0.01f32, 1e-4f32)
+    // Clearly above: no contact.
+    let c2 = collide_heightfield_sphere(store, flat, pose, math.Vec3.new(0.0f32, 0.5f32, 0.0f32), 0.2f32)
+    assert !(c2 is .Some(_))
+    // Ramp h = 0.1x: normal = normalize(-0.1, 1, 0) = (-0.0995, 0.99504, 0).
+    let c3 = collide_heightfield_sphere(store, ramp, pose, math.Vec3.new(0.0f32, 0.2f32, 0.0f32), 0.2f32)
+    assert c3 is .Some(_)
+    let cp3 = c3 ?? ContactPoint.ZERO
+    assert v3_near(cp3.normal, math.Vec3.new(-0.0995037f32, 0.9950362f32, 0.0f32), 1e-3f32)
+    // sd = 0.2 * n.y = 0.199007, depth = 0.2 - sd = 0.000993
+    assert near32(cp3.penetration, 0.0009933f32, 1e-4f32)
+}
+
+test "terrain: capsule on a flat heightfield" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let flat = tc_flat_field(mut store)
+    let pose = ShapePose.IDENTITY
+    let q = math.Quat.from_axis_angle(math.Vec3.Z, -std.f32.PI / 2.0f32)
+    let c = collide_heightfield_capsule(store, flat, pose, math.Vec3.new(0.0f32, 0.19f32, 0.0f32), q, 0.2f32, 0.3f32)
+    assert c is .Some(_)
+    let cp = c ?? ContactPoint.ZERO
+    assert v3_near(cp.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-3f32)
+    assert near32(cp.penetration, 0.01f32, 2e-3f32)
+}
+
+test "terrain: stale ids return empty and flipped wrappers negate normals" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut store)
+    let flat = tc_flat_field(mut store)
+    let pose = ShapePose.IDENTITY
+    let pos = math.Vec3.new(0.3f32, 0.49f32, 0.3f32)
+    let m0 = collide_trimesh_sphere(store, MeshId.NONE, pose, pos, 0.5f32)
+    assert m0.count == 0u32
+    let h0 = collide_heightfield_sphere(store, HeightfieldId.NONE, pose, pos, 0.5f32)
+    assert !(h0 is .Some(_))
+    let m1 = collide_trimesh_sphere(store, mesh, pose, pos, 0.5f32)
+    let m2 = collide_sphere_trimesh(store, pos, 0.5f32, mesh, pose)
+    assert m1.count == m2.count
+    assert m1.count >= 1u32
+    for k in 0..m1.count.to_u64() {
+        assert v3_near(m2.points[k].normal, m1.points[k].normal.neg(), 1e-6f32)
+        assert near32(m2.points[k].penetration, m1.points[k].penetration, 1e-6f32)
+    }
+    let h1 = collide_heightfield_sphere(store, flat, pose, math.Vec3.new(0.0f32, 0.19f32, 0.0f32), 0.2f32)
+    let h2 = collide_sphere_heightfield(store, math.Vec3.new(0.0f32, 0.19f32, 0.0f32), 0.2f32, flat, pose)
+    assert h1 is .Some(_)
+    assert h2 is .Some(_)
+    let cp1 = h1 ?? ContactPoint.ZERO
+    let cp2 = h2 ?? ContactPoint.ZERO
+    assert v3_near(cp2.normal, cp1.normal.neg(), 1e-6f32)
+}
