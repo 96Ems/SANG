@@ -1,0 +1,198 @@
+/// Tests of the normal-maps glTF reading increment: normalTexture parsing
+/// (index, texCoord, scale), TANGENT attribute sanitization, computed
+/// tangents when the attribute is absent, the empty stream without a
+/// normal map, and the refusal boundaries until the rendering increment.
+/// Fixtures reuse the package-visible helpers of glb_tests.blood,
+/// glb_material_tests.blood and glb_texture_tests.blood (build_glb,
+/// mini_bin, push_f32, r6t_rig_uv_json, r6t_rig_uv_bin, mat_textured_json).
+namespace sang
+
+priv fn nm_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 0.00001f32
+}
+
+priv fn nm_v4_near(t: math.Vec4, x: f32, y: f32, z: f32, w: f32) -> bool {
+    nm_near(t.x, x) && nm_near(t.y, y) && nm_near(t.z, z) && nm_near(t.w, w)
+}
+
+/// Material with a normalTexture (index 0, texCoord 0, scale 0.5).
+fn nm_mat_json() -> str {
+    "{\"name\":\"nm_mat\",\"normalTexture\":{\"index\":0,\"texCoord\":0,\"scale\":0.5}}"
+}
+
+/// Material with an unsupported texCoord set on the normalTexture.
+fn nm_mat_bad_texcoord_json() -> str {
+    "{\"name\":\"nm_bad\",\"normalTexture\":{\"index\":0,\"texCoord\":1}}"
+}
+
+fn nm_acc_tangent() -> str {
+    "{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}"
+}
+
+fn nm_bv_tangent() -> str {
+    "{\"buffer\":0,\"byteOffset\":256,\"byteLength\":48}"
+}
+
+fn nm_acc_uv() -> str {
+    "{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}"
+}
+
+fn nm_bv_uv() -> str {
+    "{\"buffer\":0,\"byteOffset\":256,\"byteLength\":24}"
+}
+
+/// Mini-rig JSON with one extra attribute (accessor 8 / bufferView 8 at
+/// offset 256) and a parameterized material. Same layout as
+/// r6t_rig_uv_json (glb_texture_tests.blood) with the material passed in.
+fn nm_rig_json(attr_name: str, attr_accessor: str, attr_bv: str, extra_len: u64, material: str) -> str {
+    let total = 256u64 + extra_len
+    let prims = "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3,\"${attr_name}\":8},\"indices\":4,\"mode\":4,\"material\":0}"
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1],\"mesh\":0,\"skin\":0},{\"name\":\"joint\"}],\"meshes\":[{\"primitives\":[${prims}]}],\"materials\":[${material}],\"skins\":[{\"joints\":[1],\"inverseBindMatrices\":5}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":6,\"output\":7,\"interpolation\":\"LINEAR\"}]}],\"buffers\":[{\"byteLength\":${total}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":152,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":216,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":224,\"byteLength\":32},${attr_bv}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":5,\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},${attr_accessor}]}"
+}
+
+/// 48 bytes: 3 TANGENT VEC4 f32, (1,0,0,1), (0,1,0,-1), (0,0,1,1).
+/// The third is parallel to the +Z normal: degenerate, must fall back.
+fn nm_tangent_bytes() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, -1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 1.0f32)
+    w.into_vec()
+}
+
+/// 24 bytes: 3 TEXCOORD_0 VEC2 f32, (0,0), (1,0), (0,1).
+fn nm_uv_bytes() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    w.into_vec()
+}
+
+test "glb normal: normalTexture parsed and file TANGENT sanitized" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    assert scene.primitives.len() == 1u64
+    assert scene.primitives[0u64].material.normal_texture == 0u64
+    assert scene.primitives[0u64].material.normal_texcoord == 0u64
+    assert nm_near(scene.primitives[0u64].material.normal_scale, 0.5f32)
+    assert scene.primitives[0u64].material.base_color_texture == GLB_TEXTURE_NONE
+    assert scene.primitives[0u64].tangents.len() == 3u64
+    assert nm_v4_near(scene.primitives[0u64].tangents[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert nm_v4_near(scene.primitives[0u64].tangents[1u64], 0.0f32, 1.0f32, 0.0f32, -1.0f32)
+    // File tangent parallel to the normal: fallback (1,0,0) with w +1.
+    assert nm_v4_near(scene.primitives[0u64].tangents[2u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "glb normal: without TANGENT, tangents are computed from positions normals and UVs" {
+    let file = glb_parse(build_glb(nm_rig_json("TEXCOORD_0", nm_acc_uv(), nm_bv_uv(), 24u64, nm_mat_json()), r6t_rig_uv_bin(nm_uv_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    assert scene.primitives.len() == 1u64
+    assert scene.primitives[0u64].tangents.len() == 3u64
+    let i = 0u64
+    while i < 3u64 {
+        // Mini-rig triangle (0,0,0),(1,0,0),(0,1,0), normals +Z, UVs
+        // (0,0),(1,0),(0,1): exact +X tangent, w +1 (hand-computed).
+        assert nm_v4_near(scene.primitives[0u64].tangents[i], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i += 1u64
+    }
+}
+
+test "glb normal: material without normalTexture keeps an empty tangent stream" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, mat_textured_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    assert scene.primitives.len() == 1u64
+    assert scene.primitives[0u64].material.normal_texture == GLB_TEXTURE_NONE
+    assert scene.primitives[0u64].tangents.len() == 0u64
+}
+
+test "glb normal: texCoord other than 0 on normalTexture is refused" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_bad_texcoord_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let refused = try {
+        let _scene = glb_load_rigged_scene_textured(file)?
+        _scene.primitives.len() == 0u64
+    } catch {
+        GlbError.UnsupportedTexcoordSet { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb normal: historical rigged mode still refuses any texture" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let refused = try {
+        let _scene = glb_load_rigged_scene(file)?
+        _scene.primitives.len() == 0u64
+    } catch {
+        GlbError.UnsupportedTexture { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb normal: file tangents are orthogonalized normalized and keep the w sign" {
+    let normals: Vec<math.Vec3> = []
+    let i = 0u64
+    while i < 4u64 {
+        normals.push(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        i += 1u64
+    }
+    let flat: Vec<f32> = []
+    flat.push(1.0f32)
+    flat.push(0.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    flat.push(0.0f32)
+    flat.push(-1.0f32)
+    flat.push(0.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    flat.push(1.0f32)
+    flat.push(2.0f32)
+    flat.push(0.0f32)
+    flat.push(2.0f32)
+    flat.push(5.0f32)
+    let out = sanitize_file_tangents(flat, normals)?
+    assert out.len() == 4u64
+    assert nm_v4_near(out[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert nm_v4_near(out[1u64], 0.0f32, 1.0f32, 0.0f32, -1.0f32)
+    // v2 parallel to the normal: fallback (1,0,0) with the file w sign +1.
+    assert nm_v4_near(out[2u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // v3 (2,0,2,5): orthogonalized to (2,0,0), normalized, w sanitized +1.
+    assert nm_v4_near(out[3u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "glb normal: non-finite file tangent is refused, never NaN" {
+    let zero = 0.0f32
+    let nan = zero / zero
+    let normals: Vec<math.Vec3> = []
+    normals.push(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    let flat: Vec<f32> = []
+    flat.push(nan)
+    flat.push(0.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    let refused = try {
+        let _t = sanitize_file_tangents(flat, normals)?
+        _t.len() == 0u64
+    } catch {
+        GlbError.BadFieldType { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+

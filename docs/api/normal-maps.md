@@ -55,9 +55,38 @@ Studied read-only, no code copied: the MIT-licensed Fletch engine,
 tangents, handedness under negative scale, NaN guards, seam splitting).
 MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 
+## glTF reading (current increment)
+
+- `normalTexture` is parsed on the rigged textured path: `index`,
+  `texCoord` (only set 0, otherwise `UnsupportedTexcoordSet`) and
+  `scale` (default 1, must be finite) are stored on `GlbMaterial`
+  (`normal_texture`, `normal_texcoord`, `normal_scale`).
+- The `TANGENT` attribute (VEC4) is read when present: F32 components
+  only (signed normalized byte/short tangents are not supported, a
+  documented deviation), count must match the vertex count, components
+  must be finite. File tangents are Gram-Schmidt orthogonalized against
+  the normal, normalized, and the handedness sign is kept in `w`
+  (any negative `w` becomes -1, the rest +1); a tangent parallel to
+  the normal falls back to `tangent_fallback_for_normal` with the
+  file's `w` sign.
+- Without `TANGENT`, tangents are computed with
+  `compute_mesh_tangents` from positions, normals and TEXCOORD_0.
+- Zero cost without a normal map: the tangent stream is read or computed
+  only when the material carries a `normalTexture`; otherwise it
+  stays empty.
+- Boundaries until the rendering increment lands: the parsed normal map
+  is stored but never sampled; the static scene path still refuses all
+  textures, the historical rigged mode still refuses any texture, and
+  `occlusionTexture` / `emissiveTexture` /
+  `metallicRoughnessTexture` remain refused with
+  `UnsupportedTexture`.
+
 ## Status
 
-Math only at this stage: glTF `normalTexture` / `TANGENT` reading,
-texture import (linear data, renormalized mips), rendering in the direct
-and HDR deferred paths, and the zero-cost vertex stream are separate
-increments. Unhandled texture maps stay refused with a clear error.
+Done: tangent math (`tangent.blood`) and glTF reading
+(`glb.blood`, rigged textured path). Next increments: texture import
+(linear data, renormalized mips, Toksvig roughness), rendering in the
+direct and HDR deferred paths with a separate zero-cost vertex stream,
+then `metallicRoughnessTexture` / `occlusionTexture` /
+`emissiveTexture`. Unhandled texture maps stay refused with a
+clear error.
