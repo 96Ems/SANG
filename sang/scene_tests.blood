@@ -1,0 +1,210 @@
+namespace sang
+
+// Tests of sang::scene: parser, canonical writer, comments, CRLF, errors and
+// value helpers. Pure, no GPU.
+
+const SCENE_SAMPLE: str = "# leading comment
+format 1
+
+# model block comment
+model crate {
+  path = \"assets/models/prop_a1_debris_can_lo.glb\" # inline path
+}
+
+# prefab comment
+prefab kit {
+  # child comment
+  instance body {
+    model = crate
+    position = (1.0, 0.0, -2.5)
+    properties {
+      label = \"a \\\"quoted\\\" crate\"
+      active = true
+      weights = (1.0, 2.0, 3.0)
+    }
+  }
+  light glow {
+    type = point
+    color = (0.5, 0.25, 1.0)
+    intensity = 4.0
+  }
+}
+
+instance main_crate {
+  prefab = kit
+  yaw = 90.0
+}
+
+group props {
+  members = [main_crate]
+}
+
+exception note {
+  rule = overlap
+  target = main_crate
+  reason = \"touching the wall is expected\"
+}
+"
+
+test "scene: canonical read -> write is byte identical with comments" {
+    let parsed = scene_parse(SCENE_SAMPLE)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(e) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert doc.format == 1u64
+    assert doc.blocks.len() == 5u64
+    let text = scene_write(doc)
+    assert text == SCENE_SAMPLE
+}
+
+test "scene: CRLF and BOM normalized to canonical LF" {
+    let crlf = "format 1\r\n\r\ninstance a {\r\n  model = m\r\n}\r\n"
+    let parsed = scene_parse(crlf)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    let expected = "format 1\n\ninstance a {\n  model = m\n}\n"
+    assert scene_write(doc) == expected
+
+    let bom = "\u{FEFF}format 1\n"
+    let parsed_bom = scene_parse(bom)
+    assert parsed_bom.is_ok()
+}
+
+test "scene: values and helpers parse typed data" {
+    let parsed = scene_parse(SCENE_SAMPLE)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    let block = scene_find(doc, "main_crate")
+    let main_crate = match move block {
+        .Some(b) => b,
+        .None => { assert false; SceneBlock { kind: .Model, id: "", props: [], children: [], comments: [], trailing: "", end_comments: [], pos: ScenePos { line: 0u64, col: 0u64 } } },
+    }
+    assert scene_get_ident(main_crate, "prefab") == Option.Some { value: "kit" }
+    assert scene_get_f32(main_crate, "yaw") == Option.Some { value: 90.0f32 }
+    assert scene_get_f32(main_crate, "missing") is .None
+
+    let model = match scene_find(doc, "crate") {
+        .Some(b) => b,
+        .None => { assert false; main_crate.clone() },
+    }
+    assert scene_get_text(model, "path") == Option.Some { value: "assets/models/prop_a1_debris_can_lo.glb" }
+
+    let prefab = match scene_find(doc, "kit") {
+        .Some(b) => b,
+        .None => { assert false; main_crate.clone() },
+    }
+    assert prefab.children.len() == 2u64
+    let body = prefab.children[0u64].clone()
+    let props_block = body.children[0u64].clone()
+    assert props_block.kind == .Properties
+    assert scene_get_bool(props_block, "active") == Option.Some { value: true }
+    let label = scene_get_text(props_block, "label")
+    assert label == Option.Some { value: "a \"quoted\" crate" }
+    let weights = scene_get_tuple(props_block, "weights")
+    assert weights is .Some
+
+    let grp = match scene_find(doc, "props") {
+        .Some(b) => b.clone(),
+        .None => { assert false; main_crate.clone() },
+    }
+    let members = scene_get_idents(grp, "members")
+    assert members == Option.Some { value: ["main_crate"] }
+    let light = prefab.children[1u64].clone()
+    assert scene_get_vec3(light, "color") == Option.Some { value: math.Vec3.new(0.5f32, 0.25f32, 1.0f32) }
+}
+
+test "scene: floats use shortest f32 round-trip spelling" {
+    let text = "format 1\n\nmarker m {\n  position = (0.1, 1.65, -0.0)\n  yaw = 42.0\n}\n"
+    let parsed = scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert scene_write(doc) == text
+}
+
+test "scene: parse errors carry line, column and remedy" {
+    let bad_kind = scene_parse("format 1\n\nwidget x {\n}\n")
+    match move bad_kind {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 3u64
+            assert e.col == 1u64
+            assert e.kind == "syntax"
+            assert e.remedy.contains("ambient")
+        },
+    }
+    let bad_num = scene_parse("format 1\n\nmarker m {\n  yaw = 12.3.4\n}\n")
+    match move bad_num {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 4u64
+            assert e.kind == "syntax"
+            assert e.message.contains("12.3.4")
+        },
+    }
+    let missing_format = scene_parse("marker m {\n}\n")
+    match move missing_format {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 1u64
+            assert e.message.contains("format 1")
+        },
+    }
+    let version = scene_parse("format 2\n")
+    match move version {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind == "format_version"
+            assert e.line == 1u64
+        },
+    }
+    let unterminated = scene_parse("format 1\n\nmarker m {\n  yaw = 1.0\n")
+    match move unterminated {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 3u64
+            assert e.message.contains("unterminated")
+        },
+    }
+    let bad_escape = scene_parse("format 1\n\nmarker m {\n  yaw = \"bad\\q\"\n}\n")
+    match move bad_escape {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 4u64
+            assert e.message.contains("escape")
+        },
+    }
+}
+
+test "scene: file save and load round-trip through Fs" {
+    provide { std.sys.MemFs } {
+        let parsed = scene_parse(SCENE_SAMPLE)
+        let doc = match move parsed {
+            .Ok(d) => d,
+            .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+        }
+        let saved = scene_save_file(doc, "sample.scene")
+        assert saved.is_ok()
+        let loaded = scene_load_file("sample.scene")
+        let doc2 = match move loaded {
+            .Ok(d) => d,
+            .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+        }
+        assert scene_write(doc2) == SCENE_SAMPLE
+        let missing = scene_load_file("missing.scene")
+        match move missing {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == "io"
+                assert e.file == "missing.scene"
+                assert e.remedy.contains("path")
+            },
+        }
+    }
+}

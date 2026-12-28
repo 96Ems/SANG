@@ -1,0 +1,479 @@
+namespace sang
+
+// ============================================================================
+// sang::scene_ops — reversible scene editing operations and undo history.
+// The visual editor and 'sang scene edit' use the same operations; history is
+// snapshot based so every edit, comments included, undoes exactly.
+// ============================================================================
+
+/// One editing operation. The editor and the CLI apply the same list.
+pub enum SceneOp {
+    Add { block: SceneBlock }
+    Remove { id: str }
+    Move { id: str, dx: f32, dy: f32, dz: f32 }
+    MoveTo { id: str, x: f32, y: f32, z: f32 }
+    Rotate { id: str, delta_deg: f32 }
+    Scale { id: str, scale: f32 }
+    Duplicate { id: str, new_id: str }
+    SetProperty { id: str, key: str, value: SceneValue }
+    UnsetProperty { id: str, key: str }
+}
+
+/// Scene plus undo/redo stacks.
+pub struct SceneHistory {
+    pub present: SceneDoc
+    pub past: Vec<SceneDoc>
+    pub future: Vec<SceneDoc>
+}
+
+fn scene_vec_drop<T>(mut v: Vec<T>, i: u64) {
+    try { let _ = v.remove(i)? } catch { std.NotFound { .. } => () }
+}
+
+fn scene_vec_pop_drop<T>(mut v: Vec<T>) {
+    if v.len() == 0u64 { return }
+    try { let _ = v.pop()? } catch { std.NotFound { .. } => () }
+}
+
+/// Empty history around a document.
+pub fn scene_history_new(doc: SceneDoc) -> SceneHistory {
+    SceneHistory { present: doc.clone(), past: [], future: [] }
+}
+
+pub fn scene_can_undo(h: SceneHistory) -> bool {
+    h.past.len() > 0u64
+}
+
+pub fn scene_can_redo(h: SceneHistory) -> bool {
+    h.future.len() > 0u64
+}
+
+/// Undoes the last accepted operation. Returns false when nothing to undo.
+pub fn scene_undo(mut h: SceneHistory) -> bool {
+    if h.past.len() == 0u64 { return false }
+    let prev = h.past[h.past.len() - 1u64].clone()
+    scene_vec_pop_drop(mut h.past)
+    let current = h.present.clone()
+    h.future.push(move current)
+    h.present = move prev
+    true
+}
+
+/// Redoes the last undone operation. Returns false when nothing to redo.
+pub fn scene_redo(mut h: SceneHistory) -> bool {
+    if h.future.len() == 0u64 { return false }
+    let next = h.future[h.future.len() - 1u64].clone()
+    scene_vec_pop_drop(mut h.future)
+    let current = h.present.clone()
+    h.past.push(move current)
+    h.present = move next
+    true
+}
+
+/// Applies one operation to the history. On error the history is unchanged.
+pub fn scene_edit(mut h: SceneHistory, move op: SceneOp) -> Result<(), SceneError> {
+    let next = scene_apply(h.present.clone(), move op)
+    match move next {
+        .Ok(doc) => {
+            let before = h.present.clone()
+            h.past.push(move before)
+            h.future.clear()
+            h.present = move doc
+            Result.Ok { value: () }
+        },
+        .Err(e) => Result.Err { error: e },
+    }
+}
+
+fn scene_edit_err(kind: str, message: str, remedy: str) -> SceneError {
+    SceneError { file: "", line: 1u64, col: 1u64, kind: kind.clone(), message: message.clone(), remedy: remedy.clone() }
+}
+
+/// Empty block of a kind (with id for named kinds).
+pub fn scene_block_new(kind: SceneKind, id: str) -> SceneBlock {
+    SceneBlock {
+        kind: kind, id: id.clone(), props: [], children: [], comments: [], trailing: "",
+        end_comments: [], pos: ScenePos { line: 0u64, col: 1u64 },
+    }
+}
+
+fn scene_block_prop_pos(block: SceneBlock, key: str) -> u64 {
+    let i = 0u64
+    while i < block.props.len() {
+        if block.props[i].key == key { return i }
+        i += 1u64
+    }
+    block.props.len()
+}
+
+/// Sets (or appends) one top-level property on a block, keeping comments.
+pub fn scene_block_set(block: SceneBlock, key: str, value: SceneValue) -> SceneBlock {
+    let out = block.clone()
+    let i = scene_block_prop_pos(block, key)
+    if i < out.props.len() {
+        out.props[i].value = value.clone()
+    } else {
+        out.props.push(SceneProp {
+            key: key.clone(), value: value.clone(), comments: [], trailing: "",
+            pos: ScenePos { line: 0u64, col: 1u64 },
+        })
+    }
+    out
+}
+
+/// Removes one top-level property from a block; returns the new block and
+/// whether a property was removed (paired with the original for undo).
+pub fn scene_block_unset(block: SceneBlock, key: str) -> (SceneBlock, bool) {
+    let out = block.clone()
+    let i = scene_block_prop_pos(block, key)
+    if i >= out.props.len() { return (out, false) }
+    scene_vec_drop(mut out.props, i)
+    (out, true)
+}
+
+fn scene_block_properties_index(block: SceneBlock) -> u64 {
+    let i = 0u64
+    while i < block.children.len() {
+        if block.children[i].kind == .Properties { return i }
+        i += 1u64
+    }
+    block.children.len()
+}
+
+/// Sets a free property in the nested properties block (creating it if needed).
+pub fn scene_block_set_free(block: SceneBlock, key: str, value: SceneValue) -> SceneBlock {
+    let out = block.clone()
+    let i = scene_block_properties_index(block)
+    if i >= out.children.len() {
+        let child = scene_block_set(scene_block_new(.Properties, ""), key, value)
+        out.children.push(move child)
+    } else {
+        let child = out.children[i].clone()
+        let changed = scene_block_set(child, key, value.clone())
+        out.children[i] = move changed
+    }
+    out
+}
+
+/// Removes a free property; returns the new block and whether it existed.
+pub fn scene_block_unset_free(block: SceneBlock, key: str) -> (SceneBlock, bool) {
+    let out = block.clone()
+    let i = scene_block_properties_index(block)
+    if i >= out.children.len() { return (out, false) }
+    let child = out.children[i].clone()
+    let (changed, removed) = scene_block_unset(child, key)
+    if changed.props.len() == 0u64 && changed.children.len() == 0u64 && changed.comments.len() == 0u64 && changed.end_comments.len() == 0u64 {
+        scene_vec_drop(mut out.children, i)
+    } else {
+        out.children[i] = move changed
+    }
+    (out, removed)
+}
+
+fn scene_kind_is_named(kind: SceneKind) -> bool {
+    match kind {
+        .Ambient => false,
+        .World => false,
+        .Properties => false,
+        .Model => true,
+        .Prefab => true,
+        .Instance => true,
+        .Group => true,
+        .Light => true,
+        .Camera => true,
+        .Collider => true,
+        .Marker => true,
+        .Water => true,
+        .Basin => true,
+        .Halo => true,
+        .Exception => true,
+    }
+}
+
+fn scene_kind_has_position(kind: SceneKind) -> bool {
+    match kind {
+        .Instance => true,
+        .Group => true,
+        .Light => true,
+        .Camera => false,
+        .Collider => true,
+        .Marker => true,
+        .Halo => true,
+        .Ambient => false,
+        .World => false,
+        .Model => false,
+        .Prefab => false,
+        .Water => false,
+        .Basin => false,
+        .Exception => false,
+        .Properties => false,
+    }
+}
+
+fn scene_kind_has_yaw(kind: SceneKind) -> bool {
+    match kind {
+        .Instance => true,
+        .Group => true,
+        .Collider => true,
+        .Marker => true,
+        .Ambient => false,
+        .World => false,
+        .Model => false,
+        .Prefab => false,
+        .Light => false,
+        .Camera => false,
+        .Water => false,
+        .Basin => false,
+        .Halo => false,
+        .Exception => false,
+        .Properties => false,
+    }
+}
+
+fn scene_find_top_index(doc: SceneDoc, id: str) -> u64 {
+    let i = 0u64
+    while i < doc.blocks.len() {
+        if doc.blocks[i].id == id && !doc.blocks[i].id.is_empty() { return i }
+        i += 1u64
+    }
+    doc.blocks.len()
+}
+
+/// Whether any named top-level block uses this id.
+pub fn scene_id_exists(doc: SceneDoc, id: str) -> bool {
+    return scene_find_top_index(doc, id) < doc.blocks.len()
+}
+
+fn scene_remove_id_from_list(v: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(v.len())
+    for x in v {
+        if x != id { out.push(x.clone()) }
+    }
+    out
+}
+
+fn scene_referenced_by(doc: SceneDoc, id: str, skip: u64) -> Option<str> {
+    let i = 0u64
+    while i < doc.blocks.len() {
+        if i != skip {
+            let b = doc.blocks[i].clone()
+            let m = scene_get_ident(b.clone(), "model")
+            if m is .Some(x) { if x == id { return Option.Some { value: b.id.clone() } } }
+            let pf = scene_get_ident(b.clone(), "prefab")
+            if pf is .Some(x) { if x == id { return Option.Some { value: b.id.clone() } } }
+            let bs = scene_get_ident(b.clone(), "basin")
+            if bs is .Some(x) { if x == id { return Option.Some { value: b.id.clone() } } }
+            if scene_get_idents(b.clone(), "members") is .Some(ms) {
+                for m in ms {
+                    if m == id { return Option.Some { value: b.id.clone() } }
+                }
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn scene_block_position(block: SceneBlock) -> math.Vec3 {
+    match scene_get_vec3(block.clone(), "position") {
+        .Some(v) => v,
+        .None => math.Vec3.ZERO,
+    }
+}
+
+fn scene_value_tuple3(v: math.Vec3) -> SceneValue {
+    let xs: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    xs.push(v.x)
+    xs.push(v.y)
+    xs.push(v.z)
+    SceneValue.Tuple(xs)
+}
+
+/// Parses one property value using the scene value grammar.
+pub fn scene_value_parse(text: str) -> Result<SceneValue, SceneError> {
+    let res: Result<SceneValue, SceneError> = try { Result.Ok { value: scene_val_parse_full(text, 1u64, 1u64)? } } catch {
+        e => Result.Err { error: e },
+    }
+    res
+}
+
+/// Applies one operation, returning the new document or a typed error.
+pub fn scene_apply(doc: SceneDoc, move op: SceneOp) -> Result<SceneDoc, SceneError> {
+    let next = doc.clone()
+    match move op {
+        .Add { block } => {
+            let b = block
+            if scene_kind_is_named(b.kind) {
+                if !scene_ident_valid(b.id) {
+                    return Result.Err { error: scene_edit_err("edit", "invalid or empty block id '${b.id}'", "use letters, digits, '_' or '-', starting with a letter or '_'") }
+                }
+                if scene_id_exists(next, b.id) {
+                    return Result.Err { error: scene_edit_err("edit", "duplicate id '${b.id}'", "choose a new unique id") }
+                }
+            }
+            next.blocks.push(move b)
+            Result.Ok { value: next }
+        },
+        .Remove { id } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let kind = next.blocks[idx].kind
+            if kind == .Model || kind == .Prefab || kind == .Basin {
+                let user = scene_referenced_by(next.clone(), id, idx)
+                if user is .Some(other) {
+                    return Result.Err { error: scene_edit_err("edit", "cannot remove '${id}': still referenced by '${other}'", "remove or repoint '${other}' first") }
+                }
+            }
+            scene_vec_drop(mut next.blocks, idx)
+            // Drop the id from group member lists.
+            let gi = 0u64
+            while gi < next.blocks.len() {
+                if next.blocks[gi].kind == .Group {
+                    let g = next.blocks[gi].clone()
+                    if scene_get_idents(g.clone(), "members") is .Some(ms) {
+                        if ms.contains(id) {
+                            let filtered = scene_remove_id_from_list(ms, id)
+                            let changed = scene_block_set(g, "members", scene_ident_list_value(filtered))
+                            next.blocks[gi] = move changed
+                        }
+                    }
+                }
+                gi += 1u64
+            }
+            // Drop exceptions targeted at the removed id.
+            let ei = next.blocks.len()
+            let i = 0u64
+            while i < next.blocks.len() {
+                let b = next.blocks[i].clone()
+                let target = scene_get_ident(b.clone(), "target")
+                let drop_exc = if b.kind == .Exception { match target { .Some(x) => x == id, .None => false } } else { false }
+                if drop_exc {
+                    let _ = ei
+                    scene_vec_drop(mut next.blocks, i)
+                } else {
+                    i += 1u64
+                }
+            }
+            Result.Ok { value: next }
+        },
+        .Move { id, dx, dy, dz } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let b = next.blocks[idx].clone()
+            if !scene_kind_has_position(b.kind) {
+                return Result.Err { error: scene_edit_err("edit", "block '${id}' has no position", "move an instance, group, light, collider, marker or halo") }
+            }
+            let p = scene_block_position(b.clone())
+            let np = math.Vec3.new(p.x + dx, p.y + dy, p.z + dz)
+            next.blocks[idx] = scene_block_set(b, "position", scene_value_tuple3(np))
+            Result.Ok { value: next }
+        },
+        .MoveTo { id, x, y, z } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let b = next.blocks[idx].clone()
+            if !scene_kind_has_position(b.kind) {
+                return Result.Err { error: scene_edit_err("edit", "block '${id}' has no position", "move an instance, group, light, collider, marker or halo") }
+            }
+            next.blocks[idx] = scene_block_set(b, "position", scene_value_tuple3(math.Vec3.new(x, y, z)))
+            Result.Ok { value: next }
+        },
+        .Rotate { id, delta_deg } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let b = next.blocks[idx].clone()
+            if !scene_kind_has_yaw(b.kind) {
+                return Result.Err { error: scene_edit_err("edit", "block '${id}' has no yaw", "rotate an instance, group, collider or marker") }
+            }
+            let yaw = scene_get_f32(b.clone(), "yaw") ?? 0.0f32
+            next.blocks[idx] = scene_block_set(b, "yaw", SceneValue.Float(yaw + delta_deg))
+            Result.Ok { value: next }
+        },
+        .Scale { id, scale } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let b = next.blocks[idx].clone()
+            if b.kind != .Instance {
+                return Result.Err { error: scene_edit_err("edit", "block '${id}' is not an instance", "scale only applies to instances") }
+            }
+            next.blocks[idx] = scene_block_set(b, "scale", SceneValue.Float(scale))
+            Result.Ok { value: next }
+        },
+        .Duplicate { id, new_id } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            if !scene_ident_valid(new_id) {
+                return Result.Err { error: scene_edit_err("edit", "invalid new id '${new_id}'", "use letters, digits, '_' or '-', starting with a letter or '_'") }
+            }
+            if scene_id_exists(next, new_id) {
+                return Result.Err { error: scene_edit_err("edit", "duplicate id '${new_id}'", "choose a new unique id") }
+            }
+            let mut_copy = next.blocks[idx].clone()
+            mut_copy.id = new_id.clone()
+            let _ = try { next.blocks.insert(idx + 1u64, move mut_copy)? } catch { std.NotFound { .. } => () }
+            Result.Ok { value: next }
+        },
+        .SetProperty { id, key, value } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let b = next.blocks[idx].clone()
+            if key.starts_with("properties.") {
+                let free_key = key[11u64..key.len()].clone()
+                if !scene_ident_valid(free_key) {
+                    return Result.Err { error: scene_edit_err("edit", "invalid property key '${free_key}'", "use letters, digits, '_' or '-', starting with a letter or '_'") }
+                }
+                next.blocks[idx] = scene_block_set_free(b, free_key, value)
+            } else {
+                if !scene_ident_valid(key) {
+                    return Result.Err { error: scene_edit_err("edit", "invalid property key '${key}'", "use letters, digits, '_' or '-', starting with a letter or '_'") }
+                }
+                next.blocks[idx] = scene_block_set(b, key, value)
+            }
+            Result.Ok { value: next }
+        },
+        .UnsetProperty { id, key } => {
+            let idx = scene_find_top_index(next, id)
+            if idx >= next.blocks.len() {
+                return Result.Err { error: scene_edit_err("edit", "unknown id '${id}'", "list entities with 'sang scene list'") }
+            }
+            let b = next.blocks[idx].clone()
+            if key.starts_with("properties.") {
+                let free_key = key[11u64..key.len()].clone()
+                let (changed, removed) = scene_block_unset_free(b, free_key)
+                if !removed {
+                    return Result.Err { error: scene_edit_err("edit", "property '${key}' not found on '${id}'", "list properties in the scene file") }
+                }
+                next.blocks[idx] = move changed
+            } else {
+                let (changed, removed) = scene_block_unset(b, key)
+                if !removed {
+                    return Result.Err { error: scene_edit_err("edit", "property '${key}' not found on '${id}'", "list properties in the scene file") }
+                }
+                next.blocks[idx] = move changed
+            }
+            Result.Ok { value: next }
+        },
+    }
+}
+
+fn scene_ident_list_value(items: Vec<str>) -> SceneValue {
+    let vals: Vec<SceneValue> = Vec.with_capacity<SceneValue>(items.len())
+    for it in items {
+        vals.push(SceneValue.Ident(it.clone()))
+    }
+    SceneValue.List(vals)
+}
