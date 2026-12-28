@@ -11,11 +11,14 @@ graphics card. No existing simulation API depends on this module.
 - `SCENE_FORMAT_VERSION` — format number written in the header (`1`).
 - `ScenePos { line, col }` — 1-based source position.
 - `SceneValue` — typed property value: `Float(f32)`, `Bool(bool)`,
-  `Ident(str)`, `Text(str)`, `Tuple(Vec<f32>)`, `List(Vec<SceneValue>)`.
+  `Ident(str)`, `Text(str)`, `ColorHex(str)` (`#rrggbb` sRGB, linear tuples
+  stay valid and the writer preserves the written form),
+  `Tuple(Vec<f32>)`, `List(Vec<SceneValue>)`.
 - `SceneProp { key, value, comments, trailing, pos }` — one property line.
 - `SceneKind` — `Ambient, World, Model, Prefab, Instance, Group, Light,
   Camera, Collider, Marker, Water, Basin, Halo, Exception, Terrain, Row,
-  Overrides, Properties`.
+  Overrides, Material, Ground, Shape, Puddle, EnvCard, Properties`.
+- `scene_hex_linear(text)` converts `#rrggbb` to linear RGB.
 - `SceneBlock { kind, id, props, children, comments, trailing, end_comments,
   pos }` — one block with its attached comments.
 - `SceneDoc { format, format_comments, format_trailing, blocks,
@@ -47,7 +50,7 @@ Functions:
 - `SceneOp` — `Add { block }`, `Remove { id }`, `Move { id, dx, dy, dz }`,
   `MoveTo { id, x, y, z }`, `Rotate { id, delta_deg }`, `Scale { id, scale }`,
   `Duplicate { id, new_id }`, `SetProperty { id, key, value }`,
-  `UnsetProperty { id, key }`.
+  `UnsetProperty { id, key }`, `Rename { id, new_id }` (rewrites references).
 - `SceneHistory { present, past, future }` — snapshot undo/redo.
 - `scene_history_new(doc)`, `scene_can_undo(h)`, `scene_can_redo(h)`,
   `scene_undo(mut h)`, `scene_redo(mut h)`.
@@ -84,16 +87,21 @@ Functions:
 
 - `SceneXform`, `SceneProjection { Ortho, Perspective }`, `SceneLightType
   { Directional, Point, Spot }`, `SceneShape { Box, Sphere, Capsule }`.
-- `SceneModelFile { alias, path }`.
+- `SceneModelFile { alias, path }`, `SceneMaterialPlan`, `SceneShapeType`,
+  `SceneShapePlan`, `ScenePuddlePlan`, `SceneGroundPlan`,
+  `SceneEnvCardPlan`.
 - `SceneInstancePlan { id, source_id, model, position, yaw_deg, scale, clip,
   tint }`.
 - `SceneLightPlan`, `SceneHaloPlan`, `SceneMarkerPlan`, `SceneColliderPlan`,
   `SceneWaterPlan { id, level, basin }`, `SceneBasinPlan
   { id, min, size, rim, floor }`, `SceneCameraPlan`.
-- `SceneAmbient` and `SceneWorld` settings with `scene_ambient_default()` and
+- `SceneAmbient` (colors, fog, shadows including `shadow_target`,
+  `shadow_distance`, `shadow_half_extents`, `shadow_near`, `shadow_far`,
+  `shadow_bias`, `shadow_normal_offset`, bloom, `env_cards`) and
+  `SceneWorld` settings with `scene_ambient_default()` and
   `scene_world_default()`.
 - `SceneRuntimePlan { ambient, world, models, cameras, instances, lights,
-  halos, markers, colliders, waters, basins }`.
+  halos, markers, colliders, waters, basins, materials, ground, shapes }`.
 - `SceneModelResource { alias, path, resource_id }`,
   `SceneLoadedModels { aliases, paths, model_ids, tex_ids }`.
 - `scene_plan(scene)` — resolve groups, prefab instances (with named
@@ -112,3 +120,22 @@ Functions:
   through `resource_load_sync`; `scene_loaded_model_id(loaded, alias)`;
   `scene_loaded_models_free(loaded)`; `scene_submit_static(plan, loaded)`
   submits every planned static instance.
+
+## Shared scene render path (`scene_render.blood`)
+
+- `SceneGroundMap { px, w, h, x0, z0, sx, sz }` and `scene_ground_map(plan)` —
+  deterministic wetness/wear/slab map from the ground block and puddles.
+- `SceneStage { ground_id, props_id }`, `scene_stage_upload(plan)` — builds and
+  uploads fixed decor (ground + flat surfaces/dashes without shadow; boxes,
+  cylinders and beams with shadow) from material/ground/shape blocks;
+  `scene_stage_free(stage)`.
+- `scene_render_lights(plan)` — base `GpuLight` table.
+- `scene_render_configure(plan, camera, shadow_size)` — the one environment /
+  occlusion / grade / reflections / fog / bloom configuration used by both
+  `examples/street` and `sang scene render`.
+- `scene_render_begin(plan, camera, width, height, shadow_size, lights,
+  visual_time)` — per-frame camera, shadows, lights, ambient, exposure and
+  clear state.
+- `scene_render_submit_decor(plan, loaded, stage)` — submits stage models and
+  scene instances; `scene_render_submit_fx(plan, extra_sprites, include_halos)`
+  — submits scene halos and optional animated sprites in one additive batch.

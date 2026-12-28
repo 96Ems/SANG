@@ -1,6 +1,6 @@
 # Broken scene corpus
 
-20 small `.scene` files, each deliberately broken for one expected rule
+21 small `.scene` files, each deliberately broken for one expected rule
 (named in the first comment line). Every file is detected by
 `sang scene check` (non-zero exit and the expected rule in `--json`), while
 `examples/street/street.scene` stays clean.
@@ -27,6 +27,7 @@
 | `18_triangle_budget.scene` | `triangle_budget` |
 | `19_light_budget.scene` | `light_budget` |
 | `20_row_bad_spacing.scene` | `invalid_property` |
+| `21_halo_no_source.scene` | `halo_without_source` |
 
 Paths inside these files are relative to `examples/scenes/broken/`. Run
 `./scripts/verify-scenes` to check the whole corpus through the CLI.

@@ -19,9 +19,11 @@ package from the repository root with `./scripts/blood ... --release`.
 ## street
 
 The street layout is stored in [`street/street.scene`](street/street.scene)
-(models, instances, groups, prefab, lights, halos, camera, exceptions). The
-example loads it at startup; animation (actors, flicker, rain, impacts) stays
-in `street_scene.blood`. Check/render it with the CLI:
+(materials, wet ground and puddles, shapes, environment cards, models,
+instances, groups, prefab, lights, halos, camera, exceptions). The example
+loads it at startup; only animation (actors, flicker, rain, flames, impacts)
+stays in `street_scene.blood`, on the shared `sang.scene_render_*` path.
+Check/render it with the CLI:
 
 ```sh
 ./scripts/blood build sang_cli.main --release -o out/sang
@@ -38,9 +40,10 @@ at night from the public SANG API only:
 - asynchronous loading of eleven GLB models through the resource worker
   (with a `--sync` flag using the synchronous twin), then explicit
   `gpu_model_materialize` calls before the first draw;
-- a procedural wet ground (world-space surface materials, ground map with
-  slabs and soft puddles, rain rings and aligned screen-space puddle
-  reflections), a warm lamp post, two neon signs, and a few street props;
+- a wet ground, lamp post, two neon signs and street props declared as
+  `material`/`ground`/`shape` blocks in the scene (world-space surface
+  materials, ground map with slabs and soft puddles, reflections), with rain
+  rings;
 - two animated characters driven by a fixed 60 Hz tick and a fixed seed:
   idle, walk and attack loops, with pose crossfades through
   `glb_rigged_scene_pose_blend_clips`;
@@ -58,6 +61,7 @@ Commands:
 env -u LD_LIBRARY_PATH ./out/street
 env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --height 720
 env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --height 720 --sync
+env -u LD_LIBRARY_PATH ./out/street --headless out/street-frozen.png --frozen --sync --width 1280 --height 720
 env -u LD_LIBRARY_PATH ./out/street --timings --width 2560 --height 1440
 ./scripts/blood test --release street --show-output
 ```
@@ -66,6 +70,11 @@ Reference measurement (GTX 960, 2560x1440, 120 frames, `--timings`, p50 per
 pass): total 11.63 ms; shadow 0.53, G-buffer 1.79, SSAO 1.03, lighting 5.37,
 reflections 0.27, FX 0.04, bloom 1.08, composite 0.73, FXAA 0.78, upscale
 0.00 ms.
+
+`--frozen` renders the static scene without actors, rain, flames, impacts or
+flicker through the same `sang.scene_render_*` functions as
+`sang scene render`; both PNGs are byte-identical at the same camera and size
+(measured difference: 0 pixels, max channel delta 0).
 
 The test package checks the deterministic fixed-step state, the ground map,
 lights and FX inputs, the framing of every key element, and a real rendered

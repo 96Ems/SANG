@@ -146,9 +146,12 @@ env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --hei
 ./scripts/blood test --release street --show-output
 ```
 
-The street layout (models, instances, lights, camera, halos, groups, prefab,
-prefab overrides, exceptions) lives in [`examples/street/street.scene`](examples/street/street.scene);
-its animation logic stays in Blood. The scene format and check rules are in
+The street layout (materials, wet ground and puddles, shapes, environment
+cards, models, instances, lights, camera, halos, groups, prefab, prefab
+overrides, exceptions) lives in [`examples/street/street.scene`](examples/street/street.scene);
+its animation logic stays in Blood and shares the single `sang.scene_render_*`
+render path with the CLI (`examples/street --frozen` matches `sang scene
+render` byte for byte). The scene format and check rules are in
 [docs/SCENES.md](docs/SCENES.md), the `sang` command reference in
 [docs/CLI.md](docs/CLI.md), and the API in
 [docs/api/scene.md](docs/api/scene.md).

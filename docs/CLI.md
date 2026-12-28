@@ -84,13 +84,17 @@ sang scene edit s.scene add instance lamp_2 model=lamp "position=(4.0, 0.0, 2.0)
 sang scene edit s.scene move lamp_2 0 0 1 -- rotate lamp_2 15
 sang scene edit s.scene set lamp_2 intensity 12.0 -- unset lamp_2 clip
 sang scene edit s.scene duplicate lamp_2 lamp_3 -- remove lamp_3
+sang scene edit s.scene rename lamp_2 lamp_main
 ```
 
 Operations: `add <kind> <id> [key=value ...]`, `remove <id>`, `move <id> dx
 dy dz`, `move-to <id> x y z`, `rotate <id> delta_deg`, `scale <id> factor`,
-`duplicate <id> new_id`, `set <id> <key> <value>`, `unset <id> <key>`. Keys
-accept `properties.<name>` for free game properties and
-`overrides.<child>.<prop>` for named prefab overrides.
+`duplicate <id> new_id`, `set <id> <key> <value>`, `unset <id> <key>`,
+`rename <old_id> <new_id>` (rewrites every reference in one undoable step;
+row expanded ids stay `<row>_<n>`). Keys accept `properties.<name>` for free
+game properties and `overrides.<child>.<prop>` for named prefab overrides.
+Colors accept linear tuples or sRGB `#rrggbb`; the file keeps the written
+form.
 
 ### `sang scene expand`, `scene export`, `scene render`
 
@@ -101,9 +105,11 @@ accept `properties.<name>` for free game properties and
   `licenses/` for license/readme files sitting next to those models. Refuses
   a non-empty target unless `--force`.
 - `scene render` renders a scene headlessly to PNG through the public SANG
-  GPU path (ambient, camera, lights, halos, static instances), no window.
-  Default size 1280x720; `--camera <id>` selects one when several exist.
-  JSON reports `png`, `camera`, `projection`, `instances`, `lights`, `halos`,
+  GPU path (materials, ground and puddles, shapes, environment cards,
+  camera, lights, halos, static instances), no window. It shares the single
+  render path (`sang.scene_render_*`) with `examples/street`. Default size
+  1280x720; `--camera <id>` selects one when several exist. JSON reports
+  `png`, `camera`, `projection`, `instances`, `lights`, `halos`, `shapes`,
   `draws`, `triangles`.
 
 ## JSON envelope

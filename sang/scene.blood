@@ -22,6 +22,7 @@ pub enum SceneValue {
     Bool(bool)
     Ident(str)
     Text(str)
+    ColorHex(str)
     Tuple(Vec<f32>)
     List(Vec<SceneValue>)
 }
@@ -55,6 +56,11 @@ pub enum SceneKind {
     Terrain
     Row
     Overrides
+    Material
+    Ground
+    Shape
+    Puddle
+    EnvCard
     Properties
 }
 
@@ -123,6 +129,11 @@ pub fn scene_kind_name(kind: SceneKind) -> str {
         .Terrain => "terrain",
         .Row => "row",
         .Overrides => "overrides",
+        .Material => "material",
+        .Ground => "ground",
+        .Shape => "shape",
+        .Puddle => "puddle",
+        .EnvCard => "env_card",
         .Properties => "properties",
     }
 }
@@ -150,6 +161,11 @@ fn scene_kind_from_name(name: str) -> Option<SceneKind> {
     if name == "terrain" { return Option.Some { value: .Terrain } }
     if name == "row" { return Option.Some { value: .Row } }
     if name == "overrides" { return Option.Some { value: .Overrides } }
+    if name == "material" { return Option.Some { value: .Material } }
+    if name == "ground" { return Option.Some { value: .Ground } }
+    if name == "shape" { return Option.Some { value: .Shape } }
+    if name == "puddle" { return Option.Some { value: .Puddle } }
+    if name == "env_card" { return Option.Some { value: .EnvCard } }
     if name == "properties" { return Option.Some { value: .Properties } }
     Option.None
 }
@@ -171,6 +187,52 @@ pub fn scene_ident_valid(s: str) -> bool {
     true
 }
 
+
+/// Converts #rrggbb (sRGB) to a linear RGB triple (SANG colour convention).
+pub fn scene_hex_linear(text: str) -> Option<math.Vec3> {
+    let hex = scene_hex_digits(text)
+    if hex.len() != 6u64 { return Option.None }
+    let r = scene_hex_byte(hex, 0u64) ?? 0u8
+    let g = scene_hex_byte(hex, 2u64) ?? 0u8
+    let b = scene_hex_byte(hex, 4u64) ?? 0u8
+    Option.Some { value: math.Vec3.new(scene_srgb_to_linear(r), scene_srgb_to_linear(g), scene_srgb_to_linear(b)) }
+}
+
+fn scene_hex_digits(text: str) -> str {
+    if text.len() != 7u64 || text.byte(0u64) != 35u8 { return "" }
+    text[1u64..7u64].clone()
+}
+
+fn scene_hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i32() + 10i32 }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+fn scene_hex_byte(hex: str, at: u64) -> Option<u8> {
+    if at + 2u64 > hex.len() { return Option.None }
+    let hi = scene_hex_nibble(hex.byte(at))
+    let lo = scene_hex_nibble(hex.byte(at + 1u64))
+    if hi < 0i32 || lo < 0i32 { return Option.None }
+    Option.Some { value: (hi * 16i32 + lo).to_u8() }
+}
+
+fn scene_hex_valid(text: str) -> bool {
+    if text.len() != 7u64 || text.byte(0u64) != 35u8 { return false }
+    let i = 1u64
+    while i < 7u64 {
+        if scene_hex_nibble(text.byte(i)) < 0i32 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn scene_srgb_to_linear(c: u8) -> f32 {
+    let s = c.to_f32() / 255.0f32
+    if s <= 0.04045f32 { return s / 12.92f32 }
+    std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32)
+}
 
 /// Whether s is a valid property key: identifiers separated by single dots
 /// (dotted keys are used by prefab override lines: child.property).
@@ -313,11 +375,13 @@ pub fn scene_get_tuple(block: SceneBlock, key: str) -> Option<Vec<f32>> {
 
 /// 3-component tuple property.
 pub fn scene_get_vec3(block: SceneBlock, key: str) -> Option<math.Vec3> {
-    let t = scene_get_tuple(block, key)
-    match t {
-        .Some(xs) => {
+    let v = scene_prop(block, key)
+    match v {
+        .Some(.Tuple(xs)) => {
             if xs.len() == 3u64 { Option.Some { value: math.Vec3.new(xs[0u64], xs[1u64], xs[2u64]) } } else { Option.None }
         },
+        .Some(.ColorHex(hex)) => scene_hex_linear(hex),
+        .Some(_) => Option.None,
         .None => Option.None,
     }
 }
@@ -394,6 +458,23 @@ fn scene_val_parse(mut p: SceneValParser) -> SceneValue fails { SceneError } {
     let b = scene_val_peek(p)
     if p.at >= p.text.len() {
         fail scene_val_err(p, "missing value", "write a value after '=' (number, string, ident, tuple or list)")
+    }
+    if b == 35u8 {
+        let start = p.at
+        p.at += 1u64
+        while p.at < p.text.len() {
+            let c = p.text.byte(p.at)
+            if (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8) { p.at += 1u64 } else { break }
+        }
+        let token = p.text[start..p.at]
+        if !scene_hex_valid(token.clone()) {
+            fail scene_val_err(p, "invalid colour '${token}'", "write a sRGB colour #rrggbb (6 hexadecimal digits), or a linear (r, g, b) tuple")
+        }
+        let next = if p.at < p.text.len() { p.text.byte(p.at) } else { 0u8 }
+        if !(p.at >= p.text.len() || next == 32u8 || next == 9u8 || next == 44u8 || next == 41u8 || next == 93u8) {
+            fail scene_val_err(p, "invalid colour '${token}'", "write a sRGB colour #rrggbb (6 hexadecimal digits), or a linear (r, g, b) tuple")
+        }
+        return SceneValue.ColorHex(token.clone())
     }
     if b == 34u8 {
         return scene_val_parse_string(mut p)?
@@ -576,6 +657,7 @@ fn scene_split_comment(line: str) -> (str, str) {
     let in_string = false
     let escaped = false
     let i = 0u64
+    let last_nonspace = 0u8
     while i < line.len() {
         let c = line.byte(i)
         if in_string {
@@ -590,10 +672,25 @@ fn scene_split_comment(line: str) -> (str, str) {
             if c == 34u8 {
                 in_string = true
             } else if c == 35u8 {
+                if last_nonspace == 61u8 {
+                    let is_hex_value = i + 7u64 <= line.len() && scene_hex_valid(line[i..i + 7u64].clone())
+                    if is_hex_value {
+                        let after = if i + 7u64 < line.len() { line.byte(i + 7u64) } else { 0u8 }
+                        if i + 7u64 == line.len() || after == 32u8 || after == 9u8 || after == 35u8 {
+                            last_nonspace = 0u8
+                            i += 7u64
+                            continue
+                        }
+                    }
+                    last_nonspace = c
+                    i += 1u64
+                    continue
+                }
                 let code = line[0u64..i].trim()
                 let comment = line[i..line.len()].trim()
                 return (code, comment)
             }
+            if c != 32u8 && c != 9u8 { last_nonspace = c }
         }
         i += 1u64
     }
@@ -663,7 +760,7 @@ fn scene_parse_block_header(code: str, line: u64, col0: u64) -> (SceneKind, str)
     let kind_opt = scene_kind_from_name(toks[0u64])
     let kind = match kind_opt {
         .Some(k) => k,
-        .None => fail scene_err(line, col0, "syntax", "unknown block kind '${toks[0u64]}'", "use ambient, world, model, prefab, instance, group, light, camera, collider, marker, water, basin, halo, exception, terrain, row or properties"),
+        .None => fail scene_err(line, col0, "syntax", "unknown block kind '${toks[0u64]}'", "use ambient, world, model, prefab, instance, group, light, camera, collider, marker, water, basin, halo, exception, terrain, row, material, ground, shape, puddle, env_card or properties"),
     }
     let needs_id = match kind {
         .Ambient => false,
@@ -684,6 +781,11 @@ fn scene_parse_block_header(code: str, line: u64, col0: u64) -> (SceneKind, str)
         .Terrain => true,
         .Row => true,
         .Overrides => false,
+        .Material => true,
+        .Ground => true,
+        .Shape => true,
+        .Puddle => true,
+        .EnvCard => true,
     }
     if needs_id {
         if toks.len() != 2u64 {
@@ -833,6 +935,12 @@ fn scene_parse_fails(text: str) -> SceneDoc fails { SceneError } {
         if kind == .Overrides {
             fail scene_err(line_no, col0, "syntax", "'overrides' block outside a prefab instance", "nest 'overrides { ... }' inside a prefab instance block")
         }
+        if kind == .Puddle {
+            fail scene_err(line_no, col0, "syntax", "'puddle' block outside a ground block", "nest 'puddle <id> { ... }' inside the ground block")
+        }
+        if kind == .EnvCard {
+            fail scene_err(line_no, col0, "syntax", "'env_card' block outside an ambient block", "nest 'env_card <id> { ... }' inside the ambient block")
+        }
         let block_comments = move pending
         pending = []
         let blk = scene_parse_block(mut p, kind, id, block_comments, comment, ScenePos { line: line_no, col: col0 }, 0u64)?
@@ -895,6 +1003,7 @@ fn scene_write_value(mut out: str, value: SceneValue) {
         .Bool(x) => out.push(if x { "true" } else { "false" }),
         .Ident(x) => out.push(x),
         .Text(x) => scene_push_quoted(mut out, x),
+        .ColorHex(x) => out.push(x),
         .Tuple(xs) => {
             out.push("(")
             for i in 0..xs.len() {

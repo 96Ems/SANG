@@ -321,11 +321,20 @@ Rules: identifiers are explicit and never regenerated; comments survive
 round-trips; model paths are relative to the scene file with forward slashes;
 `--json` prints one stable object on stdout and `sang help --json` is the
 command manifest. Check exit code 0 means clean; 4 means findings remain.
-Prefabs have at most two levels and named `overrides { child.prop = value }`;
-orphan overrides are reported. Water is a level in a terrain `basin` and must
-stay below its rim; relief is reserved through the `terrain` block kind.
-A `row` rule repeats a model/prefab along a line and expands to ordinary
-instances (`sang scene expand`).
+Colours accept linear `(r, g, b)` tuples or sRGB `#rrggbb`, and the writer
+keeps the form you wrote. Fixed decor belongs in the scene: `material`,
+`ground` (with nested `puddle`), `shape` (`box`, `cylinder`, `beam`,
+`surface`, `dashes`) and `env_card` nested in `ambient`; blood keeps only
+animated/playing things. `sang scene edit ... rename <old> <new>` rewrites
+every reference in one undoable operation. Prefabs have at most two levels
+and named `overrides { child.prop = value }`; orphan overrides are reported.
+Water is a level in a terrain `basin` and must stay below its rim; relief is
+reserved through the `terrain` block kind. A `row` rule repeats a model/prefab
+along a line and expands to ordinary instances with frozen ids `<row>_<n>`
+(`n` starts at 1; `sang scene expand`). A light with a halo needs a model or
+emissive-material surface within 2 m (`halo_without_source`). `examples/street`
+and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
+renders the same static frame as the CLI (byte-identical PNG).
 
 ## Gamepad and named actions
 

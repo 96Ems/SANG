@@ -28,9 +28,10 @@ value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[
 - **Identifiers** `[A-Za-z_][A-Za-z0-9_-]*` are author-chosen and never
   regenerated; named top-level blocks share one namespace. Dotted keys
   (`child.property`) exist only in `overrides`.
-- **Units** meters, degrees around +Y (`yaw`), seconds; colors/directions are
-  linear RGB triples, numbers are f32 shortest round-trip decimals (`0.0`,
-  `1.65`); strings use `\n \t \r \" \\`.
+- **Units** meters, degrees around +Y (`yaw`), seconds; colors accept either a
+  linear `(r, g, b)` triple or a readable sRGB `#rrggbb` (the writer keeps the
+  written form, tuples stay valid); positions/directions are tuples; numbers
+  are f32 shortest round-trip decimals; strings use `\n \t \r \" \\`.
 - **Comments** attach to the next block/property (or trail a line) and keep
   their place. `scene_write(scene_parse(text))` is byte-identical on every
   canonical file, comments included. CRLF and a UTF-8 BOM are accepted; the
@@ -41,7 +42,7 @@ value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[
 
 | Kind | Id | Keys |
 |---|---|---|
-| `ambient` / `world` (1 each) | none | ambient colors/floats/bools (`sky_color horizon_color ground_color env_intensity clear_color ambient_color ambient_intensity exposure wetness reflection_height reflections fog fog_color fog_density fog_near fog_far fog_height_base fog_height_scale shadows shadow_size bloom bloom_threshold bloom_knee bloom_intensity`); `ground bounds_min bounds_max max_triangles max_lights` |
+| `ambient` / `world` (1 each) | none | ambient colors/floats/bools (`sky_color horizon_color ground_color env_intensity clear_color ambient_color ambient_intensity exposure wetness reflection_height reflections fog fog_color fog_density fog_near fog_far fog_height_base fog_height_scale shadows shadow_size shadow_target shadow_distance shadow_half_extents shadow_near shadow_far shadow_bias shadow_normal_offset bloom bloom_threshold bloom_knee bloom_intensity`), nested `env_card <id> { direction half_size color }`; `ground bounds_min bounds_max max_triangles max_lights` |
 | `model` | yes | `path` (relative, forward slashes) |
 | `prefab` | yes | child entities (`instance light halo marker collider`), **two levels max** |
 | `instance` | yes | `model` or `prefab`; `position yaw scale clip tint`; optional `properties`, prefab-only `overrides` |
@@ -50,7 +51,10 @@ value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[
 | `camera` | yes | `projection = ortho\\|perspective eye target up half_height fov near far` |
 | `collider` | yes | `shape = box\\|sphere\\|capsule position size radius height yaw solid` |
 | `marker` | yes | `position yaw` |
-| `row` | yes | `model` or `prefab`; `from to spacing yaw` |
+| `material` | yes | `albedo` (color), `emissive` (color), `metallic`, `roughness` |
+| `ground` (1) | yes | `material min size level wetness reflections reflection_height seed map_resolution lane_center lane_width`, nested `puddle <id> { center radius falloff strength }` |
+| `shape` | yes | `type = box\|cylinder\|beam\|surface\|dashes`, `material`, then per type: box `position size yaw`; cylinder `position radius height segments`; beam `from to width`; surface `position size yaw`; dashes `from to width dash gap wear seed` |
+| `row` | yes | `model` or `prefab`; `from to spacing yaw` (ids freeze as `<row>_<n>`, n from 1) |
 | `water` | yes | `level basin = id` (level in a terrain basin, never a plate/dam) |
 | `basin` | yes | `min size rim floor terrain` (depression placeholder until relief) |
 | `terrain` | yes | reserved for the relief workstream; free properties kept |
@@ -64,12 +68,21 @@ Resolution is instance > prefab base (no USD inheritance or variants). An
 override names a child id and a property valid for it; missing child/property
 or wrong type is `prefab_override_orphan` / `invalid_property`, with a
 one-line unset repair. `row` repeats a model or prefab along `from`..`to` every
-`spacing` meters (`yaw`); `scene_expand_rows` and `sang scene expand` replace
-it with ordinary `instance` blocks `<row>_1`, `<row>_2`, ... and generate the
-same plan. Water carries no footprint: `water flood { level = -0.4; basin =
-street_bed }` sits in `basin street_bed { min size rim floor }`; only the
-level below the rim is checked (`water_unretained` when `level >= rim`).
-Terrain heights arrive later: `terrain` and `basin.terrain` are reserved.
+`spacing` meters (`yaw`); expanded ids are frozen **`<row>_<n>`** (`n` starts
+at 1, no padding); `scene_expand_rows` and `sang scene expand` replace the
+row with ordinary `instance` blocks using those ids and generate the same
+plan. `sang scene edit ... rename <old> <new>` rewrites every structural
+reference (model/prefab links, group members, basin/terrain, overrides,
+exception targets) in one undoable operation, so renaming a row also renames
+its generated family. Fixed decor lives in the file: `material` blocks,
+`ground` with material/size/wetness/puddles, and `shape` primitives
+(box/cylinder/beam/flat surface/dashes); `env_card` blocks inside `ambient`
+describe reflection cards; only moving/playing things stay in Blood. `#rrggbb`
+colours are sRGB and converted to linear RGB when loaded; tuples stay linear. Water
+carries no footprint: `water flood { level = -0.4; basin = street_bed }` sits
+in `basin street_bed { min size rim floor }`; only the level below the rim is
+checked (`water_unretained` when `level >= rim`). Terrain heights arrive
+later: `terrain` and `basin.terrain` are reserved.
 
 ## Street example (extract; full file `examples/street/street.scene`)
 
@@ -81,14 +94,53 @@ ambient {
   ambient_color = (0.26, 0.31, 0.42)
   ambient_intensity = 0.46
   exposure = 1.65
-  wetness = 0.6
   fog = true
   shadows = true
   shadow_size = 2048.0
+  shadow_target = (-1.0, 0.5, -3.0)
+  shadow_distance = 22.0
   bloom = true
   bloom_threshold = 1.12
   bloom_knee = 0.4
   bloom_intensity = 0.44
+  env_card sky_cyan {
+    direction = (0.85, 0.42, -0.3)
+    half_size = (0.24, 0.18)
+    color = (0.3, 1.3, 1.75)
+  }
+}
+material wet_ground {
+  albedo = (0.05, 0.054, 0.064)
+  roughness = 0.45
+}
+ground street {
+  material = wet_ground
+  min = (-24.0, -16.0)
+  size = (42.0, 30.0)
+  wetness = 0.6
+  reflections = 0.85
+  reflection_height = 12.0
+  seed = 5706727.0
+  map_resolution = (252.0, 180.0)
+  lane_center = -1.6
+  lane_width = 3.2
+  puddle pool_shop {
+    center = (2.6, -3.75)
+    radius = (2.6, 2.6)
+    falloff = 0.7692308
+    strength = 0.68
+  }
+}
+shape road_dashes {
+  type = dashes
+  material = road_paint
+  from = (-13.0, 0.015, -1.9)
+  to = (12.5, 0.015, -1.9)
+  width = 0.17
+  dash = 1.35
+  gap = 1.15
+  wear = 0.55
+  seed = 5.0
 }
 model tower {
   path = "../../assets/models/bld_tower.glb"
@@ -143,17 +195,19 @@ exception ac_wall_mount {
 }
 ```
 
-(The full file also has the other models, instances, lights, halos, a collider,
-world limits and exceptions for two far culling probes.) The street example
-loads this file for models, instances, lights, camera and halos; animation
-stays in Blood.
+(The full file also has the other materials, shapes, reflection cards, models,
+instances, lights, halos, a collider, world limits and exceptions for two far
+culling probes.) The street example loads this file for fixed decor, models,
+instances, lights, camera and halos; only moving/playing things (actors,
+flicker, rain, flames, impacts) stay animated in Blood.
 
 ## Rules, levels and reversible repairs
 
 `error`: `syntax`, `format_version`, `duplicate_id`, `unknown_reference`,
 `model_missing`, `model_invalid`, `clip_missing`, `invalid_property`,
 `invalid_exception`, `prefab_override_orphan`, `water_unretained`,
-`halo_without_light`.
+`halo_without_light`, `halo_without_source` (a light with a halo needs a
+model or an emissive-material surface within 2 m).
 `warning`: `floating_object`, `sunk_object`, `overlap`,
 `light_without_fixture`, `suspicious_scale`, `outside_world`,
 `triangle_budget`, `light_budget`.
@@ -168,8 +222,30 @@ water over rim -> lower level, suspect scale -> 1.0, outside world -> clamp,
 orphan override -> unset. `sang scene check --fix --dry-run` shows them;
 `--fix` applies one `SceneHistory` batch whose undo restores the original
 canonical file byte for byte. Missing models, budgets and structural errors
-have no automatic repair. `examples/scenes/broken/` holds 20 small broken
+have no automatic repair. `examples/scenes/broken/` holds 21 small broken
 scenes (all detected); `examples/street/street.scene` has zero findings.
+
+## One render path
+
+`examples/street` and `sang scene render` both call the same SANG scene render
+functions (`sang/scene_render.blood`): environment, shadow map, occlusion,
+grading, reflections, wet ground map, lights, fixed decor and halo sprites are
+prepared once from the `.scene` file. The CLI renders the static scene; the
+example adds only actors, flicker, rain, flames and impacts on top.
+
+Proof: `examples/street --frozen` submits the same static frame without the
+animated extras, at the same camera and size as `sang scene render`:
+
+```sh
+./out/street --headless out/street-frozen.png --frozen --sync --width 640 --height 360
+./out/sang scene render examples/street/street.scene --out out/scene-street.png --width 640 --height 360
+```
+
+The two PNGs are byte-identical: 0/230400 differing pixels, max channel delta
+0, same SHA-256. `scripts/verify-scenes` runs this check automatically. With
+the animated extras enabled, the only differences against the CLI image are
+the two actors, rain/impact/flame sprites and the flicker-modulated light
+intensities, all driven by Blood.
 
 ## Hooks for later steps (not implemented)
 
