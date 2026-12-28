@@ -1,0 +1,482 @@
+namespace scale
+
+// ============================================================================
+// examples/scale — reproducible scale benchmark scenes (profiling plan:
+// 1 000 / 10 000 / 50 000 objects, many animated characters, physical
+// bodies). Headless, deterministic placement, P50/P95/P99 through
+// sang.gpu_timing_percentile. Engine budgets are respected and reported:
+// 256 instances per model per frame, 320 models, 16384 palette matrices
+// per frame, 128 debris bodies (DEBRIS_CAP).
+//
+// Usage:
+//   ./out/scale --objects 1000    [--warmup 30] [--frames 300] [--width 1280] [--height 720]
+//   ./out/scale --characters 250  (clamped to the palette budget, reported)
+//   ./out/scale --bodies 128      (CPU debris step timing, no GPU needed)
+//
+// Prints one machine-readable line prefixed with scale.result (or
+// scale.note). Lights scaling is benchable through examples/crowd
+// --bench --lights N (HDR path, owned by the render workstream); this
+// example uses the simple forward path (one directional light + ambient).
+// ============================================================================
+
+const MODEL: str = "assets/models/cyborg-rig.glb"
+const PER_MODEL: u64 = 256u64
+const MAX_MODELS: u64 = 320u64
+const PALETTE_MAX: u64 = 16384u64
+const MODE_OBJECTS: u64 = 0u64
+const MODE_CHARACTERS: u64 = 1u64
+const MODE_BODIES: u64 = 2u64
+
+struct Opts {
+    mode: u64 = 0u64
+    n: u64 = 1000u64
+    warmup: u64 = 30u64
+    frames: u64 = 300u64
+    width: f32 = 1280.0f32
+    height: f32 = 720.0f32
+}
+
+fn sc_parse_u64(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch { err => .None }
+}
+
+fn sc_parse_f32(s: str) -> Option<f32> {
+    try { Option.Some { value: std.num.parse_f64(s)?.to_f32() } } catch { err => .None }
+}
+
+fn sc_parse_args(args: [str]) -> Result<Opts, str> {
+    let o = Opts { mode: 0u64 }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--objects" || a == "--characters" || a == "--bodies" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "${a} expects a count" } }
+            let v = sc_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "${a} expects a number, got ${args[i]}" } }
+            o.n = v.unwrap_or(0u64)
+            o.mode = if a == "--objects" { MODE_OBJECTS } else if a == "--characters" { MODE_CHARACTERS } else { MODE_BODIES }
+        } else if a == "--warmup" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--warmup expects a number" } }
+            let v = sc_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--warmup expects a number" } }
+            o.warmup = v.unwrap_or(0u64)
+        } else if a == "--frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--frames expects a number" } }
+            let v = sc_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "--frames expects a number" } }
+            o.frames = v.unwrap_or(0u64)
+        } else if a == "--width" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--width expects a number" } }
+            let v = sc_parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--width expects a number" } }
+            o.width = v.unwrap_or(0.0f32)
+        } else if a == "--height" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "--height expects a number" } }
+            let v = sc_parse_f32(args[i])
+            if v is .None { return Result.Err { error: "--height expects a number" } }
+            o.height = v.unwrap_or(0.0f32)
+        } else {
+            return Result.Err { error: "unknown argument ${a}" }
+        }
+        i += 1u64
+    }
+    if o.frames == 0u64 { return Result.Err { error: "--frames must be at least 1" } }
+    Result.Ok { value: o }
+}
+
+fn sc_pct(samples: [f32], p: f32) -> f32 {
+    if samples.len() == 0u64 { 0.0f32 } else { sang.gpu_timing_percentile(samples, p) }
+}
+
+fn sc_vert(p: math.Vec3, n: math.Vec3, mat: u32) -> sang.GpuSkinVertex {
+    sang.GpuSkinVertex {
+        position: p, pad0: 0.0f32, normal: n, pad1: 0.0f32,
+        uv: math.Vec2.ZERO, pad2: math.Vec2.ZERO,
+        joints: sang.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        weights: math.Vec4.ZERO,
+        mat_pad: sang.GpuU32x4 { x: mat, y: 0u32, z: 0u32, w: 0u32 },
+    }
+}
+
+/// Emits a 6-face prism from 8 corners, fixing each face normal outward.
+/// Corner order: bit0 = x sign, bit1 = y sign, bit2 = z sign (z- for i<4).
+fn sc_prism(mut verts: Vec<sang.GpuSkinVertex>, mut idx: Vec<u32>, corners: [math.Vec3; 8], center: math.Vec3, mat: u32) {
+    let quads: [u64; 24] = [
+        0u64, 4u64, 6u64, 2u64,
+        1u64, 3u64, 7u64, 5u64,
+        0u64, 1u64, 5u64, 4u64,
+        2u64, 6u64, 7u64, 3u64,
+        0u64, 2u64, 3u64, 1u64,
+        4u64, 5u64, 7u64, 6u64,
+    ]
+    let q = 0u64
+    while q < 24u64 {
+        let p0 = corners[quads[q]]
+        let p1 = corners[quads[q + 1u64]]
+        let p2 = corners[quads[q + 2u64]]
+        let p3 = corners[quads[q + 3u64]]
+        let n = p1.sub(p0).cross(p2.sub(p0))
+        let fc = p0.add(p1).add(p2).add(p3).scale(0.25f32)
+        let flip = n.dot(fc.sub(center)) < 0.0f32
+        let nn = if flip { n.scale(-1.0f32).normalize_or_zero() } else { n.normalize_or_zero() }
+        let base = verts.len().to_u32()
+        if flip {
+            verts.push(sc_vert(p0, nn, mat))
+            verts.push(sc_vert(p3, nn, mat))
+            verts.push(sc_vert(p2, nn, mat))
+            verts.push(sc_vert(p1, nn, mat))
+        } else {
+            verts.push(sc_vert(p0, nn, mat))
+            verts.push(sc_vert(p1, nn, mat))
+            verts.push(sc_vert(p2, nn, mat))
+            verts.push(sc_vert(p3, nn, mat))
+        }
+        idx.push(base)
+        idx.push(base + 1u32)
+        idx.push(base + 2u32)
+        idx.push(base)
+        idx.push(base + 2u32)
+        idx.push(base + 3u32)
+        q += 4u64
+    }
+}
+
+/// One static box model centered on the origin, half extent ${half}, one material.
+fn sc_box_data(half: f32) -> sang.GpuModelData {
+    let h = half
+    let corners: [math.Vec3; 8] = [
+        math.Vec3.new(h, h, -h),
+        math.Vec3.new(h, -h, -h),
+        math.Vec3.new(-h, h, -h),
+        math.Vec3.new(-h, -h, -h),
+        math.Vec3.new(h, h, h),
+        math.Vec3.new(h, -h, h),
+        math.Vec3.new(-h, h, h),
+        math.Vec3.new(-h, -h, h),
+    ]
+    let verts: Vec<sang.GpuSkinVertex> = Vec.with_capacity<sang.GpuSkinVertex>(24u64)
+    let idx: Vec<u32> = Vec.with_capacity<u32>(36u64)
+    sc_prism(mut verts, mut idx, corners, math.Vec3.ZERO, 0u32)
+    let mats: Vec<sang.GpuModelMaterial> = Vec.with_capacity<sang.GpuModelMaterial>(1u64)
+    mats.push(sang.GpuModelMaterial {
+        base_color: math.Vec4.new(0.55f32, 0.58f32, 0.62f32, 1.0f32),
+        emissive: math.Vec4.ZERO,
+        metallic: 0.0f32,
+        roughness: 0.85f32,
+        flags: 0u32,
+        pad: 0u32,
+    })
+    sang.GpuModelData { vertices: verts, indices: idx, materials: mats, joint_count: 0u64, primitive_count: 1u64 }
+}
+
+fn sc_grid_pos(i: u64, side: u64, spacing: f32, y: f32) -> math.Vec3 {
+    let col = i % side
+    let row = i / side
+    let half = side.to_f32() * spacing * 0.5f32
+    math.Vec3.new(col.to_f32() * spacing - half, y, row.to_f32() * spacing - half)
+}
+
+/// Submits n static instances spread over the model ids (per model each).
+/// Returns (accepted, refused).
+fn sc_submit_objects(ids: [u64], n: u64, per: u64, side: u64, spacing: f32, y: f32, tint: ui.Color) -> (u64, u64) needs { sang.GpuHost } {
+    let ok = 0u64
+    let refused = 0u64
+    let i = 0u64
+    while i < n {
+        let mid = ids[i / per]
+        let pos = sc_grid_pos(i, side, spacing, y)
+        let tr = sang.ModelTransform { position: pos, yaw: 0.0f32, scale: 1.0f32, tint: tint }
+        if sang.gpu_submit_static_instance(mid, sang.model_matrix(tr), tr.tint) { ok += 1u64 } else { refused += 1u64 }
+        i += 1u64
+    }
+    (ok, refused)
+}
+
+fn sc_load_scene() -> Option<sang.GlbRiggedScene> needs { std.sys.Fs } {
+    let s = try { sang.glb_load_rigged_scene_file(MODEL)? } catch { err => return .None }
+    Option.Some { value: s }
+}
+
+fn sc_pose(scene: sang.GlbRiggedScene, clip: u64, t: f32) -> Option<sang.GlbPose> {
+    let p = try { sang.glb_rigged_scene_pose_clip_at(scene, clip, t)? } catch { err => return .None }
+    Option.Some { value: p }
+}
+
+fn sc_run_objects(o: Opts) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Clock, std.sys.Stdio } {
+    let n = o.n
+    if n == 0u64 {
+        std.sys.Stdio.eprintln("scale: n must be at least 1")
+        return 2u8
+    }
+    let k = (n + PER_MODEL - 1u64) / PER_MODEL
+    if k > MAX_MODELS {
+        std.sys.Stdio.eprintln("scale: n=${n} needs ${k} models, over the ${MAX_MODELS} model budget")
+        return 2u8
+    }
+    let sh = ui.Window.open(o.width, o.height, "sang scale bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("scale: headless open refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        std.sys.Stdio.eprintln("scale: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let ids: Vec<u64> = Vec.with_capacity<u64>(k)
+    let u = 0u64
+    while u < k {
+        let data = sc_box_data(0.25f32)
+        let id = sang.gpu_upload_static_model(data)
+        if id == 0u64 {
+            std.sys.Stdio.eprintln("scale: model upload ${u} refused, error ${sang.gpu_last_error()}")
+            return 3u8
+        }
+        ids.push(id)
+        u += 1u64
+    }
+    let side = 1u64
+    while side * side < n { side += 1u64 }
+    let spacing = 1.0f32
+    let extent = side.to_f32() * spacing * 0.5f32
+    let eye = math.Vec3.new(0.0f32, extent * 1.2f32 + 4.0f32, -extent * 1.6f32 - 8.0f32)
+    let cam = sang.ortho_camera(eye, math.Vec3.ZERO, math.Vec3.Y, extent * 1.7f32 + 2.0f32, 0.5f32, extent * 8.0f32 + 100.0f32)
+    let vp = sang.ortho_view_projection(cam, o.width, o.height)
+    sang.gpu_timing_set_enabled(true)
+    let tinfo = sang.gpu_timing_info()
+    let gpu_ok = tinfo.supported == 1u64 && tinfo.ready == 1u64
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let cpu_submit: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let cpu_present: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let gpu_total: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let submitted = 0u64
+    let refused = 0u64
+    let f = 0u64
+    while f < o.warmup + o.frames {
+        let timed = f >= o.warmup
+        let t0 = std.sys.Clock.now()
+        sang.gpu_begin_frame()
+        sang.gpu_set_view_proj(vp)
+        sang.gpu_set_eye(eye)
+        sang.gpu_set_light_dir(math.Vec3.new(0.35f32, 0.85f32, 0.4f32).normalize_or_zero())
+        sang.gpu_set_clear_color(0.52f32, 0.57f32, 0.64f32, 1.0f32)
+        sang.gpu_set_ambient(0.45f32)
+        let r = sc_submit_objects(ids.view_of(), n, PER_MODEL, side, spacing, 0.25f32, white)
+        let t1 = std.sys.Clock.now()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let t2 = std.sys.Clock.now()
+        if gpu_ok {
+            let got = sang.gpu_timing_read()
+            if timed && got {
+                let ns = sang.gpu_timing_pass_ns()
+                gpu_total.push(ns.total_ns)
+            }
+        }
+        if timed {
+            cpu_submit.push((t1 - t0).to_f32())
+            cpu_present.push((t2 - t1).to_f32())
+            submitted = r.0
+            refused = r.1
+        }
+        f += 1u64
+    }
+    let st = sang.gpu_draw_stats()
+    let cst = sang.gpu_cull_stats()
+    let err = sang.gpu_last_error()
+    let status = if gpu_total.len() > 0u64 { "ok" } else { "cpu_only" }
+    std.sys.Stdio.eprintln("scale.result mode=objects n=${n} models=${k} side=${side} warmup=${o.warmup} frames=${o.frames} status=${status} period_ns=${tinfo.period_ns} cpu_submit_p50_ns=${sc_pct(cpu_submit.view_of(), 50.0f32)} cpu_submit_p95_ns=${sc_pct(cpu_submit.view_of(), 95.0f32)} cpu_submit_p99_ns=${sc_pct(cpu_submit.view_of(), 99.0f32)} cpu_present_p50_ns=${sc_pct(cpu_present.view_of(), 50.0f32)} cpu_present_p95_ns=${sc_pct(cpu_present.view_of(), 95.0f32)} cpu_present_p99_ns=${sc_pct(cpu_present.view_of(), 99.0f32)} gpu_total_p50_ns=${sc_pct(gpu_total.view_of(), 50.0f32)} gpu_total_p95_ns=${sc_pct(gpu_total.view_of(), 95.0f32)} gpu_total_p99_ns=${sc_pct(gpu_total.view_of(), 99.0f32)} gpu_samples=${gpu_total.len()} draws=${st.draws} instances_drawn=${st.instances} triangles=${st.indices / 3u64} submitted=${cst.submitted} camera_kept=${cst.camera} refused=${refused} bytes_frame=${st.bytes_frame} models_live=${st.models} err=${err}")
+    0u8
+}
+
+fn sc_run_characters(o: Opts) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let scene = match sc_load_scene() {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("scale: cannot load ${MODEL}")
+            return 2u8
+        },
+    }
+    let clips = sang.glb_rigged_scene_clips(scene)
+    if clips.len() == 0u64 {
+        std.sys.Stdio.eprintln("scale: no clips in ${MODEL}")
+        return 2u8
+    }
+    let clip = clips[0u64].index
+    let dur = scene.animations[clip].duration
+    let joints = scene.skin_joints.len()
+    let max_chars = if joints > 0u64 { PALETTE_MAX / joints } else { 0u64 }
+    if o.n == 0u64 || max_chars == 0u64 {
+        std.sys.Stdio.eprintln("scale: bad n or joint count")
+        return 2u8
+    }
+    if o.n > max_chars {
+        std.sys.Stdio.eprintln("scale.note n=${o.n} clamped to palette budget ${max_chars} (${joints} joints per character)")
+    }
+    let n2 = if o.n > max_chars { max_chars } else { o.n }
+    let k = (n2 + PER_MODEL - 1u64) / PER_MODEL
+    if k > MAX_MODELS {
+        std.sys.Stdio.eprintln("scale: n=${n2} needs ${k} models, over the ${MAX_MODELS} model budget")
+        return 2u8
+    }
+    let sh = ui.Window.open(o.width, o.height, "sang scale bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("scale: headless open refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        std.sys.Stdio.eprintln("scale: gpu attach refused")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    let ids: Vec<u64> = Vec.with_capacity<u64>(k)
+    let u = 0u64
+    while u < k {
+        let data = try { sang.gpu_model_build(scene)? } catch { err => return 3u8 }
+        let mid = sang.gpu_upload_model(data)
+        if mid == 0u64 {
+            std.sys.Stdio.eprintln("scale: model upload ${u} refused, error ${sang.gpu_last_error()}")
+            return 3u8
+        }
+        ids.push(mid)
+        u += 1u64
+    }
+    let side = 1u64
+    while side * side < n2 { side += 1u64 }
+    let spacing = 2.0f32
+    let extent = side.to_f32() * spacing * 0.5f32
+    let eye = math.Vec3.new(0.0f32, extent * 1.1f32 + 3.0f32, -extent * 1.5f32 - 6.0f32)
+    let cam = sang.ortho_camera(eye, math.Vec3.ZERO, math.Vec3.Y, extent * 1.5f32 + 3.0f32, 0.5f32, extent * 8.0f32 + 100.0f32)
+    let vp = sang.ortho_view_projection(cam, o.width, o.height)
+    sang.gpu_timing_set_enabled(true)
+    let tinfo = sang.gpu_timing_info()
+    let gpu_ok = tinfo.supported == 1u64 && tinfo.ready == 1u64
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let cpu_submit: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let cpu_present: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let gpu_total: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let submitted = 0u64
+    let refused = 0u64
+    let pose_fails = 0u64
+    let f = 0u64
+    while f < o.warmup + o.frames {
+        let timed = f >= o.warmup
+        let t0 = std.sys.Clock.now()
+        sang.gpu_begin_frame()
+        sang.gpu_set_view_proj(vp)
+        sang.gpu_set_eye(eye)
+        sang.gpu_set_light_dir(math.Vec3.new(0.35f32, 0.85f32, 0.4f32).normalize_or_zero())
+        sang.gpu_set_clear_color(0.52f32, 0.57f32, 0.64f32, 1.0f32)
+        sang.gpu_set_ambient(0.45f32)
+        let ok_c = 0u64
+        let ref_c = 0u64
+        let pf_c = 0u64
+        let i = 0u64
+        while i < n2 {
+            let kk = (i + f * 7u64) % 100u64
+            let t = kk.to_f32() * (dur / 100.0f32)
+            let pos = sc_grid_pos(i, side, spacing, 0.0f32)
+            let tr = sang.ModelTransform { position: pos, yaw: 0.0f32, scale: 1.0f32, tint: white }
+            match sc_pose(scene, clip, t) {
+                .Some(pose) => {
+                    let mid = ids[i / PER_MODEL]
+                    if sang.gpu_submit_instance(mid, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of()) { ok_c += 1u64 } else { ref_c += 1u64 }
+                },
+                .None => { pf_c += 1u64 },
+            }
+            i += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let t2 = std.sys.Clock.now()
+        if gpu_ok {
+            let got = sang.gpu_timing_read()
+            if timed && got {
+                let ns = sang.gpu_timing_pass_ns()
+                gpu_total.push(ns.total_ns)
+            }
+        }
+        if timed {
+            cpu_submit.push((t1 - t0).to_f32())
+            cpu_present.push((t2 - t1).to_f32())
+            submitted = ok_c
+            refused = ref_c
+            pose_fails = pf_c
+        }
+        f += 1u64
+    }
+    let st = sang.gpu_draw_stats()
+    let cst = sang.gpu_cull_stats()
+    let err = sang.gpu_last_error()
+    let status = if gpu_total.len() > 0u64 { "ok" } else { "cpu_only" }
+    std.sys.Stdio.eprintln("scale.result mode=characters n=${n2} models=${k} planned=${o.n} joints=${joints} max_chars=${max_chars} clip=${clip} dur=${dur} warmup=${o.warmup} frames=${o.frames} status=${status} period_ns=${tinfo.period_ns} cpu_submit_p50_ns=${sc_pct(cpu_submit.view_of(), 50.0f32)} cpu_submit_p95_ns=${sc_pct(cpu_submit.view_of(), 95.0f32)} cpu_submit_p99_ns=${sc_pct(cpu_submit.view_of(), 99.0f32)} cpu_present_p50_ns=${sc_pct(cpu_present.view_of(), 50.0f32)} cpu_present_p95_ns=${sc_pct(cpu_present.view_of(), 95.0f32)} cpu_present_p99_ns=${sc_pct(cpu_present.view_of(), 99.0f32)} gpu_total_p50_ns=${sc_pct(gpu_total.view_of(), 50.0f32)} gpu_total_p95_ns=${sc_pct(gpu_total.view_of(), 95.0f32)} gpu_total_p99_ns=${sc_pct(gpu_total.view_of(), 99.0f32)} gpu_samples=${gpu_total.len()} draws=${st.draws} instances_drawn=${st.instances} triangles=${st.indices / 3u64} submitted=${cst.submitted} camera_kept=${cst.camera} refused=${refused} pose_fails=${pose_fails} bytes_frame=${st.bytes_frame} err=${err}")
+    0u8
+}
+
+fn sc_run_bodies(o: Opts) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let n = o.n
+    if n == 0u64 || n > sang.DEBRIS_CAP {
+        std.sys.Stdio.eprintln("scale: bodies n must be within 1..${sang.DEBRIS_CAP}")
+        return 2u8
+    }
+    let solids = sang.solids_world_new(2.0f32)
+    solids.ground_y = 0.0f32
+    let _ = sang.add_solid(mut solids, sang.solid_box(0.0f32, 0.0f32, 40.0f32, 40.0f32, -0.2f32, 0.0f32, 0.0f32))
+    let world = sang.debris_world_new()
+    let scratch = sang.solids_scratch()
+    let i = 0u64
+    while i < n {
+        let half = math.Vec3.new(0.10f32, 0.10f32, 0.10f32)
+        let col = i % 16u64
+        let row = i / 16u64
+        let pos = math.Vec3.new(-8.0f32 + col.to_f32() * 1.0f32, 2.0f32 + row.to_f32() * 0.5f32, 0.0f32)
+        let vel = math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+        let _ = sang.debris_spawn(mut world, half, pos, math.Quat.IDENTITY, vel, 4242u64 + i * 97u64)
+        i += 1u64
+    }
+    let steps: Vec<f32> = Vec.with_capacity<f32>(o.frames)
+    let f = 0u64
+    while f < o.warmup + o.frames {
+        let t0 = std.sys.Clock.now()
+        sang.debris_step(mut world, solids, mut scratch)
+        let t1 = std.sys.Clock.now()
+        if f >= o.warmup { steps.push((t1 - t0).to_f32()) }
+        f += 1u64
+    }
+    let awake = 0u64
+    let s = 0u64
+    while s < sang.DEBRIS_CAP {
+        let b = world.bodies[s]
+        if b.active && !b.asleep { awake += 1u64 }
+        s += 1u64
+    }
+    std.sys.Stdio.eprintln("scale.result mode=bodies n=${n} warmup=${o.warmup} frames=${o.frames} step_p50_ns=${sc_pct(steps.view_of(), 50.0f32)} step_p95_ns=${sc_pct(steps.view_of(), 95.0f32)} step_p99_ns=${sc_pct(steps.view_of(), 99.0f32)} active=${sang.debris_active_count(world)} awake=${awake}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = sc_parse_args(args.view_of())
+        match move parsed {
+            .Ok(o) => {
+                provide { ui.WindowHost, sang.GpuHost } {
+                    if o.mode == MODE_OBJECTS { sc_run_objects(o) } else if o.mode == MODE_CHARACTERS { sc_run_characters(o) } else { sc_run_bodies(o) }
+                }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("scale: ${e}")
+                std.sys.Stdio.eprintln("scale: usage: scale --objects N | --characters N | --bodies N [--warmup W] [--frames F] [--width W] [--height H]")
+                2u8
+            },
+        }
+    }
+}
