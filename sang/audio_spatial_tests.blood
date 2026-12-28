@@ -236,3 +236,168 @@ test "audio spatial: the real-time path carries the occlusion lowpass and the mi
         assert sang.AudioHost.pump(2u64) == 2u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Occlusion tuning: per-band measurement on broadband noise, heavy walls,
+// transition time, and caller tuning.
+// ---------------------------------------------------------------------------
+
+/// Deterministic white noise in [-amp, amp] (LCG, wrapped overflow).
+@overflow(wrap)
+priv fn sp_noise(frames: u64, amp: f32, seed: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let s = seed
+    let i = 0u64
+    while i < frames {
+        s = s * 6364136223846793005u64 + 1442695040888963407u64
+        v.push(((s >> 40u64).to_f32() / 16777216.0f32 * 2.0f32 - 1.0f32) * amp)
+        i += 1u64
+    }
+    v
+}
+
+/// Goertzel magnitude of samples at freq Hz (48 kHz), normalized by length.
+priv fn sp_band(samples: [f32], freq: f32) -> f32 {
+    let w = 2.0f32 * std.f32.PI * freq / 48000.0f32
+    let coeff = 2.0f32 * std.f32.cos(w)
+    let s0 = 0.0f32
+    let s1 = 0.0f32
+    let s2 = 0.0f32
+    for x in samples {
+        s0 = x + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    }
+    std.f32.sqrt(s1 * s1 + s2 * s2 - coeff * s1 * s2) / samples.len().to_f32()
+}
+
+/// Left channel of an interleaved stereo block.
+priv fn sp_left(stereo: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i * 2u64 < stereo.len() {
+        v.push(stereo[i * 2u64])
+        i += 1u64
+    }
+    v
+}
+
+/// An engine with one looping clip on the effects bus and flat volumes.
+priv fn sp_loop_engine(samples: Vec<f32>) -> AudioEngine {
+    let e = audio_engine_new()
+    let _ = e.add_clip(AudioClip { samples: samples.clone(), looped: true })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    e
+}
+
+/// A settled loop take steered to open/heavy: fade-in, steer, settle, measure.
+priv fn sp_steered_take(noise: Vec<f32>, open: f32, heavy: f32) -> Vec<f32> {
+    let e = sp_loop_engine(noise)
+    let h = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    let _ = e.render(4096u64, [])
+    e.set_loop_occl(h, 0.5f32, 0.0f32, true, open, heavy)
+    let _ = e.render(4096u64, [])
+    let _ = e.render(4096u64, [])
+    e.render(4096u64, [])
+}
+
+test "audio spatial: a simple wall keeps the lows and cuts the highs per band" {
+    let noise = sp_noise(48000u64, 0.3f32, 7u64)
+    let ao = sp_steered_take(noise, 1.0f32, 0.0f32)
+    let aw = sp_steered_take(noise, 0.0f32, 0.0f32)
+    let lo = sp_left(ao.view_of())
+    let lw = sp_left(aw.view_of())
+    let r250 = sp_band(lw.view_of(), 250.0f32) / sp_band(lo.view_of(), 250.0f32)
+    let r500 = sp_band(lw.view_of(), 500.0f32) / sp_band(lo.view_of(), 500.0f32)
+    let r1000 = sp_band(lw.view_of(), 1000.0f32) / sp_band(lo.view_of(), 1000.0f32)
+    let r2000 = sp_band(lw.view_of(), 2000.0f32) / sp_band(lo.view_of(), 2000.0f32)
+    let r4000 = sp_band(lw.view_of(), 4000.0f32) / sp_band(lo.view_of(), 4000.0f32)
+    let r8000 = sp_band(lw.view_of(), 8000.0f32) / sp_band(lo.view_of(), 8000.0f32)
+    // Lows kept near -7.5 dB (0.42), inside the -6..-9 dB target window.
+    assert r250 > 0.35f32 && r250 < 0.50f32
+    assert r500 > 0.35f32 && r500 < 0.50f32
+    // Highs cut toward 1-2 kHz: growing attenuation with frequency.
+    assert r1000 > 0.30f32 && r1000 < 0.42f32
+    assert r2000 > 0.19f32 && r2000 < 0.32f32
+    assert r4000 < r500 * 0.5f32
+    assert r8000 < r500 * 0.25f32
+    assert r1000 / r500 > 0.75f32 && r1000 / r500 < 0.95f32
+    assert r2000 / r500 > 0.55f32 && r2000 / r500 < 0.75f32
+}
+
+test "audio spatial: a thick wall or two walls land near -12 dB" {
+    let noise = sp_noise(48000u64, 0.3f32, 11u64)
+    let ao = sp_steered_take(noise, 1.0f32, 0.0f32)
+    let aw = sp_steered_take(noise, 0.0f32, 1.0f32)
+    let lo = sp_left(ao.view_of())
+    let lw = sp_left(aw.view_of())
+    let r250 = sp_band(lw.view_of(), 250.0f32) / sp_band(lo.view_of(), 250.0f32)
+    let r500 = sp_band(lw.view_of(), 500.0f32) / sp_band(lo.view_of(), 500.0f32)
+    let r4000 = sp_band(lw.view_of(), 4000.0f32) / sp_band(lo.view_of(), 4000.0f32)
+    // Near -12 dB in the lows (0.25), deeper in the highs, below a simple wall.
+    assert r250 > 0.16f32 && r250 < 0.30f32
+    assert r500 > 0.16f32 && r500 < 0.30f32
+    assert r4000 < r500 * 0.6f32
+    assert r250 < 0.35f32
+}
+
+test "audio spatial: an occlusion change settles in 100 to 200 ms without a click" {
+    let e = sp_engine(500.0f32, 48000u64, 0.3f32, true)
+    let h = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    assert h != 0u64
+    let _ = e.render(4096u64, [])
+    let before = e.render(4096u64, [])
+    e.set_loop_ex(h, 0.5f32, 0.0f32, true, 0.0f32)
+    let levels: Vec<f32> = []
+    let worst_step = 0.0f32
+    let b = 0u64
+    while b < 48u64 {
+        let blk = e.render(512u64, [])
+        levels.push(sp_rms(blk.view_of()))
+        let m = sp_max_step(blk.view_of())
+        if m > worst_step { worst_step = m }
+        b += 1u64
+    }
+    let last = levels[47u64]
+    let settle = 48u64
+    let i = 0u64
+    while i < 48u64 {
+        let ok = true
+        let j = i
+        while j < 48u64 {
+            if std.f32.abs(levels[j] - last) > last * 0.02f32 { ok = false }
+            j += 1u64
+        }
+        if ok {
+            settle = i
+            break
+        }
+        i += 1u64
+    }
+    let settle_frames = settle * 512u64
+    assert settle_frames >= 4800u64 && settle_frames <= 9600u64
+    assert worst_step < 0.03f32
+    assert sp_rms(before.view_of()) > last * 2.0f32
+}
+
+test "audio spatial: the caller tunes the wall profile and the transition" {
+    let e = sp_engine(500.0f32, 48000u64, 0.3f32, true)
+    audio_engine_set_occl_tuning(mut e, AudioOcclTuning { wall_gain: 0.6f32, transition_frames: 4800.0f32 })
+    let h = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    assert h != 0u64
+    let _ = e.render(4096u64, [])
+    let before = e.render(4096u64, [])
+    e.set_loop_ex(h, 0.5f32, 0.0f32, true, 0.0f32)
+    let _ = e.render(4096u64, [])
+    let _ = e.render(4096u64, [])
+    let after = e.render(4096u64, [])
+    let r = sp_rms(after.view_of()) / sp_rms(before.view_of())
+    // wall_gain 0.6 with the default wall_lp: about -4.8 dB at 500 Hz.
+    assert r > 0.55f32 && r < 0.68f32
+    // The mapping functions follow the tuning, with exact endpoints.
+    let t = AudioOcclTuning { wall_gain: 0.6f32, heavy_gain: 0.3f32 }
+    assert sp_close(audio_occlusion_gain_ex(0.0f32, 0.0f32, t), 0.6f32)
+    assert sp_close(audio_occlusion_gain_ex(0.0f32, 1.0f32, t), 0.3f32)
+    assert sp_close(audio_occlusion_gain_ex(1.0f32, 0.5f32, t), 1.0f32)
+    assert sp_close(audio_occlusion_lp_ex(1.0f32, 0.0f32, t), 1.0f32)
+}

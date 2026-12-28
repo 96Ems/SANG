@@ -24,8 +24,8 @@ Linux and Windows share all of this code; only the device backend differs
   exists: audio_engine_set_duck (music to 35 %, 120 ms ramp) and the speech
   sidechain in the real-time path (music 0.42, ambience 0.55, 200 ms attack,
   700 ms release, effects not ducked).
-- Reverb: only audio_reverb_mono, an offline clip-level effect. No per-bus
-  or per-location reverb in the mixer (see Limits).
+- Reverb: audio_reverb_mono (offline clip-level) plus the shared place
+  reverb in the mixer (audio_reverb.blood, see Place reverb below).
 
 ## Occlusion (implemented)
 - audio_spatial.blood: audio_occlusion() casts rays from the listener toward
@@ -36,11 +36,14 @@ Linux and Windows share all of this code; only the device backend differs
   frames. Main thread only, deterministic, no allocation, fixed size
   (64 sources, explicit refusal when full).
 - The mixer applies the open factor per voice as a one-pole lowpass plus a
-  gain drop, both smoothed by the existing 40 ms voice ramps (no click):
-  gain x (0.3 + 0.7 x open), lowpass coefficient 0.02 + 0.98 x open
-  (AUDIO_OCCL_GAIN_MIN / AUDIO_OCCL_LP_MIN, audio_occlusion_gain /
-  audio_occlusion_lp). Discreet defaults: a fully walled source keeps 30 %
-  level, heavily muffled.
+  gain drop, mapped by AudioOcclTuning (audio_occlusion_gain_ex /
+  audio_occlusion_lp_ex) on the open factor smoothed over the tuning
+  transition (150 ms by default, no click, retargetable mid-transition).
+  Defaults: a simple wall near -7.5 dB in the lows with the highs cut toward
+  1.5 kHz, a thick wall or two walls (heavy = 1) near -12 dB.
+  audio_occlusion_gain / audio_occlusion_lp are the default-tuning variants
+  and audio_engine_set_occl_tuning changes profile and transition. Measured
+  per band on broadband noise in audio_spatial_tests.blood.
 - Offline API: AudioEngine.play_at_occluded(clip, x, z, gain, priority, open),
   AudioEngine.play_ex_lp(...) and AudioEngine.set_loop_ex(handle, gain, pan,
   active, open) for continuous sources. Real-time API: AudioHost.play_occluded
@@ -60,6 +63,40 @@ Linux and Windows share all of this code; only the device backend differs
   bus-sum filter would need per-bus accumulation buffers in the mixer
   (see Limits).
 
+## Place reverb (implemented)
+- audio_reverb.blood: ONE shared stereo effect for the whole mixer, fed by
+  per-bus sends. Voices and music tap their bus signal into a mono send
+  scratch, the effect turns it into a stereo return added to the block
+  before the master limiter. Spoken voice is never sent (rt_speech writes
+  straight to the block).
+- Sends: audio_engine_set_bus_send(e, bus, level) offline, AudioHost.set_bus_send(bus,
+  level) real-time (atomic wanted state, clamped 0..1 in C), smoothed over
+  50 ms like the bus volumes. 0 (default) = dry bus, bit-identical output.
+- Places: audio_engine_set_place(e, place) with the AudioPlace enum (Dry,
+  Outdoor, Alley, Interior, Hangar) offline; AudioHost.set_place(code)
+  real-time (0 dry, 1 outdoor, 2 alley, 3 interior, 4 hangar, clamped in C).
+  Discrete presets (wet/feedback/damping/12 line delays); outdoor is almost
+  dry, the hangar rings about 3 s.
+- Transitions: every parameter (wet, feedback, damping, the 12 delays) is
+  smoothed per block toward the target preset over REVERB_FADE_FRAMES = 24000
+  frames (0.5 s), so a place change is a continuous fade, retargetable
+  mid-fade without click (tested). Waking up from dry snaps the delays to
+  the preset while wet ramps from 0.
+- Fixed memory, no allocation: REVERB_MEM_FLOATS = 22528 floats (two channels
+  of 4 combs x 2048 + 2 allpasses x 512, plus one 4096-frame send scratch).
+  Offline the engine owns a Vec filled at audio_engine_new; real-time the C
+  host passes its static reverb_mem (SANG_REVERB_FLOATS), zeroed at release,
+  never allocated in the callback. No lock, no wait; deterministic.
+- Dry is bit-identical: while the place is dry and the tail has died the
+  caller skips the effect entirely (on = false) and the send ramps are
+  zeroed, so the block output is bit-identical to a mixer without reverb
+  (unit test + SHA-256 of the demo WAVs). The tail is cut to exact zero
+  below a 1e-7 block peak and every line write is flushed below 1e-20 (no
+  denormals); the limiter still bounds the sum (no saturation).
+- Cost: measured in audio_reverb_tests.blood - 32 voices + hangar reverb
+  stays under 10 % of the 10.67 ms block deadline (mix_us_worst < 1067 us,
+  no block over deadline).
+
 ## Measurement (implemented)
 - audio_host.c times every block around sang_audio_rt_block with the
   monotonic clock (sang_cpu_scope_now_ns, always on): last and worst mix cost
@@ -75,13 +112,20 @@ Linux and Windows share all of this code; only the device backend differs
 - examples/spatial: synthetic sounds only (no game asset, no committed audio
   file). Builds a wall from the collision shapes, renders an open take and a
   walled take of the same source, writes out/spatial-open.wav,
-  out/spatial-walled.wav and out/spatial-bus.wav at runtime, prints one
-  spatial.result line (levels in millionths, max sample step, determinism
-  flag) and renders the walled take twice to prove bit-exact determinism.
-  Run from the repository root: ./out/spatial.
+  out/spatial-walled.wav, out/spatial-bus.wav and out/spatial-reverb.wav at
+  runtime, prints one spatial.result line (levels in millionths, per-band
+  wall ratios on broadband noise, tail frames per place preset, worst step
+  across mid-fade retargets, determinism flag) and renders the walled take
+  twice to prove bit-exact determinism. Run from the repository root:
+  ./out/spatial.
 
 ## Tests
-- audio_spatial_tests.blood (7 tests): mapping bounds and monotonicity;
+- audio_reverb_tests.blood (10 tests): tail length per preset with decaying
+  energy and exact final silence; bit-identical re-render; fade back to dry
+  bit-identical to always-dry; click-free place fades retargeted mid-fade;
+  real-time cost under 10 % of the deadline with 32 voices; real-time tail
+  through the C host; no denormals and no saturation.
+- audio_spatial_tests.blood (11 tests): mapping bounds and monotonicity;
   walled vs open level with no invalid sample and no saturation; click-free
   wall slam on a loop; bus lowpass muffle and reopen; ray occlusion against
   a wall and tracker determinism (a full tracker refuses explicitly);
@@ -90,12 +134,6 @@ Linux and Windows share all of this code; only the device backend differs
   readback, no deadline overrun, loop_set_occluded post/steer/release.
 
 ## Limits (not in this mission)
-- Reverb per location (one shared effect per bus, presets alley/interior/
-  hangar, crossfade between locations): needs per-bus send accumulation in
-  the mixer (scratch buffers per bus per block), which is a mixer
-  restructure. Design ready: per-bus comb/allpass unit with fixed buffers
-  outside AudioMix (no large buffers in Copy structs), parameters smoothed
-  per block for the location crossfade, send level per bus.
 - Exact bus-sum filter (see Bus filter note above).
 
 ## Directive plug-in (later mission — do not modify the game here)
@@ -105,5 +143,8 @@ Linux and Windows share all of this code; only the device backend differs
 2. Post sounds with AudioHost.play_occluded / loop_set_occluded (gain from
    play_at-style attenuation times audio_occlusion_gain(open), lowpass
    coefficient audio_occlusion_lp(open)); the mixer smooths every transition.
-3. Per zone, call AudioHost.set_bus_filter; read AudioHost.mix_us_worst() /
+3. Per zone, call AudioHost.set_bus_filter and AudioHost.set_place(code)
+   with AudioHost.set_bus_send(bus, level) for the buses that should feed
+   the room (effects/ambience usually, music often less, interface never);
+   the spoken voice channel is never sent. Read AudioHost.mix_us_worst() /
    blocks_over_deadline() to watch the 10 % budget.

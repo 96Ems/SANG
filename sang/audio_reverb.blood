@@ -1,0 +1,237 @@
+namespace sang
+
+// ===========================================================================
+// sang::audio_reverb — one shared place reverb for the mixer.
+//
+// A single stereo effect fed by the per-bus sends the mixer accumulates:
+// voices and music tap their bus signal into a mono send scratch, and this
+// file turns it into a stereo return added to the block before the master
+// limiter. Spoken voice is never sent (rt_speech writes straight to out).
+//
+// All memory is fixed and owned by the caller: mem holds the delay lines
+// (REVERB_LINES_FLOATS floats) followed by the send scratch (one block).
+// Offline the engine owns a Vec filled at audio_engine_new; real-time the
+// host passes its static buffer. Nothing here allocates, locks or waits, and
+// the same input gives the same output (deterministic, tested offline).
+// ===========================================================================
+
+/// Delay lines per channel: 4 combs of at most 2048 samples then 2 allpasses
+/// of at most 512 samples, so 9216 floats per channel.
+pub const REVERB_COMBS: u64 = 4u64
+pub const REVERB_ALLPASSES: u64 = 2u64
+pub const REVERB_MAX_COMB: u64 = 2048u64
+pub const REVERB_MAX_ALLPASS: u64 = 512u64
+pub const REVERB_CH_FLOATS: u64 = 9216u64
+/// Total delay-line floats (two channels).
+pub const REVERB_LINES_FLOATS: u64 = 18432u64
+/// Send scratch offset inside mem and its capacity (the render cap).
+pub const REVERB_SCRATCH: u64 = 18432u64
+pub const REVERB_SCRATCH_FRAMES: u64 = 4096u64
+/// Whole fixed memory a caller must provide (lines + scratch).
+pub const REVERB_MEM_FLOATS: u64 = 22528u64
+
+/// Place codes shared with the host (0 = dry).
+pub const AUDIO_PLACE_DRY: u32 = 0u32
+pub const AUDIO_PLACE_OUTDOOR: u32 = 1u32
+pub const AUDIO_PLACE_ALLEY: u32 = 2u32
+pub const AUDIO_PLACE_INTERIOR: u32 = 3u32
+pub const AUDIO_PLACE_HANGAR: u32 = 4u32
+
+/// Frames for a place change to fade: 24000 is 0.5 s at 48 kHz.
+pub const REVERB_FADE_FRAMES: f32 = 24000.0f32
+/// Input scale of the send into the effect (headroom before the limiter).
+pub const REVERB_INPUT: f32 = 0.5f32
+/// Below this block peak the tail is cut to exact zero: inaudible, and it
+/// keeps denormals out of the lines.
+pub const REVERB_TAIL_CUT: f32 = 1.0e-7f32
+/// Denormal flush applied to every line and damping write.
+pub const REVERB_FLUSH: f32 = 1.0e-20f32
+
+/// Places a game can set, as a public enum for the offline API.
+@derive(Copy)
+pub enum AudioPlace {
+    Dry
+    Outdoor
+    Alley
+    Interior
+    Hangar
+}
+
+/// Ordinal of a place, as posted to the real-time host.
+pub fn audio_place_code(p: AudioPlace) -> u32 {
+    if p is .Dry { return AUDIO_PLACE_DRY }
+    if p is .Outdoor { return AUDIO_PLACE_OUTDOOR }
+    if p is .Alley { return AUDIO_PLACE_ALLEY }
+    if p is .Interior { return AUDIO_PLACE_INTERIOR }
+    AUDIO_PLACE_HANGAR
+}
+
+/// Clamps a posted place code into the known range (unknown codes are dry).
+pub fn audio_place_of(v: u32) -> u32 {
+    if v > AUDIO_PLACE_HANGAR { return AUDIO_PLACE_DRY }
+    v
+}
+
+/// One preset: wet return, comb feedback, damping, and the 12 line delays in
+/// samples (L combs 0-3, L allpasses 4-5, R combs 6-9, R allpasses 10-11).
+@derive(Copy)
+pub struct ReverbPreset {
+    pub wet: f32
+    pub fb: f32
+    pub damp: f32
+    pub dly: [f32; 12]
+}
+
+/// The discrete place presets. Outdoor is almost dry, the hangar rings about
+/// three seconds. Delay lengths stay under the line capacities.
+pub fn reverb_preset(place: u32) -> ReverbPreset {
+    if place == AUDIO_PLACE_OUTDOOR {
+        return ReverbPreset { wet: 0.05f32, fb: 0.45f32, damp: 0.60f32, dly: [331.0f32, 349.0f32, 367.0f32, 389.0f32, 97.0f32, 53.0f32, 337.0f32, 353.0f32, 373.0f32, 397.0f32, 101.0f32, 57.0f32] }
+    }
+    if place == AUDIO_PLACE_ALLEY {
+        return ReverbPreset { wet: 0.16f32, fb: 0.78f32, damp: 0.45f32, dly: [631.0f32, 673.0f32, 719.0f32, 761.0f32, 127.0f32, 71.0f32, 647.0f32, 691.0f32, 733.0f32, 779.0f32, 131.0f32, 73.0f32] }
+    }
+    if place == AUDIO_PLACE_INTERIOR {
+        return ReverbPreset { wet: 0.26f32, fb: 0.85f32, damp: 0.35f32, dly: [1031.0f32, 1097.0f32, 1163.0f32, 1229.0f32, 179.0f32, 101.0f32, 1051.0f32, 1117.0f32, 1187.0f32, 1251.0f32, 183.0f32, 103.0f32] }
+    }
+    if place == AUDIO_PLACE_HANGAR {
+        return ReverbPreset { wet: 0.36f32, fb: 0.92f32, damp: 0.25f32, dly: [1553.0f32, 1663.0f32, 1777.0f32, 1889.0f32, 251.0f32, 131.0f32, 1597.0f32, 1709.0f32, 1823.0f32, 1933.0f32, 257.0f32, 137.0f32] }
+    }
+    // Dry: no return; the delays only matter while a fade to dry runs out.
+    ReverbPreset { wet: 0.0f32, fb: 0.30f32, damp: 0.50f32, dly: [331.0f32, 349.0f32, 367.0f32, 389.0f32, 97.0f32, 53.0f32, 337.0f32, 353.0f32, 373.0f32, 397.0f32, 101.0f32, 57.0f32] }
+}
+
+/// Persistent reverb state. Small and Copy: the delay lines live in the
+/// caller-provided mem, not here, so no large buffer sits in a Copy struct.
+/// repr(C): the state crosses to C inside AudioRt.
+@repr(C)
+@derive(Copy)
+pub struct ReverbState {
+    /// False while dry and silent: the caller then skips this effect entirely
+    /// and the block output stays bit-identical to a mixer without reverb.
+    pub on: bool = false
+    pub wet: f32 = 0.0f32
+    pub fb: f32 = 0.30f32
+    pub damp: f32 = 0.50f32
+    /// Current line delays in samples, smoothed toward the preset.
+    pub dly: [f32; 12] = [331.0f32, 349.0f32, 367.0f32, 389.0f32, 97.0f32, 53.0f32, 337.0f32, 353.0f32, 373.0f32, 397.0f32, 101.0f32, 57.0f32]
+    /// Write index of each line.
+    pub idx: [u64; 12] = [0u64; 12]
+    /// Damping one-pole memory of each comb (L 0-3, R 4-7).
+    pub dst: [f32; 8] = [0.0f32; 8]
+    /// True while the lines may still hold sound.
+    pub tail: bool = false
+}
+
+/// Processes one block of the shared reverb. mem holds the delay lines then
+/// the send scratch, already filled by the mixer for this block. Adds the
+/// stereo return into out, before the master limiter. When the place is dry
+/// and the tail has died, on goes false and the caller skips the effect
+/// entirely, so the output stays bit-identical to a dry mixer.
+pub fn reverb_block(mut st: ReverbState, place: u32, mut mem: [f32], frames: u64, mut out: [f32]) {
+    let n = frames
+    if n == 0u64 { return }
+    if n > REVERB_SCRATCH_FRAMES { return }
+    let target = reverb_preset(place)
+    let dry = place == AUDIO_PLACE_DRY
+    if !st.on {
+        if dry { return }
+        // Waking up: snap the lines to the preset, the wet ramps up from 0.
+        st.dly = target.dly
+        st.fb = target.fb
+        st.damp = target.damp
+        st.on = true
+        st.tail = false
+    }
+    let nf = n.to_f32()
+    let step = nf / REVERB_FADE_FRAMES
+    st.wet = mix_toward(st.wet, target.wet, step)
+    st.fb = mix_toward(st.fb, target.fb, step)
+    st.damp = mix_toward(st.damp, target.damp, step)
+    let d = 0u64
+    while d < 12u64 {
+        st.dly[d] = mix_toward(st.dly[d], target.dly[d], step)
+        d += 1u64
+    }
+    let peak = 0.0f32
+    let hit = false
+    let wrote = false
+    let s = 0u64
+    while s < n {
+        let x = mem[REVERB_SCRATCH + s] * REVERB_INPUT
+        if x != 0.0f32 { hit = true }
+        let c = 0u64
+        while c < 2u64 {
+            let acc = 0.0f32
+            let k = 0u64
+            while k < REVERB_COMBS {
+                let li = c * 6u64 + k
+                let base = c * REVERB_CH_FLOATS + k * REVERB_MAX_COMB
+                let len = REVERB_MAX_COMB.to_f32()
+                let w = st.idx[li]
+                let rp0 = w.to_f32() - st.dly[li]
+                let rp = if rp0 < 0.0f32 { rp0 + len } else { rp0 }
+                let i0 = rp.to_u64()
+                let fr = rp - i0.to_f32()
+                let i1 = if i0 + 1u64 < REVERB_MAX_COMB { i0 + 1u64 } else { 0u64 }
+                let y = mem[base + i0] + (mem[base + i1] - mem[base + i0]) * fr
+                let ds0 = st.dst[c * 4u64 + k]
+                let ds1 = y * (1.0f32 - st.damp) + ds0 * st.damp
+                let ds = if std.f32.abs(ds1) < REVERB_FLUSH { 0.0f32 } else { ds1 }
+                st.dst[c * 4u64 + k] = ds
+                let v0 = x + ds * st.fb
+                let v = if std.f32.abs(v0) < REVERB_FLUSH { 0.0f32 } else { v0 }
+                mem[base + w] = v
+                if std.f32.abs(v) >= REVERB_FLUSH { wrote = true }
+                st.idx[li] = if w + 1u64 < REVERB_MAX_COMB { w + 1u64 } else { 0u64 }
+                acc = acc + y
+                k += 1u64
+            }
+            let xap = acc * 0.25f32
+            let a = 0u64
+            while a < REVERB_ALLPASSES {
+                let li = c * 6u64 + 4u64 + a
+                let base = c * REVERB_CH_FLOATS + REVERB_COMBS * REVERB_MAX_COMB + a * REVERB_MAX_ALLPASS
+                let len = REVERB_MAX_ALLPASS.to_f32()
+                let w = st.idx[li]
+                let rp0 = w.to_f32() - st.dly[li]
+                let rp = if rp0 < 0.0f32 { rp0 + len } else { rp0 }
+                let i0 = rp.to_u64()
+                let fr = rp - i0.to_f32()
+                let i1 = if i0 + 1u64 < REVERB_MAX_ALLPASS { i0 + 1u64 } else { 0u64 }
+                let buf = mem[base + i0] + (mem[base + i1] - mem[base + i0]) * fr
+                let y = buf - xap
+                let v0 = xap + buf * 0.5f32
+                let v = if std.f32.abs(v0) < REVERB_FLUSH { 0.0f32 } else { v0 }
+                mem[base + w] = v
+                if std.f32.abs(v) >= REVERB_FLUSH { wrote = true }
+                st.idx[li] = if w + 1u64 < REVERB_MAX_ALLPASS { w + 1u64 } else { 0u64 }
+                xap = y
+                a += 1u64
+            }
+            if st.wet != 0.0f32 {
+                let wout = xap * st.wet
+                if std.f32.abs(wout) > peak { peak = std.f32.abs(wout) }
+                out[s * 2u64 + c] += wout
+            }
+            c += 1u64
+        }
+        s += 1u64
+    }
+    if hit || wrote { st.tail = true }
+    if st.tail && !hit && peak < REVERB_TAIL_CUT {
+        // Inaudible tail: cut the lines to exact zero, no denormal left.
+        let j = 0u64
+        while j < REVERB_LINES_FLOATS {
+            mem[j] = 0.0f32
+            j += 1u64
+        }
+        let j2 = 0u64
+        while j2 < 8u64 {
+            st.dst[j2] = 0.0f32
+            j2 += 1u64
+        }
+        st.tail = false
+    }
+    if dry && st.wet <= 0.0f32 && !st.tail { st.on = false }
+}

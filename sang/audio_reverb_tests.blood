@@ -1,0 +1,329 @@
+namespace sang
+
+// ---------------------------------------------------------------------------
+// Shared place reverb: offline tests on synthetic signals. Tail per preset,
+// decaying energy, exact final silence, bit determinism, click-free fades
+// retargeted mid-fade, dry bit-identity, real-time cost and tail through the
+// C host, no denormals, no saturation.
+// ---------------------------------------------------------------------------
+
+priv fn rv_sine(freq: f32, frames: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < frames {
+        v.push(std.f32.sin(2.0f32 * std.f32.PI * freq * i.to_f32() / 48000.0f32) * amp)
+        i += 1u64
+    }
+    v
+}
+
+/// Deterministic broadband burst: four incommensurate sines, peak <= amp.
+priv fn rv_burst(frames: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < frames {
+        let t = i.to_f32() / 48000.0f32
+        let s = std.f32.sin(2.0f32 * std.f32.PI * 437.0f32 * t) + std.f32.sin(2.0f32 * std.f32.PI * 1153.0f32 * t) + std.f32.sin(2.0f32 * std.f32.PI * 2711.0f32 * t) + std.f32.sin(2.0f32 * std.f32.PI * 5303.0f32 * t)
+        v.push(s * amp * 0.25f32)
+        i += 1u64
+    }
+    v
+}
+
+priv fn rv_peak(s: [f32]) -> f32 {
+    let m = 0.0f32
+    let i = 0u64
+    while i < s.len() {
+        let a = std.f32.abs(s[i])
+        if a > m { m = a }
+        i += 1u64
+    }
+    m
+}
+
+priv fn rv_all_zero(s: [f32]) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s[i] != 0.0f32 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Worst sample-to-sample step inside one channel of an interleaved block.
+priv fn rv_max_step(s: [f32]) -> f32 {
+    let m = 0.0f32
+    let i = 2u64
+    while i < s.len() {
+        let d = std.f32.abs(s[i] - s[i - 2u64])
+        if d > m { m = d }
+        i += 1u64
+    }
+    m
+}
+
+/// Renders one click into the effects bus with a full send and checks the
+/// tail bounds, the decay and the exact final silence.
+/// Renders one broadband burst into the effects bus with a full send.
+/// Returns [tail frames, first block peak, last block peak, exact silence],
+/// peaks in millionths so the test body can assert with revealed values.
+priv fn rv_tail_check(place: AudioPlace) -> [u64; 4] {
+    let e = audio_engine_new()
+    let _ = e.add_clip(AudioClip { samples: rv_burst(4800u64, 0.8f32), looped: false })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    audio_engine_set_bus_send(mut e, 0u64, 1.0f32)
+    audio_engine_set_place(mut e, place)
+    let _ = e.play_ex(0u64, 0.8f32, 0.0f32, 200u8, false)
+    let last_nz = 0u64
+    let first_peak = 0.0f32
+    let last_peak = 0.0f32
+    let b = 0u64
+    while b < 96u64 {
+        let blk = e.render(4096u64, [])
+        let pk = rv_peak(blk.view_of())
+        if pk > 0.0f32 {
+            if last_nz == 0u64 { first_peak = pk }
+            last_nz = b + 1u64
+            last_peak = pk
+        }
+        b += 1u64
+    }
+    let z1 = e.render(4096u64, [])
+    let z2 = e.render(4096u64, [])
+    let zeros = if rv_all_zero(z1.view_of()) && rv_all_zero(z2.view_of()) { 1u64 } else { 0u64 }
+    [last_nz * 4096u64, (first_peak * 1000000.0f32).to_u64(), (last_peak * 1000000.0f32).to_u64(), zeros]
+}
+
+test "reverb: outdoor preset tail" {
+    let r = rv_tail_check(.Outdoor)
+    assert r[0u64] >= 2400u64
+    assert r[0u64] <= 24000u64
+    assert r[2u64] * 100u64 < r[1u64]
+    assert r[3u64] == 1u64
+}
+
+test "reverb: alley preset tail" {
+    let r = rv_tail_check(.Alley)
+    assert r[0u64] >= 9600u64
+    assert r[0u64] <= 96000u64
+    assert r[2u64] * 100u64 < r[1u64]
+    assert r[3u64] == 1u64
+}
+
+test "reverb: interior preset tail" {
+    let r = rv_tail_check(.Interior)
+    assert r[0u64] >= 24000u64
+    assert r[0u64] <= 192000u64
+    assert r[2u64] * 100u64 < r[1u64]
+    assert r[3u64] == 1u64
+}
+
+test "reverb: hangar preset tail" {
+    let r = rv_tail_check(.Hangar)
+    assert r[0u64] >= 96000u64
+    assert r[0u64] <= 384000u64
+    assert r[2u64] * 100u64 < r[1u64]
+    assert r[3u64] == 1u64
+}
+
+/// One looping tone on the effects bus with sends on two buses, rendered for
+/// a fixed number of blocks; returns every output sample.
+priv fn rv_scenario(place: AudioPlace, blocks: u64) -> Vec<f32> {
+    let e = audio_engine_new()
+    let _ = e.add_clip(AudioClip { samples: rv_sine(440.0f32, 24000u64, 0.3f32), looped: true })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    audio_engine_set_bus_send(mut e, 0u64, 0.8f32)
+    audio_engine_set_bus_send(mut e, 1u64, 0.5f32)
+    audio_engine_set_place(mut e, place)
+    let _ = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    let all: Vec<f32> = []
+    let b = 0u64
+    while b < blocks {
+        let blk = e.render(4096u64, [])
+        let i = 0u64
+        while i < blk.len() {
+            all.push(blk[i])
+            i += 1u64
+        }
+        b += 1u64
+    }
+    all
+}
+
+test "reverb: same input gives bit-identical output" {
+    let a = rv_scenario(.Interior, 6u64)
+    let b = rv_scenario(.Interior, 6u64)
+    assert a.len() == b.len()
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+}
+
+test "reverb: after a fade back to dry the output is bit-identical to always dry" {
+    let always = rv_scenario(.Dry, 46u64)
+    let e = audio_engine_new()
+    let _ = e.add_clip(AudioClip { samples: rv_sine(440.0f32, 24000u64, 0.3f32), looped: true })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    audio_engine_set_bus_send(mut e, 0u64, 0.8f32)
+    audio_engine_set_bus_send(mut e, 1u64, 0.5f32)
+    let _ = e.start_loop(0u64, 0.5f32, 0.0f32, 200u8, 0u8)
+    audio_engine_set_place(mut e, .Hangar)
+    let _ = e.render(4096u64, [])
+    let _ = e.render(4096u64, [])
+    audio_engine_set_place(mut e, .Dry)
+    audio_engine_set_bus_send(mut e, 0u64, 0.0f32)
+    audio_engine_set_bus_send(mut e, 1u64, 0.0f32)
+    let b = 0u64
+    while b < 40u64 {
+        let _ = e.render(4096u64, [])
+        b += 1u64
+    }
+    let got: Vec<f32> = []
+    let b2 = 0u64
+    while b2 < 4u64 {
+        let blk = e.render(4096u64, [])
+        let i = 0u64
+        while i < blk.len() {
+            got.push(blk[i])
+            i += 1u64
+        }
+        b2 += 1u64
+    }
+    assert got.len() == 4u64 * 4096u64 * 2u64
+    let base = 42u64 * 4096u64 * 2u64
+    let i2 = 0u64
+    while i2 < got.len() {
+        assert got[i2] == always[base + i2]
+        i2 += 1u64
+    }
+}
+
+test "reverb: place changes fade without a jump, even retargeted mid-fade" {
+    let e = audio_engine_new()
+    let _ = e.add_clip(AudioClip { samples: rv_sine(440.0f32, 48000u64, 0.3f32), looped: true })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    audio_engine_set_bus_send(mut e, 0u64, 1.0f32)
+    let h = e.start_loop(0u64, 0.4f32, 0.0f32, 200u8, 0u8)
+    assert h != 0u64
+    let _ = e.render(4096u64, [])
+    audio_engine_set_place(mut e, .Hangar)
+    let worst = 0.0f32
+    let b = 0u64
+    while b < 8u64 {
+        let blk = e.render(512u64, [])
+        let m = rv_max_step(blk.view_of())
+        if m > worst { worst = m }
+        b += 1u64
+    }
+    audio_engine_set_place(mut e, .Alley)
+    let b2 = 0u64
+    while b2 < 8u64 {
+        let blk = e.render(512u64, [])
+        let m = rv_max_step(blk.view_of())
+        if m > worst { worst = m }
+        b2 += 1u64
+    }
+    audio_engine_set_place(mut e, .Interior)
+    let b3 = 0u64
+    while b3 < 24u64 {
+        let blk = e.render(512u64, [])
+        let m = rv_max_step(blk.view_of())
+        if m > worst { worst = m }
+        b3 += 1u64
+    }
+    assert worst < 0.05f32
+}
+
+test "reverb: real-time cost stays under 10 percent of the deadline with 32 voices" {
+    provide { sang.AudioHost } {
+        assert sang.AudioHost.open_null() == 1u64
+        defer sang.AudioHost.close()
+        let tone = rv_sine(220.0f32, 48000u64, 0.2f32)
+        let c = 0u64
+        while c < 32u64 {
+            assert sang.AudioHost.set_clip(c, tone.view_of(), 1u64) == 1u64
+            c += 1u64
+        }
+        sang.AudioHost.set_volumes(1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        assert sang.AudioHost.set_place(4u64) == 1u64
+        assert sang.AudioHost.set_bus_send(0u64, 1.0f32) == 1u64
+        let v = 0u64
+        while v < 32u64 {
+            assert sang.AudioHost.play(v, 0.2f32, 0.0f32, 200u64, 0u64) == 1u64
+            v += 1u64
+        }
+        assert sang.AudioHost.pump(16u64) == 16u64
+        assert sang.AudioHost.mix_us_worst() > 0u64
+        assert sang.AudioHost.mix_us_worst() < 1067u64
+        assert sang.AudioHost.blocks_over_deadline() == 0u64
+    }
+}
+
+test "reverb: the real-time path renders the place tail through the C host" {
+    provide { sang.AudioHost } {
+        assert sang.AudioHost.open_null() == 1u64
+        defer sang.AudioHost.close()
+        let click = rv_sine(300.0f32, 4800u64, 0.5f32)
+        assert sang.AudioHost.set_clip(0u64, click.view_of(), 0u64) == 1u64
+        sang.AudioHost.set_volumes(1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        assert sang.AudioHost.set_place(3u64) == 1u64
+        assert sang.AudioHost.set_bus_send(0u64, 1.0f32) == 1u64
+        // Let the wet gain ramp up before the sound arrives.
+        assert sang.AudioHost.pump(48u64) == 48u64
+        assert sang.AudioHost.dump_enable(65536u64) == 1u64
+        assert sang.AudioHost.play(0u64, 0.5f32, 0.0f32, 200u64, 0u64) == 1u64
+        assert sang.AudioHost.pump(24u64) == 24u64
+        let frames = sang.AudioHost.dump_frames()
+        assert frames >= 12288u64
+        let buf = Vec.filled<f32>(frames * 2u64, 0.0f32)
+        assert sang.AudioHost.dump_read(mut buf) == frames
+        let early = 0.0f32
+        let e2 = 0u64
+        while e2 < 4096u64 {
+            let s = buf[e2 * 2u64]
+            early += s * s
+            e2 += 1u64
+        }
+        assert early > 0.0001f32
+        let late = 0.0f32
+        let i = 8192u64
+        while i < frames {
+            let s = buf[i * 2u64]
+            late += s * s
+            i += 1u64
+        }
+        assert late > 0.000001f32
+    }
+}
+
+test "reverb: no denormals in the tail and no saturation" {
+    let e = audio_engine_new()
+    let _ = e.add_clip(AudioClip { samples: rv_sine(300.0f32, 480u64, 0.9f32), looped: false })
+    audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    audio_engine_set_bus_send(mut e, 0u64, 1.0f32)
+    audio_engine_set_place(mut e, .Hangar)
+    let _ = e.play_ex(0u64, 1.0f32, 0.0f32, 200u8, false)
+    let b = 0u64
+    let checked = 0u64
+    while b < 100u64 {
+        let blk = e.render(4096u64, [])
+        let i = 0u64
+        while i < blk.len() {
+            let s = blk[i]
+            assert s == s
+            let a = std.f32.abs(s)
+            assert a < 1.0e30f32
+            assert a == 0.0f32 || a >= 1.17549435e-38f32
+            assert a <= 0.82f32
+            checked += 1u64
+            i += 1u64
+        }
+        b += 1u64
+    }
+    assert checked == 100u64 * 4096u64 * 2u64
+}
+
+
+

@@ -374,3 +374,12 @@ void sang_audio_device_close(void) {
     }
     atomic_store_explicit(&g_wasapi.reopen, 0, memory_order_release);
 }
+
+int sang_audio_device_reopen(uint64_t latency_us) {
+    /* Main thread only, after a durable loss: tear everything down,
+       then open and start again. open() cleans up after itself on
+       failure, so a failed reopen leaves nothing behind. */
+    sang_audio_device_close();
+    if (!sang_audio_device_open(latency_us)) { return 0; }
+    return sang_audio_device_start();
+}

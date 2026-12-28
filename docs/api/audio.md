@@ -160,21 +160,27 @@ looping, sample-level seam).
 Error codes: `OGG_ERR_FORMAT`=1, `OGG_ERR_RATE`=2, `OGG_ERR_CHANNELS`=3,
 `OGG_ERR_EMPTY`=4, `OGG_ERR_DECODE`=5, `OGG_ERR_MEMORY`=6, `OGG_ERR_IO`=7.
 
-## Spatial audio — occlusion, bus filter, mix cost (audio_spatial.blood, audio_mix.blood, audio_host.c)
+## Spatial audio — occlusion, bus filter, place reverb, mix cost (audio_spatial.blood, audio_reverb.blood, audio_mix.blood, audio_host.c)
 
-Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood.
+Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood, audio_reverb_tests.blood.
 
 | API | Contract |
 |---|---|
 | audio_occlusion(world, lx, lz, sx, sz, rays) -> f32 | open factor (1 = clear, 0 = walled): fraction of rays segments from the listener toward the source that reach it against the CollisionWorld (a hit with t < 0.98 blocks); deterministic, main thread |
 | AudioOccluder + audio_occluder_add/move/update/open | fixed-size (64 sources) per-source tracker; update spends a ray budget round-robin so a few rays per frame cover many sources over several frames; open returns 1 before any ray; a full tracker returns AUDIO_OCCL_CAP, never silent |
-| audio_occlusion_gain(open) / audio_occlusion_lp(open) | mapping with floors AUDIO_OCCL_GAIN_MIN = 0.3 / AUDIO_OCCL_LP_MIN = 0.02; clamped and finite for any input |
-| AudioEngine.play_at_occluded(clip, x, z, gain, priority, open) | spatialized play (1/d^2 up to 28 m, pan on the listener right axis) with occlusion gain and one-pole lowpass, both smoothed by the voice ramps (no click) |
+| AudioOcclTuning | @repr(C) Copy struct: wall_gain 0.42, wall_lp 0.20, heavy_gain 0.25, heavy_lp 0.09, transition_frames 7200 (150 ms); set with audio_engine_set_occl_tuning |
+| audio_occlusion_gain_ex(open, heavy, tuning) / audio_occlusion_lp_ex(open, heavy, tuning) | mapping with exact endpoints (open 1 gives exactly 1.0, open 0 gives the wall floor); heavy 0..1 blends the simple wall to the thick or double wall; clamped and finite for any input |
+| audio_occlusion_gain(open) / audio_occlusion_lp(open) | default-tuning variants (heavy = 0); floors AUDIO_OCCL_GAIN_MIN = 0.42 / AUDIO_OCCL_LP_MIN = 0.20 |
+| AudioEngine.play_at_occluded(clip, x, z, gain, priority, open) / play_at_occluded_ex(clip, x, z, gain, priority, open, heavy) | spatialized play (1/d^2 up to 28 m, pan on the listener right axis); the mixer maps the open factor smoothed over the tuning transition (no click) |
 | AudioEngine.play_ex_lp(clip, gain, pan, priority, vary, lp) | play with a direct lowpass coefficient (1 = open) |
-| AudioEngine.set_loop_ex(handle, gain, pan, active, open) | loop steering with occlusion; release stays click-free |
+| AudioEngine.set_loop_ex(handle, gain, pan, active, open) / set_loop_occl(handle, gain, pan, active, open, heavy) | loop steering with occlusion on the smoothed open factor; release stays click-free |
+| audio_engine_set_occl_tuning(e, tuning) | caller tuning of the occlusion mapping and transition |
 | AudioEngine.set_bus_filter(bus, coef) | per-bus lowpass coefficient (1 = open), smoothed ~40 ms; caps the per-voice lowpass of every voice on the bus |
 | AudioHost.play_occluded(clip, gain, pan, prio, vary, lp) | real-time post through the SPSC event queue; dedicated lp field on the event (AudioEvent 32 -> 40 bytes, static-asserted in C); existing posters send lp = 1.0 and a 0 is read as open |
 | AudioHost.loop_set_occluded(channel, clip, gain, pan, prio, bus, active, lp) | real-time loop steering with occlusion |
 | AudioHost.set_bus_filter(bus, coef) | atomic wanted per-bus coefficient, read by each block, clamped in C |
+| audio_engine_set_place(e, place) / AudioHost.set_place(code) | shared place reverb target: AudioPlace enum (Dry/Outdoor/Alley/Interior/Hangar) offline, code 0..4 real-time (clamped in C); parameters fade over 0.5 s, retargetable mid-fade; dry + silent tail = effect bypassed, output bit-identical |
+| audio_engine_set_bus_send(e, bus, level) / AudioHost.set_bus_send(bus, level) | per-bus send into the shared reverb, 0..1 clamped, smoothed 50 ms; 0 (default) = dry bus; speech is never sent |
+| REVERB_MEM_FLOATS = 22528 | fixed reverb memory (delay lines + one-block send scratch) owned by the engine offline (Vec at audio_engine_new) and by the C host real-time (static, zeroed at release); no allocation, lock or wait in the audio thread |
 | AudioHost.mix_us_last() / mix_us_worst() / blocks_over_deadline() | mix cost of the last block / worst since open, in microseconds; blocks over the 10.67 ms deadline (512 frames at 48 kHz); measured in audio_host.c around every block, atomics only |
 
