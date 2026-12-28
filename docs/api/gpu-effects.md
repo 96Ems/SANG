@@ -974,6 +974,12 @@ constant normals). Goal: soften aliased highlights on curved metals
 (boots, scales) that FXAA does not correct. Constant 0.8 written in the
 shaders (`gpu_wgsl_geometry.blood`, `gpu_wgsl_lighting.blood`).
 
+Separately, direct point and spot specular can opt into a finite spherical
+source radius with `gpu_hdr_set_light_radius(radius)` (default 0 = historical
+path unchanged): the GGX alpha is widened in quadrature with
+`atan(radius / distance)`, removing single-pixel white burns on smooth wet
+ground. See `docs/api/gpu-hdr.md`.
+
 ## 3D scene supersampling — `gpu_set_render_scale`
 
 `gpu_set_render_scale(v)` (`sang::gpu`, needs `GpuHost`) sets the 3D render

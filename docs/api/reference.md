@@ -515,6 +515,7 @@ module documents in this directory.
 - gpu_hdr_set_exposure (fn)
 - gpu_hdr_set_clip_planes (fn)
 - gpu_hdr_set_ambient (fn)
+- gpu_hdr_set_light_radius (fn)
 - gpu_hdr_set_debug_view (fn)
 - gpu_hdr_set_tonemap (fn)
 - gpu_hdr_info (fn)

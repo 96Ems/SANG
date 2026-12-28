@@ -71,11 +71,11 @@ rights in any other context. Upstream documentation is preserved in
 
 ## Street scene models (`examples/street`)
 
-The eleven GLBs below are original works produced with AssestFactory for the
-Directive project, released under the MIT license (c) 2026 96Ems (see the
-root `LICENSE`). They are kept byte-for-byte as delivered and are used by
-`examples/street` (animated hound and wasp, buildings, street props) and its
-test. Source: original 3D assets of this project; no third-party content.
+The eleven GLBs below come from the author's game, released under the MIT
+license (c) 2026 96Ems (see the root `LICENSE`). They are kept byte-for-byte
+as delivered and are used by `examples/street` (animated hound and wasp,
+buildings, street props) and its test. Source: original 3D assets of this
+project; no third-party content.
 
 | File | Bytes | SHA-256 | Content and use |
 |---|---|---|---|

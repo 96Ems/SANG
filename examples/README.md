@@ -33,10 +33,9 @@ at night from the public SANG API only:
   idle, walk and attack loops, with pose crossfades through
   `glb_rigged_scene_pose_blend_clips`;
 - two directional lights, a warm lamp spot with a ground pool, two local
-  neon lights, a shop-sign spot, a red roof accent and a flickering brazier
-  light, a directional shadow map, light distance/height fog, HDR bloom,
-  SSAO, grading, FXAA and additive rain streaks, ground impact rings and halo
-  sprites;
+  neon lights, a shop-sign spot and a flickering brazier light, a directional
+  shadow map, light distance/height fog, HDR bloom, SSAO, grading, FXAA and
+  additive rain streaks, ground impact rings and halo sprites;
 - two far instances of the street's own models that are submitted every frame
   and removed by the view culler.
 
@@ -52,8 +51,8 @@ env -u LD_LIBRARY_PATH ./out/street --timings --width 2560 --height 1440
 ```
 
 Reference measurement (GTX 960, 2560x1440, 120 frames, `--timings`, p50 per
-pass): total 11.46 ms; shadow 0.53, G-buffer 1.79, SSAO 1.03, lighting 5.18,
-reflections 0.27, FX 0.04, bloom 1.08, composite 0.73, FXAA 0.79, upscale
+pass): total 11.63 ms; shadow 0.53, G-buffer 1.79, SSAO 1.03, lighting 5.37,
+reflections 0.27, FX 0.04, bloom 1.08, composite 0.73, FXAA 0.78, upscale
 0.00 ms.
 
 The test package checks the deterministic fixed-step state, the ground map,

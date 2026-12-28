@@ -304,6 +304,38 @@ fn brdf_direct(n_in: vec3<f32>, v_in: vec3<f32>, l_in: vec3<f32>, base: vec3<f32
     let diff = kd * base * (1.0 / 3.14159265);
     return (diff + f * spec_scale) * nl;
 }
+// Finite spherical light source: angular radius theta = atan(radius/distance)
+// widens the GGX alpha in quadrature so a smooth surface spreads the highlight
+// instead of burning a single white pixel. radius <= 0 keeps the point path.
+fn source_alpha(rough: f32, radius: f32, distance: f32) -> f32 {
+    let a = alpha_of(rough);
+    if (!(radius > 0.0)) { return a; }
+    let d = max(distance, 0.0001);
+    let theta = atan2(radius, d);
+    let merged = sqrt(a * a + theta * theta);
+    return clamp(merged, 0.0001, 1.0);
+}
+fn brdf_direct_sized(n_in: vec3<f32>, v_in: vec3<f32>, l_in: vec3<f32>, base: vec3<f32>, metallic_in: f32, alpha_in: f32) -> vec3<f32> {
+    let n = norm_guard(n_in);
+    let v = norm_guard(v_in);
+    let l = norm_guard(l_in);
+    let metallic = clamp01(metallic_in);
+    let nv = max(dot(n, v), 0.0001);
+    let nl = dot(n, l);
+    if (nl <= 0.0) { return vec3<f32>(0.0, 0.0, 0.0); }
+    let h = norm_guard(v + l);
+    let nh = dot(n, h);
+    let vh = dot(v, h);
+    let alpha = clamp(alpha_in, 0.0001, 1.0);
+    let d = ggx_d(nh, alpha);
+    let g = smith_g(nv, nl, alpha);
+    let f0 = vec3<f32>(0.04) * (1.0 - metallic) + base * metallic;
+    let f = fresnel_schlick(f0, vh);
+    let spec_scale = d * g / (4.0 * nv * nl);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diff = kd * base * (1.0 / 3.14159265);
+    return (diff + f * spec_scale) * nl;
+}
 @fragment
 fn fs_lighting(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(def.params2.x), i32(def.params2.y));
@@ -367,6 +399,7 @@ fn fs_lighting(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
         let ltype = u32(L.params.x);
         var l_dir = vec3<f32>(0.0, 1.0, 0.0);
         var att = 1.0;
+        var source_dist = 0.0;
         if (ltype == 1u) {
             l_dir = norm_guard(L.dir_cone.xyz);
         } else {
@@ -376,6 +409,7 @@ fn fs_lighting(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
             let dd = max(dist, 0.0001);
             if (rng > 0.0 && dd >= rng) { continue; }
             l_dir = to_light / max(dist, 0.0001);
+            source_dist = dist;
             att = attenuation(dist, L.pos_range.w);
             if (ltype == 2u) {
                 let axis = norm_guard(L.dir_cone.xyz);
@@ -393,7 +427,15 @@ fn fs_lighting(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
 // TEXTUALLY IDENTICAL (else branch) — the byte-to-byte no-regression
 // is proven by SHA-256 in scripts/verify (a simple '× vis' with
 // vis=1.0 changed 1 byte out of 1.2 M due to different fma contraction).
-        if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {
+        if (ltype != 1u && def.eye.w > 0.0) {
+            let alpha_s = source_alpha(rough_aa, def.eye.w, source_dist);
+            if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {
+                let vis = shadow_visibility(wp, n);
+                col = col + brdf_direct_sized(n, v, l_dir, base, metallic, alpha_s) * radiance * vis;
+            } else {
+                col = col + brdf_direct_sized(n, v, l_dir, base, metallic, alpha_s) * radiance;
+            }
+        } else if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {
             let vis = shadow_visibility(wp, n);
             col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance * vis;
         } else {
@@ -606,6 +648,15 @@ fn norm_guard(v: vec3<f32>) -> vec3<f32> {
 }
 // Metallic-roughness BRDF (GGX, Smith, Schlick), same result as hdr_brdf_direct.
 // Everything that does not depend on the light is computed once per pixel.
+// Finite spherical light source: same formula as the direct module above.
+fn source_alpha(rough: f32, radius: f32, distance: f32) -> f32 {
+    let a = alpha_of(rough);
+    if (!(radius > 0.0)) { return a; }
+    let d = max(distance, 0.0001);
+    let theta = atan2(radius, d);
+    let merged = sqrt(a * a + theta * theta);
+    return clamp(merged, 0.0001, 1.0);
+}
 struct BrdfSurf {
     n: vec3<f32>,
     v: vec3<f32>,
@@ -617,6 +668,12 @@ struct BrdfSurf {
 };
 fn brdf_surf(n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, base: vec3<f32>, metallic: f32, rough: f32) -> BrdfSurf {
     let alpha = alpha_of(rough);
+    let k = alpha * 0.5;
+    let nv = max(dot(n, v), 0.0001);
+    return BrdfSurf(n, v, f0, base * ((1.0 - metallic) / 3.14159265), alpha * alpha, k, 0.25 / (nv * (1.0 - k) + k));
+}
+fn brdf_surf_sized(n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, base: vec3<f32>, metallic: f32, alpha_in: f32) -> BrdfSurf {
+    let alpha = clamp(alpha_in, 0.0001, 1.0);
     let k = alpha * 0.5;
     let nv = max(dot(n, v), 0.0001);
     return BrdfSurf(n, v, f0, base * ((1.0 - metallic) / 3.14159265), alpha * alpha, k, 0.25 / (nv * (1.0 - k) + k));
@@ -754,6 +811,7 @@ fn fs_lighting_ext(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
         let ltype = u32(L.params.x);
         var l_dir = vec3<f32>(0.0, 1.0, 0.0);
         var att = 1.0;
+        var source_dist = 0.0;
         if (ltype == 1u) {
             l_dir = norm_guard(L.dir_cone.xyz);
         } else {
@@ -763,6 +821,7 @@ fn fs_lighting_ext(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
             let dd = max(dist, 0.0001);
             if (rng > 0.0 && dd >= rng) { continue; }
             l_dir = to_light / max(dist, 0.0001);
+            source_dist = dist;
             att = attenuation(dist, L.pos_range.w);
             if (ltype == 2u) {
                 let axis = norm_guard(L.dir_cone.xyz);
@@ -774,6 +833,10 @@ fn fs_lighting_ext(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
         let nl = dot(n, l_dir);
         if (nl <= 0.0) { continue; }
         var c = brdf_light(surf, l_dir, nl) * L.color_intensity.rgb * (L.color_intensity.a * att);
+        if (ltype != 1u && def.eye.w > 0.0) {
+            let surf_s = brdf_surf_sized(n, v, f0, base, metallic, source_alpha(rough_aa, def.eye.w, source_dist));
+            c = brdf_light(surf_s, l_dir, nl) * L.color_intensity.rgb * (L.color_intensity.a * att);
+        }
         if (sh.params.w > 0.5 && i == u32(sh.params2.z)) { c = c * shadow_visibility(wp, n); }
         col = col + c;
     }

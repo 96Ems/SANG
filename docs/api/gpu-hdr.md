@@ -59,11 +59,29 @@ forward paths; HDR final = sRGB(ACES(0.5)) ~= **206**.
 | `gpu_light_point` | `(pos: Vec3, color: Vec3, intensity: f32, range: f32) -> GpuLight` |
 | `gpu_light_spot` | `(pos: Vec3, dir: Vec3, color: Vec3, intensity: f32, range: f32, angle: f32) -> GpuLight` |
 | `gpu_hdr_set_ambient` | `(Vec3)` — diffuse ambient only |
+| `gpu_hdr_set_light_radius` | `(radius: f32)` — opt-in world-space radius (m) of the spherical source assumed for point/spot direct specular; 0 (default) keeps the historical point-light path, <= 0 or non-finite restores 0; directional lights are unchanged |
 | `gpu_hdr_set_exposure` | `(f32)` — tonemap exposure (default 1.0) |
 | `gpu_hdr_set_clip_planes` | `(near: f32, far: f32)` — for debug depth views |
 | `gpu_hdr_set_debug_view` | `(view: u32)` — FINAL/NORMAL/ALBEDO/DEPTH/EMISSIVE/METALLIC/ROUGHNESS (tonemap bypass) + DEPTH_ORTHO (7) |
 | `gpu_hdr_debug_read_hdr_color` | `(x, y) -> Vec4` — reads a pre-tonemap texel after present (HDR > 1 proof, half decoding) |
 | `gpu_hdr_info` | `() -> GpuHdrInfo` — ready/format/dimensions/recreations/hdr_color_ready |
+
+### Finite light source radius (opt-in)
+
+`gpu_hdr_set_light_radius(radius)` widens the direct specular GGX lobe of
+point and spot lights to account for a spherical source of world radius
+`radius` at distance `d`: `theta = atan(radius / max(d, 1e-4))`,
+`alpha_eff = clamp(sqrt(alpha² + theta²), 1e-4, 1)` where
+`alpha = clamp(roughness,0,1)²`. Diffuse lighting, attenuation, cones and
+directional lights are unchanged. With radius 0 (the default and after
+`gpu_reset`) the shader takes the exact historical path, so scenes that never
+call it render as before; on smooth puddles a small positive radius spreads
+and dims a single-pixel burnt highlight into a soft source reflection.
+GPU test in `gpu_hdr_tests.blood`: a point light mirrored into the centre of a
+smooth plane peaks above 4.0 HDR with radius 0 and below 1.5 HDR (less than
+20 % of the peak) at radius 0.5 m; returning to 0 restores the same HDR values
+and the byte-identical LDR capture; negative radius also restores 0. Pure
+mirror: `hdr_alpha_for_source` in `hdr_math.blood`.
 
 ### Measured proofs
 
