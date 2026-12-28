@@ -1049,7 +1049,7 @@ lives in the game captures.
 ### Upscale mode (new, post-base addition)
 
 The following functions were added after the base SHA `6a1207b` and are
-documented here ahead of the original API.md update:
+documented here ahead of a reference update:
 
 | Item | Signature |
 |---|---|

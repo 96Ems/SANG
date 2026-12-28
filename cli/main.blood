@@ -1,0 +1,415 @@
+namespace sang_cli
+
+// ============================================================================
+// sang_cli::main — command-line entry point of SANG: 'sang'.
+// Verbs: new, scene list/check/edit/render/export/expand, help. Global --json.
+// ============================================================================
+
+const CLI_VERSION: str = "0.1.0"
+
+const HELP_JSON: str = r#"{
+  "schema_version": 1,
+  "name": "sang",
+  "version": "0.1.0",
+  "description": "SANG scene toolchain: create projects, check scenes with reversible repairs, edit, render, export.",
+  "global_flags": ["--json", "--help", "-h", "--version"],
+  "exit_codes": {
+    "0": "success",
+    "1": "io_or_runtime_error",
+    "2": "usage_error",
+    "3": "not_found",
+    "4": "check_failed_or_invalid_scene",
+    "5": "conflict_or_edit_refused"
+  },
+  "json_envelope": ["schema_version", "ok", "command", "code"],
+  "json_error": ["error.kind", "error.at", "error.file", "error.line", "error.col", "error.message", "error.remedy"],
+  "commands": [
+    {
+      "name": "help",
+      "usage": "sang help [command] [--json]",
+      "summary": "Show command help; --json prints this complete manifest.",
+      "flags": ["--json"],
+      "json_fields": ["schema_version", "name", "version", "description", "global_flags", "exit_codes", "json_envelope", "commands"]
+    },
+    {
+      "name": "new",
+      "usage": "sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>] [--json]",
+      "summary": "Create a minimal standalone project that builds and runs and loads its scene file.",
+      "flags": ["--sang-root <path>", "--scene <export-dir|scene-file>", "--json"],
+      "json_fields": ["dir", "sang_root", "engine", "scene", "files"]
+    },
+    {
+      "name": "scene list",
+      "usage": "sang scene list <scene> [--kind <kind>] [--json]",
+      "summary": "List top-level blocks (models, prefabs, entities, lights, cameras, ...) in file order.",
+      "flags": ["--kind <kind>", "--json"],
+      "json_fields": ["scene", "format", "counts", "items"]
+    },
+    {
+      "name": "scene check",
+      "usage": "sang scene check <scene> [--fix] [--dry-run] [--json]",
+      "summary": "Validate a scene and run every lint rule; findings carry file:line:col, cause, remedy and optional reversible repair operations.",
+      "flags": ["--fix", "--dry-run (with --fix)", "--json"],
+      "json_fields": ["scene", "format", "errors", "warnings", "exceptions_used", "triangles", "lights", "fixable", "findings", "fix"],
+      "finding_fields": ["at", "line", "col", "rule", "level", "target", "message", "remedy", "fix"],
+      "fix_fields": ["applied", "dry_run", "changed", "ops"]
+    },
+    {
+      "name": "scene edit",
+      "usage": "sang scene edit <scene> [--dry-run] <operations...> [--json]",
+      "summary": "Apply reversible editing operations (separate with --): add <kind> <id> [k=v...], remove <id>, move <id> dx dy dz, move-to <id> x y z, rotate <id> deg, scale <id> factor, duplicate <id> new_id, set <id> <key> <value>, unset <id> <key>, rename <id> <new_id>.",
+      "flags": ["--dry-run", "--json"],
+      "json_fields": ["scene", "dry_run", "changed", "written", "ops"]
+    },
+    {
+      "name": "scene expand",
+      "usage": "sang scene expand <scene> [--out <path>] [--dry-run] [--json]",
+      "summary": "Expand row rules into ordinary instance blocks with stable ids <row>_1, <row>_2, ...",
+      "flags": ["--out <path>", "--dry-run", "--json"],
+      "json_fields": ["scene", "out", "dry_run", "changed", "written"]
+    },
+    {
+      "name": "scene export",
+      "usage": "sang scene export <scene> <out-dir> [--force] [--json]",
+      "summary": "Create a standalone folder: scene.scene, models/ used by the scene, licenses/ when present.",
+      "flags": ["--force", "--json"],
+      "json_fields": ["scene", "out", "out_scene", "models", "licenses"]
+    },
+    {
+      "name": "scene render",
+      "usage": "sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>] [--json]",
+      "summary": "Headless PNG render of a scene through the shared SANG scene render path (materials, ground, shapes, env cards, camera, lights, halos, instances; no window opens).",
+      "flags": ["--out <png>", "--camera <id>", "--width <px>", "--height <px>", "--json"],
+      "json_fields": ["scene", "png", "width", "height", "camera", "projection", "instances", "lights", "halos", "shapes", "draws", "triangles"]
+    }
+  ]
+}"#;
+
+const HELP_HUMAN: str = r#"sang — SANG scene toolchain
+
+Usage:
+  sang help [command] [--json]
+  sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>]
+  sang scene list <scene> [--kind <kind>]
+  sang scene check <scene> [--fix] [--dry-run]
+  sang scene edit <scene> [--dry-run] <operations...>
+  sang scene expand <scene> [--out <path>] [--dry-run]
+  sang scene export <scene> <out-dir> [--force]
+  sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>]
+
+Global flags: --json (one JSON object on stdout), --help / -h.
+Exit codes: 0 ok, 1 io/runtime, 2 usage, 3 not found, 4 check failed/invalid scene, 5 conflict/edit refused.
+
+Edit operations (separate operations with --):
+  add <kind> <id> [key=value ...]   remove <id>
+  move <id> <dx> <dy> <dz>          move-to <id> <x> <y> <z>
+  rotate <id> <delta_deg>           scale <id> <scale>
+  duplicate <id> <new_id>           set <id> <key> <value>     unset <id> <key>
+  rename <old_id> <new_id>         (updates every reference in one undoable operation)
+  Keys may use properties.<name> for free game properties and overrides.<child>.<prop> for prefab overrides.
+
+Check fixes: 'sang scene check --fix --dry-run <scene>' shows the repair operations;
+'sang scene check --fix <scene>' applies them through the same reversible operations
+as the editor (undo restores the original canonical file byte for byte).
+"#;
+
+const HELP_SCENE: str = r#"sang scene — scene commands
+
+  scene list <scene> [--kind <kind>] [--json]
+      List blocks in file order with counts.
+  scene check <scene> [--fix] [--dry-run] [--json]
+      Run schema validation and lint rules. Findings: file:line:col: level [rule]: cause (fix: remedy).
+      Rules: duplicate_id, unknown_reference, model_missing, model_invalid, clip_missing,
+      invalid_property, invalid_exception, prefab_override_orphan, water_unretained,
+      halo_without_light, halo_without_source, floating_object, sunk_object, overlap, light_without_fixture,
+      suspicious_scale, outside_world, triangle_budget, light_budget.
+      --fix applies the reversible repair operations attached to findings; --dry-run prints them.
+  scene edit <scene> [--dry-run] <ops...>
+      Reversible operations (see 'sang help'). Changes are written atomically in canonical form.
+  scene expand <scene> [--out <path>] [--dry-run]
+      Materialize row rules into ordinary instances.
+  scene export <scene> <out-dir> [--force]
+      Copy scene + used models + licenses into a standalone folder.
+  scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>] [--json]
+      Headless PNG via SANG GPU pass.
+"#;
+
+struct Globals {
+    json: bool
+    help: bool
+    version: bool
+    tokens: Vec<str>
+}
+
+fn split_globals(raw: [str]) -> Globals {
+    let g = Globals { json: false, help: false, version: false, tokens: [] }
+    for a in raw {
+        if a == "--json" { g.json = true }
+        else if a == "--help" || a == "-h" { g.help = true }
+        else if a == "--version" { g.version = true }
+        else { g.tokens.push(a.clone()) }
+    }
+    g
+}
+
+fn flag_value(tokens: [str], i: u64, flag: str, json: bool, command: str) -> Result<str, u8> needs { std.sys.Stdio } {
+    if i + 1u64 >= tokens.len() {
+        return Result.Err { error: cmd_usage_error(command, json, "${flag} expects a value", "write ${flag} <value>") }
+    }
+    Result.Ok { value: tokens[i + 1u64].clone() }
+}
+
+fn dispatch_scene(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if tokens.len() == 0u64 {
+        cli_out(HELP_SCENE)
+        return 0u8
+    }
+    let sub = tokens[0u64].clone()
+    if sub == "list" {
+        let path = ""
+        let kind = ""
+        let i = 1u64
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a == "--kind" {
+                let v = flag_value(tokens.view_of(), i, "--kind", json, "scene.list")
+                match move v { .Ok(x) => { kind = x; i += 2u64 }, .Err(c) => return c }
+            } else if a.starts_with("--") {
+                return cmd_usage_error("scene.list", json, "unknown flag '${a}'", "see 'sang help scene'")
+            } else {
+                if !path.is_empty() { return cmd_usage_error("scene.list", json, "too many arguments", "usage: sang scene list <scene>") }
+                path = a
+                i += 1u64
+            }
+        }
+        if path.is_empty() { return cmd_usage_error("scene.list", json, "missing scene path", "usage: sang scene list <scene>") }
+        return cmd_scene_list(path, kind, json)
+    }
+    if sub == "check" {
+        let path = ""
+        let fix = false
+        let dry = false
+        let i = 1u64
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a == "--fix" { fix = true; i += 1u64 }
+            else if a == "--dry-run" { dry = true; i += 1u64 }
+            else if a.starts_with("--") { return cmd_usage_error("scene.check", json, "unknown flag '${a}'", "see 'sang help scene'") }
+            else {
+                if !path.is_empty() { return cmd_usage_error("scene.check", json, "too many arguments", "usage: sang scene check <scene>") }
+                path = a
+                i += 1u64
+            }
+        }
+        if path.is_empty() { return cmd_usage_error("scene.check", json, "missing scene path", "usage: sang scene check <scene>") }
+        return cmd_scene_check(path, fix, dry, json)
+    }
+    if sub == "edit" {
+        let path = ""
+        let dry = false
+        let op_tokens: Vec<str> = []
+        let i = 1u64
+        let seen_path = false
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a == "--dry-run" { dry = true; i += 1u64 }
+            else if !seen_path && a.starts_with("--") && a != "--" { return cmd_usage_error("scene.edit", json, "unknown flag '${a}'", "see 'sang help scene'") }
+            else if !seen_path {
+                path = a
+                seen_path = true
+                i += 1u64
+            } else {
+                op_tokens.push(a)
+                i += 1u64
+            }
+        }
+        if path.is_empty() { return cmd_usage_error("scene.edit", json, "missing scene path", "usage: sang scene edit <scene> [--dry-run] <operations...>") }
+        return cmd_scene_edit(path, op_tokens.view_of(), dry, json)
+    }
+    if sub == "expand" {
+        let path = ""
+        let out_path = ""
+        let dry = false
+        let i = 1u64
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a == "--dry-run" { dry = true; i += 1u64 }
+            else if a == "--out" {
+                let v = flag_value(tokens.view_of(), i, "--out", json, "scene.expand")
+                match move v { .Ok(x) => { out_path = x; i += 2u64 }, .Err(c) => return c }
+            } else if a.starts_with("--") { return cmd_usage_error("scene.expand", json, "unknown flag '${a}'", "see 'sang help scene'") }
+            else {
+                if !path.is_empty() { return cmd_usage_error("scene.expand", json, "too many arguments", "usage: sang scene expand <scene> [--out <path>]") }
+                path = a
+                i += 1u64
+            }
+        }
+        if path.is_empty() { return cmd_usage_error("scene.expand", json, "missing scene path", "usage: sang scene expand <scene> [--out <path>]") }
+        return cmd_scene_expand(path, out_path, dry, json)
+    }
+    if sub == "export" {
+        let scene_path = ""
+        let out_dir = ""
+        let force = false
+        let i = 1u64
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a == "--force" { force = true; i += 1u64 }
+            else if a.starts_with("--") { return cmd_usage_error("scene.export", json, "unknown flag '${a}'", "see 'sang help scene'") }
+            else {
+                if scene_path.is_empty() { scene_path = a }
+                else if out_dir.is_empty() { out_dir = a }
+                else { return cmd_usage_error("scene.export", json, "too many arguments", "usage: sang scene export <scene> <out-dir>") }
+                i += 1u64
+            }
+        }
+        if scene_path.is_empty() || out_dir.is_empty() { return cmd_usage_error("scene.export", json, "export expects a scene path and an output directory", "usage: sang scene export <scene> <out-dir>") }
+        return cmd_scene_export(scene_path, out_dir, force, json)
+    }
+    cmd_usage_error("scene", json, "unknown scene command '${sub}'", "use list, check, edit, expand, export, render or help; see 'sang help scene'")
+}
+
+struct RenderReq {
+    ok: bool
+    code: u8
+    scene_path: str
+    out_png: str
+    cam: str
+    width: u64
+    height: u64
+}
+
+fn parse_render_args(tokens: Vec<str>, json: bool) -> RenderReq needs { std.sys.Fs, std.sys.Stdio } {
+    let r = RenderReq { ok: false, code: 4u8, scene_path: "", out_png: "", cam: "", width: 1280u64, height: 720u64 }
+    let scene_path = ""
+    let out_png = ""
+    let cam = ""
+    let width = 1280u64
+    let height = 720u64
+    let i = 1u64
+    while i < tokens.len() {
+        let a = tokens[i].clone()
+        if a == "--out" {
+            let v = flag_value(tokens.view_of(), i, "--out", json, "scene.render")
+            match move v { .Ok(x) => { out_png = x; i += 2u64 }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--camera" {
+            let v = flag_value(tokens.view_of(), i, "--camera", json, "scene.render")
+            match move v { .Ok(x) => { cam = x; i += 2u64 }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--width" {
+            let v = flag_value(tokens.view_of(), i, "--width", json, "scene.render")
+            match move v { .Ok(x) => {
+                let n = cli_parse_u64(x)
+                match n { .Some(nn) => { width = nn; i += 2u64 }, .None => { r.code = cmd_usage_error("scene.render", json, "invalid --width value", "write a positive integer such as 1280"); return r } }
+            }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--height" {
+            let v = flag_value(tokens.view_of(), i, "--height", json, "scene.render")
+            match move v { .Ok(x) => {
+                let n = cli_parse_u64(x)
+                match n { .Some(nn) => { height = nn; i += 2u64 }, .None => { r.code = cmd_usage_error("scene.render", json, "invalid --height value", "write a positive integer such as 720"); return r } }
+            }, .Err(c) => { r.code = c; return r } }
+        } else if a.starts_with("--") { r.code = cmd_usage_error("scene.render", json, "unknown flag '${a}'", "see 'sang help scene'"); return r }
+        else {
+            if !scene_path.is_empty() { r.code = cmd_usage_error("scene.render", json, "too many arguments", "usage: sang scene render <scene> --out <png>"); return r }
+            scene_path = a
+            i += 1u64
+        }
+    }
+    if scene_path.is_empty() || out_png.is_empty() {
+        r.code = cmd_usage_error("scene.render", json, "render expects a scene path and --out <png>", "usage: sang scene render <scene> --out out.png [--camera id] [--width 1280] [--height 720]")
+        return r
+    }
+    let exists = std.sys.Fs.exists(scene_path.clone()) ?? false
+    if !exists {
+        if json {
+            cli_out(cli_error_json("scene.render", 3u8, "not_found", scene_path.clone(), 1u64, 1u64, "scene file not found", "check the path"))
+            cli_out("\n")
+        } else {
+            cli_err("sang: scene file not found: ${scene_path} (fix: check the path)")
+        }
+        r.code = 3u8
+        return r
+    }
+    r.ok = true
+    r.code = 0u8
+    r.scene_path = move scene_path
+    r.out_png = move out_png
+    r.cam = move cam
+    r.width = width
+    r.height = height
+    r
+}
+
+fn dispatch_new(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = ""
+    let sang_root = ""
+    let scene = ""
+    let i = 0u64
+    while i < tokens.len() {
+        let a = tokens[i].clone()
+        if a == "--sang-root" {
+            let v = flag_value(tokens.view_of(), i, "--sang-root", json, "new")
+            match move v { .Ok(x) => { sang_root = x; i += 2u64 }, .Err(c) => return c }
+        } else if a == "--scene" {
+            let v = flag_value(tokens.view_of(), i, "--scene", json, "new")
+            match move v { .Ok(x) => { scene = x; i += 2u64 }, .Err(c) => return c }
+        } else if a.starts_with("--") {
+            return cmd_usage_error("new", json, "unknown flag '${a}'", "see 'sang help'")
+        } else {
+            if !dir.is_empty() { return cmd_usage_error("new", json, "new expects one directory path", "usage: sang new <dir> [--sang-root <path>] [--scene <dir|file>]") }
+            dir = a
+            i += 1u64
+        }
+    }
+    if dir.is_empty() { return cmd_usage_error("new", json, "new expects a directory path", "usage: sang new <dir> [--sang-root <path>] [--scene <dir|file>]") }
+    return cmd_new(dir, sang_root, scene, json)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw = std.os.args()
+        let g = split_globals(raw.view_of())
+        if g.version {
+            cli_out("sang ${CLI_VERSION}\n")
+            return 0u8
+        }
+        if g.help {
+            if g.json { cli_out(HELP_JSON); cli_out("\n"); return 0u8 }
+            if g.tokens.len() >= 1u64 && g.tokens[0u64] == "scene" { cli_out(HELP_SCENE); return 0u8 }
+            if g.tokens.len() >= 1u64 && g.tokens[0u64] == "new" {
+                cli_out("sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>] [--json]\n  Create a minimal project that builds and runs and loads its scene file.\n")
+                return 0u8
+            }
+            cli_out(HELP_HUMAN)
+            return 0u8
+        }
+        if g.tokens.len() == 0u64 {
+            cli_out(HELP_HUMAN)
+            return 0u8
+        }
+        let cmd = g.tokens[0u64].clone()
+        if cmd == "help" {
+            if g.json { cli_out(HELP_JSON); cli_out("\n"); return 0u8 }
+            if g.tokens.len() >= 2u64 && g.tokens[1u64] == "scene" { cli_out(HELP_SCENE); return 0u8 }
+            cli_out(HELP_HUMAN)
+            return 0u8
+        }
+        if cmd == "new" {
+            let rest: Vec<str> = []
+            for i in 1u64..g.tokens.len() { rest.push(g.tokens[i].clone()) }
+            return dispatch_new(rest, g.json)
+        }
+        if cmd == "scene" {
+            let rest: Vec<str> = []
+            for i in 1u64..g.tokens.len() { rest.push(g.tokens[i].clone()) }
+            if rest.len() >= 1u64 && rest[0u64] == "render" {
+                let req = parse_render_args(rest, g.json)
+                if !req.ok { return req.code }
+                provide { ui.WindowHost, sang.GpuHost } {
+                    return cmd_scene_render(req.scene_path, req.out_png, req.cam, req.width, req.height, g.json)
+                }
+            }
+            return dispatch_scene(rest, g.json)
+        }
+        cmd_usage_error(cmd.clone(), g.json, "unknown command '${cmd}'", "run 'sang help' for the command list")
+    }
+}

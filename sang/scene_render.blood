@@ -1,0 +1,424 @@
+namespace sang
+
+// ============================================================================
+// sang::scene_render — the single scene render path shared by the CLI and
+// game examples: ground map generation, fixed-decor geometry from scene
+// material/ground/shape blocks, environment/post/light configuration and
+// per-frame submission helpers. Only animated extras stay in game code.
+// ============================================================================
+
+/// Procedural wetness/wear/slab map generated from a ground block.
+pub struct SceneGroundMap {
+    pub px: Vec<u8>
+    pub w: u64
+    pub h: u64
+    pub x0: f32
+    pub z0: f32
+    pub sx: f32
+    pub sz: f32
+}
+
+/// GPU model ids of the fixed decor built from the scene.
+@derive(Copy)
+pub struct SceneStage {
+    pub ground_id: u64
+    pub props_id: u64
+}
+
+@overflow(wrap)
+fn scene_gr_mix(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+fn scene_gr_hash01(x: u64) -> f32 {
+    let h = scene_gr_mix(x)
+    (h >> 40u64).to_f32() / 16_777_216.0f32
+}
+
+fn scene_gr_vnoise(x: f32, z: f32, cell: f32, seed: u64) -> f32 {
+    let lx = x / cell
+    let lz = z / cell
+    let ix = std.f32.floor(lx)
+    let iz = std.f32.floor(lz)
+    let fx = lx - ix
+    let fz = lz - iz
+    let ux = fx * fx * (3.0f32 - 2.0f32 * fx)
+    let uz = fz * fz * (3.0f32 - 2.0f32 * fz)
+    let kx = ix.to_i64().to_u64() % 1024u64
+    let kz = iz.to_i64().to_u64() % 1024u64
+    let kx1 = (ix + 1.0f32).to_i64().to_u64() % 1024u64
+    let kz1 = (iz + 1.0f32).to_i64().to_u64() % 1024u64
+    let k00 = scene_gr_hash01(kx * 131u64 + kz * 17u64 + seed)
+    let k10 = scene_gr_hash01(kx1 * 131u64 + kz * 17u64 + seed)
+    let k01 = scene_gr_hash01(kx * 131u64 + kz1 * 17u64 + seed)
+    let k11 = scene_gr_hash01(kx1 * 131u64 + kz1 * 17u64 + seed)
+    let a = k00 + (k10 - k00) * ux
+    let b = k01 + (k11 - k01) * ux
+    a + (b - a) * uz
+}
+
+fn scene_gr_smooth(x: f32) -> f32 {
+    let t = std.num.clamp<f32>(x, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn scene_gr_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 == e0 { return if x < e0 { 0.0f32 } else { 1.0f32 } }
+    scene_gr_smooth((x - e0) / (e1 - e0))
+}
+
+/// Generates the wetness/wear/slab map for the scene's ground block. The
+/// channels drive the renderer's wet surface, paint wear and slab variation.
+pub fn scene_ground_map(plan: SceneRuntimePlan) -> SceneGroundMap {
+    let g_opt = plan.ground.clone()
+    let g = match move g_opt {
+        .Some(ground) => ground,
+        .None => return SceneGroundMap { px: [], w: 0u64, h: 0u64, x0: 0.0f32, z0: 0.0f32, sx: 0.0f32, sz: 0.0f32 },
+    }
+    let w = std.num.max<f32>(1.0f32, g.map_resolution.x).to_u64()
+    let h = std.num.max<f32>(1.0f32, g.map_resolution.y).to_u64()
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let cell_x = g.size.x / w.to_f32()
+    let cell_z = g.size.y / h.to_f32()
+    let seed = std.num.max<f32>(g.seed, 0.0f32).to_u64()
+    for j in 0..h {
+        for i in 0..w {
+            let wx = g.min.x + (i.to_f32() + 0.5f32) * cell_x
+            let wz = g.min.y + (j.to_f32() + 0.5f32) * cell_z
+            let n = scene_gr_vnoise(wx, wz, 5.6f32, seed + 11u64) * 0.58f32
+                + scene_gr_vnoise(wx, wz, 2.4f32, seed + 23u64) * 0.42f32
+            let n_fine = scene_gr_vnoise(wx, wz, 1.1f32, seed + 37u64)
+            let irregular = 0.76f32 + 0.48f32 * n_fine
+            let level0 = 0.20f32 + 0.38f32 * n
+            let boost = 0.0f32
+            for p in g.puddles {
+                let dx = wx - p.center.x
+                let dz = wz - p.center.y
+                let ex = dx / std.num.max<f32>(p.radius.x, 0.0001f32)
+                let ez = dz / std.num.max<f32>(p.radius.y, 0.0001f32)
+                let dn = std.f32.sqrt(ex * ex + ez * ez)
+                let s = std.num.clamp<f32>((1.0f32 - dn) / std.num.max<f32>(p.falloff, 0.0001f32), 0.0f32, 1.0f32)
+                boost += p.strength * s * s * (3.0f32 - 2.0f32 * s) * irregular
+            }
+            let water = std.num.clamp<f32>(level0 + boost, 0.0f32, 1.0f32)
+            let lane = if g.lane_width > 0.0f32 {
+                scene_gr_smoothstep(g.lane_width, 0.0f32, std.f32.abs(wz - g.lane_center))
+            } else { 0.0f32 }
+            let wear = std.num.clamp<f32>(0.24f32 + 0.40f32 * lane + 0.24f32 * scene_gr_hash01(i * 7u64 + j * 131u64 + 3u64), 0.0f32, 1.0f32)
+            let slab = 0.22f32 + 0.36f32 * scene_gr_hash01((i / 5u64) * 97u64 + (j / 5u64) * 57u64 + 9u64)
+            px.push((water * 255.0f32).to_u8())
+            px.push((wear * 255.0f32).to_u8())
+            px.push((slab * 255.0f32).to_u8())
+            px.push(0u8)
+        }
+    }
+    SceneGroundMap { px: px, w: w, h: h, x0: g.min.x, z0: g.min.y, sx: g.size.x, sz: g.size.y }
+}
+
+fn scene_gr_material_index(materials: [SceneMaterialPlan], id: str) -> u64 {
+    for i in 0..materials.len() {
+        if materials[i].id == id { return i }
+    }
+    materials.len()
+}
+
+fn scene_gr_rad(deg: f32) -> f32 {
+    deg * (std.f32.PI / 180.0f32)
+}
+
+fn scene_gr_declare_materials(mut b: ProcBatch, plan: SceneRuntimePlan) {
+    for m in plan.materials {
+        let _ = proc_batch_material(mut b, m.id.clone(), m.albedo, m.emissive, m.metallic, m.roughness)
+    }
+}
+
+fn scene_gr_batches(plan: SceneRuntimePlan) -> (ProcBatch, ProcBatch) {
+    let ground_b = proc_batch_new()
+    let props_b = proc_batch_new()
+    scene_gr_declare_materials(mut ground_b, plan.clone())
+    scene_gr_declare_materials(mut props_b, plan.clone())
+    let nmat = plan.materials.len()
+    match plan.ground.clone() {
+        .Some(g) => {
+            let mi = scene_gr_material_index(plan.materials.view_of(), g.material.clone())
+            if mi < nmat {
+                let cx = g.min.x + g.size.x * 0.5f32
+                let cz = g.min.y + g.size.y * 0.5f32
+                proc_batch_rect(mut ground_b, mi, cx, cz, g.size.x * 0.5f32, g.size.y * 0.5f32, g.level, 0.0f32)
+            }
+        },
+        .None => {},
+    }
+    for sh in plan.shapes {
+        let mi = scene_gr_material_index(plan.materials.view_of(), sh.material.clone())
+        if mi >= nmat { continue }
+        match sh.shape_type {
+            .Box => {
+                proc_batch_box(mut props_b, mi, sh.position.x, sh.position.z, sh.size.x * 0.5f32, sh.size.z * 0.5f32,
+                    sh.position.y - sh.size.y * 0.5f32, sh.position.y + sh.size.y * 0.5f32, scene_gr_rad(sh.yaw_deg))
+            },
+            .Cylinder => {
+                proc_batch_cylinder(mut props_b, mi, sh.position.x, sh.position.z, sh.radius, sh.position.y, sh.position.y + sh.height, sh.segments)
+            },
+            .Beam => {
+                proc_batch_beam(mut props_b, mi, sh.from, sh.to, sh.width * 0.5f32)
+            },
+            .Surface => {
+                proc_batch_rect(mut ground_b, mi, sh.position.x, sh.position.z, sh.size.x * 0.5f32, sh.size.y * 0.5f32, sh.position.y, scene_gr_rad(sh.yaw_deg))
+            },
+            .Dashes => {
+                proc_batch_dashes(mut ground_b, mi, sh.from.x, sh.from.z, sh.to.x, sh.to.z, sh.width, sh.dash, sh.gap, sh.from.y, sh.wear, sh.seed.to_u64())
+            },
+        }
+    }
+    (ground_b, props_b)
+}
+
+fn scene_gr_upload_batch(b: ProcBatch, cast_shadow: bool) -> Result<u64, str> needs { GpuHost } {
+    if proc_batch_triangle_count(b) == 0u64 { return Result.Ok { value: 0u64 } }
+    let scene = proc_batch_scene(b)
+    let data = try { gpu_model_build_static(scene)? } catch {
+        err => return Result.Err { error: gpu_glb_error_text(err) },
+    }
+    let id = gpu_upload_static_model(data)
+    if id == 0u64 { return Result.Err { error: "static stage upload refused (error ${gpu_last_error()})" } }
+    if !cast_shadow { let _ = gpu_model_set_shadow(id, false) }
+    if !gpu_model_materialize(id) {
+        let _ = gpu_free_model(id)
+        return Result.Err { error: "static stage materialization refused (error ${gpu_last_error()})" }
+    }
+    Result.Ok { value: id }
+}
+
+fn gpu_glb_error_text(err: GlbError) -> str {
+    glb_error_message(err)
+}
+
+/// Builds and uploads the fixed decor declared by ground/shape/material
+/// blocks: one ground model (ground + flat surfaces/dashes, no shadow) and
+/// one props model (boxes/cylinders/beams). Returns zeros when absent.
+pub fn scene_stage_upload(plan: SceneRuntimePlan) -> Result<SceneStage, str> needs { GpuHost } {
+    let batches = scene_gr_batches(plan)
+    let gid_res = scene_gr_upload_batch(batches.0, false)
+    let ground_id = match move gid_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let pid_res = scene_gr_upload_batch(batches.1, true)
+    let props_id = match move pid_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if ground_id != 0u64 { let _ = gpu_free_model(ground_id) }
+            return Result.Err { error: e }
+        },
+    }
+    Result.Ok { value: SceneStage { ground_id: ground_id, props_id: props_id } }
+}
+
+/// Frees the GPU models of a scene stage.
+pub fn scene_stage_free(stage: SceneStage) needs { GpuHost } {
+    if stage.ground_id != 0u64 { let _ = gpu_free_model(stage.ground_id) }
+    if stage.props_id != 0u64 { let _ = gpu_free_model(stage.props_id) }
+}
+
+fn scene_shadow_caster(plan: SceneRuntimePlan) -> Option<u64> {
+    for i in 0..plan.lights.len() {
+        if plan.lights[i].light_type == .Directional { return Option.Some { value: i } }
+    }
+    Option.None
+}
+
+/// Base GPU lights of the scene (no animation modulation).
+pub fn scene_render_lights(plan: SceneRuntimePlan) -> Vec<GpuLight> {
+    let out: Vec<GpuLight> = Vec.with_capacity<GpuLight>(plan.lights.len())
+    for l in plan.lights { out.push(scene_light_gpu(l)) }
+    out
+}
+
+/// Configures the shared scene render path once: culling, HDR, shadow map,
+/// environment map/cards, wet ground/surface/map/reflections, fog, SSAO,
+/// FXAA, colour grade, dither, bloom and FX settings.
+pub fn scene_render_configure(plan: SceneRuntimePlan, cam: SceneCameraPlan, shadow_size: u64) needs { GpuHost } {
+    let amb = plan.ambient.clone()
+    let size = if shadow_size >= GPU_SHADOW_SIZE_MIN && shadow_size <= GPU_SHADOW_SIZE_MAX { shadow_size } else { GPU_SHADOW_SIZE_DEFAULT }
+    gpu_cull_set_enabled(true)
+    gpu_hdr_set_enabled(true)
+    gpu_shadow_set_enabled(amb.shadows)
+    let caster = match scene_shadow_caster(plan.clone()) {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    gpu_shadow_set_caster(caster)
+    gpu_shadow_set_size(size)
+    gpu_shadow_set_mode(GPU_SHADOW_MODE_PCF)
+
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    gpu_env_set_enabled(true)
+    gpu_env_set_colors(amb.sky_color, amb.horizon_color, amb.ground_color, amb.env_intensity)
+    gpu_env_set_view_directional(true)
+    gpu_env_set_view_dir(to_eye)
+    gpu_env_set_neon_enabled(false)
+    if amb.env_cards.len() > 0u64 {
+        let cards: Vec<GpuEnvCard> = Vec.with_capacity<GpuEnvCard>(amb.env_cards.len())
+        for c in amb.env_cards {
+            cards.push(GpuEnvCard { dir: c.direction, half_width: c.half_size.x, half_height: c.half_size.y, color: c.color })
+        }
+        let rh = match plan.ground.clone() {
+            .Some(g) => g.reflection_height,
+            .None => amb.reflection_height,
+        }
+        let map = GpuEnvMap {
+            intensity: 1.0f32,
+            skyline: 0.18f32,
+            windows: 0.40f32,
+            window_main: math.Vec3.new(1.0f32, 0.72f32, 0.42f32),
+            window_rare: math.Vec3.new(0.35f32, 0.85f32, 1.0f32),
+            seed: 11u32,
+            reflection_height: rh,
+            cards: cards,
+        }
+        let _ = gpu_env_set_map(map)
+        gpu_env_set_map_enabled(true)
+    } else {
+        gpu_env_set_map_enabled(false)
+    }
+    gpu_env_set_detail_enabled(true)
+    gpu_env_set_detail(0.14f32, 0.22f32, 0.0f32, 1.2f32)
+    match plan.ground.clone() {
+        .Some(g) => {
+            gpu_env_set_wet_enabled(g.wetness > 0.0f32)
+            gpu_env_set_wetness(g.wetness)
+            gpu_env_set_surface_enabled(true)
+            gpu_env_set_surface(GpuSurface { repeat: 0.38f32, albedo: 0.66f32, roughness: 0.75f32, relief: 0.22f32, slab: 1.45f32 })
+            let gm = scene_ground_map(plan.clone())
+            if gm.w > 0u64 && gm.h > 0u64 {
+                let _ = gpu_env_set_ground_map(gm.px.view_of(), gm.w, gm.h, gm.x0, gm.z0, gm.sx, gm.sz)
+            }
+            gpu_env_set_reflections(g.reflections)
+        },
+        .None => {
+            gpu_env_set_wet_enabled(amb.wetness > 0.0f32)
+            if amb.wetness > 0.0f32 { gpu_env_set_wetness(amb.wetness) }
+            gpu_env_set_surface_enabled(false)
+            gpu_env_set_reflections(amb.reflections)
+        },
+    }
+    gpu_hdr_set_light_radius(0.75f32)
+    gpu_env_set_fog_enabled(amb.fog)
+    if amb.fog {
+        gpu_env_set_fog_color(amb.fog_color, amb.fog_density)
+        gpu_env_set_fog_span(amb.fog_near, amb.fog_far)
+        gpu_env_set_fog_height(amb.fog_height_base, amb.fog_height_scale)
+        gpu_env_set_fog_focus(cam.target)
+        gpu_env_set_fog_ortho(cam.projection == .Ortho)
+    }
+    gpu_post_set_filmic(true)
+    gpu_post_set_ssao_enabled(true)
+    gpu_post_set_ssao(0.55f32, 0.85f32, 0.02f32)
+    gpu_post_set_ssao_ortho(cam.projection == .Ortho)
+    gpu_post_set_fxaa_enabled(true)
+    gpu_post_set_fxaa(0.05f32, 0.25f32)
+    gpu_post_set_grade_enabled(true)
+    gpu_post_set_grade(1.05f32, 0.92f32, 0.20f32)
+    gpu_post_set_grade_tints(math.Vec3.new(0.012f32, 0.012f32, 0.018f32), math.Vec3.new(0.020f32, 0.005f32, 0.018f32))
+    gpu_post_set_dither_enabled(true)
+    gpu_post_set_dither(1.0f32)
+    gpu_bloom_set_enabled(amb.bloom)
+    if amb.bloom {
+        gpu_bloom_set_quality(BLOOM_QUALITY_PYRAMID)
+        gpu_bloom_set_pyramid_radius(1.1f32)
+        gpu_bloom_set_params(amb.bloom_threshold, amb.bloom_knee, amb.bloom_intensity)
+    }
+    let ortho = cam.projection == .Ortho
+    gpu_fx_set_orthographic(ortho)
+    gpu_fx_set_soft_distance(0.6f32)
+    gpu_fx_set_decal_offset(0.02f32)
+    gpu_fx_set_cutout_enabled(false)
+    gpu_fx_set_silhouette_enabled(false)
+}
+
+/// Starts one frame on the shared render path: camera, matrices, shadow
+/// light view-projection, light table, ambient/exposure, clear colour and
+/// visual time. Returns whether the light table was accepted.
+pub fn scene_render_begin(plan: SceneRuntimePlan, cam: SceneCameraPlan, width: f32, height: f32, shadow_size: u64, lights: [GpuLight], visual_time: f32) -> bool needs { GpuHost } {
+    let amb = plan.ambient.clone()
+    let is_ortho = cam.projection == .Ortho
+    gpu_begin_frame()
+    let vp = if is_ortho {
+        let oc = scene_camera_ortho(cam.clone())
+        gpu_set_camera_ortho(oc, width, height)
+        ortho_view_projection(oc, width, height)
+    } else {
+        let pc = scene_camera_perspective(cam.clone())
+        gpu_set_camera(pc, width, height)
+        view_projection(pc, width, height)
+    }
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    gpu_hdr_set_inv_view_proj(inv_vp)
+    gpu_hdr_set_clip_planes(cam.near, cam.far)
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    gpu_fx_set_camera(to_eye, cam.near, cam.far)
+    let caster_opt = scene_shadow_caster(plan.clone())
+    if amb.shadows && caster_opt is .Some(ci) {
+        let size = if shadow_size >= GPU_SHADOW_SIZE_MIN && shadow_size <= GPU_SHADOW_SIZE_MAX { shadow_size } else { GPU_SHADOW_SIZE_DEFAULT }
+        gpu_shadow_set_enabled(true)
+        gpu_shadow_set_caster(ci)
+        gpu_shadow_set_size(size)
+        gpu_shadow_set_params(amb.shadow_bias, amb.shadow_normal_offset, amb.shadow_near, amb.shadow_far)
+        let dl = plan.lights[ci].clone()
+        let light_vp = gpu_shadow_light_vp(amb.shadow_target, dl.direction, amb.shadow_distance, amb.shadow_half_extents, amb.shadow_near, amb.shadow_far)
+        gpu_shadow_set_light_vp(light_vp)
+    } else {
+        gpu_shadow_set_enabled(false)
+    }
+    let lights_ok = gpu_hdr_set_lights(lights)
+    gpu_hdr_set_ambient(amb.ambient_color, amb.ambient_intensity)
+    gpu_hdr_set_exposure(amb.exposure)
+    gpu_hdr_set_debug_view(GPU_DEBUG_FINAL)
+    gpu_env_set_rain(0.0f32, 0.0f32)
+    gpu_set_clear_color(amb.clear_color.x, amb.clear_color.y, amb.clear_color.z, 1.0f32)
+    gpu_set_visual_time(visual_time)
+    lights_ok
+}
+
+/// Submits the fixed decor (stage ground/props models, then scene instances).
+pub fn scene_render_submit_decor(plan: SceneRuntimePlan, loaded: SceneLoadedModels, stage: SceneStage) -> bool needs { GpuHost } {
+    let ok = true
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let identity = model_matrix(ModelTransform {})
+    if stage.ground_id != 0u64 {
+        if !gpu_submit_static_instance(stage.ground_id, identity, white) { ok = false }
+    }
+    if stage.props_id != 0u64 {
+        if !gpu_submit_static_instance(stage.props_id, identity, white) { ok = false }
+    }
+    for inst in plan.instances {
+        match scene_loaded_model_id(loaded, inst.model.clone()) {
+            .Some(mid) => {
+                let tr = scene_instance_transform(inst)
+                if !gpu_submit_static_instance(mid, model_matrix(tr), tr.tint) { ok = false }
+            },
+            .None => ok = false,
+        }
+    }
+    ok
+}
+
+/// Submits halo sprites declared in the scene plus optional animated sprites.
+/// One batch, halos first, additive (the historical street order).
+pub fn scene_render_submit_fx(plan: SceneRuntimePlan, extra: [FxSprite], include_halos: bool) -> bool needs { GpuHost } {
+    let total = (if include_halos { plan.halos.len() } else { 0u64 }) + extra.len()
+    if total == 0u64 { return true }
+    let sprites: Vec<FxSprite> = Vec.with_capacity<FxSprite>(total)
+    if include_halos {
+        for h in plan.halos { sprites.push(scene_halo_sprite(h)) }
+    }
+    for s in extra { sprites.push(s) }
+    gpu_fx_submit_sprites(sprites.view_of(), true)
+}

@@ -1,0 +1,198 @@
+namespace sang
+
+// Tests of sang::scene_ops: add, move, rotate, scale, duplicate, set/unset,
+// remove, undo/redo snapshots and comment preservation. Pure, no GPU.
+
+const EDIT_SAMPLE: str = "# scene comment
+format 1
+
+model can {
+  path = \"assets/models/prop_a1_debris_can_lo.glb\"
+}
+
+# a crate
+instance crate_a {
+  model = can
+  position = (1.0, 0.0, 2.0) # at the corner
+  yaw = 10.0
+  properties {
+    team = \"neutral\"
+  }
+}
+
+group pile {
+  members = [crate_a]
+}
+
+exception note {
+  rule = overlap
+  target = crate_a
+  reason = \"touching the curb\"
+}
+"
+
+fn edit_start() -> SceneHistory {
+    let parsed = scene_parse(EDIT_SAMPLE)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    scene_history_new(doc)
+}
+
+fn edit_instance(id: str, model: str, x: f32, y: f32, z: f32) -> SceneBlock {
+    let b = scene_block_new(.Instance, id)
+    let b = scene_block_set(b, "model", SceneValue.Ident(model.clone()))
+    let xs: Vec<f32> = [x, y, z]
+    scene_block_set(b, "position", SceneValue.Tuple(xs))
+}
+
+test "scene ops: add, move, rotate, scale, duplicate, set and unset" {
+    let h = edit_start()
+    let res = scene_edit(mut h, move .Add { block: edit_instance("crate_b", "can", 3.0f32, 0.0f32, -1.0f32) })
+    assert res.is_ok()
+    assert scene_can_undo(h)
+    let res2 = scene_edit(mut h, move .Move { id: "crate_b", dx: 1.5f32, dy: 0.0f32, dz: -0.5f32 })
+    assert res2.is_ok()
+    let res3 = scene_edit(mut h, move .Rotate { id: "crate_b", delta_deg: 35.0f32 })
+    assert res3.is_ok()
+    let res4 = scene_edit(mut h, move .Scale { id: "crate_b", scale: 1.25f32 })
+    assert res4.is_ok()
+    let res5 = scene_edit(mut h, move .SetProperty { id: "crate_b", key: "properties.team", value: SceneValue.Text("blue") })
+    assert res5.is_ok()
+    let b = match scene_find(h.present.clone(), "crate_b") {
+        .Some(x) => x,
+        .None => { assert false; edit_instance("x", "y", 0.0f32, 0.0f32, 0.0f32) },
+    }
+    assert scene_get_vec3(b.clone(), "position") == Option.Some { value: math.Vec3.new(4.5f32, 0.0f32, -1.5f32) }
+    assert scene_get_f32(b.clone(), "yaw") == Option.Some { value: 35.0f32 }
+    assert scene_get_f32(b.clone(), "scale") == Option.Some { value: 1.25f32 }
+    let props_block = b.children[0u64].clone()
+    assert scene_get_text(props_block, "team") == Option.Some { value: "blue" }
+
+    let dup = scene_edit(mut h, move .Duplicate { id: "crate_b", new_id: "crate_c" })
+    assert dup.is_ok()
+    assert scene_find(h.present.clone(), "crate_c") is .Some
+    let unset = scene_edit(mut h, move .UnsetProperty { id: "crate_c", key: "scale" })
+    assert unset.is_ok()
+    let c = match scene_find(h.present.clone(), "crate_c") {
+        .Some(x) => x,
+        .None => { assert false; edit_instance("x", "y", 0.0f32, 0.0f32, 0.0f32) },
+    }
+    assert scene_get_f32(c, "scale") is .None
+    let move_to = scene_edit(mut h, move .MoveTo { id: "crate_c", x: 0.0f32, y: 0.0f32, z: 0.0f32 })
+    assert move_to.is_ok()
+    let c2 = match scene_find(h.present.clone(), "crate_c") {
+        .Some(x) => x,
+        .None => { assert false; edit_instance("x", "y", 0.0f32, 0.0f32, 0.0f32) },
+    }
+    assert scene_get_vec3(c2, "position") == Option.Some { value: math.Vec3.ZERO }
+}
+
+test "scene ops: undo and redo restore exact bytes and comments" {
+    let h = edit_start()
+    let before = scene_write(h.present.clone())
+    let ok = scene_edit(mut h, move .Move { id: "crate_a", dx: 2.0f32, dy: 0.0f32, dz: 0.0f32 })
+    assert ok.is_ok()
+    assert scene_can_undo(h)
+    assert !scene_can_redo(h)
+    let changed = scene_write(h.present.clone())
+    assert changed != before
+    assert changed.contains("# at the corner")
+    assert changed.contains("# a crate")
+    assert changed.contains("# scene comment")
+    assert scene_undo(mut h)
+    assert !scene_can_undo(h)
+    assert scene_can_redo(h)
+    assert scene_write(h.present.clone()) == before
+    assert scene_redo(mut h)
+    assert scene_write(h.present.clone()) == changed
+    let bad = scene_edit(mut h, move .Move { id: "missing", dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+    assert bad.is_err()
+    assert scene_write(h.present.clone()) == changed
+}
+
+test "scene ops: refused edits keep the document unchanged" {
+    let h = edit_start()
+    let before = scene_write(h.present.clone())
+    let dup_id = scene_edit(mut h, move .Add { block: edit_instance("crate_a", "can", 0.0f32, 0.0f32, 0.0f32) })
+    match move dup_id {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "edit" && e.message.contains("duplicate"),
+    }
+    let no_model = scene_edit(mut h, move .Remove { id: "can" })
+    match move no_model {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "edit" && e.message.contains("referenced"),
+    }
+    let wrong_scale = scene_edit(mut h, move .Scale { id: "pile", scale: 2.0f32 })
+    assert wrong_scale.is_err()
+    let wrong_key = scene_edit(mut h, move .SetProperty { id: "crate_a", key: "bad key", value: SceneValue.Float(1.0f32) })
+    assert wrong_key.is_err()
+    assert scene_write(h.present.clone()) == before
+    assert !scene_can_undo(h)
+}
+
+test "scene ops: remove drops group membership and targeted exception" {
+    let h = edit_start()
+    let ok = scene_edit(mut h, move .Remove { id: "crate_a" })
+    assert ok.is_ok()
+    assert scene_find(h.present.clone(), "crate_a") is .None
+    let grp = match scene_find(h.present.clone(), "pile") {
+        .Some(b) => b,
+        .None => { assert false; scene_block_new(.Group, "pile") },
+    }
+    let members = scene_get_idents(grp, "members")
+    assert members == Option.Some { value: Vec.with_capacity<str>(0u64) }
+    assert scene_find(h.present.clone(), "note") is .None
+    // Undo puts everything back byte for byte.
+    assert scene_undo(mut h)
+    assert scene_write(h.present.clone()) == EDIT_SAMPLE
+}
+
+test "scene ops: add free property creates nested properties block" {
+    let h = edit_start()
+    let ok = scene_edit(mut h, move .SetProperty { id: "crate_a", key: "properties.health", value: SceneValue.Float(42.0f32) })
+    assert ok.is_ok()
+    let b = match scene_find(h.present.clone(), "crate_a") {
+        .Some(x) => x,
+        .None => { assert false; scene_block_new(.Instance, "crate_a") },
+    }
+    let props_block = b.children[0u64].clone()
+    assert scene_get_f32(props_block, "health") == Option.Some { value: 42.0f32 }
+    assert scene_write(h.present.clone()).contains("health = 42.0")
+}
+test "scene ops: rename rewrites every reference atomically and undo restores bytes" {
+    let text = "format 1\n\nmodel wall {\n  path = \"assets/models/bld_wall.glb\"\n}\n\nprefab prop_kit {\n  instance body {\n    model = wall\n  }\n}\n\ninstance prop_a {\n  prefab = prop_kit\n  position = (0.0, 0.0, 0.0)\n  overrides {\n    body.model = wall\n  }\n}\n\ninstance post_a {\n  model = wall\n  position = (0.0, 0.0, 0.0)\n}\n\nrow fence {\n  model = wall\n  from = (0.0, 0.0, 0.0)\n  to = (2.0, 0.0, 0.0)\n  spacing = 2.0\n}\n\nexception keep {\n  rule = outside_world\n  target = fence\n  reason = \"test\"\n}\n"
+    let parsed = scene_parse(text)
+    let doc = match move parsed { .Ok(d) => d, .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } } }
+    let h = scene_history_new(doc)
+    let r1 = scene_edit(mut h, move .Rename { id: "wall", new_id: "brick" })
+    assert r1.is_ok()
+    assert scene_find(h.present.clone(), "wall") is .None
+    let post = match scene_find(h.present.clone(), "post_a") { .Some(b) => b, .None => { assert false; scene_block_new(.Instance, "post_a") } }
+    assert scene_get_ident(post, "model") == Option.Some { value: "brick" }
+    let prefab = match scene_find(h.present.clone(), "prop_kit") { .Some(b) => b, .None => { assert false; scene_block_new(.Prefab, "prop_kit") } }
+    let prefab_body = prefab.children[0u64].clone()
+    assert scene_get_ident(prefab_body, "model") == Option.Some { value: "brick" }
+    let prop_a = match scene_find(h.present.clone(), "prop_a") { .Some(b) => b, .None => { assert false; scene_block_new(.Instance, "prop_a") } }
+    let ov = prop_a.children[0u64].clone()
+    assert ov.kind == .Overrides
+    assert ov.props[0u64].key == "body.model"
+    match ov.props[0u64].value {
+        .Ident(x) => assert x == "brick",
+        _ => assert false,
+    }
+    let row = match scene_find(h.present.clone(), "fence") { .Some(b) => b, .None => { assert false; scene_block_new(.Row, "fence") } }
+    assert scene_get_ident(row, "model") == Option.Some { value: "brick" }
+    let r2 = scene_edit(mut h, move .Rename { id: "fence", new_id: "lamps" })
+    assert r2.is_ok()
+    let exc = match scene_find(h.present.clone(), "keep") { .Some(b) => b, .None => { assert false; scene_block_new(.Exception, "keep") } }
+    assert scene_get_ident(exc, "target") == Option.Some { value: "lamps" }
+    let expanded = match scene_expand_rows(h.present.clone()) { .Ok(d) => d, .Err(_) => { assert false; h.present.clone() } }
+    assert scene_find(expanded.clone(), "lamps_1") is .Some
+    assert scene_find(expanded, "fence_1") is .None
+    assert scene_undo(mut h)
+    assert scene_undo(mut h)
+    assert scene_write(h.present.clone()) == text
+}

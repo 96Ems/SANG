@@ -1,0 +1,300 @@
+/// Versioned save files: atomic writes with a backup copy, corruption
+/// detection, explicit migration between game versions, and the per-user
+/// save folder on Linux and Windows.
+///
+/// A save file is a small envelope around the game payload:
+///
+///   offset  size  content
+///   0       8     magic "SANGSAVE"
+///   8       4     envelope format version (SAVE_FORMAT), little endian
+///   12      4     game version of the payload, little endian
+///   16      8     payload length in bytes, little endian
+///   24      8     FNV-1a 64 checksum of the payload, little endian
+///   32      ..    payload
+///
+/// save_write never exposes a half-written file: the new bytes go to an
+/// exclusive sibling staging file, are flushed to stable storage, and are
+/// renamed over the target, so a reader always sees the old version or the
+/// new one. Before that, the current file is copied to <path>.bak through
+/// the same atomic staging; save_read falls back to it when the main file
+/// is missing or unreadable and reports recovered. A write interrupted at
+/// any point therefore leaves a readable version; the tests cut the write
+/// at every single byte and check it.
+///
+/// save_location picks the per-user folder: the APPDATA directory plus the
+/// app name when APPDATA is set (Windows), else XDG_DATA_HOME plus the app
+/// name, else HOME plus /.local/share plus the app name. Accents and spaces
+/// in names are kept verbatim. A game that never calls these functions pays
+/// nothing.
+namespace sang
+
+/// Envelope format version written by save_encode and required by save_decode.
+pub const SAVE_FORMAT: u32 = 1u32
+/// Reads refuse files larger than this many bytes (64 MiB).
+pub const SAVE_MAX_BYTES: u64 = 67108864u64
+priv const SAVE_HEADER: u64 = 32u64
+priv const SAVE_CHUNK: u64 = 4096u64
+priv const SAVE_MAGIC: [u8; 8] = [83u8, 65u8, 78u8, 71u8, 83u8, 65u8, 86u8, 69u8]
+
+/// Why a save file was refused.
+@derive(Copy)
+pub enum SaveError {
+    BadMagic,
+    Truncated,
+    BadLength { declared: u64, actual: u64 },
+    Corrupt,
+    BadFormat { found: u32 },
+    NoMigration { from: u32, to: u32 },
+}
+
+/// A decoded save file: the version found in the envelope and the payload,
+/// migrated to the requested current version when the two differed.
+pub struct SaveData {
+    pub version: u32,
+    pub payload: Vec<u8>,
+}
+
+/// The result of save_read: the payload, the version found, and whether the
+/// backup copy had to be used.
+pub struct SaveRead {
+    pub payload: Vec<u8>,
+    pub version: u32,
+    pub recovered: bool,
+}
+
+/// The per-user save folder of a game.
+pub struct SaveLocation {
+    pub dir: str,
+    pub windows: bool,
+}
+
+@overflow(wrap)
+priv fn sv_fnv1a(bytes: [u8]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64
+        i += 1u64
+    }
+    h
+}
+
+priv fn sv_u32_le(b: std.bytes.Bytes, at: u64) -> u32 {
+    (b.byte(at).to_u64() | (b.byte(at + 1u64).to_u64() << 8u64) | (b.byte(at + 2u64).to_u64() << 16u64) | (b.byte(at + 3u64).to_u64() << 24u64)).to_u32()
+}
+
+priv fn sv_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
+    let r = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        r = r | (b.byte(at + i).to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    r
+}
+
+/// Encodes payload as a save file envelope for game version version.
+pub fn save_encode(version: u32, payload: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 8u64 {
+        w.push_byte(SAVE_MAGIC[i])
+        i += 1u64
+    }
+    w.push_u32_le(SAVE_FORMAT)
+    w.push_u32_le(version)
+    w.push_u64_le(payload.len())
+    w.push_u64_le(sv_fnv1a(payload))
+    w.push_bytes(payload)
+    w.into_vec()
+}
+
+/// Decodes a save file envelope. When the stored version differs from
+/// current, migrate is called with the stored version and the payload; it
+/// must answer the payload for current, or .None to refuse with
+/// SaveError.NoMigration. migrate is not called when the versions match.
+pub fn save_decode(bytes: std.bytes.Bytes, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveData fails { SaveError } {
+    if bytes.len() < SAVE_HEADER {
+        fail .Truncated
+    }
+    let i = 0u64
+    while i < 8u64 {
+        if bytes.byte(i) != SAVE_MAGIC[i] {
+            fail .BadMagic
+        }
+        i += 1u64
+    }
+    let format = sv_u32_le(bytes, 8u64)
+    if format != SAVE_FORMAT {
+        fail .BadFormat { found: format }
+    }
+    let version = sv_u32_le(bytes, 12u64)
+    let declared = sv_u64_le(bytes, 16u64)
+    let checksum = sv_u64_le(bytes, 24u64)
+    let actual = bytes.len() - SAVE_HEADER
+    if declared != actual {
+        fail .BadLength { declared: declared, actual: actual }
+    }
+    let body = bytes.view_range(SAVE_HEADER, bytes.len())
+    if sv_fnv1a(body) != checksum {
+        fail .Corrupt
+    }
+    if version == current {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes(body)
+        return SaveData { version: version, payload: p.into_vec() }
+    }
+    let migrated = migrate(version, body)
+    if migrated is .None {
+        fail .NoMigration { from: version, to: current }
+    }
+    SaveData { version: version, payload: migrated ?? Vec.new() }
+}
+
+/// Reads and decodes the save file at exactly path, with no backup fallback.
+pub fn save_read_file(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveData needs { std.sys.Fs } fails { std.sys.IoError, SaveError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, SAVE_MAX_BYTES)?
+    save_decode(bytes, current, migrate)?
+}
+
+priv fn sv_try_file(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> Option<SaveData> needs { std.sys.Fs } {
+    try {
+        let d = save_read_file(path, current, migrate)?
+        .Some(d)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        SaveError.BadMagic | SaveError.Truncated | SaveError.BadLength { .. } | SaveError.Corrupt | SaveError.BadFormat { .. } | SaveError.NoMigration { .. } => .None
+    }
+}
+
+/// Reads the save file at path, falling back to <path>.bak when the main
+/// file is missing or unreadable. When both fail, the main file error is
+/// raised.
+pub fn save_read(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveRead needs { std.sys.Fs } fails { std.sys.IoError, SaveError } {
+    let main = sv_try_file(path, current, migrate)
+    if main is .Some {
+        let d = main ?? SaveData { version: 0u32, payload: Vec.new() }
+        let v = d.version
+        let p = d.payload
+        return SaveRead { payload: p, version: v, recovered: false }
+    }
+    let backup = sv_try_file("${path}.bak", current, migrate)
+    if backup is .Some {
+        let d = backup ?? SaveData { version: 0u32, payload: Vec.new() }
+        let v = d.version
+        let p = d.payload
+        return SaveRead { payload: p, version: v, recovered: true }
+    }
+    let d = save_read_file(path, current, migrate)?
+    let v = d.version
+    let p = d.payload
+    SaveRead { payload: p, version: v, recovered: false }
+}
+
+/// Writes bytes to path through an exclusive sibling staging file and a
+/// durable atomic rename. The byte budget simulates a crash: when spent
+/// reaches budget the staging file is aborted and the target is left
+/// untouched. Returns the new spent count.
+priv fn sv_stage_write(path: str, bytes: std.bytes.Bytes, spent: u64, budget: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 420u32)?
+    let s = spent
+    let i = 0u64
+    while i < bytes.len() {
+        if s >= budget {
+            std.sys.AtomicFile.abort(move f)
+            return s
+        }
+        let n = bytes.len() - i
+        let room = budget - s
+        if n > room {
+            n = room
+        }
+        if n > SAVE_CHUNK {
+            n = SAVE_CHUNK
+        }
+        try {
+            std.sys.AtomicFile.write_all(f, bytes.view_range(i, i + n))?
+        } catch {
+            e => {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            },
+        }
+        s += n
+        i += n
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+    s
+}
+
+priv fn sv_write_core(path: str, bytes: std.bytes.Bytes, budget: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let spent = 0u64
+    if std.sys.Fs.exists(path)? {
+        if spent >= budget {
+            return spent
+        }
+        let old = std.sys.Fs.read_regular_bounded(path, SAVE_MAX_BYTES)?
+        spent = sv_stage_write("${path}.bak", old, spent, budget)?
+    }
+    if spent >= budget {
+        return spent
+    }
+    if spent + 1u64 > budget {
+        return spent
+    }
+    spent = sv_stage_write(path, bytes, spent, budget - 1u64)?
+    spent + 1u64
+}
+
+/// Writes payload as the save file at path for game version version. The
+/// previous file, if any, is copied to <path>.bak first through the same
+/// atomic staging; the new bytes are then staged, flushed, and renamed over
+/// path, so an interruption at any point leaves the old or the new version
+/// readable.
+pub fn save_write(path: str, version: u32, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(save_encode(version, payload))
+    let _ = sv_write_core(path, bytes, 0xFFFFFFFFFFFFFFFFu64)?
+}
+
+/// Test hook: save_write with a byte budget, simulating a write cut at any
+/// point. Package-private, not part of the public API.
+priv fn save_write_budget(path: str, version: u32, payload: [u8], budget: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(save_encode(version, payload))
+    let _ = sv_write_core(path, bytes, budget)?
+}
+
+/// The per-user save folder for app: the APPDATA directory plus the app name
+/// when APPDATA is set (Windows), else XDG_DATA_HOME plus the app name, else
+/// HOME plus /.local/share plus the app name; .None when none is set.
+pub fn save_location(app: str) -> Option<SaveLocation> needs { std.sys.Env } {
+    let appdata = std.sys.Env.var_non_empty("APPDATA")
+    if appdata is .Some {
+        let base = appdata ?? ""
+        return .Some(SaveLocation { dir: "${base}\\${app}", windows: true })
+    }
+    let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME")
+    if xdg is .Some {
+        let base = xdg ?? ""
+        return .Some(SaveLocation { dir: "${base}/${app}", windows: false })
+    }
+    let home = std.sys.Env.var_non_empty("HOME")
+    if home is .Some {
+        let base = home ?? ""
+        return .Some(SaveLocation { dir: "${base}/.local/share/${app}", windows: false })
+    }
+    .None
+}
+
+/// The save file path of slot inside the folder l.
+pub fn SaveLocation.path(l: SaveLocation, slot: str) -> str {
+    if l.windows {
+        "${l.dir}\\${slot}.sav"
+    } else {
+        "${l.dir}/${slot}.sav"
+    }
+}
+
+/// Creates the folder l.dir and any missing parent, like mkdir -p.
+pub fn save_ensure_dir(l: SaveLocation) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(l.dir)?
+}
