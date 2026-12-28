@@ -333,3 +333,51 @@ let road = sang.proc_batch_material(mut b, "road", math.Vec3 { x: 0.04f32, y: 0.
 sang.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32)
 let scene = sang.proc_batch_scene(b)
 ```
+
+## Grid navigation — `navgrid.blood`
+
+Walkability grid built from a `CollisionWorld` read-only, deterministic A*
+with smoothing and nearest-reachable fallback, and a shared flow field for
+crowds. Pure Blood; searches reuse a `NavScratch` and never reallocate
+(bounded heap), `flow_step` and the grid queries allocate nothing.
+
+| Item | Signature / contract |
+|---|---|
+| `NAV_NONE` | `u64` sentinel — no cell / no predecessor |
+| `NAV_FAR` | `u32` sentinel — unreachable cell in a flow field |
+| `NavGrid` | struct — `cell`, `origin_x`, `origin_z`, `w`, `h`, `radius`; cell (cx, cz) has index cz * w + cx |
+| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; cell <= 0 becomes 1 |
+| `navgrid_index(g, x, z)` | `-> Option<u64>` — cell of a world position, None outside |
+| `navgrid_center(g, i)` | `-> (f32, f32)` — cell center |
+| `navgrid_blocked(g, i)` | `-> bool` — out-of-range reads as blocked |
+| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — supercover grid line of sight (corner crossings check both sides); false outside |
+| `NavScratch` | struct — reusable search buffers (g_score, came, state, heap, queue) |
+| `nav_scratch_new(g)` | `-> NavScratch` — preallocated for the grid |
+| `NavPath` | struct — `points: Vec<(f32, f32)>` smoothed waypoints, `reached: bool` |
+| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); both ends snap to the nearest open cell; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; exact target appended when reached and visible |
+| `FlowField` | struct — `target` cell + distance field |
+| `flow_field_build(g, mut s, to_x, to_z)` | `-> FlowField` — BFS distance field from the (snapped) target, 8 directions, same corner rule; allocates its dist Vec once per build |
+| `flow_field_dist(f, i)` | `-> u32` — steps to the target, `NAV_FAR` when unreachable |
+| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction toward the lowest-distance open neighbor (normalized, diagonals divided by sqrt 2); (0, 0) at the target, unreachable, or outside; no allocation |
+
+```blood
+// One-time: build the grid from the collision world (read-only).
+let nav = navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 64u64, 64u64, 0.4f32)
+let scratch = nav_scratch_new(nav)
+// Occasional path request (reuses the scratch):
+let path = nav_find_path(nav, mut scratch, from_x, from_z, to_x, to_z)
+if path.reached { follow(path.points) }
+// Crowd: one shared field per target, steered every frame, no allocation:
+let field = flow_field_build(nav, mut scratch, target_x, target_z)
+for agent in agents {
+    let dir = flow_step(field, nav, agent.x, agent.z)
+    agent.x += dir.0 * speed * dt
+    agent.z += dir.1 * speed * dt
+}
+```
+
+Measured on the reference machine (release, machine under load): one shared
+field steers 200 agents x 600 steps (120000 `flow_step` calls) in about
+8.6 ms, i.e. ~72 ns per call (~14 us per frame for 200 agents). CPU timings
+stay noisy while the machine is loaded.
+
