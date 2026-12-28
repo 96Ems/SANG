@@ -302,3 +302,17 @@ Date: 2026-12-28, branch `physics3d` (after merging `develop`, merge commit 4a68
   silent_catch warnings in old test helpers remain, tracked for a
   follow-up).
 
+
+## Lot 6 — EPA contact point lever arm
+
+- `g_make_contact` and `g_fallback_contact` (gjk.blood) now place the
+  contact point on the support point with the smaller lever arm relative to
+  its own shape origin, instead of the mid of the two supports. On a large
+  wall vs a small ball the mid of the supports sat near (25, 25, 0.125) — a
+  ~35 m lever arm on the ball and a near-zero effective mass; the support
+  choice puts the point on the ball surface at (0, 0, 0.1).
+- Proof: new gjk test (wall he=(50,50,0.25) vs ball r=0.5 overlapping 0.15):
+  normal +Z, depth 0.15, point within 5e-3 of (0,0,0.1). Full suite 99/99
+  green; the pinned determinism checksum is unchanged (that world has no EPA
+  pair).
+

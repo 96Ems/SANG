@@ -144,8 +144,9 @@ friction, no bounce, average). `Material.new(friction, restitution)`,
   semantics (`terrain_contact.blood`).
 - Generic convex path: `gjk_distance` (f64 GJK, `GjkDistance { Separated { distance }, Contact }`),
   `collide_convex` (GJK + EPA, `EpaResult { Touching { normal }, Overlap { normal, depth }, Degenerate }`),
-  `gjk_hint` (speculative contact within a margin; uses the support point with
-  the smaller lever arm).
+  `gjk_hint` (speculative contact within a margin). Both `collide_convex`
+  and `gjk_hint` place the contact point on the support point with the
+  smaller lever arm relative to its own shape origin.
 - `collide_shapes(store, a_shape, a_pose, b_shape, b_pose) -> ShapeManifold
   fails { PhysicsError }` — canonical dispatch by shape rank; pair order is
   normalized by creation sequence so results do not depend on argument order.
@@ -170,10 +171,6 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
   AABBs of the pair overlap (empty manifold when provably separated).
 - Sphere and capsule vs `TriMesh` have no speculative margin (a fast body can
   sink one sub-step before the contact fires); heightfield pairs have one.
-- The generic convex-convex EPA path places the contact point at the middle
-  of the support points; on very large shapes the lever arm inflates the
-  effective mass (the speculative hint path already uses the smaller-lever
-  support point).
 - No rolling resistance: spheres on flat ground roll for a long time before
   sleeping.
 - No joints, queries (ray/sweep/overlap), character controller, ragdoll,
