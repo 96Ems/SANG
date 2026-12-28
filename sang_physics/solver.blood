@@ -54,6 +54,8 @@ priv struct SolverContact {
     pub feature: u32
     pub friction: f32
     pub restitution: f32
+    pub roll: f32
+    pub tors: f32
     pub ra: math.Vec3
     pub rb: math.Vec3
     pub t1: math.Vec3
@@ -351,6 +353,8 @@ priv fn sp_make_contact(w: World, ba: Body, bb: Body, ca: Collider, cb: Collider
         feature: cp.feature,
         friction: cm.friction,
         restitution: cm.restitution,
+        roll: cm.rolling,
+        tors: cm.torsional,
         ra: ra,
         rb: rb,
         t1: tb.0,
@@ -686,6 +690,85 @@ priv fn sp_restitution(mut w: World, h: f32) {
     }
 }
 
+// --- Rolling resistance and torsional friction ---------------------------------
+
+// Pure torque application: angular velocity += inv_inertia * torque * s.
+// Frozen bodies (static or sleeping) ignore it, like sp_apply; rotation
+// locks are respected.
+priv fn sp_apply_torque(mut w: World, slot: u32, torque: math.Vec3, s: f32) {
+    let b_opt = sp_body(w, slot)
+    let .Some(b) = b_opt else { return }
+    if b.kind != BodyKind.Dynamic || b.sleeping { return }
+    let dw = b.inv_inertia_world().mul_vec3(torque).scale(s)
+    sp_put(mut w, slot, Body {
+        angular_velocity: apply_locks_vec(b.angular_velocity.add(dw), b.rotation_locks),
+        ..b
+    })
+}
+
+// Rolling resistance and torsional friction, applied once per sub-step after
+// the velocity solve: a clamped angular impulse proportional to the
+// accumulated normal impulse c.ln opposes the relative spin at the contact.
+// Rolling opposes the spin perpendicular to the normal, torsion the spin
+// about it. The impulse is clamped to stop the spin exactly (never reverses
+// it, never adds energy) and scaled by the smaller lever arm of the dynamic
+// sides. Zero coefficients (the default) skip the contact entirely, so
+// existing worlds are bit-identical.
+priv fn sp_rolling(mut w: World) {
+    for i in 0..w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        if c.ln <= 0.0f32 { continue }
+        if c.roll <= 0.0f32 && c.tors <= 0.0f32 { continue }
+        let ba_opt = sp_body(w, c.a_slot)
+        let bb_opt = sp_body(w, c.b_slot)
+        let .Some(ba) = ba_opt else { continue }
+        let .Some(bb) = bb_opt else { continue }
+        let aa = ba.kind == BodyKind.Dynamic && !ba.sleeping
+        let ab = bb.kind == BodyKind.Dynamic && !bb.sleeping
+        if !aa && !ab { continue }
+        let wa = if aa { ba.angular_velocity } else { math.Vec3.ZERO }
+        let wb = if ab { bb.angular_velocity } else { math.Vec3.ZERO }
+        let wrel = wa.sub(wb)
+        let wn = c.normal.scale(wrel.dot(c.normal))
+        let wr = wrel.sub(wn)
+        let ra_len = c.ra.length()
+        let rb_len = c.rb.length()
+        let r_eff = if aa && ab { std.f32.min(ra_len, rb_len) } else if aa { ra_len } else { rb_len }
+        if r_eff <= 1e-6f32 { continue }
+        let ia = ba.inv_inertia_world()
+        let ib = bb.inv_inertia_world()
+        // Rolling component (spin perpendicular to the normal).
+        let wr_len = wr.length()
+        if c.roll > 0.0f32 && wr_len > 1e-6f32 {
+            let u = wr.scale(1.0f32 / wr_len)
+            let ka = if aa { u.dot(ia.mul_vec3(u)) } else { 0.0f32 }
+            let kb = if ab { u.dot(ib.mul_vec3(u)) } else { 0.0f32 }
+            let k = ka + kb
+            if k > 1e-12f32 {
+                let l = std.f32.min(c.roll * c.ln * r_eff, wr_len / k)
+                let t = u.scale(-l)
+                if aa { sp_apply_torque(mut w, c.a_slot, t, 1.0f32) }
+                if ab { sp_apply_torque(mut w, c.b_slot, t, -1.0f32) }
+            }
+        }
+        // Torsion component (spin about the normal).
+        let wn_len = wn.length()
+        if c.tors > 0.0f32 && wn_len > 1e-6f32 {
+            let u = c.normal
+            let ka = if aa { u.dot(ia.mul_vec3(u)) } else { 0.0f32 }
+            let kb = if ab { u.dot(ib.mul_vec3(u)) } else { 0.0f32 }
+            let k = ka + kb
+            if k > 1e-12f32 {
+                let l = std.f32.min(c.tors * c.ln * r_eff, wn_len / k)
+                let sgn = if wn.dot(c.normal) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                let t = u.scale(-l * sgn)
+                if aa { sp_apply_torque(mut w, c.a_slot, t, 1.0f32) }
+                if ab { sp_apply_torque(mut w, c.b_slot, t, -1.0f32) }
+            }
+        }
+    }
+}
+
 // --- Positional relaxation and sleeping ----------------------------------------
 
 priv fn sp_relax(mut w: World) {
@@ -874,6 +957,7 @@ pub fn World.step(mut w: World, dt: f32) fails { PhysicsError } {
         sp_warm_start(mut w, h)
         sp_solve_velocities(mut w, h)
         sp_restitution(mut w, h)
+        sp_rolling(mut w)
         sp_integrate_positions(mut w, h)
         sp_relax(mut w)
         sp_update_sleep(mut w, h)

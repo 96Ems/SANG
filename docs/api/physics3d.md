@@ -60,8 +60,11 @@ collection (narrowphase dispatch with the velocity-aware speculative margin
 `0.02 + |vrel|·h` threaded to the terrain contact paths, plus speculative GJK
 hint contacts for convex-convex pairs when the manifold is empty), warm starting, 16 velocity
 iterations (alternating forward/backward sweeps, soft bias, coupled 2-axis
-friction cone), restitution pass, position integration, positional
-relaxation, sleep update, warm-start rebuild, event emission, force clear.
+friction cone), restitution pass, rolling/torsion resistance pass
+(|sp_rolling|, clamped angular impulse proportional to the accumulated
+normal impulse; no-op with the default zero coefficients), position
+integration, positional relaxation, sleep update, warm-start rebuild, event
+emission, force clear.
 
 When no body is awake (no awake dynamic, no moving kinematic), the sub-steps
 are skipped entirely: carried contacts are reclassified, the warm start is
@@ -113,11 +116,14 @@ register.
 
 ## Materials — `material.blood`
 
-`Material { friction, restitution, friction_combine, restitution_combine }`,
+`Material { friction, restitution, friction_combine, restitution_combine,
+rolling_friction, torsional_friction }` (the last two default to 0),
 `CombineRule { Average, Min, Max, Multiply }`, `Material.DEFAULT` (medium
-friction, no bounce, average). `Material.new(friction, restitution)`,
-`Material.contact(a, b)` returns the combined `ContactMaterial`;
-`clean_friction` / `clean_restitution` clamp non-finite inputs.
+friction, no bounce, average, no spin resistance). `Material.new(friction, restitution)`,
+`Material.contact(a, b)` returns the combined
+`ContactMaterial { friction, restitution, rolling, torsional }` (rolling and
+torsional combine with the friction rule); `clean_friction` /
+`clean_restitution` clamp non-finite inputs.
 
 ## Mass properties — `mass.blood`
 
@@ -171,7 +177,5 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
   AABBs of the pair overlap (empty manifold when provably separated).
 - Sphere and capsule vs `TriMesh` have no speculative margin (a fast body can
   sink one sub-step before the contact fires); heightfield pairs have one.
-- No rolling resistance: spheres on flat ground roll for a long time before
-  sleeping.
 - No joints, queries (ray/sweep/overlap), character controller, ragdoll,
   cloth or snapshots yet.

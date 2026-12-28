@@ -316,3 +316,27 @@ Date: 2026-12-28, branch `physics3d` (after merging `develop`, merge commit 4a68
   green; the pinned determinism checksum is unchanged (that world has no EPA
   pair).
 
+
+## Lot 7 — rolling resistance and torsional friction
+
+- `Material` gains `rolling_friction` and `torsional_friction` (default 0);
+  `ContactMaterial` carries the combined `rolling`/`torsional` (friction
+  combine rule). Defaults keep every existing world bit-identical (pinned
+  checksum unchanged).
+- New sub-step pass `sp_rolling` (after restitution): per contact with
+  accumulated normal impulse `ln > 0`, a clamped angular impulse
+  `min(mu * ln * r_eff, spin / k)` opposes the relative spin — rolling
+  component perpendicular to the normal, torsion component about it —
+  applied through `sp_apply_torque` (respects rotation locks, frozen bodies
+  ignored). `r_eff` = smaller lever arm of the dynamic sides. The clamp
+  stops the spin exactly: never reverses, never adds energy.
+- Proofs (rolling_tests.blood): a ball spinning at 10 rad/s on flat ground
+  with rolling 0.1 stops (< 1.5 rad/s after 5 s) while the zero-coefficient
+  control keeps pure rolling at the physical 2.857 rad/s
+  (I/(I+m r^2) * w0); a spin about the normal (never slips) is stopped by
+  torsional 0.1 while the control keeps > 5 rad/s; two zero-coefficient
+  worlds stay bit-identical. Full suite 102/102, lint unchanged (6
+  pre-existing warnings).
+- Lesson: the control threshold must respect the physics — a spinning ball
+  on flat ground settles to pure rolling at I/(I+m r^2)*w0, not at w0.
+
