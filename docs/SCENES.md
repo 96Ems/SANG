@@ -1,9 +1,9 @@
 # SANG scene format (version 1)
 
-Status: steps 1-2 of the plan (scene file, `sang` CLI, scene check with
-reversible repairs). One plain-text data file (`*.scene`), UTF-8, one entity
-per block, one value per line. Blood code stays the game logic; it loads the
-scene and finds objects by stable ids.
+Status: steps 1-2 (scene file, `sang` CLI, scene check and reversible repairs).
+One plain-text data file (`*.scene`), UTF-8, one entity per block, one value
+per line. Blood code stays game logic; it loads the scene and finds objects by
+stable ids. Humans, agents and the future editor write the same text.
 
 ## Why this grammar
 
@@ -23,40 +23,37 @@ block     := comment* kind [id] "{" line* "}" [trailing-comment]
 line      := blank | comment | property | block
 property  := key "=" value [trailing-comment]
 value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[" v ("," v)* "]"
-comment   := "#" text to end of line
 ```
 
-- **Identifiers** are `[A-Za-z_][A-Za-z0-9_-]*`, chosen by the author and
-  never regenerated. Named top-level blocks share one namespace. Dotted keys
+- **Identifiers** `[A-Za-z_][A-Za-z0-9_-]*` are author-chosen and never
+  regenerated; named top-level blocks share one namespace. Dotted keys
   (`child.property`) exist only in `overrides`.
-- **Units**: meters, degrees around +Y (`yaw`), seconds. Colors/directions are
-  linear RGB triples so engine values round-trip bit for bit.
-- **Numbers** are f32 shortest round-trip decimals (`0.0`, `1.65`, `-0.55`);
-  strings use `\n \t \r \" \\`.
+- **Units** meters, degrees around +Y (`yaw`), seconds; colors/directions are
+  linear RGB triples, numbers are f32 shortest round-trip decimals (`0.0`,
+  `1.65`); strings use `\n \t \r \" \\`.
 - **Comments** attach to the next block/property (or trail a line) and keep
-  their place. `scene_write(scene_parse(text))` is byte-identical for every
+  their place. `scene_write(scene_parse(text))` is byte-identical on every
   canonical file, comments included. CRLF and a UTF-8 BOM are accepted; the
   writer emits LF, two-space indent, one blank line between top-level blocks,
-  one final newline. Blocks keep declared order; an edit touches only its
-  block or line.
+  one final newline. Declared block order is kept; an edit touches one block.
 
 ## Block kinds
 
 | Kind | Id | Keys |
 |---|---|---|
-| `ambient`, `world` (at most 1 each) | none | `sky_color horizon_color ground_color env_intensity clear_color ambient_color ambient_intensity exposure wetness reflection_height reflections fog fog_color fog_density fog_near fog_far fog_height_base fog_height_scale shadows shadow_size bloom bloom_threshold bloom_knee bloom_intensity` (color/float/bool); `ground bounds_min bounds_max max_triangles max_lights` |
+| `ambient` / `world` (1 each) | none | ambient colors/floats/bools (`sky_color horizon_color ground_color env_intensity clear_color ambient_color ambient_intensity exposure wetness reflection_height reflections fog fog_color fog_density fog_near fog_far fog_height_base fog_height_scale shadows shadow_size bloom bloom_threshold bloom_knee bloom_intensity`); `ground bounds_min bounds_max max_triangles max_lights` |
 | `model` | yes | `path` (relative, forward slashes) |
 | `prefab` | yes | child entities (`instance light halo marker collider`), **two levels max** |
-| `instance` | yes | `model = id` or `prefab = id`; `position yaw scale clip tint`; optional `properties`, prefab-only `overrides` |
+| `instance` | yes | `model` or `prefab`; `position yaw scale clip tint`; optional `properties`, prefab-only `overrides` |
 | `group` | yes | `position yaw members = [ids]` (composes under members) |
 | `light` | yes | `type = directional\\|point\\|spot direction position color intensity range inner_angle outer_angle shadow` |
 | `camera` | yes | `projection = ortho\\|perspective eye target up half_height fov near far` |
 | `collider` | yes | `shape = box\\|sphere\\|capsule position size radius height yaw solid` |
 | `marker` | yes | `position yaw` |
-| `row` | yes | `model = id` or `prefab = id`; `from to spacing yaw` |
+| `row` | yes | `model` or `prefab`; `from to spacing yaw` |
 | `water` | yes | `level basin = id` (level in a terrain basin, never a plate/dam) |
 | `basin` | yes | `min size rim floor terrain` (depression placeholder until relief) |
-| `terrain` | yes | reserved for the relief workstream; free properties kept untouched |
+| `terrain` | yes | reserved for the relief workstream; free properties kept |
 | `halo` | yes | `position size = (half_w, half_h) color alpha seed` |
 | `exception` | yes | `rule target reason` (non-empty reason required) |
 | `properties` | none | free game properties nested in an entity |
@@ -64,21 +61,19 @@ comment   := "#" text to end of line
 ## Prefabs, overrides, rows, water
 
 Resolution is instance > prefab base (no USD inheritance or variants). An
-override names a child id and a property valid for that child; a missing
-child/property or wrong type is `prefab_override_orphan` / `invalid_property`
-and gets a one-line unset repair. `row` repeats a model or prefab along a
-segment (`from`, `to`, `spacing`, `yaw`); `scene_expand_rows` and `sang scene
-expand` replace it with ordinary `instance` blocks `<row>_1`, `<row>_2`, ...
-and generate the same plan as the rule. Water carries no footprint:
-`water flood { level = -0.4; basin = street_bed }` sits in `basin street_bed
-{ min size rim floor }`; the rule only checks the level stays strictly below
-the rim (`water_unretained` when `level >= rim`). Terrain heights come later:
-`terrain` and `basin.terrain` are reserved now.
+override names a child id and a property valid for it; missing child/property
+or wrong type is `prefab_override_orphan` / `invalid_property`, with a
+one-line unset repair. `row` repeats a model or prefab along `from`..`to` every
+`spacing` meters (`yaw`); `scene_expand_rows` and `sang scene expand` replace
+it with ordinary `instance` blocks `<row>_1`, `<row>_2`, ... and generate the
+same plan. Water carries no footprint: `water flood { level = -0.4; basin =
+street_bed }` sits in `basin street_bed { min size rim floor }`; only the
+level below the rim is checked (`water_unretained` when `level >= rim`).
+Terrain heights arrive later: `terrain` and `basin.terrain` are reserved.
 
-## Complete street example (extract; full file `examples/street/street.scene`)
+## Street example (extract; full file `examples/street/street.scene`)
 
 ```
-# Night street — SANG example scene
 format 1
 
 ambient {
@@ -94,13 +89,6 @@ ambient {
   bloom_threshold = 1.12
   bloom_knee = 0.4
   bloom_intensity = 0.44
-}
-world {
-  ground = 0.0
-  bounds_min = (-24.0, -1.0, -16.0)
-  bounds_max = (24.0, 24.0, 16.0)
-  max_triangles = 100000.0
-  max_lights = 16.0
 }
 model tower {
   path = "../../assets/models/bld_tower.glb"
@@ -155,11 +143,12 @@ exception ac_wall_mount {
 }
 ```
 
-(The file has the other models, instances, lights, halos, a collider and
-exceptions for the two far culling probes.) The street example loads this file
-for models, instances, lights, camera and halos; animation stays in Blood.
+(The full file also has the other models, instances, lights, halos, a collider,
+world limits and exceptions for two far culling probes.) The street example
+loads this file for models, instances, lights, camera and halos; animation
+stays in Blood.
 
-## Check rules, levels and reversible repairs
+## Rules, levels and reversible repairs
 
 `error`: `syntax`, `format_version`, `duplicate_id`, `unknown_reference`,
 `model_missing`, `model_invalid`, `clip_missing`, `invalid_property`,
@@ -169,19 +158,18 @@ for models, instances, lights, camera and halos; animation stays in Blood.
 `light_without_fixture`, `suspicious_scale`, `outside_world`,
 `triangle_budget`, `light_budget`.
 
-Every finding has a stable rule, severity, `file:line:col`, target id, cause
-and remedy. `exception <id> { rule target reason }` suppresses one finding for
-that id; a missing reason, unknown rule or unknown target is
-`invalid_exception`. Safe repairs are `SceneOp` batches from the same
-reversible edit vocabulary as `scene edit`: floating/sunk -> move to ground,
-overlap -> shortest X/Z separation, missing clip -> unset clip, orphan halo ->
-remove, light without fixture -> add halo, water over rim -> lower level,
-suspect scale -> 1.0, outside world -> clamp, orphan override -> unset.
-`sang scene check --fix --dry-run` shows them; `--fix` applies one
-`SceneHistory` batch, whose undo restores the original canonical file byte for
-byte. Missing models, budgets and structural errors have no automatic repair.
-`examples/scenes/broken/` holds 20 small broken scenes (one expected rule per
-file, all detected); `examples/street/street.scene` has zero findings.
+Each finding has rule, severity, `file:line:col`, target id, cause, remedy.
+`exception <id> { rule target reason }` suppresses one finding for an id (or
+`scene`); a missing reason, unknown rule or target is `invalid_exception`.
+Safe repairs are reversible `SceneOp` batches shared with `scene edit`:
+floating/sunk -> move to ground, overlap -> shortest X/Z separation, missing
+clip -> unset clip, orphan halo -> remove, light without fixture -> add halo,
+water over rim -> lower level, suspect scale -> 1.0, outside world -> clamp,
+orphan override -> unset. `sang scene check --fix --dry-run` shows them;
+`--fix` applies one `SceneHistory` batch whose undo restores the original
+canonical file byte for byte. Missing models, budgets and structural errors
+have no automatic repair. `examples/scenes/broken/` holds 20 small broken
+scenes (all detected); `examples/street/street.scene` has zero findings.
 
 ## Hooks for later steps (not implemented)
 
