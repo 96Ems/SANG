@@ -65,12 +65,30 @@ file and see the same image.
 - **Transparent effects** (`gpu_fx.blood`): ground decals (optionally tilted
   onto a slope with `slope_x`/`slope_z`), occlusion cutout, X-ray silhouettes.
 - **Textures** (`glb_texture.blood`, `gpu_tex.blood`): embedded GLB baseColor
-  textures (PNG/JPEG, full mipmaps, sRGB, real UVs). Other texture maps are
-  not supported yet.
+  textures (PNG/JPEG, full mipmaps, sRGB, real UVs) and tangent-space normal
+  maps on the textured model path (linear data, real UV tangents,
+  renormalized mips and Toksvig roughness). Other texture maps are not
+  supported yet.
 - **Asynchronous loading** (`resources.blood`): one worker reads and decodes,
   uploads are spread over frames within a byte budget.
 - **Headless PNG**: software rasterizer and PNG encoder for deterministic
   offscreen captures.
+
+### Normal-map proof
+
+`examples/normal_map` contains an armoured science-fiction door with a
+51,234-triangle detailed mesh and a 66-triangle UV cage. A reproducible Blood
+script bakes the detailed mesh into a 1024px orthographic normal map, then
+renders light/mapped/detailed triplets in HDR with PCF shadows, painted metal,
+a grazing key light and cyan/magenta neon lighting.
+
+![Armoured door rendered with its baked normal map](docs/images/normal-map-door.png)
+
+```sh
+./scripts/blood build normal_map.main --release -o out/normal-map
+mkdir -p out/normalmaps
+env -u LD_LIBRARY_PATH ./out/normal-map --out out/normalmaps --size 1024 --width 800 --height 800
+```
 
 ### Animation
 - **glTF 2.0 loader** (`glb.blood`): pure Blood, CPU-only. All clips,
@@ -283,7 +301,9 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - Physics is visual only (debris, corpses). There are no joints, stacking or
   general rigid bodies yet.
-- Only base color textures are sampled; normal maps are not supported yet.
+- Normal maps are sampled on the textured model path only. The merged R1
+  path, cutout passes and staged resource loader do not carry them yet;
+  other texture maps remain unsupported.
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
 - The software rasterizer is a fallback for headless captures.

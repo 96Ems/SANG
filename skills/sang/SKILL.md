@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -272,6 +272,57 @@ linear space, `RGBA8UnormSrgb`) with real `TEXCOORD_0` UVs.
 sang.gpu_set_textures_enabled(true)                 // default false
 ```
 
+## Normal map tangents
+
+```blood
+// Deterministic per-vertex tangent frames (xyz + handedness w) for normal
+// mapping, from positions, normals, UVs and indices (glTF conventions,
+// OpenGL +Y up). Degenerate vertices get a finite fallback, never NaN.
+let tangents = sang.compute_mesh_tangents(positions, normals, uvs, indices)
+let b = sang.tangent_bitangent(n, tangents[i])
+let wn = sang.tangent_normal_to_world(map_n, tangents[i], n)
+let fb = sang.tangent_fallback_for_normal(n)
+```
+
+- Corner-angle weighting like MikkTSpace, Gram-Schmidt orthogonalized
+  against the normal, handedness from the accumulated bitangent; mirrored
+  UVs flip `w` and keep the same world bitangent (relief not inverted).
+- A flat map `(0, 0, 1)` returns the normal exactly.
+- GPU stream (2b): the builders carry it in `GpuModelData.tangents`,
+  stored apart by `gpu_model_add` and bound by `need_model` as group(1)
+  binding 4 (shared 1-vec4 dummy without a map); `vs_main` skins it like
+  the normal and flips `w` when `determinant(model) < 0`.
+- Sampling (2c): `gpu_model_bind_textures` also maps each material
+  normalTexture into the shared slot pool; the textured model shaders
+  (direct `fs_main_tex`, deferred `fs_gbuffer_tex`) build the TBN and apply
+  the Toksvig roughness from the map alpha. Slot NONE = unchanged path.
+  Debug: `gpu_debug_read_tangent`, `gpu_debug_read_normal_params`.
+- Full page: `docs/api/normal-maps.md`. Prior art: the MIT-licensed
+  Fletch engine (c) 2026 Jonathan Peris.
+
+## Normal map textures
+
+```blood
+// Normal maps are linear DATA, never sRGB: level 0 keeps the authored RGB
+// bytes, mips are renormalized in normal space and the detail lost by
+// filtering rides in alpha as the Toksvig factor (tex_normal.blood).
+let id = sang.gpu_upload_normal_texture(png_bytes, sang.GPU_TEX_FMT_PNG, sampler)
+let info = sang.gpu_tex_info(id)                         // info.normal == 1
+let r = sang.normal_toksvig_roughness(0.5f32, 0.8f32)     // lost detail -> rougher
+```
+
+- Chain builders: `sang.gpu_tex_normal_chain(image)`, `sang.gpu_tex_normal_mip(src, w, h)`;
+  the renderer creates the texture `RGBA8Unorm` (flag `normal` on `GpuTexture`
+  and `GpuTexInfo`), never `RGBA8UnormSrgb`.
+- Full page: `docs/api/normal-maps.md`. The textured model
+  shaders sample the map with the TBN frame; merged R1, cutout passes and the
+  staged resource loader remain explicit limits.
+- Reproducible proof: `examples/normal_map/door_bake.blood` bakes the
+  detailed door mesh with an orthographic z-buffer, and
+  `examples/normal_map/door_render.blood` renders the 66-triangle
+  mapped cage against the 51,234-triangle detailed mesh in HDR with shadows
+  and neon light. Use `--bake-only` to regenerate only the PNG.
+
 ## Procedural audio and mixer
 
 `audio.blood` provides synthesized sound effects, a 32-voice mixer with
@@ -430,8 +481,9 @@ let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
 - Write portable code: `save_location` for user files, never a hard-coded
   `~/.local`; named actions instead of raw key codes.
 - Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
-- Not supported yet anywhere: normal maps, joints and stacking rigid bodies,
-  macOS.
+- Not supported yet anywhere: joints and stacking rigid bodies, macOS.
+  Normal maps are limited to the textured model path, not merged R1, cutout
+  passes or staged loading.
 
 ## Build and test commands
 

@@ -1,0 +1,241 @@
+# Normal Map Tangents
+
+Deterministic per-vertex tangent frames for normal mapping, computed from
+positions, normals and UVs, plus the tangent-space to world transform used
+when shading. Conventions follow glTF: OpenGL normal maps (+Y up in texture
+space) and a handedness sign in `w`.
+
+## Functions — `tangent.blood`
+
+| Item | Signature |
+|---|---|
+| `compute_mesh_tangents` | `(positions: [math.Vec3], normals: [math.Vec3], uvs: [math.Vec2], indices: [u32]) -> Vec<math.Vec4>` — per-vertex frame `xyz` + `w = +/-1` |
+| `tangent_fallback_for_normal` | `(n: math.Vec3) -> math.Vec4` — deterministic orthonormal frame for a vertex with no usable UV triangle; always finite, `w = +1` |
+| `tangent_bitangent` | `(n: math.Vec3, t: math.Vec4) -> math.Vec3` — world bitangent `cross(n, t) * w` |
+| `tangent_normal_to_world` | `(map_n: math.Vec3, t: math.Vec4, n: math.Vec3) -> math.Vec3` — tangent-space normal to world space; a flat map `(0, 0, 1)` returns `n` exactly |
+
+## Computation
+
+Per triangle, the tangent and bitangent directions carry the `sign(denom)`
+factor of the UV determinant and are never divided by the UV area, so small
+UV triangles cannot blow up. Directions are accumulated per vertex weighted
+by the corner angle (the MikkTSpace default weighting), then Gram-Schmidt
+orthogonalized against the vertex normal; the handedness `w` is the sign of
+`dot(cross(n, t), accumulated_bitangent)`.
+
+Degenerate triangles (zero geometric area, zero or non-finite UV
+denominator, non-finite directions) are skipped. A vertex with no usable
+triangle gets `tangent_fallback_for_normal`: a deterministic reference-axis
+frame (X unless the normal is near X, then Z), always finite, never NaN.
+Inputs shorter than the position count are clamped; out-of-range indices
+are skipped.
+
+## MikkTSpace alignment and deviations
+
+- Aligned: sign-only UV determinant factor, corner-angle weighting,
+  Gram-Schmidt orthogonalization, handedness from the accumulated
+  bitangent.
+- Deviation: no hard-edge splitting by a smoothing-angle threshold.
+  glTF assets already split vertices at UV seams, and each vertex keeps
+  its own normal.
+- Deviation: mirrored UVs are resolved through the accumulated bitangent
+  sign (`w`) instead of splitting vertices; a mirrored region flips `w`
+  and keeps the same world bitangent, so relief is not inverted.
+- Deviation: degenerate vertices use the deterministic reference-axis
+  fallback described above instead of an arbitrary orthogonal basis.
+
+## Prior art
+
+Studied read-only, no code copied: the MIT-licensed Fletch engine,
+(c) 2026 Jonathan Peris — `pkg/fletch_3d/render3d.blood`
+(`compute_mesh_tangents`, `fallback_tangent_for_normal`),
+`pkg/fletch_3d/anim.blood` (`skin_tangents_into`),
+`pkg/fletch_2d/textures.blood` (`image_height_to_normal`), and its
+`docs/ADVERSARIAL-REVIEW-M86.md` axis A3 (mixed batches dropping
+tangents, handedness under negative scale, NaN guards, seam splitting).
+MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
+
+## glTF reading (current increment)
+
+- `normalTexture` is parsed on the rigged and legacy textured paths: `index`,
+  `texCoord` (only set 0, otherwise `UnsupportedTexcoordSet`) and
+  `scale` (default 1, must be finite) are stored on `GlbMaterial`
+  (`normal_texture`, `normal_texcoord`, `normal_scale`).
+- The `TANGENT` attribute (VEC4) is read when present: F32 components
+  only (signed normalized byte/short tangents are not supported, a
+  documented deviation), count must match the vertex count, components
+  must be finite. File tangents are Gram-Schmidt orthogonalized against
+  the normal, normalized, and the handedness sign is kept in `w`
+  (any negative `w` becomes -1, the rest +1); a tangent parallel to
+  the normal falls back to `tangent_fallback_for_normal` with the
+  file's `w` sign.
+- Without `TANGENT`, tangents are computed with
+  `compute_mesh_tangents` from positions, normals and TEXCOORD_0.
+- Zero cost without a normal map: the tangent stream is read or computed
+  only when the material carries a `normalTexture`; otherwise it
+  stays empty.
+- Boundaries until the rendering increment lands: the parsed normal map
+  is stored but never sampled; the static scene path still refuses all
+  textures, the historical rigged mode still refuses any texture, and
+  `occlusionTexture` / `emissiveTexture` /
+  `metallicRoughnessTexture` remain refused with
+  `UnsupportedTexture`.
+
+- The model-level stream `GpuModelData.tangents` is filled by
+  `gpu_model_build_impl` (rigged) and `gpu_model_build_legacy_impl`
+  (legacy) only when the primitives carry a full tangent stream
+  (fallback frames keep it parallel to the vertices otherwise);
+  unmapped models keep an empty stream.
+
+## Normal map textures — `tex_normal.blood`
+
+A normal map stores directions, not light: it is sampled as **linear data,
+never sRGB**. The color path (`tex_image.blood`) keeps sRGB bytes and the
+renderer creates `RGBA8UnormSrgb` textures so the hardware applies the sRGB
+transfer at sampling; a normal map bypasses both.
+
+| Item | Signature |
+|---|---|
+| `gpu_tex_normal_chain` | `(move img: GpuTexImage) -> Vec<u8>` — complete packed chain, level 0 first |
+| `gpu_tex_normal_mip` | `(src: [u8], src_w: u64, src_h: u64) -> Result<Vec<u8>, u64>` — one level from its parent |
+| `normal_toksvig_roughness` | `(roughness: f32, filtered_len: f32) -> f32` — Toksvig roughness transfer |
+| `gpu_upload_normal_texture` | `(bytes: [u8], declared_format: u64, sampler: GlbSamplerInfo) -> u64` — upload flagged as linear data (`gpu_tex.blood`) |
+
+- **Level 0** keeps the authored RGB **byte-identical** (no sRGB decode, no
+  re-encode); its alpha is stamped with the clamped length of the authored
+  normal (255 for a well-formed unit normal). glTF assigns no meaning to
+  `normalTexture.alpha`, so repurposing alpha is spec-safe.
+- **Levels >= 1** are box-filtered in **normal space** (decode byte ->
+  [-1,1], 2x2 average, clamped edges) and **renormalized to unit length**,
+  then re-encoded half-up: a minified normal stays a direction instead of
+  shrinking toward zero. A filtered length below `NORMAL_EPSILON` (1e-4)
+  falls back to the flat normal `(128,128,255)` with alpha 0: deterministic,
+  never NaN.
+- **Toksvig factor in alpha**: each texel of each level carries in alpha the
+  length of its filtered normal *before* renormalization (1 = no detail lost,
+  0 = fully cancelled). `normal_toksvig_roughness(r, l)` transfers that lost
+  detail into roughness against specular shimmer:
+  `min(1, sqrt(r^2 + max(0, 1 - l^2)))` — identity at `l = 1` (a flat map
+  changes nothing), fully rough at `l = 0`. The WGSL shaders of the
+  rendering increment mirror this function: sample rgb + alpha, renormalize
+  rgb, `r_eff = normal_toksvig_roughness(r, alpha)`.
+- **Upload**: `gpu_upload_normal_texture` shares the slot lifecycle of
+  `gpu_upload_texture` but builds the normal chain and stamps the `normal`
+  flag on `GpuTexture` / `GpuStagedTexture` / `GpuTexInfo`; the renderer
+  creates the GPU texture `RGBA8Unorm` (`GPU_FMT_RGBA8`) instead of
+  `RGBA8UnormSrgb`. The textured model shaders sample it with the TBN frame;
+  merged R1, cutout passes and staged loading remain unsupported.
+- **Memory (measured by `tex_normal_tests.blood`)**: the chain layout is the
+  color one — RGBA8, full chain, about `4/3 x w x h x 4` bytes; the Toksvig
+  factor rides in the existing alpha, so a normal map costs exactly what a
+  color map of the same size costs, on CPU (kept copy) and GPU (uploaded
+  levels) alike:
+
+  | Size | Levels | Chain bytes | MiB (one copy) |
+  |---|---|---|---|
+  | 512x512 | 10 | 1,398,100 | 1.33 |
+  | 1024x1024 | 11 | 5,592,404 | 5.33 |
+  | 2048x2048 | 12 | 22,369,620 | 21.33 |
+  | 4096x4096 | 13 | 89,478,484 | 85.33 (formula) |
+
+  CPU copy + GPU copy = 2x the table. On the reference GTX 960 (2-4 GB),
+  sixteen 1024x1024 normal maps cost about 171 MiB total (< 9% of 2 GB);
+  `g.stats.bytes_static` accounts the uploaded levels like any texture.
+- **Approximations, documented**: each level filters its *renormalized*
+  parent, so the Toksvig factor compounds approximately down the chain;
+  hardware bilinear inside a level averages the stamped alphas (a Jensen
+  gap, second order); level-0 alpha overwrites the authored alpha.
+
+## GPU tangent stream (2b)
+
+- `GpuModelData.tangents` (filled by the rigged and legacy builders
+  only when a primitive carries a normal map) is stored by
+  `gpu_model_add` in its own host array (`GpuModel.a_tangents`, one
+  `vec4` per vertex, length validated against the vertex count) and
+  uploaded once by `need_model` into a separate storage buffer, bound
+  as group(1) binding 4 of the model layout. Models without a stream
+  bind a shared 1-vec4 dummy (`GpuSkinning.tangents_dummy`, the R6
+  white-texel precedent): zero per-model cost, and `g.stats.bytes_static`
+  accounts the uploaded stream.
+- `vs_main` reads `tangents[min(vertex_index, arrayLength - 1)]` (the
+  clamp makes the dummy read index 0), skins the tangent through the
+  same four joint influences as the normal (rotation part only),
+  transforms it by the linear part of `instance.model`, renormalizes,
+  and outputs it at `@location(8)` with the handedness `w` flat at
+  `@location(9)`, flipped when `determinant(instance.model) < 0`
+  (mirroring model matrices). The compute skinning path passes a
+  constant tangent and outputs none.
+- `gpu_debug_read_tangent(model_id, i)` reads the stored frame back
+  without GPU, proving the stream Blood/C/WGSL.
+- The merged static path (`GpuVertex`, `WGSL_R1_*`) is unchanged:
+  `scene_reject_textures` still refuses textures there, and the staged
+  resource loader does not carry tangents yet (follow-up with hot
+  reload).
+
+## Normal map sampling (2c)
+
+- `gpu_model_bind_textures` maps each material normalTexture into the
+  SAME slot pool as the base color (dedup included): `mat_normal_slots[m]`
+  is the slot or `GPU_TEX_SLOT_NONE`. One texture shared by base color and
+  normal reuses one slot; the 8-slot pool overflow stays an explicit
+  `TooManyModelTextures` error.
+- The texture bind group gains binding 18: per-material normal params
+  (slot + scale bits, 4 u32 per material), stored by `gpu_model_add` in
+  `GpuModel.a_normals` only when a material samples a map; groups without
+  maps bind a shared NONE buffer (`GpuTexturing.none_normals`).
+- `apply_normal_map` (WGSL_TEX_SAMPLE) builds the TBN from the
+  interpolated tangent (re-orthogonalized against the normal) and the flat
+  handedness `w`, decodes the map (`rgb * 2 - 1`, scale on the tangent-space
+  XY only, renormalized) and returns the perturbed normal plus the Toksvig
+  roughness `min(1, sqrt(r^2 + max(0, 1 - alpha^2)))` — the WGSL mirror of
+  `normal_toksvig_roughness`. Slot NONE returns the inputs unchanged.
+- Wired in the model path only: `fs_main_tex` (direct) and `fs_gbuffer_tex`
+  (HDR deferred G-buffer) of WGSL_SKIN_RENDER_TEX_FS — rigid, instanced and
+  animated models alike. The merged R1 path and the cutout passes are
+  unchanged; the historical static load (glb_load_scene) stays pre-R6.
+- `gpu_debug_read_normal_params(model_id)` reads the stored params back
+  without GPU.
+
+## Status
+
+Done: tangent math (`tangent.blood`), glTF reading on the rigged and
+legacy textured paths (`glb.blood`), the model-level tangent
+stream (`gpu_skin.blood`), normal-map textures as linear data
+(`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
+`gpu_upload_normal_texture`), GPU tangent streaming, TBN sampling,
+byte-identical no-map proofs, image proofs and the `examples/normal_map`
+armoured-door demonstration. Next increments are `metallicRoughnessTexture`,
+`occlusionTexture` and `emissiveTexture`. Unhandled texture maps stay
+refused with a clear error. Normal maps remain limited to the textured model
+path; merged R1, cutout passes and staged loading do not carry them yet.
+
+## Visual proofs
+
+### Armoured door (current)
+
+- `door_mesh.blood` builds a real 51,234-triangle detailed front with
+  recessed plates, rivets, grooves, a six-slat vent and beveled borders, and
+  a 66-triangle light cage with the same UV layout and shared shell/neon.
+- `door_bake.blood` rasterizes the detailed triangles in UV space with
+  an orthographic z-buffer. It reads positions and normals from that mesh and
+  writes a deterministic 1024px PNG; `--bake-only` reproduces the map
+  without opening a GPU window.
+- `door_render.blood` uses SANG HDR, PCF directional shadows, painted
+  metal, a grazing key light, cyan/magenta neon and bloom. It captures three
+  rows: key left, key right and a rivet close-up, each with light/mapped/
+  detailed columns.
+- The inspected board is `~/Work/blood-tmp/normalmaps/comparaison.png`,
+  2448x2640 pixels, with triangle counts written in every cell. At first
+  glance the mapped middle column reads as the detailed right column, not as
+  the flat left column, in all three rows.
+- Normalized ImageMagick RMSE for unmapped/detailed versus mapped/detailed:
+  row 1 `0.09290` versus `0.05240`, row 2 `0.09599` versus
+  `0.04261`, row 3 `0.07429` versus `0.01677`. The mapped image is
+  closer to the detailed image on every row.
+- The public example image is `docs/images/normal-map-door.png`.
+
+### Legacy grid proof
+
+The `--grid` mode retains the earlier eight captures for mirrored UVs,
+rotation, negative scale and flat-map pixel identity. Reference scenes without
+normal maps remain covered by `scripts/reference-hashes`.

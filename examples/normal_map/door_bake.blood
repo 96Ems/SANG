@@ -1,0 +1,107 @@
+namespace normal_map
+
+// Orthographic front-face bake. The light cage is planar with UV axes +X/+Y
+// and normal +Z, so its tangent frame is constant. Each detailed triangle is
+// rasterized in UV space with a z-buffer; the winning interpolated mesh normal
+// is encoded in that fixed tangent frame. No height function is evaluated here:
+// the pixels come exclusively from door_detailed_mesh's positions and normals.
+
+fn door_min3(a: f32, b: f32, c: f32) -> f32 {
+    std.f32.min(a, std.f32.min(b, c))
+}
+
+fn door_max3(a: f32, b: f32, c: f32) -> f32 {
+    std.f32.max(a, std.f32.max(b, c))
+}
+
+fn door_normal_byte(v: f32) -> u8 {
+    std.f32.round(std.f32.clamp(v * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+}
+
+fn door_bake_rgb(mesh: DoorMesh, size: u64) -> Vec<u8> {
+    let total = size * size
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(total * 3u64)
+    for _ in 0..total {
+        pixels.push(128u8)
+        pixels.push(128u8)
+        pixels.push(255u8)
+    }
+    if size == 0u64 { return pixels }
+    let depth: Vec<f32> = Vec.filled(total, -1000000.0f32)
+    let sf = size.to_f32()
+    let ki = 0u64
+    while ki + 2u64 < mesh.front_index_count {
+        let i0 = mesh.indices[ki].to_u64()
+        let i1 = mesh.indices[ki + 1u64].to_u64()
+        let i2 = mesh.indices[ki + 2u64].to_u64()
+        ki += 3u64
+        let uv0 = mesh.uvs[i0]
+        let uv1 = mesh.uvs[i1]
+        let uv2 = mesh.uvs[i2]
+        let x0 = uv0.x * sf
+        let y0 = uv0.y * sf
+        let x1 = uv1.x * sf
+        let y1 = uv1.y * sf
+        let x2 = uv2.x * sf
+        let y2 = uv2.y * sf
+        let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if std.f32.abs(denom) <= 0.0000001f32 { continue }
+        let min_xf = std.f32.max(0.0f32, std.f32.floor(door_min3(x0, x1, x2)))
+        let max_xf = std.f32.min(sf - 1.0f32, std.f32.ceil(door_max3(x0, x1, x2)))
+        let min_yf = std.f32.max(0.0f32, std.f32.floor(door_min3(y0, y1, y2)))
+        let max_yf = std.f32.min(sf - 1.0f32, std.f32.ceil(door_max3(y0, y1, y2)))
+        if min_xf > max_xf || min_yf > max_yf { continue }
+        let min_x = min_xf.to_u64()
+        let max_x = max_xf.to_u64()
+        let min_y = min_yf.to_u64()
+        let max_y = max_yf.to_u64()
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let n0 = mesh.normals[i0]
+        let n1 = mesh.normals[i1]
+        let n2 = mesh.normals[i2]
+        let py = min_y
+        while py <= max_y {
+            let px = min_x
+            while px <= max_x {
+                let sx = px.to_f32() + 0.5f32
+                let sy = py.to_f32() + 0.5f32
+                let w0 = ((y1 - y2) * (sx - x2) + (x2 - x1) * (sy - y2)) / denom
+                let w1 = ((y2 - y0) * (sx - x2) + (x0 - x2) * (sy - y2)) / denom
+                let w2 = 1.0f32 - w0 - w1
+                if w0 >= -0.00001f32 && w1 >= -0.00001f32 && w2 >= -0.00001f32 {
+                    let z = w0 * p0.z + w1 * p1.z + w2 * p2.z
+                    let at = py * size + px
+                    if z > depth[at] {
+                        depth[at] = z
+                        let nx = w0 * n0.x + w1 * n1.x + w2 * n2.x
+                        let ny = w0 * n0.y + w1 * n1.y + w2 * n2.y
+                        let nz = w0 * n0.z + w1 * n1.z + w2 * n2.z
+                        let nl = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                        let inv = if nl > 0.0000001f32 { 1.0f32 / nl } else { 0.0f32 }
+                        let ux = if inv > 0.0f32 { nx * inv } else { 0.0f32 }
+                        let uy = if inv > 0.0f32 { ny * inv } else { 0.0f32 }
+                        let uz = if inv > 0.0f32 { nz * inv } else { 1.0f32 }
+                        let o = at * 3u64
+                        pixels[o] = door_normal_byte(ux)
+                        pixels[o + 1u64] = door_normal_byte(uy)
+                        pixels[o + 2u64] = door_normal_byte(uz)
+                    }
+                }
+                px += 1u64
+            }
+            py += 1u64
+        }
+    }
+    pixels
+}
+
+// Reproducible Blood entry for the authored map. The caller can invoke this
+// from the example CLI; no Python generator or external mesh is involved.
+fn door_write_map(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mesh = door_detailed_mesh(DOOR_DETAILED_GRID)
+    let pixels = door_bake_rgb(mesh, size)
+    let png = sang.encode_png_rgb(size, size, pixels.view_of())
+    std.sys.Fs.write(path, png)?
+}

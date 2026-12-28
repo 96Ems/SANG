@@ -312,6 +312,10 @@ pub struct GlbMeshData {
     /// references it'.
     pub has_base_color_texture: bool
     pub uvs: Vec<f32> = []
+    /// Normal-maps reading increment: per-vertex tangent frames (xyz + w),
+    /// read from TANGENT or computed; EMPTY when the material carries no
+    /// normalTexture (zero cost for unmapped models).
+    pub tangents: Vec<math.Vec4> = []
 }
 
 /// Loaded model: hierarchy, skin 0, mesh 0 (single primitive) and all
@@ -1071,6 +1075,100 @@ fn vec3s_from_flat(flat: Vec<f32>, field: str) -> Vec<math.Vec3> fails { GlbErro
     out
 }
 
+/// Small vector helpers for tangent sanitization (file-local).
+priv fn gx_dot(a: math.Vec3, b: math.Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn gx_sub(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn gx_scale(a: math.Vec3, s: f32) -> math.Vec3 {
+    math.Vec3.new(a.x * s, a.y * s, a.z * s)
+}
+
+priv fn gx_len(a: math.Vec3) -> f32 {
+    std.f32.sqrt(gx_dot(a, a))
+}
+
+priv fn gx_unit(n: math.Vec3) -> math.Vec3 {
+    let l = gx_len(n)
+    if std.f32.is_finite(l) && l > 0.00000001f32 {
+        gx_scale(n, 1.0f32 / l)
+    } else {
+        math.Vec3.Y
+    }
+}
+
+/// Sanitize file-provided TANGENT vectors (4 floats per vertex): finite
+/// check, Gram-Schmidt orthogonalization against the vertex normal, and
+/// the handedness sign kept in w (any negative w becomes -1, the rest +1).
+/// A tangent parallel to the normal (degenerate after orthogonalization)
+/// falls back to tangent_fallback_for_normal with the file's w sign.
+/// Non-finite components fail with BadFieldType, never silently NaN.
+priv fn sanitize_file_tangents(flat: [f32], normals: [math.Vec3]) -> Vec<math.Vec4> fails { GlbError } {
+    let n = flat.len() / 4u64
+    let out: Vec<math.Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let x = flat[i * 4u64]
+        let y = flat[i * 4u64 + 1u64]
+        let z = flat[i * 4u64 + 2u64]
+        let w = flat[i * 4u64 + 3u64]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) || !std.f32.is_finite(w) {
+            fail .BadFieldType { field: "TANGENT" }
+        }
+        let normal = if i < normals.len() { gx_unit(normals[i]) } else { math.Vec3.Y }
+        let t = math.Vec3.new(x, y, z)
+        let ortho = gx_sub(t, gx_scale(normal, gx_dot(normal, t)))
+        let ol = gx_len(ortho)
+        let ws = if w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        if std.f32.is_finite(ol) && ol > 0.00000001f32 {
+            out.push(gx_scale(ortho, 1.0f32 / ol).extend(ws))
+        } else {
+            let fb = tangent_fallback_for_normal(normal)
+            out.push(math.Vec3.new(fb.x, fb.y, fb.z).extend(ws))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Read the TANGENT attribute of a primitive (VEC4, F32 components only,
+/// signed normalized byte/short tangents are NOT supported, deviation
+/// documented in docs/api/normal-maps.md) and sanitize them; when the
+/// attribute is absent, compute deterministic tangents from positions,
+/// normals and UVs with compute_mesh_tangents. The uvs argument is the
+/// flattened TEXCOORD_0 (empty when absent): vertices without UVs then
+/// get the finite fallback.
+priv fn read_tangents_at(root: std.json.DocNode, bin: [u8], attrs: std.json.DocNode, vertex_count: u64, positions: [math.Vec3], normals: [math.Vec3], uvs: [f32], indices: [u32]) -> Vec<math.Vec4> fails { GlbError } {
+    match attrs.get("TANGENT") {
+        .Some(_) => {
+            let tan_acc = json_u64_field(attrs, "TANGENT")?
+            let tan_view = accessor_view_at(root, bin, tan_acc)?
+            if tan_view.components != 4u64 { fail .BadFieldType { field: "TANGENT" } }
+            if tan_view.count != vertex_count { fail .BadFieldType { field: "TANGENT" } }
+            match tan_view.component {
+                .F32 => {},
+                _ => fail .BadFieldType { field: "TANGENT" },
+            }
+            sanitize_file_tangents(read_f32s_at(root, bin, tan_acc)?, normals)?
+        },
+        .None => {
+            let uv_vec: Vec<math.Vec2> = Vec.with_capacity(vertex_count)
+            let pairs = uvs.len() / 2u64
+            let limit = if pairs < vertex_count { pairs } else { vertex_count }
+            let i = 0u64
+            while i < limit {
+                uv_vec.push(math.Vec2.new(uvs[i * 2u64], uvs[i * 2u64 + 1u64]))
+                i += 1u64
+            }
+            compute_mesh_tangents(positions, normals, uv_vec, indices)
+        },
+    }
+}
+
 /// R6: read the TEXCOORD_0 attribute of a primitive as flattened floats
 /// (2 per vertex: [u0, v0, u1, v1, ...]). Returns an EMPTY Vec if the attribute
 /// is absent — NO fake UV is generated (the textured builder will fail
@@ -1395,6 +1493,12 @@ priv fn glb_load_model_impl(file: GlbFile, textured: bool) -> GlbModel fails { G
     // ignored signaled — see legacy_material. N2: the validation of the
     // baseColorTexture only happens in textured mode.
     let mat = legacy_material(root, prim, textured)?
+    // Normal-maps reading increment: tangents read (TANGENT) or computed
+    // ONLY when the material carries a normalTexture (empty otherwise).
+    let tangents: Vec<math.Vec4> = []
+    if mat.0.normal_texture != GLB_TEXTURE_NONE {
+        tangents = read_tangents_at(root, bin, attrs, vertex_count, positions, normals, uvs, indices)?
+    }
     GlbModel {
         info,
         nodes,
@@ -1416,6 +1520,7 @@ priv fn glb_load_model_impl(file: GlbFile, textured: bool) -> GlbModel fails { G
             material: mat.0,
             has_base_color_texture: mat.1,
             uvs,
+            tangents,
         },
     }
 }
@@ -1465,6 +1570,12 @@ pub struct GlbMaterial {
     pub double_sided: bool
     pub base_color_texture: u64 = GLB_TEXTURE_NONE
     pub base_color_texcoord: u64 = 0u64
+    /// Normal map glTF texture index (GLB_TEXTURE_NONE when absent), with
+    /// its texCoord set and scale. Parsed and stored by the normal-maps
+    /// reading increment; never sampled until the rendering increment.
+    pub normal_texture: u64 = GLB_TEXTURE_NONE
+    pub normal_texcoord: u64 = 0u64
+    pub normal_scale: f32 = 1.0f32
 }
 
 /// A static primitive whose positions and normals are already in space
@@ -1479,6 +1590,10 @@ pub struct GlbScenePrimitive {
     pub normals_generated: bool
     /// R6: flattened TEXCOORD_0 (2 floats/vertex); EMPTY if absent.
     pub uvs: Vec<f32> = []
+    /// Rendering increment (2c): per-vertex tangent frames, EMPTY in the
+    /// historical static load (glb_load_scene stays pre-R6); carried by
+    /// textured static scenes into gpu_model_build_static.
+    pub tangents: Vec<math.Vec4> = []
 }
 
 /// Complete static scene: all mesh nodes and all their primitives.
@@ -1603,13 +1718,37 @@ priv fn parse_base_color_texture(pbr: std.json.DocNode, move out: GlbMaterial) -
     out
 }
 
+/// Normal map of the RIGGED textured path (normal-maps reading increment):
+/// normalTexture is PARSED (index + texCoord == 0 validated + finite scale)
+/// and stored on the material. It is NOT sampled yet, the rendering
+/// increment wires it; until then a material carrying a normal map loads
+/// and renders exactly as without one. occlusionTexture, emissiveTexture
+/// and metallicRoughnessTexture remain refused with UnsupportedTexture.
+priv fn parse_normal_texture(material: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
+    match material.get("normalTexture") {
+        .Some(nt) => {
+            let tex_index = json_u64_field(nt, "index")?
+            let texcoord = json_opt_u64_field(nt, "texCoord", 0u64)?
+            if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
+            let scale = scene_f32_field(nt, "scale", 1.0f32)?
+            if !std.f32.is_finite(scale) { fail .BadFieldType { field: "normalTexture.scale" } }
+            out.normal_texture = tex_index
+            out.normal_texcoord = texcoord
+            out.normal_scale = scale
+        },
+        .None => {},
+    }
+    out
+}
+
+
 /// Material of the multi-primitive RIGGED path (load_rigged_primitive, R6 lot).
 /// Same factors as scene_material, BUT the baseColorTexture is PARSED
 /// (index + texCoord validated) instead of being refused: the R6 textured path
-/// samples it for real. The OTHER PBR maps (normalTexture, occlusionTexture,
-/// emissiveTexture, metallicRoughnessTexture) remain explicitly refused
-/// with UnsupportedTexture — they are NOT delivered by R6 (baseColor
-/// only), no pseudo-normal is claimed. The STATIC path
+/// samples it for real. normalTexture is PARSED and stored (normal-maps
+/// reading increment) but NOT sampled yet, the rendering increment wires
+/// it. occlusionTexture, emissiveTexture and metallicRoughnessTexture
+/// remain explicitly refused with UnsupportedTexture. The STATIC path
 /// (glb_load_scene) keeps its total refusal of textures (scene_material
 /// unchanged): out of R6 scope.
 priv fn rigged_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails { GlbError } {
@@ -1617,7 +1756,6 @@ priv fn rigged_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails
     if index >= materials.len() { fail .IndexOutOfRange { index: index, len: materials.len() } }
     let .Some(material) = materials.at(index) else { fail .IndexOutOfRange { index: index, len: materials.len() } }
     let other = 0u64
-    if material.get("normalTexture") is .Some(_) { other += 1u64 }
     if material.get("occlusionTexture") is .Some(_) { other += 1u64 }
     if material.get("emissiveTexture") is .Some(_) { other += 1u64 }
     if material.get("pbrMetallicRoughness") is .Some(pbr) {
@@ -1633,6 +1771,7 @@ priv fn rigged_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails
         out.roughness = scene_f32_field(pbr, "roughnessFactor", out.roughness)?
         out = parse_base_color_texture(pbr, move out)?
     }
+    out = parse_normal_texture(material, move out)?
     out.emissive = scene_color3_field(material, "emissiveFactor", out.emissive)?
     let strength = scene_emissive_strength(material)?
     out.emissive.r *= strength
@@ -1683,6 +1822,12 @@ priv fn legacy_material(root: std.json.DocNode, prim: std.json.DocNode, textured
                 }
                 if pbr.get("baseColorTexture") is .Some(_) { has_textures = true }
                 if pbr.get("metallicRoughnessTexture") is .Some(_) { has_textures = true }
+            }
+            // Normal-maps reading increment: normalTexture parsed (strict)
+            // only in TEXTURED mode, like baseColorTexture; in historical
+            // mode it remains a mere has_textures flag (pre-R6 policy).
+            if textured {
+                out = parse_normal_texture(material, move out)?
             }
             out.emissive = scene_color3_field(material, "emissiveFactor", out.emissive)?
             let strength = scene_emissive_strength(material)?
@@ -1916,6 +2061,10 @@ pub struct GlbRiggedPrimitive {
     pub normals_generated: bool
     /// R6: flattened TEXCOORD_0 (2 floats/vertex); EMPTY if absent.
     pub uvs: Vec<f32> = []
+    /// Normal-maps reading increment: per-vertex tangent frames (xyz + w),
+    /// read from TANGENT or computed; EMPTY when the material carries no
+    /// normalTexture (zero cost for unmapped models).
+    pub tangents: Vec<math.Vec4> = []
     /// glTF node owning this primitive (for filtering by name).
     pub node_index: u64 = 0u64
 }
@@ -2088,6 +2237,13 @@ priv fn load_rigged_primitive(root: std.json.DocNode, bin: [u8], prim: std.json.
         },
         .None => default_scene_material(),
     }
+    // Normal-maps reading increment: tangents are read (TANGENT attribute)
+    // or computed ONLY when the material carries a normalTexture, models
+    // without a normal map keep an empty stream (zero cost).
+    let tangents: Vec<math.Vec4> = []
+    if material.normal_texture != GLB_TEXTURE_NONE {
+        tangents = read_tangents_at(root, bin, attrs, vertex_count, positions, normals, uvs, indices)?
+    }
     GlbRiggedPrimitive {
         positions,
         normals,
@@ -2099,6 +2255,7 @@ priv fn load_rigged_primitive(root: std.json.DocNode, bin: [u8], prim: std.json.
         triangle_count: indices.len() / 3u64,
         normals_generated,
         uvs,
+        tangents,
         node_index,
     }
 }
