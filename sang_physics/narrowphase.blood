@@ -1,0 +1,293 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::narrowphase — contact generation between two shapes.
+//
+// Conventions (pinned by tests, Fletch M48 C3-01 class defects avoided):
+// - the contact normal is unit and points from collider A toward collider
+//   B: the solver pushes B along +normal and A along -normal;
+// - point is the mid-surface world contact point;
+// - penetration >= 0 and contacts include touching (depth 0);
+// - feature is a persistent identifier for warm starting: 0 for
+//   single-point analytical contacts, packed (face, vertex) ids for
+//   clipped manifolds (box_box.blood);
+// - separated shapes return .None / an empty manifold, never a phantom
+//   contact; non-finite inputs return .None.
+// ============================================================================
+
+/// One contact point of a manifold.
+@derive(Copy)
+pub struct ContactPoint {
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub penetration: f32
+    pub feature: u32
+}
+
+pub const ContactPoint.ZERO: ContactPoint = ContactPoint {
+    point: math.Vec3.ZERO,
+    normal: math.Vec3.ZERO,
+    penetration: 0.0f32,
+    feature: 0u32,
+}
+
+/// A contact manifold between two colliders: up to 4 points.
+@derive(Copy)
+pub struct Manifold {
+    pub a: ColliderId
+    pub b: ColliderId
+    pub points: [ContactPoint; 4]
+    pub count: u32
+}
+
+pub const Manifold.EMPTY: Manifold = Manifold {
+    a: ColliderId.NONE,
+    b: ColliderId.NONE,
+    points: [ContactPoint.ZERO; 4],
+    count: 0u32,
+}
+
+pub fn Manifold.new(a: ColliderId, b: ColliderId) -> Manifold {
+    Manifold { a: a, b: b, points: [ContactPoint.ZERO; 4], count: 0u32 }
+}
+
+/// Appends a contact point when room remains (max 4 points).
+pub fn Manifold.push(mut m: Manifold, p: ContactPoint) -> Manifold {
+    if m.count < 4u32 {
+        m.points[m.count.to_u64()] = p
+        m.count = m.count + 1u32
+    }
+    m
+}
+
+/// World pose of a shape for narrowphase queries.
+@derive(Copy)
+pub struct ShapePose {
+    pub position: math.Vec3
+    pub rotation: math.Quat
+}
+
+pub const ShapePose.IDENTITY: ShapePose = ShapePose {
+    position: math.Vec3.ZERO,
+    rotation: math.Quat.IDENTITY,
+}
+
+priv fn np_to_local(pos: math.Vec3, rot: math.Quat, p: math.Vec3) -> math.Vec3 {
+    rot.conjugate().mul_vec3(p.sub(pos))
+}
+
+priv fn np_to_world(pos: math.Vec3, rot: math.Quat, p: math.Vec3) -> math.Vec3 {
+    rot.mul_vec3(p).add(pos)
+}
+
+priv fn np_dir_to_world(rot: math.Quat, d: math.Vec3) -> math.Vec3 {
+    rot.mul_vec3(d)
+}
+
+/// Sphere (A) vs sphere (B). Normal from A to B; .None when separated.
+pub fn collide_sphere_sphere(a_pos: math.Vec3, a_r: f32, b_pos: math.Vec3, b_r: f32) -> Option<ContactPoint> {
+    if !a_pos.is_finite() || !b_pos.is_finite() { return .None }
+    let d = b_pos.sub(a_pos)
+    let dist = d.length()
+    let sum = a_r + b_r
+    if dist > sum { return .None }
+    let n = if dist > 0.0f32 { d.scale(1.0f32 / dist) } else { math.Vec3.X }
+    let depth = sum - dist
+    let point = a_pos.add(n.scale(a_r - depth * 0.5f32))
+    .Some(ContactPoint { point: point, normal: n, penetration: depth, feature: 0u32 })
+}
+
+/// Sphere (A) vs capsule (B, axis = local Y of b_rot). Normal from A to B.
+pub fn collide_sphere_capsule(a_pos: math.Vec3, a_r: f32, b_pos: math.Vec3, b_rot: math.Quat, b_r: f32, b_hh: f32) -> Option<ContactPoint> {
+    if !a_pos.is_finite() || !b_pos.is_finite() { return .None }
+    let axis = np_dir_to_world(b_rot, math.Vec3.Y)
+    let s0 = b_pos.sub(axis.scale(b_hh))
+    let s1 = b_pos.add(axis.scale(b_hh))
+    let ab = s1.sub(s0)
+    let len2 = ab.length_sq()
+    let t = if len2 > 0.0f32 {
+        std.f32.min(std.f32.max(a_pos.sub(s0).dot(ab) / len2, 0.0f32), 1.0f32)
+    } else {
+        0.0f32
+    }
+    let seg = s0.add(ab.scale(t))
+    let d = a_pos.sub(seg)
+    let dist = d.length()
+    let sum = a_r + b_r
+    if dist > sum { return .None }
+    // d points from the capsule segment toward the sphere center; the
+    // normal must point from the sphere (A) toward the capsule (B).
+    let n = if dist > 1e-12f32 {
+        d.scale(-1.0f32 / dist)
+    } else {
+        np_dir_to_world(b_rot, math.Vec3.X)
+    }
+    let depth = sum - dist
+    let point = a_pos.add(n.scale(a_r - depth * 0.5f32))
+    .Some(ContactPoint { point: point, normal: n, penetration: depth, feature: 0u32 })
+}
+
+/// Sphere (A) vs box (B). Normal from A to B. Handles both the outside
+/// case and full containment of the center (least-penetration axis).
+pub fn collide_sphere_box(a_pos: math.Vec3, a_r: f32, b_pos: math.Vec3, b_rot: math.Quat, b_he: math.Vec3) -> Option<ContactPoint> {
+    if !a_pos.is_finite() || !b_pos.is_finite() { return .None }
+    let c = np_to_local(b_pos, b_rot, a_pos)
+    let closest = math.Vec3.new(
+        std.f32.min(std.f32.max(c.x, -b_he.x), b_he.x),
+        std.f32.min(std.f32.max(c.y, -b_he.y), b_he.y),
+        std.f32.min(std.f32.max(c.z, -b_he.z), b_he.z),
+    )
+    let d = c.sub(closest)
+    let dist = d.length()
+    if dist > 0.0f32 {
+        if dist > a_r { return .None }
+        let n_local = d.scale(1.0f32 / dist)
+        let depth = a_r - dist
+        // Mid-surface between the box surface (closest) and the sphere
+        // surface toward the box (c - n_local * a_r).
+        let mid_local = closest.add(c.sub(n_local.scale(a_r))).scale(0.5f32)
+        let n = np_dir_to_world(b_rot, n_local.neg())
+        let point = np_to_world(b_pos, b_rot, mid_local)
+        return .Some(ContactPoint { point: point, normal: n, penetration: depth, feature: 0u32 })
+    }
+    // Center inside the box: least-penetration axis push-out.
+    let px = b_he.x - c.x.abs() + a_r
+    let py = b_he.y - c.y.abs() + a_r
+    let pz = b_he.z - c.z.abs() + a_r
+    let axis = 0u32
+    let depth = px
+    if py < depth {
+        axis = 1u32
+        depth = py
+    }
+    if pz < depth {
+        axis = 2u32
+        depth = pz
+    }
+    let n_local = if axis == 0u32 {
+        math.Vec3.new(if c.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+    } else if axis == 1u32 {
+        math.Vec3.new(0.0f32, if c.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32)
+    } else {
+        math.Vec3.new(0.0f32, 0.0f32, if c.z >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+    }
+    let face_local = if axis == 0u32 {
+        math.Vec3.new(n_local.x * b_he.x, c.y, c.z)
+    } else if axis == 1u32 {
+        math.Vec3.new(c.x, n_local.y * b_he.y, c.z)
+    } else {
+        math.Vec3.new(c.x, c.y, n_local.z * b_he.z)
+    }
+    let mid_local = face_local.add(c.sub(n_local.scale(a_r))).scale(0.5f32)
+    let n = np_dir_to_world(b_rot, n_local.neg())
+    let point = np_to_world(b_pos, b_rot, mid_local)
+    .Some(ContactPoint { point: point, normal: n, penetration: depth, feature: 0u32 })
+}
+
+/// Box (A) vs sphere (B). Normal from A to B. Implemented by flipping the
+/// sphere-box result so both orders share one code path (and one test).
+pub fn collide_box_sphere(a_pos: math.Vec3, a_rot: math.Quat, a_he: math.Vec3, b_pos: math.Vec3, b_r: f32) -> Option<ContactPoint> {
+    let r = collide_sphere_box(b_pos, b_r, a_pos, a_rot, a_he)
+    if r is .Some(cp) {
+        return .Some(ContactPoint {
+            point: cp.point,
+            normal: cp.normal.neg(),
+            penetration: cp.penetration,
+            feature: cp.feature,
+        })
+    }
+    .None
+}
+
+/// Capsule (A) vs capsule (B), axes = local Y of each pose. Normal from
+/// A to B. Uses math.closest_seg_seg (f64 internally); coincident segments
+/// fall back to a deterministic perpendicular (Fletch M45 G07 class).
+pub fn collide_capsule_capsule(a_pos: math.Vec3, a_rot: math.Quat, a_r: f32, a_hh: f32, b_pos: math.Vec3, b_rot: math.Quat, b_r: f32, b_hh: f32) -> Option<ContactPoint> {
+    if !a_pos.is_finite() || !b_pos.is_finite() { return .None }
+    let a_axis = np_dir_to_world(a_rot, math.Vec3.Y)
+    let a0 = a_pos.sub(a_axis.scale(a_hh))
+    let a1 = a_pos.add(a_axis.scale(a_hh))
+    let b_axis = np_dir_to_world(b_rot, math.Vec3.Y)
+    let b0 = b_pos.sub(b_axis.scale(b_hh))
+    let b1 = b_pos.add(b_axis.scale(b_hh))
+    let cp = math.closest_seg_seg(a0, a1, b0, b1)
+    let d = cp.point_b.sub(cp.point_a)
+    let dist = d.length()
+    let sum = a_r + b_r
+    if dist > sum { return .None }
+    let n = if dist > 1e-12f32 {
+        d.scale(1.0f32 / dist)
+    } else {
+        let perp = a_axis.cross(math.Vec3.X)
+        if perp.length_sq() > 1e-12f32 {
+            perp.normalize_or_zero()
+        } else {
+            a_axis.cross(math.Vec3.Y).normalize_or_zero()
+        }
+    }
+    let depth = sum - dist
+    let point = cp.point_a.add(n.scale(a_r - depth * 0.5f32))
+    .Some(ContactPoint { point: point, normal: n, penetration: depth, feature: 0u32 })
+}
+
+priv fn np_point_box_dist2(p: math.Vec3, he: math.Vec3) -> f32 {
+    let dx = std.f32.max(p.x.abs() - he.x, 0.0f32)
+    let dy = std.f32.max(p.y.abs() - he.y, 0.0f32)
+    let dz = std.f32.max(p.z.abs() - he.z, 0.0f32)
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Capsule (A) vs box (B). Normal from A to B.
+///
+/// The segment point closest to the box is found by ternary search on the
+/// convex point-to-box distance along the segment (fixed 48 iterations,
+/// deterministic); endpoints are evaluated too and the deepest sphere-box
+/// contact wins. Documented approximation: when the segment lies fully
+/// inside the box, the deepest sampled contact is used.
+pub fn collide_capsule_box(a_pos: math.Vec3, a_rot: math.Quat, a_r: f32, a_hh: f32, b_pos: math.Vec3, b_rot: math.Quat, b_he: math.Vec3) -> Option<ContactPoint> {
+    if !a_pos.is_finite() || !b_pos.is_finite() { return .None }
+    let a_axis = np_dir_to_world(a_rot, math.Vec3.Y)
+    let l0 = np_to_local(b_pos, b_rot, a_pos.sub(a_axis.scale(a_hh)))
+    let l1 = np_to_local(b_pos, b_rot, a_pos.add(a_axis.scale(a_hh)))
+    let seg = l1.sub(l0)
+    let lo = 0.0f32
+    let hi = 1.0f32
+    let it = 0u64
+    while it < 48u64 {
+        let m1 = lo + (hi - lo) / 3.0f32
+        let m2 = hi - (hi - lo) / 3.0f32
+        let p1 = l0.add(seg.scale(m1))
+        let p2 = l0.add(seg.scale(m2))
+        if np_point_box_dist2(p1, b_he) < np_point_box_dist2(p2, b_he) {
+            hi = m2
+        } else {
+            lo = m1
+        }
+        it = it + 1u64
+    }
+    let t_best = (lo + hi) * 0.5f32
+    // Evaluate the endpoints and the refined point; deepest contact wins.
+    let best_t = 0.0f32
+    let best_depth = -1.0f32
+    let best = ContactPoint.ZERO
+    let found = false
+    let k = 0u64
+    while k < 3u64 {
+        let t = if k == 0u64 { 0.0f32 } else if k == 1u64 { 1.0f32 } else { t_best }
+        let center_local = l0.add(seg.scale(t))
+        let center = np_to_world(b_pos, b_rot, center_local)
+        let r = collide_sphere_box(center, a_r, b_pos, b_rot, b_he)
+        if r is .Some(cp) {
+            if !found || cp.penetration > best_depth {
+                found = true
+                best_depth = cp.penetration
+                best = cp
+                best_t = t
+            }
+        }
+        k = k + 1u64
+    }
+    if !found { return .None }
+    let _ = best_t
+    .Some(best)
+}

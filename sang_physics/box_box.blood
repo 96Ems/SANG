@@ -1,0 +1,356 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::box_box — box vs box: SAT over the 15 candidate axes with a
+// face bias, Sutherland-Hodgman clipping of the incident face against the
+// reference face side planes, persistent feature ids and deterministic
+// reduction to at most 4 points.
+//
+// Normal convention: unit, from box A toward box B. Contacts include
+// touching. Feature ids pack (reference face, incident vertex) so warm
+// starting (lot 4) can match points across frames.
+// ============================================================================
+
+priv fn bb_col(m: math.Mat3, k: u64) -> math.Vec3 {
+    if k == 0u64 { return m.x_axis }
+    if k == 1u64 { return m.y_axis }
+    m.z_axis
+}
+
+priv fn bb_he(he: math.Vec3, k: u64) -> f32 {
+    if k == 0u64 { return he.x }
+    if k == 1u64 { return he.y }
+    he.z
+}
+
+/// Projection radius of a box onto a unit axis.
+priv fn bb_proj_radius(r: math.Mat3, he: math.Vec3, axis: math.Vec3) -> f32 {
+    axis.dot(r.x_axis).abs() * he.x + axis.dot(r.y_axis).abs() * he.y + axis.dot(r.z_axis).abs() * he.z
+}
+
+/// Orients an axis so it points from A toward B (dot with d >= 0).
+/// Returns (oriented axis, distance along it).
+priv fn bb_orient(axis: math.Vec3, d: math.Vec3) -> (math.Vec3, f32) {
+    let dp = axis.dot(d)
+    if dp < 0.0f32 { return (axis.neg(), -dp) }
+    (axis, dp)
+}
+
+/// One polygon vertex with its persistent id during clipping.
+@derive(Copy)
+priv struct BbVert {
+    pub p: math.Vec3
+    pub id: u32
+}
+
+/// Face vertex cycle of a box: face (axis k, sign s) has its 4 corners with
+/// coordinate k fixed to s * he_k, cyclic in the two other axes.
+priv fn bb_face_verts(pos: math.Vec3, r: math.Mat3, he: math.Vec3, k: u64, s: f32) -> [BbVert; 4] {
+    let i = (k + 1u64) % 3u64
+    let j = (k + 2u64) % 3u64
+    let verts: [BbVert; 4] = [BbVert { p: math.Vec3.ZERO, id: 0u32 }; 4]
+    let c = 0u64
+    while c < 4u64 {
+        let si = if (c == 1u64 || c == 2u64) { 1.0f32 } else { -1.0f32 }
+        let sj = if (c == 2u64 || c == 3u64) { 1.0f32 } else { -1.0f32 }
+        let local = math.Vec3.ZERO
+        local = if k == 0u64 { math.Vec3.new(s * he.x, si * he.y, sj * he.z) }
+            else if k == 1u64 { math.Vec3.new(si * he.x, s * he.y, sj * he.z) }
+            else { math.Vec3.new(si * he.x, sj * he.y, s * he.z) }
+        verts[c] = BbVert { p: r.mul_vec3(local).add(pos), id: c.to_u32() }
+        c = c + 1u64
+    }
+    let _ = i
+    let _ = j
+    verts
+}
+
+/// Clips a polygon against one plane (inside = dot(p, n) <= d), keeping
+/// vertex ids; intersection vertices inherit id 0x80 | edge index.
+priv fn bb_clip_poly(verts: [BbVert; 8], count: u64, n: math.Vec3, d: f32, mut out: [BbVert; 8]) -> u64 {
+    let out_count = 0u64
+    let i = 0u64
+    while i < count {
+        let p1 = verts[i]
+        let p2 = verts[(i + 1u64) % count]
+        let d1 = p1.p.dot(n) - d
+        let d2 = p2.p.dot(n) - d
+        if d1 <= 0.0f32 {
+            out[out_count] = p1
+            out_count = out_count + 1u64
+        }
+        if (d1 < 0.0f32 && d2 > 0.0f32) || (d1 > 0.0f32 && d2 < 0.0f32) {
+            let t = d1 / (d1 - d2)
+            out[out_count] = BbVert {
+                p: p1.p.add(p2.p.sub(p1.p).scale(t)),
+                id: 0x80u32 | i.to_u32()
+            }
+            out_count = out_count + 1u64
+        }
+        i = i + 1u64
+    }
+    out_count
+}
+
+/// Core face contact: reference box R (pose, rotation matrix, half extents,
+/// face axis k and outward sign s) vs incident box I. Emits up to 4 points
+/// with normals pointing from R toward I into out (appended).
+priv fn bb_face_contacts(ref_pos: math.Vec3, ref_r: math.Mat3, ref_he: math.Vec3, ref_k: u64, ref_s: f32, inc_pos: math.Vec3, inc_r: math.Mat3, inc_he: math.Vec3, ref_face_id: u32, mut out: Vec<ContactPoint>) {
+    let n_ref = bb_col(ref_r, ref_k).scale(ref_s)
+    let fc = ref_pos.add(n_ref.scale(bb_he(ref_he, ref_k)))
+    let ku = (ref_k + 1u64) % 3u64
+    let kv = (ref_k + 2u64) % 3u64
+    let u = bb_col(ref_r, ku)
+    let v = bb_col(ref_r, kv)
+    let hu = bb_he(ref_he, ku)
+    let hv = bb_he(ref_he, kv)
+    // Incident face: the face of I most anti-parallel to n_ref (its outward
+    // normal points back toward R). Ties keep the lowest axis (deterministic).
+    let best_val = -1.0f32
+    let inc_k = 0u64
+    let inc_s = 1.0f32
+    let k = 0u64
+    while k < 3u64 {
+        let dp = bb_col(inc_r, k).dot(n_ref)
+        let val = if dp <= 0.0f32 { -dp } else { dp }
+        let s = if dp <= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        if val > best_val {
+            best_val = val
+            inc_k = k
+            inc_s = s
+        }
+        k = k + 1u64
+    }
+    let inc_verts = bb_face_verts(inc_pos, inc_r, inc_he, inc_k, inc_s)
+    // Clip against the 4 side planes of the reference face.
+    let poly_a: [BbVert; 8] = [BbVert { p: math.Vec3.ZERO, id: 0u32 }; 8]
+    let poly_b: [BbVert; 8] = [BbVert { p: math.Vec3.ZERO, id: 0u32 }; 8]
+    let c0 = 0u64
+    while c0 < 4u64 {
+        poly_a[c0] = inc_verts[c0]
+        c0 = c0 + 1u64
+    }
+    let count = 4u64
+    // side planes: dot(p - fc, ±u) <= hu, dot(p - fc, ±v) <= hv
+    let count1 = bb_clip_poly(poly_a, count, u, fc.dot(u) + hu, mut poly_b)
+    let count2 = bb_clip_poly(poly_b, count1, u.neg(), -fc.dot(u) + hu, mut poly_a)
+    let count3 = bb_clip_poly(poly_a, count2, v, fc.dot(v) + hv, mut poly_b)
+    let count4 = bb_clip_poly(poly_b, count3, v.neg(), -fc.dot(v) + hv, mut poly_a)
+    // Keep points behind the reference face plane (penetration >= -tol).
+    let i = 0u64
+    while i < count4 {
+        let p = poly_a[i]
+        let sep = p.p.sub(fc).dot(n_ref)
+        let depth = -sep
+        if depth >= -0.001f32 {
+            let clamped = if depth < 0.0f32 { 0.0f32 } else { depth }
+            out.push(ContactPoint {
+                point: p.p.add(n_ref.scale(clamped * 0.5f32)),
+                normal: n_ref,
+                penetration: clamped,
+                feature: (ref_face_id << 8u32) | p.id
+            })
+        }
+        i = i + 1u64
+    }
+}
+
+/// Deterministic reduction to at most 4 points: deepest first, then greedy
+/// spread (maximize the minimum distance to already selected points).
+priv fn bb_reduce(mut pts: Vec<ContactPoint>) {
+    if pts.len() <= 4u64 { return }
+    let sel: [u64; 4] = [0u64; 4]
+    let sel_count = 0u64
+    // deepest first (ties: lowest index)
+    let best_i = 0u64
+    let best_d = -1.0f32
+    let i = 0u64
+    while i < pts.len() {
+        if pts[i].penetration > best_d {
+            best_d = pts[i].penetration
+            best_i = i
+        }
+        i = i + 1u64
+    }
+    sel[sel_count] = best_i
+    sel_count = sel_count + 1u64
+    while sel_count < 4u64 {
+        let best_j = 0u64
+        let best_score = -1.0f32
+        let j = 0u64
+        while j < pts.len() {
+            let already = false
+            let s = 0u64
+            while s < sel_count {
+                if sel[s] == j { already = true }
+                s = s + 1u64
+            }
+            if !already {
+                let min_d = 1e30f32
+                let s2 = 0u64
+                while s2 < sel_count {
+                    let dd = pts[j].point.distance(pts[sel[s2]].point)
+                    if dd < min_d { min_d = dd }
+                    s2 = s2 + 1u64
+                }
+                let score = min_d + pts[j].penetration * 0.001f32
+                if score > best_score {
+                    best_score = score
+                    best_j = j
+                }
+            }
+            j = j + 1u64
+        }
+        sel[sel_count] = best_j
+        sel_count = sel_count + 1u64
+    }
+    let kept: [ContactPoint; 4] = [ContactPoint.ZERO; 4]
+    let k = 0u64
+    while k < 4u64 {
+        kept[k] = pts[sel[k]]
+        k = k + 1u64
+    }
+    pts.clear()
+    let k2 = 0u64
+    while k2 < 4u64 {
+        pts.push(kept[k2])
+        k2 = k2 + 1u64
+    }
+}
+
+/// Box (A) vs box (B). Returns the manifold (count 0 when separated).
+/// Normal points from A toward B.
+pub fn collide_box_box(a_pos: math.Vec3, a_rot: math.Quat, a_he: math.Vec3, b_pos: math.Vec3, b_rot: math.Quat, b_he: math.Vec3, a_id: ColliderId, b_id: ColliderId, mut scratch: Vec<ContactPoint>) -> Manifold {
+    let m = Manifold.new(a_id, b_id)
+    if !a_pos.is_finite() || !b_pos.is_finite() { return m }
+    let ra = a_rot.normalize_or_identity().to_mat3()
+    let rb = b_rot.normalize_or_identity().to_mat3()
+    let d = b_pos.sub(a_pos)
+    let best = 1e30f32
+    let best_kind = 0u32
+    let best_k = 0u64
+    let best_n = math.Vec3.X
+    // Face axes of A.
+    let k = 0u64
+    while k < 3u64 {
+        let res = bb_orient(bb_col(ra, k), d)
+        let overlap = bb_proj_radius(ra, a_he, res.0) + bb_proj_radius(rb, b_he, res.0) - res.1
+        if overlap < 0.0f32 { return m }
+        if overlap < best {
+            best = overlap
+            best_kind = 1u32
+            best_k = k
+            best_n = res.0
+        }
+        k = k + 1u64
+    }
+    // Face axes of B.
+    let k2 = 0u64
+    while k2 < 3u64 {
+        let res = bb_orient(bb_col(rb, k2), d)
+        let overlap = bb_proj_radius(ra, a_he, res.0) + bb_proj_radius(rb, b_he, res.0) - res.1
+        if overlap < 0.0f32 { return m }
+        if overlap < best {
+            best = overlap
+            best_kind = 2u32
+            best_k = k2
+            best_n = res.0
+        }
+        k2 = k2 + 1u64
+    }
+    // Edge-edge axes (skip near-degenerate crosses).
+    let best_edge = 1e30f32
+    let edge_i = 0u64
+    let edge_j = 0u64
+    let edge_n = math.Vec3.X
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            let cross = bb_col(ra, i).cross(bb_col(rb, j))
+            let len = cross.length()
+            if len > 1e-6f32 {
+                let res = bb_orient(cross.scale(1.0f32 / len), d)
+                let overlap = bb_proj_radius(ra, a_he, res.0) + bb_proj_radius(rb, b_he, res.0) - res.1
+                if overlap < 0.0f32 { return m }
+                if overlap < best_edge {
+                    best_edge = overlap
+                    edge_i = i
+                    edge_j = j
+                    edge_n = res.0
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    scratch.clear()
+    // Face bias: an edge axis must beat the best face axis by 5%.
+    if best_edge < best * 0.95f32 {
+        // Edge-edge: single contact at the closest points of the two edges.
+        let n = edge_n
+        let a_center = a_pos
+        let b_center = b_pos
+        let ai = 0u64
+        while ai < 3u64 {
+            if ai != edge_i {
+                let s = if n.dot(bb_col(ra, ai)) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                a_center = a_center.add(bb_col(ra, ai).scale(s * bb_he(a_he, ai)))
+            }
+            ai = ai + 1u64
+        }
+        let bi = 0u64
+        while bi < 3u64 {
+            if bi != edge_j {
+                let s = if n.dot(bb_col(rb, bi)) >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+                b_center = b_center.add(bb_col(rb, bi).scale(s * bb_he(b_he, bi)))
+            }
+            bi = bi + 1u64
+        }
+        let a_dir = bb_col(ra, edge_i)
+        let b_dir = bb_col(rb, edge_j)
+        let a0 = a_center.sub(a_dir.scale(bb_he(a_he, edge_i)))
+        let a1 = a_center.add(a_dir.scale(bb_he(a_he, edge_i)))
+        let b0 = b_center.sub(b_dir.scale(bb_he(b_he, edge_j)))
+        let b1 = b_center.add(b_dir.scale(bb_he(b_he, edge_j)))
+        let cp = math.closest_seg_seg(a0, a1, b0, b1)
+        let depth = if best_edge < 0.0f32 { 0.0f32 } else { best_edge }
+        scratch.push(ContactPoint {
+            point: cp.point_a.add(cp.point_b).scale(0.5f32),
+            normal: n,
+            penetration: depth,
+            feature: 0xC0000000u32 | (edge_i.to_u32() << 4u32) | edge_j.to_u32()
+        })
+    } else if best_kind == 1u32 {
+        // Reference face on A: normal from A to B is n_ref directly.
+        let s = if best_n.dot(bb_col(ra, best_k)) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let face_id = (best_k.to_u32() * 2u32) | (if s > 0.0f32 { 1u32 } else { 0u32 })
+        bb_face_contacts(a_pos, ra, a_he, best_k, s, b_pos, rb, b_he, face_id, mut scratch)
+    } else {
+        // Reference face on B: its outward normal points from B toward A,
+        // which is -best_n (best_n points from A toward B). Compute with roles
+        // swapped, then flip the normals back to the A->B convention.
+        let s = if best_n.dot(bb_col(rb, best_k)) >= 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let face_id = (best_k.to_u32() * 2u32) | (if s > 0.0f32 { 1u32 } else { 0u32 })
+        bb_face_contacts(b_pos, rb, b_he, best_k, s, a_pos, ra, a_he, face_id, mut scratch)
+        let i2 = 0u64
+        while i2 < scratch.len() {
+            let cp = scratch[i2]
+            scratch[i2] = ContactPoint {
+                point: cp.point,
+                normal: cp.normal.neg(),
+                penetration: cp.penetration,
+                feature: cp.feature
+            }
+            i2 = i2 + 1u64
+        }
+    }
+    bb_reduce(mut scratch)
+    let out = m
+    let i3 = 0u64
+    while i3 < scratch.len() && i3 < 4u64 {
+        out = out.push(scratch[i3])
+        i3 = i3 + 1u64
+    }
+    out
+}
