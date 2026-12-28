@@ -101,6 +101,77 @@ test "reload: a changed file swaps to the new id and frees the old GPU objects" 
     }
 }
 
+test "reload: a save made while a reload is pending is not lost" {
+    provide { sang.GpuHost, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<ResourceResult>(8u64)
+        let code = try {
+            let goblin = std.sys.Fs.read("assets/models/goblin.glb")?
+            let giant = std.sys.Fs.read("assets/models/giant.glb")?
+            std.sys.Fs.write(copy, goblin)?
+            let reg = resource_registry_new()
+            let set = reload_set_new()
+            reload_set_cadence(mut set, 0u64)
+            let id0 = resource_request(mut reg, req, copy)
+            let slot = reload_watch(mut set, reg, id0)
+            let r0 = resource_load_one(ResourceRequest { id: id0, kind: RES_REQ_MODEL, path: copy.clone() })
+            resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 && resource_state(reg, id0) != RES_ACTIVE {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                guard += 1u64
+            }
+            // first save: detected, the reload is now pending
+            std.sys.Fs.write(copy, giant)?
+            let g = 0u64
+            while g < 16u64 && reload_pending(set, slot) == 0u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                g += 1u64
+            }
+            let pend = reload_pending(set, slot)
+            assert pend != 0u64
+            // second save before the first one is loaded
+            std.sys.Fs.write(copy, goblin)?
+            let p = 0u64
+            while p < 8u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                p += 1u64
+            }
+            assert reload_pending(set, slot) == pend
+            // the first save finishes loading and becomes current
+            let r1 = resource_load_one(ResourceRequest { id: pend, kind: RES_REQ_MODEL, path: "assets/models/giant.glb" })
+            resource_test_inject(mut reg, move r1)
+            let w = 0u64
+            while w < 4000u64 && reload_current(set, slot) != pend {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                w += 1u64
+            }
+            assert reload_current(set, slot) == pend
+            // the second save must still be picked up
+            let last = rl_drive(mut set, mut reg, req, res, slot, pend, copy)
+            assert last != pend
+            let m = resource_model_id(reg, last)
+            let t = resource_tex_ids(reg, last)
+            assert gpu_free_model(m)
+            let i = 0u64
+            while i < t.len() {
+                let _ = gpu_free_texture(t[i])
+                i += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
 test "reload: an invalid file keeps the old version and records the error" {
     provide { sang.GpuHost, std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("sang-reload-")?

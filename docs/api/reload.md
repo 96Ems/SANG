@@ -13,15 +13,17 @@ calling resource_poll and no file is ever opened for watching.
 - Change detection hashes the ENTIRE file content with BLAKE3
   (std.hash.Blake3, streamed in 64 KiB chunks through std.sys.Fs; the first
   8 digest bytes are kept). The scan is bounded: at most one file per
-  reload_poll call, round-robin over the watches, and at most one scan per
-  cadence_ns — default 500 ms, about two scans per second;
-  reload_set_cadence(set, ns) tunes it (0 scans one file every call).
+  reload_poll call, round-robin over the watches, spread so that every file
+  is checked about once per cadence_ns — default 500 ms, or one file per
+  frame when there are more files than frames; reload_set_cadence(set, ns)
+  tunes it (0 scans one file every call). A file whose reload is pending is
+  skipped, so a save made meanwhile is picked up right after the swap.
 - Hashing runs on the calling thread by design: the single worker is kept
   for loads only, so hash work never queues behind multi-megabyte loads and
   delays activation. Measured on the reference machine (reported by the
   slow test): a full pass over 50 watched 1 MiB files takes about 20 ms
-  (roughly 2.5 GB/s) and one bounded scan plus poll about 0.4 ms — at the
-  default cadence that is under 1 ms of hashing per second.
+  (roughly 2.5 GB/s) and one bounded scan plus poll about 0.4 ms, so 50 such
+  files are all checked within one second at 60 frames per second.
 - A reload streams through the same per-frame send budget as resource_poll,
   so there is no frame spike. The old version stays active until the new
   one is Active; then the old GPU model and textures are freed
@@ -65,7 +67,7 @@ let sent = reload_poll(mut set, mut reg, req, res, send_budget)
 - ReloadWatch — one watched file: path, current, pending, hash, message.
 - ReloadSet — the watched files plus the scan schedule: watches, last_scan_ns, next_slot, cadence_ns.
 - reload_set_new() -> ReloadSet — an empty watch set with the default 500 ms cadence.
-- reload_set_cadence(set, ns) — set the minimum delay between two scans, in nanoseconds (0 = one file per call).
+- reload_set_cadence(set, ns) — set the target delay between two checks of the same file, in nanoseconds (0 = one file per call).
 - reload_watch(set, reg, id) -> u64 — opt a resource id file into hot reload; answers the slot or RELOAD_NO_SLOT.
 - reload_current(set, slot) -> u64 — the resource id to draw (the old version until a swap).
 - reload_pending(set, slot) -> u64 — the reload in flight, 0 when none.

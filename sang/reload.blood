@@ -8,9 +8,10 @@
 /// Change detection: reload_poll fingerprints watched files with the
 /// BLAKE3 hash of the ENTIRE content (std.hash.Blake3, streamed in 64 KiB
 /// chunks through std.sys.Fs; the first 8 digest bytes are kept). The scan
-/// is bounded: at most one file per call, round-robin, and at most one scan
-/// per cadence_ns (default 500 ms, about two scans per second; tune with
-/// reload_set_cadence). Hashing stays on the calling thread on purpose: the
+/// is bounded: at most one file per call, round-robin, spread so that every
+/// watched file is checked about once per cadence_ns (default 500 ms, or one
+/// file per frame when there are more files than frames; tune with
+/// reload_set_cadence). A file whose reload is pending is skipped. Hashing stays on the calling thread on purpose: the
 /// single worker is kept for loads only, so hash requests never queue
 /// behind multi-megabyte loads and delay activation; the measured cost of
 /// the bounded scan is reported by the slow measurement test.
@@ -110,8 +111,9 @@ pub fn reload_set_new() -> ReloadSet {
     }
 }
 
-/// Sets the minimum delay between two scans, in nanoseconds (default
-/// 500 ms, about two scans per second). 0 scans one file per call.
+/// Sets the target delay between two checks of the same file, in
+/// nanoseconds (default 500 ms, shared by all the watched files). 0 scans
+/// one file per call.
 pub fn reload_set_cadence(mut set: ReloadSet, ns: u64) {
     set.cadence_ns = ns
 }
@@ -217,25 +219,27 @@ priv fn rl_swap(mut set: ReloadSet, mut reg: ResourceRegistry, slot: u64) needs 
 /// bytes sent this frame, like resource_poll.
 pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<ResourceRequest>, res: std.sync.Channel<ResourceResult>, budget_bytes: u64) -> u64 needs { std.sys.Fs, GpuHost, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    if set.watches.len() > 0u64 && now >= set.last_scan_ns && now - set.last_scan_ns >= set.cadence_ns {
+    let count = set.watches.len()
+    if count > 0u64 && now >= set.last_scan_ns && now - set.last_scan_ns >= set.cadence_ns / count {
         set.last_scan_ns = now
         let idx = set.next_slot
         if idx >= set.watches.len() {
             idx = 0u64
         }
         set.next_slot = idx + 1u64
-        let fp = rl_fingerprint(set.watches[idx].path)
+        // A file whose reload is pending is not scanned: recording its hash
+        // now would lose a save made before the reload finishes. The hash is
+        // recorded only once the request is accepted, for the same reason.
+        let fp = if set.watches[idx].pending == 0u64 { rl_fingerprint(set.watches[idx].path) } else { Option<u64>.None }
         if fp is .Some {
             let h = fp ?? 0u64
             if set.watches[idx].hash == RL_SENTINEL {
                 set.watches[idx].hash = h
             } else if h != set.watches[idx].hash {
-                set.watches[idx].hash = h
-                if set.watches[idx].pending == 0u64 {
-                    let nid = resource_request(mut reg, req, set.watches[idx].path.clone())
-                    if nid != 0u64 {
-                        set.watches[idx].pending = nid
-                    }
+                let nid = resource_request(mut reg, req, set.watches[idx].path.clone())
+                if nid != 0u64 {
+                    set.watches[idx].pending = nid
+                    set.watches[idx].hash = h
                 }
             }
         }
