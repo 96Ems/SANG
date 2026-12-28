@@ -513,9 +513,7 @@ priv fn tc_hf_sample(hf: HeightfieldShape, lx: f32, lz: f32) -> TcHfSample {
 
 // Heightfield contact at local center cl with sample smp: mid-surface point
 // between the vertical surface point and the shape surface.
-priv fn tc_hf_contact(cl: math.Vec3, smp: TcHfSample, n_local: math.Vec3, sd: f32, r: f32, pose: ShapePose, rot: math.Quat) -> ContactPoint {
-    let depth = r - sd
-    let depthc = if depth < 0.0f32 { 0.0f32 } else { depth }
+priv fn tc_hf_contact(cl: math.Vec3, smp: TcHfSample, n_local: math.Vec3, r: f32, depth: f32, pose: ShapePose, rot: math.Quat) -> ContactPoint {
     let p_local = math.Vec3.new(cl.x, smp.h, cl.z)
     let s_local = cl.sub(n_local.scale(r))
     let mid_local = p_local.add(s_local).scale(0.5f32)
@@ -523,16 +521,19 @@ priv fn tc_hf_contact(cl: math.Vec3, smp: TcHfSample, n_local: math.Vec3, sd: f3
     ContactPoint {
         point: np_to_world(pose.position, rot, mid_local),
         normal: rot.mul_vec3(n_local),
-        penetration: depthc,
+        penetration: depth,
         feature: feature,
     }
 }
 
-/// Heightfield (A) vs sphere (B). Normal from the field toward the sphere.
-/// .None for stale ids, non-finite input or no contact.
-pub fn collide_heightfield_sphere(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, sphere_pos: math.Vec3, sphere_r: f32) -> Option<ContactPoint> {
+// Margin-aware core of the heightfield-sphere contact. clamp = true keeps
+// the historical behavior (touch margin TC_MARGIN, penetration clamped to
+// >= 0); clamp = false emits speculative contacts within margin with
+// negative penetration (negated gap), like gjk_hint.
+priv fn tc_hf_sphere_core(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, sphere_pos: math.Vec3, sphere_r: f32, margin: f32, clamp: bool) -> Option<ContactPoint> {
     if !sphere_pos.is_finite() || !std.f32.is_finite(sphere_r) || sphere_r <= 0.0f32 { return .None }
     if !field_pose.position.is_finite() { return .None }
+    if !std.f32.is_finite(margin) || margin < 0.0f32 { return .None }
     if !store.heightfields.valid(field.slot, field.gen) { return .None }
     let s = store.heightfields.slots[field.slot.to_u64()]
     let .Some(hf) = s.value else { return .None }
@@ -543,8 +544,16 @@ pub fn collide_heightfield_sphere(store: ShapeStore, field: HeightfieldId, field
     let smp = tc_hf_sample(hf, cl.x, cl.z)
     let n_local = math.Vec3.new(-smp.dhdx, 1.0f32, -smp.dhdz).normalize_or_zero()
     let sd = (cl.y - smp.h) * n_local.y
-    if sd >= r + TC_MARGIN || sd <= -r { return .None }
-    .Some(tc_hf_contact(cl, smp, n_local, sd, r, pose, rot))
+    if sd >= r + margin || sd <= -r { return .None }
+    let depth = r - sd
+    let depthc = if clamp && depth < 0.0f32 { 0.0f32 } else { depth }
+    .Some(tc_hf_contact(cl, smp, n_local, r, depthc, pose, rot))
+}
+
+/// Heightfield (A) vs sphere (B). Normal from the field toward the sphere.
+/// .None for stale ids, non-finite input or no contact.
+pub fn collide_heightfield_sphere(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, sphere_pos: math.Vec3, sphere_r: f32) -> Option<ContactPoint> {
+    tc_hf_sphere_core(store, field, field_pose, sphere_pos, sphere_r, TC_MARGIN, true)
 }
 
 /// Sphere (A) vs heightfield (B). Flipped wrapper.
@@ -561,12 +570,12 @@ pub fn collide_sphere_heightfield(store: ShapeStore, sphere_pos: math.Vec3, sphe
     }
 }
 
-/// Heightfield (A) vs capsule (B). The segment is sampled by ternary search
-/// on the vertical gap plus both endpoints (approximation, documented); the
-/// contact uses the sample at the closest segment point.
-pub fn collide_heightfield_capsule(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32) -> Option<ContactPoint> {
+// Margin-aware core of the heightfield-capsule contact (same clamp/margin
+// semantics as tc_hf_sphere_core).
+priv fn tc_hf_capsule_core(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32, margin: f32, clamp: bool) -> Option<ContactPoint> {
     if !cap_pos.is_finite() || !std.f32.is_finite(cap_r) || cap_r <= 0.0f32 || !std.f32.is_finite(cap_hh) || cap_hh < 0.0f32 { return .None }
     if !field_pose.position.is_finite() { return .None }
+    if !std.f32.is_finite(margin) || margin < 0.0f32 { return .None }
     if !store.heightfields.valid(field.slot, field.gen) { return .None }
     let s = store.heightfields.slots[field.slot.to_u64()]
     let .Some(hf) = s.value else { return .None }
@@ -609,8 +618,17 @@ pub fn collide_heightfield_capsule(store: ShapeStore, field: HeightfieldId, fiel
     let smp = tc_hf_sample(hf, p.x, p.z)
     let n_local = math.Vec3.new(-smp.dhdx, 1.0f32, -smp.dhdz).normalize_or_zero()
     let sd = best_g * n_local.y
-    if sd >= r + TC_MARGIN || sd <= -r { return .None }
-    .Some(tc_hf_contact(p, smp, n_local, sd, r, pose, rot))
+    if sd >= r + margin || sd <= -r { return .None }
+    let depth = r - sd
+    let depthc = if clamp && depth < 0.0f32 { 0.0f32 } else { depth }
+    .Some(tc_hf_contact(p, smp, n_local, r, depthc, pose, rot))
+}
+
+/// Heightfield (A) vs capsule (B). The segment is sampled by ternary search
+/// on the vertical gap plus both endpoints (approximation, documented); the
+/// contact uses the sample at the closest segment point.
+pub fn collide_heightfield_capsule(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, cap_pos: math.Vec3, cap_rot: math.Quat, cap_r: f32, cap_hh: f32) -> Option<ContactPoint> {
+    tc_hf_capsule_core(store, field, field_pose, cap_pos, cap_rot, cap_r, cap_hh, TC_MARGIN, true)
 }
 
 /// Capsule (A) vs heightfield (B). Flipped wrapper.

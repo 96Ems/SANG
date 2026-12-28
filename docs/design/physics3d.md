@@ -234,3 +234,71 @@ active 1.622/3.175/6.792 ms/step vs sleeping 1.219/2.356/5.171;
 per step than Fletch’s (we still reclassify the carry list and emit Stay
 events) but 25–59× cheaper than our own moving phase.
 
+
+## Lot 5 — convex vs heightfield contacts (box_field) and explicit unsupported pairs
+
+Date: 2026-12-28, branch `physics3d` (after merging `develop`, merge commit 4a687b9).
+
+### What
+
+- `box_field.blood`: sample-point contacts between a convex shape and a
+  heightfield, generalized from the validated box_field algorithm. Samples:
+  box 8 corners (bottom face first, perimeter order), cylinder 18 (two rims
+  of 8 in spread order 0/180/90/270 degrees then the diagonals, plus both
+  centers), hull up to 16 vertices. Each sample is tested against the
+  bilinear height and the analytic cell gradient (`tc_hf_sample`):
+  `sd = (y - h) * n.y`, contact when `sd <= margin`, `penetration = -sd`
+  (negative down to `-margin` = speculative, same convention as
+  `gjk_hint`), mid-surface point, `feature` = sample index. Keep the 16
+  largest penetrations, then `sm_reduce` to the 4 deepest. The spread rim
+  order keeps a symmetric support polygon for a resting cylinder after
+  reduction. Unlike the sphere path, samples push out at any depth (a convex
+  spawned inside the terrain is pushed out, not dropped through).
+- `terrain_contact.blood`: margin-aware cores `tc_hf_sphere_core` /
+  `tc_hf_capsule_core` (clamp flag); the pub wrappers keep the historical
+  behavior (TC_MARGIN, penetration clamped >= 0).
+- `dispatch.blood`: `margin` and `fails { PhysicsError }` threaded through
+  `dp_collide_scratch_margin` / `dp_ordered` / `dp_compound`; box, cylinder
+  and hull vs heightfield wired to `collide_convex_heightfield`; sphere and
+  capsule vs heightfield routed through the margin cores; convex vs trimesh
+  has no handler yet and fails with `PhysicsError.UnsupportedPair` when the
+  tight world AABBs overlap (empty manifold when provably separated — the
+  AABB gate avoids false positives on broadphase near-miss pairs).
+- `solver.blood`: `sp_collect_contacts` computes the velocity-aware margin
+  (`SP_SPEC_BASE + |vrel|*h`) per pair and passes it to the dispatch;
+  `World.step` propagates `UnsupportedPair`. Convex-convex pairs keep the
+  `gjk_hint` path when their manifold is empty.
+
+### Lessons
+
+- Blood: every call to a `fails` function needs `?` even in return/tail
+  position (`return f()?`); the checker refuses unhandled failures per
+  definition.
+- Test materials: `ColliderDef.new(shape)` keeps `Material.DEFAULT`
+  (medium friction); a slide test must set the low-friction material on
+  BOTH colliders or the average combine holds the slope.
+
+### Proofs (98/98 green, `blood test --release sang_physics`)
+
+- box corners on a flat field: 4 contacts, penetration 0.01, normals +Y;
+  flipped wrapper negates; zero margin above -> empty; margin 0.7 ->
+  4 speculative contacts with penetration -0.5;
+- cylinder rim samples: 4 contacts whose points surround the axis
+  (symmetric support polygon survives reduction);
+- hull vertices rest on the field (4 contacts);
+- dropped box rests at he.y within 0.03 and falls asleep;
+- 40 m/s box: stopped by the speculative margin, rests near the surface
+  (no tunneling);
+- cylinder dropped upright stays upright (axis.y > 0.99), rests, sleeps;
+- box on a 0.1-slope ramp with mu 0.02 on both colliders slides downhill
+  and stays above the surface;
+- convex vs trimesh: `UnsupportedPair` when close, empty manifold when far;
+- dispatch: box vs heightfield in both orders (counts equal, normals
+  negated);
+- two identical worlds (field + box + cylinder, 240 steps): bit-identical
+  checksums;
+- no regression: pinned checksum `7414689684369113900` and the zero-alloc
+  budget test still pass; lint adds no new warning (6 pre-existing
+  silent_catch warnings in old test helpers remain, tracked for a
+  follow-up).
+

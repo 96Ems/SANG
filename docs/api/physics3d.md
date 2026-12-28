@@ -56,8 +56,9 @@ Mutations (all `fails { PhysicsError }`): `set_body_position`,
 `SP_SUB_STEPS = 4` sub-steps of `h = dt/4`. Each sub-step: force integration,
 broadphase sync with **swept AABBs** (union of the current AABB and
 AABB + v·h plus an angular bound) for awake non-static bodies, contact
-collection (narrowphase dispatch + speculative GJK hint contacts when the
-manifold is empty, margin `0.02 + |vrel|·h`), warm starting, 16 velocity
+collection (narrowphase dispatch with the velocity-aware speculative margin
+`0.02 + |vrel|·h` threaded to the terrain contact paths, plus speculative GJK
+hint contacts for convex-convex pairs when the manifold is empty), warm starting, 16 velocity
 iterations (alternating forward/backward sweeps, soft bias, coupled 2-axis
 friction cone), restitution pass, position integration, positional
 relaxation, sleep update, warm-start rebuild, event emission, force clear.
@@ -125,7 +126,7 @@ friction, no bounce, average). `Material.new(friction, restitution)`,
 `combine_part_masses` (compounds), `mass_properties_shape` (dispatch on
 `Shape`). All `fails { PhysicsError }` on invalid input.
 
-## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `dispatch.blood`
+## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `box_field.blood`, `dispatch.blood`
 
 - `ContactPoint { point, normal, penetration, feature }` — `normal` points
   from A to B; `feature` is a persistent id used for warm starting.
@@ -134,13 +135,23 @@ friction, no bounce, average). `Material.new(friction, restitution)`,
   cylinder, `collide_box_box` (SAT + clipping, up to 4 points), sphere and
   capsule vs `TriMesh` and vs `Heightfield` (`terrain_contact.blood`,
   anti-ghost seam handling).
+- Convex vs heightfield (`box_field.blood`): `collide_heightfield_convex` /
+  `collide_convex_heightfield` — sample-point contacts (box corners, cylinder
+  rims + centers, hull vertices) against the bilinear height and analytic cell
+  gradient, up to 4 points kept deepest; the `margin` parameter emits
+  speculative contacts (negative penetration = negated gap, like `gjk_hint`).
+  Sphere and capsule vs heightfield use margin-aware cores with the same
+  semantics (`terrain_contact.blood`).
 - Generic convex path: `gjk_distance` (f64 GJK, `GjkDistance { Separated { distance }, Contact }`),
   `collide_convex` (GJK + EPA, `EpaResult { Touching { normal }, Overlap { normal, depth }, Degenerate }`),
   `gjk_hint` (speculative contact within a margin; uses the support point with
   the smaller lever arm).
-- `collide_shapes(store, a_shape, a_pose, b_shape, b_pose) -> ShapeManifold` —
-  canonical dispatch by shape rank; pair order is normalized by creation
-  sequence so results do not depend on argument order.
+- `collide_shapes(store, a_shape, a_pose, b_shape, b_pose) -> ShapeManifold
+  fails { PhysicsError }` — canonical dispatch by shape rank; pair order is
+  normalized by creation sequence so results do not depend on argument order.
+  Fails with `UnsupportedPair` for pairs without a handler (convex vs trimesh)
+  whose tight world AABBs overlap; returns an empty manifold when they are
+  provably separated — explicit, never silent.
 
 ## Broadphase — `broadphase.blood`, `pairs.blood`
 
@@ -150,12 +161,15 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
 
 ## Errors — `ids.blood`
 
-`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape }`.
+`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape, UnsupportedPair }` — `UnsupportedPair` marks a shape pair with no contact handler yet (raised when the tight world AABBs overlap).
 
 ## Known gaps (later lots)
 
-- Box vs heightfield and box vs trimesh contacts are not wired yet
-  (`collide_shapes` returns an empty manifold for those pairs).
+- Convex vs trimesh has no contact handler yet: `collide_shapes` and
+  `World.step` fail with `PhysicsError.UnsupportedPair` when the tight world
+  AABBs of the pair overlap (empty manifold when provably separated).
+- Sphere and capsule vs `TriMesh` have no speculative margin (a fast body can
+  sink one sub-step before the contact fires); heightfield pairs have one.
 - The generic convex-convex EPA path places the contact point at the middle
   of the support points; on very large shapes the lever arm inflates the
   effective mass (the speculative hint path already uses the smaller-lever

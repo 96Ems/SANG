@@ -1,0 +1,150 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::box_field — contacts between convex shapes (box, cylinder,
+// convex hull) and a static heightfield, generalized from the validated
+// box_field algorithm: every sample point of the convex (box corners,
+// cylinder rim points and centers, hull vertices) is tested against the
+// bilinear height and the analytic cell gradient of the field.
+//
+// Conventions (shared with terrain_contact): the terrain-A entry point
+// returns normals pointing from the field toward the shape (out of the
+// surface) and mid-surface points; penetration = -sd where sd is the signed
+// distance of the sample above the surface, so penetration >= 0 when
+// touching or penetrating and negative (down to -margin) for speculative
+// contacts within the margin, exactly like gjk_hint. The flipped wrapper
+// negates the normals so both argument orders share one code path.
+//
+// Samples are enumerated in a fixed order (determinism). When more than 16
+// samples are within the margin, the 16 with the largest penetration are
+// kept (first wins ties), then sm_reduce keeps the 4 deepest. Cylinder rims
+// are enumerated in a spread order (0, 180, 90, 270 degrees, then the
+// diagonals) so a resting cylinder keeps a symmetric support polygon after
+// reduction. Unlike the sphere path, samples generate pushout contacts at
+// any depth (a convex spawned inside the terrain is pushed out instead of
+// falling through); the speculative margin keeps normal simulation shallow.
+// feature = sample index, stable per material point (compound parts may
+// share indices, the same limitation as the GJK path's feature 0).
+// ============================================================================
+
+// Unit rim direction k (0..7) in the XZ plane, in spread order.
+priv fn bf_rim_dir(k: u64) -> math.Vec3 {
+    if k == 0u64 { return math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    if k == 1u64 { return math.Vec3.new(-1.0f32, 0.0f32, 0.0f32) }
+    if k == 2u64 { return math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+    if k == 3u64 { return math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let d = 0.7071068f32
+    if k == 4u64 { return math.Vec3.new(d, 0.0f32, d) }
+    if k == 5u64 { return math.Vec3.new(-d, 0.0f32, d) }
+    if k == 6u64 { return math.Vec3.new(d, 0.0f32, -d) }
+    math.Vec3.new(-d, 0.0f32, -d)
+}
+
+// Number of sample points of a convex shape: box 8 corners, cylinder 18
+// (2 rims x 8 + 2 centers), hull up to 16 vertices. 0 for other shapes.
+priv fn bf_sample_count(store: ShapeStore, shape: Shape) -> u64 {
+    let r = dp_rank(shape)
+    if r == 2u32 { return 8u64 }
+    if r == 3u32 { return 18u64 }
+    if r == 4u32 {
+        let Shape.ConvexHull { hull } = shape else { return 0u64 }
+        if !store.hulls.valid(hull.slot, hull.gen) { return 0u64 }
+        let s = store.hulls.slots[hull.slot.to_u64()]
+        let .Some(h) = s.value else { return 0u64 }
+        let n = h.points.len()
+        if n > 16u64 { return 16u64 }
+        return n
+    }
+    0u64
+}
+
+// Local-frame sample point idx of a convex shape. .None when out of range
+// or for non-convex shapes.
+priv fn bf_sample_local(store: ShapeStore, shape: Shape, idx: u64) -> Option<math.Vec3> {
+    let r = dp_rank(shape)
+    if r == 2u32 {
+        let Shape.Box { half_extents: he } = shape else { return .None }
+        if idx >= 8u64 { return .None }
+        let xi = idx % 4u64
+        let sx = if xi == 0u64 || xi == 3u64 { -1.0f32 } else { 1.0f32 }
+        let sz = if xi == 0u64 || xi == 1u64 { -1.0f32 } else { 1.0f32 }
+        let sy = if idx < 4u64 { -1.0f32 } else { 1.0f32 }
+        return .Some(math.Vec3.new(sx * he.x, sy * he.y, sz * he.z))
+    }
+    if r == 3u32 {
+        let Shape.Cylinder { radius: rad, half_height: hh } = shape else { return .None }
+        if idx >= 18u64 { return .None }
+        if idx >= 16u64 {
+            let sy = if idx == 16u64 { -hh } else { hh }
+            return .Some(math.Vec3.new(0.0f32, sy, 0.0f32))
+        }
+        let top = idx >= 8u64
+        let k = if top { idx - 8u64 } else { idx }
+        let sy = if top { hh } else { -hh }
+        let d = bf_rim_dir(k)
+        return .Some(math.Vec3.new(d.x * rad, sy, d.z * rad))
+    }
+    if r == 4u32 {
+        let Shape.ConvexHull { hull } = shape else { return .None }
+        if !store.hulls.valid(hull.slot, hull.gen) { return .None }
+        let s = store.hulls.slots[hull.slot.to_u64()]
+        let .Some(h) = s.value else { return .None }
+        if idx >= h.points.len() { return .None }
+        return .Some(h.points[idx])
+    }
+    .None
+}
+
+/// Heightfield (A) vs convex (B): sample-point contacts. Normal from the
+/// field toward the shape, mid-surface points, penetration = -sd (negative
+/// down to -margin for speculative contacts within the margin). Empty
+/// manifold for stale ids, non-finite poses, non-convex shapes or when no
+/// sample is within the margin.
+pub fn collide_heightfield_convex(store: ShapeStore, field: HeightfieldId, field_pose: ShapePose, shape: Shape, shape_pose: ShapePose, margin: f32) -> ShapeManifold {
+    if !shape_pose.position.is_finite() || !field_pose.position.is_finite() { return ShapeManifold.EMPTY }
+    if !std.f32.is_finite(margin) { return ShapeManifold.EMPTY }
+    let marg = if margin < 0.0f32 { 0.0f32 } else { margin }
+    if !store.heightfields.valid(field.slot, field.gen) { return ShapeManifold.EMPTY }
+    let fs = store.heightfields.slots[field.slot.to_u64()]
+    let .Some(hf) = fs.value else { return ShapeManifold.EMPTY }
+    let frot = if field_pose.rotation.is_finite() { field_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let fpose = ShapePose { position: field_pose.position, rotation: frot }
+    let srot = if shape_pose.rotation.is_finite() { shape_pose.rotation.normalize_or_identity() } else { math.Quat.IDENTITY }
+    let n_samples = bf_sample_count(store, shape)
+    let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
+    let raw_count = 0u64
+    for i in 0..n_samples {
+        let sl_opt = bf_sample_local(store, shape, i)
+        let .Some(sl) = sl_opt else { continue }
+        let pw = np_to_world(shape_pose.position, srot, sl)
+        let pl = np_to_local(fpose.position, frot, pw)
+        let smp = tc_hf_sample(hf, pl.x, pl.z)
+        let n_local = math.Vec3.new(-smp.dhdx, 1.0f32, -smp.dhdz).normalize_or_zero()
+        let sd = (pl.y - smp.h) * n_local.y
+        if sd > marg { continue }
+        let mid_local = math.Vec3.new(pl.x, (pl.y + smp.h) * 0.5f32, pl.z)
+        let cp = ContactPoint {
+            point: np_to_world(fpose.position, frot, mid_local),
+            normal: frot.mul_vec3(n_local),
+            penetration: -sd,
+            feature: std.u64.to_u32(i),
+        }
+        if raw_count < 16u64 {
+            raw[raw_count] = cp
+            raw_count = raw_count + 1u64
+        } else {
+            let worst = 0u64
+            for j in 1..16u64 {
+                if raw[j].penetration < raw[worst].penetration { worst = j }
+            }
+            if cp.penetration > raw[worst].penetration { raw[worst] = cp }
+        }
+    }
+    sm_reduce(raw, raw_count)
+}
+
+/// Convex (A) vs heightfield (B): flipped wrapper, normal from the shape
+/// toward the field. Used by the dispatch for rank(convex) < rank(field).
+pub fn collide_convex_heightfield(store: ShapeStore, shape: Shape, shape_pose: ShapePose, field: HeightfieldId, field_pose: ShapePose, margin: f32) -> ShapeManifold {
+    sm_flip(collide_heightfield_convex(store, field, field_pose, shape, shape_pose, margin))
+}

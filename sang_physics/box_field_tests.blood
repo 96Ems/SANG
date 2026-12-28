@@ -1,0 +1,231 @@
+namespace sang_physics
+
+// Tests of box_field.blood — convex (box, cylinder, hull) vs heightfield
+// sample contacts, speculative margin, flipped wrappers, world-level proofs
+// (rest, sleep, slide, no tunneling, determinism) and the explicit
+// UnsupportedPair error for convex vs trimesh.
+
+// Flat 9x9 heightfield store entry, cell 0.5, heights 0 (x,z in [-2,2]).
+priv fn bf_flat_field(mut store: ShapeStore) -> HeightfieldId fails { PhysicsError } {
+    let heights: Vec<f32> = Vec.with_capacity(81u64)
+    for i in 0..81u64 { heights.push(0.0f32) }
+    store.add_heightfield(heights.view_of(), 9u32, 9u32, 0.5f32)?
+}
+
+// Static flat field body in a world.
+priv fn bf_flat_body(mut w: World, mat: Material) -> BodyId fails { PhysicsError } {
+    let heights: Vec<f32> = Vec.with_capacity(81u64)
+    for i in 0..81u64 { heights.push(0.0f32) }
+    let fid = w.add_heightfield(heights.view_of(), 9u32, 9u32, 0.5f32)?
+    w.add_static(StaticImport {
+        shape: Shape.Heightfield { field: fid },
+        position: math.Vec3.ZERO,
+        material: mat,
+    })?
+}
+
+// Static ramp field body: h = 0.1 * x (downhill toward -x), 9x9, cell 0.5.
+priv fn bf_ramp_body(mut w: World, mat: Material) -> BodyId fails { PhysicsError } {
+    let heights: Vec<f32> = Vec.with_capacity(81u64)
+    for r in 0..9u64 {
+        for c in 0..9u64 {
+            let x = (c.to_f32() - 4.0f32) * 0.5f32
+            heights.push(0.1f32 * x)
+        }
+    }
+    let fid = w.add_heightfield(heights.view_of(), 9u32, 9u32, 0.5f32)?
+    w.add_static(StaticImport {
+        shape: Shape.Heightfield { field: fid },
+        position: math.Vec3.ZERO,
+        material: mat,
+    })?
+}
+
+// Steps a world n times at 1/60 s.
+priv fn bf_steps(mut w: World, n: u64) -> u64 fails { PhysicsError } {
+    for i in 0..n { w.step(1.0f32 / 60.0f32)? }
+    n
+}
+
+test "box_field: box corners rest on a flat field, flipped wrapper negates" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let flat = bf_flat_field(mut store)?
+    let pose = ShapePose.IDENTITY
+    let box = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    // Center y=0.49: bottom corners 1 cm into the ground.
+    let bpose = ShapePose { position: math.Vec3.new(0.0f32, 0.49f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m = collide_heightfield_convex(store, flat, pose, box, bpose, 0.0f32)
+    assert m.count == 4u32
+    for k in 0..4u64 {
+        assert v3_near(m.points[k].normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+        assert near32(m.points[k].penetration, 0.01f32, 1e-4f32)
+    }
+    let m2 = collide_convex_heightfield(store, box, bpose, flat, pose, 0.0f32)
+    assert m2.count == 4u32
+    for k in 0..4u64 {
+        assert v3_near(m2.points[k].normal, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 1e-4f32)
+        assert near32(m2.points[k].penetration, 0.01f32, 1e-4f32)
+    }
+    // Clearly above with zero margin: no contact.
+    let high = ShapePose { position: math.Vec3.new(0.0f32, 1.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m3 = collide_heightfield_convex(store, flat, pose, box, high, 0.0f32)
+    assert m3.count == 0u32
+    // Speculative margin 0.7: bottom corners at sd=0.5 -> 4 contacts, pen=-0.5.
+    let m4 = collide_heightfield_convex(store, flat, pose, box, high, 0.7f32)
+    assert m4.count == 4u32
+    for k in 0..4u64 {
+        assert near32(m4.points[k].penetration, -0.5f32, 1e-4f32)
+    }
+}
+
+test "box_field: cylinder rim samples give a symmetric support polygon" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let flat = bf_flat_field(mut store)?
+    let pose = ShapePose.IDENTITY
+    let cyl = Shape.Cylinder { radius: 0.3f32, half_height: 0.5f32 }
+    let cpose = ShapePose { position: math.Vec3.new(0.0f32, 0.49f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m = collide_heightfield_convex(store, flat, pose, cyl, cpose, 0.0f32)
+    assert m.count == 4u32
+    let sx = 0.0f32
+    let sz = 0.0f32
+    for k in 0..4u64 {
+        assert v3_near(m.points[k].normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+        assert near32(m.points[k].penetration, 0.01f32, 1e-4f32)
+        sx = sx + m.points[k].point.x
+        sz = sz + m.points[k].point.z
+    }
+    // The 4 kept rim points surround the axis (spread order survives reduction).
+    assert near32(sx / 4.0f32, 0.0f32, 0.05f32)
+    assert near32(sz / 4.0f32, 0.0f32, 0.05f32)
+}
+
+test "box_field: hull vertices rest on the field" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let flat = bf_flat_field(mut store)?
+    let hid = store.add_hull(cube_corners(0.3f32).view_of())?
+    let hull = Shape.ConvexHull { hull: hid }
+    let pose = ShapePose.IDENTITY
+    let hpose = ShapePose { position: math.Vec3.new(0.0f32, 0.29f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m = collide_heightfield_convex(store, flat, pose, hull, hpose, 0.0f32)
+    assert m.count == 4u32
+    for k in 0..4u64 {
+        assert v3_near(m.points[k].normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+        assert near32(m.points[k].penetration, 0.01f32, 1e-4f32)
+    }
+}
+
+test "box_field: a dropped box rests on the field and falls asleep" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.6f32, 0.0f32)
+    let _g = bf_flat_body(mut w, mat)?
+    let box = w.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 1.5f32, 0.0f32),
+        mass: 1.0f32,
+    }, [ColliderDef.new(Shape.Box { half_extents: math.Vec3.new(0.25f32, 0.25f32, 0.25f32) })])?
+    let _ = bf_steps(mut w, 240u64)?
+    let p = w.body_position(box) ?? math.Vec3.ZERO
+    assert near32(p.y, 0.25f32, 0.03f32)
+    assert (w.body_sleeping(box) ?? false)
+}
+
+test "box_field: a fast box does not tunnel through the field" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.6f32, 0.0f32)
+    let _g = bf_flat_body(mut w, mat)?
+    let box = w.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+        linear_velocity: math.Vec3.new(0.0f32, -40.0f32, 0.0f32),
+        mass: 1.0f32,
+    }, [ColliderDef.new(Shape.Box { half_extents: math.Vec3.new(0.25f32, 0.25f32, 0.25f32) })])?
+    let _ = bf_steps(mut w, 60u64)?
+    let p = w.body_position(box) ?? math.Vec3.ZERO
+    // Stopped by the speculative contacts, resting near the surface.
+    assert near32(p.y, 0.25f32, 0.15f32)
+}
+
+test "box_field: a cylinder stands upright and sleeps on the field" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.6f32, 0.0f32)
+    let _g = bf_flat_body(mut w, mat)?
+    let cyl = w.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 1.2f32, 0.0f32),
+        mass: 1.0f32,
+    }, [ColliderDef.new(Shape.Cylinder { radius: 0.2f32, half_height: 0.4f32 })])?
+    let _ = bf_steps(mut w, 240u64)?
+    let p = w.body_position(cyl) ?? math.Vec3.ZERO
+    let q = w.body_rotation(cyl) ?? math.Quat.IDENTITY
+    assert near32(p.y, 0.4f32, 0.05f32)
+    assert q.mul_vec3(math.Vec3.Y).y > 0.99f32
+    assert (w.body_sleeping(cyl) ?? false)
+}
+
+test "box_field: a box slides down a ramp field without tunneling" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mat = Material.new(0.02f32, 0.0f32)
+    let _g = bf_ramp_body(mut w, mat)?
+    let box = w.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.5f32, 0.35f32, 0.0f32),
+        mass: 1.0f32,
+    }, [ColliderDef {
+        shape: Shape.Box { half_extents: math.Vec3.new(0.2f32, 0.2f32, 0.2f32) },
+        material: mat,
+    }])?
+    let _ = bf_steps(mut w, 150u64)?
+    let p = w.body_position(box) ?? math.Vec3.ZERO
+    // Slid downhill (toward -x) and stayed above the surface h = 0.1 * x.
+    assert p.x < 0.25f32
+    assert p.y > 0.1f32 * p.x - 0.08f32
+}
+
+test "box_field: convex vs trimesh fails explicitly when close, empty when far" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mesh = tc_quad(mut store)
+    let mesh_shape = Shape.TriMesh { mesh: mesh }
+    let box = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    let near = ShapePose { position: math.Vec3.new(0.0f32, 0.4f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let e: Option<PhysicsError> = try {
+        let _m = collide_shapes(store, box, near, mesh_shape, ShapePose.IDENTITY)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert e == .Some(PhysicsError.UnsupportedPair)
+    let far = ShapePose { position: math.Vec3.new(0.0f32, 50.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m = collide_shapes(store, box, far, mesh_shape, ShapePose.IDENTITY)?
+    assert m.count == 0u32
+}
+
+test "box_field: two identical worlds stay bit-identical" {
+    let mat = Material.new(0.6f32, 0.0f32)
+    let w1 = World.new(WorldConfig.DEFAULT)
+    let _g1 = bf_flat_body(mut w1, mat)?
+    let _b1 = w1.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 1.5f32, 0.0f32),
+        mass: 1.0f32,
+    }, [ColliderDef.new(Shape.Box { half_extents: math.Vec3.new(0.25f32, 0.25f32, 0.25f32) })])?
+    let _c1 = w1.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.6f32, 2.0f32, 0.0f32),
+        mass: 0.5f32,
+    }, [ColliderDef.new(Shape.Cylinder { radius: 0.2f32, half_height: 0.3f32 })])?
+    let w2 = World.new(WorldConfig.DEFAULT)
+    let _g2 = bf_flat_body(mut w2, mat)?
+    let _b2 = w2.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.0f32, 1.5f32, 0.0f32),
+        mass: 1.0f32,
+    }, [ColliderDef.new(Shape.Box { half_extents: math.Vec3.new(0.25f32, 0.25f32, 0.25f32) })])?
+    let _c2 = w2.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: math.Vec3.new(0.6f32, 2.0f32, 0.0f32),
+        mass: 0.5f32,
+    }, [ColliderDef.new(Shape.Cylinder { radius: 0.2f32, half_height: 0.3f32 })])?
+    let _ = bf_steps(mut w1, 240u64)?
+    let _ = bf_steps(mut w2, 240u64)?
+    assert w1.checksum() == w2.checksum()
+}
