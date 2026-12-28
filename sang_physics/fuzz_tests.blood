@@ -1,0 +1,127 @@
+namespace sang_physics
+
+// Tests of random worlds with boxes, cylinders and convex hulls on a
+// heightfield (lot 8): no NaN, no energy growth, all bodies in bounds.
+// Spawn uses rejection sampling (no initial overlap: overlap correction
+// would inject energy and invalidate the energy proof). Reuses SvRng and
+// cube_corners from the other test files (same package).
+
+priv fn fz_steps(mut w: World, n: u64) -> u64 fails { PhysicsError } {
+    for i in 0..n { w.step(1.0f32 / 60.0f32)? }
+    n
+}
+
+// Flat 81x81 heightfield, cell 2.0 (160 x 160 m), heights 0.
+priv fn fz_field_body(mut w: World, mat: Material) -> BodyId fails { PhysicsError } {
+    let heights: Vec<f32> = Vec.with_capacity(6561u64)
+    for i in 0..6561u64 { heights.push(0.0f32) }
+    let fid = w.add_heightfield(heights.view_of(), 81u32, 81u32, 2.0f32)?
+    w.add_static(StaticImport {
+        shape: Shape.Heightfield { field: fid },
+        position: math.Vec3.ZERO,
+        material: mat,
+    })?
+}
+
+// Random rotation: random axis, random angle.
+priv fn fz_rand_quat(mut r: SvRng) -> math.Quat {
+    let ax = sv_rng_f32(mut r) * 2.0f32 - 1.0f32
+    let ay = sv_rng_f32(mut r) * 2.0f32 - 1.0f32
+    let az = sv_rng_f32(mut r) * 2.0f32 - 1.0f32
+    let axis = math.Vec3.new(ax, ay, az)
+    let len = axis.length()
+    let u = if len > 1e-3f32 { axis.scale(1.0f32 / len) } else { math.Vec3.Y }
+    math.Quat.from_axis_angle(u, sv_rng_f32(mut r) * 6.2831855f32)
+}
+
+test "fuzz: random boxes, cylinders and hulls on a heightfield — no NaN, no energy growth, in bounds (3 seeds)" {
+    for seed in 1u64..4u64 {
+        let w = World.new(WorldConfig.DEFAULT)
+        let mat = Material.new(0.5f32, 0.05f32)
+        let _g = fz_field_body(mut w, mat)?
+        let r = SvRng { state: seed * 2654435761u64 + 999u64 }
+        let ids: Vec<BodyId> = Vec.with_capacity(24u64)
+        let masses: Vec<f32> = Vec.with_capacity(24u64)
+        let bounds: Vec<f32> = Vec.with_capacity(24u64)
+        let inerts: Vec<f32> = Vec.with_capacity(24u64)
+        let e0 = 0.0f32
+        let placed = 0u64
+        while placed < 24u64 {
+            let x = sv_rng_f32(mut r) * 40.0f32 - 20.0f32
+            let z = sv_rng_f32(mut r) * 40.0f32 - 20.0f32
+            let y = 2.0f32 + sv_rng_f32(mut r) * 8.0f32
+            let kind = placed % 3u64
+            let m = 0.5f32 + sv_rng_f32(mut r) * 1.5f32
+            let q = fz_rand_quat(mut r)
+            let hx = 0.15f32 + sv_rng_f32(mut r) * 0.35f32
+            let hy = 0.15f32 + sv_rng_f32(mut r) * 0.35f32
+            let hz = 0.15f32 + sv_rng_f32(mut r) * 0.35f32
+            let shape: Shape = Shape.Sphere { radius: 0.2f32 }
+            let bound = 0.2f32
+            let inert = 0.1f32
+            if kind == 0u64 {
+                shape = Shape.Box { half_extents: math.Vec3.new(hx, hy, hz) }
+                bound = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+                inert = m * (hx * hx + hy * hy + hz * hz) / 3.0f32
+            }
+            if kind == 1u64 {
+                let rad = 0.15f32 + sv_rng_f32(mut r) * 0.25f32
+                let hh = 0.2f32 + sv_rng_f32(mut r) * 0.4f32
+                shape = Shape.Cylinder { radius: rad, half_height: hh }
+                bound = std.f32.sqrt(rad * rad + hh * hh)
+                inert = 0.5f32 * m * (rad * rad + hh * hh)
+            }
+            if kind == 2u64 {
+                // Hull from a randomly scaled box corner cloud (always convex).
+                let base = cube_corners(1.0f32)
+                let pts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+                for p in base {
+                    pts.push(math.Vec3.new(p.x * hx, p.y * hy, p.z * hz))
+                }
+                let hid = w.add_hull(pts.view_of())?
+                shape = Shape.ConvexHull { hull: hid }
+                bound = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+                inert = m * (hx * hx + hy * hy + hz * hz) / 3.0f32
+            }
+            // Rejection sampling: no initial overlap (bounding spheres).
+            let ok = true
+            for j in 0..ids.len() {
+                let p = w.body_position(ids[j]) ?? math.Vec3.ZERO
+                let dx = p.x - x
+                let dy = p.y - y
+                let dz = p.z - z
+                let rr = bound + bounds[j]
+                if dx * dx + dy * dy + dz * dz < rr * rr { ok = false }
+            }
+            if !ok { continue }
+            let id = w.add_body(BodyDef {
+                kind: BodyKind.Dynamic,
+                position: math.Vec3.new(x, y, z),
+                rotation: q,
+                mass: m,
+            }, [ColliderDef { shape: shape, material: mat }])?
+            ids.push(id)
+            masses.push(m)
+            bounds.push(bound)
+            inerts.push(inert)
+            e0 = e0 + m * 9.81f32 * y
+            placed = placed + 1u64
+        }
+        let _ = fz_steps(mut w, 600u64)?
+        let e1 = 0.0f32
+        for i in 0..ids.len() {
+            let p = w.body_position(ids[i]) ?? math.Vec3.ZERO
+            let v = w.body_linear_velocity(ids[i]) ?? math.Vec3.ZERO
+            let om = w.body_angular_velocity(ids[i]) ?? math.Vec3.ZERO
+            assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+            assert std.f32.is_finite(v.x) && std.f32.is_finite(om.x)
+            assert p.x.abs() < 100.0f32 && p.z.abs() < 100.0f32 && p.y > -20.0f32 && p.y < 50.0f32
+            let m = masses[i]
+            e1 = e1 + 0.5f32 * m * v.length_sq() + 0.5f32 * inerts[i] * om.length_sq() + m * 9.81f32 * p.y
+        }
+        // Loose tolerance: the scalar inertia approximation and resting
+        // contacts absorb small errors; an explosion (energy x4 from overlap
+        // spawns) would blow far past it.
+        assert e1 <= e0 * 1.05f32 + 2.0f32
+    }
+}

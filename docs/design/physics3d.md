@@ -340,3 +340,15 @@ Date: 2026-12-28, branch `physics3d` (after merging `develop`, merge commit 4a68
 - Lesson: the control threshold must respect the physics — a spinning ball
   on flat ground settles to pure rolling at I/(I+m r^2)*w0, not at w0.
 
+
+## Lot 8 — random worlds with boxes, cylinders and hulls (A.5)
+
+- `fuzz_tests.blood`: 3 seeds x 24 bodies (8 boxes, 8 cylinders, 8 hulls
+  from randomly scaled box corner clouds), random orientations, dropped on
+  a flat 160x160 m heightfield — exercising the lot-5 sample contacts.
+  Rejection sampling spawn (bounding spheres, no initial overlap).
+- Proofs per seed: all positions/velocities finite, all bodies in bounds
+  (|x|,|z| < 100, -20 < y < 50), total energy (KE + PE, scalar inertia
+  approximation) never grows past e0 * 1.05 + 2.0 after 600 steps.
+- Full suite 103/103 green; pinned checksum unchanged.
+
