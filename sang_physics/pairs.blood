@@ -1,0 +1,304 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::pairs — the Broadphase: incremental sync of collider proxies
+// into the dynamic and static trees, canonical pair collection and the
+// brute-force reference used by the parity tests.
+// ============================================================================
+
+/// One collider proxy fed to the broadphase at each sync. seq is the
+/// canonical order key (collider creation sequence).
+@derive(Copy)
+pub struct BpItem {
+    pub collider: ColliderId
+    pub body_slot: u32
+    pub aabb: math.Aabb
+    pub is_static: bool
+    pub is_dynamic: bool
+    pub is_sleeping: bool
+    pub is_sensor: bool
+    pub layer: u32
+    pub mask: u32
+    pub seq: u64
+}
+
+pub const BpItem.NONE: BpItem = BpItem {
+    collider: ColliderId.NONE,
+    body_slot: 0u32,
+    aabb: math.Aabb.EMPTY,
+    is_static: false,
+    is_dynamic: false,
+    is_sleeping: false,
+    is_sensor: false,
+    layer: 0u32,
+    mask: 0u32,
+    seq: 0u64,
+}
+
+/// One broadphase pair in canonical order (a_seq < b_seq).
+@derive(Copy, Eq, Show)
+pub struct BpPair {
+    pub a: ColliderId
+    pub b: ColliderId
+    pub a_seq: u64
+    pub b_seq: u64
+}
+
+/// Broadphase over a fixed collider capacity. All buffers are reserved at
+/// construction; sync, collect_pairs and queries never allocate.
+pub struct Broadphase {
+    priv dynamic: BvhTree
+    priv statics: BvhTree
+    priv max_colliders: u64
+    priv node_of: Vec<u32>
+    priv in_static: Vec<bool>
+    priv item_of: Vec<BpItem>
+    priv present: Vec<u32>
+    priv seen: Vec<bool>
+    priv pairs: Vec<BpPair>
+    priv pairs_cap: u64
+    priv scratch: Vec<u32>
+    priv sort_scratch: Vec<BpPair>
+}
+
+/// Creates a broadphase. max_pairs bounds the pairs of one collection;
+/// exceeding it is an explicit PhysicsError.CapacityFull. margin is the
+/// fat-aabb margin of both trees (cleaned by BvhTree.new).
+pub fn Broadphase.new(max_colliders: u64, max_pairs: u64, margin: f32) -> Broadphase {
+    let cap = std.num.max(max_colliders, 1u64)
+    Broadphase {
+        dynamic: BvhTree.new(cap, margin),
+        statics: BvhTree.new(cap, margin),
+        max_colliders: cap,
+        node_of: Vec.filled<u32>(cap, BVH_NONE),
+        in_static: Vec.filled<bool>(cap, false),
+        item_of: Vec.filled<BpItem>(cap, BpItem.NONE),
+        present: Vec.with_capacity<u32>(cap),
+        seen: Vec.filled<bool>(cap, false),
+        pairs: Vec.with_capacity<BpPair>(max_pairs),
+        pairs_cap: max_pairs,
+        scratch: Vec.with_capacity<u32>(cap),
+        sort_scratch: Vec.with_capacity<BpPair>(max_pairs),
+    }
+}
+
+/// Number of pairs of the last collection.
+pub fn Broadphase.pair_count(bp: Broadphase) -> u64 { bp.pairs.len() }
+
+/// Pairs of the last collection, in canonical sorted order.
+pub fn Broadphase.pairs(bp: Broadphase) -> [BpPair] { bp.pairs.view_of() }
+
+/// Whether a pair of items must be generated: at least one dynamic body,
+/// not both asleep-or-static, different bodies, layers and masks agree.
+priv fn pair_needed(a: BpItem, b: BpItem) -> bool {
+    if !(a.is_dynamic || b.is_dynamic) { return false }
+    if (a.is_static || a.is_sleeping) && (b.is_static || b.is_sleeping) { return false }
+    if a.body_slot == b.body_slot { return false }
+    (a.layer & b.mask) != 0u32 && (b.layer & a.mask) != 0u32
+}
+
+priv fn make_pair(a: BpItem, b: BpItem) -> BpPair {
+    if a.seq < b.seq {
+        BpPair { a: a.collider, b: b.collider, a_seq: a.seq, b_seq: b.seq }
+    } else {
+        BpPair { a: b.collider, b: a.collider, a_seq: b.seq, b_seq: a.seq }
+    }
+}
+
+priv fn emit_pair(mut pairs: Vec<BpPair>, cap: u64, a: BpItem, b: BpItem) fails { PhysicsError } {
+    if pairs.len() >= cap { fail .CapacityFull }
+    pairs.push(make_pair(a, b))
+}
+
+/// Synchronizes the broadphase with the complete list of live collider
+/// proxies (any order). New items are inserted, missing ones removed,
+/// moved ones refit or reinserted (fat margins), items changing tree
+/// (static <-> mobile) are moved. Fails with InvalidInput (non-finite
+/// aabb, out-of-range slot) or CapacityFull.
+pub fn Broadphase.sync(mut bp: Broadphase, items: [BpItem]) fails { PhysicsError } {
+    for slot in bp.present {
+        bp.seen[slot.to_u64()] = false
+    }
+    for it in items {
+        if !it.aabb.is_finite() { fail .InvalidInput }
+        let slot = it.collider.slot
+        if slot.to_u64() >= bp.max_colliders { fail .InvalidInput }
+        bp.seen[slot.to_u64()] = true
+        let node = bp.node_of[slot.to_u64()]
+        if node == BVH_NONE {
+            let leaf = if it.is_static {
+                bp.statics.insert(slot, it.aabb)?
+            } else {
+                bp.dynamic.insert(slot, it.aabb)?
+            }
+            bp.node_of[slot.to_u64()] = leaf
+            bp.in_static[slot.to_u64()] = it.is_static
+            bp.item_of[slot.to_u64()] = it
+            bp.present.push(slot)
+        } else {
+            let old = bp.item_of[slot.to_u64()]
+            if old.is_static != it.is_static {
+                if old.is_static {
+                    bp.statics.remove(node)?
+                } else {
+                    bp.dynamic.remove(node)?
+                }
+                let leaf = if it.is_static {
+                    bp.statics.insert(slot, it.aabb)?
+                } else {
+                    bp.dynamic.insert(slot, it.aabb)?
+                }
+                bp.node_of[slot.to_u64()] = leaf
+                bp.in_static[slot.to_u64()] = it.is_static
+                bp.item_of[slot.to_u64()] = it
+            } else {
+                let updated = if it.is_static {
+                    bp.statics.update(node, it.aabb)?
+                } else {
+                    bp.dynamic.update(node, it.aabb)?
+                }
+                bp.node_of[slot.to_u64()] = updated
+                bp.item_of[slot.to_u64()] = it
+            }
+        }
+    }
+    // Remove items absent from the new list.
+    let k = 0u64
+    while k < bp.present.len() {
+        let slot = bp.present[k]
+        if !bp.seen[slot.to_u64()] {
+            let node = bp.node_of[slot.to_u64()]
+            if bp.in_static[slot.to_u64()] {
+                bp.statics.remove(node)?
+            } else {
+                bp.dynamic.remove(node)?
+            }
+            bp.node_of[slot.to_u64()] = BVH_NONE
+            let _ = bp.present.swap_remove(k) ?? 0u32
+        } else {
+            k = k + 1u64
+        }
+    }
+}
+
+/// Collects the pairs of the current item set into the internal buffer,
+/// canonically sorted. Dynamic-tree items are queried against both trees;
+/// static items are never queried (no static-static pairs). Returns the
+/// pair count. Fails with CapacityFull when max_pairs is exceeded.
+pub fn Broadphase.collect_pairs(mut bp: Broadphase) -> u64 fails { PhysicsError } {
+    bp.pairs.clear()
+    for slot in bp.present {
+        let it = bp.item_of[slot.to_u64()]
+        if !it.is_static {
+            // Against the dynamic tree: each unordered pair once (seq order).
+            bp.scratch.clear()
+            let _ = bp.dynamic.query_into(it.aabb, mut bp.scratch)?
+            for q in bp.scratch {
+                let other_slot = bp.dynamic.nodes[q.to_u64()].item
+                if other_slot != slot {
+                    let other = bp.item_of[other_slot.to_u64()]
+                    if other.seq > it.seq && pair_needed(it, other) {
+                        emit_pair(mut bp.pairs, bp.pairs_cap, it, other)?
+                    }
+                }
+            }
+            // Against the static tree.
+            bp.scratch.clear()
+            let _ = bp.statics.query_into(it.aabb, mut bp.scratch)?
+            for q in bp.scratch {
+                let other_slot = bp.statics.nodes[q.to_u64()].item
+                let other = bp.item_of[other_slot.to_u64()]
+                if pair_needed(it, other) {
+                    emit_pair(mut bp.pairs, bp.pairs_cap, it, other)?
+                }
+            }
+        }
+    }
+    sort_pairs(mut bp.pairs, mut bp.sort_scratch)
+    bp.pairs.len()
+}
+
+priv fn pair_less(a: BpPair, b: BpPair) -> bool {
+    if a.a_seq != b.a_seq { return a.a_seq < b.a_seq }
+    a.b_seq < b.b_seq
+}
+
+/// One bottom-up merge pass: merges adjacent runs of width from src into
+/// dst (cleared first). Stable: equal keys take the left run first.
+priv fn merge_pass(mut dst: Vec<BpPair>, src: [BpPair], width: u64) {
+    dst.clear()
+    let n = src.len()
+    let i = 0u64
+    while i < n {
+        let mid = if i + width < n { i + width } else { n }
+        let end = if mid + width < n { mid + width } else { n }
+        let a = i
+        let b = mid
+        while a < mid && b < end {
+            if pair_less(src[b], src[a]) {
+                dst.push(src[b])
+                b = b + 1u64
+            } else {
+                dst.push(src[a])
+                a = a + 1u64
+            }
+        }
+        while a < mid {
+            dst.push(src[a])
+            a = a + 1u64
+        }
+        while b < end {
+            dst.push(src[b])
+            b = b + 1u64
+        }
+        i = end
+    }
+}
+
+/// Stable bottom-up merge sort of pairs by (a_seq, b_seq). Deterministic,
+/// O(n log n), no allocation (scratch reserved at construction).
+priv fn sort_pairs(mut pairs: Vec<BpPair>, mut scratch: Vec<BpPair>) {
+    let n = pairs.len()
+    if n < 2u64 { return }
+    scratch.clear()
+    for i in 0..n {
+        scratch.push(pairs[i])
+    }
+    let width = 1u64
+    let src_is_scratch = true
+    while width < n {
+        if src_is_scratch {
+            merge_pass(mut pairs, scratch.view_of(), width)
+        } else {
+            merge_pass(mut scratch, pairs.view_of(), width)
+        }
+        src_is_scratch = !src_is_scratch
+        width = width * 2u64
+    }
+    if src_is_scratch {
+        pairs.clear()
+        for p in scratch {
+            pairs.push(p)
+        }
+    }
+}
+
+/// Reference O(n^2) pair generation with the exact same filter rules and
+/// canonical sort as the tree broadphase. Used by the parity tests and
+/// available for debugging. out and scratch must have capacity >= cap.
+pub fn brute_pairs(items: [BpItem], mut out: Vec<BpPair>, mut scratch: Vec<BpPair>, cap: u64) -> u64 fails { PhysicsError } {
+    out.clear()
+    let n = items.len()
+    for i in 0..n {
+        let a = items[i]
+        for j in i + 1u64..n {
+            let b = items[j]
+            if a.aabb.intersects(b.aabb) && pair_needed(a, b) {
+                if out.len() >= cap { fail .CapacityFull }
+                out.push(make_pair(a, b))
+            }
+        }
+    }
+    sort_pairs(mut out, mut scratch)
+    out.len()
+}

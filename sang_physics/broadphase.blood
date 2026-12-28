@@ -1,0 +1,378 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::broadphase — dynamic AABB tree with margins for moving
+// colliders, a separate static tree, and canonically sorted pairs.
+//
+// Design notes (Fletch defects avoided, see docs/design/physics3d.md):
+// - leaf acceptance tests the TIGHT aabb, so tree pairs are exactly the
+//   tight-overlap pairs: parity with brute force is exact, not approximate;
+// - fat (margin) bounds only accelerate traversal and keep the tree valid
+//   while an item moves inside them (no reinsert);
+// - pairs are emitted once, in canonical (seq) order, then stable-sorted by
+//   (a_seq, b_seq) with a bottom-up merge sort (no O(n^2) insertion sort);
+// - pair capacity full is an explicit PhysicsError.CapacityFull;
+// - all buffers are reserved at construction: zero allocation in sync,
+//   collect_pairs and queries.
+// ============================================================================
+
+pub const BVH_NONE: u32 = 0xFFFFFFFFu32
+/// Fixed traversal stack depth; a balanced tree never comes close.
+pub const BVH_STACK_CAP: u64 = 128u64
+
+/// One node of a binary AABB tree. Internal nodes have two children; leaves
+/// hold one item index. aabb is the fat bound used for traversal, tight the
+/// exact bound tested at leaf acceptance (leaves only).
+@derive(Copy)
+pub struct BvhNode {
+    pub aabb: math.Aabb
+    pub tight: math.Aabb
+    pub parent: u32
+    pub child1: u32
+    pub child2: u32
+    pub item: u32
+    pub height: u32
+}
+
+/// Binary AABB tree with fattened leaf bounds, SAH descent, walk-up refit
+/// and AVL rebalancing. Nodes are stored in a fixed-capacity Vec; free
+/// nodes are recycled through a linked list (deterministic LIFO).
+pub struct BvhTree {
+    priv nodes: Vec<BvhNode>
+    priv root: u32
+    priv free_head: u32
+    priv free_count: u64
+    priv node_cap: u64
+    priv margin: f32
+    priv count: u64
+}
+
+priv fn aabb_surface(a: math.Aabb) -> f32 {
+    let e = a.extents()
+    2.0f32 * (e.x * e.y + e.y * e.z + e.z * e.x)
+}
+
+priv fn aabb_union(a: math.Aabb, b: math.Aabb) -> math.Aabb {
+    math.Aabb.new(a.min.min(b.min), a.max.max(b.max))
+}
+
+priv fn aabb_contains(outer: math.Aabb, inner: math.Aabb) -> bool {
+    outer.min.x <= inner.min.x && outer.min.y <= inner.min.y && outer.min.z <= inner.min.z
+    && inner.max.x <= outer.max.x && inner.max.y <= outer.max.y && inner.max.z <= outer.max.z
+}
+
+priv fn aabb_enlarge(a: math.Aabb, margin: f32) -> math.Aabb {
+    let m = math.Vec3.splat(margin)
+    math.Aabb.new(a.min.sub(m), a.max.add(m))
+}
+
+/// Creates a tree with room for capacity_items leaves (2x nodes reserved).
+/// margin is cleaned: non-finite or negative -> 0.1.
+pub fn BvhTree.new(capacity_items: u64, margin: f32) -> BvhTree {
+    let cap = std.num.max(capacity_items, 1u64)
+    let m = if std.f32.is_finite(margin) && margin >= 0.0f32 { margin } else { 0.1f32 }
+    BvhTree {
+        nodes: Vec.with_capacity<BvhNode>(2u64 * cap),
+        root: BVH_NONE,
+        free_head: BVH_NONE,
+        free_count: 0u64,
+        node_cap: 2u64 * cap,
+        margin: m,
+        count: 0u64,
+    }
+}
+
+/// Number of leaves in the tree.
+pub fn BvhTree.len(tree: BvhTree) -> u64 { tree.count }
+
+/// Removes all leaves (nodes are recycled, capacity kept).
+pub fn BvhTree.clear(mut tree: BvhTree) {
+    tree.nodes.clear()
+    tree.root = BVH_NONE
+    tree.free_head = BVH_NONE
+    tree.free_count = 0u64
+    tree.count = 0u64
+}
+
+priv fn alloc_node(mut tree: BvhTree) -> u32 fails { PhysicsError } {
+    if tree.free_head != BVH_NONE {
+        let i = tree.free_head
+        tree.free_head = tree.nodes[i.to_u64()].parent
+        tree.free_count = tree.free_count - 1u64
+        return i
+    }
+    if tree.nodes.len() >= tree.node_cap { fail .CapacityFull }
+    let i = tree.nodes.len().to_u32()
+    tree.nodes.push(BvhNode {
+        aabb: math.Aabb.EMPTY,
+        tight: math.Aabb.EMPTY,
+        parent: BVH_NONE,
+        child1: BVH_NONE,
+        child2: BVH_NONE,
+        item: BVH_NONE,
+        height: 0u32,
+    })
+    i
+}
+
+priv fn free_node(mut tree: BvhTree, i: u32) {
+    tree.nodes[i.to_u64()].parent = tree.free_head
+    tree.nodes[i.to_u64()].item = BVH_NONE
+    tree.free_head = i
+    tree.free_count = tree.free_count + 1u64
+}
+
+priv fn refit_node(mut tree: BvhTree, i: u32) {
+    let n = tree.nodes[i.to_u64()]
+    let c1 = tree.nodes[n.child1.to_u64()]
+    let c2 = tree.nodes[n.child2.to_u64()]
+    tree.nodes[i.to_u64()].aabb = aabb_union(c1.aabb, c2.aabb)
+    tree.nodes[i.to_u64()].height = 1u32 + std.num.max(c1.height, c2.height)
+}
+
+/// AVL rebalance at node i; returns the subtree root after a possible
+/// rotation (the taller child rises, keeping its taller grandchild).
+priv fn balance(mut tree: BvhTree, i_a: u32) -> u32 {
+    let a = tree.nodes[i_a.to_u64()]
+    if a.item != BVH_NONE { return i_a }
+    let i_b = a.child1
+    let i_c = a.child2
+    let h_b = tree.nodes[i_b.to_u64()].height
+    let h_c = tree.nodes[i_c.to_u64()].height
+    let diff = h_c.to_i64() - h_b.to_i64()
+    if diff >= -1i64 && diff <= 1i64 { return i_a }
+    if diff > 1i64 {
+        // Right-heavy: C rises, A becomes C.child1, A.child2 gets the
+        // shorter grandchild, C.child2 keeps the taller one.
+        let c = tree.nodes[i_c.to_u64()]
+        let i_f = c.child1
+        let i_g = c.child2
+        let h_f = tree.nodes[i_f.to_u64()].height
+        let h_g = tree.nodes[i_g.to_u64()].height
+        tree.nodes[i_c.to_u64()].child1 = i_a
+        tree.nodes[i_c.to_u64()].parent = a.parent
+        tree.nodes[i_a.to_u64()].parent = i_c
+        if a.parent != BVH_NONE {
+            if tree.nodes[a.parent.to_u64()].child1 == i_a {
+                tree.nodes[a.parent.to_u64()].child1 = i_c
+            } else {
+                tree.nodes[a.parent.to_u64()].child2 = i_c
+            }
+        } else {
+            tree.root = i_c
+        }
+        if h_f > h_g {
+            tree.nodes[i_c.to_u64()].child2 = i_f
+            tree.nodes[i_a.to_u64()].child2 = i_g
+            tree.nodes[i_g.to_u64()].parent = i_a
+        } else {
+            tree.nodes[i_c.to_u64()].child2 = i_g
+            tree.nodes[i_a.to_u64()].child2 = i_f
+            tree.nodes[i_f.to_u64()].parent = i_a
+        }
+        refit_node(mut tree, i_a)
+        refit_node(mut tree, i_c)
+        return i_c
+    }
+    // Left-heavy: mirror image, B rises and A becomes B.child2.
+    let b = tree.nodes[i_b.to_u64()]
+    let i_d = b.child1
+    let i_e = b.child2
+    let h_d = tree.nodes[i_d.to_u64()].height
+    let h_e = tree.nodes[i_e.to_u64()].height
+    tree.nodes[i_b.to_u64()].child2 = i_a
+    tree.nodes[i_b.to_u64()].parent = a.parent
+    tree.nodes[i_a.to_u64()].parent = i_b
+    if a.parent != BVH_NONE {
+        if tree.nodes[a.parent.to_u64()].child1 == i_a {
+            tree.nodes[a.parent.to_u64()].child1 = i_b
+        } else {
+            tree.nodes[a.parent.to_u64()].child2 = i_b
+        }
+    } else {
+        tree.root = i_b
+    }
+    if h_d > h_e {
+        tree.nodes[i_b.to_u64()].child1 = i_d
+        tree.nodes[i_a.to_u64()].child1 = i_e
+        tree.nodes[i_e.to_u64()].parent = i_a
+    } else {
+        tree.nodes[i_b.to_u64()].child1 = i_e
+        tree.nodes[i_a.to_u64()].child1 = i_d
+        tree.nodes[i_d.to_u64()].parent = i_a
+    }
+    refit_node(mut tree, i_a)
+    refit_node(mut tree, i_b)
+    i_b
+}
+
+/// Walk from node i to the root: rebalance, refit, continue at parent.
+priv fn walk_up(mut tree: BvhTree, start: u32) {
+    let i = start
+    while i != BVH_NONE {
+        let root = balance(mut tree, i)
+        refit_node(mut tree, root)
+        i = tree.nodes[root.to_u64()].parent
+    }
+}
+
+priv fn descent_cost(tree: BvhTree, child: u32, aabb: math.Aabb, inheritance: f32) -> f32 {
+    let n = tree.nodes[child.to_u64()]
+    let merged = aabb_surface(aabb_union(n.aabb, aabb))
+    if n.item != BVH_NONE {
+        merged + inheritance
+    } else {
+        (merged - aabb_surface(n.aabb)) + inheritance
+    }
+}
+
+/// Descend from the root to the leaf whose sibling-ship costs least
+/// (surface area heuristic). Ties go to child1 (deterministic).
+priv fn pick_sibling(tree: BvhTree, aabb: math.Aabb) -> u32 {
+    let i = tree.root
+    while tree.nodes[i.to_u64()].item == BVH_NONE {
+        let n = tree.nodes[i.to_u64()]
+        let combined = aabb_surface(aabb_union(n.aabb, aabb))
+        let inheritance = 2.0f32 * (combined - aabb_surface(n.aabb))
+        let cost1 = descent_cost(tree, n.child1, aabb, inheritance)
+        let cost2 = descent_cost(tree, n.child2, aabb, inheritance)
+        i = if cost2 < cost1 { n.child2 } else { n.child1 }
+    }
+    i
+}
+
+/// Inserts an item with its tight aabb; the leaf gets fat bounds enlarged
+/// by the tree margin. Returns the leaf node index. Fails with
+/// PhysicsError.InvalidInput (non-finite aabb) or CapacityFull.
+pub fn BvhTree.insert(mut tree: BvhTree, item: u32, tight: math.Aabb) -> u32 fails { PhysicsError } {
+    if !tight.is_finite() { fail .InvalidInput }
+    let fat = aabb_enlarge(tight, tree.margin)
+    let needed = if tree.root == BVH_NONE { 1u64 } else { 2u64 }
+    if tree.free_count + (tree.node_cap - tree.nodes.len()) < needed { fail .CapacityFull }
+    let leaf = alloc_node(mut tree)?
+    tree.nodes[leaf.to_u64()] = BvhNode {
+        aabb: fat,
+        tight: tight,
+        parent: BVH_NONE,
+        child1: BVH_NONE,
+        child2: BVH_NONE,
+        item: item,
+        height: 0u32,
+    }
+    if tree.root == BVH_NONE {
+        tree.root = leaf
+        tree.count = tree.count + 1u64
+        return leaf
+    }
+    let sibling = pick_sibling(tree, fat)
+    let old_parent = tree.nodes[sibling.to_u64()].parent
+    let new_parent = alloc_node(mut tree)?
+    tree.nodes[new_parent.to_u64()] = BvhNode {
+        aabb: aabb_union(tree.nodes[sibling.to_u64()].aabb, fat),
+        tight: math.Aabb.EMPTY,
+        parent: old_parent,
+        child1: sibling,
+        child2: leaf,
+        item: BVH_NONE,
+        height: tree.nodes[sibling.to_u64()].height + 1u32,
+    }
+    tree.nodes[sibling.to_u64()].parent = new_parent
+    tree.nodes[leaf.to_u64()].parent = new_parent
+    if old_parent == BVH_NONE {
+        tree.root = new_parent
+    } else if tree.nodes[old_parent.to_u64()].child1 == sibling {
+        tree.nodes[old_parent.to_u64()].child1 = new_parent
+    } else {
+        tree.nodes[old_parent.to_u64()].child2 = new_parent
+    }
+    walk_up(mut tree, new_parent)
+    tree.count = tree.count + 1u64
+    leaf
+}
+
+/// Removes a leaf. Fails with PhysicsError.InvalidInput if the node is not
+/// a leaf of this tree.
+pub fn BvhTree.remove(mut tree: BvhTree, leaf: u32) fails { PhysicsError } {
+    if leaf.to_u64() >= tree.nodes.len() { fail .InvalidInput }
+    let node = tree.nodes[leaf.to_u64()]
+    if node.item == BVH_NONE { fail .InvalidInput }
+    let parent = node.parent
+    if parent == BVH_NONE {
+        tree.root = BVH_NONE
+        free_node(mut tree, leaf)
+        tree.count = tree.count - 1u64
+        return
+    }
+    let grand = tree.nodes[parent.to_u64()].parent
+    let sibling = if tree.nodes[parent.to_u64()].child1 == leaf {
+        tree.nodes[parent.to_u64()].child2
+    } else {
+        tree.nodes[parent.to_u64()].child1
+    }
+    if grand != BVH_NONE {
+        if tree.nodes[grand.to_u64()].child1 == parent {
+            tree.nodes[grand.to_u64()].child1 = sibling
+        } else {
+            tree.nodes[grand.to_u64()].child2 = sibling
+        }
+        tree.nodes[sibling.to_u64()].parent = grand
+        free_node(mut tree, parent)
+        free_node(mut tree, leaf)
+        walk_up(mut tree, grand)
+    } else {
+        tree.root = sibling
+        tree.nodes[sibling.to_u64()].parent = BVH_NONE
+        free_node(mut tree, parent)
+        free_node(mut tree, leaf)
+    }
+    tree.count = tree.count - 1u64
+}
+
+/// Updates a leaf to a new tight aabb. While the new tight bound stays
+/// inside the fat bound only the exact bound changes (no reinsert);
+/// otherwise the leaf is reinserted with fresh fat bounds. Returns the
+/// current leaf node index. Fails with InvalidInput or CapacityFull.
+pub fn BvhTree.update(mut tree: BvhTree, leaf: u32, tight: math.Aabb) -> u32 fails { PhysicsError } {
+    if !tight.is_finite() { fail .InvalidInput }
+    if leaf.to_u64() >= tree.nodes.len() { fail .InvalidInput }
+    let node = tree.nodes[leaf.to_u64()]
+    if node.item == BVH_NONE { fail .InvalidInput }
+    if aabb_contains(node.aabb, tight) {
+        tree.nodes[leaf.to_u64()].tight = tight
+        return leaf
+    }
+    let item = node.item
+    remove(mut tree, leaf)?
+    insert(mut tree, item, tight)?
+}
+
+/// Appends the leaf node indices whose TIGHT aabb intersects the query
+/// aabb (traversal uses fat bounds, acceptance is exact). Returns the
+/// number of leaves appended. Fails with InvalidInput (non-finite query)
+/// or CapacityFull (traversal stack exhausted — impossible for a balanced
+/// tree within capacity).
+pub fn BvhTree.query_into(tree: BvhTree, aabb: math.Aabb, mut out: Vec<u32>) -> u64 fails { PhysicsError } {
+    if !aabb.is_finite() { fail .InvalidInput }
+    let added0 = out.len()
+    if tree.root == BVH_NONE { return 0u64 }
+    let stack: [u32; 128] = [BVH_NONE; 128]
+    let sp = 0u64
+    stack[sp] = tree.root
+    sp = sp + 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let i = stack[sp]
+        let n = tree.nodes[i.to_u64()]
+        if n.aabb.intersects(aabb) {
+            if n.item != BVH_NONE {
+                if n.tight.intersects(aabb) { out.push(i) }
+            } else {
+                if sp + 2u64 > BVH_STACK_CAP { fail .CapacityFull }
+                stack[sp] = n.child1
+                stack[sp + 1u64] = n.child2
+                sp = sp + 2u64
+            }
+        }
+    }
+    out.len() - added0
+}
