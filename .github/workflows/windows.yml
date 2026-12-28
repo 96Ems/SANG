@@ -59,7 +59,7 @@ jobs:
           # hard import of wgpu_native.dll does not resolve there and every executed test
           # exits 53 (low byte of 0xC0000135 STATUS_DLL_NOT_FOUND; to confirm by this run).
           # Put the DLL directory on the job PATH so the loader finds it everywhere.
-          Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE/sang/.ci-wgpu/lib"
+          Add-Content $env:GITHUB_PATH (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
           $bs = [char]92
           $wgpuPath = ($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", $bs
           "wgpu PATH entry: $wgpuPath"
@@ -115,6 +115,68 @@ jobs:
           blood check 2>&1 | Tee-Object logs/check.log
           exit $LASTEXITCODE
 
+      - name: Probe one test exe (exit 53 ground truth, full hex code)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $env:BLOOD_NO_VERDICT_CACHE = "1"
+          $env:PATH += ";" + (($env:GITHUB_WORKSPACE + "/sang/.ci-wgpu/lib") -replace "/", [char]92)
+          # Run one pure-logic test through blood so a real test exe exists in a
+          # random %TEMP%/.k2-test* dir, exactly like the full test step does.
+          blood test 'sang.collision: a circle wedged in a gap narrower than itself can walk out' --engine native --release 2>&1 | Tee-Object logs/probe-test.log
+          "probe blood exit: $LASTEXITCODE"
+          $exe = Get-ChildItem "$env:TEMP" -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match "\.k2-test" } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($null -eq $exe) { $exe = Get-ChildItem "$env:LOCALAPPDATA\blood" -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+          if ($null -eq $exe) { "PROBE: no test exe found"; exit 0 }
+          "PROBE exe: $($exe.FullName)"
+          Copy-Item $exe.FullName "logs/probe-test.exe" -Force
+          $p = Start-Process -FilePath $exe.FullName -NoNewWindow -PassThru -Wait
+          $c = [uint32]$p.ExitCode
+          "PROBE direct run with full PATH, exit: 0x{0:X8} ({1})" -f $c, $c
+          $save = $env:PATH
+          $env:PATH = "C:\Windows\System32"
+          $p2 = Start-Process -FilePath $exe.FullName -NoNewWindow -PassThru -Wait
+          $c2 = [uint32]$p2.ExitCode
+          $env:PATH = $save
+          "PROBE run with scrubbed PATH (System32 only), exit: 0x{0:X8} ({1})" -f $c2, $c2
+          $llvm = "C:/Program Files/LLVM/bin/llvm-readobj.exe"
+          if (Test-Path $llvm) {
+            $raw = (& $llvm --coff-imports $exe.FullName 2>&1 | Out-String)
+            $raw | Set-Content "logs/probe-imports-raw.txt"
+            $imports = $raw -split "\r?\n" | Where-Object { $_ -match "Name:\s+\S+\.dll\s*$" } | ForEach-Object { (($_ -split "Name:\s+")[-1]).Trim() } | Sort-Object -Unique
+            foreach ($dll in $imports) {
+              $hit = $null
+              foreach ($d in (($env:PATH -split ";") + "$env:SystemRoot/System32" + $exe.DirectoryName)) {
+                $q = Join-Path $d $dll
+                if (Test-Path $q) { $hit = $q; break }
+              }
+              if ($hit) { "  OK      $dll => $hit" } else { "  MISSING $dll" }
+            }
+          } else { "llvm-readobj not found" }
+          exit 0
+      - name: Stage runtime DLLs in System32 for test exes
+        shell: pwsh
+        run: |
+          # blood test links every test exe into a random %TEMP%/.k2-test* dir and
+          # runs it immediately. The only non-system DLL in their import table is
+          # wgpu_native.dll; PATH does not reliably reach those child processes and
+          # the 300 ms copy loop of the test step loses the race against fast links,
+          # so exes die at load with 0xC0000135 (STATUS_DLL_NOT_FOUND, reported as
+          # exit 53). The loader searches System32 for every process: staging the
+          # runtime DLLs there makes test exes independent of their directory and
+          # of inherited PATH. The delivered zip is unchanged (DLLs next to the exe).
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          "admin: $admin"
+          foreach ($d in @("wgpu_native.dll", "dxcompiler.dll", "dxil.dll")) {
+            $src = Join-Path "sang/.ci-wgpu/lib" $d
+            if (Test-Path $src) {
+              try {
+                Copy-Item $src (Join-Path "C:\Windows\System32" $d) -Force -ErrorAction Stop
+                "staged $d in System32"
+              } catch { "WARN: cannot stage " + $d + " : $_" }
+            } else { "WARN: missing " + $src }
+          }
+          exit 0
       - name: Test sang (headless; the runner has no GPU)
         shell: pwsh
         continue-on-error: true
@@ -172,7 +234,7 @@ jobs:
           }
           foreach ($exe in Get-ChildItem "logs/probe-*.exe" -ErrorAction SilentlyContinue) {
             "=== imports of $($exe.Name)"
-            $imports = & $llvm --coff-imports $exe.FullName 2>&1 | Select-String "DLL Name" | ForEach-Object { ($_.Line -split "DLL Name:")[-1].Trim() }
+            $imports = & $llvm --coff-imports $exe.FullName 2>&1 | Select-String "Name: " | ForEach-Object { ($_.Line -split "Name: ")[-1].Trim() }
             foreach ($dll in $imports) {
               $hit = $null
               foreach ($d in $dirs) { $p = Join-Path $d $dll; if (Test-Path $p) { $hit = $p; break } }
