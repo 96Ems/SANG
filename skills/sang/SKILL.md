@@ -345,6 +345,19 @@ if loc is .Some {
 
 - `saves.blood`: envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
 
+## Hot reload (dev only)
+
+```blood
+// opt-in per resource; a shipped game never calls reload_poll:
+let set = sang.reload_set_new()
+let slot = sang.reload_watch(mut set, reg, model_id)
+// per frame, instead of resource_poll:
+let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
+// draw sang.reload_current(set, slot); show sang.reload_message(set, slot) if not ""
+```
+
+- `reload.blood`: fingerprint = length + FNV-1a of first/last 4 KiB (std.sys.Fs), checked per reload_poll; the reload goes through the same channel, single worker and send budget as resource_poll (no frame spike); the old version stays active until the new one is Active, then the old GPU model/textures are freed and the watch swaps; invalid file = old kept + message recorded (reload_message), a valid save reloads again; tested with 50 reloads, every superseded GPU object freed.
+
 ## Build and test commands
 
 ```sh

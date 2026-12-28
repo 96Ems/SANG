@@ -1,0 +1,255 @@
+/// Tests of SANG hot reload (reload.blood): swap with GPU free of the old
+/// objects, invalid file keeps the old version and records the error, and
+/// 50 reloads without leaking GPU objects or CPU payloads. Real repo GLBs
+/// are copied into a TempDir and rewritten there, never in the repo.
+namespace sang
+
+/// Polls until the watch swaps away from from, injecting load results for
+/// pending requests (tests have no worker). Answers the current id when the
+/// guard runs out.
+priv fn rl_drive(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<ResourceRequest>, res: std.sync.Channel<ResourceResult>, slot: u64, from: u64, copy: str) -> u64 needs { std.sys.Fs, GpuHost } {
+    let guard = 0u64
+    while guard < 4000u64 {
+        let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+        let cur = reload_current(set, slot)
+        if cur != from {
+            return cur
+        }
+        let pend = reload_pending(set, slot)
+        if pend != 0u64 && resource_state(reg, pend) == RES_REQUESTED {
+            let rr = resource_load_one(ResourceRequest { id: pend, kind: RES_REQ_MODEL, path: copy.clone() })
+            resource_test_inject(mut reg, move rr)
+        }
+        guard += 1u64
+    }
+    reload_current(set, slot)
+}
+
+test "reload: a changed file swaps to the new id and frees the old GPU objects" {
+    provide { sang.GpuHost, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<ResourceResult>(8u64)
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let reg = resource_registry_new()
+            let set = reload_set_new()
+            let id0 = resource_request(mut reg, req, copy)
+            let slot = reload_watch(mut set, reg, id0)
+            assert slot != RELOAD_NO_SLOT
+            let r0 = resource_load_one(ResourceRequest { id: id0, kind: RES_REQ_MODEL, path: copy.clone() })
+            resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if resource_state(reg, reload_current(set, slot)) == RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert resource_state(reg, reload_current(set, slot)) == RES_ACTIVE
+            let m0 = resource_model_id(reg, id0)
+            let t0 = resource_tex_ids(reg, id0)
+            assert m0 != 0u64
+            assert t0.len() > 0u64
+            // no spurious reload while the file is unchanged
+            let n0 = resource_count(reg)
+            let g = 0u64
+            while g < 8u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                g += 1u64
+            }
+            assert resource_count(reg) == n0
+            assert reload_pending(set, slot) == 0u64
+            // change the file: giant.glb bytes over the copy
+            let src2 = std.sys.Fs.read("assets/models/giant.glb")?
+            std.sys.Fs.write(copy, src2)?
+            let cur1 = rl_drive(mut set, mut reg, req, res, slot, id0, copy)
+            assert cur1 != id0
+            assert reload_pending(set, slot) == 0u64
+            // the old GPU objects are freed, the new ones are live
+            assert gpu_model_info(m0) is .None
+            let t = 0u64
+            while t < t0.len() {
+                assert gpu_tex_info(t0[t]) is .None
+                t += 1u64
+            }
+            let m1 = resource_model_id(reg, cur1)
+            assert gpu_model_info(m1) is .Some
+            // cleanup: free the new live objects
+            let t1 = resource_tex_ids(reg, cur1)
+            assert gpu_free_model(m1)
+            let t2 = 0u64
+            while t2 < t1.len() {
+                let _ = gpu_free_texture(t1[t2])
+                t2 += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: an invalid file keeps the old version and records the error" {
+    provide { sang.GpuHost, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<ResourceResult>(8u64)
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let reg = resource_registry_new()
+            let set = reload_set_new()
+            let id0 = resource_request(mut reg, req, copy)
+            let slot = reload_watch(mut set, reg, id0)
+            let r0 = resource_load_one(ResourceRequest { id: id0, kind: RES_REQ_MODEL, path: copy.clone() })
+            resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if resource_state(reg, reload_current(set, slot)) == RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert resource_state(reg, reload_current(set, slot)) == RES_ACTIVE
+            let m0 = resource_model_id(reg, id0)
+            // write garbage over the copy
+            std.sys.Fs.write(copy, std.bytes.of_str("this is not a glb file"))?
+            let g = 0u64
+            while g < 4000u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                let pend = reload_pending(set, slot)
+                if pend != 0u64 && resource_state(reg, pend) == RES_REQUESTED {
+                    let rr = resource_load_one(ResourceRequest { id: pend, kind: RES_REQ_MODEL, path: copy.clone() })
+                    assert rr.err != RES_ERR_NONE
+                    resource_test_inject(mut reg, move rr)
+                }
+                if reload_pending(set, slot) == 0u64 && reload_message(set, slot) != "" {
+                    break
+                }
+                g += 1u64
+            }
+            // the old version is still the one to draw, and it is alive
+            assert reload_current(set, slot) == id0
+            assert resource_state(reg, id0) == RES_ACTIVE
+            assert gpu_model_info(m0) is .Some
+            assert reload_message(set, slot) != ""
+            // saving a valid file again reloads and clears the message
+            let src2 = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src2)?
+            let cur1 = rl_drive(mut set, mut reg, req, res, slot, id0, copy)
+            assert cur1 != id0
+            assert reload_message(set, slot) == ""
+            let m1 = resource_model_id(reg, cur1)
+            let t1 = resource_tex_ids(reg, cur1)
+            assert gpu_free_model(m1)
+            let t = 0u64
+            while t < t1.len() {
+                let _ = gpu_free_texture(t1[t])
+                t += 1u64
+            }
+            let _ = gpu_free_model(m0)
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: 50 reloads free every superseded GPU object and CPU payload" {
+    provide { sang.GpuHost, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<ResourceResult>(8u64)
+        let code = try {
+            let goblin = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, goblin)?
+            let giant = std.sys.Fs.read("assets/models/giant.glb")?
+            let reg = resource_registry_new()
+            let set = reload_set_new()
+            let id0 = resource_request(mut reg, req, copy)
+            let slot = reload_watch(mut set, reg, id0)
+            let r0 = resource_load_one(ResourceRequest { id: id0, kind: RES_REQ_MODEL, path: copy.clone() })
+            resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if resource_state(reg, reload_current(set, slot)) == RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert resource_state(reg, reload_current(set, slot)) == RES_ACTIVE
+            let use_giant = true
+            let i = 0u64
+            while i < 50u64 {
+                let old = reload_current(set, slot)
+                let m_old = resource_model_id(reg, old)
+                let t_old = resource_tex_ids(reg, old)
+                if use_giant {
+                    std.sys.Fs.write(copy, giant)?
+                } else {
+                    std.sys.Fs.write(copy, goblin)?
+                }
+                use_giant = !use_giant
+                let new = rl_drive(mut set, mut reg, req, res, slot, old, copy)
+                assert new != old
+                assert gpu_model_info(m_old) is .None
+                let t = 0u64
+                while t < t_old.len() {
+                    assert gpu_tex_info(t_old[t]) is .None
+                    t += 1u64
+                }
+                i += 1u64
+            }
+            // exactly one live entry, and released entries hold no payload
+            let act = 0u64
+            let ri = 0u64
+            while ri < reg.entries.len() {
+                if reg.entries[ri].state == RES_ACTIVE {
+                    act += 1u64
+                }
+                if reg.entries[ri].state == RES_RELEASED {
+                    assert reg.entries[ri].model.vertices.len() == 0u64
+                    assert reg.entries[ri].tex_ids.len() == 0u64
+                }
+                ri += 1u64
+            }
+            assert act == 1u64
+            // cleanup: free the final live objects
+            let fin = reload_current(set, slot)
+            let m_fin = resource_model_id(reg, fin)
+            let t_fin = resource_tex_ids(reg, fin)
+            assert gpu_free_model(m_fin)
+            let t = 0u64
+            while t < t_fin.len() {
+                let _ = gpu_free_texture(t_fin[t])
+                t += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}

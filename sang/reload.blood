@@ -1,0 +1,240 @@
+/// Hot reload of models and textures during development, on top of the
+/// resource registry (resources.blood) and its single worker.
+///
+/// Opt-in: a game that never calls reload_poll pays nothing — a shipped
+/// game keeps calling resource_poll and no file is ever opened for
+/// watching.
+///
+/// Change detection: each reload_poll fingerprints every watched file
+/// (length plus FNV-1a of the first and last 4 KiB, read through
+/// std.sys.Fs) and requests a reload through the same request channel when
+/// the fingerprint changes. The reload streams through the same per-frame
+/// send budget as any resource, so there is no frame spike; the old
+/// version stays active until the new one is Active, then the old GPU
+/// model and textures are freed (gpu_free_model / gpu_free_texture) and
+/// the watch swaps to the new id. An invalid file leaves the old version
+/// active and records the error message for the game to display
+/// (reload_message); saving a valid file again triggers a new reload on
+/// the next fingerprint change.
+namespace sang
+
+/// Slot answer of reload_watch when the resource id is unknown.
+pub const RELOAD_NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const RL_SENTINEL: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const RL_SAMPLE: u64 = 4096u64
+
+/// One watched file: the resource id to draw (current), the reload in
+/// flight (pending, 0 when none), the last fingerprint and the last error
+/// message.
+pub struct ReloadWatch {
+    pub path: str
+    pub current: u64
+    pub pending: u64
+    pub len: u64
+    pub head: u64
+    pub tail: u64
+    pub message: str
+}
+
+/// The watched files of a game. Empty by default: no cost.
+pub struct ReloadSet {
+    pub watches: Vec<ReloadWatch>
+}
+
+priv struct RlPrint {
+    len: u64
+    head: u64
+    tail: u64
+}
+
+@overflow(wrap)
+priv fn rl_fnv(bytes: [u8]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64
+        i += 1u64
+    }
+    h
+}
+
+/// Length + head/tail fingerprint of a file, or .None when it cannot be
+/// read right now (missing, mid-write).
+priv fn rl_fingerprint(path: str) -> Option<RlPrint> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move opened {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let res: Option<RlPrint> = try {
+        let len = std.sys.Fs.size(fd)?
+        let hlen = len
+        if hlen > RL_SAMPLE {
+            hlen = RL_SAMPLE
+        }
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0u64, hlen, mut head)?
+        let tail = std.bytes.Bytes.new()
+        let t_at = 0u64
+        if len > hlen {
+            t_at = len - hlen
+        }
+        let _ = std.sys.Fs.read_at(fd, t_at, hlen, mut tail)?
+        .Some(RlPrint { len: len, head: rl_fnv(head.view_of()), tail: rl_fnv(tail.view_of()) })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+pub fn reload_set_new() -> ReloadSet {
+    ReloadSet { watches: Vec.with_capacity<ReloadWatch>(4u64) }
+}
+
+/// Opts the file behind a resource id into hot reload and answers the watch
+/// slot, or RELOAD_NO_SLOT when the id is unknown. Watching the same path
+/// twice answers the existing slot. The first reload_poll records the
+/// fingerprint as the baseline without requesting anything.
+pub fn reload_watch(mut set: ReloadSet, reg: ResourceRegistry, id: u64) -> u64 {
+    let i = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].id == id {
+            let path = reg.entries[i].path.clone()
+            let s = 0u64
+            while s < set.watches.len() {
+                if set.watches[s].path == path {
+                    return s
+                }
+                s += 1u64
+            }
+            set.watches.push(ReloadWatch {
+                path: path, current: id, pending: 0u64,
+                len: RL_SENTINEL, head: RL_SENTINEL, tail: RL_SENTINEL, message: "",
+            })
+            return set.watches.len() - 1u64
+        }
+        i += 1u64
+    }
+    RELOAD_NO_SLOT
+}
+
+/// The resource id the game should draw for this watch: the old version
+/// until a reload finishes and swaps. 0 when the slot is out of range.
+pub fn reload_current(set: ReloadSet, slot: u64) -> u64 {
+    if slot >= set.watches.len() {
+        return 0u64
+    }
+    set.watches[slot].current
+}
+
+/// The id of the reload in flight for this watch, 0 when none.
+pub fn reload_pending(set: ReloadSet, slot: u64) -> u64 {
+    if slot >= set.watches.len() {
+        return 0u64
+    }
+    set.watches[slot].pending
+}
+
+/// The last reload error message, for the game to display ("" when the
+/// last reload succeeded or none has run yet).
+pub fn reload_message(set: ReloadSet, slot: u64) -> str {
+    if slot >= set.watches.len() {
+        return ""
+    }
+    set.watches[slot].message.clone()
+}
+
+/// Marks an entry released and drops its CPU payload (the GPU objects are
+/// freed separately by the caller).
+priv fn rl_release_entry(mut reg: ResourceRegistry, id: u64) {
+    let i = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].id == id {
+            reg.entries[i].state = RES_RELEASED
+            reg.entries[i].has_model = false
+            reg.entries[i].model = GpuModelData { vertices: [], indices: [], materials: [], joint_count: 0u64, primitive_count: 0u64 }
+            reg.entries[i].palette = []
+            reg.entries[i].textures = []
+            reg.entries[i].tex_ids = []
+            reg.entries[i].bounds_joints = []
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Swaps a watch to its finished reload: frees the old GPU model and
+/// textures, releases the old entry, and points current at the new id.
+priv fn rl_swap(mut set: ReloadSet, mut reg: ResourceRegistry, slot: u64) needs { GpuHost } {
+    let old = set.watches[slot].current
+    let new = set.watches[slot].pending
+    let old_model = resource_model_id(reg, old)
+    if old_model != 0u64 {
+        let _ = gpu_free_model(old_model)
+    }
+    let old_tex = resource_tex_ids(reg, old)
+    let t = 0u64
+    while t < old_tex.len() {
+        let _ = gpu_free_texture(old_tex[t])
+        t += 1u64
+    }
+    rl_release_entry(mut reg, old)
+    set.watches[slot].current = new
+    set.watches[slot].pending = 0u64
+    set.watches[slot].message = ""
+}
+
+/// Per frame, when hot reload is enabled: fingerprints the watched files,
+/// requests reloads through the same channel and single worker, drives the
+/// registry with the same send budget as resource_poll, and swaps (freeing
+/// the old GPU objects) or records the error when a reload finishes.
+/// Answers the bytes sent this frame, like resource_poll.
+pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<ResourceRequest>, res: std.sync.Channel<ResourceResult>, budget_bytes: u64) -> u64 needs { std.sys.Fs, GpuHost } {
+    let s = 0u64
+    while s < set.watches.len() {
+        let fp = rl_fingerprint(set.watches[s].path)
+        if fp is .Some {
+            let p = fp ?? RlPrint { len: 0u64, head: 0u64, tail: 0u64 }
+            if set.watches[s].len == RL_SENTINEL {
+                set.watches[s].len = p.len
+                set.watches[s].head = p.head
+                set.watches[s].tail = p.tail
+            } else if p.len != set.watches[s].len || p.head != set.watches[s].head || p.tail != set.watches[s].tail {
+                set.watches[s].len = p.len
+                set.watches[s].head = p.head
+                set.watches[s].tail = p.tail
+                if set.watches[s].pending == 0u64 {
+                    let nid = resource_request(mut reg, req, set.watches[s].path.clone())
+                    if nid != 0u64 {
+                        set.watches[s].pending = nid
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    let sent = resource_poll(mut reg, res, budget_bytes)
+    let s2 = 0u64
+    while s2 < set.watches.len() {
+        let pend = set.watches[s2].pending
+        if pend != 0u64 {
+            let st = resource_state(reg, pend)
+            if st == RES_ACTIVE {
+                rl_swap(mut set, mut reg, s2)
+            } else if st == RES_ERROR {
+                let e = resource_error(reg, pend)
+                set.watches[s2].message = e.1
+                set.watches[s2].pending = 0u64
+                rl_release_entry(mut reg, pend)
+            }
+        }
+        s2 += 1u64
+    }
+    sent
+}
