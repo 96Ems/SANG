@@ -217,9 +217,9 @@ fn env_puddle_mask(wp: vec3<f32>, n: vec3<f32>, wetness: f32) -> f32 {
     let q = vec2<f32>(p.x * 0.92 + p.y * 0.39, p.y * 0.88 - p.x * 0.28) + vec2<f32>(11.3, 5.1);
     let nz = env_noise2(q);
     let w = clamp(wetness, 0.0, 1.0);
-    let th = mix(0.80, 0.34, w);
-    let strength = mix(0.40, 1.0, w);
-    return up * env_smoothstep(th, th + 0.32, nz) * strength;
+    let th = mix(0.78, 0.30, w);
+    let strength = mix(0.55, 1.0, w);
+    return up * env_smoothstep(th, th + 0.42, nz) * strength;
 }
 struct EnvSurf {
     base: vec3<f32>,
@@ -246,9 +246,9 @@ fn env_apply_detail(wp: vec3<f32>, n_in: vec3<f32>, base_in: vec3<f32>, rough_in
     }
     if ((env.flags.x & 4u) != 0u) {
         let puddle = env_puddle_mask(wp, n, env.wet.x);
-        base = mix(base, base * 0.38, puddle);
-        rough = mix(rough, 0.16, puddle);
-        n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.72));
+        base = mix(base, base * 0.88, puddle);
+        rough = mix(rough, 0.075, puddle);
+        n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.97));
     }
     return EnvSurf(base, rough, n);
 }
@@ -631,20 +631,22 @@ fn surface_apply(wp: vec3<f32>, n: vec3<f32>, base: vec3<f32>, metallic: f32, ro
         out.rough = out.rough - kr * 0.5 * max(m.z - 0.52, 0.0) * step(0.001, env.wet.x);
     }
     if ((env.flags.x & 4u) != 0u && level > 0.05) {
-        // Water fills the hollows of the ground map: a wide damp rim, then a
-        // dark smooth surface.
+        // Water fills the hollows of the ground map: a wide soft damp rim, then
+        // a pool whose roughness falls gradually to the centre. The base colour
+        // is barely darkened, so a puddle never reads darker than wet ground.
         let edge = mix(0.86, 0.50, env.wet.x);
         let dry = dry_mask(wp.xz);
-        let damp = dry * smoothstep(edge - 0.42, edge, level);
-        let pool = dry * smoothstep(edge, edge + 0.10, level);
-        out.base = out.base * (1.0 - 0.34 * damp) * (1.0 - 0.60 * pool);
-        out.rough = mix(mix(out.rough, 0.30, damp * 0.8), 0.05, pool);
+        let damp = dry * smoothstep(edge - 0.52, edge + 0.18, level);
+        let pool = dry * smoothstep(edge - 0.10, edge + 0.42, level);
+        out.base = out.base * (1.0 - 0.12 * damp);
+        out.rough = mix(out.rough, 0.26, damp * 0.75);
+        out.rough = mix(out.rough, 0.075, pool);
         out.pool = pool;
         nn = mix(nn, n, pool * 0.97);
         if (pool > 0.05 && env.rain.y > 0.0) {
             let r = rain_rings(wp.xz) * (env.rain.y * pool);
-            nn = nn - t * (r.x * 0.45) - b * (r.y * 0.45);
-            out.crest = r.z;
+            nn = nn - t * (r.x * 0.14) - b * (r.y * 0.14);
+            out.crest = r.z * 0.8;
         }
     }
     out.rough = clamp(out.rough, 0.05, 1.0);
@@ -686,37 +688,44 @@ const WGSL_SSR: str = r"
 @fragment
 fn fs_ssr(in: SurfVOut) -> @location(0) vec4<f32> {
     let c = vec2<i32>(in.pos.xy) * 2;
-    if (textureLoad(ssr_hdr, c, 0).a < 0.02) { return vec4<f32>(0.0); }
+    let full = vec2<i32>(i32(ssr.params.x), i32(ssr.params.y));
+    if (textureLoad(ssr_hdr, clamp(c, vec2<i32>(0), full - vec2<i32>(1)), 0).a < 0.03) { return vec4<f32>(0.0); }
     let z = textureLoad(ssr_depth, c, 0);
     let ndc = vec3<f32>((f32(c.x) + 0.5) / ssr.params.x * 2.0 - 1.0, 1.0 - (f32(c.y) + 0.5) / ssr.params.y * 2.0, z);
-    // Water is flat and the view orthographic: every ray shares one direction.
+    // Water is flat and the view orthographic: every ray shares one direction,
+    // so mirroring keeps reflections vertically under their source.
     let r = reflect(-ssr.view_dir.xyz, vec3<f32>(0.0, 1.0, 0.0));
     let d = (ssr.view_proj * vec4<f32>(r, 0.0)).xyz * ssr.params.w;
-    let noise = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     var last = 0.0;
-    for (var i = 0; i < 14; i = i + 1) {
-        let s = (f32(i) + noise) / 14.0;
-        let t = s * s * 0.96 + 0.012;
+    let steps = 26;
+    for (var i = 0; i < steps; i = i + 1) {
+        let s = (f32(i) + 0.5) / f32(steps);
+        let t = 0.012 + s * 0.96;
         let p = ndc + d * t;
         if (abs(p.x) >= 1.0 || abs(p.y) >= 1.0) { break; }
-        let q = vec2<i32>(vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) * ssr.params.xy);
+        let q = clamp(vec2<i32>(vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) * ssr.params.xy), vec2<i32>(0), full - vec2<i32>(1));
         let behind = (p.z - textureLoad(ssr_depth, q, 0)) * ssr.view_dir.w;
-        if (behind > 0.02 && behind < 0.5 + ssr.params.w * (t - last) * 2.5) {
+        // Stop on a thin layer around the depth surface: a silhouette depth
+        // jump of a floating or thin object is not a mirror hit.
+        if (behind > 0.025 && behind < 0.10 + ssr.params.w * (t - last) * 0.5) {
             var a = last;
             var b = t;
-            for (var k = 0; k < 4; k = k + 1) {
+            for (var k = 0; k < 5; k = k + 1) {
                 let m = 0.5 * (a + b);
                 let pm = ndc + d * m;
-                let qm = vec2<i32>(vec2<f32>(pm.x * 0.5 + 0.5, 0.5 - pm.y * 0.5) * ssr.params.xy);
-                if ((pm.z - textureLoad(ssr_depth, qm, 0)) * ssr.view_dir.w > 0.02) { b = m; } else { a = m; }
+                let qm = clamp(vec2<i32>(vec2<f32>(pm.x * 0.5 + 0.5, 0.5 - pm.y * 0.5) * ssr.params.xy), vec2<i32>(0), full - vec2<i32>(1));
+                if ((pm.z - textureLoad(ssr_depth, qm, 0)) * ssr.view_dir.w > 0.025) { b = m; } else { a = m; }
             }
             let ph = ndc + d * b;
-            let qh = vec2<i32>(vec2<f32>(ph.x * 0.5 + 0.5, 0.5 - ph.y * 0.5) * ssr.params.xy);
-            let hit = textureLoad(ssr_hdr, qh, 0);
+            let qh = clamp(vec2<i32>(vec2<f32>(ph.x * 0.5 + 0.5, 0.5 - ph.y * 0.5) * ssr.params.xy), vec2<i32>(0), full - vec2<i32>(1));
+            let q1 = min(qh + vec2<i32>(1, 0), full - vec2<i32>(1));
+            let q2 = min(qh + vec2<i32>(0, 1), full - vec2<i32>(1));
+            let q3 = min(qh + vec2<i32>(1, 1), full - vec2<i32>(1));
+            let hit = (textureLoad(ssr_hdr, qh, 0) + textureLoad(ssr_hdr, q1, 0) + textureLoad(ssr_hdr, q2, 0) + textureLoad(ssr_hdr, q3, 0)) * 0.25;
             let border = min(1.0 - abs(ph.x), 1.0 - abs(ph.y));
             let fade = (1.0 - b * b) * smoothstep(0.0, 0.12, border);
             let l = dot(hit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            return vec4<f32>(min(hit.rgb, vec3<f32>(6.0)) * (fade * ssr.params.z * l / (l + 0.08)), 1.0);
+            return vec4<f32>(min(hit.rgb, vec3<f32>(5.0)) * (fade * ssr.params.z * l / (l + 0.10)), 1.0);
         }
         last = t;
     }
@@ -730,13 +739,16 @@ const WGSL_SSR_ADD: str = r"
 @group(0) @binding(2) var ssr_samp: sampler;
 @fragment
 fn fs_ssr_add(in: SurfVOut) -> @location(0) vec4<f32> {
-    let px = 0.5 / vec2<f32>(textureDimensions(ssr_tex));
-    let uv = in.pos.xy * px;
-    // Water smears reflections vertically.
-    var c = textureSampleLevel(ssr_tex, ssr_samp, uv, 0.0) * 0.4;
-    if (c.a <= 0.0) { discard; }
-    c = c + textureSampleLevel(ssr_tex, ssr_samp, uv + vec2<f32>(0.6, 1.8) * px * 2.0, 0.0) * 0.3
-          + textureSampleLevel(ssr_tex, ssr_samp, uv - vec2<f32>(0.6, 1.8) * px * 2.0, 0.0) * 0.3;
-    return vec4<f32>(c.rgb, 1.0);
+    let dims = vec2<f32>(textureDimensions(ssr_tex));
+    let uv = in.pos.xy / (2.0 * dims);
+    let tx = 0.5 / dims;
+    let c0 = textureSampleLevel(ssr_tex, ssr_samp, uv, 0.0);
+    let c1 = textureSampleLevel(ssr_tex, ssr_samp, uv + vec2<f32>(tx.x, 0.0), 0.0);
+    let c2 = textureSampleLevel(ssr_tex, ssr_samp, uv - vec2<f32>(tx.x, 0.0), 0.0);
+    let c3 = textureSampleLevel(ssr_tex, ssr_samp, uv + vec2<f32>(0.0, tx.y), 0.0);
+    let c4 = textureSampleLevel(ssr_tex, ssr_samp, uv - vec2<f32>(0.0, tx.y), 0.0);
+    let sum = c0 * 0.4 + (c1 + c2 + c3 + c4) * 0.15;
+    if (sum.a <= 0.02) { discard; }
+    return vec4<f32>(sum.rgb, 1.0);
 }
 "

@@ -365,15 +365,22 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    and roughness (x0.25): near-subliminal grain/wear, never stains (no
    normal perturbation; puddles smooth the normal toward +Y). Global
    parameters: albedo strength, roughness strength, normal strength (kept
-   for API compatibility), scale. **Wetness 0..1**: RARE and wide puddles
+   for API compatibility), scale. **Wetness 0..1**: soft irregular pools
    on up-facing faces (rotated low-frequency value noise, threshold
-   `mix(0.80,0.34,w)`, soft transition 0.32, strength `mix(0.40,1,w)`:
-   ~5-10% coverage at wetness 0.40; roughness -> 0.16, albedo -> x0.38,
-   normal smoothed toward +Y x0.72): darker and smoother than the ground,
-   soft irregular edge, discreet neon reflection. The neon diffuse
-   contribution is attenuated (`0.03` instead of `0.2`) to no longer tint
-   the whole ground pink. Applied in the G-buffer fragment shader ONLY
-   (no swimming on animated characters).
+   `mix(0.78,0.30,w)`, wide transition 0.42, strength `mix(0.55,1,w)`).
+   When a ground map is bound, the map's water level replaces the noise and
+   the threshold is `mix(0.86,0.50,w)`: a wide damp rim (`edge-0.52` to
+   `edge+0.18`) leads into the pool (`edge-0.10` to `edge+0.42`). The rim
+   fades in with a wide damp transition, then the pool grows gradually:
+   roughness falls smoothly to 0.075 at the centre, the normal flattens,
+   and the albedo is only slightly dampened (>= 0.88) so a pool never reads
+   darker than the wet ground around it. In the deferred lighting the water
+   reflects the blurred environment skyline (roughness >= 0.32) with a
+   readable sky/neon term and never clamps reflections to the sky colour;
+   the SSR pass adds the sharp, vertically aligned scene reflection (26
+   depth steps, 8 m, 2x2 colour average and a 5-tap soften in the add pass).
+   Rain rings perturb the normal gently and add a bright crest. Applied in
+   the lighting pass ONLY (no swimming on animated characters).
 4. **Distance + height fog**: linear color + density, `start/end` span,
    exponential near-ground component (`height_base/falloff`), applied in
    lighting before exposure/tonemap. In ortho mode
@@ -445,8 +452,9 @@ The materials give every static model relief, wear and dirt from its world
 position, without texture coordinates: metal above 0.35 metallic, ground on
 upward faces, concrete elsewhere. They are evaluated once per pixel in the
 lighting pass. Below 0.3 m the ground map says where water gathers (its level is
-the wetness), where people walk and where slabs lie: no map, no water. Water is
-darker than the ground around it and only shows what outshines the sky.
+the wetness), where people walk and where slabs lie: no map, no water. Puddles
+are only slightly dampened, reflect the blurred skyline and brighter lights,
+and receive aligned SSR scene reflections.
 
 | API | Effect |
 |---|---|
@@ -458,7 +466,7 @@ darker than the ground around it and only shows what outshines the sky.
 | `gpu_env_set_ground_map` | `(px, w, h, x0, z0, size_x, size_z) -> bool` — 4 bytes per texel: water level, wear, slab strength, unused |
 | `gpu_env_set_dry_zones` | `(zones: [f32])` — up to 32 rings (x, z, outer, inner radius) without water nor reflections, set every frame |
 | `gpu_env_set_rain` | `(time, strength)` — rain rings on the water |
-| `gpu_env_set_reflections` | `(strength)` — half-resolution reflections of the scene in puddles; needs materials, wetness and the directional view |
+| `gpu_env_set_reflections` | `(strength)` — half-resolution screen-space scene reflections in puddles (26 steps, 8 m reach, thickness-bounded hits, 2x2 colour average, softened add pass); needs materials, wetness and the directional view |
 | `gpu_post_set_filmic` | tone curve with a soft toe (`hdr_filmic_fit`) instead of `hdr_aces_fit` |
 
 All of them are off by default and need `gpu_env_set_enabled(true)` on the HDR path.

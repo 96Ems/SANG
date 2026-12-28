@@ -23,19 +23,20 @@ package from the repository root with `./scripts/blood ... --release`.
 `examples/street/street_scene.blood` builds a short stretch of wet city street
 at night from the public SANG API only:
 
-- asynchronous loading of twelve GLB models through the resource worker
+- asynchronous loading of eleven GLB models through the resource worker
   (with a `--sync` flag using the synchronous twin), then explicit
   `gpu_model_materialize` calls before the first draw;
 - a procedural wet ground (world-space surface materials, ground map with
-  slabs and puddles, rain rings and screen-space puddle reflections), a lamp
-  post, two neon signs, and a few street props;
+  slabs and soft puddles, rain rings and aligned screen-space puddle
+  reflections), a warm lamp post, two neon signs, and a few street props;
 - two animated characters driven by a fixed 60 Hz tick and a fixed seed:
   idle, walk and attack loops, with pose crossfades through
   `glb_rigged_scene_pose_blend_clips`;
-- two directional lights, four local lights and a flickering brazier light,
-  a directional shadow map,
-  light distance/height fog, HDR bloom, SSAO, grading, FXAA and additive rain
-  and halo sprites;
+- two directional lights, a warm lamp spot with a ground pool, two local
+  neon lights, a shop-sign spot, a red roof accent and a flickering brazier
+  light, a directional shadow map, light distance/height fog, HDR bloom,
+  SSAO, grading, FXAA and additive rain streaks, ground impact rings and halo
+  sprites;
 - two far instances of the street's own models that are submitted every frame
   and removed by the view culler.
 
@@ -51,8 +52,8 @@ env -u LD_LIBRARY_PATH ./out/street --timings --width 2560 --height 1440
 ```
 
 Reference measurement (GTX 960, 2560x1440, 120 frames, `--timings`, p50 per
-pass): total 11.9 ms; shadow 0.54, G-buffer 1.78, SSAO 1.03, lighting 5.45,
-reflections 0.44, FX 0.04, bloom 1.08, composite 0.73, FXAA 0.82, upscale
+pass): total 11.46 ms; shadow 0.53, G-buffer 1.79, SSAO 1.03, lighting 5.18,
+reflections 0.27, FX 0.04, bloom 1.08, composite 0.73, FXAA 0.79, upscale
 0.00 ms.
 
 The test package checks the deterministic fixed-step state, the ground map,

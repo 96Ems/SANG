@@ -71,7 +71,7 @@ rights in any other context. Upstream documentation is preserved in
 
 ## Street scene models (`examples/street`)
 
-The twelve GLBs below are original works produced with AssestFactory for the
+The eleven GLBs below are original works produced with AssestFactory for the
 Directive project, released under the MIT license (c) 2026 96Ems (see the
 root `LICENSE`). They are kept byte-for-byte as delivered and are used by
 `examples/street` (animated hound and wasp, buildings, street props) and its
@@ -88,6 +88,5 @@ test. Source: original 3D assets of this project; no third-party content.
 | `prop_a1_dumpster_lo.glb` | 121,080 | `c76e27290bf98f6cb25d8752be2c4ec5cb63a10a44faa4bbdf5dcc4ef7db4079` | Static dumpster prop: 42 primitives, 1,664 triangles. Grounded street prop. |
 | `prop_a1_scav_cart_lo.glb` | 119,008 | `be7050b845d84f7f784bec4f37680633a36557ade79d93e780384ce56f515f89` | Static wheeled cart prop: 1,584 triangles. Grounded foreground prop. |
 | `prop_a1_ac_units_lo.glb` | 135,856 | `3b0e78f8c3ac1e80949421ea1404412a1633aa8d20518ca53b2fe9d544380134` | Static air-conditioning units: 35 primitives, 1,976 triangles. Grounded by the facade. |
-| `prop_a1_debris_cable_puddle_lo.glb` | 12,364 | `710bd97aeb8a952163fc0bd3d4d42ec8bf32a70f3e410f19bc8f3226b1ea4810` | Static coil of cable and puddle debris: 164 triangles. Grounded street debris. |
 | `prop_a1_debris_can_lo.glb` | 16,444 | `05a73ea446bdaef82ef021aae3386c4136ad001b741b591b32deaafb60e8c0dc` | Static crushed can: 192 triangles. Grounded street debris. |
 | `prop_a1_brazier_lo.glb` | 73,228 | `eef6c23069f605152f0e67216a4efcc6fdf6e674550feecf8818180e038b4638` | Static brazier drum with logs: 23 primitives, 1,012 triangles. Grounded foreground prop with flame sprites. |
