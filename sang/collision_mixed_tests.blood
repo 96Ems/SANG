@@ -1,0 +1,311 @@
+namespace sang
+
+// Tests of the unified static world: layers/masks, read API, exact aligned
+// boxes and vertical cylinders in 3D, and brute-force property checks.
+
+fn cm_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn cm_next(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+fn cm_unit(s: u64) -> (u64, f32) {
+    let n = cm_next(s)
+    (n, (n >> 40u64).to_f32() / 16777216.0f32)
+}
+
+fn cm_range(s: u64, lo: f32, hi: f32) -> (u64, f32) {
+    let (n, u) = cm_unit(s)
+    (n, lo + u * (hi - lo))
+}
+
+
+test "unified: read API exposes all colliders with shape, extent, layer and id" {
+    let w = collision_world_new(2.0f32)
+    assert collider_count(w) == 0u64
+    assert collider_at(w, 0u64) is .None
+    let i0 = add_box(mut w, collision_aabb(0.0f32, 0.0f32, 2.0f32, 2.0f32))
+    assert i0 == 0u64
+    let i1 = add_circle(mut w, collision_circle(4.0f32, 0.0f32, 1.0f32))
+    assert i1 == 1u64
+    let i2 = add_solid(mut w, solid_box(8.0f32, 0.0f32, 1.0f32, 2.0f32, 0.0f32, 3.0f32, 0.5f32))
+    assert i2 == 0u64
+    let id3 = add_collider(mut w, COLLIDER_LAYER_VISUAL, ColliderShape.AlignedBox { box: collision_aabb(-1.0f32, -1.0f32, 1.0f32, 1.0f32) }, -0.5f32, 2.0f32)
+    assert id3 == 3u64
+    let id4 = add_collider(mut w, COLLIDER_LAYER_SIMULATION, ColliderShape.Circle { circle: collision_circle(10.0f32, 10.0f32, 2.0f32) }, 0.0f32, 4.0f32)
+    assert id4 == 4u64
+    assert collider_count(w) == 5u64
+    assert world_count(w) == 3u64
+    assert solids_count(w) == 2u64
+    match collider_at(w, 0u64) {
+        .Some(c) => {
+            assert c.id == 0u64 && c.layer == COLLIDER_LAYER_SIMULATION
+            assert c.min_y == 0.0f32 && c.max_y == 0.0f32
+            match c.shape {
+                .AlignedBox { box } => assert box.min_x == 0.0f32 && box.max_x == 2.0f32,
+                .Circle { .. } => assert false,
+                .OrientedBox { .. } => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match collider_at(w, 2u64) {
+        .Some(c) => {
+            assert c.id == 2u64 && c.layer == COLLIDER_LAYER_VISUAL
+            assert c.min_y == 0.0f32 && c.max_y == 3.0f32
+            match c.shape {
+                .OrientedBox { center_x, half_x, half_z, yaw, .. } => {
+                    assert center_x == 8.0f32 && half_x == 1.0f32 && half_z == 2.0f32
+                    assert yaw == 0.5f32
+                },
+                .AlignedBox { .. } => assert false,
+                .Circle { .. } => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match collider_at(w, 3u64) {
+        .Some(c) => {
+            assert c.layer == COLLIDER_LAYER_VISUAL
+            assert c.min_y == -0.5f32 && c.max_y == 2.0f32
+            match c.shape { .AlignedBox { .. } => {}, .Circle { .. } => assert false, .OrientedBox { .. } => assert false }
+        },
+        .None => assert false,
+    }
+    match collider_at(w, 4u64) {
+        .Some(c) => {
+            assert c.layer == COLLIDER_LAYER_SIMULATION
+            assert c.min_y == 0.0f32 && c.max_y == 4.0f32
+            match c.shape { .Circle { circle } => assert circle.radius == 2.0f32, .AlignedBox { .. } => assert false, .OrientedBox { .. } => assert false }
+        },
+        .None => assert false,
+    }
+    assert collider_at(w, 5u64) is .None
+    // Legacy accessors keep their layer-local indices.
+    match world_collider(w, 2u64) {
+        .Some(CollisionShape.Circle { circle }) => assert circle.radius == 2.0f32 && circle.x == 10.0f32,
+        .Some(_) => assert false,
+        .None => assert false,
+    }
+    match solid_at(w, 1u64) {
+        .Some(b) => assert b.center_x == 0.0f32 && b.half_x == 1.0f32 && b.max_y == 2.0f32,
+        .None => assert false,
+    }
+    world_clear(mut w)
+    assert collider_count(w) == 0u64 && world_count(w) == 0u64 && solids_count(w) == 0u64
+}
+
+test "unified: layer masks filter queries without changing layer indices" {
+    let w = collision_world_new(2.0f32)
+    let sim_box = add_collider(mut w, COLLIDER_LAYER_SIMULATION, ColliderShape.AlignedBox { box: collision_aabb(1.0f32, -1.0f32, 3.0f32, 1.0f32) }, 0.0f32, 2.0f32)
+    assert sim_box == 0u64
+    let vis_box = add_collider(mut w, COLLIDER_LAYER_VISUAL, ColliderShape.AlignedBox { box: collision_aabb(4.0f32, -1.0f32, 6.0f32, 1.0f32) }, 0.0f32, 2.0f32)
+    assert vis_box == 1u64
+    let sim_box2 = add_box(mut w, collision_aabb(9.0f32, -1.0f32, 11.0f32, 1.0f32))
+    assert sim_box2 == 1u64
+    // Sim hits stay simulation-layer indexed.
+    match sweep_circle(w, 12.0f32, 0.0f32, -2.0f32, 0.0f32, 0.5f32) {
+        .Some(h) => { assert h.is_box && h.index == 1u64 && cm_near(h.t, 0.25f32, 0.0001f32) },
+        .None => assert false,
+    }
+    // Layer-mask variants return global ids.
+    match sweep_circle_layer(w, COLLIDER_LAYER_VISUAL, 7.0f32, 0.0f32, -2.0f32, 0.0f32, 0.5f32) {
+        .Some(h) => { assert h.index == 1u64 && cm_near(h.t, 0.25f32, 0.0001f32) },
+        .None => assert false,
+    }
+    match sweep_circle_layer(w, COLLIDER_LAYER_ALL, 7.0f32, 0.0f32, -2.0f32, 0.0f32, 0.5f32) {
+        .Some(h) => assert h.index == 1u64,
+        .None => assert false,
+    }
+    match raycast_layer(w, COLLIDER_LAYER_ALL, -5.0f32, 0.0f32, 20.0f32, 0.0f32) {
+        .Some(h) => assert h.index == sim_box && h.t == 6.0f32 / 20.0f32,
+        .None => assert false,
+    }
+    assert query_circle(w, 5.0f32, 0.0f32, 1.0f32).len() == 0u64
+    let both = query_circle_layer(w, COLLIDER_LAYER_ALL, 5.0f32, 0.0f32, 2.0f32)
+    assert both.len() == 2u64 && both[0u64] == 0u64 && both[1u64] == 1u64
+    // 3D visual queries see only visual colliders; layer mask sees simulation boxes.
+    let scratch = solids_scratch()
+    let c = math.Vec3.new(1.0f32, 1.0f32, 0.0f32)
+    assert sphere_contact_world(w, mut scratch, c, 0.5f32) is .None
+    match sphere_contact_world_layer(w, COLLIDER_LAYER_SIMULATION, mut scratch, c, 0.5f32) {
+        .Some(ct) => { assert ct.index == 0u64 && cm_near(ct.depth, 0.5f32, 0.00001f32) },
+        .None => assert false,
+    }
+}
+
+test "unified: exact aligned box 3D queries use bounds without yaw" {
+    let w = collision_world_new(2.0f32)
+    let _ = add_collider(mut w, COLLIDER_LAYER_VISUAL, ColliderShape.AlignedBox { box: collision_aabb(-1.0f32, -2.0f32, 1.0f32, 2.0f32) }, 0.0f32, 2.0f32)
+    let scratch = solids_scratch()
+    // Sphere face, corner, inside and contact.
+    match sphere_contact_world(w, mut scratch, math.Vec3.new(1.5f32, 1.0f32, 0.0f32), 1.0f32) {
+        .Some(ct) => {
+            assert ct.index == 0u64 && cm_near(ct.depth, 0.5f32, 0.0001f32)
+            assert ct.normal.x > 0.99f32
+        },
+        .None => assert false,
+    }
+    match sphere_contact_world(w, mut scratch, math.Vec3.new(2.0f32, 3.0f32, 0.0f32), 1.5f32) {
+        .Some(ct) => {
+            assert cm_near(ct.depth, 0.0858f32, 0.01f32)
+            assert ct.normal.x > 0.6f32 && ct.normal.y > 0.6f32 && ct.normal.z.abs() < 0.01f32
+        },
+        .None => assert false,
+    }
+    match sphere_contact_world(w, mut scratch, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.5f32) {
+        .Some(ct) => {
+            assert cm_near(ct.depth, 1.5f32, 0.0001f32)
+            assert ct.normal.x > 0.99f32
+        },
+        .None => assert false,
+    }
+    // Ray slab, origin inside and zero dir.
+    match raycast_world(w, mut scratch, math.Vec3.new(-4.0f32, 1.0f32, 0.0f32), math.Vec3.new(8.0f32, 0.0f32, 0.0f32)) {
+        .Some(h) => { assert h.index == 0u64 && cm_near(h.t, 0.375f32, 0.0001f32) && h.normal.x < -0.99f32 },
+        .None => assert false,
+    }
+    match raycast_world(w, mut scratch, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.ZERO) {
+        .Some(h) => assert h.t == 0.0f32,
+        .None => assert false,
+    }
+    assert raycast_world(w, mut scratch, math.Vec3.new(-4.0f32, 1.0f32, 0.0f32), math.Vec3.ZERO) is .None
+    // Sweep and capsule.
+    match sweep_sphere_world(w, mut scratch, math.Vec3.new(-4.0f32, 1.0f32, 0.0f32), math.Vec3.new(8.0f32, 0.0f32, 0.0f32), 0.5f32) {
+        .Some(h) => { assert cm_near(h.t, 0.3125f32, 0.001f32) && h.normal.x < -0.99f32 },
+        .None => assert false,
+    }
+    match capsule_contact_world(w, mut scratch, math.Vec3.new(-4.0f32, 1.0f32, 0.0f32), math.Vec3.new(4.0f32, 1.0f32, 0.0f32), 0.5f32) {
+        .Some(ct) => { assert cm_near(ct.depth, 0.5f32, 0.0001f32) && ct.normal.x < -0.99f32 },
+        .None => assert false,
+    }
+    // Ground: top face only under the footprint and never above from_y.
+    assert ground_height_at(w, 0.5f32, 1.5f32, 3.0f32) == 2.0f32
+    assert ground_height_at(w, 0.5f32, 1.5f32, 1.0f32) == 0.0f32
+    assert ground_height_at(w, 2.0f32, 0.0f32, 5.0f32) == 0.0f32
+}
+
+test "unified: vertical cylinder 3D queries" {
+    let w = collision_world_new(2.0f32)
+    let id = add_collider(mut w, COLLIDER_LAYER_VISUAL, ColliderShape.Circle { circle: collision_circle(0.0f32, 0.0f32, 1.0f32) }, 0.0f32, 2.0f32)
+    assert id == 0u64
+    let scratch = solids_scratch()
+    match sphere_contact_world(w, mut scratch, math.Vec3.new(1.2f32, 1.0f32, 0.0f32), 0.5f32) {
+        .Some(ct) => { assert cm_near(ct.depth, 0.3f32, 0.0001f32) && ct.normal.x > 0.99f32 },
+        .None => assert false,
+    }
+    match sphere_contact_world(w, mut scratch, math.Vec3.new(0.0f32, 2.5f32, 0.0f32), 0.5f32) {
+        .Some(ct) => { assert cm_near(ct.depth, 0.0f32, 0.0001f32) && ct.normal.y > 0.99f32 },
+        .None => assert false,
+    }
+    assert sphere_contact_world(w, mut scratch, math.Vec3.new(2.0f32, 1.0f32, 0.0f32), 0.5f32) is .None
+    match raycast_world(w, mut scratch, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(6.0f32, 0.0f32, 0.0f32)) {
+        .Some(h) => { assert cm_near(h.t, 0.3333333f32, 0.0001f32) && h.normal.x < -0.99f32 },
+        .None => assert false,
+    }
+    match raycast_world(w, mut scratch, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32)) {
+        .Some(h) => assert h.t == 0.0f32,
+        .None => assert false,
+    }
+    match sweep_sphere_world(w, mut scratch, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(6.0f32, 0.0f32, 0.0f32), 0.5f32) {
+        .Some(h) => { assert cm_near(h.t, 0.25f32, 0.002f32) && h.normal.x < -0.99f32 },
+        .None => assert false,
+    }
+    match capsule_contact_world(w, mut scratch, math.Vec3.new(-3.0f32, 1.0f32, 0.0f32), math.Vec3.new(3.0f32, 1.0f32, 0.0f32), 0.5f32) {
+        .Some(ct) => { assert cm_near(ct.depth, 0.5f32, 0.001f32) && ct.normal.x < -0.99f32 },
+        .None => assert false,
+    }
+    match capsule_contact_world(w, mut scratch, math.Vec3.new(-3.0f32, 2.4f32, 0.0f32), math.Vec3.new(3.0f32, 2.4f32, 0.0f32), 0.5f32) {
+        .Some(ct) => { assert cm_near(ct.depth, 0.1f32, 0.001f32) && ct.normal.y > 0.99f32 },
+        .None => assert false,
+    }
+    assert ground_height_at(w, 0.5f32, 0.5f32, 3.0f32) == 2.0f32
+    assert ground_height_at(w, 0.5f32, 0.5f32, 1.0f32) == 0.0f32
+    assert ground_height_at(w, 1.2f32, 0.0f32, 3.0f32) == 0.0f32
+}
+
+priv fn uc_brute_sphere(world: CollisionWorld, center: math.Vec3, radius: f32) -> Option<SolidContact> {
+    let best_d = 0.0f32
+    let best_n = math.Vec3.ZERO
+    let best_i = 0u64
+    let found = false
+    let n = collider_count(world)
+    let i = 0u64
+    let vis_ord = 0u64
+    while i < n {
+        match collider_at(world, i) {
+            .Some(c) => {
+                if c.layer == COLLIDER_LAYER_VISUAL {
+                    let hit = sol_collider_sphere_contact(c, center, radius)
+                    match hit {
+                        .Some(h) => { if !found || h.0 > best_d { found = true; best_d = h.0; best_n = h.1; best_i = vis_ord } },
+                        .None => {},
+                    }
+                    vis_ord += 1u64
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if found { Option.Some(SolidContact { depth: best_d, normal: best_n, index: best_i }) } else { Option.None }
+}
+
+@timeout(ms: 120000)
+test "unified: mixed visual shapes sphere query matches brute force" {
+    let st = 0x51ED_270B_9A3D_7F01u64
+    let world = collision_world_new(2.0f32)
+    let i = 0u64
+    while i < 60u64 {
+        let (s1, cx) = cm_range(st, -20.0f32, 20.0f32); st = s1
+        let (s2, cz) = cm_range(st, -20.0f32, 20.0f32); st = s2
+        let (s3, y0) = cm_range(st, -1.0f32, 2.0f32); st = s3
+        let (s4, h) = cm_range(st, 0.2f32, 3.0f32); st = s4
+        let kind = i % 3u64
+        if kind == 0u64 {
+            let (s5, r) = cm_range(st, 0.2f32, 2.0f32); st = s5
+            let _ = add_collider(mut world, COLLIDER_LAYER_VISUAL, ColliderShape.Circle { circle: collision_circle(cx, cz, r) }, y0, y0 + h)
+        } else if kind == 1u64 {
+            let (s5, hx) = cm_range(st, 0.2f32, 2.0f32); st = s5
+            let (s6, hz) = cm_range(st, 0.2f32, 2.0f32); st = s6
+            let _ = add_collider(mut world, COLLIDER_LAYER_VISUAL, ColliderShape.AlignedBox { box: collision_aabb(cx - hx, cz - hz, cx + hx, cz + hz) }, y0, y0 + h)
+        } else {
+            let (s5, hx) = cm_range(st, 0.2f32, 2.0f32); st = s5
+            let (s6, hz) = cm_range(st, 0.2f32, 2.0f32); st = s6
+            let (s7, yaw) = cm_range(st, -3.1f32, 3.1f32); st = s7
+            let _ = add_solid(mut world, solid_box(cx, cz, hx, hz, y0, y0 + h, yaw))
+        }
+        // Extra simulation collider must never leak into the visual query.
+        if i % 5u64 == 0u64 {
+            let _ = add_box(mut world, collision_aabb(cx, cz, cx + 1.0f32, cz + 1.0f32))
+        }
+        i += 1u64
+    }
+    let scratch = solids_scratch()
+    let q = 0u64
+    let hits = 0u64
+    while q < 400u64 {
+        let (s1, x) = cm_range(st, -25.0f32, 25.0f32); st = s1
+        let (s2, y) = cm_range(st, -3.0f32, 8.0f32); st = s2
+        let (s3, z) = cm_range(st, -25.0f32, 25.0f32); st = s3
+        let (s4, r) = cm_range(st, 0.0f32, 2.0f32); st = s4
+        let center = math.Vec3.new(x, y, z)
+        let got = sphere_contact_world(world, mut scratch, center, r)
+        let brute = uc_brute_sphere(world, center, r)
+        match (got, brute) {
+            (.None, .None) => {},
+            (.Some(a), .Some(b)) => {
+                hits += 1u64
+                assert a.index == b.index
+                assert cm_near(a.depth, b.depth, 0.00001f32)
+                assert cm_near(a.normal.x, b.normal.x, 0.00001f32) && cm_near(a.normal.y, b.normal.y, 0.00001f32) && cm_near(a.normal.z, b.normal.z, 0.00001f32)
+            },
+            (.Some(_), .None) => assert false,
+            (.None, .Some(_)) => assert false,
+        }
+        q += 1u64
+    }
+    assert hits > 0u64
+}

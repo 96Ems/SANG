@@ -1,13 +1,13 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, gamepad and named actions, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
 
 Blood package `sang` (namespace `sang`, no entry point): engine library
 for a game. The `main`, CLI, and window loop stay in the game.
-Full reference: `docs/API.md` in the SANG repository. Blood is
+Full reference: `docs/api/index.md` in the SANG repository. Blood is
 **pre-alpha**; always use **`--release`** and **target the package** for
 tests.
 
@@ -256,7 +256,11 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
   never cut by default. One smooth outline, no dithering.
 - Hidden decals stay hidden, unless flagged `reveal` with `gpu_fx_xray_set(true)`:
   an even tint through static scenery, never through a skinned model.
-- Strict validation: non-finite/out-of-bounds -> entire batch rejected.
+- `FxDecal.slope_x` / `slope_z` = world ground slope dy/dx, dy/dz; the quad
+  tilts through `position` by `slope_x*local_dx + slope_z*local_dz` before the
+  global `decal_offset`. Zero (default) keeps it horizontal.
+- Strict validation: non-finite/out-of-bounds (including slopes) -> entire
+  batch rejected.
 
 ## Textures / baseColor UVs
 
@@ -277,8 +281,17 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 
 ## 2D collisions and procedural terrain
 
-- `collision.blood`: circle vs circle, circle vs AABB, ray casts, spatial
-  hashing on the XZ plane.
+- `collision.blood` + `solids.blood`: one unified static CollisionWorld
+  (one collider Vec, one bounded dense grid) with simulation XZ and visual
+  3D layers; circle/cylinder, aligned box, yaw box; ray casts, sphere,
+  capsule, ground queries; collider_count/collider_at read API.
+- Optional terrain relief: `ground_field_new` / `ground_field_set` build a
+  bounded bilinear 512x512 height grid, `ground_field_at` / `ground_field_covers`
+  query it, `solid_world_set_ground` attaches a copy to a CollisionWorld and
+  `solid_world_clear_ground` restores flat `ground_y`; `ground_height_at` and
+  `ground_height_at_layer` then start from the field height where it covers
+  the point, and `ground_upper_bound` gives the fast-reject bound used by
+  debris. Corpse and debris follow the attached field.
 - `procgen.blood`: deterministic height maps from integer seeds.
 - `procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `GlbStaticScene`), street grid queries.
@@ -287,6 +300,54 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 
 `debug.blood` — `DebugState`: FPS counted only on presents accepted by
 the host, never on draw calls or ticks.
+
+## Scenes without a UI: write, check, render, look, fix
+
+SANG scenes are text data files (`*.scene`, format 1). Blood code stays the
+game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
+(commands, JSON contract) and `docs/api/scene.md` (`sang.scene_*` API).
+
+```sh
+# build the CLI once
+./scripts/blood build sang_cli.main --release -o out/sang
+
+# create a minimal standalone project that loads a scene
+./out/sang new /path/to/project
+
+# 1. write or edit: one block per entity, one value per line, stable ids
+./out/sang scene edit my.scene add instance wall_a model=wall "position=(0, 0, 0)"
+./out/sang scene edit my.scene move wall_a 2 0 0 -- rotate wall_a 30
+
+# 2. check; every finding is file:line:col with cause and remedy
+./out/sang scene check my.scene
+./out/sang scene check my.scene --fix --dry-run --json   # show reversible repairs
+./out/sang scene check my.scene --fix                    # apply one undoable batch
+
+# 3. render headless, 4. look at the PNG with your image reader
+./out/sang scene render my.scene --out preview.png --width 1280 --height 720
+
+# 5. fix the scene from what you saw, then check again
+./out/sang scene export my.scene /path/to/exported_folder
+```
+
+Rules: identifiers are explicit and never regenerated; comments survive
+round-trips; model paths are relative to the scene file with forward slashes;
+`--json` prints one stable object on stdout and `sang help --json` is the
+command manifest. Check exit code 0 means clean; 4 means findings remain.
+Colours accept linear `(r, g, b)` tuples or sRGB `#rrggbb`, and the writer
+keeps the form you wrote. Fixed decor belongs in the scene: `material`,
+`ground` (with nested `puddle`), `shape` (`box`, `cylinder`, `beam`,
+`surface`, `dashes`) and `env_card` nested in `ambient`; blood keeps only
+animated/playing things. `sang scene edit ... rename <old> <new>` rewrites
+every reference in one undoable operation. Prefabs have at most two levels
+and named `overrides { child.prop = value }`; orphan overrides are reported.
+Water is a level in a terrain `basin` and must stay below its rim; relief is
+reserved through the `terrain` block kind. A `row` rule repeats a model/prefab
+along a line and expands to ordinary instances with frozen ids `<row>_<n>`
+(`n` starts at 1; `sang scene expand`). A light with a halo needs a model or
+emissive-material surface within 2 m (`halo_without_source`). `examples/street`
+and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
+renders the same static frame as the CLI (byte-identical PNG).
 
 ## Gamepad and named actions
 
@@ -311,7 +372,7 @@ sang.actions_save(set, "controls.txt")?               // versioned text file (he
 sang.actions_load("controls.txt", mut set)?
 ```
 
-- `gamepad.blood`: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; not tested on the Linux workspace). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
+- `gamepad.blood`: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; tests run in CI, never tried with a real gamepad). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
 - `actions.blood`: `ActionBinding` is `Key` / `Mouse` / `PadButton` / `PadAxis` (with `negate`); `action_value` returns -1..1 (largest absolute binding wins); `KeysState` tracks the EV_KEY/EV_TEXT/EV_KEY_UP host codes; load failures are explicit `ActionsLoadError` values.
 
 ## Grid navigation (A* and crowd flow fields)
@@ -328,6 +389,49 @@ let dir = sang.flow_step(field, nav, agent_x, agent_z)
 ```
 
 - `navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
+
+## Save files (atomic, versioned, migratable)
+
+```blood
+// Per-user folder (APPDATA on Windows, XDG_DATA_HOME or ~/.local/share on Linux):
+let loc = sang.save_location("My Game")
+if loc is .Some {
+    let l = loc ?? sang.SaveLocation { dir: "", windows: false }
+    sang.save_ensure_dir(l)?
+    let path = l.path("slot1")
+    sang.save_write(path, 3u32, state.view_of())?
+    let r = sang.save_read(path, 3u32, migrate)?
+}
+```
+
+- `saves.blood`: envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
+
+## Hot reload (dev only)
+
+```blood
+// opt-in per resource; a shipped game never calls reload_poll:
+let set = sang.reload_set_new()
+let slot = sang.reload_watch(mut set, reg, model_id)
+// per frame, instead of resource_poll:
+let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
+// draw sang.reload_current(set, slot); show sang.reload_message(set, slot) if not ""
+```
+
+- `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), every file checked about once per cadence (default 500 ms, at most one file per call, round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.
+
+## Platforms
+
+- Linux x86-64 (Vulkan, ALSA) is the reference. Windows x64 (Direct3D 12,
+  WASAPI, XInput) is built and tested by CI on the public `windows` branch;
+  `.github/workflows/windows.yml` is the exact recipe.
+- Build for Windows with `blood build <pkg>.main --release --target windows-x64`
+  on Windows. Keep `wgpu_native.dll`, `dxcompiler.dll` and `dxil.dll` next to
+  the executable.
+- Write portable code: `save_location` for user files, never a hard-coded
+  `~/.local`; named actions instead of raw key codes.
+- Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
+- Not supported yet anywhere: normal maps, joints and stacking rigid bodies,
+  macOS.
 
 ## Build and test commands
 

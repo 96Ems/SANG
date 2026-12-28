@@ -5,14 +5,23 @@ Deterministic 3D volumes and visual body contact for animated characters
 modules only read and write poses; they never touch the 2D simulation API
 of collision.blood. Same inputs give the same f32 bits.
 
-## 3D volumes — solids.blood
+## 3D queries on the unified world — solids.blood
 
-Yaw-oriented boxes with a vertical extent (min_y..max_y). The top face of a
-box is walkable ground (floors, steps); the sides are walls. An XZ grid
-(same bounded dense pattern as collision.blood) accelerates the world
-queries. Nonfinite inputs are cleaned or refused; iteration counts are
-bounded; multi-cell queries take a reusable SolidsScratch (pass with mut)
-so hot paths allocate nothing.
+The static world is the single CollisionWorld from collision.blood
+(one collider Vec, one bounded dense XZ grid, per-layer cell chains).
+solids.blood keeps the deterministic 3D queries on the same data and the
+reusable SolidsScratch; the historical solid block API (SolidBox,
+solid_box, solid_ground_height, sphere_solid_contact,
+capsule_solid_contact, sweep_sphere_solid, ray_solid) still works on
+one SolidBox. World queries default to the **visual** layer
+(COLLIDER_LAYER_VISUAL); the *_layer variants take a layer mask and
+return the stable global collider id (Collider.id). Aligned boxes use exact
+min/max arithmetic (no sin/cos of a zero yaw); circles act as vertical
+cylinders with min_y..max_y. Yaw-oriented boxes keep the historical
+sin/cos-based solids arithmetic and tolerances. Nonfinite inputs are
+cleaned or refused; iteration counts are bounded; multi-cell world queries
+take a reusable scratch buffer (pass with mut) so hot paths allocate nothing.
+Same inputs give the same f32 bits.
 
 | Item | Signature |
 |---|---|
@@ -20,7 +29,6 @@ so hot paths allocate nothing.
 | SolidBox | struct Copy { center_x, center_z, half_x, half_z, min_y, max_y, yaw } — yaw around Y, same convention as Mat3.from_rotation_y |
 | SolidContact | struct Copy { depth, normal: Vec3, index } — deepest contact; normal is unit, from the solid toward the query shape |
 | SolidHit | struct Copy { t, normal: Vec3, index } — first contact, t in [0, 1] along the displacement |
-| SolidWorld | struct: boxes with stable index + bounded XZ grid + base ground_y |
 | SolidsScratch | reusable candidate buffer for the multi-cell world queries |
 | solid_box | (center_x, center_z, half_x, half_z, min_y, max_y, yaw) -> SolidBox — cleaned constructor (absolute halves, swapped y, nonfinite -> 0) |
 | solid_ground_height | (box, x, z, from_y) -> Option<f32> — box top under the point, never above from_y + SOLIDS_TOUCH_EPS |
@@ -28,29 +36,48 @@ so hot paths allocate nothing.
 | capsule_solid_contact | (box, a, b, radius) -> Option<(f32, Vec3)> — exact segment-box closest point |
 | sweep_sphere_solid | (box, from, delta, radius) -> Option<(f32, Vec3)> — conservative advancement, bounded, never tunnels; grazing does not block |
 | ray_solid | (box, origin, dir) -> Option<(f32, Vec3)> — slab method; origin inside gives t = 0 |
-| solids_world_new | (cell_size) -> SolidWorld — 128x128 grid centered on the origin, ground_y = 0 |
-| solids_world_new_bounds | (cell_size, origin_x, origin_z, cells_x, cells_z) -> SolidWorld — explicit grid, 1..=256 cells per side |
+| GroundField | struct { origin_x, origin_z, cell_size, cells_x, cells_z, base_y; priv heights, max_y } — optional bilinear height grid, empty when either cell count is 0 |
+| ground_field_new | (origin_x, origin_z, cell_size, cells_x, cells_z, base_y) -> GroundField — bounded to 512x512 cells, vertices at grid points start at base_y, nonfinite values cleaned |
+| ground_field_set | (mut field, ix, iz, y) -> () — sets one vertex height (out-of-range indices ignored, nonfinite y becomes 0), updates max_y |
+| ground_field_covers | (field, x, z) -> bool — true inside the active grid footprint |
+| ground_field_at | (field, x, z) -> f32 — bilinear height inside the grid, base_y outside or for an empty field |
+| solid_world_set_ground | (mut world, field) -> () — attaches a copy of a GroundField to a CollisionWorld |
+| solid_world_clear_ground | (mut world) -> () — detaches the GroundField (flat ground_y again) |
+| ground_upper_bound | (world) -> f32 — max of world ground_y and the attached field max_y for fast-reject paths |
+| solids_world_new | (cell_size) -> CollisionWorld — 128x128 grid centered on the origin, ground_y = 0, empty GroundField |
+| solids_world_new_bounds | (cell_size, origin_x, origin_z, cells_x, cells_z) -> CollisionWorld — explicit grid, 1..=256 cells per side |
 | solids_scratch | () -> SolidsScratch |
-| add_solid | (mut world, box) -> u64 — stable increasing index |
-| solid_at | (world, index) -> Option<SolidBox> |
-| solids_count | (world) -> u64 |
-| clear_solids | (mut world) -> () — keeps grid dimensions and ground_y |
-| ground_height_at | (world, x, z, from_y) -> f32 — highest box top not above from_y whose footprint contains the point, else ground_y; single-cell walk, no scratch |
-| sphere_contact_world | (world, mut scratch, center, radius) -> Option<SolidContact> — deepest contact, ties by ascending index |
-| sphere_contact_world_above | (world, mut scratch, center, radius, min_top) -> Option<SolidContact> — same, skipping boxes whose top stays under min_top (support surfaces, handled by ground_height_at) |
-| capsule_contact_world | (world, mut scratch, a, b, radius) -> Option<SolidContact> — deepest contact, ties by ascending index |
+| add_solid | (mut world, box) -> u64 — adds a yaw-oriented box on the visual layer, returns the visual-layer index |
+| solid_at | (world, index) -> Option<SolidBox> — visual-layer box by visual-layer index |
+| solids_count | (world) -> u64 — number of visual-layer colliders |
+| clear_solids | (mut world) -> () — clears colliders (keeps grid dimensions, ground_y and attached GroundField) |
+| ground_height_at | (world, x, z, from_y) -> f32 — highest visual-layer top not above from_y whose footprint contains the point, over the attached GroundField where it covers the point, else ground_y; single-cell walk |
+| ground_height_at_layer | (world, mask, x, z, from_y) -> f32 — layer-mask variant; the attached GroundField remains the base terrain |
+| sphere_contact_world | (world, mut scratch, center, radius) -> Option<SolidContact> — deepest visual contact, ties by ascending index |
+| sphere_contact_world_layer | (world, mask, mut scratch, center, radius) -> Option<SolidContact> — layer-mask variant (global id) |
+| sphere_contact_world_above | (world, mut scratch, center, radius, min_top) -> Option<SolidContact> — same, skipping colliders whose top stays under min_top (support surfaces, handled by ground_height_at) |
+| sphere_contact_world_above_layer | (world, mask, mut scratch, center, radius, min_top) -> Option<SolidContact> — layer-mask variant |
+| capsule_contact_world | (world, mut scratch, a, b, radius) -> Option<SolidContact> — deepest visual capsule contact, ties by ascending index |
+| capsule_contact_world_layer | (world, mask, mut scratch, a, b, radius) -> Option<SolidContact> — layer-mask variant |
 | push_sphere_out | (world, mut scratch, center, radius) -> Option<Vec3> — center moved along the deepest normal by depth + eps |
-| sweep_sphere_world | (world, mut scratch, from, delta, radius) -> Option<SolidHit> — smallest t, ties by ascending index |
+| sweep_sphere_world | (world, mut scratch, from, delta, radius) -> Option<SolidHit> — smallest t against the visual layer, ties by ascending index |
+| sweep_sphere_world_layer | (world, mask, mut scratch, from, delta, radius) -> Option<SolidHit> — layer-mask variant |
 | sweep_sphere_world_above | (world, mut scratch, from, delta, radius, min_top) -> Option<SolidHit> — same top filter for swept spheres |
-| raycast_world | (world, mut scratch, origin, dir) -> Option<SolidHit> — smallest t, ties by ascending index |
+| sweep_sphere_world_above_layer | (world, mask, mut scratch, from, delta, radius, min_top) -> Option<SolidHit> — layer-mask variant |
+| raycast_world | (world, mut scratch, origin, dir) -> Option<SolidHit> — smallest t against the visual layer, ties by ascending index |
+| raycast_world_layer | (world, mask, mut scratch, origin, dir) -> Option<SolidHit> — layer-mask variant (global id) |
 
 Contracts: contacts include touching (depth 0); sweeps report strict
 penetration only; normals are unit and point from the solid toward the
-query shape; ties break by ascending box index; ground_height_at never
-returns a top above from_y + SOLIDS_TOUCH_EPS (no roof climbing); the grid
-clamps out-of-bounds coordinates to the edge cells, so far boxes stay
-reachable. Every world query is validated against a brute-force linear
-scan on 2000 fixed-seed cases (sang/solids_tests.blood).
+query shape; ties break by ascending index; ground_height_at never returns
+a top above from_y + SOLIDS_TOUCH_EPS (no roof climbing); an active
+GroundField replaces the flat base ground only inside its XZ grid and never
+changes worlds that do not attach one; the grid clamps
+out-of-bounds coordinates to the edge cells, so far boxes stay reachable.
+Every world query is validated against a brute-force linear scan on fixed-
+seed cases (sang/solids_tests.blood, collision_mixed_tests.blood), and the
+historical XZ collision world is checked bit-for-bit against the unified
+world in differential tests with mixed layers.
 
 ## Limb IK and body contact — body_contact.blood
 
@@ -58,8 +85,8 @@ Visual posing of rigged scenes: two-bone IK transposed from the validated
 asset-pipeline solver, feet planted on the ground, hands pushed out of
 walls. Pure CPU: reads a GlbPose, writes a GlbPose; never touches the
 simulation. The hinge axis cross(u, pole) is common to both bones; the
-reach is clamped to [|la - lb| + BODY_REACH_MARGIN, BODY_REACH_SAFE *
-(la + lb)]; degenerate inputs (zero-length bone, target on the root,
+reach is clamped to [|len_a - len_b| + BODY_REACH_MARGIN, BODY_REACH_SAFE *
+(len_a + len_b)]; degenerate inputs (zero-length bone, target on the root,
 pole parallel to the reach) take deterministic fallbacks — no NaN.
 Pose writes apply world-space deltas to whole subtrees, so every
 descendant (half nodes included) follows, and the joint palette is
@@ -83,7 +110,7 @@ scratch buffers (pass with mut): no allocation per call.
 | limb_lengths | (rig, limb) -> (f32, f32) fails { BodyError } — rest lengths from the bind pose |
 | limb_ik | (rig, pose, limb, target: Vec3, pole: Vec3) -> LimbSolution fails { BodyError } — read-only solve |
 | limb_solve | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>) -> LimbSolution fails { BodyError } — writes the pose, updates descendants |
-| feet_solve | (rig, mut scratch, mut pose, world: SolidWorld, feet: [FootContact], pelvis: u64, max_drop, step_up, aerial_height, smooth, prev_drop: f32) -> FeetSolution fails { BodyError } |
+| feet_solve | (rig, mut scratch, mut pose, world: CollisionWorld, feet: [FootContact], pelvis: u64, max_drop, step_up, aerial_height, smooth, prev_drop: f32) -> FeetSolution fails { BodyError } |
 | hand_solve | (rig, mut scratch, mut pose, world, mut solids_scratch, limb, hand_local: Vec3, radius: f32, pole: Vec3) -> HandSolution fails { BodyError } |
 | body_set_node_world | (rig, mut scratch, mut pose, node: u64, new_world: Mat4) -> () fails { BodyError } — writes one node world transform and updates the whole subtree (used by corpse_apply) |
 
@@ -134,13 +161,13 @@ worst residual penetration over 293 engaged seeded wall scenarios: 0.0
 Visual rigid box debris on top of solids.blood (pure CPU, deterministic,
 fixed step DEBRIS_DT = 1/60 s). Each body is a box (position, quaternion
 orientation, linear and angular velocities) simulated against the ground
-and the SolidWorld through its 8 corners: sequential impulses with
+and the CollisionWorld through its 8 corners: sequential impulses with
 restitution (applied only above DEBRIS_RESTITUTION_MIN impact speed, so
 resting contacts do not micro-bounce) and Coulomb friction, bounded
 position correction, and bounded substepping against tunneling (substeps only
 when the speed requires them). A fast reject skips the corner queries while
 the body is far from everything: one broadphase sphere query (body center,
-radius r_max + skin) plus a ground-plane check replace the 8 corner queries.
+radius r_max + skin) and a ground-plane check replace the 8 corner queries.
 A body
 that settles (in contact, shallow, slow) is frozen exactly, so it never
 jitters, and falls asleep after DEBRIS_SLEEP_TIME; a sleeping body only
@@ -187,13 +214,13 @@ CPU-only demo built on the delivered `assets/models/cyborg-rig.glb`:
   in contact) and open (one ground slab, no contact).
 - `physics-demo debris [reps]` times one fixed step of the debris reserve
   (128 bodies) in two phases, awake (falling) then asleep, and prints both
-  per-step costs plus the settle time.
+  per-step costs and the settle time.
 
 Build and run from the workspace root:
 
 ```sh
 ./scripts/blood build physics.main --release -o out/physics-demo
-./out/physics-demo render /tmp/without.png /tmp/with.png
+./out/physics-demo render out/without.png out/with.png
 ./out/physics-demo bench 20
 ```
 

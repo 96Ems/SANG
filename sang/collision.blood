@@ -1,24 +1,28 @@
 namespace sang
 
 // ============================================================================
-// sang::collision — deterministic 2D collisions in the XZ plane (Y-up).
+// sang::collision — unified deterministic static geometry world (XZ + 3D).
 //
 // Pure CPU module (no GPU/UI dependency, no service, no clock).
-// All shapes live on the ground: circles (player, enemies, projectiles,
-// round rocks/pylons) and XZ-aligned AABBs (buildings, walls, obstacles).
+// One CollisionWorld stores every static collider in one Vec and one bounded
+// dense XZ grid (per-layer chained cell heads). Colliders carry a shape
+// (circle/vertical cylinder, exact XZ-aligned box, or yaw-oriented box), a
+// vertical extent (min_y..max_y), a layer bit and a stable id. Two query
+// families read the same data: XZ (simulation layer, game path) and 3D
+// (sphere, capsule, ray, ground in solids.blood, visual layer).
 //
-// Contrats :
-//   - same inputs => same f32 bits (deterministic formulas and traversal);
-//   - every hit returns t in [0, 1] along the movement (from -> from+d),
-//     smallest t first, equality broken by ascending index then
-//     circle before box;
+// Contracts:
+//   - XZ queries are bit-for-bit identical to the historical collision world
+//     (same formulas, grid cell size, traversal and tie-break by ascending
+//     index then circle before box); layers never renumber each other;
+//   - every hit returns t in [0, 1] along the displacement, smallest t first;
 //   - overlap/containment tests include contact (edges included);
-//   - inverted boxes (min > max) are explicitly normalized by
-//     collision_aabb / collision_aabb_normalize and by all operations;
-//   - a zero radius/ray is accepted: initial contact gives t = 0, a
-//     no contact gives .None; dx = dz = 0 without overlap gives .None;
-//   - CollisionWorld stores colliders in Vecs (stable index) and a
-//     bounded dense grid (integer cells, chained lists) without HashMap.
+//   - inverted boxes and nonfinite inputs are explicitly normalized;
+//   - a zero radius/ray is accepted: initial contact gives t = 0, no contact
+//     gives .None; dx = dz = 0 without overlap gives .None;
+//   - aligned boxes use exact min/max arithmetic (never sin/cos of a zero yaw);
+//   - colliders live in Vecs (stable index/id) and a bounded dense grid
+//     (integer cells, chained lists) without HashMap.
 // ============================================================================
 
 /// Default size of the spatial grid (cells per side, centered).
@@ -69,8 +73,38 @@ pub enum CollisionShape {
     Box { box: CollisionAabb },
 }
 
-/// Static collision world: colliders with stable index + spatial grid
-/// bounded dense (integer cells, deterministic linked lists).
+/// Simulation layer bit (2D XZ gameplay queries).
+pub const COLLIDER_LAYER_SIMULATION: u32 = 1u32
+/// Visual layer bit (3D body/debris/corpse queries).
+pub const COLLIDER_LAYER_VISUAL: u32 = 2u32
+/// Mask selecting every layer.
+pub const COLLIDER_LAYER_ALL: u32 = 3u32
+
+/// Shape of one collider in the unified static world. Vertical extent lives
+/// on the Collider (min_y..max_y) for all three variants.
+@derive(Copy)
+pub enum ColliderShape {
+    Circle { circle: CollisionCircle },
+    AlignedBox { box: CollisionAabb },
+    OrientedBox { center_x: f32, center_z: f32, half_x: f32, half_z: f32, yaw: f32 },
+}
+
+/// One collider stored in the unified world: shape, vertical extent
+/// (min_y..max_y), layer bit and stable id (its storage index).
+@derive(Copy)
+pub struct Collider {
+    pub shape: ColliderShape
+    pub min_y: f32
+    pub max_y: f32
+    pub layer: u32
+    pub id: u64
+    priv layer_index: u64
+}
+
+/// Unified static geometry world: one collider storage, one bounded dense
+/// XZ grid with per-layer cell chains. XZ functions address the simulation
+/// layer with stable increasing indices; 3D functions address the visual
+/// layer the same way; collider_count/collider_at read all layers.
 pub struct CollisionWorld {
     pub cell_size: f32
     pub origin_x: f32
@@ -79,9 +113,13 @@ pub struct CollisionWorld {
     pub cells_z: u64
     pub has_bounds: bool
     pub bounds: CollisionAabb
-    priv colliders: Vec<CollisionShape>
+    pub ground_y: f32
+    priv ground: GroundField
+    priv colliders: Vec<Collider>
+    priv sim_slots: Vec<u64>
+    priv vis_slots: Vec<u64>
     priv cell_heads: Vec<i64>
-    priv node_shape: Vec<u64>
+    priv node_collider: Vec<u64>
     priv node_next: Vec<i64>
 }
 
@@ -638,7 +676,7 @@ pub fn clamp_circle_to_aabb(x: f32, z: f32, radius: f32, bounds_in: CollisionAab
 }
 
 // ---------------------------------------------------------------------------
-// Static world + deterministic spatial grid
+// Static world + deterministic spatial grid (unified XZ + 3D static world)
 // ---------------------------------------------------------------------------
 
 priv fn col_cell_size_clean(cell_size: f32) -> f32 {
@@ -649,10 +687,79 @@ priv fn col_cells_clean(n: u64) -> u64 {
     if n < 1u64 { 1u64 } else if n > COLLISION_GRID_MAX_CELLS { COLLISION_GRID_MAX_CELLS } else { n }
 }
 
+priv fn col_extent_norm(min_y_in: f32, max_y_in: f32) -> (f32, f32) {
+    let ay = col_clean_finite(min_y_in)
+    let by = col_clean_finite(max_y_in)
+    if ay <= by { (ay, by) } else { (by, ay) }
+}
+
+priv fn col_shape_norm(shape_in: ColliderShape) -> ColliderShape {
+    match shape_in {
+        .Circle { circle } => ColliderShape.Circle { circle: col_circle_norm(circle) },
+        .AlignedBox { box } => ColliderShape.AlignedBox { box: col_aabb_norm(box) },
+        .OrientedBox { center_x, center_z, half_x, half_z, yaw } => ColliderShape.OrientedBox {
+            center_x: col_clean_finite(center_x),
+            center_z: col_clean_finite(center_z),
+            half_x: col_clean_finite(half_x).abs(),
+            half_z: col_clean_finite(half_z).abs(),
+            yaw: col_clean_finite(yaw),
+        },
+    }
+}
+
+priv fn col_layer_norm(layer: u32) -> u32 {
+    if layer == COLLIDER_LAYER_VISUAL { COLLIDER_LAYER_VISUAL } else { COLLIDER_LAYER_SIMULATION }
+}
+
+priv fn col_layer_slot(layer: u32) -> u64 {
+    if layer == COLLIDER_LAYER_VISUAL { 1u64 } else { 0u64 }
+}
+
+priv fn col_mask_slot(mask: u32, slot: u64) -> bool {
+    if slot == 0u64 { mask & COLLIDER_LAYER_SIMULATION != 0u32 } else { mask & COLLIDER_LAYER_VISUAL != 0u32 }
+}
+
+priv fn col_shape_bounds_xz(shape: ColliderShape) -> (f32, f32, f32, f32) {
+    match shape {
+        .Circle { circle } => (circle.x - circle.radius, circle.z - circle.radius, circle.x + circle.radius, circle.z + circle.radius),
+        .AlignedBox { box } => (box.min_x, box.min_z, box.max_x, box.max_z),
+        .OrientedBox { center_x, center_z, half_x, half_z, yaw } => {
+            let (s, c) = std.f32.sin_cos(yaw)
+            let ex = c.abs() * half_x + s.abs() * half_z
+            let ez = s.abs() * half_x + c.abs() * half_z
+            (center_x - ex, center_z - ez, center_x + ex, center_z + ez)
+        },
+    }
+}
+
+priv fn col_world_new_raw(cell_size: f32, origin_x: f32, origin_z: f32, cells_x: u64, cells_z: u64) -> CollisionWorld {
+    let head_count = cells_x * cells_z * 2u64
+    let heads: Vec<i64> = Vec.with_capacity<i64>(head_count)
+    for _ in 0..head_count { heads.push(-1i64) }
+    CollisionWorld {
+        cell_size: cell_size,
+        origin_x: origin_x,
+        origin_z: origin_z,
+        cells_x: cells_x,
+        cells_z: cells_z,
+        has_bounds: false,
+        bounds: CollisionAabb { min_x: 0.0f32, min_z: 0.0f32, max_x: 0.0f32, max_z: 0.0f32 },
+        ground_y: 0.0f32,
+        ground: ground_field_new(0.0f32, 0.0f32, 1.0f32, 0u64, 0u64, 0.0f32),
+        colliders: Vec.with_capacity<Collider>(0u64),
+        sim_slots: Vec.with_capacity<u64>(0u64),
+        vis_slots: Vec.with_capacity<u64>(0u64),
+        cell_heads: heads,
+        node_collider: Vec.with_capacity<u64>(0u64),
+        node_next: Vec.with_capacity<i64>(0u64),
+    }
+}
+
 /// Creates an empty world with a dense grid centered on the origin:
-/// COLLISION_GRID_CELLS × COLLISION_GRID_CELLS cellules de `cell_size`
-/// meters (cell_size <= 0 or not finite => 1.0). The default extent with
-/// cell_size = 4 covers [-256, 256) on X and Z.
+/// COLLISION_GRID_CELLS x COLLISION_GRID_CELLS cells of cell_size meters
+/// (cell_size <= 0 or not finite => 1.0). The default extent with
+/// cell_size = 4 covers [-256, 256) on X and Z. Both the XZ simulation
+/// layer and the 3D visual layer share this grid.
 pub fn collision_world_new(cell_size: f32) -> CollisionWorld {
     let cs = col_cell_size_clean(cell_size)
     let n = COLLISION_GRID_CELLS
@@ -661,29 +768,14 @@ pub fn collision_world_new(cell_size: f32) -> CollisionWorld {
 }
 
 /// Creates an empty world with explicit grid bounds (world origin of the
-/// grid corner (0,0), cells_x × cells_z bounded to 1..=256).
+/// grid corner (0,0), cells_x x cells_z bounded to 1..=256).
 pub fn collision_world_new_bounds(cell_size: f32, origin_x: f32, origin_z: f32, cells_x: u64, cells_z: u64) -> CollisionWorld {
     let cs = col_cell_size_clean(cell_size)
     let ox = col_clean_finite(origin_x)
     let oz = col_clean_finite(origin_z)
     let cx = col_cells_clean(cells_x)
     let cz = col_cells_clean(cells_z)
-    let head_count = cx * cz
-    let heads: Vec<i64> = Vec.with_capacity<i64>(head_count)
-    for _ in 0..head_count { heads.push(-1i64) }
-    CollisionWorld {
-        cell_size: cs,
-        origin_x: ox,
-        origin_z: oz,
-        cells_x: cx,
-        cells_z: cz,
-        has_bounds: false,
-        bounds: CollisionAabb { min_x: 0.0f32, min_z: 0.0f32, max_x: 0.0f32, max_z: 0.0f32 },
-        colliders: Vec.with_capacity<CollisionShape>(0u64),
-        cell_heads: heads,
-        node_shape: Vec.with_capacity<u64>(0u64),
-        node_next: Vec.with_capacity<i64>(0u64),
-    }
+    col_world_new_raw(cs, ox, oz, cx, cz)
 }
 
 priv fn col_clamp_cell_x(world: CollisionWorld, x: f32) -> u64 {
@@ -712,70 +804,117 @@ priv fn col_clamp_cell_z(world: CollisionWorld, z: f32) -> u64 {
     f.to_i64().to_u64()
 }
 
-priv fn col_insert_aabb_cells(mut world: CollisionWorld, shape_index: u64, min_x: f32, min_z: f32, max_x: f32, max_z: f32) {
+priv fn col_insert_aabb_cells(mut world: CollisionWorld, id: u64, layer: u32, min_x: f32, min_z: f32, max_x: f32, max_z: f32) {
     let ix0 = col_clamp_cell_x(world, min_x)
     let ix1 = col_clamp_cell_x(world, max_x)
     let iz0 = col_clamp_cell_z(world, min_z)
     let iz1 = col_clamp_cell_z(world, max_z)
+    let slot = col_layer_slot(layer)
     let iz = iz0
     while iz <= iz1 {
         let ix = ix0
         while ix <= ix1 {
             let cell = iz * world.cells_x + ix
-            let head = world.cell_heads[cell]
-            let node = world.node_shape.len()
-            world.node_shape.push(shape_index)
+            let head = world.cell_heads[cell * 2u64 + slot]
+            let node = world.node_collider.len()
+            world.node_collider.push(id)
             world.node_next.push(head)
-            world.cell_heads[cell] = node.to_i64()
+            world.cell_heads[cell * 2u64 + slot] = node.to_i64()
             ix += 1u64
         }
         iz += 1u64
     }
 }
 
-/// Adds a circle collider and returns its stable index (increasing).
+priv fn col_add_collider(mut world: CollisionWorld, layer_in: u32, shape_in: ColliderShape, min_y_in: f32, max_y_in: f32) -> u64 {
+    let layer = col_layer_norm(layer_in)
+    let shape = col_shape_norm(shape_in)
+    let ext = col_extent_norm(min_y_in, max_y_in)
+    let id = world.colliders.len()
+    let slot = col_layer_slot(layer)
+    let layer_index = if slot == 0u64 { world.sim_slots.len() } else { world.vis_slots.len() }
+    if slot == 0u64 { world.sim_slots.push(id) } else { world.vis_slots.push(id) }
+    world.colliders.push(Collider {
+        shape: shape,
+        min_y: ext.0,
+        max_y: ext.1,
+        layer: layer,
+        id: id,
+        layer_index: layer_index,
+    })
+    let (min_x, min_z, max_x, max_z) = col_shape_bounds_xz(shape)
+    col_insert_aabb_cells(mut world, id, layer, min_x, min_z, max_x, max_z)
+    id
+}
+
+/// Adds any collider on one layer (COLLIDER_LAYER_SIMULATION or
+/// COLLIDER_LAYER_VISUAL) and returns its stable unique id.
+pub fn add_collider(mut world: CollisionWorld, layer: u32, shape: ColliderShape, min_y: f32, max_y: f32) -> u64 {
+    col_add_collider(mut world, layer, shape, min_y, max_y)
+}
+
+/// Adds a circle collider on the simulation layer and returns its stable
+/// simulation-layer index (increasing). Vertical extent defaults to 0..0.
 pub fn add_circle(mut world: CollisionWorld, circle: CollisionCircle) -> u64 {
     let c = col_circle_norm(circle)
-    let idx = world.colliders.len()
-    world.colliders.push(CollisionShape.Circle { circle: c })
-    col_insert_aabb_cells(mut world, idx, c.x - c.radius, c.z - c.radius, c.x + c.radius, c.z + c.radius)
-    idx
+    let id = col_add_collider(mut world, COLLIDER_LAYER_SIMULATION, ColliderShape.Circle { circle: c }, 0.0f32, 0.0f32)
+    world.colliders[id].layer_index
 }
 
-/// Adds an AABB collider (normalized) and returns its stable index.
+/// Adds an AABB collider (normalized) on the simulation layer and returns
+/// its stable simulation-layer index. Vertical extent defaults to 0..0.
 pub fn add_box(mut world: CollisionWorld, box: CollisionAabb) -> u64 {
     let b = col_aabb_norm(box)
-    let idx = world.colliders.len()
-    world.colliders.push(CollisionShape.Box { box: b })
-    col_insert_aabb_cells(mut world, idx, b.min_x, b.min_z, b.max_x, b.max_z)
-    idx
+    let id = col_add_collider(mut world, COLLIDER_LAYER_SIMULATION, ColliderShape.AlignedBox { box: b }, 0.0f32, 0.0f32)
+    world.colliders[id].layer_index
 }
 
-/// Empties all colliders and the grid (grid dimensions and
-/// world limits are preserved).
+/// Empties all colliders and the grid (grid dimensions, bounds and ground
+/// are preserved).
 pub fn world_clear(mut world: CollisionWorld) -> () {
     world.colliders.clear()
-    world.node_shape.clear()
+    world.sim_slots.clear()
+    world.vis_slots.clear()
+    world.node_collider.clear()
     world.node_next.clear()
     let n = world.cell_heads.len()
     for i in 0..n { world.cell_heads[i] = -1i64 }
     ()
 }
 
-/// Number of colliders in the world.
+/// Number of colliders on the simulation layer (legacy 2D view).
 pub fn world_count(world: CollisionWorld) -> u64 {
-    world.colliders.len()
+    world.sim_slots.len()
 }
 
 /// Alias of world_count (prefixed name).
 pub fn collision_world_count(world: CollisionWorld) -> u64 {
+    world.sim_slots.len()
+}
+
+/// Total number of colliders on all layers (read API for 3D consumers).
+pub fn collider_count(world: CollisionWorld) -> u64 {
     world.colliders.len()
 }
 
-/// Access to a collider by stable index.
-pub fn world_collider(world: CollisionWorld, index: u64) -> Option<CollisionShape> {
+/// Reads one collider of any layer by storage index (== stable id).
+pub fn collider_at(world: CollisionWorld, index: u64) -> Option<Collider> {
     if index >= world.colliders.len() { return Option.None }
     Option.Some(world.colliders[index])
+}
+
+/// Access to a simulation-layer collider by stable 2D index.
+pub fn world_collider(world: CollisionWorld, index: u64) -> Option<CollisionShape> {
+    if index >= world.sim_slots.len() { return Option.None }
+    let c = world.colliders[world.sim_slots[index]]
+    match c.shape {
+        .Circle { circle } => Option.Some(CollisionShape.Circle { circle: circle }),
+        .AlignedBox { box } => Option.Some(CollisionShape.Box { box: box }),
+        .OrientedBox { .. } => {
+            let (min_x, min_z, max_x, max_z) = col_shape_bounds_xz(c.shape)
+            Option.Some(CollisionShape.Box { box: CollisionAabb { min_x: min_x, min_z: min_z, max_x: max_x, max_z: max_z } })
+        },
+    }
 }
 
 /// Sets the world limits (normalized AABB) for clamp_circle_to_aabb
@@ -813,17 +952,18 @@ priv fn col_sort_unique(mut ids: Vec<u64>) -> Vec<u64> {
     out
 }
 
-/// A shape is a candidate if its AABB (bounding square for a circle)
-/// overlaps the query AABB, edges included: a hit implies this overlap,
-/// so this filter removes no true hit (identical result), it removes
-/// only the false positives of cells visited before sort and narrowphase.
-priv fn col_shape_overlaps_aabb(shape: CollisionShape, lo_x: f32, lo_z: f32, hi_x: f32, hi_z: f32) -> bool {
+priv fn col_shape_overlaps_aabb(shape: ColliderShape, lo_x: f32, lo_z: f32, hi_x: f32, hi_z: f32) -> bool {
     match shape {
         .Circle { circle } => circle.x + circle.radius >= lo_x && circle.x - circle.radius <= hi_x && circle.z + circle.radius >= lo_z && circle.z - circle.radius <= hi_z,
-        .Box { box } => box.max_x >= lo_x && box.min_x <= hi_x && box.max_z >= lo_z && box.min_z <= hi_z,
+        .AlignedBox { box } => box.max_x >= lo_x && box.min_x <= hi_x && box.max_z >= lo_z && box.min_z <= hi_z,
+        .OrientedBox { center_x, center_z, half_x, half_z, yaw } => {
+            let (min_x, min_z, max_x, max_z) = col_shape_bounds_xz(ColliderShape.OrientedBox { center_x: center_x, center_z: center_z, half_x: half_x, half_z: half_z, yaw: yaw })
+            max_x >= lo_x && min_x <= hi_x && max_z >= lo_z && min_z <= hi_z
+        },
     }
 }
-priv fn col_query_aabb(world: CollisionWorld, min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Vec<u64> {
+
+priv fn col_query_aabb_mask(world: CollisionWorld, mask: u32, min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Vec<u64> {
     let lo_x = if min_x <= max_x { min_x } else { max_x }
     let hi_x = if min_x <= max_x { max_x } else { min_x }
     let lo_z = if min_z <= max_z { min_z } else { max_z }
@@ -833,20 +973,29 @@ priv fn col_query_aabb(world: CollisionWorld, min_x: f32, min_z: f32, max_x: f32
     let iz0 = col_clamp_cell_z(world, lo_z)
     let iz1 = col_clamp_cell_z(world, hi_z)
     let ids: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let single = mask == COLLIDER_LAYER_SIMULATION || mask == COLLIDER_LAYER_VISUAL
+    let slot_lo = if mask == COLLIDER_LAYER_VISUAL { 1u64 } else { 0u64 }
+    let slot_hi = if single { slot_lo + 1u64 } else { 2u64 }
     let iz = iz0
     while iz <= iz1 {
         let ix = ix0
         while ix <= ix1 {
             let cell = iz * world.cells_x + ix
-            let head = world.cell_heads[cell]
-            let node = head
-            while node >= 0i64 {
-                let ni = node.to_u64()
-                let si = world.node_shape[ni]
-                if col_shape_overlaps_aabb(world.colliders[si], lo_x, lo_z, hi_x, hi_z) {
-                    ids.push(si)
+            let slot = slot_lo
+            while slot < slot_hi {
+                if single || col_mask_slot(mask, slot) {
+                    let head = world.cell_heads[cell * 2u64 + slot]
+                    let node = head
+                    while node >= 0i64 {
+                        let ni = node.to_u64()
+                        let cid = world.node_collider[ni]
+                        if col_shape_overlaps_aabb(world.colliders[cid].shape, lo_x, lo_z, hi_x, hi_z) {
+                            ids.push(cid)
+                        }
+                        node = world.node_next[ni]
+                    }
                 }
-                node = world.node_next[ni]
+                slot += 1u64
             }
             ix += 1u64
         }
@@ -855,20 +1004,30 @@ priv fn col_query_aabb(world: CollisionWorld, min_x: f32, min_z: f32, max_x: f32
     col_sort_unique(mut ids)
 }
 
-/// Indices (sorted increasing, no duplicates) of colliders whose cells
-/// overlap the bounding AABB of the query circle. Deterministic broad-phase:
-/// may include cell neighbors, no false negative if the circle touches
-/// the collider. The grid is bounded: out-of-grid coordinates are
-/// clamped to the edge cells.
-/// Broad-phase collection along a segment: cells crossed by the line
-/// (Bresenham in cell space) + margin ring k = floor(r/cs)+1 cells.
-/// Guarantee: any cell containing a point at distance <= r from the segment is
-/// at most k cells (Chebyshev) from a crossed cell, so any box
-/// touchable by the swept circle is a candidate (no false negative; the
-/// cell clamping is the same as at insertion). Small span (<= 2
-/// cells per axis) or huge margin (k > 8): historical AABB path.
-/// Result: increasing sorted ids with no duplicates, like col_query_aabb.
-priv fn col_query_segment(world: CollisionWorld, fx: f32, fz: f32, tx: f32, tz: f32, r: f32) -> Vec<u64> {
+priv fn col_query_circle_mask(world: CollisionWorld, mask: u32, x: f32, z: f32, radius: f32) -> Vec<u64> {
+    let r = col_clean_radius(radius)
+    let cx = col_clean_finite(x)
+    let cz = col_clean_finite(z)
+    col_query_aabb_mask(world, mask, cx - r, cz - r, cx + r, cz + r)
+}
+
+/// Indices (sorted increasing, no duplicates) of simulation-layer colliders
+/// whose cells overlap the bounding AABB of the query circle.
+pub fn query_circle(world: CollisionWorld, x: f32, z: f32, radius: f32) -> Vec<u64> {
+    let ids = col_query_circle_mask(world, COLLIDER_LAYER_SIMULATION, x, z, radius)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        ids[i] = world.colliders[cid].layer_index
+    }
+    ids
+}
+
+/// Global-id variant of query_circle for a layer mask.
+pub fn query_circle_layer(world: CollisionWorld, mask: u32, x: f32, z: f32, radius: f32) -> Vec<u64> {
+    col_query_circle_mask(world, mask, x, z, radius)
+}
+
+priv fn col_query_segment_mask(world: CollisionWorld, mask: u32, fx: f32, fz: f32, tx: f32, tz: f32, r: f32) -> Vec<u64> {
     let rr = col_clean_radius(r)
     let min_x = if fx <= tx { fx } else { tx }
     let max_x = if fx <= tx { tx } else { fx }
@@ -883,7 +1042,7 @@ priv fn col_query_segment(world: CollisionWorld, fx: f32, fz: f32, tx: f32, tz: 
     let cs = world.cell_size
     let kf = std.f32.floor(rr / cs) + 1.0f32
     if (span_x <= 2i64 && span_z <= 2i64) || kf > 8.0f32 {
-        return col_query_aabb(world, min_x - rr, min_z - rr, max_x + rr, max_z + rr)
+        return col_query_aabb_mask(world, mask, min_x - rr, min_z - rr, max_x + rr, max_z + rr)
     }
     let k = kf.to_i64()
     let lo_x = min_x - rr
@@ -902,6 +1061,9 @@ priv fn col_query_segment(world: CollisionWorld, fx: f32, fz: f32, tx: f32, tz: 
     let err = adx - adz
     let nx = world.cells_x.to_i64()
     let nz = world.cells_z.to_i64()
+    let single = mask == COLLIDER_LAYER_SIMULATION || mask == COLLIDER_LAYER_VISUAL
+    let slot_lo = if mask == COLLIDER_LAYER_VISUAL { 1u64 } else { 0u64 }
+    let slot_hi = if single { slot_lo + 1u64 } else { 2u64 }
     let done = false
     while !done {
         let oz = 0i64 - k
@@ -913,14 +1075,21 @@ priv fn col_query_segment(world: CollisionWorld, fx: f32, fz: f32, tx: f32, tz: 
                 let gx = cx + ox
                 let gxc = if gx < 0i64 { 0i64 } else if gx >= nx { nx - 1i64 } else { gx }
                 let cell = gzc.to_u64() * world.cells_x + gxc.to_u64()
-                let cur = world.cell_heads[cell]
-                while cur >= 0i64 {
-                    let ni = cur.to_u64()
-                    let si = world.node_shape[ni]
-                    if col_shape_overlaps_aabb(world.colliders[si], lo_x, lo_z, hi_x, hi_z) {
-                        ids.push(si)
+                let slot = slot_lo
+                while slot < slot_hi {
+                    if single || col_mask_slot(mask, slot) {
+                        let cur = world.cell_heads[cell * 2u64 + slot]
+                        let node = cur
+                        while node >= 0i64 {
+                            let ni = node.to_u64()
+                            let cid = world.node_collider[ni]
+                            if col_shape_overlaps_aabb(world.colliders[cid].shape, lo_x, lo_z, hi_x, hi_z) {
+                                ids.push(cid)
+                            }
+                            node = world.node_next[ni]
+                        }
                     }
-                    cur = world.node_next[ni]
+                    slot += 1u64
                 }
                 ox += 1i64
             }
@@ -943,13 +1112,6 @@ priv fn col_query_segment(world: CollisionWorld, fx: f32, fz: f32, tx: f32, tz: 
     col_sort_unique(mut ids)
 }
 
-pub fn query_circle(world: CollisionWorld, x: f32, z: f32, radius: f32) -> Vec<u64> {
-    let r = col_clean_radius(radius)
-    let cx = col_clean_finite(x)
-    let cz = col_clean_finite(z)
-    col_query_aabb(world, cx - r, cz - r, cx + r, cz + r)
-}
-
 priv fn col_hit_better(a: CollisionHit, b: CollisionHit) -> bool {
     if a.t < b.t { return true }
     if a.t > b.t { return false }
@@ -959,62 +1121,75 @@ priv fn col_hit_better(a: CollisionHit, b: CollisionHit) -> bool {
     false
 }
 
-/// Sweep of a moving circle against all colliders in the world. Returns the
-/// first hit (smallest t in [0,1]); tie: smaller index then
-/// circle before box. Anti-tunneling: tests the whole displacement.
-/// Broad-phase: cells crossed by the segment (+ margin ring of
-/// radius), not the bounding rectangle — fewer candidates, identical hits.
-pub fn sweep_circle(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit> {
-    col_sweep_world(world, from_x, from_z, dx, dz, radius, false)
-}
-
 /// A shape already overlapped at the start, which the displacement leaves or
 /// follows, cannot be entered by it.
 priv fn col_is_leaving(h: CollisionHit, dx: f32, dz: f32) -> bool {
     h.t <= 0.0f32 && dx * h.normal_x + dz * h.normal_z >= 0.0f32
 }
 
-/// `skip_leaving` ignores the shapes overlapped at the start that the
-/// displacement does not enter further. Without it, a circle wedged in a gap
-/// narrower than its diameter could never move again.
-priv fn col_sweep_world(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32, skip_leaving: bool) -> Option<CollisionHit> {
+priv fn col_sweep_oriented_xz(from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32, center_x: f32, center_z: f32, half_x: f32, half_z: f32, yaw: f32) -> Option<CollisionHit> {
+    let (s, c) = std.f32.sin_cos(yaw)
+    let wx = from_x - center_x
+    let wz = from_z - center_z
+    let lfx = c * wx - s * wz
+    let lfz = s * wx + c * wz
+    let ldx = c * dx - s * dz
+    let ldz = s * dx + c * dz
+    let box = collision_aabb(0.0f32 - half_x, 0.0f32 - half_z, half_x, half_z)
+    let maybe = sweep_circle_aabb(lfx, lfz, ldx, ldz, radius, box)
+    match maybe {
+        .Some(h) => {
+            let cnx = c * h.normal_x + s * h.normal_z
+            let cnz = 0.0f32 - s * h.normal_x + c * h.normal_z
+            Option.Some(col_hit(h.t, 0u64, true, cnx, cnz))
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn col_sweep_world_mask(world: CollisionWorld, mask: u32, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32, skip_leaving: bool) -> Option<CollisionHit> {
     if !std.f32.is_finite(from_x) || !std.f32.is_finite(from_z) || !std.f32.is_finite(dx) || !std.f32.is_finite(dz) {
         return Option.None
     }
     let r = col_clean_radius(radius)
     let end_x = from_x + dx
     let end_z = from_z + dz
-    let ids = col_query_segment(world, from_x, from_z, end_x, end_z, r)
+    let ids = col_query_segment_mask(world, mask, from_x, from_z, end_x, end_z, r)
     let best: Option<CollisionHit> = Option.None
     for idx in ids {
-        match world.colliders[idx] {
-            .Circle { circle } => {
-                let maybe = sweep_circle_circle(from_x, from_z, dx, dz, r, circle)
-                if maybe is .Some(h) {
-                    if skip_leaving && col_is_leaving(h, dx, dz) { continue }
-                    let hh = col_hit(h.t, idx, false, h.normal_x, h.normal_z)
-                    if best is .Some(b) {
-                        if col_hit_better(hh, b) { best = Option.Some(hh) }
-                    } else {
-                        best = Option.Some(hh)
-                    }
-                }
-            },
-            .Box { box } => {
-                let maybe = sweep_circle_aabb(from_x, from_z, dx, dz, r, box)
-                if maybe is .Some(h) {
-                    if skip_leaving && col_is_leaving(h, dx, dz) { continue }
-                    let hh = col_hit(h.t, idx, true, h.normal_x, h.normal_z)
-                    if best is .Some(b) {
-                        if col_hit_better(hh, b) { best = Option.Some(hh) }
-                    } else {
-                        best = Option.Some(hh)
-                    }
-                }
-            },
+        let shape = world.colliders[idx].shape
+        let maybe = match shape {
+            .Circle { circle } => sweep_circle_circle(from_x, from_z, dx, dz, r, circle),
+            .AlignedBox { box } => sweep_circle_aabb(from_x, from_z, dx, dz, r, box),
+            .OrientedBox { center_x, center_z, half_x, half_z, yaw } => col_sweep_oriented_xz(from_x, from_z, dx, dz, r, center_x, center_z, half_x, half_z, yaw),
+        }
+        if maybe is .Some(h) {
+            if skip_leaving && col_is_leaving(h, dx, dz) { continue }
+            let hh = col_hit(h.t, idx, h.is_box, h.normal_x, h.normal_z)
+            if best is .Some(b) {
+                if col_hit_better(hh, b) { best = Option.Some(hh) }
+            } else {
+                best = Option.Some(hh)
+            }
         }
     }
     best
+}
+
+/// Sweep of a moving circle against simulation-layer colliders. Returns the
+/// first hit (smallest t in [0,1]); tie: smaller index then circle before box.
+pub fn sweep_circle(world: CollisionWorld, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit> {
+    let maybe = col_sweep_world_mask(world, COLLIDER_LAYER_SIMULATION, from_x, from_z, dx, dz, radius, false)
+    match maybe {
+        .Some(h) => Option.Some(CollisionHit {
+            t: h.t,
+            index: world.colliders[h.index].layer_index,
+            is_box: h.is_box,
+            normal_x: h.normal_x,
+            normal_z: h.normal_z,
+        }),
+        .None => Option.None,
+    }
 }
 
 /// Prefixed alias of sweep_circle (world).
@@ -1022,46 +1197,96 @@ pub fn sweep_circle_world(world: CollisionWorld, from_x: f32, from_z: f32, dx: f
     sweep_circle(world, from_x, from_z, dx, dz, radius)
 }
 
-/// Raycast/segment (origin → origin + (dx, dz), t in [0,1]) against the
-/// world. First deterministic hit (same tie-break as sweep_circle).
-pub fn raycast(world: CollisionWorld, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit> {
+/// Layer-mask variant of sweep_circle; the returned index is the stable
+/// global collider id.
+pub fn sweep_circle_layer(world: CollisionWorld, mask: u32, from_x: f32, from_z: f32, dx: f32, dz: f32, radius: f32) -> Option<CollisionHit> {
+    col_sweep_world_mask(world, mask, from_x, from_z, dx, dz, radius, false)
+}
+
+priv fn col_ray_oriented_xz(origin_x: f32, origin_z: f32, dx: f32, dz: f32, center_x: f32, center_z: f32, half_x: f32, half_z: f32, yaw: f32) -> Option<CollisionHit> {
+    let (s, c) = std.f32.sin_cos(yaw)
+    let wx = origin_x - center_x
+    let wz = origin_z - center_z
+    let lox = c * wx - s * wz
+    let loz = s * wx + c * wz
+    let ldx = c * dx - s * dz
+    let ldz = s * dx + c * dz
+    let box = collision_aabb(0.0f32 - half_x, 0.0f32 - half_z, half_x, half_z)
+    let maybe = ray_aabb(lox, loz, ldx, ldz, box)
+    match maybe {
+        .Some(h) => {
+            let cnx = c * h.normal_x + s * h.normal_z
+            let cnz = 0.0f32 - s * h.normal_x + c * h.normal_z
+            Option.Some(col_hit(h.t, 0u64, true, cnx, cnz))
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn col_raycast_world_mask(world: CollisionWorld, mask: u32, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit> {
     if !std.f32.is_finite(origin_x) || !std.f32.is_finite(origin_z) || !std.f32.is_finite(dx) || !std.f32.is_finite(dz) {
         return Option.None
     }
     let end_x = origin_x + dx
     let end_z = origin_z + dz
-    let ids = col_query_segment(world, origin_x, origin_z, end_x, end_z, 0.0f32)
+    let ids = col_query_segment_mask(world, mask, origin_x, origin_z, end_x, end_z, 0.0f32)
     let best: Option<CollisionHit> = Option.None
     for idx in ids {
-        match world.colliders[idx] {
-            .Circle { circle } => {
-                let maybe = ray_circle(origin_x, origin_z, dx, dz, circle)
-                if maybe is .Some(h) {
-                    let hh = col_hit(h.t, idx, false, h.normal_x, h.normal_z)
-                    if best is .Some(b) {
-                        if col_hit_better(hh, b) { best = Option.Some(hh) }
-                    } else {
-                        best = Option.Some(hh)
-                    }
-                }
-            },
-            .Box { box } => {
-                let maybe = ray_aabb(origin_x, origin_z, dx, dz, box)
-                if maybe is .Some(h) {
-                    let hh = col_hit(h.t, idx, true, h.normal_x, h.normal_z)
-                    if best is .Some(b) {
-                        if col_hit_better(hh, b) { best = Option.Some(hh) }
-                    } else {
-                        best = Option.Some(hh)
-                    }
-                }
-            },
+        let shape = world.colliders[idx].shape
+        let maybe = match shape {
+            .Circle { circle } => ray_circle(origin_x, origin_z, dx, dz, circle),
+            .AlignedBox { box } => ray_aabb(origin_x, origin_z, dx, dz, box),
+            .OrientedBox { center_x, center_z, half_x, half_z, yaw } => col_ray_oriented_xz(origin_x, origin_z, dx, dz, center_x, center_z, half_x, half_z, yaw),
+        }
+        if maybe is .Some(h) {
+            let hh = col_hit(h.t, idx, h.is_box, h.normal_x, h.normal_z)
+            if best is .Some(b) {
+                if col_hit_better(hh, b) { best = Option.Some(hh) }
+            } else {
+                best = Option.Some(hh)
+            }
         }
     }
     best
 }
 
-priv fn col_resolve_world_internal(world: CollisionWorld, x: f32, z: f32, radius: f32) -> (f32, f32, bool) {
+/// Raycast/segment (origin -> origin + (dx, dz), t in [0,1]) against the
+/// simulation layer. First deterministic hit (same tie-break as sweep_circle).
+pub fn raycast(world: CollisionWorld, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit> {
+    let maybe = col_raycast_world_mask(world, COLLIDER_LAYER_SIMULATION, origin_x, origin_z, dx, dz)
+    match maybe {
+        .Some(h) => Option.Some(CollisionHit {
+            t: h.t,
+            index: world.colliders[h.index].layer_index,
+            is_box: h.is_box,
+            normal_x: h.normal_x,
+            normal_z: h.normal_z,
+        }),
+        .None => Option.None,
+    }
+}
+
+/// Layer-mask variant of raycast; the returned index is the stable global
+/// collider id.
+pub fn raycast_layer(world: CollisionWorld, mask: u32, origin_x: f32, origin_z: f32, dx: f32, dz: f32) -> Option<CollisionHit> {
+    col_raycast_world_mask(world, mask, origin_x, origin_z, dx, dz)
+}
+
+priv fn col_resolve_oriented_xz(x: f32, z: f32, radius: f32, center_x: f32, center_z: f32, half_x: f32, half_z: f32, yaw: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(yaw)
+    let wx = x - center_x
+    let wz = z - center_z
+    let lx = c * wx - s * wz
+    let lz = s * wx + c * wz
+    let box = collision_aabb(0.0f32 - half_x, 0.0f32 - half_z, half_x, half_z)
+    let p = resolve_circle_aabb(lx, lz, radius, box)
+    if p.0.to_bits() == lx.to_bits() && p.1.to_bits() == lz.to_bits() {
+        return (x, z)
+    }
+    (center_x + c * p.0 + s * p.1, center_z - s * p.0 + c * p.1)
+}
+
+priv fn col_resolve_world_internal(world: CollisionWorld, mask: u32, x: f32, z: f32, radius: f32) -> (f32, f32, bool) {
     let r = col_clean_radius(radius)
     let cx = x
     let cz = z
@@ -1069,9 +1294,10 @@ priv fn col_resolve_world_internal(world: CollisionWorld, x: f32, z: f32, radius
     let iter = 0u64
     while iter < COLLISION_RESOLVE_ITERATIONS {
         let moved = false
-        let ids = query_circle(world, cx, cz, r)
-        for idx in ids {
-            match world.colliders[idx] {
+        let ids = col_query_circle_mask(world, mask, cx, cz, r)
+        for cid in ids {
+            let shape = world.colliders[cid].shape
+            match shape {
                 .Circle { circle } => {
                     let p = resolve_circle_circle(cx, cz, r, circle)
                     if p.0.to_bits() != cx.to_bits() || p.1.to_bits() != cz.to_bits() {
@@ -1081,8 +1307,17 @@ priv fn col_resolve_world_internal(world: CollisionWorld, x: f32, z: f32, radius
                         collided = true
                     }
                 },
-                .Box { box } => {
+                .AlignedBox { box } => {
                     let p = resolve_circle_aabb(cx, cz, r, box)
+                    if p.0.to_bits() != cx.to_bits() || p.1.to_bits() != cz.to_bits() {
+                        cx = p.0
+                        cz = p.1
+                        moved = true
+                        collided = true
+                    }
+                },
+                .OrientedBox { center_x, center_z, half_x, half_z, yaw } => {
+                    let p = col_resolve_oriented_xz(cx, cz, r, center_x, center_z, half_x, half_z, yaw)
                     if p.0.to_bits() != cx.to_bits() || p.1.to_bits() != cz.to_bits() {
                         cx = p.0
                         cz = p.1
@@ -1107,24 +1342,30 @@ priv fn col_resolve_world_internal(world: CollisionWorld, x: f32, z: f32, radius
     (cx, cz, collided)
 }
 
-/// Bounded iterative depenetration (COLLISION_RESOLVE_ITERATIONS) of a circle
-/// against all nearby obstacles + eventual clamp to world limits.
-/// Returns the position pushed out of the obstacles.
+/// Bounded iterative depenetration of a circle against simulation-layer
+/// colliders + eventual clamp to world limits.
 pub fn resolve_circle_world(world: CollisionWorld, x: f32, z: f32, radius: f32) -> (f32, f32) {
-    let res = col_resolve_world_internal(world, x, z, radius)
+    let res = col_resolve_world_internal(world, COLLIDER_LAYER_SIMULATION, x, z, radius)
     (res.0, res.1)
 }
 
-/// Moves a circle by (dx, dz) in the world with continuous sweeps and
-/// sliding along surfaces (iterative bounded to COLLISION_MOVE_ITERATIONS,
-/// anti-tunneling). Depenetrates first a position initially in overlaps,
-/// clamps to world limits if defined. The boolean is true if a contact,
-/// a depenetration push or a clamp occurred.
+/// Layer-mask variant of resolve_circle_world.
+pub fn resolve_circle_world_layer(world: CollisionWorld, mask: u32, x: f32, z: f32, radius: f32) -> (f32, f32) {
+    let res = col_resolve_world_internal(world, mask, x, z, radius)
+    (res.0, res.1)
+}
+
+/// Moves a circle by (dx, dz) against simulation-layer colliders with
+/// continuous sweeps and sliding along surfaces (bounded iterations).
 pub fn move_circle(world: CollisionWorld, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> (f32, f32, bool) {
+    col_move_circle_mask(world, COLLIDER_LAYER_SIMULATION, x, z, dx, dz, radius)
+}
+
+priv fn col_move_circle_mask(world: CollisionWorld, mask: u32, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> (f32, f32, bool) {
     let r = col_clean_radius(radius)
     let ddx = if std.f32.is_finite(dx) { dx } else { 0.0f32 }
     let ddz = if std.f32.is_finite(dz) { dz } else { 0.0f32 }
-    let resolved = col_resolve_world_internal(world, x, z, r)
+    let resolved = col_resolve_world_internal(world, mask, x, z, r)
     let cx = resolved.0
     let cz = resolved.1
     let collided = resolved.2
@@ -1133,7 +1374,7 @@ pub fn move_circle(world: CollisionWorld, x: f32, z: f32, dx: f32, dz: f32, radi
     let iter = 0u64
     while iter < COLLISION_MOVE_ITERATIONS {
         if rem_dx == 0.0f32 && rem_dz == 0.0f32 { break }
-        let hit = col_sweep_world(world, cx, cz, rem_dx, rem_dz, r, true)
+        let hit = col_sweep_world_mask(world, mask, cx, cz, rem_dx, rem_dz, r, true)
         if hit is .Some(h) {
             collided = true
             if h.t > 0.0f32 {
@@ -1158,11 +1399,16 @@ pub fn move_circle(world: CollisionWorld, x: f32, z: f32, dx: f32, dz: f32, radi
             rem_dx = 0.0f32
             rem_dz = 0.0f32
         }
-        let after = col_resolve_world_internal(world, cx, cz, r)
+        let after = col_resolve_world_internal(world, mask, cx, cz, r)
         cx = after.0
         cz = after.1
         if after.2 { collided = true }
         iter += 1u64
     }
     (cx, cz, collided)
+}
+
+/// Layer-mask variant of move_circle.
+pub fn move_circle_layer(world: CollisionWorld, mask: u32, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> (f32, f32, bool) {
+    col_move_circle_mask(world, mask, x, z, dx, dz, radius)
 }
