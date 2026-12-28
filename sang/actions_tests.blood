@@ -1,0 +1,156 @@
+/// Tests of SANG named actions: key/mouse/pad bindings, analog evaluation,
+/// rebinding, and the versioned save/load round trip on an in-memory fs.
+namespace sang
+
+priv fn act_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 0.0001f32
+}
+
+priv fn load_err(path: str, defaults: ActionSet) -> Option<ActionsLoadError> needs { std.sys.Fs } {
+    try {
+        let copy = defaults.clone()
+        actions_load(path, mut copy)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .None,
+        e => .Some(e),
+    }
+}
+
+test "actions: keys track EV_KEY, EV_TEXT and EV_KEY_UP" {
+    let k = keys_new()
+    assert !keys_down(k, 119i32)
+    keys_handle_event(mut k, key_event_text('w', 0u32, 1u64))
+    assert keys_down(k, 119i32)
+    assert keys_pressed_count(k) == 1u64
+    keys_handle_event(mut k, key_event_named(KEY_UP, 0u32, 2u64))
+    assert keys_down(k, KEY_UP)
+    assert keys_pressed_count(k) == 2u64
+    keys_handle_event(mut k, key_event_up(119i32, 3u64))
+    assert !keys_down(k, 119i32)
+    assert keys_down(k, KEY_UP)
+    keys_handle_event(mut k, mouse_event_move(10.0f32, 10.0f32, 4u64))
+    assert keys_down(k, KEY_UP)
+    assert keys_pressed_count(k) == 1u64
+}
+
+test "actions: key, mouse and pad bindings evaluate" {
+    let set = action_set_new()
+    let binds: Vec<ActionBinding> = []
+    binds.push(.Key { code: 119i32 })
+    binds.push(.PadButton { pad: 0u64, mask: PAD_BTN_A })
+    action_bind(mut set, move "attack", move binds)
+    let keys = keys_new()
+    let mouse = mouse_state_init()
+    let pads = gamepads_new()
+    assert !action_down(set, "attack", keys, mouse, pads)
+    assert act_approx(action_value(set, "attack", keys, mouse, pads), 0.0f32)
+    let k1 = keys_new()
+    keys_handle_event(mut k1, key_event_text('w', 0u32, 1u64))
+    assert action_down(set, "attack", k1, mouse, pads)
+    assert act_approx(action_value(set, "attack", k1, mouse, pads), 1.0f32)
+    gamepads_inject(mut pads, 0u64, GamepadRaw { connected: true, buttons: PAD_BTN_A })
+    assert action_down(set, "attack", keys, mouse, pads)
+    let dash: Vec<ActionBinding> = []
+    dash.push(.Mouse { button: MouseButton.Left })
+    action_bind(mut set, move "dash", move dash)
+    let mouse1 = mouse_handle_event(mouse, mouse_event_down(5.0f32, 5.0f32, MouseButton.Left, 1u64))
+    assert action_down(set, "dash", keys, mouse1, pads)
+    assert !action_down(set, "dash", keys, mouse, pads)
+    assert !action_down(set, "nope", keys, mouse, pads)
+    assert act_approx(action_value(set, "nope", keys, mouse, pads), 0.0f32)
+}
+
+test "actions: axis bindings give analog values with sign" {
+    let set = action_set_new()
+    let right: Vec<ActionBinding> = []
+    right.push(.Key { code: 100i32 })
+    right.push(.PadAxis { pad: 0u64, axis: PadAxis.LeftX, negate: false })
+    action_bind(mut set, move "move_right", move right)
+    let left: Vec<ActionBinding> = []
+    left.push(.PadAxis { pad: 0u64, axis: PadAxis.LeftX, negate: true })
+    action_bind(mut set, move "move_left", move left)
+    let keys = keys_new()
+    let mouse = mouse_state_init()
+    let pads = gamepads_new()
+    gamepads_inject(mut pads, 0u64, GamepadRaw { connected: true, left_x: 16384i64 })
+    assert act_approx(action_value(set, "move_right", keys, mouse, pads), 0.375f32)
+    assert act_approx(action_value(set, "move_left", keys, mouse, pads), -0.375f32)
+    assert action_down(set, "move_left", keys, mouse, pads)
+    let k1 = keys_new()
+    keys_handle_event(mut k1, key_event_text('d', 0u32, 1u64))
+    assert act_approx(action_value(set, "move_right", k1, mouse, pads), 1.0f32)
+    let pads0 = gamepads_new()
+    assert act_approx(action_value(set, "move_right", keys, mouse, pads0), 0.0f32)
+}
+
+test "actions: rebind replaces bindings" {
+    let set = action_set_new()
+    let b1: Vec<ActionBinding> = []
+    b1.push(.Key { code: 119i32 })
+    action_bind(mut set, move "attack", move b1)
+    let k = keys_new()
+    keys_handle_event(mut k, key_event_text('w', 0u32, 1u64))
+    let mouse = mouse_state_init()
+    let pads = gamepads_new()
+    assert action_down(set, "attack", k, mouse, pads)
+    let b2: Vec<ActionBinding> = []
+    b2.push(.Key { code: 100i32 })
+    action_bind(mut set, move "attack", move b2)
+    assert !action_down(set, "attack", k, mouse, pads)
+    keys_handle_event(mut k, key_event_text('d', 0u32, 2u64))
+    assert action_down(set, "attack", k, mouse, pads)
+    assert action_index(set, "attack") == .Some(0u64)
+    assert action_index(set, "nope") == .None
+}
+
+test "actions: save then load round-trips through the versioned file" {
+    provide { std.sys.MemFs } {
+        let set = action_set_new()
+        let move_left: Vec<ActionBinding> = []
+        move_left.push(.Key { code: 97i32 })
+        move_left.push(.PadAxis { pad: 0u64, axis: PadAxis.LeftX, negate: true })
+        action_bind(mut set, move "move_left", move move_left)
+        let attack: Vec<ActionBinding> = []
+        attack.push(.Mouse { button: MouseButton.Left })
+        attack.push(.PadButton { pad: 0u64, mask: PAD_BTN_A })
+        action_bind(mut set, move "attack", move attack)
+        let brake: Vec<ActionBinding> = []
+        brake.push(.PadAxis { pad: 0u64, axis: PadAxis.TriggerRight, negate: false })
+        action_bind(mut set, move "brake", move brake)
+        actions_save(set, "actions.txt")?
+        let text = std.sys.Fs.read_text("actions.txt")?
+        assert text == "sang-actions 1\naction move_left\nkey 97\npadaxis 0 leftx negate\naction attack\nmouse left\npadbutton 0 1\naction brake\npadaxis 0 triggerright\n"
+        let defaults = action_set_new()
+        let d1: Vec<ActionBinding> = []
+        d1.push(.Key { code: 1i32 })
+        action_bind(mut defaults, move "move_left", move d1)
+        let d2: Vec<ActionBinding> = []
+        d2.push(.Key { code: 2i32 })
+        action_bind(mut defaults, move "attack", move d2)
+        let d3: Vec<ActionBinding> = []
+        d3.push(.Key { code: 3i32 })
+        action_bind(mut defaults, move "brake", move d3)
+        actions_load("actions.txt", mut defaults)?
+        assert defaults == set
+    }
+}
+
+test "actions: load rejects bad header, version, line and unknown action" {
+    provide { std.sys.MemFs } {
+        let defaults = action_set_new()
+        let d: Vec<ActionBinding> = []
+        d.push(.Key { code: 1i32 })
+        action_bind(mut defaults, move "attack", move d)
+        std.sys.Fs.write("a.txt", std.bytes.of_str("nope\n"))?
+        assert load_err("a.txt", defaults) == .Some(ActionsLoadError.BadHeader)
+        std.sys.Fs.write("b.txt", std.bytes.of_str("sang-actions 99\n"))?
+        assert load_err("b.txt", defaults) == .Some(ActionsLoadError.BadVersion { found: 99u64 })
+        std.sys.Fs.write("c.txt", std.bytes.of_str("sang-actions 1\naction attack\nbogus line\n"))?
+        assert load_err("c.txt", defaults) == .Some(ActionsLoadError.BadLine { line: 2u64 })
+        std.sys.Fs.write("d.txt", std.bytes.of_str("sang-actions 1\naction nope\nkey 1\n"))?
+        assert load_err("d.txt", defaults) == .Some(ActionsLoadError.UnknownAction { line: 1u64 })
+        std.sys.Fs.write("e.txt", std.bytes.of_str("sang-actions 1\nkey 1\n"))?
+        assert load_err("e.txt", defaults) == .Some(ActionsLoadError.BadLine { line: 1u64 })
+    }
+}

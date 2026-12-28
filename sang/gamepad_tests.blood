@@ -1,0 +1,106 @@
+/// Tests of SANG gamepad state: dead zones, FFI word decoding, injection,
+/// hot-plug generation, and a C host smoke test that needs no hardware.
+namespace sang
+
+priv fn pad_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 0.0001f32
+}
+
+/// Packs one raw slot into the 3 FFI words, mirroring gamepad_host.c.
+priv fn pack_slot(raw: GamepadRaw) -> (u64, u64, u64) {
+    let w0 = raw.buttons + (if raw.connected { 4294967296u64 } else { 0u64 })
+    let lx = if raw.left_x < 0i64 { (raw.left_x + 65536i64).to_u64() } else { raw.left_x.to_u64() }
+    let ly = if raw.left_y < 0i64 { (raw.left_y + 65536i64).to_u64() } else { raw.left_y.to_u64() }
+    let rx = if raw.right_x < 0i64 { (raw.right_x + 65536i64).to_u64() } else { raw.right_x.to_u64() }
+    let ry = if raw.right_y < 0i64 { (raw.right_y + 65536i64).to_u64() } else { raw.right_y.to_u64() }
+    let w1 = lx + ly * 65536u64 + rx * 4294967296u64 + ry * 281474976710656u64
+    let w2 = raw.trigger_left + raw.trigger_right * 65536u64
+    (w0, w1, w2)
+}
+
+test "gamepad: stick deadzone zeroes inside and rescales outside" {
+    let r0 = apply_stick_deadzone(0.1f32, 0.0f32, 0.20f32)
+    assert pad_approx(r0.0, 0.0f32) && pad_approx(r0.1, 0.0f32)
+    let r1 = apply_stick_deadzone(0.20f32, 0.0f32, 0.20f32)
+    assert pad_approx(r1.0, 0.0f32)
+    let r2 = apply_stick_deadzone(1.0f32, 0.0f32, 0.20f32)
+    assert pad_approx(r2.0, 1.0f32) && pad_approx(r2.1, 0.0f32)
+    let r3 = apply_stick_deadzone(0.5f32, 0.0f32, 0.20f32)
+    assert pad_approx(r3.0, 0.375f32)
+    let r4 = apply_stick_deadzone(0.6f32, 0.8f32, 0.0f32)
+    assert pad_approx(r4.0, 0.6f32) && pad_approx(r4.1, 0.8f32)
+    let r5 = apply_stick_deadzone(0.5f32, 0.0f32, 5.0f32)
+    assert pad_approx(r5.0, 0.0f32)
+    let r6 = apply_stick_deadzone(-0.5f32, 0.0f32, 0.20f32)
+    assert pad_approx(r6.0, -0.375f32) && pad_approx(r6.1, 0.0f32)
+}
+
+test "gamepad: trigger deadzone is linear with rescale" {
+    assert pad_approx(apply_trigger_deadzone(0.0f32, 0.05f32), 0.0f32)
+    assert pad_approx(apply_trigger_deadzone(0.05f32, 0.05f32), 0.0f32)
+    assert pad_approx(apply_trigger_deadzone(1.0f32, 0.05f32), 1.0f32)
+    assert pad_approx(apply_trigger_deadzone(0.525f32, 0.05f32), 0.5f32)
+    assert pad_approx(apply_trigger_deadzone(2.0f32, 0.05f32), 1.0f32)
+    assert pad_approx(apply_trigger_deadzone(-1.0f32, 0.05f32), 0.0f32)
+}
+
+test "gamepad: decode_words round-trips the packed words" {
+    let raws: Vec<GamepadRaw> = []
+    raws.push(gamepad_raw_zero())
+    raws.push(GamepadRaw { connected: true, buttons: PAD_BTN_A | PAD_BTN_START, left_x: -32768i64, left_y: 32767i64, right_y: -1i64, trigger_left: 65535u64 })
+    raws.push(GamepadRaw { connected: true, buttons: PAD_BTN_DPAD_LEFT, left_x: 1000i64, left_y: -1000i64, right_x: -2000i64, right_y: 2000i64, trigger_left: 1u64, trigger_right: 65534u64 })
+    for raw in raws {
+        let packed = pack_slot(raw)
+        let back = decode_words(packed.0, packed.1, packed.2)
+        assert back == raw
+    }
+}
+
+test "gamepad: inject applies deadzones and tracks hot-plug generation" {
+    let g = gamepads_new()
+    assert g.generation == 1u64
+    assert gamepads_connected_count(g) == 0u64
+    assert g.states.len() == GAMEPAD_MAX_SLOTS
+    let raw = GamepadRaw { connected: true, buttons: PAD_BTN_A, left_x: 16384i64 }
+    gamepads_inject(mut g, 0u64, raw)
+    assert g.generation == 2u64
+    assert gamepads_connected_count(g) == 1u64
+    let s = g.states[0u64]
+    assert s.connected
+    assert gamepad_button_down(s, PAD_BTN_A)
+    assert !gamepad_button_down(s, PAD_BTN_B)
+    assert pad_approx(s.left_x, 0.375f32)
+    assert pad_approx(s.left_y, 0.0f32)
+    gamepads_inject(mut g, 0u64, raw)
+    assert g.generation == 2u64
+    gamepads_inject(mut g, 0u64, gamepad_raw_zero())
+    assert g.generation == 3u64
+    assert gamepads_connected_count(g) == 0u64
+    assert !g.states[0u64].connected
+    gamepads_inject(mut g, 99u64, raw)
+    assert g.generation == 3u64
+    gamepads_inject(mut g, 1u64, GamepadRaw { connected: true, buttons: PAD_BTN_B })
+    assert g.generation == 4u64
+    assert gamepads_connected_count(g) == 1u64
+    assert gamepad_button_down(g.states[1u64], PAD_BTN_B)
+    gamepads_inject(mut g, 0u64, raw)
+    assert g.generation == 5u64
+    assert gamepads_connected_count(g) == 2u64
+    assert gamepad_button_down(g.states[0u64], PAD_BTN_A)
+}
+
+test "gamepad: C host links and behaves without hardware" {
+    provide { sang.GamepadHost } {
+        let n = sang.GamepadHost.poll()
+        assert n <= GAMEPAD_MAX_SLOTS
+        assert sang.GamepadHost.generation() >= 1u64
+        assert sang.GamepadHost.rumble(99u64, 1u64, 1u64) == 0u64
+        assert sang.GamepadHost.slot_word(99u64, 0u64) == 0u64
+        let g = gamepads_new()
+        gamepads_poll(mut g)
+        assert gamepads_connected_count(g) <= GAMEPAD_MAX_SLOTS
+        assert !gamepads_rumble(g, 99u64, 1.0f32, 1.0f32)
+        gamepads_inject(mut g, 0u64, GamepadRaw { connected: true, buttons: PAD_BTN_X })
+        assert gamepad_button_down(g.states[0u64], PAD_BTN_X)
+    }
+}

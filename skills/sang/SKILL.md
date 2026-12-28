@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, gamepad and named actions, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -287,6 +287,32 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 
 `debug.blood` — `DebugState`: FPS counted only on presents accepted by
 the host, never on draw calls or ticks.
+
+## Gamepad and named actions
+
+```blood
+// Game root: provide { sang.GamepadHost, ... } { loop }
+// Each frame:
+sang.gamepads_poll(mut pads)                          // hot-plug: generation bumps on connect/disconnect
+let stick = pads.states[0u64]                         // dead-zoned: sticks -1..1, triggers 0..1
+if sang.gamepad_button_down(stick, sang.PAD_BTN_A) { jump() }
+// Tests / bots, no hardware and no C call:
+sang.gamepads_inject(mut pads, 0u64, sang.GamepadRaw { connected: true, left_x: 16384i64 })
+
+// Named actions over keys, mouse and pad; rebindable and saveable:
+let set = sang.action_set_new()
+let b: Vec<sang.ActionBinding> = []
+b.push(.Key { code: 32i32 })
+b.push(.PadButton { pad: 0u64, mask: sang.PAD_BTN_A })
+sang.action_bind(mut set, move "attack", move b)
+sang.keys_handle_event(mut keys, ev)                  // once per raw host event
+if sang.action_down(set, "attack", keys, mouse, pads) { fire() }
+sang.actions_save(set, "controls.txt")?               // versioned text file (header sang-actions 1)
+sang.actions_load("controls.txt", mut set)?
+```
+
+- `gamepad.blood`: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; not tested on the Linux workspace). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
+- `actions.blood`: `ActionBinding` is `Key` / `Mouse` / `PadButton` / `PadAxis` (with `negate`); `action_value` returns -1..1 (largest absolute binding wins); `KeysState` tracks the EV_KEY/EV_TEXT/EV_KEY_UP host codes; load failures are explicit `ActionsLoadError` values.
 
 ## Build and test commands
 

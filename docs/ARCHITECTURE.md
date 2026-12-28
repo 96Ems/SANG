@@ -33,7 +33,8 @@ benchmarks (docs/BENCHMARKS.md).
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points
 |  camera, ortho_camera,     |  perspective, isometric, orbit cameras,
 |  orbit_camera, mouse,      |  input and picking
-|  interaction               |
+|  interaction, gamepad,     |
+|  actions                   |  named input actions (keys, mouse, pad)
 |  glb, glb_dress, glb_render,|  glTF 2.0 loading, animation clips, pose
 |  glb_texture, mesh,        |  evaluation, dressing, textures, materials
 |  model_transform           |  instance transforms
@@ -73,7 +74,8 @@ benchmarks (docs/BENCHMARKS.md).
 ## Path of a frame
 
 1. **Input**: the host delivers raw events; mouse.blood derives mouse
-   state and the game maps inputs to actions.
+   state, gamepad.blood polls gamepads, and the game maps inputs to
+   actions (actions.blood).
 2. **Simulation**: advance_fixed() (fixed_clock.blood) converts elapsed
    time into a bounded number of fixed 60 Hz steps (sang.FIXED_DT); each
    step calls the game tick, which uses engine.blood primitives and the
@@ -130,6 +132,8 @@ exposed to Blood via FFI:
 | audio_host.c | Lock-free rings, clip memory, null mode, device-loss state machine; hands blocks to the Blood mixer | sang_audio_* |
 | audio_alsa.c | Linux output and its thread, behind audio_device.h | none (calls the host) |
 | audio_device_none.c | No-output stub behind audio_device.h | none |
+| gamepad_host.c | Gamepad slot table, hot-plug generation, packed u64 word transport | sang_gamepad_* |
+| gamepad_linux.c / gamepad_win.c / gamepad_none.c | evdev / XInput / stub gamepad backends behind gamepad.h | none (called by the host) |
 | ogg_vorbis.c | OGG/Vorbis decoding (libvorbisfile), main thread only | sang_ogg_* |
 
 The FFI boundary is declared in sang/package.blood. The sandbox is not
@@ -137,7 +141,7 @@ disabled; C sources are compiled with the workspace's compiler wrapper
 (tools/wgpu-cc). All game-facing logic — simulation, cameras, GLB parsing,
 animation sampling, texture decoding and mipmaps — is pure Blood, and so
 is the whole renderer. C is used only where direct hardware access (GPU,
-audio device) requires it.
+audio device, gamepad) requires it.
 
 Three rules keep the boundary cheap:
 
