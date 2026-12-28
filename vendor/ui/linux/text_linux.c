@@ -470,6 +470,31 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     }
 }
 
+typedef struct {
+    uint32_t end;
+    uint32_t next;
+} WrapBreak;
+
+// Locate the next greedy line break in the shaped paragraph. Keeping this
+// calculation separate lets the native regression probe exercise the exact
+// breaks used for drawing without rasterizing glyphs. A space is recorded
+// before testing its advance: when that trailing space crosses the box, it is
+// still the break opportunity after the word that just fit, not the previous one.
+static WrapBreak wrapped_break(UiText *t, const uint8_t *s, uint32_t p0, uint32_t n, uint32_t start, float box_w) {
+    float w = 0.0f;
+    uint32_t i = start, brk = UINT32_MAX;
+    while (i < n) {
+        float a = t->shaped[i].adv;
+        if (s[p0 + t->shaped[i].cluster] == ' ') brk = i;
+        if (w + a > box_w && i > start) break;
+        w += a;
+        i++;
+    }
+    WrapBreak out = { .end = i, .next = i };
+    if (i < n && brk != UINT32_MAX && brk > start) { out.end = brk; out.next = brk + 1; }
+    return out;
+}
+
 // A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
 static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
@@ -487,21 +512,11 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
         uint32_t start = 0;
         do {
             if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
-            uint32_t i = start, brk = UINT32_MAX;
-            while (i < n) {
-                float a = t->shaped[i].adv;
-                if (w + a > box_w && i > start) break;
-                if (s[p0 + t->shaped[i].cluster] == ' ') brk = i;
-                w += a;
-                i++;
-            }
-            uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            emit_range(t, em, f, fb, start, end, box_x, base);
+            WrapBreak br = wrapped_break(t, s, p0, n, start, box_w);
+            emit_range(t, em, f, fb, start, br.end, box_x, base);
             lines++;
             base += pitch;
-            start = next;
+            start = br.next;
         } while (start < n);
         if (p1 >= len) break;
         p0 = p1 + 1;

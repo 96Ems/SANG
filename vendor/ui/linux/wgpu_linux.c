@@ -1876,6 +1876,7 @@ typedef struct {
     uint64_t      hash;
     float         width_pt;
     uint32_t      px_q4;
+    uint32_t      scale_bits;
     uint16_t      size_milli;
     uint8_t       face;
     uint8_t       len;
@@ -2167,6 +2168,8 @@ float ui_text_measure(
     uint16_t size_milli = ui_linux_size_milli(size_pt);
     if (size_milli == 0u) return 0.0f;
     uint32_t px_q4 = ui_linux_px_q4(size_milli, sc);
+    uint32_t scale_bits;
+    memcpy(&scale_bits, &sc, sizeof scale_bits);
     uint8_t face = (uint8_t)(weight < UI_FACE_SLOTS ? weight : 0u);
     bool custom_family = family != NULL && family_len > 0 && family_len < MEASURE_PATH_CAP &&
                          memchr(family, 0, (size_t)family_len) == NULL;
@@ -2178,6 +2181,7 @@ float ui_text_measure(
         wh = ui_measure_fnv1a(text, (size_t)text_len);
         wh = (wh ^ (uint64_t)(uintptr_t)t) * 1099511628211uLL;
         wh = (wh ^ px_q4) * 1099511628211uLL;
+        wh = (wh ^ scale_bits) * 1099511628211uLL;
         wh = (wh ^ size_milli) * 1099511628211uLL;
         wh = (wh ^ face) * 1099511628211uLL;
         if (wh == 0uLL) wh = 1uLL;
@@ -2188,7 +2192,7 @@ float ui_text_measure(
     if (cacheable) {
         const MeasureWidthEntry *we = &g_measure.widths[wslot];
         if (we->used && we->owner == t && we->hash == wh && we->px_q4 == px_q4 &&
-            we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
+            we->scale_bits == scale_bits && we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
             memcmp(we->bytes, text, (size_t)text_len) == 0) {
             float cached = we->width_pt;
             pthread_mutex_unlock(&g_measure_mu);
@@ -2264,6 +2268,7 @@ float ui_text_measure(
         we->hash = wh;
         we->width_pt = out_pt;
         we->px_q4 = px_q4;
+        we->scale_bits = scale_bits;
         we->size_milli = size_milli;
         we->face = face;
         we->len = (uint8_t)text_len;
@@ -2355,19 +2360,22 @@ float ui_text_measure(
         face = UI_FACE_MONO;
     }
     uint32_t px_q4 = ui_linux_px_q4(size_milli, sc);
+    uint32_t scale_bits;
+    memcpy(&scale_bits, &sc, sizeof scale_bits);
     uint64_t wh = 0uLL;
     uint32_t wslot = 0u;
     if (text_len <= MEASURE_WIDTH_MAX_BYTES) {
         wh = ui_measure_fnv1a(text, (size_t)text_len);
         wh = (wh ^ (uint64_t)(uintptr_t)t) * 1099511628211uLL;
         wh = (wh ^ px_q4) * 1099511628211uLL;
+        wh = (wh ^ scale_bits) * 1099511628211uLL;
         wh = (wh ^ size_milli) * 1099511628211uLL;
         wh = (wh ^ face) * 1099511628211uLL;
         if (wh == 0uLL) wh = 1uLL;
         wslot = (uint32_t)(wh ^ (wh >> 32)) & (MEASURE_WIDTH_CAP - 1u);
         const MeasureWidthEntry *we = &g_mock_widths[wslot];
         if (we->used && we->owner == t && we->hash == wh && we->px_q4 == px_q4 &&
-            we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
+            we->scale_bits == scale_bits && we->size_milli == size_milli && we->face == face && we->len == (uint8_t)text_len &&
             memcmp(we->bytes, text, (size_t)text_len) == 0) {
             return we->width_pt;
         }
@@ -2398,6 +2406,7 @@ float ui_text_measure(
         we->hash = wh;
         we->width_pt = out_pt;
         we->px_q4 = px_q4;
+        we->scale_bits = scale_bits;
         we->size_milli = size_milli;
         we->face = face;
         we->len = (uint8_t)text_len;

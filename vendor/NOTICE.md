@@ -33,6 +33,9 @@ The `pkg/ui` Linux host also contains a local presentation patch, necessary on t
 - `linux/ui_linux.h`, `linux/wgpu_linux.c`, `linux/shell_linux.c`: **generic pre-pass hook** `UiLinuxPrePass` / `ui_gpu_pre_next` / `blood_linux_pre_next`. Generic application hook, with no knowledge of SANG: called once per presented frame, after target acquire and command encoder creation, **before** the UI render pass, on the same device/encoder/target view (all borrowed for the call), with the target format passed as parameter (`target_format`) so the caller's pipeline is compatible. While a pre-pass is armed, the UI pass does `loadOp Load` instead of `Clear` (the hook content remains visible under the UI; the hook owns the clear of what it draws). Persistent until replacement (NULL disarms), works headless **and** windowed (unlike `UiLinuxPostPass`, headless-only and called after the UI). `blood_ui_adopt` disarms the hook like the post-pass. Without an armed hook, behavior is strictly unchanged. Corresponding host tests in `linux_shell_tests.blood`.
 - `linux/wgpu_linux.c`: **conditional GPU timestamp features**. The `WGPUDeviceDescriptor` now requests `TimestampQuery` (standard WebGPU feature) + `TimestampQueryInsideEncoders` (native wgpu-native feature required by `wgpuCommandEncoderWriteTimestamp` in wgpu-native 29) **only when the adapter supports both** (`wgpuAdapterHasFeature`); otherwise the device is created without these features, previous behavior strictly preserved. Generic host change (no knowledge of SANG): it allows any caller to measure GPU passes via QuerySet/resolve; callers detect support via `wgpuDeviceHasFeature` and fail explicitly if timestamps are requested but absent. Without a timestamp caller, no behavior or rendering change.
 - `linux/wgpu_linux.c`: **conditional `RG11B10UfloatRenderable`**. Requested only when the adapter supports it, for the compact SANG G-buffer; callers check `wgpuDeviceHasFeature`. No effect on UI rendering.
+- `linux/text_linux.c`: wrapped-line breaking records a trailing space before testing its advance, so the space after a fitting word remains the break opportunity when that space crosses the box.
+- `linux/wgpu_linux.c`: the measure-width cache key includes the normalized scale as well as the rounded pixel size, preventing a logical width from being reused at a different scale.
+- `text_wrap_test.c`, `text_measure_test.c` and `linux_shell_tests.blood`: regression coverage compares measured and native line breaks at scales 0.8, 1.0, 1.2 and 1.6, and checks cache invalidation at 1.01.
 
 The reason is a FIFO acquire stall with the NVIDIA 580.178.04 driver, reproduced independently of Blood with `vkcube` 1.4.370.0 on Wayland and XCB. Mailbox works on Wayland; immediate is the XCB fallback. Measurement details are in `docs/SPIKE.md`.
 
@@ -42,7 +45,7 @@ Required validation after any host change:
 
 ```sh
 ./scripts/verify         # check + release tests of the sang package + lint + assets + viewers
-./scripts/verify-host    # 26 plain Linux host tests + 26 with BLOOD_RT_SCRUB=1
+./scripts/verify-host    # 27 plain Linux host tests + 27 with BLOOD_RT_SCRUB=1
 ```
 
 ## Why local dependencies
