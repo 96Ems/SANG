@@ -37,9 +37,11 @@ so hot paths allocate nothing.
 | clear_solids | (mut world) -> () — keeps grid dimensions and ground_y |
 | ground_height_at | (world, x, z, from_y) -> f32 — highest box top not above from_y whose footprint contains the point, else ground_y; single-cell walk, no scratch |
 | sphere_contact_world | (world, mut scratch, center, radius) -> Option<SolidContact> — deepest contact, ties by ascending index |
+| sphere_contact_world_above | (world, mut scratch, center, radius, min_top) -> Option<SolidContact> — same, skipping boxes whose top stays under min_top (support surfaces, handled by ground_height_at) |
 | capsule_contact_world | (world, mut scratch, a, b, radius) -> Option<SolidContact> — deepest contact, ties by ascending index |
 | push_sphere_out | (world, mut scratch, center, radius) -> Option<Vec3> — center moved along the deepest normal by depth + eps |
 | sweep_sphere_world | (world, mut scratch, from, delta, radius) -> Option<SolidHit> — smallest t, ties by ascending index |
+| sweep_sphere_world_above | (world, mut scratch, from, delta, radius, min_top) -> Option<SolidHit> — same top filter for swept spheres |
 | raycast_world | (world, mut scratch, origin, dir) -> Option<SolidHit> — smallest t, ties by ascending index |
 
 Contracts: contacts include touching (depth 0); sweeps report strict
@@ -83,6 +85,7 @@ scratch buffers (pass with mut): no allocation per call.
 | limb_solve | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>) -> LimbSolution fails { BodyError } — writes the pose, updates descendants |
 | feet_solve | (rig, mut scratch, mut pose, world: SolidWorld, feet: [FootContact], pelvis: u64, max_drop, step_up, aerial_height, smooth, prev_drop: f32) -> FeetSolution fails { BodyError } |
 | hand_solve | (rig, mut scratch, mut pose, world, mut solids_scratch, limb, hand_local: Vec3, radius: f32, pole: Vec3) -> HandSolution fails { BodyError } |
+| body_set_node_world | (rig, mut scratch, mut pose, node: u64, new_world: Mat4) -> () fails { BodyError } — writes one node world transform and updates the whole subtree (used by corpse_apply) |
 
 feet_solve plants each weighted foot on the ground under it, lowers the
 pelvis by the shortfall of the lowest foot (bounded by max_drop, smoothed
