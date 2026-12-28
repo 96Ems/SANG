@@ -58,4 +58,89 @@ Do not edit these copies for application changes. To update Blood, replace all d
 - `ui/win/wgpu_win.c` (new): wgpu-native GPU host for Windows (D3D12 backend), compiled in place of `win/d3d12_win.c` (which stays in the repo as the reference D3D12 host). Headless offscreen target (BGRA8UnormSrgb) plus the generic app pre-pass hook, so the sang renderer (`sang/gpu_rhi.c` + the Blood `gpu_*` modules, forwarded by `sang/gpu_window_win.c`) renders its 3D pass through wgpu/dx12 exactly like on Linux; device features, readback and the bundled PNG encoder mirror `ui/linux/wgpu_linux.c` so Linux and Windows captures are byte-comparable. Not yet implemented (lot 5), failing loudly: windowed surfaces (HWND/DComp create returns NULL with a stderr message) and UI primitive drawing (a frame submitting primitives is refused with a stderr message and no submit).
 - `ui/win/shell_win.c`: exports `blood_linux_pre_next` for real (arms `ui_gpu_pre_next` on the wgpu host; NULL disarms). The authoritative signature is declared in `sang/gpu_window.h` (typedef `SangPrePassFn`), forwarded by `sang/gpu_window_win.c`, and mirrored in `ui/win/ui_win.h` (typedef `UiWinPrePass`). The hook keeps its historical `blood_linux_*` prefix for now (a neutral `blood_ui_*` rename is future cleanup; both are allowlisted by the package FFI symbols).
 - `ui/package.blood`: the Windows link compiles `win/wgpu_win.c` instead of `win/d3d12_win.c` and adds `.ci-wgpu/include`, `.ci-wgpu/lib` and `wgpu_native` (CI copies the SHA-256-verified wgpu-native tree there; a local Windows build must provide it the same way).
-- `sang/package.blood`: the Windows link compiles `gpu_rhi.c`, `gpu_window_win.c`, `audio_host.c` and `audio_device_none.c` (null audio: open fails, null mode keeps working) against the same `.ci-wgpu` tree. `ogg_vorbis.c` is not compiled yet (it needs system vorbisfile headers the runner does not provide); the ogg tests stay visibly refused until pinned vorbis sources land with the audio lot. The Linux link is untouched.
+- `sang/package.blood`: the Windows link compiles `gpu_rhi.c`, `gpu_window_win.c`, `audio_host.c`, `audio_device_wasapi.c` (WASAPI shared mode, 48 kHz float stereo, event-driven buffer, default-device change; open fails cleanly with no device or a non-48 kHz mix format and the host falls back to null mode) and `ogg_vorbis.c` against the pinned official libogg/libvorbis sources vendored in `sang/vendor` (see below), plus `ole32` for COM, against the same `.ci-wgpu` tree. `audio_device_none.c` stays in the repo as the documented no-implementation stub for future ports (docs/ARCHITECTURE.md) but is no longer compiled. The Linux link is untouched (system asound/vorbis).
+
+## Vendored Ogg/Vorbis sources (Windows audio lot)
+
+`sang/vendor/libogg` and `sang/vendor/libvorbis` are the official Xiph.Org
+Foundation releases, unmodified, compiled by the Windows link only (Linux
+keeps its system libogg/libvorbis/libvorbisfile):
+
+- libogg 1.3.6 — https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz
+  SHA-256 `83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638`
+- libvorbis 1.3.7 — https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz
+  SHA-256 `0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab`
+
+Only the library source set of the official `lib/Makefile.am`
+(`libvorbis_la_SOURCES` + `vorbisfile.c`) is vendored, with the headers they
+include; `psytune.c`, `tone.c` and `barkmel.c` are not part of that set.
+Versions, SHA-256 and scope are also pinned in `sang/vendor/README.md`.
+The upstream AUTHORS files are not vendored (contributor email addresses,
+refused by the public-repository hygiene control); the copyright notices
+required by the licenses are retained in the COPYING files below.
+
+License of libogg (full text, also in `sang/vendor/libogg/COPYING`):
+
+```
+Copyright (c) 2002, Xiph.org Foundation
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+License of libvorbis (full text, also in `sang/vendor/libvorbis/COPYING`):
+
+```
+Copyright (c) 2002-2020 Xiph.org Foundation
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

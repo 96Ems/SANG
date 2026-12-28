@@ -56,6 +56,8 @@
 #define UI_OVERLAY_HIT_CAP        16384u
 
 // HostEvent.kind values matching pkg/ui/shell_core.blood.
+#define UI_EV_KEY         7u
+#define UI_EV_TEXT        8u
 #define UI_EV_HOTKEY      11u
 #define UI_EV_BLUR        12u
 #define UI_EV_FOCUS       13u
