@@ -85,6 +85,9 @@ pub struct AudioMix {
     pub bus_lp_cur: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
     /// Caller tuning of the occlusion mapping and transition.
     pub occl_tuning: AudioOcclTuning = AudioOcclTuning {}
+    /// Per-bus send level into the shared reverb and its smoothed value.
+    pub bus_send: [f32; 4] = [0.0f32; 4]
+    pub bus_send_cur: [f32; 4] = [0.0f32; 4]
 }
 
 /// Gains of one block, from its first to its last frame.
@@ -97,6 +100,8 @@ struct MixRamps {
     master1: f32
     duck0: f32
     duck1: f32
+    send0: [f32; 4] = [0.0f32; 4]
+    send1: [f32; 4] = [0.0f32; 4]
     /// Speech sidechain: scale of the ambience bus and ceiling of the music
     /// ducking, 1 for none.
     ambience0: f32 = 1.0f32
@@ -378,13 +383,18 @@ fn mix_begin(m: AudioMix, frames: u64) -> MixRamps {
     let nf = frames.to_f32()
     let bus0 = m.buses_cur
     let bus1 = m.buses_cur
+    let send0 = m.bus_send_cur
+    let send1 = m.bus_send_cur
     for b in 0..AUDIO_BUS_COUNT {
         bus1[b] = mix_toward(m.buses_cur[b], m.buses[b], nf / AUDIO_MASTER_RAMP_FRAMES)
+        send1[b] = mix_toward(m.bus_send_cur[b], m.bus_send[b], nf / AUDIO_MASTER_RAMP_FRAMES)
     }
     MixRamps {
         frames,
         bus0,
         bus1,
+        send0,
+        send1,
         master0: m.master_cur,
         master1: mix_toward(m.master_cur, m.master, nf / AUDIO_MASTER_RAMP_FRAMES),
         duck0: m.duck_current,
@@ -401,13 +411,14 @@ fn mix_slot(m: AudioMix, slot: u64) -> AudioVoice {
 
 /// Adds one slot to `out` (interleaved stereo). `samples` is its clip, empty if
 /// the clip is gone.
-fn mix_voice(mut m: AudioMix, slot: u64, samples: [f32], ramps: MixRamps, mut out: [f32]) {
+fn mix_voice(mut m: AudioMix, slot: u64, samples: [f32], ramps: MixRamps, mut out: [f32], mut mem: [f32]) {
     let v = mix_slot(m, slot)
     let releasing = slot >= AUDIO_MAX_VOICES
     let bus = std.num.min<u64>(v.bus.to_u64(), 3u64)
     let lp_cap = m.bus_lp_cur[bus]
+    let sendl = ramps.send1[bus]
     let after = v
-    after.active = mix_voice_run(mut after, releasing, samples, ramps, lp_cap, m.occl_tuning, mut out)
+    after.active = mix_voice_run(mut after, releasing, samples, ramps, lp_cap, m.occl_tuning, sendl, mut out, mut mem)
     if releasing { m.releases[slot - AUDIO_MAX_VOICES] = after } else { m.voices[slot] = after }
 }
 
@@ -423,7 +434,7 @@ fn mix_add_plain(samples: [f32], gl0: f32, dgl: f32, gr0: f32, dgr: f32, mut out
 }
 
 /// Returns whether the voice is still active after the block.
-fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixRamps, lp_cap: f32, t: AudioOcclTuning, mut out: [f32]) -> bool {
+fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixRamps, lp_cap: f32, t: AudioOcclTuning, sendl: f32, mut out: [f32], mut mem: [f32]) -> bool {
     let count = samples.len()
     if count == 0u64 { return false }
     let n = ramps.frames
@@ -487,7 +498,7 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
         if reach > 0.0f32 { plain = std.num.min<u64>(n, reach.to_u32().to_u64()) }
         let first = cursor.to_u32().to_u64()
         let exact = v.pitch == 1.0f32 && first.to_f32() == cursor
-        if exact && !filtering {
+        if exact && !filtering && sendl == 0.0f32 {
             mix_add_plain(samples[first..first + plain], gl0, dgl, gr0, dgr, mut out)
             cursor += plain.to_f32()
         } else {
@@ -500,6 +511,7 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
                 let fi = i.to_f32()
                 out[i * 2u64] += fs * (gl0 + dgl * fi)
                 out[i * 2u64 + 1u64] += fs * (gr0 + dgr * fi)
+                if sendl != 0.0f32 { mem[REVERB_SCRATCH + i] += fs * ((gl0 + dgl * fi) + (gr0 + dgr * fi)) * 0.5f32 * sendl }
                 cursor += v.pitch
             }
         }
@@ -525,6 +537,7 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
         let fi = i.to_f32()
         out[i * 2u64] += fs * ((gl0 + dgl * fi) * fade)
         out[i * 2u64 + 1u64] += fs * ((gr0 + dgr * fi) * fade)
+        if sendl != 0.0f32 { mem[REVERB_SCRATCH + i] += fs * ((gl0 + dgl * fi) + (gr0 + dgr * fi)) * 0.5f32 * fade * sendl }
         cursor += v.pitch
         if cursor >= length && v.looped { cursor -= length }
     }
@@ -547,10 +560,11 @@ fn mix_voice_run(mut v: AudioVoice, releasing: bool, samples: [f32], ramps: MixR
 
 /// Adds `frames` of interleaved stereo music, read from `start` (in frames) in
 /// `ring` and wrapping at its end, on the music bus with its ducking.
-fn mix_music(ramps: MixRamps, ring: [f32], start: u64, frames: u64, mut out: [f32]) {
+fn mix_music(ramps: MixRamps, ring: [f32], start: u64, frames: u64, mut out: [f32], mut mem: [f32]) {
     if ring.len() < 2u64 { return }
     let inv_n = 1.0f32 / ramps.frames.to_f32()
     let bus = AUDIO_BUS_MUSIC.to_u64()
+    let sendl = ramps.send1[bus]
     let at = (start * 2u64) % ring.len()
     for i in 0..frames {
         let t = i.to_f32() * inv_n
@@ -558,6 +572,7 @@ fn mix_music(ramps: MixRamps, ring: [f32], start: u64, frames: u64, mut out: [f3
         let gain = duck * (ramps.bus0[bus] + (ramps.bus1[bus] - ramps.bus0[bus]) * t)
         out[i * 2u64] += ring[at] * gain
         out[i * 2u64 + 1u64] += ring[at + 1u64] * gain
+        if sendl != 0.0f32 { mem[REVERB_SCRATCH + i] += (ring[at] + ring[at + 1u64]) * 0.5f32 * gain * sendl }
         at += 2u64
         if at + 1u64 >= ring.len() { at = 0u64 }
     }
@@ -579,6 +594,7 @@ fn mix_end(mut m: AudioMix, ramps: MixRamps, mut out: [f32]) -> u64 {
     }
     m.master_cur = ramps.master1
     m.buses_cur = ramps.bus1
+    m.bus_send_cur = ramps.send1
     m.duck_current = ramps.duck1
     for i in 0..4u64 {
         m.bus_lp_cur[i] = mix_toward(m.bus_lp_cur[i], m.bus_lp[i], ramps.frames.to_f32() / AUDIO_VOICE_RAMP_FRAMES)

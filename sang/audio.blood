@@ -133,9 +133,16 @@ pub struct AudioEngine {
     pub listener_z: f32 = 0.0f32
     pub listener_right_x: f32 = 1.0f32
     pub listener_right_z: f32 = 0.0f32
+    /// Target place of the shared reverb (dry by default).
+    pub place: u32 = AUDIO_PLACE_DRY
+    /// Shared reverb state and its fixed memory (lines + send scratch).
+    pub rv: ReverbState = ReverbState {}
+    pub rv_mem: Vec<f32> = []
 }
 
-pub fn audio_engine_new() -> AudioEngine { AudioEngine {} }
+pub fn audio_engine_new() -> AudioEngine {
+    AudioEngine { rv_mem: Vec.filled<f32>(REVERB_MEM_FLOATS, 0.0f32) }
+}
 
 pub fn AudioEngine.clip_count(e: AudioEngine) -> u64 { e.clips.len() }
 
@@ -478,6 +485,18 @@ pub fn AudioEngine.set_bus_filter(mut e: AudioEngine, bus: u64, coef: f32) {
     e.mix.bus_lp[bus] = mix_bounded(coef, 0.0f32, 1.0f32)
 }
 
+/// Sets the place of the shared reverb (dry by default: while dry and silent
+/// the output stays bit-identical to a mixer without reverb).
+pub fn audio_engine_set_place(mut e: AudioEngine, place: AudioPlace) {
+    e.place = audio_place_code(place)
+}
+
+/// Per-bus send level into the shared reverb (0 = dry bus, default).
+pub fn audio_engine_set_bus_send(mut e: AudioEngine, bus: u64, send: f32) {
+    if bus >= AUDIO_BUS_COUNT { return }
+    e.mix.bus_send[bus] = mix_bounded(send, 0.0f32, 1.0f32)
+}
+
 pub fn AudioEngine.stop_all(mut e: AudioEngine) { mix_stop_all(mut e.mix) }
 
 pub fn AudioEngine.active_voices(e: AudioEngine) -> u64 { mix_active_voices(e.mix) }
@@ -496,15 +515,29 @@ pub fn AudioEngine.render(mut e: AudioEngine, frames: u64, music: [f32]) -> Vec<
     let n = std.num.min<u64>(frames, 4096u64)
     let out = Vec.filled<f32>(n * 2u64, 0.0f32)
     if n == 0u64 { return out }
+    let place = audio_place_of(e.place)
+    let dry = place == AUDIO_PLACE_DRY
+    let rv_on = !dry || e.rv.on
     let ramps = mix_begin(e.mix, n)
+    if rv_on {
+        let z = 0u64
+        while z < n {
+            e.rv_mem[REVERB_SCRATCH + z] = 0.0f32
+            z += 1u64
+        }
+    } else {
+        ramps.send0 = [0.0f32; 4]
+        ramps.send1 = [0.0f32; 4]
+    }
     for slot in 0..MIX_SLOTS {
         let v = mix_slot(e.mix, slot)
         if !v.active { continue }
         let none: [f32] = []
         let samples = if v.clip < e.clips.len() { e.clips[v.clip].samples.view_of() } else { none }
-        mix_voice(mut e.mix, slot, samples, ramps, mut out)
+        mix_voice(mut e.mix, slot, samples, ramps, mut out, mut e.rv_mem)
     }
-    if music.len() >= n * 2u64 { mix_music(ramps, music, 0u64, n, mut out) }
+    if music.len() >= n * 2u64 { mix_music(ramps, music, 0u64, n, mut out, mut e.rv_mem) }
+    if rv_on { reverb_block(mut e.rv, place, mut e.rv_mem, n, mut out) }
     let _ = mix_end(mut e.mix, ramps, mut out)
     out
 }
@@ -568,6 +601,10 @@ pub extern service AudioHost {
     fn loop_set_occluded(channel: u64, clip: u64, gain: f32, pan: f32, prio: u64, bus: u64, active: u64, lp: f32) -> u64 = "sang_audio_loop_set_occluded"
     /// Per-bus lowpass coefficient (1 = open), smoothed by the audio thread.
     fn set_bus_filter(bus: u64, coef: f32) -> u64 = "sang_audio_set_bus_filter"
+    /// Place of the shared reverb (0 dry, 1 outdoor, 2 alley, 3 interior, 4 hangar).
+    fn set_place(place: u64) -> u64 = "sang_audio_set_place"
+    /// Per-bus send level into the shared reverb (0 = dry bus).
+    fn set_bus_send(bus: u64, send: f32) -> u64 = "sang_audio_set_bus_send"
     /// Mix cost of the last block, in microseconds.
     fn mix_us_last() -> u64 = "sang_audio_mix_us_last"
     /// Worst mix cost since open, in microseconds.

@@ -22,6 +22,11 @@
 #define SANG_STATS_CAP 16u
 #define SANG_REOPEN_BACKOFF_MS 250u
 
+/* Fixed reverb memory handed to Blood each block: delay lines (two channels of
+   4 combs x 2048 + 2 allpasses x 512 floats) plus one block of send scratch.
+   Owned here, zeroed by sang_audio_release, never allocated in the callback. */
+#define SANG_REVERB_FLOATS 22528u
+
 enum { SANG_EV_PLAY = 1, SANG_EV_PLAY_CUT = 2, SANG_EV_LOOP_SET = 3, SANG_EV_STOP_ALL = 4 };
 
 // Mirrors of AudioEvent, AudioClipRef and AudioRtIo (audio_rt.blood).
@@ -43,8 +48,11 @@ typedef struct {
     uint64_t speech_level, time_frames, voices_active, music_gaps, peaks_over_ceil;
     uint64_t plays_accepted, plays_refused, blocks_rendered;
     float bus_lp[4]; // wanted per-bus lowpass coefficients (1 = open)
+    float bus_send[4]; // wanted per-bus send levels into the shared reverb
+    uint32_t place; // wanted place of the shared reverb (0 = dry)
+    uint32_t pad; // explicit padding: the mirror layout stays obvious
 } SangAudioIo;
-static_assert(sizeof(SangAudioIo) == 168u);
+static_assert(sizeof(SangAudioIo) == 192u);
 
 // audio_rt.blood. The state is opaque: Blood gives its size and fills it.
 extern uint64_t sang_audio_rt_size(void);
@@ -52,6 +60,7 @@ extern void sang_audio_rt_init(void *rt, uint64_t latency_us);
 extern void sang_audio_rt_block(void *rt, SangAudioIo *io, const SangEvent *events, size_t events_len,
                                 const float *music, size_t music_len, const float *speech, size_t speech_len,
                                 const float *bank, size_t bank_len, const SangClipRef *clips, size_t clips_len,
+                                float *mem, size_t mem_len,
                                 float *out, size_t out_len);
 extern uint64_t sang_audio_rt_feedback(void *rt, uint64_t now_ms, uint32_t missed);
 
@@ -70,8 +79,11 @@ static struct {
     _Atomic uint64_t events_head, events_tail, music_head, music_tail, speech_head, speech_tail;
     _Atomic uint64_t speech_cut;
     // Wanted state, read by each block.
-    _Atomic float master, buses[4], speech_gain, bus_lp[4];
-    _Atomic uint32_t ducked, speech_paused;
+    _Atomic float master, buses[4], speech_gain, bus_lp[4], bus_send[4];
+    _Atomic uint32_t ducked, speech_paused, place;
+    // Fixed reverb memory (delay lines + send scratch), consumer only. Zeroed
+    // by sang_audio_release and static init; never allocated in the callback.
+    float reverb_mem[SANG_REVERB_FLOATS];
     // Published by the consumer.
     _Atomic uint64_t speech_level, time_frames, voices_active, music_gaps, peaks_over_ceil;
     _Atomic uint64_t plays_accepted, plays_refused, blocks_rendered;
@@ -108,12 +120,15 @@ void sang_audio_host_block(float *out) {
     };
     for (int b = 0; b < 4; b++) { io.buses[b] = atomic_load(&g_audio.buses[b]); }
     for (int b = 0; b < 4; b++) { io.bus_lp[b] = atomic_load(&g_audio.bus_lp[b]); }
+    for (int b = 0; b < 4; b++) { io.bus_send[b] = atomic_load(&g_audio.bus_send[b]); }
+    io.place = atomic_load(&g_audio.place);
 
     uint64_t scope_t0 = sang_cpu_scope_begin(SANG_CPU_SCOPE_AUDIO_MIX);
     uint64_t mix_t0 = sang_cpu_scope_now_ns();
     sang_audio_rt_block(g_audio.rt, &io, g_audio.events, SANG_EVENT_QUEUE,
                         g_audio.music, SANG_MUSIC_FRAMES * 2u, g_audio.speech, SANG_SPEECH_FRAMES,
                         g_audio.bank, g_audio.bank_len, g_audio.clips, g_audio.clip_count,
+                        g_audio.reverb_mem, SANG_REVERB_FLOATS,
                         out, SANG_AUDIO_BLOCK * 2u);
     sang_cpu_scope_end(SANG_CPU_SCOPE_AUDIO_MIX, scope_t0);
     uint64_t mix_dt = sang_cpu_scope_now_ns() - mix_t0;
@@ -391,6 +406,21 @@ uint64_t sang_audio_set_bus_filter(uint64_t bus, float coef) {
     if (bus > 3u || coef != coef) { return 0u; }
     float c = coef < 0.0f ? 0.0f : (coef > 1.0f ? 1.0f : coef);
     atomic_store(&g_audio.bus_lp[bus], c);
+    return sang_audio_opened();
+}
+
+// Wanted place of the shared reverb (0 = dry), read by each block. Atomic
+// store only: no allocation, no lock, no blocking in the real-time path.
+uint64_t sang_audio_set_place(uint64_t place) {
+    atomic_store(&g_audio.place, (uint32_t)(place > 4u ? 4u : place));
+    return sang_audio_opened();
+}
+
+// Wanted per-bus send level into the shared reverb, read by each block.
+uint64_t sang_audio_set_bus_send(uint64_t bus, float send) {
+    if (bus > 3u || send != send) { return 0u; }
+    float s = send < 0.0f ? 0.0f : (send > 1.0f ? 1.0f : send);
+    atomic_store(&g_audio.bus_send[bus], s);
     return sang_audio_opened();
 }
 

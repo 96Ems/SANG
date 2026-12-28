@@ -84,6 +84,12 @@ pub struct AudioRtIo {
     pub blocks_rendered: u64
     /// Wanted per-bus lowpass coefficients (1 = open), clamped by the consumer.
     pub bus_lp: [f32; 4]
+    /// Wanted per-bus send levels into the shared reverb (0 = dry bus).
+    pub bus_send: [f32; 4] = [0.0f32; 4]
+    /// Wanted place of the shared reverb (0 = dry).
+    pub place: u32 = 0u32
+    /// Explicit padding: the C mirror layout stays obvious.
+    pub pad: u32 = 0u32
 }
 
 /// Everything the audio thread remembers between two blocks.
@@ -104,6 +110,8 @@ pub struct AudioRt {
     /// Fade around a device change: 0 none, 1 out, 2 out done, 3 in.
     pub fade_phase: u32 = 0u32
     pub fade_gain: f32 = 1.0f32
+    /// Shared place reverb state (its lines live in the host-provided mem).
+    pub rv: ReverbState = ReverbState {}
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +267,7 @@ fn rt_speech(mut rt: AudioRt, mut io: AudioRtIo, ring: [f32], frames: u64, mut o
 // One block
 // ---------------------------------------------------------------------------
 
-fn rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f32], speech: [f32], bank: [f32], clips: [AudioClipRef], mut out: [f32]) {
+fn rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f32], speech: [f32], bank: [f32], clips: [AudioClipRef], mut mem: [f32], mut out: [f32]) {
     let n = out.len() / 2u64
     if n == 0u64 { return }
     for x in mut out { x = 0.0f32 }
@@ -268,6 +276,7 @@ fn rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f3
     mix_set_volumes(mut rt.mix, io.master, io.buses)
     for b in 0..AUDIO_BUS_COUNT {
         rt.mix.bus_lp[b] = mix_bounded(io.bus_lp[b], 0.0f32, 1.0f32)
+        rt.mix.bus_send[b] = mix_bounded(io.bus_send[b], 0.0f32, 1.0f32)
     }
     rt.mix.duck_target = if io.ducked != 0u32 { AUDIO_DUCK_FACTOR } else { 1.0f32 }
     if rt.mix.time_frames == 0u64 { rt.mix.duck_current = rt.mix.duck_target }
@@ -282,21 +291,35 @@ fn rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f3
         music1: mix_toward(rt.speech_duck_music, if speaking { RT_SPEECH_DUCK_MUSIC } else { 1.0f32 }, rate),
         ..mix_begin(rt.mix, n)
     }
+    let place = audio_place_of(io.place)
+    let dry = place == AUDIO_PLACE_DRY
+    let rv_on = !dry || rt.rv.on
+    if rv_on {
+        let z = 0u64
+        while z < n {
+            mem[REVERB_SCRATCH + z] = 0.0f32
+            z += 1u64
+        }
+    } else {
+        ramps.send0 = [0.0f32; 4]
+        ramps.send1 = [0.0f32; 4]
+    }
 
     for slot in 0..MIX_SLOTS {
         let v = mix_slot(rt.mix, slot)
-        if v.active { mix_voice(mut rt.mix, slot, rt_clip(bank, clips, v.clip), ramps, mut out) }
+        if v.active { mix_voice(mut rt.mix, slot, rt_clip(bank, clips, v.clip), ramps, mut out, mut mem) }
     }
 
     let ready = std.num.min<u64>(io.music_head - io.music_tail, n)
     if ready < n { rt.music_gaps += 1u64 }
-    mix_music(ramps, music, io.music_tail, ready, mut out)
+    mix_music(ramps, music, io.music_tail, ready, mut out, mut mem)
     io.music_tail += ready
 
     rt_speech(mut rt, mut io, speech, n, mut out)
     rt.speech_duck_music = ramps.music1
     rt.speech_duck_ambience = ramps.ambience1
 
+    if rv_on { reverb_block(mut rt.rv, place, mut mem, n, mut out) }
     rt.peaks_over_ceil += mix_end(mut rt.mix, ramps, mut out)
     rt.blocks_rendered += 1u64
     rt_device_fade(mut rt, n, mut out)
@@ -352,8 +375,8 @@ pub fn sang_audio_rt_init(mut rt: AudioRt, latency_us: u64) {
 
 /// Mixes one block (`out` is interleaved stereo).
 @export("sang_audio_rt_block")
-pub fn sang_audio_rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f32], speech: [f32], bank: [f32], clips: [AudioClipRef], mut out: [f32]) {
-    rt_block(mut rt, mut io, events, music, speech, bank, clips, mut out)
+pub fn sang_audio_rt_block(mut rt: AudioRt, mut io: AudioRtIo, events: [AudioEvent], music: [f32], speech: [f32], bank: [f32], clips: [AudioClipRef], mut mem: [f32], mut out: [f32]) {
+    rt_block(mut rt, mut io, events, music, speech, bank, clips, mut mem, mut out)
 }
 
 @export("sang_audio_rt_feedback")

@@ -160,9 +160,9 @@ looping, sample-level seam).
 Error codes: `OGG_ERR_FORMAT`=1, `OGG_ERR_RATE`=2, `OGG_ERR_CHANNELS`=3,
 `OGG_ERR_EMPTY`=4, `OGG_ERR_DECODE`=5, `OGG_ERR_MEMORY`=6, `OGG_ERR_IO`=7.
 
-## Spatial audio — occlusion, bus filter, mix cost (audio_spatial.blood, audio_mix.blood, audio_host.c)
+## Spatial audio — occlusion, bus filter, place reverb, mix cost (audio_spatial.blood, audio_reverb.blood, audio_mix.blood, audio_host.c)
 
-Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood.
+Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood, audio_reverb_tests.blood.
 
 | API | Contract |
 |---|---|
@@ -179,5 +179,8 @@ Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.bloo
 | AudioHost.play_occluded(clip, gain, pan, prio, vary, lp) | real-time post through the SPSC event queue; dedicated lp field on the event (AudioEvent 32 -> 40 bytes, static-asserted in C); existing posters send lp = 1.0 and a 0 is read as open |
 | AudioHost.loop_set_occluded(channel, clip, gain, pan, prio, bus, active, lp) | real-time loop steering with occlusion |
 | AudioHost.set_bus_filter(bus, coef) | atomic wanted per-bus coefficient, read by each block, clamped in C |
+| audio_engine_set_place(e, place) / AudioHost.set_place(code) | shared place reverb target: AudioPlace enum (Dry/Outdoor/Alley/Interior/Hangar) offline, code 0..4 real-time (clamped in C); parameters fade over 0.5 s, retargetable mid-fade; dry + silent tail = effect bypassed, output bit-identical |
+| audio_engine_set_bus_send(e, bus, level) / AudioHost.set_bus_send(bus, level) | per-bus send into the shared reverb, 0..1 clamped, smoothed 50 ms; 0 (default) = dry bus; speech is never sent |
+| REVERB_MEM_FLOATS = 22528 | fixed reverb memory (delay lines + one-block send scratch) owned by the engine offline (Vec at audio_engine_new) and by the C host real-time (static, zeroed at release); no allocation, lock or wait in the audio thread |
 | AudioHost.mix_us_last() / mix_us_worst() / blocks_over_deadline() | mix cost of the last block / worst since open, in microseconds; blocks over the 10.67 ms deadline (512 frames at 48 kHz); measured in audio_host.c around every block, atomics only |
 
