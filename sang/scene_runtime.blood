@@ -1,0 +1,749 @@
+namespace sang
+
+// ============================================================================
+// sang::scene_runtime — resolve a SceneDoc into a world plan (groups, prefabs,
+// transforms), convert plans to engine types (ModelTransform, GpuLight,
+// FxSprite, cameras), and load scene models through the existing resource
+// registry (sync or async request handles). Pure plan code is GPU-free.
+// ============================================================================
+
+/// Resolved local/world transform (degrees around +Y, matching the file).
+@derive(Copy)
+pub struct SceneXform {
+    pub position: math.Vec3
+    pub yaw_deg: f32
+    pub scale: f32
+}
+
+pub enum SceneProjection {
+    Ortho
+    Perspective
+}
+
+@derive(Copy, Eq)
+pub enum SceneLightType {
+    Directional
+    Point
+    Spot
+}
+
+@derive(Copy, Eq)
+pub enum SceneShape {
+    Box
+    Sphere
+    Capsule
+}
+
+/// Model declaration from the scene file (relative path as written).
+pub struct SceneModelFile {
+    pub alias: str
+    pub path: str
+}
+
+/// Resolved static model instance (prefab children expanded with dotted ids).
+pub struct SceneInstancePlan {
+    pub id: str
+    pub source_id: str
+    pub model: str
+    pub position: math.Vec3
+    pub yaw_deg: f32
+    pub scale: f32
+    pub clip: str
+    pub tint: math.Vec4
+}
+
+/// Resolved light in world space (angles in degrees from the file).
+pub struct SceneLightPlan {
+    pub id: str
+    pub light_type: SceneLightType
+    pub position: math.Vec3
+    pub direction: math.Vec3
+    pub color: math.Vec3
+    pub intensity: f32
+    pub range: f32
+    pub inner_angle_deg: f32
+    pub outer_angle_deg: f32
+    pub shadow: bool
+}
+
+/// Resolved halo sprite.
+pub struct SceneHaloPlan {
+    pub id: str
+    pub position: math.Vec3
+    pub size: math.Vec2
+    pub color: math.Vec3
+    pub alpha: f32
+    pub seed: f32
+}
+
+/// Resolved marker (game lookup point).
+pub struct SceneMarkerPlan {
+    pub id: str
+    pub position: math.Vec3
+    pub yaw_deg: f32
+}
+
+/// Resolved simple collider.
+pub struct SceneColliderPlan {
+    pub id: str
+    pub shape: SceneShape
+    pub position: math.Vec3
+    pub size: math.Vec3
+    pub radius: f32
+    pub height: f32
+    pub yaw_deg: f32
+    pub solid: bool
+}
+
+/// Resolved water volume (rect min/size on XZ, level on Y).
+pub struct SceneWaterPlan {
+    pub id: str
+    pub min: math.Vec2
+    pub size: math.Vec2
+    pub level: f32
+    pub basin: str
+}
+
+/// Resolved basin that can retain water.
+pub struct SceneBasinPlan {
+    pub id: str
+    pub min: math.Vec2
+    pub size: math.Vec2
+    pub rim: f32
+    pub floor: f32
+}
+
+/// Camera plan; half_height is used by ortho, fov_deg by perspective.
+pub struct SceneCameraPlan {
+    pub id: str
+    pub projection: SceneProjection
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    pub up: math.Vec3
+    pub half_height: f32
+    pub fov_deg: f32
+    pub near: f32
+    pub far: f32
+}
+
+/// Ambient rendering settings with defaults (see docs/SCENES.md).
+pub struct SceneAmbient {
+    pub sky_color: math.Vec3
+    pub horizon_color: math.Vec3
+    pub ground_color: math.Vec3
+    pub env_intensity: f32
+    pub clear_color: math.Vec3
+    pub ambient_color: math.Vec3
+    pub ambient_intensity: f32
+    pub exposure: f32
+    pub wetness: f32
+    pub reflection_height: f32
+    pub reflections: f32
+    pub fog: bool
+    pub fog_color: math.Vec3
+    pub fog_density: f32
+    pub fog_near: f32
+    pub fog_far: f32
+    pub fog_height_base: f32
+    pub fog_height_scale: f32
+    pub shadows: bool
+    pub shadow_size: u64
+    pub bloom: bool
+    pub bloom_threshold: f32
+    pub bloom_knee: f32
+    pub bloom_intensity: f32
+}
+
+/// World ground and limits.
+pub struct SceneWorld {
+    pub ground: f32
+    pub bounds_min: math.Vec3
+    pub bounds_max: math.Vec3
+    pub max_triangles: u64
+    pub max_lights: u64
+}
+
+/// Fully resolved scene plan used by the renderer, checks and the game.
+pub struct SceneRuntimePlan {
+    pub ambient: SceneAmbient
+    pub world: SceneWorld
+    pub models: Vec<SceneModelFile>
+    pub cameras: Vec<SceneCameraPlan>
+    pub instances: Vec<SceneInstancePlan>
+    pub lights: Vec<SceneLightPlan>
+    pub halos: Vec<SceneHaloPlan>
+    pub markers: Vec<SceneMarkerPlan>
+    pub colliders: Vec<SceneColliderPlan>
+    pub waters: Vec<SceneWaterPlan>
+    pub basins: Vec<SceneBasinPlan>
+}
+
+/// Handle for an asynchronous resource request of one scene model.
+pub struct SceneModelResource {
+    pub alias: str
+    pub path: str
+    pub resource_id: u64
+}
+
+/// Models loaded synchronously through the resource registry.
+pub struct SceneLoadedModels {
+    pub aliases: Vec<str>
+    pub paths: Vec<str>
+    pub model_ids: Vec<u64>
+    pub tex_ids: Vec<u64>
+}
+
+pub fn scene_ambient_default() -> SceneAmbient {
+    SceneAmbient {
+        sky_color: math.Vec3.new(0.10f32, 0.12f32, 0.18f32),
+        horizon_color: math.Vec3.new(0.18f32, 0.16f32, 0.20f32),
+        ground_color: math.Vec3.new(0.04f32, 0.04f32, 0.05f32),
+        env_intensity: 1.0f32,
+        clear_color: math.Vec3.new(0.02f32, 0.02f32, 0.03f32),
+        ambient_color: math.Vec3.new(0.30f32, 0.30f32, 0.35f32),
+        ambient_intensity: 0.30f32,
+        exposure: 1.0f32,
+        wetness: 0.0f32,
+        reflection_height: 12.0f32,
+        reflections: 0.0f32,
+        fog: false,
+        fog_color: math.Vec3.new(0.05f32, 0.06f32, 0.08f32),
+        fog_density: 0.01f32,
+        fog_near: 10.0f32,
+        fog_far: 60.0f32,
+        fog_height_base: 0.0f32,
+        fog_height_scale: 1.0f32,
+        shadows: false,
+        shadow_size: 1024u64,
+        bloom: false,
+        bloom_threshold: 1.0f32,
+        bloom_knee: 0.5f32,
+        bloom_intensity: 1.0f32,
+    }
+}
+
+pub fn scene_world_default() -> SceneWorld {
+    SceneWorld {
+        ground: 0.0f32,
+        bounds_min: math.Vec3.new(-64.0f32, -16.0f32, -64.0f32),
+        bounds_max: math.Vec3.new(64.0f32, 64.0f32, 64.0f32),
+        max_triangles: 250000u64,
+        max_lights: 16u64,
+    }
+}
+
+fn scene_rot_y(v: math.Vec3, deg: f32) -> math.Vec3 {
+    let rad = deg * (std.f32.PI / 180.0f32)
+    math.Mat3.from_rotation_y(rad).mul_vec3(v)
+}
+
+fn scene_xform_mul(parent: SceneXform, child: SceneXform) -> SceneXform {
+    let scaled = child.position.scale(parent.scale)
+    SceneXform {
+        position: parent.position.add(scene_rot_y(scaled, parent.yaw_deg)),
+        yaw_deg: parent.yaw_deg + child.yaw_deg,
+        scale: parent.scale * child.scale,
+    }
+}
+
+fn scene_block_xform(block: SceneBlock) -> SceneXform {
+    SceneXform {
+        position: scene_get_vec3(block.clone(), "position") ?? math.Vec3.ZERO,
+        yaw_deg: scene_get_f32(block.clone(), "yaw") ?? 0.0f32,
+        scale: scene_get_f32(block.clone(), "scale") ?? 1.0f32,
+    }
+}
+
+fn scene_block_tint(block: SceneBlock) -> math.Vec4 {
+    let t = scene_get_tuple(block, "tint")
+    match t {
+        .Some(xs) => {
+            if xs.len() == 4u64 {
+                math.Vec4.new(xs[0u64], xs[1u64], xs[2u64], xs[3u64])
+            } else if xs.len() == 3u64 {
+                math.Vec4.new(xs[0u64], xs[1u64], xs[2u64], 1.0f32)
+            } else {
+                math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+            }
+        },
+        .None => math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    }
+}
+
+fn scene_model_file_list(scene: SceneDoc) -> Vec<SceneModelFile> {
+    let out: Vec<SceneModelFile> = []
+    for b in scene.blocks {
+        if b.kind == .Model {
+            let path = scene_get_text(b.clone(), "path") ?? ""
+            out.push(SceneModelFile { alias: b.id.clone(), path: path })
+        }
+    }
+    out
+}
+
+fn scene_find_block_in(scene: SceneDoc, id: str) -> Option<SceneBlock> {
+    for b in scene.blocks {
+        if b.id == id && !b.id.is_empty() { return Option.Some { value: b.clone() } }
+    }
+    Option.None
+}
+
+fn scene_parent_group_id(scene: SceneDoc, member_id: str) -> Option<str> {
+    for b in scene.blocks {
+        if b.kind == .Group {
+            let members = scene_get_idents(b.clone(), "members") ?? Vec.with_capacity<str>(0u64)
+            for m in members {
+                if m == member_id { return Option.Some { value: b.id.clone() } }
+            }
+        }
+    }
+    Option.None
+}
+
+fn scene_block_world_xform(scene: SceneDoc, block: SceneBlock, depth: u64) -> SceneXform {
+    let local = scene_block_xform(block.clone())
+    if depth >= 16u64 { return local }
+    if block.id.is_empty() { return local }
+    let parent_id = scene_parent_group_id(scene, block.id)
+    match parent_id {
+        .Some(gid) => {
+            match scene_find_block_in(scene, gid) {
+                .Some(gb) => {
+                    let parent = scene_block_world_xform(scene, gb, depth + 1u64)
+                    scene_xform_mul(parent, local)
+                },
+                .None => local,
+            }
+        },
+        .None => local,
+    }
+}
+
+fn scene_ambient_from(scene: SceneDoc) -> SceneAmbient {
+    let a = scene_ambient_default()
+    for b in scene.blocks {
+        if b.kind == .Ambient {
+            let blk = b.clone()
+            a.sky_color = scene_get_vec3(blk.clone(), "sky_color") ?? a.sky_color
+            a.horizon_color = scene_get_vec3(blk.clone(), "horizon_color") ?? a.horizon_color
+            a.ground_color = scene_get_vec3(blk.clone(), "ground_color") ?? a.ground_color
+            a.env_intensity = scene_get_f32(blk.clone(), "env_intensity") ?? a.env_intensity
+            a.clear_color = scene_get_vec3(blk.clone(), "clear_color") ?? a.clear_color
+            a.ambient_color = scene_get_vec3(blk.clone(), "ambient_color") ?? a.ambient_color
+            a.ambient_intensity = scene_get_f32(blk.clone(), "ambient_intensity") ?? a.ambient_intensity
+            a.exposure = scene_get_f32(blk.clone(), "exposure") ?? a.exposure
+            a.wetness = scene_get_f32(blk.clone(), "wetness") ?? a.wetness
+            a.reflection_height = scene_get_f32(blk.clone(), "reflection_height") ?? a.reflection_height
+            a.reflections = scene_get_f32(blk.clone(), "reflections") ?? a.reflections
+            a.fog = scene_get_bool(blk.clone(), "fog") ?? a.fog
+            a.fog_color = scene_get_vec3(blk.clone(), "fog_color") ?? a.fog_color
+            a.fog_density = scene_get_f32(blk.clone(), "fog_density") ?? a.fog_density
+            a.fog_near = scene_get_f32(blk.clone(), "fog_near") ?? a.fog_near
+            a.fog_far = scene_get_f32(blk.clone(), "fog_far") ?? a.fog_far
+            a.fog_height_base = scene_get_f32(blk.clone(), "fog_height_base") ?? a.fog_height_base
+            a.fog_height_scale = scene_get_f32(blk.clone(), "fog_height_scale") ?? a.fog_height_scale
+            a.shadows = scene_get_bool(blk.clone(), "shadows") ?? a.shadows
+            a.bloom = scene_get_bool(blk.clone(), "bloom") ?? a.bloom
+            a.bloom_threshold = scene_get_f32(blk.clone(), "bloom_threshold") ?? a.bloom_threshold
+            a.bloom_knee = scene_get_f32(blk.clone(), "bloom_knee") ?? a.bloom_knee
+            a.bloom_intensity = scene_get_f32(blk.clone(), "bloom_intensity") ?? a.bloom_intensity
+            let ss = scene_get_f32(blk.clone(), "shadow_size")
+            if ss is .Some(sv) { a.shadow_size = std.num.clamp<f32>(sv, 256.0f32, 4096.0f32).to_u64() }
+            return a
+        }
+    }
+    a
+}
+
+fn scene_world_from(scene: SceneDoc) -> SceneWorld {
+    let w = scene_world_default()
+    for b in scene.blocks {
+        if b.kind == .World {
+            let blk = b.clone()
+            w.ground = scene_get_f32(blk.clone(), "ground") ?? w.ground
+            w.bounds_min = scene_get_vec3(blk.clone(), "bounds_min") ?? w.bounds_min
+            w.bounds_max = scene_get_vec3(blk.clone(), "bounds_max") ?? w.bounds_max
+            let mt = scene_get_f32(blk.clone(), "max_triangles")
+            if mt is .Some(v) { w.max_triangles = std.num.max<f32>(v, 0.0f32).to_u64() }
+            let ml = scene_get_f32(blk.clone(), "max_lights")
+            if ml is .Some(v) { w.max_lights = std.num.max<f32>(v, 1.0f32).to_u64() }
+            return w
+        }
+    }
+    w
+}
+
+fn scene_plan_light(block: SceneBlock, id: str, xform: SceneXform) -> Option<SceneLightPlan> {
+    let tname = scene_get_ident(block.clone(), "type") ?? "point"
+    let light_type = if tname == "directional" { SceneLightType.Directional } else if tname == "spot" { SceneLightType.Spot } else if tname == "point" { SceneLightType.Point } else { return Option.None }
+    let local_dir = scene_get_vec3(block.clone(), "direction") ?? math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let direction = scene_rot_y(local_dir, xform.yaw_deg).normalize_or_zero()
+    let position = if light_type == .Directional { math.Vec3.ZERO } else { xform.position }
+    Option.Some { value: SceneLightPlan {
+        id: id.clone(),
+        light_type: light_type,
+        position: position,
+        direction: direction,
+        color: scene_get_vec3(block.clone(), "color") ?? math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        intensity: scene_get_f32(block.clone(), "intensity") ?? 1.0f32,
+        range: scene_get_f32(block.clone(), "range") ?? 0.0f32,
+        inner_angle_deg: scene_get_f32(block.clone(), "inner_angle") ?? 0.0f32,
+        outer_angle_deg: scene_get_f32(block.clone(), "outer_angle") ?? 45.0f32,
+        shadow: scene_get_bool(block, "shadow") ?? false,
+    } }
+}
+
+fn scene_plan_halo(block: SceneBlock, id: str, xform: SceneXform) -> SceneHaloPlan {
+    let seed = scene_get_f32(block.clone(), "seed") ?? 1.0f32
+    let size = scene_get_vec2(block.clone(), "size") ?? math.Vec2.new(0.5f32, 0.5f32)
+    SceneHaloPlan {
+        id: id.clone(),
+        position: xform.position,
+        size: size,
+        color: scene_get_vec3(block.clone(), "color") ?? math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        alpha: scene_get_f32(block.clone(), "alpha") ?? 0.25f32,
+        seed: seed,
+    }
+}
+
+fn scene_plan_marker(block: SceneBlock, id: str, xform: SceneXform) -> SceneMarkerPlan {
+    SceneMarkerPlan { id: id.clone(), position: xform.position, yaw_deg: xform.yaw_deg }
+}
+
+fn scene_plan_collider(block: SceneBlock, id: str, xform: SceneXform) -> SceneColliderPlan {
+    let sname = scene_get_ident(block.clone(), "shape") ?? "box"
+    let shape = if sname == "sphere" { SceneShape.Sphere } else if sname == "capsule" { SceneShape.Capsule } else { SceneShape.Box }
+    SceneColliderPlan {
+        id: id.clone(),
+        shape: shape,
+        position: xform.position,
+        size: scene_get_vec3(block.clone(), "size") ?? math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        radius: scene_get_f32(block.clone(), "radius") ?? 0.5f32,
+        height: scene_get_f32(block.clone(), "height") ?? 1.0f32,
+        yaw_deg: xform.yaw_deg,
+        solid: scene_get_bool(block, "solid") ?? true,
+    }
+}
+
+fn scene_plan_water(block: SceneBlock, id: str) -> Option<SceneWaterPlan> {
+    let min = scene_get_vec2(block.clone(), "min")
+    let size = scene_get_vec2(block.clone(), "size")
+    let level = scene_get_f32(block.clone(), "level")
+    if min is .None || size is .None || level is .None { return Option.None }
+    Option.Some { value: SceneWaterPlan {
+        id: id.clone(),
+        min: min??math.Vec2.ZERO,
+        size: size??math.Vec2.ZERO,
+        level: level??0.0f32,
+        basin: scene_get_ident(block, "basin") ?? "",
+    } }
+}
+
+fn scene_plan_basin(block: SceneBlock, id: str) -> Option<SceneBasinPlan> {
+    let min = scene_get_vec2(block.clone(), "min")
+    let size = scene_get_vec2(block.clone(), "size")
+    let rim = scene_get_f32(block.clone(), "rim")
+    if min is .None || size is .None || rim is .None { return Option.None }
+    Option.Some { value: SceneBasinPlan {
+        id: id.clone(),
+        min: min??math.Vec2.ZERO,
+        size: size??math.Vec2.ZERO,
+        rim: rim??0.0f32,
+        floor: scene_get_f32(block, "floor") ?? 0.0f32,
+    } }
+}
+
+fn scene_plan_camera(block: SceneBlock, id: str) -> Option<SceneCameraPlan> {
+    let pname = scene_get_ident(block.clone(), "projection") ?? "ortho"
+    let projection = if pname == "perspective" { SceneProjection.Perspective } else if pname == "ortho" { SceneProjection.Ortho } else { return Option.None }
+    let eye = scene_get_vec3(block.clone(), "eye")
+    let target = scene_get_vec3(block.clone(), "target")
+    if eye is .None || target is .None { return Option.None }
+    Option.Some { value: SceneCameraPlan {
+        id: id.clone(),
+        projection: projection,
+        eye: eye??math.Vec3.ZERO,
+        target: target??math.Vec3.ZERO,
+        up: scene_get_vec3(block.clone(), "up") ?? math.Vec3.Y,
+        half_height: scene_get_f32(block.clone(), "half_height") ?? 5.0f32,
+        fov_deg: scene_get_f32(block.clone(), "fov") ?? 60.0f32,
+        near: scene_get_f32(block.clone(), "near") ?? 0.1f32,
+        far: scene_get_f32(block.clone(), "far") ?? 1000.0f32,
+    } }
+}
+
+fn scene_plan_instance_block(block: SceneBlock, source_id: str, id: str, xform: SceneXform) -> SceneInstancePlan {
+    SceneInstancePlan {
+        id: id.clone(),
+        source_id: source_id.clone(),
+        model: scene_get_ident(block.clone(), "model") ?? "",
+        position: xform.position,
+        yaw_deg: xform.yaw_deg,
+        scale: xform.scale,
+        clip: scene_get_text(block.clone(), "clip") ?? "",
+        tint: scene_block_tint(block),
+    }
+}
+
+fn scene_plan_add_block_children(scene: SceneDoc, prefab: SceneBlock, inst_id: str, parent: SceneXform, mut plan: SceneRuntimePlan) {
+    for child in prefab.children {
+        if child.kind == .Properties { continue }
+        let child_id = "${inst_id}.${child.id}"
+        let local = scene_block_xform(child.clone())
+        let world = scene_xform_mul(parent, local)
+        match child.kind {
+            .Instance => {
+                plan.instances.push(scene_plan_instance_block(child, inst_id, child_id, world))
+            },
+            .Light => {
+                if scene_plan_light(child, child_id, world) is .Some(lp) {
+                    plan.lights.push(lp)
+                }
+            },
+            .Halo => {
+                plan.halos.push(scene_plan_halo(child, child_id, world))
+            },
+            .Marker => {
+                plan.markers.push(scene_plan_marker(child, child_id, world))
+            },
+            .Collider => {
+                plan.colliders.push(scene_plan_collider(child, child_id, world))
+            },
+            .Water | .Basin | .Model | .Prefab | .Group | .Camera | .Exception | .Ambient | .World | .Properties => {},
+        }
+    }
+}
+
+/// Resolves a SceneDoc into a world plan. Fails on an unknown model or prefab
+/// reference (check reports all of them before runtime).
+pub fn scene_plan(scene: SceneDoc) -> Result<SceneRuntimePlan, SceneError> {
+    let plan = SceneRuntimePlan {
+        ambient: scene_ambient_from(scene.clone()),
+        world: scene_world_from(scene.clone()),
+        models: scene_model_file_list(scene.clone()),
+        cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [],
+    }
+    for b in scene.blocks {
+        let blk = b.clone()
+        match blk.kind {
+            .Model => {
+                let path = scene_get_text(blk.clone(), "path") ?? ""
+                if path.is_empty() {
+                    return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "model '${blk.id}' has no path", remedy: "add path = \"assets/models/name.glb\"" } }
+                }
+            },
+            .Prefab => {},
+            .Instance => {
+                let model = scene_get_ident(blk.clone(), "model") ?? ""
+                let prefab_id = scene_get_ident(blk.clone(), "prefab") ?? ""
+                let world = scene_block_world_xform(scene.clone(), blk.clone(), 0u64)
+                if !prefab_id.is_empty() {
+                    let pb = scene_find_block_in(scene.clone(), prefab_id.clone())
+                    match pb {
+                        .Some(prefab) => {
+                            if prefab.kind != .Prefab {
+                                return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "'${blk.id}' references '${prefab_id}', which is not a prefab", remedy: "set prefab = <prefab id>" } }
+                            }
+                            scene_plan_add_block_children(scene.clone(), prefab, blk.id.clone(), world, mut plan)
+                        },
+                        .None => {
+                            return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "instance '${blk.id}' references unknown prefab '${prefab_id}'", remedy: "declare 'prefab ${prefab_id} { ... }' or fix the id" } }
+                        },
+                    }
+                } else if !model.is_empty() {
+                    if scene_find_block_in(scene.clone(), model.clone()) is .None {
+                        return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "instance '${blk.id}' references unknown model '${model}'", remedy: "declare 'model ${model} { path = \"...\" }' or fix the id" } }
+                    }
+                    plan.instances.push(scene_plan_instance_block(blk.clone(), blk.id.clone(), blk.id.clone(), world))
+                } else {
+                    return Result.Err { error: SceneError { file: "", line: blk.pos.line, col: blk.pos.col, kind: "reference", message: "instance '${blk.id}' has neither model nor prefab", remedy: "add model = <model id> or prefab = <prefab id>" } }
+                }
+            },
+            .Light => {
+                let world = scene_block_world_xform(scene.clone(), blk.clone(), 0u64)
+                if scene_plan_light(blk.clone(), blk.id.clone(), world) is .Some(lp) {
+                    plan.lights.push(lp)
+                }
+            },
+            .Halo => {
+                let world = scene_block_world_xform(scene.clone(), blk.clone(), 0u64)
+                plan.halos.push(scene_plan_halo(blk.clone(), blk.id.clone(), world))
+            },
+            .Marker => {
+                let world = scene_block_world_xform(scene.clone(), blk.clone(), 0u64)
+                plan.markers.push(scene_plan_marker(blk.clone(), blk.id.clone(), world))
+            },
+            .Collider => {
+                let world = scene_block_world_xform(scene.clone(), blk.clone(), 0u64)
+                plan.colliders.push(scene_plan_collider(blk.clone(), blk.id.clone(), world))
+            },
+            .Water => {
+                if scene_plan_water(blk.clone(), blk.id.clone()) is .Some(w) {
+                    plan.waters.push(w)
+                }
+            },
+            .Basin => {
+                if scene_plan_basin(blk.clone(), blk.id.clone()) is .Some(bs) {
+                    plan.basins.push(bs)
+                }
+            },
+            .Camera => {
+                if scene_plan_camera(blk.clone(), blk.id.clone()) is .Some(c) {
+                    plan.cameras.push(c)
+                }
+            },
+            .Ambient | .World | .Group | .Exception | .Properties => {},
+        }
+    }
+    Result.Ok { value: plan }
+}
+
+/// Instance transform as the engine ModelTransform (yaw radians, tint color).
+pub fn scene_instance_transform(inst: SceneInstancePlan) -> ModelTransform {
+    ModelTransform {
+        position: inst.position,
+        yaw: inst.yaw_deg * (std.f32.PI / 180.0f32),
+        scale: inst.scale,
+        tint: ui.Color { r: inst.tint.x, g: inst.tint.y, b: inst.tint.z, a: inst.tint.w },
+    }
+}
+
+/// Converts a light plan to the GPU light struct (degrees to radians here).
+pub fn scene_light_gpu(light: SceneLightPlan) -> GpuLight {
+    match light.light_type {
+        .Directional => gpu_light_directional(light.direction, light.color, light.intensity),
+        .Point => gpu_light_point(light.position, light.color, light.intensity, light.range),
+        .Spot => gpu_light_spot(
+            light.position, light.direction, light.color, light.intensity, light.range,
+            light.inner_angle_deg * (std.f32.PI / 180.0f32),
+            light.outer_angle_deg * (std.f32.PI / 180.0f32),
+        ),
+    }
+}
+
+/// Converts a halo plan to a billboard halo sprite.
+pub fn scene_halo_sprite(halo: SceneHaloPlan) -> FxSprite {
+    FxSprite {
+        position: halo.position,
+        half_size: halo.size,
+        rotation: 0.0f32,
+        color: halo.color,
+        alpha: halo.alpha,
+        shape: FX_SHAPE_HALO,
+        seed: halo.seed,
+        orientation: FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    }
+}
+
+/// Orthographic form of a camera plan.
+pub fn scene_camera_ortho(cam: SceneCameraPlan) -> OrthoCamera {
+    ortho_camera(cam.eye, cam.target, cam.up, cam.half_height, cam.near, cam.far)
+}
+
+/// Perspective form of a camera plan.
+pub fn scene_camera_perspective(cam: SceneCameraPlan) -> Camera {
+    Camera {
+        eye: cam.eye, target: cam.target, up: cam.up,
+        fov_y_rad: cam.fov_deg * (std.f32.PI / 180.0f32),
+        z_near: cam.near, z_far: cam.far,
+    }
+}
+
+/// Resolves a relative model path against the scene directory (forward
+/// slashes in the file; std.path.join handles the host separator).
+pub fn scene_resolve_path(base_dir: str, rel: str) -> str {
+    if base_dir.is_empty() { return rel.clone() }
+    std.path.join(base_dir, rel)
+}
+
+/// Model files declared by the scene, path resolved against base_dir.
+pub fn scene_models_files(scene: SceneDoc, base_dir: str) -> Vec<SceneModelFile> {
+    let out: Vec<SceneModelFile> = []
+    for f in scene_model_file_list(scene) {
+        out.push(SceneModelFile { alias: f.alias.clone(), path: scene_resolve_path(base_dir, f.path.clone()) })
+    }
+    out
+}
+
+/// Requests every declared scene model from the existing resource registry.
+/// Returns one handle per model; fails when the request channel is full.
+pub fn scene_models_request(scene: SceneDoc, base_dir: str, mut reg: ResourceRegistry, req: std.sync.Channel<ResourceRequest>) -> Result<Vec<SceneModelResource>, SceneError> {
+    let files = scene_models_files(scene, base_dir)
+    let out: Vec<SceneModelResource> = []
+    for f in files {
+        let rid = resource_request(mut reg, req, f.path.clone())
+        if rid == 0u64 {
+            return Result.Err { error: SceneError { file: "", line: 1u64, col: 1u64, kind: "resource", message: "resource request channel full", remedy: "poll the registry and retry the request next frame" } }
+        }
+        out.push(SceneModelResource { alias: f.alias.clone(), path: f.path.clone(), resource_id: rid })
+    }
+    return Result.Ok { value: out }
+}
+
+/// GPU model id of a handle once its registry entry is Active, else 0.
+pub fn scene_models_gpu_id(reg: ResourceRegistry, handle: SceneModelResource) -> u64 {
+    if resource_state(reg, handle.resource_id) == RES_ACTIVE {
+        return resource_model_id(reg, handle.resource_id)
+    }
+    0u64
+}
+
+/// Synchronous model load through resource_load_sync (tests, captures, CLI).
+/// Materializes every model; on failure frees what was already loaded.
+pub fn scene_load_models_sync(scene: SceneDoc, base_dir: str) -> Result<SceneLoadedModels, str> needs { GpuHost, std.sys.Fs } {
+    let files = scene_models_files(scene, base_dir)
+    let loaded = SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [] }
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let r = resource_load_sync(f.path.clone(), i + 1u64)
+        if r.err != RES_ERR_NONE {
+            scene_loaded_models_free(loaded)
+            return Result.Err { error: "model '${f.alias}' (${f.path}): ${r.message}" }
+        }
+        if r.model_id == 0u64 {
+            scene_loaded_models_free(loaded)
+            return Result.Err { error: "model '${f.alias}' (${f.path}): no GPU model id" }
+        }
+        if !gpu_model_materialize(r.model_id) {
+            let _ = gpu_free_model(r.model_id)
+            for t in r.tex_ids { if t != 0u64 { let _ = gpu_free_texture(t) } }
+            scene_loaded_models_free(loaded)
+            return Result.Err { error: "model '${f.alias}' (${f.path}): materialization refused (GPU error ${gpu_last_error()})" }
+        }
+        loaded.aliases.push(f.alias.clone())
+        loaded.paths.push(f.path.clone())
+        loaded.model_ids.push(r.model_id)
+        for t in r.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
+    }
+    Result.Ok { value: loaded }
+}
+
+/// GPU model id for a scene model alias, or None.
+pub fn scene_loaded_model_id(loaded: SceneLoadedModels, alias: str) -> Option<u64> {
+    for i in 0..loaded.aliases.len() {
+        if loaded.aliases[i] == alias { return Option.Some { value: loaded.model_ids[i] } }
+    }
+    Option.None
+}
+
+/// Frees GPU models and textures of a sync loaded set.
+pub fn scene_loaded_models_free(loaded: SceneLoadedModels) needs { GpuHost } {
+    for id in loaded.model_ids { if id != 0u64 { let _ = gpu_free_model(id) } }
+    for t in loaded.tex_ids { if t != 0u64 { let _ = gpu_free_texture(t) } }
+}
+
+/// Submits every planned static instance through the GPU instance pipeline.
+pub fn scene_submit_static(plan: SceneRuntimePlan, loaded: SceneLoadedModels) -> bool needs { GpuHost } {
+    let ok = true
+    for inst in plan.instances {
+        match scene_loaded_model_id(loaded, inst.model.clone()) {
+            .Some(mid) => {
+                let tr = scene_instance_transform(inst)
+                if !gpu_submit_static_instance(mid, model_matrix(tr), tr.tint) { ok = false }
+            },
+            .None => ok = false,
+        }
+    }
+    ok
+}

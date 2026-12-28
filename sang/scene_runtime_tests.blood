@@ -1,0 +1,169 @@
+namespace sang
+
+// Tests of sang::scene_runtime: plan resolution (groups, prefabs, transforms),
+// typed conversions and relative path resolution. Pure, no GPU.
+
+const PLAN_SAMPLE: str = "format 1
+
+model box {
+  path = \"models/box.glb\"
+}
+
+prefab pair {
+  instance low {
+    model = box
+    position = (1.0, 0.0, 0.0)
+  }
+  light lamp {
+    type = point
+    position = (2.0, 3.0, 0.0)
+    color = (1.0, 0.5, 0.25)
+    intensity = 5.0
+    range = 7.0
+  }
+  halo glow {
+    position = (2.0, 3.1, 0.0)
+    size = (0.5, 0.5)
+    color = (1.0, 1.0, 1.0)
+    alpha = 0.2
+  }
+}
+
+instance pair_a {
+  prefab = pair
+  position = (10.0, 0.0, 0.0)
+  yaw = 90.0
+}
+
+group moved {
+  position = (0.0, 1.0, 0.0)
+  yaw = 180.0
+  members = [pair_a]
+}
+
+light sun {
+  type = directional
+  direction = (-0.5, 0.8, 0.3)
+  color = (1.0, 1.0, 1.0)
+  intensity = 2.0
+}
+
+camera cam {
+  projection = ortho
+  eye = (0.0, 10.0, 10.0)
+  target = (0.0, 0.0, 0.0)
+  half_height = 5.0
+}
+
+marker start {
+  position = (0.0, 0.0, -3.0)
+  properties {
+    team = \"red\"
+  }
+}
+
+water pond {
+  min = (-1.0, -1.0)
+  size = (2.0, 2.0)
+  level = 0.2
+}
+
+basin bed {
+  min = (-1.0, -1.0)
+  size = (2.0, 2.0)
+  rim = 0.3
+}
+"
+
+fn plan_doc(text: str) -> SceneDoc {
+    let p = scene_parse(text)
+    match move p {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+}
+
+test "scene runtime: plan resolves groups, prefabs and transforms" {
+    let doc = plan_doc(PLAN_SAMPLE)
+    let pr = scene_plan(doc)
+    assert pr.is_ok()
+    let plan = match move pr {
+        .Ok(p) => p,
+        .Err(_) => { assert false; SceneRuntimePlan { ambient: scene_ambient_default(), world: scene_world_default(), models: [], cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [] } },
+    }
+    assert plan.instances.len() == 1u64
+    let inst = plan.instances[0u64].clone()
+    assert inst.id == "pair_a.low"
+    assert inst.model == "box"
+    // pair_a sits at x=10, grouped by moved (yaw 180 around origin, y+1);
+    // child low is at local x=1 rotated by pair_a yaw 90 -> world z=-1; group
+    // rotates 180 -> z=+1, x=-10, y=1.
+    assert std.f32.abs(inst.position.x + 10.0f32) < 0.001f32
+    assert std.f32.abs(inst.position.y - 1.0f32) < 0.001f32
+    assert std.f32.abs(inst.position.z - 1.0f32) < 0.001f32
+    assert std.f32.abs(inst.yaw_deg - 270.0f32) < 0.001f32
+    assert plan.lights.len() == 2u64
+    assert plan.halos.len() == 1u64
+    let lamp = plan.lights[0u64].clone()
+    assert lamp.id == "pair_a.lamp"
+    assert std.f32.abs(lamp.position.y - 4.0f32) < 0.001f32
+    let halo = plan.halos[0u64].clone()
+    assert halo.id == "pair_a.glow"
+    assert std.f32.abs(halo.position.y - 4.1f32) < 0.001f32
+    assert plan.cameras.len() == 1u64
+    assert plan.markers.len() == 1u64
+    assert plan.markers[0u64].id == "start"
+    assert plan.waters.len() == 1u64
+    assert plan.basins.len() == 1u64
+}
+
+test "scene runtime: plan fails on unknown references" {
+    let doc = plan_doc("format 1\n\ninstance a {\n  model = ghost\n  position = (0.0, 0.0, 0.0)\n}\n")
+    let pr = scene_plan(doc)
+    match move pr {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "reference" && e.remedy.contains("model"),
+    }
+}
+
+test "scene runtime: engine conversions and relative paths" {
+    let amb = scene_ambient_default()
+    assert amb.exposure == 1.0f32
+    let w = scene_world_default()
+    assert w.ground == 0.0f32
+    assert scene_resolve_path("", "assets/a.glb") == "assets/a.glb"
+    let joined = scene_resolve_path("scenes", "models/a.glb")
+    assert joined.contains("a.glb")
+    let inst = SceneInstancePlan {
+        id: "a", source_id: "a", model: "m", position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        yaw_deg: 90.0f32, scale: 2.0f32, clip: "", tint: math.Vec4.new(1.0f32, 0.5f32, 0.25f32, 1.0f32),
+    }
+    let tr = scene_instance_transform(inst)
+    assert std.f32.abs(tr.yaw - std.f32.PI * 0.5f32) < 0.0001f32
+    assert tr.scale == 2.0f32
+    assert tr.tint.g == 0.5f32
+    let light = SceneLightPlan {
+        id: "l", light_type: .Point, position: math.Vec3.ZERO, direction: math.Vec3.Y,
+        color: math.Vec3.new(1.0f32, 0.5f32, 0.25f32), intensity: 3.0f32, range: 5.0f32,
+        inner_angle_deg: 0.0f32, outer_angle_deg: 45.0f32, shadow: false,
+    }
+    let gl = scene_light_gpu(light)
+    assert gl.color_intensity.w == 3.0f32
+    assert gl.pos_range.w == 5.0f32
+    let halo = SceneHaloPlan {
+        id: "h", position: math.Vec3.ZERO, size: math.Vec2.new(0.5f32, 0.5f32),
+        color: math.Vec3.new(1.0f32, 1.0f32, 1.0f32), alpha: 0.2f32, seed: 1.0f32,
+    }
+    let sp = scene_halo_sprite(halo)
+    assert sp.shape == FX_SHAPE_HALO
+    assert sp.orientation == FX_ORIENT_BILLBOARD
+    let cam = SceneCameraPlan {
+        id: "c", projection: .Ortho, eye: math.Vec3.new(0.0f32, 10.0f32, 10.0f32),
+        target: math.Vec3.ZERO, up: math.Vec3.Y, half_height: 5.0f32, fov_deg: 60.0f32,
+        near: 0.1f32, far: 100.0f32,
+    }
+    let oc = scene_camera_ortho(cam.clone())
+    assert oc.half_height == 5.0f32
+    let pc = scene_camera_perspective(cam)
+    assert pc.fov_y_rad > 1.0f32
+}

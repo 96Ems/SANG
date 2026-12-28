@@ -1,0 +1,922 @@
+namespace sang
+
+// ============================================================================
+// sang::scene_check — scene validation and lint rules (docs/SCENES.md).
+// Pure schema checks plus real file checks (GLB existence, clips, triangle
+// counts, bounds) through std.sys.Fs. No GPU needed.
+// ============================================================================
+
+/// Result of a scene check: findings, counts and measured budgets.
+pub struct SceneCheckReport {
+    pub findings: Vec<SceneDiagnostic>
+    pub errors: u64
+    pub warnings: u64
+    pub exceptions_used: u64
+    pub triangles: u64
+    pub lights: u64
+}
+
+pub const SCENE_FIXTURE_RADIUS: f32 = 2.0f32
+pub const SCENE_GROUND_TOLERANCE: f32 = 0.05f32
+pub const SCENE_OVERLAP_TOLERANCE: f32 = 0.25f32
+
+struct SceneExceptionDef {
+    rule: str
+    target: str
+    reason: str
+    pos: ScenePos
+}
+
+struct SceneModelCheck {
+    alias: str
+    path: str
+    ok: bool
+    triangles: u64
+    clips: Vec<str>
+    has_bounds: bool
+    lo: math.Vec3
+    hi: math.Vec3
+}
+
+struct SceneAabbCheck {
+    id: str
+    source_id: str
+    lo: math.Vec3
+    hi: math.Vec3
+}
+
+fn scene_check_diag(line: u64, col: u64, rule: str, level: str, target: str, message: str, remedy: str) -> SceneDiagnostic {
+    SceneDiagnostic {
+        line: line, col: col, rule: rule.clone(), level: level.clone(), target: target.clone(),
+        message: message.clone(), remedy: remedy.clone(),
+    }
+}
+
+fn scene_check_diag_block(block: SceneBlock, rule: str, level: str, target: str, message: str, remedy: str) -> SceneDiagnostic {
+    scene_check_diag(block.pos.line, block.pos.col, rule, level, target, message, remedy)
+}
+
+fn scene_check_push(mut raw: Vec<SceneDiagnostic>, d: SceneDiagnostic) {
+    raw.push(d.clone())
+}
+
+fn scene_check_kind_of(scene: SceneDoc, id: str) -> Option<SceneKind> {
+    for b in scene.blocks {
+        if b.id == id && !b.id.is_empty() { return Option.Some { value: b.kind } }
+    }
+    Option.None
+}
+
+fn scene_check_prop_pos(block: SceneBlock, key: str) -> ScenePos {
+    let i = 0u64
+    while i < block.props.len() {
+        if block.props[i].key == key { return block.props[i].pos }
+        i += 1u64
+    }
+    block.pos
+}
+
+fn scene_check_value_ok(v: SceneValue, want: str) -> bool {
+    if want == "f32" {
+        return match v { .Float(_) => true, _ => false }
+    }
+    if want == "bool" {
+        return match v { .Bool(_) => true, _ => false }
+    }
+    if want == "text" {
+        return match v { .Text(_) => true, _ => false }
+    }
+    if want == "ident" {
+        return match v { .Ident(_) => true, _ => false }
+    }
+    if want == "vec2" {
+        return match v {
+            .Tuple(xs) => xs.len() == 2u64,
+            _ => false,
+        }
+    }
+    if want == "vec3" {
+        return match v {
+            .Tuple(xs) => xs.len() == 3u64,
+            _ => false,
+        }
+    }
+    if want == "tint" {
+        return match v {
+            .Tuple(xs) => xs.len() == 3u64 || xs.len() == 4u64,
+            _ => false,
+        }
+    }
+    if want == "idents" {
+        return match v {
+            .List(items) => {
+                for it in items {
+                    match it { .Ident(_) => (), _ => return false }
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+    false
+}
+
+fn scene_check_want_desc(want: str) -> str {
+    if want == "f32" { return "a number" }
+    if want == "bool" { return "true or false" }
+    if want == "text" { return "a quoted string" }
+    if want == "ident" { return "an identifier" }
+    if want == "vec2" { return "a 2-number tuple (x, z)" }
+    if want == "vec3" { return "a 3-number tuple (x, y, z)" }
+    if want == "tint" { return "a 3 or 4 number tuple" }
+    if want == "idents" { return "a list of identifiers [a, b]" }
+    "a valid value"
+}
+
+fn scene_check_key(mut raw: Vec<SceneDiagnostic>, block: SceneBlock, target: str, key: str, want: str, required: bool) {
+    let found = false
+    for p in block.props {
+        if p.key == key {
+            found = true
+            if !scene_check_value_ok(p.value.clone(), want) {
+                scene_check_push(mut raw, scene_check_diag(p.pos.line, p.pos.col, "invalid_property", "error", target, "property '${key}' must be ${scene_check_want_desc(want)}", "write ${key} = <${scene_check_want_desc(want)}>"))
+            }
+            return
+        }
+    }
+    if required && !found {
+        scene_check_push(mut raw, scene_check_diag_block(block, "invalid_property", "error", target, "missing required property '${key}'", "add '${key} = <${scene_check_want_desc(want)}>' to this block"))
+    }
+}
+
+fn scene_check_opt_key(mut raw: Vec<SceneDiagnostic>, block: SceneBlock, target: str, key: str, want: str) {
+    scene_check_key(mut raw, block, target, key, want, false)
+}
+
+fn scene_check_in_list(list: [str], key: str) -> bool {
+    for x in list {
+        if x == key { return true }
+    }
+    false
+}
+
+fn scene_check_allowed(mut raw: Vec<SceneDiagnostic>, block: SceneBlock, target: str, allowed: [str]) {
+    for p in block.props {
+        if !scene_check_in_list(allowed, p.key.clone()) {
+            let allowed_vec: Vec<str> = []
+            for a in allowed { allowed_vec.push(a.clone()) }
+            scene_check_push(mut raw, scene_check_diag(p.pos.line, p.pos.col, "invalid_property", "error", target, "unknown property '${p.key}' in ${scene_kind_name(block.kind)}", "remove '${p.key}' or use one of: ${std.text.join(allowed_vec, ", ")}"))
+        }
+    }
+}
+
+fn scene_check_properties_children(mut raw: Vec<SceneDiagnostic>, block: SceneBlock, target: str) {
+    let count = 0u64
+    for c in block.children {
+        if c.kind != .Properties {
+            scene_check_push(mut raw, scene_check_diag_block(c.clone(), "invalid_property", "error", target, "properties block cannot contain '${scene_kind_name(c.kind)}'", "only 'properties { ... }' blocks are allowed inside an entity"))
+        } else {
+            count += 1u64
+            if count > 1u64 {
+                scene_check_push(mut raw, scene_check_diag_block(c.clone(), "invalid_property", "error", target, "only one properties block is allowed per entity", "merge the properties blocks"))
+            }
+            if c.children.len() > 0u64 {
+                scene_check_push(mut raw, scene_check_diag_block(c.clone(), "invalid_property", "error", target, "properties block cannot contain blocks", "write only key = value lines inside properties"))
+            }
+        }
+    }
+}
+
+fn scene_check_finite_tuple(v: Option<Vec<f32>>) -> bool {
+    return v is .Some
+}
+
+fn scene_check_vec3_nonzero(v: math.Vec3) -> bool {
+    v.length() > 0.000001f32
+}
+
+fn scene_check_instance_block(mut raw: Vec<SceneDiagnostic>, scene: SceneDoc, block: SceneBlock, target: str, in_prefab: bool) {
+    scene_check_allowed(mut raw, block.clone(), target, ["model", "prefab", "position", "yaw", "scale", "clip", "tint"])
+    scene_check_opt_key(mut raw, block.clone(), target, "model", "ident")
+    scene_check_opt_key(mut raw, block.clone(), target, "prefab", "ident")
+    scene_check_opt_key(mut raw, block.clone(), target, "position", "vec3")
+    scene_check_opt_key(mut raw, block.clone(), target, "yaw", "f32")
+    scene_check_opt_key(mut raw, block.clone(), target, "scale", "f32")
+    scene_check_opt_key(mut raw, block.clone(), target, "clip", "text")
+    scene_check_opt_key(mut raw, block.clone(), target, "tint", "tint")
+    let model = scene_get_ident(block.clone(), "model")
+    let prefab = scene_get_ident(block.clone(), "prefab")
+    let has_model = model is .Some
+    let has_prefab = prefab is .Some
+    if has_model && has_prefab {
+        scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "instance has both model and prefab", "keep either model = <model id> or prefab = <prefab id>"))
+    } else if !has_model && !has_prefab {
+        scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "instance has neither model nor prefab", "add model = <model id> or prefab = <prefab id>"))
+    }
+    if in_prefab && has_prefab {
+        scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "prefab cannot contain a prefab instance", "use a model instance inside a prefab"))
+    }
+    if model is .Some(mid) {
+        match scene_check_kind_of(scene.clone(), mid) {
+            .Some(.Model) => {},
+            .Some(_) => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "'${mid}' is not a model", "reference a model declared with a 'model' block")),
+            .None => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "instance references unknown model '${mid}'", "declare 'model ${mid} { path = \"...\" }' or fix the id")),
+        }
+    }
+    if prefab is .Some(pid) {
+        match scene_check_kind_of(scene.clone(), pid) {
+            .Some(.Prefab) => {},
+            .Some(_) => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "'${pid}' is not a prefab", "reference a prefab declared with a 'prefab' block")),
+            .None => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "instance references unknown prefab '${pid}'", "declare 'prefab ${pid} { ... }' or fix the id")),
+        }
+        if scene_get_text(block.clone(), "clip") is .Some {
+            scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "prefab instance cannot set clip directly", "put clip on the prefab's model instance"))
+        }
+    }
+}
+
+fn scene_check_block_schema(mut raw: Vec<SceneDiagnostic>, scene: SceneDoc, block: SceneBlock, target: str, in_prefab: bool) {
+    match block.kind {
+        .Ambient => {
+            scene_check_allowed(mut raw, block.clone(), target, ["sky_color", "horizon_color", "ground_color", "env_intensity", "clear_color", "ambient_color", "ambient_intensity", "exposure", "wetness", "reflection_height", "reflections", "fog", "fog_color", "fog_density", "fog_near", "fog_far", "fog_height_base", "fog_height_scale", "shadows", "shadow_size", "bloom", "bloom_threshold", "bloom_knee", "bloom_intensity"])
+            for k in ["sky_color", "horizon_color", "ground_color", "clear_color", "ambient_color", "fog_color"] { scene_check_opt_key(mut raw, block.clone(), target, k, "vec3") }
+            for k in ["env_intensity", "ambient_intensity", "exposure", "wetness", "reflection_height", "reflections", "fog_density", "fog_near", "fog_far", "fog_height_base", "fog_height_scale", "shadow_size", "bloom_threshold", "bloom_knee", "bloom_intensity"] { scene_check_opt_key(mut raw, block.clone(), target, k, "f32") }
+            for k in ["fog", "shadows", "bloom"] { scene_check_opt_key(mut raw, block.clone(), target, k, "bool") }
+            if scene_get_f32(block.clone(), "exposure") is .Some(ev) { if ev <= 0.0f32 { scene_check_push(mut raw, scene_check_diag(scene_check_prop_pos(block.clone(), "exposure").line, scene_check_prop_pos(block.clone(), "exposure").col, "invalid_property", "error", target, "exposure must be positive", "use a value such as 1.0")) } }
+            if scene_get_f32(block.clone(), "shadow_size") is .Some(sv) {
+                if sv < 256.0f32 || sv > 4096.0f32 {
+                    scene_check_push(mut raw, scene_check_diag(scene_check_prop_pos(block.clone(), "shadow_size").line, scene_check_prop_pos(block.clone(), "shadow_size").col, "invalid_property", "error", target, "shadow_size must be between 256 and 4096", "use 1024 or 2048"))
+                }
+            }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .World => {
+            scene_check_allowed(mut raw, block.clone(), target, ["ground", "bounds_min", "bounds_max", "max_triangles", "max_lights"])
+            scene_check_opt_key(mut raw, block.clone(), target, "ground", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "bounds_min", "vec3")
+            scene_check_opt_key(mut raw, block.clone(), target, "bounds_max", "vec3")
+            scene_check_opt_key(mut raw, block.clone(), target, "max_triangles", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "max_lights", "f32")
+            if scene_get_vec3(block.clone(), "bounds_min") is .Some(lo) && scene_get_vec3(block.clone(), "bounds_max") is .Some(hi) {
+                if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z {
+                    scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "world bounds_min must be smaller than bounds_max on every axis", "write ordered corners"))
+                }
+            }
+            if scene_get_f32(block.clone(), "max_triangles") is .Some(mt) { if mt < 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "max_triangles cannot be negative", "use a positive budget or remove the key")) } }
+            if scene_get_f32(block.clone(), "max_lights") is .Some(ml) { if ml < 1.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "max_lights must be at least 1", "use a positive budget")) } }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Model => {
+            scene_check_allowed(mut raw, block.clone(), target, ["path"])
+            scene_check_key(mut raw, block.clone(), target, "path", "text", true)
+            if scene_get_text(block.clone(), "path") is .Some(p) {
+                let bad = p.is_empty() || p.starts_with("/") || p.starts_with("\\") || p.contains("\\") || (p.len() >= 2u64 && p.byte(1u64) == 58u8)
+                if p.is_empty() {
+                    scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "model path is empty", "write path = \"assets/models/name.glb\""))
+                } else if bad {
+                    scene_check_push(mut raw, scene_check_diag(scene_check_prop_pos(block.clone(), "path").line, scene_check_prop_pos(block.clone(), "path").col, "invalid_property", "error", target, "model path '${p}' must be relative with forward slashes", "write a path relative to the scene file, such as \"assets/models/name.glb\""))
+                }
+            }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Prefab => {
+            scene_check_allowed(mut raw, block.clone(), target, [])
+            let seen: Vec<str> = []
+            for c in block.children {
+                if c.kind == .Properties {
+                    scene_check_push(mut raw, scene_check_diag_block(c.clone(), "invalid_property", "error", target, "prefab cannot contain a properties block directly", "put properties inside a prefab child entity"))
+                    continue
+                }
+                match c.kind {
+                    .Instance | .Light | .Halo | .Marker | .Collider => {},
+                    _ => {
+                        scene_check_push(mut raw, scene_check_diag_block(c.clone(), "invalid_property", "error", target, "prefab cannot contain '${scene_kind_name(c.kind)}'", "prefabs contain model instances, lights, halos, markers and colliders"))
+                        continue
+                    },
+                }
+                if seen.contains(c.id) {
+                    scene_check_push(mut raw, scene_check_diag_block(c.clone(), "duplicate_id", "error", target, "duplicate id '${c.id}' inside prefab '${block.id}'", "rename one child"))
+                } else {
+                    seen.push(c.id.clone())
+                }
+                scene_check_block_schema(mut raw, scene.clone(), c.clone(), "${target}.${c.id}", true)
+            }
+        },
+        .Instance => {
+            scene_check_instance_block(mut raw, scene.clone(), block.clone(), target, in_prefab)
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Group => {
+            scene_check_allowed(mut raw, block.clone(), target, ["position", "yaw", "members"])
+            scene_check_opt_key(mut raw, block.clone(), target, "position", "vec3")
+            scene_check_opt_key(mut raw, block.clone(), target, "yaw", "f32")
+            scene_check_key(mut raw, block.clone(), target, "members", "idents", true)
+            if scene_get_idents(block.clone(), "members") is .Some(ms) {
+                for m in ms {
+                    match scene_check_kind_of(scene.clone(), m.clone()) {
+                        .Some(k) => {
+                            match k {
+                                .Instance | .Group | .Light | .Halo | .Marker | .Collider => {},
+                                _ => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "group member '${m}' cannot be a ${scene_kind_name(k)}", "groups transform instances, groups, lights, halos, markers and colliders")),
+                            }
+                        },
+                        .None => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "group member '${m}' does not exist", "use an existing entity id or remove it from members")),
+                    }
+                }
+            }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Light => {
+            scene_check_allowed(mut raw, block.clone(), target, ["type", "direction", "position", "color", "intensity", "range", "inner_angle", "outer_angle", "shadow"])
+            scene_check_key(mut raw, block.clone(), target, "type", "ident", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "direction", "vec3")
+            scene_check_opt_key(mut raw, block.clone(), target, "position", "vec3")
+            scene_check_key(mut raw, block.clone(), target, "color", "vec3", true)
+            scene_check_key(mut raw, block.clone(), target, "intensity", "f32", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "range", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "inner_angle", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "outer_angle", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "shadow", "bool")
+            let t_opt = scene_get_ident(block.clone(), "type")
+            if t_opt is .Some(t) {
+                if t != "directional" && t != "point" && t != "spot" {
+                    scene_check_push(mut raw, scene_check_diag(scene_check_prop_pos(block.clone(), "type").line, scene_check_prop_pos(block.clone(), "type").col, "invalid_property", "error", target, "unknown light type '${t}'", "use type = directional, point or spot"))
+                } else if t == "directional" {
+                    scene_check_key(mut raw, block.clone(), target, "direction", "vec3", true)
+                    if scene_get_vec3(block.clone(), "direction") is .Some(d) { if !scene_check_vec3_nonzero(d) { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "directional light direction is zero", "give a non-zero direction vector")) } }
+                } else if t == "point" {
+                    scene_check_key(mut raw, block.clone(), target, "position", "vec3", true)
+                    scene_check_key(mut raw, block.clone(), target, "range", "f32", true)
+                } else if t == "spot" {
+                    scene_check_key(mut raw, block.clone(), target, "position", "vec3", true)
+                    scene_check_key(mut raw, block.clone(), target, "direction", "vec3", true)
+                    scene_check_key(mut raw, block.clone(), target, "range", "f32", true)
+                    scene_check_key(mut raw, block.clone(), target, "inner_angle", "f32", true)
+                    scene_check_key(mut raw, block.clone(), target, "outer_angle", "f32", true)
+                    if scene_get_vec3(block.clone(), "direction") is .Some(d) { if !scene_check_vec3_nonzero(d) { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "spot light direction is zero", "give a non-zero direction vector")) } }
+                    if scene_get_f32(block.clone(), "inner_angle") is .Some(a) && scene_get_f32(block.clone(), "outer_angle") is .Some(b) {
+                        if a < 0.0f32 || b <= 0.0f32 || a > b || b > 90.0f32 {
+                            scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "spot angles must satisfy 0 <= inner <= outer <= 90 degrees", "use inner_angle = 12.0 and outer_angle = 40.0 for a narrow cone"))
+                        }
+                    }
+                }
+            }
+            if scene_get_f32(block.clone(), "intensity") is .Some(iv) { if iv < 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "light intensity cannot be negative", "use a positive intensity")) } }
+            if scene_get_f32(block.clone(), "range") is .Some(rv) { if rv <= 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "light range must be positive", "use a positive range in meters")) } }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Camera => {
+            scene_check_allowed(mut raw, block.clone(), target, ["projection", "eye", "target", "up", "half_height", "fov", "near", "far"])
+            scene_check_opt_key(mut raw, block.clone(), target, "projection", "ident")
+            scene_check_key(mut raw, block.clone(), target, "eye", "vec3", true)
+            scene_check_key(mut raw, block.clone(), target, "target", "vec3", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "up", "vec3")
+            scene_check_opt_key(mut raw, block.clone(), target, "half_height", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "fov", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "near", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "far", "f32")
+            let proj = scene_get_ident(block.clone(), "projection") ?? "ortho"
+            if proj != "ortho" && proj != "perspective" {
+                scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "unknown camera projection '${proj}'", "use projection = ortho or perspective"))
+            } else if proj == "ortho" {
+                scene_check_key(mut raw, block.clone(), target, "half_height", "f32", true)
+            } else {
+                scene_check_key(mut raw, block.clone(), target, "fov", "f32", true)
+            }
+            if scene_get_f32(block.clone(), "half_height") is .Some(hh) { if hh <= 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "camera half_height must be positive", "use a positive half height in meters")) } }
+            if scene_get_f32(block.clone(), "fov") is .Some(fv) { if fv <= 0.0f32 || fv >= 180.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "camera fov must be between 0 and 180 degrees", "use a value such as 60.0")) } }
+            if scene_get_f32(block.clone(), "near") is .Some(nv) && scene_get_f32(block.clone(), "far") is .Some(fv) {
+                if nv <= 0.0f32 || fv <= nv { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "camera near/far must satisfy 0 < near < far", "use near = 0.1 and far = 1000.0")) }
+            }
+            if scene_get_vec3(block.clone(), "eye") is .Some(e) && scene_get_vec3(block.clone(), "target") is .Some(t) {
+                if e.sub(t).length() <= 0.000001f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "camera eye equals target", "move the eye away from the target")) }
+            }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Collider => {
+            scene_check_allowed(mut raw, block.clone(), target, ["shape", "position", "size", "radius", "height", "yaw", "solid"])
+            scene_check_key(mut raw, block.clone(), target, "shape", "ident", true)
+            scene_check_key(mut raw, block.clone(), target, "position", "vec3", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "size", "vec3")
+            scene_check_opt_key(mut raw, block.clone(), target, "radius", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "height", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "yaw", "f32")
+            scene_check_opt_key(mut raw, block.clone(), target, "solid", "bool")
+            let shape = scene_get_ident(block.clone(), "shape") ?? "box"
+            if shape != "box" && shape != "sphere" && shape != "capsule" {
+                scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "unknown collider shape '${shape}'", "use shape = box, sphere or capsule"))
+            } else if shape == "box" {
+                scene_check_key(mut raw, block.clone(), target, "size", "vec3", true)
+                if scene_get_vec3(block.clone(), "size") is .Some(s) { if s.x <= 0.0f32 || s.y <= 0.0f32 || s.z <= 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "collider size must be positive on every axis", "use positive width, height and depth")) } }
+            } else if shape == "sphere" {
+                scene_check_key(mut raw, block.clone(), target, "radius", "f32", true)
+            } else {
+                scene_check_key(mut raw, block.clone(), target, "radius", "f32", true)
+                scene_check_key(mut raw, block.clone(), target, "height", "f32", true)
+            }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Marker => {
+            scene_check_allowed(mut raw, block.clone(), target, ["position", "yaw"])
+            scene_check_key(mut raw, block.clone(), target, "position", "vec3", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "yaw", "f32")
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Water => {
+            scene_check_allowed(mut raw, block.clone(), target, ["min", "size", "level", "basin"])
+            scene_check_key(mut raw, block.clone(), target, "min", "vec2", true)
+            scene_check_key(mut raw, block.clone(), target, "size", "vec2", true)
+            scene_check_key(mut raw, block.clone(), target, "level", "f32", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "basin", "ident")
+            if scene_get_vec2(block.clone(), "size") is .Some(s) { if s.x <= 0.0f32 || s.y <= 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "water size must be positive", "use positive width and depth")) } }
+            if scene_get_ident(block.clone(), "basin") is .Some(bid) {
+                match scene_check_kind_of(scene.clone(), bid) {
+                    .Some(.Basin) => {},
+                    .Some(_) => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "water basin '${bid}' is not a basin", "reference a basin block")),
+                    .None => scene_check_push(mut raw, scene_check_diag_block(block.clone(), "unknown_reference", "error", target, "water references unknown basin '${bid}'", "declare 'basin ${bid} { ... }' or remove basin")),
+                }
+            }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Basin => {
+            scene_check_allowed(mut raw, block.clone(), target, ["min", "size", "rim", "floor"])
+            scene_check_key(mut raw, block.clone(), target, "min", "vec2", true)
+            scene_check_key(mut raw, block.clone(), target, "size", "vec2", true)
+            scene_check_key(mut raw, block.clone(), target, "rim", "f32", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "floor", "f32")
+            if scene_get_vec2(block.clone(), "size") is .Some(s) { if s.x <= 0.0f32 || s.y <= 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "basin size must be positive", "use positive width and depth")) } }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Halo => {
+            scene_check_allowed(mut raw, block.clone(), target, ["position", "size", "color", "alpha", "seed"])
+            scene_check_key(mut raw, block.clone(), target, "position", "vec3", true)
+            scene_check_key(mut raw, block.clone(), target, "size", "vec2", true)
+            scene_check_key(mut raw, block.clone(), target, "color", "vec3", true)
+            scene_check_key(mut raw, block.clone(), target, "alpha", "f32", true)
+            scene_check_opt_key(mut raw, block.clone(), target, "seed", "f32")
+            if scene_get_vec2(block.clone(), "size") is .Some(s) { if s.x <= 0.0f32 || s.y <= 0.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "halo size must be positive", "use positive half extents")) } }
+            if scene_get_f32(block.clone(), "alpha") is .Some(av) { if av < 0.0f32 || av > 1.0f32 { scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "halo alpha must be between 0 and 1", "use a value in [0, 1]")) } }
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Exception => {
+            scene_check_allowed(mut raw, block.clone(), target, ["rule", "target", "reason"])
+            scene_check_key(mut raw, block.clone(), target, "rule", "ident", true)
+            scene_check_key(mut raw, block.clone(), target, "target", "ident", true)
+            scene_check_key(mut raw, block.clone(), target, "reason", "text", true)
+            scene_check_properties_children(mut raw, block, target)
+        },
+        .Properties => {
+            if block.children.len() > 0u64 {
+                scene_check_push(mut raw, scene_check_diag_block(block.clone(), "invalid_property", "error", target, "properties block cannot contain blocks", "write only key = value lines inside properties"))
+            }
+        },
+    }
+}
+
+fn scene_check_rule_known(rule: str) -> bool {
+    return rule == "format_version" || rule == "duplicate_id" || rule == "unknown_reference" || rule == "model_missing" || rule == "model_invalid" || rule == "clip_missing" || rule == "invalid_property" || rule == "invalid_exception" || rule == "water_unretained" || rule == "halo_without_light" || rule == "floating_object" || rule == "sunk_object" || rule == "overlap" || rule == "light_without_fixture" || rule == "suspicious_scale" || rule == "outside_world" || rule == "triangle_budget" || rule == "light_budget"
+}
+
+fn scene_check_collect_groups(mut raw: Vec<SceneDiagnostic>, scene: SceneDoc) {
+    let owners: Vec<(str, str)> = []
+    for b in scene.blocks {
+        if b.kind == .Group {
+            if scene_get_idents(b.clone(), "members") is .Some(ms) {
+                for m in ms {
+                    let already = false
+                    for pair in owners {
+                        if pair.0 == m { already = true }
+                    }
+                    if already {
+                        scene_check_push(mut raw, scene_check_diag_block(b.clone(), "invalid_property", "error", b.id.clone(), "group member '${m}' already belongs to another group", "an entity belongs to at most one group; nest the groups instead"))
+                    } else {
+                        owners.push((m.clone(), b.id.clone()))
+                    }
+                }
+            }
+        }
+    }
+    // Cycle detection: follow parent group owners at most N steps.
+    let limit = scene.blocks.len() + 2u64
+    for b in scene.blocks {
+        if b.kind == .Group {
+            let mut_id = b.id.clone()
+            let steps = 0u64
+            while steps <= limit {
+                let parent = ""
+                for pair in owners {
+                    if pair.0 == mut_id { parent = pair.1.clone() }
+                }
+                if parent.is_empty() { break }
+                mut_id = parent
+                if mut_id == b.id {
+                    scene_check_push(mut raw, scene_check_diag_block(b.clone(), "invalid_property", "error", b.id.clone(), "group membership forms a cycle through '${b.id}'", "make groups a tree, not a cycle"))
+                    break
+                }
+                steps += 1u64
+            }
+        }
+    }
+}
+
+fn scene_check_models(mut raw: Vec<SceneDiagnostic>, scene: SceneDoc, base_dir: str) -> Vec<SceneModelCheck> needs { std.sys.Fs } {
+    let out: Vec<SceneModelCheck> = []
+    for b in scene.blocks {
+        if b.kind == .Model {
+            let rel = scene_get_text(b.clone(), "path") ?? ""
+            let path = scene_resolve_path(base_dir, rel.clone())
+            let rec = SceneModelCheck {
+                alias: b.id.clone(), path: path.clone(), ok: false, triangles: 0u64, clips: [],
+                has_bounds: false, lo: math.Vec3.ZERO, hi: math.Vec3.ZERO,
+            }
+            if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") || rel.contains("\\") {
+                out.push(move rec)
+                continue
+            }
+            let path_exists = std.sys.Fs.exists(path.clone()) ?? false
+            if !path_exists {
+                scene_check_push(mut raw, scene_check_diag_block(b.clone(), "model_missing", "error", b.id.clone(), "model file '${rel}' not found (resolved to '${path}')", "put the file there or fix the relative path from the scene file"))
+                out.push(move rec)
+                continue
+            }
+            let file_res: Result<GlbFile, GlbError> = try { Result.Ok { value: glb_load_file(path.clone())? } } catch { e => Result.Err { error: e } }
+            match move file_res {
+                .Err(e) => {
+                    scene_check_push(mut raw, scene_check_diag_block(b.clone(), "model_invalid", "error", b.id.clone(), "model file '${rel}' cannot be read: ${glb_error_message(e)}", "export a valid glTF 2.0 binary (.glb) from the asset pipeline"))
+                    out.push(move rec)
+                },
+                .Ok(file) => {
+                    let info_res: Result<GlbInfo, GlbError> = try { Result.Ok { value: glb_info(file)? } } catch { e => Result.Err { error: e } }
+                    let info = match move info_res {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            scene_check_push(mut raw, scene_check_diag_block(b.clone(), "model_invalid", "error", b.id.clone(), "model file '${rel}' has invalid metadata: ${glb_error_message(e)}", "export a valid glTF 2.0 binary (.glb)"))
+                            out.push(move rec)
+                            continue
+                        },
+                    }
+                    let clips: Vec<str> = []
+                    let clip_res: Result<Vec<GlbClipInfo>, GlbError> = try { Result.Ok { value: glb_clip_infos(file.clone())? } } catch { e => Result.Err { error: e } }
+                    match move clip_res {
+                        .Ok(cs) => {
+                            for ci in cs { clips.push(ci.name.clone()) }
+                        },
+                        .Err(_) => {},
+                    }
+                    let lo = math.Vec3.ZERO
+                    let hi = math.Vec3.ZERO
+                    let has_bounds = false
+                    let tri_count = info.triangle_count
+                    if info.skin_count > 0u64 {
+                        let rig_res: Result<GlbRiggedScene, GlbError> = try { Result.Ok { value: glb_load_rigged_scene_file(path.clone())? } } catch { e => Result.Err { error: e } }
+                        match move rig_res {
+                            .Ok(rs) => {
+                                tri_count = rs.info.triangle_count
+                                let first = true
+                                let mn = math.Vec3.ZERO
+                                let mx = math.Vec3.ZERO
+                                for prim in rs.primitives {
+                                    for p in prim.positions {
+                                        if first { mn = p; mx = p; first = false } else {
+                                            mn = math.Vec3.new(std.num.min<f32>(mn.x, p.x), std.num.min<f32>(mn.y, p.y), std.num.min<f32>(mn.z, p.z))
+                                            mx = math.Vec3.new(std.num.max<f32>(mx.x, p.x), std.num.max<f32>(mx.y, p.y), std.num.max<f32>(mx.z, p.z))
+                                        }
+                                    }
+                                }
+                                if !first { lo = mn; hi = mx; has_bounds = true }
+                            },
+                            .Err(_) => {},
+                        }
+                    } else {
+                        let st_res: Result<GlbStaticScene, GlbError> = try { Result.Ok { value: glb_load_scene_file(path.clone())? } } catch { e => Result.Err { error: e } }
+                        match move st_res {
+                            .Ok(st) => {
+                                tri_count = st.info.triangle_count
+                                let bnd_res: Result<(math.Vec3, math.Vec3), GlbError> = try { Result.Ok { value: glb_scene_bounds(st)? } } catch { e => Result.Err { error: e } }
+                                match move bnd_res {
+                                    .Ok(pair) => { lo = pair.0; hi = pair.1; has_bounds = true },
+                                    .Err(_) => {},
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                    out.push(SceneModelCheck { alias: b.id.clone(), path: path.clone(), ok: true, triangles: tri_count, clips: clips, has_bounds: has_bounds, lo: lo, hi: hi })
+                },
+            }
+        }
+    }
+    out
+}
+
+fn scene_check_model_find(models: [SceneModelCheck], alias: str) -> Option<SceneModelCheck> {
+    for m in models {
+        if m.alias == alias { return Option.Some { value: m.clone() } }
+    }
+    Option.None
+}
+
+fn scene_check_clip_exists(clips: [str], name: str) -> bool {
+    for c in clips {
+        if c == name { return true }
+    }
+    for c in clips {
+        let bar = 0u64
+        let i = 0u64
+        while i < c.len() {
+            if c.byte(i) == 124u8 { bar = i + 1u64 }
+            i += 1u64
+        }
+        if bar > 0u64 && c[bar..c.len()] == name { return true }
+    }
+    false
+}
+
+fn scene_check_clips(mut raw: Vec<SceneDiagnostic>, scene: SceneDoc, models: [SceneModelCheck]) {
+    for b in scene.blocks {
+        if b.kind == .Instance {
+            let clip = scene_get_text(b.clone(), "clip") ?? ""
+            let model = scene_get_ident(b.clone(), "model") ?? ""
+            if !clip.is_empty() && !model.is_empty() {
+                match scene_check_model_find(models, model.clone()) {
+                    .Some(m) => {
+                        if m.ok && !scene_check_clip_exists(m.clips.view_of(), clip.clone()) {
+                            let pos = scene_check_prop_pos(b.clone(), "clip")
+                            let list = if m.clips.len() == 0u64 { "this model has no clips" } else { "available clips: ${std.text.join(m.clips, ", ")}" }
+                            scene_check_push(mut raw, scene_check_diag(pos.line, pos.col, "clip_missing", "error", b.id.clone(), "model '${model}' has no clip '${clip}' (${list})", "use an existing clip name or remove clip"))
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        } else if b.kind == .Prefab {
+            for c in b.children {
+                if c.kind == .Instance {
+                    let clip = scene_get_text(c.clone(), "clip") ?? ""
+                    let model = scene_get_ident(c.clone(), "model") ?? ""
+                    if !clip.is_empty() && !model.is_empty() {
+                        match scene_check_model_find(models, model.clone()) {
+                            .Some(m) => {
+                                if m.ok && !scene_check_clip_exists(m.clips.view_of(), clip.clone()) {
+                                    let pos = scene_check_prop_pos(c.clone(), "clip")
+                                    let list = if m.clips.len() == 0u64 { "this model has no clips" } else { "available clips: ${std.text.join(m.clips, ", ")}" }
+                                    scene_check_push(mut raw, scene_check_diag(pos.line, pos.col, "clip_missing", "error", "${b.id}.${c.id}", "model '${model}' has no clip '${clip}' (${list})", "use an existing clip name or remove clip"))
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scene_check_model_triangles(models: [SceneModelCheck], alias: str) -> u64 {
+    match scene_check_model_find(models, alias) {
+        .Some(m) => m.triangles,
+        .None => 0u64,
+    }
+}
+
+fn scene_check_aabb(inst: SceneInstancePlan, m: SceneModelCheck) -> SceneAabbCheck {
+    let tr = scene_instance_transform(inst.clone())
+    let xs: [f32; 2] = [m.lo.x, m.hi.x]
+    let ys: [f32; 2] = [m.lo.y, m.hi.y]
+    let zs: [f32; 2] = [m.lo.z, m.hi.z]
+    let first = true
+    let lo = math.Vec3.ZERO
+    let hi = math.Vec3.ZERO
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let p = transform_point(tr, math.Vec3.new(x, y, z))
+                if first { lo = p; hi = p; first = false } else {
+                    lo = math.Vec3.new(std.num.min<f32>(lo.x, p.x), std.num.min<f32>(lo.y, p.y), std.num.min<f32>(lo.z, p.z))
+                    hi = math.Vec3.new(std.num.max<f32>(hi.x, p.x), std.num.max<f32>(hi.y, p.y), std.num.max<f32>(hi.z, p.z))
+                }
+            }
+        }
+    }
+    SceneAabbCheck { id: inst.id.clone(), source_id: inst.source_id.clone(), lo: lo, hi: hi }
+}
+
+fn scene_check_source_block(scene: SceneDoc, id: str, fallback_kind: SceneKind) -> SceneBlock {
+    match scene_find(scene.clone(), id.clone()) {
+        .Some(b) => return b,
+        .None => {},
+    }
+    let i = 0u64
+    while i < id.len() {
+        if id.byte(i) == 46u8 {
+            let prefix = id[0u64..i].clone()
+            match scene_find(scene, prefix) {
+                .Some(b) => return b,
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    scene_block_new(fallback_kind, id.clone())
+}
+
+fn scene_check_rules(mut raw: Vec<SceneDiagnostic>, scene: SceneDoc, raw_models: [SceneModelCheck]) -> (u64, u64) {
+    let plan_res = scene_plan(scene)
+    let plan = match move plan_res {
+        .Ok(p) => p,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let models = raw_models
+    // Unplaced model count / budgets.
+    let triangles = 0u64
+    for inst in plan.instances {
+        triangles += scene_check_model_triangles(models, inst.model.clone())
+    }
+    if triangles > plan.world.max_triangles {
+        scene_check_push(mut raw, scene_check_diag(1u64, 1u64, "triangle_budget", "warning", "scene", "scene uses ${triangles} triangles, above the budget of ${plan.world.max_triangles}", "reduce instances, use lighter models, or raise world.max_triangles"))
+    }
+    let light_count = plan.lights.len()
+    if light_count > plan.world.max_lights {
+        scene_check_push(mut raw, scene_check_diag(1u64, 1u64, "light_budget", "warning", "scene", "scene stages ${light_count} lights, above the budget of ${plan.world.max_lights}", "remove lights, merge them, or raise world.max_lights"))
+    }
+
+    // Placement checks per instance.
+    let aabbs: Vec<SceneAabbCheck> = []
+    for inst in plan.instances {
+        let m_opt = scene_check_model_find(models, inst.model.clone())
+        let m = match move m_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if inst.scale <= 0.0f32 || inst.scale < 0.1f32 || inst.scale > 10.0f32 {
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), inst.source_id.clone(), .Instance), "suspicious_scale", "warning", inst.id.clone(), "instance '${inst.id}' has suspicious scale ${inst.scale}", "use a scale near 1.0; edit the model instead of extreme scaling"))
+        }
+        let p = inst.position
+        let out_world = p.x < plan.world.bounds_min.x || p.y < plan.world.bounds_min.y || p.z < plan.world.bounds_min.z || p.x > plan.world.bounds_max.x || p.y > plan.world.bounds_max.y || p.z > plan.world.bounds_max.z
+        if out_world {
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), inst.source_id.clone(), .Instance), "outside_world", "warning", inst.id.clone(), "instance '${inst.id}' at (${p.x}, ${p.y}, ${p.z}) is outside the world bounds", "move it inside world.bounds_min/bounds_max or add a motivated exception"))
+        }
+        if !m.ok || !m.has_bounds { continue }
+        let box = scene_check_aabb(inst.clone(), m.clone())
+        aabbs.push(box.clone())
+        let ground = plan.world.ground
+        if box.lo.y > ground + SCENE_GROUND_TOLERANCE {
+            let d = box.lo.y - ground
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), inst.source_id.clone(), .Instance), "floating_object", "warning", inst.id.clone(), "instance '${inst.id}' floats ${d} m above the ground (lowest point y=${box.lo.y}, ground=${ground})", "lower the instance by ${d} m or set world.ground"))
+        } else if box.lo.y < ground - SCENE_GROUND_TOLERANCE {
+            let d = ground - box.lo.y
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), inst.source_id.clone(), .Instance), "sunk_object", "warning", inst.id.clone(), "instance '${inst.id}' sinks ${d} m below the ground (lowest point y=${box.lo.y}, ground=${ground})", "raise the instance by ${d} m or set world.ground"))
+        }
+    }
+    // Pairwise overlaps with a tolerance so touching props do not alert.
+    for i in 0..aabbs.len() {
+        for j in i + 1u64..aabbs.len() {
+            let a = aabbs[i].clone()
+            let b = aabbs[j].clone()
+            let ox = std.num.min<f32>(a.hi.x, b.hi.x) - std.num.max<f32>(a.lo.x, b.lo.x)
+            let oy = std.num.min<f32>(a.hi.y, b.hi.y) - std.num.max<f32>(a.lo.y, b.lo.y)
+            let oz = std.num.min<f32>(a.hi.z, b.hi.z) - std.num.max<f32>(a.lo.z, b.lo.z)
+            if ox > SCENE_OVERLAP_TOLERANCE && oy > SCENE_OVERLAP_TOLERANCE && oz > SCENE_OVERLAP_TOLERANCE {
+                scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), b.source_id.clone(), .Instance), "overlap", "warning", b.id.clone(), "instance '${b.id}' overlaps '${a.id}' (${ox} x ${oy} x ${oz} m)", "move one apart, or add an exception with a reason if the contact is intended"))
+            }
+        }
+    }
+    // Halo / fixture proximity (point/spot lights need a glow; halos need a light).
+    for h in plan.halos {
+        let missing = true
+        for l in plan.lights {
+            if l.light_type == .Directional { continue }
+            let d = h.position.sub(l.position).length()
+            if d <= SCENE_FIXTURE_RADIUS { missing = false }
+        }
+        if missing {
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), h.id.clone(), .Halo), "halo_without_light", "error", h.id.clone(), "halo '${h.id}' has no light within ${SCENE_FIXTURE_RADIUS} m", "place a point or spot light near the halo, remove the halo, or add an exception"))
+        }
+    }
+    for l in plan.lights {
+        if l.light_type == .Directional { continue }
+        let missing = true
+        for h in plan.halos {
+            if h.position.sub(l.position).length() <= SCENE_FIXTURE_RADIUS { missing = false }
+        }
+        if missing {
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), l.id.clone(), .Light), "light_without_fixture", "warning", l.id.clone(), "light '${l.id}' has no halo within ${SCENE_FIXTURE_RADIUS} m", "add a halo at the fixture, or add an exception for an invisible light"))
+        }
+    }
+    // Water retention.
+    for w in plan.waters {
+        if w.level <= plan.world.ground + 0.001f32 { continue }
+        let retained = false
+        for b in plan.basins {
+            if !w.basin.is_empty() && b.id != w.basin { continue }
+            let covers = b.min.x <= w.min.x + 0.001f32 && b.min.y <= w.min.y + 0.001f32 && b.min.x + b.size.x >= w.min.x + w.size.x - 0.001f32 && b.min.y + b.size.y >= w.min.y + w.size.y - 0.001f32
+            if covers && b.rim >= w.level - 0.001f32 { retained = true }
+        }
+        if !retained {
+            scene_check_push(mut raw, scene_check_diag_block(scene_check_source_block(scene.clone(), w.id.clone(), .Water), "water_unretained", "error", w.id.clone(), "water '${w.id}' level ${w.level} is above ground ${plan.world.ground} without a basin whose rim reaches ${w.level}", "lower level to the ground, add/raise a basin covering the footprint, or set basin = <id>"))
+        }
+    }
+    (triangles, light_count)
+}
+
+fn scene_check_exception_matches(exc: SceneExceptionDef, d: SceneDiagnostic) -> bool {
+    if exc.rule != d.rule { return false }
+    if exc.target == "scene" { return d.target == "scene" }
+    if exc.target == d.target { return true }
+    let prefix = "${exc.target}."
+    if d.target.starts_with(prefix) { return true }
+    false
+}
+
+/// Validates a scene and runs every check rule. base_dir is the directory of
+/// the scene file ("" for the current directory); model paths are resolved
+/// against it. Never requires a GPU.
+pub fn scene_check(scene: SceneDoc, base_dir: str) -> SceneCheckReport needs { std.sys.Fs } {
+    let raw: Vec<SceneDiagnostic> = []
+    let ids: Vec<str> = []
+    let model_blocks: Vec<SceneBlock> = []
+    let prefab_blocks: Vec<SceneBlock> = []
+    let ambient_seen = 0u64
+    let world_seen = 0u64
+    let exception_blocks: Vec<SceneBlock> = []
+    for b in scene.blocks {
+        let blk = b.clone()
+        match blk.kind {
+            .Ambient => {
+                ambient_seen += 1u64
+                if ambient_seen > 1u64 { scene_check_push(mut raw, scene_check_diag_block(blk.clone(), "invalid_property", "error", "scene", "only one ambient block is allowed", "merge the ambient blocks")) }
+            },
+            .World => {
+                world_seen += 1u64
+                if world_seen > 1u64 { scene_check_push(mut raw, scene_check_diag_block(blk.clone(), "invalid_property", "error", "scene", "only one world block is allowed", "merge the world blocks")) }
+            },
+            .Model => model_blocks.push(blk.clone()),
+            .Prefab => prefab_blocks.push(blk.clone()),
+            .Exception => exception_blocks.push(blk.clone()),
+            .Properties => scene_check_push(mut raw, scene_check_diag_block(blk.clone(), "invalid_property", "error", "scene", "'properties' block outside an entity", "nest properties inside an entity block")),
+            _ => {},
+        }
+        if !blk.id.is_empty() {
+            if ids.contains(blk.id) {
+                scene_check_push(mut raw, scene_check_diag_block(blk.clone(), "duplicate_id", "error", blk.id.clone(), "duplicate id '${blk.id}'", "choose a unique id; ids share one namespace across models, prefabs and entities"))
+            } else {
+                ids.push(blk.id.clone())
+            }
+        }
+    }
+    // Schema validation in file order.
+    for b in scene.blocks {
+        if b.kind != .Exception {
+            scene_check_block_schema(mut raw, scene.clone(), b.clone(), b.id.clone(), false)
+        } else {
+            scene_check_block_schema(mut raw, scene.clone(), b.clone(), b.id.clone(), false)
+        }
+    }
+    scene_check_collect_groups(mut raw, scene.clone());
+    // Exceptions: valid ones suppress matching findings; bad ones are findings.
+    let exceptions: Vec<SceneExceptionDef> = []
+    for eb in exception_blocks {
+        let rule = scene_get_ident(eb.clone(), "rule") ?? ""
+        let target = scene_get_ident(eb.clone(), "target") ?? ""
+        let reason = scene_get_text(eb.clone(), "reason") ?? ""
+        if rule.is_empty() || target.is_empty() || reason.trim().is_empty() {
+            scene_check_push(mut raw, scene_check_diag_block(eb.clone(), "invalid_exception", "error", eb.id.clone(), "exception '${eb.id}' needs rule, target and a non-empty reason", "write rule = <rule>; target = <id>|scene; reason = \"why this is intended\""))
+            continue
+        }
+        if !scene_check_rule_known(rule.clone()) {
+            scene_check_push(mut raw, scene_check_diag_block(eb.clone(), "invalid_exception", "error", eb.id.clone(), "exception '${eb.id}' names unknown rule '${rule}'", "use a documented rule name from docs/SCENES.md"))
+            continue
+        }
+        if target != "scene" && !ids.contains(target.clone()) {
+            scene_check_push(mut raw, scene_check_diag_block(eb.clone(), "invalid_exception", "error", eb.id.clone(), "exception '${eb.id}' targets unknown id '${target}'", "use an entity id declared in this scene, or scene for scene-wide rules"))
+            continue
+        }
+        exceptions.push(SceneExceptionDef { rule: rule.clone(), target: target.clone(), reason: reason.clone(), pos: eb.pos })
+    }
+    // Model files, clips, placement rules.
+    let models = scene_check_models(mut raw, scene.clone(), base_dir);
+    scene_check_clips(mut raw, scene.clone(), models.view_of());
+    let counts = scene_check_rules(mut raw, scene.clone(), models.view_of());
+    // Filter through exceptions and count.
+    let findings: Vec<SceneDiagnostic> = []
+    let errors = 0u64
+    let warnings = 0u64
+    let used = 0u64
+    for d in raw {
+        let suppressed = false
+        for exc in exceptions {
+            if scene_check_exception_matches(exc.clone(), d.clone()) { suppressed = true }
+        }
+        if suppressed {
+            used += 1u64
+        } else {
+            if d.level == "error" { errors += 1u64 } else if d.level == "warning" { warnings += 1u64 }
+            findings.push(d.clone())
+        }
+    }
+    SceneCheckReport { findings: move findings, errors: errors, warnings: warnings, exceptions_used: used, triangles: counts.0, lights: counts.1 }
+}
+
+fn scene_check_clip_count_dummy() -> u64 {
+    0u64
+}
