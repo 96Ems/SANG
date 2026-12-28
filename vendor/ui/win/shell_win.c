@@ -298,6 +298,12 @@ typedef struct WinShell {
     HCURSOR           hcursor;
     uint32_t          last_mods;
     uint16_t          pending_high_surrogate;
+    // Lot 5 fix: layout character each key produced at press (0 = none), remembered so the
+    // release EV_KEY_UP carries the same identity even if Shift changed in between (Linux
+    // host contract); and the scan codes of named keys currently down, so WM_CHAR never
+    // double-emits text for them (a named key is one EV_KEY, nothing else).
+    int32_t           key_press_char[256];
+    uint64_t          named_scan_bits[8];
     char              title[256];
 
     // DirectComposition & D3D12
@@ -501,6 +507,14 @@ static void inbox_drop_resize_locked(WinShell *s) {
 }
 
 static bool push_event_shell(WinShell *s, HostEvent ev) {
+    // Lot 5 runner proof: UI_WIN_LOG_EVENTS=1 journals every HostEvent the shell emits
+    // (kind/mods/a/b) so input injected with SendInput can be verified in the log.
+    static int log_events = -1;
+    if (log_events < 0) log_events = getenv("UI_WIN_LOG_EVENTS") ? 1 : 0;
+    if (log_events) {
+        fprintf(stderr, "ui win event: kind=%u mods=%u a=%d b=%d\n",
+            (unsigned)ev.kind, (unsigned)ev.mods, (int)ev.a, (int)ev.b);
+    }
     AcquireSRWLockExclusive(&s->mu);
     bool ok = push_locked(s, ev);
     ReleaseSRWLockExclusive(&s->mu);
@@ -580,38 +594,6 @@ static inline uint32_t win_repeat_mod(LPARAM lp) {
 bool ui_win_should_accept_char(uint32_t mods, bool is_altgr) {
     if (is_altgr) return true;
     return (mods & (UI_MOD_CMD | UI_MOD_CTRL)) == 0u;
-}
-
-int32_t ui_win_vk_to_key(uint32_t vk) {
-    switch (vk) {
-        case VK_TAB:    return UI_KEY_TAB;
-        case VK_RETURN: return UI_KEY_ENTER;
-        case VK_ESCAPE: return UI_KEY_ESCAPE;
-        case VK_SPACE:  return UI_KEY_SPACE;
-        case VK_BACK:   return UI_KEY_BACKSPACE;
-        case VK_UP:     return UI_KEY_UP;
-        case VK_DOWN:   return UI_KEY_DOWN;
-        case VK_LEFT:   return UI_KEY_LEFT;
-        case VK_RIGHT:  return UI_KEY_RIGHT;
-        case VK_F1:     return UI_KEY_F1;
-        case VK_F2:     return UI_KEY_F2;
-        case VK_F3:     return UI_KEY_F3;
-        case VK_F4:     return UI_KEY_F4;
-        case VK_F5:     return UI_KEY_F5;
-        case VK_F6:     return UI_KEY_F6;
-        case VK_F7:     return UI_KEY_F7;
-        case VK_F8:     return UI_KEY_F8;
-        case VK_F9:     return UI_KEY_F9;
-        case VK_F10:    return UI_KEY_F10;
-        case VK_F11:    return UI_KEY_F11;
-        case VK_F12:    return UI_KEY_F12;
-        case VK_DELETE: return UI_KEY_DELETE;
-        case VK_HOME:   return UI_KEY_HOME;
-        case VK_END:    return UI_KEY_END;
-        case VK_PRIOR:  return UI_KEY_PAGE_UP;
-        case VK_NEXT:   return UI_KEY_PAGE_DOWN;
-        default:        return 0;
-    }
 }
 
 uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam) {
@@ -1195,6 +1177,8 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_KILLFOCUS:
             s->pending_high_surrogate = 0u;
+            memset(s->named_scan_bits, 0, sizeof(s->named_scan_bits));
+            memset(s->key_press_char, 0, sizeof(s->key_press_char));
             if (s->focused) {
                 s->focused = false;
                 (void)push_event_shell(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = mono_ns() });
@@ -1299,47 +1283,57 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 if (self != 0uLL) (void)blood_ui_toggle_fullscreen(self);
                 return 0;
             }
-            int32_t named = ui_win_vk_to_key(vk);
-            if (named != 0) {
-                (void)push_event_shell(s, (HostEvent){
-                    .kind = EV_KEY,
-                    .mods = mods | win_repeat_mod(lp),
-                    .a = named,
-                    .t_ns = ts,
-                });
-                return 0;
+            // Lot 5 fix: the Linux host contract, reproduced exactly by the pure
+            // translator in win/key_win.c (tested windowless against the shared US/FR
+            // table in vendor/ui/key_events_table.h).
+            uint32_t scan = (uint32_t)((lp >> 16) & 0xFFu);
+            bool altgr = win_is_altgr();
+            bool chord = !altgr && (mods & (UI_MOD_CMD | UI_MOD_CTRL)) != 0u;
+            uint32_t layout_ch = win_layout_char(vk, scan, chord);
+            if (ui_win_vk_to_key(vk) != 0) {
+                // Named key: remember its scan so WM_CHAR never double-emits it as text.
+                uint32_t kscan = (uint32_t)((lp >> 16) & 0x1FFu);
+                s->named_scan_bits[kscan >> 6] |= 1uLL << (kscan & 63u);
+            } else if (vk != VK_SHIFT && vk != VK_LSHIFT && vk != VK_RSHIFT && vk <= 0xFFu) {
+                // Remember the layout character so the release carries the same identity
+                // even if Shift changed in between (the translator lowercases it).
+                s->key_press_char[vk] = (int32_t)layout_ch;
             }
-            // Skip shortcut chord emission when European AltGr (Ctrl + Right Alt) is typing text.
-            if (!win_is_altgr() && (mods & (UI_MOD_CMD | UI_MOD_CTRL)) != 0u) {
-                uint32_t ch = 0u;
-                if (vk >= 'A' && vk <= 'Z') {
-                    ch = vk + 32u;
-                } else if (vk >= '0' && vk <= '9') {
-                    ch = vk;
-                } else {
-                    UINT mapped = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0xFFFFu;
-                    if (mapped >= 'A' && mapped <= 'Z') mapped += 32u;
-                    if (mapped >= 32u && mapped < 0xF700u) ch = mapped;
-                }
-                if (ch != 0u) {
-                    (void)push_event_shell(s, (HostEvent){
-                        .kind = EV_KEY,
-                        .mods = mods | win_repeat_mod(lp),
-                        .a = (int32_t)ch,
-                        .t_ns = ts,
-                    });
-                    return 0;
-                }
-            }
+            HostEvent key_evs[1];
+            uint32_t key_nev = ui_win_key_events(vk, scan, mods | win_repeat_mod(lp), chord, false,
+                                                 layout_ch, 0, key_evs, ts);
+            for (uint32_t i = 0; i < key_nev; i++) (void)push_event_shell(s, key_evs[i]);
+            if (key_nev > 0u) return 0;
             return msg == WM_SYSKEYDOWN ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
         }
 
         case WM_KEYUP:
-        case WM_SYSKEYUP:
-            maybe_push_mods(s, win_current_mods(), mono_ns());
+        case WM_SYSKEYUP: {
+            uint64_t ts = mono_ns();
+            uint32_t vk = (uint32_t)wp;
+            uint32_t mods = win_current_mods();
+            maybe_push_mods(s, mods, ts);
+            uint32_t scan = (uint32_t)((lp >> 16) & 0xFFu);
+            if (ui_win_vk_to_key(vk) != 0) {
+                uint32_t kscan = (uint32_t)((lp >> 16) & 0x1FFu);
+                s->named_scan_bits[kscan >> 6] &= ~(1uLL << (kscan & 63u));
+            }
+            // The release carries the same identity as the press (Linux contract): the
+            // layout character remembered at press time, lowercased by the translator,
+            // even if Shift changed in between; b is the hardware scan code.
+            int32_t stored = (vk <= 0xFFu) ? s->key_press_char[vk] : 0;
+            if (vk <= 0xFFu) s->key_press_char[vk] = 0;
+            HostEvent key_evs[1];
+            uint32_t key_nev = ui_win_key_events(vk, scan, mods, false, true, 0u, stored, key_evs, ts);
+            for (uint32_t i = 0; i < key_nev; i++) (void)push_event_shell(s, key_evs[i]);
             return msg == WM_SYSKEYUP ? def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp) : 0;
+        }
 
         case WM_CHAR: {
+            // Named keys (space, return, tab, backspace, ...) already emitted their single
+            // EV_KEY on key-down: never double-emit them as EV_TEXT (Linux contract).
+            uint32_t cscan = (uint32_t)((lp >> 16) & 0x1FFu);
+            if ((s->named_scan_bits[cscan >> 6] >> (cscan & 63u)) & 1uLL) return 0;
             uint32_t mods = win_current_mods();
             bool altgr = win_is_altgr();
             if (!ui_win_should_accept_char(mods, altgr)) return 0;
@@ -1358,6 +1352,8 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_UNICHAR: {
             if (wp == UNICODE_NOCHAR) return TRUE;
+            uint32_t cscan = (uint32_t)((lp >> 16) & 0x1FFu);
+            if ((s->named_scan_bits[cscan >> 6] >> (cscan & 63u)) & 1uLL) return 0;
             uint32_t mods = win_current_mods();
             bool altgr = win_is_altgr();
             if (!ui_win_should_accept_char(mods, altgr)) return 0;
