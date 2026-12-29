@@ -1,0 +1,448 @@
+namespace sang_physics
+
+// ============================================================================
+// sang_physics::grid_sort -- stable counting sort in a dense XZ grid.
+//
+// A dense spatial index rebuilt from a set of points with three linear
+// passes and no hash table or tree: count the points per cell, prefix-sum
+// the counts into cell start offsets, then place the point indices stably
+// into a sorted buffer (the points of one cell keep their input order and
+// cells are laid out in ascending cell order). The cell starts serve as the
+// placement cursors and are restored from the counts at the end of the
+// pass, so every rebuild starts from clean bounds.
+//
+// All buffers are reserved at construction (GridSort.new) or provided by
+// the caller (GridSort.with_buffers); a rebuild allocates zero heap when
+// the capacity holds (pinned by a @budget(max_heap_allocs: 0) test).
+// Points outside the grid are excluded from the sorted buffer and counted
+// in outside_count(); a non-finite position fails with
+// GridSortError.InvalidInput. Any failed rebuild leaves the grid empty.
+//
+// Positions are 3D (math.Vec3) projected on the XZ plane (Y up, the
+// sang_physics convention) or 2D (math.Vec2, x/y read as world x/z).
+// Cells are half-open rectangles [origin + k*cell_size, origin +
+// (k+1)*cell_size) and cell indices are row-major: cell = row * cols + col.
+// Cell math runs in f64 so cell borders stay exact for f32 coordinates.
+// Queries take the same positions slice as the last rebuild; the sorted
+// indices refer to it. Deterministic: the same input gives the same offsets
+// and the same sorted indices, bit for bit. Pure Blood: no FFI, no GPU, no
+// clock, no randomness; the only dependency is math.
+// ============================================================================
+
+/// Every failure of the dense grid sort is explicit and typed.
+@derive(Copy, Eq, Show)
+pub enum GridSortError {
+    /// The configuration or the provided buffers are invalid (non-finite
+    /// origin, cell size <= 0, zero cols/rows, a cell count or capacity
+    /// that does not fit in u32, buffer sizes that do not match the grid).
+    InvalidConfig,
+    /// An input value is invalid (non-finite position or query point,
+    /// negative or non-finite radius, more points than u32 indices can
+    /// address, cell index out of range).
+    InvalidInput,
+    /// More in-grid points than the reserved capacity.
+    CapacityFull,
+}
+
+/// Configuration of a dense XZ grid, validated at construction: finite
+/// origin, finite positive cell size, at least one column and one row, and
+/// a cell count (cols * rows) and capacity that fit in u32.
+@derive(Copy)
+pub struct GridSortConfig {
+    pub origin_x: f32
+    pub origin_z: f32
+    pub cell_size: f32
+    pub cols: u32
+    pub rows: u32
+    /// Maximum number of in-grid points per rebuild.
+    pub capacity: u64
+}
+
+/// Dense grid holding a stable counting sort of point indices. Buffers are
+/// fixed-capacity: per-cell counts (cell_count entries), cell start offsets
+/// (cell_count + 1 entries) and the sorted point indices (pre-sized to
+/// capacity; len() tracks how many are live). Rebuilt from positions with
+/// rebuild / rebuild_2d.
+pub struct GridSort {
+    priv origin_x: f32
+    priv origin_z: f32
+    priv cell_size: f32
+    priv inv_cell: f64
+    priv cols: u32
+    priv rows: u32
+    priv capacity: u64
+    priv counts: Vec<u32>
+    priv starts: Vec<u32>
+    priv sorted: Vec<u32>
+    priv total: u64
+    priv outside: u64
+}
+
+// Validates the configuration; returns (cell count, 1 / cell_size in f64).
+priv fn gs_validate(config: GridSortConfig) -> (u64, f64) fails { GridSortError } {
+    if !std.f32.is_finite(config.origin_x) || !std.f32.is_finite(config.origin_z) { fail .InvalidConfig }
+    if !std.f32.is_finite(config.cell_size) || config.cell_size <= 0.0f32 { fail .InvalidConfig }
+    if config.cols == 0u32 || config.rows == 0u32 { fail .InvalidConfig }
+    if config.capacity == 0u64 || config.capacity > 0xFFFFFFFFu64 { fail .InvalidConfig }
+    let cols = config.cols.to_u64()
+    let rows = config.rows.to_u64()
+    if cols > 0xFFFFFFFFu64 / rows { fail .InvalidConfig }
+    (cols * rows, 1.0f64 / config.cell_size.to_f64())
+}
+
+/// Creates a grid that owns its buffers, all reserved up front. Fails with
+/// GridSortError.InvalidConfig on an invalid configuration.
+pub fn GridSort.new(config: GridSortConfig) -> GridSort fails { GridSortError } {
+    let (cells, inv) = gs_validate(config)?
+    GridSort {
+        origin_x: config.origin_x,
+        origin_z: config.origin_z,
+        cell_size: config.cell_size,
+        inv_cell: inv,
+        cols: config.cols,
+        rows: config.rows,
+        capacity: config.capacity,
+        counts: Vec.filled<u32>(cells, 0u32),
+        starts: Vec.filled<u32>(cells + 1u64, 0u32),
+        sorted: Vec.filled<u32>(config.capacity, 0u32),
+        total: 0u64,
+        outside: 0u64,
+    }
+}
+
+/// Creates a grid over caller-provided buffers, taken by move. counts must
+/// have len == cols * rows and starts len == cols * rows + 1; anything else
+/// fails with GridSortError.InvalidConfig. sorted is cleared and grown to
+/// len == config.capacity at construction (one allocation at most), and
+/// counts/starts are zeroed, so the grid is consistent before the first
+/// rebuild.
+pub fn GridSort.with_buffers(config: GridSortConfig, move counts: Vec<u32>, move starts: Vec<u32>, move sorted: Vec<u32>) -> GridSort fails { GridSortError } {
+    let (cells, inv) = gs_validate(config)?
+    if counts.len() != cells || starts.len() != cells + 1u64 { fail .InvalidConfig }
+    for c in 0..cells { counts[c] = 0u32 }
+    for c in 0..(cells + 1u64) { starts[c] = 0u32 }
+    sorted.clear()
+    sorted.reserve(config.capacity)
+    while sorted.len() < config.capacity { sorted.push(0u32) }
+    GridSort {
+        origin_x: config.origin_x,
+        origin_z: config.origin_z,
+        cell_size: config.cell_size,
+        inv_cell: inv,
+        cols: config.cols,
+        rows: config.rows,
+        capacity: config.capacity,
+        counts: counts,
+        starts: starts,
+        sorted: sorted,
+        total: 0u64,
+        outside: 0u64,
+    }
+}
+
+/// Number of sorted (in-grid) points from the last rebuild.
+pub fn GridSort.len(g: GridSort) -> u64 { g.total }
+
+/// Points excluded from the last rebuild because they were outside the grid.
+pub fn GridSort.outside_count(g: GridSort) -> u64 { g.outside }
+
+/// Number of cells (cols * rows).
+pub fn GridSort.cell_count(g: GridSort) -> u64 { g.counts.len() }
+
+/// Maximum number of in-grid points per rebuild.
+pub fn GridSort.capacity(g: GridSort) -> u64 { g.capacity }
+
+/// Columns of the grid.
+pub fn GridSort.cols(g: GridSort) -> u32 { g.cols }
+
+/// Rows of the grid.
+pub fn GridSort.rows(g: GridSort) -> u32 { g.rows }
+
+/// Cell size in world units.
+pub fn GridSort.cell_size(g: GridSort) -> f32 { g.cell_size }
+
+/// World x of the grid origin (inclusive border of column 0).
+pub fn GridSort.origin_x(g: GridSort) -> f32 { g.origin_x }
+
+/// World z of the grid origin (inclusive border of row 0).
+pub fn GridSort.origin_z(g: GridSort) -> f32 { g.origin_z }
+
+// World axis value -> cell coordinate in f64: (v - origin) * inv_cell.
+priv fn gs_axis(g: GridSort, v: f64, origin: f32) -> f64 {
+    (v - origin.to_f64()) * g.inv_cell
+}
+
+// Cell index of a world XZ position: >= 0 when inside, -1 when outside the
+// grid, -2 when a coordinate is not finite.
+priv fn gs_cell(g: GridSort, x: f32, z: f32) -> i64 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return -2i64 }
+    let fx = gs_axis(g, x.to_f64(), g.origin_x)
+    let fz = gs_axis(g, z.to_f64(), g.origin_z)
+    if fx < 0.0f64 || fz < 0.0f64 { return -1i64 }
+    let cx = std.f64.floor(fx)
+    let cz = std.f64.floor(fz)
+    if cx >= g.cols.to_f64() || cz >= g.rows.to_f64() { return -1i64 }
+    (cz.to_u64() * g.cols.to_u64() + cx.to_u64()).to_i64()
+}
+
+/// Cell index of a world XZ position, or .None when the position is outside
+/// the grid or not finite. Cells are half-open: a position exactly on the
+/// far border (origin + cols * cell_size) is outside.
+pub fn GridSort.cell_of(g: GridSort, x: f32, z: f32) -> Option<u32> {
+    let c = gs_cell(g, x, z)
+    if c < 0i64 { .None } else { .Some(c.to_u64().to_u32()) }
+}
+
+// Leaves the grid empty: no sorted points, no outside count, zero bounds.
+priv fn gs_reset(mut g: GridSort) {
+    let cells = g.counts.len()
+    for c in 0..cells { g.counts[c] = 0u32 }
+    for c in 0..(cells + 1u64) { g.starts[c] = 0u32 }
+    g.total = 0u64
+    g.outside = 0u64
+}
+
+// Counting sort core: xz_of maps a point index to its world (x, z).
+// Returns the number of in-grid points placed in the sorted buffer.
+priv fn gs_rebuild_core(mut g: GridSort, n: u64, xz_of: (u64) -> (f32, f32)) -> u64 fails { GridSortError } {
+    if n > 0xFFFFFFFFu64 {
+        gs_reset(mut g)
+        fail .InvalidInput
+    }
+    let cells = g.counts.len()
+    // Pass 1 -- count the points per cell; outside points are counted apart.
+    for c in 0..cells { g.counts[c] = 0u32 }
+    g.total = 0u64
+    g.outside = 0u64
+    let total = 0u64
+    let i = 0u64
+    while i < n {
+        let (x, z) = xz_of(i)
+        let c = gs_cell(g, x, z)
+        if c == -2i64 {
+            gs_reset(mut g)
+            fail .InvalidInput
+        }
+        if c >= 0i64 {
+            total += 1u64
+            if total > g.capacity {
+                gs_reset(mut g)
+                fail .CapacityFull
+            }
+            let ci = c.to_u64()
+            g.counts[ci] = g.counts[ci] + 1u32
+        } else {
+            g.outside += 1u64
+        }
+        i += 1u64
+    }
+    // Pass 2 -- prefix sums: starts[c]..starts[c + 1] will hold cell c.
+    let acc = 0u32
+    let c = 0u64
+    while c < cells {
+        g.starts[c] = acc
+        acc += g.counts[c]
+        c += 1u64
+    }
+    g.starts[cells] = acc
+    // Pass 3 -- stable placement in input order; starts[c] is the cursor of
+    // cell c and is restored from the counts below.
+    let i = 0u64
+    while i < n {
+        let (x, z) = xz_of(i)
+        let c = gs_cell(g, x, z)
+        if c >= 0i64 {
+            let ci = c.to_u64()
+            let at = g.starts[ci].to_u64()
+            g.sorted[at] = i.to_u32()
+            g.starts[ci] = g.starts[ci] + 1u32
+        }
+        i += 1u64
+    }
+    // Restore the cell starts (they served as cursors during placement).
+    let c = 0u64
+    while c < cells {
+        g.starts[c] = g.starts[c] - g.counts[c]
+        c += 1u64
+    }
+    g.total = total
+    total
+}
+
+/// Rebuilds the grid from 3D positions projected on the XZ plane (Y is
+/// ignored). Returns the number of in-grid points; out-of-grid points are
+/// excluded and counted in outside_count(). Fails InvalidInput on a
+/// non-finite position or more points than u32 indices can address, and
+/// CapacityFull when the in-grid points exceed the capacity; any failure
+/// leaves the grid empty. Allocates zero heap when the capacity holds.
+pub fn GridSort.rebuild(mut g: GridSort, positions: [math.Vec3]) -> u64 fails { GridSortError } {
+    gs_rebuild_core(mut g, positions.len(), { i => (positions[i].x, positions[i].z) })?
+}
+
+/// Rebuilds the grid from 2D positions, x/y read as world x/z. Same
+/// contract as rebuild.
+pub fn GridSort.rebuild_2d(mut g: GridSort, positions: [math.Vec2]) -> u64 fails { GridSortError } {
+    gs_rebuild_core(mut g, positions.len(), { i => (positions[i].x, positions[i].y) })?
+}
+
+// Clamps an integer-valued f64 cell coordinate to [0, hi] and truncates.
+priv fn gs_clamp_cell(v: f64, hi: f64) -> u64 {
+    let c = if v < 0.0f64 { 0.0f64 } else if v > hi { hi } else { v }
+    c.to_u64()
+}
+
+// Cell column/row range covering the query square [x - r, x + r] x
+// [z - r, z + r] with a one-cell margin on each side, clamped to the grid.
+// Returns (lo_col, hi_col, lo_row, hi_row); lo > hi means an empty range.
+priv fn gs_query_cells(g: GridSort, x: f32, z: f32, radius: f32) -> (u64, u64, u64, u64) {
+    let max_col = g.cols.to_f64() - 1.0f64
+    let max_row = g.rows.to_f64() - 1.0f64
+    let lo_col = gs_clamp_cell(std.f64.floor(gs_axis(g, x.to_f64() - radius.to_f64(), g.origin_x)) - 1.0f64, max_col)
+    let hi_col = gs_clamp_cell(std.f64.floor(gs_axis(g, x.to_f64() + radius.to_f64(), g.origin_x)) + 1.0f64, max_col)
+    let lo_row = gs_clamp_cell(std.f64.floor(gs_axis(g, z.to_f64() - radius.to_f64(), g.origin_z)) - 1.0f64, max_row)
+    let hi_row = gs_clamp_cell(std.f64.floor(gs_axis(g, z.to_f64() + radius.to_f64(), g.origin_z)) + 1.0f64, max_row)
+    (lo_col, hi_col, lo_row, hi_row)
+}
+
+priv fn gs_check_query(x: f32, z: f32, radius: f32) fails { GridSortError } {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(z) || !std.f32.is_finite(radius) || radius < 0.0f32 { fail .InvalidInput }
+}
+
+// Radius query core: appends the indices of the in-grid points within
+// radius of (x, z) to out and returns how many were appended.
+priv fn gs_query_core(g: GridSort, xz_of: (u64) -> (f32, f32), x: f32, z: f32, radius: f32, mut out: Vec<u32>) -> u64 fails { GridSortError } {
+    gs_check_query(x, z, radius)?
+    let added0 = out.len()
+    let r2 = radius * radius
+    let (lo_col, hi_col, lo_row, hi_row) = gs_query_cells(g, x, z, radius)
+    let row = lo_row
+    while row <= hi_row {
+        let col = lo_col
+        while col <= hi_col {
+            let cell = row * g.cols.to_u64() + col
+            let start = g.starts[cell].to_u64()
+            let end = g.starts[cell + 1u64].to_u64()
+            let at = start
+            while at < end {
+                let idx = g.sorted[at]
+                let (px, pz) = xz_of(idx.to_u64())
+                let dx = px - x
+                let dz = pz - z
+                if dx * dx + dz * dz <= r2 { out.push(idx) }
+                at += 1u64
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+    out.len() - added0
+}
+
+/// Appends to out the indices of the in-grid points within radius of
+/// (x, z) -- exact XZ distance <= radius -- and returns how many were
+/// appended. positions must be the slice passed to the last rebuild; the
+/// sorted indices refer to it. The cells overlapping the query square are
+/// scanned with a one-cell margin so no in-radius point is missed despite
+/// rounding at cell borders, then candidates are filtered by exact
+/// distance. out keeps its capacity: reserve enough spare capacity to stay
+/// allocation-free. Fails InvalidInput on a non-finite query point or a
+/// negative/non-finite radius.
+pub fn GridSort.query_radius(g: GridSort, positions: [math.Vec3], x: f32, z: f32, radius: f32, mut out: Vec<u32>) -> u64 fails { GridSortError } {
+    gs_query_core(g, { i => (positions[i].x, positions[i].z) }, x, z, radius, mut out)?
+}
+
+/// 2D twin of query_radius: positions are math.Vec2 read as world x/z.
+pub fn GridSort.query_radius_2d(g: GridSort, positions: [math.Vec2], x: f32, z: f32, radius: f32, mut out: Vec<u32>) -> u64 fails { GridSortError } {
+    gs_query_core(g, { i => (positions[i].x, positions[i].y) }, x, z, radius, mut out)?
+}
+
+// Nearest-point core: index of the in-grid point closest to (x, z) within
+// max_dist (exact XZ distance <= max_dist), ties keeping the lowest point
+// index, or .None when no point qualifies.
+priv fn gs_nearest_core(g: GridSort, xz_of: (u64) -> (f32, f32), x: f32, z: f32, max_dist: f32) -> Option<u32> fails { GridSortError } {
+    gs_check_query(x, z, max_dist)?
+    let r2 = max_dist * max_dist
+    let (lo_col, hi_col, lo_row, hi_row) = gs_query_cells(g, x, z, max_dist)
+    let best = 0u32
+    let best_d2 = 0.0f32
+    let found = false
+    let row = lo_row
+    while row <= hi_row {
+        let col = lo_col
+        while col <= hi_col {
+            let cell = row * g.cols.to_u64() + col
+            let start = g.starts[cell].to_u64()
+            let end = g.starts[cell + 1u64].to_u64()
+            let at = start
+            while at < end {
+                let idx = g.sorted[at]
+                let (px, pz) = xz_of(idx.to_u64())
+                let dx = px - x
+                let dz = pz - z
+                let d2 = dx * dx + dz * dz
+                if d2 <= r2 && (!found || d2 < best_d2 || (d2 == best_d2 && idx < best)) {
+                    best = idx
+                    best_d2 = d2
+                    found = true
+                }
+                at += 1u64
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// Index of the in-grid point nearest to (x, z) within max_dist (exact XZ
+/// distance <= max_dist), or .None when no point qualifies. Exact ties keep
+/// the lowest point index, so the result is deterministic. positions must
+/// be the slice passed to the last rebuild. Fails InvalidInput on a
+/// non-finite query point or a negative/non-finite max_dist.
+pub fn GridSort.nearest(g: GridSort, positions: [math.Vec3], x: f32, z: f32, max_dist: f32) -> Option<u32> fails { GridSortError } {
+    gs_nearest_core(g, { i => (positions[i].x, positions[i].z) }, x, z, max_dist)?
+}
+
+/// 2D twin of nearest: positions are math.Vec2 read as world x/z.
+pub fn GridSort.nearest_2d(g: GridSort, positions: [math.Vec2], x: f32, z: f32, max_dist: f32) -> Option<u32> fails { GridSortError } {
+    gs_nearest_core(g, { i => (positions[i].x, positions[i].y) }, x, z, max_dist)?
+}
+
+/// [start, end) bounds of cell in the sorted buffer (see sorted_indices).
+/// Fails InvalidInput when cell >= cell_count().
+pub fn GridSort.cell_range(g: GridSort, cell: u32) -> (u64, u64) fails { GridSortError } {
+    let c = cell.to_u64()
+    if c >= g.counts.len() { fail .InvalidInput }
+    (g.starts[c].to_u64(), g.starts[c + 1u64].to_u64())
+}
+
+/// The sorted point indices of the last rebuild, laid out cell by cell in
+/// ascending cell order; the points of one cell keep their input order.
+/// Iterate a cell with cell_range: for at in start..end { sorted[at] }.
+pub fn GridSort.sorted_indices(g: GridSort) -> [u32] {
+    let total = g.total
+    let v = g.sorted.view_of()
+    v[0..total]
+}
+
+/// Order-dependent hash of the cell count, the cell starts, the sorted
+/// indices and the outside count: the same input gives the same hash, bit
+/// for bit. Allocates nothing.
+@overflow(wrap)
+pub fn GridSort.checksum(g: GridSort) -> u64 {
+    let h = 14695981039346656037u64
+    let i = 0u64
+    h = (h ^ g.counts.len()) * 1099511628211u64
+    while i < g.starts.len() {
+        h = (h ^ g.starts[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < g.total {
+        h = (h ^ g.sorted[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h = (h ^ g.outside) * 1099511628211u64
+    h = (h ^ g.total) * 1099511628211u64
+    h
+}

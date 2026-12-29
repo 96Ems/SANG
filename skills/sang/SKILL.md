@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -782,6 +782,48 @@ assert sum.to_bits() == seq.to_bits()
   `env -u LD_LIBRARY_PATH ./out/tasks_probe --json` (human + `--json`, exit
   0/4/2/1, p50/p95 ns, load average, limits).
 
+## Dense grid counting sort (sang_physics grid_sort)
+
+`sang_physics/grid_sort.blood` (namespace `sang_physics`, dep `math` only):
+a stable counting sort in a dense XZ grid -- a reusable neighborhood index
+for many mobile points, rebuilt from positions each step with zero heap
+allocation when the capacity is reserved.
+
+```blood
+// Dep { name: "sang_physics" } in package.blood; items qualified sang_physics.*
+let cfg = sang_physics.GridSortConfig {
+    origin_x: -64.0f32, origin_z: -64.0f32, cell_size: 2.0f32,
+    cols: 64u32, rows: 64u32, capacity: 30000u64,
+}
+let g = sang_physics.GridSort.new(cfg)?
+let n = g.rebuild(positions.view_of())?      // math.Vec3, projected on XZ (Y ignored)
+// iterate one cell:
+let (start, end) = g.cell_range(cell)?
+let sorted = g.sorted_indices()
+for at in start..end { let idx = sorted[at] }   // idx = point index into positions
+// radius query (same positions slice as the rebuild):
+let out: Vec<u32> = Vec.with_capacity(256u64)
+let added = g.query_radius(positions.view_of(), x, z, 5.0f32, mut out)?
+let near = g.nearest(positions.view_of(), x, z, 5.0f32)?   // Option<u32>, ties keep lowest index
+```
+
+- Counting sort in three passes: per-cell counts, prefix-sum offsets,
+  stable scatter placement into a pre-sized sorted buffer; the cell starts
+  serve as cursors and are restored from the counts each rebuild.
+- Out-of-grid points are excluded and counted (`outside_count`); non-finite
+  positions fail `GridSortError.InvalidInput`; more in-grid points than the
+  capacity fail `CapacityFull`; any failed rebuild leaves the grid empty.
+- Queries take the same positions slice as the last rebuild; sorted indices
+  refer to it. Radius queries scan a one-cell margin around the query
+  square, then filter by exact XZ distance; reserve `out` capacity to stay
+  allocation-free. 2D twins (`rebuild_2d`, `query_radius_2d`,
+  `nearest_2d`) read `math.Vec2` as world x/z.
+- Determinism: same input gives the same offsets, order and
+  `checksum`. Proof: `examples/grid_sort` (30 000 seeded points, 2 000
+  cases vs a naive reference, two identical runs, timings; human report,
+  `--json`, exit codes 0/4/2/1). Docs: `docs/api/grid-sort.md`.
+- Tests: `./scripts/blood test --release sang_physics` (always
+  `--release`, always target the package).
 ## Save files (atomic, versioned, migratable)
 
 ```blood

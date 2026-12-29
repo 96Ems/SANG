@@ -20,6 +20,7 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
 | [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. |
 | [`move_probe`](move_probe/) | Movement controller probe: scripted capsule course (stairs, platform, ramp, wall, bypass, jump, rest) with proof chain, zero-penetration check, deterministic repetition; human and --json report, exit codes 0/4/2/1. |
+| [`grid_sort`](grid_sort/) | Dense grid counting sort proof: 30 000 seeded points sorted into a dense XZ grid, 2 000 seeded radius/nearest cases against a naive reference (0 deviations), two identical runs (same hash), rebuild/query timings over several passes; human report, `--json`, exit codes 0/4/2/1. |
 
 ## tasks_probe
 

@@ -78,6 +78,14 @@ with layer/mask/sensor filters) lives in the companion
 parity-checked against `sang.collision`/`sang.solids` by
 `examples/physics_queries`.
 
+A dense-grid neighborhood index lives in `sang_physics` itself
+(`grid_sort.blood`): a stable counting sort rebuilt from positions --
+per-cell counts, prefix offsets, stable index placement -- with cell
+iteration, radius queries and nearest-point lookup, and zero-allocation
+rebuilds when the capacity is reserved. Full API:
+[docs/api/grid-sort.md](docs/api/grid-sort.md), proven against a naive
+reference by `examples/grid_sort`.
+
 Captures from a small private test game built on the public API only —
 ballistics against stacks, pins and breakable plates:
 
@@ -497,6 +505,11 @@ Known limits:
   bodies live in the optional [sang_physics](docs/api/physics3d.md) package
   (`Rigid-body physics` above): no joints yet, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
+- The dense grid counting sort (`sang_physics` `grid_sort.blood`) is an XZ
+  neighborhood index for many mobile points: fixed capacity chosen at
+  construction, positions projected on the XZ plane, out-of-grid points
+  excluded and counted. It complements the BVH broadphase; it is not a
+  contact broadphase.
 - Normal maps are sampled on the textured model path only. The merged R1
   path, cutout passes and staged resource loader do not carry them yet;
   other texture maps remain unsupported.
@@ -524,7 +537,7 @@ Known limits:
 sang/          the library package (namespace sang, no entry point)
 sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
 sang/move/controller/  optional movement controller package (sang.move.controller)
-sang_physics/  optional rigid-body package (namespace sang_physics)
+sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
 examples/      example programs and proofs (examples/README.md)
