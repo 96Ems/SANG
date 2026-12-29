@@ -177,7 +177,7 @@ skill, CHANGELOG), limits, byte-identity, p95 GPU 1440p, memory.
 separate below-water refraction render, a procedural displaced Gerstner grid,
 two-phase Vlachos flow blending, irregular foam and open absorption/gain
 controls. Every numeric field remains editable; the presets are constructors,
-not shader constants.
+not shader constants. `Realistic` is an art-direction preset, not a photorealistic rendering mode; its current limits are listed below.
 
 ```
 G-buffer + depth -> lighting -> planar reflection (mirrored VP, oblique clip,

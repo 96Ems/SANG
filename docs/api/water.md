@@ -1,7 +1,7 @@
 # Water
 
 Water for the HDR deferred path, with two open starting points: `Stylized`
-and `Realistic`. Design and comparison: [../design/WATER.md](../design/WATER.md).
+and `Realistic`. `Realistic` is an art-direction preset, not a photorealistic rendering mode. Design and comparison: [../design/WATER.md](../design/WATER.md).
 The example renders a basin, a river with a readable current, a large expanse,
 real rocks/posts/a bridge, and a neon night variant. Animation:
 [Stylized](../images/water-stylized.gif) and

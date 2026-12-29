@@ -122,7 +122,7 @@ env -u LD_LIBRARY_PATH ./out/normal-map --out out/normalmaps --size 1024 --width
 ### Water: Stylized and Realistic
 
 `examples/water` demonstrates opt-in water zones on the HDR deferred path with
-two open presets. `Stylized` keeps the bright cartoon gradient, continuous
+two open presets. `Realistic` is an art-direction starting point, not a photorealistic rendering mode. `Stylized` keeps the bright cartoon gradient, continuous
 shore foam and sun trail. `Realistic` adds mirrored planar reflections,
 clipped below-water refraction, a displaced Gerstner mesh, two-phase flow and
 irregular foam. Both use real procedural rocks, posts and a bridge; the night

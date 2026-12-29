@@ -248,7 +248,7 @@ frame: `gpu_shadow_set_caster(i)` (directional light index),
 
 Use `sang/gpu_water.blood` on the HDR deferred path for horizontal rect/disc
 water zones. Choose a preset with `gpu_water_set_quality`, then override any
-open field for the game. Enable the environment map for the fallback reflection,
+open field for the game. `Realistic` is an art-direction preset, not a photorealistic rendering mode. Enable the environment map for the fallback reflection,
 set the sun and global parameters, upload at most 8 validated zones, enable the
 pass and advance time explicitly:
 
