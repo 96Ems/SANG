@@ -325,3 +325,113 @@ pub fn glb_resolve_base_color(file: GlbFile, material_index: u64) -> Option<GlbR
         sampler: sampler,
     })
 }
+
+
+// ---------------------------------------------------------------------------
+// Normal-maps rendering increment — resolve + upload every material texture.
+// ---------------------------------------------------------------------------
+
+/// Complete and validated resolution of a material's normalTexture:
+/// texture -> image -> localized bytes + resolved sampler + scale. Use
+/// .None when the material carries no normalTexture (factor-only path).
+pub struct GlbResolvedNormal {
+    pub material: u64
+    pub texture: u64
+    pub image: u64
+    pub mime: str
+    pub byte_length: u64
+    pub buffer_view: u64
+    pub sampler: GlbSamplerInfo
+    pub scale: f32
+}
+
+/// Resolves and VALIDATES the normalTexture of the material at index
+/// material_index: .None if absent, otherwise the complete chain with all
+/// validations explicit (bounds, mime, bufferView, sampler enums, texCoord
+/// set 0 re-checked, finite scale). Mirror of glb_resolve_base_color.
+pub fn glb_resolve_normal(file: GlbFile, material_index: u64) -> Option<GlbResolvedNormal> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(nt) = material.get("normalTexture") else { return .None }
+    let tex_index = json_u64_field(nt, "index")?
+    let texcoord = json_opt_u64_field(nt, "texCoord", 0u64)?
+    if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
+    let scale = scene_f32_field(nt, "scale", 1.0f32)?
+    if !std.f32.is_finite(scale) { fail .BadFieldType { field: "normalTexture.scale" } }
+    let textures = glb_textures(file)?
+    if tex_index >= textures.len() { fail .IndexOutOfRange { index: tex_index, len: textures.len() } }
+    let tex = textures[tex_index]
+    let img = image_info_at(root, bin, tex.image)?
+    let sampler = match tex.sampler {
+        .Some(si) => glb_sampler(file, si)?,
+        .None => glb_sampler_default(),
+    }
+    .Some(GlbResolvedNormal {
+        material: material_index,
+        texture: tex_index,
+        image: tex.image,
+        mime: img.0,
+        byte_length: img.3,
+        buffer_view: img.1,
+        sampler: sampler,
+        scale: scale,
+    })
+}
+
+/// Uploads EVERY texture referenced by the GLB materials in one call:
+/// baseColorTextures in sRGB via gpu_upload_texture, normalTextures as
+/// linear DATA via gpu_upload_normal_texture, deduplicated by glTF texture
+/// index. Returns GPU ids indexed by glTF texture index (0 = not referenced) —
+/// the exact format gpu_model_bind_textures expects, so a normal-mapped GLB
+/// binds on the standard path with no special code.
+///
+/// A glTF texture referenced BOTH as base color and as normal map is refused
+/// (.ConflictingTextureRoles): one GPU id cannot be both sRGB color and
+/// linear data — give the image two glTF texture entries instead (the same
+/// image under two indices is allowed and uploads twice, right format each).
+/// A refused GPU upload fails explicitly (.TextureUploadFailed).
+pub fn glb_upload_material_textures(file: GlbFile) -> Vec<u64> needs { GpuHost } fails { GlbError } {
+    let textures = glb_textures(file)?
+    let info = glb_info(file)?
+    let ids: Vec<u64> = Vec.with_capacity<u64>(textures.len())
+    let color_seen: Vec<u64> = Vec.with_capacity<u64>(textures.len())
+    let normal_seen: Vec<u64> = Vec.with_capacity<u64>(textures.len())
+    for _ in 0..textures.len() {
+        ids.push(0u64)
+        color_seen.push(0u64)
+        normal_seen.push(0u64)
+    }
+    for m in 0..info.material_count {
+        match glb_resolve_base_color(file, m)? {
+            .None => {},
+            .Some(r) => {
+                if normal_seen[r.texture] != 0u64 { fail .ConflictingTextureRoles { texture: r.texture } }
+                color_seen[r.texture] = 1u64
+                if ids[r.texture] == 0u64 {
+                    let bytes = glb_image_bytes(file, r.image)?
+                    let id = gpu_upload_texture(bytes.view_of(), gpu_tex_format_of_mime(r.mime), r.sampler)
+                    if id == 0u64 { fail .TextureUploadFailed { texture: r.texture, code: gpu_last_error() } }
+                    ids[r.texture] = id
+                }
+            },
+        }
+        match glb_resolve_normal(file, m)? {
+            .None => {},
+            .Some(r) => {
+                if color_seen[r.texture] != 0u64 { fail .ConflictingTextureRoles { texture: r.texture } }
+                normal_seen[r.texture] = 1u64
+                if ids[r.texture] == 0u64 {
+                    let bytes = glb_image_bytes(file, r.image)?
+                    let id = gpu_upload_normal_texture(bytes.view_of(), gpu_tex_format_of_mime(r.mime), r.sampler)
+                    if id == 0u64 { fail .TextureUploadFailed { texture: r.texture, code: gpu_last_error() } }
+                    ids[r.texture] = id
+                }
+            },
+        }
+    }
+    ids
+}
