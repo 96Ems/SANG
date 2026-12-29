@@ -1,0 +1,244 @@
+namespace water
+
+// ============================================================================
+// examples/water — headless proof of the screen-space water pass
+// (sang/gpu_water_pass.blood, design in docs/design/WATER.md).
+//
+// Three procedural scenes, no external asset: a basin with a relief bottom,
+// a river with a current, a large expanse; plus animation frames of the basin
+// and a no-water reference capture for byte-identity checks.
+// Usage (from the repository root): ./out/water [--out <dir>]
+// ============================================================================
+
+fn w_height(mode: u32, x: f32, z: f32) -> f32 {
+    if mode == 0u32 {
+        let r = std.f32.sqrt(x * x + z * z)
+        return -0.8f32 + 0.02f32 * r * r
+    }
+    if mode == 1u32 {
+        return -0.7f32 + 0.09f32 * z * z
+    }
+    return -1.0f32 + 0.8f32 * std.f32.sin(x * 0.3f32) * std.f32.cos(z * 0.25f32) + 0.3f32 * std.f32.sin(x * 0.11f32 + z * 0.07f32)
+}
+
+fn w_grid(n: u64, side: f32, mode: u32) -> (Vec<math.Vec3>, Vec<math.Vec3>, Vec<math.Vec2>, Vec<u32>) {
+    let count = (n + 1u64) * (n + 1u64)
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(count)
+    let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(count)
+    let uvs: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>(count)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(n * n * 6u64)
+    let step = side / n.to_f32()
+    let z = 0u64
+    while z <= n {
+        let x = 0u64
+        while x <= n {
+            let fx = (x.to_f32() / n.to_f32() - 0.5f32) * side
+            let fz = (z.to_f32() / n.to_f32() - 0.5f32) * side
+            positions.push(math.Vec3.new(fx, w_height(mode, fx, fz), fz))
+            let hx = w_height(mode, fx + step, fz) - w_height(mode, fx - step, fz)
+            let hz = w_height(mode, fx, fz + step) - w_height(mode, fx, fz - step)
+            let nx = -hx / (2.0f32 * step)
+            let nz = -hz / (2.0f32 * step)
+            let len = std.f32.sqrt(nx * nx + 1.0f32 + nz * nz)
+            normals.push(math.Vec3.new(nx / len, 1.0f32 / len, nz / len))
+            uvs.push(math.Vec2.new(x.to_f32() / n.to_f32(), z.to_f32() / n.to_f32()))
+            x += 1u64
+        }
+        z += 1u64
+    }
+    let z2 = 0u64
+    while z2 < n {
+        let x2 = 0u64
+        while x2 < n {
+            let i00 = (z2 * (n + 1u64) + x2).to_u32()
+            let i10 = i00 + 1u32
+            let i01 = i00 + (n + 1u64).to_u32()
+            let i11 = i01 + 1u32
+            indices.push(i00)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i11)
+            x2 += 1u64
+        }
+        z2 += 1u64
+    }
+    (positions, normals, uvs, indices)
+}
+
+fn w_model(n: u64, side: f32, mode: u32, color: math.Vec3) -> sang.GpuModelData {
+    let (positions, normals, uvs, indices) = w_grid(n, side, mode)
+    let vertices: Vec<sang.GpuSkinVertex> = Vec.with_capacity<sang.GpuSkinVertex>(positions.len())
+    let i = 0u64
+    while i < positions.len() {
+        vertices.push(sang.GpuSkinVertex {
+            position: positions[i],
+            pad0: 0.0f32,
+            normal: normals[i],
+            pad1: 0.0f32,
+            uv: uvs[i],
+            pad2: math.Vec2.new(0.0f32, 0.0f32),
+            joints: sang.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+        i += 1u64
+    }
+    let materials: Vec<sang.GpuModelMaterial> = []
+    materials.push(sang.GpuModelMaterial {
+        base_color: math.Vec4.new(color.x, color.y, color.z, 1.0f32),
+        emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.9f32,
+        flags: sang.GPU_MAT_DOUBLE_SIDED,
+        pad: 0u32,
+    })
+    let tangents: Vec<math.Vec4> = []
+    sang.GpuModelData {
+        vertices: vertices,
+        indices: indices,
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 1u64,
+        mat_gltf_textures: [0u64],
+        mat_gltf_normal_textures: [0u64],
+        mat_normal_scales: [1.0f32],
+        tangents: tangents,
+    }
+}
+
+fn w_upload(move data: sang.GpuModelData) -> u64 needs { sang.GpuHost } {
+    let ids: Vec<u64> = []
+    let bound = try { sang.gpu_model_bind_textures(move data, ids.view_of())? } catch { err => return 0u64 }
+    sang.gpu_upload_static_model(bound)
+}
+
+fn w_frame(cam: sang.OrthoCamera, inv_vp: math.Mat4, to_eye: math.Vec3, lights: [sang.GpuLight], model_id: u64, tint: ui.Color, w: f32, h: f32) -> bool needs { sang.GpuHost } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_camera_ortho(cam, w, h)
+    sang.gpu_hdr_set_inv_view_proj(inv_vp)
+    sang.gpu_hdr_set_clip_planes(cam.z_near, cam.z_far)
+    let _ = sang.gpu_hdr_set_lights(lights)
+    sang.gpu_env_set_view_dir(to_eye)
+    sang.gpu_submit_static_instance(model_id, math.Mat4.IDENTITY, tint)
+}
+
+fn wshot(mut sh: ui.Window, out: str, name: str, no_text: [u8]) -> u8 needs { ui.WindowHost, sang.GpuHost } {
+    let _ = ui.Window.flush(mut sh, no_text, ui.engine.FrameKind.Paint {}, true)
+    let _ = ui.Window.screenshot(sh, "${out}/${name}")
+    0u8
+}
+
+fn water_run(args: [str]) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let out = "out/water"
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--out" {
+            i += 1u64
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("water: --out expects a directory")
+                return 2u8
+            }
+            out = args[i]
+        }
+        i += 1u64
+    }
+    let w = 640.0f32
+    let h = 360.0f32
+    let sh = ui.Window.open(w, h, "sang water proof", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("water: headless open refused (no GPU)")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        std.sys.Stdio.eprintln("water: attach refused (error ${sang.gpu_last_error()})")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    sang.gpu_hdr_set_enabled(true)
+    sang.gpu_env_set_enabled(true)
+    sang.gpu_env_set_colors(math.Vec3.new(0.08f32, 0.11f32, 0.20f32), math.Vec3.new(0.16f32, 0.12f32, 0.22f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 1.0f32)
+    let _ = sang.gpu_env_set_map(sang.GpuEnvMap { intensity: 1.0f32, skyline: 0.2f32, windows: 0.8f32 })
+    sang.gpu_env_set_map_enabled(true)
+    sang.gpu_env_set_view_directional(true)
+    sang.gpu_env_set_surface_enabled(false)
+    sang.gpu_env_set_wet_enabled(false)
+    sang.gpu_env_set_fog_enabled(false)
+    sang.gpu_post_set_filmic(true)
+    sang.gpu_hdr_set_ambient(math.Vec3.new(0.25f32, 0.30f32, 0.40f32), 0.35f32)
+    sang.gpu_hdr_set_exposure(1.0f32)
+    sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+    sang.gpu_set_clear_color(0.02f32, 0.025f32, 0.04f32, 1.0f32)
+    let sun = math.Vec3.new(-0.4f32, 0.8f32, 0.45f32).normalize_or_zero()
+    let sun_col = math.Vec3.new(1.0f32, 0.95f32, 0.85f32)
+    sang.gpu_water_set_sun(sun, sun_col, 1.6f32)
+    sang.gpu_water_set_params(sang.WATER_MODE_LAYERS, 1.0f32, 0.25f32, 1.0f32, 24.0f32)
+    sang.gpu_water_set_enabled(true)
+    let lights: Vec<sang.GpuLight> = [sang.gpu_light_directional(sun, sun_col, 1.6f32)]
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let m_basin = w_upload(w_model(64u64, 48.0f32, 0u32, math.Vec3.new(0.35f32, 0.30f32, 0.22f32)))
+    let m_river = w_upload(w_model(64u64, 48.0f32, 1u32, math.Vec3.new(0.40f32, 0.36f32, 0.25f32)))
+    let m_expanse = w_upload(w_model(64u64, 64.0f32, 2u32, math.Vec3.new(0.30f32, 0.32f32, 0.28f32)))
+    if m_basin == 0u64 || m_river == 0u64 || m_expanse == 0u64 {
+        std.sys.Stdio.eprintln("water: model upload refused (error ${sang.gpu_last_error()})")
+        return 4u8
+    }
+    defer sang.gpu_free_model(m_basin)
+    defer sang.gpu_free_model(m_river)
+    defer sang.gpu_free_model(m_expanse)
+    let basin_zones: Vec<sang.WaterZone> = []
+    basin_zones.push(sang.WaterZone { shape: sang.WATER_SHAPE_DISC, x0: 0.0f32, z0: 0.0f32, x1: 7.0f32, level: 0.0f32, deep_distance: 1.2f32, foam_width: 0.5f32, wave_scale: 0.35f32, wave_speed: 0.08f32 })
+    let _ = sang.gpu_water_set_zones(basin_zones.view_of())
+    let cam1 = sang.iso_camera(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 34.0f32, 13.0f32)
+    let vp1 = sang.ortho_view_projection(cam1, w, h)
+    let inv1 = match math.Mat4.try_inverse(vp1) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    let eye1 = cam1.eye.sub(cam1.target).normalize_or_zero()
+    sang.gpu_water_set_time(0.6f32)
+    let _ = w_frame(cam1, inv1, eye1, lights.view_of(), m_basin, white, w, h)
+    let _ = wshot(mut sh, out, "01_basin.png", no_text.view_of())
+    let river_zones: Vec<sang.WaterZone> = []
+    river_zones.push(sang.WaterZone { shape: sang.WATER_SHAPE_RECT, x0: -20.0f32, z0: -3.0f32, x1: 20.0f32, z1: 3.0f32, level: 0.0f32, deep_distance: 1.0f32, foam_width: 0.4f32, wave_scale: 0.5f32, wave_speed: 0.15f32, current_x: 1.5f32, current_z: 0.3f32 })
+    let _ = sang.gpu_water_set_zones(river_zones.view_of())
+    let cam2 = sang.iso_camera(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 30.0f32, 6.0f32)
+    let vp2 = sang.ortho_view_projection(cam2, w, h)
+    let inv2 = match math.Mat4.try_inverse(vp2) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    let eye2 = cam2.eye.sub(cam2.target).normalize_or_zero()
+    let _ = w_frame(cam2, inv2, eye2, lights.view_of(), m_river, white, w, h)
+    let _ = wshot(mut sh, out, "02_river.png", no_text.view_of())
+    let sea_zones: Vec<sang.WaterZone> = []
+    sea_zones.push(sang.WaterZone { shape: sang.WATER_SHAPE_RECT, x0: -30.0f32, z0: -30.0f32, x1: 30.0f32, z1: 30.0f32, level: 0.0f32, deep_distance: 2.5f32, foam_width: 0.6f32, wave_scale: 0.18f32, wave_speed: 0.05f32, reflection: 0.8f32 })
+    let _ = sang.gpu_water_set_zones(sea_zones.view_of())
+    let cam3 = sang.iso_camera(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 70.0f32, 30.0f32)
+    let vp3 = sang.ortho_view_projection(cam3, w, h)
+    let inv3 = match math.Mat4.try_inverse(vp3) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    let eye3 = cam3.eye.sub(cam3.target).normalize_or_zero()
+    let _ = w_frame(cam3, inv3, eye3, lights.view_of(), m_expanse, white, w, h)
+    let _ = wshot(mut sh, out, "03_expanse.png", no_text.view_of())
+    let _ = sang.gpu_water_set_zones(basin_zones.view_of())
+    let f = 0u64
+    while f < 8u64 {
+        sang.gpu_water_set_time(0.6f32 + f.to_f32() * 0.25f32)
+        let _ = w_frame(cam1, inv1, eye1, lights.view_of(), m_basin, white, w, h)
+        let _ = wshot(mut sh, out, "anim_${f}.png", no_text.view_of())
+        f += 1u64
+    }
+    sang.gpu_water_set_enabled(false)
+    sang.gpu_water_set_time(0.6f32)
+    let _ = w_frame(cam1, inv1, eye1, lights.view_of(), m_basin, white, w, h)
+    let _ = wshot(mut sh, out, "00_no_water.png", no_text.view_of())
+    let st = sang.gpu_draw_stats()
+    std.sys.Stdio.eprintln("water.result draws=${st.draws} instances=${st.instances} captures=12 out=${out}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        provide { ui.WindowHost, sang.GpuHost } {
+            water_run(args.view_of())
+        }
+    }
+}
