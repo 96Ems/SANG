@@ -172,3 +172,15 @@ decoded payloads, including one 5.9 MB mip chain):
   accounting is exact.
 - Note on `sang_gpu_array_push`: the C symbol returns 1 on success, not the
   item count — callers advance by the requested count.
+
+
+## Textures and normal maps
+
+The worker decodes base-color textures as sRGB and normal maps as linear data
+(renormalized mips, Toksvig alpha). Static GLB scenes go through the strict
+textured loader (`glb_load_scene_textured`): real UVs, tangents and
+base-color/normal textures are staged into the same rigid GPU model as
+procedural decor; rigged groups use the same slot pool. The main thread
+registers staged textures with their normal flag and streams tangents and
+per-material normal parameters alongside vertices, indices, materials and
+slots.

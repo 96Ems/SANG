@@ -1892,7 +1892,16 @@ priv fn scene_indices(root: std.json.DocNode, bin: [u8], prim: std.json.DocNode,
 /// use the inverse-transpose. A negative determinant flips the winding
 /// to preserve outward faces. Skins on nodes, textures and
 /// morph targets are explicitly refused rather than badly rendered.
-pub fn glb_load_scene(file: GlbFile) -> GlbStaticScene fails { GlbError } {
+/// shared implementation of static scene loading.
+/// `textured` = false -> exact pre-R6 historical behavior (see the call
+/// sites of glb_load_scene: empty uvs, total texture refusal via
+/// scene_material). `textured` = true -> strict textured mode: real
+/// TEXCOORD_0, rigged_material (baseColor + normal textures parsed,
+/// other PBR maps refused) and a tangent stream when a normalTexture
+/// is present — the textured static scenes feed gpu_model_build_static
+/// (which packs UVs, tangents and normal-texture keys) and
+/// glb_upload_material_textures binds the maps on decode.
+priv fn glb_load_scene_impl(file: GlbFile, textured: bool) -> GlbStaticScene fails { GlbError } {
     let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
     let root = doc.root()
     let bin = file_bin(file)
@@ -1984,16 +1993,25 @@ pub fn glb_load_scene(file: GlbFile) -> GlbStaticScene fails { GlbError } {
                 let n = normal_matrix.transform_vector3(local_normals[i]).normalize_or_zero()
                 normals.push(if n.length_sq() > 0.0f32 { n } else { math.Vec3.Y })
             }
+            let uvs: Vec<f32> = if textured { read_uvs_at(root, bin, attrs, vertex_count)? } else { [] }
             let material = match prim.get("material") {
-                .Some(_) => scene_material(root, json_u64_field(prim, "material")?)?,
+                .Some(_) => {
+                    let mat_index = json_u64_field(prim, "material")?
+                    if textured {
+                        rigged_material(root, mat_index)?
+                    } else {
+                        scene_material(root, mat_index)?
+                    }
+                },
                 .None => default_scene_material(),
             }
-            // N2: the STATIC scene stays exact pre-R6 historical — no
-            // UV reading (empty uvs) and total refusal of textures via
-            // unchanged scene_material. The viewer never textures this
-            // chemin (--textures exige --gpu-skinning/--hdr-pbr/--lineup-demo),
-            // so there is no textured variant of glb_load_scene.
-            let uvs: Vec<f32> = []
+            // Tangents (TANGENT attribute or computed) only when the
+            // material carries a normalTexture (rigged-path policy).
+            let tangents: Vec<math.Vec4> = if material.normal_texture != GLB_TEXTURE_NONE {
+                read_tangents_at(root, bin, attrs, vertex_count, positions.view_of(), normals.view_of(), uvs.view_of(), indices.view_of())?
+            } else {
+                []
+            }
             total_vertices += vertex_count
             total_indices += indices.len()
             total_primitives += 1u64
@@ -2007,6 +2025,7 @@ pub fn glb_load_scene(file: GlbFile) -> GlbStaticScene fails { GlbError } {
                 triangle_count: indices.len() / 3u64,
                 normals_generated: normals_generated,
                 uvs: uvs,
+                tangents: tangents,
             })
         }
     }
@@ -2025,10 +2044,30 @@ pub fn glb_load_scene(file: GlbFile) -> GlbStaticScene fails { GlbError } {
     }
 }
 
+/// Load a static scene (historical loader: empty UVs, textures refused).
+pub fn glb_load_scene(file: GlbFile) -> GlbStaticScene fails { GlbError } {
+    glb_load_scene_impl(file, false)?
+}
+
+/// Load a static scene in strict textured mode: real TEXCOORD_0 UVs,
+/// baseColor/normal textures signaled on materials (other PBR maps
+/// refused), tangent stream when a normalTexture is present. Feed it to
+/// gpu_model_build_static + glb_upload_material_textures +
+/// gpu_model_bind_textures for a textured (normal-mapped) static model.
+pub fn glb_load_scene_textured(file: GlbFile) -> GlbStaticScene fails { GlbError } {
+    glb_load_scene_impl(file, true)?
+}
+
 /// Load a static scene from a GLB file.
 pub fn glb_load_scene_file(path: str) -> GlbStaticScene needs { std.sys.Fs } fails { GlbError } {
     let file = glb_load_file(path)?
     glb_load_scene(file)?
+}
+
+/// Load a static scene from a GLB file in strict textured mode.
+pub fn glb_load_scene_file_textured(path: str) -> GlbStaticScene needs { std.sys.Fs } fails { GlbError } {
+    let file = glb_load_file(path)?
+    glb_load_scene_textured(file)?
 }
 
 /// World bounding box of all primitives of the scene.

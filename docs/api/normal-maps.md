@@ -195,15 +195,17 @@ transfer at sampling; a normal map bypasses both.
 - Wired in the model path only: `fs_main_tex` (direct) and `fs_gbuffer_tex`
   (HDR deferred G-buffer) of WGSL_SKIN_RENDER_TEX_FS — rigid, instanced and
   animated models alike. The merged R1 path and the cutout passes are
-  unchanged; the historical static load (glb_load_scene) stays pre-R6.
+  unchanged; the historical static load (glb_load_scene) stays pre-R6; the strict textured static loader `glb_load_scene_textured` / `glb_load_scene_file_textured` shares the same implementation (`glb_load_scene_impl(file, textured)`): real TEXCOORD_0, `rigged_material` parsing (baseColor + normal textures, other PBR maps refused), and a tangent stream when a `normalTexture` is present. Textured static scenes feed `gpu_model_build_static` (UVs, tangents and normal-texture keys packed) and bind through `glb_upload_material_textures` + `gpu_model_bind_textures`.
 - Deferred wet surfaces: `fs_gbuffer_tex` flags normal-mapped pixels that take the world-space materials in GB0.w (1 instead of 2/3, the free level of the RGB10A2 2-bit alpha); the extended lighting pass rebuilds the geometric normal from the depth derivatives for those pixels and `surface_apply` reads it for the puddle mask and the pool flattening, so a normal map can no longer break the wet ground (dry dots inside pools). Pixels without a map keep w = 2/3 and the bit-identical path.
 - `gpu_debug_read_normal_params(model_id)` reads the stored params back
   without GPU.
 
 ## Status
 
-Done: tangent math (`tangent.blood`), glTF reading on the rigged and
-legacy textured paths (`glb.blood`), the model-level tangent
+Done: tangent math (`tangent.blood`), glTF reading on the rigged,
+legacy and static textured paths (`glb.blood`), staged resource loading of
+base color and normal textures for static scenes and rigged groups
+(`resources.blood`), the model-level tangent
 stream (`gpu_skin.blood`), normal-map textures as linear data
 (`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
 `gpu_upload_normal_texture`), GPU tangent streaming, TBN sampling,
