@@ -2,7 +2,7 @@
 
 ## No backward compatibility before 1.0
 
-SANG tracks the pre-alpha Blood language (0.0.25). **No compatibility
+SANG tracks the pre-alpha Blood language (0.0.26). **No compatibility
 with any earlier version is guaranteed** — neither with an older Blood
 release nor with an older SANG API. When changing an API, replace it
 cleanly: remove the old path and its tests. Do not write migrations

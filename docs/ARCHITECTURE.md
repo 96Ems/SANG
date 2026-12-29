@@ -15,7 +15,7 @@ proofs, physics_queries, move_probe, grid_sort, tasks_probe), and the vendored
 dependencies under vendor/ (abi, image, math, ui and the ui.* satellite
 packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
-and the game state. Blood 0.0.25, release builds on the reference
+and the game state. Blood 0.0.26, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
 Repository layout: sang/ is the library (Blood modules + the FFI C
