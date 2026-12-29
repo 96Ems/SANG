@@ -1,0 +1,117 @@
+namespace sang_mcp
+
+// Executable entry point: sang-mcp --root /absolute/or/relative/project
+
+struct McpOptions {
+    root: str
+    help: bool
+    version: bool
+}
+
+fn mcp_parse_args(args: [str]) -> Result<McpOptions, str> {
+    let options = McpOptions { root: "", help: false, version: false }
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            options.help = true
+            i += 1u64
+        } else if arg == "--version" {
+            options.version = true
+            i += 1u64
+        } else if arg == "--root" {
+            if i + 1u64 >= args.len() { return Result.Err { error: "--root expects a directory" } }
+            if !options.root.is_empty() { return Result.Err { error: "--root may only be passed once" } }
+            options.root = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return Result.Err { error: "unknown argument '${arg}'; usage: sang-mcp --root <directory>" }
+        }
+    }
+    if !options.help && !options.version && options.root.is_empty() {
+        return Result.Err { error: "missing required --root <directory>" }
+    }
+    Result.Ok { value: options }
+}
+
+fn mcp_error_message(error: McpError) -> str {
+    match error {
+        .Protocol { message, .. } => message.clone(),
+        .Tool { message, .. } => message.clone(),
+    }
+}
+
+fn mcp_print_out(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn mcp_run(move server: McpServer) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MCP_MAX_LINE_BYTES))
+    let current = server
+    loop {
+        let next: Option<str> = try { reader.next_line()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("sang-mcp: failed to read a protocol line from stdin")
+                return 1u8
+            }
+        }
+        match next {
+            .None => break,
+            .Some(line) => {
+                let (next_server, response) = mcp_handle_line(move current, line)
+                current = next_server
+                match response {
+                    .Some(text) => {
+                        let output = text
+                        output.push("\n")
+                        if !mcp_print_out(output) {
+                            std.sys.Stdio.eprintln("sang-mcp: failed to write a protocol response")
+                            return 1u8
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        let parsed = mcp_parse_args(args.view_of())
+        let options = match move parsed {
+            .Ok(options) => options,
+            .Err(message) => {
+                std.sys.Stdio.eprintln("sang-mcp: ${message}")
+                return 2u8
+            },
+        }
+        if options.help {
+            let _ = mcp_print_out("sang-mcp 0.1.0\nUsage: sang-mcp --root <directory>\nNewline-delimited MCP over stdio; stdout is reserved for JSON-RPC.\n")
+            return 0u8
+        }
+        if options.version {
+            let _ = mcp_print_out("sang-mcp 0.1.0\n")
+            return 0u8
+        }
+        let root_result: Result<str, McpError> = try { Result.Ok { value: mcp_canonical_root(options.root)? } } catch {
+            e => Result.Err { error: e },
+        }
+        let root = match move root_result {
+            .Ok(root) => root,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("sang-mcp: ${mcp_error_message(e)}")
+                return 2u8
+            },
+        }
+        let server = mcp_server_new(root)
+        mcp_run(move server)
+    }
+}

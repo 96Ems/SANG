@@ -4,7 +4,9 @@ This repository is a **Blood workspace**: `workspace.blood` at the root,
 library package `sang/` (`package.blood` + `.blood` files, namespace `sang`,
 **no entry point**), viewer package `viewer/` (namespace `sang_viewer`, entry
 `sang_viewer.main` — demo consumer of the library, with the `main` and the
-loop outside the lib), vendored dependencies in `vendor/` mounted as members.
+loop outside the lib), separate MCP executable package `mcp/` (namespace
+`sang_mcp`, entry `sang_mcp.main` — stdio agent boundary around the same
+scene APIs), vendored dependencies in `vendor/` mounted as members.
 
 **Blood is pre-alpha (0.0.26).** This Linux workspace (Wayland/Vulkan,
 wgpu-native) is the validated configuration.
@@ -59,16 +61,20 @@ migration or fallback.
 Follow `blood guide style`: simple `let`, numeric suffixes when ambiguous
 (`0u8`), named variants in `match`, visible `.clone()` for copies,
 `m.get_view(k)` for borrowing. Tests in `*_tests.blood`. **Every
-`sang/*.blood` file (sources and tests) explicitly declares
-`namespace sang`** — a file without a namespace exposes nothing to the
-consumer package.
+source and test file explicitly declares the namespace of its package (for
+example `namespace sang` in `sang/`, `namespace sang_mcp` in `mcp/`)** — a file
+without a namespace exposes nothing to the consumer package.
 
 ## Commands (always release, always targeted)
 
 ```sh
 ./scripts/blood check                      # workspace
 ./scripts/blood test --release sang        # sang package tests ONLY
+./scripts/blood test --release sang_editor   # editor package tests ONLY
+./scripts/blood test --release sang_mcp      # MCP package tests ONLY
 ./scripts/blood lint sang
+./scripts/blood lint sang_editor
+./scripts/blood lint sang_mcp
 ./scripts/verify                           # full gate (check + tests + lint + assets)
 ```
 

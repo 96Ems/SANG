@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, mouse drag/wheel edits, draggable inspector fields, inline color picker, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, mouse drag/wheel edits, draggable inspector fields, inline color picker, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -586,7 +586,7 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   closes the box; Cancel leaves document, history and disk untouched.
   Failures (missing command, non-zero exit, timeout, no change, parse error)
   are explicit. The command blocks the UI thread while running. ACP dialogue
-  is planned for a second batch and is not implemented in v0.
+  is not implemented; agent composition uses the separate `sang_mcp` server.
 - Traps: the editor's own test suite checks byte-for-byte equivalence with
   `sang scene edit`; build `out/sang` first so the CLI comparison runs (a
   library-reference fallback exists). Do not save the original while testing;
@@ -595,6 +595,43 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   controls. Agent-facing behavior is unchanged: no implicit command execution
   (explicit Send) and no implicit scene or proposal acceptance (explicit
   Accept).
+
+## MCP scene server (sang_mcp)
+
+The separate executable package `mcp/` (binary `out/sang-mcp`) exposes the
+same textual scenes to MCP agents; it is not an editor panel and not ACP.
+Build and launch it with an explicit root:
+
+```sh
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
+```
+
+Use the workflow **read → check → propose → human review → apply**:
+
+- `scene.read` returns raw text and `base_hash`; `scene.check` returns shared
+  scene/cinematic findings without applying fixes.
+- `scene.propose` takes `path`, `base_hash` and a top-level `operations`
+  array. Values are strings in the SANG scene grammar. It returns a canonical
+  `candidate`, semantic operation diff, diagnostics and `proposal_id` without
+  writing. The id binds the absolute path, base and candidate hashes and needs
+  no in-memory store.
+- `scene.apply` repeats the same path/base/batch and adds `proposal_id` plus
+  `confirm: true` only after human review. It re-reads under a sidecar lock,
+  rejects stale bases, batch mismatch and invalid candidates, writes
+  atomically and verifies the new hash. A fresh server can apply the proposal.
+
+Modern requests use protocol `2026-07-28` and require `_meta` protocolVersion
+and clientCapabilities; `server/discover` is implemented. Legacy `2025-11-25`
+uses `initialize` then `notifications/initialized`. Stdout is JSONL only.
+
+Traps: only portable relative `.scene` paths below `--root` are allowed;
+absolute paths, `..` and symlink escapes are refused. Model and track/key
+asset references are preflighted against the same root before checks. Nested track/key
+operations fail with `nested_edit_unsupported`. The lock coordinates
+cooperating SANG MCP processes, not arbitrary writers. The MCP host must show
+the candidate/diff and gate `confirm: true`; never call apply implicitly or
+retry it blindly. See `docs/api/mcp.md` for the full contract.
 
 ## Cinematics (format 2): dated tracks, pure evaluation, CLI
 

@@ -253,10 +253,11 @@ thread, and presents through `ui.Window.present`. The headless loop calls
 Two modes were requested. Mode (b) is delivered in v0: persistent notes in the
 scene file, written by the Notes panel without any configuration, readable and
 resolvable by an agent through `sang scene notes` / `sang scene note`. Mode
-(a), talking to an ACP harness directly from the editor, is planned for a
-second batch after verifying the official ACP protocol and is **not**
-implemented here; the configurable local command message box remains the only
-outbound integration and never runs without the explicit Send click. The
+(a), talking to an ACP harness directly from the editor, is **not**
+implemented. The configurable local command message box remains the editor's
+only outbound integration and never runs without the explicit Send click.
+Agent composition over MCP is provided separately by `sang_mcp`; see
+`docs/api/mcp.md`. The
 ergonomics batch changed no agent-facing behavior: no implicit command
 execution and no implicit scene or proposal acceptance (Send and Accept stay
 explicit).

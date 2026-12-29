@@ -327,6 +327,14 @@ are real memory costs.
   edit, render and export a scene, or create a project. Every answer exists as
   JSON. The checks find floating objects, halos without a lamp and more, and
   give the cause and the fix.
+- **MCP scene server** (`mcp/`, package `sang_mcp`,
+  [docs/api/mcp.md](docs/api/mcp.md)): separate native stdio JSON-RPC server
+  for agent composition of the same textual scenes. Modern 2026-07-28 and
+  legacy 2025-11-25 are supported; rooted `scene.read`/`scene.check` are
+  read-only, `scene.propose` returns a canonical candidate and semantic diff
+  without writing, and `scene.apply` requires the same batch, base hash,
+  proposal id and explicit confirmation before an atomic verified write.
+  Nested track/key editing is refused until shared nested operations exist.
 - **Visual scene editor** (`editor/`, package `sang_editor`,
   [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
   shared 3D scene render path (left tool rail + object list, central 3D
@@ -353,8 +361,8 @@ are real memory costs.
   natural-language request to a user-configured local command (no key, no
   network, nothing runs before the explicit Send click); the command edits a
   candidate copy, the editor shows a coloured before/after line diff, and the
-  original file changes only after Accept. Dialogue over ACP is planned for a
-  later batch; the configurable-free Notes mode works today.
+  original file changes only after Accept. ACP dialogue is not implemented. Agent access is provided separately by
+  `sang_mcp`; no agent panel is added to the editor.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -509,7 +517,8 @@ the explicit **Send** button; a command failure, timeout, empty change or
 invalid candidate is reported without touching the scene. **Cancel** discards
 a proposal; **Accept** installs it as one undoable history step and saves the
 canonical scene. An empty command disables the box with an explanation.
-Dialogue over ACP is planned for a second batch and is not implemented in v0.
+ACP dialogue is not implemented. The separate `sang_mcp` stdio server is
+the agent integration path; the editor has no agent panel.
 `editor/editor_tests.blood` checks the model/messages/diff logic, notes and
 CLI round trip, mouse/wheel/modifiers edits, thumbnail pixels and upload ids,
 light/ambient edits, the fake-agent flow (cancelled and accepted), byte for
@@ -519,6 +528,24 @@ reproducible headless captures. The captures are
 `docs/images/editor-edited.png`, `docs/images/editor-notes.png`,
 `docs/images/editor-lights.png` and `docs/images/editor-mouse.gif`; the
 interface is laid out for 1280x720 and 960x540.
+
+## MCP scene server
+
+Build and launch the separate server with an explicit project root:
+
+```sh
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
+```
+
+The agent workflow is **read → check → propose → human review → apply**.
+Proposal state is self-contained, so apply also works after a server restart.
+Read/check/propose never write; apply re-reads under a sidecar lock, rejects
+stale bases and invalid candidates, writes atomically and verifies the result.
+Only relative `.scene` files beneath the root are exposed; model and track/key
+asset references are confined to the same root before checks. See
+[docs/api/mcp.md](docs/api/mcp.md) for the protocol, operation schema and
+security limits. There is no AI panel and no ACP adapter in this slice.
 
 ## Prerequisites
 
@@ -597,7 +624,7 @@ Known limits:
 - Editor v0 is a desktop editor validated on the Linux reference platform; its
   free edit camera is separate from the scene camera (no cinematic timeline
   editing, material/puddle authoring, multi-object selection or multi-window
-  workspace yet; ACP dialogue is planned for a second batch). Rotation is yaw
+  workspace yet; ACP dialogue is not implemented). Rotation is yaw
   only (R tool, Y axis), scale is uniform only, framing is anchor-based (not
   mesh bounds) and the selection overlay is an anchor circle with a projected
   XYZ gizmo, not a true mesh outline. Real wheel injection is not verified on
@@ -607,6 +634,11 @@ Known limits:
   thread with a timeout; the editor has no network access and stores no keys.
   Scenes whose relative model paths leave the working copy layout still open,
   with missing-model findings reported by `scene_check`.
+- MCP 0.1.0 exposes only top-level `SceneOp` batches: nested track/key
+  editing, asset import, rendering and interactive editor control are not
+  implemented. Its sidecar lock coordinates cooperating `sang_mcp` processes,
+  not arbitrary local writers, and `confirm: true` must be gated by the MCP
+  host after human review.
 - Windows is young: see the platforms above for what is not proven.
 - The physics built into `sang` is visual only (debris, corpses). Real rigid
   bodies live in the optional [sang_physics](docs/api/physics3d.md) package

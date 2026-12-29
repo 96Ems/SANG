@@ -1,0 +1,98 @@
+namespace sang_mcp
+
+// Shared-engine proofs: the MCP codec produces the same canonical document as
+// direct SceneOps, one batch is one history entry, and cine evaluation stays
+// deterministic. No additional MCP tool is implied by these tests.
+
+fn mcp_shared_doc(text: str) -> sang.SceneDoc {
+    let parsed = sang.scene_parse(text)
+    match move parsed {
+        .Ok(doc) => doc,
+        .Err(_) => {
+            assert false
+            sang.SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] }
+        },
+    }
+}
+
+fn mcp_shared_applied(doc: sang.SceneDoc, operations: Vec<sang.SceneOp>) -> sang.SceneDoc {
+    let applied = sang.scene_apply_batch(doc, operations)
+    match move applied {
+        .Ok(next) => next,
+        .Err(_) => {
+            assert false
+            sang.SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] }
+        },
+    }
+}
+
+test "mcp: codec and direct SceneOps match with grouped undo and comments" {
+    let commented = MCP_TEST_CAMERA.replace("track camera_main {", "# track note\ntrack camera_main {")
+    let commented = commented.replace("  key c0 {", "  # key note\n  key c0 {")
+    let doc = mcp_shared_doc(commented)
+    let arguments = std.json.Value.parse("{\"operations\":${MCP_TEST_ADD_MARKER}}")?
+    let operations = mcp_parse_operations(arguments)?
+    let via_codec = mcp_shared_applied(doc, operations.ops)
+
+    let position: Vec<f32> = []
+    position.push(1.0f32)
+    position.push(0.0f32)
+    position.push(0.0f32)
+    let block = sang.scene_block_new(.Marker, "spawn")
+    let block = sang.scene_block_set(block, "position", sang.SceneValue.Tuple(position))
+    let manual_ops: Vec<sang.SceneOp> = []
+    manual_ops.push(.Add { block: block })
+    let manual = mcp_shared_applied(doc, manual_ops)
+    let candidate = sang.scene_write(via_codec)
+    assert candidate == sang.scene_write(manual)
+    assert candidate.contains("# track note")
+    assert candidate.contains("# key note")
+    assert candidate.contains("track camera_main")
+    assert candidate.contains("key c0")
+
+    let history = sang.scene_history_new(doc)
+    let edited = sang.scene_edit_batch(mut history, operations.ops)
+    match move edited {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    assert history.past.len() == 1u64
+    assert sang.scene_write(history.present) == candidate
+    assert sang.scene_undo(mut history)
+    assert sang.scene_write(history.present) == commented
+    assert sang.scene_redo(mut history)
+    assert sang.scene_write(history.present) == candidate
+}
+
+test "mcp: format 1 comments survive codec editing and canonical round-trip" {
+    let original = "# head\nformat 1\n\nmarker m {\n  # keep\n  position = (0.0, 0.0, 0.0)\n}\n"
+    let doc = mcp_shared_doc(original)
+    let arguments = std.json.Value.parse("{\"operations\":[{\"op\":\"set\",\"id\":\"m\",\"key\":\"position\",\"value\":\"(1.0, 2.0, 3.0)\"}]}")?
+    let operations = mcp_parse_operations(arguments)?
+    let next = mcp_shared_applied(doc, operations.ops)
+    let text = sang.scene_write(next)
+    assert text.starts_with("# head\nformat 1\n")
+    assert text.contains("# keep")
+    assert text.contains("position = (1.0, 2.0, 3.0)")
+    let reparsed = mcp_shared_doc(text)
+    assert sang.scene_write(reparsed) == text
+}
+
+test "mcp: shared cinematic evaluation is deterministic at the same time" {
+    let doc = mcp_shared_doc(MCP_TEST_CAMERA)
+    let planned = sang.scene_plan(doc)
+    let runtime = match move planned {
+        .Ok(plan) => plan,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let plan = sang.cine_plan(doc, runtime)
+    let first = sang.cine_eval_at(plan, 0.5f32, false)
+    let second = sang.cine_eval_at(plan, 0.5f32, false)
+    assert sang.cine_state_same(first, second)
+    let paused = sang.cine_eval_at(plan, 0.5f32, true)
+    assert paused.paused
+    assert std.f32.is_finite(paused.time)
+}

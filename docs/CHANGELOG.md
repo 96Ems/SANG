@@ -6,6 +6,47 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- MCP server vertical slice (package `sang_mcp`, folder `mcp/`, binary
+  `out/sang-mcp`): a separate native Blood stdio JSON-RPC executable around
+  the existing `sang` parser, canonical writer, `SceneOp` batches and
+  scene/cinematic checks — no second engine, no `main` in the library, no AI
+  editor panel and no ACP claim. Modern `2026-07-28` implements per-request
+  `_meta` validation, `server/discover`, `resultType: "complete"` and server
+  identity; legacy `2025-11-25` implements `initialize` /
+  `notifications/initialized` with process-scoped state and no modern result
+  fields. Stdout is newline-delimited JSON only, with bounded inputs and a
+  token-bucket rate limit.
+  Tools are deterministic: rooted `scene.read` and `scene.check` never write;
+  `scene.propose` verifies `base_hash`, applies top-level operations in memory
+  and returns the canonical candidate, semantic operation diff and diagnostics
+  without auto-fix; `scene.apply` repeats the same batch and requires the
+  proposal id, base hash and `confirm: true` after human review. Proposal ids
+  bind canonical path + base hash + candidate hash, so apply works across a
+  server restart without an in-memory store. Apply re-reads under a sidecar
+  lock, refuses stale bases, proposal mismatch and invalid candidates, uses
+  `std.sys.Fs.write_atomic` and verifies the resulting hash. Relative `.scene`
+  paths only; absolute/`..`/backslash paths and symlink escapes are refused.
+  Model and track/key asset references go through the same lexical and
+  symbolic-link preflight before checks, while missing internal assets remain
+  ordinary diagnostics. Cinematic requirements apply only to format 2, so
+  valid format 1 scenes can be proposed and applied with comments intact.
+  Nested track/key operations fail explicitly with `nested_edit_unsupported`.
+  Limits are documented: the lock coordinates cooperating SANG MCP processes,
+  not arbitrary local writers, and the MCP host must gate human confirmation.
+  `scripts/verify` now runs `sang_editor` and `sang_mcp` tests/lints, builds
+  both executables and probes modern discovery. Verification: workspace
+  `check` pass; `sang_mcp` 14/14 release tests pass; `lint` 0 findings;
+  release build pass with the known Clang 23.1.5 vectorization warning; real
+  stdio smoke scripts in `~/Work/blood-tmp/sang_mcp_smoke.py` and
+  `sang_mcp_protocol_smoke.py` pass modern propose/apply/restart/stale replay,
+  legacy lifecycle, metadata errors, traversal/symlink refusal, confirmation,
+  concurrent modification, invalid candidate and rate limiting. The complete
+  `scripts/verify` was attempted twice and the `sang` suite once without
+  `--show-output`; each run stopped at the existing `sang.reverb` timing
+  assertion (3429, 2764 and 2158 >= 1067), while the isolated rerun passes.
+  No audio code changed. Targeted street 8/8, editor 20/20, CLI/scene
+  verification and the new MCP discover probe pass. Docs:
+  `docs/api/mcp.md`, API index, README, SANG skill, ARCHITECTURE and AGENTS.
 - Editor ergonomics batch (branch `editor-ergonomie`, Blood 0.0.26; develop
   `e819975` merged as `8229116`): real-window viewport resize synchronization
   for picking/rendering (`ViewportResize` updates the dimensions used by

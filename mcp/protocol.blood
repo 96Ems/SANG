@@ -1,0 +1,251 @@
+namespace sang_mcp
+
+// Newline-delimited JSON-RPC dispatch for modern 2026-07-28 and legacy
+// 2025-11-25. Modern requests are stateless apart from rate limiting and
+// explicit application handles; legacy state is scoped to this stdio process.
+
+fn mcp_json_valid(value: std.json.Value, depth: u64) -> bool {
+    if depth > 64u64 { return false }
+    match value {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                for j in 0..i {
+                    if keys[i] == keys[j] { return false }
+                }
+                if !mcp_json_valid(values[i].clone(), depth + 1u64) { return false }
+            }
+            true
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                if !mcp_json_valid(items[i].clone(), depth + 1u64) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn mcp_id_encode(value: std.json.Value) -> Option<str> {
+    match value.clone() {
+        std.json.Value.Str { .. } => Option.Some { value: std.json.Value.encode(value) },
+        std.json.Value.Number { .. } => {
+            let signed = value.as_i64()
+            let unsigned = value.as_u64()
+            if signed is .Some(_) || unsigned is .Some(_) {
+                Option.Some { value: std.json.Value.encode(value) }
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn mcp_modern_requested(root: std.json.Value) -> bool {
+    match mcp_field(root, "params") {
+        .Some(params) => mcp_has_field(params, "_meta"),
+        .None => false,
+    }
+}
+
+fn mcp_method_name(root: std.json.Value) -> str {
+    match mcp_field(root, "method") {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn mcp_rate_consume(move server: McpServer) -> (McpServer, bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let elapsed = if now > server.rate_updated_ns { now - server.rate_updated_ns } else { 0u64 }
+    if elapsed >= 15_000_000_000u64 {
+        server.rate_tokens = MCP_RATE_BURST
+    } else {
+        let refill = elapsed * MCP_RATE_PER_SECOND / 1_000_000_000u64
+        let tokens = server.rate_tokens + refill
+        server.rate_tokens = if tokens > MCP_RATE_BURST { MCP_RATE_BURST } else { tokens }
+    }
+    server.rate_updated_ns = now
+    if server.rate_tokens == 0u64 { return (server, false) }
+    server.rate_tokens -= 1u64
+    (server, true)
+}
+
+fn mcp_params(root: std.json.Value) -> std.json.Value fails { McpError } {
+    match mcp_field(root, "params") {
+        .Some(value) => mcp_object(value, "params")?,
+        .None => std.json.object().finish(),
+    }
+}
+
+fn mcp_unsupported_version(requested: str) -> McpError {
+    let data: str = "{\"supported\":"
+    data.push(MCP_SUPPORTED_VERSIONS_JSON)
+    data.push(",\"requested\":")
+    data.push(mcp_json_string(requested))
+    data.push("}")
+    McpError.Protocol {
+        code: -32022i64,
+        message: "Unsupported protocol version",
+        data_json: data,
+    }
+}
+
+fn mcp_validate_modern(params: std.json.Value) -> () fails { McpError } {
+    let meta_value = mcp_required(params, "_meta")?
+    let meta = mcp_object(meta_value, "params._meta")?
+    let version_value = mcp_required(meta, "io.modelcontextprotocol/protocolVersion")?
+    let version = mcp_string(version_value, "io.modelcontextprotocol/protocolVersion")?
+    let capabilities_value = mcp_required(meta, "io.modelcontextprotocol/clientCapabilities")?
+    let _ = mcp_object(capabilities_value, "io.modelcontextprotocol/clientCapabilities")?
+    if version != MCP_MODERN_VERSION { fail mcp_unsupported_version(version) }
+}
+
+fn mcp_require_legacy_ready(server: McpServer) -> () fails { McpError } {
+    if server.legacy_version != MCP_LEGACY_VERSION || !server.legacy_initialized {
+        fail .Protocol {
+            code: -32602i64,
+            message: "Legacy session is not initialized; call initialize and notifications/initialized first",
+            data_json: "",
+        }
+    }
+}
+
+fn mcp_legacy_initialize(move server: McpServer, params: std.json.Value) -> (McpServer, str) fails { McpError } {
+    let _requested = mcp_required_string(params, "protocolVersion")?
+    let capabilities = mcp_required(params, "capabilities")?
+    let _ = mcp_object(capabilities, "capabilities")?
+    let client_info = mcp_required(params, "clientInfo")?
+    let _ = mcp_object(client_info, "clientInfo")?
+    let _name = mcp_required_string(client_info, "name")?
+    let _version = mcp_required_string(client_info, "version")?
+    server.legacy_version = MCP_LEGACY_VERSION
+    server.legacy_initialized = false
+    let result = mcp_initialize_result(MCP_LEGACY_VERSION)
+    (server, result)
+}
+
+fn mcp_dispatch(move server: McpServer, root: std.json.Value, modern: bool) -> (McpServer, str) needs { std.sys.Fs } fails { McpError } {
+    let jsonrpc = mcp_required_string(root, "jsonrpc")?
+    if jsonrpc != "2.0" {
+        fail .Protocol { code: -32600i64, message: "Invalid Request: jsonrpc must be '2.0'", data_json: "" }
+    }
+    let method = mcp_required_string(root, "method")?
+    let params = mcp_params(root)?
+
+    if modern {
+        mcp_validate_modern(params)?
+        if method == "ping" {
+            return (server, mcp_empty_result(true))
+        }
+        if method == "server/discover" {
+            return (server, mcp_discover_result())
+        }
+        if method == "tools/list" {
+            return (server, mcp_tools_list_result(true))
+        }
+        if method == "tools/call" {
+            let name = mcp_required_string(params, "name")?
+            let arguments = mcp_required(params, "arguments")?
+            let _ = mcp_object(arguments, "arguments")?
+            let outcome = mcp_call_tool(server.root, name, arguments)?
+            let result = mcp_tool_result(McpToolResultOptions { modern: true, is_error: false }, outcome.structured_json)
+            return (server, result)
+        }
+        fail .Protocol { code: -32601i64, message: "Method not found: ${method}", data_json: "" }
+    }
+
+    if method == "initialize" {
+        let (next, result) = mcp_legacy_initialize(move server, params)?
+        return (next, result)
+    }
+    if method == "ping" {
+        return (server, mcp_empty_result(false))
+    }
+    if method == "tools/list" {
+        mcp_require_legacy_ready(server)?
+        return (server, mcp_tools_list_result(false))
+    }
+    if method == "tools/call" {
+        mcp_require_legacy_ready(server)?
+        let name = mcp_required_string(params, "name")?
+        let arguments = mcp_required(params, "arguments")?
+        let _ = mcp_object(arguments, "arguments")?
+        let outcome = mcp_call_tool(server.root, name, arguments)?
+        let result = mcp_tool_result(McpToolResultOptions { modern: false, is_error: false }, outcome.structured_json)
+        return (server, result)
+    }
+    fail .Protocol { code: -32601i64, message: "Method not found: ${method}", data_json: "" }
+}
+
+fn mcp_parse_line(line: str) -> std.json.Value fails { McpError } {
+    let parsed: Result<std.json.Value, McpError> = try { Result.Ok { value: std.json.Value.parse(line)? } } catch {
+        std.json.Bad { .. } => Result.Err { error: mcp_protocol_error(-32700i64, "Parse error: malformed JSON") },
+    }
+    match move parsed {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mcp_handle_line(move server: McpServer, line: str) -> (McpServer, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let parsed: Result<std.json.Value, McpError> = try { Result.Ok { value: mcp_parse_line(line)? } } catch {
+        e => Result.Err { error: e },
+    }
+    let root = match move parsed {
+        .Ok(value) => value,
+        .Err(e) => return (server, Option.Some { value: mcp_error_response("null", false, e) }),
+    }
+    if !root.is_object() || !mcp_json_valid(root.clone(), 0u64) {
+        let error = mcp_protocol_error(-32600i64, "Invalid Request: expected one JSON object with unique keys")
+        return (server, Option.Some { value: mcp_error_response("null", false, error) })
+    }
+    let modern = mcp_modern_requested(root.clone())
+    let id_value = mcp_field(root.clone(), "id")
+    let has_id = match id_value.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_id {
+        let (next, allowed) = mcp_rate_consume(move server)
+        server = next
+        if allowed && mcp_method_name(root.clone()) == "notifications/initialized" && !modern && !server.legacy_version.is_empty() {
+            server.legacy_initialized = true
+        }
+        return (server, Option.None)
+    }
+    let id_encoded: Option<str> = match move id_value {
+        .Some(value) => mcp_id_encode(value),
+        .None => Option.None,
+    }
+    let id_json = match move id_encoded {
+        .Some(value) => value,
+        .None => {
+            let (next, _) = mcp_rate_consume(move server)
+            server = next
+            let error = mcp_protocol_error(-32600i64, "Invalid Request: id must be a string or integer")
+            return (server, Option.Some { value: mcp_error_response("null", modern, error) })
+        },
+    }
+    let (next, allowed) = mcp_rate_consume(move server)
+    server = next
+    if !allowed {
+        let error = mcp_protocol_error(429001i64, "MCP request rate limit exceeded; retry later")
+        return (server, Option.Some { value: mcp_error_response(id_json, modern, error) })
+    }
+
+    let work = server.clone()
+    let dispatched: Result<(McpServer, str), McpError> = try {
+        Result.Ok { value: mcp_dispatch(move work, root, modern)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move dispatched {
+        .Ok((next, result)) => {
+            let response = mcp_result_envelope(id_json, result)
+            (next, Option.Some { value: response })
+        },
+        .Err(e) => (server, Option.Some { value: mcp_error_response(id_json, modern, e) }),
+    }
+}

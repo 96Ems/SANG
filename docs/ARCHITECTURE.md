@@ -3,12 +3,12 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 36 members (workspace.blood): the sang library itself, the
+workspace of 37 members (workspace.blood): the sang library itself, the
 sang.core.tasks deterministic parallel-tasks package (folder sang/core/tasks/),
 the sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package (with its
 grid_sort dense-grid counting sort module) and its sang_physics/queries query
-package, the viewer, cli and editor (package sang_editor, folder editor/),
+package, the viewer, cli, editor (package sang_editor, folder editor/) and separate MCP server (package sang_mcp, folder mcp/),
 eighteen examples (minimal, physics, weapon_proof, debris_proof, corpse_proof,
 crowd, street, scale, normal_map, puddle_normal, water, resload, spatial,
 proofs, physics_queries, move_probe, grid_sort, tasks_probe), and the vendored
@@ -22,7 +22,8 @@ Repository layout: sang/ is the library (Blood modules + the FFI C
 sources), sang/core/tasks/ is the pure deterministic parallel-tasks package,
 examples/ are runnable boards and benchmarks, viewer/ is the
 model viewer, cli/ is the scene command tool, editor/ is the visual scene
-editor program package (sang_editor), vendor/ holds the vendored
+editor program package (sang_editor), mcp/ is the separate stdio MCP scene
+server package (sang_mcp), vendor/ holds the vendored
 dependencies, scripts/ the build and verification entry points
 (scripts/blood wrapper, verify, benchmark), docs/ this document, the API
 reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
@@ -36,6 +37,9 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  Editor (editor/, pkg      |  visual scene editor v0: tool rail + object list, 3D viewport (anchor circle + projected XYZ gizmo), free edit camera,
 |  sang_editor)              |  camera separate from the scene camera, modal G/R/S tools, draggable inspector fields, inline color picker,
 |                            |  ambient/light controls, thumbnail palette, persistent scene notes, findings, message box, export, EV_TEXT (InputKind.Text) keyboard path for viewport shortcuts
++---------------------------+
+|  MCP server (mcp/,         |  separate stdio JSON-RPC agent boundary: rooted read/check, stateless SceneOp proposal,
+|  sang_mcp)                 |  explicit confirmed atomic apply, modern 2026-07-28 + legacy 2025-11-25, no editor panel/ACP
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|

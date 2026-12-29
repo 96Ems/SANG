@@ -1,0 +1,319 @@
+namespace sang_mcp
+
+// Shared types, JSON helpers, hashing and protocol constants for sang_mcp.
+// Stdout is reserved for newline-delimited JSON-RPC messages.
+
+pub const MCP_MODERN_VERSION: str = "2026-07-28"
+pub const MCP_LEGACY_VERSION: str = "2025-11-25"
+pub const MCP_SERVER_NAME: str = "sang-mcp"
+pub const MCP_SERVER_VERSION: str = "0.1.0"
+pub const MCP_MAX_SCENE_BYTES: u64 = 16_777_216u64
+pub const MCP_MAX_LINE_BYTES: u64 = 16_777_216u64
+pub const MCP_MAX_OPERATIONS: u64 = 64u64
+pub const MCP_RATE_BURST: u64 = 60u64
+pub const MCP_RATE_PER_SECOND: u64 = 4u64
+
+pub const MCP_SERVER_INFO_JSON: str = "{\"name\":\"sang-mcp\",\"version\":\"0.1.0\"}"
+pub const MCP_SERVER_META_JSON: str = "{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"sang-mcp\",\"version\":\"0.1.0\"}}"
+pub const MCP_SUPPORTED_VERSIONS_JSON: str = "[\"2026-07-28\",\"2025-11-25\"]"
+
+pub enum McpError {
+    Protocol { code: i64, message: str, data_json: str }
+    Tool { kind: str, message: str }
+}
+
+pub struct McpServer {
+    pub root: str
+    pub legacy_version: str
+    pub legacy_initialized: bool
+    pub rate_tokens: u64
+    pub rate_updated_ns: u64
+}
+
+pub struct McpToolOutcome {
+    pub structured_json: str
+}
+
+pub fn mcp_server_new(root: str) -> McpServer needs { std.sys.Clock } {
+    McpServer {
+        root: root.clone(),
+        legacy_version: "",
+        legacy_initialized: false,
+        rate_tokens: MCP_RATE_BURST,
+        rate_updated_ns: std.sys.Clock.now(),
+    }
+}
+
+pub fn mcp_protocol_error(code: i64, message: str) -> McpError {
+    McpError.Protocol { code: code, message: message.clone(), data_json: "" }
+}
+
+pub fn mcp_invalid(message: str) -> McpError {
+    mcp_protocol_error(-32602i64, message)
+}
+
+pub fn mcp_tool_error(kind: str, message: str) -> McpError {
+    McpError.Tool { kind: kind.clone(), message: message.clone() }
+}
+
+pub fn mcp_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return Option.Some { value: values[i].clone() } }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn mcp_has_field(value: std.json.Value, key: str) -> bool {
+    match mcp_field(value, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn mcp_required(value: std.json.Value, key: str) -> std.json.Value fails { McpError } {
+    match mcp_field(value, key) {
+        .Some(v) => v,
+        .None => fail .Protocol {
+            code: -32602i64,
+            message: "Missing required field ${key}",
+            data_json: "",
+        },
+    }
+}
+
+pub fn mcp_string(value: std.json.Value, field: str) -> str fails { McpError } {
+    match value.as_str() {
+        .Some(s) => s,
+        .None => fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} must be a string",
+            data_json: "",
+        },
+    }
+}
+
+pub fn mcp_required_string(value: std.json.Value, key: str) -> str fails { McpError } {
+    let field = mcp_required(value, key)?
+    mcp_string(field, key)?
+}
+
+pub fn mcp_object(value: std.json.Value, field: str) -> std.json.Value fails { McpError } {
+    if !value.is_object() {
+        fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} must be an object",
+            data_json: "",
+        }
+    }
+    value.clone()
+}
+
+pub fn mcp_bool(value: std.json.Value, field: str) -> bool fails { McpError } {
+    match value.as_bool() {
+        .Some(b) => b,
+        .None => fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} must be a boolean",
+            data_json: "",
+        },
+    }
+}
+
+pub fn mcp_f32(value: std.json.Value, field: str) -> f32 fails { McpError } {
+    let number = match value.as_f64() {
+        .Some(n) => n,
+        .None => match value.as_u64() {
+            .Some(n) => n.to_f64(),
+            .None => fail .Protocol {
+                code: -32602i64,
+                message: "Field ${field} must be a number",
+                data_json: "",
+            },
+        },
+    }
+    if !std.f64.is_finite(number) {
+        fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} must be finite",
+            data_json: "",
+        }
+    }
+    let out = number.to_f32()
+    if !std.f32.is_finite(out) {
+        fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} is outside the f32 range",
+            data_json: "",
+        }
+    }
+    out
+}
+
+pub fn mcp_required_f32(value: std.json.Value, key: str) -> f32 fails { McpError } {
+    let field = mcp_required(value, key)?
+    mcp_f32(field, key)?
+}
+
+pub fn mcp_check_keys(value: std.json.Value, allowed: [str], field: str) -> () fails { McpError } {
+    match value {
+        std.json.Value.Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let known = for candidate in allowed {
+                    if key == candidate { break true }
+                } else { false }
+                if !known {
+                    fail .Protocol {
+                        code: -32602i64,
+                        message: "Unknown field ${key} in ${field}",
+                        data_json: "",
+                    }
+                }
+            }
+        },
+        _ => fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} must be an object",
+            data_json: "",
+        },
+    }
+}
+
+pub fn mcp_json_string(text: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.str(text)
+    writer.finish()
+}
+
+pub fn mcp_sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..32u64 {
+        let value = digest[i].to_u64()
+        let high = (value >> 4u64) & 15u64
+        let low = value & 15u64
+        out.push(std.text.from_scalar(digits.byte(high).to_u32()))
+        out.push(std.text.from_scalar(digits.byte(low).to_u32()))
+    }
+    out
+}
+
+pub fn mcp_text_hash(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    mcp_sha256_hex(bytes.view_of())
+}
+
+pub fn mcp_valid_hash(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let lower = c >= 97u8 && c <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+pub fn mcp_require_hash(value: std.json.Value, field: str) -> str fails { McpError } {
+    let hash = mcp_string(value, field)?
+    if !mcp_valid_hash(hash) {
+        fail .Protocol {
+            code: -32602i64,
+            message: "Field ${field} must be 64 lowercase hexadecimal characters",
+            data_json: "",
+        }
+    }
+    hash
+}
+
+pub fn mcp_proposal_id(absolute_path: str, base_hash: str, candidate_hash: str) -> str {
+    let input: str = "sang-mcp-proposal-v1\n"
+    input.push(absolute_path)
+    input.push("\n")
+    input.push(base_hash)
+    input.push("\n")
+    input.push(candidate_hash)
+    mcp_text_hash(input)
+}
+
+pub fn mcp_result_finish(move writer: std.json.Writer, modern: bool) -> str {
+    if modern { writer.field_raw("_meta", MCP_SERVER_META_JSON) ?? () }
+    writer.end_object()
+    writer.finish()
+}
+
+pub fn mcp_result_envelope(id_json: str, result_json: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("jsonrpc", "2.0")
+    writer.field_raw("id", id_json) ?? ()
+    writer.field_raw("result", result_json) ?? ()
+    writer.end_object()
+    writer.finish()
+}
+
+pub fn mcp_error_envelope(id_json: str, code: i64, message: str, data_json: str) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("jsonrpc", "2.0")
+    out.field_raw("id", id_json) ?? ()
+    out.key("error")
+    out.begin_object()
+    out.field_i64("code", code)
+    out.field_str("message", message)
+    if !data_json.is_empty() { out.field_raw("data", data_json) ?? () }
+    out.end_object()
+    out.end_object()
+    out.finish()
+}
+
+@derive(Copy)
+pub struct McpToolResultOptions {
+    pub modern: bool
+    pub is_error: bool
+}
+
+pub fn mcp_tool_result(options: McpToolResultOptions, structured_json: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    if options.modern { writer.field_str("resultType", "complete") }
+    writer.key("content")
+    writer.begin_array()
+    writer.begin_object()
+    writer.field_str("type", "text")
+    writer.field_str("text", structured_json)
+    writer.end_object()
+    writer.end_array()
+    writer.field_raw("structuredContent", structured_json) ?? ()
+    writer.field_bool("isError", options.is_error)
+    mcp_result_finish(move writer, options.modern)
+}
+
+pub fn mcp_tool_error_json(kind: str, message: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.key("error")
+    writer.begin_object()
+    writer.field_str("kind", kind)
+    writer.field_str("message", message)
+    writer.end_object()
+    writer.end_object()
+    writer.finish()
+}
+
+pub fn mcp_error_response(id_json: str, modern: bool, error: McpError) -> str {
+    match error {
+        .Protocol { code, message, data_json } => mcp_error_envelope(id_json, code, message, data_json),
+        .Tool { kind, message } => {
+            let structured = mcp_tool_error_json(kind, message)
+            let result = mcp_tool_result(McpToolResultOptions { modern: modern, is_error: true }, structured)
+            mcp_result_envelope(id_json, result)
+        },
+    }
+}

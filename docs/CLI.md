@@ -44,8 +44,9 @@ sang cine render <scene> --at <t> --out <png> [--width <px>] [--height <px>] [--
 ```
 
 Every command accepts `--json`; `--help` / `-h` prints usage. `sang help
---json` lists commands, flags, JSON fields and exit codes (there is no MCP
-server).
+--json` lists commands, flags, JSON fields and exit codes. The CLI itself is
+not an MCP server; the separate `sang_mcp` package provides that stdio
+boundary (see `docs/api/mcp.md`).
 
 ### `sang new`
 

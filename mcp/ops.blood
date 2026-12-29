@@ -1,0 +1,197 @@
+namespace sang_mcp
+
+// JSON operation codec for the first MCP slice. Property values deliberately
+// use the existing SANG scene grammar, exactly like 'sang scene edit'.
+
+pub struct McpOperations {
+    pub ops: Vec<sang.SceneOp>
+    pub json: str
+}
+
+fn mcp_ops_id(value: std.json.Value, key: str) -> str fails { McpError } {
+    let id = mcp_required_string(value, key)?
+    if !sang.scene_ident_valid(id) {
+        fail .Tool {
+            kind: "invalid_operation",
+            message: "Invalid id '${id}' in '${key}'; use letters, digits, '_' or '-', starting with a letter or '_'",
+        }
+    }
+    id
+}
+
+fn mcp_ops_value(text: str, key: str) -> sang.SceneValue fails { McpError } {
+    let parsed = sang.scene_value_parse(text)
+    match move parsed {
+        .Ok(v) => v,
+        .Err(e) => fail .Tool {
+            kind: "invalid_value",
+            message: "Invalid scene value for '${key}': ${e.message} (fix: ${e.remedy})",
+        },
+    }
+}
+
+fn mcp_ops_reject_nested(value: std.json.Value) -> () fails { McpError } {
+    let reserved = ["track_id", "key_id", "parent_id", "time"]
+    for field in reserved {
+        if mcp_has_field(value, field) {
+            fail .Tool {
+                kind: "nested_edit_unsupported",
+                message: "Nested track/key editing is not implemented in sang_mcp 0.1.0; shared nested SceneOps are required first",
+            }
+        }
+    }
+}
+
+fn mcp_ops_kind(value: std.json.Value) -> sang.SceneKind fails { McpError } {
+    let name = mcp_required_string(value, "kind")?
+    match sang.scene_kind_parse(name) {
+        .Some(kind) => kind,
+        .None => fail .Tool { kind: "invalid_operation", message: "Unknown scene block kind '${name}'" },
+    }
+}
+
+fn mcp_ops_add(value: std.json.Value) -> sang.SceneOp fails { McpError } {
+    mcp_check_keys(value, ["op", "kind", "id", "props"], "add operation")?
+    let kind = mcp_ops_kind(value)?
+    if kind == .Track || kind == .Key {
+        fail .Tool {
+            kind: "nested_edit_unsupported",
+            message: "Adding track/key blocks is refused until shared nested SceneOps exist",
+        }
+    }
+    if kind == .Puddle || kind == .EnvCard || kind == .Properties || kind == .Overrides {
+        fail .Tool {
+            kind: "invalid_operation",
+            message: "Block kind '${sang.scene_kind_name(kind)}' is nested and cannot be added at top level",
+        }
+    }
+    if kind == .Ambient || kind == .World {
+        fail .Tool {
+            kind: "invalid_operation",
+            message: "Block kind '${sang.scene_kind_name(kind)}' cannot be added with an id; use set-block",
+        }
+    }
+    let id = mcp_ops_id(value, "id")?
+    let block = sang.scene_block_new(kind, id)
+    let props = mcp_required(value, "props")?
+    match props {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key.is_empty() { fail .Tool { kind: "invalid_operation", message: "add props keys must not be empty" } }
+                let val = mcp_ops_value(mcp_string(values[i].clone(), key)?, key)?
+                if key.starts_with("properties.") {
+                    let free_key = key[11u64..key.len()].clone()
+                    if free_key.is_empty() { fail .Tool { kind: "invalid_operation", message: "properties. requires a property name" } }
+                    block = sang.scene_block_set_free(block, free_key, val)
+                } else if key.starts_with("overrides.") {
+                    let override_key = key[10u64..key.len()].clone()
+                    if override_key.is_empty() { fail .Tool { kind: "invalid_operation", message: "overrides. requires a child.property name" } }
+                    block = sang.scene_block_set_override(block, override_key, val)
+                } else {
+                    block = sang.scene_block_set(block, key, val)
+                }
+            }
+        },
+        _ => fail .Protocol { code: -32602i64, message: "Field 'props' must be an object of scene-grammar strings", data_json: "" },
+    }
+    .Add { block: block }
+}
+
+fn mcp_ops_one(value: std.json.Value) -> sang.SceneOp fails { McpError } {
+    mcp_object(value, "operation")?
+    mcp_ops_reject_nested(value)?
+    let name = mcp_required_string(value, "op")?
+    if name == "add" { return mcp_ops_add(value)? }
+    if name == "add_track" || name == "remove_track" || name == "add_key" || name == "remove_key" || name == "set_key" || name == "move_key" || name == "add-track" || name == "remove-track" || name == "add-key" || name == "remove-key" || name == "set-key" || name == "move-key" {
+        fail .Tool {
+            kind: "nested_edit_unsupported",
+            message: "Operation '${name}' is refused until shared nested track/key SceneOps exist",
+        }
+    }
+    if name == "remove" {
+        mcp_check_keys(value, ["op", "id"], "remove operation")?
+        return .Remove { id: mcp_ops_id(value, "id")? }
+    }
+    if name == "move" {
+        mcp_check_keys(value, ["op", "id", "dx", "dy", "dz"], "move operation")?
+        return .Move {
+            id: mcp_ops_id(value, "id")?,
+            dx: mcp_required_f32(value, "dx")?,
+            dy: mcp_required_f32(value, "dy")?,
+            dz: mcp_required_f32(value, "dz")?,
+        }
+    }
+    if name == "move_to" || name == "move-to" {
+        mcp_check_keys(value, ["op", "id", "x", "y", "z"], "move_to operation")?
+        return .MoveTo {
+            id: mcp_ops_id(value, "id")?,
+            x: mcp_required_f32(value, "x")?,
+            y: mcp_required_f32(value, "y")?,
+            z: mcp_required_f32(value, "z")?,
+        }
+    }
+    if name == "rotate" {
+        mcp_check_keys(value, ["op", "id", "delta_deg"], "rotate operation")?
+        return .Rotate { id: mcp_ops_id(value, "id")?, delta_deg: mcp_required_f32(value, "delta_deg")? }
+    }
+    if name == "scale" {
+        mcp_check_keys(value, ["op", "id", "scale"], "scale operation")?
+        return .Scale { id: mcp_ops_id(value, "id")?, scale: mcp_required_f32(value, "scale")? }
+    }
+    if name == "duplicate" {
+        mcp_check_keys(value, ["op", "id", "new_id"], "duplicate operation")?
+        return .Duplicate { id: mcp_ops_id(value, "id")?, new_id: mcp_ops_id(value, "new_id")? }
+    }
+    if name == "set" {
+        mcp_check_keys(value, ["op", "id", "key", "value"], "set operation")?
+        return .SetProperty {
+            id: mcp_ops_id(value, "id")?,
+            key: mcp_required_string(value, "key")?,
+            value: mcp_ops_value(mcp_required_string(value, "value")?, "value")?,
+        }
+    }
+    if name == "set-block" || name == "set_block" {
+        mcp_check_keys(value, ["op", "kind", "key", "value"], "set-block operation")?
+        let kind = mcp_ops_kind(value)?
+        if kind != .Ambient && kind != .World {
+            fail .Tool { kind: "invalid_operation", message: "set-block currently supports only ambient or world, like the CLI" }
+        }
+        return .SetBlockProperty {
+            kind: kind,
+            key: mcp_required_string(value, "key")?,
+            value: mcp_ops_value(mcp_required_string(value, "value")?, "value")?,
+        }
+    }
+    if name == "unset" {
+        mcp_check_keys(value, ["op", "id", "key"], "unset operation")?
+        return .UnsetProperty {
+            id: mcp_ops_id(value, "id")?,
+            key: mcp_required_string(value, "key")?,
+        }
+    }
+    if name == "rename" {
+        mcp_check_keys(value, ["op", "id", "new_id"], "rename operation")?
+        return .Rename { id: mcp_ops_id(value, "id")?, new_id: mcp_ops_id(value, "new_id")? }
+    }
+    fail .Tool { kind: "invalid_operation", message: "Unknown edit operation '${name}'" }
+}
+
+pub fn mcp_parse_operations(arguments: std.json.Value) -> McpOperations fails { McpError } {
+    let value = mcp_required(arguments, "operations")?
+    match value {
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 { fail .Tool { kind: "invalid_operations", message: "operations must contain at least one operation" } }
+            if items.len() > MCP_MAX_OPERATIONS {
+                fail .Tool { kind: "invalid_operations", message: "operations exceeds the ${MCP_MAX_OPERATIONS}-operation limit" }
+            }
+            let ops: Vec<sang.SceneOp> = Vec.with_capacity<sang.SceneOp>(items.len())
+            for i in 0..items.len() {
+                ops.push(mcp_ops_one(items[i].clone())?)
+            }
+            let json = std.json.Value.encode(std.json.Value.List { items: items })
+            McpOperations { ops: move ops, json: json }
+        },
+        _ => fail .Protocol { code: -32602i64, message: "Field 'operations' must be an array", data_json: "" },
+    }
+}
