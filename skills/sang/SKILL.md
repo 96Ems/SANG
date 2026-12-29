@@ -272,6 +272,11 @@ linear space, `RGBA8UnormSrgb`) with real `TEXCOORD_0` UVs.
 sang.gpu_set_textures_enabled(true)                 // default false
 ```
 
+
+### Uploading every material texture in one call
+
+Use sang.glb_upload_material_textures(file) (needs GpuHost): it resolves and uploads every texture referenced by the GLB materials — baseColorTexture in sRGB, normalTexture as linear data via gpu_upload_normal_texture — and returns GPU ids indexed by glTF texture index, ready for gpu_model_bind_textures. A glTF texture used as both color and normal is refused (ConflictingTextureRoles); the same image under two texture indices is allowed. The viewer --textures path and examples/crowd use this call.
+
 ## Normal map tangents
 
 ```blood

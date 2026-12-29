@@ -74,13 +74,16 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 - Zero cost without a normal map: the tangent stream is read or computed
   only when the material carries a `normalTexture`; otherwise it
   stays empty.
-- Boundaries until the rendering increment lands: the parsed normal map
-  is stored but never sampled; the static scene path still refuses all
-  textures, the historical rigged mode still refuses any texture, and
-  `occlusionTexture` / `emissiveTexture` /
-  `metallicRoughnessTexture` remain refused with
-  `UnsupportedTexture`.
-
+- Rendering increment landed: the standard textured path samples the
+  normal map — `glb_upload_material_textures` (glb_texture.blood)
+  resolves and uploads every material texture in one call (baseColor in
+  sRGB via `gpu_upload_texture`, normalTexture as linear data via
+  `gpu_upload_normal_texture`), and the viewer `--textures` path and
+  `examples/crowd` use it, so a normal-mapped GLB binds and renders
+  with no special code. A glTF texture used as both base color and
+  normal map is refused (`ConflictingTextureRoles`); the same image
+  under two glTF texture indices is allowed. Known limit: the async
+  resource loader (resources.blood) still resolves base colors only.
 - The model-level stream `GpuModelData.tangents` is filled by
   `gpu_model_build_impl` (rigged) and `gpu_model_build_legacy_impl`
   (legacy) only when the primitives carry a full tangent stream
@@ -239,3 +242,19 @@ path; merged R1, cutout passes and staged loading do not carry them yet.
 The `--grid` mode retains the earlier eight captures for mirrored UVs,
 rotation, negative scale and flat-map pixel identity. Reference scenes without
 normal maps remain covered by `scripts/reference-hashes`.
+## Upload API — glb_texture.blood (rendering increment)
+
+| Item | Signature |
+|---|---|
+| `GlbResolvedNormal` | struct: material, texture, image, mime, byte_length, buffer_view, sampler, scale |
+| `glb_resolve_normal` | (file: GlbFile, material_index: u64) -> Option<GlbResolvedNormal> fails { GlbError } — validated normalTexture chain, .None when absent |
+| `glb_upload_material_textures` | (file: GlbFile) -> Vec<u64> needs { GpuHost } fails { GlbError } — uploads every referenced texture, ids indexed by glTF texture index (0 = none), the format gpu_model_bind_textures expects |
+
+Policy: baseColorTexture uploads in sRGB (gpu_upload_texture), normalTexture
+as linear data (gpu_upload_normal_texture: renormalized mips, Toksvig factor
+in alpha). One glTF texture index used in both roles is refused
+(ConflictingTextureRoles); the same image under two indices uploads twice
+with the right format each. A refused GPU upload fails with
+TextureUploadFailed { texture, code }. Known limit: resources.blood (async
+loader) still resolves base colors only — a normal-mapped GLB loaded through
+resource_load_sync fails at bind with an explicit error.

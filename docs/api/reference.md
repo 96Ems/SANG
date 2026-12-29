@@ -336,6 +336,10 @@ module documents in this directory.
 - glb_sampler (fn)
 - glb_resolve_base_color (fn)
 
+- glb_resolve_normal (fn) — (file, material_index) -> Option<GlbResolvedNormal>: validated normalTexture chain (texture -> image -> sampler + scale), .None when absent
+- GlbResolvedNormal (struct) — material, texture, image, mime, byte_length, buffer_view, sampler, scale
+- glb_upload_material_textures (fn) — (file) -> Vec<u64> needs { GpuHost } fails { GlbError }: uploads every material texture in one call (baseColor sRGB, normalTexture linear data), ids indexed by glTF texture index; refuses ConflictingTextureRoles and TextureUploadFailed
+
 ## Gpu — gpu.blood
 
 - GpuVertex (struct)

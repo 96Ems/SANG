@@ -82,7 +82,9 @@ script bakes the detailed mesh into a 1024px orthographic normal map, then
 renders light/mapped/detailed triplets in HDR with PCF shadows, painted metal,
 a grazing key light and cyan/magenta neon lighting.
 
-![Armoured door rendered with its baked normal map](docs/images/normal-map-door.png)
+![Armoured door: low-poly without map, same low-poly with normal map, detailed mesh — left to right](docs/images/normal-map-door.gif)
+
+*Left to right: low-poly without map (66 triangles), the same low-poly with its baked normal map (66 triangles), detailed mesh (51,234 triangles).*
 
 ```sh
 ./scripts/blood build normal_map.main --release -o out/normal-map
