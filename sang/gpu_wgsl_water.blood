@@ -60,7 +60,7 @@ struct WaterUniform {
 "
 
 /// Open quality values, the mirrored VP and validity flags for scene targets.
-/// q0..q4 are the 20 floats packed by water_pack_quality; params.x/y indicate
+/// q0..q6 are the 28 floats packed by water_pack_quality; params.x/y indicate
 /// that the planar reflection/refraction target is valid this frame.
 const WGSL_WATER_EXTENSION: str = r"
 struct WaterExtension {
@@ -69,6 +69,8 @@ struct WaterExtension {
     q2: vec4<f32>,
     q3: vec4<f32>,
     q4: vec4<f32>,
+    q5: vec4<f32>,
+    q6: vec4<f32>,
     mirror_vp: mat4x4<f32>,
     main_vp: mat4x4<f32>,
     params: vec4<f32>,
@@ -200,6 +202,7 @@ fn fs_water(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let z4 = water.zones[zone * 8 + 4];
     let z5 = water.zones[zone * 8 + 5];
     let z6 = water.zones[zone * 8 + 6];
+    let z7 = water.zones[zone * 8 + 7];
     let shallow = z2.xyz;
     let deep = z3.xyz;
     let foam_col = z4.xyz;
@@ -209,10 +212,11 @@ fn fs_water(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let deep_distance = z1.z;
     let foam_width = z1.w;
     let current = z5.xy;
+    let current_gain = z7.x;
     let reflection = z5.z;
     let refraction = z5.w;
     let zone_mode = u32(z6.x);
-    // Open quality block: q0..q4 mirror water_pack_quality exactly.
+    // Open quality block: q0..q6 mirror water_pack_quality exactly.
     let planar_zone = ext.params.x > 0.5 && abs(z1.y - ext.q1.y) < 0.01;
     let refract_zone = ext.params.y > 0.5 && abs(z1.y - ext.q1.y) < 0.01;
     let flow_two_phase = ext.q3.z > 0.5;
@@ -330,7 +334,7 @@ fn fs_water(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let absorption = mix(vec3<f32>(1.0), body * 1.8, absorption_amount);
     // Legacy refraction is retained for Stylized. Realistic uses a separate
     // below-water render; its alpha is zero where no clipped geometry exists.
-    let px = water.params2.z * refraction / max(thick, 0.25);
+    let px = water.params2.z * refraction * ext.q5.w / max(thick, 0.25);
     let refract_uv = clamp(uv + vec2<f32>(n.x, n.z) * px / def.params2.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     var scene = textureSampleLevel(hdr_color, water_samp, refract_uv, 0.0).rgb;
     var scene_valid = 1.0;
@@ -345,7 +349,7 @@ fn fs_water(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let noise = flow.b;
     let foam_noise = mix(1.0, 0.25 + 0.75 * smoothstep(0.25, 0.75, noise), foam_irregularity);
     let foam = water_foam_factor(thick, foam_width, noise) * foam_noise;
-    let k = fres * reflection * smoothstep(0.0, 0.35, thick);
+    let k = clamp(fres * reflection * ext.q5.x * smoothstep(0.0, 0.35, thick), 0.0, 0.90);
     let crest = pow(0.5 + 0.5 * cos(swell_phase), 10.0) * clamp(z6.w, 0.0, 1.0);
     // Current-aligned, advected streaks make direction readable in motion.
     // They fade out completely for zones without a current.
@@ -361,8 +365,8 @@ fn fs_water(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let current_patch = smoothstep(0.35, 0.70, current_noise);
     let current_packet = pow(0.5 + 0.5 * sin(flow_along * 1.6 + flow_across * 0.7), 6.0);
     let current_streak = pow(current_wave, 14.0) * (0.10 + 0.90 * current_packet) * (0.20 + 0.80 * current_patch) * smoothstep(0.05, 0.8, current_speed);
-    let lit = seen * (1.0 - k) + refl * k + water.sun_color.rgb * (spec * reflection) + shallow * (crest * 0.16 + current_streak * 0.38);
-    let col = mix(lit, foam_col, foam * 0.90);
+    let lit = seen * (1.0 - k) + refl * k + water.sun_color.rgb * (spec * reflection * ext.q5.y) + shallow * (crest * 0.16) + foam_col * (current_streak * current_gain);
+    let col = mix(lit, foam_col, clamp(foam * 0.90 * ext.q5.z, 0.0, 1.0));
     return vec4<f32>(col, 1.0);
 }
 "
@@ -435,6 +439,7 @@ fn fs_water_mesh(in: WaterMeshIn, @builtin(position) fc: vec4<f32>) -> @location
     let z3 = water.zones[zone * 8u + 3u];
     let z4 = water.zones[zone * 8u + 4u];
     let z5 = water.zones[zone * 8u + 5u];
+    let z7 = water.zones[zone * 8u + 7u];
     if (i32(z0.x) == 1 && distance(in.base_pos.xz, vec2<f32>(z0.y, z0.z)) > z0.w) { discard; }
     let depth = textureLoad(gb_depth, coord, 0);
     if (depth >= 1.0) { discard; }
@@ -450,6 +455,7 @@ fn fs_water_mesh(in: WaterMeshIn, @builtin(position) fc: vec4<f32>) -> @location
     if (scene_wp.y > z1.y + 0.001) { discard; }
     let t = water.params.x;
     let current = z5.xy;
+    let current_gain = z7.x;
     let flow_uv = in.base_pos.xz * water.params2.x - current * (t * water.params2.y);
     let flow = textureSampleLevel(flow_map, water_samp, flow_uv, 0.0);
     let fdir = flow.rg * 2.0 - 1.0;
@@ -489,7 +495,7 @@ fn fs_water_mesh(in: WaterMeshIn, @builtin(position) fc: vec4<f32>) -> @location
     let sparkle_phase = water_hash21(sparkle_cell + vec2<f32>(19.0, 37.0)) * 6.2831853;
     let sparkle = smoothstep(0.70, 0.98, sparkle_random) * (0.55 + 0.45 * sin(t * 5.0 + sparkle_phase));
     let spec = (pow(sun_dot, 16.0) * 0.08 + pow(sun_dot, 72.0) * sparkle * 0.28) * trail * water.sun.w;
-    let px = water.params2.z * z5.w / max(thick, 0.25);
+    let px = water.params2.z * z5.w * ext.q5.w / max(thick, 0.25);
     let refract_uv = clamp(uv + vec2<f32>(n.x, n.z) * px / def.params2.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     var scene = textureSampleLevel(hdr_color, water_samp, refract_uv, 0.0).rgb;
     var scene_valid = 1.0;
@@ -503,11 +509,23 @@ fn fs_water_mesh(in: WaterMeshIn, @builtin(position) fc: vec4<f32>) -> @location
     let absorption = mix(vec3<f32>(1.0), body * 1.8, clamp((0.10 + 0.55 * dm) * max(ext.q4.y, 0.0), 0.0, 1.0));
     let bottom = mix(body, scene * absorption, scene_valid);
     let seen = mix(bottom, body, 0.04 + 0.90 * smoothstep(0.10, 0.85, dm));
-    let k = fres * z5.z * smoothstep(0.0, 0.35, thick);
+    let k = clamp(fres * z5.z * ext.q5.x * smoothstep(0.0, 0.35, thick), 0.0, 0.90);
     let foam_noise = mix(1.0, 0.25 + 0.75 * smoothstep(0.25, 0.75, flow.b), clamp(ext.q4.x, 0.0, 1.0));
     let foam = water_foam_factor(thick, z1.w, flow.b) * foam_noise;
-    let lit = seen * (1.0 - k) + refl * k + water.sun_color.rgb * (spec * z5.z);
-    return vec4<f32>(mix(lit, z4.xyz, foam * 0.90), 1.0);
+    let current_speed = length(current);
+    var current_dir = vec2<f32>(1.0, 0.0);
+    if (current_speed > 0.001) { current_dir = current / current_speed; }
+    let current_side = vec2<f32>(-current_dir.y, current_dir.x);
+    let flow_along = dot(in.base_pos.xz, current_dir) - t * current_speed;
+    let flow_across = dot(in.base_pos.xz, current_side);
+    let current_wave = 0.5 + 0.5 * sin(flow_across * 7.0 + sin(flow_along * 0.55) * 1.4);
+    let current_uv = vec2<f32>(flow_along * 0.10, flow_across * 0.65);
+    let current_noise = textureSampleLevel(flow_map, water_samp, current_uv, 0.0).b;
+    let current_patch = smoothstep(0.35, 0.70, current_noise);
+    let current_packet = pow(0.5 + 0.5 * sin(flow_along * 1.6 + flow_across * 0.7), 6.0);
+    let current_streak = pow(current_wave, 14.0) * (0.10 + 0.90 * current_packet) * (0.20 + 0.80 * current_patch) * smoothstep(0.05, 0.8, current_speed);
+    let lit = seen * (1.0 - k) + refl * k + water.sun_color.rgb * (spec * z5.z * ext.q5.y) + z4.xyz * (current_streak * current_gain);
+    return vec4<f32>(mix(lit, z4.xyz, clamp(foam * 0.90 * ext.q5.z, 0.0, 1.0)), 1.0);
 }
 "
 
