@@ -37,6 +37,51 @@ fn test_position(s: EditorState, id: str) -> math.Vec3 {
     }
 }
 
+
+fn test_output_code(o: std.sys.Output) -> i32 {
+    match o.status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => -number.to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+}
+
+fn test_run_out_sang(args: [str]) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Fs } {
+    if !(std.sys.Fs.exists("out/sang") ?? false) { return Option.None }
+    let cmd = std.sys.command("out/sang")
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match move res {
+        .Ok(o) => Option.Some { value: o },
+        .Err(_) => Option.None,
+    }
+}
+
+fn test_prop_color_is(b: sang.SceneBlock, key: str, hex: str) -> bool {
+    match sang.scene_prop(b, key) {
+        .Some(.ColorHex(h)) => h == hex,
+        _ => false,
+    }
+}
+
+fn test_count_unique_pixels(pixels: Vec<u8>, size: u64) -> u64 {
+    let buckets: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let total = size * size
+    for i in 0..total {
+        let r = pixels[i * 4u64].to_u64() / 16u64
+        let g = pixels[i * 4u64 + 1u64].to_u64() / 16u64
+        let b = pixels[i * 4u64 + 2u64].to_u64() / 16u64
+        let key = r * 256u64 + g * 16u64 + b
+        if !buckets.contains(key) { buckets.push(key) }
+        if buckets.len() >= 8u64 { return buckets.len() }
+    }
+    buckets.len()
+}
+
 fn test_empty_doc() -> sang.SceneDoc {
     sang.SceneDoc { format: 1u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] }
 }
@@ -564,6 +609,429 @@ test "open and export: street opens clean and exports a standalone folder" {
     }
 }
 
+
+test "notes: editor note panel round-trips through canonical file, CLI notes and resolve" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-notes-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let original = std.sys.Fs.read_text("examples/street/street.scene")?
+        let scene_path = std.path.join(dir, "notes.scene")
+        std.sys.Fs.write(scene_path, std.bytes.of_str(original))?
+        let work = std.path.join(dir, "work")
+        let opened = editor_open(scene_path.clone(), "", 10000u64, work, "")
+        let s = match move opened { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let app = editor_app_new(s)
+        editor_app_dispatch(mut app, .Select { id: "shop_main" })
+        editor_app_dispatch(mut app, .ToggleNotes)
+        assert app.state.notes_open
+        editor_app_dispatch(mut app, .FieldDraft { field: .NoteText, text: "Add a warm lamp near the shop" })
+        editor_app_dispatch(mut app, .FieldDraft { field: .NoteTime, text: "2.5" })
+        editor_app_dispatch(mut app, .NoteNew)
+        let note_id = app.state.note_edit_id.clone()
+        assert note_id == "note"
+        let note = match editor_note_by_id(app.state.history.present.clone(), note_id.clone()) {
+            .Some(n) => n,
+            .None => { assert false; return }
+        }
+        assert note.text == "Add a warm lamp near the shop"
+        assert note.has_target && note.target == "shop_main"
+        assert note.has_position && !note.resolved
+        assert note.has_time && note.time == 2.5f32
+        assert editor_open_note_count(app.state.history.present.clone()) == 1u64
+        // Edit the note text and time through the same draft/apply path as the panel.
+        editor_app_dispatch(mut app, .FieldDraft { field: .NoteText, text: "Add a warm lamp and move the cart" })
+        editor_app_dispatch(mut app, .FieldDraft { field: .NoteTime, text: "3.0" })
+        editor_app_dispatch(mut app, .NoteSave)
+        let note2 = match editor_note_by_id(app.state.history.present.clone(), note_id.clone()) {
+            .Some(n) => n,
+            .None => { assert false; return }
+        }
+        assert note2.text == "Add a warm lamp and move the cart" && note2.time == 3.0f32
+        // Undo/redo cover note edits.
+        let _ = editor_update(mut app.state, .Undo)
+        let note_u = match editor_note_by_id(app.state.history.present.clone(), note_id.clone()) {
+            .Some(n) => n,
+            .None => { assert false; return }
+        }
+        assert note_u.text == "Add a warm lamp near the shop"
+        let _ = editor_update(mut app.state, .Redo)
+        // A note with no selection gets no target but still gets a position.
+        editor_app_dispatch(mut app, .Select { id: "" })
+        editor_app_dispatch(mut app, .FieldDraft { field: .NoteText, text: "Review ambient exposure" })
+        editor_app_dispatch(mut app, .FieldDraft { field: .NoteTime, text: "" })
+        editor_app_dispatch(mut app, .NoteNew)
+        let second = app.state.note_edit_id.clone()
+        assert second == "note_2"
+        let n2 = match editor_note_by_id(app.state.history.present.clone(), second.clone()) {
+            .Some(n) => n,
+            .None => { assert false; return }
+        }
+        assert !n2.has_target && n2.has_position && !n2.has_time
+        // Resolve / reopen / delete are undoable SceneOps.
+        let _ = editor_update(mut app.state, .NoteResolve { id: second.clone() })
+        let n2r = match editor_note_by_id(app.state.history.present.clone(), second.clone()) { .Some(n) => n, .None => { assert false; return } }
+        assert n2r.resolved
+        let _ = editor_update(mut app.state, .Undo)
+        let n2u = match editor_note_by_id(app.state.history.present.clone(), second.clone()) { .Some(n) => n, .None => { assert false; return } }
+        assert !n2u.resolved
+        // Clicking a note selects its target (and loads it for editing).
+        let _ = editor_app_dispatch(mut app, .NoteSelect { id: note_id.clone() })
+        assert app.state.selected_id == "shop_main" && app.state.note_edit_id == note_id
+        // Save canonical scene.
+        editor_do_save(mut app.state)
+        let saved = std.sys.Fs.read_text(scene_path.clone())?
+        let parsed = match sang.scene_parse(saved.clone()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert sang.scene_write(parsed) == saved
+        assert saved.contains("note note {") && saved.contains("target = shop_main") && saved.contains("time = 3.0")
+        let check = sang.scene_check(parsed, "examples/street")
+        assert check.errors == 0u64 && check.warnings == 0u64
+        let has_cli = std.sys.Fs.exists("out/sang") ?? false
+        if has_cli {
+            let list = match test_run_out_sang(["scene", "notes", scene_path.clone(), "--json"]) { .Some(o) => o, .None => { assert false; return } }
+            assert test_output_code(list) == 0i32
+            assert list.stdout.contains("\"command\": \"scene.notes\"")
+            assert list.stdout.contains("\"id\": \"note\"")
+            assert list.stdout.contains("Add a warm lamp and move the cart")
+            assert list.stdout.contains("\"target\": \"shop_main\"")
+            assert list.stdout.contains("\"time\": 3.0")
+            assert list.stdout.contains("\"state\": \"open\"")
+            let human = match test_run_out_sang(["scene", "notes", scene_path.clone()]) { .Some(o) => o, .None => { assert false; return } }
+            assert test_output_code(human) == 0i32 && human.stdout.contains("note note [open]")
+            // Resolve through the CLI; the editor reloads and sees the note resolved.
+            let res = match test_run_out_sang(["scene", "note", "resolve", scene_path.clone(), note_id.clone(), "--json"]) { .Some(o) => o, .None => { assert false; return } }
+            assert test_output_code(res) == 0i32
+            assert res.stdout.contains("\"resolved\": true") && res.stdout.contains("\"changed\": true")
+            let rr = editor_reload_check(mut app.state)
+            assert rr == .Reloaded
+            let reloaded_note = match editor_note_by_id(app.state.history.present.clone(), note_id.clone()) {
+                .Some(n) => n,
+                .None => { assert false; return }
+            }
+            assert reloaded_note.resolved
+            assert editor_open_note_count(app.state.history.present.clone()) == 1u64
+            // Reopen through the CLI, reload sees it open again.
+            let reop = match test_run_out_sang(["scene", "note", "reopen", scene_path.clone(), note_id.clone(), "--json"]) { .Some(o) => o, .None => { assert false; return } }
+            assert test_output_code(reop) == 0i32 && reop.stdout.contains("\"resolved\": false")
+            let rr2 = editor_reload_check(mut app.state)
+            assert rr2 == .Reloaded
+            let reopened = match editor_note_by_id(app.state.history.present.clone(), note_id.clone()) { .Some(n) => n, .None => { assert false; return } }
+            assert !reopened.resolved
+            // Unknown note is an explicit edit refusal (exit 5).
+            let missing = match test_run_out_sang(["scene", "note", "resolve", scene_path.clone(), "ghost", "--json"]) { .Some(o) => o, .None => { assert false; return } }
+            assert test_output_code(missing) == 5i32 && missing.stdout.contains("\"ok\": false")
+        } else {
+            let res = sang.scene_apply(app.state.history.present.clone(), .SetProperty { id: note_id.clone(), key: "resolved", value: sang.SceneValue.Bool(true) })
+            let doc = match res { .Ok(d) => d, .Err(_) => { assert false; return } }
+            let saved2 = sang.scene_save_file(doc, scene_path.clone())
+            assert saved2.is_ok()
+            let rr = editor_reload_check(mut app.state)
+            assert rr == .Reloaded
+            let reloaded_note = match editor_note_by_id(app.state.history.present.clone(), note_id.clone()) { .Some(n) => n, .None => { assert false; return } }
+            assert reloaded_note.resolved
+        }
+        // Delete is undoable; deleting the edited note clears the selection.
+        let _ = editor_update(mut app.state, .NoteSelect { id: note_id.clone() })
+        let _ = editor_update(mut app.state, .NoteDelete { id: note_id.clone() })
+        assert editor_note_by_id(app.state.history.present.clone(), note_id.clone()) is .None
+        assert app.state.note_edit_id.is_empty()
+        let _ = editor_update(mut app.state, .Undo)
+        assert editor_note_by_id(app.state.history.present.clone(), note_id.clone()) is .Some
+    }
+}
+
+test "mouse: wheel rotate, shift height, ctrl scale, drag threshold and cancel are undoable" {
+    let s = match test_state_from(TEST_MINI_SCENE.clone(), "mini.scene", "out/test-work", "") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let cam = editor_camera_for(s.history.present, "")
+    let vp = editor_view_proj(cam, 1280.0f32, 720.0f32)
+    let p = sang.project_point(vp, math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 1280.0f32, 720.0f32)
+    assert p.visible
+    let rx = EDITOR_LEFT_W
+    let ry = EDITOR_TOOLBAR_H
+    let lx = p.x - rx
+    let ly = p.y - ry
+    // Simple click selects and does not create a history step.
+    let _ = editor_update(mut s, .ViewportDown { x: lx, y: ly, rect_x: rx, rect_y: ry })
+    assert s.selected_id == "box_a" && s.drag_active
+    let _ = editor_update(mut s, .ViewportUp)
+    assert s.history.past.len() == 0u64
+    // A tiny move below the 4 px drag threshold does not mutate.
+    let _ = editor_update(mut s, .ViewportDown { x: lx, y: ly, rect_x: rx, rect_y: ry })
+    let _ = editor_update(mut s, .ViewportMove { x: lx + 2.0f32, y: ly })
+    assert !s.drag_moved && !s.drag_exceeded
+    let _ = editor_update(mut s, .ViewportUp)
+    assert test_position(s.clone(), "box_a").x == 0.0f32 && s.history.past.len() == 0u64
+    // Wheel up rotates +15 deg (one undo step); wheel down reverses it.
+    let effs = editor_update(mut s, .ViewportWheel { dy: -24.0f32, shift: false, ctrl: false })
+    assert effs.len() == 1u64 && effs[0u64] == .Check
+    let b = sang.scene_find(s.history.present.clone(), "box_a") ?? sang.scene_block_new(.Instance, "box_a")
+    assert (sang.scene_get_f32(b, "yaw") ?? 0.0f32) == 15.0f32
+    assert s.history.past.len() == 1u64
+    let _ = editor_update(mut s, .ViewportWheel { dy: 24.0f32, shift: false, ctrl: false })
+    let b = sang.scene_find(s.history.present.clone(), "box_a") ?? sang.scene_block_new(.Instance, "box_a")
+    assert (sang.scene_get_f32(b, "yaw") ?? 0.0f32) == 0.0f32
+    let _ = editor_update(mut s, .Undo)
+    let b = sang.scene_find(s.history.present.clone(), "box_a") ?? sang.scene_block_new(.Instance, "box_a")
+    assert (sang.scene_get_f32(b, "yaw") ?? 0.0f32) == 15.0f32
+    let _ = editor_update(mut s, .Undo)
+    // Responses on non-rotatable lights are explicit refusals with no history change.
+    let _ = editor_update(mut s, .Select { id: "moon" })
+    let past_before = s.history.past.len()
+    let _ = editor_update(mut s, .ViewportWheel { dy: -24.0f32, shift: false, ctrl: false })
+    assert s.history.past.len() == past_before
+    assert s.status.contains("Rotation applies")
+    // Shift + wheel raises the light by snap_pos (0.5 m).
+    let _ = editor_update(mut s, .ViewportWheel { dy: -24.0f32, shift: true, ctrl: false })
+    let moon = sang.scene_find(s.history.present.clone(), "moon") ?? sang.scene_block_new(.Light, "moon")
+    assert (sang.scene_get_vec3(moon, "position") ?? math.Vec3.ZERO).y == 0.5f32
+    let _ = editor_update(mut s, .Undo)
+    // Tracked keyboard modifiers update from Modifiers messages (Linux Wayland EV_MODS).
+    let _ = editor_update(mut s, .Select { id: "box_a" })
+    let _ = editor_update(mut s, .Modifiers { shift: true, cmd: false, ctrl: false })
+    let _ = editor_update(mut s, .ViewportWheel { dy: 24.0f32, shift: false, ctrl: false })
+    assert test_position(s.clone(), "box_a").y == -0.5f32
+    let _ = editor_update(mut s, .Modifiers { shift: false, cmd: false, ctrl: false })
+    let _ = editor_update(mut s, .Undo)
+    // Ctrl/Primary + wheel scales an instance by 0.25 (Ctrl maps to cmd on Linux).
+    let _ = editor_update(mut s, .ViewportWheel { dy: -24.0f32, shift: false, ctrl: true })
+    let b = sang.scene_find(s.history.present.clone(), "box_a") ?? sang.scene_block_new(.Instance, "box_a")
+    assert editor_block_scale(b) == 1.25f32
+    let _ = editor_update(mut s, .Undo)
+    let b = sang.scene_find(s.history.present.clone(), "box_a") ?? sang.scene_block_new(.Instance, "box_a")
+    assert editor_block_scale(b) == 1.0f32
+    // Dragging applies live preview and one history step on release; cancel restores.
+    let _ = editor_update(mut s, .Select { id: "box_a" })
+    let _ = editor_update(mut s, .ViewportDown { x: lx, y: ly, rect_x: rx, rect_y: ry })
+    let _ = editor_update(mut s, .ViewportMove { x: lx + 90.0f32, y: ly + 10.0f32 })
+    assert s.drag_moved
+    let moved_preview = test_position(s.clone(), "box_a")
+    assert moved_preview.x != 0.0f32 || moved_preview.z != 0.0f32
+    assert s.history.past.len() == 0u64
+    let _ = editor_update(mut s, .ViewportCancel)
+    assert test_position(s.clone(), "box_a").x == 0.0f32 && test_position(s.clone(), "box_a").z == 0.0f32
+    assert !s.drag_active && s.history.past.len() == 0u64
+    let _ = editor_update(mut s, .ViewportDown { x: lx, y: ly, rect_x: rx, rect_y: ry })
+    let _ = editor_update(mut s, .ViewportMove { x: lx + 60.0f32, y: ly + 4.0f32 })
+    let _ = editor_update(mut s, .ViewportMove { x: lx + 120.0f32, y: ly + 8.0f32 })
+    let _ = editor_update(mut s, .ViewportUp)
+    assert s.history.past.len() == 1u64
+    let moved = test_position(s.clone(), "box_a")
+    assert moved.x != 0.0f32 || moved.z != 0.0f32
+    let _ = editor_update(mut s, .Undo)
+    assert test_position(s.clone(), "box_a").x == 0.0f32 && test_position(s.clone(), "box_a").z == 0.0f32
+}
+
+test "palette: rendered thumbnails are non-empty, distinct and fall back to placeholders" {
+    provide { std.sys.SystemFs } {
+        let size = EDITOR_THUMB_SIZE
+        let paths: [str; 4] = [
+            "assets/models/bld_tower.glb",
+            "assets/models/prop_a1_scav_cart_lo.glb",
+            "assets/models/CesiumMan.glb",
+            "assets/models/goblin.glb",
+        ]
+        let renders: Vec<EditorThumbnail> = []
+        for p in paths {
+            let t = editor_thumbnail_render(p.clone(), size)
+            assert t.ok
+            assert t.pixels.len() == size * size * 4u64
+            assert test_count_unique_pixels(t.pixels.clone(), size) >= 4u64
+            // Alpha is opaque and the image is not a flat background.
+            let alpha_ok = true
+            let non_bg = 0u64
+            for i in 0..size * size {
+                if t.pixels[i * 4u64 + 3u64] != 255u8 { alpha_ok = false }
+                let r = t.pixels[i * 4u64]
+                let g = t.pixels[i * 4u64 + 1u64]
+                let b = t.pixels[i * 4u64 + 2u64]
+                if r > 32u8 || g > 34u8 || b > 40u8 { non_bg += 1u64 }
+            }
+            assert alpha_ok && non_bg > 150u64
+            renders.push(move t)
+        }
+        for i in 0..renders.len() {
+            for j in i + 1u64..renders.len() {
+                assert renders[i].pixels != renders[j].pixels
+            }
+        }
+        // Missing or unreadable files still give a deterministic, visible placeholder.
+        let missing_a = editor_thumbnail_render("assets/models/does_not_exist.glb", size)
+        let missing_b = editor_thumbnail_render("assets/models/does_not_exist.glb", size)
+        assert !missing_a.ok && missing_a.pixels.len() == size * size * 4u64
+        assert missing_a.pixels == missing_b.pixels
+        assert test_count_unique_pixels(missing_a.pixels.clone(), size) >= 2u64
+        // Library item resolution uses the scene base dir relative paths.
+        let item = EditorModelItem { label: "tower", model_id: "tower", path_rel: "assets/models/bld_tower.glb", in_scene: false }
+        let via_item = editor_thumbnail_for_item(item, "", size)
+        assert via_item.ok && via_item.pixels == renders[0u64].pixels
+    }
+}
+
+test "palette: headless upload gives distinct non-zero image ids for distinct models" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.GpuHost } {
+            let th_a = editor_thumbnail_render("assets/models/bld_tower.glb", EDITOR_THUMB_SIZE)
+            let th_b = editor_thumbnail_render("assets/models/prop_a1_scav_cart_lo.glb", EDITOR_THUMB_SIZE)
+            assert th_a.pixels != th_b.pixels
+            let sh = ui.Window.open(320.0f32, 200.0f32, "thumb-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+            if !sh.is_open() { assert false; return }
+            defer sh.close()
+            if !sang.gpu_attach(ui.Window.host_handle(sh)) { assert false; return }
+            defer sang.gpu_detach()
+            let id_a = ui.Window.upload_image(mut sh, th_a.pixels.view_of(), EDITOR_THUMB_SIZE, EDITOR_THUMB_SIZE)
+            let id_b = ui.Window.upload_image(mut sh, th_b.pixels.view_of(), EDITOR_THUMB_SIZE, EDITOR_THUMB_SIZE)
+            assert !id_a.is_none() && !id_b.is_none() && id_a != id_b
+        }
+    }
+}
+
+test "lights and ambient: inspector edits are undoable, canonical, CLI-consistent and planned" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-light-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let original = std.sys.Fs.read_text("examples/street/street.scene")?
+        let scene_path = std.path.join(dir, "lights.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(original))?
+        let work = std.path.join(dir, "work")
+        let opened = editor_open(scene_path.clone(), "", 10000u64, work, "")
+        let s = match move opened { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let app = editor_app_new(s)
+        editor_app_dispatch(mut app, .Select { id: "lamp_spot" })
+        assert !app.state.draft_light_color.is_empty()
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightColor, text: "#ff5500" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightColor })
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightIntensity, text: "12.5" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightIntensity })
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightRange, text: "9.0" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightRange })
+        let lamp = match sang.scene_find(app.state.history.present.clone(), "lamp_spot") { .Some(b) => b, .None => { assert false; return } }
+        assert test_prop_color_is(lamp.clone(), "color", "#ff5500")
+        assert (sang.scene_get_f32(lamp.clone(), "intensity") ?? 0.0f32) == 12.5f32
+        assert (sang.scene_get_f32(lamp, "range") ?? 0.0f32) == 9.0f32
+        // A tuple colour is accepted too, kept in written tuple form.
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightColor, text: "(0.25, 0.5, 0.75)" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightColor })
+        let lamp2 = match sang.scene_find(app.state.history.present.clone(), "lamp_spot") { .Some(b) => b, .None => { assert false; return } }
+        assert sang.scene_get_vec3(lamp2, "color") == Option.Some { value: math.Vec3.new(0.25f32, 0.5f32, 0.75f32) }
+        // Invalid input is rejected without touching the scene.
+        let before_bad = editor_canonical(app.state.clone())
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightColor, text: "not-a-color" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightColor })
+        assert editor_canonical(app.state.clone()) == before_bad
+        assert app.state.status.contains("Color must be")
+        // Shadow toggle on the directional moon light (shadow = true -> false).
+        editor_app_dispatch(mut app, .Select { id: "moon" })
+        editor_app_dispatch(mut app, .LightShadowToggle)
+        let moon = match sang.scene_find(app.state.history.present.clone(), "moon") { .Some(b) => b, .None => { assert false; return } }
+        assert sang.scene_get_bool(moon, "shadow") == Option.Some { value: false }
+        // Steppers for intensity and ambient exposure.
+        editor_app_dispatch(mut app, .Select { id: "cyan_neon" })
+        let past_before = app.state.history.past.len()
+        editor_app_dispatch(mut app, .FieldStep { field: .LightIntensity, sign: 1.0f32 })
+        let cyan = match sang.scene_find(app.state.history.present.clone(), "cyan_neon") { .Some(b) => b, .None => { assert false; return } }
+        assert (sang.scene_get_f32(cyan, "intensity") ?? 0.0f32) == 27.0f32
+        assert app.state.history.past.len() == past_before + 1u64
+        // Add a new point light, move it and edit it in one undo sequence.
+        editor_app_dispatch(mut app, .Select { id: "cart_main" })
+        editor_app_dispatch(mut app, .AddLight)
+        let new_light_id = app.state.selected_id.clone()
+        assert new_light_id == "light"
+        let nl = match sang.scene_find(app.state.history.present.clone(), new_light_id.clone()) { .Some(b) => b, .None => { assert false; return } }
+        assert nl.kind == .Light && sang.scene_get_ident(nl.clone(), "type") == Option.Some { value: "point" }
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightColor, text: "#ffaa33" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightColor })
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightIntensity, text: "20.0" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightIntensity })
+        editor_app_dispatch(mut app, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        assert (test_position(app.state.clone(), new_light_id.clone()).x -
+            (sang.scene_get_vec3(nl, "position") ?? math.Vec3.ZERO).x) > 0.4f32
+        // Ambient edits through the unnamed-block SceneOp.
+        editor_app_dispatch(mut app, .FieldDraft { field: .AmbientExposure, text: "2.4" })
+        editor_app_dispatch(mut app, .FieldApply { field: .AmbientExposure })
+        editor_app_dispatch(mut app, .FieldStep { field: .AmbientExposure, sign: -1.0f32 })
+        editor_app_dispatch(mut app, .FieldDraft { field: .AmbientColor, text: "#336699" })
+        editor_app_dispatch(mut app, .FieldApply { field: .AmbientColor })
+        editor_app_dispatch(mut app, .FieldDraft { field: .AmbientIntensity, text: "0.7" })
+        editor_app_dispatch(mut app, .FieldApply { field: .AmbientIntensity })
+        editor_app_dispatch(mut app, .FieldDraft { field: .ClearColor, text: "#101820" })
+        editor_app_dispatch(mut app, .FieldApply { field: .ClearColor })
+        let doc = app.state.history.present.clone()
+        let amb = doc.blocks[0u64].clone()
+        assert amb.kind == .Ambient
+        assert (sang.scene_get_f32(amb.clone(), "exposure") ?? 0.0f32) > 2.29f32 && (sang.scene_get_f32(amb.clone(), "exposure") ?? 0.0f32) < 2.31f32
+        assert test_prop_color_is(amb.clone(), "ambient_color", "#336699")
+        assert (sang.scene_get_f32(amb.clone(), "ambient_intensity") ?? 0.0f32) == 0.7f32
+        assert test_prop_color_is(amb, "clear_color", "#101820")
+        // Plan picks up the ambient and light values immediately.
+        let plan = match sang.scene_plan(doc.clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        assert (plan.ambient.exposure - 2.3f32).abs() < 0.01f32
+        let mut_found = false
+        for l in plan.lights {
+            if l.id == new_light_id {
+                assert (l.intensity - 20.0f32).abs() < 0.001f32
+                assert l.position.x > -9.25f32
+                mut_found = true
+            }
+        }
+        assert mut_found
+        // Undo chain restores the original canonical file.
+        let guard = 0u64
+        while sang.scene_can_undo(app.state.history) && guard < 128u64 {
+            let _ = editor_update(mut app.state, .Undo)
+            guard += 1u64
+        }
+        assert editor_canonical(app.state.clone()) == sang.scene_write(match sang.scene_parse(original.clone()) { .Ok(d) => d, .Err(_) => { assert false; return } })
+        // Re-apply the same edits and check the canonical file against the CLI.
+        editor_app_dispatch(mut app, .Select { id: "lamp_spot" })
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightColor, text: "#ff5500" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightColor })
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightIntensity, text: "12.5" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightIntensity })
+        editor_app_dispatch(mut app, .FieldDraft { field: .LightRange, text: "9.0" })
+        editor_app_dispatch(mut app, .FieldApply { field: .LightRange })
+        editor_app_dispatch(mut app, .FieldDraft { field: .AmbientExposure, text: "2.0" })
+        editor_app_dispatch(mut app, .FieldApply { field: .AmbientExposure })
+        editor_do_save(mut app.state)
+        let editor_text = std.sys.Fs.read_text(scene_path.clone())?
+        let parsed_saved = match sang.scene_parse(editor_text.clone()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert sang.scene_write(parsed_saved) == editor_text
+        let check = sang.scene_check(parsed_saved, "examples/street")
+        assert check.errors == 0u64 && check.warnings == 0u64
+        if std.sys.Fs.exists("out/sang") ?? false {
+            let cli_path = std.path.join(dir, "cli.scene")
+            std.sys.Fs.write(cli_path.clone(), std.bytes.of_str(original))?
+            let cmd = std.sys.command("out/sang")
+            for a in [
+                "scene", "edit", cli_path.clone(),
+                "set", "lamp_spot", "color", "#ff5500", "--",
+                "set", "lamp_spot", "intensity", "12.5", "--",
+                "set", "lamp_spot", "range", "9.0", "--",
+                "set-ambient", "exposure", "2.0",
+            ] { std.sys.arg(mut cmd, a.clone()) }
+            let res: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok { value: std.sys.Process.run_status(cmd)? }
+            } catch {
+                e => Result.Err { error: e }
+            }
+            match move res {
+                .Ok(o) => {
+                    assert test_output_code(o) == 0i32
+                    let cli_text = std.sys.Fs.read_text(cli_path)?
+                    assert editor_text == cli_text
+                },
+                .Err(_) => assert false,
+            }
+        }
+        // Reload after editing works and sees the saved light values.
+        let rr = editor_reload_check(mut app.state)
+        assert rr == .Unchanged || rr == .Reloaded
+    }
+}
+
 test "smoke headless: street editor capture is real and reproducible" {
     provide { std.sys.Host } {
         provide { ui.WindowHost, sang.GpuHost } {
@@ -587,7 +1055,7 @@ test "smoke headless: street editor capture is real and reproducible" {
                 .Ok(a) => a,
                 .Err(_) => { assert false; return },
             }
-            assert editor_run_headless(app, opts) == 0u8
+            assert editor_run_headless(mut app, opts) == 0u8
             let opts_b = EditorOptions {
                 scene_path: "examples/street/street.scene"
                 width: 960.0f32
@@ -602,7 +1070,7 @@ test "smoke headless: street editor capture is real and reproducible" {
                 .Ok(a) => a,
                 .Err(_) => { assert false; return },
             }
-            assert editor_run_headless(app_b, opts_b) == 0u8
+            assert editor_run_headless(mut app_b, opts_b) == 0u8
             let a = std.sys.Fs.read(png_a)?
             let b = std.sys.Fs.read(png_b)?
             assert a.len() > 20000u64
