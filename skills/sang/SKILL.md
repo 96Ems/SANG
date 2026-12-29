@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/proofs/replay/bot in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/proofs/replay/bot in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -359,9 +359,10 @@ the host, never on draw calls or ticks.
 
 ## Scenes without a UI: write, check, render, look, fix
 
-SANG scenes are text data files (`*.scene`, format 1). Blood code stays the
-game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
-(commands, JSON contract) and `docs/api/scene.md` (`sang.scene_*` API).
+SANG scenes are text data files (`*.scene`, formats 1 and 2). Blood code stays
+the game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
+(commands, JSON contract), `docs/api/scene.md` (`sang.scene_*` API) and
+`docs/api/cinematics.md` (`sang.scene_cine_*` / format 2 API).
 
 ```sh
 # build the CLI once
@@ -404,6 +405,104 @@ along a line and expands to ordinary instances with frozen ids `<row>_<n>`
 emissive-material surface within 2 m (`halo_without_source`). `examples/street`
 and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
 renders the same static frame as the CLI (byte-identical PNG).
+
+## Cinematics (format 2): dated tracks, pure evaluation, CLI
+
+Format 2 adds top-level `track` blocks with dated `key` blocks. Format 1 stays
+accepted and round-trips byte-identically; `track` in a format 1 file is a
+syntax error. Key times are seconds, increasing inside a track (event keys may
+tie). Track kinds: `camera`, `character`, `light`, `sound`, `music`,
+`subtitle`, `event`.
+
+```
+format 2
+
+camera main {
+  projection = perspective
+  eye = (10.0, 6.0, 14.0)
+  target = (0.0, 2.0, 0.0)
+  fov = 50.0
+}
+
+track camera_main {
+  kind = camera
+  target = main
+  end = 8.0
+  key k0 {
+    time = 0.0
+    shot = wide
+    eye = (10.0, 6.0, 14.0)
+    target = (0.0, 2.0, 0.0)
+    fov = 50.0
+    fade = 1.0
+  }
+  key k1 {
+    time = 8.0
+    eye = (4.0, 3.0, 6.0)
+    look_at = actor_a
+    look_offset = (0.0, 0.8, 0.0)
+    fov = 42.0
+    fade = 0.0
+  }
+}
+
+track actor_performance {
+  kind = character
+  target = actor_a
+  key a0 {
+    time = 0.0
+    position = (0.0, 0.0, 0.0)
+    clip = "walk"
+    stride = 1.2
+  }
+  key a1 {
+    time = 4.0
+    position = (3.0, 0.0, 0.0)
+    yaw = 90.0
+    clip = "attack"
+    blend = 0.25
+  }
+}
+```
+
+```sh
+./out/sang cine check examples/street/cine.scene [--json]
+./out/sang cine render examples/street/cine.scene --at 3.5 --out frame.png --width 960 --height 540
+./out/sang cine render examples/street/cine.scene --vignettes --out sheet.png --width 960 --height 540
+```
+
+Blood API:
+
+```blood
+let plan = sang.scene_plan(doc)?
+let cp = sang.cine_plan(doc, plan)
+let rep = sang.cine_check(doc, "examples/street")   // needs std.sys.Fs
+let st = sang.cine_eval(cp.clone(), 3.5f32)          // pure; same plan + t = same bits
+let player = sang.cine_player_new(cp)
+sang.cine_player_set_paused(mut player, true)        // pause holds time/state
+let end_a = sang.cine_player_finish(mut player)      // immediate finish
+// same as full playback: sang.cine_state_same(end_a, played_to_end)
+```
+
+Traps:
+
+- `clip` is a quoted GLB clip name checked against the target instance model
+  (`cine_clip_missing`); the first character key must set it.
+- `shot` change or `cut = true` is a cut; inside a shot smooth moving is
+  Catmull-Rom and a jump over 12 m or view swing over 110 degrees is
+  `cine_camera_discontinuity`. Use `ease = linear` only when wanted.
+- `look_at` resolves characters, lights, instances and markers at time `t`;
+  use `look_offset` to aim above a character origin.
+- `stride` advances clip time from distance walked (no foot sliding); without
+  it clip time follows seconds from the key.
+- `fade` is 0..1 and darkens exposure/ambient/lights; `sang cine render`
+  returns subtitles/sounds/music/events in the state and JSON but does not play
+  audio or draw subtitle text in the PNG.
+- `sang cine check` exits 4 on findings (file:line:col + cause + remedy), 3 on
+  missing scene; `sang cine render` exits 2 on bad flags or `--at` past the
+  duration, 4 on invalid scene; `--vignettes` makes a reproducible 6-tile
+  (3x2) sheet. See `docs/api/cinematics.md` for all key fields, rules and
+  budgets.
 
 ## Gamepad and named actions
 

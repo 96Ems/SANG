@@ -23,7 +23,10 @@ game owns the main loop and the window.
 
 Scenes are plain text files, and the `sang` command checks, repairs and renders
 them without opening a window, so a person and a coding agent work on the same
-file and see the same image.
+file and see the same image. Format 2 adds dated cinematic tracks (camera
+shots, travelling, object look-at, shake, fade, character clips and blending,
+lights, sound, music, subtitles, game events) with a deterministic reader and
+`sang cine check` / `sang cine render`.
 
 ## What it does
 
@@ -181,6 +184,14 @@ env -u LD_LIBRARY_PATH ./out/normal-map --out out/normalmaps --size 1024 --width
 - **Text scenes** (`scene*.blood`, [docs/SCENES.md](docs/SCENES.md)): models,
   prefabs, lights, ground, puddles and cameras in one readable file, with
   reversible edits.
+- **Cinematics** (`scene_cine*.blood`, [docs/api/cinematics.md](docs/api/cinematics.md)):
+  format 2 `track`/`key` blocks for camera plans and cuts, curved travelling,
+  focal changes, object look-at, shake and fade; character clips, crossfades,
+  movement with stride-driven clip time and gaze; light cues; sound, music,
+  subtitles and game events. Pure deterministic evaluation at `t`, pause,
+  bit-exact immediate finish, controls with `file:line:col` cause/remedy, and
+  `sang cine check` / `sang cine render --at` / `--vignettes` on the shared
+  scene render path.
 - **`sang` command** (`cli/`, [docs/CLI.md](docs/CLI.md)): list, check, repair,
   edit, render and export a scene, or create a project. Every answer exists as
   JSON. The checks find floating objects, halos without a lamp and more, and
@@ -264,6 +275,21 @@ render` byte for byte). The scene format and check rules are in
 ./scripts/blood build sang_cli.main --release -o out/sang
 ./out/sang scene check examples/street/street.scene
 ./out/sang scene render examples/street/street.scene --out out/street-scene.png
+```
+
+`examples/street/cine.scene` is a 24 s cinematic in the same street: four
+camera shots (fade-in wide, curved travelling following the hound, wasp shot
+with shake, crane-out with fade to black), two character tracks with clips,
+crossfades and stride-driven walking, two light cues, sound and music cues,
+four subtitles and six game events. Its images are in `docs/images/cine-*`
+(establishing shot, hound shot, wasp shot and a reproducible 6-tile vignette
+sheet). The scene check, deterministic reader and bit-exact immediate-finish
+state are covered by `street_cine_tests.blood`.
+
+```sh
+./out/sang cine check examples/street/cine.scene
+./out/sang cine render examples/street/cine.scene --at 3.0 --out out/cine-3.png --width 960 --height 540
+./out/sang cine render examples/street/cine.scene --vignettes --out out/cine-sheet.png --width 960 --height 540
 ```
 
 See [examples/README.md](examples/README.md) for the command list and what
@@ -355,6 +381,12 @@ Known limits:
 - Audio output on Linux uses ALSA only.
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
+- Cinematics (format 2) have no depth of field; camera fade darkens exposure,
+  ambient and lights rather than compositing a 2D overlay (halos are not
+  faded); `sang cine render` evaluates subtitles, music, sounds and events
+  in the state and JSON report but does not play audio or burn subtitle text
+  into the PNG; character crossfades blend two clips; bit-exactness is claimed
+  on one build and platform only.
 
 ## Repository layout
 

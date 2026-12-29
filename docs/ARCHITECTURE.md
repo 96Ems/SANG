@@ -35,6 +35,12 @@ benchmarks (docs/BENCHMARKS.md).
 |  replay, walk_bot          |  game proofs: per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot
 |  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
 |  reload                     |  dev-time hot reload of models and textures on the resource registry
+|  scene, scene_check,        |  text scene format 1/2, canonical parser/writer, reversible edits,
+|  scene_ops, scene_runtime,  |  validation/repair rules, runtime plans, format 2 cinematic tracks,
+|  scene_render,              |  pure deterministic cinematic evaluation and player, shared scene
+|  scene_cine,                |  render path and cinematic GPU submission
+|  scene_cine_check,          |
+|  scene_cine_render          |
 |  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
 |  body_contact,             |  visual rigid debris, corpse slide, limb IK,
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points
@@ -124,6 +130,10 @@ deterministic:
 - same_state() compares state bits for replay verification.
 - replay.blood proves it: per-step fingerprint chains, replay comparison with the first diverging tick, and minimized crash replays (same build and platform; cross-platform bit-exactness is not claimed).
 - procgen.blood generates terrain from integer seeds.
+- scene_cine.blood evaluates a format 2 cinematic purely at time t (no wall
+  clock, no network): same scene and t give bit-identical state, pause holds
+  time, and immediate finish reaches the same final state as full playback
+  (checked with bitwise state comparison, including the 24 s street scene).
 - Catch-up is bounded; excess time is dropped, never spirals.
 
 Rendering is not bit-deterministic across GPUs, but the simulation that

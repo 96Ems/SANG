@@ -7,7 +7,7 @@ package from the repository root with `./scripts/blood ... --release`.
 |---|---|
 | [`minimal`](minimal/) | Deterministic fixed-timestep simulation, fixed clock and isometric camera projection. |
 | [`crowd`](crowd/) | Staged battle scene through the full GPU path (HDR, shadows, bloom, FX, materials) and a GPU timestamp benchmark. |
-| [`street`](street/) | A small night street slice: asynchronous loading, materialization, pose blending, instances, lights, wet ground, fog, rain, shadows, bloom and view culling. |
+| [`street`](street/) | A small night street slice: asynchronous loading, materialization, pose blending, instances, lights, wet ground, fog, rain, shadows, bloom and view culling; plus `cine.scene`, a 24 s format 2 cinematic with shots, actors, lights, sound, subtitles and events. |
 | [`resload`](resload/) | Asynchronous GLB loading with one kept worker and a per-frame send budget, compared with synchronous loading. |
 | [`scale`](scale/) | Instance and character count scaling with P50/P95/P99 frame timings. |
 | [`spatial`](spatial/) | Spatial audio occlusion, bus filters and reverb with synthetic sounds. |
