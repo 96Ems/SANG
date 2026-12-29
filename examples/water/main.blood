@@ -7,7 +7,8 @@ namespace water
 // Three procedural scenes, no external asset: a basin with a relief bottom,
 // a river with a current, a large expanse; plus 16 animation frames of the river
 // and a no-water reference capture for byte-identity checks.
-// Usage (from the repository root): ./out/water [--out <dir>]
+// Modes: --out <dir> captures PNGs; --bench measures real GPU timestamps at 1440p.
+// Usage (from the repository root): ./out/water [--out <dir>] [--bench]
 // ============================================================================
 
 fn w_height(mode: u32, x: f32, z: f32) -> f32 {
@@ -141,6 +142,9 @@ fn water_run(args: [str]) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Std
     let out = "out/water"
     let i = 0u64
     while i < args.len() {
+        if args[i] == "--bench" {
+            return water_bench()
+        }
         if args[i] == "--out" {
             i += 1u64
             if i >= args.len() {
@@ -265,6 +269,108 @@ fn water_run(args: [str]) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Std
     let hi = sang.gpu_hdr_info()
     std.sys.Stdio.eprintln("water.result draws=${st.draws} instances=${st.instances} captures=21 format=${hi.gbuf_format} hdr=${hi.hdr_color_format} out=${out}")
     0u8
+}
+
+// A/B on one expanse scene: disabled pass versus enabled pass, identical inputs.
+// Only engine GPU timestamps are reported; unavailable timestamps are an error.
+fn water_bench_case(mut sh: ui.Window, cam: sang.OrthoCamera, inv_vp: math.Mat4, eye: math.Vec3, lights: [sang.GpuLight], model_id: u64, tint: ui.Color, no_text: [u8], on: bool, w: f32, h: f32) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    sang.gpu_water_set_enabled(on)
+    let warm = 0u64
+    while warm < 8u64 {
+        sang.gpu_water_set_time(0.6f32 + warm.to_f32() * sang.FIXED_DT)
+        let _ = w_frame(cam, inv_vp, eye, lights, model_id, tint, w, h)
+        let _ = ui.Window.flush(mut sh, no_text, ui.engine.FrameKind.Paint {}, true)
+        warm += 1u64
+    }
+    let tinfo = sang.gpu_timing_info()
+    if tinfo.supported != 1u64 || tinfo.ready != 1u64 {
+        std.sys.Stdio.eprintln("water.bench.case on=${on} status=no_gpu_timestamps supported=${tinfo.supported} ready=${tinfo.ready} error=${sang.gpu_last_error()}")
+        return 7u8
+    }
+    let samples: Vec<f32> = Vec.with_capacity<f32>(40u64)
+    let f = 0u64
+    while f < 40u64 {
+        let frame = f + 8u64
+        sang.gpu_water_set_time(0.6f32 + frame.to_f32() * sang.FIXED_DT)
+        let _ = w_frame(cam, inv_vp, eye, lights, model_id, tint, w, h)
+        let _ = ui.Window.flush(mut sh, no_text, ui.engine.FrameKind.Paint {}, true)
+        if sang.gpu_timing_read() {
+            let ns = sang.gpu_timing_pass_ns()
+            if ns.total_ns > 0.0f32 {
+                samples.push(ns.total_ns)
+            }
+        }
+        f += 1u64
+    }
+    let p50 = sang.gpu_timing_percentile(samples.view_of(), 50.0f32)
+    let p95 = sang.gpu_timing_percentile(samples.view_of(), 95.0f32)
+    let st = sang.gpu_draw_stats()
+    let status = "incomplete"
+    if samples.len() == 40u64 { status = "ok" }
+    std.sys.Stdio.eprintln("water.bench.case on=${on} w=${w} h=${h} warmup=8 frames=40 samples=${samples.len()} status=${status} period_ns=${tinfo.period_ns} gpu_total_p50_ns=${p50} gpu_total_p95_ns=${p95} draws=${st.draws} bytes_frame=${st.bytes_frame}")
+    if samples.len() == 40u64 { 0u8 } else { 7u8 }
+}
+
+fn water_bench() -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio } {
+    let w = 2560.0f32
+    let h = 1440.0f32
+    let sh = ui.Window.open(w, h, "sang water bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("water.bench status=open_refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        std.sys.Stdio.eprintln("water.bench status=attach_refused error=${sang.gpu_last_error()}")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    sang.gpu_hdr_set_enabled(true)
+    sang.gpu_env_set_enabled(true)
+    sang.gpu_env_set_colors(math.Vec3.new(0.32f32, 0.62f32, 0.95f32), math.Vec3.new(0.62f32, 0.82f32, 0.95f32), math.Vec3.new(0.12f32, 0.18f32, 0.20f32), 1.1f32)
+    let _ = sang.gpu_env_set_map(sang.GpuEnvMap { intensity: 0.9f32, skyline: 0.0f32, windows: 0.0f32 })
+    sang.gpu_env_set_map_enabled(true)
+    sang.gpu_env_set_neon_enabled(false)
+    sang.gpu_env_set_view_directional(true)
+    let _ = sang.gpu_env_set_surface(sang.GpuSurface { repeat: 1.2f32, albedo: 1.0f32, roughness: 0.7f32, relief: 0.9f32, slab: 0.9f32 })
+    sang.gpu_env_set_surface_enabled(true)
+    sang.gpu_env_set_wet_enabled(false)
+    sang.gpu_env_set_fog_enabled(false)
+    sang.gpu_post_set_filmic(true)
+    sang.gpu_hdr_set_ambient(math.Vec3.new(0.45f32, 0.60f32, 0.75f32), 0.45f32)
+    sang.gpu_hdr_set_exposure(1.0f32)
+    sang.gpu_hdr_set_debug_view(sang.GPU_DEBUG_FINAL)
+    sang.gpu_set_clear_color(0.30f32, 0.55f32, 0.78f32, 1.0f32)
+    let sun = math.Vec3.new(-0.4f32, 0.8f32, 0.45f32).normalize_or_zero()
+    let water_sun = math.Vec3.new(-0.18f32, 0.38f32, -0.91f32).normalize_or_zero()
+    let sun_col = math.Vec3.new(1.0f32, 0.95f32, 0.85f32)
+    sang.gpu_water_set_sun(water_sun, sun_col, 1.2f32)
+    sang.gpu_water_set_params(sang.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
+    sang.gpu_water_set_enabled(true)
+    let lights: Vec<sang.GpuLight> = [sang.gpu_light_directional(sun, sun_col, 1.6f32)]
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let m_expanse = w_upload(w_model(128u64, 120.0f32, 2u32, math.Vec3.new(0.20f32, 0.30f32, 0.26f32)))
+    if m_expanse == 0u64 {
+        std.sys.Stdio.eprintln("water.bench status=upload_refused error=${sang.gpu_last_error()}")
+        return 4u8
+    }
+    defer sang.gpu_free_model(m_expanse)
+    let sea_zones: Vec<sang.WaterZone> = []
+    sea_zones.push(sang.WaterZone { shape: sang.WATER_SHAPE_RECT, x0: -60.0f32, z0: -60.0f32, x1: 60.0f32, z1: 60.0f32, level: 0.0f32, deep_distance: 1.8f32, foam_width: 0.15f32, wave_scale: 0.035f32, wave_speed: 0.05f32, swell_x: 0.75f32, swell_z: 0.66f32, swell_strength: 1.0f32, reflection: 0.8f32 })
+    if !sang.gpu_water_set_zones(sea_zones.view_of()) {
+        std.sys.Stdio.eprintln("water.bench status=zones_refused error=${sang.gpu_last_error()}")
+        return 4u8
+    }
+    let cam = w_camera(math.Vec3.new(0.0f32, 0.0f32, -45.0f32), 13.0f32)
+    let vp = sang.ortho_view_projection(cam, w, h)
+    let inv = match math.Mat4.try_inverse(vp) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    let eye = cam.eye.sub(cam.target).normalize_or_zero()
+    sang.gpu_timing_set_enabled(true)
+    let off = water_bench_case(mut sh, cam, inv, eye, lights.view_of(), m_expanse, white, no_text.view_of(), false, w, h)
+    let on = water_bench_case(mut sh, cam, inv, eye, lights.view_of(), m_expanse, white, no_text.view_of(), true, w, h)
+    if off != 0u8 { return off }
+    return on
 }
 
 pub fn main() -> u8 {
