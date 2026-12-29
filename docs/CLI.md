@@ -29,6 +29,8 @@ sang scene edit <scene> [--dry-run] <operations...>
 sang scene expand <scene> [--out <path>] [--dry-run]
 sang scene export <scene> <out-dir> [--force]
 sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>]
+sang cine check <scene> [--json]
+sang cine render <scene> --at <t> --out <png> [--width <px>] [--height <px>] [--vignettes] [--json]
 ```
 
 Every command accepts `--json`; `--help` / `-h` prints usage. `sang help
@@ -111,6 +113,46 @@ form.
   1280x720; `--camera <id>` selects one when several exist. JSON reports
   `png`, `camera`, `projection`, `instances`, `lights`, `halos`, `shapes`,
   `draws`, `triangles`.
+
+### `sang cine check`
+
+Validates a format 2 cinematic scene with the rules in
+[docs/api/cinematics.md](api/cinematics.md): `cine_no_tracks`,
+`cine_no_camera`, `cine_schema`, `cine_target_missing`, `cine_key_range`,
+`cine_key_order`, `cine_camera_discontinuity`, `cine_clip_missing`,
+`cine_track_conflict`, `cine_budget`, `cine_asset_missing`. Findings print
+as `file:line:col: error [rule]: cause (fix: remedy)`. Exit 0 when clean, 3
+when the scene is missing, 4 on parse errors or findings (errors and warnings
+both fail). JSON fields: `scene`, `format`, `errors`, `warnings`, `tracks`,
+`keys`, `duration`, `findings`.
+
+```sh
+sang cine check examples/street/cine.scene
+sang cine check broken.scene --json
+```
+
+### `sang cine render`
+
+Evaluates the cinematic at `--at <t>` (seconds, 0..duration; required unless
+`--vignettes`) and renders one PNG through the shared SANG scene render path:
+evaluated cinematic camera, faded lights, static decor, skinned actors with
+clip/crossfade poses and halos, no window. `--vignettes` renders a reproducible
+6-tile (3 columns x 2 rows) contact sheet at fixed fractions
+`(k + 0.5) / 6` of the duration and ignores `--at`. Re-running the same
+command produces the same file. Default size 1280x720, minimum 64x64.
+
+```sh
+sang cine render examples/street/cine.scene --at 3.0 --out out/cine-3.png --width 960 --height 540
+sang cine render examples/street/cine.scene --vignettes --out out/cine-sheet.png --width 960 --height 540
+```
+
+Single-frame JSON fields: `scene`, `png`, `width`, `height`, `vignettes`
+(false), `at`, `duration`, `camera` (shot id), `characters`, `lights`,
+`sounds`, `music`, `subtitles`, `events`, `draws`, `triangles`. Sheet JSON
+fields: `scene`, `png`, `width`, `height`, `vignettes` (true), `tile_width`,
+`tile_height`, `tiles`, `columns`, `rows`, `times`, `duration`. Exit codes:
+0 rendered, 2 bad flags or `--at` out of range, 3 scene not found, 4 invalid
+scene or failed `cine check`, 1 GPU/PNG failure.
 
 ## JSON envelope
 

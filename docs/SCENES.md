@@ -1,9 +1,14 @@
-# SANG scene format (version 1)
+# SANG scene format (versions 1 and 2)
 
-Status: steps 1-2 (scene file, `sang` CLI, scene check and reversible repairs).
+Status: steps 1-3 (scene file, `sang` CLI, scene check and reversible repairs,
+format 2 cinematic tracks with deterministic evaluation and `sang cine`).
 One plain-text data file (`*.scene`), UTF-8, one entity per block, one value
 per line. Blood code stays game logic; it loads the scene and finds objects by
 stable ids. Humans, agents and the future editor write the same text.
+
+Format 1 is the static scene; format 2 adds dated cinematic `track`/`key`
+blocks without changing format 1 meaning. A format 1 file stays format 1 on
+read/write and round-trips byte for byte; `track` blocks require format 2.
 
 ## Why this grammar
 
@@ -61,6 +66,8 @@ value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[
 | `halo` | yes | `position size = (half_w, half_h) color alpha seed` |
 | `exception` | yes | `rule target reason` (non-empty reason required) |
 | `properties` | none | free game properties nested in an entity |
+| `track` | yes | format 2 only: `kind = camera\|character\|light\|sound\|music\|subtitle\|event`, `target`, `file`, `loop`, `end`, nested `key` blocks |
+| `key` | yes | nested in `track` only: `time` required, then per-kind fields (see below) |
 
 ## Prefabs, overrides, rows, water
 
@@ -201,6 +208,95 @@ culling probes.) The street example loads this file for fixed decor, models,
 instances, lights, camera and halos; only moving/playing things (actors,
 flicker, rain, flames, impacts) stay animated in Blood.
 
+## Format 2: cinematic tracks and keys
+
+A format 2 file adds top-level `track <id> { ... }` blocks with nested
+`key <id> { ... }` blocks. Keys are dated in seconds, strictly increasing
+inside a track (event keys may share a time). The cinematic duration is the
+maximum key end (`time` and optional positive `duration`) or track `end`.
+
+```
+format 2
+
+camera main {
+  projection = perspective
+  eye = (10.0, 6.0, 14.0)
+  target = (0.0, 2.0, 0.0)
+  fov = 50.0
+}
+
+track camera_main {
+  kind = camera
+  target = main
+  end = 24.0
+  key k0 {
+    time = 0.0
+    shot = wide
+    eye = (10.0, 6.0, 14.0)
+    target = (0.0, 2.0, 0.0)
+    fov = 50.0
+    fade = 1.0
+  }
+  key k1 {
+    time = 6.0
+    shot = follow
+    eye = (3.0, 2.5, 5.0)
+    look_at = actor_a
+    look_offset = (0.0, 0.9, 0.0)
+    fov = 42.0
+    fade = 0.0
+  }
+}
+
+track actor_performance {
+  kind = character
+  target = actor_a
+  key a0 {
+    time = 0.0
+    position = (0.0, 0.0, 0.0)
+    clip = "walk"
+    stride = 1.2
+  }
+  key a1 {
+    time = 4.0
+    position = (3.0, 0.0, 0.0)
+    yaw = 90.0
+    clip = "attack"
+    blend = 0.25
+  }
+}
+```
+
+Track kinds and key fields:
+
+- **camera** (target = camera id): `eye`, `target` or `look_at` (+
+  `look_offset`), `projection`, `fov`, `half_height`, `near`, `far`,
+  `up`, `shot`, `cut`, `ease = linear|smooth`, `shake`, `shake_rate`,
+  `fade`. A changed `shot` or `cut = true` is an instant cut; inside a shot
+  the eye follows a smooth Catmull-Rom curve (linear with `ease = linear`).
+  `look_at` aims at a character, light, instance or marker at time `t`.
+- **character** (target = instance id): `position`, `yaw`, `scale`, `clip`
+  (quoted GLB clip name), `clip_time`, `stride`, `blend`, `look_at`,
+  `look_yaw`. `stride` advances the clip with travelled distance (no foot
+  sliding); `blend` crossfades from the previous key's clip.
+- **light** (target = light id): `intensity`, `color`, `position`, `range`,
+  `enabled`.
+- **sound** (track or key `file`): `cue`, `file`, `volume`, `loop`,
+  `duration`; cues fire at key time and report whether they are active.
+- **music** (track `file`): keys carry `time` and `volume`.
+- **subtitle**: `text` and `duration`; active during its window.
+- **event**: `name` and optional `value`; fired events are returned in
+  chronological order.
+
+The parser and writer are lossless and keep comments. `sang scene check`
+accepts the structural track/key shape; `sang cine check` runs the cinematic
+controls: `cine_no_tracks`, `cine_no_camera`, `cine_schema`,
+`cine_target_missing`, `cine_key_range`, `cine_key_order`,
+`cine_camera_discontinuity`, `cine_clip_missing`, `cine_track_conflict`,
+`cine_budget` and `cine_asset_missing`, each with file:line:col, cause and
+remedy. Budgets: 600 s, 512 keys total, 256 per track, 64 tracks. Full API and
+limits: [docs/api/cinematics.md](api/cinematics.md).
+
 ## Rules, levels and reversible repairs
 
 `error`: `syntax`, `format_version`, `duplicate_id`, `unknown_reference`,
@@ -249,8 +345,6 @@ intensities, all driven by Blood.
 
 ## Hooks for later steps (not implemented)
 
-- **Cinematics**: version 2 can add `track <id> { target = <id>; key <time> { ... } }`
-  blocks; version 1 rejects `format 2` explicitly.
 - **Editor**: every action is a `SceneOp` on `SceneHistory`; same operations
   as `sang scene edit`, findings and repairs clickable, explicit derived ids
   checked for uniqueness.

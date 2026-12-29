@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS, physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance). Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/proofs/replay/bot in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/proofs/replay/bot/physics queries in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -244,6 +244,55 @@ frame: `gpu_shadow_set_caster(i)` (directional light index),
 - **Post-processing** (`gpu_post.blood`): SSAO (half-resolution), FXAA,
   color grading (contrast/saturation/vignette), dithering.
 
+### Water zones (opt-in): Stylized and Realistic
+
+Use `sang/gpu_water.blood` on the HDR deferred path for horizontal rect/disc
+water zones. Choose a preset with `gpu_water_set_quality`, then override any
+open field for the game. `Realistic` is an art-direction preset, not a photorealistic rendering mode. Enable the environment map for the fallback reflection,
+set the sun and global parameters, upload at most 8 validated zones, enable the
+pass and advance time explicitly:
+
+```blood
+sang.gpu_hdr_set_enabled(true)
+// Also call gpu_env_set_colors and gpu_env_set_map_enabled(true).
+let _ = sang.gpu_water_set_quality(sang.WaterQuality.stylized())
+// Use sang.WaterQuality.realistic() for planar scene reflection/refraction,
+// a displaced Gerstner grid, two-phase flow and irregular foam.
+sang.gpu_water_set_sun(sun_dir, sun_color, 1.2f32)
+sang.gpu_water_set_params(sang.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
+let zones: Vec<sang.WaterZone> = []
+zones.push(sang.WaterZone {
+    shape: sang.WATER_SHAPE_RECT,
+    x0: -30.0f32, z0: -5.5f32, x1: 30.0f32, z1: 5.5f32,
+    level: 0.0f32, deep_distance: 0.65f32, foam_width: 0.10f32,
+    wave_scale: 0.18f32, wave_speed: 0.04f32,
+    swell_x: 1.0f32, swell_z: 0.15f32, swell_strength: 0.28f32,
+    current_x: 4.0f32, current_z: 0.15f32, current_gain: 1.40f32
+})
+let _ = sang.gpu_water_set_zones(zones.view_of())
+sang.gpu_water_set_enabled(true)
+sang.gpu_water_set_time(t)
+```
+
+`Stylized` keeps the fullscreen cartoon path. `Realistic` adds a mirrored
+camera with oblique clipping, independent half-resolution reflection/refraction
+targets, normal distortion, a below-water clipped refraction source, a displaced
+procedural Gerstner grid, two-phase Vlachos flow, Fresnel/absorption and open
+foam/reflection/specular/emissive gains. Use
+`gpu_model_set_planar_reflection(model_id, false)` for enclosing terrain that
+must not occlude the mirror; refraction still includes that terrain.
+
+See `docs/api/water.md` and `examples/water` (GIFs:
+`docs/images/water-stylized.gif` and `docs/images/water-realistic.gif`).
+`./out/water --bench` reports disabled/Stylized/Realistic GPU p50/p95 at 1440p;
+unavailable timestamps are an explicit error.
+
+Limits: one shared planar level per frame, orthographic oblique clipping,
+adjustable but limited reflection geometry, screen-space disocclusion artifacts,
+one directional Gerstner wave rather than a fluid solver, no caustics or
+rain-ring integration, and a fullscreen target whose memory follows the HDR
+format. Disabling water is a strict no-op for water draws and new uploads.
+
 ## Transparent effects and occlusion cutout
 
 `gpu_fx.blood` provides transparent decals, ribbons, sprites, occlusion
@@ -359,9 +408,10 @@ the host, never on draw calls or ticks.
 
 ## Scenes without a UI: write, check, render, look, fix
 
-SANG scenes are text data files (`*.scene`, format 1). Blood code stays the
-game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
-(commands, JSON contract) and `docs/api/scene.md` (`sang.scene_*` API).
+SANG scenes are text data files (`*.scene`, formats 1 and 2). Blood code stays
+the game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
+(commands, JSON contract), `docs/api/scene.md` (`sang.scene_*` API) and
+`docs/api/cinematics.md` (`sang.scene_cine_*` / format 2 API).
 
 ```sh
 # build the CLI once
@@ -404,6 +454,104 @@ along a line and expands to ordinary instances with frozen ids `<row>_<n>`
 emissive-material surface within 2 m (`halo_without_source`). `examples/street`
 and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
 renders the same static frame as the CLI (byte-identical PNG).
+
+## Cinematics (format 2): dated tracks, pure evaluation, CLI
+
+Format 2 adds top-level `track` blocks with dated `key` blocks. Format 1 stays
+accepted and round-trips byte-identically; `track` in a format 1 file is a
+syntax error. Key times are seconds, increasing inside a track (event keys may
+tie). Track kinds: `camera`, `character`, `light`, `sound`, `music`,
+`subtitle`, `event`.
+
+```
+format 2
+
+camera main {
+  projection = perspective
+  eye = (10.0, 6.0, 14.0)
+  target = (0.0, 2.0, 0.0)
+  fov = 50.0
+}
+
+track camera_main {
+  kind = camera
+  target = main
+  end = 8.0
+  key k0 {
+    time = 0.0
+    shot = wide
+    eye = (10.0, 6.0, 14.0)
+    target = (0.0, 2.0, 0.0)
+    fov = 50.0
+    fade = 1.0
+  }
+  key k1 {
+    time = 8.0
+    eye = (4.0, 3.0, 6.0)
+    look_at = actor_a
+    look_offset = (0.0, 0.8, 0.0)
+    fov = 42.0
+    fade = 0.0
+  }
+}
+
+track actor_performance {
+  kind = character
+  target = actor_a
+  key a0 {
+    time = 0.0
+    position = (0.0, 0.0, 0.0)
+    clip = "walk"
+    stride = 1.2
+  }
+  key a1 {
+    time = 4.0
+    position = (3.0, 0.0, 0.0)
+    yaw = 90.0
+    clip = "attack"
+    blend = 0.25
+  }
+}
+```
+
+```sh
+./out/sang cine check examples/street/cine.scene [--json]
+./out/sang cine render examples/street/cine.scene --at 3.5 --out frame.png --width 960 --height 540
+./out/sang cine render examples/street/cine.scene --vignettes --out sheet.png --width 960 --height 540
+```
+
+Blood API:
+
+```blood
+let plan = sang.scene_plan(doc)?
+let cp = sang.cine_plan(doc, plan)
+let rep = sang.cine_check(doc, "examples/street")   // needs std.sys.Fs
+let st = sang.cine_eval(cp.clone(), 3.5f32)          // pure; same plan + t = same bits
+let player = sang.cine_player_new(cp)
+sang.cine_player_set_paused(mut player, true)        // pause holds time/state
+let end_a = sang.cine_player_finish(mut player)      // immediate finish
+// same as full playback: sang.cine_state_same(end_a, played_to_end)
+```
+
+Traps:
+
+- `clip` is a quoted GLB clip name checked against the target instance model
+  (`cine_clip_missing`); the first character key must set it.
+- `shot` change or `cut = true` is a cut; inside a shot smooth moving is
+  Catmull-Rom and a jump over 12 m or view swing over 110 degrees is
+  `cine_camera_discontinuity`. Use `ease = linear` only when wanted.
+- `look_at` resolves characters, lights, instances and markers at time `t`;
+  use `look_offset` to aim above a character origin.
+- `stride` advances clip time from distance walked (no foot sliding); without
+  it clip time follows seconds from the key.
+- `fade` is 0..1 and darkens exposure/ambient/lights; `sang cine render`
+  returns subtitles/sounds/music/events in the state and JSON but does not play
+  audio or draw subtitle text in the PNG.
+- `sang cine check` exits 4 on findings (file:line:col + cause + remedy), 3 on
+  missing scene; `sang cine render` exits 2 on bad flags or `--at` past the
+  duration, 4 on invalid scene; `--vignettes` makes a reproducible 6-tile
+  (3x2) sheet. See `docs/api/cinematics.md` for all key fields, rules and
+  budgets.
 
 ## Gamepad and named actions
 
