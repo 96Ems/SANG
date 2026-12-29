@@ -1,0 +1,132 @@
+/// SANG — game proofs: per-step fingerprints, replay logs, replay
+/// comparison, crash replays and their minimization. Pure CPU, no GPU, no
+/// clock: proofs run anywhere the simulation runs.
+///
+/// The simulation advances only in fixed ticks. A proof run applies one input
+/// word per tick (from a ReplayLog or from a bot), hashes the state after each
+/// tick and chains the hashes, so same seed + same inputs give the same
+/// fingerprint chain on the same build and platform. Cross-platform
+/// bit-exactness is not claimed.
+namespace sang
+
+// ============================================================================
+// sang::replay — deterministic game proofs.
+//
+// Fingerprint chain: proof_chain_new(seed), then after each tick
+// proof_chain_step(mut chain, state_hash) returns the per-step fingerprint
+// and folds it into the chain. Store the returned values in a Vec<u64> and
+// compare two runs with proof_first_divergence: the first differing tick is
+// where two runs part ways.
+//
+// A game hashes its own state with ProofHasher (raw bits, never rounded
+// values, fixed field order); engine_state_hash covers the base EngineState
+// and mirrors same_state (the debug field is not simulation state).
+// ============================================================================
+
+/// FNV-1a 64 hasher over simulation state fields. Feed raw bits (f32 via
+/// to_bits) in a fixed field order; the value is the fingerprint.
+@derive(Copy)
+pub struct ProofHasher {
+    priv h: u64
+}
+
+/// A fresh hasher (FNV-1a 64 offset basis).
+pub fn proof_hasher_new() -> ProofHasher {
+    ProofHasher { h: 0xcbf29ce484222325u64 }
+}
+
+/// Folds one u64 into the hasher, in place.
+@overflow(wrap)
+pub fn proof_hash_u64(mut h: ProofHasher, v: u64) {
+    h.h = (h.h ^ v) * 0x100000001b3u64
+}
+
+/// Folds one f32 into the hasher, on its raw bits, in place.
+@overflow(wrap)
+pub fn proof_hash_f32(mut h: ProofHasher, v: f32) {
+    h.h = (h.h ^ v.to_bits().to_u64()) * 0x100000001b3u64
+}
+
+/// Folds one bool into the hasher, in place.
+@overflow(wrap)
+pub fn proof_hash_bool(mut h: ProofHasher, v: bool) {
+    let bit = if v { 1u64 } else { 0u64 }
+    h.h = (h.h ^ bit) * 0x100000001b3u64
+}
+
+/// Folds a byte slice into the hasher, in place.
+@overflow(wrap)
+pub fn proof_hash_bytes(mut h: ProofHasher, bytes: [u8]) {
+    let i = 0u64
+    while i < bytes.len() {
+        h.h = (h.h ^ bytes[i].to_u64()) * 0x100000001b3u64
+        i += 1u64
+    }
+}
+
+/// The fingerprint of everything folded so far.
+pub fn proof_hasher_value(h: ProofHasher) -> u64 {
+    h.h
+}
+
+/// Fingerprint of the base EngineState, mirroring same_state: tick, yaw,
+/// pitch, turn, tilt, paused and generation, on raw bits. The debug field
+/// is not simulation state and is not hashed.
+pub fn engine_state_hash(s: EngineState) -> u64 {
+    let h = proof_hasher_new()
+    proof_hash_u64(mut h, s.tick)
+    proof_hash_f32(mut h, s.yaw)
+    proof_hash_f32(mut h, s.pitch)
+    proof_hash_f32(mut h, s.turn)
+    proof_hash_f32(mut h, s.tilt)
+    proof_hash_bool(mut h, s.paused)
+    proof_hash_u64(mut h, s.generation)
+    proof_hasher_value(h)
+}
+
+/// Rolling fingerprint chain over a run: the tick count and the chain hash.
+/// proof_chain_step folds one per-step state hash into the chain.
+@derive(Copy)
+pub struct ProofChain {
+    pub tick: u64
+    priv hash: u64
+}
+
+/// A fresh chain seeded with seed (the run seed).
+pub fn proof_chain_new(seed: u64) -> ProofChain {
+    ProofChain { tick: 0u64, hash: seed }
+}
+
+/// Advances the chain by one tick, folds state_hash in, and returns the
+/// per-step fingerprint. Store the returned values to compare runs.
+@overflow(wrap)
+pub fn proof_chain_step(mut c: ProofChain, state_hash: u64) -> u64 {
+    c.tick += 1u64
+    c.hash = (c.hash ^ state_hash) * 0x100000001b3u64
+    c.hash = (c.hash ^ c.tick) * 0x100000001b3u64
+    c.hash
+}
+
+/// The current chain hash without advancing. The final fingerprint of a run
+/// is the last value proof_chain_step returned.
+pub fn proof_chain_hash(c: ProofChain) -> u64 {
+    c.hash
+}
+
+/// The first tick where two per-step fingerprint vectors differ, or .None
+/// when they are identical. A length difference diverges at the shorter
+/// length (one run stopped earlier than the other).
+pub fn proof_first_divergence(a: [u64], b: [u64]) -> Option<u64> {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if a.len() != b.len() {
+        return .Some(n)
+    }
+    .None
+}
