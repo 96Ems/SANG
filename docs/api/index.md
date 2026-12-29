@@ -12,6 +12,7 @@ documented here.
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
+| Deterministic parallel tasks (package `sang.core.tasks`) | [tasks.md](tasks.md) | Explicit chunk tickets, `parallel_chunks` / `par_map` / `par_reduce`, caller buffers and ordered bit-identical reductions over `std.tasks` |
 | 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
 | Physics queries (package `sang_physics.queries`) | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World`, with layer/mask/sensor filters |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |

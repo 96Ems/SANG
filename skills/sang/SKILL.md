@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -716,6 +716,71 @@ let near = sang_physics.queries.closest_point(w, point, 2.0f32, sang_physics.que
   report.
 - Tests: `./scripts/blood test --release sang_physics.queries` (always
   `--release`, always target the package).
+
+## Deterministic parallel tasks (package `sang.core.tasks`)
+
+Optional workspace package `sang.core.tasks` (folder `sang/core/tasks/`,
+namespace `sang.core.tasks`, `caps: []`, no FFI/GPU/UI): bounded CPU passes
+split into explicit contiguous ticket chunks `(lo, len)` claimed dynamically
+by the caller-provided `std.tasks.Tasks` service (`PoolTasks` in a game,
+`Tasks.Deterministic` for purity). Full reference:
+`docs/api/tasks.md`.
+
+```blood
+// Dependency: Dep { name: "sang.core.tasks" } and caps ... .Scheduler in the game.
+let plan = sang.core.tasks.chunk_plan(items.len(), 4096u64)?
+// One partial per ticket; workers 1..64 (clamped), dynamic tickets.
+let sum = sang.core.tasks.par_reduce<f32>(
+    items.len(), 4096u64, 4u64, 0.0f32,
+    |ticket: u64| -> f32 {
+        let c = sang.core.tasks.chunk_of(plan, ticket)
+        sum_chunk(items, c, 0.0f32)
+    },
+    |a: f32, b: f32| -> f32 { a + b })?
+// Sequential reference with the exact same operation order and bits:
+let seq = sang.core.tasks.reduce_seq<f32>(
+    items.len(), 4096u64, 0.0f32,
+    |ticket: u64| -> f32 {
+        let c = sang.core.tasks.chunk_of(plan, ticket)
+        sum_chunk(items, c, 0.0f32)
+    },
+    |a: f32, b: f32| -> f32 { a + b })?
+assert sum.to_bits() == seq.to_bits()
+
+// Other entry points:
+// parallel_chunks(total, chunk_len, workers, ticket -> T) -> Vec<T>
+// parallel_chunks_into(mut out, chunk_len, |ticket, mut slice|) -> ()  (zero alloc)
+// par_map(items, chunk_len, map) -> Vec<U>  (dynamic tiles, Tasks.width())
+// combine_ordered(partials, identity, combine)  (folds scratch partials)
+```
+
+- Tickets: `chunk_plan(total, chunk_len) -> ChunkPlan`, `chunk_at(plan, i)`
+  (fails `ChunkOutOfRange`), `chunk_of(plan, i)` for callbacks (requires
+  `i < count`, non-failing). Errors are typed `TasksError`:
+  `ZeroChunkLen`, `ZeroWorkers`, `ChunkOutOfRange`. `MAX_WORKERS = 64`.
+- Determinism: results are ordered by ticket; `par_reduce` combines ticket
+  partials sequentially in ticket order, bit-identical to `reduce_seq` for
+  every worker count/repeat (ordered f32 sum, u64 hash). A chunked float sum
+  is ordered by ticket, not a naive left fold.
+- Captures: Blood 0.0.25 rejects a parallel callback that captures another
+  closure (`worker_violation`), so callbacks are forwarded straight to
+  `std.tasks`. Write per-ticket work inline or call a named helper taking
+  plain data; `par_reduce` takes a per-ticket partial callback + `combine`,
+  not separate item-fold/combine closures.
+- Allocations: `parallel_chunks_into` and `reduce_seq` allocate nothing;
+  `parallel_chunks`/`par_reduce` allocate one bounded buffer of ticket
+  count inside `std.tasks`; `par_map` one result Vec of item count.
+- Limits: `parallel_chunks_into`/`par_map` use `Tasks.width()`;
+  `parallel_chunks`/`par_reduce` take an explicit worker budget. Small
+  inputs can be slower than sequential. A `Tasks.Deterministic` unit test
+  cannot run in `--release` (VM-fiber-only in the test runner); check it
+  with `tasks_probe --deterministic`.
+- Tests and probe:
+  `./scripts/blood test --release sang.core.tasks --show-output`,
+  `./scripts/blood test --release tasks_probe --show-output`,
+  `./scripts/blood build tasks_probe.main --release -o out/tasks_probe`,
+  `env -u LD_LIBRARY_PATH ./out/tasks_probe --json` (human + `--json`, exit
+  0/4/2/1, p50/p95 ns, load average, limits).
 
 ## Save files (atomic, versioned, migratable)
 

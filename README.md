@@ -58,6 +58,10 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.
+- **Deterministic parallel tasks** (package `sang.core.tasks`): explicit
+  chunk tickets, caller-owned buffers, dynamic work-stealing tickets over
+  `std.tasks`, and ordered bit-identical reductions for bounded CPU passes.
+  See [Deterministic parallel tasks](#deterministic-parallel-tasks).
 
 ### Rigid-body physics
 
@@ -121,6 +125,46 @@ env -u LD_LIBRARY_PATH ./out/move_probe --json
 ./scripts/blood test --release sang.move.controller --show-output
 ./scripts/blood test --release move_probe --show-output
 ```
+
+### Deterministic parallel tasks
+
+The optional `sang.core.tasks` package (folder `sang/core/tasks/`,
+namespace `sang.core.tasks`, `caps: []`, no FFI/GPU/UI dependency) splits a
+bounded CPU pass into explicit contiguous tickets `(lo, len)`, claims them
+dynamically through the `std.tasks` work-stealing combinators, and places
+results in ticket order. `parallel_chunks` and `par_reduce` take an explicit
+worker budget (1..64), `parallel_chunks_into` fills a caller-owned buffer
+with zero allocation in the package, and `par_map` maps with dynamic
+`chunk_len` tiles. `par_reduce` combines ticket partials sequentially in
+ticket order, so its result is bit-for-bit identical to the sequential
+reference `reduce_seq` for every worker count and repeat. Full reference:
+[docs/api/tasks.md](docs/api/tasks.md).
+
+```blood
+let plan = sang.core.tasks.chunk_plan(n, 4096u64)?
+let sum = sang.core.tasks.par_reduce<f32>(n, 4096u64, 4u64, 0.0f32,
+    |ticket: u64| -> f32 { chunk_sum(items, sang.core.tasks.chunk_of(plan, ticket)) },
+    |a: f32, b: f32| -> f32 { a + b })?
+```
+
+`examples/tasks_probe` runs the bounded proof (1 000 000 elements), compares
+sequential against 1, 2 and 4 workers, checks `par_map` bit parity and hash
+equality, and reports p50/p95 ns with the machine load average:
+
+```sh
+./scripts/blood build tasks_probe.main --release -o out/tasks_probe
+env -u LD_LIBRARY_PATH ./out/tasks_probe --json
+env -u LD_LIBRARY_PATH ./out/tasks_probe --deterministic --json
+./scripts/blood test --release sang.core.tasks --show-output
+./scripts/blood test --release tasks_probe --show-output
+```
+
+Limits: callbacks cannot capture another closure in Blood 0.0.25, so per-ticket
+work is written inline or calls a named helper; a `Tasks.Deterministic` test
+cannot run in `--release` (VM-fiber-only in the test runner), so the
+deterministic scheduler is checked with `tasks_probe --deterministic`; small
+inputs can be slower than the sequential path, and chunked float sums are
+ordered by ticket rather than a naive left fold.
 
 ### Rendering
 - **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
@@ -463,6 +507,7 @@ Known limits:
   clipped refraction, and environment-map fallback. The view is orthographic,
   one planar level is shared per frame, and disocclusion remains screen-space;
   see [the water API and limits](docs/api/water.md).
+- Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.25 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
 - The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
@@ -477,6 +522,7 @@ Known limits:
 
 ```
 sang/          the library package (namespace sang, no entry point)
+sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics)
 viewer/        demo viewer executable (namespace sang_viewer)
