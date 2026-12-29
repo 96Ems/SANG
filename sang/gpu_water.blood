@@ -1,0 +1,310 @@
+namespace sang
+
+// ============================================================================
+// sang::gpu_water — cheap screen-space water for the HDR deferred path.
+//
+// Design: docs/design/WATER.md. A zone is a horizontal plane at "level" over a
+// rect or a disc; the water pass (gpu_wgsl_water.blood) shades every pixel whose
+// scene surface lies below that plane inside the zone. This file holds the public
+// API types, the pure math mirrored in WGSL, and the reproducible, cyclic texture
+// generators. Nothing here needs GpuHost: everything is pure and unit-tested in
+// gpu_water_tests.blood.
+//
+// Normal map convention (OpenGL/glTF, +Y up): R = normal.x, G = normal.y (up),
+// B = normal.z, A = 255, each channel = value * 0.5 + 0.5. The map U axis is
+// world X, the V axis is world Z; the water shader samples it with world XZ UVs.
+// Flow map convention: R = dir.x * 0.5 + 0.5, G = dir.z * 0.5 + 0.5,
+// B = speed multiplier 0..1, A = 255; the zone current is added on top.
+// ============================================================================
+
+/// Zone shapes.
+pub const WATER_SHAPE_RECT: u32 = 0u32
+pub const WATER_SHAPE_DISC: u32 = 1u32
+
+/// Normal animation modes (docs/design/WATER.md section 2).
+pub const WATER_MODE_LAYERS: u32 = 0u32
+pub const WATER_MODE_FLIPBOOK: u32 = 1u32
+
+/// Maximum number of water zones in one scene.
+pub const WATER_ZONES_MAX: u64 = 8u64
+
+/// Default normal map side in texels. 256 divides every noise lattice used here.
+pub const WATER_NORMAL_SIZE: u64 = 256u64
+
+/// One horizontal water plane. Distances in meters, colors linear.
+@derive(Copy)
+pub struct WaterZone {
+    /// WATER_SHAPE_RECT: corners (x0, z0)-(x1, z1). WATER_SHAPE_DISC: center
+    /// (x0, z0) and radius in x1 (z1 unused).
+    pub shape: u32 = WATER_SHAPE_RECT
+    pub x0: f32 = -10.0f32
+    pub z0: f32 = -10.0f32
+    pub x1: f32 = 10.0f32
+    pub z1: f32 = 10.0f32
+    /// Water surface height.
+    pub level: f32 = 0.0f32
+    /// Color at thickness 0 (the shore).
+    pub shallow: math.Vec3 = math.Vec3 { x: 0.10f32, y: 0.35f32, z: 0.40f32 }
+    /// Color at thickness >= deep_distance.
+    pub deep: math.Vec3 = math.Vec3 { x: 0.02f32, y: 0.08f32, z: 0.16f32 }
+    /// Thickness in meters at which the color is fully deep. Must be > 0.
+    pub deep_distance: f32 = 2.0f32
+    /// Foam color and the thickness band in meters that carries it (0 = off).
+    pub foam: math.Vec3 = math.Vec3 { x: 0.85f32, y: 0.90f32, z: 0.95f32 }
+    pub foam_width: f32 = 0.35f32
+    /// Normal map tiling (repeats per meter) and scroll speed (repeats per second).
+    pub wave_scale: f32 = 0.35f32
+    pub wave_speed: f32 = 0.05f32
+    /// Slope multiplier applied to the sampled normals, 0..2.
+    pub wave_strength: f32 = 1.0f32
+    /// Current: flow direction times speed in m/s, added to the flow map.
+    pub current_x: f32 = 0.0f32
+    pub current_z: f32 = 0.0f32
+    /// Reflection and refraction strengths, 0..1.
+    pub reflection: f32 = 0.6f32
+    pub refraction: f32 = 0.5f32
+    /// WATER_MODE_LAYERS (two scrolling maps + flow map) or WATER_MODE_FLIPBOOK.
+    pub mode: u32 = WATER_MODE_LAYERS
+}
+
+/// Finite check that does not depend on std helpers: NaN fails v == v, and
+/// infinities exceed the f32 max.
+priv fn water_finite(v: f32) -> bool {
+    v == v && std.f32.abs(v) < 3.0e38f32
+}
+
+/// True when every value of the zone is finite and inside its documented range.
+pub fn water_zone_valid(z: WaterZone) -> bool {
+    if z.shape != WATER_SHAPE_RECT && z.shape != WATER_SHAPE_DISC { return false }
+    if z.mode != WATER_MODE_LAYERS && z.mode != WATER_MODE_FLIPBOOK { return false }
+    let nums: [f32; 23] = [z.x0, z.z0, z.x1, z.z1, z.level, z.deep_distance,
+        z.foam_width, z.wave_scale, z.wave_speed, z.wave_strength, z.current_x,
+        z.current_z, z.reflection, z.refraction, z.shallow.x, z.shallow.y,
+        z.shallow.z, z.deep.x, z.deep.y, z.deep.z, z.foam.x, z.foam.y, z.foam.z]
+    for v in nums {
+        if !water_finite(v) { return false }
+    }
+    if z.deep_distance <= 0.0f32 || z.foam_width < 0.0f32 || z.wave_scale <= 0.0f32 { return false }
+    if z.wave_strength < 0.0f32 || z.wave_strength > 2.0f32 { return false }
+    if z.reflection < 0.0f32 || z.reflection > 1.0f32 { return false }
+    if z.refraction < 0.0f32 || z.refraction > 1.0f32 { return false }
+    if z.shape == WATER_SHAPE_RECT {
+        if z.x1 <= z.x0 || z.z1 <= z.z0 { return false }
+    } else {
+        if z.x1 <= 0.0f32 { return false }
+    }
+    true
+}
+
+// --- Pure math mirrored in WGSL (gpu_wgsl_water.blood) ------------------------
+
+/// Schlick Fresnel: f0 + (1 - f0) * (1 - cos)^5, cos clamped to 0..1.
+pub fn water_fresnel(n_dot_v: f32, f0: f32) -> f32 {
+    let c = std.num.clamp<f32>(n_dot_v, 0.0f32, 1.0f32)
+    let m = 1.0f32 - c
+    let m2 = m * m
+    f0 + (1.0f32 - f0) * m2 * m2 * m
+}
+
+/// Depth mix: 0 at the shore, 1 at deep_distance, smoothstep in between.
+/// A non-positive deep_distance means fully deep everywhere.
+pub fn water_depth_mix(thickness: f32, deep_distance: f32) -> f32 {
+    if deep_distance <= 0.0f32 { return 1.0f32 }
+    let t = std.num.clamp<f32>(thickness / deep_distance, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Shore foam: 1 at thickness 0 fading to 0 at foam_width, broken up by noise
+/// (0..1). A non-positive foam_width switches the foam off.
+pub fn water_foam_factor(thickness: f32, foam_width: f32, noise: f32) -> f32 {
+    if foam_width <= 0.0f32 { return 0.0f32 }
+    let t = std.num.clamp<f32>(1.0f32 - thickness / foam_width, 0.0f32, 1.0f32)
+    let band = t * t
+    std.num.clamp<f32>(band * (0.55f32 + 0.9f32 * noise), 0.0f32, 1.0f32)
+}
+
+// --- Wrapping noise (mirror of the WGSL mh/vnoise/fbm of the material bake) ----
+
+/// Hash of a lattice point, wrapped on a per-cell lattice so the noise tiles.
+/// All products stay below 2^63 in u64, so no wrapping multiply is needed.
+priv fn water_hash(ix: u32, iz: u32, per: u32, seed: u32) -> f32 {
+    let wx = ix - (ix / per) * per
+    let wz = iz - (iz / per) * per
+    let a = wx.to_u64() * 374761393u64 + wz.to_u64() * 668265263u64 + seed.to_u64() * 2246822519u64
+    let x = a & 0xFFFFFFFFu64
+    let b = (x ^ (x >> 13)) * 1274126177u64
+    let y = b & 0xFFFFFFFFu64
+    let c = y ^ (y >> 16)
+    (c & 0xffffu64).to_u32().to_f32() / 65535.0f32
+}
+
+/// Value noise on a wrapping lattice of per cells, quintic interpolation.
+priv fn water_vnoise(u: f32, v: f32, per: u32, seed: u32) -> f32 {
+    let uu = u - std.f32.floor(u)
+    let vv = v - std.f32.floor(v)
+    let pf = per.to_f32()
+    let px = uu * pf
+    let pz = vv * pf
+    let fx0 = std.f32.floor(px)
+    let fz0 = std.f32.floor(pz)
+    let ix = fx0.to_u32()
+    let iz = fz0.to_u32()
+    let fx = px - fx0
+    let fz = pz - fz0
+    let ux = fx * fx * fx * (fx * (fx * 6.0f32 - 15.0f32) + 10.0f32)
+    let uz = fz * fz * fz * (fz * (fz * 6.0f32 - 15.0f32) + 10.0f32)
+    let a = water_hash(ix, iz, per, seed)
+    let b = water_hash(ix + 1u32, iz, per, seed)
+    let c = water_hash(ix, iz + 1u32, per, seed)
+    let d = water_hash(ix + 1u32, iz + 1u32, per, seed)
+    let ab = a + (b - a) * ux
+    let cd = c + (d - c) * ux
+    ab + (cd - ab) * uz
+}
+
+/// fbm over wrapping lattices; the lattice doubles at each octave.
+priv fn water_fbm(u: f32, v: f32, per: u32, octaves: u32, seed: u32) -> f32 {
+    let s = 0.0f32
+    let amp = 0.5f32
+    let norm = 0.0f32
+    let p = per
+    let o = 0u32
+    while o < octaves {
+        s += amp * water_vnoise(u, v, p, seed + o)
+        norm += amp
+        amp *= 0.5f32
+        p *= 2u32
+        o += 1u32
+    }
+    if norm > 0.0f32 { s / norm } else { 0.0f32 }
+}
+
+// --- Wave field: cyclic in space and in phase ---------------------------------
+
+/// Wave height at (u, v) in the unit square, phase in turns (1.0 = one full
+/// cycle). Four directional sines with integer frequencies plus a wrapping fbm:
+/// the field is periodic in u, v and phase, so generated maps tile exactly and
+/// flipbooks loop. Pub so tools and tests can sample the same field as the maps.
+pub fn water_height(u: f32, v: f32, phase: f32, seed: u32) -> f32 {
+    let uu = u - std.f32.floor(u)
+    let vv = v - std.f32.floor(v)
+    let tau = 6.2831853f32
+    let ph = phase * tau
+    let sd = seed.to_f32()
+    let w1 = std.f32.sin(tau * (3.0f32 * uu + 2.0f32 * vv) + ph + sd * 0.37f32)
+    let w2 = std.f32.sin(tau * (5.0f32 * uu - 3.0f32 * vv) - 2.0f32 * ph + 1.7f32)
+    let w3 = std.f32.sin(tau * (2.0f32 * uu + 7.0f32 * vv) + 3.0f32 * ph + 4.2f32)
+    let w4 = std.f32.sin(tau * (8.0f32 * uu - 5.0f32 * vv) - ph + 2.9f32)
+    let waves = (w1 + w2 + w3 + w4) * 0.25f32
+    let noise = water_fbm(uu, vv, 8u32, 4u32, seed) - 0.5f32
+    waves * 0.6f32 + noise * 0.8f32
+}
+
+/// Wave normal at (u, v): central differences of water_height with wrapped
+/// sampling, slopes scaled by strength, texel = 1 / map side.
+/// Returns (nx, ny, nz) with ny up, unit length.
+pub fn water_normal_at(u: f32, v: f32, phase: f32, seed: u32, strength: f32, texel: f32) -> (f32, f32, f32) {
+    let e = texel
+    let hx0 = water_height(u - e, v, phase, seed)
+    let hx1 = water_height(u + e, v, phase, seed)
+    let hz0 = water_height(u, v - e, phase, seed)
+    let hz1 = water_height(u, v + e, phase, seed)
+    let dx = (hx1 - hx0) / (2.0f32 * e) * strength
+    let dz = (hz1 - hz0) / (2.0f32 * e) * strength
+    let nx = -dx
+    let nz = -dz
+    let len = std.f32.sqrt(nx * nx + 1.0f32 + nz * nz)
+    (nx / len, 1.0f32 / len, nz / len)
+}
+
+/// Appends one encoded normal (R = nx, G = ny, B = nz, A = 255; *0.5 + 0.5).
+priv fn water_push_normal(mut px: Vec<u8>, n: (f32, f32, f32)) {
+    px.push(((n.0 * 0.5f32 + 0.5f32) * 255.0f32).to_u8())
+    px.push(((n.1 * 0.5f32 + 0.5f32) * 255.0f32).to_u8())
+    px.push(((n.2 * 0.5f32 + 0.5f32) * 255.0f32).to_u8())
+    px.push(255u8)
+}
+
+// --- Generators: reproducible (seed) and cyclic (tileable) ---------------------
+
+/// Wave normal map of size x size RGBA8 texels at phase 0. The same seed, size
+/// and strength give the same bytes on every run; the map tiles exactly.
+pub fn water_normal_map(size: u64, seed: u32, strength: f32) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(size * size * 4u64)
+    let texel = 1.0f32 / size.to_f32()
+    let j = 0u64
+    while j < size {
+        let i = 0u64
+        while i < size {
+            let u = (i.to_f32() + 0.5f32) * texel
+            let v = (j.to_f32() + 0.5f32) * texel
+            let n = water_normal_at(u, v, 0.0f32, seed, strength, texel)
+            water_push_normal(mut px, n)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    px
+}
+
+/// Cyclic flipbook: frames normal maps of size x size RGBA8 at phases
+/// f / frames. The phase is cyclic, so the animation loops seamlessly.
+/// Layout: frame-major, row-major inside a frame.
+pub fn water_flipbook(frames: u64, size: u64, seed: u32, strength: f32) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(frames * size * size * 4u64)
+    let texel = 1.0f32 / size.to_f32()
+    let f = 0u64
+    while f < frames {
+        let phase = f.to_f32() / frames.to_f32()
+        let j = 0u64
+        while j < size {
+            let i = 0u64
+            while i < size {
+                let u = (i.to_f32() + 0.5f32) * texel
+                let v = (j.to_f32() + 0.5f32) * texel
+                let n = water_normal_at(u, v, phase, seed, strength, texel)
+                water_push_normal(mut px, n)
+                i += 1u64
+            }
+            j += 1u64
+        }
+        f += 1u64
+    }
+    px
+}
+
+/// Tileable flow map of size x size RGBA8 texels. The direction follows the
+/// isolines of a wrapping fbm (gradient rotated 90 degrees), the speed is
+/// base_speed modulated by a second field, both clamped to 0..1.
+pub fn water_flow_map(size: u64, seed: u32, base_speed: f32) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(size * size * 4u64)
+    let texel = 1.0f32 / size.to_f32()
+    let j = 0u64
+    while j < size {
+        let i = 0u64
+        while i < size {
+            let u = (i.to_f32() + 0.5f32) * texel
+            let v = (j.to_f32() + 0.5f32) * texel
+            let e = texel
+            let h0 = water_fbm(u - e, v, 4u32, 3u32, seed + 101u32)
+            let h1 = water_fbm(u + e, v, 4u32, 3u32, seed + 101u32)
+            let h2 = water_fbm(u, v - e, 4u32, 3u32, seed + 101u32)
+            let h3 = water_fbm(u, v + e, 4u32, 3u32, seed + 101u32)
+            let dx = h1 - h0
+            let dz = h3 - h2
+            let tx = -dz
+            let tz = dx
+            let len = std.f32.sqrt(tx * tx + tz * tz)
+            let nx = if len > 0.0001f32 { tx / len } else { 1.0f32 }
+            let nz = if len > 0.0001f32 { tz / len } else { 0.0f32 }
+            let sp = std.num.clamp<f32>(base_speed + (water_fbm(u, v, 4u32, 3u32, seed + 211u32) - 0.5f32) * 0.6f32, 0.0f32, 1.0f32)
+            px.push(((nx * 0.5f32 + 0.5f32) * 255.0f32).to_u8())
+            px.push(((nz * 0.5f32 + 0.5f32) * 255.0f32).to_u8())
+            px.push((sp * 255.0f32).to_u8())
+            px.push(255u8)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    px
+}
