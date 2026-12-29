@@ -13,12 +13,12 @@ reload, export, notes and thumbnail logic are testable without a window:
 
 | File | Role |
 |---|---|
-| `editor/model.blood` | Pure editor state, `EditorMsg`, `editor_update`; every mutation goes through `sang.SceneOp` and `SceneHistory` |
+| `editor/model.blood` | Pure editor state (edit camera, modal tool and field/color drag state), `EditorMsg`, `editor_update`; every mutation goes through `sang.SceneOp` and `SceneHistory` |
 | `editor/io.blood` | Filesystem/process effects: `editor_open`, save, check refresh, command execution, reload detection, standalone export |
 | `editor/diff.blood` | Pure line diff and hunk extraction for the message box |
 | `editor/thumbs.blood` | CPU-rendered model previews for the palette (static, rigged and skinned GLB paths, deterministic placeholder) |
 | `editor/render.blood` | Shared SANG scene render path cache: plan, loaded models, fixed decor stage, lights, camera, frame submission |
-| `editor/view.blood` | Retained UI over `ui` / `ui.kit`: toolbar, object list, inspector, ambient controls, notes and messages panels, thumbnail palette, findings, status |
+| `editor/view.blood` | Retained UI over `ui` / `ui.kit`: toolbar, tool rail, object list, viewport overlay (anchor circle + projected XYZ gizmo), inspector with draggable fields and inline color picker, ambient controls, notes and messages panels, thumbnail palette, findings, status |
 | `editor/main.blood` | CLI, windowed loop (`ui.Window` `SurfaceMode.Standard`), headless capture loop (`SurfaceMode.Headless` + `ui.Window.screenshot`), deterministic mouse demo recorder |
 
 ## Command line
@@ -31,7 +31,7 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene
 ```
 sang_editor [--scene <path>] [--width <px>] [--height <px>]
             [--command <cmd>] [--timeout-ms <n>]
-            [--demo main|messages|edited|notes|lights|mouse]
+            [--demo main|messages|edited|notes|lights|color|mouse]
             [--headless] [--shot <png>] [--frames-dir <dir>]
             [--export-dir <dir>] [--work-dir <dir>]
             [--camera <id>] [--snap-pos <m>] [--snap-angle <deg>]
@@ -48,11 +48,12 @@ sang_editor [--scene <path>] [--width <px>] [--height <px>]
   Empty means the message box is disabled and explains how to enable it. See
   [editor-messages.md](editor-messages.md) for the contract.
 - `--timeout-ms <n>` bounds the command (default `10000` ms).
-- `--demo main|messages|edited|notes|lights|mouse` applies a deterministic
+- `--demo main|messages|edited|notes|lights|color|mouse` applies a deterministic
   preset before the first frame: selection (`main`), message proposal
   (`messages`), accepted proposal + save (`edited`), persisted notes in the
   Notes panel (`notes`), new point light + edited light/ambient values
-  (`lights`), or the scripted pointer/wheel session (`mouse`).
+  (`lights`), an inline color-picker session (`color`), or the scripted
+  pointer/wheel session (`mouse`).
 - `--headless` opens `ui.SurfaceMode.Headless` with the same UI tree and the
   same 3D scene render path as the window. `--shot <png>` (requires
   `--headless`) writes the presented frame through `ui.Window.screenshot`.
@@ -88,28 +89,63 @@ Operations:
 
 - **Select**: list click or viewport click; the viewport picks the nearest
   selectable object (instance, light, marker, camera, group) within 56 px using
-  the scene camera view-projection at the window size. A click on empty space
-  clears selection.
-- **Move**: inspector buttons, arrow keys while the viewport is focused,
-  Shift + wheel, or a click-drag on the viewport. A simple click selects
+  the edit camera view-projection at the current window size. A click on empty
+  space clears selection. The selection overlay is an anchor circle with a
+  projected XYZ gizmo at the transform anchor, not a true mesh outline.
+- **Move**: inspector buttons, arrow keys while the viewport is focused, a
+  click-drag on the viewport, or the modal `G` tool. A simple click selects
   without creating history; a drag only starts after a 4 px threshold, unprojects
   screen points through the inverse view-projection onto the object's
   horizontal plane, snaps to the position step, and applies one `MoveTo` on
   release (a single undo step; `Cancel` discards the preview without history).
 - **Rotate**: inspector `Rot-`/`Rot+`, `Q`/`E` (and `[`/`]`) in the
-  viewport, or the mouse wheel over the viewport. Wheel up (`dy < 0`) applies
-  `+snap_angle` yaw per notch (wheel down reverses it); with Snap off the
-  step is 5 degrees. Works for instances, groups, colliders and markers.
-- **Height and scale with modifiers**: `Shift` + wheel moves the selected
-  position-bearing object up/down by `snap_pos` per notch (wheel up raises);
-  `Ctrl` (on Linux mapped to the primary Cmd bit, so `Ctrl`/`Cmd`/`Primary`
-  all work) + wheel scales the selected instance by `0.25` per notch
-  (`EDITOR_SCALE_STEP`, clamped to `>= 0.05`) with the same wheel direction.
+  viewport, or the modal `R` tool (yaw only). With Snap off the step is 5
+  degrees. Works for instances, groups, colliders and markers.
+- **Wheel**: a plain wheel notch zooms the free edit camera (`Zoom view`
+  status; no scene or history change). `Shift` + wheel still moves the selected
+  position-bearing object up/down by `snap_pos` per notch (wheel up raises),
+  and `Ctrl` (on Linux mapped to the primary Cmd bit, so `Ctrl`/`Cmd`/`Primary`
+  all work) + wheel still scales the selected instance by `0.25` per notch
+  (`EDITOR_SCALE_STEP`, clamped to `>= 0.05`): the modifier combinations
+  temporarily retain object height/uniform-scale editing instead of zooming.
   The editor reads `InputEvent.mods` for hosts that provide wheel modifiers
   (macOS, Windows, tests) and also tracks `InputKind.Mods` events for hosts
   whose wheel event omits them (Wayland sends `EV_MODS`); the inspector
-  `+`/`-` buttons are always available as a fallback. Each notch is one
-  undoable `SceneOp`.
+  `+`/`-` buttons are always available as a fallback. Each object-editing
+  notch is one undoable `SceneOp`.
+- **Free edit camera**: the viewport is driven by an edit camera separate from
+  the scene camera; orbit, pan, zoom and frame never modify the scene document
+  or history. Middle-drag or `Alt`+left-drag orbits, `Shift`+middle-drag or
+  right-drag pans, `Alt`+`Shift`+left-drag pans, a plain wheel notch zooms, and
+  `F` (key or rail button) frames the selection. Framing is anchor-based: it
+  centers the selected object's transform anchor (or the scene when nothing is
+  selected), not mesh bounds (`Framed selection` / `Framed scene` status).
+- **Modal G/R/S tools**: `G` (move), `R` (rotate) and `S` (scale) start a modal
+  tool on the selection (rail buttons or keys); `X`/`Y`/`Z` constrain the axis.
+  `G` supports X/Y/Z (Y moves vertically), `R` is yaw only with Y (X/Z report
+  `Rotation is yaw only: use Y`), `S` is uniform (an axis constraint reports
+  `Scale is uniform: axis constraint unavailable`). Left release or `Enter`
+  confirms exactly one history entry (`Tool edit confirmed`); right click or
+  `Escape` cancels and restores the initial document (`Drag cancelled`).
+  Unsupported objects show explicit status limits (for example
+  `Scale applies to instances`).
+- **Draggable numeric inspector fields**: numeric fields can be dragged; the
+  drag uses the total drag `dx` from the press point and previews live from the
+  initial document, commits exactly one history entry on release
+  (`Field edit confirmed`) and restores on cancel (`Field edit cancelled`).
+  Keyboard stepping (arrows, `+`/`-`) remains available.
+- **Inline color picker**: color fields open an inline picker with a swatch, a
+  hue strip and a saturation/value canvas next to the existing hex/tuple field,
+  using the same one-history live-preview model (`Color edit confirmed` /
+  `Color edit cancelled`).
+- **Keyboard path (Linux native)**: plain letters arrive as `InputKind.Text`
+  from `EV_TEXT`; viewport shortcuts (`F`, `G`, `R`, `S`, `X`/`Y`/`Z`, `Q`/`E`)
+  share the `Key.Char`/`Text` path, and multi-byte IME text is not treated as a
+  shortcut.
+- **Layout and status hints**: left tool rail (`V`/`G`/`R`/`S`/`F`) beside the
+  object list, central viewport with the anchor selection circle and projected
+  XYZ gizmo, right inspector and model library, and contextual status-bar hints
+  (for example `X/Y/Z: axis · LMB/Enter: confirm · RMB/Esc: cancel`).
 - **Scale** (inspector buttons) uses `SceneOp.Scale`.
 - **Duplicate** / **Delete** use `Duplicate` / `Remove`; Delete of a
   referenced model/prefab is refused by `sang.scene_apply` and reported in
@@ -128,7 +164,8 @@ Operations:
 - **Add light** creates a unique `point` light with explicit color,
   intensity and range.
 - **Light inspector** (when a light is selected): type, position buttons and
-  viewport drag, hex `#rrggbb` or linear `(r, g, b)` color field, intensity
+  viewport drag, hex `#rrggbb` or linear `(r, g, b)` color field with an
+  inline picker (swatch, hue strip, saturation/value canvas), intensity
   field with `-`/`+` steps, range field/steps for point and spot lights, and
   a Shadows on/off toggle (reads `shadow`, default off; toggling writes
   `shadow = true/false`). Every apply
@@ -156,8 +193,9 @@ Operations:
   Agents read and resolve the same blocks through `sang scene notes` and
   `sang scene note resolve|reopen`.
 - **Undo / Redo** call `sang.scene_undo` / `sang.scene_redo` and cover
-  selection edits, drag previews committed on release, wheel rotation/height/
-  scale, light and ambient field edits, and note operations.
+  selection edits, drag and tool previews committed on release, wheel height/
+  scale, draggable field and color-picker edits, light and ambient field edits,
+  and note operations.
 - **Snap** toggles snapping; the status bar shows the position and angle steps.
 - **Preview** hides all opaque panels (only a small exit button remains) and
   blocks edit/undo/redo messages until toggled off.
@@ -203,6 +241,8 @@ UI pass, so the transparent central viewport shows the scene and opaque panels
 cover it around the edges. Thumbnails are uploaded once after GPU attach and
 drawn with `ui.View.image` in rounded framed cards.
 
+A real-window resize arrives as `ViewportResize { width, height }` and updates
+the window dimensions used by picking and rendering in the same frame.
 The windowed loop polls `ui.Window.poll_inputs`, runs host effects on the same
 thread, and presents through `ui.Window.present`. The headless loop calls
 `ui.Scene.step_host`, submits one 3D frame and presents before
@@ -216,16 +256,27 @@ resolvable by an agent through `sang scene notes` / `sang scene note`. Mode
 (a), talking to an ACP harness directly from the editor, is planned for a
 second batch after verifying the official ACP protocol and is **not**
 implemented here; the configurable local command message box remains the only
-outbound integration and never runs without the explicit Send click.
+outbound integration and never runs without the explicit Send click. The
+ergonomics batch changed no agent-facing behavior: no implicit command
+execution and no implicit scene or proposal acceptance (Send and Accept stay
+explicit).
 
 ## Tests
 
 `editor/editor_tests.blood` covers the pure diff and model updates, viewport
-picking/drag thresholds and cancel, wheel rotate/height/scale and tracked
-modifiers, notes creation/editing/resolution/deletion + canonical file + CLI
+picking/drag thresholds and cancel, wheel zoom/height/scale and tracked
+modifiers, edit-camera orbit/pan/zoom/frame preserving the scene document,
+modal G/R/S tool confirm/cancel with axis limits, draggable field and
+color-picker drag confirm/cancel, EV_TEXT-driven viewport shortcuts, notes
+creation/editing/resolution/deletion + canonical file + CLI
 notes/resolve/reopen round trip, canonical equivalence with `out/sang scene
 edit` (including light and ambient edits), light/ambient inspector edits and
 render plan updates, thumbnail pixel non-emptiness/distinctness/placeholder and
 headless upload ids, the fake-agent message flow, reload/conflict, open/export
 and deterministic headless capture. `cli/scene_notes_tests.blood` covers the
 CLI note formatting/JSON and `set-ambient` parsing.
+Batch verification on Blood 0.0.26 (full record in `docs/CHANGELOG.md`):
+`./scripts/blood check` pass, `./scripts/blood test --release sang_editor`
+20/20 pass, `./scripts/blood lint sang_editor` exit 0, release build pass;
+headless demos at 1280x720 and 2560x1440 plus real Hyprland 0.57.2 fullscreen
+evidence are referenced there.

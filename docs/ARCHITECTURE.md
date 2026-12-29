@@ -33,9 +33,9 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 +---------------------------+
 |  Game (your code)          |  main loop, game state, input mapping
 +---------------------------+
-|  Editor (editor/, pkg      |  visual scene editor v0: 3D viewport, object list,
-|  sang_editor)              |  inspector, ambient/light controls, thumbnail palette,
-|                            |  persistent scene notes, findings, message box, export
+|  Editor (editor/, pkg      |  visual scene editor v0: tool rail + object list, 3D viewport (anchor circle + projected XYZ gizmo), free edit camera,
+|  sang_editor)              |  camera separate from the scene camera, modal G/R/S tools, draggable inspector fields, inline color picker,
+|                            |  ambient/light controls, thumbnail palette, persistent scene notes, findings, message box, export, EV_TEXT (InputKind.Text) keyboard path for viewport shortcuts
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|

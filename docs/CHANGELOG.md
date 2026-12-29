@@ -6,6 +6,54 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Editor ergonomics batch (branch `editor-ergonomie`, Blood 0.0.26; develop
+  `e819975` merged as `8229116`): real-window viewport resize synchronization
+  for picking/rendering (`ViewportResize` updates the dimensions used by
+  picking and the render target in the same frame); a free edit camera
+  separate from the scene camera — middle-drag or Alt+left orbit,
+  Shift+middle or right-drag pan, Alt+Shift+left pan, plain wheel zoom, F
+  frame — with anchor-based framing (selection anchor, not mesh bounds) that
+  never touches the document or history; Shift/Ctrl+wheel temporarily retain
+  object height/uniform-scale editing while a plain wheel notch zooms the
+  camera (`Zoom view`); modal G/R/S tools (rail buttons V/G/R/S/F or keys) —
+  G supports X/Y/Z, R is yaw only with Y (`Rotation is yaw only: use Y`
+  otherwise), S is uniform (`Scale is uniform: axis constraint unavailable`
+  otherwise) — left release/Enter confirms exactly one history entry
+  (`Tool edit confirmed`), right click/Escape cancels and restores
+  (`Drag cancelled`), with explicit status limits for unsupported objects;
+  left tool rail + outliner, central viewport with anchor selection circle and
+  projected XYZ gizmo (not a true mesh outline), right inspector/library and
+  contextual status hints; draggable numeric inspector fields using total
+  drag dx with live preview from the initial document, exactly one history
+  entry on release (`Field edit confirmed`) and restoration on cancel,
+  keyboard stepping unchanged; an inline color picker (swatch, hue strip,
+  saturation/value canvas) beside the existing hex/tuple field with the same
+  one-history live-preview model (`Color edit confirmed`); Linux native
+  keyboard fix — plain letters arrive as `InputKind.Text` from `EV_TEXT` and
+  viewport shortcuts share the `Key.Char`/`Text` path, multi-byte IME text is
+  not treated as a shortcut; new `--demo color` preset. Agent-facing behavior
+  is unchanged: no implicit command execution (explicit Send) and no implicit
+  scene/proposal acceptance (explicit Accept). Verification on Blood 0.0.26:
+  `./scripts/blood check` pass; `./scripts/blood test --release sang_editor`
+  20/20 pass; `./scripts/blood lint sang_editor` exit 0 (nonfatal advices
+  remain, not cleaned up); the release build
+  `./scripts/blood build sang_editor.main --release -o out/sang-editor` pass
+  (Clang 23.1.5 emits the known loop-vectorization
+  miscompile warning documented by the migration). Headless main/color/mouse
+  demos at 1280x720 and 2560x1440 in
+  `~/Work/blood-tmp/ergo-blood26-1280` and
+  `~/Work/blood-tmp/ergo-blood26-2560`; compared main/color PNG hashes
+  are byte-identical between the 0.0.25 and 0.0.26 builds. Real Hyprland
+  0.57.2 fullscreen 2560x1440 evidence in
+  `~/Work/blood-tmp/ergo-real-blood26-fixed`: OCR/status and inspected
+  captures confirm `Moved cart_main`, `Framed selection`, `G Move`,
+  `Tool edit confirmed` for G/R/S, `Drag cancelled`, `Color edit confirmed`
+  and `Field edit confirmed`; the editor was closed and focus returned to
+  workspace 2. Real wheel injection is not claimed (this Hyprland build
+  exposes no scroll dispatcher and `/dev/uinput` is root-only); plain-wheel
+  zoom is covered by EV_SCROLL headless demos/tests at both resolutions.
+  Docs: README, skill, `docs/api/editor.md`, `docs/api/index.md`,
+  `docs/ARCHITECTURE.md`.
 - Visual scene editor v0 (PLAN step 4, ROADMAP V2.4): new workspace program package `sang_editor` in `editor/` (merged workspace: 36 members, 18 examples). Native Blood UI over `ui.kit` around the shared `sang.scene_render_*` path in a real `ui.Window` or the same `SurfaceMode.Headless` path with `--shot`. Docked opaque panels around the transparent 3D viewport: object list (instances, lights, markers, cameras, groups), inspector (id/kind/position/yaw/scale/properties, move/rotate/scale/duplicate/delete buttons), model library (scene `model` blocks + `.glb` files in `assets/models`), add point light, clickable `scene_check` findings, toolbar (Undo, Redo, Duplicate, Delete, Snap on/off with visible 0.5 m/15 deg steps (configurable with --snap-pos/--snap-angle), Preview, Save, Export, Reload, Messages), status bar with conflict state. Viewport click selection by screen projection, dragged move through inverse view-projection with snapping, one undoable `MoveTo` per drag, keyboard arrows and Q/E rotate on the focused viewport. Every mutation uses `sang.SceneOp` + `sang.SceneHistory`; canonical `sang.scene_save_file`; byte-for-byte equivalence test with `sang scene edit`; deterministic reload with dirty-conflict protection; standalone export (`scene.scene` + `models/` + `licenses/`). Pure modular state/io/diff/render/view/main split. Tests in `editor/editor_tests.blood`; docs `docs/api/editor.md`.
 - Editor message box (PLAN step 4, ROADMAP V2.5): configurable local command (`--command` or `SANG_EDITOR_COMMAND`, timeout `--timeout-ms`), request field, explicit Send (nothing runs before the click), Running/result status, coloured before/after line diff with hunks and context, Accept (history step + canonical save + check refresh) and Cancel (no document/history/disk change). Contract: `SANG_EDITOR_SCENE` candidate copy, `SANG_EDITOR_REQUEST`, `SANG_EDITOR_ORIGINAL`; missing command, non-zero exit, timeout, no change and candidate parse errors are explicit; empty command disables the box with an explanation; no key, no network, no service. Fake-agent fixture `editor/fixtures/fake_agent.sh` calls `sang scene edit` on the candidate; tests cover proposal/cancel/accept/errors and file-equality with the agent output. Docs `docs/api/editor-messages.md`.
 - Real headless editor captures in `docs/images/editor-main.png`, `editor-messages.png` and `editor-edited.png` (1280x720, working copy of `examples/street/street.scene`, reproducible SHA-256 in `docs/HANDOVER-editor.md`). README, skill, ARCHITECTURE (36 members/18 examples), CLI/SCENES cross-references updated.

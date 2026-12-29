@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, mouse drag/wheel edits, draggable inspector fields, inline color picker, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -523,19 +523,46 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-notes.png --demo notes
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-lights.png --demo lights
-# deterministic mouse demo frames (pointer drag, wheel rotate, Shift/Ctrl wheel)
+# inline color picker capture
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-color.png --demo color
+# deterministic mouse demo frames (pointer drag, wheel zoom, Shift/Ctrl wheel)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
 
 - Selecting in the object list or the 3D viewport, arrow keys/Nudge buttons,
   click-drag on XZ (4 px threshold, one `MoveTo` on release, Cancel restores),
-  mouse wheel yaw rotation by `snap_angle`, Shift+wheel height by `snap_pos`,
-  Ctrl/Primary+wheel scale by 0.25, rotate/scale buttons, duplicate/delete,
-  thumbnail model-palette add, add light, light colour/intensity/range/shadow
-  inspector fields, ambient exposure/colour/intensity/clear fields
-  (`SceneOp.SetBlockProperty`), snap toggle, preview, undo/redo and save all
-  go through `SceneOp`.
+  Shift+wheel height by `snap_pos`, Ctrl/Primary+wheel scale by 0.25,
+  rotate/scale buttons, duplicate/delete, thumbnail model-palette add, add
+  light, light colour/intensity/range/shadow inspector fields, ambient
+  exposure/colour/intensity/clear fields (`SceneOp.SetBlockProperty`), snap
+  toggle, preview, undo/redo and save all go through `SceneOp`. A plain wheel
+  notch now zooms the free edit camera instead of rotating (no scene or
+  history change); Shift/Ctrl+wheel temporarily retain object height and
+  uniform-scale editing.
+- Free edit camera, separate from the scene camera and never touching the
+  document or history: middle-drag or Alt+left orbit, Shift+middle or
+  right-drag pan, Alt+Shift+left pan, plain wheel zoom, F frames the selection
+  anchor (anchor-based, not mesh bounds). A real-window resize resynchronizes
+  picking and rendering (`ViewportResize`).
+- Modal G/R/S tools (rail buttons V/G/R/S/F or keys): G moves with X/Y/Z axis
+  constraints, R rotates yaw only (Y; X/Z report
+  `Rotation is yaw only: use Y`), S scales uniformly (an axis constraint
+  reports `Scale is uniform: axis constraint unavailable`). Left release/Enter
+  confirms exactly one history entry; right click/Escape cancels and restores.
+  Contextual status hints show the bindings (for example
+  `X/Y/Z: axis · LMB/Enter: confirm · RMB/Esc: cancel`).
+- Inspector numeric fields are draggable: total drag dx from the press point,
+  live preview from the initial document, exactly one history entry on
+  release, restoration on cancel; keyboard stepping (arrows, `+`/`-`) remains.
+  Color fields open an inline picker (swatch, hue strip, saturation/value
+  canvas) beside the hex/tuple field with the same one-history live-preview
+  model.
+- Keyboard (Linux native): plain letters arrive as `InputKind.Text` from
+  `EV_TEXT` and viewport shortcuts share the `Key.Char`/`Text` path;
+  multi-byte IME text is not treated as a shortcut. The selection overlay is
+  an anchor circle with a projected XYZ gizmo, not a true mesh outline.
 - Notes are persistent format 1 `note` blocks saved with the scene and edited
   through the always-available Notes panel (target from selection, position,
   optional cinematic time, Resolve/Reopen/Delete). Agents read and resolve the
@@ -565,7 +592,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   library-reference fallback exists). Do not save the original while testing;
   capture demos on a working copy. On Linux, wheel events omit modifiers:
   track `InputKind.Mods` (Wayland `EV_MODS`) or use the inspector `+`/`-`
-  controls.
+  controls. Agent-facing behavior is unchanged: no implicit command execution
+  (explicit Send) and no implicit scene or proposal acceptance (explicit
+  Accept).
 
 ## Cinematics (format 2): dated tracks, pure evaluation, CLI
 

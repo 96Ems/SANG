@@ -329,11 +329,20 @@ are real memory costs.
   give the cause and the fix.
 - **Visual scene editor** (`editor/`, package `sang_editor`,
   [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
-  shared 3D scene render path (3D viewport, object list, inspector, ambient
-  and light controls, thumbnail model palette, persistent scene notes,
-  clickable `scene_check` findings). Select in the list or the viewport,
-  click-drag to move, wheel to rotate (+ Shift height, Ctrl/Primary scale),
-  edit light colour/intensity/range/shadow and ambient exposure/colour with
+  shared 3D scene render path (left tool rail + object list, central 3D
+  viewport with anchor selection circle and projected XYZ gizmo, right
+  inspector and model library, ambient and light controls, thumbnail model
+  palette, persistent scene notes, clickable `scene_check` findings,
+  contextual status hints). Select in the list or the viewport; a free edit
+  camera separate from the scene camera (middle-drag or Alt+left orbit,
+  Shift+middle or right-drag pan, plain wheel zoom, F frame — anchor-based),
+  modal G/R/S tools (move with X/Y/Z, yaw-only rotate, uniform scale; left
+  release/Enter confirms one history entry, right click/Escape cancels),
+  click-drag XZ move, Shift+wheel height and Ctrl/Primary+wheel scale,
+  draggable inspector numeric fields (live preview, one history entry on
+  release, cancel restores) and an inline color picker (swatch, hue strip,
+  saturation/value canvas); edit light colour/intensity/range/shadow and
+  ambient exposure/colour with
   immediate viewport updates, add models from rendered previews, write notes
   saved with the scene (readable and resolvable from `sang scene notes` /
   `sang scene note`), snap, undo/redo, preview, save, reload on external
@@ -478,6 +487,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-notes.png --demo notes
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-lights.png --demo lights
+# inline color picker demo
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-color.png --demo color
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
@@ -485,10 +497,14 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 Notes are ordinary format 1 `note` blocks in the scene file, linked to an
 object, a position and an optional cinematic instant; read or resolve them
 from a terminal with `sang scene notes <scene>` and `sang scene note resolve
-<scene> <id>`. The viewport supports click-drag XZ movement, wheel rotation,
-Shift+wheel height and Ctrl/Primary+wheel scale, all undoable; the light
-inspector and ambient controls update the shared render path immediately; the
-model palette shows rendered thumbnails. The message box sends nothing until
+<scene> <id>`. The viewport supports click-drag XZ movement, a free edit camera separate
+from the scene camera (orbit/pan/plain-wheel zoom/F frame, anchor-based),
+modal G/R/S tools, Shift+wheel height and Ctrl/Primary+wheel scale, all
+undoable; a real-window resize resynchronizes picking and rendering, and
+plain letters arrive as `InputKind.Text` from `EV_TEXT` to drive the viewport
+shortcuts (multi-byte IME text is not a shortcut); the light inspector and
+ambient controls update the shared render path immediately; the model palette
+shows rendered thumbnails. The message box sends nothing until
 the explicit **Send** button; a command failure, timeout, empty change or
 invalid candidate is reported without touching the scene. **Cancel** discards
 a proposal; **Accept** installs it as one undoable history step and saves the
@@ -559,7 +575,8 @@ packages have their own tests (`./scripts/blood test --release street`,
 ## Platforms tested
 
 - **Linux x86-64**: Wayland and XCB, Vulkan. The reference platform, measured on
-  a GTX 960.
+  a GTX 960; the editor ergonomics batch was also validated on Hyprland 0.57.2
+  at 2560x1440 fullscreen.
 - **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
   the street example are built and run on Windows by CI, on a dedicated branch.
   CI has no GPU, sound card or gamepad: rendering is checked with a
@@ -577,10 +594,16 @@ Known limits:
 
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
-- Editor v0 is a desktop editor validated on the Linux reference platform with
-  the scene camera (no cinematic timeline editing, material/puddle authoring,
-  multi-object selection or multi-window workspace yet; ACP dialogue is planned
-  for a second batch). The message command runs synchronously on the UI
+- Editor v0 is a desktop editor validated on the Linux reference platform; its
+  free edit camera is separate from the scene camera (no cinematic timeline
+  editing, material/puddle authoring, multi-object selection or multi-window
+  workspace yet; ACP dialogue is planned for a second batch). Rotation is yaw
+  only (R tool, Y axis), scale is uniform only, framing is anchor-based (not
+  mesh bounds) and the selection overlay is an anchor circle with a projected
+  XYZ gizmo, not a true mesh outline. Real wheel injection is not verified on
+  this Hyprland build (no scroll dispatcher, root-only `/dev/uinput`);
+  plain-wheel zoom is covered by headless EV_SCROLL demos/tests at 1280x720
+  and 2560x1440. The message command runs synchronously on the UI
   thread with a timeout; the editor has no network access and stores no keys.
   Scenes whose relative model paths leave the working copy layout still open,
   with missing-model findings reported by `scene_check`.
