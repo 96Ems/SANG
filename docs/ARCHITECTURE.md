@@ -31,7 +31,8 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  Game (your code)          |  main loop, game state, input mapping
 +---------------------------+
 |  Editor (editor/, pkg      |  visual scene editor v0: 3D viewport, object list,
-|  sang_editor)              |  inspector, model library, findings, message box, export
+|  sang_editor)              |  inspector, ambient/light controls, thumbnail palette,
+|                            |  persistent scene notes, findings, message box, export
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|

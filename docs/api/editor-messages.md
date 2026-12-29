@@ -5,6 +5,13 @@ scene change in words and send it to a user-configured local command. SANG
 provides no key, no network call and no hosted service; an empty configuration
 disables the box with an explanation.
 
+The message box is the only outbound command integration in v0. The
+configuration-free **Notes** panel (persistent `note` blocks in the scene
+file, read/resolved with `sang scene notes` and `sang scene note`) is the
+always-available dialogue mode; talking to an ACP harness directly from the
+editor is planned for a second batch (after verifying the official protocol)
+and is not implemented here.
+
 ## Contract
 
 ```

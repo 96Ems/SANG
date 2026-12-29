@@ -31,7 +31,7 @@ documented here.
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
 | Scene | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, runtime plans, resource loading |
 | Cinematics | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic controls, pure deterministic evaluation and player, cinematic GPU render submission |
-| Editor (package `sang_editor`) | [editor.md](editor.md) | Visual scene editor v0: 3D viewport, object list, inspector, model library, clickable findings, drag/drop edits, undo/redo, reload, export, headless captures |
+| Editor (package `sang_editor`) | [editor.md](editor.md) | Visual scene editor v0: 3D viewport, object list, inspector, ambient and light controls, thumbnail model palette, persistent scene notes, mouse drag/wheel manipulation, clickable findings, undo/redo, reload, export, headless captures and deterministic mouse demo |
 | Editor messages | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, before/after diff, explicit Send, Accept and Cancel |
 | Saves | [saves.md](saves.md) | Versioned atomic save files, backup copy, corruption detection, explicit migration, Linux and Windows save folders |
 | Hot reload | [reload.md](reload.md) | Development-time reloading of models and textures on the resource registry |

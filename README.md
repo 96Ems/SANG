@@ -277,17 +277,23 @@ are real memory costs.
   give the cause and the fix.
 - **Visual scene editor** (`editor/`, package `sang_editor`,
   [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
-  shared 3D scene render path (3D viewport, object list, inspector, model
-  library, light creation, clickable `scene_check` findings). Select in the
-  list or the viewport, move/rotate/scale/duplicate/delete, snap, undo/redo,
-  preview, save, reload on external changes with conflict detection, export a
-  standalone folder. Every edit is a `SceneOp` on `SceneHistory`, and the same
-  action sequence as `sang scene edit` writes the same bytes. Its **message
-  box** ([docs/api/editor-messages.md](docs/api/editor-messages.md)) sends a
+  shared 3D scene render path (3D viewport, object list, inspector, ambient
+  and light controls, thumbnail model palette, persistent scene notes,
+  clickable `scene_check` findings). Select in the list or the viewport,
+  click-drag to move, wheel to rotate (+ Shift height, Ctrl/Primary scale),
+  edit light colour/intensity/range/shadow and ambient exposure/colour with
+  immediate viewport updates, add models from rendered previews, write notes
+  saved with the scene (readable and resolvable from `sang scene notes` /
+  `sang scene note`), snap, undo/redo, preview, save, reload on external
+  changes with conflict detection, export a standalone folder. Every edit is
+  a `SceneOp` on `SceneHistory`, and the same action sequence as `sang scene
+  edit` writes the same bytes. Its **message box**
+  ([docs/api/editor-messages.md](docs/api/editor-messages.md)) sends a
   natural-language request to a user-configured local command (no key, no
   network, nothing runs before the explicit Send click); the command edits a
   candidate copy, the editor shows a coloured before/after line diff, and the
-  original file changes only after Accept.
+  original file changes only after Accept. Dialogue over ACP is planned for a
+  later batch; the configurable-free Notes mode works today.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -414,19 +420,37 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --command "sh editor/fixtures/fake_agent.sh" --demo messages --headless \
   --shot out/editor-messages.png
+
+# persistent notes panel, live light/ambient edits, and deterministic mouse demo frames
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-notes.png --demo notes
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-lights.png --demo lights
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
 
-The message box sends nothing until the explicit **Send** button; a command
-failure, timeout, empty change or invalid candidate is reported without
-touching the scene. **Cancel** discards a proposal; **Accept** installs it as
-one undoable history step and saves the canonical scene. An empty command
-disables the box with an explanation. `editor/editor_tests.blood` checks the
-model/messages/diff logic, the fake-agent flow (cancelled and accepted), byte
-for byte equivalence with `out/sang scene edit`, reload/conflict, export and
-a reproducible headless capture. The captures are
-`docs/images/editor-main.png`, `docs/images/editor-messages.png` and
-`docs/images/editor-edited.png`; the interface is laid out for 1280x720 and
-960x540.
+Notes are ordinary format 1 `note` blocks in the scene file, linked to an
+object, a position and an optional cinematic instant; read or resolve them
+from a terminal with `sang scene notes <scene>` and `sang scene note resolve
+<scene> <id>`. The viewport supports click-drag XZ movement, wheel rotation,
+Shift+wheel height and Ctrl/Primary+wheel scale, all undoable; the light
+inspector and ambient controls update the shared render path immediately; the
+model palette shows rendered thumbnails. The message box sends nothing until
+the explicit **Send** button; a command failure, timeout, empty change or
+invalid candidate is reported without touching the scene. **Cancel** discards
+a proposal; **Accept** installs it as one undoable history step and saves the
+canonical scene. An empty command disables the box with an explanation.
+Dialogue over ACP is planned for a second batch and is not implemented in v0.
+`editor/editor_tests.blood` checks the model/messages/diff logic, notes and
+CLI round trip, mouse/wheel/modifiers edits, thumbnail pixels and upload ids,
+light/ambient edits, the fake-agent flow (cancelled and accepted), byte for
+byte equivalence with `out/sang scene edit`, reload/conflict, export and
+reproducible headless captures. The captures are
+`docs/images/editor-main.png`, `docs/images/editor-messages.png`,
+`docs/images/editor-edited.png`, `docs/images/editor-notes.png`,
+`docs/images/editor-lights.png` and `docs/images/editor-mouse.gif`; the
+interface is laid out for 1280x720 and 960x540.
 
 ## Prerequisites
 
@@ -502,11 +526,12 @@ Known limits:
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform with
-  the scene camera (no cinematic timeline editing, material/puddle authoring or
-  multi-window workspace yet). The message command runs synchronously on the
-  UI thread with a timeout; the editor has no network access and stores no
-  keys. Scenes whose relative model paths leave the working copy layout still
-  open, with missing-model findings reported by `scene_check`.
+  the scene camera (no cinematic timeline editing, material/puddle authoring,
+  multi-object selection or multi-window workspace yet; ACP dialogue is planned
+  for a second batch). The message command runs synchronously on the UI
+  thread with a timeout; the editor has no network access and stores no keys.
+  Scenes whose relative model paths leave the working copy layout still open,
+  with missing-model findings reported by `scene_check`.
 - Windows is young: see the platforms above for what is not proven.
 - The physics built into `sang` is visual only (debris, corpses). Real rigid
   bodies live in the optional [sang_physics](docs/api/physics3d.md) package

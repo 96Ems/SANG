@@ -518,12 +518,33 @@ uses the scene file as the single source of truth and every mutation is a
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --command "sh editor/fixtures/fake_agent.sh" --demo messages --headless \
   --shot editor-messages.png
+# persistent notes and live lighting captures
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-notes.png --demo notes
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-lights.png --demo lights
+# deterministic mouse demo frames (pointer drag, wheel rotate, Shift/Ctrl wheel)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
 
 - Selecting in the object list or the 3D viewport, arrow keys/Nudge buttons,
-  rotate/scale buttons, duplicate/delete, model-library add, add light,
-  snap toggle, preview, undo/redo and save all go through `SceneOp`. A drag in
-  the viewport is one undoable `MoveTo` on release.
+  click-drag on XZ (4 px threshold, one `MoveTo` on release, Cancel restores),
+  mouse wheel yaw rotation by `snap_angle`, Shift+wheel height by `snap_pos`,
+  Ctrl/Primary+wheel scale by 0.25, rotate/scale buttons, duplicate/delete,
+  thumbnail model-palette add, add light, light colour/intensity/range/shadow
+  inspector fields, ambient exposure/colour/intensity/clear fields
+  (`SceneOp.SetBlockProperty`), snap toggle, preview, undo/redo and save all
+  go through `SceneOp`.
+- Notes are persistent format 1 `note` blocks saved with the scene and edited
+  through the always-available Notes panel (target from selection, position,
+  optional cinematic time, Resolve/Reopen/Delete). Agents read and resolve the
+  same blocks with `sang scene notes <scene> [--json]` and `sang scene note
+  resolve|reopen <scene> <id>`; a missing target is the soft
+  `note_target_missing` finding.
+- The palette shows 64x64 thumbnails rendered from the real GLB files (static,
+  rigged and skinned paths) on a dark placeholder; upload once via
+  `ui.Window.upload_image` and draw with `ui.View.image`.
 - `scene_check` findings are listed and clickable (select their target). A
   change of the scene file on disk reloads only when there are no unsaved local
   edits; otherwise the status bar reports a conflict without losing edits.
@@ -537,11 +558,14 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   Accept pushes the parsed candidate through history, saves canonical and
   closes the box; Cancel leaves document, history and disk untouched.
   Failures (missing command, non-zero exit, timeout, no change, parse error)
-  are explicit. The command blocks the UI thread while running.
+  are explicit. The command blocks the UI thread while running. ACP dialogue
+  is planned for a second batch and is not implemented in v0.
 - Traps: the editor's own test suite checks byte-for-byte equivalence with
   `sang scene edit`; build `out/sang` first so the CLI comparison runs (a
   library-reference fallback exists). Do not save the original while testing;
-  capture demos on a working copy.
+  capture demos on a working copy. On Linux, wheel events omit modifiers:
+  track `InputKind.Mods` (Wayland `EV_MODS`) or use the inspector `+`/`-`
+  controls.
 
 ## Cinematics (format 2): dated tracks, pure evaluation, CLI
 

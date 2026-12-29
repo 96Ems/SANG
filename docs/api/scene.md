@@ -18,8 +18,9 @@ graphics card. No existing simulation API depends on this module.
 - `SceneProp { key, value, comments, trailing, pos }` — one property line.
 - `SceneKind` — `Ambient, World, Model, Prefab, Instance, Group, Light,
   Camera, Collider, Marker, Water, Basin, Halo, Exception, Terrain, Row,
-  Overrides, Material, Ground, Shape, Puddle, EnvCard, Properties, Track, Key`
-  (format 2 cinematic tracks and keys; see [cinematics.md](cinematics.md)).
+  Overrides, Material, Ground, Shape, Puddle, EnvCard, Properties, Track, Key,
+  Note` (format 2 cinematic tracks and keys; format 1 additive persistent
+  notes; see [cinematics.md](cinematics.md) and [../SCENES.md](../SCENES.md)).
 - `scene_hex_linear(text)` converts `#rrggbb` to linear RGB.
 - `SceneBlock { kind, id, props, children, comments, trailing, end_comments,
   pos }` — one block with its attached comments.
@@ -52,7 +53,9 @@ Functions:
 - `SceneOp` — `Add { block }`, `Remove { id }`, `Move { id, dx, dy, dz }`,
   `MoveTo { id, x, y, z }`, `Rotate { id, delta_deg }`, `Scale { id, scale }`,
   `Duplicate { id, new_id }`, `SetProperty { id, key, value }`,
-  `UnsetProperty { id, key }`, `Rename { id, new_id }` (rewrites references).
+  `SetBlockProperty { kind, key, value }` (edits the unnamed singleton
+  `ambient`/`world` block, creating it when absent), `UnsetProperty { id, key }`,
+  `Rename { id, new_id }` (rewrites references, including note targets).
 - `SceneHistory { present, past, future }` — snapshot undo/redo.
 - `scene_history_new(doc)`, `scene_can_undo(h)`, `scene_can_redo(h)`,
   `scene_undo(mut h)`, `scene_redo(mut h)`.
@@ -77,11 +80,15 @@ Functions:
 - `scene_check(scene, base_dir)` — schema, model/clip files and every rule
   (`duplicate_id`, `unknown_reference`, `model_missing`, `model_invalid`,
   `clip_missing`, `invalid_property`, `invalid_exception`,
-  `prefab_override_orphan`, `water_unretained`, `halo_without_light`, and
-  warnings `floating_object`, `sunk_object`, `overlap`,
-  `light_without_fixture`, `suspicious_scale`, `outside_world`,
-  `triangle_budget`, `light_budget`). Motivated `exception` blocks suppress
-  one rule for one id (or `scene`).
+  `prefab_override_orphan`, `water_unretained`, `halo_without_light`,
+  `halo_without_source`, and warnings `floating_object`, `sunk_object`,
+  `overlap`, `light_without_fixture`, `suspicious_scale`, `outside_world`,
+  `triangle_budget`, `light_budget`, `note_target_missing`). Notes also check
+  their keys and types: `text` is required and non-empty, optional `target`
+  (ident), `position` (vec3), `time` (non-negative float), `resolved` (bool),
+  and no nested blocks. `note` blocks are ignored by plan resolution and the
+  renderer. Motivated `exception` blocks suppress one rule for one id (or
+  `scene`).
 - `scene_check_fix_ops(report)` — repair operations in finding order.
 - `scene_check_fixable_count(report)` — findings carrying a repair.
 

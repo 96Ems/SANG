@@ -7,8 +7,10 @@ per line. Blood code stays game logic; it loads the scene and finds objects by
 stable ids. Humans, agents and the future editor write the same text.
 
 Format 1 is the static scene; format 2 adds dated cinematic `track`/`key`
-blocks without changing format 1 meaning. A format 1 file stays format 1 on
-read/write and round-trips byte for byte; `track` blocks require format 2.
+blocks without changing format 1 meaning. Format 1 also accepts additive
+`note` blocks (editor comments bound to an object, a position and/or a
+cinematic instant); scenes without notes stay identical byte for byte.
+`track` blocks require format 2.
 
 ## Why this grammar
 
@@ -68,6 +70,7 @@ value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[
 | `properties` | none | free game properties nested in an entity |
 | `track` | yes | format 2 only: `kind = camera\|character\|light\|sound\|music\|subtitle\|event`, `target`, `file`, `loop`, `end`, nested `key` blocks |
 | `key` | yes | nested in `track` only: `time` required, then per-kind fields (see below) |
+| `note` | yes | persistent editor note in format 1 (additive): `text` (required, non-empty), optional `target` (id), `position` (x, y, z), `time` (seconds, cinematic instant), `resolved` (bool, default false) |
 
 ## Prefabs, overrides, rows, water
 
@@ -208,6 +211,38 @@ culling probes.) The street example loads this file for fixed decor, models,
 instances, lights, camera and halos; only moving/playing things (actors,
 flicker, rain, flames, impacts) stay animated in Blood.
 
+## Notes in the scene file (format 1, additive)
+
+The visual editor's **Notes** panel writes regular top-level `note <id>`
+blocks into the scene file; no configuration is needed and agents can read or
+resolve them from the command line:
+
+```sh
+sang scene notes examples/street/street.scene
+sang scene note resolve examples/street/street.scene fix_lamp
+sang scene note reopen examples/street/street.scene fix_lamp
+```
+
+```
+note fix_lamp {
+  text = "Add a warm light near the shop door"
+  target = shop_sign
+  position = (-0.4, 3.0, -6.05)
+  time = 2.5
+  resolved = false
+}
+```
+
+`text` is required and must be non-empty; `target` names any existing
+entity (a missing target is the soft warning `note_target_missing` with a
+remedy, suppressible by a motivated `exception`), `position` records where
+the note was taken, `time` records an optional cinematic instant in seconds,
+and `resolved` defaults to false. Parsing, editing and writing preserve
+comments and canonical bytes; renaming an entity also retargets notes that
+point to it. The runtime plan and renderer ignore `note` blocks, so rendering
+is unchanged. Notes are read/written through the same `SceneOp` operations as
+every other edit (add, set, remove, rename, undoable history).
+
 ## Format 2: cinematic tracks and keys
 
 A format 2 file adds top-level `track <id> { ... }` blocks with nested
@@ -306,7 +341,8 @@ limits: [docs/api/cinematics.md](api/cinematics.md).
 model or an emissive-material surface within 2 m).
 `warning`: `floating_object`, `sunk_object`, `overlap`,
 `light_without_fixture`, `suspicious_scale`, `outside_world`,
-`triangle_budget`, `light_budget`.
+`triangle_budget`, `light_budget`, `note_target_missing` (a note names an id
+that does not exist).
 
 Each finding has rule, severity, `file:line:col`, target id, cause, remedy.
 `exception <id> { rule target reason }` suppresses one finding for an id (or
@@ -348,13 +384,19 @@ intensities, all driven by Blood.
 The visual editor lives in the `editor/` program package (binary
 `out/sang-editor`, package `sang_editor`). Every edit is a `SceneOp` on
 `SceneHistory` (same operations as `sang scene edit`): select in the object
-list or the viewport, move/rotate/scale/duplicate/delete, add instances from
-the model library or a point light, undo/redo, snap toggle, preview, save,
-reload on external changes with conflict detection, standalone export, and
-clickable `scene_check` findings. Its message box runs a user-configured local
-command on a candidate copy and shows a before/after diff with explicit Send,
-Accept and Cancel. Details: [docs/api/editor.md](api/editor.md) and
-[docs/api/editor-messages.md](api/editor-messages.md).
+list or the viewport, click-drag to move on XZ, wheel to rotate (+ Shift for
+height, Ctrl/Primary for scale), rotate/scale/duplicate/delete, add instances
+from the thumbnail palette or add a point light, edit light colour, intensity,
+range and shadow, and ambient exposure, colour and clear colour in the
+inspector with immediate viewport updates, undo/redo, snap toggle, preview,
+save, reload on external changes with conflict detection, standalone export,
+clickable `scene_check` findings, and a persistent **Notes** panel stored in
+the scene file (linked to a selection, a position and an optional cinematic
+instant, resolvable from `sang scene note`). Its message box runs a
+user-configured local command on a candidate copy and shows a before/after
+diff with explicit Send, Accept and Cancel; dialogue over ACP is planned for
+a second batch and is not implemented in v0. Details: `docs/api/editor.md` and
+`docs/api/editor-messages.md`.
 
 ## Still not implemented
 
