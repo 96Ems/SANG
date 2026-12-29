@@ -100,8 +100,8 @@ pub enum ContactEventKind {
     End,
 }
 
-/// One contact event of a step. impulse is the summed normal impulse of
-/// the pair during the last sub-step (0 for End).
+/// One contact event of a step. impulse is the normal impulse summed over
+/// the whole step for Begin, of the last sub-step for Stay (0 for End).
 @derive(Copy)
 pub struct ContactEvent {
     pub a: ColliderId
@@ -122,6 +122,9 @@ pub struct Solver {
     priv bp_items: Vec<BpItem>
     priv prev_keys: Vec<ContactKey>
     priv cur_keys: Vec<ContactKey>
+    priv step_keys: Vec<ContactKey>
+    priv step_next: Vec<ContactKey>
+    priv keys_cap: u64
     priv events: Vec<ContactEvent>
     priv events_cap: u64
     priv events_dropped: u64
@@ -145,8 +148,11 @@ pub fn Solver.new(config: WorldConfig) -> Solver {
         warm_carry: Vec.with_capacity(wcap),
         bb_scratch: Vec.with_capacity(8u64),
         bp_items: Vec.with_capacity(cap),
-        prev_keys: Vec.with_capacity(2u64 * pcap),
-        cur_keys: Vec.with_capacity(2u64 * pcap),
+        prev_keys: Vec.with_capacity(2u64 * pcap + ccap),
+        cur_keys: Vec.with_capacity(2u64 * pcap + ccap),
+        step_keys: Vec.with_capacity(2u64 * pcap + ccap),
+        step_next: Vec.with_capacity(2u64 * pcap + ccap),
+        keys_cap: 2u64 * pcap + ccap,
         events: Vec.with_capacity(2u64 * pcap + ccap),
         events_cap: 2u64 * pcap + ccap,
         events_dropped: 0u64,
@@ -968,17 +974,84 @@ priv fn sp_push_event(mut w: World, ev: ContactEvent) {
     w.solver.events.push(ev)
 }
 
-// Begin/stay/end events from the sorted key sets of this step and the
-// previous one. Impulse is the summed normal impulse of the pair.
+// Accumulate this sub-step's contacts into the step keys: every pair seen
+// at any sub-step of the step, with the normal impulse summed over the
+// sub-steps. cur_keys holds this sub-step's per-pair sums (linear merge
+// over the sorted contacts), then merges into step_keys through step_next.
+// Capacity overflow counts an event drop, like the event buffer.
+priv fn sp_accumulate_step(mut w: World) {
+    w.solver.cur_keys.clear()
+    let i = 0u64
+    while i < w.solver.contacts.len() {
+        let c = w.solver.contacts[i]
+        let impulse = 0.0f32
+        let ca = c.a_col
+        let cb = c.b_col
+        while i < w.solver.contacts.len() && w.solver.contacts[i].a_seq == c.a_seq && w.solver.contacts[i].b_seq == c.b_seq {
+            impulse = impulse + w.solver.contacts[i].ln
+            i = i + 1u64
+        }
+        if w.solver.cur_keys.len() < w.solver.keys_cap {
+            w.solver.cur_keys.push(ContactKey { a_seq: c.a_seq, b_seq: c.b_seq, impulse: impulse, a: ca, b: cb })
+        } else {
+            w.solver.events_dropped = w.solver.events_dropped + 1u64
+        }
+    }
+    w.solver.step_next.clear()
+    let a = 0u64
+    let b = 0u64
+    while a < w.solver.step_keys.len() || b < w.solver.cur_keys.len() {
+        if a < w.solver.step_keys.len() && b < w.solver.cur_keys.len() && w.solver.step_keys[a].a_seq == w.solver.cur_keys[b].a_seq && w.solver.step_keys[a].b_seq == w.solver.cur_keys[b].b_seq {
+            let k = w.solver.step_keys[a]
+            let c2 = w.solver.cur_keys[b]
+            if w.solver.step_next.len() < w.solver.keys_cap {
+                w.solver.step_next.push(ContactKey { a_seq: k.a_seq, b_seq: k.b_seq, impulse: k.impulse + c2.impulse, a: c2.a, b: c2.b })
+            } else {
+                w.solver.events_dropped = w.solver.events_dropped + 1u64
+            }
+            a = a + 1u64
+            b = b + 1u64
+        } else if b >= w.solver.cur_keys.len() || (a < w.solver.step_keys.len() && sp_key_less(w.solver.step_keys[a], w.solver.cur_keys[b])) {
+            if w.solver.step_next.len() < w.solver.keys_cap {
+                w.solver.step_next.push(w.solver.step_keys[a])
+            } else {
+                w.solver.events_dropped = w.solver.events_dropped + 1u64
+            }
+            a = a + 1u64
+        } else {
+            if w.solver.step_next.len() < w.solver.keys_cap {
+                w.solver.step_next.push(w.solver.cur_keys[b])
+            } else {
+                w.solver.events_dropped = w.solver.events_dropped + 1u64
+            }
+            b = b + 1u64
+        }
+    }
+    w.solver.step_keys.clear()
+    for k in 0..w.solver.step_next.len() {
+        let key = w.solver.step_next[k]
+        w.solver.step_keys.push(key)
+    }
+}
+
+// Begin/stay/end events from three sorted key sets: the step keys (pairs
+// seen at any sub-step, impulse summed over the sub-steps), the previous
+// step's end keys and this step's end keys (see sp_events).
 priv fn sp_seq_less(a1: u64, b1: u64, a2: u64, b2: u64) -> bool {
     if a1 != a2 { return a1 < a2 }
     b1 < b2
 }
 
+// Begin/stay/end events from three sorted key sets: the step keys (pairs
+// seen at any sub-step of this step, impulse summed over the sub-steps),
+// the previous step's end keys and this step's end keys (final sub-step
+// contacts plus the carry list). A pair that begins and ends within the
+// same step emits both Begin (with the summed impulse) and End. Begin
+// carries the impulse summed over the whole step, Stay the final
+// sub-step's, End 0.
 priv fn sp_events(mut w: World) {
-    // One linear merge over the sorted contacts and the sorted carry list:
-    // each key carries its summed normal impulse and its collider ids, so
-    // no per-key scan remains (the previous per-key scans were quadratic).
+    // End-of-step keys: one linear merge over the sorted contacts and the
+    // sorted carry list (the previous per-key scans were quadratic).
     w.solver.cur_keys.clear()
     let i = 0u64
     let j = 0u64
@@ -1005,30 +1078,67 @@ priv fn sp_events(mut w: World) {
             cb = e.b_col
             j = j + 1u64
         }
-        w.solver.cur_keys.push(ContactKey { a_seq: a_seq, b_seq: b_seq, impulse: impulse, a: ca, b: cb })
-    }
-    let ci = 0u64
-    let pi = 0u64
-    while ci < w.solver.cur_keys.len() || pi < w.solver.prev_keys.len() {
-        if pi >= w.solver.prev_keys.len() || (ci < w.solver.cur_keys.len() && sp_key_less(w.solver.cur_keys[ci], w.solver.prev_keys[pi])) {
-            let key = w.solver.cur_keys[ci]
-            sp_push_event(mut w, ContactEvent { a: key.a, b: key.b, kind: .Begin, impulse: key.impulse })
-            ci = ci + 1u64
-        } else if ci >= w.solver.cur_keys.len() || sp_key_less(w.solver.prev_keys[pi], w.solver.cur_keys[ci]) {
-            let key = w.solver.prev_keys[pi]
-            sp_push_event(mut w, ContactEvent { a: key.a, b: key.b, kind: .End, impulse: 0.0f32 })
-            pi = pi + 1u64
+        if w.solver.cur_keys.len() < w.solver.keys_cap {
+            w.solver.cur_keys.push(ContactKey { a_seq: a_seq, b_seq: b_seq, impulse: impulse, a: ca, b: cb })
         } else {
-            let key = w.solver.cur_keys[ci]
-            sp_push_event(mut w, ContactEvent { a: key.a, b: key.b, kind: .Stay, impulse: key.impulse })
-            ci = ci + 1u64
-            pi = pi + 1u64
+            w.solver.events_dropped = w.solver.events_dropped + 1u64
         }
     }
+    // Three-way merge over the sorted step, previous and current key sets.
+    let si = 0u64
+    let pi = 0u64
+    let ci = 0u64
+    let ns = w.solver.step_keys.len()
+    let np = w.solver.prev_keys.len()
+    let nc2 = w.solver.cur_keys.len()
+    while si < ns || pi < np || ci < nc2 {
+        let has_s = si < ns
+        let has_p = pi < np
+        let has_c = ci < nc2
+        let a_seq = 0u64
+        let b_seq = 0u64
+        let first = true
+        if has_s {
+            a_seq = w.solver.step_keys[si].a_seq
+            b_seq = w.solver.step_keys[si].b_seq
+            first = false
+        }
+        if has_p && (first || sp_seq_less(w.solver.prev_keys[pi].a_seq, w.solver.prev_keys[pi].b_seq, a_seq, b_seq)) {
+            a_seq = w.solver.prev_keys[pi].a_seq
+            b_seq = w.solver.prev_keys[pi].b_seq
+            first = false
+        }
+        if has_c && (first || sp_seq_less(w.solver.cur_keys[ci].a_seq, w.solver.cur_keys[ci].b_seq, a_seq, b_seq)) {
+            a_seq = w.solver.cur_keys[ci].a_seq
+            b_seq = w.solver.cur_keys[ci].b_seq
+        }
+        let in_s = has_s && w.solver.step_keys[si].a_seq == a_seq && w.solver.step_keys[si].b_seq == b_seq
+        let in_p = has_p && w.solver.prev_keys[pi].a_seq == a_seq && w.solver.prev_keys[pi].b_seq == b_seq
+        let in_c = has_c && w.solver.cur_keys[ci].a_seq == a_seq && w.solver.cur_keys[ci].b_seq == b_seq
+        if in_c && in_p {
+            let k = w.solver.cur_keys[ci]
+            sp_push_event(mut w, ContactEvent { a: k.a, b: k.b, kind: .Stay, impulse: k.impulse })
+        } else if in_c {
+            let k = w.solver.cur_keys[ci]
+            let imp = k.impulse
+            if in_s { imp = w.solver.step_keys[si].impulse }
+            sp_push_event(mut w, ContactEvent { a: k.a, b: k.b, kind: .Begin, impulse: imp })
+        } else if in_p {
+            let k = w.solver.prev_keys[pi]
+            sp_push_event(mut w, ContactEvent { a: k.a, b: k.b, kind: .End, impulse: 0.0f32 })
+        } else if in_s {
+            let k = w.solver.step_keys[si]
+            sp_push_event(mut w, ContactEvent { a: k.a, b: k.b, kind: .Begin, impulse: k.impulse })
+            sp_push_event(mut w, ContactEvent { a: k.a, b: k.b, kind: .End, impulse: 0.0f32 })
+        }
+        if in_s { si = si + 1u64 }
+        if in_p { pi = pi + 1u64 }
+        if in_c { ci = ci + 1u64 }
+    }
     w.solver.prev_keys.clear()
-    for i in 0..w.solver.cur_keys.len() {
-        let k = w.solver.cur_keys[i]
-        w.solver.prev_keys.push(k)
+    for k in 0..w.solver.cur_keys.len() {
+        let key = w.solver.cur_keys[k]
+        w.solver.prev_keys.push(key)
     }
 }
 
@@ -1071,6 +1181,7 @@ priv fn sp_clear_forces(mut w: World) {
 pub fn World.step(mut w: World, dt: f32) fails { PhysicsError } {
     if !std.f32.is_finite(dt) || dt <= 0.0f32 { fail .InvalidInput }
     w.solver.events.clear()
+    w.solver.step_keys.clear()
     let h = dt / SP_SUB_STEPS.to_f32()
     if !sp_any_awake(w) {
         // All dynamic bodies asleep and no kinematic moving: nothing can move
@@ -1105,6 +1216,7 @@ pub fn World.step(mut w: World, dt: f32) fails { PhysicsError } {
         sp_relax(mut w)
         sp_update_sleep(mut w, h)
         sp_rebuild_warm(mut w)
+        sp_accumulate_step(mut w)
         s = s + 1u64
     }
     sp_events(mut w)
