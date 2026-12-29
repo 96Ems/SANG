@@ -114,7 +114,7 @@ effect needs only the changelog.
   (`sang.collision.xxx`) and need `Dep { name: "sang.collision" }` in
   `package.blood`. A file without `namespace` exposes nothing.
 - The viewer loop uses **no timer chain**: explicit loop +
-  `sang.advance_fixed` + `scene.invalidate()` when animation advances
+  `sang.core.time.advance_fixed` + `scene.invalidate()` when animation advances
   outside the ui message system.
 - Metrics contracts: FPS counts only accepted `present()` calls
   (return > 0), never draw calls or ticks; `same_state` compares bits,

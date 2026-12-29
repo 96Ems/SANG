@@ -34,8 +34,10 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Fixed-timestep engine** (`engine.blood`): 60 Hz deterministic ticks.
   `tick()` advances one step; `apply_input()` modifies state without
   advancing time, preserving bit-exact replays.
-- **Reusable fixed clock** (`fixed_clock.blood`): `advance_fixed()` converts
-  elapsed nanoseconds into bounded steps, independent of UI timers.
+- **Reusable fixed clock** (package `sang.core.time`, `fixed_clock.blood`):
+  `advance_fixed()` converts elapsed nanoseconds into bounded steps,
+  independent of UI timers; `FRAME_NS`, `FIXED_DT` and `TICKS_PER_SECOND`
+  live in the same package.
 - **Static geometry world** (package `sang.collision`, folder
   `sang/collision/`: `collision.blood`, `solids.blood`): one bounded dense
   grid and collider store with simulation (XZ) and visual (3D) layers;
@@ -84,6 +86,31 @@ let moved = sang.collision.move_circle(world, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.
 Full API: [docs/api/simulation.md](docs/api/simulation.md) (2D XZ world) and
 [docs/api/physics.md](docs/api/physics.md) (3D solids, height field, visual
 contacts). Run `./scripts/blood test --release sang.collision --show-output`.
+
+### Core packages
+
+The V1 split extracts pure core packages under `sang/core/`:
+
+- `sang.core.time` (`sang/core/time/`, `caps: []`, no deps): deterministic
+  fixed clock (`fixed_clock`, `fixed_reset`, `advance_fixed`) and the 60 Hz
+  constants (`TICKS_PER_SECOND`, `FRAME_NS`, `FIXED_DT`). Consumers add
+  `Dep { name: "sang.core.time" }` and write `sang.core.time.fixed_clock(...)`,
+  `sang.core.time.advance_fixed(mut clock, now)`.
+- `sang.core.serialize` (`sang/core/serialize/`, `caps: []`, no deps): save
+  envelope codec (`save_encode`, `save_decode`, `SaveError`, `SaveData`).
+- `sang.core.io` (`sang/core/io/`, `caps: [.Fs]`, dep `sang.core.serialize`):
+  atomic save files and per-user folders (`save_read_file`, `save_read`,
+  `save_write`, `save_location`, `save_ensure_dir`, `SaveRead`,
+  `SaveLocation`).
+- `sang.core.input` (`sang/core/input/`, `caps: []`, no deps): pure input
+  state and bindings (`InputEvent`, `KeysState`, actions, `MouseState`,
+  gamepad state and dead zones, interaction helpers). Host-event adapters
+  (`ui.engine.HostEvent` conversions, window polling, camera picking) and
+  the gamepad FFI service stay in the `sang` package for now.
+
+The demo `EngineState`/`tick`/`apply_input` stay in the `sang` package, not in
+the core time package. Run tests per package, for example
+`./scripts/blood test --release sang.core.time --show-output`.
 
 ### Rigid-body physics
 
@@ -294,13 +321,14 @@ are real memory costs.
   parameters.
 
 ### Input and interface
-- **Native mouse** (`mouse.blood`): state from raw host events, headless
-  injection, screen-to-XZ picking for orthographic cameras.
-- **Gamepad** (`gamepad.blood`): hot-plug, dead zones, rumble; evdev on Linux,
-  XInput on Windows.
-- **Named actions** (`actions.blood`): rebindable keyboard, mouse and gamepad
+- **Native mouse** (`sang.core.input.mouse*`; host adapters and picking in
+  `sang`): state from raw host events, headless injection, screen-to-XZ picking
+  for orthographic cameras.
+- **Gamepad** (`sang.core.input` state; `GamepadHost` FFI in `sang`): hot-plug,
+  dead zones, rumble; evdev on Linux, XInput on Windows.
+- **Named actions** (`sang.core.input`): rebindable keyboard, mouse and gamepad
   bindings, saved to a versioned text file.
-- **Interaction helpers** (`interaction.blood`): input aggregation.
+- **Interaction helpers** (`sang.core.input`): input aggregation.
 - **Debug metrics** (`debug.blood`): FPS counted only on accepted presents.
 
 ### Audio
@@ -313,8 +341,8 @@ are real memory costs.
   Windows, with recovery when the device disappears.
 
 ### Game services
-- **Save files** (`saves.blood`): atomic, versioned, with a backup copy,
-  corruption detection and explicit migration.
+- **Save files** (packages `sang.core.serialize` and `sang.core.io`): atomic,
+  versioned, with a backup copy, corruption detection and explicit migration.
 - **Hot reload** (`reload.blood`): models and textures reload while the game
   runs, during development only; an invalid file keeps the previous version.
 

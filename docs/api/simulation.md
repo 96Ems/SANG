@@ -3,15 +3,17 @@
 Deterministic fixed-timestep simulation, clock, collisions, and terrain
 generation.
 
-## Fixed timestep — `engine.blood`
+## Fixed timestep — `engine.blood` (demo state stays in `sang`)
 
 The simulation advances only in `tick()`, by fixed steps of 1/60 s.
 `apply_input()` modifies state without advancing time, preserving
-bit-exact replays (`same_state()` compares bits).
+bit-exact replays (`same_state()` compares bits). The 60 Hz constants
+`TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32`
+live in the core package `sang.core.time`.
 
 | Item | Signature |
 |---|---|
-| Constants | `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32` |
+| Constants | in `sang.core.time`: `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32` |
 | `Input` | enum Copy: `Idle Left Right Up Down Reset` |
 | `EngineState` | `{ tick, yaw, pitch, turn, tilt, paused, generation, debug: DebugState }` |
 | `apply_input` | `(mut s: EngineState, input: Input) -> EngineState` — without advancing time |
@@ -21,10 +23,12 @@ bit-exact replays (`same_state()` compares bits).
 
 Call pattern: `s = tick(mut s)`.
 
-## Fixed clock — `fixed_clock.blood`
+## Fixed clock — package `sang.core.time` (`fixed_clock.blood`)
 
-Independent of UI timers. The game loop calls `advance_fixed` each frame,
-executes `game_tick` `steps` times, then renders — **without a timer chain**.
+Pure core package (`sang/core/time/`, namespace `sang.core.time`, `caps: []`, no deps,
+no UI dependency). Independent of UI timers. The game loop calls
+`advance_fixed` each frame, executes `game_tick` `steps` times, then renders —
+**without a timer chain**.
 
 | Item | Signature |
 |---|---|
@@ -41,7 +45,7 @@ clock: no tick, new base accepted without burst); catch-up bounded to
 `accumulator_ns`.
 
 ```blood
-let next = advance_fixed(mut clock, now_ns)
+let next = sang.core.time.advance_fixed(mut clock, now_ns)
 for _ in 0..next.1.steps { state = game_tick(mut state) }
 render(state)                          // then render
 clock = next.0

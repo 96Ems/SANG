@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -16,24 +16,25 @@ tests.
 ```blood
 namespace my_game
 
-// Dependency: Dep { name: "sang" } in the game's package.blood.
+// Dependencies: Dep { name: "sang" }, Dep { name: "sang.core.time" }.
 
-let clock = fixed_clock(std.sys.Clock.now(), 5u64)   // max_steps = max catch-up
+let clock = sang.core.time.fixed_clock(std.sys.Clock.now(), 5u64)   // max_steps = max catch-up
 
 // Each frame:
-let next = advance_fixed(mut clock, now_ns)
+let next = sang.core.time.advance_fixed(mut clock, now_ns)
 for _ in 0..next.1.steps { state = game_tick(mut state) }  // 60 Hz simulation
 render(state)                                               // then render
 clock = next.0
 ```
 
-- `advance_fixed(mut clock, now_ns) -> (FixedClock, FixedAdvance)`: `steps`
+- `sang.core.time.advance_fixed(mut clock, now_ns) -> (FixedClock, FixedAdvance)`: `steps`
   ticks to execute (<= `max_steps`), `dropped_ns` = abandoned stall time,
-  remainder `< FRAME_NS` preserved. `FRAME_NS = 16_666_667`.
+  remainder `< FRAME_NS` preserved. `FRAME_NS = 16_666_667` (in `sang.core.time`).
 - Backward clock (`now < last`): no tick, no burst.
-- Pause/restart: `clock = fixed_reset(clock, now_ns)` (clears debt).
+- Pause/restart: `clock = sang.core.time.fixed_reset(clock, now_ns)` (clears debt).
 - Basic simulation: `state = tick(mut state)`, `apply_input(mut state, .Left)`,
-  `toggle_pause(mut state)`, `same_state(a, b)` (compares bits).
+  `toggle_pause(mut state)`, `same_state(a, b)` (compares bits); `EngineState`
+  and these functions stay in the `sang` package, not in a core package.
 
 ## Isometric camera (XZ ground, Y = height)
 
@@ -44,7 +45,7 @@ let p = project_point(vp, world_pos, width, height)   // reusable as-is
 
 // Visually consistent arrow/WASD inputs:
 let move = ground_input_vector(cam, right_input, forward_input)  // normalized XZ Vec3
-state.position = state.position.add(move.scale(speed * FIXED_DT))
+state.position = state.position.add(move.scale(speed * sang.core.time.FIXED_DT))
 
 // Follow the player without changing the offset (angle/distance/zoom unchanged):
 cam = ortho_follow(cam, state.position)
@@ -118,24 +119,32 @@ view.tris(tris.view_of())
 
 ## Native mouse and screen-to-XZ picking
 
+Pure mouse state lives in `sang.core.input` (`InputEvent`, `MouseState`,
+`MouseButton`, `mouse_state_init`, pure `mouse_handle_event(s)` and
+`mouse_event_*`); host adapters for `ui.engine.HostEvent`, window polling and
+orthographic picking stay in the `sang` package (`sang/mouse_host.blood`).
+
 ```blood
 // In the loop: scan raw events (buffer reset to kind=0 before each poll).
-state.mouse = mouse_handle_events(state.mouse, into, 32u64)
+state.mouse = sang.mouse_handle_events(state.mouse, into, 32u64)   // host adapter
 
 // Aim picking: screen pixel -> world point on XZ plane (y=0).
-let aim = pick_xz(cam, state.mouse.x, state.mouse.y, width, height)
+let aim = sang.pick_xz(cam, state.mouse.x, state.mouse.y, width, height)
 
 // Dash direction toward cursor:
-let dash = pick_dash_direction(cam, state.mouse.x, state.mouse.y, width, height, state.position)
+let dash = sang.pick_dash_direction(cam, state.mouse.x, state.mouse.y, width, height, state.position)
 ```
 
-- `mouse_handle_event(state, ev)`: processes a raw `HostEvent`
-  (EV_MOVE=3, EV_DOWN=4, EV_UP=5; fixed-point coords x16 in `a`/`b`; button
-  in `mods` bits 16..17: 0=Left, 1=Right, 2=Middle).
-- Headless injection: `mouse_event_move(x, y, t_ns)`,
-  `mouse_event_down(x, y, button, t_ns)`, `mouse_event_up(x, y, button, t_ns)`.
-- `pick_ray_ortho(cam, sx, sy, w, h) -> (origin, dir)`: world ray.
-- `pick_xz(...) -> Option<Vec3>`: `None` if ray parallel to XZ plane or
+- `sang.mouse_handle_event(state, ev: ui.engine.HostEvent)` (host adapter;
+  pure `sang.core.input.mouse_handle_event` takes `InputEvent`): processes a
+  raw `HostEvent` (EV_MOVE=3, EV_DOWN=4, EV_UP=5; fixed-point coords x16 in
+  `a`/`b`; button in `mods` bits 16..17: 0=Left, 1=Right, 2=Middle).
+- Headless injection: `sang.mouse_event_move(x, y, t_ns)`,
+  `sang.mouse_event_down(x, y, button, t_ns)`, `sang.mouse_event_up(x, y, button, t_ns)`
+  (host adapters returning `ui.engine.HostEvent`; pure `sang.core.input`
+  versions return `InputEvent`).
+- `sang.pick_ray_ortho(cam, sx, sy, w, h) -> (origin, dir)`: world ray.
+- `sang.pick_xz(...) -> Option<Vec3>`: `None` if ray parallel to XZ plane or
   intersection behind.
 
 ## Submitting triangles (single/multi-entity)
@@ -694,27 +703,27 @@ Traps:
 
 ```blood
 // Game root: provide { sang.GamepadHost, ... } { loop }
-// Each frame:
+// Each frame (host poll stays in sang; state/injection in sang.core.input):
 sang.gamepads_poll(mut pads)                          // hot-plug: generation bumps on connect/disconnect
 let stick = pads.states[0u64]                         // dead-zoned: sticks -1..1, triggers 0..1
-if sang.gamepad_button_down(stick, sang.PAD_BTN_A) { jump() }
+if sang.core.input.gamepad_button_down(stick, sang.core.input.PAD_BTN_A) { jump() }
 // Tests / bots, no hardware and no C call:
-sang.gamepads_inject(mut pads, 0u64, sang.GamepadRaw { connected: true, left_x: 16384i64 })
+sang.core.input.gamepads_inject(mut pads, 0u64, sang.core.input.GamepadRaw { connected: true, left_x: 16384i64 })
 
-// Named actions over keys, mouse and pad; rebindable and saveable:
-let set = sang.action_set_new()
-let b: Vec<sang.ActionBinding> = []
+// Named actions over keys, mouse and pad; rebindable and saveable (sang.core.input):
+let set = sang.core.input.action_set_new()
+let b: Vec<sang.core.input.ActionBinding> = []
 b.push(.Key { code: 32i32 })
-b.push(.PadButton { pad: 0u64, mask: sang.PAD_BTN_A })
-sang.action_bind(mut set, move "attack", move b)
-sang.keys_handle_event(mut keys, ev)                  // once per raw host event
-if sang.action_down(set, "attack", keys, mouse, pads) { fire() }
-sang.actions_save(set, "controls.txt")?               // versioned text file (header sang-actions 1)
-sang.actions_load("controls.txt", mut set)?
+b.push(.PadButton { pad: 0u64, mask: sang.core.input.PAD_BTN_A })
+sang.core.input.action_bind(mut set, move "attack", move b)
+sang.keys_handle_event(mut keys, ev)                  // host adapter in sang: raw host event
+if sang.core.input.action_down(set, "attack", keys, mouse, pads) { fire() }
+sang.core.input.actions_save(set, "controls.txt")?    // versioned text file (header sang-actions 1)
+sang.core.input.actions_load("controls.txt", mut set)?
 ```
 
-- `gamepad.blood`: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; tests run in CI, never tried with a real gamepad). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
-- `actions.blood`: `ActionBinding` is `Key` / `Mouse` / `PadButton` / `PadAxis` (with `negate`); `action_value` returns -1..1 (largest absolute binding wins); `KeysState` tracks the EV_KEY/EV_TEXT/EV_KEY_UP host codes; load failures are explicit `ActionsLoadError` values.
+- `gamepad` package split: pure state, dead zones, injection and `gamepad_decode_words` live in `sang.core.input` (`sang/core/input/gamepad.blood`); the `GamepadHost` extern service and `gamepads_poll` / `gamepads_rumble` stay in `sang` (`sang/input_host.blood`) with the C layer: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; tests run in CI, never tried with a real gamepad). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
+- `actions` (`sang.core.input`, `actions.blood`): `ActionBinding` is `Key` / `Mouse` / `PadButton` / `PadAxis` (with `negate`); `action_value` returns -1..1 (largest absolute binding wins); `KeysState` tracks the EV_KEY/EV_TEXT/EV_KEY_UP codes (pure `keys_handle_event` takes `InputEvent`, host adapter `sang.keys_handle_event` takes `ui.engine.HostEvent`); load failures are explicit `ActionsLoadError` values.
 
 ## Grid navigation (A* and crowd flow fields)
 
@@ -916,17 +925,17 @@ let near = g.nearest(positions.view_of(), x, z, 5.0f32)?   // Option<u32>, ties 
 
 ```blood
 // Per-user folder (APPDATA on Windows, XDG_DATA_HOME or ~/.local/share on Linux):
-let loc = sang.save_location("My Game")
+let loc = sang.core.io.save_location("My Game")
 if loc is .Some {
-    let l = loc ?? sang.SaveLocation { dir: "", windows: false }
-    sang.save_ensure_dir(l)?
+    let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
+    sang.core.io.save_ensure_dir(l)?
     let path = l.path("slot1")
-    sang.save_write(path, 3u32, state.view_of())?
-    let r = sang.save_read(path, 3u32, migrate)?
+    sang.core.io.save_write(path, 3u32, state.view_of())?
+    let r = sang.core.io.save_read(path, 3u32, migrate)?
 }
 ```
 
-- `saves.blood`: envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
+- Save packages: `sang.core.serialize` (`saves.blood`) owns the envelope codec, `SaveError`, `SaveData` and the migration callback (`save_encode`, `save_decode`); `sang.core.io` (`saves_io.blood`, `caps: [.Fs]`, dep `sang.core.serialize`) owns `SaveRead`, `SaveLocation`, `save_read_file`, `save_read`, `save_write`, `save_location` and `save_ensure_dir`. Envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
 
 ## Hot reload (dev only)
 

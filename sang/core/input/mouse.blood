@@ -1,0 +1,178 @@
+namespace sang.core.input
+
+// ============================================================================
+// sang::mouse — native mouse state, headless injection and screen→XZ picking.
+//
+// Mouse state is derived from the raw `InputEvent` stream (EV_MOVE /
+// EV_DOWN / EV_UP) without modifying the vendored host. The viewer calls
+// `mouse_handle_event` for each raw event before UI routing; tests
+// inject synthetic events via `mouse_event_*`.
+//
+// Coordinates: logical pixels (points), origin at top left, Y down
+// — same convention as `project_point` (camera.blood).
+//
+// Picking: `pick_ray_ortho` builds the world ray through a screen pixel
+// for an OrthoCamera (all rays are parallel to the view direction).
+// `pick_xz` intersects this ray with the XZ game plane (y = 0).
+// ============================================================================
+
+/// Mouse buttons tracked by `MouseState`.
+@derive(Copy, Eq)
+pub enum MouseButton {
+    Left
+    Right
+    Middle
+}
+
+/// Current mouse state, derived from raw HostEvents.
+/// `x`/`y`: cursor position in logical pixels (top-left origin).
+/// `inside`: false until any EV_MOVE/EV_DOWN/EV_UP has been received.
+@derive(Copy)
+pub struct MouseState {
+    pub x: f32
+    pub y: f32
+    pub left_down: bool
+    pub right_down: bool
+    pub middle_down: bool
+    pub inside: bool
+}
+
+/// Initial state: cursor outside window, no button pressed.
+pub fn mouse_state_init() -> MouseState {
+    MouseState {
+        x: 0.0f32,
+        y: 0.0f32,
+        left_down: false,
+        right_down: false,
+        middle_down: false,
+        inside: false,
+    }
+}
+
+// Host event codes (aligned with vendor/ui/linux/shell_linux.h and
+// ui_inbox.h): EV_MOVE=3, EV_DOWN=4, EV_UP=5. Coordinates are in
+// fixed-point 4.4 fractional bits (value = point * 16) in `a` (x) and
+// `b` (y), exactly like the Linux/macOS host (`clamp_fp16`).
+//
+// Button encoding in `mods` for EV_DOWN/EV_UP (aligned with
+// `ui.engine.BUTTON_SHIFT`/`BUTTON_MASK` in vendor/ui/window/core.blood):
+// bits 16..17: 0=Left (default), 1=Right, 2=Middle, 3=Left too.
+priv const EV_MOVE: u32 = 3u32
+priv const EV_DOWN: u32 = 4u32
+priv const EV_UP: u32 = 5u32
+priv const BUTTON_SHIFT: u32 = 16u32
+priv const BUTTON_MASK: u32 = 0x00030000u32
+
+/// Fixed-point host x16 → f32 (logical points).
+priv fn fp16_to_f32(v: i32) -> f32 {
+    v.to_f32() / 16.0f32
+}
+
+/// f32 (logical points) → fixed-point host x16 (synthetic events).
+priv fn f32_to_fp16(v: f32) -> i32 {
+    (v * 16.0f32).round().to_i32()
+}
+
+/// Mouse button from the `mods` field of an EV_DOWN/EV_UP.
+/// Uses the same encoding as `ui.engine.button_from_mods`:
+/// `(mods & BUTTON_MASK) >> BUTTON_SHIFT` → 0/3=Left, 1=Right, 2=Middle.
+priv fn button_from_mods(mods: u32) -> MouseButton {
+    match (mods & BUTTON_MASK) >> BUTTON_SHIFT {
+        1u32 => .Right,
+        2u32 => .Middle,
+        _ => .Left,
+    }
+}
+
+/// Encodes a button in `mods` to forge a synthetic EV_DOWN/EV_UP.
+/// Same encoding as the native host: `code << BUTTON_SHIFT`.
+priv fn mods_from_button(button: MouseButton) -> u32 {
+    let code: u32 = match button {
+        .Left => 0u32,
+        .Right => 1u32,
+        .Middle => 2u32,
+    }
+    code << BUTTON_SHIFT
+}
+
+/// Processes a raw HostEvent and returns the updated mouse state.
+/// Unrelated events are ignored (state unchanged).
+pub fn mouse_handle_event(state: MouseState, ev: InputEvent) -> MouseState {
+    let next = state
+    if ev.kind == EV_MOVE {
+        next.x = fp16_to_f32(ev.a)
+        next.y = fp16_to_f32(ev.b)
+        next.inside = true
+    } else if ev.kind == EV_DOWN {
+        next.x = fp16_to_f32(ev.a)
+        next.y = fp16_to_f32(ev.b)
+        next.inside = true
+        match button_from_mods(ev.mods) {
+            .Left => { next.left_down = true },
+            .Right => { next.right_down = true },
+            .Middle => { next.middle_down = true },
+        }
+    } else if ev.kind == EV_UP {
+        next.x = fp16_to_f32(ev.a)
+        next.y = fp16_to_f32(ev.b)
+        next.inside = true
+        match button_from_mods(ev.mods) {
+            .Left => { next.left_down = false },
+            .Right => { next.right_down = false },
+            .Middle => { next.middle_down = false },
+        }
+    }
+    next
+}
+
+/// Processes a slice of raw events (those returned by `poll_window`).
+/// `count` MUST be the `n` returned by `poll_window` — passing a
+/// higher value would replay stale events beyond the real count.
+pub fn mouse_handle_events(state: MouseState, events: [InputEvent], count: u64) -> MouseState {
+    let next = state
+    let n = if count > events.len() { events.len() } else { count }
+    for i in 0..n {
+        next = mouse_handle_event(next, events[i])
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Headless injection: forges synthetic HostEvents for tests
+// ---------------------------------------------------------------------------
+
+/// Synthetic mouse move event (EV_MOVE).
+pub fn mouse_event_move(x: f32, y: f32, t_ns: u64) -> InputEvent {
+    InputEvent {
+        kind: EV_MOVE,
+        mods: 0u32,
+        a: f32_to_fp16(x),
+        b: f32_to_fp16(y),
+        t_ns: t_ns,
+    }
+}
+
+/// Synthetic button pressed event (EV_DOWN).
+/// `mods` uses the same encoding as the native host (`button << 16`).
+pub fn mouse_event_down(x: f32, y: f32, button: MouseButton, t_ns: u64) -> InputEvent {
+    InputEvent {
+        kind: EV_DOWN,
+        mods: mods_from_button(button),
+        a: f32_to_fp16(x),
+        b: f32_to_fp16(y),
+        t_ns: t_ns,
+    }
+}
+
+/// Synthetic button released event (EV_UP).
+/// `mods` uses the same encoding as the native host (`button << 16`).
+pub fn mouse_event_up(x: f32, y: f32, button: MouseButton, t_ns: u64) -> InputEvent {
+    InputEvent {
+        kind: EV_UP,
+        mods: mods_from_button(button),
+        a: f32_to_fp16(x),
+        b: f32_to_fp16(y),
+        t_ns: t_ns,
+    }
+}
+

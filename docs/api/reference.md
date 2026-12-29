@@ -202,9 +202,6 @@ module documents in this directory.
 
 ## Engine — engine.blood
 
-- TICKS_PER_SECOND (const)
-- FRAME_NS (const)
-- FIXED_DT (const)
 - Input (enum)
 - EngineState (struct)
 - apply_input (fn)
@@ -212,8 +209,11 @@ module documents in this directory.
 - toggle_pause (fn)
 - same_state (fn)
 
-## Fixed Clock — fixed_clock.blood
+## Fixed Clock — sang/core/time/fixed_clock.blood
 
+- TICKS_PER_SECOND (const)
+- FRAME_NS (const)
+- FIXED_DT (const)
 - FixedClock (struct)
 - FixedAdvance (struct)
 - fixed_clock (fn)
@@ -758,7 +758,7 @@ armoured-door bake and HDR comparison.
 - hdr_fresnel_schlick (fn)
 - hdr_brdf_direct (fn)
 
-## Interaction — interaction.blood
+## Interaction — sang/core/input/interaction.blood
 
 - UiRect (struct)
 - ui_rect_contains (fn)
@@ -799,8 +799,9 @@ armoured-door bake and HDR comparison.
 - transform_point (fn)
 - transform_normal (fn)
 
-## Mouse — mouse.blood
+## Mouse — sang/core/input/mouse.blood + sang/mouse_host.blood
 
+- InputEvent (struct)
 - MouseButton (enum)
 - MouseState (struct)
 - mouse_state_init (fn)

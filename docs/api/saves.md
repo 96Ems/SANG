@@ -2,8 +2,14 @@
 
 Versioned save files with atomic writes, a backup copy, corruption
 detection, explicit migration between game versions, and the per-user save
-folder on Linux and Windows. Source: sang/saves.blood, tests:
-sang/saves_tests.blood. A game that never calls these functions pays
+folder on Linux and Windows. The envelope codec lives in the pure package
+`sang.core.serialize` (`sang/core/serialize/saves.blood`, `caps: []`, no deps:
+`SAVE_FORMAT`, `SAVE_MAX_BYTES`, `SaveError`, `SaveData`, `save_encode`, `save_decode`);
+tests `saves_codec_tests.blood` (3 tests). Atomic file I/O and save folders
+live in `sang.core.io` (`sang/core/io/saves_io.blood`, `caps: [.Fs]`, dep
+`sang.core.serialize`: `SaveRead`, `SaveLocation`, `save_read_file`, `save_read`,
+`save_write`, `save_location`, `SaveLocation.path`, `save_ensure_dir`); tests
+`saves_tests.blood` (7 tests). A game that never calls these functions pays
 nothing.
 
 ## File format
@@ -57,6 +63,7 @@ loc.windows). save_ensure_dir(loc) creates the folder like mkdir -p.
 ## Example
 
 ```blood
+// Dep { name: "sang.core.serialize" }, Dep { name: "sang.core.io" } (and "sang" for its dependents)
 fn migrate_save(from: u32, payload: [u8]) -> Option<Vec<u8>> {
     if from != 2u32 {
         return .None
@@ -67,10 +74,10 @@ fn migrate_save(from: u32, payload: [u8]) -> Option<Vec<u8>> {
 }
 
 // once at startup:
-let loc = save_location("My Game")
+let loc = sang.core.io.save_location("My Game")
 if loc is .Some {
-    let l = loc ?? SaveLocation { dir: "", windows: false }
-    save_ensure_dir(l)?
+    let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
+    sang.core.io.save_ensure_dir(l)?
     let path = l.path("slot1")
     save_write(path, 3u32, state.view_of())?
     let r = save_read(path, 3u32, migrate_save)?

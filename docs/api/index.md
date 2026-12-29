@@ -11,7 +11,10 @@ table (for example `sang.collision` in `sang/collision/`).
 | Module | File | Description |
 |---|---|---|
 | Collision (package `sang.collision`) | [simulation.md](simulation.md) | Unified static geometry world: 2D XZ collision and 3D solids on one `CollisionWorld` + `GroundField`; pure package, `caps: []` |
-| Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, grid navigation (A*, flow fields), procedural terrain and surfaces |
+| Core time (package `sang.core.time`) | [simulation.md](simulation.md) | Fixed clock (`fixed_clock`, `fixed_reset`, `advance_fixed`) and 60 Hz constants; pure package, `caps: []` |
+| Core saves (packages `sang.core.serialize` / `sang.core.io`) | [saves.md](saves.md) | Versioned save envelope codec (pure serialize) and atomic file I/O, backup fallback, save folders (io, `caps: [.Fs]`) |
+| Core input (package `sang.core.input`) | [input.md](input.md) | Pure `InputEvent`, actions, keys, mouse state, gamepad state/dead zones and interaction helpers; host adapters stay in `sang` |
+| Simulation | [simulation.md](simulation.md) | Fixed timestep, engine demo state, fixed clock, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |

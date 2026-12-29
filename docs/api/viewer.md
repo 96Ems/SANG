@@ -122,7 +122,7 @@ window close** — no more implicit budget; `run_ms > 0` = explicit budget
 (verify, `presents == attempts` required). Host events are **polled each
 iteration** (non-blocking `ui.Window.poll` — without this the window
 manager declared the application "not responding"), and the clip
-advances by `sang.fixed_clock`/`advance_fixed` (max 5 caught-up ticks, no
+advances by `sang.core.time.fixed_clock`/`advance_fixed` (max 5 caught-up ticks, no
 timer chain). **Controls wired in THIS path only**: Esc/close = quit
 (exit 0 "user stop"), Space = pause/resume (resume without debt via
 `fixed_reset`), N/P = next/previous clip **from the `--clip` selection**

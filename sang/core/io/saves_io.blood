@@ -1,0 +1,172 @@
+namespace sang.core.io
+
+// ============================================================================
+// sang.core.io — file-system adapters for serialized data (save files).
+//
+// Atomic staged writes, backup fallback, bounded reads and the per-user
+// save folder live here; the envelope format is in sang.core.serialize.
+// ============================================================================
+
+priv const SAVE_CHUNK: u64 = 4096u64
+
+/// The result of save_read: the payload, the version found, and whether the
+/// backup copy had to be used.
+pub struct SaveRead {
+    pub payload: Vec<u8>,
+    pub version: u32,
+    pub recovered: bool,
+}
+
+/// The per-user save folder of a game.
+pub struct SaveLocation {
+    pub dir: str,
+    pub windows: bool,
+}
+
+/// Reads and decodes the save file at exactly path, with no backup fallback.
+pub fn save_read_file(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> sang.core.serialize.SaveData needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, sang.core.serialize.SAVE_MAX_BYTES)?
+    sang.core.serialize.save_decode(bytes, current, migrate)?
+}
+
+priv fn sv_try_file(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> Option<sang.core.serialize.SaveData> needs { std.sys.Fs } {
+    try {
+        let d = save_read_file(path, current, migrate)?
+        .Some(d)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.NoMigration { .. } => .None
+    }
+}
+
+/// Reads the save file at path, falling back to <path>.bak when the main
+/// file is missing or unreadable. When both fail, the main file error is
+/// raised.
+pub fn save_read(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveRead needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
+    let main = sv_try_file(path, current, migrate)
+    if main is .Some {
+        let d = main ?? sang.core.serialize.SaveData { version: 0u32, payload: Vec.new() }
+        let v = d.version
+        let p = d.payload
+        return SaveRead { payload: p, version: v, recovered: false }
+    }
+    let backup = sv_try_file("${path}.bak", current, migrate)
+    if backup is .Some {
+        let d = backup ?? sang.core.serialize.SaveData { version: 0u32, payload: Vec.new() }
+        let v = d.version
+        let p = d.payload
+        return SaveRead { payload: p, version: v, recovered: true }
+    }
+    let d = save_read_file(path, current, migrate)?
+    let v = d.version
+    let p = d.payload
+    SaveRead { payload: p, version: v, recovered: false }
+}
+
+/// Writes bytes to path through an exclusive sibling staging file and a
+/// durable atomic rename. The byte budget simulates a crash: when spent
+/// reaches budget the staging file is aborted and the target is left
+/// untouched. Returns the new spent count.
+priv fn sv_stage_write(path: str, bytes: std.bytes.Bytes, spent: u64, budget: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 420u32)?
+    let s = spent
+    let i = 0u64
+    while i < bytes.len() {
+        if s >= budget {
+            std.sys.AtomicFile.abort(move f)
+            return s
+        }
+        let n = bytes.len() - i
+        let room = budget - s
+        if n > room {
+            n = room
+        }
+        if n > SAVE_CHUNK {
+            n = SAVE_CHUNK
+        }
+        try {
+            std.sys.AtomicFile.write_all(f, bytes.view_range(i, i + n))?
+        } catch {
+            e => {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            },
+        }
+        s += n
+        i += n
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+    s
+}
+
+priv fn sv_write_core(path: str, bytes: std.bytes.Bytes, budget: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let spent = 0u64
+    if std.sys.Fs.exists(path)? {
+        if spent >= budget {
+            return spent
+        }
+        let old = std.sys.Fs.read_regular_bounded(path, sang.core.serialize.SAVE_MAX_BYTES)?
+        spent = sv_stage_write("${path}.bak", old, spent, budget)?
+    }
+    if spent >= budget {
+        return spent
+    }
+    if spent + 1u64 > budget {
+        return spent
+    }
+    spent = sv_stage_write(path, bytes, spent, budget - 1u64)?
+    spent + 1u64
+}
+
+/// Writes payload as the save file at path for game version version. The
+/// previous file, if any, is copied to <path>.bak first through the same
+/// atomic staging; the new bytes are then staged, flushed, and renamed over
+/// path, so an interruption at any point leaves the old or the new version
+/// readable.
+pub fn save_write(path: str, version: u32, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(sang.core.serialize.save_encode(version, payload))
+    let _ = sv_write_core(path, bytes, 0xFFFFFFFFFFFFFFFFu64)?
+}
+
+/// Test hook: save_write with a byte budget, simulating a write cut at any
+/// point. Package-private, not part of the public API.
+priv fn save_write_budget(path: str, version: u32, payload: [u8], budget: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(sang.core.serialize.save_encode(version, payload))
+    let _ = sv_write_core(path, bytes, budget)?
+}
+
+/// The per-user save folder for app: the APPDATA directory plus the app name
+/// when APPDATA is set (Windows), else XDG_DATA_HOME plus the app name, else
+/// HOME plus /.local/share plus the app name; .None when none is set.
+pub fn save_location(app: str) -> Option<SaveLocation> needs { std.sys.Env } {
+    let appdata = std.sys.Env.var_non_empty("APPDATA")
+    if appdata is .Some {
+        let base = appdata ?? ""
+        return .Some(SaveLocation { dir: "${base}\\${app}", windows: true })
+    }
+    let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME")
+    if xdg is .Some {
+        let base = xdg ?? ""
+        return .Some(SaveLocation { dir: "${base}/${app}", windows: false })
+    }
+    let home = std.sys.Env.var_non_empty("HOME")
+    if home is .Some {
+        let base = home ?? ""
+        return .Some(SaveLocation { dir: "${base}/.local/share/${app}", windows: false })
+    }
+    .None
+}
+
+/// The save file path of slot inside the folder l.
+pub fn SaveLocation.path(l: SaveLocation, slot: str) -> str {
+    if l.windows {
+        "${l.dir}\\${slot}.sav"
+    } else {
+        "${l.dir}/${slot}.sav"
+    }
+}
+
+/// Creates the folder l.dir and any missing parent, like mkdir -p.
+pub fn save_ensure_dir(l: SaveLocation) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(l.dir)?
+}

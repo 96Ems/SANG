@@ -9,9 +9,17 @@ family at a time, with no behavior change.
 
 | Package | Folder | Namespace | Layer | Dependencies | caps / FFI | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| `sang` | `sang/` | `sang` | library (transitional monolith) | image, math, sang.collision, ui | `.Fs`, `.Process`; FFI GPU/audio/gamepad/cpu-scope | holds remaining modules until V1.I |
+| `sang` | `sang/` | `sang` | library (transitional monolith) | image, math, sang.collision, sang.core.input, sang.core.time, ui | `.Fs`, `.Process`; FFI GPU/audio/gamepad/cpu-scope | holds remaining modules and host adapters until V1.I |
 | `sang.collision` | `sang/collision/` | `sang.collision` | collision primitive | math | `caps: []`; no FFI | extracted in V1.1 (45 tests) |
-| `sang.core.tasks` | `sang/core/tasks/` | `sang.core.tasks` | core | none | `caps: []`; no FFI | existing (3 tests) |
+| `sang.core.time` | `sang/core/time/` | `sang.core.time` | core | none | `caps: []`; no FFI | extracted in V1.2 (6 tests) |
+| `sang.core.serialize` | `sang/core/serialize/` | `sang.core.serialize` | core | none | `caps: []`; no FFI | extracted in V1.2 (3 codec tests) |
+| `sang.core.io` | `sang/core/io/` | `sang.core.io` | core I/O | sang.core.serialize | `caps: [.Fs]`; no FFI | extracted in V1.2 (7 file tests) |
+| `sang.core.input` | `sang/core/input/` | `sang.core.input` | core | none (test dep math) | `caps: []`; no FFI | extracted in V1.2 (25 tests) |
+| `sang.core.tasks` | `sang/core/tasks/` | `sang.core.time` | `sang/core/time/` | `sang.core.time` | core | none | `caps: []`; no FFI | extracted in V1.2 (6 tests) |
+| `sang.core.serialize` | `sang/core/serialize/` | `sang.core.serialize` | core | none | `caps: []`; no FFI | extracted in V1.2 (3 codec tests) |
+| `sang.core.io` | `sang/core/io/` | `sang.core.io` | core I/O | sang.core.serialize | `caps: [.Fs]`; no FFI | extracted in V1.2 (7 file tests) |
+| `sang.core.input` | `sang/core/input/` | `sang.core.input` | core | none (test dep math) | `caps: []`; no FFI | extracted in V1.2 (25 tests) |
+| `sang.core.tasks` | core | none | `caps: []`; no FFI | existing (3 tests) |
 | `sang.move.controller` | `sang/move/controller/` | `sang.r#move.controller` | movement primitive | math, sang.collision | `caps: []`; no FFI | existing (11 tests), now depends on sang.collision |
 | `sang_physics` | `sang_physics/` | `sang_physics` | physics primitive | math | `caps: []`; no FFI | preserved unchanged (includes grid_sort) |
 | `sang_physics.queries` | `sang_physics/queries/` | `sang_physics.queries` | physics queries | math, sang_physics | `caps: []`; no FFI | preserved unchanged |
@@ -25,7 +33,10 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
 
 ## Layer rules
 
-- Core packages depend on nothing except `std` and `math`.
+- Core packages depend on nothing except `std`, `math`, and other core
+  packages (`sang.core.io` depends on `sang.core.serialize`); only
+  `sang.core.io` declares the `.Fs` capability. Host-event adapters, UI types,
+  camera picking and FFI services stay in `sang` until later V1 lots.
 - Collision and movement primitives depend on `math` and lower primitives
   (`sang.collision`); they carry no FFI, UI, GPU, or platform dependency.
 - Physics (`sang_physics`) depends on `math` only; its extensions and queries
@@ -41,5 +52,9 @@ Run tests with `--release` and target a package. `blood test --release sang`
 selects all 628 tests under `sang/` (including extracted packages inside it);
 target one package directly with its name, for example
 `blood test --release sang.collision` (45 tests),
+`blood test --release sang.core.time` (6 tests),
+`blood test --release sang.core.serialize` (3 tests),
+`blood test --release sang.core.io` (7 tests),
+`blood test --release sang.core.input` (25 tests),
 `blood test --release sang.core.tasks` (3 tests), or
 `blood test --release sang.move.controller` (11 tests).

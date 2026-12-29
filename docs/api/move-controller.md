@@ -69,7 +69,7 @@ public API stay unchanged.
 
 | Item | Value | Meaning |
 |---|---|---|
-| `MOVE_FIXED_DT` | `0.016_666_667f32` | Recommended 60 Hz fixed step (same as `sang.FIXED_DT`); `move_step` accepts any finite positive `dt` |
+| `MOVE_FIXED_DT` | `0.016_666_667f32` | Recommended 60 Hz fixed step (same as `sang.core.time.FIXED_DT`); `move_step` accepts any finite positive `dt` |
 | `MOVE_SKIN` | `0.001f32` | Separation kept from solid surfaces after sweeps/depenetration |
 | `MOVE_MAX_CONTACTS` | `4u64` | Capacity of `MoveStep.contacts` |
 | `MOVE_TERRAIN_INDEX` | `0xffffffffffffffffu64` | Contact index used for ground/height-field support |
