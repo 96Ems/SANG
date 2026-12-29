@@ -1,0 +1,146 @@
+# Game proofs
+
+Deterministic game proofs: per-step fingerprints, replay logs and comparison,
+crash replays with minimization, and a traversal bot. CPU-only: no GPU, no
+window, no clock. See [the design](../design/game-proofs.md).
+
+## Fingerprints — `replay.blood`
+
+A game hashes its state after each fixed tick and chains the hashes; same seed
++ same inputs give the same chain on the same build and platform. Cross-platform
+bit-exactness is not claimed. Hash raw bits (f32 via to_bits), never rounded
+values, in a fixed field order.
+
+| Item | Signature |
+|---|---|
+| `ProofHasher` | FNV-1a 64 hasher over state fields |
+| `proof_hasher_new` | `fn () -> ProofHasher` |
+| `proof_hash_u64` | `fn (mut h: ProofHasher, v: u64)`, in place |
+| `proof_hash_f32` | `fn (mut h: ProofHasher, v: f32)`, on raw bits |
+| `proof_hash_bool` | `fn (mut h: ProofHasher, v: bool)`, in place |
+| `proof_hash_bytes` | `fn (mut h: ProofHasher, bytes: [u8])`, in place |
+| `proof_hasher_value` | `fn (h: ProofHasher) -> u64` |
+| `engine_state_hash` | `fn (s: EngineState) -> u64`, mirrors `same_state` (debug field not hashed) |
+| `ProofChain` | rolling chain: `pub tick: u64` + priv hash |
+| `proof_chain_new` | `fn (seed: u64) -> ProofChain` |
+| `proof_chain_step` | `fn (mut c: ProofChain, state_hash: u64) -> u64`, per-step fingerprint |
+| `proof_chain_hash` | `fn (c: ProofChain) -> u64`, current chain hash |
+| `proof_first_divergence` | `fn (a: [u64], b: [u64]) -> Option<u64>`, first differing tick; a length difference diverges at the shorter length |
+
+```
+let chain = proof_chain_new(seed)
+let fingerprints: Vec<u64> = []
+// after each fixed tick:
+fingerprints.push(proof_chain_step(mut chain, engine_state_hash(state)))
+// compare two runs:
+let divergence = proof_first_divergence(run_a.view_of(), run_b.view_of())
+```
+
+## Replay logs — `replay.blood`
+
+One u32 input word per tick (tick = index); the word meaning is game-defined.
+`replay_input_default` maps words to the base engine `Input` (1 Left, 2 Right,
+3 Up, 4 Down, 5 Reset, anything else Idle).
+
+| Item | Signature |
+|---|---|
+| `REPLAY_FORMAT` | `const u32 = 1` file format version |
+| `REPLAY_MAX_BYTES` | `const u64` read bound (64 MiB) |
+| `ReplayError` | enum: BadMagic, Truncated, BadLength, Corrupt, BadFormat |
+| `ReplayLog` | `{ pub seed: u64, pub inputs: Vec<u32> }` |
+| `replay_new` | `fn (seed: u64) -> ReplayLog` |
+| `replay_push` | `fn (mut log: ReplayLog, input: u32)`, in place |
+| `replay_len` | `fn (log: ReplayLog) -> u64` |
+| `replay_input` | `fn (log: ReplayLog, tick: u64) -> Option<u32>` |
+| `replay_input_default` | `fn (word: u32) -> Input` |
+| `replay_encode` | `fn (log: ReplayLog) -> Vec<u8>` envelope + payload |
+| `replay_decode` | `fn (bytes: Bytes) -> ReplayLog fails { ReplayError }` |
+| `replay_write` | `fn (path: str, log: ReplayLog) needs { Fs } fails { IoError }` |
+| `replay_read` | `fn (path: str) -> ReplayLog needs { Fs } fails { IoError, ReplayError }` |
+| `EngineReplay` | `{ pub final_state: EngineState, pub fingerprints: Vec<u64> }` |
+| `replay_run_engine` | `fn (log: ReplayLog, move initial: EngineState, map: fn (u32) -> Input) -> EngineReplay` |
+
+File layout: magic 8 (`SANGRPLY`) + format u32 + flags u32 + payload length u64
++ FNV-1a 64 + payload (seed u64 + count u64 + count words u32, little-endian).
+Writes go through `std.sys.Fs.write` (atomic replace); reads are bounded and
+checksum-verified.
+
+```
+let log = replay_new(seed)
+replay_push(mut log, word)      // one word per tick, during the run
+replay_write(path, log)?
+let back = replay_read(path)?
+let init = initial_state
+let run = replay_run_engine(back, move init, replay_input_default)
+```
+
+## Crash replays — `replay.blood`
+
+When a run fails, capture the log up to the failing tick with
+`replay_prefix`, then minimize it with a caller-driven delta debugging
+session: the caller re-runs each candidate and reports whether the same
+failure still occurs.
+
+| Item | Signature |
+|---|---|
+| `replay_prefix` | `fn (log: ReplayLog, ticks: u64) -> ReplayLog` first ticks, same seed |
+| `MinimizeSession` | delta debugging state over contiguous chunks |
+| `minimize_begin` | `fn (move log: ReplayLog) -> MinimizeSession` |
+| `minimize_candidate` | `fn (s: MinimizeSession) -> Option<ReplayLog>` next chunk removed |
+| `minimize_feedback` | `fn (mut s: MinimizeSession, still_fails: bool)` in place |
+| `minimize_done` | `fn (s: MinimizeSession) -> bool` |
+| `minimize_result` | `fn (move s: MinimizeSession) -> ReplayLog` shortest log found |
+
+```
+let captured = replay_prefix(log, failing_tick)
+let session = minimize_begin(move captured)
+while !minimize_done(session) {
+    let candidate = minimize_candidate(session) ?? replay_new(0u64)
+    let still_fails = run_and_check(candidate)   // the caller re-runs it
+    minimize_feedback(mut session, still_fails)
+}
+let shortest = minimize_result(move session)
+```
+
+The result is minimal for contiguous chunk removal, not a global minimum.
+
+## Traversal bot — `walk_bot.blood`
+
+A bot walks a `CollisionWorld` along the deterministic navgrid A* path,
+one quantized input word per tick. `walk_apply_input` is the single
+movement path shared by bot mode and replay mode, so a replay re-derives
+the exact same positions from the log alone.
+
+| Item | Signature |
+|---|---|
+| `WALK_INPUT_N`, `WALK_INPUT_S`, `WALK_INPUT_W`, `WALK_INPUT_E` | `const u32` direction bits (1/2/4/8), diagonals combine, 0 = idle |
+| `WALK_STUCK_WINDOW` | `const u64 = 45` ticks without progress before stuck |
+| `WALK_STUCK_EPS` | `const f32 = 0.05` progress threshold (meters) |
+| `WalkStep` | `{ pub input: u32, pub done: bool, pub stuck: bool }` |
+| `WalkBot` | planned waypoints + stuck window; radius = arrival distance |
+| `walk_bot_new` | `fn (radius: f32) -> WalkBot` |
+| `walk_bot_plan` | `fn (mut bot: WalkBot, grid: NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> bool` reached |
+| `walk_bot_step` | `fn (mut bot: WalkBot, x: f32, z: f32) -> WalkStep` |
+| `walk_dir_vector` | `fn (input: u32) -> (f32, f32)` normalized direction |
+| `walk_apply_input` | `fn (world: CollisionWorld, x: f32, z: f32, input: u32, speed: f32, radius: f32) -> (f32, f32)` |
+| `walk_bot_advance` | `fn (mut bot: WalkBot, world: CollisionWorld, x: f32, z: f32, speed: f32) -> (f32, f32, WalkStep)` |
+
+```
+let bot = walk_bot_new(radius)
+let reached = walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
+while !done && !stuck {
+    let adv = walk_bot_advance(mut bot, world, x, z, speed)
+    x = adv.0
+    z = adv.1
+    replay_push(mut log, adv.2.input)
+    done = adv.2.done
+    stuck = adv.2.stuck
+}
+```
+
+`stuck` is sticky. A wall that appears after planning (grid and world
+disagree) makes the bot push, stop progressing, and report stuck: the log
+up to that tick is the replay that shows the problem.
+
+
+

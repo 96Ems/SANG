@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/proofs/replay/bot in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -561,6 +561,42 @@ let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
 ```
 
 - `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), every file checked about once per cadence (default 500 ms, at most one file per call, round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.
+
+## Game proofs (fingerprints, replays, traversal bot)
+
+```
+// per-step fingerprints: hash your state after each tick, chain it
+let chain = sang.proof_chain_new(seed)
+let fps: Vec<u64> = []
+// after each fixed tick:
+fps.push(sang.proof_chain_step(mut chain, my_state_hash(state)))
+// compare two runs:
+let divergence = sang.proof_first_divergence(run_a.view_of(), run_b.view_of())
+
+// replay log: one u32 input word per tick
+let log = sang.replay_new(seed)
+sang.replay_push(mut log, word)          // during the run
+sang.replay_write(path, log)?            // checksummed file
+let back = sang.replay_read(path)?
+
+// crash delivered with its replay: capture, then minimize (caller re-runs)
+let captured = sang.replay_prefix(log, failing_tick + 1u64)
+let s = sang.minimize_begin(move captured)
+while !sang.minimize_done(s) {
+    let cand = sang.minimize_candidate(s) ?? sang.replay_new(0u64)
+    sang.minimize_feedback(mut s, still_fails(cand))   // your re-run
+}
+let shortest = sang.minimize_result(move s)
+
+// traversal bot over the navgrid
+let bot = sang.walk_bot_new(radius)
+let reached = sang.walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
+let decision = sang.walk_bot_step(mut bot, x, z)   // { input, done, stuck }
+let moved = sang.walk_apply_input(world, x, z, decision.input, speed, radius)
+```
+
+- `replay.blood`: fingerprints hash raw bits (f32 via to_bits) in a fixed field order; the chain folds tick + state hash per step. Claimed: same build + platform + seed + inputs = same chain. NOT claimed: cross-platform bit-exactness. `proof_first_divergence` reports the first differing tick; a length difference diverges at the shorter length. Replay files: magic + format + length + FNV-1a 64, reads bounded (64 MiB), writes atomic via std.sys.Fs.write. `minimize_*` is caller-driven ddmin over contiguous chunks: the result is minimal for that neighborhood, not a global minimum.
+- `walk_bot.blood`: input words are `WALK_INPUT_N/S/W/E` bits (diagonals combine, 0 = idle); `walk_apply_input` is the single movement path shared by bot mode and replay mode, so a log re-derives the exact same positions. `stuck` is sticky after `WALK_STUCK_WINDOW` (45) ticks without `WALK_STUCK_EPS` (0.05 m) progress; the bot radius is also the waypoint arrival distance. See `examples/proofs` for the full proof binary (human report, `--json`, exit codes 0/4/2/1).
 
 ## Platforms
 

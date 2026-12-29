@@ -9,6 +9,7 @@ documented here.
 | Module | File | Description |
 |---|---|---|
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, grid navigation (A*, flow fields), procedural terrain and surfaces |
+| Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |

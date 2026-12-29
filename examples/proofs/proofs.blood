@@ -1,0 +1,493 @@
+/// SANG — game proofs example: a bot crosses a corridor, the run is
+/// replayed deterministically from its log, a flipped word is caught at
+/// its tick, a hazard crash is delivered with its minimized replay, and a
+/// blocked level is reported not playable with the shortest replay that
+/// shows the bot stuck against the wall.
+///
+/// Build and run from the repository root:
+///   ./scripts/blood build proofs.main --release -o out/proofs
+///   env -u LD_LIBRARY_PATH ./out/proofs [--json] [--out <dir>]
+///
+/// Exit codes: 0 all proofs pass, 4 a proof failed, 2 usage error,
+/// 1 io or runtime error. --json prints one JSON object on stdout.
+namespace proofs
+
+const SPEED: f32 = 3.0f32
+const RADIUS: f32 = 0.4f32
+const SEED: u64 = 20261229u64
+const MAX_TICKS: u64 = 900u64
+const SPAWN_X: f32 = 0.0f32
+const SPAWN_Z: f32 = 0.0f32
+const GOAL_X: f32 = 9.0f32
+const GOAL_Z: f32 = 0.0f32
+const HAZARD_MIN_X: f32 = 2.0f32
+const HAZARD_MAX_X: f32 = 3.0f32
+const WALL_X: f32 = 5.0f32
+const FLIP_TICK: u64 = 100u64
+
+/// The example game state: character position and tick count.
+@derive(Copy)
+struct Runner {
+    x: f32
+    z: f32
+    tick: u64
+}
+
+/// The typed failure of the example game: the character entered the hazard.
+@derive(Copy)
+enum ProofFailure {
+    Hazard
+}
+
+/// How a run ended.
+@derive(Copy)
+enum RunEnd {
+    Reached
+    Stuck
+    Crashed { tick: u64 }
+}
+
+/// One line of the report.
+struct ProofLine {
+    name: str
+    ok: bool
+    detail: str
+}
+
+// --- the arena: a corridor along +x, walls at z in [1.5, 2.5] and [-2.5, -1.5] ---
+
+fn pf_world(blocked: bool) -> sang.CollisionWorld {
+    let world = sang.collision_world_new_bounds(1.0f32, -4.0f32, -4.0f32, 24u64, 24u64)
+    let top = sang.collision_aabb(-1.0f32, 1.5f32, 11.0f32, 2.5f32)
+    let bottom = sang.collision_aabb(-1.0f32, -2.5f32, 11.0f32, -1.5f32)
+    let _ = sang.add_box(mut world, top)
+    let _ = sang.add_box(mut world, bottom)
+    if blocked {
+        let wall = sang.collision_aabb(WALL_X, -2.5f32, WALL_X + 0.5f32, 2.5f32)
+        let _ = sang.add_box(mut world, wall)
+    }
+    world
+}
+
+fn pf_grid(world: sang.CollisionWorld) -> sang.NavGrid {
+    sang.navgrid_build(world, 0.5f32, -2.0f32, -3.0f32, 28u64, 12u64, RADIUS)
+}
+
+fn pf_hash(r: Runner) -> u64 {
+    let h = sang.proof_hasher_new()
+    sang.proof_hash_f32(mut h, r.x)
+    sang.proof_hash_f32(mut h, r.z)
+    sang.proof_hash_u64(mut h, r.tick)
+    sang.proof_hasher_value(h)
+}
+
+/// One tick of the example game: apply the input word, then fail with
+/// .Hazard when the character stands in the hazard zone.
+fn pf_step(r: Runner, word: u32, world: sang.CollisionWorld, hazard: bool) -> Result<Runner, ProofFailure> {
+    let moved = sang.walk_apply_input(world, r.x, r.z, word, SPEED, RADIUS)
+    let next = Runner { x: moved.0, z: moved.1, tick: r.tick + 1u64 }
+    if hazard && next.x >= HAZARD_MIN_X && next.x <= HAZARD_MAX_X {
+        return Result.Err { error: .Hazard }
+    }
+    Result.Ok { value: next }
+}
+
+/// The record of one bot run.
+struct BotRun {
+    planned: bool
+    log: sang.ReplayLog
+    fingerprints: Vec<u64>
+    end: RunEnd
+    x: f32
+    z: f32
+}
+
+/// Runs the bot from spawn to the goal, recording the input log and the
+/// per-step fingerprints. hazard enables the hazard rule of pf_step.
+fn pf_run_bot(world: sang.CollisionWorld, grid: sang.NavGrid, hazard: bool) -> BotRun {
+    let bot = sang.walk_bot_new(RADIUS)
+    let planned = sang.walk_bot_plan(mut bot, grid, SPAWN_X, SPAWN_Z, GOAL_X, GOAL_Z)
+    let log = sang.replay_new(SEED)
+    let fingerprints: Vec<u64> = []
+    let chain = sang.proof_chain_new(SEED)
+    let r = Runner { x: SPAWN_X, z: SPAWN_Z, tick: 0u64 }
+    let done = false
+    let stuck = false
+    let crashed = false
+    let crash_tick = 0u64
+    let steps = 0u64
+    while steps < MAX_TICKS && !done && !stuck && !crashed {
+        let decision = sang.walk_bot_step(mut bot, r.x, r.z)
+        let word = decision.input
+        sang.replay_push(mut log, word)
+        let stepped = pf_step(r, word, world, hazard)
+        match move stepped {
+            .Ok(next) => {
+                r = next
+                fingerprints.push(sang.proof_chain_step(mut chain, pf_hash(r)))
+            },
+            .Err(.Hazard) => {
+                crashed = true
+                crash_tick = steps
+            },
+        }
+        done = decision.done
+        stuck = decision.stuck
+        steps += 1u64
+    }
+    let end = RunEnd.Reached
+    if crashed {
+        end = RunEnd.Crashed { tick: crash_tick }
+    }
+    if stuck {
+        end = RunEnd.Stuck
+    }
+    BotRun { planned: planned, log: log, fingerprints: fingerprints, end: end, x: r.x, z: r.z }
+}
+
+/// The result of replaying a log through the example game.
+struct ReplayRun {
+    fingerprints: Vec<u64>
+    end: RunEnd
+    x: f32
+    z: f32
+}
+
+fn pf_run_replay(log: sang.ReplayLog, world: sang.CollisionWorld, hazard: bool) -> ReplayRun {
+    let fingerprints: Vec<u64> = []
+    let chain = sang.proof_chain_new(log.seed)
+    let r = Runner { x: SPAWN_X, z: SPAWN_Z, tick: 0u64 }
+    let end = RunEnd.Reached
+    let crashed = false
+    let i = 0u64
+    let n = sang.replay_len(log)
+    while i < n && !crashed {
+        let word = sang.replay_input(log, i) ?? 0u32
+        let stepped = pf_step(r, word, world, hazard)
+        match move stepped {
+            .Ok(next) => {
+                r = next
+                fingerprints.push(sang.proof_chain_step(mut chain, pf_hash(r)))
+            },
+            .Err(.Hazard) => {
+                end = RunEnd.Crashed { tick: i }
+                crashed = true
+            },
+        }
+        i += 1u64
+    }
+    ReplayRun { fingerprints: fingerprints, end: end, x: r.x, z: r.z }
+}
+
+/// Whether replaying log still ends in the hazard crash.
+fn pf_still_crashes(log: sang.ReplayLog, world: sang.CollisionWorld) -> bool {
+    let run = pf_run_replay(log, world, true)
+    match run.end {
+        .Crashed { .. } => true,
+        .Reached => false,
+        .Stuck => false,
+    }
+}
+
+/// Whether replaying log still shows the character blocked against the
+/// wall: it ends at the wall and the last WALK_STUCK_WINDOW ticks made no
+/// progress.
+fn pf_still_blocked(log: sang.ReplayLog, world: sang.CollisionWorld) -> bool {
+    let n = sang.replay_len(log)
+    if n < sang.WALK_STUCK_WINDOW {
+        return false
+    }
+    let r = Runner { x: SPAWN_X, z: SPAWN_Z, tick: 0u64 }
+    let tail_x = SPAWN_X
+    let tail_z = SPAWN_Z
+    let i = 0u64
+    while i < n {
+        if i == n - sang.WALK_STUCK_WINDOW {
+            tail_x = r.x
+            tail_z = r.z
+        }
+        let word = sang.replay_input(log, i) ?? 0u32
+        let moved = sang.walk_apply_input(world, r.x, r.z, word, SPEED, RADIUS)
+        r = Runner { x: moved.0, z: moved.1, tick: r.tick + 1u64 }
+        i += 1u64
+    }
+    let dx = r.x - tail_x
+    let dz = r.z - tail_z
+    let at_wall = r.x >= WALL_X - RADIUS - 0.05f32
+    at_wall && dx * dx + dz * dz < sang.WALK_STUCK_EPS * sang.WALK_STUCK_EPS
+}
+
+/// Drives a MinimizeSession with the predicate and returns the shortest
+/// log that still satisfies it.
+fn pf_minimize(move log: sang.ReplayLog, world: sang.CollisionWorld, pred: fn(sang.ReplayLog, sang.CollisionWorld) -> bool) -> sang.ReplayLog {
+    let s = sang.minimize_begin(move log)
+    while !sang.minimize_done(s) {
+        let cand = sang.minimize_candidate(s)
+        let c = cand ?? sang.replay_new(0u64)
+        let still = pred(c, world)
+        sang.minimize_feedback(mut s, still)
+    }
+    sang.minimize_result(move s)
+}
+
+fn pf_end_name(end: RunEnd) -> str {
+    match end {
+        .Reached => "reached",
+        .Stuck => "stuck",
+        .Crashed { .. } => "crashed",
+    }
+}
+
+fn pf_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+}
+
+fn pf_json_quote(text: str) -> str {
+    let out: str = "\""
+    out.push(text)
+    out.push("\"")
+    out
+}
+
+/// Proofs 1-3: crossing, deterministic replay, flipped word detection.
+/// Appends the report lines.
+fn pf_proofs_core(world: sang.CollisionWorld, grid: sang.NavGrid, mut lines: Vec<ProofLine>) {
+    let run = pf_run_bot(world, grid, false)
+    let end1 = run.end
+    let reached = false
+    match end1 {
+        .Reached => { reached = true },
+        .Stuck => (),
+        .Crashed { .. } => (),
+    }
+    let ok1 = run.planned && reached
+    let n1 = sang.replay_len(run.log)
+    let fp1 = 0u64
+    if run.fingerprints.len() > 0u64 {
+        fp1 = run.fingerprints[run.fingerprints.len() - 1u64]
+    }
+    let planned_s: str = if run.planned { "yes" } else { "no" }
+    let end1_s = pf_end_name(end1)
+    let detail1: str = "planned ${planned_s}, end ${end1_s}, ${n1} ticks, final fingerprint ${fp1}"
+    lines.push(ProofLine { name: "proof 1 bot crossing", ok: ok1, detail: detail1 })
+    let back = pf_run_replay(run.log, world, false)
+    let div2 = sang.proof_first_divergence(run.fingerprints.view_of(), back.fingerprints.view_of())
+    let ok2 = div2 is .None
+    let detail2: str = "replayed ${n1} ticks, chains identical"
+    if div2 is .Some {
+        let d2 = div2 ?? 0u64
+        detail2 = "replayed ${n1} ticks, FIRST DIVERGENCE at tick ${d2}"
+    }
+    lines.push(ProofLine { name: "proof 2 deterministic replay", ok: ok2, detail: detail2 })
+    let flipped = sang.replay_new(SEED)
+    let i = 0u64
+    while i < sang.replay_len(run.log) {
+        let w = sang.replay_input(run.log, i) ?? 0u32
+        let w2 = w
+        if i == FLIP_TICK {
+            w2 = if w == sang.WALK_INPUT_E { sang.WALK_INPUT_W } else { sang.WALK_INPUT_E }
+        }
+        sang.replay_push(mut flipped, w2)
+        i += 1u64
+    }
+    let fback = pf_run_replay(flipped, world, false)
+    let div3 = sang.proof_first_divergence(run.fingerprints.view_of(), fback.fingerprints.view_of())
+    let ok3 = false
+    let detail3: str = "flipped word at tick ${FLIP_TICK}, no divergence detected"
+    if div3 is .Some {
+        let d3 = div3 ?? 0u64
+        ok3 = d3 == FLIP_TICK
+        detail3 = "flipped word at tick ${FLIP_TICK}, divergence at tick ${d3}"
+    }
+    lines.push(ProofLine { name: "proof 3 flipped word detected", ok: ok3, detail: detail3 })
+}
+
+/// Proofs 4-5: hazard crash with its minimized replay, blocked level with
+/// the shortest replay showing the wall. Artifact files go to dir.
+fn pf_file_proofs(world: sang.CollisionWorld, grid: sang.NavGrid, dir: str, mut lines: Vec<ProofLine>) needs { std.sys.Fs } fails { std.sys.IoError, sang.ReplayError } {
+    let hrun = pf_run_bot(world, grid, true)
+    let end4 = hrun.end
+    let end4_s = pf_end_name(end4)
+    let ok4 = false
+    let detail4: str = "no crash: end ${end4_s}"
+    match end4 {
+        .Crashed { tick } => {
+            let captured = sang.replay_prefix(hrun.log, tick + 1u64)
+            let before = sang.replay_len(captured)
+            let short = pf_minimize(move captured, world, pf_still_crashes)
+            let after = sang.replay_len(short)
+            let still = pf_still_crashes(short, world)
+            let path = dir.clone()
+            path.push("/crash.replay")
+            sang.replay_write(path, short)?
+            let back = sang.replay_read(path)?
+            let roundtrip = pf_still_crashes(back, world) && sang.replay_len(back) == after
+            ok4 = still && roundtrip
+            let still_s: str = if still { "yes" } else { "no" }
+            let rt_s: str = if roundtrip { "yes" } else { "no" }
+            detail4 = "crash at tick ${tick}, captured ${before} ticks, minimized to ${after}, still crashes ${still_s}, file round trip ${rt_s}"
+        },
+        .Reached => (),
+        .Stuck => (),
+    }
+    lines.push(ProofLine { name: "proof 4 crash with its replay", ok: ok4, detail: detail4 })
+    let world5 = pf_world(false)
+    let grid5 = pf_grid(world5)
+    let wall = sang.collision_aabb(WALL_X, -2.5f32, WALL_X + 0.5f32, 2.5f32)
+    let _ = sang.add_box(mut world5, wall)
+    let run5 = pf_run_bot(world5, grid5, false)
+    let end5 = run5.end
+    let end5_s = pf_end_name(end5)
+    let ok5 = false
+    let detail5: str = "no stuck: end ${end5_s}"
+    match end5 {
+        .Stuck => {
+            let cap5 = sang.replay_prefix(run5.log, sang.replay_len(run5.log))
+            let before5 = sang.replay_len(cap5)
+            let short5 = pf_minimize(move cap5, world5, pf_still_blocked)
+            let after5 = sang.replay_len(short5)
+            let still5 = pf_still_blocked(short5, world5)
+            let path5 = dir.clone()
+            path5.push("/blocked.replay")
+            sang.replay_write(path5, short5)?
+            let back5 = sang.replay_read(path5)?
+            let roundtrip5 = pf_still_blocked(back5, world5) && sang.replay_len(back5) == after5
+            ok5 = still5 && roundtrip5
+            let still5_s: str = if still5 { "yes" } else { "no" }
+            let rt5_s: str = if roundtrip5 { "yes" } else { "no" }
+            detail5 = "bot stuck against the wall, captured ${before5} ticks, minimized to ${after5}, still blocked ${still5_s}, file round trip ${rt5_s}"
+        },
+        .Reached => (),
+        .Crashed { .. } => (),
+    }
+    lines.push(ProofLine { name: "proof 5 blocked level", ok: ok5, detail: detail5 })
+}
+
+fn pf_json_report(lines: Vec<ProofLine>, all_ok: bool) -> str {
+    let j: str = "{\"schema_version\": 1, \"proofs\": ["
+    let i = 0u64
+    while i < lines.len() {
+        let l = lines[i]
+        if i > 0u64 {
+            j.push(", ")
+        }
+        j.push("{\"name\": ")
+        j.push(pf_json_quote(l.name))
+        j.push(", \"ok\": ")
+        j.push(if l.ok { "true" } else { "false" })
+        j.push(", \"detail\": ")
+        j.push(pf_json_quote(l.detail))
+        j.push("}")
+        i += 1u64
+    }
+    j.push("], \"all_ok\": ")
+    j.push(if all_ok { "true" } else { "false" })
+    j.push("}")
+    j
+}
+
+fn pf_finish(json: bool, lines: Vec<ProofLine>, code: u8) -> u8 needs { std.sys.Stdio } {
+    let all_ok = code == 0u8
+    let i = 0u64
+    while i < lines.len() {
+        if !lines[i].ok {
+            all_ok = false
+        }
+        i += 1u64
+    }
+    if json {
+        pf_out(pf_json_report(lines, all_ok))
+        pf_out("\n")
+    } else {
+        let k = 0u64
+        while k < lines.len() {
+            let l = lines[k]
+            pf_out(l.name)
+            pf_out(": ")
+            pf_out(if l.ok { "OK - " } else { "FAIL - " })
+            pf_out(l.detail)
+            pf_out("\n")
+            k += 1u64
+        }
+        pf_out(if all_ok { "result: all proofs pass\n" } else { "result: some proofs failed\n" })
+    }
+    if code != 0u8 {
+        return code
+    }
+    if all_ok {
+        0u8
+    } else {
+        4u8
+    }
+}
+
+fn pf_run(json: bool, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let lines: Vec<ProofLine> = []
+    let world = pf_world(false)
+    let grid = pf_grid(world)
+    pf_proofs_core(world, grid, mut lines)
+    let code = 0u8
+    if out_dir.is_empty() {
+        let opened: Result<std.r#test.TempDir, std.sys.IoError> = try { std.r#test.TempDir.with_prefix("sang-proofs")? }
+        match move opened {
+            .Ok(td) => {
+                let dir = td.path().clone()
+                code = try {
+                    pf_file_proofs(world, grid, dir, mut lines)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8,
+                    sang.ReplayError.BadMagic | sang.ReplayError.Truncated | sang.ReplayError.BadLength { .. } | sang.ReplayError.Corrupt | sang.ReplayError.BadFormat { .. } => 2u8,
+                }
+                td.close_quiet()
+            },
+            .Err(_) => {
+                code = 1u8
+            },
+        }
+    } else {
+        code = try {
+            pf_file_proofs(world, grid, out_dir, mut lines)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+            sang.ReplayError.BadMagic | sang.ReplayError.Truncated | sang.ReplayError.BadLength { .. } | sang.ReplayError.Corrupt | sang.ReplayError.BadFormat { .. } => 2u8,
+        }
+    }
+    pf_finish(json, lines, code)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let json = false
+        let help = false
+        let bad = false
+        let out_dir: str = ""
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--json" {
+                json = true
+            } else if a == "--help" || a == "-h" {
+                help = true
+            } else if a == "--out" && i + 1u64 < args.len() {
+                out_dir = args[i + 1u64].clone()
+                i += 1u64
+            } else {
+                bad = true
+            }
+            i += 1u64
+        }
+        if help {
+            pf_out("usage: proofs [--json] [--out <dir>]\n")
+            return 0u8
+        }
+        if bad {
+            pf_out("usage: proofs [--json] [--out <dir>]\n")
+            return 2u8
+        }
+        return pf_run(json, out_dir)
+    }
+}
+
