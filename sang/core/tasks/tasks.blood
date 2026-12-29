@@ -1,0 +1,223 @@
+namespace sang.core.tasks
+
+// ============================================================================
+// sang.core.tasks — deterministic parallel tasks for bounded CPU passes.
+//
+// The package is a thin, deterministic layer over std.tasks (the caller
+// provides the std.tasks.Tasks service: std.tasks.PoolTasks in production,
+// std.tasks.Tasks.Deterministic in purity tests). It never owns threads and
+// has no FFI, GPU, audio, UI or filesystem dependency.
+//
+// A pass is split into explicit contiguous tickets (Chunk { index, lo, len })
+// of at most chunk_len elements. Tickets are claimed dynamically by the
+// std.tasks work-stealing scheduler, so a slow or parked worker does not pin
+// the remaining tickets. Every result is placed in ticket order, and ordered
+// reductions combine ticket partials in ticket order after all tickets
+// finish: the result is bit-for-bit identical to the sequential chunked path
+// (reduce_seq) for every worker count and every repeat.
+//
+// Blood 0.0.25 note: a parallel callback may not capture another closure
+// (worker_violation: generic captures must be Shareable). Every callback
+// below is therefore forwarded straight to a std.tasks combinator; a caller
+// writes its per-ticket work inline in the closure or calls a named helper
+// from it. This is why par_reduce takes a per-ticket partial callback plus a
+// sequential ordered combine instead of separate item fold / combine closures.
+//
+// Contracts:
+// - chunk_len == 0 fails TasksError.ZeroChunkLen, workers == 0 fails
+//   TasksError.ZeroWorkers, an out-of-range ticket fails
+//   TasksError.ChunkOutOfRange;
+// - parallel_chunks_into and reduce_seq allocate nothing in this package;
+//   parallel_chunks and par_reduce allocate one bounded result buffer
+//   (ticket count) inside std.tasks.for_n_bounded, and par_map allocates one
+//   result Vec (item count) inside std.tasks.par_map_dynamic;
+// - each ticket writes only its own slice or return value: no shared
+//   mutable state, no lock, no data race;
+// - parallel_chunks and par_reduce accept an explicit worker budget clamped
+//   to min(workers, tickets, MAX_WORKERS) inside std.tasks (1 runs inline);
+//   parallel_chunks_into and par_map use Tasks.width();
+// - a chunked float reduction is ordered by design: it matches reduce_seq
+//   bit-for-bit, not an arbitrary reassociated left fold.
+// ============================================================================
+
+/// Hard ceiling on concurrent workers, matching std.tasks (64 runs).
+pub const MAX_WORKERS: u64 = 64u64
+
+/// Every failure of the task layer is explicit and typed.
+@derive(Copy, Eq, Show)
+pub enum TasksError {
+    /// A chunk length of zero cannot partition a range.
+    ZeroChunkLen,
+    /// A worker budget of zero cannot run a pass.
+    ZeroWorkers,
+    /// A ticket index is outside the chunk plan.
+    ChunkOutOfRange,
+}
+
+/// One contiguous ticket: elements [lo, lo + len) of the caller's range.
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    /// Ticket index in 0..count, the deterministic result order.
+    pub index: u64
+    /// First element of the ticket in the caller's range.
+    pub lo: u64
+    /// Number of elements in the ticket (chunk_len except the last ticket).
+    pub len: u64
+}
+
+/// Fixed chunk layout: total elements, maximum ticket width and ticket count.
+@derive(Copy, Eq, Show)
+pub struct ChunkPlan {
+    pub total: u64
+    pub chunk_len: u64
+    pub count: u64
+}
+
+/// Builds a chunk plan for `total` elements of at most `chunk_len` each.
+/// An empty range has zero tickets. Fails ZeroChunkLen when chunk_len == 0.
+pub fn chunk_plan(total: u64, chunk_len: u64) -> ChunkPlan fails { TasksError } {
+    if chunk_len == 0u64 { fail .ZeroChunkLen }
+    let count = if total == 0u64 { 0u64 } else { (total - 1u64) / chunk_len + 1u64 }
+    ChunkPlan { total: total, chunk_len: chunk_len, count: count }
+}
+
+/// Returns the ticket at `index` of `plan`; fails ChunkOutOfRange past count.
+pub fn chunk_at(plan: ChunkPlan, index: u64) -> Chunk fails { TasksError } {
+    if index >= plan.count { fail .ChunkOutOfRange }
+    let lo = index * plan.chunk_len
+    let rem = plan.total - lo
+    let len = if rem < plan.chunk_len { rem } else { plan.chunk_len }
+    Chunk { index: index, lo: lo, len: len }
+}
+
+/// Non-failing ticket lookup for code inside a parallel callback, where
+/// failing helpers cannot be called. Requires index < plan.count (traps on a
+/// bug, never returns a partial ticket); callers usually pass a ticket index
+/// received from parallel_chunks, parallel_chunks_into or par_reduce.
+pub fn chunk_of(plan: ChunkPlan, index: u64) -> Chunk requires index < plan.count {
+    let lo = index * plan.chunk_len
+    let rem = plan.total - lo
+    let len = if rem < plan.chunk_len { rem } else { plan.chunk_len }
+    Chunk { index: index, lo: lo, len: len }
+}
+
+/// Runs `ticket_work(ticket)` once per ticket of a `total` / `chunk_len`
+/// plan using at most `workers` concurrent workers, and returns one result
+/// per ticket in ticket order. Tickets are claimed dynamically by
+/// std.tasks.for_n_bounded (worker budget clamped to min(workers, tickets,
+/// MAX_WORKERS); workers == 1 runs inline). Allocates one result Vec of
+/// ticket count entries inside std.tasks. Inside the callback, use
+/// chunk_of(plan, ticket) for the contiguous (lo, len) span.
+pub fn parallel_chunks<T: std.Portable>(
+    total: u64,
+    chunk_len: u64,
+    workers: u64,
+    ticket_work: |u64| -> T from {},
+) -> Vec<T> needs { std.tasks.Tasks } fails { TasksError } {
+    let plan = chunk_plan(total, chunk_len)?
+    if workers == 0u64 { fail .ZeroWorkers }
+    if plan.count == 0u64 { return [] }
+    let out: Vec<T> = std.tasks.for_n_bounded<T>(plan.count, workers, ticket_work)
+    out
+}
+
+/// Zero-allocation ticket dispatch into a caller-provided mutable buffer:
+/// `out` is partitioned by `chunk_len`, every ticket gets its index and its
+/// own disjoint sub-slice (lo = ticket * chunk_len, len = slice.len()).
+/// Forwards straight to std.tasks.par_for_chunks_mut, which claims tickets
+/// dynamically across min(tickets, Tasks.width()) workers and visits every
+/// ticket even if the enclosing scope is cancelled. Fails ZeroChunkLen when
+/// chunk_len == 0; an empty out does nothing.
+pub fn parallel_chunks_into<T: std.Portable>(
+    mut out: [T],
+    chunk_len: u64,
+    ticket_work: |u64, mut [T]| -> () from {},
+) -> () needs { std.tasks.Tasks } fails { TasksError } {
+    if chunk_len == 0u64 { fail .ZeroChunkLen }
+    if out.len() == 0u64 { return }
+    std.tasks.par_for_chunks_mut<T>(mut out, chunk_len, ticket_work)
+}
+
+/// Maps `items` into a new Vec in item order using std.tasks.par_map_dynamic
+/// with tiles of `chunk_len` elements claimed dynamically (work stealing).
+/// Uses Tasks.width() workers and allocates one result Vec of items.len
+/// inside std.tasks. Fails ZeroChunkLen when chunk_len == 0; an empty items
+/// slice returns [].
+pub fn par_map<T: std.Shareable, U: std.Portable>(
+    items: [T],
+    chunk_len: u64,
+    map: |T| -> U from {},
+) -> Vec<U> needs { std.tasks.Tasks } fails { TasksError } {
+    let plan = chunk_plan(items.len(), chunk_len)?
+    if plan.count == 0u64 { return [] }
+    std.tasks.par_map_dynamic<T, U>(items, chunk_len, map)
+}
+
+/// Ordered two-level reduction over a `total` / `chunk_len` ticket plan:
+/// `ticket_partial(ticket)` computes the partial accumulator of one ticket
+/// in parallel (at most `workers` concurrent workers, tickets claimed
+/// dynamically in ticket order), then `combine` folds the partials
+/// sequentially in ticket order starting from `identity`. The operation
+/// order is exactly reduce_seq, so results are bit-for-bit identical across
+/// worker counts and repeats. Allocates one Vec<U> of ticket count entries
+/// inside std.tasks.for_n_bounded; an empty plan returns identity.clone().
+pub fn par_reduce<U: std.Clone + std.Shareable + std.Portable>(
+    total: u64,
+    chunk_len: u64,
+    workers: u64,
+    identity: U,
+    ticket_partial: |u64| -> U from {},
+    combine: |U, U| -> U,
+) -> U needs { std.tasks.Tasks } fails { TasksError } {
+    let plan = chunk_plan(total, chunk_len)?
+    if workers == 0u64 { fail .ZeroWorkers }
+    if plan.count == 0u64 { return identity.clone() }
+    let partials: Vec<U> = std.tasks.for_n_bounded<U>(plan.count, workers, ticket_partial)
+    combine_ordered(partials.view_of(), identity, combine)
+}
+
+/// Sequential chunked reference for par_reduce: computes the same per-ticket
+/// partials with the same ticket_partial callback and folds them in ticket
+/// order with the same combine operation on the calling thread, with no
+/// Tasks service and no allocation in this package. The parallel function
+/// must return the exact same bits.
+pub fn reduce_seq<U: std.Clone>(
+    total: u64,
+    chunk_len: u64,
+    identity: U,
+    ticket_partial: |u64| -> U,
+    combine: |U, U| -> U,
+) -> U fails { TasksError } {
+    let plan = chunk_plan(total, chunk_len)?
+    if plan.count == 0u64 { return identity.clone() }
+    let acc = identity.clone()
+    let c = 0u64
+    while c < plan.count {
+        let p = ticket_partial(c)
+        let next = combine(acc, p)
+        acc = next
+        c += 1u64
+    }
+    acc
+}
+
+/// Folds already computed ticket partials in slice order with `combine`
+/// starting from `identity` (the exact sequential combine step of
+/// par_reduce). Use it after parallel_chunks_into filled a caller-provided
+/// scratch buffer of ticket partials for a zero-allocation ordered reduction;
+/// an empty slice returns identity.clone().
+pub fn combine_ordered<U: std.Clone>(
+    partials: [U],
+    identity: U,
+    combine: |U, U| -> U,
+) -> U {
+    let acc = identity.clone()
+    let c = 0u64
+    while c < partials.len() {
+        let p = partials[c].clone()
+        let next = combine(acc, p)
+        acc = next
+        c += 1u64
+    }
+    acc
+}

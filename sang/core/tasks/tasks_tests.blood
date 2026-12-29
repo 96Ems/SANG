@@ -1,0 +1,416 @@
+namespace sang.core.tasks
+
+// Tests of sang.core.tasks: deterministic chunk/ticket planning, worker-count
+// and service (Deterministic / PoolTasks) invariance, ordered float and hash
+// reductions, zero-allocation caller-buffer fills, variable load, parked
+// workers, and typed refusals.
+
+priv const HASH_SEED: u64 = 14695981039346656037u64
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn make_u64_items(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        v.push(mix64(i))
+        i += 1u64
+    }
+    v
+}
+
+priv fn make_f32_items(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let r = (mix64(i + 77u64) >> 40u64).to_f32() / 16777216.0f32
+        let mag = if (i % 17u64) == 0u64 { 1.0e4f32 } else { 1.0f32 }
+        v.push((r - 0.5f32) * mag)
+        i += 1u64
+    }
+    v
+}
+
+priv fn hash_chunk(items: [u64], c: Chunk, seed: u64) -> u64 {
+    let h = seed
+    let i = 0u64
+    while i < c.len {
+        h = mix64(h ^ items[c.lo + i])
+        i += 1u64
+    }
+    h
+}
+
+priv fn hash_slice(xs: [u64]) -> u64 {
+    hash_chunk(xs, Chunk { index: 0u64, lo: 0u64, len: xs.len() }, HASH_SEED)
+}
+
+priv fn ticket_hash(items: [u64], plan: ChunkPlan, ticket: u64) -> u64 {
+    hash_chunk(items, chunk_of(plan, ticket), HASH_SEED)
+}
+
+@overflow(wrap)
+priv fn combine_hash(a: u64, b: u64) -> u64 {
+    mix64(a ^ (b + 0x517cc1b727220a95u64))
+}
+
+priv fn sum_chunk_f32(items: [f32], c: Chunk, seed: f32) -> f32 {
+    let acc = seed
+    let i = 0u64
+    while i < c.len {
+        acc = acc + items[c.lo + i]
+        i += 1u64
+    }
+    acc
+}
+
+priv fn suite_u64_hash() -> bool needs { std.tasks.Tasks } fails { TasksError } {
+    let n = 10_000u64
+    let items_v = make_u64_items(n)
+    let iv: [u64] = items_v.view_of()
+
+    // par_map: every tile size and both schedulers give the sequential vector.
+    let mapped_seq: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { mapped_seq.push(mix64(iv[i])) }
+    let seq_hash = hash_slice(mapped_seq.view_of())
+    for cl in [1u64, 7u64, 64u64, 1000u64, 20_000u64] {
+        let mapped: Vec<u64> = par_map(iv, cl, |x: u64| -> u64 { mix64(x) })?
+        assert mapped.len() == n
+        assert hash_slice(mapped.view_of()) == seq_hash
+        let i = 0u64
+        while i < n {
+            assert mapped[i] == mapped_seq[i]
+            i += 1u64
+        }
+    }
+
+    // parallel_chunks: ticket results in ticket order, identical across workers.
+    let plan = chunk_plan(n, 64u64)?
+    let seq_tickets: Vec<u64> = Vec.with_capacity(plan.count)
+    let t = 0u64
+    while t < plan.count {
+        seq_tickets.push(ticket_hash(iv, plan, t))
+        t += 1u64
+    }
+    for workers in [1u64, 2u64, 4u64, 8u64] {
+        let got: Vec<u64> = parallel_chunks(n, 64u64, workers, |ticket: u64| -> u64 {
+            ticket_hash(iv, plan, ticket)
+        })?
+        assert got.len() == plan.count
+        assert hash_slice(got.view_of()) == hash_slice(seq_tickets.view_of())
+        let k = 0u64
+        while k < plan.count {
+            assert got[k] == seq_tickets[k]
+            k += 1u64
+        }
+    }
+
+    // par_reduce: ordered combine bit-identical to the sequential chunked reference.
+    for cl in [1u64, 7u64, 64u64, 1000u64, 20_000u64] {
+        let p = chunk_plan(n, cl)?
+        let seq_ref = HASH_SEED
+        let c = 0u64
+        while c < p.count {
+            seq_ref = combine_hash(seq_ref, ticket_hash(iv, p, c))
+            c += 1u64
+        }
+        let seq = reduce_seq(n, cl, HASH_SEED,
+            |ticket: u64| -> u64 { ticket_hash(iv, p, ticket) },
+            |a: u64, b: u64| -> u64 { combine_hash(a, b) })?
+        assert seq == seq_ref
+        for workers in [1u64, 2u64, 4u64, 8u64] {
+            let par = par_reduce(n, cl, workers, HASH_SEED,
+                |ticket: u64| -> u64 { ticket_hash(iv, p, ticket) },
+                |a: u64, b: u64| -> u64 { combine_hash(a, b) })?
+            assert par == seq_ref
+            let par2 = par_reduce(n, cl, workers, HASH_SEED,
+                |ticket: u64| -> u64 { ticket_hash(iv, p, ticket) },
+                |a: u64, b: u64| -> u64 { combine_hash(a, b) })?
+            assert par2 == par
+        }
+    }
+    true
+}
+
+priv fn suite_f32() -> bool needs { std.tasks.Tasks } fails { TasksError } {
+    let n = 10_000u64
+    let items_v = make_f32_items(n)
+    let iv: [f32] = items_v.view_of()
+    for cl in [7u64, 64u64, 1000u64] {
+        let p = chunk_plan(n, cl)?
+        let seq = reduce_seq(n, cl, 0.0f32,
+            |ticket: u64| -> f32 { sum_chunk_f32(iv, chunk_of(p, ticket), 0.0f32) },
+            |a: f32, b: f32| -> f32 { a + b })?
+        let bits = seq.to_bits()
+        for workers in [1u64, 2u64, 4u64, 8u64] {
+            let par = par_reduce(n, cl, workers, 0.0f32,
+                |ticket: u64| -> f32 { sum_chunk_f32(iv, chunk_of(p, ticket), 0.0f32) },
+                |a: f32, b: f32| -> f32 { a + b })?
+            assert par.to_bits() == bits
+        }
+        let r1 = par_reduce(n, cl, 4u64, 0.0f32,
+            |ticket: u64| -> f32 { sum_chunk_f32(iv, chunk_of(p, ticket), 0.0f32) },
+            |a: f32, b: f32| -> f32 { a + b })?
+        let r2 = par_reduce(n, cl, 4u64, 0.0f32,
+            |ticket: u64| -> f32 { sum_chunk_f32(iv, chunk_of(p, ticket), 0.0f32) },
+            |a: f32, b: f32| -> f32 { a + b })?
+        assert r1.to_bits() == r2.to_bits() && r1.to_bits() == bits
+    }
+
+    // Ordered chunk semantics are deliberate: chunked sum differs from a naive
+    // running left fold when rounding loses small terms, while matching reduce_seq.
+    let crafted_v: Vec<f32> = [100000000.0f32, 1.0f32, -100000000.0f32, 1.0f32]
+    let cv: [f32] = crafted_v.view_of()
+    let cp = chunk_plan(4u64, 2u64)?
+    let ordered = par_reduce(4u64, 2u64, 4u64, 0.0f32,
+        |ticket: u64| -> f32 { sum_chunk_f32(cv, chunk_of(cp, ticket), 0.0f32) },
+        |a: f32, b: f32| -> f32 { a + b })?
+    let ordered_seq = reduce_seq(4u64, 2u64, 0.0f32,
+        |ticket: u64| -> f32 { sum_chunk_f32(cv, chunk_of(cp, ticket), 0.0f32) },
+        |a: f32, b: f32| -> f32 { a + b })?
+    assert ordered.to_bits() == ordered_seq.to_bits()
+    assert ordered.to_bits() == 0.0f32.to_bits()
+    let naive = sum_chunk_f32(cv, Chunk { index: 0u64, lo: 0u64, len: 4u64 }, 0.0f32)
+    assert naive.to_bits() == 1.0f32.to_bits()
+    assert naive.to_bits() != ordered.to_bits()
+    true
+}
+
+priv fn suite_chunks_into() -> bool needs { std.tasks.Tasks } fails { TasksError } {
+    let n = 10_000u64
+    let items_v = make_u64_items(n)
+    let iv: [u64] = items_v.view_of()
+    for cl in [1u64, 13u64, 333u64, 10_000u64] {
+        let plan = chunk_plan(n, cl)?
+        let out_v: Vec<u64> = Vec.filled(n, 0u64)
+        let out_s: [u64] = out_v.slice_mut(0u64, n)
+        parallel_chunks_into<u64>(mut out_s, cl, |ticket: u64, mut slice: [u64]| -> () {
+            let c = chunk_of(plan, ticket)
+            let j = 0u64
+            while j < slice.len() {
+                slice[j] = mix64(iv[c.lo + j] ^ ticket)
+                j += 1u64
+            }
+        })?
+        let i = 0u64
+        while i < n {
+            assert out_v[i] == mix64(iv[i] ^ (i / cl))
+            i += 1u64
+        }
+    }
+
+    // Zero-allocation ordered reduction into caller scratch: parallel_chunks_into
+    // fills one partial per ticket, combine_ordered folds them in ticket order.
+    let cl = 97u64
+    let plan = chunk_plan(n, cl)?
+    let scratch_v: Vec<u64> = Vec.filled(plan.count, 0u64)
+    let scratch_s: [u64] = scratch_v.slice_mut(0u64, plan.count)
+    parallel_chunks_into<u64>(mut scratch_s, 1u64, |ticket: u64, mut slot: [u64]| -> () {
+        slot[0] = ticket_hash(iv, plan, ticket)
+    })?
+    let combined = combine_ordered(scratch_v.view_of(), HASH_SEED,
+        |a: u64, b: u64| -> u64 { combine_hash(a, b) })
+    let direct = par_reduce(n, cl, 4u64, HASH_SEED,
+        |ticket: u64| -> u64 { ticket_hash(iv, plan, ticket) },
+        |a: u64, b: u64| -> u64 { combine_hash(a, b) })?
+    assert combined == direct
+    assert combine_ordered([], HASH_SEED, |a: u64, b: u64| -> u64 { combine_hash(a, b) }) == HASH_SEED
+    true
+}
+
+priv fn suite_variable_load() -> bool needs { std.tasks.Tasks } fails { TasksError } {
+    let n = 50_000u64
+    let items_v = make_u64_items(n)
+    let iv: [u64] = items_v.view_of()
+    let plan = chunk_plan(n, 3125u64)? // 16 tickets with very different costs
+    let seq_ref = HASH_SEED
+    let c = 0u64
+    while c < plan.count {
+        seq_ref = combine_hash(seq_ref, variable_ticket(iv, plan, c))
+        c += 1u64
+    }
+    for workers in [1u64, 2u64, 4u64, 8u64] {
+        let par = par_reduce(n, 3125u64, workers, HASH_SEED,
+            |ticket: u64| -> u64 { variable_ticket(iv, plan, ticket) },
+            |a: u64, b: u64| -> u64 { combine_hash(a, b) })?
+        assert par == seq_ref
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn variable_ticket(items: [u64], plan: ChunkPlan, ticket: u64) -> u64 {
+    let spins = if ticket == 0u64 { 200_000u64 } else { 1u64 + ticket * 3u64 }
+    let x = ticket
+    let i = 0u64
+    while i < spins {
+        x = mix64(x + i)
+        i += 1u64
+    }
+    combine_hash(x, ticket_hash(items, plan, ticket))
+}
+
+priv fn err_plan(total: u64, chunk_len: u64) -> u8 {
+    try {
+        let _ = chunk_plan(total, chunk_len)?
+        0u8
+    } catch {
+        TasksError.ZeroChunkLen => 1u8,
+        TasksError.ZeroWorkers => 2u8,
+        TasksError.ChunkOutOfRange => 3u8,
+    }
+}
+
+test "tasks: plans, errors and edge cases" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = chunk_plan(10u64, 4u64)?
+        assert p.total == 10u64 && p.chunk_len == 4u64 && p.count == 3u64
+        let c0 = chunk_at(p, 0u64)?
+        let c1 = chunk_at(p, 1u64)?
+        let c2 = chunk_at(p, 2u64)?
+        assert c0.index == 0u64 && c0.lo == 0u64 && c0.len == 4u64
+        assert c1.index == 1u64 && c1.lo == 4u64 && c1.len == 4u64
+        assert c2.index == 2u64 && c2.lo == 8u64 && c2.len == 2u64
+        assert chunk_of(p, 2u64) == c2
+        assert chunk_plan(0u64, 4u64)?.count == 0u64
+        assert chunk_plan(3u64, 100u64)?.count == 1u64
+        assert chunk_plan(8u64, 4u64)?.count == 2u64
+        assert MAX_WORKERS == 64u64
+
+        assert err_plan(4u64, 0u64) == 1u8
+        let bad_ticket = try {
+            let _ = chunk_at(p, 3u64)?
+            0u8
+        } catch {
+            TasksError.ChunkOutOfRange => 1u8,
+            TasksError.ZeroChunkLen => 2u8,
+            TasksError.ZeroWorkers => 3u8,
+        }
+        assert bad_ticket == 1u8
+        let pc_zero_len = try {
+            let _ = parallel_chunks<u64>(4u64, 0u64, 4u64, |t: u64| -> u64 { t })?
+            0u8
+        } catch {
+            TasksError.ZeroChunkLen => 1u8,
+            TasksError.ZeroWorkers => 2u8,
+            TasksError.ChunkOutOfRange => 3u8,
+        }
+        assert pc_zero_len == 1u8
+        let pc_zero_workers = try {
+            let _ = parallel_chunks<u64>(4u64, 2u64, 0u64, |t: u64| -> u64 { t })?
+            0u8
+        } catch {
+            TasksError.ZeroChunkLen => 1u8,
+            TasksError.ZeroWorkers => 2u8,
+            TasksError.ChunkOutOfRange => 3u8,
+        }
+        assert pc_zero_workers == 2u8
+        let pc_empty_zero_workers = try {
+            let _ = parallel_chunks<u64>(0u64, 2u64, 0u64, |t: u64| -> u64 { t })?
+            0u8
+        } catch {
+            TasksError.ZeroChunkLen => 1u8,
+            TasksError.ZeroWorkers => 2u8,
+            TasksError.ChunkOutOfRange => 3u8,
+        }
+        assert pc_empty_zero_workers == 2u8
+        let two_v: Vec<u64> = [1u64, 2u64]
+        let map_zero_len = try {
+            let _ = par_map<u64, u64>(two_v.view_of(), 0u64, |x: u64| -> u64 { x })?
+            0u8
+        } catch {
+            TasksError.ZeroChunkLen => 1u8,
+            TasksError.ZeroWorkers => 2u8,
+            TasksError.ChunkOutOfRange => 3u8,
+        }
+        assert map_zero_len == 1u8
+        let red_zero_workers = try {
+            let _ = par_reduce<u64>(4u64, 2u64, 0u64, 0u64, |t: u64| -> u64 { t }, |a: u64, b: u64| -> u64 { a + b })?
+            0u8
+        } catch {
+            TasksError.ZeroChunkLen => 1u8,
+            TasksError.ZeroWorkers => 2u8,
+            TasksError.ChunkOutOfRange => 3u8,
+        }
+        assert red_zero_workers == 2u8
+        let seq_zero_len = try {
+            let _ = reduce_seq<u64>(4u64, 0u64, 0u64, |t: u64| -> u64 { t }, |a: u64, b: u64| -> u64 { a + b })?
+            0u8
+        } catch {
+            TasksError.ZeroChunkLen => 1u8,
+            TasksError.ZeroWorkers => 2u8,
+            TasksError.ChunkOutOfRange => 3u8,
+        }
+        assert seq_zero_len == 1u8
+
+        // Empty and single element paths.
+        let empty_u: Vec<u64> = []
+        let empty_chunks: Vec<u64> = parallel_chunks<u64>(0u64, 4u64, 4u64, |t: u64| -> u64 { t })?
+        assert empty_chunks.len() == 0u64
+        let empty_map: Vec<u64> = par_map<u64, u64>(empty_u.view_of(), 4u64, |x: u64| -> u64 { x })?
+        assert empty_map.len() == 0u64
+        let empty_out_v: Vec<u64> = Vec.with_capacity(0u64)
+        let empty_out_s: [u64] = empty_out_v.slice_mut(0u64, 0u64)
+        parallel_chunks_into<u64>(mut empty_out_s, 4u64, |_t: u64, mut _s: [u64]| -> () { () })?;
+        assert par_reduce(0u64, 4u64, 4u64, 7u64, |t: u64| -> u64 { t }, |a: u64, b: u64| -> u64 { a + b })? == 7u64
+        assert reduce_seq(0u64, 4u64, 7u64, |t: u64| -> u64 { t }, |a: u64, b: u64| -> u64 { a + b })? == 7u64
+        assert combine_ordered([], 7u64, |a: u64, b: u64| -> u64 { a + b }) == 7u64
+
+        let one_v: Vec<u64> = [42u64]
+        let one_chunks: Vec<u64> = parallel_chunks<u64>(1u64, 8u64, 4u64, |t: u64| -> u64 { t + 10u64 })?
+        assert one_chunks.len() == 1u64 && one_chunks[0] == 10u64
+        let one_map: Vec<u64> = par_map<u64, u64>(one_v.view_of(), 8u64, |x: u64| -> u64 { x * 2u64 })?
+        assert one_map.len() == 1u64 && one_map[0] == 84u64
+        let one_out_v: Vec<u64> = Vec.filled(1u64, 0u64)
+        let one_out_s: [u64] = one_out_v.slice_mut(0u64, 1u64)
+        let one_plan = chunk_plan(1u64, 8u64)?
+        parallel_chunks_into<u64>(mut one_out_s, 8u64, |t: u64, mut s: [u64]| -> () {
+            let c = chunk_of(one_plan, t)
+            s[0] = c.lo + c.len + 98u64
+        })?;
+        assert one_out_v[0] == 99u64
+        let one_plan2 = chunk_plan(1u64, 8u64)?
+        let one_red = par_reduce(1u64, 8u64, 4u64, 5u64,
+            |t: u64| -> u64 { chunk_of(one_plan2, t).len },
+            |a: u64, b: u64| -> u64 { a + b })?
+        assert one_red == 6u64
+    }
+}
+
+test "tasks: 10 000 elements, hash/map/reduce bit-identical under PoolTasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert suite_u64_hash()?
+        assert suite_f32()?
+        assert suite_chunks_into()?
+        assert suite_variable_load()?
+    }
+}
+
+
+test "tasks: parked worker does not block other tickets under PoolTasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let flag = std.sync.WaitFlag.new()
+        defer flag.close()
+        let res: Vec<u64> = parallel_chunks(32u64, 1u64, 2u64, |ticket: u64| -> u64 {
+            if ticket == 0u64 {
+                let ok = flag.wait_timeout(3_000_000_000u64)
+                return if ok { 100u64 } else { 0u64 }
+            }
+            if ticket == 1u64 { flag.notify_all() }
+            ticket + 1u64
+        })?
+        assert res[0u64] == 100u64
+        let i = 1u64
+        while i < 32u64 {
+            assert res[i] == i + 1u64
+            i += 1u64
+        }
+    }
+}

@@ -1,0 +1,444 @@
+/// SANG — deterministic parallel tasks probe: bounded CPU pass (sum and
+/// map of a trigonometric kernel over 1 000 000 elements) comparing the
+/// sequential chunked path with par_reduce under 1, 2 and 4 workers, plus
+/// par_map parity and bit-for-bit hash checks.
+///
+/// Build and run from the repository root:
+///   ./scripts/blood build tasks_probe.main --release -o out/tasks_probe
+///   env -u LD_LIBRARY_PATH ./out/tasks_probe [--n N] [--chunk C] [--repeats R] [--json] [--deterministic]
+///
+/// Exit codes: 0 all checks pass, 4 a parity check failed, 2 usage error,
+/// 1 task/runtime error. --json prints one JSON object on stdout.
+/// --deterministic runs the same probe under std.tasks.Tasks.Deterministic
+/// (inline forks) to prove the result does not depend on the scheduler.
+namespace tasks_probe
+
+const DEFAULT_N: u64 = 1_000_000u64
+const DEFAULT_CHUNK: u64 = 8192u64
+const DEFAULT_REPEATS: u64 = 5u64
+const SEED: u64 = 20261229u64
+const FNV_OFFSET: u64 = 14695981039346656037u64
+
+@derive(Copy)
+priv struct Opts {
+    pub n: u64
+    pub chunk_len: u64
+    pub repeats: u64
+    pub json: bool
+    pub help: bool
+    pub deterministic: bool
+}
+
+@derive(Copy)
+priv struct Meas {
+    pub p50_ns: u64
+    pub p95_ns: u64
+    pub bits: u32
+    pub repeat_equal: bool
+}
+
+@derive(Copy)
+struct WorkerRow {
+    workers: u64
+    sum_bits: u32
+    bits_equal: bool
+    repeat_equal: bool
+    p50_ns: u64
+    p95_ns: u64
+}
+
+@derive(Copy)
+priv struct MapCheck {
+    equal: bool
+    hash_seq: u64
+    hash_par: u64
+    hash_equal: bool
+}
+
+priv struct ProbeReport {
+    n: u64
+    chunk_len: u64
+    tickets: u64
+    repeats: u64
+    tasks_width: u64
+    load: str
+    mapped_equal: bool
+    hash_seq: u64
+    hash_par: u64
+    seq_sum_bits: u32
+    seq_repeat_equal: bool
+    seq_p50_ns: u64
+    seq_p95_ns: u64
+    rows: Vec<WorkerRow>
+    ok: bool
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn make_input(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let r = (mix64(i + SEED) >> 40u64).to_f32() / 16777216.0f32
+        v.push(0.25f32 + r * 1.5f32)
+        i += 1u64
+    }
+    v
+}
+
+priv fn kernel(x: f32) -> f32 {
+    let a = x * 12.9898f32
+    let b = x * 4.1414f32
+    std.f32.sin(a) * std.f32.cos(b) + std.f32.sqrt(1.0f32 + x * x) / (1.5f32 + x * x)
+}
+
+priv fn sum_chunk(input: [f32], c: sang.core.tasks.Chunk, identity: f32) -> f32 {
+    let acc = identity
+    let i = 0u64
+    while i < c.len {
+        acc = acc + kernel(input[c.lo + i])
+        i += 1u64
+    }
+    acc
+}
+
+priv fn hash_f32_values(v: [f32]) -> u64 {
+    let h = FNV_OFFSET
+    let i = 0u64
+    while i < v.len() {
+        h = mix64(h ^ v[i].to_bits().to_u64())
+        i += 1u64
+    }
+    h
+}
+
+priv fn percentiles(mut samples: Vec<u64>) -> (u64, u64) {
+    samples.sort()
+    if samples.len() == 0u64 { return (0u64, 0u64) }
+    let last = samples.len() - 1u64
+    let p50i = last / 2u64
+    let p95raw = (samples.len() * 95u64 + 99u64) / 100u64
+    let p95i = if p95raw == 0u64 { 0u64 } else { p95raw - 1u64 }
+    let p95 = if p95i > last { last } else { p95i }
+    (samples[p50i], samples[p95])
+}
+
+priv fn measure_seq(input: [f32], plan: sang.core.tasks.ChunkPlan, chunk_len: u64, repeats: u64) -> Meas
+    needs { std.sys.Clock } fails { sang.core.tasks.TasksError }
+{
+    let samples: Vec<u64> = Vec.with_capacity(repeats)
+    let first_bits = 0u32
+    let same = true
+    let r = 0u64
+    while r < repeats {
+        let t0 = std.sys.Clock.now()
+        let s = sang.core.tasks.reduce_seq(input.len(), chunk_len, 0.0f32,
+            |ticket: u64| -> f32 { sum_chunk(input, sang.core.tasks.chunk_of(plan, ticket), 0.0f32) },
+            |a: f32, b: f32| -> f32 { a + b })?
+        let t1 = std.sys.Clock.now()
+        if r == 0u64 {
+            first_bits = s.to_bits()
+        } else if s.to_bits() != first_bits {
+            same = false
+        }
+        samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        r += 1u64
+    }
+    let pct = percentiles(mut samples)
+    Meas { p50_ns: pct.0, p95_ns: pct.1, bits: first_bits, repeat_equal: same }
+}
+
+priv fn measure_par(input: [f32], plan: sang.core.tasks.ChunkPlan, chunk_len: u64, workers: u64, repeats: u64) -> Meas
+    needs { std.sys.Clock, std.tasks.Tasks } fails { sang.core.tasks.TasksError }
+{
+    let samples: Vec<u64> = Vec.with_capacity(repeats)
+    let first_bits = 0u32
+    let same = true
+    let r = 0u64
+    while r < repeats {
+        let t0 = std.sys.Clock.now()
+        let s = sang.core.tasks.par_reduce(input.len(), chunk_len, workers, 0.0f32,
+            |ticket: u64| -> f32 { sum_chunk(input, sang.core.tasks.chunk_of(plan, ticket), 0.0f32) },
+            |a: f32, b: f32| -> f32 { a + b })?
+        let t1 = std.sys.Clock.now()
+        if r == 0u64 {
+            first_bits = s.to_bits()
+        } else if s.to_bits() != first_bits {
+            same = false
+        }
+        samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        r += 1u64
+    }
+    let pct = percentiles(mut samples)
+    Meas { p50_ns: pct.0, p95_ns: pct.1, bits: first_bits, repeat_equal: same }
+}
+
+priv fn verify_map(input: [f32], tile: u64) -> MapCheck needs { std.tasks.Tasks } fails { sang.core.tasks.TasksError } {
+    let n = input.len()
+    let seq_v: Vec<f32> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        seq_v.push(kernel(input[i]))
+        i += 1u64
+    }
+    let par_v: Vec<f32> = sang.core.tasks.par_map(input, tile, |x: f32| -> f32 { kernel(x) })?
+    let equal = seq_v.len() == par_v.len()
+    if equal {
+        let j = 0u64
+        while j < n {
+            if seq_v[j].to_bits() != par_v[j].to_bits() {
+                equal = false
+                break
+            }
+            j += 1u64
+        }
+    }
+    let hs = hash_f32_values(seq_v.view_of())
+    let hp = hash_f32_values(par_v.view_of())
+    MapCheck { equal: equal, hash_seq: hs, hash_par: hp, hash_equal: hs == hp }
+}
+
+priv fn loadavg_text() -> str needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.read_text("/proc/loadavg")?
+        s.trim().clone()
+    } catch {
+        std.sys.IoError { .. } => "unavailable",
+        std.Malformed { .. } => "unavailable",
+    }
+}
+
+priv fn probe_compute(o: Opts) -> ProbeReport
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { sang.core.tasks.TasksError }
+{
+    let input_v = make_input(o.n)
+    let input: [f32] = input_v.view_of()
+    let plan = sang.core.tasks.chunk_plan(o.n, o.chunk_len)?
+    let mc = verify_map(input, o.chunk_len)?
+    let load = loadavg_text()
+    // One untimed warmup of each path.
+    let _ = sang.core.tasks.reduce_seq(o.n, o.chunk_len, 0.0f32,
+        |ticket: u64| -> f32 { sum_chunk(input, sang.core.tasks.chunk_of(plan, ticket), 0.0f32) },
+        |a: f32, b: f32| -> f32 { a + b })?
+    let _ = sang.core.tasks.par_reduce(o.n, o.chunk_len, 4u64, 0.0f32,
+        |ticket: u64| -> f32 { sum_chunk(input, sang.core.tasks.chunk_of(plan, ticket), 0.0f32) },
+        |a: f32, b: f32| -> f32 { a + b })?
+    let seq = measure_seq(input, plan, o.chunk_len, o.repeats)?
+    let rows: Vec<WorkerRow> = Vec.with_capacity(3u64)
+    let ok = mc.equal && mc.hash_equal && seq.repeat_equal
+    for workers in [1u64, 2u64, 4u64] {
+        let m = measure_par(input, plan, o.chunk_len, workers, o.repeats)?
+        let eq = m.bits == seq.bits
+        if !eq || !m.repeat_equal { ok = false }
+        rows.push(WorkerRow {
+            workers: workers,
+            sum_bits: m.bits,
+            bits_equal: eq,
+            repeat_equal: m.repeat_equal,
+            p50_ns: m.p50_ns,
+            p95_ns: m.p95_ns,
+        })
+    }
+    ProbeReport {
+        n: o.n,
+        chunk_len: o.chunk_len,
+        tickets: plan.count,
+        repeats: o.repeats,
+        tasks_width: std.tasks.Tasks.width(),
+        load: load,
+        mapped_equal: mc.equal,
+        hash_seq: mc.hash_seq,
+        hash_par: mc.hash_par,
+        seq_sum_bits: seq.bits,
+        seq_repeat_equal: seq.repeat_equal,
+        seq_p50_ns: seq.p50_ns,
+        seq_p95_ns: seq.p95_ns,
+        rows: move rows,
+        ok: ok,
+    }
+}
+
+priv fn probe_yes(b: bool) -> str {
+    if b { "yes" } else { "no" }
+}
+
+priv fn probe_json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn probe_json_quote(text: str) -> str {
+    let out = "\""
+    out.push(text)
+    out.push("\"")
+    out
+}
+
+priv fn probe_report_json(r: ProbeReport) -> str {
+    let j = "{"
+    j.push("\"schema_version\": 1, ")
+    j.push("\"n\": ${r.n}, ")
+    j.push("\"chunk_len\": ${r.chunk_len}, ")
+    j.push("\"tickets\": ${r.tickets}, ")
+    j.push("\"repeats\": ${r.repeats}, ")
+    j.push("\"tasks_width\": ${r.tasks_width}, ")
+    j.push("\"load\": ")
+    j.push(probe_json_quote(r.load))
+    j.push(", ")
+    j.push("\"mapped_equal\": ${probe_json_bool(r.mapped_equal)}, ")
+    j.push("\"hash_seq\": ${r.hash_seq}, ")
+    j.push("\"hash_par\": ${r.hash_par}, ")
+    j.push("\"hash_equal\": ${probe_json_bool(r.hash_seq == r.hash_par)}, ")
+    j.push("\"ok\": ${probe_json_bool(r.ok)}, ")
+    j.push("\"sequential\": {\"sum_bits\": ${r.seq_sum_bits}, \"repeat_equal\": ${probe_json_bool(r.seq_repeat_equal)}, \"p50_ns\": ${r.seq_p50_ns}, \"p95_ns\": ${r.seq_p95_ns}}, ")
+    j.push("\"workers\": [")
+    let i = 0u64
+    while i < r.rows.len() {
+        let row = r.rows[i]
+        if i > 0u64 { j.push(", ") }
+        j.push("{\"workers\": ${row.workers}, \"sum_bits\": ${row.sum_bits}, \"bits_equal\": ${probe_json_bool(row.bits_equal)}, \"repeat_equal\": ${probe_json_bool(row.repeat_equal)}, \"p50_ns\": ${row.p50_ns}, \"p95_ns\": ${row.p95_ns}}")
+        i += 1u64
+    }
+    j.push("], ")
+    j.push("\"limits\": [\"timings depend on machine load\", \"small inputs can be slower than sequential\", \"chunked float sums are ordered by chunk, not a naive left fold\"]}")
+    j
+}
+
+priv fn probe_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+}
+
+priv fn probe_report_human(r: ProbeReport) needs { std.sys.Stdio } {
+    probe_out("tasks_probe: n=${r.n} chunk_len=${r.chunk_len} tickets=${r.tickets} repeats=${r.repeats} tasks_width=${r.tasks_width} load=${r.load}\n")
+    probe_out("map: bit_equal=${probe_yes(r.mapped_equal)} hash_equal=${probe_yes(r.hash_seq == r.hash_par)} hash_seq=${r.hash_seq} hash_par=${r.hash_par}\n")
+    probe_out("sequential: sum_bits=${r.seq_sum_bits} repeat_equal=${probe_yes(r.seq_repeat_equal)} p50=${r.seq_p50_ns}ns p95=${r.seq_p95_ns}ns\n")
+    let i = 0u64
+    while i < r.rows.len() {
+        let row = r.rows[i]
+        probe_out("workers=${row.workers}: sum_bits=${row.sum_bits} bits_equal=${probe_yes(row.bits_equal)} repeat_equal=${probe_yes(row.repeat_equal)} p50=${row.p50_ns}ns p95=${row.p95_ns}ns\n")
+        i += 1u64
+    }
+    probe_out(if r.ok { "result: all checks pass\n" } else { "result: parity check failed\n" })
+    probe_out("limits: timings depend on machine load; small inputs can be slower than sequential; float sums are ordered per chunk\n")
+}
+
+priv fn probe_run(o: Opts) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { sang.core.tasks.TasksError }
+{
+    let r = probe_compute(o)?
+    if o.json {
+        probe_out(probe_report_json(r))
+        probe_out("\n")
+    } else {
+        probe_report_human(r)
+    }
+    if r.ok { 0u8 } else { 4u8 }
+}
+
+priv fn probe_parse_u64(s: str) -> Option<u64> {
+    try {
+        Option.Some { value: std.num.parse_u64(s)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn probe_parse_args(args: [str]) -> Result<Opts, str> {
+    let o = Opts {
+        n: DEFAULT_N,
+        chunk_len: DEFAULT_CHUNK,
+        repeats: DEFAULT_REPEATS,
+        json: false,
+        help: false,
+        deterministic: false,
+    }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            o.json = true
+        } else if a == "--help" || a == "-h" {
+            o.help = true
+        } else if a == "--deterministic" {
+            o.deterministic = true
+        } else if a == "--n" || a == "--chunk" || a == "--repeats" {
+            let flag = a.clone()
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "${flag} expects a number" } }
+            let v = probe_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "${flag} expects a number" } }
+            let n = v.unwrap_or(0u64)
+            if n == 0u64 { return Result.Err { error: "${flag} expects a positive number" } }
+            if flag == "--n" {
+                o.n = n
+            } else if flag == "--chunk" {
+                o.chunk_len = n
+            } else {
+                o.repeats = n
+            }
+        } else {
+            return Result.Err { error: "unknown argument ${a}" }
+        }
+        i += 1u64
+    }
+    Result.Ok { value: o }
+}
+
+priv fn probe_usage() -> str {
+    "usage: tasks_probe [--n N] [--chunk C] [--repeats R] [--json] [--deterministic] [--help]\n"
+}
+
+priv fn probe_error_name(e: sang.core.tasks.TasksError) -> str {
+    match e {
+        .ZeroChunkLen => "ZeroChunkLen",
+        .ZeroWorkers => "ZeroWorkers",
+        .ChunkOutOfRange => "ChunkOutOfRange",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        match probe_parse_args(args.view_of()) {
+            .Ok(o) => {
+                if o.help {
+                    let _ = std.sys.Stdio.write_out(std.bytes.of_str(probe_usage())) ?? ()
+                    0u8
+                } else if o.deterministic {
+                    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+                        try {
+                            probe_run(o)?
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("tasks_probe: error: ${probe_error_name(e)}")
+                                1u8
+                            },
+                        }
+                    }
+                } else {
+                    provide { std.tasks.PoolTasks } {
+                        try {
+                            probe_run(o)?
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("tasks_probe: error: ${probe_error_name(e)}")
+                                1u8
+                            },
+                        }
+                    }
+                }
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("tasks_probe: ${msg}")
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str(probe_usage())) ?? ()
+                2u8
+            },
+        }
+    }
+}

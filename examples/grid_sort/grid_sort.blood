@@ -1,0 +1,367 @@
+/// SANG -- dense grid counting sort proof example: N seeded points are
+/// sorted into a dense XZ grid (sang_physics GridSort); radius queries and
+/// nearest-point lookups are compared against a naive brute-force reference
+/// on seeded cases (zero deviation required), determinism is proven by two
+/// identical in-process runs (same hash), and rebuild/query times are
+/// measured over several passes in release.
+///
+/// Build and run from the repository root:
+///   ./scripts/blood build grid_sort.main --release -o out/grid-sort
+///   env -u LD_LIBRARY_PATH ./out/grid-sort [--json]
+///
+/// Exit codes: 0 all checks pass, 4 a deviation was found, 2 usage error,
+/// 1 runtime error. --json prints one deterministic JSON object on stdout
+/// (counts and hash only). The human report prints deterministic lines on
+/// stdout; timings and the machine-load note go to stderr (context only,
+/// shared machine, CPU timings -- no GPU conclusion), so two runs give
+/// byte-identical stdout.
+namespace grid_sort
+
+// --- deterministic PRNG (xorshift64*, pattern of the sang_physics tests) ---
+@derive(Copy)
+priv struct GsRng {
+    priv state: u64
+}
+
+@overflow(wrap)
+priv fn gs_next(mut r: GsRng) -> u64 {
+    r.state = r.state ^ (r.state >> 12u64)
+    r.state = r.state ^ (r.state << 25u64)
+    r.state = r.state ^ (r.state >> 27u64)
+    r.state * 2685821657736338717u64
+}
+
+priv fn gs_f32(mut r: GsRng) -> f32 {
+    (gs_next(mut r) >> 40u64).to_f32() / 16777216.0f32
+}
+
+priv fn gs_range(mut r: GsRng, lo: f32, hi: f32) -> f32 {
+    lo + gs_f32(mut r) * (hi - lo)
+}
+
+@overflow(wrap)
+priv fn gs_hash_word(h: u64, v: u64) -> u64 {
+    (h ^ v) * 1099511628211u64
+}
+
+// --- constants ---
+priv const GS_SEED: u64 = 20261229u64
+priv const GS_QUERY_SEED: u64 = 777u64
+priv const GS_POINTS: u64 = 30000u64
+priv const GS_CASES: u64 = 2000u64
+priv const GS_PASSES: u64 = 5u64
+priv const GS_TIMING_QUERIES: u64 = 200u64
+priv const GS_Q: str = r#"""#
+
+// --- report ---
+priv struct GsLine {
+    name: str
+    ok: bool
+    detail: str
+}
+
+@derive(Copy)
+priv struct GsCounts {
+    pub points: u64
+    pub in_grid: u64
+    pub outside: u64
+    pub cases: u64
+    pub mismatches: u64
+    pub hash: u64
+}
+
+priv fn gs_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+}
+
+priv fn gs_jkey(mut j: str, name: str) -> () {
+    j.push(GS_Q)
+    j.push(name)
+    j.push(GS_Q)
+    j.push(": ")
+}
+
+priv fn gs_opt(o: Option<u32>) -> str {
+    if o is .Some(v) { "${v}" } else { "none" }
+}
+
+// --- seeded scene ---
+priv fn gs_build_positions(mut r: GsRng, n: u64) -> Vec<math.Vec3> {
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    for _ in 0..n {
+        let x = gs_range(mut r, -80.0f32, 80.0f32)
+        let z = gs_range(mut r, -80.0f32, 80.0f32)
+        let y = gs_range(mut r, 0.0f32, 6.0f32)
+        positions.push(math.Vec3.new(x, y, z))
+    }
+    positions
+}
+
+// Grid over [-64, 64) x [-64, 64) with 2 m cells; points are seeded over
+// [-80, 80) so a deterministic share falls outside and is excluded.
+priv fn gs_config(capacity: u64) -> sang_physics.GridSortConfig {
+    sang_physics.GridSortConfig {
+        origin_x: -64.0f32,
+        origin_z: -64.0f32,
+        cell_size: 2.0f32,
+        cols: 64u32,
+        rows: 64u32,
+        capacity: capacity,
+    }
+}
+
+// Naive nearest reference: brute force over the in-grid points, exact same
+// f32 distance expression as the grid filter, ties keep the lowest index.
+priv fn gs_naive_nearest(in_grid: [bool], positions: [math.Vec3], x: f32, z: f32, max_dist: f32) -> Option<u32> {
+    let r2 = max_dist * max_dist
+    let best = 0u32
+    let best_d2 = 0.0f32
+    let found = false
+    let i = 0u64
+    while i < positions.len() {
+        if in_grid[i] {
+            let p = positions[i]
+            let dx = p.x - x
+            let dz = p.z - z
+            let d2 = dx * dx + dz * dz
+            if d2 <= r2 && (!found || d2 < best_d2 || (d2 == best_d2 && i.to_u32() < best)) {
+                best = i.to_u32()
+                best_d2 = d2
+                found = true
+            }
+        }
+        i += 1u64
+    }
+    if found { .Some(best) } else { .None }
+}
+
+// --- one full run: build, sort, compare against the naive reference ---
+// Returns the counts and a hash of every query result; lines collect the
+// human-readable facts. Two runs with the same seed must give the same hash.
+priv fn gs_run(mut lines: Vec<GsLine>, seed: u64, n_points: u64, n_cases: u64) -> GsCounts fails { sang_physics.GridSortError } {
+    let r = GsRng { state: seed }
+    let positions = gs_build_positions(mut r, n_points)
+    let g = sang_physics.GridSort.new(gs_config(n_points))?
+    let n = g.rebuild(positions.view_of())?
+    let outside = g.outside_count()
+    let in_grid: Vec<bool> = Vec.with_capacity<bool>(n_points)
+    for i in 0..n_points {
+        let p = positions[i]
+        in_grid.push(g.cell_of(p.x, p.z) is .Some(_))
+    }
+    let h = g.checksum()
+    let qr = GsRng { state: GS_QUERY_SEED }
+    let out_grid: Vec<u32> = Vec.with_capacity<u32>(n_points)
+    let out_naive: Vec<u32> = Vec.with_capacity<u32>(n_points)
+    let mismatches = 0u64
+    let cases = 0u64
+    let q = 0u64
+    while q < n_cases {
+        let qx = gs_range(mut qr, -90.0f32, 90.0f32)
+        let qz = gs_range(mut qr, -90.0f32, 90.0f32)
+        let rad = gs_range(mut qr, 0.0f32, 12.0f32)
+        out_grid.clear()
+        out_naive.clear()
+        let added = g.query_radius(positions.view_of(), qx, qz, rad, mut out_grid)?
+        // Naive reference: every in-grid point within the exact distance,
+        // same f32 expression as the grid filter.
+        let r2 = rad * rad
+        let i = 0u64
+        while i < n_points {
+            if in_grid[i] {
+                let p = positions[i]
+                let dx = p.x - qx
+                let dz = p.z - qz
+                if dx * dx + dz * dz <= r2 { out_naive.push(i.to_u32()) }
+            }
+            i += 1u64
+        }
+        cases += 1u64
+        h = gs_hash_word(h, added)
+        let k = 0u64
+        while k < out_grid.len() {
+            h = gs_hash_word(h, out_grid[k].to_u64())
+            k += 1u64
+        }
+        let a = out_grid.clone()
+        let b = out_naive.clone()
+        a.sort()
+        b.sort()
+        let same = a.len() == b.len()
+        if same {
+            let m = 0u64
+            while m < a.len() {
+                if a[m] != b[m] { same = false }
+                m += 1u64
+            }
+        }
+        if !same {
+            mismatches += 1u64
+            if mismatches <= 3u64 {
+                lines.push(GsLine { name: "radius", ok: false, detail: "case ${cases}: grid ${a.len()} vs naive ${b.len()} at (${qx}, ${qz}) r=${rad}" })
+            }
+        }
+        let m_grid = g.nearest(positions.view_of(), qx, qz, rad)?
+        let m_naive = gs_naive_nearest(in_grid.view_of(), positions.view_of(), qx, qz, rad)
+        h = gs_hash_word(h, (m_grid ?? 0xFFFFFFFFu32).to_u64())
+        if m_grid != m_naive {
+            mismatches += 1u64
+            if mismatches <= 3u64 {
+                lines.push(GsLine { name: "nearest", ok: false, detail: "case ${cases}: grid ${gs_opt(m_grid)} vs naive ${gs_opt(m_naive)}" })
+            }
+        }
+        q += 1u64
+    }
+    GsCounts { points: n_points, in_grid: n, outside: outside, cases: cases, mismatches: mismatches, hash: h }
+}
+
+// --- timings (stderr only): several passes, best kept ---
+priv fn gs_timing_detail(n_points: u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { sang_physics.GridSortError } {
+    let r = GsRng { state: GS_SEED }
+    let positions = gs_build_positions(mut r, n_points)
+    let g = sang_physics.GridSort.new(gs_config(n_points))?
+    let out: Vec<u32> = Vec.with_capacity<u32>(n_points)
+    let _w = g.rebuild(positions.view_of())?
+    let best_rebuild = 0u64
+    let pa = 0u64
+    while pa < GS_PASSES {
+        let t0 = std.sys.Clock.now()
+        let _n = g.rebuild(positions.view_of())?
+        let dt = std.sys.Clock.now() - t0
+        if pa == 0u64 || dt < best_rebuild { best_rebuild = dt }
+        pa += 1u64
+    }
+    let qr = GsRng { state: GS_QUERY_SEED }
+    let best_query = 0u64
+    let pb = 0u64
+    while pb < GS_PASSES {
+        let t0 = std.sys.Clock.now()
+        let q = 0u64
+        while q < GS_TIMING_QUERIES {
+            let qx = gs_range(mut qr, -90.0f32, 90.0f32)
+            let qz = gs_range(mut qr, -90.0f32, 90.0f32)
+            let rad = gs_range(mut qr, 0.0f32, 12.0f32)
+            out.clear()
+            let _a = g.query_radius(positions.view_of(), qx, qz, rad, mut out)?
+            q += 1u64
+        }
+        let dt = std.sys.Clock.now() - t0
+        if pb == 0u64 || dt < best_query { best_query = dt }
+        pb += 1u64
+    }
+    let load: str = try {
+        std.sys.Fs.read_text("/proc/loadavg")?
+    } catch {
+        std.sys.IoError { .. } => "unavailable",
+        std.Malformed { .. } => "unavailable",
+    }
+    let per_query = best_query / GS_TIMING_QUERIES
+    "rebuild ${n_points} points: best ${best_rebuild} ns over ${GS_PASSES} passes; ${GS_TIMING_QUERIES} radius queries per pass: best ${best_query} ns (${per_query} ns/query); machine load: ${load.trim()} (context only, shared machine; CPU timings, no GPU conclusion)"
+}
+
+// --- reports ---
+priv fn gs_json_report(c: GsCounts, determinism_ok: bool, ok: bool) -> str {
+    let j: str = "{"
+    gs_jkey(mut j, "schema_version")
+    j.push("1, ")
+    gs_jkey(mut j, "points")
+    std.text.push_u64(mut j, c.points)
+    j.push(", ")
+    gs_jkey(mut j, "in_grid")
+    std.text.push_u64(mut j, c.in_grid)
+    j.push(", ")
+    gs_jkey(mut j, "outside")
+    std.text.push_u64(mut j, c.outside)
+    j.push(", ")
+    gs_jkey(mut j, "cases")
+    std.text.push_u64(mut j, c.cases)
+    j.push(", ")
+    gs_jkey(mut j, "mismatches")
+    std.text.push_u64(mut j, c.mismatches)
+    j.push(", ")
+    gs_jkey(mut j, "determinism")
+    j.push(if determinism_ok { "true" } else { "false" })
+    j.push(", ")
+    gs_jkey(mut j, "hash")
+    std.text.push_u64(mut j, c.hash)
+    j.push(", ")
+    gs_jkey(mut j, "ok")
+    j.push(if ok { "true" } else { "false" })
+    j.push("}")
+    j
+}
+
+// --- suite ---
+priv fn gs_suite(json: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { sang_physics.GridSortError } {
+    let lines: Vec<GsLine> = []
+    let c1 = gs_run(mut lines, GS_SEED, GS_POINTS, GS_CASES)?
+    let lines2: Vec<GsLine> = []
+    let c2 = gs_run(mut lines2, GS_SEED, GS_POINTS, GS_CASES)?
+    let determinism_ok = c1.hash == c2.hash && c1.in_grid == c2.in_grid && c1.outside == c2.outside && c1.mismatches == c2.mismatches && c1.cases == c2.cases
+    let ok = c1.mismatches == 0u64 && determinism_ok
+    lines.push(GsLine { name: "summary", ok: ok, detail: "${c1.points} points, ${c1.in_grid} in grid, ${c1.outside} outside, ${c1.cases} seeded cases, ${c1.mismatches} mismatches" })
+    lines.push(GsLine { name: "determinism", ok: determinism_ok, detail: "two runs, hash ${c1.hash} vs ${c2.hash}" })
+    let timing: str = ""
+    if !json {
+        timing = gs_timing_detail(GS_POINTS)?
+    }
+    if json {
+        gs_out(gs_json_report(c1, determinism_ok, ok))
+        gs_out("\n")
+    } else {
+        let i = 0u64
+        while i < lines.len() {
+            let l = lines[i]
+            gs_out(l.name)
+            gs_out(": ")
+            gs_out(if l.ok { "OK -- " } else { "FAIL -- " })
+            gs_out(l.detail)
+            gs_out("\n")
+            i += 1u64
+        }
+        gs_out(if ok { "result: all checks pass\n" } else { "result: deviations found\n" })
+        let msg: str = "timing: "
+        msg.push(timing)
+        std.sys.Stdio.eprintln(msg)
+    }
+    if ok { 0u8 } else { 4u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let json = false
+        let help = false
+        let bad = false
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--json" {
+                json = true
+            } else if a == "--help" || a == "-h" {
+                help = true
+            } else {
+                bad = true
+            }
+            i += 1u64
+        }
+        if help || bad {
+            gs_out("usage: grid-sort [--json]\n")
+            if bad {
+                2u8
+            } else {
+                0u8
+            }
+        } else {
+            let code: u8 = try {
+                let c = gs_suite(json)?
+                c
+            } catch {
+                sang_physics.GridSortError.InvalidConfig => 1u8,
+                sang_physics.GridSortError.InvalidInput => 1u8,
+                sang_physics.GridSortError.CapacityFull => 1u8,
+            }
+            code
+        }
+    }
+}

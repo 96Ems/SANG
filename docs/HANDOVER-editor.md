@@ -137,7 +137,7 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 
 Status: delivered and verified on Blood 0.0.25; branch `editor-v0`, tree
 clean. Nothing pushed, merged, consolidated or published. No new workspace
-member: still 33 members / 16 examples. No water, physics, move or other
+member: 33 members / 16 examples on the isolated branch; after merging `grid-sort` and `tasks-probe` the workspace is 36 members / 18 examples. No water, physics, move or other
 worktree files touched.
 
 ### Addendum commits
