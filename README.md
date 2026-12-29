@@ -213,7 +213,7 @@ ordered by ticket rather than a naive left fold.
 - **Transparent effects** (`gpu_fx.blood`): ground decals (optionally tilted
   onto a slope with `slope_x`/`slope_z`), occlusion cutout, X-ray silhouettes.
 - **Textures** (`glb_texture.blood`, `gpu_tex.blood`): embedded GLB baseColor
-  textures (PNG/JPEG, full mipmaps, sRGB, real UVs) and tangent-space normal
+  textures (PNG/JPEG, full mipmaps, sRGB, real UVs, textured static scenes via `glb_load_scene_textured`) and tangent-space normal
   maps on the textured model path (linear data, real UV tangents,
   renormalized mips and Toksvig roughness). Other texture maps are not
   supported yet.
@@ -616,9 +616,9 @@ Known limits:
   construction, positions projected on the XZ plane, out-of-grid points
   excluded and counted. It complements the BVH broadphase; it is not a
   contact broadphase.
-- Normal maps are sampled on the textured model path only. The merged R1
-  path, cutout passes and staged resource loader do not carry them yet;
-  other texture maps remain unsupported.
+- Normal maps are sampled on the textured model path only (rigged and static
+  scenes, synchronous and staged resource loader); cutout passes do not carry
+  them yet, and other texture maps remain unsupported.
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
 - Water is available on the HDR deferred path only, with horizontal rect/disc

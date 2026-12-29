@@ -83,6 +83,23 @@ let skinned = glb_skin(model, pose)?                   // world-space GlbSkinned
 - Inspection without loading: `glb_info(file)`, `glb_clip_infos(file)`.
 - Error messages: `glb_error_message(err)`.
 
+Textured static scenes (UVs + normal maps, no skin): use the strict textured loader, which shares its implementation with the historical one (`textured=false` keeps the exact pre-R6 behavior: empty UVs, total texture refusal):
+
+```blood
+let file = sang.glb_load_file("assets/models/ship.glb")?
+let scene = sang.glb_load_scene_textured(file)?      // or glb_load_scene_file_textured(path)
+let ids = sang.glb_upload_material_textures(file)?  // baseColor sRGB + normal linear data
+let data = sang.gpu_model_build_static(scene)?       // packs UVs, tangents, normal keys
+let bound = sang.gpu_model_bind_textures(move data, ids.view_of())?
+let id = sang.gpu_upload_static_model(bound)
+// Per frame: gpu_set_textures_enabled(true) once, then
+// gpu_submit_static_instance(id, matrix, tint) with any Mat4.
+```
+
+Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
+
+Trap: normal-mapped GLBs refuse to load through the historical `glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader.
+
 ## Rigged multi-mesh scene
 
 ```blood

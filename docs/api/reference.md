@@ -255,6 +255,8 @@ module documents in this directory.
 - GlbStaticScene (struct)
 - glb_load_scene (fn)
 - glb_load_scene_file (fn)
+- glb_load_scene_textured (fn)
+- glb_load_scene_file_textured (fn)
 - glb_scene_bounds (fn)
 - GlbRiggedPrimitive (struct)
 - GlbRiggedScene (struct)
