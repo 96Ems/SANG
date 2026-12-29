@@ -1,0 +1,760 @@
+/// SANG — physics queries parity example: 1 000 seeded cases compare
+/// sang_physics.queries (raycast, shape cast, overlap, closest point,
+/// shape distance) against sang.collision / sang.solids on mirrored
+/// scenes, plus fixed edge cases (compounds, trimesh ramp, sensors,
+/// layers, outside-grid heightfield).
+///
+/// Build and run from the repository root:
+///   ./scripts/blood build physics_queries.main --release -o out/physics-queries
+///   env -u LD_LIBRARY_PATH ./out/physics-queries [--json]
+///
+/// Exit codes: 0 all parity cases pass, 4 a mismatch was found,
+/// 2 usage error, 1 runtime error. --json prints one JSON object on stdout.
+///
+/// Known divergence: the sang 3D sphere sweep (sang.solids) gives up after
+/// SOLIDS_SWEEP_ITERATIONS = 32 march iterations on shallow approaches,
+/// while sang_physics.queries persists to 128 iterations and reports the
+/// contact. One-sided sweep3d results where the queries march used 32 or
+/// more iterations are counted as divergences (reported, not mismatches);
+/// any other one-sided result is a mismatch.
+namespace physics_queries
+
+// --- deterministic PRNG (xorshift64*, pattern of the sang_physics tests) ---
+@derive(Copy)
+priv struct PqRng {
+    priv state: u64
+}
+
+@overflow(wrap)
+priv fn pq_next(mut r: PqRng) -> u64 {
+    r.state = r.state ^ (r.state >> 12u64)
+    r.state = r.state ^ (r.state << 25u64)
+    r.state = r.state ^ (r.state >> 27u64)
+    r.state * 2685821657736338717u64
+}
+
+priv fn pq_f32(mut r: PqRng) -> f32 {
+    (pq_next(mut r) >> 40u64).to_f32() / 16777216.0f32
+}
+
+priv fn pq_range(mut r: PqRng, lo: f32, hi: f32) -> f32 {
+    lo + pq_f32(mut r) * (hi - lo)
+}
+
+// --- constants ---
+priv const PQ_SEED: u64 = 20261229u64
+priv const PQ_SCENE_SEED: u64 = 777u64
+priv const PQ_CASES: u64 = 1000u64
+priv const PQ_PI: f32 = 3.14159265f32
+priv const PQ_TALL: f32 = 100.0f32
+priv const PQ_Q: str = r#"""#
+
+priv const PQ_CONFIG: sang_physics.WorldConfig = sang_physics.WorldConfig {
+    max_bodies: 64u64,
+    max_colliders: 128u64,
+    max_hulls: 8u64,
+    max_compounds: 8u64,
+    max_meshes: 4u64,
+    max_heightfields: 4u64,
+    max_hull_points: 256u64,
+    max_compound_parts: 8u64,
+    max_mesh_indices: 4096u64,
+    max_heightfield_cells: 4096u64,
+    max_pairs: 256u64,
+    max_contacts: 256u64,
+    broadphase_margin: 0.05f32,
+}
+
+// --- report ---
+priv struct PqLine {
+    name: str
+    ok: bool
+    detail: str
+}
+
+@derive(Copy)
+priv struct PqCounts {
+    pub cases: u64
+    pub skipped: u64
+    pub mismatches: u64
+    pub divergences: u64
+}
+
+priv fn pq_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+}
+
+priv fn pq_json_quote(text: str) -> str {
+    let out: str = PQ_Q
+    out.push(text)
+    out.push(PQ_Q)
+    out
+}
+
+priv fn pq_near(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn pq_vnear(a: math.Vec3, b: math.Vec3, tol: f32) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol && (a.z - b.z).abs() <= tol
+}
+
+priv fn pq_fail(c: PqCounts, mut lines: Vec<PqLine>, name: str, detail: str) -> PqCounts {
+    lines.push(PqLine { name: name.clone(), ok: false, detail: detail.clone() })
+    PqCounts { mismatches: c.mismatches + 1u64, ..c }
+}
+
+// --- world helpers ---
+priv fn pq_static(mut w: sang_physics.World, shape: sang_physics.Shape, pos: math.Vec3) -> sang_physics.BodyId fails { sang_physics.PhysicsError } {
+    let imp = sang_physics.StaticImport { shape: shape, position: pos }
+    w.add_static(imp)?
+}
+
+priv fn pq_static_rot(mut w: sang_physics.World, shape: sang_physics.Shape, pos: math.Vec3, rot: math.Quat) -> sang_physics.BodyId fails { sang_physics.PhysicsError } {
+    let imp = sang_physics.StaticImport { shape: shape, position: pos, rotation: rot }
+    w.add_static(imp)?
+}
+
+priv fn pq_static_layer(mut w: sang_physics.World, shape: sang_physics.Shape, pos: math.Vec3, layer: u32, sensor: bool) -> sang_physics.BodyId fails { sang_physics.PhysicsError } {
+    let def = sang_physics.BodyDef { kind: sang_physics.BodyKind.Static, position: pos }
+    let cds: Vec<sang_physics.ColliderDef> = Vec.with_capacity(1u64)
+    cds.push(sang_physics.ColliderDef { shape: shape, layer: layer, is_sensor: sensor })
+    w.add_body(def, cds.view_of())?
+}
+
+// --- mirrored scenes ---
+/// 2D scene: sang simulation-layer world + sang_physics mirror. Circles map
+/// to spheres at y = 0, boxes to tall boxes; every 2D query stays at y = 0.
+priv fn pq_build_sim(mut rng: PqRng) -> (sang.CollisionWorld, sang_physics.World) fails { sang_physics.PhysicsError } {
+    let cw = sang.collision_world_new_bounds(1.0f32, -16.0f32, -16.0f32, 32u64, 32u64)
+    let pw = sang_physics.World.new(PQ_CONFIG)
+    let i = 0u64
+    while i < 12u64 {
+        let kind = pq_next(mut rng) % 3u64
+        let x = pq_range(mut rng, -6.0f32, 6.0f32)
+        let z = pq_range(mut rng, -6.0f32, 6.0f32)
+        if kind == 0u64 {
+            let r = pq_range(mut rng, 0.5f32, 2.0f32)
+            let _ = sang.add_circle(mut cw, sang.collision_circle(x, z, r))
+            let _ = pq_static(mut pw, sang_physics.Shape.Sphere { radius: r }, math.Vec3.new(x, 0.0f32, z))?
+        } else if kind == 1u64 {
+            let hx = pq_range(mut rng, 0.5f32, 2.0f32)
+            let hz = pq_range(mut rng, 0.5f32, 2.0f32)
+            let _ = sang.add_box(mut cw, sang.collision_aabb(x - hx, z - hz, x + hx, z + hz))
+            let _ = pq_static(mut pw, sang_physics.Shape.Box { half_extents: math.Vec3.new(hx, PQ_TALL, hz) }, math.Vec3.new(x, 0.0f32, z))?
+        } else {
+            let hx = pq_range(mut rng, 0.5f32, 2.0f32)
+            let hz = pq_range(mut rng, 0.5f32, 2.0f32)
+            let yaw = pq_range(mut rng, 0.0f32, PQ_PI)
+            let _ = sang.add_collider(mut cw, sang.COLLIDER_LAYER_SIMULATION, sang.ColliderShape.OrientedBox { center_x: x, center_z: z, half_x: hx, half_z: hz, yaw: yaw }, 0.0f32 - PQ_TALL, PQ_TALL)
+            let _ = pq_static_rot(mut pw, sang_physics.Shape.Box { half_extents: math.Vec3.new(hx, PQ_TALL, hz) }, math.Vec3.new(x, 0.0f32, z), math.Quat.from_rotation_y(yaw))?
+        }
+        i += 1u64
+    }
+    (cw, pw)
+}
+
+/// 3D solids scene: sang visual-layer SolidBoxes + sang_physics box mirror.
+priv fn pq_build_solids(mut rng: PqRng) -> (sang.CollisionWorld, sang_physics.World) fails { sang_physics.PhysicsError } {
+    let cw = sang.solids_world_new_bounds(1.0f32, -16.0f32, -16.0f32, 32u64, 32u64)
+    let pw = sang_physics.World.new(PQ_CONFIG)
+    let i = 0u64
+    while i < 8u64 {
+        let x = pq_range(mut rng, -6.0f32, 6.0f32)
+        let z = pq_range(mut rng, -6.0f32, 6.0f32)
+        let hx = pq_range(mut rng, 0.5f32, 2.0f32)
+        let hz = pq_range(mut rng, 0.5f32, 2.0f32)
+        let min_y = pq_range(mut rng, -1.0f32, 1.0f32)
+        let max_y = min_y + pq_range(mut rng, 0.5f32, 3.0f32)
+        let yaw = pq_range(mut rng, 0.0f32, PQ_PI)
+        let _ = sang.add_solid(mut cw, sang.solid_box(x, z, hx, hz, min_y, max_y, yaw))
+        let cy = (min_y + max_y) * 0.5f32
+        let hy = (max_y - min_y) * 0.5f32
+        let _ = pq_static_rot(mut pw, sang_physics.Shape.Box { half_extents: math.Vec3.new(hx, hy, hz) }, math.Vec3.new(x, cy, z), math.Quat.from_rotation_y(yaw))?
+        i += 1u64
+    }
+    (cw, pw)
+}
+
+/// Heightfield scene: sang GroundField (8x8 cells of 1 m over [-4, 4]) +
+/// sang_physics Heightfield mirror (9x9 vertices, centered at the origin).
+priv fn pq_build_field(mut rng: PqRng) -> (sang.GroundField, sang_physics.World) fails { sang_physics.PhysicsError } {
+    let field = sang.ground_field_new(-4.0f32, -4.0f32, 1.0f32, 8u64, 8u64, 0.0f32)
+    let pw = sang_physics.World.new(PQ_CONFIG)
+    let heights: Vec<f32> = Vec.with_capacity(81u64)
+    let iz = 0u64
+    while iz < 9u64 {
+        let ix = 0u64
+        while ix < 9u64 {
+            let h = pq_range(mut rng, 0.0f32, 2.0f32)
+            sang.ground_field_set(mut field, ix, iz, h)
+            heights.push(h)
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    let hf = pw.add_heightfield(heights.view_of(), 9u32, 9u32, 1.0f32)?
+    let _ = pq_static(mut pw, sang_physics.Shape.Heightfield { field: hf }, math.Vec3.ZERO)?
+    (field, pw)
+}
+
+// --- seeded parity cases ---
+priv fn pq_case_ray2d(mut rng: PqRng, cw: sang.CollisionWorld, pw: sang_physics.World, c: PqCounts, mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.queries.QueryError } {
+    let ox = pq_range(mut rng, -8.0f32, 8.0f32)
+    let oz = pq_range(mut rng, -8.0f32, 8.0f32)
+    let ang = pq_range(mut rng, 0.0f32, 2.0f32 * PQ_PI)
+    let len = pq_range(mut rng, 0.5f32, 12.0f32)
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let dx = len * cs
+    let dz = len * sn
+    let c2 = PqCounts { cases: c.cases + 1u64, ..c }
+    let s = sang.raycast_layer(cw, sang.COLLIDER_LAYER_SIMULATION, ox, oz, dx, dz)
+    let m = sang_physics.queries.raycast(pw, math.Vec3.new(ox, 0.0f32, oz), math.Vec3.new(dx, 0.0f32, dz), len, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ins_q = sang_physics.queries.closest_point(pw, math.Vec3.new(ox, 0.0f32, oz), 0.000001f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ins = if ins_q is .Some(_) { 1u64 } else { 0u64 }
+    match s {
+        .None => {
+            if m is .Some(mh) {
+                return pq_fail(c2, mut lines, "ray2d", "case ${c2.cases}: sang miss but queries hit d=${mh.distance} n=(${mh.normal.x},${mh.normal.z})")
+            }
+        }
+        .Some(sh) => {
+            match m {
+                .None => {
+                    return pq_fail(c2, mut lines, "ray2d", "case ${c2.cases}: sang hit but queries miss")
+                }
+                .Some(mh) => {
+                    let ds = sh.t * len
+                    let dd = if ds > mh.distance { ds - mh.distance } else { mh.distance - ds }
+                    let tol = 0.001f32 * len + 0.0001f32
+                    let ndot = sh.normal_x * mh.normal.x + sh.normal_z * mh.normal.z
+                    if dd > tol || ndot < 0.99f32 {
+                        return pq_fail(c2, mut lines, "ray2d", "case ${c2.cases}: dd=${dd} ndot=${ndot} sang_t=${sh.t} sang_n=(${sh.normal_x},${sh.normal_z}) mine_d=${mh.distance} mine_n=(${mh.normal.x},${mh.normal.z}) inside=${ins}")
+                    }
+                }
+            }
+        }
+    }
+    c2
+}
+
+priv fn pq_case_sweep2d(mut rng: PqRng, cw: sang.CollisionWorld, pw: sang_physics.World, mut scratch: Vec<sang_physics.ContactPoint>, c: PqCounts, mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.queries.QueryError } {
+    let fx = pq_range(mut rng, -8.0f32, 8.0f32)
+    let fz = pq_range(mut rng, -8.0f32, 8.0f32)
+    let ang = pq_range(mut rng, 0.0f32, 2.0f32 * PQ_PI)
+    let len = pq_range(mut rng, 0.5f32, 10.0f32)
+    let r = pq_range(mut rng, 0.2f32, 1.5f32)
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let dx = len * cs
+    let dz = len * sn
+    let c2 = PqCounts { cases: c.cases + 1u64, ..c }
+    // Skip starts near or inside a target: sang treats a near-touching start
+    // moving away as a miss while queries report distance 0 (documented
+    // semantic difference, excluded from parity).
+    let near = sang_physics.queries.closest_point(pw, math.Vec3.new(fx, 0.0f32, fz), r + 0.01f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    if near is .Some(_) {
+        return PqCounts { skipped: c2.skipped + 1u64, ..c2 }
+    }
+    let s = sang.sweep_circle_layer(cw, sang.COLLIDER_LAYER_SIMULATION, fx, fz, dx, dz, r)
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(fx, 0.0f32, fz), rotation: math.Quat.IDENTITY }
+    let m = sang_physics.queries.shape_cast(pw, sang_physics.Shape.Sphere { radius: r }, pose, math.Vec3.new(dx, 0.0f32, dz), len, sang_physics.queries.QueryFilter.DEFAULT, mut scratch)?
+    match s {
+        .None => {
+            if m is .Some(mh) {
+                return pq_fail(c2, mut lines, "sweep2d", "case ${c2.cases}: sang miss but queries hit d=${mh.distance} n=(${mh.normal.x},${mh.normal.z})")
+            }
+        }
+        .Some(sh) => {
+            match m {
+                .None => {
+                    return pq_fail(c2, mut lines, "sweep2d", "case ${c2.cases}: sang hit but queries miss")
+                }
+                .Some(mh) => {
+                    let ds = sh.t * len
+                    let dd = if ds > mh.distance { ds - mh.distance } else { mh.distance - ds }
+                    let tol = 0.005f32 + 0.001f32 * len
+                    let ndot = sh.normal_x * mh.normal.x + sh.normal_z * mh.normal.z
+                    if dd > tol || ndot < 0.98f32 {
+                        return pq_fail(c2, mut lines, "sweep2d", "case ${c2.cases}: dd=${dd} ndot=${ndot} sang_t=${sh.t} sang_n=(${sh.normal_x},${sh.normal_z}) mine_d=${mh.distance} mine_n=(${mh.normal.x},${mh.normal.z})")
+                    }
+                }
+            }
+        }
+    }
+    c2
+}
+
+priv fn pq_case_ray3d(mut rng: PqRng, cw: sang.CollisionWorld, pw: sang_physics.World, mut sscratch: sang.SolidsScratch, c: PqCounts, mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.queries.QueryError } {
+    let ox = pq_range(mut rng, -8.0f32, 8.0f32)
+    let oy = pq_range(mut rng, -2.0f32, 4.0f32)
+    let oz = pq_range(mut rng, -8.0f32, 8.0f32)
+    let vx = pq_range(mut rng, -1.0f32, 1.0f32)
+    let vy = pq_range(mut rng, -1.0f32, 1.0f32)
+    let vz = pq_range(mut rng, -1.0f32, 1.0f32)
+    let v = math.Vec3.new(vx, vy, vz)
+    let vl = v.length()
+    let d = if vl > 0.001f32 { v.scale(1.0f32 / vl) } else { math.Vec3.X }
+    let len = pq_range(mut rng, 0.5f32, 12.0f32)
+    let c2 = PqCounts { cases: c.cases + 1u64, ..c }
+    let origin = math.Vec3.new(ox, oy, oz)
+    let s = sang.raycast_world_layer(cw, sang.COLLIDER_LAYER_VISUAL, mut sscratch, origin, d.scale(len))
+    let m = sang_physics.queries.raycast(pw, origin, d, len, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ins_q = sang_physics.queries.closest_point(pw, origin, 0.000001f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ins = if ins_q is .Some(_) { 1u64 } else { 0u64 }
+    match s {
+        .None => {
+            if m is .Some(mh) {
+                return pq_fail(c2, mut lines, "ray3d", "case ${c2.cases}: sang miss but queries hit d=${mh.distance} n=(${mh.normal.x},${mh.normal.y},${mh.normal.z})")
+            }
+        }
+        .Some(sh) => {
+            match m {
+                .None => {
+                    return pq_fail(c2, mut lines, "ray3d", "case ${c2.cases}: sang hit but queries miss")
+                }
+                .Some(mh) => {
+                    let ds = sh.t * len
+                    let dd = if ds > mh.distance { ds - mh.distance } else { mh.distance - ds }
+                    let tol = 0.001f32 * len + 0.0001f32
+                    let ndot = sh.normal.dot(mh.normal)
+                    if dd > tol || ndot < 0.999f32 {
+                        return pq_fail(c2, mut lines, "ray3d", "case ${c2.cases}: dd=${dd} ndot=${ndot} sang_t=${sh.t} sang_n=(${sh.normal.x},${sh.normal.y},${sh.normal.z}) mine_d=${mh.distance} mine_n=(${mh.normal.x},${mh.normal.y},${mh.normal.z}) inside=${ins}")
+                    }
+                }
+            }
+        }
+    }
+    c2
+}
+
+priv fn pq_case_sweep3d(mut rng: PqRng, cw: sang.CollisionWorld, pw: sang_physics.World, mut sscratch: sang.SolidsScratch, mut scratch: Vec<sang_physics.ContactPoint>, c: PqCounts, mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.queries.QueryError } {
+    let fx = pq_range(mut rng, -8.0f32, 8.0f32)
+    let fy = pq_range(mut rng, -2.0f32, 4.0f32)
+    let fz = pq_range(mut rng, -8.0f32, 8.0f32)
+    let vx = pq_range(mut rng, -1.0f32, 1.0f32)
+    let vy = pq_range(mut rng, -1.0f32, 1.0f32)
+    let vz = pq_range(mut rng, -1.0f32, 1.0f32)
+    let v = math.Vec3.new(vx, vy, vz)
+    let vl = v.length()
+    let d = if vl > 0.001f32 { v.scale(1.0f32 / vl) } else { math.Vec3.X }
+    let len = pq_range(mut rng, 0.5f32, 10.0f32)
+    let r = pq_range(mut rng, 0.2f32, 1.2f32)
+    let c2 = PqCounts { cases: c.cases + 1u64, ..c }
+    let from = math.Vec3.new(fx, fy, fz)
+    let near = sang_physics.queries.closest_point(pw, from, r + 0.01f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    if near is .Some(_) {
+        return PqCounts { skipped: c2.skipped + 1u64, ..c2 }
+    }
+    let s = sang.sweep_sphere_world_layer(cw, sang.COLLIDER_LAYER_VISUAL, mut sscratch, from, d.scale(len), r)
+    let pose = sang_physics.ShapePose { position: from, rotation: math.Quat.IDENTITY }
+    let m = sang_physics.queries.shape_cast(pw, sang_physics.Shape.Sphere { radius: r }, pose, d, len, sang_physics.queries.QueryFilter.DEFAULT, mut scratch)?
+    match s {
+        .None => {
+            if m is .Some(mh) {
+                if mh.iterations >= 32u64 {
+                    lines.push(PqLine { name: "sweep3d divergence", ok: true, detail: "case ${c2.cases}: sang 3D sweep cap (32 iterations) gave up, queries hit d=${mh.distance} after ${mh.iterations} iterations" })
+                    return PqCounts { divergences: c2.divergences + 1u64, ..c2 }
+                }
+                return pq_fail(c2, mut lines, "sweep3d", "case ${c2.cases}: sang miss but queries hit d=${mh.distance} n=(${mh.normal.x},${mh.normal.y},${mh.normal.z}) from=(${fx},${fy},${fz}) dir=(${d.x},${d.y},${d.z}) len=${len} r=${r}")
+            }
+        }
+        .Some(sh) => {
+            match m {
+                .None => {
+                    return pq_fail(c2, mut lines, "sweep3d", "case ${c2.cases}: sang hit but queries miss")
+                }
+                .Some(mh) => {
+                    let ds = sh.t * len
+                    let dd = if ds > mh.distance { ds - mh.distance } else { mh.distance - ds }
+                    let tol = 0.02f32 * len + 0.005f32
+                    let ndot = sh.normal.dot(mh.normal)
+                    if dd > tol || ndot < 0.98f32 {
+                        return pq_fail(c2, mut lines, "sweep3d", "case ${c2.cases}: dd=${dd} ndot=${ndot} sang_t=${sh.t} sang_n=(${sh.normal.x},${sh.normal.y},${sh.normal.z}) mine_d=${mh.distance} mine_n=(${mh.normal.x},${mh.normal.y},${mh.normal.z})")
+                    }
+                }
+            }
+        }
+    }
+    c2
+}
+
+priv fn pq_case_overlap3d(mut rng: PqRng, cw: sang.CollisionWorld, pw: sang_physics.World, mut sscratch: sang.SolidsScratch, mut out: Vec<sang_physics.queries.OverlapHit>, mut scratch: Vec<sang_physics.ContactPoint>, c: PqCounts, mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.queries.QueryError } {
+    let x = pq_range(mut rng, -8.0f32, 8.0f32)
+    let y = pq_range(mut rng, -1.0f32, 3.0f32)
+    let z = pq_range(mut rng, -8.0f32, 8.0f32)
+    let r = pq_range(mut rng, 0.3f32, 1.5f32)
+    let c2 = PqCounts { cases: c.cases + 1u64, ..c }
+    let center = math.Vec3.new(x, y, z)
+    let s = sang.sphere_contact_world_layer(cw, sang.COLLIDER_LAYER_VISUAL, mut sscratch, center, r)
+    out.clear()
+    let pose = sang_physics.ShapePose { position: center, rotation: math.Quat.IDENTITY }
+    let n = sang_physics.queries.overlap_all(pw, sang_physics.Shape.Sphere { radius: r }, pose, sang_physics.queries.QueryFilter.DEFAULT, mut out, 64u64, mut scratch)?
+    match s {
+        .None => {
+            if n > 0u64 {
+                return pq_fail(c2, mut lines, "overlap3d", "case ${c2.cases}: sang no contact but queries found ${n}")
+            }
+        }
+        .Some(sc) => {
+            if n == 0u64 {
+                return pq_fail(c2, mut lines, "overlap3d", "case ${c2.cases}: sang contact depth ${sc.depth} but queries found none")
+            }
+            let best_d = 0.0f32
+            let best_n = math.Vec3.ZERO
+            let best_slot = 0u32
+            let i = 0u64
+            while i < n {
+                let h = out[i]
+                if i == 0u64 || h.depth > best_d {
+                    best_d = h.depth
+                    best_n = h.normal
+                    best_slot = h.collider.slot
+                }
+                i += 1u64
+            }
+            let dd = if sc.depth > best_d { sc.depth - best_d } else { best_d - sc.depth }
+            let ndot = sc.normal.dot(best_n)
+            if dd > 0.001f32 || ndot < 0.999f32 || sc.index != best_slot.to_u64() {
+                return pq_fail(c2, mut lines, "overlap3d", "case ${c2.cases}: depth delta ${dd}, normal dot ${ndot}, index ${sc.index} vs ${best_slot.to_u64()}")
+            }
+        }
+    }
+    c2
+}
+
+priv fn pq_case_field(mut rng: PqRng, field: sang.GroundField, pw: sang_physics.World, c: PqCounts, mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.queries.QueryError } {
+    let x = pq_range(mut rng, -3.9f32, 3.9f32)
+    let z = pq_range(mut rng, -3.9f32, 3.9f32)
+    let c2 = PqCounts { cases: c.cases + 1u64, ..c }
+    let hs = sang.ground_field_at(field, x, z)
+    let m = sang_physics.queries.raycast(pw, math.Vec3.new(x, 5.0f32, z), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    match m {
+        .None => {
+            return pq_fail(c2, mut lines, "field", "case ${c2.cases}: queries miss inside the grid (sang h=${hs})")
+        }
+        .Some(mh) => {
+            let dd = if mh.point.y > hs { mh.point.y - hs } else { hs - mh.point.y }
+            if dd > 0.001f32 {
+                return pq_fail(c2, mut lines, "field", "case ${c2.cases}: height delta ${dd}")
+            }
+        }
+    }
+    c2
+}
+
+// --- fixed edge cases ---
+priv fn pq_edge_checks(mut lines: Vec<PqLine>) -> u64 fails { sang_physics.PhysicsError, sang_physics.queries.QueryError } {
+    let fails = 0u64
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    // 1. compound target: raycast and cast hit the nearest part analytically.
+    let w = sang_physics.World.new(PQ_CONFIG)
+    let parts: Vec<sang_physics.CompoundPart> = Vec.with_capacity(2u64)
+    parts.push(sang_physics.CompoundPart { shape: sang_physics.Shape.Sphere { radius: 0.5f32 }, offset: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY })
+    parts.push(sang_physics.CompoundPart { shape: sang_physics.Shape.Sphere { radius: 0.5f32 }, offset: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY })
+    let comp = w.add_compound(parts.view_of())?
+    let _ = pq_static(mut w, sang_physics.Shape.Compound { compound: comp }, math.Vec3.ZERO)?
+    let h1 = sang_physics.queries.raycast(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ok1 = false
+    if h1 is .Some(hh) {
+        ok1 = pq_near(hh.distance, 2.5f32, 0.001f32) && pq_vnear(hh.point, math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), 0.001f32)
+    }
+    if ok1 {
+        lines.push(PqLine { name: "edge compound raycast", ok: true, detail: "nearest part hit at 2.5 m" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge compound raycast", ok: false, detail: "expected a 2.5 m hit on the nearest part" })
+    }
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let h2 = sang_physics.queries.shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.X, 10.0f32, sang_physics.queries.QueryFilter.DEFAULT, mut scratch)?
+    let ok2 = false
+    if h2 is .Some(hh) {
+        ok2 = pq_near(hh.distance, 2.0f32, 0.01f32)
+    }
+    if ok2 {
+        lines.push(PqLine { name: "edge compound cast", ok: true, detail: "cast stops at 2.0 m" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge compound cast", ok: false, detail: "expected a 2.0 m cast stop" })
+    }
+    // 2. trimesh ramp (plane y = x over x in [0, 2]): a down ray at x = 1
+    // must hit (1, 1, 0) at distance 4.
+    let w2 = sang_physics.World.new(PQ_CONFIG)
+    let verts: Vec<math.Vec3> = Vec.with_capacity(4u64)
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    verts.push(math.Vec3.new(2.0f32, 2.0f32, 1.0f32))
+    verts.push(math.Vec3.new(2.0f32, 2.0f32, -1.0f32))
+    let idx: Vec<u32> = Vec.with_capacity(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    let mesh = w2.add_mesh(verts.view_of(), idx.view_of())?
+    let _ = pq_static(mut w2, sang_physics.Shape.TriMesh { mesh: mesh }, math.Vec3.ZERO)?
+    let h3 = sang_physics.queries.raycast(w2, math.Vec3.new(1.0f32, 5.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ok3 = false
+    if h3 is .Some(hh) {
+        ok3 = pq_near(hh.distance, 4.0f32, 0.001f32) && pq_vnear(hh.point, math.Vec3.new(1.0f32, 1.0f32, 0.0f32), 0.001f32)
+    }
+    if ok3 {
+        lines.push(PqLine { name: "edge trimesh ramp", ok: true, detail: "ramp hit at (1, 1, 0), 4 m" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge trimesh ramp", ok: false, detail: "expected a 4 m hit at (1, 1, 0)" })
+    }
+    // 3. sensors: excluded by the default filter, included by QueryFilter.ALL.
+    let w3 = sang_physics.World.new(PQ_CONFIG)
+    let _ = pq_static_layer(mut w3, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.ZERO, 1u32, true)?
+    let _ = pq_static(mut w3, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(5.0f32, 0.0f32, 0.0f32))?
+    let origin = math.Vec3.new(-5.0f32, 0.0f32, 0.0f32)
+    let h4 = sang_physics.queries.raycast(w3, origin, math.Vec3.X, 20.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    let ok4 = false
+    if h4 is .Some(hh) {
+        ok4 = pq_near(hh.distance, 9.0f32, 0.001f32)
+    }
+    let h5 = sang_physics.queries.raycast(w3, origin, math.Vec3.X, 20.0f32, sang_physics.queries.QueryFilter.ALL)?
+    let ok5 = false
+    if h5 is .Some(hh) {
+        ok5 = pq_near(hh.distance, 4.0f32, 0.001f32)
+    }
+    if ok4 && ok5 {
+        lines.push(PqLine { name: "edge sensors", ok: true, detail: "default filter skips the sensor, ALL hits it first" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge sensors", ok: false, detail: "expected 9 m (default) and 4 m (ALL) hits" })
+    }
+    // 4. layers: a visual-layer collider is invisible to a simulation mask.
+    let cw = sang.collision_world_new_bounds(1.0f32, -16.0f32, -16.0f32, 32u64, 32u64)
+    let _ = sang.add_circle(mut cw, sang.collision_circle(0.0f32, 0.0f32, 1.0f32))
+    let _ = sang.add_collider(mut cw, sang.COLLIDER_LAYER_VISUAL, sang.ColliderShape.Circle { circle: sang.collision_circle(-3.0f32, 0.0f32, 1.0f32) }, 0.0f32, 0.0f32)
+    let s1 = sang.raycast_layer(cw, sang.COLLIDER_LAYER_SIMULATION, -5.0f32, 0.0f32, 20.0f32, 0.0f32)
+    let s2 = sang.raycast_layer(cw, sang.COLLIDER_LAYER_ALL, -5.0f32, 0.0f32, 20.0f32, 0.0f32)
+    let w4 = sang_physics.World.new(PQ_CONFIG)
+    let _ = pq_static_layer(mut w4, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.ZERO, 1u32, false)?
+    let _ = pq_static_layer(mut w4, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(-3.0f32, 0.0f32, 0.0f32), 2u32, false)?
+    let f1 = sang_physics.queries.QueryFilter { layer: 1u32, mask: 1u32, sensors: false }
+    let f2 = sang_physics.queries.QueryFilter { layer: 1u32, mask: 3u32, sensors: false }
+    let m1 = sang_physics.queries.raycast(w4, origin, math.Vec3.X, 20.0f32, f1)?
+    let m2 = sang_physics.queries.raycast(w4, origin, math.Vec3.X, 20.0f32, f2)?
+    let ok6 = false
+    let d6: str = "missing hit on one side"
+    if s1 is .Some(a) && m1 is .Some(b) && s2 is .Some(cc) && m2 is .Some(dd) {
+        d6 = "sang t1=${a.t} t2=${cc.t}, mine d1=${b.distance} d2=${dd.distance}"
+        ok6 = pq_near(a.t * 20.0f32, b.distance, 0.001f32) && pq_near(cc.t * 20.0f32, dd.distance, 0.001f32) && pq_near(a.t * 20.0f32, 4.0f32, 0.001f32) && pq_near(cc.t * 20.0f32, 1.0f32, 0.001f32)
+    }
+    if ok6 {
+        lines.push(PqLine { name: "edge layers", ok: true, detail: "mask 1 hits at 4 m, mask 3 at 1 m on both sides" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge layers", ok: false, detail: d6 })
+    }
+    // 5. heightfield outside the grid: sang falls back to base_y, queries miss.
+    let rngf = PqRng { state: PQ_SCENE_SEED }
+    let (field, pwf) = pq_build_field(mut rngf)?
+    let h6 = sang_physics.queries.raycast(pwf, math.Vec3.new(10.0f32, 5.0f32, 10.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+    let outside = sang.ground_field_at(field, 10.0f32, 10.0f32)
+    if h6 is .None && pq_near(outside, 0.0f32, 0.0001f32) {
+        lines.push(PqLine { name: "edge field outside", ok: true, detail: "queries miss, sang falls back to base_y" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge field outside", ok: false, detail: "expected a queries miss and sang base_y fallback" })
+    }
+    // 6. cast starting inside a target reports distance 0.
+    let w5 = sang_physics.World.new(PQ_CONFIG)
+    let _ = pq_static(mut w5, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.ZERO)?
+    let pose5 = sang_physics.ShapePose { position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY }
+    let h7 = sang_physics.queries.shape_cast(w5, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose5, math.Vec3.X, 10.0f32, sang_physics.queries.QueryFilter.DEFAULT, mut scratch)?
+    let ok7 = false
+    if h7 is .Some(hh) {
+        ok7 = pq_near(hh.distance, 0.0f32, 0.0001f32)
+    }
+    if ok7 {
+        lines.push(PqLine { name: "edge cast inside", ok: true, detail: "start inside reports distance 0" })
+    } else {
+        fails += 1u64
+        lines.push(PqLine { name: "edge cast inside", ok: false, detail: "expected distance 0 from inside" })
+    }
+    fails
+}
+
+// --- suite ---
+fn pq_collect(mut lines: Vec<PqLine>) -> PqCounts fails { sang_physics.PhysicsError, sang_physics.queries.QueryError } {
+    let rng_scene = PqRng { state: PQ_SCENE_SEED }
+    let (cw, pw) = pq_build_sim(mut rng_scene)?
+    let (cw3, pw3) = pq_build_solids(mut rng_scene)?
+    let (field, pwf) = pq_build_field(mut rng_scene)?
+    let rng = PqRng { state: PQ_SEED }
+    let sscratch = sang.solids_scratch()
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    let out: Vec<sang_physics.queries.OverlapHit> = Vec.with_capacity(64u64)
+    let c = PqCounts { cases: 0u64, skipped: 0u64, mismatches: 0u64, divergences: 0u64 }
+    let i = 0u64
+    while i < PQ_CASES {
+        let k = i % 6u64
+        c = if k == 0u64 {
+            pq_case_ray2d(mut rng, cw, pw, c, mut lines)?
+        } else if k == 1u64 {
+            pq_case_sweep2d(mut rng, cw, pw, mut scratch, c, mut lines)?
+        } else if k == 2u64 {
+            pq_case_ray3d(mut rng, cw3, pw3, mut sscratch, c, mut lines)?
+        } else if k == 3u64 {
+            pq_case_sweep3d(mut rng, cw3, pw3, mut sscratch, mut scratch, c, mut lines)?
+        } else if k == 4u64 {
+            pq_case_overlap3d(mut rng, cw3, pw3, mut sscratch, mut out, mut scratch, c, mut lines)?
+        } else {
+            pq_case_field(mut rng, field, pwf, c, mut lines)?
+        }
+        i += 1u64
+    }
+    let edge_fails = pq_edge_checks(mut lines)?
+    let c2 = PqCounts { mismatches: c.mismatches + edge_fails, ..c }
+    lines.push(PqLine { name: "summary", ok: c2.mismatches == 0u64, detail: "${c2.cases} seeded cases, ${c2.skipped} skipped (start near target), ${c2.mismatches} mismatches, ${c2.divergences} divergences (sang 3D sweep cap)" })
+    c2
+}
+
+fn pq_json_report(c: PqCounts, lines: Vec<PqLine>) -> str {
+    let j: str = "{"
+    j.push(PQ_Q)
+    j.push("schema_version")
+    j.push(PQ_Q)
+    j.push(": 1, ")
+    j.push(PQ_Q)
+    j.push("cases")
+    j.push(PQ_Q)
+    j.push(": ")
+    j.push("${c.cases}")
+    j.push(", ")
+    j.push(PQ_Q)
+    j.push("skipped")
+    j.push(PQ_Q)
+    j.push(": ")
+    j.push("${c.skipped}")
+    j.push(", ")
+    j.push(PQ_Q)
+    j.push("mismatches")
+    j.push(PQ_Q)
+    j.push(": ")
+    j.push("${c.mismatches}")
+    j.push(", ")
+    j.push(PQ_Q)
+    j.push("divergences")
+    j.push(PQ_Q)
+    j.push(": ")
+    j.push("${c.divergences}")
+    j.push(", ")
+    j.push(PQ_Q)
+    j.push("ok")
+    j.push(PQ_Q)
+    j.push(": ")
+    j.push(if c.mismatches == 0u64 { "true" } else { "false" })
+    j.push(", ")
+    j.push(PQ_Q)
+    j.push("lines")
+    j.push(PQ_Q)
+    j.push(": [")
+    let i = 0u64
+    while i < lines.len() {
+        let l = lines[i]
+        if i > 0u64 {
+            j.push(", ")
+        }
+        j.push("{")
+        j.push(PQ_Q)
+        j.push("name")
+        j.push(PQ_Q)
+        j.push(": ")
+        j.push(pq_json_quote(l.name))
+        j.push(", ")
+        j.push(PQ_Q)
+        j.push("ok")
+        j.push(PQ_Q)
+        j.push(": ")
+        j.push(if l.ok { "true" } else { "false" })
+        j.push(", ")
+        j.push(PQ_Q)
+        j.push("detail")
+        j.push(PQ_Q)
+        j.push(": ")
+        j.push(pq_json_quote(l.detail))
+        j.push("}")
+        i += 1u64
+    }
+    j.push("]}")
+    j
+}
+
+fn pq_suite(json: bool) -> u8 needs { std.sys.Stdio } fails { sang_physics.PhysicsError, sang_physics.queries.QueryError } {
+    let lines: Vec<PqLine> = []
+    let c = pq_collect(mut lines)?
+    if json {
+        pq_out(pq_json_report(c, lines))
+        pq_out("\n")
+    } else {
+        let i = 0u64
+        while i < lines.len() {
+            let l = lines[i]
+            pq_out(l.name)
+            pq_out(": ")
+            pq_out(if l.ok { "OK - " } else { "FAIL - " })
+            pq_out(l.detail)
+            pq_out("\n")
+            i += 1u64
+        }
+        pq_out(if c.mismatches == 0u64 { "result: all parity cases pass\n" } else { "result: parity mismatches found\n" })
+    }
+    if c.mismatches == 0u64 {
+        0u8
+    } else {
+        4u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let json = false
+        let help = false
+        let bad = false
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--json" {
+                json = true
+            } else if a == "--help" || a == "-h" {
+                help = true
+            } else {
+                bad = true
+            }
+            i += 1u64
+        }
+        if help || bad {
+            pq_out("usage: physics-queries [--json]\n")
+            if bad {
+                2u8
+            } else {
+                0u8
+            }
+        } else {
+            let code: u8 = try {
+                let c = pq_suite(json)?
+                c
+            } catch {
+                sang_physics.PhysicsError.CapacityFull => 1u8,
+                sang_physics.PhysicsError.InvalidShape => 1u8,
+                sang_physics.PhysicsError.InvalidMass => 1u8,
+                sang_physics.PhysicsError.InvalidInput => 1u8,
+                sang_physics.PhysicsError.StaleId => 1u8,
+                sang_physics.PhysicsError.StaticShapeOnDynamicBody => 1u8,
+                sang_physics.PhysicsError.UnsupportedShape => 1u8,
+                sang_physics.PhysicsError.UnsupportedPair => 1u8,
+                sang_physics.queries.QueryError.InvalidInput => 1u8,
+                sang_physics.queries.QueryError.CapacityFull => 1u8,
+                sang_physics.queries.QueryError.UnsupportedShape => 1u8,
+                sang_physics.queries.QueryError.UnsupportedPair => 1u8,
+            }
+            code
+        }
+    }
+}
