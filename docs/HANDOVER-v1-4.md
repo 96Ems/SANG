@@ -32,8 +32,11 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.3 consolidated, Blood 0
   (`AudioHostC` extern service + `AudioHostLive` layer), `ogg_host.blood`
   (`OggHostC` + `OggHostLive`), `rt_exports.blood` (thin `@export` wrappers
   calling `sang.audio.core.sang_audio_rt_*`). Tests:
-  `audio_rt_host_tests.blood` (2), `audio_reverb_host_tests.blood` (2),
-  `audio_spatial_host_tests.blood` (1), `ogg_tests.blood` (3), 8 total.
+  `audio_rt_host_tests.blood` (2), `audio_reverb_host_tests.blood` (1),
+  `audio_spatial_host_tests.blood` (1), `ogg_tests.blood` (3), 7 total. The
+  load-sensitive reverb cost test stays in the top-level `sang` package
+  (`sang/audio_host_cost_tests.blood`, 1 test) so the consolidation retry can
+  select it by name.
 - `sang.assets.audio`: keeps `wav.blood`, `ogg.blood` (calls qualified
   `sang.core.platform_api.OggHost`), `audio_clip.blood` and 11 WAV tests;
   loses its FFI block and caps (now `caps: []`), depends on
@@ -58,7 +61,7 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.3 consolidated, Blood 0
 - `./scripts/blood test --release sang.audio.core`: 11/11.
 - `./scripts/blood test --release sang.audio.procedural`: 9/9.
 - `./scripts/blood test --release sang.audio.spatial`: 10/10.
-- `./scripts/blood test --release sang.platform.audio`: 8/8.
+- `./scripts/blood test --release sang.platform.audio`: 7/7.
 - `./scripts/blood test --release sang.assets.audio`: 11/11.
 - `./scripts/blood test --release sang --timeout 600`: 628 picked. The
   pre-existing reverb real-time cost test (threshold 1067 us) can fail under

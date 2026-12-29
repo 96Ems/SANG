@@ -95,9 +95,9 @@ Linux and Windows share all of this code; only the device backend differs
   (unit test + SHA-256 of the demo WAVs). The tail is cut to exact zero
   below a 1e-7 block peak and every line write is flushed below 1e-20 (no
   denormals); the limiter still bounds the sum (no saturation).
-- Cost: measured in `sang.audio.core` `audio_reverb_tests.blood` - 32 voices + hangar reverb
-  stays under 10 % of the 10.67 ms block deadline (mix_us_worst < 1067 us,
-  no block over deadline).
+- Cost: measured in `sang/audio_host_cost_tests.blood` (top-level `sang`
+  package) - 32 voices + hangar reverb stays under 10 % of the 10.67 ms block
+  deadline (mix_us_worst < 1067 us, no block over deadline).
 
 ## Measurement (implemented)
 - `sang/platform/audio/audio_host.c` times every block around `sang_audio_rt_block` with the
@@ -126,9 +126,9 @@ Linux and Windows share all of this code; only the device backend differs
   per preset with decaying energy and exact final silence; bit-identical
   re-render; fade back to dry bit-identical to always-dry; click-free place
   fades retargeted mid-fade; no denormals and no saturation.
-- `sang.platform.audio` `audio_reverb_host_tests.blood` (2 tests): real-time
-  cost under 10 % of the deadline with 32 voices; real-time tail through the
-  C host.
+- `sang.platform.audio` `audio_reverb_host_tests.blood` (1 test): real-time
+  tail through the C host; the load-sensitive cost test is in top-level
+  `sang/audio_host_cost_tests.blood` (1 test).
 - `sang.audio.spatial` `audio_spatial_tests.blood` (10 tests): mapping bounds
   and monotonicity; walled vs open level with no invalid sample and no
   saturation; click-free wall slam on a loop; bus lowpass muffle and reopen;

@@ -349,7 +349,7 @@ host presents with Metal and does not offer one yet.
   --release sang selects all 628 tests under sang/ (including extracted
   packages inside it: sang.collision 45, sang.assets.gltf 33,
   sang.assets.textures 8, sang.assets.audio 11, sang.audio.core 11,
-  sang.audio.procedural 9, sang.audio.spatial 10, sang.platform.audio 8,
+  sang.audio.procedural 9, sang.audio.spatial 10, sang.platform.audio 7,
   sang.core.time 6, sang.core.serialize 3, sang.core.io 7,
   sang.core.input 25); blood test
   --release sang.assets.gltf selects one package. scripts/verify runs check, the
