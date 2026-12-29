@@ -60,6 +60,12 @@ with friction, restitution, rolling resistance and sleeping, `ccd` motion
 clamping for fast bodies, and contact events. Full API:
 [docs/api/physics3d.md](docs/api/physics3d.md).
 
+Query API (raycast, shape cast, overlap, closest point, shape distance,
+with layer/mask/sensor filters) lives in the companion
+`sang_physics.queries` package: [docs/api/physics-queries.md](docs/api/physics-queries.md),
+parity-checked against `sang.collision`/`sang.solids` by
+`examples/physics_queries`.
+
 Captures from a small private test game built on the public API only —
 ballistics against stacks, pins and breakable plates:
 

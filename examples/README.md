@@ -12,6 +12,7 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`scale`](scale/) | Instance and character count scaling with P50/P95/P99 frame timings. |
 | [`spatial`](spatial/) | Spatial audio occlusion, bus filters and reverb with synthetic sounds. |
 | [`physics`](physics/) | Visual limb IK, body contact and weapon contact on a rigged character. |
+| [`physics_queries`](physics_queries/) | Parity of `sang_physics.queries` against `sang.collision`/`sang.solids`: 1 000 seeded cases (ray, sweep, overlap, heightfield) and fixed edge cases; human and `--json` report, exit codes 0/4/2/1. |
 | [`weapon_proof`](weapon_proof/) | Weapon contact board and orthographic depth occlusion proof. |
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |

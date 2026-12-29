@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/proofs/replay/bot in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS, physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance). Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/proofs/replay/bot in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -483,6 +483,42 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   impulse summed over the whole step.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
+
+## Physics queries (package `sang_physics.queries`)
+
+Optional workspace package `sang_physics.queries` (namespace
+`sang_physics.queries`, dependencies `math` + `sang_physics`, no FFI, no
+GPU): deterministic, allocation-free queries over a `sang_physics.World`.
+Full reference: `docs/api/physics-queries.md`.
+
+```blood
+let hit = sang_physics.queries.raycast(w, origin, dir, 100.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+let cast = sang_physics.queries.shape_cast(w, Shape.Sphere { radius: 0.5f32 }, pose, dir, 10.0f32, sang_physics.queries.QueryFilter.DEFAULT, mut scratch)?
+let near = sang_physics.queries.closest_point(w, point, 2.0f32, sang_physics.queries.QueryFilter.DEFAULT)?
+```
+
+- Filters: `QueryFilter { layer, mask, sensors }`; a collider matches when
+  `(filter.mask & c.layer) != 0 && (c.mask & filter.layer) != 0`, and
+  sensors are skipped unless `sensors: true`. `QueryFilter.ALL` matches
+  everything.
+- Zero heap allocation: collection queries append to caller buffers with an
+  explicit `cap`; `shape_cast` reuses a caller `scratch` (`Vec<ContactPoint>`,
+  capacity >= 8). Proven by a `@budget(max_heap_allocs: 0)` test.
+- Conventions: directions are normalized internally, distances are meters
+  along the normalized direction, normals point from the surface toward the
+  query, a query starting inside a target reports distance 0 with the
+  outward least-penetration normal, and exact ties keep the first
+  storage-slot collider.
+- Limits: linear scan over colliders, trimesh rays iterate triangles,
+  heightfield rays march in half-cell steps, non-sphere casts against
+  trimesh/heightfield are refused (`UnsupportedPair`), and non-sphere cast
+  normals are GJK-manifold approximations. The cast march caps at 128
+  iterations; the sang 3D sweeps cap at 32.
+- Parity example: `examples/physics_queries` — 1 000 seeded cases against
+  `sang.collision`/`sang.solids` and fixed edge cases, human and `--json`
+  report.
+- Tests: `./scripts/blood test --release sang_physics.queries` (always
+  `--release`, always target the package).
 
 ## Save files (atomic, versioned, migratable)
 

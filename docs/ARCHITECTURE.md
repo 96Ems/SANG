@@ -3,10 +3,12 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 27 members (workspace.blood): the sang library itself, the
-sang_physics rigid-body package, the viewer and cli, thirteen examples
+workspace of 29 members (workspace.blood): the sang library itself, the
+sang_physics rigid-body package and its sang_physics/queries query
+package, the viewer and cli, fourteen examples
 (minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd,
-street, scale, normal_map, puddle_normal, resload, spatial, proofs), and the vendored dependencies under
+street, scale, normal_map, puddle_normal, resload, spatial, proofs,
+physics_queries), and the vendored dependencies under
 vendor/ (abi, image, math, ui and the ui.* satellite packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
 and the game state. Blood 0.0.25, release builds on the reference
