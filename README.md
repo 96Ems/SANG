@@ -17,7 +17,7 @@ for "blood", a wink to the language it is built with.
 SANG provides the building blocks a native game needs: deterministic
 fixed-timestep simulation, glTF 2.0 loading with skeletal animation, a GPU
 3D rendering pipeline (forward and deferred HDR), cameras, keyboard, mouse and
-gamepad input, collisions, navigation, spatial audio, save files, and debugging
+gamepad input, collisions, a generic movement controller, navigation, spatial audio, save files, and debugging
 tools. It runs on Linux and Windows. It is a library, not an application: your
 game owns the main loop and the window.
 
@@ -42,6 +42,11 @@ file and see the same image.
 - **Rigid-body physics** (`sang_physics` package): deterministic 3D rigid
   bodies — sub-stepped solver, friction, restitution, sleeping, `ccd` motion
   clamping, contact events. See [Rigid-body physics](#rigid-body-physics).
+- **Movement controller** (package `sang.move.controller`): deterministic
+  capsule controller over solid boxes and height-field ramps — move-and-slide,
+  custom gravity, jump, walkable slopes, stairs/platform step-up, landing,
+  surfaces, air control, multi-DOF input and state hashes. See
+  [Movement controller](#movement-controller).
 - **Visual physics** (`debris.blood`, `corpse.blood`, `body_contact.blood`,
   `weapon_contact.blood`): bouncing debris and corpse slide following an
   optional GroundField (corpses fit the ground plane under their witnesses),
@@ -74,6 +79,39 @@ Current limits: no joints yet, and convex shapes against triangle meshes
 have no contact handler — the step fails with an explicit `UnsupportedPair`
 error instead of tunneling silently. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
+
+### Movement controller
+
+The optional `sang.move.controller` package (namespace
+`sang.r#move.controller` in source, because `move` is a Blood keyword)
+provides a deterministic kinematic capsule controller. `move_step` takes an
+explicit `MoveState`, `MoveInput`, `MoveConfig`, a static `MoveWorld` and a
+fixed `dt`, and returns the next state with contacts and event flags. It
+handles walls and sliding, thin-wall anti-tunneling, custom gravity, jumps,
+slopes with a configurable limit, stairs/step-up, platforms, landing, ground
+snapping and air control; it has no genre rules. Full reference:
+[docs/api/move-controller.md](docs/api/move-controller.md).
+
+```blood
+let world = sang.r#move.controller.move_world_new(2.0f32)
+let _ = sang.r#move.controller.move_world_add_box(mut world, 1.0f32, -1.0f32, 1.6f32, 1.0f32, 0.0f32, 0.2f32)
+let config = sang.r#move.controller.MoveConfig {}
+let state = sang.r#move.controller.MoveState { grounded: true, surface: .Ground }
+let step = sang.r#move.controller.move_step(state, input, config, mut world, sang.r#move.controller.MOVE_FIXED_DT)?
+state = step.state
+```
+
+All engine queries live in one internal adapter (`query_adapter.blood`) so a
+later migration to `sang_physics.queries` stays local. `examples/move_probe`
+runs a scripted course (stairs, platform, ramp, wall, bypass, jump, rest)
+with a proof chain, human report, `--json` and exit codes 0/4/2/1:
+
+```sh
+./scripts/blood build move_probe.main --release -o out/move_probe
+env -u LD_LIBRARY_PATH ./out/move_probe --json
+./scripts/blood test --release sang.move.controller --show-output
+./scripts/blood test --release move_probe --show-output
+```
 
 ### Rendering
 - **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
@@ -355,11 +393,13 @@ Known limits:
 - Audio output on Linux uses ALSA only.
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
+- The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
 
 ## Repository layout
 
 ```
 sang/          the library package (namespace sang, no entry point)
+sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)

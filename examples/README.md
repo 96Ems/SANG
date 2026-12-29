@@ -16,6 +16,7 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
 | [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. |
+| [`move_probe`](move_probe/) | Movement controller probe: scripted capsule course (stairs, platform, ramp, wall, bypass, jump, rest) with proof chain, zero-penetration check, deterministic repetition; human and --json report, exit codes 0/4/2/1. |
 
 ## street
 

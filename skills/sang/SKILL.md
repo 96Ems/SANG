@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/proofs/replay/bot in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/movement/controller/proofs/replay/bot in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -352,6 +352,55 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 - `procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `GlbStaticScene`), street grid queries.
 
+## Movement controller (package `sang.move.controller`)
+
+Optional deterministic kinematic capsule controller over a static
+`MoveWorld` (solid boxes + one bilinear height field). `move` is a Blood
+keyword: files declare `namespace sang.r#move.controller` and consumers
+write `sang.r#move.controller.<item>`; the package name in `package.blood`
+is `sang.move.controller`.
+
+```blood
+// Dep { name: "sang.move.controller", caps: [.Fs, .Process] } in package.blood
+let world = sang.r#move.controller.move_world_new(2.0f32)
+let _ = sang.r#move.controller.move_world_add_box(mut world, 1.0f32, -1.0f32, 1.6f32, 1.0f32, 0.0f32, 0.2f32)
+// Optional ramp: sang.r#move.controller.move_world_set_heightfield(mut world, ...)
+let config = sang.r#move.controller.MoveConfig {}      // radius .35, height 1.7, gravity -20, jump 6.5, slope 45 deg
+let state = sang.r#move.controller.MoveState { grounded: true, surface: .Ground }
+let input = sang.r#move.controller.MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), jump: false }
+let step = sang.r#move.controller.move_step(state, input, config, mut world, sang.r#move.controller.MOVE_FIXED_DT)?
+state = step.state                                      // position = feet bottom center
+let pen = sang.r#move.controller.move_penetration(mut world, state, config)?
+```
+
+- `MoveState`: `position` (feet point = bottom center of the capsule),
+  `velocity`, `grounded`, `surface` (`Air`/`Ground`/`Slope`),
+  `ground_normal`. `MoveConfig` fields: `radius`, `height`, `gravity`
+  (vertical Y, negative downward, 0 disables), `max_speed`,
+  `ground_accel`, `air_accel`, `ground_friction`, `jump_speed`,
+  `max_slope_deg`, `step_height`, `snap_distance`, `max_fall_speed`.
+- `MoveStep` returns `state`, up to 4 `contacts` (`kind`, `normal`,
+  `index`; ground uses `MOVE_TERRAIN_INDEX`), and flags `jumped`,
+  `landed`, `hit_wall`, `hit_ceiling`, `stepped_up`.
+- `move_state_hash(state)` hashes raw state bits for replay chains;
+  `move_penetration` reports residual overlap (`fails { MoveError }`).
+- Query isolation: only `query_adapter.blood` names `sang.collision` /
+  `sang.solids` (wrapping a `CollisionWorld` + `SolidsScratch`). Swapping to
+  `sang_physics.queries` later edits that one file and the package deps,
+  not the controller.
+- Traps: fixed `dt` per tick (use `MOVE_FIXED_DT`), `wish_dir` is
+  world-space and Y-ignored with XZ length clamped to 1; `jump` is level
+  (holding it re-jumps on landing); only static boxes and Y height fields
+  are supported (no moving platforms, rigid bodies, trimesh or sideways
+  gravity); step-up may advance forward by up to `radius + MOVE_SKIN`;
+  height-field terrain is point-sampled under the capsule center. No genre
+  rules (no wall run, crouch, combat).
+- Proof: `examples/move_probe` runs a scripted course (stairs, platform,
+  ramp, wall, bypass, jump, rest), prints a human report or `--json`, and
+  exits 0/4/2/1. Run `./scripts/blood build move_probe.main --release -o
+  out/move_probe` then `env -u LD_LIBRARY_PATH ./out/move_probe`; docs:
+  `docs/api/move-controller.md`.
+
 ## Debug metrics
 
 `debug.blood` — `DebugState`: FPS counted only on presents accepted by
@@ -561,6 +610,9 @@ let moved = sang.walk_apply_input(world, x, z, decision.input, speed, radius)
   `~/.local`; named actions instead of raw key codes.
 - Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
 - Not supported yet anywhere: joints and stacking rigid bodies, macOS.
+  The movement controller is kinematic and capsule-only over static boxes
+  and one height field (no moving platforms, rigid-body coupling or
+  non-vertical gravity).
   Normal maps are limited to the textured model path, not merged R1, cutout
   passes or staged loading. On wet static ground the puddle mask and the pool
   flattening read the geometric normal (GB0.w = 1 flags mapped pixels,
@@ -571,6 +623,7 @@ let moved = sang.walk_apply_input(world, x, z, decision.input, speed, radius)
 ```sh
 ./scripts/blood check                      # workspace
 ./scripts/blood test --release sang        # sang package tests ONLY
+./scripts/blood test --release sang.move.controller --show-output  # movement controller tests
 ./scripts/blood lint sang
 ./scripts/blood build sang_viewer.main --release -o out/sang-viewer
 ./scripts/check_docs                       # documentation coverage

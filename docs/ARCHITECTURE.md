@@ -3,11 +3,13 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 27 members (workspace.blood): the sang library itself, the
-sang_physics rigid-body package, the viewer and cli, thirteen examples
-(minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd,
-street, scale, normal_map, puddle_normal, resload, spatial, proofs), and the vendored dependencies under
-vendor/ (abi, image, math, ui and the ui.* satellite packages, verify).
+workspace of 29 members (workspace.blood): the sang library itself, the
+sang.move.controller movement-controller package (folder
+sang/move/controller/), the sang_physics rigid-body package, the viewer and
+cli, fourteen examples (minimal, physics, weapon_proof, debris_proof,
+corpse_proof, crowd, street, scale, normal_map, puddle_normal, resload,
+spatial, proofs, move_probe), and the vendored dependencies under vendor/
+(abi, image, math, ui and the ui.* satellite packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
 and the game state. Blood 0.0.25, release builds on the reference
 machine (dev builds fail there with a TLS error).
@@ -31,6 +33,8 @@ benchmarks (docs/BENCHMARKS.md).
 |  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
 |  sang_physics (opt. pkg)   |  deterministic 3D rigid bodies: sub-stepped solver,       |
 |                            |  sleeping, ccd motion clamp, contact events               |
+|  sang.move.controller      |  optional kinematic capsule movement controller: move-and- |
+|  (sang/move/controller/)   |  slide, gravity, jump, slopes, stairs, surfaces, adapter  |
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
 |  replay, walk_bot          |  game proofs: per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot
 |  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
@@ -299,15 +303,17 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          25 members: sang, sang_physics, viewer, cli, examples/*, vendor/*
+workspace.blood          29 members: sang, sang/move/controller, sang_physics, viewer, cli, examples/*, vendor/*
 sang/                    the library package
   package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
   *.c, *.h               FFI C sources and interface headers
+sang/move/controller/    optional movement controller package (deps: sang, math)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
 examples/                minimal, physics, weapon_proof, debris_proof,
                          corpse_proof, crowd (GPU bench), street, scale
-                         (scale bench), normal_map, resload, spatial
+                         (scale bench), normal_map, resload, spatial, proofs,
+                         move_probe
 viewer/                  demo executable (sang_viewer.main)
 cli/                     sang command-line application (sang_cli.main)
 vendor/                  vendored dependencies
