@@ -377,7 +377,7 @@ for a complete guide from empty directory to animated model.
 
 ## Prerequisites
 
-On both systems: **Blood** 0.0.25 (pre-alpha), **wgpu-native** 29.0.1.1, and
+On both systems: **Blood** 0.0.26 (pre-alpha), **wgpu-native** 29.0.1.1, and
 **Clang** 19 or later (C23, `#embed`) for the C sources.
 
 - **Linux x86-64**: Wayland or XCB, a **Vulkan** driver, and the development
@@ -440,7 +440,7 @@ packages have their own tests (`./scripts/blood test --release street`,
 
 ## Status and limits
 
-SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.25).
+SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.26).
 Expect breaking changes between any two versions. No backward
 compatibility is guaranteed before 1.0.
 
