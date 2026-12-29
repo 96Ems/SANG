@@ -15,6 +15,7 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`weapon_proof`](weapon_proof/) | Weapon contact board and orthographic depth occlusion proof. |
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
+| [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. |
 
 ## street
 

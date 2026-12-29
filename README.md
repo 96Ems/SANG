@@ -162,6 +162,21 @@ env -u LD_LIBRARY_PATH ./out/normal-map --out out/normalmaps --size 1024 --width
 - **Hot reload** (`reload.blood`): models and textures reload while the game
   runs, during development only; an invalid file keeps the previous version.
 
+### Game proofs
+- **Per-step fingerprints** (`replay.blood`): FNV-1a 64 over raw state bits,
+  chained per tick; same seed + same inputs give the same chain on the same
+  build and platform (cross-platform bit-exactness is not claimed).
+- **Replay logs** (`replay.blood`): one input word per tick in a checksummed
+  file; two runs compare fingerprint by fingerprint and report the first
+  diverging tick.
+- **Crash replays** (`replay.blood`): a failure is captured with its input log
+  and minimized by delta debugging to the shortest log that still reproduces
+  it.
+- **Traversal bot** (`walk_bot.blood`): walks the deterministic navgrid path,
+  one quantized input word per tick; a stuck bot reports the level not
+  playable, with the replay that shows the problem. See
+  [examples/proofs](examples/proofs/).
+
 ### Scenes and command line
 - **Text scenes** (`scene*.blood`, [docs/SCENES.md](docs/SCENES.md)): models,
   prefabs, lights, ground, puddles and cameras in one readable file, with
@@ -304,7 +319,8 @@ Package {
 
 Tests are colocated with sources in `*_tests.blood` files. The example
 packages have their own tests (`./scripts/blood test --release street`,
-`./scripts/blood test --release crowd`).
+`./scripts/blood test --release crowd`,
+`./scripts/blood test --release proofs`).
 
 ## Platforms tested
 
@@ -338,6 +354,7 @@ Known limits:
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
 - The software rasterizer is a fallback for headless captures.
+- Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
 
 ## Repository layout
 
@@ -346,6 +363,7 @@ sang/          the library package (namespace sang, no entry point)
 sang_physics/  optional rigid-body package (namespace sang_physics)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
+examples/      example programs and proofs (examples/README.md)
 docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)
 scripts/       build, verification, and documentation scripts

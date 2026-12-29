@@ -3,10 +3,10 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 25 members (workspace.blood): the sang library itself, the
-sang_physics rigid-body package, the viewer and cli, eleven examples
+workspace of 27 members (workspace.blood): the sang library itself, the
+sang_physics rigid-body package, the viewer and cli, thirteen examples
 (minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd,
-street, scale, normal_map, resload, spatial), and the vendored dependencies under
+street, scale, normal_map, puddle_normal, resload, spatial, proofs), and the vendored dependencies under
 vendor/ (abi, image, math, ui and the ui.* satellite packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
 and the game state. Blood 0.0.25, release builds on the reference
@@ -32,6 +32,7 @@ benchmarks (docs/BENCHMARKS.md).
 |  sang_physics (opt. pkg)   |  deterministic 3D rigid bodies: sub-stepped solver,       |
 |                            |  sleeping, ccd motion clamp, contact events               |
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
+|  replay, walk_bot          |  game proofs: per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot
 |  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
 |  reload                     |  dev-time hot reload of models and textures on the resource registry
 |  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
@@ -121,6 +122,7 @@ deterministic:
 
 - Fixed 60 Hz timestep — no variable delta time in simulation.
 - same_state() compares state bits for replay verification.
+- replay.blood proves it: per-step fingerprint chains, replay comparison with the first diverging tick, and minimized crash replays (same build and platform; cross-platform bit-exactness is not claimed).
 - procgen.blood generates terrain from integer seeds.
 - Catch-up is bounded; excess time is dropped, never spirals.
 
