@@ -14,6 +14,7 @@ documented here.
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
 | Physics queries (package `sang_physics.queries`) | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World`, with layer/mask/sensor filters |
+| Dense grid counting sort (package `sang_physics`) | [grid-sort.md](grid-sort.md) | Stable counting sort in a dense XZ grid: per-cell counts, prefix offsets, stable index placement, cell iteration, radius queries, nearest point; zero-allocation rebuilds |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
 | Input & Debug | [input.md](input.md) | Native mouse and keyboard, gamepad, named actions, picking, interaction, metrics |
