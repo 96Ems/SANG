@@ -71,6 +71,190 @@ pub struct WaterZone {
     pub mode: u32 = WATER_MODE_LAYERS
 }
 
+/// Art direction selected for the water system. The presets are starting
+/// values; every numeric field remains editable by the game.
+@derive(Copy, Eq)
+pub enum WaterStyle { Stylized, Realistic }
+
+/// Optional planar scene reflection. One shared plane is rendered per frame;
+/// zones at another level use the environment fallback.
+@derive(Copy)
+pub struct WaterPlanarSettings {
+    pub enabled: bool = false
+    /// Fraction of the main target size, 0.05..1 (0.5 = half resolution).
+    pub scale: f32 = 0.5f32
+    /// Maximum reflected instances across all models, 0..256.
+    pub max_instances: u64 = 64u64
+    /// Include merged mesh geometry in the reflection pass.
+    pub include_merged: bool = true
+    /// World Y of the shared reflection/refraction plane.
+    pub level: f32 = 0.0f32
+}
+
+/// One directional Gerstner wave. Direction is XZ, wavelength is meters,
+/// speed is radians/second, and steepness controls horizontal displacement.
+@derive(Copy)
+pub struct GerstnerWave {
+    pub direction_x: f32 = 0.85f32
+    pub direction_z: f32 = 0.35f32
+    pub amplitude: f32 = 0.0f32
+    pub wavelength: f32 = 12.0f32
+    pub speed: f32 = 1.1f32
+    pub steepness: f32 = 0.55f32
+}
+
+/// Global water quality and open simulation/reflection parameters. Zone
+/// colors, waves, currents and reflection/refraction strengths remain per-zone.
+@derive(Copy)
+pub struct WaterQuality {
+    pub style: WaterStyle = .Stylized
+    pub planar: WaterPlanarSettings = WaterPlanarSettings {}
+    /// Render a clipped below-water refraction target instead of the legacy
+    /// screen-space refraction approximation.
+    pub refraction_clip: bool = false
+    pub gerstner: GerstnerWave = GerstnerWave {}
+    /// Grid subdivisions per zone edge for the optional displaced water mesh.
+    pub gerstner_grid: u64 = 16u64
+    /// Blend two offset flow-map phases as in Vlachos' SIGGRAPH 2010 method.
+    pub flow_two_phase: bool = false
+    pub flow_phase_speed: f32 = 0.35f32
+    /// Noise contribution to foam breakup, 0..1.
+    pub foam_irregularity: f32 = 0.15f32
+    /// Multiplier for depth absorption, 0..4.
+    pub absorption: f32 = 1.0f32
+}
+
+/// Cartoon starting point: no scene mirror, no displaced mesh, legacy
+/// refraction and continuous shore foam. All fields can be overridden.
+pub fn WaterQuality.stylized() -> WaterQuality {
+    WaterQuality {}
+}
+
+/// Realistic starting point: half-resolution planar reflection, clipped
+/// refraction, a displaced Gerstner grid and two-phase flow.
+pub fn WaterQuality.realistic() -> WaterQuality {
+    WaterQuality {
+        style: .Realistic,
+        planar: WaterPlanarSettings { enabled: true, scale: 0.5f32, max_instances: 96u64, include_merged: true, level: 0.0f32 },
+        refraction_clip: true,
+        gerstner: GerstnerWave { direction_x: 0.85f32, direction_z: 0.35f32, amplitude: 0.35f32, wavelength: 12.0f32, speed: 1.1f32, steepness: 0.55f32 },
+        gerstner_grid: 24u64,
+        flow_two_phase: true,
+        flow_phase_speed: 0.35f32,
+        foam_irregularity: 0.65f32,
+        absorption: 1.35f32,
+    }
+}
+
+/// True when all quality values are finite and inside their documented ranges.
+pub fn water_quality_valid(q: WaterQuality) -> bool {
+    let nums: [f32; 11] = [q.planar.scale, q.planar.level, q.gerstner.direction_x,
+        q.gerstner.direction_z, q.gerstner.amplitude, q.gerstner.wavelength,
+        q.gerstner.speed, q.gerstner.steepness, q.flow_phase_speed,
+        q.foam_irregularity, q.absorption]
+    for v in nums {
+        if !water_finite(v) { return false }
+    }
+    if q.planar.scale < 0.05f32 || q.planar.scale > 1.0f32 { return false }
+    if q.planar.max_instances > 256u64 { return false }
+    if q.gerstner.wavelength <= 0.0f32 || q.gerstner.amplitude < 0.0f32 || q.gerstner.amplitude > 4.0f32 { return false }
+    if q.gerstner.steepness < 0.0f32 || q.gerstner.steepness > 1.0f32 { return false }
+    if q.gerstner_grid < 4u64 || q.gerstner_grid > 64u64 { return false }
+    if q.flow_phase_speed < 0.0f32 || q.flow_phase_speed > 4.0f32 { return false }
+    if q.foam_irregularity < 0.0f32 || q.foam_irregularity > 1.0f32 { return false }
+    if q.absorption < 0.0f32 || q.absorption > 4.0f32 { return false }
+    if q.gerstner.amplitude > 0.0f32 && std.f32.abs(q.gerstner.direction_x) + std.f32.abs(q.gerstner.direction_z) < 0.0001f32 { return false }
+    true
+}
+
+/// Displace one point by a single Gerstner wave. Invalid or zero-amplitude
+/// waves are a safe no-op, which keeps the stylized path inexpensive.
+pub fn water_gerstner(pos: math.Vec3, wave: GerstnerWave, time: f32) -> math.Vec3 {
+    if wave.amplitude == 0.0f32 || wave.wavelength <= 0.0f32 { return pos }
+    let dl = std.f32.sqrt(wave.direction_x * wave.direction_x + wave.direction_z * wave.direction_z)
+    if dl < 0.0001f32 { return pos }
+    let dx = wave.direction_x / dl
+    let dz = wave.direction_z / dl
+    let k = 6.2831853f32 / wave.wavelength
+    let phase = k * (dx * pos.x + dz * pos.z) - wave.speed * time
+    let a = wave.amplitude
+    let q = std.num.clamp<f32>(wave.steepness / (k * a), 0.0f32, 1.0f32)
+    let s = std.f32.sin(phase)
+    let c = std.f32.cos(phase)
+    math.Vec3.new(pos.x + dx * q * a * c, pos.y + a * s, pos.z + dz * q * a * c)
+}
+
+/// Analytic normal of the same Gerstner surface, with +Y for a flat wave.
+pub fn water_gerstner_normal(pos: math.Vec3, wave: GerstnerWave, time: f32) -> math.Vec3 {
+    if wave.amplitude == 0.0f32 || wave.wavelength <= 0.0f32 { return math.Vec3.Y }
+    let dl = std.f32.sqrt(wave.direction_x * wave.direction_x + wave.direction_z * wave.direction_z)
+    if dl < 0.0001f32 { return math.Vec3.Y }
+    let dx = wave.direction_x / dl
+    let dz = wave.direction_z / dl
+    let k = 6.2831853f32 / wave.wavelength
+    let phase = k * (dx * pos.x + dz * pos.z) - wave.speed * time
+    let a = wave.amplitude
+    let q = std.num.clamp<f32>(wave.steepness / (k * a), 0.0f32, 1.0f32)
+    let s = std.f32.sin(phase)
+    let c = std.f32.cos(phase)
+    let tx = math.Vec3.new(1.0f32 - dx * dx * q * a * k * s, dx * a * k * c, -dz * dx * q * a * k * s)
+    let tz = math.Vec3.new(-dx * dz * q * a * k * s, dz * a * k * c, 1.0f32 - dz * dz * q * a * k * s)
+    let n = tz.cross(tx).normalize_or_zero()
+    if n.length_sq() < 0.5f32 { math.Vec3.Y } else { n }
+}
+
+pub const WATER_QUALITY_FLOATS: u64 = 20u64
+
+priv fn water_bool_float(v: bool) -> f32 { if v { 1.0f32 } else { 0.0f32 } }
+
+/// Pack quality into a stable float layout for the separate quality host array.
+pub fn water_pack_quality(q: WaterQuality, mut out: [f32], base: u64) {
+    out[base] = if q.style == .Realistic { 1.0f32 } else { 0.0f32 }
+    out[base + 1u64] = water_bool_float(q.planar.enabled)
+    out[base + 2u64] = q.planar.scale
+    out[base + 3u64] = q.planar.max_instances.to_f32()
+    out[base + 4u64] = water_bool_float(q.planar.include_merged)
+    out[base + 5u64] = q.planar.level
+    out[base + 6u64] = water_bool_float(q.refraction_clip)
+    out[base + 7u64] = q.gerstner.direction_x
+    out[base + 8u64] = q.gerstner.direction_z
+    out[base + 9u64] = q.gerstner.amplitude
+    out[base + 10u64] = q.gerstner.wavelength
+    out[base + 11u64] = q.gerstner.speed
+    out[base + 12u64] = q.gerstner.steepness
+    out[base + 13u64] = q.gerstner_grid.to_f32()
+    out[base + 14u64] = water_bool_float(q.flow_two_phase)
+    out[base + 15u64] = q.flow_phase_speed
+    out[base + 16u64] = q.foam_irregularity
+    out[base + 17u64] = q.absorption
+    out[base + 18u64] = 0.0f32
+    out[base + 19u64] = 0.0f32
+}
+
+/// Reverse of water_pack_quality, used by the host-side setter/getter and tests.
+pub fn water_unpack_quality(v: [f32]) -> WaterQuality {
+    WaterQuality {
+        style: if v[0] > 0.5f32 { .Realistic } else { .Stylized },
+        planar: WaterPlanarSettings {
+            enabled: v[1] > 0.5f32,
+            scale: v[2],
+            max_instances: v[3].to_u64(),
+            include_merged: v[4] > 0.5f32,
+            level: v[5],
+        },
+        refraction_clip: v[6] > 0.5f32,
+        gerstner: GerstnerWave {
+            direction_x: v[7], direction_z: v[8], amplitude: v[9],
+            wavelength: v[10], speed: v[11], steepness: v[12],
+        },
+        gerstner_grid: v[13].to_u64(),
+        flow_two_phase: v[14] > 0.5f32,
+        flow_phase_speed: v[15],
+        foam_irregularity: v[16],
+        absorption: v[17],
+    }
+}
+
 /// Finite check that does not depend on std helpers: NaN fails v == v, and
 /// infinities exceed the f32 max.
 priv fn water_finite(v: f32) -> bool {
