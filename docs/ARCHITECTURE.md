@@ -3,10 +3,11 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 32 members (workspace.blood): the sang library itself, the
+workspace of 33 members (workspace.blood): the sang library itself, the
 sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package and its
-sang_physics/queries query package, the viewer and cli, sixteen examples
+sang_physics/queries query package, the viewer, cli and editor
+(package sang_editor, folder editor/), sixteen examples
 (minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd, street,
 scale, normal_map, puddle_normal, water, resload, spatial, proofs,
 physics_queries, move_probe), and the vendored dependencies under vendor/
@@ -17,16 +18,20 @@ machine (dev builds fail there with a TLS error).
 
 Repository layout: sang/ is the library (Blood modules + the FFI C
 sources), examples/ are runnable boards and benchmarks, viewer/ is the
-model viewer, vendor/ holds the vendored dependencies, scripts/ the
-build and verification entry points (scripts/blood wrapper, verify,
-benchmark), docs/ this document, the API reference (docs/api/) and the
-benchmarks (docs/BENCHMARKS.md).
+model viewer, cli/ is the scene command tool, editor/ is the visual scene
+editor program package (sang_editor), vendor/ holds the vendored
+dependencies, scripts/ the build and verification entry points
+(scripts/blood wrapper, verify, benchmark), docs/ this document, the API
+reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 
 ## Layers
 
 ~~~
 +---------------------------+
 |  Game (your code)          |  main loop, game state, input mapping
++---------------------------+
+|  Editor (editor/, pkg      |  visual scene editor v0: 3D viewport, object list,
+|  sang_editor)              |  inspector, model library, findings, message box, export
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|

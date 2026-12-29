@@ -275,6 +275,19 @@ are real memory costs.
   edit, render and export a scene, or create a project. Every answer exists as
   JSON. The checks find floating objects, halos without a lamp and more, and
   give the cause and the fix.
+- **Visual scene editor** (`editor/`, package `sang_editor`,
+  [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
+  shared 3D scene render path (3D viewport, object list, inspector, model
+  library, light creation, clickable `scene_check` findings). Select in the
+  list or the viewport, move/rotate/scale/duplicate/delete, snap, undo/redo,
+  preview, save, reload on external changes with conflict detection, export a
+  standalone folder. Every edit is a `SceneOp` on `SceneHistory`, and the same
+  action sequence as `sang scene edit` writes the same bytes. Its **message
+  box** ([docs/api/editor-messages.md](docs/api/editor-messages.md)) sends a
+  natural-language request to a user-configured local command (no key, no
+  network, nothing runs before the explicit Send click); the command edits a
+  candidate copy, the editor shows a coloured before/after line diff, and the
+  original file changes only after Accept.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -375,6 +388,46 @@ See [examples/README.md](examples/README.md) for the command list and what
 the scene test checks, and [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
 for a complete guide from empty directory to animated model.
 
+## Visual scene editor
+
+![SANG editor: street scene viewport with object list, inspector, model library and findings](docs/images/editor-main.png)
+
+The editor is the `editor/` program package (binary `out/sang-editor`,
+package `sang_editor`). It shares the scene file, the reversible
+`SceneOp`/`SceneHistory` operations and the SANG scene render path with the
+CLI; the viewport draws the scene with the same `sang.scene_render_*` path
+and the opaque UI panels sit over it via the ui host pre-pass.
+
+```sh
+# build once
+./scripts/blood build sang_editor.main --release -o out/sang-editor
+
+# windowed editor on a working copy of the street scene
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene
+
+# deterministic offscreen capture with the same UI and 3D pass
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor.png --demo main
+
+# message box: the command receives SANG_EDITOR_SCENE (candidate copy),
+# SANG_EDITOR_REQUEST and SANG_EDITOR_ORIGINAL; Accept saves its result
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --command "sh editor/fixtures/fake_agent.sh" --demo messages --headless \
+  --shot out/editor-messages.png
+```
+
+The message box sends nothing until the explicit **Send** button; a command
+failure, timeout, empty change or invalid candidate is reported without
+touching the scene. **Cancel** discards a proposal; **Accept** installs it as
+one undoable history step and saves the canonical scene. An empty command
+disables the box with an explanation. `editor/editor_tests.blood` checks the
+model/messages/diff logic, the fake-agent flow (cancelled and accepted), byte
+for byte equivalence with `out/sang scene edit`, reload/conflict, export and
+a reproducible headless capture. The captures are
+`docs/images/editor-main.png`, `docs/images/editor-messages.png` and
+`docs/images/editor-edited.png`; the interface is laid out for 1280x720 and
+960x540.
+
 ## Prerequisites
 
 On both systems: **Blood** 0.0.25 (pre-alpha), **wgpu-native** 29.0.1.1, and
@@ -448,6 +501,12 @@ Known limits:
 
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
+- Editor v0 is a desktop editor validated on the Linux reference platform with
+  the scene camera (no cinematic timeline editing, material/puddle authoring or
+  multi-window workspace yet). The message command runs synchronously on the
+  UI thread with a timeout; the editor has no network access and stores no
+  keys. Scenes whose relative model paths leave the working copy layout still
+  open, with missing-model findings reported by `scene_check`.
 - Windows is young: see the platforms above for what is not proven.
 - The physics built into `sang` is visual only (debris, corpses). Real rigid
   bodies live in the optional [sang_physics](docs/api/physics3d.md) package

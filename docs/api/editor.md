@@ -1,0 +1,154 @@
+# Scene editor (`sang_editor`, package `editor/`)
+
+`editor/` is a workspace program package named `sang_editor` (entry
+`sang_editor.main`). It is the visual editor v0 for SANG scene files: it
+renders the scene through the shared SANG scene render path, lists and selects
+objects, edits them through `SceneOp` + `SceneHistory`, shows clickable
+`scene_check` findings, reloads external file changes, exports standalone
+folders and hosts the message box described in
+[editor-messages.md](editor-messages.md).
+
+The editor is split so its state, messages, operations, diff, command runner,
+reload and export logic are testable without a window:
+
+| File | Role |
+|---|---|
+| `editor/model.blood` | Pure editor state, `EditorMsg`, `editor_update`; every mutation goes through `sang.SceneOp` and `SceneHistory` |
+| `editor/io.blood` | Filesystem/process effects: `editor_open`, save, check refresh, command execution, reload detection, standalone export |
+| `editor/diff.blood` | Pure line diff and hunk extraction for the message box |
+| `editor/render.blood` | Shared SANG scene render path cache: plan, loaded models, fixed decor stage, lights, camera, frame submission |
+| `editor/view.blood` | Retained UI over `ui` / `ui.kit`: toolbar, object list, inspector, model library, findings, messages, status |
+| `editor/main.blood` | CLI, windowed loop (`ui.Window` `SurfaceMode.Standard`), headless capture loop (`SurfaceMode.Headless` + `ui.Window.screenshot`) |
+
+## Command line
+
+```sh
+./scripts/blood build sang_editor.main --release -o out/sang-editor
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene
+```
+
+```
+sang_editor [--scene <path>] [--width <px>] [--height <px>]
+            [--command <cmd>] [--timeout-ms <n>]
+            [--demo main|messages|edited]
+            [--headless] [--shot <png>]
+            [--export-dir <dir>] [--work-dir <dir>]
+            [--camera <id>] [--snap-pos <m>] [--snap-angle <deg>]
+            [--help]
+```
+
+- `--scene <path>` is required. The editor opens the file read-only; edits
+  stay in memory until `Save` or message `Accept` writes the canonical scene
+  through `sang.scene_save_file`.
+- `--width` / `--height` default to `1280` / `720`; minimum `640` x `480`,
+  maximum `4096`. The layout is designed for `1280x720` and `960x540`.
+- `--command <cmd>` configures the message-box command; the
+  `SANG_EDITOR_COMMAND` environment variable is used when the flag is absent.
+  Empty means the message box is disabled and explains how to enable it. See
+  [editor-messages.md](editor-messages.md) for the contract.
+- `--timeout-ms <n>` bounds the command (default `10000` ms).
+- `--demo main|messages|edited` applies a deterministic preset before the
+  first frame (selection, message proposal, or accepted proposal + save); used
+  for reproducible captures.
+- `--headless` opens `ui.SurfaceMode.Headless` with the same UI tree and the
+  same 3D scene render path as the window. `--shot <png>` (requires
+  `--headless`) writes the presented frame through `ui.Window.screenshot`.
+- `--export-dir <dir>` selects the export target; default is
+  `<scene>.export`. `--work-dir <dir>` selects the candidate/work directory;
+  `SANG_EDITOR_WORKDIR` is used when absent, otherwise
+  `<TMPDIR>/sang-editor-work`.
+- `--camera <id>` selects a camera by id; otherwise `main` or the first
+  scene camera is used, with a fallback orthographic camera when the scene has
+  none.
+- `--snap-pos <m>` / `--snap-angle <deg>` set the position and yaw snap
+  steps (defaults `0.5` m and `15` degrees; shown next to the Snap button).
+- `--help` prints usage.
+
+Exit codes: `0` success, `1` runtime/PNG/GPU failure, `2` usage/window
+failure, `3` scene not found, `4` invalid scene or setup error.
+
+## State and operations (`editor/model.blood`)
+
+`EditorState` holds the `SceneHistory`, the canonical saved text, the last
+disk text seen, the selected id, snap settings (`0.5 m` and `15 degrees` by
+default), findings, the model library, drag state and the message-box proposal.
+`editor_update(mut s, msg) -> Vec<EditorEffect>` is pure and returns host
+effects (`Check`, `Save`, `Export`, `ReloadFile`, `RunCommand`).
+
+Operations:
+
+- **Select**: list click or viewport click; the viewport picks the nearest
+  selectable object (instance, light, marker, camera, group) within 56 px using
+  the scene camera view-projection at the window size. A click on empty space
+  clears selection.
+- **Move**: inspector buttons, arrow keys while the viewport is focused, or a
+  drag on the viewport. The drag unprojects screen points through the inverse
+  view-projection onto the object's horizontal plane and applies one
+  `MoveTo` on release (a single undo step), snapped to the position step.
+- **Rotate** (inspector buttons, `Q` / `E` in the viewport) and **Scale**
+  (inspector buttons) use `Rotate` / `Scale` operations.
+- **Duplicate** / **Delete** use `Duplicate` / `Remove`; Delete of a
+  referenced model/prefab is refused by `sang.scene_apply` and reported in
+  the status bar.
+- **Add instance** clicks a model-library entry (scene `model` blocks plus
+  `.glb` files scanned in `assets/models`, `<scene dir>/models` and
+  `<scene dir>/../../assets/models`); it adds a model block when the file is
+  not already declared, then an instance near the selection or camera target.
+- **Add light** creates a unique `point` light with explicit color,
+  intensity and range.
+- **Undo / Redo** call `sang.scene_undo` / `sang.scene_redo`.
+- **Snap** toggles snapping; the status bar shows the position and angle steps.
+- **Preview** hides all opaque panels (only a small exit button remains) and
+  blocks edit/undo/redo messages until toggled off.
+- **Findings**: every `sang.scene_check` finding is listed with its level,
+  rule and target; clicking a row selects the finding target.
+- **Save** writes the canonical scene atomically. **Reload** checks the file on
+  disk (also every 500 ms in the windowed loop): a clean working document
+  reloads; unsaved local edits report a conflict in the status bar without
+  overwriting or losing them. **Export** writes a standalone folder like
+  `sang scene export` (canonical `scene.scene` with paths rewritten to
+  `models/<file>`, copied models, and license/readme files when present);
+  non-empty targets are refused.
+
+## Filesystem/process helpers (`editor/io.blood`)
+
+- `editor_open(scene_path, command, timeout_ms, work_dir, export_dir) -> Result<EditorState, str>`
+  reads, parses and checks a scene, builds the model library and prepares the
+  candidate path.
+- `editor_refresh_check(mut s)` reruns `sang.scene_check`.
+- `editor_do_save(mut s)` saves canonical text and records the saved/disk
+  text.
+- `editor_execute_command(mut s) -> EditorCommandOutcome` runs the configured
+  command on the candidate scene with `SANG_EDITOR_SCENE`,
+  `SANG_EDITOR_REQUEST` and `SANG_EDITOR_ORIGINAL` in its environment and a
+  timeout.
+- `editor_reload_check(mut s) -> EditorReloadResult` implements the clean
+  reload / dirty conflict rule.
+- `editor_export_to(doc, scene_path, out_dir) -> Result<EditorExportResult, str>`
+  and `editor_do_export(mut s)` implement standalone export.
+- `editor_split_command(command)` splits the command string with simple
+  single/double quote handling; `editor_excerpt(text, max_chars)` trims child
+  output for status display.
+
+## Rendering (`editor/render.blood`)
+
+`EditorRender` caches the runtime plan, loaded models (reloaded only when the
+model list changes), the fixed-decor stage and render configuration (rebuilt
+only when static scene blocks change), lights and camera. Each frame calls
+`sang.scene_render_begin`, `scene_render_submit_decor` and
+`scene_render_submit_fx`; the ui host pre-pass draws the 3D frame before the
+UI pass, so the transparent central viewport shows the scene and opaque panels
+cover it around the edges.
+
+The windowed loop polls `ui.Window.poll_inputs`, runs host effects on the same
+thread, and presents through `ui.Window.present`. The headless loop calls
+`ui.Scene.step_host`, submits one 3D frame and presents twice before
+`ui.Window.screenshot`. Two identical headless runs are byte-identical.
+
+## Tests
+
+`editor/editor_tests.blood` covers the pure diff and model updates, viewport
+picking/drag, byte-for-byte equivalence with `out/sang scene edit` (when the
+CLI binary is built; an in-process reference fallback uses the same
+`sang.scene_apply_batch` + `sang.scene_write`), the fake-agent message flow,
+reload/conflict, open/export, and a deterministic headless capture smoke test.

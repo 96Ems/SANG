@@ -343,10 +343,20 @@ the animated extras enabled, the only differences against the CLI image are
 the two actors, rain/impact/flame sprites and the flicker-modulated light
 intensities, all driven by Blood.
 
-## Hooks for later steps (not implemented)
+## Editor (step 4)
 
-- **Editor**: every action is a `SceneOp` on `SceneHistory`; same operations
-  as `sang scene edit`, findings and repairs clickable, explicit derived ids
-  checked for uniqueness.
+The visual editor lives in the `editor/` program package (binary
+`out/sang-editor`, package `sang_editor`). Every edit is a `SceneOp` on
+`SceneHistory` (same operations as `sang scene edit`): select in the object
+list or the viewport, move/rotate/scale/duplicate/delete, add instances from
+the model library or a point light, undo/redo, snap toggle, preview, save,
+reload on external changes with conflict detection, standalone export, and
+clickable `scene_check` findings. Its message box runs a user-configured local
+command on a candidate copy and shows a before/after diff with explicit Send,
+Accept and Cancel. Details: [docs/api/editor.md](api/editor.md) and
+[docs/api/editor-messages.md](api/editor-messages.md).
+
+## Still not implemented
+
 - **No MCP server**: `sang help --json` is the machine manifest; `--json`
   prints one stable object on stdout (see `docs/CLI.md`).

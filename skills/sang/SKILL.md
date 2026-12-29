@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -503,6 +503,45 @@ along a line and expands to ordinary instances with frozen ids `<row>_<n>`
 emissive-material surface within 2 m (`halo_without_source`). `examples/street`
 and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
 renders the same static frame as the CLI (byte-identical PNG).
+
+## Visual scene editor and message box
+
+The visual editor is the workspace program package `sang_editor` in `editor/`
+(binary `out/sang-editor`): `ui.Window` `SurfaceMode.Standard` for a real
+window, or `--headless --shot <png>` for the same UI + 3D path offscreen. It
+uses the scene file as the single source of truth and every mutation is a
+`sang.SceneOp` on `sang.SceneHistory`. See `docs/api/editor.md` and
+`docs/api/editor-messages.md`.
+
+```sh
+./scripts/blood build sang_editor.main --release -o out/sang-editor
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --command "sh editor/fixtures/fake_agent.sh" --demo messages --headless \
+  --shot editor-messages.png
+```
+
+- Selecting in the object list or the 3D viewport, arrow keys/Nudge buttons,
+  rotate/scale buttons, duplicate/delete, model-library add, add light,
+  snap toggle, preview, undo/redo and save all go through `SceneOp`. A drag in
+  the viewport is one undoable `MoveTo` on release.
+- `scene_check` findings are listed and clickable (select their target). A
+  change of the scene file on disk reloads only when there are no unsaved local
+  edits; otherwise the status bar reports a conflict without losing edits.
+- Export writes a standalone folder (`scene.scene`, `models/`, `licenses/`)
+  and refuses a non-empty target.
+- The message box is opt-in: `--command <cmd>` or `SANG_EDITOR_COMMAND`;
+  empty disables it with an explanation. The command receives
+  `SANG_EDITOR_SCENE` (candidate copy), `SANG_EDITOR_REQUEST` and
+  `SANG_EDITOR_ORIGINAL`, runs in the editor's working directory with a timeout, and must
+  edit the candidate only. Nothing runs before the explicit Send button.
+  Accept pushes the parsed candidate through history, saves canonical and
+  closes the box; Cancel leaves document, history and disk untouched.
+  Failures (missing command, non-zero exit, timeout, no change, parse error)
+  are explicit. The command blocks the UI thread while running.
+- Traps: the editor's own test suite checks byte-for-byte equivalence with
+  `sang scene edit`; build `out/sang` first so the CLI comparison runs (a
+  library-reference fallback exists). Do not save the original while testing;
+  capture demos on a working copy.
 
 ## Cinematics (format 2): dated tracks, pure evaluation, CLI
 

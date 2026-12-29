@@ -1,5 +1,13 @@
 # `sang` command reference
 
+The visual editor is a separate program package `editor/` (binary
+`out/sang-editor`, package `sang_editor`); it shares the same
+`SceneOp`/`SceneHistory` operations and canonical writer with `sang scene
+edit`, so a sequence of editor actions and the equivalent CLI operations
+produce byte-identical scene files. See
+[docs/api/editor.md](api/editor.md) and
+[docs/api/editor-messages.md](api/editor-messages.md).
+
 `sang` is the command-line toolchain for SANG scenes (package `sang_cli`,
 built with `./scripts/blood build sang_cli.main --release -o out/sang`).
 Human output is the default; `--json` prints **one JSON object on stdout**
