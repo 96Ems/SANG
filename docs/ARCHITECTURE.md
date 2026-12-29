@@ -101,7 +101,7 @@ benchmarks (docs/BENCHMARKS.md).
 4. **Rendering**: the game sets camera uniforms and presents
    (ui.Window.flush). The renderer runs either the simple forward path
    (gpu_set_view_proj, one directional light) or the HDR deferred path
-   (gpu_hdr_*: shadow, gbuffer, ssao, lighting, reflect, fx, bloom,
+   (gpu_hdr_*: shadow, gbuffer, ssao, lighting, water (opt-in), reflect, fx, bloom,
    composite, fxaa, upscale). The 3D pass encodes before the UI HUD on the
    same encoder — no CPU readback, no per-frame image upload. Real GPU
    timestamps are readable through gpu_timing_read/gpu_timing_pass_ns on
@@ -187,6 +187,7 @@ no shader and takes no rendering decision.
 | gpu_state.blood / gpu_values.blood | Limits, @repr(C) structs, settings and counters, input checks |
 | gpu_textures.blood / gpu_tex.blood / tex_image.blood | Texture objects, bind groups, image decode and mip chains |
 | gpu_lighting.blood | G-buffer, deferred lighting, environment, reflections, light volume |
+| gpu_water.blood / gpu_water_pass.blood / gpu_wgsl_water.blood | Opt-in screen-space water zones after lighting: depth color, refraction, foam, waves/swell, currents, env/neon/sun reflections; strict no-op when disabled |
 | gpu_shadow.blood / gpu_pcss.blood | Shadow map, PCF and PCSS filtering |
 | gpu_env.blood / gpu_bloom.blood | Environment map, sky, fog, wet surfaces; bloom pyramid |
 | gpu_post.blood / gpu_effects.blood | Post-processing (SSAO, FXAA, grading, dither), bloom composite, transparent effects, render scale |

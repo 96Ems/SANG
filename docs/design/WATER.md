@@ -26,25 +26,24 @@ Every claim below was checked in the source at develop @ b28c2d3, not assumed.
 
 ## 2. Options compared
 
-Memory for a 256x256 RGBA8 texel set (4 B/texel, +33% with a full mip chain):
+Memory for a 256x256 RGBA8 texel set (4 B/texel). Water uploads currently use one level (levels: 1), so no mip chain is included:
 
 | Option | Textures | Memory (256^2) | Fetches/px | Animation | Repetition |
 |---|---|---|---|---|---|
-| A. Flipbook 24 frames | 24 x 256^2 RGBA8 (2D array) | 6.0 MB (8.0 MB with mips) | 2 (array) + lerp | 12-24 fps stepped, lerped | low if frames differ, but cyclic |
-| B. Two scrolling layers + flow map | 2 x 256^2 + 1 x 256^2 flow | 0.75 MB (1.0 MB with mips) | 3 + math | continuous, any fps | broken by 2 scales/speeds/directions + flow advection |
+| A. Flipbook 24 frames | 24 x 256^2 RGBA8 (2D array) | 6.0 MiB (one level) | 2 (array) + lerp | 12-24 fps stepped, lerped | low if frames differ, but cyclic |
+| B. Two scrolling layers + flow map | 2 x 256^2 + 1 x 256^2 flow | 0.75 MiB (one level) | 3 + math | continuous, any fps | broken by 2 scales/speeds/directions + flow advection |
 | C. Same as B in BC5 | — | 0.19 MB | 3 | continuous | same as B |
 | D. Flipbook in BC5 | — | 1.5 MB | 2 | stepped | same as A |
 
 C and D are not implementable today (fact table above): no BC5 in the SANG format
 table, no CPU encoder. They are listed as future work only.
 
-GPU cost per covered pixel (estimates, to be measured in step 5): A is about
-2 texture fetches + 1 lerp; B is about 3 fetches + ~20 ALU (blend, Fresnel, flow
-advect). On a GTX 960 at 2560x1440 both are a few ms at most for a fullscreen
-pass; B wins on memory by 8x and animates continuously; A wins slightly on fetch
-count. The memory hypothesis is confirmed by arithmetic; the GPU delta is small
-and will be measured with both modes implemented (the shader takes a mode flag;
-the example renders both and the GPU timestamps are compared).
+GPU cost per covered pixel: A is about 2 texture fetches + 1 lerp; B is about
+3 fetches plus blending, Fresnel and flow advection. The implemented example uses
+layers mode; flipbook remains an option, not a second measured mode in this pass.
+The final 2560x1440 A/B measured 4.214 ms p95 with the pass disabled and 6.837 ms
+with it enabled (+2.622 ms), using engine GPU timestamps on the reference GTX 960.
+See docs/api/water.md for the method, repeat-run variation and memory budget.
 
 ## 3. Chosen combination
 
@@ -53,13 +52,13 @@ B as default, A as an option mode, plus:
 - two normal-map layers scrolling at different scales, speeds and directions (breaks tiling);
 - flow map (RG = direction, B = speed) advecting the sample UVs — localized currents, rivers;
 - Fresnel (Schlick, F0 = 0.02) mixing refraction and reflection;
-- reflection = octahedral env map at roughness-driven mip (env_map_at) + sun specular (GGX, directional light);
+- reflection = octahedral env map at roughness-driven mip (env_map_at) + a localized, stylized sun trail with advected glitter;
 - refraction = hdr_color sampled at UV offset by the perturbed normal, scaled by 1/thickness;
 - color by depth: thickness = water level - scene surface height (reconstructed from gb_depth), shallow->deep color mix with absorption;
-- shore foam: band where thickness < foam width, modulated by noise and wave crests;
-- rain rings reused on the water surface (existing rain_rings);
-- caustics: option, fake screen-space pattern added to the refracted sample (honest limit: not a light-transport caustic);
-- flipbook mode: 2D array texture, two adjacent frames lerped (option, for the A/B measurement).
+- shore foam: a thin continuous band where thickness < foam width; noise modulates intensity without breaking the line;
+- current-aligned advected streaks make river direction readable in motion (stylized, not fluid simulation);
+- caustics and rain-ring integration are not wired in v1 (honest limit);
+- flipbook mode: 2D array texture, two adjacent frames lerped (option for cyclic authored frames; not benchmarked in this pass).
 
 ## 4. Architecture — screen-space water plane, opt-in pass
 
@@ -71,8 +70,8 @@ camera (the SSR pass already assumes water is flat and the view orthographic).
 ```
 G-buffer + depth -> lighting -> hdr_color --+--> water pass (reads hdr_color, gb_depth,
                                              |     env_map, normal maps, flow map, water uniform)
-                                             |     -> water_tex (premultiplied rgb, a = coverage)
-                                             +--> water_add (fullscreen, GPU_BLEND_PREMULTIPLIED)
+                                             |     -> water_tex (rgb, a = coverage)
+                                             +--> water_add (fullscreen, GPU_BLEND_OVER_KEEP_ALPHA)
                                                     -> hdr_color (water composited)
 reflections -> FX -> bloom -> composite -> FXAA -> window   (unchanged; they see water in hdr_color)
 ```
@@ -94,8 +93,9 @@ pub struct WaterZone {          // one horizontal water plane
     pub deep_distance: f32
     pub foam: math.Vec3, pub foam_width: f32
     pub wave_scale: f32, pub wave_speed: f32, pub wave_strength: f32
+    pub swell_x: f32, pub swell_z: f32, pub swell_strength: f32
     pub current_x: f32, pub current_z: f32               // flow direction * speed (m/s)
-    pub normal_strength: f32, pub reflection: f32, pub refraction: f32
+    pub reflection: f32, pub refraction: f32
     pub mode: u32              // WATER_MODE_LAYERS / WATER_MODE_FLIPBOOK
 }
 pub fn gpu_water_set_enabled(on: bool) needs { GpuHost }
@@ -104,8 +104,8 @@ pub fn gpu_water_set_time(t: f32) needs { GpuHost }
 pub fn gpu_water_info() -> GpuWaterInfo needs { GpuHost }
 // generators (pure, no GPU): reproducible (seed) and cyclic (tileable)
 pub fn water_normal_map(size: u64, seed: u32, strength: f32) -> Vec<u8>   // RGBA8, tileable
-pub fn water_flow_map(size: u64, seed: u32) -> Vec<u8>
-pub fn water_flipbook(frames: u64, size: u64, seed: u32) -> Vec<u8>       // frames x size^2 x 4
+pub fn water_flow_map(size: u64, seed: u32, base_speed: f32) -> Vec<u8>
+pub fn water_flipbook(frames: u64, size: u64, seed: u32, strength: f32) -> Vec<u8>       // frames x size^2 x 4
 // pure mirrors of the WGSL math, unit-tested
 pub fn water_fresnel(n_dot_v: f32, f0: f32) -> f32
 pub fn water_depth_mix(thickness: f32, deep_distance: f32) -> f32
@@ -116,8 +116,8 @@ pub fn water_foam_factor(thickness: f32, foam_width: f32, noise: f32) -> f32
 
 Generated in pure Blood from a fixed seed: sum of integer-frequency sinusoids plus
 value-noise fbm whose lattice wraps on the texture (same wrapping hash as the
-engine's mh/vnoise in WGSL_MAT_BAKE); heights are differentiated analytically into
-slopes, then encoded as RGBA8 normals (xy = slope, z rebuilt, w = 255). Integer
+engine's mh/vnoise in WGSL_MAT_BAKE); heights are differentiated by wrapped central
+differences into slopes, then encoded as RGBA8 normals (rgb = normalized normal, a = 255). Integer
 frequencies make the map exactly tileable (cyclic); the seed makes it reproducible
 (same bytes on every machine, pinned by a SHA-256 test). 256^2 default, 512^2
 option. Two maps with different seeds/scales for the two layers; the flow map is
@@ -126,31 +126,37 @@ generator (cyclic in time by construction).
 
 ## 7. Budget
 
-- Textures (default mode B, 256^2, with mips): ~1.0 MB GPU. Flipbook option (24 frames): ~8.0 MB.
-- Per frame when on: +2 fullscreen draws (water + add), one uniform upload (< 1 KB), 0 CPU simulation.
+- Textures (default mode B, 256^2, one level): 786,432 bytes. Flipbook option (24 frames): 6,291,456 bytes.
+- Fullscreen target: follows the HDR G-buffer format; RGBA16F on the reference path = 8 bytes/pixel, 29,491,200 bytes at 2560x1440. It is created on the first active frame and reused on resize.
+- Per frame when on: +2 fullscreen draws (water + add), one 1,088-byte uniform upload, 0 CPU simulation.
 - Per covered pixel: ~6-9 texture fetches (hdr_color, depth, env_map, 2 normals, flow, optional extras) + ~40 ALU.
-- When off: 0 draws, 0 bytes, byte-identical frame.
+- When off: 0 water draws, 0 new water uploads, byte-identical frame.
 
-## 8. Measurement plan (steps 4-5)
+## 8. Measurements and proofs (final tree)
 
-- examples/water renders three scenes (basin with relief bottom, river with current,
-  large expanse) headless, in both modes (layers / flipbook), captures PNGs and
-  prints GPU timestamps; p95 GPU at 2560x1440 with water on/off compared on the
-  same scene; texture memory counted from the uploaded byte counts.
-- Byte-identity without water: A/B SHA-256 of captures with the flag off vs develop
-  (same mechanism as scripts/verify for bloom/textures).
-- GIF ~640 px, < 3 MB, assembled with magick from the captures, stored in docs/images/.
+- examples/water renders the basin, river, expanse and neon night variant headless.
+  The river GIF has 16 frames at 640x360 and is 661,592 bytes (< 3 MB).
+- `./out/water --bench` measures the same expanse scene at 2560x1440, 8 warmup +
+  40 frames per state, disabled then enabled. Final GPU total: p50 3.789 / 5.940 ms,
+  p95 4.214 / 6.837 ms (off / on), 3 / 5 draws, period_ns = 1. The p95 delta is
+  +2.622 ms; a repeat run gave 4.360 / 6.846 ms p95. No wall/CPU time is substituted.
+- Byte-identity without water: the final `00_no_water.png` with the pass present but
+  disabled and with `g.water_pass()?` temporarily removed both SHA-256 hash to
+  `23702c204e10e4557711047e9af55269b4c92d57f9a05ce578be46a3262c99a7`; `cmp` returned 0.
+- Memory numbers are allocation arithmetic from the actual descriptors (one level),
+  not a driver heap reading; see docs/api/water.md.
 
 ## 9. Honest limits (v1)
 
 - Horizontal plane per zone: no geometric wave displacement, no vertex animation; waves are normal-map shading only.
 - Orthographic downward view assumed (the engine's iso camera); perspective or grazing angles show screen-space artifacts at silhouettes.
 - Screen-space refraction: objects intersecting the surface show the classic depth-discontinuity artifacts; foam hides most of it.
-- Reflections: env map + sun only in v1; SSR scene reflections on water are an option (the SSR texture can be bound later).
-- Caustics are a fake screen-space pattern, not light transport.
+- Reflections: env map, neon and sun only in v1; SSR scene reflections on water are an option (the SSR texture can be bound later).
+- Caustics and rain-ring integration are not implemented in this pass.
 - Zones are rects/discs, bounded count; no arbitrary polygons, no flowing mesh.
 - HDR deferred path only; the forward path stays opaque and unchanged.
 - BC5/RG8 formats: not available (see fact table); RGBA8 is the format.
+- The fullscreen water target is a real memory cost (28.125 MiB at 1440p on RGBA16F).
 
 ## 10. Steps (one commit each)
 

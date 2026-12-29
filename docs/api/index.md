@@ -21,7 +21,7 @@ documented here.
 | GPU HDR | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR, tonemapping |
 | GPU Shadows | [gpu-shadows.md](gpu-shadows.md) | Shadow maps, PCF, PCSS, contact shadows, GPU timing |
 | GPU Effects | [gpu-effects.md](gpu-effects.md) | Bloom, environment, post-processing, transparent FX, textures |
-| Water | [water.md](water.md) | Screen-space water zones: depth color, refraction, shore foam, env reflections, waves and current |
+| Water | [water.md](water.md) | Opt-in screen-space water zones: depth color, refraction, continuous shore foam, two-scale waves, directional swell, current streaks, env/neon/sun reflections and 1440p GPU benchmark |
 | Normal Maps | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map textures (renormalized mips, Toksvig alpha), TBN transform |
 | Audio | [audio.md](audio.md) | Procedural audio, mixer, WAV decoding, adaptive buffer |
 | Profiling | [cpu-scope.md](cpu-scope.md) | Per-system CPU scopes, P50/P95/P99 and worst frame, CSV export |

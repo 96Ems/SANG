@@ -7,6 +7,7 @@ package from the repository root with `./scripts/blood ... --release`.
 |---|---|
 | [`minimal`](minimal/) | Deterministic fixed-timestep simulation, fixed clock and isometric camera projection. |
 | [`crowd`](crowd/) | Staged battle scene through the full GPU path (HDR, shadows, bloom, FX, materials) and a GPU timestamp benchmark. |
+| [`water`](water/) | Opt-in stylized water zones: depth color, refraction, foam, two-scale waves, swell, river current, sun trail and neon night; includes a 1440p GPU A/B benchmark. |
 | [`street`](street/) | A small night street slice: asynchronous loading, materialization, pose blending, instances, lights, wet ground, fog, rain, shadows, bloom and view culling. |
 | [`resload`](resload/) | Asynchronous GLB loading with one kept worker and a per-frame send budget, compared with synchronous loading. |
 | [`scale`](scale/) | Instance and character count scaling with P50/P95/P99 frame timings. |
@@ -15,6 +16,27 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`weapon_proof`](weapon_proof/) | Weapon contact board and orthographic depth occlusion proof. |
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
+
+## water
+
+`examples/water` is a headless proof of the opt-in screen-space water pass.
+It renders a relief basin, a three-quarter river with advected current streaks,
+a large directional-swell expanse and a neon night variant. The 16-frame river
+GIF is 640x360 and 661,592 bytes:
+
+![Stylized water example](../docs/images/water.gif)
+
+```sh
+./scripts/blood build water.main --release -o out/water
+env -u LD_LIBRARY_PATH ./out/water --out out/water-captures
+env -u LD_LIBRARY_PATH ./out/water --bench
+```
+
+`--bench` uses 8 warmup plus 40 measured frames per state at 2560x1440 on the
+same expanse scene. Final reference GTX 960 GPU total: p50 3.789 / 5.940 ms and
+p95 4.214 / 6.837 ms (water disabled / enabled), with 3 / 5 draws. The no-water
+capture is byte-identical with the pass disabled or its call removed; see
+[docs/api/water.md](../docs/api/water.md) for the hash, memory budget and limits.
 
 ## street
 

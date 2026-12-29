@@ -119,6 +119,30 @@ mkdir -p out/normalmaps
 env -u LD_LIBRARY_PATH ./out/normal-map --out out/normalmaps --size 1024 --width 800 --height 800
 ```
 
+### Stylized water
+
+`examples/water` demonstrates opt-in, screen-space water zones on the HDR
+deferred path: turquoise shallows to deep blue, refracted bottom detail, thin
+continuous shore foam, two normal-map scales and directional swell, a localized
+sparkling sun trail, readable river currents and a cyan/magenta neon night variant.
+
+![Stylized water: basin, river current, large expanse and neon night](docs/images/water.gif)
+
+```sh
+./scripts/blood build water.main --release -o out/water
+env -u LD_LIBRARY_PATH ./out/water --out out/water-captures
+env -u LD_LIBRARY_PATH ./out/water --bench
+```
+
+The GIF has 16 frames at 640x360 and is 661,592 bytes. On the reference GTX 960
+at 2560x1440, the final 40-sample GPU A/B measured p95 4.214 ms with the pass
+disabled and 6.837 ms enabled (+2.622 ms), with 3 versus 5 draws. The method,
+repeat-run variation and memory budget are in [docs/api/water.md](docs/api/water.md).
+Water is horizontal-zone shading, not a fluid simulation: no geometric wave
+displacement, SSR scene reflections, caustics or rain-ring integration in v1.
+The fullscreen water target is a real memory cost (28.125 MiB at 1440p on the
+reference RGBA16F path).
+
 ### Animation
 - **glTF 2.0 loader** (`glb.blood`): pure Blood, CPU-only. All clips,
   selection by index or name, non-indexed primitives, generated normals,
@@ -337,6 +361,9 @@ Known limits:
   other texture maps remain unsupported.
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
+- Water is available on the HDR deferred path only, with horizontal rect/disc
+  zones (max 8), screen-space refraction and environment/sun/neon reflections;
+  see [the water API and limits](docs/api/water.md).
 - The software rasterizer is a fallback for headless captures.
 
 ## Repository layout

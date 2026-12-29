@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, stylized water zones (depth color, refraction, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -243,6 +243,45 @@ frame: `gpu_shadow_set_caster(i)` (directional light index),
   procedural triplanar detail, distance and height fog.
 - **Post-processing** (`gpu_post.blood`): SSAO (half-resolution), FXAA,
   color grading (contrast/saturation/vignette), dithering.
+
+### Stylized water zones (opt-in)
+
+Use `sang/gpu_water.blood` on the HDR deferred path for horizontal rect/disc
+water zones. Enable the environment map for reflections, set the sun and global
+parameters, upload at most 8 validated zones, then enable the pass and advance
+its time explicitly:
+
+```blood
+sang.gpu_hdr_set_enabled(true)
+// Also call gpu_env_set_colors and gpu_env_set_map_enabled(true).
+sang.gpu_water_set_sun(sun_dir, sun_color, 1.2f32)
+sang.gpu_water_set_params(sang.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
+let zones: Vec<sang.WaterZone> = []
+zones.push(sang.WaterZone {
+    shape: sang.WATER_SHAPE_RECT,
+    x0: -30.0f32, z0: -5.5f32, x1: 30.0f32, z1: 5.5f32,
+    level: 0.0f32, deep_distance: 0.65f32, foam_width: 0.10f32,
+    wave_scale: 0.18f32, wave_speed: 0.04f32,
+    swell_x: 1.0f32, swell_z: 0.15f32, swell_strength: 0.28f32,
+    current_x: 2.2f32, current_z: 0.15f32
+})
+let _ = sang.gpu_water_set_zones(zones.view_of())
+sang.gpu_water_set_enabled(true)
+sang.gpu_water_set_time(t)
+```
+
+The pass adds two normal-map scales, directional swell, depth color, refracted
+bottom detail, continuous shore foam, Fresnel environment/neon reflections, a
+localized sun trail and current-aligned advected streaks. `WATER_MODE_FLIPBOOK`
+is an optional cyclic normal-map array. See `docs/api/water.md` and
+`examples/water` (GIF: `docs/images/water.gif`). `./out/water --bench`
+reports real GPU p50/p95 at 1440p; unavailable timestamps are an explicit error.
+
+Limits: horizontal planes and normal shading only (no geometric displacement),
+screen-space refraction artifacts at silhouettes, no SSR scene reflections,
+caustics or rain-ring integration in v1, and a fullscreen target whose memory
+follows the HDR format. Disabling the pass is a strict no-op for water draws and
+new uploads; scenes without water are byte-identical in the A/B proof.
 
 ## Transparent effects and occlusion cutout
 
