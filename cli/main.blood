@@ -57,9 +57,24 @@ const HELP_JSON: str = r#"{
     {
       "name": "scene edit",
       "usage": "sang scene edit <scene> [--dry-run] <operations...> [--json]",
-      "summary": "Apply reversible editing operations (separate with --): add <kind> <id> [k=v...], remove <id>, move <id> dx dy dz, move-to <id> x y z, rotate <id> deg, scale <id> factor, duplicate <id> new_id, set <id> <key> <value>, unset <id> <key>, rename <id> <new_id>.",
+      "summary": "Apply reversible editing operations (separate with --): add <kind> <id> [k=v...], remove <id>, move <id> dx dy dz, move-to <id> x y z, rotate <id> deg, scale <id> factor, duplicate <id> new_id, set <id> <key> <value>, set-ambient <key> <value>, set-world <key> <value>, unset <id> <key>, rename <id> <new_id>.",
       "flags": ["--dry-run", "--json"],
       "json_fields": ["scene", "dry_run", "changed", "written", "ops"]
+    },
+    {
+      "name": "scene notes",
+      "usage": "sang scene notes <scene> [--json]",
+      "summary": "List persistent scene notes (id, text, target, position, time, resolved state) for humans and agents.",
+      "flags": ["--json"],
+      "json_fields": ["scene", "count", "open", "resolved", "notes"],
+      "note_fields": ["id", "text", "target", "position", "time", "resolved", "state"]
+    },
+    {
+      "name": "scene note",
+      "usage": "sang scene note resolve|reopen <scene> <id> [--json] (or --resolved true|false)",
+      "summary": "Mark a scene note resolved or reopen it through SceneOp and canonical atomic save.",
+      "flags": ["--resolved true|false", "--json"],
+      "json_fields": ["scene", "op", "id", "resolved", "state", "changed", "written"]
     },
     {
       "name": "scene expand",
@@ -108,6 +123,8 @@ Usage:
   sang scene list <scene> [--kind <kind>]
   sang scene check <scene> [--fix] [--dry-run]
   sang scene edit <scene> [--dry-run] <operations...>
+  sang scene notes <scene>
+  sang scene note resolve|reopen <scene> <id>
   sang scene expand <scene> [--out <path>] [--dry-run]
   sang scene export <scene> <out-dir> [--force]
   sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>]
@@ -122,7 +139,9 @@ Edit operations (separate operations with --):
   move <id> <dx> <dy> <dz>          move-to <id> <x> <y> <z>
   rotate <id> <delta_deg>           scale <id> <scale>
   duplicate <id> <new_id>           set <id> <key> <value>     unset <id> <key>
+  set-ambient <key> <value>         set-world <key> <value>
   rename <old_id> <new_id>         (updates every reference in one undoable operation)
+  Notes: add note <id> text="..." [target=<id>] [position=(x,y,z)] [time=<s>] [resolved=true|false].
   Keys may use properties.<name> for free game properties and overrides.<child>.<prop> for prefab overrides.
 
 Check fixes: 'sang scene check --fix --dry-run <scene>' shows the repair operations;
@@ -139,10 +158,14 @@ const HELP_SCENE: str = r#"sang scene — scene commands
       Rules: duplicate_id, unknown_reference, model_missing, model_invalid, clip_missing,
       invalid_property, invalid_exception, prefab_override_orphan, water_unretained,
       halo_without_light, halo_without_source, floating_object, sunk_object, overlap, light_without_fixture,
-      suspicious_scale, outside_world, triangle_budget, light_budget.
+      suspicious_scale, outside_world, triangle_budget, light_budget, note_target_missing.
       --fix applies the reversible repair operations attached to findings; --dry-run prints them.
   scene edit <scene> [--dry-run] <ops...>
       Reversible operations (see 'sang help'). Changes are written atomically in canonical form.
+  scene notes <scene> [--json]
+      List persistent notes in the scene file (id, text, target, position, time, resolved state).
+  scene note resolve|reopen <scene> <id> [--resolved true|false] [--json]
+      Mark a note resolved or reopen it through SceneOp and canonical write.
   scene expand <scene> [--out <path>] [--dry-run]
       Materialize row rules into ordinary instances.
   scene export <scene> <out-dir> [--force]
@@ -236,6 +259,77 @@ fn dispatch_scene(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sy
         if path.is_empty() { return cmd_usage_error("scene.check", json, "missing scene path", "usage: sang scene check <scene>") }
         return cmd_scene_check(path, fix, dry, json)
     }
+    if sub == "notes" {
+        let path = ""
+        let i = 1u64
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a.starts_with("--") { return cmd_usage_error("scene.notes", json, "unknown flag '${a}'", "see 'sang help scene'") }
+            if !path.is_empty() { return cmd_usage_error("scene.notes", json, "too many arguments", "usage: sang scene notes <scene>") }
+            path = a
+            i += 1u64
+        }
+        if path.is_empty() { return cmd_usage_error("scene.notes", json, "missing scene path", "usage: sang scene notes <scene>") }
+        return cmd_scene_notes(path, json)
+    }
+    if sub == "note" {
+        let mode = ""
+        let path = ""
+        let note_id = ""
+        let resolved_flag = ""
+        let i = 1u64
+        while i < tokens.len() {
+            let a = tokens[i].clone()
+            if a == "resolve" || a == "reopen" || a == "set" {
+                if !mode.is_empty() { return cmd_usage_error("scene.note", json, "too many note verbs", "usage: sang scene note resolve|reopen <scene> <id>") }
+                mode = a
+                i += 1u64
+            } else if a == "--resolved" {
+                let v = flag_value(tokens.view_of(), i, "--resolved", json, "scene.note")
+                match move v {
+                    .Ok(x) => {
+                        if x != "true" && x != "false" { return cmd_usage_error("scene.note", json, "invalid --resolved value '${x}'", "use --resolved true or --resolved false") }
+                        resolved_flag = x
+                        i += 2u64
+                    },
+                    .Err(c) => return c,
+                }
+            } else if a.starts_with("--") {
+                return cmd_usage_error("scene.note", json, "unknown flag '${a}'", "see 'sang help scene'")
+            } else if path.is_empty() {
+                path = a
+                i += 1u64
+            } else if note_id.is_empty() {
+                note_id = a
+                i += 1u64
+            } else {
+                return cmd_usage_error("scene.note", json, "too many arguments", "usage: sang scene note resolve|reopen <scene> <id>")
+            }
+        }
+        if path.is_empty() || note_id.is_empty() {
+            return cmd_usage_error("scene.note", json, "note command expects <scene> <id>", "usage: sang scene note resolve|reopen <scene> <id>")
+        }
+        let want_resolved = false
+        let op_name = ""
+        if mode == "resolve" { want_resolved = true; op_name = "resolve" }
+        else if mode == "reopen" { want_resolved = false; op_name = "reopen" }
+        else if mode == "set" || !resolved_flag.is_empty() {
+            if resolved_flag.is_empty() {
+                return cmd_usage_error("scene.note", json, "set expects --resolved true|false", "usage: sang scene note set <scene> <id> --resolved true|false")
+            }
+            want_resolved = resolved_flag == "true"
+            op_name = if want_resolved { "resolve" } else { "reopen" }
+        } else {
+            return cmd_usage_error("scene.note", json, "missing note verb", "usage: sang scene note resolve|reopen <scene> <id>")
+        }
+        if mode == "resolve" || mode == "reopen" {
+            if !resolved_flag.is_empty() {
+                want_resolved = resolved_flag == "true"
+                op_name = if want_resolved { "resolve" } else { "reopen" }
+            }
+        }
+        return cmd_scene_note_resolved(path, note_id, want_resolved, op_name, json)
+    }
     if sub == "edit" {
         let path = ""
         let dry = false
@@ -298,7 +392,7 @@ fn dispatch_scene(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sy
         if scene_path.is_empty() || out_dir.is_empty() { return cmd_usage_error("scene.export", json, "export expects a scene path and an output directory", "usage: sang scene export <scene> <out-dir>") }
         return cmd_scene_export(scene_path, out_dir, force, json)
     }
-    cmd_usage_error("scene", json, "unknown scene command '${sub}'", "use list, check, edit, expand, export, render or help; see 'sang help scene'")
+    cmd_usage_error("scene", json, "unknown scene command '${sub}'", "use list, check, edit, notes, note, expand, export, render or help; see 'sang help scene'")
 }
 
 struct RenderReq {
