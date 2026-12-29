@@ -256,7 +256,11 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
   never cut by default. One smooth outline, no dithering.
 - Hidden decals stay hidden, unless flagged `reveal` with `gpu_fx_xray_set(true)`:
   an even tint through static scenery, never through a skinned model.
-- Strict validation: non-finite/out-of-bounds -> entire batch rejected.
+- `FxDecal.slope_x` / `slope_z` = world ground slope dy/dx, dy/dz; the quad
+  tilts through `position` by `slope_x*local_dx + slope_z*local_dz` before the
+  global `decal_offset`. Zero (default) keeps it horizontal.
+- Strict validation: non-finite/out-of-bounds (including slopes) -> entire
+  batch rejected.
 
 ## Textures / baseColor UVs
 
@@ -332,6 +336,13 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
   (one collider Vec, one bounded dense grid) with simulation XZ and visual
   3D layers; circle/cylinder, aligned box, yaw box; ray casts, sphere,
   capsule, ground queries; collider_count/collider_at read API.
+- Optional terrain relief: `ground_field_new` / `ground_field_set` build a
+  bounded bilinear 512x512 height grid, `ground_field_at` / `ground_field_covers`
+  query it, `solid_world_set_ground` attaches a copy to a CollisionWorld and
+  `solid_world_clear_ground` restores flat `ground_y`; `ground_height_at` and
+  `ground_height_at_layer` then start from the field height where it covers
+  the point, and `ground_upper_bound` gives the fast-reject bound used by
+  debris. Corpse and debris follow the attached field.
 - `procgen.blood`: deterministic height maps from integer seeds.
 - `procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `GlbStaticScene`), street grid queries.

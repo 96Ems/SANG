@@ -35,12 +35,15 @@ file and see the same image.
   elapsed nanoseconds into bounded steps, independent of UI timers.
 - **Static geometry world** (`collision.blood`, `solids.blood`): one bounded
   dense grid and collider store with simulation (XZ) and visual (3D) layers;
-  circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries.
+  circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries,
+  and an optional GroundField height grid for variable terrain.
 - **Navigation** (`navgrid.blood`): deterministic A* on the collision world with
   path smoothing, nearest reachable fallback, and shared flow fields for crowds.
 - **Visual physics** (`debris.blood`, `corpse.blood`, `body_contact.blood`,
-  `weapon_contact.blood`): bouncing debris, corpse slide, feet and hands placed
-  on the world, weapons that avoid walls. Never touches the simulation.
+  `weapon_contact.blood`): bouncing debris and corpse slide following an
+  optional GroundField (corpses fit the ground plane under their witnesses),
+  feet and hands placed on the world, weapons that avoid walls. Never touches
+  the simulation.
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.
@@ -59,8 +62,8 @@ file and see the same image.
 - **Environment** (`gpu_env.blood`): analytical IBL, procedural detail, fog,
   wet ground, puddles and reflections.
 - **Post-processing** (`gpu_post.blood`): SSAO, FXAA, color grading, dithering.
-- **Transparent effects** (`gpu_fx.blood`): decals, occlusion cutout,
-  X-ray silhouettes.
+- **Transparent effects** (`gpu_fx.blood`): ground decals (optionally tilted
+  onto a slope with `slope_x`/`slope_z`), occlusion cutout, X-ray silhouettes.
 - **Textures** (`glb_texture.blood`, `gpu_tex.blood`): embedded GLB baseColor
   textures (PNG/JPEG, full mipmaps, sRGB, real UVs) and tangent-space normal
   maps on the textured model path (linear data, real UV tangents,

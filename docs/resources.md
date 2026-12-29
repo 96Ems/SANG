@@ -140,7 +140,7 @@ its final image against the sync one byte for byte. [slice 1]
 `examples/resload` loads the five GLB models of `assets/models/`
 (~1.7 MB) into a headless scene, twice: sync (all on the main thread) and
 async (kept worker + chunked send, 1 MiB/frame budget). It records per-frame
-times around the loading window and prints the worst frame of each run plus
+times around the loading window and prints the worst frame of each run and
 `resload.stats`. Target: the async worst frame stays within 2 ms of the
 baseline frame time, while the sync run shows the full load hitch. Final
 offscreen captures of both runs must be byte-identical.
@@ -160,7 +160,7 @@ decoded payloads, including one 5.9 MB mip chain):
 - Target met at 64-256 KiB/frame: **no poll ever exceeded 2 ms** (0 polls
   over 2 ms in the traces), worst poll 1.1-1.5 ms, average ~30 µs, while
   sync hitches 117-231 ms on the loading frame. The per-frame send work is
-  strictly bounded by the budget (a memcpy of at most budget bytes plus a
+  strictly bounded by the budget (a memcpy of at most budget bytes and a
   handful of FFI calls).
 - The 1 MiB budget exceeds the target on cold buffers: the cost scales with
   the bytes copied per frame (first-touch page faults dominate on a loaded

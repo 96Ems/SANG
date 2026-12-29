@@ -260,7 +260,7 @@ pipelines.
 Single-instance submission (gpu_submit_static_instance, gpu_submit_instance)
 costs about 4-6 host calls per instance (gpu_instance_add,
 gpu_models.blood): model lookup, use read, one single-item instance push,
-one use write, plus a palette count and push when skinned. Measured on the
+one use write, along with a palette count and push when skinned. Measured on the
 reference machine: ~74-94 ns of CPU submit per instance, 4.18 ms p50 for
 50 000 static instances.
 
@@ -270,7 +270,7 @@ instance push (+ one palette push when skinned) and one use update:
 | API | Contract |
 |---|---|
 | gpu_submit_static_instances(model_id, models: [math.Mat4], tints: [ui.Color]) -> u64 | static (rigid) model only; one host call for the whole batch; returns how many instances were accepted — compare with models.len(), gpu_last_error() says why fewer (per-model cap of 256 reached) |
-| gpu_submit_instances(model_id, models: [math.Mat4], tints: [ui.Color], palettes: [math.Mat4]) -> u64 | skinned model; palettes holds the flat joint matrices of every instance, models.len() * joint_count long, in instance order; one palette push + one instance push; same accepted-count contract; palette_base of accepted instances is contiguous from the current palette array count |
+| gpu_submit_instances(model_id, models: [math.Mat4], tints: [ui.Color], palettes: [math.Mat4]) -> u64 | skinned model; palettes holds the flat joint matrices of every instance, models.len() * joint_count entries in instance order; one palette push + one instance push; same accepted-count contract; palette_base of accepted instances is contiguous from the current palette array count |
 
 Both refuse with GPU_ERR_BAD_ARG (unknown model, wrong rigidity, empty or
 mismatched lengths) and GPU_ERR_BAD_PALETTE (flat palette length not
