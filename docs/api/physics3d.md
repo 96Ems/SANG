@@ -63,8 +63,11 @@ iterations (alternating forward/backward sweeps, soft bias, coupled 2-axis
 friction cone), restitution pass, rolling/torsion resistance pass
 (|sp_rolling|, clamped angular impulse proportional to the accumulated
 normal impulse; no-op with the default zero coefficients), position
-integration, positional relaxation, sleep update, warm-start rebuild, event
-emission, force clear.
+integration (`ccd` bodies clamped at their first contact by conservative
+advancement on the shape distance), positional relaxation, sleep update,
+warm-start rebuild, step-key accumulation, event emission, force clear.
+A sleeping body wakes on a new contact or on a persisting contact closed
+faster than 1 m/s by an active side; resting contacts never wake it.
 
 When no body is awake (no awake dynamic, no moving kinematic), the sub-steps
 are skipped entirely: carried contacts are reclassified, the warm start is
@@ -74,11 +77,14 @@ bodies and 164 µs/step at 1024 (see `docs/design/physics3d.md`).
 ### Contact events
 
 `ContactEvent { a: ColliderId, b: ColliderId, kind: ContactEventKind, impulse: f32 }`
-with `ContactEventKind { Begin, Stay, End }`. `impulse` is the summed normal
-impulse of the pair during the last sub-step (0 for `End`). Sleeping pairs
-keep generating `Stay` events through the carry list and produce `End` when
-the support is removed. Emission is a linear merge over the sorted contacts
-and the sorted carry list (O(n) per step).
+with `ContactEventKind { Begin, Stay, End }`. `impulse` is the normal impulse
+summed over the whole step for `Begin`, of the last sub-step for `Stay`
+(0 for `End`). A pair that begins and ends within the same step (a hard
+bounce) emits both `Begin` (with the summed impulse) and `End`. Sleeping
+pairs keep generating `Stay` events through the carry list and produce `End`
+when the support is removed. Emission merges three sorted key sets — pairs
+seen at any sub-step, the previous step's end keys and this step's end
+keys — in O(n) per step.
 
 ## Bodies and colliders — `body.blood`
 
@@ -86,7 +92,8 @@ and the sorted carry list (O(n) per step).
 - `BodyDef`: `kind`, `position`, `rotation`, `linear_velocity`,
   `angular_velocity`, `mass`, `linear_damping`, `angular_damping`,
   `gravity_scale`, `translation_locks`, `rotation_locks` (`AxisMask`),
-  `can_sleep`, `ccd` (swept AABBs + speculative contacts), `user_data`.
+  `can_sleep`, `ccd` (linear motion clamped at the first contact by
+  conservative advancement on the shape distance), `user_data`.
 - `ColliderDef`: `shape`, `offset`, `rotation`, `material`, `is_sensor`,
   `layer`, `mask`. Two colliders interact when `(a.layer & b.mask) != 0` and
   `(b.layer & a.mask) != 0`. `MAX_COLLIDERS_PER_BODY = 8`.
@@ -177,5 +184,7 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
   AABBs of the pair overlap (empty manifold when provably separated).
 - Sphere and capsule vs `TriMesh` have no speculative margin (a fast body can
   sink one sub-step before the contact fires); heightfield pairs have one.
+  The `ccd` clamp skips pairs without a distance query (trimesh, heightfield
+  targets), so it does not close that gap.
 - No joints, queries (ray/sweep/overlap), character controller, ragdoll,
   cloth or snapshots yet.

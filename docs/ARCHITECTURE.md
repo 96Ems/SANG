@@ -3,12 +3,13 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 19 members (workspace.blood): the sang library itself, the
-viewer, seven examples (minimal, physics, weapon_proof, debris_proof,
-corpse_proof, crowd, scale), and the vendored dependencies under
+workspace of 24 members (workspace.blood): the sang library itself, the
+sang_physics rigid-body package, the viewer and cli, ten examples
+(minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd,
+street, scale, resload, spatial), and the vendored dependencies under
 vendor/ (abi, image, math, ui and the ui.* satellite packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
-and the game state. Blood 0.0.23, release builds on the reference
+and the game state. Blood 0.0.25, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
 Repository layout: sang/ is the library (Blood modules + the FFI C
@@ -28,6 +29,8 @@ benchmarks (docs/BENCHMARKS.md).
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
 |  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
+|  sang_physics (opt. pkg)   |  deterministic 3D rigid bodies: sub-stepped solver,       |
+|                            |  sleeping, ccd motion clamp, contact events               |
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
 |  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
 |  reload                     |  dev-time hot reload of models and textures on the resource registry
@@ -111,7 +114,8 @@ temporary instrumented build, audit section c).
 ## Determinism
 
 The simulation layer (engine.blood, fixed_clock.blood, collision.blood,
-procgen.blood) is fully deterministic:
+procgen.blood) and the sang_physics rigid-body package are fully
+deterministic:
 
 - Fixed 60 Hz timestep — no variable delta time in simulation.
 - same_state() compares state bits for replay verification.
@@ -291,14 +295,17 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          19 members: sang, viewer, examples/*, vendor/*
+workspace.blood          24 members: sang, sang_physics, viewer, cli, examples/*, vendor/*
 sang/                    the library package
   package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
   *.c, *.h               FFI C sources and interface headers
+sang_physics/            optional rigid-body package (pure Blood, dep: math)
 examples/                minimal, physics, weapon_proof, debris_proof,
-                         corpse_proof, crowd (GPU bench), scale (scale bench)
+                         corpse_proof, crowd (GPU bench), street, scale
+                         (scale bench), resload, spatial
 viewer/                  demo executable (sang_viewer.main)
+cli/                     sang command-line application (sang_cli.main)
 vendor/                  vendored dependencies
   math/                  math types (Vec3, Mat4, ...)
   ui/                    window, 2D rendering, text (+ ui.* satellites)

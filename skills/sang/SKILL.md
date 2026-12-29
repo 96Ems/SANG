@@ -418,6 +418,13 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   (mutations). Capacities are fixed at `World.new`; exhaustion gives
   `CapacityFull`. `step` allocates zero heap (test-proven); a sleeping world
   costs ~10–165 µs/step depending on body count.
+- `ccd: true` clamps a body's linear motion at its first contact
+  (conservative advancement on the shape distance over convex parts;
+  trimesh and heightfield targets are skipped). Sleeping bodies wake on new
+  contacts and on persisting contacts closed faster than 1 m/s by an active
+  side — resting contacts never wake them. `contact_events` emits Begin+End
+  for impacts that begin and end within one step; `Begin` carries the
+  impulse summed over the whole step.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 

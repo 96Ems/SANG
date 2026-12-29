@@ -39,6 +39,9 @@ file and see the same image.
   and an optional GroundField height grid for variable terrain.
 - **Navigation** (`navgrid.blood`): deterministic A* on the collision world with
   path smoothing, nearest reachable fallback, and shared flow fields for crowds.
+- **Rigid-body physics** (`sang_physics` package): deterministic 3D rigid
+  bodies — sub-stepped solver, friction, restitution, sleeping, `ccd` motion
+  clamping, contact events. See [Rigid-body physics](#rigid-body-physics).
 - **Visual physics** (`debris.blood`, `corpse.blood`, `body_contact.blood`,
   `weapon_contact.blood`): bouncing debris and corpse slide following an
   optional GroundField (corpses fit the ground plane under their witnesses),
@@ -47,6 +50,30 @@ file and see the same image.
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.
+
+### Rigid-body physics
+
+The optional `sang_physics` package is a deterministic, CPU-only 3D
+rigid-body engine written in pure Blood: bodies, convex shapes, compounds
+and heightfields, a BVH broadphase, a sub-stepped soft-constraint solver
+with friction, restitution, rolling resistance and sleeping, `ccd` motion
+clamping for fast bodies, and contact events. Full API:
+[docs/api/physics3d.md](docs/api/physics3d.md).
+
+Captures from a small private test game built on the public API only —
+ballistics against stacks, pins and breakable plates:
+
+| | |
+|---|---|
+| ![stand1](docs/images/stand1.gif) | ![stand2](docs/images/stand2.gif) |
+| Cylinder pyramid under cannon fire | Crate stacks toppled by a ball |
+| ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
+| Bottles and pins under fire | Breakable plates, impact energy in joules |
+
+Current limits: no joints yet, and convex shapes against triangle meshes
+have no contact handler — the step fails with an explicit `UnsupportedPair`
+error instead of tunneling silently. The `ccd` clamp covers convex parts;
+trimesh and heightfield targets rely on their own contact handlers.
 
 ### Rendering
 - **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
@@ -281,8 +308,10 @@ Known limits:
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Windows is young: see the platforms above for what is not proven.
-- Physics is visual only (debris, corpses). There are no joints, stacking or
-  general rigid bodies yet.
+- The physics built into `sang` is visual only (debris, corpses). Real rigid
+  bodies live in the optional [sang_physics](docs/api/physics3d.md) package
+  (`Rigid-body physics` above): no joints yet, and convex shapes do not
+  collide against triangle meshes (explicit `UnsupportedPair` error).
 - Only base color textures are sampled; normal maps are not supported yet.
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
@@ -292,6 +321,7 @@ Known limits:
 
 ```
 sang/          the library package (namespace sang, no entry point)
+sang_physics/  optional rigid-body package (namespace sang_physics)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
 docs/          documentation (API reference, guides, SCENES.md, CLI.md)

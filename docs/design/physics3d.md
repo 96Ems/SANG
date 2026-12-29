@@ -119,8 +119,9 @@ stable external id). The bridge is written after the merge. `debris` and
   clamping, separate restitution pass (no energy added), warm starting keyed by
   persistent feature ids, islands built in canonical order, sleeping with
   correct wake rules (support removed, kinematic moved, touch by awake body),
-  speculative contacts for fast bodies plus sweep-based CCD for "bullet" bodies,
-  contact/sensor begin-stay-end events carrying the applied impulse.
+  speculative contacts for fast bodies plus a conservative-advancement CCD
+  clamp for `ccd` bodies, contact/sensor begin-stay-end events carrying the
+  applied impulse (including impacts begun and ended within one step).
 
 ### 5-12. Later lots (after maintainer review of lots 1-4)
 Joints (distance/spring/ball/hinge/slider/weld/wheel, breakable), queries
@@ -179,15 +180,18 @@ tests when we get there.
 
 `SP_SUB_STEPS=4`, `SP_VEL_ITERS=16`, `SP_BETA=0.1`, `SP_SLOP=0.002`,
 `SP_MAX_PUSH=0.2`, `SP_RELAX=0.4`, `SP_REST_THRESHOLD=1.0`, `SP_SPEC_BASE=0.02`,
-`SP_SLEEP_LIN=0.05`, `SP_SLEEP_ANG=0.05`, `SP_SLEEP_DELAY=0.5`.
+`SP_SLEEP_LIN=0.05`, `SP_SLEEP_ANG=0.05`, `SP_SLEEP_DELAY=0.5`,
+`SP_WAKE_IMPACT=1.0`.
 
 ### Bug lessons (regression-tested)
 
 1. Frozen bodies must count as infinite mass in the effective mass matrix
    (fa/fb factors on inv_mass and inertia terms); otherwise a heavy body on a
    sleeping light body pumps energy.
-2. Wake only on NEW contacts; waking on every persisting contact prevents any
-   stack from sleeping.
+2. Wake on NEW contacts and on persisting contacts closed faster than
+   `SP_WAKE_IMPACT` (1 m/s) by an active side; waking on every persisting
+   contact prevents any stack from sleeping, and never waking persisting
+   contacts makes a sleeping body an infinite mass against fast impacts.
 3. Speculative contact point: use the support point with the smaller lever arm
    relative to its own shape origin. Mid-of-supports and center-line projection
    both inflate the lever arm on large walls and weaken the impulse ~1000x
@@ -200,8 +204,13 @@ tests when we get there.
 6. Event emission must be O(n): per-key scans over contacts/carry/colliders
    were quadratic (4.26 ms/step at 1024 sleeping -> 164 µs/step after the
    linear merge rewrite).
+7. End-of-step key diffs miss impacts that begin and end within one step and
+   report Begin with impulse 0; accumulate per-sub-step keys with the summed
+   impulse and merge three key sets.
+8. Endpoint overlap tests miss clean tunnels (no overlap at either end);
+   conservative advancement on the shape distance finds the first contact.
 
-### Proofs (all green, `blood test --release sang_physics`, 89 tests)
+### Proofs (all green, `blood test --release sang_physics`, 107 tests)
 
 - free fall vs `y = y0 + v0·t − g·t²/2` (v within 1e-3, y within 0.09);
 - resting sphere stable and asleep;
@@ -218,7 +227,13 @@ tests when we get there.
   growth (`e1 <= e0·1.02 + 1.0`);
 - zero-alloc step: `@budget(max_heap_allocs: 0)` on a 3-box stack;
 - events: Begin/Stay/End with summed impulse, carry across sleep, End on
-  support removal, dropped-event counting.
+  support removal, dropped-event counting; impacts begun and ended within one
+  step emit Begin (step-summed impulse) and End;
+- fast impact wakes a sleeping stack and transfers momentum (a sleeping body
+  is not an infinite mass);
+- ccd: 50 m/s ball vs a thin compound plate — tunneled without `ccd` (compound
+  pairs get no speculative hint), stopped at the surface with `ccd`, zero-alloc
+  clamp (`@budget(max_heap_allocs: 0)` window covering the crossing).
 
 ### Benchmarks (shared machine, indicative; boxes he=0.25 on a 0.6 grid dropped from y=1.5, 240 steps per phase)
 

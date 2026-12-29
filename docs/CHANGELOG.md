@@ -128,6 +128,20 @@ not guarantee backward compatibility before 1.0.
 - A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
   models.
 
+### Fixed
+
+- `sang_physics`: a sleeping body is no longer an infinite mass against fast
+  impacts — persisting contacts closed faster than 1 m/s by an active side
+  wake it (resting contacts never do), so momentum transfers instead of
+  stopping the impactor dead.
+- `sang_physics`: `ccd: true` now clamps a fast body's linear motion at its
+  first contact (conservative advancement on the shape distance over convex
+  parts) instead of being stored without effect; a 50 m/s ball that tunneled
+  through a thin compound plate is stopped at its surface.
+- `sang_physics`: `contact_events` reports impacts that begin and end within
+  one step (Begin with the step-summed impulse, then End) and Begin no longer
+  arrives with impulse 0.0 while the impact impulse was applied mid-step.
+
 ## 0.1.0
 
 Initial public version of the SANG library, extracted from the
