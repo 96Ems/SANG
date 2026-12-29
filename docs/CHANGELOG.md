@@ -6,6 +6,26 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- Studio shell vertical slice (branch `editor-ergonomie`, Blood 0.0.26):
+  anthracite/red top workspace bar with Scene active and Cinematics, Assets,
+  Lighting, Materials, Effects and Animation explicitly disabled until their
+  real controls exist; no Agent panel and no indigo/violet accent. Six-pixel
+  left/right splitters support pointer drag and focused Left/Right arrows,
+  bounded widths (left 180..420, right 240..520), a central viewport minimum
+  of 160 px when space allows, press-width restoration on Cancel and panel
+  refit on `ViewportResize`. `--demo studio` (width >= 960) posts real host
+  pointer events on both splitters, then verifies a focused 16 px Left-arrow
+  step; it fails unless all three expected deltas are applied.
+  Verification: workspace `check` pass; `sang_editor` 22/22 release tests
+  pass; `lint sang_editor` exit 0 with the pre-existing nonfatal
+  `needless_clone` advices and no findings in the new shell functions;
+  release build pass with the known Clang 23.1.5 vectorization warning.
+  Inspected headless captures: `~/Work/blood-tmp/studio-shell-20261230/`
+  (`main-1280.png`, `studio-1280.png`, `main-2560.png`, `studio-2560.png`).
+  Targeted verification only; the full gate was not rerun for this slice.
+  Real-window splitter dragging is not verified yet, the host cursor is
+  unchanged, and every non-Scene workspace remains disabled. Docs: README,
+  SANG skill, `docs/api/editor.md`, API index and ARCHITECTURE.
 - MCP server vertical slice (package `sang_mcp`, folder `mcp/`, binary
   `out/sang-mcp`): a separate native Blood stdio JSON-RPC executable around
   the existing `sang` parser, canonical writer, `SceneOp` batches and

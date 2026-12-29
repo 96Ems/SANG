@@ -34,7 +34,7 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 +---------------------------+
 |  Game (your code)          |  main loop, game state, input mapping
 +---------------------------+
-|  Editor (editor/, pkg      |  visual scene editor v0: tool rail + object list, 3D viewport (anchor circle + projected XYZ gizmo), free edit camera,
+|  Editor (editor/, pkg      |  visual scene editor v0: anthracite/red workspace bar (Scene active; future disabled), resizable panels, tool rail + object list, 3D viewport (anchor circle + projected XYZ gizmo), free edit camera,
 |  sang_editor)              |  camera separate from the scene camera, modal G/R/S tools, draggable inspector fields, inline color picker,
 |                            |  ambient/light controls, thumbnail palette, persistent scene notes, findings, message box, export, EV_TEXT (InputKind.Text) keyboard path for viewport shortcuts
 +---------------------------+
@@ -338,7 +338,7 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          36 members: sang, sang/core/tasks, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
+workspace.blood          37 members: sang, sang/core/tasks, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
 sang/                    the library package
   package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
@@ -356,6 +356,7 @@ examples/                minimal, physics, weapon_proof, debris_proof,
 viewer/                  demo executable (sang_viewer.main)
 cli/                     sang command-line application (sang_cli.main)
 editor/                  visual scene editor program (sang_editor.main)
+mcp/                     separate stdio MCP scene server (sang_mcp.main)
 vendor/                  vendored dependencies
   math/                  math types (Vec3, Mat4, ...)
   ui/                    window, 2D rendering, text (+ ui.* satellites)

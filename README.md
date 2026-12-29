@@ -336,8 +336,10 @@ are real memory costs.
   proposal id and explicit confirmation before an atomic verified write.
   Nested track/key editing is refused until shared nested operations exist.
 - **Visual scene editor** (`editor/`, package `sang_editor`,
-  [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
-  shared 3D scene render path (left tool rail + object list, central 3D
+  [docs/api/editor.md](docs/api/editor.md)): native anthracite/red Blood studio shell around
+  the shared 3D scene render path (workspace bar with Scene active and future
+  workspaces disabled, resizable side panels, left tool rail + object list,
+  central 3D
   viewport with anchor selection circle and projected XYZ gizmo, right
   inspector and model library, ambient and light controls, thumbnail model
   palette, persistent scene notes, clickable `scene_check` findings,
@@ -473,6 +475,15 @@ package `sang_editor`). It shares the scene file, the reversible
 CLI; the viewport draws the scene with the same `sang.scene_render_*` path
 and the opaque UI panels sit over it via the ui host pre-pass.
 
+The studio shell keeps the accent red (`0xdc2626`, text `0xf87171`) on an
+anthracite background. Its top bar registers Scene, Cinematics, Assets,
+Lighting, Materials, Effects and Animation; only Scene is enabled, and the
+others are explicitly disabled until their real controls exist. There is no
+Agent panel. Six-pixel splitters resize the left and right panels by drag or
+focused Left/Right arrows; widths are bounded, and cancelling a drag
+restores the press value. Window resizes refit the panels around a minimum
+central viewport.
+
 ```sh
 # build once
 ./scripts/blood build sang_editor.main --release -o out/sang-editor
@@ -498,6 +509,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 # inline color picker demo
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-color.png --demo color
+# studio shell: pointer drags and focused-arrow resizing (width >= 960)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-studio.png --demo studio
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
@@ -523,11 +537,13 @@ the agent integration path; the editor has no agent panel.
 CLI round trip, mouse/wheel/modifiers edits, thumbnail pixels and upload ids,
 light/ambient edits, the fake-agent flow (cancelled and accepted), byte for
 byte equivalence with `out/sang scene edit`, reload/conflict, export and
-reproducible headless captures. The captures are
+reproducible headless captures, workspace refusal, panel bounds/cancel and
+real pointer routing and focused-arrow resizing (`--demo studio`). The captures are
 `docs/images/editor-main.png`, `docs/images/editor-messages.png`,
 `docs/images/editor-edited.png`, `docs/images/editor-notes.png`,
 `docs/images/editor-lights.png` and `docs/images/editor-mouse.gif`; the
-interface is laid out for 1280x720 and 960x540.
+interface is laid out for 960x540, 1280x720 and 2560x1440; narrow windows
+show fewer workspace tabs.
 
 ## MCP scene server
 
@@ -603,7 +619,9 @@ packages have their own tests (`./scripts/blood test --release street`,
 
 - **Linux x86-64**: Wayland and XCB, Vulkan. The reference platform, measured on
   a GTX 960; the editor ergonomics batch was also validated on Hyprland 0.57.2
-  at 2560x1440 fullscreen.
+  at 2560x1440 fullscreen. The new studio shell and splitter drags are
+  currently verified headless at 1280x720 and 2560x1440, not yet in a real
+  window.
 - **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
   the street example are built and run on Windows by CI, on a dedicated branch.
   CI has no GPU, sound card or gamepad: rendering is checked with a
@@ -630,8 +648,11 @@ Known limits:
   XYZ gizmo, not a true mesh outline. Real wheel injection is not verified on
   this Hyprland build (no scroll dispatcher, root-only `/dev/uinput`);
   plain-wheel zoom is covered by headless EV_SCROLL demos/tests at 1280x720
-  and 2560x1440. The message command runs synchronously on the UI
-  thread with a timeout; the editor has no network access and stores no keys.
+  and 2560x1440. Only the Scene workspace is enabled; the other registered
+  workspaces are disabled, real-window splitter dragging is not verified yet,
+  and splitters do not yet change the host cursor. The message command runs
+  synchronously on the UI thread with a timeout; the editor has no network
+  access and stores no keys.
   Scenes whose relative model paths leave the working copy layout still open,
   with missing-model findings reported by `scene_check`.
 - MCP 0.1.0 exposes only top-level `SceneOp` batches: nested track/key

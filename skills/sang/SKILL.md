@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, mouse drag/wheel edits, draggable inspector fields, inline color picker, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, scene notes readable and resolvable by `sang`, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, mouse drag/wheel edits, draggable inspector fields, inline color picker, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -526,6 +526,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 # inline color picker capture
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-color.png --demo color
+# studio shell: pointer drags and focused-arrow resizing (width >= 960)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot editor-studio.png --demo studio
 # deterministic mouse demo frames (pointer drag, wheel zoom, Shift/Ctrl wheel)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
@@ -541,6 +544,15 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   notch now zooms the free edit camera instead of rotating (no scene or
   history change); Shift/Ctrl+wheel temporarily retain object height and
   uniform-scale editing.
+- Studio shell: the top bar registers Scene, Cinematics, Assets, Lighting,
+  Materials, Effects and Animation, but only Scene is enabled; unavailable
+  workspaces are disabled rather than mocked, and there is no Agent panel.
+  Drag either six-pixel splitter or focus it and use Left/Right arrows. Panel
+  widths are bounded, cancelling a drag restores the press width, and
+  `ViewportResize` refits both panels around the central viewport.
+  `--demo studio` posts real headless host pointer events on both splitters,
+  then checks a focused Left-arrow step; it fails unless all three expected
+  deltas are applied. Real-window splitter dragging is not verified yet.
 - Free edit camera, separate from the scene camera and never touching the
   document or history: middle-drag or Alt+left orbit, Shift+middle or
   right-drag pan, Alt+Shift+left pan, plain wheel zoom, F frames the selection
@@ -594,7 +606,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   track `InputKind.Mods` (Wayland `EV_MODS`) or use the inspector `+`/`-`
   controls. Agent-facing behavior is unchanged: no implicit command execution
   (explicit Send) and no implicit scene or proposal acceptance (explicit
-  Accept).
+  Accept). Do not claim that the disabled studio workspaces are implemented;
+  their buttons only expose an explicit disabled state; no workspace content
+  is mocked.
 
 ## MCP scene server (sang_mcp)
 

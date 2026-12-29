@@ -13,13 +13,13 @@ reload, export, notes and thumbnail logic are testable without a window:
 
 | File | Role |
 |---|---|
-| `editor/model.blood` | Pure editor state (edit camera, modal tool and field/color drag state), `EditorMsg`, `editor_update`; every mutation goes through `sang.SceneOp` and `SceneHistory` |
+| `editor/model.blood` | Pure editor state (workspace, panel drag, edit camera, modal tool and field/color drag state), `EditorMsg`, `editor_update`; every scene mutation goes through `sang.SceneOp` and `SceneHistory` |
 | `editor/io.blood` | Filesystem/process effects: `editor_open`, save, check refresh, command execution, reload detection, standalone export |
 | `editor/diff.blood` | Pure line diff and hunk extraction for the message box |
 | `editor/thumbs.blood` | CPU-rendered model previews for the palette (static, rigged and skinned GLB paths, deterministic placeholder) |
 | `editor/render.blood` | Shared SANG scene render path cache: plan, loaded models, fixed decor stage, lights, camera, frame submission |
-| `editor/view.blood` | Retained UI over `ui` / `ui.kit`: toolbar, tool rail, object list, viewport overlay (anchor circle + projected XYZ gizmo), inspector with draggable fields and inline color picker, ambient controls, notes and messages panels, thumbnail palette, findings, status |
-| `editor/main.blood` | CLI, windowed loop (`ui.Window` `SurfaceMode.Standard`), headless capture loop (`SurfaceMode.Headless` + `ui.Window.screenshot`), deterministic mouse demo recorder |
+| `editor/view.blood` | Retained UI over `ui` / `ui.kit`: anthracite/red workspace bar, resizable splitters, toolbar, tool rail, object list, viewport overlay (anchor circle + projected XYZ gizmo), inspector with draggable fields and inline color picker, ambient controls, notes and messages panels, thumbnail palette, findings, status |
+| `editor/main.blood` | CLI, windowed loop (`ui.Window` `SurfaceMode.Standard`), headless capture loop (`SurfaceMode.Headless` + `ui.Window.screenshot`), deterministic mouse and studio splitter demos |
 
 ## Command line
 
@@ -31,7 +31,7 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene
 ```
 sang_editor [--scene <path>] [--width <px>] [--height <px>]
             [--command <cmd>] [--timeout-ms <n>]
-            [--demo main|messages|edited|notes|lights|color|mouse]
+            [--demo main|messages|edited|notes|lights|color|mouse|studio]
             [--headless] [--shot <png>] [--frames-dir <dir>]
             [--export-dir <dir>] [--work-dir <dir>]
             [--camera <id>] [--snap-pos <m>] [--snap-angle <deg>]
@@ -42,18 +42,20 @@ sang_editor [--scene <path>] [--width <px>] [--height <px>]
   stay in memory until `Save` or message `Accept` writes the canonical scene
   through `sang.scene_save_file`.
 - `--width` / `--height` default to `1280` / `720`; minimum `640` x `480`,
-  maximum `4096`. The layout is designed for `1280x720` and `960x540`.
+  maximum `4096`. The shell is verified at `960x540`, `1280x720` and
+  `2560x1440`; narrow windows show fewer workspace tabs.
 - `--command <cmd>` configures the message-box command; the
   `SANG_EDITOR_COMMAND` environment variable is used when the flag is absent.
   Empty means the message box is disabled and explains how to enable it. See
   [editor-messages.md](editor-messages.md) for the contract.
 - `--timeout-ms <n>` bounds the command (default `10000` ms).
-- `--demo main|messages|edited|notes|lights|color|mouse` applies a deterministic
+- `--demo main|messages|edited|notes|lights|color|mouse|studio` applies a deterministic
   preset before the first frame: selection (`main`), message proposal
   (`messages`), accepted proposal + save (`edited`), persisted notes in the
   Notes panel (`notes`), new point light + edited light/ambient values
   (`lights`), an inline color-picker session (`color`), or the scripted
-  pointer/wheel session (`mouse`).
+  pointer/wheel session (`mouse`), or real host pointer drags on both panel
+  splitters and a focused keyboard step (`studio`, width >= 960).
 - `--headless` opens `ui.SurfaceMode.Headless` with the same UI tree and the
   same 3D scene render path as the window. `--shot <png>` (requires
   `--headless`) writes the presented frame through `ui.Window.screenshot`.
@@ -75,6 +77,28 @@ sang_editor [--scene <path>] [--width <px>] [--height <px>]
 
 Exit codes: `0` success, `1` runtime/PNG/GPU failure, `2` usage/window
 failure, `3` scene not found, `4` invalid scene or setup error.
+
+## Studio shell
+
+- The top bar registers Scene, Cinematics, Assets, Lighting, Materials,
+  Effects and Animation. Only Scene is available; every other button is
+  explicitly disabled until its real workspace exists. Cinematics/Assets/
+  Lighting appear from 900 px, and Materials/Effects/Animation from 1200 px.
+  There is no Agent panel and no indigo/violet accent.
+- Six-pixel splitters resize the left and right panels by pointer drag or
+  focused Left/Right arrows. `PanelResize` carries Start/Move/End/Cancel; the
+  press width is stored so Cancel restores it even if the window changes
+  during the gesture. Keyboard arrows apply a 16 px step.
+- Left width is bounded to 180..420 px and right width to 240..520 px. The
+  central viewport keeps a 160 px minimum when the window size allows it;
+  `editor_fit_panels` refits both panels on `ViewportResize`. The Messages
+  panel asks for 480 px and Notes for 340 px, subject to the same bounds.
+- `--demo studio` requires width >= 960 and posts real host pointer events:
+  left splitter +64 px, then right splitter -48 px, then focuses the right
+  splitter and checks a 16 px Left-arrow step. It fails unless all three
+  expected deltas are applied and no drag remains active. Headless captures
+  were inspected at 1280x720 and 2560x1440. Real-window splitter dragging is not verified
+  yet, and the splitters do not yet change the host cursor.
 
 ## State and operations (`editor/model.blood`)
 
@@ -242,7 +266,8 @@ cover it around the edges. Thumbnails are uploaded once after GPU attach and
 drawn with `ui.View.image` in rounded framed cards.
 
 A real-window resize arrives as `ViewportResize { width, height }` and updates
-the window dimensions used by picking and rendering in the same frame.
+the window dimensions used by picking and rendering in the same frame, then
+refits the resizable side panels around the central viewport.
 The windowed loop polls `ui.Window.poll_inputs`, runs host effects on the same
 thread, and presents through `ui.Window.present`. The headless loop calls
 `ui.Scene.step_host`, submits one 3D frame and presents before
@@ -274,10 +299,14 @@ notes/resolve/reopen round trip, canonical equivalence with `out/sang scene
 edit` (including light and ambient edits), light/ambient inspector edits and
 render plan updates, thumbnail pixel non-emptiness/distinctness/placeholder and
 headless upload ids, the fake-agent message flow, reload/conflict, open/export
-and deterministic headless capture. `cli/scene_notes_tests.blood` covers the
+workspace availability, panel bounds/cancel/resize refit, real headless
+pointer routing on both splitters and deterministic headless capture.
+`cli/scene_notes_tests.blood` covers the
 CLI note formatting/JSON and `set-ambient` parsing.
 Batch verification on Blood 0.0.26 (full record in `docs/CHANGELOG.md`):
 `./scripts/blood check` pass, `./scripts/blood test --release sang_editor`
-20/20 pass, `./scripts/blood lint sang_editor` exit 0, release build pass;
-headless demos at 1280x720 and 2560x1440 plus real Hyprland 0.57.2 fullscreen
-evidence are referenced there.
+22/22 pass, `./scripts/blood lint sang_editor` exit 0, release build pass.
+The studio shell record covers inspected headless demos at 1280x720 and
+2560x1440 plus real pointer splitter drags. Earlier ergonomics real Hyprland
+0.57.2 evidence remains referenced there; real-window dragging of the new
+splitters is not claimed.
