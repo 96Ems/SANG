@@ -1,0 +1,1039 @@
+namespace sang
+
+// ============================================================================
+// sang::scene_cine — format 2 cinematic model: tracks/keys, pure evaluation
+// at time t (camera, characters, lights, sound, music, subtitles, events),
+// deterministic player with pause and immediate finish. No wall clock, no
+// network, no GPU: identical plan + t always gives the same state.
+// ============================================================================
+
+pub const CINE_MAX_DURATION: f32 = 600.0f32
+pub const CINE_MAX_KEYS: u64 = 512u64
+pub const CINE_MAX_KEYS_PER_TRACK: u64 = 256u64
+pub const CINE_MAX_TRACKS: u64 = 64u64
+pub const CINE_CAMERA_JUMP_DISTANCE: f32 = 12.0f32
+pub const CINE_CAMERA_JUMP_ANGLE_DEG: f32 = 110.0f32
+
+@derive(Copy, Eq, Show)
+pub enum CineTrackKind {
+    Camera
+    Character
+    Light
+    Sound
+    Music
+    Subtitle
+    Event
+}
+
+pub fn cine_track_kind_name(kind: CineTrackKind) -> str {
+    match kind {
+        .Camera => "camera",
+        .Character => "character",
+        .Light => "light",
+        .Sound => "sound",
+        .Music => "music",
+        .Subtitle => "subtitle",
+        .Event => "event",
+    }
+}
+
+pub fn cine_track_kind_parse(name: str) -> Option<CineTrackKind> {
+    if name == "camera" { return Option.Some { value: .Camera } }
+    if name == "character" { return Option.Some { value: .Character } }
+    if name == "light" { return Option.Some { value: .Light } }
+    if name == "sound" { return Option.Some { value: .Sound } }
+    if name == "music" { return Option.Some { value: .Music } }
+    if name == "subtitle" { return Option.Some { value: .Subtitle } }
+    if name == "event" { return Option.Some { value: .Event } }
+    Option.None
+}
+
+/// One track block with its key blocks in file order.
+pub struct CineTrack {
+    pub id: str
+    pub kind: CineTrackKind
+    pub target: str
+    pub file: str
+    pub looped: bool
+    pub end: f32
+    pub keys: Vec<SceneBlock>
+}
+
+/// Cinematic plan extracted from a format 2 scene document.
+pub struct CinePlan {
+    pub tracks: Vec<CineTrack>
+    pub duration: f32
+    pub base_cameras: Vec<SceneCameraPlan>
+    pub base_lights: Vec<SceneLightPlan>
+    pub base_instances: Vec<SceneInstancePlan>
+    pub markers: Vec<SceneMarkerPlan>
+}
+
+fn cine_key_time(key: SceneBlock) -> f32 {
+    scene_get_f32(key, "time") ?? 0.0f32
+}
+
+fn cine_key_duration(key: SceneBlock) -> f32 {
+    scene_get_f32(key, "duration") ?? 0.0f32
+}
+
+/// Duration of one track: last key end (time + optional duration), or end.
+fn cine_track_duration(track: CineTrack) -> f32 {
+    let d = if track.end > 0.0f32 { track.end } else { 0.0f32 }
+    for k in track.keys {
+        let t = cine_key_time(k.clone())
+        let extra = cine_key_duration(k.clone())
+        let e = if extra > 0.0f32 { t + extra } else { t }
+        if e > d { d = e }
+    }
+    if d < 0.0f32 { 0.0f32 } else { d }
+}
+
+/// Extract the cinematic plan from a parsed scene document. Malformed tracks
+/// (unknown kind) are skipped; cine_check reports them with positions.
+pub fn cine_plan(doc: SceneDoc, runtime: SceneRuntimePlan) -> CinePlan {
+    let tracks: Vec<CineTrack> = []
+    let duration = 0.0f32
+    for b in doc.blocks {
+        if b.kind != .Track { continue }
+        let kind_name = scene_get_ident(b, "kind") ?? ""
+        let kind_opt = cine_track_kind_parse(kind_name)
+        let kind = match kind_opt {
+            .Some(k) => k,
+            .None => continue,
+        }
+        let keys: Vec<SceneBlock> = []
+        for c in b.children {
+            if c.kind == .Key { keys.push(c.clone()) }
+        }
+        let track = CineTrack {
+            id: b.id.clone(),
+            kind: kind,
+            target: scene_get_ident(b, "target") ?? "",
+            file: scene_get_text(b, "file") ?? "",
+            looped: scene_get_bool(b, "loop") ?? false,
+            end: scene_get_f32(b, "end") ?? 0.0f32,
+            keys: keys,
+        }
+        let td = cine_track_duration(track.clone())
+        if td > duration { duration = td }
+        tracks.push(track)
+    }
+    CinePlan {
+        tracks: tracks,
+        duration: duration,
+        base_cameras: runtime.cameras.clone(),
+        base_lights: runtime.lights.clone(),
+        base_instances: runtime.instances.clone(),
+        markers: runtime.markers.clone(),
+    }
+}
+
+/// Cinematic duration of a document (max track/key end), pure.
+pub fn cine_doc_duration(doc: SceneDoc) -> f32 {
+    let duration = 0.0f32
+    for b in doc.blocks {
+        if b.kind != .Track { continue }
+        let kind_name = scene_get_ident(b, "kind") ?? ""
+        if cine_track_kind_parse(kind_name) is .None { continue }
+        let keys: Vec<SceneBlock> = []
+        for c in b.children { if c.kind == .Key { keys.push(c.clone()) } }
+        let track = CineTrack {
+            id: b.id.clone(), kind: .Event, target: "", file: "", looped: false,
+            end: scene_get_f32(b, "end") ?? 0.0f32, keys: keys,
+        }
+        let td = cine_track_duration(track)
+        if td > duration { duration = td }
+    }
+    duration
+}
+
+// ---------------------------------------------------------------------------
+// Evaluated state
+// ---------------------------------------------------------------------------
+
+pub struct CineCameraState {
+    pub id: str
+    pub shot: str
+    pub projection: SceneProjection
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    pub up: math.Vec3
+    pub half_height: f32
+    pub fov_deg: f32
+    pub near: f32
+    pub far: f32
+    pub fade: f32
+}
+
+pub struct CineCharacterState {
+    pub id: str
+    pub model: str
+    pub position: math.Vec3
+    pub yaw_deg: f32
+    pub scale: f32
+    pub clip: str
+    pub clip_time: f32
+    pub prev_clip: str
+    pub prev_clip_time: f32
+    pub blend: f32
+    pub look_dir: math.Vec3
+}
+
+pub struct CineLightState {
+    pub id: str
+    pub light_type: SceneLightType
+    pub position: math.Vec3
+    pub direction: math.Vec3
+    pub color: math.Vec3
+    pub intensity: f32
+    pub range: f32
+    pub inner_angle_deg: f32
+    pub outer_angle_deg: f32
+    pub shadow: bool
+    pub enabled: bool
+}
+
+pub struct CineSoundState {
+    pub cue: str
+    pub file: str
+    pub volume: f32
+    pub looped: bool
+    pub started_at: f32
+    pub duration: f32
+    pub active: bool
+}
+
+pub struct CineMusicState {
+    pub track: str
+    pub file: str
+    pub volume: f32
+    pub looped: bool
+}
+
+pub struct CineSubtitleState {
+    pub text: str
+    pub started_at: f32
+    pub ends_at: f32
+}
+
+pub struct CineEventState {
+    pub name: str
+    pub at: f32
+    pub value: str
+}
+
+/// Full deterministic cinematic state at one time.
+pub struct CineState {
+    pub time: f32
+    pub duration: f32
+    pub paused: bool
+    pub camera: CineCameraState
+    pub characters: Vec<CineCharacterState>
+    pub lights: Vec<CineLightState>
+    pub sounds: Vec<CineSoundState>
+    pub music: Option<CineMusicState>
+    pub subtitles: Vec<CineSubtitleState>
+    pub events: Vec<CineEventState>
+}
+
+/// Camera plan form of an evaluated camera state.
+pub fn cine_camera_plan(cam: CineCameraState) -> SceneCameraPlan {
+    SceneCameraPlan {
+        id: cam.id.clone(),
+        projection: cam.projection,
+        eye: cam.eye,
+        target: cam.target,
+        up: cam.up,
+        half_height: cam.half_height,
+        fov_deg: cam.fov_deg,
+        near: cam.near,
+        far: cam.far,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure math helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn cine_mix_u64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+fn cine_fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+fn cine_str_seed(s: str) -> u64 {
+    let h = 1469598103934665603u64
+    let i = 0u64
+    while i < s.len() {
+        h = cine_fnv_step(h, s.byte(i))
+        i += 1u64
+    }
+    h
+}
+
+fn cine_smooth(x: f32) -> f32 {
+    let t = std.num.clamp<f32>(x, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn cine_catmull_vec3(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, u: f32) -> math.Vec3 {
+    let u2 = u * u
+    let u3 = u2 * u
+    let c0 = p1.scale(2.0f32)
+    let c1 = p2.sub(p0)
+    let c2 = p0.scale(2.0f32).sub(p1.scale(5.0f32)).add(p2.scale(4.0f32)).sub(p3)
+    let c3 = p0.neg().add(p1.scale(3.0f32)).sub(p2.scale(3.0f32)).add(p3)
+    let out = c0.add(c1.scale(u)).add(c2.scale(u2)).add(c3.scale(u3)).scale(0.5f32)
+    out
+}
+
+fn cine_shake_offset(t: f32, amp: f32, rate: f32, seed: u64) -> math.Vec3 {
+    if amp <= 0.0f32 { return math.Vec3.ZERO }
+    let ph = (cine_mix_u64(seed) >> 40u64).to_f32() / 16_777_216.0f32 * 6.2831853f32
+    let w = 6.2831853f32 * (if rate > 0.0f32 { rate } else { 12.0f32 })
+    let x = std.f32.sin(w * t + ph) * 0.6f32 + std.f32.sin(w * 1.73f32 * t + ph * 1.7f32) * 0.4f32
+    let y = std.f32.sin(w * 1.31f32 * t + ph * 2.3f32) * 0.6f32 + std.f32.sin(w * 2.11f32 * t + ph * 0.6f32) * 0.4f32
+    let z = std.f32.sin(w * 0.93f32 * t + ph * 3.1f32) * 0.6f32 + std.f32.sin(w * 1.57f32 * t + ph * 2.9f32) * 0.4f32
+    math.Vec3.new(x, y, z).scale(amp)
+}
+
+fn cine_cos_deg(deg: f32) -> f32 {
+    std.f32.cos(deg * 3.14159265f32 / 180.0f32)
+}
+
+fn cine_default_camera(plan: CinePlan) -> SceneCameraPlan {
+    if plan.base_cameras.len() > 0u64 { return plan.base_cameras[0u64].clone() }
+    SceneCameraPlan {
+        id: "main",
+        projection: .Perspective,
+        eye: math.Vec3.new(0.0f32, 2.0f32, 5.0f32),
+        target: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        up: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        half_height: 5.0f32,
+        fov_deg: 60.0f32,
+        near: 0.1f32,
+        far: 1000.0f32,
+    }
+}
+
+fn cine_find_base_camera(plan: CinePlan, id: str) -> Option<SceneCameraPlan> {
+    for c in plan.base_cameras {
+        if c.id == id { return Option.Some { value: c.clone() } }
+    }
+    Option.None
+}
+
+fn cine_resolve_target(plan: CinePlan, chars: Vec<CineCharacterState>, id: str) -> Option<math.Vec3> {
+    for c in chars {
+        if c.id == id { return Option.Some { value: c.position } }
+    }
+    for l in plan.base_lights {
+        if l.id == id { return Option.Some { value: l.position } }
+    }
+    for i in plan.base_instances {
+        if i.id == id { return Option.Some { value: i.position } }
+    }
+    for m in plan.markers {
+        if m.id == id { return Option.Some { value: m.position } }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Characters
+// ---------------------------------------------------------------------------
+
+struct CineCharKey {
+    time: f32
+    position: math.Vec3
+    yaw_deg: f32
+    scale: f32
+    clip: str
+    clip_time: f32
+    stride: f32
+    blend: f32
+    look_at: str
+    look_yaw: f32
+    has_look_yaw: bool
+}
+
+fn cine_char_keys(plan: CinePlan, track: CineTrack) -> Vec<CineCharKey> {
+    let out: Vec<CineCharKey> = []
+    let base_pos = math.Vec3.ZERO
+    let base_yaw = 0.0f32
+    let base_scale = 1.0f32
+    let base_clip = ""
+    for inst in plan.base_instances {
+        if inst.id == track.target {
+            base_pos = inst.position
+            base_yaw = inst.yaw_deg
+            base_scale = inst.scale
+            base_clip = inst.clip.clone()
+        }
+    }
+    let mut_prev_pos = base_pos
+    let mut_prev_yaw = base_yaw
+    let mut_prev_scale = base_scale
+    let mut_prev_clip = base_clip
+    let mut_prev_look_at = ""
+    let mut_prev_look_yaw = 0.0f32
+    let mut_prev_has_yaw = false
+    for k in track.keys {
+        let time = cine_key_time(k.clone())
+        let pos = scene_get_vec3(k, "position") ?? mut_prev_pos
+        let yaw = scene_get_f32(k, "yaw") ?? mut_prev_yaw
+        let scale = scene_get_f32(k, "scale") ?? mut_prev_scale
+        let clip = scene_get_text(k, "clip") ?? mut_prev_clip
+        let clip_time = scene_get_f32(k, "clip_time") ?? 0.0f32
+        let stride = scene_get_f32(k, "stride") ?? 0.0f32
+        let blend = scene_get_f32(k, "blend") ?? 0.0f32
+        let look_at = scene_get_ident(k, "look_at") ?? mut_prev_look_at
+        let ly = scene_get_f32(k, "look_yaw")
+        let has_yaw = match ly {
+            .Some(_) => true,
+            .None => false,
+        }
+        let look_yaw = match ly {
+            .Some(v) => v,
+            .None => if has_yaw { 0.0f32 } else { mut_prev_look_yaw },
+        }
+        mut_prev_pos = pos
+        mut_prev_yaw = yaw
+        mut_prev_scale = scale
+        mut_prev_clip = clip.clone()
+        mut_prev_look_at = look_at.clone()
+        if has_yaw { mut_prev_look_yaw = look_yaw; mut_prev_has_yaw = true }
+        out.push(CineCharKey {
+            time: time, position: pos, yaw_deg: yaw, scale: scale,
+            clip: clip.clone(), clip_time: clip_time, stride: stride, blend: blend,
+            look_at: look_at, look_yaw: look_yaw, has_look_yaw: has_yaw || mut_prev_has_yaw,
+        })
+    }
+    out
+}
+
+fn cine_char_dist_to(keys: Vec<CineCharKey>, idx: u64, p: math.Vec3) -> f32 {
+    let d = 0.0f32
+    let i = 0u64
+    while i < idx && i + 1u64 < keys.len() {
+        d += keys[i].position.distance(keys[i + 1u64].position)
+        i += 1u64
+    }
+    if idx < keys.len() {
+        d += keys[idx].position.distance(p)
+    }
+    d
+}
+
+fn cine_eval_characters(plan: CinePlan, t: f32) -> Vec<CineCharacterState> {
+    let out: Vec<CineCharacterState> = []
+    for track in plan.tracks {
+        if track.kind != .Character { continue }
+        let keys = cine_char_keys(plan, track.clone())
+        if keys.len() == 0u64 { continue }
+        let model_alias = ""
+        for inst in plan.base_instances {
+            if inst.id == track.target { model_alias = inst.model.clone() }
+        }
+        let idx = 0u64
+        let pos = keys[0u64].position
+        let yaw = keys[0u64].yaw_deg
+        let scale = keys[0u64].scale
+        let key_idx = 0u64
+        if t <= keys[0u64].time {
+            key_idx = 0u64
+            pos = keys[0u64].position
+            yaw = keys[0u64].yaw_deg
+            scale = keys[0u64].scale
+        } else if t >= keys[keys.len() - 1u64].time {
+            key_idx = keys.len() - 1u64
+            pos = keys[key_idx].position
+            yaw = keys[key_idx].yaw_deg
+            scale = keys[key_idx].scale
+        } else {
+            while idx + 1u64 < keys.len() && keys[idx + 1u64].time <= t { idx += 1u64 }
+            key_idx = idx
+            let a = keys[idx]
+            let b = keys[idx + 1u64]
+            let dt = b.time - a.time
+            let u_raw = if dt > 0.000001f32 { (t - a.time) / dt } else { 0.0f32 }
+            let u = cine_smooth(u_raw)
+            pos = a.position.lerp(b.position, u)
+            yaw = a.yaw_deg + (b.yaw_deg - a.yaw_deg) * u
+            scale = a.scale + (b.scale - a.scale) * u
+        }
+        let k = keys[key_idx]
+        let clip = k.clip.clone()
+        let clip_time = if k.stride > 0.0f32 {
+            k.clip_time + cine_char_dist_to(keys, key_idx, pos) / k.stride
+        } else {
+            k.clip_time + (t - k.time)
+        }
+        let prev_clip = ""
+        let prev_time = 0.0f32
+        let mut_blend = 0.0f32
+        if k.blend > 0.0f32 && key_idx > 0u64 && t >= k.time && t < k.time + k.blend {
+            let pk = keys[key_idx - 1u64]
+            prev_clip = pk.clip.clone()
+            prev_time = pk.clip_time + (t - k.time)
+            mut_blend = cine_smooth((t - k.time) / k.blend)
+        }
+        let mut_look = math.Vec3.ZERO
+        if !k.look_at.is_empty() {
+            match cine_resolve_target(plan, out, k.look_at) {
+                .Some(tp) => {
+                    let dir = tp.sub(pos)
+                    if dir.length() > 0.0001f32 { mut_look = dir.normalize_or_zero() }
+                },
+                .None => {},
+            }
+        } else if k.has_look_yaw {
+            let rad = k.look_yaw * 3.14159265f32 / 180.0f32
+            mut_look = math.Vec3.new(std.f32.sin(rad), 0.0f32, std.f32.cos(rad))
+        }
+        out.push(CineCharacterState {
+            id: track.target.clone(),
+            model: model_alias.clone(),
+            position: pos,
+            yaw_deg: yaw,
+            scale: scale,
+            clip: clip,
+            clip_time: clip_time,
+            prev_clip: prev_clip,
+            prev_clip_time: prev_time,
+            blend: mut_blend,
+            look_dir: mut_look,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+
+struct CineCamKey {
+    time: f32
+    shot: str
+    eye: math.Vec3
+    target: math.Vec3
+    target_id: str
+    look_offset: math.Vec3
+    projection: SceneProjection
+    fov_deg: f32
+    half_height: f32
+    near: f32
+    far: f32
+    up: math.Vec3
+    ease_linear: bool
+    shake: f32
+    shake_rate: f32
+    fade: f32
+    cut: bool
+}
+
+fn cine_cam_keys(plan: CinePlan, track: CineTrack) -> Vec<CineCamKey> {
+    let base = match cine_find_base_camera(plan, track.target) {
+        .Some(c) => c,
+        .None => cine_default_camera(plan),
+    }
+    let out: Vec<CineCamKey> = []
+    let prev = CineCamKey {
+        time: 0.0f32,
+        shot: if base.id.is_empty() { "main" } else { base.id.clone() },
+        eye: base.eye,
+        target: base.target,
+        target_id: "",
+        look_offset: math.Vec3.ZERO,
+        projection: base.projection,
+        fov_deg: base.fov_deg,
+        half_height: base.half_height,
+        near: base.near,
+        far: base.far,
+        up: base.up,
+        ease_linear: false,
+        shake: 0.0f32,
+        shake_rate: 12.0f32,
+        fade: 0.0f32,
+        cut: false,
+    }
+    for b in track.keys {
+        let k = prev.clone()
+        k.time = cine_key_time(b.clone())
+        if scene_get_ident(b, "shot") is .Some(s) { k.shot = s }
+        if scene_get_vec3(b, "eye") is .Some(e) { k.eye = e }
+        if scene_get_vec3(b, "target") is .Some(t) {
+            k.target = t
+            k.target_id = ""
+        }
+        if scene_get_ident(b, "look_at") is .Some(la) { k.target_id = la }
+        if scene_get_vec3(b, "look_offset") is .Some(lo) { k.look_offset = lo }
+        let proj = scene_get_ident(b, "projection")
+        match proj {
+            .Some(p) => { if p == "ortho" { k.projection = .Ortho } else if p == "perspective" { k.projection = .Perspective } },
+            .None => {},
+        }
+        if scene_get_f32(b, "fov") is .Some(v) { k.fov_deg = v }
+        if scene_get_f32(b, "half_height") is .Some(v) { k.half_height = v }
+        if scene_get_f32(b, "near") is .Some(v) { k.near = v }
+        if scene_get_f32(b, "far") is .Some(v) { k.far = v }
+        if scene_get_vec3(b, "up") is .Some(v) { k.up = v }
+        if scene_get_ident(b, "ease") is .Some(e) { k.ease_linear = e == "linear" }
+        if scene_get_f32(b, "shake") is .Some(v) { k.shake = v }
+        if scene_get_f32(b, "shake_rate") is .Some(v) { k.shake_rate = v }
+        if scene_get_f32(b, "fade") is .Some(v) { k.fade = std.num.clamp<f32>(v, 0.0f32, 1.0f32) }
+        if scene_get_bool(b, "cut") is .Some(v) { k.cut = v }
+        out.push(k.clone())
+        prev = k.clone()
+    }
+    out
+}
+
+fn cine_cam_target_at(k: CineCamKey, plan: CinePlan, chars: Vec<CineCharacterState>) -> math.Vec3 {
+    if !k.target_id.is_empty() {
+        match cine_resolve_target(plan, chars, k.target_id) {
+            .Some(p) => return p.add(k.look_offset),
+            .None => {},
+        }
+    }
+    k.target
+}
+
+fn cine_cam_eye_at(k: CineCamKey, t: f32, seed: u64) -> math.Vec3 {
+    let off = cine_shake_offset(t, k.shake, k.shake_rate, seed)
+    k.eye.add(off)
+}
+
+fn cine_cam_target_shaken(v: math.Vec3, k: CineCamKey, t: f32, seed: u64) -> math.Vec3 {
+    let off = cine_shake_offset(t, k.shake, k.shake_rate, seed)
+    v.add(off.scale(0.35f32))
+}
+
+fn cine_cam_state_key(k: CineCamKey, plan: CinePlan, chars: Vec<CineCharacterState>, t: f32, id: str, seed: u64) -> CineCameraState {
+    let eye = cine_cam_eye_at(k, t, seed)
+    let tgt = cine_cam_target_at(k, plan, chars)
+    CineCameraState {
+        id: id.clone(),
+        shot: k.shot.clone(),
+        projection: k.projection,
+        eye: eye,
+        target: cine_cam_target_shaken(tgt, k, t, seed),
+        up: k.up,
+        half_height: k.half_height,
+        fov_deg: k.fov_deg,
+        near: k.near,
+        far: k.far,
+        fade: k.fade,
+    }
+}
+
+fn cine_eval_camera(plan: CinePlan, chars: Vec<CineCharacterState>, t: f32) -> CineCameraState {
+    let track_found = false
+    let track = CineTrack { id: "", kind: .Camera, target: "", file: "", looped: false, end: 0.0f32, keys: [] }
+    for tr in plan.tracks {
+        if tr.kind == .Camera { track = tr.clone(); track_found = true; break }
+    }
+    if !track_found {
+        let base = cine_default_camera(plan.clone())
+        return CineCameraState {
+            id: base.id.clone(), shot: base.id.clone(), projection: base.projection,
+            eye: base.eye, target: base.target, up: base.up,
+            half_height: base.half_height, fov_deg: base.fov_deg, near: base.near, far: base.far, fade: 0.0f32,
+        }
+    }
+    let keys = cine_cam_keys(plan.clone(), track.clone())
+    if keys.len() == 0u64 {
+        let base = cine_default_camera(plan.clone())
+        return CineCameraState {
+            id: if track.target.is_empty() { base.id.clone() } else { track.target.clone() },
+            shot: base.id.clone(), projection: base.projection, eye: base.eye, target: base.target, up: base.up,
+            half_height: base.half_height, fov_deg: base.fov_deg, near: base.near, far: base.far, fade: 0.0f32,
+        }
+    }
+    let seed = cine_str_seed(track.id.clone())
+    let cam_id = if track.target.is_empty() { track.id.clone() } else { track.target.clone() }
+    if t <= keys[0u64].time { return cine_cam_state_key(keys[0u64], plan, chars, t, cam_id, seed) }
+    let last = keys.len() - 1u64
+    if t >= keys[last].time { return cine_cam_state_key(keys[last], plan, chars, t, cam_id, seed) }
+    let i = 0u64
+    while i + 1u64 < keys.len() && keys[i + 1u64].time <= t { i += 1u64 }
+    let a = keys[i]
+    let b = keys[i + 1u64]
+    let is_cut = b.cut || b.shot != a.shot;
+    if is_cut { return cine_cam_state_key(a, plan.clone(), chars, t, cam_id, seed) }
+    let dt = b.time - a.time
+    let u_raw = if dt > 0.000001f32 { (t - a.time) / dt } else { 0.0f32 }
+    let u = cine_smooth(u_raw)
+    let eye = if a.ease_linear {
+        a.eye.lerp(b.eye, u)
+    } else {
+        let p0 = if i > 0u64 && !a.cut && keys[i - 1u64].shot == a.shot { keys[i - 1u64].eye } else { a.eye }
+        let p3 = if i + 2u64 < keys.len() && !keys[i + 2u64].cut && keys[i + 2u64].shot == b.shot { keys[i + 2u64].eye } else { b.eye }
+        cine_catmull_vec3(p0, a.eye, b.eye, p3, u)
+    }
+    let ta = cine_cam_target_at(a, plan.clone(), chars.clone())
+    let tb = cine_cam_target_at(b, plan.clone(), chars.clone())
+    let tgt = if a.ease_linear { ta.lerp(tb, u) } else {
+        let p0 = if i > 0u64 && !a.cut && keys[i - 1u64].shot == a.shot { cine_cam_target_at(keys[i - 1u64], plan.clone(), chars.clone()) } else { ta }
+        let p3 = if i + 2u64 < keys.len() && !keys[i + 2u64].cut && keys[i + 2u64].shot == b.shot { cine_cam_target_at(keys[i + 2u64], plan.clone(), chars.clone()) } else { tb }
+        cine_catmull_vec3(p0, ta, tb, p3, u)
+    }
+    let shake_amp = a.shake + (b.shake - a.shake) * u
+    let shake_rate = a.shake_rate + (b.shake_rate - a.shake_rate) * u
+    let shake_key = CineCamKey {
+        time: a.time, shot: a.shot.clone(), eye: eye, target: tgt, target_id: "", look_offset: a.look_offset,
+        projection: a.projection, fov_deg: a.fov_deg, half_height: a.half_height, near: a.near, far: a.far,
+        up: a.up.lerp(b.up, u).normalize_or_zero(), ease_linear: a.ease_linear,
+        shake: shake_amp, shake_rate: shake_rate, fade: a.fade + (b.fade - a.fade) * u, cut: false,
+    }
+    let off = cine_shake_offset(t, shake_amp, shake_rate, seed)
+    let fade = std.num.clamp<f32>(a.fade + (b.fade - a.fade) * u, 0.0f32, 1.0f32)
+    CineCameraState {
+        id: cam_id,
+        shot: a.shot.clone(),
+        projection: a.projection,
+        eye: eye.add(off),
+        target: tgt.add(off.scale(0.35f32)),
+        up: shake_key.up,
+        half_height: a.half_height + (b.half_height - a.half_height) * u,
+        fov_deg: a.fov_deg + (b.fov_deg - a.fov_deg) * u,
+        near: a.near + (b.near - a.near) * u,
+        far: a.far + (b.far - a.far) * u,
+        fade: fade,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lights, sound, music, subtitles, events
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct CineLightKey {
+    time: f32
+    intensity: f32
+    color: math.Vec3
+    position: math.Vec3
+    range: f32
+    enabled: bool
+}
+
+@derive(Copy)
+struct CineMusicKey {
+    time: f32
+    volume: f32
+}
+
+fn cine_eval_lights(plan: CinePlan, t: f32) -> Vec<CineLightState> {
+    let out: Vec<CineLightState> = []
+    for base in plan.base_lights {
+        let keys: Vec<CineLightKey> = []
+        for tr in plan.tracks {
+            if tr.kind != .Light || tr.target != base.id { continue }
+            let prev = CineLightKey {
+                time: 0.0f32, intensity: base.intensity, color: base.color,
+                position: base.position, range: base.range, enabled: true,
+            }
+            for b in tr.keys {
+                let k = prev
+                k.time = cine_key_time(b)
+                if scene_get_f32(b, "intensity") is .Some(v) { k.intensity = v }
+                if scene_get_vec3(b, "color") is .Some(v) { k.color = v }
+                if scene_get_vec3(b, "position") is .Some(v) { k.position = v }
+                if scene_get_f32(b, "range") is .Some(v) { k.range = v }
+                if scene_get_bool(b, "enabled") is .Some(v) { k.enabled = v }
+                keys.push(k)
+                prev = k
+            }
+            break
+        }
+        if keys.len() == 0u64 {
+            out.push(CineLightState {
+                id: base.id.clone(), light_type: base.light_type, position: base.position, direction: base.direction,
+                color: base.color, intensity: base.intensity, range: base.range,
+                inner_angle_deg: base.inner_angle_deg, outer_angle_deg: base.outer_angle_deg,
+                shadow: base.shadow, enabled: true,
+            })
+            continue
+        }
+        let idx = 0u64
+        let inten = keys[0u64].intensity
+        let col = keys[0u64].color
+        let pos = keys[0u64].position
+        let rng = keys[0u64].range
+        let enabled = keys[0u64].enabled
+        if t <= keys[0u64].time {
+            inten = keys[0u64].intensity; col = keys[0u64].color; pos = keys[0u64].position; rng = keys[0u64].range; enabled = keys[0u64].enabled
+        } else if t >= keys[keys.len() - 1u64].time {
+            let k = keys[keys.len() - 1u64]
+            inten = k.intensity; col = k.color; pos = k.position; rng = k.range; enabled = k.enabled
+        } else {
+            while idx + 1u64 < keys.len() && keys[idx + 1u64].time <= t { idx += 1u64 }
+            let a = keys[idx]
+            let b = keys[idx + 1u64]
+            let dt = b.time - a.time
+            let u = cine_smooth(if dt > 0.000001f32 { (t - a.time) / dt } else { 0.0f32 })
+            inten = a.intensity + (b.intensity - a.intensity) * u
+            col = a.color.lerp(b.color, u)
+            pos = a.position.lerp(b.position, u)
+            rng = a.range + (b.range - a.range) * u
+            enabled = a.enabled
+        }
+        out.push(CineLightState {
+            id: base.id.clone(), light_type: base.light_type, position: pos, direction: base.direction,
+            color: col, intensity: inten, range: rng,
+            inner_angle_deg: base.inner_angle_deg, outer_angle_deg: base.outer_angle_deg,
+            shadow: base.shadow, enabled: enabled,
+        })
+    }
+    out
+}
+
+fn cine_eval_sounds(plan: CinePlan, t: f32) -> Vec<CineSoundState> {
+    let out: Vec<CineSoundState> = []
+    for tr in plan.tracks {
+        if tr.kind != .Sound { continue }
+        for k in tr.keys {
+            let at = cine_key_time(k.clone())
+            if at > t { continue }
+            let cue = scene_get_ident(k, "cue") ?? tr.id.clone()
+            let file = scene_get_text(k, "file") ?? tr.file.clone()
+            let volume = scene_get_f32(k, "volume") ?? 1.0f32
+            let looped = scene_get_bool(k, "loop") ?? tr.looped
+            let dur = cine_key_duration(k.clone())
+            let active = if dur > 0.0f32 { t < at + dur } else { looped }
+            out.push(CineSoundState {
+                cue: cue, file: file, volume: volume, looped: looped,
+                started_at: at, duration: dur, active: active,
+            })
+        }
+    }
+    out
+}
+
+fn cine_eval_music(plan: CinePlan, t: f32) -> Option<CineMusicState> {
+    for tr in plan.tracks {
+        if tr.kind != .Music { continue }
+        let keys: Vec<CineMusicKey> = []
+        for b in tr.keys {
+            keys.push(CineMusicKey { time: cine_key_time(b.clone()), volume: scene_get_f32(b, "volume") ?? 1.0f32 })
+        }
+        let vol = 1.0f32
+        if keys.len() > 0u64 {
+            if t <= keys[0u64].time { vol = keys[0u64].volume }
+            else if t >= keys[keys.len() - 1u64].time { vol = keys[keys.len() - 1u64].volume }
+            else {
+                let i = 0u64
+                while i + 1u64 < keys.len() && keys[i + 1u64].time <= t { i += 1u64 }
+                let a = keys[i]
+                let b = keys[i + 1u64]
+                let dt = b.time - a.time
+                let u = if dt > 0.000001f32 { (t - a.time) / dt } else { 0.0f32 }
+                vol = a.volume + (b.volume - a.volume) * u
+            }
+        }
+        return Option.Some { value: CineMusicState { track: tr.id.clone(), file: tr.file.clone(), volume: vol, looped: tr.looped } }
+    }
+    Option.None
+}
+
+fn cine_eval_subtitles(plan: CinePlan, t: f32) -> Vec<CineSubtitleState> {
+    let out: Vec<CineSubtitleState> = []
+    for tr in plan.tracks {
+        if tr.kind != .Subtitle { continue }
+        for k in tr.keys {
+            let at = cine_key_time(k.clone())
+            let dur = cine_key_duration(k.clone())
+            if dur <= 0.0f32 { continue }
+            if at <= t && t < at + dur {
+                out.push(CineSubtitleState {
+                    text: scene_get_text(k, "text") ?? "",
+                    started_at: at,
+                    ends_at: at + dur,
+                })
+            }
+        }
+    }
+    out
+}
+
+fn cine_eval_events(plan: CinePlan, t: f32) -> Vec<CineEventState> {
+    let out: Vec<CineEventState> = []
+    for tr in plan.tracks {
+        if tr.kind != .Event { continue }
+        for k in tr.keys {
+            let at = cine_key_time(k.clone())
+            if at > t { continue }
+            out.push(CineEventState {
+                name: scene_get_ident(k, "name") ?? "",
+                at: at,
+                value: scene_get_text(k, "value") ?? "",
+            })
+        }
+    }
+    let i = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 && out[j].at < out[j - 1u64].at {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1u64].clone()
+            out[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation and deterministic player
+// ---------------------------------------------------------------------------
+
+pub fn cine_eval_at(plan: CinePlan, t_in: f32, paused: bool) -> CineState {
+    let duration = if plan.duration > 0.0f32 { plan.duration } else { 0.0f32 }
+    let t = std.num.clamp<f32>(t_in, 0.0f32, duration)
+    let chars = cine_eval_characters(plan.clone(), t)
+    let camera = cine_eval_camera(plan.clone(), chars.clone(), t)
+    let lights = cine_eval_lights(plan.clone(), t)
+    let sounds = cine_eval_sounds(plan.clone(), t)
+    let music = cine_eval_music(plan.clone(), t)
+    let subtitles = cine_eval_subtitles(plan.clone(), t)
+    let events = cine_eval_events(plan, t)
+    CineState {
+        time: t, duration: duration, paused: paused,
+        camera: camera, characters: chars, lights: lights, sounds: sounds,
+        music: music, subtitles: subtitles, events: events,
+    }
+}
+
+/// Pure evaluation at t (not paused).
+pub fn cine_eval(plan: CinePlan, t: f32) -> CineState {
+    cine_eval_at(plan, t, false)
+}
+
+/// Deterministic player: time advances only when not paused; advancing past
+/// the duration clamps to the exact duration, so finishing by playback and
+/// finishing immediately reach the same final state.
+pub struct CinePlayer {
+    pub plan: CinePlan
+    pub time: f32
+    pub paused: bool
+}
+
+pub fn cine_player_new(plan: CinePlan) -> CinePlayer {
+    CinePlayer { plan: plan.clone(), time: 0.0f32, paused: false }
+}
+
+pub fn cine_player_set_paused(mut p: CinePlayer, paused: bool) {
+    p.paused = paused
+}
+
+pub fn cine_player_advance(mut p: CinePlayer, dt: f32) -> CineState {
+    if !p.paused && dt > 0.0f32 {
+        let next = p.time + dt
+        if next >= p.plan.duration { p.time = p.plan.duration } else { p.time = next }
+    }
+    cine_eval_at(p.plan, p.time, p.paused)
+}
+
+pub fn cine_player_finish(mut p: CinePlayer) -> CineState {
+    p.time = p.plan.duration
+    cine_eval_at(p.plan, p.time, p.paused)
+}
+
+// ---------------------------------------------------------------------------
+// Bit-exact state comparison
+// ---------------------------------------------------------------------------
+
+fn cine_f32_same(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+fn cine_vec3_same(a: math.Vec3, b: math.Vec3) -> bool {
+    cine_f32_same(a.x, b.x) && cine_f32_same(a.y, b.y) && cine_f32_same(a.z, b.z)
+}
+
+fn cine_camera_same(a: CineCameraState, b: CineCameraState) -> bool {
+    a.id == b.id && a.shot == b.shot && a.projection == b.projection
+        && cine_vec3_same(a.eye, b.eye) && cine_vec3_same(a.target, b.target) && cine_vec3_same(a.up, b.up)
+        && cine_f32_same(a.half_height, b.half_height) && cine_f32_same(a.fov_deg, b.fov_deg)
+        && cine_f32_same(a.near, b.near) && cine_f32_same(a.far, b.far) && cine_f32_same(a.fade, b.fade)
+}
+
+fn cine_char_same(a: CineCharacterState, b: CineCharacterState) -> bool {
+    a.id == b.id && a.model == b.model
+        && cine_vec3_same(a.position, b.position) && cine_f32_same(a.yaw_deg, b.yaw_deg)
+        && cine_f32_same(a.scale, b.scale) && a.clip == b.clip
+        && cine_f32_same(a.clip_time, b.clip_time)
+        && a.prev_clip == b.prev_clip && cine_f32_same(a.prev_clip_time, b.prev_clip_time)
+        && cine_f32_same(a.blend, b.blend) && cine_vec3_same(a.look_dir, b.look_dir)
+}
+
+fn cine_light_same(a: CineLightState, b: CineLightState) -> bool {
+    a.id == b.id && a.light_type == b.light_type
+        && cine_vec3_same(a.position, b.position) && cine_vec3_same(a.direction, b.direction)
+        && cine_vec3_same(a.color, b.color) && cine_f32_same(a.intensity, b.intensity)
+        && cine_f32_same(a.range, b.range)
+        && cine_f32_same(a.inner_angle_deg, b.inner_angle_deg)
+        && cine_f32_same(a.outer_angle_deg, b.outer_angle_deg)
+        && a.shadow == b.shadow && a.enabled == b.enabled
+}
+
+fn cine_sound_same(a: CineSoundState, b: CineSoundState) -> bool {
+    a.cue == b.cue && a.file == b.file && cine_f32_same(a.volume, b.volume)
+        && a.looped == b.looped && cine_f32_same(a.started_at, b.started_at)
+        && cine_f32_same(a.duration, b.duration) && a.active == b.active
+}
+
+fn cine_music_same(a: Option<CineMusicState>, b: Option<CineMusicState>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => x.track == y.track && x.file == y.file && cine_f32_same(x.volume, y.volume) && x.looped == y.looped,
+        },
+    }
+}
+
+fn cine_subtitle_same(a: CineSubtitleState, b: CineSubtitleState) -> bool {
+    a.text == b.text && cine_f32_same(a.started_at, b.started_at) && cine_f32_same(a.ends_at, b.ends_at)
+}
+
+fn cine_event_same(a: CineEventState, b: CineEventState) -> bool {
+    a.name == b.name && cine_f32_same(a.at, b.at) && a.value == b.value
+}
+
+/// Bit-exact equality of two evaluated states (float bits compared).
+pub fn cine_state_same(a: CineState, b: CineState) -> bool {
+    if !cine_f32_same(a.time, b.time) || !cine_f32_same(a.duration, b.duration) || a.paused != b.paused { return false }
+    if !cine_camera_same(a.camera, b.camera) { return false }
+    if a.characters.len() != b.characters.len() { return false }
+    for i in 0..a.characters.len() {
+        if !cine_char_same(a.characters[i], b.characters[i]) { return false }
+    }
+    if a.lights.len() != b.lights.len() { return false }
+    for i in 0..a.lights.len() {
+        if !cine_light_same(a.lights[i], b.lights[i]) { return false }
+    }
+    if a.sounds.len() != b.sounds.len() { return false }
+    for i in 0..a.sounds.len() {
+        if !cine_sound_same(a.sounds[i], b.sounds[i]) { return false }
+    }
+    if !cine_music_same(a.music, b.music) { return false }
+    if a.subtitles.len() != b.subtitles.len() { return false }
+    for i in 0..a.subtitles.len() {
+        if !cine_subtitle_same(a.subtitles[i], b.subtitles[i]) { return false }
+    }
+    if a.events.len() != b.events.len() { return false }
+    for i in 0..a.events.len() {
+        if !cine_event_same(a.events[i], b.events[i]) { return false }
+    }
+    true
+}

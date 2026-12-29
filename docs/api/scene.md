@@ -8,7 +8,8 @@ graphics card. No existing simulation API depends on this module.
 
 ## Document model and format (`scene.blood`)
 
-- `SCENE_FORMAT_VERSION` — format number written in the header (`1`).
+- `SCENE_FORMAT_VERSION` — newest accepted format number (`2`; format 1 stays valid and round-trips unchanged).
+- `SCENE_FORMAT_MIN` — oldest accepted format number (`1`).
 - `ScenePos { line, col }` — 1-based source position.
 - `SceneValue` — typed property value: `Float(f32)`, `Bool(bool)`,
   `Ident(str)`, `Text(str)`, `ColorHex(str)` (`#rrggbb` sRGB, linear tuples
@@ -17,7 +18,8 @@ graphics card. No existing simulation API depends on this module.
 - `SceneProp { key, value, comments, trailing, pos }` — one property line.
 - `SceneKind` — `Ambient, World, Model, Prefab, Instance, Group, Light,
   Camera, Collider, Marker, Water, Basin, Halo, Exception, Terrain, Row,
-  Overrides, Material, Ground, Shape, Puddle, EnvCard, Properties`.
+  Overrides, Material, Ground, Shape, Puddle, EnvCard, Properties, Track, Key`
+  (format 2 cinematic tracks and keys; see [cinematics.md](cinematics.md)).
 - `scene_hex_linear(text)` converts `#rrggbb` to linear RGB.
 - `SceneBlock { kind, id, props, children, comments, trailing, end_comments,
   pos }` — one block with its attached comments.

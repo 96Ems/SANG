@@ -1,0 +1,509 @@
+namespace sang_physics.queries
+
+// ============================================================================
+// sang_physics.queries — deterministic, allocation-free physics queries over
+// a sang_physics.World: raycast, shape cast (sweep), overlap, closest point
+// and shape distance, with layer/mask filters.
+//
+// Conventions:
+// - queries are read-only on the world and deterministic: colliders are
+//   visited in storage-slot order and ties keep that order, so the same
+//   world and inputs always produce the same f32 bits;
+// - directions are normalized internally; distance is meters along the
+//   normalized direction and fraction = distance / max_distance;
+// - hit normals are unit and point from the hit surface back toward the
+//   query (against the ray or motion direction, out of the target shape);
+// - a query starting inside a shape reports distance 0 (touching counts);
+// - collections go into a caller-provided Vec with an explicit cap:
+//   exceeding it fails with QueryError.CapacityFull, never a silent drop;
+// - no query allocates heap (proven by @budget(max_heap_allocs: 0) tests);
+// - invalid inputs (non-finite values, zero direction, negative max
+//   distance, invalid pose) fail with QueryError.InvalidInput.
+//
+// Known limits (documented in docs/api/physics-queries.md):
+// - triangle iteration is linear per query (a mesh BVH is a later lot);
+// - heightfield rays march at half-cell steps (sample-capped) and refine
+//   by bisection: a deterministic approximation;
+// - shape casts vs trimesh/heightfield targets are exact for sphere query
+//   shapes and refused (QueryError.UnsupportedPair) for the others.
+// ============================================================================
+
+/// Every failure of the query API is explicit and typed.
+@derive(Copy, Eq, Show)
+pub enum QueryError {
+    /// Non-finite input, zero direction, negative max distance or invalid pose.
+    InvalidInput,
+    /// A caller-provided buffer reached its explicit capacity.
+    CapacityFull,
+    /// The query shape is stale or has no support for this query.
+    UnsupportedShape,
+    /// No handler exists for that shape pair (mirrors PhysicsError.UnsupportedPair).
+    UnsupportedPair,
+}
+
+/// Layer/mask filter of a query. A collider matches when
+/// (filter.mask & collider.layer) != 0 and (collider.mask & filter.layer) != 0
+/// (the collider interaction rule), and when sensors are accepted.
+@derive(Copy)
+pub struct QueryFilter {
+    pub layer: u32 = 1u32
+    pub mask: u32 = 0xFFFFFFFFu32
+    pub sensors: bool = false
+}
+
+/// Default filter: layer 1, every mask, sensors excluded.
+pub const QueryFilter.DEFAULT: QueryFilter = QueryFilter { layer: 1u32, mask: 0xFFFFFFFFu32, sensors: false }
+
+/// Filter accepting every layer, every mask and sensors.
+pub const QueryFilter.ALL: QueryFilter = QueryFilter { layer: 0xFFFFFFFFu32, mask: 0xFFFFFFFFu32, sensors: true }
+
+/// Whether a collider passes the filter.
+pub fn QueryFilter.matches(f: QueryFilter, c: sang_physics.Collider) -> bool {
+    if !f.sensors && c.is_sensor { return false }
+    (f.mask & c.layer) != 0u32 && (c.mask & f.layer) != 0u32
+}
+
+/// One raycast hit.
+@derive(Copy)
+pub struct RayHit {
+    pub collider: sang_physics.ColliderId
+    pub body: sang_physics.BodyId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub distance: f32
+    pub fraction: f32
+}
+
+/// One shape cast hit: the first contact along the motion.
+@derive(Copy)
+pub struct CastHit {
+    pub collider: sang_physics.ColliderId
+    pub body: sang_physics.BodyId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub distance: f32
+    pub fraction: f32
+    pub iterations: u64
+}
+
+/// One overlap result (query shape vs collider).
+@derive(Copy)
+pub struct OverlapHit {
+    pub collider: sang_physics.ColliderId
+    pub body: sang_physics.BodyId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub depth: f32
+}
+
+/// One closest point result (query point vs collider surface).
+@derive(Copy)
+pub struct ClosestHit {
+    pub collider: sang_physics.ColliderId
+    pub body: sang_physics.BodyId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub distance: f32
+}
+
+/// One shape distance result (query shape vs collider).
+@derive(Copy)
+pub struct DistanceHit {
+    pub collider: sang_physics.ColliderId
+    pub body: sang_physics.BodyId
+    pub distance: f32
+}
+
+/// Core ray result before collider ids are attached.
+@derive(Copy)
+priv struct QRayCore {
+    pub distance: f32
+    pub point: math.Vec3
+    pub normal: math.Vec3
+}
+
+priv const Q_EPS: f32 = 1e-6f32
+
+/// Unit vector or fallback when the input is zero or non-finite.
+priv fn q_unit(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    v.try_normalize() ?? fallback
+}
+
+/// Validates a ray and returns its normalized direction.
+priv fn q_check_ray(origin: math.Vec3, dir: math.Vec3, max_distance: f32) -> math.Vec3 fails { QueryError } {
+    if !origin.is_finite() || !dir.is_finite() { fail .InvalidInput }
+    if !std.f32.is_finite(max_distance) || max_distance < 0.0f32 { fail .InvalidInput }
+    let d_opt = dir.try_normalize()
+    let .Some(d) = d_opt else { fail .InvalidInput }
+    d
+}
+
+/// Validates a pose.
+priv fn q_check_pose(pose: sang_physics.ShapePose) -> sang_physics.ShapePose fails { QueryError } {
+    if !pose.position.is_finite() || !pose.rotation.is_finite() { fail .InvalidInput }
+    pose
+}
+
+/// Contact dispatch with the caller scratch, mapping core errors to QueryError.
+priv fn q_collide_map(w: sang_physics.World, a_shape: sang_physics.Shape, a_pose: sang_physics.ShapePose, b_shape: sang_physics.Shape, b_pose: sang_physics.ShapePose, margin: f32, mut scratch: Vec<sang_physics.ContactPoint>) -> sang_physics.ShapeManifold fails { QueryError } {
+    let m: sang_physics.ShapeManifold = try {
+        let r = w.collide_shapes_scratch(a_shape, a_pose, b_shape, b_pose, margin, mut scratch)?
+        r
+    } catch {
+        sang_physics.PhysicsError.CapacityFull => fail .CapacityFull,
+        sang_physics.PhysicsError.UnsupportedPair => fail .UnsupportedPair,
+        sang_physics.PhysicsError.UnsupportedShape => fail .UnsupportedShape,
+        sang_physics.PhysicsError.StaleId => fail .UnsupportedShape,
+        sang_physics.PhysicsError.StaticShapeOnDynamicBody => fail .UnsupportedShape,
+        _ => fail .InvalidInput,
+    }
+    m
+}
+
+/// Bound radius of a shape in local space (AABB prefilters, terrain casts).
+/// .None for stale ids and static-only shapes.
+priv fn q_bound_radius(w: sang_physics.World, shape: sang_physics.Shape) -> Option<f32> {
+    match shape {
+        sang_physics.Shape.Sphere { radius } => .Some(radius),
+        sang_physics.Shape.Capsule { radius, half_height } => .Some(radius + half_height),
+        sang_physics.Shape.Box { half_extents } => .Some(half_extents.length()),
+        sang_physics.Shape.Cylinder { radius, half_height } => .Some(std.f32.sqrt(radius * radius + half_height * half_height)),
+        sang_physics.Shape.ConvexHull { hull } => {
+            let info_opt = w.hull_info(hull)
+            let .Some(info) = info_opt else { return .None }
+            .Some(info.0)
+        }
+        sang_physics.Shape.Compound { compound } => {
+            let parts_opt = w.compound_parts(compound)
+            let .Some(parts) = parts_opt else { return .None }
+            let best = 0.0f32
+            for part in parts {
+                let r_opt = q_bound_radius(w, part.shape)
+                let .Some(r) = r_opt else { return .None }
+                let cand = part.offset.length() + r
+                if cand > best { best = cand }
+            }
+            .Some(best)
+        }
+        sang_physics.Shape.TriMesh { .. } => .None,
+        sang_physics.Shape.Heightfield { .. } => .None,
+    }
+}
+
+// --- Analytic rays (simple shapes, world frame) -------------------------------
+
+/// Ray vs sphere. Origin inside gives distance 0 with the normal pointing
+/// from the center toward the origin.
+priv fn q_ray_sphere(origin: math.Vec3, dir: math.Vec3, max_dist: f32, center: math.Vec3, radius: f32) -> Option<QRayCore> {
+    let oc = origin.sub(center)
+    let c = oc.dot(oc) - radius * radius
+    if c <= 0.0f32 {
+        let n = q_unit(oc, math.Vec3.X)
+        return .Some(QRayCore { distance: 0.0f32, point: origin, normal: n })
+    }
+    let b = oc.dot(dir)
+    let disc = b * b - c
+    if disc < 0.0f32 { return .None }
+    let t = 0.0f32 - b - std.f32.sqrt(disc)
+    if t < 0.0f32 || t > max_dist { return .None }
+    let point = origin.add(dir.scale(t))
+    .Some(QRayCore { distance: t, point: point, normal: q_unit(point.sub(center), math.Vec3.X) })
+}
+
+/// Ray vs oriented box. Origin inside gives distance 0 with the
+/// least-penetration face normal.
+priv fn q_ray_box(origin: math.Vec3, dir: math.Vec3, max_dist: f32, pose: sang_physics.ShapePose, he: math.Vec3) -> Option<QRayCore> {
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(origin.sub(pose.position))
+    let d = qi.mul_vec3(dir)
+    if o.x.abs() <= he.x && o.y.abs() <= he.y && o.z.abs() <= he.z {
+        let px = he.x - o.x.abs()
+        let py = he.y - o.y.abs()
+        let pz = he.z - o.z.abs()
+        let n = if px <= py && px <= pz {
+            math.Vec3.new(if o.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+        } else if py <= pz {
+            math.Vec3.new(0.0f32, if o.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32)
+        } else {
+            math.Vec3.new(0.0f32, 0.0f32, if o.z >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+        }
+        return .Some(QRayCore { distance: 0.0f32, point: origin, normal: q.mul_vec3(n) })
+    }
+    let tmin = 0.0f32
+    let tmax = max_dist
+    let axis = 0u64
+    let sign = 1.0f32
+    if d.x.abs() > Q_EPS {
+        let t1 = (0.0f32 - he.x - o.x) / d.x
+        let t2 = (he.x - o.x) / d.x
+        let lo = if t1 <= t2 { t1 } else { t2 }
+        let hi = if t1 <= t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo; axis = 1u64; sign = if d.x > 0.0f32 { -1.0f32 } else { 1.0f32 } }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    } else if o.x < 0.0f32 - he.x || o.x > he.x { return .None }
+    if d.y.abs() > Q_EPS {
+        let t1 = (0.0f32 - he.y - o.y) / d.y
+        let t2 = (he.y - o.y) / d.y
+        let lo = if t1 <= t2 { t1 } else { t2 }
+        let hi = if t1 <= t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo; axis = 2u64; sign = if d.y > 0.0f32 { -1.0f32 } else { 1.0f32 } }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    } else if o.y < 0.0f32 - he.y || o.y > he.y { return .None }
+    if d.z.abs() > Q_EPS {
+        let t1 = (0.0f32 - he.z - o.z) / d.z
+        let t2 = (he.z - o.z) / d.z
+        let lo = if t1 <= t2 { t1 } else { t2 }
+        let hi = if t1 <= t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo; axis = 3u64; sign = if d.z > 0.0f32 { -1.0f32 } else { 1.0f32 } }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    } else if o.z < 0.0f32 - he.z || o.z > he.z { return .None }
+    if axis == 0u64 { return .None }
+    let n = if axis == 1u64 {
+        math.Vec3.new(sign, 0.0f32, 0.0f32)
+    } else if axis == 2u64 {
+        math.Vec3.new(0.0f32, sign, 0.0f32)
+    } else {
+        math.Vec3.new(0.0f32, 0.0f32, sign)
+    }
+    let point = origin.add(dir.scale(tmin))
+    .Some(QRayCore { distance: tmin, point: point, normal: q.mul_vec3(n) })
+}
+
+/// Ray vs capsule (axis = local Y of the pose). Origin inside gives
+/// distance 0 with the normal pointing from the segment toward the origin.
+priv fn q_ray_capsule(origin: math.Vec3, dir: math.Vec3, max_dist: f32, pose: sang_physics.ShapePose, radius: f32, half_height: f32) -> Option<QRayCore> {
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(origin.sub(pose.position))
+    let d = qi.mul_vec3(dir)
+    let cy = std.f32.min(std.f32.max(o.y, 0.0f32 - half_height), half_height)
+    let dv = o.sub(math.Vec3.new(0.0f32, cy, 0.0f32))
+    if dv.length_sq() <= radius * radius {
+        return .Some(QRayCore { distance: 0.0f32, point: origin, normal: q.mul_vec3(q_unit(dv, math.Vec3.X)) })
+    }
+    let best: Option<QRayCore> = .None
+    let best_dist = max_dist
+    let a = d.x * d.x + d.z * d.z
+    if a > Q_EPS {
+        let b = 2.0f32 * (o.x * d.x + o.z * d.z)
+        let c = o.x * o.x + o.z * o.z - radius * radius
+        let disc = b * b - 4.0f32 * a * c
+        if disc >= 0.0f32 {
+            let sq = std.f32.sqrt(disc)
+            let i = 0u64
+            while i < 2u64 {
+                let t = if i == 0u64 { (0.0f32 - b - sq) / (2.0f32 * a) } else { (0.0f32 - b + sq) / (2.0f32 * a) }
+                if t >= 0.0f32 && t <= best_dist {
+                    let y = o.y + d.y * t
+                    if y >= 0.0f32 - half_height && y <= half_height {
+                        let hx = o.x + d.x * t
+                        let hz = o.z + d.z * t
+                        let n = q_unit(math.Vec3.new(hx, 0.0f32, hz), math.Vec3.X)
+                        let pw = q.mul_vec3(o.add(d.scale(t))).add(pose.position)
+                        best = .Some(QRayCore { distance: t, point: pw, normal: q.mul_vec3(n) })
+                        best_dist = t
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    let e = 0u64
+    while e < 2u64 {
+        let ey = if e == 0u64 { half_height } else { 0.0f32 - half_height }
+        let hit_opt = q_ray_sphere(o, d, best_dist, math.Vec3.new(0.0f32, ey, 0.0f32), radius)
+        if hit_opt is .Some(hit) {
+            let on_cap = if e == 0u64 { hit.point.y >= half_height - Q_EPS } else { hit.point.y <= 0.0f32 - half_height + Q_EPS }
+            if on_cap && hit.distance <= best_dist {
+                best_dist = hit.distance
+                best = .Some(QRayCore { distance: hit.distance, point: q.mul_vec3(hit.point).add(pose.position), normal: q.mul_vec3(hit.normal) })
+            }
+        }
+        e += 1u64
+    }
+    best
+}
+
+/// Ray vs cylinder (axis = local Y of the pose). Origin inside gives
+/// distance 0 with the least-penetration normal.
+priv fn q_ray_cylinder(origin: math.Vec3, dir: math.Vec3, max_dist: f32, pose: sang_physics.ShapePose, radius: f32, half_height: f32) -> Option<QRayCore> {
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(origin.sub(pose.position))
+    let d = qi.mul_vec3(dir)
+    let radial2 = o.x * o.x + o.z * o.z
+    if radial2 <= radius * radius && o.y.abs() <= half_height {
+        let pen_r = radius - std.f32.sqrt(radial2)
+        let pen_top = half_height - o.y
+        let pen_bot = o.y + half_height
+        let n = if pen_r <= pen_top && pen_r <= pen_bot {
+            q_unit(math.Vec3.new(o.x, 0.0f32, o.z), math.Vec3.X)
+        } else if pen_top <= pen_bot {
+            math.Vec3.Y
+        } else {
+            math.Vec3.NEG_Y
+        }
+        return .Some(QRayCore { distance: 0.0f32, point: origin, normal: q.mul_vec3(n) })
+    }
+    let best: Option<QRayCore> = .None
+    let best_dist = max_dist
+    let a = d.x * d.x + d.z * d.z
+    if a > Q_EPS {
+        let b = 2.0f32 * (o.x * d.x + o.z * d.z)
+        let c = radial2 - radius * radius
+        let disc = b * b - 4.0f32 * a * c
+        if disc >= 0.0f32 {
+            let sq = std.f32.sqrt(disc)
+            let i = 0u64
+            while i < 2u64 {
+                let t = if i == 0u64 { (0.0f32 - b - sq) / (2.0f32 * a) } else { (0.0f32 - b + sq) / (2.0f32 * a) }
+                if t >= 0.0f32 && t <= best_dist {
+                    let y = o.y + d.y * t
+                    if y >= 0.0f32 - half_height && y <= half_height {
+                        let hx = o.x + d.x * t
+                        let hz = o.z + d.z * t
+                        let n = q_unit(math.Vec3.new(hx, 0.0f32, hz), math.Vec3.X)
+                        let pw = q.mul_vec3(o.add(d.scale(t))).add(pose.position)
+                        best = .Some(QRayCore { distance: t, point: pw, normal: q.mul_vec3(n) })
+                        best_dist = t
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    if d.y.abs() > Q_EPS {
+        let e = 0u64
+        while e < 2u64 {
+            let ey = if e == 0u64 { half_height } else { 0.0f32 - half_height }
+            let t = (ey - o.y) / d.y
+            if t >= 0.0f32 && t <= best_dist {
+                let hx = o.x + d.x * t
+                let hz = o.z + d.z * t
+                if hx * hx + hz * hz <= radius * radius {
+                    let n = if e == 0u64 { math.Vec3.Y } else { math.Vec3.NEG_Y }
+                    let pw = q.mul_vec3(o.add(d.scale(t))).add(pose.position)
+                    best = .Some(QRayCore { distance: t, point: pw, normal: q.mul_vec3(n) })
+                    best_dist = t
+                }
+            }
+            e += 1u64
+        }
+    }
+    best
+}
+
+/// Ray vs any shape at a world pose (dir normalized). Stored shapes
+/// (hull, compound, trimesh, heightfield) are handled in terrain.blood.
+priv fn q_ray_shape(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_dist: f32, shape: sang_physics.Shape, pose: sang_physics.ShapePose) -> Option<QRayCore> {
+    match shape {
+        sang_physics.Shape.Sphere { radius } => q_ray_sphere(origin, dir, max_dist, pose.position, radius),
+        sang_physics.Shape.Capsule { radius, half_height } => q_ray_capsule(origin, dir, max_dist, pose, radius, half_height),
+        sang_physics.Shape.Box { half_extents } => q_ray_box(origin, dir, max_dist, pose, half_extents),
+        sang_physics.Shape.Cylinder { radius, half_height } => q_ray_cylinder(origin, dir, max_dist, pose, radius, half_height),
+        sang_physics.Shape.ConvexHull { hull } => q_ray_hull(w, origin, dir, max_dist, hull, pose),
+        sang_physics.Shape.Compound { compound } => q_ray_compound(w, origin, dir, max_dist, compound, pose),
+        sang_physics.Shape.TriMesh { mesh } => q_ray_trimesh(w, origin, dir, max_dist, mesh, pose),
+        sang_physics.Shape.Heightfield { field } => q_ray_heightfield(w, origin, dir, max_dist, field, pose),
+    }
+}
+
+/// Insertion sort of out[start..] by distance (stable: ties keep slot order).
+priv fn q_sort_hits(mut out: Vec<RayHit>, start: u64) {
+    let i = start + 1u64
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > start && out[j - 1u64].distance > key.distance {
+            out[j] = out[j - 1u64]
+            j = j - 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+}
+
+// --- Public raycast ------------------------------------------------------------
+
+/// Closest ray hit against the world, or .None on miss. The ray is
+/// origin + dir * t with t in meters along the normalized dir, up to
+/// max_distance. Fails with QueryError.InvalidInput on invalid input.
+pub fn raycast(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_distance: f32, filter: QueryFilter) -> Option<RayHit> fails { QueryError } {
+    let d = q_check_ray(origin, dir, max_distance)?
+    let ray = math.Ray.new(origin, d)
+    let best: Option<RayHit> = .None
+    let best_dist = max_distance
+    let n = w.collider_slot_count()
+    for slot in 0..n {
+        let id_opt = w.collider_id_at(std.u64.to_u32(slot))
+        let .Some(id) = id_opt else { continue }
+        let c_opt = w.collider(id)
+        let .Some(c) = c_opt else { continue }
+        if !filter.matches(c) { continue }
+        let pose_opt = w.collider_pose(id)
+        let .Some(pose) = pose_opt else { continue }
+        let aabb_opt = w.shape_world_aabb(c.shape, pose.position, pose.rotation)
+        let .Some(aabb) = aabb_opt else { continue }
+        let t_opt = ray.intersect_aabb(aabb)
+        let .Some(t_entry) = t_opt else { continue }
+        if t_entry > best_dist { continue }
+        let core_opt = q_ray_shape(w, origin, d, best_dist, c.shape, pose)
+        let .Some(core) = core_opt else { continue }
+        if core.distance > best_dist { continue }
+        if best is .Some(_) && core.distance >= best_dist { continue }
+        let body = w.body_id_at(c.body_slot) ?? sang_physics.BodyId.NONE
+        best = .Some(RayHit {
+            collider: id,
+            body: body,
+            point: core.point,
+            normal: core.normal,
+            distance: core.distance,
+            fraction: if max_distance > 0.0f32 { core.distance / max_distance } else { 0.0f32 },
+        })
+        best_dist = core.distance
+    }
+    best
+}
+
+/// All ray hits up to max_distance, appended to out (capacity cap) and
+/// sorted by distance (ties keep storage-slot order). Returns the number of
+/// hits appended. Fails with QueryError.CapacityFull when cap is reached and
+/// QueryError.InvalidInput on invalid input.
+pub fn raycast_all(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_distance: f32, filter: QueryFilter, mut out: Vec<RayHit>, cap: u64) -> u64 fails { QueryError } {
+    let d = q_check_ray(origin, dir, max_distance)?
+    let ray = math.Ray.new(origin, d)
+    let start = out.len()
+    let n = w.collider_slot_count()
+    for slot in 0..n {
+        let id_opt = w.collider_id_at(std.u64.to_u32(slot))
+        let .Some(id) = id_opt else { continue }
+        let c_opt = w.collider(id)
+        let .Some(c) = c_opt else { continue }
+        if !filter.matches(c) { continue }
+        let pose_opt = w.collider_pose(id)
+        let .Some(pose) = pose_opt else { continue }
+        let aabb_opt = w.shape_world_aabb(c.shape, pose.position, pose.rotation)
+        let .Some(aabb) = aabb_opt else { continue }
+        let t_opt = ray.intersect_aabb(aabb)
+        let .Some(t_entry) = t_opt else { continue }
+        if t_entry > max_distance { continue }
+        let core_opt = q_ray_shape(w, origin, d, max_distance, c.shape, pose)
+        let .Some(core) = core_opt else { continue }
+        if out.len() - start >= cap { fail .CapacityFull }
+        let body = w.body_id_at(c.body_slot) ?? sang_physics.BodyId.NONE
+        out.push(RayHit {
+            collider: id,
+            body: body,
+            point: core.point,
+            normal: core.normal,
+            distance: core.distance,
+            fraction: if max_distance > 0.0f32 { core.distance / max_distance } else { 0.0f32 },
+        })
+    }
+    q_sort_hits(mut out, start)
+    out.len() - start
+}

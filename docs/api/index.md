@@ -13,6 +13,7 @@ documented here.
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
+| Physics queries (package `sang_physics.queries`) | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World`, with layer/mask/sensor filters |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
 | Input & Debug | [input.md](input.md) | Native mouse and keyboard, gamepad, named actions, picking, interaction, metrics |
@@ -23,11 +24,13 @@ documented here.
 | GPU HDR | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR, tonemapping |
 | GPU Shadows | [gpu-shadows.md](gpu-shadows.md) | Shadow maps, PCF, PCSS, contact shadows, GPU timing |
 | GPU Effects | [gpu-effects.md](gpu-effects.md) | Bloom, environment, post-processing, transparent FX, textures |
+| Water | [water.md](water.md) | Opt-in screen-space water zones: depth color, refraction, continuous shore foam, two-scale waves, directional swell, current streaks, env/neon/sun reflections and 1440p GPU benchmark |
 | Normal Maps | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map textures (renormalized mips, Toksvig alpha), TBN transform |
 | Audio | [audio.md](audio.md) | Procedural audio, mixer, WAV decoding, adaptive buffer |
 | Profiling | [cpu-scope.md](cpu-scope.md) | Per-system CPU scopes, P50/P95/P99 and worst frame, CSV export |
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
 | Scene | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, runtime plans, resource loading |
+| Cinematics | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic controls, pure deterministic evaluation and player, cinematic GPU render submission |
 | Saves | [saves.md](saves.md) | Versioned atomic save files, backup copy, corruption detection, explicit migration, Linux and Windows save folders |
 | Hot reload | [reload.md](reload.md) | Development-time reloading of models and textures on the resource registry |
 | Viewer & Tools | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, render scale |

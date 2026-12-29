@@ -1,0 +1,254 @@
+namespace sang_physics.queries
+
+// Tests of the shape queries: shape cast (GJK march, sphere terrain march,
+// start inside, miss, typed refusals), overlap collections, closest point
+// and shape distance, on simple and stored shapes, and the zero-heap
+// allocation proof on the terrain paths.
+
+/// World with the quad wall trimesh at x = 0 (y, z in [-1, 1]).
+priv fn q_wall_world() -> sang_physics.World fails { sang_physics.PhysicsError } {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let verts: Vec<math.Vec3> = Vec.with_capacity(4u64)
+    verts.push(math.Vec3.new(0.0f32, -1.0f32, -1.0f32))
+    verts.push(math.Vec3.new(0.0f32, 1.0f32, -1.0f32))
+    verts.push(math.Vec3.new(0.0f32, 1.0f32, 1.0f32))
+    verts.push(math.Vec3.new(0.0f32, -1.0f32, 1.0f32))
+    let idx: Vec<u32> = Vec.with_capacity(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    let mesh = w.add_mesh(verts.view_of(), idx.view_of())?
+    let _ = q_static(mut w, sang_physics.Shape.TriMesh { mesh: mesh }, math.Vec3.ZERO)?
+    w
+}
+
+/// World with a flat heightfield at y = 0 (3x3 cells of 1 meter).
+priv fn q_flat_world() -> sang_physics.World fails { sang_physics.PhysicsError } {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let flat: Vec<f32> = Vec.with_capacity(9u64)
+    let k = 0u64
+    while k < 9u64 { flat.push(0.0f32); k += 1u64 }
+    let hf = w.add_heightfield(flat.view_of(), 3u32, 3u32, 1.0f32)?
+    let _ = q_static(mut w, sang_physics.Shape.Heightfield { field: hf }, math.Vec3.ZERO)?
+    w
+}
+
+priv fn q_no_hit() -> CastHit {
+    CastHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, point: math.Vec3.ZERO, normal: math.Vec3.ZERO, distance: 0.0f32, fraction: 0.0f32, iterations: 0u64 }
+}
+
+test "shape queries: cast sphere vs sphere, inside start and miss" {
+    let w = q_sphere_world(1.0f32, math.Vec3.ZERO)?
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let hit = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    assert hit is .Some
+    let h = hit ?? q_no_hit()
+    assert q_near(h.distance, 3.5f32, 1e-3f32)
+    assert q_vnear(h.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-3f32)
+    assert q_near(h.fraction, 0.35f32, 1e-3f32)
+    // Start inside the target: distance 0.
+    let inside_pose = sang_physics.ShapePose { position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY }
+    let h2 = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, inside_pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    assert h2 is .Some
+    let h2v = h2 ?? h
+    assert q_near(h2v.distance, 0.0f32, 1e-6f32)
+    // Moving away: miss.
+    let h3 = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    assert h3 is .None
+    // Determinism: same inputs give the same bits.
+    let h4 = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    let h4v = h4 ?? h
+    assert h.distance.to_bits() == h4v.distance.to_bits()
+}
+
+test "shape queries: cast box vs box and typed refusals" {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w, sang_physics.Shape.Box { half_extents: math.Vec3.new(1.0f32, 1.0f32, 1.0f32) }, math.Vec3.ZERO)?
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let hit = shape_cast(w, sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    assert hit is .Some
+    let h = hit ?? q_no_hit()
+    assert q_near(h.distance, 3.5f32, 1e-3f32)
+    assert q_vnear(h.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-3f32)
+    // Zero direction: InvalidInput.
+    let e1: Option<QueryError> = try {
+        let _ = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.ZERO, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+        .None
+    } catch { err => .Some(err) }
+    assert e1 == .Some(QueryError.InvalidInput)
+    // Trimesh query shape: no convex support, UnsupportedShape.
+    let ww = q_wall_world()?
+    let e2: Option<QueryError> = try {
+        let mesh_shape = sang_physics.Shape.TriMesh { mesh: sang_physics.MeshId { slot: 0u32, gen: 1u32 } }
+        let _ = shape_cast(ww, mesh_shape, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+        .None
+    } catch { err => .Some(err) }
+    assert e2 == .Some(QueryError.UnsupportedShape)
+    // Box query vs trimesh target: UnsupportedPair (explicit refusal).
+    let e3: Option<QueryError> = try {
+        let _ = shape_cast(ww, sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+        .None
+    } catch { err => .Some(err) }
+    assert e3 == .Some(QueryError.UnsupportedPair)
+}
+
+test "shape queries: cast sphere vs trimesh and heightfield" {
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    // Sphere vs the wall trimesh: contact when the center reaches x = -0.5.
+    let ww = q_wall_world()?
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let h1 = shape_cast(ww, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    assert h1 is .Some
+    let h1v = h1 ?? q_no_hit()
+    assert q_near(h1v.distance, 4.5f32, 1e-3f32)
+    assert q_vnear(h1v.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-3f32)
+    // Sphere vs the flat heightfield: contact when the center reaches y = 0.5.
+    let wf = q_flat_world()?
+    let pose2 = sang_physics.ShapePose { position: math.Vec3.new(0.0f32, 5.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let h2 = shape_cast(wf, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose2, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    assert h2 is .Some
+    let h2v = h2 ?? q_no_hit()
+    assert q_near(h2v.distance, 4.5f32, 1e-3f32)
+    assert q_vnear(h2v.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-3f32)
+}
+
+test "shape queries: overlap collection, depth, caps and refusals" {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(1.5f32, 0.0f32, 0.0f32))?
+    let _ = q_static(mut w, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(5.0f32, 0.0f32, 0.0f32))?
+    let pose = sang_physics.ShapePose { position: math.Vec3.ZERO, rotation: math.Quat.IDENTITY }
+    let out: Vec<OverlapHit> = Vec.with_capacity(4u64)
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    let n = overlap_all(w, sang_physics.Shape.Sphere { radius: 1.0f32 }, pose, QueryFilter.DEFAULT, mut out, 4u64, mut scratch)?
+    assert n == 1u64
+    let h = out[0u64]
+    assert q_near(h.depth, 0.5f32, 1e-5f32)
+    assert q_vnear(h.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // No overlap: the far sphere is out of the query AABB.
+    let pose2 = sang_physics.ShapePose { position: math.Vec3.new(0.0f32, 10.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let out2: Vec<OverlapHit> = Vec.with_capacity(4u64)
+    let n2 = overlap_all(w, sang_physics.Shape.Sphere { radius: 1.0f32 }, pose2, QueryFilter.DEFAULT, mut out2, 4u64, mut scratch)?
+    assert n2 == 0u64
+    // Capacity 1 with one hit is fine; a query overlapping both spheres with cap 1 fails.
+    let w2 = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w2, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(1.5f32, 0.0f32, 0.0f32))?
+    let _ = q_static(mut w2, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(0.0f32, 1.5f32, 0.0f32))?
+    let out3: Vec<OverlapHit> = Vec.with_capacity(2u64)
+    let e1: Option<QueryError> = try {
+        let _ = overlap_all(w2, sang_physics.Shape.Sphere { radius: 1.0f32 }, pose, QueryFilter.DEFAULT, mut out3, 1u64, mut scratch)?
+        .None
+    } catch { err => .Some(err) }
+    assert e1 == .Some(QueryError.CapacityFull)
+    // Box query vs trimesh target with overlapping AABBs: UnsupportedPair.
+    let ww = q_wall_world()?
+    let out4: Vec<OverlapHit> = Vec.with_capacity(4u64)
+    let e2: Option<QueryError> = try {
+        let _ = overlap_all(ww, sang_physics.Shape.Box { half_extents: math.Vec3.new(1.0f32, 1.0f32, 1.0f32) }, pose, QueryFilter.DEFAULT, mut out4, 4u64, mut scratch)?
+        .None
+    } catch { err => .Some(err) }
+    assert e2 == .Some(QueryError.UnsupportedPair)
+}
+
+test "shape queries: closest point on simple and stored shapes" {
+    let w = q_sphere_world(1.0f32, math.Vec3.ZERO)?
+    // Outside the sphere.
+    let c1 = closest_point(w, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert c1 is .Some
+    let c1v = c1 ?? ClosestHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, point: math.Vec3.ZERO, normal: math.Vec3.ZERO, distance: 0.0f32 }
+    assert q_near(c1v.distance, 2.0f32, 1e-5f32)
+    assert q_vnear(c1v.point, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert q_vnear(c1v.normal, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // Inside the sphere: distance 0 with the outward normal.
+    let c2 = closest_point(w, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert c2 is .Some
+    let c2v = c2 ?? c1v
+    assert q_near(c2v.distance, 0.0f32, 1e-6f32)
+    assert q_vnear(c2v.normal, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // max_distance cut.
+    let c3 = closest_point(w, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 1.0f32, QueryFilter.DEFAULT)?
+    assert c3 is .None
+    // Box.
+    let w2 = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w2, sang_physics.Shape.Box { half_extents: math.Vec3.new(1.0f32, 1.0f32, 1.0f32) }, math.Vec3.ZERO)?
+    let c4 = closest_point(w2, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert c4 is .Some
+    let c4v = c4 ?? c1v
+    assert q_near(c4v.distance, 2.0f32, 1e-5f32)
+    assert q_vnear(c4v.point, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // Trimesh wall.
+    let ww = q_wall_world()?
+    let c5 = closest_point(ww, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert c5 is .Some
+    let c5v = c5 ?? c1v
+    assert q_near(c5v.distance, 3.0f32, 1e-5f32)
+    assert q_vnear(c5v.point, math.Vec3.ZERO, 1e-5f32)
+    assert q_vnear(c5v.normal, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // Flat heightfield.
+    let wf = q_flat_world()?
+    let c6 = closest_point(wf, math.Vec3.new(0.5f32, 5.0f32, 0.5f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert c6 is .Some
+    let c6v = c6 ?? c1v
+    assert q_near(c6v.distance, 5.0f32, 1e-3f32)
+    assert q_vnear(c6v.point, math.Vec3.new(0.5f32, 0.0f32, 0.5f32), 1e-3f32)
+    assert q_vnear(c6v.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-3f32)
+}
+
+test "shape queries: shape distance GJK and terrain paths" {
+    let w = q_sphere_world(1.0f32, math.Vec3.ZERO)?
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let d1 = shape_distance(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, 10.0f32, QueryFilter.DEFAULT)?
+    assert d1 is .Some
+    let d1v = d1 ?? DistanceHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, distance: 0.0f32 }
+    assert q_near(d1v.distance, 3.5f32, 1e-3f32)
+    // Out of range.
+    let d2 = shape_distance(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, 2.0f32, QueryFilter.DEFAULT)?
+    assert d2 is .None
+    // Overlapping: contact distance 0.
+    let pose2 = sang_physics.ShapePose { position: math.Vec3.new(0.5f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let d3 = shape_distance(w, sang_physics.Shape.Sphere { radius: 1.0f32 }, pose2, 10.0f32, QueryFilter.DEFAULT)?
+    assert d3 is .Some
+    let d3v = d3 ?? d1v
+    assert q_near(d3v.distance, 0.0f32, 1e-6f32)
+    // Sphere vs flat heightfield: analytic terrain path.
+    let wf = q_flat_world()?
+    let pose3 = sang_physics.ShapePose { position: math.Vec3.new(0.0f32, 5.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let d4 = shape_distance(wf, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose3, 10.0f32, QueryFilter.DEFAULT)?
+    assert d4 is .Some
+    let d4v = d4 ?? d1v
+    assert q_near(d4v.distance, 4.5f32, 1e-3f32)
+    // Box query vs heightfield target: UnsupportedPair.
+    let e1: Option<QueryError> = try {
+        let _ = shape_distance(wf, sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }, pose3, 10.0f32, QueryFilter.DEFAULT)?
+        .None
+    } catch { err => .Some(err) }
+    assert e1 == .Some(QueryError.UnsupportedPair)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn q_zero_alloc_terrain(w: sang_physics.World, mut out: Vec<OverlapHit>, mut scratch: Vec<sang_physics.ContactPoint>) -> u64 fails { QueryError } {
+    let pose = sang_physics.ShapePose { position: math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let c = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    let _ = c
+    let cp = closest_point(w, math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    let _ = cp
+    let n = overlap_all(w, sang_physics.Shape.Sphere { radius: 6.0f32 }, pose, QueryFilter.DEFAULT, mut out, 4u64, mut scratch)?
+    let sd = shape_distance(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, 10.0f32, QueryFilter.DEFAULT)?
+    let _ = sd
+    n
+}
+
+test "shape queries: zero heap allocation on terrain paths" {
+    let ww = q_wall_world()?
+    let out: Vec<OverlapHit> = Vec.with_capacity(4u64)
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    let n1 = q_zero_alloc_terrain(ww, mut out, mut scratch)?
+    let wf = q_flat_world()?
+    let out2: Vec<OverlapHit> = Vec.with_capacity(4u64)
+    let n2 = q_zero_alloc_terrain(wf, mut out2, mut scratch)?
+    assert n1 + n2 >= 0u64
+}

@@ -3,12 +3,13 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 29 members (workspace.blood): the sang library itself, the
+workspace of 32 members (workspace.blood): the sang library itself, the
 sang.move.controller movement-controller package (folder
-sang/move/controller/), the sang_physics rigid-body package, the viewer and
-cli, fourteen examples (minimal, physics, weapon_proof, debris_proof,
-corpse_proof, crowd, street, scale, normal_map, puddle_normal, resload,
-spatial, proofs, move_probe), and the vendored dependencies under vendor/
+sang/move/controller/), the sang_physics rigid-body package and its
+sang_physics/queries query package, the viewer and cli, sixteen examples
+(minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd, street,
+scale, normal_map, puddle_normal, water, resload, spatial, proofs,
+physics_queries, move_probe), and the vendored dependencies under vendor/
 (abi, image, math, ui and the ui.* satellite packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
 and the game state. Blood 0.0.25, release builds on the reference
@@ -39,6 +40,12 @@ benchmarks (docs/BENCHMARKS.md).
 |  replay, walk_bot          |  game proofs: per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot
 |  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
 |  reload                     |  dev-time hot reload of models and textures on the resource registry
+|  scene, scene_check,        |  text scene format 1/2, canonical parser/writer, reversible edits,
+|  scene_ops, scene_runtime,  |  validation/repair rules, runtime plans, format 2 cinematic tracks,
+|  scene_render,              |  pure deterministic cinematic evaluation and player, shared scene
+|  scene_cine,                |  render path and cinematic GPU submission
+|  scene_cine_check,          |
+|  scene_cine_render          |
 |  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
 |  body_contact,             |  visual rigid debris, corpse slide, limb IK,
 |  weapon_contact, rig_points|  weapon contact, measured rig contact points
@@ -106,7 +113,8 @@ benchmarks (docs/BENCHMARKS.md).
 4. **Rendering**: the game sets camera uniforms and presents
    (ui.Window.flush). The renderer runs either the simple forward path
    (gpu_set_view_proj, one directional light) or the HDR deferred path
-   (gpu_hdr_*: shadow, gbuffer, ssao, lighting, reflect, fx, bloom,
+   (gpu_hdr_*: shadow, gbuffer, ssao, lighting, planar water reflection/refraction
+   (opt-in), water mesh/fullscreen composite, reflect, fx, bloom,
    composite, fxaa, upscale). The 3D pass encodes before the UI HUD on the
    same encoder — no CPU readback, no per-frame image upload. Real GPU
    timestamps are readable through gpu_timing_read/gpu_timing_pass_ns on
@@ -128,6 +136,10 @@ deterministic:
 - same_state() compares state bits for replay verification.
 - replay.blood proves it: per-step fingerprint chains, replay comparison with the first diverging tick, and minimized crash replays (same build and platform; cross-platform bit-exactness is not claimed).
 - procgen.blood generates terrain from integer seeds.
+- scene_cine.blood evaluates a format 2 cinematic purely at time t (no wall
+  clock, no network): same scene and t give bit-identical state, pause holds
+  time, and immediate finish reaches the same final state as full playback
+  (checked with bitwise state comparison, including the 24 s street scene).
 - Catch-up is bounded; excess time is dropped, never spirals.
 
 Rendering is not bit-deterministic across GPUs, but the simulation that
@@ -193,6 +205,7 @@ no shader and takes no rendering decision.
 | gpu_state.blood / gpu_values.blood | Limits, @repr(C) structs, settings and counters, input checks |
 | gpu_textures.blood / gpu_tex.blood / tex_image.blood | Texture objects, bind groups, image decode and mip chains |
 | gpu_lighting.blood | G-buffer, deferred lighting, environment, reflections, light volume |
+| gpu_water*.blood / gpu_wgsl_water.blood / gpu_water_planar*.blood | Opt-in Stylized/Realistic water after lighting: open presets, mirrored planar reflection and clipped below-water refraction with independent targets, displaced Gerstner mesh or fullscreen cartoon shading, two-phase flow, foam/currents and environment fallback; strict no-op when disabled |
 | gpu_shadow.blood / gpu_pcss.blood | Shadow map, PCF and PCSS filtering |
 | gpu_env.blood / gpu_bloom.blood | Environment map, sky, fog, wet surfaces; bloom pyramid |
 | gpu_post.blood / gpu_effects.blood | Post-processing (SSAO, FXAA, grading, dither), bloom composite, transparent effects, render scale |
@@ -303,17 +316,18 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          29 members: sang, sang/move/controller, sang_physics, viewer, cli, examples/*, vendor/*
+workspace.blood          32 members: sang, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, examples/*, vendor/*
 sang/                    the library package
   package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
   *.c, *.h               FFI C sources and interface headers
 sang/move/controller/    optional movement controller package (deps: sang, math)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
+  queries/               sang_physics.queries query package (pure, deps math + sang_physics)
 examples/                minimal, physics, weapon_proof, debris_proof,
                          corpse_proof, crowd (GPU bench), street, scale
-                         (scale bench), normal_map, resload, spatial, proofs,
-                         move_probe
+                         (scale bench), normal_map, puddle_normal, water,
+                         resload, spatial, proofs, physics_queries, move_probe
 viewer/                  demo executable (sang_viewer.main)
 cli/                     sang command-line application (sang_cli.main)
 vendor/                  vendored dependencies

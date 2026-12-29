@@ -1,0 +1,493 @@
+namespace sang_physics.queries
+
+// ============================================================================
+// sang_physics.queries::terrain — rays and closest points against stored
+// shapes: convex hulls, compounds, triangle meshes and heightfields.
+//
+// - triangle iteration is linear per query (the world AABB prefilters
+//   colliders; a mesh BVH is a later lot);
+// - meshes are hit two-sided: the returned normal is the geometric face
+//   normal flipped to oppose the ray / point toward the query;
+// - heightfield rays march at half-cell steps inside the local AABB
+//   crossing (sample-capped) and refine sign changes by bisection: a
+//   deterministic approximation of the bilinear surface;
+// - heightfield closest points triangulate the 3x3 cells around the query
+//   (two triangles per cell): a deterministic approximation near edges.
+// ============================================================================
+
+priv const Q_HF_MAX_SAMPLES: u64 = 262144u64
+priv const Q_HF_BISECT: u64 = 40u64
+
+/// Composes a parent pose with a local part pose (position rotated then
+/// translated, rotations multiplied) — same rule as the dispatch core.
+priv fn q_pose_compose(parent: sang_physics.ShapePose, local_pos: math.Vec3, local_rot: math.Quat) -> sang_physics.ShapePose {
+    let pq = parent.rotation.normalize_or_identity()
+    let lq = local_rot.normalize_or_identity()
+    sang_physics.ShapePose {
+        position: pq.mul_vec3(local_pos).add(parent.position),
+        rotation: pq.mul(lq),
+    }
+}
+
+/// Möller–Trumbore ray/triangle. Two-sided: the returned normal is the
+/// geometric face normal flipped to oppose dir. .None on miss or parallel.
+priv fn q_ray_triangle(origin: math.Vec3, dir: math.Vec3, max_dist: f32, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> Option<(f32, math.Vec3)> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let p = dir.cross(e2)
+    let det = e1.dot(p)
+    if det.abs() < 1e-12f32 { return .None }
+    let inv = 1.0f32 / det
+    let t = origin.sub(a)
+    let u = t.dot(p) * inv
+    if u < 0.0f32 || u > 1.0f32 { return .None }
+    let qv = t.cross(e1)
+    let v = dir.dot(qv) * inv
+    if v < 0.0f32 || u + v > 1.0f32 { return .None }
+    let dist = e2.dot(qv) * inv
+    if dist < 0.0f32 || dist > max_dist { return .None }
+    let n = e1.cross(e2)
+    let nl = n.length()
+    if nl <= 1e-12f32 { return .None }
+    let unit = n.scale(1.0f32 / nl)
+    let normal = if unit.dot(dir) > 0.0f32 { unit.neg() } else { unit }
+    .Some((dist, normal))
+}
+
+/// Ray vs convex hull: nearest face hit in the hull local frame. Origin
+/// inside gives distance 0 with the least-penetration face normal.
+priv fn q_ray_hull(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_dist: f32, id: sang_physics.HullId, pose: sang_physics.ShapePose) -> Option<QRayCore> {
+    let pts_opt = w.hull_points(id)
+    let .Some(pts) = pts_opt else { return .None }
+    let faces_opt = w.hull_faces(id)
+    let .Some(faces) = faces_opt else { return .None }
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(origin.sub(pose.position))
+    let d = qi.mul_vec3(dir)
+    let inside = true
+    let worst = 0.0f32 - 1e30f32
+    let worst_n = math.Vec3.X
+    for f in faces {
+        let a = pts[f[0u64].to_u64()]
+        let b = pts[f[1u64].to_u64()]
+        let c = pts[f[2u64].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        let nl = n.length()
+        if nl <= 1e-12f32 { continue }
+        let unit = n.scale(1.0f32 / nl)
+        let sd = unit.dot(o.sub(a))
+        if sd > 0.0f32 { inside = false }
+        if sd > worst { worst = sd; worst_n = unit }
+    }
+    if inside {
+        return .Some(QRayCore { distance: 0.0f32, point: origin, normal: q.mul_vec3(worst_n) })
+    }
+    let best: Option<QRayCore> = .None
+    let best_dist = max_dist
+    for f in faces {
+        let a = pts[f[0u64].to_u64()]
+        let b = pts[f[1u64].to_u64()]
+        let c = pts[f[2u64].to_u64()]
+        let hit_opt = q_ray_triangle(o, d, best_dist, a, b, c)
+        if hit_opt is .Some(hit) {
+            let dist = hit.0
+            if dist <= best_dist {
+                best_dist = dist
+                let pw = q.mul_vec3(o.add(d.scale(dist))).add(pose.position)
+                best = .Some(QRayCore { distance: dist, point: pw, normal: q.mul_vec3(hit.1) })
+            }
+        }
+    }
+    best
+}
+
+/// Ray vs compound: nearest hit over the parts (poses composed).
+priv fn q_ray_compound(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_dist: f32, id: sang_physics.CompoundId, pose: sang_physics.ShapePose) -> Option<QRayCore> {
+    let parts_opt = w.compound_parts(id)
+    let .Some(parts) = parts_opt else { return .None }
+    let best: Option<QRayCore> = .None
+    let best_dist = max_dist
+    for part in parts {
+        let pp = q_pose_compose(pose, part.offset, part.rotation)
+        let hit_opt = q_ray_shape(w, origin, dir, best_dist, part.shape, pp)
+        if hit_opt is .Some(hit) {
+            if hit.distance <= best_dist {
+                best_dist = hit.distance
+                best = .Some(hit)
+            }
+        }
+    }
+    best
+}
+
+/// Ray vs static triangle mesh (linear triangle iteration, two-sided).
+priv fn q_ray_trimesh(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_dist: f32, id: sang_physics.MeshId, pose: sang_physics.ShapePose) -> Option<QRayCore> {
+    let verts_opt = w.mesh_vertices(id)
+    let .Some(verts) = verts_opt else { return .None }
+    let idx_opt = w.mesh_indices(id)
+    let .Some(idx) = idx_opt else { return .None }
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(origin.sub(pose.position))
+    let d = qi.mul_vec3(dir)
+    let best: Option<QRayCore> = .None
+    let best_dist = max_dist
+    let tri_count = idx.len() / 3u64
+    for t in 0..tri_count {
+        let i0 = idx[t * 3u64].to_u64()
+        let i1 = idx[t * 3u64 + 1u64].to_u64()
+        let i2 = idx[t * 3u64 + 2u64].to_u64()
+        let hit_opt = q_ray_triangle(o, d, best_dist, verts[i0], verts[i1], verts[i2])
+        if hit_opt is .Some(hit) {
+            let dist = hit.0
+            if dist <= best_dist {
+                best_dist = dist
+                let pw = q.mul_vec3(o.add(d.scale(dist))).add(pose.position)
+                best = .Some(QRayCore { distance: dist, point: pw, normal: q.mul_vec3(hit.1) })
+            }
+        }
+    }
+    best
+}
+
+// --- Heightfield sampling ------------------------------------------------------
+
+/// Bilinear cell of a heightfield at local (x, z): (height, dh/dx, dh/dz).
+/// .None outside the grid. Row-major heights[row * cols + col], centered XZ.
+priv fn q_hf_cell(heights: [f32], cols: u32, rows: u32, cell: f32, x: f32, z: f32) -> Option<(f32, f32, f32)> {
+    let c = cols.to_u64()
+    let r = rows.to_u64()
+    if c < 2u64 || r < 2u64 { return .None }
+    if !std.f32.is_finite(cell) || cell <= 0.0f32 { return .None }
+    let half_x = (c - 1u64).to_f32() * cell * 0.5f32
+    let half_z = (r - 1u64).to_f32() * cell * 0.5f32
+    if x < 0.0f32 - half_x || x > half_x || z < 0.0f32 - half_z || z > half_z { return .None }
+    let fx = (x + half_x) / cell
+    let fz = (z + half_z) / cell
+    let ix_f = std.f32.floor(fx)
+    let iz_f = std.f32.floor(fz)
+    let cx_i = ix_f.to_i64()
+    let cz_i = iz_f.to_i64()
+    let cx = if cx_i < 0i64 { 0u64 } else if cx_i >= c.to_i64() - 1i64 { c - 2u64 } else { cx_i.to_u64() }
+    let cz = if cz_i < 0i64 { 0u64 } else if cz_i >= r.to_i64() - 1i64 { r - 2u64 } else { cz_i.to_u64() }
+    let tx = fx - ix_f
+    let tz = fz - iz_f
+    let h00 = heights[cz * c + cx]
+    let h10 = heights[cz * c + cx + 1u64]
+    let h01 = heights[(cz + 1u64) * c + cx]
+    let h11 = heights[(cz + 1u64) * c + cx + 1u64]
+    let h = h00 * (1.0f32 - tx) * (1.0f32 - tz) + h10 * tx * (1.0f32 - tz) + h01 * (1.0f32 - tx) * tz + h11 * tx * tz
+    let dhdx = ((h10 - h00) * (1.0f32 - tz) + (h11 - h01) * tz) / cell
+    let dhdz = ((h01 - h00) * (1.0f32 - tx) + (h11 - h10) * tx) / cell
+    .Some((h, dhdx, dhdz))
+}
+
+/// Signed height difference f(t) = ray y - surface height at t; 1e30
+/// (above) outside the grid.
+priv fn q_hf_f(heights: [f32], cols: u32, rows: u32, cell: f32, o: math.Vec3, d: math.Vec3, t: f32) -> f32 {
+    let x = o.x + d.x * t
+    let y = o.y + d.y * t
+    let z = o.z + d.z * t
+    let cell_opt = q_hf_cell(heights, cols, rows, cell, x, z)
+    match cell_opt {
+        .Some(cc) => y - cc.0,
+        .None => 1e30f32,
+    }
+}
+
+/// Surface normal of a heightfield at local (x, z) from the analytic cell
+/// gradient; +Y outside the grid.
+priv fn q_hf_normal(heights: [f32], cols: u32, rows: u32, cell: f32, x: f32, z: f32) -> math.Vec3 {
+    let cell_opt = q_hf_cell(heights, cols, rows, cell, x, z)
+    match cell_opt {
+        .Some(cc) => q_unit(math.Vec3.new(0.0f32 - cc.1, 1.0f32, 0.0f32 - cc.2), math.Vec3.Y),
+        .None => math.Vec3.Y,
+    }
+}
+
+/// Ray vs heightfield: march f(t) = ray y - surface height inside the local
+/// AABB crossing at half-cell steps, refine sign changes by bisection.
+/// Origin at or below the surface gives distance 0.
+priv fn q_ray_heightfield(w: sang_physics.World, origin: math.Vec3, dir: math.Vec3, max_dist: f32, id: sang_physics.HeightfieldId, pose: sang_physics.ShapePose) -> Option<QRayCore> {
+    let heights_opt = w.heightfield_heights(id)
+    let .Some(heights) = heights_opt else { return .None }
+    let dims_opt = w.heightfield_dims(id)
+    let .Some(dims) = dims_opt else { return .None }
+    let cols = dims.0
+    let rows = dims.1
+    let cell = dims.2
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(origin.sub(pose.position))
+    let d = qi.mul_vec3(dir)
+    let shape = sang_physics.Shape.Heightfield { field: id }
+    let aabb_opt = w.shape_local_aabb(shape)
+    let .Some(aabb) = aabb_opt else { return .None }
+    let ray = math.Ray.new(o, d)
+    let t_enter_opt = ray.intersect_aabb(aabb)
+    let .Some(t_enter) = t_enter_opt else { return .None }
+    let diag = aabb.extents().length()
+    let t0 = if t_enter > 0.0f32 { t_enter } else { 0.0f32 }
+    let t1 = std.f32.min(max_dist, t0 + diag + cell)
+    if t0 > t1 { return .None }
+    let f0 = q_hf_f(heights, cols, rows, cell, o, d, t0)
+    if f0 <= 0.0f32 {
+        let n = q_hf_normal(heights, cols, rows, cell, o.x + d.x * t0, o.z + d.z * t0)
+        let nw = q.mul_vec3(n)
+        let nn = if nw.dot(dir) > 0.0f32 { nw.neg() } else { nw }
+        let pw = q.mul_vec3(o.add(d.scale(t0))).add(pose.position)
+        return .Some(QRayCore { distance: t0, point: pw, normal: nn })
+    }
+    let m = std.num.max(std.num.max(d.x.abs(), d.y.abs()), d.z.abs())
+    let step = cell * 0.5f32 / m
+    let t = t0
+    let f_prev = f0
+    let iter = 0u64
+    while t < t1 && iter < Q_HF_MAX_SAMPLES {
+        let t_next = std.f32.min(t + step, t1)
+        let f_next = q_hf_f(heights, cols, rows, cell, o, d, t_next)
+        if f_prev > 0.0f32 && f_next <= 0.0f32 {
+            let lo = t
+            let hi = t_next
+            let i = 0u64
+            while i < Q_HF_BISECT {
+                let mid = (lo + hi) * 0.5f32
+                let fm = q_hf_f(heights, cols, rows, cell, o, d, mid)
+                if fm > 0.0f32 { lo = mid } else { hi = mid }
+                i += 1u64
+            }
+            let th = hi
+            let n = q_hf_normal(heights, cols, rows, cell, o.x + d.x * th, o.z + d.z * th)
+            let nw = q.mul_vec3(n)
+            let nn = if nw.dot(dir) > 0.0f32 { nw.neg() } else { nw }
+            let pw = q.mul_vec3(o.add(d.scale(th))).add(pose.position)
+            return .Some(QRayCore { distance: th, point: pw, normal: nn })
+        }
+        t = t_next
+        f_prev = f_next
+        iter += 1u64
+    }
+    .None
+}
+
+// --- Closest points ------------------------------------------------------------
+
+/// Closest point on a segment to p.
+priv fn q_point_seg(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let ab = b.sub(a)
+    let len2 = ab.length_sq()
+    if len2 <= Q_EPS { return a }
+    let t = std.f32.min(std.f32.max(p.sub(a).dot(ab) / len2, 0.0f32), 1.0f32)
+    a.add(ab.scale(t))
+}
+
+/// Closest point on a triangle to p: (distance, point, normal). The normal
+/// is the geometric face normal flipped toward p (degenerate faces use +Y).
+priv fn q_point_triangle(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, math.Vec3, math.Vec3) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let n = ab.cross(ac)
+    let nl = n.length()
+    let unit = if nl > Q_EPS { n.scale(1.0f32 / nl) } else { math.Vec3.Y }
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (ap.length(), a, q_unit(ap, unit))
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (bp.length(), b, q_unit(bp, unit))
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / (d1 - d3)
+        let pt = a.add(ab.scale(v))
+        let dv = p.sub(pt)
+        return (dv.length(), pt, q_unit(dv, unit))
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (cp.length(), c, q_unit(cp, unit))
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / (d2 - d6)
+        let pt = a.add(ac.scale(w))
+        let dv = p.sub(pt)
+        return (dv.length(), pt, q_unit(dv, unit))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let pt = b.add(c.sub(b).scale(w))
+        let dv = p.sub(pt)
+        return (dv.length(), pt, q_unit(dv, unit))
+    }
+    let denom = 1.0f32 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let pt = a.add(ab.scale(v)).add(ac.scale(w))
+    let dv = p.sub(pt)
+    let nrm = if unit.dot(dv) < 0.0f32 { unit.neg() } else { unit }
+    (dv.length(), pt, nrm)
+}
+
+/// Closest point on a convex hull (world frame). Inside gives distance 0
+/// with the least-penetration face normal.
+priv fn q_point_hull(w: sang_physics.World, p: math.Vec3, id: sang_physics.HullId, pose: sang_physics.ShapePose) -> Option<(f32, math.Vec3, math.Vec3)> {
+    let pts_opt = w.hull_points(id)
+    let .Some(pts) = pts_opt else { return .None }
+    let faces_opt = w.hull_faces(id)
+    let .Some(faces) = faces_opt else { return .None }
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(p.sub(pose.position))
+    let inside = true
+    let worst = 0.0f32 - 1e30f32
+    let worst_n = math.Vec3.X
+    for f in faces {
+        let a = pts[f[0u64].to_u64()]
+        let b = pts[f[1u64].to_u64()]
+        let c = pts[f[2u64].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        let nl = n.length()
+        if nl <= 1e-12f32 { continue }
+        let unit = n.scale(1.0f32 / nl)
+        let sd = unit.dot(o.sub(a))
+        if sd > 0.0f32 { inside = false }
+        if sd > worst { worst = sd; worst_n = unit }
+    }
+    if inside {
+        return .Some((0.0f32, p, q.mul_vec3(worst_n)))
+    }
+    let best: Option<(f32, math.Vec3, math.Vec3)> = .None
+    let best_d = 1e30f32
+    for f in faces {
+        let a = pts[f[0u64].to_u64()]
+        let b = pts[f[1u64].to_u64()]
+        let c = pts[f[2u64].to_u64()]
+        let t = q_point_triangle(o, a, b, c)
+        if t.0 < best_d {
+            best_d = t.0
+            best = .Some((t.0, q.mul_vec3(t.1).add(pose.position), q.mul_vec3(t.2)))
+        }
+    }
+    best
+}
+
+/// Closest point on a compound (world frame): nearest part wins.
+priv fn q_point_compound(w: sang_physics.World, p: math.Vec3, id: sang_physics.CompoundId, pose: sang_physics.ShapePose) -> Option<(f32, math.Vec3, math.Vec3)> {
+    let parts_opt = w.compound_parts(id)
+    let .Some(parts) = parts_opt else { return .None }
+    let best: Option<(f32, math.Vec3, math.Vec3)> = .None
+    let best_d = 1e30f32
+    for part in parts {
+        let pp = q_pose_compose(pose, part.offset, part.rotation)
+        let t_opt = q_point_shape(w, p, part.shape, pp)
+        if t_opt is .Some(t) {
+            if t.0 < best_d {
+                best_d = t.0
+                best = .Some(t)
+            }
+        }
+    }
+    best
+}
+
+/// Closest point on a static triangle mesh (world frame, linear iteration).
+priv fn q_point_trimesh(w: sang_physics.World, p: math.Vec3, id: sang_physics.MeshId, pose: sang_physics.ShapePose) -> Option<(f32, math.Vec3, math.Vec3)> {
+    let verts_opt = w.mesh_vertices(id)
+    let .Some(verts) = verts_opt else { return .None }
+    let idx_opt = w.mesh_indices(id)
+    let .Some(idx) = idx_opt else { return .None }
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(p.sub(pose.position))
+    let best: Option<(f32, math.Vec3, math.Vec3)> = .None
+    let best_d = 1e30f32
+    let tri_count = idx.len() / 3u64
+    for t in 0..tri_count {
+        let i0 = idx[t * 3u64].to_u64()
+        let i1 = idx[t * 3u64 + 1u64].to_u64()
+        let i2 = idx[t * 3u64 + 2u64].to_u64()
+        let r = q_point_triangle(o, verts[i0], verts[i1], verts[i2])
+        if r.0 < best_d {
+            best_d = r.0
+            best = .Some((r.0, q.mul_vec3(r.1).add(pose.position), q.mul_vec3(r.2)))
+        }
+    }
+    best
+}
+
+/// Closest point on a heightfield (local frame): the 3x3 cells around the
+/// query are triangulated (two triangles per cell) and the nearest triangle
+/// wins. .None outside the grid (with one cell of margin).
+priv fn q_point_heightfield(heights: [f32], cols: u32, rows: u32, cell: f32, p: math.Vec3) -> Option<(f32, math.Vec3, math.Vec3)> {
+    let c = cols.to_u64()
+    let r = rows.to_u64()
+    if c < 2u64 || r < 2u64 { return .None }
+    if !std.f32.is_finite(cell) || cell <= 0.0f32 { return .None }
+    let half_x = (c - 1u64).to_f32() * cell * 0.5f32
+    let half_z = (r - 1u64).to_f32() * cell * 0.5f32
+    if p.x < 0.0f32 - half_x - cell || p.x > half_x + cell || p.z < 0.0f32 - half_z - cell || p.z > half_z + cell { return .None }
+    let fx = (p.x + half_x) / cell
+    let fz = (p.z + half_z) / cell
+    let cx0 = std.f32.floor(fx).to_i64()
+    let cz0 = std.f32.floor(fz).to_i64()
+    let best: Option<(f32, math.Vec3, math.Vec3)> = .None
+    let best_d = 1e30f32
+    let dz = 0i64 - 1i64
+    while dz <= 1i64 {
+        let dx = 0i64 - 1i64
+        while dx <= 1i64 {
+            let cx = cx0 + dx
+            let cz = cz0 + dz
+            if cx >= 0i64 && cz >= 0i64 && cx < c.to_i64() - 1i64 && cz < r.to_i64() - 1i64 {
+                let cu = cx.to_u64()
+                let cv = cz.to_u64()
+                let x0 = 0.0f32 - half_x + cx.to_f32() * cell
+                let z0 = 0.0f32 - half_z + cz.to_f32() * cell
+                let x1 = x0 + cell
+                let z1 = z0 + cell
+                let h00 = heights[cv * c + cu]
+                let h10 = heights[cv * c + cu + 1u64]
+                let h01 = heights[(cv + 1u64) * c + cu]
+                let h11 = heights[(cv + 1u64) * c + cu + 1u64]
+                let v00 = math.Vec3.new(x0, h00, z0)
+                let v10 = math.Vec3.new(x1, h10, z0)
+                let v01 = math.Vec3.new(x0, h01, z1)
+                let v11 = math.Vec3.new(x1, h11, z1)
+                let t1 = q_point_triangle(p, v00, v10, v11)
+                if t1.0 < best_d { best_d = t1.0; best = .Some(t1) }
+                let t2 = q_point_triangle(p, v00, v11, v01)
+                if t2.0 < best_d { best_d = t2.0; best = .Some(t2) }
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    best
+}
+
+/// Closest point on a heightfield (world frame).
+priv fn q_point_heightfield_world(w: sang_physics.World, p: math.Vec3, id: sang_physics.HeightfieldId, pose: sang_physics.ShapePose) -> Option<(f32, math.Vec3, math.Vec3)> {
+    let heights_opt = w.heightfield_heights(id)
+    let .Some(heights) = heights_opt else { return .None }
+    let dims_opt = w.heightfield_dims(id)
+    let .Some(dims) = dims_opt else { return .None }
+    let q = pose.rotation.normalize_or_identity()
+    let qi = q.conjugate()
+    let o = qi.mul_vec3(p.sub(pose.position))
+    let r_opt = q_point_heightfield(heights, dims.0, dims.1, dims.2, o)
+    if r_opt is .Some(r) {
+        .Some((r.0, q.mul_vec3(r.1).add(pose.position), q.mul_vec3(r.2)))
+    } else {
+        .None
+    }
+}
