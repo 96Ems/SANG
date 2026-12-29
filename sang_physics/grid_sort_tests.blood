@@ -1,0 +1,567 @@
+namespace sang_physics
+
+// Tests of the dense grid counting sort: configuration and buffer
+// validation, stability within and across cells, duplicates, half-open cell
+// borders and grid edges, negative origins and coordinates, out-of-grid
+// exclusion, explicit capacity errors, rebuild after moving points,
+// determinism, radius and nearest queries against a naive reference, the 2D
+// twins, and a zero-heap-allocation proof under @budget.
+
+@derive(Copy)
+priv struct GsRng {
+    priv state: u64
+}
+
+@overflow(wrap)
+priv fn gs_rng_next(mut r: GsRng) -> u64 {
+    r.state = r.state ^ (r.state >> 12u64)
+    r.state = r.state ^ (r.state << 25u64)
+    r.state = r.state ^ (r.state >> 27u64)
+    r.state * 2685821657736338717u64
+}
+
+priv fn gs_rng_f32(mut r: GsRng) -> f32 {
+    (gs_rng_next(mut r) >> 40u64).to_f32() / 16777216.0f32
+}
+
+priv fn gs_rng_range(mut r: GsRng, lo: f32, hi: f32) -> f32 {
+    lo + gs_rng_f32(mut r) * (hi - lo)
+}
+
+// Seeded points in [-6, 6) x [-6, 6): the test grid covers [-4, 4), so
+// some points fall outside and exercise the exclusion path.
+priv fn gs_gen_positions(mut r: GsRng, n: u64) -> Vec<math.Vec3> {
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    for _ in 0..n {
+        let x = gs_rng_range(mut r, -6.0f32, 6.0f32)
+        let z = gs_rng_range(mut r, -6.0f32, 6.0f32)
+        let y = gs_rng_range(mut r, 0.0f32, 3.0f32)
+        positions.push(math.Vec3.new(x, y, z))
+    }
+    positions
+}
+
+// Small exact grid: origin (-4, -4), cell 2.0, 4x4 cells over [-4, 4).
+priv fn gs_test_config(capacity: u64) -> GridSortConfig {
+    GridSortConfig { origin_x: -4.0f32, origin_z: -4.0f32, cell_size: 2.0f32, cols: 4u32, rows: 4u32, capacity: capacity }
+}
+
+priv fn gs_new_error(cfg: GridSortConfig) -> Option<GridSortError> {
+    let r: Option<GridSortError> = try {
+        let _ = GridSort.new(cfg)?
+        .None
+    } catch { e => .Some(e) }
+    r
+}
+
+priv fn gs_rebuild_error(mut g: GridSort, positions: [math.Vec3]) -> Option<GridSortError> {
+    let r: Option<GridSortError> = try {
+        let _ = g.rebuild(positions)?
+        .None
+    } catch { e => .Some(e) }
+    r
+}
+
+priv fn gs_query_error(g: GridSort, positions: [math.Vec3], x: f32, z: f32, radius: f32, mut out: Vec<u32>) -> Option<GridSortError> {
+    let r: Option<GridSortError> = try {
+        let _ = g.query_radius(positions, x, z, radius, mut out)?
+        .None
+    } catch { e => .Some(e) }
+    r
+}
+
+priv fn gs_cell_range_error(g: GridSort, cell: u32) -> Option<GridSortError> {
+    let r: Option<GridSortError> = try {
+        let _ = g.cell_range(cell)?
+        .None
+    } catch { e => .Some(e) }
+    r
+}
+
+priv fn gs_with_buffers_error(cfg: GridSortConfig, move counts: Vec<u32>, move starts: Vec<u32>, move sorted: Vec<u32>) -> Option<GridSortError> {
+    let r: Option<GridSortError> = try {
+        let _ = GridSort.with_buffers(cfg, move counts, move starts, move sorted)?
+        .None
+    } catch { e => .Some(e) }
+    r
+}
+
+test "grid_sort: invalid configurations are refused" {
+    let base = gs_test_config(8u64)
+    assert gs_new_error(GridSortConfig { cell_size: 0.0f32, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { cell_size: -1.0f32, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { cell_size: std.f32.INFINITY, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { origin_x: std.f32.NAN, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { origin_z: std.f32.INFINITY, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { cols: 0u32, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { rows: 0u32, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { capacity: 0u64, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { capacity: 0x100000000u64, ..base }) == .Some(GridSortError.InvalidConfig)
+    assert gs_new_error(GridSortConfig { cols: 0xFFFFFFFFu32, rows: 2u32, ..base }) == .Some(GridSortError.InvalidConfig)
+    let g = GridSort.new(base)?
+    assert g.cell_count() == 16u64
+    assert g.capacity() == 8u64
+    assert g.cols() == 4u32
+    assert g.rows() == 4u32
+    assert g.cell_size() == 2.0f32
+    assert g.origin_x() == -4.0f32
+    assert g.origin_z() == -4.0f32
+    assert g.len() == 0u64
+    assert g.outside_count() == 0u64
+}
+
+test "grid_sort: with_buffers validates sizes and reuses the provided storage" {
+    let cfg = gs_test_config(64u64)
+    let cells = 16u64
+    let counts = Vec.filled<u32>(cells, 7u32)
+    let starts = Vec.filled<u32>(cells + 1u64, 9u32)
+    let sorted: Vec<u32> = Vec.with_capacity<u32>(4u64)
+    let g = GridSort.with_buffers(cfg, move counts, move starts, move sorted)?
+    assert g.cell_count() == cells
+    assert g.capacity() == 64u64
+    assert g.len() == 0u64
+    // The provided storage is zeroed and grown at construction.
+    let (a, b) = g.cell_range(0u32)?
+    assert a == 0u64 && b == 0u64
+    // A rebuild works on the provided buffers.
+    let r5 = GsRng { state: 5u64 }
+    let positions = gs_gen_positions(mut r5, 32u64)
+    let n = g.rebuild(positions.view_of())?
+    assert n > 0u64
+    assert g.len() == n
+    // Wrong buffer sizes are refused.
+    let bad_counts = Vec.filled<u32>(cells - 1u64, 0u32)
+    let ok_starts = Vec.filled<u32>(cells + 1u64, 0u32)
+    let ok_sorted: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let e1 = gs_with_buffers_error(cfg, move bad_counts, move ok_starts, move ok_sorted)
+    assert e1 == .Some(GridSortError.InvalidConfig)
+    let ok_counts = Vec.filled<u32>(cells, 0u32)
+    let bad_starts = Vec.filled<u32>(cells, 0u32)
+    let ok_sorted2: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let e2 = gs_with_buffers_error(cfg, move ok_counts, move bad_starts, move ok_sorted2)
+    assert e2 == .Some(GridSortError.InvalidConfig)
+}
+
+test "grid_sort: counting sort is stable within cells and ordered across cells" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(5u64)
+    positions.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    positions.push(math.Vec3.new(-1.0f32, 0.0f32, -3.0f32))
+    positions.push(math.Vec3.new(-3.0f32, 0.0f32, -1.0f32))
+    positions.push(math.Vec3.new(-3.5f32, 0.0f32, -3.5f32))
+    positions.push(math.Vec3.new(-2.5f32, 0.0f32, -3.5f32))
+    let n = g.rebuild(positions.view_of())?
+    assert n == 5u64
+    assert g.len() == 5u64
+    assert g.outside_count() == 0u64
+    // Cell 0 holds points 0, 3, 4 in input order; cell 1 holds 1; cell 4
+    // holds 2; cells are laid out in ascending cell order.
+    let s = g.sorted_indices()
+    assert s.len() == 5u64
+    assert s[0u64] == 0u32
+    assert s[1u64] == 3u32
+    assert s[2u64] == 4u32
+    assert s[3u64] == 1u32
+    assert s[4u64] == 2u32
+    let (a0, b0) = g.cell_range(0u32)?
+    assert a0 == 0u64 && b0 == 3u64
+    let (a1, b1) = g.cell_range(1u32)?
+    assert a1 == 3u64 && b1 == 4u64
+    let (a2, b2) = g.cell_range(2u32)?
+    assert a2 == 4u64 && b2 == 4u64
+    let (a4, b4) = g.cell_range(4u32)?
+    assert a4 == 4u64 && b4 == 5u64
+    // A radius query returns the same deterministic cell order.
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let added = g.query_radius(positions.view_of(), -3.0f32, -3.0f32, 10.0f32, mut out)?
+    assert added == 5u64
+    assert out[0u64] == 0u32
+    assert out[1u64] == 3u32
+    assert out[2u64] == 4u32
+    assert out[3u64] == 1u32
+    assert out[4u64] == 2u32
+}
+
+test "grid_sort: duplicate positions keep their input order" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(4u64)
+    for _ in 0..4u64 {
+        positions.push(math.Vec3.new(1.0f32, 0.0f32, 1.0f32))
+    }
+    let n = g.rebuild(positions.view_of())?
+    assert n == 4u64
+    let s = g.sorted_indices()
+    assert s[0u64] == 0u32
+    assert s[1u64] == 1u32
+    assert s[2u64] == 2u32
+    assert s[3u64] == 3u32
+    let (a, b) = g.cell_range(10u32)?
+    assert a == 0u64 && b == 4u64
+}
+
+test "grid_sort: cell borders are half-open and the far edge is outside" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    assert g.cell_of(-4.0f32, -4.0f32) == .Some(0u32)
+    assert g.cell_of(-2.0f32, -4.0f32) == .Some(1u32)
+    assert g.cell_of(0.0f32, 0.0f32) == .Some(10u32)
+    assert g.cell_of(2.0f32, 2.0f32) == .Some(15u32)
+    assert g.cell_of(3.999f32, 3.999f32) == .Some(15u32)
+    assert g.cell_of(4.0f32, 0.0f32) is .None
+    assert g.cell_of(0.0f32, 4.0f32) is .None
+    assert g.cell_of(-4.1f32, 0.0f32) is .None
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(4u64)
+    positions.push(math.Vec3.new(-2.0f32, 0.0f32, -4.0f32))
+    positions.push(math.Vec3.new(0.0f32, 0.0f32, -4.0f32))
+    positions.push(math.Vec3.new(4.0f32, 0.0f32, 0.0f32))
+    positions.push(math.Vec3.new(-4.0f32, 0.0f32, 4.0f32))
+    let n = g.rebuild(positions.view_of())?
+    assert n == 2u64
+    assert g.outside_count() == 2u64
+    let s = g.sorted_indices()
+    assert s[0u64] == 0u32
+    assert s[1u64] == 1u32
+    let (a1, b1) = g.cell_range(1u32)?
+    assert a1 == 0u64 && b1 == 1u64
+    let (a2, b2) = g.cell_range(2u32)?
+    assert a2 == 1u64 && b2 == 2u64
+}
+
+test "grid_sort: negative origins and coordinates sort into the right cells" {
+    let cfg = GridSortConfig { origin_x: -10.0f32, origin_z: -10.0f32, cell_size: 4.0f32, cols: 4u32, rows: 4u32, capacity: 8u64 }
+    let g = GridSort.new(cfg)?
+    assert g.cell_of(-10.0f32, -10.0f32) == .Some(0u32)
+    assert g.cell_of(-6.0f32, -6.0f32) == .Some(5u32)
+    assert g.cell_of(-9.9f32, -0.1f32) == .Some(8u32)
+    assert g.cell_of(5.9f32, 5.9f32) == .Some(15u32)
+    assert g.cell_of(-10.1f32, 0.0f32) is .None
+    assert g.cell_of(0.0f32, 6.0f32) is .None
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(4u64)
+    positions.push(math.Vec3.new(-8.0f32, 0.0f32, -8.0f32))
+    positions.push(math.Vec3.new(-4.0f32, 0.0f32, -8.0f32))
+    positions.push(math.Vec3.new(-8.0f32, 0.0f32, -4.0f32))
+    positions.push(math.Vec3.new(12.0f32, 0.0f32, 0.0f32))
+    let n = g.rebuild(positions.view_of())?
+    assert n == 3u64
+    assert g.outside_count() == 1u64
+    let s = g.sorted_indices()
+    assert s[0u64] == 0u32
+    assert s[1u64] == 1u32
+    assert s[2u64] == 2u32
+    let (a0, b0) = g.cell_range(0u32)?
+    assert a0 == 0u64 && b0 == 1u64
+    let (a1, b1) = g.cell_range(1u32)?
+    assert a1 == 1u64 && b1 == 2u64
+    let (a4, b4) = g.cell_range(4u32)?
+    assert a4 == 2u64 && b4 == 3u64
+}
+
+test "grid_sort: out-of-grid points are excluded and counted" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(5u64)
+    positions.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    positions.push(math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    positions.push(math.Vec3.new(0.0f32, 0.0f32, -10.0f32))
+    positions.push(math.Vec3.new(1.0f32, 0.0f32, 1.0f32))
+    positions.push(math.Vec3.new(-4.5f32, 0.0f32, 0.0f32))
+    let n = g.rebuild(positions.view_of())?
+    assert n == 2u64
+    assert g.len() == 2u64
+    assert g.outside_count() == 3u64
+    let s = g.sorted_indices()
+    assert s[0u64] == 0u32
+    assert s[1u64] == 3u32
+    let (a0, b0) = g.cell_range(0u32)?
+    assert a0 == 0u64 && b0 == 1u64
+    let (a10, b10) = g.cell_range(10u32)?
+    assert a10 == 1u64 && b10 == 2u64
+    // An empty cell has an empty range.
+    let (a5, b5) = g.cell_range(5u32)?
+    assert a5 == 1u64 && b5 == 1u64
+}
+
+test "grid_sort: an empty rebuild clears the grid" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let r11 = GsRng { state: 11u64 }
+    let positions = gs_gen_positions(mut r11, 16u64)
+    let n0 = g.rebuild(positions.view_of())?
+    assert n0 > 0u64
+    let empty: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(0u64)
+    let n = g.rebuild(empty.view_of())?
+    assert n == 0u64
+    assert g.len() == 0u64
+    assert g.outside_count() == 0u64
+    let (a, b) = g.cell_range(0u32)?
+    assert a == 0u64 && b == 0u64
+}
+
+test "grid_sort: a non-finite position fails and leaves the grid empty" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let r12 = GsRng { state: 12u64 }
+    let good = gs_gen_positions(mut r12, 16u64)
+    let n0 = g.rebuild(good.view_of())?
+    assert n0 > 0u64
+    let bad: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(2u64)
+    bad.push(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    bad.push(math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32))
+    let e1 = gs_rebuild_error(mut g, bad.view_of())
+    assert e1 == .Some(GridSortError.InvalidInput)
+    assert g.len() == 0u64
+    assert g.outside_count() == 0u64
+    let (a, b) = g.cell_range(0u32)?
+    assert a == 0u64 && b == 0u64
+    let bad2: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(1u64)
+    bad2.push(math.Vec3.new(std.f32.INFINITY, 0.0f32, 0.0f32))
+    let e2 = gs_rebuild_error(mut g, bad2.view_of())
+    assert e2 == .Some(GridSortError.InvalidInput)
+    assert g.len() == 0u64
+    // The grid is reusable after the failure.
+    let n1 = g.rebuild(good.view_of())?
+    assert n1 == n0
+}
+
+test "grid_sort: capacity full is explicit and leaves the grid empty" {
+    let g = GridSort.new(gs_test_config(3u64))?
+    let four: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(4u64)
+    four.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    four.push(math.Vec3.new(-1.0f32, 0.0f32, -3.0f32))
+    four.push(math.Vec3.new(-3.0f32, 0.0f32, -1.0f32))
+    four.push(math.Vec3.new(1.0f32, 0.0f32, 1.0f32))
+    let e = gs_rebuild_error(mut g, four.view_of())
+    assert e == .Some(GridSortError.CapacityFull)
+    assert g.len() == 0u64
+    assert g.outside_count() == 0u64
+    // Exactly capacity works.
+    let three: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(3u64)
+    three.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    three.push(math.Vec3.new(-1.0f32, 0.0f32, -3.0f32))
+    three.push(math.Vec3.new(1.0f32, 0.0f32, 1.0f32))
+    let n = g.rebuild(three.view_of())?
+    assert n == 3u64
+    // Out-of-grid points do not count against the capacity.
+    let mixed: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(8u64)
+    mixed.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    mixed.push(math.Vec3.new(-1.0f32, 0.0f32, -3.0f32))
+    mixed.push(math.Vec3.new(1.0f32, 0.0f32, 1.0f32))
+    for _ in 0..5u64 {
+        mixed.push(math.Vec3.new(10.0f32, 0.0f32, 10.0f32))
+    }
+    let n2 = g.rebuild(mixed.view_of())?
+    assert n2 == 3u64
+    assert g.outside_count() == 5u64
+}
+
+test "grid_sort: rebuilding after moving points re-sorts from clean bounds" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(4u64)
+    positions.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    positions.push(math.Vec3.new(-3.5f32, 0.0f32, -3.5f32))
+    positions.push(math.Vec3.new(-2.5f32, 0.0f32, -3.5f32))
+    positions.push(math.Vec3.new(-3.5f32, 0.0f32, -2.5f32))
+    let n1 = g.rebuild(positions.view_of())?
+    assert n1 == 4u64
+    let h1 = g.checksum()
+    let (a0, b0) = g.cell_range(0u32)?
+    assert a0 == 0u64 && b0 == 4u64
+    // Move every point to cell 15 and push one outside.
+    positions[0u64] = math.Vec3.new(3.0f32, 0.0f32, 3.0f32)
+    positions[1u64] = math.Vec3.new(3.5f32, 0.0f32, 3.5f32)
+    positions[2u64] = math.Vec3.new(2.5f32, 0.0f32, 3.5f32)
+    positions[3u64] = math.Vec3.new(9.0f32, 0.0f32, 9.0f32)
+    let n2 = g.rebuild(positions.view_of())?
+    assert n2 == 3u64
+    assert g.outside_count() == 1u64
+    assert g.checksum() != h1
+    // Cell 0 is empty again; cell 15 holds the moved points in input order.
+    let (c0, d0) = g.cell_range(0u32)?
+    assert c0 == 0u64 && d0 == 0u64
+    let (a15, b15) = g.cell_range(15u32)?
+    assert b15 - a15 == 3u64
+    let s = g.sorted_indices()
+    assert s[a15] == 0u32
+    assert s[a15 + 1u64] == 1u32
+    assert s[a15 + 2u64] == 2u32
+    // Rebuilding with fewer points shrinks the sorted buffer.
+    let fewer: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(2u64)
+    fewer.push(math.Vec3.new(3.0f32, 0.0f32, 3.0f32))
+    fewer.push(math.Vec3.new(-3.0f32, 0.0f32, -3.0f32))
+    let n3 = g.rebuild(fewer.view_of())?
+    assert n3 == 2u64
+    assert g.len() == 2u64
+    assert g.outside_count() == 0u64
+}
+
+test "grid_sort: same input gives identical offsets, order and checksum" {
+    let r42 = GsRng { state: 42u64 }
+    let positions = gs_gen_positions(mut r42, 200u64)
+    let g1 = GridSort.new(gs_test_config(256u64))?
+    let g2 = GridSort.new(gs_test_config(256u64))?
+    let n1 = g1.rebuild(positions.view_of())?
+    let n2 = g2.rebuild(positions.view_of())?
+    assert n1 == n2
+    assert g1.checksum() == g2.checksum()
+    // A second rebuild on the same grid is identical too.
+    let h1 = g1.checksum()
+    let n3 = g1.rebuild(positions.view_of())?
+    assert n3 == n1
+    assert g1.checksum() == h1
+    let s1 = g1.sorted_indices()
+    let s2 = g2.sorted_indices()
+    assert s1.len() == s2.len()
+    for i in 0..s1.len() {
+        assert s1[i] == s2[i]
+    }
+}
+
+test "grid_sort: query_radius matches a naive reference on seeded cases" {
+    let r7 = GsRng { state: 7u64 }
+    let positions = gs_gen_positions(mut r7, 300u64)
+    let g = GridSort.new(gs_test_config(512u64))?
+    let n = g.rebuild(positions.view_of())?
+    assert n > 0u64
+    assert g.outside_count() > 0u64
+    let out_grid: Vec<u32> = Vec.with_capacity<u32>(512u64)
+    let out_naive: Vec<u32> = Vec.with_capacity<u32>(512u64)
+    let q = 0u64
+    while q < 200u64 {
+        let qx = gs_rng_range(mut r7, -7.0f32, 7.0f32)
+        let qz = gs_rng_range(mut r7, -7.0f32, 7.0f32)
+        let r = gs_rng_range(mut r7, 0.0f32, 6.0f32)
+        out_grid.clear()
+        out_naive.clear()
+        let added = g.query_radius(positions.view_of(), qx, qz, r, mut out_grid)?
+        assert out_grid.len() == added
+        // Naive reference: every in-grid point within the exact distance.
+        let r2 = r * r
+        let i = 0u64
+        while i < positions.len() {
+            let p = positions[i]
+            if g.cell_of(p.x, p.z) is .Some(_) {
+                let dx = p.x - qx
+                let dz = p.z - qz
+                if dx * dx + dz * dz <= r2 { out_naive.push(i.to_u32()) }
+            }
+            i += 1u64
+        }
+        assert added == out_naive.len()
+        let a = out_grid.clone()
+        let b = out_naive.clone()
+        a.sort()
+        b.sort()
+        assert a.len() == b.len()
+        for k in 0..a.len() {
+            assert a[k] == b[k]
+        }
+        q += 1u64
+    }
+}
+
+test "grid_sort: radius queries refuse invalid input" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(1u64)
+    positions.push(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let _ = g.rebuild(positions.view_of())?
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let e1 = gs_query_error(g, positions.view_of(), std.f32.INFINITY, 0.0f32, 1.0f32, mut out)
+    assert e1 == .Some(GridSortError.InvalidInput)
+    let e2 = gs_query_error(g, positions.view_of(), 0.0f32, std.f32.NAN, 1.0f32, mut out)
+    assert e2 == .Some(GridSortError.InvalidInput)
+    let e3 = gs_query_error(g, positions.view_of(), 0.0f32, 0.0f32, -1.0f32, mut out)
+    assert e3 == .Some(GridSortError.InvalidInput)
+    let e4 = gs_query_error(g, positions.view_of(), 0.0f32, 0.0f32, std.f32.INFINITY, mut out)
+    assert e4 == .Some(GridSortError.InvalidInput)
+}
+
+test "grid_sort: nearest returns the closest point and ties keep the lowest index" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(3u64)
+    positions.push(math.Vec3.new(0.5f32, 0.0f32, 0.5f32))
+    positions.push(math.Vec3.new(1.5f32, 0.0f32, 0.5f32))
+    positions.push(math.Vec3.new(-1.5f32, 0.0f32, 0.5f32))
+    let n = g.rebuild(positions.view_of())?
+    assert n == 3u64
+    assert g.nearest(positions.view_of(), 0.5f32, 0.5f32, 10.0f32)? == .Some(0u32)
+    // Exact tie between points 0 and 1: the lowest index wins.
+    assert g.nearest(positions.view_of(), 1.0f32, 0.5f32, 10.0f32)? == .Some(0u32)
+    // Nothing within max_dist.
+    assert g.nearest(positions.view_of(), 3.5f32, 3.5f32, 1.0f32)? is .None
+    // A zero radius still matches an exact position.
+    assert g.nearest(positions.view_of(), 0.5f32, 0.5f32, 0.0f32)? == .Some(0u32)
+    // The radius boundary is inclusive: point 1 is exactly 1.0 away.
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let added = g.query_radius(positions.view_of(), 0.5f32, 0.5f32, 1.0f32, mut out)?
+    assert added == 2u64
+    let a = out.clone()
+    a.sort()
+    assert a[0u64] == 0u32
+    assert a[1u64] == 1u32
+}
+
+test "grid_sort: cell_range refuses cells outside the grid" {
+    let g = GridSort.new(gs_test_config(8u64))?
+    let e = gs_cell_range_error(g, 16u32)
+    assert e == .Some(GridSortError.InvalidInput)
+    let (a, b) = g.cell_range(15u32)?
+    assert a == 0u64 && b == 0u64
+}
+
+test "grid_sort: rebuild_2d and the 2D queries read Vec2 as world x/z" {
+    let g3 = GridSort.new(gs_test_config(8u64))?
+    let g2 = GridSort.new(gs_test_config(8u64))?
+    let p3: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(6u64)
+    p3.push(math.Vec3.new(0.5f32, 7.0f32, 0.5f32))
+    p3.push(math.Vec3.new(1.5f32, 7.0f32, 0.5f32))
+    p3.push(math.Vec3.new(-1.5f32, 7.0f32, 0.5f32))
+    p3.push(math.Vec3.new(3.0f32, 7.0f32, 3.0f32))
+    p3.push(math.Vec3.new(-3.5f32, 7.0f32, -3.5f32))
+    p3.push(math.Vec3.new(10.0f32, 7.0f32, 0.0f32))
+    let p2: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>(6u64)
+    p2.push(math.Vec2.new(0.5f32, 0.5f32))
+    p2.push(math.Vec2.new(1.5f32, 0.5f32))
+    p2.push(math.Vec2.new(-1.5f32, 0.5f32))
+    p2.push(math.Vec2.new(3.0f32, 3.0f32))
+    p2.push(math.Vec2.new(-3.5f32, -3.5f32))
+    p2.push(math.Vec2.new(10.0f32, 0.0f32))
+    let n3 = g3.rebuild(p3.view_of())?
+    let n2 = g2.rebuild_2d(p2.view_of())?
+    assert n3 == n2
+    assert n3 == 5u64
+    assert g3.outside_count() == g2.outside_count()
+    assert g3.checksum() == g2.checksum()
+    let out3: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let out2: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let a = g3.query_radius(p3.view_of(), 0.0f32, 0.0f32, 3.0f32, mut out3)?
+    let b = g2.query_radius_2d(p2.view_of(), 0.0f32, 0.0f32, 3.0f32, mut out2)?
+    assert a == b
+    let sa = out3.clone()
+    let sb = out2.clone()
+    sa.sort()
+    sb.sort()
+    for k in 0..sa.len() {
+        assert sa[k] == sb[k]
+    }
+    let m3 = g3.nearest(p3.view_of(), 0.0f32, 0.0f32, 5.0f32)?
+    let m2 = g2.nearest_2d(p2.view_of(), 0.0f32, 0.0f32, 5.0f32)?
+    assert m3 == m2
+    assert m3 == .Some(0u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gs_zero_alloc_round(mut g: GridSort, positions: [math.Vec3], mut out: Vec<u32>) -> u64 fails { GridSortError } {
+    let n = g.rebuild(positions)?
+    let _q = g.query_radius(positions, 0.0f32, 0.0f32, 3.0f32, mut out)?
+    let _m = g.nearest(positions, 0.0f32, 0.0f32, 3.0f32)?
+    let _h = g.checksum()
+    n
+}
+
+test "grid_sort: rebuild and queries allocate zero heap when capacity is reserved" {
+    let r99 = GsRng { state: 99u64 }
+    let positions = gs_gen_positions(mut r99, 128u64)
+    let g = GridSort.new(gs_test_config(256u64))?
+    let out: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let n1 = gs_zero_alloc_round(mut g, positions.view_of(), mut out)?
+    out.clear()
+    let n2 = gs_zero_alloc_round(mut g, positions.view_of(), mut out)?
+    assert n1 == n2
+    assert n1 > 0u64
+}
