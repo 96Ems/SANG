@@ -58,6 +58,10 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.
+- **Deterministic parallel tasks** (package `sang.core.tasks`): explicit
+  chunk tickets, caller-owned buffers, dynamic work-stealing tickets over
+  `std.tasks`, and ordered bit-identical reductions for bounded CPU passes.
+  See [Deterministic parallel tasks](#deterministic-parallel-tasks).
 
 ### Rigid-body physics
 
@@ -73,6 +77,14 @@ with layer/mask/sensor filters) lives in the companion
 `sang_physics.queries` package: [docs/api/physics-queries.md](docs/api/physics-queries.md),
 parity-checked against `sang.collision`/`sang.solids` by
 `examples/physics_queries`.
+
+A dense-grid neighborhood index lives in `sang_physics` itself
+(`grid_sort.blood`): a stable counting sort rebuilt from positions --
+per-cell counts, prefix offsets, stable index placement -- with cell
+iteration, radius queries and nearest-point lookup, and zero-allocation
+rebuilds when the capacity is reserved. Full API:
+[docs/api/grid-sort.md](docs/api/grid-sort.md), proven against a naive
+reference by `examples/grid_sort`.
 
 Captures from a small private test game built on the public API only —
 ballistics against stacks, pins and breakable plates:
@@ -121,6 +133,46 @@ env -u LD_LIBRARY_PATH ./out/move_probe --json
 ./scripts/blood test --release sang.move.controller --show-output
 ./scripts/blood test --release move_probe --show-output
 ```
+
+### Deterministic parallel tasks
+
+The optional `sang.core.tasks` package (folder `sang/core/tasks/`,
+namespace `sang.core.tasks`, `caps: []`, no FFI/GPU/UI dependency) splits a
+bounded CPU pass into explicit contiguous tickets `(lo, len)`, claims them
+dynamically through the `std.tasks` work-stealing combinators, and places
+results in ticket order. `parallel_chunks` and `par_reduce` take an explicit
+worker budget (1..64), `parallel_chunks_into` fills a caller-owned buffer
+with zero allocation in the package, and `par_map` maps with dynamic
+`chunk_len` tiles. `par_reduce` combines ticket partials sequentially in
+ticket order, so its result is bit-for-bit identical to the sequential
+reference `reduce_seq` for every worker count and repeat. Full reference:
+[docs/api/tasks.md](docs/api/tasks.md).
+
+```blood
+let plan = sang.core.tasks.chunk_plan(n, 4096u64)?
+let sum = sang.core.tasks.par_reduce<f32>(n, 4096u64, 4u64, 0.0f32,
+    |ticket: u64| -> f32 { chunk_sum(items, sang.core.tasks.chunk_of(plan, ticket)) },
+    |a: f32, b: f32| -> f32 { a + b })?
+```
+
+`examples/tasks_probe` runs the bounded proof (1 000 000 elements), compares
+sequential against 1, 2 and 4 workers, checks `par_map` bit parity and hash
+equality, and reports p50/p95 ns with the machine load average:
+
+```sh
+./scripts/blood build tasks_probe.main --release -o out/tasks_probe
+env -u LD_LIBRARY_PATH ./out/tasks_probe --json
+env -u LD_LIBRARY_PATH ./out/tasks_probe --deterministic --json
+./scripts/blood test --release sang.core.tasks --show-output
+./scripts/blood test --release tasks_probe --show-output
+```
+
+Limits: callbacks cannot capture another closure in Blood 0.0.25, so per-ticket
+work is written inline or calls a named helper; a `Tasks.Deterministic` test
+cannot run in `--release` (VM-fiber-only in the test runner), so the
+deterministic scheduler is checked with `tasks_probe --deterministic`; small
+inputs can be slower than the sequential path, and chunked float sums are
+ordered by ticket rather than a naive left fold.
 
 ### Rendering
 - **GPU 3D pass** (`gpu.blood`, `gpu_frame.blood`): real 3D on the host's
@@ -275,6 +327,25 @@ are real memory costs.
   edit, render and export a scene, or create a project. Every answer exists as
   JSON. The checks find floating objects, halos without a lamp and more, and
   give the cause and the fix.
+- **Visual scene editor** (`editor/`, package `sang_editor`,
+  [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
+  shared 3D scene render path (3D viewport, object list, inspector, ambient
+  and light controls, thumbnail model palette, persistent scene notes,
+  clickable `scene_check` findings). Select in the list or the viewport,
+  click-drag to move, wheel to rotate (+ Shift height, Ctrl/Primary scale),
+  edit light colour/intensity/range/shadow and ambient exposure/colour with
+  immediate viewport updates, add models from rendered previews, write notes
+  saved with the scene (readable and resolvable from `sang scene notes` /
+  `sang scene note`), snap, undo/redo, preview, save, reload on external
+  changes with conflict detection, export a standalone folder. Every edit is
+  a `SceneOp` on `SceneHistory`, and the same action sequence as `sang scene
+  edit` writes the same bytes. Its **message box**
+  ([docs/api/editor-messages.md](docs/api/editor-messages.md)) sends a
+  natural-language request to a user-configured local command (no key, no
+  network, nothing runs before the explicit Send click); the command edits a
+  candidate copy, the editor shows a coloured before/after line diff, and the
+  original file changes only after Accept. Dialogue over ACP is planned for a
+  later batch; the configurable-free Notes mode works today.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -375,6 +446,64 @@ See [examples/README.md](examples/README.md) for the command list and what
 the scene test checks, and [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
 for a complete guide from empty directory to animated model.
 
+## Visual scene editor
+
+![SANG editor: street scene viewport with object list, inspector, model library and findings](docs/images/editor-main.png)
+
+The editor is the `editor/` program package (binary `out/sang-editor`,
+package `sang_editor`). It shares the scene file, the reversible
+`SceneOp`/`SceneHistory` operations and the SANG scene render path with the
+CLI; the viewport draws the scene with the same `sang.scene_render_*` path
+and the opaque UI panels sit over it via the ui host pre-pass.
+
+```sh
+# build once
+./scripts/blood build sang_editor.main --release -o out/sang-editor
+
+# windowed editor on a working copy of the street scene
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene
+
+# deterministic offscreen capture with the same UI and 3D pass
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor.png --demo main
+
+# message box: the command receives SANG_EDITOR_SCENE (candidate copy),
+# SANG_EDITOR_REQUEST and SANG_EDITOR_ORIGINAL; Accept saves its result
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --command "sh editor/fixtures/fake_agent.sh" --demo messages --headless \
+  --shot out/editor-messages.png
+
+# persistent notes panel, live light/ambient edits, and deterministic mouse demo frames
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-notes.png --demo notes
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-lights.png --demo lights
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
+```
+
+Notes are ordinary format 1 `note` blocks in the scene file, linked to an
+object, a position and an optional cinematic instant; read or resolve them
+from a terminal with `sang scene notes <scene>` and `sang scene note resolve
+<scene> <id>`. The viewport supports click-drag XZ movement, wheel rotation,
+Shift+wheel height and Ctrl/Primary+wheel scale, all undoable; the light
+inspector and ambient controls update the shared render path immediately; the
+model palette shows rendered thumbnails. The message box sends nothing until
+the explicit **Send** button; a command failure, timeout, empty change or
+invalid candidate is reported without touching the scene. **Cancel** discards
+a proposal; **Accept** installs it as one undoable history step and saves the
+canonical scene. An empty command disables the box with an explanation.
+Dialogue over ACP is planned for a second batch and is not implemented in v0.
+`editor/editor_tests.blood` checks the model/messages/diff logic, notes and
+CLI round trip, mouse/wheel/modifiers edits, thumbnail pixels and upload ids,
+light/ambient edits, the fake-agent flow (cancelled and accepted), byte for
+byte equivalence with `out/sang scene edit`, reload/conflict, export and
+reproducible headless captures. The captures are
+`docs/images/editor-main.png`, `docs/images/editor-messages.png`,
+`docs/images/editor-edited.png`, `docs/images/editor-notes.png`,
+`docs/images/editor-lights.png` and `docs/images/editor-mouse.gif`; the
+interface is laid out for 1280x720 and 960x540.
+
 ## Prerequisites
 
 On both systems: **Blood** 0.0.26 (pre-alpha), **wgpu-native** 29.0.1.1, and
@@ -448,11 +577,23 @@ Known limits:
 
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
+- Editor v0 is a desktop editor validated on the Linux reference platform with
+  the scene camera (no cinematic timeline editing, material/puddle authoring,
+  multi-object selection or multi-window workspace yet; ACP dialogue is planned
+  for a second batch). The message command runs synchronously on the UI
+  thread with a timeout; the editor has no network access and stores no keys.
+  Scenes whose relative model paths leave the working copy layout still open,
+  with missing-model findings reported by `scene_check`.
 - Windows is young: see the platforms above for what is not proven.
 - The physics built into `sang` is visual only (debris, corpses). Real rigid
   bodies live in the optional [sang_physics](docs/api/physics3d.md) package
   (`Rigid-body physics` above): no joints yet, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
+- The dense grid counting sort (`sang_physics` `grid_sort.blood`) is an XZ
+  neighborhood index for many mobile points: fixed capacity chosen at
+  construction, positions projected on the XZ plane, out-of-grid points
+  excluded and counted. It complements the BVH broadphase; it is not a
+  contact broadphase.
 - Normal maps are sampled on the textured model path only. The merged R1
   path, cutout passes and staged resource loader do not carry them yet;
   other texture maps remain unsupported.
@@ -463,6 +604,7 @@ Known limits:
   clipped refraction, and environment-map fallback. The view is orthographic,
   one planar level is shared per frame, and disocclusion remains screen-space;
   see [the water API and limits](docs/api/water.md).
+- Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.25 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
 - The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
@@ -477,8 +619,9 @@ Known limits:
 
 ```
 sang/          the library package (namespace sang, no entry point)
+sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
 sang/move/controller/  optional movement controller package (sang.move.controller)
-sang_physics/  optional rigid-body package (namespace sang_physics)
+sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
 examples/      example programs and proofs (examples/README.md)

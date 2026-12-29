@@ -1,0 +1,279 @@
+namespace sang_editor
+
+// ============================================================================
+// sang_editor::thumbs — small CPU-rendered model previews for the editor
+// palette. Uses the existing SANG GLB loader plus the software triangle
+// rasterizer (sang::glb_render) so thumbnails need no extra GPU pass; the
+// result is uploaded once as a ui.ImageId and drawn with ui.View.image.
+// ============================================================================
+
+pub const EDITOR_THUMB_SIZE: u64 = 64u64
+pub const EDITOR_THUMB_MAX_BYTES: u64 = 33_554_432u64
+
+fn editor_thumb_bg_r() -> f32 { 0.055f32 }
+fn editor_thumb_bg_g() -> f32 { 0.063f32 }
+fn editor_thumb_bg_b() -> f32 { 0.082f32 }
+
+fn editor_thumb_placeholder_pixels(size: u64) -> Vec<u8> {
+    let s = if size < 16u64 { 16u64 } else { size }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s * s * 4u64)
+    let sf = s.to_f32()
+    let c = (sf - 1.0f32) * 0.5f32
+    for y in 0..s {
+        for x in 0..s {
+            let xf = x.to_f32()
+            let yf = y.to_f32()
+            let r = 0.050f32 + 0.020f32 * (yf / sf)
+            let g = 0.058f32 + 0.022f32 * (yf / sf)
+            let b = 0.076f32 + 0.028f32 * (yf / sf)
+            let edge = x < 2u64 || y < 2u64 || x + 2u64 >= s || y + 2u64 >= s
+            if edge { r = 0.14f32; g = 0.15f32; b = 0.19f32 }
+            let dx = xf - c
+            let dy = yf - c
+            let in_box = std.f32.abs(dx) < sf * 0.22f32 && std.f32.abs(dy) < sf * 0.22f32
+            let box_edge = in_box && (std.f32.abs(std.f32.abs(dx) - sf * 0.22f32) < 1.6f32 || std.f32.abs(std.f32.abs(dy) - sf * 0.22f32) < 1.6f32)
+            if box_edge { r = 0.45f32; g = 0.48f32; b = 0.55f32 }
+            let diag = std.f32.abs(std.f32.abs(dx) - std.f32.abs(dy)) < 1.4f32 && std.f32.abs(dx) < sf * 0.3f32 && std.f32.abs(dy) < sf * 0.3f32 && !in_box
+            if diag { r = 0.34f32; g = 0.37f32; b = 0.43f32 }
+            out.push((std.num.clamp<f32>(r, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            out.push((std.num.clamp<f32>(g, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            out.push((std.num.clamp<f32>(b, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+fn editor_thumb_rgb_to_rgba(rgb: Vec<u8>) -> Vec<u8> {
+    let n = rgb.len() / 3u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0..n {
+        out.push(rgb[i * 3u64])
+        out.push(rgb[i * 3u64 + 1u64])
+        out.push(rgb[i * 3u64 + 2u64])
+        out.push(255u8)
+    }
+    out
+}
+
+fn editor_thumb_camera(lo: math.Vec3, hi: math.Vec3) -> sang.OrthoCamera {
+    let center = lo.add(hi).scale(0.5f32)
+    let dx = hi.x - lo.x
+    let dy = hi.y - lo.y
+    let dz = hi.z - lo.z
+    let extent = std.num.max<f32>(dx, std.num.max<f32>(dy, dz))
+    let e = if extent > 0.0001f32 { extent } else { 1.0f32 }
+    let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero()
+    sang.ortho_camera(
+        center.add(dir.scale(e * 3.0f32)),
+        center,
+        math.Vec3.Y,
+        e * 0.82f32,
+        e * 0.01f32,
+        e * 100.0f32,
+    )
+}
+
+fn editor_thumb_static_rgb(file: sang.GlbFile, size: u64) -> Option<Vec<u8>> {
+    let scene_res: Result<sang.GlbStaticScene, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_load_scene(file)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let scene = match move scene_res {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    if scene.triangle_count == 0u64 || scene.primitives.len() == 0u64 { return Option.None }
+    let bounds_res: Result<(math.Vec3, math.Vec3), sang.GlbError> = try {
+        Result.Ok { value: sang.glb_scene_bounds(scene.clone())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let bounds = match move bounds_res {
+        .Ok(b) => b,
+        .Err(_) => return Option.None,
+    }
+    let cam = editor_thumb_camera(bounds.0, bounds.1)
+    let sf = size.to_f32()
+    let tris = sang.glb_scene_triangles_ortho(scene, cam, sf, sf, sang.ModelTransform {}, true)
+    if tris.len() == 0u64 { return Option.None }
+    let rgb = sang.rasterize_triangles_rgb(tris, size, size, editor_thumb_bg_r(), editor_thumb_bg_g(), editor_thumb_bg_b())
+    Option.Some { value: rgb }
+}
+
+fn editor_thumb_rigged_rgb(file: sang.GlbFile, size: u64) -> Option<Vec<u8>> {
+    let scene_res: Result<sang.GlbRiggedScene, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_load_rigged_scene(file)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let scene = match move scene_res {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    if scene.triangle_count == 0u64 || scene.primitives.len() == 0u64 { return Option.None }
+    let poses: Vec<sang.GlbPose> = []
+    let bind_res: Result<sang.GlbPose, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_rigged_scene_bind_pose(scene.clone())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match move bind_res {
+        .Ok(p) => poses.push(move p),
+        .Err(_) => {},
+    }
+    let clips = sang.glb_rigged_scene_clips(scene.clone())
+    if clips.len() > 0u64 {
+        let clip_res: Result<sang.GlbPose, sang.GlbError> = try {
+            Result.Ok { value: sang.glb_rigged_scene_pose_clip_at(scene.clone(), 0u64, 0.0f32)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match move clip_res {
+            .Ok(p) => poses.push(move p),
+            .Err(_) => {},
+        }
+    }
+    for pose in poses {
+        let skinned_res: Result<sang.GlbSkinnedRiggedScene, sang.GlbError> = try {
+            Result.Ok { value: sang.glb_rigged_scene_skin(scene, pose)? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let skinned = match move skinned_res {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        let bounds_res: Result<(math.Vec3, math.Vec3), sang.GlbError> = try {
+            Result.Ok { value: sang.glb_skinned_rigged_scene_bounds(skinned.clone())? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        let bounds = match move bounds_res {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let cam = editor_thumb_camera(bounds.0, bounds.1)
+        let sf = size.to_f32()
+        let tris = sang.glb_rigged_scene_triangles_ortho(skinned, cam, sf, sf, sang.ModelTransform {}, true)
+        if tris.len() > 0u64 {
+            return Option.Some { value: sang.rasterize_triangles_rgb(tris, size, size, editor_thumb_bg_r(), editor_thumb_bg_g(), editor_thumb_bg_b()) }
+        }
+    }
+    Option.None
+}
+
+fn editor_thumb_model_rgb(file: sang.GlbFile, size: u64) -> Option<Vec<u8>> {
+    let model_res: Result<sang.GlbModel, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_load_model(file)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let model = match move model_res {
+        .Ok(m) => m,
+        .Err(_) => return Option.None,
+    }
+    let pose_res: Result<sang.GlbPose, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_bind_pose(model.clone())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let pose = match move pose_res {
+        .Ok(p) => p,
+        .Err(_) => return Option.None,
+    }
+    let skin_res: Result<sang.GlbSkinned, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_skin(model, pose)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let skinned = match move skin_res {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    if skinned.vertex_count == 0u64 || skinned.triangle_count == 0u64 { return Option.None }
+    let lo = skinned.positions[0u64]
+    let hi = skinned.positions[0u64]
+    for i in 1..skinned.vertex_count {
+        let p = skinned.positions[i]
+        lo = math.Vec3.new(
+            std.num.min<f32>(lo.x, p.x),
+            std.num.min<f32>(lo.y, p.y),
+            std.num.min<f32>(lo.z, p.z),
+        )
+        hi = math.Vec3.new(
+            std.num.max<f32>(hi.x, p.x),
+            std.num.max<f32>(hi.y, p.y),
+            std.num.max<f32>(hi.z, p.z),
+        )
+    }
+    let cam = editor_thumb_camera(lo, hi)
+    let sf = size.to_f32()
+    let tris = sang.glb_triangles_ortho(skinned, cam, sf, sf, sang.ModelTransform {})
+    if tris.len() == 0u64 { return Option.None }
+    Option.Some { value: sang.rasterize_triangles_rgb(tris, size, size, editor_thumb_bg_r(), editor_thumb_bg_g(), editor_thumb_bg_b()) }
+}
+
+pub struct EditorThumbnail {
+    pub pixels: Vec<u8>
+    pub ok: bool
+}
+
+/// Renders one model thumbnail as RGBA pixels (size * size * 4). Never fails:
+/// unreadable, oversized or unsupported files get a deterministic placeholder
+/// with ok = false. Handles static, rigged and single skinned GLB models.
+pub fn editor_thumbnail_render(path: str, size_in: u64) -> EditorThumbnail needs { std.sys.Fs } {
+    let size = std.num.max<u64>(16u64, std.num.min<u64>(256u64, size_in))
+    if path.is_empty() { return EditorThumbnail { pixels: editor_thumb_placeholder_pixels(size), ok: false } }
+    let bytes_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.read(path.clone())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return EditorThumbnail { pixels: editor_thumb_placeholder_pixels(size), ok: false },
+    }
+    if bytes.len() < 20u64 || bytes.len() > EDITOR_THUMB_MAX_BYTES {
+        return EditorThumbnail { pixels: editor_thumb_placeholder_pixels(size), ok: false }
+    }
+    let file_res: Result<sang.GlbFile, sang.GlbError> = try {
+        Result.Ok { value: sang.glb_parse(move bytes)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let file = match move file_res {
+        .Ok(f) => f,
+        .Err(_) => return EditorThumbnail { pixels: editor_thumb_placeholder_pixels(size), ok: false },
+    }
+    let stat = editor_thumb_static_rgb(file.clone(), size)
+    if stat is .Some {
+        let rgb = match stat { .Some(v) => v, .None => Vec.with_capacity<u8>(0u64) }
+        return EditorThumbnail { pixels: editor_thumb_rgb_to_rgba(rgb), ok: true }
+    }
+    let rig = editor_thumb_rigged_rgb(file.clone(), size)
+    if rig is .Some {
+        let rgb = match rig { .Some(v) => v, .None => Vec.with_capacity<u8>(0u64) }
+        return EditorThumbnail { pixels: editor_thumb_rgb_to_rgba(rgb), ok: true }
+    }
+    let mdl = editor_thumb_model_rgb(file, size)
+    if mdl is .Some {
+        let rgb = match mdl { .Some(v) => v, .None => Vec.with_capacity<u8>(0u64) }
+        return EditorThumbnail { pixels: editor_thumb_rgb_to_rgba(rgb), ok: true }
+    }
+    EditorThumbnail { pixels: editor_thumb_placeholder_pixels(size), ok: false }
+}
+
+pub fn editor_thumbnail_placeholder(size: u64) -> Vec<u8> {
+    editor_thumb_placeholder_pixels(size)
+}
+
+/// Renders a thumbnail for one model-library item; base_dir is the scene folder.
+pub fn editor_thumbnail_for_item(item: EditorModelItem, base_dir: str, size: u64) -> EditorThumbnail needs { std.sys.Fs } {
+    if item.path_rel.is_empty() {
+        return EditorThumbnail { pixels: editor_thumb_placeholder_pixels(size), ok: false }
+    }
+    let path = sang.scene_resolve_path(base_dir, item.path_rel.clone())
+    editor_thumbnail_render(path, size)
+}

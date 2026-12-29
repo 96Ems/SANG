@@ -14,11 +14,50 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`spatial`](spatial/) | Spatial audio occlusion, bus filters and reverb with synthetic sounds. |
 | [`physics`](physics/) | Visual limb IK, body contact and weapon contact on a rigged character. |
 | [`physics_queries`](physics_queries/) | Parity of `sang_physics.queries` against `sang.collision`/`sang.solids`: 1 000 seeded cases (ray, sweep, overlap, heightfield) and fixed edge cases; human and `--json` report, exit codes 0/4/2/1. |
+| [`tasks_probe`](tasks_probe/) | Deterministic parallel tasks (`sang.core.tasks`): 1 000 000-element kernel sum and map, sequential vs 1/2/4 workers, bit/hash parity, p50/p95 ns and machine load; human and `--json` report, `--deterministic`, exit codes 0/4/2/1. |
 | [`weapon_proof`](weapon_proof/) | Weapon contact board and orthographic depth occlusion proof. |
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
 | [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. |
 | [`move_probe`](move_probe/) | Movement controller probe: scripted capsule course (stairs, platform, ramp, wall, bypass, jump, rest) with proof chain, zero-penetration check, deterministic repetition; human and --json report, exit codes 0/4/2/1. |
+| [`grid_sort`](grid_sort/) | Dense grid counting sort proof: 30 000 seeded points sorted into a dense XZ grid, 2 000 seeded radius/nearest cases against a naive reference (0 deviations), two identical runs (same hash), rebuild/query timings over several passes; human report, `--json`, exit codes 0/4/2/1. |
+
+## tasks_probe
+
+`examples/tasks_probe` is a headless proof of the deterministic parallel task
+package `sang.core.tasks` (docs/api/tasks.md). It builds a deterministic
+1 000 000-element input, maps a trigonometric kernel with `par_map` and sums
+it with `par_reduce` (chunked ordered reduction) against the sequential
+`reduce_seq` reference under 1, 2 and 4 workers. It checks `par_map` output
+bit parity and hash equality, `par_reduce` sum bits across worker counts and
+repeats, and reports p50/p95 ns over `--repeats` with the machine load
+average.
+
+```sh
+./scripts/blood build tasks_probe.main --release -o out/tasks_probe
+env -u LD_LIBRARY_PATH ./out/tasks_probe --json
+env -u LD_LIBRARY_PATH ./out/tasks_probe --deterministic --json
+./scripts/blood test --release tasks_probe --show-output
+```
+
+Flags: `--n N` (default 1 000 000), `--chunk C` (default 8192),
+`--repeats R` (default 5), `--json`, `--deterministic`, `--help`. Exit
+codes: 0 all checks pass, 4 a parity check failed, 2 usage error, 1 task
+error.
+
+Sample release run on the 4-core reference machine while other builds were
+running (load average reported in the report: 8.18-8.24), default 1 000 000
+elements, chunk 8192 (123 tickets), 5 repetitions: sum bits `1225387356`
+identical for sequential, 1, 2 and 4 workers; `par_map` bit-equal and hash
+`5370125282957598641` equal to sequential; p50/p95 sequential
+25.65/28.68 ms, 1 worker 24.21/28.84 ms, 2 workers 20.98/25.23 ms, 4 workers
+12.78/15.45 ms (another run under the same load gave 4 workers
+17.23/20.03 ms, so timings move with machine load). The `--deterministic`
+run has `tasks_width: 1` and the same bits and hash. Two runs give the same
+non-timing fields. The example prints the load average and states its limits:
+no speedup promise on small inputs (an 8 192-element run was slower than
+sequential: 258 us for 4 workers vs 160 us sequential), and chunked float
+sums are ordered by chunk, not a naive left fold.
 
 ## water
 

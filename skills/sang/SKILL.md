@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/movement/controller/proofs/replay/bot/physics queries in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -504,6 +504,69 @@ emissive-material surface within 2 m (`halo_without_source`). `examples/street`
 and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
 renders the same static frame as the CLI (byte-identical PNG).
 
+## Visual scene editor and message box
+
+The visual editor is the workspace program package `sang_editor` in `editor/`
+(binary `out/sang-editor`): `ui.Window` `SurfaceMode.Standard` for a real
+window, or `--headless --shot <png>` for the same UI + 3D path offscreen. It
+uses the scene file as the single source of truth and every mutation is a
+`sang.SceneOp` on `sang.SceneHistory`. See `docs/api/editor.md` and
+`docs/api/editor-messages.md`.
+
+```sh
+./scripts/blood build sang_editor.main --release -o out/sang-editor
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --command "sh editor/fixtures/fake_agent.sh" --demo messages --headless \
+  --shot editor-messages.png
+# persistent notes and live lighting captures
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-notes.png --demo notes
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-lights.png --demo lights
+# deterministic mouse demo frames (pointer drag, wheel rotate, Shift/Ctrl wheel)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
+```
+
+- Selecting in the object list or the 3D viewport, arrow keys/Nudge buttons,
+  click-drag on XZ (4 px threshold, one `MoveTo` on release, Cancel restores),
+  mouse wheel yaw rotation by `snap_angle`, Shift+wheel height by `snap_pos`,
+  Ctrl/Primary+wheel scale by 0.25, rotate/scale buttons, duplicate/delete,
+  thumbnail model-palette add, add light, light colour/intensity/range/shadow
+  inspector fields, ambient exposure/colour/intensity/clear fields
+  (`SceneOp.SetBlockProperty`), snap toggle, preview, undo/redo and save all
+  go through `SceneOp`.
+- Notes are persistent format 1 `note` blocks saved with the scene and edited
+  through the always-available Notes panel (target from selection, position,
+  optional cinematic time, Resolve/Reopen/Delete). Agents read and resolve the
+  same blocks with `sang scene notes <scene> [--json]` and `sang scene note
+  resolve|reopen <scene> <id>`; a missing target is the soft
+  `note_target_missing` finding.
+- The palette shows 64x64 thumbnails rendered from the real GLB files (static,
+  rigged and skinned paths) on a dark placeholder; upload once via
+  `ui.Window.upload_image` and draw with `ui.View.image`.
+- `scene_check` findings are listed and clickable (select their target). A
+  change of the scene file on disk reloads only when there are no unsaved local
+  edits; otherwise the status bar reports a conflict without losing edits.
+- Export writes a standalone folder (`scene.scene`, `models/`, `licenses/`)
+  and refuses a non-empty target.
+- The message box is opt-in: `--command <cmd>` or `SANG_EDITOR_COMMAND`;
+  empty disables it with an explanation. The command receives
+  `SANG_EDITOR_SCENE` (candidate copy), `SANG_EDITOR_REQUEST` and
+  `SANG_EDITOR_ORIGINAL`, runs in the editor's working directory with a timeout, and must
+  edit the candidate only. Nothing runs before the explicit Send button.
+  Accept pushes the parsed candidate through history, saves canonical and
+  closes the box; Cancel leaves document, history and disk untouched.
+  Failures (missing command, non-zero exit, timeout, no change, parse error)
+  are explicit. The command blocks the UI thread while running. ACP dialogue
+  is planned for a second batch and is not implemented in v0.
+- Traps: the editor's own test suite checks byte-for-byte equivalence with
+  `sang scene edit`; build `out/sang` first so the CLI comparison runs (a
+  library-reference fallback exists). Do not save the original while testing;
+  capture demos on a working copy. On Linux, wheel events omit modifiers:
+  track `InputKind.Mods` (Wayland `EV_MODS`) or use the inspector `+`/`-`
+  controls.
+
 ## Cinematics (format 2): dated tracks, pure evaluation, CLI
 
 Format 2 adds top-level `track` blocks with dated `key` blocks. Format 1 stays
@@ -717,6 +780,113 @@ let near = sang_physics.queries.closest_point(w, point, 2.0f32, sang_physics.que
 - Tests: `./scripts/blood test --release sang_physics.queries` (always
   `--release`, always target the package).
 
+## Deterministic parallel tasks (package `sang.core.tasks`)
+
+Optional workspace package `sang.core.tasks` (folder `sang/core/tasks/`,
+namespace `sang.core.tasks`, `caps: []`, no FFI/GPU/UI): bounded CPU passes
+split into explicit contiguous ticket chunks `(lo, len)` claimed dynamically
+by the caller-provided `std.tasks.Tasks` service (`PoolTasks` in a game,
+`Tasks.Deterministic` for purity). Full reference:
+`docs/api/tasks.md`.
+
+```blood
+// Dependency: Dep { name: "sang.core.tasks" } and caps ... .Scheduler in the game.
+let plan = sang.core.tasks.chunk_plan(items.len(), 4096u64)?
+// One partial per ticket; workers 1..64 (clamped), dynamic tickets.
+let sum = sang.core.tasks.par_reduce<f32>(
+    items.len(), 4096u64, 4u64, 0.0f32,
+    |ticket: u64| -> f32 {
+        let c = sang.core.tasks.chunk_of(plan, ticket)
+        sum_chunk(items, c, 0.0f32)
+    },
+    |a: f32, b: f32| -> f32 { a + b })?
+// Sequential reference with the exact same operation order and bits:
+let seq = sang.core.tasks.reduce_seq<f32>(
+    items.len(), 4096u64, 0.0f32,
+    |ticket: u64| -> f32 {
+        let c = sang.core.tasks.chunk_of(plan, ticket)
+        sum_chunk(items, c, 0.0f32)
+    },
+    |a: f32, b: f32| -> f32 { a + b })?
+assert sum.to_bits() == seq.to_bits()
+
+// Other entry points:
+// parallel_chunks(total, chunk_len, workers, ticket -> T) -> Vec<T>
+// parallel_chunks_into(mut out, chunk_len, |ticket, mut slice|) -> ()  (zero alloc)
+// par_map(items, chunk_len, map) -> Vec<U>  (dynamic tiles, Tasks.width())
+// combine_ordered(partials, identity, combine)  (folds scratch partials)
+```
+
+- Tickets: `chunk_plan(total, chunk_len) -> ChunkPlan`, `chunk_at(plan, i)`
+  (fails `ChunkOutOfRange`), `chunk_of(plan, i)` for callbacks (requires
+  `i < count`, non-failing). Errors are typed `TasksError`:
+  `ZeroChunkLen`, `ZeroWorkers`, `ChunkOutOfRange`. `MAX_WORKERS = 64`.
+- Determinism: results are ordered by ticket; `par_reduce` combines ticket
+  partials sequentially in ticket order, bit-identical to `reduce_seq` for
+  every worker count/repeat (ordered f32 sum, u64 hash). A chunked float sum
+  is ordered by ticket, not a naive left fold.
+- Captures: Blood 0.0.25 rejects a parallel callback that captures another
+  closure (`worker_violation`), so callbacks are forwarded straight to
+  `std.tasks`. Write per-ticket work inline or call a named helper taking
+  plain data; `par_reduce` takes a per-ticket partial callback + `combine`,
+  not separate item-fold/combine closures.
+- Allocations: `parallel_chunks_into` and `reduce_seq` allocate nothing;
+  `parallel_chunks`/`par_reduce` allocate one bounded buffer of ticket
+  count inside `std.tasks`; `par_map` one result Vec of item count.
+- Limits: `parallel_chunks_into`/`par_map` use `Tasks.width()`;
+  `parallel_chunks`/`par_reduce` take an explicit worker budget. Small
+  inputs can be slower than sequential. A `Tasks.Deterministic` unit test
+  cannot run in `--release` (VM-fiber-only in the test runner); check it
+  with `tasks_probe --deterministic`.
+- Tests and probe:
+  `./scripts/blood test --release sang.core.tasks --show-output`,
+  `./scripts/blood test --release tasks_probe --show-output`,
+  `./scripts/blood build tasks_probe.main --release -o out/tasks_probe`,
+  `env -u LD_LIBRARY_PATH ./out/tasks_probe --json` (human + `--json`, exit
+  0/4/2/1, p50/p95 ns, load average, limits).
+
+## Dense grid counting sort (sang_physics grid_sort)
+
+`sang_physics/grid_sort.blood` (namespace `sang_physics`, dep `math` only):
+a stable counting sort in a dense XZ grid -- a reusable neighborhood index
+for many mobile points, rebuilt from positions each step with zero heap
+allocation when the capacity is reserved.
+
+```blood
+// Dep { name: "sang_physics" } in package.blood; items qualified sang_physics.*
+let cfg = sang_physics.GridSortConfig {
+    origin_x: -64.0f32, origin_z: -64.0f32, cell_size: 2.0f32,
+    cols: 64u32, rows: 64u32, capacity: 30000u64,
+}
+let g = sang_physics.GridSort.new(cfg)?
+let n = g.rebuild(positions.view_of())?      // math.Vec3, projected on XZ (Y ignored)
+// iterate one cell:
+let (start, end) = g.cell_range(cell)?
+let sorted = g.sorted_indices()
+for at in start..end { let idx = sorted[at] }   // idx = point index into positions
+// radius query (same positions slice as the rebuild):
+let out: Vec<u32> = Vec.with_capacity(256u64)
+let added = g.query_radius(positions.view_of(), x, z, 5.0f32, mut out)?
+let near = g.nearest(positions.view_of(), x, z, 5.0f32)?   // Option<u32>, ties keep lowest index
+```
+
+- Counting sort in three passes: per-cell counts, prefix-sum offsets,
+  stable scatter placement into a pre-sized sorted buffer; the cell starts
+  serve as cursors and are restored from the counts each rebuild.
+- Out-of-grid points are excluded and counted (`outside_count`); non-finite
+  positions fail `GridSortError.InvalidInput`; more in-grid points than the
+  capacity fail `CapacityFull`; any failed rebuild leaves the grid empty.
+- Queries take the same positions slice as the last rebuild; sorted indices
+  refer to it. Radius queries scan a one-cell margin around the query
+  square, then filter by exact XZ distance; reserve `out` capacity to stay
+  allocation-free. 2D twins (`rebuild_2d`, `query_radius_2d`,
+  `nearest_2d`) read `math.Vec2` as world x/z.
+- Determinism: same input gives the same offsets, order and
+  `checksum`. Proof: `examples/grid_sort` (30 000 seeded points, 2 000
+  cases vs a naive reference, two identical runs, timings; human report,
+  `--json`, exit codes 0/4/2/1). Docs: `docs/api/grid-sort.md`.
+- Tests: `./scripts/blood test --release sang_physics` (always
+  `--release`, always target the package).
 ## Save files (atomic, versioned, migratable)
 
 ```blood
@@ -778,40 +948,3 @@ let reached = sang.walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
 let decision = sang.walk_bot_step(mut bot, x, z)   // { input, done, stuck }
 let moved = sang.walk_apply_input(world, x, z, decision.input, speed, radius)
 ```
-
-- `replay.blood`: fingerprints hash raw bits (f32 via to_bits) in a fixed field order; the chain folds tick + state hash per step. Claimed: same build + platform + seed + inputs = same chain. NOT claimed: cross-platform bit-exactness. `proof_first_divergence` reports the first differing tick; a length difference diverges at the shorter length. Replay files: magic + format + length + FNV-1a 64, reads bounded (64 MiB), writes atomic via std.sys.Fs.write. `minimize_*` is caller-driven ddmin over contiguous chunks: the result is minimal for that neighborhood, not a global minimum.
-- `walk_bot.blood`: input words are `WALK_INPUT_N/S/W/E` bits (diagonals combine, 0 = idle); `walk_apply_input` is the single movement path shared by bot mode and replay mode, so a log re-derives the exact same positions. `stuck` is sticky after `WALK_STUCK_WINDOW` (45) ticks without `WALK_STUCK_EPS` (0.05 m) progress; the bot radius is also the waypoint arrival distance. See `examples/proofs` for the full proof binary (human report, `--json`, exit codes 0/4/2/1).
-
-## Platforms
-
-- Linux x86-64 (Vulkan, ALSA) is the reference. Windows x64 (Direct3D 12,
-  WASAPI, XInput) is built and tested by CI on the public `windows` branch;
-  `.github/workflows/windows.yml` is the exact recipe.
-- Build for Windows with `blood build <pkg>.main --release --target windows-x64`
-  on Windows. Keep `wgpu_native.dll`, `dxcompiler.dll` and `dxil.dll` next to
-  the executable.
-- Write portable code: `save_location` for user files, never a hard-coded
-  `~/.local`; named actions instead of raw key codes.
-- Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
-- Not supported yet anywhere: joints and stacking rigid bodies, macOS.
-  The movement controller is kinematic and capsule-only over static boxes
-  and one height field (no moving platforms, rigid-body coupling or
-  non-vertical gravity).
-  Normal maps are limited to the textured model path, not merged R1, cutout
-  passes or staged loading. On wet static ground the puddle mask and the pool
-  flattening read the geometric normal (GB0.w = 1 flags mapped pixels,
-  rebuilt from depth derivatives in lighting), so maps no longer break pools.
-
-## Build and test commands
-
-```sh
-./scripts/blood check                      # workspace
-./scripts/blood test --release sang        # sang package tests ONLY
-./scripts/blood test --release sang.move.controller --show-output  # movement controller tests
-./scripts/blood lint sang
-./scripts/blood build sang_viewer.main --release -o out/sang-viewer
-./scripts/check_docs                       # documentation coverage
-```
-
-Always `--release` (dev builds fail on some machines). Always target
-`sang` for tests (untargeted selects thousands of vendored tests).

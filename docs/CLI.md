@@ -1,5 +1,13 @@
 # `sang` command reference
 
+The visual editor is a separate program package `editor/` (binary
+`out/sang-editor`, package `sang_editor`); it shares the same
+`SceneOp`/`SceneHistory` operations and canonical writer with `sang scene
+edit`, so a sequence of editor actions and the equivalent CLI operations
+produce byte-identical scene files. See
+[docs/api/editor.md](api/editor.md) and
+[docs/api/editor-messages.md](api/editor-messages.md).
+
 `sang` is the command-line toolchain for SANG scenes (package `sang_cli`,
 built with `./scripts/blood build sang_cli.main --release -o out/sang`).
 Human output is the default; `--json` prints **one JSON object on stdout**
@@ -26,6 +34,8 @@ sang new <dir> [--sang-root <path>] [--scene <export-dir|scene-file>]
 sang scene list <scene> [--kind <kind>]
 sang scene check <scene> [--fix] [--dry-run]
 sang scene edit <scene> [--dry-run] <operations...>
+sang scene notes <scene> [--json]
+sang scene note resolve|reopen <scene> <id> [--resolved true|false]
 sang scene expand <scene> [--out <path>] [--dry-run]
 sang scene export <scene> <out-dir> [--force]
 sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>]
@@ -87,16 +97,44 @@ sang scene edit s.scene move lamp_2 0 0 1 -- rotate lamp_2 15
 sang scene edit s.scene set lamp_2 intensity 12.0 -- unset lamp_2 clip
 sang scene edit s.scene duplicate lamp_2 lamp_3 -- remove lamp_3
 sang scene edit s.scene rename lamp_2 lamp_main
+sang scene edit s.scene set-ambient exposure 1.8 -- set lamp_2 color "#ffaa33"
+sang scene edit s.scene add note fix_lamp text="Warm the lamp" target=lamp_2 time=2.5
 ```
 
 Operations: `add <kind> <id> [key=value ...]`, `remove <id>`, `move <id> dx
 dy dz`, `move-to <id> x y z`, `rotate <id> delta_deg`, `scale <id> factor`,
-`duplicate <id> new_id`, `set <id> <key> <value>`, `unset <id> <key>`,
-`rename <old_id> <new_id>` (rewrites every reference in one undoable step;
-row expanded ids stay `<row>_<n>`). Keys accept `properties.<name>` for free
-game properties and `overrides.<child>.<prop>` for named prefab overrides.
-Colors accept linear tuples or sRGB `#rrggbb`; the file keeps the written
-form.
+`duplicate <id> new_id`, `set <id> <key> <value>`, `set-ambient <key>
+<value>`, `set-world <key> <value>`, `unset <id> <key>`, `rename <old_id>
+<new_id>` (rewrites every reference in one undoable step; row expanded ids
+stay `<row>_<n>`). Keys accept `properties.<name>` for free game properties
+and `overrides.<child>.<prop>` for named prefab overrides. Colors accept
+linear tuples or sRGB `#rrggbb`; the file keeps the written form. The
+`set-ambient` and `set-world` operations edit the unnamed singleton blocks
+through `SceneOp.SetBlockProperty` (creating the block when absent); the
+editor uses the same operation for its Ambient controls.
+
+### `sang scene notes` and `sang scene note`
+
+Persistent editor notes are ordinary format 1 `note <id> { text target
+position time resolved }` blocks stored in the scene file. They are readable
+and resolvable by agents without any configuration:
+
+```sh
+sang scene notes s.scene
+sang scene notes s.scene --json
+sang scene note resolve s.scene fix_lamp --json
+sang scene note reopen s.scene fix_lamp
+sang scene note set s.scene fix_lamp --resolved false
+```
+
+Human output prints one line per note with state, target, position, time and
+text. JSON for `scene notes` contains `scene`, `count`, `open`,
+`resolved` and `notes` (each with `id`, `text`, `target`, `position`,
+`time`, `resolved` and `state`). Resolve/reopen write through
+`SceneOp.SetProperty` and canonical `scene_save_file`, preserving comments;
+their JSON fields are `scene`, `op`, `id`, `resolved`, `state`,
+`changed` and `written`. Exit codes: 0 success, 2 usage, 3 scene not found,
+4 invalid scene, 5 note not found or block is not a note.
 
 ### `sang scene expand`, `scene export`, `scene render`
 

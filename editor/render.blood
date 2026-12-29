@@ -1,0 +1,187 @@
+namespace sang_editor
+
+// ============================================================================
+// sang_editor::render — shared SANG scene render path for the editor viewport:
+// plan resolution, model loading cached by model list, fixed-decor stage cache
+// by static scene blocks, lights, camera and per-frame submission. The UI is
+// presented over this pass by the ui host pre-pass hook.
+// ============================================================================
+
+pub struct EditorRender {
+    pub plan: Option<sang.SceneRuntimePlan>
+    pub loaded: sang.SceneLoadedModels
+    pub stage: sang.SceneStage
+    pub lights: Vec<sang.GpuLight>
+    pub camera: sang.SceneCameraPlan
+    pub shadow_size: u64
+    pub model_sig: u64
+    pub static_sig: u64
+    pub synced_version: u64
+    pub reload_gen: u64
+    pub initialized: bool
+    pub ok: bool
+    pub error: str
+}
+
+fn editor_empty_loaded() -> sang.SceneLoadedModels {
+    sang.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [] }
+}
+
+fn editor_empty_stage() -> sang.SceneStage {
+    sang.SceneStage { ground_id: 0u64, props_id: 0u64 }
+}
+
+pub fn editor_render_new() -> EditorRender {
+    EditorRender {
+        plan: Option.None
+        loaded: editor_empty_loaded()
+        stage: editor_empty_stage()
+        lights: []
+        camera: editor_fallback_camera()
+        shadow_size: 2048u64
+        model_sig: 0u64
+        static_sig: 0u64
+        synced_version: 0xFFFFFFFFFFFFFFFFu64
+        reload_gen: 0u64
+        initialized: false
+        ok: false
+        error: ""
+    }
+}
+
+pub fn editor_render_free(mut r: EditorRender) needs { sang.GpuHost } {
+    sang.scene_loaded_models_free(r.loaded)
+    r.loaded = editor_empty_loaded()
+    sang.scene_stage_free(r.stage)
+    r.stage = editor_empty_stage()
+    r.plan = Option.None
+    r.initialized = false
+    r.ok = false
+}
+
+@overflow(wrap)
+fn editor_hash_add(h: u64, text: str) -> u64 {
+    let x = h
+    let i = 0u64
+    while i < text.len() {
+        x = (x ^ text.byte(i).to_u64()) * 0x100000001b3u64
+        i += 1u64
+    }
+    x
+}
+
+@overflow(wrap)
+fn editor_hash_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ 0x9e3779b97f4a7c15u64
+    x = x ^ (v + 0x9e3779b97f4a7c15u64 + (x << 6u64) + (x >> 2u64))
+    x
+}
+
+fn editor_static_doc(doc: sang.SceneDoc) -> sang.SceneDoc {
+    let blocks: Vec<sang.SceneBlock> = []
+    for b in doc.blocks {
+        match b.kind {
+            .Ambient => blocks.push(b.clone()),
+            .World => blocks.push(b.clone()),
+            .Material => blocks.push(b.clone()),
+            .Ground => blocks.push(b.clone()),
+            .Shape => blocks.push(b.clone()),
+            .Camera => blocks.push(b.clone()),
+            _ => (),
+        }
+    }
+    sang.SceneDoc {
+        format: doc.format
+        format_comments: []
+        format_trailing: ""
+        blocks: blocks
+        trailing_comments: []
+    }
+}
+
+pub fn editor_render_sync(mut r: EditorRender, doc: sang.SceneDoc, base_dir: str, version: u64, reload_gen: u64, camera_id: str) needs { sang.GpuHost, std.sys.Fs } {
+    if r.initialized && r.synced_version == version { return }
+    let plan_res = sang.scene_plan(doc)
+    let plan = match move plan_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            r.ok = false
+            r.error = e.message.clone()
+            r.synced_version = version
+            r.initialized = true
+            return
+        },
+    }
+    let cam = match editor_camera_plan(plan, camera_id) {
+        .Some(c) => c,
+        .None => editor_fallback_camera(),
+    }
+    let empty_sprites: Vec<sang.FxSprite> = []
+    let _ = empty_sprites.len()
+    let mut_mh = 0xcbf29ce484222325u64
+    mut_mh = editor_hash_u64(mut_mh, plan.models.len())
+    for m in plan.models {
+        mut_mh = editor_hash_add(mut_mh, m.alias)
+        mut_mh = editor_hash_add(mut_mh, m.path)
+    }
+    if !r.initialized || mut_mh != r.model_sig || reload_gen != r.reload_gen {
+        r.model_sig = mut_mh
+        r.reload_gen = reload_gen
+        sang.scene_loaded_models_free(r.loaded)
+        r.loaded = editor_empty_loaded()
+        let load_res = sang.scene_load_models_sync(doc, base_dir)
+        match move load_res {
+            .Ok(l) => r.loaded = l,
+            .Err(msg) => {
+                r.ok = false
+                r.error = msg
+                r.synced_version = version
+                r.initialized = true
+                return
+            },
+        }
+    }
+    let static_doc = editor_static_doc(doc)
+    let static_text = sang.scene_write(static_doc)
+    let mut_sh = 0xcbf29ce484222325u64
+    mut_sh = editor_hash_add(mut_sh, static_text)
+    if !r.initialized || mut_sh != r.static_sig {
+        r.static_sig = mut_sh
+        r.shadow_size = plan.ambient.shadow_size
+        sang.scene_render_configure(plan, cam, r.shadow_size)
+        sang.scene_stage_free(r.stage)
+        r.stage = editor_empty_stage()
+        let stage_res = sang.scene_stage_upload(plan)
+        match move stage_res {
+            .Ok(st) => r.stage = st,
+            .Err(msg) => {
+                r.ok = false
+                r.error = msg
+                r.synced_version = version
+                r.initialized = true
+                return
+            },
+        }
+    }
+    r.lights = sang.scene_render_lights(plan)
+    r.camera = cam
+    r.plan = .Some(plan)
+    r.synced_version = version
+    r.initialized = true
+    r.ok = true
+    r.error = ""
+}
+
+pub fn editor_render_frame(r: EditorRender, width: f32, height: f32) -> bool needs { sang.GpuHost } {
+    if !r.ok { return false }
+    let plan = match r.plan.clone() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let begin_ok = sang.scene_render_begin(plan, r.camera, width, height, r.shadow_size, r.lights.view_of(), 0.0f32)
+    if !begin_ok { return false }
+    let _ = sang.scene_render_submit_decor(plan, r.loaded, r.stage)
+    let extra: Vec<sang.FxSprite> = []
+    let _ = sang.scene_render_submit_fx(plan, extra.view_of(), true)
+    true
+}

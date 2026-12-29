@@ -3,24 +3,29 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 32 members (workspace.blood): the sang library itself, the
-sang.move.controller movement-controller package (folder
-sang/move/controller/), the sang_physics rigid-body package and its
-sang_physics/queries query package, the viewer and cli, sixteen examples
-(minimal, physics, weapon_proof, debris_proof, corpse_proof, crowd, street,
-scale, normal_map, puddle_normal, water, resload, spatial, proofs,
-physics_queries, move_probe), and the vendored dependencies under vendor/
-(abi, image, math, ui and the ui.* satellite packages, verify).
+workspace of 36 members (workspace.blood): the sang library itself, the
+sang.core.tasks deterministic parallel-tasks package (folder sang/core/tasks/),
+the sang.move.controller movement-controller package (folder
+sang/move/controller/), the sang_physics rigid-body package (with its
+grid_sort dense-grid counting sort module) and its sang_physics/queries query
+package, the viewer, cli and editor (package sang_editor, folder editor/),
+eighteen examples (minimal, physics, weapon_proof, debris_proof, corpse_proof,
+crowd, street, scale, normal_map, puddle_normal, water, resload, spatial,
+proofs, physics_queries, move_probe, grid_sort, tasks_probe), and the vendored
+dependencies under vendor/ (abi, image, math, ui and the ui.* satellite
+packages, verify).
 A game consumes SANG as a dependency and owns the main loop, the window
 and the game state. Blood 0.0.26, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
 Repository layout: sang/ is the library (Blood modules + the FFI C
-sources), examples/ are runnable boards and benchmarks, viewer/ is the
-model viewer, vendor/ holds the vendored dependencies, scripts/ the
-build and verification entry points (scripts/blood wrapper, verify,
-benchmark), docs/ this document, the API reference (docs/api/) and the
-benchmarks (docs/BENCHMARKS.md).
+sources), sang/core/tasks/ is the pure deterministic parallel-tasks package,
+examples/ are runnable boards and benchmarks, viewer/ is the
+model viewer, cli/ is the scene command tool, editor/ is the visual scene
+editor program package (sang_editor), vendor/ holds the vendored
+dependencies, scripts/ the build and verification entry points
+(scripts/blood wrapper, verify, benchmark), docs/ this document, the API
+reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 
 ## Layers
 
@@ -28,12 +33,18 @@ benchmarks (docs/BENCHMARKS.md).
 +---------------------------+
 |  Game (your code)          |  main loop, game state, input mapping
 +---------------------------+
+|  Editor (editor/, pkg      |  visual scene editor v0: 3D viewport, object list,
+|  sang_editor)              |  inspector, ambient/light controls, thumbnail palette,
+|                            |  persistent scene notes, findings, message box, export
++---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
+|  sang.core.tasks (opt. pkg)|  explicit chunk tickets, work stealing, ordered bit-exact reductions
 |  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
 |  sang_physics (opt. pkg)   |  deterministic 3D rigid bodies: sub-stepped solver,       |
 |                            |  sleeping, ccd motion clamp, contact events               |
+|                            |  grid_sort: stable counting sort in a dense XZ grid       |
 |  sang.move.controller      |  optional kinematic capsule movement controller: move-and- |
 |  (sang/move/controller/)   |  slide, gravity, jump, slopes, stairs, surfaces, adapter  |
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
@@ -141,6 +152,13 @@ deterministic:
   time, and immediate finish reaches the same final state as full playback
   (checked with bitwise state comparison, including the 24 s street scene).
 - Catch-up is bounded; excess time is dropped, never spirals.
+- sang.core.tasks splits bounded CPU passes into explicit contiguous
+  tickets (lo, len) claimed dynamically by std.tasks; results stay in ticket
+  order and par_reduce combines ticket partials sequentially in ticket
+  order, so it matches the sequential chunked reference reduce_seq
+  bit-for-bit across worker counts (1, 2, 4, 8) and repeats, for u64 hashes
+  and ordered f32 sums alike. The Deterministic scheduler path is probed by
+  examples/tasks_probe --deterministic.
 
 Rendering is not bit-deterministic across GPUs, but the simulation that
 drives it is. Parallel pose evaluation (std.tasks.par_map) was measured
@@ -316,20 +334,24 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          32 members: sang, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, examples/*, vendor/*
+workspace.blood          36 members: sang, sang/core/tasks, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
 sang/                    the library package
   package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
   *.c, *.h               FFI C sources and interface headers
+sang/core/tasks/         optional deterministic parallel tasks package (pure Blood, caps [], needs std.tasks.Tasks)
 sang/move/controller/    optional movement controller package (deps: sang, math)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
+  grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)
 examples/                minimal, physics, weapon_proof, debris_proof,
                          corpse_proof, crowd (GPU bench), street, scale
                          (scale bench), normal_map, puddle_normal, water,
-                         resload, spatial, proofs, physics_queries, move_probe
+                         resload, spatial, proofs, physics_queries, move_probe,
+                         grid_sort, tasks_probe
 viewer/                  demo executable (sang_viewer.main)
 cli/                     sang command-line application (sang_cli.main)
+editor/                  visual scene editor program (sang_editor.main)
 vendor/                  vendored dependencies
   math/                  math types (Vec3, Mat4, ...)
   ui/                    window, 2D rendering, text (+ ui.* satellites)

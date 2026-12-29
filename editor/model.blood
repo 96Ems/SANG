@@ -1,0 +1,1736 @@
+namespace sang_editor
+
+// ============================================================================
+// sang_editor::model — pure editor state, messages and scene operations.
+// No window, no GPU, no filesystem here: every mutation is a sang.SceneOp
+// applied through sang.SceneHistory, so undo/redo and the scene file stay the
+// single source of truth shared with 'sang scene edit'.
+// ============================================================================
+
+pub const EDITOR_SNAP_POS_DEFAULT: f32 = 0.5f32
+pub const EDITOR_SNAP_ANGLE_DEFAULT: f32 = 15.0f32
+pub const EDITOR_NUDGE_FREE: f32 = 0.25f32
+pub const EDITOR_SCALE_STEP: f32 = 0.25f32
+
+@derive(Copy, Eq, Show)
+pub enum EditorEffect {
+    Check
+    Save
+    Export
+    ReloadFile
+    RunCommand
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorMessagePhase {
+    Idle
+    Running
+    Proposal
+    NoChange
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorReloadResult {
+    Unchanged
+    Reloaded
+    Conflict
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorField {
+    NoteText
+    NoteTime
+    LightColor
+    LightIntensity
+    LightRange
+    AmbientExposure
+    AmbientColor
+    AmbientIntensity
+    ClearColor
+}
+
+pub struct EditorNote {
+    pub id: str
+    pub text: str
+    pub target: str
+    pub has_target: bool
+    pub has_position: bool
+    pub position: math.Vec3
+    pub has_time: bool
+    pub time: f32
+    pub resolved: bool
+}
+
+pub struct EditorModelItem {
+    pub label: str
+    pub model_id: str
+    pub path_rel: str
+    pub in_scene: bool
+}
+
+pub struct EditorCommandOutcome {
+    pub launched: bool
+    pub timed_out: bool
+    pub exit_code: i32
+    pub succeeded: bool
+    pub error: str
+    pub candidate_text: str
+}
+
+pub struct EditorState {
+    pub scene_path: str
+    pub base_dir: str
+    pub export_dir: str
+    pub command: str
+    pub timeout_ms: u64
+    pub work_dir: str
+    pub candidate_path: str
+    pub history: sang.SceneHistory
+    pub saved_text: str
+    pub disk_seen_text: str
+    pub doc_version: u64
+    pub reload_gen: u64
+    pub selected_id: str
+    pub preview: bool
+    pub snap_enabled: bool
+    pub snap_pos: f32
+    pub snap_angle: f32
+    pub win_w: f32
+    pub win_h: f32
+    pub camera_id: str
+    pub findings: Vec<sang.SceneDiagnostic>
+    pub check_errors: u64
+    pub check_warnings: u64
+    pub status: str
+    pub reload_conflict: bool
+    pub model_library: Vec<EditorModelItem>
+    pub notes_open: bool
+    pub note_edit_id: str
+    pub note_status: str
+    pub draft_note_text: str
+    pub draft_note_time: str
+    pub draft_light_color: str
+    pub draft_light_intensity: str
+    pub draft_light_range: str
+    pub draft_ambient_exposure: str
+    pub draft_ambient_color: str
+    pub draft_ambient_intensity: str
+    pub draft_clear_color: str
+    pub mods_shift: bool
+    pub mods_ctrl: bool
+    pub drag_start_x: f32
+    pub drag_start_y: f32
+    pub drag_exceeded: bool
+    pub pointer_x: f32
+    pub pointer_y: f32
+    pub pointer_visible: bool
+    pub messages_open: bool
+    pub request_text: str
+    pub command_output: str
+    pub message_phase: EditorMessagePhase
+    pub message_status: str
+    pub before_text: str
+    pub after_text: str
+    pub proposed_doc: Option<sang.SceneDoc>
+    pub diff_lines: Vec<EditDiffLine>
+    pub diff_added: u64
+    pub diff_removed: u64
+    pub drag_active: bool
+    pub drag_id: str
+    pub drag_moved: bool
+    pub drag_plane_y: f32
+    pub drag_origin: Option<math.Vec3>
+    pub drag_rect_x: f32
+    pub drag_rect_y: f32
+    pub drag_base_doc: Option<sang.SceneDoc>
+}
+
+pub enum EditorMsg {
+    Select { id: str }
+    ViewportDown { x: f32, y: f32, rect_x: f32, rect_y: f32 }
+    ViewportMove { x: f32, y: f32 }
+    ViewportUp
+    ViewportCancel
+    ViewportWheel { dy: f32, shift: bool, ctrl: bool }
+    Modifiers { shift: bool, cmd: bool, ctrl: bool }
+    Pointer { x: f32, y: f32, visible: bool }
+    Undo
+    Redo
+    Duplicate
+    Delete
+    Nudge { dx: f32, dy: f32, dz: f32 }
+    Rotate { sign: f32 }
+    ScaleBy { sign: f32 }
+    ToggleSnap
+    TogglePreview
+    ToggleMessages
+    ToggleNotes
+    NoteNew
+    NoteSelect { id: str }
+    NoteSave
+    NoteRetarget
+    NoteResolve { id: str }
+    NoteReopen { id: str }
+    NoteDelete { id: str }
+    FieldEdited { field: EditorField, change: ui.FieldChange }
+    FieldDraft { field: EditorField, text: str }
+    FieldApply { field: EditorField }
+    FieldStep { field: EditorField, sign: f32 }
+    LightShadowToggle
+    AddInstance { library_index: u64 }
+    AddLight
+    Save
+    Export
+    ReloadFile
+    MessageRequestSet { text: str }
+    MessageRequestEdited { change: ui.FieldChange }
+    MessageSend
+    MessageAccept
+    MessageCancel
+    CommandDone { outcome: EditorCommandOutcome }
+}
+
+pub fn editor_state_empty(scene_path: str) -> EditorState {
+    let doc = sang.SceneDoc { format: 1u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] }
+    EditorState {
+        scene_path: scene_path.clone()
+        base_dir: ""
+        export_dir: ""
+        command: ""
+        timeout_ms: 10000u64
+        work_dir: ""
+        candidate_path: ""
+        history: sang.scene_history_new(doc)
+        saved_text: ""
+        disk_seen_text: ""
+        doc_version: 0u64
+        reload_gen: 0u64
+        selected_id: ""
+        preview: false
+        snap_enabled: true
+        snap_pos: EDITOR_SNAP_POS_DEFAULT
+        snap_angle: EDITOR_SNAP_ANGLE_DEFAULT
+        win_w: 1280.0f32
+        win_h: 720.0f32
+        camera_id: ""
+        findings: []
+        check_errors: 0u64
+        check_warnings: 0u64
+        status: "Ready"
+        reload_conflict: false
+        model_library: []
+        notes_open: false
+        note_edit_id: ""
+        note_status: ""
+        draft_note_text: ""
+        draft_note_time: ""
+        draft_light_color: ""
+        draft_light_intensity: ""
+        draft_light_range: ""
+        draft_ambient_exposure: ""
+        draft_ambient_color: ""
+        draft_ambient_intensity: ""
+        draft_clear_color: ""
+        mods_shift: false
+        mods_ctrl: false
+        drag_start_x: 0.0f32
+        drag_start_y: 0.0f32
+        drag_exceeded: false
+        pointer_x: 0.0f32
+        pointer_y: 0.0f32
+        pointer_visible: false
+        messages_open: false
+        request_text: ""
+        command_output: ""
+        message_phase: EditorMessagePhase.Idle
+        message_status: ""
+        before_text: ""
+        after_text: ""
+        proposed_doc: Option.None
+        diff_lines: []
+        diff_added: 0u64
+        diff_removed: 0u64
+        drag_active: false
+        drag_id: ""
+        drag_moved: false
+        drag_plane_y: 0.0f32
+        drag_origin: Option.None
+        drag_rect_x: 0.0f32
+        drag_rect_y: 0.0f32
+        drag_base_doc: Option.None
+    }
+}
+
+pub fn editor_canonical(s: EditorState) -> str {
+    sang.scene_write(s.history.present)
+}
+
+pub fn editor_dirty(s: EditorState) -> bool {
+    editor_canonical(s) != s.saved_text
+}
+
+pub fn editor_value_text(v: sang.SceneValue) -> str {
+    match v {
+        .Float(x) => "${x}",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Ident(sv) => sv.clone(),
+        .Text(sv) => "\"${sv}\"",
+        .ColorHex(sv) => sv.clone(),
+        .Tuple(xs) => {
+            let out: str = "("
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push("${xs[i]}")
+            }
+            out.push(")")
+            out
+        },
+        .List(xs) => {
+            let out: str = "["
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(editor_value_text(xs[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+pub fn editor_prop_text(p: sang.SceneProp) -> str {
+    "${p.key} = ${editor_value_text(p.value)}"
+}
+
+pub fn editor_selectable_kind(kind: sang.SceneKind) -> bool {
+    match kind {
+        .Instance => true
+        .Light => true
+        .Marker => true
+        .Camera => true
+        .Group => true
+        .Ambient => false
+        .World => false
+        .Model => false
+        .Prefab => false
+        .Collider => false
+        .Water => false
+        .Basin => false
+        .Halo => false
+        .Exception => false
+        .Terrain => false
+        .Row => false
+        .Overrides => false
+        .Material => false
+        .Ground => false
+        .Shape => false
+        .Puddle => false
+        .EnvCard => false
+        .Properties => false
+        .Track => false
+        .Key => false
+        .Note => false,
+    }
+}
+
+pub fn editor_selectable_count(doc: sang.SceneDoc) -> u64 {
+    let n = 0u64
+    for b in doc.blocks {
+        if editor_selectable_kind(b.kind) { n += 1u64 }
+    }
+    n
+}
+
+pub fn editor_unique_id(doc: sang.SceneDoc, base: str) -> str {
+    let stem = if sang.scene_ident_valid(base) { base.clone() } else { "obj" }
+    if !sang.scene_id_exists(doc, stem) { return stem }
+    let i = 2u64
+    while i < 100000u64 {
+        let candidate = "${stem}_${i}"
+        if !sang.scene_id_exists(doc, candidate) { return candidate }
+        i += 1u64
+    }
+    "${stem}_new"
+}
+
+fn editor_vec1(op: sang.SceneOp) -> Vec<sang.SceneOp> {
+    let ops: Vec<sang.SceneOp> = Vec.with_capacity(1u64)
+    ops.push(op.clone())
+    ops
+}
+
+fn editor_apply_ops(mut s: EditorState, ops: Vec<sang.SceneOp>) -> bool {
+    let res = sang.scene_edit_batch(mut s.history, ops)
+    match move res {
+        .Ok(_) => {
+            s.doc_version += 1u64
+            s.reload_conflict = false
+            true
+        },
+        .Err(e) => {
+            s.status = "Edit refused: ${e.message}"
+            false
+        },
+    }
+}
+
+fn editor_select(mut s: EditorState, id: str) {
+    if id.is_empty() {
+        s.selected_id = ""
+    } else if sang.scene_id_exists(s.history.present, id) {
+        s.selected_id = id.clone()
+    }
+}
+
+fn editor_keep_selection(mut s: EditorState) {
+    if !s.selected_id.is_empty() && !sang.scene_id_exists(s.history.present.clone(), s.selected_id) {
+        s.selected_id = ""
+    }
+    if !s.note_edit_id.is_empty() && editor_note_by_id(s.history.present.clone(), s.note_edit_id.clone()) is .None {
+        s.note_edit_id = ""
+    }
+}
+
+pub fn editor_camera_plan(plan: sang.SceneRuntimePlan, preferred: str) -> Option<sang.SceneCameraPlan> {
+    if !preferred.is_empty() {
+        for c in plan.cameras {
+            if c.id == preferred { return .Some(c.clone()) }
+        }
+    }
+    for c in plan.cameras {
+        if c.id == "main" { return .Some(c.clone()) }
+    }
+    if plan.cameras.len() > 0u64 { return .Some(plan.cameras[0u64].clone()) }
+    .None
+}
+
+pub fn editor_fallback_camera() -> sang.SceneCameraPlan {
+    sang.SceneCameraPlan {
+        id: "editor"
+        projection: sang.SceneProjection.Ortho
+        eye: math.Vec3.new(14.0f32, 12.0f32, 14.0f32)
+        target: math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        up: math.Vec3.Y
+        half_height: 9.0f32
+        fov_deg: 45.0f32
+        near: 0.1f32
+        far: 200.0f32
+    }
+}
+
+pub fn editor_camera_for(doc: sang.SceneDoc, preferred: str) -> sang.SceneCameraPlan {
+    let plan_res = sang.scene_plan(doc)
+    match move plan_res {
+        .Ok(p) => match editor_camera_plan(p, preferred) {
+            .Some(c) => c,
+            .None => editor_fallback_camera(),
+        },
+        .Err(_) => editor_fallback_camera(),
+    }
+}
+
+pub fn editor_view_proj(cam: sang.SceneCameraPlan, width: f32, height: f32) -> math.Mat4 {
+    let w = if width > 1.0f32 { width } else { 1280.0f32 }
+    let h = if height > 1.0f32 { height } else { 720.0f32 }
+    if cam.projection == .Ortho {
+        sang.ortho_view_projection(sang.scene_camera_ortho(cam), w, h)
+    } else {
+        sang.view_projection(sang.scene_camera_perspective(cam), w, h)
+    }
+}
+
+fn editor_block_anchor(block: sang.SceneBlock) -> Option<math.Vec3> {
+    if block.kind == .Camera {
+        return sang.scene_get_vec3(block, "eye")
+    }
+    sang.scene_get_vec3(block, "position")
+}
+
+fn editor_pick_block(doc: sang.SceneDoc, cam_id: str, width: f32, height: f32, px: f32, py: f32) -> Option<str> {
+    let cam = editor_camera_for(doc, cam_id)
+    let vp = editor_view_proj(cam, width, height)
+    let best_id = ""
+    let best_d2 = 56.0f32 * 56.0f32
+    for b in doc.blocks {
+        if !editor_selectable_kind(b.kind) { continue }
+        match editor_block_anchor(b) {
+            .Some(anchor) => {
+                let p = sang.project_point(vp, anchor, width, height)
+                if !p.visible { continue }
+                let dx = p.x - px
+                let dy = p.y - py
+                let d2 = dx * dx + dy * dy
+                if d2 <= best_d2 {
+                    best_d2 = d2
+                    best_id = b.id.clone()
+                }
+            },
+            .None => (),
+        }
+    }
+    if best_id.is_empty() { .None } else { .Some(best_id) }
+}
+
+fn editor_inv_mul(inv: math.Mat4, x: f32, y: f32, z: f32) -> Option<math.Vec3> {
+    let v = inv.mul_vec4(math.Vec4 { x, y, z, w: 1.0f32 })
+    if std.f32.abs(v.w) <= 0.000001f32 { return .None }
+    .Some(math.Vec3.new(v.x / v.w, v.y / v.w, v.z / v.w))
+}
+
+fn editor_unproject_plane(doc: sang.SceneDoc, cam_id: str, width: f32, height: f32, px: f32, py: f32, plane_y: f32) -> Option<math.Vec3> {
+    if width <= 1.0f32 || height <= 1.0f32 { return .None }
+    let cam = editor_camera_for(doc, cam_id)
+    let vp = editor_view_proj(cam, width, height)
+    let inv = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let nx = (px / width) * 2.0f32 - 1.0f32
+    let ny = 1.0f32 - (py / height) * 2.0f32
+    let p0 = match editor_inv_mul(inv, nx, ny, 0.0f32) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let p1 = match editor_inv_mul(inv, nx, ny, 1.0f32) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dir = p1.sub(p0)
+    if std.f32.abs(dir.y) <= 0.000001f32 { return .None }
+    let t = (plane_y - p0.y) / dir.y
+    .Some(p0.add(dir.scale(t)))
+}
+
+fn editor_snap_value(v: f32, step: f32) -> f32 {
+    if !(step > 0.0f32) || !std.f32.is_finite(v) { return v }
+    std.f32.round(v / step) * step
+}
+
+fn editor_block_scale(block: sang.SceneBlock) -> f32 {
+    match sang.scene_get_f32(block, "scale") {
+        .Some(v) => v,
+        .None => 1.0f32,
+    }
+}
+
+pub fn editor_model_library_scene(doc: sang.SceneDoc) -> Vec<EditorModelItem> {
+    let items: Vec<EditorModelItem> = []
+    for b in doc.blocks {
+        if b.kind != .Model { continue }
+        let path = sang.scene_get_text(b, "path") ?? ""
+        items.push(EditorModelItem {
+            label: b.id.clone()
+            model_id: b.id.clone()
+            path_rel: path
+            in_scene: true
+        })
+    }
+    items
+}
+
+fn editor_add_instance(mut s: EditorState, index: u64) {
+    if index >= s.model_library.len() { return }
+    let item = s.model_library[index].clone()
+    let doc = s.history.present.clone()
+    let inst_id = editor_unique_id(doc, "${item.label}_inst")
+    let mut_x = 0.0f32
+    let mut_y = 0.0f32
+    let mut_z = 0.0f32
+    // Place at the selected object's position, or the camera target.
+    if !s.selected_id.is_empty() {
+        if sang.scene_find(doc, s.selected_id) is .Some(sel) {
+            if sang.scene_get_vec3(sel, "position") is .Some(p) {
+                mut_x = p.x + 1.0f32
+                mut_y = p.y
+                mut_z = p.z
+            }
+        }
+    } else {
+        let cam = editor_camera_for(doc, s.camera_id)
+        mut_x = cam.target.x
+        mut_z = cam.target.z
+    }
+    if s.snap_enabled {
+        mut_x = editor_snap_value(mut_x, s.snap_pos)
+        mut_z = editor_snap_value(mut_z, s.snap_pos)
+    }
+    let ops: Vec<sang.SceneOp> = []
+    let model_id = if item.in_scene {
+        item.model_id.clone()
+    } else {
+        let mid = editor_unique_id(doc, item.model_id)
+        let mb = sang.scene_block_new(.Model, mid)
+        let mb = sang.scene_block_set(mb, "path", sang.SceneValue.Text(item.path_rel.clone()))
+        ops.push(sang.SceneOp.Add { block: mb })
+        mid
+    }
+    let ib = sang.scene_block_new(.Instance, inst_id)
+    let ib = sang.scene_block_set(ib, "model", sang.SceneValue.Ident(model_id))
+    let pos = math.Vec3.new(mut_x, mut_y, mut_z)
+    let ib = sang.scene_block_set(ib, "position", sang.SceneValue.Tuple([pos.x, pos.y, pos.z]))
+    ops.push(sang.SceneOp.Add { block: ib })
+    if editor_apply_ops(mut s, ops) {
+        s.selected_id = inst_id
+        s.status = "Added instance ${s.selected_id}"
+    }
+}
+
+fn editor_add_light(mut s: EditorState) {
+    let doc = s.history.present.clone()
+    let id = editor_unique_id(doc, "light")
+    let cam = editor_camera_for(doc, s.camera_id)
+    let mut_px = cam.target.x
+    let mut_py = cam.target.y + 2.0f32
+    let mut_pz = cam.target.z
+    if !s.selected_id.is_empty() {
+        if sang.scene_find(doc, s.selected_id) is .Some(sel) {
+            if sang.scene_get_vec3(sel, "position") is .Some(p) {
+                mut_px = p.x
+                mut_py = p.y + 2.0f32
+                mut_pz = p.z
+            }
+        }
+    }
+    if s.snap_enabled {
+        mut_px = editor_snap_value(mut_px, s.snap_pos)
+        mut_pz = editor_snap_value(mut_pz, s.snap_pos)
+    }
+    let b = sang.scene_block_new(.Light, id)
+    let b = sang.scene_block_set(b, "type", sang.SceneValue.Ident("point"))
+    let b = sang.scene_block_set(b, "position", sang.SceneValue.Tuple([mut_px, mut_py, mut_pz]))
+    let b = sang.scene_block_set(b, "color", sang.SceneValue.Tuple([1.0f32, 0.86f32, 0.68f32]))
+    let b = sang.scene_block_set(b, "intensity", sang.SceneValue.Float(8.0f32))
+    let b = sang.scene_block_set(b, "range", sang.SceneValue.Float(10.0f32))
+    let ops: Vec<sang.SceneOp> = []
+    ops.push(sang.SceneOp.Add { block: b })
+    if editor_apply_ops(mut s, ops) {
+        s.selected_id = id
+        s.status = "Added point light ${s.selected_id}"
+    }
+}
+
+fn editor_command_done(mut s: EditorState, outcome: EditorCommandOutcome) {
+    if !outcome.launched {
+        s.message_phase = .Error
+        s.message_status = if outcome.error.is_empty() { "Command did not start" } else { outcome.error.clone() }
+        s.command_output = outcome.error.clone()
+        return
+    }
+    if outcome.timed_out {
+        s.message_phase = .Error
+        s.message_status = "Command timed out (${s.timeout_ms} ms)"
+        s.command_output = ""
+        return
+    }
+    if !outcome.succeeded {
+        s.message_phase = .Error
+        s.message_status = "Command failed (exit ${outcome.exit_code})"
+        s.command_output = outcome.error.clone()
+        return
+    }
+    s.command_output = outcome.error.clone()
+    let parsed = sang.scene_parse(outcome.candidate_text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(e) => {
+            s.message_phase = .Error
+            s.message_status = "Candidate scene parse error at line ${e.line}: ${e.message}"
+            return
+        },
+    }
+    let before = editor_canonical(s.clone())
+    let after = sang.scene_write(doc)
+    if before == after {
+        s.message_phase = .NoChange
+        s.message_status = "Command finished with no scene change"
+        s.proposed_doc = Option.None
+        s.diff_lines = []
+        s.diff_added = 0u64
+        s.diff_removed = 0u64
+        return
+    }
+    let diff = editor_diff_text(before, after)
+    s.before_text = before
+    s.after_text = after
+    s.diff_lines = editor_diff_hunks(diff, 2u64)
+    s.diff_added = diff.added
+    s.diff_removed = diff.removed
+    s.proposed_doc = .Some(doc)
+    s.message_phase = .Proposal
+    s.message_status = "Proposal ready: +${s.diff_added} -${s.diff_removed} lines"
+}
+
+fn editor_block_has_position(kind: sang.SceneKind) -> bool {
+    match kind {
+        .Instance => true,
+        .Group => true,
+        .Light => true,
+        .Collider => true,
+        .Marker => true,
+        .Halo => true,
+        .Ambient => false,
+        .World => false,
+        .Model => false,
+        .Prefab => false,
+        .Camera => false,
+        .Water => false,
+        .Basin => false,
+        .Exception => false,
+        .Terrain => false,
+        .Row => false,
+        .Overrides => false,
+        .Material => false,
+        .Ground => false,
+        .Shape => false,
+        .Puddle => false,
+        .EnvCard => false,
+        .Properties => false,
+        .Track => false,
+        .Key => false,
+        .Note => false,
+    }
+}
+
+fn editor_selected_block(doc: sang.SceneDoc, id: str) -> Option<sang.SceneBlock> {
+    if id.is_empty() { return Option.None }
+    sang.scene_find(doc, id)
+}
+
+fn editor_ambient_block(doc: sang.SceneDoc) -> Option<sang.SceneBlock> {
+    for b in doc.blocks {
+        if b.kind == .Ambient && b.id.is_empty() { return Option.Some { value: b.clone() } }
+    }
+    Option.None
+}
+
+fn editor_note_from_block(block: sang.SceneBlock) -> EditorNote {
+    let resolved = sang.scene_get_bool(block.clone(), "resolved") ?? false
+    let target_opt = sang.scene_get_ident(block.clone(), "target")
+    let has_target = target_opt is .Some
+    let target = match target_opt {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    let pos_opt = sang.scene_get_vec3(block.clone(), "position")
+    let has_position = pos_opt is .Some
+    let position = match pos_opt {
+        .Some(p) => p,
+        .None => math.Vec3.ZERO,
+    }
+    let time_opt = sang.scene_get_f32(block.clone(), "time")
+    let has_time = time_opt is .Some
+    let time = match time_opt {
+        .Some(tv) => tv,
+        .None => 0.0f32,
+    }
+    EditorNote {
+        id: block.id.clone()
+        text: sang.scene_get_text(block.clone(), "text") ?? ""
+        target: target
+        has_target: has_target
+        has_position: has_position
+        position: position
+        has_time: has_time
+        time: time
+        resolved: resolved
+    }
+}
+
+pub fn editor_notes(doc: sang.SceneDoc) -> Vec<EditorNote> {
+    let out: Vec<EditorNote> = []
+    for b in doc.blocks {
+        if b.kind == .Note { out.push(editor_note_from_block(b.clone())) }
+    }
+    out
+}
+
+pub fn editor_note_by_id(doc: sang.SceneDoc, id: str) -> Option<EditorNote> {
+    match sang.scene_find(doc, id) {
+        .Some(b) => if b.kind == .Note { Option.Some { value: editor_note_from_block(b) } } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn editor_open_note_count(doc: sang.SceneDoc) -> u64 {
+    let n = 0u64
+    for note in editor_notes(doc) {
+        if !note.resolved { n += 1u64 }
+    }
+    n
+}
+
+pub fn editor_project_block(doc: sang.SceneDoc, cam_id: str, width: f32, height: f32, id: str) -> Option<(f32, f32)> {
+    let block = match sang.scene_find(doc, id) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let anchor = match editor_block_anchor(block) {
+        .Some(a) => a,
+        .None => return Option.None,
+    }
+    let cam = editor_camera_for(doc, cam_id)
+    let vp = editor_view_proj(cam, width, height)
+    let p = sang.project_point(vp, anchor, width, height)
+    if p.visible { Option.Some { value: (p.x, p.y) } } else { Option.None }
+}
+
+fn editor_linear_to_srgb(c: f32) -> f32 {
+    let x = std.num.clamp<f32>(c, 0.0f32, 1.0f32)
+    if x <= 0.0031308f32 { return 12.92f32 * x }
+    1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+}
+
+fn editor_hex_digit(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let idx = if v > 15u8 { 15u64 } else { v.to_u64() }
+    digits[idx..idx + 1u64].clone()
+}
+
+pub fn editor_hex_color(c: math.Vec3) -> str {
+    let r = (std.num.clamp<f32>(editor_linear_to_srgb(c.x), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    let g = (std.num.clamp<f32>(editor_linear_to_srgb(c.y), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    let b = (std.num.clamp<f32>(editor_linear_to_srgb(c.z), 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    "#${editor_hex_digit(r)}${editor_hex_digit(g)}${editor_hex_digit(b)}"
+}
+
+pub fn editor_parse_f32_text(text: str) -> Option<f32> {
+    let t = editor_trim_ws(text)
+    if t.is_empty() { return Option.None }
+    let v: f64 = try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let x = v.to_f32()
+    if !std.f32.is_finite(x) { return Option.None }
+    Option.Some { value: x }
+}
+
+pub fn editor_parse_color_text(text: str) -> Option<sang.SceneValue> {
+    let t = editor_trim_ws(text)
+    if t.is_empty() { return Option.None }
+    if t.byte(0u64) == 35u8 {
+        if sang.scene_hex_linear(t.clone()) is .Some {
+            return Option.Some { value: sang.SceneValue.ColorHex(t) }
+        }
+        return Option.None
+    }
+    match sang.scene_value_parse(t) {
+        .Ok(v) => match v {
+            .Tuple(xs) => if xs.len() == 3u64 { Option.Some { value: sang.SceneValue.Tuple(xs) } } else { Option.None },
+            .ColorHex(h) => Option.Some { value: sang.SceneValue.ColorHex(h) },
+            _ => Option.None,
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+fn editor_draft_float(block_opt: Option<sang.SceneBlock>, key: str, default_value: f32) -> str {
+    match block_opt {
+        .Some(b) => match sang.scene_get_f32(b, key) {
+            .Some(v) => "${v}",
+            .None => "${default_value}",
+        },
+        .None => "${default_value}",
+    }
+}
+
+fn editor_draft_color(block_opt: Option<sang.SceneBlock>, key: str, default_linear: math.Vec3) -> str {
+    match block_opt {
+        .Some(b) => match sang.scene_prop(b, key) {
+            .Some(v) => match v {
+                .ColorHex(_) => editor_value_text(v),
+                .Tuple(xs) => if xs.len() == 3u64 { editor_value_text(v) } else { editor_hex_color(default_linear) },
+                _ => editor_hex_color(default_linear),
+            },
+            .None => editor_hex_color(default_linear),
+        },
+        .None => editor_hex_color(default_linear),
+    }
+}
+
+fn editor_sync_ambient_drafts(mut s: EditorState) {
+    let def = sang.scene_ambient_default()
+    let amb = editor_ambient_block(s.history.present.clone())
+    s.draft_ambient_exposure = editor_draft_float(amb.clone(), "exposure", def.exposure)
+    s.draft_ambient_color = editor_draft_color(amb.clone(), "ambient_color", def.ambient_color)
+    s.draft_ambient_intensity = editor_draft_float(amb.clone(), "ambient_intensity", def.ambient_intensity)
+    s.draft_clear_color = editor_draft_color(amb, "clear_color", def.clear_color)
+}
+
+fn editor_sync_light_drafts(mut s: EditorState) {
+    let doc = s.history.present.clone()
+    let blk: Option<sang.SceneBlock> = match editor_selected_block(doc, s.selected_id.clone()) {
+        .Some(b) => if b.kind == .Light { Option.Some { value: b } } else { Option.None },
+        .None => Option.None,
+    }
+    s.draft_light_color = editor_draft_color(blk.clone(), "color", math.Vec3.new(1.0f32, 0.86f32, 0.68f32))
+    s.draft_light_intensity = editor_draft_float(blk.clone(), "intensity", 8.0f32)
+    s.draft_light_range = editor_draft_float(blk, "range", 10.0f32)
+}
+
+fn editor_sync_note_drafts(mut s: EditorState) {
+    if s.note_edit_id.is_empty() { return }
+    let doc = s.history.present.clone()
+    match editor_note_by_id(doc, s.note_edit_id.clone()) {
+        .Some(n) => {
+            s.draft_note_text = n.text.clone()
+            s.draft_note_time = if n.has_time { "${n.time}" } else { "" }
+        },
+        .None => {
+            s.note_edit_id = ""
+        },
+    }
+}
+
+pub fn editor_sync_drafts(mut s: EditorState) {
+    editor_sync_ambient_drafts(mut s)
+    editor_sync_light_drafts(mut s)
+    editor_sync_note_drafts(mut s)
+}
+
+fn editor_apply_ops_changed(mut s: EditorState, ops: Vec<sang.SceneOp>) -> bool {
+    let before = sang.scene_write(s.history.present.clone())
+    let next_res = sang.scene_apply_batch(s.history.present.clone(), ops.clone())
+    let next = match next_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            s.status = "Edit refused: ${e.message}"
+            return false
+        },
+    }
+    let after = sang.scene_write(next)
+    if before == after { return false }
+    editor_apply_ops(mut s, ops)
+}
+
+fn editor_selected_light(mut s: EditorState) -> Option<sang.SceneBlock> {
+    let doc = s.history.present.clone()
+    let blk: Option<sang.SceneBlock> = match editor_selected_block(doc, s.selected_id.clone()) {
+        .Some(b) => if b.kind == .Light { Option.Some { value: b } } else { Option.None },
+        .None => Option.None,
+    }
+    blk
+}
+
+fn editor_apply_field(mut s: EditorState, field: EditorField) -> bool {
+    match field {
+        .LightColor => {
+            let b = match editor_selected_light(mut s) {
+                .Some(v) => v,
+                .None => { s.status = "Select a light first"; return false },
+            }
+            let val = match editor_parse_color_text(s.draft_light_color.clone()) {
+                .Some(v) => v,
+                .None => { s.status = "Color must be #rrggbb or (r, g, b)"; return false },
+            }
+            let ops = editor_vec1(sang.SceneOp.SetProperty { id: b.id.clone(), key: "color", value: val })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set light color"
+                editor_sync_light_drafts(mut s)
+                true
+            } else { false }
+        },
+        .LightIntensity => {
+            let b = match editor_selected_light(mut s) {
+                .Some(v) => v,
+                .None => { s.status = "Select a light first"; return false },
+            }
+            let v = match editor_parse_f32_text(s.draft_light_intensity.clone()) {
+                .Some(x) => x,
+                .None => { s.status = "Intensity must be a number"; return false },
+            }
+            if v < 0.0f32 { s.status = "Intensity cannot be negative"; return false }
+            let ops = editor_vec1(sang.SceneOp.SetProperty { id: b.id.clone(), key: "intensity", value: sang.SceneValue.Float(v) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set light intensity"
+                editor_sync_light_drafts(mut s)
+                true
+            } else { false }
+        },
+        .LightRange => {
+            let b = match editor_selected_light(mut s) {
+                .Some(v) => v,
+                .None => { s.status = "Select a light first"; return false },
+            }
+            let ty = sang.scene_get_ident(b.clone(), "type") ?? "point"
+            if ty != "point" && ty != "spot" { s.status = "Range applies to point and spot lights"; return false }
+            let v = match editor_parse_f32_text(s.draft_light_range.clone()) {
+                .Some(x) => x,
+                .None => { s.status = "Range must be a number"; return false },
+            }
+            if v <= 0.0f32 { s.status = "Range must be positive"; return false }
+            let ops = editor_vec1(sang.SceneOp.SetProperty { id: b.id.clone(), key: "range", value: sang.SceneValue.Float(v) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set light range"
+                editor_sync_light_drafts(mut s)
+                true
+            } else { false }
+        },
+        .AmbientExposure => {
+            let v = match editor_parse_f32_text(s.draft_ambient_exposure.clone()) {
+                .Some(x) => x,
+                .None => { s.status = "Exposure must be a number"; return false },
+            }
+            if v <= 0.0f32 { s.status = "Exposure must be positive"; return false }
+            let ops = editor_vec1(sang.SceneOp.SetBlockProperty { kind: .Ambient, key: "exposure", value: sang.SceneValue.Float(v) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set ambient exposure"
+                editor_sync_ambient_drafts(mut s)
+                true
+            } else { false }
+        },
+        .AmbientColor => {
+            let val = match editor_parse_color_text(s.draft_ambient_color.clone()) {
+                .Some(v) => v,
+                .None => { s.status = "Color must be #rrggbb or (r, g, b)"; return false },
+            }
+            let ops = editor_vec1(sang.SceneOp.SetBlockProperty { kind: .Ambient, key: "ambient_color", value: val })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set ambient color"
+                editor_sync_ambient_drafts(mut s)
+                true
+            } else { false }
+        },
+        .AmbientIntensity => {
+            let v = match editor_parse_f32_text(s.draft_ambient_intensity.clone()) {
+                .Some(x) => x,
+                .None => { s.status = "Ambient intensity must be a number"; return false },
+            }
+            if v < 0.0f32 { s.status = "Ambient intensity cannot be negative"; return false }
+            let ops = editor_vec1(sang.SceneOp.SetBlockProperty { kind: .Ambient, key: "ambient_intensity", value: sang.SceneValue.Float(v) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set ambient intensity"
+                editor_sync_ambient_drafts(mut s)
+                true
+            } else { false }
+        },
+        .ClearColor => {
+            let val = match editor_parse_color_text(s.draft_clear_color.clone()) {
+                .Some(v) => v,
+                .None => { s.status = "Color must be #rrggbb or (r, g, b)"; return false },
+            }
+            let ops = editor_vec1(sang.SceneOp.SetBlockProperty { kind: .Ambient, key: "clear_color", value: val })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set clear color"
+                editor_sync_ambient_drafts(mut s)
+                true
+            } else { false }
+        },
+        .NoteText | .NoteTime => false,
+    }
+}
+
+fn editor_apply_step(mut s: EditorState, field: EditorField, sign: f32) -> bool {
+    match field {
+        .LightIntensity => {
+            let b = match editor_selected_light(mut s) {
+                .Some(v) => v,
+                .None => { s.status = "Select a light first"; return false },
+            }
+            let cur = sang.scene_get_f32(b.clone(), "intensity") ?? 1.0f32
+            let next = std.num.max<f32>(0.0f32, cur + sign * 1.0f32)
+            let ops = editor_vec1(sang.SceneOp.SetProperty { id: b.id.clone(), key: "intensity", value: sang.SceneValue.Float(next) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set light intensity"
+                editor_sync_light_drafts(mut s)
+                true
+            } else { false }
+        },
+        .LightRange => {
+            let b = match editor_selected_light(mut s) {
+                .Some(v) => v,
+                .None => { s.status = "Select a light first"; return false },
+            }
+            let ty = sang.scene_get_ident(b.clone(), "type") ?? "point"
+            if ty != "point" && ty != "spot" { s.status = "Range applies to point and spot lights"; return false }
+            let cur = sang.scene_get_f32(b.clone(), "range") ?? 10.0f32
+            let next = std.num.max<f32>(0.05f32, cur + sign * 1.0f32)
+            let ops = editor_vec1(sang.SceneOp.SetProperty { id: b.id.clone(), key: "range", value: sang.SceneValue.Float(next) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set light range"
+                editor_sync_light_drafts(mut s)
+                true
+            } else { false }
+        },
+        .AmbientExposure => {
+            let def = sang.scene_ambient_default()
+            let amb = editor_ambient_block(s.history.present.clone())
+            let cur = match amb { .Some(b) => sang.scene_get_f32(b, "exposure") ?? def.exposure, .None => def.exposure }
+            let next = std.num.max<f32>(0.05f32, cur + sign * 0.1f32)
+            let ops = editor_vec1(sang.SceneOp.SetBlockProperty { kind: .Ambient, key: "exposure", value: sang.SceneValue.Float(next) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set ambient exposure"
+                editor_sync_ambient_drafts(mut s)
+                true
+            } else { false }
+        },
+        .AmbientIntensity => {
+            let def = sang.scene_ambient_default()
+            let amb = editor_ambient_block(s.history.present.clone())
+            let cur = match amb { .Some(b) => sang.scene_get_f32(b, "ambient_intensity") ?? def.ambient_intensity, .None => def.ambient_intensity }
+            let next = std.num.max<f32>(0.0f32, cur + sign * 0.05f32)
+            let ops = editor_vec1(sang.SceneOp.SetBlockProperty { kind: .Ambient, key: "ambient_intensity", value: sang.SceneValue.Float(next) })
+            if editor_apply_ops_changed(mut s, ops) {
+                s.status = "Set ambient intensity"
+                editor_sync_ambient_drafts(mut s)
+                true
+            } else { false }
+        },
+        .NoteText | .NoteTime | .LightColor | .AmbientColor | .ClearColor => false,
+    }
+}
+
+fn editor_toggle_light_shadow(mut s: EditorState) -> bool {
+    let b = match editor_selected_light(mut s) {
+        .Some(v) => v,
+        .None => { s.status = "Select a light first"; return false },
+    }
+    let cur = sang.scene_get_bool(b.clone(), "shadow") ?? false
+    let ops = editor_vec1(sang.SceneOp.SetProperty { id: b.id.clone(), key: "shadow", value: sang.SceneValue.Bool(!cur) })
+    if editor_apply_ops_changed(mut s, ops) {
+        s.status = if cur { "Disabled light shadows" } else { "Enabled light shadows" }
+        true
+    } else { false }
+}
+
+fn editor_note_status(mut s: EditorState, text: str) {
+    s.note_status = text.clone()
+    s.status = text.clone()
+}
+
+fn editor_note_new(mut s: EditorState) -> bool {
+    if s.preview { return false }
+    let text = editor_trim_ws(s.draft_note_text.clone())
+    if text.is_empty() {
+        editor_note_status(mut s, "Type note text before adding a note")
+        return false
+    }
+    let time_text = editor_trim_ws(s.draft_note_time.clone())
+    let time_opt: Option<f32> = if time_text.is_empty() {
+        Option.None
+    } else {
+        let parsed = editor_parse_f32_text(time_text.clone())
+        match parsed {
+            .Some(v) => if v < 0.0f32 { editor_note_status(mut s, "Time must be non-negative seconds"); return false } else { Option.Some { value: v } },
+            .None => { editor_note_status(mut s, "Time must be a number in seconds"); return false },
+        }
+    }
+    let doc = s.history.present.clone()
+    let id = editor_unique_id(doc.clone(), "note")
+    let cam = editor_camera_for(doc.clone(), s.camera_id.clone())
+    let sel_opt = editor_selected_block(doc.clone(), s.selected_id.clone())
+    let sel_pos: Option<math.Vec3> = match sel_opt {
+        .Some(sel) => editor_block_anchor(sel),
+        .None => Option.None,
+    }
+    let pos = match sel_pos {
+        .Some(p) => p,
+        .None => cam.target,
+    }
+    let mut_b = sang.scene_block_new(.Note, id.clone())
+    mut_b = sang.scene_block_set(mut_b, "text", sang.SceneValue.Text(text.clone()))
+    if !s.selected_id.is_empty() && sang.scene_id_exists(doc.clone(), s.selected_id.clone()) {
+        mut_b = sang.scene_block_set(mut_b, "target", sang.SceneValue.Ident(s.selected_id.clone()))
+    }
+    mut_b = sang.scene_block_set(mut_b, "position", sang.SceneValue.Tuple([pos.x, pos.y, pos.z]))
+    if time_opt is .Some {
+        let tv = match time_opt { .Some(x) => x, .None => 0.0f32 }
+        mut_b = sang.scene_block_set(mut_b, "time", sang.SceneValue.Float(tv))
+    }
+    let ops: Vec<sang.SceneOp> = []
+    ops.push(sang.SceneOp.Add { block: mut_b })
+    if editor_apply_ops_changed(mut s, ops) {
+        s.note_edit_id = id.clone()
+        s.draft_note_text = text.clone()
+        editor_note_status(mut s, "Added note ${id}")
+        true
+    } else {
+        editor_note_status(mut s, "Could not add note")
+        false
+    }
+}
+
+fn editor_note_select(mut s: EditorState, id: str) {
+    let doc = s.history.present.clone()
+    match editor_note_by_id(doc.clone(), id.clone()) {
+        .Some(n) => {
+            s.note_edit_id = n.id.clone()
+            editor_sync_note_drafts(mut s)
+            if n.has_target && sang.scene_id_exists(doc.clone(), n.target.clone()) {
+                s.selected_id = n.target.clone()
+                editor_sync_light_drafts(mut s)
+            }
+            editor_note_status(mut s, "Editing note ${n.id}")
+        },
+        .None => editor_note_status(mut s, "Note not found: ${id}"),
+    }
+}
+
+fn editor_note_save(mut s: EditorState) -> bool {
+    if s.note_edit_id.is_empty() {
+        editor_note_status(mut s, "Select a note to edit first")
+        return false
+    }
+    let doc = s.history.present.clone()
+    let note = match editor_note_by_id(doc, s.note_edit_id.clone()) {
+        .Some(n) => n,
+        .None => { editor_note_status(mut s, "Selected note no longer exists"); return false },
+    }
+    let text = editor_trim_ws(s.draft_note_text.clone())
+    if text.is_empty() {
+        editor_note_status(mut s, "Note text cannot be empty")
+        return false
+    }
+    let time_text = editor_trim_ws(s.draft_note_time.clone())
+    let ops: Vec<sang.SceneOp> = []
+    ops.push(sang.SceneOp.SetProperty { id: note.id.clone(), key: "text", value: sang.SceneValue.Text(text.clone()) })
+    if time_text.is_empty() {
+        if note.has_time {
+            ops.push(sang.SceneOp.UnsetProperty { id: note.id.clone(), key: "time" })
+        }
+    } else {
+        let parsed = editor_parse_f32_text(time_text)
+        let tv = match parsed {
+            .Some(v) => if v < 0.0f32 { editor_note_status(mut s, "Time must be non-negative seconds"); return false } else { v },
+            .None => { editor_note_status(mut s, "Time must be a number in seconds"); return false },
+        }
+        ops.push(sang.SceneOp.SetProperty { id: note.id.clone(), key: "time", value: sang.SceneValue.Float(tv) })
+    }
+    if editor_apply_ops_changed(mut s, ops) {
+        editor_sync_note_drafts(mut s)
+        editor_note_status(mut s, "Updated note ${note.id}")
+        true
+    } else {
+        editor_note_status(mut s, "No change to note ${note.id}")
+        false
+    }
+}
+
+fn editor_note_retarget(mut s: EditorState) -> bool {
+    if s.note_edit_id.is_empty() {
+        editor_note_status(mut s, "Select a note to edit first")
+        return false
+    }
+    let doc = s.history.present.clone()
+    if editor_note_by_id(doc.clone(), s.note_edit_id.clone()) is .None {
+        editor_note_status(mut s, "Selected note no longer exists")
+        return false
+    }
+    let sel = match editor_selected_block(doc.clone(), s.selected_id.clone()) {
+        .Some(b) => b,
+        .None => { editor_note_status(mut s, "Select an object to link the note to"); return false },
+    }
+    let pos = editor_block_anchor(sel.clone()) ?? editor_camera_for(doc.clone(), s.camera_id.clone()).target
+    let ops: Vec<sang.SceneOp> = []
+    ops.push(sang.SceneOp.SetProperty { id: s.note_edit_id.clone(), key: "target", value: sang.SceneValue.Ident(sel.id.clone()) })
+    ops.push(sang.SceneOp.SetProperty { id: s.note_edit_id.clone(), key: "position", value: sang.SceneValue.Tuple([pos.x, pos.y, pos.z]) })
+    if editor_apply_ops_changed(mut s, ops) {
+        editor_note_status(mut s, "Linked note ${s.note_edit_id} to ${sel.id}")
+        true
+    } else { false }
+}
+
+fn editor_note_set_resolved(mut s: EditorState, id: str, want: bool) -> bool {
+    let doc = s.history.present.clone()
+    match editor_note_by_id(doc, id.clone()) {
+        .None => { editor_note_status(mut s, "Note not found: ${id}"); return false },
+        .Some(_) => {},
+    }
+    let ops = editor_vec1(sang.SceneOp.SetProperty { id: id.clone(), key: "resolved", value: sang.SceneValue.Bool(want) })
+    if editor_apply_ops_changed(mut s, ops) {
+        let state = if want { "resolved" } else { "reopened" }
+        editor_note_status(mut s, "Note ${id} ${state}")
+        true
+    } else {
+        let state = if want { "already resolved" } else { "already open" }
+        editor_note_status(mut s, "Note ${id} is ${state}")
+        false
+    }
+}
+
+fn editor_note_delete(mut s: EditorState, id: str) -> bool {
+    let ops = editor_vec1(sang.SceneOp.Remove { id: id.clone() })
+    if editor_apply_ops_changed(mut s, ops) {
+        if s.note_edit_id == id { s.note_edit_id = "" }
+        editor_note_status(mut s, "Deleted note ${id}")
+        true
+    } else { false }
+}
+
+fn editor_wheel(mut s: EditorState, dy: f32, shift_in: bool, ctrl_in: bool) -> bool {
+    if s.preview || s.selected_id.is_empty() || dy == 0.0f32 { return false }
+    let shift = shift_in || s.mods_shift
+    let ctrl = ctrl_in || s.mods_ctrl
+    let sign = if dy < 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let doc = s.history.present.clone()
+    let block = match editor_selected_block(doc, s.selected_id.clone()) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if shift {
+        if !editor_block_has_position(block.kind) {
+            s.status = "Vertical move applies to objects with a position"
+            return false
+        }
+        let step = if s.snap_enabled { s.snap_pos } else { EDITOR_NUDGE_FREE }
+        let ops = editor_vec1(sang.SceneOp.Move { id: block.id.clone(), dx: 0.0f32, dy: sign * step, dz: 0.0f32 })
+        if editor_apply_ops_changed(mut s, ops) {
+            s.status = if sign > 0.0f32 { "Raised ${block.id}" } else { "Lowered ${block.id}" }
+            return true
+        }
+        return false
+    }
+    if ctrl {
+        if block.kind != .Instance {
+            s.status = "Scale applies to instances"
+            return false
+        }
+        let cur = editor_block_scale(block.clone())
+        let next_raw = cur + sign * EDITOR_SCALE_STEP
+        let next = if next_raw < 0.05f32 { 0.05f32 } else { std.f32.round(next_raw * 1000.0f32) / 1000.0f32 }
+        let ops = editor_vec1(sang.SceneOp.Scale { id: block.id.clone(), scale: next })
+        if editor_apply_ops_changed(mut s, ops) {
+            s.status = "Scaled ${block.id} to ${next}"
+            return true
+        }
+        return false
+    }
+    let has_yaw = match block.kind {
+        .Instance => true,
+        .Group => true,
+        .Collider => true,
+        .Marker => true,
+        _ => false,
+    }
+    if !has_yaw {
+        s.status = "Rotation applies to instances, groups, colliders and markers"
+        return false
+    }
+    let step = if s.snap_enabled && s.snap_angle > 0.0f32 { s.snap_angle } else { 5.0f32 }
+    let ops = editor_vec1(sang.SceneOp.Rotate { id: block.id.clone(), delta_deg: sign * step })
+    if editor_apply_ops_changed(mut s, ops) {
+        s.status = "Rotated ${block.id}"
+        return true
+    }
+    false
+}
+
+pub fn editor_update(mut s: EditorState, move msg: EditorMsg) -> Vec<EditorEffect> {
+    let effects: Vec<EditorEffect> = []
+    match move msg {
+        .Select { id } => {
+            editor_select(mut s, id)
+            s.note_edit_id = ""
+            editor_sync_light_drafts(mut s)
+        },
+        .ViewportDown { x, y, rect_x, rect_y } => {
+            if s.preview { return effects }
+            let px = rect_x + x
+            let py = rect_y + y
+            let doc = s.history.present.clone()
+            let hit = editor_pick_block(doc.clone(), s.camera_id.clone(), s.win_w, s.win_h, px, py)
+            match hit {
+                .Some(id) => {
+                    editor_select(mut s, id.clone())
+                    s.note_edit_id = ""
+                    editor_sync_light_drafts(mut s)
+                    let block = match sang.scene_find(doc.clone(), id.clone()) {
+                        .Some(b) => b,
+                        .None => return effects,
+                    }
+                    if !editor_block_has_position(block.kind) {
+                        s.drag_active = false
+                        return effects
+                    }
+                    match editor_block_anchor(block) {
+                        .Some(anchor) => {
+                            s.drag_active = true
+                            s.drag_id = id
+                            s.drag_moved = false
+                            s.drag_exceeded = false
+                            s.drag_plane_y = anchor.y
+                            s.drag_rect_x = rect_x
+                            s.drag_rect_y = rect_y
+                            s.drag_start_x = px
+                            s.drag_start_y = py
+                            s.drag_origin = editor_unproject_plane(doc.clone(), s.camera_id.clone(), s.win_w, s.win_h, px, py, anchor.y)
+                            s.drag_base_doc = .Some(doc)
+                        },
+                        .None => {
+                            s.drag_active = false
+                        },
+                    }
+                },
+                .None => {
+                    s.selected_id = ""
+                    s.note_edit_id = ""
+                    s.drag_active = false
+                    s.drag_origin = Option.None
+                    s.drag_base_doc = Option.None
+                },
+            }
+        },
+        .ViewportMove { x, y } => {
+            if !s.drag_active || s.drag_id.is_empty() || s.preview { return effects }
+            let base = match s.drag_base_doc.clone() {
+                .Some(d) => d,
+                .None => return effects,
+            };
+            let origin = match s.drag_origin {
+                .Some(v) => v,
+                .None => return effects,
+            };
+            let px = s.drag_rect_x + x
+            let py = s.drag_rect_y + y
+            if !s.drag_exceeded {
+                let ddx = px - s.drag_start_x
+                let ddy = py - s.drag_start_y
+                if ddx * ddx + ddy * ddy < 16.0f32 { return effects }
+                s.drag_exceeded = true
+            }
+            let now = match editor_unproject_plane(base.clone(), s.camera_id.clone(), s.win_w, s.win_h, px, py, s.drag_plane_y) {
+                .Some(v) => v,
+                .None => return effects,
+            };
+            let block = match sang.scene_find(base.clone(), s.drag_id.clone()) {
+                .Some(b) => b,
+                .None => return effects,
+            };
+            let orig = sang.scene_get_vec3(block, "position") ?? math.Vec3.ZERO
+            let delta = now.sub(origin)
+            let nx = orig.x + delta.x
+            let ny = orig.y
+            let nz = orig.z + delta.z
+            if s.snap_enabled {
+                nx = editor_snap_value(nx, s.snap_pos)
+                nz = editor_snap_value(nz, s.snap_pos)
+            }
+            let op = sang.SceneOp.MoveTo { id: s.drag_id.clone(), x: nx, y: ny, z: nz }
+            let res = sang.scene_apply(base, op)
+            match move res {
+                .Ok(d) => {
+                    let before = sang.scene_write(s.history.present.clone())
+                    let after = sang.scene_write(d)
+                    if before != after {
+                        s.history.present = move d
+                        s.doc_version += 1u64
+                        s.drag_moved = true
+                        s.status = "Dragging ${s.drag_id}"
+                    }
+                },
+                .Err(_) => (),
+            }
+        },
+        .ViewportUp => {
+            if s.drag_active {
+                if s.drag_moved {
+                    match s.drag_base_doc.clone() {
+                        .Some(base) => {
+                            s.history.past.push(move base)
+                            s.history.future.clear()
+                            s.doc_version += 1u64
+                            s.reload_conflict = false
+                            s.status = "Moved ${s.drag_id}"
+                            effects.push(EditorEffect.Check)
+                        },
+                        .None => (),
+                    }
+                } else if s.drag_exceeded {
+                    s.status = "No move (below snap step)"
+                }
+                s.drag_active = false
+                s.drag_id = ""
+                s.drag_moved = false
+                s.drag_exceeded = false
+                s.drag_origin = Option.None
+                s.drag_base_doc = Option.None
+            }
+        },
+        .ViewportCancel => {
+            if s.drag_active {
+                if s.drag_moved {
+                    match s.drag_base_doc.clone() {
+                        .Some(base) => {
+                            s.history.present = move base
+                            s.doc_version += 1u64
+                            s.status = "Drag cancelled"
+                        },
+                        .None => (),
+                    }
+                }
+                s.drag_active = false
+                s.drag_id = ""
+                s.drag_moved = false
+                s.drag_exceeded = false
+                s.drag_origin = Option.None
+                s.drag_base_doc = Option.None
+            }
+        },
+        .ViewportWheel { dy, shift, ctrl } => {
+            if editor_wheel(mut s, dy, shift, ctrl) {
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .Modifiers { shift, cmd, ctrl } => {
+            s.mods_shift = shift
+            s.mods_ctrl = cmd || ctrl
+        },
+        .Pointer { x, y, visible } => {
+            s.pointer_x = x
+            s.pointer_y = y
+            s.pointer_visible = visible
+        },
+        .Undo => {
+            if s.preview { return effects }
+            if sang.scene_undo(mut s.history) {
+                s.doc_version += 1u64
+                s.reload_conflict = false
+                editor_keep_selection(mut s)
+                editor_sync_drafts(mut s)
+                s.status = "Undo"
+                effects.push(EditorEffect.Check)
+            } else {
+                s.status = "Nothing to undo"
+            }
+        },
+        .Redo => {
+            if s.preview { return effects }
+            if sang.scene_redo(mut s.history) {
+                s.doc_version += 1u64
+                s.reload_conflict = false
+                editor_keep_selection(mut s)
+                editor_sync_drafts(mut s)
+                s.status = "Redo"
+                effects.push(EditorEffect.Check)
+            } else {
+                s.status = "Nothing to redo"
+            }
+        },
+        .Duplicate => {
+            if s.preview || s.selected_id.is_empty() { return effects }
+            let id = s.selected_id.clone()
+            let new_id = editor_unique_id(s.history.present.clone(), id)
+            let op = sang.SceneOp.Duplicate { id: id.clone(), new_id: new_id.clone() }
+            if editor_apply_ops(mut s, editor_vec1(op)) {
+                s.selected_id = new_id.clone()
+                s.status = "Duplicated ${id} as ${new_id}"
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .Delete => {
+            if s.preview || s.selected_id.is_empty() { return effects }
+            let id = s.selected_id.clone()
+            let op = sang.SceneOp.Remove { id: id.clone() }
+            if editor_apply_ops(mut s, editor_vec1(op)) {
+                s.selected_id = ""
+                s.status = "Removed ${id}"
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .Nudge { dx, dy, dz } => {
+            if s.preview || s.selected_id.is_empty() { return effects }
+            let step = if s.snap_enabled { s.snap_pos } else { EDITOR_NUDGE_FREE }
+            let op = sang.SceneOp.Move {
+                id: s.selected_id.clone()
+                dx: dx * step
+                dy: dy * step
+                dz: dz * step
+            }
+            if editor_apply_ops(mut s, editor_vec1(op)) {
+                s.status = "Moved ${s.selected_id}"
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .Rotate { sign } => {
+            if s.preview || s.selected_id.is_empty() { return effects }
+            let step = if s.snap_enabled && s.snap_angle > 0.0f32 { s.snap_angle } else { 5.0f32 }
+            let op = sang.SceneOp.Rotate { id: s.selected_id.clone(), delta_deg: sign * step }
+            if editor_apply_ops(mut s, editor_vec1(op)) {
+                s.status = "Rotated ${s.selected_id}"
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .ScaleBy { sign } => {
+            if s.preview || s.selected_id.is_empty() { return effects }
+            let doc = s.history.present.clone()
+            let block = match sang.scene_find(doc, s.selected_id.clone()) {
+                .Some(b) => b,
+                .None => return effects,
+            };
+            if block.kind != .Instance { return effects }
+            let cur = editor_block_scale(block)
+            let next = cur + sign * EDITOR_SCALE_STEP
+            let clamped = if next < 0.05f32 { 0.05f32 } else { next }
+            let op = sang.SceneOp.Scale { id: s.selected_id.clone(), scale: clamped }
+            if editor_apply_ops(mut s, editor_vec1(op)) {
+                s.status = "Scaled ${s.selected_id} to ${clamped}"
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .ToggleSnap => {
+            s.snap_enabled = !s.snap_enabled
+            s.status = if s.snap_enabled { "Snap on: ${s.snap_pos} m / ${s.snap_angle} deg" } else { "Snap off" }
+        },
+        .TogglePreview => {
+            s.preview = !s.preview
+            s.status = if s.preview { "Preview mode — press P or the button to exit" } else { "Editing mode" }
+        },
+        .ToggleMessages => {
+            s.messages_open = !s.messages_open
+            if s.messages_open { s.notes_open = false }
+        },
+        .ToggleNotes => {
+            s.notes_open = !s.notes_open
+            if s.notes_open { s.messages_open = false }
+        },
+        .NoteNew => {
+            if editor_note_new(mut s) { effects.push(EditorEffect.Check) }
+        },
+        .NoteSelect { id } => {
+            editor_note_select(mut s, id)
+        },
+        .NoteSave => {
+            if editor_note_save(mut s) { effects.push(EditorEffect.Check) }
+        },
+        .NoteRetarget => {
+            if editor_note_retarget(mut s) { effects.push(EditorEffect.Check) }
+        },
+        .NoteResolve { id } => {
+            if editor_note_set_resolved(mut s, id, true) { effects.push(EditorEffect.Check) }
+        },
+        .NoteReopen { id } => {
+            if editor_note_set_resolved(mut s, id, false) { effects.push(EditorEffect.Check) }
+        },
+        .NoteDelete { id } => {
+            if editor_note_delete(mut s, id) { effects.push(EditorEffect.Check) }
+        },
+        .FieldEdited { field: _, change: _ } => {},
+        .FieldDraft { field, text } => {
+            match field {
+                .NoteText => s.draft_note_text = text,
+                .NoteTime => s.draft_note_time = text,
+                .LightColor => s.draft_light_color = text,
+                .LightIntensity => s.draft_light_intensity = text,
+                .LightRange => s.draft_light_range = text,
+                .AmbientExposure => s.draft_ambient_exposure = text,
+                .AmbientColor => s.draft_ambient_color = text,
+                .AmbientIntensity => s.draft_ambient_intensity = text,
+                .ClearColor => s.draft_clear_color = text,
+            }
+        },
+        .FieldApply { field } => {
+            if editor_apply_field(mut s, field) { effects.push(EditorEffect.Check) }
+        },
+        .FieldStep { field, sign } => {
+            if editor_apply_step(mut s, field, sign) { effects.push(EditorEffect.Check) }
+        },
+        .LightShadowToggle => {
+            if editor_toggle_light_shadow(mut s) { effects.push(EditorEffect.Check) }
+        },
+        .AddInstance { library_index } => {
+            if !s.preview {
+                editor_add_instance(mut s, library_index)
+                editor_sync_light_drafts(mut s)
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .AddLight => {
+            if !s.preview {
+                editor_add_light(mut s)
+                editor_sync_light_drafts(mut s)
+                effects.push(EditorEffect.Check)
+            }
+        },
+        .Save => effects.push(EditorEffect.Save),
+        .Export => effects.push(EditorEffect.Export),
+        .ReloadFile => effects.push(EditorEffect.ReloadFile),
+        .MessageRequestSet { text } => {
+            s.request_text = text
+        },
+        .MessageRequestEdited { change } => {
+            let _ = change
+        },
+        .MessageSend => {
+            if s.command.is_empty() {
+                s.message_phase = .Error
+                s.message_status = "Message box disabled: no command configured (start with --command or SANG_EDITOR_COMMAND)"
+                return effects
+            }
+            if editor_trim_ws(s.request_text.clone()).is_empty() {
+                s.message_phase = .Error
+                s.message_status = "Type a request before sending"
+                return effects
+            }
+            s.message_phase = .Running
+            s.message_status = "Running command..."
+            s.command_output = ""
+            s.proposed_doc = Option.None
+            s.diff_lines = []
+            s.diff_added = 0u64
+            s.diff_removed = 0u64
+            s.before_text = ""
+            s.after_text = ""
+            effects.push(EditorEffect.RunCommand)
+        },
+        .MessageAccept => {
+            if s.message_phase != .Proposal { return effects }
+            let doc = match s.proposed_doc.clone() {
+                .Some(d) => d,
+                .None => return effects,
+            };
+            let before = s.history.present.clone()
+            s.history.past.push(move before)
+            s.history.future.clear()
+            s.history.present = doc
+            s.doc_version += 1u64
+            s.reload_conflict = false
+            s.proposed_doc = Option.None
+            s.diff_lines = []
+            s.diff_added = 0u64
+            s.diff_removed = 0u64
+            s.before_text = ""
+            s.after_text = ""
+            s.message_phase = .Idle
+            s.message_status = "Applied and saved"
+            s.messages_open = false
+            s.status = "Applied proposal and saved"
+            editor_keep_selection(mut s)
+            editor_sync_drafts(mut s)
+            effects.push(EditorEffect.Save)
+            effects.push(EditorEffect.Check)
+        },
+        .MessageCancel => {
+            s.proposed_doc = Option.None
+            s.diff_lines = []
+            s.diff_added = 0u64
+            s.diff_removed = 0u64
+            s.before_text = ""
+            s.after_text = ""
+            s.command_output = ""
+            if s.message_phase == .Running {
+                s.message_status = "Command still running"
+            } else {
+                s.message_phase = .Idle
+                s.message_status = "Proposal discarded — scene unchanged"
+            }
+        },
+        .CommandDone { outcome } => {
+            editor_command_done(mut s, outcome)
+        },
+    }
+    effects
+}
+
+pub fn editor_trim_ws(text: str) -> str {
+    let start = 0u64
+    while start < text.len() {
+        let c = text.byte(start)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { start += 1u64 } else { break }
+    }
+    let end = text.len()
+    while end > start {
+        let c = text.byte(end - 1u64)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { end -= 1u64 } else { break }
+    }
+    text[start..end].clone()
+}

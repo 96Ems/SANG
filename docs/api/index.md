@@ -12,8 +12,10 @@ documented here.
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
+| Deterministic parallel tasks (package `sang.core.tasks`) | [tasks.md](tasks.md) | Explicit chunk tickets, `parallel_chunks` / `par_map` / `par_reduce`, caller buffers and ordered bit-identical reductions over `std.tasks` |
 | 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
 | Physics queries (package `sang_physics.queries`) | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World`, with layer/mask/sensor filters |
+| Dense grid counting sort (package `sang_physics`) | [grid-sort.md](grid-sort.md) | Stable counting sort in a dense XZ grid: per-cell counts, prefix offsets, stable index placement, cell iteration, radius queries, nearest point; zero-allocation rebuilds |
 | Corpses | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
 | Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
 | Input & Debug | [input.md](input.md) | Native mouse and keyboard, gamepad, named actions, picking, interaction, metrics |
@@ -31,6 +33,8 @@ documented here.
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
 | Scene | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, runtime plans, resource loading |
 | Cinematics | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic controls, pure deterministic evaluation and player, cinematic GPU render submission |
+| Editor (package `sang_editor`) | [editor.md](editor.md) | Visual scene editor v0: 3D viewport, object list, inspector, ambient and light controls, thumbnail model palette, persistent scene notes, mouse drag/wheel manipulation, clickable findings, undo/redo, reload, export, headless captures and deterministic mouse demo |
+| Editor messages | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, before/after diff, explicit Send, Accept and Cancel |
 | Saves | [saves.md](saves.md) | Versioned atomic save files, backup copy, corruption detection, explicit migration, Linux and Windows save folders |
 | Hot reload | [reload.md](reload.md) | Development-time reloading of models and textures on the resource registry |
 | Viewer & Tools | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, render scale |
