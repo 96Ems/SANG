@@ -244,10 +244,129 @@ priv fn sp_integrate_positions(mut w: World, h: f32) {
         let .Some(b) = s_opt else { continue }
         if b.kind == BodyKind.Static { continue }
         if b.kind == BodyKind.Dynamic && b.sleeping { continue }
-        let np = b.position.add(b.linear_velocity.scale(h))
+        let f = 1.0f32
+        if b.kind == BodyKind.Dynamic && b.ccd {
+            f = sp_ccd_fraction(w, b, h)
+        }
+        let np = b.position.add(b.linear_velocity.scale(h * f))
         let nr = b.rotation.integrate(b.angular_velocity, h)
         sp_put(mut w, i.to_u32(), Body { position: np, rotation: nr, ..b })
     }
+}
+
+// --- Continuous collision (ccd flag) -----------------------------------------
+
+// Fraction of this sub-step's linear motion a ccd body may travel before its
+// first contact, found by conservative advancement on the shape distance
+// (gjk_distance) against every convex part of every broadphase pair
+// involving one of its colliders. Returns 1.0 when the path is clear. Pairs
+// already in contact at t=0 are skipped (left to the solver, so resting
+// contacts do not jitter). Linear motion only: rotation is bounded by the
+// swept AABB at pair discovery. Pairs without a distance query (trimesh,
+// heightfield targets) are skipped: their handlers already cover them or
+// fail loudly. Deterministic: fixed iteration count over canonically ordered
+// pairs and parts, no allocation. Only the ccd body's own displacement is
+// clamped by the resulting fraction.
+priv fn sp_ccd_fraction(w: World, b: Body, h: f32) -> f32 {
+    let d = b.linear_velocity.scale(h)
+    if d.length_sq() <= 1e-12f32 { return 1.0f32 }
+    let f = 1.0f32
+    let npairs = w.solver.broadphase.pair_count()
+    for pi in 0..npairs {
+        let p = w.solver.broadphase.pairs()[pi]
+        let mine_a = false
+        let mine_b = false
+        for k in 0..b.collider_count.to_u64() {
+            let cid = b.colliders[k]
+            if cid.slot == p.a.slot && cid.gen == p.a.gen { mine_a = true }
+            if cid.slot == p.b.slot && cid.gen == p.b.gen { mine_b = true }
+        }
+        if !mine_a && !mine_b { continue }
+        let my_id = if mine_a { p.a } else { p.b }
+        let other_id = if mine_a { p.b } else { p.a }
+        let ca_opt = collider_of(w, my_id)
+        let cb_opt = collider_of(w, other_id)
+        let .Some(ca) = ca_opt else { continue }
+        let .Some(cb) = cb_opt else { continue }
+        if ca.is_sensor || cb.is_sensor { continue }
+        let ba_opt = sp_body(w, ca.body_slot)
+        let bb_opt = sp_body(w, cb.body_slot)
+        let .Some(ba) = ba_opt else { continue }
+        let .Some(bb) = bb_opt else { continue }
+        let pa = collider_world_pose(ba, ca)
+        let pb = collider_world_pose(bb, cb)
+        let a_pose = ShapePose { position: pa.0, rotation: pa.1 }
+        let b_pose = ShapePose { position: pb.0, rotation: pb.1 }
+        let da = if ba.kind == BodyKind.Static || (ba.kind == BodyKind.Dynamic && ba.sleeping) { math.Vec3.ZERO } else { ba.linear_velocity.scale(h) }
+        let db = if bb.kind == BodyKind.Static || (bb.kind == BodyKind.Dynamic && bb.sleeping) { math.Vec3.ZERO } else { bb.linear_velocity.scale(h) }
+        let rel = da.sub(db)
+        let rel_len = rel.length()
+        if rel_len <= 1e-12f32 { continue }
+        let na = sp_ccd_parts(w, ca.shape)
+        let nb = sp_ccd_parts(w, cb.shape)
+        let ia = 0u64
+        while ia < na {
+            let apart = sp_ccd_part(w, ca.shape, a_pose, ia)
+            let ib = 0u64
+            while ib < nb {
+                let bpart = sp_ccd_part(w, cb.shape, b_pose, ib)
+                let t_opt = sp_ccd_advance_pair(w, apart.0, apart.1, da, bpart.0, bpart.1, db, rel_len)
+                let t = t_opt ?? 1.0f32
+                if t < f { f = t }
+                ib = ib + 1u64
+            }
+            ia = ia + 1u64
+        }
+    }
+    f
+}
+
+// Number of convex parts of a shape (1 for non-compounds, 0 for stale ids).
+priv fn sp_ccd_parts(w: World, shape: Shape) -> u64 {
+    let Shape.Compound { compound: cid } = shape else { return 1u64 }
+    if !w.store.compounds.valid(cid.slot, cid.gen) { return 0u64 }
+    let s = w.store.compounds.slots[cid.slot.to_u64()].value
+    let .Some(cs) = s else { return 0u64 }
+    cs.parts.len()
+}
+
+// Part i of a shape in the collider pose (identity for non-compounds).
+priv fn sp_ccd_part(w: World, shape: Shape, pose: ShapePose, i: u64) -> (Shape, ShapePose) {
+    let Shape.Compound { compound: cid } = shape else { return (shape, pose) }
+    if !w.store.compounds.valid(cid.slot, cid.gen) { return (shape, pose) }
+    let s = w.store.compounds.slots[cid.slot.to_u64()].value
+    let .Some(cs) = s else { return (shape, pose) }
+    let part = cs.parts[i]
+    let pp = dp_pose_compose(pose, part.offset, part.rotation)
+    (part.shape, pp)
+}
+
+// Conservative advancement for one convex part pair over the sub-step.
+// Returns the fraction before first contact, 1.0 when the path is clear,
+// and .None when the pair has no distance query or is already in contact
+// at t=0 (the caller leaves such pairs to the solver).
+priv fn sp_ccd_advance_pair(w: World, sa: Shape, pa: ShapePose, da: math.Vec3, sb: Shape, pb: ShapePose, db: math.Vec3, rel_len: f32) -> Option<f32> {
+    let t = 0.0f32
+    let i = 0u64
+    while i < 9u64 {
+        let pa_t = ShapePose { position: pa.position.add(da.scale(t)), rotation: pa.rotation }
+        let pb_t = ShapePose { position: pb.position.add(db.scale(t)), rotation: pb.rotation }
+        let dist_opt = gjk_distance(w.store, sa, pa_t, sb, pb_t)
+        let .Some(dist) = dist_opt else { return .None }
+        let GjkDistance.Separated { distance } = dist else {
+            if t <= 0.0f32 { return .None }
+            return .Some(std.f32.min(t + 0.02f32, 1.0f32))
+        }
+        if distance <= 1e-9f64 {
+            if t <= 0.0f32 { return .None }
+            return .Some(std.f32.min(t + 0.02f32, 1.0f32))
+        }
+        let nt = t + std.f64.to_f32(distance) / rel_len
+        if nt >= 1.0f32 { return .Some(1.0f32) }
+        t = nt
+        i = i + 1u64
+    }
+    .Some(t)
 }
 
 // --- Broadphase sync ---------------------------------------------------------
