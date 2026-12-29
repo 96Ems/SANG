@@ -1,0 +1,384 @@
+namespace sang_cli
+
+// ============================================================================
+// sang_cli::cine_commands — 'sang cine check' and 'sang cine render'
+// (evaluated cinematic frame at --at <t>, or a reproducible vignette sheet).
+// ============================================================================
+
+const CINE_VIGNETTE_COUNT: u64 = 6u64
+const CINE_VIGNETTE_COLS: u64 = 3u64
+const CINE_VIGNETTE_GAP: u64 = 8u64
+
+fn cine_emit_error(json: bool, command: str, code: u8, kind: str, file: str, line: u64, col: u64, message: str, remedy: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        cli_out(cli_error_json(command, code, kind, file, line, col, message, remedy))
+        cli_out("\n")
+    } else {
+        cli_err("${file}:${line}:${col}: ${kind}: ${message} (fix: ${remedy})")
+    }
+    code
+}
+
+pub fn cmd_cine_check(path: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded = scene_load_checked(path.clone(), "cine.check", json)
+    let doc = match move loaded {
+        .Ok(d) => d,
+        .Err(e) => {
+            if e.kind == "not_found" { return scene_print_error("cine.check", 3u8, json, e, path.clone()) }
+            return scene_print_error("cine.check", 4u8, json, e, path.clone())
+        },
+    }
+    let base_dir = cli_scene_base_dir(path.clone())
+    let report = sang.cine_check(doc.clone(), base_dir)
+    let ok = report.findings.len() == 0u64
+    let code: u8 = if ok { 0u8 } else { 4u8 }
+    if json {
+        let out: str = "{\"schema_version\": ${CLI_SCHEMA_VERSION}, \"ok\": ${cli_json_bool(ok)}, \"command\": \"cine.check\", \"code\": ${code}, \"scene\": "
+        out.push(cli_json_str(path.clone()))
+        out.push(", \"format\": ${doc.format}, \"errors\": ${report.errors}, \"warnings\": ${report.warnings}, \"tracks\": ${report.tracks}, \"keys\": ${report.keys}, \"duration\": ${report.duration}, \"findings\": ")
+        out.push(cli_diags_json(report.findings.clone(), path.clone()))
+        out.push("}")
+        cli_out(out)
+        cli_out("\n")
+    } else {
+        for d in report.findings {
+            cli_out(sang.scene_diagnostic_line(path.clone(), d))
+            cli_out("\n")
+        }
+        cli_out("${report.errors} error(s), ${report.warnings} warning(s), tracks: ${report.tracks}, keys: ${report.keys}, duration: ${report.duration}s\n")
+    }
+    code
+}
+
+pub struct CineRenderArgs {
+    pub ok: bool
+    pub code: u8
+    pub scene_path: str
+    pub out_png: str
+    pub at: f32
+    pub at_set: bool
+    pub width: u64
+    pub height: u64
+    pub vignettes: bool
+}
+
+fn parse_cine_render_args(tokens: Vec<str>, json: bool) -> CineRenderArgs needs { std.sys.Fs, std.sys.Stdio } {
+    let r = CineRenderArgs { ok: false, code: 4u8, scene_path: "", out_png: "", at: 0.0f32, at_set: false, width: 1280u64, height: 720u64, vignettes: false }
+    let scene_path = ""
+    let out_png = ""
+    let at = 0.0f32
+    let at_set = false
+    let width = 1280u64
+    let height = 720u64
+    let vignettes = false
+    let i = 1u64
+    while i < tokens.len() {
+        let a = tokens[i].clone()
+        if a == "--out" {
+            let v = flag_value(tokens.view_of(), i, "--out", json, "cine.render")
+            match move v { .Ok(x) => { out_png = x; i += 2u64 }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--at" {
+            let v = flag_value(tokens.view_of(), i, "--at", json, "cine.render")
+            match move v {
+                .Ok(x) => {
+                    let num = cli_parse_f32(x.clone())
+                    match num {
+                        .Some(nn) => {
+                            if nn < 0.0f32 {
+                                r.code = cmd_usage_error("cine.render", json, "--at must be zero or positive", "pass --at 3.5")
+                                return r
+                            }
+                            at = nn
+                            at_set = true
+                            i += 2u64
+                        },
+                        .None => {
+                            r.code = cmd_usage_error("cine.render", json, "invalid --at value '${x}'", "pass a time in seconds such as --at 3.5")
+                            return r
+                        },
+                    }
+                },
+                .Err(c) => { r.code = c; return r },
+            }
+        } else if a == "--width" {
+            let v = flag_value(tokens.view_of(), i, "--width", json, "cine.render")
+            match move v {
+                .Ok(x) => {
+                    let n = cli_parse_u64(x)
+                    match n {
+                        .Some(nn) => { width = nn; i += 2u64 },
+                        .None => { r.code = cmd_usage_error("cine.render", json, "invalid --width value", "write a positive integer such as 1280"); return r }
+                    }
+                },
+                .Err(c) => { r.code = c; return r },
+            }
+        } else if a == "--height" {
+            let v = flag_value(tokens.view_of(), i, "--height", json, "cine.render")
+            match move v {
+                .Ok(x) => {
+                    let n = cli_parse_u64(x)
+                    match n {
+                        .Some(nn) => { height = nn; i += 2u64 },
+                        .None => { r.code = cmd_usage_error("cine.render", json, "invalid --height value", "write a positive integer such as 720"); return r }
+                    }
+                },
+                .Err(c) => { r.code = c; return r },
+            }
+        } else if a == "--vignettes" {
+            vignettes = true
+            i += 1u64
+        } else if a.starts_with("--") {
+            r.code = cmd_usage_error("cine.render", json, "unknown flag '${a}'", "see 'sang help cine'")
+            return r
+        } else {
+            if !scene_path.is_empty() {
+                r.code = cmd_usage_error("cine.render", json, "too many arguments", "usage: sang cine render <scene> --out <png> [--at <t>] [--vignettes]")
+                return r
+            }
+            scene_path = a
+            i += 1u64
+        }
+    }
+    if scene_path.is_empty() || out_png.is_empty() {
+        r.code = cmd_usage_error("cine.render", json, "cine render expects a scene path and --out <png>", "usage: sang cine render <scene> --at 3.5 --out out.png [--width 1280] [--height 720]")
+        return r
+    }
+    if !vignettes && !at_set {
+        r.code = cmd_usage_error("cine.render", json, "cine render needs --at <t> (or --vignettes)", "pass --at 3.5, or --vignettes for a contact sheet")
+        return r
+    }
+    if width < 64u64 || height < 64u64 {
+        r.code = cmd_usage_error("cine.render", json, "render width and height must be at least 64", "pass --width 1280 --height 720")
+        return r
+    }
+    let exists = std.sys.Fs.exists(scene_path.clone()) ?? false
+    if !exists {
+        if json {
+            cli_out(cli_error_json("cine.render", 3u8, "not_found", scene_path.clone(), 1u64, 1u64, "scene file not found", "check the path"))
+            cli_out("\n")
+        } else {
+            cli_err("sang: scene file not found: ${scene_path} (fix: check the path)")
+        }
+        r.code = 3u8
+        return r
+    }
+    r.ok = true
+    r.code = 0u8
+    r.scene_path = move scene_path
+    r.out_png = move out_png
+    r.at = at
+    r.at_set = at_set
+    r.width = width
+    r.height = height
+    r.vignettes = vignettes
+    r
+}
+
+fn cine_rgb_from_rgba(rgba: Vec<u8>, npix: u64) -> Vec<u8> {
+    let rgb = Vec.with_capacity<u8>(npix * 3u64)
+    for i in 0..npix {
+        let at = i * 4u64
+        rgb.push(rgba[at])
+        rgb.push(rgba[at + 1u64])
+        rgb.push(rgba[at + 2u64])
+    }
+    rgb
+}
+
+fn cine_write_png(path: str, width: u64, height: u64, rgb: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let png = sang.encode_png_rgb(width, height, rgb)
+    let res: Result<(), str> = try {
+        std.sys.Fs.write(path.clone(), png)?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { .. } => Result.Err { error: "PNG write failed (${path})" },
+    }
+    res
+}
+
+fn cine_render_capture(rt: sang.SceneRuntimePlan, state: sang.CineState, loaded: sang.SceneLoadedModels, stage: sang.SceneStage, rigs: Vec<sang.CineRig>, width: u64, height: u64) -> Result<Vec<u8>, str> needs { sang.GpuHost } {
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let shadow_size = rt.ambient.shadow_size
+    let frames = 2u64
+    for _ in 0..frames {
+        let res = sang.cine_render_submit(rt.clone(), state.clone(), loaded.clone(), stage, rigs.view_of(), wf, hf, shadow_size)
+        match move res {
+            .Ok(sent) => { if !sent { return Result.Err { error: "cinematic submission refused (GPU error ${sang.gpu_last_error()})" } } },
+            .Err(e) => return Result.Err { error: "cinematic pose failed: ${sang.glb_error_message(e)}" },
+        }
+    }
+    let captured = sang.gpu_offscreen_capture(width, height)
+    let rgba = match move captured {
+        .Some(v) => v,
+        .None => return Result.Err { error: "GPU capture failed (error ${sang.gpu_last_error()})" },
+    }
+    Result.Ok { value: rgba }
+}
+
+pub fn cmd_cine_render(scene_path: str, out_png: str, at: f32, vignettes: bool, width: u64, height: u64, json: bool) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Stdio } {
+    let exists = std.sys.Fs.exists(scene_path.clone()) ?? false
+    if !exists { return cine_emit_error(json, "cine.render", 3u8, "not_found", scene_path.clone(), 1u64, 1u64, "scene file not found", "check the path") }
+    let loaded_doc = sang.scene_load_file(scene_path.clone())
+    let doc = match move loaded_doc {
+        .Ok(d) => d,
+        .Err(e) => {
+            if json { cli_out(cli_scene_error_json("cine.render", 4u8, e.clone(), scene_path.clone())); cli_out("\n") } else { cli_err(sang.scene_error_format(e, scene_path.clone())) }
+            return 4u8
+        },
+    }
+    let base_dir = cli_scene_base_dir(scene_path.clone())
+    let report = sang.cine_check(doc.clone(), base_dir.clone())
+    if report.findings.len() > 0u64 {
+        let first = report.findings[0u64].clone()
+        if json {
+            cli_out(cli_error_json("cine.render", 4u8, first.rule.clone(), scene_path.clone(), first.line, first.col, first.message.clone(), first.remedy.clone()))
+            cli_out("\n")
+        } else {
+            for d in report.findings { cli_out(sang.scene_diagnostic_line(scene_path.clone(), d)); cli_out("\n") }
+            cli_err("sang: cinematic check failed (${report.errors} error(s))")
+        }
+        return 4u8
+    }
+    let planned = sang.scene_plan(doc.clone())
+    let rt = match move planned {
+        .Ok(p) => p,
+        .Err(e) => return cine_emit_error(json, "cine.render", 4u8, "invalid_scene", scene_path.clone(), e.line, e.col, e.message, e.remedy),
+    }
+    let cplan = sang.cine_plan(doc.clone(), rt.clone())
+    let duration = cplan.duration
+    if !vignettes && at > duration {
+        return cine_emit_error(json, "cine.render", 2u8, "usage", scene_path.clone(), 1u64, 1u64, "--at ${at} is past the cinematic duration ${duration}", "use --at between 0 and ${duration}")
+    }
+    if vignettes && duration <= 0.0f32 {
+        return cine_emit_error(json, "cine.render", 4u8, "render", scene_path.clone(), 1u64, 1u64, "cinematic duration is zero", "add keys with time > 0")
+    }
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let sh = ui.Window.open(wf, hf, "sang cine", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, "headless window refused", "check the graphics driver and wgpu-native installation")
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, "GPU attach refused (error ${sang.gpu_last_error()})", "check the Vulkan driver and wgpu-native installation")
+    }
+    defer sang.gpu_detach()
+    render_present_clear(mut sh, rt.ambient.clear_color)
+    let models_res = sang.scene_load_models_sync(doc.clone(), base_dir.clone())
+    let loaded = match move models_res {
+        .Ok(m) => m,
+        .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the model files referenced by the scene"),
+    }
+    defer sang.scene_loaded_models_free(loaded)
+    let stage_res = sang.scene_stage_upload(rt.clone())
+    let stage = match move stage_res {
+        .Ok(st) => st,
+        .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the ground, material and shape blocks"),
+    }
+    defer sang.scene_stage_free(stage)
+    let rigs_res = sang.cine_load_rigs(doc.clone(), cplan.clone(), base_dir.clone())
+    let rigs = match move rigs_res {
+        .Ok(r) => r,
+        .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the character track target models and clips"),
+    }
+    let shadow_size = rt.ambient.shadow_size
+    let first_state = if vignettes {
+        let t0 = duration * 0.08f32
+        sang.cine_eval(cplan.clone(), t0)
+    } else {
+        sang.cine_eval(cplan.clone(), at)
+    }
+    sang.scene_render_configure(rt.clone(), sang.cine_camera_plan(first_state.camera.clone()), shadow_size)
+
+    if !vignettes {
+        let state = first_state.clone()
+        let cap = cine_render_capture(rt.clone(), state.clone(), loaded.clone(), stage, rigs.clone(), width, height)
+        let rgba = match move cap {
+            .Ok(v) => v,
+            .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the GPU and scene budgets"),
+        }
+        let rgb = cine_rgb_from_rgba(rgba, width * height)
+        let wr = cine_write_png(out_png.clone(), width, height, rgb.view_of())
+        match move wr {
+            .Ok(_) => {},
+            .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "io", scene_path.clone(), 1u64, 1u64, msg, "check the output directory and permissions"),
+        }
+        let st = sang.gpu_draw_stats()
+        if json {
+            let out: str = "{\"schema_version\": ${CLI_SCHEMA_VERSION}, \"ok\": true, \"command\": \"cine.render\", \"code\": 0, \"scene\": "
+            out.push(cli_json_str(scene_path.clone()))
+            out.push(", \"png\": ")
+            out.push(cli_json_str(out_png.clone()))
+            out.push(", \"width\": ${width}, \"height\": ${height}, \"vignettes\": false, \"at\": ${state.time}, \"duration\": ${duration}, \"camera\": ")
+            out.push(cli_json_str(state.camera.shot.clone()))
+            out.push(", \"characters\": ${state.characters.len()}, \"lights\": ${state.lights.len()}, \"sounds\": ${state.sounds.len()}, \"music\": ${cli_json_bool(state.music is .Some)}, \"subtitles\": ${state.subtitles.len()}, \"events\": ${state.events.len()}, \"draws\": ${st.draws}, \"triangles\": ${st.indices / 3u64}}")
+            cli_out(out)
+            cli_out("\n")
+        } else {
+            cli_out("sang: rendered ${out_png} (${width}x${height}, at ${state.time}s, shot ${state.camera.shot}, characters ${state.characters.len()}, lights ${state.lights.len()}, subtitles ${state.subtitles.len()}, triangles ${st.indices / 3u64})\n")
+        }
+        return 0u8
+    }
+
+    // Vignette contact sheet: 6 deterministic times across the duration.
+    let tw = std.num.max<u64>(width / 3u64, 16u64)
+    let th = std.num.max<u64>(height / 3u64, 16u64)
+    let gap = CINE_VIGNETTE_GAP
+    let cols = CINE_VIGNETTE_COLS
+    let rows = CINE_VIGNETTE_COUNT / CINE_VIGNETTE_COLS
+    let sheet_w = cols * tw + (cols + 1u64) * gap
+    let sheet_h = rows * th + (rows + 1u64) * gap
+    let sheet: Vec<u8> = Vec.filled(sheet_w * sheet_h * 3u64, 10u8)
+    let times: Vec<f32> = []
+    let k = 0u64
+    while k < CINE_VIGNETTE_COUNT {
+        let frac = (k.to_f32() + 0.5f32) / CINE_VIGNETTE_COUNT.to_f32()
+        let tk = duration * frac
+        times.push(tk)
+        let state = sang.cine_eval(cplan.clone(), tk)
+        let cap = cine_render_capture(rt.clone(), state, loaded.clone(), stage, rigs.clone(), width, height)
+        let rgba = match move cap {
+            .Ok(v) => v,
+            .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the GPU and scene budgets"),
+        }
+        let col = k % cols
+        let row = k / cols
+        let ox = gap + col * (tw + gap)
+        let oy = gap + row * (th + gap)
+        for ty in 0..th {
+            let sy = ty * height / th
+            for tx in 0..tw {
+                let sx = tx * width / tw
+                let si = (sy * width + sx) * 4u64
+                let di = ((oy + ty) * sheet_w + (ox + tx)) * 3u64
+                sheet[di] = rgba[si]
+                sheet[di + 1u64] = rgba[si + 1u64]
+                sheet[di + 2u64] = rgba[si + 2u64]
+            }
+        }
+        k += 1u64
+    }
+    let wr = cine_write_png(out_png.clone(), sheet_w, sheet_h, sheet.view_of())
+    match move wr {
+        .Ok(_) => {},
+        .Err(msg) => return cine_emit_error(json, "cine.render", 1u8, "io", scene_path.clone(), 1u64, 1u64, msg, "check the output directory and permissions"),
+    }
+    if json {
+        let out: str = "{\"schema_version\": ${CLI_SCHEMA_VERSION}, \"ok\": true, \"command\": \"cine.render\", \"code\": 0, \"scene\": "
+        out.push(cli_json_str(scene_path.clone()))
+        out.push(", \"png\": ")
+        out.push(cli_json_str(out_png.clone()))
+        out.push(", \"width\": ${sheet_w}, \"height\": ${sheet_h}, \"vignettes\": true, \"tile_width\": ${tw}, \"tile_height\": ${th}, \"tiles\": ${CINE_VIGNETTE_COUNT}, \"columns\": ${cols}, \"rows\": ${rows}, \"times\": [")
+        for i in 0..times.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push("${times[i]}")
+        }
+        out.push("], \"duration\": ${duration}}")
+        cli_out(out)
+        cli_out("\n")
+    } else {
+        cli_out("sang: rendered vignette sheet ${out_png} (${sheet_w}x${sheet_h}, ${CINE_VIGNETTE_COUNT} tiles, ${cols}x${rows}, duration ${duration}s)\n")
+    }
+    0u8
+}

@@ -1,0 +1,200 @@
+namespace sang
+
+// ============================================================================
+// sang::scene_cine_render — shared GPU render path for cinematic frames.
+// Reuses sang::scene_render_* (environment, shadow, wet ground, lights,
+// halos) with the evaluated cinematic camera, faded lighting, animated
+// character poses and static decor. No water modules are touched.
+// ============================================================================
+
+/// Rigged model bound to one character-track target instance.
+pub struct CineRig {
+    pub instance_id: str
+    pub model: str
+    pub path: str
+    pub scene: GlbRiggedScene
+}
+
+fn cine_rig_model_rel(doc: SceneDoc, alias: str) -> str {
+    for b in doc.blocks {
+        if b.kind == .Model && b.id == alias {
+            return scene_get_text(b.clone(), "path") ?? ""
+        }
+    }
+    ""
+}
+
+/// Loads the rigged GLB scene of every character track target. Rig data is
+/// used only to sample joint palettes for skinned submission; GPU models
+/// themselves are loaded through scene_load_models_sync like static decor.
+pub fn cine_load_rigs(doc: SceneDoc, plan: CinePlan, base_dir: str) -> Result<Vec<CineRig>, str> needs { std.sys.Fs } {
+    let out: Vec<CineRig> = []
+    for tr in plan.tracks {
+        if tr.kind != .Character { continue }
+        let alias = ""
+        for inst in plan.base_instances {
+            if inst.id == tr.target { alias = inst.model.clone() }
+        }
+        if alias.is_empty() {
+            return Result.Err { error: "character track '${tr.id}' targets '${tr.target}' with no model instance" }
+        }
+        let rel = cine_rig_model_rel(doc.clone(), alias.clone())
+        if rel.is_empty() {
+            return Result.Err { error: "character model '${alias}' is not declared in the scene" }
+        }
+        let path = scene_resolve_path(base_dir, rel.clone())
+        let loaded: Result<GlbRiggedScene, GlbError> = try { Result.Ok { value: glb_load_rigged_scene_file_textured(path.clone())? } } catch {
+            e => Result.Err { error: e },
+        }
+        match move loaded {
+            .Ok(scene) => {
+                out.push(CineRig { instance_id: tr.target.clone(), model: alias.clone(), path: path, scene: scene })
+            },
+            .Err(e) => return Result.Err { error: "rig '${alias}' (${path}): ${glb_error_message(e)}" },
+        }
+    }
+    Result.Ok { value: out }
+}
+
+fn cine_render_camera(state: CineState) -> SceneCameraPlan {
+    cine_camera_plan(state.camera.clone())
+}
+
+fn cine_render_fade(state: CineState) -> f32 {
+    let f = 1.0f32 - state.camera.fade
+    if f < 0.0f32 { 0.0f32 } else if f > 1.0f32 { 1.0f32 } else { f }
+}
+
+fn cine_render_faded_plan(plan: SceneRuntimePlan, factor: f32) -> SceneRuntimePlan {
+    if factor >= 0.9999f32 { return plan.clone() }
+    let p = plan.clone()
+    let exp_scale = if factor <= 0.0001f32 { 0.0001f32 } else { factor }
+    p.ambient.exposure = plan.ambient.exposure * exp_scale
+    p.ambient.ambient_intensity = plan.ambient.ambient_intensity * factor
+    p.ambient.ambient_color = plan.ambient.ambient_color.scale(factor)
+    p.ambient.clear_color = plan.ambient.clear_color.scale(factor)
+    p.ambient.sky_color = plan.ambient.sky_color.scale(factor)
+    p.ambient.horizon_color = plan.ambient.horizon_color.scale(factor)
+    p.ambient.ground_color = plan.ambient.ground_color.scale(factor)
+    p.ambient.fog_color = plan.ambient.fog_color.scale(factor)
+    p
+}
+
+fn cine_render_light_gpu(l: CineLightState, factor: f32) -> GpuLight {
+    let lplan = SceneLightPlan {
+        id: l.id.clone(),
+        light_type: l.light_type,
+        position: l.position,
+        direction: l.direction,
+        color: l.color.scale(factor),
+        intensity: if l.enabled { l.intensity * factor } else { 0.0f32 },
+        range: l.range,
+        inner_angle_deg: l.inner_angle_deg,
+        outer_angle_deg: l.outer_angle_deg,
+        shadow: l.shadow,
+    }
+    scene_light_gpu(lplan)
+}
+
+fn cine_render_is_character(state: CineState, id: str) -> bool {
+    for c in state.characters {
+        if c.id == id { return true }
+    }
+    false
+}
+
+fn cine_rig_find(rigs: [CineRig], instance_id: str) -> Option<u64> {
+    for i in 0..rigs.len() {
+        if rigs[i].instance_id == instance_id { return Option.Some { value: i } }
+    }
+    Option.None
+}
+
+fn cine_clip_dur(scene: GlbRiggedScene, idx: u64) -> f32 {
+    if idx < scene.animations.len() { scene.animations[idx].duration } else { 0.0f32 }
+}
+
+fn cine_wrap_time(t: f32, dur: f32) -> f32 {
+    if !(dur > 0.0001f32) { return 0.0f32 }
+    let u = t - std.f32.floor(t / dur) * dur
+    if u < 0.0f32 { u + dur } else { u }
+}
+
+fn cine_character_pose(rig: CineRig, ch: CineCharacterState) -> GlbPose fails { GlbError } {
+    let clip = glb_rigged_scene_find_clip(rig.scene, ch.clip.clone())?
+    let dur = cine_clip_dur(rig.scene, clip)
+    let t = cine_wrap_time(ch.clip_time, dur)
+    if ch.blend <= 0.0001f32 || ch.prev_clip.is_empty() {
+        return glb_rigged_scene_pose_clip_at(rig.scene, clip, t)?
+    }
+    let prev = glb_rigged_scene_find_clip(rig.scene, ch.prev_clip.clone())?
+    let pdur = cine_clip_dur(rig.scene, prev)
+    let pt = cine_wrap_time(ch.prev_clip_time, pdur)
+    glb_rigged_scene_pose_blend_clips(rig.scene, prev, pt, clip, t, ch.blend)?
+}
+
+fn cine_render_submit_fails(plan: SceneRuntimePlan, state: CineState, loaded: SceneLoadedModels, stage: SceneStage, rigs: [CineRig], width: f32, height: f32, shadow_size: u64) -> bool needs { GpuHost } fails { GlbError } {
+    let factor = cine_render_fade(state.clone())
+    let faded = cine_render_faded_plan(plan.clone(), factor)
+    let lights: Vec<GpuLight> = Vec.with_capacity<GpuLight>(state.lights.len())
+    for l in state.lights {
+        lights.push(cine_render_light_gpu(l.clone(), factor))
+    }
+    let cam = cine_render_camera(state.clone())
+    let begin_ok = scene_render_begin(faded.clone(), cam, width, height, shadow_size, lights.view_of(), state.time)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let identity = model_matrix(ModelTransform {})
+    let ok = begin_ok
+    if stage.ground_id != 0u64 {
+        if !gpu_submit_static_instance(stage.ground_id, identity, white) { ok = false }
+    }
+    if stage.props_id != 0u64 {
+        if !gpu_submit_static_instance(stage.props_id, identity, white) { ok = false }
+    }
+    for inst in plan.instances {
+        if cine_render_is_character(state.clone(), inst.id.clone()) { continue }
+        match scene_loaded_model_id(loaded.clone(), inst.model.clone()) {
+            .Some(mid) => {
+                let tr = scene_instance_transform(inst.clone())
+                if !gpu_submit_static_instance(mid, model_matrix(tr), tr.tint) { ok = false }
+            },
+            .None => ok = false,
+        }
+    }
+    for ch in state.characters {
+        match scene_loaded_model_id(loaded.clone(), ch.model.clone()) {
+            .Some(mid) => {
+                match cine_rig_find(rigs, ch.id.clone()) {
+                    .Some(ri) => {
+                        let pose = cine_character_pose(rigs[ri].clone(), ch.clone())?
+                        let tr = ModelTransform {
+                            position: ch.position,
+                            yaw: ch.yaw_deg * (3.14159265f32 / 180.0f32),
+                            scale: ch.scale,
+                            tint: white,
+                        }
+                        if !gpu_submit_instance(mid, model_matrix(tr), white, pose.joint_palette.view_of()) { ok = false }
+                    },
+                    .None => ok = false,
+                }
+            },
+            .None => ok = false,
+        }
+    }
+    let no_sprites: Vec<FxSprite> = []
+    if !scene_render_submit_fx(faded, no_sprites.view_of(), true) { ok = false }
+    ok
+}
+
+/// Submits one evaluated cinematic frame through the shared SANG scene render
+/// path. Returns false (with gpu_last_error) on GPU submission refusal; GLB
+/// pose errors come back as Result.Err.
+pub fn cine_render_submit(plan: SceneRuntimePlan, state: CineState, loaded: SceneLoadedModels, stage: SceneStage, rigs: [CineRig], width: f32, height: f32, shadow_size: u64) -> Result<bool, GlbError> needs { GpuHost } {
+    let res: Result<bool, GlbError> = try {
+        let v = cine_render_submit_fails(plan, state, loaded, stage, rigs, width, height, shadow_size)?
+        Result.Ok { value: v }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    res
+}
