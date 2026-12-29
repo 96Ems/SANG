@@ -3,7 +3,9 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 36 members (workspace.blood): the sang library itself, the
+workspace of 37 members (workspace.blood): the sang library itself, the
+pure sang.collision static-geometry package (folder sang/collision/, caps [],
+dep math), the
 sang.core.tasks deterministic parallel-tasks package (folder sang/core/tasks/),
 the sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package (with its
@@ -19,7 +21,8 @@ and the game state. Blood 0.0.26, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
 Repository layout: sang/ is the library (Blood modules + the FFI C
-sources), sang/core/tasks/ is the pure deterministic parallel-tasks package,
+sources), sang/collision/ is the pure static-geometry package (2D XZ + 3D
+solids, no FFI), sang/core/tasks/ is the pure deterministic parallel-tasks package,
 examples/ are runnable boards and benchmarks, viewer/ is the
 model viewer, cli/ is the scene command tool, editor/ is the visual scene
 editor program package (sang_editor), vendor/ holds the vendored
@@ -41,7 +44,8 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  -------------------------|
 |  engine, fixed_clock       |  deterministic 60 Hz simulation
 |  sang.core.tasks (opt. pkg)|  explicit chunk tickets, work stealing, ordered bit-exact reductions
-|  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
+|  sang.collision (opt. pkg) |  pure static world: one collider Vec + one grid; XZ + 3D layers,
+|  (sang/collision/)         |  3D visual queries, GroundField height grid; caps [], dep math
 |  sang_physics (opt. pkg)   |  deterministic 3D rigid bodies: sub-stepped solver,       |
 |                            |  sleeping, ccd motion clamp, contact events               |
 |                            |  grid_sort: stable counting sort in a dense XZ grid       |
@@ -57,9 +61,9 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  scene_cine,                |  render path and cinematic GPU submission
 |  scene_cine_check,          |
 |  scene_cine_render          |
-|  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
-|  body_contact,             |  visual rigid debris, corpse slide, limb IK,
-|  weapon_contact, rig_points|  weapon contact, measured rig contact points
+|  debris, corpse,           |  visual rigid debris on the sang.collision world, corpse slide, limb IK,
+|  body_contact,             |  weapon contact, measured rig contact points
+|  weapon_contact, rig_points|
 |  camera, ortho_camera,     |  perspective, isometric, orbit cameras,
 |  orbit_camera, mouse,      |  input and picking
 |  interaction, gamepad,     |
@@ -139,7 +143,7 @@ temporary instrumented build, audit section c).
 
 ## Determinism
 
-The simulation layer (engine.blood, fixed_clock.blood, collision.blood,
+The simulation layer (engine.blood, fixed_clock.blood, sang.collision,
 procgen.blood) and the sang_physics rigid-body package are fully
 deterministic:
 
@@ -308,8 +312,11 @@ host presents with Metal and does not offer one yet.
 
 ## Testing and benchmarks
 
-- Tests live in sibling *_tests.blood files; run them
-  with blood test --release sang. scripts/verify runs check, the sang test suite, lint, and
+- Tests live in sibling *_tests.blood files of their package; blood test
+  --release sang selects all 624 tests under sang/ (including extracted
+  packages inside it, such as sang.collision with 45 tests); blood test
+  --release sang.collision selects one package. scripts/verify runs check, the
+  sang test tree, lint, and
   viewer smoke boards.
 - Examples double as headless GPU boards and benchmarks: crowd --bench
   (per-pass GPU timestamps on the HDR path, P50/P95, study flags
@@ -334,13 +341,14 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          36 members: sang, sang/core/tasks, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
+workspace.blood          37 members: sang, sang/collision, sang/core/tasks, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
 sang/                    the library package
-  package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
+  package.blood          deps: image, math, sang.collision, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
   *.c, *.h               FFI C sources and interface headers
+sang/collision/          pure static-geometry package (namespace sang.collision, caps [], dep math; collision.blood, solids.blood and tests)
 sang/core/tasks/         optional deterministic parallel tasks package (pure Blood, caps [], needs std.tasks.Tasks)
-sang/move/controller/    optional movement controller package (deps: sang, math)
+sang/move/controller/    optional movement controller package (deps: sang.collision, math)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
   grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)

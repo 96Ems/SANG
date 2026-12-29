@@ -124,7 +124,7 @@ module documents in this directory.
 - view_projection (fn)
 - project_point (fn)
 
-## Collision — collision.blood
+## Collision — sang/collision/collision.blood
 
 - COLLISION_GRID_CELLS (const)
 - COLLISION_GRID_MAX_CELLS (const)
@@ -900,7 +900,7 @@ armoured-door bake and HDR comparison.
 - proc_grid_run (fn)
 - proc_grid_variants (fn)
 
-## Solids — solids.blood
+## Solids — sang/collision/solids.blood
 
 - SOLIDS_GRID_CELLS (const)
 - SOLIDS_GRID_MAX_CELLS (const)

@@ -47,9 +47,11 @@ render(state)                          // then render
 clock = next.0
 ```
 
-## Unified static geometry world — `collision.blood` + `solids.blood`
+## Unified static geometry world — package `sang.collision`
 
-Pure CPU module (no GPU/UI dependency, no service, no clock): one static
+Pure code package `sang.collision` (folder `sang/collision/`, namespace
+`sang.collision`, `caps: []`, dep `math`; no GPU/UI dependency, no service,
+no clock). Sources: `collision.blood` (2D XZ) and `solids.blood` (3D). One static
 `CollisionWorld` stores every collider in one `Vec` (stable id) and one
 bounded dense XZ grid (per-layer chained cell heads). A collider carries a
 shape (circle / vertical cylinder, exact XZ-aligned box, or yaw-oriented box),
@@ -179,19 +181,19 @@ Example: world + buildings/rocks + entity movement + swept projectile +
 3D read API:
 
 ```blood
-let world = sang.collision_world_new(4.0f32) // 128x128 centered grid, [-256, 256)
-sang.world_set_bounds(mut world, sang.collision_aabb(-100.0f32, -100.0f32, 100.0f32, 100.0f32))
-let building = sang.add_box(mut world, sang.collision_aabb(10.0f32, -4.0f32, 20.0f32, 4.0f32))
-let rock = sang.add_circle(mut world, sang.collision_circle(-6.0f32, 8.0f32, 1.5f32))
+let world = sang.collision.collision_world_new(4.0f32) // 128x128 centered grid, [-256, 256)
+sang.collision.world_set_bounds(mut world, sang.collision.collision_aabb(-100.0f32, -100.0f32, 100.0f32, 100.0f32))
+let building = sang.collision.add_box(mut world, sang.collision.collision_aabb(10.0f32, -4.0f32, 20.0f32, 4.0f32))
+let rock = sang.collision.add_circle(mut world, sang.collision.collision_circle(-6.0f32, 8.0f32, 1.5f32))
 
 // Circle entity: slides along walls, bounded to world, anti-tunneling.
-let moved = sang.move_circle(world, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 0.5f32)
+let moved = sang.collision.move_circle(world, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 0.5f32)
 let next_x = moved.0
 let next_z = moved.1
 let hit_something = moved.2
 
 // Projectile: first hit over the whole movement (t in [0, 1]).
-let shot = sang.sweep_circle(world, 0.0f32, 0.0f32, 30.0f32, 0.0f32, 0.25f32)
+let shot = sang.collision.sweep_circle(world, 0.0f32, 0.0f32, 30.0f32, 0.0f32, 0.25f32)
 match shot {
     .Some(h) => {
         // h.t, h.index (building or rock), h.is_box, h.normal_x/z
@@ -202,13 +204,13 @@ match shot {
 }
 
 // Sorted duplicate-free local candidates for a game radius/zone.
-let near = sang.query_circle(world, 0.0f32, 0.0f32, 6.0f32)
+let near = sang.collision.query_circle(world, 0.0f32, 0.0f32, 6.0f32)
 
 // 3D consumer read API: count, then shape / pose / extent / layer / id.
-let total = sang.collider_count(world)
+let total = sang.collision.collider_count(world)
 let i = 0u64
 while i < total {
-    match sang.collider_at(world, i) {
+    match sang.collision.collider_at(world, i) {
         .Some(c) => { let _ = c.id; let _ = c.layer; let _ = c.shape; let _ = c.min_y; let _ = c.max_y },
         .None => {},
     }

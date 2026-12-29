@@ -36,10 +36,12 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   advancing time, preserving bit-exact replays.
 - **Reusable fixed clock** (`fixed_clock.blood`): `advance_fixed()` converts
   elapsed nanoseconds into bounded steps, independent of UI timers.
-- **Static geometry world** (`collision.blood`, `solids.blood`): one bounded
-  dense grid and collider store with simulation (XZ) and visual (3D) layers;
+- **Static geometry world** (package `sang.collision`, folder
+  `sang/collision/`: `collision.blood`, `solids.blood`): one bounded dense
+  grid and collider store with simulation (XZ) and visual (3D) layers;
   circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries,
-  and an optional GroundField height grid for variable terrain.
+  and an optional GroundField height grid for variable terrain. Pure package
+  (`caps: []`, dep `math`); see [Collision package](#collision-package).
 - **Navigation** (`navgrid.blood`): deterministic A* on the collision world with
   path smoothing, nearest reachable fallback, and shared flow fields for crowds.
 - **Rigid-body physics** (`sang_physics` package): deterministic 3D rigid
@@ -63,6 +65,26 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   `std.tasks`, and ordered bit-identical reductions for bounded CPU passes.
   See [Deterministic parallel tasks](#deterministic-parallel-tasks).
 
+### Collision package
+
+The optional pure package `sang.collision` (`sang/collision/`, namespace
+`sang.collision`, `caps: []`, dep `math`, no FFI/GPU/UI) holds the unified
+static geometry world: 2D XZ simulation queries and 3D visual solid queries
+on one `CollisionWorld` and one bounded dense grid, with the optional
+`GroundField` height grid. Consumers add `Dep { name: "sang.collision" }`
+and use the package namespace:
+
+```blood
+let world = sang.collision.collision_world_new(4.0f32)
+let box = sang.collision.collision_aabb(-4.0f32, -4.0f32, 4.0f32, 4.0f32)
+let _ = sang.collision.add_box(mut world, box)
+let moved = sang.collision.move_circle(world, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
+```
+
+Full API: [docs/api/simulation.md](docs/api/simulation.md) (2D XZ world) and
+[docs/api/physics.md](docs/api/physics.md) (3D solids, height field, visual
+contacts). Run `./scripts/blood test --release sang.collision --show-output`.
+
 ### Rigid-body physics
 
 The optional `sang_physics` package is a deterministic, CPU-only 3D
@@ -75,7 +97,7 @@ clamping for fast bodies, and contact events. Full API:
 Query API (raycast, shape cast, overlap, closest point, shape distance,
 with layer/mask/sensor filters) lives in the companion
 `sang_physics.queries` package: [docs/api/physics-queries.md](docs/api/physics-queries.md),
-parity-checked against `sang.collision`/`sang.solids` by
+parity-checked against `sang.collision` by
 `examples/physics_queries`.
 
 A dense-grid neighborhood index lives in `sang_physics` itself

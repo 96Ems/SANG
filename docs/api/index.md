@@ -2,12 +2,15 @@
 
 Package `sang`, namespace `sang`, library with no entry point. All items
 below are `pub` in `sang/*.blood`. Internal helpers (`priv`) are not
-documented here.
+documented here. The V1 rework extracts packages into subfolders with their
+own namespaces and `package.blood`; extracted packages are listed in the
+table (for example `sang.collision` in `sang/collision/`).
 
 ## Modules
 
 | Module | File | Description |
 |---|---|---|
+| Collision (package `sang.collision`) | [simulation.md](simulation.md) | Unified static geometry world: 2D XZ collision and 3D solids on one `CollisionWorld` + `GroundField`; pure package, `caps: []` |
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, fixed clock, 2D collisions, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |

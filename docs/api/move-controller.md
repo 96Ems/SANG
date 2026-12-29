@@ -48,8 +48,8 @@ rules: no wall run, no crouch, no combat, no stamina.
 ## Composition and the adapter boundary
 
 `query_adapter.blood` is the **single internal file** that names
-`sang.collision` / `sang.solids` types and functions. It wraps one
-`sang.CollisionWorld` (visual solid layer, plus an attached height field) in
+`sang.collision` package types and functions. It wraps one
+`sang.collision.CollisionWorld` (visual solid layer, plus an attached height field) in
 `MoveWorld` and exposes private `qa_*` queries to the controller:
 
 - `qa_cast_capsule`: five-sphere continuous sweep, first hit, ignores
@@ -84,7 +84,7 @@ builder functions.
 | Item | Signature |
 |---|---|
 | `MoveWorld` | opaque world wrapper (not `Copy`) |
-| `move_world_new` | `(cell_size: f32) -> MoveWorld` — centered dense grid, same defaults as `sang.solids_world_new` |
+| `move_world_new` | `(cell_size: f32) -> MoveWorld` — centered dense grid, same defaults as `sang.collision.solids_world_new` |
 | `move_world_new_bounds` | `(cell_size, origin_x, origin_z, cells_x, cells_z) -> MoveWorld` — explicit grid bounds (cells capped at 256 per side) |
 | `move_world_add_box` | `(mut w, min_x, min_z, max_x, max_z, min_y, max_y) -> u64` — axis-aligned static solid box, returns its stable solid index |
 | `move_world_add_solid` | `(mut w, center_x, center_z, half_x, half_z, min_y, max_y, yaw) -> u64` — yaw-oriented static solid box |
@@ -92,7 +92,7 @@ builder functions.
 | `move_world_set_heightfield` | `(mut w, origin_x, origin_z, cell_size, cells_x, cells_z, base_y, heights: [f32])` — bilinear height field (ramps/terrain), row-major `j * (cells_x + 1) + i`, cells capped at 512 per side, missing heights stay `base_y`; outside the grid the flat ground height applies |
 
 Inverted box bounds and non-finite values are normalized by the wrapped
-engine builders, like `sang.collision_aabb` / `sang.solid_box`.
+engine builders, like `sang.collision.collision_aabb` / `sang.collision.solid_box`.
 
 ## Types — `controller.blood`
 

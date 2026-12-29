@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world, deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions, spatial audio, save files, hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -384,9 +384,16 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
 `wav.blood` decodes PCM16 WAV files. Audio output via ALSA on Linux
 (`audio_rt.blood` behind `audio_host.c` and `audio_alsa.c`).
 
-## 2D collisions and procedural terrain
+## Collision package and procedural terrain
 
-- `collision.blood` + `solids.blood`: one unified static CollisionWorld
+`collision.blood` and `solids.blood` live in the pure package
+`sang.collision` (`sang/collision/`, namespace `sang.collision`, `caps: []`,
+dep `math`, no FFI/GPU/UI). Consumers add
+`Dep { name: "sang.collision" }` and write qualified names such as
+`sang.collision.CollisionWorld`, `sang.collision.collision_world_new`,
+`sang.collision.solid_box` and `sang.collision.GroundField`.
+
+- `sang.collision`: one unified static CollisionWorld
   (one collider Vec, one bounded dense grid) with simulation XZ and visual
   3D layers; circle/cylinder, aligned box, yaw box; ray casts, sphere,
   capsule, ground queries; collider_count/collider_at read API.
@@ -433,8 +440,9 @@ let pen = sang.r#move.controller.move_penetration(mut world, state, config)?
   `landed`, `hit_wall`, `hit_ceiling`, `stepped_up`.
 - `move_state_hash(state)` hashes raw state bits for replay chains;
   `move_penetration` reports residual overlap (`fails { MoveError }`).
-- Query isolation: only `query_adapter.blood` names `sang.collision` /
-  `sang.solids` (wrapping a `CollisionWorld` + `SolidsScratch`). Swapping to
+- Query isolation: only `query_adapter.blood` names the `sang.collision`
+  package (wrapping a `sang.collision.CollisionWorld` +
+  `sang.collision.SolidsScratch`). Swapping to
   `sang_physics.queries` later edits that one file and the package deps,
   not the controller.
 - Traps: fixed `dt` per tick (use `MOVE_FIXED_DT`), `wish_dir` is
@@ -775,7 +783,7 @@ let near = sang_physics.queries.closest_point(w, point, 2.0f32, sang_physics.que
   normals are GJK-manifold approximations. The cast march caps at 128
   iterations; the sang 3D sweeps cap at 32.
 - Parity example: `examples/physics_queries` — 1 000 seeded cases against
-  `sang.collision`/`sang.solids` and fixed edge cases, human and `--json`
+  `sang.collision` and fixed edge cases, human and `--json`
   report.
 - Tests: `./scripts/blood test --release sang_physics.queries` (always
   `--release`, always target the package).
