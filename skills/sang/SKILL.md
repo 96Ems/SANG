@@ -443,7 +443,7 @@ and streams Ogg Vorbis through `OggHost`. Audio output uses ALSA on Linux and
 WASAPI on Windows in `sang.platform.audio` (`audio_host.c`, `audio_alsa.c`,
 `audio_device_wasapi.c`). Tests: `sang.audio.core` (11),
 `sang.audio.procedural` (9), `sang.audio.spatial` (10),
-`sang.platform.audio` (8: host integration + Ogg), `sang.assets.audio` (11
+`sang.platform.audio` (7: host integration + Ogg), `sang.assets.audio` (11
 WAV).
 
 ## Collision package and procedural terrain
