@@ -1,0 +1,558 @@
+/// SANG — movement controller probe: deterministic capsule character on a
+/// small course (stairs to a platform, drop, ramp, platform, wall, bypass,
+/// jump and landing), with scripted inputs, a per-step proof chain, zero
+/// penetration checks and a stable rest check.
+///
+/// Build and run from the repository root:
+///   ./scripts/blood build move_probe.main --release -o out/move_probe
+///   env -u LD_LIBRARY_PATH ./out/move_probe [--json] [--help]
+///
+/// Exit codes: 0 all checks pass, 4 a check failed, 2 usage error,
+/// 1 controller/runtime error. --json prints one JSON object on stdout.
+namespace move_probe
+
+const SEED: u64 = 20261229u64
+const STAIR_X: f32 = 3.4f32
+const STAIR_H: f32 = 0.6f32
+const RAMP_END_X: f32 = 7.7f32
+const PLATEAU_X: f32 = 8.5f32
+const PLATEAU_H: f32 = 0.8f32
+const WALL_X: f32 = 9.0f32
+const WALL_MAX_X: f32 = 9.3f32
+const BYPASS_Z: f32 = 1.45f32
+const GOAL_X: f32 = 10.4f32
+
+struct ProbePhase {
+    name: str
+    steps: u64
+    position: math.Vec3
+    grounded: bool
+    surface: str
+    state_hash: u64
+}
+
+struct ProbeCheck {
+    name: str
+    ok: bool
+    detail: str
+}
+
+struct ProbeRun {
+    state: sang.r#move.controller.MoveState
+    steps: u64
+    max_penetration: f32
+    jumped: bool
+    landed: bool
+    stepped_up: bool
+    saw_air: bool
+    saw_slope: bool
+    saw_wall_contact: bool
+    max_up: f32
+    phases: Vec<ProbePhase>
+    contacts: [sang.r#move.controller.MoveContact; 4]
+    contact_count: u32
+    state_hash: u64
+    chain: sang.ProofChain
+    chain_hash: u64
+    last_hit_wall: bool
+    last_landed: bool
+    last_jumped: bool
+    ramp_saw_air: bool
+    ramp_max_up: f32
+    wall_max_x: f32
+    wall_blocked: bool
+    jump_jumped: bool
+    jump_landed: bool
+    bypass_x: f32
+    bypass_z: f32
+    rest_stable: bool
+}
+
+priv fn probe_surface_name(s: sang.r#move.controller.MoveSurface) -> str {
+    match s {
+        .Air => "Air",
+        .Ground => "Ground",
+        .Slope => "Slope",
+    }
+}
+
+priv fn probe_kind_name(k: sang.r#move.controller.MoveContactKind) -> str {
+    match k {
+        .Ground => "Ground",
+        .Slope => "Slope",
+        .Steep => "Steep",
+        .Wall => "Wall",
+        .Ceiling => "Ceiling",
+    }
+}
+
+priv fn probe_yes(b: bool) -> str {
+    if b { "yes" } else { "no" }
+}
+
+priv fn probe_phase(name: str, steps: u64, run: ProbeRun) -> ProbePhase {
+    ProbePhase {
+        name: name.clone(),
+        steps: steps,
+        position: run.state.position,
+        grounded: run.state.grounded,
+        surface: probe_surface_name(run.state.surface),
+        state_hash: run.state_hash,
+    }
+}
+
+priv fn probe_start_state() -> sang.r#move.controller.MoveState {
+    sang.r#move.controller.MoveState {
+        position: math.Vec3.ZERO,
+        velocity: math.Vec3.ZERO,
+        grounded: true,
+        surface: sang.r#move.controller.MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+}
+
+/// Builds the course: stairs x 1..2.8 up to 0.6, platform x 2.8..4.2 at
+/// 0.6, height-field ramp x 5..8 up to 0.8, plateau x 8..11.5 at 0.8,
+/// wall x 9..9.3 over z -2..0.6 with a side opening, goal at x >= 10.4.
+priv fn probe_world() -> sang.r#move.controller.MoveWorld {
+    let w = sang.r#move.controller.move_world_new(2.0f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 1.0f32, -1.0f32, 1.6f32, 1.0f32, 0.0f32, 0.2f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 1.6f32, -1.0f32, 2.2f32, 1.0f32, 0.0f32, 0.4f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 2.2f32, -1.0f32, 2.8f32, 1.0f32, 0.0f32, 0.6f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 2.8f32, -1.0f32, 4.2f32, 1.0f32, 0.0f32, 0.6f32)
+    // Ramp: 6 x 4 cells of 0.5 m over x [5, 8], z [-1, 1], linear 0 -> 0.8.
+    let heights: Vec<f32> = []
+    let cx = 6u64
+    let cz = 4u64
+    let j = 0u64
+    while j <= cz {
+        let i = 0u64
+        while i <= cx {
+            heights.push(0.8f32 * i.to_f32() / 6.0f32)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    sang.r#move.controller.move_world_set_heightfield(mut w, 5.0f32, -1.0f32, 0.5f32, cx, cz, 0.0f32, heights.view_of())
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 8.0f32, -2.0f32, 11.5f32, 2.0f32, 0.0f32, 0.8f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, WALL_X, -2.0f32, WALL_MAX_X, 0.6f32, 0.5f32, 3.2f32)
+    w
+}
+
+priv fn probe_new_run() -> ProbeRun {
+    ProbeRun {
+        state: probe_start_state(),
+        steps: 0u64,
+        max_penetration: 0.0f32,
+        jumped: false,
+        landed: false,
+        stepped_up: false,
+        saw_air: false,
+        saw_slope: false,
+        saw_wall_contact: false,
+        max_up: 0.0f32,
+        phases: [],
+        contacts: [sang.r#move.controller.MoveContact {}; 4],
+        contact_count: 0u32,
+        state_hash: sang.r#move.controller.move_state_hash(probe_start_state()),
+        chain: sang.proof_chain_new(SEED),
+        chain_hash: SEED,
+        last_hit_wall: false,
+        last_landed: false,
+        last_jumped: false,
+        ramp_saw_air: false,
+        ramp_max_up: 0.0f32,
+        wall_max_x: 0.0f32,
+        wall_blocked: false,
+        jump_jumped: false,
+        jump_landed: false,
+        bypass_x: 0.0f32,
+        bypass_z: 0.0f32,
+        rest_stable: false,
+    }
+}
+
+priv fn probe_step(mut run: ProbeRun, wish: math.Vec3, jump: bool, config: sang.r#move.controller.MoveConfig, mut world: sang.r#move.controller.MoveWorld) fails { sang.r#move.controller.MoveError } {
+    let prev_y = run.state.position.y
+    let step = sang.r#move.controller.move_step(run.state, sang.r#move.controller.MoveInput { wish_dir: wish, jump: jump }, config, mut world, sang.r#move.controller.MOVE_FIXED_DT)?
+    run.state = step.state
+    run.steps += 1u64
+    run.last_hit_wall = step.hit_wall
+    run.last_landed = step.landed
+    run.last_jumped = step.jumped
+    if step.jumped { run.jumped = true }
+    if step.landed { run.landed = true }
+    if step.stepped_up { run.stepped_up = true }
+    if !run.state.grounded { run.saw_air = true }
+    if run.state.surface is .Slope { run.saw_slope = true }
+    let dy = run.state.position.y - prev_y
+    if dy > run.max_up { run.max_up = dy }
+    let pen = sang.r#move.controller.move_penetration(mut world, run.state, config)?
+    if pen > run.max_penetration { run.max_penetration = pen }
+    run.state_hash = sang.r#move.controller.move_state_hash(run.state)
+    run.chain_hash = sang.proof_chain_step(mut run.chain, run.state_hash)
+    let ci = 0u64
+    while ci < 4u64 {
+        run.contacts[ci] = step.contacts[ci]
+        ci += 1u64
+    }
+    run.contact_count = step.contact_count
+    let i = 0u64
+    while i < step.contact_count.to_u64() {
+        match step.contacts[i].kind {
+            .Ground => (),
+            .Slope => { run.saw_slope = true },
+            .Steep => { run.saw_wall_contact = true },
+            .Wall => { run.saw_wall_contact = true },
+            .Ceiling => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn probe_course() -> ProbeRun fails { sang.r#move.controller.MoveError } {
+    let config = sang.r#move.controller.MoveConfig { step_height: 0.4f32 }
+    let world = probe_world()
+    let run = probe_new_run()
+    let px = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let pz = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let nz = math.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+
+    // Phase 1: stairs and first platform (x 1..4.2, top 0.6).
+    let p1 = 0u64
+    let p1_done = false
+    while p1 < 420u64 && !p1_done {
+        probe_step(mut run, px, false, config, mut world)?
+        p1 += 1u64
+        if run.state.position.x >= STAIR_X && run.state.grounded && (run.state.position.y - STAIR_H).abs() < 0.02f32 {
+            p1_done = true
+        }
+    }
+    run.phases.push(probe_phase("stairs_platform", p1, run))
+
+    // Phase 2: drop off the platform, land on the flat ground, climb the ramp.
+    let p2 = 0u64
+    let p2_done = false
+    while p2 < 720u64 && !p2_done {
+        let prev_y = run.state.position.y
+        probe_step(mut run, px, false, config, mut world)?
+        let dy = run.state.position.y - prev_y
+        if dy > run.ramp_max_up { run.ramp_max_up = dy }
+        if !run.state.grounded { run.ramp_saw_air = true }
+        p2 += 1u64
+        if run.state.position.x >= RAMP_END_X { p2_done = true }
+    }
+    run.phases.push(probe_phase("descent_ramp", p2, run))
+
+    // Phase 3: finish the ramp onto the plateau (top 0.8).
+    let p3 = 0u64
+    let p3_done = false
+    while p3 < 300u64 && !p3_done {
+        probe_step(mut run, px, false, config, mut world)?
+        p3 += 1u64
+        if run.state.position.x >= PLATEAU_X && run.state.grounded && (run.state.position.y - PLATEAU_H).abs() < 0.02f32 {
+            p3_done = true
+        }
+    }
+    run.phases.push(probe_phase("plateau", p3, run))
+
+    // Phase 4: push straight into the wall; it must block without passing.
+    let wall_max = run.state.position.x
+    let blocked = false
+    let p4 = 0u64
+    while p4 < 60u64 {
+        probe_step(mut run, px, false, config, mut world)?
+        if run.state.position.x > wall_max { wall_max = run.state.position.x }
+        if run.last_hit_wall { blocked = true }
+        p4 += 1u64
+    }
+    run.wall_max_x = wall_max
+    run.wall_blocked = blocked
+    run.phases.push(probe_phase("wall_block", p4, run))
+
+    // Phase 5: slide along the wall (+z), pass the opening (+x), return (-z),
+    // then coast to a zero horizontal velocity on the plateau.
+    let p5 = 0u64
+    let to_z = false
+    let to_x = false
+    let to_back = false
+    let stopping = false
+    while p5 < 900u64 && !stopping {
+        if !to_z {
+            probe_step(mut run, pz, false, config, mut world)?
+            if run.state.position.z >= BYPASS_Z { to_z = true }
+        } else if !to_x {
+            probe_step(mut run, px, false, config, mut world)?
+            if run.state.position.x >= 9.9f32 { to_x = true }
+        } else if !to_back {
+            probe_step(mut run, nz, false, config, mut world)?
+            if run.state.position.z <= 0.4f32 { to_back = true }
+        } else {
+            probe_step(mut run, math.Vec3.ZERO, false, config, mut world)?
+            if run.state.velocity.x == 0.0f32 && run.state.velocity.z == 0.0f32 { stopping = true }
+        }
+        p5 += 1u64
+    }
+    run.bypass_x = run.state.position.x
+    run.bypass_z = run.state.position.z
+    run.phases.push(probe_phase("bypass_wall", p5, run))
+
+    // Phase 6: jump in place on the plateau and land back on it.
+    let p6 = 0u64
+    let landed_jump = false
+    probe_step(mut run, math.Vec3.ZERO, true, config, mut world)?
+    run.jump_jumped = run.last_jumped
+    p6 += 1u64
+    while p6 < 180u64 && !landed_jump {
+        probe_step(mut run, math.Vec3.ZERO, false, config, mut world)?
+        if run.last_landed { landed_jump = true }
+        p6 += 1u64
+    }
+    run.jump_landed = landed_jump
+    run.phases.push(probe_phase("jump_landing", p6, run))
+
+    // Phase 7: walk to the goal, coast to rest, then stay bit-identical 60 ticks.
+    let p7 = 0u64
+    let goal_done = false
+    while p7 < 300u64 && !goal_done {
+        probe_step(mut run, px, false, config, mut world)?
+        p7 += 1u64
+        if run.state.position.x >= GOAL_X { goal_done = true }
+    }
+    let stop = 0u64
+    let moving = true
+    while stop < 240u64 && moving {
+        probe_step(mut run, math.Vec3.ZERO, false, config, mut world)?
+        stop += 1u64
+        if run.state.velocity.x == 0.0f32 && run.state.velocity.z == 0.0f32 { moving = false }
+    }
+    let rest_pos = run.state.position
+    let rest_hash = run.state_hash
+    let rest_ok = true
+    let r = 0u64
+    while r < 60u64 {
+        probe_step(mut run, math.Vec3.ZERO, false, config, mut world)?
+        if run.state.position.x.to_bits() != rest_pos.x.to_bits() ||
+            run.state.position.y.to_bits() != rest_pos.y.to_bits() ||
+            run.state.position.z.to_bits() != rest_pos.z.to_bits() ||
+            run.state_hash != rest_hash {
+            rest_ok = false
+        }
+        r += 1u64
+    }
+    run.rest_stable = rest_ok
+    run.phases.push(probe_phase("goal_rest", p7 + stop + 60u64, run))
+    run
+}
+
+priv fn probe_checks(a: ProbeRun, b: ProbeRun) -> Vec<ProbeCheck> {
+    let checks: Vec<ProbeCheck> = []
+    let p1 = a.phases[0]
+    let ok1 = a.stepped_up && p1.position.x >= STAIR_X && p1.grounded && (p1.position.y - STAIR_H).abs() < 0.02f32
+    let d1: str = "stepped_up=${probe_yes(a.stepped_up)}, end x=${p1.position.x}, y=${p1.position.y}, grounded=${probe_yes(p1.grounded)}"
+    checks.push(ProbeCheck { name: "stairs and platform", ok: ok1, detail: d1 })
+
+    let p2 = a.phases[1]
+    let ok2 = a.ramp_saw_air && a.saw_slope && p2.position.x >= RAMP_END_X && p2.position.y > 0.65f32 && a.ramp_max_up <= 0.15f32
+    let d2: str = "dropped=${probe_yes(a.ramp_saw_air)}, slope=${probe_yes(a.saw_slope)}, end x=${p2.position.x}, y=${p2.position.y}, max_rise=${a.ramp_max_up}"
+    checks.push(ProbeCheck { name: "descent and ramp", ok: ok2, detail: d2 })
+
+    let p3 = a.phases[2]
+    let ok3 = p3.position.x >= PLATEAU_X && p3.grounded && (p3.position.y - PLATEAU_H).abs() < 0.02f32
+    let d3: str = "end x=${p3.position.x}, y=${p3.position.y}, grounded=${probe_yes(p3.grounded)}"
+    checks.push(ProbeCheck { name: "plateau landed from ramp", ok: ok3, detail: d3 })
+
+    let limit_x = WALL_X - 0.35f32 + 0.03f32
+    let ok4 = a.wall_blocked && a.saw_wall_contact && a.wall_max_x <= limit_x
+    let d4: str = "hit_wall=${probe_yes(a.wall_blocked)}, wall_contact=${probe_yes(a.saw_wall_contact)}, max_x=${a.wall_max_x}, limit=${limit_x}"
+    checks.push(ProbeCheck { name: "wall blocks the path", ok: ok4, detail: d4 })
+
+    let p5 = a.phases[4]
+    let ok5 = p5.position.x >= 9.9f32 && p5.position.z < 0.8f32 && p5.grounded && (p5.position.y - PLATEAU_H).abs() < 0.02f32
+    let d5: str = "end x=${p5.position.x}, z=${p5.position.z}, y=${p5.position.y}, grounded=${probe_yes(p5.grounded)}"
+    checks.push(ProbeCheck { name: "wall bypassed through the opening", ok: ok5, detail: d5 })
+
+    let p6 = a.phases[5]
+    let ok6 = a.jump_jumped && a.jump_landed && p6.grounded && (p6.position.y - PLATEAU_H).abs() < 0.02f32 && a.jumped && a.landed
+    let d6: str = "jumped=${probe_yes(a.jump_jumped)}, landed=${probe_yes(a.jump_landed)}, y=${p6.position.y}, grounded=${probe_yes(p6.grounded)}"
+    checks.push(ProbeCheck { name: "jump and landing on plateau", ok: ok6, detail: d6 })
+
+    let p7 = a.phases[6]
+    let ok7 = p7.position.x >= GOAL_X && p7.grounded && (p7.position.y - PLATEAU_H).abs() < 0.02f32 && a.rest_stable
+    let d7: str = "end x=${p7.position.x}, y=${p7.position.y}, grounded=${probe_yes(p7.grounded)}, rest_stable=${probe_yes(a.rest_stable)}"
+    checks.push(ProbeCheck { name: "goal reached and rest stable", ok: ok7, detail: d7 })
+
+    let worst = if a.max_penetration > b.max_penetration { a.max_penetration } else { b.max_penetration }
+    let ok8 = worst <= 0.0001f32
+    let d8: str = "max penetration over 2 runs=${worst} (limit 0.0001)"
+    checks.push(ProbeCheck { name: "zero penetration", ok: ok8, detail: d8 })
+
+    let ok9 = a.steps == b.steps && a.state_hash == b.state_hash && a.chain_hash == b.chain_hash
+    let d9: str = "run1 steps=${a.steps} hash=${a.state_hash} chain=${a.chain_hash}; run2 steps=${b.steps} hash=${b.state_hash} chain=${b.chain_hash}"
+    checks.push(ProbeCheck { name: "deterministic repetition", ok: ok9, detail: d9 })
+    checks
+}
+
+priv fn probe_all_ok(checks: [ProbeCheck]) -> bool {
+    let ok = true
+    let i = 0u64
+    while i < checks.len() {
+        if !checks[i].ok { ok = false }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn probe_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+}
+
+priv fn probe_json_quote(text: str) -> str {
+    let out: str = "\""
+    out.push(text)
+    out.push("\"")
+    out
+}
+
+priv fn probe_contact_json(c: sang.r#move.controller.MoveContact) -> str {
+    let s = "{\"kind\": "
+    s.push(probe_json_quote(probe_kind_name(c.kind)))
+    s.push(", \"normal\": [")
+    s.push("${c.normal.x}, ${c.normal.y}, ${c.normal.z}")
+    s.push("], \"index\": ${c.index}}")
+    s
+}
+
+priv fn probe_phase_json(p: ProbePhase) -> str {
+    let s = "{\"name\": "
+    s.push(probe_json_quote(p.name))
+    s.push(", \"steps\": ${p.steps}, \"position\": [")
+    s.push("${p.position.x}, ${p.position.y}, ${p.position.z}")
+    s.push("], \"grounded\": ")
+    s.push(if p.grounded { "true" } else { "false" })
+    s.push(", \"surface\": ")
+    s.push(probe_json_quote(p.surface))
+    s.push(", \"state_hash\": ${p.state_hash}}")
+    s
+}
+
+priv fn probe_check_json(c: ProbeCheck) -> str {
+    let s = "{\"name\": "
+    s.push(probe_json_quote(c.name))
+    s.push(", \"ok\": ")
+    s.push(if c.ok { "true" } else { "false" })
+    s.push(", \"detail\": ")
+    s.push(probe_json_quote(c.detail))
+    s.push("}")
+    s
+}
+
+priv fn probe_print_report(json: bool, checks: [ProbeCheck], run: ProbeRun, all_ok: bool) needs { std.sys.Stdio } {
+    if json {
+        let j: str = "{\"schema_version\": 1, \"result\": "
+        j.push(probe_json_quote(if all_ok { "pass" } else { "fail" }))
+        j.push(", \"all_ok\": ")
+        j.push(if all_ok { "true" } else { "false" })
+        j.push(", \"steps\": ${run.steps}")
+        j.push(", \"ticks\": ${run.steps}")
+        j.push(", \"state_hash\": ${run.state_hash}")
+        j.push(", \"chain_hash\": ${run.chain_hash}")
+        j.push(", \"max_penetration\": ${run.max_penetration}")
+        j.push(", \"position\": [${run.state.position.x}, ${run.state.position.y}, ${run.state.position.z}]")
+        j.push(", \"velocity\": [${run.state.velocity.x}, ${run.state.velocity.y}, ${run.state.velocity.z}]")
+        j.push(", \"grounded\": ")
+        j.push(if run.state.grounded { "true" } else { "false" })
+        j.push(", \"surface\": ")
+        j.push(probe_json_quote(probe_surface_name(run.state.surface)))
+        j.push(", \"contacts\": [")
+        let ci = 0u64
+        while ci < run.contact_count.to_u64() {
+            if ci > 0u64 { j.push(", ") }
+            j.push(probe_contact_json(run.contacts[ci]))
+            ci += 1u64
+        }
+        j.push("], \"phases\": [")
+        let pi = 0u64
+        while pi < run.phases.len() {
+            if pi > 0u64 { j.push(", ") }
+            j.push(probe_phase_json(run.phases[pi]))
+            pi += 1u64
+        }
+        j.push("], \"checks\": [")
+        let i = 0u64
+        while i < checks.len() {
+            if i > 0u64 { j.push(", ") }
+            j.push(probe_check_json(checks[i]))
+            i += 1u64
+        }
+        j.push("]}")
+        probe_out(j)
+        probe_out("\n")
+    } else {
+        let i = 0u64
+        while i < checks.len() {
+            let c = checks[i]
+            probe_out(c.name)
+            probe_out(": ")
+            probe_out(if c.ok { "OK - " } else { "FAIL - " })
+            probe_out(c.detail)
+            probe_out("\n")
+            i += 1u64
+        }
+        probe_out("final: steps=${run.steps} ticks=${run.steps} state_hash=${run.state_hash} chain_hash=${run.chain_hash} max_penetration=${run.max_penetration}\n")
+        probe_out("position: (${run.state.position.x}, ${run.state.position.y}, ${run.state.position.z}) grounded=${probe_yes(run.state.grounded)} surface=${probe_surface_name(run.state.surface)}\n")
+        let ci = 0u64
+        while ci < run.contact_count.to_u64() {
+            let c = run.contacts[ci]
+            probe_out("contact: kind=${probe_kind_name(c.kind)} normal=(${c.normal.x}, ${c.normal.y}, ${c.normal.z}) index=${c.index}\n")
+            ci += 1u64
+        }
+        probe_out(if all_ok { "result: all checks pass\n" } else { "result: some checks failed\n" })
+    }
+}
+
+priv fn probe_run(json: bool) -> u8 needs { std.sys.Stdio } {
+    try {
+        let a = probe_course()?
+        let b = probe_course()?
+        let checks = probe_checks(a, b)
+        let all_ok = probe_all_ok(checks.view_of())
+        probe_print_report(json, checks.view_of(), a, all_ok)
+        if all_ok { 0u8 } else { 4u8 }
+    } catch {
+        sang.r#move.controller.MoveError.InvalidConfig | sang.r#move.controller.MoveError.InvalidInput | sang.r#move.controller.MoveError.InvalidState | sang.r#move.controller.MoveError.InvalidDelta => {
+            probe_out("move_probe: controller error\n")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let json = false
+        let help = false
+        let bad = false
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--json" {
+                json = true
+            } else if a == "--help" || a == "-h" {
+                help = true
+            } else {
+                bad = true
+            }
+            i += 1u64
+        }
+        if help {
+            probe_out("usage: move_probe [--json] [--help]\n")
+            return 0u8
+        }
+        if bad {
+            probe_out("usage: move_probe [--json] [--help]\n")
+            return 2u8
+        }
+        return probe_run(json)
+    }
+}
