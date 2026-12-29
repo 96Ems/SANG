@@ -1,0 +1,225 @@
+namespace sang_physics.queries
+
+// ============================================================================
+// sang_physics.queries::cast — shape cast (sweep) and shape distance.
+//
+// - convex query shapes vs convex targets: conservative advancement on the
+//   core GJK distance (fixed iteration cap, deterministic), contact details
+//   from the core dispatch with a speculative margin;
+// - sphere query shapes vs trimesh/heightfield targets: conservative
+//   advancement on the analytic point distance;
+// - other query shapes vs trimesh/heightfield targets: refused with
+//   QueryError.UnsupportedPair (explicit, never silent);
+// - a cast starting inside a target reports distance 0.
+// ============================================================================
+
+priv const Q_CAST_TOL: f32 = 1e-4f32
+priv const Q_CAST_MAX_ITER: u64 = 128u64
+
+/// Gap between two AABBs (0 when they intersect).
+priv fn q_aabb_gap(a: math.Aabb, b: math.Aabb) -> f32 {
+    let dx = std.f32.max(0.0f32, std.f32.max(a.min.x - b.max.x, b.min.x - a.max.x))
+    let dy = std.f32.max(0.0f32, std.f32.max(a.min.y - b.max.y, b.min.y - a.max.y))
+    let dz = std.f32.max(0.0f32, std.f32.max(a.min.z - b.max.z, b.min.z - a.max.z))
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Radius of a sphere query shape, or .None for other shapes.
+priv fn q_sphere_radius(shape: sang_physics.Shape) -> Option<f32> {
+    match shape {
+        sang_physics.Shape.Sphere { radius } => .Some(radius),
+        sang_physics.Shape.Capsule { .. } => .None,
+        sang_physics.Shape.Box { .. } => .None,
+        sang_physics.Shape.Cylinder { .. } => .None,
+        sang_physics.Shape.ConvexHull { .. } => .None,
+        sang_physics.Shape.Compound { .. } => .None,
+        sang_physics.Shape.TriMesh { .. } => .None,
+        sang_physics.Shape.Heightfield { .. } => .None,
+    }
+}
+
+/// GJK conservative advancement of a convex query shape toward one convex
+/// target. Returns (distance, manifold at the contact pose) or .None on
+/// miss. The manifold comes from the core dispatch with a speculative
+/// margin (negative penetration = negated gap).
+priv fn q_cast_convex(w: sang_physics.World, shape: sang_physics.Shape, pose: sang_physics.ShapePose, d: math.Vec3, max_dist: f32, t_shape: sang_physics.Shape, t_pose: sang_physics.ShapePose, mut scratch: Vec<sang_physics.ContactPoint>) -> Option<(f32, sang_physics.ShapeManifold)> fails { QueryError } {
+    let t = 0.0f32
+    let iter = 0u64
+    while iter < Q_CAST_MAX_ITER {
+        let p = sang_physics.ShapePose { position: pose.position.add(d.scale(t)), rotation: pose.rotation }
+        let g_opt = w.shape_gjk_distance(shape, p, t_shape, t_pose)
+        let .Some(g) = g_opt else { return .None }
+        match g {
+            sang_physics.GjkDistance.Contact => {
+                scratch.clear()
+                let m = q_collide_map(w, shape, p, t_shape, t_pose, Q_CAST_TOL * 2.0f32, mut scratch)?
+                return .Some((t, m))
+            }
+            sang_physics.GjkDistance.Separated { distance } => {
+                let dist = distance.to_f32()
+                if dist <= Q_CAST_TOL {
+                    scratch.clear()
+                    let m = q_collide_map(w, shape, p, t_shape, t_pose, Q_CAST_TOL * 2.0f32, mut scratch)?
+                    return .Some((t, m))
+                }
+                t = t + dist
+                if t > max_dist { return .None }
+            }
+        }
+        iter += 1u64
+    }
+    .None
+}
+
+/// Conservative advancement of a sphere query (center march) toward any
+/// target using the analytic point distance. Returns (distance, surface
+/// point, normal toward the query) or .None on miss.
+priv fn q_cast_sphere(w: sang_physics.World, radius: f32, pose: sang_physics.ShapePose, d: math.Vec3, max_dist: f32, t_shape: sang_physics.Shape, t_pose: sang_physics.ShapePose) -> Option<(f32, math.Vec3, math.Vec3)> {
+    let t = 0.0f32
+    let iter = 0u64
+    while iter < Q_CAST_MAX_ITER {
+        let p = pose.position.add(d.scale(t))
+        let r_opt = q_point_shape(w, p, t_shape, t_pose)
+        let .Some(r) = r_opt else { return .None }
+        let gap = r.0 - radius
+        if gap <= Q_CAST_TOL {
+            return .Some((t, r.1, r.2))
+        }
+        t = t + gap
+        if t > max_dist { return .None }
+        iter += 1u64
+    }
+    .None
+}
+
+/// First contact of a shape cast from the pose along dir (normalized
+/// internally) up to max_distance, or .None on miss. Convex query shapes
+/// vs convex targets use the core GJK; sphere query shapes vs
+/// trimesh/heightfield targets march the analytic point distance; other
+/// query shapes vs those targets fail with QueryError.UnsupportedPair.
+/// The caller scratch (capacity >= 8 ContactPoint) keeps the cast
+/// allocation-free.
+pub fn shape_cast(w: sang_physics.World, shape: sang_physics.Shape, pose: sang_physics.ShapePose, dir: math.Vec3, max_distance: f32, filter: QueryFilter, mut scratch: Vec<sang_physics.ContactPoint>) -> Option<CastHit> fails { QueryError } {
+    let p = q_check_pose(pose)?
+    let d = q_check_ray(p.position, dir, max_distance)?
+    if !w.shape_valid(shape) { fail .UnsupportedShape }
+    let support_opt = w.shape_support(shape, math.Vec3.X)
+    if support_opt is .None { fail .UnsupportedShape }
+    let qa0_opt = w.shape_world_aabb(shape, p.position, p.rotation)
+    let .Some(qa0) = qa0_opt else { fail .UnsupportedShape }
+    let end = p.position.add(d.scale(max_distance))
+    let qa1_opt = w.shape_world_aabb(shape, end, p.rotation)
+    let .Some(qa1) = qa1_opt else { fail .UnsupportedShape }
+    let swept = math.Aabb.new(qa0.min.min(qa1.min), qa0.max.max(qa1.max))
+    let best: Option<CastHit> = .None
+    let best_dist = max_distance
+    let n = w.collider_slot_count()
+    for slot in 0..n {
+        let id_opt = w.collider_id_at(std.u64.to_u32(slot))
+        let .Some(id) = id_opt else { continue }
+        let c_opt = w.collider(id)
+        let .Some(c) = c_opt else { continue }
+        if !filter.matches(c) { continue }
+        let tp_opt = w.collider_pose(id)
+        let .Some(tp) = tp_opt else { continue }
+        let ta_opt = w.shape_world_aabb(c.shape, tp.position, tp.rotation)
+        let .Some(ta) = ta_opt else { continue }
+        if !swept.intersects(ta) { continue }
+        let t_support = w.shape_support(c.shape, math.Vec3.X)
+        let body = w.body_id_at(c.body_slot) ?? sang_physics.BodyId.NONE
+        if t_support is .Some(_) {
+            let res_opt = q_cast_convex(w, shape, p, d, best_dist, c.shape, tp, mut scratch)?
+            if res_opt is .Some(res) {
+                let t = res.0
+                if t <= best_dist {
+                    let m = res.1
+                    let pt = if m.count > 0u32 { m.points[0u64].point } else { p.position.add(d.scale(t)) }
+                    let nrm = if m.count > 0u32 { m.points[0u64].normal.neg() } else { d.neg() }
+                    best_dist = t
+                    best = .Some(CastHit {
+                        collider: id,
+                        body: body,
+                        point: pt,
+                        normal: nrm,
+                        distance: t,
+                        fraction: if max_distance > 0.0f32 { t / max_distance } else { 0.0f32 },
+                    })
+                }
+            }
+        } else {
+            let r_opt = q_sphere_radius(shape)
+            let .Some(radius) = r_opt else { fail .UnsupportedPair }
+            let res_opt = q_cast_sphere(w, radius, p, d, best_dist, c.shape, tp)
+            if res_opt is .Some(res) {
+                let t = res.0
+                if t <= best_dist {
+                    best_dist = t
+                    best = .Some(CastHit {
+                        collider: id,
+                        body: body,
+                        point: res.1,
+                        normal: res.2,
+                        distance: t,
+                        fraction: if max_distance > 0.0f32 { t / max_distance } else { 0.0f32 },
+                    })
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Distance from a query shape at the pose to the closest collider, within
+/// max_distance, or .None when nothing is in range. Convex query shapes vs
+/// convex targets use the core GJK distance; sphere query shapes vs
+/// trimesh/heightfield targets use the analytic point distance; other
+/// query shapes vs those targets fail with QueryError.UnsupportedPair.
+pub fn shape_distance(w: sang_physics.World, shape: sang_physics.Shape, pose: sang_physics.ShapePose, max_distance: f32, filter: QueryFilter) -> Option<DistanceHit> fails { QueryError } {
+    let p = q_check_pose(pose)?
+    if !std.f32.is_finite(max_distance) || max_distance < 0.0f32 { fail .InvalidInput }
+    if !w.shape_valid(shape) { fail .UnsupportedShape }
+    let support_opt = w.shape_support(shape, math.Vec3.X)
+    if support_opt is .None { fail .UnsupportedShape }
+    let qa_opt = w.shape_world_aabb(shape, p.position, p.rotation)
+    let .Some(qa) = qa_opt else { fail .UnsupportedShape }
+    let best: Option<DistanceHit> = .None
+    let best_d = max_distance
+    let n = w.collider_slot_count()
+    for slot in 0..n {
+        let id_opt = w.collider_id_at(std.u64.to_u32(slot))
+        let .Some(id) = id_opt else { continue }
+        let c_opt = w.collider(id)
+        let .Some(c) = c_opt else { continue }
+        if !filter.matches(c) { continue }
+        let tp_opt = w.collider_pose(id)
+        let .Some(tp) = tp_opt else { continue }
+        let ta_opt = w.shape_world_aabb(c.shape, tp.position, tp.rotation)
+        let .Some(ta) = ta_opt else { continue }
+        if q_aabb_gap(qa, ta) > best_d { continue }
+        let t_support = w.shape_support(c.shape, math.Vec3.X)
+        let body = w.body_id_at(c.body_slot) ?? sang_physics.BodyId.NONE
+        if t_support is .Some(_) {
+            let g_opt = w.shape_gjk_distance(shape, p, c.shape, tp)
+            let .Some(g) = g_opt else { continue }
+            let dist = match g {
+                sang_physics.GjkDistance.Separated { distance } => distance.to_f32(),
+                sang_physics.GjkDistance.Contact => 0.0f32,
+            }
+            if dist <= max_distance && (best is .None || dist < best_d) {
+                best_d = dist
+                best = .Some(DistanceHit { collider: id, body: body, distance: dist })
+            }
+        } else {
+            let r_opt = q_sphere_radius(shape)
+            let .Some(radius) = r_opt else { fail .UnsupportedPair }
+            let r2_opt = q_point_shape(w, p.position, c.shape, tp)
+            let .Some(r2) = r2_opt else { continue }
+            let dist = std.f32.max(r2.0 - radius, 0.0f32)
+            if dist <= max_distance && (best is .None || dist < best_d) {
+                best_d = dist
+                best = .Some(DistanceHit { collider: id, body: body, distance: dist })
+            }
+        }
+    }
+    best
+}

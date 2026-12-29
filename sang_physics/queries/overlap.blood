@@ -1,0 +1,184 @@
+namespace sang_physics.queries
+
+// ============================================================================
+// sang_physics.queries::overlap — overlap collections and closest point
+// queries. Point-vs-shape analytics live here; stored shapes (hull,
+// compound, trimesh, heightfield) are handled in terrain.blood.
+//
+// Inside semantics: a query point inside a shape reports distance 0 with
+// the query point itself and the least-penetration outward normal.
+// ============================================================================
+
+/// Closest point on a shape surface to a world point:
+/// (distance, surface point, normal toward the query point).
+/// Distance is 0 when the point is inside the shape. .None when the shape
+/// is stale or has no surface at that point (heightfield outside its grid).
+priv fn q_point_shape(w: sang_physics.World, p: math.Vec3, shape: sang_physics.Shape, pose: sang_physics.ShapePose) -> Option<(f32, math.Vec3, math.Vec3)> {
+    match shape {
+        sang_physics.Shape.Sphere { radius } => {
+            let dv = p.sub(pose.position)
+            let dist = dv.length()
+            let n = q_unit(dv, math.Vec3.X)
+            if dist <= radius {
+                .Some((0.0f32, p, n))
+            } else {
+                .Some((dist - radius, pose.position.add(n.scale(radius)), n))
+            }
+        }
+        sang_physics.Shape.Capsule { radius, half_height } => {
+            let q = pose.rotation.normalize_or_identity()
+            let axis = q.mul_vec3(math.Vec3.Y)
+            let s0 = pose.position.sub(axis.scale(half_height))
+            let s1 = pose.position.add(axis.scale(half_height))
+            let seg = q_point_seg(p, s0, s1)
+            let dv = p.sub(seg)
+            let dist = dv.length()
+            let n = q_unit(dv, q.mul_vec3(math.Vec3.X))
+            if dist <= radius {
+                .Some((0.0f32, p, n))
+            } else {
+                .Some((dist - radius, seg.add(n.scale(radius)), n))
+            }
+        }
+        sang_physics.Shape.Box { half_extents } => {
+            let q = pose.rotation.normalize_or_identity()
+            let qi = q.conjugate()
+            let o = qi.mul_vec3(p.sub(pose.position))
+            let he = half_extents
+            if o.x.abs() <= he.x && o.y.abs() <= he.y && o.z.abs() <= he.z {
+                let px = he.x - o.x.abs()
+                let py = he.y - o.y.abs()
+                let pz = he.z - o.z.abs()
+                let n = if px <= py && px <= pz {
+                    math.Vec3.new(if o.x >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+                } else if py <= pz {
+                    math.Vec3.new(0.0f32, if o.y >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0f32)
+                } else {
+                    math.Vec3.new(0.0f32, 0.0f32, if o.z >= 0.0f32 { 1.0f32 } else { -1.0f32 })
+                }
+                .Some((0.0f32, p, q.mul_vec3(n)))
+            } else {
+                let cl = math.Vec3.new(
+                    std.f32.min(std.f32.max(o.x, 0.0f32 - he.x), he.x),
+                    std.f32.min(std.f32.max(o.y, 0.0f32 - he.y), he.y),
+                    std.f32.min(std.f32.max(o.z, 0.0f32 - he.z), he.z),
+                )
+                let dl = o.sub(cl)
+                let dist = dl.length()
+                let n = q.mul_vec3(q_unit(dl, math.Vec3.X))
+                let pt = q.mul_vec3(cl).add(pose.position)
+                .Some((dist, pt, n))
+            }
+        }
+        sang_physics.Shape.Cylinder { radius, half_height } => {
+            let q = pose.rotation.normalize_or_identity()
+            let qi = q.conjugate()
+            let o = qi.mul_vec3(p.sub(pose.position))
+            let rl = std.f32.sqrt(o.x * o.x + o.z * o.z)
+            if rl <= radius && o.y.abs() <= half_height {
+                let pen_r = radius - rl
+                let pen_top = half_height - o.y
+                let pen_bot = o.y + half_height
+                let n = if pen_r <= pen_top && pen_r <= pen_bot {
+                    q_unit(math.Vec3.new(o.x, 0.0f32, o.z), math.Vec3.X)
+                } else if pen_top <= pen_bot {
+                    math.Vec3.Y
+                } else {
+                    math.Vec3.NEG_Y
+                }
+                .Some((0.0f32, p, q.mul_vec3(n)))
+            } else {
+                let k = if rl > radius && rl > Q_EPS { radius / rl } else { 1.0f32 }
+                let cy = std.f32.min(std.f32.max(o.y, 0.0f32 - half_height), half_height)
+                let cl = math.Vec3.new(o.x * k, cy, o.z * k)
+                let dl = o.sub(cl)
+                let dist = dl.length()
+                let n = q.mul_vec3(q_unit(dl, math.Vec3.Y))
+                let pt = q.mul_vec3(cl).add(pose.position)
+                .Some((dist, pt, n))
+            }
+        }
+        sang_physics.Shape.ConvexHull { hull } => q_point_hull(w, p, hull, pose),
+        sang_physics.Shape.Compound { compound } => q_point_compound(w, p, compound, pose),
+        sang_physics.Shape.TriMesh { mesh } => q_point_trimesh(w, p, mesh, pose),
+        sang_physics.Shape.Heightfield { field } => q_point_heightfield_world(w, p, field, pose),
+    }
+}
+
+/// All colliders overlapping the query shape at the pose, appended to out
+/// (capacity cap). The manifold comes from the core dispatch (margin 0:
+/// touching counts); normals point from the target toward the query shape.
+/// Fails with QueryError.UnsupportedPair when a target pair has no handler
+/// and their tight AABBs overlap (explicit, never silent), and with
+/// QueryError.CapacityFull when cap is reached.
+pub fn overlap_all(w: sang_physics.World, shape: sang_physics.Shape, pose: sang_physics.ShapePose, filter: QueryFilter, mut out: Vec<OverlapHit>, cap: u64, mut scratch: Vec<sang_physics.ContactPoint>) -> u64 fails { QueryError } {
+    let p = q_check_pose(pose)?
+    if !w.shape_valid(shape) { fail .UnsupportedShape }
+    let qa_opt = w.shape_world_aabb(shape, p.position, p.rotation)
+    let .Some(qa) = qa_opt else { fail .UnsupportedShape }
+    let start = out.len()
+    let n = w.collider_slot_count()
+    for slot in 0..n {
+        let id_opt = w.collider_id_at(std.u64.to_u32(slot))
+        let .Some(id) = id_opt else { continue }
+        let c_opt = w.collider(id)
+        let .Some(c) = c_opt else { continue }
+        if !filter.matches(c) { continue }
+        let tp_opt = w.collider_pose(id)
+        let .Some(tp) = tp_opt else { continue }
+        let ta_opt = w.shape_world_aabb(c.shape, tp.position, tp.rotation)
+        let .Some(ta) = ta_opt else { continue }
+        if !qa.intersects(ta) { continue }
+        scratch.clear()
+        let m = q_collide_map(w, shape, p, c.shape, tp, 0.0f32, mut scratch)?
+        if m.count == 0u32 { continue }
+        if out.len() - start >= cap { fail .CapacityFull }
+        let cp = m.points[0u64]
+        let body = w.body_id_at(c.body_slot) ?? sang_physics.BodyId.NONE
+        out.push(OverlapHit {
+            collider: id,
+            body: body,
+            point: cp.point,
+            normal: cp.normal.neg(),
+            depth: cp.penetration,
+        })
+    }
+    out.len() - start
+}
+
+/// Closest point on any collider surface to a world point, within
+/// max_distance. Ties keep storage-slot order. Fails with
+/// QueryError.InvalidInput on non-finite point or negative max_distance.
+pub fn closest_point(w: sang_physics.World, point: math.Vec3, max_distance: f32, filter: QueryFilter) -> Option<ClosestHit> fails { QueryError } {
+    if !point.is_finite() { fail .InvalidInput }
+    if !std.f32.is_finite(max_distance) || max_distance < 0.0f32 { fail .InvalidInput }
+    let best: Option<ClosestHit> = .None
+    let best_d = max_distance
+    let n = w.collider_slot_count()
+    for slot in 0..n {
+        let id_opt = w.collider_id_at(std.u64.to_u32(slot))
+        let .Some(id) = id_opt else { continue }
+        let c_opt = w.collider(id)
+        let .Some(c) = c_opt else { continue }
+        if !filter.matches(c) { continue }
+        let tp_opt = w.collider_pose(id)
+        let .Some(tp) = tp_opt else { continue }
+        let r_opt = q_point_shape(w, point, c.shape, tp)
+        if r_opt is .Some(r) {
+            if r.0 <= max_distance {
+                if best is .None || r.0 < best_d {
+                    best_d = r.0
+                    let body = w.body_id_at(c.body_slot) ?? sang_physics.BodyId.NONE
+                    best = .Some(ClosestHit {
+                        collider: id,
+                        body: body,
+                        point: r.1,
+                        normal: r.2,
+                        distance: r.0,
+                    })
+                }
+            }
+        }
+    }
+    best
+}

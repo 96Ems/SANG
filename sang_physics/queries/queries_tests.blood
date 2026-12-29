@@ -1,0 +1,332 @@
+namespace sang_physics.queries
+
+// Tests of the query package: analytic raycasts (hit, miss, inside,
+// normalization), stored shapes (hull, compound, trimesh, heightfield),
+// layer/mask/sensor filters, typed errors, caller-buffer capacities,
+// determinism and the zero-heap-allocation proof.
+
+priv const Q_TEST_CONFIG: sang_physics.WorldConfig = sang_physics.WorldConfig {
+    max_bodies: 64u64,
+    max_colliders: 128u64,
+    max_hulls: 8u64,
+    max_compounds: 8u64,
+    max_meshes: 4u64,
+    max_heightfields: 4u64,
+    max_hull_points: 256u64,
+    max_compound_parts: 8u64,
+    max_mesh_indices: 4096u64,
+    max_heightfield_cells: 4096u64,
+    max_pairs: 256u64,
+    max_contacts: 256u64,
+    broadphase_margin: 0.05f32,
+}
+
+priv fn q_near(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn q_vnear(a: math.Vec3, b: math.Vec3, tol: f32) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol && (a.z - b.z).abs() <= tol
+}
+
+/// One static body with one collider carrying the shape at pos.
+priv fn q_static(mut w: sang_physics.World, shape: sang_physics.Shape, pos: math.Vec3) -> sang_physics.BodyId fails { sang_physics.PhysicsError } {
+    let imp = sang_physics.StaticImport { shape: shape, position: pos }
+    w.add_static(imp)?
+}
+
+/// World with one static sphere of the given radius at pos.
+priv fn q_sphere_world(radius: f32, pos: math.Vec3) -> sang_physics.World fails { sang_physics.PhysicsError } {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w, sang_physics.Shape.Sphere { radius: radius }, pos)?
+    w
+}
+
+test "queries: raycast sphere hit, miss and origin inside" {
+    let w = q_sphere_world(1.0f32, math.Vec3.ZERO)?
+    let hit = raycast(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert hit is .Some
+    let h = hit ?? RayHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, point: math.Vec3.ZERO, normal: math.Vec3.ZERO, distance: 0.0f32, fraction: 0.0f32 }
+    assert q_near(h.distance, 4.0f32, 1e-5f32)
+    assert q_vnear(h.point, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert q_vnear(h.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert q_near(h.fraction, 0.4f32, 1e-5f32)
+    let miss = raycast(w, math.Vec3.new(-5.0f32, 5.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert miss is .None
+    let inside = raycast(w, math.Vec3.ZERO, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert inside is .Some
+    let hi = inside ?? h
+    assert q_near(hi.distance, 0.0f32, 1e-6f32)
+    // Non-normalized direction gives the same distance in meters.
+    let h2 = raycast(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert h2 is .Some
+    let h2v = h2 ?? h
+    assert q_near(h2v.distance, 4.0f32, 1e-5f32)
+    // Behind the ray origin: miss.
+    let back = raycast(w, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert back is .None
+}
+
+test "queries: raycast box, rotated box, capsule and cylinder" {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w, sang_physics.Shape.Box { half_extents: math.Vec3.new(1.0f32, 1.0f32, 1.0f32) }, math.Vec3.ZERO)?
+    let hit = raycast(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert hit is .Some
+    let h = hit ?? RayHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, point: math.Vec3.ZERO, normal: math.Vec3.ZERO, distance: 0.0f32, fraction: 0.0f32 }
+    assert q_near(h.distance, 4.0f32, 1e-5f32)
+    assert q_vnear(h.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // Box rotated 90 degrees about Y: half extents swap on X and Z.
+    let w2 = sang_physics.World.new(Q_TEST_CONFIG)
+    let imp = sang_physics.StaticImport {
+        shape: sang_physics.Shape.Box { half_extents: math.Vec3.new(2.0f32, 1.0f32, 1.0f32) },
+        position: math.Vec3.ZERO,
+        rotation: math.Quat.from_rotation_y(std.f32.PI * 0.5f32),
+    }
+    let _ = w2.add_static(imp)?
+    let h2 = raycast(w2, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h2 is .Some
+    let h2v = h2 ?? h
+    assert q_near(h2v.distance, 4.0f32, 1e-4f32)
+    // Capsule: side hit then top cap hit.
+    let w3 = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w3, sang_physics.Shape.Capsule { radius: 0.5f32, half_height: 1.0f32 }, math.Vec3.ZERO)?
+    let h3 = raycast(w3, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h3 is .Some
+    let h3v = h3 ?? h
+    assert q_near(h3v.distance, 4.5f32, 1e-5f32)
+    assert q_vnear(h3v.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    let h4 = raycast(w3, math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert h4 is .Some
+    let h4v = h4 ?? h
+    assert q_near(h4v.distance, 3.5f32, 1e-5f32)
+    assert q_vnear(h4v.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-5f32)
+    // Cylinder: side hit then cap hit.
+    let w4 = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w4, sang_physics.Shape.Cylinder { radius: 1.0f32, half_height: 2.0f32 }, math.Vec3.ZERO)?
+    let h5 = raycast(w4, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h5 is .Some
+    let h5v = h5 ?? h
+    assert q_near(h5v.distance, 4.0f32, 1e-5f32)
+    let h6 = raycast(w4, math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert h6 is .Some
+    let h6v = h6 ?? h
+    assert q_near(h6v.distance, 3.0f32, 1e-5f32)
+    assert q_vnear(h6v.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-5f32)
+}
+
+test "queries: raycast convex hull, compound, trimesh and heightfield" {
+    // Convex hull: cube of half extent 1 from its 8 corners.
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let pts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+    let i = 0u64
+    while i < 8u64 {
+        let x = if (i & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let y = if (i & 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let z = if (i & 4u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        pts.push(math.Vec3.new(x, y, z))
+        i += 1u64
+    }
+    let hull = w.add_hull(pts.view_of())?
+    let _ = q_static(mut w, sang_physics.Shape.ConvexHull { hull: hull }, math.Vec3.ZERO)?
+    let hit = raycast(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert hit is .Some
+    let h = hit ?? RayHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, point: math.Vec3.ZERO, normal: math.Vec3.ZERO, distance: 0.0f32, fraction: 0.0f32 }
+    assert q_near(h.distance, 4.0f32, 1e-4f32)
+    assert q_vnear(h.point, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    // Compound: two spheres of radius 0.5 at x = -2 and x = +2.
+    let w2 = sang_physics.World.new(Q_TEST_CONFIG)
+    let parts: Vec<sang_physics.CompoundPart> = Vec.with_capacity(2u64)
+    parts.push(sang_physics.CompoundPart { shape: sang_physics.Shape.Sphere { radius: 0.5f32 }, offset: math.Vec3.new(-2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY })
+    parts.push(sang_physics.CompoundPart { shape: sang_physics.Shape.Sphere { radius: 0.5f32 }, offset: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), rotation: math.Quat.IDENTITY })
+    let comp = w2.add_compound(parts.view_of())?
+    let _ = q_static(mut w2, sang_physics.Shape.Compound { compound: comp }, math.Vec3.ZERO)?
+    let h2 = raycast(w2, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h2 is .Some
+    let h2v = h2 ?? h
+    assert q_near(h2v.distance, 2.5f32, 1e-5f32)
+    assert q_vnear(h2v.point, math.Vec3.new(-2.5f32, 0.0f32, 0.0f32), 1e-5f32)
+    // Trimesh: a quad wall at x = 0 (two triangles).
+    let w3 = sang_physics.World.new(Q_TEST_CONFIG)
+    let verts: Vec<math.Vec3> = Vec.with_capacity(4u64)
+    verts.push(math.Vec3.new(0.0f32, -1.0f32, -1.0f32))
+    verts.push(math.Vec3.new(0.0f32, 1.0f32, -1.0f32))
+    verts.push(math.Vec3.new(0.0f32, 1.0f32, 1.0f32))
+    verts.push(math.Vec3.new(0.0f32, -1.0f32, 1.0f32))
+    let idx: Vec<u32> = Vec.with_capacity(6u64)
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(3u32)
+    let mesh = w3.add_mesh(verts.view_of(), idx.view_of())?
+    let _ = q_static(mut w3, sang_physics.Shape.TriMesh { mesh: mesh }, math.Vec3.ZERO)?
+    let h3 = raycast(w3, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h3 is .Some
+    let h3v = h3 ?? h
+    assert q_near(h3v.distance, 5.0f32, 1e-5f32)
+    assert q_vnear(h3v.point, math.Vec3.ZERO, 1e-5f32)
+    assert q_vnear(h3v.normal, math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    // Heightfield: flat field at y = 0, then a slope along X.
+    let w4 = sang_physics.World.new(Q_TEST_CONFIG)
+    let flat: Vec<f32> = Vec.with_capacity(9u64)
+    let k = 0u64
+    while k < 9u64 { flat.push(0.0f32); k += 1u64 }
+    let hf = w4.add_heightfield(flat.view_of(), 3u32, 3u32, 1.0f32)?
+    let _ = q_static(mut w4, sang_physics.Shape.Heightfield { field: hf }, math.Vec3.ZERO)?
+    let h4 = raycast(w4, math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert h4 is .Some
+    let h4v = h4 ?? h
+    assert q_near(h4v.distance, 5.0f32, 1e-3f32)
+    assert q_vnear(h4v.point, math.Vec3.ZERO, 1e-3f32)
+    assert q_vnear(h4v.normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-3f32)
+    let w5 = sang_physics.World.new(Q_TEST_CONFIG)
+    let slope: Vec<f32> = Vec.with_capacity(9u64)
+    let r = 0u64
+    while r < 3u64 {
+        let c2 = 0u64
+        while c2 < 3u64 {
+            slope.push(c2.to_f32())
+            c2 += 1u64
+        }
+        r += 1u64
+    }
+    let hf2 = w5.add_heightfield(slope.view_of(), 3u32, 3u32, 1.0f32)?
+    let _ = q_static(mut w5, sang_physics.Shape.Heightfield { field: hf2 }, math.Vec3.ZERO)?
+    let h5 = raycast(w5, math.Vec3.new(0.0f32, 5.0f32, 0.0f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 10.0f32, QueryFilter.DEFAULT)?
+    assert h5 is .Some
+    let h5v = h5 ?? h
+    assert q_near(h5v.distance, 4.0f32, 1e-3f32)
+    assert q_vnear(h5v.point, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1e-3f32)
+    let inv = 0.70710677f32
+    assert q_vnear(h5v.normal, math.Vec3.new(-inv, inv, 0.0f32), 1e-3f32)
+}
+
+test "queries: raycast_all sorts by distance and refuses small caps" {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(2.0f32, 0.0f32, 0.0f32))?
+    let _ = q_static(mut w, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.new(6.0f32, 0.0f32, 0.0f32))?
+    let out: Vec<RayHit> = Vec.with_capacity(4u64)
+    let n = raycast_all(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 20.0f32, QueryFilter.DEFAULT, mut out, 4u64)?
+    assert n == 2u64
+    assert q_near(out[0u64].distance, 6.0f32, 1e-5f32)
+    assert q_near(out[1u64].distance, 10.0f32, 1e-5f32)
+    // Capacity 1 with two hits: explicit CapacityFull, never a silent drop.
+    let out2: Vec<RayHit> = Vec.with_capacity(2u64)
+    let e: Option<QueryError> = try {
+        let _ = raycast_all(w, math.Vec3.new(-5.0f32, 0.0f32, 0.0f32), math.Vec3.X, 20.0f32, QueryFilter.DEFAULT, mut out2, 1u64)?
+        .None
+    } catch { err => .Some(err) }
+    assert e == .Some(QueryError.CapacityFull)
+}
+
+test "queries: layer, mask and sensor filters" {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    // Collider on layer 2 with full mask.
+    let def = sang_physics.BodyDef { kind: sang_physics.BodyKind.Static, position: math.Vec3.ZERO }
+    let cds: Vec<sang_physics.ColliderDef> = Vec.with_capacity(1u64)
+    cds.push(sang_physics.ColliderDef { shape: sang_physics.Shape.Sphere { radius: 1.0f32 }, layer: 2u32 })
+    let _ = w.add_body(def, cds.view_of())?
+    let origin = math.Vec3.new(-5.0f32, 0.0f32, 0.0f32)
+    // Default filter (layer 1, all masks) still matches layer 2 colliders.
+    let h1 = raycast(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h1 is .Some
+    // A mask selecting only bit 0 excludes the layer-2 collider.
+    let f2 = QueryFilter { layer: 1u32, mask: 1u32, sensors: false }
+    let h2 = raycast(w, origin, math.Vec3.X, 10.0f32, f2)?
+    assert h2 is .None
+    let f3 = QueryFilter { layer: 1u32, mask: 2u32, sensors: false }
+    let h3 = raycast(w, origin, math.Vec3.X, 10.0f32, f3)?
+    assert h3 is .Some
+    // A collider whose mask excludes the filter layer is not hit.
+    let w2 = sang_physics.World.new(Q_TEST_CONFIG)
+    let cds2: Vec<sang_physics.ColliderDef> = Vec.with_capacity(1u64)
+    cds2.push(sang_physics.ColliderDef { shape: sang_physics.Shape.Sphere { radius: 1.0f32 }, mask: 2u32 })
+    let _ = w2.add_body(def, cds2.view_of())?
+    let h4 = raycast(w2, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h4 is .None
+    // Sensors are excluded by default and included by QueryFilter.ALL.
+    let w3 = sang_physics.World.new(Q_TEST_CONFIG)
+    let cds3: Vec<sang_physics.ColliderDef> = Vec.with_capacity(1u64)
+    cds3.push(sang_physics.ColliderDef { shape: sang_physics.Shape.Sphere { radius: 1.0f32 }, is_sensor: true })
+    let _ = w3.add_body(def, cds3.view_of())?
+    let h5 = raycast(w3, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert h5 is .None
+    let h6 = raycast(w3, origin, math.Vec3.X, 10.0f32, QueryFilter.ALL)?
+    assert h6 is .Some
+}
+
+test "queries: invalid inputs are typed errors" {
+    let w = q_sphere_world(1.0f32, math.Vec3.ZERO)?
+    let origin = math.Vec3.new(-5.0f32, 0.0f32, 0.0f32)
+    let e1: Option<QueryError> = try {
+        let _ = raycast(w, origin, math.Vec3.ZERO, 10.0f32, QueryFilter.DEFAULT)?
+        .None
+    } catch { err => .Some(err) }
+    assert e1 == .Some(QueryError.InvalidInput)
+    let e2: Option<QueryError> = try {
+        let _ = raycast(w, origin, math.Vec3.X, -1.0f32, QueryFilter.DEFAULT)?
+        .None
+    } catch { err => .Some(err) }
+    assert e2 == .Some(QueryError.InvalidInput)
+    let nan = std.f32.NAN
+    let e3: Option<QueryError> = try {
+        let _ = raycast(w, math.Vec3.new(nan, 0.0f32, 0.0f32), math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+        .None
+    } catch { err => .Some(err) }
+    assert e3 == .Some(QueryError.InvalidInput)
+    let e4: Option<QueryError> = try {
+        let _ = closest_point(w, origin, -1.0f32, QueryFilter.DEFAULT)?
+        .None
+    } catch { err => .Some(err) }
+    assert e4 == .Some(QueryError.InvalidInput)
+}
+
+test "queries: determinism — same inputs give the same bits" {
+    let w = q_sphere_world(1.0f32, math.Vec3.ZERO)?
+    let origin = math.Vec3.new(-5.0f32, 0.0f32, 0.0f32)
+    let a = raycast(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    let b = raycast(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    assert a is .Some
+    assert b is .Some
+    let ha = a ?? RayHit { collider: sang_physics.ColliderId.NONE, body: sang_physics.BodyId.NONE, point: math.Vec3.ZERO, normal: math.Vec3.ZERO, distance: 0.0f32, fraction: 0.0f32 }
+    let hb = b ?? ha
+    assert ha.distance.to_bits() == hb.distance.to_bits()
+    assert ha.point.x.to_bits() == hb.point.x.to_bits()
+    assert ha.normal.x.to_bits() == hb.normal.x.to_bits()
+    let out: Vec<RayHit> = Vec.with_capacity(4u64)
+    let n1 = raycast_all(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut out, 4u64)?
+    let first = out[0u64].distance.to_bits()
+    let out2: Vec<RayHit> = Vec.with_capacity(4u64)
+    let n2 = raycast_all(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut out2, 4u64)?
+    assert n1 == n2
+    assert first == out2[0u64].distance.to_bits()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn q_zero_alloc_queries(w: sang_physics.World, mut out: Vec<RayHit>, mut out2: Vec<OverlapHit>, mut scratch: Vec<sang_physics.ContactPoint>) -> u64 fails { QueryError } {
+    let origin = math.Vec3.new(-5.0f32, 0.0f32, 0.0f32)
+    let h = raycast(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT)?
+    let _ = h
+    let n1 = raycast_all(w, origin, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut out, 4u64)?
+    let pose = sang_physics.ShapePose { position: origin, rotation: math.Quat.IDENTITY }
+    let c = shape_cast(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, math.Vec3.X, 10.0f32, QueryFilter.DEFAULT, mut scratch)?
+    let _ = c
+    let n2 = overlap_all(w, sang_physics.Shape.Sphere { radius: 6.0f32 }, pose, QueryFilter.DEFAULT, mut out2, 4u64, mut scratch)?
+    let cp = closest_point(w, origin, 10.0f32, QueryFilter.DEFAULT)?
+    let _ = cp
+    let sd = shape_distance(w, sang_physics.Shape.Sphere { radius: 0.5f32 }, pose, 10.0f32, QueryFilter.DEFAULT)?
+    let _ = sd
+    n1 + n2
+}
+
+test "queries: zero heap allocation in every query" {
+    let w = sang_physics.World.new(Q_TEST_CONFIG)
+    let _ = q_static(mut w, sang_physics.Shape.Sphere { radius: 1.0f32 }, math.Vec3.ZERO)?
+    let _ = q_static(mut w, sang_physics.Shape.Box { half_extents: math.Vec3.new(1.0f32, 1.0f32, 1.0f32) }, math.Vec3.new(4.0f32, 0.0f32, 0.0f32))?
+    let out: Vec<RayHit> = Vec.with_capacity(4u64)
+    let out2: Vec<OverlapHit> = Vec.with_capacity(4u64)
+    let scratch: Vec<sang_physics.ContactPoint> = Vec.with_capacity(8u64)
+    let total = q_zero_alloc_queries(w, mut out, mut out2, mut scratch)?
+    assert total >= 1u64
+}
