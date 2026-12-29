@@ -147,26 +147,26 @@ SHA-256:
 
 ## Verification (exact commands and results)
 
-All commands run from `~/Work/wt/sang-cine` (prefix `~/Work/bin/lourd`
+All commands run from the `cinematics` worktree (prefix `lourd (host load wrapper)`
 for Blood commands). Final run after the last code change:
 
-- `~/Work/bin/lourd ./scripts/blood check` -> `ok: check`.
-- `~/Work/bin/lourd ./scripts/blood lint sang` -> exit 0 (advice only).
-- `~/Work/bin/lourd ./scripts/blood lint street` -> exit 0.
-- `~/Work/bin/lourd ./scripts/blood lint sang_cli` -> exit 0.
-- `~/Work/bin/lourd ./scripts/blood test --release sang -k 'scene' --show-output`
+- `lourd (host load wrapper) ./scripts/blood check` -> `ok: check`.
+- `lourd (host load wrapper) ./scripts/blood lint sang` -> exit 0 (advice only).
+- `lourd (host load wrapper) ./scripts/blood lint street` -> exit 0.
+- `lourd (host load wrapper) ./scripts/blood lint sang_cli` -> exit 0.
+- `lourd (host load wrapper) ./scripts/blood test --release sang -k 'scene' --show-output`
   -> 67 picked, 67 executed, 67 passed, 0 failed, 0 skipped (covers
   `scene_tests`, `scene_check_tests`, `scene_cine_tests`).
-- `~/Work/bin/lourd ./scripts/blood test --release sang -k 'cine' --show-output`
+- `lourd (host load wrapper) ./scripts/blood test --release sang -k 'cine' --show-output`
   -> 4 picked, 4 executed, 4 passed (cine check, evaluation, player pause and
   bit-exact immediate finish).
-- `~/Work/bin/lourd ./scripts/blood test --release street --show-output`
+- `lourd (host load wrapper) ./scripts/blood test --release street --show-output`
   -> 8 picked, 8 executed, 8 passed (includes street cine checks, 24 s scene
   determinism, bit-exact immediate finish and GPU render path test).
-- `~/Work/bin/lourd ./scripts/blood test --release sang_cli --show-output`
+- `lourd (host load wrapper) ./scripts/blood test --release sang_cli --show-output`
   -> 1 picked, 1 executed, 1 passed (cine render argument parsing and exit
   codes).
-- `~/Work/bin/lourd ./scripts/verify-scenes` -> ok: builds `sang_cli` and
+- `lourd (host load wrapper) ./scripts/verify-scenes` -> ok: builds `sang_cli` and
   `street`, help JSON manifest, 21 broken scenes, street render, frozen street
   == scene render byte-identical (0/230400 differing pixels, max delta 0,
   sha256 `b5519da0ba84dfc2...`), cine check/manifest/exit codes, cine render
