@@ -58,6 +58,13 @@ const WATER_H_W: u64 = 22u64
 const WATER_H_H: u64 = 23u64
 const WATER_H_VIEWS: u64 = 24u64
 const WATER_H_FLIP_LAYERS: u64 = 25u64
+const WATER_H_EXT_UNIFORM: u64 = 26u64
+const WATER_H_SCREEN_SAMPLER: u64 = 27u64
+const WATER_H_PLANAR_VIEW: u64 = 28u64
+const WATER_H_REFRACT_VIEW: u64 = 29u64
+const WATER_H_MESH_PIPELINE: u64 = 30u64
+const WATER_H_MESH_LAYOUT: u64 = 31u64
+const WATER_EXT_FLOATS: u64 = 56u64
 
 /// Read-back of the water state for tools and tests.
 @derive(Copy)
@@ -255,21 +262,27 @@ fn GpuGraph.need_water(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
     if h[WATER_H_READY] != 0u32 && h[WATER_H_EPOCH] == g.r.epoch { return }
     let code = GPU_ERR_WATER
     GpuHost.scope(GPU_SCOPE_WATER)
-    let uni = GPU_BIND_UNIFORM | GPU_IN_FRAGMENT
+    let uni = GPU_BIND_UNIFORM | GPU_IN_FRAGMENT | GPU_IN_VERTEX
     let tex = GPU_BIND_TEXTURE | GPU_IN_FRAGMENT
     let samp = GPU_BIND_SAMPLER | GPU_IN_FRAGMENT
     let depth = GPU_BIND_DEPTH | GPU_IN_FRAGMENT
     let arr = GPU_BIND_TEXTURE_ARRAY | GPU_IN_FRAGMENT
     let img = GPU_IN_FRAGMENT | (if g.r.gbuffer.format == GPU_FMT_RGBA32F { GPU_BIND_TEXTURE_RAW } else { GPU_BIND_TEXTURE })
     let uniform = gpu_buffer(GPU_BUF_UNIFORM, WATER_UNIFORM_FLOATS * 4u64, code)?
-    let frame_layout = gpu_bind_layout([uni, uni, uni], code)?
-    let image_layout = gpu_bind_layout([img, depth, tex, samp, samp, tex, tex, tex, arr], code)?
-    let shader = gpu_shader([WGSL_WATER_VS, WGSL_WATER_DEF, WGSL_ENV_TYPES, WGSL_WATER_ENV_BIND, WGSL_WATER_UNIFORM, WGSL_ENV_OCT, WGSL_WATER_IMAGES, WGSL_WATER_FN, WGSL_WATER_FS], code)?
+    let ext_uniform = gpu_buffer(GPU_BUF_UNIFORM, WATER_EXT_FLOATS * 4u64, code)?
+    let frame_layout = gpu_bind_layout([uni, uni, uni, uni], code)?
+    let image_layout = gpu_bind_layout([img, depth, tex, samp, samp, tex, tex, tex, arr, tex, tex, samp], code)?
+    let shader = gpu_shader([WGSL_WATER_VS, WGSL_WATER_DEF, WGSL_ENV_TYPES, WGSL_WATER_ENV_BIND, WGSL_WATER_UNIFORM, WGSL_WATER_EXTENSION, WGSL_ENV_OCT, WGSL_WATER_IMAGES, WGSL_WATER_FN, WGSL_WATER_FS, WGSL_WATER_MESH], code)?
     let pipeline = g.screen_pipeline(gpu_pipeline_layout([frame_layout, image_layout], code)?, shader, "fs_water", g.r.gbuffer.format, 0u32, code)?
+    let mesh_layout = gpu_pipeline_layout([frame_layout, image_layout], code)?
+    let mesh_desc = GpuPipelineDesc { layout: mesh_layout, shader: shader, depth: GPU_DEPTH_NONE, target_count: 1 }
+    mesh_desc.formats[0] = g.r.gbuffer.format
+    let mesh_pipeline = g.pipeline(mesh_desc, "vs_water_mesh", "fs_water_mesh", code)?
     let add_shader = gpu_shader([WGSL_WATER_VS, WGSL_WATER_ADD], code)?
     let add_layout = gpu_bind_layout([img], code)?
     let add_pipeline = g.screen_pipeline(gpu_pipeline_layout([add_layout], code)?, add_shader, "fs_water_add", g.r.gbuffer.format, GPU_BLEND_OVER_KEEP_ALPHA, code)?
     let water_samp = gpu_sampler(GpuSamplerDesc { mag_linear: 1, min_linear: 1, wrap_u: GPU_WRAP_REPEAT, wrap_v: GPU_WRAP_REPEAT }, code)?
+    let screen_samp = gpu_sampler(GpuSamplerDesc { mag_linear: 1, min_linear: 1, wrap_u: GPU_WRAP_CLAMP, wrap_v: GPU_WRAP_CLAMP }, code)?
     let size = 256u64
     let na = water_upload_map(water_normal_map(size, 11u32, 0.05f32), size, code)?
     let nb = water_upload_map(water_normal_map(size, 23u32, 0.05f32), size, code)?
@@ -286,12 +299,16 @@ fn GpuGraph.need_water(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
     h2[WATER_H_READY] = 1u32
     h2[WATER_H_EPOCH] = g.r.epoch
     h2[WATER_H_UNIFORM] = uniform
+    h2[WATER_H_EXT_UNIFORM] = ext_uniform
     h2[WATER_H_FRAME_LAYOUT] = frame_layout
     h2[WATER_H_IMAGE_LAYOUT] = image_layout
     h2[WATER_H_PIPELINE] = pipeline
+    h2[WATER_H_MESH_PIPELINE] = mesh_pipeline
+    h2[WATER_H_MESH_LAYOUT] = mesh_layout
     h2[WATER_H_ADD_LAYOUT] = add_layout
     h2[WATER_H_ADD_PIPELINE] = add_pipeline
     h2[WATER_H_SAMPLER] = water_samp
+    h2[WATER_H_SCREEN_SAMPLER] = screen_samp
     h2[WATER_H_NORM_A] = na.0
     h2[WATER_H_NORM_A_VIEW] = na.1
     h2[WATER_H_NORM_B] = nb.0
@@ -319,6 +336,15 @@ fn GpuGraph.water_pass(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
     g.refresh_env(false)?
     let code = GPU_ERR_WATER
     let h = water_handles()
+    let q = gpu_water_quality()
+    let planar_views = water_planar_target_views()
+    let planar_view = if q.planar.enabled && planar_views[0] != 0u32 { planar_views[0] } else { g.r.gbuffer.color_view }
+    let refract_view = if q.refraction_clip && planar_views[1] != 0u32 { planar_views[1] } else { g.r.gbuffer.color_view }
+    if h[WATER_H_PLANAR_VIEW] != planar_view || h[WATER_H_REFRACT_VIEW] != refract_view {
+        h[WATER_H_PLANAR_VIEW] = planar_view
+        h[WATER_H_REFRACT_VIEW] = refract_view
+        h[WATER_H_IMAGE_GROUP] = 0u32
+    }
     // Flipbook rebuild when a new one was uploaded.
     if s[WATER_FLIP_DIRTY_IX] > 0.5f32 {
         let frames = s[WATER_FLIP_FRAMES_IX].to_u32()
@@ -366,9 +392,12 @@ fn GpuGraph.water_pass(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
             h[WATER_H_NORM_B_VIEW],
             h[WATER_H_FLOW_VIEW],
             h[WATER_H_FLIP_VIEW],
+            planar_view,
+            refract_view,
+            h[WATER_H_SCREEN_SAMPLER],
         ], code)?
         h[WATER_H_FRAME_GROUP] = gpu_bind_group(h[WATER_H_FRAME_LAYOUT], [
-            h[WATER_H_UNIFORM], g.r.lighting.uniform, g.r.env.uniform,
+            h[WATER_H_UNIFORM], g.r.lighting.uniform, g.r.env.uniform, h[WATER_H_EXT_UNIFORM],
         ], code)?
         h[WATER_H_ADD_GROUP] = gpu_bind_group(h[WATER_H_ADD_LAYOUT], [h[WATER_H_TARGET_VIEW]], code)?
     }
@@ -386,12 +415,33 @@ fn GpuGraph.water_pass(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
     if values[7] == 0.0f32 { values[7] = 3.0f32 }
     g.send(h[WATER_H_UNIFORM], values)
     g.stats.bytes_frame += WATER_UNIFORM_FLOATS * 4u64
+    // Open quality values and the exact mirrored VP used by the scene pass.
+    let ext: Vec<f32> = Vec.with_capacity<f32>(WATER_EXT_FLOATS)
+    let packed: [f32; 20] = [0.0f32; 20]
+    water_pack_quality(q, mut packed, 0u64)
+    for v in packed { ext.push(v) }
+    let mirror = water_mirror_view_projection(g.scene.frame.view_proj, q.planar.level)
+    let mirror_oblique = water_oblique_orthographic(mirror, q.planar.level, true, q.planar.clip_depth)
+    let mirror_matrix = match mirror_oblique { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    gpu_push_mat4(mut ext, mirror_matrix)
+    gpu_push_mat4(mut ext, g.scene.frame.view_proj)
+    ext.push(if q.planar.enabled && planar_views[0] != 0u32 { 1.0f32 } else { 0.0f32 })
+    ext.push(if q.refraction_clip && planar_views[1] != 0u32 { 1.0f32 } else { 0.0f32 })
+    ext.push((g.width.to_f32() * q.planar.scale + 0.5f32))
+    ext.push((g.height.to_f32() * q.planar.scale + 0.5f32))
+    g.send(h[WATER_H_EXT_UNIFORM], ext)
     // Water pass into its target, then the add pass into the lit image.
     g.cmd.begin(h[WATER_H_TARGET_VIEW], 0u32, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
-    g.cmd.pipeline(h[WATER_H_PIPELINE])
     g.cmd.bind(0u32, h[WATER_H_FRAME_GROUP])
     g.cmd.bind(1u32, h[WATER_H_IMAGE_GROUP])
-    g.cmd.draw(3u32, 1u32, 0u32)
+    if q.gerstner.amplitude > 0.0f32 {
+        let grid = q.gerstner_grid.to_u32()
+        g.cmd.pipeline(h[WATER_H_MESH_PIPELINE])
+        g.cmd.draw(grid * grid * 6u32, s[2].to_u32(), 0u32)
+    } else {
+        g.cmd.pipeline(h[WATER_H_PIPELINE])
+        g.cmd.draw(3u32, 1u32, 0u32)
+    }
     g.cmd.end()
     g.cmd.begin_over(g.r.gbuffer.color_view)
     g.cmd.pipeline(h[WATER_H_ADD_PIPELINE])
