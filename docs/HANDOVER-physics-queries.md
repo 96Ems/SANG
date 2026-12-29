@@ -43,13 +43,13 @@ Modified outside the new package:
 
 ## Commands and results (reference machine, Blood 0.0.25, release)
 
-- `~/Work/bin/lourd ./scripts/blood check` → ok (whole workspace)
-- `~/Work/bin/lourd ./scripts/blood test --release sang_physics.queries` → 15/15 pass
-- `~/Work/bin/lourd ./scripts/blood test --release physics_queries` → 3/3 pass
-- `~/Work/bin/lourd ./scripts/blood test --release sang_physics` → 122/122 pass (no regression)
-- `~/Work/bin/lourd ./scripts/blood lint sang_physics.queries` → 0 findings
-- `~/Work/bin/lourd ./scripts/blood lint physics_queries` → 0 findings
-- `~/Work/bin/lourd ./scripts/blood build physics_queries.main --release -o out/physics-queries` → ok
+- `lourd (host load wrapper) ./scripts/blood check` → ok (whole workspace)
+- `lourd (host load wrapper) ./scripts/blood test --release sang_physics.queries` → 15/15 pass
+- `lourd (host load wrapper) ./scripts/blood test --release physics_queries` → 3/3 pass
+- `lourd (host load wrapper) ./scripts/blood test --release sang_physics` → 122/122 pass (no regression)
+- `lourd (host load wrapper) ./scripts/blood lint sang_physics.queries` → 0 findings
+- `lourd (host load wrapper) ./scripts/blood lint physics_queries` → 0 findings
+- `lourd (host load wrapper) ./scripts/blood build physics_queries.main --release -o out/physics-queries` → ok
 - `env -u LD_LIBRARY_PATH ./out/physics-queries` → exit 0, summary: 1000 seeded cases, 95 skipped, 0 mismatches, 1 divergence
 - `env -u LD_LIBRARY_PATH ./out/physics-queries --json` → valid JSON (jq-parsed), exit 0; `--help` exit 0; bad flag exit 2
 
