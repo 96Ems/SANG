@@ -74,3 +74,34 @@ let init = initial_state
 let run = replay_run_engine(back, move init, replay_input_default)
 ```
 
+## Crash replays — `replay.blood`
+
+When a run fails, capture the log up to the failing tick with
+`replay_prefix`, then minimize it with a caller-driven delta debugging
+session: the caller re-runs each candidate and reports whether the same
+failure still occurs.
+
+| Item | Signature |
+|---|---|
+| `replay_prefix` | `fn (log: ReplayLog, ticks: u64) -> ReplayLog` first ticks, same seed |
+| `MinimizeSession` | delta debugging state over contiguous chunks |
+| `minimize_begin` | `fn (move log: ReplayLog) -> MinimizeSession` |
+| `minimize_candidate` | `fn (s: MinimizeSession) -> Option<ReplayLog>` next chunk removed |
+| `minimize_feedback` | `fn (mut s: MinimizeSession, still_fails: bool)` in place |
+| `minimize_done` | `fn (s: MinimizeSession) -> bool` |
+| `minimize_result` | `fn (move s: MinimizeSession) -> ReplayLog` shortest log found |
+
+```
+let captured = replay_prefix(log, failing_tick)
+let session = minimize_begin(move captured)
+while !minimize_done(session) {
+    let candidate = minimize_candidate(session) ?? replay_new(0u64)
+    let still_fails = run_and_check(candidate)   // the caller re-runs it
+    minimize_feedback(mut session, still_fails)
+}
+let shortest = minimize_result(move session)
+```
+
+The result is minimal for contiguous chunk removal, not a global minimum.
+
+

@@ -331,3 +331,117 @@ pub fn replay_run_engine(log: ReplayLog, move initial: EngineState, map: fn(u32)
     }
     EngineReplay { final_state: state, fingerprints: fingerprints }
 }
+
+// ============================================================================
+// Crash replays: capture the log up to the failing tick (replay_prefix),
+// then minimize it with a caller-driven delta debugging session
+// (MinimizeSession). The caller re-runs each candidate and reports whether
+// the same failure still occurs; the session converges to a log where
+// removing any remaining contiguous chunk no longer reproduces the failure.
+// ============================================================================
+
+/// The first ticks input words of the log (capped at the log length), same
+/// seed. Use it to capture the log up to the tick where a run failed.
+pub fn replay_prefix(log: ReplayLog, ticks: u64) -> ReplayLog {
+    let n = if ticks < log.inputs.len() { ticks } else { log.inputs.len() }
+    let inputs: Vec<u32> = []
+    let i = 0u64
+    while i < n {
+        inputs.push(log.inputs[i])
+        i += 1u64
+    }
+    ReplayLog { seed: log.seed, inputs: inputs }
+}
+
+priv fn rp_without(log: ReplayLog, start: u64, end: u64) -> ReplayLog {
+    let inputs: Vec<u32> = []
+    let i = 0u64
+    while i < log.inputs.len() {
+        if i < start || i >= end {
+            inputs.push(log.inputs[i])
+        }
+        i += 1u64
+    }
+    ReplayLog { seed: log.seed, inputs: inputs }
+}
+
+/// A delta debugging session over contiguous chunks of a replay log.
+/// Drive it with minimize_candidate / minimize_feedback until
+/// minimize_done, then read minimize_result.
+pub struct MinimizeSession {
+    priv current: ReplayLog
+    priv n: u64
+    priv next_chunk: u64
+    priv done: bool
+}
+
+/// Starts a session on log, which must reproduce the failure (the caller
+/// checked). An empty log is already minimal.
+pub fn minimize_begin(move log: ReplayLog) -> MinimizeSession {
+    let len = log.inputs.len()
+    if len == 0u64 {
+        return MinimizeSession { current: log, n: 1u64, next_chunk: 0u64, done: true }
+    }
+    let n = if len < 2u64 { len } else { 2u64 }
+    MinimizeSession { current: log, n: n, next_chunk: 0u64, done: false }
+}
+
+/// The next candidate log to test: the current log with one contiguous
+/// chunk removed. .None when the session is done.
+pub fn minimize_candidate(s: MinimizeSession) -> Option<ReplayLog> {
+    if s.done {
+        return .None
+    }
+    let span = rp_chunk_span(s)
+    .Some(rp_without(s.current, span.0, span.1))
+}
+
+/// Reports whether the last candidate still reproduces the failure.
+/// Advances the session in place.
+pub fn minimize_feedback(mut s: MinimizeSession, still_fails: bool) {
+    if s.done {
+        return
+    }
+    let span = rp_chunk_span(s)
+    if still_fails {
+        let next = rp_without(s.current, span.0, span.1)
+        s.current = next
+        if s.current.inputs.len() == 0u64 {
+            s.done = true
+            return
+        }
+        s.n = if s.n > 2u64 { s.n - 1u64 } else { 2u64 }
+        if s.n > s.current.inputs.len() {
+            s.n = s.current.inputs.len()
+        }
+        s.next_chunk = 0u64
+        return
+    }
+    s.next_chunk += 1u64
+    if s.next_chunk >= s.n {
+        let len = s.current.inputs.len()
+        if s.n >= len {
+            s.done = true
+            return
+        }
+        s.n = if s.n * 2u64 > len { len } else { s.n * 2u64 }
+        s.next_chunk = 0u64
+    }
+}
+
+/// Whether the session has converged.
+pub fn minimize_done(s: MinimizeSession) -> bool {
+    s.done
+}
+
+/// The shortest log found. Consumes the session.
+pub fn minimize_result(move s: MinimizeSession) -> ReplayLog {
+    s.current
+}
+
+priv fn rp_chunk_span(s: MinimizeSession) -> (u64, u64) {
+    let len = s.current.inputs.len()
+    let start = s.next_chunk * len / s.n
+    let end = (s.next_chunk + 1u64) * len / s.n
+    (start, end)
+}
