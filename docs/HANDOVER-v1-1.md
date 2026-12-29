@@ -34,9 +34,10 @@ Date: 2026-12-29. Branch: v1-packages. Base: develop e819975 (Blood 0.0.26).
 ## Proof
 
 - `./scripts/blood check`: ok.
-- `./scripts/blood test --release sang --timeout 600`: 624 picked, 624
-  passed (565 remaining top-level + 45 collision + 3 tasks + 11 move
-  controller tests under `sang/`).
+- `./scripts/blood test --release sang --timeout 600`: 628 picked, 628
+  passed after merging develop (5e26b47; 569 top-level + 45 collision +
+  3 tasks + 11 move controller tests under `sang/`); before the merge of
+  textured-static the same command was 624/624.
 - `./scripts/blood test --release sang.collision`: 45/45.
 - `./scripts/blood test --release sang.move.controller`: 11/11.
 - `./scripts/blood test --release physics_queries`: 3/3;

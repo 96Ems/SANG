@@ -313,7 +313,7 @@ host presents with Metal and does not offer one yet.
 ## Testing and benchmarks
 
 - Tests live in sibling *_tests.blood files of their package; blood test
-  --release sang selects all 624 tests under sang/ (including extracted
+  --release sang selects all 628 tests under sang/ (including extracted
   packages inside it, such as sang.collision with 45 tests); blood test
   --release sang.collision selects one package. scripts/verify runs check, the
   sang test tree, lint, and

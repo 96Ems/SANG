@@ -38,7 +38,7 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
 ## Tests
 
 Run tests with `--release` and target a package. `blood test --release sang`
-selects all 624 tests under `sang/` (including extracted packages inside it);
+selects all 628 tests under `sang/` (including extracted packages inside it);
 target one package directly with its name, for example
 `blood test --release sang.collision` (45 tests),
 `blood test --release sang.core.tasks` (3 tests), or

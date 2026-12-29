@@ -70,7 +70,7 @@ consumer package.
 
 ```sh
 ./scripts/blood check                      # workspace
-./scripts/blood test --release sang        # all tests under sang/ (624)
+./scripts/blood test --release sang        # all tests under sang/ (628)
 ./scripts/blood test --release sang.collision  # one extracted package
 ./scripts/blood lint sang
 ./scripts/verify                           # full gate (check + tests + lint + assets)

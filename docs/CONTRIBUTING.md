@@ -48,7 +48,7 @@ or compatibility shims.
 
 Always use `--release`: dev builds may fail on some machines.
 Always target a package for tests: an untargeted command also selects
-thousands of dependency tests. `blood test --release sang` selects the 624
+thousands of dependency tests. `blood test --release sang` selects the 628
 tests under `sang/` (including extracted packages inside it); use
 `blood test --release sang.collision` for one extracted package.
 
