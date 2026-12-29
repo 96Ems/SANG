@@ -211,8 +211,8 @@ ambient (`gpu_hdr_set_ambient`), exposure (`gpu_hdr_set_exposure`), and
 camera near/far (`gpu_hdr_set_clip_planes`).
 
 The 3D pass then chains **3 passes**: geometry -> offscreen G-buffer
-(normal+roughness, baseColor+metallic, HDR emissive+flags, all RGBA16Float
-+ Depth32Float), deferred lighting -> `hdr_color` RGBA16Float (**linear HDR,
+(normal+roughness+flags, baseColor+metallic, HDR emissive — 12 bytes per
+pixel: RGB10A2 + RGBA8 + RG11B10F — + Depth32Float), deferred lighting -> `hdr_color` RGBA16Float (**linear HDR,
 emissive > 1, no tonemap**), composite -> host target (exposure + ACES).
 
 - Debug views `gpu_hdr_set_debug_view`: FINAL/NORMAL/ALBEDO/DEPTH/EMISSIVE/
@@ -526,7 +526,9 @@ let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
 - Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
 - Not supported yet anywhere: joints and stacking rigid bodies, macOS.
   Normal maps are limited to the textured model path, not merged R1, cutout
-  passes or staged loading.
+  passes or staged loading. On wet static ground the puddle mask and the pool
+  flattening read the geometric normal (GB0.w = 1 flags mapped pixels,
+  rebuilt from depth derivatives in lighting), so maps no longer break pools.
 
 ## Build and test commands
 

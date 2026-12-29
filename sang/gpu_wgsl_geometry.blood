@@ -14,7 +14,7 @@ struct GOut {
     @location(1) g1: vec4<f32>,
     @location(2) g2: vec4<f32>,
 };
-fn gbuf_pack(n: vec3<f32>, rough: f32, surface: bool) -> vec4<f32> {
+fn gbuf_pack(n: vec3<f32>, rough: f32, surface: bool, nm_mapped: bool) -> vec4<f32> {
     let s = abs(n.x) + abs(n.y) + abs(n.z);
     if (!(s > 0.0)) { return vec4<f32>(0.0, 0.0, rough, 0.0); }
     var o = n.xy / s;
@@ -22,7 +22,10 @@ fn gbuf_pack(n: vec3<f32>, rough: f32, surface: bool) -> vec4<f32> {
         o = (1.0 - abs(o.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), o >= vec2<f32>(0.0));
     }
     // 1022 steps: 0 and +-1 are exact, so axis-aligned faces keep their normal.
-    return vec4<f32>((o * 511.0 + 511.0) / 1023.0, rough, select(1.0, 2.0, surface) / 3.0);
+    // w (2-bit alpha of RGB10A2): 0 = no normal, 1/3 = plain, 2/3 = world-space
+    // materials, 1 = materials + normal map (lighting then rebuilds the
+    // geometric normal from the depth derivatives for the surface mask).
+    return vec4<f32>((o * 511.0 + 511.0) / 1023.0, rough, select(1.0, select(2.0, 3.0, nm_mapped), surface) / 3.0);
 }
 "
 
@@ -116,7 +119,7 @@ fn fs_gbuffer(in: FIn) -> GOut {
     if (nl > 0.0) { n = in.normal / nl; }
     if (!in.front) { n = -n; }
     var out: GOut;
-    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), false);
+    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), false, false);
     out.g1 = vec4<f32>(m.base_color.rgb, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(m.emissive.rgb, 0.0);
     return out;
@@ -402,7 +405,7 @@ fn fs_gbuffer(in: FIn) -> GOut {
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
     var out: GOut;
-    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u);
+    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u, false);
     out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(fxr.glow, 0.0);
     return out;
@@ -545,7 +548,7 @@ fn normal_toksvig_roughness(r: f32, l: f32) -> f32 {
     return min(1.0, sqrt(r * r + max(0.0, 1.0 - l * l)));
 }
 
-struct NMOut { n: vec3<f32>, rough: f32 };
+struct NMOut { n: vec3<f32>, rough: f32, mapped: bool };
 
 /// 2c: perturbs the shading normal with the material normal map and widens
 /// the roughness by the Toksvig factor. Slot NONE returns the inputs
@@ -556,9 +559,11 @@ fn apply_normal_map(n: vec3<f32>, t_in: vec3<f32>, w: f32, mat_ix: u32, uv: vec2
     var out: NMOut;
     out.n = n;
     out.rough = rough;
+    out.mapped = false;
     let count = max(arrayLength(&mat_normals), 1u);
     let e = mat_normals[min(mat_ix, count - 1u)];
     if (e.x == 0xFFFFFFFFu) { return out; }
+    out.mapped = true;
     let map = sample_normal_map(e.x, uv, dx, dy);
     let scale = bitcast<f32>(e.y);
     let decoded = map.rgb * 2.0 - vec3<f32>(1.0, 1.0, 1.0);
@@ -620,7 +625,7 @@ fn fs_gbuffer_tex(in: FIn) -> GOut {
     if (!in.front) { n = -n; }
     let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
     var out: GOut;
-    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), false);
+    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), false, false);
     out.g1 = vec4<f32>(m.base_color.rgb * tex, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(m.emissive.rgb, 0.0);
     return out;
@@ -683,7 +688,7 @@ fn fs_gbuffer_tex(in: FIn) -> GOut {
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
     var out: GOut;
-    out.g0 = gbuf_pack(n, nm.rough, (m.flags & 8u) != 0u);
+    out.g0 = gbuf_pack(n, nm.rough, (m.flags & 8u) != 0u, nm.mapped);
     out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(fxr.glow, 0.0);
     return out;
@@ -805,7 +810,7 @@ fn fs_gbuffer_cutout_skin(in: FIn) -> GOut {
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
     var out: GOut;
-    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u);
+    out.g0 = gbuf_pack(n, clamp(m.roughness, 0.0, 1.0), (m.flags & 8u) != 0u, false);
     out.g1 = vec4<f32>(fxr.base * edge, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(fxr.glow * edge, 0.0);
     return out;
@@ -827,7 +832,7 @@ fn fs_gbuffer_cutout(in: FIn) -> GOut {
     if (!in.front) { n = -n; }
     let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0));
     var out: GOut;
-    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false);
+    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false, false);
     out.g1 = vec4<f32>(surf.base * edge, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(m.emissive.rgb * edge, 0.0);
     return out;
@@ -853,7 +858,7 @@ fn fs_gbuffer_cutout_tex(in: FIn) -> GOut {
     let base = m.base_color.rgb * tex;
     let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0));
     var out: GOut;
-    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false);
+    out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false, false);
     out.g1 = vec4<f32>(surf.base * edge, clamp(m.metallic, 0.0, 1.0));
     out.g2 = vec4<f32>(m.emissive.rgb * edge, 0.0);
     return out;

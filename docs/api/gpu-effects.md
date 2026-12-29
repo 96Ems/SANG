@@ -372,7 +372,7 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    the threshold is `mix(0.86,0.50,w)`: a wide damp rim (`edge-0.52` to
    `edge+0.18`) leads into the pool (`edge-0.10` to `edge+0.42`). The rim
    fades in with a wide damp transition, then the pool grows gradually:
-   roughness falls smoothly to 0.075 at the centre, the normal flattens,
+   roughness falls smoothly to 0.075 at the centre, the normal flattens toward the geometric normal (rebuilt from the depth derivatives on normal-mapped ground, so neither the mask nor the water surface follows the map relief),
    and the albedo is only slightly dampened (>= 0.88) so a pool never reads
    darker than the wet ground around it. In the deferred lighting the water
    reflects the blurred environment skyline (roughness >= 0.32) with a

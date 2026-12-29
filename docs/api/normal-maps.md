@@ -196,6 +196,7 @@ transfer at sampling; a normal map bypasses both.
   (HDR deferred G-buffer) of WGSL_SKIN_RENDER_TEX_FS — rigid, instanced and
   animated models alike. The merged R1 path and the cutout passes are
   unchanged; the historical static load (glb_load_scene) stays pre-R6.
+- Deferred wet surfaces: `fs_gbuffer_tex` flags normal-mapped pixels that take the world-space materials in GB0.w (1 instead of 2/3, the free level of the RGB10A2 2-bit alpha); the extended lighting pass rebuilds the geometric normal from the depth derivatives for those pixels and `surface_apply` reads it for the puddle mask and the pool flattening, so a normal map can no longer break the wet ground (dry dots inside pools). Pixels without a map keep w = 2/3 and the bit-identical path.
 - `gpu_debug_read_normal_params(model_id)` reads the stored params back
   without GPU.
 

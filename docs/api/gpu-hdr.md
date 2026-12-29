@@ -14,7 +14,9 @@ uses this same path:
 
 1. **geometry -> G-buffer** offscreen owned by SANG, 12 bytes per
    pixel: GB0 RGB10A2Unorm (octahedral world normal .xy, roughness .z,
-   .w = 0 when there is no normal), GB1 RGBA8UnormSrgb (base color .rgb,
+   .w flags on the 2-bit alpha: 0 = no normal, 1/3 = plain, 2/3 = world-space
+   materials, 1 = materials + normal map (lighting then rebuilds the geometric
+   normal from the depth derivatives for the surface mask)), GB1 RGBA8UnormSrgb (base color .rgb,
    metallic .a), GB2 RG11B10Ufloat (linear HDR emissive, > 1 preserved),
    + Depth32Float (RenderAttachment|TextureBinding). Base color is clamped
    to 0..1; normals are accurate to about 0.1 degree. GB2 uses the
