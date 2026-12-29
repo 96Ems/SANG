@@ -36,15 +36,23 @@ Same inputs give the same f32 bits.
 | capsule_solid_contact | (box, a, b, radius) -> Option<(f32, Vec3)> — exact segment-box closest point |
 | sweep_sphere_solid | (box, from, delta, radius) -> Option<(f32, Vec3)> — conservative advancement, bounded, never tunnels; grazing does not block |
 | ray_solid | (box, origin, dir) -> Option<(f32, Vec3)> — slab method; origin inside gives t = 0 |
-| solids_world_new | (cell_size) -> CollisionWorld — 128x128 grid centered on the origin, ground_y = 0 |
+| GroundField | struct { origin_x, origin_z, cell_size, cells_x, cells_z, base_y; priv heights, max_y } — optional bilinear height grid, empty when either cell count is 0 |
+| ground_field_new | (origin_x, origin_z, cell_size, cells_x, cells_z, base_y) -> GroundField — bounded to 512x512 cells, vertices at grid points start at base_y, nonfinite values cleaned |
+| ground_field_set | (mut field, ix, iz, y) -> () — sets one vertex height (out-of-range indices ignored, nonfinite y becomes 0), updates max_y |
+| ground_field_covers | (field, x, z) -> bool — true inside the active grid footprint |
+| ground_field_at | (field, x, z) -> f32 — bilinear height inside the grid, base_y outside or for an empty field |
+| solid_world_set_ground | (mut world, field) -> () — attaches a copy of a GroundField to a CollisionWorld |
+| solid_world_clear_ground | (mut world) -> () — detaches the GroundField (flat ground_y again) |
+| ground_upper_bound | (world) -> f32 — max of world ground_y and the attached field max_y for fast-reject paths |
+| solids_world_new | (cell_size) -> CollisionWorld — 128x128 grid centered on the origin, ground_y = 0, empty GroundField |
 | solids_world_new_bounds | (cell_size, origin_x, origin_z, cells_x, cells_z) -> CollisionWorld — explicit grid, 1..=256 cells per side |
 | solids_scratch | () -> SolidsScratch |
 | add_solid | (mut world, box) -> u64 — adds a yaw-oriented box on the visual layer, returns the visual-layer index |
 | solid_at | (world, index) -> Option<SolidBox> — visual-layer box by visual-layer index |
 | solids_count | (world) -> u64 — number of visual-layer colliders |
-| clear_solids | (mut world) -> () — clears the world (keeps grid dimensions and ground_y) |
-| ground_height_at | (world, x, z, from_y) -> f32 — highest visual-layer top not above from_y whose footprint contains the point, else ground_y; single-cell walk |
-| ground_height_at_layer | (world, mask, x, z, from_y) -> f32 — layer-mask variant |
+| clear_solids | (mut world) -> () — clears colliders (keeps grid dimensions, ground_y and attached GroundField) |
+| ground_height_at | (world, x, z, from_y) -> f32 — highest visual-layer top not above from_y whose footprint contains the point, over the attached GroundField where it covers the point, else ground_y; single-cell walk |
+| ground_height_at_layer | (world, mask, x, z, from_y) -> f32 — layer-mask variant; the attached GroundField remains the base terrain |
 | sphere_contact_world | (world, mut scratch, center, radius) -> Option<SolidContact> — deepest visual contact, ties by ascending index |
 | sphere_contact_world_layer | (world, mask, mut scratch, center, radius) -> Option<SolidContact> — layer-mask variant (global id) |
 | sphere_contact_world_above | (world, mut scratch, center, radius, min_top) -> Option<SolidContact> — same, skipping colliders whose top stays under min_top (support surfaces, handled by ground_height_at) |
@@ -62,7 +70,9 @@ Same inputs give the same f32 bits.
 Contracts: contacts include touching (depth 0); sweeps report strict
 penetration only; normals are unit and point from the solid toward the
 query shape; ties break by ascending index; ground_height_at never returns
-a top above from_y + SOLIDS_TOUCH_EPS (no roof climbing); the grid clamps
+a top above from_y + SOLIDS_TOUCH_EPS (no roof climbing); an active
+GroundField replaces the flat base ground only inside its XZ grid and never
+changes worlds that do not attach one; the grid clamps
 out-of-bounds coordinates to the edge cells, so far boxes stay reachable.
 Every world query is validated against a brute-force linear scan on fixed-
 seed cases (sang/solids_tests.blood, collision_mixed_tests.blood), and the
@@ -75,8 +85,8 @@ Visual posing of rigged scenes: two-bone IK transposed from the validated
 asset-pipeline solver, feet planted on the ground, hands pushed out of
 walls. Pure CPU: reads a GlbPose, writes a GlbPose; never touches the
 simulation. The hinge axis cross(u, pole) is common to both bones; the
-reach is clamped to [|la - lb| + BODY_REACH_MARGIN, BODY_REACH_SAFE *
-(la + lb)]; degenerate inputs (zero-length bone, target on the root,
+reach is clamped to [|len_a - len_b| + BODY_REACH_MARGIN, BODY_REACH_SAFE *
+(len_a + len_b)]; degenerate inputs (zero-length bone, target on the root,
 pole parallel to the reach) take deterministic fallbacks — no NaN.
 Pose writes apply world-space deltas to whole subtrees, so every
 descendant (half nodes included) follows, and the joint palette is
@@ -157,7 +167,7 @@ resting contacts do not micro-bounce) and Coulomb friction, bounded
 position correction, and bounded substepping against tunneling (substeps only
 when the speed requires them). A fast reject skips the corner queries while
 the body is far from everything: one broadphase sphere query (body center,
-radius r_max + skin) plus a ground-plane check replace the 8 corner queries.
+radius r_max + skin) and a ground-plane check replace the 8 corner queries.
 A body
 that settles (in contact, shallow, slow) is frozen exactly, so it never
 jitters, and falls asleep after DEBRIS_SLEEP_TIME; a sleeping body only
@@ -204,13 +214,13 @@ CPU-only demo built on the delivered `assets/models/cyborg-rig.glb`:
   in contact) and open (one ground slab, no contact).
 - `physics-demo debris [reps]` times one fixed step of the debris reserve
   (128 bodies) in two phases, awake (falling) then asleep, and prints both
-  per-step costs plus the settle time.
+  per-step costs and the settle time.
 
 Build and run from the workspace root:
 
 ```sh
 ./scripts/blood build physics.main --release -o out/physics-demo
-./out/physics-demo render /tmp/without.png /tmp/with.png
+./out/physics-demo render out/without.png out/with.png
 ./out/physics-demo bench 20
 ```
 

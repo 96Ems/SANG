@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, gamepad and named actions, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -256,7 +256,11 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
   never cut by default. One smooth outline, no dithering.
 - Hidden decals stay hidden, unless flagged `reveal` with `gpu_fx_xray_set(true)`:
   an even tint through static scenery, never through a skinned model.
-- Strict validation: non-finite/out-of-bounds -> entire batch rejected.
+- `FxDecal.slope_x` / `slope_z` = world ground slope dy/dx, dy/dz; the quad
+  tilts through `position` by `slope_x*local_dx + slope_z*local_dz` before the
+  global `decal_offset`. Zero (default) keeps it horizontal.
+- Strict validation: non-finite/out-of-bounds (including slopes) -> entire
+  batch rejected.
 
 ## Textures / baseColor UVs
 
@@ -281,6 +285,13 @@ per-voice gain/pan/pitch, and deterministic offline rendering for tests.
   (one collider Vec, one bounded dense grid) with simulation XZ and visual
   3D layers; circle/cylinder, aligned box, yaw box; ray casts, sphere,
   capsule, ground queries; collider_count/collider_at read API.
+- Optional terrain relief: `ground_field_new` / `ground_field_set` build a
+  bounded bilinear 512x512 height grid, `ground_field_at` / `ground_field_covers`
+  query it, `solid_world_set_ground` attaches a copy to a CollisionWorld and
+  `solid_world_clear_ground` restores flat `ground_y`; `ground_height_at` and
+  `ground_height_at_layer` then start from the field height where it covers
+  the point, and `ground_upper_bound` gives the fast-reject bound used by
+  debris. Corpse and debris follow the attached field.
 - `procgen.blood`: deterministic height maps from integer seeds.
 - `procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `GlbStaticScene`), street grid queries.
@@ -361,7 +372,7 @@ sang.actions_save(set, "controls.txt")?               // versioned text file (he
 sang.actions_load("controls.txt", mut set)?
 ```
 
-- `gamepad.blood`: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; not tested on the Linux workspace). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
+- `gamepad.blood`: evdev on Linux (hot-plug rescan of `/dev/input`, FF_RUMBLE), XInput on Windows (runtime-loaded; tests run in CI, never tried with a real gamepad). Dead zones live in Blood (`apply_stick_deadzone` radial, `apply_trigger_deadzone` linear); `gamepads_inject` needs no hardware.
 - `actions.blood`: `ActionBinding` is `Key` / `Mouse` / `PadButton` / `PadAxis` (with `negate`); `action_value` returns -1..1 (largest absolute binding wins); `KeysState` tracks the EV_KEY/EV_TEXT/EV_KEY_UP host codes; load failures are explicit `ActionsLoadError` values.
 
 ## Grid navigation (A* and crowd flow fields)
@@ -438,6 +449,20 @@ let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
 ```
 
 - `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), every file checked about once per cadence (default 500 ms, at most one file per call, round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.
+
+## Platforms
+
+- Linux x86-64 (Vulkan, ALSA) is the reference. Windows x64 (Direct3D 12,
+  WASAPI, XInput) is built and tested by CI on the public `windows` branch;
+  `.github/workflows/windows.yml` is the exact recipe.
+- Build for Windows with `blood build <pkg>.main --release --target windows-x64`
+  on Windows. Keep `wgpu_native.dll`, `dxcompiler.dll` and `dxil.dll` next to
+  the executable.
+- Write portable code: `save_location` for user files, never a hard-coded
+  `~/.local`; named actions instead of raw key codes.
+- Not proven on Windows: speed on a real GPU, real sound output, real gamepad.
+- Not supported yet anywhere: normal maps, joints and stacking rigid bodies,
+  macOS.
 
 ## Build and test commands
 

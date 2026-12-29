@@ -628,7 +628,8 @@ Structures:
 - `FxDecal`: `position: Vec3` (y = ground + `decal_offset`), `half_size:
   Vec2` (local XZ), `rotation: f32` (Y yaw), `color: Vec3` HDR, `alpha:
   f32`, `shape: u32`, `fill: f32` (0..1), `seed: f32`, `reveal: bool`
-  (false by default).
+  (false by default), `slope_x: f32`, `slope_z: f32` (ground slope dy/dx,
+  dy/dz; 0 keeps the decal horizontal).
 - `GpuFxInfo`: `orthographic, view_dir: Vec3, near, far,
   soft_distance, decal_offset, cutout_enabled, cutout_focus: Vec3,
   cutout_radius_px, cutout_softness_px, cutout_material_count,
@@ -678,7 +679,10 @@ Behavior:
   segment, depth soft fade. 20 ribbons = 140 segments = **1 draw**.
 - **Decals**: XZ plane at `y + decal_offset` with Y rotation, soft edge,
   progressive `fill` 0..1 (disk/ring/cone/line/burn extend from center or
-  sweep angle/axis), depth test with `decal_offset` tolerance. A hidden
+  sweep angle/axis), depth test with `decal_offset` tolerance. Non-zero
+  `slope_x`/`slope_z` tilt the quad in the terrain plane through `position`:
+  the local offset `(dx, dz)` lifts by `slope_x * dx + slope_z * dz`, then
+  the global `decal_offset`; non-finite slopes reject the batch. A hidden
   decal is not drawn, unless it is flagged `reveal` and `gpu_fx_xray_set(true)`
   is on: it then shows at half strength, as an even tint without grain, through
   fixed scenery only. Fixed scenery means static models that take the
@@ -785,8 +789,8 @@ Behavior:
   outside HDR -> error 18 + clear-only frame).
 - FX pass without depth attachment (manual test): no back-to-front sorting
   of sprites/ribbons/decals; order is fixed per mode (premultiplied then
-  additive); decals are coplanar to ground Y + offset (no projection on
-  arbitrary geometry).
+  additive); decals are planar quads at ground Y + offset, optionally
+  tilted by `slope_x`/`slope_z` (no projection on arbitrary geometry).
 - Cutout: one disc and one path, the path in orthographic views only, only
   opt-in static geometry, no cutout of skinned meshes or shadows.
 - Silhouette: single billboard ring (not multi-player), approximate

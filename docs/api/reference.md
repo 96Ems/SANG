@@ -884,6 +884,7 @@ module documents in this directory.
 - SolidBox (struct)
 - SolidContact (struct)
 - SolidHit (struct)
+- GroundField (struct)
 - SolidsScratch (struct)
 - solid_box (fn)
 - solid_ground_height (fn)
@@ -894,6 +895,13 @@ module documents in this directory.
 - solids_world_new (fn)
 - solids_world_new_bounds (fn)
 - solids_scratch (fn)
+- ground_field_new (fn)
+- ground_field_set (fn)
+- ground_field_covers (fn)
+- ground_field_at (fn)
+- solid_world_set_ground (fn)
+- solid_world_clear_ground (fn)
+- ground_upper_bound (fn)
 - add_solid (fn)
 - solid_at (fn)
 - solids_count (fn)
@@ -995,3 +1003,108 @@ Total: 869 public items.
 - debris_matrix (fn)
 - debris_fade (fn)
 
+
+## Audio Reverb — audio_reverb.blood
+
+- REVERB_COMBS (const)
+- REVERB_ALLPASSES (const)
+- REVERB_MAX_COMB (const)
+- REVERB_MAX_ALLPASS (const)
+- REVERB_CH_FLOATS (const)
+- REVERB_LINES_FLOATS (const)
+- REVERB_SCRATCH (const)
+- REVERB_SCRATCH_FRAMES (const)
+- AUDIO_PLACE_DRY (const)
+- AUDIO_PLACE_OUTDOOR (const)
+- AUDIO_PLACE_ALLEY (const)
+- AUDIO_PLACE_INTERIOR (const)
+- AUDIO_PLACE_HANGAR (const)
+- REVERB_FADE_FRAMES (const)
+- REVERB_INPUT (const)
+- REVERB_TAIL_CUT (const)
+- REVERB_FLUSH (const)
+- audio_place_code (fn)
+- audio_place_of (fn)
+- ReverbPreset (struct)
+- reverb_preset (fn)
+- ReverbState (struct)
+- reverb_block (fn)
+
+## Audio Spatial — audio_spatial.blood
+
+- AUDIO_OCCL_RAYS (const)
+- audio_occluder_move (fn)
+- audio_occluder_update (fn)
+- audio_occluder_open (fn)
+
+## CPU Scope — cpu_scope.blood
+
+- CPU_SCOPE_SLOTS (const)
+- CPU_SCOPE_CAP (const)
+- CPU_SCOPE_SUBMIT (const)
+- CPU_SCOPE_PRESENT (const)
+- CPU_SCOPE_POSE (const)
+- CPU_SCOPE_AUDIO_MIX (const)
+- CPU_SCOPE_AUDIO_WRITE (const)
+- CPU_SCOPE_WORKER_BASE (const)
+- cpu_scope_enabled (fn)
+- cpu_scope_reset (fn)
+- cpu_scope_reset_all (fn)
+- CpuScopeStats (struct)
+- CpuScopeEntry (struct)
+
+## Debris — debris.blood
+
+- debris_spawn_with_life (fn)
+
+## GPU Models — gpu_models.blood
+
+- GpuStagedModel (struct)
+- gpu_model_register_staged (fn)
+- gpu_model_compute_bounds (fn)
+
+## GPU State — gpu_state.blood
+
+- gpu_deferred_bytes (fn)
+
+## GPU Texture — gpu_tex.blood
+
+- GpuStagedTexture (struct)
+- gpu_texture_register_staged (fn)
+- gpu_tex_packed_chain (fn)
+
+## Resources — resources.blood
+
+- RES_REQ_STOP (const)
+- RES_REQ_MODEL (const)
+- RES_REQUESTED (const)
+- RES_READY (const)
+- RES_SENDING (const)
+- RES_ACTIVE (const)
+- RES_ERROR (const)
+- RES_RELEASED (const)
+- RES_ERR_NONE (const)
+- RES_ERR_IO (const)
+- RES_ERR_GLB (const)
+- RES_ERR_DECODE (const)
+- RES_ERR_GPU (const)
+- RES_ERR_CANCELLED (const)
+- RES_NO_CUR (const)
+- ResourceRequest (struct)
+- PendingTexture (struct)
+- ResourceResult (struct)
+- resource_load_one (fn)
+- ResourceEntry (struct)
+- ResourceRegistry (struct)
+- resource_registry_new (fn)
+- resource_test_inject (fn)
+- resource_shutdown (fn)
+- resource_state (fn)
+- resource_model_id (fn)
+- resource_palette (fn)
+- resource_tex_ids (fn)
+- resource_error (fn)
+- resource_bytes (fn)
+- resource_count (fn)
+- resource_cancel (fn)
+- SyncLoad (enum)

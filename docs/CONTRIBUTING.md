@@ -52,7 +52,9 @@ thousands of dependency tests.
 
 ## Documentation
 
-Public API changes require updating `docs/api/index.md` (and the matching module page). Run the
+Every feature, limit or platform change updates `README.md` and
+`skills/sang/SKILL.md` in the same pull request, and corrects the sentences it
+makes false. Public API changes also require updating `docs/api/index.md` (and the matching module page). Run the
 documentation checker to verify coverage:
 
 ```sh

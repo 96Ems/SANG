@@ -16,7 +16,7 @@ reads or writes the game simulation.
 | CorpseHit | struct Copy { dir: Vec3, speed: f32 } — hit at spawn; speed clamped to [CORPSE_MIN_SPEED, CORPSE_MAX_SPEED], speed <= 0 means no slide |
 | CorpseDef | struct { witnesses: Vec<CorpseWitness>, final_root: Vec3, final_witnesses: Vec<Vec3> } — caller definition at spawn; final pose witnesses in the same order as witnesses, used to anticipate wall corrections |
 | Corpse | struct — one body, fixed arrays filled at world creation |
-| CorpseWorld | struct { bodies: Vec<Corpse>, cursor: u64 } — fixed reserve plus ring cursor |
+| CorpseWorld | struct { bodies: Vec<Corpse>, cursor: u64 } — fixed reserve and ring cursor |
 | corpse_def_new | () -> CorpseDef — empty definition with pre-allocated capacity |
 | corpse_world_new | () -> CorpseWorld — fixed reserve of CORPSE_CAP slots, all inactive |
 | corpse_spawn | (mut world, def, hit, seed) -> u64 — spawns a corpse and returns the slot; when the reserve is full the oldest slot yields |
@@ -66,9 +66,12 @@ reads or writes the game simulation.
 - A body never settles while its clip still moves, and never freezes with
   a witness more than 1 cm inside a solid (current and final poses are
   both checked at settle time).
-- Ground heights are queried from the top of each witness sphere; a
-  query hovering near the witness center flips between a step top and
-  the base ground under small tilts.
+- Ground heights are queried from the top of each witness sphere, from the
+  attached GroundField when present (flat ground_y otherwise); a query
+  hovering near the witness center flips between a step top and the base
+  ground under small tilts. The slope target fits a full plane over the
+  witness heights (with a 1D regression fallback for collinear witnesses),
+  so pitch and roll stay independent on a cross slope.
 - Contact and sweep queries use the top-filtered solids variants with
   the local ground height as min_top: support surfaces (a ground slab)
   stay out of the hot path, which brought 48 active bodies from 354 to

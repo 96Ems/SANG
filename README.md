@@ -16,9 +16,14 @@ for "blood", a wink to the language it is built with.
 
 SANG provides the building blocks a native game needs: deterministic
 fixed-timestep simulation, glTF 2.0 loading with skeletal animation, a GPU
-3D rendering pipeline (forward and deferred HDR), cameras, input handling,
-procedural audio, and debugging tools. It is a library, not an application:
-your game owns the main loop and the window.
+3D rendering pipeline (forward and deferred HDR), cameras, keyboard, mouse and
+gamepad input, collisions, navigation, spatial audio, save files, and debugging
+tools. It runs on Linux and Windows. It is a library, not an application: your
+game owns the main loop and the window.
+
+Scenes are plain text files, and the `sang` command checks, repairs and renders
+them without opening a window, so a person and a coding agent work on the same
+file and see the same image.
 
 ## What it does
 
@@ -30,7 +35,15 @@ your game owns the main loop and the window.
   elapsed nanoseconds into bounded steps, independent of UI timers.
 - **Static geometry world** (`collision.blood`, `solids.blood`): one bounded
   dense grid and collider store with simulation (XZ) and visual (3D) layers;
-  circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries.
+  circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries,
+  and an optional GroundField height grid for variable terrain.
+- **Navigation** (`navgrid.blood`): deterministic A* on the collision world with
+  path smoothing, nearest reachable fallback, and shared flow fields for crowds.
+- **Visual physics** (`debris.blood`, `corpse.blood`, `body_contact.blood`,
+  `weapon_contact.blood`): bouncing debris and corpse slide following an
+  optional GroundField (corpses fit the ground plane under their witnesses),
+  feet and hands placed on the world, weapons that avoid walls. Never touches
+  the simulation.
 - **Procedural terrain** (`procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`procgen_surface.blood`): batched ground and
   building detail, street grid queries.
@@ -46,12 +59,16 @@ your game owns the main loop and the window.
 - **Shadows** (`gpu_shadow.blood`, `gpu_pcss.blood`): directional shadow
   maps with PCF 3x3 and PCSS soft shadows.
 - **Bloom** (`gpu_bloom.blood`): HDR bloom, classic or pyramid quality.
-- **Environment** (`gpu_env.blood`): analytical IBL, procedural detail, fog.
+- **Environment** (`gpu_env.blood`): analytical IBL, procedural detail, fog,
+  wet ground, puddles and reflections.
 - **Post-processing** (`gpu_post.blood`): SSAO, FXAA, color grading, dithering.
-- **Transparent effects** (`gpu_fx.blood`): decals, occlusion cutout,
-  X-ray silhouettes.
+- **Transparent effects** (`gpu_fx.blood`): ground decals (optionally tilted
+  onto a slope with `slope_x`/`slope_z`), occlusion cutout, X-ray silhouettes.
 - **Textures** (`glb_texture.blood`, `gpu_tex.blood`): embedded GLB baseColor
-  textures (PNG/JPEG, full mipmaps, sRGB, real UVs).
+  textures (PNG/JPEG, full mipmaps, sRGB, real UVs). Other texture maps are
+  not supported yet.
+- **Asynchronous loading** (`resources.blood`): one worker reads and decodes,
+  uploads are spread over frames within a byte budget.
 - **Headless PNG**: software rasterizer and PNG encoder for deterministic
   offscreen captures.
 
@@ -76,19 +93,42 @@ your game owns the main loop and the window.
 ### Input and interface
 - **Native mouse** (`mouse.blood`): state from raw host events, headless
   injection, screen-to-XZ picking for orthographic cameras.
+- **Gamepad** (`gamepad.blood`): hot-plug, dead zones, rumble; evdev on Linux,
+  XInput on Windows.
+- **Named actions** (`actions.blood`): rebindable keyboard, mouse and gamepad
+  bindings, saved to a versioned text file.
 - **Interaction helpers** (`interaction.blood`): input aggregation.
 - **Debug metrics** (`debug.blood`): FPS counted only on accepted presents.
 
 ### Audio
 - **Procedural audio** (`audio.blood`): synthesized effects, 32-voice mixer
   with per-voice gain/pan/pitch.
-- **WAV decoding** (`wav.blood`): PCM16 WAV loading.
-- **Audio device** (`audio_rt.blood`, `audio_host.c`, `audio_alsa.c`): ALSA output on Linux.
+- **Spatial audio** (`audio_spatial.blood`, `audio_reverb.blood`): sounds muffled
+  by walls, computed from the collision world, and reverb per place.
+- **WAV and OGG** (`wav.blood`, `ogg_vorbis.c`): PCM16 WAV and Ogg Vorbis music.
+- **Audio device** (`audio_rt.blood`, `audio_host.c`): ALSA on Linux, WASAPI on
+  Windows, with recovery when the device disappears.
+
+### Game services
+- **Save files** (`saves.blood`): atomic, versioned, with a backup copy,
+  corruption detection and explicit migration.
+- **Hot reload** (`reload.blood`): models and textures reload while the game
+  runs, during development only; an invalid file keeps the previous version.
+
+### Scenes and command line
+- **Text scenes** (`scene*.blood`, [docs/SCENES.md](docs/SCENES.md)): models,
+  prefabs, lights, ground, puddles and cameras in one readable file, with
+  reversible edits.
+- **`sang` command** (`cli/`, [docs/CLI.md](docs/CLI.md)): list, check, repair,
+  edit, render and export a scene, or create a project. Every answer exists as
+  JSON. The checks find floating objects, halos without a lamp and more, and
+  give the cause and the fix.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
   headless PNG capture. Demonstrates every rendering path.
 - **GPU timing** (`gpu_timing.blood`): real GPU timestamps (p50/p95 per pass).
+- **CPU scopes** (`cpu_scope.blood`): time per system, p50/p95/p99, CSV export.
 
 ## Native code and permissions
 
@@ -103,6 +143,7 @@ SANG asks for more than a pure Blood package, for these reasons:
 - **BLAKE3** in `vendor/image` identifies cached images. It protects nothing.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
+
 ## Minimal example
 
 A compilable, tested example lives in [`examples/minimal/`](examples/minimal/).
@@ -169,13 +210,15 @@ for a complete guide from empty directory to animated model.
 
 ## Prerequisites
 
-- **Blood** 0.0.25 (pre-alpha)
-- **Linux x86-64** with Wayland or XCB
-- **Vulkan** driver
-- **wgpu-native** 29.0.1.1 (`libwgpu_native.so`)
-- **Clang** 19 or later (C23, `#embed`) for FFI C sources
-- **ALSA** development files (audio)
-- **libvorbis** development files (OGG music)
+On both systems: **Blood** 0.0.25 (pre-alpha), **wgpu-native** 29.0.1.1, and
+**Clang** 19 or later (C23, `#embed`) for the C sources.
+
+- **Linux x86-64**: Wayland or XCB, a **Vulkan** driver, and the development
+  files of **ALSA** and **libvorbis**.
+- **Windows x64**: a Direct3D 12 driver, and LLVM (`clang`, `lld-link`) on the
+  `PATH`. Ogg and Vorbis are built from the vendored sources. Follow
+  [the Windows workflow](.github/workflows/windows.yml) step by step: it is the
+  exact recipe used to build and test.
 
 ## Installation as a dependency
 
@@ -218,8 +261,14 @@ packages have their own tests (`./scripts/blood test --release street`,
 
 ## Platforms tested
 
-- **Linux x86-64** — Wayland and XCB, Vulkan (wgpu-native 29.0.1.1).
-  This is the only platform currently exercised.
+- **Linux x86-64**: Wayland and XCB, Vulkan. The reference platform, measured on
+  a GTX 960.
+- **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
+  the street example are built and run on Windows by CI, on a dedicated branch.
+  CI has no GPU, sound card or gamepad: rendering is checked with a
+  software rasterizer, and speed, sound and gamepads on real Windows hardware
+  are not measured yet.
+- **macOS**: no port yet.
 
 ## Status and limits
 
@@ -229,10 +278,14 @@ compatibility is guaranteed before 1.0.
 
 Known limits:
 
-- Linux only. No Windows or macOS port exists; what one has to add is listed in
+- No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
+- Windows is young: see the platforms above for what is not proven.
+- Physics is visual only (debris, corpses). There are no joints, stacking or
+  general rigid bodies yet.
+- Only base color textures are sampled; normal maps are not supported yet.
 - The deferred HDR path requires a multi-primitive rigged scene.
-- Audio output is ALSA-only on Linux.
+- Audio output on Linux uses ALSA only.
 - The software rasterizer is a fallback for headless captures.
 
 ## Repository layout
