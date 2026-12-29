@@ -7,12 +7,23 @@ not guarantee backward compatibility before 1.0.
 
 ### Fixed
 - Standard texture path: a GLB whose material carries a `normalTexture` no longer fails `gpu_model_bind_textures` with `IndexOutOfRange` — the viewer `--textures` path and `examples/crowd` now upload every material texture through the new library call `glb_upload_material_textures` (baseColor in sRGB, normalTexture as linear data via `gpu_upload_normal_texture`).
+- `sang_physics`: a sleeping body is no longer an infinite mass against fast
+  impacts — persisting contacts closed faster than 1 m/s by an active side
+  wake it (resting contacts never do), so momentum transfers instead of
+  stopping the impactor dead.
+- `sang_physics`: `ccd: true` now clamps a fast body's linear motion at its
+  first contact (conservative advancement on the shape distance over convex
+  parts) instead of being stored without effect; a 50 m/s ball that tunneled
+  through a thin compound plate is stopped at its surface.
+- `sang_physics`: `contact_events` reports impacts that begin and end within
+  one step (Begin with the step-summed impulse, then End) and Begin no longer
+  arrives with impulse 0.0 while the impact impulse was applied mid-step.
 
 ### Added
 - `glb_resolve_normal` / `GlbResolvedNormal` and `glb_upload_material_textures` (glb_texture.blood): resolve and upload all material textures of a GLB in one call, ids indexed by glTF texture index ready for `gpu_model_bind_textures`; a glTF texture used as both base color and normal map is refused (`ConflictingTextureRoles`), a refused GPU upload fails explicitly (`TextureUploadFailed`). Docs: normal-maps.md, reference.md, README, skill.
 - Optional terrain relief for visual physics (solids.blood, corpse.blood, debris.blood, gpu_fx.blood): GroundField is a bounded bilinear height grid (origin, cell size, up to 512x512 cells, base height, finite cleaning) attached to a CollisionWorld with `solid_world_set_ground` (copy) and removed with `solid_world_clear_ground`; an unattached or empty field keeps flat `ground_y` exactly as before. `ground_field_new`, `ground_field_set`, `ground_field_covers`, `ground_field_at`, `solid_world_set_ground`, `solid_world_clear_ground` and `ground_upper_bound` are public; `ground_height_at` and `ground_height_at_layer` start from the attached field where it covers the point before applying collider tops. Debris fast-reject uses `ground_upper_bound`; corpses follow the field and fit a full ground plane under their witnesses (2D regression fallback for collinear witnesses, sign-corrected pitch). `FxDecal.slope_x` / `slope_z` tilt ground decals in the terrain plane (`dy = slope_x*local_dx + slope_z*local_dz`), validated finite and zero by default. Tests cover bilinear interpolation, bounds and clearing, corpse tilt on a slope, debris resting on a plateau and tilted-decal validation. Docs: physics.md, corpse.md, gpu-effects.md, README and skill.
 - `examples/normal_map`: added an armoured-door proof with a 51,234-triangle detailed mesh, a 66-triangle UV cage, a reproducible Blood orthographic normal-map bake, and nine HDR captures with PCF shadows, painted metal, grazing light and cyan/magenta neon. The inspected 2448x2640 comparison board has lower mapped-vs-detailed RMSE than unmapped-vs-detailed RMSE on every row; documentation now states the remaining textured-path limits and includes `docs/images/normal-map-door.png`.
->>>>>>> norm- Unified static geometry world (collision.blood + solids.blood): one CollisionWorld, one collider storage and one bounded dense XZ grid (per-layer cell chains) now serve both the deterministic 2D XZ simulation (COLLIDER_LAYER_SIMULATION, bit-for-bit identical queries, grid cell size, traversal and tie-break) and the 3D visual physics (COLLIDER_LAYER_VISUAL: sphere, capsule, ray, ground). Colliders carry shape (circle/vertical cylinder, exact aligned box, yaw-oriented box), vertical extent (min_y..max_y), layer and stable id; read API collider_count/collider_at; aligned boxes use exact min/max arithmetic without sin/cos; layer-mask query variants return global ids. Validated bit-for-bit against the pre-merge implementations on random mixed-layer worlds; frozen query checksums are kept in collision_bench_tests.blood; docs updated.
+- Unified static geometry world (collision.blood + solids.blood): one CollisionWorld, one collider storage and one bounded dense XZ grid (per-layer cell chains) now serve both the deterministic 2D XZ simulation (COLLIDER_LAYER_SIMULATION, bit-for-bit identical queries, grid cell size, traversal and tie-break) and the 3D visual physics (COLLIDER_LAYER_VISUAL: sphere, capsule, ray, ground). Colliders carry shape (circle/vertical cylinder, exact aligned box, yaw-oriented box), vertical extent (min_y..max_y), layer and stable id; read API collider_count/collider_at; aligned boxes use exact min/max arithmetic without sin/cos; layer-mask query variants return global ids. Validated bit-for-bit against the pre-merge implementations on random mixed-layer worlds; frozen query checksums are kept in collision_bench_tests.blood; docs updated.
 - `examples/street`: a small night street slice written for SANG on the public API only — asynchronous resource-worker loading (with a `--sync` flag using the synchronous twin), explicit `gpu_model_materialize`, pose crossfades through `glb_rigged_scene_pose_blend_clips`, static and skinned instances, seven lights, a directional shadow map, wet ground with slabs, puddles, rain rings and reflections, light fog, HDR bloom, SSAO/grading/FXAA, additive rain and halo sprites, two off-screen instances removed by view culling, and `--timings` for per-pass GPU timestamps. Tested at 256x144 with wide software-rounding margins: counters at three fixed ticks, image sanity, key-element screen regions, pose changes, unload/reload memory and image stability, and the async worker path; clean skip without a GPU. Doc image: `docs/images/street.jpg`.
 - Spatial audio (audio_spatial.blood, audio_mix.blood, audio_rt.blood, audio.blood, audio_host.c, cpu_scope.c): occlusion computed from the existing collision shapes (audio_occlusion rays and a fixed-size AudioOccluder that spreads a ray budget over frames), applied per voice as a smoothed one-pole lowpass and gain drop with discreet floors (30 % level, coefficient 0.02 fully walled); per-bus lowpass filter steered through atomic wanted state; real-time carry through a dedicated lp field on the event (AudioEvent 32 -> 40 bytes, static-asserted in C) with existing posters sending open; mix cost measured on every block in audio_host.c (last/worst microseconds, blocks over the 10.67 ms deadline) exposed as AudioHost.mix_us_last / mix_us_worst / blocks_over_deadline; offline twins on AudioEngine (play_at_occluded, play_ex_lp, set_loop_ex, set_bus_filter). Demo examples/spatial (synthetic sounds only, WAV takes written at runtime, bit-exact determinism proof). Tests: audio_spatial_tests.blood (7 tests, offline and null-device real-time).
 - On-demand model materialization (`gpu_model_materialize`): creates geometry/material buffers, shared instance storage and the model bind group without submitting a draw, moving first-use GPU work out of the activation frame. Idempotent, with explicit errors and a pixel-identical test in `gpu_cull_tests.blood`; documented in `docs/api/gpu-skinning.md`.
@@ -132,20 +143,6 @@ not guarantee backward compatibility before 1.0.
   point of a port.
 - A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
   models.
-
-### Fixed
-
-- `sang_physics`: a sleeping body is no longer an infinite mass against fast
-  impacts — persisting contacts closed faster than 1 m/s by an active side
-  wake it (resting contacts never do), so momentum transfers instead of
-  stopping the impactor dead.
-- `sang_physics`: `ccd: true` now clamps a fast body's linear motion at its
-  first contact (conservative advancement on the shape distance over convex
-  parts) instead of being stored without effect; a 50 m/s ball that tunneled
-  through a thin compound plate is stopped at its surface.
-- `sang_physics`: `contact_events` reports impacts that begin and end within
-  one step (Begin with the step-summed impulse, then End) and Begin no longer
-  arrives with impulse 0.0 while the impact impulse was applied mid-step.
 
 ## 0.1.0
 

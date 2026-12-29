@@ -68,7 +68,7 @@ ballistics against stacks, pins and breakable plates:
 | ![stand1](docs/images/stand1.gif) | ![stand2](docs/images/stand2.gif) |
 | Cylinder pyramid under cannon fire | Crate stacks toppled by a ball |
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
-| Bottles and pins under fire | Breakable plates, impact energy in joules |
+| Bottles and pins under fire | Breakable plates under fire |
 
 Current limits: no joints yet, and convex shapes against triangle meshes
 have no contact handler — the step fails with an explicit `UnsupportedPair`
