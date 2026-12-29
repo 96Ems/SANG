@@ -119,29 +119,40 @@ mkdir -p out/normalmaps
 env -u LD_LIBRARY_PATH ./out/normal-map --out out/normalmaps --size 1024 --width 800 --height 800
 ```
 
-### Stylized water
+### Water: Stylized and Realistic
 
-`examples/water` demonstrates opt-in, screen-space water zones on the HDR
-deferred path: turquoise shallows to deep blue, refracted bottom detail, thin
-continuous shore foam, two normal-map scales and directional swell, a localized
-sparkling sun trail, readable river currents and a cyan/magenta neon night variant.
+`examples/water` demonstrates opt-in water zones on the HDR deferred path with
+two open presets. `Stylized` keeps the bright cartoon gradient, continuous
+shore foam and sun trail. `Realistic` adds mirrored planar reflections,
+clipped below-water refraction, a displaced Gerstner mesh, two-phase flow and
+irregular foam. Both use real procedural rocks, posts and a bridge; the night
+scene uses emissive cyan/magenta panels and their planar reflections instead of
+striped environment cards.
 
-![Stylized water: basin, river current, large expanse and neon night](docs/images/water.gif)
+![Stylized water](docs/images/water-stylized.gif)
+
+![Realistic water](docs/images/water-realistic.gif)
+
+[Side-by-side comparison board](docs/images/water-comparison.png)
 
 ```sh
 ./scripts/blood build water.main --release -o out/water
-env -u LD_LIBRARY_PATH ./out/water --out out/water-captures
+env -u LD_LIBRARY_PATH ./out/water --out out/water-stylized
+env -u LD_LIBRARY_PATH ./out/water --realistic --out out/water-realistic
 env -u LD_LIBRARY_PATH ./out/water --bench
 ```
 
-The GIF has 16 frames at 640x360 and is 661,592 bytes. On the reference GTX 960
-at 2560x1440, the final 40-sample GPU A/B measured p95 4.214 ms with the pass
-disabled and 6.837 ms enabled (+2.622 ms), with 3 versus 5 draws. The method,
-repeat-run variation and memory budget are in [docs/api/water.md](docs/api/water.md).
-Water is horizontal-zone shading, not a fluid simulation: no geometric wave
-displacement, SSR scene reflections, caustics or rain-ring integration in v1.
-The fullscreen water target is a real memory cost (28.125 MiB at 1440p on the
-reference RGBA16F path).
+The GIFs have 16 frames at 640x360. `--bench` measures disabled, Stylized and
+Realistic cases with the same props and camera at 2560x1440, using real GPU
+timestamps. Per-preset p50/p95, allocation arithmetic and the no-water identity
+proof are in [docs/api/water.md](docs/api/water.md) and
+[docs/CHANGELOG.md](docs/CHANGELOG.md).
+
+Limits: one shared planar level per frame, orthographic oblique clipping,
+adjustable but limited reflection geometry, screen-space disocclusion artifacts,
+one directional Gerstner wave rather than a fluid solver, and no caustics or
+rain-ring integration. The fullscreen target and the optional planar targets
+are real memory costs.
 
 ### Animation
 - **glTF 2.0 loader** (`glb.blood`): pure Blood, CPU-only. All clips,
@@ -362,7 +373,9 @@ Known limits:
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
 - Water is available on the HDR deferred path only, with horizontal rect/disc
-  zones (max 8), screen-space refraction and environment/sun/neon reflections;
+  zones (max 8), optional displaced Gerstner geometry, planar reflection and
+  clipped refraction, and environment-map fallback. The view is orthographic,
+  one planar level is shared per frame, and disocclusion remains screen-space;
   see [the water API and limits](docs/api/water.md).
 - The software rasterizer is a fallback for headless captures.
 

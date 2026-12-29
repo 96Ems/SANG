@@ -1,5 +1,10 @@
 # Water — design, comparison and choice
 
+> **Current update (2026-12-29):** sections 1–10 record the original stylized
+> v1 design. Section 11 describes the implemented Stylized/Realistic presets,
+> planar scene targets and displaced mesh; it supersedes the v1 limits where they
+> conflict.
+
 Date: 2026-12-29. Branch water (worktree ~/Work/wt/sang-water), base develop @ b28c2d3.
 Player notebook: ~/Work/blood-tmp/eau/CAHIER.md (2026-12-29): beautiful and very cheap
 water for lakes, sea, rivers and basins; no physical simulation — shaders and animated
@@ -41,7 +46,7 @@ table, no CPU encoder. They are listed as future work only.
 GPU cost per covered pixel: A is about 2 texture fetches + 1 lerp; B is about
 3 fetches plus blending, Fresnel and flow advection. The implemented example uses
 layers mode; flipbook remains an option, not a second measured mode in this pass.
-The final 2560x1440 A/B measured 4.214 ms p95 with the pass disabled and 6.837 ms
+The original v1 2560x1440 A/B measured 4.214 ms p95 with the pass disabled and 6.837 ms
 with it enabled (+2.622 ms), using engine GPU timestamps on the reference GTX 960.
 See docs/api/water.md for the method, repeat-run variation and memory budget.
 
@@ -132,7 +137,7 @@ generator (cyclic in time by construction).
 - Per covered pixel: ~6-9 texture fetches (hdr_color, depth, env_map, 2 normals, flow, optional extras) + ~40 ALU.
 - When off: 0 water draws, 0 new water uploads, byte-identical frame.
 
-## 8. Measurements and proofs (final tree)
+## 8. Original v1 measurements and proofs (historical)
 
 - examples/water renders the basin, river, expanse and neon night variant headless.
   The river GIF has 16 frames at 640x360 and is 661,592 bytes (< 3 MB).
@@ -164,3 +169,51 @@ generator (cyclic in time by construction).
 3. GPU pass: sang/gpu_wgsl_water.blood, GpuGraph.need_water/water_pass, minimal
 shared edits + tests. 4. examples/water + captures + GIF. 5. Docs (api, README,
 skill, CHANGELOG), limits, byte-identity, p95 GPU 1440p, memory.
+
+## 11. Current update — open Stylized and Realistic presets
+
+`WaterQuality.stylized()` retains the fullscreen cartoon path.
+`WaterQuality.realistic()` enables a shared-plane planar reflection and a
+separate below-water refraction render, a procedural displaced Gerstner grid,
+two-phase Vlachos flow blending, irregular foam and open absorption/gain
+controls. Every numeric field remains editable; the presets are constructors,
+not shader constants.
+
+```
+G-buffer + depth -> lighting -> planar reflection (mirrored VP, oblique clip,
+                                      half-resolution color + depth, limited models)
+                           -> planar refraction (main VP, below-water clip,
+                                      independent color + depth)
+                           -> water target (fullscreen Stylized shader, or
+                                      procedural displaced Realistic mesh)
+                           -> water_add -> hdr_color -> post/composite
+```
+
+The planar passes have dedicated frame uniforms and depth targets, so recorded
+uploads cannot overwrite one another. Reflection UVs are projected with the
+mirrored VP and distorted by the water normal. Invalid/empty reflection texels
+use the environment map; empty refraction texels use the water body, never the
+above-water sky. `gpu_model_set_planar_reflection(id, false)` excludes enclosing
+terrain from the mirror without removing it from refraction.
+
+The mesh is generated in the vertex shader from zone bounds and
+`gerstner_grid`; no vertex buffer is required. It displaces X/Y/Z with the open
+Gerstner wave and uses the analytic normal plus detail maps. The main depth is
+not overwritten: coverage/thickness is evaluated at the zone reference plane,
+and above-water scene points are rejected. This is real geometric displacement,
+but not a fluid simulation or a multi-wave ocean.
+
+Current limits: one shared planar level per frame, orthographic oblique
+clipping, adjustable but limited reflection geometry, screen-space
+disocclusion artifacts, and no caustics/rain rings. The example uses real
+procedural rocks, posts, a bridge and emissive night panels; environment neon
+cards are disabled for the night proof so the colored planar reflections, not
+striped environment cards, carry the night lighting.
+
+Final reference results (2026-12-29) are in [the water API](../api/water.md)
+and [the changelog](../CHANGELOG.md): p95 is 5.192704 ms disabled, 8.026944 ms
+Stylized and 8.283360 ms Realistic at 2560x1440 on the GTX 960. The current
+no-water SHA-256 is `158fae76448cfab932e8c940e3b188a981e30ac666bbd0c01a426e596fb16ab1`;
+the v1 hash in section 8 is historical. See the
+[labeled comparison board](../images/water-comparison.png) and the two final
+GIFs linked from the API.

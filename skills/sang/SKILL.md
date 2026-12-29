@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, stylized water zones (depth color, refraction, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes and the `sang` command (check, repair, render), unified collision world, navigation, gamepad and named actions, spatial audio, save files, hot reload, Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -244,16 +244,20 @@ frame: `gpu_shadow_set_caster(i)` (directional light index),
 - **Post-processing** (`gpu_post.blood`): SSAO (half-resolution), FXAA,
   color grading (contrast/saturation/vignette), dithering.
 
-### Stylized water zones (opt-in)
+### Water zones (opt-in): Stylized and Realistic
 
 Use `sang/gpu_water.blood` on the HDR deferred path for horizontal rect/disc
-water zones. Enable the environment map for reflections, set the sun and global
-parameters, upload at most 8 validated zones, then enable the pass and advance
-its time explicitly:
+water zones. Choose a preset with `gpu_water_set_quality`, then override any
+open field for the game. Enable the environment map for the fallback reflection,
+set the sun and global parameters, upload at most 8 validated zones, enable the
+pass and advance time explicitly:
 
 ```blood
 sang.gpu_hdr_set_enabled(true)
 // Also call gpu_env_set_colors and gpu_env_set_map_enabled(true).
+let _ = sang.gpu_water_set_quality(sang.WaterQuality.stylized())
+// Use sang.WaterQuality.realistic() for planar scene reflection/refraction,
+// a displaced Gerstner grid, two-phase flow and irregular foam.
 sang.gpu_water_set_sun(sun_dir, sun_color, 1.2f32)
 sang.gpu_water_set_params(sang.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
 let zones: Vec<sang.WaterZone> = []
@@ -263,25 +267,31 @@ zones.push(sang.WaterZone {
     level: 0.0f32, deep_distance: 0.65f32, foam_width: 0.10f32,
     wave_scale: 0.18f32, wave_speed: 0.04f32,
     swell_x: 1.0f32, swell_z: 0.15f32, swell_strength: 0.28f32,
-    current_x: 2.2f32, current_z: 0.15f32
+    current_x: 4.0f32, current_z: 0.15f32, current_gain: 1.40f32
 })
 let _ = sang.gpu_water_set_zones(zones.view_of())
 sang.gpu_water_set_enabled(true)
 sang.gpu_water_set_time(t)
 ```
 
-The pass adds two normal-map scales, directional swell, depth color, refracted
-bottom detail, continuous shore foam, Fresnel environment/neon reflections, a
-localized sun trail and current-aligned advected streaks. `WATER_MODE_FLIPBOOK`
-is an optional cyclic normal-map array. See `docs/api/water.md` and
-`examples/water` (GIF: `docs/images/water.gif`). `./out/water --bench`
-reports real GPU p50/p95 at 1440p; unavailable timestamps are an explicit error.
+`Stylized` keeps the fullscreen cartoon path. `Realistic` adds a mirrored
+camera with oblique clipping, independent half-resolution reflection/refraction
+targets, normal distortion, a below-water clipped refraction source, a displaced
+procedural Gerstner grid, two-phase Vlachos flow, Fresnel/absorption and open
+foam/reflection/specular/emissive gains. Use
+`gpu_model_set_planar_reflection(model_id, false)` for enclosing terrain that
+must not occlude the mirror; refraction still includes that terrain.
 
-Limits: horizontal planes and normal shading only (no geometric displacement),
-screen-space refraction artifacts at silhouettes, no SSR scene reflections,
-caustics or rain-ring integration in v1, and a fullscreen target whose memory
-follows the HDR format. Disabling the pass is a strict no-op for water draws and
-new uploads; scenes without water are byte-identical in the A/B proof.
+See `docs/api/water.md` and `examples/water` (GIFs:
+`docs/images/water-stylized.gif` and `docs/images/water-realistic.gif`).
+`./out/water --bench` reports disabled/Stylized/Realistic GPU p50/p95 at 1440p;
+unavailable timestamps are an explicit error.
+
+Limits: one shared planar level per frame, orthographic oblique clipping,
+adjustable but limited reflection geometry, screen-space disocclusion artifacts,
+one directional Gerstner wave rather than a fluid solver, no caustics or
+rain-ring integration, and a fullscreen target whose memory follows the HDR
+format. Disabling water is a strict no-op for water draws and new uploads.
 
 ## Transparent effects and occlusion cutout
 
