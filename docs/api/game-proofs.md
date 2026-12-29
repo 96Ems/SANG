@@ -104,4 +104,43 @@ let shortest = minimize_result(move session)
 
 The result is minimal for contiguous chunk removal, not a global minimum.
 
+## Traversal bot — `walk_bot.blood`
+
+A bot walks a `CollisionWorld` along the deterministic navgrid A* path,
+one quantized input word per tick. `walk_apply_input` is the single
+movement path shared by bot mode and replay mode, so a replay re-derives
+the exact same positions from the log alone.
+
+| Item | Signature |
+|---|---|
+| `WALK_INPUT_N`, `WALK_INPUT_S`, `WALK_INPUT_W`, `WALK_INPUT_E` | `const u32` direction bits (1/2/4/8), diagonals combine, 0 = idle |
+| `WALK_STUCK_WINDOW` | `const u64 = 45` ticks without progress before stuck |
+| `WALK_STUCK_EPS` | `const f32 = 0.05` progress threshold (meters) |
+| `WalkStep` | `{ pub input: u32, pub done: bool, pub stuck: bool }` |
+| `WalkBot` | planned waypoints + stuck window; radius = arrival distance |
+| `walk_bot_new` | `fn (radius: f32) -> WalkBot` |
+| `walk_bot_plan` | `fn (mut bot: WalkBot, grid: NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> bool` reached |
+| `walk_bot_step` | `fn (mut bot: WalkBot, x: f32, z: f32) -> WalkStep` |
+| `walk_dir_vector` | `fn (input: u32) -> (f32, f32)` normalized direction |
+| `walk_apply_input` | `fn (world: CollisionWorld, x: f32, z: f32, input: u32, speed: f32, radius: f32) -> (f32, f32)` |
+| `walk_bot_advance` | `fn (mut bot: WalkBot, world: CollisionWorld, x: f32, z: f32, speed: f32) -> (f32, f32, WalkStep)` |
+
+```
+let bot = walk_bot_new(radius)
+let reached = walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
+while !done && !stuck {
+    let adv = walk_bot_advance(mut bot, world, x, z, speed)
+    x = adv.0
+    z = adv.1
+    replay_push(mut log, adv.2.input)
+    done = adv.2.done
+    stuck = adv.2.stuck
+}
+```
+
+`stuck` is sticky. A wall that appears after planning (grid and world
+disagree) makes the bot push, stop progressing, and report stuck: the log
+up to that tick is the replay that shows the problem.
+
+
 

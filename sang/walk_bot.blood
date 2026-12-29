@@ -1,0 +1,171 @@
+/// SANG — traversal bot: walks a CollisionWorld along the deterministic
+/// navgrid A* path, one quantized input word per tick, so a level can be
+/// proven playable by a bot and the proof replayed from the log alone.
+/// Pure CPU, no GPU, no clock.
+namespace sang
+
+// ============================================================================
+// sang::walk_bot — grid traversal bot over the XZ plane.
+//
+// The bot follows the waypoints of nav_find_path and quantizes the direction
+// to the next waypoint into one input word per tick (WALK_INPUT_* bits).
+// walk_apply_input is the single movement path shared by bot mode and replay
+// mode: a replay re-derives the exact same positions from the log alone.
+// When the bot cannot progress for WALK_STUCK_WINDOW ticks, it reports stuck:
+// the level is not proven playable, and the log up to that tick is the
+// replay that shows the problem.
+// ============================================================================
+
+/// Input word bits: one per cardinal direction on the XZ plane (N = -z,
+/// S = +z, W = -x, E = +x). Diagonals are bit combinations, 0 means idle.
+pub const WALK_INPUT_N: u32 = 1u32
+pub const WALK_INPUT_S: u32 = 2u32
+pub const WALK_INPUT_W: u32 = 4u32
+pub const WALK_INPUT_E: u32 = 8u32
+/// Ticks without progress before the bot reports stuck.
+pub const WALK_STUCK_WINDOW: u64 = 45u64
+/// Progress below this distance over the window counts as stuck (meters).
+pub const WALK_STUCK_EPS: f32 = 0.05f32
+
+/// One tick of bot decision: the input word to apply, whether the final
+/// waypoint was reached, and whether the bot is stuck.
+@derive(Copy)
+pub struct WalkStep {
+    pub input: u32
+    pub done: bool
+    pub stuck: bool
+}
+
+/// A traversal bot: the planned waypoints, the next one to reach, and the
+/// stuck-detection window. The bot radius is also the arrival distance to
+/// a waypoint.
+pub struct WalkBot {
+    priv waypoints: Vec<(f32, f32)>
+    priv next: u64
+    priv radius: f32
+    priv window_x: f32
+    priv window_z: f32
+    priv window_ticks: u64
+    priv stuck: bool
+}
+
+/// A fresh bot with the given character radius (meters).
+pub fn walk_bot_new(radius: f32) -> WalkBot {
+    WalkBot { waypoints: [], next: 0u64, radius: radius, window_x: 0.0f32, window_z: 0.0f32, window_ticks: 0u64, stuck: false }
+}
+
+/// Plans the path from (from_x, from_z) to (to_x, to_z) with the grid A*.
+/// Returns whether the target was reached; when not, the waypoints lead to
+/// the reachable cell nearest the target and the caller should report the
+/// level as not playable.
+pub fn walk_bot_plan(mut bot: WalkBot, grid: NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> bool {
+    let scratch = nav_scratch_new(grid)
+    let path = nav_find_path(grid, mut scratch, from_x, from_z, to_x, to_z)
+    let i = 0u64
+    while i < path.points.len() {
+        bot.waypoints.push(path.points[i])
+        i += 1u64
+    }
+    bot.next = 0u64
+    bot.stuck = false
+    bot.window_x = from_x
+    bot.window_z = from_z
+    bot.window_ticks = 0u64
+    path.reached
+}
+
+priv fn walk_dir_bits(dx: f32, dz: f32) -> u32 {
+    let bits = 0u32
+    if dz < 0.0f32 {
+        bits = bits | WALK_INPUT_N
+    }
+    if dz > 0.0f32 {
+        bits = bits | WALK_INPUT_S
+    }
+    if dx < 0.0f32 {
+        bits = bits | WALK_INPUT_W
+    }
+    if dx > 0.0f32 {
+        bits = bits | WALK_INPUT_E
+    }
+    bits
+}
+
+/// Decides one tick from the current position: the input word toward the
+/// next waypoint, done when every waypoint is within the bot radius, stuck
+/// once the position has not progressed over WALK_STUCK_WINDOW ticks
+/// (sticky: once stuck, the bot stays stuck).
+pub fn walk_bot_step(mut bot: WalkBot, x: f32, z: f32) -> WalkStep {
+    if bot.stuck {
+        return WalkStep { input: 0u32, done: false, stuck: true }
+    }
+    while bot.next < bot.waypoints.len() {
+        let target = bot.waypoints[bot.next]
+        let dx = target.0 - x
+        let dz = target.1 - z
+        if dx * dx + dz * dz > bot.radius * bot.radius {
+            break
+        }
+        bot.next += 1u64
+    }
+    if bot.next >= bot.waypoints.len() {
+        return WalkStep { input: 0u32, done: true, stuck: false }
+    }
+    let target = bot.waypoints[bot.next]
+    let input = walk_dir_bits(target.0 - x, target.1 - z)
+    bot.window_ticks += 1u64
+    if bot.window_ticks >= WALK_STUCK_WINDOW {
+        let moved_x = x - bot.window_x
+        let moved_z = z - bot.window_z
+        if moved_x * moved_x + moved_z * moved_z < WALK_STUCK_EPS * WALK_STUCK_EPS {
+            bot.stuck = true
+            return WalkStep { input: 0u32, done: false, stuck: true }
+        }
+        bot.window_x = x
+        bot.window_z = z
+        bot.window_ticks = 0u64
+    }
+    WalkStep { input: input, done: false, stuck: false }
+}
+
+/// The normalized direction of an input word; diagonals are normalized by
+/// 1/sqrt(2) (0.7071068). Opposite bits cancel; 0 gives (0, 0).
+pub fn walk_dir_vector(input: u32) -> (f32, f32) {
+    let dx = 0.0f32
+    let dz = 0.0f32
+    if input & WALK_INPUT_E != 0u32 {
+        dx += 1.0f32
+    }
+    if input & WALK_INPUT_W != 0u32 {
+        dx -= 1.0f32
+    }
+    if input & WALK_INPUT_S != 0u32 {
+        dz += 1.0f32
+    }
+    if input & WALK_INPUT_N != 0u32 {
+        dz -= 1.0f32
+    }
+    if dx != 0.0f32 && dz != 0.0f32 {
+        let inv = 0.7071068f32
+        return (dx * inv, dz * inv)
+    }
+    (dx, dz)
+}
+
+/// Applies one tick of movement for an input word: move_circle by
+/// direction * speed * FIXED_DT against the simulation layer. The single
+/// movement path shared by bot mode and replay mode.
+pub fn walk_apply_input(world: CollisionWorld, x: f32, z: f32, input: u32, speed: f32, radius: f32) -> (f32, f32) {
+    let dir = walk_dir_vector(input)
+    let step = speed * FIXED_DT
+    let moved = move_circle(world, x, z, dir.0 * step, dir.1 * step, radius)
+    (moved.0, moved.1)
+}
+
+/// One full bot tick: decide the input from (x, z), apply the movement,
+/// and answer the new position with the step decision.
+pub fn walk_bot_advance(mut bot: WalkBot, world: CollisionWorld, x: f32, z: f32, speed: f32) -> (f32, f32, WalkStep) {
+    let step = walk_bot_step(mut bot, x, z)
+    let moved = walk_apply_input(world, x, z, step.input, speed, bot.radius)
+    (moved.0, moved.1, step)
+}

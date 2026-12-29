@@ -74,7 +74,7 @@ they run anywhere the simulation runs.
   character with `move_circle` by speed x FIXED_DT — the single movement path
   shared by bot mode and replay mode, so a replay re-derives the exact same
   positions from the log alone.
-- `WalkBot` + `walk_bot_new(grid, radius)` + `walk_bot_plan(bot, from, to)`
+- `WalkBot` + `walk_bot_new(radius)` + `walk_bot_plan(bot, grid, from, to)`
   (nav_find_path; returns reached) + `walk_bot_step(bot, x, z) -> WalkStep`
   ({ input, done, stuck }). The bot quantizes the direction to the next
   waypoint into the input bits; `stuck` is sticky once the position has not
