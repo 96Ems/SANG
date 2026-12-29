@@ -1,0 +1,327 @@
+namespace sang
+
+// Tests of the pure water module (gpu_water.blood): math mirrors, zone
+// validation, and the reproducible, cyclic texture generators.
+
+priv fn water_byte_delta(m: Vec<u8>, a: u64, b: u64) -> u32 {
+    let d = 0u32
+    let k = 0u64
+    while k < 3u64 {
+        let x = m[a + k].to_u32()
+        let y = m[b + k].to_u32()
+        let dd = if x > y { x - y } else { y - x }
+        if dd > d { d = dd }
+        k += 1u64
+    }
+    d
+}
+
+test "water: fresnel is Schlick, bounded and monotonic" {
+    assert water_fresnel(1.0f32, 0.02f32) == 0.02f32
+    assert std.f32.abs(water_fresnel(0.0f32, 0.02f32) - 1.0f32) < 0.0001f32
+    let mid = water_fresnel(0.5f32, 0.02f32)
+    assert mid > 0.02f32 && mid < 1.0f32
+    assert water_fresnel(0.8f32, 0.02f32) < water_fresnel(0.2f32, 0.02f32)
+    assert water_fresnel(2.0f32, 0.02f32) == 0.02f32
+    assert std.f32.abs(water_fresnel(-1.0f32, 0.02f32) - 1.0f32) < 0.0001f32
+}
+
+test "water: depth mix is 0 at the shore, 1 when deep" {
+    assert water_depth_mix(0.0f32, 2.0f32) == 0.0f32
+    assert water_depth_mix(2.0f32, 2.0f32) == 1.0f32
+    assert water_depth_mix(5.0f32, 2.0f32) == 1.0f32
+    assert std.f32.abs(water_depth_mix(1.0f32, 2.0f32) - 0.5f32) < 0.0001f32
+    assert water_depth_mix(1.0f32, 0.0f32) == 1.0f32
+    assert water_depth_mix(0.0f32, -1.0f32) == 1.0f32
+}
+
+test "water: foam fades with thickness inside the band" {
+    assert water_foam_factor(0.0f32, 0.5f32, 0.5f32) > 0.9f32
+    assert water_foam_factor(0.5f32, 0.5f32, 0.5f32) == 0.0f32
+    assert water_foam_factor(1.0f32, 0.5f32, 0.5f32) == 0.0f32
+    assert water_foam_factor(0.1f32, 0.0f32, 0.5f32) == 0.0f32
+    assert water_foam_factor(0.1f32, 0.5f32, 1.0f32) > water_foam_factor(0.1f32, 0.5f32, 0.0f32)
+}
+
+test "water: zone validation accepts defaults and rejects bad values" {
+    assert water_zone_valid(WaterZone { level: 0.5f32 })
+    assert water_zone_valid(WaterZone { shape: WATER_SHAPE_DISC, x0: 1.0f32, z0: 2.0f32, x1: 3.0f32 })
+    assert !water_zone_valid(WaterZone { deep_distance: 0.0f32 })
+    assert !water_zone_valid(WaterZone { wave_scale: 0.0f32 })
+    assert !water_zone_valid(WaterZone { foam_width: -0.1f32 })
+    assert !water_zone_valid(WaterZone { wave_strength: 3.0f32 })
+    assert !water_zone_valid(WaterZone { swell_strength: -0.1f32 })
+    assert !water_zone_valid(WaterZone { swell_x: 0.0f32, swell_z: 0.0f32, swell_strength: 1.0f32 })
+    assert !water_zone_valid(WaterZone { reflection: 1.5f32 })
+    assert !water_zone_valid(WaterZone { refraction: -0.1f32 })
+    assert !water_zone_valid(WaterZone { shape: 7u32 })
+    assert !water_zone_valid(WaterZone { mode: 9u32 })
+    assert !water_zone_valid(WaterZone { x1: -20.0f32 })
+    assert !water_zone_valid(WaterZone { shape: WATER_SHAPE_DISC, x1: 0.0f32 })
+}
+
+test "water: height and normals are cyclic in space and phase" {
+    let e = 1.0f32 / 64.0f32
+    let u = 0.37f32
+    let v = 0.61f32
+    let h0 = water_height(u, v, 0.25f32, 11u32)
+    assert std.f32.abs(h0 - water_height(u + 1.0f32, v, 0.25f32, 11u32)) < 0.001f32
+    assert std.f32.abs(h0 - water_height(u, v + 1.0f32, 0.25f32, 11u32)) < 0.001f32
+    assert std.f32.abs(h0 - water_height(u, v, 1.25f32, 11u32)) < 0.001f32
+    let n0 = water_normal_at(u, v, 0.0f32, 11u32, 0.05f32, e)
+    let n1 = water_normal_at(u, v, 1.0f32, 11u32, 0.05f32, e)
+    assert std.f32.abs(n0.0 - n1.0) < 0.001f32
+    assert std.f32.abs(n0.1 - n1.1) < 0.001f32
+    assert std.f32.abs(n0.2 - n1.2) < 0.001f32
+}
+
+test "water: normal map is reproducible and encodes unit normals" {
+    let size = 64u64
+    let a = water_normal_map(size, 7u32, 0.05f32)
+    let b = water_normal_map(size, 7u32, 0.05f32)
+    assert a.len() == size * size * 4u64
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+    let c = water_normal_map(size, 8u32, 0.05f32)
+    let diff = 0u64
+    let k = 0u64
+    while k < a.len() {
+        if a[k] != c[k] { diff += 1u64 }
+        k += 1u64
+    }
+    assert diff > a.len() / 2u64
+    let t = 0u64
+    while t < size * size {
+        let r = a[t * 4u64].to_u32().to_f32() / 255.0f32 * 2.0f32 - 1.0f32
+        let g = a[t * 4u64 + 1u64].to_u32().to_f32() / 255.0f32 * 2.0f32 - 1.0f32
+        let bl = a[t * 4u64 + 2u64].to_u32().to_f32() / 255.0f32 * 2.0f32 - 1.0f32
+        assert a[t * 4u64 + 3u64] == 255u8
+        assert g > 0.0f32
+        let len = std.f32.sqrt(r * r + g * g + bl * bl)
+        assert std.f32.abs(len - 1.0f32) < 0.02f32
+        t += 1u64
+    }
+}
+
+test "water: normal map tiles across both seams" {
+    let size = 64u64
+    let m = water_normal_map(size, 3u32, 0.05f32)
+    let interior = 0u32
+    let seam = 0u32
+    let j = 0u64
+    while j < size {
+        let i = 0u64
+        while i + 1u64 < size {
+            let d = water_byte_delta(m, (j * size + i) * 4u64, (j * size + i + 1u64) * 4u64)
+            if d > interior { interior = d }
+            i += 1u64
+        }
+        let dh = water_byte_delta(m, (j * size + size - 1u64) * 4u64, (j * size) * 4u64)
+        if dh > seam { seam = dh }
+        j += 1u64
+    }
+    let i2 = 0u64
+    while i2 < size {
+        let j2 = 0u64
+        while j2 + 1u64 < size {
+            let d = water_byte_delta(m, (j2 * size + i2) * 4u64, ((j2 + 1u64) * size + i2) * 4u64)
+            if d > interior { interior = d }
+            j2 += 1u64
+        }
+        let dv = water_byte_delta(m, ((size - 1u64) * size + i2) * 4u64, i2 * 4u64)
+        if dv > seam { seam = dv }
+        i2 += 1u64
+    }
+    assert seam <= interior * 2u32 + 8u32
+}
+
+test "water: flipbook is reproducible, cyclic and consistent with the map" {
+    let frames = 8u64
+    let size = 32u64
+    let fb = water_flipbook(frames, size, 5u32, 0.05f32)
+    let fb2 = water_flipbook(frames, size, 5u32, 0.05f32)
+    assert fb.len() == frames * size * size * 4u64
+    let i = 0u64
+    while i < fb.len() {
+        assert fb[i] == fb2[i]
+        i += 1u64
+    }
+    let m = water_normal_map(size, 5u32, 0.05f32)
+    let k = 0u64
+    while k < m.len() {
+        assert fb[k] == m[k]
+        k += 1u64
+    }
+    let fb4 = water_flipbook(4u64, size, 5u32, 0.05f32)
+    let f2 = 2u64 * size * size * 4u64
+    let f1 = 1u64 * size * size * 4u64
+    let q = 0u64
+    while q < size * size * 4u64 {
+        assert fb[f2 + q] == fb4[f1 + q]
+        q += 1u64
+    }
+    let d = 0u64
+    let r = 0u64
+    while r < size * size * 4u64 {
+        if fb[r] != fb[size * size * 4u64 + r] { d += 1u64 }
+        r += 1u64
+    }
+    assert d > size * size
+}
+
+test "water: flow map is reproducible, unit directions, tileable" {
+    let size = 32u64
+    let a = water_flow_map(size, 9u32, 0.5f32)
+    let b = water_flow_map(size, 9u32, 0.5f32)
+    assert a.len() == size * size * 4u64
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+    let t = 0u64
+    while t < size * size {
+        let dx = a[t * 4u64].to_u32().to_f32() / 255.0f32 * 2.0f32 - 1.0f32
+        let dz = a[t * 4u64 + 1u64].to_u32().to_f32() / 255.0f32 * 2.0f32 - 1.0f32
+        let sp = a[t * 4u64 + 2u64].to_u32().to_f32() / 255.0f32
+        assert a[t * 4u64 + 3u64] == 255u8
+        let len = std.f32.sqrt(dx * dx + dz * dz)
+        assert std.f32.abs(len - 1.0f32) < 0.02f32
+        assert sp >= 0.0f32 && sp <= 1.0f32
+        t += 1u64
+    }
+    let interior = 0u32
+    let seam = 0u32
+    let j = 0u64
+    while j < size {
+        let i2 = 0u64
+        while i2 + 1u64 < size {
+            let d = water_byte_delta(a, (j * size + i2) * 4u64, (j * size + i2 + 1u64) * 4u64)
+            if d > interior { interior = d }
+            i2 += 1u64
+        }
+        let dh = water_byte_delta(a, (j * size + size - 1u64) * 4u64, (j * size) * 4u64)
+        if dh > seam { seam = dh }
+        j += 1u64
+    }
+    assert seam <= interior * 2u32 + 8u32
+}
+
+/// FNV-1a 32 over a whole buffer, computed in u64 with a mask so no
+/// product can overflow. Used to pin generator output byte for byte.
+priv fn water_pin_fnv(m: Vec<u8>) -> u32 {
+    let h = 2166136261u64
+    let i = 0u64
+    while i < m.len() {
+        h = ((h ^ m[i].to_u64()) * 16777619u64) & 0xFFFFFFFFu64
+        i += 1u64
+    }
+    h.to_u32()
+}
+
+test "water: normal map bytes are pinned" {
+    // FNV-1a 32 pinned on 2026-12-29 (Blood 0.0.25, release, reference
+    // machine). Regenerate deliberately when the generator changes.
+    let m = water_normal_map(16u64, 1u32, 0.05f32)
+    assert water_pin_fnv(m) == 947271782u32
+}
+
+test "water: flow map bytes are pinned" {
+    let f = water_flow_map(8u64, 2u32, 0.5f32)
+    assert water_pin_fnv(f) == 155659298u32
+}
+
+test "water: flipbook bytes are pinned" {
+    let fb = water_flipbook(4u64, 8u64, 3u32, 0.05f32)
+    assert water_pin_fnv(fb) == 3518823368u32
+}
+
+test "water: zone packing matches the uniform layout" {
+    let z = WaterZone { shape: WATER_SHAPE_DISC, x0: 1.0f32, z0: 2.0f32, x1: 3.0f32, level: 0.5f32, wave_scale: 0.4f32, swell_x: 0.6f32, swell_z: 0.8f32, swell_strength: 0.7f32, mode: WATER_MODE_FLIPBOOK }
+    let out: [f32; 32] = [0.0f32; 32]
+    water_pack_zone(z, mut out, 0u64)
+    assert out[0] == 1.0f32
+    assert out[1] == 1.0f32 && out[2] == 2.0f32 && out[3] == 3.0f32
+    assert out[4] == 10.0f32
+    assert out[5] == 0.5f32
+    assert out[6] == 2.0f32
+    assert out[11] == 0.4f32
+    assert out[24] == 1.0f32
+    assert out[25] == 0.6f32 && out[26] == 0.8f32 && out[27] == 0.7f32
+    assert out[28] == 0.38f32
+    let no_current = WaterZone { current_gain: 0.0f32, ..z }
+    let out_zero: [f32; 32] = [0.0f32; 32]
+    water_pack_zone(no_current, mut out_zero, 0u64)
+    assert water_zone_valid(no_current)
+    assert out_zero[28] == 0.0f32
+    let base = 16u64
+    let out2: [f32; 48] = [0.0f32; 48]
+    water_pack_zone(z, mut out2, base)
+    assert out2[base] == 1.0f32 && out2[base + 5u64] == 0.5f32
+}
+
+test "water: quality presets are open and validated" {
+    let stylized = WaterQuality.stylized()
+    let realistic = WaterQuality.realistic()
+    assert stylized.style == .Stylized
+    assert realistic.style == .Realistic
+    assert !stylized.planar.enabled && realistic.planar.enabled
+    assert water_quality_valid(stylized)
+    assert water_quality_valid(realistic)
+    let custom = WaterQuality { foam_irregularity: 0.9f32, ..realistic }
+    assert custom.foam_irregularity == 0.9f32
+    assert custom.planar.enabled
+    assert !water_quality_valid(WaterQuality { planar: WaterPlanarSettings { scale: 0.0f32 }, ..realistic })
+    assert !water_quality_valid(WaterQuality { gerstner_grid: 2u64, ..realistic })
+    assert !water_quality_valid(WaterQuality { absorption: 5.0f32, ..realistic })
+}
+
+test "water: quality packing round-trips every open parameter" {
+    let q = WaterQuality.realistic()
+    let packed: [f32; 28] = [0.0f32; 28]
+    water_pack_quality(q, mut packed, 0u64)
+    let got = water_unpack_quality(packed)
+    assert got.style == .Realistic
+    assert got.planar.enabled && got.planar.include_merged
+    assert got.planar.max_instances == 96u64
+    assert got.planar.scale == 0.5f32
+    assert got.planar.clip_depth == 100.0f32
+    assert got.planar.distortion == 0.10f32
+    assert got.refraction_clip
+    assert got.gerstner_grid == 24u64
+    assert got.flow_two_phase
+    assert std.f32.abs(got.gerstner.amplitude - 0.35f32) < 0.00001f32
+    assert std.f32.abs(got.gerstner.wavelength - 12.0f32) < 0.00001f32
+    assert std.f32.abs(got.flow_phase_speed - 0.35f32) < 0.00001f32
+    assert std.f32.abs(got.foam_irregularity - 0.65f32) < 0.00001f32
+    assert std.f32.abs(got.absorption - 1.35f32) < 0.00001f32
+    assert got.reflection_gain == 1.0f32
+    assert got.specular_gain == 1.0f32
+    assert got.foam_gain == 0.70f32
+    assert got.refraction_gain == 1.0f32
+    assert got.emissive_gain == 2.0f32
+}
+
+test "water: gerstner displaces volume and has an analytic normal" {
+    let wave = GerstnerWave { amplitude: 0.5f32, wavelength: 8.0f32, speed: 0.0f32, steepness: 0.5f32 }
+    let p = math.Vec3.new(0.37f32, -0.2f32, 0.61f32)
+    let d = water_gerstner(p, wave, 0.0f32)
+    assert std.f32.abs(d.y - p.y) > 0.0001f32
+    assert std.f32.abs(d.x - p.x) + std.f32.abs(d.z - p.z) > 0.0001f32
+    let n = water_gerstner_normal(p, wave, 0.0f32)
+    assert n.y > 0.0f32
+    assert std.f32.abs(n.length() - 1.0f32) < 0.0001f32
+    let flat = water_gerstner(p, GerstnerWave {}, 0.0f32)
+    assert flat.x == p.x && flat.y == p.y && flat.z == p.z
+    let flat_n = water_gerstner_normal(p, GerstnerWave {}, 0.0f32)
+    assert flat_n.x == 0.0f32 && flat_n.y == 1.0f32 && flat_n.z == 0.0f32
+    let dl = std.f32.sqrt(wave.direction_x * wave.direction_x + wave.direction_z * wave.direction_z)
+    let p2 = math.Vec3.new(p.x + wave.direction_x / dl * wave.wavelength, p.y, p.z + wave.direction_z / dl * wave.wavelength)
+    let n2 = water_gerstner_normal(p2, wave, 0.0f32)
+    assert std.f32.abs(n.x - n2.x) < 0.0001f32
+    assert std.f32.abs(n.y - n2.y) < 0.0001f32
+    assert std.f32.abs(n.z - n2.z) < 0.0001f32
+}
