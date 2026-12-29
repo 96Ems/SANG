@@ -16,7 +16,10 @@ table (for example `sang.collision` in `sang/collision/`).
 | Core input (package `sang.core.input`) | [input.md](input.md) | Pure `InputEvent`, actions, keys, mouse state, gamepad state/dead zones and interaction helpers; host adapters stay in `sang` |
 | Assets glTF (package `sang.assets.gltf`) | [assets.md](assets.md) | Pure glTF 2.0/GLB parser, clips, poses, CPU skinning, materials with math.Vec4 colours, image/texture resolution, glb_dress; no UI/GPU |
 | Assets textures (package `sang.assets.textures`) | [assets.md](assets.md), [normal-maps.md](normal-maps.md) | PNG/JPEG decode and mipmaps, linear normal-map chains, Toksvig roughness, tangent frames; deps image + math |
-| Assets audio (package `sang.assets.audio`) | [audio.md](audio.md) | AudioClip, AUDIO_SAMPLE_RATE, WAV decoding, Ogg Vorbis streaming with OggHost FFI |
+| Core platform API (package `sang.core.platform_api`) | [audio.md](audio.md) | Pure host contracts AudioHost and OggHost; `caps: []`, no FFI |
+| Assets audio (package `sang.assets.audio`) | [audio.md](audio.md) | AudioClip, AUDIO_SAMPLE_RATE, WAV decoding, Ogg Vorbis wrapper over the OggHost contract |
+| Audio core/procedural/spatial (packages `sang.audio.core`, `sang.audio.procedural`, `sang.audio.spatial`) | [audio.md](audio.md) | Pure mixer, offline engine, reverb, synthesis and WAV encoding, spatial occlusion |
+| Audio host (package `sang.platform.audio`) | [audio.md](audio.md) | FFI C host ALSA/WASAPI/null, Ogg decoder, layers AudioHostLive and OggHostLive |
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, engine demo state, fixed clock, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
@@ -37,7 +40,7 @@ table (for example `sang.collision` in `sang/collision/`).
 | GPU Effects | [gpu-effects.md](gpu-effects.md) | Bloom, environment, post-processing, transparent FX, textures |
 | Water | [water.md](water.md) | Opt-in screen-space water zones: depth color, refraction, continuous shore foam, two-scale waves, directional swell, current streaks, env/neon/sun reflections and 1440p GPU benchmark |
 | Normal Maps | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map textures (renormalized mips, Toksvig alpha), TBN transform |
-| Audio | [audio.md](audio.md) | Procedural audio, mixer, WAV decoding, adaptive buffer |
+| Audio | [audio.md](audio.md) | Procedural audio, mixer, spatial audio, adaptive buffer, WAV/Ogg decoding |
 | Profiling | [cpu-scope.md](cpu-scope.md) | Per-system CPU scopes, P50/P95/P99 and worst frame, CSV export |
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
 | Scene | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, runtime plans, resource loading |

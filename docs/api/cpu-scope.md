@@ -31,9 +31,11 @@ path.
 | 48..63 | workers (std.tasks)                                      |
 
 The ranges only avoid cache-line contention; atomics make any assignment safe.
-The audio thread is already instrumented (audio_host.c wraps each mixed block,
-audio_alsa.c wraps the device write), so audio cost appears in the same report
-as main-thread systems.
+The audio thread is already instrumented (`sang/platform/audio/audio_host.c`
+wraps each mixed block, `audio_alsa.c` wraps the device write), so audio cost
+appears in the same report as main-thread systems. The C registry currently
+lives in `sang/platform/audio/cpu_scope.c/.h` until the V1.8 profiler
+extraction.
 
 ## Using it from a game
 

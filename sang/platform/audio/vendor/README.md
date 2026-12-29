@@ -2,7 +2,7 @@
 
 Official Xiph.Org Foundation releases, downloaded from downloads.xiph.org and
 pinned by SHA-256. Linux keeps its system libogg/libvorbis/libvorbisfile
-(sang/package.blood linux Link); only the Windows Link compiles these sources
+(sang/platform/audio/package.blood linux Link); only the Windows Link compiles these sources
 (see the windows Link c_sources), because the CI runner provides no system
 vorbis headers.
 

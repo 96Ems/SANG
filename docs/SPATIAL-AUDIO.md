@@ -1,8 +1,9 @@
 # Spatial audio
 
 Design and state of spatial audio in SANG (2026-12-28). Everything here is
-engine code in package sang; the game (Directive) plugs in through the public
-API described at the end. Real-time rules: no allocation, no lock, no wait in
+pure engine code in packages `sang.audio.core`, `sang.audio.spatial` and
+`sang.audio.procedural`; the game (Directive) plugs in through the public API
+described at the end. The FFI host lives in `sang.platform.audio`. Real-time rules: no allocation, no lock, no wait in
 the audio thread — the game talks through the SPSC event queue and atomic IO
 fields only. Same input gives the same output (deterministic, tested offline).
 Linux and Windows share all of this code; only the device backend differs
@@ -19,7 +20,8 @@ Linux and Windows share all of this code; only the device backend differs
   computed by the game (AudioHost.play, loop_set).
 - Voices: priority stealing, throttle 3/60 ms, 6 voices per clip ceiling,
   5 ms release tails and 40 ms fades — stop and steal without click (tested
-  in audio_tests.blood). This covers the voice-limit-by-priority requirement.
+  in `audio_tests.blood` in `sang.audio.procedural`). This covers the
+  voice-limit-by-priority requirement.
 - Buses: per-bus volume smoothed over 50 ms. Automatic ducking already
   exists: audio_engine_set_duck (music to 35 %, 120 ms ramp) and the speech
   sidechain in the real-time path (music 0.42, ambience 0.55, 200 ms attack,
@@ -43,7 +45,7 @@ Linux and Windows share all of this code; only the device backend differs
   1.5 kHz, a thick wall or two walls (heavy = 1) near -12 dB.
   audio_occlusion_gain / audio_occlusion_lp are the default-tuning variants
   and audio_engine_set_occl_tuning changes profile and transition. Measured
-  per band on broadband noise in audio_spatial_tests.blood.
+  per band on broadband noise in `sang.audio.spatial` `audio_spatial_tests.blood`.
 - Offline API: AudioEngine.play_at_occluded(clip, x, z, gain, priority, open),
   AudioEngine.play_ex_lp(...) and AudioEngine.set_loop_ex(handle, gain, pan,
   active, open) for continuous sources. Real-time API: AudioHost.play_occluded
@@ -93,12 +95,12 @@ Linux and Windows share all of this code; only the device backend differs
   (unit test + SHA-256 of the demo WAVs). The tail is cut to exact zero
   below a 1e-7 block peak and every line write is flushed below 1e-20 (no
   denormals); the limiter still bounds the sum (no saturation).
-- Cost: measured in audio_reverb_tests.blood - 32 voices + hangar reverb
+- Cost: measured in `sang.audio.core` `audio_reverb_tests.blood` - 32 voices + hangar reverb
   stays under 10 % of the 10.67 ms block deadline (mix_us_worst < 1067 us,
   no block over deadline).
 
 ## Measurement (implemented)
-- audio_host.c times every block around sang_audio_rt_block with the
+- `sang/platform/audio/audio_host.c` times every block around `sang_audio_rt_block` with the
   monotonic clock (sang_cpu_scope_now_ns, always on): last and worst mix cost
   in microseconds, and a count of blocks that exceeded their deadline
   (512 frames at 48 kHz = 10.67 ms), published as atomics. Exposed as
@@ -120,18 +122,21 @@ Linux and Windows share all of this code; only the device backend differs
   ./out/spatial.
 
 ## Tests
-- audio_reverb_tests.blood (10 tests): tail length per preset with decaying
-  energy and exact final silence; bit-identical re-render; fade back to dry
-  bit-identical to always-dry; click-free place fades retargeted mid-fade;
-  real-time cost under 10 % of the deadline with 32 voices; real-time tail
-  through the C host; no denormals and no saturation.
-- audio_spatial_tests.blood (11 tests): mapping bounds and monotonicity;
-  walled vs open level with no invalid sample and no saturation; click-free
-  wall slam on a loop; bus lowpass muffle and reopen; ray occlusion against
-  a wall and tracker determinism (a full tracker refuses explicitly);
-  bit-identical re-render and generated WAV header; real-time null device:
-  play_occluded level difference through the C event path, mix cost
-  readback, no deadline overrun, loop_set_occluded post/steer/release.
+- `sang.audio.core` `audio_reverb_tests.blood` (8 offline tests): tail length
+  per preset with decaying energy and exact final silence; bit-identical
+  re-render; fade back to dry bit-identical to always-dry; click-free place
+  fades retargeted mid-fade; no denormals and no saturation.
+- `sang.platform.audio` `audio_reverb_host_tests.blood` (2 tests): real-time
+  cost under 10 % of the deadline with 32 voices; real-time tail through the
+  C host.
+- `sang.audio.spatial` `audio_spatial_tests.blood` (10 tests): mapping bounds
+  and monotonicity; walled vs open level with no invalid sample and no
+  saturation; click-free wall slam on a loop; bus lowpass muffle and reopen;
+  ray occlusion against a wall and tracker determinism (a full tracker
+  refuses explicitly); bit-identical re-render and generated WAV header.
+- `sang.platform.audio` `audio_spatial_host_tests.blood` (1 test): real-time
+  null device play_occluded level difference through the C event path, mix
+  cost readback, no deadline overrun, loop_set_occluded post/steer/release.
 
 ## Limits (not in this mission)
 - Exact bus-sum filter (see Bus filter note above).

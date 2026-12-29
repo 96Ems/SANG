@@ -1,12 +1,30 @@
 # Audio
 
-Procedural audio, 32-voice mixer, real-time audio device, and WAV
-decoding.
+Procedural audio, 32-voice mixer, shared place reverb, spatial occlusion,
+real-time audio device, and WAV/Ogg decoding.
 
-## Procedural audio, 32-voice mixer and device — `audio.blood`, `audio_mix.blood`, `audio_rt.blood`
+Since V1.4 the audio code is split into pure packages `sang.audio.core`
+(`sang/audio/core/`), `sang.audio.procedural` (`sang/audio/procedural/`) and
+`sang.audio.spatial` (`sang/audio/spatial/`); the host contracts `AudioHost`
+and `OggHost` live in the pure package `sang.core.platform_api`
+(`sang/core/platform_api/`), and the FFI implementation lives in
+`sang.platform.audio` (`sang/platform/audio/`: C files, layers
+`AudioHostLive` and `OggHostLive`). No `sang.audio.*` package depends on
+`sang.platform.audio`.
 
-Package `sang`, namespace `sang`. One mixer, `AudioMix` (`audio_mix.blood`):
-fixed size, no allocation. Two callers:
+## Procedural audio — package `sang.audio.procedural` (`procedural.blood`)
+
+Pure CPU package (`sang/audio/procedural/`, `caps: []`, deps `sang.audio.core`
+and `sang.assets.audio`): `AudioWave`, `AudioTone`, `audio_render_tone`,
+`audio_mix_into`, `audio_reverb_mono`, `audio_loop_wrap`, `audio_wav_bytes`
+and `audio_write_wav`. The deterministic noise helper `mix_random` lives in
+`sang.audio.core`.
+
+## Mixer, offline engine and real-time side — package `sang.audio.core` (`audio.blood`, `audio_mix.blood`, `audio_rt.blood`, `audio_reverb.blood`)
+
+Package `sang.audio.core` (`sang/audio/core/`, `caps: []`, deps
+`sang.assets.audio` and `sang.core.platform_api`). One mixer, `AudioMix`
+(`audio_mix.blood`): fixed size, no allocation. Two callers:
 
 - `AudioEngine` (`audio.blood`, table below) mixes in the calling thread via
   `AudioEngine.render`: dumps (`--audio-dump`) and tests, deterministic,
@@ -18,8 +36,9 @@ fixed size, no allocation. Two callers:
   handles the events, mixes voices, music and speech, and applies
   bus/duck/master/limiter.
 
-C keeps the rings and their atomics, the memory of the clips
-(`audio_host.c`, portable) and the device with its thread (`audio_alsa.c`).
+`sang.platform.audio` keeps the C side under `sang/platform/audio/`: the
+rings and their atomics, the memory of the clips (`audio_host.c`, portable)
+and the device with its thread (`audio_alsa.c`, `audio_device_wasapi.c`).
 `audio_device.h` is the line between the two: another system brings one file
 that opens an output, pulls blocks and reports what it wrote.
 
@@ -38,6 +57,7 @@ shot latency = event handling (<= 1 block, ~1 ms measured) + ALSA buffer
 | `audio_reverb_mono(samples, wet, feedback, delay_ms) -> Vec<f32>` | short deterministic reverb (two combs) |
 | `audio_loop_wrap(samples, fade_frames) -> Vec<f32>` | click-free loop by end->start crossfade |
 | `audio_limit(x) -> f32` | soft limiter: transparent below 0.66, asymptote < 0.82 (sample peak < -1.7 dBFS, true peak < -1 dBTP), NaN -> 0 |
+| `mix_random(state) -> (u64, f32)` | deterministic noise: next state and value in [0, 1) (`sang.audio.core`) |
 | `AudioClip` | `{ samples: Vec<f32>, looped: bool }` |
 | `AudioEngine` | `mix: AudioMix` (32 voices, master, 4 buses, ducking, throttling, per-clip voice ceiling, variation) + clips + XZ listener; `audio_engine_new()`, `time_frames()` |
 | `AudioEngine.add_clip(move clip) -> u64` | stable identifier 0..n-1; `clip_count()` |
@@ -51,7 +71,7 @@ shot latency = event handling (<= 1 block, ~1 ms measured) + ALSA buffer
 | `AudioEngine.start_loop(...)` / `set_loop(handle, gain, pan, active)` / `stop_all()` | ambience/engine loops without throttling, 10 ms entry fade, stop by 40 ms gain ramp; `active_voices()`, `voice_at(handle)` |
 | `AudioEngine.render(mut e, frames, music: [f32]) -> Vec<f32>` | interleaved stereo block (frames x 2): voices (voice x gain x bus), external music x bus x duck, master, final limiter; all gain/pan/bus/master/duck ramps are per-sample smoothed, stolen/stopped voices in 5 ms release tail; `music` same format, empty allowed |
 | `audio_wav_bytes(left, right) -> Vec<u8>` | stereo 48 kHz PCM16 WAV encoder; `audio_write_wav(path, left, right)` writes the file (`needs { std.sys.Fs }`) |
-| `AudioHost` | `pub extern service` (`sang_audio_*` symbols): real-time service of the dedicated audio thread — functions detailed in the contract below |
+| `AudioHost` | `pub service` in `sang.core.platform_api`, implemented by layer `sang.platform.audio.AudioHostLive` over extern service `AudioHostC` (`sang_audio_*` symbols in `sang/platform/audio/package.blood`): real-time service of the dedicated audio thread — functions detailed in the contract below |
 
 **`AudioHost` service (real-time)**: `open()` opens ALSA `default` and
 initializes the mixer without starting the thread (0 if no device);
@@ -100,8 +120,11 @@ block without music -> `music_gaps`, pre-limiter sample above 0.82 ->
 pre-allocated clips and rings (`std.perf.heap_allocs()` checked by a test).
 Voice policies: throttling 3/60 ms, 6 voices/clip ceiling, priority
 stealing, 5 ms releases, 24/480-frame fades, +/-2.5%/+7% variation.
-Tests: `audio_tests.blood` (offline engine) and `audio_rt_tests.blood` (null
-mode through the C host, sample-by-sample comparison with the engine). **Deterministic**: each clip depends only on its parameters
+Tests: `sang.audio.procedural` (`audio_tests.blood`, 9 tests: synthesis,
+offline engine mixer and WAV bytes), `sang.audio.core` (`audio_rt_tests.blood`
+3 pure real-time tests, `audio_reverb_tests.blood` 8 offline reverb tests) and
+`sang.platform.audio` (`audio_rt_host_tests.blood`: null mode through the C
+host, sample-by-sample comparison with the engine). **Deterministic**: each clip depends only on its parameters
 and seed; the mixer does not use the simulation RNG.
 
 **Device loss and reopen**: if the output device is unplugged or fails
@@ -118,13 +141,14 @@ until the device comes back. `AudioHost.device_lost()` reports the loss,
 `reopen_attempts()` / `reopen_ok()` count the attempts. In null mode
 `notify_device_lost(now_ms)` simulates the loss and
 `test_fail_reopen(1)` forces a failed reopen (test hooks). Test:
-`audio_rt_tests.blood` ("simulated device loss").
+`audio_rt_host_tests.blood` ("simulated device loss").
 
 ## WAV PCM16 decoding — package `sang.assets.audio` (`wav.blood`)
 
 Pure package `sang.assets.audio` (folder `sang/assets/audio/`, namespace
-`sang.assets.audio`, `caps: []`, no deps except the Ogg FFI block):
-`AudioClip` and `AUDIO_SAMPLE_RATE` live here too (file `audio_clip.blood`).
+`sang.assets.audio`, `caps: []`, dep `sang.core.platform_api` contract only,
+no FFI): `AudioClip` and `AUDIO_SAMPLE_RATE` live here too (file
+`audio_clip.blood`).
 
 | API | Contract |
 |---|---|
@@ -135,9 +159,14 @@ Pure package `sang.assets.audio` (folder `sang/assets/audio/`, namespace
 Tests: `wav_tests.blood` (mono, stereo, truncated, non-PCM format, empty,
 
 
-## Ogg Vorbis streaming decoding — package `sang.assets.audio` (`ogg.blood` + `ogg_vorbis.c`)
+## Ogg Vorbis streaming decoding — package `sang.assets.audio` (`ogg.blood`) + package `sang.platform.audio` (`ogg_vorbis.c`)
 
-`OggHost` service, `ogg_*` functions and the C decoder moved to `sang.assets.audio` (with vendored libogg/libvorbis under `sang/assets/audio/vendor/`).
+`OggHost` is the decoder contract declared in `sang.core.platform_api`;
+`sang.platform.audio` provides extern service `OggHostC` (`sang_ogg_*`
+symbols) and layer `OggHostLive` over `ogg_vorbis.c` (vendored
+libogg/libvorbis under `sang/platform/audio/vendor/`). The `ogg_*` functions
+live in `sang.assets.audio` (`ogg.blood`, pure package, dep on the contract
+only).
 
 On-the-fly decoding of OGG Vorbis files (system libvorbisfile, linked via
 `package.blood`) to interleaved stereo f32 48 kHz stream. The C handle
@@ -149,7 +178,7 @@ fade (see `audio_loop_wrap`), the seam is continuous by construction.
 | Item | Signature / contract |
 |---|---|
 | `OggError` | typed errors: `Io { message }`, `Format`, `UnsupportedRate { rate }`, `UnsupportedChannels { count }`, `Empty`, `Decode { code }`; `ogg_error_code` / `ogg_error_message` |
-| `OggHost` | `pub extern service` (`sang_ogg_*` symbols): `open(data, err)`, `decode(handle, out, max_frames)`, `total_frames`, `channels`, `loops`, `error`, `close` |
+| `OggHost` | `pub service` in `sang.core.platform_api`, implemented by layer `sang.platform.audio.OggHostLive` over extern service `OggHostC` (`sang_ogg_*` symbols): `open(data, err)`, `decode(handle, out, max_frames)`, `total_frames`, `channels`, `loops`, `error`, `close` |
 | `OggStream` | `{ total_frames, channels }` + private handle; `ogg_stream_none()` neutral value |
 | `ogg_open(bytes)` | opens a stream from bytes; 48000 Hz required, 1 or 2 channels (mono duplicated L=R); typed errors, never silent mute |
 | `ogg_stream_decode(mut s, max_frames)` | decodes up to `max_frames` frames (2 floats per frame), loops at end of stream; returns an interleaved stereo `Vec<f32>` |
@@ -159,16 +188,20 @@ fade (see `audio_loop_wrap`), the seam is continuous by construction.
 
 Contract: no decoding in the real-time audio thread (called by the main
 thread, music pump); no disk reads during decoding. Tests:
-`ogg_tests.blood` (fixtures `assets/ogg/`, typed errors, determinism,
-looping, sample-level seam).
+`ogg_tests.blood` in `sang.platform.audio` (fixtures `assets/ogg/`, typed
+errors, determinism, looping, sample-level seam).
 
 
 Error codes: `OGG_ERR_FORMAT`=1, `OGG_ERR_RATE`=2, `OGG_ERR_CHANNELS`=3,
 `OGG_ERR_EMPTY`=4, `OGG_ERR_DECODE`=5, `OGG_ERR_MEMORY`=6, `OGG_ERR_IO`=7.
 
-## Spatial audio — occlusion, bus filter, place reverb, mix cost (audio_spatial.blood, audio_reverb.blood, audio_mix.blood, audio_host.c)
+## Spatial audio — occlusion, bus filter, place reverb, mix cost (sang.audio.spatial, sang.audio.core, sang.platform.audio)
 
-Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests: audio_spatial_tests.blood, audio_reverb_tests.blood.
+Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests:
+`sang.audio.spatial` (`audio_spatial_tests.blood`, 10 tests),
+`sang.audio.core` (`audio_reverb_tests.blood`, 8 offline tests),
+`sang.platform.audio` (`audio_spatial_host_tests.blood`,
+`audio_reverb_host_tests.blood`, 3 host tests).
 
 | API | Contract |
 |---|---|

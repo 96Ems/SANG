@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -64,12 +64,30 @@ cam = ortho_follow(cam, state.position)
 
 Pure asset packages live under `sang/assets/`: `sang.assets.gltf`
 (glTF/GLB parser, clips, CPU skinning, dress), `sang.assets.textures` (image
-decode, normal-map chains, tangents) and `sang.assets.audio` (WAV, Ogg Vorbis,
-`AudioClip`, `AUDIO_SAMPLE_RATE`). Consumers add
-`Dep { name: "sang.assets.gltf" }` (which depends on
-`sang.assets.textures`) or `Dep { name: "sang.assets.audio" }`. The
-`glb_upload_material_textures` GPU upload adapter, `glb_render` triangle
-submission and the GPU texture helpers remain in the `sang` package.
+decode, normal-map chains, tangents) and `sang.assets.audio` (WAV, Ogg Vorbis
+wrapper over the `OggHost` contract, `AudioClip`, `AUDIO_SAMPLE_RATE`).
+Consumers add `Dep { name: "sang.assets.gltf" }` (which depends on
+`sang.assets.textures`) or `Dep { name: "sang.assets.audio" }` (which
+depends on `sang.core.platform_api`). The `glb_upload_material_textures` GPU
+upload adapter, `glb_render` triangle submission and the GPU texture helpers
+remain in the `sang` package.
+
+## Audio packages
+
+Pure packages live under `sang/audio/`: `sang.audio.core` (`sang/audio/core/`:
+offline `AudioEngine`, 32-voice mixer, real-time `AudioRt` side, shared
+reverb), `sang.audio.procedural` (`sang/audio/procedural/`: synthesis,
+envelopes, loop wrap, buffer mixing, WAV encoding) and `sang.audio.spatial`
+(`sang/audio/spatial/`: occlusion from the collision world and fixed-size
+`AudioOccluder`). Contracts `AudioHost` and `OggHost` live in the pure
+`sang.core.platform_api` package. `sang.platform.audio` (`sang/platform/audio/`)
+owns the FFI C sources (`audio_host.c`, `audio_alsa.c`,
+`audio_device_wasapi.c`, `audio_device_none.c`, `ogg_vorbis.c`, vendored
+libogg/libvorbis) and the layers `AudioHostLive` / `OggHostLive`; no
+`sang.audio.*` package depends on it. Calls needing `AudioHost` or
+`OggHost` provide the layer in tests or `main`:
+`provide { sang.platform.audio.AudioHostLive }`,
+`provide { sang.platform.audio.OggHostLive }`.
 
 ## Loading a GLB and choosing a clip
 
@@ -414,12 +432,19 @@ let r = sang.assets.textures.normal_toksvig_roughness(0.5f32, 0.8f32)     // los
   mapped cage against the 51,234-triangle detailed mesh in HDR with shadows
   and neon light. Use `--bake-only` to regenerate only the PNG.
 
-## Procedural audio and mixer
+## Audio packages and mixer
 
-`audio.blood` provides synthesized sound effects, a 32-voice mixer with
-per-voice gain/pan/pitch, and deterministic offline rendering for tests.
-`wav.blood` decodes PCM16 WAV files. Audio output via ALSA on Linux
-(`audio_rt.blood` behind `audio_host.c` and `audio_alsa.c`).
+`sang.audio.procedural` provides synthesized sound effects, envelopes, loop
+wrap and WAV encoding; `sang.audio.core` provides the 32-voice mixer with
+per-voice gain/pan/pitch, deterministic offline rendering for tests, the
+real-time `AudioRt` side and the shared reverb; `sang.audio.spatial` provides
+occlusion against the collision world. `sang.assets.audio` decodes PCM16 WAV
+and streams Ogg Vorbis through `OggHost`. Audio output uses ALSA on Linux and
+WASAPI on Windows in `sang.platform.audio` (`audio_host.c`, `audio_alsa.c`,
+`audio_device_wasapi.c`). Tests: `sang.audio.core` (11),
+`sang.audio.procedural` (9), `sang.audio.spatial` (10),
+`sang.platform.audio` (8: host integration + Ogg), `sang.assets.audio` (11
+WAV).
 
 ## Collision package and procedural terrain
 

@@ -56,6 +56,7 @@ module documents in this directory.
 
 ## Audio Mix — audio_mix.blood
 
+- mix_random (fn)
 - AUDIO_MAX_RELEASES (const)
 - AudioVoice (struct)
 - AudioThrottle (struct)

@@ -3,14 +3,17 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 44 members (workspace.blood): the sang library itself, the
+workspace of 49 members (workspace.blood): the sang library itself, the
 pure sang.collision static-geometry package (folder sang/collision/, caps [],
 dep math), the pure asset packages sang.assets.gltf, sang.assets.textures and
 sang.assets.audio (folders under sang/assets/), the pure core packages
-sang.core.time, sang.core.serialize, sang.core.io and sang.core.input (folders
-under sang/core/), the
+sang.core.time, sang.core.serialize, sang.core.io, sang.core.input and
+sang.core.platform_api (folders under sang/core/), the
 sang.core.tasks deterministic parallel-tasks package (folder sang/core/tasks/),
-the sang.move.controller movement-controller package (folder
+the pure audio packages sang.audio.core, sang.audio.procedural and
+sang.audio.spatial (folders under sang/audio/), the sang.platform.audio
+FFI host package (folder sang/platform/audio/), the
+sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package (with its
 grid_sort dense-grid counting sort module) and its sang_physics/queries query
 package, the viewer, cli and editor (package sang_editor, folder editor/),
@@ -23,11 +26,13 @@ A game consumes SANG as a dependency and owns the main loop, the window
 and the game state. Blood 0.0.26, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
-Repository layout: sang/ is the library (Blood modules + the FFI C
-sources), sang/collision/ is the pure static-geometry package (2D XZ + 3D
+Repository layout: sang/ is the library (Blood modules + the GPU/gamepad FFI
+C sources), sang/collision/ is the pure static-geometry package (2D XZ + 3D
 solids, no FFI), asset packages live under sang/assets/ (gltf, textures,
 audio), the core packages live under sang/core/ (time, serialize, io, input,
-tasks),
+platform_api, tasks), the pure audio packages live under sang/audio/ (core,
+procedural, spatial), the audio host and decoder C sources and layers live
+under sang/platform/audio/ (sang.platform.audio),
 examples/ are runnable boards and benchmarks, viewer/ is the
 model viewer, cli/ is the scene command tool, editor/ is the visual scene
 editor program package (sang_editor), vendor/ holds the vendored
@@ -50,7 +55,12 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  engine                    |  deterministic 60 Hz demo simulation (EngineState outside core)
 |  sang.core.tasks (opt. pkg)|  explicit chunk tickets, work stealing, ordered bit-exact reductions
 |  sang.assets.gltf/textures |  pure glTF/GLB parser, images, normal maps, tangents; tex/glb GPU tests and upload adapter stay in sang
-|  sang.assets.audio        |  WAV, Ogg Vorbis, AudioClip, AUDIO_SAMPLE_RATE; Ogg FFI block (vendored C under sang/assets/audio)
+|  sang.assets.audio        |  WAV, Ogg Vorbis wrapper, AudioClip, AUDIO_SAMPLE_RATE; pure (OggHost contract)
+|  sang.core.platform_api   |  pure host contracts AudioHost and OggHost (no FFI)
+|  sang.audio.core          |  pure offline engine, 32-voice mixer, real-time thread side, shared reverb
+|  sang.audio.procedural    |  pure synthesis, envelopes, loop wrap, buffer mixing, WAV bytes
+|  sang.audio.spatial       |  pure occlusion from CollisionWorld and fixed-size AudioOccluder
+|  sang.platform.audio      |  FFI host: ALSA/WASAPI/null device, Ogg decoder, layers AudioHostLive/OggHostLive
 |  sang.core.time (opt. pkg) |  fixed clock, FRAME_NS/FIXED_DT/TICKS_PER_SECOND; caps [], no deps
 |  sang.core.serialize/io    |  save envelope codec (pure) + atomic files and save folders (io, .Fs)
 |  sang.core.input (opt. pkg)|  pure InputEvent, actions, mouse, gamepad, interaction helpers
@@ -94,18 +104,19 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  gpu_clip, gpu_surface,    |  WGSL shaders (gpu_wgsl_*)
 |  gpu_values, gpu_wgsl_*,   |
 |  hdr_loop, hdr_math        |  and HDR loop helpers
-|  audio, audio_mix,         |  procedural audio, the mixer, the
-|  audio_rt, wav, ogg        |  real-time thread side, WAV and Ogg decode
 |  procgen, procgen_surface  |  terrain generation
 |  debug, aura_fx, cpu_scope, resources |  metrics, extra effects, CPU scopes, async loading
 +---------------------------+
-|  FFI C sources (sang/*.c)  |  gpu_rhi.c (wgpu-native RHI), gpu_window_*
-|  and headers (*.h)         |  .c (window system glue), audio_host.c
-|                            |  (portable audio host), audio_alsa.c
-|                            |  (ALSA device), audio_device_none.c,
-|                            |  ogg_vorbis.c (Vorbis, main thread only);
-|                            |  audio_device.h (host/device contract),
-|                            |  gpu_window.h
+|  FFI C sources             |  sang/*.c: gpu_rhi.c (wgpu-native RHI),
+|                            |  gpu_window_*.c, gamepad_*.c, gpu_window.h.
+|                            |  sang/platform/audio/*.c/.h: audio_host.c
+|                            |  (portable audio host), audio_alsa.c (ALSA),
+|                            |  audio_device_wasapi.c (Windows),
+|                            |  audio_device_none.c, audio_device.h,
+|                            |  ogg_vorbis.c (Vorbis, main thread only),
+|                            |  cpu_scope.c/.h (until the V1.8 profiler
+|                            |  extraction), vendored libogg/libvorbis
+|                            |  under sang/platform/audio/vendor
 +---------------------------+
 |  Vendored dependencies     |  image, math, ui, abi, verify (vendor/)
 +---------------------------+
@@ -186,14 +197,22 @@ exposed to Blood via FFI:
 |---|---|---|
 | gpu_rhi.c | Execution layer over wgpu-native: creates objects from descriptors, replays command buffers; the only file that names wgpu-native | sang_gpu_* |
 | gpu_window_linux.c / gpu_window_win.c / gpu_window_none.c | Pre-pass hook of the window system, behind gpu_window.h | none |
-| audio_host.c | Lock-free rings, clip memory, null mode, device-loss state machine; hands blocks to the Blood mixer | sang_audio_* |
-| audio_alsa.c | Linux output and its thread, behind audio_device.h | none (calls the host) |
-| audio_device_none.c | No-output stub behind audio_device.h | none |
+| sang/platform/audio/audio_host.c | Lock-free rings, clip memory, null mode, device-loss state machine; hands blocks to the Blood mixer | sang_audio_* |
+| sang/platform/audio/audio_alsa.c | Linux output and its thread, behind audio_device.h | none (calls the host) |
+| sang/platform/audio/audio_device_wasapi.c | Windows WASAPI shared-mode output and its thread, behind audio_device.h | none (calls the host) |
+| sang/platform/audio/audio_device_none.c | No-output stub behind audio_device.h | none |
+| sang/platform/audio/cpu_scope.c | Cross-thread CPU scope registry used by the audio host (temporary location until V1.8) | sang_cpu_scope_* |
 | gamepad_host.c | Gamepad slot table, hot-plug generation, packed u64 word transport | sang_gamepad_* |
 | gamepad_linux.c / gamepad_win.c / gamepad_none.c | evdev / XInput / stub gamepad backends behind gamepad.h | none (called by the host) |
-| ogg_vorbis.c | OGG/Vorbis decoding (libvorbisfile), main thread only | sang_ogg_* |
+| sang/platform/audio/ogg_vorbis.c | OGG/Vorbis decoding (libvorbisfile), main thread only | sang_ogg_* |
 
-The FFI boundary is declared in sang/package.blood. The sandbox is not
+The GPU, gamepad and CpuScope FFI boundary is declared in
+sang/package.blood; the audio and Ogg boundary is declared in
+sang/platform/audio/package.blood. AudioHost and OggHost are pure contracts
+in sang/core/platform_api, implemented by the layers AudioHostLive and
+OggHostLive over the extern services AudioHostC and OggHostC; the
+sang_audio_rt_* exports are thin wrappers over the pure mixer in
+sang.audio.core. The sandbox is not
 disabled; C sources are compiled with the workspace's compiler wrapper
 (tools/wgpu-cc). All game-facing logic — simulation, cameras, GLB parsing,
 animation sampling, texture decoding and mipmaps — is pure Blood, and so
@@ -273,12 +292,17 @@ cpu_only); per-pass GPU times come from crowd --bench on the HDR path.
 
 ## Audio architecture
 
-- audio_mix.blood is the mixer (fixed size, never allocates); two
-  callers: AudioEngine (offline, calling thread) and AudioRt (device
-  thread, audio_rt.blood).
-- audio_host.c (portable C) owns the lock-free SPSC rings and their
-  atomics, the clip memory, and the opaque AudioRt state; the game
-  thread produces events and music/speech, the device thread consumes.
+- sang.audio.core (sang/audio/core/: audio.blood, audio_mix.blood,
+  audio_rt.blood, audio_reverb.blood) is the pure mixer and engine:
+  audio_mix.blood is the mixer (fixed size, never allocates); two callers:
+  AudioEngine (offline, calling thread) and AudioRt (device thread,
+  audio_rt.blood). sang.audio.procedural and sang.audio.spatial add synthesis
+  and occlusion without depending on the platform host.
+- sang.platform.audio (sang/platform/audio/) holds the portable C host
+  audio_host.c, which owns the lock-free SPSC rings and their atomics, the
+  clip memory, and the opaque AudioRt state; the game thread produces events
+  and music/speech, the device thread consumes. The module also provides the
+  AudioHost/OggHost layers and the C ABI export wrappers.
 - audio_device.h is the contract between host and one system backend:
   the backend opens/starts/closes the device, runs the thread that pulls
   blocks (sang_audio_host_block) and reports writes
@@ -312,8 +336,9 @@ instead of changing the engine:
 | gpu_window.h: run a function before the interface is drawn, on the device, encoder and target of the window | gpu_window_linux.c | gpu_window_win.c | gpu_window_none.c: gpu_attach fails with GPU_ERR_NO_HOST |
 | audio_device.h: open, start, close, reopen a 48 kHz stereo output that pulls blocks from its own thread, and report durable loss | audio_alsa.c | audio_device_wasapi.c | audio_device_none.c: AudioHost.open fails, null mode works, reopen fails |
 
-A port adds its section to sang/package.blood with gpu_rhi.c,
-audio_host.c, ogg_vorbis.c and one file per interface. The larger part of
+A port adds its GPU section to sang/package.blood and its audio section to
+sang/platform/audio/package.blood with audio_host.c, ogg_vorbis.c and one
+file per interface. The larger part of
 the work is in the window host of vendor/ui, which has to offer a WebGPU
 device for the 3D pass. That is done on Linux and Windows; on macOS the
 host presents with Metal and does not offer one yet.
@@ -323,8 +348,10 @@ host presents with Metal and does not offer one yet.
 - Tests live in sibling *_tests.blood files of their package; blood test
   --release sang selects all 628 tests under sang/ (including extracted
   packages inside it: sang.collision 45, sang.assets.gltf 33,
-  sang.assets.textures 8, sang.assets.audio 14, sang.core.time 6,
-  sang.core.serialize 3, sang.core.io 7, sang.core.input 25); blood test
+  sang.assets.textures 8, sang.assets.audio 11, sang.audio.core 11,
+  sang.audio.procedural 9, sang.audio.spatial 10, sang.platform.audio 8,
+  sang.core.time 6, sang.core.serialize 3, sang.core.io 7,
+  sang.core.input 25); blood test
   --release sang.assets.gltf selects one package. scripts/verify runs check, the
   sang test tree, lint, and
   viewer smoke boards.

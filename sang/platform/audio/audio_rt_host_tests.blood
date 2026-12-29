@@ -1,0 +1,246 @@
+/// Tests of the real-time mixer through the audio host (audio_host.c) in
+/// deterministic "null" mode: open_null + set_clip + SPSC events + pump +
+/// stats + WAV dump, with sample-by-sample comparison against the offline
+/// engine (AudioEngine.render). Device loss and reopen backoff are also tested.
+namespace sang.platform.audio
+
+priv fn rt_sine(freq: f32, frames: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < frames {
+        v.push(std.f32.sin(2.0f32 * std.f32.PI * freq * i.to_f32() / 48000.0f32) * amp)
+        i += 1u64
+    }
+    v
+}
+
+priv fn rt_flat(value: f32, samples: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i = 0u64
+    while i < samples {
+        v.push(value)
+        i += 1u64
+    }
+    v
+}
+
+/// Left channel of the recorded blocks.
+priv fn rt_dump() -> Vec<f32> needs { sang.core.platform_api.AudioHost } {
+    let frames = sang.core.platform_api.AudioHost.dump_frames()
+    let both = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    assert sang.core.platform_api.AudioHost.dump_read(mut both) == frames
+    let left = Vec.with_capacity<f32>(frames)
+    for i in 0..frames { left.push(both[i * 2u64]) }
+    left
+}
+
+priv fn rt_stats() -> Vec<u64> needs { sang.core.platform_api.AudioHost } {
+    let st: Vec<u64> = []
+    let i = 0u64
+    while i < 16u64 {
+        st.push(0u64)
+        i += 1u64
+    }
+    let _ = sang.core.platform_api.AudioHost.stats(mut st)
+    st
+}
+
+test "audio rt: null device — play, loops, music, stats, Blood reference" {
+    provide { AudioHostLive } {
+        assert sang.core.platform_api.AudioHost.open_null() == 1u64
+        defer sang.core.platform_api.AudioHost.close()
+        assert sang.core.platform_api.AudioHost.opened() == 1u64
+
+        let tone = rt_sine(440.0f32, 4800u64, 0.5f32)
+        assert sang.core.platform_api.AudioHost.set_clip(0u64, tone.view_of(), 0u64) == 1u64
+        let loop_tone = rt_sine(220.0f32, 9600u64, 0.3f32)
+        assert sang.core.platform_api.AudioHost.set_clip(1u64, loop_tone.view_of(), 1u64) == 1u64
+
+        sang.core.platform_api.AudioHost.set_volumes(1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        let e = sang.audio.core.audio_engine_new()
+        let _ = e.add_clip(sang.assets.audio.AudioClip { samples: tone.clone(), looped: false })
+        sang.audio.core.audio_engine_set_volumes(mut e, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+
+        // play + pump: counters
+        assert sang.core.platform_api.AudioHost.play(0u64, 0.5f32, 0.0f32, 100u64, 0u64) == 1u64
+        assert sang.core.platform_api.AudioHost.dump_enable(96000u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(4u64) == 4u64
+        let st = rt_stats()
+        assert st[0u64] == 1u64
+        assert st[7u64] == 1u64
+        assert st[11u64] == 2048u64
+        assert st[1u64] == 2048u64
+        assert st[9u64] == 1u64
+
+        // sample-by-sample comparison with the offline engine
+        let href = e.play_ex(0u64, 0.5f32, 0.0f32, 100u8, false)
+        assert href != 0u64
+        let ref = e.render(2048u64, [])
+        let mixed = rt_dump()
+        assert mixed.len() == 2048u64
+        for i in 0..2048u64 {
+            // The engine ramps over one block of 2048 frames, the device over
+            // four of 512: nothing moves here, so they agree exactly.
+            assert std.f32.abs(mixed[i] - ref[i * 2u64]) < 0.000001f32
+        }
+
+        // idempotent loop channel: start, update, stop
+        assert sang.core.platform_api.AudioHost.loop_set(3u64, 1u64, 0.4f32, 0.0f32, 45u64, 0u64, 1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        let st2 = rt_stats()
+        assert st2[9u64] == 2u64
+        assert sang.core.platform_api.AudioHost.loop_set(3u64, 1u64, 0.1f32, 0.5f32, 45u64, 0u64, 1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        let st2b = rt_stats()
+        assert st2b[9u64] == 2u64
+        assert sang.core.platform_api.AudioHost.loop_set(3u64, 1u64, 0.0f32, 0.0f32, 45u64, 0u64, 0u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(8u64) == 8u64
+        let st3 = rt_stats()
+        assert st3[9u64] == 0u64
+
+        // music ring: submission, consumption, no new gap
+        let st4 = rt_stats()
+        let gaps_avant = st4[5u64]
+        let music: Vec<f32> = []
+        let j = 0u64
+        while j < 4096u64 {
+            music.push(0.25f32)
+            music.push(0.25f32)
+            j += 1u64
+        }
+        assert sang.core.platform_api.AudioHost.submit_music(music.view_of()) == 4096u64
+        assert sang.core.platform_api.AudioHost.music_buffered() == 4096u64
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        assert sang.core.platform_api.AudioHost.music_buffered() == 3072u64
+        let st5 = rt_stats()
+        assert st5[5u64] == gaps_avant
+
+        // peak counter above limiter ceiling
+        let st6 = rt_stats()
+        let peaks_avant = st6[6u64]
+        assert sang.core.platform_api.AudioHost.play(0u64, 4.0f32, 0.0f32, 200u64, 0u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        let st7 = rt_stats()
+        assert st7[6u64] > peaks_avant
+
+        // SPSC event queue saturation
+        let st8 = rt_stats()
+        let drops_avant = st8[3u64]
+        let k = 0u64
+        while k < 600u64 {
+            let _ = sang.core.platform_api.AudioHost.play(0u64, 0.1f32, 0.0f32, 50u64, 0u64)
+            k += 1u64
+        }
+        let st9 = rt_stats()
+        assert st9[3u64] > drops_avant
+        assert sang.core.platform_api.AudioHost.pump(1u64) == 1u64
+
+        // stop_all turns off all voices
+        assert sang.core.platform_api.AudioHost.loop_set(2u64, 1u64, 0.3f32, 0.0f32, 45u64, 0u64, 1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.stop_all() == 1u64
+        assert sang.core.platform_api.AudioHost.pump(8u64) == 8u64
+        let st10 = rt_stats()
+        assert st10[9u64] == 0u64
+
+        // ducking: setters without error
+        assert sang.core.platform_api.AudioHost.set_duck(1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.set_duck(0u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(32u64) == 32u64
+
+        // speech: a cut fades the old line out before the next one, never both
+        let first = rt_flat(0.2f32, 4800u64)
+        let second = rt_flat(-0.1f32, 4096u64)
+        assert sang.core.platform_api.AudioHost.submit_speech(first.view_of()) == 4800u64
+        assert sang.core.platform_api.AudioHost.speech_buffered() == 4800u64
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        assert sang.core.platform_api.AudioHost.speech_buffered() == 3776u64
+        let level = sang.core.platform_api.AudioHost.speech_level()
+        assert level > 198000u64 && level < 202000u64
+        assert sang.core.platform_api.AudioHost.cut_speech() == 1u64
+        assert sang.core.platform_api.AudioHost.speech_buffered() == 0u64
+        assert sang.core.platform_api.AudioHost.submit_speech(second.view_of()) == 4096u64
+        assert sang.core.platform_api.AudioHost.speech_buffered() == 4096u64
+        assert sang.core.platform_api.AudioHost.dump_enable(96000u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(16u64) == 16u64
+        let cut = rt_dump()
+        assert std.f32.abs(cut[0u64] - 0.2f32) < 0.01f32
+        assert std.f32.abs(cut[1200u64] - 0.1f32) < 0.01f32
+        let n = 1u64
+        while n < 2399u64 {
+            assert cut[n] >= 0.0f32 && cut[n] <= cut[n - 1u64] + 0.001f32
+            n += 1u64
+        }
+        assert std.f32.abs(cut[2400u64] + 0.1f32) < 0.01f32
+        // the new line is heard whole, then silence
+        assert std.f32.abs(cut[2390u64 + 4096u64] + 0.1f32) < 0.01f32
+        assert std.f32.abs(cut[2410u64 + 4096u64]) < 0.001f32
+        assert sang.core.platform_api.AudioHost.speech_buffered() == 0u64
+
+        // pause keeps the line where it is
+        assert sang.core.platform_api.AudioHost.submit_speech(first.view_of()) == 4800u64
+        assert sang.core.platform_api.AudioHost.pause_speech(1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(8u64) == 8u64
+        let kept = sang.core.platform_api.AudioHost.speech_buffered()
+        assert kept >= 4800u64 - 1440u64 && kept < 4800u64
+        assert sang.core.platform_api.AudioHost.pump(8u64) == 8u64
+        assert sang.core.platform_api.AudioHost.speech_buffered() == kept
+        assert sang.core.platform_api.AudioHost.speech_level() == 0u64
+        assert sang.core.platform_api.AudioHost.pause_speech(0u64) == 1u64
+        assert sang.core.platform_api.AudioHost.cut_speech() == 1u64
+        assert sang.core.platform_api.AudioHost.pump(64u64) == 64u64
+
+        // music ducks while speech is heard (a silent line still ducks)
+        let hush = rt_flat(0.0f32, 48000u64)
+        let bed = rt_flat(0.25f32, 96000u64)
+        assert sang.core.platform_api.AudioHost.submit_speech(hush.view_of()) == 48000u64
+        assert sang.core.platform_api.AudioHost.submit_music(bed.view_of()) == 48000u64
+        assert sang.core.platform_api.AudioHost.dump_enable(96000u64) == 1u64
+        assert sang.core.platform_api.AudioHost.pump(40u64) == 40u64
+        let ducked = rt_dump()
+        assert std.f32.abs(ducked[20000u64] - 0.25f32 * 0.42f32) < 0.01f32
+        assert sang.core.platform_api.AudioHost.set_speech_gain(0.0f32) == 1u64
+    }
+}
+
+/// Simulated device loss in null mode: the loss is recorded, reopen attempts
+/// are backoff-gated (a dead device never spins), a failed attempt keeps the
+/// loss, and the device coming back clears it. The real ALSA path needs
+/// hardware; the state machine driven here is the same one maintain runs.
+test "audio host: simulated device loss — backoff-gated reopen until the device returns" {
+    provide { AudioHostLive } {
+        assert sang.core.platform_api.AudioHost.open_null() == 1u64
+        defer sang.core.platform_api.AudioHost.close()
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        assert sang.core.platform_api.AudioHost.device_lost() == 0u64
+        // The device thread detects a durable loss at t = 1000 ms.
+        assert sang.core.platform_api.AudioHost.notify_device_lost(1000u64) == 1u64
+        assert sang.core.platform_api.AudioHost.device_lost() == 1u64
+        // Within the 250 ms backoff after the loss: no attempt, no spin.
+        assert sang.core.platform_api.AudioHost.maintain(1100u64) == 0u64
+        assert sang.core.platform_api.AudioHost.maintain(1249u64) == 0u64
+        assert sang.core.platform_api.AudioHost.reopen_attempts() == 0u64
+        // First attempt at loss + 250 ms; force it to fail (device still gone).
+        assert sang.core.platform_api.AudioHost.test_fail_reopen(1u64) == 1u64
+        assert sang.core.platform_api.AudioHost.maintain(1250u64) == 0u64
+        assert sang.core.platform_api.AudioHost.reopen_attempts() == 1u64
+        assert sang.core.platform_api.AudioHost.device_lost() == 1u64
+        // Within the backoff of the last attempt: nothing.
+        assert sang.core.platform_api.AudioHost.maintain(1400u64) == 0u64
+        assert sang.core.platform_api.AudioHost.reopen_attempts() == 1u64
+        // The device comes back: the next attempt after the backoff succeeds.
+        assert sang.core.platform_api.AudioHost.test_fail_reopen(0u64) == 1u64
+        assert sang.core.platform_api.AudioHost.maintain(1500u64) == 1u64
+        assert sang.core.platform_api.AudioHost.reopen_attempts() == 2u64
+        assert sang.core.platform_api.AudioHost.reopen_ok() == 1u64
+        assert sang.core.platform_api.AudioHost.device_lost() == 0u64
+        // Mixing still works after the recovery.
+        assert sang.core.platform_api.AudioHost.pump(2u64) == 2u64
+        // A second loss/recovery cycle behaves the same.
+        assert sang.core.platform_api.AudioHost.notify_device_lost(2000u64) == 1u64
+        assert sang.core.platform_api.AudioHost.maintain(2100u64) == 0u64
+        assert sang.core.platform_api.AudioHost.maintain(2250u64) == 1u64
+        assert sang.core.platform_api.AudioHost.device_lost() == 0u64
+        assert sang.core.platform_api.AudioHost.reopen_ok() == 2u64
+    }
+}

@@ -118,7 +118,17 @@ The V1 split extracts asset packages under `sang/assets/`:
 
 - `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `glb_upload_material_textures` (needs `GpuHost`) stays in the `sang` package (`sang/glb_gpu.blood`), and triangle submission stays in `sang/glb_render.blood`.
 - `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames.
-- `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, no deps): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding, Ogg Vorbis streaming. The package carries the Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` with libogg/libvorbis vendored under `sang/assets/audio/vendor/`) until the audio platform extraction.
+- `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, dep `sang.core.platform_api`): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding and Ogg Vorbis streaming over the `OggHost` contract. The C decoder and its FFI block live in `sang.platform.audio` since V1.4.
+
+### Audio packages
+
+The V1 split extracts the audio engine and its platform host under `sang/audio/` and `sang/platform/audio/`:
+
+- `sang.core.platform_api` (`sang/core/platform_api/`, `caps: []`, no deps): pure host contracts `AudioHost` and `OggHost`.
+- `sang.audio.core` (`sang/audio/core/`, `caps: []`, deps `sang.assets.audio` + `sang.core.platform_api`): offline `AudioEngine`, 32-voice `AudioMix`, the real-time thread side `AudioRt` and the shared place reverb.
+- `sang.audio.procedural` (`sang/audio/procedural/`, `caps: []`, deps `sang.audio.core` + `sang.assets.audio`): deterministic synthesis, oscillator/FM/noise, short reverb, loop wrap, buffer mixing and WAV encoding.
+- `sang.audio.spatial` (`sang/audio/spatial/`, `caps: []`, deps `sang.audio.core` + `sang.collision`): occlusion from the collision world and the fixed-size `AudioOccluder` tracker.
+- `sang.platform.audio` (`sang/platform/audio/`, `caps: []`): FFI block `sang_audio_*`/`sang_ogg_*` with `audio_host.c`, `audio_alsa.c`, `audio_device_wasapi.c`, `audio_device_none.c`, `ogg_vorbis.c` (vendored libogg/libvorbis under `sang/platform/audio/vendor/`) and the temporary `cpu_scope.c/.h` used by the audio-host instrumentation; layers `AudioHostLive` and `OggHostLive` implement the contracts. No `sang.audio.*` package depends on it.
 
 Run tests per package, for example
 `./scripts/blood test --release sang.assets.gltf --show-output`.
@@ -343,13 +353,10 @@ are real memory costs.
 - **Debug metrics** (`debug.blood`): FPS counted only on accepted presents.
 
 ### Audio
-- **Procedural audio** (`audio.blood`): synthesized effects, 32-voice mixer
-  with per-voice gain/pan/pitch.
-- **Spatial audio** (`audio_spatial.blood`, `audio_reverb.blood`): sounds muffled
-  by walls, computed from the collision world, and reverb per place.
-- **WAV and OGG** (`wav.blood`, `ogg_vorbis.c`): PCM16 WAV and Ogg Vorbis music.
-- **Audio device** (`audio_rt.blood`, `audio_host.c`): ALSA on Linux, WASAPI on
-  Windows, with recovery when the device disappears.
+- **Procedural audio** (package `sang.audio.procedural`, `procedural.blood`; core `sang.audio.core`): synthesized effects, 32-voice mixer with per-voice gain/pan/pitch, offline engine and WAV bytes.
+- **Spatial audio** (package `sang.audio.spatial`, `audio_spatial.blood`; reverb in `sang.audio.core`, `audio_reverb.blood`): sounds muffled by walls, computed from the collision world, and reverb per place.
+- **WAV and OGG** (package `sang.assets.audio`, `wav.blood` / `ogg.blood`; decoder in `sang.platform.audio`, `ogg_vorbis.c`): PCM16 WAV and Ogg Vorbis music.
+- **Audio device** (`sang.platform.audio`, `audio_host.c` + `audio_alsa.c` / `audio_device_wasapi.c`; contracts in `sang.core.platform_api`): ALSA on Linux, WASAPI on Windows, with recovery when the device disappears.
 
 ### Game services
 - **Save files** (packages `sang.core.serialize` and `sang.core.io`): atomic,
@@ -419,8 +426,9 @@ are real memory costs.
 SANG asks for more than a pure Blood package, for these reasons:
 
 - **Native code (FFI)**: a small C layer drives the window hook, the GPU host
-  (wgpu-native), audio devices, gamepads, OGG decoding and CPU timers. Everything
-  else is Blood. Packages that depend on `sang` or `ui` must grant FFI explicitly.
+  (wgpu-native), audio devices, gamepads, OGG decoding and CPU timers in the
+  platform packages (`sang.platform.audio` for audio and Ogg). Everything else
+  is Blood. Packages that depend on `sang` or `ui` must grant FFI explicitly.
 - **Files (`.Fs`)**: loading assets and saving user settings.
 - **Processes (`.Process`)**: only the debug panel (`debug.blood`), which runs
   `nvidia-smi` with fixed arguments, and only while the panel is visible.
@@ -680,7 +688,10 @@ Known limits:
 
 ```
 sang/          the library package (namespace sang, no entry point)
+sang/core/platform_api/  pure host service contracts (sang.core.platform_api)
 sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
+sang/audio/    pure audio packages (sang.audio.core/procedural/spatial)
+sang/platform/audio/  audio device and Ogg C sources, FFI layers (sang.platform.audio)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
