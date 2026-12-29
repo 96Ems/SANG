@@ -220,7 +220,7 @@ module documents in this directory.
 - fixed_reset (fn)
 - advance_fixed (fn)
 
-## Glb — glb.blood
+## Glb — sang/assets/gltf/glb.blood
 
 - GLB_MAGIC (const)
 - GLB_CHUNK_JSON (const)
@@ -288,7 +288,7 @@ module documents in this directory.
 - glb_pose_clip_named_at (fn)
 - glb_skin (fn)
 
-## Glb Dress — glb_dress.blood
+## Glb Dress — sang/assets/gltf/glb_dress.blood
 
 - glb_find_node (fn)
 - glb_dress_joint_map (fn)
@@ -314,7 +314,7 @@ module documents in this directory.
 - rasterize_triangles_rgb (fn)
 - render_rigged_scene_png (fn)
 
-## Glb Texture — glb_texture.blood
+## Glb Texture — sang/assets/gltf/glb_texture.blood
 
 - GLB_MIME_PNG (const)
 - GLB_MIME_JPEG (const)
@@ -660,7 +660,7 @@ module documents in this directory.
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)
 
-## Tex Image — tex_image.blood
+## Tex Image — sang/assets/textures/tex_image.blood
 
 - GPU_TEX_OK (const)
 - GPU_TEX_ERR_ARG (const)
@@ -700,7 +700,7 @@ module documents in this directory.
 - gpu_tex_read_pixel (fn)
 - gpu_model_tex_slots (fn)
 
-## Normal Maps — tangent.blood, tex_normal.blood
+## Normal Maps — sang/assets/textures/tangent.blood, sang/assets/textures/tex_normal.blood
 
 - compute_mesh_tangents (fn)
 - tangent_fallback_for_normal (fn)
@@ -947,7 +947,7 @@ armoured-door bake and HDR comparison.
 - push_sphere_out (fn)
 - sweep_sphere_world (fn)
 - raycast_world (fn)
-## Wav — wav.blood
+## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)
 - WAV_ERR_TRUNCATED_HEADER (const)

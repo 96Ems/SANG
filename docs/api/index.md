@@ -14,6 +14,9 @@ table (for example `sang.collision` in `sang/collision/`).
 | Core time (package `sang.core.time`) | [simulation.md](simulation.md) | Fixed clock (`fixed_clock`, `fixed_reset`, `advance_fixed`) and 60 Hz constants; pure package, `caps: []` |
 | Core saves (packages `sang.core.serialize` / `sang.core.io`) | [saves.md](saves.md) | Versioned save envelope codec (pure serialize) and atomic file I/O, backup fallback, save folders (io, `caps: [.Fs]`) |
 | Core input (package `sang.core.input`) | [input.md](input.md) | Pure `InputEvent`, actions, keys, mouse state, gamepad state/dead zones and interaction helpers; host adapters stay in `sang` |
+| Assets glTF (package `sang.assets.gltf`) | [assets.md](assets.md) | Pure glTF 2.0/GLB parser, clips, poses, CPU skinning, materials with math.Vec4 colours, image/texture resolution, glb_dress; no UI/GPU |
+| Assets textures (package `sang.assets.textures`) | [assets.md](assets.md), [normal-maps.md](normal-maps.md) | PNG/JPEG decode and mipmaps, linear normal-map chains, Toksvig roughness, tangent frames; deps image + math |
+| Assets audio (package `sang.assets.audio`) | [audio.md](audio.md) | AudioClip, AUDIO_SAMPLE_RATE, WAV decoding, Ogg Vorbis streaming with OggHost FFI |
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, engine demo state, fixed clock, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |

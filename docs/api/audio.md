@@ -120,7 +120,11 @@ until the device comes back. `AudioHost.device_lost()` reports the loss,
 `test_fail_reopen(1)` forces a failed reopen (test hooks). Test:
 `audio_rt_tests.blood` ("simulated device loss").
 
-## WAV PCM16 decoding — `wav.blood`
+## WAV PCM16 decoding — package `sang.assets.audio` (`wav.blood`)
+
+Pure package `sang.assets.audio` (folder `sang/assets/audio/`, namespace
+`sang.assets.audio`, `caps: []`, no deps except the Ogg FFI block):
+`AudioClip` and `AUDIO_SAMPLE_RATE` live here too (file `audio_clip.blood`).
 
 | API | Contract |
 |---|---|
@@ -131,7 +135,9 @@ until the device comes back. `AudioHost.device_lost()` reports the loss,
 Tests: `wav_tests.blood` (mono, stereo, truncated, non-PCM format, empty,
 
 
-## Ogg Vorbis streaming decoding — `ogg.blood` + `ogg_vorbis.c`
+## Ogg Vorbis streaming decoding — package `sang.assets.audio` (`ogg.blood` + `ogg_vorbis.c`)
+
+`OggHost` service, `ogg_*` functions and the C decoder moved to `sang.assets.audio` (with vendored libogg/libvorbis under `sang/assets/audio/vendor/`).
 
 On-the-fly decoding of OGG Vorbis files (system libvorbisfile, linked via
 `package.blood`) to interleaved stereo f32 48 kHz stream. The C handle

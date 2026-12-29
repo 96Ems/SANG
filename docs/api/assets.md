@@ -3,7 +3,14 @@
 glTF 2.0 loading, animation clips, CPU skinning, triangle submission,
 instance transforms, and headless rendering.
 
-## glTF 2.0 loader — `glb.blood`
+## glTF 2.0 loader — package `sang.assets.gltf` (`glb.blood`)
+
+Pure package `sang.assets.gltf` (folder `sang/assets/gltf/`, namespace
+`sang.assets.gltf`, `caps: []`, deps `math` and `sang.assets.textures`, no UI or
+GPU host). `GlbMaterial.base_color` and `GlbMaterial.emissive` are `math.Vec4`
+components. The GPU upload adapter `glb_upload_material_textures` lives in
+`sang/glb_gpu.blood` (sang package, needs `GpuHost`); triangle submission
+lives in `sang/glb_render.blood`.
 
 Pure Blood, CPU-only glTF 2.0 (GLB) loader.
 
@@ -181,7 +188,11 @@ Note: after translation, the submitted triangle count may vary by a few
 units (degenerate normals whose sign flips in floating point) — do not
 force count equality between translated instances.
 
-## Texture loading — `glb_texture.blood`
+## Texture loading — package `sang.assets.gltf` (`glb_texture.blood`)
+
+Pure image/texture/sampler resolution; the GPU upload function `glb_upload_material_textures` is in `sang/glb_gpu.blood` (sang package).
 
 Embedded GLB baseColor texture extraction (PNG/JPEG). See
 [gpu-effects.md](gpu-effects.md) for GPU texture sampling.
+
+GPU texture helpers in {{BT}}sang/gpu_tex.blood{{BT}} include {{BT}}tex_level_offset(width, height, level) -> u64{{BT}} (byte offset of a mip level in the packed chain; see also {{BT}}gpu_tex_probe{{BT}} and the texture helpers).

@@ -301,7 +301,7 @@ Call example:
 let cfg = sang.ProcTerrainConfig { seed: 42u64, cells: 96u64, size: 200.0f32 }
 let y = sang.proc_terrain_height(cfg, 35.0f32, -20.0f32) // same input => same f32 bits
 let scene = sang.proc_terrain_scene(cfg)?
-let (lo, hi) = sang.glb_scene_bounds(scene)?
+let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
 // scene.primitives[0].material.name == "proc_terrain" (light base_color,
 // roughness 0.92, metallic 0, double_sided false); UVs at zero at render.
 ```

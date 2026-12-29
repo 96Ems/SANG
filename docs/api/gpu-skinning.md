@@ -46,7 +46,7 @@ defer sang.gpu_free_model(model_id)             // BEFORE gpu_detach()
 sang.gpu_begin_frame()                           // REQUIRED on the skinning path
 sang.gpu_set_camera_ortho(cam, w, h)
 for i in 0..n {
-    let pose = sang.glb_rigged_scene_pose_clip_at(scene, clip, t_i)?
+    let pose = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, t_i)?
     let tr = sang.ModelTransform { position: ..., yaw: ..., tint: ... }
     let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
 }
@@ -173,7 +173,7 @@ let model_id = sang.gpu_upload_model(data)
 defer sang.gpu_free_model(model_id)              // BEFORE gpu_detach()
 // each frame:
 sang.gpu_begin_frame()
-let pose = sang.glb_pose_clip_at(model, clip, t)?
+let pose = sang.assets.gltf.glb_pose_clip_at(model, clip, t)?
 let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
 ```
 

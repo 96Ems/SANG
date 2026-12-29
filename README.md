@@ -112,6 +112,17 @@ The demo `EngineState`/`tick`/`apply_input` stay in the `sang` package, not in
 the core time package. Run tests per package, for example
 `./scripts/blood test --release sang.core.time --show-output`.
 
+### Asset packages
+
+The V1 split extracts asset packages under `sang/assets/`:
+
+- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `glb_upload_material_textures` (needs `GpuHost`) stays in the `sang` package (`sang/glb_gpu.blood`), and triangle submission stays in `sang/glb_render.blood`.
+- `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames.
+- `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, no deps): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding, Ogg Vorbis streaming. The package carries the Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` with libogg/libvorbis vendored under `sang/assets/audio/vendor/`) until the audio platform extraction.
+
+Run tests per package, for example
+`./scripts/blood test --release sang.assets.gltf --show-output`.
+
 ### Rigid-body physics
 
 The optional `sang_physics` package is a deterministic, CPU-only 3D
@@ -240,7 +251,7 @@ ordered by ticket rather than a naive left fold.
 - **Transparent effects** (`gpu_fx.blood`): ground decals (optionally tilted
   onto a slope with `slope_x`/`slope_z`), occlusion cutout, X-ray silhouettes.
 - **Textures** (`glb_texture.blood`, `gpu_tex.blood`): embedded GLB baseColor
-  textures (PNG/JPEG, full mipmaps, sRGB, real UVs, textured static scenes via `glb_load_scene_textured`) and tangent-space normal
+  textures (PNG/JPEG, full mipmaps, sRGB, real UVs, textured static scenes via `sang.assets.gltf.glb_load_scene_textured`) and tangent-space normal
   maps on the textured model path (linear data, real UV tangents,
   renormalized mips and Toksvig roughness). Other texture maps are not
   supported yet.

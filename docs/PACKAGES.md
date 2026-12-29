@@ -9,13 +9,25 @@ family at a time, with no behavior change.
 
 | Package | Folder | Namespace | Layer | Dependencies | caps / FFI | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| `sang` | `sang/` | `sang` | library (transitional monolith) | image, math, sang.collision, sang.core.input, sang.core.time, ui | `.Fs`, `.Process`; FFI GPU/audio/gamepad/cpu-scope | holds remaining modules and host adapters until V1.I |
+| `sang` | `sang/` | `sang` | library (transitional monolith) | image, math, sang.assets.audio, sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.time, ui | `.Fs`, `.Process`; FFI GPU/audio/gamepad/cpu-scope | holds remaining modules and host adapters until V1.I |
 | `sang.collision` | `sang/collision/` | `sang.collision` | collision primitive | math | `caps: []`; no FFI | extracted in V1.1 (45 tests) |
-| `sang.core.time` | `sang/core/time/` | `sang.core.time` | core | none | `caps: []`; no FFI | extracted in V1.2 (6 tests) |
+| `sang.assets.gltf` | `sang/assets/gltf/` | `sang.assets.gltf` | assets | math, sang.assets.textures | `caps: []`; no FFI | extracted in V1.3 (33 tests in package; GPU glb tests stay in sang) |
+| `sang.assets.textures` | `sang/assets/textures/` | `sang.assets.textures` | assets | image, math | `caps: []`; no FFI | extracted in V1.3 (8 tangent tests in package; image/normal tests stay in sang for GpuHost) |
+| `sang.assets.audio` | `sang/assets/audio/` | `sang.assets.audio` | assets | none | `caps: []`; Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` + vendored libogg/libvorbis) | extracted in V1.3 (14 tests: 11 WAV + 3 Ogg) |
+| `sang.core.time` | `sang/core/time/` | `sang.assets.gltf` | `sang/assets/gltf/` | `sang.assets.gltf` | assets | math, sang.assets.textures | `caps: []`; no FFI | extracted in V1.3 (33 tests in package; GPU glb tests stay in sang) |
+| `sang.assets.textures` | `sang/assets/textures/` | `sang.assets.textures` | assets | image, math | `caps: []`; no FFI | extracted in V1.3 (8 tangent tests in package; image/normal tests stay in sang for GpuHost) |
+| `sang.assets.audio` | `sang/assets/audio/` | `sang.assets.audio` | assets | none | `caps: []`; Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` + vendored libogg/libvorbis) | extracted in V1.3 (14 tests: 11 WAV + 3 Ogg) |
+| `sang.core.time` | core | none | `caps: []`; no FFI | extracted in V1.2 (6 tests) |
 | `sang.core.serialize` | `sang/core/serialize/` | `sang.core.serialize` | core | none | `caps: []`; no FFI | extracted in V1.2 (3 codec tests) |
 | `sang.core.io` | `sang/core/io/` | `sang.core.io` | core I/O | sang.core.serialize | `caps: [.Fs]`; no FFI | extracted in V1.2 (7 file tests) |
 | `sang.core.input` | `sang/core/input/` | `sang.core.input` | core | none (test dep math) | `caps: []`; no FFI | extracted in V1.2 (25 tests) |
-| `sang.core.tasks` | `sang/core/tasks/` | `sang.core.time` | `sang/core/time/` | `sang.core.time` | core | none | `caps: []`; no FFI | extracted in V1.2 (6 tests) |
+| `sang.core.tasks` | `sang/core/tasks/` | `sang.assets.gltf` | `sang/assets/gltf/` | `sang.assets.gltf` | assets | math, sang.assets.textures | `caps: []`; no FFI | extracted in V1.3 (33 tests in package; GPU glb tests stay in sang) |
+| `sang.assets.textures` | `sang/assets/textures/` | `sang.assets.textures` | assets | image, math | `caps: []`; no FFI | extracted in V1.3 (8 tangent tests in package; image/normal tests stay in sang for GpuHost) |
+| `sang.assets.audio` | `sang/assets/audio/` | `sang.assets.audio` | assets | none | `caps: []`; Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` + vendored libogg/libvorbis) | extracted in V1.3 (14 tests: 11 WAV + 3 Ogg) |
+| `sang.core.time` | `sang/core/time/` | `sang.assets.gltf` | `sang/assets/gltf/` | `sang.assets.gltf` | assets | math, sang.assets.textures | `caps: []`; no FFI | extracted in V1.3 (33 tests in package; GPU glb tests stay in sang) |
+| `sang.assets.textures` | `sang/assets/textures/` | `sang.assets.textures` | assets | image, math | `caps: []`; no FFI | extracted in V1.3 (8 tangent tests in package; image/normal tests stay in sang for GpuHost) |
+| `sang.assets.audio` | `sang/assets/audio/` | `sang.assets.audio` | assets | none | `caps: []`; Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` + vendored libogg/libvorbis) | extracted in V1.3 (14 tests: 11 WAV + 3 Ogg) |
+| `sang.core.time` | core | none | `caps: []`; no FFI | extracted in V1.2 (6 tests) |
 | `sang.core.serialize` | `sang/core/serialize/` | `sang.core.serialize` | core | none | `caps: []`; no FFI | extracted in V1.2 (3 codec tests) |
 | `sang.core.io` | `sang/core/io/` | `sang.core.io` | core I/O | sang.core.serialize | `caps: [.Fs]`; no FFI | extracted in V1.2 (7 file tests) |
 | `sang.core.input` | `sang/core/input/` | `sang.core.input` | core | none (test dep math) | `caps: []`; no FFI | extracted in V1.2 (25 tests) |
@@ -52,6 +64,9 @@ Run tests with `--release` and target a package. `blood test --release sang`
 selects all 628 tests under `sang/` (including extracted packages inside it);
 target one package directly with its name, for example
 `blood test --release sang.collision` (45 tests),
+`blood test --release sang.assets.gltf` (33 tests),
+`blood test --release sang.assets.textures` (8 tests),
+`blood test --release sang.assets.audio` (14 tests),
 `blood test --release sang.core.time` (6 tests),
 `blood test --release sang.core.serialize` (3 tests),
 `blood test --release sang.core.io` (7 tests),

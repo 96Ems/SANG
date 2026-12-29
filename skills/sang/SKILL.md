@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name, CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -60,35 +60,46 @@ cam = ortho_follow(cam, state.position)
   zoom read/changed every frame with smoothed advancement. Limits are game
   parameters (`OrbitLimits`); the engine enforces only mathematical guardrails.
 
+## Asset packages
+
+Pure asset packages live under `sang/assets/`: `sang.assets.gltf`
+(glTF/GLB parser, clips, CPU skinning, dress), `sang.assets.textures` (image
+decode, normal-map chains, tangents) and `sang.assets.audio` (WAV, Ogg Vorbis,
+`AudioClip`, `AUDIO_SAMPLE_RATE`). Consumers add
+`Dep { name: "sang.assets.gltf" }` (which depends on
+`sang.assets.textures`) or `Dep { name: "sang.assets.audio" }`. The
+`glb_upload_material_textures` GPU upload adapter, `glb_render` triangle
+submission and the GPU texture helpers remain in the `sang` package.
+
 ## Loading a GLB and choosing a clip
 
 ```blood
-let model = glb_load_model_file("assets/models/goblin.glb")?   // needs std.sys.Fs
-let clips = glb_clips(model)          // Vec<GlbClipInfo { index, name, duration, channel_count }>
-let n = glb_clip_count(model)
+let model = sang.assets.gltf.glb_load_model_file("assets/models/goblin.glb")?   // needs std.sys.Fs
+let clips = sang.assets.gltf.glb_clips(model)          // Vec<sang.assets.gltf.GlbClipInfo { index, name, duration, channel_count }>
+let n = sang.assets.gltf.glb_clip_count(model)
 
 // Selection by name: exact full name first, otherwise unique suffix after '|'.
-let idle = glb_find_clip(model, "Idle")?        // matches "EnemyArmature|...|Idle"
+let idle = sang.assets.gltf.glb_find_clip(model, "Idle")?        // matches "EnemyArmature|...|Idle"
 // Explicit errors: NoSuchAnimation (absent), AmbiguousAnimationName (shared
 // suffix -> use full name), AnimationIndexOutOfRange (index).
 
 // Pose + CPU skinning:
-let pose = glb_pose_clip_named_at(model, "Idle", t)?   // or glb_pose_clip_at(model, i, t)
-let skinned = glb_skin(model, pose)?                   // world-space GlbSkinned
+let pose = sang.assets.gltf.glb_pose_clip_named_at(model, "Idle", t)?   // or sang.assets.gltf.glb_pose_clip_at(model, i, t)
+let skinned = sang.assets.gltf.glb_skin(model, pose)?                   // world-space sang.assets.gltf.GlbSkinned
 ```
 
 - **Non-indexed** primitives supported: sequential indices generated
   (`info.indexed == false`); normals generated when `NORMAL` is absent.
 - Explicit refusals: multi-primitive, modes != TRIANGLES, sparse,
   CUBICSPLINE, required extensions, external buffers.
-- Inspection without loading: `glb_info(file)`, `glb_clip_infos(file)`.
-- Error messages: `glb_error_message(err)`.
+- Inspection without loading: `sang.assets.gltf.glb_info(file)`, `sang.assets.gltf.glb_clip_infos(file)`.
+- Error messages: `sang.assets.gltf.glb_error_message(err)`.
 
 Textured static scenes (UVs + normal maps, no skin): use the strict textured loader, which shares its implementation with the historical one (`textured=false` keeps the exact pre-R6 behavior: empty UVs, total texture refusal):
 
 ```blood
-let file = sang.glb_load_file("assets/models/ship.glb")?
-let scene = sang.glb_load_scene_textured(file)?      // or glb_load_scene_file_textured(path)
+let file = sang.assets.gltf.glb_load_file("assets/models/ship.glb")?
+let scene = sang.assets.gltf.glb_load_scene_textured(file)?      // or sang.assets.gltf.glb_load_scene_file_textured(path)
 let ids = sang.glb_upload_material_textures(file)?  // baseColor sRGB + normal linear data
 let data = sang.gpu_model_build_static(scene)?       // packs UVs, tangents, normal keys
 let bound = sang.gpu_model_bind_textures(move data, ids.view_of())?
@@ -99,15 +110,15 @@ let id = sang.gpu_upload_static_model(bound)
 
 Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
-Trap: normal-mapped GLBs refuse to load through the historical `glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader.
+Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader.
 
 ## Rigged multi-mesh scene
 
 ```blood
-let scene = glb_load_rigged_scene_file("assets/models/cyborg-rig.glb")?
-let clips = glb_rigged_scene_clips(scene)       // idle/walk/run/attack/death
-let pose = glb_rigged_scene_pose_clip_named_at(scene, "idle", t)?
-let skinned = glb_rigged_scene_skin(scene, pose)?
+let scene = sang.assets.gltf.glb_load_rigged_scene_file("assets/models/cyborg-rig.glb")?
+let clips = sang.assets.gltf.glb_rigged_scene_clips(scene)       // idle/walk/run/attack/death
+let pose = sang.assets.gltf.glb_rigged_scene_pose_clip_named_at(scene, "idle", t)?
+let skinned = sang.assets.gltf.glb_rigged_scene_skin(scene, pose)?
 let tris = glb_rigged_scene_triangles_ortho(skinned, cam, w, h, transform, true)
 view.tris(tris.view_of())
 ```
@@ -215,7 +226,7 @@ defer sang.gpu_free_model(model_id)           // BEFORE gpu_detach()
 sang.gpu_begin_frame()
 sang.gpu_set_camera_ortho(cam, width, height)
 for i in 0..n {
-    let pose = sang.glb_rigged_scene_pose_clip_at(scene, clip, t_i)?
+    let pose = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, t_i)?
     let tr = sang.ModelTransform { position: ..., yaw: ..., tint: ... }
     let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
 }
@@ -358,10 +369,10 @@ Use sang.glb_upload_material_textures(file) (needs GpuHost): it resolves and upl
 // Deterministic per-vertex tangent frames (xyz + handedness w) for normal
 // mapping, from positions, normals, UVs and indices (glTF conventions,
 // OpenGL +Y up). Degenerate vertices get a finite fallback, never NaN.
-let tangents = sang.compute_mesh_tangents(positions, normals, uvs, indices)
-let b = sang.tangent_bitangent(n, tangents[i])
-let wn = sang.tangent_normal_to_world(map_n, tangents[i], n)
-let fb = sang.tangent_fallback_for_normal(n)
+let tangents = sang.assets.textures.compute_mesh_tangents(positions, normals, uvs, indices)
+let b = sang.assets.textures.tangent_bitangent(n, tangents[i])
+let wn = sang.assets.textures.tangent_normal_to_world(map_n, tangents[i], n)
+let fb = sang.assets.textures.tangent_fallback_for_normal(n)
 ```
 
 - Corner-angle weighting like MikkTSpace, Gram-Schmidt orthogonalized
@@ -386,12 +397,12 @@ let fb = sang.tangent_fallback_for_normal(n)
 // Normal maps are linear DATA, never sRGB: level 0 keeps the authored RGB
 // bytes, mips are renormalized in normal space and the detail lost by
 // filtering rides in alpha as the Toksvig factor (tex_normal.blood).
-let id = sang.gpu_upload_normal_texture(png_bytes, sang.GPU_TEX_FMT_PNG, sampler)
+let id = sang.gpu_upload_normal_texture(png_bytes, sang.assets.textures.GPU_TEX_FMT_PNG, sampler)
 let info = sang.gpu_tex_info(id)                         // info.normal == 1
-let r = sang.normal_toksvig_roughness(0.5f32, 0.8f32)     // lost detail -> rougher
+let r = sang.assets.textures.normal_toksvig_roughness(0.5f32, 0.8f32)     // lost detail -> rougher
 ```
 
-- Chain builders: `sang.gpu_tex_normal_chain(image)`, `sang.gpu_tex_normal_mip(src, w, h)`;
+- Chain builders: `sang.assets.textures.gpu_tex_normal_chain(image)`, `sang.assets.textures.gpu_tex_normal_mip(src, w, h)`;
   the renderer creates the texture `RGBA8Unorm` (flag `normal` on `GpuTexture`
   and `GpuTexInfo`), never `RGBA8UnormSrgb`.
 - Full page: `docs/api/normal-maps.md`. The textured model
@@ -432,7 +443,7 @@ dep `math`, no FFI/GPU/UI). Consumers add
   debris. Corpse and debris follow the attached field.
 - `procgen.blood`: deterministic height maps from integer seeds.
 - `procgen_surface.blood`: batched ground and building detail per material
-  (`ProcBatch` to `GlbStaticScene`), street grid queries.
+  (`ProcBatch` to `sang.assets.gltf.GlbStaticScene`), street grid queries.
 
 ## Movement controller (package `sang.move.controller`)
 
