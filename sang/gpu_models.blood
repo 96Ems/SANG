@@ -76,6 +76,8 @@ priv fn model_valid(data: GpuModelData, rigid: bool) -> bool {
     if vertices == 0 || indices == 0 || materials == 0 || indices % 3 != 0 { return false }
     if vertices > GPU_MAX_VERTICES || indices > GPU_MAX_INDICES || materials > GPU_MAX_MATERIALS || data.joint_count > GPU_MAX_PALETTE { return false }
     if rigid != (data.joint_count == 0) { return false }
+    if data.tangents.len() != 0u64 && data.tangents.len() != vertices { return false }
+    if data.mat_normal_slots.len() != 0u64 && (data.mat_normal_slots.len() != materials || data.mat_normal_scales.len() != materials) { return false }
     for i in data.indices { if i.to_u64() >= vertices { return false } }
     for v in data.vertices {
         let j = v.joints
@@ -119,13 +121,33 @@ fn gpu_model_add(data: GpuModelData, rigid: bool) -> u64 needs { GpuHost } {
         a_joint_bounds: GpuHost.array_new(),
         a_slots: GpuHost.array_new(),
         a_textures: GpuHost.array_new(),
+        a_tangents: GpuHost.array_new(),
+        a_normals: GpuHost.array_new(),
     }
+    let tangents_stored = data.tangents.len() == 0u64
+        || GpuHost.set_vec4(m.a_tangents, std.mem.size_of<math.Vec4>(), data.tangents.view_of()) == 1
+    // 2c: per-material normal params (slot, scale bits), stored only when at
+    // least one material samples a normal map (zero cost otherwise).
+    let normal_words: Vec<u32> = Vec.with_capacity<u32>(data.materials.len() * 4u64)
+    let any_normal = false
+    for mi in 0..data.materials.len() {
+        let slot = if data.mat_normal_slots.len() == 0u64 { GPU_TEX_SLOT_NONE } else { data.mat_normal_slots[mi] }
+        if slot != GPU_TEX_SLOT_NONE { any_normal = true }
+        let scale = if data.mat_normal_scales.len() == 0u64 { 1.0f32 } else { data.mat_normal_scales[mi] }
+        normal_words.push(slot)
+        normal_words.push(std.f32.to_bits(scale))
+        normal_words.push(0u32)
+        normal_words.push(0u32)
+    }
+    let normals_stored = !any_normal || GpuHost.set_u32(m.a_normals, 4, normal_words.view_of()) == 1
     let stored = GpuHost.set_skin_vertices(m.a_vertices, std.mem.size_of<GpuSkinVertex>(), data.vertices.view_of()) == 1
         && GpuHost.set_u32(m.a_indices, 4, data.indices.view_of()) == 1
         && GpuHost.set_model_materials(m.a_materials, std.mem.size_of<GpuModelMaterial>(), data.materials.view_of()) == 1
         && GpuHost.set_bounds(m.a_joint_bounds, std.mem.size_of<GpuBounds>(), joints.view_of()) == 1
         && GpuHost.set_u32(m.a_slots, 4, data.mat_slots.view_of()) == 1
         && GpuHost.set_u64(m.a_textures, 8, data.slot_textures.view_of()) == 1
+        && tangents_stored
+        && normals_stored
     if !stored {
         gpu_model_free_arrays(m)
         gpu_set_error(GPU_ERR_CAPACITY)
@@ -160,6 +182,8 @@ pub struct GpuStagedModel {
     pub a_joint_bounds: u32
     pub a_slots: u32
     pub a_textures: u32
+    /// Tangent stream array, 0 when the loader did not carry one.
+    pub a_tangents: u32 = 0
 }
 
 /// Publishes a staged model: free slot, fresh generation, generational id
@@ -188,6 +212,7 @@ pub fn gpu_model_register_staged(m: GpuStagedModel) -> u64 needs { GpuHost } {
         a_joint_bounds: m.a_joint_bounds,
         a_slots: m.a_slots,
         a_textures: m.a_textures,
+        a_tangents: m.a_tangents,
     })
     let id = gpu_id(slot, generation)
     if m.rigid { let _ = gpu_model_set_surface(id, true) }
@@ -195,7 +220,7 @@ pub fn gpu_model_register_staged(m: GpuStagedModel) -> u64 needs { GpuHost } {
 }
 
 priv fn gpu_model_free_arrays(m: GpuModel) needs { GpuHost } {
-    for id in [m.a_vertices, m.a_indices, m.a_materials, m.a_joint_bounds, m.a_slots, m.a_textures] { GpuHost.array_free(id) }
+    for id in [m.a_vertices, m.a_indices, m.a_materials, m.a_joint_bounds, m.a_slots, m.a_textures, m.a_tangents, m.a_normals] { GpuHost.array_free(id) }
 }
 
 /// Frees a slot, with the instances already submitted for it this frame.

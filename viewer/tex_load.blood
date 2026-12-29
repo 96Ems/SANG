@@ -64,72 +64,55 @@ fn tex_static_bytes(ids: [u64], textured_model_materials: [u64]) -> u64 needs { 
     total
 }
 
-/// Upload all baseColorTexture REFERENCED by the GLB materials.
-/// Returns GPU ids indexed by glTF texture index (0 = not uploaded) —
-/// format expected by gpu_model_bind_textures. Prints `gpu.tex ...` per
-/// texture. Explicit Err(str) on any error.
-fn tex_upload_base_colors(file: sang.GlbFile) -> Result<Vec<u64>, str> needs { sang.GpuHost, std.sys.Stdio } {
-    let textures_res: Result<Vec<sang.GlbTextureInfo>, str> = try {
-        Result.Ok { value: sang.glb_textures(file)? }
-    } catch {
-        err => Result.Err { error: sang.glb_error_message(err) },
+/// Upload EVERY texture referenced by the GLB materials (baseColorTexture in
+/// sRGB, normalTexture as linear data) through the library single call
+/// sang.glb_upload_material_textures, then print one grep-able proof line per
+/// uploaded glTF texture (R6 format + the normal= flag: 0 = sRGB color,
+/// 1 = linear normal data).
+/// Returns GPU ids indexed by glTF texture index (0 = not uploaded) — the
+/// format expected by gpu_model_bind_textures. Explicit Err(str) on any error.
+fn tex_upload_textures(file: sang.GlbFile) -> Result<Vec<u64>, str> needs { sang.GpuHost, std.sys.Stdio } {
+    let ids = try { sang.glb_upload_material_textures(file)? } catch {
+        err => return Result.Err { error: sang.glb_error_message(err) },
     }
-    let textures = match textures_res {
-        .Ok(v) => v,
-        .Err(e) => { return Result.Err { error: e } },
+    let info = try { sang.glb_info(file)? } catch {
+        err => return Result.Err { error: sang.glb_error_message(err) },
     }
-    let info_res: Result<sang.GlbInfo, str> = try {
-        Result.Ok { value: sang.glb_info(file)? }
-    } catch {
-        err => Result.Err { error: sang.glb_error_message(err) },
-    }
-    let info = match info_res {
-        .Ok(v) => v,
-        .Err(e) => { return Result.Err { error: e } },
-    }
-    let ids: Vec<u64> = Vec.with_capacity<u64>(textures.len())
-    for _ in 0..textures.len() { ids.push(0u64) }
+    let printed: Vec<u64> = Vec.with_capacity<u64>(ids.len())
+    for _ in 0..ids.len() { printed.push(0u64) }
     for m in 0..info.material_count {
-        let res_res: Result<Option<sang.GlbResolvedBaseColor>, str> = try {
-            Result.Ok { value: sang.glb_resolve_base_color(file, m)? }
-        } catch {
-            err => Result.Err { error: sang.glb_error_message(err) },
+        let rb = try { sang.glb_resolve_base_color(file, m)? } catch {
+            err => return Result.Err { error: sang.glb_error_message(err) },
         }
-        let resolved = match res_res {
-            .Ok(v) => v,
-            .Err(e) => { return Result.Err { error: e } },
-        }
-        match resolved {
+        match rb {
+            .Some(r) => tex_proof_line(ids.view_of(), mut printed, m, r.texture, r.mime, r.sampler),
             .None => {},
-            .Some(r) => {
-                // Dedup: a glTF texture is uploaded only once.
-                if ids[r.texture] == 0u64 {
-                    let bytes_res: Result<Vec<u8>, str> = try {
-                        Result.Ok { value: sang.glb_image_bytes(file, r.image)? }
-                    } catch {
-                        err => Result.Err { error: sang.glb_error_message(err) },
-                    }
-                    let bytes = match bytes_res {
-                        .Ok(v) => v,
-                        .Err(e) => { return Result.Err { error: e } },
-                    }
-                    let id = sang.gpu_upload_texture(bytes.view_of(), sang.gpu_tex_format_of_mime(r.mime), r.sampler)
-                    if id == 0u64 {
-                        return Result.Err { error: "glTF texture upload ${r.texture} failed (GPU error ${sang.gpu_last_error()})" }
-                    }
-                    ids[r.texture] = id
-                    let ti_opt = sang.gpu_tex_info(id)
-                    match ti_opt {
-                        .None => {},
-                        .Some(ti) => {
-                            let _ = print_out("gpu.tex id=${id} gltf=${r.texture} material=${m} mime=${r.mime} ${ti.width}x${ti.height} levels=${ti.levels} format=${ti.format} sampler=${r.sampler.mag_filter}/${r.sampler.min_filter}/${r.sampler.wrap_s}/${r.sampler.wrap_t}\n")
-                        },
-                    }
-                }
-            },
+        }
+        let rn = try { sang.glb_resolve_normal(file, m)? } catch {
+            err => return Result.Err { error: sang.glb_error_message(err) },
+        }
+        match rn {
+            .Some(r) => tex_proof_line(ids.view_of(), mut printed, m, r.texture, r.mime, r.sampler),
+            .None => {},
         }
     }
     Result.Ok { value: ids }
+}
+
+/// One grep-able proof line per uploaded glTF texture (R6 format + the
+/// normal= flag read back from the GPU table: 0 = sRGB color, 1 = linear
+/// normal data). Printed at most once per glTF texture.
+fn tex_proof_line(ids: [u64], mut printed: Vec<u64>, m: u64, texture: u64, mime: str, sampler: sang.GlbSamplerInfo) needs { sang.GpuHost, std.sys.Stdio } {
+    if ids[texture] != 0u64 && printed[texture] == 0u64 {
+        printed[texture] = 1u64
+        let id = ids[texture]
+        match sang.gpu_tex_info(id) {
+            .None => {},
+            .Some(ti) => {
+                let _ = print_out("gpu.tex id=${id} gltf=${texture} material=${m} mime=${mime} ${ti.width}x${ti.height} levels=${ti.levels} format=${ti.format} sampler=${sampler.mag_filter}/${sampler.min_filter}/${sampler.wrap_s}/${sampler.wrap_t} normal=${ti.normal}\n")
+            },
+        }
+    }
 }
 
 /// Build + bind TEXTURED of a multi-primitive rigged scene (R2 path).
@@ -173,7 +156,7 @@ fn tex_build_rigged_path(scene: sang.GlbRiggedScene, model_path: str) -> Result<
         .Ok(v) => v,
         .Err(e) => { return Result.Err { error: e } },
     }
-    let up = tex_upload_base_colors(file)
+    let up = tex_upload_textures(file)
     let ids = match up {
         .Ok(v) => v,
         .Err(e) => { return Result.Err { error: e } },
@@ -193,7 +176,7 @@ fn tex_build_legacy_path(model: sang.GlbModel, model_path: str) -> Result<sang.G
         .Ok(v) => v,
         .Err(e) => { return Result.Err { error: e } },
     }
-    let up = tex_upload_base_colors(file)
+    let up = tex_upload_textures(file)
     let ids = match up {
         .Ok(v) => v,
         .Err(e) => { return Result.Err { error: e } },
@@ -215,7 +198,7 @@ fn tex_build_rigged_path_ex(scene: sang.GlbRiggedScene, model_path: str) -> Resu
         .Ok(v) => v,
         .Err(e) => { return Result.Err { error: e } },
     }
-    let up = tex_upload_base_colors(file)
+    let up = tex_upload_textures(file)
     let ids = match up {
         .Ok(v) => v,
         .Err(e) => { return Result.Err { error: e } },

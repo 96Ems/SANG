@@ -336,6 +336,10 @@ module documents in this directory.
 - glb_sampler (fn)
 - glb_resolve_base_color (fn)
 
+- glb_resolve_normal (fn) — (file, material_index) -> Option<GlbResolvedNormal>: validated normalTexture chain (texture -> image -> sampler + scale), .None when absent
+- GlbResolvedNormal (struct) — material, texture, image, mime, byte_length, buffer_view, sampler, scale
+- glb_upload_material_textures (fn) — (file) -> Vec<u64> needs { GpuHost } fails { GlbError }: uploads every material texture in one call (baseColor sRGB, normalTexture linear data), ids indexed by glTF texture index; refuses ConflictingTextureRoles and TextureUploadFailed
+
 ## Gpu — gpu.blood
 
 - GpuVertex (struct)
@@ -648,6 +652,8 @@ module documents in this directory.
 - gpu_set_visual_time (fn)
 - gpu_model_info (fn)
 - gpu_debug_read_skin_vertex (fn)
+- gpu_debug_read_tangent (fn)
+- gpu_debug_read_normal_params (fn)
 - gpu_debug_read_model_material (fn)
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)
@@ -683,6 +689,7 @@ module documents in this directory.
 - gpu_tex_format_of_mime (fn)
 - GpuTexInfo (struct)
 - gpu_upload_texture (fn)
+- gpu_upload_normal_texture (fn)
 - gpu_free_texture (fn)
 - gpu_set_textures_enabled (fn)
 - gpu_set_material_textures (fn)
@@ -690,6 +697,24 @@ module documents in this directory.
 - gpu_tex_info (fn)
 - gpu_tex_read_pixel (fn)
 - gpu_model_tex_slots (fn)
+
+## Normal Maps — tangent.blood, tex_normal.blood
+
+- compute_mesh_tangents (fn)
+- tangent_fallback_for_normal (fn)
+- tangent_bitangent (fn)
+- tangent_normal_to_world (fn)
+- gpu_upload_normal_texture (fn)
+- gpu_tex_normal_mip (fn)
+- gpu_tex_normal_chain (fn)
+- normal_toksvig_roughness (fn)
+- gpu_debug_read_tangent (fn)
+- gpu_debug_read_normal_params (fn)
+
+Normal maps use linear RGB data, UV tangent frames and renormalized mips;
+alpha carries the Toksvig roughness factor. See normal-maps.md for the
+textured-model-path contract and examples/normal_map for the reproducible
+armoured-door bake and HDR comparison.
 
 ## Gpu Timing — gpu_timing.blood
 

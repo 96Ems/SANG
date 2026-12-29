@@ -1,0 +1,648 @@
+/// Tests of the normal-maps glTF reading increment: normalTexture parsing
+/// (index, texCoord, scale), TANGENT attribute sanitization, computed
+/// tangents when the attribute is absent, the empty stream without a
+/// normal map, and the refusal boundaries until the rendering increment.
+/// Fixtures reuse the package-visible helpers of glb_tests.blood,
+/// glb_material_tests.blood and glb_texture_tests.blood (build_glb,
+/// mini_bin, push_f32, r6t_rig_uv_json, r6t_rig_uv_bin, mat_textured_json).
+namespace sang
+
+priv fn nm_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 0.00001f32
+}
+
+priv fn nm_v4_near(t: math.Vec4, x: f32, y: f32, z: f32, w: f32) -> bool {
+    nm_near(t.x, x) && nm_near(t.y, y) && nm_near(t.z, z) && nm_near(t.w, w)
+}
+
+/// Triangle model data without a tangent stream, for the GPU upload tests.
+priv fn nm_gpu_triangle() -> GpuModelData {
+    let v = gpu_skin_vertex_none()
+    v.normal = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    GpuModelData {
+        vertices: [v.clone(), v.clone(), v], indices: [0, 1, 2], materials: [gpu_model_material_none()], joint_count: 0, primitive_count: 1,
+        mat_gltf_textures: [0], mat_slots: [], slot_textures: [],
+    }
+}
+
+/// Material with a normalTexture (index 0, texCoord 0, scale 0.5).
+fn nm_mat_json() -> str {
+    "{\"name\":\"nm_mat\",\"normalTexture\":{\"index\":0,\"texCoord\":0,\"scale\":0.5}}"
+}
+
+/// Material with an unsupported texCoord set on the normalTexture.
+fn nm_mat_bad_texcoord_json() -> str {
+    "{\"name\":\"nm_bad\",\"normalTexture\":{\"index\":0,\"texCoord\":1}}"
+}
+
+fn nm_acc_tangent() -> str {
+    "{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}"
+}
+
+fn nm_bv_tangent() -> str {
+    "{\"buffer\":0,\"byteOffset\":256,\"byteLength\":48}"
+}
+
+fn nm_acc_uv() -> str {
+    "{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}"
+}
+
+fn nm_bv_uv() -> str {
+    "{\"buffer\":0,\"byteOffset\":256,\"byteLength\":24}"
+}
+
+/// Mini-rig JSON with one extra attribute (accessor 8 / bufferView 8 at
+/// offset 256) and a parameterized material. Same layout as
+/// r6t_rig_uv_json (glb_texture_tests.blood) with the material passed in.
+fn nm_rig_json(attr_name: str, attr_accessor: str, attr_bv: str, extra_len: u64, material: str) -> str {
+    let total = 256u64 + extra_len
+    let prims = "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3,\"${attr_name}\":8},\"indices\":4,\"mode\":4,\"material\":0}"
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1],\"mesh\":0,\"skin\":0},{\"name\":\"joint\"}],\"meshes\":[{\"primitives\":[${prims}]}],\"materials\":[${material}],\"skins\":[{\"joints\":[1],\"inverseBindMatrices\":5}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":6,\"output\":7,\"interpolation\":\"LINEAR\"}]}],\"buffers\":[{\"byteLength\":${total}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":152,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":216,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":224,\"byteLength\":32},${attr_bv}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":5,\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},${attr_accessor}]}"
+}
+
+/// 48 bytes: 3 TANGENT VEC4 f32, (1,0,0,1), (0,1,0,-1), (0,0,1,1).
+/// The third is parallel to the +Z normal: degenerate, must fall back.
+fn nm_tangent_bytes() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, -1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 1.0f32)
+    w.into_vec()
+}
+
+/// 24 bytes: 3 TEXCOORD_0 VEC2 f32, (0,0), (1,0), (0,1).
+fn nm_uv_bytes() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    w.into_vec()
+}
+
+test "glb normal: normalTexture parsed and file TANGENT sanitized" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    assert scene.primitives.len() == 1u64
+    assert scene.primitives[0u64].material.normal_texture == 0u64
+    assert scene.primitives[0u64].material.normal_texcoord == 0u64
+    assert nm_near(scene.primitives[0u64].material.normal_scale, 0.5f32)
+    assert scene.primitives[0u64].material.base_color_texture == GLB_TEXTURE_NONE
+    assert scene.primitives[0u64].tangents.len() == 3u64
+    assert nm_v4_near(scene.primitives[0u64].tangents[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert nm_v4_near(scene.primitives[0u64].tangents[1u64], 0.0f32, 1.0f32, 0.0f32, -1.0f32)
+    // File tangent parallel to the normal: fallback (1,0,0) with w +1.
+    assert nm_v4_near(scene.primitives[0u64].tangents[2u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "glb normal: without TANGENT, tangents are computed from positions normals and UVs" {
+    let file = glb_parse(build_glb(nm_rig_json("TEXCOORD_0", nm_acc_uv(), nm_bv_uv(), 24u64, nm_mat_json()), r6t_rig_uv_bin(nm_uv_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    assert scene.primitives.len() == 1u64
+    assert scene.primitives[0u64].tangents.len() == 3u64
+    let i = 0u64
+    while i < 3u64 {
+        // Mini-rig triangle (0,0,0),(1,0,0),(0,1,0), normals +Z, UVs
+        // (0,0),(1,0),(0,1): exact +X tangent, w +1 (hand-computed).
+        assert nm_v4_near(scene.primitives[0u64].tangents[i], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i += 1u64
+    }
+}
+
+test "glb normal: material without normalTexture keeps an empty tangent stream" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, mat_textured_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    assert scene.primitives.len() == 1u64
+    assert scene.primitives[0u64].material.normal_texture == GLB_TEXTURE_NONE
+    assert scene.primitives[0u64].tangents.len() == 0u64
+}
+
+test "glb normal: texCoord other than 0 on normalTexture is refused" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_bad_texcoord_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let refused = try {
+        let _scene = glb_load_rigged_scene_textured(file)?
+        _scene.primitives.len() == 0u64
+    } catch {
+        GlbError.UnsupportedTexcoordSet { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb normal: historical rigged mode still refuses any texture" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let refused = try {
+        let _scene = glb_load_rigged_scene(file)?
+        _scene.primitives.len() == 0u64
+    } catch {
+        GlbError.UnsupportedTexture { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb normal: file tangents are orthogonalized normalized and keep the w sign" {
+    let normals: Vec<math.Vec3> = []
+    let i = 0u64
+    while i < 4u64 {
+        normals.push(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        i += 1u64
+    }
+    let flat: Vec<f32> = []
+    flat.push(1.0f32)
+    flat.push(0.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    flat.push(0.0f32)
+    flat.push(-1.0f32)
+    flat.push(0.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    flat.push(1.0f32)
+    flat.push(2.0f32)
+    flat.push(0.0f32)
+    flat.push(2.0f32)
+    flat.push(5.0f32)
+    let out = sanitize_file_tangents(flat, normals)?
+    assert out.len() == 4u64
+    assert nm_v4_near(out[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert nm_v4_near(out[1u64], 0.0f32, 1.0f32, 0.0f32, -1.0f32)
+    // v2 parallel to the normal: fallback (1,0,0) with the file w sign +1.
+    assert nm_v4_near(out[2u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // v3 (2,0,2,5): orthogonalized to (2,0,0), normalized, w sanitized +1.
+    assert nm_v4_near(out[3u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "glb normal: non-finite file tangent is refused, never NaN" {
+    let zero = 0.0f32
+    let nan = zero / zero
+    let normals: Vec<math.Vec3> = []
+    normals.push(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    let flat: Vec<f32> = []
+    flat.push(nan)
+    flat.push(0.0f32)
+    flat.push(0.0f32)
+    flat.push(1.0f32)
+    let refused = try {
+        let _t = sanitize_file_tangents(flat, normals)?
+        _t.len() == 0u64
+    } catch {
+        GlbError.BadFieldType { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb normal: legacy textured path parses normalTexture and reads tangents" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let model = glb_load_model_textured(file)?
+    assert model.mesh.material.normal_texture == 0u64
+    assert nm_near(model.mesh.material.normal_scale, 0.5f32)
+    assert model.mesh.tangents.len() == 3u64
+    assert nm_v4_near(model.mesh.tangents[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert nm_v4_near(model.mesh.tangents[1u64], 0.0f32, 1.0f32, 0.0f32, -1.0f32)
+    assert nm_v4_near(model.mesh.tangents[2u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "glb normal: legacy historical mode keeps normalTexture unparsed and the stream empty" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let model = glb_load_model(file)?
+    assert model.mesh.material.normal_texture == GLB_TEXTURE_NONE
+    assert model.mesh.tangents.len() == 0u64
+}
+
+test "glb normal: gpu model build carries the tangent stream, empty without a normal map" {
+    let file = glb_parse(build_glb(nm_rig_json("TEXCOORD_0", nm_acc_uv(), nm_bv_uv(), 24u64, nm_mat_json()), r6t_rig_uv_bin(nm_uv_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    let data = gpu_model_build_textured(scene)?
+    assert data.vertices.len() == 3u64
+    assert data.tangents.len() == 3u64
+    assert nm_v4_near(data.tangents[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let file2 = glb_parse(build_glb(nm_rig_json("TEXCOORD_0", nm_acc_uv(), nm_bv_uv(), 24u64, mat_textured_json()), r6t_rig_uv_bin(nm_uv_bytes())))?
+    let scene2 = glb_load_rigged_scene_textured(file2)?
+    let data2 = gpu_model_build_textured(scene2)?
+    assert data2.vertices.len() == 3u64
+    assert data2.tangents.len() == 0u64
+}
+
+test "glb normal: legacy gpu model build carries the tangent stream, empty without a normal map" {
+    let file = glb_parse(build_glb(nm_rig_json("TANGENT", nm_acc_tangent(), nm_bv_tangent(), 48u64, nm_mat_json()), r6t_rig_uv_bin(nm_tangent_bytes())))?
+    let model = glb_load_model_textured(file)?
+    let data = gpu_model_build_legacy_textured(model)?
+    assert data.vertices.len() == 3u64
+    assert data.tangents.len() == 3u64
+    assert nm_v4_near(data.tangents[0u64], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert nm_v4_near(data.tangents[1u64], 0.0f32, 1.0f32, 0.0f32, -1.0f32)
+    // Same policy as the rigged builder: the historical build of a load
+    // that read tangents carries the stream too.
+    let data_h = gpu_model_build_legacy_with(model, gpu_legacy_default_material())?
+    assert data_h.tangents.len() == 3u64
+    // Base color texture but no normalTexture: the loader computed no
+    // tangents, the builder keeps an empty stream (zero cost). The
+    // fixture carries TEXCOORD_0 — the textured build refuses a
+    // baseColorTexture without UVs (MissingTexcoord).
+    let file2 = glb_parse(build_glb(nm_rig_json("TEXCOORD_0", nm_acc_uv(), nm_bv_uv(), 24u64, mat_textured_json()), r6t_rig_uv_bin(nm_uv_bytes())))?
+    let model2 = glb_load_model_textured(file2)?
+    let data2 = gpu_model_build_legacy_textured(model2)?
+    assert data2.vertices.len() == 3u64
+    assert data2.tangents.len() == 0u64
+}
+
+test "glb normal: 2b tangent stream uploads apart and reads back, absent without a map" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        assert std.mem.size_of<math.Vec4>() == 16
+        let data = nm_gpu_triangle()
+        let stream: Vec<math.Vec4> = []
+        stream.push(math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+        stream.push(math.Vec4.new(0.0f32, 1.0f32, 0.0f32, -1.0f32))
+        stream.push(math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32))
+        data.tangents = stream
+        let id = gpu_upload_static_model(data)
+        assert id != 0u64
+        let t0 = gpu_debug_read_tangent(id, 0u64)
+        assert t0.len() == 4u64
+        assert std.f32.from_bits(t0[0u64].to_u32()) == 1.0f32
+        assert std.f32.from_bits(t0[3u64].to_u32()) == 1.0f32
+        let t1 = gpu_debug_read_tangent(id, 1u64)
+        assert std.f32.from_bits(t1[1u64].to_u32()) == 1.0f32
+        assert std.f32.from_bits(t1[3u64].to_u32()) == -1.0f32
+        assert gpu_debug_read_tangent(id, 3u64).len() == 0u64
+        let plain = gpu_upload_static_model(nm_gpu_triangle())
+        assert plain != 0u64
+        assert gpu_debug_read_tangent(plain, 0u64).len() == 0u64
+        gpu_reset()
+    }
+}
+
+test "glb normal: 2b a tangent stream of the wrong length is refused" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = nm_gpu_triangle()
+        let stream: Vec<math.Vec4> = []
+        stream.push(math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+        data.tangents = stream
+        assert gpu_upload_static_model(data) == 0u64
+        assert gpu_last_error() == GPU_ERR_BAD_ARG
+        gpu_reset()
+    }
+}
+
+test "glb normal: 2c bind maps normal textures into the shared slot pool" {
+    let file = glb_parse(build_glb(nm_rig_json("TEXCOORD_0", nm_acc_uv(), nm_bv_uv(), 24u64, nm_mat_json()), r6t_rig_uv_bin(nm_uv_bytes())))?
+    let scene = glb_load_rigged_scene_textured(file)?
+    let data = gpu_model_build_textured(scene)?
+    assert data.mat_gltf_normal_textures.len() == 1u64
+    assert data.mat_gltf_normal_textures[0u64] == 1u64
+    assert nm_near(data.mat_normal_scales[0u64], 0.5f32)
+    let ids: Vec<u64> = []
+    ids.push(77u64)
+    let bound = gpu_model_bind_textures(move data, ids.view_of())?
+    assert bound.mat_slots[0u64] == GPU_TEX_SLOT_NONE
+    assert bound.mat_normal_slots[0u64] == 0u32
+    assert bound.slot_textures.len() == 1u64
+    assert bound.slot_textures[0u64] == 77u64
+}
+
+test "glb normal: 2c a normal map sharing its base color texture reuses the slot" {
+    let data = GpuModelData {
+        vertices: [], indices: [], materials: [], joint_count: 0u64, primitive_count: 0u64,
+        mat_gltf_textures: [1u64],
+        mat_gltf_normal_textures: [1u64],
+    }
+    let ids: Vec<u64> = []
+    ids.push(77u64)
+    let bound = gpu_model_bind_textures(move data, ids.view_of())?
+    assert bound.mat_slots[0u64] == 0u32
+    assert bound.mat_normal_slots[0u64] == 0u32
+    assert bound.slot_textures.len() == 1u64
+}
+
+test "glb normal: 2c the shared pool overflow refuses explicitly" {
+    let data = GpuModelData {
+        vertices: [], indices: [], materials: [], joint_count: 0u64, primitive_count: 0u64,
+        mat_gltf_textures: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64],
+        mat_gltf_normal_textures: [9u64],
+    }
+    let ids: Vec<u64> = []
+    for i in 11u64..20u64 { ids.push(i) }
+    let refused = try {
+        let _b = gpu_model_bind_textures(move data, ids.view_of())?
+        false
+    } catch {
+        GlbError.TooManyModelTextures { .. } => true,
+        _ => ?
+    }
+    assert refused
+}
+
+test "glb normal: 2c gpu_model_add stores the per-material normal params" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let data = nm_gpu_triangle()
+        let bslots: Vec<u32> = []
+        bslots.push(GPU_TEX_SLOT_NONE)
+        data.mat_slots = bslots
+        let nslots: Vec<u32> = []
+        nslots.push(3u32)
+        data.mat_normal_slots = nslots
+        let scales: Vec<f32> = []
+        scales.push(0.5f32)
+        data.mat_normal_scales = scales
+        let id = gpu_upload_static_model(data)
+        assert id != 0u64
+        let words = gpu_debug_read_normal_params(id)
+        assert words.len() == 4u64
+        assert words[0u64] == 3u64
+        assert words[1u64] == std.f32.to_bits(0.5f32).to_u64()
+        let plain = gpu_upload_static_model(nm_gpu_triangle())
+        assert plain != 0u64
+        assert gpu_debug_read_normal_params(plain).len() == 0u64
+        gpu_reset()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering increment — the standard texture path must upload normal maps
+// too. Fixtures: small rigged GLB (mini-rig layout + TEXCOORD_0) with
+// embedded PNG images generated by encode_png_rgb (glb_render.blood).
+// ---------------------------------------------------------------------------
+
+/// 2x2 RGB color map: red, green / blue, white.
+fn nm2_png_color() -> Vec<u8> {
+    let px: Vec<u8> = []
+    for b in [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8] { px.push(b) }
+    encode_png_rgb(2u64, 2u64, px.view_of())
+}
+
+/// 2x2 RGB normal map: flat (128,128,255) but one bumped texel (255,128,255).
+fn nm2_png_normal() -> Vec<u8> {
+    let px: Vec<u8> = []
+    for b in [128u8, 128u8, 255u8, 255u8, 128u8, 255u8, 128u8, 128u8, 255u8, 128u8, 128u8, 255u8] { px.push(b) }
+    encode_png_rgb(2u64, 2u64, px.view_of())
+}
+
+/// Small rigged GLB with TEXCOORD_0 and two embedded PNG images.
+/// BIN: mini_bin() (256 B) + UVs f32 VEC2 x3 (24 B at 256) + png0 (+ pad to 4)
+/// + png1. bufferViews 8 = UVs, 9 = image 0, 10 = image 1; accessor 8 = UVs.
+/// mats / texs / imgs are JSON array contents (without brackets).
+fn nm2_glb(mats: str, texs: str, imgs: str, png0: Vec<u8>, png1: Vec<u8>) -> Vec<u8> {
+    let p0_off = 280u64
+    let p0_len = png0.len()
+    let p1_len = png1.len()
+    let p0_pad = (4u64 - p0_len % 4u64) % 4u64
+    let p1_off = p0_off + p0_len + p0_pad
+    let total = p1_off + p1_len
+    let prims = "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3,\"TEXCOORD_0\":8},\"indices\":4,\"mode\":4,\"material\":0}"
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1],\"mesh\":0,\"skin\":0},{\"name\":\"joint\"}],\"meshes\":[{\"primitives\":[${prims}]}],\"materials\":[${mats}],\"images\":[${imgs}],\"textures\":[${texs}],\"skins\":[{\"joints\":[1],\"inverseBindMatrices\":5}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":6,\"output\":7,\"interpolation\":\"LINEAR\"}]}],\"buffers\":[{\"byteLength\":${total}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":152,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":216,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":224,\"byteLength\":32},{\"buffer\":0,\"byteOffset\":256,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":${p0_off},\"byteLength\":${p0_len}},{\"buffer\":0,\"byteOffset\":${p1_off},\"byteLength\":${p1_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":5,\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}]}"
+    let bin = mini_bin()
+    let w = std.bytes.Writer.new()
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    for b in w.into_vec() { bin.push(b) }
+    for b in png0 { bin.push(b) }
+    for _ in 0..p0_pad { bin.push(0u8) }
+    for b in png1 { bin.push(b) }
+    build_glb(json, bin)
+}
+
+/// Material with baseColorTexture 0 + normalTexture 1 (scale 0.5).
+fn nm2_mats_both() -> str {
+    "{\"name\":\"m\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"normalTexture\":{\"index\":1,\"scale\":0.5}}"
+}
+
+/// Two glTF textures over two images.
+fn nm2_texs_two() -> str {
+    "{\"source\":0},{\"source\":1}"
+}
+
+/// Two embedded PNG images (bufferViews 9 and 10).
+fn nm2_imgs_two() -> str {
+    "{\"mimeType\":\"image/png\",\"bufferView\":9},{\"mimeType\":\"image/png\",\"bufferView\":10}"
+}
+
+test "glb normal: repro — the base-color-only upload leaves a normal-mapped model unbindable" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let file = glb_parse(nm2_glb(nm2_mats_both(), nm2_texs_two(), nm2_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+        // OLD viewer flow (base-color-only upload, before the fix):
+        // upload the base colors only, ids indexed by glTF texture index.
+        let ids: Vec<u64> = []
+        ids.push(0u64)
+        ids.push(0u64)
+        let resolved = glb_resolve_base_color(file, 0u64)?
+        match resolved {
+            .Some(r) => {
+                let bytes = glb_image_bytes(file, r.image)?
+                ids[r.texture] = gpu_upload_texture(bytes.view_of(), gpu_tex_format_of_mime(r.mime), r.sampler)
+                assert ids[r.texture] != 0u64
+            },
+            .None => { assert false },
+        }
+        let scene = glb_load_rigged_scene_textured(file)?
+        let data = gpu_model_build_textured(scene)?
+        // The builder keys the normal map: glTF texture 1 + 1 = 2.
+        assert data.mat_gltf_normal_textures[0u64] == 2u64
+        // gpu_model_bind_textures demands an id for the normal map index,
+        // never uploaded above -> explicit IndexOutOfRange (the defect).
+        let code = try {
+            let _b = gpu_model_bind_textures(move data, ids.view_of())?
+            0u64
+        } catch {
+            e => error_code_of(e),
+        }
+        assert code == 12u64
+        gpu_reset()
+    }
+}
+
+
+
+
+
+
+
+/// Material without normalTexture (base color only).
+fn nm2_mats_plain() -> str {
+    "{\"name\":\"m\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}"
+}
+
+/// Material whose normalTexture index is out of range (textures len = 2).
+fn nm2_mats_badindex() -> str {
+    "{\"name\":\"m\",\"normalTexture\":{\"index\":5}}"
+}
+
+/// Material whose normalTexture uses texCoord set 1 (refused).
+fn nm2_mats_badtexcoord() -> str {
+    "{\"name\":\"m\",\"normalTexture\":{\"index\":1,\"texCoord\":1}}"
+}
+
+/// One glTF texture over image 0.
+fn nm2_texs_one() -> str {
+    "{\"source\":0}"
+}
+
+/// One embedded PNG image (bufferView 9).
+fn nm2_imgs_one() -> str {
+    "{\"mimeType\":\"image/png\",\"bufferView\":9}"
+}
+
+test "glb normal: glb_resolve_normal resolves the normalTexture chain" {
+    let f0 = glb_parse(nm2_glb(nm2_mats_plain(), nm2_texs_two(), nm2_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+    match glb_resolve_normal(f0, 0u64)? {
+        .None => {},
+        .Some(_) => { assert false },
+    }
+    let f1 = glb_parse(nm2_glb(nm2_mats_both(), nm2_texs_two(), nm2_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+    match glb_resolve_normal(f1, 0u64)? {
+        .Some(r) => {
+            assert r.texture == 1u64
+            assert r.image == 1u64
+            assert r.mime == "image/png"
+            assert nm_near(r.scale, 0.5f32)
+            assert r.sampler.mag_filter == GLB_FILTER_LINEAR
+        },
+        .None => { assert false },
+    }
+    let f2 = glb_parse(nm2_glb(nm2_mats_badindex(), nm2_texs_two(), nm2_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+    let c2 = try {
+        let _r = glb_resolve_normal(f2, 0u64)?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+    assert c2 == 12u64
+    let f3 = glb_parse(nm2_glb(nm2_mats_badtexcoord(), nm2_texs_two(), nm2_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+    let c3 = try {
+        let _r = glb_resolve_normal(f3, 0u64)?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+    assert c3 == 47u64
+}
+
+test "glb normal: glb_upload_material_textures uploads color (sRGB) + normal (linear) and binds" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let f = glb_parse(nm2_glb(nm2_mats_both(), nm2_texs_two(), nm2_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+        let ids = glb_upload_material_textures(f)?
+        assert ids.len() == 2u64
+        assert ids[0u64] != 0u64
+        assert ids[1u64] != 0u64
+        assert ids[0u64] != ids[1u64]
+        match gpu_tex_info(ids[0u64]) {
+            .Some(ti) => { assert ti.normal == 0u64 },
+            .None => { assert false },
+        }
+        match gpu_tex_info(ids[1u64]) {
+            .Some(ti) => {
+                assert ti.normal == 1u64
+                assert ti.width == 2u64
+                assert ti.height == 2u64
+            },
+            .None => { assert false },
+        }
+        match gpu_tex_read_pixel(ids[1u64], 0u64, 0u64, 0u64) {
+            .Some(px) => { assert px == (128u64, 128u64, 255u64, 255u64) },
+            .None => { assert false },
+        }
+        let sc = glb_load_rigged_scene_textured(f)?
+        let d = gpu_model_build_textured(sc)?
+        let bound = gpu_model_bind_textures(move d, ids.view_of())?
+        assert bound.mat_slots[0u64] == 0u32
+        assert bound.mat_normal_slots[0u64] == 1u32
+        assert bound.slot_textures.len() == 2u64
+        assert bound.slot_textures[0u64] == ids[0u64]
+        assert bound.slot_textures[1u64] == ids[1u64]
+        assert nm_near(bound.mat_normal_scales[0u64], 0.5f32)
+        assert gpu_free_texture(ids[0u64])
+        assert gpu_free_texture(ids[1u64])
+        gpu_reset()
+    }
+}
+
+test "glb normal: a glTF texture used as both color and normal is refused" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let mats = "{\"name\":\"a\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}},{\"name\":\"b\",\"normalTexture\":{\"index\":0}}"
+        let f = glb_parse(nm2_glb(mats, nm2_texs_one(), nm2_imgs_one(), nm2_png_color(), nm2_png_normal()))?
+        let refused = try {
+            let _ids = glb_upload_material_textures(f)?
+            false
+        } catch {
+            GlbError.ConflictingTextureRoles { texture } => texture == 0u64,
+            _ => ?
+        }
+        assert refused
+        let mats2 = "{\"name\":\"m\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"normalTexture\":{\"index\":0}}"
+        let f2 = glb_parse(nm2_glb(mats2, nm2_texs_one(), nm2_imgs_one(), nm2_png_color(), nm2_png_normal()))?
+        let refused2 = try {
+            let _ids = glb_upload_material_textures(f2)?
+            false
+        } catch {
+            GlbError.ConflictingTextureRoles { texture } => texture == 0u64,
+            _ => ?
+        }
+        assert refused2
+        gpu_reset()
+    }
+}
+
+test "glb normal: the same image under two glTF textures uploads twice with the right formats" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let texs = "{\"source\":0},{\"source\":0}"
+        let f = glb_parse(nm2_glb(nm2_mats_both(), texs, nm2_imgs_one(), nm2_png_color(), nm2_png_normal()))?
+        let ids = glb_upload_material_textures(f)?
+        assert ids[0u64] != 0u64
+        assert ids[1u64] != 0u64
+        assert ids[0u64] != ids[1u64]
+        match gpu_tex_info(ids[0u64]) {
+            .Some(ti) => { assert ti.normal == 0u64 },
+            .None => { assert false },
+        }
+        match gpu_tex_info(ids[1u64]) {
+            .Some(ti) => { assert ti.normal == 1u64 },
+            .None => { assert false },
+        }
+        assert gpu_free_texture(ids[0u64])
+        assert gpu_free_texture(ids[1u64])
+        gpu_reset()
+    }
+}
+
+test "glb normal: a corrupt image fails the upload with TextureUploadFailed" {
+    provide { sang.GpuHost } {
+        gpu_reset()
+        let garbage: Vec<u8> = []
+        for b in [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] { garbage.push(b) }
+        let f = glb_parse(nm2_glb(nm2_mats_both(), nm2_texs_two(), nm2_imgs_two(), garbage, nm2_png_normal()))?
+        let refused = try {
+            let _ids = glb_upload_material_textures(f)?
+            false
+        } catch {
+            GlbError.TextureUploadFailed { texture, code } => texture == 0u64 && code == GPU_ERR_TEX,
+            _ => ?
+        }
+        assert refused
+        gpu_reset()
+    }
+}

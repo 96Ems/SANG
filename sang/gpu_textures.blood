@@ -21,6 +21,8 @@ struct GpuTexturing {
     pub white_sampler: u32 = 0
     /// Group of a table without textures.
     pub none: u32 = 0
+    /// Shared per-material normal params when no material samples a map.
+    pub none_normals: u32 = 0
     // Pipelines of the G-buffer.
     pub gbuffer_ready: u32 = 0
     pub merged_gbuffer: u32 = 0
@@ -34,10 +36,12 @@ struct GpuTexturing {
 
 /// Sizes, slot of each material, 8 samplers, 8 textures.
 fn gpu_texture_layout(code: u64) -> u32 needs { GpuHost } fails { GpuFail } {
-    let entries = Vec.filled(18, GPU_BIND_TEXTURE | GPU_IN_FRAGMENT)
+    let entries = Vec.filled(19, GPU_BIND_TEXTURE | GPU_IN_FRAGMENT)
     entries[0] = GPU_BIND_UNIFORM | GPU_IN_FRAGMENT
     entries[1] = GPU_BIND_STORAGE | GPU_IN_FRAGMENT
     for i in 2..10u64 { entries[i] = GPU_BIND_SAMPLER | GPU_IN_FRAGMENT }
+    // 2c: per-material normal params (slot + scale), read by the fragment.
+    entries[18] = GPU_BIND_STORAGE | GPU_IN_FRAGMENT
     gpu_bind_layout(entries.view_of(), code)?
 }
 
@@ -58,10 +62,15 @@ fn GpuGraph.need_textures(mut g: GpuGraph) needs { GpuHost } fails { GpuFail } {
         g.stats.bytes_static += 4
         t.white = gpu_need(GpuHost.view(white), code)?
         t.white_sampler = gpu_sampler(GpuSamplerDesc { mip_linear: 1, wrap_u: GPU_WRAP_REPEAT, wrap_v: GPU_WRAP_REPEAT, wrap_w: GPU_WRAP_REPEAT, base_level_only: 1 }, code)?
+        // 2c: shared normal-params buffer (slot NONE) for groups without maps.
+        t.none_normals = gpu_buffer(GPU_BUF_STORAGE, 16, code)?
+        GpuHost.upload_u32(t.none_normals, 0, 4, [GPU_TEX_SLOT_NONE, 0u32, 0u32, 0u32])
+        g.stats.bytes_static += 16
         g.r.textures = t
         let slots: [u32; 1] = [GPU_TEX_SLOT_NONE]
         let ids: [u64; 0] = []
-        g.r.textures.none = g.texture_group(slots, ids)?
+        let no_normals: [u32; 0] = []
+        g.r.textures.none = g.texture_group(slots, ids, no_normals)?
         g.r.textures.ready = 1
     }
     let table = gpu_textures()
@@ -87,7 +96,7 @@ priv fn GpuGraph.upload_texture(mut g: GpuGraph, slot: u64, item: GpuTexture) ne
     GpuHost.scope(gpu_texture_scope(slot))
     let texture = gpu_need(GpuHost.texture(GpuTextureDesc {
         width: t.width.to_u32(), height: t.height.to_u32(), levels: t.levels.to_u32(),
-        format: GPU_FMT_RGBA8_SRGB, usage: GPU_TEX_BINDING | GPU_TEX_COPY_DST,
+        format: if t.normal != 0 { GPU_FMT_RGBA8 } else { GPU_FMT_RGBA8_SRGB }, usage: GPU_TEX_BINDING | GPU_TEX_COPY_DST,
     }), code)?
     for level in 0..t.levels {
         let w = tex_level_size(t.width, level)
@@ -133,10 +142,10 @@ priv const GLTF_CLAMP: u64 = 33071
 priv const GLTF_MIRROR: u64 = 33648
 
 /// Group of a material table: the slot of each material, the texture of each slot.
-priv fn GpuGraph.texture_group(mut g: GpuGraph, slots: [u32], ids: [u64]) -> u32 needs { GpuHost } fails { GpuFail } {
+priv fn GpuGraph.texture_group(mut g: GpuGraph, slots: [u32], ids: [u64], normals: [u32]) -> u32 needs { GpuHost } fails { GpuFail } {
     let code = GPU_ERR_TEX_STATE
     let info = Vec.filled(32, 0.0f32)
-    let handles = Vec.filled(18, g.r.textures.white)
+    let handles = Vec.filled(19, g.r.textures.white)
     for i in 0..GPU_TEX_MAX_SLOTS {
         handles[2 + i] = g.r.textures.white_sampler
         if i >= ids.len() { continue }
@@ -151,6 +160,14 @@ priv fn GpuGraph.texture_group(mut g: GpuGraph, slots: [u32], ids: [u64]) -> u32
     handles[1] = gpu_buffer(GPU_BUF_STORAGE, slots.len() * 4, GPU_ERR_CAPACITY)?
     GpuHost.upload_f32(handles[0], 0, 4, info.view_of())
     GpuHost.upload_u32(handles[1], 0, 4, slots)
+    // 2c: per-material normal params; the shared NONE buffer when empty.
+    if normals.len() == 0u64 {
+        handles[18] = g.r.textures.none_normals
+    } else {
+        handles[18] = gpu_buffer(GPU_BUF_STORAGE, normals.len() * 4, GPU_ERR_CAPACITY)?
+        GpuHost.upload_u32(handles[18], 0, 4, normals)
+        g.stats.bytes_static += normals.len() * 4
+    }
     g.stats.bytes_static += 128 + slots.len() * 4
     gpu_bind_group(g.r.core.texture_layout, handles.view_of(), code)?
 }
@@ -165,7 +182,8 @@ fn GpuGraph.need_material_textures(mut g: GpuGraph, material_count: u64) needs {
     while slots.len() < material_count { slots.push(GPU_TEX_SLOT_NONE) }
     GpuHost.scope(GPU_SCOPE_MATERIAL_TEXTURES)
     g.r.textures.group = 0
-    g.r.textures.group = g.texture_group(slots.view_of(), ids.view_of())?
+    let no_normals: [u32; 0] = []
+    g.r.textures.group = g.texture_group(slots.view_of(), ids.view_of(), no_normals)?
     g.r.textures.table_version = g.session.material_textures_version
     g.r.textures.texture_version = g.session.texture_version
     g.r.textures.material_count = material_count
@@ -181,8 +199,9 @@ fn GpuGraph.need_model_textures(mut g: GpuGraph, slot: u64) needs { GpuHost } fa
     if m.texture_group != 0 && m.texture_version == g.session.texture_version { return }
     let slots = gpu_read_all_u32(m.a_slots)
     let ids = gpu_read_all_u64(m.a_textures)
+    let normals = gpu_read_all_u32(m.a_normals)
     GpuHost.scope(gpu_model_textures_scope(slot))
     g.models[slot].texture_group = 0
-    g.models[slot].texture_group = g.texture_group(slots.view_of(), ids.view_of())?
+    g.models[slot].texture_group = g.texture_group(slots.view_of(), ids.view_of(), normals.view_of())?
     g.models[slot].texture_version = g.session.texture_version
 }
