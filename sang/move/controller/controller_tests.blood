@@ -1,0 +1,608 @@
+namespace sang.r#move.controller
+
+// Tests of sang.move.controller: capsule movement, walls and sliding,
+// thin-wall anti-tunneling, slopes and steep slopes, stairs/platform
+// step-up, landing, jump, custom gravity, air control, multi-DOF diagonal
+// input, typed errors and deterministic repetition with state hashes.
+
+priv fn t_world() -> MoveWorld {
+    move_world_new(2.0f32)
+}
+
+priv fn t_ground_state(x: f32, z: f32) -> MoveState {
+    MoveState {
+        position: math.Vec3.new(x, 0.0f32, z),
+        velocity: math.Vec3.ZERO,
+        grounded: true,
+        surface: MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+}
+
+priv fn t_step(s: MoveState, wish: math.Vec3, jump: bool, c: MoveConfig, mut w: MoveWorld, dt: f32) -> MoveStep fails { MoveError } {
+    move_step(s, MoveInput { wish_dir: wish, jump: jump }, c, mut w, dt)?
+}
+
+priv fn t_pen(s: MoveState, c: MoveConfig, mut w: MoveWorld) -> f32 fails { MoveError } {
+    move_penetration(mut w, s, c)?
+}
+
+test "movement: walk, friction stop, rest without jitter and stable hash" {
+    let c = MoveConfig {}
+    let w = t_world()
+    let s = t_ground_state(0.0f32, 0.0f32)
+    let x_res = move_step(s, MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }, c, mut w, MOVE_FIXED_DT)?
+    assert x_res.state.grounded
+    assert x_res.state.position.x > 0.0f32
+    assert x_res.state.position.y == 0.0f32
+    assert x_res.contact_count > 0u32
+    let saw_ground = false
+    let i = 0u64
+    while i < x_res.contact_count.to_u64() {
+        match x_res.contacts[i].kind {
+            .Ground => { saw_ground = true },
+            .Slope => (),
+            .Steep => (),
+            .Wall => (),
+            .Ceiling => (),
+        }
+        i += 1u64
+    }
+    assert saw_ground
+
+    let s1 = x_res.state
+    let max_pen = 0.0f32
+    let k = 0u64
+    while k < 180u64 {
+        let r = t_step(s1, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s1 = r.state
+        let p = t_pen(s1, c, mut w)?
+        if p > max_pen { max_pen = p }
+        k += 1u64
+    }
+    assert s1.position.x > 5.0f32
+    let speed = std.f32.sqrt(s1.velocity.x * s1.velocity.x + s1.velocity.z * s1.velocity.z)
+    assert speed <= c.max_speed + 0.001f32
+    assert max_pen <= 0.0001f32
+
+    // Coast to a full stop and stay bit-identical for 60 idle ticks.
+    let stop = 0u64
+    let moving = true
+    while stop < 240u64 && moving {
+        let r = t_step(s1, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s1 = r.state
+        if s1.velocity.x == 0.0f32 && s1.velocity.z == 0.0f32 { moving = false }
+        stop += 1u64
+    }
+    assert !moving
+    assert s1.velocity.x == 0.0f32 && s1.velocity.z == 0.0f32 && s1.velocity.y == 0.0f32
+    let rest_pos = s1.position
+    let rest_hash = move_state_hash(s1)
+    let j = 0u64
+    while j < 60u64 {
+        let r = t_step(s1, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s1 = r.state
+        assert s1.position.x.to_bits() == rest_pos.x.to_bits()
+        assert s1.position.y.to_bits() == rest_pos.y.to_bits()
+        assert s1.position.z.to_bits() == rest_pos.z.to_bits()
+        assert move_state_hash(s1) == rest_hash
+        j += 1u64
+    }
+    assert s1.grounded
+    assert s1.surface is .Ground
+}
+
+test "movement: wall blocks and slides, thin wall never tunnels, zero penetration" {
+    let c = MoveConfig {}
+    let w = t_world()
+    // 4 cm thin wall at x = 1, spanning y -1..3, z -5..5.
+    let _ = move_world_add_box(mut w, 1.0f32, -5.0f32, 1.04f32, 5.0f32, -1.0f32, 3.0f32)
+    let s = t_ground_state(0.0f32, 0.0f32)
+    let max_pen = 0.0f32
+    let saw_wall = false
+    let k = 0u64
+    while k < 90u64 {
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if r.hit_wall { saw_wall = true }
+        let p = t_pen(s, c, mut w)?
+        if p > max_pen { max_pen = p }
+        assert s.position.x <= 1.0f32 - c.radius + 0.01f32
+        k += 1u64
+    }
+    assert saw_wall
+    assert max_pen <= 0.0001f32
+
+    // Slide along the wall: pushing +x and +z moves in z while x stays blocked.
+    let z0 = s.position.z
+    let k2 = 0u64
+    while k2 < 60u64 {
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 1.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        let p = t_pen(s, c, mut w)?
+        if p > max_pen { max_pen = p }
+        assert s.position.x <= 1.0f32 - c.radius + 0.01f32
+        k2 += 1u64
+    }
+    assert s.position.z > z0 + 0.5f32
+    assert max_pen <= 0.0001f32
+
+    // Fast velocity: a 50 m/s body crosses 0.83 m per 60 Hz step, well past
+    // the 4 cm wall; the sweep must stop it on the near side.
+    let fast = t_ground_state(0.0f32, 0.0f32)
+    fast.velocity = math.Vec3.new(50.0f32, 0.0f32, 0.0f32)
+    let rfast = t_step(fast, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+    assert rfast.state.position.x <= 1.0f32 - c.radius + 0.01f32
+    assert t_pen(rfast.state, c, mut w)? <= 0.0001f32
+}
+
+test "movement: walkable ramp rises smoothly and is rest-stable; steep slope blocked" {
+    let c = MoveConfig {}
+    let w = t_world()
+    // Ramp over x in [1, 3], z in [-2, 2]: 0.5 m over 2 m (14 degrees).
+    let heights: Vec<f32> = []
+    let cx = 4u64
+    let cz = 8u64
+    let j = 0u64
+    while j <= cz {
+        let i = 0u64
+        while i <= cx {
+            heights.push(0.5f32 * i.to_f32() / 4.0f32)
+            i += 1u64
+        }
+        j += 1u64
+    }
+    move_world_set_heightfield(mut w, 1.0f32, -2.0f32, 0.5f32, cx, cz, 0.0f32, heights.view_of())
+    let s = t_ground_state(0.2f32, 0.0f32)
+    let max_pen = 0.0f32
+    let max_dy = 0.0f32
+    let saw_slope = false
+    let k = 0u64
+    while k < 120u64 && s.position.x < 2.6f32 {
+        let prev_y = s.position.y
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        let dy = s.position.y - prev_y
+        if dy > max_dy { max_dy = dy }
+        if s.surface is .Slope { saw_slope = true }
+        let p = t_pen(s, c, mut w)?
+        if p > max_pen { max_pen = p }
+        assert s.grounded
+        k += 1u64
+    }
+    assert s.position.x > 2.5f32
+    assert s.position.y > 0.35f32
+    assert saw_slope
+    assert max_dy <= 0.1f32
+    assert max_pen <= 0.0001f32
+
+    // Coast to rest on the slope, then same bits over 60 ticks.
+    let rest = s
+    let coast = 0u64
+    let still_moving = true
+    while coast < 240u64 && still_moving {
+        let r = t_step(rest, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        rest = r.state
+        if rest.velocity.x == 0.0f32 && rest.velocity.z == 0.0f32 { still_moving = false }
+        coast += 1u64
+    }
+    assert !still_moving
+    let rest_pos = rest.position
+    let rest_h = move_state_hash(rest)
+    let n = 0u64
+    while n < 60u64 {
+        let r = t_step(rest, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        rest = r.state
+        assert rest.position.x.to_bits() == rest_pos.x.to_bits()
+        assert rest.position.y.to_bits() == rest_pos.y.to_bits()
+        assert rest.position.z.to_bits() == rest_pos.z.to_bits()
+        assert move_state_hash(rest) == rest_h
+        n += 1u64
+    }
+    assert rest.grounded && rest.surface is .Slope
+
+    // Steep ramp: 1.5 m over 1 m (56 degrees, above the 45 degree limit).
+    let w2 = t_world()
+    let hs: Vec<f32> = []
+    let cx2 = 2u64
+    let cz2 = 4u64
+    let j2 = 0u64
+    while j2 <= cz2 {
+        let i2 = 0u64
+        while i2 <= cx2 {
+            hs.push(1.5f32 * i2.to_f32() / 2.0f32)
+            i2 += 1u64
+        }
+        j2 += 1u64
+    }
+    move_world_set_heightfield(mut w2, 1.0f32, -2.0f32, 0.5f32, cx2, cz2, 0.0f32, hs.view_of())
+    let st = t_ground_state(0.2f32, 0.0f32)
+    let k2 = 0u64
+    while k2 < 120u64 {
+        let r = t_step(st, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w2, MOVE_FIXED_DT)?
+        st = r.state
+        assert st.position.x < 1.15f32
+        assert st.position.y < 0.1f32
+        k2 += 1u64
+    }
+}
+
+test "movement: stairs and platform step-up, smooth rise, no penetration" {
+    let c = MoveConfig { step_height: 0.4f32 }
+    let w = t_world()
+    let _ = move_world_add_box(mut w, 1.0f32, -1.0f32, 1.5f32, 1.0f32, 0.0f32, 0.2f32)
+    let _ = move_world_add_box(mut w, 1.5f32, -1.0f32, 2.0f32, 1.0f32, 0.0f32, 0.4f32)
+    let _ = move_world_add_box(mut w, 2.0f32, -1.0f32, 2.5f32, 1.0f32, 0.0f32, 0.6f32)
+    let _ = move_world_add_box(mut w, 2.5f32, -1.0f32, 4.0f32, 1.0f32, 0.0f32, 0.6f32)
+    let s = t_ground_state(0.2f32, 0.0f32)
+    let max_pen = 0.0f32
+    let max_up = 0.0f32
+    let saw_step = false
+    let k = 0u64
+    while k < 240u64 && s.position.x < 3.2f32 {
+        let prev_y = s.position.y
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if r.stepped_up { saw_step = true }
+        let up = s.position.y - prev_y
+        if up > max_up { max_up = up }
+        let p = t_pen(s, c, mut w)?
+        if p > max_pen { max_pen = p }
+        assert s.position.y <= 0.61f32
+        k += 1u64
+    }
+    assert s.position.x > 3.1f32
+    assert s.position.y > 0.59f32
+    assert s.grounded
+    assert max_up <= 0.41f32
+    assert max_pen <= 0.0001f32
+    assert saw_step
+
+    // Drop off the platform end: lands back on the ground.
+    let drop_steps = 0u64
+    let fell = false
+    while drop_steps < 120u64 && !fell {
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        assert t_pen(s, c, mut w)? <= 0.0001f32
+        if !s.grounded { fell = true }
+        drop_steps += 1u64
+    }
+    assert fell
+    let landed = false
+    let n = 0u64
+    while n < 120u64 && !landed {
+        let r = t_step(s, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if r.landed { landed = true }
+        assert t_pen(s, c, mut w)? <= 0.0001f32
+        n += 1u64
+    }
+    assert landed
+    assert s.position.y.to_bits() == 0.0f32.to_bits()
+    assert s.grounded && s.surface is .Ground
+}
+
+test "movement: landing on a raised platform from above, then walking off" {
+    let c = MoveConfig {}
+    let w = t_world()
+    let _ = move_world_add_box(mut w, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.6f32)
+    let s = MoveState { position: math.Vec3.new(0.0f32, 3.0f32, 0.0f32) }
+    let landed = false
+    let max_pen = 0.0f32
+    let k = 0u64
+    while k < 180u64 && !landed {
+        let r = t_step(s, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if r.landed { landed = true }
+        let p = t_pen(s, c, mut w)?
+        if p > max_pen { max_pen = p }
+        k += 1u64
+    }
+    assert landed
+    assert s.grounded
+    assert s.position.y > 0.59f32 && s.position.y < 0.61f32
+    assert max_pen <= 0.0001f32
+    // Walk off the platform edge and fall to the flat ground.
+    let fell = false
+    let n = 0u64
+    while n < 240u64 && !fell {
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if !s.grounded { fell = true }
+        n += 1u64
+    }
+    assert fell
+    let landed2 = false
+    let m = 0u64
+    while m < 120u64 && !landed2 {
+        let r = t_step(s, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if r.landed { landed2 = true }
+        m += 1u64
+    }
+    assert landed2
+    assert s.position.y.to_bits() == 0.0f32.to_bits()
+    assert s.grounded && s.surface is .Ground
+}
+
+test "movement: jump, no air jump, custom gravity and air control" {
+    let c = MoveConfig {}
+    let w = t_world()
+    let s0 = t_ground_state(0.0f32, 0.0f32)
+    let j = move_step(s0, MoveInput { jump: true }, c, mut w, MOVE_FIXED_DT)?
+    assert j.jumped
+    assert !j.state.grounded
+    assert j.state.velocity.y > 0.0f32
+    assert j.state.surface is .Air
+    // Jumping again in the air is ignored.
+    let j2 = t_step(j.state, math.Vec3.ZERO, true, c, mut w, MOVE_FIXED_DT)?
+    assert !j2.jumped
+    let s = j2.state
+    let apex = s.position.y
+    let landed = false
+    let k = 0u64
+    while k < 240u64 && !landed {
+        let r = t_step(s, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if s.position.y > apex { apex = s.position.y }
+        if r.landed { landed = true }
+        assert t_pen(s, c, mut w)? <= 0.0001f32
+        k += 1u64
+    }
+    assert landed
+    assert apex > 0.5f32
+    assert s.position.y.to_bits() == 0.0f32.to_bits()
+    assert s.grounded && s.surface is .Ground
+
+    // Lower gravity gives a clearly higher jump with the same jump speed.
+    let low_c = MoveConfig { gravity: -5.0f32 }
+    let w2 = t_world()
+    let jl = move_step(s0, MoveInput { jump: true }, low_c, mut w2, MOVE_FIXED_DT)?
+    let sl = jl.state
+    let apex_low = sl.position.y
+    let landed_low = false
+    let kl = 0u64
+    while kl < 600u64 && !landed_low {
+        let r = t_step(sl, math.Vec3.ZERO, false, low_c, mut w2, MOVE_FIXED_DT)?
+        sl = r.state
+        if sl.position.y > apex_low { apex_low = sl.position.y }
+        if r.landed { landed_low = true }
+        kl += 1u64
+    }
+    assert landed_low
+    assert apex_low > apex * 2.0f32
+
+    // Air control: with gravity 0, horizontal wish accelerates a falling body.
+    let air_c = MoveConfig { gravity: 0.0f32, air_accel: 12.0f32 }
+    let w3 = t_world()
+    let sa = MoveState { position: math.Vec3.new(0.0f32, 5.0f32, 0.0f32) }
+    let ka = 0u64
+    while ka < 60u64 {
+        let r = t_step(sa, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, air_c, mut w3, MOVE_FIXED_DT)?
+        sa = r.state
+        ka += 1u64
+    }
+    assert sa.position.x > 1.0f32
+    assert sa.velocity.x > 0.0f32
+    assert !sa.grounded
+}
+
+test "movement: diagonal input is normalized (multi-DOF, no diagonal speed bonus)" {
+    let c = MoveConfig {}
+    let w = t_world()
+    let s = t_ground_state(0.0f32, 0.0f32)
+    let k = 0u64
+    while k < 60u64 {
+        let r = t_step(s, math.Vec3.new(1.0f32, 0.0f32, 1.0f32), false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        k += 1u64
+    }
+    let speed = std.f32.sqrt(s.velocity.x * s.velocity.x + s.velocity.z * s.velocity.z)
+    assert speed <= c.max_speed + 0.001f32
+    assert speed >= c.max_speed - 0.001f32
+    assert s.velocity.x > 3.0f32 && s.velocity.z > 3.0f32
+    let dx = std.f32.abs(s.velocity.x - s.velocity.z)
+    assert dx < 0.001f32
+}
+
+test "movement: typed errors on invalid config, input, state and delta" {
+    let c = MoveConfig {}
+    let w = t_world()
+    let s = t_ground_state(0.0f32, 0.0f32)
+    let inp = MoveInput {}
+    let bad_cfg = MoveConfig { radius: 0.0f32 }
+    let e1 = try {
+        let _ = move_step(s, inp, bad_cfg, mut w, MOVE_FIXED_DT)?
+        0u8
+    } catch {
+        MoveError.InvalidConfig => 1u8,
+        MoveError.InvalidInput => 2u8,
+        MoveError.InvalidState => 3u8,
+        MoveError.InvalidDelta => 4u8,
+    }
+    assert e1 == 1u8
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let bad_in = MoveInput { wish_dir: math.Vec3.new(nan, 0.0f32, 0.0f32) }
+    let e2 = try {
+        let _ = move_step(s, bad_in, c, mut w, MOVE_FIXED_DT)?
+        0u8
+    } catch {
+        MoveError.InvalidConfig => 1u8,
+        MoveError.InvalidInput => 2u8,
+        MoveError.InvalidState => 3u8,
+        MoveError.InvalidDelta => 4u8,
+    }
+    assert e2 == 2u8
+    let inf = std.f32.from_bits(0x7f800000u32)
+    let bad_s = MoveState { position: math.Vec3.new(inf, 0.0f32, 0.0f32) }
+    let e3 = try {
+        let _ = move_step(bad_s, inp, c, mut w, MOVE_FIXED_DT)?
+        0u8
+    } catch {
+        MoveError.InvalidConfig => 1u8,
+        MoveError.InvalidInput => 2u8,
+        MoveError.InvalidState => 3u8,
+        MoveError.InvalidDelta => 4u8,
+    }
+    assert e3 == 3u8
+    let e4 = try {
+        let _ = move_step(s, inp, c, mut w, 0.0f32)?
+        0u8
+    } catch {
+        MoveError.InvalidConfig => 1u8,
+        MoveError.InvalidInput => 2u8,
+        MoveError.InvalidState => 3u8,
+        MoveError.InvalidDelta => 4u8,
+    }
+    assert e4 == 4u8
+    assert move_config_valid(c)
+    assert !move_config_valid(bad_cfg)
+}
+
+test "movement: repeated scripted run gives identical per-step hashes" {
+    let c = MoveConfig {}
+    let w1 = t_world()
+    let w2 = t_world()
+    let _ = move_world_add_box(mut w1, 2.0f32, -1.0f32, 2.3f32, 1.0f32, 0.0f32, 0.5f32)
+    let _ = move_world_add_box(mut w2, 2.0f32, -1.0f32, 2.3f32, 1.0f32, 0.0f32, 0.5f32)
+    let a = t_ground_state(0.0f32, 0.0f32)
+    let b = t_ground_state(0.0f32, 0.0f32)
+    let chain_a: Vec<u64> = []
+    let chain_b: Vec<u64> = []
+    let k = 0u64
+    while k < 180u64 {
+        let jump = k == 20u64 || k == 60u64
+        let wish = if k < 100u64 { math.Vec3.new(1.0f32, 0.0f32, 0.0f32) } else { math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+        let ra = t_step(a, wish, jump, c, mut w1, MOVE_FIXED_DT)?
+        let rb = t_step(b, wish, jump, c, mut w2, MOVE_FIXED_DT)?
+        a = ra.state
+        b = rb.state
+        assert move_state_hash(a) == move_state_hash(b)
+        assert a.position.x.to_bits() == b.position.x.to_bits()
+        assert a.position.y.to_bits() == b.position.y.to_bits()
+        assert a.position.z.to_bits() == b.position.z.to_bits()
+        chain_a.push(move_state_hash(a))
+        chain_b.push(move_state_hash(b))
+        let pa = t_pen(a, c, mut w1)?
+        assert pa <= 0.0001f32
+        k += 1u64
+    }
+    assert chain_a.len() == chain_b.len()
+}
+
+test "movement: ceiling stops a jump, ground_y base, yaw solid and hash sensitivity" {
+    let c = MoveConfig { jump_speed: 8.0f32 }
+    let w = t_world()
+    let _ = move_world_add_box(mut w, -2.0f32, -2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.2f32)
+    let s0 = t_ground_state(0.0f32, 0.0f32)
+    let j = move_step(s0, MoveInput { jump: true }, c, mut w, MOVE_FIXED_DT)?
+    let s = j.state
+    let saw_ceiling = false
+    let landed = false
+    let k = 0u64
+    while k < 240u64 && !landed {
+        let r = t_step(s, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        s = r.state
+        if r.hit_ceiling { saw_ceiling = true }
+        if r.landed { landed = true }
+        assert s.position.y <= 0.31f32
+        assert t_pen(s, c, mut w)? <= 0.0001f32
+        k += 1u64
+    }
+    assert saw_ceiling
+    assert landed
+    assert s.position.y.to_bits() == 0.0f32.to_bits()
+
+    // Flat base ground_y = 2: standing at 2 is clear, falling from 4 lands at 2.
+    let wg = t_world()
+    move_world_set_ground_y(mut wg, 2.0f32)
+    let sg = MoveState {
+        position: math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        velocity: math.Vec3.ZERO,
+        grounded: true,
+        surface: MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+    assert t_pen(sg, MoveConfig {}, mut wg)? <= 0.0001f32
+    let sg2 = MoveState { position: math.Vec3.new(0.0f32, 4.0f32, 0.0f32) }
+    let fg = t_step(sg2, math.Vec3.ZERO, false, MoveConfig {}, mut wg, MOVE_FIXED_DT)?
+    assert fg.state.position.y < 4.0f32
+    let g = fg.state
+    let hit_ground = false
+    let kg = 0u64
+    while kg < 180u64 && !hit_ground {
+        let r = t_step(g, math.Vec3.ZERO, false, MoveConfig {}, mut wg, MOVE_FIXED_DT)?
+        g = r.state
+        if r.landed { hit_ground = true }
+        kg += 1u64
+    }
+    assert hit_ground
+    assert g.position.y.to_bits() == 2.0f32.to_bits()
+    assert g.grounded
+
+    // Yaw-oriented solid blocks without penetration.
+    let wy = t_world()
+    let _ = move_world_add_solid(mut wy, 1.0f32, 0.0f32, 0.1f32, 3.0f32, 0.0f32, 2.0f32, 0.15f32)
+    let sy = t_ground_state(0.0f32, 0.0f32)
+    let ky = 0u64
+    while ky < 90u64 {
+        let r = t_step(sy, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), false, MoveConfig {}, mut wy, MOVE_FIXED_DT)?
+        sy = r.state
+        assert sy.position.x < 0.8f32
+        assert t_pen(sy, MoveConfig {}, mut wy)? <= 0.0001f32
+        ky += 1u64
+    }
+
+    // Hash sensitivity to every state field.
+    let base = t_ground_state(0.0f32, 0.0f32)
+    let h0 = move_state_hash(base)
+    let p1 = base
+    p1.position.x += 1.0f32
+    assert move_state_hash(p1) != h0
+    let p2 = base
+    p2.velocity.z = 0.5f32
+    assert move_state_hash(p2) != h0
+    let p3 = base
+    p3.grounded = false
+    assert move_state_hash(p3) != h0
+    let p4 = base
+    p4.surface = MoveSurface.Slope
+    assert move_state_hash(p4) != h0
+    let p5 = base
+    p5.ground_normal = math.Vec3.new(0.1f32, 1.0f32, 0.0f32)
+    assert move_state_hash(p5) != h0
+    assert move_state_hash(base) == h0
+}
+
+test "movement: jump on a raised platform lands back on it" {
+    let c = MoveConfig {}
+    let w = t_world()
+    let _ = move_world_add_box(mut w, -2.0f32, -2.0f32, 2.0f32, 2.0f32, 0.0f32, 0.8f32)
+    let s = MoveState {
+        position: math.Vec3.new(0.0f32, 0.8f32, 0.0f32),
+        velocity: math.Vec3.ZERO,
+        grounded: true,
+        surface: MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+    let j = move_step(s, MoveInput { jump: true }, c, mut w, MOVE_FIXED_DT)?
+    assert j.jumped
+    let st = j.state
+    let max_y = st.position.y
+    let landed = false
+    let k = 0u64
+    while k < 180u64 && !landed {
+        let r = t_step(st, math.Vec3.ZERO, false, c, mut w, MOVE_FIXED_DT)?
+        st = r.state
+        if r.landed { landed = true }
+        if st.position.y > max_y { max_y = st.position.y }
+        let p = t_pen(st, c, mut w)?
+        assert p <= 0.0001f32
+        k += 1u64
+    }
+    assert max_y > 1.4f32
+    assert landed
+    assert st.position.y.to_bits() == 0.8f32.to_bits()
+    assert st.grounded
+}

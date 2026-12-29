@@ -1,0 +1,200 @@
+namespace sang.r#move.controller
+
+// ============================================================================
+// query_adapter — the ONLY file of sang.move.controller that touches the
+// static-world implementation (sang.collision / sang.solids today).
+//
+// The controller calls only these functions and never names a sang type.
+// Migrating to sang_physics.queries later replaces this file (plus the
+// package deps), not the controller logic.
+//
+// The adapter wraps one sang.CollisionWorld on the visual (3D solids) layer
+// and reuses one SolidsScratch: queries allocate nothing once the candidate
+// list fits its capacity (bounded by the number of colliders in the cells).
+// ============================================================================
+
+/// Dense-grid static world used by the controller. Owns the collision world
+/// and the reusable query scratch buffer.
+pub struct MoveWorld {
+    priv world: sang.CollisionWorld
+    priv scratch: sang.SolidsScratch
+    priv field: sang.GroundField
+    priv has_field: bool
+}
+
+/// First capsule sweep contact: t in [0, 1] along the displacement, unit
+/// normal from the obstacle toward the capsule, stable collider index.
+@derive(Copy)
+priv struct MoveCastHit {
+    pub t: f32
+    pub normal: math.Vec3
+    pub index: u64
+}
+
+/// Deepest capsule overlap: depth > 0 inside a solid, normal from the solid
+/// toward the capsule, stable collider index.
+@derive(Copy)
+priv struct MoveTouch {
+    pub depth: f32
+    pub normal: math.Vec3
+    pub index: u64
+}
+
+/// Creates an empty world with a centered dense XZ grid of cells of
+/// cell_size meters (see sang.solids_world_new).
+pub fn move_world_new(cell_size: f32) -> MoveWorld {
+    MoveWorld {
+        world: sang.solids_world_new(cell_size),
+        scratch: sang.solids_scratch(),
+        field: sang.ground_field_new(0.0f32, 0.0f32, 1.0f32, 0u64, 0u64, 0.0f32),
+        has_field: false,
+    }
+}
+
+/// Creates an empty world with explicit grid bounds (origin at the corner,
+/// cells_x by cells_z cells of cell_size meters, each side capped at 256).
+pub fn move_world_new_bounds(cell_size: f32, origin_x: f32, origin_z: f32, cells_x: u64, cells_z: u64) -> MoveWorld {
+    MoveWorld {
+        world: sang.solids_world_new_bounds(cell_size, origin_x, origin_z, cells_x, cells_z),
+        scratch: sang.solids_scratch(),
+        field: sang.ground_field_new(0.0f32, 0.0f32, 1.0f32, 0u64, 0u64, 0.0f32),
+        has_field: false,
+    }
+}
+
+/// Adds an axis-aligned static solid box spanning [min_x, max_x] x [min_y,
+/// max_y] x [min_z, max_z] to the 3D solid layer. Inverted bounds are
+/// normalized; non-finite values become 0. Returns its stable solid index.
+pub fn move_world_add_box(mut w: MoveWorld, min_x: f32, min_z: f32, max_x: f32, max_z: f32, min_y: f32, max_y: f32) -> u64 {
+    let b = sang.collision_aabb_normalize(sang.collision_aabb(min_x, min_z, max_x, max_z))
+    let cx = (b.min_x + b.max_x) * 0.5f32
+    let cz = (b.min_z + b.max_z) * 0.5f32
+    let hx = (b.max_x - b.min_x) * 0.5f32
+    let hz = (b.max_z - b.min_z) * 0.5f32
+    sang.add_solid(mut w.world, sang.solid_box(cx, cz, hx, hz, min_y, max_y, 0.0f32))
+}
+
+/// Adds a yaw-oriented static solid box around (center_x, center_z) with
+/// half extents (half_x, half_z), vertical extent [min_y, max_y] and rotation
+/// yaw (radians about Y). Returns its stable solid index.
+pub fn move_world_add_solid(mut w: MoveWorld, center_x: f32, center_z: f32, half_x: f32, half_z: f32, min_y: f32, max_y: f32, yaw: f32) -> u64 {
+    sang.add_solid(mut w.world, sang.solid_box(center_x, center_z, half_x, half_z, min_y, max_y, yaw))
+}
+
+/// Sets the flat ground height (non-finite becomes 0).
+pub fn move_world_set_ground_y(mut w: MoveWorld, y: f32) {
+    w.world.ground_y = if std.f32.is_finite(y) { y } else { 0.0f32 }
+    ()
+}
+
+/// Attaches a bilinear height field (terrain, ramps) over a grid with
+/// vertices at (origin_x + i * cell_size, origin_z + j * cell_size), i in
+/// 0..=cells_x, j in 0..=cells_z. heights is row-major (j * (cells_x + 1) +
+/// i); missing entries stay at base_y. cells are capped at 512 per side like
+/// sang.ground_field_new. Outside the grid the flat ground_y applies.
+pub fn move_world_set_heightfield(mut w: MoveWorld, origin_x: f32, origin_z: f32, cell_size: f32, cells_x: u64, cells_z: u64, base_y: f32, heights: [f32]) {
+    let cx = if cells_x > 512u64 { 512u64 } else { cells_x }
+    let cz = if cells_z > 512u64 { 512u64 } else { cells_z }
+    let field = sang.ground_field_new(origin_x, origin_z, cell_size, cx, cz, base_y)
+    if cx > 0u64 && cz > 0u64 {
+        let stride = cx + 1u64
+        let j = 0u64
+        while j <= cz {
+            let i = 0u64
+            while i <= cx {
+                let idx = j * stride + i
+                if idx < heights.len() {
+                    sang.ground_field_set(mut field, i, j, heights[idx])
+                }
+                i += 1u64
+            }
+            j += 1u64
+        }
+    }
+    w.field = field.clone()
+    w.has_field = cx > 0u64 && cz > 0u64
+    sang.solid_world_set_ground(mut w.world, field)
+}
+
+// ---------------------------------------------------------------------------
+// Queries used by the controller (private to the package).
+// ---------------------------------------------------------------------------
+
+priv fn qa_capsule_a(feet: math.Vec3, radius: f32) -> math.Vec3 {
+    math.Vec3.new(feet.x, feet.y + radius, feet.z)
+}
+
+priv fn qa_capsule_b(feet: math.Vec3, radius: f32, height: f32) -> math.Vec3 {
+    let top = feet.y + height - radius
+    let low = feet.y + radius
+    math.Vec3.new(feet.x, if top < low { low } else { top }, feet.z)
+}
+
+/// First contact of the upright capsule (segment feet + r .. feet + height -
+/// r, radius r) swept by delta against the 3D solid layer. The capsule is
+/// sampled by five spheres along its axis; each sample uses the engine's
+/// continuous sphere sweep (no tunneling), and the smallest t wins (ties
+/// keep the lower sample, then the engine's own index tie-break).
+priv fn qa_cast_capsule(mut w: MoveWorld, feet: math.Vec3, radius: f32, height: f32, delta: math.Vec3) -> Option<MoveCastHit> {
+    let seg_a = feet.y + radius
+    let seg_b = feet.y + height - radius
+    let span = if seg_b > seg_a { seg_b - seg_a } else { 0.0f32 }
+    let best_t = 2.0f32
+    let best_normal = math.Vec3.ZERO
+    let best_index = 0u64
+    let found = false
+    let k = 0u64
+    while k < 5u64 {
+        let frac = k.to_f32() / 4.0f32
+        let cy = seg_a + span * frac
+        let center = math.Vec3.new(feet.x, cy, feet.z)
+        match sang.sweep_sphere_world(w.world, mut w.scratch, center, delta, radius) {
+            .Some(h) => {
+                // The engine reports an initial overlap at t = 0 even when the
+                // sweep moves away from the obstacle (a hair inside after a
+                // ground snap). Ignore such non-blocking initial contacts; the
+                // exact depenetration pass handles real overlap separately.
+                let blocking = h.t > 0.0f32 || delta.dot(h.normal) < -0.000001f32;
+                if blocking && h.t < best_t {
+                    found = true
+                    best_t = h.t
+                    best_normal = h.normal
+                    best_index = h.index
+                }
+            },
+            .None => {},
+        }
+        k += 1u64
+    }
+    if found {
+        Option.Some(MoveCastHit { t: best_t, normal: best_normal, index: best_index })
+    } else {
+        Option.None
+    }
+}
+
+/// Deepest contact of the exact upright capsule against the 3D solid layer
+/// (touching included, depth >= 0).
+priv fn qa_capsule_touch(mut w: MoveWorld, feet: math.Vec3, radius: f32, height: f32) -> Option<MoveTouch> {
+    let a = qa_capsule_a(feet, radius)
+    let b = qa_capsule_b(feet, radius, height)
+    match sang.capsule_contact_world(w.world, mut w.scratch, a, b, radius) {
+        .Some(c) => Option.Some(MoveTouch { depth: c.depth, normal: c.normal, index: c.index }),
+        .None => Option.None,
+    }
+}
+
+/// Highest support under (x, z): the attached height field (or flat ground)
+/// and every solid top not above from_y + tolerance. Never climbs roofs.
+priv fn qa_ground_height(w: MoveWorld, x: f32, z: f32, from_y: f32) -> f32 {
+    sang.ground_height_at(w.world, x, z, from_y)
+}
+
+/// Terrain height at (x, z) from the attached height field only: .Some only
+/// when a non-empty field covers the point (the flat ground_y is returned as
+/// .None; the controller treats .None as a flat normal).
+priv fn qa_terrain_height(w: MoveWorld, x: f32, z: f32) -> Option<f32> {
+    if !w.has_field { return Option.None }
+    if !sang.ground_field_covers(w.field, x, z) { return Option.None }
+    Option.Some(sang.ground_field_at(w.field, x, z))
+}

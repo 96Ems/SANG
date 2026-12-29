@@ -1,0 +1,687 @@
+namespace sang.r#move.controller
+
+// ============================================================================
+// sang.move.controller — generic deterministic kinematic character movement.
+//
+// One upright capsule (feet point at state.position, radius and total height
+// in MoveConfig) moves in a static MoveWorld built from solid boxes and an
+// optional bilinear height field (ramps). The controller performs
+// move-and-slide against the solid layer, gravity with a customizable
+// vertical acceleration, jumping, walkable slopes with a configurable limit,
+// step-up for stairs/curbs, ground snapping, landing and air control. It has
+// no genre rules (no wall run, crouch, combat, stamina).
+//
+// Contracts:
+//   - pure function: move_step(state, input, config, world, dt) -> MoveStep;
+//     same state + same input + same config + same world + same dt gives the
+//     same state bits and the same hash on the same build and platform;
+//   - continuous sphere sweeps (five samples along the capsule axis) and an
+//     exact capsule depenetration leave no penetration and never tunnel a
+//     thin wall;
+//   - the capsule is separated by MOVE_SKIN from solid walls on contact;
+//     resting on the ground is exact (zero horizontal velocity when idle,
+//     stable bits over time);
+//   - all step storage is fixed arrays and scalars; the only allocation
+//     comes from the reusable query scratch of MoveWorld, bounded by the
+//     collider count.
+// ============================================================================
+
+/// Recommended fixed step (same 60 Hz tick as sang.FIXED_DT). move_step
+/// accepts any finite positive dt; replay determinism requires a fixed one.
+pub const MOVE_FIXED_DT: f32 = 0.016_666_667f32
+/// Separation kept from solid surfaces after a sweep or a depenetration.
+pub const MOVE_SKIN: f32 = 0.001f32
+/// Max contacts recorded per step (MoveStep.contacts is fixed size).
+pub const MOVE_MAX_CONTACTS: u64 = 4u64
+/// Contact index used for the ground/height-field support.
+pub const MOVE_TERRAIN_INDEX: u64 = 0xffffffffffffffffu64
+/// Penetration below this depth is treated as touching (no depenetration).
+pub const MOVE_TOUCH_EPS: f32 = 0.00001f32
+/// Sample radius and half-distance for the ground normal gradient.
+const MOVE_SURFACE_SAMPLE: f32 = 0.05f32
+/// Ground probe tolerance above the feet for current supports.
+const MOVE_GROUND_TOL: f32 = 0.01f32
+/// Bounded move-and-slide iterations and exact depenetration iterations.
+const MOVE_SLIDE_ITERATIONS: u64 = 6u64
+const MOVE_DEPEN_ITERATIONS: u64 = 6u64
+const MOVE_SURFACE_FLAT: f32 = 0.9999f32
+
+/// What the character stands on: air, flat ground, or a walkable slope.
+@derive(Copy)
+pub enum MoveSurface {
+    Air,
+    Ground,
+    Slope,
+}
+
+/// Classification of one reported contact normal.
+@derive(Copy)
+pub enum MoveContactKind {
+    Ground,
+    Slope,
+    Steep,
+    Wall,
+    Ceiling,
+}
+
+/// Typed refusal of a move_step or move_penetration call.
+@derive(Copy)
+pub enum MoveError {
+    /// radius <= 0, height < 2*radius, slope limit outside (0, 90), negative
+    /// gravity, or another non-finite/degenerate configuration field.
+    InvalidConfig,
+    /// Non-finite wish direction.
+    InvalidInput,
+    /// Non-finite position, velocity or ground normal.
+    InvalidState,
+    /// dt <= 0 or non-finite.
+    InvalidDelta,
+}
+
+/// Explicit controller configuration. Units: meters, seconds, radians
+/// (max_slope_deg in degrees). gravity is the vertical acceleration along Y
+/// (negative downward; 0 disables gravity), customizable per game. height is
+/// the total capsule height including both spherical caps (>= 2 * radius).
+@derive(Copy)
+pub struct MoveConfig {
+    pub radius: f32 = 0.35f32
+    pub height: f32 = 1.7f32
+    pub gravity: f32 = -20.0f32
+    pub max_speed: f32 = 5.0f32
+    pub ground_accel: f32 = 50.0f32
+    pub air_accel: f32 = 12.0f32
+    pub ground_friction: f32 = 40.0f32
+    pub jump_speed: f32 = 6.5f32
+    pub max_slope_deg: f32 = 45.0f32
+    pub step_height: f32 = 0.35f32
+    pub snap_distance: f32 = 0.25f32
+    pub max_fall_speed: f32 = 40.0f32
+}
+
+/// Explicit input for one step: world-space move wish (Y ignored, XZ length
+/// clamped to 1) and a jump request applied only when grounded.
+@derive(Copy)
+pub struct MoveInput {
+    pub wish_dir: math.Vec3 = math.Vec3.ZERO
+    pub jump: bool = false
+}
+
+/// Explicit character state. position is the feet point (bottom center of
+/// the capsule). surface is Ground/Slope while grounded, Air otherwise;
+/// ground_normal is the support normal while grounded (Y otherwise).
+@derive(Copy)
+pub struct MoveState {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub grounded: bool = false
+    pub surface: MoveSurface = MoveSurface.Air
+    pub ground_normal: math.Vec3 = math.Vec3.Y
+}
+
+/// One contact recorded during a step: unit normal from the obstacle toward
+/// the capsule, classification and stable solid index (MOVE_TERRAIN_INDEX
+/// for the ground support).
+@derive(Copy)
+pub struct MoveContact {
+    pub kind: MoveContactKind = MoveContactKind.Ground
+    pub normal: math.Vec3 = math.Vec3.Y
+    pub index: u64 = MOVE_TERRAIN_INDEX
+}
+
+/// Result of one step: the next state, bounded contacts (first
+/// MOVE_MAX_CONTACTS in encounter order), and event flags.
+pub struct MoveStep {
+    pub state: MoveState = MoveState {}
+    pub contacts: [MoveContact; 4] = [MoveContact {}; 4]
+    pub contact_count: u32 = 0u32
+    pub jumped: bool = false
+    pub landed: bool = false
+    pub hit_wall: bool = false
+    pub hit_ceiling: bool = false
+    pub stepped_up: bool = false
+}
+
+/// Internal bounded contact log.
+struct ContactLog {
+    items: [MoveContact; 4]
+    count: u32
+}
+
+priv fn mc_log_new() -> ContactLog {
+    ContactLog { items: [MoveContact {}; 4], count: 0u32 }
+}
+
+priv fn mc_log_push(mut log: ContactLog, kind: MoveContactKind, normal: math.Vec3, index: u64) {
+    if log.count < 4u32 {
+        let i = log.count.to_u64()
+        log.items[i] = MoveContact { kind: kind, normal: normal, index: index }
+        log.count += 1u32
+    }
+}
+
+priv fn mc_log_merge(mut dst: ContactLog, src: ContactLog) {
+    let i = 0u64
+    while i < src.count.to_u64() {
+        let c = src.items[i]
+        mc_log_push(mut dst, c.kind, c.normal, c.index)
+        i += 1u64
+    }
+}
+
+/// Internal slide result: final position, category flags and the first
+/// blocking normal/index of each category.
+@derive(Copy)
+struct SlideResult {
+    position: math.Vec3 = math.Vec3.ZERO
+    hit_wall: bool = false
+    wall_normal: math.Vec3 = math.Vec3.ZERO
+    hit_ceiling: bool = false
+    ceiling_normal: math.Vec3 = math.Vec3.ZERO
+    hit_floor: bool = false
+    floor_normal: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Internal ground probe sample at one XZ point.
+@derive(Copy)
+struct GroundSample {
+    height: f32 = 0.0f32
+    normal: math.Vec3 = math.Vec3.Y
+    walkable: bool = true
+    surface: MoveSurface = MoveSurface.Ground
+    kind: MoveContactKind = MoveContactKind.Ground
+}
+
+pub fn move_config_valid(config: MoveConfig) -> bool {
+    std.f32.is_finite(config.radius) && config.radius > 0.0f32 &&
+        std.f32.is_finite(config.height) && config.height >= 2.0f32 * config.radius &&
+        std.f32.is_finite(config.gravity) && config.gravity <= 0.0f32 &&
+        std.f32.is_finite(config.max_speed) && config.max_speed >= 0.0f32 &&
+        std.f32.is_finite(config.ground_accel) && config.ground_accel >= 0.0f32 &&
+        std.f32.is_finite(config.air_accel) && config.air_accel >= 0.0f32 &&
+        std.f32.is_finite(config.ground_friction) && config.ground_friction >= 0.0f32 &&
+        std.f32.is_finite(config.jump_speed) && config.jump_speed >= 0.0f32 &&
+        std.f32.is_finite(config.max_slope_deg) && config.max_slope_deg > 0.0f32 && config.max_slope_deg < 90.0f32 &&
+        std.f32.is_finite(config.step_height) && config.step_height >= 0.0f32 &&
+        std.f32.is_finite(config.snap_distance) && config.snap_distance >= 0.0f32 &&
+        std.f32.is_finite(config.max_fall_speed) && config.max_fall_speed > 0.0f32
+}
+
+priv fn mc_max_slope_cos(config: MoveConfig) -> f32 {
+    std.f32.cos(config.max_slope_deg * std.f32.PI / 180.0f32)
+}
+
+priv fn mc_normal_kind(normal: math.Vec3, max_slope_cos: f32) -> MoveContactKind {
+    let up = normal.y
+    if up >= max_slope_cos - 0.000001f32 {
+        if up >= MOVE_SURFACE_FLAT { MoveContactKind.Ground } else { MoveContactKind.Slope }
+    } else if up <= -0.5f32 {
+        MoveContactKind.Ceiling
+    } else if up > 0.01f32 {
+        MoveContactKind.Steep
+    } else {
+        MoveContactKind.Wall
+    }
+}
+
+priv fn mc_clamp_xz(v: math.Vec3) -> math.Vec3 {
+    let x = v.x
+    let z = v.z
+    let l2 = x * x + z * z
+    if l2 <= 0.0f32 {
+        return math.Vec3.ZERO
+    }
+    if l2 > 1.0f32 {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        return math.Vec3.new(x * inv, 0.0f32, z * inv)
+    }
+    math.Vec3.new(x, 0.0f32, z)
+}
+
+priv fn mc_move_toward(cur: math.Vec3, target: math.Vec3, max_delta: f32) -> math.Vec3 {
+    if max_delta <= 0.0f32 { return cur }
+    let d = target.sub(cur)
+    let len = d.length()
+    if len <= max_delta || len <= 0.0000001f32 { return target }
+    cur.add(d.scale(max_delta / len))
+}
+
+/// Sweeps an upright capsule by delta with bounded slide iterations. Hits
+/// are recorded in log; the first wall/ceiling/floor contact of each
+/// category is kept in the result.
+priv fn mc_slide(mut world: MoveWorld, feet: math.Vec3, delta: math.Vec3, config: MoveConfig, max_slope_cos: f32, mut log: ContactLog) -> SlideResult {
+    let pos = feet
+    let rem = delta
+    let res = SlideResult { position: feet }
+    let iter = 0u64
+    while iter < MOVE_SLIDE_ITERATIONS {
+        if rem.length_sq() <= 1e-12f32 { break }
+        match qa_cast_capsule(mut world, pos, config.radius, config.height, rem) {
+            .None => {
+                pos = pos.add(rem)
+                rem = math.Vec3.ZERO
+            },
+            .Some(hit) => {
+                let kind = mc_normal_kind(hit.normal, max_slope_cos)
+                mc_log_push(mut log, kind, hit.normal, hit.index)
+                match kind {
+                    .Ground | .Slope => {
+                        if !res.hit_floor {
+                            res.hit_floor = true
+                            res.floor_normal = hit.normal
+                        }
+                    },
+                    .Ceiling => {
+                        if !res.hit_ceiling {
+                            res.hit_ceiling = true
+                            res.ceiling_normal = hit.normal
+                        }
+                    },
+                    .Wall | .Steep => {
+                        if !res.hit_wall {
+                            res.hit_wall = true
+                            res.wall_normal = hit.normal
+                        }
+                    },
+                }
+                if hit.t > 0.0f32 {
+                    pos = pos.add(rem.scale(hit.t))
+                }
+                pos = pos.add(hit.normal.scale(MOVE_SKIN))
+                let left = rem.scale(1.0f32 - hit.t)
+                let along = left.dot(hit.normal)
+                if along < 0.0f32 {
+                    rem = left.sub(hit.normal.scale(along))
+                } else {
+                    rem = left
+                }
+            },
+        }
+        iter += 1u64
+    }
+    res.position = pos
+    res
+}
+
+/// Exact capsule depenetration against the solid layer: deepest contacts
+/// pushed out by depth + MOVE_SKIN, bounded iterations. Touching contacts
+/// (depth <= MOVE_TOUCH_EPS) are left untouched so a resting capsule never
+/// oscillates.
+priv fn mc_depenetrate(mut world: MoveWorld, mut log: ContactLog, feet: math.Vec3, config: MoveConfig, max_slope_cos: f32) -> math.Vec3 {
+    let pos = feet
+    let iter = 0u64
+    while iter < MOVE_DEPEN_ITERATIONS {
+        match qa_capsule_touch(mut world, pos, config.radius, config.height) {
+            .None => break,
+            .Some(t) => {
+                if t.depth <= MOVE_TOUCH_EPS { break }
+                mc_log_push(mut log, mc_normal_kind(t.normal, max_slope_cos), t.normal, t.index)
+                pos = pos.add(t.normal.scale(t.depth + MOVE_SKIN))
+            },
+        }
+        iter += 1u64
+    }
+    pos
+}
+
+priv fn mc_terrain_or(world: MoveWorld, x: f32, z: f32, fallback: f32) -> f32 {
+    match qa_terrain_height(world, x, z) {
+        .Some(h) => h,
+        .None => fallback,
+    }
+}
+
+/// Probes the support at (x, z): height from the merged ground query
+/// (height field + solid tops not above from_y_max) and normal from the
+/// height-field gradient when the terrain is the support, flat Y for a
+/// solid top. walkable is false above max_slope_deg.
+priv fn mc_ground_sample(world: MoveWorld, x: f32, z: f32, from_y_max: f32, config: MoveConfig, max_slope_cos: f32) -> GroundSample {
+    let h = qa_ground_height(world, x, z, from_y_max)
+    let use_terrain = false
+    match qa_terrain_height(world, x, z) {
+        .Some(th) => {
+            if h <= th + 0.0001f32 { use_terrain = true }
+        },
+        .None => {},
+    }
+    let normal = math.Vec3.Y
+    if use_terrain {
+        let ds = MOVE_SURFACE_SAMPLE
+        let hx1 = mc_terrain_or(world, x + ds, z, h)
+        let hx0 = mc_terrain_or(world, x - ds, z, h)
+        let hz1 = mc_terrain_or(world, x, z + ds, h)
+        let hz0 = mc_terrain_or(world, x, z - ds, h)
+        let dhdx = (hx1 - hx0) / (2.0f32 * ds)
+        let dhdz = (hz1 - hz0) / (2.0f32 * ds)
+        let n = math.Vec3.new(-dhdx, 1.0f32, -dhdz).normalize_or_zero()
+        if n.length_sq() > 0.5f32 {
+            normal = n
+        }
+    }
+    let up = normal.y
+    let walkable = up >= max_slope_cos - 0.000001f32
+    let surface = if !walkable {
+        MoveSurface.Air
+    } else if up >= MOVE_SURFACE_FLAT {
+        MoveSurface.Ground
+    } else {
+        MoveSurface.Slope
+    }
+    let kind = if !walkable {
+        MoveContactKind.Steep
+    } else if up >= MOVE_SURFACE_FLAT {
+        MoveContactKind.Ground
+    } else {
+        MoveContactKind.Slope
+    }
+    GroundSample { height: h, normal: normal, walkable: walkable, surface: surface, kind: kind }
+}
+
+@overflow(wrap)
+priv fn mc_hash_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+priv fn mc_hash_f32(h: u64, v: f32) -> u64 {
+    mc_hash_mix(h, v.to_bits().to_u64())
+}
+
+/// FNV-1a 64 fingerprint of the full simulation state (position, velocity,
+/// grounded, surface, ground_normal; raw f32 bits in a fixed field order).
+/// Same state bits -> same value on every platform.
+pub fn move_state_hash(state: MoveState) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let h1 = mc_hash_f32(h, state.position.x)
+    let h2 = mc_hash_f32(h1, state.position.y)
+    let h3 = mc_hash_f32(h2, state.position.z)
+    let h4 = mc_hash_f32(h3, state.velocity.x)
+    let h5 = mc_hash_f32(h4, state.velocity.y)
+    let h6 = mc_hash_f32(h5, state.velocity.z)
+    let h7 = mc_hash_mix(h6, if state.grounded { 1u64 } else { 0u64 })
+    let s = match state.surface {
+        .Air => 0u64,
+        .Ground => 1u64,
+        .Slope => 2u64,
+    }
+    let h8 = mc_hash_mix(h7, s)
+    let h9 = mc_hash_f32(h8, state.ground_normal.x)
+    let h10 = mc_hash_f32(h9, state.ground_normal.y)
+    mc_hash_f32(h10, state.ground_normal.z)
+}
+
+/// Deepest penetration of the capsule/feet into the world after a step
+/// (solid capsule overlap or terrain/ground above the feet); 0 when clear
+/// or merely touching. Used by proofs/tests to assert zero penetration.
+pub fn move_penetration(mut world: MoveWorld, state: MoveState, config: MoveConfig) -> f32 fails { MoveError } {
+    if !move_config_valid(config) { fail .InvalidConfig }
+    if !state.position.is_finite() { fail .InvalidState }
+    let depth = 0.0f32
+    match qa_capsule_touch(mut world, state.position, config.radius, config.height) {
+        .Some(t) => {
+            if t.depth > depth { depth = t.depth }
+        },
+        .None => {},
+    }
+    let floor = qa_ground_height(world, state.position.x, state.position.z, state.position.y + MOVE_TOUCH_EPS)
+    if floor > state.position.y {
+        let d = floor - state.position.y
+        if d > depth { depth = d }
+    }
+    depth
+}
+
+/// Advances the character state by one fixed step. Pure and deterministic:
+/// the same state, input, config, world and dt produce the same state bits.
+/// Inputs are validated at the boundary and refused with MoveError.
+pub fn move_step(state: MoveState, input: MoveInput, config: MoveConfig, mut world: MoveWorld, dt: f32) -> MoveStep fails { MoveError } {
+    if !move_config_valid(config) { fail .InvalidConfig }
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 { fail .InvalidDelta }
+    if !input.wish_dir.is_finite() { fail .InvalidInput }
+    if !state.position.is_finite() || !state.velocity.is_finite() || !state.ground_normal.is_finite() { fail .InvalidState }
+
+    let max_slope_cos = mc_max_slope_cos(config)
+    let log = mc_log_new()
+    let position = state.position
+    let velocity = state.velocity
+    let grounded = state.grounded
+    let surface = state.surface
+    let ground_normal = state.ground_normal
+
+    let jumped = false
+    let landed = false
+    let hit_wall = false
+    let hit_ceiling = false
+    let stepped_up = false
+
+    // Recover from any initial overlap (bounded, exact capsule).
+    position = mc_depenetrate(mut world, mut log, position, config, max_slope_cos)
+
+    let pre_x = position.x
+    let pre_y = position.y
+    let pre_z = position.z
+    let start_y = position.y
+
+    // Jump and horizontal acceleration use the grounded state at step entry.
+    let was_grounded = grounded
+    if grounded {
+        if input.jump && config.jump_speed > 0.0f32 {
+            velocity.y = config.jump_speed
+            grounded = false
+            surface = MoveSurface.Air
+            jumped = true
+        } else {
+            velocity.y = 0.0f32
+        }
+    }
+
+    let wish = mc_clamp_xz(input.wish_dir)
+    let target = wish.scale(config.max_speed)
+    let cur = math.Vec3.new(velocity.x, 0.0f32, velocity.z)
+    let new_h = if was_grounded {
+        if wish.length_sq() > 1e-12f32 {
+            mc_move_toward(cur, target, config.ground_accel * dt)
+        } else {
+            mc_move_toward(cur, math.Vec3.ZERO, config.ground_friction * dt)
+        }
+    } else {
+        if wish.length_sq() > 1e-12f32 {
+            mc_move_toward(cur, target, config.air_accel * dt)
+        } else {
+            cur
+        }
+    }
+    velocity.x = new_h.x
+    velocity.z = new_h.z
+
+    if !grounded {
+        velocity.y += config.gravity * dt
+        if velocity.y < -config.max_fall_speed { velocity.y = -config.max_fall_speed }
+    } else {
+        velocity.y = 0.0f32
+    }
+
+    // Horizontal move-and-slide (with step-up for low solid obstacles).
+    let move_delta = math.Vec3.new(velocity.x * dt, 0.0f32, velocity.z * dt)
+    let hslide = mc_slide(mut world, position, move_delta, config, max_slope_cos, mut log)
+    position = hslide.position
+    let block_wall_normal = hslide.wall_normal
+    if hslide.hit_wall {
+        hit_wall = true
+    }
+    if hslide.hit_ceiling { hit_ceiling = true }
+
+    // Step-up: when grounded and the horizontal slide was blocked by a solid
+    // wall, retry from the original feet lifted by step_height, then land on
+    // the highest support below the lifted point if it is a walkable rise
+    // within step_height.
+    if was_grounded && !jumped && config.step_height > 0.0f32 && hslide.hit_wall && !hslide.hit_ceiling {
+        let attempt = mc_log_new()
+        let lift_res = mc_slide(mut world, math.Vec3.new(pre_x, pre_y, pre_z), math.Vec3.new(0.0f32, config.step_height, 0.0f32), config, max_slope_cos, mut attempt)
+        let lifted = lift_res.position
+        let lift_gain = lifted.y - pre_y
+        if lift_gain > 0.0001f32 && !lift_res.hit_ceiling {
+            let move_len = std.f32.sqrt(move_delta.x * move_delta.x + move_delta.z * move_delta.z)
+            if move_len > 0.000001f32 {
+                let dir_x = move_delta.x / move_len
+                let dir_z = move_delta.z / move_len
+                let probe_len = if move_len > config.radius + MOVE_SKIN { move_len } else { config.radius + MOVE_SKIN }
+                let probe_delta = math.Vec3.new(dir_x * probe_len, 0.0f32, dir_z * probe_len)
+                let fwd_res = mc_slide(mut world, lifted, probe_delta, config, max_slope_cos, mut attempt)
+                let stepped = fwd_res.position
+                let sample = mc_ground_sample(world, stepped.x, stepped.z, lifted.y + MOVE_GROUND_TOL, config, max_slope_cos)
+                let rise = sample.height - pre_y
+                let advanced = (stepped.x - pre_x) * dir_x + (stepped.z - pre_z) * dir_z
+                if sample.walkable && rise > 0.0001f32 && rise <= config.step_height + 0.0001f32 && advanced > 0.001f32 {
+                    position = math.Vec3.new(stepped.x, sample.height, stepped.z)
+                    stepped_up = true
+                    hit_wall = fwd_res.hit_wall
+                    if fwd_res.hit_wall {
+                        block_wall_normal = fwd_res.wall_normal
+                    }
+                    if fwd_res.hit_ceiling {
+                        hit_ceiling = true
+                    }
+                    mc_log_merge(mut log, attempt)
+                    velocity.y = 0.0f32
+                }
+            }
+        }
+    }
+
+    // Project horizontal velocity out of the blocking wall normal.
+    if hit_wall {
+        let vn = velocity.x * block_wall_normal.x + velocity.z * block_wall_normal.z
+        if vn < 0.0f32 {
+            velocity.x -= block_wall_normal.x * vn
+            velocity.z -= block_wall_normal.z * vn
+        }
+    }
+
+    // Ground support / slope following while grounded (and not jumping).
+    if was_grounded && !jumped {
+        let sample = mc_ground_sample(world, position.x, position.z, position.y + MOVE_GROUND_TOL, config, max_slope_cos)
+        let rise = sample.height - position.y
+        if rise > 0.0f32 && (rise > config.step_height || !sample.walkable) {
+            // Unwalkable or too high rise (steep terrain cliff): refuse the
+            // horizontal move, keep the previous XZ.
+            position.x = pre_x
+            position.z = pre_z
+            position.y = start_y
+            velocity.x = 0.0f32
+            velocity.z = 0.0f32
+            hit_wall = true
+            mc_log_push(mut log, if sample.walkable { MoveContactKind.Wall } else { MoveContactKind.Steep }, sample.normal, MOVE_TERRAIN_INDEX)
+            let back = mc_ground_sample(world, position.x, position.z, position.y + MOVE_GROUND_TOL, config, max_slope_cos)
+            if back.walkable {
+                grounded = true
+                surface = back.surface
+                ground_normal = back.normal
+                position.y = back.height
+                velocity.y = 0.0f32
+            } else {
+                grounded = false
+                surface = MoveSurface.Air
+                ground_normal = math.Vec3.Y
+            }
+            if stepped_up { stepped_up = false }
+        } else {
+            let drop = position.y - sample.height
+            if sample.walkable && drop <= config.snap_distance {
+                position.y = sample.height
+                grounded = true
+                surface = sample.surface
+                ground_normal = sample.normal
+                velocity.y = 0.0f32
+                mc_log_push(mut log, sample.kind, sample.normal, MOVE_TERRAIN_INDEX)
+            } else {
+                grounded = false
+                surface = MoveSurface.Air
+                ground_normal = math.Vec3.Y
+                velocity.y = 0.0f32
+            }
+        }
+    }
+
+    // Vertical move while airborne (jump, fall, walk-off).
+    if !grounded {
+        let dy = velocity.y * dt
+        let vslide = mc_slide(mut world, position, math.Vec3.new(0.0f32, dy, 0.0f32), config, max_slope_cos, mut log)
+        position = vslide.position
+        if vslide.hit_ceiling {
+            hit_ceiling = true
+            if velocity.y > 0.0f32 {
+                velocity.y = 0.0f32
+            }
+        }
+        if vslide.hit_wall {
+            hit_wall = true
+            let vn = velocity.x * vslide.wall_normal.x + velocity.z * vslide.wall_normal.z
+            if vn < 0.0f32 {
+                velocity.x -= vslide.wall_normal.x * vn
+                velocity.z -= vslide.wall_normal.z * vn
+            }
+        }
+        if vslide.hit_floor && velocity.y <= 0.0f32 && vslide.floor_normal.y >= max_slope_cos - 0.000001f32 {
+            let sample = mc_ground_sample(world, position.x, position.z, position.y + MOVE_GROUND_TOL, config, max_slope_cos)
+            if sample.walkable {
+                position.y = sample.height
+                grounded = true
+                surface = sample.surface
+                ground_normal = sample.normal
+                if velocity.y < 0.0f32 { landed = true }
+                velocity.y = 0.0f32
+                mc_log_push(mut log, sample.kind, sample.normal, MOVE_TERRAIN_INDEX)
+            }
+        }
+        // Ground/height-field landing (the flat ground and terrain are not
+        // solid colliders: ground_height_at returns them unconditionally).
+        if !grounded {
+            let g = qa_ground_height(world, position.x, position.z, position.y + MOVE_GROUND_TOL)
+            if position.y <= g + MOVE_TOUCH_EPS {
+                let sample = mc_ground_sample(world, position.x, position.z, position.y + MOVE_GROUND_TOL, config, max_slope_cos)
+                if sample.walkable {
+                    position.y = sample.height
+                    grounded = true
+                    surface = sample.surface
+                    ground_normal = sample.normal
+                    if velocity.y < 0.0f32 { landed = true }
+                    velocity.y = 0.0f32
+                    mc_log_push(mut log, sample.kind, sample.normal, MOVE_TERRAIN_INDEX)
+                } else {
+                    // Steep ground: clamp above the surface, stay airborne.
+                    position.y = g
+                    if velocity.y < 0.0f32 { velocity.y = 0.0f32 }
+                    mc_log_push(mut log, MoveContactKind.Steep, sample.normal, MOVE_TERRAIN_INDEX)
+                }
+            }
+        }
+    }
+
+    // Final exact depenetration. It runs last so the returned state is
+    // always clear of solids (a point-sampled ground snap must never re-enter
+    // a low step corner after this pass).
+    position = mc_depenetrate(mut world, mut log, position, config, max_slope_cos)
+    if grounded {
+        if velocity.y < 0.0f32 { velocity.y = 0.0f32 }
+    } else {
+        surface = MoveSurface.Air
+        ground_normal = math.Vec3.Y
+    }
+
+    let next_state = MoveState {
+        position: position,
+        velocity: velocity,
+        grounded: grounded,
+        surface: surface,
+        ground_normal: ground_normal,
+    }
+    MoveStep {
+        state: next_state,
+        contacts: log.items,
+        contact_count: log.count,
+        jumped: jumped,
+        landed: landed,
+        hit_wall: hit_wall,
+        hit_ceiling: hit_ceiling,
+        stepped_up: stepped_up,
+    }
+}
