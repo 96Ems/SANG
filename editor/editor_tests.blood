@@ -1,0 +1,613 @@
+namespace sang_editor
+
+// ============================================================================
+// sang_editor tests — pure model/messages/diff, filesystem reload/export,
+// byte-for-byte equivalence with 'sang scene edit', the fake-agent message box
+// flow, and a deterministic headless GPU capture smoke test.
+// ============================================================================
+
+const TEST_MINI_SCENE: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (0.0, 0.0, 0.0)\n  yaw = 0.0\n}\n\ninstance box_b {\n  model = can\n  position = (3.0, 0.0, 0.0)\n}\n\nlight moon {\n  type = directional\n  direction = (-0.4, 0.8, 0.3)\n  color = (0.7, 0.8, 1.0)\n  intensity = 1.5\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n\nmarker spawn {\n  position = (0.0, 0.0, 2.0)\n}\n"
+
+fn test_parse(text: str) -> Option<sang.SceneDoc> {
+    match sang.scene_parse(text) {
+        .Ok(d) => Option.Some { value: d },
+        .Err(_) => Option.None,
+    }
+}
+
+fn test_state_from(text: str, scene_path: str, work_dir: str, base_dir: str) -> Option<EditorState> {
+    let doc = test_parse(text)?
+    let s = editor_state_empty(scene_path)
+    s.history = sang.scene_history_new(doc)
+    s.saved_text = sang.scene_write(doc)
+    s.disk_seen_text = text.clone()
+    s.base_dir = base_dir.clone()
+    s.work_dir = work_dir.clone()
+    s.candidate_path = std.path.join(work_dir, "candidate.scene")
+    s.export_dir = std.path.join(work_dir, "export")
+    s.win_w = 1280.0f32
+    s.win_h = 720.0f32
+    Option.Some { value: s }
+}
+
+fn test_position(s: EditorState, id: str) -> math.Vec3 {
+    match sang.scene_find(s.history.present, id) {
+        .Some(b) => sang.scene_get_vec3(b, "position") ?? math.Vec3.ZERO,
+        .None => math.Vec3.ZERO,
+    }
+}
+
+fn test_empty_doc() -> sang.SceneDoc {
+    sang.SceneDoc { format: 1u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] }
+}
+
+test "diff: line counts and hunks keep context around changes" {
+    let d = editor_diff_text("a\nb\nc\nd\n", "a\nx\nc\nd\ne\n")
+    assert d.added == 2u64 && d.removed == 1u64
+    let kinds_add = false
+    let kinds_remove = false
+    for line in d.lines {
+        if line.kind == .Add { kinds_add = true }
+        if line.kind == .Remove { kinds_remove = true }
+    }
+    assert kinds_add && kinds_remove
+    let text_a = ""
+    let text_b = ""
+    for i in 0..40u64 {
+        text_a.push("line ${i}\n")
+        if i == 5u64 {
+            text_b.push("changed five\n")
+        } else if i == 30u64 {
+            text_b.push("changed thirty\n")
+        } else {
+            text_b.push("line ${i}\n")
+        }
+    }
+    let d2 = editor_diff_text(text_a, text_b)
+    assert d2.added == 2u64 && d2.removed == 2u64
+    let hunks = editor_diff_hunks(d2, 2u64)
+    let gaps = 0u64
+    let adds = 0u64
+    for l in hunks.clone() {
+        if l.kind == .Gap { gaps += 1u64 }
+        if l.kind == .Add { adds += 1u64 }
+    }
+    assert gaps == 1u64 && adds == 2u64
+    assert hunks.len() < d2.lines.len()
+}
+
+test "model: selection, snapped edits, undo/redo and preview use SceneOps" {
+    let s = match test_state_from(TEST_MINI_SCENE.clone(), "mini.scene", "out/test-work", "") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let effs = editor_update(mut s, .Select { id: "box_a" })
+    assert effs.len() == 0u64 && s.selected_id == "box_a"
+    let effs = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+    assert effs.len() == 1u64 && effs[0u64] == .Check
+    assert test_position(s, "box_a").x == 0.5f32
+    assert editor_dirty(s)
+    let _ = editor_update(mut s, .Undo)
+    assert test_position(s, "box_a").x == 0.0f32
+    let _ = editor_update(mut s, .Redo)
+    assert test_position(s, "box_a").x == 0.5f32
+    let _ = editor_update(mut s, .Rotate { sign: 1.0f32 })
+    let b = sang.scene_find(s.history.present, "box_a") ?? sang.scene_block_new(.Marker, "")
+    assert (sang.scene_get_f32(b, "yaw") ?? 0.0f32) == 15.0f32
+    let _ = editor_update(mut s, .ScaleBy { sign: 1.0f32 })
+    let b2 = sang.scene_find(s.history.present, "box_a") ?? sang.scene_block_new(.Marker, "")
+    assert (sang.scene_get_f32(b2, "scale") ?? 0.0f32) == 1.25f32
+    let _ = editor_update(mut s, .Duplicate)
+    assert s.selected_id == "box_a_2" && sang.scene_id_exists(s.history.present, "box_a_2")
+    let _ = editor_update(mut s, .Delete)
+    assert !sang.scene_id_exists(s.history.present, "box_a_2")
+    let _ = editor_update(mut s, .Undo)
+    assert sang.scene_id_exists(s.history.present, "box_a_2")
+    let _ = editor_update(mut s, .ToggleSnap)
+    assert !s.snap_enabled
+    let _ = editor_update(mut s, .Select { id: "box_a" })
+    let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+    assert test_position(s, "box_a").x == 0.75f32
+    let _ = editor_update(mut s, .TogglePreview)
+    let before = editor_canonical(s)
+    let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+    assert editor_canonical(s) == before
+    let _ = editor_update(mut s, .TogglePreview)
+    let _ = editor_update(mut s, .AddLight)
+    assert s.selected_id == "light"
+    let lb = match sang.scene_find(s.history.present, "light") {
+        .Some(b) => b,
+        .None => { assert false; return },
+    }
+    assert lb.kind == .Light
+    s.model_library.push(EditorModelItem { label: "can", model_id: "can", path_rel: "assets/models/prop_a1_debris_can_lo.glb", in_scene: true })
+    let _ = editor_update(mut s, .AddInstance { library_index: 0u64 })
+    assert s.selected_id == "can_inst"
+    assert sang.scene_id_exists(s.history.present, "can_inst")
+}
+
+test "model: viewport selection and drag move are snapped and undoable" {
+    let s = match test_state_from(TEST_MINI_SCENE.clone(), "mini.scene", "out/test-work", "") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let cam = editor_camera_for(s.history.present, "")
+    let vp = editor_view_proj(cam, 1280.0f32, 720.0f32)
+    let p = sang.project_point(vp, math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 1280.0f32, 720.0f32)
+    assert p.visible
+    let rx = EDITOR_LEFT_W
+    let ry = EDITOR_TOOLBAR_H
+    let lx = p.x - rx
+    let ly = p.y - ry
+    let _ = editor_update(mut s, .ViewportDown { x: lx, y: ly, rect_x: rx, rect_y: ry })
+    assert s.selected_id == "box_a" && s.drag_active
+    let _ = editor_update(mut s, .ViewportMove { x: lx + 80.0f32, y: ly })
+    assert s.drag_moved
+    let _ = editor_update(mut s, .ViewportUp)
+    assert !s.drag_active && !s.drag_moved
+    assert s.history.past.len() == 1u64
+    let moved = test_position(s, "box_a")
+    assert moved.x != 0.0f32 || moved.z != 0.0f32
+    assert std.f32.abs(moved.x * 2.0f32 - std.f32.round(moved.x * 2.0f32)) < 0.00001f32
+    let _ = editor_update(mut s, .Undo)
+    let back = test_position(s, "box_a")
+    assert back.x == 0.0f32 && back.z == 0.0f32
+}
+
+fn test_run_editor_ops(mut s: EditorState) {
+    let _ = editor_update(mut s, .Select { id: "cart_main" })
+    let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: -1.0f32 })
+    let _ = editor_update(mut s, .Rotate { sign: 1.0f32 })
+    let _ = editor_update(mut s, .ScaleBy { sign: 1.0f32 })
+    let _ = editor_update(mut s, .Duplicate)
+    let _ = editor_update(mut s, .Nudge { dx: 0.0f32, dy: 0.0f32, dz: 1.0f32 })
+    let _ = editor_update(mut s, .Select { id: "can_b" })
+    let _ = editor_update(mut s, .Delete)
+    let _ = editor_update(mut s, .Select { id: "shop_main" })
+    let _ = editor_update(mut s, .AddLight)
+}
+
+fn test_cli_edit_street(path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let cli_path = std.path.resolve("out/sang") ?? "out/sang"
+    let cmd = std.sys.command(cli_path)
+    for a in [
+        "scene", "edit", path.clone(),
+        "move", "cart_main", "0.5", "0.0", "-0.5",
+        "--",
+        "rotate", "cart_main", "15.0",
+        "--",
+        "scale", "cart_main", "1.25",
+        "--",
+        "duplicate", "cart_main", "cart_main_2",
+        "--",
+        "move", "cart_main_2", "0.0", "0.0", "0.5",
+        "--",
+        "remove", "can_b",
+        "--",
+        "add", "light", "light", "type=point", "position=(-0.5,2.0,-9.5)", "color=(1.0,0.86,0.68)", "intensity=8.0", "range=10.0",
+    ] {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move res {
+        .Ok(o) => {
+            if o.status is std.sys.Exit.Code { code: 0u8 } {
+                true
+            } else {
+                std.sys.Stdio.eprintln("cli-debug: program=${cli_path} status=${o.status} stderr=${o.stderr} stdout=${o.stdout}")
+                false
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("cli-debug: spawn failed program=${cli_path} kind=${e.kind.message()}")
+            false
+        },
+    }
+}
+
+test "equivalence: editor actions and sang scene edit produce identical bytes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-eq-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let original = std.sys.Fs.read_text("examples/street/street.scene")?
+        let editor_path = std.path.join(dir, "editor.scene")
+        let cli_path = std.path.join(dir, "cli.scene")
+        std.sys.Fs.write(editor_path, std.bytes.of_str(original))?
+        std.sys.Fs.write(cli_path, std.bytes.of_str(original))?
+        let s = match test_state_from(original, editor_path, dir, "examples/street") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        test_run_editor_ops(mut s)
+        editor_do_save(mut s)
+        let editor_text = std.sys.Fs.read_text(editor_path)?
+        let has_cli = std.sys.Fs.exists("out/sang") ?? false
+        if has_cli {
+            assert test_cli_edit_street(cli_path)
+            let cli_text = std.sys.Fs.read_text(cli_path)?
+            assert editor_text == cli_text
+        } else {
+            let doc = test_parse(original) ?? test_empty_doc()
+            let ops: Vec<sang.SceneOp> = []
+            ops.push(.Move { id: "cart_main", dx: 0.5f32, dy: 0.0f32, dz: -0.5f32 })
+            ops.push(.Rotate { id: "cart_main", delta_deg: 15.0f32 })
+            ops.push(.Scale { id: "cart_main", scale: 1.25f32 })
+            ops.push(.Duplicate { id: "cart_main", new_id: "cart_main_2" })
+            ops.push(.Move { id: "cart_main_2", dx: 0.0f32, dy: 0.0f32, dz: 0.5f32 })
+            ops.push(.Remove { id: "can_b" })
+            let lb = sang.scene_block_new(.Light, "light")
+            let lb = sang.scene_block_set(lb, "type", sang.SceneValue.Ident("point"))
+            let lb = sang.scene_block_set(lb, "position", sang.SceneValue.Tuple([-0.5f32, 2.0f32, -9.5f32]))
+            let lb = sang.scene_block_set(lb, "color", sang.SceneValue.Tuple([1.0f32, 0.86f32, 0.68f32]))
+            let lb = sang.scene_block_set(lb, "intensity", sang.SceneValue.Float(8.0f32))
+            let lb = sang.scene_block_set(lb, "range", sang.SceneValue.Float(10.0f32))
+            ops.push(.Add { block: lb })
+            let cli_doc = match sang.scene_apply_batch(doc, ops) {
+                .Ok(d) => d,
+                .Err(_) => { assert false; return },
+            }
+            assert editor_text == sang.scene_write(cli_doc)
+        }
+        // Undo the whole edit stack and compare with the original canonical bytes.
+        let guard = 0u64
+        while sang.scene_can_undo(s.history) && guard < 64u64 {
+            let _ = editor_update(mut s, .Undo)
+            guard += 1u64
+        }
+        let original_doc = test_parse(original) ?? test_empty_doc()
+        assert editor_canonical(s) == sang.scene_write(original_doc)
+    }
+}
+
+fn test_expected_agent_doc(doc: sang.SceneDoc) -> Option<sang.SceneDoc> {
+    let ops: Vec<sang.SceneOp> = []
+    ops.push(.MoveTo { id: "cart_main", x: 4.0f32, y: 0.0f32, z: -1.5f32 })
+    ops.push(.SetProperty { id: "cart_main", key: "yaw", value: sang.SceneValue.Float(30.0f32) })
+    let lb = sang.scene_block_new(.Light, "editor_lamp")
+    let lb = sang.scene_block_set(lb, "type", sang.SceneValue.Ident("point"))
+    let lb = sang.scene_block_set(lb, "position", sang.SceneValue.Tuple([4.0f32, 3.0f32, -1.5f32]))
+    let lb = sang.scene_block_set(lb, "color", sang.SceneValue.Tuple([1.0f32, 0.82f32, 0.6f32]))
+    let lb = sang.scene_block_set(lb, "intensity", sang.SceneValue.Float(9.0f32))
+    let lb = sang.scene_block_set(lb, "range", sang.SceneValue.Float(11.0f32))
+    ops.push(.Add { block: lb })
+    match sang.scene_apply_batch(doc, ops) {
+        .Ok(d) => Option.Some { value: d },
+        .Err(_) => Option.None,
+    }
+}
+
+fn test_agent_command(dir: str, expected_path: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("out/sang") ?? false {
+        let script = std.path.resolve("editor/fixtures/fake_agent.sh") ?? "editor/fixtures/fake_agent.sh"
+        return "sh ${script}".clone()
+    }
+    let script = std.path.join(dir, "fallback_agent.sh")
+    let body = "#!/bin/sh\nset -eu\ncp '${expected_path}' \"$$SANG_EDITOR_SCENE\"\n"
+    let _written = try {
+        let _ = std.sys.Fs.write(script, std.bytes.of_str(body))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = _written
+    "sh ${script}".clone()
+}
+
+fn test_message_app(dir: str, original: str, command: str, timeout_ms: u64) -> Option<EditorApp> needs { std.sys.Fs } {
+    let scene_path = std.path.join(dir, "editor.scene")
+    let written = try {
+        let _ = std.sys.Fs.write(scene_path, std.bytes.of_str(original))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written { return Option.None }
+    let s = match test_state_from(original, scene_path, dir, "examples/street") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    s.command = command.clone()
+    s.timeout_ms = timeout_ms
+    s.messages_open = true
+    let app = editor_app_new(s)
+    editor_app_set_request(mut app, "Move cart_main and add a warm point light")
+    Option.Some { value: app }
+}
+
+fn test_write_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir, name)
+    let content = "#!/bin/sh\n${body}\n"
+    let written = try {
+        let _ = std.sys.Fs.write(path, std.bytes.of_str(content))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written { return "true" }
+    "sh ${path}".clone()
+}
+
+test "messages: proposal, diff, cancel and accept keep the original until Accept" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-msg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let original = std.sys.Fs.read_text("examples/street/street.scene")?
+        let doc = test_parse(original) ?? test_empty_doc()
+        let expected_doc = match test_expected_agent_doc(doc) {
+            .Some(d) => d,
+            .None => { assert false; return },
+        }
+        let expected_text = sang.scene_write(expected_doc)
+        let expected_path = std.path.join(dir, "expected.scene")
+        std.sys.Fs.write(expected_path, std.bytes.of_str(expected_text))?
+        let command = test_agent_command(dir, expected_path)
+        let app = match test_message_app(dir, original, command, 10000u64) {
+            .Some(a) => a,
+            .None => { assert false; return },
+        }
+        let scene_path = app.state.scene_path.clone()
+        // Nothing runs before the explicit Send click.
+        let req_effs = editor_update(mut app.state, .MessageRequestSet { text: "Move the cart" })
+        assert req_effs.len() == 0u64
+        assert !(std.sys.Fs.exists(app.state.candidate_path) ?? false)
+        // Send marks Running and asks the host for one RunCommand effect.
+        let send_effs = editor_update(mut app.state, .MessageSend)
+        assert send_effs.len() == 1u64 && send_effs[0u64] == .RunCommand
+        assert app.state.message_phase == .Running
+        app.effects.push(.RunCommand)
+        editor_process_effects(mut app)
+        assert app.state.message_phase == .Proposal
+        assert app.state.proposed_doc is .Some
+        assert app.state.diff_added > 0u64 && app.state.diff_removed > 0u64
+        assert app.state.diff_lines.len() > 0u64
+        assert std.sys.Fs.read_text(scene_path)? == original
+        assert std.sys.Fs.read_text(app.state.candidate_path)? == expected_text
+        // Cancel discards without touching disk or history.
+        let _ = editor_update(mut app.state, .MessageCancel)
+        assert app.state.message_phase == .Idle
+        assert app.state.proposed_doc is .None
+        assert app.state.diff_lines.len() == 0u64
+        assert std.sys.Fs.read_text(scene_path)? == original
+        assert editor_canonical(app.state) == sang.scene_write(doc)
+        assert !sang.scene_can_undo(app.state.history)
+        // Send again, then Accept: canonical expected file, undoable history.
+        let send2 = editor_update(mut app.state, .MessageSend)
+        assert send2.len() == 1u64 && send2[0u64] == .RunCommand
+        app.effects.push(.RunCommand)
+        editor_process_effects(mut app)
+        assert app.state.message_phase == .Proposal
+        editor_app_dispatch(mut app, .MessageAccept)
+        // Accept queued Save + Check effects for the host.
+        let has_save = false
+        for e in app.effects { if e == .Save { has_save = true } }
+        assert has_save
+        editor_process_effects(mut app)
+        assert app.state.message_phase == .Idle
+        assert !app.state.messages_open
+        assert std.sys.Fs.read_text(scene_path)? == expected_text
+        assert editor_canonical(app.state) == expected_text
+        assert sang.scene_can_undo(app.state.history)
+        // Undo returns to the original document in memory.
+        let _ = editor_update(mut app.state, .Undo)
+        assert editor_canonical(app.state) == sang.scene_write(doc)
+    }
+}
+
+fn test_message_case(root: str, original: str, case_name: str, command: str, timeout_ms: u64) -> Option<EditorApp> needs { std.sys.Fs } {
+    let case_dir = std.path.join(root, case_name)
+    let _made = try {
+        std.sys.Fs.make_dir_all(case_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !_made { return Option.None }
+    test_message_app(case_dir, original, command, timeout_ms)
+}
+
+test "messages: missing command, failure, timeout, no change and bad candidate are explicit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-msg-err-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let original = std.sys.Fs.read_text("examples/street/street.scene")?
+        // 1. No command: box disabled, no effect, no candidate file.
+        let app = match test_message_case(root, original, "nocmd", "", 10000u64) { .Some(a) => a, .None => { assert false; return } }
+        let effs = editor_update(mut app.state, .MessageSend)
+        assert effs.len() == 0u64 && app.state.message_phase == .Error
+        assert app.state.message_status.contains("no command")
+        assert !(std.sys.Fs.exists(app.state.candidate_path) ?? false)
+        // 2. Non-zero exit.
+        let succ = std.path.join(root, "e2")
+        std.sys.Fs.make_dir_all(succ)?
+        let script_exit = test_write_script(succ, "fail.sh", "exit 3")
+        let app2 = match test_message_case(root, original, "e2", script_exit, 10000u64) { .Some(a) => a, .None => { assert false; return } }
+        let effs2 = editor_update(mut app2.state, .MessageSend)
+        assert effs2.len() == 1u64 && effs2[0u64] == .RunCommand
+        for e in effs2 { app2.effects.push(e) }
+        editor_process_effects(mut app2)
+        assert app2.state.message_phase == .Error
+        assert app2.state.message_status.contains("failed")
+        assert app2.state.proposed_doc is .None
+        assert std.sys.Fs.read_text(app2.state.scene_path)? == original
+        // 3. Timeout.
+        let tdir = std.path.join(root, "e3")
+        std.sys.Fs.make_dir_all(tdir)?
+        let script_sleep = test_write_script(tdir, "sleep.sh", "sleep 2")
+        let app3 = match test_message_case(root, original, "e3", script_sleep, 150u64) { .Some(a) => a, .None => { assert false; return } }
+        let effs3 = editor_update(mut app3.state, .MessageSend)
+        assert effs3.len() == 1u64 && effs3[0u64] == .RunCommand
+        for e in effs3 { app3.effects.push(e) }
+        editor_process_effects(mut app3)
+        assert app3.state.message_phase == .Error
+        assert app3.state.message_status.contains("timed out")
+        // 4. Output without change.
+        let ndir = std.path.join(root, "e4")
+        std.sys.Fs.make_dir_all(ndir)?
+        let script_noop = test_write_script(ndir, "noop.sh", "exit 0")
+        let app4 = match test_message_case(root, original, "e4", script_noop, 10000u64) { .Some(a) => a, .None => { assert false; return } }
+        let effs4 = editor_update(mut app4.state, .MessageSend)
+        assert effs4.len() == 1u64 && effs4[0u64] == .RunCommand
+        for e in effs4 { app4.effects.push(e) }
+        editor_process_effects(mut app4)
+        assert app4.state.message_phase == .NoChange
+        assert app4.state.message_status.contains("no scene change")
+        assert app4.state.proposed_doc is .None
+        // 5. Candidate parse error.
+        let pdir = std.path.join(root, "e5")
+        std.sys.Fs.make_dir_all(pdir)?
+        let script_bad = test_write_script(pdir, "bad.sh", "printf 'not a scene\\n' > \"$$SANG_EDITOR_SCENE\"")
+        let app5 = match test_message_case(root, original, "e5", script_bad, 10000u64) { .Some(a) => a, .None => { assert false; return } }
+        let effs5 = editor_update(mut app5.state, .MessageSend)
+        assert effs5.len() == 1u64 && effs5[0u64] == .RunCommand
+        for e in effs5 { app5.effects.push(e) }
+        editor_process_effects(mut app5)
+        assert app5.state.message_phase == .Error
+        assert app5.state.message_status.contains("parse")
+        assert app5.state.proposed_doc is .None
+        assert std.sys.Fs.read_text(app5.state.scene_path)? == original
+    }
+}
+
+test "reload: clean file change reloads, local edits conflict without loss" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-reload-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "reload.scene")
+        std.sys.Fs.write(scene_path, std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path, dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        assert editor_reload_check(mut s) == .Unchanged
+        // Change on disk while clean -> reload.
+        let doc = test_parse(text) ?? test_empty_doc()
+        let doc2 = match sang.scene_apply(doc, .SetProperty { id: "marker_missing", key: "yaw", value: sang.SceneValue.Float(45.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => doc.clone(),
+        }
+        // Use a real block id.
+        let doc2 = match sang.scene_apply(doc, .SetProperty { id: "spawn", key: "yaw", value: sang.SceneValue.Float(45.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => doc2.clone(),
+        }
+        let saved2 = sang.scene_save_file(doc2, scene_path)
+        assert saved2 is .Ok
+        let r1 = editor_reload_check(mut s)
+        assert r1 == .Reloaded
+        assert editor_canonical(s) == sang.scene_write(doc2)
+        assert !editor_dirty(s)
+        // Local edit, then a different disk change -> conflict, local edit kept.
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        assert editor_dirty(s)
+        let doc3 = match sang.scene_apply(doc2, .SetProperty { id: "spawn", key: "yaw", value: sang.SceneValue.Float(90.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => doc2.clone(),
+        }
+        let saved3 = sang.scene_save_file(doc3, scene_path)
+        assert saved3 is .Ok
+        let r2 = editor_reload_check(mut s)
+        assert r2 == .Conflict
+        assert s.reload_conflict
+        assert test_position(s, "box_a").x == 0.5f32
+        assert editor_canonical(s) != sang.scene_write(doc3)
+        // Saving resolves the conflict and writes the local edit.
+        editor_do_save(mut s)
+        assert !s.reload_conflict
+        assert std.sys.Fs.read_text(scene_path)? == editor_canonical(s)
+    }
+}
+
+test "open and export: street opens clean and exports a standalone folder" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-export-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let work = std.path.join(dir, "work")
+        let opened = editor_open("examples/street/street.scene", "", 10000u64, work, "")
+        let s = match move opened {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert s.check_errors == 0u64 && s.check_warnings == 0u64
+        assert s.findings.len() == 0u64
+        assert s.model_library.len() >= 11u64
+        let original = std.sys.Fs.read_text("examples/street/street.scene")?
+        assert editor_canonical(s) == original
+        let out_dir = std.path.join(dir, "exported")
+        let res = editor_export_to(s.history.present, "examples/street/street.scene", out_dir)
+        let r = match move res {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert r.models == 11u64 && r.licenses >= 4u64
+        assert std.sys.Fs.exists(std.path.join(out_dir, "models/bld_tower.glb")) ?? false
+        assert std.sys.Fs.exists(std.path.join(out_dir, "licenses/CC-BY-4.0.txt")) ?? false
+        let out_scene = std.path.join(out_dir, "scene.scene")
+        let text = std.sys.Fs.read_text(out_scene)?
+        assert text.contains("models/bld_tower.glb")
+        let exp_doc = test_parse(text) ?? test_empty_doc()
+        let report = sang.scene_check(exp_doc, out_dir)
+        assert report.findings.len() == 0u64
+        // Refuses a non-empty export directory.
+        let again = editor_export_to(s.history.present, "examples/street/street.scene", out_dir)
+        assert again is .Err
+    }
+}
+
+test "smoke headless: street editor capture is real and reproducible" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.GpuHost } {
+            let td = std.r#test.TempDir.with_prefix("sang-editor-shot-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = td.path()
+            let work = std.path.join(dir, "work")
+            let png_a = std.path.join(dir, "a.png")
+            let png_b = std.path.join(dir, "b.png")
+            let opts = EditorOptions {
+                scene_path: "examples/street/street.scene"
+                width: 960.0f32
+                height: 540.0f32
+                headless: true
+                shot: png_a.clone()
+                demo: "main"
+                work_dir: work.clone()
+                timeout_ms: 10000u64
+            }
+            let app = match editor_setup(opts) {
+                .Ok(a) => a,
+                .Err(_) => { assert false; return },
+            }
+            assert editor_run_headless(app, opts) == 0u8
+            let opts_b = EditorOptions {
+                scene_path: "examples/street/street.scene"
+                width: 960.0f32
+                height: 540.0f32
+                headless: true
+                shot: png_b.clone()
+                demo: "main"
+                work_dir: work.clone()
+                timeout_ms: 10000u64
+            }
+            let app_b = match editor_setup(opts_b) {
+                .Ok(a) => a,
+                .Err(_) => { assert false; return },
+            }
+            assert editor_run_headless(app_b, opts_b) == 0u8
+            let a = std.sys.Fs.read(png_a)?
+            let b = std.sys.Fs.read(png_b)?
+            assert a.len() > 20000u64
+            assert a[0u64] == 0x89u8 && a[1u64] == 0x50u8 && a[2u64] == 0x4eu8 && a[3u64] == 0x47u8
+            assert a == b
+        }
+    }
+}

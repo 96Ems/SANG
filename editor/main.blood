@@ -1,0 +1,466 @@
+namespace sang_editor
+
+// ============================================================================
+// sang_editor::main — SANG visual scene editor v0 (program sang_editor).
+//
+//   sang_editor [--scene <path>] [--width <px>] [--height <px>]
+//               [--command <cmd>] [--timeout-ms <n>] [--demo main|messages|edited]
+//               [--headless] [--shot <png>] [--export-dir <dir>]
+//               [--work-dir <dir>] [--camera <id>] [--help]
+//
+// Windowed mode opens a real ui.Window; --headless runs the same UI and 3D
+// pass offscreen and writes --shot through ui.Window.screenshot. All scene
+// mutations use sang.SceneOp + sang.SceneHistory; the message box runs the
+// configured command on a candidate copy only.
+// ============================================================================
+
+struct EditorOptions {
+    scene_path: str = ""
+    width: f32 = 1280.0f32
+    height: f32 = 720.0f32
+    command: str = ""
+    timeout_ms: u64 = 10000u64
+    headless: bool = false
+    shot: str = ""
+    demo: str = ""
+    export_dir: str = ""
+    work_dir: str = ""
+    camera_id: str = ""
+    snap_pos: f32 = 0.5f32
+    snap_angle: f32 = 15.0f32
+    help: bool = false
+}
+
+fn editor_print_out(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+fn editor_print_line(text: str) -> bool needs { std.sys.Stdio } {
+    if !editor_print_out(text) { return false }
+    editor_print_out("\n")
+}
+
+fn editor_print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn editor_usage() -> bool needs { std.sys.Stdio } {
+    let _ = editor_print_line("sang_editor — SANG visual scene editor v0")
+    let _ = editor_print_line("  --scene <path>           scene file to open (required)")
+    let _ = editor_print_line("  --width <px>             window width, >= 640 (default 1280)")
+    let _ = editor_print_line("  --height <px>            window height, >= 480 (default 720)")
+    let _ = editor_print_line("  --command <cmd>          message-box command (also SANG_EDITOR_COMMAND)")
+    let _ = editor_print_line("  --timeout-ms <n>         command timeout in ms (default 10000)")
+    let _ = editor_print_line("  --demo <name>            main | messages | edited (capture/demo preset)")
+    let _ = editor_print_line("  --headless               offscreen window, same UI + 3D path")
+    let _ = editor_print_line("  --shot <png>             write a PNG capture (requires --headless)")
+    let _ = editor_print_line("  --export-dir <dir>       export target (default <scene>.export)")
+    let _ = editor_print_line("  --work-dir <dir>         candidate/work directory (also SANG_EDITOR_WORKDIR)")
+    let _ = editor_print_line("  --camera <id>            scene camera id (default main or first)")
+    let _ = editor_print_line("  --snap-pos <m>           position snap step in meters (default 0.5)")
+    let _ = editor_print_line("  --snap-angle <deg>       yaw snap step in degrees (default 15)")
+    let _ = editor_print_line("  --help                   show this help")
+    let _ = editor_print_line("Message contract: the command receives SANG_EDITOR_SCENE (candidate copy),")
+    let _ = editor_print_line("SANG_EDITOR_REQUEST (request text), SANG_EDITOR_ORIGINAL (scene path).")
+    let _ = editor_print_line("The scene file changes only after Save or Accept.")
+    true
+}
+
+fn editor_parse_u64(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn editor_parse_f32(s: str) -> Option<f32> {
+    let v: f64 = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return Option.None }
+    let x = v.to_f32()
+    if !std.f32.is_finite(x) { return Option.None }
+    Option.Some { value: x }
+}
+
+fn editor_parse_args(raw: [str]) -> Result<EditorOptions, str> {
+    let o = EditorOptions {}
+    let i = 0u64
+    while i < raw.len() {
+        let a = raw[i].clone()
+        if a == "--scene" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--scene expects a path" } }
+            o.scene_path = raw[i].clone()
+        } else if a == "--width" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--width expects a number" } }
+            let v = editor_parse_f32(raw[i].clone())
+            if v is .None { return Result.Err { error: "--width expects a number" } }
+            o.width = v.unwrap_or(1280.0f32)
+        } else if a == "--height" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--height expects a number" } }
+            let v = editor_parse_f32(raw[i].clone())
+            if v is .None { return Result.Err { error: "--height expects a number" } }
+            o.height = v.unwrap_or(720.0f32)
+        } else if a == "--command" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--command expects a command string" } }
+            o.command = raw[i].clone()
+        } else if a == "--timeout-ms" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--timeout-ms expects a number" } }
+            let v = editor_parse_u64(raw[i].clone())
+            if v is .None { return Result.Err { error: "--timeout-ms expects a number" } }
+            o.timeout_ms = v.unwrap_or(10000u64)
+        } else if a == "--demo" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--demo expects a name" } }
+            o.demo = raw[i].clone()
+        } else if a == "--headless" {
+            o.headless = true
+        } else if a == "--shot" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--shot expects a PNG path" } }
+            o.shot = raw[i].clone()
+        } else if a == "--export-dir" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--export-dir expects a directory" } }
+            o.export_dir = raw[i].clone()
+        } else if a == "--work-dir" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--work-dir expects a directory" } }
+            o.work_dir = raw[i].clone()
+        } else if a == "--camera" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--camera expects an id" } }
+            o.camera_id = raw[i].clone()
+        } else if a == "--snap-pos" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--snap-pos expects a number" } }
+            let v = editor_parse_f32(raw[i].clone())
+            if v is .None { return Result.Err { error: "--snap-pos expects a number" } }
+            o.snap_pos = v.unwrap_or(0.5f32)
+        } else if a == "--snap-angle" {
+            i += 1u64
+            if i >= raw.len() { return Result.Err { error: "--snap-angle expects a number" } }
+            let v = editor_parse_f32(raw[i].clone())
+            if v is .None { return Result.Err { error: "--snap-angle expects a number" } }
+            o.snap_angle = v.unwrap_or(15.0f32)
+        } else if a == "--help" || a == "-h" {
+            o.help = true
+        } else {
+            return Result.Err { error: "unknown argument ${a}" }
+        }
+        i += 1u64
+    }
+    if o.help { return Result.Ok { value: o } }
+    if o.scene_path.is_empty() {
+        return Result.Err { error: "missing --scene <path>" }
+    }
+    if o.width < 640.0f32 || o.height < 480.0f32 {
+        return Result.Err { error: "width must be >= 640 and height >= 480" }
+    }
+    if o.width > 4096.0f32 || o.height > 4096.0f32 {
+        return Result.Err { error: "width/height must be <= 4096" }
+    }
+    if !o.shot.is_empty() && !o.headless {
+        return Result.Err { error: "--shot requires --headless" }
+    }
+    if !(o.snap_pos > 0.0f32) || !std.f32.is_finite(o.snap_pos) {
+        return Result.Err { error: "--snap-pos must be a positive number" }
+    }
+    if !(o.snap_angle > 0.0f32) || !std.f32.is_finite(o.snap_angle) {
+        return Result.Err { error: "--snap-angle must be a positive number" }
+    }
+    if !o.demo.is_empty() && o.demo != "main" && o.demo != "messages" && o.demo != "edited" {
+        return Result.Err { error: "unknown --demo '${o.demo}' (use main, messages or edited)" }
+    }
+    Result.Ok { value: o }
+}
+
+fn editor_default_selection(mut app: EditorApp) {
+    let doc = app.state.history.present.clone()
+    let target = if sang.scene_id_exists(doc, "shop_main") {
+        "shop_main"
+    } else {
+        let found = ""
+        for b in doc.blocks {
+            if editor_selectable_kind(b.kind) {
+                found = b.id.clone()
+                break
+            }
+        }
+        found
+    }
+    if !target.is_empty() {
+        editor_app_dispatch(mut app, .Select { id: target })
+    }
+}
+
+fn editor_demo_main(mut app: EditorApp) {
+    editor_default_selection(mut app)
+}
+
+fn editor_demo_messages(mut app: EditorApp) {
+    editor_default_selection(mut app)
+    editor_app_dispatch(mut app, .ToggleMessages)
+    editor_app_set_request(mut app, "Move the cart and add a warm point light")
+    editor_app_dispatch(mut app, .MessageSend)
+}
+
+fn editor_demo_edited(mut app: EditorApp) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    editor_demo_messages(mut app)
+    editor_process_effects(mut app)
+    if app.state.message_phase == .Proposal {
+        editor_app_dispatch(mut app, .MessageAccept)
+    }
+    editor_process_effects(mut app)
+    let doc = app.state.history.present.clone()
+    if sang.scene_id_exists(doc, "cart_main") {
+        editor_app_dispatch(mut app, .Select { id: "cart_main" })
+    }
+    editor_refresh_check(mut app.state)
+}
+
+fn editor_has_run_command(app: EditorApp) -> bool {
+    for e in app.effects {
+        if e == .RunCommand { return true }
+    }
+    false
+}
+
+pub fn editor_process_effects(mut app: EditorApp) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let guard = 0u64
+    while app.effects.len() > 0u64 && guard < 32u64 {
+        let effs = std.mem.take(mut app.effects)
+        for e in effs {
+            match e {
+                .Check => editor_refresh_check(mut app.state),
+                .Save => editor_do_save(mut app.state),
+                .Export => editor_do_export(mut app.state),
+                .ReloadFile => {
+                    let rr = editor_reload_check(mut app.state)
+                    if rr == EditorReloadResult.Reloaded {
+                        editor_refresh_check(mut app.state)
+                    } else if rr == EditorReloadResult.Unchanged {
+                        app.state.status = "Reloaded scene and models"
+                    }
+                    app.state.reload_gen += 1u64
+                },
+                .RunCommand => {
+                    let outcome = editor_execute_command(mut app.state)
+                    let more = editor_update(mut app.state, .CommandDone { outcome: outcome })
+                    for m in more { app.effects.push(m) }
+                },
+            }
+        }
+        guard += 1u64
+    }
+}
+
+fn editor_setup(opts: EditorOptions) -> Result<EditorApp, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let state_res = editor_open(
+        opts.scene_path,
+        opts.command,
+        opts.timeout_ms,
+        opts.work_dir,
+        opts.export_dir,
+    )
+    let state = match move state_res {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let app = editor_app_new(state)
+    app.state.win_w = opts.width
+    app.state.win_h = opts.height
+    app.state.camera_id = opts.camera_id.clone()
+    app.state.snap_pos = opts.snap_pos
+    app.state.snap_angle = opts.snap_angle
+    if opts.demo == "main" {
+        editor_demo_main(mut app)
+    } else if opts.demo == "messages" {
+        editor_demo_messages(mut app)
+    } else if opts.demo == "edited" {
+        editor_demo_edited(mut app)
+    }
+    editor_process_effects(mut app)
+    Result.Ok { value: app }
+}
+
+fn editor_present_clear(mut sh: ui.Window) needs { ui.WindowHost, sang.GpuHost } {
+    sang.gpu_begin_frame()
+    sang.gpu_set_view_proj(math.Mat4.IDENTITY)
+    sang.gpu_set_clear_color(0.016f32, 0.02f32, 0.034f32, 1.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+}
+
+fn editor_run_headless(app: EditorApp, opts: EditorOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Stdio, std.sys.Fs } {
+    let sh = ui.Window.open(opts.width, opts.height, "SANG editor", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        editor_print_err("sang_editor: headless window refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        editor_print_err("sang_editor: GPU attach refused (error ${sang.gpu_last_error()})")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    editor_present_clear(mut sh)
+    let mut_render = editor_render_new()
+    editor_render_sync(mut mut_render, app.state.history.present, app.state.base_dir, app.state.doc_version, app.state.reload_gen, app.state.camera_id)
+    let scene = ui.Scene.open<EditorMsg>(512u64, opts.width, opts.height)
+    scene.prefer(ui.MotionPref.Instant)
+    for _ in 0..2u64 {
+        let kind = scene.step_host(app, mut sh)
+        if mut_render.ok {
+            let _ = editor_render_frame(mut_render, opts.width, opts.height)
+        }
+        let _ = ui.Window.present(mut sh, mut scene, kind, true)
+    }
+    if !opts.shot.is_empty() {
+        if !ui.Window.screenshot(sh, opts.shot) {
+            editor_print_err("sang_editor: PNG write failed (${opts.shot})")
+            editor_render_free(mut mut_render)
+            return 1u8
+        }
+    }
+    let lane = "sang_editor: scene=${opts.scene_path} size=${opts.width}x${opts.height} demo=${opts.demo} status=${app.state.status}"
+    let _ = editor_print_line(lane)
+    if !mut_render.ok && !mut_render.error.is_empty() {
+        let _ = editor_print_line("sang_editor: render warning: ${mut_render.error}")
+    }
+    editor_render_free(mut mut_render)
+    if sang.gpu_last_error() != 0u64 {
+        editor_print_err("sang_editor: GPU error ${sang.gpu_last_error()}")
+        return 1u8
+    }
+    0u8
+}
+
+fn editor_run_window(mut app: EditorApp, opts: EditorOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let sh = ui.Window.open(opts.width, opts.height, "SANG editor", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 800.0f32, min_h_pt: 480.0f32 })
+    if !sh.is_open() {
+        editor_print_err("sang_editor: windowed opening refused")
+        return 2u8
+    }
+    defer sh.close()
+    if !sang.gpu_attach(ui.Window.host_handle(sh)) {
+        editor_print_err("sang_editor: GPU attach refused (error ${sang.gpu_last_error()})")
+        return 3u8
+    }
+    defer sang.gpu_detach()
+    editor_present_clear(mut sh)
+    let mut_render = editor_render_new()
+    editor_render_sync(mut mut_render, app.state.history.present, app.state.base_dir, app.state.doc_version, app.state.reload_gen, app.state.camera_id)
+    if !mut_render.ok && !mut_render.error.is_empty() {
+        app.state.status = "Render: ${mut_render.error}"
+    }
+    let scene = ui.Scene.open<EditorMsg>(512u64, opts.width, opts.height)
+    scene.prefer(ui.MotionPref.Instant)
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let last_reload = std.sys.Clock.now()
+    let running = true
+    while running {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let alive = ui.Window.poll_inputs(mut sh, 16u64, mut into, mut scene, mut app, ui.OutlineText {})
+        if !alive {
+            running = false
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= last_reload && now - last_reload >= 500_000_000u64 {
+            last_reload = now
+            let rr = editor_reload_check(mut app.state)
+            if rr == EditorReloadResult.Reloaded {
+                editor_refresh_check(mut app.state)
+            }
+        }
+        if editor_has_run_command(app) {
+            scene.invalidate()
+            let kind_run = scene.step_host(app, mut sh)
+            editor_render_sync(mut mut_render, app.state.history.present, app.state.base_dir, app.state.doc_version, app.state.reload_gen, app.state.camera_id)
+            if mut_render.ok {
+                let _ = editor_render_frame(mut_render, opts.width, opts.height)
+            }
+            let _ = ui.Window.present(mut sh, mut scene, kind_run, true)
+        }
+        editor_process_effects(mut app)
+        editor_render_sync(mut mut_render, app.state.history.present, app.state.base_dir, app.state.doc_version, app.state.reload_gen, app.state.camera_id)
+        if !mut_render.ok && !mut_render.error.is_empty() {
+            app.state.status = "Render: ${mut_render.error}"
+        }
+        scene.invalidate()
+        let kind = scene.step_host(app, mut sh)
+        if mut_render.ok {
+            let _ = editor_render_frame(mut_render, opts.width, opts.height)
+        }
+        let _ = ui.Window.present(mut sh, mut scene, kind, true)
+    }
+    editor_render_free(mut mut_render)
+    0u8
+}
+
+fn editor_main_host(mut opts: EditorOptions) -> u8 needs { ui.WindowHost, sang.GpuHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if opts.command.is_empty() {
+        match std.sys.Env.var_non_empty("SANG_EDITOR_COMMAND") {
+            .Some(v) => opts.command = v,
+            .None => (),
+        }
+    }
+    if opts.work_dir.is_empty() {
+        match std.sys.Env.var_non_empty("SANG_EDITOR_WORKDIR") {
+            .Some(v) => opts.work_dir = v,
+            .None => {
+                let base = match std.sys.Env.var_non_empty("TMPDIR") {
+                    .Some(v) => v,
+                    .None => "/tmp",
+                }
+                opts.work_dir = std.path.join(base, "sang-editor-work")
+            },
+        }
+    }
+    let exists = std.sys.Fs.exists(opts.scene_path) ?? false
+    if !exists {
+        editor_print_err("sang_editor: scene not found: ${opts.scene_path}")
+        return 3u8
+    }
+    let app_res = editor_setup(opts)
+    let app = match move app_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            editor_print_err("sang_editor: ${e}")
+            return 4u8
+        },
+    }
+    if opts.headless {
+        return editor_run_headless(app, opts)
+    }
+    editor_run_window(mut app, opts)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = editor_parse_args(args.view_of())
+        let opts = match move parsed {
+            .Ok(o) => o,
+            .Err(e) => {
+                editor_print_err("sang_editor: ${e}")
+                let _ = editor_usage()
+                return 2u8
+            },
+        }
+        if opts.help {
+            let _ = editor_usage()
+            return 0u8
+        }
+        provide { ui.WindowHost, sang.GpuHost } {
+            editor_main_host(mut opts)
+        }
+    }
+}

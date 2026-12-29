@@ -1,0 +1,502 @@
+namespace sang_editor
+
+// ============================================================================
+// sang_editor::io — filesystem, process and scene-check effects for the
+// editor. Kept apart from model.blood so state transitions and message rules
+// stay pure and testable without a GPU or a subprocess.
+// ============================================================================
+
+pub struct EditorExportResult {
+    pub models: u64
+    pub licenses: u64
+    pub out_scene: str
+}
+
+fn editor_file_name(path: str) -> str {
+    std.path.file_name(path) ?? ""
+}
+
+fn editor_parent_or_dot(path: str) -> str {
+    let p = std.path.parent(path) ?? ""
+    if p.is_empty() || p == "." { return "." }
+    p
+}
+
+fn editor_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let res: Result<str, str> = try {
+        let text = std.sys.Fs.read_text(path)?
+        Result.Ok { value: text }
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err { error: "cannot read ${path}: ${kind.message()}" },
+        std.Malformed { .. } => Result.Err { error: "cannot decode ${path} as UTF-8" },
+    }
+    res
+}
+
+fn editor_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    res
+}
+
+fn editor_make_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res: bool = try {
+        let _ = std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    res
+}
+
+fn editor_list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.list(dir)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => Vec.with_capacity<std.sys.DirEntry>(0u64),
+    }
+}
+
+fn editor_asset_model_id(items: Vec<EditorModelItem>, doc: sang.SceneDoc, file: str) -> str {
+    let stem = if file.ends_with(".glb") { file[0u64..file.len() - 4u64].clone() } else { file.clone() }
+    let cleaned: str = ""
+    let i = 0u64
+    while i < stem.len() {
+        let c = stem.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if ok {
+            cleaned.push(stem[i..i + 1u64].clone())
+        } else {
+            cleaned.push("_")
+        }
+        i += 1u64
+    }
+    let base = if cleaned.is_empty() { "model" } else { cleaned }
+    let first_char = base.byte(0u64)
+    let valid_start = (first_char >= 65u8 && first_char <= 90u8) || (first_char >= 97u8 && first_char <= 122u8) || first_char == 95u8
+    let base2 = if valid_start { base } else { "model_${base}" }
+    let chosen = base2.clone()
+    let n = 2u64
+    let found_free = false
+    while !found_free {
+        let used = sang.scene_id_exists(doc, chosen)
+        for it in items {
+            if it.model_id == chosen { used = true }
+        }
+        if !used {
+            found_free = true
+        } else {
+            chosen = "${base2}_${n}"
+            n += 1u64
+        }
+    }
+    chosen
+}
+
+fn editor_library_has_path(items: Vec<EditorModelItem>, base_dir: str, asset_path: str) -> bool {
+    let rel = std.path.normalize("${std.path.relative(base_dir, asset_path)}")
+    for it in items {
+        if std.path.normalize(it.path_rel) == rel { return true }
+    }
+    false
+}
+
+fn editor_scan_model_dir(mut items: Vec<EditorModelItem>, doc: sang.SceneDoc, base_dir: str, dir: str) needs { std.sys.Fs } {
+    if !editor_path_exists(dir) { return }
+    for ent in editor_list_dir(dir) {
+        if ent.kind != .File { continue }
+        let name = ent.name.clone()
+        if !name.ends_with(".glb") { continue }
+        let asset_path = std.path.normalize(std.path.join(dir, name))
+        let mut_found = false
+        for it in items {
+            let existing = std.path.normalize(sang.scene_resolve_path(base_dir, it.path_rel))
+            if existing == asset_path { mut_found = true }
+            let base_name = std.path.file_name(it.path_rel) ?? ""
+            if base_name == name { mut_found = true }
+        }
+        if mut_found { continue }
+        let rel = std.path.relative(if base_dir.is_empty() { "." } else { base_dir }, asset_path)
+        let rel_norm = std.path.normalize(rel)
+        let dup = false
+        for it in items {
+            if std.path.normalize(it.path_rel) == rel_norm { dup = true }
+        }
+        if dup { continue }
+        let label = if name.ends_with(".glb") { name[0u64..name.len() - 4u64].clone() } else { name.clone() }
+        let mid = editor_asset_model_id(items, doc, name)
+        items.push(EditorModelItem {
+            label: label
+            model_id: mid
+            path_rel: rel_norm
+            in_scene: false
+        })
+    }
+}
+
+fn editor_model_library_with_assets(doc: sang.SceneDoc, base_dir: str) -> Vec<EditorModelItem> needs { std.sys.Fs } {
+    let items = editor_model_library_scene(doc)
+    if !base_dir.is_empty() {
+        editor_scan_model_dir(mut items, doc, base_dir, std.path.join(base_dir, "models"))
+        editor_scan_model_dir(mut items, doc, base_dir, std.path.join(base_dir, "../../assets/models"))
+    }
+    editor_scan_model_dir(mut items, doc, base_dir, "assets/models")
+    items
+}
+
+pub fn editor_open(scene_path: str, command: str, timeout_ms: u64, work_dir: str, export_dir: str) -> Result<EditorState, str> needs { std.sys.Fs } {
+    let text_res = editor_read_text(scene_path)
+    let text = match move text_res {
+        .Ok(t) => t,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let parsed = sang.scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(e) => return Result.Err { error: sang.scene_error_format(e, scene_path) },
+    }
+    let parent = std.path.parent(scene_path) ?? ""
+    let base_dir = if parent == "." { "" } else { parent }
+    let canonical = sang.scene_write(doc)
+    let mut_work = if work_dir.is_empty() { std.path.join(editor_parent_or_dot(scene_path), ".sang-editor-work") } else { work_dir.clone() }
+    if !editor_make_dir(mut_work) {
+        return Result.Err { error: "cannot create work directory ${mut_work}" }
+    }
+    let candidate = std.path.join(mut_work, "candidate.scene")
+    let export_target = if export_dir.is_empty() { "${scene_path}.export" } else { export_dir.clone() }
+    let mut_s = editor_state_empty(scene_path)
+    mut_s.base_dir = base_dir.clone()
+    mut_s.export_dir = export_target
+    mut_s.command = command.clone()
+    mut_s.timeout_ms = if timeout_ms == 0u64 { 10000u64 } else { timeout_ms }
+    mut_s.work_dir = mut_work
+    mut_s.candidate_path = candidate
+    mut_s.saved_text = canonical
+    mut_s.disk_seen_text = text
+    mut_s.history = sang.scene_history_new(doc)
+    mut_s.model_library = editor_model_library_with_assets(doc, base_dir)
+    let report = sang.scene_check(doc, base_dir)
+    mut_s.findings = report.findings
+    mut_s.check_errors = report.errors
+    mut_s.check_warnings = report.warnings
+    if mut_s.command.is_empty() {
+        mut_s.message_status = "No command configured"
+    }
+    Result.Ok { value: mut_s }
+}
+
+pub fn editor_refresh_check(mut s: EditorState) needs { std.sys.Fs } {
+    let report = sang.scene_check(s.history.present, s.base_dir)
+    s.findings = report.findings
+    s.check_errors = report.errors
+    s.check_warnings = report.warnings
+}
+
+pub fn editor_do_save(mut s: EditorState) needs { std.sys.Fs } {
+    let canonical = sang.scene_write(s.history.present)
+    let saved = sang.scene_save_file(s.history.present, s.scene_path)
+    match move saved {
+        .Ok(_) => {
+            s.saved_text = canonical.clone()
+            s.disk_seen_text = canonical
+            s.reload_conflict = false
+            s.status = "Saved scene"
+        },
+        .Err(e) => {
+            s.status = "Save failed: ${e.message}"
+        },
+    }
+}
+
+fn editor_is_license_name(name: str) -> bool {
+    name.contains("LICENSE") || name.contains("COPYING") || name.contains("CC-BY") || name.contains("README") || name.contains("TRADEMARK") || name.contains("UPSTREAM")
+}
+
+pub fn editor_export_to(doc: sang.SceneDoc, scene_path: str, out_dir: str) -> Result<EditorExportResult, str> needs { std.sys.Fs } {
+    let exists = editor_path_exists(out_dir)
+    if exists {
+        let existing = editor_list_dir(out_dir)
+        if existing.len() > 0u64 {
+            return Result.Err { error: "export directory is not empty: ${out_dir}" }
+        }
+    }
+    let parent = std.path.parent(scene_path) ?? ""
+    let base_dir = if parent == "." { "" } else { parent }
+    let model_dir = std.path.join(out_dir, "models")
+    let license_dir = std.path.join(out_dir, "licenses")
+    if !editor_make_dir(model_dir) {
+        return Result.Err { error: "cannot create export directory ${out_dir}" }
+    }
+    let ops: Vec<sang.SceneOp> = []
+    let copied_names: Vec<str> = []
+    let licenses: Vec<str> = []
+    let mut_model_count = 0u64
+    for b in doc.blocks {
+        if b.kind != .Model { continue }
+        let rel = sang.scene_get_text(b, "path") ?? ""
+        let src = sang.scene_resolve_path(base_dir, rel)
+        if !editor_path_exists(src) {
+            return Result.Err { error: "model file '${rel}' not found" }
+        }
+        let name = editor_file_name(src)
+        if name.is_empty() {
+            return Result.Err { error: "model path '${rel}' has no file name" }
+        }
+        for old in copied_names {
+            if old == name {
+                return Result.Err { error: "two models share the file name '${name}'" }
+            }
+        }
+        let dst = std.path.join(model_dir, name)
+        let copied: bool = try {
+            let _ = std.sys.Fs.copy_file(src, dst)? > 0u64
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !copied {
+            return Result.Err { error: "cannot copy ${src} to ${dst}" }
+        }
+        copied_names.push(name.clone())
+        mut_model_count += 1u64
+        ops.push(sang.SceneOp.SetProperty {
+            id: b.id.clone()
+            key: "path"
+            value: sang.SceneValue.Text("models/${name}")
+        })
+        let src_dir = std.path.parent(src) ?? ""
+        if !src_dir.is_empty() && src_dir != "." {
+            for ent in editor_list_dir(src_dir) {
+                if ent.kind != .File { continue }
+                if !editor_is_license_name(ent.name) { continue }
+                let seen_license = false
+                for old in licenses { if old == ent.name { seen_license = true } }
+                if seen_license { continue }
+                let _ = editor_make_dir(license_dir)
+                let lsrc = std.path.join(src_dir, ent.name)
+                let ldst = std.path.join(license_dir, ent.name)
+                let lcopied: bool = try {
+                    let _ = std.sys.Fs.copy_file(lsrc, ldst)? > 0u64
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if lcopied { licenses.push(ent.name.clone()) }
+            }
+        }
+    }
+    let rewritten = match sang.scene_apply_batch(doc, ops) {
+        .Ok(d) => d,
+        .Err(e) => return Result.Err { error: e.message },
+    }
+    let out_scene = std.path.join(out_dir, "scene.scene")
+    let saved = sang.scene_save_file(rewritten, out_scene)
+    match move saved {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err { error: e.message },
+    }
+    Result.Ok { value: EditorExportResult { models: mut_model_count, licenses: licenses.len(), out_scene: out_scene } }
+}
+
+pub fn editor_do_export(mut s: EditorState) needs { std.sys.Fs } {
+    let res = editor_export_to(s.history.present, s.scene_path, s.export_dir)
+    match move res {
+        .Ok(r) => {
+            s.status = "Exported ${r.models} model(s), ${r.licenses} license file(s)"
+        },
+        .Err(e) => {
+            s.status = "Export failed: ${e}"
+        },
+    }
+}
+
+pub fn editor_split_command(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let quote = 0u8
+    let i = 0u64
+    while i < command.len() {
+        let c = command.byte(i)
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            } else {
+                cur.push(command[i..i + 1u64].clone())
+            }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if cur.len() > 0u64 {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push(command[i..i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 { out.push(cur.clone()) }
+    out
+}
+
+pub fn editor_excerpt(text: str, max_chars: u64) -> str {
+    let out: str = ""
+    let count = 0u64
+    let i = 0u64
+    while i < text.len() && count < max_chars {
+        let c = text.byte(i)
+        if c == 10u8 || c == 13u8 || c == 9u8 {
+            out.push(" ")
+        } else if c >= 32u8 {
+            out.push(text[i..i + 1u64].clone())
+        }
+        i += 1u64
+        count += 1u64
+    }
+    if i < text.len() { out.push("...") }
+    editor_trim_ws(out)
+}
+
+pub fn editor_execute_command(mut s: EditorState) -> EditorCommandOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let failed = EditorCommandOutcome {
+        launched: false
+        timed_out: false
+        exit_code: -1i32
+        succeeded: false
+        error: ""
+        candidate_text: ""
+    }
+    if s.command.is_empty() {
+        return EditorCommandOutcome { error: "No command configured", ..failed }
+    }
+    let parts = editor_split_command(s.command)
+    if parts.len() == 0u64 {
+        return EditorCommandOutcome { error: "Empty command", ..failed }
+    }
+    let _ = editor_make_dir(s.work_dir)
+    let doc = s.history.present.clone()
+    let saved = sang.scene_save_file(doc, s.candidate_path)
+    match move saved {
+        .Ok(_) => (),
+        .Err(e) => {
+            return EditorCommandOutcome { error: "cannot write candidate scene: ${e.message}", ..failed }
+        },
+    }
+    let cmd = std.sys.command(parts[0u64].clone())
+    let idx = 1u64
+    while idx < parts.len() {
+        std.sys.arg(mut cmd, parts[idx].clone())
+        idx += 1u64
+    }
+    std.sys.timeout(mut cmd, s.timeout_ms * 1_000_000u64)
+    let env_entries: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        if kv.0.starts_with("SANG_EDITOR_") { continue }
+        env_entries.push("${kv.0}=${kv.1}")
+    }
+    env_entries.push("SANG_EDITOR_SCENE=${s.candidate_path}")
+    env_entries.push("SANG_EDITOR_REQUEST=${s.request_text}")
+    env_entries.push("SANG_EDITOR_ORIGINAL=${s.scene_path}")
+    cmd.env = .Some(env_entries)
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let output = match move run_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            return EditorCommandOutcome { error: "command failed to start: ${e.kind.message()}".clone(), ..failed }
+        },
+    }
+    if output.timed_out {
+        return EditorCommandOutcome {
+            launched: true
+            timed_out: true
+            exit_code: -1i32
+            succeeded: false
+            error: "timed out"
+            candidate_text: ""
+        }
+    }
+    let code = match output.status {
+        std.sys.Exit.Code { code } => code.to_i32()
+        std.sys.Exit.Signal { number } => -(number.to_i32())
+        std.sys.Exit.Unknown => -1i32,
+    }
+    if !(output.status is std.sys.Exit.Code { code: 0u8 }) {
+        let detail = if output.stderr.len() > 0u64 { output.stderr.clone() } else { output.stdout.clone() }
+        return EditorCommandOutcome {
+            launched: true
+            timed_out: false
+            exit_code: code
+            succeeded: false
+            error: editor_excerpt(detail, 240u64)
+            candidate_text: ""
+        }
+    }
+    let candidate_res = editor_read_text(s.candidate_path)
+    let candidate_text = match move candidate_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            return EditorCommandOutcome {
+                launched: true
+                timed_out: false
+                exit_code: code
+                succeeded: false
+                error: e
+                candidate_text: ""
+            }
+        },
+    }
+    EditorCommandOutcome {
+        launched: true
+        timed_out: false
+        exit_code: 0i32
+        succeeded: true
+        error: editor_excerpt(output.stdout.clone(), 240u64)
+        candidate_text: candidate_text
+    }
+}
+
+pub fn editor_reload_check(mut s: EditorState) -> EditorReloadResult needs { std.sys.Fs } {
+    let raw_res = editor_read_text(s.scene_path)
+    let raw = match move raw_res {
+        .Ok(t) => t,
+        .Err(_) => return EditorReloadResult.Unchanged,
+    }
+    if raw == s.disk_seen_text {
+        return EditorReloadResult.Unchanged
+    }
+    if editor_dirty(s) {
+        s.reload_conflict = true
+        s.disk_seen_text = raw
+        s.status = "Disk scene changed while local edits are unsaved — reload blocked"
+        return EditorReloadResult.Conflict
+    }
+    let parsed = sang.scene_parse(raw)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(e) => {
+            s.disk_seen_text = raw
+            s.status = "Reload failed: line ${e.line}: ${e.message}"
+            return EditorReloadResult.Failed
+        },
+    }
+    let canonical = sang.scene_write(doc)
+    s.history = sang.scene_history_new(doc)
+    s.saved_text = canonical
+    s.disk_seen_text = raw
+    s.reload_conflict = false
+    s.doc_version += 1u64
+    editor_keep_selection(mut s)
+    s.status = "Reloaded scene from disk"
+    EditorReloadResult.Reloaded
+}
