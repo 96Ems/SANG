@@ -853,7 +853,7 @@ than the whole FX pass on the target GPU; air tremble is done with thin
 sprites); linear sampling per segment (no spline); the budget counts
 sprites, not pixels (overdraw remains the caller responsibility).
 
-Tests: `sang/aura_fx_tests.blood` (budget, sampling, determinism,
+Tests: `sang/env/particles/aura_fx_tests.blood` (package `sang.env.particles`) (budget, sampling, determinism,
 out-of-bounds fallbacks, decal constructors).
 
 ## Per-material glow on models — `gpu.blood`, `gpu_skin.blood`, `gpu_geometry.blood`

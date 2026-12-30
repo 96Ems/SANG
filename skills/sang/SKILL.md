@@ -144,6 +144,37 @@ and references `sang.scene.render.GPU_HOOK_ABI` and
 `sang_mcp` also drops `sang`. The registry-backed `scene_models_request` and
 `scene_models_gpu_id` remain in `sang/scene_runtime_bridge.blood` until V1.9.
 
+## Navigation, environment, visual physics and profiling packages
+
+- `sang.nav.grid` (`sang/nav/grid/`, deps `sang.collision`, `math`): A* grid
+  navigation, flow fields and line queries (7 tests).
+- `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
+  `sang.assets.gltf`, `math`): terrain heightfields and surface grids (19 tests).
+- `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
+  `sang.assets.gltf`, `math`): `fx_budget`, path helpers and `fx_emit_*` aura
+  emitters producing `FxSprite`/`FxDecal` values (8 tests).
+- `sang.anim.ik` (`sang/anim/ik/`, deps `sang.collision`,
+  `sang.assets.gltf`, `math`): body/weapon IK and mesh contact points
+  (`body_rig`, `limb_solve`, `feet_solve`, `hand_solve`, `weapon_solve`,
+  `foot_mesh_points`, `palm_mesh_point`; 23 tests).
+- `sang.physics.visual` (`sang/physics/visual/`, deps `sang.collision`,
+  `sang.anim.ik`, `sang.assets.gltf`, `math`): visual `debris_*` and `corpse_*`
+  (16 tests); `sang_physics` stays untouched.
+- `sang.tools.profiler_cpu` (`sang/tools/profiler_cpu/`, caps [], deps
+  `sang.core.platform_api` and `sang.tools.profiler_gpu`): `cpu_scope_*` API
+  over the `CpuScope` contract and `DebugState`/`decimal_1`/`record_present`/
+  `refresh_fps`/`sample_process`/`sample_gpu` (3 debug tests). Provide
+  `sang.platform.audio.CpuScopeLive` in programs and tests that call CPU scopes
+  (`cpu_scope_tests` live in `sang/platform/audio`).
+- `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/`, caps []): pure
+  `gpu_timing_percentile` (3 tests); GPU timestamp queries stay in
+  `sang.render.gpu_timing`.
+
+The pure `CpuScope` service lives in `sang.core.platform_api`; its C registry
+`cpu_scope.c/.h` and `CpuScopeLive` layer remain in `sang.platform.audio`.
+The top-level `sang` package still holds the demo `EngineState` and walk bot,
+so it depends on `sang.tools.profiler_cpu` and `sang.nav.grid` until V1.I.
+
 ## Loading a GLB and choosing a clip
 
 ```blood
@@ -900,13 +931,13 @@ sang.core.input.actions_load("controls.txt", mut set)?
 
 ```blood
 // One-time, from the collision world (read-only):
-let nav = sang.navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 64u64, 64u64, 0.4f32)
-let scratch = sang.nav_scratch_new(nav)
+let nav = sang.nav.grid.navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 64u64, 64u64, 0.4f32)
+let scratch = sang.nav.grid.nav_scratch_new(nav)
 // Occasional path request; unreachable target -> nearest reachable cell:
-let path = sang.nav_find_path(nav, mut scratch, from_x, from_z, to_x, to_z)
+let path = sang.nav.grid.nav_find_path(nav, mut scratch, from_x, from_z, to_x, to_z)
 // Crowd: one shared field per target, steered per frame without allocation:
-let field = sang.flow_field_build(nav, mut scratch, target_x, target_z)
-let dir = sang.flow_step(field, nav, agent_x, agent_z)
+let field = sang.nav.grid.flow_field_build(nav, mut scratch, target_x, target_z)
+let dir = sang.nav.grid.flow_step(field, nav, agent_x, agent_z)
 ```
 
 - `navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).

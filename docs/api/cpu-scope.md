@@ -1,9 +1,11 @@
 # CPU scopes — per-system CPU measurement
 
-`sang::cpu_scope` (sang/cpu_scope.h, sang/cpu_scope.c, sang/cpu_scope.blood)
-measures where main-thread and secondary-thread time goes, per system, with
-P50/P95/P99 and the worst frame — without allocating or locking on the record
-path.
+Package `sang.tools.profiler_cpu` (`sang/tools/profiler_cpu/cpu_scope.blood`
+over the `sang.core.platform_api.CpuScope` service) and the C registry
+`sang/platform/audio/cpu_scope.c/.h` with the
+`sang.platform.audio.CpuScopeLive` layer measure where main-thread and
+secondary-thread time goes, per system, with P50/P95/P99 and the worst frame —
+without allocating or locking on the record path.
 
 ## Model
 
@@ -33,23 +35,23 @@ path.
 The ranges only avoid cache-line contention; atomics make any assignment safe.
 The audio thread is already instrumented (`sang/platform/audio/audio_host.c`
 wraps each mixed block, `audio_alsa.c` wraps the device write), so audio cost
-appears in the same report as main-thread systems. The C registry currently
-lives in `sang/platform/audio/cpu_scope.c/.h` until the V1.8 profiler
-extraction.
+appears in the same report as main-thread systems. The C registry and its
+`CpuScopeLive` layer live in `sang.platform.audio`; the public API and stats
+live in `sang.tools.profiler_cpu`.
 
 ## Using it from a game
 
 ```blood
-provide { ..., sang.CpuScope } {
-    sang.cpu_scope_enable(true)                 // or leave off: nearly free
-    sang.cpu_scope_name(8u64, "ia")
+provide { ..., sang.platform.audio.CpuScopeLive } {
+    sang.tools.profiler_cpu.cpu_scope_enable(true)                 // or leave off: nearly free
+    sang.tools.profiler_cpu.cpu_scope_name(8u64, "ia")
     // per frame, around each system:
-    let t = sang.cpu_scope_begin(8u64)
+    let t = sang.tools.profiler_cpu.cpu_scope_begin(8u64)
     update_ia()
-    sang.cpu_scope_end(8u64, t)
+    sang.tools.profiler_cpu.cpu_scope_end(8u64, t)
     // on demand (menu, exit, hitch):
-    let lines = sang.cpu_scope_report(entries)
-    let _ = sang.cpu_scope_write_csv("out/scopes.csv", entries)
+    let lines = sang.tools.profiler_cpu.cpu_scope_report(entries)
+    let _ = sang.tools.profiler_cpu.cpu_scope_write_csv("out/scopes.csv", entries)
 }
 ```
 
@@ -84,5 +86,5 @@ per system and writes `out/scale-scopes-objects.csv` /
 pairs with scopes disabled vs enabled and prints
 `scale.scope_cost pairs=... disabled_ns_per_pair=... enabled_ns_per_pair=...`.
 
-Tests: sang/cpu_scope_tests.blood (disabled default, synthetic nearest-rank
+Tests: sang/platform/audio/cpu_scope_tests.blood (disabled default, synthetic nearest-rank
 stats, audio-thread recording through the null-mode pump).

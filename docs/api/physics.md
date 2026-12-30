@@ -1,9 +1,12 @@
 # Visual physics
 
 Deterministic 3D volumes and visual body contact for animated characters
-(pure CPU: no GPU, no service, no clock, no global randomness). These
-modules only read and write poses; they never touch the 2D simulation API
-of the `sang.collision` package. Same inputs give the same f32 bits.
+(pure CPU: no GPU, no service, no clock, no global randomness). Visual IK and
+mesh contact live in `sang.anim.ik` (`sang/anim/ik/`: `body_contact.blood`,
+`weapon_contact.blood`, `rig_points.blood`); visual debris and corpse slide
+live in `sang.physics.visual` (`sang/physics/visual/`). These modules only
+read and write poses; they never touch the 2D simulation API of the
+`sang.collision` package. Same inputs give the same f32 bits.
 
 ## 3D queries on the unified world — `sang.collision` (`solids.blood`)
 

@@ -161,7 +161,41 @@ The V1 split moves scene and cinematic code out of `sang` into pure packages und
 
 The CLI (`sang_cli`) now depends on `sang.scene*`, `sang.assets.*`, `sang.core.*`, `sang.render` and the platform packages without depending on the transitional `sang` monolith; `sang_mcp` likewise drops `sang`. The two registry-backed helpers `scene_models_request` and `scene_models_gpu_id` remain in a small `sang/scene_runtime_bridge.blood` top-level bridge until V1.9 moves resources to `sang.core.resources`.
 
-### Rigid-body physics
+#### Navigation, environment, visual physics and profiling packages
+
+The V1 split extracts the remaining simulation helpers under `sang/nav/`, `sang/env/`,
+`sang/anim/`, `sang/physics/` and `sang/tools/`:
+
+- `sang.nav.grid` (`sang/nav/grid/`, `caps: []`, deps `sang.collision` and `math`):
+  deterministic A* grid navigation, flow fields and grid queries (7 tests).
+- `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
+  `sang.assets.gltf` and `math`): deterministic terrain heightfields and surface
+  grids (19 tests; batch-builder tests use `sang.render` as a test dep).
+- `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
+  `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
+  `FxDecal` values (8 tests, from `aura_fx.blood`).
+- `sang.anim.ik` (`sang/anim/ik/`, `caps: []`, deps `sang.collision`,
+  `sang.assets.gltf` and `math`): `body_contact`, `weapon_contact` and
+  `rig_points` visual IK and mesh contact helpers (23 tests).
+- `sang.physics.visual` (`sang/physics/visual/`, `caps: []`, deps
+  `sang.collision`, `sang.anim.ik`, `sang.assets.gltf` and `math`): visual box
+  debris and corpse death slide, still separate from `sang_physics` (16 tests).
+- `sang.tools.profiler_cpu` (`sang/tools/profiler_cpu/`, `caps: []`, deps
+  `sang.core.platform_api` and `sang.tools.profiler_gpu`): CPU scope API and
+  `DebugState` metrics (3 debug tests; the C registry and `CpuScopeLive` layer
+  stay in `sang.platform.audio` with 3 cpu_scope tests).
+- `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/`, `caps: []`, test dep
+  `sang.render`): pure percentile statistics moved from `gpu_timing.blood`
+  (3 tests); GPU timestamp queries remain in `sang.render`.
+
+`sang.core.platform_api` gains the pure `CpuScope` service contract and
+`sang.platform.audio` gains the `CpuScopeLive` layer over the shared
+`cpu_scope.c` registry. `sang.render.gpu_timing_percentile` is now
+`sang.tools.profiler_gpu.gpu_timing_percentile`. The top-level `sang` package
+still hosts the demo `EngineState` and walk bot, so it depends on
+`sang.tools.profiler_cpu` and `sang.nav.grid` until V1.I.
+
+## Rigid-body physics
 
 The optional `sang_physics` package is a deterministic, CPU-only 3D
 rigid-body engine written in pure Blood: bodies, convex shapes, compounds
@@ -808,7 +842,14 @@ sang/scene/check/  scene validation and repairs (sang.scene.check)
 sang/scene/runtime/ pure scene plan resolution (sang.scene.runtime)
 sang/scene/cine/   cinematic format 2 model, evaluation and player (sang.scene.cine)
 sang/scene/cine/check/ cinematic controls (sang.scene.cine.check)
-sang/scene/render/ shared scene/cinematic render path and GPU hook export (sang.scene.render)
+sang/core/input/       pure input package (sang.core.input, caps [], no deps; InputEvent, actions, mouse, gamepad, interaction)
+sang/anim/ik/          pure body/weapon IK and mesh contact points (sang.anim.ik)
+sang/env/procgen/      pure terrain and surface-grid generation (sang.env.procgen)
+sang/env/particles/    pure aura emitter helpers (sang.env.particles)
+sang/nav/grid/         pure grid navigation (sang.nav.grid)
+sang/physics/visual/   pure visual debris and corpse slide (sang.physics.visual)
+sang/tools/profiler_cpu/ CPU scope API and DebugState metrics (sang.tools.profiler_cpu)
+sang/tools/profiler_gpu/ pure GPU timing percentile statistics (sang.tools.profiler_gpu)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)

@@ -1,0 +1,360 @@
+namespace sang.env.procgen
+
+fn pg_near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn pg_cfg() -> ProcTerrainConfig {
+    ProcTerrainConfig {
+        size: 200.0f32,
+        cells: 16u64,
+        seed: 7u64,
+        flat_radius: 18.0f32,
+        blend: 24.0f32,
+        height: 14.0f32,
+        base_y: 0.0f32,
+        ridge: 0.5f32,
+        roughness: 0.5f32,
+    }
+}
+
+test "procgen: hash u64/u32 deterministic and distinct" {
+    assert sang.core.base.proc_hash_u64(0u64) == sang.core.base.proc_hash_u64(0u64)
+    assert sang.core.base.proc_hash_u64(1u64) == sang.core.base.proc_hash_u64(1u64)
+    assert sang.core.base.proc_hash_u64(0u64) != sang.core.base.proc_hash_u64(1u64)
+    let a = sang.core.base.proc_hash_u64(42u64)
+    let b = sang.core.base.proc_hash_u64(43u64)
+    assert a != b
+    assert sang.core.base.proc_hash_u32(0u32) == sang.core.base.proc_hash_u32(0u32)
+    assert sang.core.base.proc_hash_u32(1u32) == sang.core.base.proc_hash_u32(1u32)
+    assert sang.core.base.proc_hash_u32(0u32) != sang.core.base.proc_hash_u32(1u32)
+    assert sang.core.base.proc_hash_u32(123u32) != sang.core.base.proc_hash_u32(124u32)
+}
+
+test "procgen: value noise deterministic, bounded and finite-safe" {
+    let n0 = proc_value_noise2(3u64, 1.25f32, -2.5f32)
+    let n1 = proc_value_noise2(3u64, 1.25f32, -2.5f32)
+    assert n0.to_bits() == n1.to_bits()
+    assert n0 >= -1.0f32 && n0 <= 1.0f32
+    let other_seed = proc_value_noise2(4u64, 1.25f32, -2.5f32)
+    assert other_seed.to_bits() != n0.to_bits()
+    let other_pos = proc_value_noise2(3u64, 1.75f32, -2.5f32)
+    assert other_pos.to_bits() != n0.to_bits()
+    let nan = std.f32.from_bits(0x7FC0_1234u32)
+    let inf = std.f32.INFINITY
+    assert proc_value_noise2(3u64, nan, 0.0f32) == 0.0f32
+    assert proc_value_noise2(3u64, 0.0f32, inf) == 0.0f32
+    assert proc_fbm2(5u64, 0.5f32, -0.75f32, 4u64).to_bits() == proc_fbm2(5u64, 0.5f32, -0.75f32, 4u64).to_bits()
+    assert proc_fbm2(5u64, nan, 0.0f32, 4u64) == 0.0f32
+}
+
+test "procgen: fbm bounded, finite, seed-sensitive and clamps octaves" {
+    let f1 = proc_fbm2(9u64, 1.3f32, -0.7f32, 4u64)
+    let f2 = proc_fbm2(9u64, 1.3f32, -0.7f32, 4u64)
+    assert f1.to_bits() == f2.to_bits()
+    assert f1 >= -1.0f32 && f1 <= 1.0f32
+    assert std.f32.is_finite(f1)
+    let f3 = proc_fbm2(10u64, 1.3f32, -0.7f32, 4u64)
+    assert f3.to_bits() != f1.to_bits()
+    let many = proc_fbm2(9u64, 1.3f32, -0.7f32, 64u64)
+    let eight = proc_fbm2(9u64, 1.3f32, -0.7f32, 8u64)
+    assert many.to_bits() == eight.to_bits()
+    let zero = proc_fbm2(9u64, 1.3f32, -0.7f32, 0u64)
+    let one = proc_fbm2(9u64, 1.3f32, -0.7f32, 1u64)
+    assert zero.to_bits() == one.to_bits()
+    assert std.f32.is_finite(many)
+}
+
+test "procgen: terrain height is exactly base_y inside flat radius" {
+    let cfg = ProcTerrainConfig { base_y: 3.5f32, ..pg_cfg() }
+    let expected = 3.5f32
+    let samples = 24u64
+    let radius = cfg.flat_radius - 0.001f32
+    for i in 0..samples {
+        let ang = i.to_f32() * (std.f32.PI * 2.0f32 / samples.to_f32())
+        let x = std.f32.cos(ang) * radius
+        let z = std.f32.sin(ang) * radius
+        let y = proc_terrain_height(cfg, x, z)
+        assert y.to_bits() == expected.to_bits()
+    }
+    assert proc_terrain_height(cfg, 0.0f32, 0.0f32).to_bits() == expected.to_bits()
+    // Just inside the disk (r exactly flat_radius): still flat.
+    assert proc_terrain_height(cfg, cfg.flat_radius, 0.0f32).to_bits() == expected.to_bits()
+}
+
+test "procgen: terrain height smooth transition and bounded relief outside" {
+    let cfg = ProcTerrainConfig { base_y: 1.25f32, ..pg_cfg() }
+    let near_edge = proc_terrain_height(cfg, cfg.flat_radius + 0.25f32, 0.0f32)
+    assert near_edge >= cfg.base_y
+    assert near_edge - cfg.base_y <= cfg.height * 0.05f32
+    let max_seen = 0.0f32
+    let raised = 0u64
+    let steps = 17u64
+    let half = cfg.size * 0.5f32
+    let step = cfg.size / (steps - 1u64).to_f32()
+    for j in 0..steps {
+        let z = -half + j.to_f32() * step
+        for i in 0..steps {
+            let x = -half + i.to_f32() * step
+            let y = proc_terrain_height(cfg, x, z)
+            assert std.f32.is_finite(y)
+            assert y >= cfg.base_y
+            assert y <= cfg.base_y + cfg.height + 0.00001f32
+            let r = std.f32.sqrt(x * x + z * z)
+            if r > cfg.flat_radius + cfg.blend {
+                assert y > cfg.base_y
+            }
+            if y > max_seen { max_seen = y }
+            if y > cfg.base_y + 0.01f32 { raised += 1u64 }
+        }
+    }
+    assert raised > 0u64
+    assert max_seen > cfg.base_y + cfg.height * 0.15f32
+    // Bit-for-bit determinism of the height.
+    let h0 = proc_terrain_height(cfg, 61.0f32, -37.0f32)
+    let h1 = proc_terrain_height(cfg, 61.0f32, -37.0f32)
+    assert h0.to_bits() == h1.to_bits()
+    let other = ProcTerrainConfig { seed: 8u64, ..cfg }
+    assert proc_terrain_height(other, 61.0f32, -37.0f32).to_bits() != h0.to_bits()
+    // Infinite/NaN inputs: fallback to base_y, no NaN.
+    let nan = std.f32.from_bits(0x7FC0_1234u32)
+    assert proc_terrain_height(cfg, nan, 0.0f32).to_bits() == cfg.base_y.to_bits()
+    assert proc_terrain_height(cfg, 0.0f32, std.f32.NEG_INFINITY).to_bits() == cfg.base_y.to_bits()
+}
+
+test "procgen: height helpers and default budgets" {
+    let def = ProcTerrainConfig {}
+    assert def.cells == 96u64
+    assert proc_terrain_vertex_count(def) == 97u64 * 97u64
+    assert proc_terrain_triangle_count(def) == 96u64 * 96u64 * 2u64
+    assert proc_terrain_triangle_count(def) <= 18432u64
+    let cfg = pg_cfg()
+    assert proc_terrain_vertex_count(cfg) == 17u64 * 17u64
+    assert proc_terrain_triangle_count(cfg) == 16u64 * 16u64 * 2u64
+    let bad = ProcTerrainConfig { cells: 161u64, ..cfg }
+    assert proc_terrain_vertex_count(bad) == 0u64
+    assert proc_terrain_triangle_count(bad) == 0u64
+}
+
+test "procgen: terrain scene counts, material and info coherent" {
+    let cfg = pg_cfg()
+    let scene = proc_terrain_scene(cfg)?
+    assert scene.vertex_count == proc_terrain_vertex_count(cfg)
+    assert scene.triangle_count == proc_terrain_triangle_count(cfg)
+    assert scene.primitives.len() == 1u64
+    assert scene.info.indexed
+    assert scene.info.vertex_count == scene.vertex_count
+    assert scene.info.index_count == scene.triangle_count * 3u64
+    assert scene.info.triangle_count == scene.triangle_count
+    assert scene.info.mesh_count == 1u64
+    assert scene.info.node_count == 1u64
+    assert scene.info.primitive_count == 1u64
+    assert scene.info.material_count == 1u64
+    assert scene.info.skin_count == 0u64
+    assert scene.info.animation_count == 0u64
+    let prim = scene.primitives[0u64]
+    assert prim.vertex_count == scene.vertex_count
+    assert prim.triangle_count == scene.triangle_count
+    assert prim.positions.len() == prim.vertex_count
+    assert prim.normals.len() == prim.vertex_count
+    assert prim.indices.len() == prim.triangle_count * 3u64
+    assert prim.indices.len() % 3u64 == 0u64
+    assert prim.material.name == "proc_terrain"
+    assert !prim.material.double_sided
+    let c = prim.material.base_color
+    assert c.w == 1.0f32
+    assert c.x > 0.01f32 && c.y > 0.01f32 && c.z > 0.01f32
+    assert prim.material.roughness > 0.0f32 && prim.material.roughness <= 1.0f32
+    assert prim.material.metallic >= 0.0f32 && prim.material.metallic <= 1.0f32
+    // Positions cover the square [-size/2, size/2].
+    let half = cfg.size * 0.5f32
+    let lo_corner = prim.positions[0u64]
+    let hi_corner = prim.positions[prim.positions.len() - 1u64]
+    assert pg_near(lo_corner.x, -half, 0.0001f32)
+    assert pg_near(lo_corner.z, -half, 0.0001f32)
+    assert pg_near(hi_corner.x, half, 0.0001f32)
+    assert pg_near(hi_corner.z, half, 0.0001f32)
+}
+
+test "procgen: terrain scene is bit-deterministic across calls" {
+    let cfg = pg_cfg()
+    let a = proc_terrain_scene(cfg)?
+    let b = proc_terrain_scene(cfg)?
+    let pa = a.primitives[0u64]
+    let pb = b.primitives[0u64]
+    assert pa.positions.len() == pb.positions.len()
+    for i in 0..pa.positions.len() {
+        assert pa.positions[i].x.to_bits() == pb.positions[i].x.to_bits()
+        assert pa.positions[i].y.to_bits() == pb.positions[i].y.to_bits()
+        assert pa.positions[i].z.to_bits() == pb.positions[i].z.to_bits()
+        assert pa.normals[i].x.to_bits() == pb.normals[i].x.to_bits()
+        assert pa.normals[i].y.to_bits() == pb.normals[i].y.to_bits()
+        assert pa.normals[i].z.to_bits() == pb.normals[i].z.to_bits()
+    }
+    for k in 0..pa.indices.len() {
+        assert pa.indices[k] == pb.indices[k]
+    }
+}
+
+test "procgen: normals unit/finite and winding coherent with normals" {
+    let cfg = pg_cfg()
+    let scene = proc_terrain_scene(cfg)?
+    let prim = scene.primitives[0u64]
+    let vc = prim.vertex_count
+    for i in 0..prim.normals.len() {
+        let n = prim.normals[i]
+        assert n.is_finite()
+        assert n.y > 0.0f32
+        assert pg_near(n.length(), 1.0f32, 0.001f32)
+    }
+    for i in 0..prim.positions.len() {
+        assert prim.positions[i].is_finite()
+    }
+    // Valid indices and multiples of 3.
+    assert prim.indices.len() % 3u64 == 0u64
+    let tri_count = prim.indices.len() / 3u64
+    assert tri_count == prim.triangle_count
+    for t in 0..tri_count {
+        let ia = prim.indices[t * 3u64].to_u64()
+        let ib = prim.indices[t * 3u64 + 1u64].to_u64()
+        let ic = prim.indices[t * 3u64 + 2u64].to_u64()
+        assert ia < vc && ib < vc && ic < vc
+        assert ia != ib && ib != ic && ia != ic
+    }
+    // Several distributed samples: the outgoing geometric normal (cross)
+    // points toward +Y and agrees with vertex normals.
+    let samples = 64u64
+    let stride = if tri_count / samples > 0u64 { tri_count / samples } else { 1u64 }
+    let checked = 0u64
+    let t = 0u64
+    while t < tri_count && checked < samples {
+        let ia = prim.indices[t * 3u64].to_u64()
+        let ib = prim.indices[t * 3u64 + 1u64].to_u64()
+        let ic = prim.indices[t * 3u64 + 2u64].to_u64()
+        let p0 = prim.positions[ia]
+        let p1 = prim.positions[ib]
+        let p2 = prim.positions[ic]
+        let face = p1.sub(p0).cross(p2.sub(p0))
+        assert face.is_finite()
+        assert face.y > 0.0f32
+        let fnrm = face.normalize_or_zero()
+        assert fnrm.y > 0.0f32
+        let avg = prim.normals[ia].add(prim.normals[ib]).add(prim.normals[ic]).normalize_or_zero()
+        assert fnrm.dot(avg) > 0.5f32
+        t += stride
+        checked += 1u64
+    }
+    assert checked == samples
+}
+
+test "procgen: bounds are finite and match the config" {
+    let cfg = ProcTerrainConfig { base_y: 2.0f32, ..pg_cfg() }
+    let scene = proc_terrain_scene(cfg)?
+    let bounds = sang.assets.gltf.glb_scene_bounds(scene)?
+    let lo = bounds.0
+    let hi = bounds.1
+    assert lo.is_finite() && hi.is_finite()
+    assert pg_near(lo.x, -cfg.size * 0.5f32, 0.0001f32)
+    assert pg_near(hi.x, cfg.size * 0.5f32, 0.0001f32)
+    assert pg_near(lo.z, -cfg.size * 0.5f32, 0.0001f32)
+    assert pg_near(hi.z, cfg.size * 0.5f32, 0.0001f32)
+    assert lo.y >= cfg.base_y - 0.00001f32
+    assert hi.y > cfg.base_y + 0.1f32
+    assert hi.y <= cfg.base_y + cfg.height + 0.00001f32
+}
+
+test "procgen: small 1x1 grid and seed change produce valid different meshes" {
+    let tiny = ProcTerrainConfig { cells: 1u64, size: 20.0f32, flat_radius: 2.0f32, blend: 3.0f32, height: 4.0f32, ..pg_cfg() }
+    let scene = proc_terrain_scene(tiny)?
+    assert scene.vertex_count == 4u64
+    assert scene.triangle_count == 2u64
+    let prim = scene.primitives[0u64]
+    assert prim.positions.len() == 4u64
+    assert prim.indices.len() == 6u64
+    for i in 0..prim.normals.len() {
+        assert prim.normals[i].is_finite()
+        assert pg_near(prim.normals[i].length(), 1.0f32, 0.001f32)
+    }
+    let other = ProcTerrainConfig { seed: 8u64, ..pg_cfg() }
+    let s_a = proc_terrain_scene(pg_cfg())?
+    let s_b = proc_terrain_scene(other)?
+    let pa = s_a.primitives[0u64]
+    let pb = s_b.primitives[0u64]
+    let differed = 0u64
+    for i in 0..pa.positions.len() {
+        if pa.positions[i].y.to_bits() != pb.positions[i].y.to_bits() { differed += 1u64 }
+    }
+    assert differed > 0u64
+}
+
+test "procgen: validation rejects bad configs with typed errors" {
+    let base = pg_cfg()
+    let c0 = try {
+        let _ = proc_terrain_scene(ProcTerrainConfig { cells: 0u64, ..base })?
+        0u64
+    } catch {
+        ProcGenError.BadCells => 1u64,
+        ProcGenError.NonFiniteConfig => 2u64,
+        ProcGenError.BadSize => 3u64,
+        ProcGenError.BadBlend => 4u64,
+        ProcGenError.BadHeight => 5u64,
+    }
+    assert c0 == 1u64
+    let c1 = try {
+        let _ = proc_terrain_scene(ProcTerrainConfig { cells: 161u64, ..base })?
+        0u64
+    } catch {
+        ProcGenError.BadCells => 1u64,
+        ProcGenError.NonFiniteConfig => 2u64,
+        ProcGenError.BadSize => 3u64,
+        ProcGenError.BadBlend => 4u64,
+        ProcGenError.BadHeight => 5u64,
+    }
+    assert c1 == 1u64
+    let c2 = try {
+        let _ = proc_terrain_scene(ProcTerrainConfig { size: 0.0f32, ..base })?
+        0u64
+    } catch {
+        ProcGenError.BadCells => 1u64,
+        ProcGenError.NonFiniteConfig => 2u64,
+        ProcGenError.BadSize => 3u64,
+        ProcGenError.BadBlend => 4u64,
+        ProcGenError.BadHeight => 5u64,
+    }
+    assert c2 == 3u64
+    let c3 = try {
+        let _ = proc_terrain_scene(ProcTerrainConfig { blend: 0.0f32, ..base })?
+        0u64
+    } catch {
+        ProcGenError.BadCells => 1u64,
+        ProcGenError.NonFiniteConfig => 2u64,
+        ProcGenError.BadSize => 3u64,
+        ProcGenError.BadBlend => 4u64,
+        ProcGenError.BadHeight => 5u64,
+    }
+    assert c3 == 4u64
+    let c4 = try {
+        let _ = proc_terrain_scene(ProcTerrainConfig { height: -1.0f32, ..base })?
+        0u64
+    } catch {
+        ProcGenError.BadCells => 1u64,
+        ProcGenError.NonFiniteConfig => 2u64,
+        ProcGenError.BadSize => 3u64,
+        ProcGenError.BadBlend => 4u64,
+        ProcGenError.BadHeight => 5u64,
+    }
+    assert c4 == 5u64
+    let nan = std.f32.from_bits(0x7FC0_1234u32)
+    let c5 = try {
+        let _ = proc_terrain_scene(ProcTerrainConfig { base_y: nan, ..base })?
+        0u64
+    } catch {
+        ProcGenError.BadCells => 1u64,
+        ProcGenError.NonFiniteConfig => 2u64,
+        ProcGenError.BadSize => 3u64,
+        ProcGenError.BadBlend => 4u64,
+        ProcGenError.BadHeight => 5u64,
+    }
+    assert c5 == 2u64
+    assert procgen_error_message(.BadCells).len() > 0u64
+}

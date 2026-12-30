@@ -1,6 +1,7 @@
 # Corpses
 
-Visual death slide for animated characters (corpse.blood). The caller
+Visual death slide for animated characters — package `sang.physics.visual`
+(`sang/physics/visual/corpse.blood`). The caller
 keeps its death animation; this module moves only the root: slide with
 friction and a definitive stop, yaw alignment along walls, ground height
 and tilt (pitch and roll) from the ground under the witness nodes.

@@ -254,7 +254,7 @@ while i < total {
   than the default grid, use `collision_world_new_bounds` with an adapted
   `cell_size`.
 
-## Procedural terrain generation — `procgen.blood`
+## Procedural terrain generation — `sang.env.procgen` (`sang/env/procgen/procgen.blood`)
 
 Pure and deterministic module (no service, no clock) to produce an indexed
 heightfield terrain, mixable with GLB assets.
@@ -298,9 +298,9 @@ pub fn proc_terrain_scene(cfg: ProcTerrainConfig) -> GlbStaticScene fails { Proc
 Call example:
 
 ```blood
-let cfg = sang.ProcTerrainConfig { seed: 42u64, cells: 96u64, size: 200.0f32 }
-let y = sang.proc_terrain_height(cfg, 35.0f32, -20.0f32) // same input => same f32 bits
-let scene = sang.proc_terrain_scene(cfg)?
+let cfg = sang.env.procgen.ProcTerrainConfig { seed: 42u64, cells: 96u64, size: 200.0f32 }
+let y = sang.env.procgen.proc_terrain_height(cfg, 35.0f32, -20.0f32) // same input => same f32 bits
+let scene = sang.env.procgen.proc_terrain_scene(cfg)?
 let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
 // scene.primitives[0].material.name == "proc_terrain" (light base_color,
 // roughness 0.92, metallic 0, double_sided false); UVs at zero at render.
@@ -323,7 +323,7 @@ let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
   fallback (0 or `base_y`). No texture; `normals_generated = false` because
   normals are explicitly provided.
 
-## Procedural surfaces — `procgen_surface.blood`
+## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 
 Pure and deterministic module (no service, no clock) for ground and building
 detail: hashes, a triangle batcher bucketed by material, and a street grid
@@ -393,7 +393,7 @@ sang.render.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32,
 let scene = sang.render.proc_batch_scene(b)
 ```
 
-## Grid navigation — `navgrid.blood`
+## Grid navigation — `sang.nav.grid` (`sang/nav/grid/navgrid.blood`)
 
 Walkability grid built from a `CollisionWorld` read-only, deterministic A*
 with smoothing and nearest-reachable fallback, and a shared flow field for
