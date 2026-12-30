@@ -133,6 +133,16 @@ The V1 split extracts the audio engine and its platform host under `sang/audio/`
 Run tests per package, for example
 `./scripts/blood test --release sang.assets.gltf --show-output`.
 
+### GPU platform packages
+
+The V1 split moves the GPU host contracts and the native GPU/window layer out of `sang`:
+
+- `sang.core.render_api` (`sang/core/render_api/`, `caps: []`, deps `sang.core.platform_api` + `math`): pure GPU contracts: the `GpuHost` service, descriptors, `GpuCommands`, uniform/settings/renderer layout structs and format/buffer constants.
+- `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.render_api` + `math`): FFI block `sang_gpu_*` with `gpu_rhi.c` (wgpu-native execution layer), extern `GpuHostC` and layer `GpuHostLive`.
+- `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui`): FFI block `sang_window_*` with `gpu_window.h`, `gpu_window_linux.c`, `gpu_window_win.c`, `gpu_window_none.c` and `WINDOW_PREPASS_ABI`.
+
+Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`; the `@export("sang_gpu_frame")` hook in `sang/gpu_frame.blood` wraps its renderer call in that provide block. The renderer modules (`sang/gpu*.blood`) remain in `sang` until V1.6, and the two platform packages do not depend on each other.
+
 ### Rigid-body physics
 
 The optional `sang_physics` package is a deterministic, CPU-only 3D
@@ -446,8 +456,9 @@ SANG asks for more than a pure Blood package, for these reasons:
 
 - **Native code (FFI)**: a small C layer drives the window hook, the GPU host
   (wgpu-native), audio devices, gamepads, OGG decoding and CPU timers in the
-  platform packages (`sang.platform.audio` for audio and Ogg). Everything else
-  is Blood. Packages that depend on `sang` or `ui` must grant FFI explicitly.
+  platform packages (`sang.platform.gpu` and `sang.platform.window` for GPU and
+  window, `sang.platform.audio` for audio and Ogg). Everything else is Blood.
+  Packages that depend on `sang` or `ui` must grant FFI explicitly.
 - **Files (`.Fs`)**: loading assets and saving user settings.
 - **Processes (`.Process`)**: only the debug panel (`debug.blood`), which runs
   `nvidia-smi` with fixed arguments, and only while the panel is visible.
@@ -765,9 +776,12 @@ Known limits:
 ```
 sang/          the library package (namespace sang, no entry point)
 sang/core/platform_api/  pure host service contracts (sang.core.platform_api)
+sang/core/render_api/  pure GPU contracts (sang.core.render_api)
 sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
 sang/audio/    pure audio packages (sang.audio.core/procedural/spatial)
 sang/platform/audio/  audio device and Ogg C sources, FFI layers (sang.platform.audio)
+sang/platform/gpu/    GPU RHI C sources, FFI layers (sang.platform.gpu)
+sang/platform/window/ window pre-pass hook C sources (sang.platform.window)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)

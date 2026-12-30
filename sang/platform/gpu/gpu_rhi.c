@@ -17,7 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "gpu_window.h"
+// Window pre-pass hook contract (gpu_window.h in sang.platform.window). C
+// packages cannot include headers outside their directory, so the ABI is
+// declared here: the platform links both C objects together.
+typedef void (*SangPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,
+                              uint32_t width, uint32_t height, uint32_t target_format);
+extern uint64_t sang_window_pre_pass(uint64_t host, SangPrePassFn fn);
 
 #if defined(__has_include)
 #  if __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)

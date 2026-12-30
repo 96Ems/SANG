@@ -14,7 +14,7 @@ CPU readback or per-frame image upload. Headless PNG goes through this
 same GPU pass.
 
 ```blood
-// At the game root: provide { sang.GpuHost } (like ui.WindowHost).
+// At the game root: provide { sang.platform.gpu.GpuHostLive } (like ui.WindowHost).
 // After opening the host, before sh.close() (LIFO defers: detach first):
 let ok = sang.gpu_attach(ui.Window.host_handle(sh))
 defer sang.gpu_detach()
