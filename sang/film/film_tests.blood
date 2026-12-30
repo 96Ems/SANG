@@ -1,0 +1,322 @@
+namespace sang.film
+
+// Tests of the sang.film capture core: plan validation, stable frame
+// numbering, manifest JSON, WAV header and the session contract, all on
+// an in-memory filesystem (no disk, no GPU, no audio device needed).
+
+priv fn ft_plan() -> FilmPlan {
+    FilmPlan {
+        out_dir: "shoot",
+        width: 64u64,
+        height: 36u64,
+        fps: 60u64,
+        frames: 2u64,
+        first_frame: 10000u64,
+        note: "demo",
+    }
+}
+
+/// Builds a small fake PNG payload from text (test frames).
+priv fn ft_png(text: str) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    for x in std.bytes.of_str(text) { v.push(x) }
+    v
+}
+
+/// Interleaved stereo block of `frames` frames, every sample at `value`.
+priv fn ft_audio_block(frames: u64, value: f32) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let i = 0u64
+    while i < frames * 2u64 {
+        out.push(value)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ft_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Stable code of the first plan problem, 0 when the plan is valid.
+priv fn ft_plan_code(plan: FilmPlan) -> u32 {
+    match film_plan_validate(plan) {
+        .Some(e) => film_error_code(e),
+        .None => 0u32,
+    }
+}
+
+/// Runs a capture that must refuse; answers the FilmError code, 0 on
+/// unexpected success and 99 on an io error.
+priv fn ft_capture_code(mut s: FilmSession, move png: Vec<u8>, audio: [f32]) -> u32 needs { std.sys.Fs } {
+    let code = try {
+        film_session_capture(mut s, move png, audio)?
+        0u32
+    } catch {
+        FilmError.AlreadyFinished => 11u32,
+        FilmError.TooManyCaptures { .. } => 8u32,
+        FilmError.BadAudioBlock { .. } => 9u32,
+        FilmError.EmptyOutDir | FilmError.BadWidth { .. } | FilmError.BadHeight { .. } | FilmError.BadFps { .. } | FilmError.AudioRateNotDivisible { .. } | FilmError.NoFrames | FilmError.TooManyFrames { .. } | FilmError.NoCapturedFrames => 1u32,
+        std.sys.IoError { .. } => 99u32,
+    }
+    code
+}
+
+/// Runs a finish that must refuse; answers the FilmError code, 0 on
+/// unexpected success and 99 on an io error.
+priv fn ft_finish_code(mut s: FilmSession) -> u32 needs { std.sys.Fs } {
+    let code = try {
+        let _ = film_session_finish(mut s)?
+        0u32
+    } catch {
+        FilmError.NoCapturedFrames => 10u32,
+        FilmError.AlreadyFinished => 11u32,
+        FilmError.EmptyOutDir | FilmError.BadWidth { .. } | FilmError.BadHeight { .. } | FilmError.BadFps { .. } | FilmError.AudioRateNotDivisible { .. } | FilmError.NoFrames | FilmError.TooManyFrames { .. } | FilmError.TooManyCaptures { .. } | FilmError.BadAudioBlock { .. } => 1u32,
+        std.sys.IoError { .. } => 99u32,
+    }
+    code
+}
+
+/// Runs a begin that must refuse; answers the FilmError code, 0 on
+/// unexpected success and 99 on an io error.
+priv fn ft_begin_code(plan: FilmPlan) -> u32 needs { std.sys.Fs } {
+    let code = try {
+        let _ = film_session_begin(plan)?
+        0u32
+    } catch {
+        FilmError.EmptyOutDir => 1u32,
+        FilmError.NoFrames => 6u32,
+        FilmError.BadWidth { .. } | FilmError.BadHeight { .. } | FilmError.BadFps { .. } | FilmError.AudioRateNotDivisible { .. } | FilmError.TooManyFrames { .. } | FilmError.TooManyCaptures { .. } | FilmError.BadAudioBlock { .. } | FilmError.NoCapturedFrames | FilmError.AlreadyFinished => 2u32,
+        std.sys.IoError { .. } => 99u32,
+    }
+    code
+}
+
+test "film: frame names are stable, padded and grow past the width" {
+    assert film_frame_name(0u64) == "f_00000.png"
+    assert film_frame_name(7u64) == "f_00007.png"
+    assert film_frame_name(10000u64) == "f_10000.png"
+    assert film_frame_name(123456u64) == "f_123456.png"
+    assert film_frame_path("out", 3u64) == "out/f_00003.png"
+    assert film_frame_path("", 3u64) == "f_00003.png"
+    assert film_audio_path("out") == "out/audio.wav"
+    assert film_audio_path("") == "audio.wav"
+    assert film_manifest_path("out") == "out/film.json"
+    assert film_manifest_path("") == "film.json"
+}
+
+test "film: audio frames per image divide the 48000 Hz rate" {
+    assert film_audio_frames_per_frame(60u64) == Option.Some { value: 800u64 }
+    assert film_audio_frames_per_frame(24u64) == Option.Some { value: 2000u64 }
+    assert film_audio_frames_per_frame(120u64) == Option.Some { value: 400u64 }
+    assert film_audio_frames_per_frame(7u64) == Option.None
+    assert film_audio_frames_per_frame(0u64) == Option.None
+}
+
+test "film: plan validation refuses every invalid value with a stable code" {
+    let p = ft_plan()
+    assert ft_plan_code(p) == 0u32
+    p.out_dir = ""
+    assert ft_plan_code(p) == 1u32
+    p.out_dir = "shoot"
+    p.width = 0u64
+    assert ft_plan_code(p) == 2u32
+    p.width = 64u64
+    p.height = 0u64
+    assert ft_plan_code(p) == 3u32
+    p.height = 36u64
+    p.fps = 0u64
+    assert ft_plan_code(p) == 4u32
+    p.fps = 7u64
+    assert ft_plan_code(p) == 5u32
+    p.fps = 60u64
+    p.frames = 0u64
+    assert ft_plan_code(p) == 6u32
+    p.frames = 1000001u64
+    assert ft_plan_code(p) == 7u32
+}
+
+test "film: error codes and messages are stable" {
+    assert film_error_code(.NoFrames) == 6u32
+    assert film_error_code(.AlreadyFinished) == 11u32
+    assert film_error_message(.NoFrames) == "a film needs at least one frame"
+    assert film_error_message(.EmptyOutDir) == "output directory is empty"
+    assert film_error_message(.BadWidth { width: 0u64 }) == "invalid width 0 (must be at least 1)"
+}
+
+test "film: JSON string escaping follows the CLI rules" {
+    assert film_json_str("plain") == r#""plain""#
+    assert film_json_str(r#"a"b"#) == r#""a\"b""#
+    assert film_json_str("l\nc") == r#""l\nc""#
+}
+
+test "film: manifest JSON lists every field in a stable order" {
+    let d = 2.0f32
+    let m = FilmManifest {
+        schema_version: 1u64,
+        width: 64u64,
+        height: 36u64,
+        fps: 60u64,
+        images: 120u64,
+        duration: d,
+        first_frame: 10000u64,
+        last_frame: 10119u64,
+        audio_sample_rate: 48000u64,
+        audio_channels: 2u64,
+        audio_frames: 96000u64,
+        audio_file: "audio.wav",
+        note: "",
+    }
+    let expected: str = r#"{"schema_version": 1, "width": 64, "height": 36, "fps": 60, "images": 120, "duration": "#
+    expected.push("${d}")
+    expected.push(r#", "first_frame": 10000, "last_frame": 10119, "audio": {"sample_rate": 48000, "channels": 2, "frames": 96000, "file": "audio.wav"}}"#)
+    assert film_manifest_json(m) == expected
+}
+
+test "film: manifest JSON carries the note when set" {
+    let d = 0.05f32
+    let m = FilmManifest {
+        schema_version: 1u64,
+        width: 64u64,
+        height: 36u64,
+        fps: 60u64,
+        images: 3u64,
+        duration: d,
+        first_frame: 0u64,
+        last_frame: 2u64,
+        audio_sample_rate: 48000u64,
+        audio_channels: 2u64,
+        audio_frames: 2400u64,
+        audio_file: "audio.wav",
+        note: "demo reel",
+    }
+    let expected: str = r#"{"schema_version": 1, "width": 64, "height": 36, "fps": 60, "images": 3, "duration": "#
+    expected.push("${d}")
+    expected.push(r#", "first_frame": 0, "last_frame": 2, "audio": {"sample_rate": 48000, "channels": 2, "frames": 2400, "file": "audio.wav"}, "note": "demo reel"}"#)
+    assert film_manifest_json(m) == expected
+}
+
+test "film: session writes frames, wav and manifest on an in-memory filesystem" {
+    provide { std.sys.MemFs } {
+        let s = film_session_begin(ft_plan())?
+        assert s.captured == 0u64
+        assert s.next_index == 10000u64
+        let png1 = ft_png("PNG-one")
+        let png2 = ft_png("PNG-two")
+        let a1 = ft_audio_block(800u64, 0.25f32)
+        let a2 = ft_audio_block(800u64, -0.5f32)
+        film_session_capture(mut s, move png1, a1.view_of())?
+        film_session_capture(mut s, move png2, a2.view_of())?
+        assert s.captured == 2u64
+        assert s.next_index == 10002u64
+        let m = film_session_finish(mut s)?
+        assert m.images == 2u64
+        assert m.first_frame == 10000u64
+        assert m.last_frame == 10001u64
+        assert m.width == 64u64
+        assert m.height == 36u64
+        assert m.fps == 60u64
+        assert m.audio_sample_rate == 48000u64
+        assert m.audio_channels == 2u64
+        assert m.audio_frames == 1600u64
+        assert m.audio_file == "audio.wav"
+        assert m.note == "demo"
+        assert m.duration == 2.0f32 / 60.0f32
+        assert s.finished
+        let f1 = std.sys.Fs.read("shoot/f_10000.png")?
+        let want1 = ft_png("PNG-one")
+        assert ft_bytes_eq(f1.view_of(), want1.view_of())
+        let f2 = std.sys.Fs.read("shoot/f_10001.png")?
+        let want2 = ft_png("PNG-two")
+        assert ft_bytes_eq(f2.view_of(), want2.view_of())
+        let wav = std.sys.Fs.read("shoot/audio.wav")?
+        assert wav.len() == 6444u64
+        assert wav[0u64] == 82u8
+        assert wav[1u64] == 73u8
+        assert wav[2u64] == 70u8
+        assert wav[3u64] == 70u8
+        assert wav[8u64] == 87u8
+        assert wav[9u64] == 65u8
+        assert wav[10u64] == 86u8
+        assert wav[11u64] == 69u8
+        assert wav[22u64] == 2u8
+        assert wav[23u64] == 0u8
+        assert wav[24u64] == 128u8
+        assert wav[25u64] == 187u8
+        assert wav[26u64] == 0u8
+        assert wav[27u64] == 0u8
+        assert wav[34u64] == 16u8
+        assert wav[35u64] == 0u8
+        let json = std.sys.Fs.read_text("shoot/film.json")?
+        let d = m.duration
+        let expected: str = r#"{"schema_version": 1, "width": 64, "height": 36, "fps": 60, "images": 2, "duration": "#
+        expected.push("${d}")
+        expected.push(r#", "first_frame": 10000, "last_frame": 10001, "audio": {"sample_rate": 48000, "channels": 2, "frames": 1600, "file": "audio.wav"}, "note": "demo"}"#)
+        assert json == expected
+    }
+}
+
+test "film: session refuses bad audio blocks, extra captures and late captures" {
+    provide { std.sys.MemFs } {
+        let s = film_session_begin(ft_plan())?
+        let good = ft_audio_block(800u64, 0.0f32)
+        let bad = ft_audio_block(10u64, 0.0f32)
+        let png1 = ft_png("PNG-1")
+        assert ft_capture_code(mut s, move png1, bad.view_of()) == 9u32
+        assert s.captured == 0u64
+        let png2 = ft_png("PNG-2")
+        let png3 = ft_png("PNG-3")
+        film_session_capture(mut s, move png2, good.view_of())?
+        film_session_capture(mut s, move png3, good.view_of())?
+        assert s.captured == 2u64
+        let png4 = ft_png("PNG-4")
+        assert ft_capture_code(mut s, move png4, good.view_of()) == 8u32
+        assert s.captured == 2u64
+        let _ = film_session_finish(mut s)?
+        let png5 = ft_png("PNG-5")
+        assert ft_capture_code(mut s, move png5, good.view_of()) == 11u32
+    }
+}
+
+test "film: finish refuses an empty session and a second finish" {
+    provide { std.sys.MemFs } {
+        let s = film_session_begin(ft_plan())?
+        assert ft_finish_code(mut s) == 10u32
+        assert !s.finished
+        let png = ft_png("PNG")
+        let good = ft_audio_block(800u64, 0.0f32)
+        film_session_capture(mut s, move png, good.view_of())?
+        let _ = film_session_finish(mut s)?
+        assert s.finished
+        assert ft_finish_code(mut s) == 11u32
+    }
+}
+
+test "film: begin refuses an empty output directory and creates nested dirs" {
+    provide { std.sys.MemFs } {
+        let p1 = ft_plan()
+        p1.out_dir = ""
+        assert ft_begin_code(p1) == 1u32
+        let p2 = ft_plan()
+        p2.frames = 0u64
+        assert ft_begin_code(p2) == 6u32
+        let p3 = ft_plan()
+        p3.out_dir = "a/b/c"
+        p3.frames = 1u64
+        let s = film_session_begin(p3)?
+        let png = ft_png("PNG")
+        let good = ft_audio_block(800u64, 0.0f32)
+        film_session_capture(mut s, move png, good.view_of())?
+        let f = std.sys.Fs.read("a/b/c/f_10000.png")?
+        assert f.len() == 3u64
+        let _ = film_session_finish(mut s)?
+        let json = std.sys.Fs.read_text("a/b/c/film.json")?
+        assert json.len() > 2u64
+    }
+}

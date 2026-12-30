@@ -27,7 +27,7 @@ them without opening a window, so a person and a coding agent work on the same
 file and see the same image. Format 2 adds dated cinematic tracks (camera
 shots, travelling, object look-at, shake, fade, character clips and blending,
 lights, sound, music, subtitles, game events) with a deterministic reader and
-`sang cine check` / `sang cine render`.
+`sang cine check` / `sang cine render` / `sang cine record`.
 
 ## What it does
 
@@ -230,8 +230,8 @@ and the host/GPU/glTF/texture/engine tests in `sang.host_tests` (242 tests).
 
 #### Final package integration (V1.I)
 
-The monolith package `sang` was removed. Workspace now has 72 members and no
-package named `sang`; `blood test --release sang` still selects all 628 tests
+The monolith package `sang` was removed. Workspace now has 73 members and no
+package named `sang`; `blood test --release sang` still selects all 639 tests
 of the `sang.*` packages. New/updated packages:
 
 - `sang.proofs` (`sang/proofs/`, `caps: [.Fs]`, deps `minimal`, `sang.collision`,
@@ -509,10 +509,22 @@ are real memory costs.
   bit-exact immediate finish, controls with `file:line:col` cause/remedy, and
   `sang cine check` / `sang cine render --at` / `--vignettes` on the shared
   scene render path.
+- **Filming and demo capture** (package `sang.film`, folder `sang/film/`,
+  [docs/api/film.md](docs/api/film.md), 11 tests): generic offline capture for
+  trailers and demos. A plan (size, fps dividing 48000, frame count), stable
+  5-digit `f_00000.png` numbering, a `film.json` manifest and offline
+  interleaved stereo audio written as a 48 kHz 16-bit stereo `audio.wav`.
+  The game-agnostic session (`film_session_begin` / `film_session_capture` /
+  `film_session_finish`) takes the PNG bytes and audio block of each fixed
+  step; `sang cine record` renders a format 2 cinematic range at fixed fps to
+  PNG frames, `audio.wav` (silent in this lot), `film.json`, and `cues.json` /
+  `subtitles.srt` when the scene has event or subtitle tracks. Video encoding
+  (ffmpeg) stays external.
 - **`sang` command** (`cli/`, [docs/CLI.md](docs/CLI.md)): list, check, repair,
-  edit, render and export a scene, or create a project. Every answer exists as
-  JSON. The checks find floating objects, halos without a lamp and more, and
-  give the cause and the fix.
+  edit, render and export a scene, record a cinematic range (`sang cine
+  record`), or create a project. Every answer exists as JSON. The checks find
+  floating objects, halos without a lamp and more, and give the cause and the
+  fix.
 - **MCP scene server** (`mcp/`, package `sang_mcp`,
   [docs/api/mcp.md](docs/api/mcp.md)): separate native stdio JSON-RPC server
   for agent composition of the same textual scenes. Modern 2026-07-28 and
@@ -833,7 +845,7 @@ for the complete executable walkthrough.
 ./scripts/blood test --release sang
 ```
 
-That selects all 628 tests of the `sang.*` packages. Tests are colocated
+That selects all 639 tests of the `sang.*` packages. Tests are colocated
 with sources in `*_tests.blood` files (plus inline tests in programs). The example
 packages have their own tests (`./scripts/blood test --release street`,
 `./scripts/blood test --release crowd`,
@@ -908,6 +920,14 @@ Known limits:
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
 - The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
+- Filming (`sang.film`) captures only: the package declares `.Fs` and holds no
+  GPU or audio device; the caller supplies rendered PNG bytes and offline
+  audio blocks. WAV output is 48 kHz 16-bit stereo only and is collected in
+  memory until finish; `sang cine record` writes a silent audio track in this
+  lot, does not mix game audio and does not burn subtitles into the frames;
+  its range must fit the scene duration, `--width`/`--height` minimum 64, at
+  most 1000000 frames, and frame numbering starts at `f_00000.png`; video
+  encoding (ffmpeg) stays external.
 - Cinematics (format 2) have no depth of field; camera fade darkens exposure,
   ambient and lights rather than compositing a 2D overlay (halos are not
   faded); `sang cine render` evaluates subtitles, music, sounds and events
@@ -918,7 +938,7 @@ Known limits:
 ## Repository layout
 
 ```
-sang/          engine library packages (38 packages, no root package since V1.I)
+sang/          engine library packages (39 packages, no root package since V1.I)
   core/          base, input, io, platform_api, render_api, resources, serialize, tasks, time
   assets/        gltf, textures, audio
   audio/         core, procedural, spatial
@@ -930,6 +950,7 @@ sang/          engine library packages (38 packages, no root package since V1.I)
   env/           procgen (terrain/surfaces) and particles (aura FX)
   render/        sang.render (GPU pipeline, HDR, water, shadows, cameras, GLB render, mouse host; 51 tests)
   scene/         sang.scene + ops, check, runtime, cine, cine/check, render
+  film/          sang.film (filming and capture: FilmPlan/FilmSession, film.json, 48 kHz WAV; 11 tests)
   tools/         profiler_cpu (CPU scope API, DebugState) and profiler_gpu (percentiles)
   platform/      audio, gpu, input, window (C FFI hosts, FFI layers)
   proofs/        sang.proofs (replay, crash minimization, walk bot; 18 tests)

@@ -1,7 +1,7 @@
 # SANG API Reference
 
-SANG is a Blood workspace of 72 members, not a single library package:
-there is no root package named `sang`. The 38 library packages live under
+SANG is a Blood workspace of 73 members, not a single library package:
+there is no root package named `sang`. The 39 library packages live under
 `sang/` with a matching namespace (for example `sang.collision` in
 `sang/collision/`). The standalone physics packages are `sang_physics` and
 `sang_physics.queries`; the programs are `viewer` (package `sang_viewer`),
@@ -34,6 +34,7 @@ dependencies, capabilities and test counts.
 | `sang.core.input`, `sang.platform.input`, `sang.render` (mesh, host) | [input.md](input.md) | Pure InputEvent, actions, keys, mouse and gamepad state, interaction helpers, host keyboard/gamepad/mouse adapters, screen-to-XZ picking, reference mesh and debug metrics |
 | `sang_mcp` (`mcp/`) | [mcp.md](mcp.md) | Separate stdio JSON-RPC server: modern 2026-07-28 discovery, legacy 2025-11-25 initialize, rooted scene read/check, stateless proposals and explicit confirmed atomic apply |
 | `sang.move.controller` | [move-controller.md](move-controller.md) | Deterministic capsule controller: move-and-slide, gravity, jump, slopes, step-up, surfaces, air control, state hashes and adapter boundary |
+| `sang.film` | [film.md](film.md) | Generic filming and demo capture: capture plan, 5-digit frame numbering, `film.json` manifest, offline 48 kHz stereo `audio.wav`, game-agnostic FilmSession |
 | `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform and normal-aware surface lighting |
 | `sang_physics` | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping and contact events |
 | `sang.collision`, `sang.anim.ik`, `sang.physics.visual` | [physics.md](physics.md) | Unified static geometry world, 3D queries, limb IK and body/weapon contact, visual debris and corpses |
@@ -55,7 +56,7 @@ dependencies, capabilities and test counts.
 
 | Program | Package | Folder | Role |
 |---|---|---|---|
-| `sang view` toolchain | `sang_cli` | `cli/` | Scene listing, check/fix, reversible edits, notes, expand, export, headless scene render, cinematic check/render, `sang new` project scaffold |
+| `sang view` toolchain | `sang_cli` | `cli/` | Scene listing, check/fix, reversible edits, notes, expand, export, headless scene render, cinematic check/render/record, `sang new` project scaffold |
 | `sang-editor` | `sang_editor` | `editor/` | Visual scene editor sharing the scene file and operations with the CLI |
 | `sang-mcp` | `sang_mcp` | `mcp/` | Stdio JSON-RPC scene server for agents |
 | `sang-viewer` | `sang_viewer` | `viewer/` | Demo viewer, HDR loop and GPU proof boards |

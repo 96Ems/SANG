@@ -74,11 +74,11 @@ without a namespace exposes nothing to the consumer package.
 
 ```sh
 ./scripts/blood check                      # workspace
-./scripts/blood test --release sang        # all tests under sang/ (628)
+./scripts/blood test --release sang        # all tests under sang/ (639)
 ./scripts/blood test --release sang.collision  # one extracted package
 ./scripts/blood test --release sang_editor   # editor package tests ONLY (22)
 ./scripts/blood test --release sang_mcp      # MCP package tests ONLY (14)
-./scripts/blood test --release sang_cli      # CLI package tests ONLY (3)
+./scripts/blood test --release sang_cli      # CLI package tests ONLY (4)
 ./scripts/blood lint sang
 ./scripts/blood lint sang_editor
 ./scripts/blood lint sang_mcp

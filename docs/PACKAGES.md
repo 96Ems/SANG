@@ -39,6 +39,7 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | `sang.scene.cine.check` | `sang/scene/cine/check/` | `sang.scene.cine.check` | cinematic validation | sang.scene, sang.scene.runtime, sang.scene.check, sang.scene.cine, sang.assets.gltf, math | `caps: []`; no FFI | extracted in V1.7 (6 tests in package: cine check rules, evaluation and player) |
 | `sang.scene.render` | `sang/scene/render/` | `sang.scene.render` | scene rendering | sang.scene, sang.scene.runtime, sang.scene.cine, sang.render, sang.core.resources, sang.core.render_api, sang.assets.gltf, math, ui, sang.platform.gpu (allow_ffi), sang.platform.window (allow_ffi) | `caps: []`; C ABI export `sang_gpu_frame` and `GPU_HOOK_ABI`; no C sources | extracted in V1.7 (1 pure conversion test; shared scene + cinematic render path, sync model loaders, hook export); V1.9 adds `scene_models_request` and `scene_models_gpu_id`; V1.I adds `gpu_bridge.blood` with the historical `gpu_attach`/`gpu_detach`/`gpu_attached` wrappers and the `WINDOW_PREPASS_ABI`/`GPU_HOOK_ABI` anchors |
 | `sang.move.controller` | `sang/move/controller/` | `sang.r#move.controller` | movement primitive | math, sang.collision | `caps: []`; no FFI | existing (11 tests), depends on sang.collision |
+| `sang.film` | `sang/film/` | `sang.film` | filming and capture | sang.assets.audio, sang.audio.procedural | `caps: [.Fs]`; no FFI | added after V1.I (11 tests; capture plan, manifest, offline WAV, FilmSession, CLI `sang cine record`) |
 | `sang_physics` | `sang_physics/` | `sang_physics` | physics primitive | math | `caps: []`; no FFI | preserved unchanged (includes grid_sort) |
 | `sang_physics.queries` | `sang_physics/queries/` | `sang_physics.queries` | physics queries | math, sang_physics | `caps: []`; no FFI | preserved unchanged |
 | `sang.nav.grid` | `sang/nav/grid/` | `sang.nav.grid` | nav | sang.collision, math | `caps: []`; no FFI | extracted in V1.8 (7 tests: A*, flow fields, grid queries) |
@@ -49,7 +50,7 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | `sang.tools.profiler_cpu` | `sang/tools/profiler_cpu/` | `sang.tools.profiler_cpu` | tool library | sang.core.platform_api, sang.tools.profiler_gpu | `caps: []`; test_caps `.Fs`; no FFI | extracted in V1.8 (3 tests: debug FPS/process sampling; cpu_scope API over the CpuScope contract; cpu_scope tests live in platform.audio) |
 | `sang.tools.profiler_gpu` | `sang/tools/profiler_gpu/` | `sang.tools.profiler_gpu` | tool library | none (test dep sang.render) | `caps: []`; no FFI | extracted in V1.8 from gpu_timing (pure percentile; 3 tests) |
 | `sang_mcp` | `mcp/` | `sang_mcp` | tool (program) | sang.scene, sang.scene.ops, sang.scene.check, sang.scene.runtime, sang.scene.cine, sang.scene.cine.check | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Env`; no monolith dependency | merged from editor-ergonomie; V1.7 drops sang; 14 tests |
-| `sang_cli` | `cli/` | `sang_cli` | tool (program) | sang.assets.gltf, sang.assets.textures, sang.core.render_api, sang.render, sang.platform.gpu, sang.platform.window, sang.scene, sang.scene.ops, sang.scene.check, sang.scene.runtime, sang.scene.render, sang.scene.cine, sang.scene.cine.check, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps; no sang dependency | migrated in V1.7; depends on `sang.scene.render` (allow_ffi) for the GPU hook/attach wrappers and references `WINDOW_PREPASS_ABI`/`GPU_HOOK_ABI` anchors; 3 tests |
+| `sang_cli` | `cli/` | `sang_cli` | tool (program) | sang.assets.gltf, sang.assets.textures, sang.film, sang.core.render_api, sang.render, sang.platform.gpu, sang.platform.window, sang.scene, sang.scene.ops, sang.scene.check, sang.scene.runtime, sang.scene.render, sang.scene.cine, sang.scene.cine.check, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps; no sang dependency | migrated in V1.7; depends on `sang.scene.render` (allow_ffi) for the GPU hook/attach wrappers and references `WINDOW_PREPASS_ABI`/`GPU_HOOK_ABI` anchors; 4 tests |
 | `sang_viewer` | `viewer/` | `sang_viewer` | tool (program) | sang.assets.textures, sang.assets.gltf, sang.core.input, sang.core.time, math, ui, ui.tokens, sang.core.render_api, sang.platform.gpu, sang.render, sang.scene.render, sang.tools.profiler_cpu, sang.tools.profiler_gpu, minimal | no FFI in its manifest (deps via workspace) | existing; V1.8 profiler dependencies; V1.9 minimal witness + V1.I scene.render wrappers; 0 tests |
 | `sang_editor` | `editor/` | `sang_editor` | tool (program) | sang.assets.gltf, sang.scene, sang.scene.ops, sang.scene.check, sang.scene.runtime, sang.scene.render, sang.render, sang.core.render_api, sang.platform.gpu, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps | existing; V1.7 scene packages + allow_ffi on scene.render; V1.I drops sang; 22 tests |
 
@@ -71,6 +72,10 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
   `sang.audio.spatial`) carry `caps: []` and no FFI; none depends on
   `sang.platform.audio`. The audio FFI block (device backends, Ogg decoder,
   ABI export wrappers and layers) lives in `sang.platform.audio`.
+- Filming (`sang.film`) declares only the `.Fs` capability and depends on
+  `sang.assets.audio` and `sang.audio.procedural`; it carries no FFI, GPU,
+  audio device or game logic. A game or `sang_cli` drives the session with
+  its own PNG bytes and offline audio blocks.
 - `sang.core.render_api` carries the pure GPU contracts (`GpuHost`,
   descriptors, `GpuCommands`, layout structs and constants) with `caps: []`
   and no FFI; `sang.platform.gpu` owns `gpu_rhi.c` and the `GpuHostC` /
@@ -134,7 +139,7 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
 ## Tests
 
 Run tests with `--release` and target a package. `blood test --release sang`
-still selects all 628 tests of the `sang.*` packages (no `sang` root package
+still selects all 639 tests of the `sang.*` packages (no `sang` root package
 exists any more); target one package directly with its name, for example
 `blood test --release sang.collision` (45 tests),
 `blood test --release sang.assets.gltf` (33 tests),
@@ -149,7 +154,8 @@ exists any more); target one package directly with its name, for example
 `blood test --release sang.core.io` (7 tests),
 `blood test --release sang.core.input` (25 tests),
 `blood test --release sang.core.tasks` (3 tests), or
-`blood test --release sang.move.controller` (11 tests). The contract and
+`blood test --release sang.move.controller` (11 tests), or
+`blood test --release sang.film` (11 tests). The contract and
 platform packages `sang.core.platform_api`, `sang.core.render_api`,
 `sang.platform.gpu`, `sang.platform.window` and `sang.core.resources` carry
 no package tests; the GPU/glTF/texture/resources host tests live in
@@ -159,7 +165,7 @@ ortho_camera 5, glb_render 4, hdr_loop 9, hdr_math 12, model_transform 3,
 mouse_pick 8, orbit_camera 8). Scene tests live in `sang.scene` (9),
 `sang.scene.ops` (8), `sang.scene.check` (18), `sang.scene.runtime` (3),
 `sang.scene.cine.check` (6) and `sang.scene.render` (1), plus the program
-packages `sang_cli` (3), `sang_editor` (22), `sang_mcp` (14) and
+packages `sang_cli` (4), `sang_editor` (22), `sang_mcp` (14) and
 `sang_viewer` (0). Game proofs live in `sang.proofs` (18 tests: replay 14,
 walk_bot 4) and the gamepad host service in `sang.platform.input` (1 test).
 V1.8 packages: `sang.nav.grid` 7, `sang.env.procgen` 19,
@@ -171,5 +177,5 @@ tests (fixed timestep simulation, fixed clock, and an isometric camera
 projection test using test-only `sang.render`/`math` dependencies) with no
 UI, GPU, audio or render dependency in its package deps. Total SANG workspace
 tests (SANG packages, programs and examples, excluding vendored dependencies):
-849, including `sang_physics`/`sang_physics.queries` (125 + 15), the example
+861, including `sang_physics`/`sang_physics.queries` (125 + 15), the example
 packages (42) and the program packages (39).

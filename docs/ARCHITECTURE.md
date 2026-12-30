@@ -2,7 +2,7 @@
 
 ## Overview
 
-SANG is a Blood workspace of 72 members (`workspace.blood`): 38 library
+SANG is a Blood workspace of 73 members (`workspace.blood`): 39 library
 packages under `sang/` (namespaces `sang.*`, each folder with its own
 `package.blood`; no package is named `sang` since V1.I removed the old
 monolith), the standalone physics packages `sang_physics` and
@@ -20,8 +20,8 @@ contracts (`sang.core.*`), glTF and texture assets (`sang.assets.*`), audio
 movement (`sang.collision`, `sang.move.controller`), navigation, procedural
 generation, particles, IK and visual physics (`sang.nav.grid`,
 `sang.env.*`, `sang.anim.ik`, `sang.physics.visual`), profiling tools
-(`sang.tools.*`), game proofs (`sang.proofs`) and host-dependent tests
-(`sang.host_tests`). Rigid-body physics lives in `sang_physics` and
+(`sang.tools.*`), filming and capture (`sang.film`), game proofs
+(`sang.proofs`) and host-dependent tests (`sang.host_tests`). Rigid-body physics lives in `sang_physics` and
 `sang_physics.queries`.
 
 A game consumes SANG as a workspace dependency and owns the main loop, the
@@ -88,6 +88,8 @@ the API reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  sang.audio.core           |  offline engine, 32-voice mixer, real-time thread side,
 | sang.audio.procedural      |  reverb; synthesis, envelopes, loop wrap, WAV bytes
 |  sang.audio.spatial        |  occlusion from CollisionWorld and AudioOccluder
+|  sang.film                 |  generic filming/capture: FilmPlan/FilmSession, film.json,
+|                            |  48 kHz stereo audio.wav (11 tests)
 |  sang.platform.audio       |  FFI host: ALSA/WASAPI device, Ogg decoder, cpu_scope
 |                            |  registry; layers AudioHostLive, OggHostLive, CpuScopeLive
 |  sang.platform.gpu         |  FFI host: wgpu-native RHI gpu_rhi.c, GpuHostC,
@@ -410,9 +412,9 @@ host presents with Metal and does not offer one yet.
 ## Testing and benchmarks
 
 - Tests live in sibling *_tests.blood files of their package; blood test
-  --release sang still selects all 628 tests of the sang.* packages (no root
+  --release sang still selects all 639 tests of the sang.* packages (no root
   sang package exists any more): sang.collision 45, sang.assets.gltf 33,
-  sang.assets.textures 8, sang.assets.audio 11, sang.audio.core 11,
+  sang.assets.textures 8, sang.assets.audio 11, sang.film 11, sang.audio.core 11,
   sang.audio.procedural 9, sang.audio.spatial 10, sang.platform.audio 10,
   sang.platform.input 1, sang.proofs 18, sang.core.time 6,
   sang.core.serialize 3, sang.core.io 7, sang.core.input 25,
@@ -463,7 +465,7 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          72 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
+workspace.blood          73 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/film, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
 sang/                    library packages only (no root package: the V1 monolith was removed in V1.I)
 sang/proofs/             game proofs package (namespace sang.proofs, caps [.Fs], deps minimal + sang.collision + sang.nav.grid + sang.core.time; replay.blood + walk_bot.blood; 18 tests)
 sang/platform/input/     gamepad FFI and host input adapter package (namespace sang.platform.input, caps [], deps sang.core.input + ui; FFI sang_gamepad_*: gamepad_host.c, gamepad_linux.c, gamepad_win.c, gamepad_none.c, gamepad.h; extern GamepadHost service, gamepads_poll/rumble, key_event host adapters; 1 test)
@@ -473,6 +475,7 @@ sang/assets/audio/       pure audio asset package (namespace sang.assets.audio, 
 sang/audio/core/         pure audio core package (namespace sang.audio.core, caps [], deps sang.assets.audio + sang.core.platform_api; offline engine, mixer, real-time side, reverb)
 sang/audio/procedural/   pure procedural audio package (namespace sang.audio.procedural, caps [], deps sang.assets.audio + sang.audio.core; synthesis, loop wrap, WAV bytes)
 sang/audio/spatial/      pure spatial audio package (namespace sang.audio.spatial, caps [], deps sang.audio.core + sang.collision; occlusion and AudioOccluder)
+sang/film/               filming/capture package (namespace sang.film, caps [.Fs], deps sang.assets.audio + sang.audio.procedural; FilmPlan/FilmSession, film.json, 48 kHz audio.wav; 11 tests)
 sang/core/base/          deterministic hash helpers package (namespace sang.core.base, caps [], no deps; proc_hash_u64, proc_hash_u32, proc_hash4, proc_unit, proc_span)
 sang/platform/audio/     audio host FFI package (namespace sang.platform.audio, caps [], FFI sang_audio_*/sang_ogg_*/sang_cpu_scope_*: audio_host.c, audio_alsa.c, audio_device_wasapi.c, audio_device_none.c, audio_device.h, ogg_vorbis.c, cpu_scope.c/.h, vendored libogg/libvorbis; layers AudioHostLive, OggHostLive and CpuScopeLive; 10 tests)
 sang/platform/gpu/       GPU host FFI package (namespace sang.platform.gpu, caps [], deps sang.core.render_api + math, FFI sang_gpu_*: gpu_rhi.c; extern GpuHostC + layer GpuHostLive; .ci-wgpu on Windows CI)
