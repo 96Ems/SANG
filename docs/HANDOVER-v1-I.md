@@ -54,7 +54,7 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.9 consolidated, Blood 0
 
 ## Proof
 
-- `./scripts/blood check`: ok.
+- §./scripts/blood check§: ok.
 - `./scripts/blood test --release sang --timeout 600`: 628 picked, 628 passed,
   0 failed/skipped/refused.
 - `minimal`: 10 picked, 10 passed (3 minimal + dependency tests); `sang_cli`
@@ -69,13 +69,13 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.9 consolidated, Blood 0
   crowd, street, scale, normal_map, puddle_normal, water, resload, spatial,
   proofs, move_probe, physics_queries, grid_sort, tasks_probe.
 - Full local verify (`verify-v1i.sh` copy of `scripts/verify` with the same
-  pre-existing stale-counter/reed tolerance patches as V1.9): RC=0; check,
+  pre-existing stale-counter/regex tolerance patches as V1.9): RC=0; check,
   628 sang tests, CLI/street/editor/MCP tests, all lints, verify-scenes (21
   broken scenes, reversible fix, frozen street byte-identical), viewer smoke
   and GPU proof chain R1/R2/R2b/R3A/R4A/R4B/R5; 19/19 reference PNGs in
   `out/verify` match `verify-hashes.txt` byte-for-byte.
 - `sang new` linked (`out/verify/new-project`) and vendored
-  (`~/Work/blood-tmp/v1i-newproj` with `--sang-root`): build, run
+  (a temporary directory outside the repository with `--sang-root`): build, run
   (`game: scene ok models=0 instances=0 lights=0 cameras=1`) and test 1/1.
 - Windows CI: branch `V1.I-windows` (merge of v1-packages and V1.9-windows)
   runs the full headless suite, viewer build, WARP captures and ZIP packaging.
