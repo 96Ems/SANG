@@ -144,7 +144,6 @@ not guarantee backward compatibility before 1.0.
 - `examples/proofs`: CPU-only proof binary — bot crossing, deterministic replay, flipped-word divergence at its exact tick, hazard crash delivered with its minimized replay (file round trip), blocked level reported with the shortest replay showing the wall; human report by default, one JSON object with `--json`, exit codes 0/4/2/1.
 
 ### Fixed
-- Editor disk conflicts persist through local edits until Overwrite or Discard edits. Saving checks the disk contents again before atomic replacement.
 - Deferred wet surfaces: on a static ground with a normal map, the puddle mask no longer breaks into dry dots. `surface_apply` (gpu_wgsl_env.blood) now reads the geometric normal for its mask (face frame, material layer, ground detection, pool) and pools flatten toward it, so water stays flat like the SSR pass already assumes; shading keeps the perturbed normal. The geometry pass flags normal-mapped surface pixels in GB0.w (RGB10A2 2-bit alpha: 0 = no normal, 1/3 = plain, 2/3 = materials, 1 = materials + normal map) and the extended lighting pass rebuilds the geometric normal from the depth derivatives for those pixels only. Without a normal map the path is bit-identical (A/B SHA-256 on the examples/puddle_normal captures). Regression test in gpu_surface_tests.blood, capture board in examples/puddle_normal.
 - Standard texture path: a GLB whose material carries a `normalTexture` no longer fails `gpu_model_bind_textures` with `IndexOutOfRange` — the viewer `--textures` path and `examples/crowd` now upload every material texture through the new library call `glb_upload_material_textures` (baseColor in sRGB, normalTexture as linear data via `gpu_upload_normal_texture`).
 - `sang_physics`: a sleeping body is no longer an infinite mass against fast
@@ -158,6 +157,7 @@ not guarantee backward compatibility before 1.0.
 - `sang_physics`: `contact_events` reports impacts that begin and end within
   one step (Begin with the step-summed impulse, then End) and Begin no longer
   arrives with impulse 0.0 while the impact impulse was applied mid-step.
+- Editor disk conflicts persist through local edits until Overwrite or Discard edits. Saving checks the disk contents again before atomic replacement.
 
 ### Added
 - Water for the HDR deferred path now has open `Stylized` and `Realistic` presets (`WaterQuality`) and open per-zone `WaterZone` parameters. Commits `255c5dc`, `73042e1`, `dcc3b65`, `2a698bc`, `241807a` and `e29b3fe` add the preset/math API, mirrored camera and oblique clipping, planar scene targets, displaced mesh, model reflection filtering, procedural props and the final gain tuning.
