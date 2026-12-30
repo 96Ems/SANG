@@ -3,7 +3,7 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 49 members (workspace.blood): the sang library itself, the
+workspace of 50 members (workspace.blood): the sang library itself, the
 pure sang.collision static-geometry package (folder sang/collision/, caps [],
 dep math), the pure asset packages sang.assets.gltf, sang.assets.textures and
 sang.assets.audio (folders under sang/assets/), the pure core packages
@@ -11,7 +11,8 @@ sang.core.time, sang.core.serialize, sang.core.io, sang.core.input and
 sang.core.platform_api (folders under sang/core/), the
 sang.core.tasks deterministic parallel-tasks package (folder sang/core/tasks/),
 the pure audio packages sang.audio.core, sang.audio.procedural and
-sang.audio.spatial (folders under sang/audio/), the sang.platform.audio
+sang.audio.spatial (folders under sang/audio/), the filming package
+sang.film (folder sang/film/, caps [.Fs]), the sang.platform.audio
 FFI host package (folder sang/platform/audio/), the
 sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package (with its
@@ -32,7 +33,8 @@ solids, no FFI), asset packages live under sang/assets/ (gltf, textures,
 audio), the core packages live under sang/core/ (time, serialize, io, input,
 platform_api, tasks), the pure audio packages live under sang/audio/ (core,
 procedural, spatial), the audio host and decoder C sources and layers live
-under sang/platform/audio/ (sang.platform.audio),
+under sang/platform/audio/ (sang.platform.audio), sang/film/ is the
+filming/capture package (sang.film),
 examples/ are runnable boards and benchmarks, viewer/ is the
 model viewer, cli/ is the scene command tool, editor/ is the visual scene
 editor program package (sang_editor), vendor/ holds the vendored
@@ -61,6 +63,8 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  sang.audio.procedural    |  pure synthesis, envelopes, loop wrap, buffer mixing, WAV bytes
 |  sang.audio.spatial       |  pure occlusion from CollisionWorld and fixed-size AudioOccluder
 |  sang.platform.audio      |  FFI host: ALSA/WASAPI/null device, Ogg decoder, layers AudioHostLive/OggHostLive
+|  sang.film (opt. pkg)     |  generic filming/capture: FilmPlan, 5-digit PNG numbering, film.json,
+|  (sang/film/)             |  offline stereo audio to a 48 kHz WAV; caps [.Fs], no FFI/GPU/audio device
 |  sang.core.time (opt. pkg) |  fixed clock, FRAME_NS/FIXED_DT/TICKS_PER_SECOND; caps [], no deps
 |  sang.core.serialize/io    |  save envelope codec (pure) + atomic files and save folders (io, .Fs)
 |  sang.core.input (opt. pkg)|  pure InputEvent, actions, mouse, gamepad, interaction helpers
@@ -346,12 +350,12 @@ host presents with Metal and does not offer one yet.
 ## Testing and benchmarks
 
 - Tests live in sibling *_tests.blood files of their package; blood test
-  --release sang selects all 628 tests under sang/ (including extracted
+  --release sang selects all 639 tests under sang/ (including extracted
   packages inside it: sang.collision 45, sang.assets.gltf 33,
-  sang.assets.textures 8, sang.assets.audio 11, sang.audio.core 11,
-  sang.audio.procedural 9, sang.audio.spatial 10, sang.platform.audio 7,
-  sang.core.time 6, sang.core.serialize 3, sang.core.io 7,
-  sang.core.input 25); blood test
+  sang.assets.textures 8, sang.assets.audio 11, sang.film 11,
+  sang.audio.core 11, sang.audio.procedural 9, sang.audio.spatial 10,
+  sang.platform.audio 7, sang.core.time 6, sang.core.serialize 3,
+  sang.core.io 7, sang.core.input 25); blood test
   --release sang.assets.gltf selects one package. scripts/verify runs check, the
   sang test tree, lint, and
   viewer smoke boards.
@@ -378,7 +382,7 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          44 members: sang, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/collision, sang/core/input, sang/core/io, sang/core/serialize, sang/core/tasks, sang/core/time, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
+workspace.blood          50 members: sang, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/collision, sang/film, sang/core/input, sang/core/io, sang/core/serialize, sang/core/tasks, sang/core/time, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
 sang/                    the library package (host adapters, engine demo state, rendering, audio, scene, assets)
   package.blood          deps: image, math, sang.assets.audio (allow_ffi), sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.time, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
@@ -387,6 +391,7 @@ sang/assets/gltf/        pure glTF asset package (namespace sang.assets.gltf, ca
 sang/assets/textures/    pure texture asset package (namespace sang.assets.textures, caps [], deps image + math)
 sang/assets/audio/       audio asset package (namespace sang.assets.audio, caps []; WAV, Ogg Vorbis, AudioClip; Ogg FFI and vendored libogg/libvorbis under vendor/)
 sang/collision/          pure static-geometry package (namespace sang.collision, caps [], dep math; collision.blood, solids.blood and tests)
+sang/film/               filming/capture package (namespace sang.film, caps [.Fs], deps sang.assets.audio + sang.audio.procedural; FilmPlan/FilmSession, film.json, 48 kHz audio.wav)
 sang/core/time/          pure fixed clock and 60 Hz constants package (namespace sang.core.time, caps [], no deps)
 sang/core/serialize/     pure save envelope codec package (namespace sang.core.serialize, caps [], no deps)
 sang/core/io/            save file I/O package (namespace sang.core.io, caps [.Fs], dep sang.core.serialize)

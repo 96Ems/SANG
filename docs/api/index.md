@@ -22,6 +22,7 @@ table (for example `sang.collision` in `sang/collision/`).
 | Audio host (package `sang.platform.audio`) | [audio.md](audio.md) | FFI C host ALSA/WASAPI/null, Ogg decoder, layers AudioHostLive and OggHostLive |
 | Simulation | [simulation.md](simulation.md) | Fixed timestep, engine demo state, fixed clock, grid navigation (A*, flow fields), procedural terrain and surfaces |
 | Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
+| Filming (package `sang.film`) | [film.md](film.md) | Capture plan, 5-digit frame numbering, film.json manifest, offline stereo audio written as 48 kHz WAV, game-agnostic FilmSession (begin/capture/finish) |
 | Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
 | Visual physics | [physics.md](physics.md) | 3D volumes, limb IK, foot, hand and weapon contact |
 | Deterministic parallel tasks (package `sang.core.tasks`) | [tasks.md](tasks.md) | Explicit chunk tickets, `parallel_chunks` / `par_map` / `par_reduce`, caller buffers and ordered bit-identical reductions over `std.tasks` |

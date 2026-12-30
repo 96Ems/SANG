@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render/record, offline filming and demo capture (package sang.film: FilmPlan/FilmSession, 5-digit PNG frames, film.json manifest, 48 kHz stereo audio.wav), the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/filming/trailer/demo capture/cine record/film package/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -734,6 +734,49 @@ Traps:
   duration, 4 on invalid scene; `--vignettes` makes a reproducible 6-tile
   (3x2) sheet. See `docs/api/cinematics.md` for all key fields, rules and
   budgets.
+
+## Filming and demo capture (`sang.film`, `sang cine record`)
+
+Record a fixed-fps range of a format 2 cinematic scene to PNG frames, an
+offline WAV and a JSON manifest (headless, no window; video encoding with
+ffmpeg stays external):
+
+```sh
+./out/sang cine record examples/street/cine.scene --out out/film --duration 4 --fps 60 --width 1280 --height 720 --json
+```
+
+Output in `--out`: `f_00000.png`, `f_00001.png`, ... (5-digit numbering from
+0), `audio.wav` (48 kHz 16-bit stereo; silent in this lot), `film.json`
+(`schema_version`, `width`, `height`, `fps`, `images`, `duration`,
+`first_frame`, `last_frame`, `audio { sample_rate, channels, frames, file }`,
+optional `note`), and `cues.json` / `subtitles.srt` when the scene has event
+or subtitle tracks. `--duration <d>` is required; `--start <t>` (default 0)
+selects the first evaluated time (frames are always numbered from 0); the
+range must fit the scene duration; `--fps` must divide 48000 (default 60);
+`--width`/`--height` minimum 64 (default 1280x720); at most 1000000 frames.
+
+Game-side API (package `sang.film`, add `Dep { name: "sang.film" }`; the
+caller supplies the rendered PNG bytes and the interleaved stereo audio block
+of each fixed step, so the package stays game- and GPU-agnostic):
+
+```blood
+let plan = sang.film.FilmPlan {
+    out_dir: "out/trailer", width: 2560, height: 1440, fps: 60,
+    frames: 600, first_frame: 0, note: "trailer",
+}
+let s = sang.film.film_session_begin(plan)      // needs std.sys.Fs
+// each fixed step: PNG bytes + 2*48000/fps interleaved stereo floats
+s = sang.film.film_session_capture(mut s, move png_bytes, audio_block)
+let m = sang.film.film_session_finish(mut s)    // writes audio.wav + film.json
+```
+
+Traps: `fps` must divide 48000 (`film_audio_frames_per_frame` returns
+`Option.None` otherwise); a wrong audio-block length fails with
+`BadAudioBlock`; capture past `frames` or after finish fails; finish with no
+frame fails with `NoCapturedFrames`; audio is buffered in memory until finish;
+the package never renders or opens an audio device; `sang cine record` exits
+2 on bad flags or a range past the scene duration, 3 on a missing scene, 4 on
+check failure and 1 on GPU/PNG/IO failure. See `docs/api/film.md`.
 
 ## Gamepad and named actions
 

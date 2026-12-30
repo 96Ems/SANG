@@ -41,6 +41,7 @@ sang scene export <scene> <out-dir> [--force]
 sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>]
 sang cine check <scene> [--json]
 sang cine render <scene> --at <t> --out <png> [--width <px>] [--height <px>] [--vignettes] [--json]
+sang cine record <scene> --out <dir> --duration <d> [--fps 60] [--start 0] [--width <px>] [--height <px>] [--json]
 ```
 
 Every command accepts `--json`; `--help` / `-h` prints usage. `sang help
@@ -191,6 +192,35 @@ fields: `scene`, `png`, `width`, `height`, `vignettes` (true), `tile_width`,
 `tile_height`, `tiles`, `columns`, `rows`, `times`, `duration`. Exit codes:
 0 rendered, 2 bad flags or `--at` out of range, 3 scene not found, 4 invalid
 scene or failed `cine check`, 1 GPU/PNG failure.
+
+### `sang cine record`
+
+Records a fixed-fps frame range of a format 2 cinematic scene through the
+same headless render path as `sang cine render` (evaluated cinematic camera,
+faded lights, static decor, skinned actors, no window). The flags
+`--start <t>` (seconds, default 0) and `--duration <d>` (seconds, required)
+select the range; `--fps <n>` (default 60) sets the fixed step and must
+divide 48000. Each step writes one `f_XXXXX.png` (5-digit numbering starting
+at `f_00000.png` for the first recorded frame), and the command finishes with `film.json`
+(manifest, schema_version 1), a 48 kHz 16-bit stereo `audio.wav` (silent in
+this lot: the CLI records no game audio yet) and, when the scene has event
+or subtitle keys, `cues.json` and `subtitles.srt` (`subtitles.srt` is empty
+when the scene has events but no subtitle keys). Default size 1280x720,
+minimum 64x64; the range must fit the scene duration; at most 1000000
+frames. Video encoding (ffmpeg) stays external.
+
+```sh
+sang cine record examples/street/cine.scene --out out/film --duration 4 --fps 60 --width 1280 --height 720 --json
+sang cine record examples/street/cine.scene --out out/film --start 2 --duration 1.5 --fps 30
+```
+
+JSON fields: `scene`, `out_dir`, `width`, `height`, `fps`, `start`,
+`duration`, `frames`, `images`, `first_frame`, `last_frame`, `audio`
+(`sample_rate`, `channels`, `frames`, `file`), `manifest`, `cues`,
+`subtitles` (empty strings when the scene has no event or subtitle track),
+`draws`, `triangles`. Exit codes: 0 recorded, 2 bad flags or range outside
+the scene duration, 3 scene not found, 4 invalid scene or failed
+`cine check`, 1 GPU/PNG/IO failure.
 
 ## JSON envelope
 

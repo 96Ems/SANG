@@ -25,9 +25,10 @@ family at a time, with no behavior change.
 | `sang.audio.spatial` | `sang/audio/spatial/` | `sang.audio.spatial` | audio | sang.audio.core, sang.collision (test deps sang.audio.procedural, sang.assets.audio) | `caps: []`; no FFI | extracted in V1.4 (10 tests) |
 | `sang.platform.audio` | `sang/platform/audio/` | `sang.platform.audio` | platform | sang.core.platform_api, sang.audio.core (test dep sang.assets.audio) | `caps: []`; test_caps `.Fs`; FFI `sang_audio_*`/`sang_ogg_*` (`audio_host.c`, `audio_alsa.c`, `audio_device_wasapi.c`, `audio_device_none.c`, `audio_device.h`, `ogg_vorbis.c`, temporary `cpu_scope.c/.h`, vendored libogg/libvorbis) | extracted in V1.4 (7 tests: 4 host integration + 3 Ogg) |
 | `sang.move.controller` | `sang/move/controller/` | `sang.r#move.controller` | movement primitive | math, sang.collision | `caps: []`; no FFI | existing (11 tests), depends on sang.collision |
+| `sang.film` | `sang/film/` | `sang.film` | filming and capture | sang.assets.audio, sang.audio.procedural | `caps: [.Fs]`; no FFI | added in V1.5 (11 tests) |
 | `sang_physics` | `sang_physics/` | `sang_physics` | physics primitive | math | `caps: []`; no FFI | preserved unchanged (includes grid_sort) |
 | `sang_physics.queries` | `sang_physics/queries/` | `sang_physics.queries` | physics queries | math, sang_physics | `caps: []`; no FFI | preserved unchanged |
-| `sang_cli` | `cli/` | `sang_cli` | tool (program) | sang, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps | existing |
+| `sang_cli` | `cli/` | `sang_cli` | tool (program) | sang, sang.film, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps | existing |
 | `sang_viewer` | `viewer/` | `sang_viewer` | tool (program) | sang, math, ui, ui.tokens | FFI via deps | existing |
 | `sang_editor` | `editor/` | `sang_editor` | tool (program) | sang, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps | existing |
 
@@ -48,6 +49,10 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
   ABI export wrappers and layers) lives in `sang.platform.audio`.
 - Collision and movement primitives depend on `math` and lower primitives
   (`sang.collision`); they carry no FFI, UI, GPU, or platform dependency.
+- Filming (`sang.film`) declares only the `.Fs` capability and depends on
+  `sang.assets.audio` and `sang.audio.procedural`; it carries no FFI, GPU,
+  audio device or game logic. A game or `sang_cli` drives the session with
+  its own PNG bytes and offline audio blocks.
 - Physics (`sang_physics`) depends on `math` only; its extensions and queries
   are separate packages.
 - The target dependency matrix is the project roadmap; the current layers
@@ -58,7 +63,7 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
 ## Tests
 
 Run tests with `--release` and target a package. `blood test --release sang`
-selects all 628 tests under `sang/` (including extracted packages inside it);
+selects all 639 tests under `sang/` (including extracted packages inside it);
 target one package directly with its name, for example
 `blood test --release sang.collision` (45 tests),
 `blood test --release sang.assets.gltf` (33 tests),
@@ -73,4 +78,5 @@ target one package directly with its name, for example
 `blood test --release sang.core.io` (7 tests),
 `blood test --release sang.core.input` (25 tests),
 `blood test --release sang.core.tasks` (3 tests), or
-`blood test --release sang.move.controller` (11 tests).
+`blood test --release sang.move.controller` (11 tests), or
+`blood test --release sang.film` (11 tests).
