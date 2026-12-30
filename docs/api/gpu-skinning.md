@@ -119,8 +119,8 @@ triangles (> TriInst ceiling 65536) at ~60 FPS, presents == attempts.
 - Model slots: the number of live GPU models is capped by a compile-time
   constant (`GPU_MAX_MODELS`, 640 by default, shared by every uploaded model).
   A project can raise it manually for its game and target hardware: change
-  `GPU_MAX_MODELS` in `sang/render/gpu_state.blood` and the matching reset
-  array in `gpu_models.blood` (`gpu_set_model_use`). SANG's default keeps
+  `GPU_MAX_MODELS` in `sang/render/gpu_state.blood` (at most 65535 because
+  the low 16 bits encode slot + 1). The usage table follows this cap. SANG's default keeps
   headroom (for example, handing over between two zones during a load).
 - `gpu_reset()` also frees skinning models.
 - GPU skinning targets **multi-primitive** rigged scenes (legacy
