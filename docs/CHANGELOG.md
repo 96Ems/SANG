@@ -12,6 +12,110 @@ not guarantee backward compatibility before 1.0.
 - V1.1 package split: the unified static geometry world (`collision.blood`, `solids.blood`, 45 tests) moves from the `sang` package to the pure package `sang.collision` (`sang/collision/`, namespace `sang.collision`, `caps: []`, dep `math`, no FFI/GPU/UI). Consumers use qualified names (`sang.collision.CollisionWorld`, `sang.collision.solids_world_new`, ...) and add `Dep { name: "sang.collision" }`; the `sang` package depends on `sang.collision` during the split and `sang.move.controller` now depends on `sang.collision` and `math` only. Behavior, frozen query checksums and the 628 tests under `sang/` (624 and 4 from textured-static merged with develop) are unchanged. Workspace: 37 members (18 examples). Docs: `docs/PACKAGES.md`, ARCHITECTURE, README, skill, API pages.
 
 ### Added
+- Studio shell vertical slice (branch `editor-ergonomie`, Blood 0.0.26):
+  anthracite/red top workspace bar with Scene active and Cinematics, Assets,
+  Lighting, Materials, Effects and Animation explicitly disabled until their
+  real controls exist; no Agent panel and no indigo/violet accent. Six-pixel
+  left/right splitters support pointer drag and focused Left/Right arrows,
+  bounded widths (left 180..420, right 240..520), a central viewport minimum
+  of 160 px when space allows, press-width restoration on Cancel and panel
+  refit on `ViewportResize`. `--demo studio` (width >= 960) posts real host
+  pointer events on both splitters, then verifies a focused 16 px Left-arrow
+  step; it fails unless all three expected deltas are applied.
+  Verification: workspace `check` pass; `sang_editor` 22/22 release tests
+  pass; `lint sang_editor` exit 0 with the pre-existing nonfatal
+  `needless_clone` advices and no findings in the new shell functions;
+  release build pass with the known Clang 23.1.5 vectorization warning.
+  Inspected headless captures (studio shell at 1280 and 2560, main and studio views).
+  Targeted verification only; the full gate was not rerun for this slice.
+  Real-window splitter dragging is not verified yet, the host cursor is
+  unchanged, and every non-Scene workspace remains disabled. Docs: README,
+  SANG skill, `docs/api/editor.md`, API index and ARCHITECTURE.
+- MCP server vertical slice (package `sang_mcp`, folder `mcp/`, binary
+  `out/sang-mcp`): a separate native Blood stdio JSON-RPC executable around
+  the existing `sang` parser, canonical writer, `SceneOp` batches and
+  scene/cinematic checks — no second engine, no `main` in the library, no AI
+  editor panel and no ACP claim. Modern `2026-07-28` implements per-request
+  `_meta` validation, `server/discover`, `resultType: "complete"` and server
+  identity; legacy `2025-11-25` implements `initialize` /
+  `notifications/initialized` with process-scoped state and no modern result
+  fields. Stdout is newline-delimited JSON only, with bounded inputs and a
+  token-bucket rate limit.
+  Tools are deterministic: rooted `scene.read` and `scene.check` never write;
+  `scene.propose` verifies `base_hash`, applies top-level operations in memory
+  and returns the canonical candidate, semantic operation diff and diagnostics
+  without auto-fix; `scene.apply` repeats the same batch and requires the
+  proposal id, base hash and `confirm: true` after human review. Proposal ids
+  bind canonical path + base hash + candidate hash, so apply works across a
+  server restart without an in-memory store. Apply re-reads under a sidecar
+  lock, refuses stale bases, proposal mismatch and invalid candidates, uses
+  `std.sys.Fs.write_atomic` and verifies the resulting hash. Relative `.scene`
+  paths only; absolute/`..`/backslash paths and symlink escapes are refused.
+  Model and track/key asset references go through the same lexical and
+  symbolic-link preflight before checks, while missing internal assets remain
+  ordinary diagnostics. Cinematic requirements apply only to format 2, so
+  valid format 1 scenes can be proposed and applied with comments intact.
+  Nested track/key operations fail explicitly with `nested_edit_unsupported`.
+  Limits are documented: the lock coordinates cooperating SANG MCP processes,
+  not arbitrary local writers, and the MCP host must gate human confirmation.
+  `scripts/verify` now runs `sang_editor` and `sang_mcp` tests/lints, builds
+  both executables and probes modern discovery. Verification: workspace
+  `check` pass; `sang_mcp` 14/14 release tests pass; `lint` 0 findings;
+  release build pass with the known Clang 23.1.5 vectorization warning; real
+  stdio smoke checks pass modern propose/apply/restart/stale replay,
+  legacy lifecycle, metadata errors, traversal/symlink refusal, confirmation,
+  concurrent modification, invalid candidate and rate limiting. The complete
+  `scripts/verify` was attempted twice and the `sang` suite once without
+  `--show-output`; each run stopped at the existing `sang.reverb` timing
+  assertion (3429, 2764 and 2158 >= 1067), while the isolated rerun passes.
+  No audio code changed. Targeted street 8/8, editor 20/20, CLI/scene
+  verification and the new MCP discover probe pass. Docs:
+  `docs/api/mcp.md`, API index, README, SANG skill, ARCHITECTURE and AGENTS.
+- Editor ergonomics batch (branch `editor-ergonomie`, Blood 0.0.26; develop
+  `e819975` merged as `8229116`): real-window viewport resize synchronization
+  for picking/rendering (`ViewportResize` updates the dimensions used by
+  picking and the render target in the same frame); a free edit camera
+  separate from the scene camera — middle-drag or Alt+left orbit,
+  Shift+middle or right-drag pan, Alt+Shift+left pan, plain wheel zoom, F
+  frame — with anchor-based framing (selection anchor, not mesh bounds) that
+  never touches the document or history; Shift/Ctrl+wheel temporarily retain
+  object height/uniform-scale editing while a plain wheel notch zooms the
+  camera (`Zoom view`); modal G/R/S tools (rail buttons V/G/R/S/F or keys) —
+  G supports X/Y/Z, R is yaw only with Y (`Rotation is yaw only: use Y`
+  otherwise), S is uniform (`Scale is uniform: axis constraint unavailable`
+  otherwise) — left release/Enter confirms exactly one history entry
+  (`Tool edit confirmed`), right click/Escape cancels and restores
+  (`Drag cancelled`), with explicit status limits for unsupported objects;
+  left tool rail + outliner, central viewport with anchor selection circle and
+  projected XYZ gizmo (not a true mesh outline), right inspector/library and
+  contextual status hints; draggable numeric inspector fields using total
+  drag dx with live preview from the initial document, exactly one history
+  entry on release (`Field edit confirmed`) and restoration on cancel,
+  keyboard stepping unchanged; an inline color picker (swatch, hue strip,
+  saturation/value canvas) beside the existing hex/tuple field with the same
+  one-history live-preview model (`Color edit confirmed`); Linux native
+  keyboard fix — plain letters arrive as `InputKind.Text` from `EV_TEXT` and
+  viewport shortcuts share the `Key.Char`/`Text` path, multi-byte IME text is
+  not treated as a shortcut; new `--demo color` preset. Agent-facing behavior
+  is unchanged: no implicit command execution (explicit Send) and no implicit
+  scene/proposal acceptance (explicit Accept). Verification on Blood 0.0.26:
+  `./scripts/blood check` pass; `./scripts/blood test --release sang_editor`
+  20/20 pass; `./scripts/blood lint sang_editor` exit 0 (nonfatal advices
+  remain, not cleaned up); the release build
+  `./scripts/blood build sang_editor.main --release -o out/sang-editor` pass
+  (Clang 23.1.5 emits the known loop-vectorization
+  miscompile warning documented by the migration). Headless main/color/mouse
+  demos at 1280x720 and 2560x1440; compared main/color PNG hashes
+  are byte-identical between the 0.0.25 and 0.0.26 builds. Real Hyprland
+  0.57.2 fullscreen 2560x1440 evidence: OCR/status and inspected
+  captures confirm `Moved cart_main`, `Framed selection`, `G Move`,
+  `Tool edit confirmed` for G/R/S, `Drag cancelled`, `Color edit confirmed`
+  and `Field edit confirmed`; the editor was closed and focus returned to
+  workspace 2. Real wheel injection is not claimed (this Hyprland build
+  exposes no scroll dispatcher and `/dev/uinput` is root-only); plain-wheel
+  zoom is covered by EV_SCROLL headless demos/tests at both resolutions.
+  Docs: README, skill, `docs/api/editor.md`, `docs/api/index.md`,
+  `docs/ARCHITECTURE.md`.
 - Textured static scenes and normal maps in the staged resource loader (`sang/resources.blood`, `sang/gpu_models.blood`): static GLB scenes load through `glb_load_scene_textured`; base color and normal textures are resolved, decoded (linear normal chain) and staged for both static scenes and rigged groups; staged models carry tangents and per-material normal parameters; `scene_check` validates textured static models.
 - Textured static scene loader (`sang/glb.blood`): `glb_load_scene_textured` / `glb_load_scene_file_textured` share `glb_load_scene_impl(file, textured)` with the historical `glb_load_scene` (unchanged pre-R6 behavior: empty UVs, total texture refusal). Textured mode reads real TEXCOORD_0 UVs, parses baseColor/normal textures via `rigged_material` (other PBR maps refused) and fills the tangent stream when a `normalTexture` is present, so textured static scenes feed `gpu_model_build_static` + `glb_upload_material_textures` + `gpu_model_bind_textures` (normal-mapped static instances). Tests in `sang/glb_normal_tests.blood` (textured read, computed tangents, historical refusal still code 39).
 - Visual scene editor v0 (PLAN step 4, ROADMAP V2.4): new workspace program package `sang_editor` in `editor/` (merged workspace: 36 members, 18 examples). Native Blood UI over `ui.kit` around the shared `sang.scene_render_*` path in a real `ui.Window` or the same `SurfaceMode.Headless` path with `--shot`. Docked opaque panels around the transparent 3D viewport: object list (instances, lights, markers, cameras, groups), inspector (id/kind/position/yaw/scale/properties, move/rotate/scale/duplicate/delete buttons), model library (scene `model` blocks + `.glb` files in `assets/models`), add point light, clickable `scene_check` findings, toolbar (Undo, Redo, Duplicate, Delete, Snap on/off with visible 0.5 m/15 deg steps (configurable with --snap-pos/--snap-angle), Preview, Save, Export, Reload, Messages), status bar with conflict state. Viewport click selection by screen projection, dragged move through inverse view-projection with snapping, one undoable `MoveTo` per drag, keyboard arrows and Q/E rotate on the focused viewport. Every mutation uses `sang.SceneOp` + `sang.SceneHistory`; canonical `sang.scene_save_file`; byte-for-byte equivalence test with `sang scene edit`; deterministic reload with dirty-conflict protection; standalone export (`scene.scene` + `models/` + `licenses/`). Pure modular state/io/diff/render/view/main split. Tests in `editor/editor_tests.blood`; docs `docs/api/editor.md`.

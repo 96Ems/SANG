@@ -41,6 +41,10 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.3 consolidated, Blood 0
   `sang.core.platform_api.OggHost`), `audio_clip.blood` and 11 WAV tests;
   loses its FFI block and caps (now `caps: []`), depends on
   `sang.core.platform_api` only.
+- Integration: this branch also merges `editor-ergonomie` (already published on
+  public `main` as `a2ad37c`: `sang_mcp` package and editor ergonomics) so the
+  V1.4 publication fast-forwards; conflicts in `docs/ARCHITECTURE.md` and
+  `skills/sang/SKILL.md` were resolved keeping both sides.
 - Consumers: top-level `sang` removes audio C sources and `sang_audio_*`
   symbols, keeps `sang.assets.audio` (without `allow_ffi`) and adds
   `Dep { name: "sang.platform.audio", allow_ffi: true }` (linked for the
@@ -48,7 +52,8 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.3 consolidated, Blood 0
   `sang.platform.audio.AudioHostLive`. `examples/spatial` drops stale
   `caps`/`allow_ffi` on `sang.assets.audio` and adds direct deps
   `sang.audio.core`, `sang.audio.procedural` and `sang.audio.spatial`.
-- Workspace: 49 members. `docs/PACKAGES.md` repaired and updated with the new
+- Workspace: 49 V1 members plus `sang_mcp` from the merged editor-ergonomie
+  branch (50 total). `docs/PACKAGES.md` repaired and updated with the new
   packages; `docs/ARCHITECTURE.md`, `README.md`, `skills/sang/SKILL.md`,
   `docs/api/audio.md`, `docs/api/index.md`, `docs/api/reference.md`,
   `docs/SPATIAL-AUDIO.md`, `docs/api/cpu-scope.md`, `docs/CHANGELOG.md`,

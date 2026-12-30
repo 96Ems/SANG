@@ -395,13 +395,32 @@ are real memory costs.
   edit, render and export a scene, or create a project. Every answer exists as
   JSON. The checks find floating objects, halos without a lamp and more, and
   give the cause and the fix.
+- **MCP scene server** (`mcp/`, package `sang_mcp`,
+  [docs/api/mcp.md](docs/api/mcp.md)): separate native stdio JSON-RPC server
+  for agent composition of the same textual scenes. Modern 2026-07-28 and
+  legacy 2025-11-25 are supported; rooted `scene.read`/`scene.check` are
+  read-only, `scene.propose` returns a canonical candidate and semantic diff
+  without writing, and `scene.apply` requires the same batch, base hash,
+  proposal id and explicit confirmation before an atomic verified write.
+  Nested track/key editing is refused until shared nested operations exist.
 - **Visual scene editor** (`editor/`, package `sang_editor`,
-  [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
-  shared 3D scene render path (3D viewport, object list, inspector, ambient
-  and light controls, thumbnail model palette, persistent scene notes,
-  clickable `scene_check` findings). Select in the list or the viewport,
-  click-drag to move, wheel to rotate (+ Shift height, Ctrl/Primary scale),
-  edit light colour/intensity/range/shadow and ambient exposure/colour with
+  [docs/api/editor.md](docs/api/editor.md)): native anthracite/red Blood studio shell around
+  the shared 3D scene render path (workspace bar with Scene active and future
+  workspaces disabled, resizable side panels, left tool rail + object list,
+  central 3D
+  viewport with anchor selection circle and projected XYZ gizmo, right
+  inspector and model library, ambient and light controls, thumbnail model
+  palette, persistent scene notes, clickable `scene_check` findings,
+  contextual status hints). Select in the list or the viewport; a free edit
+  camera separate from the scene camera (middle-drag or Alt+left orbit,
+  Shift+middle or right-drag pan, plain wheel zoom, F frame — anchor-based),
+  modal G/R/S tools (move with X/Y/Z, yaw-only rotate, uniform scale; left
+  release/Enter confirms one history entry, right click/Escape cancels),
+  click-drag XZ move, Shift+wheel height and Ctrl/Primary+wheel scale,
+  draggable inspector numeric fields (live preview, one history entry on
+  release, cancel restores) and an inline color picker (swatch, hue strip,
+  saturation/value canvas); edit light colour/intensity/range/shadow and
+  ambient exposure/colour with
   immediate viewport updates, add models from rendered previews, write notes
   saved with the scene (readable and resolvable from `sang scene notes` /
   `sang scene note`), snap, undo/redo, preview, save, reload on external
@@ -412,8 +431,8 @@ are real memory costs.
   natural-language request to a user-configured local command (no key, no
   network, nothing runs before the explicit Send click); the command edits a
   candidate copy, the editor shows a coloured before/after line diff, and the
-  original file changes only after Accept. Dialogue over ACP is planned for a
-  later batch; the configurable-free Notes mode works today.
+  original file changes only after Accept. ACP dialogue is not implemented. Agent access is provided separately by
+  `sang_mcp`; no agent panel is added to the editor.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -525,6 +544,15 @@ package `sang_editor`). It shares the scene file, the reversible
 CLI; the viewport draws the scene with the same `sang.scene_render_*` path
 and the opaque UI panels sit over it via the ui host pre-pass.
 
+The studio shell keeps the accent red (`0xdc2626`, text `0xf87171`) on an
+anthracite background. Its top bar registers Scene, Cinematics, Assets,
+Lighting, Materials, Effects and Animation; only Scene is enabled, and the
+others are explicitly disabled until their real controls exist. There is no
+Agent panel. Six-pixel splitters resize the left and right panels by drag or
+focused Left/Right arrows; widths are bounded, and cancelling a drag
+restores the press value. Window resizes refit the panels around a minimum
+central viewport.
+
 ```sh
 # build once
 ./scripts/blood build sang_editor.main --release -o out/sang-editor
@@ -547,6 +575,12 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-notes.png --demo notes
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-lights.png --demo lights
+# inline color picker demo
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-color.png --demo color
+# studio shell: pointer drags and focused-arrow resizing (width >= 960)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-studio.png --demo studio
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
@@ -554,24 +588,49 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 Notes are ordinary format 1 `note` blocks in the scene file, linked to an
 object, a position and an optional cinematic instant; read or resolve them
 from a terminal with `sang scene notes <scene>` and `sang scene note resolve
-<scene> <id>`. The viewport supports click-drag XZ movement, wheel rotation,
-Shift+wheel height and Ctrl/Primary+wheel scale, all undoable; the light
-inspector and ambient controls update the shared render path immediately; the
-model palette shows rendered thumbnails. The message box sends nothing until
+<scene> <id>`. The viewport supports click-drag XZ movement, a free edit camera separate
+from the scene camera (orbit/pan/plain-wheel zoom/F frame, anchor-based),
+modal G/R/S tools, Shift+wheel height and Ctrl/Primary+wheel scale, all
+undoable; a real-window resize resynchronizes picking and rendering, and
+plain letters arrive as `InputKind.Text` from `EV_TEXT` to drive the viewport
+shortcuts (multi-byte IME text is not a shortcut); the light inspector and
+ambient controls update the shared render path immediately; the model palette
+shows rendered thumbnails. The message box sends nothing until
 the explicit **Send** button; a command failure, timeout, empty change or
 invalid candidate is reported without touching the scene. **Cancel** discards
 a proposal; **Accept** installs it as one undoable history step and saves the
 canonical scene. An empty command disables the box with an explanation.
-Dialogue over ACP is planned for a second batch and is not implemented in v0.
+ACP dialogue is not implemented. The separate `sang_mcp` stdio server is
+the agent integration path; the editor has no agent panel.
 `editor/editor_tests.blood` checks the model/messages/diff logic, notes and
 CLI round trip, mouse/wheel/modifiers edits, thumbnail pixels and upload ids,
 light/ambient edits, the fake-agent flow (cancelled and accepted), byte for
 byte equivalence with `out/sang scene edit`, reload/conflict, export and
-reproducible headless captures. The captures are
+reproducible headless captures, workspace refusal, panel bounds/cancel and
+real pointer routing and focused-arrow resizing (`--demo studio`). The captures are
 `docs/images/editor-main.png`, `docs/images/editor-messages.png`,
 `docs/images/editor-edited.png`, `docs/images/editor-notes.png`,
 `docs/images/editor-lights.png` and `docs/images/editor-mouse.gif`; the
-interface is laid out for 1280x720 and 960x540.
+interface is laid out for 960x540, 1280x720 and 2560x1440; narrow windows
+show fewer workspace tabs.
+
+## MCP scene server
+
+Build and launch the separate server with an explicit project root:
+
+```sh
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
+```
+
+The agent workflow is **read → check → propose → human review → apply**.
+Proposal state is self-contained, so apply also works after a server restart.
+Read/check/propose never write; apply re-reads under a sidecar lock, rejects
+stale bases and invalid candidates, writes atomically and verifies the result.
+Only relative `.scene` files beneath the root are exposed; model and track/key
+asset references are confined to the same root before checks. See
+[docs/api/mcp.md](docs/api/mcp.md) for the protocol, operation schema and
+security limits. There is no AI panel and no ACP adapter in this slice.
 
 ## Prerequisites
 
@@ -628,7 +687,10 @@ packages have their own tests (`./scripts/blood test --release street`,
 ## Platforms tested
 
 - **Linux x86-64**: Wayland and XCB, Vulkan. The reference platform, measured on
-  a GTX 960.
+  a GTX 960; the editor ergonomics batch was also validated on Hyprland 0.57.2
+  at 2560x1440 fullscreen. The new studio shell and splitter drags are
+  currently verified headless at 1280x720 and 2560x1440, not yet in a real
+  window.
 - **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
   the street example are built and run on Windows by CI, on a dedicated branch.
   CI has no GPU, sound card or gamepad: rendering is checked with a
@@ -646,13 +708,27 @@ Known limits:
 
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
-- Editor v0 is a desktop editor validated on the Linux reference platform with
-  the scene camera (no cinematic timeline editing, material/puddle authoring,
-  multi-object selection or multi-window workspace yet; ACP dialogue is planned
-  for a second batch). The message command runs synchronously on the UI
-  thread with a timeout; the editor has no network access and stores no keys.
+- Editor v0 is a desktop editor validated on the Linux reference platform; its
+  free edit camera is separate from the scene camera (no cinematic timeline
+  editing, material/puddle authoring, multi-object selection or multi-window
+  workspace yet; ACP dialogue is not implemented). Rotation is yaw
+  only (R tool, Y axis), scale is uniform only, framing is anchor-based (not
+  mesh bounds) and the selection overlay is an anchor circle with a projected
+  XYZ gizmo, not a true mesh outline. Real wheel injection is not verified on
+  this Hyprland build (no scroll dispatcher, root-only `/dev/uinput`);
+  plain-wheel zoom is covered by headless EV_SCROLL demos/tests at 1280x720
+  and 2560x1440. Only the Scene workspace is enabled; the other registered
+  workspaces are disabled, real-window splitter dragging is not verified yet,
+  and splitters do not yet change the host cursor. The message command runs
+  synchronously on the UI thread with a timeout; the editor has no network
+  access and stores no keys.
   Scenes whose relative model paths leave the working copy layout still open,
   with missing-model findings reported by `scene_check`.
+- MCP 0.1.0 exposes only top-level `SceneOp` batches: nested track/key
+  editing, asset import, rendering and interactive editor control are not
+  implemented. Its sidecar lock coordinates cooperating `sang_mcp` processes,
+  not arbitrary local writers, and `confirm: true` must be gated by the MCP
+  host after human review.
 - Windows is young: see the platforms above for what is not proven.
 - The physics built into `sang` is visual only (debris, corpses). Real rigid
   bodies live in the optional [sang_physics](docs/api/physics3d.md) package

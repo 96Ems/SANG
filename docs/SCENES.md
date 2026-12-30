@@ -394,11 +394,15 @@ clickable `scene_check` findings, and a persistent **Notes** panel stored in
 the scene file (linked to a selection, a position and an optional cinematic
 instant, resolvable from `sang scene note`). Its message box runs a
 user-configured local command on a candidate copy and shows a before/after
-diff with explicit Send, Accept and Cancel; dialogue over ACP is planned for
-a second batch and is not implemented in v0. Details: `docs/api/editor.md` and
-`docs/api/editor-messages.md`.
+diff with explicit Send, Accept and Cancel; direct ACP dialogue is not
+implemented. The separate `sang_mcp` server provides MCP outside the editor.
+Details: `docs/api/editor.md`, `docs/api/editor-messages.md` and
+`docs/api/mcp.md`.
 
 ## Still not implemented
 
-- **No MCP server**: `sang help --json` is the machine manifest; `--json`
-  prints one stable object on stdout (see `docs/CLI.md`).
+- **No MCP transport in the CLI or editor**: `sang help --json` is the CLI
+  machine manifest and `--json` prints one stable object on stdout (see
+  `docs/CLI.md`). The separate `sang_mcp` server exists, but nested track/key
+  editing, asset import, rendering and interactive editor control remain
+  unimplemented (see `docs/api/mcp.md`).

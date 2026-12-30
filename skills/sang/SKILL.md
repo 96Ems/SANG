@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor and its local message box, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -593,19 +593,58 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-notes.png --demo notes
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-lights.png --demo lights
-# deterministic mouse demo frames (pointer drag, wheel rotate, Shift/Ctrl wheel)
+# inline color picker capture
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-color.png --demo color
+# studio shell: pointer drags and focused-arrow resizing (width >= 960)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot editor-studio.png --demo studio
+# deterministic mouse demo frames (pointer drag, wheel zoom, Shift/Ctrl wheel)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
 
 - Selecting in the object list or the 3D viewport, arrow keys/Nudge buttons,
   click-drag on XZ (4 px threshold, one `MoveTo` on release, Cancel restores),
-  mouse wheel yaw rotation by `snap_angle`, Shift+wheel height by `snap_pos`,
-  Ctrl/Primary+wheel scale by 0.25, rotate/scale buttons, duplicate/delete,
-  thumbnail model-palette add, add light, light colour/intensity/range/shadow
-  inspector fields, ambient exposure/colour/intensity/clear fields
-  (`SceneOp.SetBlockProperty`), snap toggle, preview, undo/redo and save all
-  go through `SceneOp`.
+  Shift+wheel height by `snap_pos`, Ctrl/Primary+wheel scale by 0.25,
+  rotate/scale buttons, duplicate/delete, thumbnail model-palette add, add
+  light, light colour/intensity/range/shadow inspector fields, ambient
+  exposure/colour/intensity/clear fields (`SceneOp.SetBlockProperty`), snap
+  toggle, preview, undo/redo and save all go through `SceneOp`. A plain wheel
+  notch now zooms the free edit camera instead of rotating (no scene or
+  history change); Shift/Ctrl+wheel temporarily retain object height and
+  uniform-scale editing.
+- Studio shell: the top bar registers Scene, Cinematics, Assets, Lighting,
+  Materials, Effects and Animation, but only Scene is enabled; unavailable
+  workspaces are disabled rather than mocked, and there is no Agent panel.
+  Drag either six-pixel splitter or focus it and use Left/Right arrows. Panel
+  widths are bounded, cancelling a drag restores the press width, and
+  `ViewportResize` refits both panels around the central viewport.
+  `--demo studio` posts real headless host pointer events on both splitters,
+  then checks a focused Left-arrow step; it fails unless all three expected
+  deltas are applied. Real-window splitter dragging is not verified yet.
+- Free edit camera, separate from the scene camera and never touching the
+  document or history: middle-drag or Alt+left orbit, Shift+middle or
+  right-drag pan, Alt+Shift+left pan, plain wheel zoom, F frames the selection
+  anchor (anchor-based, not mesh bounds). A real-window resize resynchronizes
+  picking and rendering (`ViewportResize`).
+- Modal G/R/S tools (rail buttons V/G/R/S/F or keys): G moves with X/Y/Z axis
+  constraints, R rotates yaw only (Y; X/Z report
+  `Rotation is yaw only: use Y`), S scales uniformly (an axis constraint
+  reports `Scale is uniform: axis constraint unavailable`). Left release/Enter
+  confirms exactly one history entry; right click/Escape cancels and restores.
+  Contextual status hints show the bindings (for example
+  `X/Y/Z: axis · LMB/Enter: confirm · RMB/Esc: cancel`).
+- Inspector numeric fields are draggable: total drag dx from the press point,
+  live preview from the initial document, exactly one history entry on
+  release, restoration on cancel; keyboard stepping (arrows, `+`/`-`) remains.
+  Color fields open an inline picker (swatch, hue strip, saturation/value
+  canvas) beside the hex/tuple field with the same one-history live-preview
+  model.
+- Keyboard (Linux native): plain letters arrive as `InputKind.Text` from
+  `EV_TEXT` and viewport shortcuts share the `Key.Char`/`Text` path;
+  multi-byte IME text is not treated as a shortcut. The selection overlay is
+  an anchor circle with a projected XYZ gizmo, not a true mesh outline.
 - Notes are persistent format 1 `note` blocks saved with the scene and edited
   through the always-available Notes panel (target from selection, position,
   optional cinematic time, Resolve/Reopen/Delete). Agents read and resolve the
@@ -629,13 +668,54 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   closes the box; Cancel leaves document, history and disk untouched.
   Failures (missing command, non-zero exit, timeout, no change, parse error)
   are explicit. The command blocks the UI thread while running. ACP dialogue
-  is planned for a second batch and is not implemented in v0.
+  is not implemented; agent composition uses the separate `sang_mcp` server.
 - Traps: the editor's own test suite checks byte-for-byte equivalence with
   `sang scene edit`; build `out/sang` first so the CLI comparison runs (a
   library-reference fallback exists). Do not save the original while testing;
   capture demos on a working copy. On Linux, wheel events omit modifiers:
   track `InputKind.Mods` (Wayland `EV_MODS`) or use the inspector `+`/`-`
-  controls.
+  controls. Agent-facing behavior is unchanged: no implicit command execution
+  (explicit Send) and no implicit scene or proposal acceptance (explicit
+  Accept). Do not claim that the disabled studio workspaces are implemented;
+  their buttons only expose an explicit disabled state; no workspace content
+  is mocked.
+
+## MCP scene server (sang_mcp)
+
+The separate executable package `mcp/` (binary `out/sang-mcp`) exposes the
+same textual scenes to MCP agents; it is not an editor panel and not ACP.
+Build and launch it with an explicit root:
+
+```sh
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
+```
+
+Use the workflow **read → check → propose → human review → apply**:
+
+- `scene.read` returns raw text and `base_hash`; `scene.check` returns shared
+  scene/cinematic findings without applying fixes.
+- `scene.propose` takes `path`, `base_hash` and a top-level `operations`
+  array. Values are strings in the SANG scene grammar. It returns a canonical
+  `candidate`, semantic operation diff, diagnostics and `proposal_id` without
+  writing. The id binds the absolute path, base and candidate hashes and needs
+  no in-memory store.
+- `scene.apply` repeats the same path/base/batch and adds `proposal_id` and
+  `confirm: true` only after human review. It re-reads under a sidecar lock,
+  rejects stale bases, batch mismatch and invalid candidates, writes
+  atomically and verifies the new hash. A fresh server can apply the proposal.
+
+Modern requests use protocol `2026-07-28` and require `_meta` protocolVersion
+and clientCapabilities; `server/discover` is implemented. Legacy `2025-11-25`
+uses `initialize` then `notifications/initialized`. Stdout is JSONL only.
+
+Traps: only portable relative `.scene` paths below `--root` are allowed;
+absolute paths, `..` and symlink escapes are refused. Model and track/key
+asset references are preflighted against the same root before checks. Nested track/key
+operations fail with `nested_edit_unsupported`. The lock coordinates
+cooperating SANG MCP processes, not arbitrary writers. The MCP host must show
+the candidate/diff and gate `confirm: true`; never call apply implicitly or
+retry it blindly. See `docs/api/mcp.md` for the full contract.
 
 ## Cinematics (format 2): dated tracks, pure evaluation, CLI
 
