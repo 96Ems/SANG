@@ -29,7 +29,7 @@ thickness are evaluated at the zone reference plane; vertex displacement changes
 the actual surface silhouette. Above-water scene points are not painted over.
 This is a real displaced surface, not a fluid simulation.
 
-## API — sang/gpu_water.blood, sang/gpu_water_pass.blood
+## API — `sang/render/gpu_water.blood`, `sang/render/gpu_water_pass.blood`
 
 | Item | Signature / meaning |
 |---|---|

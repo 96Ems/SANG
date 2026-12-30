@@ -49,12 +49,10 @@ are skipped.
 
 ## Prior art
 
-Studied read-only, no code copied: the MIT-licensed Fletch engine,
-(c) 2026 Jonathan Peris — `pkg/fletch_3d/render3d.blood`
-(`compute_mesh_tangents`, `fallback_tangent_for_normal`),
-`pkg/fletch_3d/anim.blood` (`skin_tangents_into`),
-`pkg/fletch_2d/textures.blood` (`image_height_to_normal`), and its
-`docs/ADVERSARIAL-REVIEW-M86.md` axis A3 (mixed batches dropping
+Studied read-only, no code copied: the MIT-licensed Fletch engine
+(c) 2026 Jonathan Peris (`compute_mesh_tangents`,
+`fallback_tangent_for_normal`, `skin_tangents_into`,
+`image_height_to_normal`, and its review notes on mixed batches dropping
 tangents, handedness under negative scale, NaN guards, seam splitting).
 MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 
@@ -235,10 +233,10 @@ path; merged R1, cutout passes and staged loading do not carry them yet.
   metal, a grazing key light, cyan/magenta neon and bloom. It captures three
   rows: key left, key right and a rivet close-up, each with light/mapped/
   detailed columns.
-- The inspected board is `~/Work/blood-tmp/normalmaps/comparaison.png`,
-  2448x2640 pixels, with triangle counts written in every cell. At first
-  glance the mapped middle column reads as the detailed right column, not as
-  the flat left column, in all three rows.
+- The inspected comparison board (`door_render.blood` capture, 2448x2640
+  pixels, with triangle counts written in every cell) shows the mapped middle
+  column reading as the detailed right column, not as the flat left column, in
+  all three rows.
 - Normalized ImageMagick RMSE for unmapped/detailed versus mapped/detailed:
   row 1 `0.09290` versus `0.05240`, row 2 `0.09599` versus
   `0.04261`, row 3 `0.07429` versus `0.01677`. The mapped image is

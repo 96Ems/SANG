@@ -3,6 +3,12 @@
 Status: design page for the resource system (feuille de route step 2).
 The first slice (GLB models + textures, one kept std.tasks worker, chunked
 send on the main thread) implements the sections marked [slice 1].
+Source: `sang/core/resources/resources.blood` (package `sang.core.resources`,
+namespace `sang.core.resources`). The synchronous loader and the shared
+packet formats live in `sang/render/resource_loader.blood` (package
+`sang.render`). Tests: `sang/host_tests/resources_tests.blood` (15 tests,
+alongside the reload tests). Hot reload on top of the registry is documented
+in `docs/api/reload.md`.
 
 Both rigged GLBs (skin and animation clips, with embedded base-color
 textures) and static GLB scenes (no skin, no animation, untextured) load
@@ -25,10 +31,10 @@ its explicit refusal of textures for static scenes.
 
 ## Stable identifiers
 
-Every resource gets a generational id, the same scheme as GPU models and
-textures: `(generation << 16) | (slot + 1)`. A stale id (old generation)
-is refused after the slot is reused. Ids are allocated by the registry in
-request order, so the activation order is deterministic by construction.
+Every resource gets a sequential id (`next_id` starts at 1 in a fresh
+registry). A stale id is refused after the entry is released. Ids are
+allocated by the registry in request order, so the activation order is
+deterministic by construction.
 
 ## Registry and states
 
@@ -36,41 +42,50 @@ The registry is a main-thread value (Blood has no mutable globals) held by
 the game next to its other world state:
 
 ```blood
-let res = sang.core.resources.resource_registry_new()
+let reg = sang.core.resources.resource_registry_new()
+// when issuing a load (returns the resource id, or 0 if the request
+// channel is full — retry next frame, it never blocks):
+let id = sang.core.resources.resource_request(mut reg, req, path)
 // per frame:
-sang.core.resources.resource_poll(mut res, send_budget_bytes)
+let _ = sang.core.resources.resource_poll(mut reg, res, send_budget_bytes)
 ```
 
-States, one per resource:
+States are plain `u64` constants from package `sang.render`, one per
+resource:
 
-| State | Meaning |
-|-------|---------|
-| `Requested` | queued for the worker, not started yet |
-| `Reading` | worker is reading the file |
-| `Decoded` | worker finished parse/decode, result in flight |
-| `ReadyToSend` | payload on the main thread, waiting for send budget |
-| `Sending` | chunked send to the GPU host in progress |
-| `Active` | registered, usable for drawing |
-| `Error` | detailed error recorded (see below) |
-| `Released` | freed, slot reusable with a new generation |
+| Constant | Value | Meaning |
+|----------|-------|---------|
+| `RES_REQUESTED` | 0 | queued for the worker, not started yet |
+| `RES_READY` | 1 | worker finished parse/decode, payload received on the main thread |
+| `RES_SENDING` | 2 | chunked send to the GPU host in progress |
+| `RES_ACTIVE` | 3 | registered, usable for drawing |
+| `RES_ERROR` | 4 | failure recorded (see below) |
+| `RES_RELEASED` | 5 | freed or cancelled, id is stale |
+
+`resource_state(reg, id)` returns the state (an unknown id reads as
+`RES_RELEASED`). `resource_model_id(reg, id)`, `resource_palette(reg, id)`
+and `resource_tex_ids(reg, id)` read the active GPU handles for drawing.
 
 ## Dependencies
 
 A model can depend on textures (glTF baseColor). The registry records the
-dependency model -> texture ids; a model only reaches `Active` when all its
-textures are `Active` too. Textures are requested first (they are smaller),
-so in practice models activate right after their textures. [slice 1: the
-dependency is recorded and enforced; the demo scene uses embedded textures.]
+dependency model -> texture ids (`resource_tex_ids`); a model only reaches
+`ACTIVE` when all its textures are `ACTIVE` too. Textures are requested first
+(they are smaller), so in practice models activate right after their
+textures. [slice 1: the dependency is recorded and enforced; the demo scene
+uses embedded textures.]
 
 ## Per-frame send budget
 
-The main thread never sends more than `send_budget_bytes` per frame to the
-GPU host (default 1 MiB, tunable per call). The send is chunked: vertices,
-indices, materials and texture levels are pushed as slices through the
-generic C array API (`sang_gpu_array_push`), so a 60 MB texture chain is
-spread over as many frames as the budget requires. Registration (the moment
-the resource becomes `Active`) happens only when every byte is sent, in
-request order. [slice 1]
+The main thread never sends more than `budget_bytes` per `resource_poll` call
+to the GPU host (default in the demo: 256 KiB, tunable per call).
+`resource_poll(mut reg, res, budget_bytes)` drains up to 4096 worker results,
+then sends payload bytes in chunks in request order; it returns the number of
+bytes sent in this call. Vertices, indices, materials and texture levels are
+pushed as slices through the generic C array API (`sang_gpu_array_push`), so
+a 60 MB texture chain is spread over as many frames as the budget requires.
+Registration (the moment the resource becomes `ACTIVE`) happens only when
+every byte is sent, in request order. [slice 1]
 
 ## Worker model [slice 1]
 
@@ -80,10 +95,12 @@ Exactly ONE `std.tasks` worker, kept alive for the whole session:
 let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
 let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
 scope {
-    let t = fork { sang.core.resources.resource_worker_loop(req, res) }
-    // ... game loop: sang.core.resources.resource_request(mut registry, ...),
-    //     sang.core.resources.resource_poll(mut registry, budget) ...
-    let _ = sang.core.resources.resource_shutdown(mut registry)   // sends Stop
+    let t = fork {
+        try { sang.core.resources.resource_worker_loop(req, res)? } catch { std.sync.ChannelClosed { .. } => {} }
+    }
+    // ... game loop: sang.core.resources.resource_request(mut reg, req, path),
+    //     sang.core.resources.resource_poll(mut reg, res, budget) ...
+    sang.core.resources.resource_shutdown(reg, req)   // sends RES_REQ_STOP
     let _ = std.tasks.Task.join(move t)
     std.sync.Channel.release(move req)
     std.sync.Channel.release(move res)
@@ -98,6 +115,9 @@ thread. The worker does: read bytes -> `glb_parse` -> scene build ->
 `gpu_tex_decode` -> packed mip chain. All of these are pure functions.
 The main thread only receives finished payloads and sends them to the GPU
 host in chunks. GPU host calls (FFI) never happen in the worker.
+`resource_worker_loop` needs `std.sys.Fs` and fails with
+`std.sync.ChannelClosed` when a channel is closed under it; it returns when it
+receives `RES_REQ_STOP` or sees a closed request channel.
 
 Communication is two MPMC channels (request, result). The worker processes
 requests one at a time (single worker), so results come back in request
@@ -106,45 +126,64 @@ makes the order deterministic even when the worker pool grows later.
 
 ## Cancellation
 
-`sang.core.resources.resource_cancel(mut registry, id)` marks a resource cancelled: if the
-worker has not started it, the request is dropped; if a payload is in
-flight, it is discarded on arrival; if it is `Sending`, the staged arrays
-are freed. Cancellation never blocks the main thread. [slice 1: cancel
-before/during send; worker-side cancel of an in-flight read arrives with
-the next request.]
+`sang.core.resources.resource_cancel(mut reg, id)` returns `true` when the
+resource was still pending: if the worker has not started it, the request is
+dropped; if a payload is in flight, it is discarded on arrival; if it is
+`SENDING`, the staged arrays are freed. The entry becomes `RELEASED` with
+error `RES_ERR_CANCELLED`. It returns `false` for an unknown id or an entry
+already `ACTIVE`, `ERROR` or `RELEASED`. Cancellation never blocks the main
+thread. [slice 1: cancel before/during send; worker-side cancel of an
+in-flight read arrives with the next request.]
 
 ## Errors
 
-Every failure is data, not a trap: `ResourceError { kind, message }` with
-kinds `Io`, `Glb`, `Decode`, `Gpu`, `Cancelled`. The registry keeps
-the error with the resource id; `sang.core.resources.resource_error(registry, id)`
-returns it. The worker wraps every step in try/catch and reports the error
-through the result channel. [slice 1]
+Every failure is data, not a trap: the registry stores an error kind
+(`u64`) and a message (`str`). Kinds are constants in package `sang.render`:
+
+| Constant | Value |
+|----------|-------|
+| `RES_ERR_NONE` | 0 |
+| `RES_ERR_IO` | 1 |
+| `RES_ERR_GLB` | 2 |
+| `RES_ERR_DECODE` | 3 |
+| `RES_ERR_GPU` | 4 |
+| `RES_ERR_CANCELLED` | 5 |
+
+`sang.core.resources.resource_error(reg, id) -> (u64, str)` returns the kind
+and message (unknown id: `(RES_ERR_NONE, "")`). The worker wraps every step
+in try/catch and reports the error through the result channel; a failed
+entry moves to `RES_ERROR` and the message is kept for the game to display.
+[slice 1]
 
 ## Statistics
 
-`sang.core.resources` exposes `resource_bytes`/`resource_count`/`resource_state`
-for per-state counts; the demo prints aggregate stats including total bytes
-read, bytes sent, mean and worst load time (worker clock), and the worst
-frame time observed while sending. Printed by the demo as
-`resload.stats ...` lines. [slice 1]
+`sang.core.resources.resource_bytes(reg) -> (u64, u64)` returns
+`(bytes_read, bytes_sent)`; `resource_count(reg)` is the number of entries
+the registry has allocated and `resource_state(reg, id)` the per-resource
+state. The demo prints aggregate stats including bytes read and sent, mean
+and worst load time (worker clock), and the worst frame time observed while
+sending, as `resload.result ...` and per-model `resload.model ...` lines.
+[slice 1]
 
 ## Synchronous mode
 
 `sang.render.resource_load_sync(path, id)` does the whole pipeline on the
 calling thread (same code path as the worker, minus the channels) and
-registers immediately. Since V1.7 the synchronous loader pipeline
-(`resource_load_one`, `resource_load_sync`, `ResourceRequest`,
-`ResourceResult`, `PendingTexture`, `SyncLoad`, `RES_*`, `res_assign_slots`)
-lives in `sang.render`; the async registry (`ResourceRegistry`,
-`resource_request`, `resource_poll`, `resource_state`, the worker loop and hot reload)
-lives in package `sang.core.resources` since V1.9. Its 15 tests move to
+registers immediately through the one-shot upload APIs. It returns
+`SyncLoad { err: u64, message: str, model_id: u64, tex_ids: Vec<u64>, palette: Vec<math.Mat4> }`
+(`err == RES_ERR_NONE` on success, otherwise `message` explains the failure).
+Since V1.7 the synchronous loader pipeline (`resource_load_one`,
+`resource_load_sync`, `ResourceRequest`, `ResourceResult`,
+`PendingTexture`, `SyncLoad`, `RES_*`, `res_assign_slots`) lives in
+`sang.render`; the async registry (`ResourceRegistry`, `resource_request`,
+`resource_poll`, `resource_state`, the worker loop and hot reload) lives in
+package `sang.core.resources` since V1.9. Its 15 tests moved to
 `sang.host_tests` because they provide `GpuHostLive`. Documented gap: the
 registry still uploads GLB models and textures through `GpuHost` and
 `sang.render` staged APIs, so `sang.core.resources` depends on
 `sang.core.render_api`, `sang.render` and `math` instead of being GPU-free.
-Tests and headless captures use it; the async demo compares
-its final image against the sync one byte for byte. [slice 1]
+Tests and headless captures use it; the async demo compares its final image
+against the sync one byte for byte. [slice 1]
 
 ## Decisive measurement [slice 1]
 
@@ -152,9 +191,11 @@ its final image against the sync one byte for byte. [slice 1]
 (~1.7 MB) into a headless scene, twice: sync (all on the main thread) and
 async (kept worker + chunked send, 1 MiB/frame budget). It records per-frame
 times around the loading window and prints the worst frame of each run and
-`resload.stats`. Target: the async worst frame stays within 2 ms of the
+`resload.result ...`. Target: the async worst frame stays within 2 ms of the
 baseline frame time, while the sync run shows the full load hitch. Final
-offscreen captures of both runs must be byte-identical.
+offscreen captures of both runs must be byte-identical. The demo defaults to
+a 256 KiB send budget and also prints byte-identity comparison instructions
+(`cmp out/resload-sync.rgba out/resload-async.rgba`).
 
 ## Measured results (reference machine, shared load 4-7)
 

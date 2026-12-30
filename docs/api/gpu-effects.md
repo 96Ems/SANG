@@ -9,7 +9,7 @@ specular antialiasing, render scale, and XRAY silhouettes.
 A true HDR bloom **inside the existing 3D pass**, inserted between lighting
 and composite of the deferred path — **BEFORE the UI pass** (the
 headless-only `blood_linux_post_next` hook is NOT used, no fake glow drawn
-in the HUD, no second `sang::gpu` owner). Pass chain (fullscreen triangles,
+in the HUD, no second GPU renderer owner in `sang.render`). Pass chain (fullscreen triangles,
 same device/encoder/queue as the pre-pass):
 
 `lighting -> hdr_color` (unchanged) -> **bright** (soft-knee threshold on
@@ -116,8 +116,8 @@ by the rigged loader; not promised elsewhere).
   `glb_load_scene` is unchanged.
 - `sang/assets/gltf/glb_texture.blood`: validated image/texture/sampler resolution —
   see API table below.
-- `sang/tex_image.blood`: PNG and JPEG decoding in pure Blood (package
-  `image`, progressive JPEG included), without GPU nor FFI; exact
+- `sang/assets/textures/tex_image.blood`: PNG and JPEG decoding in pure Blood
+  (package `image`, progressive JPEG included), without GPU nor FFI; exact
   sRGB<->linear conversion (internal f64, clamp [0,1], IEC 61966-2-1);
   COMPLETE box 2x2 mipmap chain **in linear space** (clamped edges, half-up
   rounding `floor(x*255+0.5)`). Bytes identical to the former
@@ -126,10 +126,10 @@ by the rigged loader; not promised elsewhere).
   longer as linear light, and a truncated or corrupt JPEG is refused where
   libjpeg filled the missing part with gray. Codes `GPU_TEX_ERR_*` 1..8,
   formats `GPU_TEX_FMT_PNG/JPEG`.
-- `sang/gpu_tex.blood`: upload and lifecycle. `gpu_upload_texture` hands the
+- `sang/render/gpu_tex.blood`: upload and lifecycle. `gpu_upload_texture` hands the
   packed chain to the renderer in ONE call, which keeps a copy and creates the GPU objects at
   the next frame.
-- `sang/gpu_skin.blood`: `GpuModelData` carries `mat_gltf_textures`
+- `sang/render/gpu_skin.blood`: `GpuModelData` carries `mat_gltf_textures`
   (key = glTF index + 1, 0 = none), `mat_slots`, `slot_textures`;
   **explicit UV policy per build**: HISTORICAL builders
   (`gpu_model_build`, `gpu_model_build_legacy`, `gpu_model_build_legacy_with`)
@@ -145,7 +145,7 @@ by the rigged loader; not promised elsewhere).
   materials without texture, `TooManyModelTextures` 49 beyond
   `GPU_TEX_MAX_SLOTS = 8`); `gpu_upload_model` (validation: slot < 8 AND < textures_count, ids resolved — otherwise
   error 14, never a silent fallback).
-- `sang/gpu_textures.blood`: text bind group (18 entries: tex_info uniform +
+- `sang/render/gpu_textures.blood`: text bind group (18 entries: tex_info uniform +
   mat_slots storage + 8 samplers + 8 textures); WGSL `sample_base_color`
   with `textureSampleLevel` (explicit LOD from dpdx/dy at shader top) and
   early-return `(1,1,1)` on slot NONE; textured pipelines forward AND
@@ -606,7 +606,7 @@ materials the cutout shader returns bit-identical values to the plain
 detail pipeline (edge factor exactly 1.0), so the choice never changes
 a pixel.
 
-### Public API (`sang::gpu_fx`, re-exported by `sang::gpu`)
+### Public API (`sang.render`, `sang/render/gpu_fx.blood`)
 
 Constants:
 - Sprite shapes: `FX_SHAPE_HALO=0`, `FX_SHAPE_SPARK=1`, `FX_SHAPE_RING=2`,
@@ -991,7 +991,7 @@ ground. See `docs/api/gpu-hdr.md`.
 
 ## 3D scene supersampling — `gpu_set_render_scale`
 
-`gpu_set_render_scale(v)` (`sang::gpu`, needs `GpuHost`) sets the 3D render
+`gpu_set_render_scale(v)` (`sang.render`, needs `GpuHost`) sets the 3D render
 scale: 1.0 = native (unchanged path, byte-for-byte), >1 = the whole 3D
 scene is rendered into an intermediate target at (width*v, height*v) then
 reduced into the native target by a fullscreen pass (fullscreen triangle,

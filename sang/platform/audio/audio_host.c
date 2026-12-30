@@ -1,4 +1,4 @@
-// SANG audio — portable host of the real-time mixer (package sang, FFI C).
+// SANG audio — portable host of the real-time mixer (package sang.platform.audio, FFI C).
 //
 // The mixer is Blood (audio_rt.blood). This file only holds what a thread
 // boundary needs: the lock-free rings and their atomics, the memory of the

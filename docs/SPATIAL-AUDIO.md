@@ -127,8 +127,8 @@ Linux and Windows share all of this code; only the device backend differs
   re-render; fade back to dry bit-identical to always-dry; click-free place
   fades retargeted mid-fade; no denormals and no saturation.
 - `sang.platform.audio` `audio_reverb_host_tests.blood` (1 test): real-time
-  tail through the C host; the load-sensitive cost test is in top-level
-  `sang/audio_host_cost_tests.blood` (1 test).
+  tail through the C host; the load-sensitive cost test is in
+  `sang/host_tests/audio_host_cost_tests.blood` (1 test).
 - `sang.audio.spatial` `audio_spatial_tests.blood` (10 tests): mapping bounds
   and monotonicity; walled vs open level with no invalid sample and no
   saturation; click-free wall slam on a loop; bus lowpass muffle and reopen;

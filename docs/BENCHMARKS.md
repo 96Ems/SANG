@@ -93,24 +93,24 @@ measured frames, GPU p50 ms:
 
 | Variant | lighting | shadow | total |
 |---|---|---|---|
-| lights 1 | 0.00 | 0.00 | 0.00 |
-| lights 2 | 0.00 | 0.00 | 0.00 |
-| lights 4 | 0.00 | 0.00 | 0.00 |
-| lights 8 | 0.00 | 0.00 | 0.00 |
-| lights full (11) | 0.00 | 0.00 | 0.00 |
-| shadow 1024 | 0.00 | 0.00 | 0.00 |
-| shadow 2048 (default) | 0.00 | 0.00 | 0.00 |
-| shadow 4096 | 0.00 | 0.00 | 0.00 |
-| render scale 1.0 (default) | 0.00 | 0.00 | 0.00 |
-| render scale 0.75 | 0.00 | 0.00 | 0.00 |
-| render scale 0.5 | 0.00 | 0.00 | 0.00 |
-| PCF (default) | 0.00 | 0.00 | 0.00 |
-| PCSS | 0.00 | 0.00 | 0.00 |
-| PCSS + lights 4 | 0.00 | 0.00 | 0.00 |
+| lights 1 | 4.02 | 1.21 | 11.29 |
+| lights 2 | 4.31 | 1.22 | 11.56 |
+| lights 4 | 4.63 | 1.22 | 11.87 |
+| lights 8 | 5.33 | 1.22 | 12.56 |
+| lights full (11) | 5.32 | 1.21 | 12.57 |
+| shadow 1024 | 5.28 | 1.00 | 12.29 |
+| shadow 2048 (default) | 5.32 | 1.21 | 12.57 |
+| shadow 4096 | 5.38 | 2.00 | 13.39 |
+| render scale 1.0 (default) | 5.32 | 1.21 | 12.57 |
+| render scale 0.75 | 3.03 | 1.22 | 8.40 |
+| render scale 0.5 | 1.35 | 1.22 | 5.03 |
+| PCF (default) | 5.32 | 1.21 | 12.57 |
+| PCSS | 7.17 | 1.22 | 14.43 |
+| PCSS + lights 4 | 6.48 | 1.22 | 13.72 |
 
-Reading: the lighting pass has a fixed cost near 3.9 ms plus about 0.13 ms
+Reading: the lighting pass has a fixed cost near 3.8 ms plus about 0.19 ms
 per active light at 2560x1440; PCSS costs about 1.85 ms more than PCF;
-halving the shadow map saves only about 0.2 ms; render scale is the big
+halving the shadow map saves only about 0.3 ms; render scale is the big
 lever because lighting is fill-rate bound (0.75 saves about 4.2 ms total).
 
 ## How to rerun
@@ -142,7 +142,7 @@ script refuses to run while a game session is detected.
 ## Results
 
 Measured on the reference machine (GTX 960, driver 580.196.11, i5-6600K,
-Blood 0.0.23, 2026-12-27) with the Blood renderer (PR 1), 6 runs per case
+Blood 0.0.23 at measurement time; the workspace toolchain is now 0.0.26, 2026-12-27) with the Blood renderer (PR 1), 6 runs per case
 (two batches of 3), 300 measured frames after 30 ignored warmup frames.
 GPU p50 in milliseconds; spread is max minus min over the runs, relative to
 the mean. Full per-run numbers: out/bench/benchmark.md and
@@ -226,33 +226,33 @@ Default staging:
 
 | Pass | 20@1080 p50/p95 | 20@1440 p50/p95 | 250@1080 p50/p95 | 250@1440 p50/p95 |
 |---|---|---|---|---|
-| shadow | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| gbuffer | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| ssao | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| lighting | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| reflect | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| fx | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| bloom | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| composite | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| fxaa | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| shadow | 0.37 / 0.38 | 0.37 / 0.38 | 1.22 / 1.25 | 1.22 / 1.25 |
+| gbuffer | 0.96 / 0.99 | 1.64 / 2.32 | 1.65 / 2.37 | 2.35 / 3.05 |
+| ssao | 0.59 / 1.26 | 1.13 / 1.81 | 0.55 / 0.56 | 0.97 / 1.65 |
+| lighting | 3.37 / 3.38 | 5.96 / 5.98 | 3.03 / 3.04 | 5.32 / 5.34 |
+| reflect | 0.00 / 0.00 | 0.00 / 0.00 | 0.06 / 0.80 | 0.10 / 0.85 |
+| fx | 0.01 / 0.75 | 0.01 / 0.76 | 0.01 / 0.01 | 0.01 / 0.01 |
+| bloom | 0.60 / 0.61 | 1.05 / 1.07 | 0.59 / 0.61 | 1.05 / 1.07 |
+| composite | 0.41 / 0.42 | 0.73 / 1.41 | 0.41 / 0.42 | 0.73 / 1.41 |
+| fxaa | 0.46 / 0.46 | 0.82 / 1.52 | 0.44 / 1.14 | 0.79 / 1.47 |
 | upscale | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| total | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| total | 6.77 / 7.53 | 11.74 / 13.15 | 7.96 / 9.41 | 12.55 / 13.99 |
 
 Mix staging:
 
 | Pass | 20@1080 p50/p95 | 20@1440 p50/p95 | 250@1080 p50/p95 | 250@1440 p50/p95 |
 |---|---|---|---|---|
-| shadow | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| gbuffer | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| ssao | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| lighting | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| reflect | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| fx | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| bloom | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| composite | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| fxaa | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| shadow | 0.69 / 0.72 | 0.68 / 0.71 | 3.01 / 3.73 | 2.99 / 3.73 |
+| gbuffer | 1.37 / 2.06 | 2.06 / 2.78 | 2.95 / 3.70 | 3.63 / 4.38 |
+| ssao | 0.63 / 1.31 | 1.18 / 1.86 | 0.55 / 1.23 | 0.97 / 1.71 |
+| lighting | 3.51 / 3.52 | 6.19 / 6.20 | 3.13 / 3.14 | 5.51 / 5.52 |
+| reflect | 0.00 / 0.00 | 0.00 / 0.00 | 0.06 / 0.81 | 0.10 / 0.85 |
+| fx | 0.01 / 0.76 | 0.01 / 0.77 | 0.01 / 0.01 | 0.01 / 0.01 |
+| bloom | 0.60 / 0.62 | 1.05 / 1.07 | 0.60 / 0.61 | 1.05 / 1.08 |
+| composite | 0.41 / 0.42 | 0.73 / 1.41 | 0.41 / 0.42 | 0.73 / 1.42 |
+| fxaa | 0.47 / 0.47 | 0.84 / 1.54 | 0.45 / 1.14 | 0.81 / 1.57 |
 | upscale | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
-| total | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| total | 7.69 / 9.08 | 12.77 / 14.21 | 11.22 / 12.68 | 17.10 / 17.33 |
 
 ## Effect ablation
 
@@ -261,15 +261,15 @@ a time (--no-<effect>), single runs of 300 measured frames:
 
 | Effect cut | N=20 ms | gain | N=250 ms | gain |
 |---|---|---|---|---|
-| baseline | 0.00 | - | 0.00 | - |
-| --no-shadow | 0.00 | 1.66 (14%) | 0.00 | 2.63 (21%) |
-| --no-bloom | 0.00 | 1.15 (10%) | 0.00 | 1.12 (9%) |
-| --no-ssao | 0.00 | 1.19 (10%) | 0.00 | 0.98 (8%) |
-| --no-fxaa | 0.00 | 0.73 (6%) | 0.00 | 0.70 (6%) |
-| --no-dither | 0.00 | 0.20 (2%) | 0.00 | 0.18 (1%) |
-| --no-grade | 0.00 | 0.04 (0%) | 0.00 | 0.05 (0%) |
-| --no-reflect | 0.00 | -0.03 (-0%) | 0.00 | -0.59 (-5%) |
-| --no-fx | 0.00 | -0.00 (-0%) | 0.00 | -0.01 (-0%) |
+| baseline | 11.74 | - | 12.55 | - |
+| --no-shadow | 10.08 | 1.66 (14%) | 9.92 | 2.63 (21%) |
+| --no-bloom | 10.59 | 1.15 (10%) | 11.43 | 1.12 (9%) |
+| --no-ssao | 10.55 | 1.19 (10%) | 11.57 | 0.98 (8%) |
+| --no-fxaa | 11.01 | 0.73 (6%) | 11.85 | 0.70 (6%) |
+| --no-dither | 11.54 | 0.20 (2%) | 12.37 | 0.18 (1%) |
+| --no-grade | 11.70 | 0.04 (0%) | 12.49 | 0.05 (0%) |
+| --no-reflect | 11.78 | -0.03 (-0%) | 13.14 | -0.59 (-5%) |
+| --no-fx | 11.75 | -0.00 (-0%) | 12.55 | -0.01 (-0%) |
 
 Three passes where the most can be gained, by measured ablation gain:
 
@@ -308,7 +308,7 @@ are within noise on this staging (single runs, about 0.6 ms noise).
   per frame. A case that exceeds them is reported with a note and measured
   with the instances the engine accepted; nothing is truncated silently.
 - One shadow map (2048) sized to the crowd; one reference machine (GTX 960,
-  i5-6600K, Blood 0.0.23). Numbers are not portable to other GPUs.
+  i5-6600K, Blood 0.0.23 at measurement time). Numbers are not portable to other GPUs.
 - Ablation gains can exceed the per-pass timestamps of the cut pass, because
   cutting an effect also removes its sampling work from other passes (shadow
   PCF taps inside lighting, for instance).

@@ -178,7 +178,7 @@ present**; no FPS promise. Robust frame-pacing stats: later work.
 | `gpu_timing_read` | `() -> bool` — readback of the last resolved frame (after present) |
 | `gpu_timing_pass_ns` | `() -> GpuTimingPassNs` (shadow_ns, gbuffer_ns, ssao_ns, lighting_ns, reflect_ns, fx_ns, bloom_ns, composite_ns, fxaa_ns, upscale_ns, total_ns); a pass that did not run reads about 0 |
 | `gpu_timing_durations_ns` | `(ticks: [u64], period_ns: f32) -> GpuTimingPassNs`, **pure**; **anti-underflow guard**: wrong tick count, unordered ticks or period<=0 -> all zero |
-| `gpu_timing_percentile` | pure — nearest-rank percentile on a sorted copy |
+| `gpu_timing_percentile` | pure — nearest-rank percentile on a sorted copy; lives in `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/profiler_gpu.blood`) |
 | Constants | `GPU_ERR_TIMING = 11`, `GPU_TIMING_TICKS = 11` |
 
 **Honest limits**: PCSS = **8 fixed samples, non-configurable quality**;
@@ -186,14 +186,3 @@ no point/spot shadows, no area lights, no glow/GI/SSR; timestamps =
 proof of operation + samples (measured p50 median ~1.7-2.1 ms total
 depending on machine load), **not** a performance validation — wall FPS
 is sensitive to machine CPU load; debug readback perturbs pacing.
-
-## Contact shadows
-
-Screen-space contact shadows darken creases and contact points at close
-range where the shadow map resolution is insufficient. See
-`contact_shadow.blood` and the viewer flag `--contact-shadows`. The
-effect is applied in the deferred lighting pass as an additional
-visibility term on the direct contribution, using the depth buffer
-(no extra geometry pass). Exact parameters and measured proofs are
-defined in the module's own tests; consult `sang/contact_shadow.blood`
-for the authoritative signatures.

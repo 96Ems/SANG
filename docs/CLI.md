@@ -35,7 +35,7 @@ sang scene list <scene> [--kind <kind>]
 sang scene check <scene> [--fix] [--dry-run]
 sang scene edit <scene> [--dry-run] <operations...>
 sang scene notes <scene> [--json]
-sang scene note resolve|reopen <scene> <id> [--resolved true|false]
+sang scene note resolve|reopen|set <scene> <id> [--resolved true|false]
 sang scene expand <scene> [--out <path>] [--dry-run]
 sang scene export <scene> <out-dir> [--force]
 sang scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>]
@@ -54,9 +54,12 @@ Creates a standalone workspace (auto-detecting SANG from the current
 directory when run at the SANG root, or via `--sang-root`), a starter scene
 (or a copy of an exported scene folder with `--scene`), `game/main.blood`
 that loads and checks the scene, `game/game_tests.blood`, `README.md` and a
-`scripts/blood` wrapper. Inside the SANG checkout the workspace links to it;
-outside, the required engine packages are copied under `engine/` so the
-project builds standalone. JSON reports `engine`: `linked` or `vendored`.
+`scripts/blood` wrapper. Linked mode (JSON `engine`: `linked`) writes
+relative member paths in `workspace.blood` pointing at the SANG checkout
+(16 engine/vendor folders plus `game`; no symlink); vendored mode (JSON
+`engine`: `vendored`) copies those 16 folders under `engine/` plus
+`tools/wgpu-cc` so the project builds standalone. In both modes `scripts/blood`
+exports `BLOOD_CC` to the matching `wgpu-cc` path before running Blood.
 Build and run from the new directory:
 
 ```sh

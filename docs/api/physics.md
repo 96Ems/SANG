@@ -80,7 +80,7 @@ GroundField replaces the flat base ground only inside its XZ grid and never
 changes worlds that do not attach one; the grid clamps
 out-of-bounds coordinates to the edge cells, so far boxes stay reachable.
 Every world query is validated against a brute-force linear scan on fixed-
-seed cases (sang/solids_tests.blood, collision_mixed_tests.blood), and the
+seed cases (`sang/collision/solids_tests.blood`, `sang/collision/collision_mixed_tests.blood`), and the
 historical XZ collision world is checked bit-for-bit against the unified
 world in differential tests with mixed layers.
 

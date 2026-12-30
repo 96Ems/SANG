@@ -1,5 +1,7 @@
 # SANG 3D Physics — Design (lot 0)
 
+> **Historical design record (lot 0).** The lot counts, feature lists and test totals below are the ones stated when the lots were written; current state and API live in [docs/PACKAGES.md](../PACKAGES.md) (`sang_physics`: 125 tests; `sang_physics.queries`: 15 tests) and [docs/api/physics3d.md](../api/physics3d.md).
+
 Status: design approved for lots 1-4. Package `sang_physics` (`caps: []`, zero FFI, dep: `math` only).
 Units: meters, kilograms, seconds. Y up. Quaternions and yaw conventions match `math` and `solids.blood`.
 
@@ -40,7 +42,7 @@ stable external id). The bridge is written after the merge. `debris` and
 
 ## Prior art
 
-- **Fletch** (`pkg/fletch_physics3d`, MIT/Apache-2.0, Blood 0.0.22): architecture
+- **Fletch** (`pkg/fletch_physics3d`, MIT/Apache-2.0, Blood 0.0.22 at the time of that study): architecture
   study only — generational ids, TGS softness, dynamic BVH, GJK/EPA, speculative
   contacts, island sleeping. No file or function is copied or line-translated.
   Its 28 adversarial reviews (`docs/ADVERSARIAL-REVIEW-*.md`) are our defect

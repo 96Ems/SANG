@@ -9,9 +9,10 @@ rules: no wall run, no crouch, no combat, no stamina.
 
 - **Package**: `sang.move.controller` (workspace member
   `sang/move/controller/`).
-- **Dependencies**: `sang` (only through `query_adapter.blood`) and `math`.
-- **Caps**: `.Fs, .Process` (inherited from the `sang` monolith manifest; the
-  controller itself uses no service, clock, file, GPU or FFI).
+- **Dependencies**: `sang.collision` (only through `query_adapter.blood`) and
+  `math`.
+- **Caps**: `caps: []` — the controller uses no service, clock, file, GPU or
+  FFI.
 - **Namespace**: Blood reserves `move` as a keyword, so source files declare
   `namespace sang.r#move.controller` and consumers write
   `sang.r#move.controller.<item>`. The manifest name stays

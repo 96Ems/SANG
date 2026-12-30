@@ -13,8 +13,8 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
 
 - `gpu.blood`, `gpu_state.blood`, `gpu_graph.blood`, `gpu_frame.blood`,
   `gpu_models.blood`, `gpu_skin.blood`, `gpu_tex.blood`, `gpu_textures.blood`,
-  `gpu_geometry.blood`, `gpu_lighting.blood`, `gpu_shadows.blood` (via
-  `gpu_shadow.blood` / `gpu_pcss.blood`), `gpu_env.blood`, `gpu_bloom.blood`,
+  `gpu_geometry.blood`, `gpu_lighting.blood`, `gpu_shadow.blood` /
+  `gpu_pcss.blood`, `gpu_env.blood`, `gpu_bloom.blood`,
   `gpu_post.blood`, `gpu_effects.blood`, `gpu_fx.blood`, `gpu_hdr.blood`,
   `gpu_timing.blood`, `gpu_clip.blood`, `gpu_surface.blood`,
   `gpu_values.blood`, `gpu_water*.blood`, `gpu_wgsl_*.blood`, `hdr_math.blood`

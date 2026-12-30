@@ -1152,7 +1152,7 @@ Total: 869 public items.
 ## V1.9 package additions
 
 - sang.core.resources (package): resources.blood and reload.blood moved from sang; rl_fingerprint is public
-- minimal (examples/minimal): EngineState, Input, apply_input, tick, toggle_pause, same_state moved from sang/engine.blood
+- minimal (examples/minimal): EngineState, Input, apply_input, tick, toggle_pause, same_state moved out of the removed root sang package
 - scene_models_request and scene_models_gpu_id moved to sang.scene.render
 - sang.host_tests (program): 15 resource/reload host tests providing GpuHostLive
 

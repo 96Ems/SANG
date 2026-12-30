@@ -1,7 +1,8 @@
 # Hot reload — development-time reloading of models and textures
 
-Opt-in hot reload on top of the resource registry (resources.blood) and its
-single worker. Source: sang/reload.blood, tests: sang/reload_tests.blood.
+Opt-in hot reload on top of the resource registry
+(`sang/core/resources/resources.blood`) and its single worker. Source:
+`sang/core/resources/reload.blood`, tests: `sang/host_tests/reload_tests.blood`.
 A game that never calls reload_poll pays nothing: a shipped game keeps
 calling resource_poll and no file is ever opened for watching.
 

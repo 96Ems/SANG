@@ -5,7 +5,7 @@
 // Small named scopes over a fixed registry: no allocation and no lock on the
 // record path, globally disable-able. The main thread, the audio device
 // thread and future workers record into the same registry through atomics.
-// Blood side: sang/cpu_scope.blood (extern service CpuScope).
+// Blood side: sang/tools/profiler_cpu/cpu_scope.blood (extern service CpuScope).
 
 #include <stdint.h>
 

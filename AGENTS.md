@@ -1,14 +1,16 @@
 # AGENTS.md — SANG workspace (Blood)
 
-This repository is a **Blood workspace**: `workspace.blood` at the root,
-library package `sang/` (`package.blood` + `.blood` files, namespace `sang`,
-**no entry point**), extracted packages under subfolders of `sang/` (each with
-its own `package.blood` and matching namespace, for example `sang.collision`
-in `sang/collision/`), viewer package `viewer/` (namespace `sang_viewer`, entry
-`sang_viewer.main` — demo consumer of the library, with the `main` and the
-loop outside the lib), separate MCP executable package `mcp/` (namespace
-`sang_mcp`, entry `sang_mcp.main` — stdio agent boundary around the same
-scene APIs), vendored dependencies in `vendor/` mounted as members.
+This repository is a **Blood workspace**: `workspace.blood` at the root lists
+the members. There is **no root `sang` package**: the engine is split into
+packages under `sang/` (each folder has its own `package.blood`, its namespace
+matches its path, e.g. `sang.collision` in `sang/collision/`, and it has
+**no entry point**), the standalone physics packages `sang_physics/` and
+`sang_physics/queries/`, four executable packages — `viewer/` (namespace
+`sang_viewer`, entry `sang_viewer.main`), `cli/` (`sang_cli`, `sang_cli.main`),
+`editor/` (`sang_editor`, `sang_editor.main`) and `mcp/` (`sang_mcp`,
+`sang_mcp.main`, stdio agent boundary around the scene APIs) — the examples
+under `examples/`, and the vendored dependencies under `vendor/` mounted as
+members.
 
 **Blood is pre-alpha (0.0.26).** This Linux workspace (Wayland/Vulkan,
 wgpu-native) is the validated configuration.
@@ -64,9 +66,9 @@ Follow `blood guide style`: simple `let`, numeric suffixes when ambiguous
 (`0u8`), named variants in `match`, visible `.clone()` for copies,
 `m.get_view(k)` for borrowing. Tests in `*_tests.blood`. **Every
 source and test file explicitly declares the namespace of its package (for
-example `namespace sang` in `sang/`, `namespace sang.collision` in
-`sang/collision/`, `namespace sang_mcp` in `mcp/`)** — a file without a
-namespace exposes nothing to the consumer package.
+example `namespace sang.collision` in `sang/collision/`, `namespace
+sang_physics` in `sang_physics/`, `namespace sang_mcp` in `mcp/`)** — a file
+without a namespace exposes nothing to the consumer package.
 
 ## Commands (always release, always targeted)
 
@@ -74,8 +76,9 @@ namespace exposes nothing to the consumer package.
 ./scripts/blood check                      # workspace
 ./scripts/blood test --release sang        # all tests under sang/ (628)
 ./scripts/blood test --release sang.collision  # one extracted package
-./scripts/blood test --release sang_editor   # editor package tests ONLY
-./scripts/blood test --release sang_mcp      # MCP package tests ONLY
+./scripts/blood test --release sang_editor   # editor package tests ONLY (22)
+./scripts/blood test --release sang_mcp      # MCP package tests ONLY (14)
+./scripts/blood test --release sang_cli      # CLI package tests ONLY (3)
 ./scripts/blood lint sang
 ./scripts/blood lint sang_editor
 ./scripts/blood lint sang_mcp
@@ -112,13 +115,14 @@ effect needs only the changelog.
   presentation patch is documented in `vendor/NOTICE.md`); vendored
   manifests intentionally have **no** root-path `batches` (nested
   workspace reuse) — do not reintroduce them.
-- Do not put a `main`, application CLI, or game state glue in the `sang`
-  package: it is a library. The demo viewer lives in the separate
-  `viewer/` package (`./scripts/blood build sang_viewer.main --release -o out/sang-viewer`).
-- In a consumer package (e.g. `viewer/`), library items are qualified
-  `sang.xxx` (explicit namespace); extracted packages use their own namespace
-  (`sang.collision.xxx`) and need `Dep { name: "sang.collision" }` in
-  `package.blood`. A file without `namespace` exposes nothing.
+- Do not put a `main`, application CLI, or game state glue in a library
+  package under `sang/`: they are libraries. The demo viewer lives in the
+  separate `viewer/` package (`./scripts/blood build sang_viewer.main --release -o out/sang-viewer`).
+- In a consumer package (e.g. `viewer/`), library items are qualified by
+  package namespace (`sang.render.xxx`, `sang.collision.xxx`) and every
+  package used needs a `Dep { name: "..." }` entry in `package.blood`
+  (FFI-capable packages also need `allow_ffi: true` on the dependency).
+  A file without `namespace` exposes nothing.
 - The viewer loop uses **no timer chain**: explicit loop +
   `sang.core.time.advance_fixed` + `scene.invalidate()` when animation advances
   outside the ui message system.
