@@ -115,8 +115,13 @@ triangles (> TriInst ceiling 65536) at ~60 FPS, presents == attempts.
   shaded backfaces: possible visual difference on open meshes).
 - Real UVs read from TEXCOORD_0 (`uvs` field of primitives) — baseColor
   sampling opt-in via the texture flag.
-- Budgets: 192 models / 256 instances per model / 16384 palette matrices
-  per frame (documented budgets).
+- Budgets: 256 instances per model / 16384 palette matrices per frame.
+- Model slots: the number of live GPU models is capped by a compile-time
+  constant (`GPU_MAX_MODELS`, 640 by default, shared by every uploaded model).
+  A project can raise it manually for its game and target hardware: change
+  `GPU_MAX_MODELS` in `sang/render/gpu_state.blood` and the matching reset
+  array in `gpu_models.blood` (`gpu_set_model_use`). SANG's default keeps
+  headroom (for example, handing over between two zones during a load).
 - `gpu_reset()` also frees skinning models.
 - GPU skinning targets **multi-primitive** rigged scenes (legacy
   single-primitive mobs are covered below).
