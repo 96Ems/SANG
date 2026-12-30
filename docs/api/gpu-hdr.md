@@ -136,7 +136,7 @@ Windowed HDR loop integration. `run_hdr_window` (windowed `--hdr-pbr`):
 Wired controls on this path only: Esc/close (exit 0), Space
 (pause/resume without debt via `sang.core.time.fixed_reset`), N/P (clip +/-1 wrap from
 `--clip`); arrows/A/E/T/R/F/F12 **not** wired here. Pure tested
-transitions: `sang.hdr_loop_keys_initial(clip)` /
+transitions: `sang.render.hdr_loop_keys_initial(clip)` /
 `hdr_loop_apply_key(st, clip_count, code)` / `hdr_loop_request_quit(st)`
 (struct `HdrLoopKeys` Copy; codes unified by the caller: EV_KEY `a` for
 named keys, **EV_TEXT `b` for letters** — under Linux 'n'/'p' do not

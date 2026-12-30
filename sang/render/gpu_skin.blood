@@ -1,0 +1,984 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_skin — lot R2 : skinning GPU 4 influences + batching/instancing.
+//
+// A persistent GPU MODEL (upload_model) merges all the primitives of a
+// rigged scene into vertex/index buffers with a material index per vertex; the
+// bind vertices (position, normal, UV, joints, 4 weights) are uploaded ONCE.
+// Each frame, only the instances (model transform, tint,
+// palette_base) and the joint palettes are re-uploaded — never the
+// vertices. The vertex shader does the skinning (sum of 4 influences, weights
+// renormalized, fallback to the bind pose if wsum <= 1e-6 — same semantics as
+// glb_rigged_scene_skin) THEN applies the instance's model transform.
+// ONE instanced indexed draw per model TYPE draws all its instances
+// (different transforms/tints/poses) in the same draw.
+//
+// Architecture: vertex pulling in storage — the vertex shader reads the vertices
+// from a storage buffer indexed by @builtin(vertex_index) (in an indexed draw,
+// it is the index buffer value). No vertex buffer / attribute layout:
+// the layout is that of the WGSL SkinVertex struct (96 bytes, explicit padding,
+// NEVER array<vec3> in storage). The debug readback compute reuses the
+// SAME WGSL skinning function (same source text) for the proof
+// of GPU vs CPU equivalence.
+//
+// R2 frame discipline (differs from R1, documented): the pass does NOT consume
+// the R2 instances — gpu_begin_frame() is REQUIRED each frame on the
+// R2 path (it resets the staged instances and palettes). This allows the
+// debug readback to access the last actually drawn frame after the
+// present. gpu_submit_rigged_scene (R1) remains the CPU reference.
+//
+// Assumed R2 limits: alpha/transparency out of scope (opaque output); no
+// full shadow/PBR/glow/GI; resizing recreates the depth but the
+// view-projection must be re-submitted by the caller (VP out of resize scope);
+// WGSL normalization is not bit-identical to the CPU one (equivalence
+// measured at 1e-4 tolerance, zero-weight case bit-exact); doubleSided per
+// material = discard of single-face backfaces + normal flip (cullMode
+// None), which differs from the R1 path that shaded backfaces.
+// ============================================================================
+
+/// double_sided flag in GpuModelMaterial.flags (bit 0).
+pub const GPU_MAT_DOUBLE_SIDED: u32 = 1u32
+/// Flag of a material that takes the world-space materials of gpu_surface.
+const GPU_MAT_SURFACE: u32 = 8
+
+// Bits 1..2 of GpuModelMaterial.flags: emissive animation mode
+// (updated per model via gpu_model_set_material_glow). 0 = fixed.
+// The low bit remains reserved for double_sided.
+/// Fixed emission (no temporal modulation).
+pub const GPU_GLOW_STEADY: u32 = 0u32
+/// Slow breathing: sinusoid ~2.4 rad/s around 70..100 %.
+pub const GPU_GLOW_BREATHE: u32 = 1u32
+/// Circulating flux: moving light band along the world position.
+pub const GPU_GLOW_FLOW: u32 = 2u32
+/// Overcharge: fast flicker (legendary power trigger).
+pub const GPU_GLOW_OVERDRIVE: u32 = 3u32
+
+/// Merged GPU model ready to upload: bind vertices, rebased indices,
+/// deduplicated materials, joint count. Built PURELY by
+/// gpu_model_build (testable without GPU).
+///
+/// R6 (textures): `mat_gltf_textures[m]` = glTF texture index + 1 of the
+/// deduplicated material m (0 = no texture) — filled by the builders from
+/// GlbMaterial.base_color_texture. `mat_slots` / `slot_textures` are filled
+/// by gpu_model_bind_textures (pure): mat_slots[m] = slot 0..7 or
+/// GPU_TEX_SLOT_NONE, slot_textures[s] = GPU id of the slot s texture.
+pub struct GpuModelData {
+    pub vertices: Vec<sang.core.render_api.GpuSkinVertex>
+    pub indices: Vec<u32>
+    pub materials: Vec<sang.core.render_api.GpuModelMaterial>
+    pub joint_count: u64
+    pub primitive_count: u64
+    pub mat_gltf_textures: Vec<u64> = []
+    pub mat_slots: Vec<u32> = []
+    pub slot_textures: Vec<u64> = []
+    /// Normal-maps reading increment: per-vertex tangent frames parallel to
+    /// the vertices array, filled by the builders ONLY when at least one
+    /// primitive carries a normal map (empty stream = zero cost otherwise).
+    pub tangents: Vec<math.Vec4> = []
+    /// Rendering increment (2c): glTF texture index + 1 of each material
+    /// normalTexture (0 = none), parallel to the deduplicated materials.
+    pub mat_gltf_normal_textures: Vec<u64> = []
+    /// Rendering increment (2c): normalTexture.scale of each material.
+    pub mat_normal_scales: Vec<f32> = []
+    /// Rendering increment (2c): slot of each material normal map in the
+    /// shared texture pool (GPU_TEX_SLOT_NONE = no sampling), filled by
+    /// gpu_model_bind_textures like mat_slots.
+    pub mat_normal_slots: Vec<u32> = []
+}
+
+/// R6: 'no texture' slot in mat_slots — the textured shader returns
+/// then (1,1,1) WITHOUT sampling (factor only, bit-identical to pre-R6).
+pub const GPU_TEX_SLOT_NONE: u32 = 0xFFFFFFFFu32
+
+/// R6: maximum number of distinct textures per model (fixed slots of the
+/// texture bind group; beyond that, gpu_model_bind_textures fails explicitly
+/// with TooManyModelTextures — never a silently truncated texture).
+pub const GPU_TEX_MAX_SLOTS: u64 = 8u64
+
+/// Counters of the last submitted frame + static cumulative (gpu_draw_stats).
+///
+/// EXACT bytes_frame rule (proof that 'only VP+instances+palettes are
+/// uploaded per frame on the R2 path)':
+///   - frame uniform 128 B: iff an R1 or R2 draw takes place (shared R1+R2);
+///   - R1 uploads (materials 48 B/u + vertices 36 B/u + indices 4 B/u): iff
+///     an R1 draw takes place — NO R1 byte (not even the default material of
+///     48 B) on a 100% R2 frame;
+///   - R2 : palettes 64 B × palette_count + instances stride B × instance_count
+///     per model, stride = gpu_instance_stride() — NEVER the bind
+///     vertices/indices (single upload, counted in bytes_static).
+/// On a pure R2 frame with N instances of a model with J joints:
+///   bytes_frame = 128 + N × gpu_instance_stride() + N × J × 64.
+/// The stride is exposed by the engine and printed in the viewer stats
+/// lines; every expectation is computed from it, never frozen.
+@derive(Copy)
+pub struct GpuDrawStats {
+    pub draws: u64            // draws of the last frame (R1 + 1 per R2 model)
+    pub instances: u64        // R2 instances drawn in the last frame
+    pub indices: u64          // indices processed (index_count × instances for R2)
+    pub bytes_frame: u64      // bytes uploaded DURING the last frame
+    pub bytes_static: u64     // cumulative static bytes (model uploads)
+    pub models: u64           // live models
+    pub frames_rendered: u64
+}
+
+/// Result of the GPU debug readback: skinned world positions and normals.
+pub struct GpuSkinnedReadback {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+}
+
+// ---------------------------------------------------------------------------
+// Pure builder: merge of the primitives of a rigged scene into one GPU model.
+// ---------------------------------------------------------------------------
+
+priv fn gpu_mat_key_eq(a: sang.assets.gltf.GlbMaterial, b: sang.assets.gltf.GlbMaterial) -> bool {
+    a.name == b.name
+        && a.base_color.x == b.base_color.x && a.base_color.y == b.base_color.y
+        && a.base_color.z == b.base_color.z && a.base_color.w == b.base_color.w
+        && a.emissive.x == b.emissive.x && a.emissive.y == b.emissive.y
+        && a.emissive.z == b.emissive.z && a.emissive.w == b.emissive.w
+        && a.metallic == b.metallic && a.roughness == b.roughness
+        && a.double_sided == b.double_sided
+        // R6: the texture reference is part of the deduplication key
+        // — two materials differing ONLY by their texture must not
+        // be merged (otherwise one would inherit the other's texture).
+        && a.base_color_texture == b.base_color_texture
+        && a.base_color_texcoord == b.base_color_texcoord
+        && a.normal_texture == b.normal_texture
+        && a.normal_texcoord == b.normal_texcoord
+        && a.normal_scale == b.normal_scale
+}
+
+/// Converts a glTF material to GpuModelMaterial (linear colors, tint
+/// NOT applied: the tint is carried by the instance, like the R1 path).
+pub fn gpu_model_material_from_glb(m: sang.assets.gltf.GlbMaterial) -> sang.core.render_api.GpuModelMaterial {
+    sang.core.render_api.GpuModelMaterial {
+        base_color: math.Vec4.new(m.base_color.x, m.base_color.y, m.base_color.z, m.base_color.w),
+        emissive: math.Vec4.new(m.emissive.x, m.emissive.y, m.emissive.z, m.emissive.w),
+        metallic: m.metallic,
+        roughness: m.roughness,
+        flags: if m.double_sided { GPU_MAT_DOUBLE_SIDED } else { 0u32 },
+        pad: 0u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers shared by the multi-primitive AND legacy builders.
+// ---------------------------------------------------------------------------
+
+/// Packs a bind vertex into a 96 B GpuSkinVertex and validates the joint indices
+/// with the exact CPU rule: the index is read (thus validated) only if w > 0.
+/// Fails .BadJointIndex otherwise. R6: `uv` carries the real coordinates
+/// TEXCOORD_0 (Vec2.ZERO only when the primitive has no UV — the
+/// material is then without texture, slot NONE, nothing samples these UVs).
+priv fn gpu_pack_skin_vertex(position: math.Vec3, normal: math.Vec3, uv: math.Vec2, j0: u32, j1: u32, j2: u32, j3: u32, w0: f32, w1: f32, w2: f32, w3: f32, mat_ix: u32, joint_count: u64, vertex_ix: u64) -> sang.core.render_api.GpuSkinVertex fails { sang.assets.gltf.GlbError } {
+    if w0 > 0.0f32 && j0.to_u64() >= joint_count { fail .BadJointIndex { vertex: vertex_ix, joint: j0.to_u64() } }
+    if w1 > 0.0f32 && j1.to_u64() >= joint_count { fail .BadJointIndex { vertex: vertex_ix, joint: j1.to_u64() } }
+    if w2 > 0.0f32 && j2.to_u64() >= joint_count { fail .BadJointIndex { vertex: vertex_ix, joint: j2.to_u64() } }
+    if w3 > 0.0f32 && j3.to_u64() >= joint_count { fail .BadJointIndex { vertex: vertex_ix, joint: j3.to_u64() } }
+    sang.core.render_api.GpuSkinVertex {
+        position,
+        pad0: 0.0f32,
+        normal,
+        pad1: 0.0f32,
+        uv,
+        pad2: math.Vec2.ZERO,
+        joints: sang.core.render_api.GpuU32x4 { x: j0, y: j1, z: j2, w: j3 },
+        weights: math.Vec4.new(w0, w1, w2, w3),
+        mat_pad: sang.core.render_api.GpuU32x4 { x: mat_ix, y: 0u32, z: 0u32, w: 0u32 },
+    }
+}
+
+/// Appends the indices of a primitive into the merged buffer: validate
+/// (index < vertex_count of the primitive) then rebase by `base`. The ORDER is
+/// preserved as is — no inverted winding.
+priv fn gpu_append_indices(mut out: Vec<u32>, indices: [u32], base: u32, vertex_count: u64) fails { sang.assets.gltf.GlbError } {
+    for ix in indices {
+        if ix.to_u64() >= vertex_count { fail .IndexOutOfRange { index: ix.to_u64(), len: vertex_count } }
+        out.push(base + ix)
+    }
+}
+
+/// Builds the final GpuModelData from the merged buffers.
+priv fn gpu_model_data(move vertices: Vec<sang.core.render_api.GpuSkinVertex>, move indices: Vec<u32>, move materials: Vec<sang.core.render_api.GpuModelMaterial>, joint_count: u64, primitive_count: u64, move mat_gltf_textures: Vec<u64>) -> GpuModelData {
+    GpuModelData {
+        vertices,
+        indices,
+        materials,
+        joint_count,
+        primitive_count,
+        mat_gltf_textures,
+    }
+}
+
+/// R6: UV of vertex i of a primitive (Vec2.ZERO if the primitive has no
+/// TEXCOORD_0 — in that case the material is without texture and nothing
+/// samples them).
+priv fn prim_uv_at(uvs: [f32], i: u64) -> math.Vec2 {
+    if uvs.len() == 0u64 { return math.Vec2.ZERO }
+    math.Vec2.new(uvs[i * 2u64], uvs[i * 2u64 + 1u64])
+}
+
+/// R6: glTF texture index + 1 for the mat_gltf_textures table (0 = none).
+priv fn gltf_texture_key(m: sang.assets.gltf.GlbMaterial) -> u64 {
+    if m.base_color_texture == sang.assets.gltf.GLB_TEXTURE_NONE { 0u64 } else { m.base_color_texture + 1u64 }
+}
+
+/// 2c: glTF texture index + 1 of the normalTexture (0 = none).
+priv fn gltf_normal_texture_key(m: sang.assets.gltf.GlbMaterial) -> u64 {
+    if m.normal_texture == sang.assets.gltf.GLB_TEXTURE_NONE { 0u64 } else { m.normal_texture + 1u64 }
+}
+
+/// Shared implementation of the rigged builds (EXPLICIT UV policy):
+/// - concatenated bind vertices (position, normal, UV, joints and 4 weights
+///   as is, deduplicated material index per vertex);
+/// - indices COPIED IN ORDER (no inverted winding) and rebased by
+///   adding the base of the primitive;
+/// - materials deduplicated by value (linear scan, complete key INCLUDING the
+///   R6 texture reference);
+/// - mat_gltf_textures parallel to the materials (glTF index + 1, 0 = none) —
+///   metadata with no rendering effect as long as gpu_model_bind_textures is
+///   not called;
+/// - `require_uv` policy: TEXTURED build → REAL UVs packed and failure
+///   .MissingTexcoord if a material requires a baseColorTexture without
+///   TEXCOORD_0 (explicit error, never fake UVs); HISTORICAL build →
+///   EXACT pre-R6 behavior: zero UVs, no refusal;
+/// - fails .BadJointIndex if an influence with weight > 0 references a joint
+///   outside skin_joints (same rule as CPU skinning).
+/// Pure: no GPU, no side effect. Do not confuse the fixtures:
+/// assets/models/cyborg-rig.glb = 97 primitives / 3950 triangles ;
+/// /tmp/cyborg-weapon.glb (armed) = 103 primitives / 4234 triangles.
+priv fn gpu_model_build_impl(scene: sang.assets.gltf.GlbRiggedScene, require_uv: bool) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    let joint_count = scene.skin_joints.len()
+    if joint_count == 0u64 { fail .NoSkin }
+    let vertices: Vec<sang.core.render_api.GpuSkinVertex> = Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(scene.vertex_count)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(scene.triangle_count * 3u64)
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = Vec.with_capacity<sang.core.render_api.GpuModelMaterial>(scene.primitives.len())
+    let mat_glb: Vec<sang.assets.gltf.GlbMaterial> = Vec.with_capacity<sang.assets.gltf.GlbMaterial>(scene.primitives.len())
+    let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_gltf_normal_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(scene.primitives.len())
+    // Normal-maps reading increment: model-level tangent stream, parallel
+    // to the vertices array. Filled only when at least one primitive carries
+    // a full tangent stream; primitives without one then contribute fallback
+    // frames from their normals so the stream stays aligned. No primitive
+    // with tangents -> empty stream (zero cost for unmapped models).
+    let any_tangents = false
+    for pi in 0..scene.primitives.len() {
+        if scene.primitives[pi].vertex_count > 0u64 && scene.primitives[pi].tangents.len() == scene.primitives[pi].vertex_count {
+            any_tangents = true
+        }
+    }
+    let model_tangents: Vec<math.Vec4> = Vec.with_capacity(scene.vertex_count)
+    for prim in scene.primitives {
+        // Deduplicated material index (for...else: found = true if break).
+        let mat_ix = 0u64
+        let found = for k in 0..materials.len() {
+            if gpu_mat_key_eq(mat_glb[k], prim.material) {
+                mat_ix = k
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            mat_ix = materials.len()
+            materials.push(gpu_model_material_from_glb(prim.material))
+            mat_glb.push(sang.assets.gltf.GlbMaterial {
+                name: prim.material.name.clone(),
+                base_color: prim.material.base_color,
+                emissive: prim.material.emissive,
+                metallic: prim.material.metallic,
+                roughness: prim.material.roughness,
+                double_sided: prim.material.double_sided,
+                base_color_texture: prim.material.base_color_texture,
+                base_color_texcoord: prim.material.base_color_texcoord,
+                normal_texture: prim.material.normal_texture,
+                normal_texcoord: prim.material.normal_texcoord,
+                normal_scale: prim.material.normal_scale,
+            })
+            mat_gltf_textures.push(gltf_texture_key(prim.material))
+            mat_gltf_normal_textures.push(gltf_normal_texture_key(prim.material))
+            mat_normal_scales.push(prim.material.normal_scale)
+        }
+        // R6: MissingTexcoord refusal ONLY in the textured build
+        // (require_uv) — the historical build accepts as before R6.
+        if require_uv && prim.material.base_color_texture != sang.assets.gltf.GLB_TEXTURE_NONE && prim.uvs.len() == 0u64 {
+            fail .MissingTexcoord { material: mat_ix }
+        }
+        let base = vertices.len().to_u32()
+        for i in 0..prim.vertex_count {
+            // REAL UVs only in the textured build; zero in the
+            // historical build (exact pre-R6 behavior, bit-identical vertices).
+            let uv = if require_uv { prim_uv_at(prim.uvs.view_of(), i) } else { math.Vec2.ZERO }
+            vertices.push(gpu_pack_skin_vertex(
+                prim.positions[i],
+                prim.normals[i],
+                uv,
+                prim.joints[i * 4u64],
+                prim.joints[i * 4u64 + 1u64],
+                prim.joints[i * 4u64 + 2u64],
+                prim.joints[i * 4u64 + 3u64],
+                prim.weights[i * 4u64],
+                prim.weights[i * 4u64 + 1u64],
+                prim.weights[i * 4u64 + 2u64],
+                prim.weights[i * 4u64 + 3u64],
+                mat_ix.to_u32(),
+                joint_count,
+                i,
+            )?)
+        }
+        gpu_append_indices(mut indices, prim.indices.view_of(), base, prim.vertex_count)?
+        if any_tangents {
+            if prim.tangents.len() == prim.vertex_count {
+                let ti = 0u64
+                while ti < prim.tangents.len() {
+                    model_tangents.push(prim.tangents[ti])
+                    ti += 1u64
+                }
+            } else {
+                let ti = 0u64
+                while ti < prim.vertex_count {
+                    model_tangents.push(sang.assets.textures.tangent_fallback_for_normal(prim.normals[ti]))
+                    ti += 1u64
+                }
+            }
+        }
+    }
+    let data = gpu_model_data(vertices, indices, materials, joint_count, scene.primitives.len(), mat_gltf_textures)
+    data.tangents = model_tangents
+    data.mat_gltf_normal_textures = mat_gltf_normal_textures
+    data.mat_normal_scales = mat_normal_scales
+    data
+}
+
+/// HISTORICAL rigged builder — EXACT pre-R6 behavior: zero UVs in the
+/// vertices, NO MissingTexcoord refusal (accepts everything that pre-R6
+/// accepted). This is the build used by any path without --textures;
+/// the rendering is unchanged and the vertices are bit-identical to pre-R6.
+pub fn gpu_model_build(scene: sang.assets.gltf.GlbRiggedScene) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    gpu_model_build_impl(scene, false)?
+}
+
+/// R6: explicit TEXTURED rigged build — packs the REAL UVs and refuses
+/// .MissingTexcoord (43) if a material requires a baseColorTexture without
+/// TEXCOORD_0. To combine with gpu_model_bind_textures and enabled textures
+/// (viewer flag --textures): this is the ONLY rigged build that will sample
+/// a texture for real.
+pub fn gpu_model_build_textured(scene: sang.assets.gltf.GlbRiggedScene) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    gpu_model_build_impl(scene, true)?
+}
+
+// ---------------------------------------------------------------------------
+// Builder legacy mono-primitive (GlbModel : Goblin / Giant / Fox).
+// ---------------------------------------------------------------------------
+
+/// DEFAULT material of legacy mono-primitive models: blue-grey
+/// (0.55, 0.68, 0.78) linear, roughness 0.8, metal 0 — close to the appearance
+/// of the historical 2D path (`model_face_color` of glb_render.blood) and of
+/// the viewer's R1 default. **Single-face** (flags = 0): close to the culling
+/// backface du chemin 2D legacy.
+///
+/// HONEST LIMITS: `GlbMeshData` does NOT carry a glTF material — the parsing
+/// of legacy materials (baseColorFactor per primitive) remains for the PBR lot.
+/// NO material parity is claimed with the full glTF rendering.
+pub fn gpu_legacy_default_material() -> sang.core.render_api.GpuModelMaterial {
+    sang.core.render_api.GpuModelMaterial {
+        base_color: math.Vec4.new(0.55f32, 0.68f32, 0.78f32, 1.0f32),
+        emissive: math.Vec4.ZERO,
+        metallic: 0.0f32,
+        roughness: 0.8f32,
+        flags: 0u32,
+        pad: 0u32,
+    }
+}
+
+/// RENDER material of a legacy `GlbModel` on the GPU path without textures
+/// (R3A lot). The factors parsed by the loader are used (metallic,
+/// roughness, HDR emissive × KHR_materials_emissive_strength, doubleSided);
+/// for base_color: if the primitive carries a baseColorTexture, the albedo
+/// real is in the unsampled atlas — we keep the blue-grey default
+/// documented in `gpu_legacy_default_material` (explicit policy, NO
+/// texture parity claimed); otherwise the parsed baseColorFactor is used
+/// as is. To hand to `gpu_model_build_legacy_with`.
+pub fn gpu_legacy_material_for(model: sang.assets.gltf.GlbModel) -> sang.core.render_api.GpuModelMaterial {
+    let out = gpu_model_material_from_glb(model.mesh.material)
+    if model.mesh.has_base_color_texture {
+        out.base_color = gpu_legacy_default_material().base_color
+    }
+    out
+}
+
+/// Pure legacy builder: converts the single primitive of a `GlbModel`
+/// (Goblin / Giant / Fox) into GpuModelData with the SAME validations as
+/// `gpu_model_build` (shared helpers): bind vertices packed into
+/// GpuSkinVertex 96 B (joints = index into skin_joints, 4/vertex, weights as
+/// as is), indices **in order** rebased to zero (base = 0), joint_count =
+/// skin_joints.len(). Fox not indexed at the source: the loader has already created
+/// sequential indices and generated normals — they are preserved as
+/// is. Material: `gpu_legacy_default_material()` (see its limits).
+pub fn gpu_model_build_legacy(model: sang.assets.gltf.GlbModel) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    gpu_model_build_legacy_with(model, gpu_legacy_default_material())?
+}
+
+/// Shared implementation of the legacy builds (explicit UV policy —
+/// see gpu_model_build_impl). `require_uv` = TEXTURED build: real UVs packed
+/// + .MissingTexcoord refusal; historical build: zero UVs, no refusal
+/// (exact pre-R6 behavior, bit-identical vertices). Fills
+/// mat_gltf_textures from model.mesh.material in both cases
+/// (metadata with no rendering effect as long as gpu_model_bind_textures is
+/// not called).
+priv fn gpu_model_build_legacy_impl(model: sang.assets.gltf.GlbModel, material: sang.core.render_api.GpuModelMaterial, require_uv: bool) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    let joint_count = model.skin_joints.len()
+    if joint_count == 0u64 { fail .NoSkin }
+    let vertex_count = model.mesh.vertex_count
+    // R6: MissingTexcoord refusal ONLY in the textured build.
+    if require_uv && model.mesh.material.base_color_texture != sang.assets.gltf.GLB_TEXTURE_NONE && model.mesh.uvs.len() == 0u64 {
+        fail .MissingTexcoord { material: 0u64 }
+    }
+    let vertices: Vec<sang.core.render_api.GpuSkinVertex> = Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(vertex_count)
+    for i in 0..vertex_count {
+        // REAL UVs only in the textured build; zero in the
+        // historical build (exact pre-R6 behavior, bit-identical vertices).
+        let uv = if require_uv { prim_uv_at(model.mesh.uvs.view_of(), i) } else { math.Vec2.ZERO }
+        vertices.push(gpu_pack_skin_vertex(
+            model.mesh.positions[i],
+            model.mesh.normals[i],
+            uv,
+            model.mesh.joints[i * 4u64],
+            model.mesh.joints[i * 4u64 + 1u64],
+            model.mesh.joints[i * 4u64 + 2u64],
+            model.mesh.joints[i * 4u64 + 3u64],
+            model.mesh.weights[i * 4u64],
+            model.mesh.weights[i * 4u64 + 1u64],
+            model.mesh.weights[i * 4u64 + 2u64],
+            model.mesh.weights[i * 4u64 + 3u64],
+            0u32,
+            joint_count,
+            i,
+        )?)
+    }
+    let indices: Vec<u32> = Vec.with_capacity<u32>(model.mesh.indices.len())
+    // Rebasing to zero: base = 0, order preserved (Fox: sequential).
+    gpu_append_indices(mut indices, model.mesh.indices.view_of(), 0u32, vertex_count)?
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = Vec.with_capacity<sang.core.render_api.GpuModelMaterial>(1u64)
+    materials.push(material)
+    let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(1u64)
+    mat_gltf_textures.push(gltf_texture_key(model.mesh.material))
+    let mat_gltf_normal_textures: Vec<u64> = Vec.with_capacity<u64>(1u64)
+    mat_gltf_normal_textures.push(gltf_normal_texture_key(model.mesh.material))
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(1u64)
+    mat_normal_scales.push(model.mesh.material.normal_scale)
+    let data = gpu_model_data(vertices, indices, materials, joint_count, 1u64, mat_gltf_textures)
+    data.mat_gltf_normal_textures = mat_gltf_normal_textures
+    data.mat_normal_scales = mat_normal_scales
+    // Normal-maps reading increment: same policy as the rigged builder —
+    // the model-level stream exists only when the mesh carries a full
+    // tangent stream (read or computed only when the material has a
+    // normalTexture); empty otherwise, zero cost for unmapped models.
+    if vertex_count > 0u64 && model.mesh.tangents.len() == vertex_count {
+        data.tangents = model.mesh.tangents.clone()
+    }
+    data
+}
+
+/// HISTORICAL legacy builder with explicit material — pre-R6 behavior
+/// EXACT: zero UVs, no MissingTexcoord refusal (accepts everything that pre-R6
+/// accepted). Used by gpu_model_build_legacy and by paths without
+/// --textures (lineup, HDR demos): unchanged rendering, bit-identical vertices.
+pub fn gpu_model_build_legacy_with(model: sang.assets.gltf.GlbModel, material: sang.core.render_api.GpuModelMaterial) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    gpu_model_build_legacy_impl(model, material, false)?
+}
+
+/// R6: TEXTURED RENDER material of a legacy GlbModel — the glTF factors
+/// parsed ARE used as is (baseColorFactor included, typically
+/// white [1,1,1,1] for goblin/giant/CesiumMan): the albedo comes from the
+/// sampled TEXTURE, multiplied by this factor in the shader
+/// (unlike gpu_legacy_material_for which substitutes the blue-grey
+/// of the path WITHOUT textures). To hand to gpu_model_build_legacy_with.
+pub fn gpu_legacy_material_textured(model: sang.assets.gltf.GlbModel) -> sang.core.render_api.GpuModelMaterial {
+    gpu_model_material_from_glb(model.mesh.material)
+}
+
+/// R6: explicit TEXTURED legacy builder — parsed glTF material (factors
+/// real) instead of the blue-grey default, REAL UVs packed, refusal
+/// .MissingTexcoord (43) if the material references a texture without
+/// TEXCOORD_0. Texture resolution (bytes → GPU upload → slots) is
+/// then done by glb_resolve_base_color + gpu_upload_texture +
+/// gpu_model_bind_textures. This is the ONLY legacy build that will sample
+/// a texture for real (viewer flag --textures).
+pub fn gpu_model_build_legacy_textured(model: sang.assets.gltf.GlbModel) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    gpu_model_build_legacy_impl(model, gpu_legacy_material_textured(model), true)?
+}
+
+/// R6: associates GPU textures to the model slots (PURE, testable without
+/// GPU). `tex_ids[i]` = GPU id of the glTF texture of index i (0 = invalid —
+/// error if referenced). For each deduplicated material:
+///   - mat_gltf_textures[m] == 0        → mat_slots[m] = GPU_TEX_SLOT_NONE
+///                                        (factor only, NO sampling);
+///   - otherwise g = mat_gltf_textures[m]-1 → assigned slot (reuses the slot
+///     of an already mapped texture), id read in tex_ids[g] (0 → IndexOutOfRange
+///     explicit); beyond GPU_TEX_MAX_SLOTS
+///                                        textures distinctes → TooManyModelTextures.
+/// Returns the GpuModelData with mat_slots, mat_normal_slots, mat_normal_scales and slot_textures filled (scales keep the builder values, 1.0 past the builder list).
+pub fn gpu_model_bind_textures(move data: GpuModelData, tex_ids: [u64]) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    let mat_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
+    let slot_textures: Vec<u64> = Vec.with_capacity<u64>(GPU_TEX_MAX_SLOTS)
+    for m in 0..data.mat_gltf_textures.len() {
+        let key = data.mat_gltf_textures[m]
+        if key == 0u64 {
+            mat_slots.push(GPU_TEX_SLOT_NONE)
+            continue
+        }
+        let g = key - 1u64
+        if g >= tex_ids.len() { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
+        let id = tex_ids[g]
+        if id == 0u64 { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
+        // Reuses the slot if this texture is already mapped there.
+        let slot = 0u64
+        let found = for s in 0..slot_textures.len() {
+            if slot_textures[s] == id {
+                slot = s
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
+                fail .TooManyModelTextures { count: slot_textures.len() + 1u64, max: GPU_TEX_MAX_SLOTS }
+            }
+            slot = slot_textures.len()
+            slot_textures.push(id)
+        }
+        mat_slots.push(slot.to_u32())
+    }
+    // 2c: normal maps share the same slot pool and dedup policy as the base
+    // color — a material without normalTexture gets GPU_TEX_SLOT_NONE (no
+    // sampling, pixel-identical path).
+    let mat_normal_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(data.mat_gltf_textures.len())
+    for m in 0..data.mat_gltf_textures.len() {
+        let nkey = if m < data.mat_gltf_normal_textures.len() { data.mat_gltf_normal_textures[m] } else { 0u64 }
+        if nkey == 0u64 {
+            mat_normal_slots.push(GPU_TEX_SLOT_NONE)
+            mat_normal_scales.push(if m < data.mat_normal_scales.len() { data.mat_normal_scales[m] } else { 1.0f32 })
+            continue
+        }
+        let g = nkey - 1u64
+        if g >= tex_ids.len() { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
+        let id = tex_ids[g]
+        if id == 0u64 { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
+        let slot = 0u64
+        let found = for s in 0..slot_textures.len() {
+            if slot_textures[s] == id {
+                slot = s
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
+                fail .TooManyModelTextures { count: slot_textures.len() + 1u64, max: GPU_TEX_MAX_SLOTS }
+            }
+            slot = slot_textures.len()
+            slot_textures.push(id)
+        }
+        mat_normal_slots.push(slot.to_u32())
+        mat_normal_scales.push(if m < data.mat_normal_scales.len() { data.mat_normal_scales[m] } else { 1.0f32 })
+    }
+    data.mat_slots = mat_slots
+    data.mat_normal_slots = mat_normal_slots
+    data.mat_normal_scales = mat_normal_scales
+    data.slot_textures = slot_textures
+    data
+}
+
+// ---------------------------------------------------------------------------
+// Typed wrappers above the GpuHost FFI service (sang_gpu_* symbols).
+// ---------------------------------------------------------------------------
+
+/// Builds a PERSISTENT and INSTANCABLE static model from a scene
+/// GlbStaticScene: no skin, no joint (joint_count = 0), zero weights,
+/// real UVs, indices rebased in order and materials deduplicated by value.
+/// Pure (testable without GPU); rejects an empty scene (.NoMesh) or a
+/// primitive whose lengths do not match.
+pub fn gpu_model_build_static(scene: sang.assets.gltf.GlbStaticScene) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    if scene.primitives.len() == 0u64 || scene.vertex_count == 0u64 { fail .NoMesh }
+    let vertices: Vec<sang.core.render_api.GpuSkinVertex> = Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(scene.vertex_count)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(scene.triangle_count * 3u64)
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = Vec.with_capacity<sang.core.render_api.GpuModelMaterial>(scene.primitives.len())
+    let mat_glb: Vec<sang.assets.gltf.GlbMaterial> = Vec.with_capacity<sang.assets.gltf.GlbMaterial>(scene.primitives.len())
+    let mat_gltf_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_gltf_normal_textures: Vec<u64> = Vec.with_capacity<u64>(scene.primitives.len())
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(scene.primitives.len())
+    // 2c: model-level tangent stream, same policy as the rigged builder.
+    let any_tangents = false
+    for pi in 0..scene.primitives.len() {
+        if scene.primitives[pi].vertex_count > 0u64 && scene.primitives[pi].tangents.len() == scene.primitives[pi].vertex_count {
+            any_tangents = true
+        }
+    }
+    let model_tangents: Vec<math.Vec4> = Vec.with_capacity(scene.vertex_count)
+    for prim in scene.primitives {
+        if prim.positions.len() != prim.vertex_count || prim.normals.len() != prim.vertex_count {
+            fail .BadVertexIndex { vertex: prim.vertex_count, count: prim.positions.len() }
+        }
+        let mat_ix = 0u64
+        let found = for k in 0..materials.len() {
+            if gpu_mat_key_eq(mat_glb[k], prim.material) {
+                mat_ix = k
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            mat_ix = materials.len()
+            materials.push(gpu_model_material_from_glb(prim.material))
+            mat_glb.push(sang.assets.gltf.GlbMaterial {
+                name: prim.material.name.clone(),
+                base_color: prim.material.base_color,
+                emissive: prim.material.emissive,
+                metallic: prim.material.metallic,
+                roughness: prim.material.roughness,
+                double_sided: prim.material.double_sided,
+                base_color_texture: prim.material.base_color_texture,
+                base_color_texcoord: prim.material.base_color_texcoord,
+                normal_texture: prim.material.normal_texture,
+                normal_texcoord: prim.material.normal_texcoord,
+                normal_scale: prim.material.normal_scale,
+            })
+            mat_gltf_textures.push(gltf_texture_key(prim.material))
+            mat_gltf_normal_textures.push(gltf_normal_texture_key(prim.material))
+            mat_normal_scales.push(prim.material.normal_scale)
+        }
+        let base = vertices.len().to_u32()
+        for i in 0..prim.vertex_count {
+            let uv = prim_uv_at(prim.uvs.view_of(), i)
+            // Zero weights: the shader renders the bind position/normal as
+            // is (no palette read, joint_count == 0).
+            vertices.push(gpu_pack_skin_vertex(
+                prim.positions[i], prim.normals[i], uv,
+                0u32, 0u32, 0u32, 0u32,
+                0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                mat_ix.to_u32(), 0u64, i,
+            )?)
+        }
+        gpu_append_indices(mut indices, prim.indices.view_of(), base, prim.vertex_count)?
+        if any_tangents {
+            if prim.tangents.len() == prim.vertex_count {
+                let ti = 0u64
+                while ti < prim.tangents.len() {
+                    model_tangents.push(prim.tangents[ti])
+                    ti += 1u64
+                }
+            } else {
+                let ti = 0u64
+                while ti < prim.vertex_count {
+                    model_tangents.push(sang.assets.textures.tangent_fallback_for_normal(prim.normals[ti]))
+                    ti += 1u64
+                }
+            }
+        }
+    }
+    let data = gpu_model_data(vertices, indices, materials, 0u64, scene.primitives.len(), mat_gltf_textures)
+    data.tangents = model_tangents
+    data.mat_gltf_normal_textures = mat_gltf_normal_textures
+    data.mat_normal_scales = mat_normal_scales
+    data
+}
+
+/// UNIQUE upload of a persistent static model (to free with
+/// gpu_free_model). Returns a generational id or 0 if data is not static
+/// (joint_count != 0) or on GPU error.
+pub fn gpu_upload_static_model(data: GpuModelData) -> u64 needs { sang.core.render_api.GpuHost } {
+    if data.joint_count != 0 { return 0 }
+    let id = gpu_model_add(data, true)
+    if id != 0 { let _ = gpu_model_set_surface(id, true) }
+    id
+}
+
+/// Submits an instance of a static model (model transform + tint,
+/// NO joint palette uploaded). Requires gpu_begin_frame() per frame.
+pub fn gpu_submit_static_instance(model_id: u64, model: math.Mat4, tint: ui.Color) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_instance_add(model_id, model, tint, .None, [])
+}
+
+/// Submits a static instance with per-instance effects (R12): fx = 12
+/// flottants (mode, cut_y, band_w, grid_freq, dark_mix, scan rgb, edge rgb, pad).
+/// mode 0 = no effect; mode 1 = reconstruction (height cut + band
+/// + grid of edges, without transparency). Requires gpu_begin_frame() per frame.
+pub fn gpu_submit_static_instance_fx(model_id: u64, model: math.Mat4, tint: ui.Color, fx: Vec<f32>) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_instance_add(model_id, model, tint, .None, fx.view_of())
+}
+
+/// Batch variant of gpu_submit_static_instance: ONE host call for the whole
+/// batch (one instance push, one use update). Returns how many instances
+/// were accepted — compare with models.len(); gpu_last_error() says why
+/// fewer were accepted (per-model cap reached).
+pub fn gpu_submit_static_instances(model_id: u64, models: [math.Mat4], tints: [ui.Color]) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_instance_add_batch_static(model_id, models, tints)
+}
+
+/// Batch variant of gpu_submit_instance: palettes holds the flat joint
+/// matrices of every instance, models.len() * joint_count long, in instance
+/// order. ONE palette push and ONE instance push for the whole batch.
+/// Returns how many instances were accepted.
+pub fn gpu_submit_instances(model_id: u64, models: [math.Mat4], tints: [ui.Color], palettes: [math.Mat4]) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_instance_add_batch_skinned(model_id, models, tints, palettes)
+}
+
+/// UNIQUE upload of a GPU model (bind vertices + indices + materials +
+/// R6: texture slots). Returns the GENERATIONAL model_id
+/// ((generation << 16) | (slot + 1)) — an old id is refused after free +
+/// re-upload of the same slot — or 0 on error (see gpu_last_error: 6 = no more
+/// slot, 2 = invalid argument, 1 = capacity, 14 = texture slots
+/// invalid). GPU buffers are created at the first draw or by
+/// gpu_model_materialize, and never re-uploaded per frame. Without slots (empty mat_slots): behavior
+/// strictly identical to pre-R6.
+pub fn gpu_upload_model(data: GpuModelData) -> u64 needs { sang.core.render_api.GpuHost } { gpu_model_add(data, false) }
+
+/// Frees a model (CPU copies + GPU buffers). Returns false if model_id unknown.
+pub fn gpu_free_model(model_id: u64) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(model_id) else { return gpu_refuse(GPU_ERR_BAD_MODEL) }
+    gpu_model_drop(gpu_id_slot(model_id), m)
+    true
+}
+
+/// Submits a skinned instance of the current frame: model transform
+/// (applied AFTER skinning — use model_matrix(ModelTransform)),
+/// tint (multiplied component by component in the shader), and palette of
+/// joints OF THIS instance (typically pose.joint_palette of
+/// glb_rigged_scene_pose_clip_at — instances at different animation times
+/// have different palettes, palette_base in the instance).
+/// Requires gpu_begin_frame() per frame on the R2 path. Returns false on error
+/// (9 = palette size != model joint_count, 8 = instance budget or
+/// palette exceeded).
+pub fn gpu_submit_instance(model_id: u64, model: math.Mat4, tint: ui.Color, palette: [math.Mat4]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_instance_add(model_id, model, tint, .Some(palette), [])
+}
+
+/// Submits a skinned instance with per-instance effects (XRAY): same
+/// arguments as gpu_submit_instance + fx = 12 floats copied into
+/// the instance. Mode 7 = masked silhouette (xray pass with inverted depth):
+/// fx[1] = opacity (0..1), fx[2] = grid density (1.0 = normal,
+/// > 1 = denser, elites/boss). See gpu_xray_fx to build the block.
+pub fn gpu_submit_instance_fx(model_id: u64, model: math.Mat4, tint: ui.Color, palette: [math.Mat4], fx: Vec<f32>) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_instance_add(model_id, model, tint, .Some(palette), fx.view_of())
+}
+
+/// Builds the 12 fx floats of a masked silhouette (mode 7):
+/// opacity clamped 0..1 and grid density (min 0.05), rest at zero.
+pub fn gpu_xray_fx(opacity: f32, density: f32) -> Vec<f32> {
+    let fx: Vec<f32> = Vec.with_capacity<f32>(12u64)
+    fx.push(7.0f32)
+    fx.push(std.f32.clamp(opacity, 0.0f32, 1.0f32))
+    fx.push(std.f32.max(density, 0.05f32))
+    while fx.len() < 12u64 { fx.push(0.0f32) }
+    fx
+}
+
+/// Shows the ground decals flagged `reveal` through the fixed scenery that
+/// hides them, as an even tint at half strength (off by default).
+pub fn gpu_fx_xray_set(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_fx_settings()
+    s.xray = if on { 1 } else { 0 }
+    gpu_put_fx_settings(s)
+}
+
+/// Enables/disables the masked silhouette pass (fx mode 7).
+pub fn gpu_xray_set_enabled(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.xray = if on { 1 } else { 0 }
+    gpu_put_session(s)
+}
+
+/// Global parameters of the xray pass: rgb color of the frame, no
+/// screen-pixel grid, scan speed (cycles/s), intensity of the
+/// contour (Fresnel) and current time (s) for the scan animation.
+pub fn gpu_xray_set_params(color: math.Vec3, grid_pitch_px: f32, scan_speed: f32, contour: f32, time: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.xray_color = [color.x, color.y, color.z]
+    s.xray_params = [grid_pitch_px, scan_speed, contour, time]
+    gpu_put_session(s)
+}
+
+/// Counters of the last submitted frame + static cumulative. For the proof of
+/// batching: draws == 1 per model type for N instances, and bytes_frame
+/// contains ONLY uniforms + instances + palettes (not the vertices).
+pub fn gpu_draw_stats() -> GpuDrawStats needs { sang.core.render_api.GpuHost } {
+    let s = gpu_stats()
+    let models = 0u64
+    for m in gpu_models() { models += m.used.to_u64() }
+    GpuDrawStats {
+        draws: s.draws,
+        instances: s.instances,
+        indices: s.indices,
+        bytes_frame: s.bytes_frame,
+        bytes_static: s.bytes_static,
+        models,
+        frames_rendered: s.frames,
+    }
+}
+
+/// Turns view culling on or off (default: on). Instances of uploaded models
+/// whose bounds lie outside the camera are skipped in the color passes, and
+/// those outside the shadow camera are skipped in the shadow map. The bounds
+/// are conservative, so the image is the same either way: turn it off only to
+/// measure or debug. The merged geometry of `gpu_submit_mesh` is not culled.
+pub fn gpu_cull_set_enabled(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.cull = if on { 1 } else { 0 }
+    gpu_put_scene(s)
+}
+
+/// Instance counts of the last rendered frame.
+@derive(Copy)
+pub struct GpuCullStats {
+    /// Instances submitted by the caller.
+    pub submitted: u64
+    /// Instances kept for the camera passes.
+    pub camera: u64
+    /// Instances kept for the shadow map (0 when shadows are off).
+    pub shadow: u64
+}
+
+pub fn gpu_cull_stats() -> GpuCullStats needs { sang.core.render_api.GpuHost } {
+    let s = gpu_stats()
+    GpuCullStats { submitted: s.cull_submitted, camera: s.cull_camera, shadow: s.cull_shadow }
+}
+
+/// Number of GPU pipelines created since attach (C host counter):
+/// used by tests that verify no pipeline is created on first use.
+pub fn gpu_pipelines_created() -> u64 needs { sang.core.render_api.GpuHost } { gpu_stats().pipelines }
+
+/// Info of a model: (vertices, indices, materials, joints, gpu_ready,
+/// instances of the current frame). Empty option if model_id unknown.
+/// R11: drives the glow of ONE material of an R2 model (skinned or static).
+/// emissive replaces the 4 linear emissive components of the material;
+/// mode = GPU_GLOW_STEADY/BREATHE/FLOW/OVERDRIVE (the modulation is evaluated
+/// in the shader from the global visual clock); phase (radians)
+/// shifts the modulation per material/piece. The update is applied to the
+/// CPU copy and, if the model is already uploaded on GPU, written into its buffer
+/// materials (no allocation per frame). Returns false + last_error=2 (BAD_ARG)
+/// if model/index unknown, nonfinite/negative component, mode > 3 or phase
+/// nonfinite. An absent material is handled on the caller side (do not call).
+pub fn gpu_model_set_material_glow(model_id: u64, material_index: u64, emissive: math.Vec4, mode: u32, phase: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(model_id) else { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if material_index >= m.material_count || mode > GPU_GLOW_OVERDRIVE || !std.f32.is_finite(phase)
+        || !gpu_positive([emissive.x, emissive.y, emissive.z, emissive.w]) {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    let size = std.mem.size_of<sang.core.render_api.GpuModelMaterial>()
+    let one: [sang.core.render_api.GpuModelMaterial; 1] = [gpu_model_material_none()]
+    let _ = sang.core.render_api.GpuHost.read_model_materials(m.a_materials, size, material_index, mut one)
+    let turn = std.f64.rem_euclid(phase.to_f64(), 6.283185307179586)
+    let mat = sang.core.render_api.GpuModelMaterial {
+        emissive,
+        flags: (one[0].flags & ~6u32) | (mode << 1),
+        pad: std.f64.floor(turn * 1000.0 + 0.5).to_u32(),
+        ..one[0]
+    }
+    let _ = sang.core.render_api.GpuHost.write_model_material(m.a_materials, size, material_index, mat, 1)
+    if m.materials != 0 { sang.core.render_api.GpuHost.upload_model_material(m.materials, material_index * size, size, mat, 1) }
+    true
+}
+
+/// R11: visual clock (seconds) used by the BREATHE/FLOW/
+/// OVERDRIVE modes of R2 materials. Purely rendering: affects neither the simulation nor
+/// the frame counters; persistent between frames like the materials.
+pub fn gpu_set_visual_time(t: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.frame.params[2] = if std.f32.is_finite(t) { std.f64.rem_euclid(t.to_f64(), 3600.0).to_f32() } else { 0.0 }
+    gpu_put_scene(s)
+}
+
+pub fn gpu_model_info(model_id: u64) -> Option<(u64, u64, u64, u64, u64, u64)> needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else {
+        gpu_set_error(GPU_ERR_BAD_MODEL)
+        return .None
+    }
+    let ready: u64 = if m.vertices != 0 { 1 } else { 0 }
+    let drawn = gpu_model_use(gpu_id_slot(model_id)) & GPU_USE_COUNT
+    .Some((m.vertex_count, m.index_count, m.material_count, m.joint_count, ready, drawn.to_u64()))
+}
+
+// ---------------------------------------------------------------------------
+// Debug / proofs (layout without GPU, skinned readback with GPU)
+// ---------------------------------------------------------------------------
+
+/// Reads back the 24 u32 words of the stored bind vertex of index `i` of a model
+/// (96 octets) : position[3], pad0, normal[3], pad1, uv[2], pad2[2], joints[4],
+/// weights[4], mat_pad[4]. WITHOUT GPU (CPU copy) — proves the layout
+/// Blood ↔ C ↔ WGSL byte by byte. Empty vec if out of range.
+pub fn gpu_debug_read_skin_vertex(model_id: u64, i: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    if i >= m.vertex_count { return [] }
+    let one = Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(1)
+    one.push(gpu_skin_vertex_none())
+    let _ = sang.core.render_api.GpuHost.read_skin_vertices(m.a_vertices, std.mem.size_of<sang.core.render_api.GpuSkinVertex>(), i, mut one.slice_mut(0, 1))
+    let p = one[0].position
+    let n = one[0].normal
+    let out = gpu_words([p.x, p.y, p.z, one[0].pad0, n.x, n.y, n.z, one[0].pad1, one[0].uv.x, one[0].uv.y, one[0].pad2.x, one[0].pad2.y])
+    let j = one[0].joints
+    for k in [j.x, j.y, j.z, j.w] { out.push(k.to_u64()) }
+    gpu_push_vec4(mut out, one[0].weights)
+    let mat = one[0].mat_pad
+    for k in [mat.x, mat.y, mat.z, mat.w] { out.push(k.to_u64()) }
+    out
+}
+
+/// Reads back the stored tangent frame (xyzw) of vertex `i` of a model:
+/// proves the separate stream Blood <-> C <-> WGSL. Empty vec when the model
+/// has no stream or `i` is out of range.
+pub fn gpu_debug_read_tangent(model_id: u64, i: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    if m.a_tangents == 0u32 || i >= m.vertex_count { return [] }
+    let one = Vec.with_capacity<math.Vec4>(1)
+    one.push(math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    let got = sang.core.render_api.GpuHost.read_vec4(m.a_tangents, std.mem.size_of<math.Vec4>(), i, mut one.slice_mut(0, 1))
+    if got == 0u64 { return [] }
+    let out: Vec<u64> = []
+    gpu_push_vec4(mut out, one[0])
+    out
+}
+
+/// Reads back the per-material normal params of a model (4 u32 per material:
+/// slot, scale bits, 0, 0) — proves the 2c storage without GPU. Empty vec
+/// when the model samples no normal map.
+pub fn gpu_debug_read_normal_params(model_id: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    let words = gpu_read_all_u32(m.a_normals)
+    let out: Vec<u64> = []
+    for w in words { out.push(w.to_u64()) }
+    out
+}
+
+/// Reads back the 12 u32 words of the stored material of index `i` of a model (48 bytes):
+/// base_color[4], emissive[4], metallic, roughness, flags, pad.
+pub fn gpu_debug_read_model_material(model_id: u64, i: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return [] }
+    let mats = gpu_model_materials(m)
+    if i >= mats.len() { return [] }
+    let mat = mats[i]
+    let out: Vec<u64> = []
+    gpu_push_vec4(mut out, mat.base_color)
+    gpu_push_vec4(mut out, mat.emissive)
+    gpu_push_words(mut out, [mat.metallic, mat.roughness])
+    out.push(mat.flags.to_u64())
+    out.push(mat.pad.to_u64())
+    out
+}
+
+/// Stored index of index `i` of a model (u64 max if out of range) — proves the
+/// rebasing of the indices in the merged buffer.
+pub fn gpu_debug_read_model_index(model_id: u64, i: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return 0xFFFFFFFFFFFFFFFF }
+    gpu_array_index(m.a_indices, i)
+}
+

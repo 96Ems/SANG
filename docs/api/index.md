@@ -20,6 +20,7 @@ table (for example `sang.collision` in `sang/collision/`).
 | Core render API (package `sang.core.render_api`) | [render-api.md](render-api.md) | Pure GPU contracts: GpuHost service, descriptors, GpuCommands, layout structs and GPU constants; `caps: []`, no FFI |
 | Platform GPU (package `sang.platform.gpu`) | [render-api.md](render-api.md) | wgpu-native RHI `gpu_rhi.c`, extern `GpuHostC` and layer `GpuHostLive` implementing `GpuHost` |
 | Platform window (package `sang.platform.window`) | [render-api.md](render-api.md) | Window pre-pass hook C files `gpu_window_*.c/.h` and `WINDOW_PREPASS_ABI` |
+| Render package (package `sang.render`) | [render.md](render.md) | Pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, ModelTransform, WGSL shaders; caps [], no FFI; host GPU tests stay in sang |
 | Assets audio (package `sang.assets.audio`) | [audio.md](audio.md) | AudioClip, AUDIO_SAMPLE_RATE, WAV decoding, Ogg Vorbis wrapper over the OggHost contract |
 | Audio core/procedural/spatial (packages `sang.audio.core`, `sang.audio.procedural`, `sang.audio.spatial`) | [audio.md](audio.md) | Pure mixer, offline engine, reverb, synthesis and WAV encoding, spatial occlusion |
 | Audio host (package `sang.platform.audio`) | [audio.md](audio.md) | FFI C host ALSA/WASAPI/null, Ogg decoder, layers AudioHostLive and OggHostLive |

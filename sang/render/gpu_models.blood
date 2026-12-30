@@ -1,0 +1,485 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_models — tables of uploaded models and textures, submitted instances.
+//
+// Nothing here touches the GPU: gpu_geometry.blood and gpu_textures.blood create
+// the GPU side on first use, directly or through gpu_model_materialize.
+// ============================================================================
+
+// Ids given to the caller: slot + 1 in the low 16 bits, generation above, so a
+// freed id never reaches the next owner of its slot.
+
+pub fn gpu_id(slot: u64, generation: u32) -> u64 { generation.to_u64() << 16 | (slot + 1) }
+
+/// Slot of an id; out of range for an id that holds none.
+pub fn gpu_id_slot(id: u64) -> u64 { (id & 0xFFFF).wrapping_sub(1) }
+
+pub fn gpu_next_generation(generation: u32) -> u32 { if generation == 0xFFFFFFFF { 1 } else { generation + 1 } }
+
+// --- Models -----------------------------------------------------------------------
+
+fn gpu_models() -> Vec<sang.core.render_api.GpuModel> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(GPU_A_MODELS)
+    let out = Vec.filled(count, sang.core.render_api.GpuModel {})
+    let _ = sang.core.render_api.GpuHost.read_models(GPU_A_MODELS, std.mem.size_of<sang.core.render_api.GpuModel>(), 0, mut out.slice_mut(0, count))
+    out
+}
+
+fn gpu_model_of(id: u64) -> Option<sang.core.render_api.GpuModel> needs { sang.core.render_api.GpuHost } {
+    let m = sang.core.render_api.GpuModel {}
+    let found = sang.core.render_api.GpuHost.read_model(GPU_A_MODELS, std.mem.size_of<sang.core.render_api.GpuModel>(), gpu_id_slot(id), mut m, 1)
+    if found == 0 || m.used == 0 || m.generation.to_u64() != id >> 16 { .None } else { .Some(m) }
+}
+
+fn gpu_put_model(slot: u64, m: sang.core.render_api.GpuModel) needs { sang.core.render_api.GpuHost } {
+    let size = std.mem.size_of<sang.core.render_api.GpuModel>()
+    let _ = if slot == sang.core.render_api.GpuHost.array_count(GPU_A_MODELS) {
+        sang.core.render_api.GpuHost.push_model(GPU_A_MODELS, size, m, 1)
+    } else {
+        sang.core.render_api.GpuHost.write_model(GPU_A_MODELS, size, slot, m, 1)
+    }
+}
+
+fn gpu_model_materials(m: sang.core.render_api.GpuModel) -> Vec<sang.core.render_api.GpuModelMaterial> needs { sang.core.render_api.GpuHost } {
+    let out = Vec.filled(m.material_count, gpu_model_material_none())
+    let _ = sang.core.render_api.GpuHost.read_model_materials(m.a_materials, std.mem.size_of<sang.core.render_api.GpuModelMaterial>(), 0, mut out.slice_mut(0, m.material_count))
+    out
+}
+
+pub fn gpu_model_material_none() -> sang.core.render_api.GpuModelMaterial {
+    sang.core.render_api.GpuModelMaterial { base_color: math.Vec4.ZERO, emissive: math.Vec4.ZERO, metallic: 0.0, roughness: 0.0, flags: 0, pad: 0 }
+}
+
+fn gpu_u32x4_zero() -> sang.core.render_api.GpuU32x4 { sang.core.render_api.GpuU32x4 { x: 0, y: 0, z: 0, w: 0 } }
+
+pub fn gpu_skin_vertex_none() -> sang.core.render_api.GpuSkinVertex {
+    sang.core.render_api.GpuSkinVertex {
+        position: math.Vec3.ZERO, pad0: 0.0, normal: math.Vec3.ZERO, pad1: 0.0, uv: math.Vec2.ZERO, pad2: math.Vec2.ZERO,
+        joints: gpu_u32x4_zero(), weights: math.Vec4.ZERO, mat_pad: gpu_u32x4_zero(),
+    }
+}
+
+/// Texture slots of a material table: each slot names a listed texture, each
+/// texture exists.
+fn gpu_slots_valid(mat_slots: [u32], slot_textures: [u64]) -> bool needs { sang.core.render_api.GpuHost } {
+    if slot_textures.len() > GPU_TEX_MAX_SLOTS { return false }
+    for s in mat_slots { if s != GPU_TEX_SLOT_NONE && s.to_u64() >= slot_textures.len() { return false } }
+    for id in slot_textures { if gpu_texture_of(id).is_none() { return false } }
+    true
+}
+
+priv fn model_valid(data: GpuModelData, rigid: bool) -> bool {
+    let vertices = data.vertices.len()
+    let indices = data.indices.len()
+    let materials = data.materials.len()
+    if vertices == 0 || indices == 0 || materials == 0 || indices % 3 != 0 { return false }
+    if vertices > GPU_MAX_VERTICES || indices > GPU_MAX_INDICES || materials > GPU_MAX_MATERIALS || data.joint_count > GPU_MAX_PALETTE { return false }
+    if rigid != (data.joint_count == 0) { return false }
+    if data.tangents.len() != 0u64 && data.tangents.len() != vertices { return false }
+    if data.mat_normal_slots.len() != 0u64 && (data.mat_normal_slots.len() != materials || data.mat_normal_scales.len() != materials) { return false }
+    for i in data.indices { if i.to_u64() >= vertices { return false } }
+    for v in data.vertices {
+        let j = v.joints
+        let w = v.weights
+        for (joint, weight) in [(j.x, w.x), (j.y, w.y), (j.z, w.z), (j.w, w.w)] {
+            if weight > 0.0 && joint.to_u64() >= data.joint_count { return false }
+        }
+    }
+    true
+}
+
+/// Stores a model and returns its id, 0 on error.
+fn gpu_model_add(data: GpuModelData, rigid: bool) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if !model_valid(data, rigid) { gpu_set_error(GPU_ERR_BAD_ARG); return 0 }
+    let has_textures = data.mat_slots.len() != 0 || data.slot_textures.len() != 0
+    if has_textures && (data.mat_slots.len() != data.materials.len() || !gpu_slots_valid(data.mat_slots.view_of(), data.slot_textures.view_of())) {
+        gpu_set_error(GPU_ERR_TEX_SLOTS)
+        return 0
+    }
+    let table = gpu_models()
+    let slot = 0u64
+    while slot < table.len() && table[slot].used != 0 { slot += 1 }
+    if slot == GPU_MAX_MODELS { gpu_set_error(GPU_ERR_MODEL_SLOTS); return 0 }
+    let rest = sang.core.render_api.GpuBounds {}
+    let joints = Vec.filled(data.joint_count, sang.core.render_api.GpuBounds {})
+    gpu_model_bounds(data.vertices.view_of(), mut rest, mut joints.slice_mut(0, data.joint_count))
+    let m = sang.core.render_api.GpuModel {
+        used: 1,
+        generation: gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0 }),
+        rigid: if rigid { 1 } else { 0 },
+        has_textures: if has_textures { 1 } else { 0 },
+        joint_count: data.joint_count,
+        vertex_count: data.vertices.len(),
+        index_count: data.indices.len(),
+        material_count: data.materials.len(),
+        rest,
+        a_vertices: sang.core.render_api.GpuHost.array_new(),
+        a_indices: sang.core.render_api.GpuHost.array_new(),
+        a_materials: sang.core.render_api.GpuHost.array_new(),
+        a_joint_bounds: sang.core.render_api.GpuHost.array_new(),
+        a_slots: sang.core.render_api.GpuHost.array_new(),
+        a_textures: sang.core.render_api.GpuHost.array_new(),
+        a_tangents: sang.core.render_api.GpuHost.array_new(),
+        a_normals: sang.core.render_api.GpuHost.array_new(),
+    }
+    let tangents_stored = data.tangents.len() == 0u64
+        || sang.core.render_api.GpuHost.set_vec4(m.a_tangents, std.mem.size_of<math.Vec4>(), data.tangents.view_of()) == 1
+    // 2c: per-material normal params (slot, scale bits), stored only when at
+    // least one material samples a normal map (zero cost otherwise).
+    let normal_words: Vec<u32> = Vec.with_capacity<u32>(data.materials.len() * 4u64)
+    let any_normal = false
+    for mi in 0..data.materials.len() {
+        let slot = if data.mat_normal_slots.len() == 0u64 { GPU_TEX_SLOT_NONE } else { data.mat_normal_slots[mi] }
+        if slot != GPU_TEX_SLOT_NONE { any_normal = true }
+        let scale = if data.mat_normal_scales.len() == 0u64 { 1.0f32 } else { data.mat_normal_scales[mi] }
+        normal_words.push(slot)
+        normal_words.push(std.f32.to_bits(scale))
+        normal_words.push(0u32)
+        normal_words.push(0u32)
+    }
+    let normals_stored = !any_normal || sang.core.render_api.GpuHost.set_u32(m.a_normals, 4, normal_words.view_of()) == 1
+    let stored = sang.core.render_api.GpuHost.set_skin_vertices(m.a_vertices, std.mem.size_of<sang.core.render_api.GpuSkinVertex>(), data.vertices.view_of()) == 1
+        && sang.core.render_api.GpuHost.set_u32(m.a_indices, 4, data.indices.view_of()) == 1
+        && sang.core.render_api.GpuHost.set_model_materials(m.a_materials, std.mem.size_of<sang.core.render_api.GpuModelMaterial>(), data.materials.view_of()) == 1
+        && sang.core.render_api.GpuHost.set_bounds(m.a_joint_bounds, std.mem.size_of<sang.core.render_api.GpuBounds>(), joints.view_of()) == 1
+        && sang.core.render_api.GpuHost.set_u32(m.a_slots, 4, data.mat_slots.view_of()) == 1
+        && sang.core.render_api.GpuHost.set_u64(m.a_textures, 8, data.slot_textures.view_of()) == 1
+        && tangents_stored
+        && normals_stored
+    if !stored {
+        gpu_model_free_arrays(m)
+        gpu_set_error(GPU_ERR_CAPACITY)
+        return 0
+    }
+    gpu_put_model(slot, m)
+    gpu_id(slot, m.generation)
+}
+
+/// Bounds of a model's vertices (pure): the resource worker computes them
+/// off the main thread. Returns (rest bounds, per-joint bounds).
+pub fn gpu_model_compute_bounds(vertices: [sang.core.render_api.GpuSkinVertex], joint_count: u64) -> (sang.core.render_api.GpuBounds, Vec<sang.core.render_api.GpuBounds>) {
+    let rest = sang.core.render_api.GpuBounds {}
+    let joints = Vec.filled(joint_count, sang.core.render_api.GpuBounds {})
+    gpu_model_bounds(vertices, mut rest, mut joints.slice_mut(0u64, joint_count))
+    (rest, joints)
+}
+
+/// A model whose host arrays were filled incrementally (resource loader):
+/// gpu_model_register_staged publishes it in one call.
+pub struct GpuStagedModel {
+    pub rigid: bool
+    pub has_textures: bool
+    pub joint_count: u64
+    pub vertex_count: u64
+    pub index_count: u64
+    pub material_count: u64
+    pub rest: sang.core.render_api.GpuBounds
+    pub a_vertices: u32
+    pub a_indices: u32
+    pub a_materials: u32
+    pub a_joint_bounds: u32
+    pub a_slots: u32
+    pub a_textures: u32
+    /// Tangent stream array, 0 when the loader did not carry one.
+    pub a_tangents: u32 = 0
+    /// Per-material normal params (slot, scale bits, 0, 0), 0 when none.
+    pub a_normals: u32 = 0
+}
+
+/// Publishes a staged model: free slot, fresh generation, generational id
+/// (0 on error — see gpu_last_error). Static models get the persistent-
+/// surface flag like gpu_upload_static_model.
+pub fn gpu_model_register_staged(m: GpuStagedModel) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let table = gpu_models()
+    let slot = 0u64
+    while slot < table.len() && table[slot].used != 0u32 { slot += 1u64 }
+    if slot == GPU_MAX_MODELS { gpu_set_error(GPU_ERR_MODEL_SLOTS); return 0u64 }
+    let generation = gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0u32 })
+    gpu_put_model(slot, sang.core.render_api.GpuModel {
+        used: 1u32,
+        generation: generation,
+        rigid: if m.rigid { 1u32 } else { 0u32 },
+        has_textures: if m.has_textures { 1u32 } else { 0u32 },
+        joint_count: m.joint_count,
+        vertex_count: m.vertex_count,
+        index_count: m.index_count,
+        material_count: m.material_count,
+        rest: m.rest,
+        a_vertices: m.a_vertices,
+        a_indices: m.a_indices,
+        a_materials: m.a_materials,
+        a_joint_bounds: m.a_joint_bounds,
+        a_slots: m.a_slots,
+        a_textures: m.a_textures,
+        a_tangents: m.a_tangents,
+        a_normals: m.a_normals,
+    })
+    let id = gpu_id(slot, generation)
+    if m.rigid { let _ = gpu_model_set_surface(id, true) }
+    id
+}
+
+priv fn gpu_model_free_arrays(m: sang.core.render_api.GpuModel) needs { sang.core.render_api.GpuHost } {
+    for id in [m.a_vertices, m.a_indices, m.a_materials, m.a_joint_bounds, m.a_slots, m.a_textures, m.a_tangents, m.a_normals] { sang.core.render_api.GpuHost.array_free(id) }
+}
+
+/// Frees a slot, with the instances already submitted for it this frame.
+fn gpu_model_drop(slot: u64, m: sang.core.render_api.GpuModel) needs { sang.core.render_api.GpuHost } {
+    gpu_model_free_arrays(m)
+    for scope in [gpu_model_scope(slot), gpu_model_group_scope(slot), gpu_model_textures_scope(slot)] { sang.core.render_api.GpuHost.scope(scope) }
+    gpu_put_model(slot, sang.core.render_api.GpuModel { generation: m.generation })
+    if gpu_model_use(slot) == 0 { return }
+    gpu_set_model_use(slot, 0)
+    let all = gpu_read_instances()
+    sang.core.render_api.GpuHost.array_clear(GPU_A_INSTANCES)
+    for i in all {
+        if i.slot.to_u64() != slot { let _ = sang.core.render_api.GpuHost.push_instance(GPU_A_INSTANCES, std.mem.size_of<sang.core.render_api.GpuInstance>(), i, 1) }
+    }
+}
+
+fn gpu_free_all_models() needs { sang.core.render_api.GpuHost } {
+    let table = gpu_models()
+    for slot in 0..table.len() { if table[slot].used != 0 { gpu_model_drop(slot, table[slot]) } }
+}
+
+// --- Bounds -------------------------------------------------------------------------
+
+/// Boxes of the vertices each joint moves, and of those no joint moves. A skinned
+/// vertex is a weighted mean of its place under each joint, so the union of the
+/// transformed boxes always contains it.
+fn gpu_model_bounds(vertices: [sang.core.render_api.GpuSkinVertex], mut rest: sang.core.render_api.GpuBounds, mut joints: [sang.core.render_api.GpuBounds]) {
+    for v in vertices {
+        let p: [f32; 3] = [v.position.x, v.position.y, v.position.z]
+        let j = v.joints
+        let w = v.weights
+        let sum = 0.0f32
+        for (joint, weight) in [(j.x, w.x), (j.y, w.y), (j.z, w.z), (j.w, w.w)] {
+            if !(weight > 0.0) { continue }
+            sum += weight
+            joints[joint].add(p)
+        }
+        if !(sum > 0.000001) { rest.add(p) }
+    }
+}
+
+// --- Instances --------------------------------------------------------------------------
+
+/// Instances of a model this frame: the count, and a flag when one is an x-ray.
+const GPU_USE_COUNT: u32 = 0xFFFF
+const GPU_USE_XRAY: u32 = 0x10000
+
+fn gpu_model_use(slot: u64) -> u32 needs { sang.core.render_api.GpuHost } {
+    let word: [u32; 1] = [0]
+    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_MODEL_USE, 4, slot, mut word)
+    word[0]
+}
+
+fn gpu_set_model_use(slot: u64, use: u32) needs { sang.core.render_api.GpuHost } {
+    let word: [u32; 1] = [use]
+    if sang.core.render_api.GpuHost.write_u32(GPU_A_MODEL_USE, 4, slot, word) == 0 {
+        let none: [u32; 320] = [0u32; 320]
+        let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_MODEL_USE, 4, none)
+        let _ = sang.core.render_api.GpuHost.write_u32(GPU_A_MODEL_USE, 4, slot, word)
+    }
+}
+
+/// Submits one instance: with a palette for a skinned model, without for a rigid
+/// one. `fx` is empty or holds 12 values.
+fn gpu_instance_add(id: u64, model: math.Mat4, tint: ui.Color, palette: Option<[math.Mat4]>, fx: [f32]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if fx.len() != 0 && fx.len() != 12 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let .Some(m) = gpu_model_of(id) else { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let slot = gpu_id_slot(id)
+    let used = gpu_model_use(slot)
+    let item = sang.core.render_api.GpuInstance { model, tint: [tint.r, tint.g, tint.b, tint.a], slot: slot.to_u32() }
+    if palette is .Some(joints) {
+        if m.rigid != 0 || joints.len() != m.joint_count { return gpu_refuse(GPU_ERR_BAD_PALETTE) }
+        let base = sang.core.render_api.GpuHost.array_count(GPU_A_PALETTES)
+        if (used & GPU_USE_COUNT).to_u64() >= GPU_MAX_INSTANCES || base + joints.len() > GPU_MAX_PALETTE { return gpu_refuse(GPU_ERR_INSTANCE_CAP) }
+        if sang.core.render_api.GpuHost.push_mat4(GPU_A_PALETTES, std.mem.size_of<math.Mat4>(), joints) == 0 { return gpu_refuse(GPU_ERR_CAPACITY) }
+        item.palette_base = base.to_u32()
+    } else {
+        if m.rigid == 0 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+        if (used & GPU_USE_COUNT).to_u64() >= GPU_MAX_INSTANCES { return gpu_refuse(GPU_ERR_INSTANCE_CAP) }
+    }
+    for i in 0..fx.len() { item.fx[i] = fx[i] }
+    if sang.core.render_api.GpuHost.push_instance(GPU_A_INSTANCES, std.mem.size_of<sang.core.render_api.GpuInstance>(), item, 1) == 0 { return gpu_refuse(GPU_ERR_CAPACITY) }
+    let xray = m.rigid == 0 && item.fx[0] > 6.5 && item.fx[0] < 7.5
+    gpu_set_model_use(slot, (used + 1) | (if xray { GPU_USE_XRAY } else { 0 }))
+    true
+}
+
+fn gpu_refuse_count(code: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    let _ = gpu_refuse(code)
+    0u64
+}
+
+/// Batch variant of gpu_instance_add for static (rigid) models: one model
+/// lookup, one cap check, ONE instance push and ONE use update for the whole
+/// batch. Returns how many instances were accepted; when fewer than
+/// models.len() were accepted, gpu_last_error() says why (cap reached).
+fn gpu_instance_add_batch_static(id: u64, models: [math.Mat4], tints: [ui.Color]) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if models.len() == 0u64 || models.len() != tints.len() { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    let .Some(m) = gpu_model_of(id) else { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    if m.rigid == 0 { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    let slot = gpu_id_slot(id)
+    let used = gpu_model_use(slot)
+    let count = (used & GPU_USE_COUNT).to_u64()
+    if count >= GPU_MAX_INSTANCES { return gpu_refuse_count(GPU_ERR_INSTANCE_CAP) }
+    let room = GPU_MAX_INSTANCES - count
+    let n = if models.len() < room { models.len() } else { room }
+    let items: Vec<sang.core.render_api.GpuInstance> = Vec.with_capacity<sang.core.render_api.GpuInstance>(n)
+    let i = 0u64
+    while i < n {
+        let t = tints[i]
+        items.push(sang.core.render_api.GpuInstance { model: models[i], tint: [t.r, t.g, t.b, t.a], slot: slot.to_u32() })
+        i += 1u64
+    }
+    if sang.core.render_api.GpuHost.push_instances(GPU_A_INSTANCES, std.mem.size_of<sang.core.render_api.GpuInstance>(), items.view_of()) == 0u64 { return gpu_refuse_count(GPU_ERR_CAPACITY) }
+    gpu_set_model_use(slot, used + n.to_u32())
+    if n < models.len() { let _ = gpu_refuse(GPU_ERR_INSTANCE_CAP) }
+    n
+}
+
+/// Batch variant of gpu_instance_add for skinned models: palettes holds the
+/// flat joint matrices of every instance (models.len() * joint_count long,
+/// in instance order). ONE palette push, ONE instance push, ONE use update.
+fn gpu_instance_add_batch_skinned(id: u64, models: [math.Mat4], tints: [ui.Color], palettes: [math.Mat4]) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(m) = gpu_model_of(id) else { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    if m.rigid != 0 { return gpu_refuse_count(GPU_ERR_BAD_ARG) }
+    let jc = m.joint_count
+    if jc == 0u64 || models.len() == 0u64 || models.len() != tints.len() || palettes.len() != models.len() * jc { return gpu_refuse_count(GPU_ERR_BAD_PALETTE) }
+    let slot = gpu_id_slot(id)
+    let used = gpu_model_use(slot)
+    let count = (used & GPU_USE_COUNT).to_u64()
+    if count >= GPU_MAX_INSTANCES { return gpu_refuse_count(GPU_ERR_INSTANCE_CAP) }
+    let base = sang.core.render_api.GpuHost.array_count(GPU_A_PALETTES)
+    let room = GPU_MAX_INSTANCES - count
+    let n = models.len()
+    let by_palette = if base + n * jc > GPU_MAX_PALETTE { (GPU_MAX_PALETTE - base) / jc } else { n }
+    let accept = if n < room { n } else { room }
+    let accept2 = if accept < by_palette { accept } else { by_palette }
+    if accept2 == 0u64 { return gpu_refuse_count(GPU_ERR_INSTANCE_CAP) }
+    let pal: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(accept2 * jc)
+    let pi = 0u64
+    while pi < accept2 * jc {
+        pal.push(palettes[pi])
+        pi += 1u64
+    }
+    if sang.core.render_api.GpuHost.push_mat4(GPU_A_PALETTES, std.mem.size_of<math.Mat4>(), pal.view_of()) == 0u64 { return gpu_refuse_count(GPU_ERR_CAPACITY) }
+    let items: Vec<sang.core.render_api.GpuInstance> = Vec.with_capacity<sang.core.render_api.GpuInstance>(accept2)
+    let i = 0u64
+    while i < accept2 {
+        let t = tints[i]
+        items.push(sang.core.render_api.GpuInstance { model: models[i], tint: [t.r, t.g, t.b, t.a], slot: slot.to_u32(), palette_base: (base + i * jc).to_u32() })
+        i += 1u64
+    }
+    if sang.core.render_api.GpuHost.push_instances(GPU_A_INSTANCES, std.mem.size_of<sang.core.render_api.GpuInstance>(), items.view_of()) == 0u64 { return gpu_refuse_count(GPU_ERR_CAPACITY) }
+    gpu_set_model_use(slot, used + accept2.to_u32())
+    if accept2 < n { let _ = gpu_refuse(GPU_ERR_INSTANCE_CAP) }
+    accept2
+}
+
+pub fn gpu_read_instances() -> Vec<sang.core.render_api.GpuInstance> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(GPU_A_INSTANCES)
+    let out = Vec.filled(count, sang.core.render_api.GpuInstance { model: math.Mat4.IDENTITY, tint: [0.0, 0.0, 0.0, 0.0] })
+    let _ = sang.core.render_api.GpuHost.read_instances(GPU_A_INSTANCES, std.mem.size_of<sang.core.render_api.GpuInstance>(), 0, mut out.slice_mut(0, count))
+    out
+}
+
+pub fn gpu_read_palettes() -> Vec<math.Mat4> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(GPU_A_PALETTES)
+    let out = Vec.filled(count, math.Mat4.IDENTITY)
+    let _ = sang.core.render_api.GpuHost.read_mat4(GPU_A_PALETTES, std.mem.size_of<math.Mat4>(), 0, mut out.slice_mut(0, count))
+    out
+}
+
+// --- Textures -----------------------------------------------------------------------------
+
+fn gpu_textures() -> Vec<sang.core.render_api.GpuTexture> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(GPU_A_TEXTURES)
+    let out = Vec.filled(count, sang.core.render_api.GpuTexture {})
+    let _ = sang.core.render_api.GpuHost.read_textures(GPU_A_TEXTURES, std.mem.size_of<sang.core.render_api.GpuTexture>(), 0, mut out.slice_mut(0, count))
+    out
+}
+
+fn gpu_texture_of(id: u64) -> Option<sang.core.render_api.GpuTexture> needs { sang.core.render_api.GpuHost } {
+    let one: [sang.core.render_api.GpuTexture; 1] = [sang.core.render_api.GpuTexture {}]
+    let found = sang.core.render_api.GpuHost.read_textures(GPU_A_TEXTURES, std.mem.size_of<sang.core.render_api.GpuTexture>(), gpu_id_slot(id), mut one)
+    if found == 0 || one[0].used == 0 || one[0].generation.to_u64() != id >> 16 { .None } else { .Some(one[0]) }
+}
+
+fn gpu_put_texture(slot: u64, t: sang.core.render_api.GpuTexture) needs { sang.core.render_api.GpuHost } {
+    let size = std.mem.size_of<sang.core.render_api.GpuTexture>()
+    let _ = if slot == sang.core.render_api.GpuHost.array_count(GPU_A_TEXTURES) {
+        sang.core.render_api.GpuHost.push_texture(GPU_A_TEXTURES, size, t, 1)
+    } else {
+        sang.core.render_api.GpuHost.write_texture_slot(GPU_A_TEXTURES, size, slot, t, 1)
+    }
+}
+
+/// The bind groups that name textures are rebuilt at the next frame.
+fn gpu_textures_changed() needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.texture_version += 1
+    gpu_put_session(s)
+}
+
+fn gpu_free_all_textures() needs { sang.core.render_api.GpuHost } {
+    let table = gpu_textures()
+    for slot in 0..table.len() {
+        if table[slot].used == 0 { continue }
+        sang.core.render_api.GpuHost.array_free(table[slot].a_pixels)
+        sang.core.render_api.GpuHost.scope(gpu_texture_scope(slot))
+        gpu_put_texture(slot, sang.core.render_api.GpuTexture { generation: table[slot].generation })
+    }
+    sang.core.render_api.GpuHost.array_clear(GPU_A_MATERIAL_SLOTS)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_SLOT_TEXTURES)
+    let s = gpu_session()
+    s.texture_version += 1
+    s.material_textures_version += 1
+    gpu_put_session(s)
+}
+
+// --- Array reads -------------------------------------------------------------------------------
+
+/// Item of an index array, the largest u64 past its end.
+fn gpu_array_index(array: u32, i: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    let word: [u32; 1] = [0]
+    if sang.core.render_api.GpuHost.read_u32(array, 4, i, mut word) == 0 { 0xFFFFFFFFFFFFFFFF } else { word[0].to_u64() }
+}
+
+fn gpu_read_all_u32(array: u32) -> Vec<u32> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(array)
+    let out = Vec.filled(count, 0u32)
+    let _ = sang.core.render_api.GpuHost.read_u32(array, 4, 0, mut out.slice_mut(0, count))
+    out
+}
+
+fn gpu_read_all_u64(array: u32) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(array)
+    let out = Vec.filled(count, 0u64)
+    let _ = sang.core.render_api.GpuHost.read_u64(array, 8, 0, mut out.slice_mut(0, count))
+    out
+}
+
+fn gpu_read_floats(array: u32) -> Vec<f32> needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(array)
+    let out = Vec.filled(count, 0.0f32)
+    let _ = sang.core.render_api.GpuHost.read_f32(array, 4, 0, mut out.slice_mut(0, count))
+    out
+}
+
+/// Materials of the merged geometry: one plain white material until some are set.
+fn gpu_scene_materials() -> Vec<sang.core.render_api.GpuMaterial> needs { sang.core.render_api.GpuHost } {
+    let plain = sang.core.render_api.GpuMaterial { base_color: math.Vec4.new(1.0, 1.0, 1.0, 1.0), emissive: math.Vec4.ZERO, metallic: 0.0, roughness: 0.9 }
+    let count = std.num.max(sang.core.render_api.GpuHost.array_count(GPU_A_MATERIALS), 1)
+    let out = Vec.filled(count, plain)
+    let _ = sang.core.render_api.GpuHost.read_materials(GPU_A_MATERIALS, std.mem.size_of<sang.core.render_api.GpuMaterial>(), 0, mut out.slice_mut(0, count))
+    out
+}

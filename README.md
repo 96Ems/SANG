@@ -140,8 +140,9 @@ The V1 split moves the GPU host contracts and the native GPU/window layer out of
 - `sang.core.render_api` (`sang/core/render_api/`, `caps: []`, deps `sang.core.platform_api` + `math`): pure GPU contracts: the `GpuHost` service, descriptors, `GpuCommands`, uniform/settings/renderer layout structs and format/buffer constants.
 - `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.render_api` + `math`): FFI block `sang_gpu_*` with `gpu_rhi.c` (wgpu-native execution layer), extern `GpuHostC` and layer `GpuHostLive`.
 - `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui`): FFI block `sang_window_*` with `gpu_window.h`, `gpu_window_linux.c`, `gpu_window_win.c`, `gpu_window_none.c` and `WINDOW_PREPASS_ABI`.
+- `sang.render` (`sang/render/`, `caps: []`, deps `sang.core.render_api`, `sang.assets.gltf`, `sang.assets.textures`, `math` and `ui`): pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, `ModelTransform` and WGSL shaders; no FFI and no dependency on `sang.platform.gpu` (31 pure tests).
 
-Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`; the `@export("sang_gpu_frame")` hook in `sang/gpu_frame.blood` wraps its renderer call in that provide block. The renderer modules (`sang/gpu*.blood`) remain in `sang` until V1.6, and the two platform packages do not depend on each other.
+Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`; the `@export("sang_gpu_frame")` hook in `sang/platform_bridge.blood` wraps its renderer call in that provide block, and the same file keeps the `gpu_attach/gpu_detach/gpu_attached` wrappers. The two platform packages do not depend on each other; host GPU tests stay in `sang`.
 
 ### Rigid-body physics
 
@@ -782,6 +783,7 @@ sang/audio/    pure audio packages (sang.audio.core/procedural/spatial)
 sang/platform/audio/  audio device and Ogg C sources, FFI layers (sang.platform.audio)
 sang/platform/gpu/    GPU RHI C sources, FFI layers (sang.platform.gpu)
 sang/platform/window/ window pre-pass hook C sources (sang.platform.window)
+sang/render/   pure renderer package (sang.render: GPU pipeline, HDR, water, cameras, ModelTransform)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)

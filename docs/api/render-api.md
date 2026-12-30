@@ -6,7 +6,7 @@ V1.5 splits the GPU host contracts and the native GPU/window layer out of the `s
 - `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.platform_api`, `sang.core.render_api` and `math`; FFI `sang_gpu_*`): the wgpu-native execution layer `gpu_rhi.c`, the extern service `GpuHostC` and the layer `GpuHostLive` implementing `sang.core.render_api.GpuHost`.
 - `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui` with `allow_ffi`; FFI `sang_window_*`): the window pre-pass hook C files `gpu_window.h`, `gpu_window_linux.c`, `gpu_window_win.c`, `gpu_window_none.c` and `WINDOW_PREPASS_ABI`.
 
-Provide the GPU layer in tests and games: `provide { sang.platform.gpu.GpuHostLive }`. The `@export("sang_gpu_frame")` hook in `sang/gpu_frame.blood` wraps its renderer call in that provide block. The renderer modules (`sang/gpu*.blood`) stay in the transitional `sang` package until V1.6; only `sang.platform.gpu` carries GPU FFI.
+Provide the GPU layer in tests and games: `provide { sang.platform.gpu.GpuHostLive }`. The `@export("sang_gpu_frame")` hook in `sang/platform_bridge.blood` wraps its renderer call in that provide block. The renderer modules live in the pure `sang.render` package (`sang/render/`, `docs/api/render.md`); the top-level `sang` package keeps the `@export("sang_gpu_frame")` hook and attach wrappers in `sang/platform_bridge.blood`. Only `sang.platform.gpu` carries GPU FFI; `sang.render` depends only on the contracts, assets, math and `ui`.
 
 ## `GpuHost` contract
 

@@ -39,19 +39,19 @@ debug readback access the last actually-drawn frame after present.
 
 ```blood
 // 1. once, at load time (pure, testable without GPU):
-let data = sang.gpu_model_build(scene)?          // merge + rebase + material dedup
-let model_id = sang.gpu_upload_model(data)       // UNIQUE upload (generational id)
-defer sang.gpu_free_model(model_id)             // BEFORE gpu_detach()
+let data = sang.render.gpu_model_build(scene)?          // merge + rebase + material dedup
+let model_id = sang.render.gpu_upload_model(data)       // UNIQUE upload (generational id)
+defer sang.render.gpu_free_model(model_id)             // BEFORE gpu_detach()
 // 2. each frame (after gpu_attach, before present):
-sang.gpu_begin_frame()                           // REQUIRED on the skinning path
-sang.gpu_set_camera_ortho(cam, w, h)
+sang.render.gpu_begin_frame()                           // REQUIRED on the skinning path
+sang.render.gpu_set_camera_ortho(cam, w, h)
 for i in 0..n {
     let pose = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, t_i)?
-    let tr = sang.ModelTransform { position: ..., yaw: ..., tint: ... }
-    let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
+    let tr = sang.render.ModelTransform { position: ..., yaw: ..., tint: ... }
+    let _ = sang.render.gpu_submit_instance(model_id, sang.render.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
 }
 let _ = sh.present(mut scene, kind, active)      // ONE instanced draw per model
-let st = sang.gpu_draw_stats()                   // last frame counters
+let st = sang.render.gpu_draw_stats()                   // last frame counters
 ```
 
 ### Key types
@@ -132,12 +132,12 @@ in **one instanced indexed draw per model type**. No vertex is re-sent
 per frame (unlike `gpu_submit_mesh`).
 
 ~~~blood
-let data = sang.gpu_model_build_static(scene)?       // GlbStaticScene -> GpuModelData (pure)
-let model_id = sang.gpu_upload_static_model(data)    // 0 if non-static data/error
-defer sang.gpu_free_model(model_id)                  // like any skinning model
+let data = sang.render.gpu_model_build_static(scene)?       // GlbStaticScene -> GpuModelData (pure)
+let model_id = sang.render.gpu_upload_static_model(data)    // 0 if non-static data/error
+defer sang.render.gpu_free_model(model_id)                  // like any skinning model
 // each frame, after gpu_begin_frame():
-let tr = sang.ModelTransform { position: ..., yaw: ..., scale: 1.0f32, tint: white }
-let _ = sang.gpu_submit_static_instance(model_id, sang.model_matrix(tr), tr.tint)
+let tr = sang.render.ModelTransform { position: ..., yaw: ..., scale: 1.0f32, tint: white }
+let _ = sang.render.gpu_submit_static_instance(model_id, sang.render.model_matrix(tr), tr.tint)
 ~~~
 
 | Item | Signature |
@@ -168,13 +168,13 @@ and generated normals (`normals_generated`) — preserved as-is.
 
 ```blood
 // once, at load time (pure, testable without GPU):
-let data = sang.gpu_model_build_legacy(model)?   // GlbModel -> GpuModelData
-let model_id = sang.gpu_upload_model(data)
-defer sang.gpu_free_model(model_id)              // BEFORE gpu_detach()
+let data = sang.render.gpu_model_build_legacy(model)?   // GlbModel -> GpuModelData
+let model_id = sang.render.gpu_upload_model(data)
+defer sang.render.gpu_free_model(model_id)              // BEFORE gpu_detach()
 // each frame:
-sang.gpu_begin_frame()
+sang.render.gpu_begin_frame()
 let pose = sang.assets.gltf.glb_pose_clip_at(model, clip, t)?
-let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
+let _ = sang.render.gpu_submit_instance(model_id, sang.render.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
 ```
 
 | Item | Signature |

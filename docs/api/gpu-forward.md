@@ -20,9 +20,9 @@ let ok = sang.gpu_attach(ui.Window.host_handle(sh))
 defer sang.gpu_detach()
 
 // Each frame, BEFORE the ui present:
-sang.gpu_begin_frame()
-sang.gpu_set_camera_ortho(cam, width, height)      // or gpu_set_camera (perspective)
-let _ = sang.gpu_submit_rigged_scene(skinned, transform)
+sang.render.gpu_begin_frame()
+sang.render.gpu_set_camera_ortho(cam, width, height)      // or gpu_set_camera (perspective)
+let _ = sang.render.gpu_submit_rigged_scene(skinned, transform)
 let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 ```
 

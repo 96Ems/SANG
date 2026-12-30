@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), GPU contracts and platform host (sang.core.render_api, sang.platform.gpu and sang.platform.window; provide GpuHostLive), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
+description: Use the SANG game engine library (Blood package `sang`, namespace `sang`) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render, the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), GPU contracts and platform host (sang.core.render_api, sang.platform.gpu and sang.platform.window; provide GpuHostLive), render package (sang.render: renderer, HDR, water, cameras, ModelTransform), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game depends on the sang package or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -100,8 +100,12 @@ constants and `GpuBounds`/`GpuPipelineDesc` helpers.
 `sang.platform.window` (`sang/platform/window/`, FFI `sang_window_*`) owns
 the `gpu_window_*.c/.h` pre-pass hook and `WINDOW_PREPASS_ABI`. Provide the
 GPU layer in tests and `main`: `provide { sang.platform.gpu.GpuHostLive }`;
-the `@export("sang_gpu_frame")` hook wraps its call the same way. The
-renderer modules (`sang/gpu*.blood`) remain in `sang` until V1.6.
+the `@export("sang_gpu_frame")` hook in `sang/platform_bridge.blood` wraps
+its call the same way. The pure renderer lives in `sang.render`
+(`sang/render/`, `caps: []`, no FFI): GPU pipeline, HDR, water, shadows, post,
+textures, cameras (`Camera`, `OrthoCamera`, `OrbitCamera`), `ModelTransform`
+and WGSL shaders; it depends only on `sang.core.render_api`, assets, math and
+`ui`. Host GPU tests stay in `sang`.
 
 ## Loading a GLB and choosing a clip
 
@@ -133,9 +137,9 @@ Textured static scenes (UVs + normal maps, no skin): use the strict textured loa
 let file = sang.assets.gltf.glb_load_file("assets/models/ship.glb")?
 let scene = sang.assets.gltf.glb_load_scene_textured(file)?      // or sang.assets.gltf.glb_load_scene_file_textured(path)
 let ids = sang.glb_upload_material_textures(file)?  // baseColor sRGB + normal linear data
-let data = sang.gpu_model_build_static(scene)?       // packs UVs, tangents, normal keys
-let bound = sang.gpu_model_bind_textures(move data, ids.view_of())?
-let id = sang.gpu_upload_static_model(bound)
+let data = sang.render.gpu_model_build_static(scene)?       // packs UVs, tangents, normal keys
+let bound = sang.render.gpu_model_bind_textures(move data, ids.view_of())?
+let id = sang.render.gpu_upload_static_model(bound)
 // Per frame: gpu_set_textures_enabled(true) once, then
 // gpu_submit_static_instance(id, matrix, tint) with any Mat4.
 ```
@@ -224,9 +228,9 @@ let ok = sang.gpu_attach(ui.Window.host_handle(sh))
 defer sang.gpu_detach()
 
 // Each frame, BEFORE the ui present:
-sang.gpu_begin_frame()
-sang.gpu_set_camera_ortho(cam, width, height)      // or gpu_set_camera (perspective)
-let _ = sang.gpu_submit_rigged_scene(skinned, transform)
+sang.render.gpu_begin_frame()
+sang.render.gpu_set_camera_ortho(cam, width, height)      // or gpu_set_camera (perspective)
+let _ = sang.render.gpu_submit_rigged_scene(skinned, transform)
 let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 ```
 
@@ -250,20 +254,20 @@ model type** draws all instances.
 
 ```blood
 // Once, at load time:
-let data = sang.gpu_model_build(scene)?        // pure, testable without GPU
-let model_id = sang.gpu_upload_model(data)     // generational id
-defer sang.gpu_free_model(model_id)           // BEFORE gpu_detach()
+let data = sang.render.gpu_model_build(scene)?        // pure, testable without GPU
+let model_id = sang.render.gpu_upload_model(data)     // generational id
+defer sang.render.gpu_free_model(model_id)           // BEFORE gpu_detach()
 
 // Each frame (gpu_begin_frame REQUIRED on this path):
-sang.gpu_begin_frame()
-sang.gpu_set_camera_ortho(cam, width, height)
+sang.render.gpu_begin_frame()
+sang.render.gpu_set_camera_ortho(cam, width, height)
 for i in 0..n {
     let pose = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, t_i)?
-    let tr = sang.ModelTransform { position: ..., yaw: ..., tint: ... }
-    let _ = sang.gpu_submit_instance(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
+    let tr = sang.render.ModelTransform { position: ..., yaw: ..., tint: ... }
+    let _ = sang.render.gpu_submit_instance(model_id, sang.render.model_matrix(tr), tr.tint, pose.joint_palette.view_of())
 }
 let _ = sh.present(mut scene, kind, active)
-let st = sang.gpu_draw_stats()                 // draws == 1 per model type
+let st = sang.render.gpu_draw_stats()                 // draws == 1 per model type
 ```
 
 - The vertex shader skins (4 influences, same semantics as CPU skinning)
@@ -273,7 +277,7 @@ let st = sang.gpu_draw_stats()                 // draws == 1 per model type
 ## HDR deferred + direct PBR
 
 For coherent PBR lighting (key/rim/fill, distinct metal/roughness
-materials, HDR emissive): enable `sang.gpu_hdr_set_enabled(true)` then
+materials, HDR emissive): enable `sang.render.gpu_hdr_set_enabled(true)` then
 per frame submit VP + inverse via `gpu_hdr_set_inv_view_proj`, lights via
 `gpu_hdr_set_lights` (constructors `gpu_light_directional/point/spot`),
 ambient (`gpu_hdr_set_ambient`), exposure (`gpu_hdr_set_exposure`), and
@@ -291,7 +295,7 @@ emissive > 1, no tonemap**), composite -> host target (exposure + ACES).
 
 ## Directional shadow map + PCF/PCSS
 
-With HDR enabled, activate `sang.gpu_shadow_set_enabled(true)` then per
+With HDR enabled, activate `sang.render.gpu_shadow_set_enabled(true)` then per
 frame: `gpu_shadow_set_caster(i)` (directional light index),
 `gpu_shadow_set_light_vp(...)` (pure, tested), and
 `gpu_shadow_set_params(bias, normal_offset, near, far)`.
@@ -322,25 +326,25 @@ set the sun and global parameters, upload at most 8 validated zones, enable the
 pass and advance time explicitly:
 
 ```blood
-sang.gpu_hdr_set_enabled(true)
+sang.render.gpu_hdr_set_enabled(true)
 // Also call gpu_env_set_colors and gpu_env_set_map_enabled(true).
-let _ = sang.gpu_water_set_quality(sang.WaterQuality.stylized())
-// Use sang.WaterQuality.realistic() for planar scene reflection/refraction,
+let _ = sang.render.gpu_water_set_quality(sang.render.WaterQuality.stylized())
+// Use sang.render.WaterQuality.realistic() for planar scene reflection/refraction,
 // a displaced Gerstner grid, two-phase flow and irregular foam.
-sang.gpu_water_set_sun(sun_dir, sun_color, 1.2f32)
-sang.gpu_water_set_params(sang.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
-let zones: Vec<sang.WaterZone> = []
-zones.push(sang.WaterZone {
-    shape: sang.WATER_SHAPE_RECT,
+sang.render.gpu_water_set_sun(sun_dir, sun_color, 1.2f32)
+sang.render.gpu_water_set_params(sang.render.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
+let zones: Vec<sang.render.WaterZone> = []
+zones.push(sang.render.WaterZone {
+    shape: sang.render.WATER_SHAPE_RECT,
     x0: -30.0f32, z0: -5.5f32, x1: 30.0f32, z1: 5.5f32,
     level: 0.0f32, deep_distance: 0.65f32, foam_width: 0.10f32,
     wave_scale: 0.18f32, wave_speed: 0.04f32,
     swell_x: 1.0f32, swell_z: 0.15f32, swell_strength: 0.28f32,
     current_x: 4.0f32, current_z: 0.15f32, current_gain: 1.40f32
 })
-let _ = sang.gpu_water_set_zones(zones.view_of())
-sang.gpu_water_set_enabled(true)
-sang.gpu_water_set_time(t)
+let _ = sang.render.gpu_water_set_zones(zones.view_of())
+sang.render.gpu_water_set_enabled(true)
+sang.render.gpu_water_set_time(t)
 ```
 
 `Stylized` keeps the fullscreen cartoon path. `Realistic` adds a mirrored
@@ -387,7 +391,7 @@ Opt-in, disabled by default: samples embedded GLB `baseColorTexture`
 linear space, `RGBA8UnormSrgb`) with real `TEXCOORD_0` UVs.
 
 ```blood
-sang.gpu_set_textures_enabled(true)                 // default false
+sang.render.gpu_set_textures_enabled(true)                 // default false
 ```
 
 
@@ -429,8 +433,8 @@ let fb = sang.assets.textures.tangent_fallback_for_normal(n)
 // Normal maps are linear DATA, never sRGB: level 0 keeps the authored RGB
 // bytes, mips are renormalized in normal space and the detail lost by
 // filtering rides in alpha as the Toksvig factor (tex_normal.blood).
-let id = sang.gpu_upload_normal_texture(png_bytes, sang.assets.textures.GPU_TEX_FMT_PNG, sampler)
-let info = sang.gpu_tex_info(id)                         // info.normal == 1
+let id = sang.render.gpu_upload_normal_texture(png_bytes, sang.assets.textures.GPU_TEX_FMT_PNG, sampler)
+let info = sang.render.gpu_tex_info(id)                         // info.normal == 1
 let r = sang.assets.textures.normal_toksvig_roughness(0.5f32, 0.8f32)     // lost detail -> rougher
 ```
 

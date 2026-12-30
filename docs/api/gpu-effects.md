@@ -902,7 +902,7 @@ without going through the host surface:
 //    gpu_set_view_proj/eye, hdr*/env*/post*/fx*, materials, meshes,
 //    instances).
 // 2) capture (synchronous, reserved for rare updates — never per frame):
-let tex = sang.gpu_offscreen_capture(256u64, 256u64)   // Option<Vec<u8>>
+let tex = sang.render.gpu_offscreen_capture(256u64, 256u64)   // Option<Vec<u8>>
 match tex {
     .Some(rgba) => {
         // rgba: 256*256*4 RGBA8 sRGB straight-alpha bytes (alpha = 255),
@@ -1042,10 +1042,10 @@ cost limited to hidden areas.
 Example (hidden enemy, opacity smoothed game-side):
 
 ```blood
-sang.gpu_xray_set_enabled(true)
-sang.gpu_xray_set_params(math.Vec3.new(1.0f32, 0.18f32, 0.50f32), 7.0f32, 0.10f32, 0.85f32, fx_time)
-let fx = sang.gpu_xray_fx(opacity, if elite { 1.6f32 } else { 1.0f32 })
-let ok = sang.gpu_submit_instance_fx(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of(), fx)
+sang.render.gpu_xray_set_enabled(true)
+sang.render.gpu_xray_set_params(math.Vec3.new(1.0f32, 0.18f32, 0.50f32), 7.0f32, 0.10f32, 0.85f32, fx_time)
+let fx = sang.render.gpu_xray_fx(opacity, if elite { 1.6f32 } else { 1.0f32 })
+let ok = sang.render.gpu_submit_instance_fx(model_id, sang.render.model_matrix(tr), tr.tint, pose.joint_palette.view_of(), fx)
 ```
 
 The mode-7 instance is rendered NORMALLY by the opaque pass

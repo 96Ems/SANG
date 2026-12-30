@@ -9,7 +9,7 @@ family at a time, with no behavior change.
 
 | Package | Folder | Namespace | Layer | Dependencies | caps / FFI | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| `sang` | `sang/` | `sang` | library (transitional monolith) | image, math, sang.assets.audio, sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.render_api, sang.core.time, sang.platform.audio, sang.platform.gpu, sang.platform.window, ui | `.Fs`, `.Process`; FFI gamepad C (`gamepad_*.c`); `sang_gpu_*` symbol declaration for the frame hook | holds remaining renderer modules and host adapters until V1.6/V1.I (439 tests) |
+| `sang` | `sang/` | `sang` | library (transitional monolith) | image, math, sang.assets.audio, sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.render_api, sang.core.time, sang.platform.audio, sang.platform.gpu, sang.platform.window, sang.render, ui | `.Fs`, `.Process`; FFI gamepad C (`gamepad_*.c`); `sang_gpu_*` symbol declaration for the frame hook | holds remaining scene/assets/host adapters and GPU host tests until V1.I (408 tests) |
 | `sang.collision` | `sang/collision/` | `sang.collision` | collision primitive | math | `caps: []`; no FFI | extracted in V1.1 (45 tests) |
 | `sang.assets.gltf` | `sang/assets/gltf/` | `sang.assets.gltf` | assets | math, sang.assets.textures | `caps: []`; no FFI | extracted in V1.3 (33 tests in package; GPU glb tests stay in sang) |
 | `sang.assets.textures` | `sang/assets/textures/` | `sang.assets.textures` | assets | image, math | `caps: []`; no FFI | extracted in V1.3 (8 tangent tests in package; image/normal tests stay in sang for GpuHost) |
@@ -27,6 +27,7 @@ family at a time, with no behavior change.
 | `sang.platform.audio` | `sang/platform/audio/` | `sang.platform.audio` | platform | sang.core.platform_api, sang.audio.core (test dep sang.assets.audio) | `caps: []`; test_caps `.Fs`; FFI `sang_audio_*`/`sang_ogg_*` (`audio_host.c`, `audio_alsa.c`, `audio_device_wasapi.c`, `audio_device_none.c`, `audio_device.h`, `ogg_vorbis.c`, temporary `cpu_scope.c/.h`, vendored libogg/libvorbis) | extracted in V1.4 (7 tests: 4 host integration + 3 Ogg) |
 | `sang.platform.gpu` | `sang/platform/gpu/` | `sang.platform.gpu` | platform | sang.core.platform_api, sang.core.render_api, math | `caps: []`; FFI `sang_gpu_*` (`gpu_rhi.c`), extern `GpuHostC` + layer `GpuHostLive` | extracted in V1.5 (0 tests in package; gpu_tests and gpu_graph_tests stay in sang) |
 | `sang.platform.window` | `sang/platform/window/` | `sang.platform.window` | platform | ui (allow_ffi) | `caps: []`; FFI `sang_window_*` (`gpu_window_linux.c` / `gpu_window_win.c`, `gpu_window.h`), `WINDOW_PREPASS_ABI` | extracted in V1.5 (0 tests in package) |
+| `sang.render` | `sang/render/` | `sang.render` | render | sang.core.render_api, sang.assets.gltf, sang.assets.textures, math, ui | `caps: []`; no FFI; no dependency on `sang.platform.gpu` | extracted in V1.6 (31 pure tests: 12 hdr_math + 9 hdr_loop + 2 camera + 5 ortho_camera + 3 model_transform; host GPU tests stay in sang) |
 | `sang.move.controller` | `sang/move/controller/` | `sang.r#move.controller` | movement primitive | math, sang.collision | `caps: []`; no FFI | existing (11 tests), depends on sang.collision |
 | `sang_physics` | `sang_physics/` | `sang_physics` | physics primitive | math | `caps: []`; no FFI | preserved unchanged (includes grid_sort) |
 | `sang_physics.queries` | `sang_physics/queries/` | `sang_physics.queries` | physics queries | math, sang_physics | `caps: []`; no FFI | preserved unchanged |
@@ -57,6 +58,11 @@ packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
   pre-pass hook C files. The renderer modules remain in `sang` until V1.6;
   the transitional `sang` package links both platform packages, and the two
   platform packages do not depend on each other.
+- `sang.render` is the pure render package: GPU pipeline, HDR, water, shadows,
+  post, textures, cameras and `ModelTransform`; `caps: []`, no FFI, no
+  dependency on `sang.platform.gpu`. The C pre-pass hook and attach wrappers
+  stay in `sang/platform_bridge.blood`; host GPU tests stay in `sang`. Only
+  `sang.platform.gpu` carries GPU FFI.
 - Collision and movement primitives depend on `math` and lower primitives
   (`sang.collision`); they carry no FFI, UI, GPU, or platform dependency.
 - Physics (`sang_physics`) depends on `math` only; its extensions and queries
@@ -86,5 +92,7 @@ target one package directly with its name, for example
 `blood test --release sang.core.tasks` (3 tests), or
 `blood test --release sang.move.controller` (11 tests). The contract and
 platform packages `sang.core.render_api`, `sang.platform.gpu` and
-`sang.platform.window` carry no tests; the GPU tests (`gpu_tests`,
-`gpu_graph_tests`) stay in `sang` and provide `GpuHostLive`.
+`sang.platform.window` carry no tests; the GPU host tests (`gpu_tests`,
+`gpu_graph_tests` and the other `gpu_*_tests`) stay in `sang` and provide
+`GpuHostLive`. The pure render tests live in `sang.render` (31 tests:
+`blood test --release sang.render`).

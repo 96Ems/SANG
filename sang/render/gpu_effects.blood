@@ -1,0 +1,426 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_effects — passes on the whole screen, and transparent effects.
+//
+//   ambient occlusion -> (lighting) -> effects -> bloom -> composite -> FXAA
+//   -> resampling to the window when the render scale is not 1.
+// ============================================================================
+
+priv const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+priv const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+
+// --- Post passes ----------------------------------------------------------------
+
+fn GpuGraph.need_post(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.post.ready != 0 { return }
+    let code = GPU_ERR_POST
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_POST)
+    let p = sang.core.render_api.GpuPostPass { version: g.r.post.version }
+    let l = g.r.lighting
+    let image = g.image_binding()
+    let format = g.r.gbuffer.format
+    let window = g.r.window_format
+    let uniform = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT
+    let frame_layout = gpu_bind_layout([uniform], code)?
+
+    let occlusion = gpu_shader([WGSL_GBUF_UNPACK, WGSL_SSAO], code)?
+    p.source_layout = gpu_bind_layout([image, sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    let occlusion_layout = gpu_pipeline_layout([frame_layout, p.source_layout], code)?
+    p.occlusion_pipeline = g.screen_pipeline(occlusion_layout, occlusion, "fs_ssao", format, 0, code)?
+    p.smooth_pipeline = g.screen_pipeline(occlusion_layout, occlusion, "fs_ssao_blur", format, 0, code)?
+    p.occlusion_uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 176, code)?
+    p.occlusion_group = gpu_bind_group(frame_layout, [p.occlusion_uniform], code)?
+
+    let composite = gpu_shader([WGSL_GBUF_UNPACK, WGSL_SHADOW, WGSL_COMPOSITE_EXT], code)?
+    p.bloom_layout = gpu_bind_layout([uniform, image, image, sang.core.render_api.GPU_IN_FRAGMENT | (if g.filterable() { sang.core.render_api.GPU_BIND_SAMPLER } else { sang.core.render_api.GPU_BIND_SAMPLER_NEAREST })], code)?
+    let composite_layout = gpu_pipeline_layout([l.composite_frame_layout, l.composite_image_layout, l.shadow_layout, p.bloom_layout], code)?
+    p.composite = g.screen_pipeline(composite_layout, composite, "fs_composite_ext", window, 0, code)?
+    p.sampler = gpu_screen_sampler(g.filterable(), code)?
+    p.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 112, code)?
+
+    p.fxaa_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    p.fxaa_pipeline = g.screen_pipeline(gpu_pipeline_layout([frame_layout, p.fxaa_layout], code)?, gpu_shader([WGSL_FXAA], code)?, "fs_fxaa", window, 0, code)?
+    p.fxaa_sampler = gpu_screen_sampler(true, code)?
+    p.fxaa_group = gpu_bind_group(frame_layout, [p.uniform], code)?
+    p.ready = 1
+    g.r.post = p
+}
+
+fn GpuGraph.need_post_targets(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let p = g.r.post
+    if p.occlusion != 0 && p.views == g.r.views { return }
+    let code = GPU_ERR_POST
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_POST_TARGETS)
+    g.r.post.occlusion = 0
+    let format = g.r.gbuffer.format
+    p.raw_occlusion = gpu_target(gpu_halved(g.width), gpu_halved(g.height), format, code)?
+    p.occlusion = gpu_target(gpu_halved(g.width), gpu_halved(g.height), format, code)?
+    p.image = gpu_target(g.width, g.height, g.r.window_format, code)?
+    p.source_group = gpu_bind_group(p.source_layout, [g.r.gbuffer.targets[0], g.r.depth.view], code)?
+    p.smooth_group = gpu_bind_group(p.source_layout, [p.raw_occlusion, g.r.depth.view], code)?
+    p.image_group = gpu_bind_group(p.fxaa_layout, [p.image, p.fxaa_sampler], code)?
+    p.width = g.width
+    p.height = g.height
+    p.views = g.r.views
+    p.version += 1
+    g.r.post = p
+}
+
+fn GpuGraph.occlusion_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } {
+    let p = g.r.post
+    let s = g.post
+    let clip = g.scene.deferred.params2
+    let values: Vec<f32> = []
+    gpu_push_mat4(mut values, g.scene.frame.view_proj)
+    gpu_push_mat4(mut values, g.scene.deferred.inv_view_proj)
+    gpu_push_floats(mut values, [s.ssao_radius, s.ssao_bias, s.ssao_intensity, clip[2]])
+    gpu_push_floats(mut values, [clip[3], if s.ssao_ortho != 0 { 1.0 } else { 0.0 }, g.width.to_f32(), g.height.to_f32()])
+    gpu_push_floats(mut values, [gpu_halved(g.width).to_f32(), gpu_halved(g.height).to_f32(), 0.0, 0.0])
+    g.send(p.occlusion_uniform, values)
+    g.cmd.fullscreen(p.raw_occlusion, WHITE, p.occlusion_pipeline, [p.occlusion_group, p.source_group])
+    g.cmd.fullscreen(p.occlusion, WHITE, p.smooth_pipeline, [p.occlusion_group, p.smooth_group])
+    g.stats.draws += 2
+}
+
+// What the composite adds to the image.
+const GPU_BLOOM_NONE: u32 = 0
+const GPU_BLOOM_TWO_LEVELS: u32 = 1
+const GPU_BLOOM_PYRAMID: u32 = 2
+
+/// Bloom, tone curve, grading and dithering; then FXAA when it is on.
+fn GpuGraph.composite_extended(mut g: GpuGraph, target: u32, bloom: u32, fxaa: bool, shadow_group: u32) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let visible = g.scene.deferred.params[2] == 0.0
+    let flags = if visible { g.post.flags.to_u64() } else { 0 }
+    let s = g.post
+    let b = g.bloom
+    let w = g.width.to_f32()
+    let h = g.height.to_f32()
+    let values: Vec<f32> = []
+    gpu_push_floats(mut values, [s.contrast, s.saturation, s.vignette, gpu_flag(flags, GPU_POST_FLAG_DITHER).to_f32()])
+    gpu_push_floats(mut values, [s.shadows_tint[0], s.shadows_tint[1], s.shadows_tint[2], gpu_flag(flags, GPU_POST_FLAG_GRADE).to_f32()])
+    gpu_push_floats(mut values, [s.highlights_tint[0], s.highlights_tint[1], s.highlights_tint[2], 0.0])
+    gpu_push_floats(mut values, [b.params[2], b.params2[0], b.params2[1], bloom.to_f32()])
+    gpu_push_floats(mut values, [s.fxaa_threshold, s.fxaa_subpix, if fxaa { 1.0 } else { 0.0 }, 0.0])
+    gpu_push_floats(mut values, [s.dither_strength, if s.filmic != 0 { 1.0 } else { 0.0 }, 0.0, 0.0])
+    gpu_push_floats(mut values, [w, h, 1.0 / w, 1.0 / h])
+    g.send(g.r.post.uniform, values)
+
+    let version = if bloom == GPU_BLOOM_TWO_LEVELS { g.r.bloom.views } else if bloom == GPU_BLOOM_PYRAMID { g.r.pyramid.views } else { g.r.views }
+    if g.r.post.bloom_group == 0 || g.r.post.bloom_kind != bloom || g.r.post.bloom_version != version {
+        // Without bloom the shader ignores the two textures.
+        let none = g.r.gbuffer.targets[0]
+        let (first, second) = match bloom {
+            GPU_BLOOM_TWO_LEVELS => (g.r.bloom.targets[0], g.r.bloom.targets[2]),
+            GPU_BLOOM_PYRAMID => (g.r.pyramid.sums[0], g.r.pyramid.sums[0]),
+            _ => (none, none),
+        }
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_POST_BLOOM)
+        g.r.post.bloom_group = 0
+        g.r.post.bloom_group = gpu_bind_group(g.r.post.bloom_layout, [g.r.post.uniform, first, second, g.r.post.sampler], GPU_ERR_POST)?
+        g.r.post.bloom_kind = bloom
+        g.r.post.bloom_version = version
+    }
+    let p = g.r.post
+    let l = g.r.lighting
+    g.cmd.fullscreen(if fxaa { p.image } else { target }, g.scene.frame.clear_color, p.composite, [l.composite_frame_group, l.composite_image_group, shadow_group, p.bloom_group])
+    g.stats.draws += 1
+    g.stamp(GPU_STAMP_COMPOSITE)
+    if fxaa {
+        g.cmd.fullscreen(target, BLACK, p.fxaa_pipeline, [p.fxaa_group, p.image_group])
+        g.stats.draws += 1
+    }
+}
+
+// --- Bloom ------------------------------------------------------------------------
+
+fn GpuGraph.need_bloom(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.bloom.ready != 0 { return }
+    let code = GPU_ERR_BLOOM
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_BLOOM)
+    let b = sang.core.render_api.GpuBloomPass {}
+    let l = g.r.lighting
+    let image = g.image_binding()
+    let format = g.r.gbuffer.format
+    let uniform = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT
+    let frame_layout = gpu_bind_layout([uniform], code)?
+    b.source_layout = gpu_bind_layout([image], code)?
+    b.mix_layout = gpu_bind_layout([uniform, image, image], code)?
+    let layout = gpu_pipeline_layout([frame_layout, b.source_layout], code)?
+    let shader = gpu_shader([WGSL_BLOOM], code)?
+    let entries = ["fs_bright", "fs_blur_h_half", "fs_blur_v_half", "fs_downsample", "fs_blur_h_quarter", "fs_blur_v_quarter"]
+    for i in 0..6u64 { b.pipelines[i] = g.screen_pipeline(layout, shader, entries[i], format, 0, code)? }
+    let mix = gpu_shader([WGSL_COMPOSITE_BLOOM], code)?
+    b.composite = g.screen_pipeline(gpu_pipeline_layout([l.composite_frame_layout, l.composite_image_layout, b.mix_layout], code)?, mix, "fs_composite_bloom", g.r.window_format, 0, code)?
+    b.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 64, code)?
+    b.frame_group = gpu_bind_group(frame_layout, [b.uniform], code)?
+    b.ready = 1
+    g.r.bloom = b
+}
+
+/// Bright parts of the image, blurred at two levels.
+fn GpuGraph.bloom_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    g.need_bloom()?
+    let code = GPU_ERR_BLOOM
+    let b = g.r.bloom
+    let halves: [u32; 2] = [gpu_halved(g.width), gpu_halved(g.height)]
+    let quarters: [u32; 2] = [std.num.max(g.width / 4, 1), std.num.max(g.height / 4, 1)]
+    if b.views != g.r.views {
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_BLOOM_TARGETS)
+        g.r.bloom.views = 0
+        for i in 0..4u64 {
+            let size = if i < 2 { halves } else { quarters }
+            b.targets[i] = gpu_target(size[0], size[1], g.r.gbuffer.format, code)?
+        }
+        let t = b.targets
+        let sources: [u32; 6] = [g.r.gbuffer.color_view, t[0], t[1], t[0], t[2], t[3]]
+        for i in 0..6u64 { b.sources[i] = gpu_bind_group(b.source_layout, [sources[i]], code)? }
+        b.mix_group = gpu_bind_group(b.mix_layout, [b.uniform, t[0], t[2]], code)?
+        b.views = g.r.views
+        g.r.bloom = b
+    }
+    let p = g.bloom.params
+    let q = g.bloom.params2
+    let values: Vec<f32> = []
+    gpu_push_floats(mut values, [p[0], p[1], p[2], 1.0, q[0], q[1], g.width.to_f32(), g.height.to_f32()])
+    gpu_push_floats(mut values, [halves[0].to_f32(), halves[1].to_f32(), quarters[0].to_f32(), quarters[1].to_f32(), q[2], q[3], 0.0, 0.0])
+    g.send(g.r.bloom.uniform, values)
+    let into: [u64; 6] = [0, 1, 0, 2, 3, 2]
+    for i in 0..6u64 { g.cmd.fullscreen(g.r.bloom.targets[into[i]], BLACK, g.r.bloom.pipelines[i], [g.r.bloom.frame_group, g.r.bloom.sources[i]]) }
+    g.stats.draws += 6
+}
+
+fn GpuGraph.need_pyramid(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.pyramid.ready != 0 { return }
+    let code = GPU_ERR_BLOOM
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_PYRAMID)
+    let p = sang.core.render_api.GpuBloomPyramid {}
+    let image = g.image_binding()
+    let format = g.r.gbuffer.format
+    let frame_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    p.source_layout = gpu_bind_layout([image, image, sang.core.render_api.GPU_IN_FRAGMENT | (if g.filterable() { sang.core.render_api.GPU_BIND_SAMPLER } else { sang.core.render_api.GPU_BIND_SAMPLER_NEAREST })], code)?
+    let layout = gpu_pipeline_layout([frame_layout, p.source_layout], code)?
+    let shader = gpu_shader([WGSL_BLOOM_PYR], code)?
+    p.first = g.screen_pipeline(layout, shader, "fs_prefilter", format, 0, code)?
+    p.down = g.screen_pipeline(layout, shader, "fs_down", format, 0, code)?
+    p.up = g.screen_pipeline(layout, shader, "fs_up", format, 0, code)?
+    p.sampler = gpu_screen_sampler(g.filterable(), code)?
+    p.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 16, code)?
+    p.frame_group = gpu_bind_group(frame_layout, [p.uniform], code)?
+    p.ready = 1
+    g.r.pyramid = p
+}
+
+/// Bright parts of the image, down the levels then summed on the way up.
+fn GpuGraph.pyramid_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_BLOOM
+    let p = g.r.pyramid
+    if p.views != g.r.views {
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_PYRAMID_TARGETS)
+        g.r.pyramid.views = 0
+        let format = g.r.gbuffer.format
+        let w = g.width
+        let h = g.height
+        for i in 0..5u64 {
+            w = gpu_halved(w)
+            h = gpu_halved(h)
+            p.levels[i] = gpu_target(w, h, format, code)?
+            if i < 4 { p.sums[i] = gpu_target(w, h, format, code)? }
+        }
+        let color = g.r.gbuffer.color_view
+        p.first_group = gpu_bind_group(p.source_layout, [color, color, p.sampler], code)?
+        for i in 0..4u64 {
+            let coarser = if i == 3 { p.levels[4] } else { p.sums[i + 1] }
+            p.down_groups[i] = gpu_bind_group(p.source_layout, [p.levels[i], p.levels[i], p.sampler], code)?
+            p.up_groups[i] = gpu_bind_group(p.source_layout, [coarser, p.levels[i], p.sampler], code)?
+        }
+        p.views = g.r.views
+        g.r.pyramid = p
+    }
+    let values: Vec<f32> = []
+    gpu_push_floats(mut values, [g.bloom.params[0], g.bloom.params[1], g.bloom.pyramid_radius, 0.0])
+    g.send(g.r.pyramid.uniform, values)
+    g.cmd.fullscreen(g.r.pyramid.levels[0], BLACK, g.r.pyramid.first, [g.r.pyramid.frame_group, g.r.pyramid.first_group])
+    for i in 0..4u64 { g.cmd.fullscreen(g.r.pyramid.levels[i + 1], BLACK, g.r.pyramid.down, [g.r.pyramid.frame_group, g.r.pyramid.down_groups[i]]) }
+    for k in 0..4u64 {
+        let i = 3 - k
+        g.cmd.fullscreen(g.r.pyramid.sums[i], BLACK, g.r.pyramid.up, [g.r.pyramid.frame_group, g.r.pyramid.up_groups[i]])
+    }
+    g.stats.draws += 9
+}
+
+// --- Sprites, ribbons, decals ----------------------------------------------------------
+
+/// Floats of an effect.
+priv const FX_ITEM: u64 = 16
+
+/// Whether the frame has effects to draw.
+fn GpuGraph.has_fx(g: GpuGraph) -> bool needs { sang.core.render_api.GpuHost } {
+    if g.fx.silhouette != 0 { return true }
+    for kind in [GPU_A_SPRITES, GPU_A_RIBBONS, GPU_A_DECALS] {
+        for blend in 0..2u32 { if sang.core.render_api.GpuHost.array_count(kind + blend) != 0 { return true } }
+    }
+    false
+}
+
+fn GpuGraph.need_fx_pipelines(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.fx.ready != 0 { return }
+    let code = GPU_ERR_FX
+    let x = sang.core.render_api.GpuFxPass {}
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX)
+    let shader = gpu_shader([WGSL_GBUF_UNPACK, WGSL_FX], code)?
+    let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
+    x.group_layout = gpu_bind_layout([
+        sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT,
+        read, read, read, read, read, read, sang.core.render_api.GPU_BIND_TEXTURE_RAW | sang.core.render_api.GPU_IN_FRAGMENT,
+    ], code)?
+    let layout = gpu_pipeline_layout([x.group_layout], code)?
+    let vertex = ["vs_sprite_pre", "vs_sprite_add", "vs_ribbon_pre", "vs_ribbon_add", "vs_decal_pre", "vs_decal_add"]
+    let fragment = ["fs_sprite", "fs_ribbon", "fs_decal"]
+    let most: [u64; 3] = [GPU_FX_MAX_SPRITES, GPU_FX_MAX_RIBBON_SEGMENTS, GPU_FX_MAX_DECALS]
+    for i in 0..6u64 {
+        x.pipelines[i] = g.fx_pipeline(layout, shader, vertex[i], fragment[i / 2], i % 2 != 0)?
+        x.buffers[i] = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, most[i / 2] * FX_ITEM * 4, code)?
+    }
+    x.silhouette = g.fx_pipeline(layout, shader, "vs_silhouette", "fs_silhouette", true)?
+    x.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 176, code)?
+    x.ready = 1
+    g.r.fx = x
+}
+
+/// What the effects read of the frame: depth and normals.
+priv fn GpuGraph.need_fx_group(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_FX
+    let x = g.r.fx
+    if x.group != 0 && x.views == g.r.views { return }
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_GROUP)
+    g.r.fx.group = 0
+    let b = x.buffers
+    x.group = gpu_bind_group(x.group_layout, [x.uniform, g.r.depth.view, b[1], b[0], b[3], b[2], b[5], b[4], g.r.gbuffer.targets[0]], code)?
+    x.views = g.r.views
+    g.r.fx = x
+}
+
+priv fn GpuGraph.fx_pipeline(mut g: GpuGraph, layout: u32, shader: u32, vertex: str, fragment: str, additive: bool) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let desc = sang.core.render_api.GpuPipelineDesc { layout, shader }
+    desc.formats[0] = g.r.gbuffer.format
+    desc.blends[0] = if additive { sang.core.render_api.GPU_BLEND_ADD } else { sang.core.render_api.GPU_BLEND_PREMULTIPLIED }
+    g.pipeline(desc, vertex, fragment, GPU_ERR_FX)?
+}
+
+/// Decals, ribbons, then sprites, blended before additive, over the lit image.
+fn GpuGraph.fx_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    g.need_fx_pipelines()?
+    g.need_fx_group()?
+    let x = g.r.fx
+    let s = g.fx
+    let eye = g.scene.frame.eye
+    let values: Vec<f32> = []
+    gpu_push_mat4(mut values, g.scene.frame.view_proj)
+    gpu_push_floats(mut values, [eye[0], eye[1], eye[2], 0.0])
+    gpu_push_floats(mut values, [s.view_dir[0], s.view_dir[1], s.view_dir[2], if s.ortho != 0 { 1.0 } else { 0.0 }])
+    gpu_push_floats(mut values, [s.near, s.far, s.soft_distance, s.decal_offset])
+    gpu_push_floats(mut values, [g.width.to_f32(), g.height.to_f32(), s.xray.to_f32(), 0.0])
+    gpu_push_floats(mut values, [s.sil_pos[0], s.sil_pos[1], s.sil_pos[2], s.sil_half_width])
+    gpu_push_floats(mut values, [s.sil_half_height, s.sil_alpha, if s.silhouette != 0 { 1.0 } else { 0.0 }, 0.0])
+    gpu_push_floats(mut values, [s.sil_color[0], s.sil_color[1], s.sil_color[2], 0.0])
+    g.send(x.uniform, values)
+
+    g.cmd.begin_over(g.r.gbuffer.color_view)
+    g.cmd.bind(0, x.group)
+    let arrays: [u32; 3] = [GPU_A_SPRITES, GPU_A_RIBBONS, GPU_A_DECALS]
+    let counts: [u64; 3] = [0u64; 3]
+    let draws: [u64; 3] = [0u64; 3]
+    for blend in 0..2u64 {
+        for kind in [2u64, 1, 0] {
+            let array = arrays[kind] + blend.to_u32()
+            let count = sang.core.render_api.GpuHost.array_count(array) / FX_ITEM
+            if count == 0 { continue }
+            let i = kind * 2 + blend
+            sang.core.render_api.GpuHost.upload_array(x.buffers[i], array)
+            g.stats.bytes_frame += count * FX_ITEM * 4
+            g.cmd.pipeline(x.pipelines[i])
+            g.cmd.draw(6, count.to_u32(), 0)
+            counts[kind] += count
+            draws[kind] += 1
+        }
+    }
+    if s.silhouette != 0 {
+        g.cmd.pipeline(x.silhouette)
+        g.cmd.draw(6, 1, 0)
+        g.stats.fx_silhouette_draws = 1
+    }
+    g.cmd.end()
+    g.stats.fx_sprites = counts[0]
+    g.stats.fx_ribbon_segments = counts[1]
+    g.stats.fx_decals = counts[2]
+    g.stats.fx_ribbons = (s.ribbons[0] + s.ribbons[1]).to_u64()
+    g.stats.fx_ribbon_points = (s.ribbon_points[0] + s.ribbon_points[1]).to_u64()
+    g.stats.fx_sprite_draws = draws[0]
+    g.stats.fx_ribbon_draws = draws[1]
+    g.stats.fx_decal_draws = draws[2]
+    g.stats.fx_draws = draws[0] + draws[1] + draws[2] + g.stats.fx_silhouette_draws
+    g.stats.draws += g.stats.fx_draws
+}
+
+// --- Render scale -------------------------------------------------------------------------
+
+/// Target of the frame at another size than the window.
+fn GpuGraph.need_scaling(mut g: GpuGraph, width: u32, height: u32) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_POST
+    let s = g.r.scaling
+    if s.ready == 0 {
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_SCALING)
+        s = sang.core.render_api.GpuScaling {}
+        s.group_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+        s.sampler = gpu_screen_sampler(true, code)?
+        let layout = gpu_pipeline_layout([s.group_layout], code)?
+        let shader = gpu_shader([WGSL_DOWN_SAMPLE], code)?
+        let entries = ["fs_downsample", "fs_downsample_sharp", "fs_upscale_bicubic"]
+        for i in 0..3u64 { s.pipelines[i] = g.screen_pipeline(layout, shader, entries[i], g.r.window_format, 0, code)? }
+        s.ready = 1
+        g.r.scaling = s
+    }
+    if s.target != 0 && s.width == width && s.height == height { return }
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_SCALING_TARGET)
+    g.r.scaling.target = 0
+    s.target = gpu_target(width, height, g.r.window_format, code)?
+    s.group = gpu_bind_group(s.group_layout, [s.target, s.sampler], code)?
+    s.width = width
+    s.height = height
+    g.r.scaling = s
+}
+
+fn GpuGraph.resample(mut g: GpuGraph, target: u32) {
+    let s = g.r.scaling
+    g.cmd.fullscreen(target, BLACK, s.pipelines[g.session.upscale_mode], [s.group])
+}
+
+// --- Timing ----------------------------------------------------------------------------------
+
+const GPU_STAMP_START: u32 = 0
+const GPU_STAMP_SHADOW: u32 = 1
+const GPU_STAMP_GBUFFER: u32 = 2
+const GPU_STAMP_OCCLUSION: u32 = 3
+const GPU_STAMP_LIGHTING: u32 = 4
+const GPU_STAMP_REFLECTIONS: u32 = 5
+const GPU_STAMP_FX: u32 = 6
+const GPU_STAMP_BLOOM: u32 = 7
+const GPU_STAMP_COMPOSITE: u32 = 8
+const GPU_STAMP_FXAA: u32 = 9
+const GPU_STAMP_UPSCALE: u32 = 10
+
+fn GpuGraph.need_timing(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } {
+    if g.session.timing == 0 || g.r.timing.queries != 0 || g.r.device.timestamps == 0 { return }
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TIMING)
+    let count = GPU_TIMING_TICKS
+    let buffer = sang.core.render_api.GpuHost.buffer(sang.core.render_api.GPU_BUF_RESOLVE | sang.core.render_api.GPU_BUF_COPY_SRC, count * 8)
+    let queries = sang.core.render_api.GpuHost.timestamps(count.to_u32())
+    if buffer == 0 || queries == 0 { gpu_set_error(GPU_ERR_TIMING); return }
+    g.r.timing = sang.core.render_api.GpuTiming { queries, buffer }
+}
+
+/// Marks the end of a pass when the application measures.
+fn GpuGraph.stamp(mut g: GpuGraph, index: u32) {
+    if g.session.timing != 0 && g.r.timing.queries != 0 { g.cmd.timestamp(g.r.timing.queries, index) }
+}

@@ -86,9 +86,9 @@ test "my_game: fixed clock bounds catch-up" {
 }
 
 test "my_game: isometric camera projects world to screen" {
-    let cam = sang.iso_camera(math.Vec3.ZERO, 10.0f32, 5.0f32)
-    let vp = sang.ortho_view_projection(cam, 960.0f32, 600.0f32)
-    let p = sang.project_point(vp, math.Vec3.ZERO, 960.0f32, 600.0f32)
+    let cam = sang.render.iso_camera(math.Vec3.ZERO, 10.0f32, 5.0f32)
+    let vp = sang.render.ortho_view_projection(cam, 960.0f32, 600.0f32)
+    let p = sang.render.project_point(vp, math.Vec3.ZERO, 960.0f32, 600.0f32)
     assert p.visible
 }
 ```
