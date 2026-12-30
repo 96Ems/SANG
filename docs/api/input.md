@@ -4,11 +4,13 @@ Native mouse handling, screen-to-XZ picking, interaction helpers, reference
 meshes, and debug metrics.
 
 Pure input packages live in `sang.core.input` (`sang/core/input/`,
-namespace `sang.core.input`, `caps: []`, no deps). Host-event adapters
-(`ui.engine.HostEvent` conversions, window polling, camera picking) and the
-gamepad FFI service stay in the `sang` package for the V1 split. Host code
-adds `Dep { name: "sang.core.input" }` for pure types and functions and
-`Dep { name: "sang" }` for the adapters.
+namespace `sang.core.input`, `caps: []`, no deps). Host-event adapters,
+window polling and mouse picking live in `sang.render` (`mouse_host.blood`);
+the gamepad FFI service and keyboard host-event adapters live in
+`sang.platform.input` (`input_host.blood`). Host code adds
+`Dep { name: "sang.core.input" }` for pure types and functions,
+`Dep { name: "sang.render" }` for mouse/picking adapters, and
+`Dep { name: "sang.platform.input", allow_ffi: true }` for the gamepad host.
 
 ## Native mouse and screen-to-XZ picking — `sang.core.input` + host adapters
 
@@ -16,8 +18,8 @@ Mouse state is derived from raw host events (EV_MOVE=3 / EV_DOWN=4 / EV_UP=5,
 fixed-point coordinates x16 (1/16 pt) in `a`/`b`, button in `mods`:
 0=left, 1=right, 2=middle). Pure state and event constructors live in
 `sang/core/input/mouse.blood` with `InputEvent`; host adapters in
-`sang/mouse_host.blood` convert `ui.engine.HostEvent`, poll the UI window
-and expose orthographic picking. **No vendored host change**.
+`sang/render/mouse_host.blood` (package `sang.render`) convert
+`ui.engine.HostEvent`, poll the UI window and expose orthographic picking. **No vendored host change**.
 
 | Item | Package | Signature |
 |---|---|---|
@@ -30,13 +32,13 @@ and expose orthographic picking. **No vendored host change**.
 | `mouse_event_move` | `sang.core.input` | `(x, y, t_ns) -> InputEvent` — headless EV_MOVE constructor |
 | `mouse_event_down` | `sang.core.input` | `(x, y, button, t_ns) -> InputEvent` — headless EV_DOWN constructor |
 | `mouse_event_up` | `sang.core.input` | `(x, y, button, t_ns) -> InputEvent` — headless EV_UP constructor |
-| `mouse_handle_event` | `sang` | `(state, ev: ui.engine.HostEvent) -> MouseState` — host adapter |
-| `mouse_handle_events` | `sang` | `(state, events: [ui.engine.HostEvent], count: u64) -> MouseState` — host adapter |
-| `mouse_event_move`, `mouse_event_down`, `mouse_event_up` | `sang` | same arguments, return `ui.engine.HostEvent` — host adapters for injection |
-| `PollMouseResult`, `poll_window_mouse` | `sang` | window poll result and extraction (`sang/mouse_host.blood`) |
-| `pick_ray_ortho` | `sang` | `(cam: OrthoCamera, sx, sy, width, height) -> (Vec3, Vec3)` — (origin, direction) of world ray |
-| `pick_xz` | `sang` | `(cam, sx, sy, width, height) -> Option<Vec3>` — intersection with XZ plane (y=0) |
-| `pick_dash_direction` | `sang` | `(cam, sx, sy, width, height, from: Vec3) -> Vec3` — normalized XZ direction toward picked point |
+| `mouse_handle_event` | `sang.render` | `(state, ev: ui.engine.HostEvent) -> MouseState` — host adapter |
+| `mouse_handle_events` | `sang.render` | `(state, events: [ui.engine.HostEvent], count: u64) -> MouseState` — host adapter |
+| `mouse_event_move`, `mouse_event_down`, `mouse_event_up` | `sang.render` | same arguments, return `ui.engine.HostEvent` — host adapters for injection |
+| `PollMouseResult`, `poll_window_mouse` | `sang.render` | window poll result and extraction (`sang/mouse_host.blood`) |
+| `pick_ray_ortho` | `sang.render` | `(cam: OrthoCamera, sx, sy, width, height) -> (Vec3, Vec3)` — (origin, direction) of world ray |
+| `pick_xz` | `sang.render` | `(cam, sx, sy, width, height) -> Option<Vec3>` — intersection with XZ plane (y=0) |
+| `pick_dash_direction` | `sang.render` | `(cam, sx, sy, width, height, from: Vec3) -> Vec3` — normalized XZ direction toward picked point |
 
 **Ortho picking**: all rays are parallel to the view direction.
 `pick_ray_ortho` unprojects two NDC points (near z=0, far z=1) via the
@@ -48,14 +50,14 @@ normalizes (`ZERO` if picking fails or points coincide).
 
 ```blood
 // In the viewer loop: scan raw events before UI routing (host adapters).
-let mouse = sang.mouse_handle_events(mouse, into, n)
+let mouse = sang.render.mouse_handle_events(mouse, into, n)
 // Picking for the crosshair:
-let aim = sang.pick_xz(cam, mouse.x, mouse.y, width, height)
+let aim = sang.render.pick_xz(cam, mouse.x, mouse.y, width, height)
 // Dash toward cursor:
-let dash_dir = sang.pick_dash_direction(cam, mouse.x, mouse.y, width, height, state.position)
+let dash_dir = sang.render.pick_dash_direction(cam, mouse.x, mouse.y, width, height, state.position)
 ```
 
-## Reference mesh — `mesh.blood`
+## Reference mesh — `sang.render.mesh` (`sang/render/mesh.blood`)
 
 `CubeTri`, `CUBE_VERTICES` (8), `CUBE_TRIANGLES` (12, outward winding),
 `cube_mesh(yaw, pitch, camera, width, height) -> Vec<ui.engine.TriInst>`
@@ -83,16 +85,17 @@ Pure UI and keyboard helpers: `UiRect`, `ui_rect_contains`,
 `ListNav` (`list_nav_new`, `list_nav_clamp`, `list_nav_move`), key
 constants and `EV_KEY`/`EV_TEXT`/`EV_KEY_UP`. The event constructors
 `key_event_named`, `key_event_text` and `key_event_up` return
-`InputEvent` in `sang.core.input`; the `sang` package keeps host
+`InputEvent` in `sang.core.input`; `sang.platform.input` keeps host
 adapters with the same names that return `ui.engine.HostEvent`.
 
-## Gamepad — state in `sang.core.input`, host in `sang`
+## Gamepad — state in `sang.core.input`, host in `sang.platform.input`
 
 Pure gamepad state, dead zones, injection and wire decoding live in
 `sang/core/input/gamepad.blood`. Raw polling through the FFI C layer
 (evdev on Linux: `/dev/input/event*`, hot-plug by periodic rescan,
 FF_RUMBLE vibration; XInput on Windows: loaded at runtime) lives in
-`sang/input_host.blood` with the C sources `gamepad_host.c`,
+`sang/platform/input/input_host.blood` (package `sang.platform.input`) with
+the C sources `gamepad_host.c`,
 `gamepad_linux.c`, `gamepad_win.c`, `gamepad_none.c`. Up to
 `GAMEPAD_MAX_SLOTS` slots; no view crosses the FFI: each slot is read back as
 3 packed u64 words through `GamepadHost.slot_word`. Dead zones are applied
@@ -110,18 +113,18 @@ injects raw states without hardware or any C call. Mutating helpers take a
 | `GamepadState` | `sang.core.input` | struct Copy — slot state after dead zones: sticks in -1..1, triggers in 0..1 |
 | `Gamepads` | `sang.core.input` | struct — `states` (Vec of `GAMEPAD_MAX_SLOTS` `GamepadState`), `generation`, `stick_deadzone`, `trigger_deadzone` |
 | `gamepads_new()` | `sang.core.input` | `-> Gamepads` — disconnected slots, generation 1, dead zones 0.20 (stick) / 0.05 (trigger) |
-| `GamepadHost` | `sang` | `pub extern service` (`sang_gamepad_*` symbols): `poll()`, `slot_word(slot, word)`, `generation()`, `rumble(index, low, high)`; provide at the root with `provide { sang.GamepadHost } { .. }` |
+| `GamepadHost` | `sang.platform.input` | `pub extern service` (`sang_gamepad_*` symbols): `poll()`, `slot_word(slot, word)`, `generation()`, `rumble(index, low, high)`; provide at the root with `provide { sang.platform.input.GamepadHost } { .. }` |
 | `apply_stick_deadzone(x, y, deadzone)` | `sang.core.input` | `-> (f32, f32)` — radial dead zone with rescale; `deadzone` clamped to 0..0.95 |
 | `apply_trigger_deadzone(v, deadzone)` | `sang.core.input` | `-> f32` — linear dead zone with rescale; input clamped to 0..1 |
 | `gamepad_button_down(s, mask)` | `sang.core.input` | `-> bool` — connected and every bit of `mask` down |
 | `gamepads_connected_count(g)` | `sang.core.input` | `-> u64` — connected slots |
-| `gamepads_poll(mut g)` | `sang` | in place; needs `GamepadHost`; decodes all slots, applies dead zones, bumps `generation` on connect/disconnect (hot-plug) |
+| `gamepads_poll(mut g)` | `sang.platform.input` | in place; needs `GamepadHost`; decodes all slots, applies dead zones, bumps `generation` on connect/disconnect (hot-plug) |
 | `gamepads_inject(mut g, index, raw)` | `sang.core.input` | in place; no C call; same dead zones and generation rule; out-of-range `index` ignored |
-| `gamepads_rumble(g, index, low, high)` | `sang` | `-> bool`; needs `GamepadHost`; `low`/`high` in 0..1 (low-frequency/strong and high-frequency/weak motors, (0, 0) stops); false when the slot is empty or rumble is unsupported |
+| `gamepads_rumble(g, index, low, high)` | `sang.platform.input` | `-> bool`; needs `GamepadHost`; `low`/`high` in 0..1 (low-frequency/strong and high-frequency/weak motors, (0, 0) stops); false when the slot is empty or rumble is unsupported |
 
 ```blood
-// Each frame, at the game root (provide { sang.GamepadHost } { .. }):
-sang.gamepads_poll(mut pads)
+// Each frame, at the game root (provide { sang.platform.input.GamepadHost } { .. }):
+sang.platform.input.gamepads_poll(mut pads)
 let stick = pads.states[0u64]
 if sang.core.input.gamepad_button_down(stick, sang.core.input.PAD_BTN_A) { jump() }
 let move_x = stick.left_x
@@ -146,7 +149,7 @@ text file. Pure Blood; mutating helpers take a `mut` parameter and work in
 place. Key codes are the host codes of `interaction.blood`: named keys
 arrive as EV_KEY, characters as EV_TEXT, releases as EV_KEY_UP. Pure
 `keys_handle_event` takes `InputEvent`; the host adapter
-`sang.keys_handle_event` takes `ui.engine.HostEvent`.
+`sang.platform.input.keys_handle_event` takes `ui.engine.HostEvent`.
 
 | Item | Package | Signature / contract |
 |---|---|---|
@@ -181,8 +184,8 @@ attack.push(.Key { code: 32i32 })                       // Space
 attack.push(.PadButton { pad: 0u64, mask: sang.core.input.PAD_BTN_A })
 sang.core.input.action_bind(mut set, move "attack", move attack)
 // Each frame, for each raw host event then once per frame:
-sang.keys_handle_event(mut keys, ev)                    // host adapter
-sang.gamepads_poll(mut pads)
+sang.platform.input.keys_handle_event(mut keys, ev)                    // host adapter
+sang.platform.input.gamepads_poll(mut pads)
 if sang.core.input.action_down(set, "attack", keys, mouse, pads) { fire() }
 // Persist and restore (needs std.sys.Fs):
 sang.core.input.actions_save(set, "controls.txt")?

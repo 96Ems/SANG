@@ -1,8 +1,10 @@
 # Game proofs
 
-Deterministic game proofs: per-step fingerprints, replay logs and comparison,
-crash replays with minimization, and a traversal bot. CPU-only: no GPU, no
-window, no clock. See [the design](../design/game-proofs.md).
+Deterministic game proofs (package `sang.proofs`, folder `sang/proofs/`,
+namespace `sang.proofs`, caps `[.Fs]`, deps `minimal`, `sang.collision`,
+`sang.nav.grid`, `sang.core.time`; 18 tests): per-step fingerprints, replay
+logs and comparison, crash replays with minimization, and a traversal bot.
+CPU-only: no GPU, no window, no clock. See [the design](../design/game-proofs.md).
 
 ## Fingerprints — `replay.blood`
 
@@ -20,7 +22,7 @@ values, in a fixed field order.
 | `proof_hash_bool` | `fn (mut h: ProofHasher, v: bool)`, in place |
 | `proof_hash_bytes` | `fn (mut h: ProofHasher, bytes: [u8])`, in place |
 | `proof_hasher_value` | `fn (h: ProofHasher) -> u64` |
-| `engine_state_hash` | `fn (s: EngineState) -> u64`, mirrors `same_state` (debug field not hashed) |
+| `engine_state_hash` | `fn (s: minimal.EngineState) -> u64`, mirrors `same_state` (debug field not hashed) |
 | `ProofChain` | rolling chain: `pub tick: u64` + priv hash |
 | `proof_chain_new` | `fn (seed: u64) -> ProofChain` |
 | `proof_chain_step` | `fn (mut c: ProofChain, state_hash: u64) -> u64`, per-step fingerprint |
@@ -39,7 +41,7 @@ let divergence = proof_first_divergence(run_a.view_of(), run_b.view_of())
 ## Replay logs — `replay.blood`
 
 One u32 input word per tick (tick = index); the word meaning is game-defined.
-`replay_input_default` maps words to the base engine `Input` (1 Left, 2 Right,
+`replay_input_default` maps words to `minimal.Input` (1 Left, 2 Right,
 3 Up, 4 Down, 5 Reset, anything else Idle).
 
 | Item | Signature |
@@ -52,13 +54,13 @@ One u32 input word per tick (tick = index); the word meaning is game-defined.
 | `replay_push` | `fn (mut log: ReplayLog, input: u32)`, in place |
 | `replay_len` | `fn (log: ReplayLog) -> u64` |
 | `replay_input` | `fn (log: ReplayLog, tick: u64) -> Option<u32>` |
-| `replay_input_default` | `fn (word: u32) -> Input` |
+| `replay_input_default` | `fn (word: u32) -> minimal.Input` |
 | `replay_encode` | `fn (log: ReplayLog) -> Vec<u8>` envelope + payload |
 | `replay_decode` | `fn (bytes: Bytes) -> ReplayLog fails { ReplayError }` |
 | `replay_write` | `fn (path: str, log: ReplayLog) needs { Fs } fails { IoError }` |
 | `replay_read` | `fn (path: str) -> ReplayLog needs { Fs } fails { IoError, ReplayError }` |
-| `EngineReplay` | `{ pub final_state: EngineState, pub fingerprints: Vec<u64> }` |
-| `replay_run_engine` | `fn (log: ReplayLog, move initial: EngineState, map: fn (u32) -> Input) -> EngineReplay` |
+| `EngineReplay` | `{ pub final_state: minimal.EngineState, pub fingerprints: Vec<u64> }` |
+| `replay_run_engine` | `fn (log: ReplayLog, move initial: minimal.EngineState, map: fn (u32) -> minimal.Input) -> EngineReplay` |
 
 File layout: magic 8 (`SANGRPLY`) + format u32 + flags u32 + payload length u64
 + FNV-1a 64 + payload (seed u64 + count u64 + count words u32, little-endian).

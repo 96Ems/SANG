@@ -1,0 +1,266 @@
+/// Hot reload of models and textures during development, on top of the
+/// resource registry (resources.blood) and its single worker.
+///
+/// Opt-in: a game that never calls reload_poll pays nothing — a shipped
+/// game keeps calling resource_poll and no file is ever opened for
+/// watching.
+///
+/// Change detection: reload_poll fingerprints watched files with the
+/// BLAKE3 hash of the ENTIRE content (std.hash.Blake3, streamed in 64 KiB
+/// chunks through std.sys.Fs; the first 8 digest bytes are kept). The scan
+/// is bounded: at most one file per call, round-robin, spread so that every
+/// watched file is checked about once per cadence_ns (default 500 ms, or one
+/// file per frame when there are more files than frames; tune with
+/// reload_set_cadence). A file whose reload is pending is skipped. Hashing stays on the calling thread on purpose: the
+/// single worker is kept for loads only, so hash requests never queue
+/// behind multi-megabyte loads and delay activation; the measured cost of
+/// the bounded scan is reported by the slow measurement test.
+///
+/// A reload streams through the same per-frame send budget as any resource
+/// (no frame spike); the old version stays active until the new one is
+/// Active, then the old GPU model and textures are freed (gpu_free_model /
+/// gpu_free_texture) and the watch swaps to the new id. An invalid file
+/// leaves the old version active and records the error message for the game
+/// to display (reload_message); saving a valid file again triggers a new
+/// reload on the next scan and clears the message.
+namespace sang.core.resources
+
+/// Slot answer of reload_watch when the resource id is unknown.
+pub const RELOAD_NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const RL_SENTINEL: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const RL_CHUNK: u64 = 65536u64
+priv const RL_CADENCE_NS: u64 = 500000000u64
+
+/// One watched file: the resource id to draw (current), the reload in
+/// flight (pending, 0 when none), the last content hash and the last error
+/// message.
+pub struct ReloadWatch {
+    pub path: str
+    pub current: u64
+    pub pending: u64
+    pub hash: u64
+    pub message: str
+}
+
+/// The watched files of a game plus the scan schedule. Empty by default:
+/// no cost.
+pub struct ReloadSet {
+    pub watches: Vec<ReloadWatch>
+    pub last_scan_ns: u64
+    pub next_slot: u64
+    pub cadence_ns: u64
+}
+
+@overflow(wrap)
+priv fn rl_digest_u64(d: [u8; 32]) -> u64 {
+    let r = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        r = r | (d[i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    r
+}
+
+/// BLAKE3 of the entire file content (first 8 digest bytes, little endian),
+/// or .None when the file cannot be read right now (missing, mid-write).
+/// Full-content BLAKE3 fingerprint used by reload_tests (first 8 digest bytes).
+pub fn rl_fingerprint(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match move opened {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let res: Option<u64> = try {
+        let len = std.sys.Fs.size(fd)?
+        let h = std.hash.Blake3.new()
+        let buf = std.bytes.Bytes.new()
+        let off = 0u64
+        while off < len {
+            let want = len - off
+            if want > RL_CHUNK {
+                want = RL_CHUNK
+            }
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, off, want, mut buf)?
+            if n == 0u64 {
+                break
+            }
+            h.update(buf.view_of())
+            off += n
+        }
+        let digest = h.finish()
+        .Some(rl_digest_u64(digest))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+pub fn reload_set_new() -> ReloadSet {
+    ReloadSet {
+        watches: Vec.with_capacity<ReloadWatch>(4u64),
+        last_scan_ns: 0u64,
+        next_slot: 0u64,
+        cadence_ns: RL_CADENCE_NS,
+    }
+}
+
+/// Sets the target delay between two checks of the same file, in
+/// nanoseconds (default 500 ms, shared by all the watched files). 0 scans
+/// one file per call.
+pub fn reload_set_cadence(mut set: ReloadSet, ns: u64) {
+    set.cadence_ns = ns
+}
+
+/// Opts the file behind a resource id into hot reload and answers the watch
+/// slot, or RELOAD_NO_SLOT when the id is unknown. Watching the same path
+/// twice answers the existing slot. The first scan of a file records the
+/// baseline hash without requesting anything.
+pub fn reload_watch(mut set: ReloadSet, reg: ResourceRegistry, id: u64) -> u64 {
+    let i = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].id == id {
+            let path = reg.entries[i].path.clone()
+            let s = 0u64
+            while s < set.watches.len() {
+                if set.watches[s].path == path {
+                    return s
+                }
+                s += 1u64
+            }
+            set.watches.push(ReloadWatch {
+                path: path, current: id, pending: 0u64,
+                hash: RL_SENTINEL, message: "",
+            })
+            return set.watches.len() - 1u64
+        }
+        i += 1u64
+    }
+    RELOAD_NO_SLOT
+}
+
+/// The resource id the game should draw for this watch: the old version
+/// until a reload finishes and swaps. 0 when the slot is out of range.
+pub fn reload_current(set: ReloadSet, slot: u64) -> u64 {
+    if slot >= set.watches.len() {
+        return 0u64
+    }
+    set.watches[slot].current
+}
+
+/// The id of the reload in flight for this watch, 0 when none.
+pub fn reload_pending(set: ReloadSet, slot: u64) -> u64 {
+    if slot >= set.watches.len() {
+        return 0u64
+    }
+    set.watches[slot].pending
+}
+
+/// The last reload error message, for the game to display ("" when the
+/// last reload succeeded or none has run yet).
+pub fn reload_message(set: ReloadSet, slot: u64) -> str {
+    if slot >= set.watches.len() {
+        return ""
+    }
+    set.watches[slot].message.clone()
+}
+
+/// Marks an entry released and drops its CPU payload (the GPU objects are
+/// freed separately by the caller).
+priv fn rl_release_entry(mut reg: ResourceRegistry, id: u64) {
+    let i = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].id == id {
+            reg.entries[i].state = sang.render.RES_RELEASED
+            reg.entries[i].has_model = false
+            reg.entries[i].model = sang.render.GpuModelData { vertices: [], indices: [], materials: [], joint_count: 0u64, primitive_count: 0u64 }
+            reg.entries[i].palette = []
+            reg.entries[i].textures = []
+            reg.entries[i].tex_ids = []
+            reg.entries[i].bounds_joints = []
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Swaps a watch to its finished reload: frees the old GPU model and
+/// textures, releases the old entry, and points current at the new id.
+priv fn rl_swap(mut set: ReloadSet, mut reg: ResourceRegistry, slot: u64) needs { sang.core.render_api.GpuHost } {
+    let old = set.watches[slot].current
+    let new = set.watches[slot].pending
+    let old_model = resource_model_id(reg, old)
+    if old_model != 0u64 {
+        let _ = sang.render.gpu_free_model(old_model)
+    }
+    let old_tex = resource_tex_ids(reg, old)
+    let t = 0u64
+    while t < old_tex.len() {
+        let _ = sang.render.gpu_free_texture(old_tex[t])
+        t += 1u64
+    }
+    rl_release_entry(mut reg, old)
+    set.watches[slot].current = new
+    set.watches[slot].pending = 0u64
+    set.watches[slot].message = ""
+}
+
+/// Per frame, when hot reload is enabled: on cadence, scans ONE watched
+/// file (round-robin) and requests a reload through the same channel and
+/// single worker when its content hash changed; then drives the registry
+/// with the same send budget as resource_poll, and swaps (freeing the old
+/// GPU objects) or records the error when a reload finishes. Answers the
+/// bytes sent this frame, like resource_poll.
+pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>, budget_bytes: u64) -> u64 needs { std.sys.Fs, sang.core.render_api.GpuHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let count = set.watches.len()
+    if count > 0u64 && now >= set.last_scan_ns && now - set.last_scan_ns >= set.cadence_ns / count {
+        set.last_scan_ns = now
+        let idx = set.next_slot
+        if idx >= set.watches.len() {
+            idx = 0u64
+        }
+        set.next_slot = idx + 1u64
+        // A file whose reload is pending is not scanned: recording its hash
+        // now would lose a save made before the reload finishes. The hash is
+        // recorded only once the request is accepted, for the same reason.
+        let fp = if set.watches[idx].pending == 0u64 { rl_fingerprint(set.watches[idx].path) } else { Option<u64>.None }
+        if fp is .Some {
+            let h = fp ?? 0u64
+            if set.watches[idx].hash == RL_SENTINEL {
+                set.watches[idx].hash = h
+            } else if h != set.watches[idx].hash {
+                let nid = resource_request(mut reg, req, set.watches[idx].path.clone())
+                if nid != 0u64 {
+                    set.watches[idx].pending = nid
+                    set.watches[idx].hash = h
+                }
+            }
+        }
+    }
+    let sent = resource_poll(mut reg, res, budget_bytes)
+    let s2 = 0u64
+    while s2 < set.watches.len() {
+        let pend = set.watches[s2].pending
+        if pend != 0u64 {
+            let st = resource_state(reg, pend)
+            if st == sang.render.RES_ACTIVE {
+                rl_swap(mut set, mut reg, s2)
+            } else if st == sang.render.RES_ERROR {
+                let e = resource_error(reg, pend)
+                set.watches[s2].message = e.1
+                set.watches[s2].pending = 0u64
+                rl_release_entry(mut reg, pend)
+            }
+        }
+        s2 += 1u64
+    }
+    sent
+}

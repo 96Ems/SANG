@@ -1,0 +1,507 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_lighting — from the G-buffer to the lit image.
+//
+//   G-buffer -> lighting (lights, shadow, volume, environment) -> reflections.
+//
+// The environment has two shaders: the plain one, and the extended one used as
+// soon as a sky, a detail, water, fog or ambient occlusion is on.
+// ============================================================================
+
+// --- G-buffer ------------------------------------------------------------------
+
+/// Creates what every lit frame needs. 16-bit floats are tried first, then
+/// 32-bit ones, whose values cannot be filtered.
+fn GpuGraph.need_lighting(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.lighting.ready != 0 { return }
+    g.need_volume()?
+    let done = try {
+        g.create_lighting(sang.core.render_api.GPU_FMT_RGBA16F)?
+        true
+    } catch { GpuFail { .. } => false }
+    if !done { g.create_lighting(sang.core.render_api.GPU_FMT_RGBA32F)? }
+}
+
+/// Binding of a texture in the format of the lit image.
+fn GpuGraph.image_binding(g: GpuGraph) -> u32 {
+    sang.core.render_api.GPU_IN_FRAGMENT | (if g.r.gbuffer.format == sang.core.render_api.GPU_FMT_RGBA32F { sang.core.render_api.GPU_BIND_TEXTURE_RAW } else { sang.core.render_api.GPU_BIND_TEXTURE })
+}
+
+/// Whether blurs can read the lit image between two texels.
+fn GpuGraph.filterable(g: GpuGraph) -> bool { g.r.gbuffer.format != sang.core.render_api.GPU_FMT_RGBA32F }
+
+priv fn GpuGraph.create_lighting(mut g: GpuGraph, format: u32) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_GPU_INIT
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_LIGHTING)
+    g.r.gbuffer = sang.core.render_api.GpuGbuffer { format, formats: [sang.core.render_api.GPU_FMT_RGB10A2, sang.core.render_api.GPU_FMT_RGBA8_SRGB, if g.r.device.rg11b10 != 0 { sang.core.render_api.GPU_FMT_RG11B10F } else { format }] }
+    let l = sang.core.render_api.GpuLighting {}
+    let image = g.image_binding()
+    let uniform = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT
+    let depth = sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT
+    let layers = sang.core.render_api.GPU_BIND_TEXTURE_ARRAY | sang.core.render_api.GPU_IN_FRAGMENT
+
+    let shader = gpu_shader([WGSL_GBUF_UNPACK, WGSL_SHADOW, WGSL_LIGHTING], code)?
+    l.frame_layout = gpu_bind_layout([uniform, uniform], code)?
+    l.gbuffer_layout = gpu_bind_layout([image, image, image, depth, layers, sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT, layers], code)?
+    l.shadow_layout = gpu_bind_layout([uniform, depth, sang.core.render_api.GPU_BIND_SAMPLER_COMPARE | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    l.pipeline = g.screen_pipeline(gpu_pipeline_layout([l.frame_layout, l.gbuffer_layout, l.shadow_layout], code)?, shader, "fs_lighting", format, 0, code)?
+    l.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuDeferred>(), code)?
+    l.lights = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, GPU_MAX_LIGHTS * std.mem.size_of<sang.core.render_api.GpuLight>(), code)?
+    l.frame_group = gpu_bind_group(l.frame_layout, [l.uniform, l.lights], code)?
+
+    let composite = gpu_shader([WGSL_GBUF_UNPACK, WGSL_SHADOW, WGSL_COMPOSITE], code)?
+    l.composite_frame_layout = gpu_bind_layout([uniform], code)?
+    l.composite_image_layout = gpu_bind_layout([image, image, image, image, depth], code)?
+    l.composite = g.screen_pipeline(gpu_pipeline_layout([l.composite_frame_layout, l.composite_image_layout, l.shadow_layout], code)?, composite, "fs_composite", g.r.window_format, 0, code)?
+    l.composite_frame_group = gpu_bind_group(l.composite_frame_layout, [l.uniform], code)?
+
+    // Without a shadow the same shader reads one texel and a uniform of zeros.
+    l.shadow_sampler = gpu_sampler(sang.core.render_api.GpuSamplerDesc { mag_linear: 0, min_linear: 0, compare: 1 }, code)?
+    l.shadow_uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuShadowUniform>(), code)?
+    let no_uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuShadowUniform>(), code)?
+    let no_map = gpu_target(1, 1, sang.core.render_api.GPU_FMT_DEPTH32F, code)?
+    l.no_shadow_group = gpu_bind_group(l.shadow_layout, [no_uniform, no_map, l.shadow_sampler], code)?
+
+    l.merged_pipeline = g.geometry_pipeline(g.r.core.layout, g.r.core.shader, "fs_gbuffer", true, false, .Gbuffer, code)?
+    l.model_pipelines = g.model_pipelines(g.r.skin.layout, g.r.skin.shader, "fs_gbuffer", .Gbuffer, code)?
+
+    let xray = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_SKIN_RENDER_FS, WGSL_XRAY_FS], code)?
+    let xray_layout = gpu_bind_layout([uniform], code)?
+    l.xray_uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 48, code)?
+    l.xray_group = gpu_bind_group(xray_layout, [l.xray_uniform], code)?
+    // Only what is hidden: tints the base color, adds to the emission.
+    l.xray_pipeline = g.pipeline(sang.core.render_api.GpuPipelineDesc {
+        layout: gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, xray_layout], code)?,
+        shader: xray,
+        depth: sang.core.render_api.GPU_DEPTH_BEHIND,
+        target_count: 3,
+        formats: g.r.gbuffer.formats,
+        write_masks: [0, 1, 1],
+        blends: [0, sang.core.render_api.GPU_BLEND_OVER_KEEP_ALPHA, sang.core.render_api.GPU_BLEND_ADD],
+    }, "vs_main", "fs_gbuffer_xray", code)?
+    l.ready = 1
+    g.r.lighting = l
+}
+
+/// Targets of the size of the frame, and the groups that read them.
+fn GpuGraph.need_gbuffer(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let b = g.r.gbuffer
+    if b.color_view != 0 && b.width == g.width && b.height == g.height && b.views == g.r.views { return }
+    let code = GPU_ERR_GPU_INIT
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_GBUFFER)
+    g.r.gbuffer.color_view = 0
+    for i in 0..3u64 { b.targets[i] = gpu_target(g.width, g.height, b.formats[i], code)? }
+    b.color = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: b.format, usage: sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_SRC }), code)?
+    b.color_view = gpu_need(sang.core.render_api.GpuHost.view(b.color), code)?
+    let t = b.targets
+    let depth = g.r.depth.view
+    let v = g.r.volume
+    g.r.lighting.gbuffer_group = gpu_bind_group(g.r.lighting.gbuffer_layout, [t[0], t[1], t[2], depth, v.weights_view, v.sampler, v.direction_view], code)?
+    g.r.lighting.composite_image_group = gpu_bind_group(g.r.lighting.composite_image_layout, [b.color_view, t[0], t[1], t[2], depth], code)?
+    g.r.views += 1
+    b.width = g.width
+    b.height = g.height
+    b.views = g.r.views
+    g.r.gbuffer = b
+    g.stats.gbuffer_builds += 1
+}
+
+/// Uniform and lights of the frame.
+fn GpuGraph.lighting_uniforms(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } {
+    let lights = sang.core.render_api.GpuHost.array_count(GPU_A_LIGHTS)
+    let d = g.scene.deferred
+    let eye = g.scene.frame.eye
+    d.clear_color = g.scene.frame.clear_color
+    d.eye = [eye[0], eye[1], eye[2], d.eye[3]]
+    d.params[3] = lights.to_f32()
+    d.params2[0] = g.width.to_f32()
+    d.params2[1] = g.height.to_f32()
+    let size = std.mem.size_of<sang.core.render_api.GpuDeferred>()
+    sang.core.render_api.GpuHost.upload_deferred(g.r.lighting.uniform, 0, size, d, 1)
+    g.scene.deferred = d
+    sang.core.render_api.GpuHost.upload_array(g.r.lighting.lights, GPU_A_LIGHTS)
+    g.stats.bytes_frame += size + lights * std.mem.size_of<sang.core.render_api.GpuLight>()
+}
+
+fn GpuGraph.xray_uniform(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } {
+    let c = g.session.xray_color
+    let p = g.session.xray_params
+    let values: Vec<f32> = []
+    gpu_push_floats(mut values, [c[0], c[1], c[2], 1.0, p[0], p[1], p[2], p[3], g.width.to_f32(), g.height.to_f32(), 2.0, 0.0])
+    g.send(g.r.lighting.xray_uniform, values)
+}
+
+fn GpuGraph.lighting_pass(mut g: GpuGraph, extended: bool, shadow_group: u32) {
+    let l = g.r.lighting
+    let color = g.scene.frame.clear_color
+    let target = g.r.gbuffer.color_view
+    if extended {
+        g.cmd.fullscreen(target, color, g.r.env.pipeline, [l.frame_group, l.gbuffer_group, shadow_group, g.r.env.group])
+    } else {
+        g.cmd.fullscreen(target, color, l.pipeline, [l.frame_group, l.gbuffer_group, shadow_group])
+    }
+    g.stats.draws += 1
+}
+
+// --- Environment ------------------------------------------------------------------
+
+priv const ENV_MAP_SIDE: u32 = 256
+priv const ENV_MAP_LEVELS: u32 = 6
+priv const MATERIAL_SIDE: u32 = 512
+priv const MATERIAL_LAYERS: u32 = 4
+priv const MATERIAL_LEVELS: u32 = 10
+
+fn GpuGraph.need_env(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.env.ready != 0 { return }
+    let code = GPU_ERR_ENV
+    let e = sang.core.render_api.GpuEnvPass { map_version: g.r.env.map_version }
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_ENV)
+    let image = g.image_binding()
+    let smooth = sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT
+    let texture = sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT
+    e.group_layout = gpu_bind_layout([
+        sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT,
+        image, if g.filterable() { smooth } else { sang.core.render_api.GPU_BIND_SAMPLER_NEAREST | sang.core.render_api.GPU_IN_FRAGMENT },
+        texture, smooth,
+        sang.core.render_api.GPU_BIND_TEXTURE_ARRAY | sang.core.render_api.GPU_IN_FRAGMENT, smooth,
+        texture,
+    ], code)?
+    e.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuEnv>(), code)?
+    e.ao_sampler = gpu_screen_sampler(g.filterable(), code)?
+    e.no_ao = gpu_target(1, 1, g.r.gbuffer.format, code)?
+
+    let l = g.r.lighting
+    let shader = gpu_shader([WGSL_GBUF_UNPACK, WGSL_SHADOW, WGSL_ENV_TYPES, WGSL_LIGHTING_EXT_HEAD, WGSL_ENV_FN, WGSL_ENV_DETAIL_FN, WGSL_ENV_OCT, WGSL_SURFACE, WGSL_LIGHTING_EXT_FS], code)?
+    let layout = gpu_pipeline_layout([l.frame_layout, l.gbuffer_layout, l.shadow_layout, e.group_layout], code)?
+    e.pipeline = g.screen_pipeline(layout, shader, "fs_lighting_ext", g.r.gbuffer.format, 0, code)?
+
+    let detail = gpu_shader([WGSL_GBUF_OUT, WGSL_R1_HEAD, WGSL_ENV_TYPES, WGSL_R1_DETAIL_BIND1, WGSL_ENV_FN, WGSL_ENV_DETAIL_FN, WGSL_R1_DETAIL_FS], code)?
+    e.detail_pipeline = g.geometry_pipeline(gpu_pipeline_layout([g.r.core.group_layout, e.group_layout], code)?, detail, "fs_gbuffer_detail", true, false, .Gbuffer, code)?
+
+    e.map = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: ENV_MAP_SIDE, height: ENV_MAP_SIDE, levels: ENV_MAP_LEVELS, format: sang.core.render_api.GPU_FMT_RGBA16F, usage: sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING }), code)?
+    e.map_view = gpu_need(sang.core.render_api.GpuHost.view(e.map), code)?
+    e.map_sampler = gpu_sampler(sang.core.render_api.GpuSamplerDesc { mip_linear: 1 }, code)?
+    e.map_uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuEnvBake>(), code)?
+    let map_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    e.map_group = gpu_bind_group(map_layout, [e.map_uniform], code)?
+    let map_shader = gpu_shader([WGSL_SURF_VS, WGSL_ENV_OCT, WGSL_ENV_BAKE], code)?
+    e.map_pipeline = g.screen_pipeline(gpu_pipeline_layout([map_layout], code)?, map_shader, "fs_env_bake", sang.core.render_api.GPU_FMT_RGBA16F, 0, code)?
+    // The map is new: bake it before its first use.
+    e.map_version = 0
+
+    e.material_sampler = gpu_sampler(sang.core.render_api.GpuSamplerDesc { mip_linear: 1, wrap_u: sang.core.render_api.GPU_WRAP_REPEAT, wrap_v: sang.core.render_api.GPU_WRAP_REPEAT }, code)?
+    e.materials = g.bake_materials()?
+    e.ready = 1
+    g.r.env = e
+}
+
+/// Draws the world-space materials and their levels, once. Returns their view.
+priv fn GpuGraph.bake_materials(mut g: GpuGraph) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_ENV
+    let texture = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+        width: MATERIAL_SIDE, height: MATERIAL_SIDE, layers: MATERIAL_LAYERS, levels: MATERIAL_LEVELS,
+        format: sang.core.render_api.GPU_FMT_RGBA8, usage: sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING,
+    }), code)?
+    let view = gpu_need(sang.core.render_api.GpuHost.view(texture), code)?
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TEMPORARY)
+    let layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    let nothing: [u32; 0] = []
+    let bake = gpu_shader([WGSL_SURF_VS, WGSL_MAT_BAKE], code)?
+    let bake_pipeline = g.screen_pipeline(gpu_pipeline_layout(nothing, code)?, bake, "fs_mat_bake", sang.core.render_api.GPU_FMT_RGBA8, 0, code)?
+    let down = gpu_shader([WGSL_SURF_VS, WGSL_MAT_DOWN], code)?
+    let down_pipeline = g.screen_pipeline(gpu_pipeline_layout([layout], code)?, down, "fs_mat_down", sang.core.render_api.GPU_FMT_RGBA8, 0, code)?
+    let cmd = sang.core.render_api.GpuCommands {}
+    for layer in 0..MATERIAL_LAYERS {
+        let last = gpu_need(sang.core.render_api.GpuHost.level_view(texture, layer, 0), code)?
+        cmd.bake(last, bake_pipeline, nothing, layer)
+        for level in 1..MATERIAL_LEVELS {
+            let next = gpu_need(sang.core.render_api.GpuHost.level_view(texture, layer, level), code)?
+            cmd.bake(next, down_pipeline, [gpu_bind_group(layout, [last], code)?], 0)
+            last = next
+        }
+    }
+    let _ = gpu_need(sang.core.render_api.GpuHost.run(cmd.words.view_of()), code)?
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TEMPORARY)
+    view
+}
+
+/// Fullscreen pass of a bake; `index` reaches the shader as the instance.
+priv fn sang.core.render_api.GpuCommands.bake(mut c: sang.core.render_api.GpuCommands, target: u32, pipeline: u32, groups: [u32], index: u32) {
+    c.begin(target, 0, [0.0, 0.0, 0.0, 0.0])
+    c.pipeline(pipeline)
+    for i in 0..groups.len() { c.bind(i.to_u32(), groups[i]) }
+    c.draw(3, 1, index)
+    c.end()
+}
+
+/// Merged geometry with textures and world-space detail.
+fn GpuGraph.need_textured_env(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.env.detail_textured_pipeline != 0 { return }
+    let code = GPU_ERR_ENV
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_ENV_TEXTURED)
+    let shader = gpu_shader([WGSL_GBUF_OUT, WGSL_R1_HEAD, WGSL_TEX_GROUP1, WGSL_ENV_TYPES, WGSL_R1_DETAIL_BIND2, WGSL_TEX_SAMPLE, WGSL_ENV_FN, WGSL_ENV_DETAIL_FN, WGSL_R1_DETAIL_TEX_FS], code)?
+    let layout = gpu_pipeline_layout([g.r.core.group_layout, g.r.core.texture_layout, g.r.env.group_layout], code)?
+    g.r.env.detail_textured_pipeline = g.geometry_pipeline(layout, shader, "fs_gbuffer_detail_tex", true, false, .Gbuffer, code)?
+}
+
+/// Refreshes the maps that changed, then groups them with the ambient occlusion.
+fn GpuGraph.refresh_env(mut g: GpuGraph, occlusion: bool) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_ENV
+    let e = g.r.env
+    if e.ground == 0 || e.ground_version != g.env.ground_version {
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_GROUND)
+        g.r.env.ground = 0
+        let some = g.env.ground_width != 0
+        let width = if some { g.env.ground_width } else { 1 }
+        let height = if some { g.env.ground_height } else { 1 }
+        let texture = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width, height, format: sang.core.render_api.GPU_FMT_RGBA8, usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST }), code)?
+        if some { sang.core.render_api.GpuHost.upload_texture_array(texture, 0, width, height, GPU_A_GROUND, 0) } else {
+            let plain: [u8; 4] = [0, 128, 0, 0]
+            sang.core.render_api.GpuHost.upload_texture(texture, 0, 1, 1, plain)
+        }
+        e.ground = gpu_need(sang.core.render_api.GpuHost.view(texture), code)?
+        e.ground_version = g.env.ground_version
+    }
+    if g.env.env.flags[0].to_u64() & GPU_ENV_FLAG_MAP != 0 && e.map_version != g.env.bake_version {
+        let bake = g.env.bake
+        let from = g.env.env
+        for i in 0..3u64 {
+            bake.sky[i] = from.sky[i]
+            bake.horizon[i] = from.horizon[i]
+            bake.ground[i] = from.ground[i]
+        }
+        sang.core.render_api.GpuHost.upload_env_bake(e.map_uniform, 0, std.mem.size_of<sang.core.render_api.GpuEnvBake>(), bake, 1)
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_TEMPORARY)
+        let cmd = sang.core.render_api.GpuCommands {}
+        for level in 0..ENV_MAP_LEVELS { cmd.bake(gpu_need(sang.core.render_api.GpuHost.level_view(e.map, 0, level), code)?, e.map_pipeline, [e.map_group], level) }
+        let _ = gpu_need(sang.core.render_api.GpuHost.run(cmd.words.view_of()), code)?
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_TEMPORARY)
+        e.map_version = g.env.bake_version
+    }
+    // The occlusion target is rebuilt with the G-buffer or with the post passes.
+    let ao: u32 = if occlusion { g.r.post.version + 1 } else { 0 }
+    if e.group == 0 || e.group_ground != e.ground_version || e.group_ao != ao || e.group_views != g.r.views {
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_ENV_GROUP)
+        g.r.env.group = 0
+        e.group = gpu_bind_group(e.group_layout, [
+            e.uniform, if occlusion { g.r.post.occlusion } else { e.no_ao }, e.ao_sampler,
+            e.map_view, e.map_sampler, e.materials, e.material_sampler, e.ground,
+        ], code)?
+        e.group_ground = e.ground_version
+        e.group_ao = ao
+        e.group_views = g.r.views
+    }
+    g.r.env = e
+    let uniform = g.env.env
+    if occlusion { uniform.flags[0] |= GPU_ENV_FLAG_SSAO.to_u32() }
+    let size = std.mem.size_of<sang.core.render_api.GpuEnv>()
+    sang.core.render_api.GpuHost.upload_env(g.r.env.uniform, 0, size, uniform, 1)
+    g.stats.bytes_frame += size
+}
+
+// --- Reflections --------------------------------------------------------------------
+
+priv const TILES_SIDE: u64 = 48
+priv const TILES_MAX: u64 = 1024
+priv const REFLECTIONS_HEAD: u64 = 176
+
+/// Whether water reflects the scene this frame: orthographic view, surface
+/// materials and wetness.
+fn GpuGraph.reflects(g: GpuGraph) -> bool {
+    let need = (GPU_ENV_FLAG_SURFACE | GPU_ENV_FLAG_WET | GPU_ENV_FLAG_VIEWDIR).to_u32()
+    g.env.reflections > 0.0 && g.env.env.flags[0] & need == need
+}
+
+/// Traces the wet tiles of the ground at half resolution, then adds the result
+/// to the lit image.
+fn GpuGraph.reflection_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    g.find_wet_tiles()
+    let count = g.r.reflections.tiles
+    if count == 0 { return }
+    g.need_reflections()?
+    let s = g.r.reflections
+    let e = g.env.env
+    let clip = g.scene.deferred.params2
+    let values: Vec<f32> = []
+    gpu_push_mat4(mut values, g.scene.frame.view_proj)
+    gpu_push_mat4(mut values, g.scene.deferred.inv_view_proj)
+    gpu_push_floats(mut values, [e.view_dir[0], e.view_dir[1], e.view_dir[2], clip[3] - clip[2]])
+    gpu_push_floats(mut values, [g.width.to_f32(), g.height.to_f32(), g.env.reflections, 8.0])
+    gpu_push_floats(mut values, [1.0 / (TILES_SIDE.to_f32() * e.ground_rect[2]), 1.0 / (TILES_SIDE.to_f32() * e.ground_rect[3]), 0.0, 0.0])
+    gpu_push_floats(mut values, gpu_read_floats(GPU_A_WET_TILES).view_of())
+    // Two tiles share a vector.
+    if count % 2 != 0 { gpu_push_floats(mut values, [0.0, 0.0]) }
+    g.send(s.uniform, values)
+    g.cmd.begin(s.target, 0, [0.0, 0.0, 0.0, 0.0])
+    g.cmd.pipeline(s.trace_pipeline)
+    g.cmd.bind(0, s.trace_group)
+    g.cmd.draw(6, count, 0)
+    g.cmd.end()
+    g.cmd.begin_over(g.r.gbuffer.color_view)
+    g.cmd.pipeline(s.add_pipeline)
+    g.cmd.bind(0, s.add_group)
+    g.cmd.draw(6, count, 0)
+    g.cmd.end()
+    g.stats.draws += 2
+}
+
+/// Lists the ground tiles where at least one texel holds water.
+priv fn GpuGraph.find_wet_tiles(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } {
+    let wet = g.env.env.wet[0]
+    let s = g.r.reflections
+    if s.tiles_ground == g.env.ground_version && s.tiles_wet == wet { return }
+    s.tiles_ground = g.env.ground_version
+    s.tiles_wet = wet
+    let width = g.env.ground_width.to_u64()
+    let height = g.env.ground_height.to_u64()
+    let map = Vec.filled(width * height * 4, 0u8)
+    let _ = sang.core.render_api.GpuHost.read_u8(GPU_A_GROUND, 1, 0, mut map.slice_mut(0, map.len()))
+    // Same threshold as the shader, less the reach of its noise.
+    let edge = (0.86 - 0.36 * wet - 0.12) * 255.0
+    let rect = g.env.env.ground_rect
+    let corners: Vec<f32> = []
+    for t in 0..TILES_SIDE * TILES_SIDE {
+        if corners.len() == TILES_MAX * 2 { break }
+        let x = t % TILES_SIDE
+        let z = t / TILES_SIDE
+        if tile_is_wet(map.view_of(), width, height, x, z, edge) {
+            corners.push(rect[0] + x.to_f32() / (TILES_SIDE.to_f32() * rect[2]))
+            corners.push(rect[1] + z.to_f32() / (TILES_SIDE.to_f32() * rect[3]))
+        }
+    }
+    s.tiles = (corners.len() / 2).to_u32()
+    sang.core.render_api.GpuHost.array_clear(GPU_A_WET_TILES)
+    let _ = sang.core.render_api.GpuHost.push_f32(GPU_A_WET_TILES, 4, corners.view_of())
+    g.r.reflections = s
+}
+
+priv fn tile_is_wet(map: [u8], width: u64, height: u64, x: u64, z: u64, edge: f32) -> bool {
+    for row in z * height / TILES_SIDE..(z + 1) * height / TILES_SIDE {
+        for column in x * width / TILES_SIDE..(x + 1) * width / TILES_SIDE {
+            if map[(row * width + column) * 4].to_f32() >= edge { return true }
+        }
+    }
+    false
+}
+
+priv fn GpuGraph.need_reflections(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_ENV
+    let s = g.r.reflections
+    if s.ready == 0 {
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_REFLECTIONS)
+        let uniform = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT
+        s.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, REFLECTIONS_HEAD + TILES_MAX * 8, code)?
+        s.trace_layout = gpu_bind_layout([uniform, sang.core.render_api.GPU_BIND_TEXTURE_RAW | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+        s.add_layout = gpu_bind_layout([uniform, sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+        let trace = gpu_shader([WGSL_SSR_VS, WGSL_SSR], code)?
+        let add = gpu_shader([WGSL_SSR_VS, WGSL_SSR_ADD], code)?
+        s.trace_pipeline = g.screen_pipeline(gpu_pipeline_layout([s.trace_layout], code)?, trace, "fs_ssr", sang.core.render_api.GPU_FMT_RGBA16F, 0, code)?
+        s.add_pipeline = g.screen_pipeline(gpu_pipeline_layout([s.add_layout], code)?, add, "fs_ssr_add", g.r.gbuffer.format, sang.core.render_api.GPU_BLEND_ADD_BY_TARGET_ALPHA, code)?
+        s.ready = 1
+        g.r.reflections = s
+    }
+    if s.target != 0 && s.views == g.r.views { return }
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_REFLECTIONS_TARGET)
+    g.r.reflections.target = 0
+    s.target = gpu_target((g.width + 1) / 2, (g.height + 1) / 2, sang.core.render_api.GPU_FMT_RGBA16F, code)?
+    s.trace_group = gpu_bind_group(s.trace_layout, [s.uniform, g.r.gbuffer.color_view, g.r.depth.view], code)?
+    s.add_group = gpu_bind_group(s.add_layout, [s.uniform, s.target, g.r.env.map_sampler], code)?
+    s.views = g.r.views
+    g.r.reflections = s
+}
+
+// --- Light volume -----------------------------------------------------------------------
+
+priv const VOLUME_SIDE: u32 = 128
+priv const VOLUME_LAYERS: u32 = 12
+priv const VOLUME_LIGHTS: u64 = 256
+priv const VOLUME_BOXES: u64 = 512
+/// Brightest value a texel keeps.
+priv const VOLUME_CAP: f32 = 4.0
+
+fn GpuGraph.need_volume(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if g.r.volume.ready != 0 { return }
+    let code = GPU_ERR_BAKE
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_VOLUME)
+    let v = sang.core.render_api.GpuVolumeBake {}
+    let desc = sang.core.render_api.GpuTextureDesc { width: VOLUME_SIDE, height: VOLUME_SIDE, layers: VOLUME_LAYERS, format: sang.core.render_api.GPU_FMT_RGBA16F, usage: sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_SRC }
+    v.weights = gpu_need(sang.core.render_api.GpuHost.texture(desc), code)?
+    let direction = gpu_need(sang.core.render_api.GpuHost.texture(desc), code)?
+    v.weights_view = gpu_need(sang.core.render_api.GpuHost.view(v.weights), code)?
+    v.direction_view = gpu_need(sang.core.render_api.GpuHost.view(direction), code)?
+    for z in 0..VOLUME_LAYERS {
+        v.weights_layers[z] = gpu_need(sang.core.render_api.GpuHost.level_view(v.weights, z, 0), code)?
+        v.direction_layers[z] = gpu_need(sang.core.render_api.GpuHost.level_view(direction, z, 0), code)?
+    }
+    v.sampler = gpu_screen_sampler(true, code)?
+    v.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 48, code)?
+    v.lights = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, VOLUME_LIGHTS * std.mem.size_of<sang.core.render_api.GpuLight>(), code)?
+    v.boxes = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, VOLUME_BOXES * std.mem.size_of<sang.core.render_api.GpuBox>(), code)?
+    let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_FRAGMENT
+    let layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT, read, read], code)?
+    v.group = gpu_bind_group(layout, [v.uniform, v.lights, v.boxes], code)?
+    v.pipeline = g.pipeline(sang.core.render_api.GpuPipelineDesc {
+        layout: gpu_pipeline_layout([layout], code)?,
+        shader: gpu_shader([WGSL_VOL_BAKE], code)?,
+        target_count: 2,
+        formats: [sang.core.render_api.GPU_FMT_RGBA16F, sang.core.render_api.GPU_FMT_RGBA16F, 0],
+    }, "vs_fullscreen", "fs_vol_bake", code)?
+    v.ready = 1
+    g.r.volume = v
+}
+
+/// Bakes the light volume (R21): weights of the 4 groups and dominant direction,
+/// with occlusion against the scenery boxes. Returns true if encoded without error.
+pub fn gpu_bake_volume(lights: [sang.core.render_api.GpuLight], boxes: [sang.core.render_api.GpuBox], ox: f32, oy: f32, oz: f32, sx: f32, sy: f32, sz: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let valid = lights.len() <= VOLUME_LIGHTS && boxes.len() <= VOLUME_BOXES && gpu_finite([ox, oy, oz, sx, sy, sz]) && sx > 0.0 && sy > 0.0 && sz > 0.0
+    if !valid { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if gpu_renderer().epoch == 0 { return gpu_refuse(GPU_ERR_BAKE) }
+    let g = gpu_graph()
+    let v = g.session.volume
+    v.origin = [ox, oy, oz]
+    v.inv_size = [1.0 / sx, 1.0 / sy, 1.0 / sz]
+    v.enabled = 1
+    let done = try {
+        g.need_volume()?
+        v.last_ms = g.bake_volume(lights, boxes, v, sy)?
+        true
+    } catch { GpuFail { code } => gpu_refuse(code) }
+    gpu_put_graph(g)
+    if !done { return false }
+    let s = gpu_session()
+    s.volume = v
+    gpu_apply_volume(s)
+    true
+}
+
+/// One submission per layer, so that each reads its own uniform. Returns how
+/// long the GPU took when the session asks for the measure.
+priv fn GpuGraph.bake_volume(g: GpuGraph, lights: [sang.core.render_api.GpuLight], boxes: [sang.core.render_api.GpuBox], v: sang.core.render_api.GpuVolume, height: f32) -> f32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let b = g.r.volume
+    if lights.len() != 0 { sang.core.render_api.GpuHost.upload_lights(b.lights, 0, std.mem.size_of<sang.core.render_api.GpuLight>(), lights) }
+    if boxes.len() != 0 { sang.core.render_api.GpuHost.upload_boxes(b.boxes, 0, std.mem.size_of<sang.core.render_api.GpuBox>(), boxes) }
+    let start = sang.core.render_api.GpuHost.clock()
+    for z in 0..VOLUME_LAYERS {
+        let y = v.origin[1] + (z.to_f32() + 0.5) * height / VOLUME_LAYERS.to_f32()
+        let uniform: [f32; 12] = [
+            v.origin[0], y, v.origin[2], 0.0,
+            v.inv_size[0], v.inv_size[1], v.inv_size[2], VOLUME_CAP,
+            lights.len().to_f32(), boxes.len().to_f32(), VOLUME_SIDE.to_f32(), VOLUME_SIDE.to_f32(),
+        ]
+        sang.core.render_api.GpuHost.upload_f32(b.uniform, 0, 4, uniform)
+        let cmd = sang.core.render_api.GpuCommands {}
+        cmd.begin_many([b.weights_layers[z], b.direction_layers[z]], 0, [0.0, 0.0, 0.0, 1.0])
+        cmd.pipeline(b.pipeline)
+        cmd.bind(0, b.group)
+        cmd.draw(3, 1, 0)
+        cmd.end()
+        let _ = gpu_need(sang.core.render_api.GpuHost.run(cmd.words.view_of()), GPU_ERR_BAKE)?
+    }
+    if v.measure == 0 { return v.last_ms }
+    // Reading one row waits for the end of the bake.
+    let row = Vec.filled(1024, 0u8)
+    let _ = sang.core.render_api.GpuHost.download_texture(b.weights, 0, 0, VOLUME_SIDE, 1, mut row.slice_mut(0, 1024))
+    ((sang.core.render_api.GpuHost.clock() - start) * 1000.0).to_f32()
+}

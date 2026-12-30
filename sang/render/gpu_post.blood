@@ -1,0 +1,261 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_post — post-process R8: SSAO (half-resolution, 12 samples
+// spiral + noise rotation, bilateral blur), FXAA, grading (contrast,
+// saturation, shadow/highlight tints, vignette), dithering
+// anti-banding. DISABLED by default (flags = 0); SEPARATE pipelines/modules
+// when active. The bloom quality mode (classic/pyramid) lives in
+// gpu_bloom.blood (gpu_bloom_set_quality / gpu_bloom_set_pyramid_radius).
+//
+// SSAO applies ONLY to the ambient/IBL term of lighting (never to
+// direct lights), from the depth and normals of the G-buffer. It
+// works in perspective and ortho: reconstruction goes through
+// inv_view_proj and the projection mode is an EXPLICIT CHOICE of the caller
+// (gpu_post_set_ssao_ortho); radius in world units.
+//
+// FXAA runs AFTER tonemap (extended composite -> LDR offscreen target ->
+// FXAA -> host target), BEFORE the UI pass. Dithering is applied last
+// (in FXAA if active, otherwise in the extended composite).
+//
+// The pure functions below MIRROR the WGSL formulas
+// (SANG_GPU_SSAO_WGSL / SANG_GPU_COMPOSITE_EXT_WGSL / SANG_GPU_FXAA_WGSL).
+// ============================================================================
+
+/// Flag bits (C mirror SANG_GPU_POST_FLAG_*).
+pub const GPU_POST_FLAG_SSAO: u64 = 1u64
+pub const GPU_POST_FLAG_FXAA: u64 = 2u64
+pub const GPU_POST_FLAG_GRADE: u64 = 4u64
+pub const GPU_POST_FLAG_DITHER: u64 = 8u64
+
+/// Number of SSAO samples (fixed spiral, not configurable — 8 to 12).
+pub const GPU_SSAO_SAMPLES: u32 = 8u32
+
+/// Read-back state of the staged post config (gpu_post_info). No Copy (80 bytes).
+pub struct GpuPostInfo {
+    pub flags: u64
+    pub ssao_enabled: u64
+    pub fxaa_enabled: u64
+    pub grade_enabled: u64
+    pub dither_enabled: u64
+    pub ssao_ortho: u64
+    pub post_ready: u64
+    pub bloom_pyr_ready: u64
+    pub bloom_quality: u64
+    pub bloom_pyr_radius: f32
+}
+
+// ---------------------------------------------------------------------------
+// Pure maths — mirror of the WGSL
+// ---------------------------------------------------------------------------
+
+fn post_fract(x: f32) -> f32 { x - std.f32.floor(x) }
+fn post_clampf(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn post_sat(x: f32) -> f32 { post_clampf(x, 0.0f32, 1.0f32) }
+
+/// Deterministic 2D hash (exact mirror of post_hash12 / ssao_hash in WGSL).
+pub fn gpu_post_hash12(px: f32, py: f32) -> f32 {
+    let qx = post_fract(px * 0.1031f32)
+    let qy = post_fract(py * 0.1030f32)
+    let a = post_fract(qx * 12.9898f32 + qy * 78.233f32)
+    let b = post_fract(qy * 39.346f32 + qx * 11.135f32)
+    post_fract(a * 13.17f32 + b * 7.91f32)
+}
+
+/// SSAO spiral sample i (normalized radius [0,1], 8 samples,
+/// angle d'or 2.39996323 rad). i hors [0,12) → (0,0).
+pub fn gpu_post_ssao_spiral(i: u32) -> math.Vec2 {
+    if i >= GPU_SSAO_SAMPLES { return math.Vec2.ZERO }
+    let fi = i.to_f32()
+    let a = fi * 2.39996323f32
+    let r = std.f32.sqrt((fi + 0.5f32) / 8.0f32)
+    math.Vec2.new(std.f32.cos(a) * r, std.f32.sin(a) * r)
+}
+
+/// Depth linearization (ssao_depth_linear mirror): ortho = near + z×(far−near);
+/// perspective = (n×f)/(f − z×(f−n)) (denominator bounded 1e-6).
+pub fn gpu_post_ssao_depth_linear(z: f32, near: f32, far: f32, ortho: bool) -> f32 {
+    if ortho { near + z * (far - near) } else {
+        let den = far - z * (far - near)
+        let d = if den > 0.000001f32 { den } else { 0.000001f32 }
+        (near * far) / d
+    }
+}
+
+/// Luma FXAA : dot(sqrt(max(c,0)), (0.299, 0.587, 0.114)).
+pub fn gpu_post_fxaa_luma(r: f32, g: f32, b: f32) -> f32 {
+    let sr = std.f32.sqrt(if r > 0.0f32 { r } else { 0.0f32 })
+    let sg = std.f32.sqrt(if g > 0.0f32 { g } else { 0.0f32 })
+    let sb = std.f32.sqrt(if b > 0.0f32 { b } else { 0.0f32 })
+    0.299f32 * sr + 0.587f32 * sg + 0.114f32 * sb
+}
+
+/// Linear → sRGB conversion (post_lin_to_srgb mirror).
+pub fn gpu_post_lin_to_srgb(c: f32) -> f32 {
+    let x = post_sat(c)
+    if x <= 0.0031308f32 { x * 12.92f32 } else { 1.055f32 * std.f32.pow(x, 0.4166667f32) - 0.055f32 }
+}
+
+/// sRGB → linear conversion (post_srgb_to_lin mirror).
+pub fn gpu_post_srgb_to_lin(c: f32) -> f32 {
+    let x = post_sat(c)
+    if x <= 0.04045f32 { x / 12.92f32 } else { std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+/// Anti-banding dithering: triangular noise ±0.5/255 in sRGB space, strength
+/// adjustable. Exact mirror of post_dither (single offset component).
+pub fn gpu_post_dither(c: math.Vec3, px: f32, py: f32, strength: f32) -> math.Vec3 {
+    let n1 = gpu_post_hash12(px, py)
+    let n2 = gpu_post_hash12(px + 17.0f32, py + 31.0f32)
+    let s = if strength > 0.0f32 { strength } else { 0.0f32 }
+    let d = (n1 + n2 - 1.0f32) * (0.5f32 / 255.0f32) * s
+    let sr = post_sat(gpu_post_lin_to_srgb(c.x) + d)
+    let sg = post_sat(gpu_post_lin_to_srgb(c.y) + d)
+    let sb = post_sat(gpu_post_lin_to_srgb(c.z) + d)
+    math.Vec3.new(gpu_post_srgb_to_lin(sr), gpu_post_srgb_to_lin(sg), gpu_post_srgb_to_lin(sb))
+}
+
+/// Grading after tonemap (exact mirror of the grade branch of the extended
+/// composite): contrast around 0.5 -> saturation (Rec.709 luma) -> tints
+/// added to shadows/highlights (weight (1-l)^2 / l^2) -> vignette -> clamp
+/// [0,1]. d55 = normalized distance to center × √2 (0 center, 1 corner).
+pub fn gpu_post_grade(c: math.Vec3, contrast: f32, saturation: f32, vignette: f32, d55: f32, shadows_tint: math.Vec3, highlights_tint: math.Vec3) -> math.Vec3 {
+    let a = math.Vec3.new(
+        (c.x - 0.5f32) * contrast + 0.5f32,
+        (c.y - 0.5f32) * contrast + 0.5f32,
+        (c.z - 0.5f32) * contrast + 0.5f32,
+    )
+    let luma = 0.2126f32 * a.x + 0.7152f32 * a.y + 0.0722f32 * a.z
+    let b = math.Vec3.new(
+        luma + (a.x - luma) * saturation,
+        luma + (a.y - luma) * saturation,
+        luma + (a.z - luma) * saturation,
+    )
+    let l2 = post_sat(0.2126f32 * b.x + 0.7152f32 * b.y + 0.0722f32 * b.z)
+    let ws = (1.0f32 - l2) * (1.0f32 - l2)
+    let wh = l2 * l2
+    let tint = math.Vec3.new(
+        b.x + shadows_tint.x * ws + highlights_tint.x * wh,
+        b.y + shadows_tint.y * ws + highlights_tint.y * wh,
+        b.z + shadows_tint.z * ws + highlights_tint.z * wh,
+    )
+    let vg = if vignette > 0.0f32 {
+        let dd = post_sat(d55)
+        let t = post_clampf((dd - 0.35f32) / 0.65f32, 0.0f32, 1.0f32)
+        let ss = t * t * (3.0f32 - 2.0f32 * t)
+        1.0f32 - post_sat(vignette) * ss
+    } else { 1.0f32 }
+    let v = if vg > 0.0f32 { vg } else { 0.0f32 }
+    math.Vec3.new(
+        post_sat(tint.x * v),
+        post_sat(tint.y * v),
+        post_sat(tint.z * v),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Typed wrappers above the GpuHost FFI service
+// ---------------------------------------------------------------------------
+
+priv fn post_toggle(flag: u64, on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_post_settings()
+    let bit = flag.to_u32()
+    s.flags = if on { s.flags | bit } else { s.flags & ~bit }
+    gpu_put_post_settings(s)
+}
+
+pub fn gpu_post_set_ssao_enabled(on: bool) needs { sang.core.render_api.GpuHost } { post_toggle(GPU_POST_FLAG_SSAO, on) }
+
+/// SSAO: radius in world units (> 0), intensity (>= 0), bias (>= 0).
+/// Infinite/NaN/negative/zero-radius inputs -> ignored (defaults kept).
+pub fn gpu_post_set_ssao(radius: f32, intensity: f32, bias: f32) needs { sang.core.render_api.GpuHost } {
+    if !gpu_positive([radius, intensity, bias]) || !(radius > 0.0) { return }
+    let s = gpu_post_settings()
+    s.ssao_radius = radius
+    s.ssao_intensity = intensity
+    s.ssao_bias = bias
+    gpu_put_post_settings(s)
+}
+
+/// Projection SSAO EXPLICITE : true = orthographique, false = perspective
+/// (requires up-to-date inv_view_proj + near/far via gpu_hdr_set_inv_view_proj
+/// et gpu_hdr_set_clip_planes).
+pub fn gpu_post_set_ssao_ortho(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_post_settings()
+    s.ssao_ortho = if on { 1 } else { 0 }
+    gpu_put_post_settings(s)
+}
+
+pub fn gpu_post_set_fxaa_enabled(on: bool) needs { sang.core.render_api.GpuHost } { post_toggle(GPU_POST_FLAG_FXAA, on) }
+
+/// FXAA: luma range threshold [0,1] and subpix blend [0,1]; out of bounds ignored.
+pub fn gpu_post_set_fxaa(threshold: f32, subpix: f32) needs { sang.core.render_api.GpuHost } {
+    if !gpu_positive([threshold, subpix]) || threshold > 1.0 || subpix > 1.0 { return }
+    let s = gpu_post_settings()
+    s.fxaa_threshold = threshold
+    s.fxaa_subpix = subpix
+    gpu_put_post_settings(s)
+}
+
+pub fn gpu_post_set_grade_enabled(on: bool) needs { sang.core.render_api.GpuHost } { post_toggle(GPU_POST_FLAG_GRADE, on) }
+
+/// Grading: contrast (> 0), saturation (>= 0), vignette ([0,1]).
+pub fn gpu_post_set_grade(contrast: f32, saturation: f32, vignette: f32) needs { sang.core.render_api.GpuHost } {
+    if !gpu_positive([contrast, saturation, vignette]) || !(contrast > 0.0) || vignette > 1.0 { return }
+    let s = gpu_post_settings()
+    s.contrast = contrast
+    s.saturation = saturation
+    s.vignette = vignette
+    gpu_put_post_settings(s)
+}
+
+/// Linear tints added to shadows (rgb) and highlights (rgb).
+pub fn gpu_post_set_grade_tints(shadows: math.Vec3, highlights: math.Vec3) needs { sang.core.render_api.GpuHost } {
+    if !gpu_finite([shadows.x, shadows.y, shadows.z, highlights.x, highlights.y, highlights.z]) { return }
+    let s = gpu_post_settings()
+    s.shadows_tint = [shadows.x, shadows.y, shadows.z]
+    s.highlights_tint = [highlights.x, highlights.y, highlights.z]
+    gpu_put_post_settings(s)
+}
+
+pub fn gpu_post_set_dither_enabled(on: bool) needs { sang.core.render_api.GpuHost } { post_toggle(GPU_POST_FLAG_DITHER, on) }
+
+/// Dithering strength [0, 4]; out-of-bounds/infinite/NaN ignored.
+pub fn gpu_post_set_dither(strength: f32) needs { sang.core.render_api.GpuHost } {
+    if !gpu_positive([strength]) || strength > 4.0 { return }
+    let s = gpu_post_settings()
+    s.dither_strength = strength
+    gpu_put_post_settings(s)
+}
+
+/// Staged post info + GPU state (post_ready / bloom_pyr_ready).
+pub fn gpu_post_info() -> GpuPostInfo needs { sang.core.render_api.GpuHost } {
+    let s = gpu_post_settings()
+    let bloom = gpu_bloom_settings()
+    let r = gpu_renderer()
+    let flags = s.flags.to_u64()
+    GpuPostInfo {
+        flags,
+        ssao_enabled: gpu_flag(flags, GPU_POST_FLAG_SSAO),
+        fxaa_enabled: gpu_flag(flags, GPU_POST_FLAG_FXAA),
+        grade_enabled: gpu_flag(flags, GPU_POST_FLAG_GRADE),
+        dither_enabled: gpu_flag(flags, GPU_POST_FLAG_DITHER),
+        ssao_ortho: s.ssao_ortho.to_u64(),
+        post_ready: r.post.ready.to_u64(),
+        bloom_pyr_ready: r.pyramid.ready.to_u64(),
+        bloom_quality: bloom.quality.to_u64(),
+        bloom_pyr_radius: bloom.pyramid_radius,
+    }
+}
+
+/// Raw words of staged post config (20 words) — validation proof WITHOUT GPU.
+pub fn gpu_post_debug_read() -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let s = gpu_post_settings()
+    let out: Vec<u64> = [s.flags.to_u64(), s.ssao_ortho.to_u64()]
+    gpu_push_words(mut out, [s.ssao_radius, s.ssao_intensity, s.ssao_bias, s.fxaa_threshold, s.fxaa_subpix])
+    gpu_push_words(mut out, [s.contrast, s.saturation, s.vignette])
+    gpu_push_words(mut out, s.shadows_tint)
+    gpu_push_words(mut out, s.highlights_tint)
+    gpu_push_words(mut out, [s.dither_strength, 0.0, 0.0, 0.0])
+    out
+}

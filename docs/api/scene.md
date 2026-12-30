@@ -1,12 +1,16 @@
-# Scene module (`sang/scene*.blood`)
+# Scene packages (`sang.scene*`)
 
-Pure scene document model, parser, canonical writer, validation, reversible
-editing and runtime plan resolution. Only `scene_load_file`,
+Scene and cinematic code is split under `sang/scene/` into `sang.scene`
+(format), `sang.scene.ops` (reversible edits), `sang.scene.check` (rules and
+repairs), `sang.scene.runtime` (pure plan resolution), `sang.scene.cine` and
+`sang.scene.cine.check` (format 2) and `sang.scene.render` (shared render path,
+engine conversions and synchronous model loaders). Only `scene_load_file`,
 `scene_save_file`, `scene_check` and the loader helpers require services or
 GPU; parsing, writing, editing and planning are pure and testable without a
-graphics card. No existing simulation API depends on this module.
+graphics card. `sang.scene.runtime` has no renderer dependency; only
+`sang.scene.render` depends on `sang.render`.
 
-## Document model and format (`scene.blood`)
+## Document model and format (`sang.scene`, `sang/scene/scene.blood`)
 
 - `SCENE_FORMAT_VERSION` — newest accepted format number (`2`; format 1 stays valid and round-trips unchanged).
 - `SCENE_FORMAT_MIN` — oldest accepted format number (`1`).
@@ -26,8 +30,15 @@ graphics card. No existing simulation API depends on this module.
   pos }` — one block with its attached comments.
 - `SceneDoc { format, format_comments, format_trailing, blocks,
   trailing_comments }` — parsed document.
+- `SceneOp` — one reversible edit operation (`Add { block }`,
+  `Remove { id }`, `Move { id, dx, dy, dz }`, `MoveTo { id, x, y, z }`,
+  `Rotate { id, delta_deg }`, `Scale { id, scale }`,
+  `Duplicate { id, new_id }`, `SetProperty { id, key, value }`,
+  `SetBlockProperty { kind, key, value }`, `UnsetProperty { id, key }`,
+  `Rename { id, new_id }`). Defined in `sang.scene` so diagnostics can carry
+  repair operations without a dependency cycle.
 - `SceneDiagnostic { line, col, rule, level, target, message, remedy, fix }`
-  — one finding; `fix` holds reversible operations.
+  — one finding; `fix` holds `Vec<SceneOp>` reversible operations.
 - `SceneError { file, line, col, kind, message, remedy }` — parse/I/O error.
 
 Functions:
@@ -47,11 +58,17 @@ Functions:
   canonical files, comments included.
 - `scene_load_file(path)` / `scene_save_file(doc, path)` — filesystem I/O
   (atomic save) with typed errors.
+- `scene_value_parse(text)` — parse one property value using the scene value
+  grammar.
+- `scene_row_points(block)` — row sample points from `from`/`to`/`spacing`
+  (capped at 4096 points); pure helper shared by plan resolution and
+  `scene_expand_rows`.
 
-## Reversible editing (`scene_ops.blood`)
+## Reversible editing (`sang.scene.ops`, `sang/scene/ops/scene_ops.blood`)
 
-- `SceneOp` — `Add { block }`, `Remove { id }`, `Move { id, dx, dy, dz }`,
-  `MoveTo { id, x, y, z }`, `Rotate { id, delta_deg }`, `Scale { id, scale }`,
+- `SceneOp` (defined in `sang.scene`) — `Add { block }`, `Remove { id }`,
+  `Move { id, dx, dy, dz }`, `MoveTo { id, x, y, z }`,
+  `Rotate { id, delta_deg }`, `Scale { id, scale }`,
   `Duplicate { id, new_id }`, `SetProperty { id, key, value }`,
   `SetBlockProperty { kind, key, value }` (edits the unnamed singleton
   `ambient`/`world` block, creating it when absent), `UnsetProperty { id, key }`,
@@ -69,9 +86,10 @@ Functions:
   `scene_block_unset_free`, `scene_block_set_override`,
   `scene_block_unset_override` — property and nested block helpers.
 - `scene_id_exists(doc, id)` — top-level id lookup.
-- `scene_value_parse(text)` — parse one property value.
+- `scene_expand_rows(scene)` — materialize `row` blocks into ordinary instance
+  blocks with stable ids `<row>_1`, `<row>_2`, ...
 
-## Check and repairs (`scene_check.blood`)
+## Check and repairs (`sang.scene.check`, `sang/scene/check/scene_check.blood`)
 
 - `SceneCheckReport { findings, errors, warnings, exceptions_used,
   triangles, lights }`.
@@ -92,7 +110,7 @@ Functions:
 - `scene_check_fix_ops(report)` — repair operations in finding order.
 - `scene_check_fixable_count(report)` — findings carrying a repair.
 
-## Runtime plan and resources (`scene_runtime.blood`)
+## Runtime plan (`sang.scene.runtime`, `sang/scene/runtime/scene_runtime.blood`)
 
 - `SceneXform`, `SceneProjection { Ortho, Perspective }`, `SceneLightType
   { Directional, Point, Spot }`, `SceneShape { Box, Sphere, Capsule }`.
@@ -115,22 +133,31 @@ Functions:
   `SceneLoadedModels { aliases, paths, model_ids, tex_ids }`.
 - `scene_plan(scene)` — resolve groups, prefab instances (with named
   overrides) and `row` rules into world-space plans.
-- `scene_expand_rows(scene)` — materialize rows into ordinary instance blocks.
+- `scene_resolve_path(base_dir, rel)` and `scene_models_files(scene,
+  base_dir)` — relative model paths.
+- `scene_loaded_model_id(loaded, alias)` — GPU model id for a loaded alias.
+- Plan resolution and paths stay pure in this package; conversions, model
+  loading and submission live in `sang.scene.render` below.
+
+## Conversions, model loading and shared render path (`sang.scene.render`, `sang/scene/render/`)
+
 - Conversions: `scene_instance_transform(inst)` -> `ModelTransform`,
   `scene_light_gpu(light)` -> `GpuLight`, `scene_halo_sprite(halo)` ->
   `FxSprite`, `scene_camera_ortho(cam)` -> `OrthoCamera`,
   `scene_camera_perspective(cam)` -> `Camera`.
-- `scene_resolve_path(base_dir, rel)` and `scene_models_files(scene,
-  base_dir)` — relative model paths.
-- Resource registry integration: `scene_models_request(scene, base_dir, mut
-  registry, request_channel)` returns async handles through the existing
-  `resource_request`; `scene_models_gpu_id(registry, handle)` reads the active
-  GPU id; `scene_load_models_sync(scene, base_dir)` loads and materializes
-  through `resource_load_sync`; `scene_loaded_model_id(loaded, alias)`;
-  `scene_loaded_models_free(loaded)`; `scene_submit_static(plan, loaded)`
-  submits every planned static instance.
-
-## Shared scene render path (`scene_render.blood`)
+- Synchronous model loading: `scene_load_models_sync(scene, base_dir)` loads
+  and materializes through `sang.render.resource_load_sync`;
+  `scene_loaded_models_free(loaded)` frees models and textures;
+  `scene_submit_static(plan, loaded)` submits every planned static instance.
+- Registry-backed helpers live here since V1.9: `scene_models_request(scene,
+  base_dir, mut registry, request_channel)` (through
+  `sang.core.resources.resource_request`) and `scene_models_gpu_id(registry,
+  handle)`.
+- C ABI hook: `GPU_HOOK_ABI` and `gpu_render_window(...)` (namespace
+  `sang.scene.render`) export `@export("sang_gpu_frame")` and wrap
+  `sang.render.gpu_render_window` in `provide { sang.platform.gpu.GpuHostLive }` and references `WINDOW_PREPASS_ABI` so the window hook C object links with the GPU C object.
+  `gpu_bridge.blood` in this package keeps `gpu_attach`/`gpu_detach`/
+  `gpu_attached` wrappers and references `GPU_HOOK_ABI` and `WINDOW_PREPASS_ABI`.
 
 - `SceneGroundMap { px, w, h, x0, z0, sx, sz }` and `scene_ground_map(plan)` —
   deterministic wetness/wear/slab map from the ground block and puddles.

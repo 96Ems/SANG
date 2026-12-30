@@ -1,0 +1,286 @@
+namespace sang.scene
+
+fn test_block_new(kind: SceneKind, id: str) -> SceneBlock {
+    SceneBlock {
+        kind: kind, id: id.clone(), props: [], children: [], comments: [], trailing: "",
+        end_comments: [], pos: ScenePos { line: 0u64, col: 1u64 },
+    }
+}
+
+// Tests of sang::scene: parser, canonical writer, comments, CRLF, errors and
+// value helpers. Pure, no GPU.
+
+const SCENE_SAMPLE: str = "# leading comment
+format 1
+
+# model block comment
+model crate {
+  path = \"assets/models/prop_a1_debris_can_lo.glb\" # inline path
+}
+
+# prefab comment
+prefab kit {
+  # child comment
+  instance body {
+    model = crate
+    position = (1.0, 0.0, -2.5)
+    properties {
+      label = \"a \\\"quoted\\\" crate\"
+      active = true
+      weights = (1.0, 2.0, 3.0)
+    }
+  }
+  light glow {
+    type = point
+    color = (0.5, 0.25, 1.0)
+    intensity = 4.0
+  }
+}
+
+instance main_crate {
+  prefab = kit
+  yaw = 90.0
+}
+
+group props {
+  members = [main_crate]
+}
+
+exception note {
+  rule = overlap
+  target = main_crate
+  reason = \"touching the wall is expected\"
+}
+"
+
+test "scene: canonical read -> write is byte identical with comments" {
+    let parsed = scene_parse(SCENE_SAMPLE)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(e) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert doc.format == 1u64
+    assert doc.blocks.len() == 5u64
+    let text = scene_write(doc)
+    assert text == SCENE_SAMPLE
+}
+
+test "scene: CRLF and BOM normalized to canonical LF" {
+    let crlf = "format 1\r\n\r\ninstance a {\r\n  model = m\r\n}\r\n"
+    let parsed = scene_parse(crlf)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    let expected = "format 1\n\ninstance a {\n  model = m\n}\n"
+    assert scene_write(doc) == expected
+
+    let bom = "\u{FEFF}format 1\n"
+    let parsed_bom = scene_parse(bom)
+    assert parsed_bom.is_ok()
+}
+
+test "scene: values and helpers parse typed data" {
+    let parsed = scene_parse(SCENE_SAMPLE)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    let block = scene_find(doc, "main_crate")
+    let main_crate = match move block {
+        .Some(b) => b,
+        .None => { assert false; SceneBlock { kind: .Model, id: "", props: [], children: [], comments: [], trailing: "", end_comments: [], pos: ScenePos { line: 0u64, col: 0u64 } } },
+    }
+    assert scene_get_ident(main_crate, "prefab") == Option.Some { value: "kit" }
+    assert scene_get_f32(main_crate, "yaw") == Option.Some { value: 90.0f32 }
+    assert scene_get_f32(main_crate, "missing") is .None
+
+    let model = match scene_find(doc, "crate") {
+        .Some(b) => b,
+        .None => { assert false; main_crate.clone() },
+    }
+    assert scene_get_text(model, "path") == Option.Some { value: "assets/models/prop_a1_debris_can_lo.glb" }
+
+    let prefab = match scene_find(doc, "kit") {
+        .Some(b) => b,
+        .None => { assert false; main_crate.clone() },
+    }
+    assert prefab.children.len() == 2u64
+    let body = prefab.children[0u64].clone()
+    let props_block = body.children[0u64].clone()
+    assert props_block.kind == .Properties
+    assert scene_get_bool(props_block, "active") == Option.Some { value: true }
+    let label = scene_get_text(props_block, "label")
+    assert label == Option.Some { value: "a \"quoted\" crate" }
+    let weights = scene_get_tuple(props_block, "weights")
+    assert weights is .Some
+
+    let grp = match scene_find(doc, "props") {
+        .Some(b) => b.clone(),
+        .None => { assert false; main_crate.clone() },
+    }
+    let members = scene_get_idents(grp, "members")
+    assert members == Option.Some { value: ["main_crate"] }
+    let light = prefab.children[1u64].clone()
+    assert scene_get_vec3(light, "color") == Option.Some { value: math.Vec3.new(0.5f32, 0.25f32, 1.0f32) }
+}
+
+test "scene: floats use shortest f32 round-trip spelling" {
+    let text = "format 1\n\nmarker m {\n  position = (0.1, 1.65, -0.0)\n  yaw = 42.0\n}\n"
+    let parsed = scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert scene_write(doc) == text
+}
+
+test "scene: parse errors carry line, column and remedy" {
+    let bad_kind = scene_parse("format 1\n\nwidget x {\n}\n")
+    match move bad_kind {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 3u64
+            assert e.col == 1u64
+            assert e.kind == "syntax"
+            assert e.remedy.contains("ambient")
+        },
+    }
+    let bad_num = scene_parse("format 1\n\nmarker m {\n  yaw = 12.3.4\n}\n")
+    match move bad_num {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 4u64
+            assert e.kind == "syntax"
+            assert e.message.contains("12.3.4")
+        },
+    }
+    let missing_format = scene_parse("marker m {\n}\n")
+    match move missing_format {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 1u64
+            assert e.message.contains("format")
+        },
+    }
+    let version = scene_parse("format 3\n")
+    match move version {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind == "format_version"
+            assert e.line == 1u64
+        },
+    }
+    let unterminated = scene_parse("format 1\n\nmarker m {\n  yaw = 1.0\n")
+    match move unterminated {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 3u64
+            assert e.message.contains("unterminated")
+        },
+    }
+    let bad_escape = scene_parse("format 1\n\nmarker m {\n  yaw = \"bad\\q\"\n}\n")
+    match move bad_escape {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.line == 4u64
+            assert e.message.contains("escape")
+        },
+    }
+}
+
+test "scene: file save and load round-trip through Fs" {
+    provide { std.sys.MemFs } {
+        let parsed = scene_parse(SCENE_SAMPLE)
+        let doc = match move parsed {
+            .Ok(d) => d,
+            .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+        }
+        let saved = scene_save_file(doc, "sample.scene")
+        assert saved.is_ok()
+        let loaded = scene_load_file("sample.scene")
+        let doc2 = match move loaded {
+            .Ok(d) => d,
+            .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+        }
+        assert scene_write(doc2) == SCENE_SAMPLE
+        let missing = scene_load_file("missing.scene")
+        match move missing {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == "io"
+                assert e.file == "missing.scene"
+                assert e.remedy.contains("path")
+            },
+        }
+    }
+}
+test "scene: #rrggbb sRGB colours keep their written form and convert to linear" {
+    let text = "format 1\n\nmaterial lit {\n  albedo = #FF7F00 # warm orange\n  emissive = (1.0, 0.5, 0.0)\n}\n"
+    let parsed = scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert scene_write(doc.clone()) == text
+    let mat = match scene_find(doc, "lit") {
+        .Some(b) => b,
+        .None => { assert false; SceneBlock { kind: .Material, id: "", props: [], children: [], comments: [], trailing: "", end_comments: [], pos: ScenePos { line: 0u64, col: 0u64 } } },
+    }
+    let col = scene_get_vec3(mat.clone(), "albedo") ?? math.Vec3.ZERO
+    assert std.f32.abs(col.x - 1.0f32) < 0.0001f32
+    assert col.y > 0.21f32 && col.y < 0.23f32
+    assert col.z == 0.0f32
+    let bad = scene_parse("format 1\n\nmarker m {\n  position = #ff00\n}\n")
+    match move bad {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("colour"),
+    }
+}
+
+test "scene: fixed decor blocks round-trip with comments and hex colours" {
+    let text = "# decor\nformat 1\n\nambient {\n  # reflection cards\n  env_card sky {\n    direction = (0.0, 1.0, 0.0)\n    half_size = (0.2, 0.3)\n    color = #336699 # dusk\n  }\n}\n\nmaterial wet {\n  albedo = #101418\n  emissive = (0.0, 0.0, 0.0)\n  metallic = 0.25\n  roughness = 0.4\n}\n\nground street {\n  material = wet\n  min = (-24.0, -16.0)\n  size = (42.0, 30.0)\n  wetness = 0.6\n  reflections = 0.85\n  reflection_height = 12.0\n  seed = 5706727.0\n  map_resolution = (252.0, 180.0)\n  lane_center = -1.6\n  lane_width = 3.2\n  puddle pool {\n    center = (2.6, -3.75)\n    radius = (2.6, 2.6)\n    falloff = 0.75\n    strength = 0.68\n  }\n}\n\nshape seam {\n  type = surface\n  material = wet\n  position = (0.0, 0.008, -1.0)\n  size = (0.04, 15.2)\n}\n\nshape box_a {\n  type = box\n  material = wet\n  position = (0.0, 1.0, 0.0)\n  size = (1.0, 2.0, 1.0)\n  yaw = 30.0\n}\n"
+    let parsed = scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert scene_write(doc.clone()) == text
+    assert scene_find(doc, "ground") is .None
+    let g = match scene_find(doc.clone(), "street") {
+        .Some(b) => b,
+        .None => { assert false; test_block_new(.Ground, "street") },
+    }
+    assert g.kind == .Ground
+    assert g.children.len() == 1u64
+    assert g.children[0u64].kind == .Puddle
+    assert scene_get_vec2(g, "size") == Option.Some { value: math.Vec2.new(42.0f32, 30.0f32) }
+}
+
+test "scene: format 1 notes parse, look up by kind and round-trip canonically" {
+    let text = "# review notes\nformat 1\n\ninstance crate {\n  model = can\n  position = (1.0, 0.0, 2.0)\n}\n\n# note attached to the crate\nnote adjust_crate {\n  text = \"Move the crate 0.5 m right\\nand rotate it\" # keep short\n  target = crate\n  position = (1.0, 0.0, 2.0)\n  time = 2.5\n  resolved = false\n}\n\nnote general {\n  text = \"Brighten the night ambient\"\n}\n"
+    let parsed = scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; SceneDoc { format: 0u64, format_comments: [], format_trailing: "", blocks: [], trailing_comments: [] } },
+    }
+    assert doc.format == 1u64
+    assert scene_write(doc.clone()) == text
+    assert scene_kind_parse("note") == Option.Some { value: .Note }
+    assert scene_kind_name(.Note) == "note"
+    let note = match scene_find(doc.clone(), "adjust_crate") {
+        .Some(b) => b,
+        .None => { assert false; test_block_new(.Note, "adjust_crate") },
+    }
+    assert note.kind == .Note
+    assert scene_get_text(note.clone(), "text") == Option.Some { value: "Move the crate 0.5 m right\nand rotate it" }
+    assert scene_get_ident(note.clone(), "target") == Option.Some { value: "crate" }
+    assert scene_get_vec3(note.clone(), "position") == Option.Some { value: math.Vec3.new(1.0f32, 0.0f32, 2.0f32) }
+    assert scene_get_f32(note.clone(), "time") == Option.Some { value: 2.5f32 }
+    assert scene_get_bool(note, "resolved") == Option.Some { value: false }
+    let general = match scene_find(doc, "general") {
+        .Some(b) => b,
+        .None => { assert false; test_block_new(.Note, "general") },
+    }
+    assert scene_get_bool(general, "resolved") is .None
+}

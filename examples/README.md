@@ -86,7 +86,7 @@ The street layout is stored in [`street/street.scene`](street/street.scene)
 (materials, wet ground and puddles, shapes, environment cards, models,
 instances, groups, prefab, lights, halos, camera, exceptions). The example
 loads it at startup; only animation (actors, flicker, rain, flames, impacts)
-stays in `street_scene.blood`, on the shared `sang.scene_render_*` path.
+stays in `street_scene.blood`, on the shared `sang.scene.render.scene_render_*` path.
 Check/render it with the CLI:
 
 ```sh
@@ -136,7 +136,7 @@ reflections 0.27, FX 0.04, bloom 1.08, composite 0.73, FXAA 0.78, upscale
 0.00 ms.
 
 `--frozen` renders the static scene without actors, rain, flames, impacts or
-flicker through the same `sang.scene_render_*` functions as
+flicker through the same `sang.scene.render.scene_render_*` functions as
 `sang scene render`; both PNGs are byte-identical at the same camera and size
 (measured difference: 0 pixels, max channel delta 0).
 

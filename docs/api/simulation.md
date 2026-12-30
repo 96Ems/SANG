@@ -3,25 +3,27 @@
 Deterministic fixed-timestep simulation, clock, collisions, and terrain
 generation.
 
-## Fixed timestep — `engine.blood` (demo state stays in `sang`)
+## Fixed timestep — witness package `minimal` (`examples/minimal/minimal.blood`)
 
 The simulation advances only in `tick()`, by fixed steps of 1/60 s.
 `apply_input()` modifies state without advancing time, preserving
 bit-exact replays (`same_state()` compares bits). The 60 Hz constants
 `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32`
-live in the core package `sang.core.time`.
+live in the core package `sang.core.time`. The demo `EngineState`, `Input` and
+fixed-step functions live in the pure witness package `minimal`
+(`examples/minimal/`, no UI/GPU/audio/render dependency; 3 tests: 2 pure witness tests and the isometric camera test using test_deps sang.render/math).
 
 | Item | Signature |
 |---|---|
 | Constants | in `sang.core.time`: `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32` |
-| `Input` | enum Copy: `Idle Left Right Up Down Reset` |
-| `EngineState` | `{ tick, yaw, pitch, turn, tilt, paused, generation, debug: DebugState }` |
-| `apply_input` | `(mut s: EngineState, input: Input) -> EngineState` — without advancing time |
-| `tick` | `(mut s: EngineState) -> EngineState` — exactly one fixed step (unless paused) |
-| `toggle_pause` | `(mut s: EngineState) -> EngineState` — increments `generation` |
-| `same_state` | `(a, b: EngineState) -> bool` — compares **bits** (replays) |
+| `minimal.Input` | enum Copy: `Idle Left Right Up Down Reset` |
+| `minimal.EngineState` | `{ tick, yaw, pitch, turn, tilt, paused, generation, debug: DebugState }` |
+| `apply_input` | `(mut s: minimal.EngineState, input: minimal.Input) -> EngineState` — without advancing time |
+| `tick` | `(mut s: minimal.EngineState) -> minimal.EngineState` — exactly one fixed step (unless paused) |
+| `toggle_pause` | `(mut s: minimal.EngineState) -> minimal.EngineState` — increments `generation` |
+| `same_state` | `(a, b: minimal.EngineState) -> bool` — compares **bits** (replays) |
 
-Call pattern: `s = tick(mut s)`.
+Call pattern: `s = minimal.tick(mut s)`.
 
 ## Fixed clock — package `sang.core.time` (`fixed_clock.blood`)
 
@@ -254,7 +256,7 @@ while i < total {
   than the default grid, use `collision_world_new_bounds` with an adapted
   `cell_size`.
 
-## Procedural terrain generation — `procgen.blood`
+## Procedural terrain generation — `sang.env.procgen` (`sang/env/procgen/procgen.blood`)
 
 Pure and deterministic module (no service, no clock) to produce an indexed
 heightfield terrain, mixable with GLB assets.
@@ -298,9 +300,9 @@ pub fn proc_terrain_scene(cfg: ProcTerrainConfig) -> GlbStaticScene fails { Proc
 Call example:
 
 ```blood
-let cfg = sang.ProcTerrainConfig { seed: 42u64, cells: 96u64, size: 200.0f32 }
-let y = sang.proc_terrain_height(cfg, 35.0f32, -20.0f32) // same input => same f32 bits
-let scene = sang.proc_terrain_scene(cfg)?
+let cfg = sang.env.procgen.ProcTerrainConfig { seed: 42u64, cells: 96u64, size: 200.0f32 }
+let y = sang.env.procgen.proc_terrain_height(cfg, 35.0f32, -20.0f32) // same input => same f32 bits
+let scene = sang.env.procgen.proc_terrain_scene(cfg)?
 let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
 // scene.primitives[0].material.name == "proc_terrain" (light base_color,
 // roughness 0.92, metallic 0, double_sided false); UVs at zero at render.
@@ -323,7 +325,7 @@ let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
   fallback (0 or `base_y`). No texture; `normals_generated = false` because
   normals are explicitly provided.
 
-## Procedural surfaces — `procgen_surface.blood`
+## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 
 Pure and deterministic module (no service, no clock) for ground and building
 detail: hashes, a triangle batcher bucketed by material, and a street grid
@@ -387,13 +389,13 @@ pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
   `gpu_model_build_static` refuses; check `proc_batch_triangle_count` first.
 
 ```blood
-let b = sang.proc_batch_new()
-let road = sang.proc_batch_material(mut b, "road", math.Vec3 { x: 0.04f32, y: 0.05f32, z: 0.07f32 }, math.Vec3.ZERO, 0.0f32, 0.8f32)
-sang.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32)
-let scene = sang.proc_batch_scene(b)
+let b = sang.render.proc_batch_new()
+let road = sang.render.proc_batch_material(mut b, "road", math.Vec3 { x: 0.04f32, y: 0.05f32, z: 0.07f32 }, math.Vec3.ZERO, 0.0f32, 0.8f32)
+sang.render.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32)
+let scene = sang.render.proc_batch_scene(b)
 ```
 
-## Grid navigation — `navgrid.blood`
+## Grid navigation — `sang.nav.grid` (`sang/nav/grid/navgrid.blood`)
 
 Walkability grid built from a `CollisionWorld` read-only, deterministic A*
 with smoothing and nearest-reachable fallback, and a shared flow field for

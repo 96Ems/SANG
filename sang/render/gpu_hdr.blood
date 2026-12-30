@@ -1,0 +1,354 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_hdr — mode HDR deferred (lot R3A).
+//
+// Architecture: when the mode is enabled (gpu_hdr_set_enabled(true) — flag
+// viewer --hdr-pbr), the pre-pass 3D pass chains THREE explicit passes
+// on the same device/queue/target as the ui host, BEFORE the UI pass (which
+// loads on top, unchanged):
+//   1. geometry -> G-buffer offscreen OWNED BY SANG (3 HDR targets + depth);
+//   2. deferred lighting → texture hdr_color offscreen RGBA16Float (fallback
+//      RGBA32Float), usage RenderAttachment|TextureBinding|CopySrc: color
+//      final LINEAR HDR, emissive > 1 preserved, WITHOUT exposure or tonemap;
+//   3. composite fullscreen hdr_color → target view du host : exposition +
+//      ACES tonemap, LINEAR output to the sRGB view (hardware encoding once
+//      only). hdr_color is never bound as texture AND as attachment
+//      in the same pass (no usage conflict).
+// The background (depth == 1): lighting writes LINEAR clear_color in
+// hdr_color and the tonemap composite processes the WHOLE image, including the background
+// (coherent exposure — documented choice, revised in R3A review).
+// The headless screenshot uses this same path. Without activation, the path
+// forward R1/R2 is strictly unchanged.
+//
+// G-buffer (formats validated at creation, documented fallback):
+//   - GB0 RGB10A2Unorm: octahedral world normal .xy + roughness (z);
+//   - GB1 RGBA8UnormSrgb: baseColor .rgb (applied tint) + metallic (a);
+//   - GB2 RG11B10Ufloat: linear HDR emissive .rgb (>1 preserved), or the
+//     hdr_color format when the adapter cannot render to RG11B10;
+//   - depth Depth32Float: geometry test + reconstruction of world position
+//     in the deferred via inv_view_proj (textureLoad, no sampler).
+//   hdr_color is RGBA16Float, or RGBA32Float if refused. Failure of both:
+//   explicit error + fail-closed (clear), NEVER disguised forward.
+//   3 color attachments + 1 depth = 4 (maxColorAttachments default limit 8).
+//   Offscreen/depth recreated on resize (gpu_hdr_info.recreations counter).
+//
+// Direct lighting (no area lights): configurable light buffer
+// (directional + point + spot, 64 max), attenuation 1/d^2 with window of
+// smooth range, spot cone smoothstep, configurable diffuse ambient. PBR by
+// pixel : GGX + Smith-Schlick + Fresnel Schlick, diffuse energy-conserving,
+// F0 = mix(0.04, baseColor, metallic). HDR emissive added after lighting,
+// before exposure + ACES fitted tonemap (Narkowicz) — a single tonemap in R3A.
+// LINEAR output to the host sRGB view (hardware encoding once only).
+// sRGB clarification (R3A review): the 0.5 linear probe → byte 188 remains
+// valid on the FORWARD R1/R2 path (without tonemap) and on debug views
+// which BYPASS the tonemap (they write linear direct to the view
+// sRGB). On the FINAL HDR path, ACES(0.5) = 0.61630695 so the output
+// expected is sRGB(0.61630695) ~ 206, NOT 188 — verified against a value
+// Python independent by the viewer hdr.srgb probe and scripts/verify.
+//
+// Maths: exact mirror of sang::hdr_math (tested against Python values
+// independent); no divergence seen in viewer pixel probes.
+//
+// R3A limits (honest): no shadows, no bloom/glow, no area lights
+// LTC, no GI/reflections (separate batches); diffuse ambient only (no
+// of IBL); a single tonemap (ACES); unsampled textures (UV at zero);
+// alpha/transparency out of scope; resize VP + inv_view_proj to re-submit
+// by the caller; 64 lights max.
+// ============================================================================
+
+/// Light types (GpuLight.params.x).
+pub const GPU_LIGHT_POINT: u32 = 0u32
+pub const GPU_LIGHT_DIRECTIONAL: u32 = 1u32
+pub const GPU_LIGHT_SPOT: u32 = 2u32
+
+/// Debug views of the deferred pass (gpu_hdr_set_debug_view) — captures
+/// G-buffer: the emissive view divides HDR by 4 to fit the display
+/// (documented; a value > 1 remains measurable by pixel probe).
+pub const GPU_DEBUG_FINAL: u64 = 0u64
+pub const GPU_DEBUG_NORMAL: u64 = 1u64
+pub const GPU_DEBUG_ALBEDO: u64 = 2u64
+pub const GPU_DEBUG_DEPTH: u64 = 3u64
+pub const GPU_DEBUG_EMISSIVE: u64 = 4u64
+pub const GPU_DEBUG_METALLIC: u64 = 5u64
+pub const GPU_DEBUG_ROUGHNESS: u64 = 6u64
+/// ORTHOGRAPHIC linearized depth (lin = near + z×(far−near), WebGPU depth
+/// already linear in ortho — iso/Directive camera). To choose EXPLICITLY
+/// by the caller who knows their projection: GPU_DEBUG_DEPTH (3) uses the
+/// PERSPECTIVE formula (lin = (n*f)/(f-z*(f-n))). Both are tested
+/// against independent Python values (hdr_math::hdr_depth_view); the
+/// projection is never silently deduced. Near/far provided by
+/// gpu_hdr_set_clip_planes.
+pub const GPU_DEBUG_DEPTH_ORTHO: u64 = 7u64
+
+/// R21: contribution of the baked light volume only (view 10).
+pub const GPU_DEBUG_VOLUME: u64 = 10u64
+
+/// Info HDR de debug (gpu_hdr_info) — resize/lifetime : dimensions courantes
+/// of the G-buffer, number of recreations, chosen format, staged lights, and
+/// hdr_color image state (ready + format — orchestrator review R3A).
+/// No `@derive(Copy)`: 80 bytes > lint limit large_copy_struct (64).
+pub struct GpuHdrInfo {
+    pub enabled: u64
+    pub ready: u64
+    pub gbuf_w: u64
+    pub gbuf_h: u64
+    pub recreations: u64
+    /// 40 = RGBA16Float.
+    pub gbuf_format: u64
+    pub light_count: u64
+    pub debug_view: u64
+    pub hdr_color_ready: u64
+    pub hdr_color_format: u64
+}
+
+// ---------------------------------------------------------------------------
+// Light constructors (pure, testable without GPU)
+// ---------------------------------------------------------------------------
+
+/// Directional light: `dir` = direction TOWARD the light (R1 convention),
+/// normalized here. No attenuation.
+pub fn gpu_light_directional(dir: math.Vec3, color: math.Vec3, intensity: f32) -> sang.core.render_api.GpuLight {
+    let d = dir.normalize_or_zero()
+    sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.ZERO,
+        dir_cone: math.Vec4.new(d.x, d.y, d.z, 0.0f32),
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_DIRECTIONAL.to_f32(), 0.0f32, 1.0f32, 0.0f32),
+    }
+}
+
+/// Point light: position, linear color, intensity, range
+/// (0 = no range window; otherwise attenuation 1/d^2 * smooth window).
+pub fn gpu_light_point(pos: math.Vec3, color: math.Vec3, intensity: f32, range: f32) -> sang.core.render_api.GpuLight {
+    sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.new(pos.x, pos.y, pos.z, range),
+        dir_cone: math.Vec4.ZERO,
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_POINT.to_f32(), 0.0f32, 1.0f32, 0.0f32),
+    }
+}
+
+/// Spot: like a point + soft cone. `dir` = cone axis (direction in
+/// which the spot points at), normalized here; inner/outer in RADIANS
+/// (inner <= outer ; cos_inner >= cos_outer).
+/// Point light with bake group (R21): params.w = group index 0..3.
+pub fn gpu_light_point_group(pos: math.Vec3, color: math.Vec3, intensity: f32, range: f32, group: u32) -> sang.core.render_api.GpuLight {
+    sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.new(pos.x, pos.y, pos.z, range),
+        dir_cone: math.Vec4.ZERO,
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_POINT.to_f32(), 0.0f32, 1.0f32, group.to_f32()),
+    }
+}
+
+pub fn gpu_light_spot(pos: math.Vec3, dir: math.Vec3, color: math.Vec3, intensity: f32, range: f32, inner_angle_rad: f32, outer_angle_rad: f32) -> sang.core.render_api.GpuLight {
+    let d = dir.normalize_or_zero()
+    sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.new(pos.x, pos.y, pos.z, range),
+        dir_cone: math.Vec4.new(d.x, d.y, d.z, std.f32.cos(inner_angle_rad)),
+        color_intensity: math.Vec4.new(color.x, color.y, color.z, intensity),
+        params: math.Vec4.new(GPU_LIGHT_SPOT.to_f32(), std.f32.cos(outer_angle_rad), 1.0f32, 0.0f32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed wrappers above the GpuHost FFI service
+// ---------------------------------------------------------------------------
+
+/// Enables/disables deferred HDR mode. To call BEFORE frames
+/// concerned; disabling it returns to the forward R1/R2 path (unchanged).
+pub fn gpu_hdr_set_enabled(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.hdr = if on { 1 } else { 0 }
+    gpu_put_scene(s)
+}
+
+/// Replaces the frame light table (64 max). Returns true if accepted
+/// (count conforms); false if invalid (see gpu_last_error).
+pub fn gpu_hdr_set_lights(lights: [sang.core.render_api.GpuLight]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if lights.len() > GPU_MAX_LIGHTS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    sang.core.render_api.GpuHost.set_lights(GPU_A_LIGHTS, std.mem.size_of<sang.core.render_api.GpuLight>(), lights) == 1
+}
+
+/// Stores the volume settings and hands them to the lighting uniform.
+fn gpu_apply_volume(session: sang.core.render_api.GpuSession) needs { sang.core.render_api.GpuHost } {
+    gpu_put_session(session)
+    let v = session.volume
+    let s = gpu_scene()
+    s.deferred.vol_origin = [v.origin[0], v.origin[1], v.origin[2], 0.0]
+    s.deferred.vol_inv = [v.inv_size[0], v.inv_size[1], v.inv_size[2], v.normal_offset]
+    s.deferred.vol_gain = v.gain
+    let last: [f32; 4] = [v.wrap, if v.enabled != 0 { 1.0 } else { 0.0 }, 0.0, 0.0]
+    for i in 0..4u64 { s.deferred.vol_color[i] = [v.color[i][0], v.color[i][1], v.color[i][2], last[i]] }
+    gpu_put_scene(s)
+}
+
+/// Live gain of a baked lamp group (R21) — for the "pulse" wave.
+pub fn gpu_set_vol_group(idx: u64, gain: f32) needs { sang.core.render_api.GpuHost } {
+    if idx >= 4 { gpu_set_error(GPU_ERR_BAD_ARG); return }
+    let s = gpu_session()
+    s.volume.gain[idx] = if gpu_positive([gain]) { gain } else { 0.0 }
+    gpu_apply_volume(s)
+}
+
+/// Live color of a baked lamp group (R21), from light_tuning.
+pub fn gpu_set_vol_color(idx: u64, r: f32, g: f32, b: f32) needs { sang.core.render_api.GpuHost } {
+    if idx >= 4 { gpu_set_error(GPU_ERR_BAD_ARG); return }
+    let s = gpu_session()
+    s.volume.color[idx] = [gpu_or(r, 0.0), gpu_or(g, 0.0), gpu_or(b, 0.0)]
+    gpu_apply_volume(s)
+}
+
+/// Part ambient directionnelle du volume (R21) : 0 = N.L strict, 1 = plat.
+pub fn gpu_set_vol_wrap(w: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.volume.wrap = if w >= 0.0 && w <= 1.0 { w } else { 0.25 }
+    gpu_apply_volume(s)
+}
+
+/// Sampling offset along the normal against leaks (R21).
+pub fn gpu_set_vol_noffset(m: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.volume.normal_offset = if gpu_positive([m]) { m } else { 0.35 }
+    gpu_apply_volume(s)
+}
+
+/// Enables synchronous measurement of the bake duration (R21, debug/demo).
+pub fn gpu_set_vol_measure(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.volume.measure = if on { 1 } else { 0 }
+    gpu_put_session(s)
+}
+
+/// GPU duration of the last measured bake (R21, 0 if not measured).
+pub fn gpu_vol_last_ms() -> f32 needs { sang.core.render_api.GpuHost } { gpu_session().volume.last_ms }
+
+/// Inverse of the current view-projection (position reconstruction
+/// world in the deferred). To re-submit at each camera change —
+/// typically math.Mat4.try_inverse(vp) on the caller side.
+pub fn gpu_hdr_set_inv_view_proj(m: math.Mat4) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.deferred.inv_view_proj = m
+    gpu_put_scene(s)
+}
+
+/// Tonemap exposure (default 1.0; <= 0 or nonfinite -> 1.0).
+pub fn gpu_hdr_set_exposure(e: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.deferred.params[0] = if std.f32.is_finite(e) && e > 0.0 { e } else { 1.0 }
+    gpu_put_scene(s)
+}
+
+/// Near/far planes of the current camera — used ONLY by the view
+/// debug depth to linearize z_ndc (defaults 0.1/100). No effect on the
+/// lighting. To re-submit if the camera near/far changes.
+pub fn gpu_hdr_set_clip_planes(near: f32, far: f32) needs { sang.core.render_api.GpuHost } {
+    if !gpu_finite([near, far]) || !(near > 0.0) || !(far > near) { return }
+    let s = gpu_scene()
+    s.deferred.params2[2] = near
+    s.deferred.params2[3] = far
+    gpu_put_scene(s)
+}
+
+/// Diffuse ambient: linear color + intensity (default white 0.08).
+pub fn gpu_hdr_set_ambient(color: math.Vec3, intensity: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.deferred.ambient = [color.x, color.y, color.z, intensity]
+    gpu_put_scene(s)
+}
+
+/// Radius in meters of the spherical source assumed for direct specular
+/// highlights of point and spot lights (default 0 = historical point light).
+/// A positive radius widens the GGX lobe by the source angular radius
+/// `atan(radius / distance)` so a smooth surface spreads and dims the highlight
+/// instead of burning a single white pixel. Values <= 0 or non-finite restore 0.
+/// Directional lights are unchanged. Callers that never call it keep the
+/// previous rendering.
+pub fn gpu_hdr_set_light_radius(radius: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.deferred.eye[3] = if std.f32.is_finite(radius) && radius > 0.0f32 { radius } else { 0.0f32 }
+    gpu_put_scene(s)
+}
+
+/// Debug view of the deferred pass (GPU_DEBUG_*). Out of range → FINAL.
+pub fn gpu_hdr_set_debug_view(v: u64) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.deferred.params[2] = if v <= GPU_DEBUG_SHADOW_VIS || v == GPU_DEBUG_VOLUME { v.to_f32() } else { 0.0 }
+    gpu_put_scene(s)
+}
+
+/// Tonemap mode. R3A: ONLY one implemented (0 = ACES fitted); any other
+/// value falls back to ACES (documented).
+pub fn gpu_hdr_set_tonemap(_mode: u64) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.deferred.params[1] = 0.0
+    gpu_put_scene(s)
+}
+
+/// Number under which `GpuHdrInfo` reports RGBA16Float: the value of
+/// `WGPUTextureFormat`, which callers have always read there.
+const RGBA16F_NUMBER: u64 = 40
+
+/// HDR debug information (resize, lifetime, formats, HDR color included).
+pub fn gpu_hdr_info() -> GpuHdrInfo needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    let r = gpu_renderer()
+    let format = if r.gbuffer.format == sang.core.render_api.GPU_FMT_RGBA16F { RGBA16F_NUMBER } else { 0 }
+    let has_color = r.gbuffer.color_view != 0
+    GpuHdrInfo {
+        enabled: s.hdr.to_u64(),
+        ready: r.lighting.ready.to_u64(),
+        gbuf_w: r.gbuffer.width.to_u64(),
+        gbuf_h: r.gbuffer.height.to_u64(),
+        recreations: gpu_stats().gbuffer_builds,
+        gbuf_format: format,
+        light_count: sang.core.render_api.GpuHost.array_count(GPU_A_LIGHTS),
+        debug_view: s.deferred.params[2].to_u64(),
+        hdr_color_ready: if has_color { 1 } else { 0 },
+        hdr_color_format: if has_color { format } else { 0 },
+    }
+}
+
+/// Reads back the raw u32 words of the staged light at index i (16 words = 64
+/// bytes) — proves the @repr(C) Blood <-> C layout WITHOUT GPU.
+pub fn gpu_hdr_debug_read_light(i: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    if i >= sang.core.render_api.GpuHost.array_count(GPU_A_LIGHTS) { return [] }
+    let light: [sang.core.render_api.GpuLight; 1] = [gpu_light_directional(math.Vec3.ZERO, math.Vec3.ZERO, 0.0)]
+    let _ = sang.core.render_api.GpuHost.read_lights(GPU_A_LIGHTS, std.mem.size_of<sang.core.render_api.GpuLight>(), i, mut light)
+    let out: Vec<u64> = []
+    for v in [light[0].pos_range, light[0].dir_cone, light[0].color_intensity, light[0].params] { gpu_push_vec4(mut out, v) }
+    out
+}
+
+/// Readback ON DEMAND of an hdr_color texel (LINEAR HDR color BEFORE
+/// exposure/tonemap — R3A orchestrator review): proof that emissive > 1
+/// survives in the HDR. Half floats are decoded. Returns
+/// (r, g, b, a) linear, or (0,0,0,0) if unavailable (off target, no
+/// GPU, hdr not ready).
+///
+/// ORDER: to call AFTER the present/submission of the concerned frame — the
+/// copy is submitted on the queue after the frame, so ordered after it.
+/// ROBUSTNESS (R3A review): the copy reads a band of 32 texels BOUNDED to the
+/// image dimensions — width < 32 texels and right edge handled (x0 moved back,
+/// clamped copy_texels, bytesPerRow 256 or 512 depending on format, multiple of
+/// 256, buffer sized accordingly); out-of-bounds coordinates →
+/// 0 mot rendu, fail-closed.
+pub fn gpu_hdr_debug_read_hdr_color(x: u64, y: u64) -> (f32, f32, f32, f32) needs { sang.core.render_api.GpuHost } {
+    let none: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let g = gpu_renderer().gbuffer
+    if g.color == 0 || x >= g.width.to_u64() || y >= g.height.to_u64() { return none }
+    let half = g.format == sang.core.render_api.GPU_FMT_RGBA16F
+    let size: u64 = if half { 8 } else { 16 }
+    let texel = Vec.filled(size, 0u8)
+    if sang.core.render_api.GpuHost.download_texture(g.color, x.to_u32(), y.to_u32(), 1, 1, mut texel.slice_mut(0, size)) == 0 { return none }
+    let out: [f32; 4] = [0.0f32; 4]
+    for c in 0..4u64 {
+        let bits = 0u32
+        let width = size / 4
+        for b in 0..width { bits |= texel[c * width + b].to_u32() << (b * 8).to_u32() }
+        out[c] = if half { gpu_half(bits) } else { std.f32.from_bits(bits) }
+    }
+    (out[0], out[1], out[2], out[3])
+}

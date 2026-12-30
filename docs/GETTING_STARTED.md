@@ -30,7 +30,9 @@ Create `package.blood`:
 Package {
     name: "my_game"
     deps: [
-        Dep { name: "sang", caps: [.Fs, .Process] },
+        Dep { name: "minimal" },
+        Dep { name: "sang.core.time" },
+        Dep { name: "sang.render" },
         Dep { name: "math" },
     ]
 }
@@ -44,7 +46,15 @@ Create `workspace.blood` at the root:
 Workspace {
     members: [
         "my_game",
-        "../sang/sang",
+        "../sang/examples/minimal",
+        "../sang/sang/core/time",
+        "../sang/sang/render",
+        "../sang/sang/core/render_api",
+        "../sang/sang/assets/textures",
+        "../sang/sang/assets/gltf",
+        "../sang/sang/tools/profiler_cpu",
+        "../sang/sang/tools/profiler_gpu",
+        "../sang/sang/platform/gpu",
         "../sang/vendor/image",
         "../sang/vendor/math",
         "../sang/vendor/ui",
@@ -62,33 +72,33 @@ fixed-timestep simulation — the foundation of every SANG game:
 ```blood
 namespace my_game
 
-fn simulate(steps: u64) -> sang.EngineState {
-    let state = sang.EngineState {}
-    let state = sang.apply_input(mut state, .Right)
-    for _ in 0..steps { state = sang.tick(mut state) }
-    let state = sang.apply_input(mut state, .Up)
-    for _ in 0..steps { state = sang.tick(mut state) }
+fn simulate(steps: u64) -> minimal.EngineState {
+    let state = minimal.EngineState {}
+    let state = minimal.apply_input(mut state, .Right)
+    for _ in 0..steps { state = minimal.tick(mut state) }
+    let state = minimal.apply_input(mut state, .Up)
+    for _ in 0..steps { state = minimal.tick(mut state) }
     state
 }
 
 test "my_game: simulation is deterministic" {
     let a = simulate(30u64)
     let b = simulate(30u64)
-    assert sang.same_state(a, b)
+    assert minimal.same_state(a, b)
     assert a.tick == 60u64
 }
 
 test "my_game: fixed clock bounds catch-up" {
-    let clock = sang.fixed_clock(0u64, 4u64)
-    let (next_clock, advance) = sang.advance_fixed(mut clock, 100_000_000u64)
+    let clock = sang.core.time.fixed_clock(0u64, 4u64)
+    let (next_clock, advance) = sang.core.time.advance_fixed(mut clock, 100_000_000u64)
     assert advance.steps <= 4u64
     assert advance.steps > 0u64
 }
 
 test "my_game: isometric camera projects world to screen" {
-    let cam = sang.iso_camera(math.Vec3.ZERO, 10.0f32, 5.0f32)
-    let vp = sang.ortho_view_projection(cam, 960.0f32, 600.0f32)
-    let p = sang.project_point(vp, math.Vec3.ZERO, 960.0f32, 600.0f32)
+    let cam = sang.render.iso_camera(math.Vec3.ZERO, 10.0f32, 5.0f32)
+    let vp = sang.render.ortho_view_projection(cam, 960.0f32, 600.0f32)
+    let p = sang.render.project_point(vp, math.Vec3.ZERO, 960.0f32, 600.0f32)
     assert p.visible
 }
 ```
@@ -120,7 +130,7 @@ env -u LD_LIBRARY_PATH ./out/sang-viewer --model assets/models/cyborg-rig.glb
   frame path.
 - Build scenes without a UI: read [SCENES.md](SCENES.md) for the `.scene`
   format and check rules, [CLI.md](CLI.md) for the `sang` command and
-  `--json` contract, and [api/scene.md](api/scene.md) for the `sang.scene_*`
+  `--json` contract, and [api/scene.md](api/scene.md) for the `sang.scene.scene_*`
   API.
 - Read [API reference](api/index.md) for the full API reference, organized by module
   in [`api/`](api/).

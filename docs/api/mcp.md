@@ -1,0 +1,225 @@
+# SANG MCP server (`sang_mcp`)
+
+Status: **0.1.0 vertical slice**. The server is a separate Blood executable in
+`mcp/`, namespace `sang_mcp`, entry `sang_mcp.main`. It calls the public
+`sang` scene parser, canonical writer, `SceneOp` batches and scene/cinematic
+checks directly. It does not duplicate a scene engine and does not put an
+entry point in the `sang` library.
+
+There is **no AI panel in the editor**, no ACP implementation and no implicit
+agent acceptance. AI composition is exposed through this stdio MCP server;
+the textual `.scene` file, the CLI and the Blood code remain the sources of
+truth.
+
+## Build and run
+
+```sh
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/or/resolved/project
+```
+
+`--root` is mandatory. The server resolves it to a canonical directory and
+refuses a non-directory. A client configuration normally contains only:
+
+```json
+{
+  "mcpServers": {
+    "sang": {
+      "command": "/absolute/path/to/out/sang-mcp",
+      "args": ["--root", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+The transport is one newline-delimited JSON-RPC 2.0 message per line. Stdout
+is reserved for protocol messages; diagnostics go to stderr. Exit status is
+0 on clean stdin EOF, 1 on stdio failure and 2 on argument/root errors.
+Request lines and scene files are bounded to 16 MiB. A process-local token
+bucket allows a burst of 60 requests and refills at 4 requests/second; an
+exhausted bucket returns application error code `429001`.
+
+## Protocol versions
+
+Two eras are implemented and tested:
+
+- **Modern `2026-07-28`**: every request carries `params._meta` with
+  `io.modelcontextprotocol/protocolVersion` and the required
+  `io.modelcontextprotocol/clientCapabilities` object.
+  `io.modelcontextprotocol/clientInfo` is accepted but optional.
+  `server/discover` is mandatory and implemented. Successful results contain
+  `resultType: "complete"` and result `_meta` with
+  `io.modelcontextprotocol/serverInfo`. Unsupported versions return `-32022`,
+  `Unsupported protocol version`, with `data.supported` and `data.requested`.
+- **Legacy `2025-11-25`**: `initialize` negotiates the version, followed by
+  the `notifications/initialized` notification. Legacy state is scoped to the
+  stdio process. Legacy results deliberately have no modern `resultType` or
+  modern result `_meta`.
+
+A request with modern `_meta` selects modern stateless behavior; `initialize`
+selects the legacy process-scoped lifecycle. No other legacy revision is
+claimed. Modern proposal state does not depend on a connection or process
+remaining alive.
+
+## Tools
+
+The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
+`scene.apply`.
+
+| Tool | Reads | Writes | Purpose |
+|---|---|---|---|
+| `scene.read` | one rooted `.scene` | never | Raw scene text, byte count and SHA-256 `base_hash` |
+| `scene.check` | scene and referenced assets | never | Shared scene diagnostics plus cinematic diagnostics for format 2; no fix is applied |
+| `scene.propose` | base scene and candidate assets | never | Top-level `SceneOp` batch in memory, canonical candidate, semantic diff and validation |
+| `scene.apply` | base, batch and candidate assets | explicit atomic replace only | Re-read under a sidecar lock, reject stale/conflicting input, validate, write and verify |
+
+All tools return `content` with a text item containing serialized JSON and
+`structuredContent` with the same JSON value. Tool execution failures use
+`isError: true` and:
+
+```json
+{
+  "error": {
+    "kind": "stale_base",
+    "message": "actionable explanation"
+  }
+}
+```
+
+Malformed JSON-RPC, unknown methods and unknown tools use protocol errors.
+Input schema violations use `-32602`; malformed JSON uses `-32700`.
+
+## Operation format
+
+`scene.propose` and `scene.apply` take the same `operations` array (1 to 64
+items). Property values are **strings in the existing SANG scene grammar**,
+not a second JSON value type system.
+
+```json
+[
+  {
+    "op": "add",
+    "kind": "marker",
+    "id": "spawn",
+    "props": {
+      "position": "(1.0, 0.0, 0.0)"
+    }
+  },
+  {
+    "op": "move_to",
+    "id": "spawn",
+    "x": 2.0,
+    "y": 0.0,
+    "z": 3.0
+  },
+  {
+    "op": "set",
+    "id": "spawn",
+    "key": "label",
+    "value": "\"north gate\""
+  }
+]
+```
+
+Supported top-level operations are `add`, `remove`, `move`, `move_to`
+(`move-to` also accepted), `rotate`, `scale`, `duplicate`, `set`,
+`set-block` (ambient/world only, like the CLI), `unset` and `rename`.
+`add` requires `props`, which may be empty. `properties.<name>` and
+`overrides.<child>.<prop>` use the same shared block helpers as the CLI.
+
+Nested track/key editing is **not implemented**. Operations named for tracks
+or keys, `track_id`, `key_id`, `parent_id`, `time`, and `add` of
+`track`/`key` fail explicitly with `nested_edit_unsupported`. Shared nested
+operations must exist before an editable timeline or MCP kinematic editing
+can be added.
+
+## Stateless proposal and explicit apply
+
+A proposal argument set is:
+
+```json
+{
+  "path": "scenes/street.scene",
+  "base_hash": "<64 lowercase hex>",
+  "operations": ["<operation objects>"]
+}
+```
+
+The server verifies the current file hash, parses the base, applies the batch
+through `sang.scene.ops.scene_apply_batch` and canonicalizes with `sang.scene.scene_write`.
+Cinematic requirements are evaluated only for format 2; format 1 scenes keep
+their existing semantics and return zero cinematic counts.
+The result includes:
+
+- `proposal_id`, `base_hash` and `candidate_hash`;
+- the complete canonical `candidate`;
+- `changed` (canonical semantic difference), `canonicalized` (base bytes differ from their canonical form), `valid` and `written: false`;
+- `diff` with type `sang-scene-operations-v1` and the normalized operation
+  array (a **semantic diff**, not a line diff);
+- scene and cinematic counts/findings. Findings include cause and remedy but
+  omit repair operations, so checking never becomes an automatic fix.
+
+The proposal id is SHA-256 over a versioned domain separator, the canonical
+absolute scene path, the base hash and the candidate hash. There is no
+in-memory proposal store.
+
+After a human reviews the candidate and diff, `scene.apply` repeats `path`,
+`base_hash` and the **same** `operations`, plus `proposal_id` and
+`confirm: true`. The server:
+
+1. resolves the scene and acquires `<scene>.sang-mcp.lock`;
+2. re-reads the base and rejects a hash mismatch as `stale_base`;
+3. repeats the batch and recomputes the candidate and proposal id;
+4. rejects any mismatch as `proposal_mismatch`;
+5. refuses scene or cinematic errors as `invalid_candidate`;
+6. writes with `std.sys.Fs.write_atomic` only if bytes changed;
+7. re-reads and verifies the candidate hash before reporting `verified: true`.
+
+A proposal therefore survives a server restart. Replaying an already applied
+request fails on the new base hash instead of writing twice. Changing the
+batch, path or base invalidates the handle. A concurrent human edit is
+preserved and reported rather than overwritten.
+
+## Roots and security limits
+
+- Only portable **relative `.scene` paths** are accepted. Absolute paths,
+  backslashes, empty/`.`/`..` segments, NUL and other file types are refused.
+- Paths are resolved beneath the canonical root. Symlink escape is refused,
+  final-component reads use `read_regular_bounded_nofollow`, and the resolved
+  path is checked again after reading. Model `path` and track/key `file`
+  references go through the same lexical and symbolic-link preflight before
+  `scene_check`/`cine_check`; a missing asset inside the root remains a normal
+  diagnostic instead of becoming a path error.
+- Read, check and propose do not write scene bytes or mtime. There is no
+  auto-fix and no implicit apply from any read-only tool.
+- The sidecar lock coordinates cooperating `sang_mcp` processes. It is **not
+  an OS sandbox** and cannot stop a non-cooperating writer from racing between
+  the final check and rename. The lock file can remain beside the scene. This
+  limitation is explicit rather than claiming compare-and-swap against every
+  local process.
+- `confirm: true` is the caller's assertion of explicit review. The server
+  cannot prove a human identity; the MCP host must show the candidate and diff
+  and gate the call. Clients should treat `scene.apply` as destructive and
+  should not retry it blindly.
+- No network transport, authentication, resources, prompts, asset import,
+  renderer, interactive editor control or ACP adapter is included in 0.1.0.
+
+## Verification
+
+```sh
+./scripts/blood check
+./scripts/blood test --release sang_mcp
+./scripts/blood lint sang_mcp
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+```
+
+The 14 package tests cover modern discovery and metadata, legacy initialize,
+deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
+read/check with unchanged bytes and mtime, symlink/traversal refusal,
+asset path/symlink escape, stateless propose/apply across fresh servers, stale replay, confirmation,
+batch mismatch, nested refusal, concurrent edits, invalid candidates, rate
+limiting, direct `SceneOp` equivalence, grouped undo/redo, format 1/2
+comments, format 1 propose/apply without format 2 cine requirements and deterministic `cine_eval_at`/`cine_state_same`. Real stdio smoke
+tests also exercise two separate processes and validate that every stdout
+line is JSON. `scripts/verify` now includes `sang_editor` and `sang_mcp`
+tests/lints, both release builds and a modern discover probe.

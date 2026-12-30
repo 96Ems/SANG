@@ -8,9 +8,9 @@ instance transforms, and headless rendering.
 Pure package `sang.assets.gltf` (folder `sang/assets/gltf/`, namespace
 `sang.assets.gltf`, `caps: []`, deps `math` and `sang.assets.textures`, no UI or
 GPU host). `GlbMaterial.base_color` and `GlbMaterial.emissive` are `math.Vec4`
-components. The GPU upload adapter `glb_upload_material_textures` lives in
-`sang/glb_gpu.blood` (sang package, needs `GpuHost`); triangle submission
-lives in `sang/glb_render.blood`.
+components. The GPU upload adapter `sang.render.glb_upload_material_textures` lives in
+`sang/render/glb_gpu.blood` (package `sang.render`, needs `GpuHost`); triangle
+submission lives in `sang/render/glb_render.blood` (package `sang.render`).
 
 Pure Blood, CPU-only glTF 2.0 (GLB) loader.
 
@@ -190,7 +190,7 @@ force count equality between translated instances.
 
 ## Texture loading — package `sang.assets.gltf` (`glb_texture.blood`)
 
-Pure image/texture/sampler resolution; the GPU upload function `glb_upload_material_textures` is in `sang/glb_gpu.blood` (sang package).
+Pure image/texture/sampler resolution; the GPU upload function `sang.render.glb_upload_material_textures` is in `sang/render/glb_gpu.blood` (package `sang.render`).
 
 Embedded GLB baseColor texture extraction (PNG/JPEG). See
 [gpu-effects.md](gpu-effects.md) for GPU texture sampling.

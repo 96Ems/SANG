@@ -1,6 +1,6 @@
 # Complete Public API Reference
 
-Every public item in the sang package, organized by module.
+Every public item under sang/ (all sang.* packages), organized by module.
 For behavior, units, errors, and usage, see the thematic
 module documents in this directory.
 
@@ -201,7 +201,7 @@ module documents in this directory.
 - sample_process (fn)
 - sample_gpu (fn)
 
-## Engine — engine.blood
+## Engine — moved to witness package minimal (examples/minimal)
 
 - Input (enum)
 - EngineState (struct)
@@ -800,7 +800,7 @@ armoured-door bake and HDR comparison.
 - transform_point (fn)
 - transform_normal (fn)
 
-## Mouse — sang/core/input/mouse.blood + sang/mouse_host.blood
+## Mouse — sang/core/input/mouse.blood + sang/render/mouse_host.blood
 
 - InputEvent (struct)
 - MouseButton (enum)
@@ -1102,7 +1102,7 @@ Total: 869 public items.
 - gpu_texture_register_staged (fn)
 - gpu_tex_packed_chain (fn)
 
-## Resources — resources.blood
+## Resources and reload — sang/core/resources/ (package sang.core.resources)
 
 - RES_REQ_STOP (const)
 - RES_REQ_MODEL (const)
@@ -1137,3 +1137,30 @@ Total: 869 public items.
 - resource_count (fn)
 - resource_cancel (fn)
 - SyncLoad (enum)
+
+## V1.7 package additions
+
+- GPU_HOOK_ABI (const, sang.scene.render)
+- gpu_render_window (fn, sang.scene.render)
+- res_assign_slots (fn, sang.render)
+- scene_row_points (fn, sang.scene)
+- cine_cos_deg (fn, sang.scene.cine)
+- cine_key_duration (fn, sang.scene.cine)
+- cine_key_time (fn, sang.scene.cine)
+- rl_fingerprint (fn, sang.core.resources)
+
+## V1.9 package additions
+
+- sang.core.resources (package): resources.blood and reload.blood moved from sang; rl_fingerprint is public
+- minimal (examples/minimal): EngineState, Input, apply_input, tick, toggle_pause, same_state moved from sang/engine.blood
+- scene_models_request and scene_models_gpu_id moved to sang.scene.render
+- sang.host_tests (program): 15 resource/reload host tests providing GpuHostLive
+
+## V1.I package additions
+
+- sang.proofs (package): replay.blood + walk_bot.blood (game proofs, 18 tests)
+- sang.platform.input (package): input_host.blood + gamepad C FFI (GamepadHost, gamepads_poll/rumble, key_event_*; 1 test)
+- sang.render (package): glb_gpu.blood, glb_render.blood, mesh.blood, mouse_host.blood (51 tests)
+- sang.scene.render (package): gpu_bridge.blood (gpu_attach/detach/attached wrappers)
+- sang.host_tests (program): 242 tests (resources/reload/GPU/glTF/texture/engine/audio-cost)
+- root sang package removed; workspace 72 members

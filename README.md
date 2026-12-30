@@ -31,7 +31,7 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 ## What it does
 
 ### Simulation
-- **Fixed-timestep engine** (`engine.blood`): 60 Hz deterministic ticks.
+- **Fixed-timestep engine** (witness package `minimal`, `examples/minimal/minimal.blood`): 60 Hz deterministic ticks.
   `tick()` advances one step; `apply_input()` modifies state without
   advancing time, preserving bit-exact replays.
 - **Reusable fixed clock** (package `sang.core.time`, `fixed_clock.blood`):
@@ -104,20 +104,32 @@ The V1 split extracts pure core packages under `sang/core/`:
   `SaveLocation`).
 - `sang.core.input` (`sang/core/input/`, `caps: []`, no deps): pure input
   state and bindings (`InputEvent`, `KeysState`, actions, `MouseState`,
-  gamepad state and dead zones, interaction helpers). Host-event adapters
-  (`ui.engine.HostEvent` conversions, window polling, camera picking) and
-  the gamepad FFI service stay in the `sang` package for now.
+  gamepad state and dead zones, interaction helpers). Host-event adapters and
+  the gamepad FFI service live in `sang.platform.input` (`sang/platform/input/`:
+  key/input host adapters, `GamepadHost`, `gamepads_poll`, `gamepads_rumble`
+  and the `sang_gamepad_*` C sources), while mouse host adapters and
+  orthographic picking live in `sang.render` (`sang/render/mouse_host.blood`).
+- `sang.core.base` (`sang/core/base/`, `caps: []`, no deps): deterministic hash
+  helpers (`proc_hash_u64`, `proc_hash_u32`, `proc_hash4`, `proc_unit`,
+  `proc_span`) shared by procedural generation and the CPU triangle batcher.
 
-The demo `EngineState`/`tick`/`apply_input` stay in the `sang` package, not in
-the core time package. Run tests per package, for example
-`./scripts/blood test --release sang.core.time --show-output`.
+The demo `EngineState`/`tick`/`apply_input` live in the pure `examples/minimal`
+witness package (no UI, GPU, audio or render dependency), together with the
+fixed-clock and simulation tests. `sang.core.resources` (`sang/core/resources/`,
+`caps: []`) holds the resource registry, async loader and hot reload; its
+render/GPU coupling is documented as a gap, and its 15 resource/reload tests
+live in `sang.host_tests`. V1.I removed the transitional `sang` monolith:
+every package is explicit, no package is named `sang`, and no C FFI source or
+link block lives outside `sang.platform.*`. Run tests per package, for example
+`./scripts/blood test --release sang.core.time --show-output` or
+`./scripts/blood test --release minimal --show-output`.
 
 ### Asset packages
 
 The V1 split extracts asset packages under `sang/assets/`:
 
-- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `glb_upload_material_textures` (needs `GpuHost`) stays in the `sang` package (`sang/glb_gpu.blood`), and triangle submission stays in `sang/glb_render.blood`.
-- `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames.
+- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
+- `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames, and the headless RGB PNG encoder `encode_png_rgb` (moved here in V1.7).
 - `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, dep `sang.core.platform_api`): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding and Ogg Vorbis streaming over the `OggHost` contract. The C decoder and its FFI block live in `sang.platform.audio` since V1.4.
 
 ### Audio packages
@@ -133,7 +145,103 @@ The V1 split extracts the audio engine and its platform host under `sang/audio/`
 Run tests per package, for example
 `./scripts/blood test --release sang.assets.gltf --show-output`.
 
-### Rigid-body physics
+### GPU platform packages
+
+The V1 split moves the GPU host contracts and the native GPU/window layer out of `sang`:
+
+- `sang.core.render_api` (`sang/core/render_api/`, `caps: []`, deps `sang.core.platform_api` + `math`): pure GPU contracts: the `GpuHost` service, descriptors, `GpuCommands`, uniform/settings/renderer layout structs and format/buffer constants.
+- `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.render_api` + `math`): FFI block `sang_gpu_*` with `gpu_rhi.c` (wgpu-native execution layer), extern `GpuHostC` and layer `GpuHostLive`.
+- `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui`): FFI block `sang_window_*` with `gpu_window.h`, `gpu_window_linux.c`, `gpu_window_win.c`, `gpu_window_none.c` and `WINDOW_PREPASS_ABI`.
+- `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps `sang.core.input` + `ui`): FFI block `sang_gamepad_*` with `gamepad_host.c`, `gamepad_linux.c`, `gamepad_win.c`, `gamepad_none.c` and `gamepad.h`; extern service `GamepadHost`, `gamepads_poll`/`gamepads_rumble` and the host keyboard event adapters (`input_host.blood`; 1 test).
+- `sang.render` (`sang/render/`, `caps: []`, test_caps `.Fs`, deps `sang.core.base`, `sang.core.input`, `sang.core.render_api`, `sang.assets.gltf`, `sang.assets.textures`, `math` and `ui`): pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, `ModelTransform`, WGSL shaders, the synchronous model loader (`resource_load_one`/`resource_load_sync`, `ResourceRequest`/`ResourceResult`/`PendingTexture`/`SyncLoad`, `RES_*`, `res_assign_slots`), the CPU triangle batcher (`ProcBatch`, `proc_batch_*`), the GPU GLB texture upload adapter (`glb_upload_material_textures` in `glb_gpu.blood`), triangle/raster GLB helpers (`glb_render.blood`), the reference cube mesh (`mesh.blood`) and mouse host adapters/picking (`mouse_host.blood`); no FFI and no dependency on `sang.platform.gpu` (51 tests).
+
+Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`. The `@export("sang_gpu_frame")` hook lives in `sang/scene/render/gpu_hook.blood` (package `sang.scene.render`, `GPU_HOOK_ABI`) and wraps its renderer call in that provide block; `sang/scene/render/gpu_bridge.blood` keeps the historical `gpu_attach/gpu_detach/gpu_attached` wrappers with `WINDOW_PREPASS_ABI` and `GPU_HOOK_ABI` references. The platform host packages do not depend on each other; host GPU/glTF/texture tests live in `sang.host_tests` (providing `GpuHostLive`).
+
+### Scene packages
+
+The V1 split moves scene and cinematic code out of `sang` into pure packages under `sang/scene/`:
+
+- `sang.scene` (`sang/scene/`, `caps: []`, dep `math`): scene format 1/2 document model, parser, canonical writer, value helpers and `SceneOp`/`scene_value_parse`/`scene_row_points` (9 tests).
+- `sang.scene.ops` (`sang/scene/ops/`, `caps: []`, deps `sang.scene` + `math`): reversible edits, undo/redo history, block helpers, `scene_expand_rows` (8 tests).
+- `sang.scene.check` (`sang/scene/check/`, `caps: []`, deps `sang.scene`, `sang.scene.ops`, `sang.scene.runtime`, `sang.assets.gltf`, `math`): validation rules, diagnostics and repairs; no render or UI dependency (18 tests).
+- `sang.scene.runtime` (`sang/scene/runtime/`, `caps: []`, deps `sang.scene`, `sang.scene.ops`, `math`): pure plan resolution, row expansion helpers, path resolution and loaded-model lookup; no renderer dependency (3 tests).
+- `sang.scene.cine` (`sang/scene/cine/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `math`): format 2 cinematic tracks, pure evaluation and player.
+- `sang.scene.cine.check` (`sang/scene/cine/check/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.check`, `sang.scene.cine`, `sang.assets.gltf`, `math`): cinematic controls (6 tests).
+- `sang.scene.render` (`sang/scene/render/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.cine`, `sang.render`, `sang.core.resources`, `sang.core.render_api`, `sang.assets.gltf`, `math`, `ui`, `sang.platform.gpu` and `sang.platform.window` allow_ffi): shared scene/cinematic render path, plan-to-engine conversions, synchronous model loaders (`scene_load_models_sync`, `scene_loaded_models_free`, `scene_submit_static`), the registry-backed helpers `scene_models_request`/`scene_models_gpu_id`, the `@export("sang_gpu_frame")` hook (`GPU_HOOK_ABI`), the `gpu_attach`/`gpu_detach`/`gpu_attached` host wrappers and anchors (`gpu_bridge.blood`) and 1 pure conversion test.
+
+All consumers (`sang_cli`, `sang_mcp`, `sang_viewer`, `sang_editor` and every example) declare explicit package dependencies; the transitional `sang` monolith is gone. The registry-backed helpers `scene_models_request` and `scene_models_gpu_id` live in `sang.scene.render` over `sang.core.resources`, and host attach wrappers are called as `sang.scene.render.gpu_attach`/`gpu_detach`.
+
+#### Navigation, environment, visual physics and profiling packages
+
+The V1 split extracts the remaining simulation helpers under `sang/nav/`, `sang/env/`,
+`sang/anim/`, `sang/physics/` and `sang/tools/`:
+
+- `sang.nav.grid` (`sang/nav/grid/`, `caps: []`, deps `sang.collision` and `math`):
+  deterministic A* grid navigation, flow fields and grid queries (7 tests).
+- `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
+  `sang.assets.gltf` and `math`): deterministic terrain heightfields and surface
+  grids (19 tests; batch-builder tests use `sang.render` as a test dep).
+- `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
+  `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
+  `FxDecal` values (8 tests, from `aura_fx.blood`).
+- `sang.anim.ik` (`sang/anim/ik/`, `caps: []`, deps `sang.collision`,
+  `sang.assets.gltf` and `math`): `body_contact`, `weapon_contact` and
+  `rig_points` visual IK and mesh contact helpers (23 tests).
+- `sang.physics.visual` (`sang/physics/visual/`, `caps: []`, deps
+  `sang.collision`, `sang.anim.ik`, `sang.assets.gltf` and `math`): visual box
+  debris and corpse death slide, still separate from `sang_physics` (16 tests).
+- `sang.tools.profiler_cpu` (`sang/tools/profiler_cpu/`, `caps: []`, deps
+  `sang.core.platform_api` and `sang.tools.profiler_gpu`): CPU scope API and
+  `DebugState` metrics (3 debug tests; the C registry and `CpuScopeLive` layer
+  stay in `sang.platform.audio` with 3 cpu_scope tests).
+- `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/`, `caps: []`, test dep
+  `sang.render`): pure percentile statistics moved from `gpu_timing.blood`
+  (3 tests); GPU timestamp queries remain in `sang.render`.
+
+`sang.core.platform_api` gains the pure `CpuScope` service contract and
+`sang.platform.audio` gains the `CpuScopeLive` layer over the shared
+`cpu_scope.c` registry. `sang.render.gpu_timing_percentile` is now
+`sang.tools.profiler_gpu.gpu_timing_percentile`. In V1.I the remaining
+monolith families moved out: game proofs live in `sang.proofs`, gamepad/input
+host code in `sang.platform.input`, GLB render/mesh/mouse host code in
+`sang.render`, and the remaining host/GPU/glTF/texture/engine tests in
+`sang.host_tests` (242 tests).
+
+#### Core resources and the minimal witness (V1.9)
+
+- `sang.core.resources` (`sang/core/resources/`, `caps: []`, deps
+  `sang.core.render_api`, `sang.render`, `math`): `resources.blood` and
+  `reload.blood` (registry, async GLB/texture loading, hot reload). Its 15 tests
+  provide `GpuHostLive` and live in the program package `sang.host_tests`
+  (`sang/host_tests/`). Documented gap: the current registry still uploads GLB
+  data through `GpuHost`/`sang.render`, so a generic GPU-free Core resource
+  layer remains future work.
+- `minimal` (`examples/minimal/`): pure witness package with no UI, GPU, audio
+  or render dependency (deps `sang.core.time`, `sang.tools.profiler_cpu`); it
+  owns `EngineState`, `Input`, `apply_input`, `tick`, `toggle_pause` and
+  `same_state` (moved from `sang/engine.blood`, 3 tests: 2 pure witness tests and the isometric camera test using test-only `sang.render`/`math` dependencies).
+
+#### Final package integration (V1.I)
+
+The monolith package `sang` was removed. Workspace now has 72 members and no
+package named `sang`; `blood test --release sang` still selects all 628 tests
+of the `sang.*` packages. New/updated packages:
+
+- `sang.proofs` (`sang/proofs/`, `caps: [.Fs]`, deps `minimal`, `sang.collision`,
+  `sang.nav.grid`, `sang.core.time`): `replay.blood` (fingerprints, replay logs,
+  crash minimization) and `walk_bot.blood` (traversal bot), 18 tests.
+- `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps
+  `sang.core.input`, `ui`): gamepad C FFI (`sang_gamepad_*`), `GamepadHost`,
+  `gamepads_poll`/`gamepads_rumble` and host keyboard event adapters, 1 test.
+- `sang.render` gains `glb_gpu.blood`, `glb_render.blood`, `mesh.blood` and
+  `mouse_host.blood` (51 tests); `sang.scene.render` gains
+  `gpu_bridge.blood` with the attach wrappers; `sang.host_tests` absorbs the
+  remaining host, GPU, glTF, texture, engine and audio-cost tests (242 tests).
+- All C FFI sources and link blocks live under `sang/platform/*`; only the
+  Blood `@export("sang_gpu_frame")` hook/`GPU_HOOK_ABI` export remains in
+  `sang.scene.render` (no C sources).
+
+## Rigid-body physics
 
 The optional `sang_physics` package is a deterministic, CPU-only 3D
 rigid-body engine written in pure Blood: bodies, convex shapes, compounds
@@ -265,7 +373,7 @@ ordered by ticket rather than a naive left fold.
   maps on the textured model path (linear data, real UV tangents,
   renormalized mips and Toksvig roughness). Other texture maps are not
   supported yet.
-- **Asynchronous loading** (`resources.blood`): one worker reads and decodes,
+- **Asynchronous loading** (package `sang.core.resources`, `resources.blood` + `reload.blood`; 15 tests in `sang.host_tests`): one worker reads and decodes,
   uploads are spread over frames within a byte budget.
 - **Headless PNG**: software rasterizer and PNG encoder for deterministic
   offscreen captures.
@@ -380,10 +488,10 @@ are real memory costs.
   [examples/proofs](examples/proofs/).
 
 ### Scenes and command line
-- **Text scenes** (`scene*.blood`, [docs/SCENES.md](docs/SCENES.md)): models,
-  prefabs, lights, ground, puddles and cameras in one readable file, with
-  reversible edits.
-- **Cinematics** (`scene_cine*.blood`, [docs/api/cinematics.md](docs/api/cinematics.md)):
+- **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
+  models, prefabs, lights, ground, puddles and cameras in one readable file,
+  with reversible edits.
+- **Cinematics** (packages `sang.scene.cine` / `sang.scene.cine.check` under `sang/scene/cine/`, [docs/api/cinematics.md](docs/api/cinematics.md)):
   format 2 `track`/`key` blocks for camera plans and cuts, curved travelling,
   focal changes, object look-at, shake and fade; character clips, crossfades,
   movement with stride-driven clip time and gaze; light cues; sound, music,
@@ -407,13 +515,32 @@ are real memory costs.
   record`), or create a project. Every answer exists as JSON. The checks find
   floating objects, halos without a lamp and more, and give the cause and the
   fix.
+- **MCP scene server** (`mcp/`, package `sang_mcp`,
+  [docs/api/mcp.md](docs/api/mcp.md)): separate native stdio JSON-RPC server
+  for agent composition of the same textual scenes. Modern 2026-07-28 and
+  legacy 2025-11-25 are supported; rooted `scene.read`/`scene.check` are
+  read-only, `scene.propose` returns a canonical candidate and semantic diff
+  without writing, and `scene.apply` requires the same batch, base hash,
+  proposal id and explicit confirmation before an atomic verified write.
+  Nested track/key editing is refused until shared nested operations exist.
 - **Visual scene editor** (`editor/`, package `sang_editor`,
-  [docs/api/editor.md](docs/api/editor.md)): native dark Blood UI around the
-  shared 3D scene render path (3D viewport, object list, inspector, ambient
-  and light controls, thumbnail model palette, persistent scene notes,
-  clickable `scene_check` findings). Select in the list or the viewport,
-  click-drag to move, wheel to rotate (+ Shift height, Ctrl/Primary scale),
-  edit light colour/intensity/range/shadow and ambient exposure/colour with
+  [docs/api/editor.md](docs/api/editor.md)): native anthracite/red Blood studio shell around
+  the shared 3D scene render path (workspace bar with Scene active and future
+  workspaces disabled, resizable side panels, left tool rail + object list,
+  central 3D
+  viewport with anchor selection circle and projected XYZ gizmo, right
+  inspector and model library, ambient and light controls, thumbnail model
+  palette, persistent scene notes, clickable `scene_check` findings,
+  contextual status hints). Select in the list or the viewport; a free edit
+  camera separate from the scene camera (middle-drag or Alt+left orbit,
+  Shift+middle or right-drag pan, plain wheel zoom, F frame — anchor-based),
+  modal G/R/S tools (move with X/Y/Z, yaw-only rotate, uniform scale; left
+  release/Enter confirms one history entry, right click/Escape cancels),
+  click-drag XZ move, Shift+wheel height and Ctrl/Primary+wheel scale,
+  draggable inspector numeric fields (live preview, one history entry on
+  release, cancel restores) and an inline color picker (swatch, hue strip,
+  saturation/value canvas); edit light colour/intensity/range/shadow and
+  ambient exposure/colour with
   immediate viewport updates, add models from rendered previews, write notes
   saved with the scene (readable and resolvable from `sang scene notes` /
   `sang scene note`), snap, undo/redo, preview, save, reload on external
@@ -424,8 +551,8 @@ are real memory costs.
   natural-language request to a user-configured local command (no key, no
   network, nothing runs before the explicit Send click); the command edits a
   candidate copy, the editor shows a coloured before/after line diff, and the
-  original file changes only after Accept. Dialogue over ACP is planned for a
-  later batch; the configurable-free Notes mode works today.
+  original file changes only after Accept. ACP dialogue is not implemented. Agent access is provided separately by
+  `sang_mcp`; no agent panel is added to the editor.
 
 ### Tools
 - **Demo viewer** (`viewer/`): loads a GLB, animates it in a native window,
@@ -439,8 +566,9 @@ SANG asks for more than a pure Blood package, for these reasons:
 
 - **Native code (FFI)**: a small C layer drives the window hook, the GPU host
   (wgpu-native), audio devices, gamepads, OGG decoding and CPU timers in the
-  platform packages (`sang.platform.audio` for audio and Ogg). Everything else
-  is Blood. Packages that depend on `sang` or `ui` must grant FFI explicitly.
+  platform packages (`sang.platform.gpu` and `sang.platform.window` for GPU and
+  window, `sang.platform.audio` for audio and Ogg). Everything else is Blood.
+  Packages that depend on `sang` or `ui` must grant FFI explicitly.
 - **Files (`.Fs`)**: loading assets and saving user settings.
 - **Processes (`.Process`)**: only the debug panel (`debug.blood`), which runs
   `nvidia-smi` with fixed arguments, and only while the panel is visible.
@@ -455,17 +583,17 @@ It demonstrates deterministic fixed-timestep simulation, the fixed clock,
 and isometric camera projection:
 
 ```blood
-fn simulate(steps: u64) -> sang.EngineState {
-    let state = sang.EngineState {}
-    let state = sang.apply_input(mut state, .Right)
-    for _ in 0..steps { state = sang.tick(mut state) }
+fn simulate(steps: u64) -> minimal.EngineState {
+    let state = minimal.EngineState {}
+    let state = minimal.apply_input(mut state, .Right)
+    for _ in 0..steps { state = minimal.tick(mut state) }
     state
 }
 
 test "minimal: fixed-timestep simulation is deterministic" {
     let a = simulate(30u64)
     let b = simulate(30u64)
-    assert sang.same_state(a, b)
+    assert minimal.same_state(a, b)
     assert a.tick == 30u64
 }
 ```
@@ -495,7 +623,7 @@ env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --hei
 The street layout (materials, wet ground and puddles, shapes, environment
 cards, models, instances, lights, camera, halos, groups, prefab, prefab
 overrides, exceptions) lives in [`examples/street/street.scene`](examples/street/street.scene);
-its animation logic stays in Blood and shares the single `sang.scene_render_*`
+its animation logic stays in Blood and shares the single `sang.scene.render.scene_render_*`
 render path with the CLI (`examples/street --frozen` matches `sang scene
 render` byte for byte). The scene format and check rules are in
 [docs/SCENES.md](docs/SCENES.md), the `sang` command reference in
@@ -534,8 +662,17 @@ for a complete guide from empty directory to animated model.
 The editor is the `editor/` program package (binary `out/sang-editor`,
 package `sang_editor`). It shares the scene file, the reversible
 `SceneOp`/`SceneHistory` operations and the SANG scene render path with the
-CLI; the viewport draws the scene with the same `sang.scene_render_*` path
+CLI; the viewport draws the scene with the same `sang.scene.render.scene_render_*` path
 and the opaque UI panels sit over it via the ui host pre-pass.
+
+The studio shell keeps the accent red (`0xdc2626`, text `0xf87171`) on an
+anthracite background. Its top bar registers Scene, Cinematics, Assets,
+Lighting, Materials, Effects and Animation; only Scene is enabled, and the
+others are explicitly disabled until their real controls exist. There is no
+Agent panel. Six-pixel splitters resize the left and right panels by drag or
+focused Left/Right arrows; widths are bounded, and cancelling a drag
+restores the press value. Window resizes refit the panels around a minimum
+central viewport.
 
 ```sh
 # build once
@@ -559,6 +696,12 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-notes.png --demo notes
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot out/editor-lights.png --demo lights
+# inline color picker demo
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-color.png --demo color
+# studio shell: pointer drags and focused-arrow resizing (width >= 960)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --width 1280 --height 720 --headless --shot out/editor-studio.png --demo studio
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 960 --height 540 --headless --demo mouse --frames-dir out/mouse
 ```
@@ -566,24 +709,49 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 Notes are ordinary format 1 `note` blocks in the scene file, linked to an
 object, a position and an optional cinematic instant; read or resolve them
 from a terminal with `sang scene notes <scene>` and `sang scene note resolve
-<scene> <id>`. The viewport supports click-drag XZ movement, wheel rotation,
-Shift+wheel height and Ctrl/Primary+wheel scale, all undoable; the light
-inspector and ambient controls update the shared render path immediately; the
-model palette shows rendered thumbnails. The message box sends nothing until
+<scene> <id>`. The viewport supports click-drag XZ movement, a free edit camera separate
+from the scene camera (orbit/pan/plain-wheel zoom/F frame, anchor-based),
+modal G/R/S tools, Shift+wheel height and Ctrl/Primary+wheel scale, all
+undoable; a real-window resize resynchronizes picking and rendering, and
+plain letters arrive as `InputKind.Text` from `EV_TEXT` to drive the viewport
+shortcuts (multi-byte IME text is not a shortcut); the light inspector and
+ambient controls update the shared render path immediately; the model palette
+shows rendered thumbnails. The message box sends nothing until
 the explicit **Send** button; a command failure, timeout, empty change or
 invalid candidate is reported without touching the scene. **Cancel** discards
 a proposal; **Accept** installs it as one undoable history step and saves the
 canonical scene. An empty command disables the box with an explanation.
-Dialogue over ACP is planned for a second batch and is not implemented in v0.
+ACP dialogue is not implemented. The separate `sang_mcp` stdio server is
+the agent integration path; the editor has no agent panel.
 `editor/editor_tests.blood` checks the model/messages/diff logic, notes and
 CLI round trip, mouse/wheel/modifiers edits, thumbnail pixels and upload ids,
 light/ambient edits, the fake-agent flow (cancelled and accepted), byte for
 byte equivalence with `out/sang scene edit`, reload/conflict, export and
-reproducible headless captures. The captures are
+reproducible headless captures, workspace refusal, panel bounds/cancel and
+real pointer routing and focused-arrow resizing (`--demo studio`). The captures are
 `docs/images/editor-main.png`, `docs/images/editor-messages.png`,
 `docs/images/editor-edited.png`, `docs/images/editor-notes.png`,
 `docs/images/editor-lights.png` and `docs/images/editor-mouse.gif`; the
-interface is laid out for 1280x720 and 960x540.
+interface is laid out for 960x540, 1280x720 and 2560x1440; narrow windows
+show fewer workspace tabs.
+
+## MCP scene server
+
+Build and launch the separate server with an explicit project root:
+
+```sh
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
+```
+
+The agent workflow is **read → check → propose → human review → apply**.
+Proposal state is self-contained, so apply also works after a server restart.
+Read/check/propose never write; apply re-reads under a sidecar lock, rejects
+stale bases and invalid candidates, writes atomically and verifies the result.
+Only relative `.scene` files beneath the root are exposed; model and track/key
+asset references are confined to the same root before checks. See
+[docs/api/mcp.md](docs/api/mcp.md) for the protocol, operation schema and
+security limits. There is no AI panel and no ACP adapter in this slice.
 
 ## Prerequisites
 
@@ -640,7 +808,10 @@ packages have their own tests (`./scripts/blood test --release street`,
 ## Platforms tested
 
 - **Linux x86-64**: Wayland and XCB, Vulkan. The reference platform, measured on
-  a GTX 960.
+  a GTX 960; the editor ergonomics batch was also validated on Hyprland 0.57.2
+  at 2560x1440 fullscreen. The new studio shell and splitter drags are
+  currently verified headless at 1280x720 and 2560x1440, not yet in a real
+  window.
 - **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
   the street example are built and run on Windows by CI, on a dedicated branch.
   CI has no GPU, sound card or gamepad: rendering is checked with a
@@ -658,16 +829,30 @@ Known limits:
 
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
-- Editor v0 is a desktop editor validated on the Linux reference platform with
-  the scene camera (no cinematic timeline editing, material/puddle authoring,
-  multi-object selection or multi-window workspace yet; ACP dialogue is planned
-  for a second batch). The message command runs synchronously on the UI
-  thread with a timeout; the editor has no network access and stores no keys.
+- Editor v0 is a desktop editor validated on the Linux reference platform; its
+  free edit camera is separate from the scene camera (no cinematic timeline
+  editing, material/puddle authoring, multi-object selection or multi-window
+  workspace yet; ACP dialogue is not implemented). Rotation is yaw
+  only (R tool, Y axis), scale is uniform only, framing is anchor-based (not
+  mesh bounds) and the selection overlay is an anchor circle with a projected
+  XYZ gizmo, not a true mesh outline. Real wheel injection is not verified on
+  this Hyprland build (no scroll dispatcher, root-only `/dev/uinput`);
+  plain-wheel zoom is covered by headless EV_SCROLL demos/tests at 1280x720
+  and 2560x1440. Only the Scene workspace is enabled; the other registered
+  workspaces are disabled, real-window splitter dragging is not verified yet,
+  and splitters do not yet change the host cursor. The message command runs
+  synchronously on the UI thread with a timeout; the editor has no network
+  access and stores no keys.
   Scenes whose relative model paths leave the working copy layout still open,
   with missing-model findings reported by `scene_check`.
+- MCP 0.1.0 exposes only top-level `SceneOp` batches: nested track/key
+  editing, asset import, rendering and interactive editor control are not
+  implemented. Its sidecar lock coordinates cooperating `sang_mcp` processes,
+  not arbitrary local writers, and `confirm: true` must be gated by the MCP
+  host after human review.
 - Windows is young: see the platforms above for what is not proven.
-- The physics built into `sang` is visual only (debris, corpses). Real rigid
-  bodies live in the optional [sang_physics](docs/api/physics3d.md) package
+- The visual physics (`sang.physics.visual` debris and corpses) is separate
+  from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
   (`Rigid-body physics` above): no joints yet, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
 - The dense grid counting sort (`sang_physics` `grid_sort.blood`) is an XZ
@@ -707,17 +892,40 @@ Known limits:
 ## Repository layout
 
 ```
-sang/          the library package (namespace sang, no entry point)
+sang/          library packages only (no root package since V1.I)
+sang/proofs/   game proofs package (sang.proofs: replay, fingerprints, crash minimization, walk bot; 18 tests)
+sang/core/base/        deterministic hash helpers (sang.core.base)
 sang/core/platform_api/  pure host service contracts (sang.core.platform_api)
+sang/core/render_api/  pure GPU contracts (sang.core.render_api)
 sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
 sang/audio/    pure audio packages (sang.audio.core/procedural/spatial)
 sang/platform/audio/  audio device and Ogg C sources, FFI layers (sang.platform.audio)
-sang/film/    optional filming/capture package (sang.film)
+sang/platform/gpu/    GPU RHI C sources, FFI layers (sang.platform.gpu)
+sang/platform/window/ window pre-pass hook C sources (sang.platform.window)
+sang/platform/input/  gamepad C host and input host adapters (sang.platform.input: GamepadHost, gamepads_poll/rumble, key_event_*; 1 test)
+sang/render/   pure renderer package (sang.render: GPU pipeline, HDR, water, cameras, ModelTransform, resource loader, triangle batcher, glb_gpu, glb_render, mesh, mouse_host; 51 tests)
+sang/scene/    pure scene format package (sang.scene)
+sang/scene/ops/    reversible scene edits and history (sang.scene.ops)
+sang/scene/check/  scene validation and repairs (sang.scene.check)
+sang/scene/runtime/ pure scene plan resolution (sang.scene.runtime)
+sang/scene/cine/   cinematic format 2 model, evaluation and player (sang.scene.cine)
+sang/scene/cine/check/ cinematic controls (sang.scene.cine.check)
+sang/film/     optional filming/capture package (sang.film: FilmPlan/FilmSession, film.json, 48 kHz audio.wav; 11 tests)
+sang/core/input/       pure input package (sang.core.input, caps [], no deps; InputEvent, actions, mouse, gamepad, interaction)
+sang/core/resources/   resource registry, async loading and hot reload (sang.core.resources; documented render/GPU gap)
+sang/host_tests/       host-dependent resource/reload/GPU/glTF/texture/engine test program (sang.host_tests; 242 tests)
+sang/anim/ik/          pure body/weapon IK and mesh contact points (sang.anim.ik)
+sang/env/procgen/      pure terrain and surface-grid generation (sang.env.procgen)
+sang/env/particles/    pure aura emitter helpers (sang.env.particles)
+sang/nav/grid/         pure grid navigation (sang.nav.grid)
+sang/physics/visual/   pure visual debris and corpse slide (sang.physics.visual)
+sang/tools/profiler_cpu/ CPU scope API and DebugState metrics (sang.tools.profiler_cpu)
+sang/tools/profiler_gpu/ pure GPU timing percentile statistics (sang.tools.profiler_gpu)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
-examples/      example programs and proofs (examples/README.md)
+examples/      example programs and proofs (examples/README.md; minimal is the pure witness package with EngineState)
 docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)
 scripts/       build, verification, and documentation scripts

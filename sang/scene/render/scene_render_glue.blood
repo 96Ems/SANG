@@ -1,0 +1,133 @@
+namespace sang.scene.render
+
+// ============================================================================
+// sang::scene.render — engine type glue moved out of scene_runtime in V1.7:
+// plans to ModelTransform/GpuLight/FxSprite/Camera, plus synchronous GPU model
+// loading and submission through the shared render package.
+// ============================================================================
+
+/// Instance transform as the engine ModelTransform (yaw radians, tint color).
+pub fn scene_instance_transform(inst: sang.scene.runtime.SceneInstancePlan) -> sang.render.ModelTransform {
+    sang.render.ModelTransform {
+        position: inst.position,
+        yaw: inst.yaw_deg * (std.f32.PI / 180.0f32),
+        scale: inst.scale,
+        tint: ui.Color { r: inst.tint.x, g: inst.tint.y, b: inst.tint.z, a: inst.tint.w },
+    }
+}
+
+/// Converts a light plan to the GPU light struct (degrees to radians here).
+pub fn scene_light_gpu(light: sang.scene.runtime.SceneLightPlan) -> sang.core.render_api.GpuLight {
+    match light.light_type {
+        .Directional => sang.render.gpu_light_directional(light.direction, light.color, light.intensity),
+        .Point => sang.render.gpu_light_point(light.position, light.color, light.intensity, light.range),
+        .Spot => sang.render.gpu_light_spot(
+            light.position, light.direction, light.color, light.intensity, light.range,
+            light.inner_angle_deg * (std.f32.PI / 180.0f32),
+            light.outer_angle_deg * (std.f32.PI / 180.0f32),
+        ),
+    }
+}
+
+/// Converts a halo plan to a billboard halo sprite.
+pub fn scene_halo_sprite(halo: sang.scene.runtime.SceneHaloPlan) -> sang.render.FxSprite {
+    sang.render.FxSprite {
+        position: halo.position,
+        half_size: halo.size,
+        rotation: 0.0f32,
+        color: halo.color,
+        alpha: halo.alpha,
+        shape: sang.render.FX_SHAPE_HALO,
+        seed: halo.seed,
+        orientation: sang.render.FX_ORIENT_BILLBOARD,
+        direction: math.Vec3.ZERO,
+    }
+}
+
+/// Orthographic form of a camera plan.
+pub fn scene_camera_ortho(cam: sang.scene.runtime.SceneCameraPlan) -> sang.render.OrthoCamera {
+    sang.render.ortho_camera(cam.eye, cam.target, cam.up, cam.half_height, cam.near, cam.far)
+}
+
+/// Perspective form of a camera plan.
+pub fn scene_camera_perspective(cam: sang.scene.runtime.SceneCameraPlan) -> sang.render.Camera {
+    sang.render.Camera {
+        eye: cam.eye, target: cam.target, up: cam.up,
+        fov_y_rad: cam.fov_deg * (std.f32.PI / 180.0f32),
+        z_near: cam.near, z_far: cam.far,
+    }
+}
+
+/// Synchronous model load through resource_load_sync (tests, captures, CLI).
+/// Materializes every model; on failure frees what was already loaded.
+pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Result<sang.scene.runtime.SceneLoadedModels, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let files = sang.scene.runtime.scene_models_files(scene, base_dir)
+    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [] }
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let r = sang.render.resource_load_sync(f.path.clone(), i + 1u64)
+        if r.err != sang.render.RES_ERR_NONE {
+            scene_loaded_models_free(loaded)
+            return Result.Err { error: "model '${f.alias}' (${f.path}): ${r.message}" }
+        }
+        if r.model_id == 0u64 {
+            scene_loaded_models_free(loaded)
+            return Result.Err { error: "model '${f.alias}' (${f.path}): no GPU model id" }
+        }
+        if !sang.render.gpu_model_materialize(r.model_id) {
+            let _ = sang.render.gpu_free_model(r.model_id)
+            for t in r.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
+            scene_loaded_models_free(loaded)
+            return Result.Err { error: "model '${f.alias}' (${f.path}): materialization refused (GPU error ${sang.render.gpu_last_error()})" }
+        }
+        loaded.aliases.push(f.alias.clone())
+        loaded.paths.push(f.path.clone())
+        loaded.model_ids.push(r.model_id)
+        for t in r.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
+    }
+    Result.Ok { value: loaded }
+}
+
+/// Frees GPU models and textures of a sync loaded set.
+pub fn scene_loaded_models_free(loaded: sang.scene.runtime.SceneLoadedModels) needs { sang.core.render_api.GpuHost } {
+    for id in loaded.model_ids { if id != 0u64 { let _ = sang.render.gpu_free_model(id) } }
+    for t in loaded.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
+}
+
+/// Submits every planned static instance through the GPU instance pipeline.
+pub fn scene_submit_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> bool needs { sang.core.render_api.GpuHost } {
+    let ok = true
+    for inst in plan.instances {
+        match sang.scene.runtime.scene_loaded_model_id(loaded, inst.model.clone()) {
+            .Some(mid) => {
+                let tr = scene_instance_transform(inst)
+                if !sang.render.gpu_submit_static_instance(mid, sang.render.model_matrix(tr), tr.tint) { ok = false }
+            },
+            .None => ok = false,
+        }
+    }
+    ok
+}
+
+/// Requests every declared scene model from the existing resource registry.
+/// Returns one handle per model; fails when the request channel is full.
+pub fn scene_models_request(scene: sang.scene.SceneDoc, base_dir: str, mut reg: sang.core.resources.ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>) -> Result<Vec<sang.scene.runtime.SceneModelResource>, sang.scene.SceneError> {
+    let files = sang.scene.runtime.scene_models_files(scene, base_dir)
+    let out: Vec<sang.scene.runtime.SceneModelResource> = []
+    for f in files {
+        let rid = sang.core.resources.resource_request(mut reg, req, f.path.clone())
+        if rid == 0u64 {
+            return Result.Err { error: sang.scene.SceneError { file: "", line: 1u64, col: 1u64, kind: "resource", message: "resource request channel full", remedy: "poll the registry and retry the request next frame" } }
+        }
+        out.push(sang.scene.runtime.SceneModelResource { alias: f.alias.clone(), path: f.path.clone(), resource_id: rid })
+    }
+    return Result.Ok { value: out }
+}
+
+/// GPU model id of a handle once its registry entry is Active, else 0.
+pub fn scene_models_gpu_id(reg: sang.core.resources.ResourceRegistry, handle: sang.scene.runtime.SceneModelResource) -> u64 {
+    if sang.core.resources.resource_state(reg, handle.resource_id) == sang.render.RES_ACTIVE {
+        return sang.core.resources.resource_model_id(reg, handle.resource_id)
+    }
+    0u64
+}

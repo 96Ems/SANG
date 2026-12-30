@@ -88,7 +88,7 @@ by the rigged loader; not promised elsewhere).
 
 ### Architecture
 
-- `sang/glb.blood`: `read_uvs_at` reads `TEXCOORD_0` (VEC2, count ==
+- `sang/assets/gltf/glb.blood`: `read_uvs_at` reads `TEXCOORD_0` (VEC2, count ==
   vertex_count, F32 or U8/U16 **normalized** — otherwise `BadFieldType`);
   `uvs: Vec<f32>` field on `GlbMeshData` / `GlbScenePrimitive` /
   `GlbRiggedPrimitive` / `GlbSkinnedRiggedPrimitive` (EMPTY if absent —
@@ -114,7 +114,7 @@ by the rigged loader; not promised elsewhere).
   with `textured=true`: real UVs, parsed base/normal textures and a
   tangent stream feed `gpu_model_build_static`; the historical
   `glb_load_scene` is unchanged.
-- `sang/glb_texture.blood`: validated image/texture/sampler resolution —
+- `sang/assets/gltf/glb_texture.blood`: validated image/texture/sampler resolution —
   see API table below.
 - `sang/tex_image.blood`: PNG and JPEG decoding in pure Blood (package
   `image`, progressive JPEG included), without GPU nor FFI; exact
@@ -335,7 +335,7 @@ by the rigged loader; not promised elsewhere).
   (Python stdlib PNG decoder + ImageMagick cross-check), end-to-end error
   paths (exit 2 without GPU path; exit 1 MissingTexcoord; exit 1 corrupted
   image GPU 13).
-- Unit tests: `sang/gpu_tex_tests.blood` + `sang/glb_texture_tests.blood` —
+- Unit tests: `sang/host_tests/gpu_tex_tests.blood` + `sang/host_tests/glb_texture_tests.blood` —
   sRGB vs Python f64 references, 256-byte round-trip, mipmaps vs Python,
   real asset decoding vs ImageMagick, real UVs (exact f32 bits),
   normalized U8/U16, errors 43..50, bind slots, upload without GPU,
@@ -853,7 +853,7 @@ than the whole FX pass on the target GPU; air tremble is done with thin
 sprites); linear sampling per segment (no spline); the budget counts
 sprites, not pixels (overdraw remains the caller responsibility).
 
-Tests: `sang/aura_fx_tests.blood` (budget, sampling, determinism,
+Tests: `sang/env/particles/aura_fx_tests.blood` (package `sang.env.particles`) (budget, sampling, determinism,
 out-of-bounds fallbacks, decal constructors).
 
 ## Per-material glow on models — `gpu.blood`, `gpu_skin.blood`, `gpu_geometry.blood`
@@ -888,7 +888,7 @@ Behavior:
   mode/phase per material (no per-vertex gradient), phase quantized to the
   milliradian, GPU writes visible on the next frame.
 
-Tests: `sang/gpu_skin_tests.blood` — per-material glow validation.
+Tests: `sang/host_tests/gpu_skin_tests.blood` — per-material glow validation.
 
 ## Offscreen capture of a staged frame — `gpu.blood`, `gpu_frame.blood`
 
@@ -902,7 +902,7 @@ without going through the host surface:
 //    gpu_set_view_proj/eye, hdr*/env*/post*/fx*, materials, meshes,
 //    instances).
 // 2) capture (synchronous, reserved for rare updates — never per frame):
-let tex = sang.gpu_offscreen_capture(256u64, 256u64)   // Option<Vec<u8>>
+let tex = sang.render.gpu_offscreen_capture(256u64, 256u64)   // Option<Vec<u8>>
 match tex {
     .Some(rgba) => {
         // rgba: 256*256*4 RGBA8 sRGB straight-alpha bytes (alpha = 255),
@@ -1042,10 +1042,10 @@ cost limited to hidden areas.
 Example (hidden enemy, opacity smoothed game-side):
 
 ```blood
-sang.gpu_xray_set_enabled(true)
-sang.gpu_xray_set_params(math.Vec3.new(1.0f32, 0.18f32, 0.50f32), 7.0f32, 0.10f32, 0.85f32, fx_time)
-let fx = sang.gpu_xray_fx(opacity, if elite { 1.6f32 } else { 1.0f32 })
-let ok = sang.gpu_submit_instance_fx(model_id, sang.model_matrix(tr), tr.tint, pose.joint_palette.view_of(), fx)
+sang.render.gpu_xray_set_enabled(true)
+sang.render.gpu_xray_set_params(math.Vec3.new(1.0f32, 0.18f32, 0.50f32), 7.0f32, 0.10f32, 0.85f32, fx_time)
+let fx = sang.render.gpu_xray_fx(opacity, if elite { 1.6f32 } else { 1.0f32 })
+let ok = sang.render.gpu_submit_instance_fx(model_id, sang.render.model_matrix(tr), tr.tint, pose.joint_palette.view_of(), fx)
 ```
 
 The mode-7 instance is rendered NORMALLY by the opaque pass

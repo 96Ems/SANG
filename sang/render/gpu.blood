@@ -1,0 +1,423 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu — GPU 3D pass (R1): native Depth32Float depth buffer with depth
+// test/write, hardware near/far clipping by the rasterizer (clip positions with
+// w — a triangle with a vertex behind near is NO LONGER dropped), and
+// submission of indexed meshes carrying world position, normal, UV and index
+// material, with camera uniforms.
+//
+// Architecture: the renderer (gpu_frame.blood and the files it lists) creates
+// neither device nor surface. It attaches to the ui host via the generic `blood_linux_pre_next` hook: at each
+// presented frame, the 3D pass encodes BEFORE the UI pass on the same WGPUDevice,
+// the same queue and the same target; the UI pass then loads the target and
+// composes the HUD on top. No CPU readback or 3D image upload per frame.
+// Headless PNG rendering goes through this same GPU pass (Window.screenshot only
+// does the readback once, on demand).
+//
+// Cycle de vie :
+//   1. `gpu_attach(ui.Window.host_handle(sh))` after opening the host;
+//   2. at each frame: `gpu_begin_frame()`, `gpu_set_camera*()` /
+//      `gpu_set_view_proj()`, `gpu_submit_mesh()` then the usual ui present —
+//      the 3D pass triggers itself during present;
+//   3. `gpu_detach()` BEFORE `sh.close()` (GPU objects live on the device
+//      du host).
+//
+// R1 limits: one renderer per process; opaque output (no blend);
+// no configured culling; diffuse + emissive + approximate specular shading —
+// Full PBR, shadows, glow and HDR/bloom are out of scope. The GLB loader does not
+// read TEXCOORD_0 yet: UVs from glb are at zero.
+// ============================================================================
+
+/// Special `material_index` of `gpu_submit_mesh`: keeps the material index
+/// carried by each vertex instead of replacing it.
+pub const GPU_KEEP_MATERIAL: u32 = 0xFFFFFFFFu32
+
+/// 3D pass counters (submission stats + actually rendered frames
+/// by the GPU), read via `gpu_frame_stats`.
+@derive(Copy)
+pub struct GpuFrameStats {
+    pub vertices: u64
+    pub indices: u64
+    pub meshes: u64
+    pub materials: u64
+    pub frames_rendered: u64
+    pub gpu_ready: u64
+}
+
+// ---------------------------------------------------------------------------
+// Attach / detach
+// ---------------------------------------------------------------------------
+
+/// Attaches the 3D renderer to the ui host (`ui.Window.host_handle(sh)`). Returns false if
+/// the host refuses the hook (invalid handle, host without GPU). To call once
+/// after opening; the 3D pass stays armed until `gpu_detach`.
+pub fn gpu_attach(host: u64) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if host == 0 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if sang.core.render_api.GpuHost.attach(host) == 0 { return gpu_refuse(GPU_ERR_NO_HOST) }
+    true
+}
+
+/// Detaches the renderer and frees its GPU objects. To call BEFORE closing the host.
+pub fn gpu_detach() needs { sang.core.render_api.GpuHost } {
+    sang.core.render_api.GpuHost.detach()
+    gpu_forget_device()
+}
+
+/// True while the renderer is attached to a host.
+pub fn gpu_attached() -> bool needs { sang.core.render_api.GpuHost } { sang.core.render_api.GpuHost.attached() == 1 }
+
+/// Resets all CPU state (submission, uniforms, materials, counters).
+/// No effect on already-created GPU objects. Especially useful for tests.
+pub fn gpu_reset() needs { sang.core.render_api.GpuHost } {
+    gpu_begin_frame()
+    gpu_put_scene(sang.core.render_api.GpuScene {})
+    gpu_put_shadow_settings(sang.core.render_api.GpuShadowSettings {})
+    gpu_put_bloom_settings(sang.core.render_api.GpuBloomSettings {})
+    let env = gpu_env_settings()
+    env.env = sang.core.render_api.GpuEnv {}
+    gpu_put_env_settings(env)
+    gpu_put_post_settings(sang.core.render_api.GpuPostSettings {})
+    gpu_put_fx_settings(sang.core.render_api.GpuFxSettings {})
+    let cutout = gpu_cutout_settings()
+    gpu_put_cutout_settings(sang.core.render_api.GpuCutoutSettings { path_version: cutout.path_version + 1 })
+    sang.core.render_api.GpuHost.array_clear(GPU_A_LIGHTS)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_MATERIALS)
+    let old = gpu_stats()
+    gpu_put_stats(sang.core.render_api.GpuStats {
+        cull_submitted: old.cull_submitted,
+        cull_camera: old.cull_camera,
+        cull_shadow: old.cull_shadow,
+        pipelines: old.pipelines,
+        gbuffer_builds: old.gbuffer_builds,
+        shadow_builds: old.shadow_builds,
+        width: old.width,
+        height: old.height,
+        render_scale: old.render_scale,
+    })
+    gpu_free_all_models()
+    gpu_free_all_textures()
+    gpu_set_error(GPU_ERR_NONE)
+}
+
+// ---------------------------------------------------------------------------
+// Frame submission
+// ---------------------------------------------------------------------------
+
+/// Resets the frame submission (vertices, indices, meshes). The camera,
+/// materials and clear persist. Optional: the pass consumes the
+/// submission at each present.
+pub fn gpu_begin_frame() needs { sang.core.render_api.GpuHost } {
+    for id in [GPU_A_VERTICES, GPU_A_INDICES, GPU_A_INSTANCES, GPU_A_PALETTES, GPU_A_MODEL_USE] { sang.core.render_api.GpuHost.array_clear(id) }
+    let s = gpu_scene()
+    s.meshes = 0
+    gpu_put_scene(s)
+    gpu_fx_clear()
+}
+
+/// Column-major float list of a matrix (uniform upload helper).
+pub fn mat4_cols(m: math.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        out.push(c.x)
+        out.push(c.y)
+        out.push(c.z)
+        out.push(c.w)
+    }
+    out
+}
+
+/// Main camera uniform: column-major view-projection (layout `math.Mat4`,
+/// 16 floats). The vertex shader computes `clip = view_proj * position`; the
+/// rasterizer does near/far clipping and perspective on these clip positions.
+pub fn gpu_set_view_proj(m: math.Mat4) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.frame.view_proj = m
+    gpu_put_scene(s)
+}
+
+/// World position of the eye (for the specular term).
+pub fn gpu_set_eye(v: math.Vec3) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.frame.eye = gpu_rgb0(v)
+    gpu_put_scene(s)
+}
+
+/// Direction TOWARD the directional light (normalized on shader side).
+pub fn gpu_set_light_dir(v: math.Vec3) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.frame.light_dir = gpu_rgb0(v)
+    gpu_put_scene(s)
+}
+
+/// R14: 3D supersampling scale (1.0 = native, bounded 1..3). Applied
+/// at the next pre_pass (host) — the UI stays at native resolution.
+pub fn gpu_set_render_scale(v: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.render_scale = if v >= 0.5 && std.f32.is_finite(v) { std.f32.min(v, 3.0) } else { 0.5 }
+    gpu_put_session(s)
+}
+
+/// R14: scale applied at the last pre_pass (1.0 = native path, >1 = SSAA
+/// then reduction) — path proof for tests and diagnostics.
+pub fn gpu_last_render_scale() -> f32 needs { sang.core.render_api.GpuHost } { gpu_stats().render_scale }
+
+/// R14: requested scale, bounded 1..3 by the engine.
+pub fn gpu_get_render_scale() -> f32 needs { sang.core.render_api.GpuHost } { gpu_session().render_scale }
+
+/// R17 : mode agrandissement (0 = lineaire, 1 = nettete 5 taps) — generique.
+pub fn gpu_set_upscale_mode(m: u32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    s.upscale_mode = if m <= 2 { m } else { 0 }
+    gpu_put_session(s)
+}
+
+/// R17: internal width really rendered at the last pre_pass.
+pub fn gpu_internal_width() -> u64 needs { sang.core.render_api.GpuHost } { gpu_stats().width }
+
+/// R17: internal height really rendered at the last pre_pass.
+pub fn gpu_internal_height() -> u64 needs { sang.core.render_api.GpuHost } { gpu_stats().height }
+
+/// Clear color of the 3D pass, in linear RGBA (the sRGB target encodes).
+pub fn gpu_set_clear_color(r: f32, g: f32, b: f32, a: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.frame.clear_color = [r, g, b, a]
+    gpu_put_scene(s)
+}
+
+/// Ambient term of R1 shading, in [0, 1] (0.35 by default).
+pub fn gpu_set_ambient(a: f32) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.frame.params[0] = gpu_or(a, 0.35)
+    gpu_put_scene(s)
+}
+
+/// Complete perspective camera: view-projection + eye.
+pub fn gpu_set_camera(cam: Camera, width: f32, height: f32) needs { sang.core.render_api.GpuHost } {
+    gpu_set_view_proj(view_projection(cam, width, height))
+    gpu_set_eye(cam.eye)
+}
+
+/// Complete orthographic camera: view-projection + eye.
+pub fn gpu_set_camera_ortho(cam: OrthoCamera, width: f32, height: f32) needs { sang.core.render_api.GpuHost } {
+    gpu_set_view_proj(ortho_view_projection(cam, width, height))
+    gpu_set_eye(cam.eye)
+}
+
+// ---------------------------------------------------------------------------
+// Materials and meshes
+// ---------------------------------------------------------------------------
+
+/// Replaces the pass material table. Returns the accepted count (0 if
+/// invalid). An out-of-table material index is bounded on shader side to the last
+/// material (params.y carries the real count), regardless of call order.
+pub fn gpu_set_materials(mats: [sang.core.render_api.GpuMaterial]) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if mats.len() == 0 || mats.len() > GPU_MAX_MATERIALS {
+        gpu_set_error(GPU_ERR_BAD_ARG)
+        return 0
+    }
+    let _ = sang.core.render_api.GpuHost.set_materials(GPU_A_MATERIALS, std.mem.size_of<sang.core.render_api.GpuMaterial>(), mats)
+    mats.len()
+}
+
+/// Submits an indexed mesh to the current frame. `verts` carries world position,
+/// normal, UV and material index; `indices` are LOCAL to the mesh (rebased
+/// automatically). `material_index` replaces the index of all vertices,
+/// except `GPU_KEEP_MATERIAL` which keeps each vertex's. Returns false if
+/// arguments are invalid (indices outside the mesh, count not multiple of 3)
+/// or if the budget is exceeded — see `gpu_last_error`.
+pub fn gpu_submit_mesh(verts: [sang.core.render_api.GpuVertex], indices: [u32], material_index: u32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if indices.len() % 3 != 0 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let first = sang.core.render_api.GpuHost.array_count(GPU_A_VERTICES)
+    if verts.len() + first > GPU_MAX_VERTICES || indices.len() + sang.core.render_api.GpuHost.array_count(GPU_A_INDICES) > GPU_MAX_INDICES {
+        return gpu_refuse(GPU_ERR_CAPACITY)
+    }
+    let count = verts.len().to_u32()
+    let base = first.to_u32()
+    let rebased: Vec<u32> = Vec.with_capacity(indices.len())
+    for i in indices {
+        if i >= count { return gpu_refuse(GPU_ERR_BAD_ARG) }
+        rebased.push(base + i)
+    }
+    let size = std.mem.size_of<sang.core.render_api.GpuVertex>()
+    if material_index == GPU_KEEP_MATERIAL {
+        let _ = sang.core.render_api.GpuHost.push_vertices(GPU_A_VERTICES, size, verts)
+    } else {
+        let own: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity(verts.len())
+        for v in verts { own.push(sang.core.render_api.GpuVertex { material_index, ..v }) }
+        let _ = sang.core.render_api.GpuHost.push_vertices(GPU_A_VERTICES, size, own.view_of())
+    }
+    let _ = sang.core.render_api.GpuHost.push_u32(GPU_A_INDICES, 4, rebased.view_of())
+    let s = gpu_scene()
+    s.meshes += 1
+    gpu_put_scene(s)
+    true
+}
+
+/// Error code of the last call (`0` = none): 1 capacity, 2 argument
+/// invalid, 4 GPU init, 5 attach refused.
+pub fn gpu_last_error() -> u64 needs { sang.core.render_api.GpuHost } {
+    let word: [u64; 1] = [GPU_ERR_NONE]
+    let _ = sang.core.render_api.GpuHost.read_u64(GPU_A_ERROR, 8, 0, mut word)
+    word[0]
+}
+
+/// 3D pass counters.
+pub fn gpu_frame_stats() -> GpuFrameStats needs { sang.core.render_api.GpuHost } {
+    GpuFrameStats {
+        vertices: sang.core.render_api.GpuHost.array_count(GPU_A_VERTICES),
+        indices: sang.core.render_api.GpuHost.array_count(GPU_A_INDICES),
+        meshes: gpu_scene().meshes,
+        materials: gpu_scene_materials().len(),
+        frames_rendered: gpu_stats().frames,
+        gpu_ready: gpu_renderer().core.ready.to_u64(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bridges from existing (CPU skinning / glTF materials)
+// ---------------------------------------------------------------------------
+
+/// Converts a glTF material (`GlbMaterial`, linear colors) to `GpuMaterial`,
+/// multiplied component by component by the instance tint (like the
+/// chemin 2D historique).
+pub fn gpu_material_from_glb(m: sang.assets.gltf.GlbMaterial, tint: ui.Color) -> sang.core.render_api.GpuMaterial {
+    sang.core.render_api.GpuMaterial {
+        base_color: math.Vec4.new(m.base_color.x * tint.r, m.base_color.y * tint.g, m.base_color.z * tint.b, m.base_color.w * tint.a),
+        emissive: math.Vec4.new(m.emissive.x * tint.r, m.emissive.y * tint.g, m.emissive.z * tint.b, m.emissive.w * tint.a),
+        metallic: m.metallic,
+        roughness: m.roughness,
+    }
+}
+
+/// Converts a CPU skinned primitive (positions and normals already in space
+/// world) to `GpuVertex` vertices, baking the instance transformation
+/// (full position, normal: linear part only). R6: the UVs
+/// REAL of the primitive are packed (Vec2.ZERO only if it has no
+/// TEXCOORD_0 — material then without texture, nothing samples them).
+pub fn gpu_vertices_from_skinned(prim: sang.assets.gltf.GlbSkinnedRiggedPrimitive, material_index: u32, transform: ModelTransform) -> Vec<sang.core.render_api.GpuVertex> {
+    let out: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(prim.vertex_count)
+    for i in 0..prim.vertex_count {
+        out.push(sang.core.render_api.GpuVertex {
+            position: transform_point(transform, prim.positions[i]),
+            normal: transform_normal(transform, prim.normals[i]),
+            uv: prim_uv_at(prim.uvs.view_of(), i),
+            material_index: material_index,
+        })
+    }
+    out
+}
+
+/// Submits all primitives of a skinned rigged scene to the 3D pass, with
+/// a material table built from the glTF materials of each
+/// primitive (tinted by `transform.tint`). Returns the number of primitives
+/// soumisses.
+pub fn gpu_submit_rigged_scene(skinned: sang.assets.gltf.GlbSkinnedRiggedScene, transform: ModelTransform) -> u64 needs { sang.core.render_api.GpuHost } {
+    let mats: Vec<sang.core.render_api.GpuMaterial> = Vec.with_capacity<sang.core.render_api.GpuMaterial>(skinned.primitives.len())
+    for prim in skinned.primitives {
+        mats.push(gpu_material_from_glb(prim.material, transform.tint))
+    }
+    let _ = gpu_set_materials(mats.view_of())
+    let submitted = 0u64
+    for ix in 0..skinned.primitives.len() {
+        let prim = skinned.primitives[ix]
+        let verts = gpu_vertices_from_skinned(prim, ix.to_u32(), transform)
+        if gpu_submit_mesh(verts.view_of(), prim.indices.view_of(), GPU_KEEP_MATERIAL) {
+            submitted += 1u64
+        }
+    }
+    submitted
+}
+
+/// Submits all primitives of a multi-mesh static scene to the 3D pass
+/// (same rules as `gpu_submit_rigged_scene`). Returns the number of primitives
+/// soumisses.
+pub fn gpu_submit_static_scene(scene: sang.assets.gltf.GlbStaticScene, transform: ModelTransform) -> u64 needs { sang.core.render_api.GpuHost } {
+    let mats: Vec<sang.core.render_api.GpuMaterial> = Vec.with_capacity<sang.core.render_api.GpuMaterial>(scene.primitives.len())
+    for prim in scene.primitives {
+        mats.push(gpu_material_from_glb(prim.material, transform.tint))
+    }
+    let _ = gpu_set_materials(mats.view_of())
+    let submitted = 0u64
+    for ix in 0..scene.primitives.len() {
+        let prim = scene.primitives[ix]
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(prim.vertex_count)
+        for i in 0..prim.vertex_count {
+            verts.push(sang.core.render_api.GpuVertex {
+                position: transform_point(transform, prim.positions[i]),
+                normal: transform_normal(transform, prim.normals[i]),
+                uv: prim_uv_at(prim.uvs.view_of(), i),
+                material_index: ix.to_u32(),
+            })
+        }
+        if gpu_submit_mesh(verts.view_of(), prim.indices.view_of(), GPU_KEEP_MATERIAL) {
+            submitted += 1u64
+        }
+    }
+    submitted
+}
+
+/// Submits a legacy mono-primitive skinned model (`GlbSkinned`, without material
+/// own) with a provided unique material. Returns true if the mesh is submitted.
+/// R6: real packed UVs (Vec2.ZERO if absent).
+pub fn gpu_submit_skinned(skinned: sang.assets.gltf.GlbSkinned, material: sang.core.render_api.GpuMaterial, transform: ModelTransform) -> bool needs { sang.core.render_api.GpuHost } {
+    let mats: Vec<sang.core.render_api.GpuMaterial> = Vec.with_capacity<sang.core.render_api.GpuMaterial>(1u64)
+    mats.push(material)
+    let _ = gpu_set_materials(mats.view_of())
+    let verts: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(skinned.vertex_count)
+    for i in 0..skinned.vertex_count {
+        verts.push(sang.core.render_api.GpuVertex {
+            position: transform_point(transform, skinned.positions[i]),
+            normal: transform_normal(transform, skinned.normals[i]),
+            uv: prim_uv_at(skinned.uvs.view_of(), i),
+            material_index: 0u32,
+        })
+    }
+    gpu_submit_mesh(verts.view_of(), skinned.indices.view_of(), 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Debug / layout tests (no GPU required)
+// ---------------------------------------------------------------------------
+
+/// Reads back the raw u32 words of the stored vertex at index `i` (9 words: position[3],
+/// normale[3], uv[2], material_index) — prouve le layout @repr(C) Blood ↔ C.
+pub fn gpu_debug_read_vertex(i: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    if i >= sang.core.render_api.GpuHost.array_count(GPU_A_VERTICES) { return [] }
+    let v: [sang.core.render_api.GpuVertex; 1] = [sang.core.render_api.GpuVertex { position: math.Vec3.ZERO, normal: math.Vec3.ZERO, uv: math.Vec2.ZERO, material_index: 0 }]
+    let _ = sang.core.render_api.GpuHost.read_vertices(GPU_A_VERTICES, std.mem.size_of<sang.core.render_api.GpuVertex>(), i, mut v)
+    let p = v[0].position
+    let n = v[0].normal
+    let out = gpu_words([p.x, p.y, p.z, n.x, n.y, n.z, v[0].uv.x, v[0].uv.y])
+    out.push(v[0].material_index.to_u64())
+    out
+}
+
+/// Reads back the raw u32 words of the stored material at index `i` (12 words = 48 bytes).
+pub fn gpu_debug_read_material(i: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let mats = gpu_scene_materials()
+    if i >= mats.len() { return [] }
+    let m = mats[i]
+    let out: Vec<u64> = []
+    gpu_push_vec4(mut out, m.base_color)
+    gpu_push_vec4(mut out, m.emissive)
+    gpu_push_words(mut out, [m.metallic, m.roughness, m.pad0, m.pad1])
+    out
+}
+
+/// Stored rebased index for index `i` (`u64` max if out of bounds) — proves the
+/// rebasing of mesh-local indices in the frame global buffer.
+pub fn gpu_debug_read_index(i: u64) -> u64 needs { sang.core.render_api.GpuHost } { gpu_array_index(GPU_A_INDICES, i) }
+
+/// Raw u32 words of frame uniforms (32 words = 128 bytes): view_proj[16],
+/// eye[4], light_dir[4], clear_color[4], params[4].
+pub fn gpu_debug_read_frame() -> Vec<u64> needs { sang.core.render_api.GpuHost } {
+    let f = gpu_scene().frame
+    let out = gpu_words(mat4_cols(f.view_proj).view_of())
+    for v in [f.eye, f.light_dir, f.clear_color, f.params] { gpu_push_words(mut out, v) }
+    out
+}
+

@@ -6,7 +6,7 @@ offscreen capture.
 
 ## GPU 3D pass — `gpu.blood`, `gpu_clip.blood`, `gpu_frame.blood`
 
-The renderer (`sang/gpu_frame.blood`, see
+The renderer (`sang/render/gpu_frame.blood`, package `sang.render`, see
 [Architecture](../ARCHITECTURE.md)) attaches to the ui host via the
 generic `blood_linux_pre_next` hook: the 3D pass encodes **before** the HUD
 on the same device/queue/target (the UI pass does `loadOp Load`), with no
@@ -14,15 +14,15 @@ CPU readback or per-frame image upload. Headless PNG goes through this
 same GPU pass.
 
 ```blood
-// At the game root: provide { sang.GpuHost } (like ui.WindowHost).
+// At the game root: provide { sang.platform.gpu.GpuHostLive } (like ui.WindowHost).
 // After opening the host, before sh.close() (LIFO defers: detach first):
-let ok = sang.gpu_attach(ui.Window.host_handle(sh))
-defer sang.gpu_detach()
+let ok = sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+defer sang.scene.render.gpu_detach()
 
 // Each frame, BEFORE the ui present:
-sang.gpu_begin_frame()
-sang.gpu_set_camera_ortho(cam, width, height)      // or gpu_set_camera (perspective)
-let _ = sang.gpu_submit_rigged_scene(skinned, transform)
+sang.render.gpu_begin_frame()
+sang.render.gpu_set_camera_ortho(cam, width, height)      // or gpu_set_camera (perspective)
+let _ = sang.render.gpu_submit_rigged_scene(skinned, transform)
 let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 ```
 

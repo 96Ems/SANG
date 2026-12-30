@@ -1,0 +1,306 @@
+namespace sang.anim.ik
+
+// ============================================================================
+// sang::weapon_contact — visual weapon contact for two-handed poses.
+//
+// Pure CPU: reads a GlbPose, writes a GlbPose. No GPU, no service, no clock.
+// Input: the weapon capsule in the right-hand local frame, the solids, the
+// pose. Output: both arms re-posed so the capsule no longer crosses a wall —
+// the weapon raises (barrel up) or retracts along the contact normal, the
+// two-hand grip is kept (the left hand follows the right hand through the
+// grip offset), and the elbows stay on their pole side.
+//
+// The smoothed engagement state is owned by the caller (WeaponState): blend
+// ramps toward target_blend with weapon_state_step (fast engage, slow
+// release — hysteresis, no jitter when walking along a wall), and the return
+// is progressive: while blend decays, the last correction keeps being
+// applied scaled by blend. All searches are bounded (WEAPON_SEARCH_STEPS)
+// and read-only; no NaN can escape.
+// ============================================================================
+
+/// Bounded search steps for the raise pitch and the retract push.
+pub const WEAPON_SEARCH_STEPS: u64 = 16u64
+/// Bisection refinements after the scan: the returned correction is
+/// continuous instead of quantized to the scan step (no visible jitter
+/// while walking along a wall). Total queries stay bounded.
+pub const WEAPON_REFINE_STEPS: u64 = 4u64
+/// Extra clearance added to a contact depth when pushing out (world units).
+pub const WEAPON_CLEAR_MARGIN: f32 = 0.002f32
+
+/// Correction mode chosen by weapon_solve.
+@derive(Copy, Eq)
+pub enum WeaponMode {
+    None,
+    Raise,
+    Retract,
+}
+
+/// Two-handed weapon contact descriptor. The capsule and the grip are
+/// expressed in the right-hand local frame (right_arm.end node).
+@derive(Copy)
+pub struct WeaponRig {
+    pub right_arm: Limb
+    pub left_arm: Limb
+    pub capsule_a: math.Vec3
+    pub capsule_b: math.Vec3
+    pub radius: f32
+    pub grip_offset: math.Vec3
+    pub grip_rotation: math.Quat
+    pub right_pole: math.Vec3
+    pub left_pole: math.Vec3
+    pub max_raise_rad: f32
+    pub raise_pref_rad: f32
+}
+
+/// Caller-owned smoothed engagement state (hysteresis).
+@derive(Copy)
+pub struct WeaponState {
+    pub blend: f32
+    pub hand_delta_rot: math.Quat
+    pub hand_delta_pos: math.Vec3
+    pub target_blend: f32
+    pub mode: WeaponMode
+}
+
+/// Result of a weapon solve.
+@derive(Copy)
+pub struct WeaponSolution {
+    pub mode: WeaponMode
+    pub engaged: bool
+    pub target_blend: f32
+    pub residual: f32
+    pub raise_rad: f32
+}
+
+/// Initial state: disengaged, no correction.
+pub fn weapon_state_new() -> WeaponState {
+    WeaponState {
+        blend: 0.0f32,
+        hand_delta_rot: math.Quat.IDENTITY,
+        hand_delta_pos: math.Vec3.ZERO,
+        target_blend: 0.0f32,
+        mode: WeaponMode.None,
+    }
+}
+
+/// Ramps blend toward target_blend: engage_rate when engaging, release_rate
+/// when releasing (caller picks release < engage for hysteresis).
+pub fn weapon_state_step(state: WeaponState, engage_rate: f32, release_rate: f32) -> WeaponState {
+    let rate = if state.target_blend > state.blend { engage_rate } else { release_rate }
+    let k = std.f32.clamp(rate, 0.0f32, 1.0f32)
+    let blend = state.blend + (state.target_blend - state.blend) * k
+    WeaponState {
+        blend: blend,
+        hand_delta_rot: state.hand_delta_rot,
+        hand_delta_pos: state.hand_delta_pos,
+        target_blend: state.target_blend,
+        mode: state.mode,
+    }
+}
+
+/// Capsule contact of the weapon in the given hand world matrix.
+priv fn wc_capsule(world: sang.collision.CollisionWorld, mut solids_scratch: sang.collision.SolidsScratch, w_hand: math.Mat4, wr: WeaponRig) -> Option<sang.collision.SolidContact> {
+    let a = w_hand.transform_point3(wr.capsule_a)
+    let b = w_hand.transform_point3(wr.capsule_b)
+    sang.collision.capsule_contact_world(world, mut solids_scratch, a, b, wr.radius)
+}
+
+/// Searches the smallest raise pitch that clears the capsule (bounded,
+/// read-only). Returns (found, pitch, delta rotation about the hand).
+priv fn wc_raise_pitch(world: sang.collision.CollisionWorld, mut solids_scratch: sang.collision.SolidsScratch, w_hand: math.Mat4, wr: WeaponRig, normal: math.Vec3) -> (bool, f32, math.Quat) {
+    let p = bc_translation(w_hand)
+    let a_w = w_hand.transform_point3(wr.capsule_a)
+    let b_w = w_hand.transform_point3(wr.capsule_b)
+    let f = b_w.sub(a_w)
+    if f.length_sq() <= BODY_EPS { return (false, 0.0f32, math.Quat.IDENTITY) }
+    let axis_raw = normal.cross(math.Vec3.Y)
+    let axis_raw = if axis_raw.length_sq() <= BODY_EPS { f.cross(math.Vec3.Y) } else { axis_raw }
+    if axis_raw.length_sq() <= BODY_EPS { return (false, 0.0f32, math.Quat.IDENTITY) }
+    let axis = axis_raw.normalize_or_zero()
+    // Deterministic sign: the one that raises the tip.
+    let probe = 0.1f32
+    let b_plus = p.add(math.Quat.from_axis_angle(axis, probe).mul_vec3(b_w.sub(p)))
+    let b_minus = p.add(math.Quat.from_axis_angle(axis, -probe).mul_vec3(b_w.sub(p)))
+    let sign = if b_plus.y >= b_minus.y { 1.0f32 } else { -1.0f32 }
+    let max_raise = if wr.max_raise_rad > 0.0f32 { wr.max_raise_rad } else { 1.4f32 }
+    let lo = 0.0f32
+    let k = 1u64
+    while k <= WEAPON_SEARCH_STEPS {
+        let theta = max_raise * (k.to_f32() / WEAPON_SEARCH_STEPS.to_f32())
+        let dq = math.Quat.from_axis_angle(axis, sign * theta)
+        let rot = math.Mat4.from_quat(dq)
+        let m = math.Mat4.from_translation(p).mul(rot).mul(math.Mat4.from_translation(p.scale(0.0f32 - 1.0f32)))
+        let w2 = m.mul(w_hand)
+        match wc_capsule(world, mut solids_scratch, w2, wr) {
+            .None => {
+                // Bisect between the last blocking pitch and this
+                // clearing one: the returned pitch is continuous.
+                let hi = theta
+                let lo2 = lo
+                let j = 0u64
+                while j < WEAPON_REFINE_STEPS {
+                    let mid = (lo2 + hi) * 0.5f32
+                    let dq2 = math.Quat.from_axis_angle(axis, sign * mid)
+                    let rot2 = math.Mat4.from_quat(dq2)
+                    let m2 = math.Mat4.from_translation(p).mul(rot2).mul(math.Mat4.from_translation(p.scale(0.0f32 - 1.0f32)))
+                    let w3 = m2.mul(w_hand)
+                    match wc_capsule(world, mut solids_scratch, w3, wr) {
+                        .None => { hi = mid },
+                        .Some(_) => { lo2 = mid },
+                    }
+                    j += 1u64
+                }
+                let dq3 = math.Quat.from_axis_angle(axis, sign * hi)
+                return (true, hi, dq3)
+            },
+            .Some(_) => { lo = theta },
+        }
+        k += 1u64
+    }
+    (false, 0.0f32, math.Quat.IDENTITY)
+}
+
+/// Searches the smallest push along the contact normal that clears the
+/// capsule (bounded, read-only). Returns (found, push vector).
+priv fn wc_retract_push(world: sang.collision.CollisionWorld, mut solids_scratch: sang.collision.SolidsScratch, w_hand: math.Mat4, wr: WeaponRig, normal: math.Vec3, depth: f32) -> (bool, math.Vec3) {
+    let a_w = w_hand.transform_point3(wr.capsule_a)
+    let b_w = w_hand.transform_point3(wr.capsule_b)
+    let len = b_w.sub(a_w).length()
+    let max_push = len + 2.0f32 * wr.radius + depth + 0.05f32
+    let lo = 0.0f32
+    let k = 1u64
+    while k <= WEAPON_SEARCH_STEPS {
+        let t = max_push * (k.to_f32() / WEAPON_SEARCH_STEPS.to_f32())
+        let delta = normal.scale(t)
+        let w2 = math.Mat4.from_translation(delta).mul(w_hand)
+        match wc_capsule(world, mut solids_scratch, w2, wr) {
+            .None => {
+                let hi = t
+                let lo2 = lo
+                let j = 0u64
+                while j < WEAPON_REFINE_STEPS {
+                    let mid = (lo2 + hi) * 0.5f32
+                    let w3 = math.Mat4.from_translation(normal.scale(mid)).mul(w_hand)
+                    match wc_capsule(world, mut solids_scratch, w3, wr) {
+                        .None => { hi = mid },
+                        .Some(_) => { lo2 = mid },
+                    }
+                    j += 1u64
+                }
+                return (true, normal.scale(hi))
+            },
+            .Some(_) => { lo = t },
+        }
+        k += 1u64
+    }
+    (false, normal.scale(max_push))
+}
+
+/// Applies a hand correction scaled by blend: re-solves the right arm to the
+/// corrected hand target, then the left arm to the grip (two-hand grip
+/// kept). Returns the residual capsule penetration.
+priv fn wc_apply(rig: BodyRig, mut scratch: BodyScratch, mut pose: sang.assets.gltf.GlbPose, world: sang.collision.CollisionWorld, mut solids_scratch: sang.collision.SolidsScratch, wr: WeaponRig, blend: f32, delta_rot: math.Quat, delta_pos: math.Vec3) -> f32 fails { BodyError } {
+    let hand_node = wr.right_arm.end
+    let w_hand = pose.node_world[hand_node]
+    let hand_pos = bc_translation(w_hand)
+    let cur_rot = bc_quat_from_mat4(w_hand)
+    let applied_rot = math.Quat.slerp(math.Quat.IDENTITY, delta_rot, blend)
+    let target = hand_pos.add(delta_pos.scale(blend))
+    let end_rot = applied_rot.mul(cur_rot)
+    let _ = limb_solve(rig, mut scratch, mut pose, wr.right_arm, target, wr.right_pole, Option.Some(end_rot))?
+    // Left hand follows the right hand through the grip offset.
+    let w_hand2 = pose.node_world[hand_node]
+    let left_target = w_hand2.transform_point3(wr.grip_offset)
+    let left_rot = bc_quat_from_mat4(w_hand2).mul(wr.grip_rotation)
+    let _ = limb_solve(rig, mut scratch, mut pose, wr.left_arm, left_target, wr.left_pole, Option.Some(left_rot))?
+    match wc_capsule(world, mut solids_scratch, pose.node_world[hand_node], wr) {
+        .Some(c) => c.depth,
+        .None => 0.0f32,
+    }
+}
+
+/// Solves the weapon contact. With a contact, computes the correction
+/// (raise when the clearing pitch is within raise_pref_rad, retract
+/// otherwise) and applies it scaled by state.blend. Without a contact,
+/// keeps applying the last correction scaled by the decaying blend
+/// (progressive return) until blend reaches 0. Returns the solution and
+/// the updated state (the caller ramps blend with weapon_state_step).
+pub fn weapon_solve(rig: BodyRig, mut scratch: BodyScratch, mut pose: sang.assets.gltf.GlbPose, world: sang.collision.CollisionWorld, mut solids_scratch: sang.collision.SolidsScratch, wr: WeaponRig, state: WeaponState) -> (WeaponSolution, WeaponState) fails { BodyError } {
+    let hand_node = wr.right_arm.end
+    if hand_node >= rig.node_count { fail .IndexOutOfRange { index: hand_node, len: rig.node_count } }
+    if pose.node_world.len() != rig.node_count {
+        fail .PoseSizeMismatch { pose_len: pose.node_world.len(), rig_len: rig.node_count }
+    }
+    let blend = std.f32.clamp(state.blend, 0.0f32, 1.0f32)
+    let w_hand = pose.node_world[hand_node]
+    match wc_capsule(world, mut solids_scratch, w_hand, wr) {
+        .Some(c) => {
+            let (found_raise, pitch, dq) = wc_raise_pitch(world, mut solids_scratch, w_hand, wr, c.normal)
+            let mode = if found_raise && pitch <= wr.raise_pref_rad { WeaponMode.Raise } else { WeaponMode.Retract }
+            let delta_rot = if mode is .Raise { dq } else { math.Quat.IDENTITY }
+            let delta_pos = if mode is .Raise {
+                math.Vec3.ZERO
+            } else {
+                let (ok, push) = wc_retract_push(world, mut solids_scratch, w_hand, wr, c.normal, c.depth)
+                let _ = ok
+                push
+            }
+            let new_state = WeaponState {
+                blend: blend,
+                hand_delta_rot: delta_rot,
+                hand_delta_pos: delta_pos,
+                target_blend: 1.0f32,
+                mode: mode,
+            }
+            if blend <= 0.0f32 {
+                // Engaged but not blended in yet: report, pose untouched.
+                let sol = WeaponSolution {
+                    mode: mode,
+                    engaged: true,
+                    target_blend: 1.0f32,
+                    residual: c.depth,
+                    raise_rad: 0.0f32,
+                }
+                return (sol, new_state)
+            }
+            let residual = wc_apply(rig, mut scratch, mut pose, world, mut solids_scratch, wr, blend, delta_rot, delta_pos)?
+            let sol = WeaponSolution {
+                mode: mode,
+                engaged: true,
+                target_blend: 1.0f32,
+                residual: residual,
+                raise_rad: if mode is .Raise { pitch * blend } else { 0.0f32 },
+            }
+            (sol, new_state)
+        },
+        .None => {
+            let new_state = WeaponState {
+                blend: blend,
+                hand_delta_rot: state.hand_delta_rot,
+                hand_delta_pos: state.hand_delta_pos,
+                target_blend: 0.0f32,
+                mode: state.mode,
+            }
+            if blend <= 0.0f32 || state.mode is .None {
+                let sol = WeaponSolution {
+                    mode: .None,
+                    engaged: false,
+                    target_blend: 0.0f32,
+                    residual: 0.0f32,
+                    raise_rad: 0.0f32,
+                }
+                return (sol, new_state)
+            }
+            // Progressive return: the last correction, scaled by blend.
+            let residual = wc_apply(rig, mut scratch, mut pose, world, mut solids_scratch, wr, blend, state.hand_delta_rot, state.hand_delta_pos)?
+            let sol = WeaponSolution {
+                mode: state.mode,
+                engaged: false,
+                target_blend: 0.0f32,
+                residual: residual,
+                raise_rad: 0.0f32,
+            }
+            (sol, new_state)
+        },
+    }
+}

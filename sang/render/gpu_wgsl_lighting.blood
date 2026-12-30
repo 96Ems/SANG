@@ -1,0 +1,1007 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_wgsl_lighting — shaders of the deferred lighting, shadows, composite and light volume.
+//
+// Each constant is a chunk; `gpu_shader` (gpu_host.blood) joins chunks into a
+// module. WGSL does not care about the order of declarations.
+// ============================================================================
+
+/// Reads the packed G-buffer back.
+const WGSL_GBUF_UNPACK: str = r"
+fn gbuf_unpack(g: vec4<f32>) -> vec4<f32> {
+    if (g.w < 0.2) { return vec4<f32>(0.0, 0.0, 0.0, g.z); }
+    let o = (g.xy * 1023.0 - 511.0) / 511.0;
+    var n = vec3<f32>(o, 1.0 - abs(o.x) - abs(o.y));
+    let k = max(-n.z, 0.0);
+    n = vec3<f32>(n.xy + select(vec2<f32>(k), vec2<f32>(-k), n.xy >= vec2<f32>(0.0)), n.z);
+    return vec4<f32>(normalize(n), g.z);
+}
+"
+
+/// WGSL R3A — TWO separate modules (orchestrator review: hdr_color image
+/// linear HDR persisted between lighting and composite, for the glow lot).
+///   1. SANG_GPU_LIGHTING_WGSL: fullscreen, reads the G-buffer + depth by
+///      textureLoad (no sampler), world position reconstruction via
+///      inv_view_proj, lighting direct PBR (GGX/Smith/Schlick, attenuation
+///      1/d² + range window, spot cone smoothstep), diffuse ambient,
+///      added HDR emissive -> writes the LINEAR HDR color in hdr_color
+///      (RGBA16Float, fallback RGBA32Float), WITHOUT exposure nor tonemap.
+///      The background (depth == 1) writes linear clear_color there: the composite
+///      tonemaps the WHOLE image, including the background (coherent exposure —
+///      documented choice, revised in review).
+///   2. SANG_GPU_COMPOSITE_WGSL : fullscreen, lit hdr_color (+ G-buffer
+///      for the debug views) -> exposure + ACES fitted tonemap then
+///      LINEAR output to the host sRGB view (hardware encoding once
+///      only). The debug views read the G-buffer directly and
+///      BYPASS the tonemap. hdr_color is never bound as texture AND
+///      as attachment in the same pass (lighting writes it, composite
+///      reads it) — no usage conflict.
+/// The maths are the MIRROR of sang/hdr_math.blood (tested against
+/// independent Python values); absence of divergence proven by the probes
+/// of end-to-end pixels of the viewer --hdr-pbr and the hdr_color readback.
+/// R4A: WGSL shadow chunk SHARED between the lighting and composite modules
+/// (concatenated at module creation — ONE single source of truth).
+/// Group 2 : params shadow + shadow map Depth32Float + sampler_comparison.
+/// The visibility only multiplies the direct contribution of the caster light
+/// designated (index in params2.z); ambient/emissive/other lights unchanged.
+const WGSL_SHADOW: str = r"
+struct ShadowParams {
+    light_vp: mat4x4<f32>,
+    params: vec4<f32>,   // x = constant bias, y = normal_offset, z = texel_size, w = enabled
+    params2: vec4<f32>,  // x = near, y = far, z = index caster, w = taille map
+    params3: vec4<f32>,  // R4B PCSS : x = mode (0=PCF,1=PCSS), y = softness,
+                         // z = world_per_texel, w = max_radius_texels
+};
+@group(2) @binding(0) var<uniform> sh: ShadowParams;
+@group(2) @binding(1) var shadow_map: texture_depth_2d;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
+fn shadow_norm(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    if (l > 0.0) { return v / l; }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+// ---- R4B PCSS (Percentage-Closer Soft Shadows, directionnel ORTHO) ----
+// EXACT mirror of the pure Blood maths sang::gpu_pcss (tested vs Python).
+// RAW depth read by textureLoad (nearest, clamped coords):
+// no sampler_comparison here — we compare manually z_ref <= d,
+// like the pure one. textureLoad is exempt from uniform flow (fs_lighting has
+// early-returns that are not uniform on the background).
+fn pcss_load(ouv: vec2<f32>) -> f32 {
+    let dims = vec2<i32>(textureDimensions(shadow_map));
+    let coord = clamp(vec2<i32>(ouv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(shadow_map, coord, 0);
+}
+// Unit disk table (8 samples) — IDENTICAL to gpu_pcss_disk.
+const PCSS_DISK = array<vec2<f32>, 8>(
+    vec2<f32>(-0.326, -0.406), vec2<f32>(-0.840, -0.074),
+    vec2<f32>(-0.696, 0.457), vec2<f32>(-0.203, 0.621),
+    vec2<f32>(0.962, -0.195), vec2<f32>(0.473, -0.480),
+    vec2<f32>(0.519, 0.767), vec2<f32>(0.185, -0.893),
+);
+// Filtering radius in texels — ORTHOGRAPHIC: NO (zr−zb)/zb
+// perspective. Δd_world = max(z_ref−avg_zb,0)×(far−near); penumbra =
+// Δd×softness; radius = clamp(penumbra/world-per-texel, 1, max_radius).
+fn pcss_radius(z_ref: f32, avg_zb: f32) -> f32 {
+    let mpt = sh.params3.z;
+    let maxr = sh.params3.w;
+    if (mpt <= 0.0 || sh.params2.y <= sh.params2.x || maxr < 1.0) { return 1.0; }
+    let dz = max(z_ref - avg_zb, 0.0);
+    let dist_world = dz * (sh.params2.y - sh.params2.x);
+    let r = dist_world * sh.params3.y / mpt;
+    return clamp(r, 1.0, maxr);
+}
+// Full PCSS: blocker search (4×4 grid in the radius square
+// max_radius texels) → average depth of blockers → variable radius →
+// filtering center + 8 disk. No blocker → 1.0 EXACT. Contact (dz→0) →
+// min radius 1 texel (sharp); distant blocker → larger radius (soft).
+fn shadow_visibility_pcss(wp: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (sh.params.w < 0.5) { return 1.0; }
+    let offset_pos = wp + n * sh.params.y;
+    let lp = sh.light_vp * vec4<f32>(offset_pos, 1.0);
+    if (lp.w <= 0.0) { return 1.0; }
+    let ndc = lp.xyz / lp.w;
+    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let z_ref = ndc.z - sh.params.x;
+    if (z_ref < 0.0 || z_ref > 1.0) { return 1.0; }
+    let texel = sh.params.z;
+    let search_uv = sh.params3.w * texel;
+// Blocker search: 4×4 grid; taps outside map ignored (not blockers).
+    var sum = 0.0;
+    var count = 0.0;
+    for (var j = 0; j < 4; j = j + 1) {
+        for (var i = 0; i < 4; i = i + 1) {
+            let fu = ((f32(i) + 0.5) / 4.0) * 2.0 - 1.0;
+            let fv = ((f32(j) + 0.5) / 4.0) * 2.0 - 1.0;
+            let ouv = uv + vec2<f32>(fu, fv) * search_uv;
+            if (ouv.x >= 0.0 && ouv.x <= 1.0 && ouv.y >= 0.0 && ouv.y <= 1.0) {
+                let d = pcss_load(ouv);
+                if (d < z_ref) { sum = sum + d; count = count + 1.0; }
+            }
+        }
+    }
+    if (count < 0.5) { return 1.0; }
+    let avg_zb = sum / count;
+    let radius = pcss_radius(z_ref, avg_zb);
+// Filtering: center + 8 disk at the scale of the variable radius.
+    var fs = 0.0;
+    let dc = pcss_load(uv);
+    if (z_ref <= dc) { fs = fs + 1.0; }
+    for (var k = 0; k < 8; k = k + 1) {
+        let ouv = uv + PCSS_DISK[k] * radius * texel;
+// R4A review (kept in PCSS): EVERY tap outside [0,1] → 1.0 (lit),
+// NEVER clamp-to-edge reusing the edge depth.
+        if (ouv.x < 0.0 || ouv.x > 1.0 || ouv.y < 0.0 || ouv.y > 1.0) {
+            fs = fs + 1.0;
+        } else {
+            let d = pcss_load(ouv);
+            if (z_ref <= d) { fs = fs + 1.0; }
+        }
+    }
+    return fs / 9.0;
+}
+// PCF 3×3 visibility of the caster. EXPLICIT and safe behavior outside map:
+// behind the light camera (w <= 0) or outside [0,1]³ in ndc → 1.0 (lit),
+// never NaN. textureSampleCompareLevel (explicit level 0): exempt from
+// the uniform flow requirement (fs_lighting has early-returns not
+// uniform on the background). CONSTANT bias subtracted from the reference +
+// world normal-offset applied to the position (slope-scale not implemented
+// in R4A — documented limit).
+fn shadow_visibility(wp: vec3<f32>, n: vec3<f32>) -> f32 {
+// R4B: mode dispatch AT THE HEAD — when the mode is PCF (params3.x = 0,
+// default), this if is false and the R4A PCF code below executes
+// TEXTUALLY IDENTICAL (byte-to-byte no-regression proven by SHA-256
+// in scripts/verify — R4A fma lesson: never change the expression
+// PCF itself). fs_lighting and fs_composite are UNCHANGED.
+    if (sh.params3.x > 0.5) { return shadow_visibility_pcss(wp, n); }
+    if (sh.params.w < 0.5) { return 1.0; }
+    let offset_pos = wp + n * sh.params.y;
+    let lp = sh.light_vp * vec4<f32>(offset_pos, 1.0);
+    if (lp.w <= 0.0) { return 1.0; }
+    let ndc = lp.xyz / lp.w;
+    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let z_ref = ndc.z - sh.params.x;
+// R4A review: z_ref outside [0,1] AFTER bias → explicit lit (1.0),
+// never a degenerate comparison.
+    if (z_ref < 0.0 || z_ref > 1.0) { return 1.0; }
+    let t = sh.params.z;
+    var sum = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let ouv = uv + vec2<f32>(f32(dx), f32(dy)) * t;
+// R4A review: EVERY tap outside [0,1] contributes 1.0 (lit) — NEVER
+// clamp-to-edge that would reuse the edge depth and create a false
+// shadow outside map. The center is already validated above; here these are the
+// 8 neighbor taps near the edges/corners of the light camera.
+            if (ouv.x < 0.0 || ouv.x > 1.0 || ouv.y < 0.0 || ouv.y > 1.0) {
+                sum = sum + 1.0;
+            } else {
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, ouv, z_ref);
+            }
+        }
+    }
+    return sum / 9.0;
+}
+"
+
+const WGSL_LIGHTING: str = r"
+struct DefParams {
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    ambient: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+    vol_xform: vec4<f32>,
+    vol_inv: vec4<f32>,
+    vol_gain: vec4<f32>,
+    vol_col0: vec4<f32>,
+    vol_col1: vec4<f32>,
+    vol_col2: vec4<f32>,
+    vol_col3: vec4<f32>,
+};
+struct Light {
+    pos_range: vec4<f32>,
+    dir_cone: vec4<f32>,
+    color_intensity: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> def: DefParams;
+@group(0) @binding(1) var<uniform> lights: array<Light, 64>;
+@group(1) @binding(0) var gb0: texture_2d<f32>;
+@group(1) @binding(1) var gb1: texture_2d<f32>;
+@group(1) @binding(2) var gb2: texture_2d<f32>;
+@group(1) @binding(3) var gb_depth: texture_depth_2d;
+@group(1) @binding(4) var vol_w: texture_2d_array<f32>;
+@group(1) @binding(5) var vol_samp: sampler;
+@group(1) @binding(6) var vol_d: texture_2d_array<f32>;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn clamp01(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+fn attenuation(d_in: f32, range: f32) -> f32 {
+    let dd = max(d_in, 0.0001);
+    var att = 1.0 / (dd * dd);
+    if (range > 0.0) {
+        let r = dd / range;
+        let r2 = r * r;
+        let t = clamp01(1.0 - r2 * r2);
+        att = att * t * t;
+    }
+    return att;
+}
+fn spot_cone(cos_angle: f32, cos_inner: f32, cos_outer: f32) -> f32 {
+    let den = cos_inner - cos_outer;
+    if (abs(den) <= 0.000001) {
+        if (cos_angle >= cos_inner) { return 1.0; }
+        return 0.0;
+    }
+    let t = clamp01((cos_angle - cos_outer) / den);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn ggx_d(n_dot_h: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let nh = clamp01(n_dot_h);
+    let denom = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * denom * denom);
+}
+fn smith_g1(x_in: f32, k: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    return x / (x * (1.0 - k) + k);
+}
+fn smith_g(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+    let k = alpha * 0.5;
+    return smith_g1(n_dot_v, k) * smith_g1(n_dot_l, k);
+}
+fn fresnel_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
+    let vh = clamp01(v_dot_h);
+    let m = 1.0 - vh;
+    let m5 = m * m * m * m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+fn alpha_of(roughness: f32) -> f32 {
+    let r = clamp01(roughness);
+    return max(r * r, 0.0001);
+}
+fn norm_guard(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    if (l > 0.0) { return v / l; }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+fn brdf_direct(n_in: vec3<f32>, v_in: vec3<f32>, l_in: vec3<f32>, base: vec3<f32>, metallic_in: f32, rough: f32) -> vec3<f32> {
+    let n = norm_guard(n_in);
+    let v = norm_guard(v_in);
+    let l = norm_guard(l_in);
+    let metallic = clamp01(metallic_in);
+    let nv = max(dot(n, v), 0.0001);
+    let nl = dot(n, l);
+    if (nl <= 0.0) { return vec3<f32>(0.0, 0.0, 0.0); }
+    let h = norm_guard(v + l);
+    let nh = dot(n, h);
+    let vh = dot(v, h);
+    let alpha = alpha_of(rough);
+    let d = ggx_d(nh, alpha);
+    let g = smith_g(nv, nl, alpha);
+    let f0 = vec3<f32>(0.04) * (1.0 - metallic) + base * metallic;
+    let f = fresnel_schlick(f0, vh);
+    let spec_scale = d * g / (4.0 * nv * nl);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diff = kd * base * (1.0 / 3.14159265);
+    return (diff + f * spec_scale) * nl;
+}
+// Finite spherical light source: angular radius theta = atan(radius/distance)
+// widens the GGX alpha in quadrature so a smooth surface spreads the highlight
+// instead of burning a single white pixel. radius <= 0 keeps the point path.
+fn source_alpha(rough: f32, radius: f32, distance: f32) -> f32 {
+    let a = alpha_of(rough);
+    if (!(radius > 0.0)) { return a; }
+    let d = max(distance, 0.0001);
+    let theta = atan2(radius, d);
+    let merged = sqrt(a * a + theta * theta);
+    return clamp(merged, 0.0001, 1.0);
+}
+fn brdf_direct_sized(n_in: vec3<f32>, v_in: vec3<f32>, l_in: vec3<f32>, base: vec3<f32>, metallic_in: f32, alpha_in: f32) -> vec3<f32> {
+    let n = norm_guard(n_in);
+    let v = norm_guard(v_in);
+    let l = norm_guard(l_in);
+    let metallic = clamp01(metallic_in);
+    let nv = max(dot(n, v), 0.0001);
+    let nl = dot(n, l);
+    if (nl <= 0.0) { return vec3<f32>(0.0, 0.0, 0.0); }
+    let h = norm_guard(v + l);
+    let nh = dot(n, h);
+    let vh = dot(v, h);
+    let alpha = clamp(alpha_in, 0.0001, 1.0);
+    let d = ggx_d(nh, alpha);
+    let g = smith_g(nv, nl, alpha);
+    let f0 = vec3<f32>(0.04) * (1.0 - metallic) + base * metallic;
+    let f = fresnel_schlick(f0, vh);
+    let spec_scale = d * g / (4.0 * nv * nl);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let diff = kd * base * (1.0 / 3.14159265);
+    return (diff + f * spec_scale) * nl;
+}
+@fragment
+fn fs_lighting(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(def.params2.x), i32(def.params2.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {
+        return vec4<f32>(def.clear_color.rgb, 1.0);
+    }
+    let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+    let g1 = textureLoad(gb1, coord, 0);
+    let g2 = textureLoad(gb2, coord, 0);
+    let depth = textureLoad(gb_depth, coord, 0);
+    if (depth >= 1.0) {
+        return vec4<f32>(def.clear_color.rgb, 1.0);
+    }
+    let uv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let wp4 = def.inv_view_proj * ndc;
+    let wp = wp4.xyz / wp4.w;
+    let n = norm_guard(g0.xyz);
+    let rough = clamp01(g0.a);
+    // Specular antialiasing (R13): roughness widened by the variation of
+    // screen normal read in the G-buffer.
+    let nvar = length(dpdx(n)) + length(dpdy(n));
+    let rough_aa = clamp01(rough + nvar * 0.8);
+    let base = g1.rgb;
+    let metallic = clamp01(g1.a);
+    let v = norm_guard(def.eye.xyz - wp);
+    var col = base * def.ambient.rgb * (def.ambient.a * (1.0 - metallic));
+    var vol = vec3<f32>(0.0, 0.0, 0.0);
+    if (def.vol_col1.w > 0.5) {
+        let rel = wp + n * def.vol_inv.w - def.vol_xform.xyz;
+        let ux = rel.x * def.vol_inv.x;
+        let uy = rel.y * def.vol_inv.y;
+        let uz = rel.z * def.vol_inv.z;
+        if (ux >= 0.0 && ux <= 1.0 && uy >= 0.0 && uy <= 1.0 && uz >= 0.0 && uz <= 1.0) {
+            let lz = uy * 11.0;
+            let z0 = floor(lz);
+            let z1 = min(z0 + 1.0, 11.0);
+            let fz = lz - z0;
+            let w0 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);
+            let w1 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);
+            let ww = mix(w0, w1, fz);
+            let d0 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);
+            let d1 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);
+            let dm = mix(d0, d1, fz);
+            let dirv = normalize(dm.xyz * 2.0 - vec3<f32>(1.0, 1.0, 1.0) + vec3<f32>(0.0001, 0.0001, 0.0001));
+            let lc = ww.x * def.vol_gain.x * def.vol_col0.rgb
+                   + ww.y * def.vol_gain.y * def.vol_col1.rgb
+                   + ww.z * def.vol_gain.z * def.vol_col2.rgb
+                   + ww.w * def.vol_gain.w * def.vol_col3.rgb;
+            let wrap = def.vol_col0.w;
+            let ndl = dot(n, dirv);
+            vol = lc * (wrap + (1.0 - wrap) * max(ndl, 0.0)) * (1.0 - metallic);
+        }
+    }
+    if (u32(def.params.z) == 10u) { return vec4<f32>(vol * base, 1.0); }
+    let count = min(u32(def.params.w), 64u);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let L = lights[i];
+        if (L.params.z < 0.5) { continue; }
+        let ltype = u32(L.params.x);
+        var l_dir = vec3<f32>(0.0, 1.0, 0.0);
+        var att = 1.0;
+        var source_dist = 0.0;
+        if (ltype == 1u) {
+            l_dir = norm_guard(L.dir_cone.xyz);
+        } else {
+            let to_light = L.pos_range.xyz - wp;
+            let dist = length(to_light);
+            let rng = L.pos_range.w;
+            let dd = max(dist, 0.0001);
+            if (rng > 0.0 && dd >= rng) { continue; }
+            l_dir = to_light / max(dist, 0.0001);
+            source_dist = dist;
+            att = attenuation(dist, L.pos_range.w);
+            if (ltype == 2u) {
+                let axis = norm_guard(L.dir_cone.xyz);
+                let cos_a = dot(axis, -l_dir);
+                att = att * spot_cone(cos_a, L.dir_cone.w, L.params.y);
+            }
+        }
+        if (att <= 0.0) { continue; }
+        let radiance = L.color_intensity.rgb * (L.color_intensity.a * att);
+// R4A: the PCF visibility only multiplies the direct contribution of the
+// designated caster light (index params2.z). vis = 1.0 exact when the
+// shadows are off → multiplication by 1.0 bit-identical in f32 (the
+// R3A proofs stay strictly unchanged).
+// R4A review fix 3: the path WITHOUT shadow keeps the R3A expression
+// TEXTUALLY IDENTICAL (else branch) — the byte-to-byte no-regression
+// is proven by SHA-256 in scripts/verify (a simple '× vis' with
+// vis=1.0 changed 1 byte out of 1.2 M due to different fma contraction).
+        if (ltype != 1u && def.eye.w > 0.0) {
+            let alpha_s = source_alpha(rough_aa, def.eye.w, source_dist);
+            if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {
+                let vis = shadow_visibility(wp, n);
+                col = col + brdf_direct_sized(n, v, l_dir, base, metallic, alpha_s) * radiance * vis;
+            } else {
+                col = col + brdf_direct_sized(n, v, l_dir, base, metallic, alpha_s) * radiance;
+            }
+        } else if (sh.params.w > 0.5 && i == u32(sh.params2.z)) {
+            let vis = shadow_visibility(wp, n);
+            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance * vis;
+        } else {
+            col = col + brdf_direct(n, v, l_dir, base, metallic, rough_aa) * radiance;
+        }
+    }
+    col = col + vol * base;
+    col = col + g2.rgb;
+    return vec4<f32>(col, 1.0);
+}
+"
+
+const WGSL_COMPOSITE: str = r"
+struct DefParams {
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    ambient: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> def: DefParams;
+@group(1) @binding(0) var hdr_color: texture_2d<f32>;
+@group(1) @binding(1) var gb0: texture_2d<f32>;
+@group(1) @binding(2) var gb1: texture_2d<f32>;
+@group(1) @binding(3) var gb2: texture_2d<f32>;
+@group(1) @binding(4) var gb_depth: texture_depth_2d;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn clamp01(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+fn aces_fit(x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    let num = x * (2.51 * x + 0.03);
+    let den = x * (2.43 * x + 0.59) + 0.14;
+    return clamp01(num / den);
+}
+@fragment
+fn fs_composite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(def.params2.x), i32(def.params2.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let debug_view = u32(def.params.z);
+    if (debug_view == 1u) {
+        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+        return vec4<f32>(g0.xyz * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+    if (debug_view == 2u) {
+        let g1 = textureLoad(gb1, coord, 0);
+        return vec4<f32>(g1.rgb, 1.0);
+    }
+    if (debug_view == 3u) {
+        // Depth PERSPECTIVE linearized: lin = (n·f)/(f − z·(f−n)).
+        let z = textureLoad(gb_depth, coord, 0);
+        let n = def.params2.z;
+        let f = def.params2.w;
+        let lin = (n * f) / max(f - z * (f - n), 1e-6);
+        return vec4<f32>(vec3<f32>(clamp01(lin / f)), 1.0);
+    }
+    if (debug_view == 7u) {
+        // Depth ORTHOGRAPHIC: already linear, lin = n + z·(f−n).
+        // EXPLICIT formula chosen by the caller (iso/Directive camera) —
+        // never silently deduced from the matrix.
+        let z = textureLoad(gb_depth, coord, 0);
+        let n = def.params2.z;
+        let f = def.params2.w;
+        let lin = n + z * (f - n);
+        return vec4<f32>(vec3<f32>(clamp01(lin / f)), 1.0);
+    }
+    if (debug_view == 4u) {
+        let g2 = textureLoad(gb2, coord, 0);
+        return vec4<f32>(g2.rgb * 0.25, 1.0);
+    }
+    if (debug_view == 5u) {
+        let g1 = textureLoad(gb1, coord, 0);
+        return vec4<f32>(vec3<f32>(g1.a), 1.0);
+    }
+    if (debug_view == 6u) {
+        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+        return vec4<f32>(vec3<f32>(g0.a), 1.0);
+    }
+// R4A view 8: shadow map (light depth linearized ORTHO near/far — the
+// light camera is orthographic, depth already linear). Black if off.
+    if (debug_view == 8u) {
+        if (sh.params.w < 0.5) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        let size = sh.params2.w;
+        let suv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);
+        let scoord = vec2<i32>(i32(suv.x * size), i32(suv.y * size));
+        let d = textureLoad(shadow_map, scoord, 0);
+        let sn = sh.params2.x;
+        let sf = sh.params2.y;
+        let lin = sn + d * (sf - sn);
+        return vec4<f32>(vec3<f32>(clamp01(lin / sf)), 1.0);
+    }
+// R4A view 9: PCF visibility of the caster recomputed here (SAME function as
+// the lighting). Background (depth >= 1) = lit (1.0). White if off.
+    if (debug_view == 9u) {
+        if (sh.params.w < 0.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+        let g0 = gbuf_unpack(textureLoad(gb0, coord, 0));
+        let depth = textureLoad(gb_depth, coord, 0);
+        if (depth >= 1.0) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+        let uv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);
+        let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+        let wp4 = def.inv_view_proj * ndc;
+        let wp = wp4.xyz / wp4.w;
+        let vis = shadow_visibility(wp, shadow_norm(g0.xyz));
+        return vec4<f32>(vec3<f32>(vis), 1.0);
+    }
+    let hdr = textureLoad(hdr_color, coord, 0);
+    let exposed = hdr.rgb * def.params.x;
+    return vec4<f32>(aces_fit(exposed.r), aces_fit(exposed.g), aces_fit(exposed.b), 1.0);
+}
+"
+
+const WGSL_LIGHTING_EXT_HEAD: str = r"
+struct DefParams {
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    ambient: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+    vol_xform: vec4<f32>,
+    vol_inv: vec4<f32>,
+    vol_gain: vec4<f32>,
+    vol_col0: vec4<f32>,
+    vol_col1: vec4<f32>,
+    vol_col2: vec4<f32>,
+    vol_col3: vec4<f32>,
+};
+struct Light {
+    pos_range: vec4<f32>,
+    dir_cone: vec4<f32>,
+    color_intensity: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> def: DefParams;
+@group(0) @binding(1) var<uniform> lights: array<Light, 64>;
+@group(1) @binding(0) var gb0: texture_2d<f32>;
+@group(1) @binding(1) var gb1: texture_2d<f32>;
+@group(1) @binding(2) var gb2: texture_2d<f32>;
+@group(1) @binding(3) var gb_depth: texture_depth_2d;
+@group(1) @binding(4) var vol_w: texture_2d_array<f32>;
+@group(1) @binding(5) var vol_samp: sampler;
+@group(1) @binding(6) var vol_d: texture_2d_array<f32>;
+@group(3) @binding(0) var<uniform> env: Env;
+@group(3) @binding(1) var ao_tex: texture_2d<f32>;
+@group(3) @binding(2) var ao_samp: sampler;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+"
+
+const WGSL_LIGHTING_EXT_FS: str = r"
+fn clamp01(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+fn attenuation(d_in: f32, range: f32) -> f32 {
+    let dd = max(d_in, 0.0001);
+    var att = 1.0 / (dd * dd);
+    if (range > 0.0) {
+        let r = dd / range;
+        let r2 = r * r;
+        let t = clamp01(1.0 - r2 * r2);
+        att = att * t * t;
+    }
+    return att;
+}
+fn spot_cone(cos_angle: f32, cos_inner: f32, cos_outer: f32) -> f32 {
+    let den = cos_inner - cos_outer;
+    if (abs(den) <= 0.000001) {
+        if (cos_angle >= cos_inner) { return 1.0; }
+        return 0.0;
+    }
+    let t = clamp01((cos_angle - cos_outer) / den);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn fresnel_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
+    let vh = clamp01(v_dot_h);
+    let m = 1.0 - vh;
+    let m5 = m * m * m * m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * m5;
+}
+fn alpha_of(roughness: f32) -> f32 {
+    let r = clamp01(roughness);
+    return max(r * r, 0.0001);
+}
+fn norm_guard(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    if (l > 0.0) { return v / l; }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+// Metallic-roughness BRDF (GGX, Smith, Schlick), same result as hdr_brdf_direct.
+// Everything that does not depend on the light is computed once per pixel.
+// Finite spherical light source: same formula as the direct module above.
+fn source_alpha(rough: f32, radius: f32, distance: f32) -> f32 {
+    let a = alpha_of(rough);
+    if (!(radius > 0.0)) { return a; }
+    let d = max(distance, 0.0001);
+    let theta = atan2(radius, d);
+    let merged = sqrt(a * a + theta * theta);
+    return clamp(merged, 0.0001, 1.0);
+}
+struct BrdfSurf {
+    n: vec3<f32>,
+    v: vec3<f32>,
+    f0: vec3<f32>,
+    diff: vec3<f32>,
+    a2: f32,
+    k: f32,
+    vis_v: f32,
+};
+fn brdf_surf(n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, base: vec3<f32>, metallic: f32, rough: f32) -> BrdfSurf {
+    let alpha = alpha_of(rough);
+    let k = alpha * 0.5;
+    let nv = max(dot(n, v), 0.0001);
+    return BrdfSurf(n, v, f0, base * ((1.0 - metallic) / 3.14159265), alpha * alpha, k, 0.25 / (nv * (1.0 - k) + k));
+}
+fn brdf_surf_sized(n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, base: vec3<f32>, metallic: f32, alpha_in: f32) -> BrdfSurf {
+    let alpha = clamp(alpha_in, 0.0001, 1.0);
+    let k = alpha * 0.5;
+    let nv = max(dot(n, v), 0.0001);
+    return BrdfSurf(n, v, f0, base * ((1.0 - metallic) / 3.14159265), alpha * alpha, k, 0.25 / (nv * (1.0 - k) + k));
+}
+fn brdf_spec(s: BrdfSurf, l: vec3<f32>, nl: f32) -> vec3<f32> {
+    let h = norm_guard(s.v + l);
+    let nh = clamp01(dot(s.n, h));
+    let den = nh * nh * (s.a2 - 1.0) + 1.0;
+    let spec = s.a2 / (3.14159265 * den * den) * s.vis_v / (nl * (1.0 - s.k) + s.k);
+    return fresnel_schlick(s.f0, dot(s.v, h)) * (spec * nl);
+}
+fn brdf_light(s: BrdfSurf, l: vec3<f32>, nl: f32) -> vec3<f32> {
+    let h = norm_guard(s.v + l);
+    let nh = clamp01(dot(s.n, h));
+    let den = nh * nh * (s.a2 - 1.0) + 1.0;
+    let spec = s.a2 / (3.14159265 * den * den) * s.vis_v / (nl * (1.0 - s.k) + s.k);
+    let f = fresnel_schlick(s.f0, dot(s.v, h));
+    return ((vec3<f32>(1.0) - f) * s.diff + f * spec) * nl;
+}
+@fragment
+fn fs_lighting_ext(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(def.params2.x), i32(def.params2.y));
+    let coord = vec2<i32>(i32(fc.x), i32(fc.y));
+    if (coord.x < 0 || coord.y < 0 || coord.x >= dims.x || coord.y >= dims.y) {
+        return vec4<f32>(def.clear_color.rgb, 1.0);
+    }
+    let raw0 = textureLoad(gb0, coord, 0);
+    let g0 = gbuf_unpack(raw0);
+    let g1 = textureLoad(gb1, coord, 0);
+    let g2 = textureLoad(gb2, coord, 0);
+    let depth = textureLoad(gb_depth, coord, 0);
+    if (depth >= 1.0) {
+        return vec4<f32>(def.clear_color.rgb, select(1.0, 0.0, (env.flags.x & 256u) != 0u));
+    }
+    let uv = vec2<f32>(fc.x / def.params2.x, fc.y / def.params2.y);
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let wp4 = def.inv_view_proj * ndc;
+    let wp = wp4.xyz / wp4.w;
+    // World-position derivatives, hoisted before the per-pixel branches: a
+    // normal-mapped surface rebuilds its geometric normal from them below.
+    let wp_dx = dpdx(wp);
+    let wp_dy = dpdy(wp);
+    var n = g0.xyz;
+    let rough = clamp01(g0.a);
+    // Specular antialiasing (R13): roughness widened by the variation of
+    // screen normal read in the G-buffer.
+    let nvar = length(dpdx(n)) + length(dpdy(n));
+    var rough_aa = clamp01(rough + nvar * 0.8);
+    var base = g1.rgb;
+    let metallic = clamp01(g1.a);
+    var v = norm_guard(def.eye.xyz - wp);
+    if ((env.flags.x & 16u) != 0u) {
+        let vd = norm_guard(env.view_dir.xyz);
+        if (dot(vd, vd) > 0.5) { v = vd; }
+    }
+    var pool = 0.0;
+    var crest = 0.0;
+    if ((env.flags.x & 256u) != 0u && raw0.w > 0.5) {
+        // Geometric normal for the mask: the G-buffer normal when no normal
+        // map touched the pixel (w = 2/3, bit-identical path), else rebuilt
+        // from the depth derivatives (w = 1 flags a mapped surface): the face
+        // normal of the visible surface, oriented like the G-buffer normal.
+        var ng = n;
+        if (raw0.w > 0.9) {
+            let c = cross(wp_dx, wp_dy);
+            let cl = length(c);
+            if (cl > 0.0) {
+                ng = c / cl;
+                if (dot(ng, n) < 0.0) { ng = -ng; }
+            }
+        }
+        let px = 2.0 * length(def.inv_view_proj[0].xyz) / (def.params2.x * wp4.w);
+        let sf = surface_apply(wp, n, ng, base, metallic, rough_aa, abs(dot(n, v)), px);
+        n = sf.n;
+        base = sf.base;
+        rough_aa = sf.rough;
+        pool = sf.pool;
+        crest = sf.crest;
+    }
+    let nv = max(dot(n, v), 0.0);
+    let f0 = vec3<f32>(0.04) * (1.0 - metallic) + base * metallic;
+    let surf = brdf_surf(n, v, f0, base, metallic, rough_aa);
+    var vol_spec = vec3<f32>(0.0, 0.0, 0.0);
+    var ao = 1.0;
+    if ((env.flags.x & 32u) != 0u) {
+        ao = clamp(textureSampleLevel(ao_tex, ao_samp, uv, 0.0).r, 0.0, 1.0);
+    }
+    var col = vec3<f32>(0.0, 0.0, 0.0);
+    var vol = vec3<f32>(0.0, 0.0, 0.0);
+    if (def.vol_col1.w > 0.5) {
+        let rel = wp + n * def.vol_inv.w - def.vol_xform.xyz;
+        let ux = rel.x * def.vol_inv.x;
+        let uy = rel.y * def.vol_inv.y;
+        let uz = rel.z * def.vol_inv.z;
+        if (ux >= 0.0 && ux <= 1.0 && uy >= 0.0 && uy <= 1.0 && uz >= 0.0 && uz <= 1.0) {
+            let lz = uy * 11.0;
+            let z0 = floor(lz);
+            let z1 = min(z0 + 1.0, 11.0);
+            let fz = lz - z0;
+            let w0 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);
+            let w1 = textureSampleLevel(vol_w, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);
+            let ww = mix(w0, w1, fz);
+            let d0 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z0), 0.0);
+            let d1 = textureSampleLevel(vol_d, vol_samp, vec2<f32>(ux, uz), i32(z1), 0.0);
+            let dm = mix(d0, d1, fz);
+            let dirv = normalize(dm.xyz * 2.0 - vec3<f32>(1.0, 1.0, 1.0) + vec3<f32>(0.0001, 0.0001, 0.0001));
+            let lc = ww.x * def.vol_gain.x * def.vol_col0.rgb
+                   + ww.y * def.vol_gain.y * def.vol_col1.rgb
+                   + ww.z * def.vol_gain.z * def.vol_col2.rgb
+                   + ww.w * def.vol_gain.w * def.vol_col3.rgb;
+            let wrap = def.vol_col0.w;
+            let ndl = dot(n, dirv);
+            vol = lc * (wrap + (1.0 - wrap) * max(ndl, 0.0)) * (1.0 - metallic);
+// The lamps also shine on metal and wet ground: one highlight per pixel,
+// in the dominant direction of the volume.
+            if ((env.flags.x & 128u) != 0u && ndl > 0.0 && max(lc.r, max(lc.g, lc.b)) > 0.02) {
+                let soft = brdf_surf(n, v, f0, base, metallic, max(rough_aa, 0.34));
+                vol_spec = min(brdf_spec(soft, dirv, ndl) * lc, vec3<f32>(0.6));
+            }
+        }
+    }
+    if (u32(def.params.z) == 10u) { return vec4<f32>(vol * base, 1.0); }
+    if ((env.flags.x & 1u) != 0u) {
+        let r = norm_guard(reflect(-v, n));
+        let f_env = fresnel_schlick(f0, nv);
+        let kd = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+        let env_f = env_brdf_approx(f0, rough_aa, nv);
+        if ((env.flags.x & 128u) != 0u) {
+            // Lamp-lit areas keep their color: the ambient light yields to them.
+            let fill = 1.0 / (1.0 + 2.5 * dot(vol, vec3<f32>(0.2126, 0.7152, 0.0722)));
+            if (env.dry[0].z < -6.5) {
+                // Legacy V1 water: crisp environment reflection capped by the
+                // sky, SSR adds the sharp scene reflection on top.
+                let refl = env_map_reflect(wp, r, rough_aa);
+                col = (env_map_at(n, 1.0) * base * kd * fill + mix(refl, min(refl, env.sky.rgb * env.env_params.w), pool) * env_f) * ao;
+                if (pool > 0.0) {
+                    let sky = env.sky.rgb * env.env_params.w;
+                    let hi = max(refl - sky * 3.0, vec3<f32>(0.0)) * (0.20 * pool);
+                    col = col + sky * (0.045 * pool) + hi / (1.0 + 6.0 * max(hi.r, max(hi.g, hi.b))) + (sky + vol * 0.5) * (0.30 * crest);
+                }
+            } else {
+                // Water blurs the environment skyline (SSR adds the sharp scene
+                // reflection) and keeps a readable sky/neon reflection without
+                // ever sitting darker than the wet ground around it.
+                let env_rough = mix(rough_aa, max(rough_aa, 0.32), pool);
+                let refl = env_map_reflect(wp, r, env_rough);
+                let sky = env.sky.rgb * env.env_params.w;
+                let water_f = env_f * (1.0 + 2.2 * pool);
+                col = (env_map_at(n, 1.0) * base * kd * fill + refl * water_f) * ao;
+                if (pool > 0.0) {
+                    col = col + sky * (0.075 * pool) + (sky + vol * 0.5) * (0.16 * pool * crest);
+                }
+            }
+        } else {
+            col = (env_irradiance(n) * base * kd + env_radiance(r, rough_aa) * env_f) * ao;
+        }
+    } else {
+        col = base * def.ambient.rgb * (def.ambient.a * (1.0 - metallic)) * ao;
+    }
+    let count = min(u32(def.params.w), 64u);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let L = lights[i];
+        if (L.params.z < 0.5) { continue; }
+        let ltype = u32(L.params.x);
+        var l_dir = vec3<f32>(0.0, 1.0, 0.0);
+        var att = 1.0;
+        var source_dist = 0.0;
+        if (ltype == 1u) {
+            l_dir = norm_guard(L.dir_cone.xyz);
+        } else {
+            let to_light = L.pos_range.xyz - wp;
+            let dist = length(to_light);
+            let rng = L.pos_range.w;
+            let dd = max(dist, 0.0001);
+            if (rng > 0.0 && dd >= rng) { continue; }
+            l_dir = to_light / max(dist, 0.0001);
+            source_dist = dist;
+            att = attenuation(dist, L.pos_range.w);
+            if (ltype == 2u) {
+                let axis = norm_guard(L.dir_cone.xyz);
+                let cos_a = dot(axis, -l_dir);
+                att = att * spot_cone(cos_a, L.dir_cone.w, L.params.y);
+            }
+        }
+        if (att <= 0.0) { continue; }
+        let nl = dot(n, l_dir);
+        if (nl <= 0.0) { continue; }
+        var c = brdf_light(surf, l_dir, nl) * L.color_intensity.rgb * (L.color_intensity.a * att);
+        if (ltype != 1u && def.eye.w > 0.0) {
+            let surf_s = brdf_surf_sized(n, v, f0, base, metallic, source_alpha(rough_aa, def.eye.w, source_dist));
+            c = brdf_light(surf_s, l_dir, nl) * L.color_intensity.rgb * (L.color_intensity.a * att);
+        }
+        if (sh.params.w > 0.5 && i == u32(sh.params2.z)) { c = c * shadow_visibility(wp, n); }
+        col = col + c;
+    }
+    col = col + vol * base + vol_spec * (1.0 - pool);
+    col = col + g2.rgb;
+    if ((env.flags.x & 8u) != 0u) {
+        let fg = env_fog_factor(wp, def.eye.xyz);
+        col = mix(col, env.fog_color.rgb, fg);
+    }
+// Alpha: water, read by the reflection passes.
+    return vec4<f32>(col, select(1.0, pool, (env.flags.x & 256u) != 0u));
+}
+"
+
+const WGSL_VOL_BAKE: str = r"
+struct VolParams {
+    origin: vec4<f32>,
+    inv_size: vec4<f32>,
+    counts: vec4<f32>,
+};
+struct Light {
+    pos_range: vec4<f32>,
+    dir_cone: vec4<f32>,
+    color_intensity: vec4<f32>,
+    params: vec4<f32>,
+};
+struct Box {
+    bmin: vec4<f32>,
+    bmax: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> vp: VolParams;
+@group(0) @binding(1) var<storage, read> lights: array<Light>;
+@group(0) @binding(2) var<storage, read> boxes: array<Box>;
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+fn ray_box(o: vec3<f32>, d: vec3<f32>, tmax: f32, bmin: vec3<f32>, bmax: vec3<f32>) -> bool {
+    var t0 = 0.0;
+    var t1 = tmax;
+    if (abs(d.x) < 0.00001) {
+        if (o.x < bmin.x || o.x > bmax.x) { return false; }
+    } else {
+        let iv = 1.0 / d.x;
+        var ta = (bmin.x - o.x) * iv;
+        var tb = (bmax.x - o.x) * iv;
+        if (ta > tb) { let tmp = ta; ta = tb; tb = tmp; }
+        t0 = max(t0, ta);
+        t1 = min(t1, tb);
+        if (t0 > t1) { return false; }
+    }
+    if (abs(d.y) < 0.00001) {
+        if (o.y < bmin.y || o.y > bmax.y) { return false; }
+    } else {
+        let iv = 1.0 / d.y;
+        var ta = (bmin.y - o.y) * iv;
+        var tb = (bmax.y - o.y) * iv;
+        if (ta > tb) { let tmp = ta; ta = tb; tb = tmp; }
+        t0 = max(t0, ta);
+        t1 = min(t1, tb);
+        if (t0 > t1) { return false; }
+    }
+    if (abs(d.z) < 0.00001) {
+        if (o.z < bmin.z || o.z > bmax.z) { return false; }
+    } else {
+        let iv = 1.0 / d.z;
+        var ta = (bmin.z - o.z) * iv;
+        var tb = (bmax.z - o.z) * iv;
+        if (ta > tb) { let tmp = ta; ta = tb; tb = tmp; }
+        t0 = max(t0, ta);
+        t1 = min(t1, tb);
+        if (t0 > t1) { return false; }
+    }
+    return true;
+}
+struct VolOut {
+    @location(0) w: vec4<f32>,
+    @location(1) d: vec4<f32>,
+};
+@fragment
+fn fs_vol_bake(@builtin(position) fc: vec4<f32>) -> VolOut {
+    let uv = fc.xy / vp.counts.zw;
+    let wp = vec3<f32>(vp.origin.x + uv.x / vp.inv_size.x, vp.origin.y, vp.origin.z + uv.y / vp.inv_size.z);
+    var w = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var dacc = vec3<f32>(0.0, 0.0, 0.0);
+    let nl = u32(vp.counts.x);
+    let nb = u32(vp.counts.y);
+    for (var i = 0u; i < nl; i = i + 1u) {
+        let L = lights[i];
+        if (L.params.x != 0.0) { continue; }
+        if (L.params.z < 0.5) { continue; }
+        let to_l = L.pos_range.xyz - wp;
+        let dist = length(to_l);
+        let range = L.pos_range.w;
+        if (range > 0.0 && dist >= range) { continue; }
+        let dd = max(dist, 0.0001);
+        var att = 1.0 / (dd * dd);
+        if (range > 0.0) {
+            let r = dd / range;
+            let r2 = r * r;
+            let t = clamp(1.0 - r2 * r2, 0.0, 1.0);
+            att = att * t * t;
+        }
+        let dirl = to_l / dd;
+        var vis = true;
+        for (var b = 0u; b < nb; b = b + 1u) {
+            let B = boxes[b];
+            let bc = (B.bmin.xyz + B.bmax.xyz) * 0.5;
+            let rc = length(bc - wp);
+            let br = length(B.bmax.xyz - B.bmin.xyz);
+            if (rc > dd + br) { continue; }
+            if (ray_box(wp, dirl, dd, B.bmin.xyz, B.bmax.xyz)) { vis = false; break; }
+        }
+        if (!vis) { continue; }
+        let e = att * L.color_intensity.a;
+        let g = u32(L.params.w);
+        if (g == 0u) { w.x = w.x + e; }
+        else if (g == 1u) { w.y = w.y + e; }
+        else if (g == 2u) { w.z = w.z + e; }
+        else { w.w = w.w + e; }
+        dacc = dacc + dirl * e;
+    }
+    let cap = vp.inv_size.w;
+    w = min(w, vec4<f32>(cap, cap, cap, cap));
+    var dout = vec3<f32>(0.0, 1.0, 0.0);
+    let dl = length(dacc);
+    if (dl > 0.00001) { dout = dacc / dl; }
+    var o: VolOut;
+    o.w = w;
+    o.d = vec4<f32>(dout * 0.5 + vec3<f32>(0.5, 0.5, 0.5), w.x + w.y + w.z + w.w);
+    return o;
+}
+"

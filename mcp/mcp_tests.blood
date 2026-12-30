@@ -1,0 +1,436 @@
+namespace sang_mcp
+
+// Protocol and filesystem tests for the first sang_mcp vertical slice.
+
+const MCP_TEST_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"tests\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+const MCP_TEST_CAMERA: str = "format 2\n\ncamera main {\n  projection = perspective\n  eye = (0.0, 1.0, 5.0)\n  target = (0.0, 0.0, 0.0)\n  fov = 50.0\n}\n\ntrack camera_main {\n  kind = camera\n  target = main\n  end = 1.0\n  key c0 {\n    time = 0.0\n    eye = (0.0, 1.0, 5.0)\n    target = (0.0, 0.0, 0.0)\n    projection = perspective\n    fov = 50.0\n  }\n}\n"
+const MCP_TEST_ADD_MARKER: str = "[{\"op\":\"add\",\"kind\":\"marker\",\"id\":\"spawn\",\"props\":{\"position\":\"(1.0, 0.0, 0.0)\"}}]"
+
+fn mcp_test_field(value: std.json.Value, key: str) -> std.json.Value {
+    mcp_field(value, key) ?? std.json.Value.Null
+}
+
+fn mcp_test_at(value: std.json.Value, index: u64) -> std.json.Value {
+    match value {
+        std.json.Value.List { items } => items[index].clone(),
+        _ => std.json.Value.Null,
+    }
+}
+
+fn mcp_test_str(value: std.json.Value, key: str) -> str {
+    mcp_test_field(value, key).as_str() ?? ""
+}
+
+fn mcp_test_bool(value: std.json.Value, key: str) -> bool {
+    mcp_test_field(value, key).as_bool() ?? false
+}
+
+fn mcp_test_i64(value: std.json.Value, key: str) -> i64 {
+    mcp_test_field(value, key).as_i64() ?? 0i64
+}
+
+fn mcp_test_result_field(response: str, key: str) -> std.json.Value fails { std.json.Bad } {
+    let root = std.json.Value.parse(response)?
+    let result = mcp_test_field(root, "result")
+    let direct = mcp_test_field(result, key)
+    if !direct.is_null() { return direct }
+    let structured = mcp_test_field(result, "structuredContent")
+    mcp_test_field(structured, key)
+}
+
+fn mcp_test_error_field(response: str, key: str) -> std.json.Value fails { std.json.Bad } {
+    let root = std.json.Value.parse(response)?
+    let error = mcp_test_field(root, "error")
+    mcp_test_field(error, key)
+}
+
+fn mcp_test_tool_error_kind(response: str) -> str fails { std.json.Bad } {
+    let structured = mcp_test_result_field(response, "structuredContent")?
+    let error = mcp_test_field(structured, "error")
+    mcp_test_str(error, "kind")
+}
+
+fn mcp_test_modern_with_meta(id: u64, method: str, fields: str, meta: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(std.text.show(id))
+    out.push(",\"method\":")
+    out.push(mcp_json_string(method))
+    out.push(",\"params\":{")
+    out.push(meta)
+    if !fields.is_empty() {
+        out.push(",")
+        out.push(fields)
+    }
+    out.push("}}")
+    out
+}
+
+fn mcp_test_modern(id: u64, method: str, fields: str) -> str {
+    mcp_test_modern_with_meta(id, method, fields, MCP_TEST_META)
+}
+
+fn mcp_test_call(id: u64, name: str, arguments: str) -> str {
+    let fields: str = "\"name\":"
+    fields.push(mcp_json_string(name))
+    fields.push(",\"arguments\":")
+    fields.push(arguments)
+    mcp_test_modern(id, "tools/call", fields)
+}
+
+fn mcp_test_path_arguments(path: str) -> str {
+    let out: str = "{\"path\":"
+    out.push(mcp_json_string(path))
+    out.push("}")
+    out
+}
+
+fn mcp_test_propose_arguments(path: str, base_hash: str, operations: str) -> str {
+    let out: str = "{\"path\":"
+    out.push(mcp_json_string(path))
+    out.push(",\"base_hash\":")
+    out.push(mcp_json_string(base_hash))
+    out.push(",\"operations\":")
+    out.push(operations)
+    out.push("}")
+    out
+}
+
+fn mcp_test_apply_arguments(path: str, proposal_id: str, base_hash: str, operations: str, confirm: bool) -> str {
+    let out: str = "{\"path\":"
+    out.push(mcp_json_string(path))
+    out.push(",\"proposal_id\":")
+    out.push(mcp_json_string(proposal_id))
+    out.push(",\"base_hash\":")
+    out.push(mcp_json_string(base_hash))
+    out.push(",\"operations\":")
+    out.push(operations)
+    out.push(",\"confirm\":")
+    out.push(if confirm { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+fn mcp_test_server(root: str) -> McpServer needs { std.sys.Clock } {
+    let server = mcp_server_new(root)
+    server.rate_tokens = 1_000_000u64
+    server
+}
+
+fn mcp_test_handle(move server: McpServer, line: str) -> (McpServer, str) needs { std.sys.Fs, std.sys.Clock } {
+    let (next, response) = mcp_handle_line(move server, line)
+    let text = match response {
+        .Some(text) => text,
+        .None => "",
+    }
+    (next, text)
+}
+
+fn mcp_test_write(root: str, relative: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, relative)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+    path
+}
+
+fn mcp_test_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn mcp_test_mtime(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.modified.ns
+}
+
+test "mcp: SHA-256 and proposal handles are deterministic" {
+    let abc = mcp_text_hash("abc")
+    assert abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert mcp_valid_hash(abc)
+    assert !mcp_valid_hash("ABC")
+    assert !mcp_valid_hash("xyz")
+    let first = mcp_proposal_id("/tmp/root/scene.scene", abc, abc)
+    let second = mcp_proposal_id("/tmp/root/scene.scene", abc, abc)
+    let different = mcp_proposal_id("/tmp/root/scene.scene", abc, mcp_text_hash("def"))
+    assert first == second
+    assert first != different
+}
+
+test "mcp: modern discover and tools list are complete and deterministic" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let server = mcp_test_server("/")
+        let (next, discover) = mcp_test_handle(move server, mcp_test_modern(1u64, "server/discover", ""))
+        server = next
+        let result = mcp_test_result_field(discover, "resultType")?
+        assert (result.as_str() ?? "") == "complete"
+        let versions = mcp_test_result_field(discover, "supportedVersions")?
+        assert (mcp_test_at(versions, 0u64).as_str() ?? "") == "2026-07-28"
+        assert (mcp_test_at(versions, 1u64).as_str() ?? "") == "2025-11-25"
+        let meta = mcp_test_result_field(discover, "_meta")?
+        let info = mcp_test_field(meta, "io.modelcontextprotocol/serverInfo")
+        assert mcp_test_str(info, "name") == "sang-mcp"
+
+        let (next, first) = mcp_test_handle(move server, mcp_test_modern(2u64, "tools/list", ""))
+        server = next
+        let (next, second) = mcp_test_handle(move server, mcp_test_modern(2u64, "tools/list", ""))
+        server = next
+        let first_tools = mcp_test_result_field(first, "tools")?
+        let second_tools = mcp_test_result_field(second, "tools")?
+        assert std.json.Value.encode(first_tools) == std.json.Value.encode(second_tools)
+        assert mcp_test_str(mcp_test_at(first_tools, 0u64), "name") == "scene.read"
+        assert mcp_test_str(mcp_test_at(first_tools, 1u64), "name") == "scene.check"
+        assert mcp_test_str(mcp_test_at(first_tools, 2u64), "name") == "scene.propose"
+        assert mcp_test_str(mcp_test_at(first_tools, 3u64), "name") == "scene.apply"
+        let _ = server
+    }
+}
+
+test "mcp: modern metadata errors and malformed JSON are distinct" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let server = mcp_test_server("/")
+        let missing_meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}"
+        let (next, missing) = mcp_test_handle(move server, mcp_test_modern_with_meta(1u64, "ping", "", missing_meta))
+        server = next
+        let missing_code = mcp_test_error_field(missing, "code")?
+        assert (missing_code.as_i64() ?? 0i64) == -32602i64
+
+        let unsupported_meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let (next, unsupported) = mcp_test_handle(move server, mcp_test_modern_with_meta(2u64, "ping", "", unsupported_meta))
+        server = next
+        let unsupported_code = mcp_test_error_field(unsupported, "code")?
+        assert (unsupported_code.as_i64() ?? 0i64) == -32022i64
+        let data = mcp_test_error_field(unsupported, "data")?
+        assert mcp_test_str(data, "requested") == "1900-01-01"
+
+        let (next, malformed) = mcp_test_handle(move server, "{not json}")
+        server = next
+        let malformed_code = mcp_test_error_field(malformed, "code")?
+        assert (malformed_code.as_i64() ?? 0i64) == -32700i64
+
+        let (next, unknown) = mcp_test_handle(move server, mcp_test_modern(4u64, "unknown/method", ""))
+        server = next
+        let unknown_code = mcp_test_error_field(unknown, "code")?
+        assert (unknown_code.as_i64() ?? 0i64) == -32601i64
+        let _ = server
+    }
+}
+
+test "mcp: legacy initialize gates tools and omits resultType" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let server = mcp_test_server("/")
+        let early_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+        let (next, early) = mcp_test_handle(move server, early_line)
+        server = next
+        let early_code = mcp_test_error_field(early, "code")?
+        assert (early_code.as_i64() ?? 0i64) == -32602i64
+
+        let initialize = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"tests\",\"version\":\"1\"}}}"
+        let (next, initialized) = mcp_test_handle(move server, initialize)
+        server = next
+        let version = mcp_test_result_field(initialized, "protocolVersion")?
+        assert (version.as_str() ?? "") == "2025-11-25"
+        let root = std.json.Value.parse(initialized)?
+        let result = mcp_test_field(root, "result")
+        assert !mcp_has_field(result, "resultType")
+
+        let notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let (next, no_response) = mcp_handle_line(move server, notification)
+        server = next
+        assert no_response.is_none()
+        assert server.legacy_initialized
+
+        let list_line = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}"
+        let (next, listed) = mcp_test_handle(move server, list_line)
+        server = next
+        let tools = mcp_test_result_field(listed, "tools")?
+        assert mcp_test_str(mcp_test_at(tools, 0u64), "name") == "scene.read"
+        let root = std.json.Value.parse(listed)?
+        let result = mcp_test_field(root, "result")
+        assert !mcp_has_field(result, "resultType")
+        let _ = server
+    }
+}
+
+test "mcp: rooted read and check preserve scene bytes and mtime" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-mcp-read", { base =>
+            let root = std.path.join(base, "root")
+            std.sys.Fs.make_dir_all(root)?
+            let root = mcp_canonical_root(root)?
+            let path = mcp_test_write(root, "camera.scene", MCP_TEST_CAMERA)?
+            let before_mtime = mcp_test_mtime(path)?
+            let server = mcp_test_server(root)
+
+            let (next, read) = mcp_test_handle(move server, mcp_test_call(1u64, "scene.read", mcp_test_path_arguments("camera.scene")))
+            server = next
+            let scene = mcp_test_result_field(read, "scene")?
+            assert (scene.as_str() ?? "") == MCP_TEST_CAMERA
+            let base_hash = mcp_test_result_field(read, "base_hash")?
+            assert (base_hash.as_str() ?? "") == mcp_text_hash(MCP_TEST_CAMERA)
+            assert mcp_test_read(path)? == MCP_TEST_CAMERA
+            assert mcp_test_mtime(path)? == before_mtime
+
+            let (next, checked) = mcp_test_handle(move server, mcp_test_call(2u64, "scene.check", mcp_test_path_arguments("camera.scene")))
+            server = next
+            let ok = mcp_test_result_field(checked, "ok")?
+            assert ok.as_bool() ?? false
+            assert mcp_test_read(path)? == MCP_TEST_CAMERA
+            assert mcp_test_mtime(path)? == before_mtime
+
+            let (next, traversal) = mcp_test_handle(move server, mcp_test_call(3u64, "scene.read", mcp_test_path_arguments("../outside.scene")))
+            server = next
+            assert mcp_test_tool_error_kind(traversal)? == "path_outside_root"
+
+            let outside = std.path.join(base, "outside.scene")
+            let outside_bytes = std.bytes.of_str(MCP_TEST_CAMERA)
+            std.sys.Fs.write_atomic(outside, outside_bytes.view_of())?
+            let link = std.path.join(root, "escape.scene")
+            std.sys.Fs.symlink(outside, link)?
+            let (next, escaped) = mcp_test_handle(move server, mcp_test_call(4u64, "scene.read", mcp_test_path_arguments("escape.scene")))
+            server = next
+            assert mcp_test_tool_error_kind(escaped)? == "path_outside_root"
+            let _ = server
+        })?
+    }
+}
+
+test "mcp: propose and apply are stateless and stale replay refuses" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-mcp-apply", { base =>
+            let root = std.path.join(base, "root")
+            std.sys.Fs.make_dir_all(root)?
+            let root = mcp_canonical_root(root)?
+            let path = mcp_test_write(root, "camera.scene", MCP_TEST_CAMERA)?
+            let before_mtime = mcp_test_mtime(path)?
+            let base_hash = mcp_text_hash(MCP_TEST_CAMERA)
+            let server = mcp_test_server(root)
+            let propose_line = mcp_test_call(1u64, "scene.propose", mcp_test_propose_arguments("camera.scene", base_hash, MCP_TEST_ADD_MARKER))
+            let (next, proposed) = mcp_test_handle(move server, propose_line)
+            server = next
+            assert mcp_test_read(path)? == MCP_TEST_CAMERA
+            assert mcp_test_mtime(path)? == before_mtime
+
+            let proposal_id = mcp_test_result_field(proposed, "proposal_id")?.as_str() ?? ""
+            let candidate_hash = mcp_test_result_field(proposed, "candidate_hash")?.as_str() ?? ""
+            let candidate = mcp_test_result_field(proposed, "candidate")?.as_str() ?? ""
+            let valid = mcp_test_result_field(proposed, "valid")?
+            assert valid.as_bool() ?? false
+            let changed = mcp_test_result_field(proposed, "changed")?
+            assert changed.as_bool() ?? false
+            let canonicalized = mcp_test_result_field(proposed, "canonicalized")?
+            assert !(canonicalized.as_bool() ?? true)
+            let written = mcp_test_result_field(proposed, "written")?
+            assert !(written.as_bool() ?? true)
+            let resolved = mcp_resolve_scene_path(root, "camera.scene")?
+            assert proposal_id == mcp_proposal_id(resolved.absolute, base_hash, candidate_hash)
+
+            // A fresh server proves that no in-memory proposal store is needed.
+            let apply_server = mcp_test_server(root)
+            let apply_line = mcp_test_call(2u64, "scene.apply", mcp_test_apply_arguments("camera.scene", proposal_id, base_hash, MCP_TEST_ADD_MARKER, true))
+            let (next, applied) = mcp_test_handle(move apply_server, apply_line)
+            let applied_written = mcp_test_result_field(applied, "written")?
+            assert applied_written.as_bool() ?? false
+            let applied_canonicalized = mcp_test_result_field(applied, "canonicalized")?
+            assert !(applied_canonicalized.as_bool() ?? true)
+            let verified = mcp_test_result_field(applied, "verified")?
+            assert verified.as_bool() ?? false
+            assert mcp_test_read(path)? == candidate
+            assert mcp_text_hash(candidate) == candidate_hash
+
+            let replay_server = mcp_test_server(root)
+            let (next, replayed) = mcp_test_handle(move replay_server, apply_line)
+            let _ = next
+            assert mcp_test_tool_error_kind(replayed)? == "stale_base"
+            assert mcp_test_read(path)? == candidate
+            let _ = server
+        })?
+    }
+}
+
+test "mcp: confirmation batch mismatch and nested edits never write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-mcp-confirm", { base =>
+            let root = std.path.join(base, "root")
+            std.sys.Fs.make_dir_all(root)?
+            let root = mcp_canonical_root(root)?
+            let path = mcp_test_write(root, "camera.scene", MCP_TEST_CAMERA)?
+            let base_hash = mcp_text_hash(MCP_TEST_CAMERA)
+            let server = mcp_test_server(root)
+            let propose_line = mcp_test_call(1u64, "scene.propose", mcp_test_propose_arguments("camera.scene", base_hash, MCP_TEST_ADD_MARKER))
+            let (next, proposed) = mcp_test_handle(move server, propose_line)
+            server = next
+            let proposal_id = mcp_test_result_field(proposed, "proposal_id")?.as_str() ?? ""
+
+            let confirm_line = mcp_test_call(2u64, "scene.apply", mcp_test_apply_arguments("camera.scene", proposal_id, base_hash, MCP_TEST_ADD_MARKER, false))
+            let (next, refused) = mcp_test_handle(move server, confirm_line)
+            server = next
+            assert mcp_test_tool_error_kind(refused)? == "confirmation_required"
+            assert mcp_test_read(path)? == MCP_TEST_CAMERA
+
+            let other_ops = "[{\"op\":\"add\",\"kind\":\"marker\",\"id\":\"other\",\"props\":{}}]"
+            let mismatch_line = mcp_test_call(3u64, "scene.apply", mcp_test_apply_arguments("camera.scene", proposal_id, base_hash, other_ops, true))
+            let (next, mismatch) = mcp_test_handle(move server, mismatch_line)
+            server = next
+            assert mcp_test_tool_error_kind(mismatch)? == "proposal_mismatch"
+            assert mcp_test_read(path)? == MCP_TEST_CAMERA
+
+            let nested_ops = "[{\"op\":\"add\",\"kind\":\"marker\",\"id\":\"x\",\"props\":{},\"track_id\":\"camera_main\"}]"
+            let nested_line = mcp_test_call(4u64, "scene.propose", mcp_test_propose_arguments("camera.scene", base_hash, nested_ops))
+            let (next, nested) = mcp_test_handle(move server, nested_line)
+            server = next
+            assert mcp_test_tool_error_kind(nested)? == "nested_edit_unsupported"
+            assert mcp_test_read(path)? == MCP_TEST_CAMERA
+            let _ = server
+        })?
+    }
+}
+
+test "mcp: concurrent edits and invalid candidates are preserved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-mcp-conflict", { base =>
+            let root = std.path.join(base, "root")
+            std.sys.Fs.make_dir_all(root)?
+            let root = mcp_canonical_root(root)?
+            let path = mcp_test_write(root, "camera.scene", MCP_TEST_CAMERA)?
+            let base_hash = mcp_text_hash(MCP_TEST_CAMERA)
+            let server = mcp_test_server(root)
+            let propose_line = mcp_test_call(1u64, "scene.propose", mcp_test_propose_arguments("camera.scene", base_hash, MCP_TEST_ADD_MARKER))
+            let (next, proposed) = mcp_test_handle(move server, propose_line)
+            server = next
+            let proposal_id = mcp_test_result_field(proposed, "proposal_id")?.as_str() ?? ""
+            let concurrent = MCP_TEST_CAMERA.replace("format 2", "# human edit\nformat 2")
+            let concurrent_bytes = std.bytes.of_str(concurrent)
+            std.sys.Fs.write_atomic(path, concurrent_bytes.view_of())?
+            let apply_line = mcp_test_call(2u64, "scene.apply", mcp_test_apply_arguments("camera.scene", proposal_id, base_hash, MCP_TEST_ADD_MARKER, true))
+            let (next, stale) = mcp_test_handle(move server, apply_line)
+            server = next
+            assert mcp_test_tool_error_kind(stale)? == "stale_base"
+            assert mcp_test_read(path)? == concurrent
+
+            let invalid_path = mcp_test_write(root, "invalid.scene", MCP_TEST_CAMERA)?
+            let invalid_ops = "[{\"op\":\"add\",\"kind\":\"instance\",\"id\":\"bad\",\"props\":{\"model\":\"missing_model\",\"position\":\"(0.0, 0.0, 0.0)\"}}]"
+            let invalid_propose = mcp_test_call(3u64, "scene.propose", mcp_test_propose_arguments("invalid.scene", base_hash, invalid_ops))
+            let (next, invalid_proposed) = mcp_test_handle(move server, invalid_propose)
+            server = next
+            let valid = mcp_test_result_field(invalid_proposed, "valid")?
+            assert !(valid.as_bool() ?? true)
+            let invalid_id = mcp_test_result_field(invalid_proposed, "proposal_id")?.as_str() ?? ""
+            let invalid_hash = mcp_text_hash(MCP_TEST_CAMERA)
+            let invalid_apply = mcp_test_call(4u64, "scene.apply", mcp_test_apply_arguments("invalid.scene", invalid_id, invalid_hash, invalid_ops, true))
+            let (next, invalid) = mcp_test_handle(move server, invalid_apply)
+            server = next
+            assert mcp_test_tool_error_kind(invalid)? == "invalid_candidate"
+            assert mcp_test_read(invalid_path)? == MCP_TEST_CAMERA
+            let _ = server
+        })?
+    }
+}
+
+test "mcp: rate limit refuses requests when the bucket is empty" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let server = mcp_server_new("/")
+        server.rate_tokens = 0u64
+        server.rate_updated_ns = std.sys.Clock.now()
+        let (next, limited) = mcp_test_handle(move server, mcp_test_modern(1u64, "ping", ""))
+        let _ = next
+        let code = mcp_test_error_field(limited, "code")?
+        assert (code.as_i64() ?? 0i64) == 429001i64
+    }
+}

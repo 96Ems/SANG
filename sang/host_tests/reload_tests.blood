@@ -1,0 +1,626 @@
+/// Tests of SANG hot reload (reload.blood): swap with GPU free of the old
+/// objects, invalid file keeps the old version and records the error, 50
+/// reloads without leaking GPU objects or CPU payloads, mid-file same-size
+/// detection, cadence bounding, the measured cost of full-content BLAKE3
+/// with 50 watched 1 MiB files, and a reload through the REAL forked
+/// worker with the worst frame measured. Real repo GLBs are copied into a
+/// TempDir and rewritten there, never in the repo.
+namespace sang.host_tests
+
+/// Polls until the watch swaps away from from, injecting load results for
+/// pending requests (tests without a worker). Answers the current id when
+/// the guard runs out.
+priv fn rl_drive(mut set: sang.core.resources.ReloadSet, mut reg: sang.core.resources.ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>, slot: u64, from: u64, copy: str) -> u64 needs { std.sys.Fs, sang.core.render_api.GpuHost, std.sys.Clock } {
+    let guard = 0u64
+    while guard < 4000u64 {
+        let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+        let cur = sang.core.resources.reload_current(set, slot)
+        if cur != from {
+            return cur
+        }
+        let pend = sang.core.resources.reload_pending(set, slot)
+        if pend != 0u64 && sang.core.resources.resource_state(reg, pend) == sang.render.RES_REQUESTED {
+            let rr = sang.render.resource_load_one(sang.render.ResourceRequest { id: pend, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move rr)
+        }
+        guard += 1u64
+    }
+    sang.core.resources.reload_current(set, slot)
+}
+
+test "reload: a changed file swaps to the new id and frees the old GPU objects" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            assert slot != sang.core.resources.RELOAD_NO_SLOT
+            let r0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: id0, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE
+            let m0 = sang.core.resources.resource_model_id(reg, id0)
+            let t0 = sang.core.resources.resource_tex_ids(reg, id0)
+            assert m0 != 0u64
+            assert t0.len() > 0u64
+            // no spurious reload while the file is unchanged
+            let n0 = sang.core.resources.resource_count(reg)
+            let g = 0u64
+            while g < 8u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                g += 1u64
+            }
+            assert sang.core.resources.resource_count(reg) == n0
+            assert sang.core.resources.reload_pending(set, slot) == 0u64
+            // change the file: giant.glb bytes over the copy
+            let src2 = std.sys.Fs.read("assets/models/giant.glb")?
+            std.sys.Fs.write(copy, src2)?
+            let cur1 = rl_drive(mut set, mut reg, req, res, slot, id0, copy)
+            assert cur1 != id0
+            assert sang.core.resources.reload_pending(set, slot) == 0u64
+            // the old GPU objects are freed, the new ones are live
+            assert sang.render.gpu_model_info(m0) is .None
+            let t = 0u64
+            while t < t0.len() {
+                assert sang.render.gpu_tex_info(t0[t]) is .None
+                t += 1u64
+            }
+            let m1 = sang.core.resources.resource_model_id(reg, cur1)
+            assert sang.render.gpu_model_info(m1) is .Some
+            let t1 = sang.core.resources.resource_tex_ids(reg, cur1)
+            assert sang.render.gpu_free_model(m1)
+            let t2 = 0u64
+            while t2 < t1.len() {
+                let _ = sang.render.gpu_free_texture(t1[t2])
+                t2 += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: a save made while a reload is pending is not lost" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            let goblin = std.sys.Fs.read("assets/models/goblin.glb")?
+            let giant = std.sys.Fs.read("assets/models/giant.glb")?
+            std.sys.Fs.write(copy, goblin)?
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            let r0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: id0, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 && sang.core.resources.resource_state(reg, id0) != sang.render.RES_ACTIVE {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                guard += 1u64
+            }
+            // first save: detected, the reload is now pending
+            std.sys.Fs.write(copy, giant)?
+            let g = 0u64
+            while g < 16u64 && sang.core.resources.reload_pending(set, slot) == 0u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                g += 1u64
+            }
+            let pend = sang.core.resources.reload_pending(set, slot)
+            assert pend != 0u64
+            // second save before the first one is loaded
+            std.sys.Fs.write(copy, goblin)?
+            let p = 0u64
+            while p < 8u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                p += 1u64
+            }
+            assert sang.core.resources.reload_pending(set, slot) == pend
+            // the first save finishes loading and becomes current
+            let r1 = sang.render.resource_load_one(sang.render.ResourceRequest { id: pend, kind: sang.render.RES_REQ_MODEL, path: "assets/models/giant.glb" })
+            sang.core.resources.resource_test_inject(mut reg, move r1)
+            let w = 0u64
+            while w < 4000u64 && sang.core.resources.reload_current(set, slot) != pend {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                w += 1u64
+            }
+            assert sang.core.resources.reload_current(set, slot) == pend
+            // the second save must still be picked up
+            let last = rl_drive(mut set, mut reg, req, res, slot, pend, copy)
+            assert last != pend
+            let m = sang.core.resources.resource_model_id(reg, last)
+            let t = sang.core.resources.resource_tex_ids(reg, last)
+            assert sang.render.gpu_free_model(m)
+            let i = 0u64
+            while i < t.len() {
+                let _ = sang.render.gpu_free_texture(t[i])
+                i += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: an invalid file keeps the old version and records the error" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            let r0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: id0, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE
+            let m0 = sang.core.resources.resource_model_id(reg, id0)
+            std.sys.Fs.write(copy, std.bytes.of_str("this is not a glb file"))?
+            let g = 0u64
+            while g < 4000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                let pend = sang.core.resources.reload_pending(set, slot)
+                if pend != 0u64 && sang.core.resources.resource_state(reg, pend) == sang.render.RES_REQUESTED {
+                    let rr = sang.render.resource_load_one(sang.render.ResourceRequest { id: pend, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+                    assert rr.err != sang.render.RES_ERR_NONE
+                    sang.core.resources.resource_test_inject(mut reg, move rr)
+                }
+                if sang.core.resources.reload_pending(set, slot) == 0u64 && sang.core.resources.reload_message(set, slot) != "" {
+                    break
+                }
+                g += 1u64
+            }
+            assert sang.core.resources.reload_current(set, slot) == id0
+            assert sang.core.resources.resource_state(reg, id0) == sang.render.RES_ACTIVE
+            assert sang.render.gpu_model_info(m0) is .Some
+            assert sang.core.resources.reload_message(set, slot) != ""
+            // saving a valid file again reloads and clears the message
+            let src2 = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src2)?
+            let cur1 = rl_drive(mut set, mut reg, req, res, slot, id0, copy)
+            assert cur1 != id0
+            assert sang.core.resources.reload_message(set, slot) == ""
+            let m1 = sang.core.resources.resource_model_id(reg, cur1)
+            let t1 = sang.core.resources.resource_tex_ids(reg, cur1)
+            assert sang.render.gpu_free_model(m1)
+            let t = 0u64
+            while t < t1.len() {
+                let _ = sang.render.gpu_free_texture(t1[t])
+                t += 1u64
+            }
+            let _ = sang.render.gpu_free_model(m0)
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: 50 reloads free every superseded GPU object and CPU payload" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            let goblin = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, goblin)?
+            let giant = std.sys.Fs.read("assets/models/giant.glb")?
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            let r0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: id0, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE
+            let use_giant = true
+            let i = 0u64
+            while i < 50u64 {
+                let old = sang.core.resources.reload_current(set, slot)
+                let m_old = sang.core.resources.resource_model_id(reg, old)
+                let t_old = sang.core.resources.resource_tex_ids(reg, old)
+                if use_giant {
+                    std.sys.Fs.write(copy, giant)?
+                } else {
+                    std.sys.Fs.write(copy, goblin)?
+                }
+                use_giant = !use_giant
+                let new = rl_drive(mut set, mut reg, req, res, slot, old, copy)
+                assert new != old
+                assert sang.render.gpu_model_info(m_old) is .None
+                let t = 0u64
+                while t < t_old.len() {
+                    assert sang.render.gpu_tex_info(t_old[t]) is .None
+                    t += 1u64
+                }
+                i += 1u64
+            }
+            let act = 0u64
+            let ri = 0u64
+            while ri < reg.entries.len() {
+                if reg.entries[ri].state == sang.render.RES_ACTIVE {
+                    act += 1u64
+                }
+                if reg.entries[ri].state == sang.render.RES_RELEASED {
+                    assert reg.entries[ri].model.vertices.len() == 0u64
+                    assert reg.entries[ri].tex_ids.len() == 0u64
+                }
+                ri += 1u64
+            }
+            assert act == 1u64
+            let fin = sang.core.resources.reload_current(set, slot)
+            let m_fin = sang.core.resources.resource_model_id(reg, fin)
+            let t_fin = sang.core.resources.resource_tex_ids(reg, fin)
+            assert sang.render.gpu_free_model(m_fin)
+            let t = 0u64
+            while t < t_fin.len() {
+                let _ = sang.render.gpu_free_texture(t_fin[t])
+                t += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: one byte changed in the middle, same size, is detected" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            let r0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: id0, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE
+            // flip one byte in the middle, same size
+            let flipped = std.sys.Fs.read(copy)?
+            let mid = flipped.len() / 2u64
+            flipped[mid] = 255u8 - flipped[mid]
+            std.sys.Fs.write(copy, flipped)?
+            let same = std.sys.Fs.read(copy)?
+            assert same.len() == src.len()
+            let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+            assert sang.core.resources.reload_pending(set, slot) != 0u64
+            // restore a valid file: the pipeline recovers and swaps cleanly
+            std.sys.Fs.write(copy, src)?
+            let cur1 = rl_drive(mut set, mut reg, req, res, slot, id0, copy)
+            assert cur1 != id0
+            assert sang.core.resources.reload_message(set, slot) == ""
+            let m1 = sang.core.resources.resource_model_id(reg, cur1)
+            let t1 = sang.core.resources.resource_tex_ids(reg, cur1)
+            assert sang.render.gpu_free_model(m1)
+            let t = 0u64
+            while t < t1.len() {
+                let _ = sang.render.gpu_free_texture(t1[t])
+                t += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+test "reload: cadence bounds how often files are scanned" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 9223372036854775807u64)
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            let r0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: id0, kind: sang.render.RES_REQ_MODEL, path: copy.clone() })
+            sang.core.resources.resource_test_inject(mut reg, move r0)
+            let guard = 0u64
+            while guard < 4000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE
+            let n0 = sang.core.resources.resource_count(reg)
+            // change the file: with a huge cadence no scan happens, no request
+            let giant = std.sys.Fs.read("assets/models/giant.glb")?
+            std.sys.Fs.write(copy, giant)?
+            let g = 0u64
+            while g < 8u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                g += 1u64
+            }
+            assert sang.core.resources.reload_pending(set, slot) == 0u64
+            assert sang.core.resources.resource_count(reg) == n0
+            // allow scanning: first scan records the baseline, no request
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+            assert sang.core.resources.reload_pending(set, slot) == 0u64
+            // change again: the next scan detects it and requests a reload
+            std.sys.Fs.write(copy, src)?
+            let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+            assert sang.core.resources.reload_pending(set, slot) != 0u64
+            // cleanup: free the still-live initial objects
+            let m0 = sang.core.resources.resource_model_id(reg, id0)
+            let t0 = sang.core.resources.resource_tex_ids(reg, id0)
+            assert sang.render.gpu_free_model(m0)
+            let t = 0u64
+            while t < t0.len() {
+                let _ = sang.render.gpu_free_texture(t0[t])
+                t += 1u64
+            }
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+@tag("slow")
+test "reload: full-content fingerprint cost with 50 watched 1 MiB files, measured" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(128u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let code = try {
+            // one 1 MiB buffer with a deterministic byte pattern
+            let mb = std.bytes.Bytes.new()
+            let b = 1u8
+            let j = 0u64
+            while j < 1048576u64 {
+                mb.push_byte(b)
+                b = (b % 250u8) + 1u8
+                j += 1u64
+            }
+            let mbv = mb.into_vec()
+            let i = 0u64
+            while i < 50u64 {
+                let p = "${dir}/m"
+                std.text.push_u64(mut p, i)
+                std.sys.Fs.write(p, mbv)?
+                i += 1u64
+            }
+            let reg = sang.core.resources.resource_registry_new()
+            let set = sang.core.resources.reload_set_new()
+            sang.core.resources.reload_set_cadence(mut set, 0u64)
+            let i2 = 0u64
+            while i2 < 50u64 {
+                let p = "${dir}/m"
+                std.text.push_u64(mut p, i2)
+                let id = sang.core.resources.resource_request(mut reg, req, p)
+                let _ = sang.core.resources.reload_watch(mut set, reg, id)
+                i2 += 1u64
+            }
+            // one full pass: 50 full-content fingerprints of 1 MiB each
+            let t0 = std.sys.Clock.now()
+            let i3 = 0u64
+            while i3 < 50u64 {
+                let p = "${dir}/m"
+                std.text.push_u64(mut p, i3)
+                let fp = sang.core.resources.rl_fingerprint(p)
+                assert fp is .Some
+                i3 += 1u64
+            }
+            let t1 = std.sys.Clock.now()
+            let pass_ns = t1 - t0
+            // one cadence-bounded reload_poll: scans one file plus the poll
+            let t2 = std.sys.Clock.now()
+            let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+            let t3 = std.sys.Clock.now()
+            let scan_ns = t3 - t2
+            let msg = "reload blake3 50 x 1 MiB full pass: "
+            std.text.push_u64(mut msg, pass_ns)
+            msg.push(" ns; one bounded scan+poll: ")
+            std.text.push_u64(mut msg, scan_ns)
+            msg.push(" ns\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+            assert pass_ns < 2000000000u64
+            assert scan_ns < 100000000u64
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+    }
+}
+
+@tag("slow")
+test "reload: the real worker reloads a file modified on disk, worst frame measured" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("sang-reload-")?
+        let dir = td.path()
+        let copy = "${dir}/watched.glb"
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let set = sang.core.resources.reload_set_new()
+        scope {
+        let t = fork {
+            let ok = try {
+                sang.core.resources.resource_worker_loop(req, res)?
+                true
+            } catch {
+                std.sync.ChannelClosed { .. } => false,
+            }
+            ok
+        }
+        let code = try {
+            let src = std.sys.Fs.read("assets/models/goblin.glb")?
+            std.sys.Fs.write(copy, src)?
+            let id0 = sang.core.resources.resource_request(mut reg, req, copy)
+            let slot = sang.core.resources.reload_watch(mut set, reg, id0)
+            // initial load through the REAL worker
+            let start0 = std.sys.Clock.now()
+            let guard = 0u64
+            while guard < 200000000u64 && std.sys.Clock.now() - start0 < 30000000000u64 {
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                if sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE {
+                    break
+                }
+                guard += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, sang.core.resources.reload_current(set, slot)) == sang.render.RES_ACTIVE
+            let before = sang.render.gpu_model_info(sang.core.resources.resource_model_id(reg, id0))
+            assert before is .Some
+            let b = before ?? (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let m0 = sang.core.resources.resource_model_id(reg, id0)
+            // modify the file on disk while the scene runs
+            let giant = std.sys.Fs.read("assets/models/giant.glb")?
+            std.sys.Fs.write(copy, giant)?
+            // poll like a game loop, timing each frame, until the swap
+            let worst = 0u64
+            let g2 = 0u64
+            let cur1 = id0
+            let start1 = std.sys.Clock.now()
+            while g2 < 200000000u64 && std.sys.Clock.now() - start1 < 30000000000u64 {
+                let f0 = std.sys.Clock.now()
+                let _ = sang.core.resources.reload_poll(mut set, mut reg, req, res, 1048576u64)
+                let f1 = std.sys.Clock.now()
+                let dt = f1 - f0
+                if dt > worst {
+                    worst = dt
+                }
+                cur1 = sang.core.resources.reload_current(set, slot)
+                if cur1 != id0 {
+                    break
+                }
+                g2 += 1u64
+            }
+            assert cur1 != id0
+            let after = sang.render.gpu_model_info(sang.core.resources.resource_model_id(reg, cur1))
+            assert after is .Some
+            let a = after ?? (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            // before and after are different models
+            assert b.0 != a.0 || b.1 != a.1 || b.2 != a.2 || b.3 != a.3 || b.4 != a.4 || b.5 != a.5
+            // the swap freed the old GPU objects
+            assert sang.render.gpu_model_info(m0) is .None
+            let msg = "reload real-worker swap worst frame: "
+            std.text.push_u64(mut msg, worst)
+            msg.push(" ns\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+            assert worst < 500000000u64
+            // cleanup GPU, then stop and join the real worker
+            let m1 = sang.core.resources.resource_model_id(reg, cur1)
+            let t1 = sang.core.resources.resource_tex_ids(reg, cur1)
+            assert sang.render.gpu_free_model(m1)
+            let t2 = 0u64
+            while t2 < t1.len() {
+                let _ = sang.render.gpu_free_texture(t1[t2])
+                t2 += 1u64
+            }
+            sang.core.resources.resource_shutdown(reg, req)
+            let joined = std.tasks.Task.join(move t)
+            assert joined is .Ok
+            0u64
+        } catch {
+            std.sys.IoError { .. } => {
+                sang.core.resources.resource_shutdown(reg, req)
+                let _ = std.tasks.Task.join(move t)
+                1u64
+            },
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+        assert code == 0u64
+        }
+    }
+}

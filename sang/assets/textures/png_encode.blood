@@ -1,0 +1,116 @@
+namespace sang.assets.textures
+
+// ============================================================================
+// sang::assets::textures — headless PNG encoder (RGB8, zlib deflate stored).
+// ============================================================================
+
+/// CRC-32 table (PNG polynomial 0xEDB88320) computed at compile time.
+priv fn crc32_table() -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        let r = c
+        for _ in 0..8u64 {
+            r = if r & 1u32 != 0u32 { 0xEDB88320u32 ^ (r >> 1u32) } else { r >> 1u32 }
+        }
+        table[i] = r
+    }
+    table
+}
+
+/// CRC-32 of a byte block (for PNG chunks).
+priv fn crc32(data: [u8]) -> u32 {
+    let table = crc32_table()
+    let crc = 0xFFFFFFFFu32
+    for b in data {
+        let idx = ((crc ^ b.to_u32()) & 0xFFu32).to_u64()
+        crc = table[idx] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Adler-32 of a byte block (for the zlib wrapper).
+priv fn adler32(data: [u8]) -> u32 {
+    let a = 1u32
+    let b = 0u32
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+    }
+    (b << 16u32) | a
+}
+
+/// Writes a PNG chunk (BE length + type + data + BE CRC).
+priv fn png_write_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let crc_input = Vec.new<u8>()
+    crc_input.push_bytes(kind)
+    crc_input.push_bytes(data)
+    out.push_u32_be(crc32(crc_input.view_of()))
+}
+
+/// Encodes an RGB image (width * height * 3 bytes) as 8-bit RGB PNG with
+/// deflate << stored >> compression (uncompressed blocks, valid zlib).
+/// `pixels`: row-major, 3 bytes per pixel (R, G, B).
+pub fn encode_png_rgb(width: u64, height: u64, pixels: [u8]) -> Vec<u8> {
+    let w = Vec.new<u8>()
+    // Signature PNG.
+    w.push(0x89u8)
+    w.push(0x50u8)
+    w.push(0x4Eu8)
+    w.push(0x47u8)
+    w.push(0x0Du8)
+    w.push(0x0Au8)
+    w.push(0x1Au8)
+    w.push(0x0Au8)
+    // IHDR : width, height, bit depth 8, color type 2 (RGB), compression 0,
+    // filter 0, interlace 0.
+    let ihdr = Vec.new<u8>()
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push(8u8)
+    ihdr.push(2u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    png_write_chunk(mut w, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr.view_of())
+    // IDAT : zlib wrapper autour de deflate stored.
+    // Raw scanlines: each line preceded by a filter=0 byte.
+    let stride = width * 3u64
+    let raw = Vec.new<u8>()
+    for y in 0..height {
+        raw.push(0u8)
+        let row_start = y * stride
+        for x in 0..stride {
+            raw.push(pixels[row_start + x])
+        }
+    }
+    // zlib header : CMF=0x78 (deflate, 32K window), FLG=0x01 (no dict, check).
+    let zlib = Vec.new<u8>()
+    zlib.push(0x78u8)
+    zlib.push(0x01u8)
+    // Deflate stored blocks (max 65535 octets chacun).
+    let raw_bytes = raw.view_of()
+    let pos = 0u64
+    while pos < raw_bytes.len() {
+        let remaining = raw_bytes.len() - pos
+        let block_len = if remaining > 65535u64 { 65535u64 } else { remaining }
+        let is_last = pos + block_len >= raw_bytes.len()
+        // BFINAL + BTYPE=00 (stored), then padding to the byte.
+        zlib.push(if is_last { 0x01u8 } else { 0x00u8 })
+        zlib.push_u16_le(block_len.to_u16())
+        zlib.push_u16_le(0xFFFFu16 ^ block_len.to_u16())
+        for i in 0..block_len {
+            zlib.push(raw_bytes[pos + i])
+        }
+        pos += block_len
+    }
+    // Adler-32 of the raw data.
+    zlib.push_u32_be(adler32(raw_bytes))
+    png_write_chunk(mut w, [0x49u8, 0x44u8, 0x41u8, 0x54u8], zlib.view_of())
+    // IEND.
+    png_write_chunk(mut w, [0x49u8, 0x45u8, 0x4Eu8, 0x44u8], [])
+    w
+}

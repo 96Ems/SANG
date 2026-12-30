@@ -1,0 +1,246 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_tex — textures on the GPU side: upload, lifecycle, slots, debug.
+// Decoding, sRGB and mipmaps are in `tex_image.blood`; the renderer receives
+// finished levels and never sees a PNG or a JPEG.
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// R6 — GPU textures (upload, lifecycle, debug without GPU)
+// ---------------------------------------------------------------------------
+
+/// gpu_last_error codes added by R6 (beyond the existing 0..12):
+/// 13 = failed texture upload/decoding, 14 = slot configuration
+/// invalid, 15 = textures requested but GPU initialization failed.
+pub const GPU_ERR_TEX: u64 = 13u64
+pub const GPU_ERR_TEX_SLOTS: u64 = 14u64
+pub const GPU_ERR_TEX_STATE: u64 = 15u64
+
+/// Declared format of an image from its glTF mimeType (already validated by
+/// glb_texture.blood : seuls image/png et image/jpeg passent).
+pub fn gpu_tex_format_of_mime(mime: str) -> u64 {
+    if mime == sang.assets.gltf.GLB_MIME_PNG { sang.assets.textures.GPU_TEX_FMT_PNG } else { sang.assets.textures.GPU_TEX_FMT_JPEG }
+}
+
+/// Info of an uploaded GPU texture (WITHOUT GPU required:
+/// CPU copies of levels are kept for debug and upload
+/// paresseux au pre-pass).
+@derive(Copy)
+pub struct GpuTexInfo {
+    pub width: u64
+    pub height: u64
+    pub levels: u64
+    pub format: u64
+    pub gpu_ready: u64
+    pub generation: u64
+    /// 1 = linear DATA texture (normal map, RGBA8Unorm), 0 = color (sRGB).
+    pub normal: u64
+}
+
+/// Uploads a GPU texture from the bytes of an embedded PNG/JPEG image:
+/// decodes it, builds the COMPLETE mipmap chain in linear space and hands all
+/// levels to the renderer in one call. The renderer keeps a CPU copy and
+/// creates the GPU objects (RGBA8UnormSrgb texture + view + sampler mapped
+/// from glTF params) lazily at pre-pass. `declared_format` controls the
+/// magic vs declared mimeType (GPU_TEX_FMT_PNG / GPU_TEX_FMT_JPEG, or 0 for
+/// no check). Returns the GENERATIONAL id ((generation << 8) | (slot+1))
+/// or 0 on error (gpu_last_error: 2 = invalid sampler, 13 = decoding/format,
+/// 14 = no more free slot).
+pub fn gpu_upload_texture(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_upload_texture_impl(bytes, declared_format, sampler, false)
+}
+
+/// Uploads a NORMAL MAP from the bytes of an embedded PNG/JPEG image: same
+/// slot lifecycle as gpu_upload_texture, but the chain is built in normal
+/// space (renormalized mips, Toksvig factor in alpha — tex_normal.blood) and
+/// the texture is flagged as linear DATA, so the renderer creates it
+/// RGBA8Unorm and sampling never applies the sRGB transfer function.
+pub fn gpu_upload_normal_texture(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_upload_texture_impl(bytes, declared_format, sampler, true)
+}
+
+priv fn gpu_upload_texture_impl(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo, normal: bool) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if !tex_sampler_valid(sampler) { gpu_set_error(GPU_ERR_BAD_ARG); return 0 }
+    let table = gpu_textures()
+    let slot = 0u64
+    while slot < table.len() && table[slot].used != 0 { slot += 1 }
+    if slot == GPU_MAX_TEXTURES { gpu_set_error(GPU_ERR_TEX_SLOTS); return 0 }
+    let decoded = sang.assets.textures.gpu_tex_decode(bytes, declared_format)
+    let (width, height, format, chain) = match move decoded {
+        .Ok(img) => (img.width, img.height, img.format, if normal { sang.assets.textures.gpu_tex_normal_chain(move img) } else { sang.assets.textures.tex_packed_chain(move img) }),
+        .Err(_) => (0u64, 0u64, 0u64, Vec.with_capacity<u8>(0u64)),
+    }
+    let levels = tex_level_count(width, height)
+    if levels == 0 || chain.len() != tex_level_offset(width, height, levels) { gpu_set_error(GPU_ERR_TEX); return 0 }
+    let pixels = sang.core.render_api.GpuHost.array_new()
+    if pixels == 0 || sang.core.render_api.GpuHost.set_u8(pixels, 1, chain.view_of()) == 0 { gpu_set_error(GPU_ERR_CAPACITY); return 0 }
+    let generation = gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0 })
+    gpu_put_texture(slot, sang.core.render_api.GpuTexture {
+        used: 1,
+        generation,
+        width,
+        height,
+        levels,
+        format,
+        normal: if normal { 1u32 } else { 0u32 },
+        mag_filter: sampler.mag_filter,
+        min_filter: sampler.min_filter,
+        wrap_s: sampler.wrap_s,
+        wrap_t: sampler.wrap_t,
+        a_pixels: pixels,
+    })
+    gpu_textures_changed()
+    gpu_id(slot, generation)
+}
+
+/// A texture whose pixel array was filled incrementally (resource loader).
+pub struct GpuStagedTexture {
+    pub width: u64
+    pub height: u64
+    pub levels: u64
+    pub format: u64
+    pub sampler: sang.assets.gltf.GlbSamplerInfo
+    pub a_pixels: u32
+    /// 1 = linear DATA texture (normal map): created RGBA8Unorm, never sRGB.
+    pub normal: u32 = 0
+}
+
+/// Publishes a staged texture: validates sampler and chain layout, finds a
+/// free slot, stamps a generation, returns the generational id (0 on error).
+pub fn gpu_texture_register_staged(t: GpuStagedTexture) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if !tex_sampler_valid(t.sampler) { gpu_set_error(GPU_ERR_BAD_ARG); return 0u64 }
+    let levels = tex_level_count(t.width, t.height)
+    if levels == 0u64 || t.levels != levels { gpu_set_error(GPU_ERR_TEX); return 0u64 }
+    if sang.core.render_api.GpuHost.array_count(t.a_pixels) != tex_level_offset(t.width, t.height, levels) { gpu_set_error(GPU_ERR_TEX); return 0u64 }
+    let table = gpu_textures()
+    let slot = 0u64
+    while slot < table.len() && table[slot].used != 0u32 { slot += 1u64 }
+    if slot == GPU_MAX_TEXTURES { gpu_set_error(GPU_ERR_TEX_SLOTS); return 0u64 }
+    let generation = gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0u32 })
+    gpu_put_texture(slot, sang.core.render_api.GpuTexture {
+        used: 1u32,
+        generation: generation,
+        width: t.width,
+        height: t.height,
+        levels: levels,
+        format: t.format,
+        normal: t.normal,
+        mag_filter: t.sampler.mag_filter,
+        min_filter: t.sampler.min_filter,
+        wrap_s: t.sampler.wrap_s,
+        wrap_t: t.sampler.wrap_t,
+        a_pixels: t.a_pixels,
+    })
+    gpu_textures_changed()
+    gpu_id(slot, generation)
+}
+
+/// Frees a texture (CPU copies + GPU objects). False if unknown/stale id.
+pub fn gpu_free_texture(tex_id: u64) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    let .Some(t) = gpu_texture_of(tex_id) else { return gpu_refuse(GPU_ERR_BAD_MODEL) }
+    sang.core.render_api.GpuHost.array_free(t.a_pixels)
+    sang.core.render_api.GpuHost.scope(gpu_texture_scope(gpu_id_slot(tex_id)))
+    gpu_put_texture(gpu_id_slot(tex_id), sang.core.render_api.GpuTexture { generation: t.generation })
+    gpu_textures_changed()
+    true
+}
+
+/// Arms/disarms TEXTURED pipelines (viewer --textures flag). DISABLED
+/// by default: without activation, all R1..R5 paths are strictly
+/// unchanged (same WGSL modules, pipelines, bind groups — no regression
+/// byte-for-byte proven by SHA-256 in scripts/verify).
+pub fn gpu_set_textures_enabled(on: bool) needs { sang.core.render_api.GpuHost } {
+    let s = gpu_scene()
+    s.textured = if on { 1 } else { 0 }
+    gpu_put_scene(s)
+}
+
+/// Configures the texture slots of the R1 path (global table parallel to
+/// gpu_set_materials materials): mat_slots[m] = slot 0..7 or
+/// GPU_TEX_SLOT_NONE, slot_textures[s] = GPU id of the texture of slot s
+/// (0 = internal 1×1 white fallback). Returns false if invalid configuration
+/// (slot >= 8 outside NONE, more than 8 slots, unknown id).
+pub fn gpu_set_material_textures(mat_slots: [u32], slot_textures: [u64]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if !gpu_slots_valid(mat_slots, slot_textures) { return gpu_refuse(GPU_ERR_TEX_SLOTS) }
+    let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_MATERIAL_SLOTS, 4, mat_slots)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_SLOT_TEXTURES)
+    if mat_slots.len() != 0 { let _ = sang.core.render_api.GpuHost.set_u64(GPU_A_SLOT_TEXTURES, 8, slot_textures) }
+    let s = gpu_session()
+    s.material_textures_version += 1
+    gpu_put_session(s)
+    true
+}
+
+/// Number of live textures (global table, max 64).
+pub fn gpu_tex_count() -> u64 needs { sang.core.render_api.GpuHost } {
+    let count = 0u64
+    for t in gpu_textures() { count += t.used.to_u64() }
+    count
+}
+
+/// Info of an uploaded texture. .None if unknown/stale id.
+pub fn gpu_tex_info(tex_id: u64) -> Option<GpuTexInfo> needs { sang.core.render_api.GpuHost } {
+    let .Some(t) = gpu_texture_of(tex_id) else { return .None }
+    .Some(GpuTexInfo {
+        width: t.width,
+        height: t.height,
+        levels: t.levels,
+        format: t.format,
+        gpu_ready: if t.view != 0 { 1 } else { 0 },
+        generation: t.generation.to_u64(),
+        normal: t.normal.to_u64(),
+    })
+}
+
+/// Reads back the 4 RGBA bytes of a texel of a mip level (CPU copy — WITHOUT
+/// GPU). .None if id/level/coordinates out of bounds.
+pub fn gpu_tex_read_pixel(tex_id: u64, level: u64, x: u64, y: u64) -> Option<(u64, u64, u64, u64)> needs { sang.core.render_api.GpuHost } {
+    let .Some(t) = gpu_texture_of(tex_id) else { return .None }
+    if level >= t.levels { return .None }
+    let width = tex_level_size(t.width, level)
+    if x >= width || y >= tex_level_size(t.height, level) { return .None }
+    let px: [u8; 4] = [0u8; 4]
+    let _ = sang.core.render_api.GpuHost.read_u8(t.a_pixels, 1, tex_level_offset(t.width, t.height, level) + (y * width + x) * 4, mut px)
+    .Some((px[0].to_u64(), px[1].to_u64(), px[2].to_u64(), px[3].to_u64()))
+}
+
+/// Reads back the slot configuration of an uploaded model: returns
+/// (mat_slots, slot_textures). Empty vecs if unknown model.
+/// Sized from the model, whatever its number of materials.
+pub fn gpu_model_tex_slots(model_id: u64) -> (Vec<u32>, Vec<u64>) needs { sang.core.render_api.GpuHost } {
+    let .Some(m) = gpu_model_of(model_id) else { return ([], []) }
+    (gpu_read_all_u32(m.a_slots), gpu_read_all_u64(m.a_textures))
+}
+
+// ---------------------------------------------------------------------------
+// Layout of a packed mipmap chain
+// ---------------------------------------------------------------------------
+
+fn tex_level_size(size: u64, level: u64) -> u64 { std.num.max(size >> level.to_u32(), 1) }
+
+/// First byte of a level, RGBA8.
+pub fn tex_level_offset(width: u64, height: u64, level: u64) -> u64 {
+    let at = 0u64
+    for l in 0..level { at += tex_level_size(width, l) * tex_level_size(height, l) * 4 }
+    at
+}
+
+/// Levels of a full chain, 0 for a size that cannot be uploaded.
+priv fn tex_level_count(width: u64, height: u64) -> u64 {
+    if width == 0 || height == 0 || width > sang.assets.textures.TEX_MAX_DIM || height > sang.assets.textures.TEX_MAX_DIM { return 0 }
+    sang.assets.textures.gpu_tex_mip_levels(width, height)
+}
+
+/// Filters and wraps with the values of glTF.
+priv fn tex_sampler_valid(s: sang.assets.gltf.GlbSamplerInfo) -> bool {
+    let min = s.min_filter
+    (s.mag_filter == 9728 || s.mag_filter == 9729) && (min == 9728 || min == 9729 || min >= 9984 && min <= 9987)
+        && tex_wrap_known(s.wrap_s) && tex_wrap_known(s.wrap_t)
+}
+
+priv fn tex_wrap_known(code: u64) -> bool { code == 33071 || code == 33648 || code == 10497 }

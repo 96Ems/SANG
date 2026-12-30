@@ -47,7 +47,7 @@ by default.
 box opacity; the base layer is unchanged. `scene_frost` has not been
 compiled or verified on Mac and Windows.
 
-Tests: `sang/gpu_backdrop_tests.blood` (path encoding; pixel proof on a
+Tests: `sang/host_tests/gpu_backdrop_tests.blood` (path encoding; pixel proof on a
 real pre-pass, and exact replacement without pre-pass).
 
 ## Demo viewer — `viewer/` (package `sang_viewer`)

@@ -1,0 +1,494 @@
+namespace sang_mcp
+
+// Rooted scene access and the stateless read -> check -> propose -> apply flow.
+// No check or proposal writes the scene. Apply repeats the operation batch and
+// verifies the proposal identifier before an atomic replace.
+
+pub struct McpPath {
+    pub relative: str
+    pub absolute: str
+}
+
+pub struct McpSceneFile {
+    pub text: str
+    pub hash: str
+    pub byte_len: u64
+}
+
+pub struct McpLoadedScene {
+    pub path: McpPath
+    pub file: McpSceneFile
+}
+
+pub struct McpValidation {
+    pub format: u64
+    pub scene_errors: u64
+    pub scene_warnings: u64
+    pub cine_errors: u64
+    pub cine_warnings: u64
+    pub duration: f32
+    pub tracks: u64
+    pub keys: u64
+    pub scene_findings_json: str
+    pub cine_findings_json: str
+}
+
+fn mcp_io(action: str, path: str) -> McpError {
+    mcp_tool_error("io", "Cannot ${action} '${path}'; check the path, file type and permissions")
+}
+
+pub fn mcp_canonical_root(root: str) -> str needs { std.sys.Fs } fails { McpError } {
+    if root.is_empty() { fail .Tool { kind: "invalid_root", message: "The server root must not be empty" } }
+    let resolved: Result<str, McpError> = try { Result.Ok { value: std.path.resolve(root)? } } catch {
+        std.sys.IoError { .. } => Result.Err { error: mcp_io("resolve root", root) },
+    }
+    let absolute = match move resolved {
+        .Ok(path) => path,
+        .Err(e) => fail e,
+    }
+    let stat: Result<std.sys.Stat, McpError> = try { Result.Ok { value: std.sys.Fs.stat(absolute)? } } catch {
+        std.sys.IoError { .. } => Result.Err { error: mcp_io("stat root", absolute) },
+    }
+    match move stat {
+        .Ok(st) => {
+            if st.kind != .Dir { fail .Tool { kind: "invalid_root", message: "Server root '${absolute}' is not a directory" } }
+        },
+        .Err(e) => fail e,
+    }
+    absolute
+}
+
+fn mcp_validate_relative_with_kind(relative: str, require_scene: bool, outside_kind: str, invalid_kind: str, label: str) -> () fails { McpError } {
+    if relative.is_empty() || relative.starts_with("/") || relative.starts_with("\\") || relative.contains("\\") || std.path.is_abs(relative) || std.path.has_win_prefix(relative) {
+        fail .Tool { kind: outside_kind.clone(), message: "${label} must be a portable relative path inside the server root" }
+    }
+    if require_scene && (relative.len() <= 6u64 || !relative.ends_with(".scene")) {
+        fail .Tool { kind: invalid_kind.clone(), message: "Only relative .scene files are exposed by this server" }
+    }
+    let start = 0u64
+    let i = 0u64
+    while i <= relative.len() {
+        if i == relative.len() || relative.byte(i) == 47u8 {
+            let segment = relative[start..i].clone()
+            if segment.is_empty() || segment == "." || segment == ".." {
+                fail .Tool { kind: outside_kind.clone(), message: "${label} contains an empty, '.' or '..' segment" }
+            }
+            start = i + 1u64
+        } else if relative.byte(i) == 0u8 {
+            fail .Tool { kind: invalid_kind.clone(), message: "${label} contains a NUL byte" }
+        }
+        i += 1u64
+    }
+}
+
+fn mcp_validate_relative(relative: str) -> () fails { McpError } {
+    mcp_validate_relative_with_kind(relative, true, "path_outside_root", "invalid_path", "Scene path")?
+}
+
+fn mcp_validate_asset_relative(relative: str) -> () fails { McpError } {
+    mcp_validate_relative_with_kind(relative, false, "asset_path_outside_root", "invalid_asset_path", "Asset path")?
+}
+
+fn mcp_check_asset_relative(root: str, base_dir: str, relative: str) -> () needs { std.sys.Fs } fails { McpError } {
+    mcp_validate_asset_relative(relative)?
+    let full = sang.scene.runtime.scene_resolve_path(base_dir, relative)
+    if !std.path.is_under_in(std.path.host_flavor(), full, root) {
+        fail .Tool { kind: "asset_path_outside_root", message: "Asset path '${relative}' resolves outside the configured server root" }
+    }
+    let exists = std.sys.Fs.exists(full) ?? false
+    if exists {
+        let resolved: Result<str, McpError> = try { Result.Ok { value: std.path.resolve(full)? } } catch {
+            std.sys.IoError { .. } => Result.Err { error: mcp_io("resolve asset", relative) },
+        }
+        let absolute = match move resolved {
+            .Ok(path) => path,
+            .Err(e) => fail e,
+        }
+        if !std.path.is_under_in(std.path.host_flavor(), absolute, root) {
+            fail .Tool { kind: "asset_path_outside_root", message: "Asset path '${relative}' resolves outside the configured server root through a symbolic link" }
+        }
+    }
+}
+
+fn mcp_validate_asset_block(block: sang.scene.SceneBlock, root: str, base_dir: str) -> () needs { std.sys.Fs } fails { McpError } {
+    if block.kind == .Model {
+        let relative = sang.scene.scene_get_text(block, "path") ?? ""
+        if !relative.is_empty() { mcp_check_asset_relative(root, base_dir, relative)? }
+    }
+    if block.kind == .Track || block.kind == .Key {
+        let relative = sang.scene.scene_get_text(block, "file") ?? ""
+        if !relative.is_empty() { mcp_check_asset_relative(root, base_dir, relative)? }
+    }
+    for child in block.children {
+        mcp_validate_asset_block(child, root, base_dir)?
+    }
+}
+
+fn mcp_validate_asset_paths(doc: sang.scene.SceneDoc, root: str, base_dir: str) -> () needs { std.sys.Fs } fails { McpError } {
+    for block in doc.blocks {
+        mcp_validate_asset_block(block, root, base_dir)?
+    }
+}
+
+pub fn mcp_resolve_scene_path(root: str, relative: str) -> McpPath needs { std.sys.Fs } fails { McpError } {
+    mcp_validate_relative(relative)?
+    let joined = std.path.join(root, relative)
+    let resolved: Result<str, McpError> = try { Result.Ok { value: std.path.resolve(joined)? } } catch {
+        std.sys.IoError { .. } => Result.Err { error: mcp_io("resolve scene", relative) },
+    }
+    let absolute = match move resolved {
+        .Ok(path) => path,
+        .Err(e) => fail e,
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), absolute, root) {
+        fail .Tool { kind: "path_outside_root", message: "Scene path resolves outside the configured server root" }
+    }
+    McpPath { relative: relative.clone(), absolute: absolute }
+}
+
+fn mcp_read_bytes(absolute: str) -> McpSceneFile needs { std.sys.Fs } fails { McpError } {
+    let read: Result<std.bytes.Bytes, McpError> = try {
+        Result.Ok { value: std.sys.Fs.read_regular_bounded_nofollow(absolute, MCP_MAX_SCENE_BYTES)? }
+    } catch {
+        std.sys.IoError { .. } => Result.Err { error: mcp_io("read scene", absolute) },
+    }
+    let bytes = match move read {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail e,
+    }
+    let hash = mcp_sha256_hex(bytes.view_of())
+    let byte_len = bytes.len()
+    let text_result: Result<str, McpError> = try { Result.Ok { value: std.text.from_utf8_slice(bytes.view_of())? } } catch {
+        std.Malformed { .. } => Result.Err { error: mcp_tool_error("invalid_utf8", "Scene '${absolute}' is not valid UTF-8") },
+    }
+    let text = match move text_result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+    McpSceneFile { text: text, hash: hash, byte_len: byte_len }
+}
+
+pub fn mcp_load_scene(root: str, relative: str) -> McpLoadedScene needs { std.sys.Fs } fails { McpError } {
+    let path = mcp_resolve_scene_path(root, relative)?
+    let file = mcp_read_bytes(path.absolute)?
+    let confirmed = mcp_resolve_scene_path(root, relative)?
+    if confirmed.absolute != path.absolute {
+        fail .Tool { kind: "path_changed", message: "Scene path changed while it was being read; retry the operation" }
+    }
+    McpLoadedScene { path: path, file: file }
+}
+
+fn mcp_scene_error(action: str, error: sang.scene.SceneError) -> McpError {
+    mcp_tool_error(
+        "invalid_scene",
+        "${action} failed at ${error.file}:${error.line}:${error.col} (${error.kind}): ${error.message} (fix: ${error.remedy})",
+    )
+}
+
+fn mcp_parse_scene(text: str, action: str) -> sang.scene.SceneDoc fails { McpError } {
+    let parsed = sang.scene.scene_parse(text)
+    match move parsed {
+        .Ok(doc) => doc,
+        .Err(e) => fail mcp_scene_error(action, e),
+    }
+}
+
+fn mcp_diagnostic_json(diagnostic: sang.scene.SceneDiagnostic) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_u64("line", diagnostic.line)
+    writer.field_u64("col", diagnostic.col)
+    writer.field_str("rule", diagnostic.rule)
+    writer.field_str("level", diagnostic.level)
+    writer.field_str("target", diagnostic.target)
+    writer.field_str("message", diagnostic.message)
+    writer.field_str("remedy", diagnostic.remedy)
+    writer.end_object()
+    writer.finish()
+}
+
+fn mcp_diagnostics_json(findings: Vec<sang.scene.SceneDiagnostic>) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_array()
+    for finding in findings {
+        writer.raw(mcp_diagnostic_json(finding)) ?? ()
+    }
+    writer.end_array()
+    writer.finish()
+}
+
+fn mcp_validate(doc: sang.scene.SceneDoc, root: str, scene_absolute: str) -> McpValidation needs { std.sys.Fs } fails { McpError } {
+    let base_dir = mcp_base_dir(scene_absolute)
+    mcp_validate_asset_paths(doc, root, base_dir)?
+    let scene = sang.scene.check.scene_check(doc, base_dir)
+    let cine = if doc.format >= 2u64 {
+        sang.scene.cine.check.cine_check(doc, base_dir)
+    } else {
+        sang.scene.cine.check.CineCheckReport { findings: [], errors: 0u64, warnings: 0u64, duration: 0.0f32, tracks: 0u64, keys: 0u64 }
+    }
+    McpValidation {
+        format: doc.format,
+        scene_errors: scene.errors,
+        scene_warnings: scene.warnings,
+        cine_errors: cine.errors,
+        cine_warnings: cine.warnings,
+        duration: cine.duration,
+        tracks: cine.tracks,
+        keys: cine.keys,
+        scene_findings_json: mcp_diagnostics_json(scene.findings),
+        cine_findings_json: mcp_diagnostics_json(cine.findings),
+    }
+}
+
+fn mcp_validation_ok(validation: McpValidation) -> bool {
+    validation.scene_errors == 0u64 && validation.cine_errors == 0u64
+}
+
+fn mcp_write_validation(mut writer: std.json.Writer, validation: McpValidation) {
+    writer.field_u64("format", validation.format)
+    writer.field_u64("scene_errors", validation.scene_errors)
+    writer.field_u64("scene_warnings", validation.scene_warnings)
+    writer.field_u64("cine_errors", validation.cine_errors)
+    writer.field_u64("cine_warnings", validation.cine_warnings)
+    writer.field_f32("duration", validation.duration)
+    writer.field_u64("tracks", validation.tracks)
+    writer.field_u64("keys", validation.keys)
+    writer.field_raw("scene_findings", validation.scene_findings_json) ?? ()
+    writer.field_raw("cine_findings", validation.cine_findings_json) ?? ()
+}
+
+fn mcp_base_dir(absolute: str) -> str {
+    std.path.parent(absolute) ?? ""
+}
+
+fn mcp_arguments(arguments: std.json.Value, allowed: [str]) -> () fails { McpError } {
+    mcp_object(arguments, "arguments")?
+    mcp_check_keys(arguments, allowed, "arguments")?
+}
+
+fn mcp_path_argument(arguments: std.json.Value) -> str fails { McpError } {
+    mcp_required_string(arguments, "path")?
+}
+
+fn mcp_base_hash_argument(arguments: std.json.Value) -> str fails { McpError } {
+    let value = mcp_required(arguments, "base_hash")?
+    mcp_require_hash(value, "base_hash")?
+}
+
+pub fn mcp_scene_read(root: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+    mcp_arguments(arguments, ["path"])?
+    let relative = mcp_path_argument(arguments)?
+    let loaded = mcp_load_scene(root, relative)?
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("path", loaded.path.relative)
+    writer.field_str("base_hash", loaded.file.hash)
+    writer.field_u64("bytes", loaded.file.byte_len)
+    writer.field_str("scene", loaded.file.text)
+    writer.end_object()
+    McpToolOutcome { structured_json: writer.finish() }
+}
+
+pub fn mcp_scene_check(root: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+    mcp_arguments(arguments, ["path"])?
+    let relative = mcp_path_argument(arguments)?
+    let loaded = mcp_load_scene(root, relative)?
+    let doc = mcp_parse_scene(loaded.file.text, "Scene parse")?
+    let validation = mcp_validate(doc, root, loaded.path.absolute)?
+    let ok = mcp_validation_ok(validation)
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("path", loaded.path.relative)
+    writer.field_str("base_hash", loaded.file.hash)
+    writer.field_bool("ok", ok)
+    mcp_write_validation(mut writer, validation)
+    writer.end_object()
+    McpToolOutcome { structured_json: writer.finish() }
+}
+
+fn mcp_apply_operations(doc: sang.scene.SceneDoc, operations: McpOperations) -> sang.scene.SceneDoc fails { McpError } {
+    let applied = sang.scene.ops.scene_apply_batch(doc, operations.ops)
+    match move applied {
+        .Ok(next) => next,
+        .Err(e) => fail .Tool {
+            kind: "edit_refused",
+            message: "Scene operation refused at ${e.file}:${e.line}:${e.col} (${e.kind}): ${e.message} (fix: ${e.remedy})",
+        },
+    }
+}
+
+fn mcp_check_base(loaded: McpLoadedScene, base_hash: str) -> sang.scene.SceneDoc fails { McpError } {
+    if loaded.file.hash != base_hash {
+        fail .Tool {
+            kind: "stale_base",
+            message: "Base hash mismatch for '${loaded.path.relative}': expected ${base_hash}, found ${loaded.file.hash}; read the scene and create a new proposal",
+        }
+    }
+    mcp_parse_scene(loaded.file.text, "Scene parse")?
+}
+
+pub fn mcp_scene_propose(root: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+    mcp_arguments(arguments, ["path", "base_hash", "operations"])?
+    let relative = mcp_path_argument(arguments)?
+    let base_hash = mcp_base_hash_argument(arguments)?
+    let operations = mcp_parse_operations(arguments)?
+    let loaded = mcp_load_scene(root, relative)?
+    let doc = mcp_check_base(loaded, base_hash)?
+    let next = mcp_apply_operations(doc, operations)?
+    let candidate = sang.scene.scene_write(next)
+    let candidate_hash = mcp_text_hash(candidate)
+    let proposal_id = mcp_proposal_id(loaded.path.absolute, base_hash, candidate_hash)
+    let validation = mcp_validate(next, root, loaded.path.absolute)?
+    let valid = mcp_validation_ok(validation)
+    let canonical_base = sang.scene.scene_write(doc)
+    let changed = canonical_base != candidate
+    let canonicalized = loaded.file.text != canonical_base
+
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("path", loaded.path.relative)
+    writer.field_str("proposal_id", proposal_id)
+    writer.field_str("base_hash", base_hash)
+    writer.field_str("candidate_hash", candidate_hash)
+    writer.field_str("candidate", candidate)
+    writer.field_bool("changed", changed)
+    writer.field_bool("canonicalized", canonicalized)
+    writer.field_bool("valid", valid)
+    writer.field_bool("written", false)
+    writer.key("diff")
+    writer.begin_object()
+    writer.field_str("type", "sang-scene-operations-v1")
+    writer.field_raw("operations", operations.json) ?? ()
+    writer.end_object()
+    mcp_write_validation(mut writer, validation)
+    writer.end_object()
+    McpToolOutcome { structured_json: writer.finish() }
+}
+
+fn mcp_write_candidate(absolute: str, candidate: str) -> () needs { std.sys.Fs } fails { McpError } {
+    let bytes = std.bytes.of_str(candidate)
+    let written: Result<(), McpError> = try {
+        std.sys.Fs.write_atomic(absolute, bytes.view_of())?
+        Result.Ok { value: () }
+    } catch {
+        std.sys.IoError { .. } => Result.Err { error: mcp_io("write scene atomically", absolute) },
+    }
+    match move written {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+struct McpApplyRequest {
+    relative: str
+    proposal_id: str
+    base_hash: str
+}
+
+fn mcp_apply_inner(root: str, request: McpApplyRequest, operations: McpOperations) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+    let loaded = mcp_load_scene(root, request.relative)?
+    let doc = mcp_check_base(loaded, request.base_hash)?
+    let next = mcp_apply_operations(doc, operations)?
+    let candidate = sang.scene.scene_write(next)
+    let candidate_hash = mcp_text_hash(candidate)
+    let expected_proposal = mcp_proposal_id(loaded.path.absolute, request.base_hash, candidate_hash)
+    if expected_proposal != request.proposal_id {
+        fail .Tool {
+            kind: "proposal_mismatch",
+            message: "Proposal id does not match this path, base hash and operation batch; request a new proposal",
+        }
+    }
+    let validation = mcp_validate(next, root, loaded.path.absolute)?
+    if !mcp_validation_ok(validation) {
+        fail .Tool {
+            kind: "invalid_candidate",
+            message: "Candidate has ${validation.scene_errors} scene error(s) and ${validation.cine_errors} cinematic error(s); apply refused",
+        }
+    }
+    let canonical_base = sang.scene.scene_write(doc)
+    let changed = canonical_base != candidate
+    let canonicalized = loaded.file.text != canonical_base
+    let write_needed = loaded.file.text != candidate
+    let written = false
+    if write_needed {
+        mcp_write_candidate(loaded.path.absolute, candidate)?
+        written = true
+    }
+    let verified_file = mcp_load_scene(root, request.relative)?
+    if verified_file.file.hash != candidate_hash {
+        fail .Tool {
+            kind: "write_verification_failed",
+            message: "Post-write verification failed for '${request.relative}'; the atomic replace may have completed, so inspect the file before retrying",
+        }
+    }
+
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("path", loaded.path.relative)
+    writer.field_str("proposal_id", request.proposal_id)
+    writer.field_str("base_hash", request.base_hash)
+    writer.field_str("candidate_hash", candidate_hash)
+    writer.field_bool("changed", changed)
+    writer.field_bool("canonicalized", canonicalized)
+    writer.field_bool("written", written)
+    writer.field_bool("verified", true)
+    mcp_write_validation(mut writer, validation)
+    writer.end_object()
+    McpToolOutcome { structured_json: writer.finish() }
+}
+
+fn mcp_apply_with_lock(root: str, request: McpApplyRequest, operations: McpOperations) -> Result<McpToolOutcome, McpError> needs { std.sys.Fs } {
+    let path_result: Result<McpPath, McpError> = try {
+        Result.Ok { value: mcp_resolve_scene_path(root, request.relative)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let path = match move path_result {
+        .Ok(path) => path,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let lock_path = path.absolute.clone()
+    lock_path.push(".sang-mcp.lock")
+    let lock_result: Result<std.sys.Fs.Lock, McpError> = try { Result.Ok { value: std.sys.Fs.lock_path(lock_path)? } } catch {
+        std.sys.IoError { .. } => Result.Err { error: mcp_io("lock scene", lock_path) },
+    }
+    let lock = match move lock_result {
+        .Ok(lock) => lock,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let outcome: Result<McpToolOutcome, McpError> = try {
+        Result.Ok { value: mcp_apply_inner(root, request, operations)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    std.sys.Fs.Lock.release(move lock)
+    outcome
+}
+
+pub fn mcp_scene_apply(root: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+    mcp_arguments(arguments, ["path", "proposal_id", "base_hash", "operations", "confirm"])?
+    let relative = mcp_path_argument(arguments)?
+    let base_hash = mcp_base_hash_argument(arguments)?
+    let proposal_value = mcp_required(arguments, "proposal_id")?
+    let proposal_id = mcp_require_hash(proposal_value, "proposal_id")?
+    let confirm_value = mcp_required(arguments, "confirm")?
+    let confirm = mcp_bool(confirm_value, "confirm")?
+    if !confirm {
+        fail .Tool { kind: "confirmation_required", message: "Apply requires explicit confirm: true after human review of the proposal" }
+    }
+    let operations = mcp_parse_operations(arguments)?
+    let request = McpApplyRequest { relative: relative, proposal_id: proposal_id, base_hash: base_hash }
+    let outcome = mcp_apply_with_lock(root, request, operations)
+    match move outcome {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn mcp_call_tool(root: str, name: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+    if name == "scene.read" { return mcp_scene_read(root, arguments)? }
+    if name == "scene.check" { return mcp_scene_check(root, arguments)? }
+    if name == "scene.propose" { return mcp_scene_propose(root, arguments)? }
+    if name == "scene.apply" { return mcp_scene_apply(root, arguments)? }
+    fail .Protocol { code: -32602i64, message: "Unknown tool: ${name}", data_json: "" }
+}

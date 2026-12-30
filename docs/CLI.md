@@ -45,8 +45,9 @@ sang cine record <scene> --out <dir> --duration <d> [--fps 60] [--start 0] [--wi
 ```
 
 Every command accepts `--json`; `--help` / `-h` prints usage. `sang help
---json` lists commands, flags, JSON fields and exit codes (there is no MCP
-server).
+--json` lists commands, flags, JSON fields and exit codes. The CLI itself is
+not an MCP server; the separate `sang_mcp` package provides that stdio
+boundary (see `docs/api/mcp.md`).
 
 ### `sang new`
 
@@ -148,7 +149,7 @@ their JSON fields are `scene`, `op`, `id`, `resolved`, `state`,
 - `scene render` renders a scene headlessly to PNG through the public SANG
   GPU path (materials, ground and puddles, shapes, environment cards,
   camera, lights, halos, static instances), no window. It shares the single
-  render path (`sang.scene_render_*`) with `examples/street`. Default size
+  render path (`sang.scene.render.scene_render_*`) with `examples/street`. Default size
   1280x720; `--camera <id>` selects one when several exist. JSON reports
   `png`, `camera`, `projection`, `instances`, `lights`, `halos`, `shapes`,
   `draws`, `triangles`.

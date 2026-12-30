@@ -1,0 +1,119 @@
+namespace sang.env.procgen
+
+// ============================================================================
+// sang::procgen_surface - deterministic generation of ground and building
+// detail: a triangle batcher bucketed by material, and a street grid with the
+// few queries needed to lay detail out according to the place.
+//
+// Everything is pure (no service, no global state, no clock): the same inputs
+// give the same f32 bits and the same buffers. The batcher output is a regular
+// GlbStaticScene, ready for gpu_model_build_static: one upload per area, one
+// instance per frame.
+//
+// Conventions: Y is up, the ground is XZ, quads are wound counter-clockwise
+// seen from their front face, and yaw follows model_matrix (local +Z turns
+// toward +X for a positive yaw).
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Street grid
+// ---------------------------------------------------------------------------
+
+/// Sides of a cell, as bits of proc_grid_wall_mask.
+pub const PROC_SIDE_NEG_Z: u32 = 1u32
+pub const PROC_SIDE_POS_X: u32 = 2u32
+pub const PROC_SIDE_POS_Z: u32 = 4u32
+pub const PROC_SIDE_NEG_X: u32 = 8u32
+
+/// Rectangular grid of square cells, each open (walkable) or solid (built).
+/// Cells outside the grid count as solid.
+pub struct ProcGrid {
+    pub cols: u32 = 0u32
+    pub rows: u32 = 0u32
+    pub cell: f32 = 1.0f32
+    pub min_x: f32 = 0.0f32
+    pub min_z: f32 = 0.0f32
+    pub open: Vec<bool> = []
+}
+
+/// A fully solid grid whose cell (0, 0) starts at (min_x, min_z).
+pub fn proc_grid_new(cols: u32, rows: u32, cell: f32, min_x: f32, min_z: f32) -> ProcGrid {
+    let open: Vec<bool> = []
+    for _ in 0u64..(cols.to_u64() * rows.to_u64()) { open.push(false) }
+    ProcGrid { cols: cols, rows: rows, cell: cell, min_x: min_x, min_z: min_z, open: open }
+}
+
+pub fn proc_grid_is_open(g: ProcGrid, col: i64, row: i64) -> bool {
+    if col < 0i64 || row < 0i64 || col >= g.cols.to_i64() || row >= g.rows.to_i64() { return false }
+    g.open[row.to_u64() * g.cols.to_u64() + col.to_u64()]
+}
+
+/// Opens the cell containing (x, z); points outside the grid are ignored.
+pub fn proc_grid_open_at(mut g: ProcGrid, x: f32, z: f32) {
+    let col = std.f32.floor((x - g.min_x) / g.cell).to_i64()
+    let row = std.f32.floor((z - g.min_z) / g.cell).to_i64()
+    if col < 0i64 || row < 0i64 || col >= g.cols.to_i64() || row >= g.rows.to_i64() { return }
+    let i = row.to_u64() * g.cols.to_u64() + col.to_u64()
+    g.open[i] = true
+}
+
+pub fn proc_grid_center(g: ProcGrid, col: i64, row: i64) -> math.Vec3 {
+    math.Vec3 {
+        x: g.min_x + (col.to_f32() + 0.5f32) * g.cell,
+        y: 0.0f32,
+        z: g.min_z + (row.to_f32() + 0.5f32) * g.cell,
+    }
+}
+
+/// Sides of a cell that touch a solid cell.
+pub fn proc_grid_wall_mask(g: ProcGrid, col: i64, row: i64) -> u32 {
+    let mask = 0u32
+    if !proc_grid_is_open(g, col, row - 1i64) { mask = mask | PROC_SIDE_NEG_Z }
+    if !proc_grid_is_open(g, col + 1i64, row) { mask = mask | PROC_SIDE_POS_X }
+    if !proc_grid_is_open(g, col, row + 1i64) { mask = mask | PROC_SIDE_POS_Z }
+    if !proc_grid_is_open(g, col - 1i64, row) { mask = mask | PROC_SIDE_NEG_X }
+    mask
+}
+
+/// Number of open cells in the straight run through (col, row), along X or Z;
+/// 0 for a solid cell. Long runs are streets, short ones courts or alcoves.
+pub fn proc_grid_run(g: ProcGrid, col: i64, row: i64, along_x: bool) -> u32 {
+    if !proc_grid_is_open(g, col, row) { return 0u32 }
+    let dc = if along_x { 1i64 } else { 0i64 }
+    let dr = if along_x { 0i64 } else { 1i64 }
+    let n = 1u32
+    let k = 1i64
+    while proc_grid_is_open(g, col + dc * k, row + dr * k) { n += 1u32; k += 1i64 }
+    k = 1i64
+    while proc_grid_is_open(g, col - dc * k, row - dr * k) { n += 1u32; k += 1i64 }
+    n
+}
+
+/// One variant in [0, count) per cell, row-major, such that two cells touching
+/// by a side or a corner never share it (guaranteed for count >= 5).
+pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cols = g.cols.to_i64()
+    let rows = g.rows.to_i64()
+    let n = if count == 0u32 { 1u32 } else { count }
+    for r in 0i64..rows {
+        for c in 0i64..cols {
+            let start = (sang.core.base.proc_hash4(seed, c.to_u64(), r.to_u64(), 77u64) % n.to_u64()).to_u32()
+            let pick = start
+            for step in 0u32..n {
+                let v = (start + step) % n
+                let taken = false
+                if c > 0i64 && out[(r * cols + c - 1i64).to_u64()] == v { taken = true }
+                if r > 0i64 {
+                    let above = (r - 1i64) * cols + c
+                    if out[above.to_u64()] == v { taken = true }
+                    if c > 0i64 && out[(above - 1i64).to_u64()] == v { taken = true }
+                    if c + 1i64 < cols && out[(above + 1i64).to_u64()] == v { taken = true }
+                }
+                if !taken { pick = v; break }
+            }
+            out.push(pick)
+        }
+    }
+    out
+}

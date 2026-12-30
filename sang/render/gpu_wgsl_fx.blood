@@ -1,0 +1,491 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_wgsl_fx — shaders of the transparent effects.
+//
+// Each constant is a chunk; `gpu_shader` (gpu_host.blood) joins chunks into a
+// module. WGSL does not care about the order of declarations.
+// ============================================================================
+
+/// R9 — WGSL: procedural particles (7 shapes), ribbons, ground decals (5 shapes), fallback silhouette; depth test without write + soft fade via depth G-buffer, additive/premultiplied modes via separate pipelines.
+const WGSL_FX: str = r"
+struct FxSprite {
+    pos: vec4<f32>,   // xyz world position, w seed
+    size: vec4<f32>,  // x half_w, y half_h, z rotation, w shape
+    color: vec4<f32>, // rgb HDR, w alpha
+    dir: vec4<f32>,   // xyz direction, w orientation (0 billboard,1 ground,2 dir)
+};
+struct FxRibbonSeg {
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    alpha_seed: vec4<f32>,
+    color: vec4<f32>,
+};
+struct FxDecal {
+    pos_seed: vec4<f32>,
+    size: vec4<f32>,   // half_w, half_h, rotation, shape
+    color: vec4<f32>,  // rgb, alpha
+    params: vec4<f32>, // fill, reveal
+};
+struct FxFrame {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    view_dir: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+    sil_pos: vec4<f32>,
+    sil_params: vec4<f32>,
+    sil_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> fx: FxFrame;
+@group(0) @binding(1) var scene_depth: texture_depth_2d;
+@group(0) @binding(8) var scene_g0: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> sprites_a: array<FxSprite>;
+@group(0) @binding(3) var<storage, read> sprites_p: array<FxSprite>;
+@group(0) @binding(4) var<storage, read> ribbons_a: array<FxRibbonSeg>;
+@group(0) @binding(5) var<storage, read> ribbons_p: array<FxRibbonSeg>;
+@group(0) @binding(6) var<storage, read> decals_a: array<FxDecal>;
+@group(0) @binding(7) var<storage, read> decals_p: array<FxDecal>;
+const FX_QUAD = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+fn fx_norm(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    if (l > 0.0) { return v / l; }
+    return vec3<f32>(0.0, 0.0, 0.0);
+}
+fn fx_sat(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+fn fx_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0;
+    if (abs(d) <= 0.000001) {
+        if (x >= e1) { return 1.0; }
+        return 0.0;
+    }
+    let t = fx_sat((x - e0) / d);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn fx_mixf(a: f32, b: f32, t: f32) -> f32 { return a + (b - a) * t; }
+fn fx_hash2(px: f32, py: f32) -> f32 {
+    let qx = fract(px * 0.1031);
+    let qy = fract(py * 0.1030);
+    return fract((qx + qy * 0.37) * (qx * 0.71 + qy) * 57.31);
+}
+fn fx_noise2(px: f32, py: f32) -> f32 {
+    let ix = floor(px);
+    let iy = floor(py);
+    let fxv = px - ix;
+    let fyv = py - iy;
+    let ux = fxv * fxv * (3.0 - 2.0 * fxv);
+    let uy = fyv * fyv * (3.0 - 2.0 * fyv);
+    let a = fx_hash2(ix, iy);
+    let b = fx_hash2(ix + 1.0, iy);
+    let c = fx_hash2(ix, iy + 1.0);
+    let d = fx_hash2(ix + 1.0, iy + 1.0);
+    return fx_mixf(fx_mixf(a, b, ux), fx_mixf(c, d, ux), uy);
+}
+fn fx_noise1(px: f32, salt: f32) -> f32 {
+    let ix = floor(px);
+    let t = px - ix;
+    let u = t * t * (3.0 - 2.0 * t);
+    let a = fx_hash2(ix, salt);
+    let b = fx_hash2(ix + 1.0, salt);
+    return fx_mixf(a, b, u);
+}
+fn fx_fbm2(px: f32, py: f32) -> f32 {
+    let n0 = fx_noise2(px, py);
+    let n1 = fx_noise2(px * 2.03 + 11.3, py * 2.03 + 5.7);
+    return 0.65 * n0 + 0.35 * n1;
+}
+fn fx_shape_alpha(shape: u32, u: f32, v: f32, seed: f32) -> f32 {
+    if (shape == 0u) {
+        let r = sqrt(u * u + v * v);
+        if (r >= 1.0) { return 0.0; }
+        let t = 1.0 - r;
+        return t * t;
+    }
+    if (shape == 1u) {
+        let ax = fx_sat(1.0 - abs(u));
+        let ay = fx_sat(1.0 - abs(v));
+        let c2 = ax * ax;
+        let fade = ay * ay * (3.0 - 2.0 * ay);
+        return c2 * c2 * fade;
+    }
+    if (shape == 2u) {
+        let r = sqrt(u * u + v * v);
+        if (r <= 0.55) { return 0.0; }
+        if (r >= 0.95) { return 0.0; }
+        let inner = fx_smoothstep(0.55, 0.72, r);
+        let outer = 1.0 - fx_smoothstep(0.78, 0.95, r);
+        return inner * outer;
+    }
+    if (shape == 3u) {
+        let r = sqrt(u * u + v * v);
+        if (r >= 1.0) { return 0.0; }
+        let rad = 1.0 - r;
+        let n = fx_fbm2(u * 2.3 + seed * 1.37 + 5.0, v * 2.3 - seed * 0.91 + 2.0);
+        return rad * rad * fx_smoothstep(0.25, 0.80, n);
+    }
+    if (shape == 4u) {
+        let t = fx_sat((v + 1.0) * 0.5);
+        let w = fx_mixf(0.85, 0.18, t);
+        let fl = fx_noise1(v * 2.5 + seed * 1.7 + 3.0, seed * 0.7);
+        let nx = u + (fl - 0.5) * 0.35 * t;
+        let dx = abs(nx) / max(w, 0.001);
+        let side = 1.0 - fx_smoothstep(0.45, 1.0, dx);
+        let body = 1.0 - fx_smoothstep(0.72, 1.0, t);
+        let bottom = fx_smoothstep(0.0, 0.06, t);
+        let base = side * body * bottom;
+        if (base <= 0.0001) { return 0.0; }
+        let n = fx_fbm2(u * 2.5 + seed * 0.9, v * 2.2 + seed * 1.3);
+        let nz = fx_smoothstep(0.2, 0.8, n);
+        return base * (0.55 + 0.45 * nz);
+    }
+    if (shape == 5u) {
+        if (abs(u) > 0.875) { return 0.0; }
+        let j = (fx_noise1(v * 2.4 + seed * 3.1 + 1.0, seed * 1.9) - 0.5) * 0.65;
+        let off = abs(u - j);
+        let core = 1.0 - fx_smoothstep(0.0, 0.16, off);
+        let glow = 1.0 - fx_smoothstep(0.0, 0.55, off);
+        let ends = 1.0 - fx_smoothstep(0.82, 1.0, abs(v));
+        let base = (core + 0.25 * glow) * ends;
+        if (base <= 0.00001) { return 0.0; }
+        let n = 0.65 + 0.35 * fx_noise1(v * 5.0 + seed * 2.0, 3.7);
+        return fx_sat(base * n);
+    }
+    if (shape == 6u) {
+        let r = sqrt(u * u + v * v);
+        let au = abs(u);
+        let av = abs(v);
+        let bar_h = exp(-au * 14.0) * (1.0 - fx_smoothstep(0.7, 1.0, av));
+        let bar_v = exp(-av * 14.0) * (1.0 - fx_smoothstep(0.7, 1.0, au));
+        let core = exp(-r * 7.0);
+        return fx_sat(bar_h + bar_v + core * 0.6);
+    }
+    return 0.0;
+}
+fn fx_decal_alpha(shape: u32, u: f32, v: f32, fill: f32, seed: f32) -> f32 {
+    let r = sqrt(u * u + v * v);
+    let fr = fx_sat(fill);
+    if (shape == 0u) {
+        let edge = 1.0 - fx_smoothstep(0.92, 1.0, r);
+        let rev = 1.0 - fx_smoothstep(fr - 0.03, fr, r);
+        return edge * rev;
+    }
+    if (shape == 1u) {
+        let band = fx_smoothstep(0.90, 0.95, r) * (1.0 - fx_smoothstep(0.985, 1.0, r));
+        var rev = 1.0;
+        if (fr < 0.999) {
+            let ang = atan2(v, u);
+            let a01 = ang / 6.2831853 + 0.5;
+            rev = 1.0 - fx_smoothstep(fr - 0.02, fr, a01);
+        }
+        return band * rev;
+    }
+    if (shape == 2u) {
+        let t = fx_sat((u + 1.0) * 0.5);
+        let vv = abs(v);
+        let edge_side = fx_smoothstep(0.0, 0.08, t - vv);
+        let rev = 1.0 - fx_smoothstep(fr - 0.04, fr, t);
+        let far_edge = 1.0 - fx_smoothstep(0.94, 1.0, t);
+        let apex_fade = fx_smoothstep(0.0, 0.04, t);
+        return edge_side * rev * far_edge * apex_fade;
+    }
+    if (shape == 3u) {
+        let t = fx_sat((u + 1.0) * 0.5);
+        let edge_v = 1.0 - fx_smoothstep(0.78, 1.0, abs(v));
+        let rev = 1.0 - fx_smoothstep(fr - 0.03, fr, t);
+        let edge_u = 1.0 - fx_smoothstep(0.94, 1.0, t);
+        return edge_v * rev * edge_u;
+    }
+    if (shape == 4u) {
+        let n1 = fx_fbm2(u * 2.6 + seed * 1.3, v * 2.6 - seed * 0.7);
+        let rad = 0.75 + 0.2 * n1;
+        let shape_a = 1.0 - fx_smoothstep(rad * 0.72, rad, r);
+        let grow = 1.0 - fx_smoothstep(fr - 0.04, fr, r);
+        let dens = 0.55 + 0.45 * fx_smoothstep(0.25, 0.75, n1);
+        return shape_a * grow * dens;
+    }
+    return 0.0;
+}
+fn fx_silhouette_alpha(u: f32, v: f32) -> f32 {
+    let r = sqrt(u * u + v * v);
+    return fx_smoothstep(0.78, 0.86, r) * (1.0 - fx_smoothstep(0.94, 1.0, r));
+}
+fn fx_to_view(pos: vec3<f32>) -> vec3<f32> {
+    if (fx.view_dir.w > 0.5) { return fx_norm(fx.view_dir.xyz); }
+    return fx_norm(fx.eye.xyz - pos);
+}
+fn fx_lin_depth(z: f32) -> f32 {
+    let n = fx.params.x;
+    let f = fx.params.y;
+    if (fx.view_dir.w > 0.5) { return n + z * (f - n); }
+    let den = f - z * (f - n);
+    return (n * f) / max(den, 0.000001);
+}
+fn fx_scene_z(coord: vec2<i32>) -> f32 {
+    return textureLoad(scene_depth, coord, 0);
+}
+fn fx_soft_fade(zf: f32, zs: f32) -> f32 {
+    let n = fx.params.x;
+    let f = fx.params.y;
+    let soft = max(fx.params.z, 0.0001);
+    if (fx.view_dir.w > 0.5) {
+        return clamp((zs - zf) * (f - n) / soft, 0.0, 1.0);
+    }
+    let df = f - zf * (f - n);
+    let ds = f - zs * (f - n);
+    let den = max(df * ds * soft, 0.000001);
+    return clamp((n * f * (df - ds)) / den, 0.0, 1.0);
+}
+// ---- sprites ----
+struct SpriteOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) seed: f32,
+    @location(3) @interpolate(flat) shape: f32,
+};
+struct SpriteIn {
+    @builtin(position) fc: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) seed: f32,
+    @location(3) @interpolate(flat) shape: f32,
+};
+fn sprite_vertex(s: FxSprite, vi: u32) -> SpriteOut {
+    let q = FX_QUAD[vi];
+    let pos = s.pos.xyz;
+    let hw = s.size.x;
+    let hh = s.size.y;
+    let rot = s.size.z;
+    let orient = u32(s.dir.w + 0.5);
+    var world = pos;
+    if (orient == 1u) {
+        let cr = cos(rot);
+        let sr = sin(rot);
+        let right = vec3<f32>(cr, 0.0, -sr);
+        let fwd = vec3<f32>(sr, 0.0, cr);
+        world = pos + right * (q.x * hw) + fwd * (q.y * hh);
+    } else if (orient == 2u) {
+        let axis = fx_norm(s.dir.xyz);
+        let tv = fx_to_view(pos);
+        var side = cross(axis, tv);
+        if (dot(side, side) < 0.0001) { side = cross(axis, vec3<f32>(0.0, 1.0, 0.0)); }
+        if (dot(side, side) < 0.0001) { side = cross(axis, vec3<f32>(1.0, 0.0, 0.0)); }
+        side = fx_norm(side);
+        world = pos + side * (q.x * hw) + axis * (q.y * hh);
+    } else {
+        let view = fx_to_view(pos);
+        let basis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(view.y) > 0.99);
+        let right = fx_norm(cross(basis, view));
+        let up = cross(view, right);
+        let cr = cos(rot);
+        let sr = sin(rot);
+        let r2 = right * cr + up * sr;
+        let u2 = up * cr - right * sr;
+        world = pos + r2 * (q.x * hw) + u2 * (q.y * hh);
+    }
+    var out: SpriteOut;
+    out.clip = fx.view_proj * vec4<f32>(world, 1.0);
+    out.uv = q;
+    out.color = s.color;
+    out.seed = s.pos.w;
+    out.shape = s.size.w;
+    return out;
+}
+@vertex
+fn vs_sprite_add(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SpriteOut {
+    return sprite_vertex(sprites_a[ii], vi);
+}
+@vertex
+fn vs_sprite_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SpriteOut {
+    return sprite_vertex(sprites_p[ii], vi);
+}
+@fragment
+fn fs_sprite(in: SpriteIn) -> @location(0) vec4<f32> {
+    let shape = u32(in.shape + 0.5);
+    let base = fx_shape_alpha(shape, in.uv.x, in.uv.y, in.seed) * in.color.a;
+    if (base <= 0.0001) { discard; }
+    let coord = vec2<i32>(i32(in.fc.x), i32(in.fc.y));
+    let scene_z = fx_scene_z(coord);
+    if (in.fc.z > scene_z) { discard; }
+    let fade = fx_soft_fade(in.fc.z, scene_z);
+    let a = base * fade;
+    if (a <= 0.0001) { discard; }
+    return vec4<f32>(in.color.rgb * a, a);
+}
+// ---- ribbons ----
+struct RibbonOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) seed: f32,
+    @location(3) alpha: f32,
+};
+struct RibbonIn {
+    @builtin(position) fc: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) seed: f32,
+    @location(3) alpha: f32,
+};
+fn ribbon_vertex(seg: FxRibbonSeg, vi: u32) -> RibbonOut {
+    let q = FX_QUAD[vi];
+    let t = clamp(q.y * 0.5 + 0.5, 0.0, 1.0);
+    let p = mix(seg.p0.xyz, seg.p1.xyz, t);
+    let wdt = mix(seg.p0.w, seg.p1.w, t);
+    let tangent = fx_norm(seg.p1.xyz - seg.p0.xyz);
+    let tv = fx_to_view(p);
+    var side = cross(tangent, tv);
+    if (dot(side, side) < 0.0001) { side = cross(tangent, vec3<f32>(0.0, 1.0, 0.0)); }
+    if (dot(side, side) < 0.0001) { side = cross(tangent, vec3<f32>(1.0, 0.0, 0.0)); }
+    side = fx_norm(side);
+    let world = p + side * (q.x * wdt * 0.5);
+    var out: RibbonOut;
+    out.clip = fx.view_proj * vec4<f32>(world, 1.0);
+    out.uv = vec2<f32>(q.x, t);
+    out.color = seg.color;
+    out.seed = seg.alpha_seed.z;
+    out.alpha = mix(seg.alpha_seed.x, seg.alpha_seed.y, t);
+    return out;
+}
+@vertex
+fn vs_ribbon_add(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> RibbonOut {
+    return ribbon_vertex(ribbons_a[ii], vi);
+}
+@vertex
+fn vs_ribbon_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> RibbonOut {
+    return ribbon_vertex(ribbons_p[ii], vi);
+}
+@fragment
+fn fs_ribbon(in: RibbonIn) -> @location(0) vec4<f32> {
+    let across = abs(in.uv.x);
+    let edge = 1.0 - fx_smoothstep(0.35, 1.0, across);
+    if (edge <= 0.0001) { discard; }
+    let core = 1.0 - fx_smoothstep(0.0, 0.5, across);
+    let n = 0.8 + 0.2 * fx_noise2(in.uv.y * 12.0 + in.seed * 7.0, in.seed * 3.0 + in.uv.x * 1.5);
+    let base = edge * (0.65 + 0.35 * core) * n * in.alpha;
+    if (base <= 0.0001) { discard; }
+    let coord = vec2<i32>(i32(in.fc.x), i32(in.fc.y));
+    let scene_z = fx_scene_z(coord);
+    if (in.fc.z > scene_z) { discard; }
+    let fade = fx_soft_fade(in.fc.z, scene_z);
+    let a = base * fade;
+    if (a <= 0.0001) { discard; }
+    return vec4<f32>(in.color.rgb * a, a);
+}
+// ---- decals ----
+struct DecalOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) seed: f32,
+    @location(3) shape: f32,
+    @location(4) fill: f32,
+    @location(5) @interpolate(flat) reveal: f32,
+};
+struct DecalIn {
+    @builtin(position) fc: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) seed: f32,
+    @location(3) shape: f32,
+    @location(4) fill: f32,
+    @location(5) @interpolate(flat) reveal: f32,
+};
+fn decal_vertex(d: FxDecal, vi: u32) -> DecalOut {
+    let q = FX_QUAD[vi];
+    let rot = d.size.z;
+    let cr = cos(rot);
+    let sr = sin(rot);
+    let right = vec3<f32>(cr, 0.0, -sr);
+    let fwd = vec3<f32>(sr, 0.0, cr);
+    let off = right * (q.x * d.size.x) + fwd * (q.y * d.size.y);
+    let slope_y = d.params.z * off.x + d.params.w * off.z;
+    let world = d.pos_seed.xyz + off + vec3<f32>(0.0, slope_y + fx.params.w, 0.0);
+    var out: DecalOut;
+    out.clip = fx.view_proj * vec4<f32>(world, 1.0);
+    out.uv = q;
+    out.color = d.color;
+    out.seed = d.pos_seed.w;
+    out.shape = d.size.w;
+    out.fill = d.params.x;
+    out.reveal = d.params.y * fx.params2.z;
+    return out;
+}
+@vertex
+fn vs_decal_add(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> DecalOut {
+    return decal_vertex(decals_a[ii], vi);
+}
+@vertex
+fn vs_decal_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> DecalOut {
+    return decal_vertex(decals_p[ii], vi);
+}
+@fragment
+fn fs_decal(in: DecalIn) -> @location(0) vec4<f32> {
+    let shape = u32(in.shape + 0.5);
+    let a = fx_decal_alpha(shape, in.uv.x, in.uv.y, in.fill, in.seed) * in.color.a;
+    if (a <= 0.0001) { discard; }
+    let coord = vec2<i32>(i32(in.fc.x), i32(in.fc.y));
+    let scene_z = fx_scene_z(coord);
+    if (scene_z >= 0.99999) { discard; }
+    let fl = fx_lin_depth(in.fc.z);
+    let sl = fx_lin_depth(scene_z);
+    if (fl > sl + max(fx.params.w, 0.0001)) {
+        // Hidden: only a flagged decal shows, only through fixed scenery (g0.w
+        // = 2/3), as an even tint. A character hides it whatever its size.
+        if (in.reveal < 0.5 || textureLoad(scene_g0, coord, 0).w < 0.5) { discard; }
+        let dim = a * 0.5;
+        return vec4<f32>(in.color.rgb * dim, dim);
+    }
+    return vec4<f32>(in.color.rgb * a, a);
+}
+// ---- fallback silhouette ----
+struct SilOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+struct SilIn {
+    @builtin(position) fc: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs_silhouette(@builtin(vertex_index) vi: u32) -> SilOut {
+    let q = FX_QUAD[vi];
+    let pos = fx.sil_pos.xyz;
+    let view = fx_to_view(pos);
+    let basis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(view.y) > 0.99);
+    let right = fx_norm(cross(basis, view));
+    let up = cross(view, right);
+    let world = pos + right * (q.x * fx.sil_pos.w) + up * (q.y * fx.sil_params.x);
+    var out: SilOut;
+    out.clip = fx.view_proj * vec4<f32>(world, 1.0);
+    out.uv = q;
+    return out;
+}
+@fragment
+fn fs_silhouette(in: SilIn) -> @location(0) vec4<f32> {
+    if (fx.sil_params.z < 0.5) { discard; }
+    let cclip = fx.view_proj * vec4<f32>(fx.sil_pos.xyz, 1.0);
+    if (cclip.w <= 0.00001) { discard; }
+    let cndc = cclip.xyz / cclip.w;
+    let dims = vec2<f32>(fx.params2.x, fx.params2.y);
+    let cuv = vec2<f32>(cndc.x * 0.5 + 0.5, 0.5 - cndc.y * 0.5);
+    let sdims = vec2<i32>(textureDimensions(scene_depth));
+    let cc = clamp(vec2<i32>(floor(cuv * dims)), vec2<i32>(0, 0), sdims - vec2<i32>(1, 1));
+    let csz = textureLoad(scene_depth, cc, 0);
+    let center_lin = fx_lin_depth(cndc.z);
+    let center_scene_lin = fx_lin_depth(csz);
+    if (!(center_scene_lin < center_lin - 0.02)) { discard; }
+    let scene_z = fx_scene_z(vec2<i32>(i32(in.fc.x), i32(in.fc.y)));
+    if (scene_z >= 0.99999) { discard; }
+    let fl = fx_lin_depth(in.fc.z);
+    let sl = fx_lin_depth(scene_z);
+    if (!(sl < fl - 0.002)) { discard; }
+    let a = fx_silhouette_alpha(in.uv.x, in.uv.y) * fx.sil_params.y;
+    if (a <= 0.0001) { discard; }
+    return vec4<f32>(fx.sil_color.rgb * a, a);
+}
+"

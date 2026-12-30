@@ -1,0 +1,447 @@
+/// SANG — grid navigation: walkability grid built from a CollisionWorld
+/// (read-only), deterministic A* with smoothing and nearest-reachable
+/// fallback, and a shared flow field for crowds. Pure Blood. The search
+/// reuses a NavScratch (no allocation per search beyond the result Vec);
+/// flow_step and the grid queries allocate nothing.
+namespace sang.nav.grid
+
+// ============================================================================
+// sang::navgrid — grid navigation over the XZ plane.
+//
+// navgrid_build samples a CollisionWorld read-only: a cell is blocked when a
+// circle of the character radius at the cell center overlaps a collider
+// (exact test on the broad-phase candidates), or when the world has bounds
+// and the circle is not fully inside them. nav_find_path runs a deterministic
+// A* (8 directions, octile heuristic, no corner cutting) on a reused
+// NavScratch; an unreachable target yields the path to the reachable cell
+// nearest to the target (reached = false). navgrid_line_clear is a supercover
+// grid line of sight used for greedy string-pulling smoothing. flow_field_build
+// computes one BFS distance field from a target, shared by any number of
+// agents through flow_step (O(8) reads, no allocation).
+// ============================================================================
+
+/// Sentinel: no cell / no predecessor.
+pub const NAV_NONE: u64 = 18446744073709551615u64
+
+/// Sentinel: unreachable cell in a flow field.
+pub const NAV_FAR: u32 = 4294967295u32
+
+priv const NAV_SQRT2: f32 = 1.41421356f32
+
+// Neighbor order, fixed: 4 orthogonal then 4 diagonal. Every search scans
+// them in this order, which makes ties deterministic.
+priv const NAV_DIRS: [(i64, i64); 8] = [
+    (-1i64, 0i64), (1i64, 0i64), (0i64, -1i64), (0i64, 1i64),
+    (-1i64, -1i64), (1i64, -1i64), (-1i64, 1i64), (1i64, 1i64),
+]
+
+/// Walkability grid over the XZ plane. Cell (cx, cz) has index cz * w + cx
+/// and center (origin_x + (cx + 0.5) * cell, origin_z + (cz + 0.5) * cell).
+pub struct NavGrid {
+    pub cell: f32
+    pub origin_x: f32
+    pub origin_z: f32
+    pub w: u64
+    pub h: u64
+    pub radius: f32
+    priv blocked: Vec<bool>
+}
+
+/// Result of nav_find_path: smoothed world waypoints from start to goal.
+/// reached is false when the target was unreachable: the last point is then
+/// the reachable cell nearest to the target.
+pub struct NavPath {
+    pub points: Vec<(f32, f32)>
+    pub reached: bool
+}
+
+/// Reusable search scratch. Construct once per grid with nav_scratch_new;
+/// searches reset it in place and never reallocate (the heap is bounded).
+pub struct NavScratch {
+    priv g_score: Vec<f32>
+    priv came: Vec<u64>
+    priv state: Vec<u8>
+    priv heap: Vec<u64>
+    priv queue: Vec<u64>
+}
+
+/// Shared distance field from one target cell, for crowds. Build once per
+/// target with flow_field_build; read with flow_step (no allocation).
+pub struct FlowField {
+    pub target: u64
+    priv dist: Vec<u32>
+}
+
+priv fn nav_cell_blocked(world: sang.collision.CollisionWorld, x: f32, z: f32, radius: f32) -> bool {
+    let me = sang.collision.collision_circle(x, z, radius)
+    if world.has_bounds && !sang.collision.aabb_contains_circle(world.bounds, me) { return true }
+    let ids = sang.collision.query_circle(world, x, z, radius)
+    for idx in ids {
+        match sang.collision.world_collider(world, idx) {
+            .Some(.Circle { circle }) => { if sang.collision.circles_overlap(me, circle) { return true } },
+            .Some(.Box { box }) => { if sang.collision.circle_aabb_overlap(me, box) { return true } },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Builds the grid from a CollisionWorld, read-only. cell <= 0 becomes 1.
+/// Build-time only: each cell queries the world broad-phase once.
+pub fn navgrid_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: f32, origin_z: f32, w: u64, h: u64, radius: f32) -> NavGrid {
+    let c = if cell > 0.0f32 { cell } else { 1.0f32 }
+    let blocked: Vec<bool> = []
+    for cz in 0..h {
+        for cx in 0..w {
+            let x = origin_x + (cx.to_f32() + 0.5f32) * c
+            let z = origin_z + (cz.to_f32() + 0.5f32) * c
+            blocked.push(nav_cell_blocked(world, x, z, radius))
+        }
+    }
+    NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked }
+}
+
+/// Cell index of a world position, or None when outside the grid.
+pub fn navgrid_index(g: NavGrid, x: f32, z: f32) -> Option<u64> {
+    if g.w == 0u64 || g.h == 0u64 { return .None }
+    let fx = std.f32.floor((x - g.origin_x) / g.cell)
+    let fz = std.f32.floor((z - g.origin_z) / g.cell)
+    if fx < 0.0f32 || fz < 0.0f32 { return .None }
+    let cx = fx.to_u64()
+    let cz = fz.to_u64()
+    if cx >= g.w || cz >= g.h { return .None }
+    .Some(cz * g.w + cx)
+}
+
+/// World position of a cell center.
+pub fn navgrid_center(g: NavGrid, i: u64) -> (f32, f32) {
+    let cx = i % g.w
+    let cz = i / g.w
+    (g.origin_x + (cx.to_f32() + 0.5f32) * g.cell, g.origin_z + (cz.to_f32() + 0.5f32) * g.cell)
+}
+
+/// True when the cell is blocked. Out-of-range indices read as blocked.
+pub fn navgrid_blocked(g: NavGrid, i: u64) -> bool {
+    if i >= g.blocked.len() { return true }
+    g.blocked[i]
+}
+
+/// Supercover grid line of sight between two world positions: every cell the
+/// segment touches (including both cells at corner crossings) must be open.
+/// False when either end is outside the grid.
+pub fn navgrid_line_clear(g: NavGrid, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
+    let .Some(a) = navgrid_index(g, ax, az) else { return false }
+    let .Some(b) = navgrid_index(g, bx, bz) else { return false }
+    let w = g.w.to_i64()
+    let x0 = (a % g.w).to_i64()
+    let z0 = (a / g.w).to_i64()
+    let x1 = (b % g.w).to_i64()
+    let z1 = (b / g.w).to_i64()
+    let dx = std.num.max(x1 - x0, x0 - x1)
+    let dz = std.num.max(z1 - z0, z0 - z1)
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let sz = if z0 < z1 { 1i64 } else { -1i64 }
+    let err = dx - dz
+    let cx = x0
+    let cz = z0
+    let e = err
+    loop {
+        if navgrid_blocked(g, (cz * w + cx).to_u64()) { return false }
+        if cx == x1 && cz == z1 { return true }
+        let e2 = 2i64 * e
+        if e2 > -dz && e2 < dx {
+            // diagonal step: the line grazes the corner, check both sides
+            if navgrid_blocked(g, (cz * w + cx + sx).to_u64()) { return false }
+            if navgrid_blocked(g, ((cz + sz) * w + cx).to_u64()) { return false }
+        }
+        if e2 > -dz { e -= dz; cx += sx }
+        if e2 < dx { e += dx; cz += sz }
+    }
+}
+
+/// New scratch for a grid: all search buffers preallocated.
+pub fn nav_scratch_new(g: NavGrid) -> NavScratch {
+    let n = g.w * g.h
+    NavScratch {
+        g_score: Vec.filled<f32>(n, 0.0f32),
+        came: Vec.filled<u64>(n, NAV_NONE),
+        state: Vec.filled<u8>(n, 0u8),
+        heap: Vec.with_capacity<u64>(n * 8u64 + 8u64),
+        queue: Vec.with_capacity<u64>(n + 1u64),
+    }
+}
+
+// --- helpers ---
+
+priv fn nav_heuristic(g: NavGrid, a: u64, b: u64) -> f32 {
+    let ax = (a % g.w).to_f32()
+    let az = (a / g.w).to_f32()
+    let bx = (b % g.w).to_f32()
+    let bz = (b / g.w).to_f32()
+    let dx = std.f32.abs(ax - bx)
+    let dz = std.f32.abs(az - bz)
+    let mn = std.f32.min(dx, dz)
+    let mx = std.f32.max(dx, dz)
+    (mx + (NAV_SQRT2 - 1.0f32) * mn) * g.cell
+}
+
+// Packs (f, index) into one u64 heap key: f is always >= 0, so its bits order
+// like the value; ties break on the lower cell index. Requires w * h < 2^32.
+priv fn nav_pack(f: f32, index: u64) -> u64 {
+    (f.to_bits().to_u64() << 32u64) | index
+}
+
+priv fn heap_push(mut s: NavScratch, key: u64) {
+    if s.heap.len() >= s.heap.cap() { return } // bounded: never reallocates
+    s.heap.push(key)
+    let i = s.heap.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if s.heap[p] <= s.heap[i] { break }
+        let t = s.heap[p]
+        s.heap[p] = s.heap[i]
+        s.heap[i] = t
+        i = p
+    }
+}
+
+priv fn heap_pop(mut s: NavScratch) -> u64 {
+    let top = s.heap[0u64]
+    let last = s.heap.pop() ?? 0u64
+    if s.heap.len() > 0u64 {
+        s.heap[0u64] = last
+        let i = 0u64
+        let n = s.heap.len()
+        while true {
+            let l = 2u64 * i + 1u64
+            let r = l + 1u64
+            let smallest = i
+            if l < n && s.heap[l] < s.heap[smallest] { smallest = l }
+            if r < n && s.heap[r] < s.heap[smallest] { smallest = r }
+            if smallest == i { break }
+            let t = s.heap[i]
+            s.heap[i] = s.heap[smallest]
+            s.heap[smallest] = t
+            i = smallest
+        }
+    }
+    top
+}
+
+/// Neighbor k of cell ci (NAV_DIRS order), or None when out of grid, blocked,
+/// or a diagonal that would cut a blocked corner.
+priv fn nav_neighbor(g: NavGrid, ci: u64, k: u64) -> Option<u64> {
+    let w = g.w.to_i64()
+    let cx = (ci % g.w).to_i64()
+    let cz = (ci / g.w).to_i64()
+    let d = NAV_DIRS[k]
+    let nx = cx + d.0
+    let nz = cz + d.1
+    if nx < 0i64 || nz < 0i64 || nx >= w || nz >= g.h.to_i64() { return .None }
+    let ni = (nz * w + nx).to_u64()
+    if navgrid_blocked(g, ni) { return .None }
+    if d.0 != 0i64 && d.1 != 0i64 {
+        let ox = (cz * w + nx).to_u64()
+        let oz = ((cz + d.1) * w + cx).to_u64()
+        if navgrid_blocked(g, ox) || navgrid_blocked(g, oz) { return .None }
+    }
+    .Some(ni)
+}
+
+/// Nearest open cell to a world position (ring search, deterministic order),
+/// or None when the position is outside the grid or the grid is full.
+priv fn nav_snap_open(g: NavGrid, x: f32, z: f32) -> Option<u64> {
+    let .Some(i) = navgrid_index(g, x, z) else { return .None }
+    if !navgrid_blocked(g, i) { return .Some(i) }
+    let w = g.w.to_i64()
+    let cx = (i % g.w).to_i64()
+    let cz = (i / g.w).to_i64()
+    let max_r = w + g.h.to_i64()
+    let r = 1i64
+    while r <= max_r {
+        let dzi = 0i64
+        while dzi <= 2i64 * r {
+            let dz = dzi - r
+            let dxi = 0i64
+            while dxi <= 2i64 * r {
+                let dx = dxi - r
+                let adx = if dx < 0i64 { -dx } else { dx }
+                let adz = if dz < 0i64 { -dz } else { dz }
+                let ring = if adx > adz { adx } else { adz }
+                if ring == r {
+                    let nx = cx + dx
+                    let nz = cz + dz
+                    if nx >= 0i64 && nz >= 0i64 && nx < w && nz < g.h.to_i64() {
+                        let ni = (nz * w + nx).to_u64()
+                        if !navgrid_blocked(g, ni) { return .Some(ni) }
+                    }
+                }
+                dxi += 1i64
+            }
+            dzi += 1i64
+        }
+        r += 1i64
+    }
+    .None
+}
+
+// --- A* pathfinding ---
+
+/// Deterministic A* from (from_x, from_z) to (to_x, to_z). Both ends snap to
+/// the nearest open cell. The search reuses the scratch (no allocation); the
+/// returned NavPath owns its points Vec. When the target is unreachable, the
+/// path ends at the reachable cell nearest to the target and reached is false.
+/// The raw cell path is smoothed by greedy string pulling over
+/// navgrid_line_clear; when reached, the exact target is appended when the
+/// last waypoint sees it.
+pub fn nav_find_path(g: NavGrid, mut s: NavScratch, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> NavPath {
+    if g.w == 0u64 || g.h == 0u64 { return NavPath { points: [], reached: false } }
+    let n = g.w * g.h
+    let .Some(start) = nav_snap_open(g, from_x, from_z) else { return NavPath { points: [], reached: false } }
+    let .Some(goal) = nav_snap_open(g, to_x, to_z) else { return NavPath { points: [], reached: false } }
+    for i in 0..n { s.state[i] = 0u8 }
+    s.heap.clear()
+    s.state[start] = 1u8
+    s.g_score[start] = 0.0f32
+    s.came[start] = NAV_NONE
+    heap_push(mut s, nav_pack(nav_heuristic(g, start, goal), start))
+    let found = false
+    let best_cell = start
+    let best_h = nav_heuristic(g, start, goal)
+    while s.heap.len() > 0u64 {
+        let key = heap_pop(mut s)
+        let ci = key % 4294967296u64
+        if s.state[ci] == 2u8 { continue }
+        s.state[ci] = 2u8
+        if ci == goal { found = true; break }
+        let h = nav_heuristic(g, ci, goal)
+        if h < best_h {
+            best_h = h
+            best_cell = ci
+        }
+        let gc = s.g_score[ci]
+        for k in 0..8u64 {
+            let .Some(ni) = nav_neighbor(g, ci, k) else { continue }
+            if s.state[ni] == 2u8 { continue }
+            let d = NAV_DIRS[k]
+            let step = if d.0 != 0i64 && d.1 != 0i64 { g.cell * NAV_SQRT2 } else { g.cell }
+            let ng = gc + step
+            if s.state[ni] == 0u8 || ng < s.g_score[ni] {
+                s.state[ni] = 1u8
+                s.g_score[ni] = ng
+                s.came[ni] = ci
+                heap_push(mut s, nav_pack(ng + nav_heuristic(g, ni, goal), ni))
+            }
+        }
+    }
+    let end = if found { goal } else { best_cell }
+    let rev: Vec<u64> = []
+    let cur = end
+    while cur != NAV_NONE {
+        rev.push(cur)
+        cur = s.came[cur]
+    }
+    let points: Vec<(f32, f32)> = []
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        points.push(navgrid_center(g, rev[i]))
+    }
+    let smooth: Vec<(f32, f32)> = []
+    if points.len() > 0u64 {
+        smooth.push(points[0u64])
+        let anchor = 0u64
+        while anchor + 1u64 < points.len() {
+            let far = anchor + 1u64
+            let k = points.len() - 1u64
+            while k > anchor + 1u64 {
+                let a = points[anchor]
+                let b = points[k]
+                if navgrid_line_clear(g, a.0, a.1, b.0, b.1) {
+                    far = k
+                    break
+                }
+                k -= 1u64
+            }
+            smooth.push(points[far])
+            anchor = far
+        }
+    }
+    if found && smooth.len() > 0u64 {
+        let last = smooth[smooth.len() - 1u64]
+        if navgrid_line_clear(g, last.0, last.1, to_x, to_z) {
+            smooth.push((to_x, to_z))
+        }
+    }
+    NavPath { points: smooth, reached: found }
+}
+
+// --- shared flow field for crowds ---
+
+/// Builds the BFS distance field from (to_x, to_z) (snapped to the nearest
+/// open cell). 8 directions, same corner rule as A*. Allocates its dist Vec
+/// once per build; the queue reuses the scratch and never reallocates.
+pub fn flow_field_build(g: NavGrid, mut s: NavScratch, to_x: f32, to_z: f32) -> FlowField {
+    let n = g.w * g.h
+    let dist: Vec<u32> = Vec.filled<u32>(n, NAV_FAR)
+    let .Some(t) = nav_snap_open(g, to_x, to_z) else {
+        return FlowField { target: NAV_NONE, dist: dist }
+    }
+    s.queue.clear()
+    s.queue.push(t)
+    dist[t] = 0u32
+    let head = 0u64
+    while head < s.queue.len() {
+        let ci = s.queue[head]
+        head += 1u64
+        let d = dist[ci]
+        for k in 0..8u64 {
+            let .Some(ni) = nav_neighbor(g, ci, k) else { continue }
+            if dist[ni] == NAV_FAR {
+                dist[ni] = d + 1u32
+                s.queue.push(ni)
+            }
+        }
+    }
+    FlowField { target: t, dist: dist }
+}
+
+/// Distance in steps from a cell to the field target (NAV_FAR when
+/// unreachable). Out-of-range indices read as NAV_FAR.
+pub fn flow_field_dist(f: FlowField, i: u64) -> u32 {
+    if i >= f.dist.len() { return NAV_FAR }
+    f.dist[i]
+}
+
+/// Steering direction at a world position: toward the open neighbor with the
+/// lowest distance (first in NAV_DIRS order on ties), normalized (diagonals
+/// divided by sqrt 2). (0, 0) at the target, on unreachable cells, or outside
+/// the grid. No allocation.
+pub fn flow_step(f: FlowField, g: NavGrid, x: f32, z: f32) -> (f32, f32) {
+    let .Some(ci) = navgrid_index(g, x, z) else { return (0.0f32, 0.0f32) }
+    let d = f.dist[ci]
+    if d == 0u32 || d == NAV_FAR { return (0.0f32, 0.0f32) }
+    let best = NAV_FAR
+    let bx = 0i64
+    let bz = 0i64
+    for k in 0..8u64 {
+        let .Some(ni) = nav_neighbor(g, ci, k) else { continue }
+        let nd = f.dist[ni]
+        if nd < best {
+            best = nd
+            bx = (ni % g.w).to_i64()
+            bz = (ni / g.w).to_i64()
+        }
+    }
+    if best == NAV_FAR || best >= d { return (0.0f32, 0.0f32) }
+    let cx = (ci % g.w).to_i64()
+    let cz = (ci / g.w).to_i64()
+    let ddx = (bx - cx).to_f32()
+    let ddz = (bz - cz).to_f32()
+    if ddx != 0.0f32 && ddz != 0.0f32 {
+        let inv = 1.0f32 / NAV_SQRT2
+        (ddx * inv, ddz * inv)
+    } else {
+        (ddx, ddz)
+    }
+}
