@@ -5,29 +5,28 @@
 > planar scene targets and displaced mesh; it supersedes the v1 limits where they
 > conflict.
 
-Date: 2026-12-29. Branch water (worktree ~/Work/wt/sang-water), base develop @ b28c2d3.
-Player notebook: ~/Work/blood-tmp/eau/CAHIER.md (2026-12-29): beautiful and very cheap
-water for lakes, sea, rivers and basins; no physical simulation — shaders and animated
-textures; target GPU GTX 960.
+Date: 2026-12-29. Original design notes for the water feature: beautiful and
+very cheap water for lakes, sea, rivers and basins; no physical simulation —
+shaders and animated textures; target GPU GTX 960.
 
 ## 1. Verified platform facts
 
-Every claim below was checked in the source at develop @ b28c2d3, not assumed.
+Every claim below was checked in the source, not assumed.
 
 | Question | Answer | Evidence |
 |---|---|---|
 | Compressed formats (BC5...) | Not exposed by SANG. The native format table maps exactly 8 codes: Undefined, RGBA8Unorm, RGBA8UnormSrgb, RGBA16Float, RGBA32Float, RGB10A2Unorm, RG11B10Ufloat, Depth32Float. No BC1/BC5, no RG8, no R8. | sang/platform/gpu/gpu_rhi.c:304-309 |
-| Does wgpu-native support BC5? | Yes at API level: WGPUTextureFormat_BC5RGUnorm = 0x3A, BC5RGSnorm = 0x3B (and BC1...). But SANG never maps these codes and its upload path decodes PNG/JPEG to RGBA8 on the CPU; no CPU BC encoder exists. Using BC5 would mean extending the native table and writing a BC5 encoder — out of scope here. | ~/.local/wgpu-native/include/webgpu/webgpu.h:1075-1084, sang/platform/gpu/gpu_rhi.c:304 |
-| Texture arrays | Supported and already used. GpuTextureDesc.layers, level_view(texture, layer, level), upload_texture_array(...) exist on the host service; the engine binds mat_tex: texture_2d_array<f32> (material layers) and volume textures. | sang/core/render_api/gpu_host.blood:159, sang/gpu_wgsl_env.blood:542, sang/gpu_lighting.blood:319 |
-| Scene depth in a post-lighting (transparent) pass | Yes. The FX pass binds scene_depth: texture_depth_2d; the lighting pass binds gb_depth and reads it with textureLoad; the SSR pass ray-marches ssr_depth + ssr_hdr. hdr_color is RenderAttachment|TextureBinding|CopySrc. | sang/gpu_wgsl_fx.blood:41, sang/gpu_wgsl_lighting.blood:220,349, sang/gpu_wgsl_env.blood:725-726, docs/api/gpu-hdr.md |
-| Environment reflections | Octahedral env map (env_oct_uv/env_oct_dir, seam below horizon), baked once per roughness level (6 mips), sampled by env_map_at(dir, rough); env_map_reflect adds ceiling parallax for flat ground. The module doc says the map gives metal, glass and water something to reflect. | sang/gpu_wgsl_env.blood (WGSL_ENV_OCT, WGSL_ENV_BAKE, WGSL_SURFACE), sang/gpu_surface.blood:1-16 |
-| Screen-space reflections | Existing half-resolution ray march of the depth buffer, documented for water only (HDR alpha), orthographic view, added into hdr_color by fs_ssr_add with GPU_BLEND_ADD_BY_TARGET_ALPHA. Enabled by gpu_env_set_reflections(strength). | sang/gpu_wgsl_env.blood:711-793, sang/gpu_surface.blood:174 |
-| Rain rings on water | rain_rings(p) WGSL fn (slope + crest) driven by gpu_env_set_rain(time, strength). | sang/gpu_wgsl_env.blood (WGSL_SURFACE), sang/gpu_surface.blood:164 |
-| Existing water | Puddles only: ground map channel 0 = water level of the hollows, limited to below 0.3 m, w,h <= 2048; puddle mask from geometric normal + noise + wetness. | sang/gpu_surface.blood:125-147 |
+| Does wgpu-native support BC5? | Yes at API level: WGPUTextureFormat_BC5RGUnorm = 0x3A, BC5RGSnorm = 0x3B (and BC1...). But SANG never maps these codes and its upload path decodes PNG/JPEG to RGBA8 on the CPU; no CPU BC encoder exists. Using BC5 would mean extending the native table and writing a BC5 encoder — out of scope here. | wgpu-native webgpu.h:1075-1084, sang/platform/gpu/gpu_rhi.c:304 |
+| Texture arrays | Supported and already used. GpuTextureDesc.layers, level_view(texture, layer, level), upload_texture_array(...) exist on the host service; the engine binds mat_tex: texture_2d_array<f32> (material layers) and volume textures. | sang/core/render_api/gpu_host.blood:159, sang/render/gpu_wgsl_env.blood:542, sang/render/gpu_lighting.blood:319 |
+| Scene depth in a post-lighting (transparent) pass | Yes. The FX pass binds scene_depth: texture_depth_2d; the lighting pass binds gb_depth and reads it with textureLoad; the SSR pass ray-marches ssr_depth + ssr_hdr. hdr_color is RenderAttachment|TextureBinding|CopySrc. | sang/render/gpu_wgsl_fx.blood:41, sang/render/gpu_wgsl_lighting.blood:220,349, sang/render/gpu_wgsl_env.blood:725-726, docs/api/gpu-hdr.md |
+| Environment reflections | Octahedral env map (env_oct_uv/env_oct_dir, seam below horizon), baked once per roughness level (6 mips), sampled by env_map_at(dir, rough); env_map_reflect adds ceiling parallax for flat ground. The module doc says the map gives metal, glass and water something to reflect. | sang/render/gpu_wgsl_env.blood (WGSL_ENV_OCT, WGSL_ENV_BAKE, WGSL_SURFACE), sang/render/gpu_surface.blood:1-16 |
+| Screen-space reflections | Existing half-resolution ray march of the depth buffer, documented for water only (HDR alpha), orthographic view, added into hdr_color by fs_ssr_add with GPU_BLEND_ADD_BY_TARGET_ALPHA. Enabled by gpu_env_set_reflections(strength). | sang/render/gpu_wgsl_env.blood:711-793, sang/render/gpu_surface.blood:174 |
+| Rain rings on water | rain_rings(p) WGSL fn (slope + crest) driven by gpu_env_set_rain(time, strength). | sang/render/gpu_wgsl_env.blood (WGSL_SURFACE), sang/render/gpu_surface.blood:164 |
+| Existing water | Puddles only: ground map channel 0 = water level of the hollows, limited to below 0.3 m, w,h <= 2048; puddle mask from geometric normal + noise + wetness. | sang/render/gpu_surface.blood:125-147 |
 | CPU ground height | ground_height_at(world, x, z, from_y) -> f32 (plus layer variant and GroundField). | sang/collision/solids.blood:1248-1254 |
 | Opt-in pass precedent | Bloom: separate WGSL module + pipelines, disabled by default; without activation the deferred/shadow paths are strictly unchanged — same WGSL modules, pipelines, bind groups, uploads — proven byte-for-byte by SHA-256 in scripts/verify. | docs/api/gpu-effects.md |
-| Fullscreen pass pattern | GpuGraph.screen_pipeline(layout, shader, entry, format, blend) + GpuCommands.fullscreen(target, color, pipeline, groups); blend modes GPU_BLEND_ADD, GPU_BLEND_PREMULTIPLIED, GPU_BLEND_OVER_KEEP_ALPHA, GPU_BLEND_ADD_BY_TARGET_ALPHA. | sang/gpu_graph.blood:259, sang/core/render_api/gpu_host.blood:251-256,360 |
-| Frame chain (deferred) | shadow -> G-buffer -> occlusion -> lighting -> reflections -> FX -> bloom -> composite -> FXAA -> window. | sang/gpu_frame.blood:158-215 |
+| Fullscreen pass pattern | GpuGraph.screen_pipeline(layout, shader, entry, format, blend) + GpuCommands.fullscreen(target, color, pipeline, groups); blend modes GPU_BLEND_ADD, GPU_BLEND_PREMULTIPLIED, GPU_BLEND_OVER_KEEP_ALPHA, GPU_BLEND_ADD_BY_TARGET_ALPHA. | sang/render/gpu_graph.blood:259, sang/core/render_api/gpu_host.blood:251-256,360 |
+| Frame chain (deferred) | shadow -> G-buffer -> occlusion -> lighting -> reflections -> FX -> bloom -> composite -> FXAA -> window. | sang/render/gpu_frame.blood:158-215 |
 
 ## 2. Options compared
 
@@ -81,10 +80,10 @@ G-buffer + depth -> lighting -> hdr_color --+--> water pass (reads hdr_color, gb
 reflections -> FX -> bloom -> composite -> FXAA -> window   (unchanged; they see water in hdr_color)
 ```
 
-- Inserted in GpuGraph.deferred (sang/gpu_frame.blood:158) right after g.lighting_pass(...), before reflection_pass.
+- Inserted in GpuGraph.deferred (`sang/render/gpu_frame.blood`) right after g.lighting_pass(...), before reflection_pass.
 - Opt-in: gpu_water_set_enabled(true) + at least one zone. When off: no water pipelines, no water uploads, no water draws — the frame is byte-identical (same guarantee mechanism as bloom, verified by A/B SHA-256 captures in step 5).
-- New code lives in sang/gpu_water*.blood (API, pure math, generators, GpuGraph.need_water/water_pass, tests) and sang/gpu_wgsl_water.blood (WGSL chunks). Shared files get small additive edits only: gpu_state.blood (staged settings struct, renderer pass struct, scope/array/error constants), gpu_graph.blood (graph field read/write), gpu_frame.blood (one conditional call in the chain). gpu_rhi.c is not touched (all needed formats and commands exist).
-- Water textures are created through the existing host service (GpuHost.texture/view/sampler/upload_texture) — no change to gpu_tex.blood.
+- New code lives in `sang/render/gpu_water*.blood` (API, pure math, generators, GpuGraph.need_water/water_pass, tests) and `sang/render/gpu_wgsl_water.blood` (WGSL chunks). Shared files get small additive edits only: `sang/render/gpu_state.blood` (staged settings struct, renderer pass struct, scope/array/error constants), `sang/render/gpu_graph.blood` (graph field read/write), `sang/render/gpu_frame.blood` (one conditional call in the chain). `sang/platform/gpu/gpu_rhi.c` is not touched (all needed formats and commands exist).
+- Water textures are created through the existing host service (GpuHost.texture/view/sampler/upload_texture) — no change to `sang/render/gpu_tex.blood`.
 
 ## 5. Public API sketch (step 2)
 
@@ -165,8 +164,8 @@ generator (cyclic in time by construction).
 
 ## 10. Steps (one commit each)
 
-1. This document. 2. sang/gpu_water.blood: API, pure math, generators + tests.
-3. GPU pass: sang/gpu_wgsl_water.blood, GpuGraph.need_water/water_pass, minimal
+1. This document. 2. `sang/render/gpu_water.blood`: API, pure math, generators + tests.
+3. GPU pass: `sang/render/gpu_wgsl_water.blood`, GpuGraph.need_water/water_pass, minimal
 shared edits + tests. 4. examples/water + captures + GIF. 5. Docs (api, README,
 skill, CHANGELOG), limits, byte-identity, p95 GPU 1440p, memory.
 

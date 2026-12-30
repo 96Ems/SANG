@@ -1,71 +1,127 @@
 # SANG API Reference
 
-Package `sang`, namespace `sang`, library with no entry point. All items
-below are `pub` in `sang/*.blood`. Internal helpers (`priv`) are not
-documented here. The V1 rework extracts packages into subfolders with their
-own namespaces and `package.blood`; extracted packages are listed in the
-table (for example `sang.collision` in `sang/collision/`).
+SANG is a Blood workspace of 73 members, not a single library package:
+there is no root package named `sang`. The 39 library packages live under
+`sang/` with a matching namespace (for example `sang.collision` in
+`sang/collision/`). The standalone physics packages are `sang_physics` and
+`sang_physics.queries`; the programs are `viewer` (package `sang_viewer`),
+`cli` (`sang_cli`), `editor` (`sang_editor`) and `mcp` (`sang_mcp`); 18
+examples and 10 vendor packages complete the workspace. Every item
+documented here is `pub`; internal helpers (`priv`) are not documented.
+`docs/PACKAGES.md` is the source of truth for folders, namespaces,
+dependencies, capabilities and test counts.
 
-## Modules
+## API pages
 
-| Module | File | Description |
+| Package(s) | Page | What it covers |
 |---|---|---|
-| Collision (package `sang.collision`) | [simulation.md](simulation.md) | Unified static geometry world: 2D XZ collision and 3D solids on one `CollisionWorld` + `GroundField`; pure package, `caps: []` |
-| Core time (package `sang.core.time`) | [simulation.md](simulation.md) | Fixed clock (`fixed_clock`, `fixed_reset`, `advance_fixed`) and 60 Hz constants; pure package, `caps: []` |
-| Core saves (packages `sang.core.serialize` / `sang.core.io`) | [saves.md](saves.md) | Versioned save envelope codec (pure serialize) and atomic file I/O, backup fallback, save folders (io, `caps: [.Fs]`) |
-| Core input (package `sang.core.input`) | [input.md](input.md) | Pure `InputEvent`, actions, keys, mouse state, gamepad state/dead zones and interaction helpers; host adapters stay in `sang` |
-| Assets glTF (package `sang.assets.gltf`) | [assets.md](assets.md) | Pure glTF 2.0/GLB parser, clips, poses, CPU skinning, materials with math.Vec4 colours, image/texture resolution, glb_dress; no UI/GPU |
-| Assets textures (package `sang.assets.textures`) | [assets.md](assets.md), [normal-maps.md](normal-maps.md) | PNG/JPEG decode and mipmaps, linear normal-map chains, Toksvig roughness, tangent frames; deps image + math |
-| Core base (package `sang.core.base`) | [simulation.md](simulation.md) | Deterministic hash helpers shared by procedural generation and the triangle batcher; pure package, `caps: []` |
-| Core platform API (package `sang.core.platform_api`) | [audio.md](audio.md) | Pure host contracts AudioHost and OggHost; `caps: []`, no FFI |
-| Core render API (package `sang.core.render_api`) | [render-api.md](render-api.md) | Pure GPU contracts: GpuHost service, descriptors, GpuCommands, layout structs and GPU constants; `caps: []`, no FFI |
-| Platform GPU (package `sang.platform.gpu`) | [render-api.md](render-api.md) | wgpu-native RHI `gpu_rhi.c`, extern `GpuHostC` and layer `GpuHostLive` implementing `GpuHost` |
-| Platform window (package `sang.platform.window`) | [render-api.md](render-api.md) | Window pre-pass hook C files `gpu_window_*.c/.h` and `WINDOW_PREPASS_ABI` |
-| Render package (package `sang.render`) | [render.md](render.md) | Pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, ModelTransform, WGSL shaders, synchronous model loader and triangle batcher; caps [], no FFI; host GPU tests stay in sang |
-| Assets audio (package `sang.assets.audio`) | [audio.md](audio.md) | AudioClip, AUDIO_SAMPLE_RATE, WAV decoding, Ogg Vorbis wrapper over the OggHost contract |
-| Audio core/procedural/spatial (packages `sang.audio.core`, `sang.audio.procedural`, `sang.audio.spatial`) | [audio.md](audio.md) | Pure mixer, offline engine, reverb, synthesis and WAV encoding, spatial occlusion |
-| Audio host (package `sang.platform.audio`) | [audio.md](audio.md) | FFI C host ALSA/WASAPI/null, Ogg decoder, layers AudioHostLive and OggHostLive |
-| Simulation | [simulation.md](simulation.md) | Fixed timestep, engine demo state, fixed clock, `sang.nav.grid` grid navigation (A*, flow fields) and `sang.env.procgen` terrain/surfaces |
-| Movement controller (package `sang.move.controller`) | [move-controller.md](move-controller.md) | Deterministic capsule movement controller: move-and-slide, custom gravity, jump, slopes, stairs/platform step-up, surfaces, air control, state hashes, adapter boundary |
-| Game proofs | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot |
-| Visual physics | [physics.md](physics.md) | 3D volumes, `sang.anim.ik` body/weapon IK and contacts, `sang.physics.visual` visual debris |
-| Deterministic parallel tasks (package `sang.core.tasks`) | [tasks.md](tasks.md) | Explicit chunk tickets, `parallel_chunks` / `par_map` / `par_reduce`, caller buffers and ordered bit-identical reductions over `std.tasks` |
-| 3D rigid-body physics (package `sang_physics`) | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping, contact events |
-| Physics queries (package `sang_physics.queries`) | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World`, with layer/mask/sensor filters |
-| Dense grid counting sort (package `sang_physics`) | [grid-sort.md](grid-sort.md) | Stable counting sort in a dense XZ grid: per-cell counts, prefix offsets, stable index placement, cell iteration, radius queries, nearest point; zero-allocation rebuilds |
-| Corpses | [corpse.md](corpse.md) | `sang.physics.visual` visual death slide: root slide, wall alignment, ground height and tilt |
-| Camera | [camera.md](camera.md) | Perspective, isometric orthographic, dynamic orbit |
-| Input & Debug | [input.md](input.md) | Native mouse and keyboard, gamepad, named actions, picking, interaction, metrics |
-| Assets & Animation | [assets.md](assets.md) | glTF 2.0 loader, clips, skinning, triangle submission, instance transforms |
-| Glb Dress | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
-| GPU Forward | [gpu-forward.md](gpu-forward.md) | 3D pass, depth buffer, clipping, mesh submission |
-| GPU Skinning | [gpu-skinning.md](gpu-skinning.md) | GPU skinning, instancing, bone mask posing |
-| GPU HDR | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR, tonemapping |
-| GPU Shadows | [gpu-shadows.md](gpu-shadows.md) | Shadow maps, PCF, PCSS, contact shadows, GPU timing |
-| GPU Effects | [gpu-effects.md](gpu-effects.md) | Bloom, environment, post-processing, transparent FX, textures |
-| Water | [water.md](water.md) | Opt-in screen-space water zones: depth color, refraction, continuous shore foam, two-scale waves, directional swell, current streaks, env/neon/sun reflections and 1440p GPU benchmark |
-| Normal Maps | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map textures (renormalized mips, Toksvig alpha), TBN transform |
-| Audio | [audio.md](audio.md) | Procedural audio, mixer, spatial audio, adaptive buffer, WAV/Ogg decoding |
-| Profiling | [cpu-scope.md](cpu-scope.md) | `sang.tools.profiler_cpu` CPU scopes and DebugState metrics over `CpuScope`, `sang.tools.profiler_gpu` percentile statistics |
-| Environment particles | [viewer.md](viewer.md) | `sang.env.particles` aura emitters: budgets, paths, bone orbits, shards, fans, ground ring/line |
-| Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
-| Scene packages (packages `sang.scene`, `sang.scene.ops`, `sang.scene.check`, `sang.scene.runtime`, `sang.scene.cine`, `sang.scene.cine.check`, `sang.scene.render`) | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, pure runtime plans, cinematic model/player/controls, shared scene render path and model loaders |
-| Cinematics | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic controls, pure deterministic evaluation and player, cinematic GPU render submission |
-| Editor (package `sang_editor`) | [editor.md](editor.md) | Visual scene editor v0: anthracite/red workspace bar (Scene active; future workspaces disabled), resizable side panels, tool rail + object list, central 3D viewport with anchor selection circle and projected XYZ gizmo, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, inspector with draggable numeric fields and inline color picker, ambient and light controls, thumbnail model palette, persistent scene notes, click-drag/wheel manipulation, clickable findings, undo/redo, reload, export, headless captures and deterministic mouse/studio demos |
-| Editor messages | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, before/after diff, explicit Send, Accept and Cancel |
-| MCP server (package `sang_mcp`) | [mcp.md](mcp.md) | Separate stdio JSON-RPC server: modern 2026-07-28 discovery and legacy 2025-11-25 initialize, rooted scene read/check, stateless top-level SceneOp proposals and explicit confirmed atomic apply; no AI panel, ACP or nested track/key editing |
-| Saves | [saves.md](saves.md) | Versioned atomic save files, backup copy, corruption detection, explicit migration, Linux and Windows save folders |
-| Hot reload | [reload.md](reload.md) | Development-time reloading of models and textures on the resource registry |
-| Viewer & Tools | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, render scale |
-| Complete Reference | [reference.md](reference.md) | Every public item, auto-generated from source |
-| Section Mapping | [MAPPING.md](MAPPING.md) | Original French sections -> new locations |
+| `sang.assets.gltf`, `sang.render` (glTF upload and submission) | [assets.md](assets.md) | glTF 2.0/GLB parser, clips, poses, CPU skinning, material colours, image/texture resolution, `glb_dress`, material texture upload, triangle submission and instance transforms |
+| `sang.audio.procedural`, `sang.audio.core`, `sang.audio.spatial`, `sang.assets.audio`, `sang.platform.audio`, `sang.core.platform_api` | [audio.md](audio.md) | Procedural synthesis, mixer/offline engine/real-time side/reverb, spatial occlusion and bus filtering, WAV and Ogg Vorbis decoding, ALSA/WASAPI/null host, AudioHost/OggHost contracts |
+| `sang.render` | [camera.md](camera.md) | Perspective camera, isometric orthographic camera and dynamic orbit camera |
+| `sang.scene`, `sang.scene.cine`, `sang.scene.cine.check`, `sang.scene.render` | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic evaluation, player, controls and GPU render submission |
+| `sang.physics.visual` | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
+| `sang.tools.profiler_cpu`, `sang.tools.profiler_gpu`, `sang.core.platform_api` | [cpu-scope.md](cpu-scope.md) | CPU scopes and DebugState metrics over the CpuScope service, GPU timestamp percentile statistics |
+| `sang_editor` (`editor/`) | [editor.md](editor.md) | Visual scene editor: studio shell, viewport, panels, tools, notes, lighting, thumbnails, undo/redo, reload/export, headless captures |
+| `sang_editor` (`editor/`) | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, diff, explicit Send, Accept and Cancel |
+| `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, traversal bot |
+| `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
+| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
+| `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
+| `sang.render` | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR lighting, tonemapping and the windowed HDR loop |
+| `sang.render` | [gpu-shadows.md](gpu-shadows.md) | Directional shadow map, PCF, PCSS soft shadows and GPU timestamp queries |
+| `sang.render` | [gpu-skinning.md](gpu-skinning.md) | GPU skinning, instancing and bone-mask posing |
+| `sang_physics` | [grid-sort.md](grid-sort.md) | Stable counting sort in a dense XZ grid: counts, prefix offsets, stable placement, cell iteration, radius queries and nearest point with zero-allocation rebuilds |
+| `sang.core.input`, `sang.platform.input`, `sang.render` (mesh, host) | [input.md](input.md) | Pure InputEvent, actions, keys, mouse and gamepad state, interaction helpers, host keyboard/gamepad/mouse adapters, screen-to-XZ picking, reference mesh and debug metrics |
+| `sang_mcp` (`mcp/`) | [mcp.md](mcp.md) | Separate stdio JSON-RPC server: modern 2026-07-28 discovery, legacy 2025-11-25 initialize, rooted scene read/check, stateless proposals and explicit confirmed atomic apply |
+| `sang.move.controller` | [move-controller.md](move-controller.md) | Deterministic capsule controller: move-and-slide, gravity, jump, slopes, step-up, surfaces, air control, state hashes and adapter boundary |
+| `sang.film` | [film.md](film.md) | Generic filming and demo capture: capture plan, 5-digit frame numbering, `film.json` manifest, offline 48 kHz stereo `audio.wav`, game-agnostic FilmSession |
+| `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform and normal-aware surface lighting |
+| `sang_physics` | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping and contact events |
+| `sang.collision`, `sang.anim.ik`, `sang.physics.visual` | [physics.md](physics.md) | Unified static geometry world, 3D queries, limb IK and body/weapon contact, visual debris and corpses |
+| `sang_physics.queries` | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World` with layer/mask/sensor filters |
+| all packages | [reference.md](reference.md) | Complete public item list generated from source (one line per public function, type and constant) |
+| `sang.core.resources`, `sang.render` (synchronous loader) | [../resources.md](../resources.md) | Asynchronous model/texture loading with one kept worker, chunked send budget, states, errors, statistics and synchronous mode |
+| `sang.core.resources` | [reload.md](reload.md) | Development-time hot reload of watched models and textures on the resource registry |
+| `sang.core.render_api`, `sang.platform.gpu`, `sang.platform.window` | [render-api.md](render-api.md) | Pure GPU contracts (GpuHost, descriptors, commands, layout structs, constants), wgpu-native RHI host and window pre-pass hook |
+| `sang.render` | [render.md](render.md) | Renderer modules, WGSL shaders, synchronous model loader, triangle batcher, public test/adapter helpers and test ownership |
+| `sang.core.serialize`, `sang.core.io` | [saves.md](saves.md) | Versioned save envelope codec, atomic file I/O, backup copy, corruption detection, explicit migration and save folders |
+| `sang.scene`, `sang.scene.ops`, `sang.scene.check`, `sang.scene.runtime`, `sang.scene.render` | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits and history, check rules and repairs, pure runtime plans, shared scene render path and model loaders |
+| `sang.core.time`, `sang.core.base`, `sang.nav.grid`, `sang.env.procgen`, `minimal` | [simulation.md](simulation.md) | Fixed timestep witness state, fixed clock and 60 Hz constants, deterministic hash helpers, grid navigation (A*, flow fields) and procedural terrain/surfaces |
+| `sang.core.tasks` | [tasks.md](tasks.md) | Explicit chunk tickets, `parallel_chunks` / `par_map` / `par_reduce`, caller buffers and bit-identical ordered reductions over `std.tasks` |
+| `sang_viewer` (`viewer/`) | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, frosted scene UI, render scale and tools |
+| `sang.render` (water) | [water.md](water.md) | Opt-in screen-space water zones: depth color, refraction, shore foam, waves, swell, current, reflections and benchmark |
+| — | [MAPPING.md](MAPPING.md) | Historical map of the original French API sections to current pages |
+
+## Programs
+
+| Program | Package | Folder | Role |
+|---|---|---|---|
+| `sang view` toolchain | `sang_cli` | `cli/` | Scene listing, check/fix, reversible edits, notes, expand, export, headless scene render, cinematic check/render/record, `sang new` project scaffold |
+| `sang-editor` | `sang_editor` | `editor/` | Visual scene editor sharing the scene file and operations with the CLI |
+| `sang-mcp` | `sang_mcp` | `mcp/` | Stdio JSON-RPC scene server for agents |
+| `sang-viewer` | `sang_viewer` | `viewer/` | Demo viewer, HDR loop and GPU proof boards |
+
+## Examples
+
+The 18 example packages in `examples/` double as headless proof boards and
+benchmarks; `examples/README.md` lists commands and expected reports.
+
+| Example package | Folder | Focus |
+|---|---|---|
+| `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock and isometric projection |
+| `crowd` | `examples/crowd/` | Staged battle scene on the full GPU path and benchmark matrix |
+| `street` | `examples/street/` | Night street scene, asynchronous loading, materials, lights, fog, rain, culling and cinematic `cine.scene` |
+| `scale` | `examples/scale/` | Instance and character scaling with frame timings |
+| `normal_map` | `examples/normal_map/` | Armoured-door normal-map bake and capture board |
+| `puddle_normal` | `examples/puddle_normal/` | Wet ground with normal map: coherent puddle mask over perturbed shading |
+| `water` | `examples/water/` | Stylized and Realistic water presets and 1440p benchmark |
+| `resload` | `examples/resload/` | Synchronous vs asynchronous resource loading with send budgets |
+| `spatial` | `examples/spatial/` | Spatial audio occlusion, bus filters and reverb |
+| `physics` | `examples/physics/` | Limb IK, body contact and weapon contact on a rigged character |
+| `physics_queries` | `examples/physics_queries/` | `sang_physics.queries` parity against `sang.collision` |
+| `weapon_proof` | `examples/weapon_proof/` | Weapon contact board and orthographic depth occlusion |
+| `debris_proof` | `examples/debris_proof/` | Rigid box debris against walls and steps |
+| `corpse_proof` | `examples/corpse_proof/` | Death slide, wall alignment, ground height and tilt |
+| `proofs` | `examples/proofs/` | Bot crossing, deterministic replay fingerprints, crash replay minimization |
+| `move_probe` | `examples/move_probe/` | Capsule movement controller course and proof chain |
+| `tasks_probe` | `examples/tasks_probe/` | Deterministic parallel tasks scaling and parity |
+| `grid_sort` | `examples/grid_sort/` | Dense grid counting sort proof and parity against a naive reference |
+
+## Tests and vendors
+
+`sang.host_tests` (`sang/host_tests/`) is a program package holding 242
+host-side tests that need `GpuHostLive` or the real file system: GPU, glTF,
+texture, engine, audio-cost and the 15 resource/reload tests. All other
+library tests live in sibling `*_tests.blood` files; `docs/PACKAGES.md` and
+`docs/ARCHITECTURE.md` give the per-package counts.
+
+The 10 vendor packages are `abi` (`vendor/abi/`), `image`,
+`math`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`,
+`ui.tokens` and `verify` (`vendor/verify/`). They are workspace members
+used by SANG and by games; their sources live under `vendor/`.
+
+## Guides
+
+- [README](../../README.md) — project overview, installation as a dependency, quick tour.
+- [GETTING_STARTED.md](../GETTING_STARTED.md) — from an empty directory to an animated model.
+- [PACKAGES.md](../PACKAGES.md) — package map: folders, namespaces, dependencies, caps and tests.
+- [ARCHITECTURE.md](../ARCHITECTURE.md) — engine architecture, layers, budgets and verification gates.
+- [CLI.md](../CLI.md) — `sang` command reference and JSON envelope.
+- [SCENES.md](../SCENES.md) — scene format, operations, checks and cinematic authoring.
+- [SPATIAL-AUDIO.md](../SPATIAL-AUDIO.md) — spatial audio design and measurements.
+- [BENCHMARKS.md](../BENCHMARKS.md) — crowd benchmark method, results and limits.
+- [CONTRIBUTING.md](../CONTRIBUTING.md) — build, test, lint and documentation rules.
+- [SECURITY.md](../../SECURITY.md) — security policy and private reporting.
 
 ## Conventions
 
 - **Units**: distances in world units (meters by convention), angles in
-  radians, times in seconds or nanoseconds as indicated, colors in linear
+  radians, times in seconds or nanoseconds as indicated, colours in linear
   space unless marked sRGB.
 - **Errors**: functions that can fail declare `fails { ErrorType }` and
   return `Result<T, ErrorType>`. Error variants are listed per function.
-- **Call order**: where order matters (e.g. `gpu_begin_frame()` before
+- **Call order**: where order matters (for example `gpu_begin_frame()` before
   submissions, `gpu_detach()` before host close), it is stated explicitly.
+- **Namespaces**: calls across packages use the qualified namespace
+  (`sang.collision.solids_world_new`, `sang.render.gpu_begin_frame`); no
+  package is named `sang`.

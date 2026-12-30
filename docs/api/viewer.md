@@ -146,7 +146,7 @@ found or out of bounds), `--list-clips` (without window), `--run-ms <n>`
 `--headless-render <png>` (PNG render without window — historical CPU, or
 **GPU pass** with `--gpu-3d` / `--depth-demo`), `--frames <n>` (animation
 time for headless), `--gpu-3d` (GPU 3D path: depth pass + near clipping of
-`sang::gpu` composed under the HUD, transparent root background on this
+the `sang.render` GPU pass composed under the HUD, transparent root background on this
 path), `--gpu-skinning` (GPU skinning + N instances in ONE instanced draw
 — multi-primitive rigged scene **or** legacy mono-primitive `GlbModel`
 Goblin/Giant/Fox; with `--headless-render`, PNG capture + `draw_stats`

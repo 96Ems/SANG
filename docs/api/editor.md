@@ -215,7 +215,7 @@ Operations:
   `Reopen` and `Delete` buttons apply `SceneOp.SetProperty`/`Remove`;
   everything is undoable through `SceneHistory` and saved with the scene.
   Agents read and resolve the same blocks through `sang scene notes` and
-  `sang scene note resolve|reopen`.
+  `sang scene note resolve|reopen|set <scene> <id> [--resolved true|false]`.
 - **Undo / Redo** call `sang.scene.ops.scene_undo` / `sang.scene.ops.scene_redo` and cover
   selection edits, drag and tool previews committed on release, wheel height/
   scale, draggable field and color-picker edits, light and ambient field edits,

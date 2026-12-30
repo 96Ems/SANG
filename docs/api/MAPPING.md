@@ -4,6 +4,8 @@ This document maps each section of the original French API document
 (2,382 lines, 176 KB) to its new location in the English documentation,
 proving no content was lost.
 
+*The French section names in the table are quoted from the original API document; this mapping page is the only active documentation page that keeps them.*
+
 **Base SHA**: `6a1207b` (develop, vendor/sang). The original evolves
 (rendering, audio); additions will be ported separately.
 

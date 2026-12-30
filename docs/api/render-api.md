@@ -27,4 +27,4 @@ Uniform, host-array, descriptor and renderer state layouts exposed by the contra
 
 ## Window hook
 
-`sang.platform.window.WINDOW_PREPASS_ABI` is the pre-pass hook ABI version (1). `sang.scene.render.gpu_bridge.blood` references it from `gpu_attach` so the window hook C object links together with `sang.platform.gpu.gpu_rhi.c`; the two platform packages do not depend on each other.
+`sang.platform.window.WINDOW_PREPASS_ABI` is the pre-pass hook ABI version (1). `sang/scene/render/gpu_bridge.blood` references it from `gpu_attach` so the window hook C object links together with `sang/platform/gpu/gpu_rhi.c`; the two platform packages do not depend on each other.

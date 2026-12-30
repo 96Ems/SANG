@@ -35,7 +35,7 @@ fixed-point coordinates x16 (1/16 pt) in `a`/`b`, button in `mods`:
 | `mouse_handle_event` | `sang.render` | `(state, ev: ui.engine.HostEvent) -> MouseState` — host adapter |
 | `mouse_handle_events` | `sang.render` | `(state, events: [ui.engine.HostEvent], count: u64) -> MouseState` — host adapter |
 | `mouse_event_move`, `mouse_event_down`, `mouse_event_up` | `sang.render` | same arguments, return `ui.engine.HostEvent` — host adapters for injection |
-| `PollMouseResult`, `poll_window_mouse` | `sang.render` | window poll result and extraction (`sang/mouse_host.blood`) |
+| `PollMouseResult`, `poll_window_mouse` | `sang.render` | window poll result and extraction (`sang/render/mouse_host.blood`) |
 | `pick_ray_ortho` | `sang.render` | `(cam: OrthoCamera, sx, sy, width, height) -> (Vec3, Vec3)` — (origin, direction) of world ray |
 | `pick_xz` | `sang.render` | `(cam, sx, sy, width, height) -> Option<Vec3>` — intersection with XZ plane (y=0) |
 | `pick_dash_direction` | `sang.render` | `(cam, sx, sy, width, height, from: Vec3) -> Vec3` — normalized XZ direction toward picked point |

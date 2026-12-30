@@ -195,4 +195,4 @@ Pure image/texture/sampler resolution; the GPU upload function `sang.render.glb_
 Embedded GLB baseColor texture extraction (PNG/JPEG). See
 [gpu-effects.md](gpu-effects.md) for GPU texture sampling.
 
-GPU texture helpers in {{BT}}sang/gpu_tex.blood{{BT}} include {{BT}}tex_level_offset(width, height, level) -> u64{{BT}} (byte offset of a mip level in the packed chain; see also {{BT}}gpu_tex_probe{{BT}} and the texture helpers).
+GPU texture helpers in `sang/render/gpu_tex.blood` include `tex_level_offset(width, height, level) -> u64` (byte offset of a mip level in the packed chain; see also `gpu_tex_probe` and the texture helpers).

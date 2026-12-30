@@ -1,6 +1,6 @@
 # Examples
 
-Small programs and proofs built on the `sang` library. Build or test each
+Small programs and proofs built on SANG. Build or test each
 package from the repository root with `./scripts/blood ... --release`.
 
 | Example | What it shows |
@@ -9,11 +9,13 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`crowd`](crowd/) | Staged battle scene through the full GPU path (HDR, shadows, bloom, FX, materials) and a GPU timestamp benchmark. |
 | [`street`](street/) | A small night street slice: asynchronous loading, materialization, pose blending, instances, lights, wet ground, fog, rain, shadows, bloom and view culling; plus `cine.scene`, a 24 s format 2 cinematic with shots, actors, lights, sound, subtitles and events. |
 | [`water`](water/) | Opt-in stylized water zones: depth color, refraction, foam, two-scale waves, swell, river current, sun trail and neon night; includes a 1440p GPU A/B benchmark. |
+| [`normal_map`](normal_map/) | Armoured-door normal-map proof: reproducible Blood orthographic bake of a 51,234-triangle door into a 1024px map, 9 HDR captures and a comparison board; legacy grid proof with `--grid` (docs/api/normal-maps.md). |
+| [`puddle_normal`](puddle_normal/) | Wet ground with a normal map: puddle mask stays flat and coherent over the perturbed normal shading; capture board for the deferred wet-surface fix. |
 | [`resload`](resload/) | Asynchronous GLB loading with one kept worker and a per-frame send budget, compared with synchronous loading. |
 | [`scale`](scale/) | Instance and character count scaling with P50/P95/P99 frame timings. |
 | [`spatial`](spatial/) | Spatial audio occlusion, bus filters and reverb with synthetic sounds. |
 | [`physics`](physics/) | Visual limb IK, body contact and weapon contact on a rigged character. |
-| [`physics_queries`](physics_queries/) | Parity of `sang_physics.queries` against `sang.collision`/`sang.solids`: 1 000 seeded cases (ray, sweep, overlap, heightfield) and fixed edge cases; human and `--json` report, exit codes 0/4/2/1. |
+| [`physics_queries`](physics_queries/) | Parity of `sang_physics.queries` against `sang.collision`: 1 000 seeded cases (ray, sweep, overlap, heightfield) and fixed edge cases; human and `--json` report, exit codes 0/4/2/1. |
 | [`tasks_probe`](tasks_probe/) | Deterministic parallel tasks (`sang.core.tasks`): 1 000 000-element kernel sum and map, sequential vs 1/2/4 workers, bit/hash parity, p50/p95 ns and machine load; human and `--json` report, `--deterministic`, exit codes 0/4/2/1. |
 | [`weapon_proof`](weapon_proof/) | Weapon contact board and orthographic depth occlusion proof. |
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
@@ -94,7 +96,6 @@ Check/render it with the CLI:
 ./out/sang scene check examples/street/street.scene
 ./out/sang scene render examples/street/street.scene --out out/street-scene.png
 ```
- — night street slice
 
 ![Night street scene rendered by SANG](../docs/images/street.jpg)
 
@@ -151,5 +152,3 @@ rasterizer rounding.
 The test models live in `assets/models/`; see
 [`assets/models/README.md`](../assets/models/README.md) for sources, licenses
 and SHA-256 hashes.
-
-- normal_map : armoured-door normal-map proof, reproducible Blood bake and 9 HDR captures; legacy grid proof with --grid (see docs/api/normal-maps.md).

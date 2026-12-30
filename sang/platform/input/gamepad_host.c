@@ -1,4 +1,4 @@
-// SANG gamepad — portable host (package sang, FFI C). Owns the slot table,
+// SANG gamepad — portable host (package sang.platform.input, FFI C). Owns the slot table,
 // the hot-plug generation counter and the FFI transport; the system backend
 // (gamepad_linux.c / gamepad_win.c / gamepad_none.c) brings the devices.
 // Everything runs on the main thread; no allocation, no lock, and no view

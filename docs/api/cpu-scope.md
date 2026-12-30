@@ -2,7 +2,7 @@
 
 Package `sang.tools.profiler_cpu` (`sang/tools/profiler_cpu/cpu_scope.blood`
 over the `sang.core.platform_api.CpuScope` service) and the C registry
-`sang/platform/audio/cpu_scope.c/.h` with the
+`sang/platform/audio/cpu_scope.c` + `cpu_scope.h` with the
 `sang.platform.audio.CpuScopeLive` layer measure where main-thread and
 secondary-thread time goes, per system, with P50/P95/P99 and the worst frame —
 without allocating or locking on the record path.
@@ -86,5 +86,5 @@ per system and writes `out/scale-scopes-objects.csv` /
 pairs with scopes disabled vs enabled and prints
 `scale.scope_cost pairs=... disabled_ns_per_pair=... enabled_ns_per_pair=...`.
 
-Tests: sang/platform/audio/cpu_scope_tests.blood (disabled default, synthetic nearest-rank
+Tests: `sang/platform/audio/cpu_scope_tests.blood` (disabled default, synthetic nearest-rank
 stats, audio-thread recording through the null-mode pump).

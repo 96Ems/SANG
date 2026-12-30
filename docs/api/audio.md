@@ -202,7 +202,7 @@ Design and plug-in guide: docs/SPATIAL-AUDIO.md. Tests:
 `sang.audio.core` (`audio_reverb_tests.blood`, 8 offline tests),
 `sang.platform.audio` (`audio_spatial_host_tests.blood`,
 `audio_reverb_host_tests.blood`, 2 host tests; the load-sensitive reverb
-cost test is in `sang/audio_host_cost_tests.blood`).
+cost test is in `sang/host_tests/audio_host_cost_tests.blood`).
 
 | API | Contract |
 |---|---|

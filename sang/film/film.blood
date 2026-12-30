@@ -1,0 +1,313 @@
+/// SANG — film: generic offline capture sessions for trailers and demos.
+/// A game or a tool drives the simulation and the rendering; sang.film
+/// records one PNG frame plus one stereo floating-point audio block per
+/// fixed step, writes a stable f_XXXXX.png numbering, a 48 kHz 16-bit
+/// stereo WAV and a film.json manifest. No GPU, no audio device and no
+/// game logic here: the caller provides the frame bytes and the audio
+/// blocks, this package only records them.
+namespace sang.film
+
+pub const FILM_SCHEMA_VERSION: u64 = 1u64
+/// Frame file names are f_<index>.png with the index zero-padded to at
+/// least this many digits (the index keeps its full digits past the width).
+pub const FILM_FRAME_DIGITS: u64 = 5u64
+/// Hard bound of one plan, so a typo cannot fill a disk.
+pub const FILM_MAX_FRAMES: u64 = 1000000u64
+pub const FILM_AUDIO_CHANNELS: u64 = 2u64
+pub const FILM_AUDIO_FILE: str = "audio.wav"
+pub const FILM_MANIFEST_FILE: str = "film.json"
+
+/// Descriptor of one shoot. `frames` is the maximum number of frames the
+/// session accepts; `first_frame` is the numbering of the first image.
+/// Audio carries exactly `48000 / fps` stereo frames per image, so `fps`
+/// must divide 48000 (24, 25, 30, 50, 60, 120, 240 ...).
+pub struct FilmPlan {
+    pub out_dir: str
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+    pub frames: u64
+    pub first_frame: u64
+    pub note: str
+}
+
+/// Typed refusal of a plan or a session step; `film_error_code` gives a
+/// stable code for tests and logs.
+@derive(Copy)
+pub enum FilmError {
+    EmptyOutDir,
+    BadWidth { width: u64 },
+    BadHeight { height: u64 },
+    BadFps { fps: u64 },
+    AudioRateNotDivisible { fps: u64 },
+    NoFrames,
+    TooManyFrames { frames: u64 },
+    TooManyCaptures { planned: u64 },
+    BadAudioBlock { expected: u64, actual: u64 },
+    NoCapturedFrames,
+    AlreadyFinished,
+}
+
+/// Stable code of an error (tests, logs).
+pub fn film_error_code(err: FilmError) -> u32 {
+    match err {
+        .EmptyOutDir => 1u32,
+        .BadWidth { .. } => 2u32,
+        .BadHeight { .. } => 3u32,
+        .BadFps { .. } => 4u32,
+        .AudioRateNotDivisible { .. } => 5u32,
+        .NoFrames => 6u32,
+        .TooManyFrames { .. } => 7u32,
+        .TooManyCaptures { .. } => 8u32,
+        .BadAudioBlock { .. } => 9u32,
+        .NoCapturedFrames => 10u32,
+        .AlreadyFinished => 11u32,
+    }
+}
+
+/// Readable message for an error (diagnostic / logs).
+pub fn film_error_message(err: FilmError) -> str {
+    match err {
+        .EmptyOutDir => "output directory is empty",
+        .BadWidth { width } => "invalid width ${width} (must be at least 1)",
+        .BadHeight { height } => "invalid height ${height} (must be at least 1)",
+        .BadFps { fps } => "invalid fps ${fps} (must be at least 1)",
+        .AudioRateNotDivisible { fps } => "fps ${fps} does not divide the 48000 Hz audio rate (use 24, 25, 30, 50, 60, 120, 240 ...)",
+        .NoFrames => "a film needs at least one frame",
+        .TooManyFrames { frames } => "too many frames ${frames} (maximum ${FILM_MAX_FRAMES})",
+        .TooManyCaptures { planned } => "capture refused: the plan already has ${planned} frames",
+        .BadAudioBlock { expected, actual } => "audio block has ${actual} samples, expected ${expected} (2 x 48000 / fps, interleaved stereo)",
+        .NoCapturedFrames => "finish refused: no frame was captured",
+        .AlreadyFinished => "session is already finished",
+    }
+}
+
+/// Stereo audio frames per image at this fps, or None when fps is zero or
+/// does not divide the 48000 Hz rate.
+pub fn film_audio_frames_per_frame(fps: u64) -> Option<u64> {
+    if fps == 0u64 { return Option.None }
+    let rate: u32 = sang.assets.audio.AUDIO_SAMPLE_RATE
+    let rate64 = rate.to_u64()
+    if rate64 / fps * fps != rate64 { return Option.None }
+    Option.Some { value: rate64 / fps }
+}
+
+/// Validates a plan; answers the first problem found, None when valid.
+pub fn film_plan_validate(plan: FilmPlan) -> Option<FilmError> {
+    if plan.out_dir.is_empty() { return Option.Some { value: .EmptyOutDir } }
+    if plan.width == 0u64 { return Option.Some { value: .BadWidth { width: plan.width } } }
+    if plan.height == 0u64 { return Option.Some { value: .BadHeight { height: plan.height } } }
+    if plan.fps == 0u64 { return Option.Some { value: .BadFps { fps: plan.fps } } }
+    let per = film_audio_frames_per_frame(plan.fps)
+    if per == Option.None { return Option.Some { value: .AudioRateNotDivisible { fps: plan.fps } } }
+    if plan.frames == 0u64 { return Option.Some { value: .NoFrames } }
+    if plan.frames > FILM_MAX_FRAMES { return Option.Some { value: .TooManyFrames { frames: plan.frames } } }
+    Option.None
+}
+
+/// Stable frame file name: f_00000.png, f_00007.png, f_10000.png; the
+/// index keeps its full digits past the padding width (f_123456.png).
+pub fn film_frame_name(index: u64) -> str {
+    let digits: str = "${index}"
+    let out: str = "f_"
+    let pad = if digits.len() < FILM_FRAME_DIGITS { FILM_FRAME_DIGITS - digits.len() } else { 0u64 }
+    let k = 0u64
+    while k < pad {
+        out.push("0")
+        k += 1u64
+    }
+    out.push(digits)
+    out.push(".png")
+    out
+}
+
+/// Frame file path inside a directory (the name alone when dir is empty).
+pub fn film_frame_path(dir: str, index: u64) -> str {
+    let name = film_frame_name(index)
+    if dir.is_empty() { return name }
+    std.path.join(dir, name)
+}
+
+/// Path of the WAV file of a shoot inside its directory.
+pub fn film_audio_path(dir: str) -> str {
+    let name: str = "${FILM_AUDIO_FILE}"
+    if dir.is_empty() { return name }
+    std.path.join(dir, name)
+}
+
+/// Path of the manifest of a shoot inside its directory.
+pub fn film_manifest_path(dir: str) -> str {
+    let name: str = "${FILM_MANIFEST_FILE}"
+    if dir.is_empty() { return name }
+    std.path.join(dir, name)
+}
+
+/// Manifest of a finished shoot, written as film.json next to the frames.
+pub struct FilmManifest {
+    pub schema_version: u64
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+    pub images: u64
+    pub duration: f32
+    pub first_frame: u64
+    pub last_frame: u64
+    pub audio_sample_rate: u64
+    pub audio_channels: u64
+    pub audio_frames: u64
+    pub audio_file: str
+    pub note: str
+}
+
+/// Appends text to out as a JSON string body, escaping the characters JSON
+/// forbids (same rules as the CLI encoder: other control bytes become '?').
+priv fn film_json_push_escaped(mut out: str, text: str) {
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 34u8 { out.push(r#"\""#) } else if c == 92u8 { out.push(r#"\\"#) } else if c == 10u8 { out.push(r#"\n"#) } else if c == 13u8 { out.push(r#"\r"#) } else if c == 9u8 { out.push(r#"\t"#) } else if c < 32u8 {
+            out.push("?")
+        } else {
+            let start = i
+            i += 1u64
+            while i < text.len() {
+                let d = text.byte(i)
+                if d == 34u8 || d == 92u8 || d < 32u8 { break }
+                i += 1u64
+            }
+            out.push(text[start..i])
+            continue
+        }
+        i += 1u64
+    }
+}
+
+/// JSON string literal of text (quotes included). Public so a consumer can
+/// build its own JSON sidecars (cues, subtitles) with the same escaping.
+pub fn film_json_str(text: str) -> str {
+    let out: str = r#"""#
+    film_json_push_escaped(mut out, text)
+    out.push(r#"""#)
+    out
+}
+
+/// film.json content of a manifest. The note field is omitted when empty.
+pub fn film_manifest_json(m: FilmManifest) -> str {
+    let out: str = r#"{"schema_version": "#
+    out.push("${m.schema_version}")
+    out.push(r#", "width": "#)
+    out.push("${m.width}")
+    out.push(r#", "height": "#)
+    out.push("${m.height}")
+    out.push(r#", "fps": "#)
+    out.push("${m.fps}")
+    out.push(r#", "images": "#)
+    out.push("${m.images}")
+    out.push(r#", "duration": "#)
+    out.push("${m.duration}")
+    out.push(r#", "first_frame": "#)
+    out.push("${m.first_frame}")
+    out.push(r#", "last_frame": "#)
+    out.push("${m.last_frame}")
+    out.push(r#", "audio": {"sample_rate": "#)
+    out.push("${m.audio_sample_rate}")
+    out.push(r#", "channels": "#)
+    out.push("${m.audio_channels}")
+    out.push(r#", "frames": "#)
+    out.push("${m.audio_frames}")
+    out.push(r#", "file": "#)
+    out.push(film_json_str(m.audio_file))
+    out.push(r#"}"#)
+    if !m.note.is_empty() {
+        out.push(r#", "note": "#)
+        out.push(film_json_str(m.note))
+    }
+    out.push(r#"}"#)
+    out
+}
+
+/// One recording session. Begin with film_session_begin, call
+/// film_session_capture once per fixed step (one PNG + one interleaved
+/// stereo float audio block of exactly 2 x 48000 / fps samples), then
+/// film_session_finish writes audio.wav and film.json. The package is
+/// game-agnostic: the caller drives the simulation and provides the
+/// rendered PNG bytes and the mixed audio block of each fixed step.
+pub struct FilmSession {
+    pub plan: FilmPlan
+    /// Numbering of the next frame to write.
+    pub next_index: u64
+    /// Frames written so far.
+    pub captured: u64
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+    pub finished: bool
+}
+
+/// Validates the plan and creates the output directory (parents included).
+pub fn film_session_begin(plan: FilmPlan) -> FilmSession needs { std.sys.Fs } fails { FilmError, std.sys.IoError } {
+    match film_plan_validate(plan) {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    std.sys.Fs.make_dir_all(plan.out_dir)?
+    FilmSession {
+        plan: plan.clone(),
+        next_index: plan.first_frame,
+        captured: 0u64,
+        left: [],
+        right: [],
+        finished: false,
+    }
+}
+
+/// Records one fixed step: writes the next f_XXXXX.png and appends the
+/// audio block (interleaved stereo floats, exactly 2 x 48000 / fps
+/// samples). Refuses past the planned frame count or after finish.
+pub fn film_session_capture(mut s: FilmSession, move png: Vec<u8>, audio: [f32]) needs { std.sys.Fs } fails { FilmError, std.sys.IoError } {
+    if s.finished { fail .AlreadyFinished }
+    if s.captured >= s.plan.frames { fail .TooManyCaptures { planned: s.plan.frames } }
+    let per_frame = film_audio_frames_per_frame(s.plan.fps) ?? 0u64
+    let expected = per_frame * FILM_AUDIO_CHANNELS
+    if audio.len() != expected {
+        fail .BadAudioBlock { expected: expected, actual: audio.len() }
+    }
+    let path = film_frame_path(s.plan.out_dir, s.next_index)
+    std.sys.Fs.write(path, png)?
+    let i = 0u64
+    while i < per_frame {
+        s.left.push(audio[i * 2u64])
+        s.right.push(audio[i * 2u64 + 1u64])
+        i += 1u64
+    }
+    s.next_index += 1u64
+    s.captured += 1u64
+}
+
+/// Writes audio.wav (48 kHz 16-bit stereo) and film.json, and answers the
+/// manifest. Refuses when no frame was captured or when already finished.
+pub fn film_session_finish(mut s: FilmSession) -> FilmManifest needs { std.sys.Fs } fails { FilmError, std.sys.IoError } {
+    if s.finished { fail .AlreadyFinished }
+    if s.captured == 0u64 { fail .NoCapturedFrames }
+    s.finished = true
+    let sample_rate: u32 = sang.assets.audio.AUDIO_SAMPLE_RATE
+    let wav = sang.audio.procedural.audio_wav_bytes(s.left.view_of(), s.right.view_of())
+    std.sys.Fs.write(film_audio_path(s.plan.out_dir), wav)?
+    let manifest = FilmManifest {
+        schema_version: FILM_SCHEMA_VERSION,
+        width: s.plan.width,
+        height: s.plan.height,
+        fps: s.plan.fps,
+        images: s.captured,
+        duration: s.captured.to_f32() / s.plan.fps.to_f32(),
+        first_frame: s.plan.first_frame,
+        last_frame: s.plan.first_frame + s.captured - 1u64,
+        audio_sample_rate: sample_rate.to_u64(),
+        audio_channels: FILM_AUDIO_CHANNELS,
+        audio_frames: s.left.len(),
+        audio_file: "${FILM_AUDIO_FILE}",
+        note: s.plan.note.clone(),
+    }
+    let json = film_manifest_json(manifest)
+    std.sys.Fs.write(film_manifest_path(s.plan.out_dir), std.bytes.of_str(json))?
+    manifest
+}

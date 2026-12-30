@@ -126,7 +126,7 @@ let seq_bits = sang.core.tasks.reduce_seq<f32>(
 returns the new accumulator. `ticket_partial` and `combine` are evaluated in
 the calling thread's order for the combine step; `ticket_partial` must be
 pure with respect to shared state and write only its own return value.
-Callbacks cannot capture another closure in Blood 0.0.25 (see Limits
+Callbacks cannot capture another closure in Blood 0.0.26 (see Limits
 below).
 
 ## Semantics and guarantees
@@ -189,7 +189,7 @@ only allocations are the bounded result buffers listed above and the bounded
 
 ## Limits
 
-- **Blood 0.0.25 callback capture rule**: parallel callbacks may only read
+- **Blood 0.0.26 callback capture rule**: parallel callbacks may only read
   Shareable captures; a closure value is not Shareable, so a library wrapper
   cannot capture a closure parameter into a parallel callback
   (`worker_violation`). The callbacks of this package are therefore
@@ -200,7 +200,7 @@ only allocations are the bounded result buffers listed above and the bounded
 - **Worker ceiling**: `MAX_WORKERS = 64` (the `std.tasks` run limit).
   `parallel_chunks_into` and `par_map` use `Tasks.width()`; only
   `parallel_chunks` and `par_reduce` take an explicit worker budget.
-- **Test runner gap**: Blood 0.0.25 marks any test cone that wires
+- **Test runner gap**: Blood 0.0.26 marks any test cone that wires
   `std.tasks.Tasks.Deterministic` as VM-fiber-only, while `--release`
   requires native execution, so a Deterministic unit test cannot run in a
   `--release` package test pass. The Deterministic path is exercised by
@@ -210,7 +210,7 @@ only allocations are the bounded result buffers listed above and the bounded
   the actual workload and chunk size.
 - **No nested capture of a closure**: a callback may call `std.tasks` again
   (nested parallel work is supported by the scheduler), but it cannot capture
-  another caller closure in Blood 0.0.25.
+  another caller closure in Blood 0.0.26.
 - **Platform**: `PoolTasks` provides real OS threads on Linux and Windows;
   on WebAssembly it runs in turn with `width() == 1`. The deterministic
   `Tasks.Deterministic` layer runs inline natively and on VM fibers in the
