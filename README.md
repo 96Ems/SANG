@@ -760,6 +760,7 @@ env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
 ```
 
 The agent workflow is **read → check → propose → human review → apply**.
+Tool payloads carry `schema_version`; successful calls identify the `command`.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects
 stale bases and invalid candidates, writes atomically and verifies the result.
