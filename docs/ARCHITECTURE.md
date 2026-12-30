@@ -456,7 +456,7 @@ sang/scene/check/        scene validation and repairs package (namespace sang.sc
 sang/scene/runtime/      pure runtime plan package (namespace sang.scene.runtime, caps [], deps sang.scene + sang.scene.ops + math; 3 tests)
 sang/scene/cine/         cinematic format 2 model, evaluation and player package (namespace sang.scene.cine, caps [], deps sang.scene + sang.scene.runtime + math)
 sang/scene/cine/check/   cinematic controls package (namespace sang.scene.cine.check, caps [], deps sang.scene + sang.scene.runtime + sang.scene.check + sang.scene.cine + sang.assets.gltf + math; 6 tests)
-sang/scene/render/       shared scene/cinematic render path package (namespace sang.scene.render, caps [], deps sang.scene + sang.scene.runtime + sang.scene.cine + sang.render + sang.core.render_api + sang.assets.gltf + math + ui + sang.platform.gpu allow_ffi; C ABI export sang_gpu_frame, GPU_HOOK_ABI; 1 test)
+sang/scene/render/       shared scene/cinematic render path package (namespace sang.scene.render, caps [], deps sang.scene + sang.scene.runtime + sang.scene.cine + sang.render + sang.core.render_api + sang.assets.gltf + math + ui + sang.platform.gpu allow_ffi + sang.platform.window allow_ffi; C ABI export sang_gpu_frame, GPU_HOOK_ABI; 1 test)
 sang/collision/          pure static-geometry package (namespace sang.collision, caps [], dep math; collision.blood, solids.blood and tests)
 sang/core/platform_api/  pure host contracts package (namespace sang.core.platform_api, caps [], no deps; AudioHost and OggHost services)
 sang/core/render_api/    pure GPU contracts package (namespace sang.core.render_api, caps [], deps sang.core.platform_api + math; GpuHost service, descriptors, GpuCommands, layout structs and constants)

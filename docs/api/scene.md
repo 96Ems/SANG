@@ -155,7 +155,7 @@ Functions:
   (through `sang.resource_request`) and `scene_models_gpu_id(registry, handle)`.
 - C ABI hook: `GPU_HOOK_ABI` and `gpu_render_window(...)` (namespace
   `sang.scene.render`) export `@export("sang_gpu_frame")` and wrap
-  `sang.render.gpu_render_window` in `provide { sang.platform.gpu.GpuHostLive }`.
+  `sang.render.gpu_render_window` in `provide { sang.platform.gpu.GpuHostLive }` and references `WINDOW_PREPASS_ABI` so the window hook C object links with the GPU C object.
   The top-level `sang` bridge keeps `gpu_attach`/`gpu_detach`/`gpu_attached`
   wrappers and references `GPU_HOOK_ABI` and `WINDOW_PREPASS_ABI`.
 
