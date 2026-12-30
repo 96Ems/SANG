@@ -3,6 +3,12 @@
 Small programs and proofs built on SANG. Build or test each
 package from the repository root with `./scripts/blood ... --release`.
 
+On Linux, `BLOOD_BIN_DIR=/path/to/extracted-sdk ./scripts/package-courier`
+builds and plays a smoke test from an extracted `out/courier-linux-*.tar.gz`.
+Use the full SDK directory containing `blood` and its license files. On a
+compatible Linux host, extract the archive and run `./courier/proofs --courier`
+without the SDK, checkout or a GPU.
+
 | Example | What it shows |
 |---|---|
 | [`minimal`](minimal/) | Deterministic fixed-timestep simulation, fixed clock and isometric camera projection. |
