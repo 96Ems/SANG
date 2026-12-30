@@ -30,7 +30,9 @@ Create `package.blood`:
 Package {
     name: "my_game"
     deps: [
-        Dep { name: "sang", caps: [.Fs, .Process] },
+        Dep { name: "minimal" },
+        Dep { name: "sang.core.time" },
+        Dep { name: "sang.render" },
         Dep { name: "math" },
     ]
 }
@@ -44,7 +46,15 @@ Create `workspace.blood` at the root:
 Workspace {
     members: [
         "my_game",
-        "../sang/sang",
+        "../sang/examples/minimal",
+        "../sang/sang/core/time",
+        "../sang/sang/render",
+        "../sang/sang/core/render_api",
+        "../sang/sang/assets/textures",
+        "../sang/sang/assets/gltf",
+        "../sang/sang/tools/profiler_cpu",
+        "../sang/sang/tools/profiler_gpu",
+        "../sang/sang/platform/gpu",
         "../sang/vendor/image",
         "../sang/vendor/math",
         "../sang/vendor/ui",
@@ -79,8 +89,8 @@ test "my_game: simulation is deterministic" {
 }
 
 test "my_game: fixed clock bounds catch-up" {
-    let clock = sang.fixed_clock(0u64, 4u64)
-    let (next_clock, advance) = sang.advance_fixed(mut clock, 100_000_000u64)
+    let clock = sang.core.time.fixed_clock(0u64, 4u64)
+    let (next_clock, advance) = sang.core.time.advance_fixed(mut clock, 100_000_000u64)
     assert advance.steps <= 4u64
     assert advance.steps > 0u64
 }

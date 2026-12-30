@@ -1,0 +1,497 @@
+namespace sang.host_tests
+
+// ============================================================================
+// R6 tests — sang::gpu_tex: REAL PNG/JPEG decoding, exact sRGB conversion,
+// mipmaps in linear space, texture upload and debug WITHOUT GPU.
+//
+// Reference values come from TWO independent implementations
+// of the tested code:
+//   - Python f64 (IEC 61966-2-1 transfer function, 2x2 box filter in
+//     linear, half-up rounding) — recalculated in the proof script;
+//   - ImageMagick (independent PNG/JPEG decoding) — pixels of real assets.
+// Whole images are pinned by digests recorded from the former libpng/libjpeg
+// decoder (see "golden digests" at the end).
+// ============================================================================
+
+fn tex_near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.000001f32 }
+
+// ---------------------------------------------------------------------------
+// sRGB ↔ linear conversion (Python f64 references)
+// ---------------------------------------------------------------------------
+
+test "gpu_tex: srgb_to_linear matches the Python f64 reference" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // Python f64 references: s2l(0.5)=0.2140411405, s2l(0.04045)=0.003130804954,
+        // s2l(0.0031308)=0.0002423219814, s2l(0.25)=0.05087608817, s2l(0.75)=0.522521554.
+        assert tex_near(sang.assets.textures.gpu_tex_srgb_to_linear(0.5f32), 0.21404114f32)
+        assert tex_near(sang.assets.textures.gpu_tex_srgb_to_linear(0.04045f32), 0.0031308070f32)
+        assert tex_near(sang.assets.textures.gpu_tex_srgb_to_linear(0.0031308f32), 0.00024232198f32)
+        assert tex_near(sang.assets.textures.gpu_tex_srgb_to_linear(0.25f32), 0.050876088f32)
+        assert tex_near(sang.assets.textures.gpu_tex_srgb_to_linear(0.75f32), 0.52252155f32)
+        // Bornes et clamp hors domaine [0,1].
+        assert sang.assets.textures.gpu_tex_srgb_to_linear(0.0f32) == 0.0f32
+        assert sang.assets.textures.gpu_tex_srgb_to_linear(1.0f32) == 1.0f32
+        assert sang.assets.textures.gpu_tex_srgb_to_linear(-0.5f32) == 0.0f32
+        assert sang.assets.textures.gpu_tex_srgb_to_linear(2.0f32) == 1.0f32
+    }
+}
+
+test "gpu_tex: linear_to_srgb matches the Python f64 reference" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // Python f64 references: l2s(0.5)=0.7353569831, l2s(0.25)=0.5370987305,
+        // l2s(0.75)=0.8808250211, l2s(0.0031308)=0.040449936.
+        assert tex_near(sang.assets.textures.gpu_tex_linear_to_srgb(0.5f32), 0.73535698f32)
+        assert tex_near(sang.assets.textures.gpu_tex_linear_to_srgb(0.25f32), 0.53709873f32)
+        assert tex_near(sang.assets.textures.gpu_tex_linear_to_srgb(0.75f32), 0.88082502f32)
+        assert tex_near(sang.assets.textures.gpu_tex_linear_to_srgb(0.0031308f32), 0.040449936f32)
+        assert sang.assets.textures.gpu_tex_linear_to_srgb(0.0f32) == 0.0f32
+        assert sang.assets.textures.gpu_tex_linear_to_srgb(1.0f32) == 1.0f32
+        assert sang.assets.textures.gpu_tex_linear_to_srgb(-1.0f32) == 0.0f32
+        assert sang.assets.textures.gpu_tex_linear_to_srgb(5.0f32) == 1.0f32
+    }
+}
+
+test "gpu_tex: exact sRGB round-trip on the 256 bytes" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // For each byte b: linear_to_srgb(srgb_to_linear(b/255)) * 255
+        // half-up rounding must give back b EXACTLY (no drift of
+        // quantization on the complete chain).
+        for b in 0..256u64 {
+            let c = b.to_f32() / 255.0f32
+            let back = sang.assets.textures.gpu_tex_linear_to_srgb(sang.assets.textures.gpu_tex_srgb_to_linear(c))
+            let bb = (back * 255.0f32 + 0.5f32).floor().to_i64()
+            assert bb == b.to_i64()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mipmaps: dimensions, 2×2 box generation in linear, errors
+// ---------------------------------------------------------------------------
+
+test "gpu_tex: mip_levels and mip_next_dims (full chain)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        assert sang.assets.textures.gpu_tex_mip_levels(1024u64, 1024u64) == 11u64
+        assert sang.assets.textures.gpu_tex_mip_levels(32u64, 32u64) == 6u64
+        assert sang.assets.textures.gpu_tex_mip_levels(1u64, 1u64) == 1u64
+        assert sang.assets.textures.gpu_tex_mip_levels(3u64, 3u64) == 2u64
+        assert sang.assets.textures.gpu_tex_mip_levels(5u64, 3u64) == 3u64
+        assert sang.assets.textures.gpu_tex_mip_levels(0u64, 5u64) == 0u64
+        assert sang.assets.textures.gpu_tex_mip_levels(7u64, 0u64) == 0u64
+        assert sang.assets.textures.gpu_tex_mip_next_dims(1024u64, 1024u64) == (512u64, 512u64)
+        assert sang.assets.textures.gpu_tex_mip_next_dims(5u64, 3u64) == (2u64, 1u64)
+        assert sang.assets.textures.gpu_tex_mip_next_dims(1u64, 1u64) == (1u64, 1u64)
+        assert sang.assets.textures.gpu_tex_mip_next_dims(3u64, 7u64) == (1u64, 3u64)
+    }
+}
+
+test "gpu_tex: generate_mip 2×2 → 1×1 in linear space (Python reference)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // 4 texels: red, green, blue, white (alpha 255). Average in
+        // LINEAR then sRGB half-up re-encoding → (188,188,188,255)
+        // (independent Python f64 reference; an average in sRGB space
+        // would give (191,191,191) — the test discriminates both).
+        let src: Vec<u8> = [
+            255u8, 0u8, 0u8, 255u8,
+            0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8,
+            255u8, 255u8, 255u8, 255u8,
+        ]
+        let res = sang.assets.textures.gpu_tex_generate_mip(src.view_of(), 2u64, 2u64)
+        match res {
+            .Err(code) => assert false,
+            .Ok(dst) => {
+                assert dst.len() == 4u64
+                assert dst[0u64] == 188u8
+                assert dst[1u64] == 188u8
+                assert dst[2u64] == 188u8
+                assert dst[3u64] == 255u8
+            },
+        }
+    }
+}
+
+test "gpu_tex: generate_mip 3x3 -> 1x1 with edge clamp (Python reference)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // 3x3 image: corner (0,0) red, the 8 others blue. The 1x1 level
+        // averages texels (0,0),(1,0),(0,1),(1,1) = red + 3 blues
+        // (index 2 are clamped but not reached here) -> reference
+        // Python f64 : (137, 0, 225, 255).
+        let src: Vec<u8> = []
+        for y in 0..3u64 {
+            for x in 0..3u64 {
+                if x == 0u64 && y == 0u64 {
+                    src.push(255u8); src.push(0u8); src.push(0u8); src.push(255u8)
+                } else {
+                    src.push(0u8); src.push(0u8); src.push(255u8); src.push(255u8)
+                }
+            }
+        }
+        let res = sang.assets.textures.gpu_tex_generate_mip(src.view_of(), 3u64, 3u64)
+        match res {
+            .Err(code) => assert false,
+            .Ok(dst) => {
+                assert dst.len() == 4u64
+                assert dst[0u64] == 137u8
+                assert dst[1u64] == 0u8
+                assert dst[2u64] == 225u8
+                assert dst[3u64] == 255u8
+            },
+        }
+    }
+}
+
+test "gpu_tex: generate_mip explicit errors (zero dimensions, short source)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        let src: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        // Zero dimensions -> ARG error via the wrapper.
+        match sang.assets.textures.gpu_tex_generate_mip(src.view_of(), 0u64, 2u64) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_ARG,
+        }
+        // Source shorter than its dimensions (4x4 requires 64 bytes) -> ARG.
+        match sang.assets.textures.gpu_tex_generate_mip(src.view_of(), 4u64, 4u64) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_ARG,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe / decode: explicit errors + encoder→decoder round-trip
+// ---------------------------------------------------------------------------
+
+test "gpu_tex: probe and decode explicitly refuse invalid inputs" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // Vide → ARG (1).
+        let empty: Vec<u8> = []
+        match sang.assets.textures.gpu_tex_probe(empty.view_of()) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_ARG,
+        }
+        // Magic inconnu → FORMAT (2).
+        let garbage: Vec<u8> = [104u8, 101u8, 108u8, 108u8, 111u8, 32u8, 119u8, 111u8, 114u8, 108u8, 100u8, 33u8]
+        match sang.assets.textures.gpu_tex_probe(garbage.view_of()) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_FORMAT,
+        }
+        // Truncated PNG (signature + incomplete IHDR start) → DIM (6).
+        let trunc: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+                              0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8]
+        match sang.assets.textures.gpu_tex_probe(trunc.view_of()) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_DIM,
+        }
+    }
+}
+
+test "gpu_tex: PNG encoder → decoder round-trip (identical pixels)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        // 4x3 RGB image with known patterns, encoded by encode_png_rgb (existing,
+        // deflate stored) then decoded:
+        // RGB pixels must be identical and alpha at 255.
+        let w = 4u64
+        let h = 3u64
+        let pixels: Vec<u8> = []
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push((x * 60u64).to_u8())
+                pixels.push((y * 100u64).to_u8())
+                pixels.push((x + y * 4u64).to_u8() * 10u8)
+            }
+        }
+        let png = sang.assets.textures.encode_png_rgb(w, h, pixels.view_of())
+        let probed = sang.assets.textures.gpu_tex_probe(png.view_of())
+        match probed {
+            .Err(code) => assert false,
+            .Ok(dims) => {
+                assert dims.0 == w
+                assert dims.1 == h
+                assert dims.2 == sang.assets.textures.GPU_TEX_FMT_PNG
+            },
+        }
+        let dec = sang.assets.textures.gpu_tex_decode(png.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG)
+        match dec {
+            .Err(code) => assert false,
+            .Ok(img) => {
+                assert img.width == w
+                assert img.height == h
+                assert img.format == sang.assets.textures.GPU_TEX_FMT_PNG
+                assert img.rgba.len() == w * h * 4u64
+                for i in 0..w * h {
+                    assert img.rgba[i * 4u64] == pixels[i * 3u64]
+                    assert img.rgba[i * 4u64 + 1u64] == pixels[i * 3u64 + 1u64]
+                    assert img.rgba[i * 4u64 + 2u64] == pixels[i * 3u64 + 2u64]
+                    assert img.rgba[i * 4u64 + 3u64] == 255u8
+                }
+            },
+        }
+        // Declared mime check: PNG declared JPEG → MIME (8).
+        let dec2 = sang.assets.textures.gpu_tex_decode(png.view_of(), sang.assets.textures.GPU_TEX_FMT_JPEG)
+        match dec2 {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_MIME,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding of REAL embedded images (ImageMagick references)
+// ---------------------------------------------------------------------------
+
+test "gpu_tex: real decoding of the goblin PNG atlas (32×32, ImageMagick pixels)" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        let file = sang.assets.gltf.glb_load_file("assets/models/goblin.glb")?
+        let bytes = sang.assets.gltf.glb_image_bytes(file, 0u64)?
+        let dec = sang.assets.textures.gpu_tex_decode(bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG)
+        match dec {
+            .Err(code) => assert false,
+            .Ok(img) => {
+                assert img.width == 32u64
+                assert img.height == 32u64
+                assert img.format == sang.assets.textures.GPU_TEX_FMT_PNG
+                // ImageMagick reference pixels (independent decoding).
+                let px00 = gpu_tex_pixel_of(img, 0u64, 0u64)
+                assert px00 == (103u64, 110u64, 108u64, 255u64)
+                let px1616 = gpu_tex_pixel_of(img, 16u64, 16u64)
+                assert px1616 == (55u64, 90u64, 113u64, 255u64)
+                let px3131 = gpu_tex_pixel_of(img, 31u64, 31u64)
+                assert px3131 == (255u64, 255u64, 255u64, 255u64)
+                let px520 = gpu_tex_pixel_of(img, 5u64, 20u64)
+                assert px520 == (105u64, 81u64, 64u64, 255u64)
+            },
+        }
+    }
+}
+
+test "gpu_tex: real decoding of the Fox PNG (1024×1024) and the progressive CesiumMan JPEG" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        // Fox : PNG 1024×1024 truecolor.
+        let fox = sang.assets.gltf.glb_load_file("assets/models/Fox.glb")?
+        let fox_bytes = sang.assets.gltf.glb_image_bytes(fox, 0u64)?
+        match sang.assets.textures.gpu_tex_decode(fox_bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG) {
+            .Err(code) => assert false,
+            .Ok(img) => {
+                assert img.width == 1024u64
+                assert img.height == 1024u64
+                assert gpu_tex_pixel_of(img, 0u64, 0u64) == (67u64, 63u64, 30u64, 255u64)
+                assert gpu_tex_pixel_of(img, 512u64, 512u64) == (219u64, 135u64, 41u64, 255u64)
+                assert gpu_tex_pixel_of(img, 100u64, 100u64) == (83u64, 52u64, 16u64, 255u64)
+            },
+        }
+        // CesiumMan: PROGRESSIVE JPEG (SOF2) 1024×1024; ImageMagick reference pixels.
+        let cesium = sang.assets.gltf.glb_load_file("assets/models/CesiumMan.glb")?
+        let cesium_bytes = sang.assets.gltf.glb_image_bytes(cesium, 0u64)?
+        match sang.assets.textures.gpu_tex_decode(cesium_bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_JPEG) {
+            .Err(code) => assert false,
+            .Ok(img) => {
+                assert img.width == 1024u64
+                assert img.height == 1024u64
+                assert img.format == sang.assets.textures.GPU_TEX_FMT_JPEG
+                assert gpu_tex_pixel_of(img, 0u64, 0u64) == (255u64, 255u64, 255u64, 255u64)
+                assert gpu_tex_pixel_of(img, 621u64, 24u64) == (91u64, 135u64, 38u64, 255u64)
+                assert gpu_tex_pixel_of(img, 456u64, 15u64) == (107u64, 173u64, 223u64, 255u64)
+            },
+        }
+        // Cross-check of mime: the JPEG declared PNG -> MIME error.
+        match sang.assets.textures.gpu_tex_decode(cesium_bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_MIME,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texture upload + debug WITHOUT GPU (CPU copies of levels)
+// ---------------------------------------------------------------------------
+
+test "gpu_tex: upload_texture + tex_info + tex_read_pixel (CPU copies, without GPU)" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        sang.render.gpu_reset()
+        let file = sang.assets.gltf.glb_load_file("assets/models/goblin.glb")?
+        let bytes = sang.assets.gltf.glb_image_bytes(file, 0u64)?
+        let sampler = sang.assets.gltf.glb_sampler_default()
+        let id = sang.render.gpu_upload_texture(bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG, sampler)
+        assert id != 0u64
+        assert sang.render.gpu_tex_count() == 1u64
+        let info = sang.render.gpu_tex_info(id)
+        match info {
+            .None => assert false,
+            .Some(i) => {
+                assert i.width == 32u64
+                assert i.height == 32u64
+                assert i.levels == 6u64          // full chain 32→1
+                assert i.format == sang.assets.textures.GPU_TEX_FMT_PNG
+                assert i.gpu_ready == 0u64       // no device in tests
+            },
+        }
+        // Level 0: pixels identical to decoding (ImageMagick reference).
+        match sang.render.gpu_tex_read_pixel(id, 0u64, 0u64, 0u64) {
+            .None => assert false,
+            .Some(px) => assert px == (103u64, 110u64, 108u64, 255u64),
+        }
+        match sang.render.gpu_tex_read_pixel(id, 0u64, 16u64, 16u64) {
+            .None => assert false,
+            .Some(px) => assert px == (55u64, 90u64, 113u64, 255u64),
+        }
+        // Level 1 (16x16): Python f64 reference of linear box filter.
+        match sang.render.gpu_tex_read_pixel(id, 1u64, 0u64, 0u64) {
+            .None => assert false,
+            .Some(px) => assert px == (194u64, 195u64, 194u64, 255u64),
+        }
+        match sang.render.gpu_tex_read_pixel(id, 1u64, 8u64, 8u64) {
+            .None => assert false,
+            .Some(px) => assert px == (55u64, 90u64, 113u64, 255u64),
+        }
+        // Level 2 (8x8): Python reference.
+        match sang.render.gpu_tex_read_pixel(id, 2u64, 0u64, 0u64) {
+            .None => assert false,
+            .Some(px) => assert px == (231u64, 231u64, 229u64, 255u64),
+        }
+        // Hors bornes → None (fail-closed).
+        assert sang.render.gpu_tex_read_pixel(id, 6u64, 0u64, 0u64) is .None
+        assert sang.render.gpu_tex_read_pixel(id, 0u64, 32u64, 0u64) is .None
+        assert sang.render.gpu_tex_read_pixel(id, 0u64, 0u64, 32u64) is .None
+        // Free → stale id refused.
+        assert sang.render.gpu_free_texture(id)
+        assert sang.render.gpu_tex_count() == 0u64
+        assert sang.render.gpu_tex_info(id) is .None
+        assert sang.render.gpu_tex_read_pixel(id, 0u64, 0u64, 0u64) is .None
+        assert !sang.render.gpu_free_texture(id)
+    }
+}
+
+test "gpu_tex: upload explicitly refuses invalid inputs" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let sampler = sang.assets.gltf.glb_sampler_default()
+        // Octets invalides → id 0 + last_error TEX (13).
+        let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8]
+        let id = sang.render.gpu_upload_texture(garbage.view_of(), 0u64, sampler)
+        assert id == 0u64
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_TEX
+        // Params de sampler invalides → id 0 + BAD_ARG (2).
+        let bad_sampler = sang.assets.gltf.GlbSamplerInfo {
+            mag_filter: 9999u64,
+            min_filter: sang.assets.gltf.GLB_FILTER_LINEAR,
+            wrap_s: sang.assets.gltf.GLB_WRAP_REPEAT,
+            wrap_t: sang.assets.gltf.GLB_WRAP_REPEAT,
+        }
+        let id2 = sang.render.gpu_upload_texture(garbage.view_of(), 0u64, bad_sampler)
+        assert id2 == 0u64
+        assert sang.render.gpu_last_error() == 2u64
+        sang.render.gpu_reset()
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+test "gpu_tex: generate_mip_chain produces the complete chain at correct dimensions" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        let file = sang.assets.gltf.glb_load_file("assets/models/goblin.glb")?
+        let bytes = sang.assets.gltf.glb_image_bytes(file, 0u64)?
+        match sang.assets.textures.gpu_tex_decode(bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG) {
+            .Err(code) => assert false,
+            .Ok(img) => {
+                match sang.assets.textures.gpu_tex_generate_mip_chain(img) {
+                    .Err(code) => assert false,
+                    .Ok(chain) => {
+                        assert chain.len() == 6u64
+                        assert chain[0u64].len() == 32u64 * 32u64 * 4u64
+                        assert chain[1u64].len() == 16u64 * 16u64 * 4u64
+                        assert chain[2u64].len() == 8u64 * 8u64 * 4u64
+                        assert chain[3u64].len() == 4u64 * 4u64 * 4u64
+                        assert chain[4u64].len() == 2u64 * 2u64 * 4u64
+                        assert chain[5u64].len() == 1u64 * 1u64 * 4u64
+                        // Level 0 is the copy of the decoding.
+                        assert chain[0u64][0u64] == 103u8
+                        assert chain[0u64][1u64] == 110u8
+                        // Level 1 (0,0) corresponds to the Python reference.
+                        assert chain[1u64][0u64] == 194u8
+                        assert chain[1u64][1u64] == 195u8
+                        assert chain[1u64][2u64] == 194u8
+                    },
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// RGBA pixel of a decoded image at coordinates (x, y) as u64.
+fn gpu_tex_pixel_of(img: sang.assets.textures.GpuTexImage, x: u64, y: u64) -> (u64, u64, u64, u64) {
+    let o = (y * img.width + x) * 4u64
+    (img.rgba[o].to_u64(), img.rgba[o + 1u64].to_u64(), img.rgba[o + 2u64].to_u64(), img.rgba[o + 3u64].to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// R2 — memory ceilings: dimensions and bytes of level 0 refused AT PROBE,
+// before any allocation (a 16384x16384 image caused ~1 GiB of malloc
+// before any check). 4096x4096 = 64 MiB exactly remains ACCEPTED
+// (inclusive limit), conforming to the documented contract.
+// ---------------------------------------------------------------------------
+
+/// Pushes a big-endian u32 (div/mod arithmetic, without shifts).
+fn tex_push_u32_be(mut out: Vec<u8>, v: u64) {
+    out.push((v / 16777216u64 % 256u64).to_u8())
+    out.push((v / 65536u64 % 256u64).to_u8())
+    out.push((v / 256u64 % 256u64).to_u8())
+    out.push((v % 256u64).to_u8())
+}
+
+/// Fake PNG header of 33 bytes (signature + complete IHDR) with dimensions
+/// chosen — sufficient for the probe (which does not check the CRC).
+fn tex_fake_png_header(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(33u64)
+    for b in [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8] { out.push(b) }
+    for b in [0u8, 0u8, 0u8, 13u8] { out.push(b) } // longueur IHDR = 13
+    for b in [0x49u8, 0x48u8, 0x44u8, 0x52u8] { out.push(b) } // "IHDR"
+    tex_push_u32_be(mut out, w)
+    tex_push_u32_be(mut out, h)
+    // bit depth 8, color type 6 (RGBA), compression 0, filter 0, interlace 0, fake CRC
+    for b in [8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { out.push(b) }
+    out
+}
+
+test "gpu_tex R6: R2 ceilings refused at probe BEFORE allocation" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        // 8192x8192 (256 MiB level 0): dimension beyond the 4096 ceiling.
+        let huge = tex_fake_png_header(8192u64, 8192u64)
+        match sang.assets.textures.gpu_tex_probe(huge.view_of()) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_DIM,
+        }
+        // 4097x1: a single dimension beyond 4096 is enough to refuse.
+        let wide = tex_fake_png_header(4097u64, 1u64)
+        match sang.assets.textures.gpu_tex_probe(wide.view_of()) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_DIM,
+        }
+        // 4096×4096 = 64 MiB exactement : limite INCLUSIVE, le probe accepte.
+        let maxok = tex_fake_png_header(4096u64, 4096u64)
+        match sang.assets.textures.gpu_tex_probe(maxok.view_of()) {
+            .Ok(t) => {
+                assert t.0 == 4096u64
+                assert t.1 == 4096u64
+                assert t.2 == sang.assets.textures.GPU_TEX_FMT_PNG
+            },
+            .Err(_) => assert false,
+        }
+        // Upload: explicit refusal id 0 + GPU error 13, WITHOUT allocation
+        // giant (the probe fails before the level 0 malloc) and without
+        // to consume a texture slot.
+        let id = sang.render.gpu_upload_texture(huge.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG, sang.assets.gltf.glb_sampler_default())
+        assert id == 0u64
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_TEX
+        assert sang.render.gpu_tex_count() == 0u64
+        // Truncated header (< 33 bytes): also refused (robustness).
+        let short: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        match sang.assets.textures.gpu_tex_probe(short.view_of()) {
+            .Ok(_) => assert false,
+            .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_DIM,
+        }
+    }
+}

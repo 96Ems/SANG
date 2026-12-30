@@ -1,0 +1,103 @@
+namespace sang.host_tests
+
+// ============================================================================
+// Tests of CPU reference clipping (sang::gpu_clip) — geometric ground truth
+// for hardware near/far clipping.
+// ============================================================================
+
+fn clip_near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.0001f32 }
+
+/// Demo camera shared with the viewer: perspective, eye (0,0,5), near 0.5.
+fn clip_demo_camera() -> sang.render.Camera {
+    sang.render.Camera {
+        eye: math.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+        target: math.Vec3.ZERO,
+        up: math.Vec3.Y,
+        fov_y_rad: std.f32.PI / 3.0f32,
+        z_near: 0.5f32,
+        z_far: 50.0f32,
+    }
+}
+
+fn clip_to_clip(vp: math.Mat4, p: math.Vec3) -> math.Vec4 {
+    vp.mul_vec4(p.extend(1.0f32))
+}
+
+test "gpu_clip: a triangle entirely in the near/far volume is unchanged" {
+    let vp = sang.render.view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // Triangle near the origin, well inside the frustum.
+    let a = clip_to_clip(vp, math.Vec3.new(-0.5f32, -0.5f32, 0.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(0.5f32, -0.5f32, 0.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.5f32, 0.0f32))
+    assert sang.render.clip_inside_near_far(a, 0.0001f32)
+    assert sang.render.clip_inside_near_far(b, 0.0001f32)
+    assert sang.render.clip_inside_near_far(c, 0.0001f32)
+    let out = sang.render.clip_triangle_near_far(a, b, c)
+    assert out.len() == 3u64
+    assert clip_near(out[0u64].x, a.x) && clip_near(out[0u64].z, a.z)
+}
+
+test "gpu_clip: a triangle entirely behind the near plane is entirely clipped" {
+    let vp = sang.render.view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // All vertices behind the camera (world z > 5): w < 0 and z < 0.
+    let a = clip_to_clip(vp, math.Vec3.new(-0.5f32, -0.5f32, 6.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(0.5f32, -0.5f32, 6.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.5f32, 7.0f32))
+    assert a.w < 0.0f32
+    let out = sang.render.clip_triangle_near_far(a, b, c)
+    assert out.len() == 0u64
+}
+
+test "gpu_clip: a vertex behind the near plane does NOT drop the triangle — the clipped polygon is a valid quad" {
+    let vp = sang.render.view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // The demo "near" triangle: A and B in front of near (world z = 3.0,
+    // near plane at world z = 4.5), C behind the camera (world z = 6.5 → w < 0).
+    let a = clip_to_clip(vp, math.Vec3.new(-1.0f32, -1.0f32, 3.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(1.0f32, -1.0f32, 3.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.6f32, 6.5f32))
+    // Geometric precondition: C is indeed behind near (w < 0), A and B are not.
+    assert c.w < 0.0f32
+    assert sang.render.clip_inside_near_far(a, 0.0001f32)
+    assert sang.render.clip_inside_near_far(b, 0.0001f32)
+    // The old 2D path dropped this triangle (one invisible vertex); the CPU
+    // reference and the GPU rasterizer produce a visible quad.
+    let out = sang.render.clip_triangle_near_far(a, b, c)
+    assert out.len() == 4u64
+    for v in out {
+        assert sang.render.clip_inside_near_far(v, 0.001f32)
+    }
+    // The two new vertices are on the near plane (z = 0 in clip space).
+    let on_near = 0u64
+    for v in out {
+        if v.z.abs() <= 0.001f32 { on_near += 1u64 }
+    }
+    assert on_near == 2u64
+    // The projected quad has nonzero area in the 640x480 viewport.
+    let s0 = sang.render.clip_to_screen(out[0u64], 640.0f32, 480.0f32)
+    let s1 = sang.render.clip_to_screen(out[1u64], 640.0f32, 480.0f32)
+    let s2 = sang.render.clip_to_screen(out[2u64], 640.0f32, 480.0f32)
+    let area2 = (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
+    assert area2.abs() > 1000.0f32
+}
+
+test "gpu_clip: the far plane also clips (z > w)" {
+    let vp = sang.render.view_projection(clip_demo_camera(), 640.0f32, 480.0f32)
+    // Two nearby vertices, one beyond far (world z = -60, far at 50).
+    let a = clip_to_clip(vp, math.Vec3.new(-0.5f32, -0.5f32, 0.0f32))
+    let b = clip_to_clip(vp, math.Vec3.new(0.5f32, -0.5f32, 0.0f32))
+    let c = clip_to_clip(vp, math.Vec3.new(0.0f32, 0.5f32, -60.0f32))
+    assert c.z > c.w // beyond far
+    let out = sang.render.clip_triangle_near_far(a, b, c)
+    assert out.len() == 4u64
+    for v in out {
+        assert sang.render.clip_inside_near_far(v, 0.001f32)
+    }
+}
+
+test "gpu_clip: clip_to_screen projects the NDC center to the viewport center" {
+    let c = sang.render.clip_to_screen(math.Vec4.new(0.0f32, 0.0f32, 0.5f32, 1.0f32), 640.0f32, 480.0f32)
+    assert clip_near(c.x, 320.0f32) && clip_near(c.y, 240.0f32)
+    // NDC +Y is toward the top of the screen (pixel Y toward the bottom).
+    let top = sang.render.clip_to_screen(math.Vec4.new(0.0f32, 1.0f32, 0.5f32, 1.0f32), 640.0f32, 480.0f32)
+    assert clip_near(top.y, 0.0f32)
+}

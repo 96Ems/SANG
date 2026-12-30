@@ -1,0 +1,220 @@
+/// Tests of the normal-map texture increment (tex_normal.blood): linear data
+/// (level 0 RGB byte-identical, never sRGB), renormalized mips, the Toksvig
+/// factor in alpha, the flat-map identity, the upload flag and the measured
+/// chain memory. Golden bytes are hand-computed from the contracts:
+/// component = byte/255*2-1 (128 -> 1/255, 255 -> 1, 0 -> -1), 2x2 box in
+/// normal space, renormalize, half-up quantization floor(x*255+0.5).
+namespace sang.host_tests
+
+/// |a - b| <= eps, without relying on std.f64.abs.
+priv fn tn_near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+/// Test-local decode of a stored channel byte (f64, like the implementation).
+priv fn tn_component(b: u8) -> f64 { b.to_f64() / 255.0 * 2.0 - 1.0 }
+
+/// Builds a GpuTexImage from raw RGBA bytes.
+priv fn tn_image(w: u64, h: u64, px: [u8]) -> sang.assets.textures.GpuTexImage {
+    let rgba = Vec.with_capacity<u8>(px.len())
+    for i in 0..px.len() { rgba.push(px[i]) }
+    sang.assets.textures.GpuTexImage { width: w, height: h, format: sang.assets.textures.GPU_TEX_FMT_PNG, rgba }
+}
+
+test "tex_normal: level 0 keeps the authored RGB and stamps the length in alpha" {
+    // 2x1: (255,128,128) and (0,128,128), authored alpha 7 and 9. Both
+    // authored lengths are sqrt(1 + 2/255^2) > 1, clamped to 1 -> alpha 255.
+    let chain = sang.assets.textures.gpu_tex_normal_chain(tn_image(2u64, 1u64, [255u8, 128u8, 128u8, 7u8, 0u8, 128u8, 128u8, 9u8]))
+    assert chain.len() == 12u64
+    assert chain[0u64] == 255u8 && chain[1u64] == 128u8 && chain[2u64] == 128u8 && chain[3u64] == 255u8
+    assert chain[4u64] == 0u8 && chain[5u64] == 128u8 && chain[6u64] == 128u8 && chain[7u64] == 255u8
+    // 1x1 sub-unit authored normal (191,128,128): length ~0.4981 -> alpha 127.
+    let single = sang.assets.textures.gpu_tex_normal_chain(tn_image(1u64, 1u64, [191u8, 128u8, 128u8, 5u8]))
+    assert single.len() == 4u64
+    assert single[0u64] == 191u8 && single[1u64] == 128u8 && single[2u64] == 128u8 && single[3u64] == 127u8
+}
+
+test "tex_normal: mips are filtered in normal space, renormalized, Toksvig in alpha" {
+    // 2x1 opposing pair (255,128,128) / (0,128,128): the clamped box sees each
+    // texel twice, sum = (0, 4/255, 4/255), filtered length = sqrt(2)/255,
+    // unit direction (0, 1/sqrt(2), 1/sqrt(2)) -> (128, 218, 218), alpha 1.
+    let chain = sang.assets.textures.gpu_tex_normal_chain(tn_image(2u64, 1u64, [255u8, 128u8, 128u8, 0u8, 0u8, 128u8, 128u8, 0u8]))
+    assert chain.len() == 12u64
+    assert chain[8u64] == 128u8 && chain[9u64] == 218u8 && chain[10u64] == 218u8 && chain[11u64] == 1u8
+}
+
+test "tex_normal: a cancelled average falls back to the flat normal, alpha 0" {
+    // 2x1: (255,255,255) and (0,0,0) decode to (1,1,1) and (-1,-1,-1): the box
+    // sum is exactly zero -> flat fallback, deterministic, never NaN.
+    let chain = sang.assets.textures.gpu_tex_normal_chain(tn_image(2u64, 1u64, [255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8]))
+    assert chain.len() == 12u64
+    // Level 0 alpha: authored length sqrt(3) > 1, clamped to 1 -> 255.
+    assert chain[3u64] == 255u8 && chain[7u64] == 255u8
+    // Level 1: flat normal (128,128,255), alpha 0.
+    assert chain[8u64] == 128u8 && chain[9u64] == 128u8 && chain[10u64] == 255u8 && chain[11u64] == 0u8
+}
+
+test "tex_normal: a flat map stays flat at every level" {
+    let px = Vec.filled<u8>(64u64, 0u8)
+    for i in 0..16u64 {
+        px[i * 4u64] = 128u8
+        px[i * 4u64 + 1u64] = 128u8
+        px[i * 4u64 + 2u64] = 255u8
+        px[i * 4u64 + 3u64] = 255u8
+    }
+    let chain = sang.assets.textures.gpu_tex_normal_chain(tn_image(4u64, 4u64, px.view_of()))
+    // levels(4,4) = 3: 16 + 4 + 1 texels = 84 bytes, all (128,128,255,255).
+    assert chain.len() == 84u64
+    let t = 0u64
+    while t < 21u64 {
+        let o = t * 4u64
+        assert chain[o] == 128u8 && chain[o + 1u64] == 128u8 && chain[o + 2u64] == 255u8 && chain[o + 3u64] == 255u8
+        t += 1u64
+    }
+}
+
+test "tex_normal: every mip texel is a unit normal within quantization" {
+    // 4x4 of varied normals (u64 -> u8 wraps mod 256); each level >= 1 texel
+    // must decode to a unit vector (renormalized) or the flat fallback.
+    let px = Vec.filled<u8>(64u64, 0u8)
+    for i in 0..16u64 {
+        px[i * 4u64] = (i * 37u64).to_u8()
+        px[i * 4u64 + 1u64] = (i * 91u64 + 5u64).to_u8()
+        px[i * 4u64 + 2u64] = (200u64 + i * 17u64).to_u8()
+        px[i * 4u64 + 3u64] = 255u8
+    }
+    let chain = sang.assets.textures.gpu_tex_normal_chain(tn_image(4u64, 4u64, px.view_of()))
+    assert chain.len() == 84u64
+    // Levels 1 and 2 are the texels 16..21 (byte offsets 64 and 80).
+    let t = 16u64
+    while t < 21u64 {
+        let o = t * 4u64
+        let nx = tn_component(chain[o])
+        let ny = tn_component(chain[o + 1u64])
+        let nz = tn_component(chain[o + 2u64])
+        let l2 = nx * nx + ny * ny + nz * nz
+        assert l2 > 0.94 && l2 < 1.06
+        t += 1u64
+    }
+}
+
+test "tex_normal: toksvig roughness is identity at length 1 and grows as detail is lost" {
+    assert sang.assets.textures.normal_toksvig_roughness(0.5f32, 1.0f32) == 0.5f32
+    assert sang.assets.textures.normal_toksvig_roughness(0.0f32, 1.0f32) == 0.0f32
+    assert sang.assets.textures.normal_toksvig_roughness(0.5f32, 0.0f32) == 1.0f32
+    assert sang.assets.textures.normal_toksvig_roughness(0.5f32, 2.0f32) == 0.5f32
+    assert sang.assets.textures.normal_toksvig_roughness(-1.0f32, 1.0f32) == 0.0f32
+    assert sang.assets.textures.normal_toksvig_roughness(0.4f32, 0.8f32) > sang.assets.textures.normal_toksvig_roughness(0.4f32, 1.0f32)
+    assert sang.assets.textures.normal_toksvig_roughness(0.4f32, 0.5f32) > sang.assets.textures.normal_toksvig_roughness(0.4f32, 0.8f32)
+    assert sang.assets.textures.normal_toksvig_roughness(0.4f32, 0.0f32) >= sang.assets.textures.normal_toksvig_roughness(0.4f32, 0.5f32)
+    // sqrt(0.25 + 0.36) = sqrt(0.61) ~ 0.7810.
+    assert tn_near(sang.assets.textures.normal_toksvig_roughness(0.5f32, 0.8f32).to_f64(), 0.7810, 0.001)
+}
+
+test "tex_normal: upload flags a linear data texture and keeps level 0 RGB identical" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        sang.render.gpu_reset()
+        let file = std.sys.Fs.read("assets/textures/interlaced-rgba.png")?
+        let color_id = sang.render.gpu_upload_texture(file.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG, sang.assets.gltf.glb_sampler_default())
+        let normal_id = sang.render.gpu_upload_normal_texture(file.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG, sang.assets.gltf.glb_sampler_default())
+        assert color_id != 0u64 && normal_id != 0u64
+        match sang.render.gpu_tex_info(color_id) {
+            .None => assert false,
+            .Some(info) => assert info.normal == 0u64,
+        }
+        match sang.render.gpu_tex_info(normal_id) {
+            .None => assert false,
+            .Some(info) => {
+                assert info.normal == 1u64
+                assert (info.width, info.height, info.levels) == (17u64, 33u64, 6u64)
+            },
+        }
+        // Level 0 RGB: identical between the color and the normal upload
+        // (linear data, never sRGB); alpha may differ (stamped length).
+        let x = 0u64
+        while x < 17u64 {
+            let y = 0u64
+            while y < 33u64 {
+                let c = sang.render.gpu_tex_read_pixel(color_id, 0u64, x, y)
+                let n = sang.render.gpu_tex_read_pixel(normal_id, 0u64, x, y)
+                if c is .Some(cc) {
+                    if n is .Some(nn) {
+                        assert cc.0 == nn.0 && cc.1 == nn.1 && cc.2 == nn.2
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+                y += 1u64
+            }
+            x += 1u64
+        }
+        // Every mip texel (level >= 1) of the normal upload is a unit normal
+        // or the flat fallback, within 8-bit quantization.
+        let w = 17u64
+        let h = 33u64
+        let level = 0u64
+        while level < 6u64 {
+            if level >= 1u64 {
+                let mx = 0u64
+                while mx < w {
+                    let my = 0u64
+                    while my < h {
+                        let px = sang.render.gpu_tex_read_pixel(normal_id, level, mx, my)
+                        if px is .Some(p) {
+                            let nx = tn_component(p.0.to_u8())
+                            let ny = tn_component(p.1.to_u8())
+                            let nz = tn_component(p.2.to_u8())
+                            let l2 = nx * nx + ny * ny + nz * nz
+                            assert l2 > 0.94 && l2 < 1.06
+                        } else {
+                            assert false
+                        }
+                        my += 1u64
+                    }
+                    mx += 1u64
+                }
+            }
+            let next = sang.assets.textures.gpu_tex_mip_next_dims(w, h)
+            w = next.0
+            h = next.1
+            level += 1u64
+        }
+        assert sang.render.gpu_tex_count() == 2u64
+        sang.render.gpu_reset()
+    }
+}
+
+test "tex_normal: chain memory matches the measured sizes" {
+    // Measured golden lengths (RGBA8 full chain, level 0 first): about
+    // 4/3 x w x h x 4 bytes, thin levels rounded up to 1 texel per axis.
+    let cases = [(2u64, 1u64, 12u64), (17u64, 33u64, 2928u64), (512u64, 512u64, 1398100u64), (1024u64, 1024u64, 5592404u64), (2048u64, 2048u64, 22369620u64)]
+    for (w, h, want) in cases {
+        let px = Vec.filled<u8>(w * h * 4u64, 128u8)
+        let chain = sang.assets.textures.gpu_tex_normal_chain(tn_image(w, h, px.view_of()))
+        assert chain.len() == want
+        assert chain.len() == sang.render.tex_level_offset(w, h, sang.assets.textures.gpu_tex_mip_levels(w, h))
+    }
+}
+
+test "tex_normal: one-level generation refuses invalid input" {
+    let src = Vec.filled<u8>(16u64, 128u8)
+    match sang.assets.textures.gpu_tex_normal_mip(src.view_of(), 0u64, 2u64) {
+        .Ok(_) => assert false,
+        .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_ARG,
+    }
+    match sang.assets.textures.gpu_tex_normal_mip(src.view_of(), 5000u64, 2u64) {
+        .Ok(_) => assert false,
+        .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_DIM,
+    }
+    match sang.assets.textures.gpu_tex_normal_mip(src.view_of()[0u64..8u64], 2u64, 2u64) {
+        .Ok(_) => assert false,
+        .Err(code) => assert code == sang.assets.textures.GPU_TEX_ERR_ARG,
+    }
+    match sang.assets.textures.gpu_tex_normal_mip(src.view_of(), 2u64, 2u64) {
+        .Ok(level) => assert level.len() == 4u64,
+        .Err(_) => assert false,
+    }
+}

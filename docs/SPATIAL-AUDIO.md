@@ -95,7 +95,7 @@ Linux and Windows share all of this code; only the device backend differs
   (unit test + SHA-256 of the demo WAVs). The tail is cut to exact zero
   below a 1e-7 block peak and every line write is flushed below 1e-20 (no
   denormals); the limiter still bounds the sum (no saturation).
-- Cost: measured in `sang/audio_host_cost_tests.blood` (top-level `sang`
+- Cost: measured in `sang/host_tests/audio_host_cost_tests.blood` (`sang.host_tests`
   package) - 32 voices + hangar reverb stays under 10 % of the 10.67 ms block
   deadline (mix_us_worst < 1067 us, no block over deadline).
 

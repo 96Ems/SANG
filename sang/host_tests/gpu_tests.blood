@@ -1,0 +1,377 @@
+namespace sang.host_tests
+
+// ============================================================================
+// Tests of sang::gpu — submission, @repr(C) Blood ↔ C bit-exact layouts,
+// index rebasing, errors. No GPU required: the renderer maintains the
+// submission on the CPU side and debug reads read it back word by word.
+// ============================================================================
+
+fn gpu_near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.000001f32 }
+
+fn gpu_f32_of(word: u64) -> f32 {
+    std.f32.from_bits(word.to_u32())
+}
+
+fn gpu_test_vertex(px: f32, py: f32, pz: f32, mat: u32) -> sang.core.render_api.GpuVertex {
+    sang.core.render_api.GpuVertex {
+        position: math.Vec3.new(px, py, pz),
+        normal: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        uv: math.Vec2.new(0.25f32, 0.75f32),
+        material_index: mat,
+    }
+}
+
+test "gpu: GpuVertex Blood layout matches C, bit by bit and offset by offset" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        sang.render.gpu_begin_frame()
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(1u64)
+        verts.push(gpu_test_vertex(1.5f32, -2.25f32, 3.75f32, 7u32))
+        let indices: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        indices.push(0u32)
+        indices.push(0u32)
+        indices.push(0u32)
+        assert sang.render.gpu_submit_mesh(verts.view_of(), indices.view_of(), sang.render.GPU_KEEP_MATERIAL)
+        let w = sang.render.gpu_debug_read_vertex(0u64)
+        assert w.len() == 9u64
+        // position at words 0..2, normal at words 3..5, uv at words 6..7,
+        // material_index at word 8 — each in the low 32 bits of its u64 slot.
+        assert gpu_f32_of(w[0u64]) == 1.5f32
+        assert gpu_f32_of(w[1u64]) == -2.25f32
+        assert gpu_f32_of(w[2u64]) == 3.75f32
+        assert gpu_f32_of(w[3u64]) == 0.0f32
+        assert gpu_f32_of(w[4u64]) == 1.0f32
+        assert gpu_f32_of(w[5u64]) == 0.0f32
+        assert gpu_f32_of(w[6u64]) == 0.25f32
+        assert gpu_f32_of(w[7u64]) == 0.75f32
+        assert w[8u64] == 7u64
+        // Exact bits, not just approximate values.
+        assert w[0u64] == 1.5f32.to_bits().to_u64()
+        assert w[1u64] == (-2.25f32).to_bits().to_u64()
+        assert w[6u64] == 0.25f32.to_bits().to_u64()
+        // Out of range: empty read.
+        assert sang.render.gpu_debug_read_vertex(1u64).len() == 0u64
+    }
+}
+
+test "gpu: the GpuMaterial layout is the one shaders read (48 bytes, 12 words)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let mats: Vec<sang.core.render_api.GpuMaterial> = Vec.with_capacity<sang.core.render_api.GpuMaterial>(2u64)
+        mats.push(sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(0.1f32, 0.2f32, 0.3f32, 0.4f32),
+            emissive: math.Vec4.new(0.5f32, 0.6f32, 0.7f32, 0.8f32),
+            metallic: 0.9f32,
+            roughness: 0.15f32,
+        })
+        mats.push(sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+            emissive: math.Vec4.ZERO,
+            metallic: 0.0f32,
+            roughness: 1.0f32,
+        })
+        assert sang.render.gpu_set_materials(mats.view_of()) == 2u64
+        let w = sang.render.gpu_debug_read_material(0u64)
+        assert w.len() == 12u64
+        assert gpu_f32_of(w[0u64]) == 0.1f32
+        assert gpu_f32_of(w[1u64]) == 0.2f32
+        assert gpu_f32_of(w[2u64]) == 0.3f32
+        assert gpu_f32_of(w[3u64]) == 0.4f32
+        assert gpu_f32_of(w[4u64]) == 0.5f32
+        assert gpu_f32_of(w[5u64]) == 0.6f32
+        assert gpu_f32_of(w[6u64]) == 0.7f32
+        assert gpu_f32_of(w[7u64]) == 0.8f32
+        assert gpu_f32_of(w[8u64]) == 0.9f32
+        assert gpu_f32_of(w[9u64]) == 0.15f32
+        assert w[0u64] == 0.1f32.to_bits().to_u64()
+        assert w[9u64] == 0.15f32.to_bits().to_u64()
+        // Pads reserved at zero.
+        assert w[10u64] == 0u64 && w[11u64] == 0u64
+        let w1 = sang.render.gpu_debug_read_material(1u64)
+        assert gpu_f32_of(w1[0u64]) == 1.0f32 && gpu_f32_of(w1[9u64]) == 1.0f32
+        assert sang.render.gpu_debug_read_material(2u64).len() == 0u64
+        // Invalid table: clean refusal.
+        let empty: Vec<sang.core.render_api.GpuMaterial> = Vec.with_capacity<sang.core.render_api.GpuMaterial>(0u64)
+        assert sang.render.gpu_set_materials(empty.view_of()) == 0u64
+        assert sang.render.gpu_last_error() == 2u64
+    }
+}
+
+test "gpu: mesh submission — counts, index rebasing and material stamp" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        sang.render.gpu_begin_frame()
+        // Mesh A: 3 vertices, local indices 0,1,2.
+        let va: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(3u64)
+        va.push(gpu_test_vertex(0.0f32, 0.0f32, 0.0f32, 0u32))
+        va.push(gpu_test_vertex(1.0f32, 0.0f32, 0.0f32, 0u32))
+        va.push(gpu_test_vertex(0.0f32, 1.0f32, 0.0f32, 0u32))
+        let ia: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        ia.push(0u32)
+        ia.push(1u32)
+        ia.push(2u32)
+        assert sang.render.gpu_submit_mesh(va.view_of(), ia.view_of(), 0u32)
+        // Mesh B: 3 vertices, local indices 0,1,2 → rebased to 3,4,5.
+        let vb: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(3u64)
+        vb.push(gpu_test_vertex(5.0f32, 5.0f32, 5.0f32, 3u32))
+        vb.push(gpu_test_vertex(6.0f32, 5.0f32, 5.0f32, 3u32))
+        vb.push(gpu_test_vertex(5.0f32, 6.0f32, 5.0f32, 3u32))
+        let ib: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        ib.push(0u32)
+        ib.push(1u32)
+        ib.push(2u32)
+        // material_index = 2 replaces that of the vertices (stamp).
+        assert sang.render.gpu_submit_mesh(vb.view_of(), ib.view_of(), 2u32)
+        let st = sang.render.gpu_frame_stats()
+        assert st.vertices == 6u64
+        assert st.indices == 6u64
+        assert st.meshes == 2u64
+        assert sang.render.gpu_debug_read_index(0u64) == 0u64
+        assert sang.render.gpu_debug_read_index(1u64) == 1u64
+        assert sang.render.gpu_debug_read_index(2u64) == 2u64
+        assert sang.render.gpu_debug_read_index(3u64) == 3u64
+        assert sang.render.gpu_debug_read_index(4u64) == 4u64
+        assert sang.render.gpu_debug_read_index(5u64) == 5u64
+        assert sang.render.gpu_debug_read_index(6u64) == u64.MAX
+        // The stamp replaced the material_index of mesh B vertices.
+        let wb = sang.render.gpu_debug_read_vertex(3u64)
+        assert wb[8u64] == 2u64
+        // Mesh A kept its index (stamp 0).
+        let wa = sang.render.gpu_debug_read_vertex(0u64)
+        assert wa[8u64] == 0u64
+        // begin_frame resets the submission.
+        sang.render.gpu_begin_frame()
+        let st2 = sang.render.gpu_frame_stats()
+        assert st2.vertices == 0u64 && st2.indices == 0u64 && st2.meshes == 0u64
+    }
+}
+
+test "gpu: submission errors — index outside mesh, count not multiple of 3, invalid attach" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        sang.render.gpu_begin_frame()
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(3u64)
+        verts.push(gpu_test_vertex(0.0f32, 0.0f32, 0.0f32, 0u32))
+        verts.push(gpu_test_vertex(1.0f32, 0.0f32, 0.0f32, 0u32))
+        verts.push(gpu_test_vertex(0.0f32, 1.0f32, 0.0f32, 0u32))
+        // Index 3 outside the 3-vertex mesh.
+        let bad_ix: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        bad_ix.push(0u32)
+        bad_ix.push(1u32)
+        bad_ix.push(3u32)
+        assert !sang.render.gpu_submit_mesh(verts.view_of(), bad_ix.view_of(), 0u32)
+        assert sang.render.gpu_last_error() == 2u64
+        let st = sang.render.gpu_frame_stats()
+        assert st.vertices == 0u64 && st.indices == 0u64
+        // Index count not multiple of 3.
+        let two: Vec<u32> = Vec.with_capacity<u32>(2u64)
+        two.push(0u32)
+        two.push(1u32)
+        assert !sang.render.gpu_submit_mesh(verts.view_of(), two.view_of(), 0u32)
+        assert sang.render.gpu_last_error() == 2u64
+        // attach on null handle: clean refusal, no crash.
+        assert !sang.scene.render.gpu_attach(0u64)
+        assert sang.render.gpu_last_error() == 2u64
+        assert !sang.scene.render.gpu_attached()
+        // A valid submission after the errors works (coherent state).
+        let ok_ix: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        ok_ix.push(0u32)
+        ok_ix.push(1u32)
+        ok_ix.push(2u32)
+        assert sang.render.gpu_submit_mesh(verts.view_of(), ok_ix.view_of(), 0u32)
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+test "gpu: camera uniforms — column-major view-projection and place of each uniform" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let cam = sang.render.Camera {
+            eye: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            target: math.Vec3.ZERO,
+            up: math.Vec3.Y,
+            fov_y_rad: std.f32.PI * 0.25f32,
+            z_near: 0.1f32,
+            z_far: 50.0f32,
+        }
+        sang.render.gpu_set_camera(cam, 640.0f32, 480.0f32)
+        sang.render.gpu_set_light_dir(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        sang.render.gpu_set_clear_color(0.11f32, 0.22f32, 0.33f32, 1.0f32)
+        sang.render.gpu_set_ambient(0.5f32)
+        let w = sang.render.gpu_debug_read_frame()
+        assert w.len() == 32u64
+        // view_proj at words 0..15, column-major: identical to view_projection().
+        let vp = sang.render.view_projection(cam, 640.0f32, 480.0f32)
+        let cols = [vp.x_axis, vp.y_axis, vp.z_axis, vp.w_axis]
+        for c in 0..4u64 {
+            let col = cols[c]
+            assert gpu_f32_of(w[c * 4u64]) == col.x
+            assert gpu_f32_of(w[c * 4u64 + 1u64]) == col.y
+            assert gpu_f32_of(w[c * 4u64 + 2u64]) == col.z
+            assert gpu_f32_of(w[c * 4u64 + 3u64]) == col.w
+        }
+        assert w[0u64] == vp.x_axis.x.to_bits().to_u64()
+        // eye at words 16..18 (+pad 19), light_dir 20..22, clear 24..27, params 28.
+        assert gpu_f32_of(w[16u64]) == 1.0f32
+        assert gpu_f32_of(w[17u64]) == 2.0f32
+        assert gpu_f32_of(w[18u64]) == 3.0f32
+        assert gpu_f32_of(w[20u64]) == 0.0f32
+        assert gpu_f32_of(w[21u64]) == 1.0f32
+        assert gpu_f32_of(w[22u64]) == 0.0f32
+        assert gpu_f32_of(w[24u64]) == 0.11f32
+        assert gpu_f32_of(w[25u64]) == 0.22f32
+        assert gpu_f32_of(w[26u64]) == 0.33f32
+        assert gpu_f32_of(w[27u64]) == 1.0f32
+        assert gpu_f32_of(w[28u64]) == 0.5f32
+        // Indices that are not whole triangles: clean refusal, uniforms kept.
+        let vertices: [sang.core.render_api.GpuVertex; 1] = [sang.core.render_api.GpuVertex { position: math.Vec3.ZERO, normal: math.Vec3.ZERO, uv: math.Vec2.ZERO, material_index: 0 }]
+        let indices: [u32; 2] = [0, 0]
+        assert !sang.render.gpu_submit_mesh(vertices, indices, 0)
+        assert sang.render.gpu_last_error() == 2u64
+        assert sang.render.gpu_debug_read_frame().view_of().eq(w.view_of())
+    }
+}
+
+test "gpu: glTF bridges — material and skinned primitive converted without loss" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let gm = sang.assets.gltf.GlbMaterial {
+            name: "test",
+            base_color: math.Vec4.new(0.25f32, 0.5f32, 0.75f32, 1.0f32),
+            emissive: math.Vec4.new(0.1f32, 0.0f32, 0.0f32, 1.0f32),
+            metallic: 0.3f32,
+            roughness: 0.6f32,
+            double_sided: true,
+        }
+        let m = sang.render.gpu_material_from_glb(gm, ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        assert gpu_near(m.base_color.x, 0.25f32) && gpu_near(m.base_color.y, 0.5f32)
+        assert gpu_near(m.base_color.z, 0.75f32) && gpu_near(m.base_color.w, 1.0f32)
+        assert gpu_near(m.emissive.x, 0.1f32)
+        assert gpu_near(m.metallic, 0.3f32) && gpu_near(m.roughness, 0.6f32)
+        // Fake skinned primitive: world positions/normals copied, UV at zero.
+        let prim = sang.assets.gltf.GlbSkinnedRiggedPrimitive {
+            positions: Vec.with_capacity<math.Vec3>(3u64),
+            normals: Vec.with_capacity<math.Vec3>(3u64),
+            indices: Vec.with_capacity<u32>(3u64),
+            material: gm,
+            vertex_count: 3u64,
+            triangle_count: 1u64,
+        }
+        prim.positions.push(math.Vec3.new(1.0f32, 2.0f32, 3.0f32))
+        prim.positions.push(math.Vec3.new(4.0f32, 5.0f32, 6.0f32))
+        prim.positions.push(math.Vec3.new(7.0f32, 8.0f32, 9.0f32))
+        prim.normals.push(math.Vec3.Y)
+        prim.normals.push(math.Vec3.Y)
+        prim.normals.push(math.Vec3.Y)
+        prim.indices.push(0u32)
+        prim.indices.push(1u32)
+        prim.indices.push(2u32)
+        let verts = sang.render.gpu_vertices_from_skinned(prim, 5u32, sang.render.ModelTransform {})
+        assert verts.len() == 3u64
+        assert gpu_near(verts[0u64].position.x, 1.0f32)
+        assert gpu_near(verts[1u64].position.y, 5.0f32)
+        assert gpu_near(verts[2u64].position.z, 9.0f32)
+        assert gpu_near(verts[0u64].normal.y, 1.0f32)
+        assert gpu_near(verts[0u64].uv.x, 0.0f32) && gpu_near(verts[0u64].uv.y, 0.0f32)
+        assert verts[2u64].material_index == 5u32
+        // Converted primitive submission: coherent counts.
+        sang.render.gpu_begin_frame()
+        assert sang.render.gpu_submit_mesh(verts.view_of(), prim.indices.view_of(), sang.render.GPU_KEEP_MATERIAL)
+        let st = sang.render.gpu_frame_stats()
+        assert st.vertices == 3u64 && st.indices == 3u64 && st.meshes == 1u64
+        let w = sang.render.gpu_debug_read_vertex(2u64)
+        assert w[8u64] == 5u64
+    }
+}
+
+test "gpu: the pre-pass hook declaration in gpu_window.h stays identical to ui_linux.h" {
+    provide { std.sys.SystemFs } {
+        let c: str = std.sys.Fs.read_text("sang/platform/gpu/gpu_rhi.c")?
+        let w: str = std.sys.Fs.read_text("sang/platform/window/gpu_window.h")?
+        let linux: str = std.sys.Fs.read_text("sang/platform/window/gpu_window_linux.c")?
+        let h: str = std.sys.Fs.read_text("vendor/ui/linux/ui_linux.h")?
+        // The callback signature declared on the sang side must match the host UiLinuxPrePass.
+        assert h.contains("typedef void (*UiLinuxPrePass)(void *ctx, void *device, void *encoder, void *target_view,\n                               uint32_t width, uint32_t height, uint32_t target_format);")
+        assert w.contains("typedef void (*SangPrePassFn)(void *ctx, void *device, void *encoder, void *target_view,\n                              uint32_t width, uint32_t height, uint32_t target_format);")
+        assert linux.contains("extern uint64_t blood_linux_pre_next(uint64_t host, SangPrePassFn fn, void *ctx);")
+        assert h.contains("uint64_t blood_linux_pre_next(uint64_t host, UiLinuxPrePass fn, void *ctx);")
+        // One file alone knows the system of the window.
+        assert !c.contains("blood_linux")
+        // The renderer creates neither device nor surface: it borrows the host's.
+        assert !c.contains("wgpuCreateInstance(")
+        assert !c.contains("wgpuInstanceCreateSurface(")
+        assert !c.contains("wgpuAdapterRequestDevice(")
+        // Native Depth32Float depth, Less test, write enabled, clear at 1.0.
+        assert c.contains("depth.format = WGPUTextureFormat_Depth32Float;")
+        assert c.contains("depth.depthWriteEnabled = in->depth == 1u ? WGPUOptionalBool_True : WGPUOptionalBool_False;")
+        assert c.contains("depth.depthCompare = in->depth == 1u ? WGPUCompareFunction_Less : WGPUCompareFunction_Greater;")
+        assert c.contains("depth.depthClearValue = 1.0f;")
+        // The queue is an owned reference, taken once per device and released
+        // with it: never in the hook, which runs every frame.
+        assert c.contains("g.queue = device ? wgpuDeviceGetQueue(device) : NULL;")
+        assert c.contains("if (g.queue) wgpuQueueRelease(g.queue);")
+        let hook = c.find("static void pre_pass(") ?? 0
+        assert hook > 0u64
+        assert !c[hook..c.len].contains("wgpuDeviceGetQueue(")
+        // Rendering lives in Blood: no shader source on the native side.
+        assert !c.contains("@fragment")
+        assert !c.contains("@vertex")
+    }
+}
+
+// R10 — offscreen capture (cached HUD portrait). GPU test skip without GPU;
+// pure argument validation is tested separately without device.
+test "gpu R10: offscreen capture — staged scene readable in RGBA8, presented frames unchanged" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(32.0f32, 32.0f32, "gpu-offscreen-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !sang.scene.render.gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        // First presented frame: initializes device/queue/target_fmt.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let fr0 = sang.render.gpu_frame_stats().frames_rendered
+        assert fr0 >= 1u64
+        // Staged frame: green triangle at center, black clear, entirely off host.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_eye(math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        sang.render.gpu_set_light_dir(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        sang.render.gpu_set_ambient(1.0f32)
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let mats: Vec<sang.core.render_api.GpuMaterial> = Vec.with_capacity<sang.core.render_api.GpuMaterial>(1u64)
+        mats.push(sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32),
+            emissive: math.Vec4.new(0.0f32, 0.5f32, 0.0f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 1.0f32,
+        })
+        assert sang.render.gpu_set_materials(mats.view_of()) == 1u64
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.with_capacity<sang.core.render_api.GpuVertex>(3u64)
+        verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(-0.8f32, -0.8f32, 0.5f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, material_index: 0u32 })
+        verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(0.8f32, -0.8f32, 0.5f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, material_index: 0u32 })
+        verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(0.0f32, 0.8f32, 0.5f32), normal: math.Vec3.Y, uv: math.Vec2.ZERO, material_index: 0u32 })
+        let idx: Vec<u32> = Vec.with_capacity<u32>(3u64)
+        idx.push(0u32)
+        idx.push(1u32)
+        idx.push(2u32)
+        assert sang.render.gpu_submit_mesh(verts.view_of(), idx.view_of(), sang.render.GPU_KEEP_MATERIAL)
+        let .Some(px) = sang.render.gpu_offscreen_capture(16u64, 16u64) else { return }
+        assert px.len() == 16u64 * 16u64 * 4u64
+        // Center (under the triangle) green, opaque alpha; corner (clear) dark.
+        let ci = (8u64 * 16u64 + 8u64) * 4u64
+        assert px[ci + 3u64] == 255u8
+        assert px[ci + 1u64] > 40u8 && px[ci + 1u64] > px[ci] + 20u8
+        assert px[0u64] < 16u8 && px[1u64] < 16u8 && px[2u64] < 16u8
+        // A capture is not a presented frame: counter unchanged.
+        assert sang.render.gpu_frame_stats().frames_rendered == fr0
+        // Invalid dimensions: explicit failure without partial buffer.
+        assert sang.render.gpu_offscreen_capture(0u64, 16u64) is .None
+        assert sang.render.gpu_offscreen_capture(16u64, 0u64) is .None
+    }
+}

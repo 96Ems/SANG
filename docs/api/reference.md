@@ -1,6 +1,6 @@
 # Complete Public API Reference
 
-Every public item in the sang package, organized by module.
+Every public item under sang/ (all sang.* packages), organized by module.
 For behavior, units, errors, and usage, see the thematic
 module documents in this directory.
 
@@ -800,7 +800,7 @@ armoured-door bake and HDR comparison.
 - transform_point (fn)
 - transform_normal (fn)
 
-## Mouse — sang/core/input/mouse.blood + sang/mouse_host.blood
+## Mouse — sang/core/input/mouse.blood + sang/render/mouse_host.blood
 
 - InputEvent (struct)
 - MouseButton (enum)
@@ -1155,3 +1155,12 @@ Total: 869 public items.
 - minimal (examples/minimal): EngineState, Input, apply_input, tick, toggle_pause, same_state moved from sang/engine.blood
 - scene_models_request and scene_models_gpu_id moved to sang.scene.render
 - sang.host_tests (program): 15 resource/reload host tests providing GpuHostLive
+
+## V1.I package additions
+
+- sang.proofs (package): replay.blood + walk_bot.blood (game proofs, 18 tests)
+- sang.platform.input (package): input_host.blood + gamepad C FFI (GamepadHost, gamepads_poll/rumble, key_event_*; 1 test)
+- sang.render (package): glb_gpu.blood, glb_render.blood, mesh.blood, mouse_host.blood (51 tests)
+- sang.scene.render (package): gpu_bridge.blood (gpu_attach/detach/attached wrappers)
+- sang.host_tests (program): 242 tests (resources/reload/GPU/glTF/texture/engine/audio-cost)
+- root sang package removed; workspace 72 members

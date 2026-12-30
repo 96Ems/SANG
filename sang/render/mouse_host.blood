@@ -1,0 +1,169 @@
+namespace sang.render
+
+// ============================================================================
+// sang::mouse_host — host-facing mouse adapters, window polling and picking.
+//
+// The pure mouse state and event constructors live in sang.core.input; this
+// file keeps the ui.engine.HostEvent conversions and the orthographic camera
+// picking on the sang package side during the V1 split.
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Viewer integration: poll_window + mouse extraction + UI routing
+// ---------------------------------------------------------------------------
+
+/// Result of `poll_window_mouse`: the number of actually polled events,
+/// the updated mouse state, and whether the window should close.
+///
+/// **Exact wiring for the viewer** (replaces `poll_inputs_with` which does
+/// not return `n`):
+///
+/// ```blood
+/// let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+/// let poll = poll_window_mouse(mut sh, 16u64, mut into, mut scene, mut state.mouse, text)
+/// if !poll.open { break }
+/// state.mouse = poll.mouse
+/// // Route each event to the UI (same logic as poll_inputs_with):
+/// for i in 0..poll.count {
+///     if !ui.engine.route_event_step(mut sh, into[i], mut scene, mut state) { break }
+/// }
+/// ```
+///
+/// Routing is left to the caller as it depends on the viewer's `draw`/`on`
+/// callbacks. `poll_window_mouse` only guarantees that `count` is the exact
+/// `n` from `poll_window` and that `mouse` is up to date with those `count`
+/// events — never with stale events.
+@derive(Copy)
+pub struct PollMouseResult {
+    pub count: u64
+    pub mouse: sang.core.input.MouseState
+    pub open: bool
+}
+
+/// Calls `sh.poll_window(wait_ms, mut ev, mut w, text)`, extracts the mouse
+/// state from the `n` actually returned events, and returns the result.
+/// `open` is false if `w.quit` is already set (window to close).
+pub fn poll_window_mouse<Msg>(
+    mut sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    mouse: sang.core.input.MouseState,
+    text: ui.OutlineText,
+) -> PollMouseResult needs { ui.WindowHost } {
+    if w.quit {
+        return PollMouseResult { count: 0u64, mouse: mouse, open: false }
+    }
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    let next_mouse = mouse_handle_events(mouse, ev, n)
+    PollMouseResult { count: n, mouse: next_mouse, open: !w.quit }
+}
+
+
+// ---------------------------------------------------------------------------
+// HostEvent adapters to sang.core.input
+// ---------------------------------------------------------------------------
+
+/// Processes a raw ui.engine.HostEvent through the pure mouse state.
+pub fn mouse_handle_event(state: sang.core.input.MouseState, ev: ui.engine.HostEvent) -> sang.core.input.MouseState {
+    sang.core.input.mouse_handle_event(state, sang.core.input.InputEvent { kind: ev.kind, mods: ev.mods, a: ev.a, b: ev.b, t_ns: ev.t_ns })
+}
+
+/// Processes a batch of raw ui.engine.HostEvent values through the pure mouse state.
+pub fn mouse_handle_events(state: sang.core.input.MouseState, events: [ui.engine.HostEvent], count: u64) -> sang.core.input.MouseState {
+    let next = state
+    let n = if count > events.len() { events.len() } else { count }
+    for i in 0..n {
+        next = mouse_handle_event(next, events[i])
+    }
+    next
+}
+
+/// Synthetic mouse move event (EV_MOVE) as a host event.
+pub fn mouse_event_move(x: f32, y: f32, t_ns: u64) -> ui.engine.HostEvent {
+    let e = sang.core.input.mouse_event_move(x, y, t_ns)
+    ui.engine.HostEvent { kind: e.kind, mods: e.mods, a: e.a, b: e.b, t_ns: e.t_ns }
+}
+
+/// Synthetic mouse button down event (EV_DOWN) as a host event.
+pub fn mouse_event_down(x: f32, y: f32, button: sang.core.input.MouseButton, t_ns: u64) -> ui.engine.HostEvent {
+    let e = sang.core.input.mouse_event_down(x, y, button, t_ns)
+    ui.engine.HostEvent { kind: e.kind, mods: e.mods, a: e.a, b: e.b, t_ns: e.t_ns }
+}
+
+/// Synthetic mouse button up event (EV_UP) as a host event.
+pub fn mouse_event_up(x: f32, y: f32, button: sang.core.input.MouseButton, t_ns: u64) -> ui.engine.HostEvent {
+    let e = sang.core.input.mouse_event_up(x, y, button, t_ns)
+    ui.engine.HostEvent { kind: e.kind, mods: e.mods, a: e.a, b: e.b, t_ns: e.t_ns }
+}
+
+// ---------------------------------------------------------------------------
+// Screen → world picking for orthographic camera
+// ---------------------------------------------------------------------------
+
+/// World ray through screen pixel (`sx`, `sy`) for an OrthoCamera.
+/// Returns (origin, normalized direction). For an orthographic
+/// projection, all rays are parallel to the view direction;
+/// the origin is on the near plane.
+/// `sx`/`sy`: logical pixels, top-left origin, Y down.
+/// `width`/`height`: viewport dimensions in logical pixels.
+pub fn pick_ray_ortho(cam: OrthoCamera, sx: f32, sy: f32, width: f32, height: f32) -> (math.Vec3, math.Vec3) {
+    // NDC: x ∈ [-1,1] (left→right), y ∈ [-1,1] (bottom→top).
+    let ndc_x = (sx / width) * 2.0f32 - 1.0f32
+    let ndc_y = 1.0f32 - (sy / height) * 2.0f32
+    let vp = ortho_view_projection(cam, width, height)
+    let .Some(inv_vp) = vp.try_inverse() else {
+        // Singular matrix (degenerate camera): default vertical ray.
+        return (cam.eye, math.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    }
+    // Unproject two NDC points (near z=0, far z=1) to get the ray.
+    let near_clip = math.Vec4.new(ndc_x, ndc_y, 0.0f32, 1.0f32)
+    let far_clip = math.Vec4.new(ndc_x, ndc_y, 1.0f32, 1.0f32)
+    let near_world = inv_vp.mul_vec4(near_clip)
+    let far_world = inv_vp.mul_vec4(far_clip)
+    if near_world.w == 0.0f32 || far_world.w == 0.0f32 {
+        return (cam.eye, cam.target.sub(cam.eye).normalize_or_zero())
+    }
+    let near_p = math.Vec3.new(
+        near_world.x / near_world.w,
+        near_world.y / near_world.w,
+        near_world.z / near_world.w,
+    )
+    let far_p = math.Vec3.new(
+        far_world.x / far_world.w,
+        far_world.y / far_world.w,
+        far_world.z / far_world.w,
+    )
+    let dir = far_p.sub(near_p).normalize_or_zero()
+    (near_p, dir)
+}
+
+/// Intersection of the picking ray with the XZ game plane (y = 0).
+/// Returns Option.Some(world_point) if the ray crosses the plane in front
+/// of the origin, Option.None otherwise (parallel ray or intersection behind).
+pub fn pick_xz(cam: OrthoCamera, sx: f32, sy: f32, width: f32, height: f32) -> Option<math.Vec3> {
+    let ray = pick_ray_ortho(cam, sx, sy, width, height)
+    let origin = ray.0
+    let dir = ray.1
+    // Ray parallel to XZ plane (horizontal direction): no intersection.
+    if dir.y.abs() <= 0.000001f32 { return Option.None }
+    let t = -origin.y / dir.y
+    // Intersection behind ray origin: rejected.
+    if t < 0.0f32 { return Option.None }
+    let hit = origin.add(dir.scale(t))
+    Option.Some { value: hit }
+}
+
+/// Dash direction from XZ picking point toward a world position.
+/// Returns the normalized XZ direction (y=0), or Vec3.ZERO if picking
+/// fails or if points are coincident.
+pub fn pick_dash_direction(cam: OrthoCamera, sx: f32, sy: f32, width: f32, height: f32, from: math.Vec3) -> math.Vec3 {
+    match pick_xz(cam, sx, sy, width, height) {
+        .Some(target) => {
+            let d = math.Vec3.new(target.x - from.x, 0.0f32, target.z - from.z)
+            if d.length() <= 0.000001f32 { return math.Vec3.ZERO }
+            d.normalize_or_zero()
+        },
+        .None => math.Vec3.ZERO,
+    }
+}

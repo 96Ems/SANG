@@ -1,8 +1,10 @@
 # Game proofs
 
-Deterministic game proofs: per-step fingerprints, replay logs and comparison,
-crash replays with minimization, and a traversal bot. CPU-only: no GPU, no
-window, no clock. See [the design](../design/game-proofs.md).
+Deterministic game proofs (package `sang.proofs`, folder `sang/proofs/`,
+namespace `sang.proofs`, caps `[.Fs]`, deps `minimal`, `sang.collision`,
+`sang.nav.grid`, `sang.core.time`; 18 tests): per-step fingerprints, replay
+logs and comparison, crash replays with minimization, and a traversal bot.
+CPU-only: no GPU, no window, no clock. See [the design](../design/game-proofs.md).
 
 ## Fingerprints — `replay.blood`
 

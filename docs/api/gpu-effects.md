@@ -88,7 +88,7 @@ by the rigged loader; not promised elsewhere).
 
 ### Architecture
 
-- `sang/glb.blood`: `read_uvs_at` reads `TEXCOORD_0` (VEC2, count ==
+- `sang/assets/gltf/glb.blood`: `read_uvs_at` reads `TEXCOORD_0` (VEC2, count ==
   vertex_count, F32 or U8/U16 **normalized** — otherwise `BadFieldType`);
   `uvs: Vec<f32>` field on `GlbMeshData` / `GlbScenePrimitive` /
   `GlbRiggedPrimitive` / `GlbSkinnedRiggedPrimitive` (EMPTY if absent —
@@ -114,7 +114,7 @@ by the rigged loader; not promised elsewhere).
   with `textured=true`: real UVs, parsed base/normal textures and a
   tangent stream feed `gpu_model_build_static`; the historical
   `glb_load_scene` is unchanged.
-- `sang/glb_texture.blood`: validated image/texture/sampler resolution —
+- `sang/assets/gltf/glb_texture.blood`: validated image/texture/sampler resolution —
   see API table below.
 - `sang/tex_image.blood`: PNG and JPEG decoding in pure Blood (package
   `image`, progressive JPEG included), without GPU nor FFI; exact
@@ -335,7 +335,7 @@ by the rigged loader; not promised elsewhere).
   (Python stdlib PNG decoder + ImageMagick cross-check), end-to-end error
   paths (exit 2 without GPU path; exit 1 MissingTexcoord; exit 1 corrupted
   image GPU 13).
-- Unit tests: `sang/gpu_tex_tests.blood` + `sang/glb_texture_tests.blood` —
+- Unit tests: `sang/host_tests/gpu_tex_tests.blood` + `sang/host_tests/glb_texture_tests.blood` —
   sRGB vs Python f64 references, 256-byte round-trip, mipmaps vs Python,
   real asset decoding vs ImageMagick, real UVs (exact f32 bits),
   normalized U8/U16, errors 43..50, bind slots, upload without GPU,
@@ -888,7 +888,7 @@ Behavior:
   mode/phase per material (no per-vertex gradient), phase quantized to the
   milliradian, GPU writes visible on the next frame.
 
-Tests: `sang/gpu_skin_tests.blood` — per-material glow validation.
+Tests: `sang/host_tests/gpu_skin_tests.blood` — per-material glow validation.
 
 ## Offscreen capture of a staged frame — `gpu.blood`, `gpu_frame.blood`
 

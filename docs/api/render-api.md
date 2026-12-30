@@ -1,12 +1,13 @@
 # Render API and platform GPU/window contracts
 
-V1.5 splits the GPU host contracts and the native GPU/window layer out of the `sang` package:
+V1.5 split the GPU host contracts and the native GPU/window layer out of the `sang` package (removed in V1.I):
 
 - `sang.core.render_api` (`sang/core/render_api/`, `caps: []`, deps `sang.core.platform_api` and `math`): pure contracts, no FFI and no wgpu dependency. It owns the `GpuHost` service, descriptors, state/uniform layout structs, `GpuCommands`, format/buffer constants and the `GpuBounds`/`GpuPipelineDesc` helpers.
 - `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.platform_api`, `sang.core.render_api` and `math`; FFI `sang_gpu_*`): the wgpu-native execution layer `gpu_rhi.c`, the extern service `GpuHostC` and the layer `GpuHostLive` implementing `sang.core.render_api.GpuHost`.
 - `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui` with `allow_ffi`; FFI `sang_window_*`): the window pre-pass hook C files `gpu_window.h`, `gpu_window_linux.c`, `gpu_window_win.c`, `gpu_window_none.c` and `WINDOW_PREPASS_ABI`.
+- `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps `sang.core.input` and `ui`; FFI `sang_gamepad_*`): the gamepad C host `gamepad_host.c`, `gamepad_linux.c`, `gamepad_win.c`, `gamepad_none.c`, `gamepad.h`; extern `GamepadHost` service and host input adapters.
 
-Provide the GPU layer in tests and games: `provide { sang.platform.gpu.GpuHostLive }`. The `@export("sang_gpu_frame")` hook in `sang/platform_bridge.blood` wraps its renderer call in that provide block. The renderer modules live in the pure `sang.render` package (`sang/render/`, `docs/api/render.md`); the top-level `sang` package keeps the `@export("sang_gpu_frame")` hook and attach wrappers in `sang/platform_bridge.blood`. Only `sang.platform.gpu` carries GPU FFI; `sang.render` depends only on the contracts, assets, math and `ui`.
+Provide the GPU layer in tests and games: `provide { sang.platform.gpu.GpuHostLive }`. The `@export("sang_gpu_frame")` hook in `sang/scene/render/gpu_hook.blood` (package `sang.scene.render`) wraps its renderer call in that provide block; `sang/scene/render/gpu_bridge.blood` keeps the `gpu_attach`/`gpu_detach`/`gpu_attached` wrappers. The renderer modules live in the pure `sang.render` package (`sang/render/`, `docs/api/render.md`). Only `sang.platform.gpu` carries GPU FFI; `sang.render` depends only on the contracts, assets, math and `ui`.
 
 ## `GpuHost` contract
 
@@ -26,4 +27,4 @@ Uniform, host-array, descriptor and renderer state layouts exposed by the contra
 
 ## Window hook
 
-`sang.platform.window.WINDOW_PREPASS_ABI` is the pre-pass hook ABI version (1). The `sang` package references it from `gpu_attach` so the window hook C object links together with `sang.platform.gpu.gpu_rhi.c`; the two platform packages do not depend on each other.
+`sang.platform.window.WINDOW_PREPASS_ABI` is the pre-pass hook ABI version (1). `sang.scene.render.gpu_bridge.blood` references it from `gpu_attach` so the window hook C object links together with `sang.platform.gpu.gpu_rhi.c`; the two platform packages do not depend on each other.

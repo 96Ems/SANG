@@ -156,8 +156,8 @@ Functions:
 - C ABI hook: `GPU_HOOK_ABI` and `gpu_render_window(...)` (namespace
   `sang.scene.render`) export `@export("sang_gpu_frame")` and wrap
   `sang.render.gpu_render_window` in `provide { sang.platform.gpu.GpuHostLive }` and references `WINDOW_PREPASS_ABI` so the window hook C object links with the GPU C object.
-  The top-level `sang` bridge keeps `gpu_attach`/`gpu_detach`/`gpu_attached`
-  wrappers and references `GPU_HOOK_ABI` and `WINDOW_PREPASS_ABI`.
+  `gpu_bridge.blood` in this package keeps `gpu_attach`/`gpu_detach`/
+  `gpu_attached` wrappers and references `GPU_HOOK_ABI` and `WINDOW_PREPASS_ABI`.
 
 - `SceneGroundMap { px, w, h, x0, z0, sx, sz }` and `scene_ground_map(plan)` —
   deterministic wetness/wear/slab map from the ground block and puddles.

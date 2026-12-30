@@ -1,0 +1,183 @@
+namespace sang.host_tests
+
+// ============================================================================
+// View culling: only instances outside the camera or the shadow camera are
+// skipped, a posed skinned mesh is bounded by its joints, and the image is the
+// same with culling on or off (GPU readback, skipped without a GPU).
+// ============================================================================
+
+/// One double-sided triangle of half size 0.4 around `center`, bound to joint 0
+/// when `skinned`, without any influence otherwise.
+fn cull_triangle(center: math.Vec3, skinned: bool) -> sang.render.GpuModelData {
+    let w = if skinned { 1.0f32 } else { 0.0f32 }
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(3u64),
+        indices: [0u32, 1u32, 2u32],
+        materials: [sang.core.render_api.GpuModelMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: if skinned { 1u64 } else { 0u64 },
+        primitive_count: 1u64,
+    }
+    let corners: Vec<math.Vec3> = [math.Vec3.new(-0.4f32, -0.4f32, 0.0f32), math.Vec3.new(0.4f32, -0.4f32, 0.0f32), math.Vec3.new(0.0f32, 0.4f32, 0.0f32)]
+    for c in corners {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: math.Vec3.new(center.x + c.x, center.y + c.y, center.z + c.z),
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(w, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
+fn cull_move(x: f32, y: f32, z: f32) -> math.Mat4 {
+    sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(x, y, z) })
+}
+
+/// Stages the same frame each time: four static triangles (inside, across the
+/// right edge, far right, behind the camera) and two posed ones (moved into
+/// the view, moved out of it).
+fn cull_stage(static_id: u64, skinned_id: u64) needs { sang.core.render_api.GpuHost } {
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    sang.render.gpu_set_clear_color(0.05f32, 0.02f32, 0.10f32, 1.0f32)
+    assert sang.render.gpu_submit_static_instance(static_id, cull_move(0.0f32, 0.0f32, 0.5f32), white)
+    assert sang.render.gpu_submit_static_instance(static_id, cull_move(5.0f32, 0.0f32, 0.5f32), white)
+    assert sang.render.gpu_submit_static_instance(static_id, cull_move(1.2f32, 0.3f32, 0.4f32), white)
+    assert sang.render.gpu_submit_static_instance(static_id, cull_move(0.0f32, 0.0f32, -0.5f32), white)
+    let into: Vec<math.Mat4> = [cull_move(-10.0f32, 0.0f32, 0.0f32)]
+    let away: Vec<math.Mat4> = [cull_move(-3.0f32, 0.0f32, 0.0f32)]
+    assert sang.render.gpu_submit_instance(skinned_id, cull_move(-0.5f32, 0.4f32, 0.3f32), white, into.view_of())
+    assert sang.render.gpu_submit_instance(skinned_id, cull_move(0.0f32, 0.0f32, 0.3f32), white, away.view_of())
+}
+
+test "gpu_cull: skips out-of-view instances, follows the pose, leaves the image unchanged" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(32.0f32, 32.0f32, "gpu-cull-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !sang.scene.render.gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let static_id = sang.render.gpu_upload_static_model(cull_triangle(math.Vec3.ZERO, false))
+        // Bound 10 m to the right: only its pose brings it into the view.
+        let skinned_id = sang.render.gpu_upload_model(cull_triangle(math.Vec3.new(10.0f32, 0.0f32, 0.0f32), true))
+        assert static_id != 0u64
+        assert skinned_id != 0u64
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        // Deferred path with a shadow camera ten times wider than the view.
+        sang.render.gpu_hdr_set_enabled(true)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.Z, math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 2.0f32)]
+        assert sang.render.gpu_hdr_set_lights(lights.view_of())
+        sang.render.gpu_hdr_set_inv_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_shadow_set_enabled(true)
+        sang.render.gpu_shadow_set_caster(0u64)
+        sang.render.gpu_shadow_set_light_vp(sang.render.gpu_shadow_light_vp(math.Vec3.ZERO, math.Vec3.Z, 10.0f32, 10.0f32, 0.1f32, 20.0f32))
+
+        sang.render.gpu_cull_set_enabled(true)
+        cull_stage(static_id, skinned_id)
+        let .Some(culled) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert sang.render.gpu_last_error() == 0u64
+        let on = sang.render.gpu_cull_stats()
+        assert on.submitted == 6u64
+        assert on.camera == 3u64
+        assert on.shadow == 6u64
+        assert sang.render.gpu_draw_stats().instances == 3u64
+
+        sang.render.gpu_cull_set_enabled(false)
+        cull_stage(static_id, skinned_id)
+        let .Some(full) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        sang.render.gpu_cull_set_enabled(true)
+        assert full.len() == culled.len()
+        // Software rasterizers (WARP) round blended channels a few 8-bit steps
+        // apart when the draw list changes, hence the slack. It stays far below
+        // the contrast between the centre triangle and the background, asserted
+        // first: a wrongly culled triangle cannot hide in it.
+        let centre = (32u64 * 64u64 + 32u64) * 4u64
+        let contrast = 0u8
+        for c in 0..3u64 {
+            let (a, b) = (full[centre + c], full[c])
+            contrast = std.num.max(contrast, if a > b { a - b } else { b - a })
+        }
+        assert contrast >= 40u8
+        for i in 0..full.len() {
+            let gap = if full[i] > culled[i] { full[i] - culled[i] } else { culled[i] - full[i] }
+            assert gap <= 6u8
+        }
+        assert sang.render.gpu_free_model(static_id)
+        assert sang.render.gpu_free_model(skinned_id)
+    }
+}
+
+test "gpu_model_materialize: ready before draw, idempotent and pixel-identical" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-model-materialize", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { return }
+        defer sh.close()
+        if !sang.scene.render.gpu_attach(ui.Window.host_handle(sh)) { return }
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let early = sang.render.gpu_upload_static_model(cull_triangle(math.Vec3.ZERO, false))
+        let first = sang.render.gpu_upload_static_model(cull_triangle(math.Vec3.ZERO, false))
+        assert early != 0u64 && first != 0u64
+        let .Some(before) = sang.render.gpu_model_info(early) else { return }
+        assert before.4 == 0u64
+        assert !sang.render.gpu_model_materialize(early)
+        assert sang.render.gpu_last_error() == 4u64
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        assert sang.render.gpu_frame_stats().frames_rendered >= 1u64
+        let _ = sang.render.gpu_prewarm()
+
+        assert sang.render.gpu_model_materialize(early)
+        assert sang.render.gpu_last_error() == 0u64
+        let .Some(ready) = sang.render.gpu_model_info(early) else { return }
+        assert ready.4 == 1u64
+        let bytes = sang.render.gpu_draw_stats().bytes_static
+        assert bytes > 0u64
+        assert sang.render.gpu_model_materialize(early)
+        assert sang.render.gpu_draw_stats().bytes_static == bytes
+
+        let stale = sang.render.gpu_upload_static_model(cull_triangle(math.Vec3.ZERO, false))
+        assert stale != 0u64
+        assert sang.render.gpu_free_model(stale)
+        assert !sang.render.gpu_model_materialize(stale)
+        assert sang.render.gpu_last_error() == 7u64
+
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.05f32, 0.02f32, 0.10f32, 1.0f32)
+        assert sang.render.gpu_submit_static_instance(early, cull_move(0.0f32, 0.0f32, 0.5f32), white)
+        let .Some(materialized) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.05f32, 0.02f32, 0.10f32, 1.0f32)
+        assert sang.render.gpu_submit_static_instance(first, cull_move(0.0f32, 0.0f32, 0.5f32), white)
+        let .Some(first_draw) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert materialized.len() == first_draw.len()
+        for i in 0..materialized.len() { assert materialized[i] == first_draw[i] }
+        let centre = (32u64 * 64u64 + 32u64) * 4u64
+        assert materialized[centre] != materialized[0u64] || materialized[centre + 1u64] != materialized[1u64]
+        assert sang.render.gpu_free_model(early)
+        assert sang.render.gpu_free_model(first)
+    }
+}

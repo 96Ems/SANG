@@ -1,7 +1,7 @@
 # SANG Game Proofs — Design (step 2)
 
 Status: design for lots 1-6 of the game-proofs branch. New modules
-`sang/replay.blood` and `sang/walk_bot.blood` (namespace `sang`), new example
+`sang/proofs/replay.blood` and `sang/proofs/walk_bot.blood` (namespace `sang.proofs`), new example
 `examples/proofs` (package `proofs`). Proofs are CPU-side: no GPU, no window,
 they run anywhere the simulation runs.
 
@@ -33,7 +33,7 @@ they run anywhere the simulation runs.
 - Branching (resume at tick T, compare variants): possible later because the
   simulation is bit-exact; not built in this step.
 
-## Module sang/replay.blood
+## Module sang/proofs/replay.blood
 
 - `ProofHasher`: FNV-1a 64 over state fields (`proof_hash_u64`, `proof_hash_f32`
   on bits, `proof_hash_i32`, `proof_hash_bool`, `proof_hash_bytes`). Mutating
@@ -66,7 +66,7 @@ they run anywhere the simulation runs.
   the same failure still occurs; the session converges to a log where removing
   any remaining contiguous chunk no longer reproduces the failure.
 
-## Module sang/walk_bot.blood
+## Module sang/proofs/walk_bot.blood
 
 - Input words: `WALK_INPUT_N/S/W/E` bits (1/2/4/8), diagonals are bit
   combinations, 0 = idle. `walk_dir_vector(input)` gives the normalized
