@@ -100,12 +100,49 @@ constants and `GpuBounds`/`GpuPipelineDesc` helpers.
 `sang.platform.window` (`sang/platform/window/`, FFI `sang_window_*`) owns
 the `gpu_window_*.c/.h` pre-pass hook and `WINDOW_PREPASS_ABI`. Provide the
 GPU layer in tests and `main`: `provide { sang.platform.gpu.GpuHostLive }`;
-the `@export("sang_gpu_frame")` hook in `sang/platform_bridge.blood` wraps
-its call the same way. The pure renderer lives in `sang.render`
+the `@export("sang_gpu_frame")` hook in `sang/scene/render/gpu_hook.blood`
+(package `sang.scene.render`, `GPU_HOOK_ABI`) wraps its call the same way;
+`sang/platform_bridge.blood` keeps the historical attach wrappers. The pure
+renderer lives in `sang.render`
 (`sang/render/`, `caps: []`, no FFI): GPU pipeline, HDR, water, shadows, post,
 textures, cameras (`Camera`, `OrthoCamera`, `OrbitCamera`), `ModelTransform`
-and WGSL shaders; it depends only on `sang.core.render_api`, assets, math and
-`ui`. Host GPU tests stay in `sang`.
+and WGSL shaders, the synchronous resource loader (`resource_load_one` /
+`resource_load_sync`, `RES_*`) and the CPU triangle batcher (`ProcBatch`,
+`proc_batch_*`); it depends on `sang.core.base`, `sang.core.render_api`, assets,
+math and `ui`. Host GPU tests stay in `sang`.
+
+## Scene packages
+
+Scene and cinematic code lives under `sang/scene/` in pure packages:
+
+- `sang.scene` (`sang/scene/`, dep `math`): format 1/2 document model, parser,
+  canonical writer, value helpers, `SceneOp`, `scene_value_parse`,
+  `scene_row_points` (9 tests).
+- `sang.scene.ops` (`sang/scene/ops/`, deps `sang.scene`, `math`): reversible
+  edits, `SceneHistory`, block helpers, `scene_expand_rows` (8 tests).
+- `sang.scene.check` (`sang/scene/check/`, deps `sang.scene`,
+  `sang.scene.ops`, `sang.scene.runtime`, `sang.assets.gltf`, `math`):
+  validation, diagnostics and repairs, no render/UI dependency (18 tests).
+- `sang.scene.runtime` (`sang/scene/runtime/`, deps `sang.scene`,
+  `sang.scene.ops`, `math`): pure plans, paths and loaded-model lookup;
+  no renderer dependency (3 tests).
+- `sang.scene.cine` (`sang/scene/cine/`) and `sang.scene.cine.check`
+  (`sang/scene/cine/check/`): format 2 tracks, pure evaluation/player and
+  cinematic controls (6 tests in cine.check).
+- `sang.scene.render` (`sang/scene/render/`, deps `sang.scene*`,
+  `sang.render`, `sang.core.render_api`, `sang.assets.gltf`, `math`, `ui`,
+  `sang.platform.gpu` allow_ffi): plan conversions, sync model loaders
+  (`scene_load_models_sync`, `scene_loaded_models_free`,
+  `scene_submit_static`), shared scene/cinematic render path and the
+  `@export("sang_gpu_frame")` hook; 1 pure conversion test.
+
+Consumers add the matching `sang.scene*` package dependencies. `sang_cli` does
+not depend on the transitional `sang` monolith: it uses `sang.scene*`,
+`sang.assets.*`, `sang.core.*`, `sang.render`, the platform packages and `ui`,
+and references `sang.scene.render.GPU_HOOK_ABI` and
+`sang.platform.window.WINDOW_PREPASS_ABI` to keep the C hook objects linked.
+`sang_mcp` also drops `sang`. The registry-backed `scene_models_request` and
+`scene_models_gpu_id` remain in `sang/scene_runtime_bridge.blood` until V1.9.
 
 ## Loading a GLB and choosing a clip
 
@@ -547,8 +584,8 @@ the host, never on draw calls or ticks.
 
 SANG scenes are text data files (`*.scene`, formats 1 and 2). Blood code stays
 the game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
-(commands, JSON contract), `docs/api/scene.md` (`sang.scene_*` API) and
-`docs/api/cinematics.md` (`sang.scene_cine_*` / format 2 API).
+(commands, JSON contract), `docs/api/scene.md` (`sang.scene.scene_*` API) and
+`docs/api/cinematics.md` (`sang.scene.cine.*` / format 2 API).
 
 ```sh
 # build the CLI once
@@ -589,7 +626,7 @@ reserved through the `terrain` block kind. A `row` rule repeats a model/prefab
 along a line and expands to ordinary instances with frozen ids `<row>_<n>`
 (`n` starts at 1; `sang scene expand`). A light with a halo needs a model or
 emissive-material surface within 2 m (`halo_without_source`). `examples/street`
-and `sang scene render` share `sang.scene_render_*`; `examples/street --frozen`
+and `sang scene render` share `sang.scene.render.scene_render_*`; `examples/street --frozen`
 renders the same static frame as the CLI (byte-identical PNG).
 
 ## Visual scene editor and message box
@@ -598,7 +635,7 @@ The visual editor is the workspace program package `sang_editor` in `editor/`
 (binary `out/sang-editor`): `ui.Window` `SurfaceMode.Standard` for a real
 window, or `--headless --shot <png>` for the same UI + 3D path offscreen. It
 uses the scene file as the single source of truth and every mutation is a
-`sang.SceneOp` on `sang.SceneHistory`. See `docs/api/editor.md` and
+`sang.scene.SceneOp` on `sang.scene.ops.SceneHistory`. See `docs/api/editor.md` and
 `docs/api/editor-messages.md`.
 
 ```sh
@@ -803,14 +840,14 @@ track actor_performance {
 Blood API:
 
 ```blood
-let plan = sang.scene_plan(doc)?
-let cp = sang.cine_plan(doc, plan)
-let rep = sang.cine_check(doc, "examples/street")   // needs std.sys.Fs
-let st = sang.cine_eval(cp.clone(), 3.5f32)          // pure; same plan + t = same bits
-let player = sang.cine_player_new(cp)
-sang.cine_player_set_paused(mut player, true)        // pause holds time/state
-let end_a = sang.cine_player_finish(mut player)      // immediate finish
-// same as full playback: sang.cine_state_same(end_a, played_to_end)
+let plan = sang.scene.runtime.scene_plan(doc)?
+let cp = sang.scene.cine.cine_plan(doc, plan)
+let rep = sang.scene.cine.check.cine_check(doc, "examples/street")   // needs std.sys.Fs
+let st = sang.scene.cine.cine_eval(cp.clone(), 3.5f32)          // pure; same plan + t = same bits
+let player = sang.scene.cine.cine_player_new(cp)
+sang.scene.cine.cine_player_set_paused(mut player, true)        // pause holds time/state
+let end_a = sang.scene.cine.cine_player_finish(mut player)      // immediate finish
+// same as full playback: sang.scene.cine.cine_state_same(end_a, played_to_end)
 ```
 
 Traps:

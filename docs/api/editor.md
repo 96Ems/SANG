@@ -13,7 +13,7 @@ reload, export, notes and thumbnail logic are testable without a window:
 
 | File | Role |
 |---|---|
-| `editor/model.blood` | Pure editor state (workspace, panel drag, edit camera, modal tool and field/color drag state), `EditorMsg`, `editor_update`; every scene mutation goes through `sang.SceneOp` and `SceneHistory` |
+| `editor/model.blood` | Pure editor state (workspace, panel drag, edit camera, modal tool and field/color drag state), `EditorMsg`, `editor_update`; every scene mutation goes through `sang.scene.SceneOp` and `SceneHistory` |
 | `editor/io.blood` | Filesystem/process effects: `editor_open`, save, check refresh, command execution, reload detection, standalone export |
 | `editor/diff.blood` | Pure line diff and hunk extraction for the message box |
 | `editor/thumbs.blood` | CPU-rendered model previews for the palette (static, rigged and skinned GLB paths, deterministic placeholder) |
@@ -40,7 +40,7 @@ sang_editor [--scene <path>] [--width <px>] [--height <px>]
 
 - `--scene <path>` is required. The editor opens the file read-only; edits
   stay in memory until `Save` or message `Accept` writes the canonical scene
-  through `sang.scene_save_file`.
+  through `sang.scene.scene_save_file`.
 - `--width` / `--height` default to `1280` / `720`; minimum `640` x `480`,
   maximum `4096`. The shell is verified at `960x540`, `1280x720` and
   `2560x1440`; narrow windows show fewer workspace tabs.
@@ -172,7 +172,7 @@ Operations:
   (for example `X/Y/Z: axis · LMB/Enter: confirm · RMB/Esc: cancel`).
 - **Scale** (inspector buttons) uses `SceneOp.Scale`.
 - **Duplicate** / **Delete** use `Duplicate` / `Remove`; Delete of a
-  referenced model/prefab is refused by `sang.scene_apply` and reported in
+  referenced model/prefab is refused by `sang.scene.ops.scene_apply` and reported in
   the status bar.
 - **Palette (model library)**: a two-column grid of rendered thumbnails for
   every scene `model` block plus `.glb` files scanned in `assets/models`,
@@ -216,14 +216,14 @@ Operations:
   everything is undoable through `SceneHistory` and saved with the scene.
   Agents read and resolve the same blocks through `sang scene notes` and
   `sang scene note resolve|reopen`.
-- **Undo / Redo** call `sang.scene_undo` / `sang.scene_redo` and cover
+- **Undo / Redo** call `sang.scene.ops.scene_undo` / `sang.scene.ops.scene_redo` and cover
   selection edits, drag and tool previews committed on release, wheel height/
   scale, draggable field and color-picker edits, light and ambient field edits,
   and note operations.
 - **Snap** toggles snapping; the status bar shows the position and angle steps.
 - **Preview** hides all opaque panels (only a small exit button remains) and
   blocks edit/undo/redo messages until toggled off.
-- **Findings**: every `sang.scene_check` finding is listed with its level,
+- **Findings**: every `sang.scene.check.scene_check` finding is listed with its level,
   rule and target; clicking a row selects the finding target.
 - **Save** writes the canonical scene atomically. **Reload** checks the file on
   disk (also every 500 ms in the windowed loop): a clean working document
@@ -238,7 +238,7 @@ Operations:
 - `editor_open(scene_path, command, timeout_ms, work_dir, export_dir) -> Result<EditorState, str>`
   reads, parses and checks a scene, builds the model library and prepares the
   candidate path.
-- `editor_refresh_check(mut s)` reruns `sang.scene_check`.
+- `editor_refresh_check(mut s)` reruns `sang.scene.check.scene_check`.
 - `editor_do_save(mut s)` saves canonical text and records the saved/disk
   text.
 - `editor_execute_command(mut s) -> EditorCommandOutcome` runs the configured
@@ -259,7 +259,7 @@ Operations:
 model list changes), the fixed-decor stage and render configuration (rebuilt
 only when static scene blocks change; ambient edits therefore reconfigure the
 shared environment, fog, exposure and clear colour), lights and camera. Each
-frame calls `sang.scene_render_begin`, `scene_render_submit_decor` and
+frame calls `sang.scene.render.scene_render_begin`, `scene_render_submit_decor` and
 `scene_render_submit_fx`; the ui host pre-pass draws the 3D frame before the
 UI pass, so the transparent central viewport shows the scene and opaque panels
 cover it around the edges. Thumbnails are uploaded once after GPU attach and

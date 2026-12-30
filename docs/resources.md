@@ -77,8 +77,8 @@ request order. [slice 1]
 Exactly ONE `std.tasks` worker, kept alive for the whole session:
 
 ```blood
-let req = std.sync.Channel.new<sang.ResourceRequest>(8u64)
-let res = std.sync.Channel.new<sang.ResourceResult>(8u64)
+let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
 scope {
     let t = fork { sang.resource_worker_loop(req, res) }
     // ... game loop: sang.resource_request(mut registry, ...),
@@ -130,9 +130,14 @@ frame time observed while sending. Printed by the demo as
 
 ## Synchronous mode
 
-`sang.resource_load_sync(path)` does the whole pipeline on the calling
-thread (same code path as the worker, minus the channels) and registers
-immediately. Tests and headless captures use it; the async demo compares
+`sang.render.resource_load_sync(path, id)` does the whole pipeline on the
+calling thread (same code path as the worker, minus the channels) and
+registers immediately. Since V1.7 the synchronous loader pipeline
+(`resource_load_one`, `resource_load_sync`, `ResourceRequest`,
+`ResourceResult`, `PendingTexture`, `SyncLoad`, `RES_*`, `res_assign_slots`)
+lives in `sang.render`; the async registry (`ResourceRegistry`,
+`resource_request`, `resource_poll`, `resource_state` and the worker loop)
+stays in top-level `sang` until V1.9. Tests and headless captures use it; the async demo compares
 its final image against the sync one byte for byte. [slice 1]
 
 ## Decisive measurement [slice 1]

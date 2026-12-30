@@ -360,7 +360,7 @@ scenes (all detected); `examples/street/street.scene` has zero findings.
 ## One render path
 
 `examples/street` and `sang scene render` both call the same SANG scene render
-functions (`sang/scene_render.blood`): environment, shadow map, occlusion,
+functions (`sang/scene/render/scene_render.blood`): environment, shadow map, occlusion,
 grading, reflections, wet ground map, lights, fixed decor and halo sprites are
 prepared once from the `.scene` file. The CLI renders the static scene; the
 example adds only actors, flicker, rain, flames and impacts on top.

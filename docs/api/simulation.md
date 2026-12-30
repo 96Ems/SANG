@@ -387,10 +387,10 @@ pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
   `gpu_model_build_static` refuses; check `proc_batch_triangle_count` first.
 
 ```blood
-let b = sang.proc_batch_new()
-let road = sang.proc_batch_material(mut b, "road", math.Vec3 { x: 0.04f32, y: 0.05f32, z: 0.07f32 }, math.Vec3.ZERO, 0.0f32, 0.8f32)
-sang.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32)
-let scene = sang.proc_batch_scene(b)
+let b = sang.render.proc_batch_new()
+let road = sang.render.proc_batch_material(mut b, "road", math.Vec3 { x: 0.04f32, y: 0.05f32, z: 0.07f32 }, math.Vec3.ZERO, 0.0f32, 0.8f32)
+sang.render.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32)
+let scene = sang.render.proc_batch_scene(b)
 ```
 
 ## Grid navigation — `navgrid.blood`

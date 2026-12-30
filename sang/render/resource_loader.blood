@@ -1,0 +1,360 @@
+namespace sang.render
+
+// ============================================================================
+// sang::render — synchronous model load pipeline (read GLB, parse, decode
+// embedded textures, build static/rigged GPU model data). Kept with the
+// renderer; the async registry in top-level sang drives the same loader.
+// ============================================================================
+
+pub const RES_REQ_STOP: u64 = 0u64
+pub const RES_REQ_MODEL: u64 = 1u64
+
+pub const RES_REQUESTED: u64 = 0u64
+pub const RES_READY: u64 = 1u64
+pub const RES_SENDING: u64 = 2u64
+pub const RES_ACTIVE: u64 = 3u64
+pub const RES_ERROR: u64 = 4u64
+pub const RES_RELEASED: u64 = 5u64
+
+pub const RES_ERR_NONE: u64 = 0u64
+pub const RES_ERR_IO: u64 = 1u64
+pub const RES_ERR_GLB: u64 = 2u64
+pub const RES_ERR_DECODE: u64 = 3u64
+pub const RES_ERR_GPU: u64 = 4u64
+pub const RES_ERR_CANCELLED: u64 = 5u64
+
+pub const RES_NO_CUR: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+pub struct ResourceRequest {
+    pub id: u64
+    pub kind: u64
+    pub path: str
+}
+
+/// One decoded embedded texture, ready to send. ${slot} is the model texture
+/// slot the worker assigned; slot_textures[slot] holds gltf_texture + 1 as a
+/// placeholder until the main thread replaces it with the GPU id.
+pub struct PendingTexture {
+    pub gltf_texture: u64
+    pub slot: u64
+    pub width: u64
+    pub height: u64
+    pub format: u64
+    pub levels: u64
+    pub chain: Vec<u8>
+    pub sampler: sang.assets.gltf.GlbSamplerInfo
+    /// 1 = normal map (linear data chain, renormalized mips).
+    pub normal: u64 = 0
+}
+
+pub struct ResourceResult {
+    pub id: u64
+    pub model: Option<GpuModelData>
+    pub palette: Vec<math.Mat4>
+    pub textures: Vec<PendingTexture>
+    pub bounds_rest: sang.core.render_api.GpuBounds
+    pub bounds_joints: Vec<sang.core.render_api.GpuBounds>
+    pub err: u64
+    pub message: str
+}
+
+fn res_err(id: u64, err: u64, message: str) -> ResourceResult {
+    ResourceResult {
+        id: id, model: .None, palette: [], textures: [],
+        bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], err: err, message: message.clone(),
+    }
+}
+
+/// Assigns model texture slots (pure, worker side): mat_slots[m] = slot of
+/// the material's texture (GPU_TEX_SLOT_NONE when none), slot_textures[s] =
+/// gltf texture index + 1 (placeholder the main thread replaces with the GPU
+/// id). Same slot order as gpu_model_bind_textures, so the sync and async
+/// paths produce identical GPU tables.
+/// Assigns texture slots for a model (shared by the sync and async paths).
+pub fn res_assign_slots(move data: GpuModelData) -> GpuModelData {
+    let mat_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
+    let slot_textures: Vec<u64> = Vec.with_capacity<u64>(GPU_TEX_MAX_SLOTS)
+    for m in 0..data.mat_gltf_textures.len() {
+        let key = data.mat_gltf_textures[m]
+        if key == 0u64 {
+            mat_slots.push(GPU_TEX_SLOT_NONE)
+            continue
+        }
+        let slot = 0u64
+        let found = for s in 0..slot_textures.len() {
+            if slot_textures[s] == key {
+                slot = s
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
+                mat_slots.push(GPU_TEX_SLOT_NONE)
+                continue
+            }
+            slot = slot_textures.len()
+            slot_textures.push(key)
+        }
+        mat_slots.push(slot.to_u32())
+    }
+    // Normal maps share the same slot pool and dedup policy as base colors.
+    let mat_normal_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(data.mat_gltf_textures.len())
+    for m in 0..data.mat_gltf_textures.len() {
+        let nkey = if m < data.mat_gltf_normal_textures.len() { data.mat_gltf_normal_textures[m] } else { 0u64 }
+        let scale = if m < data.mat_normal_scales.len() { data.mat_normal_scales[m] } else { 1.0f32 }
+        if nkey == 0u64 {
+            mat_normal_slots.push(GPU_TEX_SLOT_NONE)
+            mat_normal_scales.push(scale)
+            continue
+        }
+        let slot = 0u64
+        let found = for s in 0..slot_textures.len() {
+            if slot_textures[s] == nkey {
+                slot = s
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
+                mat_normal_slots.push(GPU_TEX_SLOT_NONE)
+                mat_normal_scales.push(scale)
+                continue
+            }
+            slot = slot_textures.len()
+            slot_textures.push(nkey)
+        }
+        mat_normal_slots.push(slot.to_u32())
+        mat_normal_scales.push(scale)
+    }
+    data.mat_slots = mat_slots
+    data.mat_normal_slots = mat_normal_slots
+    data.mat_normal_scales = mat_normal_scales
+    data.slot_textures = slot_textures
+    data
+}
+
+/// One full load on the calling thread: read, parse, decode embedded
+/// base-color textures, build the model and its bounds. Used by the worker
+/// (off the main thread) and by resource_load_sync (on it). Never fails:
+/// errors are data in the result.
+pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(request.path)? } catch {
+        err => return res_err(request.id, RES_ERR_IO, "read: ${std.text.show(err)}")
+    }
+    let file = try { sang.assets.gltf.glb_parse(move bytes)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "parse: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let info = try { sang.assets.gltf.glb_info(file)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "info: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let texs = try { sang.assets.gltf.glb_textures(file)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "textures: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let textures: Vec<PendingTexture> = Vec.with_capacity<PendingTexture>(texs.len())
+    let seen_color: Vec<u64> = Vec.with_capacity<u64>(texs.len())
+    let seen_normal: Vec<u64> = Vec.with_capacity<u64>(texs.len())
+    for _ in 0..texs.len() {
+        seen_color.push(0u64)
+        seen_normal.push(0u64)
+    }
+    let m = 0u64
+    while m < info.material_count {
+        let resolved = try { sang.assets.gltf.glb_resolve_base_color(file, m)? } catch {
+            err => return res_err(request.id, RES_ERR_GLB, "resolve: ${sang.assets.gltf.glb_error_message(err)}")
+        }
+        match resolved {
+            .None => {},
+            .Some(r) => {
+                if seen_normal[r.texture] != 0u64 {
+                    return res_err(request.id, RES_ERR_GLB, "texture ${r.texture}: base color and normal map share one glTF texture")
+                }
+                if seen_color[r.texture] == 0u64 {
+                    seen_color[r.texture] = 1u64
+                    let img = try { sang.assets.gltf.glb_image_bytes(file, r.image)? } catch {
+                        err => return res_err(request.id, RES_ERR_GLB, "image: ${sang.assets.gltf.glb_error_message(err)}")
+                    }
+                    let decoded = sang.assets.textures.gpu_tex_decode(img.view_of(), gpu_tex_format_of_mime(r.mime))
+                    match move decoded {
+                        .Ok(image) => {
+                            let w = image.width
+                            let h = image.height
+                            let fmt = image.format
+                            let levels = sang.assets.textures.gpu_tex_mip_levels(w, h)
+                            let chain = sang.assets.textures.gpu_tex_packed_chain(move image)
+                            if levels == 0u64 || chain.len() != tex_level_offset(w, h, levels) {
+                                return res_err(request.id, RES_ERR_DECODE, "chain layout")
+                            }
+                            textures.push(PendingTexture {
+                                gltf_texture: r.texture, slot: 0u64, width: w, height: h,
+                                format: fmt, levels: levels, chain: chain, sampler: r.sampler, normal: 0u64,
+                            })
+                        },
+                        .Err(code) => { return res_err(request.id, RES_ERR_DECODE, "decode: ${code}") },
+                    }
+                }
+            },
+        }
+        let resolved_n = try { sang.assets.gltf.glb_resolve_normal(file, m)? } catch {
+            err => return res_err(request.id, RES_ERR_GLB, "resolve normal: ${sang.assets.gltf.glb_error_message(err)}")
+        }
+        match resolved_n {
+            .None => {},
+            .Some(rn) => {
+                if seen_color[rn.texture] != 0u64 {
+                    return res_err(request.id, RES_ERR_GLB, "texture ${rn.texture}: base color and normal map share one glTF texture")
+                }
+                if seen_normal[rn.texture] == 0u64 {
+                    seen_normal[rn.texture] = 1u64
+                    let img = try { sang.assets.gltf.glb_image_bytes(file, rn.image)? } catch {
+                        err => return res_err(request.id, RES_ERR_GLB, "normal image: ${sang.assets.gltf.glb_error_message(err)}")
+                    }
+                    let decoded = sang.assets.textures.gpu_tex_decode(img.view_of(), gpu_tex_format_of_mime(rn.mime))
+                    match move decoded {
+                        .Ok(image) => {
+                            let w = image.width
+                            let h = image.height
+                            let fmt = image.format
+                            let levels = sang.assets.textures.gpu_tex_mip_levels(w, h)
+                            let chain = sang.assets.textures.gpu_tex_normal_chain(move image)
+                            if levels == 0u64 || chain.len() != tex_level_offset(w, h, levels) {
+                                return res_err(request.id, RES_ERR_DECODE, "normal chain layout")
+                            }
+                            textures.push(PendingTexture {
+                                gltf_texture: rn.texture, slot: 0u64, width: w, height: h,
+                                format: fmt, levels: levels, chain: chain, sampler: rn.sampler, normal: 1u64,
+                            })
+                        },
+                        .Err(code) => { return res_err(request.id, RES_ERR_DECODE, "normal decode: ${code}") },
+                    }
+                }
+            },
+        }
+        m += 1u64
+    }
+    // Static GLB scenes: strict textured loader (real UVs, base color and
+    // normal maps, tangents) feeds the same staged GPU model as rigged ones.
+    if info.skin_count == 0u64 && info.animation_count == 0u64 {
+        let scene = try { sang.assets.gltf.glb_load_scene_textured(file)? } catch {
+            err => return res_err(request.id, RES_ERR_GLB, "static scene: ${sang.assets.gltf.glb_error_message(err)}")
+        }
+        let built = try { gpu_model_build_static(scene)? } catch {
+            err => return res_err(request.id, RES_ERR_GLB, "build static: ${sang.assets.gltf.glb_error_message(err)}")
+        }
+        let b = gpu_model_compute_bounds(built.vertices.view_of(), 0u64)
+        let model = res_assign_slots(move built)
+        let i = 0u64
+        while i < textures.len() {
+            let key = textures[i].gltf_texture + 1u64
+            let slot = 0u64
+            let s = 0u64
+            while s < model.slot_textures.len() {
+                if model.slot_textures[s] == key { slot = s }
+                s += 1u64
+            }
+            textures[i].slot = slot
+            i += 1u64
+        }
+        return ResourceResult {
+            id: request.id, model: .Some(model), palette: [], textures: textures,
+            bounds_rest: b.0, bounds_joints: [], err: RES_ERR_NONE, message: "",
+        }
+    }
+    let rigged = try { sang.assets.gltf.glb_load_rigged_scene_textured(file)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "rigged scene: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let built = try { gpu_model_build_textured(rigged)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "build rigged: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let b = gpu_model_compute_bounds(built.vertices.view_of(), built.joint_count)
+    let bp = try { sang.assets.gltf.glb_rigged_scene_bind_pose(rigged)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "bind pose: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let model = res_assign_slots(move built)
+    let palette: Vec<math.Mat4> = bp.joint_palette
+    let bounds_rest = b.0
+    let bounds_joints = b.1
+    let i = 0u64
+    while i < textures.len() {
+        let key = textures[i].gltf_texture + 1u64
+        let slot = 0u64
+        let s = 0u64
+        while s < model.slot_textures.len() {
+            if model.slot_textures[s] == key { slot = s }
+            s += 1u64
+        }
+        textures[i].slot = slot
+        i += 1u64
+    }
+    ResourceResult {
+        id: request.id, model: .Some(model), palette: palette, textures: textures,
+        bounds_rest: bounds_rest, bounds_joints: bounds_joints, err: RES_ERR_NONE, message: "",
+    }
+}
+
+pub struct SyncLoad {
+    pub err: u64
+    pub message: str
+    pub model_id: u64
+    pub tex_ids: Vec<u64>
+    pub palette: Vec<math.Mat4>
+}
+
+/// Synchronous mode: the whole pipeline on the calling thread, registered
+/// immediately through the one-shot upload APIs. Same final GPU state as the
+/// async path (same slot order, same bytes) — for tests and captures.
+pub fn resource_load_sync(path: str, id: u64) -> SyncLoad needs { std.sys.Fs, sang.core.render_api.GpuHost } {
+    let request = ResourceRequest { id: id, kind: RES_REQ_MODEL, path: path.clone() }
+    let result = resource_load_one(request)
+    if result.err != RES_ERR_NONE {
+        return SyncLoad { err: result.err, message: result.message, model_id: 0u64, tex_ids: [], palette: [] }
+    }
+    let max_tex = 0u64
+    let t = 0u64
+    while t < result.textures.len() {
+        let g = result.textures[t].gltf_texture
+        if g > max_tex { max_tex = g }
+        t += 1u64
+    }
+    let tex_ids: Vec<u64> = Vec.filled(max_tex + 1u64, 0u64)
+    let t2 = 0u64
+    while t2 < result.textures.len() {
+        let g = result.textures[t2].gltf_texture
+        let a = sang.core.render_api.GpuHost.array_new()
+        if a == 0u32 {
+            return SyncLoad { err: RES_ERR_GPU, message: "texture array_new", model_id: 0u64, tex_ids: [], palette: [] }
+        }
+        let stored = sang.core.render_api.GpuHost.set_u8(a, 1u64, result.textures[t2].chain.view_of())
+        if stored == 0u64 {
+            sang.core.render_api.GpuHost.array_free(a)
+            return SyncLoad { err: RES_ERR_GPU, message: "texture set", model_id: 0u64, tex_ids: [], palette: [] }
+        }
+        let tid = gpu_texture_register_staged(GpuStagedTexture {
+            width: result.textures[t2].width, height: result.textures[t2].height,
+            levels: result.textures[t2].levels, format: result.textures[t2].format,
+            sampler: result.textures[t2].sampler, a_pixels: a,
+            normal: result.textures[t2].normal.to_u32(),
+        })
+        if tid == 0u64 {
+            return SyncLoad { err: RES_ERR_GPU, message: "texture register", model_id: 0u64, tex_ids: [], palette: [] }
+        }
+        tex_ids[g] = tid
+        t2 += 1u64
+    }
+    let model = match move result.model {
+        .Some(d) => d,
+        .None => { return SyncLoad { err: RES_ERR_GLB, message: "no model", model_id: 0u64, tex_ids: tex_ids, palette: [] } },
+    }
+    let bound = try { gpu_model_bind_textures(move model, tex_ids.view_of())? } catch {
+        err => return SyncLoad { err: RES_ERR_GLB, message: "bind: ${sang.assets.gltf.glb_error_message(err)}", model_id: 0u64, tex_ids: tex_ids, palette: [] }
+    }
+    let mid = if bound.joint_count == 0u64 { gpu_upload_static_model(bound) } else { gpu_upload_model(bound) }
+    if mid == 0u64 {
+        return SyncLoad { err: RES_ERR_GPU, message: "model upload: ${gpu_last_error()}", model_id: 0u64, tex_ids: tex_ids, palette: [] }
+    }
+    SyncLoad { err: RES_ERR_NONE, message: "", model_id: mid, tex_ids: tex_ids, palette: result.palette }
+}

@@ -146,7 +146,7 @@ A proposal argument set is:
 ```
 
 The server verifies the current file hash, parses the base, applies the batch
-through `sang.scene_apply_batch` and canonicalizes with `sang.scene_write`.
+through `sang.scene.ops.scene_apply_batch` and canonicalizes with `sang.scene.scene_write`.
 Cinematic requirements are evaluated only for format 2; format 1 scenes keep
 their existing semantics and return zero cinematic counts.
 The result includes:

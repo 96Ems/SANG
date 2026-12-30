@@ -1,17 +1,19 @@
-# Cinematics (`sang/scene_cine*.blood`)
+# Cinematics (`sang.scene.cine*`)
 
 Deterministic cinematic scenes on format 2 of the SANG scene text format.
 A format 2 scene is a format 1 scene plus top-level `track` blocks with dated
 `key` blocks. The parser, canonical writer and `scene check` accept formats 1
 and 2; format 1 files stay format 1 and round-trip byte for byte. Evaluation,
 controls and the player are pure Blood: no wall clock, no network, no GPU.
-The GPU render path lives in `scene_cine_render.blood` and reuses the shared
-`sang::scene_render_*` machinery.
+The packages are `sang.scene.cine` (`sang/scene/cine/scene_cine.blood`),
+`sang.scene.cine.check` (`sang/scene/cine/check/scene_cine_check.blood`) and
+`sang.scene.render` (`sang/scene/render/scene_cine_render.blood`). The GPU
+render path reuses the shared `sang.scene.render.scene_render_*` machinery.
 
 See `docs/SCENES.md` for the file grammar, `docs/CLI.md` for the `sang cine`
 commands and `docs/api/scene.md` for the base scene document model.
 
-## Format constants (`scene.blood`)
+## Format constants (`sang.scene`, `sang/scene/scene.blood`)
 
 - `SCENE_FORMAT_VERSION` — newest accepted and written format number (`2`).
 - `SCENE_FORMAT_MIN` — oldest accepted format number (`1`).
@@ -20,7 +22,7 @@ commands and `docs/api/scene.md` for the base scene document model.
   `scene_kind_parse`. `track` is top-level only (format 2); `key` is nested
   inside a track only.
 
-## Track model (`scene_cine.blood`)
+## Track model (`sang.scene.cine`, `sang/scene/cine/scene_cine.blood`)
 
 Track kinds: `camera`, `character`, `light`, `sound`, `music`, `subtitle`,
 `event` (`cine_track_kind_name`, `cine_track_kind_parse`, enum `CineTrackKind`).
@@ -33,6 +35,9 @@ Track kinds: `camera`, `character`, `light`, `sound`, `music`, `subtitle`,
   malformed tracks (unknown kind) are skipped and reported by `cine_check`.
 - `cine_doc_duration(doc)` — pure duration: maximum key end (`time` plus an
   optional positive `duration`) and optional positive track `end`.
+- `cine_key_time(key)` and `cine_key_duration(key)` — key time and duration
+  in seconds (0 when absent).
+- `cine_cos_deg(deg)` — cosine of an angle in degrees.
 
 Durations, budgets and camera thresholds:
 
@@ -115,7 +120,7 @@ and `cine_player_finish(player)`.
 - `finish` jumps to the duration and evaluates: its state is bit-identical to
   a complete fixed-step playback (`cine_state_same`).
 
-## Controls (`scene_cine_check.blood`)
+## Controls (`sang.scene.cine.check`, `sang/scene/cine/check/scene_cine_check.blood`)
 
 `cine_check(doc, base_dir)` returns `CineCheckReport { findings, errors,
 warnings, duration, tracks, keys }`. Findings use `SceneDiagnostic` with
@@ -137,7 +142,7 @@ warnings, duration, tracks, keys }`. Findings use `SceneDiagnostic` with
 
 The rules are also accepted by `exception` blocks in `scene check`.
 
-## Render path (`scene_cine_render.blood`)
+## Render path (`sang.scene.render`, `sang/scene/render/scene_cine_render.blood`)
 
 - `CineRig { instance_id, model, path, scene }` — rigged GLB scene loaded for
   one character track target.
@@ -150,7 +155,7 @@ The rules are also accepted by `exception` blocks in `scene check`.
   from their clips (with crossfade blending), and scene halos. Returns
   `Result<bool, GlbError>`; `false` means GPU submission refusal.
 
-The CLI builds the headless window, loads models with `scene_load_models_sync`
+The CLI builds the headless window, loads models with `sang.scene.render.scene_load_models_sync`
 and `scene_stage_upload`, calls `scene_render_configure`, captures frames with
 `gpu_offscreen_capture` and writes PNGs with `encode_png_rgb`.
 

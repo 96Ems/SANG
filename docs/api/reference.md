@@ -1137,3 +1137,13 @@ Total: 869 public items.
 - resource_count (fn)
 - resource_cancel (fn)
 - SyncLoad (enum)
+
+## V1.7 package additions
+
+- GPU_HOOK_ABI (const, sang.scene.render)
+- gpu_render_window (fn, sang.scene.render)
+- res_assign_slots (fn, sang.render)
+- scene_row_points (fn, sang.scene)
+- cine_cos_deg (fn, sang.scene.cine)
+- cine_key_duration (fn, sang.scene.cine)
+- cine_key_time (fn, sang.scene.cine)

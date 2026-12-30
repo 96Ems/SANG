@@ -107,6 +107,9 @@ The V1 split extracts pure core packages under `sang/core/`:
   gamepad state and dead zones, interaction helpers). Host-event adapters
   (`ui.engine.HostEvent` conversions, window polling, camera picking) and
   the gamepad FFI service stay in the `sang` package for now.
+- `sang.core.base` (`sang/core/base/`, `caps: []`, no deps): deterministic hash
+  helpers (`proc_hash_u64`, `proc_hash_u32`, `proc_hash4`, `proc_unit`,
+  `proc_span`) shared by procedural generation and the CPU triangle batcher.
 
 The demo `EngineState`/`tick`/`apply_input` stay in the `sang` package, not in
 the core time package. Run tests per package, for example
@@ -117,7 +120,7 @@ the core time package. Run tests per package, for example
 The V1 split extracts asset packages under `sang/assets/`:
 
 - `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `glb_upload_material_textures` (needs `GpuHost`) stays in the `sang` package (`sang/glb_gpu.blood`), and triangle submission stays in `sang/glb_render.blood`.
-- `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames.
+- `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames, and the headless RGB PNG encoder `encode_png_rgb` (moved here in V1.7).
 - `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, dep `sang.core.platform_api`): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding and Ogg Vorbis streaming over the `OggHost` contract. The C decoder and its FFI block live in `sang.platform.audio` since V1.4.
 
 ### Audio packages
@@ -140,9 +143,23 @@ The V1 split moves the GPU host contracts and the native GPU/window layer out of
 - `sang.core.render_api` (`sang/core/render_api/`, `caps: []`, deps `sang.core.platform_api` + `math`): pure GPU contracts: the `GpuHost` service, descriptors, `GpuCommands`, uniform/settings/renderer layout structs and format/buffer constants.
 - `sang.platform.gpu` (`sang/platform/gpu/`, `caps: []`, deps `sang.core.render_api` + `math`): FFI block `sang_gpu_*` with `gpu_rhi.c` (wgpu-native execution layer), extern `GpuHostC` and layer `GpuHostLive`.
 - `sang.platform.window` (`sang/platform/window/`, `caps: []`, dep `ui`): FFI block `sang_window_*` with `gpu_window.h`, `gpu_window_linux.c`, `gpu_window_win.c`, `gpu_window_none.c` and `WINDOW_PREPASS_ABI`.
-- `sang.render` (`sang/render/`, `caps: []`, deps `sang.core.render_api`, `sang.assets.gltf`, `sang.assets.textures`, `math` and `ui`): pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, `ModelTransform` and WGSL shaders; no FFI and no dependency on `sang.platform.gpu` (31 pure tests).
+- `sang.render` (`sang/render/`, `caps: []`, deps `sang.core.base`, `sang.core.render_api`, `sang.assets.gltf`, `sang.assets.textures`, `math` and `ui`): pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, `ModelTransform`, WGSL shaders, the synchronous model loader (`resource_load_one`/`resource_load_sync`, `ResourceRequest`/`ResourceResult`/`PendingTexture`/`SyncLoad`, `RES_*`, `res_assign_slots`) and the CPU triangle batcher (`ProcBatch`, `proc_batch_*`); no FFI and no dependency on `sang.platform.gpu` (31 pure tests).
 
-Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`; the `@export("sang_gpu_frame")` hook in `sang/platform_bridge.blood` wraps its renderer call in that provide block, and the same file keeps the `gpu_attach/gpu_detach/gpu_attached` wrappers. The two platform packages do not depend on each other; host GPU tests stay in `sang`.
+Provide `sang.platform.gpu.GpuHostLive` in tests and games, like `ui.WindowHost`. The `@export("sang_gpu_frame")` hook lives in `sang/scene/render/gpu_hook.blood` (package `sang.scene.render`, `GPU_HOOK_ABI`) and wraps its renderer call in that provide block; `sang/platform_bridge.blood` keeps the historical `gpu_attach/gpu_detach/gpu_attached` wrappers with `WINDOW_PREPASS_ABI` and `GPU_HOOK_ABI` references. The two platform packages do not depend on each other; host GPU tests stay in `sang`.
+
+### Scene packages
+
+The V1 split moves scene and cinematic code out of `sang` into pure packages under `sang/scene/`:
+
+- `sang.scene` (`sang/scene/`, `caps: []`, dep `math`): scene format 1/2 document model, parser, canonical writer, value helpers and `SceneOp`/`scene_value_parse`/`scene_row_points` (9 tests).
+- `sang.scene.ops` (`sang/scene/ops/`, `caps: []`, deps `sang.scene` + `math`): reversible edits, undo/redo history, block helpers, `scene_expand_rows` (8 tests).
+- `sang.scene.check` (`sang/scene/check/`, `caps: []`, deps `sang.scene`, `sang.scene.ops`, `sang.scene.runtime`, `sang.assets.gltf`, `math`): validation rules, diagnostics and repairs; no render or UI dependency (18 tests).
+- `sang.scene.runtime` (`sang/scene/runtime/`, `caps: []`, deps `sang.scene`, `sang.scene.ops`, `math`): pure plan resolution, row expansion helpers, path resolution and loaded-model lookup; no renderer dependency (3 tests).
+- `sang.scene.cine` (`sang/scene/cine/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `math`): format 2 cinematic tracks, pure evaluation and player.
+- `sang.scene.cine.check` (`sang/scene/cine/check/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.check`, `sang.scene.cine`, `sang.assets.gltf`, `math`): cinematic controls (6 tests).
+- `sang.scene.render` (`sang/scene/render/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.cine`, `sang.render`, `sang.core.render_api`, `sang.assets.gltf`, `math`, `ui`, `sang.platform.gpu` allow_ffi): shared scene/cinematic render path, plan-to-engine conversions, synchronous model loaders (`scene_load_models_sync`, `scene_loaded_models_free`, `scene_submit_static`), the `@export("sang_gpu_frame")` hook (`GPU_HOOK_ABI`) and 1 pure conversion test.
+
+The CLI (`sang_cli`) now depends on `sang.scene*`, `sang.assets.*`, `sang.core.*`, `sang.render` and the platform packages without depending on the transitional `sang` monolith; `sang_mcp` likewise drops `sang`. The two registry-backed helpers `scene_models_request` and `scene_models_gpu_id` remain in a small `sang/scene_runtime_bridge.blood` top-level bridge until V1.9 moves resources to `sang.core.resources`.
 
 ### Rigid-body physics
 
@@ -391,10 +408,10 @@ are real memory costs.
   [examples/proofs](examples/proofs/).
 
 ### Scenes and command line
-- **Text scenes** (`scene*.blood`, [docs/SCENES.md](docs/SCENES.md)): models,
-  prefabs, lights, ground, puddles and cameras in one readable file, with
-  reversible edits.
-- **Cinematics** (`scene_cine*.blood`, [docs/api/cinematics.md](docs/api/cinematics.md)):
+- **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
+  models, prefabs, lights, ground, puddles and cameras in one readable file,
+  with reversible edits.
+- **Cinematics** (packages `sang.scene.cine` / `sang.scene.cine.check` under `sang/scene/cine/`, [docs/api/cinematics.md](docs/api/cinematics.md)):
   format 2 `track`/`key` blocks for camera plans and cuts, curved travelling,
   focal changes, object look-at, shake and fade; character clips, crossfades,
   movement with stride-driven clip time and gaze; light cues; sound, music,
@@ -514,7 +531,7 @@ env -u LD_LIBRARY_PATH ./out/street --headless out/street.png --width 1280 --hei
 The street layout (materials, wet ground and puddles, shapes, environment
 cards, models, instances, lights, camera, halos, groups, prefab, prefab
 overrides, exceptions) lives in [`examples/street/street.scene`](examples/street/street.scene);
-its animation logic stays in Blood and shares the single `sang.scene_render_*`
+its animation logic stays in Blood and shares the single `sang.scene.render.scene_render_*`
 render path with the CLI (`examples/street --frozen` matches `sang scene
 render` byte for byte). The scene format and check rules are in
 [docs/SCENES.md](docs/SCENES.md), the `sang` command reference in
@@ -553,7 +570,7 @@ for a complete guide from empty directory to animated model.
 The editor is the `editor/` program package (binary `out/sang-editor`,
 package `sang_editor`). It shares the scene file, the reversible
 `SceneOp`/`SceneHistory` operations and the SANG scene render path with the
-CLI; the viewport draws the scene with the same `sang.scene_render_*` path
+CLI; the viewport draws the scene with the same `sang.scene.render.scene_render_*` path
 and the opaque UI panels sit over it via the ui host pre-pass.
 
 The studio shell keeps the accent red (`0xdc2626`, text `0xf87171`) on an
@@ -776,6 +793,7 @@ Known limits:
 
 ```
 sang/          the library package (namespace sang, no entry point)
+sang/core/base/        deterministic hash helpers (sang.core.base)
 sang/core/platform_api/  pure host service contracts (sang.core.platform_api)
 sang/core/render_api/  pure GPU contracts (sang.core.render_api)
 sang/core/tasks/       optional deterministic parallel tasks package (sang.core.tasks)
@@ -783,7 +801,14 @@ sang/audio/    pure audio packages (sang.audio.core/procedural/spatial)
 sang/platform/audio/  audio device and Ogg C sources, FFI layers (sang.platform.audio)
 sang/platform/gpu/    GPU RHI C sources, FFI layers (sang.platform.gpu)
 sang/platform/window/ window pre-pass hook C sources (sang.platform.window)
-sang/render/   pure renderer package (sang.render: GPU pipeline, HDR, water, cameras, ModelTransform)
+sang/render/   pure renderer package (sang.render: GPU pipeline, HDR, water, cameras, ModelTransform, resource loader, triangle batcher)
+sang/scene/    pure scene format package (sang.scene)
+sang/scene/ops/    reversible scene edits and history (sang.scene.ops)
+sang/scene/check/  scene validation and repairs (sang.scene.check)
+sang/scene/runtime/ pure scene plan resolution (sang.scene.runtime)
+sang/scene/cine/   cinematic format 2 model, evaluation and player (sang.scene.cine)
+sang/scene/cine/check/ cinematic controls (sang.scene.cine.check)
+sang/scene/render/ shared scene/cinematic render path and GPU hook export (sang.scene.render)
 sang/move/controller/  optional movement controller package (sang.move.controller)
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)

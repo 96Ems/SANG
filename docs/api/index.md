@@ -16,11 +16,12 @@ table (for example `sang.collision` in `sang/collision/`).
 | Core input (package `sang.core.input`) | [input.md](input.md) | Pure `InputEvent`, actions, keys, mouse state, gamepad state/dead zones and interaction helpers; host adapters stay in `sang` |
 | Assets glTF (package `sang.assets.gltf`) | [assets.md](assets.md) | Pure glTF 2.0/GLB parser, clips, poses, CPU skinning, materials with math.Vec4 colours, image/texture resolution, glb_dress; no UI/GPU |
 | Assets textures (package `sang.assets.textures`) | [assets.md](assets.md), [normal-maps.md](normal-maps.md) | PNG/JPEG decode and mipmaps, linear normal-map chains, Toksvig roughness, tangent frames; deps image + math |
+| Core base (package `sang.core.base`) | [simulation.md](simulation.md) | Deterministic hash helpers shared by procedural generation and the triangle batcher; pure package, `caps: []` |
 | Core platform API (package `sang.core.platform_api`) | [audio.md](audio.md) | Pure host contracts AudioHost and OggHost; `caps: []`, no FFI |
 | Core render API (package `sang.core.render_api`) | [render-api.md](render-api.md) | Pure GPU contracts: GpuHost service, descriptors, GpuCommands, layout structs and GPU constants; `caps: []`, no FFI |
 | Platform GPU (package `sang.platform.gpu`) | [render-api.md](render-api.md) | wgpu-native RHI `gpu_rhi.c`, extern `GpuHostC` and layer `GpuHostLive` implementing `GpuHost` |
 | Platform window (package `sang.platform.window`) | [render-api.md](render-api.md) | Window pre-pass hook C files `gpu_window_*.c/.h` and `WINDOW_PREPASS_ABI` |
-| Render package (package `sang.render`) | [render.md](render.md) | Pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, ModelTransform, WGSL shaders; caps [], no FFI; host GPU tests stay in sang |
+| Render package (package `sang.render`) | [render.md](render.md) | Pure renderer: GPU pipeline, HDR, water, shadows, post, textures, cameras, ModelTransform, WGSL shaders, synchronous model loader and triangle batcher; caps [], no FFI; host GPU tests stay in sang |
 | Assets audio (package `sang.assets.audio`) | [audio.md](audio.md) | AudioClip, AUDIO_SAMPLE_RATE, WAV decoding, Ogg Vorbis wrapper over the OggHost contract |
 | Audio core/procedural/spatial (packages `sang.audio.core`, `sang.audio.procedural`, `sang.audio.spatial`) | [audio.md](audio.md) | Pure mixer, offline engine, reverb, synthesis and WAV encoding, spatial occlusion |
 | Audio host (package `sang.platform.audio`) | [audio.md](audio.md) | FFI C host ALSA/WASAPI/null, Ogg decoder, layers AudioHostLive and OggHostLive |
@@ -47,7 +48,7 @@ table (for example `sang.collision` in `sang/collision/`).
 | Audio | [audio.md](audio.md) | Procedural audio, mixer, spatial audio, adaptive buffer, WAV/Ogg decoding |
 | Profiling | [cpu-scope.md](cpu-scope.md) | Per-system CPU scopes, P50/P95/P99 and worst frame, CSV export |
 | Resources | [../resources.md](../resources.md) | Asynchronous loading: kept worker, chunked send budget, sync mode |
-| Scene | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, runtime plans, resource loading |
+| Scene packages (packages `sang.scene`, `sang.scene.ops`, `sang.scene.check`, `sang.scene.runtime`, `sang.scene.cine`, `sang.scene.cine.check`, `sang.scene.render`) | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits, check rules and repairs, pure runtime plans, cinematic model/player/controls, shared scene render path and model loaders |
 | Cinematics | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic controls, pure deterministic evaluation and player, cinematic GPU render submission |
 | Editor (package `sang_editor`) | [editor.md](editor.md) | Visual scene editor v0: anthracite/red workspace bar (Scene active; future workspaces disabled), resizable side panels, tool rail + object list, central 3D viewport with anchor selection circle and projected XYZ gizmo, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, inspector with draggable numeric fields and inline color picker, ambient and light controls, thumbnail model palette, persistent scene notes, click-drag/wheel manipulation, clickable findings, undo/redo, reload, export, headless captures and deterministic mouse/studio demos |
 | Editor messages | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, before/after diff, explicit Send, Accept and Cancel |

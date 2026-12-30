@@ -148,7 +148,7 @@ their JSON fields are `scene`, `op`, `id`, `resolved`, `state`,
 - `scene render` renders a scene headlessly to PNG through the public SANG
   GPU path (materials, ground and puddles, shapes, environment cards,
   camera, lights, halos, static instances), no window. It shares the single
-  render path (`sang.scene_render_*`) with `examples/street`. Default size
+  render path (`sang.scene.render.scene_render_*`) with `examples/street`. Default size
   1280x720; `--camera <id>` selects one when several exist. JSON reports
   `png`, `camera`, `projection`, `instances`, `lights`, `halos`, `shapes`,
   `draws`, `triangles`.
