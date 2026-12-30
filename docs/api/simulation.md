@@ -3,25 +3,27 @@
 Deterministic fixed-timestep simulation, clock, collisions, and terrain
 generation.
 
-## Fixed timestep — `engine.blood` (demo state stays in `sang`)
+## Fixed timestep — witness package `minimal` (`examples/minimal/minimal.blood`)
 
 The simulation advances only in `tick()`, by fixed steps of 1/60 s.
 `apply_input()` modifies state without advancing time, preserving
 bit-exact replays (`same_state()` compares bits). The 60 Hz constants
 `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32`
-live in the core package `sang.core.time`.
+live in the core package `sang.core.time`. The demo `EngineState`, `Input` and
+fixed-step functions live in the pure witness package `minimal`
+(`examples/minimal/`, no UI/GPU/audio/render dependency; 3 tests: 2 pure witness tests and the isometric camera test using test_deps sang.render/math).
 
 | Item | Signature |
 |---|---|
 | Constants | in `sang.core.time`: `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32` |
-| `Input` | enum Copy: `Idle Left Right Up Down Reset` |
-| `EngineState` | `{ tick, yaw, pitch, turn, tilt, paused, generation, debug: DebugState }` |
-| `apply_input` | `(mut s: EngineState, input: Input) -> EngineState` — without advancing time |
-| `tick` | `(mut s: EngineState) -> EngineState` — exactly one fixed step (unless paused) |
-| `toggle_pause` | `(mut s: EngineState) -> EngineState` — increments `generation` |
-| `same_state` | `(a, b: EngineState) -> bool` — compares **bits** (replays) |
+| `minimal.Input` | enum Copy: `Idle Left Right Up Down Reset` |
+| `minimal.EngineState` | `{ tick, yaw, pitch, turn, tilt, paused, generation, debug: DebugState }` |
+| `apply_input` | `(mut s: minimal.EngineState, input: minimal.Input) -> EngineState` — without advancing time |
+| `tick` | `(mut s: minimal.EngineState) -> minimal.EngineState` — exactly one fixed step (unless paused) |
+| `toggle_pause` | `(mut s: minimal.EngineState) -> minimal.EngineState` — increments `generation` |
+| `same_state` | `(a, b: minimal.EngineState) -> bool` — compares **bits** (replays) |
 
-Call pattern: `s = tick(mut s)`.
+Call pattern: `s = minimal.tick(mut s)`.
 
 ## Fixed clock — package `sang.core.time` (`fixed_clock.blood`)
 

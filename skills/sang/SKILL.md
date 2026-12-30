@@ -34,7 +34,8 @@ clock = next.0
 - Pause/restart: `clock = sang.core.time.fixed_reset(clock, now_ns)` (clears debt).
 - Basic simulation: `state = tick(mut state)`, `apply_input(mut state, .Left)`,
   `toggle_pause(mut state)`, `same_state(a, b)` (compares bits); `EngineState`
-  and these functions stay in the `sang` package, not in a core package.
+  and these functions live in the pure witness package `minimal`
+  (`examples/minimal/`, no UI/GPU/audio/render), not in a core package.
 
 ## Isometric camera (XZ ground, Y = height)
 
@@ -130,10 +131,11 @@ Scene and cinematic code lives under `sang/scene/` in pure packages:
   (`sang/scene/cine/check/`): format 2 tracks, pure evaluation/player and
   cinematic controls (6 tests in cine.check).
 - `sang.scene.render` (`sang/scene/render/`, deps `sang.scene*`,
-  `sang.render`, `sang.core.render_api`, `sang.assets.gltf`, `math`, `ui`,
-  `sang.platform.gpu` allow_ffi): plan conversions, sync model loaders
-  (`scene_load_models_sync`, `scene_loaded_models_free`,
-  `scene_submit_static`), shared scene/cinematic render path and the
+  `sang.render`, `sang.core.resources`, `sang.core.render_api`, `sang.assets.gltf`,
+  `math`, `ui`, `sang.platform.gpu` allow_ffi): plan conversions, sync model
+  loaders (`scene_load_models_sync`, `scene_loaded_models_free`,
+  `scene_submit_static`), registry-backed `scene_models_request`/
+  `scene_models_gpu_id`, shared scene/cinematic render path and the
   `@export("sang_gpu_frame")` hook; 1 pure conversion test.
 
 Consumers add the matching `sang.scene*` package dependencies. `sang_cli` does
@@ -142,7 +144,7 @@ not depend on the transitional `sang` monolith: it uses `sang.scene*`,
 and references `sang.scene.render.GPU_HOOK_ABI` and
 `sang.platform.window.WINDOW_PREPASS_ABI` to keep the C hook objects linked.
 `sang_mcp` also drops `sang`. The registry-backed `scene_models_request` and
-`scene_models_gpu_id` remain in `sang/scene_runtime_bridge.blood` until V1.9.
+`scene_models_gpu_id` now live in `sang.scene.render` over `sang.core.resources`.
 
 ## Navigation, environment, visual physics and profiling packages
 
@@ -172,8 +174,29 @@ and references `sang.scene.render.GPU_HOOK_ABI` and
 
 The pure `CpuScope` service lives in `sang.core.platform_api`; its C registry
 `cpu_scope.c/.h` and `CpuScopeLive` layer remain in `sang.platform.audio`.
-The top-level `sang` package still holds the demo `EngineState` and walk bot,
-so it depends on `sang.tools.profiler_cpu` and `sang.nav.grid` until V1.I.
+The top-level `sang` package still holds walk_bot and the remaining
+input/glb/GPU host code, so it depends on `minimal` and `sang.nav.grid` until
+V1.I.
+
+## Core resources and the minimal witness (V1.9)
+
+- `sang.core.resources` (`sang/core/resources/`, `caps: []`, deps
+  `sang.core.render_api`, `sang.render`, `math`): `resource_registry_new`,
+  `resource_request`, `resource_poll`, `resource_state`, `resource_error`,
+  `resource_worker_loop`, `reload_set_new`, `reload_poll` and the rest of
+  `resources.blood`/`reload.blood`. Its 15 host tests (providing `GpuHostLive`)
+  live in the program package `sang.host_tests` (`sang/host_tests/`).
+  Documented gap: the current registry still uploads GLB data through
+  `GpuHost`/`sang.render`; a generic GPU-free Core resource layer is future work.
+- `minimal` (`examples/minimal/`, caps [], deps `sang.core.time` and
+  `sang.tools.profiler_cpu`): pure witness with no UI, GPU, audio or render
+  dependency; it owns `EngineState`, `Input`, `apply_input`, `tick`,
+  `toggle_pause` and `same_state` (moved from `sang/engine.blood`) and 3
+  tests (2 pure witness tests + isometric camera test with test_deps
+  `sang.render`/`math`; package deps have no render/UI/GPU/audio). `scene_models_request`/`scene_models_gpu_id` now live in
+  `sang.scene.render`. No consumer exists yet for `sang.core.memory/log/config/`
+  `events/plugin`, so those packages are not created until their first real
+  consumer.
 
 ## Loading a GLB and choosing a clip
 
@@ -1143,11 +1166,11 @@ if loc is .Some {
 
 ```blood
 // opt-in per resource; a shipped game never calls reload_poll:
-let set = sang.reload_set_new()
-let slot = sang.reload_watch(mut set, reg, model_id)
+let set = sang.core.resources.reload_set_new()
+let slot = sang.core.resources.reload_watch(mut set, reg, model_id)
 // per frame, instead of resource_poll:
-let sent = sang.reload_poll(mut set, mut reg, req, res, budget)
-// draw sang.reload_current(set, slot); show sang.reload_message(set, slot) if not ""
+let sent = sang.core.resources.reload_poll(mut set, mut reg, req, res, budget)
+// draw sang.core.resources.reload_current(set, slot); show sang.core.resources.reload_message(set, slot) if not ""
 ```
 
 - `reload.blood`: fingerprint = BLAKE3 of the entire content (std.hash.Blake3, 64 KiB chunks), every file checked about once per cadence (default 500 ms, at most one file per call, round-robin; `reload_set_cadence` tunes, 0 = every call); `reload_poll` needs std.sys.Clock; the reload uses the same channel, single worker and send budget as `resource_poll`; the old version stays active until the new one is Active, then old GPU model/textures are freed and the watch swaps; invalid file = old kept + message (`reload_message`); measured: 50 x 1 MiB full hash pass ~20 ms, one bounded scan+poll ~0.4 ms, real-forked-worker swap worst frame ~0.94 ms; tested with the real worker and 50 reloads, every superseded GPU object freed.

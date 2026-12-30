@@ -31,7 +31,7 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 ## What it does
 
 ### Simulation
-- **Fixed-timestep engine** (`engine.blood`): 60 Hz deterministic ticks.
+- **Fixed-timestep engine** (witness package `minimal`, `examples/minimal/minimal.blood`): 60 Hz deterministic ticks.
   `tick()` advances one step; `apply_input()` modifies state without
   advancing time, preserving bit-exact replays.
 - **Reusable fixed clock** (package `sang.core.time`, `fixed_clock.blood`):
@@ -111,9 +111,14 @@ The V1 split extracts pure core packages under `sang/core/`:
   helpers (`proc_hash_u64`, `proc_hash_u32`, `proc_hash4`, `proc_unit`,
   `proc_span`) shared by procedural generation and the CPU triangle batcher.
 
-The demo `EngineState`/`tick`/`apply_input` stay in the `sang` package, not in
-the core time package. Run tests per package, for example
-`./scripts/blood test --release sang.core.time --show-output`.
+The demo `EngineState`/`tick`/`apply_input` now live in the pure `examples/minimal`
+witness package (no UI, GPU, audio or render dependency), together with the
+fixed-clock and simulation tests. `sang.core.resources` (`sang/core/resources/`,
+`caps: []`) holds the resource registry, async loader and hot reload; its
+render/GPU coupling is documented as a gap, and its 15 host-dependent tests
+live in `sang.host_tests`. Run tests per package, for example
+`./scripts/blood test --release sang.core.time --show-output` or
+`./scripts/blood test --release minimal --show-output`.
 
 ### Asset packages
 
@@ -157,9 +162,9 @@ The V1 split moves scene and cinematic code out of `sang` into pure packages und
 - `sang.scene.runtime` (`sang/scene/runtime/`, `caps: []`, deps `sang.scene`, `sang.scene.ops`, `math`): pure plan resolution, row expansion helpers, path resolution and loaded-model lookup; no renderer dependency (3 tests).
 - `sang.scene.cine` (`sang/scene/cine/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `math`): format 2 cinematic tracks, pure evaluation and player.
 - `sang.scene.cine.check` (`sang/scene/cine/check/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.check`, `sang.scene.cine`, `sang.assets.gltf`, `math`): cinematic controls (6 tests).
-- `sang.scene.render` (`sang/scene/render/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.cine`, `sang.render`, `sang.core.render_api`, `sang.assets.gltf`, `math`, `ui`, `sang.platform.gpu` and `sang.platform.window` allow_ffi): shared scene/cinematic render path, plan-to-engine conversions, synchronous model loaders (`scene_load_models_sync`, `scene_loaded_models_free`, `scene_submit_static`), the `@export("sang_gpu_frame")` hook (`GPU_HOOK_ABI`) and 1 pure conversion test.
+- `sang.scene.render` (`sang/scene/render/`, `caps: []`, deps `sang.scene`, `sang.scene.runtime`, `sang.scene.cine`, `sang.render`, `sang.core.resources`, `sang.core.render_api`, `sang.assets.gltf`, `math`, `ui`, `sang.platform.gpu` and `sang.platform.window` allow_ffi): shared scene/cinematic render path, plan-to-engine conversions, synchronous model loaders (`scene_load_models_sync`, `scene_loaded_models_free`, `scene_submit_static`), the registry-backed helpers `scene_models_request`/`scene_models_gpu_id`, the `@export("sang_gpu_frame")` hook (`GPU_HOOK_ABI`) and 1 pure conversion test.
 
-The CLI (`sang_cli`) now depends on `sang.scene*`, `sang.assets.*`, `sang.core.*`, `sang.render` and the platform packages without depending on the transitional `sang` monolith; `sang_mcp` likewise drops `sang`. The two registry-backed helpers `scene_models_request` and `scene_models_gpu_id` remain in a small `sang/scene_runtime_bridge.blood` top-level bridge until V1.9 moves resources to `sang.core.resources`.
+The CLI (`sang_cli`) now depends on `sang.scene*`, `sang.assets.*`, `sang.core.*`, `sang.render` and the platform packages without depending on the transitional `sang` monolith; `sang_mcp` likewise drops `sang`. The two registry-backed helpers `scene_models_request` and `scene_models_gpu_id` now live in `sang.scene.render` over `sang.core.resources`; `sang/scene_runtime_bridge.blood` is gone.
 
 #### Navigation, environment, visual physics and profiling packages
 
@@ -192,8 +197,22 @@ The V1 split extracts the remaining simulation helpers under `sang/nav/`, `sang/
 `sang.platform.audio` gains the `CpuScopeLive` layer over the shared
 `cpu_scope.c` registry. `sang.render.gpu_timing_percentile` is now
 `sang.tools.profiler_gpu.gpu_timing_percentile`. The top-level `sang` package
-still hosts the demo `EngineState` and walk bot, so it depends on
-`sang.tools.profiler_cpu` and `sang.nav.grid` until V1.I.
+still hosts walk_bot and the remaining glb/input/GPU host code, so it depends on
+`minimal` and `sang.nav.grid` until V1.I.
+
+#### Core resources and the minimal witness (V1.9)
+
+- `sang.core.resources` (`sang/core/resources/`, `caps: []`, deps
+  `sang.core.render_api`, `sang.render`, `math`): `resources.blood` and
+  `reload.blood` (registry, async GLB/texture loading, hot reload). Its 15 tests
+  provide `GpuHostLive` and live in the program package `sang.host_tests`
+  (`sang/host_tests/`). Documented gap: the current registry still uploads GLB
+  data through `GpuHost`/`sang.render`, so a generic GPU-free Core resource
+  layer remains future work.
+- `minimal` (`examples/minimal/`): pure witness package with no UI, GPU, audio
+  or render dependency (deps `sang.core.time`, `sang.tools.profiler_cpu`); it
+  owns `EngineState`, `Input`, `apply_input`, `tick`, `toggle_pause` and
+  `same_state` (moved from `sang/engine.blood`, 3 tests: 2 pure witness tests and the isometric camera test using test-only `sang.render`/`math` dependencies).
 
 ## Rigid-body physics
 
@@ -327,7 +346,7 @@ ordered by ticket rather than a naive left fold.
   maps on the textured model path (linear data, real UV tangents,
   renormalized mips and Toksvig roughness). Other texture maps are not
   supported yet.
-- **Asynchronous loading** (`resources.blood`): one worker reads and decodes,
+- **Asynchronous loading** (package `sang.core.resources`, `resources.blood` + `reload.blood`; 15 tests in `sang.host_tests`): one worker reads and decodes,
   uploads are spread over frames within a byte budget.
 - **Headless PNG**: software rasterizer and PNG encoder for deterministic
   offscreen captures.
@@ -525,17 +544,17 @@ It demonstrates deterministic fixed-timestep simulation, the fixed clock,
 and isometric camera projection:
 
 ```blood
-fn simulate(steps: u64) -> sang.EngineState {
-    let state = sang.EngineState {}
-    let state = sang.apply_input(mut state, .Right)
-    for _ in 0..steps { state = sang.tick(mut state) }
+fn simulate(steps: u64) -> minimal.EngineState {
+    let state = minimal.EngineState {}
+    let state = minimal.apply_input(mut state, .Right)
+    for _ in 0..steps { state = minimal.tick(mut state) }
     state
 }
 
 test "minimal: fixed-timestep simulation is deterministic" {
     let a = simulate(30u64)
     let b = simulate(30u64)
-    assert sang.same_state(a, b)
+    assert minimal.same_state(a, b)
     assert a.tick == 30u64
 }
 ```
@@ -843,6 +862,8 @@ sang/scene/runtime/ pure scene plan resolution (sang.scene.runtime)
 sang/scene/cine/   cinematic format 2 model, evaluation and player (sang.scene.cine)
 sang/scene/cine/check/ cinematic controls (sang.scene.cine.check)
 sang/core/input/       pure input package (sang.core.input, caps [], no deps; InputEvent, actions, mouse, gamepad, interaction)
+sang/core/resources/   resource registry, async loading and hot reload (sang.core.resources; documented render/GPU gap)
+sang/host_tests/       host-dependent resource/reload test program (sang.host_tests)
 sang/anim/ik/          pure body/weapon IK and mesh contact points (sang.anim.ik)
 sang/env/procgen/      pure terrain and surface-grid generation (sang.env.procgen)
 sang/env/particles/    pure aura emitter helpers (sang.env.particles)
@@ -854,7 +875,7 @@ sang/move/controller/  optional movement controller package (sang.move.controlle
 sang_physics/  optional rigid-body package (namespace sang_physics) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
-examples/      example programs and proofs (examples/README.md)
+examples/      example programs and proofs (examples/README.md; minimal is the pure witness package with EngineState)
 docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)
 scripts/       build, verification, and documentation scripts

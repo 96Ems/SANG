@@ -149,10 +149,10 @@ Functions:
   and materializes through `sang.render.resource_load_sync`;
   `scene_loaded_models_free(loaded)` frees models and textures;
   `scene_submit_static(plan, loaded)` submits every planned static instance.
-- Registry-backed helpers stay in the top-level transitional `sang` bridge
-  (`sang/scene_runtime_bridge.blood`) until V1.9 extracts resources:
-  `scene_models_request(scene, base_dir, mut registry, request_channel)`
-  (through `sang.resource_request`) and `scene_models_gpu_id(registry, handle)`.
+- Registry-backed helpers live here since V1.9: `scene_models_request(scene,
+  base_dir, mut registry, request_channel)` (through
+  `sang.core.resources.resource_request`) and `scene_models_gpu_id(registry,
+  handle)`.
 - C ABI hook: `GPU_HOOK_ABI` and `gpu_render_window(...)` (namespace
   `sang.scene.render`) export `@export("sang_gpu_frame")` and wrap
   `sang.render.gpu_render_window` in `provide { sang.platform.gpu.GpuHostLive }` and references `WINDOW_PREPASS_ABI` so the window hook C object links with the GPU C object.

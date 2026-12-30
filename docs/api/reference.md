@@ -201,7 +201,7 @@ module documents in this directory.
 - sample_process (fn)
 - sample_gpu (fn)
 
-## Engine — engine.blood
+## Engine — moved to witness package minimal (examples/minimal)
 
 - Input (enum)
 - EngineState (struct)
@@ -1102,7 +1102,7 @@ Total: 869 public items.
 - gpu_texture_register_staged (fn)
 - gpu_tex_packed_chain (fn)
 
-## Resources — resources.blood
+## Resources and reload — sang/core/resources/ (package sang.core.resources)
 
 - RES_REQ_STOP (const)
 - RES_REQ_MODEL (const)
@@ -1147,3 +1147,11 @@ Total: 869 public items.
 - cine_cos_deg (fn, sang.scene.cine)
 - cine_key_duration (fn, sang.scene.cine)
 - cine_key_time (fn, sang.scene.cine)
+- rl_fingerprint (fn, sang.core.resources)
+
+## V1.9 package additions
+
+- sang.core.resources (package): resources.blood and reload.blood moved from sang; rl_fingerprint is public
+- minimal (examples/minimal): EngineState, Input, apply_input, tick, toggle_pause, same_state moved from sang/engine.blood
+- scene_models_request and scene_models_gpu_id moved to sang.scene.render
+- sang.host_tests (program): 15 resource/reload host tests providing GpuHostLive

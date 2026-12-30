@@ -62,19 +62,19 @@ fixed-timestep simulation — the foundation of every SANG game:
 ```blood
 namespace my_game
 
-fn simulate(steps: u64) -> sang.EngineState {
-    let state = sang.EngineState {}
-    let state = sang.apply_input(mut state, .Right)
-    for _ in 0..steps { state = sang.tick(mut state) }
-    let state = sang.apply_input(mut state, .Up)
-    for _ in 0..steps { state = sang.tick(mut state) }
+fn simulate(steps: u64) -> minimal.EngineState {
+    let state = minimal.EngineState {}
+    let state = minimal.apply_input(mut state, .Right)
+    for _ in 0..steps { state = minimal.tick(mut state) }
+    let state = minimal.apply_input(mut state, .Up)
+    for _ in 0..steps { state = minimal.tick(mut state) }
     state
 }
 
 test "my_game: simulation is deterministic" {
     let a = simulate(30u64)
     let b = simulate(30u64)
-    assert sang.same_state(a, b)
+    assert minimal.same_state(a, b)
     assert a.tick == 60u64
 }
 

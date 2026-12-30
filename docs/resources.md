@@ -36,9 +36,9 @@ The registry is a main-thread value (Blood has no mutable globals) held by
 the game next to its other world state:
 
 ```blood
-let res = sang.resource_registry_new()
+let res = sang.core.resources.resource_registry_new()
 // per frame:
-sang.resource_poll(mut res, send_budget_bytes)
+sang.core.resources.resource_poll(mut res, send_budget_bytes)
 ```
 
 States, one per resource:
@@ -80,10 +80,10 @@ Exactly ONE `std.tasks` worker, kept alive for the whole session:
 let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
 let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
 scope {
-    let t = fork { sang.resource_worker_loop(req, res) }
-    // ... game loop: sang.resource_request(mut registry, ...),
-    //     sang.resource_poll(mut registry, budget) ...
-    let _ = sang.resource_shutdown(mut registry)   // sends Stop
+    let t = fork { sang.core.resources.resource_worker_loop(req, res) }
+    // ... game loop: sang.core.resources.resource_request(mut registry, ...),
+    //     sang.core.resources.resource_poll(mut registry, budget) ...
+    let _ = sang.core.resources.resource_shutdown(mut registry)   // sends Stop
     let _ = std.tasks.Task.join(move t)
     std.sync.Channel.release(move req)
     std.sync.Channel.release(move res)
@@ -106,7 +106,7 @@ makes the order deterministic even when the worker pool grows later.
 
 ## Cancellation
 
-`sang.resource_cancel(mut registry, id)` marks a resource cancelled: if the
+`sang.core.resources.resource_cancel(mut registry, id)` marks a resource cancelled: if the
 worker has not started it, the request is dropped; if a payload is in
 flight, it is discarded on arrival; if it is `Sending`, the staged arrays
 are freed. Cancellation never blocks the main thread. [slice 1: cancel
@@ -117,13 +117,14 @@ the next request.]
 
 Every failure is data, not a trap: `ResourceError { kind, message }` with
 kinds `Io`, `Glb`, `Decode`, `Gpu`, `Cancelled`. The registry keeps
-the error with the resource id; `sang.resource_error(registry, id)`
+the error with the resource id; `sang.core.resources.resource_error(registry, id)`
 returns it. The worker wraps every step in try/catch and reports the error
 through the result channel. [slice 1]
 
 ## Statistics
 
-`sang.resource_stats(registry)` returns per-state counts, total bytes
+`sang.core.resources` exposes `resource_bytes`/`resource_count`/`resource_state`
+for per-state counts; the demo prints aggregate stats including total bytes
 read, bytes sent, mean and worst load time (worker clock), and the worst
 frame time observed while sending. Printed by the demo as
 `resload.stats ...` lines. [slice 1]
@@ -136,8 +137,13 @@ registers immediately. Since V1.7 the synchronous loader pipeline
 (`resource_load_one`, `resource_load_sync`, `ResourceRequest`,
 `ResourceResult`, `PendingTexture`, `SyncLoad`, `RES_*`, `res_assign_slots`)
 lives in `sang.render`; the async registry (`ResourceRegistry`,
-`resource_request`, `resource_poll`, `resource_state` and the worker loop)
-stays in top-level `sang` until V1.9. Tests and headless captures use it; the async demo compares
+`resource_request`, `resource_poll`, `resource_state`, the worker loop and hot reload)
+lives in package `sang.core.resources` since V1.9. Its 15 tests move to
+`sang.host_tests` because they provide `GpuHostLive`. Documented gap: the
+registry still uploads GLB models and textures through `GpuHost` and
+`sang.render` staged APIs, so `sang.core.resources` depends on
+`sang.core.render_api`, `sang.render` and `math` instead of being GPU-free.
+Tests and headless captures use it; the async demo compares
 its final image against the sync one byte for byte. [slice 1]
 
 ## Decisive measurement [slice 1]
