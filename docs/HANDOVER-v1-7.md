@@ -28,7 +28,7 @@ Date: 2026-12-30. Branch: v1-packages. Base: develop (V1.6 consolidated, Blood 0
   - `sang.scene.render` (`sang/scene/render/`, deps sang.scene,
     sang.scene.runtime, sang.scene.cine, sang.render,
     sang.core.render_api, sang.assets.gltf, math, ui,
-    sang.platform.gpu allow_ffi): engine conversions, sync model loaders
+    sang.platform.gpu and sang.platform.window allow_ffi): engine conversions, sync model loaders
     (`scene_load_models_sync`, `scene_loaded_models_free`,
     `scene_submit_static`), shared scene/cinematic render path, the GPU hook
     export and 1 moved conversion test.
