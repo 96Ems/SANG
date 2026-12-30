@@ -3,7 +3,12 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 37 members (workspace.blood): the sang library itself, the
+workspace of 45 members (workspace.blood): the sang library itself, the
+pure sang.collision static-geometry package (folder sang/collision/, caps [],
+dep math), the pure asset packages sang.assets.gltf, sang.assets.textures and
+sang.assets.audio (folders under sang/assets/), the pure core packages
+sang.core.time, sang.core.serialize, sang.core.io and sang.core.input (folders
+under sang/core/), and the
 sang.core.tasks deterministic parallel-tasks package (folder sang/core/tasks/),
 the sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package (with its
@@ -19,7 +24,10 @@ and the game state. Blood 0.0.26, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
 Repository layout: sang/ is the library (Blood modules + the FFI C
-sources), sang/core/tasks/ is the pure deterministic parallel-tasks package,
+sources), sang/collision/ is the pure static-geometry package (2D XZ + 3D
+solids, no FFI), asset packages live under sang/assets/ (gltf, textures,
+audio), the core packages live under sang/core/ (time, serialize, io, input,
+tasks),
 examples/ are runnable boards and benchmarks, viewer/ is the
 model viewer, cli/ is the scene command tool, editor/ is the visual scene
 editor program package (sang_editor), mcp/ is the separate stdio MCP scene
@@ -43,9 +51,15 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|
-|  engine, fixed_clock       |  deterministic 60 Hz simulation
+|  engine                    |  deterministic 60 Hz demo simulation (EngineState outside core)
 |  sang.core.tasks (opt. pkg)|  explicit chunk tickets, work stealing, ordered bit-exact reductions
-|  collision                 |  unified static world: one collider Vec + one grid; XZ + 3D layers
+|  sang.assets.gltf/textures |  pure glTF/GLB parser, images, normal maps, tangents; tex/glb GPU tests and upload adapter stay in sang
+|  sang.assets.audio        |  WAV, Ogg Vorbis, AudioClip, AUDIO_SAMPLE_RATE; Ogg FFI block (vendored C under sang/assets/audio)
+|  sang.core.time (opt. pkg) |  fixed clock, FRAME_NS/FIXED_DT/TICKS_PER_SECOND; caps [], no deps
+|  sang.core.serialize/io    |  save envelope codec (pure) + atomic files and save folders (io, .Fs)
+|  sang.core.input (opt. pkg)|  pure InputEvent, actions, mouse, gamepad, interaction helpers
+|  sang.collision (opt. pkg) |  pure static world: one collider Vec + one grid; XZ + 3D layers,
+|  (sang/collision/)         |  3D visual queries, GroundField height grid; caps [], dep math
 |  sang_physics (opt. pkg)   |  deterministic 3D rigid bodies: sub-stepped solver,       |
 |                            |  sleeping, ccd motion clamp, contact events               |
 |                            |  grid_sort: stable counting sort in a dense XZ grid       |
@@ -53,7 +67,6 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  (sang/move/controller/)   |  slide, gravity, jump, slopes, stairs, surfaces, adapter  |
 |  navgrid                   |  grid navigation: A* paths, shared flow fields
 |  replay, walk_bot          |  game proofs: per-step fingerprints, replay logs and comparison, crash replays with minimization, traversal bot
-|  saves                     |  versioned atomic saves: envelope, backup copy, migration, save folders
 |  reload                     |  dev-time hot reload of models and textures on the resource registry
 |  scene, scene_check,        |  text scene format 1/2, canonical parser/writer, reversible edits,
 |  scene_ops, scene_runtime,  |  validation/repair rules, runtime plans, format 2 cinematic tracks,
@@ -61,13 +74,12 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  scene_cine,                |  render path and cinematic GPU submission
 |  scene_cine_check,          |
 |  scene_cine_render          |
-|  solids, debris, corpse,   |  3D visual queries on the same world: yaw/aligned boxes + cylinders,
-|  body_contact,             |  visual rigid debris, corpse slide, limb IK,
-|  weapon_contact, rig_points|  weapon contact, measured rig contact points
+|  debris, corpse,           |  visual rigid debris on the sang.collision world, corpse slide, limb IK,
+|  body_contact,             |  weapon contact, measured rig contact points
+|  weapon_contact, rig_points|
 |  camera, ortho_camera,     |  perspective, isometric, orbit cameras,
-|  orbit_camera, mouse,      |  input and picking
-|  interaction, gamepad,     |
-|  actions                   |  named input actions (keys, mouse, pad)
+|  orbit_camera, mouse_host, |  host-event input adapters, picking and gamepad FFI
+|  input_host                |  (pure input state lives in sang.core.input)
 |  glb, glb_dress, glb_render,|  glTF 2.0 loading, animation clips, pose
 |  glb_texture, mesh,        |  evaluation, dressing, textures, materials
 |  tangent                   |  normal-map tangent frames: deterministic computation, fallback, TBN transform (tangent.blood)
@@ -112,7 +124,7 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
    state, gamepad.blood polls gamepads, and the game maps inputs to
    actions (actions.blood).
 2. **Simulation**: advance_fixed() (fixed_clock.blood) converts elapsed
-   time into a bounded number of fixed 60 Hz steps (sang.FIXED_DT); each
+   time into a bounded number of fixed 60 Hz steps (sang.core.time.FIXED_DT); each
    step calls the game tick, which uses engine.blood primitives and the
    physics modules.
 3. **Animation and CPU submit**: the game advances clip time and evaluates
@@ -143,7 +155,7 @@ temporary instrumented build, audit section c).
 
 ## Determinism
 
-The simulation layer (engine.blood, fixed_clock.blood, collision.blood,
+The simulation layer (engine.blood, sang.core.time, sang.collision,
 procgen.blood) and the sang_physics rigid-body package are fully
 deterministic:
 
@@ -312,8 +324,13 @@ host presents with Metal and does not offer one yet.
 
 ## Testing and benchmarks
 
-- Tests live in sibling *_tests.blood files; run them
-  with blood test --release sang. scripts/verify runs check, the sang test suite, lint, and
+- Tests live in sibling *_tests.blood files of their package; blood test
+  --release sang selects all 628 tests under sang/ (including extracted
+  packages inside it: sang.collision 45, sang.assets.gltf 33,
+  sang.assets.textures 8, sang.assets.audio 14, sang.core.time 6,
+  sang.core.serialize 3, sang.core.io 7, sang.core.input 25); blood test
+  --release sang.assets.gltf selects one package. scripts/verify runs check, the
+  sang test tree, lint, and
   viewer smoke boards.
 - Examples double as headless GPU boards and benchmarks: crowd --bench
   (per-pass GPU timestamps on the HDR path, P50/P95, study flags
@@ -338,13 +355,21 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          37 members: sang, sang/core/tasks, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
-sang/                    the library package
-  package.blood          deps: image, math, ui (allow_ffi); caps .Fs .Process
+workspace.blood          45 members: sang, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/collision, sang/core/input, sang/core/io, sang/core/serialize, sang/core/tasks, sang/core/time, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
+sang/                    the library package (host adapters, engine demo state, rendering, audio, scene, assets)
+  package.blood          deps: image, math, sang.assets.audio (allow_ffi), sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.time, ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
   *.c, *.h               FFI C sources and interface headers
+sang/assets/gltf/        pure glTF asset package (namespace sang.assets.gltf, caps [], deps math + sang.assets.textures; GlbMaterial colors math.Vec4)
+sang/assets/textures/    pure texture asset package (namespace sang.assets.textures, caps [], deps image + math)
+sang/assets/audio/       audio asset package (namespace sang.assets.audio, caps []; WAV, Ogg Vorbis, AudioClip; Ogg FFI and vendored libogg/libvorbis under vendor/)
+sang/collision/          pure static-geometry package (namespace sang.collision, caps [], dep math; collision.blood, solids.blood and tests)
+sang/core/time/          pure fixed clock and 60 Hz constants package (namespace sang.core.time, caps [], no deps)
+sang/core/serialize/     pure save envelope codec package (namespace sang.core.serialize, caps [], no deps)
+sang/core/io/            save file I/O package (namespace sang.core.io, caps [.Fs], dep sang.core.serialize)
+sang/core/input/         pure input package (namespace sang.core.input, caps [], no deps; InputEvent, actions, mouse, gamepad, interaction)
 sang/core/tasks/         optional deterministic parallel tasks package (pure Blood, caps [], needs std.tasks.Tasks)
-sang/move/controller/    optional movement controller package (deps: sang, math)
+sang/move/controller/    optional movement controller package (deps: sang.collision, math)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
   grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)

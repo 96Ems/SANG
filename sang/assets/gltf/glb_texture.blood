@@ -1,0 +1,383 @@
+namespace sang.assets.gltf
+
+// ============================================================================
+// sang::glb_texture — R6 "textures/UV PBR": REAL reading of images,
+// textures and samplers embedded in GLBs (bufferView + mimeType), with
+// EXPLICIT errors — never a silent fallback disguised as success:
+//   - image with external `uri`        → ExternalImageUri (embedded GLB required);
+//   - image without bufferView         -> MissingImageBufferView;
+//   - mimeType absent/inconnu       → MissingField / UnsupportedImageMime
+//                                     (only image/png and image/jpeg are read);
+//   - bufferView hors BIN / buffer  → AccessorOutOfBounds / ExternalBuffer ;
+//   - texture/image/sampler index   → IndexOutOfRange (validated HERE, at the
+//                                     point of resolution, not at load);
+//   - filtre/wrap de sampler invalide → BadSamplerFilter.
+//
+// Model loading (glb_load_model / glb_load_rigged_scene) stays
+// permissive like before R6: it PARSES the baseColorTexture reference in
+// GlbMaterial (index + texCoord validated == 0) without resolving the texture. This
+// API resolves and validates — at the point where the texture is actually
+// used (GPU upload / model bind).
+//
+// Engine defaults for an absent glTF sampler ("auto" in the spec):
+// magFilter LINEAR, minFilter LINEAR_MIPMAP_LINEAR, wrap REPEAT — choix
+// documented, not a deduction from the spec.
+// ============================================================================
+
+pub const GLB_MIME_PNG: str = "image/png"
+pub const GLB_MIME_JPEG: str = "image/jpeg"
+
+// glTF enum of filters (magFilter/minFilter) and wraps (wrapS/wrapT).
+pub const GLB_FILTER_NEAREST: u64 = 9728u64
+pub const GLB_FILTER_LINEAR: u64 = 9729u64
+pub const GLB_FILTER_NEAREST_MIPMAP_NEAREST: u64 = 9984u64
+pub const GLB_FILTER_LINEAR_MIPMAP_NEAREST: u64 = 9985u64
+pub const GLB_FILTER_NEAREST_MIPMAP_LINEAR: u64 = 9986u64
+pub const GLB_FILTER_LINEAR_MIPMAP_LINEAR: u64 = 9987u64
+pub const GLB_WRAP_CLAMP_TO_EDGE: u64 = 33071u64
+pub const GLB_WRAP_MIRRORED_REPEAT: u64 = 33648u64
+pub const GLB_WRAP_REPEAT: u64 = 10497u64
+
+/// Embedded image of a GLB: declared mimeType + location in the BIN.
+pub struct GlbImageInfo {
+    pub index: u64
+    pub mime: str
+    pub byte_length: u64
+    pub buffer_view: u64
+}
+
+/// Resolved glTF sampler (explicit values or engine defaults).
+@derive(Copy)
+pub struct GlbSamplerInfo {
+    pub mag_filter: u64
+    pub min_filter: u64
+    pub wrap_s: u64
+    pub wrap_t: u64
+}
+
+/// Texture glTF : image source + sampler optionnel.
+@derive(Copy)
+pub struct GlbTextureInfo {
+    pub index: u64
+    pub image: u64
+    pub sampler: Option<u64>
+}
+
+/// Complete and validated resolution of a material's baseColorTexture:
+/// texture -> image -> localized bytes + resolved sampler. This is the API to
+/// use before GPU upload.
+pub struct GlbResolvedBaseColor {
+    pub material: u64
+    pub texture: u64
+    pub image: u64
+    pub mime: str
+    pub byte_length: u64
+    pub buffer_view: u64
+    pub sampler: GlbSamplerInfo
+}
+
+/// Engine defaults for an absent sampler (glTF "auto"): linear with
+/// linear mipmaps, repeat — documented in docs/API.md (R6).
+pub fn glb_sampler_default() -> GlbSamplerInfo {
+    GlbSamplerInfo {
+        mag_filter: GLB_FILTER_LINEAR,
+        min_filter: GLB_FILTER_LINEAR_MIPMAP_LINEAR,
+        wrap_s: GLB_WRAP_REPEAT,
+        wrap_t: GLB_WRAP_REPEAT,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de validation
+// ---------------------------------------------------------------------------
+
+/// Validates a glTF filter (magFilter): NEAREST or LINEAR only.
+priv fn validate_mag_filter(v: u64) -> u64 fails { GlbError } {
+    if v != GLB_FILTER_NEAREST && v != GLB_FILTER_LINEAR {
+        fail .BadSamplerFilter { field: "magFilter", value: v }
+    }
+    v
+}
+
+/// Validates a glTF minFilter: NEAREST/LINEAR or the 4 mipmap modes.
+priv fn validate_min_filter(v: u64) -> u64 fails { GlbError } {
+    if v != GLB_FILTER_NEAREST && v != GLB_FILTER_LINEAR
+        && v != GLB_FILTER_NEAREST_MIPMAP_NEAREST && v != GLB_FILTER_LINEAR_MIPMAP_NEAREST
+        && v != GLB_FILTER_NEAREST_MIPMAP_LINEAR && v != GLB_FILTER_LINEAR_MIPMAP_LINEAR {
+        fail .BadSamplerFilter { field: "minFilter", value: v }
+    }
+    v
+}
+
+/// Validates a glTF wrap: CLAMP_TO_EDGE, MIRRORED_REPEAT or REPEAT.
+priv fn validate_wrap(v: u64, field: str) -> u64 fails { GlbError } {
+    if v != GLB_WRAP_CLAMP_TO_EDGE && v != GLB_WRAP_MIRRORED_REPEAT && v != GLB_WRAP_REPEAT {
+        fail .BadSamplerFilter { field: field.clone(), value: v }
+    }
+    v
+}
+
+/// Validated view of an image's bufferView: (offset in the BIN, length).
+/// Subtractive bounds (never u64 overflow), buffer 0 only.
+priv fn image_buffer_view_at(root: std.json.DocNode, bin: [u8], bv_index: u64) -> (u64, u64) fails { GlbError } {
+    let buffer_views = json_array_field(root, "bufferViews")?
+    if bv_index >= buffer_views.len() { fail .IndexOutOfRange { index: bv_index, len: buffer_views.len() } }
+    let .Some(bv) = buffer_views.at(bv_index) else { fail .IndexOutOfRange { index: bv_index, len: buffer_views.len() } }
+    let buffer_index = json_opt_u64_field(bv, "buffer", 0u64)?
+    if buffer_index != 0u64 { fail .ExternalBuffer }
+    let bv_offset = json_opt_u64_field(bv, "byteOffset", 0u64)?
+    let bv_length = json_u64_field(bv, "byteLength")?
+    let bin_len = bin.len()
+    if bv_offset > bin_len { fail .AccessorOutOfBounds { index: bv_index } }
+    if bv_length > bin_len - bv_offset { fail .AccessorOutOfBounds { index: bv_index } }
+    (bv_offset, bv_length)
+}
+
+/// Validates an `images[i]` entry and returns (mime, bufferView, offset, length).
+/// Erreurs explicites : uri externe, bufferView absent, mime absent/inconnu.
+priv fn image_info_at(root: std.json.DocNode, bin: [u8], index: u64) -> (str, u64, u64, u64) fails { GlbError } {
+    let images = json_array_field(root, "images")?
+    if index >= images.len() { fail .IndexOutOfRange { index: index, len: images.len() } }
+    let .Some(img) = images.at(index) else { fail .IndexOutOfRange { index: index, len: images.len() } }
+    if img.get("uri") is .Some(_) { fail .ExternalImageUri { index: index } }
+    let mime = json_str_field(img, "mimeType")?
+    if mime != GLB_MIME_PNG && mime != GLB_MIME_JPEG {
+        fail .UnsupportedImageMime { mime: mime.clone() }
+    }
+    let .Some(bv_node) = img.get("bufferView") else { fail .MissingImageBufferView { index: index } }
+    let .Some(bv_index) = bv_node.as_u64() else { fail .BadFieldType { field: "bufferView" } }
+    let view = image_buffer_view_at(root, bin, bv_index)?
+    (mime, bv_index, view.0, view.1)
+}
+
+// ---------------------------------------------------------------------------
+// API publique
+// ---------------------------------------------------------------------------
+
+/// Lists the GLB's embedded images (mime + validated BIN location).
+/// An absent `images` array returns an empty list (no error).
+pub fn glb_images(file: GlbFile) -> Vec<GlbImageInfo> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let out: Vec<GlbImageInfo> = []
+    match root.get("images") {
+        .Some(images) => {
+            if !images.is_array() { fail .BadFieldType { field: "images" } }
+            for i in 0..images.len() {
+                let info = image_info_at(root, bin, i)?
+                out.push(GlbImageInfo {
+                    index: i,
+                    mime: info.0,
+                    buffer_view: info.1,
+                    byte_length: info.3,
+                })
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Bytes of the embedded image at index `index` (owned copy from the
+/// chunk BIN). Explicit errors: index out of range, external uri, mime
+/// unsupported, bufferView absent/out of bounds.
+pub fn glb_image_bytes(file: GlbFile, index: u64) -> Vec<u8> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let info = image_info_at(root, bin, index)?
+    let offset = info.2
+    let length = info.3
+    let out: Vec<u8> = Vec.with_capacity<u8>(length)
+    for k in 0..length {
+        out.push(bin[offset + k])
+    }
+    out
+}
+
+/// Lists the GLB's textures (source image + optional sampler), with
+/// explicit validation of indices against the images/samplers arrays.
+pub fn glb_textures(file: GlbFile) -> Vec<GlbTextureInfo> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let out: Vec<GlbTextureInfo> = []
+    match root.get("textures") {
+        .Some(textures) => {
+            if !textures.is_array() { fail .BadFieldType { field: "textures" } }
+            let images_len = match root.get("images") {
+                .Some(images) => {
+                    if !images.is_array() { fail .BadFieldType { field: "images" } }
+                    images.len()
+                },
+                .None => 0u64,
+            }
+            let samplers_len = match root.get("samplers") {
+                .Some(samplers) => {
+                    if !samplers.is_array() { fail .BadFieldType { field: "samplers" } }
+                    samplers.len()
+                },
+                .None => 0u64,
+            }
+            for i in 0..textures.len() {
+                let .Some(tex) = textures.at(i) else { fail .IndexOutOfRange { index: i, len: textures.len() } }
+                let image = json_u64_field(tex, "source")?
+                if image >= images_len { fail .IndexOutOfRange { index: image, len: images_len } }
+                let sampler: Option<u64> = match tex.get("sampler") {
+                    .Some(s) => {
+                        let .Some(si) = s.as_u64() else { fail .BadFieldType { field: "sampler" } }
+                        if si >= samplers_len { fail .IndexOutOfRange { index: si, len: samplers_len } }
+                        .Some(si)
+                    },
+                    .None => .None,
+                }
+                out.push(GlbTextureInfo { index: i, image: image, sampler: sampler })
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// glTF sampler at index `index`, validated (filters/wraps in glTF enums).
+pub fn glb_sampler(file: GlbFile, index: u64) -> GlbSamplerInfo fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let samplers = json_array_field(root, "samplers")?
+    if index >= samplers.len() { fail .IndexOutOfRange { index: index, len: samplers.len() } }
+    let .Some(s) = samplers.at(index) else { fail .IndexOutOfRange { index: index, len: samplers.len() } }
+    let out = glb_sampler_default()
+    match s.get("magFilter") {
+        .Some(v) => {
+            let .Some(m) = v.as_u64() else { fail .BadFieldType { field: "magFilter" } }
+            out.mag_filter = validate_mag_filter(m)?
+        },
+        .None => {},
+    }
+    match s.get("minFilter") {
+        .Some(v) => {
+            let .Some(m) = v.as_u64() else { fail .BadFieldType { field: "minFilter" } }
+            out.min_filter = validate_min_filter(m)?
+        },
+        .None => {},
+    }
+    match s.get("wrapS") {
+        .Some(v) => {
+            let .Some(w) = v.as_u64() else { fail .BadFieldType { field: "wrapS" } }
+            out.wrap_s = validate_wrap(w, "wrapS")?
+        },
+        .None => {},
+    }
+    match s.get("wrapT") {
+        .Some(v) => {
+            let .Some(w) = v.as_u64() else { fail .BadFieldType { field: "wrapT" } }
+            out.wrap_t = validate_wrap(w, "wrapT")?
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Resolves and VALIDATES the baseColorTexture of the material at index `material_index`:
+/// returns .None if the material does not reference one (factor-only path),
+/// otherwise the complete chain texture -> image -> sampler with all the
+/// validations explicites (bornes, mime, bufferView, enums sampler).
+/// The material's texCoord was already validated == 0 at load
+/// (parse_base_color_texture); it is re-checked here for safety.
+pub fn glb_resolve_base_color(file: GlbFile, material_index: u64) -> Option<GlbResolvedBaseColor> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(pbr) = material.get("pbrMetallicRoughness") else { return .None }
+    let .Some(bct) = pbr.get("baseColorTexture") else { return .None }
+    // R6: alphaMode MASK/BLEND explicitly refused in textured mode (the shader
+    // force alpha = 1, neither cutout nor blend) — never silently accepted.
+    // OPAQUE or absent (glTF default) passes. Materials WITHOUT baseColorTexture
+    // exit before this check (factor-only path unchanged).
+    match material.get("alphaMode") {
+        .Some(am) => {
+            let .Some(mode) = am.as_str() else { fail .BadFieldType { field: "alphaMode" } }
+            if mode != "OPAQUE" { fail .UnsupportedAlphaMode { mode: mode.clone() } }
+        },
+        .None => {},
+    }
+    let tex_index = json_u64_field(bct, "index")?
+    let texcoord = json_opt_u64_field(bct, "texCoord", 0u64)?
+    if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
+    let textures = glb_textures(file)?
+    if tex_index >= textures.len() { fail .IndexOutOfRange { index: tex_index, len: textures.len() } }
+    let tex = textures[tex_index]
+    let img = image_info_at(root, bin, tex.image)?
+    let sampler = match tex.sampler {
+        .Some(si) => glb_sampler(file, si)?,
+        .None => glb_sampler_default(),
+    }
+    .Some(GlbResolvedBaseColor {
+        material: material_index,
+        texture: tex_index,
+        image: tex.image,
+        mime: img.0,
+        byte_length: img.3,
+        buffer_view: img.1,
+        sampler: sampler,
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// Normal-maps rendering increment — resolve + upload every material texture.
+// ---------------------------------------------------------------------------
+
+/// Complete and validated resolution of a material's normalTexture:
+/// texture -> image -> localized bytes + resolved sampler + scale. Use
+/// .None when the material carries no normalTexture (factor-only path).
+pub struct GlbResolvedNormal {
+    pub material: u64
+    pub texture: u64
+    pub image: u64
+    pub mime: str
+    pub byte_length: u64
+    pub buffer_view: u64
+    pub sampler: GlbSamplerInfo
+    pub scale: f32
+}
+
+/// Resolves and VALIDATES the normalTexture of the material at index
+/// material_index: .None if absent, otherwise the complete chain with all
+/// validations explicit (bounds, mime, bufferView, sampler enums, texCoord
+/// set 0 re-checked, finite scale). Mirror of glb_resolve_base_color.
+pub fn glb_resolve_normal(file: GlbFile, material_index: u64) -> Option<GlbResolvedNormal> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(nt) = material.get("normalTexture") else { return .None }
+    let tex_index = json_u64_field(nt, "index")?
+    let texcoord = json_opt_u64_field(nt, "texCoord", 0u64)?
+    if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
+    let scale = scene_f32_field(nt, "scale", 1.0f32)?
+    if !std.f32.is_finite(scale) { fail .BadFieldType { field: "normalTexture.scale" } }
+    let textures = glb_textures(file)?
+    if tex_index >= textures.len() { fail .IndexOutOfRange { index: tex_index, len: textures.len() } }
+    let tex = textures[tex_index]
+    let img = image_info_at(root, bin, tex.image)?
+    let sampler = match tex.sampler {
+        .Some(si) => glb_sampler(file, si)?,
+        .None => glb_sampler_default(),
+    }
+    .Some(GlbResolvedNormal {
+        material: material_index,
+        texture: tex_index,
+        image: tex.image,
+        mime: img.0,
+        byte_length: img.3,
+        buffer_view: img.1,
+        sampler: sampler,
+        scale: scale,
+    })
+}

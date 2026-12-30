@@ -3,13 +3,15 @@
 Deterministic 3D volumes and visual body contact for animated characters
 (pure CPU: no GPU, no service, no clock, no global randomness). These
 modules only read and write poses; they never touch the 2D simulation API
-of collision.blood. Same inputs give the same f32 bits.
+of the `sang.collision` package. Same inputs give the same f32 bits.
 
-## 3D queries on the unified world — solids.blood
+## 3D queries on the unified world — `sang.collision` (`solids.blood`)
 
-The static world is the single CollisionWorld from collision.blood
-(one collider Vec, one bounded dense XZ grid, per-layer cell chains).
-solids.blood keeps the deterministic 3D queries on the same data and the
+The static world is the single `sang.collision.CollisionWorld` from the
+`sang.collision` package (folder `sang/collision/`, namespace
+`sang.collision`, `caps: []`, dep `math`; one collider Vec, one bounded
+dense XZ grid, per-layer cell chains). `solids.blood` keeps the
+deterministic 3D queries on the same data and the
 reusable SolidsScratch; the historical solid block API (SolidBox,
 solid_box, solid_ground_height, sphere_solid_contact,
 capsule_solid_contact, sweep_sphere_solid, ray_solid) still works on

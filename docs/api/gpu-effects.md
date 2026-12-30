@@ -104,12 +104,16 @@ by the rigged loader; not promised elsewhere).
   historical static AND rigged scenes keep the texture refusal of
   `scene_material`/`scene_reject_textures`; the TEXTURED loaders
   (`glb_load_model_textured`, `glb_load_model_file_textured`,
-  `glb_load_rigged_scene_textured`, `glb_load_rigged_scene_file_textured`)
-  are strict (UVs validated + baseColorTexture validated) and used ONLY by
+  `glb_load_rigged_scene_textured`, `glb_load_rigged_scene_file_textured`,
+  `glb_load_scene_textured`, `glb_load_scene_file_textured`)
+  are strict (UVs validated + baseColorTexture validated) and used by
   the viewer `--textures` path (wiring: OFF -> historical, ON ->
-  textured). `glb_load_file` (container) and `glb_resolve_base_color`
-  remain the strict resolution API called only when ON. No textured
-  variant of `glb_load_scene` (the viewer never textures the static path).
+  textured) and by consumers loading textured static scenes. `glb_load_file` (container) and `glb_resolve_base_color`
+  remain the strict resolution API called only when ON. The textured
+  static variant `glb_load_scene_textured` shares `glb_load_scene_impl`
+  with `textured=true`: real UVs, parsed base/normal textures and a
+  tangent stream feed `gpu_model_build_static`; the historical
+  `glb_load_scene` is unchanged.
 - `sang/glb_texture.blood`: validated image/texture/sampler resolution —
   see API table below.
 - `sang/tex_image.blood`: PNG and JPEG decoding in pure Blood (package
@@ -288,9 +292,10 @@ by the rigged loader; not promised elsewhere).
 - 8 distinct texture slots per model (`GPU_TEX_MAX_SLOTS`), 64 live
   textures, 16 mip levels max.
 - Manual approximated LOD (dpdx/dy) instead of hardware implicit LOD.
-- The STATIC scene loader does not sample textures (forward textured path
-  via `gpu_set_material_textures` only); legacy mobs go through the
-  textured legacy build.
+- The historical static loader (`glb_load_scene`) stays untextured; the strict
+  textured static loader (`glb_load_scene_textured`, used by the resource
+  loader for static scenes) samples base color and normal maps; legacy mobs
+  go through the textured legacy build.
 - `bytes_static` now includes (when `--textures`) texture bytes: mipmap
   chains + text bind groups + white 1x1 fallback — formula replicated in
   `viewer/tex_load.blood` (`tex_static_bytes`) and asserted by demos.

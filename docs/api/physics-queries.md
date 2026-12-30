@@ -132,7 +132,7 @@ All return views (`Option<[T]>`) or `Copy` structs — zero-copy.
 ## Parity example
 
 `examples/physics_queries` compares the package against `sang.collision`
-and `sang.solids` on mirrored scenes: 1 000 seeded cases (ray2d, sweep2d,
+on mirrored scenes: 1 000 seeded cases (ray2d, sweep2d,
 ray3d, sweep3d, overlap3d, heightfield) and fixed edge cases (compound,
 trimesh ramp, sensors, layers, outside-grid field, cast from inside).
 Human report by default, one JSON object with `--json`, exit codes

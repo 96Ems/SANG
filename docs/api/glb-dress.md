@@ -1,5 +1,7 @@
 # Glb Dress
 
+Package `sang.assets.gltf` (folder `sang/assets/gltf/`); `glb_dress_set_material` takes `math.Vec4` base and emissive colours.
+
 Dressing a rigged character with extra pieces, by bone name. Used by the
 `crowd` example to wear armor pieces and hold weapons; the same pattern serves
 any modular character.

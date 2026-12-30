@@ -124,7 +124,7 @@ module documents in this directory.
 - view_projection (fn)
 - project_point (fn)
 
-## Collision — collision.blood
+## Collision — sang/collision/collision.blood
 
 - COLLISION_GRID_CELLS (const)
 - COLLISION_GRID_MAX_CELLS (const)
@@ -202,9 +202,6 @@ module documents in this directory.
 
 ## Engine — engine.blood
 
-- TICKS_PER_SECOND (const)
-- FRAME_NS (const)
-- FIXED_DT (const)
 - Input (enum)
 - EngineState (struct)
 - apply_input (fn)
@@ -212,15 +209,18 @@ module documents in this directory.
 - toggle_pause (fn)
 - same_state (fn)
 
-## Fixed Clock — fixed_clock.blood
+## Fixed Clock — sang/core/time/fixed_clock.blood
 
+- TICKS_PER_SECOND (const)
+- FRAME_NS (const)
+- FIXED_DT (const)
 - FixedClock (struct)
 - FixedAdvance (struct)
 - fixed_clock (fn)
 - fixed_reset (fn)
 - advance_fixed (fn)
 
-## Glb — glb.blood
+## Glb — sang/assets/gltf/glb.blood
 
 - GLB_MAGIC (const)
 - GLB_CHUNK_JSON (const)
@@ -255,6 +255,8 @@ module documents in this directory.
 - GlbStaticScene (struct)
 - glb_load_scene (fn)
 - glb_load_scene_file (fn)
+- glb_load_scene_textured (fn)
+- glb_load_scene_file_textured (fn)
 - glb_scene_bounds (fn)
 - GlbRiggedPrimitive (struct)
 - GlbRiggedScene (struct)
@@ -286,7 +288,7 @@ module documents in this directory.
 - glb_pose_clip_named_at (fn)
 - glb_skin (fn)
 
-## Glb Dress — glb_dress.blood
+## Glb Dress — sang/assets/gltf/glb_dress.blood
 
 - glb_find_node (fn)
 - glb_dress_joint_map (fn)
@@ -312,7 +314,7 @@ module documents in this directory.
 - rasterize_triangles_rgb (fn)
 - render_rigged_scene_png (fn)
 
-## Glb Texture — glb_texture.blood
+## Glb Texture — sang/assets/gltf/glb_texture.blood
 
 - GLB_MIME_PNG (const)
 - GLB_MIME_JPEG (const)
@@ -658,7 +660,7 @@ module documents in this directory.
 - gpu_debug_read_model_index (fn)
 - gpu_debug_skinned (fn)
 
-## Tex Image — tex_image.blood
+## Tex Image — sang/assets/textures/tex_image.blood
 
 - GPU_TEX_OK (const)
 - GPU_TEX_ERR_ARG (const)
@@ -698,7 +700,7 @@ module documents in this directory.
 - gpu_tex_read_pixel (fn)
 - gpu_model_tex_slots (fn)
 
-## Normal Maps — tangent.blood, tex_normal.blood
+## Normal Maps — sang/assets/textures/tangent.blood, sang/assets/textures/tex_normal.blood
 
 - compute_mesh_tangents (fn)
 - tangent_fallback_for_normal (fn)
@@ -756,7 +758,7 @@ armoured-door bake and HDR comparison.
 - hdr_fresnel_schlick (fn)
 - hdr_brdf_direct (fn)
 
-## Interaction — interaction.blood
+## Interaction — sang/core/input/interaction.blood
 
 - UiRect (struct)
 - ui_rect_contains (fn)
@@ -797,8 +799,9 @@ armoured-door bake and HDR comparison.
 - transform_point (fn)
 - transform_normal (fn)
 
-## Mouse — mouse.blood
+## Mouse — sang/core/input/mouse.blood + sang/mouse_host.blood
 
+- InputEvent (struct)
 - MouseButton (enum)
 - MouseState (struct)
 - mouse_state_init (fn)
@@ -900,7 +903,7 @@ armoured-door bake and HDR comparison.
 - proc_grid_run (fn)
 - proc_grid_variants (fn)
 
-## Solids — solids.blood
+## Solids — sang/collision/solids.blood
 
 - SOLIDS_GRID_CELLS (const)
 - SOLIDS_GRID_MAX_CELLS (const)
@@ -944,7 +947,7 @@ armoured-door bake and HDR comparison.
 - push_sphere_out (fn)
 - sweep_sphere_world (fn)
 - raycast_world (fn)
-## Wav — wav.blood
+## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)
 - WAV_ERR_TRUNCATED_HEADER (const)

@@ -2,7 +2,9 @@
 
 This repository is a **Blood workspace**: `workspace.blood` at the root,
 library package `sang/` (`package.blood` + `.blood` files, namespace `sang`,
-**no entry point**), viewer package `viewer/` (namespace `sang_viewer`, entry
+**no entry point**), extracted packages under subfolders of `sang/` (each with
+its own `package.blood` and matching namespace, for example `sang.collision`
+in `sang/collision/`), viewer package `viewer/` (namespace `sang_viewer`, entry
 `sang_viewer.main` — demo consumer of the library, with the `main` and the
 loop outside the lib), separate MCP executable package `mcp/` (namespace
 `sang_mcp`, entry `sang_mcp.main` — stdio agent boundary around the same
@@ -62,14 +64,16 @@ Follow `blood guide style`: simple `let`, numeric suffixes when ambiguous
 (`0u8`), named variants in `match`, visible `.clone()` for copies,
 `m.get_view(k)` for borrowing. Tests in `*_tests.blood`. **Every
 source and test file explicitly declares the namespace of its package (for
-example `namespace sang` in `sang/`, `namespace sang_mcp` in `mcp/`)** — a file
-without a namespace exposes nothing to the consumer package.
+example `namespace sang` in `sang/`, `namespace sang.collision` in
+`sang/collision/`, `namespace sang_mcp` in `mcp/`)** — a file without a
+namespace exposes nothing to the consumer package.
 
 ## Commands (always release, always targeted)
 
 ```sh
 ./scripts/blood check                      # workspace
-./scripts/blood test --release sang        # sang package tests ONLY
+./scripts/blood test --release sang        # all tests under sang/ (628)
+./scripts/blood test --release sang.collision  # one extracted package
 ./scripts/blood test --release sang_editor   # editor package tests ONLY
 ./scripts/blood test --release sang_mcp      # MCP package tests ONLY
 ./scripts/blood lint sang
@@ -112,10 +116,11 @@ effect needs only the changelog.
   package: it is a library. The demo viewer lives in the separate
   `viewer/` package (`./scripts/blood build sang_viewer.main --release -o out/sang-viewer`).
 - In a consumer package (e.g. `viewer/`), library items are qualified
-  `sang.xxx` (explicit namespace); a file without `namespace` exposes
-  nothing.
+  `sang.xxx` (explicit namespace); extracted packages use their own namespace
+  (`sang.collision.xxx`) and need `Dep { name: "sang.collision" }` in
+  `package.blood`. A file without `namespace` exposes nothing.
 - The viewer loop uses **no timer chain**: explicit loop +
-  `sang.advance_fixed` + `scene.invalidate()` when animation advances
+  `sang.core.time.advance_fixed` + `scene.invalidate()` when animation advances
   outside the ui message system.
 - Metrics contracts: FPS counts only accepted `present()` calls
   (return > 0), never draw calls or ticks; `same_state` compares bits,

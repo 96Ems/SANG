@@ -34,12 +34,16 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Fixed-timestep engine** (`engine.blood`): 60 Hz deterministic ticks.
   `tick()` advances one step; `apply_input()` modifies state without
   advancing time, preserving bit-exact replays.
-- **Reusable fixed clock** (`fixed_clock.blood`): `advance_fixed()` converts
-  elapsed nanoseconds into bounded steps, independent of UI timers.
-- **Static geometry world** (`collision.blood`, `solids.blood`): one bounded
-  dense grid and collider store with simulation (XZ) and visual (3D) layers;
+- **Reusable fixed clock** (package `sang.core.time`, `fixed_clock.blood`):
+  `advance_fixed()` converts elapsed nanoseconds into bounded steps,
+  independent of UI timers; `FRAME_NS`, `FIXED_DT` and `TICKS_PER_SECOND`
+  live in the same package.
+- **Static geometry world** (package `sang.collision`, folder
+  `sang/collision/`: `collision.blood`, `solids.blood`): one bounded dense
+  grid and collider store with simulation (XZ) and visual (3D) layers;
   circle/AABB/cylinder/yaw-box shapes, ray casts, sphere/capsule/ground queries,
-  and an optional GroundField height grid for variable terrain.
+  and an optional GroundField height grid for variable terrain. Pure package
+  (`caps: []`, dep `math`); see [Collision package](#collision-package).
 - **Navigation** (`navgrid.blood`): deterministic A* on the collision world with
   path smoothing, nearest reachable fallback, and shared flow fields for crowds.
 - **Rigid-body physics** (`sang_physics` package): deterministic 3D rigid
@@ -63,6 +67,62 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   `std.tasks`, and ordered bit-identical reductions for bounded CPU passes.
   See [Deterministic parallel tasks](#deterministic-parallel-tasks).
 
+### Collision package
+
+The optional pure package `sang.collision` (`sang/collision/`, namespace
+`sang.collision`, `caps: []`, dep `math`, no FFI/GPU/UI) holds the unified
+static geometry world: 2D XZ simulation queries and 3D visual solid queries
+on one `CollisionWorld` and one bounded dense grid, with the optional
+`GroundField` height grid. Consumers add `Dep { name: "sang.collision" }`
+and use the package namespace:
+
+```blood
+let world = sang.collision.collision_world_new(4.0f32)
+let box = sang.collision.collision_aabb(-4.0f32, -4.0f32, 4.0f32, 4.0f32)
+let _ = sang.collision.add_box(mut world, box)
+let moved = sang.collision.move_circle(world, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
+```
+
+Full API: [docs/api/simulation.md](docs/api/simulation.md) (2D XZ world) and
+[docs/api/physics.md](docs/api/physics.md) (3D solids, height field, visual
+contacts). Run `./scripts/blood test --release sang.collision --show-output`.
+
+### Core packages
+
+The V1 split extracts pure core packages under `sang/core/`:
+
+- `sang.core.time` (`sang/core/time/`, `caps: []`, no deps): deterministic
+  fixed clock (`fixed_clock`, `fixed_reset`, `advance_fixed`) and the 60 Hz
+  constants (`TICKS_PER_SECOND`, `FRAME_NS`, `FIXED_DT`). Consumers add
+  `Dep { name: "sang.core.time" }` and write `sang.core.time.fixed_clock(...)`,
+  `sang.core.time.advance_fixed(mut clock, now)`.
+- `sang.core.serialize` (`sang/core/serialize/`, `caps: []`, no deps): save
+  envelope codec (`save_encode`, `save_decode`, `SaveError`, `SaveData`).
+- `sang.core.io` (`sang/core/io/`, `caps: [.Fs]`, dep `sang.core.serialize`):
+  atomic save files and per-user folders (`save_read_file`, `save_read`,
+  `save_write`, `save_location`, `save_ensure_dir`, `SaveRead`,
+  `SaveLocation`).
+- `sang.core.input` (`sang/core/input/`, `caps: []`, no deps): pure input
+  state and bindings (`InputEvent`, `KeysState`, actions, `MouseState`,
+  gamepad state and dead zones, interaction helpers). Host-event adapters
+  (`ui.engine.HostEvent` conversions, window polling, camera picking) and
+  the gamepad FFI service stay in the `sang` package for now.
+
+The demo `EngineState`/`tick`/`apply_input` stay in the `sang` package, not in
+the core time package. Run tests per package, for example
+`./scripts/blood test --release sang.core.time --show-output`.
+
+### Asset packages
+
+The V1 split extracts asset packages under `sang/assets/`:
+
+- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `glb_upload_material_textures` (needs `GpuHost`) stays in the `sang` package (`sang/glb_gpu.blood`), and triangle submission stays in `sang/glb_render.blood`.
+- `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames.
+- `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, no deps): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding, Ogg Vorbis streaming. The package carries the Ogg FFI block (`sang_ogg_*`, `ogg_vorbis.c` with libogg/libvorbis vendored under `sang/assets/audio/vendor/`) until the audio platform extraction.
+
+Run tests per package, for example
+`./scripts/blood test --release sang.assets.gltf --show-output`.
+
 ### Rigid-body physics
 
 The optional `sang_physics` package is a deterministic, CPU-only 3D
@@ -75,7 +135,7 @@ clamping for fast bodies, and contact events. Full API:
 Query API (raycast, shape cast, overlap, closest point, shape distance,
 with layer/mask/sensor filters) lives in the companion
 `sang_physics.queries` package: [docs/api/physics-queries.md](docs/api/physics-queries.md),
-parity-checked against `sang.collision`/`sang.solids` by
+parity-checked against `sang.collision` by
 `examples/physics_queries`.
 
 A dense-grid neighborhood index lives in `sang_physics` itself
@@ -191,7 +251,7 @@ ordered by ticket rather than a naive left fold.
 - **Transparent effects** (`gpu_fx.blood`): ground decals (optionally tilted
   onto a slope with `slope_x`/`slope_z`), occlusion cutout, X-ray silhouettes.
 - **Textures** (`glb_texture.blood`, `gpu_tex.blood`): embedded GLB baseColor
-  textures (PNG/JPEG, full mipmaps, sRGB, real UVs) and tangent-space normal
+  textures (PNG/JPEG, full mipmaps, sRGB, real UVs, textured static scenes via `sang.assets.gltf.glb_load_scene_textured`) and tangent-space normal
   maps on the textured model path (linear data, real UV tangents,
   renormalized mips and Toksvig roughness). Other texture maps are not
   supported yet.
@@ -272,13 +332,14 @@ are real memory costs.
   parameters.
 
 ### Input and interface
-- **Native mouse** (`mouse.blood`): state from raw host events, headless
-  injection, screen-to-XZ picking for orthographic cameras.
-- **Gamepad** (`gamepad.blood`): hot-plug, dead zones, rumble; evdev on Linux,
-  XInput on Windows.
-- **Named actions** (`actions.blood`): rebindable keyboard, mouse and gamepad
+- **Native mouse** (`sang.core.input.mouse*`; host adapters and picking in
+  `sang`): state from raw host events, headless injection, screen-to-XZ picking
+  for orthographic cameras.
+- **Gamepad** (`sang.core.input` state; `GamepadHost` FFI in `sang`): hot-plug,
+  dead zones, rumble; evdev on Linux, XInput on Windows.
+- **Named actions** (`sang.core.input`): rebindable keyboard, mouse and gamepad
   bindings, saved to a versioned text file.
-- **Interaction helpers** (`interaction.blood`): input aggregation.
+- **Interaction helpers** (`sang.core.input`): input aggregation.
 - **Debug metrics** (`debug.blood`): FPS counted only on accepted presents.
 
 ### Audio
@@ -291,8 +352,8 @@ are real memory costs.
   Windows, with recovery when the device disappears.
 
 ### Game services
-- **Save files** (`saves.blood`): atomic, versioned, with a backup copy,
-  corruption detection and explicit migration.
+- **Save files** (packages `sang.core.serialize` and `sang.core.io`): atomic,
+  versioned, with a backup copy, corruption detection and explicit migration.
 - **Hot reload** (`reload.blood`): models and textures reload while the game
   runs, during development only; an invalid file keeps the previous version.
 
@@ -670,9 +731,9 @@ Known limits:
   construction, positions projected on the XZ plane, out-of-grid points
   excluded and counted. It complements the BVH broadphase; it is not a
   contact broadphase.
-- Normal maps are sampled on the textured model path only. The merged R1
-  path, cutout passes and staged resource loader do not carry them yet;
-  other texture maps remain unsupported.
+- Normal maps are sampled on the textured model path only (rigged and static
+  scenes, synchronous and staged resource loader); cutout passes do not carry
+  them yet, and other texture maps remain unsupported.
 - The deferred HDR path requires a multi-primitive rigged scene.
 - Audio output on Linux uses ALSA only.
 - Water is available on the HDR deferred path only, with horizontal rect/disc

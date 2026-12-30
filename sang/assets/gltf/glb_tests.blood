@@ -1,0 +1,726 @@
+namespace sang.assets.gltf
+
+// Tests of the GLB/glTF slice. Reference values come from an
+// independent Python implementation (from the glTF 2.0 spec) run on
+// assets/models/CesiumMan.glb, and from hand calculations for the mini-rig
+// synthetic.
+
+const CESIUM_PATH: str = "assets/models/CesiumMan.glb"
+
+fn near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn near3(v: math.Vec3, x: f32, y: f32, z: f32, eps: f32) -> bool {
+    near(v.x, x, eps) && near(v.y, y, eps) && near(v.z, z, eps)
+}
+
+// ---------------------------------------------------------------------------
+// Building synthetic GLB fixtures
+// ---------------------------------------------------------------------------
+
+fn push_f32(mut w: Vec<u8>, x: f32) { w.push_u32_le(x.to_bits()) }
+
+fn build_glb(json: str, bin: Vec<u8>) -> Vec<u8> {
+    let jb = std.bytes.of_str(json)
+    let jlen = jb.len()
+    let jpad = (4u64 - jlen % 4u64) % 4u64
+    let blen = bin.len()
+    let bpad = (4u64 - blen % 4u64) % 4u64
+    let total = 20u64 + jlen + jpad + 8u64 + blen + bpad
+    let w = Vec.new<u8>()
+    w.push_u32_le(GLB_MAGIC)
+    w.push_u32_le(2u32)
+    w.push_u32_le(total.to_u32())
+    w.push_u32_le((jlen + jpad).to_u32())
+    w.push_u32_le(GLB_CHUNK_JSON)
+    w.push_bytes(jb)
+    for _ in 0..jpad { w.push(0x20u8) }
+    w.push_u32_le((blen + bpad).to_u32())
+    w.push_u32_le(GLB_CHUNK_BIN)
+    w.push_bytes(bin)
+    for _ in 0..bpad { w.push(0u8) }
+    w
+}
+
+fn minimal_json() -> str {
+    "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":12}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}]}"
+}
+
+fn minimal_bin() -> Vec<u8> {
+    let w = Vec.new<u8>()
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 2.0f32)
+    push_f32(mut w, 3.0f32)
+    w
+}
+
+fn zero_bin(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(0u8) }
+    out
+}
+
+// Mini-rig: 2 nodes (root + joint), 1 triangle, 1 skin (1 joint, IBM
+// identity), 1 animation (joint rotation from identity to 90° around
+// Z, keys at t=0 and t=1). 256-byte BIN.
+fn mini_json_full(nodes: str, skins: str, prims: str, interp: str, path: str) -> str {
+    "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[${nodes}],\"meshes\":[{\"primitives\":[${prims}]}],\"skins\":[${skins}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"${path}\"}}],\"samplers\":[{\"input\":6,\"output\":7,\"interpolation\":\"${interp}\"}]}],\"buffers\":[{\"byteLength\":256}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":152,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":216,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":224,\"byteLength\":32}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":5,\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}]}"
+}
+
+fn mini_json(interp: str, mode: u64, path: str) -> str {
+    mini_json_full(
+        "{\"children\":[1]},{\"name\":\"joint\"}",
+        "{\"joints\":[1],\"inverseBindMatrices\":5}",
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"mode\":${mode}}",
+        interp,
+        path,
+    )
+}
+
+fn mini_bin() -> Vec<u8> {
+    let w = Vec.new<u8>()
+    // bv0 (0..36) : positions (0,0,0) (1,0,0) (0,1,0).
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    // bv1 (36..72) : normales (0,0,1) x3.
+    for _ in 0..3u64 {
+        push_f32(mut w, 0.0f32)
+        push_f32(mut w, 0.0f32)
+        push_f32(mut w, 1.0f32)
+    }
+    // bv2 (72..96): JOINTS_0 u16 VEC4 x3, all at 0.
+    for _ in 0..12u64 { w.push_u16_le(0u16) }
+    // bv3 (96..144) : WEIGHTS_0 f32 VEC4 x3, (1,0,0,0).
+    for _ in 0..3u64 {
+        push_f32(mut w, 1.0f32)
+        push_f32(mut w, 0.0f32)
+        push_f32(mut w, 0.0f32)
+        push_f32(mut w, 0.0f32)
+    }
+    // bv4 (144..150): indices 0,1,2; padding up to 152.
+    w.push_u16_le(0u16)
+    w.push_u16_le(1u16)
+    w.push_u16_le(2u16)
+    w.push_u16_le(0u16)
+    // bv5 (152..216): identity IBM (column-major).
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    // bv6 (216..224): times 0.0, 1.0.
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    // bv7 (224..256): identity rotations then 90° around Z.
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.0f32)
+    push_f32(mut w, 0.70710678f32)
+    push_f32(mut w, 0.70710678f32)
+    w
+}
+
+// ---------------------------------------------------------------------------
+// Error codes for precise assertions
+// ---------------------------------------------------------------------------
+
+fn error_code_of(e: GlbError) -> u64 {
+    match e {
+        .BadMagic => 1u64,
+        .UnsupportedVersion => 2u64,
+        .BadTotalLength { .. } => 3u64,
+        .TruncatedHeader => 4u64,
+        .TruncatedChunk { .. } => 5u64,
+        .BadChunkType { .. } => 6u64,
+        .MissingJsonChunk => 7u64,
+        .MissingBinChunk => 8u64,
+        .JsonMalformed => 9u64,
+        .MissingField { .. } => 10u64,
+        .BadFieldType { .. } => 11u64,
+        .IndexOutOfRange { .. } => 12u64,
+        .UnsupportedExtension { .. } => 13u64,
+        .UnsupportedComponentType { .. } => 14u64,
+        .UnsupportedAccessorType { .. } => 15u64,
+        .SparseAccessor { .. } => 16u64,
+        .MissingBufferView { .. } => 17u64,
+        .ExternalBuffer => 18u64,
+        .BufferLengthMismatch { .. } => 19u64,
+        .AccessorOutOfBounds { .. } => 20u64,
+        .UnsupportedInterpolation { .. } => 21u64,
+        .UnsupportedChannelPath { .. } => 22u64,
+        .UnsupportedPrimitiveMode { .. } => 23u64,
+        .UnsupportedMultiPrimitive { .. } => 24u64,
+        .NoSkin => 25u64,
+        .NoAnimation => 26u64,
+        .NoMesh => 27u64,
+        .BadJointIndex { .. } => 28u64,
+        .BadVertexIndex { .. } => 29u64,
+        .CycleInNodeGraph => 30u64,
+        .MatrixNodeAnimated { .. } => 31u64,
+        .EmptyAnimation => 32u64,
+        .NonFiniteTime => 33u64,
+        .Io { .. } => 34u64,
+        .NoSuchAnimation { .. } => 35u64,
+        .AmbiguousAnimationName { .. } => 36u64,
+        .AnimationIndexOutOfRange { .. } => 37u64,
+        .BadTriangleCount { .. } => 38u64,
+        .UnsupportedTexture { .. } => 39u64,
+        .SkinOnStaticNode { .. } => 40u64,
+        .SingularNodeTransform { .. } => 41u64,
+        .UnsupportedMorphTargets { .. } => 42u64,
+        .MissingTexcoord { .. } => 43u64,
+        .ExternalImageUri { .. } => 44u64,
+        .UnsupportedImageMime { .. } => 45u64,
+        .MissingImageBufferView { .. } => 46u64,
+        .UnsupportedTexcoordSet { .. } => 47u64,
+        .BadSamplerFilter { .. } => 48u64,
+        .TooManyModelTextures { .. } => 49u64,
+        .UnsupportedAlphaMode { .. } => 50u64,
+        .NoSuchBone { .. } => 51u64,
+        .ConflictingTextureRoles { .. } => 52u64,
+        .TextureUploadFailed { .. } => 53u64,
+    }
+}
+
+fn parse_error_code(move bytes: Vec<u8>) -> u64 {
+    try {
+        let _f = glb_parse(move bytes)?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+}
+
+fn load_error_code(move bytes: Vec<u8>) -> u64 {
+    try {
+        let f = glb_parse(move bytes)?
+        let _m = glb_load_model(f)?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+}
+
+fn view_error_code(file: GlbFile, index: u64) -> u64 {
+    try {
+        let _v = glb_accessor_view(file, index)?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+}
+
+fn pose_error_code(model: GlbModel, t: f32) -> u64 {
+    try {
+        let _p = glb_pose_at(model, t)?
+        0u64
+    } catch {
+        e => error_code_of(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real asset: container, counts, accessor views
+// ---------------------------------------------------------------------------
+
+test "glb: CesiumMan container, info counts and accessor views" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read(CESIUM_PATH)?
+        assert bytes.len() == 438044u64
+        let file = glb_parse(move bytes)?
+        assert file.version == 2u64
+        assert file.json_length == 28336u64
+        assert file.bin_length == 409680u64
+        let info = glb_info(file)?
+        assert info.version == 2u64
+        assert info.generator == "COLLADA2GLTF"
+        assert info.node_count == 22u64
+        assert info.mesh_count == 1u64
+        assert info.primitive_count == 1u64
+        assert info.material_count == 1u64
+        assert info.accessor_count == 83u64
+        assert info.buffer_view_count == 9u64
+        assert info.skin_count == 1u64
+        assert info.joint_count == 19u64
+        assert info.animation_count == 1u64
+        assert info.channel_count == 57u64
+        assert info.key_count == 48u64
+        assert near(info.animation_duration, 2.0f32, 0.0001f32)
+        assert info.vertex_count == 3273u64
+        assert info.index_count == 14016u64
+        assert info.triangle_count == 4672u64
+        assert info.extensions_required_count == 0u64
+        // Accessor views: byteOffset and byteStride respected.
+        let v_idx = glb_accessor_view(file, 0u64)?
+        assert v_idx.component is .U16
+        assert v_idx.components == 1u64
+        assert v_idx.count == 14016u64
+        assert v_idx.byte_stride == 2u64
+        assert v_idx.data_offset == 0u64
+        let v_j = glb_accessor_view(file, 1u64)?
+        assert v_j.component is .U16
+        assert v_j.components == 4u64
+        assert v_j.count == 3273u64
+        assert v_j.byte_stride == 8u64
+        assert v_j.data_offset == 28032u64
+        let v_nrm = glb_accessor_view(file, 2u64)?
+        assert v_nrm.component is .F32
+        assert v_nrm.components == 3u64
+        assert v_nrm.data_offset == 80400u64
+        let v_pos = glb_accessor_view(file, 3u64)?
+        assert v_pos.component is .F32
+        assert v_pos.components == 3u64
+        assert v_pos.count == 3273u64
+        assert v_pos.data_offset == 119676u64
+        assert v_pos.byte_stride == 12u64
+        let v_tex = glb_accessor_view(file, 4u64)?
+        assert v_tex.components == 2u64
+        assert v_tex.data_offset == 54216u64
+        assert v_tex.byte_stride == 8u64
+        let v_w = glb_accessor_view(file, 5u64)?
+        assert v_w.components == 4u64
+        assert v_w.data_offset == 158952u64
+        assert v_w.byte_stride == 16u64
+        let v_ibm = glb_accessor_view(file, 82u64)?
+        assert v_ibm.component is .F32
+        assert v_ibm.components == 16u64
+        assert v_ibm.count == 19u64
+        assert v_ibm.data_offset == 251448u64
+        assert v_ibm.byte_stride == 64u64
+        assert v_ibm.element_size == 64u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real asset: raw accessor values vs binary reference
+// ---------------------------------------------------------------------------
+
+test "glb: CesiumMan raw accessor values match the binary reference" {
+    provide { std.sys.SystemFs } {
+        let file = glb_load_file(CESIUM_PATH)?
+        let pos = glb_read_f32s(file, 3u64)?
+        assert pos.len() == 9819u64
+        assert near(pos[0], 0.09342920035123825f32, 0.000001f32)
+        assert near(pos[1], 0.048714570701122284f32, 0.000001f32)
+        assert near(pos[2], 0.9735749959945679f32, 0.000001f32)
+        let last = 3272u64 * 3u64
+        assert near(pos[last], -0.13100001215934753f32, 0.000001f32)
+        assert near(pos[last + 1u64], 0.03039555996656418f32, 0.000001f32)
+        assert near(pos[last + 2u64], 1.437059998512268f32, 0.000001f32)
+        let nrm = glb_read_f32s(file, 2u64)?
+        assert near(nrm[0], 0.9666681289672852f32, 0.000001f32)
+        assert near(nrm[1], 0.2427504062652588f32, 0.000001f32)
+        assert near(nrm[2], 0.08139491081237793f32, 0.000001f32)
+        let jnt = glb_read_u32s(file, 1u64)?
+        assert jnt.len() == 13092u64
+        assert jnt[0] == 0u32 && jnt[1] == 1u32 && jnt[2] == 2u32 && jnt[3] == 3u32
+        let wgt = glb_read_f32s(file, 5u64)?
+        assert near(wgt[0], 0.17160889506340027f32, 0.000001f32)
+        assert near(wgt[1], 0.6451614499092102f32, 0.000001f32)
+        assert near(wgt[2], 0.13225100934505463f32, 0.000001f32)
+        assert near(wgt[3], 0.05097858980298042f32, 0.000001f32)
+        let idx = glb_read_u32s(file, 0u64)?
+        assert idx.len() == 14016u64
+        assert idx[0] == 0u32 && idx[1] == 1u32 && idx[2] == 2u32
+        assert idx[3] == 3u32 && idx[4] == 2u32 && idx[5] == 1u32
+        assert idx[6] == 4u32 && idx[7] == 5u32 && idx[8] == 6u32
+        let idx16 = glb_read_u16s(file, 0u64)?
+        assert idx16.len() == 14016u64
+        assert idx16[8] == 6u16
+        let tex = glb_read_f32s(file, 4u64)?
+        assert near(tex[0], 0.2736569941043854f32, 0.000001f32)
+        assert near(tex[1], 0.8036180138587952f32, 0.000001f32)
+        let ibm = glb_read_f32s(file, 82u64)?
+        assert ibm.len() == 304u64
+        assert near(ibm[0], 0.9971418380737305f32, 0.000001f32)
+        assert near(ibm[2], 0.07555299252271652f32, 0.000001f32)
+        assert near(ibm[12], 0.05130045861005783f32, 0.000001f32)
+        assert near(ibm[13], -0.0049998159520328045f32, 0.000001f32)
+        assert near(ibm[14], -0.6770592331886292f32, 0.000001f32)
+        assert near(ibm[15], 1.0f32, 0.000001f32)
+        let times = glb_read_f32s(file, 6u64)?
+        assert times.len() == 48u64
+        assert near(times[0], 0.04166661947965622f32, 0.000001f32)
+        assert near(times[1], 0.08333330601453781f32, 0.000001f32)
+        assert near(times[47], 2.0f32, 0.000001f32)
+        let vals = glb_read_f32s(file, 7u64)?
+        assert near(vals[1], -0.02000010944902897f32, 0.000001f32)
+        assert near(vals[2], 0.6439971327781677f32, 0.000001f32)
+        assert near(vals[5], 0.6540120840072632f32, 0.000001f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real asset: model loading and skinning vs independent reference
+// ---------------------------------------------------------------------------
+
+test "glb: CesiumMan model loads and skinning matches the independent reference" {
+    provide { std.sys.SystemFs } {
+        let model = glb_load_model_file(CESIUM_PATH)?
+        assert model.nodes.len() == 22u64
+        assert model.scene_roots.len() == 1u64
+        assert model.skin_joints.len() == 19u64
+        assert model.skin_ibms.len() == 19u64
+        assert model.animation.channels.len() == 57u64
+        assert near(model.animation.duration, 2.0f32, 0.0001f32)
+        assert model.mesh.vertex_count == 3273u64
+        assert model.mesh.triangle_count == 4672u64
+        assert model.mesh.indices.len() == 14016u64
+        assert model.mesh.joints.len() == 13092u64
+        assert model.mesh.weights.len() == 13092u64
+        // IBM[0] stored column-major: x_axis = first column.
+        let ibm0 = model.skin_ibms[0]
+        assert near(ibm0.x_axis.x, 0.9971418380737305f32, 0.000001f32)
+        assert near(ibm0.x_axis.z, 0.07555299252271652f32, 0.000001f32)
+        assert near(ibm0.w_axis.x, 0.05130045861005783f32, 0.000001f32)
+        assert near(ibm0.w_axis.z, -0.6770592331886292f32, 0.000001f32)
+        assert near(ibm0.w_axis.w, 1.0f32, 0.000001f32)
+        // Renormalized weights: sum ~ 1 for each vertex.
+        for i in 0..model.mesh.vertex_count {
+            let s = model.mesh.weights[i * 4u64] + model.mesh.weights[i * 4u64 + 1u64] + model.mesh.weights[i * 4u64 + 2u64] + model.mesh.weights[i * 4u64 + 3u64]
+            assert near(s, 1.0f32, 0.0001f32)
+        }
+        // Bind pose: finite positions conforming to the reference.
+        let bind = glb_bind_pose(model)?
+        assert bind.node_world.len() == 22u64
+        assert bind.joint_palette.len() == 19u64
+        let skinned_bind = glb_skin(model, bind)?
+        assert skinned_bind.vertex_count == 3273u64
+        assert skinned_bind.triangle_count == 4672u64
+        assert skinned_bind.indices.len() == 14016u64
+        for i in 0..skinned_bind.vertex_count {
+            assert skinned_bind.positions[i].is_finite()
+            assert skinned_bind.normals[i].is_finite()
+        }
+        assert near3(skinned_bind.positions[0], 0.04871460692537055f32, 0.9735749976739844f32, 0.09342922774919815f32, 0.0001f32)
+        assert near3(skinned_bind.positions[100], 0.08023072308995217f32, 1.1990401963281716f32, 0.06549999766619598f32, 0.0001f32)
+        assert near3(skinned_bind.positions[1000], -0.06915448392771166f32, 1.4233002401492627f32, -0.1310000476528949f32, 0.0001f32)
+        assert near3(skinned_bind.positions[3272], 0.03039557700015603f32, 1.4370603342851336f32, -0.1310000385987913f32, 0.0001f32)
+        // Animated pose at t = 1.0 s: finite, conforming, and different from the bind.
+        let pose1 = glb_pose_at(model, 1.0f32)?
+        let skinned1 = glb_skin(model, pose1)?
+        for i in 0..skinned1.vertex_count {
+            assert skinned1.positions[i].is_finite()
+        }
+        assert near3(skinned1.positions[0], 0.01972554304552423f32, 0.9293007213887654f32, 0.1081107296530556f32, 0.001f32)
+        assert near3(skinned1.positions[1000], -0.1468711837895521f32, 1.3915231378653794f32, -0.031988217403580974f32, 0.001f32)
+        assert near3(skinned1.positions[3272], -0.0511288584345104f32, 1.4123169586531683f32, -0.05436200085750496f32, 0.001f32)
+        let moved = 0.0f32
+        for i in 0..skinned1.vertex_count {
+            let d = skinned1.positions[i].sub(skinned_bind.positions[i]).length()
+            if d > moved { moved = d }
+        }
+        assert moved > 0.1f32
+        // Another sampling time (t = 0.5 s).
+        let pose05 = glb_pose_at(model, 0.5f32)?
+        let skinned05 = glb_skin(model, pose05)?
+        assert near3(skinned05.positions[0], 0.0165231754581978f32, 0.9621821335949237f32, 0.10445386059807049f32, 0.001f32)
+        // Unit skinned normals (sample).
+        for i in 0..64u64 {
+            assert near(skinned1.normals[i].length(), 1.0f32, 0.01f32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic accessors: real byteStride and normalized integers
+// ---------------------------------------------------------------------------
+
+fn strided_json() -> str {
+    "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":48}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":16},{\"buffer\":0,\"byteOffset\":32,\"byteLength\":4},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4},{\"buffer\":0,\"byteOffset\":40,\"byteLength\":8}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":4,\"type\":\"SCALAR\",\"normalized\":true},{\"bufferView\":2,\"componentType\":5123,\"count\":2,\"type\":\"SCALAR\",\"normalized\":true},{\"bufferView\":3,\"componentType\":5121,\"count\":2,\"type\":\"VEC4\"}]}"
+}
+
+fn strided_bin() -> Vec<u8> {
+    let w = Vec.new<u8>()
+    // bv0: 2 VEC3 f32 elements with byteStride 16 (12 useful + 4 gap).
+    push_f32(mut w, 1.0f32)
+    push_f32(mut w, 2.0f32)
+    push_f32(mut w, 3.0f32)
+    push_f32(mut w, 99.0f32)
+    push_f32(mut w, 4.0f32)
+    push_f32(mut w, 5.0f32)
+    push_f32(mut w, 6.0f32)
+    push_f32(mut w, 88.0f32)
+    // bv1: normalized u8 [255, 128, 0, 64].
+    w.push(255u8)
+    w.push(128u8)
+    w.push(0u8)
+    w.push(64u8)
+    // bv2: normalized u16 LE [65535, 32768].
+    w.push_u16_le(65535u16)
+    w.push_u16_le(32768u16)
+    // bv3 : u8 VEC4 x2 = [1..8].
+    for i in 1..9u64 { w.push(i.to_u8()) }
+    w
+}
+
+test "glb: strided and normalized accessors read correctly" {
+    let file = glb_parse(build_glb(strided_json(), strided_bin()))?
+    let v0 = glb_accessor_view(file, 0u64)?
+    assert v0.byte_stride == 16u64
+    assert v0.element_size == 12u64
+    assert v0.data_offset == 0u64
+    let f0 = glb_read_f32s(file, 0u64)?
+    assert f0.len() == 6u64
+    assert near(f0[0], 1.0f32, 0.000001f32) && near(f0[1], 2.0f32, 0.000001f32) && near(f0[2], 3.0f32, 0.000001f32)
+    assert near(f0[3], 4.0f32, 0.000001f32) && near(f0[4], 5.0f32, 0.000001f32) && near(f0[5], 6.0f32, 0.000001f32)
+    // normalized u8 -> [0,1]: 128/255 and 64/255.
+    let f1 = glb_read_f32s(file, 1u64)?
+    assert near(f1[0], 1.0f32, 0.000001f32)
+    assert near(f1[1], 0.5019608f32, 0.00001f32)
+    assert near(f1[2], 0.0f32, 0.000001f32)
+    assert near(f1[3], 0.25098041f32, 0.00001f32)
+    // normalized u16: 32768/65535.
+    let f2 = glb_read_f32s(file, 2u64)?
+    assert near(f2[0], 1.0f32, 0.000001f32)
+    assert near(f2[1], 0.50000763f32, 0.00001f32)
+    // u8 VEC4 brut, lecteurs u8/u32/f32.
+    let u8s = glb_read_u8s(file, 3u64)?
+    assert u8s.len() == 8u64
+    assert u8s[0] == 1u8 && u8s[7] == 8u8
+    let u32s = glb_read_u32s(file, 3u64)?
+    assert u32s[0] == 1u32 && u32s[7] == 8u32
+    let f3 = glb_read_f32s(file, 3u64)?
+    assert near(f3[0], 1.0f32, 0.000001f32) && near(f3[7], 8.0f32, 0.000001f32)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic mini-rig: complete pipeline with hand-calculated values
+// ---------------------------------------------------------------------------
+
+test "glb: mini rig pipeline exact (bind, linear, step, clamps)" {
+    let file = glb_parse(build_glb(mini_json("LINEAR", 4u64, "rotation"), mini_bin()))?
+    let model = glb_load_model(file)?
+    assert model.nodes.len() == 2u64
+    assert model.mesh.vertex_count == 3u64
+    assert model.mesh.triangle_count == 1u64
+    assert model.skin_joints.len() == 1u64
+    assert model.animation.channels.len() == 1u64
+    assert near(model.animation.duration, 1.0f32, 0.000001f32)
+    // Bind pose: identity palette, unchanged vertices.
+    let bind = glb_bind_pose(model)?
+    let skinned_bind = glb_skin(model, bind)?
+    assert near3(skinned_bind.positions[0], 0.0f32, 0.0f32, 0.0f32, 0.000001f32)
+    assert near3(skinned_bind.positions[1], 1.0f32, 0.0f32, 0.0f32, 0.000001f32)
+    assert near3(skinned_bind.positions[2], 0.0f32, 1.0f32, 0.0f32, 0.000001f32)
+    assert near3(skinned_bind.normals[1], 0.0f32, 0.0f32, 1.0f32, 0.000001f32)
+    // t=0.5: slerp(identity, 90°Z, 0.5) = 45° around Z.
+    let pose = glb_pose_at(model, 0.5f32)?
+    let skinned = glb_skin(model, pose)?
+    let c = 0.70710678f32
+    assert near3(skinned.positions[1], c, c, 0.0f32, 0.0001f32)
+    assert near3(skinned.positions[2], -c, c, 0.0f32, 0.0001f32)
+    assert near3(skinned.normals[1], 0.0f32, 0.0f32, 1.0f32, 0.0001f32)
+    // t=0: clamp on the first key (identity).
+    let pose0 = glb_pose_at(model, 0.0f32)?
+    let skinned0 = glb_skin(model, pose0)?
+    assert near3(skinned0.positions[1], 1.0f32, 0.0f32, 0.0f32, 0.0001f32)
+    // t=2: clamp on the last key (90 deg Z): (1,0,0) -> (0,1,0).
+    let pose2 = glb_pose_at(model, 2.0f32)?
+    let skinned2 = glb_skin(model, pose2)?
+    assert near3(skinned2.positions[1], 0.0f32, 1.0f32, 0.0f32, 0.0001f32)
+    // STEP: t=0.5 keeps the previous key (identity).
+    let file_step = glb_parse(build_glb(mini_json("STEP", 4u64, "rotation"), mini_bin()))?
+    let model_step = glb_load_model(file_step)?
+    let pose_step = glb_pose_at(model_step, 0.5f32)?
+    let skinned_step = glb_skin(model_step, pose_step)?
+    assert near3(skinned_step.positions[1], 1.0f32, 0.0f32, 0.0f32, 0.0001f32)
+}
+
+// ---------------------------------------------------------------------------
+// Malformed containers: precise rejection, no out-of-bounds trap
+// ---------------------------------------------------------------------------
+
+test "glb: malformed containers are rejected with precise errors" {
+    // Valid reference.
+    let good = build_glb(minimal_json(), minimal_bin())
+    assert parse_error_code(good.clone()) == 0u64
+    let f = glb_parse(good)?
+    let vals = glb_read_f32s(f, 0u64)?
+    assert vals.len() == 3u64
+    assert near(vals[0], 1.0f32, 0.000001f32) && near(vals[2], 3.0f32, 0.000001f32)
+    // Magic invalide.
+    let bad_magic = build_glb(minimal_json(), minimal_bin())
+    bad_magic[0] = 0u8
+    assert parse_error_code(move bad_magic) == 1u64
+    // Unsupported version.
+    let bad_ver = build_glb(minimal_json(), minimal_bin())
+    bad_ver[4] = 3u8
+    assert parse_error_code(move bad_ver) == 2u64
+    // Declared length != real length.
+    let bad_len = build_glb(minimal_json(), minimal_bin())
+    bad_len[8] = 0xFFu8
+    assert parse_error_code(move bad_len) == 3u64
+    // Truncated header.
+    assert parse_error_code(zero_bin(8u64)) == 4u64
+    // Truncated JSON chunk (huge declared length).
+    let trunc = build_glb(minimal_json(), minimal_bin())
+    trunc[12] = 0xFFu8
+    trunc[13] = 0xFFu8
+    trunc[14] = 0xFFu8
+    trunc[15] = 0xFFu8
+    assert parse_error_code(move trunc) == 5u64
+    // First chunk not JSON (BIN type instead of JSON).
+    let wrong_chunk = build_glb(minimal_json(), minimal_bin())
+    wrong_chunk[16] = 0x42u8
+    wrong_chunk[17] = 0x49u8
+    wrong_chunk[18] = 0x4Eu8
+    wrong_chunk[19] = 0x00u8
+    assert parse_error_code(move wrong_chunk) == 6u64
+    // Missing BIN chunk (GLB with only the JSON chunk).
+    let jb = std.bytes.of_str(minimal_json())
+    let jlen = jb.len()
+    let jpad = (4u64 - jlen % 4u64) % 4u64
+    let total = 20u64 + jlen + jpad
+    let w2 = Vec.new<u8>()
+    w2.push_u32_le(GLB_MAGIC)
+    w2.push_u32_le(2u32)
+    w2.push_u32_le(total.to_u32())
+    w2.push_u32_le((jlen + jpad).to_u32())
+    w2.push_u32_le(GLB_CHUNK_JSON)
+    w2.push_bytes(jb)
+    for _ in 0..jpad { w2.push(0x20u8) }
+    assert parse_error_code(w2) == 8u64
+    // Malformed JSON.
+    assert parse_error_code(build_glb("not json{", minimal_bin())) == 9u64
+    // extensionsRequired refused.
+    let ext_json = "{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"buffers\":[{\"byteLength\":12}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}]}"
+    assert parse_error_code(build_glb(ext_json, minimal_bin())) == 13u64
+    // External buffer (uri) refused.
+    let uri_json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":12,\"uri\":\"data:application/octet-stream;base64,AAAA\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}]}"
+    assert parse_error_code(build_glb(uri_json, minimal_bin())) == 18u64
+    // buffer.byteLength greater than the BIN chunk.
+    let big_json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":999}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}]}"
+    assert parse_error_code(build_glb(big_json, minimal_bin())) == 19u64
+}
+
+// ---------------------------------------------------------------------------
+// Unsupported or out-of-bounds accessors: explicit refusals
+// ---------------------------------------------------------------------------
+
+fn acc_json(accessor: str) -> str {
+    "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":64}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":0,\"byteLength\":64,\"byteStride\":4}],\"accessors\":[${accessor}]}"
+}
+
+test "glb: unsupported or out-of-bounds accessors are refused" {
+    let bin64 = zero_bin(64u64)
+    // Sparse accessor refused.
+    let f_sparse = glb_parse(build_glb(acc_json("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":0}}}"), bin64))?
+    assert view_error_code(f_sparse, 0u64) == 16u64
+    // componentType 5124 (INT) unsupported.
+    let f_ct = glb_parse(build_glb(acc_json("{\"bufferView\":0,\"componentType\":5124,\"count\":3,\"type\":\"SCALAR\"}"), bin64))?
+    assert view_error_code(f_ct, 0u64) == 14u64
+    // MAT2 type unsupported.
+    let f_m2 = glb_parse(build_glb(acc_json("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"MAT2\"}"), bin64))?
+    assert view_error_code(f_m2, 0u64) == 15u64
+    // normalized on float: invalid.
+    let f_norm = glb_parse(build_glb(acc_json("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\",\"normalized\":true}"), bin64))?
+    assert view_error_code(f_norm, 0u64) == 11u64
+    // count hors bornes du bufferView (17*4 = 68 > 64).
+    let f_oob = glb_parse(build_glb(acc_json("{\"bufferView\":0,\"componentType\":5126,\"count\":17,\"type\":\"SCALAR\"}"), bin64))?
+    assert view_error_code(f_oob, 0u64) == 20u64
+    // bufferView manquant.
+    let f_nobv = glb_parse(build_glb(acc_json("{\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}"), bin64))?
+    assert view_error_code(f_nobv, 0u64) == 17u64
+    // byteStride (4) smaller than VEC2 f32 element size (8).
+    let f_stride = glb_parse(build_glb(acc_json("{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}"), bin64))?
+    assert view_error_code(f_stride, 0u64) == 11u64
+    // Accessor index out of range.
+    let f_ok = glb_parse(build_glb(minimal_json(), minimal_bin()))?
+    assert view_error_code(f_ok, 99u64) == 12u64
+}
+
+// ---------------------------------------------------------------------------
+// Unsupported model features: explicit refusals
+// ---------------------------------------------------------------------------
+
+test "glb: unsupported model features are refused clearly" {
+    // CUBICSPLINE interpolation refused.
+    assert load_error_code(build_glb(mini_json("CUBICSPLINE", 4u64, "rotation"), mini_bin())) == 21u64
+    // Chemin de canal inconnu.
+    assert load_error_code(build_glb(mini_json("LINEAR", 4u64, "weights"), mini_bin())) == 22u64
+    // Mode de primitive != TRIANGLES (4).
+    assert load_error_code(build_glb(mini_json("LINEAR", 1u64, "rotation"), mini_bin())) == 23u64
+    // Joint index out of bounds (5 >= 1 joint): BIN mutation.
+    let bad_joint_bin = mini_bin()
+    bad_joint_bin[72] = 5u8
+    assert load_error_code(build_glb(mini_json("LINEAR", 4u64, "rotation"), bad_joint_bin)) == 28u64
+    // Vertex index out of bounds (7 >= 3 vertices).
+    let bad_index_bin = mini_bin()
+    bad_index_bin[144] = 7u8
+    assert load_error_code(build_glb(mini_json("LINEAR", 4u64, "rotation"), bad_index_bin)) == 29u64
+    // No skin.
+    let no_skin = mini_json_full(
+        "{\"children\":[1]},{\"name\":\"joint\"}",
+        "",
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"mode\":4}",
+        "LINEAR",
+        "rotation",
+    )
+    assert load_error_code(build_glb(no_skin, mini_bin())) == 25u64
+    // Two primitives: refused (only one supported in this slice).
+    let two_prims = mini_json_full(
+        "{\"children\":[1]},{\"name\":\"joint\"}",
+        "{\"joints\":[1],\"inverseBindMatrices\":5}",
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"mode\":4},{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"mode\":4}",
+        "LINEAR",
+        "rotation",
+    )
+    assert load_error_code(build_glb(two_prims, mini_bin())) == 24u64
+    // Cycle in the node graph: detected at pose computation.
+    let cycle = mini_json_full(
+        "{\"children\":[1]},{\"children\":[0]}",
+        "{\"joints\":[1],\"inverseBindMatrices\":5}",
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"mode\":4}",
+        "LINEAR",
+        "rotation",
+    )
+    let f_cycle = glb_parse(build_glb(cycle, mini_bin()))?
+    let m_cycle = glb_load_model(f_cycle)?
+    assert pose_error_code(m_cycle, 0.0f32) == 30u64
+    // Node defined by `matrix` but animated: refused at animated pose.
+    let matrix_node = mini_json_full(
+        "{\"children\":[1]},{\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}",
+        "{\"joints\":[1],\"inverseBindMatrices\":5}",
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"mode\":4}",
+        "LINEAR",
+        "rotation",
+    )
+    let f_mx = glb_parse(build_glb(matrix_node, mini_bin()))?
+    let m_mx = glb_load_model(f_mx)?
+    assert pose_error_code(m_mx, 0.5f32) == 31u64
+    // Nonfinite sampling time (NaN).
+    let f_ok = glb_parse(build_glb(mini_json("LINEAR", 4u64, "rotation"), mini_bin()))?
+    let m_ok = glb_load_model(f_ok)?
+    assert pose_error_code(m_ok, std.f32.from_bits(0x7FC00000u32)) == 33u64
+}
+
+// ---------------------------------------------------------------------------
+// Descriptive error messages
+// ---------------------------------------------------------------------------
+
+test "glb: error messages are descriptive" {
+    assert glb_error_message(GlbError.BadMagic).len() > 0u64
+    assert glb_error_message(GlbError.AccessorOutOfBounds { index: 7u64 }).contains("7")
+    assert glb_error_message(GlbError.UnsupportedInterpolation { kind: "CUBICSPLINE" }).contains("CUBICSPLINE")
+}

@@ -1,0 +1,196 @@
+namespace sang.core.input
+
+// Tests for the native mouse API, headless injection and screen-to-XZ picking
+// for orthographic/isometric cameras.
+
+fn mouse_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn mouse_near3(v: math.Vec3, x: f32, y: f32, z: f32, eps: f32) -> bool {
+    mouse_near(v.x, x, eps) && mouse_near(v.y, y, eps) && mouse_near(v.z, z, eps)
+}
+
+// ---------------------------------------------------------------------------
+// Mouse state: processing raw HostEvents
+// ---------------------------------------------------------------------------
+
+test "mouse: initial state is outside with no buttons down" {
+    let s = mouse_state_init()
+    assert !s.inside
+    assert !s.left_down
+    assert !s.right_down
+    assert !s.middle_down
+    assert mouse_near(s.x, 0.0f32, 0.001f32)
+    assert mouse_near(s.y, 0.0f32, 0.001f32)
+}
+
+test "mouse: EV_MOVE updates cursor position and sets inside" {
+    let s0 = mouse_state_init()
+    let ev = mouse_event_move(320.0f32, 240.0f32, 1000u64)
+    let s1 = mouse_handle_event(s0, ev)
+    assert s1.inside
+    assert mouse_near(s1.x, 320.0f32, 0.01f32)
+    assert mouse_near(s1.y, 240.0f32, 0.01f32)
+    // Buttons unchanged.
+    assert !s1.left_down
+}
+
+test "mouse: EV_DOWN and EV_UP track button state" {
+    let s0 = mouse_state_init()
+    // Left down.
+    let ev_down = mouse_event_down(100.0f32, 50.0f32, .Left, 2000u64)
+    let s1 = mouse_handle_event(s0, ev_down)
+    assert s1.left_down
+    assert !s1.right_down
+    assert s1.inside
+    assert mouse_near(s1.x, 100.0f32, 0.01f32)
+    // Right down too.
+    let ev_down_r = mouse_event_down(100.0f32, 50.0f32, .Right, 3000u64)
+    let s2 = mouse_handle_event(s1, ev_down_r)
+    assert s2.left_down
+    assert s2.right_down
+    // Left up.
+    let ev_up = mouse_event_up(100.0f32, 50.0f32, .Left, 4000u64)
+    let s3 = mouse_handle_event(s2, ev_up)
+    assert !s3.left_down
+    assert s3.right_down
+}
+
+test "mouse: host-encoded button values decode correctly (not just roundtrip)" {
+    // Real host values: button << 16 (BUTTON_SHIFT=16, BUTTON_MASK=0x00030000).
+    // Right = 1 << 16 = 0x10000, Middle = 2 << 16 = 0x20000, Left = 0 (default).
+    let s0 = mouse_state_init()
+    // Right down with real host encoding.
+    let right_down = InputEvent {
+        kind: 4u32,
+        mods: 1u32 << 16u32,
+        a: 0,
+        b: 0,
+        t_ns: 0u64,
+    }
+    let s1 = mouse_handle_event(s0, right_down)
+    assert s1.right_down
+    assert !s1.left_down
+    assert !s1.middle_down
+    // Middle down with real host encoding.
+    let middle_down = InputEvent {
+        kind: 4u32,
+        mods: 2u32 << 16u32,
+        a: 0,
+        b: 0,
+        t_ns: 0u64,
+    }
+    let s2 = mouse_handle_event(s1, middle_down)
+    assert s2.right_down
+    assert s2.middle_down
+    // Left down with mods=0 (host default).
+    let left_down = InputEvent {
+        kind: 4u32,
+        mods: 0u32,
+        a: 0,
+        b: 0,
+        t_ns: 0u64,
+    }
+    let s3 = mouse_handle_event(s2, left_down)
+    assert s3.left_down
+    assert s3.right_down
+    assert s3.middle_down
+    // Also verify that 3 << 16 decodes as Left (host behavior).
+    let left_alt = InputEvent {
+        kind: 4u32,
+        mods: 3u32 << 16u32,
+        a: 0,
+        b: 0,
+        t_ns: 0u64,
+    }
+    let s4 = mouse_handle_event(mouse_state_init(), left_alt)
+    assert s4.left_down
+    assert !s4.right_down
+    assert !s4.middle_down
+}
+
+test "mouse: synthetic events use host-compatible button encoding" {
+    // Synthetic events must produce the same mods as the host.
+    let right_ev = mouse_event_down(0.0f32, 0.0f32, .Right, 0u64)
+    assert right_ev.mods == (1u32 << 16u32)
+    let middle_ev = mouse_event_down(0.0f32, 0.0f32, .Middle, 0u64)
+    assert middle_ev.mods == (2u32 << 16u32)
+    let left_ev = mouse_event_down(0.0f32, 0.0f32, .Left, 0u64)
+    assert left_ev.mods == 0u32
+}
+
+test "mouse: unrelated events leave state unchanged" {
+    let s0 = mouse_state_init()
+    let s1 = mouse_handle_event(s0, mouse_event_move(50.0f32, 60.0f32, 0u64))
+    // EV_KEY (kind=7) changes nothing.
+    let key_ev = InputEvent { kind: 7u32, mods: 0u32, a: 65, b: 0, t_ns: 0u64 }
+    let s2 = mouse_handle_event(s1, key_ev)
+    assert mouse_near(s2.x, s1.x, 0.001f32)
+    assert mouse_near(s2.y, s1.y, 0.001f32)
+    assert s2.inside == s1.inside
+}
+
+test "mouse: handle_events processes a slice" {
+    let events: Vec<InputEvent> = []
+    events.push(mouse_event_move(10.0f32, 20.0f32, 0u64))
+    events.push(mouse_event_down(10.0f32, 20.0f32, .Left, 1u64))
+    events.push(mouse_event_move(30.0f32, 40.0f32, 2u64))
+    let s = mouse_handle_events(mouse_state_init(), events.view_of(), 3u64)
+    assert s.inside
+    assert s.left_down
+    assert mouse_near(s.x, 30.0f32, 0.01f32)
+    assert mouse_near(s.y, 40.0f32, 0.01f32)
+}
+
+test "mouse: handle_events respects count (no stale replay beyond n)" {
+    // Simulate two polls of different sizes on the same buffer:
+    // poll 1 returns n=2 events, poll 2 returns n=1 event.
+    // The buffer keeps stale events beyond n — they must
+    // NOT be replayed.
+    let buf: Vec<InputEvent> = []
+    buf.push(mouse_event_move(10.0f32, 10.0f32, 0u64))
+    buf.push(mouse_event_down(10.0f32, 10.0f32, .Left, 1u64))
+    buf.push(mouse_event_move(99.0f32, 99.0f32, 2u64))  // stale if n=2
+    buf.push(mouse_event_down(99.0f32, 99.0f32, .Right, 3u64))  // stale if n=2
+
+    // Poll 1: n=2 → only the first 2 events are processed.
+    let s1 = mouse_handle_events(mouse_state_init(), buf.view_of(), 2u64)
+    assert s1.inside
+    assert s1.left_down
+    assert !s1.right_down
+    assert mouse_near(s1.x, 10.0f32, 0.01f32)
+
+    // Poll 2: n=1 → only the first event of the buffer is processed.
+    // (In practice the buffer would be rewritten by poll_window, but we verify
+    // that count is respected.)
+    let s2 = mouse_handle_events(mouse_state_init(), buf.view_of(), 1u64)
+    assert s2.inside
+    assert !s2.left_down
+    assert !s2.right_down
+    assert mouse_near(s2.x, 10.0f32, 0.01f32)
+
+    // Poll 3: n=0 → no event processed.
+    let s3 = mouse_handle_events(mouse_state_init(), buf.view_of(), 0u64)
+    assert !s3.inside
+}
+
+test "mouse: synthetic events roundtrip through fixed-point host x16 encoding" {
+    // The host encodes points in 1/16 of a point: max precision 0.03125 pt.
+    let ev = mouse_event_move(123.456f32, 789.012f32, 0u64)
+    let s = mouse_handle_event(mouse_state_init(), ev)
+    assert mouse_near(s.x, 123.456f32, 0.032f32)
+    assert mouse_near(s.y, 789.012f32, 0.032f32)
+}
+
+test "mouse: raw host x16 coordinates decoded to logical points" {
+    // The Linux/macOS host sends x*16 in `a` and y*16 in `b`.
+    let ev = InputEvent { kind: 3u32, mods: 0u32, a: 320 * 16, b: 240 * 16, t_ns: 1u64 }
+    let s = mouse_handle_event(mouse_state_init(), ev)
+    assert s.inside
+    assert mouse_near(s.x, 320.0f32, 0.01f32)
+    assert mouse_near(s.y, 240.0f32, 0.01f32)
+    let down = InputEvent { kind: 4u32, mods: 1u32 << 16u32, a: 480 * 16, b: 300 * 16, t_ns: 2u64 }
+    let s2 = mouse_handle_event(s, down)
+    assert s2.right_down && !s2.left_down
+    assert mouse_near(s2.x, 480.0f32, 0.01f32)
+    assert mouse_near(s2.y, 300.0f32, 0.01f32)
+}

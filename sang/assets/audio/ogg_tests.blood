@@ -1,0 +1,130 @@
+/// Tests of the OGG Vorbis decoder (ogg.blood + ogg_vorbis.c): fixtures generated
+/// in assets/ogg/ (sine 440 Hz, one second, exact loop), typed errors,
+/// deterministic block decoding, automatic looping and loop seam
+/// verified on samples.
+namespace sang.assets.audio
+
+/// Fixture read from the Directive root then from the SANG workspace.
+priv fn ogt_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { OggError } {
+    let a = "vendor/sang/assets/ogg/${name}.ogg"
+    let ra: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(a)? }
+    match move ra {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            let b = "assets/ogg/${name}.ogg"
+            let rb: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(b)? }
+            match move rb {
+                .Ok(bytes2) => bytes2,
+                .Err(err) => fail .Io { message: std.text.show(err) },
+            }
+        },
+    }
+}
+
+test "ogg: 48 kHz stream, deterministic block decoding, duplicated mono, looping" {
+    provide { OggHost, std.sys.SystemFs } {
+        let bytes = ogt_fixture("tone-48k-stereo")?
+        let s = ogg_open(bytes.view_of())?
+        let total = s.total_frames
+        assert total > 47000u64 && total < 49000u64
+        assert s.channels == 2u64
+        let all: Vec<f32> = []
+        let done = 0u64
+        while done < total {
+            let want = std.num.min<u64>(4096u64, total - done)
+            let blk = ogg_stream_decode(mut s, want)?
+            assert blk.len() == want * 2u64
+            for v in blk { all.push(v) }
+            done += want
+        }
+        assert all.len() == total * 2u64
+        assert ogg_stream_loops(s) == 0u64
+        let extra = ogg_stream_decode(mut s, 4096u64)?
+        assert extra.len() == 8192u64
+        assert ogg_stream_loops(s) == 1u64
+        ogg_stream_close(mut s)
+        // determinism: two independent streams, same samples (bits)
+        let s2 = ogg_open(bytes.view_of())?
+        let blk2 = ogg_stream_decode(mut s2, 4096u64)?
+        ogg_stream_close(mut s2)
+        let i = 0u64
+        while i < 8192u64 {
+            assert all[i].to_bits() == blk2[i].to_bits()
+            i += 1u64
+        }
+        // mono: duplicated channels L == R
+        let mb = ogt_fixture("tone-48k-mono")?
+        let ms = ogg_open(mb.view_of())?
+        assert ms.channels == 1u64
+        let mblk = ogg_stream_decode(mut ms, 1024u64)?
+        ogg_stream_close(mut ms)
+        let j = 0u64
+        while j < 1024u64 {
+            assert mblk[j * 2u64].to_bits() == mblk[j * 2u64 + 1u64].to_bits()
+            j += 1u64
+        }
+    }
+}
+
+test "ogg: typed errors — invalid format, refused sample rate, empty stream" {
+    provide { OggHost, std.sys.SystemFs } {
+        let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+        let r1: Result<OggStream, OggError> = try { ogg_open(garbage.view_of())? }
+        let ok1 = false
+        match r1 {
+            .Ok(_) => {},
+            .Err(e) => { ok1 = ogg_error_code(e) == OGG_ERR_FORMAT },
+        }
+        assert ok1
+        let b44 = ogt_fixture("tone-44k-stereo")?
+        let r2: Result<OggStream, OggError> = try { ogg_open(b44.view_of())? }
+        let ok2 = false
+        match r2 {
+            .Ok(_) => {},
+            .Err(e) => {
+                ok2 = ogg_error_code(e) == OGG_ERR_RATE && std.text.contains(ogg_error_message(e), "44100")
+            },
+        }
+        assert ok2
+        let empty: Vec<u8> = []
+        let r3: Result<OggStream, OggError> = try { ogg_open(empty.view_of())? }
+        let ok3 = false
+        match r3 {
+            .Ok(_) => {},
+            .Err(e) => { ok3 = ogg_error_code(e) == OGG_ERR_EMPTY },
+        }
+        assert ok3
+    }
+}
+
+test "ogg: continuous loop seam on samples" {
+    provide { OggHost, std.sys.SystemFs } {
+        let bytes = ogt_fixture("tone-48k-stereo")?
+        let s = ogg_open(bytes.view_of())?
+        let total = s.total_frames
+        let all: Vec<f32> = []
+        let done = 0u64
+        let target = total * 2u64
+        while done < target {
+            let blk = ogg_stream_decode(mut s, 8192u64)?
+            if blk.len() == 0u64 { break }
+            for v in blk { all.push(v) }
+            done += blk.len() / 2u64
+        }
+        let loops = ogg_stream_loops(s)
+        ogg_stream_close(mut s)
+        assert loops >= 1u64
+        assert all.len() >= target * 2u64
+        // jump at the loop point (left channel) vs natural neighboring slew
+        let seam = total * 2u64
+        let d_seam = std.f32.abs(all[seam] - all[seam - 2u64])
+        let max_d = 0.0f32
+        let k = seam - 4000u64
+        while k < seam + 4000u64 {
+            let d = std.f32.abs(all[k] - all[k - 2u64])
+            if d > max_d { max_d = d }
+            k += 2u64
+        }
+        assert d_seam <= max_d * 3.0f32 + 0.01f32
+    }
+}

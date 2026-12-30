@@ -5,10 +5,13 @@ positions, normals and UVs, plus the tangent-space to world transform used
 when shading. Conventions follow glTF: OpenGL normal maps (+Y up in texture
 space) and a handedness sign in `w`.
 
-## Functions — `tangent.blood`
+## Functions — package `sang.assets.textures` (`tangent.blood`)
+
+Pure package `sang.assets.textures` (folder `sang/assets/textures/`, namespace `sang.assets.textures`, `caps: []`, deps `image` and `math`).
 
 | Item | Signature |
 |---|---|
+| `sanitize_file_tangents` | `(flat: [f32], normals: [math.Vec3]) -> Vec<math.Vec4> fails { GlbError }` — orthogonalizes, normalizes and sanitizes file TANGENT data (in `sang.assets.gltf`) |
 | `compute_mesh_tangents` | `(positions: [math.Vec3], normals: [math.Vec3], uvs: [math.Vec2], indices: [u32]) -> Vec<math.Vec4>` — per-vertex frame `xyz` + `w = +/-1` |
 | `tangent_fallback_for_normal` | `(n: math.Vec3) -> math.Vec4` — deterministic orthonormal frame for a vertex with no usable UV triangle; always finite, `w = +1` |
 | `tangent_bitangent` | `(n: math.Vec3, t: math.Vec4) -> math.Vec3` — world bitangent `cross(n, t) * w` |
@@ -90,7 +93,7 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
   (fallback frames keep it parallel to the vertices otherwise);
   unmapped models keep an empty stream.
 
-## Normal map textures — `tex_normal.blood`
+## Normal map textures — package `sang.assets.textures` (`tex_normal.blood`)
 
 A normal map stores directions, not light: it is sampled as **linear data,
 never sRGB**. The color path (`tex_image.blood`) keeps sRGB bytes and the
@@ -99,6 +102,8 @@ transfer at sampling; a normal map bypasses both.
 
 | Item | Signature |
 |---|---|
+| `TEX_MAX_DIM` | `u64 = 4096` — largest accepted image side (`sang.assets.textures`) |
+| `tex_packed_chain` | `(move img: GpuTexImage) -> Vec<u8>` — packed chain from a decoded image (`sang.assets.textures`) |
 | `gpu_tex_normal_chain` | `(move img: GpuTexImage) -> Vec<u8>` — complete packed chain, level 0 first |
 | `gpu_tex_normal_mip` | `(src: [u8], src_w: u64, src_h: u64) -> Result<Vec<u8>, u64>` — one level from its parent |
 | `normal_toksvig_roughness` | `(roughness: f32, filtered_len: f32) -> f32` — Toksvig roughness transfer |
@@ -195,15 +200,17 @@ transfer at sampling; a normal map bypasses both.
 - Wired in the model path only: `fs_main_tex` (direct) and `fs_gbuffer_tex`
   (HDR deferred G-buffer) of WGSL_SKIN_RENDER_TEX_FS — rigid, instanced and
   animated models alike. The merged R1 path and the cutout passes are
-  unchanged; the historical static load (glb_load_scene) stays pre-R6.
+  unchanged; the historical static load (glb_load_scene) stays pre-R6; the strict textured static loader `glb_load_scene_textured` / `glb_load_scene_file_textured` shares the same implementation (`glb_load_scene_impl(file, textured)`): real TEXCOORD_0, `rigged_material` parsing (baseColor + normal textures, other PBR maps refused), and a tangent stream when a `normalTexture` is present. Textured static scenes feed `gpu_model_build_static` (UVs, tangents and normal-texture keys packed) and bind through `glb_upload_material_textures` + `gpu_model_bind_textures`.
 - Deferred wet surfaces: `fs_gbuffer_tex` flags normal-mapped pixels that take the world-space materials in GB0.w (1 instead of 2/3, the free level of the RGB10A2 2-bit alpha); the extended lighting pass rebuilds the geometric normal from the depth derivatives for those pixels and `surface_apply` reads it for the puddle mask and the pool flattening, so a normal map can no longer break the wet ground (dry dots inside pools). Pixels without a map keep w = 2/3 and the bit-identical path.
 - `gpu_debug_read_normal_params(model_id)` reads the stored params back
   without GPU.
 
 ## Status
 
-Done: tangent math (`tangent.blood`), glTF reading on the rigged and
-legacy textured paths (`glb.blood`), the model-level tangent
+Done: tangent math (`tangent.blood`), glTF reading on the rigged,
+legacy and static textured paths (`glb.blood`), staged resource loading of
+base color and normal textures for static scenes and rigged groups
+(`resources.blood`), the model-level tangent
 stream (`gpu_skin.blood`), normal-map textures as linear data
 (`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
 `gpu_upload_normal_texture`), GPU tangent streaming, TBN sampling,
