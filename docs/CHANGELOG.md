@@ -289,6 +289,9 @@ not guarantee backward compatibility before 1.0.
 - A model id carries its slot on 16 bits. With 8 bits, ids collided beyond 255
   models.
 
+### Performance
+- Street resolves its actor model IDs when loading and borrows the scene, camera and model set during submission. Static instances share the same submission loop as the CLI.
+
 ## 0.1.0
 
 Initial public version of the SANG library, extracted from the
