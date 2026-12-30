@@ -155,7 +155,10 @@ The result includes:
 - the complete canonical `candidate`;
 - `changed` (canonical semantic difference), `canonicalized` (base bytes differ from their canonical form), `valid` and `written: false`;
 - `diff` with type `sang-scene-operations-v1` and the normalized operation
-  array (a **semantic diff**, not a line diff);
+  array (a **semantic diff**, not a line diff). `diff.before` and `diff.after`
+  count top-level `blocks`, `instances`, `lights` and `models` in the source
+  and candidate documents, without expanding prefabs or loading extra assets.
+  These are declaration counts, not draw calls or GPU costs;
 - scene and cinematic counts/findings. Findings include cause and remedy but
   omit repair operations, so checking never becomes an automatic fix.
 
