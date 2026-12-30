@@ -3,7 +3,7 @@
 ## Overview
 
 SANG is a library package (namespace sang, no entry point) in a Blood
-workspace of 49 members (workspace.blood): the sang library itself, the
+workspace of 50 members (workspace.blood): the sang library itself, the
 pure sang.collision static-geometry package (folder sang/collision/, caps [],
 dep math), the pure asset packages sang.assets.gltf, sang.assets.textures and
 sang.assets.audio (folders under sang/assets/), the pure core packages
@@ -16,7 +16,7 @@ FFI host package (folder sang/platform/audio/), the
 sang.move.controller movement-controller package (folder
 sang/move/controller/), the sang_physics rigid-body package (with its
 grid_sort dense-grid counting sort module) and its sang_physics/queries query
-package, the viewer, cli and editor (package sang_editor, folder editor/),
+package, the viewer, cli, editor (package sang_editor, folder editor/) and separate MCP server (package sang_mcp, folder mcp/),
 eighteen examples (minimal, physics, weapon_proof, debris_proof, corpse_proof,
 crowd, street, scale, normal_map, puddle_normal, water, resload, spatial,
 proofs, physics_queries, move_probe, grid_sort, tasks_probe), and the vendored
@@ -35,7 +35,8 @@ procedural, spatial), the audio host and decoder C sources and layers live
 under sang/platform/audio/ (sang.platform.audio),
 examples/ are runnable boards and benchmarks, viewer/ is the
 model viewer, cli/ is the scene command tool, editor/ is the visual scene
-editor program package (sang_editor), vendor/ holds the vendored
+editor program package (sang_editor), mcp/ is the separate stdio MCP scene
+server package (sang_mcp), vendor/ holds the vendored
 dependencies, scripts/ the build and verification entry points
 (scripts/blood wrapper, verify, benchmark), docs/ this document, the API
 reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
@@ -46,9 +47,12 @@ reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 +---------------------------+
 |  Game (your code)          |  main loop, game state, input mapping
 +---------------------------+
-|  Editor (editor/, pkg      |  visual scene editor v0: 3D viewport, object list,
-|  sang_editor)              |  inspector, ambient/light controls, thumbnail palette,
-|                            |  persistent scene notes, findings, message box, export
+|  Editor (editor/, pkg      |  visual scene editor v0: anthracite/red workspace bar (Scene active; future disabled), resizable panels, tool rail + object list, 3D viewport (anchor circle + projected XYZ gizmo), free edit camera,
+|  sang_editor)              |  camera separate from the scene camera, modal G/R/S tools, draggable inspector fields, inline color picker,
+|                            |  ambient/light controls, thumbnail palette, persistent scene notes, findings, message box, export, EV_TEXT (InputKind.Text) keyboard path for viewport shortcuts
++---------------------------+
+|  MCP server (mcp/,         |  separate stdio JSON-RPC agent boundary: rooted read/check, stateless SceneOp proposal,
+|  sang_mcp)                 |  explicit confirmed atomic apply, modern 2026-07-28 + legacy 2025-11-25, no editor panel/ACP
 +---------------------------+
 |  SANG library (sang/)      |  simulation, rendering, audio, tools
 |  -------------------------|
@@ -378,15 +382,20 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          44 members: sang, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/collision, sang/core/input, sang/core/io, sang/core/serialize, sang/core/tasks, sang/core/time, sang/move/controller, sang_physics, sang_physics/queries, viewer, cli, editor, examples/*, vendor/*
-sang/                    the library package (host adapters, engine demo state, rendering, audio, scene, assets)
-  package.blood          deps: image, math, sang.assets.audio (allow_ffi), sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.time, ui (allow_ffi); caps .Fs .Process
+workspace.blood          50 members: sang, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/serialize, sang/core/tasks, sang/core/time, sang/move/controller, sang/platform/audio, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
+sang/                    the library package (host adapters, engine demo state, rendering, scene, assets; audio moved to sang/audio and sang/platform/audio)
+  package.blood          deps: image, math, sang.assets.audio, sang.assets.gltf, sang.assets.textures, sang.collision, sang.core.input, sang.core.time, sang.platform.audio (allow_ffi), ui (allow_ffi); caps .Fs .Process
   *.blood                Blood sources and *_tests.blood siblings
-  *.c, *.h               FFI C sources and interface headers
+  *.c, *.h               GPU/gamepad FFI C sources and interface headers
 sang/assets/gltf/        pure glTF asset package (namespace sang.assets.gltf, caps [], deps math + sang.assets.textures; GlbMaterial colors math.Vec4)
 sang/assets/textures/    pure texture asset package (namespace sang.assets.textures, caps [], deps image + math)
-sang/assets/audio/       audio asset package (namespace sang.assets.audio, caps []; WAV, Ogg Vorbis, AudioClip; Ogg FFI and vendored libogg/libvorbis under vendor/)
+sang/assets/audio/       pure audio asset package (namespace sang.assets.audio, caps [], dep sang.core.platform_api; WAV, Ogg Vorbis wrapper, AudioClip)
+sang/audio/core/         pure audio core package (namespace sang.audio.core, caps [], deps sang.assets.audio + sang.core.platform_api; offline engine, mixer, real-time side, reverb)
+sang/audio/procedural/   pure procedural audio package (namespace sang.audio.procedural, caps [], deps sang.assets.audio + sang.audio.core; synthesis, loop wrap, WAV bytes)
+sang/audio/spatial/      pure spatial audio package (namespace sang.audio.spatial, caps [], deps sang.audio.core + sang.collision; occlusion and AudioOccluder)
+sang/platform/audio/     audio host FFI package (namespace sang.platform.audio, caps [], FFI sang_audio_*/sang_ogg_*: audio_host.c, audio_alsa.c, audio_device_wasapi.c, audio_device_none.c, audio_device.h, ogg_vorbis.c, temporary cpu_scope.c/.h, vendored libogg/libvorbis; layers AudioHostLive and OggHostLive)
 sang/collision/          pure static-geometry package (namespace sang.collision, caps [], dep math; collision.blood, solids.blood and tests)
+sang/core/platform_api/  pure host contracts package (namespace sang.core.platform_api, caps [], no deps; AudioHost and OggHost services)
 sang/core/time/          pure fixed clock and 60 Hz constants package (namespace sang.core.time, caps [], no deps)
 sang/core/serialize/     pure save envelope codec package (namespace sang.core.serialize, caps [], no deps)
 sang/core/io/            save file I/O package (namespace sang.core.io, caps [.Fs], dep sang.core.serialize)
@@ -404,6 +413,7 @@ examples/                minimal, physics, weapon_proof, debris_proof,
 viewer/                  demo executable (sang_viewer.main)
 cli/                     sang command-line application (sang_cli.main)
 editor/                  visual scene editor program (sang_editor.main)
+mcp/                     separate stdio MCP scene server (sang_mcp.main)
 vendor/                  vendored dependencies
   math/                  math types (Vec3, Mat4, ...)
   ui/                    window, 2D rendering, text (+ ui.* satellites)
