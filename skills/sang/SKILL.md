@@ -846,6 +846,10 @@ into a fresh directory. Start `sang-mcp --root out/street-mcp` and use
 `scene.scene` as the tool path. The source scene contains `..` asset segments;
 changing the server root does not make them valid.
 
+When Windows denies symbolic link creation, `blood test --release sang_mcp --skip-tag symlink`
+runs only the portable subset. Report the two excluded tests separately;
+CI also runs `blood test --release sang_mcp --tag symlink`.
+
 Use the workflow **read → check → propose → human review → apply**:
 
 - `scene.read` returns raw text and `base_hash`; `scene.check` returns shared
