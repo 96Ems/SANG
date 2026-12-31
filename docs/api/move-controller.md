@@ -10,8 +10,8 @@ rules: no wall run, no crouch, no combat, no stamina.
 - **Package**: `sang.move.controller` (workspace member
   `sang/move/controller/`).
 - **Dependencies**: `sang.collision` (only through `query_adapter.blood`) and
-  `math`; `sang_physics` only in `body_bridge.blood` (`sang_physics` never
-  depends on this package).
+  `math`. No physics dependency: coupling to `sang_physics` bodies lives in
+  the separate package `sang.move.bodies` ([move-bodies.md](move-bodies.md)).
 - **Caps**: `caps: []` — the controller uses no service, clock, file, GPU or
   FFI.
 - **Namespace**: Blood reserves `move` as a keyword, so source files declare
@@ -42,11 +42,9 @@ rules: no wall run, no crouch, no combat, no stamina.
   `max(move delta length, radius + MOVE_SKIN)`, then accept a walkable
   support whose rise is positive and at most `step_height`. Landing from
   above and walking off a platform are handled.
-- **Moving supports**: while grounded at step entry, the feet are carried by
-  `MoveInput.support_velocity * dt` (kinematic platform, elevator), then the
-  ground snap lands on the support's post-motion top. Leaving the support or
-  jumping keeps only the character's own `velocity`: the support's velocity is
-  not added to it.
+- **Carry**: `move_carry` sweeps a support's displacement against the other
+  solids (never the support itself), reports `blocked` and `crushed`, and never
+  teleports the character through a solid (see move-bodies.md).
 - **Bounded per-step work**: contact log is a fixed array of four entries;
   slide and depenetration iterations are bounded constants (6 each); the
   only heap use is the reusable query scratch owned by `MoveWorld`, bounded
@@ -142,7 +140,6 @@ Typed refusal: `.InvalidConfig`, `.InvalidInput`, `.InvalidState`,
 |---|---|---|
 | `wish_dir` | `math.Vec3.ZERO` | World-space wish direction; the XZ length is clamped to 1, Y is ignored |
 | `jump` | `false` | Jump request; applied only when grounded (level input, not edge-detected) |
-| `support_velocity` | `math.Vec3.ZERO` | Velocity of the support under the feet (m/s), carried only while grounded; zero is a no-op. Non-finite is refused with `InvalidInput` |
 
 ### `MoveState` (Copy struct)
 
@@ -205,57 +202,28 @@ Typed refusal: `.InvalidConfig`, `.InvalidInput`, `.InvalidState`,
    never re-enters a step corner). Contacts and flags are returned in
    `MoveStep`.
 
-## Physics bridge — `body_bridge.blood`
+## Carry — `move_carry`
 
-`body_bridge.blood` is the only file of this package that depends on
-`sang_physics`. `sang_physics` never depends on it. The caller owns the
-frame order:
+```
+move_carry(state: MoveState, support_velocity: math.Vec3, config: MoveConfig, mut world: MoveWorld, dt: f32) -> MoveCarry fails { MoveError }
+```
 
-1. `phys.step(dt)` (moves kinematic platforms and dynamic crates);
-2. `mw = move_world_with_bodies(base, phys, [ids])` — `base` is the static
-   `MoveWorld` (borrowed, not changed); each listed body becomes one solid box
-   at its current pose, index `base_count + k` for `ids[k]`;
-3. `step = move_step(state, input, config, mut mw, dt)` with
-   `input.support_velocity = move_support_velocity(phys, platform_id)`;
-4. `move_push_bodies(mut phys, base, [ids], step, input, config, PushConfig {})`.
+- `MoveCarry { state, blocked, crushed }` (Copy).
+- The displacement `support_velocity * dt` is swept with the same capsule
+  slide as walking, against `world`. `world` must not contain the support:
+  the support's own top would otherwise block its descent. Upward-facing
+  surfaces are the ground snap's job in the next `move_step`.
+- `blocked`: a wall or a ceiling stopped the carry. `state.position` is the
+  last valid sweep position, not the requested one.
+- `crushed`: a ceiling stopped a rising support, so no position keeps the
+  character on it. The state is left at the sweep stop (no teleport) and the
+  caller decides (eject, damage, let it fall). Do not call `move_step` as if
+  the ride succeeded.
+- Not grounded or zero velocity: the state is returned unchanged.
+- Non-finite `support_velocity` refused with `InvalidInput`.
 
-| Item | Signature / value | Meaning |
-|---|---|---|
-| `move_world_with_bodies` | `(base: MoveWorld, phys: sang_physics.World, bodies: [BodyId]) -> MoveWorld fails { PhysicsError }` | Copy of `base` plus one box per body (first collider's AABB at the current pose). Fails with `InvalidInput` when a body has no collider |
-| `move_body_aabb` | `(phys, body) -> Option<math.Aabb>` | World AABB from the collider's shape and current pose |
-| `move_support_velocity` | `(phys, body) -> math.Vec3` | Linear velocity of the body (zero when unknown) |
-| `move_push_bodies` | `(mut phys, base, bodies, step, input, config, cfg: PushConfig) -> () fails { PhysicsError }` | At most one impulse per step, for the first `Wall` contact on a listed body |
-| `PushConfig` | `character_mass = 80`, `max_push_mass = 80`, `max_impulse = 2` (kg, kg·m/s per step) | Push policy |
-
-Push rules:
-
-- Only `BodyKind.Dynamic` bodies with mass `<= max_push_mass` are pushed.
-  Heavier, static and kinematic bodies stay solid: the character is blocked
-  and the body does not move (tested with 500 kg and static crates).
-- Impulse magnitude `min(character_mass * speed_in, max_impulse)`, applied
-  opposite to the contact normal at the body's center. `speed_in` is the
-  wish direction's speed into the wall times `max_speed`, not the
-  post-contact velocity (the controller zeroes that against a wall).
-- The character's velocity is never changed by the crate: no recoil.
-
-Limits:
-
-- Crates are boxes of their AABB at the current pose: a rotated crate is
-  approximated by its bounds, and it is only as exact as that box.
-- `collider_world_aabb` lags the body by up to one sub-step after
-  `World.step`; use `move_body_aabb` (this is why the bridge computes it
-  from the pose).
-- The world is rebuilt per step (`base` cloned); cost grows with the number
-  of listed bodies and the base world, which is fine for a few crates and
-  platforms, not for crowds.
-- Riding: the carry happens only while grounded at step entry. A jump or a
-  walk-off keeps the character's own velocity; the support's velocity is not
-  added (a jump from a rising lift starts at the character's own
-  `jump_speed`; the lift's speed is not added).
-- Vertical following at ordinary speeds is also done by the ground snap
-  (`snap_distance` = 0.25 m per step). The carry is what keeps the character
-  on a support that moves more than `snap_distance` in one step (`> 15 m/s`
-  at 60 Hz), and it keeps the match exact without relying on the snap.
+`move_world_solid_count(w: MoveWorld) -> u64` gives the number of solids
+(used by `sang.move.bodies` to map solid indices back to bodies).
 
 ## Example and proof — `examples/move_probe`
 
@@ -289,7 +257,7 @@ independent executions produce byte-identical human and JSON reports.
 - Kinematic, capsule-only controller over a **static** world: solid boxes
   (axis-aligned or yaw-oriented) and one bilinear height field (Y heights);
   no arbitrary sloped solid boxes, no trimesh. Moving bodies enter the world
-  only through `body_bridge.blood`, as AABB boxes rebuilt by the caller each
+  only through `sang.move.bodies`, as AABB boxes rebuilt by the caller each
   step (see below).
 - Gravity is vertical Y only (custom strength sign/zero allowed); sideways
   or arbitrary-direction gravity is not supported.

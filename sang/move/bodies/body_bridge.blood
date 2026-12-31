@@ -1,28 +1,23 @@
-namespace sang.r#move.controller
+namespace sang.r#move.bodies
 
 // ============================================================================
-// body_bridge — couples the character controller to sang_physics bodies.
+// sang.move.bodies — couples the character controller to sang_physics bodies.
 //
-// The controller (controller.blood) only knows its static MoveWorld. This
-// package depends on sang_physics; sang_physics never depends on it. Each
-// step the caller:
-//   1. advances the physics world, then builds the character's world with
-//      move_world_with_bodies (the listed bodies become solid boxes at their
-//      current AABB, conservative for rotated shapes);
-//   2. calls move_step with support_velocity = move_support_velocity(...)
-//      so a character standing on a kinematic platform follows it;
-//   3. calls move_push_bodies so a dynamic crate the character walked into
-//      receives one bounded impulse.
+// Depends on sang.move.controller and sang_physics. Neither of them depends on
+// this package, so both stay usable alone. Each frame the caller:
+//   1. advances the physics world (kinematic platforms and crates move);
+//   2. carries a grounded character with its support: move_ride sweeps the
+//      support's displacement against the other bodies (not the support);
+//   3. advances the character with move_step against the world that holds
+//      every listed body (the support included, for the ground snap);
+//   4. applies move_push_bodies so a dynamic crate it walked into gets one
+//      bounded impulse.
 //
-// Push policy: a body is pushed only when it is dynamic and its mass is at
-// most PushConfig.max_push_mass. Heavier, static or kinematic bodies stay
-// solid and block the character without moving. The impulse per step is
-// min(character_mass * speed into the wall, max_impulse), applied once per
-// step to the first such wall contact, opposite to the contact normal. The
-// controller's own velocity is never changed by the crate (no recoil).
+// Solids are AABB boxes rebuilt from the bodies' current poses each frame.
 // ============================================================================
 
-/// Push policy for dynamic bodies that a character walks into.
+/// Push policy for dynamic bodies that a character walks into. All fields
+/// must be finite and >= 0, or move_push_bodies refuses with InvalidInput.
 @derive(Copy)
 pub struct PushConfig {
     /// Mass used to turn the character's speed into a push impulse (kg).
@@ -33,17 +28,23 @@ pub struct PushConfig {
     pub max_impulse: f32 = 2.0f32
 }
 
+priv fn push_config_valid(cfg: PushConfig) -> bool {
+    std.f32.is_finite(cfg.character_mass) && cfg.character_mass >= 0.0f32
+        && std.f32.is_finite(cfg.max_push_mass) && cfg.max_push_mass >= 0.0f32
+        && std.f32.is_finite(cfg.max_impulse) && cfg.max_impulse >= 0.0f32
+}
+
 /// Copy of base with one solid box per listed body, built from the body's
 /// world AABB at the current pose. The solid of bodies[k] has index
 /// base_count + k, where base_count is the number of solids in base. Fails
 /// with InvalidInput when a body has no collider.
-pub fn move_world_with_bodies(base: MoveWorld, phys: sang_physics.World, bodies: [sang_physics.BodyId]) -> MoveWorld fails { sang_physics.PhysicsError } {
+pub fn move_world_with_bodies(base: sang.r#move.controller.MoveWorld, phys: sang_physics.World, bodies: [sang_physics.BodyId]) -> sang.r#move.controller.MoveWorld fails { sang_physics.PhysicsError } {
     let w = base.clone()
     let k = 0u64
     while k < bodies.len() {
         match move_body_aabb(phys, bodies[k]) {
             .Some(b) => {
-                let _ = move_world_add_box(mut w, b.min.x, b.min.z, b.max.x, b.max.z, b.min.y, b.max.y)
+                let _ = sang.r#move.controller.move_world_add_box(mut w, b.min.x, b.min.z, b.max.x, b.max.z, b.min.y, b.max.y)
             },
             .None => fail .InvalidInput,
         }
@@ -68,10 +69,20 @@ pub fn move_body_aabb(phys: sang_physics.World, body: sang_physics.BodyId) -> Op
     }
 }
 
-/// Velocity of a body under the character's feet (a kinematic platform or a
-/// moving body). Zero for an unknown body. Pass it as MoveInput.support_velocity.
+/// Linear velocity of a body (a kinematic platform or moving body); zero for
+/// an unknown body.
 pub fn move_support_velocity(phys: sang_physics.World, body: sang_physics.BodyId) -> math.Vec3 {
     phys.body_linear_velocity(body) ?? math.Vec3.ZERO
+}
+
+/// Carries a grounded character with its support body for one step.
+/// others lists every listed solid except support: the sweep runs against
+/// them only, so the support never blocks its own carried motion. See
+/// sang.move.controller.move_carry for blocked and crushed.
+pub fn move_ride(state: sang.r#move.controller.MoveState, base: sang.r#move.controller.MoveWorld, phys: sang_physics.World, others: [sang_physics.BodyId], support: sang_physics.BodyId, config: sang.r#move.controller.MoveConfig, dt: f32) -> sang.r#move.controller.MoveCarry fails { sang_physics.PhysicsError, sang.r#move.controller.MoveError } {
+    let w = move_world_with_bodies(base, phys, others)?
+    let v = move_support_velocity(phys, support)
+    sang.r#move.controller.move_carry(state, v, config, mut w, dt)?
 }
 
 /// Applies at most one bounded impulse per step to a dynamic body the
@@ -80,9 +91,11 @@ pub fn move_support_velocity(phys: sang_physics.World, body: sang_physics.BodyId
 /// config the ones it was given. The speed into the wall comes from the wish
 /// (wish . normal * max_speed), not from the velocity: the controller zeroes
 /// the velocity against a wall, so a pressing character would otherwise
-/// never push after its first contact.
-pub fn move_push_bodies(mut phys: sang_physics.World, base: MoveWorld, bodies: [sang_physics.BodyId], step: MoveStep, input: MoveInput, config: MoveConfig, cfg: PushConfig) -> () fails { sang_physics.PhysicsError } {
-    let base_count = sang.collision.solids_count(base.world)
+/// never push after its first contact. Fails with InvalidInput when cfg has
+/// a non-finite or negative field.
+pub fn move_push_bodies(mut phys: sang_physics.World, base: sang.r#move.controller.MoveWorld, bodies: [sang_physics.BodyId], step: sang.r#move.controller.MoveStep, input: sang.r#move.controller.MoveInput, config: sang.r#move.controller.MoveConfig, cfg: PushConfig) -> () fails { sang_physics.PhysicsError } {
+    if !push_config_valid(cfg) { fail .InvalidInput }
+    let base_count = sang.r#move.controller.move_world_solid_count(base)
     let count = step.contact_count.to_u64()
     // Planar wish, clamped to unit length like the controller does.
     let wl = math.Vec3.new(input.wish_dir.x, 0.0f32, input.wish_dir.z)
@@ -92,7 +105,7 @@ pub fn move_push_bodies(mut phys: sang_physics.World, base: MoveWorld, bodies: [
     let done = false
     while i < count && !done {
         let c = step.contacts[i]
-        if c.kind == MoveContactKind.Wall && c.index >= base_count && c.index - base_count < bodies.len() {
+        if c.kind == sang.r#move.controller.MoveContactKind.Wall && c.index >= base_count && c.index - base_count < bodies.len() {
             // normal points from the crate toward the character: pressing
             // into the crate means wish . normal < 0.
             let into = wish.x * c.normal.x + wish.z * c.normal.z

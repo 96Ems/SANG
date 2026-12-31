@@ -6,8 +6,8 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
-- `sang.move.controller`: `MoveInput.support_velocity` carries a grounded character with a kinematic platform or elevator; `body_bridge.blood` (`move_world_with_bodies`, `move_body_aabb`, `move_support_velocity`, `move_push_bodies`, `PushConfig`) couples the controller to `sang_physics` so a character pushes light dynamic crates with a bounded impulse, and heavy or static bodies block it (11 tests in `body_bridge_tests.blood`).
-
+- `sang.move.controller`: `move_carry` sweeps a grounded character's support displacement against the other solids, reporting `blocked` (wall or ceiling) and `crushed` (ceiling over a rising support) without teleporting; `move_world_solid_count`.
+- New optional package `sang.move.bodies` (`sang/move/bodies/`, namespace `sang.r#move.bodies`, deps math, `sang.move.controller`, `sang_physics`): `move_ride`, `move_world_with_bodies`, `move_body_aabb`, `move_support_velocity`, `move_push_bodies`, `PushConfig` (validated: non-finite or negative fields refused with `InvalidInput`). 15 tests; `examples/move_probe` calls it.
 ### Fixed
 - Windows MCP symlink tests (`windows.yml`, step "Test MCP links"): Blood 0.0.26 cannot create a symbolic link on Windows (`std.os.symlink` fails `ENOSYS`; the earlier error 1314 hypothesis was wrong), so both `symlink`-tagged tests failed at setup. The Windows job now creates the link fixture with PowerShell (`New-Item -ItemType SymbolicLink`) and passes it through `SANG_MCP_LINK_FIXTURE`. The tests read that fixture, fail if a link is missing (never skip), and report the failing call with its IoError kind. MCP confinement and the POSIX assertions are unchanged; the Windows test still requires the refusal of a link that leaves the root.
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.

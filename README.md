@@ -54,7 +54,7 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   capsule controller over solid boxes and height-field ramps — move-and-slide,
   custom gravity, jump, walkable slopes, stairs/platform step-up, landing,
   surfaces, air control, multi-DOF input, state hashes, riding kinematic
-  platforms and pushing light dynamic crates (`sang_physics` bridge). See
+  platforms and pushing light dynamic crates (`sang.move.bodies` package). See
   [Movement controller](#movement-controller).
 - **Visual physics** (`sang/physics/visual/debris.blood`,
   `sang/physics/visual/corpse.blood`, `sang/anim/ik/body_contact.blood`,
@@ -296,10 +296,12 @@ explicit `MoveState`, `MoveInput`, `MoveConfig`, a static `MoveWorld` and a
 fixed `dt`, and returns the next state with contacts and event flags. It
 handles walls and sliding, thin-wall anti-tunneling, custom gravity, jumps,
 slopes with a configurable limit, stairs/step-up, platforms, landing, ground
-snapping and air control; it has no genre rules. A `body_bridge` module
-connects it to `sang_physics`: a character rides a kinematic platform's
+snapping and air control; it has no genre rules. The optional `sang.move.bodies`
+package connects it to `sang_physics`: a character rides a kinematic platform's
 velocity and pushes a dynamic crate with a bounded impulse, while heavy or
-static bodies block it. Full reference:
+static bodies block it. Reference:
+[docs/api/move-controller.md](docs/api/move-controller.md) and
+[docs/api/move-bodies.md](docs/api/move-bodies.md).
 [docs/api/move-controller.md](docs/api/move-controller.md).
 
 ```blood
