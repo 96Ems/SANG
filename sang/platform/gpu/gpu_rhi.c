@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <time.h>
 // Window pre-pass hook contract (gpu_window.h in sang.platform.window). C
 // packages cannot include headers outside their directory, so the ABI is
@@ -333,6 +334,108 @@ static WGPUStringView text(const uint8_t *data, size_t size) {
 	return (WGPUStringView){ .data = (const char *)data, .length = size };
 }
 
+// wgpu-native returns a handle for an object it rejected, and reports the rejection
+// only through the device: the uncaptured-error callback, which an error scope
+// takes over. Every creation below therefore runs in two scopes, validation (outer)
+// and out of memory (inner). A rejected object is released and the creation gives
+// 0, which the renderer reports as a GPU error. The rejection text goes to stderr in
+// the format of the device's uncaptured errors (ui_wgpu.c on_error), and is kept for
+// sang_gpu_rejection_to.
+typedef struct { int done, failed; WGPUErrorType type; uint32_t len; char text[384]; } ScopeOutcome;
+enum { SCOPE_VALIDATION = 0, SCOPE_MEMORY = 1 };
+static ScopeOutcome scope_out[2]; // static: a late callback must not reach a dead stack frame
+static char rejection_text[512];
+static uint32_t rejection_len;
+
+static void on_scope_pop(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
+	(void)u2;
+	ScopeOutcome *o = (ScopeOutcome *)u1;
+	o->done = 1;
+	o->type = type;
+	o->failed = status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError;
+	o->len = 0u;
+	if (message.data && message.length) {
+		o->len = (uint32_t)(message.length < sizeof(o->text) - 1u ? message.length : sizeof(o->text) - 1u);
+		memcpy(o->text, message.data, o->len);
+	}
+	o->text[o->len] = 0;
+}
+
+static void scope_push(void) {
+	if (!g.device) return;
+	wgpuDevicePushErrorScope(g.device, WGPUErrorFilter_Validation);
+	wgpuDevicePushErrorScope(g.device, WGPUErrorFilter_OutOfMemory);
+}
+
+// Pops one scope. The callback runs on the calling thread during a non-blocking
+// poll; nothing here waits for the GPU.
+static void scope_pop(int slot) {
+	ScopeOutcome *o = &scope_out[slot];
+	o->done = 0;
+	o->failed = 0;
+	WGPUPopErrorScopeCallbackInfo info = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+	info.mode = WGPUCallbackMode_AllowProcessEvents;
+	info.callback = on_scope_pop;
+	info.userdata1 = o;
+	wgpuDevicePopErrorScope(g.device, info);
+	for (int spins = 0; !o->done && spins < 1000; spins++) wgpuDevicePoll(g.device, 0, NULL);
+}
+
+// Ends the scopes opened by scope_push: true when the device rejected the object
+// (or never said). Prints each rejection, keeps the first text.
+static int scope_rejected(void) {
+	if (!g.device) return 0;
+	rejection_len = 0u;
+	scope_pop(SCOPE_MEMORY);
+	scope_pop(SCOPE_VALIDATION);
+	int rejected = 0;
+	for (int s = SCOPE_VALIDATION; s <= SCOPE_MEMORY; s++) {
+		const ScopeOutcome *o = &scope_out[s];
+		if (!o->done) {
+			static const char unknown[] = "scope outcome unknown";
+			fprintf(stderr, "ui wgpu error: %s\n", unknown);
+			if (!rejection_len) { memcpy(rejection_text, unknown, sizeof(unknown) - 1u); rejection_len = sizeof(unknown) - 1u; }
+			rejected = 1;
+		} else if (o->failed) {
+			fprintf(stderr, "ui wgpu error (%d): %.*s\n", (int)o->type, (int)o->len, o->text);
+			if (!rejection_len || s == SCOPE_VALIDATION) {
+				memcpy(rejection_text, o->text, o->len);
+				rejection_len = o->len;
+			}
+			rejected = 1;
+		}
+	}
+	return rejected;
+}
+
+// Adds a creation made after scope_push, or releases it when the device rejected it.
+static uint32_t add_checked(uint32_t kind, void *object) {
+	if (scope_rejected()) {
+		if (object) {
+			Object rejected = { object, kind, 0u };
+			release_object(&rejected);
+		}
+		return 0u;
+	}
+	return add_object(kind, object);
+}
+
+// A request refused before any device call (a limit this code checks itself): the
+// same kind of text, on the same channel, as a device rejection.
+static void reject_local(const char *what) {
+	const size_t n = strlen(what) < sizeof(rejection_text) ? strlen(what) : sizeof(rejection_text);
+	memcpy(rejection_text, what, n);
+	rejection_len = (uint32_t)n;
+	fprintf(stderr, "ui wgpu error (argument): %.*s\n", (int)n, what);
+}
+
+// Copies the text of the last rejected creation into host array id (one byte per
+// item). 0 when the last checked creation was accepted.
+uint64_t sang_gpu_rejection_to(uint32_t id) {
+	if (!rejection_len) return 0u;
+	return sang_gpu_array_set(id, 1u, rejection_text, rejection_len);
+}
+
 uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) {
 	static const WGPUBufferUsage bits[] = {
 		WGPUBufferUsage_Uniform, WGPUBufferUsage_Storage, WGPUBufferUsage_Vertex, WGPUBufferUsage_Index,
@@ -343,7 +446,8 @@ uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) {
 	d.size = size;
 	d.usage = WGPUBufferUsage_CopyDst;
 	for (uint32_t i = 0u; i < sizeof(bits) / sizeof(bits[0]); i++) if (usage >> i & 1u) d.usage |= bits[i];
-	return add_object(K_BUFFER, wgpuDeviceCreateBuffer(g.device, &d));
+	scope_push();
+	return add_checked(K_BUFFER, wgpuDeviceCreateBuffer(g.device, &d));
 }
 
 uint32_t sang_gpu_texture(const TextureDesc *in) {
@@ -358,13 +462,16 @@ uint32_t sang_gpu_texture(const TextureDesc *in) {
 	d.size = (WGPUExtent3D){ in->width, in->height, in->layers };
 	d.mipLevelCount = in->levels;
 	d.format = format_of(in->format);
-	return add_object(K_TEXTURE, wgpuDeviceCreateTexture(g.device, &d));
+	scope_push();
+	return add_checked(K_TEXTURE, wgpuDeviceCreateTexture(g.device, &d));
 }
 
 // The whole texture.
 uint32_t sang_gpu_view(uint32_t texture) {
 	WGPUTexture t = (WGPUTexture)get(K_TEXTURE, texture);
-	return t ? add_object(K_VIEW, wgpuTextureCreateView(t, NULL)) : 0u;
+	if (!t) return 0u;
+	scope_push();
+	return add_checked(K_VIEW, wgpuTextureCreateView(t, NULL));
 }
 
 // One level of one layer.
@@ -377,7 +484,8 @@ uint32_t sang_gpu_level_view(uint32_t texture, uint32_t layer, uint32_t level) {
 	d.mipLevelCount = 1u;
 	d.baseArrayLayer = layer;
 	d.arrayLayerCount = 1u;
-	return add_object(K_VIEW, wgpuTextureCreateView(t, &d));
+	scope_push();
+	return add_checked(K_VIEW, wgpuTextureCreateView(t, &d));
 }
 
 uint32_t sang_gpu_sampler(const SamplerDesc *in) {
@@ -396,50 +504,8 @@ uint32_t sang_gpu_sampler(const SamplerDesc *in) {
 	d.lodMaxClamp = in->base_level_only ? 0.0f : 1000.0f;
 	d.maxAnisotropy = 1u;
 	if (in->compare) d.compare = WGPUCompareFunction_LessEqual;
-	return add_object(K_SAMPLER, wgpuDeviceCreateSampler(g.device, &d));
-}
-
-// wgpu-native returns a handle for a shader or pipeline it rejected, and reports
-// the rejection only through the device error stream. Each creation below runs in
-// a validation error scope: a rejected object is released and the creation gives
-// 0, which the renderer reports as a GPU error. Otherwise the frame is drawn with
-// a broken pipeline and the command reports success.
-typedef struct { int done, failed; } ScopeOutcome;
-static ScopeOutcome scope_outcome; // static: a late callback must not reach a dead stack frame
-
-static void on_scope_pop(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
-	(void)message; (void)u1; (void)u2;
-	scope_outcome.done = 1;
-	scope_outcome.failed = status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError;
-}
-
-static void scope_push(void) {
-	if (g.device) wgpuDevicePushErrorScope(g.device, WGPUErrorFilter_Validation);
-}
-
-// Ends the scope opened by scope_push: true when the device rejected the object.
-// Unknown outcome counts as rejected.
-static int scope_rejected(void) {
-	scope_outcome.done = 0;
-	scope_outcome.failed = 0;
-	WGPUPopErrorScopeCallbackInfo info = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
-	info.mode = WGPUCallbackMode_AllowProcessEvents;
-	info.callback = on_scope_pop;
-	wgpuDevicePopErrorScope(g.device, info);
-	for (int spins = 0; !scope_outcome.done && spins < 1000; spins++) wgpuDevicePoll(g.device, 1, NULL);
-	return !scope_outcome.done || scope_outcome.failed;
-}
-
-// Adds a creation made inside a scope_push, or releases it when the device rejected it.
-static uint32_t add_checked(uint32_t kind, void *object) {
-	if (scope_rejected()) {
-		if (object) {
-			Object rejected = { object, kind, 0u };
-			release_object(&rejected);
-		}
-		return 0u;
-	}
-	return add_object(kind, object);
+	scope_push();
+	return add_checked(K_SAMPLER, wgpuDeviceCreateSampler(g.device, &d));
 }
 
 uint32_t sang_gpu_shader(const uint8_t *source, size_t size) {
@@ -487,12 +553,17 @@ uint32_t sang_gpu_bind_layout(const uint32_t *entries, size_t count) {
 	WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 	d.entryCount = count;
 	d.entries = e;
-	return add_object(K_BIND_LAYOUT, wgpuDeviceCreateBindGroupLayout(g.device, &d));
+	scope_push();
+	return add_checked(K_BIND_LAYOUT, wgpuDeviceCreateBindGroupLayout(g.device, &d));
 }
 
 uint32_t sang_gpu_pipeline_layout(const uint32_t *layouts, size_t count) {
 	WGPUBindGroupLayout l[4];
-	if (!g.device || count > 4u) return 0u;
+	if (!g.device) return 0u;
+	if (count > 4u) {
+		reject_local("pipeline layout: more than 4 bind group layouts (the default device limit)");
+		return 0u;
+	}
 	for (uint32_t i = 0u; i < count; i++) {
 		l[i] = (WGPUBindGroupLayout)get(K_BIND_LAYOUT, layouts[i]);
 		if (!l[i]) return 0u;
@@ -500,7 +571,8 @@ uint32_t sang_gpu_pipeline_layout(const uint32_t *layouts, size_t count) {
 	WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
 	d.bindGroupLayoutCount = count;
 	d.bindGroupLayouts = count ? l : NULL;
-	return add_object(K_PIPELINE_LAYOUT, wgpuDeviceCreatePipelineLayout(g.device, &d));
+	scope_push();
+	return add_checked(K_PIPELINE_LAYOUT, wgpuDeviceCreatePipelineLayout(g.device, &d));
 }
 
 // Handle i goes to binding i. A buffer is bound whole.
@@ -521,7 +593,8 @@ uint32_t sang_gpu_bind_group(uint32_t layout, const uint32_t *handles, size_t co
 	d.layout = l;
 	d.entryCount = count;
 	d.entries = e;
-	return add_object(K_BIND_GROUP, wgpuDeviceCreateBindGroup(g.device, &d));
+	scope_push();
+	return add_checked(K_BIND_GROUP, wgpuDeviceCreateBindGroup(g.device, &d));
 }
 
 static WGPUBlendFactor blend_factor(uint32_t code) {
@@ -608,7 +681,8 @@ uint32_t sang_gpu_timestamps(uint32_t count) {
 	WGPUQuerySetDescriptor d = WGPU_QUERY_SET_DESCRIPTOR_INIT;
 	d.type = WGPUQueryType_Timestamp;
 	d.count = count;
-	return add_object(K_QUERY_SET, wgpuDeviceCreateQuerySet(g.device, &d));
+	scope_push();
+	return add_checked(K_QUERY_SET, wgpuDeviceCreateQuerySet(g.device, &d));
 }
 
 // ---- uploads -----------------------------------------------------------------
@@ -817,7 +891,13 @@ static WGPUBuffer readback_buffer(uint64_t size) {
 	WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
 	d.size = size;
 	d.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-	return wgpuDeviceCreateBuffer(g.device, &d);
+	scope_push();
+	WGPUBuffer b = wgpuDeviceCreateBuffer(g.device, &d);
+	if (scope_rejected()) {
+		if (b) wgpuBufferRelease(b);
+		return NULL;
+	}
+	return b;
 }
 
 // Submits the copy, waits for it and maps the buffer. Consumes the encoder.
@@ -952,6 +1032,7 @@ uint32_t sang_gpu_view(uint32_t texture) { (void)texture; return 0u; }
 uint32_t sang_gpu_level_view(uint32_t texture, uint32_t layer, uint32_t level) { (void)texture; (void)layer; (void)level; return 0u; }
 uint32_t sang_gpu_sampler(const SamplerDesc *in) { (void)in; return 0u; }
 uint32_t sang_gpu_shader(const uint8_t *source, size_t size) { (void)source; (void)size; return 0u; }
+uint64_t sang_gpu_rejection_to(uint32_t id) { (void)id; return 0u; }
 uint32_t sang_gpu_bind_layout(const uint32_t *entries, size_t count) { (void)entries; (void)count; return 0u; }
 uint32_t sang_gpu_pipeline_layout(const uint32_t *layouts, size_t count) { (void)layouts; (void)count; return 0u; }
 uint32_t sang_gpu_bind_group(uint32_t layout, const uint32_t *handles, size_t count) { (void)layout; (void)handles; (void)count; return 0u; }
