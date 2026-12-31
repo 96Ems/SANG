@@ -760,6 +760,9 @@ Build and launch the separate server with an explicit project root:
 env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
 ```
 
+For [Street](docs/api/mcp.md#try-street), export a standalone copy first:
+the source scene uses parent-relative model paths that MCP rejects.
+
 The agent workflow is **read → check → propose → human review → apply**.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects
@@ -782,6 +785,10 @@ On both systems: **Blood** 0.0.26 (pre-alpha), **wgpu-native** 29.0.1.1, and
   exact recipe used to build and test.
 
 ## Installation as a dependency
+
+Before `sang new`, run `sang doctor [sang-root] --json` to check that the
+scaffold package manifests and build wrapper are readable. This read-only
+check does not probe the compiler, drivers or GPU.
 
 SANG is a multi-package workspace: there is no `sang` package to depend on.
 Place a SANG checkout inside your project (`vendor/sang/`, a copy or a Git
@@ -841,6 +848,11 @@ allow_ffi: true }`. See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)
 for the complete executable walkthrough.
 
 ## Tests
+
+The [portable checks](.github/workflows/contracts.yml) run on pushes and
+pull requests to `main` on Linux and Windows. They exercise simulation,
+scenes and standalone physics without a GPU or external `/tmp` fixtures.
+Linux also runs the full MCP suite. GPU captures and packaging remain separate.
 
 ```sh
 ./scripts/blood test --release sang
@@ -960,7 +972,7 @@ sang_physics/  optional rigid-body package (sang_physics, 125 tests) + sang_phys
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
 editor/        visual scene editor executable (namespace sang_editor; 22 tests)
-mcp/           MCP stdio scene server (namespace sang_mcp; 14 tests)
+mcp/           MCP stdio scene server (namespace sang_mcp; 17 tests, two require symlinks)
 examples/      example programs and proofs (examples/README.md; minimal is the pure witness package with EngineState)
 docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)
