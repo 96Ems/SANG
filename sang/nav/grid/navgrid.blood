@@ -14,8 +14,12 @@ namespace sang.nav.grid
 // and the circle is not fully inside them. nav_find_path runs a deterministic
 // A* (8 directions, octile heuristic, no corner cutting) on a reused
 // NavScratch; an unreachable target yields the path to the reachable cell
-// nearest to the target (reached = false). navgrid_line_clear is a supercover
-// grid line of sight used for greedy string-pulling smoothing. flow_field_build
+// nearest to the target (reached = false). A* only uses an edge between two open
+// cells when the straight segment between their centers keeps the circle
+// clear of every collider and of the bounds (exact segment test, not only the
+// cells it crosses). navgrid_line_clear is the same test on any segment, used
+// for greedy string-pulling smoothing: every segment nav_find_path returns is
+// clear for the radius, or it is not smoothed. flow_field_build
 // computes one BFS distance field from a target, shared by any number of
 // agents through flow_step (O(8) reads, no allocation).
 // ============================================================================
@@ -45,6 +49,12 @@ pub struct NavGrid {
     pub h: u64
     pub radius: f32
     priv blocked: Vec<bool>
+    priv shapes: Vec<sang.collision.CollisionShape>
+    priv bounded: bool
+    priv bounds: sang.collision.CollisionAabb
+    priv near_start: Vec<u64>
+    priv near_ids: Vec<u64>
+    priv edge_ok: Vec<bool>
 }
 
 /// Result of nav_find_path: smoothed world waypoints from start to goal.
@@ -86,8 +96,121 @@ priv fn nav_cell_blocked(world: sang.collision.CollisionWorld, x: f32, z: f32, r
     false
 }
 
+/// Squared distance from (px, pz) to the segment (ax, az)-(bx, bz).
+priv fn nav_seg_point_d2(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+    let sx = bx - ax
+    let sz = bz - az
+    let l2 = sx * sx + sz * sz
+    let t = 0.0f32
+    if l2 > 0.0f32 {
+        t = ((px - ax) * sx + (pz - az) * sz) / l2
+    }
+    if t < 0.0f32 { t = 0.0f32 }
+    if t > 1.0f32 { t = 1.0f32 }
+    let ex = ax + sx * t - px
+    let ez = az + sz * t - pz
+    ex * ex + ez * ez
+}
+
+priv fn nav_orient(px: f32, pz: f32, qx: f32, qz: f32, rx: f32, rz: f32) -> f32 {
+    (qx - px) * (rz - pz) - (qz - pz) * (rx - px)
+}
+
+/// Squared distance between two segments: 0 when they cross, else the
+/// smallest distance from an endpoint of one to the other.
+priv fn nav_seg_seg_d2(ax: f32, az: f32, bx: f32, bz: f32, cx: f32, cz: f32, dx: f32, dz: f32) -> f32 {
+    let o1 = nav_orient(ax, az, bx, bz, cx, cz)
+    let o2 = nav_orient(ax, az, bx, bz, dx, dz)
+    let o3 = nav_orient(cx, cz, dx, dz, ax, az)
+    let o4 = nav_orient(cx, cz, dx, dz, bx, bz)
+    if o1 * o2 < 0.0f32 && o3 * o4 < 0.0f32 { return 0.0f32 }
+    let m = nav_seg_point_d2(cx, cz, ax, az, bx, bz)
+    let d = nav_seg_point_d2(dx, dz, ax, az, bx, bz)
+    if d < m { m = d }
+    let e = nav_seg_point_d2(ax, az, cx, cz, dx, dz)
+    if e < m { m = e }
+    let f = nav_seg_point_d2(bx, bz, cx, cz, dx, dz)
+    if f < m { m = f }
+    m
+}
+
+/// Squared distance from the segment to a box: 0 when an endpoint is inside
+/// or an edge is crossed, else the smallest distance to the four edges.
+priv fn nav_seg_box_d2(ax: f32, az: f32, bx: f32, bz: f32, box: sang.collision.CollisionAabb) -> f32 {
+    let x0 = if box.min_x < box.max_x { box.min_x } else { box.max_x }
+    let x1 = if box.min_x < box.max_x { box.max_x } else { box.min_x }
+    let z0 = if box.min_z < box.max_z { box.min_z } else { box.max_z }
+    let z1 = if box.min_z < box.max_z { box.max_z } else { box.min_z }
+    if ax >= x0 && ax <= x1 && az >= z0 && az <= z1 { return 0.0f32 }
+    if bx >= x0 && bx <= x1 && bz >= z0 && bz <= z1 { return 0.0f32 }
+    let m = nav_seg_seg_d2(ax, az, bx, bz, x0, z0, x1, z0)
+    let d = nav_seg_seg_d2(ax, az, bx, bz, x1, z0, x1, z1)
+    if d < m { m = d }
+    let e = nav_seg_seg_d2(ax, az, bx, bz, x1, z1, x0, z1)
+    if e < m { m = e }
+    let f = nav_seg_seg_d2(ax, az, bx, bz, x0, z1, x0, z0)
+    if f < m { m = f }
+    m
+}
+
+/// True when the segment comes within limit of the shape. A point is a
+/// segment with equal ends.
+priv fn nav_shape_within(shape: sang.collision.CollisionShape, ax: f32, az: f32, bx: f32, bz: f32, limit: f32) -> bool {
+    match shape {
+        .Circle { circle } => {
+            let lim = limit + circle.radius
+            nav_seg_point_d2(circle.x, circle.z, ax, az, bx, bz) < lim * lim
+        },
+        .Box { box } => nav_seg_box_d2(ax, az, bx, bz, box) < limit * limit,
+    }
+}
+
+/// True when a circle of the grid radius can follow the segment from a to b:
+/// it never comes within the radius of a collider and stays inside the
+/// bounds. Samples every quarter cell look at the 3x3 cells around them; a
+/// cell lists the shapes within half a diagonal plus the radius of its center,
+/// so every shape that can touch the segment is tested.
+priv fn nav_segment_clear(g: NavGrid, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
+    let r = g.radius
+    if g.bounded {
+        if !sang.collision.aabb_contains_circle(g.bounds, sang.collision.collision_circle(ax, az, r)) { return false }
+        if !sang.collision.aabb_contains_circle(g.bounds, sang.collision.collision_circle(bx, bz, r)) { return false }
+    }
+    let dx = bx - ax
+    let dz = bz - az
+    let len = std.f32.sqrt(dx * dx + dz * dz)
+    let n = (len / (g.cell * 0.25f32)).to_u64() + 1u64
+    let w = g.w.to_i64()
+    let h = g.h.to_i64()
+    let i = 0u64
+    while i <= n {
+        let t = i.to_f32() / n.to_f32()
+        let fx = std.f32.floor((ax + dx * t - g.origin_x) / g.cell).to_i64()
+        let fz = std.f32.floor((az + dz * t - g.origin_z) / g.cell).to_i64()
+        let cx0 = if fx < 0i64 { 0i64 } else { if fx >= w { w - 1i64 } else { fx } }
+        let cz0 = if fz < 0i64 { 0i64 } else { if fz >= h { h - 1i64 } else { fz } }
+        for oz in 0i64..3i64 {
+            for ox in 0i64..3i64 {
+                let nx = cx0 + ox - 1i64
+                let nz = cz0 + oz - 1i64
+                if nx >= 0i64 && nz >= 0i64 && nx < w && nz < h {
+                    let c = (nz * w + nx).to_u64()
+                    let j = g.near_start[c]
+                    while j < g.near_start[c + 1u64] {
+                        if nav_shape_within(g.shapes[g.near_ids[j]], ax, az, bx, bz, r) { return false }
+                        j += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Builds the grid from a CollisionWorld, read-only. cell <= 0 becomes 1.
-/// Build-time only: each cell queries the world broad-phase once.
+/// Build-time only: blocked cells come from one broad-phase query per cell;
+/// each open cell gets, per neighbor, the exact segment test as an edge.
 pub fn navgrid_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: f32, origin_z: f32, w: u64, h: u64, radius: f32) -> NavGrid {
     let c = if cell > 0.0f32 { cell } else { 1.0f32 }
     let blocked: Vec<bool> = []
@@ -98,7 +221,50 @@ pub fn navgrid_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: 
             blocked.push(nav_cell_blocked(world, x, z, radius))
         }
     }
-    NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked }
+    let shapes: Vec<sang.collision.CollisionShape> = []
+    let total = sang.collision.world_count(world)
+    for i in 0..total {
+        match sang.collision.world_collider(world, i) {
+            .Some(sh) => { shapes.push(sh) },
+            .None => {},
+        }
+    }
+    let half = c * NAV_SQRT2 * 0.5f32
+    let near_start: Vec<u64> = []
+    let near_ids: Vec<u64> = []
+    for cz in 0..h {
+        for cx in 0..w {
+            near_start.push(near_ids.len())
+            let x = origin_x + (cx.to_f32() + 0.5f32) * c
+            let z = origin_z + (cz.to_f32() + 0.5f32) * c
+            for j in 0..shapes.len() {
+                if nav_shape_within(shapes[j], x, z, x, z, half + radius + 0.0001f32) { near_ids.push(j) }
+            }
+        }
+    }
+    near_start.push(near_ids.len())
+    let edge_ok: Vec<bool> = []
+    for _ in 0..(w * h * 8u64) { edge_ok.push(false) }
+    let g = NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked, shapes: shapes, bounded: world.has_bounds, bounds: world.bounds, near_start: near_start, near_ids: near_ids, edge_ok: edge_ok }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for ci in 0..(w * h) {
+        if g.blocked[ci] { continue }
+        let cx = (ci % w).to_i64()
+        let cz = (ci / w).to_i64()
+        let a = navgrid_center(g, ci)
+        for k in 0..8u64 {
+            let d = NAV_DIRS[k]
+            let nx = cx + d.0
+            let nz = cz + d.1
+            if nx < 0i64 || nz < 0i64 || nx >= wi || nz >= hi { continue }
+            let ni = (nz * wi + nx).to_u64()
+            if g.blocked[ni] { continue }
+            let b = navgrid_center(g, ni)
+            if nav_segment_clear(g, a.0, a.1, b.0, b.1) { g.edge_ok[ci * 8u64 + k] = true }
+        }
+    }
+    g
 }
 
 /// Cell index of a world position, or None when outside the grid.
@@ -126,37 +292,13 @@ pub fn navgrid_blocked(g: NavGrid, i: u64) -> bool {
     g.blocked[i]
 }
 
-/// Supercover grid line of sight between two world positions: every cell the
-/// segment touches (including both cells at corner crossings) must be open.
-/// False when either end is outside the grid.
+/// True when a circle of the grid radius can move in a straight line from
+/// (ax, az) to (bx, bz): both ends inside the grid, and the segment clear of
+/// every collider and of the bounds (see nav_segment_clear).
 pub fn navgrid_line_clear(g: NavGrid, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
-    let .Some(a) = navgrid_index(g, ax, az) else { return false }
-    let .Some(b) = navgrid_index(g, bx, bz) else { return false }
-    let w = g.w.to_i64()
-    let x0 = (a % g.w).to_i64()
-    let z0 = (a / g.w).to_i64()
-    let x1 = (b % g.w).to_i64()
-    let z1 = (b / g.w).to_i64()
-    let dx = std.num.max(x1 - x0, x0 - x1)
-    let dz = std.num.max(z1 - z0, z0 - z1)
-    let sx = if x0 < x1 { 1i64 } else { -1i64 }
-    let sz = if z0 < z1 { 1i64 } else { -1i64 }
-    let err = dx - dz
-    let cx = x0
-    let cz = z0
-    let e = err
-    loop {
-        if navgrid_blocked(g, (cz * w + cx).to_u64()) { return false }
-        if cx == x1 && cz == z1 { return true }
-        let e2 = 2i64 * e
-        if e2 > -dz && e2 < dx {
-            // diagonal step: the line grazes the corner, check both sides
-            if navgrid_blocked(g, (cz * w + cx + sx).to_u64()) { return false }
-            if navgrid_blocked(g, ((cz + sz) * w + cx).to_u64()) { return false }
-        }
-        if e2 > -dz { e -= dz; cx += sx }
-        if e2 < dx { e += dx; cz += sz }
-    }
+    if navgrid_index(g, ax, az).is_none() { return false }
+    if navgrid_index(g, bx, bz).is_none() { return false }
+    nav_segment_clear(g, ax, az, bx, bz)
 }
 
 /// New scratch for a grid: all search buffers preallocated.
@@ -231,15 +373,14 @@ priv fn heap_pop(mut s: NavScratch) -> u64 {
 /// Neighbor k of cell ci (NAV_DIRS order), or None when out of grid, blocked,
 /// or a diagonal that would cut a blocked corner.
 priv fn nav_neighbor(g: NavGrid, ci: u64, k: u64) -> Option<u64> {
+    if !g.edge_ok[ci * 8u64 + k] { return .None }
     let w = g.w.to_i64()
     let cx = (ci % g.w).to_i64()
     let cz = (ci / g.w).to_i64()
     let d = NAV_DIRS[k]
     let nx = cx + d.0
     let nz = cz + d.1
-    if nx < 0i64 || nz < 0i64 || nx >= w || nz >= g.h.to_i64() { return .None }
     let ni = (nz * w + nx).to_u64()
-    if navgrid_blocked(g, ni) { return .None }
     if d.0 != 0i64 && d.1 != 0i64 {
         let ox = (cz * w + nx).to_u64()
         let oz = ((cz + d.1) * w + cx).to_u64()
@@ -341,31 +482,40 @@ pub fn nav_find_path(g: NavGrid, mut s: NavScratch, from_x: f32, from_z: f32, to
         rev.push(cur)
         cur = s.came[cur]
     }
-    let points: Vec<(f32, f32)> = []
+    let centers: Vec<(f32, f32)> = []
     let i = rev.len()
     while i > 0u64 {
         i -= 1u64
-        points.push(navgrid_center(g, rev[i]))
+        centers.push(navgrid_center(g, rev[i]))
     }
+    if centers.len() == 0u64 { return NavPath { points: [], reached: false } }
+    // The path starts where the caller stands. The first raw segment, from
+    // there to the first cell center, must be clear too, else there is no
+    // safe path from this position.
+    let first = centers[0u64]
+    if !navgrid_line_clear(g, from_x, from_z, first.0, first.1) {
+        return NavPath { points: [], reached: false }
+    }
+    let points: Vec<(f32, f32)> = []
+    points.push((from_x, from_z))
+    for c in centers { points.push(c) }
     let smooth: Vec<(f32, f32)> = []
-    if points.len() > 0u64 {
-        smooth.push(points[0u64])
-        let anchor = 0u64
-        while anchor + 1u64 < points.len() {
-            let far = anchor + 1u64
-            let k = points.len() - 1u64
-            while k > anchor + 1u64 {
-                let a = points[anchor]
-                let b = points[k]
-                if navgrid_line_clear(g, a.0, a.1, b.0, b.1) {
-                    far = k
-                    break
-                }
-                k -= 1u64
+    smooth.push(points[0u64])
+    let anchor = 0u64
+    while anchor + 1u64 < points.len() {
+        let far = anchor + 1u64
+        let k = points.len() - 1u64
+        while k > anchor + 1u64 {
+            let a = points[anchor]
+            let b = points[k]
+            if navgrid_line_clear(g, a.0, a.1, b.0, b.1) {
+                far = k
+                break
             }
-            smooth.push(points[far])
-            anchor = far
+            k -= 1u64
         }
+        smooth.push(points[far])
+        anchor = far
     }
     if found && smooth.len() > 0u64 {
         let last = smooth[smooth.len() - 1u64]
