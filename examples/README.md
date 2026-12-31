@@ -153,3 +153,15 @@ rasterizer rounding.
 The test models live in `assets/models/`; see
 [`assets/models/README.md`](../assets/models/README.md) for sources, licenses
 and SHA-256 hashes.
+
+## One District, 1,000 Worlds (headless preview)
+
+Build `./scripts/blood build --release proofs.main --offline -o out/proofs`
+and run `./out/proofs --district 42`. The bot enters from the west and
+walks to the intersection of the two secondary streets. JSON includes the
+decimal seed as a string, row-major target cell, tick count and one
+`WALK_INPUT_*` word per tick. `reached` requires a bit-identical final
+position when the inputs are replayed without pathfinding.
+
+Run `./scripts/blood test --release proofs --offline` to exercise seeds
+0 through 999 (36 layouts). This is a flat traversal proof, not a rendered city.

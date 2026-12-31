@@ -32,6 +32,24 @@ refuses a non-directory. A client configuration normally contains only:
 }
 ```
 
+### Try Street
+
+From the repository root, export into a fresh directory before launching
+the server. The original scene references `../../assets/models`; MCP rejects
+parent segments regardless of the configured root. The CLI copies the models
+and license files and rewrites the model paths in the copy.
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./out/sang scene export examples/street/street.scene out/street-mcp --json
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root out/street-mcp
+```
+
+Call `scene.read` and `scene.check` with `{"path":"scene.scene"}`.
+Expect `ok: true` in the check result. Use the returned `base_hash` for
+`scene.propose`; review the candidate before applying it. Edits affect
+only the exported copy. Choose a new directory to keep an earlier session.
+
 The transport is one newline-delimited JSON-RPC 2.0 message per line. Stdout
 is reserved for protocol messages; diagnostics go to stderr. Exit status is
 0 on clean stdin EOF, 1 on stdio failure and 2 on argument/root errors.
@@ -74,14 +92,21 @@ The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
 | `scene.apply` | base, batch and candidate assets | explicit atomic replace only | Re-read under a sidecar lock, reject stale/conflicting input, validate, write and verify |
 
 All tools return `content` with a text item containing serialized JSON and
-`structuredContent` with the same JSON value. Tool execution failures use
+`structuredContent` with the same JSON value. Both carry `schema_version: 1`
+independently of the MCP transport date and scene format. Successful calls
+include `command` (the tool name). Inspect `ok` on checks and `valid` on
+proposals; transport success does not establish scene validity. A tool error
+may include a human-readable `error.remedy`; branch on `error.kind`, not text.
+Tool execution failures use
 `isError: true` and:
 
 ```json
 {
+  "schema_version": 1,
   "error": {
     "kind": "stale_base",
-    "message": "actionable explanation"
+    "message": "actionable explanation",
+    "remedy": "Read the scene again, propose against the current base_hash and review the new candidate."
   }
 }
 ```
@@ -155,7 +180,10 @@ The result includes:
 - the complete canonical `candidate`;
 - `changed` (canonical semantic difference), `canonicalized` (base bytes differ from their canonical form), `valid` and `written: false`;
 - `diff` with type `sang-scene-operations-v1` and the normalized operation
-  array (a **semantic diff**, not a line diff);
+  array (a **semantic diff**, not a line diff). `diff.before` and `diff.after`
+  count top-level `blocks`, `instances`, `lights` and `models` in the source
+  and candidate documents, without expanding prefabs or loading extra assets.
+  These are declaration counts, not draw calls or GPU costs;
 - scene and cinematic counts/findings. Findings include cause and remedy but
   omit repair operations, so checking never becomes an automatic fix.
 
@@ -213,7 +241,13 @@ preserved and reported rather than overwritten.
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
 
-The 14 package tests cover modern discovery and metadata, legacy initialize,
+On Windows hosts without symbolic link creation rights (error 1314), run
+`blood test --release sang_mcp --skip-tag symlink` for the portable subset.
+This excludes two tests and is not a full pass. Run `blood test --release
+sang_mcp --tag symlink` on a capable host. Windows CI requires both steps;
+the unfiltered suite still runs both groups.
+
+The package tests cover modern discovery and metadata, legacy initialize,
 deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
 read/check with unchanged bytes and mtime, symlink/traversal refusal,
 asset path/symlink escape, stateless propose/apply across fresh servers, stale replay, confirmation,
