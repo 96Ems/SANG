@@ -859,9 +859,11 @@ into a fresh directory. Start `sang-mcp --root out/street-mcp` and use
 `scene.scene` as the tool path. The source scene contains `..` asset segments;
 changing the server root does not make them valid.
 
-When Windows denies symbolic link creation, `blood test --release sang_mcp --skip-tag symlink`
-runs only the portable subset. Report the two excluded tests separately;
-CI also runs `blood test --release sang_mcp --tag symlink`.
+Blood 0.0.26 cannot create symbolic links on Windows (`std.os.symlink` fails
+`ENOSYS`), so `blood test --release sang_mcp --skip-tag symlink` runs only the
+portable subset on Windows: report the two excluded tests separately. The
+Windows CI job creates the link fixture with PowerShell and sets
+`SANG_MCP_LINK_FIXTURE`, then runs `blood test --release sang_mcp --tag symlink`.
 
 Use the workflow **read → check → propose → human review → apply**:
 

@@ -140,6 +140,40 @@ fn mcp_test_mtime(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.stat(path)?.modified.ns
 }
 
+// Link fixtures. POSIX runs in a fresh temp dir and Blood creates the links. Blood 0.0.26 cannot
+// create one on Windows (std.os.symlink fails ENOSYS there), so the Windows CI step prepares the
+// fixture with New-Item -ItemType SymbolicLink and names its directory in SANG_MCP_LINK_FIXTURE.
+// A missing variable fails the test; it never skips it.
+fn mcp_test_with_link_base<T>(prefix: str, body: |str| -> T from { body } fails E) -> T needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    if std.os.target() is .Windows {
+        let dir = match std.sys.Env.var_non_empty("SANG_MCP_LINK_FIXTURE") {
+            .Some(value) => value,
+            .None => fail std.sys.io(std.sys.IoKind.NotFound, "SANG_MCP_LINK_FIXTURE (unset: the Windows workflow must prepare the MCP link fixture)"),
+        }
+        return body(dir)?
+    }
+    std.test.with_temp_dir(prefix, body)?
+}
+
+// Makes `link` point at `target` on POSIX, or checks that the Windows fixture holds a symbolic
+// link at `link`. Returns "" when the link is in place; otherwise the message names the call
+// and the IoError (kind and path), so a CI failure shows which step failed and why.
+fn mcp_test_link(target: str, link: str) -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        return try {
+            if std.sys.Fs.lstat(link)?.kind is .Symlink { "" } else { "${link} is not a symbolic link: the Windows fixture is missing or was not created as a link" }
+        } catch {
+            e => "std.sys.Fs.lstat(${link}) failed: ${std.text.show(e)}",
+        }
+    }
+    try {
+        std.sys.Fs.symlink(target, link)?
+        ""
+    } catch {
+        e => "std.sys.Fs.symlink(${target}, ${link}) failed: ${std.text.show(e)}",
+    }
+}
+
 test "mcp: SHA-256 and proposal handles are deterministic" {
     let abc = mcp_text_hash("abc")
     assert abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -285,7 +319,7 @@ test "mcp: rooted read and check preserve scene bytes and mtime" {
 @tag("symlink")
 test "mcp: refuse a scene symlink outside the root" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
-        std.test.with_temp_dir("sang-mcp-scene-link", { base =>
+        mcp_test_with_link_base("sang-mcp-scene-link", { base =>
             let root = std.path.join(base, "root")
             std.sys.Fs.make_dir_all(root)?
             let root = mcp_canonical_root(root)?
@@ -294,7 +328,7 @@ test "mcp: refuse a scene symlink outside the root" {
             let outside_bytes = std.bytes.of_str(MCP_TEST_CAMERA)
             std.sys.Fs.write_atomic(outside, outside_bytes.view_of())?
             let link = std.path.join(root, "escape.scene")
-            std.sys.Fs.symlink(outside, link)?
+            assert mcp_test_link(outside, link) == ""
             let (next, escaped) = mcp_test_handle(move server, mcp_test_call(4u64, "scene.read", mcp_test_path_arguments("escape.scene")))
             server = next
             assert mcp_test_tool_error_kind(escaped)? == "path_outside_root"
