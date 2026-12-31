@@ -97,6 +97,8 @@ texture, engine, audio-cost and the 15 resource/reload tests. All other
 library tests live in sibling `*_tests.blood` files; `docs/PACKAGES.md` and
 `docs/ARCHITECTURE.md` give the per-package counts.
 
+`sang.test_support.gpu_fault` (`sang/test_support/gpu_fault/`) is test-only GPU failure injection: the `GpuHost.Refuse` layer refuses the n-th call of one kind (`FAULT_ARRAY`, `FAULT_SEND`, `FAULT_TEXTURE`, `FAULT_BUFFER`, `FAULT_SHADER`) and forwards the rest. It is used by `sang.host_tests` and by the Street example tests; no production package names it. See `render-api.md`.
+
 The 10 vendor packages are `abi` (`vendor/abi/`), `image`,
 `math`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`,
 `ui.tokens` and `verify` (`vendor/verify/`). They are workspace members
