@@ -32,6 +32,24 @@ refuses a non-directory. A client configuration normally contains only:
 }
 ```
 
+### Try Street
+
+From the repository root, export into a fresh directory before launching
+the server. The original scene references `../../assets/models`; MCP rejects
+parent segments regardless of the configured root. The CLI copies the models
+and license files and rewrites the model paths in the copy.
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./out/sang scene export examples/street/street.scene out/street-mcp --json
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root out/street-mcp
+```
+
+Call `scene.read` and `scene.check` with `{"path":"scene.scene"}`.
+Expect `ok: true` in the check result. Use the returned `base_hash` for
+`scene.propose`; review the candidate before applying it. Edits affect
+only the exported copy. Choose a new directory to keep an earlier session.
+
 The transport is one newline-delimited JSON-RPC 2.0 message per line. Stdout
 is reserved for protocol messages; diagnostics go to stderr. Exit status is
 0 on clean stdin EOF, 1 on stdio failure and 2 on argument/root errors.
@@ -220,7 +238,13 @@ preserved and reported rather than overwritten.
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
 
-The 14 package tests cover modern discovery and metadata, legacy initialize,
+On Windows hosts without symbolic link creation rights (error 1314), run
+`blood test --release sang_mcp --skip-tag symlink` for the portable subset.
+This excludes two tests and is not a full pass. Run `blood test --release
+sang_mcp --tag symlink` on a capable host. Windows CI requires both steps;
+the unfiltered suite still runs both groups.
+
+The package tests cover modern discovery and metadata, legacy initialize,
 deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
 read/check with unchanged bytes and mtime, symlink/traversal refusal,
 asset path/symlink escape, stateless propose/apply across fresh servers, stale replay, confirmation,
