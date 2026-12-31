@@ -53,7 +53,8 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Movement controller** (package `sang.move.controller`): deterministic
   capsule controller over solid boxes and height-field ramps — move-and-slide,
   custom gravity, jump, walkable slopes, stairs/platform step-up, landing,
-  surfaces, air control, multi-DOF input and state hashes. See
+  surfaces, air control, multi-DOF input, state hashes, riding kinematic
+  platforms and pushing light dynamic crates (`sang.move.bodies` package). See
   [Movement controller](#movement-controller).
 - **Visual physics** (`sang/physics/visual/debris.blood`,
   `sang/physics/visual/corpse.blood`, `sang/anim/ik/body_contact.blood`,
@@ -296,7 +297,12 @@ explicit `MoveState`, `MoveInput`, `MoveConfig`, a static `MoveWorld` and a
 fixed `dt`, and returns the next state with contacts and event flags. It
 handles walls and sliding, thin-wall anti-tunneling, custom gravity, jumps,
 slopes with a configurable limit, stairs/step-up, platforms, landing, ground
-snapping and air control; it has no genre rules. Full reference:
+snapping and air control; it has no genre rules. The optional `sang.move.bodies`
+package connects it to `sang_physics`: a character rides a kinematic platform's
+velocity and pushes a dynamic crate with a bounded impulse, while heavy or
+static bodies block it. Reference:
+[docs/api/move-controller.md](docs/api/move-controller.md) and
+[docs/api/move-bodies.md](docs/api/move-bodies.md).
 [docs/api/move-controller.md](docs/api/move-controller.md).
 
 ```blood
@@ -943,7 +949,7 @@ Known limits:
 - Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.26 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
-- The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
+- The movement controller is kinematic and capsule-only (solid boxes and one bilinear height field). Moving bodies are AABB boxes rebuilt each step by the caller, so rotated crates are approximated by their bounds; there are no trimesh obstacles, no non-vertical gravity, and a jump drops the platform's velocity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
 - Filming (`sang.film`) captures only: the package declares `.Fs` and holds no
   GPU or audio device; the caller supplies rendered PNG bytes and offline
   audio blocks. WAV output is 48 kHz 16-bit stereo only and is collected in
