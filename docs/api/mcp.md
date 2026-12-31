@@ -255,6 +255,28 @@ preserved and reported rather than overwritten.
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
 
+Blood 0.0.26 cannot create a symbolic link on Windows: `std.os.symlink` fails
+with `ENOSYS` there, whatever the rights (this is not error 1314). The two
+`symlink` tests therefore read a fixture that the Windows CI job creates with
+PowerShell (`New-Item -ItemType SymbolicLink`) and names in
+`SANG_MCP_LINK_FIXTURE`. Each test fails when its link is missing; none is
+skipped. POSIX hosts create their own links in a temporary directory.
+On Windows, `blood test --release sang_mcp --skip-tag symlink` runs the portable
+subset only: it excludes two tests and is not a full pass. The symlink tests
+need the fixture from the "Prepare MCP symlink fixture" step of
+`.github/workflows/windows.yml`, which needs an elevated shell or Developer Mode.
+
+The package tests cover modern discovery and metadata, legacy initialize,
+deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
+read/check with unchanged bytes and mtime, symlink/traversal refusal,
+asset path/symlink escape, stateless propose/apply across fresh servers, stale replay, confirmation,
+batch mismatch, nested refusal, concurrent edits, invalid candidates, rate
+limiting, direct `SceneOp` equivalence, grouped undo/redo, format 1/2
+comments, format 1 propose/apply without format 2 cine requirements and deterministic `cine_eval_at`/`cine_state_same`. Real stdio smoke
+tests also exercise two separate processes and validate that every stdout
+line is JSON. `scripts/verify` now includes `sang_editor` and `sang_mcp`
+tests/lints, both release builds and a modern discover probe.
+
 ### Contract test
 
 `scripts/mcp_contracts.py` drives the real binaries over stdio. It needs no GPU
@@ -284,25 +306,3 @@ repository root (`asset_path_outside_root`).
 Finally it compares `tools/list` with the snapshot and validates every real tool
 result (success and error) against its `outputSchema`. After an intended
 contract change, rerun with `--update-snapshot`.
-
-Blood 0.0.26 cannot create a symbolic link on Windows: `std.os.symlink` fails
-with `ENOSYS` there, whatever the rights (this is not error 1314). The two
-`symlink` tests therefore read a fixture that the Windows CI job creates with
-PowerShell (`New-Item -ItemType SymbolicLink`) and names in
-`SANG_MCP_LINK_FIXTURE`. Each test fails when its link is missing; none is
-skipped. POSIX hosts create their own links in a temporary directory.
-On Windows, `blood test --release sang_mcp --skip-tag symlink` runs the portable
-subset only: it excludes two tests and is not a full pass. The symlink tests
-need the fixture from the "Prepare MCP symlink fixture" step of
-`.github/workflows/windows.yml`, which needs an elevated shell or Developer Mode.
-
-The package tests cover modern discovery and metadata, legacy initialize,
-deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
-read/check with unchanged bytes and mtime, symlink/traversal refusal,
-asset path/symlink escape, stateless propose/apply across fresh servers, stale replay, confirmation,
-batch mismatch, nested refusal, concurrent edits, invalid candidates, rate
-limiting, direct `SceneOp` equivalence, grouped undo/redo, format 1/2
-comments, format 1 propose/apply without format 2 cine requirements and deterministic `cine_eval_at`/`cine_state_same`. Real stdio smoke
-tests also exercise two separate processes and validate that every stdout
-line is JSON. `scripts/verify` now includes `sang_editor` and `sang_mcp`
-tests/lints, both release builds and a modern discover probe.
