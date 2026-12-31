@@ -204,8 +204,8 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   `sang.render`): pure percentile statistics moved from `sang/render/gpu_timing.blood`
   (3 tests); GPU timestamp queries remain in `sang.render`.
 - `sang.tools.bench_stats` (`sang/tools/bench_stats/`, `caps: []`, dep
-  `sang.tools.profiler_gpu`): benchmark summary, seeded bootstrap intervals and a
-  before/after verdict (9 tests). See [docs/api/bench-stats.md](docs/api/bench-stats.md).
+  `sang.tools.profiler_gpu`): benchmark summary, within-run block bootstrap (indicative)
+  and a between-run exact permutation verdict (13 tests). See [docs/api/bench-stats.md](docs/api/bench-stats.md).
 
 `sang.core.platform_api` declares the pure `CpuScope` service contract and
 `sang.platform.audio` provides the `CpuScopeLive` layer over the shared

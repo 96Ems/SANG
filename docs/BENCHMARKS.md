@@ -323,6 +323,8 @@ are within noise on this staging (single runs, about 0.6 ms noise).
 
 `examples/street --bench <out.json>` runs a deterministic 90 s camera path
 (cold pass, then hot pass) and writes a JSON report. Statistics are computed by
-`sang.tools.bench_stats` (see `docs/api/bench-stats.md`). The report separates
+`sang.tools.bench_stats` (see `docs/api/bench-stats.md`). A before/after verdict
+comes from several executions per side, alternated A B A B, through
+`scripts/bench_compare.py`; one execution never gives a verdict. The report separates
 simulated, rendered and presented frames, names its CPU phases, and sets
 `null` for anything not measured. It has no day phase: the scene is night only.

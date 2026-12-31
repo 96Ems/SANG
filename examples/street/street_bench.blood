@@ -15,19 +15,32 @@ namespace street
 
 const BENCH_TAU: f32 = 6.28318530f32
 const BENCH_PAN_PERIOD_S: f32 = 90.0f32
-const BENCH_PAN_AMPLITUDE_M: f32 = 1.2f32
+const BENCH_PAN_AMPLITUDE_M: f32 = 20.0f32
 const BENCH_LIFT_PERIOD_S: f32 = 45.0f32
 const BENCH_LIFT_AMPLITUDE_M: f32 = 0.25f32
-pub const STREET_BENCH_SEED_HEX: str = "0x5713E7"
+const BENCH_ZOOM_PERIOD_S: f32 = 60.0f32
+const BENCH_ZOOM_AMPLITUDE: f32 = 0.15f32
+/// Bootstrap resamples and seed of the within-run block intervals (indicative).
+const BENCH_BLOCK_RESAMPLES: u64 = 1000u64
+const BENCH_BLOCK_SEED: u64 = 1u64
 
-/// Offset of the benchmark camera at a fixed tick: a lateral pan (1.2 m over a
-/// 90 s cycle) and a vertical lift (0.25 m over 45 s). The same offset is added
-/// to eye and target, so the view direction stays fixed. Pure: same tick -> same bits.
+/// Offset of the benchmark camera at a fixed tick: a lateral pan across the
+/// street (20 m each way over a 90 s cycle, so the target goes from x = -21 to
+/// x = 19 on the 48 m scene) and a vertical lift (0.25 m over 45 s). The same
+/// offset is added to eye and target, so the view direction stays fixed.
+/// Pure: same tick -> same bits.
 pub fn street_bench_offset(tick: u64) -> math.Vec3 {
     let t = tick.to_f32() * sang.core.time.FIXED_DT
     let pan = BENCH_PAN_AMPLITUDE_M * (BENCH_TAU * t / BENCH_PAN_PERIOD_S).sin()
     let lift = BENCH_LIFT_AMPLITUDE_M * (BENCH_TAU * t / BENCH_LIFT_PERIOD_S).sin()
     math.Vec3.new(pan, lift, 0.0f32)
+}
+
+/// Orthographic zoom factor at a fixed tick: half_height varies by +-15 % over
+/// 60 s, so the visible set changes with the view size as well as the position.
+pub fn street_bench_zoom(tick: u64) -> f32 {
+    let t = tick.to_f32() * sang.core.time.FIXED_DT
+    1.0f32 + BENCH_ZOOM_AMPLITUDE * (BENCH_TAU * t / BENCH_ZOOM_PERIOD_S).sin()
 }
 
 /// Samples of one pass. simulated = ticks stepped, rendered = submission
@@ -55,23 +68,34 @@ fn bench_json_summary(mut j: str, key: str, s: [f32]) -> () {
         j.push("null")
         return
     }
-    j.push("{\"count\": ${sm.count}, \"min\": ${sm.min}, \"p50\": ${sm.p50}, \"p95\": ${sm.p95}, \"p99\": ${sm.p99}, \"max\": ${sm.max}, \"mean\": ${sm.mean}}")
+    j.push("{\"count\": ${sm.count}, \"rejected\": ${sm.rejected}, \"min\": ${sm.min}, \"p50\": ${sm.p50}, \"p95\": ${sm.p95}, \"p99\": ${sm.p99}, \"max\": ${sm.max}, \"mean\": ${sm.mean}}")
 }
 
 /// Raw samples as a JSON array, so a before/after comparison can be run on them
-/// with sang.tools.bench_stats.bench_compare. Empty series give null.
+/// by scripts/bench_compare.py. Empty series give null.
 fn bench_json_samples(mut j: str, key: str, s: [f32]) -> () {
     j.push("\"${key}\": ")
     if s.len() == 0u64 {
         j.push("null")
         return
     }
+    let fin = sang.tools.bench_stats.bench_finite(s)
+    if fin.len() == 0u64 {
+        j.push("null")
+        return
+    }
     j.push("[")
-    for i in 0..s.len() {
+    for i in 0..fin.len() {
         if i > 0u64 { j.push(", ") }
-        j.push("${s[i]}")
+        j.push("${fin[i]}")
     }
     j.push("]")
+}
+
+/// Within-run block interval of the p95, as JSON. Indicative: no verdict.
+fn bench_json_block(mut j: str, key: str, s: [f32]) -> () {
+    let bi = sang.tools.bench_stats.bench_block_ci(s, 95.0f32, BENCH_BLOCK_RESAMPLES, BENCH_BLOCK_SEED)
+    j.push("\"${key}\": {\"lo\": ${bi.lo}, \"hi\": ${bi.hi}, \"block\": ${bi.block}, \"resamples\": ${BENCH_BLOCK_RESAMPLES}, \"indicative\": true}")
 }
 
 fn bench_json_pass(mut j: str, pass: StreetBenchPass) -> () {
@@ -87,6 +111,8 @@ fn bench_json_pass(mut j: str, pass: StreetBenchPass) -> () {
     bench_json_summary(mut j, "draws", pass.draws.view_of())
     j.push(", ")
     bench_json_summary(mut j, "triangles", pass.triangles.view_of())
+    j.push(", ")
+    bench_json_block(mut j, "cpu_frame_p95_block_ci", pass.frame_ms.view_of())
     j.push(", \"samples\": {")
     bench_json_samples(mut j, "cpu_frame_ms", pass.frame_ms.view_of())
     j.push(", ")
@@ -123,7 +149,7 @@ fn bench_kernel() -> str needs { std.sys.Fs } {
 fn bench_run_pass(name: str, loaded: StreetLoaded, mut sh: ui.Window, opts: StreetOptions, ticks: u64, timing_on: bool) -> Result<StreetBenchPass, str> needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Clock } {
     let pass = StreetBenchPass {
         name: name.clone(),
-        simulated: ticks,
+        simulated: 0u64,
         rendered: 0u64,
         presented: 0u64,
         prepare_ms: Vec.with_capacity<f32>(ticks),
@@ -137,10 +163,14 @@ fn bench_run_pass(name: str, loaded: StreetLoaded, mut sh: ui.Window, opts: Stre
     let base_cam = loaded.plan.cameras[0u64].clone()
     let cam = base_cam.clone()
     for tick in 0..ticks {
+        pass.simulated += 1u64
         let state = street_state(tick)
         let off = street_bench_offset(tick)
         cam.eye = base_cam.eye.add(off)
         cam.target = base_cam.target.add(off)
+        cam.half_height = base_cam.half_height * street_bench_zoom(tick)
+        // The fog focus follows the moving target; the configured value is the start.
+        sang.render.gpu_env_set_fog_focus(cam.target)
         let t0 = std.sys.Clock.now()
         let res: Result<bool, str> = try {
             let sent = street_submit_frame_with(loaded, state, cam, opts.width, opts.height, opts.shadow_size)?
@@ -184,7 +214,7 @@ pub fn run_bench(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.core.ren
         .Err(e) => { let _ = print_line("street.bench status=load_failed reason=${e}"); return 4u8 },
     }
     defer street_free(loaded)
-    street_configure(loaded.plan.clone(), opts.shadow_size)
+    street_configure(loaded.plan, opts.shadow_size)
     let info = sang.render.gpu_timing_info()
     let timing_on = info.supported == 1u64
     if timing_on { sang.render.gpu_timing_set_enabled(true) }
@@ -203,7 +233,7 @@ pub fn run_bench(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.core.ren
     if err != 0u64 { let _ = print_line("street.bench status=failed gpu_error=${err}"); return 6u8 }
     let report: str = "{\n"
     report.push("  \"schema\": \"sang.street.bench/1\",\n")
-    report.push("  \"scenario\": {\"name\": \"street-camera-path\", \"seconds\": ${opts.bench_seconds}, \"fixed_hz\": 60, \"ticks\": ${ticks}, \"seed\": \"${STREET_BENCH_SEED_HEX}\", \"camera\": \"lateral pan 1.2 m over 90 s and lift 0.25 m over 45 s around the street camera\", \"phases\": {\"day\": null, \"night\": \"scene is always night\", \"rain\": \"constant strength 0.65, no dry phase\"}},\n")
+    report.push("  \"scenario\": {\"name\": \"street-camera-path\", \"seconds\": ${opts.bench_seconds}, \"fixed_hz\": 60, \"ticks_requested\": ${ticks}, \"fx_seed\": ${STREET_SEED}, \"camera\": \"orthographic target pans +-20 m over 90 s, lifts 0.25 m over 45 s, half_height +-15 % over 60 s\", \"phases\": {\"day\": null, \"night\": \"scene is always night\", \"rain\": \"constant strength 0.65, no dry phase\"}},\n")
     report.push("  \"settings\": {\"width\": ${opts.width}, \"height\": ${opts.height}, \"shadow_size\": ${opts.shadow_size}, \"sync_load\": ${opts.sync}, \"headless\": true, \"gpu_timing_enabled\": ${timing_on}, \"gpu_timing_period_ns\": ${info.period_ns}},\n")
     report.push("  \"machine\": {\"cpu_model\": \"${bench_cpu_model()}\", \"kernel\": \"${bench_kernel()}\", \"gpu_name\": null, \"gpu_driver\": null, \"note\": \"GPU name and driver are not exposed by the SANG API; record them from the host\"},\n")
     report.push("  \"passes\": {")
