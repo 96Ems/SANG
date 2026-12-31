@@ -88,3 +88,7 @@ pairs with scopes disabled vs enabled and prints
 
 Tests: `sang/platform/audio/cpu_scope_tests.blood` (disabled default, synthetic nearest-rank
 stats, audio-thread recording through the null-mode pump).
+
+## Pure GPU timing line
+
+`gpu_timing_total_line(samples)` formats a nonempty sample of GPU timestamps in nanoseconds (min, p50, p95, max, p99, sample count) with one sort; an empty sample returns an "unavailable" line.

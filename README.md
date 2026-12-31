@@ -204,6 +204,9 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/`, `caps: []`, test dep
   `sang.render`): pure percentile statistics moved from `sang/render/gpu_timing.blood`
   (3 tests); GPU timestamp queries remain in `sang.render`.
+- `sang.tools.bench_stats` (`sang/tools/bench_stats/`, `caps: []`, dep
+  `sang.tools.profiler_gpu`): benchmark summary, within-run block bootstrap (indicative)
+  and a between-run exact permutation verdict (13 tests). See [docs/api/bench-stats.md](docs/api/bench-stats.md).
 
 `sang.core.platform_api` declares the pure `CpuScope` service contract and
 `sang.platform.audio` provides the `CpuScopeLive` layer over the shared
@@ -642,7 +645,8 @@ Run it with:
 for SANG: asynchronous GLB loading, model materialization, blended skeletal
 poses, instances, dynamic lights, a directional shadow map, wet ground with
 puddles and reflections, light fog, bloom, rain sprites and view culling on
-the public API only.
+the public API only. `--bench <out.json>` runs a deterministic 90 s camera path
+(cold then hot pass) and writes a JSON report; the scene has no day or dry phase.
 
 ```sh
 ./scripts/blood build street.main --release -o out/street
@@ -778,7 +782,9 @@ For [Street](docs/api/mcp.md#try-street), export a standalone copy first:
 the source scene uses parent-relative model paths that MCP rejects.
 
 The agent workflow is **read → check → propose → human review → apply**.
-Tool payloads carry `schema_version`; successful calls identify the `command`.
+Every tool result, `isError` included, carries `schema_version`; each tool
+publishes an `outputSchema` that `scripts/mcp_contracts.py` checks against real
+results.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects
 stale bases and invalid candidates, writes atomically and verifies the result.
@@ -968,7 +974,7 @@ Known limits:
 ## Repository layout
 
 ```
-sang/          engine library packages (39 packages, no root package since V1.I)
+sang/          engine library packages (40 packages, no root package since V1.I)
   core/          base, input, io, platform_api, render_api, resources, serialize, tasks, time
   assets/        gltf, textures, audio
   audio/         core, procedural, spatial
