@@ -36,7 +36,7 @@ separately. These are movement tasks, not a game-development benchmark.
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
 | Courier (`proofs --courier`) | Replay a list of moves from (0,0). Collect at (3,-1), deliver to (9,0) within 12 turns. `N` decreases Z, `E` increases X; each move is one metre unless blocked. Try `proofs --courier E E E N`, read JSON, then append moves. Omit moves to restart. |
-| [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. |
+| [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. `proofs --districts 1000` runs the district gate: typed rejection causes, plan diversity, tick percentiles, JSON, exit 4 when the gate fails. |
 | [`move_probe`](move_probe/) | Movement controller probe: scripted capsule course (stairs, platform, ramp, wall, bypass, jump, rest) with proof chain, zero-penetration check, deterministic repetition; human and --json report, exit codes 0/4/2/1. |
 | [`grid_sort`](grid_sort/) | Dense grid counting sort proof: 30 000 seeded points sorted into a dense XZ grid, 2 000 seeded radius/nearest cases against a naive reference (0 deviations), two identical runs (same hash), rebuild/query timings over several passes; human report, `--json`, exit codes 0/4/2/1. |
 
@@ -111,6 +111,12 @@ Check/render it with the CLI:
 ./scripts/blood build sang_cli.main --release -o out/sang
 ./out/sang scene check examples/street/street.scene
 ./out/sang scene render examples/street/street.scene --out out/street-scene.png
+```
+
+Benchmark (headless, deterministic camera path; `--bench-seconds 2` for a short run):
+
+```sh
+env -u LD_LIBRARY_PATH ./out/street --bench out/street-bench.json
 ```
 
 ![Night street scene rendered by SANG](../docs/images/street.jpg)
