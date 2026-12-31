@@ -172,9 +172,9 @@ typedef struct {
 	uint32_t cull_back;
 	uint32_t depth;           // 0 none, 1 less + write, 2 greater, read only
 	uint32_t target_count;
-	uint32_t formats[3];
-	uint32_t blends[3];       // 4 bits each: color src, color dst, alpha src, alpha dst
-	uint32_t write_masks[3];  // 0 or 1
+	uint32_t formats[4];
+	uint32_t blends[4];       // 4 bits each: color src, color dst, alpha src, alpha dst
+	uint32_t write_masks[4];  // 0 or 1
 	uint32_t vertex_stride;
 	uint32_t attribute_count;
 	uint32_t attribute_formats[4];
@@ -308,7 +308,7 @@ static WGPUTextureFormat format_of(uint32_t code) {
 	static const WGPUTextureFormat formats[] = {
 		WGPUTextureFormat_Undefined, WGPUTextureFormat_RGBA8Unorm, WGPUTextureFormat_RGBA8UnormSrgb,
 		WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGBA32Float, WGPUTextureFormat_RGB10A2Unorm,
-		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float,
+		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float, WGPUTextureFormat_R8Unorm,
 	};
 	if (code & 0x80000000u) return (WGPUTextureFormat)(code & 0x7FFFFFFFu);
 	return code < sizeof(formats) / sizeof(formats[0]) ? formats[code] : WGPUTextureFormat_Undefined;
@@ -482,7 +482,7 @@ uint32_t sang_gpu_render_pipeline(const PipelineDesc *in, const uint8_t *vs, siz
 	};
 	WGPUPipelineLayout layout = (WGPUPipelineLayout)get(K_PIPELINE_LAYOUT, in->layout);
 	WGPUShaderModule shader = (WGPUShaderModule)get(K_SHADER, in->shader);
-	if (!g.device || !layout || !shader || in->target_count > 3u || in->attribute_count > 4u) return 0u;
+	if (!g.device || !layout || !shader || in->target_count > 4u || in->attribute_count > 4u) return 0u;
 	WGPUVertexAttribute attributes[4];
 	memset(attributes, 0, sizeof(attributes));
 	for (uint32_t i = 0u; i < in->attribute_count; i++) {
@@ -500,8 +500,8 @@ uint32_t sang_gpu_render_pipeline(const PipelineDesc *in, const uint8_t *vs, siz
 	depth.format = WGPUTextureFormat_Depth32Float;
 	depth.depthWriteEnabled = in->depth == 1u ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 	depth.depthCompare = in->depth == 1u ? WGPUCompareFunction_Less : WGPUCompareFunction_Greater;
-	WGPUBlendState blends[3];
-	WGPUColorTargetState targets[3];
+	WGPUBlendState blends[4];
+	WGPUColorTargetState targets[4];
 	for (uint32_t i = 0u; i < in->target_count; i++) {
 		const uint32_t b = in->blends[i];
 		blends[i].color = (WGPUBlendComponent){ WGPUBlendOperation_Add, blend_factor(b), blend_factor(b >> 4u) };
@@ -605,12 +605,12 @@ static float word_float(uint32_t w) {
 static size_t command_size(const uint32_t *c, size_t left) {
 	static const uint8_t sizes[] = { 0, 0, 1, 2, 3, 2, 2, 4, 5, 3, 4, 5 };
 	size_t n = c[0] < sizeof(sizes) ? sizes[c[0]] : 0u;
-	if (c[0] == C_BEGIN_RENDER && left >= 3u && c[1] <= 3u) n = 3u + 6u * (size_t)c[1];
+	if (c[0] == C_BEGIN_RENDER && left >= 3u && c[1] <= 4u) n = 3u + 6u * (size_t)c[1];
 	return n <= left ? n : 0u;
 }
 
 static WGPURenderPassEncoder begin_render(WGPUCommandEncoder encoder, const uint32_t *c) {
-	WGPURenderPassColorAttachment colors[3];
+	WGPURenderPassColorAttachment colors[4];
 	const uint32_t count = c[1];
 	for (uint32_t i = 0u; i < count; i++) {
 		const uint32_t *a = c + 3u + 6u * i;
