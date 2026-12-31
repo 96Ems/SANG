@@ -325,6 +325,51 @@ let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
   fallback (0 or `base_y`). No texture; `normals_generated = false` because
   normals are explicitly provided.
 
+## District world — `sang.env.procgen` (`sang/env/procgen/procgen_world.blood`)
+
+One description per district, read by the open-cell grid (navigation), the solid
+boxes (collision) and the batcher geometry (no GLB). Each element has a stable id: a
+hash chain of its parent id, its kind and a position key, never an index in a list.
+District (dx, dz) starts at world position (36 dx, 36 dz).
+
+```text
+pub fn world_id(parent: u64, kind: u64, key: u64) -> u64
+pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistrict
+pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox>
+pub fn world_geometry(d: WorldDistrict) -> sang.render.ProcBatch
+pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport
+```
+
+- **Hierarchy**: biome, streets (two local lines, 6 x 6 choices), lots (2 x 2 cells
+  around the mid-edge cross), buildings (solid lot cells, height by biome), interiors
+  (rooms, door side: described, not built), props (crate or drum) in courtyards.
+- **Courtyards**: a lot cell that no open cell touches, so it changes the plan but
+  no path.
+- **Variants**: `variant` changes the content (biome, streets, courtyards, heights)
+  under the same structural ids; a building keeps its id from its lot in every variant.
+- **Retouches**: `WorldRetouchLayer` holds `Remove`, `Shift(WorldOffset)` or
+  `Replace(kind)` entries keyed by id. A removed element keeps its slot with `live`
+  false. A target that is gone is listed in `orphans`; it is never applied to another
+  element. `refused` counts ops that do not fit (shift or replace a building).
+
+```text
+let d = sang.env.procgen.world_district(42u64, 0i64, 0i64, 0u64)
+let layer = WorldRetouchLayer { entries: [] }
+layer.entries.push(WorldRetouch { target: d.objects[0u64].id, op: .Shift(WorldOffset { dx: 0.5f32, dz: 0.0f32 }) })
+let report = world_apply_retouches(mut d, layer)  // report.applied, report.orphans
+```
+
+Public items: `WorldBiome` (`Dense`, `Garden`, `Works`), `world_biome_name`, `WorldInterior`,
+`WorldBuilding`, `WorldObject`, `WorldBox`, `WorldOffset`, `WorldRetouch`, `WorldRetouchOp`
+(`Remove`, `Shift`, `Replace`), `WorldRetouchLayer`, `WorldRetouchReport`,
+`world_district_id`, `world_building_index`, `world_object_index`; kinds `WORLD_KIND_DISTRICT`,
+`WORLD_KIND_CONTENT`, `WORLD_KIND_BIOME`, `WORLD_KIND_STREET`, `WORLD_KIND_LOT`,
+`WORLD_KIND_BUILDING`, `WORLD_KIND_INTERIOR`, `WORLD_KIND_OBJECT`; box kinds
+`WORLD_BOX_BUILDING`, `WORLD_BOX_CRATE`, `WORLD_BOX_DRUM`.
+
+Not measured here: interior geometry, and the walking gate of `proofs --districts`
+which checks no jump.
+
 ## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 
 Pure and deterministic module (no service, no clock) for ground and building

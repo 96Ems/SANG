@@ -1,0 +1,420 @@
+namespace sang.env.procgen
+
+// ============================================================================
+// sang::procgen_world - one description of a district, read by every consumer.
+//
+// Hierarchy: district -> biome -> streets -> lots -> buildings -> interiors ->
+// objects. Each element has a stable id, a hash chain of (parent id, kind,
+// key). Keys are positions in the hierarchy (a district's coordinates, a lot's
+// index, a cell index), never the index of an element in a generated list, so
+// an id survives the regeneration of its neighbours and of its own variant.
+//
+// The same WorldDistrict gives the open-cell grid (navigation), the solid
+// boxes (collision and geometry, see world_boxes) and the batcher geometry
+// (world_geometry, no GLB). Interiors are described (rooms, door side) but no
+// interior geometry is built yet.
+//
+// A variant changes the content of a district (biome, streets, yards, heights)
+// under the same structural ids. Retouches are keyed by those ids: they are
+// reapplied after a regeneration, and a retouch whose target is gone is listed
+// as an orphan, never applied to another element.
+//
+// Layout: lots are 2x2 cells, filling the four quarters around the mid-edge
+// cross (row 4 and column 4 are always open). Streets are the two local lines
+// of the district, as in proc_district. A lot keeps its solid cells as a
+// building; a courtyard (open, enclosed by the building) may hold a prop.
+// Conventions as in procgen_surface: Y is up, the ground is XZ.
+// ============================================================================
+
+/// Kinds, the second key of every stable id (see world_id).
+pub const WORLD_KIND_DISTRICT: u64 = 1u64
+pub const WORLD_KIND_CONTENT: u64 = 2u64
+pub const WORLD_KIND_BIOME: u64 = 3u64
+pub const WORLD_KIND_STREET: u64 = 4u64
+pub const WORLD_KIND_LOT: u64 = 5u64
+pub const WORLD_KIND_BUILDING: u64 = 6u64
+pub const WORLD_KIND_INTERIOR: u64 = 7u64
+pub const WORLD_KIND_OBJECT: u64 = 8u64
+
+/// Cell index meaning "no yard" in a lot (cells run 0..81).
+const WORLD_NO_CELL: u64 = 81u64
+
+/// Box kinds of world_boxes: a building cell, then the prop kinds (crate, drum).
+pub const WORLD_BOX_BUILDING: u32 = 0u32
+pub const WORLD_BOX_CRATE: u32 = 1u32
+pub const WORLD_BOX_DRUM: u32 = 2u32
+
+/// The character of a district: density of its lots and height of its buildings.
+@derive(Copy)
+pub enum WorldBiome {
+    Dense
+    Garden
+    Works
+}
+
+/// The name of a biome, as written in the JSON map.
+pub fn world_biome_name(b: WorldBiome) -> str {
+    match b {
+        .Dense => "dense",
+        .Garden => "garden",
+        .Works => "works",
+    }
+}
+
+/// An interior: rooms and the side of its door (0 north, 1 east, 2 south, 3 west).
+@derive(Copy)
+pub struct WorldInterior {
+    pub id: u64
+    pub rooms: u32
+    pub door_side: u32
+}
+
+/// A building on a lot: its solid cells, its height and its interior. A
+/// removed building keeps its place in the list with `live` false, so the
+/// indices and ids of the other elements never shift.
+pub struct WorldBuilding {
+    pub id: u64
+    pub lot: u64
+    pub height: f32
+    pub cells: Vec<u64>
+    pub interior: WorldInterior
+    pub live: bool = true
+}
+
+/// A prop in a courtyard cell. kind 0 is a crate (1.2 m high), kind 1 a drum (1.0 m).
+@derive(Copy)
+pub struct WorldObject {
+    pub id: u64
+    pub building: u64
+    pub kind: u32
+    pub cell: u64
+    pub x: f32
+    pub z: f32
+    pub live: bool = true
+}
+
+/// A district: its grid of 9 x 9 cells of 4 m, its goal intersection and its
+/// elements. The start is the west mid-edge exit, cell (0, 4).
+pub struct WorldDistrict {
+    pub id: u64
+    pub biome: WorldBiome
+    pub grid: ProcGrid
+    pub goal_col: i64
+    pub goal_row: i64
+    pub buildings: Vec<WorldBuilding> = []
+    pub objects: Vec<WorldObject> = []
+}
+
+/// A solid box in metres: a building cell or a prop. kind is a WORLD_BOX_*.
+@derive(Copy)
+pub struct WorldBox {
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    pub height: f32
+    pub kind: u32
+}
+
+/// Stable id of a child: a hash of its parent id, its kind and its key.
+pub fn world_id(parent: u64, kind: u64, key: u64) -> u64 {
+    sang.core.base.proc_hash4(parent, kind, key, 0u64)
+}
+
+/// Stable id of the district (dx, dz) of a world seed.
+pub fn world_district_id(seed: u64, dx: i64, dz: i64) -> u64 {
+    let root = world_id(seed, WORLD_KIND_DISTRICT, dx.to_u64())
+    world_id(root, WORLD_KIND_DISTRICT, dz.to_u64())
+}
+
+/// First row or column of lot k (0..3) on the 9-cell axis: the lots skip the
+/// mid-edge cross at index 4.
+fn world_lot_origin(k: u64) -> u64 {
+    if k < 2u64 { 2u64 * k } else { 2u64 * k + 1u64 }
+}
+
+/// The district (dx, dz) of a world seed for one variant.
+pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistrict {
+    let id = world_district_id(seed, dx, dz)
+    let content = world_id(id, WORLD_KIND_CONTENT, variant)
+    let biome_pick = world_id(content, WORLD_KIND_BIOME, 0u64) % 3u64
+    let biome: WorldBiome = if biome_pick == 0u64 { .Dense } else if biome_pick == 1u64 { .Garden } else { .Works }
+
+    let local = world_id(content, WORLD_KIND_STREET, 0u64)
+    let col = 1u64 + local % 6u64
+    let row = 1u64 + (local / 6u64) % 6u64
+    if col >= 4u64 { col += 1u64 }
+    if row >= 4u64 { row += 1u64 }
+
+    let grid = sang.env.procgen.proc_grid_new(9u32, 9u32, 4.0f32, dx.to_f32() * 36.0f32, dz.to_f32() * 36.0f32)
+    for i in 0u64..9u64 {
+        grid.open[36u64 + i] = true
+        grid.open[i * 9u64 + 4u64] = true
+        if i > 0u64 && i < 8u64 {
+            grid.open[row * 9u64 + i] = true
+            grid.open[i * 9u64 + col] = true
+        }
+    }
+
+    let buildings: Vec<WorldBuilding> = []
+    let objects: Vec<WorldObject> = []
+    for lr in 0u64..4u64 {
+        for lc in 0u64..4u64 {
+            let lot = lr * 4u64 + lc
+            let lot_id = world_id(id, WORLD_KIND_LOT, lot)
+            let lot_h = world_id(content, WORLD_KIND_LOT, lot)
+            let ro = world_lot_origin(lr)
+            let co = world_lot_origin(lc)
+
+            let has_yard = match biome {
+                .Dense => false,
+                .Garden => true,
+                .Works => lot_h % 2u64 == 0u64,
+            }
+            // A yard is a courtyard: a lot cell with no open neighbour, so it never
+            // touches a street and never changes the path of a street.
+            let yard = WORLD_NO_CELL
+            if has_yard {
+                let k = (lot_h / 2u64) % 4u64
+                let yc = (ro + k / 2u64) * 9u64 + co + k % 2u64
+                let yr = (yc / 9u64).to_i64()
+                let ycol = (yc % 9u64).to_i64()
+                let enclosed = !sang.env.procgen.proc_grid_is_open(grid, ycol - 1i64, yr)
+                    && !sang.env.procgen.proc_grid_is_open(grid, ycol + 1i64, yr)
+                    && !sang.env.procgen.proc_grid_is_open(grid, ycol, yr - 1i64)
+                    && !sang.env.procgen.proc_grid_is_open(grid, ycol, yr + 1i64)
+                if enclosed && !grid.open[yc] {
+                    grid.open[yc] = true
+                    yard = yc
+                }
+            }
+
+            let cells: Vec<u64> = []
+            for rr in 0u64..2u64 {
+                for cc in 0u64..2u64 {
+                    let cell = (ro + rr) * 9u64 + co + cc
+                    if !grid.open[cell] { cells.push(cell) }
+                }
+            }
+
+            if cells.len() > 0u64 {
+                let b_id = world_id(lot_id, WORLD_KIND_BUILDING, 0u64)
+                let b_h = world_id(b_id, WORLD_KIND_CONTENT, variant)
+                let lo: f32 = match biome {
+                    .Dense => 6.0f32,
+                    .Garden => 3.0f32,
+                    .Works => 7.0f32,
+                }
+                let hi: f32 = match biome {
+                    .Dense => 12.0f32,
+                    .Garden => 5.0f32,
+                    .Works => 9.0f32,
+                }
+                let interior = WorldInterior {
+                    id: world_id(b_id, WORLD_KIND_INTERIOR, 0u64),
+                    rooms: 1u32 + (sang.core.base.proc_hash_u64(b_h) % 3u64).to_u32(),
+                    door_side: (sang.core.base.proc_hash_u64(b_h ^ 1u64) % 4u64).to_u32(),
+                }
+                buildings.push(WorldBuilding {
+                    id: b_id,
+                    lot: lot,
+                    height: sang.core.base.proc_span(b_h, 0u64, lo, hi),
+                    cells: cells,
+                    interior: interior,
+                })
+                if yard != WORLD_NO_CELL {
+                    let p = sang.env.procgen.proc_grid_center(grid, (yard % 9u64).to_i64(), (yard / 9u64).to_i64())
+                    objects.push(WorldObject {
+                        id: world_id(b_id, WORLD_KIND_OBJECT, yard),
+                        building: b_id,
+                        kind: (sang.core.base.proc_hash_u64(b_h ^ 2u64) % 2u64).to_u32(),
+                        cell: yard,
+                        x: p.x,
+                        z: p.z,
+                    })
+                }
+            }
+        }
+    }
+
+    WorldDistrict {
+        id: id,
+        biome: biome,
+        grid: grid,
+        goal_col: col.to_i64(),
+        goal_row: row.to_i64(),
+        buildings: buildings,
+        objects: objects,
+    }
+}
+
+/// The solid boxes of the live elements, in metres. Collision and geometry
+/// both read this list, so they cannot disagree.
+pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox> {
+    let out: Vec<WorldBox> = []
+    let cell = d.grid.cell
+    for b in d.buildings {
+        if b.live {
+            for c in b.cells {
+                let x0 = d.grid.min_x + (c % 9u64).to_f32() * cell
+                let z0 = d.grid.min_z + (c / 9u64).to_f32() * cell
+                out.push(WorldBox { x0: x0, z0: z0, x1: x0 + cell, z1: z0 + cell, height: b.height, kind: WORLD_BOX_BUILDING })
+            }
+        }
+    }
+    for o in d.objects {
+        if o.live {
+            let half = if o.kind == 0u32 { 0.6f32 } else { 0.4f32 }
+            let height = if o.kind == 0u32 { 1.2f32 } else { 1.0f32 }
+            let kind = if o.kind == 0u32 { WORLD_BOX_CRATE } else { WORLD_BOX_DRUM }
+            out.push(WorldBox { x0: o.x - half, z0: o.z - half, x1: o.x + half, z1: o.z + half, height: height, kind: kind })
+        }
+    }
+    out
+}
+
+/// Triangles of a district: one box per world box, one material per kind. No GLB.
+pub fn world_geometry(d: WorldDistrict) -> sang.render.ProcBatch {
+    let b = sang.render.proc_batch_new()
+    let m_wall = sang.render.proc_batch_material(mut b, "world_wall", math.Vec3 { x: 0.52f32, y: 0.48f32, z: 0.44f32 }, math.Vec3.ZERO, 0.0f32, 0.9f32)
+    let m_crate = sang.render.proc_batch_material(mut b, "world_crate", math.Vec3 { x: 0.55f32, y: 0.36f32, z: 0.18f32 }, math.Vec3.ZERO, 0.0f32, 0.8f32)
+    let m_drum = sang.render.proc_batch_material(mut b, "world_drum", math.Vec3 { x: 0.20f32, y: 0.34f32, z: 0.42f32 }, math.Vec3.ZERO, 0.6f32, 0.5f32)
+    for w in world_boxes(d) {
+        let material = if w.kind == WORLD_BOX_BUILDING { m_wall } else if w.kind == WORLD_BOX_CRATE { m_crate } else { m_drum }
+        let hx = (w.x1 - w.x0) * 0.5f32
+        let hz = (w.z1 - w.z0) * 0.5f32
+        sang.render.proc_batch_box(mut b, material, w.x0 + hx, w.z0 + hz, hx, hz, 0.0f32, w.height, 0.0f32)
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Retouches
+// ---------------------------------------------------------------------------
+
+/// A displacement of a prop, in metres.
+@derive(Copy)
+pub struct WorldOffset {
+    pub dx: f32
+    pub dz: f32
+}
+
+/// What a retouch does to its target. Remove works on a building (its cells
+/// open and its props go) or a prop; Shift and Replace work on a prop only.
+@derive(Copy)
+pub enum WorldRetouchOp {
+    Remove
+    Shift(WorldOffset)
+    Replace(u32)
+}
+
+/// One hand-made change, addressed by the stable id of its target.
+@derive(Copy)
+pub struct WorldRetouch {
+    pub target: u64
+    pub op: WorldRetouchOp
+}
+
+/// The hand-made layer, applied in order after each generation.
+pub struct WorldRetouchLayer {
+    pub entries: Vec<WorldRetouch> = []
+}
+
+/// What a layer did. `orphans` lists the targets not found among the live
+/// elements; `refused` counts ops that do not fit their element. Neither is
+/// applied anywhere else.
+pub struct WorldRetouchReport {
+    pub applied: u64
+    pub refused: u64
+    pub orphans: Vec<u64>
+}
+
+/// Index of the live building with this id.
+pub fn world_building_index(d: WorldDistrict, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < d.buildings.len() {
+        if d.buildings[i].live && d.buildings[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Index of the live prop with this id.
+pub fn world_object_index(d: WorldDistrict, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < d.objects.len() {
+        if d.objects[i].live && d.objects[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clamps v into [lo, hi].
+fn world_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Reapplies a layer on a freshly generated district, in place. The margin
+/// keeps a shifted prop inside its yard cell.
+pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport {
+    let applied = 0u64
+    let refused = 0u64
+    let orphans: Vec<u64> = []
+    for e in layer.entries {
+        match world_building_index(d, e.target) {
+            .Some(bi) => {
+                match e.op {
+                    .Remove => {
+                        d.buildings[bi].live = false
+                        for c in d.buildings[bi].cells { d.grid.open[c] = true }
+                        let k = 0u64
+                        while k < d.objects.len() {
+                            if d.objects[k].building == e.target { d.objects[k].live = false }
+                            k += 1u64
+                        }
+                        applied += 1u64
+                    },
+                    .Shift(off) => {
+                        let _ = off
+                        refused += 1u64
+                    },
+                    .Replace(kind) => {
+                        let _ = kind
+                        refused += 1u64
+                    },
+                }
+            },
+            .None => {
+                match world_object_index(d, e.target) {
+                    .Some(oi) => {
+                        match e.op {
+                            .Remove => {
+                                d.objects[oi].live = false
+                                applied += 1u64
+                            },
+                            .Shift(off) => {
+                                let cell = d.objects[oi].cell
+                                let x0 = d.grid.min_x + (cell % 9u64).to_f32() * d.grid.cell
+                                let z0 = d.grid.min_z + (cell / 9u64).to_f32() * d.grid.cell
+                                let margin = 0.6f32
+                                d.objects[oi].x = world_clamp(d.objects[oi].x + off.dx, x0 + margin, x0 + d.grid.cell - margin)
+                                d.objects[oi].z = world_clamp(d.objects[oi].z + off.dz, z0 + margin, z0 + d.grid.cell - margin)
+                                applied += 1u64
+                            },
+                            .Replace(kind) => {
+                                if kind > 1u32 {
+                                    refused += 1u64
+                                } else {
+                                    d.objects[oi].kind = kind
+                                    applied += 1u64
+                                }
+                            },
+                        }
+                    },
+                    .None => { orphans.push(e.target) },
+                }
+            },
+        }
+    }
+    WorldRetouchReport { applied: applied, refused: refused, orphans: orphans }
+}

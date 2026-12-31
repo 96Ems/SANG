@@ -61,6 +61,10 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   optional GroundField (corpses fit the ground plane under their witnesses),
   feet and hands placed on the world, weapons that avoid walls. Never touches
   the simulation.
+- **Procedural world** (`sang/env/procgen/procgen_world.blood`): one district described
+  as biome, streets, lots, buildings, interiors and props, with path-derived stable ids,
+  a retouch layer keyed by those ids, and the collision boxes and geometry read from the
+  same data (no GLB).
 - **Procedural terrain** (package `sang.env.procgen`,
   `sang/env/procgen/procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`sang/env/procgen/procgen_surface.blood`): batched ground and
@@ -184,8 +188,8 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.nav.grid` (`sang/nav/grid/`, `caps: []`, deps `sang.collision` and `math`):
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
-  `sang.assets.gltf` and `math`): deterministic terrain heightfields and surface
-  grids (19 tests; batch-builder tests use `sang.render` as a test dep).
+  `sang.assets.gltf`, `sang.render` and `math`): deterministic terrain heightfields,
+  surface grids and the district world (31 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).
@@ -499,7 +503,7 @@ are real memory costs.
 - **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
   districts with the same bot, keeps going after a rejection, and reports the
   typed cause and reproduction command of each one, the distinct plans and the
-  tick percentiles. It fails on a high reject rate or too few plans. It does not
+  tick percentiles. It fails on a high reject rate or too few plans (300 from 600 seeds). It does not
   measure jumping variants or render budgets.
 
 ### Scenes and command line
@@ -894,6 +898,8 @@ compatibility is guaranteed before 1.0.
 
 Known limits:
 
+- The district world builds no interior geometry (interiors are described only), and
+  the district gate measures walking without jumps.
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its

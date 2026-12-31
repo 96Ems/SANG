@@ -1,0 +1,184 @@
+namespace sang.env.procgen
+
+// Tests of procgen_world.blood: stable ids, regeneration locality, retouches
+// and geometry.
+
+/// Same bits in the grid and in the elements, with their ids and positions.
+fn world_same(a: WorldDistrict, b: WorldDistrict) -> bool {
+    if a.id != b.id || a.goal_col != b.goal_col || a.goal_row != b.goal_row { return false }
+    if a.buildings.len() != b.buildings.len() || a.objects.len() != b.objects.len() { return false }
+    for i in 0u64..81u64 {
+        if a.grid.open[i] != b.grid.open[i] { return false }
+    }
+    for i in 0u64..a.buildings.len() {
+        if a.buildings[i].id != b.buildings[i].id { return false }
+        if a.buildings[i].height.to_bits() != b.buildings[i].height.to_bits() { return false }
+    }
+    for i in 0u64..a.objects.len() {
+        if a.objects[i].id != b.objects[i].id { return false }
+        if a.objects[i].x.to_bits() != b.objects[i].x.to_bits() { return false }
+        if a.objects[i].z.to_bits() != b.objects[i].z.to_bits() { return false }
+    }
+    true
+}
+
+test "world: ids are hash chains, sensitive to parent, kind, key and order" {
+    let a = world_id(7u64, WORLD_KIND_LOT, 3u64)
+    assert a == world_id(7u64, WORLD_KIND_LOT, 3u64)
+    assert a != world_id(7u64, WORLD_KIND_LOT, 4u64)
+    assert a != world_id(7u64, WORLD_KIND_BUILDING, 3u64)
+    assert a != world_id(8u64, WORLD_KIND_LOT, 3u64)
+    assert world_district_id(1u64, 0i64, 1i64) != world_district_id(1u64, 1i64, 0i64)
+    assert world_district_id(1u64, -1i64, 0i64) != world_district_id(1u64, 1i64, 0i64)
+}
+
+test "world: a district is a pure function of seed, position and variant" {
+    let a = world_district(5u64, 0i64, 0i64, 0u64)
+    let b = world_district(5u64, 0i64, 0i64, 0u64)
+    assert world_same(a, b)
+    assert !world_same(a, world_district(6u64, 0i64, 0i64, 0u64))
+}
+
+test "world: regenerating one district leaves its neighbours bit for bit unchanged" {
+    let before = world_district(5u64, 1i64, 0i64, 0u64)
+    let _ = world_district(5u64, 0i64, 0i64, 1u64)
+    let _ = world_district(5u64, 0i64, 0i64, 2u64)
+    let after = world_district(5u64, 1i64, 0i64, 0u64)
+    assert world_same(before, after)
+}
+
+test "world: buildings and objects keep their path ids in every variant" {
+    for variant in [0u64, 1u64, 2u64] {
+        let d = world_district(9u64, 0i64, 0i64, variant)
+        assert d.buildings.len() > 0u64
+        for b in d.buildings {
+            assert b.id == world_id(world_id(d.id, WORLD_KIND_LOT, b.lot), WORLD_KIND_BUILDING, 0u64)
+            assert b.interior.id == world_id(b.id, WORLD_KIND_INTERIOR, 0u64)
+        }
+        for o in d.objects {
+            assert o.id == world_id(o.building, WORLD_KIND_OBJECT, o.cell)
+        }
+    }
+}
+
+test "world: every district keeps its goal on a street and its start open" {
+    for seed in 0u64..200u64 {
+        let d = world_district(seed, 0i64, 0i64, 0u64)
+        let col = d.goal_col.to_u64()
+        let row = d.goal_row.to_u64()
+        assert col >= 1u64 && col <= 7u64 && col != 4u64
+        assert row >= 1u64 && row <= 7u64 && row != 4u64
+        assert d.grid.open[row * 9u64 + col]
+        assert d.grid.open[36u64]
+    }
+}
+
+test "world: a shifted prop survives a regeneration with another variant" {
+    let target = 0u64
+    let seed = 0u64
+    while target == 0u64 && seed < 200u64 {
+        let v0 = world_district(seed, 0i64, 0i64, 0u64)
+        let v1 = world_district(seed, 0i64, 0i64, 1u64)
+        for o in v0.objects {
+            if target == 0u64 && world_object_index(v1, o.id) is .Some(_) { target = o.id }
+        }
+        seed += 1u64
+    }
+    assert target != 0u64
+    let layer = WorldRetouchLayer { entries: [] }
+    layer.entries.push(WorldRetouch { target: target, op: .Shift(WorldOffset { dx: 0.5f32, dz: 0.0f32 }) })
+    let d = world_district(seed - 1u64, 0i64, 0i64, 1u64)
+    let report = world_apply_retouches(mut d, layer)
+    assert report.applied == 1u64
+    assert report.orphans.len() == 0u64
+}
+
+test "world: a retouch whose target is gone is an orphan and changes nothing" {
+    let d = world_district(9u64, 0i64, 0i64, 0u64)
+    let before = world_district(9u64, 0i64, 0i64, 0u64)
+    let layer = WorldRetouchLayer { entries: [] }
+    layer.entries.push(WorldRetouch { target: 12345u64, op: .Remove })
+    layer.entries.push(WorldRetouch { target: 12345u64, op: .Remove })
+    let report = world_apply_retouches(mut d, layer)
+    assert report.applied == 0u64
+    assert report.orphans.len() == 2u64
+    assert report.orphans[1u64] == 12345u64
+    assert world_same(before, d)
+}
+
+test "world: removing a building opens its cells and drops only its props" {
+    let d = world_district(9u64, 0i64, 0i64, 0u64)
+    assert d.objects.len() > 0u64
+    let target = d.objects[0u64].building
+    let boxes_before = world_boxes(d).len()
+    let layer = WorldRetouchLayer { entries: [] }
+    layer.entries.push(WorldRetouch { target: target, op: .Remove })
+    let fresh = world_district(9u64, 0i64, 0i64, 0u64)
+    let report = world_apply_retouches(mut fresh, layer)
+    assert report.applied == 1u64
+    assert report.orphans.len() == 0u64
+    assert world_boxes(fresh).len() < boxes_before
+    for o in fresh.objects {
+        if o.live { assert o.building != target }
+    }
+    for b in fresh.buildings {
+        if b.id == target {
+            assert !b.live
+            for c in b.cells { assert fresh.grid.open[c] }
+        }
+    }
+}
+
+test "world: a prop is clamped inside its yard cell, and refuses an invalid kind" {
+    let d = world_district(9u64, 0i64, 0i64, 0u64)
+    let target = d.objects[0u64].id
+    let cell = d.objects[0u64].cell
+    let layer = WorldRetouchLayer { entries: [] }
+    layer.entries.push(WorldRetouch { target: target, op: .Shift(WorldOffset { dx: 100.0f32, dz: -100.0f32 }) })
+    layer.entries.push(WorldRetouch { target: target, op: .Replace(7u32) })
+    layer.entries.push(WorldRetouch { target: target, op: .Replace(1u32) })
+    let report = world_apply_retouches(mut d, layer)
+    assert report.applied == 2u64
+    assert report.refused == 1u64
+    let x0 = d.grid.min_x + (cell % 9u64).to_f32() * d.grid.cell
+    let z0 = d.grid.min_z + (cell / 9u64).to_f32() * d.grid.cell
+    assert d.objects[0u64].x <= x0 + d.grid.cell - 0.6f32
+    assert d.objects[0u64].z >= z0 + 0.6f32
+    assert d.objects[0u64].kind == 1u32
+}
+
+test "world: the geometry is ten triangles per live box, no GLB" {
+    let d = world_district(9u64, 0i64, 0i64, 0u64)
+    let n = world_boxes(d).len()
+    assert n > 0u64
+    let b = world_geometry(d)
+    assert sang.render.proc_batch_triangle_count(b) == 10u64 * n
+}
+
+test "world: a courtyard touches no open cell but other courtyards, so no path changes" {
+    for seed in 0u64..200u64 {
+        for variant in [0u64, 1u64] {
+            let d = world_district(seed, 0i64, 0i64, variant)
+            for o in d.objects {
+                assert world_side_closed(d, o.cell, -1i64, 0i64)
+                assert world_side_closed(d, o.cell, 1i64, 0i64)
+                assert world_side_closed(d, o.cell, 0i64, -1i64)
+                assert world_side_closed(d, o.cell, 0i64, 1i64)
+            }
+        }
+    }
+}
+
+/// True when the neighbour of a cell in direction (dc, dr) is outside the
+/// district, closed, or the courtyard of a prop.
+fn world_side_closed(d: WorldDistrict, cell: u64, dc: i64, dr: i64) -> bool {
+    let c = (cell % 9u64).to_i64() + dc
+    let r = (cell / 9u64).to_i64() + dr
+    if c < 0i64 || r < 0i64 || c >= 9i64 || r >= 9i64 { return true }
+    let n = (r * 9i64 + c).to_u64()
+    if !d.grid.open[n] { return true }
+    for o in d.objects {
+        if o.cell == n { return true }
+    }
+    false
+}

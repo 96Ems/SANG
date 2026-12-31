@@ -1,34 +1,36 @@
 /// SANG game proofs: the district gate behind `proofs --districts N [--seed S]`.
 ///
-/// Each seed builds a 9x9 district with a generator. The real traversal bot
-/// walks it with walk_bot_advance (the step the replay uses too), and a run is
-/// accepted only when every check passes: spawn and goal clearance, a planned
-/// route, no collision, the goal reached within the radius, the tick budget,
-/// and a replay with the same bits. A rejected seed keeps its typed cause and
-/// the command that reproduces it (`proofs --district <seed>`).
+/// Each seed builds a 9x9 district with sang.env.procgen.world_district (variant
+/// 0). The real traversal bot walks it with walk_bot_advance (the step the replay
+/// uses too), over a collision world made from world_boxes, the same boxes as
+/// the geometry. A run is accepted only when every check passes: spawn and goal
+/// clearance, a planned route, no collision, the goal reached within the radius,
+/// the tick budget, and a replay with the same bits. A rejected seed keeps its
+/// typed cause and the command that reproduces it (`proofs --district <seed>`).
+///
+/// Diversity. A plan is the fingerprint of the open cells: the two local streets
+/// of a seed (6 x 6 choices) and its courtyards. A courtyard is a lot cell that
+/// no open cell touches, so it changes the plan but no path. Over 1000 seeds the
+/// gate counts 683 plans (seeds 0 to 999, `proofs --districts 1000`); the former
+/// generator had 36. Over 600 seeds from 0 it counts 417.
 ///
 /// Gate. A batch fails when its reject rate exceeds DISTRICT_MAX_REJECT_PERMILLE,
-/// or when its distinct plans (layout fingerprints) fall under the floor of its
-/// size: 36 from 600 seeds, 2 from 10 to 599 seeds, none below 10 seeds. The
-/// plans of a seed are drawn among 36 target intersections, so N seeds miss a
-/// given plan with probability about (35/36)^N. At N = 600 the chance that any
-/// of the 36 is missing is about 36 * exp(-N/36), roughly 2e-6, so all 36 are
-/// required. Below that, 2 plans keep a constant generator failing (its miss
-/// chance is about 36^-9 at N = 10), and fewer than 10 seeds cannot judge
-/// diversity at all.
+/// or when its distinct plans fall under the floor of its size: DISTRICT_FULL_PLANS
+/// (300) from 600 seeds, 2 from 10 to 599 seeds, none below 10 seeds. The floor of
+/// 300 asks for more than eight times the 36 plans of the former generator, and
+/// it sits below the 413 to 417 measured at 600 seeds, so a constant or near
+/// constant generator still fails.
 ///
-/// Rejection causes. The generator is a guard rail for every cause. Over 1000
-/// seeds none fires (the report shows zeros). no_target, spawn and clearance
-/// cannot fire by construction: proc_district always keeps the mid-edge exits,
-/// a cross street through each of the 36 (col, row) pairs, and walls at least
-/// 2 m from the spawn and the goal, against a radius of 0.4 m. The others are
-/// measured zeros: connectivity, collision, goal_missed, replay and tick_budget
-/// (the longest accepted run takes 476 of 600 ticks). The mutant tests exercise
-/// only no_target and the single-plan floor; the other causes have no test that
-/// makes them fire.
+/// Rejection causes. no_target, spawn and clearance cannot fire by construction:
+/// the district keeps the mid-edge exits, a cross street through its goal, and
+/// walls at least 2 m from the spawn and the goal, against a radius of 0.4 m. The
+/// others are measured zeros over 1000 seeds (the report shows them): connectivity,
+/// collision, goal_missed, replay and tick_budget (the longest accepted run takes
+/// 476 of 600 ticks). The mutant tests exercise only no_target and the single-plan
+/// floor; the other causes have no test that makes them fire.
 ///
-/// Not measured here: jumping variants and render budgets. The bot moves on
-/// the XZ plane in 8 quantized directions, and the proofs have no renderer.
+/// Not measured here: jumping variants and render budgets. The bot moves on the
+/// XZ plane in 8 quantized directions, and the proofs have no renderer.
 namespace proofs
 
 /// Traversal budget per district, in ticks.
@@ -37,7 +39,7 @@ const DISTRICT_BUDGET_TICKS: u64 = 600u64
 const DISTRICT_MAX_REJECT_PERMILLE: u64 = 0u64
 /// Gate: distinct plans required, by batch size (see the header).
 const DISTRICT_FULL_PLAN_FROM: u64 = 600u64
-const DISTRICT_FULL_PLANS: u64 = 36u64
+const DISTRICT_FULL_PLANS: u64 = 300u64
 const DISTRICT_JUDGED_FROM: u64 = 10u64
 const DISTRICT_SMALL_PLANS: u64 = 2u64
 
@@ -106,9 +108,9 @@ struct DistrictReport {
     gate_ok: bool
 }
 
-/// The generator under test: the production district of a seed.
-fn pf_gen_real(seed: u64) -> sang.env.procgen.ProcGrid {
-    sang.env.procgen.proc_district(seed, 0i64, 0i64)
+/// The generator under test: the production district of a seed (variant 0).
+fn pf_gen_real(seed: u64) -> sang.env.procgen.WorldDistrict {
+    sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
 }
 
 /// The cause of a rejection; None for an accepted run.
@@ -191,39 +193,31 @@ fn pf_layout_hash(g: sang.env.procgen.ProcGrid) -> u64 {
     h
 }
 
-/// Plays one seed with the generator build and the traversal bot.
-fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> DistrictRun {
+/// Plays one seed with the generator build and the traversal bot. The collision
+/// world is made from world_boxes, the same boxes as the geometry, and the goal
+/// is the district's own target intersection.
+fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictRun {
     let district = build(seed)
     let log = sang.proofs.replay_new(seed)
-    let plan = pf_layout_hash(district)
-    let col = 0i64
-    let row = 0i64
-    for i in 1i64..8i64 {
-        if sang.env.procgen.proc_grid_run(district, i, 4i64, false) == 7u32 { col = i }
-        if sang.env.procgen.proc_grid_run(district, 4i64, i, true) == 7u32 { row = i }
-    }
-    if col == 0i64 || row == 0i64 {
+    let plan = pf_layout_hash(district.grid)
+    if district.goal_col < 1i64 || district.goal_row < 1i64 {
         return DistrictRun { seed: seed, outcome: .NoTarget, target: 0u64, plan: plan, log: log }
     }
+    let col = district.goal_col
+    let row = district.goal_row
     let target = (row * 9i64 + col).to_u64()
-    let world = sang.collision.collision_world_new_bounds(district.cell, 0.0f32, 0.0f32, 9u64, 9u64)
-    for r in 0i64..9i64 {
-        for c in 0i64..9i64 {
-            if !sang.env.procgen.proc_grid_is_open(district, c, r) {
-                let x = c.to_f32() * district.cell
-                let z = r.to_f32() * district.cell
-                let wall = sang.collision.collision_aabb(x, z, x + district.cell, z + district.cell)
-                let _ = sang.collision.add_box(mut world, wall)
-            }
-        }
+    let world = sang.collision.collision_world_new_bounds(district.grid.cell, 0.0f32, 0.0f32, 9u64, 9u64)
+    for w in sang.env.procgen.world_boxes(district) {
+        let box_in = sang.collision.collision_aabb(w.x0, w.z0, w.x1, w.z1)
+        let _ = sang.collision.add_box(mut world, box_in)
     }
     let grid = sang.nav.grid.navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 36u64, 36u64, RADIUS)
-    let start = sang.env.procgen.proc_grid_center(district, 0i64, 4i64)
-    let goal = sang.env.procgen.proc_grid_center(district, col, row)
-    if !pf_point_clear(district, start.x, start.z) {
+    let start = sang.env.procgen.proc_grid_center(district.grid, 0i64, 4i64)
+    let goal = sang.env.procgen.proc_grid_center(district.grid, col, row)
+    if !pf_point_clear(district.grid, start.x, start.z) {
         return DistrictRun { seed: seed, outcome: .SpawnBlocked, target: target, plan: plan, log: log }
     }
-    if !pf_point_clear(district, goal.x, goal.z) {
+    if !pf_point_clear(district.grid, goal.x, goal.z) {
         return DistrictRun { seed: seed, outcome: .ClearanceBlocked, target: target, plan: plan, log: log }
     }
     let bot = sang.proofs.walk_bot_new(RADIUS)
@@ -264,7 +258,7 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> Di
 
 /// Plays seeds first .. first + count - 1 and gathers the gate figures. A
 /// rejected seed never stops the batch.
-fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> DistrictReport {
+fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictReport {
     let accepted = 0u64
     let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, no_target: 0u64, goal_missed: 0u64, replay: 0u64, tick_budget: 0u64 }
     let reject_seeds: Vec<u64> = []
@@ -469,4 +463,53 @@ fn pf_district_report(raw: str) -> u8 needs { std.sys.Stdio } {
     out.push("]}\n")
     pf_out(out)
     if status == "reached" { 0u8 } else { 4u8 }
+}
+
+/// The cell map of a district as nine rows of nine characters, for the JSON
+/// map: S open (street or yard), B building cell, P prop, G goal, A start,
+/// # solid with no building.
+fn pf_map_rows(d: sang.env.procgen.WorldDistrict) -> Vec<str> {
+    let cells: Vec<str> = []
+    for i in 0u64..81u64 {
+        if d.grid.open[i] { cells.push("S") } else { cells.push("#") }
+    }
+    for b in d.buildings {
+        if b.live {
+            for c in b.cells { cells[c] = "B" }
+        }
+    }
+    for o in d.objects {
+        if o.live { cells[o.cell] = "P" }
+    }
+    cells[(d.goal_row * 9i64 + d.goal_col).to_u64()] = "G"
+    cells[36u64] = "A"
+    let rows: Vec<str> = []
+    for r in 0u64..9u64 {
+        let line = ""
+        for c in 0u64..9u64 {
+            line.push(cells[r * 9u64 + c])
+        }
+        rows.push(line)
+    }
+    rows
+}
+
+/// `proofs --district-map <seed>`: the district of a seed as one JSON object.
+fn pf_district_map_cmd(raw: str) -> u8 needs { std.sys.Stdio } {
+    let seed = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            pf_out("{\"status\":\"invalid_seed\"}\n")
+            return 2u8
+        },
+    }
+    let d = pf_gen_real(seed)
+    let rows = pf_map_rows(d)
+    let out: str = "{\"seed\": \"${seed}\", \"biome\": \"${sang.env.procgen.world_biome_name(d.biome)}\", \"goal\": [${d.goal_col}, ${d.goal_row}], \"rows\": ["
+    for r in 0u64..9u64 {
+        if r > 0u64 { out.push(", ") }
+        out.push(pf_json_quote(rows[r]))
+    }
+    out.push("]}\n")
+    pf_out(out)
+    0u8
 }
