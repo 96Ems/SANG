@@ -9,6 +9,7 @@ not guarantee backward compatibility before 1.0.
 - `examples/proofs`: `proofs --districts N [--seed S]` plays N seeded districts with the real traversal bot (no stop at the first rejection), prints a stable JSON report (accepted, rejects by typed cause with a reproduction command, plans and their distribution, tick p50/p95/max against the 600-tick budget) and exits 4 when the reject rate exceeds 0 per mille or the distinct plans fall under min(36, N). Jumping variants and render budgets are not measured.
 
 ### Fixed
+- Windows MCP symlink tests (`windows.yml`, step "Test MCP links"): Blood 0.0.26 cannot create a symbolic link on Windows (`std.os.symlink` fails `ENOSYS`; the earlier error 1314 hypothesis was wrong), so both `symlink`-tagged tests failed at setup. The Windows job now creates the link fixture with PowerShell (`New-Item -ItemType SymbolicLink`) and passes it through `SANG_MCP_LINK_FIXTURE`. The tests read that fixture, fail if a link is missing (never skip), and report the failing call with its IoError kind. MCP confinement and the POSIX assertions are unchanged; the Windows test still requires the refusal of a link that leaves the root.
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.
 
 ### Changed

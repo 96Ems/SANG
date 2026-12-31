@@ -858,7 +858,9 @@ for the complete executable walkthrough.
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
 pull requests to `main` on Linux and Windows. They exercise simulation,
 scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. GPU captures and packaging remain separate.
+Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
+or on the `windows` branch) runs the two MCP symlink tests against a fixture
+made by PowerShell. GPU captures and packaging remain separate.
 
 ```sh
 ./scripts/blood test --release sang
