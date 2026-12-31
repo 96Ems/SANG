@@ -11,7 +11,7 @@ Provide the GPU layer in tests and games: `provide { sang.platform.gpu.GpuHostLi
 
 ## `GpuHost` contract
 
-`sang.core.render_api.GpuHost` declares 109 host methods: window attach/detach, numbered host arrays (set/push/write/read of typed layouts, `array_live`), GPU object creation (buffers, textures, views, samplers, shaders, bind groups, pipelines, timestamps), uploads, command record/run and readback. `sang.platform.gpu.GpuHostC` maps every method to its `sang_gpu_*` C symbol; `GpuHostLive` forwards the contract to `GpuHostC`. No renderer decision is taken in the native layer.
+`sang.core.render_api.GpuHost` declares 110 host methods: window attach/detach, numbered host arrays (set/push/write/read of typed layouts, `array_live`), `rejection_to` (text of the last rejected creation), GPU object creation (buffers, textures, views, samplers, shaders, bind groups, pipelines, timestamps), uploads, command record/run and readback. `sang.platform.gpu.GpuHostC` maps every method to its `sang_gpu_*` C symbol; `GpuHostLive` forwards the contract to `GpuHostC`. No renderer decision is taken in the native layer.
 
 ## `GpuCommands`
 
