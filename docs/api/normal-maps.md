@@ -115,9 +115,13 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 - Per-material table: 8 words (32 bytes) per material, stored only when a
   material samples a map. Words: normal slot, normal scale, two reserved,
   metallicRoughness slot, occlusion slot, emissive slot, occlusion strength bits.
-- Deferred path (`--hdr-pbr`): metallicRoughness and emissive are applied per
-  pixel. Occlusion has no G-buffer channel: a frame whose model maps occlusion is
-  refused explicitly (`GPU_ERR_TEX_OCCLUSION`).
+- Deferred path (`--hdr-pbr`): metallicRoughness, emissive and normal are applied
+  per pixel. Occlusion has its own G-buffer target (R8, 1 byte per pixel, binding
+  7): it scales the indirect light only (the ambient term and the SSAO-scaled
+  indirect light). Unmapped materials write exactly 1.0 and shade as before.
+- The deferred G-buffer has four colour targets (13 bytes per sample, limit 32),
+  and the command stream carries up to four targets per pass. A pass with more is
+  refused with `GPU_ERR_PASS_TARGETS` (25), not dropped.
 - Limits: the merged R1 world batches and the cutout passes sample base colour
   and normal maps only. Alpha MASK and multi-scattering compensation are out of
   scope.
@@ -133,7 +137,6 @@ Public names added by this increment:
 | `GPU_MATERIAL_WORDS` | `sang.render`: 8 words per material in the per-material table |
 | `gpu_material_word` | `(data, mi, wi) -> u32`: word `wi` of material `mi` (layout above) |
 | `gpu_model_has_maps` | `(data) -> bool`: some material samples a normal or extra map, so the table is stored |
-| `gpu_models_have_occlusion` | `() -> bool` (needs GpuHost): a model bound in this frame maps occlusion; the deferred path refuses the frame |
 
 ## Normal map textures — package `sang.assets.textures` (`tex_normal.blood`)
 

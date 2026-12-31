@@ -538,9 +538,9 @@ Use `sang.render.glb_upload_material_textures(file)` (needs GpuHost): it resolve
   times `emissiveFactor`). `glb_upload_material_textures` uploads them with
   their roles: data for the first two (one texture may serve both), colour for
   emissive; a role clash is `ConflictingTextureRoles`.
-- `GpuModel.occlusion` tells the deferred path that occlusion is present: the
-  frame is then refused with `GPU_ERR_TEX_OCCLUSION`; the forward textured path
-  applies occlusion to the ambient term only.
+- The deferred path applies occlusion too, through a fourth R8 G-buffer target
+  (indirect light only). A pass with more than four colour targets is refused with
+  `GPU_ERR_PASS_TARGETS` (25).
 - Full page and limits: `docs/api/normal-maps.md` (PBR section).
 
 ## Normal map tangents
