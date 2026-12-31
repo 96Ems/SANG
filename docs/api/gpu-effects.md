@@ -173,6 +173,7 @@ by the rigged loader; not promised elsewhere).
 | `glb_resolve_base_color` | `(file, material_index) -> Option<GlbResolvedBaseColor> fails { GlbError }` — full texture->image->bytes+sampler chain; `.None` if the material references none (factor-only path) |
 | `gpu_upload_texture` | `(bytes, declared_format, sampler) -> u64 needs { GpuHost }` — generational id or 0 (error 13 decode/format, 15 argument, 14 no more slot); C decode + mipmaps, lazy GPU objects at pre-pass |
 | `gpu_tex_info` / `gpu_tex_read_pixel` / `gpu_tex_count` | debug WITHOUT GPU (CPU copies of levels kept) |
+| `gpu_live_counts` / `gpu_model_count` | `GpuLiveCounts {models, textures, arrays, objects}`: GPU objects alive (host arrays and native objects through `array_live` / `object_live`); the refusal tests compare them before and after a failed load |
 | `gpu_set_textures_enabled` | `(on: bool)` — arms textured pipelines; **default false** |
 | `glb_load_model` / `glb_load_model_file` | HISTORICAL pre-textures loading: UVs ignored without validation, bct not validated |
 | `glb_load_model_textured` / `glb_load_model_file_textured` | strict TEXTURED loading: UVs validated + bct validated — used only by `--textures` |
