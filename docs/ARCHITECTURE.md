@@ -465,7 +465,7 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          73 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/film, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
+workspace.blood          74 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/film, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/move/bodies, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
 sang/                    library packages only (no root package: the V1 monolith was removed in V1.I)
 sang/proofs/             game proofs package (namespace sang.proofs, caps [.Fs], deps minimal + sang.collision + sang.nav.grid + sang.core.time; replay.blood + walk_bot.blood; 18 tests)
 sang/platform/input/     gamepad FFI and host input adapter package (namespace sang.platform.input, caps [], deps sang.core.input + ui; FFI sang_gamepad_*: gamepad_host.c, gamepad_linux.c, gamepad_win.c, gamepad_none.c, gamepad.h; extern GamepadHost service, gamepads_poll/rumble, key_event host adapters; 1 test)
@@ -506,6 +506,7 @@ sang/tools/profiler_cpu/ CPU scope API and DebugState metrics package (namespace
 sang/tools/profiler_gpu/ pure GPU timing percentile package (namespace sang.tools.profiler_gpu, caps [], test dep sang.render; 3 tests)
 sang/core/tasks/         optional deterministic parallel tasks package (pure Blood, caps [], needs std.tasks.Tasks)
 sang/move/controller/    optional movement controller package (deps: sang.collision, math)
+sang/move/bodies/        optional controller ↔ sang_physics bodies package (deps: math, sang.move.controller, sang_physics)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
   grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)
