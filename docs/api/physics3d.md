@@ -177,6 +177,41 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
 
 `PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape, UnsupportedPair }` — `UnsupportedPair` marks a shape pair with no contact handler yet (raised when the tight world AABBs overlap).
 
+## Hinge joints — `joint.blood`
+
+`World.add_hinge(def: HingeDef) -> JointId fails { PhysicsError }` joins two
+bodies (at least one dynamic) at a world anchor, with a world axis taken at
+creation. The anchor is kept coincident (3 rows), the two axes stay parallel
+(2 rows), and the optional `HingeLimits { min, max }` (radians, from the pose at
+creation) and `HingeMotor { speed, max_torque }` (rad/s, N·m) act about the axis.
+Contacts between the two bodies are off unless `collide_connected: true`.
+
+- `World.joint_angle(id) -> Option<f32>`: relative angle, positive about the
+  axis, zero at creation; `.None` on a stale id. `World.joint_count()`,
+  `World.remove_joint(id)` (`StaleId` when stale).
+- A body still referenced by a hinge cannot be removed: `remove_body` fails
+  with `PhysicsError.JointAttached`. Remove the hinge first.
+- Solver: the hinge rows run after the contact solve of each sub-step (16
+  Gauss-Seidel iterations in slot order), then a position projection (3
+  passes) makes the anchors coincide. No warm starting across sub-steps. Limit
+  rows are speculative (the angle cannot cross a bound within a sub-step) and
+  the motor impulse is capped at `max_torque * h`, so it stalls under a
+  heavier load. A sleeping body linked to an awake one wakes up, and a body
+  linked to an awake one does not fall asleep.
+- Cost: capacity is `max_bodies` hinges per world. The collide filter scans
+  the hinges for each broadphase pair, which is fine for tens of hinges.
+- Validated by `sang_physics/joint_tests.blood` on known answers: pendulum
+  period (within 2 %), energy (not above +1 %), anchor drift (under 1 mm over
+  10 000 pendulum steps; under 1 mm for a 3-rod chain over 600 steps),
+  vertical-axis door unmoved by gravity, limit stop and hold, motor speed in
+  30 steps, motor stall under load, chain and collision rules, removal rules.
+- Not covered: CCD on a hinged body (the linear clamp can move it off its
+  anchor), and axis alignment is solved at velocity level only. The chain
+  test uses 1 m rods: a sphere-link chain (about 0.001 kg m^2 of inertia per
+  link) measured 1.65 cm of drift before the position projection and was not
+  measured again after it. The formulas were derived in `joint.blood`, not
+  checked line by line against Box2D or Jolt.
+
 ## Known gaps (later lots)
 
 - Convex vs trimesh has no contact handler yet: `collide_shapes` and
@@ -186,7 +221,8 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
   sink one sub-step before the contact fires); heightfield pairs have one.
   The `ccd` clamp skips pairs without a distance query (trimesh, heightfield
   targets), so it does not close that gap.
-- No joints, character controller, ragdoll, cloth or snapshots yet.
+- Hinge joints only (see "Hinge joints" above). No ball, slider, weld or
+  distance joint, no character controller, ragdoll, cloth or snapshots yet.
   Ray/sweep/overlap/closest-point/distance queries live in the separate
   `sang_physics.queries` package (see
   [physics-queries.md](physics-queries.md)); the read-only `World`

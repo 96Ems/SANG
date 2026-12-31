@@ -1,0 +1,354 @@
+namespace sang_physics
+
+// Tests of joint.blood against cases with known answers: small-angle
+// pendulum (period, energy, anchor drift over 10 000 steps), a vertical-axis
+// door that gravity cannot move, the stop of a limit and its hold, motor
+// speed, motor stall under load, a three-link chain, wake-up of a sleeping
+// body through a hinge, the collide_connected filter, removal rules, invalid
+// definitions and a pinned determinism checksum.
+// Tolerances were fixed before the first run and are not tuned to results.
+
+priv const JTT_DET_STEPS: u64 = 10000u64
+// Expected checksum of jtt_mixed() after JTT_DET_STEPS steps. Pinned so CI
+// can verify bit-exact determinism across platforms (Linux/Windows).
+priv const JTT_DET_CHECKSUM: u64 = 11987833727368995482u64
+
+priv fn jtt_body(mut w: World, kind: BodyKind, pos: math.Vec3, mass: f32, shape: Shape) -> BodyId fails { PhysicsError } {
+    let cds: Vec<ColliderDef> = Vec.with_capacity(1u64)
+    cds.push(ColliderDef.new(shape))
+    w.add_body(BodyDef { kind: kind, position: pos, mass: mass }, cds.view_of())?
+}
+
+priv fn jtt_steps(mut w: World, n: u64) fails { PhysicsError } {
+    for i in 0..n { w.step(1.0f32 / 60.0f32)? }
+}
+
+// Distance between the anchor point on body a and on body b, from the poses
+// now. a0, b0 and anchor0 are the creation positions (identity rotations).
+priv fn jtt_drift(w: World, a: BodyId, a0: math.Vec3, b: BodyId, b0: math.Vec3, anchor0: math.Vec3) -> f32 {
+    let pa = (w.body_position(a) ?? math.Vec3.ZERO).add((w.body_rotation(a) ?? math.Quat.IDENTITY).mul_vec3(anchor0.sub(a0)))
+    let pb = (w.body_position(b) ?? math.Vec3.ZERO).add((w.body_rotation(b) ?? math.Quat.IDENTITY).mul_vec3(anchor0.sub(b0)))
+    pb.sub(pa).length()
+}
+
+// Pendulum of length 1 m hinged at the origin in the XY plane, released at
+// theta0 from the vertical. The reference angle is zero at release.
+priv fn jtt_pendulum(mut w: World, theta0: f32) -> (BodyId, BodyId, JointId, math.Vec3) fails { PhysicsError } {
+    let pos = math.Vec3.new(std.f32.sin(theta0), -std.f32.cos(theta0), 0.0f32)
+    let pivot = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let bob = jtt_body(mut w, BodyKind.Dynamic, pos, 1.0f32, Shape.Sphere { radius: 0.02f32 })?
+    let hinge = w.add_hinge(HingeDef { a: pivot, b: bob, anchor: math.Vec3.ZERO, axis: math.Vec3.Z })?
+    (pivot, bob, hinge, pos)
+}
+
+// Door: a 1 m box whose centre is 0.5 m from the pivot at the origin, hinged
+// about the vertical axis. Returns the pivot, the door and the hinge.
+priv fn jtt_door(mut w: World, limits: Option<HingeLimits>, motor: Option<HingeMotor>) -> (BodyId, BodyId, JointId) fails { PhysicsError } {
+    let pivot = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let door = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), 1.0f32,
+        Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.05f32, 0.1f32) })?
+    let hinge = w.add_hinge(HingeDef { a: pivot, b: door, anchor: math.Vec3.ZERO, axis: math.Vec3.Y, limits: limits, motor: motor })?
+    (pivot, door, hinge)
+}
+
+// Horizontal arm of 1 m hinged about the Z axis at the origin, centre at (1,0,0).
+priv fn jtt_arm(mut w: World, limits: Option<HingeLimits>, motor: Option<HingeMotor>) -> (BodyId, JointId) fails { PhysicsError } {
+    let pivot = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let arm = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.05f32 })?
+    let hinge = w.add_hinge(HingeDef { a: pivot, b: arm, anchor: math.Vec3.ZERO, axis: math.Vec3.Z, limits: limits, motor: motor })?
+    (arm, hinge)
+}
+
+priv fn jtt_hinge_error(mut w: World, def: HingeDef) -> Option<PhysicsError> {
+    try {
+        let _ = w.add_hinge(def)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+// Two overlapping boxes (0.1 m overlap), zero gravity, optionally linked by a
+// hinge. Returns the relative speed of the pair after one step: a contact
+// pushes them apart, so the speed is zero only when no contact acts.
+priv fn jtt_pair_speed(has_hinge: bool, collide: bool) -> f32 fails { PhysicsError } {
+    let w = World.new(WorldConfig.DEFAULT)
+    w.set_gravity(math.Vec3.ZERO)?
+    let box_shape = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    let a = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.ZERO, 1.0f32, box_shape)?
+    let b = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(0.9f32, 0.0f32, 0.0f32), 1.0f32, box_shape)?
+    if has_hinge {
+        let _ = w.add_hinge(HingeDef { a: a, b: b, anchor: math.Vec3.new(0.45f32, 0.0f32, 0.0f32), axis: math.Vec3.Y, collide_connected: collide })?
+    }
+    w.step(1.0f32 / 60.0f32)?
+    let va = w.body_linear_velocity(a) ?? math.Vec3.ZERO
+    let vb = w.body_linear_velocity(b) ?? math.Vec3.ZERO
+    vb.sub(va).length()
+}
+
+priv fn jtt_mixed(mut w: World) fails { PhysicsError } {
+    let _ = jtt_pendulum(mut w, 0.3f32)?
+    let pivot2 = jtt_body(mut w, BodyKind.Static, math.Vec3.new(5.0f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let door = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(5.5f32, 0.0f32, 0.0f32), 1.0f32,
+        Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.05f32, 0.1f32) })?
+    let _ = w.add_hinge(HingeDef {
+        a: pivot2, b: door, anchor: math.Vec3.new(5.0f32, 0.0f32, 0.0f32), axis: math.Vec3.Y,
+        limits: .Some(HingeLimits { min: -1.0f32, max: 1.0f32 }),
+        motor: .Some(HingeMotor { speed: 1.0f32, max_torque: 5.0f32 }),
+    })?
+    let p3 = jtt_body(mut w, BodyKind.Static, math.Vec3.new(10.0f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let c1 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(10.5f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.05f32 })?
+    let c2 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(11.5f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.05f32 })?
+    let c3 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(12.5f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.05f32 })?
+    let _ = w.add_hinge(HingeDef { a: p3, b: c1, anchor: math.Vec3.new(10.0f32, 0.0f32, 0.0f32), axis: math.Vec3.Z })?
+    let _ = w.add_hinge(HingeDef { a: c1, b: c2, anchor: math.Vec3.new(11.0f32, 0.0f32, 0.0f32), axis: math.Vec3.Z })?
+    let _ = w.add_hinge(HingeDef { a: c2, b: c3, anchor: math.Vec3.new(12.0f32, 0.0f32, 0.0f32), axis: math.Vec3.Z })?
+}
+
+test "hinge: pendulum period within 2 percent of 2*pi*sqrt(L/g)" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let theta0 = 0.1f32
+    let (_, _, hinge, _) = jtt_pendulum(mut w, theta0)?
+    let dt = 1.0f32 / 240.0f32
+    let level = -theta0
+    let prev_th = 0.0f32
+    let prev_t = 0.0f32
+    let first = 0.0f32
+    let last = 0.0f32
+    let count = 0u64
+    for k in 0..2400u64 {
+        w.step(dt)?
+        let th = w.joint_angle(hinge) ?? 0.0f32
+        let t = (k + 1u64).to_f32() * dt
+        // theta starts at 0 and oscillates about -theta0: down-crossings are one period apart.
+        if prev_th > level && th <= level {
+            let tc = prev_t + (prev_th - level) / (prev_th - th) * dt
+            if count == 0u64 { first = tc }
+            last = tc
+            count = count + 1u64
+        }
+        prev_th = th
+        prev_t = t
+    }
+    assert count >= 4u64
+    let period = (last - first) / (count - 1u64).to_f32()
+    let t0 = 6.2831853f32 * std.f32.sqrt(1.0f32 / 9.81f32)
+    assert std.f32.abs(period - t0) / t0 < 0.02f32
+}
+
+test "hinge: pendulum energy never rises above its release value by more than 1 percent" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let theta0 = 0.5f32
+    let (_, bob, _, _) = jtt_pendulum(mut w, theta0)?
+    let e0 = 9.81f32 * (1.0f32 - std.f32.cos(theta0))
+    let emax = e0
+    for k in 0..2400u64 {
+        w.step(1.0f32 / 240.0f32)?
+        let v = w.body_linear_velocity(bob) ?? math.Vec3.ZERO
+        let y = (w.body_position(bob) ?? math.Vec3.ZERO).y
+        let e = 0.5f32 * v.length_sq() + 9.81f32 * (y + 1.0f32)
+        if e > emax { emax = e }
+    }
+    assert emax <= e0 * 1.01f32
+}
+
+test "hinge: anchor drift stays below 1 mm over 10000 steps" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (pivot, bob, _, pos) = jtt_pendulum(mut w, 0.5f32)?
+    let max_drift = 0.0f32
+    for k in 0..10000u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let d = jtt_drift(w, pivot, math.Vec3.ZERO, bob, pos, math.Vec3.ZERO)
+        if d > max_drift { max_drift = d }
+    }
+    assert max_drift < 1e-3f32
+}
+
+test "hinge: vertical-axis door is not moved by gravity" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (_, door, hinge) = jtt_door(mut w, .None, .None)?
+    assert std.f32.abs(w.joint_angle(hinge) ?? 99.0f32) < 1e-6f32
+    jtt_steps(mut w, 600u64)?
+    let th = w.joint_angle(hinge) ?? 99.0f32
+    let om = w.body_angular_velocity(door) ?? math.Vec3.ZERO
+    let p = w.body_position(door) ?? math.Vec3.ZERO
+    assert std.f32.abs(th) < 1e-4f32
+    assert om.length() < 1e-4f32
+    assert p.sub(math.Vec3.new(0.5f32, 0.0f32, 0.0f32)).length() < 1e-4f32
+}
+
+test "hinge: upper limit stops a spinning door without overshoot and holds it" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (_, door, hinge) = jtt_door(mut w, .Some(HingeLimits { min: -0.5f32, max: 0.5f32 }), .None)?
+    w.set_body_angular_velocity(door, math.Vec3.new(0.0f32, 5.0f32, 0.0f32))?
+    let tmax = -10.0f32
+    for k in 0..200u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let th = w.joint_angle(hinge) ?? 99.0f32
+        if th > tmax { tmax = th }
+    }
+    let th = w.joint_angle(hinge) ?? 99.0f32
+    assert tmax <= 0.5f32 + 1e-4f32
+    assert tmax > 0.49f32
+    assert std.f32.abs(th - 0.5f32) < 1e-3f32
+}
+
+test "hinge: lower limit stops a falling arm and holds it against gravity" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (_, hinge) = jtt_arm(mut w, .Some(HingeLimits { min: -0.4f32, max: 0.4f32 }), .None)?
+    let tmin = 10.0f32
+    for k in 0..300u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let th = w.joint_angle(hinge) ?? 99.0f32
+        if th < tmin { tmin = th }
+    }
+    let th = w.joint_angle(hinge) ?? 99.0f32
+    assert tmin >= -0.4f32 - 1e-4f32
+    assert std.f32.abs(th + 0.4f32) < 1e-3f32
+}
+
+test "hinge: motor reaches its target speed within 30 steps" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (_, door, _) = jtt_door(mut w, .None, .Some(HingeMotor { speed: 2.0f32, max_torque: 50.0f32 }))?
+    jtt_steps(mut w, 30u64)?
+    let om = w.body_angular_velocity(door) ?? math.Vec3.ZERO
+    assert std.f32.abs(om.y - 2.0f32) < 0.02f32
+    assert std.f32.abs(om.x) + std.f32.abs(om.z) < 1e-3f32
+}
+
+test "hinge: motor stalls under a load above its torque cap and the arm falls" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (arm, hinge) = jtt_arm(mut w, .None, .Some(HingeMotor { speed: 1.0f32, max_torque: 1.0f32 }))?
+    let tmax = 0.0f32
+    for k in 0..30u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let th = w.joint_angle(hinge) ?? 99.0f32
+        if th > tmax { tmax = th }
+    }
+    let th = w.joint_angle(hinge) ?? 99.0f32
+    let om = w.body_angular_velocity(arm) ?? math.Vec3.ZERO
+    assert tmax <= 1e-3f32
+    assert th < -0.5f32
+    assert om.z < 0.5f32
+}
+
+test "hinge: motor with enough torque holds its speed against gravity" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (arm, hinge) = jtt_arm(mut w, .None, .Some(HingeMotor { speed: 0.5f32, max_torque: 20.0f32 }))?
+    jtt_steps(mut w, 60u64)?
+    let th = w.joint_angle(hinge) ?? 0.0f32
+    let om = w.body_angular_velocity(arm) ?? math.Vec3.ZERO
+    assert std.f32.abs(om.z - 0.5f32) < 0.01f32
+    assert th > 0.3f32
+}
+
+// Links are 1 m rods (boxes), so their inertia about the hinge axis is
+// realistic (about 0.085 kg m^2 each). A sphere link has about 0.001 kg m^2
+// and makes the chain ill-conditioned: see the note in joint.blood.
+test "hinge: three-link chain stays connected and falls under gravity" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let rod = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.05f32, 0.05f32) }
+    let p0 = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let l1 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), 1.0f32, rod)?
+    let l2 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(1.5f32, 0.0f32, 0.0f32), 1.0f32, rod)?
+    let l3 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(2.5f32, 0.0f32, 0.0f32), 1.0f32, rod)?
+    let _ = w.add_hinge(HingeDef { a: p0, b: l1, anchor: math.Vec3.ZERO, axis: math.Vec3.Z })?
+    let _ = w.add_hinge(HingeDef { a: l1, b: l2, anchor: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), axis: math.Vec3.Z })?
+    let _ = w.add_hinge(HingeDef { a: l2, b: l3, anchor: math.Vec3.new(2.0f32, 0.0f32, 0.0f32), axis: math.Vec3.Z })?
+    let max_drift = 0.0f32
+    let ymin = 0.0f32
+    for k in 0..600u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let d1 = jtt_drift(w, p0, math.Vec3.ZERO, l1, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), math.Vec3.ZERO)
+        let d2 = jtt_drift(w, l1, math.Vec3.new(0.5f32, 0.0f32, 0.0f32), l2, math.Vec3.new(1.5f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+        let d3 = jtt_drift(w, l2, math.Vec3.new(1.5f32, 0.0f32, 0.0f32), l3, math.Vec3.new(2.5f32, 0.0f32, 0.0f32), math.Vec3.new(2.0f32, 0.0f32, 0.0f32))
+        if d1 > max_drift { max_drift = d1 }
+        if d2 > max_drift { max_drift = d2 }
+        if d3 > max_drift { max_drift = d3 }
+        let y = (w.body_position(l3) ?? math.Vec3.ZERO).y
+        if y < ymin { ymin = y }
+    }
+    assert max_drift < 1e-3f32
+    assert ymin < -0.5f32
+}
+
+test "hinge: a sleeping body wakes when linked to an awake body" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let floor_def = StaticImport {
+        shape: Shape.Box { half_extents: math.Vec3.new(5.0f32, 0.5f32, 5.0f32) },
+        position: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+    }
+    let _ = w.add_static(floor_def)?
+    let b = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(0.0f32, 0.5f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.5f32 })?
+    jtt_steps(mut w, 120u64)?
+    assert w.body_sleeping(b) == .Some(true)
+    let a = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(1.0f32, 0.5f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.1f32 })?
+    let _ = w.add_hinge(HingeDef { a: a, b: b, anchor: math.Vec3.new(0.5f32, 0.5f32, 0.0f32), axis: math.Vec3.Y })?
+    w.step(1.0f32 / 60.0f32)?
+    assert w.body_sleeping(b) == .Some(false)
+}
+
+test "hinge: collide_connected decides whether a linked pair pushes apart" {
+    assert jtt_pair_speed(false, false)? > 1e-3f32
+    assert jtt_pair_speed(true, false)? < 1e-6f32
+    assert jtt_pair_speed(true, true)? > 1e-3f32
+}
+
+test "hinge: a referenced body cannot be removed; removing the hinge frees it" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (pivot, bob, hinge, _) = jtt_pendulum(mut w, 0.2f32)?
+    assert w.joint_count() == 1u64
+    let e: Option<PhysicsError> = try {
+        w.remove_body(bob)?
+        .None
+    } catch { e => .Some(e) }
+    assert e == .Some(PhysicsError.JointAttached)
+    assert w.body_count() == 2u64
+    w.remove_joint(hinge)?
+    assert w.joint_count() == 0u64
+    assert w.joint_angle(hinge) is .None
+    w.remove_body(bob)?
+    let e2: Option<PhysicsError> = try {
+        w.remove_joint(hinge)?
+        .None
+    } catch { e => .Some(e) }
+    assert e2 == .Some(PhysicsError.StaleId)
+    // A new hinge reusing the slot does not revive the old identifier.
+    let bob2 = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.02f32 })?
+    let hinge2 = w.add_hinge(HingeDef { a: pivot, b: bob2, anchor: math.Vec3.ZERO, axis: math.Vec3.Z })?
+    assert w.joint_angle(hinge) is .None
+    assert w.joint_angle(hinge2) is .Some(_)
+}
+
+test "hinge: invalid definitions fail with InvalidInput" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let pivot = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let bob = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.02f32 })?
+    let other = jtt_body(mut w, BodyKind.Static, math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.02f32 })?
+    let base = HingeDef { a: pivot, b: bob, anchor: math.Vec3.ZERO, axis: math.Vec3.Z }
+    assert jtt_hinge_error(mut w, HingeDef { b: pivot, ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { a: pivot, b: other, ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { axis: math.Vec3.ZERO, ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { limits: .Some(HingeLimits { min: 1.0f32, max: 0.0f32 }), ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { motor: .Some(HingeMotor { speed: 1.0f32, max_torque: -1.0f32 }), ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, base) == .None
+    assert w.joint_count() == 1u64
+}
+
+test "hinge: determinism — 10000 steps bit-identical, pinned value, stable under unrelated bodies" {
+    let w1 = World.new(WorldConfig.DEFAULT)
+    jtt_mixed(mut w1)?
+    let w2 = World.new(WorldConfig.DEFAULT)
+    jtt_mixed(mut w2)?
+    jtt_steps(mut w1, JTT_DET_STEPS)?
+    jtt_steps(mut w2, JTT_DET_STEPS)?
+    let h1 = w1.checksum()
+    let h2 = w2.checksum()
+    assert h1 == h2
+    assert h1 == JTT_DET_CHECKSUM
+    // An unrelated body present during the run must not change the checksum.
+    let w3 = World.new(WorldConfig.DEFAULT)
+    jtt_mixed(mut w3)?
+    let extra = jtt_body(mut w3, BodyKind.Dynamic, math.Vec3.new(100.0f32, 100.0f32, 100.0f32), 1.0f32, Shape.Sphere { radius: 0.5f32 })?
+    jtt_steps(mut w3, JTT_DET_STEPS)?
+    w3.remove_body(extra)?
+    assert w3.checksum() == h1
+}

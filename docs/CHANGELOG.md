@@ -5,6 +5,9 @@ not guarantee backward compatibility before 1.0.
 
 ## Unreleased
 
+### Added
+- `sang_physics`: hinge joints (`joint.blood`, `World.add_hinge`, `HingeDef`, `HingeLimits`, `HingeMotor`, `joint_angle`, `remove_joint`, `joint_count`). Anchor and axis constraints, angle limits, capped motor, position projection, wake-up through a joint and `collide_connected` filter. A referenced body cannot be removed (`PhysicsError.JointAttached`). Without a joint the solver arithmetic and the 10 000-step checksum are unchanged. Tests in `sang_physics/joint_tests.blood` (15). `physics-demo door` shows a headless door.
+
 ### Fixed
 - Windows MCP symlink tests (`windows.yml`, step "Test MCP links"): Blood 0.0.26 cannot create a symbolic link on Windows (`std.os.symlink` fails `ENOSYS`; the earlier error 1314 hypothesis was wrong), so both `symlink`-tagged tests failed at setup. The Windows job now creates the link fixture with PowerShell (`New-Item -ItemType SymbolicLink`) and passes it through `SANG_MCP_LINK_FIXTURE`. The tests read that fixture, fail if a link is missing (never skip), and report the failing call with its IoError kind. MCP confinement and the POSIX assertions are unchanged; the Windows test still requires the refusal of a link that leaves the root.
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.
