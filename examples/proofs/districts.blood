@@ -3,11 +3,29 @@
 /// Each seed builds a 9x9 district with a generator. The real traversal bot
 /// walks it with walk_bot_advance (the step the replay uses too), and a run is
 /// accepted only when every check passes: spawn and goal clearance, a planned
-/// route, no collision, the goal reached, the tick budget, and a replay with
-/// the same bits. A rejected seed keeps its typed cause and the command that
-/// reproduces it (`proofs --district <seed>`). The gate fails when more seeds
-/// than DISTRICT_MAX_REJECT_PERMILLE are rejected, or when the accepted seeds
-/// show fewer than DISTRICT_MIN_PLANS distinct plans.
+/// route, no collision, the goal reached within the radius, the tick budget,
+/// and a replay with the same bits. A rejected seed keeps its typed cause and
+/// the command that reproduces it (`proofs --district <seed>`).
+///
+/// Gate. A batch fails when its reject rate exceeds DISTRICT_MAX_REJECT_PERMILLE,
+/// or when its distinct plans (layout fingerprints) fall under the floor of its
+/// size: 36 from 600 seeds, 2 from 10 to 599 seeds, none below 10 seeds. The
+/// plans of a seed are drawn among 36 target intersections, so N seeds miss a
+/// given plan with probability about (35/36)^N. At N = 600 the chance that any
+/// of the 36 is missing is about 36 * exp(-N/36), roughly 2e-6, so all 36 are
+/// required. Below that, 2 plans keep a constant generator failing (its miss
+/// chance is about 36^-9 at N = 10), and fewer than 10 seeds cannot judge
+/// diversity at all.
+///
+/// Rejection causes. The generator is a guard rail for every cause. Over 1000
+/// seeds none fires (the report shows zeros). no_target, spawn and clearance
+/// cannot fire by construction: proc_district always keeps the mid-edge exits,
+/// a cross street through each of the 36 (col, row) pairs, and walls at least
+/// 2 m from the spawn and the goal, against a radius of 0.4 m. The others are
+/// measured zeros: connectivity, collision, goal_missed, replay and tick_budget
+/// (the longest accepted run takes 476 of 600 ticks). The mutant tests exercise
+/// only no_target and the single-plan floor; the other causes have no test that
+/// makes them fire.
 ///
 /// Not measured here: jumping variants and render budgets. The bot moves on
 /// the XZ plane in 8 quantized directions, and the proofs have no renderer.
@@ -17,10 +35,11 @@ namespace proofs
 const DISTRICT_BUDGET_TICKS: u64 = 600u64
 /// Gate: rejected seeds allowed per thousand. 0 means every seed must pass.
 const DISTRICT_MAX_REJECT_PERMILLE: u64 = 0u64
-/// Gate: fewest distinct plans (layout fingerprints) among accepted seeds.
-/// The production generator has 36 target intersections, so 36 plans. A batch
-/// smaller than that must show one distinct plan per seed.
-const DISTRICT_MIN_PLANS: u64 = 36u64
+/// Gate: distinct plans required, by batch size (see the header).
+const DISTRICT_FULL_PLAN_FROM: u64 = 600u64
+const DISTRICT_FULL_PLANS: u64 = 36u64
+const DISTRICT_JUDGED_FROM: u64 = 10u64
+const DISTRICT_SMALL_PLANS: u64 = 2u64
 
 /// Why one seed was not accepted, from the first failing check.
 @derive(Copy)
@@ -43,7 +62,8 @@ enum DistrictCause {
     Connectivity
     Clearance
     Collision
-    Objective
+    NoTarget
+    GoalMissed
     Replay
     TickBudget
 }
@@ -64,7 +84,8 @@ struct DistrictCauses {
     connectivity: u64
     clearance: u64
     collision: u64
-    objective: u64
+    no_target: u64
+    goal_missed: u64
     replay: u64
     tick_budget: u64
 }
@@ -81,7 +102,7 @@ struct DistrictReport {
     plan_counts: Vec<u64>
     tick_hist: Vec<u64>
     ticks_max: u64
-    plans_floor: u64
+    plans_floor: Option<u64>
     gate_ok: bool
 }
 
@@ -95,11 +116,11 @@ fn pf_outcome_cause(o: DistrictOutcome) -> Option<DistrictCause> {
     match o {
         .Accepted => .None,
         .SpawnBlocked => .Some(.Spawn),
-        .NoTarget => .Some(.Objective),
+        .NoTarget => .Some(.NoTarget),
         .ClearanceBlocked => .Some(.Clearance),
         .NoPath => .Some(.Connectivity),
         .Stuck => .Some(.Collision),
-        .Missed => .Some(.Objective),
+        .Missed => .Some(.GoalMissed),
         .Diverged => .Some(.Replay),
         .Timeout => .Some(.TickBudget),
     }
@@ -112,7 +133,8 @@ fn pf_cause_name(c: DistrictCause) -> str {
         .Connectivity => "connectivity",
         .Clearance => "clearance",
         .Collision => "collision",
-        .Objective => "objective",
+        .NoTarget => "no_target",
+        .GoalMissed => "goal_missed",
         .Replay => "replay",
         .TickBudget => "tick_budget",
     }
@@ -244,7 +266,7 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> Di
 /// rejected seed never stops the batch.
 fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> DistrictReport {
     let accepted = 0u64
-    let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, objective: 0u64, replay: 0u64, tick_budget: 0u64 }
+    let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, no_target: 0u64, goal_missed: 0u64, replay: 0u64, tick_budget: 0u64 }
     let reject_seeds: Vec<u64> = []
     let reject_causes: Vec<DistrictCause> = []
     let plans: Vec<u64> = []
@@ -263,7 +285,8 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.P
                     .Connectivity => { causes.connectivity = causes.connectivity + 1u64 },
                     .Clearance => { causes.clearance = causes.clearance + 1u64 },
                     .Collision => { causes.collision = causes.collision + 1u64 },
-                    .Objective => { causes.objective = causes.objective + 1u64 },
+                    .NoTarget => { causes.no_target = causes.no_target + 1u64 },
+                    .GoalMissed => { causes.goal_missed = causes.goal_missed + 1u64 },
                     .Replay => { causes.replay = causes.replay + 1u64 },
                     .TickBudget => { causes.tick_budget = causes.tick_budget + 1u64 },
                 }
@@ -292,8 +315,10 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.P
         }
     }
     let rate_ok = (count - accepted) * 1000u64 <= DISTRICT_MAX_REJECT_PERMILLE * count
-    let plans_floor = if count < DISTRICT_MIN_PLANS { count } else { DISTRICT_MIN_PLANS }
-    let plans_ok = plans.len() >= plans_floor
+    let judged = count >= DISTRICT_JUDGED_FROM
+    let floor = if count >= DISTRICT_FULL_PLAN_FROM { DISTRICT_FULL_PLANS } else { DISTRICT_SMALL_PLANS }
+    let plans_ok = !judged || plans.len() >= floor
+    let plans_floor: Option<u64> = if judged { .Some(floor) } else { .None }
     DistrictReport {
         first: first,
         count: count,
@@ -340,7 +365,8 @@ fn pf_districts_json(r: DistrictReport) -> str {
     out.push(std.text.show(permille))
     out.push(", \"rejected_by_cause\": {")
     out.push("\"spawn\": ${r.causes.spawn}, \"connectivity\": ${r.causes.connectivity}, \"clearance\": ${r.causes.clearance}")
-    out.push(", \"collision\": ${r.causes.collision}, \"objective\": ${r.causes.objective}, \"replay\": ${r.causes.replay}")
+    out.push(", \"collision\": ${r.causes.collision}, \"no_target\": ${r.causes.no_target}, \"goal_missed\": ${r.causes.goal_missed}")
+    out.push(", \"replay\": ${r.causes.replay}")
     out.push(", \"tick_budget\": ${r.causes.tick_budget}}")
     out.push(", \"rejects\": [")
     let i = 0u64
@@ -374,9 +400,18 @@ fn pf_districts_json(r: DistrictReport) -> str {
     let p95 = pf_percentile(r.tick_hist, r.accepted, 95u64)
     out.push(", \"ticks\": {\"p50\": ${p50}, \"p95\": ${p95}, \"max\": ${r.ticks_max}, \"budget\": ${DISTRICT_BUDGET_TICKS}}")
     out.push(", \"not_measured\": [\"jump_variants\", \"render_budgets\"]")
+    let floor_s: str = match r.plans_floor {
+        .None => "null",
+        .Some(f) => std.text.show(f),
+    }
     let pass: str = if r.gate_ok { "true" } else { "false" }
-    out.push(", \"gate\": {\"max_reject_permille\": ${DISTRICT_MAX_REJECT_PERMILLE}, \"min_plans\": ${r.plans_floor}, \"pass\": ${pass}}}\n")
+    out.push(", \"gate\": {\"max_reject_permille\": ${DISTRICT_MAX_REJECT_PERMILLE}, \"min_plans\": ${floor_s}, \"pass\": ${pass}}}\n")
     out
+}
+
+/// Whether seeds first .. first + count - 1 all fit in a u64 (count >= 1).
+fn pf_seed_range_fits(first: u64, count: u64) -> bool {
+    count == 0u64 || count - 1u64 <= 0xFFFF_FFFF_FFFF_FFFFu64 - first
 }
 
 /// `proofs --districts N [--seed S]`: prints the JSON report; exit 0 when the
@@ -404,6 +439,10 @@ fn pf_districts_cmd(rest: [str]) -> u8 needs { std.sys.Stdio } {
     }
     if count == 0u64 {
         pf_out(usage)
+        return 2u8
+    }
+    if !pf_seed_range_fits(first, count) {
+        pf_out("usage: the seed range goes past 18446744073709551615\n")
         return 2u8
     }
     let report = pf_districts_run(first, count, pf_gen_real)
