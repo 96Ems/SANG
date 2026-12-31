@@ -10,15 +10,14 @@ namespace sang.proofs
 // The bot follows the straight segments between the waypoints of
 // nav_find_path. Each tick it picks one of the eight XZ directions (one input
 // word, WALK_INPUT_* bits): the one whose one-radius step ends closest to the
-// segment, with a dead zone near the segment so it does not zigzag. When the
-// direction is blocked, walk_bot_advance slides on the free axis.
+// segment, with a dead zone near the segment so it does not zigzag.
 // walk_apply_input is the single movement path shared by bot mode and replay
 // mode: a replay re-derives the exact same positions from the log alone.
 // Progress is the distance to the current waypoint: when it does not drop by
-// WALK_STUCK_EPS for WALK_STUCK_WINDOW ticks (an oscillation included), the bot
-// reports stuck: the level is not proven playable, and the log up to that tick
-// is the replay that shows the problem.
-// ============================================================================
+// a quarter of the expected step for WALK_STUCK_WINDOW ticks (an oscillation
+// included, at any speed), the bot reports stuck: the level is not proven
+// playable, and the log up to that tick is the replay that shows the problem.
+// The bot never replans by itself: the caller replans from the stop position.
 
 /// Input word bits: one per cardinal direction on the XZ plane (N = -z,
 /// S = +z, W = -x, E = +x). Diagonals are bit combinations, 0 means idle.
@@ -28,9 +27,11 @@ pub const WALK_INPUT_W: u32 = 4u32
 pub const WALK_INPUT_E: u32 = 8u32
 /// Ticks without progress before the bot reports stuck.
 pub const WALK_STUCK_WINDOW: u64 = 45u64
-/// Ticks without a drop of WALK_STUCK_EPS in the distance to the current
-/// waypoint before the bot reports stuck. Meters.
-pub const WALK_STUCK_EPS: f32 = 0.05f32
+/// A tick is progress when the distance to the current waypoint drops by at
+/// least this fraction of the expected step, speed * FIXED_DT. A move up to
+/// 75 degrees off the waypoint still drops it by a quarter step (cos 75 = 0.26),
+/// so a bot moving in its lane or sliding along a wall is not reported stuck.
+pub const WALK_PROGRESS_FRACTION: f32 = 0.25f32
 /// Within this distance of its segment the bot keeps its heading along the
 /// segment instead of correcting, so it does not zigzag around the line (meters).
 pub const WALK_LANE_EPS: f32 = 0.05f32
@@ -150,13 +151,18 @@ priv fn walk_pick_word(x: f32, z: f32, radius: f32, ax: f32, az: f32, bx: f32, b
     best
 }
 
-/// Decides one tick from the current position: the input word toward the
-/// next waypoint, done when every waypoint is within the bot radius, stuck
-/// once the distance to the current waypoint has not dropped by
-/// WALK_STUCK_EPS for WALK_STUCK_WINDOW ticks (sticky: once stuck, the bot
-/// stays stuck).
-pub fn walk_bot_step(mut bot: WalkBot, x: f32, z: f32) -> WalkStep {
+/// Decides one tick from the current position at the given speed (m/s): the
+/// input word toward the next waypoint, done when every waypoint is within the
+/// bot radius, stuck once the distance to the current waypoint has not dropped
+/// by WALK_PROGRESS_FRACTION of the expected step for WALK_STUCK_WINDOW ticks
+/// (sticky: once stuck, the bot stays stuck). A bot without a plan is stuck,
+/// never done.
+pub fn walk_bot_step(mut bot: WalkBot, x: f32, z: f32, speed: f32) -> WalkStep {
     if bot.stuck {
+        return WalkStep { input: 0u32, done: false, stuck: true }
+    }
+    if bot.waypoints.len() == 0u64 {
+        bot.stuck = true
         return WalkStep { input: 0u32, done: false, stuck: true }
     }
     while bot.next < bot.waypoints.len() {
@@ -181,11 +187,12 @@ pub fn walk_bot_step(mut bot: WalkBot, x: f32, z: f32) -> WalkStep {
     }
     let input = walk_pick_word(x, z, bot.radius, from, from_z, target.0, target.1)
     let dist = walk_len(target.0 - x, target.1 - z)
+    let need = WALK_PROGRESS_FRACTION * speed * sang.core.time.FIXED_DT
     if bot.best_dist < 0.0f32 || bot.best_next != bot.next {
         bot.best_next = bot.next
         bot.best_dist = dist
         bot.idle_ticks = 0u64
-    } else if dist + WALK_STUCK_EPS <= bot.best_dist {
+    } else if dist + need <= bot.best_dist {
         bot.best_dist = dist
         bot.idle_ticks = 0u64
     } else {
@@ -232,43 +239,11 @@ pub fn walk_apply_input(world: sang.collision.CollisionWorld, x: f32, z: f32, in
     (moved.0, moved.1)
 }
 
-/// Progress of a step along the input direction: the projection of the
-/// displacement from (x, z) to (moved_x, moved_z) on the unit direction.
-priv fn walk_gain(moved: (f32, f32), x: f32, z: f32, dir: (f32, f32)) -> f32 {
-    (moved.0 - x) * dir.0 + (moved.1 - z) * dir.1
-}
-
-/// The word actually applied this tick. A diagonal that gains less than half
-/// a step is blocked: the single axis that gains most is used instead, so a
-/// wall on one side keeps the free axis open. The log records this word.
-priv fn walk_slide_input(world: sang.collision.CollisionWorld, x: f32, z: f32, input: u32, speed: f32, radius: f32) -> u32 {
-    let axis_x = input & (WALK_INPUT_E | WALK_INPUT_W)
-    let axis_z = input & (WALK_INPUT_N | WALK_INPUT_S)
-    if axis_x == 0u32 || axis_z == 0u32 { return input }
-    let dir = walk_dir_vector(input)
-    let expect = speed * sang.core.time.FIXED_DT
-    let best_gain = walk_gain(walk_apply_input(world, x, z, input, speed, radius), x, z, dir)
-    if best_gain >= 0.5f32 * expect { return input }
-    let best = input
-    let gain_x = walk_gain(walk_apply_input(world, x, z, axis_x, speed, radius), x, z, dir)
-    if gain_x > best_gain {
-        best = axis_x
-        best_gain = gain_x
-    }
-    let gain_z = walk_gain(walk_apply_input(world, x, z, axis_z, speed, radius), x, z, dir)
-    if gain_z > best_gain {
-        best = axis_z
-    }
-    best
-}
-
-/// One full bot tick: decide the input from (x, z), apply the movement (sliding
-/// on the free axis when the diagonal is blocked), and answer the new position
-/// with the step decision. The step carries the word actually applied.
+/// One full bot tick at the given speed (m/s): decide the input from (x, z),
+/// apply the movement, and answer the new position with the step decision.
 pub fn walk_bot_advance(mut bot: WalkBot, world: sang.collision.CollisionWorld, x: f32, z: f32, speed: f32) -> (f32, f32, WalkStep) {
-    let step = walk_bot_step(mut bot, x, z)
+    let step = walk_bot_step(mut bot, x, z, speed)
     let radius = bot.radius
-    let input = walk_slide_input(world, x, z, step.input, speed, radius)
-    let moved = walk_apply_input(world, x, z, input, speed, radius)
-    (moved.0, moved.1, WalkStep { input: input, done: step.done, stuck: step.stuck })
+    let moved = walk_apply_input(world, x, z, step.input, speed, radius)
+    (moved.0, moved.1, step)
 }

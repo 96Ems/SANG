@@ -156,12 +156,12 @@ the exact same positions from the log alone.
 |---|---|
 | `WALK_INPUT_N`, `WALK_INPUT_S`, `WALK_INPUT_W`, `WALK_INPUT_E` | `const u32` direction bits (1/2/4/8), diagonals combine, 0 = idle |
 | `WALK_STUCK_WINDOW` | `const u64 = 45` ticks without progress before stuck |
-| `WALK_STUCK_EPS` | `const f32 = 0.05` progress threshold (meters) |
+| `WALK_PROGRESS_FRACTION` | `const f32 = 0.25` share of the expected step a tick must gain to count as progress |
 | `WalkStep` | `{ pub input: u32, pub done: bool, pub stuck: bool }` |
 | `WalkBot` | planned waypoints + stuck window; radius = arrival distance |
 | `walk_bot_new` | `fn (radius: f32) -> WalkBot` |
 | `walk_bot_plan` | `fn (mut bot: WalkBot, grid: NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> bool` reached |
-| `walk_bot_step` | `fn (mut bot: WalkBot, x: f32, z: f32) -> WalkStep` |
+| `walk_bot_step` | `fn (mut bot: WalkBot, x: f32, z: f32, speed: f32) -> WalkStep` |
 | `walk_dir_vector` | `fn (input: u32) -> (f32, f32)` normalized direction |
 | `walk_apply_input` | `fn (world: CollisionWorld, x: f32, z: f32, input: u32, speed: f32, radius: f32) -> (f32, f32)` |
 | `walk_bot_advance` | `fn (mut bot: WalkBot, world: CollisionWorld, x: f32, z: f32, speed: f32) -> (f32, f32, WalkStep)` |
@@ -179,9 +179,11 @@ while !done && !stuck {
 }
 ```
 
-Each tick the bot picks one of the eight XZ directions whose one-radius step ends nearest the segment between two waypoints (a dead zone of `WALK_LANE_EPS` keeps it on the lane). `walk_bot_advance` returns the word actually applied: when a diagonal is blocked, it slides on the free axis, and the log records that word.
+Each tick the bot picks one of the eight XZ directions whose one-radius step ends nearest the segment between two waypoints (a dead zone of `WALK_LANE_EPS` keeps it on the lane). A blocked diagonal is not corrected by the bot: `walk_apply_input` moves it as the physics layer allows.
 
-`stuck` is sticky and is set when the distance to the current waypoint has not dropped by `WALK_STUCK_EPS` for `WALK_STUCK_WINDOW` ticks; an oscillation is therefore reported too. The bot does not replan by itself: replan from the stop position with `walk_bot_plan`. A wall that appears after planning (grid and world
+`stuck` is sticky. It is set when the distance to the current waypoint has not dropped by `WALK_PROGRESS_FRACTION` of the expected step (`speed * FIXED_DT`) for `WALK_STUCK_WINDOW` ticks; an oscillation is reported too, at any speed. A bot without a plan reports `stuck`, never `done`.
+
+Advice to the caller, not done by the bot: on `stuck`, replan from the stop position with `walk_bot_plan` (the bot keeps the waypoints of the last plan until then). A wall that appears after planning (grid and world
 disagree) makes the bot push, stop progressing, and report stuck: the log
 up to that tick is the replay that shows the problem.
 
