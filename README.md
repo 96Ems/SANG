@@ -759,6 +759,9 @@ Build and launch the separate server with an explicit project root:
 env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
 ```
 
+For [Street](docs/api/mcp.md#try-street), export a standalone copy first:
+the source scene uses parent-relative model paths that MCP rejects.
+
 The agent workflow is **read → check → propose → human review → apply**.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects

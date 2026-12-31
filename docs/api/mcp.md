@@ -32,6 +32,24 @@ refuses a non-directory. A client configuration normally contains only:
 }
 ```
 
+### Try Street
+
+From the repository root, export into a fresh directory before launching
+the server. The original scene references `../../assets/models`; MCP rejects
+parent segments regardless of the configured root. The CLI copies the models
+and license files and rewrites the model paths in the copy.
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./out/sang scene export examples/street/street.scene out/street-mcp --json
+env -u LD_LIBRARY_PATH ./out/sang-mcp --root out/street-mcp
+```
+
+Call `scene.read` and `scene.check` with `{"path":"scene.scene"}`.
+Expect `ok: true` in the check result. Use the returned `base_hash` for
+`scene.propose`; review the candidate before applying it. Edits affect
+only the exported copy. Choose a new directory to keep an earlier session.
+
 The transport is one newline-delimited JSON-RPC 2.0 message per line. Stdout
 is reserved for protocol messages; diagnostics go to stderr. Exit status is
 0 on clean stdin EOF, 1 on stdio failure and 2 on argument/root errors.
