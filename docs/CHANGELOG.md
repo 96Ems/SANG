@@ -7,6 +7,7 @@ not guarantee backward compatibility before 1.0.
 
 ### Added
 - `sang.proofs` prefix exploration (`explore_run`, `sang/proofs/explore.blood`): a light Go-Explore search over a game-defined cell archive within a replay budget, typed as `Reached` or `NotReachedInBudget`; the door level in `examples/proofs` (`proofs --door broken|fixed`) detects a blocking door and replays the fixed level bit for bit.
+- `examples/proofs`: `proofs --districts N [--seed S]` plays N seeded districts with the real traversal bot (no stop at the first rejection), prints a stable JSON report (accepted, rejects by typed cause with a reproduction command, plans and their distribution, tick p50/p95/max against the 600-tick budget) and exits 4 when the reject rate exceeds 0 per mille or the distinct plans fall under the size floor (36 from 600 seeds, 2 from 10, none below 10). Rejection causes are typed (no_target, goal_missed, spawn, clearance, connectivity, collision, replay, tick_budget); a seed range that overflows u64 is a usage error. Jumping variants and render budgets are not measured.
 
 ### Fixed
 - `sang.proofs` replay minimization no longer shifts later inputs: `minimize_begin(log, idle)` replaces a removed input by the game's idle input at the same tick and cuts only the idle tail (breaking change: the `idle` argument is new).
