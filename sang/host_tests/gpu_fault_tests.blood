@@ -12,6 +12,7 @@ namespace sang.host_tests
 //   FAULT_SEND    payload written to a fresh host array (set_* and push_*)
 //   FAULT_TEXTURE GPU texture object (texture)
 //   FAULT_BUFFER  GPU buffer object (buffer)
+//   FAULT_SHADER  shader module (shader), refused during the first frame's prewarm
 //
 // Each lane runs one loading path and cleans up whatever it obtained, on success
 // and on failure. The matrix refuses the first, second and last call of each kind
@@ -23,6 +24,7 @@ pub const FAULT_ARRAY: u64 = 1u64
 pub const FAULT_SEND: u64 = 2u64
 pub const FAULT_TEXTURE: u64 = 3u64
 pub const FAULT_BUFFER: u64 = 4u64
+pub const FAULT_SHADER: u64 = 5u64
 
 const FAULT_LANE_SYNC: u64 = 1u64
 const FAULT_LANE_STAGE: u64 = 2u64
@@ -122,6 +124,9 @@ priv layer GpuHost.Refuse(cfg_box: u64): sang.core.render_api.GpuHost needs { sa
     }
     fn texture(desc: sang.core.render_api.GpuTextureDesc) -> u32 {
         if gpu_fault_hit(cfg_box, FAULT_TEXTURE, 16) { 0u32 } else { sang.core.render_api.GpuHost.texture(desc) }
+    }
+    fn shader(source: [u8]) -> u32 {
+        if gpu_fault_hit(cfg_box, FAULT_SHADER, 18) { 0u32 } else { sang.core.render_api.GpuHost.shader(source) }
     }
     fn buffer(usage: u32, size: u64) -> u32 {
         if gpu_fault_hit(cfg_box, FAULT_BUFFER, 17) { 0u32 } else { sang.core.render_api.GpuHost.buffer(usage, size) }
@@ -463,5 +468,58 @@ test "gpu live counts: 50 load and free cycles on the device keep the counters f
             fault_settle(mut sh)
             assert fault_same(sang.render.gpu_live_counts(), base)
         }
+    }
+}
+// --- Rejected modules: wgpu-native returns a handle for an invalid shader or
+// pipeline and reports the error only through the device. A rejected creation must
+// return 0, or the renderer draws with a broken pipeline and reports success (the
+// blank image of sang scene render without dxcompiler.dll on Windows, PR #33).
+
+priv fn fault_wgsl(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out
+}
+
+test "gpu rejected modules: invalid WGSL and a missing entry point give no handle" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-rejected", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        fault_settle(mut sh)
+        let ok_src = fault_wgsl("@compute @workgroup_size(1) fn main() {}")
+        let bad_src = fault_wgsl("@fragment fn broken( -> {")
+        assert sang.core.render_api.GpuHost.shader(bad_src.view_of()) == 0u32
+        let good = sang.core.render_api.GpuHost.shader(ok_src.view_of())
+        assert good != 0u32
+        let none: Vec<u32> = Vec.with_capacity<u32>(0u64)
+        let layout = sang.core.render_api.GpuHost.pipeline_layout(none.view_of())
+        assert layout != 0u32
+        let missing = fault_wgsl("nope")
+        assert sang.core.render_api.GpuHost.compute_pipeline(layout, good, missing.view_of()) == 0u32
+        let entry = fault_wgsl("main")
+        assert sang.core.render_api.GpuHost.compute_pipeline(layout, good, entry.view_of()) != 0u32
+    }
+}
+
+test "gpu fault: a refused shader during a frame is reported as a GPU error" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box), std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-fault-shader", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        // The preheat (gpu_prewarm, run by fault_settle) builds the render graph and
+        // its shader modules: refuse the first one. It must be reported, not dropped.
+        fault_arm(cfg_box, FAULT_SHADER, 1u64)
+        fault_settle(mut sh)
+        assert fault_seen(cfg_box) > 0u64
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_GPU_INIT
     }
 }
