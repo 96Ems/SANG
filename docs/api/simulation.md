@@ -327,26 +327,32 @@ let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
 
 ## District world — `sang.env.procgen` (`sang/env/procgen/procgen_world.blood`)
 
-One description per district, read by the open-cell grid (navigation), the solid
-boxes (collision) and the batcher geometry (no GLB). Each element has a stable id: a
-hash chain of its parent id, its kind and a position key, never an index in a list.
-District (dx, dz) starts at world position (36 dx, 36 dz).
+One description per district, read by the open-cell grid (navigation) and the solid
+boxes (collision). Geometry is built from the same boxes by `sang.env.procgen_geometry`
+(section below). Each element has a stable id: a hash chain of its parent id, its kind
+and a position key, never an index in a list. District (dx, dz) starts at world
+position (36 dx, 36 dz).
 
 ```text
 pub fn world_id(parent: u64, kind: u64, key: u64) -> u64
 pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistrict
 pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox>
-pub fn world_geometry(d: WorldDistrict) -> sang.render.ProcBatch
+pub fn world_distances(g: ProcGrid, from: u64) -> Vec<u64>
+pub fn world_route(g: ProcGrid, from: u64, to: u64) -> Vec<u64>
 pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport
 ```
 
-- **Hierarchy**: biome, streets (two local lines, 6 x 6 choices), lots (2 x 2 cells
-  around the mid-edge cross), buildings (solid lot cells, height by biome), interiors
-  (rooms, door side: described, not built), props (crate or drum) in courtyards.
-- **Courtyards**: a lot cell that no open cell touches, so it changes the plan but
-  no path.
-- **Variants**: `variant` changes the content (biome, streets, courtyards, heights)
-  under the same structural ids; a building keeps its id from its lot in every variant.
+- **Structure** (seed and position only): biome, the street network, the goal, lots,
+  yards and the prop of each yard. The streets grow from the mid-edge cross (row 4 and
+  column 4, always open, four exits) by random walks (dead ends, turns) and 2 x 2
+  squares. A new cell is placed only with exactly one open neighbour, so the network is a
+  tree plus squares: every open cell is reachable from the start. A yard is an open cell
+  whose only open neighbour is a street, so every yard is accessible.
+- **Goal**: a reachable street cell at least 8 steps from the start when one exists.
+- **Decor** (seed, position and variant): building heights, room counts, door sides and
+  prop kinds. A variant never changes the structure.
+- **Ids**: a prop's id is a hash of (its building, kind, lot index), so it is the same in
+  every variant; a building keeps its id from its lot.
 - **Retouches**: `WorldRetouchLayer` holds `Remove`, `Shift(WorldOffset)` or
   `Replace(kind)` entries keyed by id. A removed element keeps its slot with `live`
   false. A target that is gone is listed in `orphans`; it is never applied to another
@@ -361,14 +367,22 @@ let report = world_apply_retouches(mut d, layer)  // report.applied, report.orph
 
 Public items: `WorldBiome` (`Dense`, `Garden`, `Works`), `world_biome_name`, `WorldInterior`,
 `WorldBuilding`, `WorldObject`, `WorldBox`, `WorldOffset`, `WorldRetouch`, `WorldRetouchOp`
-(`Remove`, `Shift`, `Replace`), `WorldRetouchLayer`, `WorldRetouchReport`,
-`world_district_id`, `world_building_index`, `world_object_index`; kinds `WORLD_KIND_DISTRICT`,
-`WORLD_KIND_CONTENT`, `WORLD_KIND_BIOME`, `WORLD_KIND_STREET`, `WORLD_KIND_LOT`,
-`WORLD_KIND_BUILDING`, `WORLD_KIND_INTERIOR`, `WORLD_KIND_OBJECT`; box kinds
-`WORLD_BOX_BUILDING`, `WORLD_BOX_CRATE`, `WORLD_BOX_DRUM`.
+(`Remove`, `Shift`, `Replace`), `WorldRetouchLayer`, `WorldRetouchReport`, `WORLD_NONE`,
+`world_district_id`, `world_step`, `world_building_index`, `world_object_index`; kinds
+`WORLD_KIND_DISTRICT`, `WORLD_KIND_LAYOUT`, `WORLD_KIND_BIOME`, `WORLD_KIND_STREET`,
+`WORLD_KIND_LOT`, `WORLD_KIND_BUILDING`, `WORLD_KIND_INTERIOR`, `WORLD_KIND_OBJECT`,
+`WORLD_KIND_DECOR`; box kinds `WORLD_BOX_BUILDING`, `WORLD_BOX_CRATE`, `WORLD_BOX_DRUM`.
 
-Not measured here: interior geometry, and the walking gate of `proofs --districts`
-which checks no jump.
+Not built: interior geometry (interiors are described only).
+
+## District geometry — `sang.env.procgen_geometry` (`sang/env/procgen_geometry/procgen_geometry.blood`)
+
+```text
+pub fn world_geometry(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatch
+```
+
+One box per `world_boxes` box, batched by `sang.render.proc_batch`, no GLB. This package
+depends on `sang.render`; `sang.env.procgen` does not.
 
 ## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 

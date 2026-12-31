@@ -162,8 +162,10 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
 - `sang.nav.grid` (`sang/nav/grid/`, deps `sang.collision`, `math`): A* grid
   navigation, flow fields and line queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
-  `sang.assets.gltf`, `sang.render`, `math`): terrain heightfields, surface grids and
-  the district world (31 tests).
+  `sang.assets.gltf`, `math`): terrain heightfields, surface grids and the district
+  world (29 tests).
+- `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, deps `sang.env.procgen`,
+  `sang.render`, `math`): `world_geometry`, one box per world box (5 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
   `sang.assets.gltf`, `math`): `fx_budget`, path helpers and `fx_emit_*` aura
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
@@ -620,12 +622,15 @@ dep `math`, no FFI/GPU/UI). Consumers add
 - `sang/env/procgen/procgen.blood`: deterministic height maps from integer seeds.
 - `sang/env/procgen/procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `sang.assets.gltf.GlbStaticScene`), street grid queries.
-- `sang/env/procgen/procgen_world.blood`: one district (`world_district(seed, dx, dz, variant)`)
-  as biome, streets, lots, buildings, interiors and props, each with a stable id
-  (`world_id`). `world_boxes` gives the solid boxes for collision, `world_geometry` the
-  batcher triangles, `world_apply_retouches` reapplies a layer of hand changes keyed by
-  id. Traps: positions are world metres (district (dx, dz) starts at 36 dx, 36 dz); a
-  removed element keeps its slot with `live` false; a retouch whose id is gone is an orphan.
+- `sang/env/procgen/procgen_world.blood`: one district (`world_district(seed, dx, dz, variant)`):
+  a street tree grown from the mid-edge cross, accessible yards, a goal far from the start,
+  lots, buildings, interiors and props. The variant changes only the decor. Each element has
+  a stable id (`world_id`). `world_boxes` gives the solid boxes for collision;
+  `world_apply_retouches` reapplies a layer of hand changes keyed by id. Traps: positions
+  are world metres (district (dx, dz) starts at 36 dx, 36 dz); a removed element keeps its
+  slot with `live` false; a retouch whose id is gone is an orphan.
+- `sang/env/procgen_geometry/procgen_geometry.blood`: `world_geometry` batches the boxes of a
+  district with `sang.render.proc_batch` (no GLB).
 
 ## Movement controller (package `sang.move.controller`)
 

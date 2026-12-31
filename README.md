@@ -62,7 +62,8 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   feet and hands placed on the world, weapons that avoid walls. Never touches
   the simulation.
 - **Procedural world** (`sang/env/procgen/procgen_world.blood`): one district described
-  as biome, streets, lots, buildings, interiors and props, with path-derived stable ids,
+  as biome, a tree of streets with dead ends and squares, accessible yards, lots, buildings,
+  interiors and props, with path-derived stable ids (the structure is the same in every variant),
   a retouch layer keyed by those ids, and the collision boxes and geometry read from the
   same data (no GLB).
 - **Procedural terrain** (package `sang.env.procgen`,
@@ -188,8 +189,11 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.nav.grid` (`sang/nav/grid/`, `caps: []`, deps `sang.collision` and `math`):
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
-  `sang.assets.gltf`, `sang.render` and `math`): deterministic terrain heightfields,
-  surface grids and the district world (31 tests).
+  `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
+  grids and the district world (29 tests).
+- `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
+  `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
+  (5 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).
@@ -503,7 +507,7 @@ are real memory costs.
 - **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
   districts with the same bot, keeps going after a rejection, and reports the
   typed cause and reproduction command of each one, the distinct plans and the
-  tick percentiles. It fails on a high reject rate or too few plans (300 from 600 seeds). It does not
+  tick percentiles. It fails on a high reject rate or too few distinct street networks (500 from 600 seeds). Routes and decor are reported apart. It does not
   measure jumping variants or render budgets.
 
 ### Scenes and command line
