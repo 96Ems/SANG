@@ -9,9 +9,10 @@ namespace sang_physics
 // Tolerances were fixed before the first run and are not tuned to results.
 
 priv const JTT_DET_STEPS: u64 = 10000u64
+priv const JTT_PI: f32 = 3.1415927f32
 // Expected checksum of jtt_mixed() after JTT_DET_STEPS steps. Pinned so CI
 // can verify bit-exact determinism across platforms (Linux/Windows).
-priv const JTT_DET_CHECKSUM: u64 = 11987833727368995482u64
+priv const JTT_DET_CHECKSUM: u64 = 9221145431737175789u64
 
 priv fn jtt_body(mut w: World, kind: BodyKind, pos: math.Vec3, mass: f32, shape: Shape) -> BodyId fails { PhysicsError } {
     let cds: Vec<ColliderDef> = Vec.with_capacity(1u64)
@@ -351,4 +352,125 @@ test "hinge: determinism — 10000 steps bit-identical, pinned value, stable und
     jtt_steps(mut w3, JTT_DET_STEPS)?
     w3.remove_body(extra)?
     assert w3.checksum() == h1
+}
+
+// Chain of n links hinged in a row from a static pivot, falling under gravity.
+// Link k is centred at x = k + 0.5 and the hinge between links sits at x = k.
+// Returns the largest anchor error seen over the run (World.joint_anchor_error).
+priv fn jtt_chain_error(n: u64, shape: Shape, tip: f32, steps: u64) -> f32 fails { PhysicsError } {
+    let w = World.new(WorldConfig.DEFAULT)
+    let bodies: Vec<BodyId> = Vec.with_capacity(n + 1u64)
+    let hinges: Vec<JointId> = Vec.with_capacity(n)
+    let pivot = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    bodies.push(pivot)
+    for k in 0..n {
+        let m = if k + 1u64 == n { tip } else { 1.0f32 }
+        let b = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new((k + 1u64).to_f32() - 0.5f32, 0.0f32, 0.0f32), m, shape)?
+        bodies.push(b)
+    }
+    for m in 0..n {
+        let h = w.add_hinge(HingeDef { a: bodies[m], b: bodies[m + 1u64], anchor: math.Vec3.new(m.to_f32(), 0.0f32, 0.0f32), axis: math.Vec3.Z })?
+        hinges.push(h)
+    }
+    let worst = 0.0f32
+    for s in 0..steps {
+        w.step(1.0f32 / 60.0f32)?
+        for m in 0..n {
+            let e = w.joint_anchor_error(hinges[m]) ?? 0.0f32
+            if e > worst { worst = e }
+        }
+    }
+    worst
+}
+
+// Known limits, not goals. Each bound is the value measured on this solver
+// (3000 steps, 60 Hz) plus a margin. The chain is a stress case: see
+// docs/api/physics3d.md for the mass ratio and length it is usable for.
+test "hinge: known limit — 3 sphere links (1 kg, r 0.05) stay within 3 cm" {
+    let e = jtt_chain_error(3u64, Shape.Sphere { radius: 0.05f32 }, 1.0f32, 3000u64)?
+    assert e < 0.03f32
+}
+
+test "hinge: known limit — 10 sphere links (1 kg, r 0.05) stay within 8 cm" {
+    let e = jtt_chain_error(10u64, Shape.Sphere { radius: 0.05f32 }, 1.0f32, 3000u64)?
+    assert e < 0.08f32
+}
+
+test "hinge: known limit — 10 sphere links with a 10 kg tip stay within 45 cm" {
+    let e = jtt_chain_error(10u64, Shape.Sphere { radius: 0.05f32 }, 10.0f32, 3000u64)?
+    assert e < 0.45f32
+}
+
+test "hinge: known limit — 10 rod links (1 kg, 1 m) stay within 12 mm" {
+    let rod = Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.05f32, 0.05f32) }
+    let e = jtt_chain_error(10u64, rod, 1.0f32, 3000u64)?
+    assert e < 0.012f32
+}
+
+test "hinge: anchor error is near zero on a healthy hinge" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (_, _, hinge, _) = jtt_pendulum(mut w, 0.6f32)?
+    let worst = 0.0f32
+    for s in 0..600u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let e = w.joint_anchor_error(hinge) ?? 1.0f32
+        if e > worst { worst = e }
+    }
+    assert worst < 1e-3f32
+    let w2 = World.new(WorldConfig.DEFAULT)
+    let (_, hinge2) = jtt_arm(mut w2, .None, .None)?
+    assert w2.joint_anchor_error(hinge2) is .Some(_)
+}
+
+test "hinge: limits outside [-pi, pi] or non-finite fail with InvalidInput" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let pivot = jtt_body(mut w, BodyKind.Static, math.Vec3.ZERO, 1.0f32, Shape.Sphere { radius: 0.01f32 })?
+    let bob = jtt_body(mut w, BodyKind.Dynamic, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1.0f32, Shape.Sphere { radius: 0.02f32 })?
+    let base = HingeDef { a: pivot, b: bob, anchor: math.Vec3.ZERO, axis: math.Vec3.Z }
+    assert jtt_hinge_error(mut w, HingeDef { limits: .Some(HingeLimits { min: -1.0f32, max: 4.0f32 }), ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { limits: .Some(HingeLimits { min: -3.2f32, max: 1.0f32 }), ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { limits: .Some(HingeLimits { min: std.f32.NAN, max: 1.0f32 }), ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { limits: .Some(HingeLimits { min: -1.0f32, max: std.f32.NAN }), ..base }) == .Some(PhysicsError.InvalidInput)
+    assert jtt_hinge_error(mut w, HingeDef { limits: .Some(HingeLimits { min: -JTT_PI, max: JTT_PI }), ..base }) == .None
+    assert w.joint_count() == 1u64
+}
+
+// Full turns: no limit, motor at 3 rad/s. The reported angle is wrapped to
+// [-pi, pi]; its step must stay close to speed * dt once the motor has
+// reached speed, including the steps where the angle wraps through pi.
+test "hinge: the angle wraps through ±pi without a jump" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (arm, hinge) = jtt_arm(mut w, .None, .Some(HingeMotor { speed: 3.0f32, max_torque: 20.0f32 }))?
+    let prev = w.joint_angle(hinge) ?? 0.0f32
+    let wraps = 0u64
+    for k in 0..300u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let th = w.joint_angle(hinge) ?? 0.0f32
+        assert th >= -JTT_PI && th <= JTT_PI
+        let d = th - prev
+        let dd = if d < -JTT_PI { d + 2.0f32 * JTT_PI } else if d > JTT_PI { d - 2.0f32 * JTT_PI } else { d }
+        if d < -JTT_PI { wraps = wraps + 1u64 }
+        if k >= 30u64 { assert std.f32.abs(dd - 3.0f32 / 60.0f32) < 0.005f32 }
+        prev = th
+    }
+    assert wraps >= 1u64
+    let om = w.body_angular_velocity(arm) ?? math.Vec3.ZERO
+    assert std.f32.abs(om.z - 3.0f32) < 0.05f32
+}
+
+// A limit at +pi is the wrap boundary. The motor drives the arm into it; the
+// upper limit must hold it at pi, so the angle does not jump to the lower side.
+// The lower bound contains the pose at creation (angle zero).
+test "hinge: a limit at +pi holds the arm and the angle does not jump to -pi" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let (_, hinge) = jtt_arm(mut w, .Some(HingeLimits { min: -0.5f32, max: JTT_PI }), .Some(HingeMotor { speed: 3.0f32, max_torque: 20.0f32 }))?
+    for k in 0..300u64 {
+        w.step(1.0f32 / 60.0f32)?
+        let th = w.joint_angle(hinge) ?? 0.0f32
+        // Held at pi the wrapped reading may show -pi (same point): test |th|.
+        if k >= 60u64 { assert std.f32.abs(th) > 2.4f32 }
+        assert th <= JTT_PI + 1e-3f32
+    }
+    let th = w.joint_angle(hinge) ?? 0.0f32
+    assert std.f32.abs(th) > 3.0f32
 }

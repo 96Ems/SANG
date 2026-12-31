@@ -12,19 +12,16 @@ namespace sang_physics
 // Solver: World.step runs the hinge solve after the contact solve of every
 // sub-step (solver.blood). Each sub-step runs JT_VEL_ITERS Gauss-Seidel
 // iterations over the active hinges in slot order, starting from zero
-// accumulated impulses. There is no warm starting across sub-steps: the
-// body velocities already contain the impulses of the previous sub-step, so
-// re-applying them counts them twice and the iteration stops converging (a
-// 3-link chain drifted by more than 1 m). Position errors enter as a soft
-// velocity bias (JT_BETA / h), so a fraction JT_BETA of the error is removed
-// per sub-step, and jt_project then moves the bodies so the anchors coincide
-// after each position integration. Without the projection the anchor error
-// is a steady-state value that depends on JT_BETA and on the lever arms
-// (measured: 1.1 cm for a 3-rod chain with JT_BETA = 0.2). Limits are
-// speculative: a limit row also acts before the
-// bound is reached, so the angle cannot cross it within one sub-step; its
-// accumulated impulse stays >= 0 and therefore only pushes. The motor
-// impulse is clamped to max_torque * h per sub-step.
+// accumulated impulses. Position errors enter as a soft velocity bias
+// (JT_BETA / h); after the positions are integrated, jt_project runs
+// JT_POS_ITERS passes that move the bodies so the anchors coincide.
+// Warm starting across sub-steps is not used: re-applying the previous
+// sub-step's impulses did not converge in our measurements (a 3-link chain
+// drifted by more than 1 m, in one variant with a bias-free relax pass).
+// The cause was not established. Limits are speculative: a limit row also
+// acts before the bound is reached, so the angle cannot cross it within one
+// sub-step; its accumulated impulse stays >= 0 and therefore only pushes. The
+// motor impulse is clamped to max_torque * h per sub-step.
 //
 // Formulas, derived here from the rigid-body impulse equations (sequential
 // impulses as in Baraff's rigid body notes, joint rows as in the Box2D
@@ -55,10 +52,14 @@ namespace sang_physics
 
 priv const JT_BETA: f32 = 0.2f32
 priv const JT_VEL_ITERS: u64 = 16u64
-priv const JT_POS_ITERS: u64 = 3u64
+priv const JT_POS_ITERS: u64 = 16u64
+// pi as f32: limits outside [-JT_PI, JT_PI] are refused (see World.add_hinge).
+priv const JT_PI: f32 = 3.1415927f32
 
 /// Lower and upper bound of the relative hinge angle, in radians, measured
-/// from the pose at creation. Positive is a rotation about the axis.
+/// from the pose at creation. Positive is a rotation about the axis. Both
+/// bounds must lie in [-pi, pi]: the angle is wrapped to that range, so a
+/// bound beyond it could never be reached. World.add_hinge refuses others.
 @derive(Copy)
 pub struct HingeLimits {
     pub min: f32
@@ -109,6 +110,8 @@ priv struct Joint {
     pub imp_lo: f32
     pub imp_hi: f32
     pub imp_motor: f32
+    pub ang_last: f32
+    pub ang_unwrapped: f32
 }
 
 /// Joint geometry at the current pose. Positions and axes do not change
@@ -132,7 +135,7 @@ priv struct JtGeom {
 
 /// Adds a hinge between two bodies. Fails with PhysicsError.InvalidInput
 /// (same body twice, no dynamic body, non-finite anchor or axis, zero axis,
-/// min > max, non-finite or negative motor values), StaleId (unknown body)
+/// min > max, limits outside [-pi, pi], non-finite or negative motor values), StaleId (unknown body)
 /// or CapacityFull (more hinges than the world's max_bodies).
 pub fn World.add_hinge(mut w: World, def: HingeDef) -> JointId fails { PhysicsError } {
     if !def.anchor.is_finite() || !def.axis.is_finite() { fail .InvalidInput }
@@ -146,6 +149,7 @@ pub fn World.add_hinge(mut w: World, def: HingeDef) -> JointId fails { PhysicsEr
     if ba.kind != BodyKind.Dynamic && bb.kind != BodyKind.Dynamic { fail .InvalidInput }
     if def.limits is .Some(l) {
         if !std.f32.is_finite(l.min) || !std.f32.is_finite(l.max) || l.min > l.max { fail .InvalidInput }
+        if l.min < -JT_PI || l.max > JT_PI { fail .InvalidInput }
     }
     if def.motor is .Some(m) {
         if !std.f32.is_finite(m.speed) || !std.f32.is_finite(m.max_torque) || m.max_torque < 0.0f32 { fail .InvalidInput }
@@ -173,9 +177,12 @@ pub fn World.add_hinge(mut w: World, def: HingeDef) -> JointId fails { PhysicsEr
         imp_lo: 0.0f32,
         imp_hi: 0.0f32,
         imp_motor: 0.0f32,
+        ang_last: 0.0f32,
+        ang_unwrapped: 0.0f32,
     }
     let slot_opt = w.joints.insert(joint)
     let .Some(slot) = slot_opt else { fail .CapacityFull }
+    w.joint_pairs_dirty = true
     JointId { slot: slot, gen: w.joints.slots[slot.to_u64()].gen }
 }
 
@@ -185,6 +192,22 @@ pub fn World.add_hinge(mut w: World, def: HingeDef) -> JointId fails { PhysicsEr
 pub fn World.remove_joint(mut w: World, id: JointId) fails { PhysicsError } {
     if !w.joints.valid(id.slot, id.gen) { fail .StaleId }
     let _ = w.joints.remove(id.slot)
+    w.joint_pairs_dirty = true
+}
+
+/// Distance between the two anchor points of a hinge at the current poses
+/// (metres): the position error the hinge leaves. Near zero when the hinge
+/// holds; a chain that has come apart shows a large value. .None on a stale
+/// identifier.
+pub fn World.joint_anchor_error(w: World, id: JointId) -> Option<f32> {
+    if !w.joints.valid(id.slot, id.gen) { return .None }
+    let s_opt = w.joints.slots[id.slot.to_u64()].value
+    let .Some(j) = s_opt else { return .None }
+    let ba_opt = body_of(w, j.a)
+    let .Some(ba) = ba_opt else { return .None }
+    let bb_opt = body_of(w, j.b)
+    let .Some(bb) = bb_opt else { return .None }
+    .Some(jt_geom(j, ba, bb).err.length())
 }
 
 /// Number of live hinges.
@@ -215,13 +238,47 @@ priv fn jt_references(w: World, id: BodyId) -> bool {
     false
 }
 
-/// False when a hinge without collide_connected links these two body slots.
-priv fn jt_pair_allowed(w: World, sa: u32, sb: u32) -> bool {
+/// Key of an unordered slot pair: lower slot in the high 32 bits.
+priv fn jt_pair_key(sa: u32, sb: u32) -> u64 {
+    let lo = if sa < sb { sa } else { sb }
+    let hi = if sa < sb { sb } else { sa }
+    lo.to_u64() * 4294967296u64 + hi.to_u64()
+}
+
+/// Rebuilds the sorted keys of the hinges with collide_connected = false.
+/// Runs at the start of World.step after a hinge was added or removed, so the
+/// per-pair filter is a binary search instead of a scan over all hinges.
+priv fn jt_refresh_pairs(mut w: World) {
+    if !w.joint_pairs_dirty { return }
+    w.joint_pairs_dirty = false
+    w.joint_pairs.clear()
     for i in 0..w.joints.slot_count() {
         let s_opt = w.joints.slots[i].value
         let .Some(j) = s_opt else { continue }
         if j.collide_connected { continue }
-        if (j.a.slot == sa && j.b.slot == sb) || (j.a.slot == sb && j.b.slot == sa) { return false }
+        let key = jt_pair_key(j.a.slot, j.b.slot)
+        w.joint_pairs.push(key)
+        let k = w.joint_pairs.len() - 1u64
+        while k > 0u64 && w.joint_pairs[k - 1u64] > key {
+            w.joint_pairs[k] = w.joint_pairs[k - 1u64]
+            k = k - 1u64
+        }
+        w.joint_pairs[k] = key
+    }
+}
+
+/// False when a hinge without collide_connected links these two body slots.
+/// Uses the keys built by jt_refresh_pairs (called at the start of World.step).
+priv fn jt_pair_allowed(w: World, sa: u32, sb: u32) -> bool {
+    if w.joint_pairs.len() == 0u64 { return true }
+    let key = jt_pair_key(sa, sb)
+    let pairs = w.joint_pairs.view_of()
+    let lo = 0u64
+    let hi = pairs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pairs[mid] == key { return false }
+        if pairs[mid] < key { lo = mid + 1u64 } else { hi = mid }
     }
     true
 }
@@ -229,6 +286,7 @@ priv fn jt_pair_allowed(w: World, sa: u32, sb: u32) -> bool {
 /// True when a hinge links the body in this slot to a body that is awake.
 /// Such a body must not fall asleep.
 priv fn jt_linked_awake(w: World, slot: u32) -> bool {
+    if w.joints.len() == 0u64 { return false }
     for i in 0..w.joints.slot_count() {
         let s_opt = w.joints.slots[i].value
         let .Some(j) = s_opt else { continue }
@@ -349,6 +407,7 @@ priv fn jt_limit_target(gap: f32, h: f32) -> f32 {
 
 /// Wakes the sleeping dynamic body of every hinge whose other body is awake.
 priv fn jt_wake_linked(mut w: World) fails { PhysicsError } {
+    if w.joints.len() == 0u64 { return }
     for i in 0..w.joints.slot_count() {
         let s_opt = w.joints.slots[i].value
         let .Some(j) = s_opt else { continue }
@@ -362,6 +421,7 @@ priv fn jt_wake_linked(mut w: World) fails { PhysicsError } {
 /// JT_POS_ITERS linearised steps that make the two anchor points coincide,
 /// i.e. the point impulse J = -K^-1 C applied as a displacement.
 priv fn jt_project(mut w: World) fails { PhysicsError } {
+    if w.joints.len() == 0u64 { return }
     let p = 0u64
     while p < JT_POS_ITERS {
         jt_project_once(mut w)?
@@ -370,24 +430,33 @@ priv fn jt_project(mut w: World) fails { PhysicsError } {
 }
 
 priv fn jt_project_once(mut w: World) fails { PhysicsError } {
-    for i in 0..w.joints.slot_count() {
-        let s_opt = w.joints.slots[i].value
-        let .Some(j) = s_opt else { continue }
-        let (ba, bb) = jt_bodies(w, j)?
-        if !(jt_awake(ba) || jt_awake(bb)) { continue }
-        let g = jt_geom(j, ba, bb)
-        let kinv_opt = jt_point_inverse(g)
-        let .Some(kinv) = kinv_opt else { continue }
-        let imp = kinv.mul_vec3(g.err).neg()
-        jt_nudge(mut w, j.a.slot, imp, g.ra, -1.0f32)
-        jt_nudge(mut w, j.b.slot, imp, g.rb, 1.0f32)
+    let n = w.joints.slot_count()
+    let k = 0u64
+    while k < n {
+        jt_project_one(mut w, k)?
+        k = k + 1u64
     }
+}
+
+priv fn jt_project_one(mut w: World, i: u64) fails { PhysicsError } {
+    let s_opt = w.joints.slots[i].value
+    let .Some(j) = s_opt else { return }
+    let (ba, bb) = jt_bodies(w, j)?
+    if !(jt_awake(ba) || jt_awake(bb)) { return }
+    let g = jt_geom(j, ba, bb)
+    let kinv_opt = jt_point_inverse(g)
+    let .Some(kinv) = kinv_opt else { return }
+    let imp = kinv.mul_vec3(g.err).neg()
+    jt_nudge(mut w, j.a.slot, imp, g.ra, -1.0f32)
+    jt_nudge(mut w, j.b.slot, imp, g.rb, 1.0f32)
 }
 
 /// Sub-step solve, after the contact solve: JT_VEL_ITERS iterations over the
 /// active hinges, from zero accumulated limit and motor impulses.
 priv fn jt_solve(mut w: World, h: f32) fails { PhysicsError } {
+    if w.joints.len() == 0u64 { return }
     let n = w.joints.slot_count()
+    for i in 0..n { jt_unwrap(mut w, i)? }
     for i in 0..n {
         let s_opt = w.joints.slots[i].value
         let .Some(j) = s_opt else { continue }
@@ -395,18 +464,39 @@ priv fn jt_solve(mut w: World, h: f32) fails { PhysicsError } {
     }
     let it = 0u64
     while it < JT_VEL_ITERS {
-        for i in 0..n {
-            let s_opt = w.joints.slots[i].value
-            let .Some(j) = s_opt else { continue }
-            let (ba, bb) = jt_bodies(w, j)?
-            if !(jt_awake(ba) || jt_awake(bb)) { continue }
-            jt_point(mut w, i, h)?
-            jt_axis(mut w, i, h)?
-            jt_limits(mut w, i, h)?
-            jt_motor(mut w, i, h)?
+        let k = 0u64
+        while k < n {
+            jt_solve_one(mut w, k, h)?
+            k = k + 1u64
         }
         it = it + 1u64
     }
+}
+
+// Unwrapped angle for the limits: the reported angle is wrapped to [-pi, pi],
+// so a bound at +pi would see the arm jump to the lower side on crossing it.
+// Each sub-step adds the wrapped change since the previous sub-step.
+priv fn jt_unwrap(mut w: World, i: u64) fails { PhysicsError } {
+    let s_opt = w.joints.slots[i].value
+    let .Some(j) = s_opt else { return }
+    let (ba, bb) = jt_bodies(w, j)?
+    let now = jt_angle(j, ba, bb)
+    let d = now - j.ang_last
+    let dd = if d < -JT_PI { d + 2.0f32 * JT_PI } else if d > JT_PI { d - 2.0f32 * JT_PI } else { d }
+    jt_put(mut w, i, Joint { ang_last: now, ang_unwrapped: j.ang_unwrapped + dd, ..j })
+}
+
+priv fn jt_solve_one(mut w: World, i: u64, h: f32) fails { PhysicsError } {
+    let s_opt = w.joints.slots[i].value
+    let .Some(j) = s_opt else { return }
+    let (ba, bb) = jt_bodies(w, j)?
+    if !(jt_awake(ba) || jt_awake(bb)) { return }
+    jt_point(mut w, i, h)?
+    jt_axis(mut w, i, h)?
+    // Motor before limits: the limit rows are solved last in each iteration, so
+    // a bound is never left violated by the motor's impulse.
+    jt_motor(mut w, i, h)?
+    jt_limits(mut w, i, h)?
 }
 
 /// Inverse of the 3x3 effective mass of the point row (None when singular).
@@ -477,8 +567,8 @@ priv fn jt_limits(mut w: World, i: u64, h: f32) fails { PhysicsError } {
     let k = jt_ang_mass(g, jt_point_inverse(g), g.u, g.u)
     if !(k > 1e-12f32) { return }
     let cur = g.u.dot(bb.angular_velocity.sub(ba.angular_velocity))
-    let tgt_lo = jt_limit_target(g.ang - lim.min, h)
-    let tgt_hi = jt_limit_target(lim.max - g.ang, h)
+    let tgt_lo = jt_limit_target(j.ang_unwrapped - lim.min, h)
+    let tgt_hi = jt_limit_target(lim.max - j.ang_unwrapped, h)
     let lo = std.f32.max(j.imp_lo + (tgt_lo - cur) / k, 0.0f32)
     let hi = std.f32.max(j.imp_hi + (tgt_hi + cur) / k, 0.0f32)
     let d = (lo - j.imp_lo) - (hi - j.imp_hi)
