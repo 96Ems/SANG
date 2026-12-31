@@ -61,12 +61,11 @@ they run anywhere the simulation runs.
   0..5 to the `Input` variants.
 - Minimization, caller-driven pure data (no closures needed):
   `MinimizeSession` + `minimize_begin(log, idle)` + `minimize_candidate(s)` +
-  `minimize_feedback(s, still_fails)` + `minimize_result(s)`. Delta debugging
-  over chunks of the non-idle inputs: a removed input is replaced by the idle
-  input at its own tick, so later inputs never move; the idle tail is cut. The
-  caller re-runs each candidate and reports whether the same failure still
-  occurs; the session converges to a log where idling any remaining chunk no
-  longer reproduces the failure.
+  `minimize_feedback(s, still_fails)` + `minimize_result(s)`. Two phases: idle chunks
+  of the non-idle inputs (same length), then remove chunks of the whole log. The
+  caller re-runs each candidate and reports whether the same failure still occurs;
+  the session converges to a log where neither idling nor removing any remaining
+  chunk still reproduces the failure.
 
 ## Module sang/proofs/walk_bot.blood
 
@@ -113,15 +112,8 @@ Exit codes mirror the `sang` command: 0 all proofs pass, 4 a proof failed,
 
 ## Limits
 
-- ddmin minimizes over chunks of non-idle inputs (single chunks); the result is
-  minimal for that neighborhood, not a global minimum. Kept inputs keep their
-  ticks, so the replay length is the tick of the last kept input plus one.
-- The bot moves on the XZ plane with 8 quantized directions; no jumping, no
-  doors, no dynamic obstacles in this step.
-- Stuck detection is a fixed window (WALK_STUCK_WINDOW ticks without progress);
-  a legitimately slow section longer than the window reports stuck.
-- Replay logs store one u32 per tick; very long sessions grow linearly
-  (4 bytes/tick, ~14 MB/hour).
+- Minimization is minimal for single-chunk moves (idle, then removal), not a
+  global minimum. Each candidate is replayed before it is accepted.
 
 ## Lots
 

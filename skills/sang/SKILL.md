@@ -214,7 +214,7 @@ the root `sang` package is gone.
 - `sang.proofs` (`sang/proofs/`, caps `.Fs`, deps `minimal`, `sang.collision`,
   `sang.nav.grid`, `sang.core.time`): `replay.blood` and `walk_bot.blood`
   (fingerprints, `ProofHasher`/`ProofChain`, replay logs, `MinimizeSession`,
-  traversal bot, `WALK_*` constants); 18 tests. Use `sang.proofs.replay_new`,
+  traversal bot, `WALK_*` constants); 28 tests. Use `sang.proofs.replay_new`,
   `sang.proofs.proof_chain_step`, `sang.proofs.walk_bot_new`, etc.
 - `sang.platform.input` (`sang/platform/input/`, caps [], deps `sang.core.input`
   and `ui`): FFI `sang_gamepad_*` with `gamepad_host.c`, `gamepad_linux.c`,
@@ -1295,7 +1295,7 @@ let back = sang.proofs.replay_read(path)?
 
 // crash delivered with its replay: capture, then minimize (caller re-runs)
 let captured = sang.proofs.replay_prefix(log, failing_tick + 1u64)
-// idle = the game's no-input word; removed inputs keep their tick
+// idle = the game's no-input word: phase 1 idles chunks, phase 2 removes them
 let s = sang.proofs.minimize_begin(move captured, idle)
 while !sang.proofs.minimize_done(s) {
     let cand = sang.proofs.minimize_candidate(s) ?? sang.proofs.replay_new(0u64)

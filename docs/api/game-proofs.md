@@ -2,7 +2,7 @@
 
 Deterministic game proofs (package `sang.proofs`, folder `sang/proofs/`,
 namespace `sang.proofs`, caps `[.Fs]`, deps `minimal`, `sang.collision`,
-`sang.nav.grid`, `sang.core.time`; 24 tests): per-step fingerprints, replay
+`sang.nav.grid`, `sang.core.time`; 28 tests): per-step fingerprints, replay
 logs and comparison, crash replays with minimization, prefix exploration, and a
 traversal bot.
 CPU-only: no GPU, no window, no clock. See [the design](../design/game-proofs.md).
@@ -90,7 +90,7 @@ failure still occurs.
 | `replay_prefix` | `fn (log: ReplayLog, ticks: u64) -> ReplayLog` first ticks, same seed |
 | `MinimizeSession` | delta debugging state over contiguous chunks |
 | `minimize_begin` | `fn (move log: ReplayLog, idle: u32) -> MinimizeSession` |
-| `minimize_candidate` | `fn (s: MinimizeSession) -> Option<ReplayLog>` next chunk of non-idle inputs set to idle (the idle tail cut) |
+| `minimize_candidate` | `fn (s: MinimizeSession) -> Option<ReplayLog>` phase 1: next chunk of the non-idle inputs set to idle; phase 2: next chunk removed |
 | `minimize_feedback` | `fn (mut s: MinimizeSession, still_fails: bool)` in place |
 | `minimize_done` | `fn (s: MinimizeSession) -> bool` |
 | `minimize_result` | `fn (move s: MinimizeSession) -> ReplayLog` shortest log found |
@@ -106,11 +106,13 @@ while !minimize_done(session) {
 let shortest = minimize_result(move session)
 ```
 
-A removed input is replaced by `idle` at its own tick: the kept inputs never
-move, and the trailing idle inputs are cut. The idle tail is tested as the first
-candidate, so the result is always a log the caller tested. A log with no
-non-idle input is returned as it is. The result is minimal for chunks of
-non-idle inputs, not a global minimum.
+The session runs one algorithm in two phases, one candidate at a time. Phase 1
+idles chunks of the non-idle inputs: the log keeps its length and every tick stays
+where it is. Phase 2 removes chunks of the whole log, as delta debugging does: later
+inputs shift. Each candidate is replayed by the caller before the session accepts it,
+so a shifted candidate is kept only if it still reproduces the failure. A log with no
+non-idle input goes straight to phase 2. The result is minimal for those chunk moves,
+not a global minimum.
 
 ## Prefix exploration — `explore.blood`
 
@@ -138,8 +140,7 @@ archive and the same result, bit for bit, on one build and platform. Cells are
 compared exactly: a coarser key merges distinct states and can hide a path.
 
 The demo is `examples/proofs/door.blood`: a 7 by 3 level with a door and a lever.
-`proofs --door broken` reports not reached and a minimal replay that stands in
-front of the closed door (the lever is behind it). `proofs --door fixed` moves
+`proofs --door broken` reports not reached and a minimal replay that pushes the closed door and is refused (the lever is behind it). `proofs --door fixed` moves
 the lever in front of the door, reaches the goal, and the replay replays bit for
 bit after an encode and decode round trip. One JSON object on stdout, exit 0 when
 the report is as expected, 4 otherwise, 2 on usage error.
