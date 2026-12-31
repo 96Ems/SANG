@@ -5,6 +5,9 @@ not guarantee backward compatibility before 1.0.
 
 ## Unreleased
 
+### Added
+- `examples/proofs`: `proofs --districts N [--seed S]` plays N seeded districts with the real traversal bot (no stop at the first rejection), prints a stable JSON report (accepted, rejects by typed cause with a reproduction command, plans and their distribution, tick p50/p95/max against the 600-tick budget) and exits 4 when the reject rate exceeds 0 per mille or the distinct plans fall under min(36, N). Jumping variants and render budgets are not measured.
+
 ### Fixed
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.
 

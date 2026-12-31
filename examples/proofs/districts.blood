@@ -1,0 +1,433 @@
+/// SANG game proofs: the district gate behind `proofs --districts N [--seed S]`.
+///
+/// Each seed builds a 9x9 district with a generator. The real traversal bot
+/// walks it with walk_bot_advance (the step the replay uses too), and a run is
+/// accepted only when every check passes: spawn and goal clearance, a planned
+/// route, no collision, the goal reached, the tick budget, and a replay with
+/// the same bits. A rejected seed keeps its typed cause and the command that
+/// reproduces it (`proofs --district <seed>`). The gate fails when more seeds
+/// than DISTRICT_MAX_REJECT_PERMILLE are rejected, or when the accepted seeds
+/// show fewer than DISTRICT_MIN_PLANS distinct plans.
+///
+/// Not measured here: jumping variants and render budgets. The bot moves on
+/// the XZ plane in 8 quantized directions, and the proofs have no renderer.
+namespace proofs
+
+/// Traversal budget per district, in ticks.
+const DISTRICT_BUDGET_TICKS: u64 = 600u64
+/// Gate: rejected seeds allowed per thousand. 0 means every seed must pass.
+const DISTRICT_MAX_REJECT_PERMILLE: u64 = 0u64
+/// Gate: fewest distinct plans (layout fingerprints) among accepted seeds.
+/// The production generator has 36 target intersections, so 36 plans. A batch
+/// smaller than that must show one distinct plan per seed.
+const DISTRICT_MIN_PLANS: u64 = 36u64
+
+/// Why one seed was not accepted, from the first failing check.
+@derive(Copy)
+enum DistrictOutcome {
+    Accepted
+    SpawnBlocked
+    NoTarget
+    ClearanceBlocked
+    NoPath
+    Stuck
+    Missed
+    Diverged
+    Timeout
+}
+
+/// The typed cause of a rejection, as named in the JSON report.
+@derive(Copy)
+enum DistrictCause {
+    Spawn
+    Connectivity
+    Clearance
+    Collision
+    Objective
+    Replay
+    TickBudget
+}
+
+/// One district run: outcome, target cell index, plan fingerprint and log.
+struct DistrictRun {
+    seed: u64
+    outcome: DistrictOutcome
+    target: u64
+    plan: u64
+    log: sang.proofs.ReplayLog
+}
+
+/// Rejected seeds per cause. Every cause is always written to the JSON.
+@derive(Copy)
+struct DistrictCauses {
+    spawn: u64
+    connectivity: u64
+    clearance: u64
+    collision: u64
+    objective: u64
+    replay: u64
+    tick_budget: u64
+}
+
+/// Result of a batch of seeds.
+struct DistrictReport {
+    first: u64
+    count: u64
+    accepted: u64
+    causes: DistrictCauses
+    reject_seeds: Vec<u64>
+    reject_causes: Vec<DistrictCause>
+    plans: Vec<u64>
+    plan_counts: Vec<u64>
+    tick_hist: Vec<u64>
+    ticks_max: u64
+    plans_floor: u64
+    gate_ok: bool
+}
+
+/// The generator under test: the production district of a seed.
+fn pf_gen_real(seed: u64) -> sang.env.procgen.ProcGrid {
+    sang.env.procgen.proc_district(seed, 0i64, 0i64)
+}
+
+/// The cause of a rejection; None for an accepted run.
+fn pf_outcome_cause(o: DistrictOutcome) -> Option<DistrictCause> {
+    match o {
+        .Accepted => .None,
+        .SpawnBlocked => .Some(.Spawn),
+        .NoTarget => .Some(.Objective),
+        .ClearanceBlocked => .Some(.Clearance),
+        .NoPath => .Some(.Connectivity),
+        .Stuck => .Some(.Collision),
+        .Missed => .Some(.Objective),
+        .Diverged => .Some(.Replay),
+        .Timeout => .Some(.TickBudget),
+    }
+}
+
+/// The JSON name of a cause.
+fn pf_cause_name(c: DistrictCause) -> str {
+    match c {
+        .Spawn => "spawn",
+        .Connectivity => "connectivity",
+        .Clearance => "clearance",
+        .Collision => "collision",
+        .Objective => "objective",
+        .Replay => "replay",
+        .TickBudget => "tick_budget",
+    }
+}
+
+/// The status word of the single-seed command (`proofs --district`).
+fn pf_outcome_status(o: DistrictOutcome) -> str {
+    match o {
+        .Accepted => "reached",
+        .SpawnBlocked => "spawn_blocked",
+        .NoTarget => "missing_target",
+        .ClearanceBlocked => "clearance_blocked",
+        .NoPath => "no_path",
+        .Stuck => "stuck",
+        .Missed => "missed",
+        .Diverged => "diverged",
+        .Timeout => "timeout",
+    }
+}
+
+/// Whether a disc of RADIUS around (x, z) touches no closed cell. The spawn
+/// and the goal need this clearance to be playable.
+fn pf_point_clear(g: sang.env.procgen.ProcGrid, x: f32, z: f32) -> bool {
+    let rows = g.rows.to_i64()
+    let cols = g.cols.to_i64()
+    for r in 0i64..rows {
+        for c in 0i64..cols {
+            if !sang.env.procgen.proc_grid_is_open(g, c, r) {
+                let x0 = g.min_x + c.to_f32() * g.cell
+                let z0 = g.min_z + r.to_f32() * g.cell
+                let x1 = x0 + g.cell
+                let z1 = z0 + g.cell
+                let dx = if x < x0 { x0 - x } else if x > x1 { x - x1 } else { 0.0f32 }
+                let dz = if z < z0 { z0 - z } else if z > z1 { z - z1 } else { 0.0f32 }
+                if dx * dx + dz * dz < RADIUS * RADIUS { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Fingerprint of the open cells of a district: two seeds with the same
+/// streets have the same plan.
+fn pf_layout_hash(g: sang.env.procgen.ProcGrid) -> u64 {
+    let h = 0u64
+    let rows = g.rows.to_i64()
+    let cols = g.cols.to_i64()
+    for r in 0i64..rows {
+        for c in 0i64..cols {
+            let open = if sang.env.procgen.proc_grid_is_open(g, c, r) { 1u64 } else { 0u64 }
+            h = sang.core.base.proc_hash4(h, (r * cols + c).to_u64(), open, 0u64)
+        }
+    }
+    h
+}
+
+/// Plays one seed with the generator build and the traversal bot.
+fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> DistrictRun {
+    let district = build(seed)
+    let log = sang.proofs.replay_new(seed)
+    let plan = pf_layout_hash(district)
+    let col = 0i64
+    let row = 0i64
+    for i in 1i64..8i64 {
+        if sang.env.procgen.proc_grid_run(district, i, 4i64, false) == 7u32 { col = i }
+        if sang.env.procgen.proc_grid_run(district, 4i64, i, true) == 7u32 { row = i }
+    }
+    if col == 0i64 || row == 0i64 {
+        return DistrictRun { seed: seed, outcome: .NoTarget, target: 0u64, plan: plan, log: log }
+    }
+    let target = (row * 9i64 + col).to_u64()
+    let world = sang.collision.collision_world_new_bounds(district.cell, 0.0f32, 0.0f32, 9u64, 9u64)
+    for r in 0i64..9i64 {
+        for c in 0i64..9i64 {
+            if !sang.env.procgen.proc_grid_is_open(district, c, r) {
+                let x = c.to_f32() * district.cell
+                let z = r.to_f32() * district.cell
+                let wall = sang.collision.collision_aabb(x, z, x + district.cell, z + district.cell)
+                let _ = sang.collision.add_box(mut world, wall)
+            }
+        }
+    }
+    let grid = sang.nav.grid.navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 36u64, 36u64, RADIUS)
+    let start = sang.env.procgen.proc_grid_center(district, 0i64, 4i64)
+    let goal = sang.env.procgen.proc_grid_center(district, col, row)
+    if !pf_point_clear(district, start.x, start.z) {
+        return DistrictRun { seed: seed, outcome: .SpawnBlocked, target: target, plan: plan, log: log }
+    }
+    if !pf_point_clear(district, goal.x, goal.z) {
+        return DistrictRun { seed: seed, outcome: .ClearanceBlocked, target: target, plan: plan, log: log }
+    }
+    let bot = sang.proofs.walk_bot_new(RADIUS)
+    if !sang.proofs.walk_bot_plan(mut bot, grid, start.x, start.z, goal.x, goal.z) {
+        return DistrictRun { seed: seed, outcome: .NoPath, target: target, plan: plan, log: log }
+    }
+    let x = start.x
+    let z = start.z
+    for _ in 0u64..DISTRICT_BUDGET_TICKS {
+        let (nx, nz, step) = sang.proofs.walk_bot_advance(mut bot, world, x, z, 6.0f32)
+        x = nx
+        z = nz
+        sang.proofs.replay_push(mut log, step.input)
+        if step.stuck {
+            return DistrictRun { seed: seed, outcome: .Stuck, target: target, plan: plan, log: log }
+        }
+        if step.done {
+            let dx = x - goal.x
+            let dz = z - goal.z
+            if dx * dx + dz * dz > RADIUS * RADIUS {
+                return DistrictRun { seed: seed, outcome: .Missed, target: target, plan: plan, log: log }
+            }
+            let rx = start.x
+            let rz = start.z
+            for word in log.inputs {
+                let pos = sang.proofs.walk_apply_input(world, rx, rz, word, 6.0f32, RADIUS)
+                rx = pos.0
+                rz = pos.1
+            }
+            if log.seed != seed || rx.to_bits() != x.to_bits() || rz.to_bits() != z.to_bits() {
+                return DistrictRun { seed: seed, outcome: .Diverged, target: target, plan: plan, log: log }
+            }
+            return DistrictRun { seed: seed, outcome: .Accepted, target: target, plan: plan, log: log }
+        }
+    }
+    DistrictRun { seed: seed, outcome: .Timeout, target: target, plan: plan, log: log }
+}
+
+/// Plays seeds first .. first + count - 1 and gathers the gate figures. A
+/// rejected seed never stops the batch.
+fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.ProcGrid) -> DistrictReport {
+    let accepted = 0u64
+    let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, objective: 0u64, replay: 0u64, tick_budget: 0u64 }
+    let reject_seeds: Vec<u64> = []
+    let reject_causes: Vec<DistrictCause> = []
+    let plans: Vec<u64> = []
+    let plan_counts: Vec<u64> = []
+    let tick_hist = Vec.filled(DISTRICT_BUDGET_TICKS + 1u64, 0u64)
+    let ticks_max = 0u64
+    for k in 0u64..count {
+        let seed = first + k
+        let run = pf_district_run(seed, build)
+        match pf_outcome_cause(run.outcome) {
+            .Some(cause) => {
+                reject_seeds.push(seed)
+                reject_causes.push(cause)
+                match cause {
+                    .Spawn => { causes.spawn = causes.spawn + 1u64 },
+                    .Connectivity => { causes.connectivity = causes.connectivity + 1u64 },
+                    .Clearance => { causes.clearance = causes.clearance + 1u64 },
+                    .Collision => { causes.collision = causes.collision + 1u64 },
+                    .Objective => { causes.objective = causes.objective + 1u64 },
+                    .Replay => { causes.replay = causes.replay + 1u64 },
+                    .TickBudget => { causes.tick_budget = causes.tick_budget + 1u64 },
+                }
+            },
+            .None => {
+                accepted += 1u64
+                let slot = plans.len()
+                let j = 0u64
+                while j < plans.len() {
+                    if plans[j] == run.plan {
+                        slot = j
+                        break
+                    }
+                    j += 1u64
+                }
+                if slot == plans.len() {
+                    plans.push(run.plan)
+                    plan_counts.push(1u64)
+                } else {
+                    plan_counts[slot] = plan_counts[slot] + 1u64
+                }
+                let t = run.log.inputs.len()
+                tick_hist[t] = tick_hist[t] + 1u64
+                if t > ticks_max { ticks_max = t }
+            },
+        }
+    }
+    let rate_ok = (count - accepted) * 1000u64 <= DISTRICT_MAX_REJECT_PERMILLE * count
+    let plans_floor = if count < DISTRICT_MIN_PLANS { count } else { DISTRICT_MIN_PLANS }
+    let plans_ok = plans.len() >= plans_floor
+    DistrictReport {
+        first: first,
+        count: count,
+        accepted: accepted,
+        causes: causes,
+        reject_seeds: reject_seeds,
+        reject_causes: reject_causes,
+        plans: plans,
+        plan_counts: plan_counts,
+        tick_hist: tick_hist,
+        ticks_max: ticks_max,
+        plans_floor: plans_floor,
+        gate_ok: rate_ok && plans_ok,
+    }
+}
+
+/// The tick count at the given percentile (nearest rank) of the accepted runs.
+fn pf_percentile(hist: Vec<u64>, accepted: u64, pct: u64) -> u64 {
+    if accepted == 0u64 { return 0u64 }
+    let rank = (accepted * pct + 99u64) / 100u64
+    let seen = 0u64
+    let t = 0u64
+    while t < hist.len() {
+        seen += hist[t]
+        if seen >= rank { return t }
+        t += 1u64
+    }
+    0u64
+}
+
+/// The stable JSON report (schema_version 1) of a batch.
+fn pf_districts_json(r: DistrictReport) -> str {
+    let rejected = r.reject_seeds.len()
+    let permille = if r.count == 0u64 { 0u64 } else { rejected * 1000u64 / r.count }
+    let out: str = "{\"schema_version\": 1, \"first_seed\": "
+    out.push(pf_json_quote(std.text.show(r.first)))
+    out.push(", \"count\": ")
+    out.push(std.text.show(r.count))
+    out.push(", \"accepted\": ")
+    out.push(std.text.show(r.accepted))
+    out.push(", \"rejected\": ")
+    out.push(std.text.show(rejected))
+    out.push(", \"reject_permille\": ")
+    out.push(std.text.show(permille))
+    out.push(", \"rejected_by_cause\": {")
+    out.push("\"spawn\": ${r.causes.spawn}, \"connectivity\": ${r.causes.connectivity}, \"clearance\": ${r.causes.clearance}")
+    out.push(", \"collision\": ${r.causes.collision}, \"objective\": ${r.causes.objective}, \"replay\": ${r.causes.replay}")
+    out.push(", \"tick_budget\": ${r.causes.tick_budget}}")
+    out.push(", \"rejects\": [")
+    let i = 0u64
+    while i < rejected {
+        if i > 0u64 { out.push(", ") }
+        let seed = r.reject_seeds[i]
+        let cause = pf_cause_name(r.reject_causes[i])
+        out.push("{\"seed\": \"${seed}\", \"cause\": \"${cause}\", \"reproduce\": \"proofs --district ${seed}\"}")
+        i += 1u64
+    }
+    out.push("]")
+    let distinct = r.plans.len()
+    let min_c = 0u64
+    let max_c = 0u64
+    let j = 0u64
+    while j < distinct {
+        let c = r.plan_counts[j]
+        if j == 0u64 || c < min_c { min_c = c }
+        if c > max_c { max_c = c }
+        j += 1u64
+    }
+    out.push(", \"plans\": {\"distinct\": ${distinct}, \"min_count\": ${min_c}, \"max_count\": ${max_c}, \"by_plan\": [")
+    j = 0u64
+    while j < distinct {
+        if j > 0u64 { out.push(", ") }
+        out.push("{\"plan\": \"${r.plans[j]}\", \"count\": ${r.plan_counts[j]}}")
+        j += 1u64
+    }
+    out.push("]}")
+    let p50 = pf_percentile(r.tick_hist, r.accepted, 50u64)
+    let p95 = pf_percentile(r.tick_hist, r.accepted, 95u64)
+    out.push(", \"ticks\": {\"p50\": ${p50}, \"p95\": ${p95}, \"max\": ${r.ticks_max}, \"budget\": ${DISTRICT_BUDGET_TICKS}}")
+    out.push(", \"not_measured\": [\"jump_variants\", \"render_budgets\"]")
+    let pass: str = if r.gate_ok { "true" } else { "false" }
+    out.push(", \"gate\": {\"max_reject_permille\": ${DISTRICT_MAX_REJECT_PERMILLE}, \"min_plans\": ${r.plans_floor}, \"pass\": ${pass}}}\n")
+    out
+}
+
+/// `proofs --districts N [--seed S]`: prints the JSON report; exit 0 when the
+/// gate passes, 4 when it fails, 2 on a usage error.
+fn pf_districts_cmd(rest: [str]) -> u8 needs { std.sys.Stdio } {
+    let usage = "usage: proofs --districts <count> [--seed <first>]\n"
+    if rest.len() != 1u64 && !(rest.len() == 3u64 && rest[1u64] == "--seed") {
+        pf_out(usage)
+        return 2u8
+    }
+    let count = try { std.num.parse_u64(rest[0u64])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            pf_out(usage)
+            return 2u8
+        },
+    }
+    let first = 0u64
+    if rest.len() == 3u64 {
+        first = try { std.num.parse_u64(rest[2u64])? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                pf_out(usage)
+                return 2u8
+            },
+        }
+    }
+    if count == 0u64 {
+        pf_out(usage)
+        return 2u8
+    }
+    let report = pf_districts_run(first, count, pf_gen_real)
+    pf_out(pf_districts_json(report))
+    if report.gate_ok { 0u8 } else { 4u8 }
+}
+
+/// `proofs --district <seed>`: one seed, its status word and its input log.
+fn pf_district_report(raw: str) -> u8 needs { std.sys.Stdio } {
+    let seed = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            pf_out("{\"status\":\"invalid_seed\"}\n")
+            return 2u8
+        },
+    }
+    let run = pf_district_run(seed, pf_gen_real)
+    let status = pf_outcome_status(run.outcome)
+    let log = run.log
+    let out = "{\"seed\":\"${seed}\",\"status\":\"${status}\",\"target_cell\":${run.target},\"ticks\":${log.inputs.len()},\"inputs\":["
+    for i in 0u64..log.inputs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.text.show(log.inputs[i]))
+    }
+    out.push("]}\n")
+    pf_out(out)
+    if status == "reached" { 0u8 } else { 4u8 }
+}
