@@ -125,8 +125,11 @@ result, `isError` results included. The whole `tools/list` result is also
 committed as a snapshot, `docs/api/schemas/mcp-tools-v1.json`, with
 `schema_version: 1`. Changing a tool name, description, input schema or output
 schema changes the snapshot: regenerate it with `--update-snapshot` (below) and
-review the diff. The schemas leave extra fields allowed, so adding a field is
-not breaking; removing or retyping one is.
+review the diff. Each schema root is `type: object`. The published schemas leave extra fields
+allowed: clients must ignore fields they do not know. A breaking change (removing
+or retyping a field, or changing its meaning) comes with a new `schema_version`.
+The contract test is stricter than the published schema: every property that a
+real response carries must be declared, so an undeclared field fails the test.
 
 ## Operation format
 
@@ -293,8 +296,14 @@ read, check, propose and apply through stdio. Apply is refused without
 `confirm`, refused for a foreign proposal id, and only then writes; the written
 bytes are re-read and must match the candidate. A replay of an applied proposal
 and a propose on an old base are refused as `stale_base`. The preview is the
-semantic diff of `scene.propose` (operations and block counts); no image is
-rendered, because `sang scene render` needs a GPU window.
+semantic diff of `scene.propose`, and an image preview. When a wgpu adapter
+exists (hardware or software, for example WARP on Windows), the candidate is
+written into an isolated copy and `sang scene render` renders it next to the
+original, in a headless surface; the two PNGs are checked (signature, chunk
+CRCs, size) and must differ, and the original export must stay unchanged. The
+render step runs in `--render auto` mode by default: without an adapter it
+prints `NOT RUN` with the reason, which is never counted as passed. `--render
+require` makes the preview mandatory; the Windows job in `windows.yml` uses it.
 
 The script also checks that each `examples/scenes/broken` file returns its
 expected rule through `scene.check`. Those files refer to assets with `../../../`,
