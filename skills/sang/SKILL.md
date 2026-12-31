@@ -687,6 +687,7 @@ the game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
 ./scripts/blood build sang_cli.main --release -o out/sang
 
 # create a minimal standalone project that loads a scene
+./out/sang doctor . --json
 ./out/sang new /path/to/project
 
 # 1. write or edit: one block per entity, one value per line, stable ids

@@ -785,6 +785,10 @@ On both systems: **Blood** 0.0.26 (pre-alpha), **wgpu-native** 29.0.1.1, and
 
 ## Installation as a dependency
 
+Before `sang new`, run `sang doctor [sang-root] --json` to check that the
+scaffold package manifests and build wrapper are readable. This read-only
+check does not probe the compiler, drivers or GPU.
+
 SANG is a multi-package workspace: there is no `sang` package to depend on.
 Place a SANG checkout inside your project (`vendor/sang/`, a copy or a Git
 submodule) and list your game package plus the SANG packages in the
