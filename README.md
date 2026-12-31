@@ -64,7 +64,8 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Procedural world** (`sang/env/procgen/procgen_world.blood`): one district described
   as biome, streets, lots, buildings, interiors and props, with path-derived stable ids,
   a retouch layer keyed by those ids, and the collision boxes and geometry read from the
-  same data (no GLB).
+  same data (no GLB). Missions (a key, a door, a shortcut) are an overlay on it, with an
+  independent verifier and a no-jump variant.
 - **Procedural terrain** (package `sang.env.procgen`,
   `sang/env/procgen/procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`sang/env/procgen/procgen_surface.blood`): batched ground and
@@ -189,7 +190,7 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
   `sang.assets.gltf`, `sang.render` and `math`): deterministic terrain heightfields,
-  surface grids and the district world (31 tests).
+  surface grids, the district world and missions (38 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).

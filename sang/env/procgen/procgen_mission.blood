@@ -1,0 +1,285 @@
+namespace sang.env.procgen
+
+// ============================================================================
+// sang::procgen_mission - a key, a door and a shortcut laid on a district.
+//
+// A mission is an overlay on a WorldDistrict: the world itself (streets,
+// buildings, props, ids) is never changed, so a retouch keyed by id survives
+// a change of mission. The overlay gives the collision boxes (mission_boxes):
+// the world boxes, minus the shortcut's building cell, plus the door panel.
+//
+// The generator (mission_generate) is bounded and deterministic: it picks a
+// door on the route from start to objective, keeps the door a real lock, puts
+// the key on the start side (reachable without the door, not on a prop), and,
+// for an infiltration, opens a shortcut through one building cell that joins
+// the two sides of the door. A no-jump variant has no shortcut: a building
+// (height above a 1.5 m step) cannot be crossed without a jump.
+//
+// The verifier (mission_verify) knows nothing of the generator. It takes the
+// grid and a layout and checks by search with the door closed or open: the key
+// is reachable without the door, the objective is reachable with the key, the
+// door is a real lock (the objective is not reachable without the key, unless
+// a shortcut bypasses it), and a shortcut crosses a building. A broken layout
+// is refused with its typed fault.
+// ============================================================================
+
+/// Box kind of a door panel in mission_boxes (world box kinds are 0 to 2).
+pub const MISSION_BOX_DOOR: u32 = 3u32
+
+/// Kind of the mission id key (see world_id). Private to the generator.
+const MISSION_KIND: u64 = 9u64
+
+/// Cell index meaning "none" for the door, the key and the shortcut.
+pub const MISSION_NONE: u64 = 81u64
+
+/// The goal of a mission: infiltration keeps a shortcut, a chase has none.
+@derive(Copy)
+pub enum MissionKind {
+    Infiltration
+    Chase
+}
+
+/// A mission laid on a district. start and objective are the district's
+/// start and goal; door, key and shortcut are cells (MISSION_NONE when absent).
+@derive(Copy)
+pub struct MissionLayout {
+    pub kind: MissionKind
+    pub start: u64
+    pub key: u64
+    pub door: u64
+    pub shortcut: u64
+    pub objective: u64
+    pub no_jump: bool
+}
+
+/// Why a layout is refused by mission_verify. Valid means every check passes.
+@derive(Copy)
+pub enum MissionFault {
+    Valid
+    OutOfRange
+    DoorNotStreet
+    JumpRequired
+    ShortcutNotBypass
+    KeyUnreachable
+    ObjectiveUnreachable
+    NoLock
+}
+
+/// The JSON name of a fault.
+pub fn mission_fault_name(f: MissionFault) -> str {
+    match f {
+        .Valid => "valid",
+        .OutOfRange => "out_of_range",
+        .DoorNotStreet => "door_not_street",
+        .JumpRequired => "jump_required",
+        .ShortcutNotBypass => "shortcut_not_bypass",
+        .KeyUnreachable => "key_unreachable",
+        .ObjectiveUnreachable => "objective_unreachable",
+        .NoLock => "no_lock",
+    }
+}
+
+/// A neighbour of cell c in direction k (0 west, 1 east, 2 north, 3 south),
+/// or None outside the district.
+fn mission_step(c: u64, k: u64) -> Option<u64> {
+    let col = (c % 9u64).to_i64()
+    let row = (c / 9u64).to_i64()
+    let nc = if k == 0u64 { col - 1i64 } else if k == 1u64 { col + 1i64 } else { col }
+    let nr = if k == 2u64 { row - 1i64 } else if k == 3u64 { row + 1i64 } else { row }
+    if nc < 0i64 || nr < 0i64 || nc >= 9i64 || nr >= 9i64 { return .None }
+    .Some((nr * 9i64 + nc).to_u64())
+}
+
+/// Cells reachable from `from` over 4-neighbour steps. Open street cells pass,
+/// and so does `extra` (a shortcut). The door passes only when door_open.
+fn mission_reach(g: ProcGrid, from: u64, door: u64, door_open: bool, extra: u64) -> Vec<bool> {
+    let seen: Vec<bool> = []
+    for _ in 0u64..81u64 { seen.push(false) }
+    let queue: Vec<u64> = []
+    seen[from] = true
+    queue.push(from)
+    let head = 0u64
+    while head < queue.len() {
+        let c = queue[head]
+        head += 1u64
+        for k in 0u64..4u64 {
+            match mission_step(c, k) {
+                .Some(n) => {
+                    if !seen[n] && (g.open[n] || n == extra) && (n != door || door_open) {
+                        seen[n] = true
+                        queue.push(n)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    seen
+}
+
+/// One shortest route of open street cells from `from` to `to`, both included;
+/// empty when there is none.
+fn mission_path(g: ProcGrid, from: u64, to: u64) -> Vec<u64> {
+    let parent: Vec<u64> = []
+    for _ in 0u64..81u64 { parent.push(MISSION_NONE) }
+    let seen: Vec<bool> = []
+    for _ in 0u64..81u64 { seen.push(false) }
+    let queue: Vec<u64> = []
+    seen[from] = true
+    queue.push(from)
+    let head = 0u64
+    while head < queue.len() {
+        let c = queue[head]
+        head += 1u64
+        for k in 0u64..4u64 {
+            match mission_step(c, k) {
+                .Some(n) => {
+                    if !seen[n] && g.open[n] {
+                        seen[n] = true
+                        parent[n] = c
+                        queue.push(n)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let rev: Vec<u64> = []
+    if !seen[to] { return rev }
+    let c = to
+    rev.push(c)
+    while c != from {
+        c = parent[c]
+        rev.push(c)
+    }
+    let out: Vec<u64> = []
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Whether a cell is next to a cell marked in `set`.
+fn mission_touches(set: Vec<bool>, cell: u64) -> bool {
+    for k in 0u64..4u64 {
+        match mission_step(cell, k) {
+            .Some(n) => {
+                if set[n] { return true }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Whether a live prop of the district stands on this cell.
+fn mission_has_prop(d: WorldDistrict, cell: u64) -> bool {
+    for o in d.objects {
+        if o.live && o.cell == cell { return true }
+    }
+    false
+}
+
+/// Lays a mission on the district of a seed. The door is the first route cell
+/// (probed from the seed) that is a real lock with a key on its start side;
+/// None when no route cell qualifies.
+@overflow(wrap)
+pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump: bool) -> Option<MissionLayout> {
+    let start = 36u64
+    let objective = (d.goal_row * 9i64 + d.goal_col).to_u64()
+    let path = mission_path(d.grid, start, objective)
+    let len = path.len()
+    if len < 5u64 { return .None }
+    let h = sang.core.base.proc_hash4(d.id, MISSION_KIND, seed, 0u64)
+    let span = len - 3u64
+    let wants_shortcut = match kind {
+        .Infiltration => !no_jump,
+        .Chase => false,
+    }
+    for t in 0u64..span {
+        let door = path[2u64 + sang.core.base.proc_hash_u64(h ^ t) % span]
+        let before = mission_reach(d.grid, start, door, false, MISSION_NONE)
+        if before[objective] { continue }
+        let keys: Vec<u64> = []
+        for c in 0u64..81u64 {
+            if before[c] && c != start && !mission_has_prop(d, c) { keys.push(c) }
+        }
+        if keys.len() == 0u64 { continue }
+        let key = keys[sang.core.base.proc_hash_u64(h ^ (t + 1u64)) % keys.len()]
+        let shortcut = MISSION_NONE
+        if wants_shortcut {
+            let after = mission_reach(d.grid, objective, door, false, MISSION_NONE)
+            let options: Vec<u64> = []
+            for x in 0u64..81u64 {
+                if !d.grid.open[x] && mission_touches(before, x) && mission_touches(after, x) { options.push(x) }
+            }
+            if options.len() > 0u64 {
+                shortcut = options[sang.core.base.proc_hash_u64(h ^ 5u64) % options.len()]
+            }
+        }
+        return .Some(MissionLayout { kind: kind, start: start, key: key, door: door, shortcut: shortcut, objective: objective, no_jump: no_jump })
+    }
+    .None
+}
+
+/// Checks a layout against the grid, by search, without the generator.
+pub fn mission_verify(d: WorldDistrict, m: MissionLayout) -> MissionFault {
+    if m.start >= 81u64 || m.key >= 81u64 || m.door >= 81u64 || m.objective >= 81u64 { return .OutOfRange }
+    if m.shortcut > MISSION_NONE { return .OutOfRange }
+    if !d.grid.open[m.door] { return .DoorNotStreet }
+    if m.shortcut != MISSION_NONE {
+        if m.no_jump { return .JumpRequired }
+        if d.grid.open[m.shortcut] { return .ShortcutNotBypass }
+    }
+    let before = mission_reach(d.grid, m.start, m.door, false, MISSION_NONE)
+    if !before[m.key] { return .KeyUnreachable }
+    let with_key = mission_reach(d.grid, m.start, m.door, true, MISSION_NONE)
+    if !with_key[m.objective] { return .ObjectiveUnreachable }
+    if before[m.objective] { return .NoLock }
+    if m.shortcut != MISSION_NONE {
+        let bypass = mission_reach(d.grid, m.start, m.door, false, m.shortcut)
+        if !bypass[m.objective] { return .ShortcutNotBypass }
+    }
+    .Valid
+}
+
+/// The solid boxes of a mission: the world boxes without the shortcut's
+/// building cell, plus the door panel across its street cell.
+pub fn mission_boxes(d: WorldDistrict, m: MissionLayout) -> Vec<WorldBox> {
+    let out: Vec<WorldBox> = []
+    let cell = d.grid.cell
+    let sx = d.grid.min_x + ((m.shortcut % 9u64).to_f32()) * cell
+    let sz = d.grid.min_z + ((m.shortcut / 9u64).to_f32()) * cell
+    for w in world_boxes(d) {
+        let is_shortcut = m.shortcut != MISSION_NONE && w.kind == WORLD_BOX_BUILDING && w.x0 == sx && w.z0 == sz
+        if !is_shortcut { out.push(w) }
+    }
+    let dx0 = d.grid.min_x + ((m.door % 9u64).to_f32()) * cell
+    let dz0 = d.grid.min_z + ((m.door / 9u64).to_f32()) * cell
+    out.push(WorldBox { x0: dx0, z0: dz0, x1: dx0 + cell, z1: dz0 + cell, height: 2.4f32, kind: MISSION_BOX_DOOR })
+    out
+}
+
+/// The result of a change of mission type: the new layout and how many of its
+/// cells (door, key, shortcut) differ from the old one. The world is untouched.
+@derive(Copy)
+pub struct MissionChange {
+    pub layout: MissionLayout
+    pub changed: u64
+}
+
+/// Changes the mission type of a district, recomputing only the layout.
+pub fn mission_retype(d: WorldDistrict, seed: u64, old: MissionLayout, kind: MissionKind) -> Option<MissionChange> {
+    match mission_generate(d, seed, kind, old.no_jump) {
+        .Some(m) => {
+            let changed = 0u64
+            if m.door != old.door { changed += 1u64 }
+            if m.key != old.key { changed += 1u64 }
+            if m.shortcut != old.shortcut { changed += 1u64 }
+            .Some(MissionChange { layout: m, changed: changed })
+        },
+        .None => .None,
+    }
+}

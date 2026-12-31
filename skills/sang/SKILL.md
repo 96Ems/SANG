@@ -163,7 +163,7 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
   navigation, flow fields and line queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
   `sang.assets.gltf`, `sang.render`, `math`): terrain heightfields, surface grids and
-  the district world (31 tests).
+  the district world and missions (38 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
   `sang.assets.gltf`, `math`): `fx_budget`, path helpers and `fx_emit_*` aura
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
@@ -624,7 +624,11 @@ dep `math`, no FFI/GPU/UI). Consumers add
   as biome, streets, lots, buildings, interiors and props, each with a stable id
   (`world_id`). `world_boxes` gives the solid boxes for collision, `world_geometry` the
   batcher triangles, `world_apply_retouches` reapplies a layer of hand changes keyed by
-  id. Traps: positions are world metres (district (dx, dz) starts at 36 dx, 36 dz); a
+  id. Missions: `mission_generate(d, seed, .Infiltration, no_jump)` lays a door, a key and a
+  shortcut as an overlay (`mission_boxes` gives the collision boxes); `mission_verify` checks any
+  layout by search and returns a `MissionFault`; `mission_retype` changes the kind and reports the
+  changed cells. Traps: `mission_generate` returns None on a route too short for a key; the world is never changed.
+  Traps: positions are world metres (district (dx, dz) starts at 36 dx, 36 dz); a
   removed element keeps its slot with `live` false; a retouch whose id is gone is an orphan.
 
 ## Movement controller (package `sang.move.controller`)

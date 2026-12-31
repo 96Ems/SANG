@@ -370,6 +370,41 @@ Public items: `WorldBiome` (`Dense`, `Garden`, `Works`), `world_biome_name`, `Wo
 Not measured here: interior geometry, and the walking gate of `proofs --districts`
 which checks no jump.
 
+## Missions — `sang.env.procgen` (`sang/env/procgen/procgen_mission.blood`)
+
+A key, a door and a shortcut laid on a district as an overlay: the world (streets,
+buildings, props, ids, retouches) is never changed. Missions are bounded and
+deterministic, and a layout is checked by an independent search.
+
+```text
+pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump: bool) -> Option<MissionLayout>
+pub fn mission_verify(d: WorldDistrict, m: MissionLayout) -> MissionFault
+pub fn mission_boxes(d: WorldDistrict, m: MissionLayout) -> Vec<WorldBox>
+pub fn mission_retype(d: WorldDistrict, seed: u64, old: MissionLayout, kind: MissionKind) -> Option<MissionChange>
+pub fn mission_fault_name(f: MissionFault) -> str
+```
+
+- **Route**: the start (cell 36) to the goal, by a shortest route of open cells. The
+  door is a route cell (not the first two) that is a real lock: the goal is not
+  reachable without it. The key is on the start side, not on a prop.
+- **Infiltration**: a shortcut opens through one building cell that joins the two
+  sides of the door. **Chase** and the **no-jump** variant have no shortcut: a building
+  is taller than a 1.5 m step, so crossing it needs a jump.
+- **Verifier**: `Valid`, or the first fault: `OutOfRange`, `DoorNotStreet`,
+  `JumpRequired`, `ShortcutNotBypass`, `KeyUnreachable`, `ObjectiveUnreachable`, `NoLock`.
+- **Type change**: `mission_retype` keeps the door and the key of a seed for every
+  kind, so an infiltration becomes a chase with one changed cell (the shortcut).
+- **Overlay**: `mission_boxes` drops the shortcut's building box and adds a door panel
+  (`MISSION_BOX_DOOR`); the key is data only, not a box.
+
+Traps: `mission_generate` returns None when the route is too short to hold a door and
+a key (a goal one or two cells from the start). Walking is not measured here: no bot
+plays the missions yet.
+
+Public items: `MISSION_BOX_DOOR`, `MISSION_NONE`, `MissionKind` (`Infiltration`, `Chase`),
+`MissionLayout`, `MissionFault` (`Valid`, `OutOfRange`, `DoorNotStreet`, `JumpRequired`,
+`ShortcutNotBypass`, `KeyUnreachable`, `ObjectiveUnreachable`, `NoLock`), `MissionChange`.
+
 ## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 
 Pure and deterministic module (no service, no clock) for ground and building
