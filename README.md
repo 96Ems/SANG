@@ -962,7 +962,7 @@ sang_physics/  optional rigid-body package (sang_physics, 125 tests) + sang_phys
 viewer/        demo viewer executable (namespace sang_viewer)
 cli/           'sang' command-line application (namespace sang_cli)
 editor/        visual scene editor executable (namespace sang_editor; 22 tests)
-mcp/           MCP stdio scene server (namespace sang_mcp; 14 tests)
+mcp/           MCP stdio scene server (namespace sang_mcp; 17 tests, two require symlinks)
 examples/      example programs and proofs (examples/README.md; minimal is the pure witness package with EngineState)
 docs/          documentation (API reference, guides, SCENES.md, CLI.md)
 assets/        test models (GLB fixtures with their licenses)

@@ -231,7 +231,13 @@ preserved and reported rather than overwritten.
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
 
-The 14 package tests cover modern discovery and metadata, legacy initialize,
+On Windows hosts without symbolic link creation rights (error 1314), run
+`blood test --release sang_mcp --skip-tag symlink` for the portable subset.
+This excludes two tests and is not a full pass. Run `blood test --release
+sang_mcp --tag symlink` on a capable host. Windows CI requires both steps;
+the unfiltered suite still runs both groups.
+
+The package tests cover modern discovery and metadata, legacy initialize,
 deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
 read/check with unchanged bytes and mtime, symlink/traversal refusal,
 asset path/symlink escape, stateless propose/apply across fresh servers, stale replay, confirmation,
