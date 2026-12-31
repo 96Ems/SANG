@@ -412,15 +412,15 @@ crowds. Pure Blood; searches reuse a `NavScratch` and never reallocate
 | `NAV_NONE` | `u64` sentinel — no cell / no predecessor |
 | `NAV_FAR` | `u32` sentinel — unreachable cell in a flow field |
 | `NavGrid` | struct — `cell`, `origin_x`, `origin_z`, `w`, `h`, `radius`; cell (cx, cz) has index cz * w + cx |
-| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; cell <= 0 becomes 1 |
+| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; an edge between two open neighbors is kept only when a circle of `radius` can follow the straight segment between their centers without touching a collider or leaving the bounds; cell <= 0 becomes 1 |
 | `navgrid_index(g, x, z)` | `-> Option<u64>` — cell of a world position, None outside |
 | `navgrid_center(g, i)` | `-> (f32, f32)` — cell center |
 | `navgrid_blocked(g, i)` | `-> bool` — out-of-range reads as blocked |
-| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — supercover grid line of sight (corner crossings check both sides); false outside |
+| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — true when a circle of the grid radius can move on the straight segment without touching a collider or leaving the bounds (exact segment-to-shape distance, not the cells it crosses); false when an end is outside the grid |
 | `NavScratch` | struct — reusable search buffers (g_score, came, state, heap, queue) |
 | `nav_scratch_new(g)` | `-> NavScratch` — preallocated for the grid |
 | `NavPath` | struct — `points: Vec<(f32, f32)>` smoothed waypoints, `reached: bool` |
-| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); both ends snap to the nearest open cell; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; exact target appended when reached and visible |
+| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); both ends snap to the nearest open cell; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; the path starts at the caller position (`from`), and `reached` is false when the segment from there to the first cell center is not clear; every returned segment is clear for the radius; exact target appended when reached and visible |
 | `FlowField` | struct — `target` cell + distance field |
 | `flow_field_build(g, mut s, to_x, to_z)` | `-> FlowField` — BFS distance field from the (snapped) target, 8 directions, same corner rule; allocates its dist Vec once per build |
 | `flow_field_dist(f, i)` | `-> u32` — steps to the target, `NAV_FAR` when unreachable |
