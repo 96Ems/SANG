@@ -229,6 +229,10 @@ Operations:
   disk (also every 500 ms in the windowed loop): a clean working document
   reloads (refreshing notes, light and ambient drafts); unsaved local edits
   report a conflict in the status bar without overwriting or losing them.
+  Editing, undo, redo and accepting a proposal cannot clear the conflict.
+  **Overwrite** saves local edits only if the last observed disk contents
+  still match; **Discard edits** reloads from disk after successful parsing.
+  The read before atomic replacement is not a lock against concurrent writers.
   **Export** writes a standalone folder like `sang scene export` (canonical
   `scene.scene` with paths rewritten to `models/<file>`, copied models, and
   license/readme files when present); non-empty targets are refused.

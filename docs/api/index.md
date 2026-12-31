@@ -56,7 +56,7 @@ dependencies, capabilities and test counts.
 
 | Program | Package | Folder | Role |
 |---|---|---|---|
-| `sang view` toolchain | `sang_cli` | `cli/` | Scene listing, check/fix, reversible edits, notes, expand, export, headless scene render, cinematic check/render/record, `sang new` project scaffold |
+| `sang view` toolchain | `sang_cli` | `cli/` | Scene listing, check/fix, reversible edits, notes, expand, export, headless scene render, cinematic check/render/record, `sang doctor` scaffold file checks, `sang new` project scaffold |
 | `sang-editor` | `sang_editor` | `editor/` | Visual scene editor sharing the scene file and operations with the CLI |
 | `sang-mcp` | `sang_mcp` | `mcp/` | Stdio JSON-RPC scene server for agents |
 | `sang-viewer` | `sang_viewer` | `viewer/` | Demo viewer, HDR loop and GPU proof boards |

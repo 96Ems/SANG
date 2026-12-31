@@ -687,6 +687,7 @@ the game logic. See `docs/SCENES.md` (format, rules, repairs), `docs/CLI.md`
 ./scripts/blood build sang_cli.main --release -o out/sang
 
 # create a minimal standalone project that loads a scene
+./out/sang doctor . --json
 ./out/sang new /path/to/project
 
 # 1. write or edit: one block per entity, one value per line, stable ids
@@ -807,6 +808,8 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 - `scene_check` findings are listed and clickable (select their target). A
   change of the scene file on disk reloads only when there are no unsaved local
   edits; otherwise the status bar reports a conflict without losing edits.
+  Ordinary saves and accepted proposals do not override a conflict. Choose
+  **Overwrite** to keep local edits or **Discard edits** to load the disk scene.
 - Export writes a standalone folder (`scene.scene`, `models/`, `licenses/`)
   and refuses a non-empty target.
 - The message box is opt-in: `--command <cmd>` or `SANG_EDITOR_COMMAND`;
@@ -840,6 +843,15 @@ Build and launch it with an explicit root:
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/path/to/project
 ```
+
+For Street, run `./out/sang scene export examples/street/street.scene out/street-mcp --json`
+into a fresh directory. Start `sang-mcp --root out/street-mcp` and use
+`scene.scene` as the tool path. The source scene contains `..` asset segments;
+changing the server root does not make them valid.
+
+When Windows denies symbolic link creation, `blood test --release sang_mcp --skip-tag symlink`
+runs only the portable subset. Report the two excluded tests separately;
+CI also runs `blood test --release sang_mcp --tag symlink`.
 
 Use the workflow **read → check → propose → human review → apply**:
 
