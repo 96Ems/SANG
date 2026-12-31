@@ -342,7 +342,7 @@ pub fn world_route(g: ProcGrid, from: u64, to: u64) -> Vec<u64>
 pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport
 ```
 
-- **Structure** (seed and position only): biome, the street network, the goal, lots,
+- **Layout** (seed and position only): biome, the street network, the goal, lots,
   yards and the prop of each yard. The streets grow from the mid-edge cross (row 4 and
   column 4, always open, four exits) by random walks (dead ends, turns) and 2 x 2
   squares. A new cell is placed only with exactly one open neighbour, so the network is a
@@ -350,7 +350,7 @@ pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> 
   whose only open neighbour is a street, so every yard is accessible.
 - **Goal**: a reachable street cell at least 8 steps from the start when one exists.
 - **Decor** (seed, position and variant): building heights, room counts, door sides and
-  prop kinds. A variant never changes the structure.
+  prop kinds. A variant never changes the layout.
 - **Ids**: a prop's id is a hash of (its building, kind, lot index), so it is the same in
   every variant; a building keeps its id from its lot.
 - **Retouches**: `WorldRetouchLayer` holds `Remove`, `Shift(WorldOffset)` or

@@ -64,7 +64,7 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   the simulation.
 - **Procedural world** (`sang/env/procgen/procgen_world.blood`): one district described
   as biome, a tree of streets with dead ends and squares, accessible yards, lots, buildings,
-  interiors and props, with path-derived stable ids (the structure is the same in every variant),
+  interiors and props, with path-derived stable ids (the layout is the same in every variant),
   a retouch layer keyed by those ids, and the collision boxes and geometry read from the
   same data (no GLB).
 - **Procedural terrain** (package `sang.env.procgen`,
