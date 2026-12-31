@@ -183,34 +183,75 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
 bodies (at least one dynamic) at a world anchor, with a world axis taken at
 creation. The anchor is kept coincident (3 rows), the two axes stay parallel
 (2 rows), and the optional `HingeLimits { min, max }` (radians, from the pose at
-creation) and `HingeMotor { speed, max_torque }` (rad/s, N·m) act about the axis.
-Contacts between the two bodies are off unless `collide_connected: true`.
+creation, both within [-pi, pi]) and `HingeMotor { speed, max_torque }` (rad/s,
+N·m) act about the axis. Contacts between the two bodies are off unless
+`collide_connected: true`. Invalid input fails with `PhysicsError.InvalidInput`:
+same body twice, no dynamic body, non-finite or zero axis, min > max, a limit
+outside [-pi, pi] or non-finite, a negative or non-finite motor value.
 
 - `World.joint_angle(id) -> Option<f32>`: relative angle, positive about the
-  axis, zero at creation; `.None` on a stale id. `World.joint_count()`,
-  `World.remove_joint(id)` (`StaleId` when stale).
+  axis, zero at creation, wrapped to [-pi, pi]; `.None` on a stale id. Limits
+  act on an unwrapped angle, so a bound at +pi holds the arm at pi and the
+  wrapped reading does not jump to the lower side.
+- `World.joint_anchor_error(id) -> Option<f32>`: distance between the two anchor
+  points at the current poses, in metres; `.None` on a stale id. It is the
+  position error the hinge leaves: near zero when the hinge holds. Read it to
+  detect a chain that has come apart.
+- `World.joint_count()`, `World.remove_joint(id)` (`StaleId` when stale).
 - A body still referenced by a hinge cannot be removed: `remove_body` fails
   with `PhysicsError.JointAttached`. Remove the hinge first.
-- Solver: the hinge rows run after the contact solve of each sub-step (16
-  Gauss-Seidel iterations in slot order), then a position projection (3
-  passes) makes the anchors coincide. No warm starting across sub-steps. Limit
-  rows are speculative (the angle cannot cross a bound within a sub-step) and
-  the motor impulse is capped at `max_torque * h`, so it stalls under a
-  heavier load. A sleeping body linked to an awake one wakes up, and a body
-  linked to an awake one does not fall asleep.
-- Cost: capacity is `max_bodies` hinges per world. The collide filter scans
-  the hinges for each broadphase pair, which is fine for tens of hinges.
+- Solver: each sub-step runs 16 Gauss-Seidel iterations over the hinges in slot
+  order (point, axis, motor, limits: limits last, so a bound is not left
+  violated by the motor), then 16 position passes move the bodies so the
+  anchors coincide. There is no warm starting across sub-steps: in our
+  measurements, re-applying the previous sub-step's impulses did not converge
+  (a 3-link chain drifted by more than 1 m in one variant). The cause was not
+  established. Limits are speculative; the motor impulse is clamped to
+  `max_torque * h` per sub-step, so it stalls under a heavier load.
+- Sleep: a sleeping body linked to an awake one wakes up; a body linked to an
+  awake one does not fall asleep.
+- Cost: with no hinge in the world, every hinge function returns at once. With
+  hinges, the `collide_connected` filter is a binary search over sorted pair keys,
+  rebuilt when hinges are added or removed. Capacity is `max_bodies` hinges.
 - Validated by `sang_physics/joint_tests.blood` on known answers: pendulum
-  period (within 2 %), energy (not above +1 %), anchor drift (under 1 mm over
-  10 000 pendulum steps; under 1 mm for a 3-rod chain over 600 steps),
-  vertical-axis door unmoved by gravity, limit stop and hold, motor speed in
-  30 steps, motor stall under load, chain and collision rules, removal rules.
-- Not covered: CCD on a hinged body (the linear clamp can move it off its
-  anchor), and axis alignment is solved at velocity level only. The chain
-  test uses 1 m rods: a sphere-link chain (about 0.001 kg m^2 of inertia per
-  link) measured 1.65 cm of drift before the position projection and was not
-  measured again after it. The formulas were derived in `joint.blood`, not
-  checked line by line against Box2D or Jolt.
+  period (within 2 %), energy (not above +1 %), anchor error (under 1 mm over
+  600 pendulum steps), vertical-axis door unmoved by gravity, limit stop and
+  hold, the angle wrapping through pi, motor speed and stall, chain bounds
+  (below), collide filter and removal rules.
+
+### Chain accuracy (measured, this solver, 60 Hz, 3000 steps, release)
+
+Links are 1 m apart, the pivot is static, the chain falls from horizontal. The
+value is the largest anchor error over the run and all hinges. "Before" is
+the previous revision (3 position passes), "after" is the current one (16).
+The test bounds are these values plus a margin: known limits, not goals.
+
+| Chain | Before (3 passes) | After (16 passes) | Test bound |
+|---|---|---|---|
+| 3 sphere links, 1 kg (radius 0.05 m) | 3.5 cm | 1.8 cm | < 3 cm |
+| 10 sphere links, 1 kg | 9.3 cm | 4.8 cm | < 8 cm |
+| 10 sphere links, last link 10 kg | 5.15 m | 0.29 m | < 45 cm |
+| 10 rod links, 1 kg (1 m long) | 1.0 cm | 0.76 cm | < 1.2 cm |
+| 3 rod links, 600 steps | 0.069 cm | 0.0007 cm | < 1 mm |
+
+Limit of use: the solver was measured on chains of up to 10 links with a mass
+ratio up to 10:1 (the 10 kg tip). Beyond that, and for longer chains, nothing
+was measured. Warm starting, a bias-free relax pass (soft step) and a
+symmetric sweep were tried and not kept: see the `joint.blood` header.
+
+Cost, this machine (release): 10 sphere links, 3000 steps: 2.8 s with 3 passes,
+4.0 s with 16 (about +44 %; the test's own per-step readings are included).
+Cost with no hinge: see the bench line of the PR.
+
+Advised: doors, levers and hinged props, and short light chains (up to 3 links
+of 1 kg). Not advised: long chains (10 links or more) carrying a heavy load,
+where the anchor error reaches tens of centimetres. Check
+`joint_anchor_error` if the chain must stay connected.
+
+Not covered: CCD on a hinged body (the linear clamp can move it off its
+anchor), axis alignment at velocity level only, and joint types other than
+hinges. The formulas were derived in `joint.blood`, not checked line by line
+against Box2D or Jolt.
 
 ## Known gaps (later lots)
 

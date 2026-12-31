@@ -1107,9 +1107,9 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   `JointId`; `w.joint_angle(id)` gives the angle (zero at creation).
 - Traps: `remove_body` fails with `JointAttached` while a hinge references the
   body (remove the hinge with `remove_joint` first). Contacts between the two
-  bodies are off unless `collide_connected: true`. Use rod-like links for
-  chains: sphere links (about 0.001 kg m^2 each) were less accurate before the
-  position projection, and that case was not re-measured after it.
+  bodies are off unless `collide_connected: true`. Chain accuracy is bounded (see docs/api/physics3d.md):
+  3 sphere links 1.8 cm, 10 sphere links with a 10 kg tip 0.29 m. Use short light
+  chains only; check `joint_anchor_error`.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 
