@@ -122,9 +122,19 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 - The deferred G-buffer has four colour targets (13 bytes per sample, limit 32),
   and the command stream carries up to four targets per pass. A pass with more is
   refused with `GPU_ERR_PASS_TARGETS` (25), not dropped.
-- Limits: the merged R1 world batches and the cutout passes sample base colour
-  and normal maps only. Alpha MASK and multi-scattering compensation are out of
-  scope.
+- Not done for point 16 (each is a separate change):
+  - **Environment (IBL) with textured models.** `--hdr-env`, `--hdr-neon`,
+    `--hdr-wet`, `--hdr-fog` route the model through the static loader, which
+    refuses texture references (`1 texture reference(s) not supported`).
+  - **Wet ground with textured models.** Same route: the puddle effect is not
+    available with metallicRoughness or occlusion maps on the model.
+  - **Normal maps on cutouts.** The cutout passes sample base colour and normal
+    maps only; occlusion, metallicRoughness and emissive are not applied there.
+  - **Foliage.** Alpha MASK is not implemented, so foliage cards and cutouts
+    from glTF are opaque.
+  - **GGX energy.** The engine's Smith-Schlick G (k = alpha/2) loses about 4 %
+    against exact height-correlated Smith at alpha 0.5 (0.661 against 0.688 at
+    normal incidence). Equal at alpha 1. Multi-scattering compensation is absent.
 
 Public names added by this increment:
 
