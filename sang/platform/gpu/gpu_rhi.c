@@ -648,6 +648,11 @@ static void run_compute(WGPUCommandEncoder encoder, const uint32_t *c) {
 	wgpuComputePassEncoderRelease(pass);
 }
 
+// Set when a pass asks for more colour targets than the pipelines carry; read
+// back by sang_gpu_stream_error so the caller reports it, not a generic failure.
+static uint32_t stream_error = 0u;
+#define STREAM_ERR_PASS_TARGETS 1u
+
 // Returns 0 when a command is malformed or names an object that does not exist.
 static int execute(WGPUCommandEncoder encoder, const uint32_t *words, size_t count) {
 	WGPURenderPassEncoder pass = NULL;
@@ -656,6 +661,7 @@ static int execute(WGPUCommandEncoder encoder, const uint32_t *words, size_t cou
 		const uint32_t *c = words + at;
 		size = command_size(c, count - at);
 		void *object = NULL;
+		if (size == 0u && c[0] == C_BEGIN_RENDER && count - at >= 2u && c[1] > 4u) stream_error = STREAM_ERR_PASS_TARGETS;
 		if (size == 0u || (c[0] >= C_END_RENDER && c[0] <= C_DRAW_INDEXED && !pass)) {
 			ok = 0;
 			break;
@@ -728,11 +734,18 @@ static int submit(WGPUCommandEncoder encoder) {
 
 // Records into the frame of the window host. Only inside sang_gpu_frame.
 uint32_t sang_gpu_record(const uint32_t *words, size_t count) {
+	stream_error = 0u;
 	return g.encoder && execute(g.encoder, words, count) ? 1u : 0u;
+}
+
+// 1 when the last record or run was refused for a pass with too many targets.
+uint32_t sang_gpu_stream_error(void) {
+	return stream_error;
 }
 
 // Runs a stream on its own, before the frame being recorded.
 uint32_t sang_gpu_run(const uint32_t *words, size_t count) {
+	stream_error = 0u;
 	WGPUCommandEncoder encoder = g.device && g.queue ? wgpuDeviceCreateCommandEncoder(g.device, NULL) : NULL;
 	if (!encoder) return 0u;
 	const int ok = execute(encoder, words, count);
