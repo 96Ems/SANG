@@ -399,13 +399,57 @@ uint32_t sang_gpu_sampler(const SamplerDesc *in) {
 	return add_object(K_SAMPLER, wgpuDeviceCreateSampler(g.device, &d));
 }
 
+// wgpu-native returns a handle for a shader or pipeline it rejected, and reports
+// the rejection only through the device error stream. Each creation below runs in
+// a validation error scope: a rejected object is released and the creation gives
+// 0, which the renderer reports as a GPU error. Otherwise the frame is drawn with
+// a broken pipeline and the command reports success.
+typedef struct { int done, failed; } ScopeOutcome;
+static ScopeOutcome scope_outcome; // static: a late callback must not reach a dead stack frame
+
+static void on_scope_pop(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
+	(void)message; (void)u1; (void)u2;
+	scope_outcome.done = 1;
+	scope_outcome.failed = status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError;
+}
+
+static void scope_push(void) {
+	if (g.device) wgpuDevicePushErrorScope(g.device, WGPUErrorFilter_Validation);
+}
+
+// Ends the scope opened by scope_push: true when the device rejected the object.
+// Unknown outcome counts as rejected.
+static int scope_rejected(void) {
+	scope_outcome.done = 0;
+	scope_outcome.failed = 0;
+	WGPUPopErrorScopeCallbackInfo info = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+	info.mode = WGPUCallbackMode_AllowProcessEvents;
+	info.callback = on_scope_pop;
+	wgpuDevicePopErrorScope(g.device, info);
+	for (int spins = 0; !scope_outcome.done && spins < 1000; spins++) wgpuDevicePoll(g.device, 1, NULL);
+	return !scope_outcome.done || scope_outcome.failed;
+}
+
+// Adds a creation made inside a scope_push, or releases it when the device rejected it.
+static uint32_t add_checked(uint32_t kind, void *object) {
+	if (scope_rejected()) {
+		if (object) {
+			Object rejected = { object, kind, 0u };
+			release_object(&rejected);
+		}
+		return 0u;
+	}
+	return add_object(kind, object);
+}
+
 uint32_t sang_gpu_shader(const uint8_t *source, size_t size) {
 	if (!g.device) return 0u;
 	WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
 	wgsl.code = text(source, size);
 	WGPUShaderModuleDescriptor d = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
 	d.nextInChain = &wgsl.chain;
-	return add_object(K_SHADER, wgpuDeviceCreateShaderModule(g.device, &d));
+	scope_push();
+	return add_checked(K_SHADER, wgpuDeviceCreateShaderModule(g.device, &d));
 }
 
 #define MAX_BINDINGS 24u
@@ -543,7 +587,8 @@ uint32_t sang_gpu_render_pipeline(const PipelineDesc *in, const uint8_t *vs, siz
 	d.multisample.count = 1u;
 	d.multisample.mask = 0xFFFFFFFFu;
 	d.fragment = fs_size ? &fragment : NULL;
-	return add_object(K_RENDER_PIPELINE, wgpuDeviceCreateRenderPipeline(g.device, &d));
+	scope_push();
+	return add_checked(K_RENDER_PIPELINE, wgpuDeviceCreateRenderPipeline(g.device, &d));
 }
 
 uint32_t sang_gpu_compute_pipeline(uint32_t layout, uint32_t shader, const uint8_t *entry, size_t entry_size) {
@@ -554,7 +599,8 @@ uint32_t sang_gpu_compute_pipeline(uint32_t layout, uint32_t shader, const uint8
 	d.layout = l;
 	d.compute.module = m;
 	d.compute.entryPoint = text(entry, entry_size);
-	return add_object(K_COMPUTE_PIPELINE, wgpuDeviceCreateComputePipeline(g.device, &d));
+	scope_push();
+	return add_checked(K_COMPUTE_PIPELINE, wgpuDeviceCreateComputePipeline(g.device, &d));
 }
 
 uint32_t sang_gpu_timestamps(uint32_t count) {
