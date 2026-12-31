@@ -502,6 +502,11 @@ are real memory costs.
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
+- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
+  districts with the same bot, keeps going after a rejection, and reports the
+  typed cause and reproduction command of each one, the distinct plans and the
+  tick percentiles. It fails on a high reject rate or too few plans. It does not
+  measure jumping variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
