@@ -13,8 +13,9 @@ namespace sang_physics
 // sub-step (solver.blood). Each sub-step runs JT_VEL_ITERS Gauss-Seidel
 // iterations over the active hinges in slot order, starting from zero
 // accumulated impulses. Position errors enter as a soft velocity bias
-// (JT_BETA / h); after the positions are integrated, jt_project runs
-// JT_POS_ITERS passes that move the bodies so the anchors coincide.
+// (JT_BETA / h); after the positions are integrated, jt_project runs up to
+// JT_POS_ITERS passes that move the bodies so the anchors coincide, and stops
+// once a pass leaves every anchor error below JT_POS_TOL.
 // Warm starting across sub-steps is not used: re-applying the previous
 // sub-step's impulses did not converge in our measurements (a 3-link chain
 // drifted by more than 1 m, in one variant with a bias-free relax pass).
@@ -53,6 +54,10 @@ namespace sang_physics
 priv const JT_BETA: f32 = 0.2f32
 priv const JT_VEL_ITERS: u64 = 16u64
 priv const JT_POS_ITERS: u64 = 16u64
+// Projection stops once a pass leaves every anchor error below this (metres).
+// 1e-5 m is 100 times below the chain bounds in joint_tests.blood (1e-3 for
+// the short chain) and far above float32 rounding at 1 m (about 1e-7).
+priv const JT_POS_TOL: f32 = 1e-5f32
 // pi as f32: limits outside [-JT_PI, JT_PI] are refused (see World.add_hinge).
 priv const JT_PI: f32 = 3.1415927f32
 
@@ -77,7 +82,6 @@ pub struct HingeMotor {
 /// Definition of a hinge. anchor (world point) and axis (world direction)
 /// are taken at creation. At least one of the two bodies must be dynamic.
 /// Contacts between the two bodies are off unless collide_connected is set.
-@derive(Copy)
 pub struct HingeDef {
     pub a: BodyId
     pub b: BodyId
@@ -94,7 +98,6 @@ pub struct HingeDef {
 /// the current sub-step (they are clamped, so they must persist across
 /// iterations): imp_lo and imp_hi (limit rows, >= 0), imp_motor (signed,
 /// capped at max_torque * h).
-@derive(Copy)
 priv struct Joint {
     pub a: BodyId
     pub b: BodyId
@@ -117,7 +120,6 @@ priv struct Joint {
 /// Joint geometry at the current pose. Positions and axes do not change
 /// during the velocity solve of a sub-step, so this is recomputed per row
 /// from the body states without drift.
-@derive(Copy)
 priv struct JtGeom {
     pub ra: math.Vec3
     pub rb: math.Vec3
@@ -284,7 +286,7 @@ priv fn jt_bodies(w: World, j: Joint) -> (Body, Body) fails { PhysicsError } {
     (ba, bb)
 }
 
-priv fn jt_put(mut w: World, i: u64, j: Joint) {
+priv fn jt_put(mut w: World, i: u64, move j: Joint) {
     w.joints.slots[i].value = .Some(j)
 }
 
@@ -384,37 +386,44 @@ priv fn jt_wake_linked(mut w: World) fails { PhysicsError } {
 }
 
 /// Position projection, after the positions of a sub-step are integrated:
-/// JT_POS_ITERS linearised steps that make the two anchor points coincide,
-/// i.e. the point impulse J = -K^-1 C applied as a displacement.
+/// at most JT_POS_ITERS passes that make the two anchor points coincide (the
+/// point impulse J = -K^-1 C applied as a displacement). A pass returns the
+/// largest anchor error it found; the projection stops once that is below
+/// JT_POS_TOL, so a resting or light chain does not pay for all passes.
 priv fn jt_project(mut w: World) fails { PhysicsError } {
     if w.joints.len() == 0u64 { return }
     let p = 0u64
     while p < JT_POS_ITERS {
-        jt_project_once(mut w)?
+        let worst = jt_project_once(mut w)?
+        if worst < JT_POS_TOL { return }
         p = p + 1u64
     }
 }
 
-priv fn jt_project_once(mut w: World) fails { PhysicsError } {
+priv fn jt_project_once(mut w: World) -> f32 fails { PhysicsError } {
     let n = w.joints.slot_count()
+    let worst = 0.0f32
     let k = 0u64
     while k < n {
-        jt_project_one(mut w, k)?
+        let e = jt_project_one(mut w, k)?
+        if e > worst { worst = e }
         k = k + 1u64
     }
+    worst
 }
 
-priv fn jt_project_one(mut w: World, i: u64) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
-    let .Some(j) = s_opt else { return }
+priv fn jt_project_one(mut w: World, i: u64) -> f32 fails { PhysicsError } {
+    let s_opt = w.joints.slots[i].value.clone()
+    let .Some(j) = s_opt else { return 0.0f32 }
     let (ba, bb) = jt_bodies(w, j)?
-    if !(jt_awake(ba) || jt_awake(bb)) { return }
+    if !(jt_awake(ba) || jt_awake(bb)) { return 0.0f32 }
     let g = jt_geom(j, ba, bb)
     let kinv_opt = jt_point_inverse(g)
-    let .Some(kinv) = kinv_opt else { return }
+    let .Some(kinv) = kinv_opt else { return 0.0f32 }
     let imp = kinv.mul_vec3(g.err).neg()
     jt_nudge(mut w, j.a.slot, imp, g.ra, -1.0f32)
     jt_nudge(mut w, j.b.slot, imp, g.rb, 1.0f32)
+    g.err.length()
 }
 
 /// Sub-step solve, after the contact solve: JT_VEL_ITERS iterations over the
@@ -424,7 +433,7 @@ priv fn jt_solve(mut w: World, h: f32) fails { PhysicsError } {
     let n = w.joints.slot_count()
     for i in 0..n { jt_unwrap(mut w, i)? }
     for i in 0..n {
-        let s_opt = w.joints.slots[i].value
+        let s_opt = w.joints.slots[i].value.clone()
         let .Some(j) = s_opt else { continue }
         jt_put(mut w, i, jt_zeroed(j))
     }
@@ -443,7 +452,7 @@ priv fn jt_solve(mut w: World, h: f32) fails { PhysicsError } {
 // so a bound at +pi would see the arm jump to the lower side on crossing it.
 // Each sub-step adds the wrapped change since the previous sub-step.
 priv fn jt_unwrap(mut w: World, i: u64) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
+    let s_opt = w.joints.slots[i].value.clone()
     let .Some(j) = s_opt else { return }
     let (ba, bb) = jt_bodies(w, j)?
     let now = jt_angle(j, ba, bb)
@@ -452,17 +461,24 @@ priv fn jt_unwrap(mut w: World, i: u64) fails { PhysicsError } {
     jt_put(mut w, i, Joint { ang_last: now, ang_unwrapped: j.ang_unwrapped + dd, ..j })
 }
 
+// One velocity iteration of one hinge. The geometry and the point inverse do
+// not change while the velocities iterate (positions and rotations are fixed
+// within a sub-step), so they are computed once here and shared by the rows.
+// Each row returns its impulse; the hinge is written back once.
 priv fn jt_solve_one(mut w: World, i: u64, h: f32) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
+    let s_opt = w.joints.slots[i].value.clone()
     let .Some(j) = s_opt else { return }
     let (ba, bb) = jt_bodies(w, j)?
     if !(jt_awake(ba) || jt_awake(bb)) { return }
-    jt_point(mut w, i, h)?
-    jt_axis(mut w, i, h)?
+    let g = jt_geom(j, ba, bb)
+    let kinv = jt_point_inverse(g)
+    let _ = jt_point(mut w, j, g, kinv, h)?
+    let _ = jt_axis(mut w, j, g, kinv, h)?
     // Motor before limits: the limit rows are solved last in each iteration, so
     // a bound is never left violated by the motor's impulse.
-    jt_motor(mut w, i, h)?
-    jt_limits(mut w, i, h)?
+    let x = jt_motor(mut w, j, g, kinv, h)?
+    let lim = jt_limits(mut w, j, g, kinv, h)?
+    jt_put(mut w, i, Joint { imp_motor: x, imp_lo: lim.0, imp_hi: lim.1, ..j })
 }
 
 /// Inverse of the 3x3 effective mass of the point row (None when singular).
@@ -480,30 +496,25 @@ priv fn jt_point_apply(g: JtGeom, x: math.Vec3) -> math.Vec3 {
     x.scale(g.ma + g.mb).sub(ta).sub(tb)
 }
 
-/// Point row: the anchors coincide, J = -K^-1 (Cdot + (beta/h) C).
-priv fn jt_point(mut w: World, i: u64, h: f32) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
-    let .Some(j) = s_opt else { return }
+/// Point row: the anchors coincide. Returns the delta impulse on B,
+/// J = -K^-1 (Cdot + (beta/h) C); zero when the point block is singular.
+priv fn jt_point(mut w: World, j: Joint, g: JtGeom, kinv_opt: Option<math.Mat3>, h: f32) -> math.Vec3 fails { PhysicsError } {
+    let .Some(kinv) = kinv_opt else { return math.Vec3.ZERO }
     let (ba, bb) = jt_bodies(w, j)?
-    let g = jt_geom(j, ba, bb)
-    let kinv_opt = jt_point_inverse(g)
-    let .Some(kinv) = kinv_opt else { return }
     let va = ba.linear_velocity.add(ba.angular_velocity.cross(g.ra))
     let vb = bb.linear_velocity.add(bb.angular_velocity.cross(g.rb))
     let rhs = vb.sub(va).add(g.err.scale(JT_BETA / h))
     let imp = kinv.mul_vec3(rhs).neg()
     sp_apply(mut w, j.a.slot, imp, g.ra, -1.0f32)
     sp_apply(mut w, j.b.slot, imp, g.rb, 1.0f32)
+    imp
 }
 
 /// Axis row: the two axes stay parallel. Solves the 2x2 system
 /// lambda = -K2^-1 (rate + (beta/h) e) in the plane perpendicular to u.
-priv fn jt_axis(mut w: World, i: u64, h: f32) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
-    let .Some(j) = s_opt else { return }
+/// Returns the angular impulse applied to B (and minus it to A).
+priv fn jt_axis(mut w: World, j: Joint, g: JtGeom, kinv: Option<math.Mat3>, h: f32) -> math.Vec3 fails { PhysicsError } {
     let (ba, bb) = jt_bodies(w, j)?
-    let g = jt_geom(j, ba, bb)
-    let kinv = jt_point_inverse(g)
     let (p1, p2) = sp_tangent_basis(g.u)
     let err = g.u.cross(g.v)
     let wrel = bb.angular_velocity.sub(ba.angular_velocity)
@@ -513,25 +524,23 @@ priv fn jt_axis(mut w: World, i: u64, h: f32) fails { PhysicsError } {
     let k12 = jt_ang_mass(g, kinv, p1, p2)
     let k22 = jt_ang_mass(g, kinv, p2, p2)
     let det = k11 * k22 - k12 * k12
-    if !(det.abs() > 1e-12f32) { return }
+    if !(det.abs() > 1e-12f32) { return math.Vec3.ZERO }
     let l1 = (-(k22 * c1 - k12 * c2)) / det
     let l2 = (-(k11 * c2 - k12 * c1)) / det
     let l = p1.scale(l1).add(p2.scale(l2))
     jt_apply_ang(mut w, j.a.slot, l, -1.0f32)
     jt_apply_ang(mut w, j.b.slot, l, 1.0f32)
+    l
 }
 
-/// Angle limits: two speculative one-sided rows on u . (wB - wA). The lower
-/// row keeps the rate above its target, the upper row keeps it below the
-/// mirror target. Net impulse along u is the difference of the two rows.
-priv fn jt_limits(mut w: World, i: u64, h: f32) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
-    let .Some(j) = s_opt else { return }
-    let .Some(lim) = j.limits else { return }
+/// Angle limits: two speculative one-sided rows on u . (wB - wA), on the
+/// unwrapped angle. The accumulated impulses are totals (clamped at zero).
+/// Returns the new (imp_lo, imp_hi).
+priv fn jt_limits(mut w: World, j: Joint, g: JtGeom, kinv: Option<math.Mat3>, h: f32) -> (f32, f32) fails { PhysicsError } {
+    let .Some(lim) = j.limits else { return (j.imp_lo, j.imp_hi) }
     let (ba, bb) = jt_bodies(w, j)?
-    let g = jt_geom(j, ba, bb)
-    let k = jt_ang_mass(g, jt_point_inverse(g), g.u, g.u)
-    if !(k > 1e-12f32) { return }
+    let k = jt_ang_mass(g, kinv, g.u, g.u)
+    if !(k > 1e-12f32) { return (j.imp_lo, j.imp_hi) }
     let cur = g.u.dot(bb.angular_velocity.sub(ba.angular_velocity))
     let tgt_lo = jt_limit_target(j.ang_unwrapped - lim.min, h)
     let tgt_hi = jt_limit_target(lim.max - j.ang_unwrapped, h)
@@ -543,20 +552,18 @@ priv fn jt_limits(mut w: World, i: u64, h: f32) fails { PhysicsError } {
         jt_apply_ang(mut w, j.a.slot, l, -1.0f32)
         jt_apply_ang(mut w, j.b.slot, l, 1.0f32)
     }
-    jt_put(mut w, i, Joint { imp_lo: lo, imp_hi: hi, ..j })
+    (lo, hi)
 }
 
-/// Motor: drives u . (wB - wA) to the target speed. The impulse per sub-step
-/// is clamped to ±max_torque * h, so the torque never exceeds max_torque and
-/// the motor stalls when the load needs more.
-priv fn jt_motor(mut w: World, i: u64, h: f32) fails { PhysicsError } {
-    let s_opt = w.joints.slots[i].value
-    let .Some(j) = s_opt else { return }
-    let .Some(m) = j.motor else { return }
+/// Motor: drives u . (wB - wA) to the target speed. The accumulated impulse
+/// is clamped to ±max_torque * h per sub-step, so the torque never exceeds
+/// max_torque and the motor stalls when the load needs more. Returns the new
+/// accumulated impulse.
+priv fn jt_motor(mut w: World, j: Joint, g: JtGeom, kinv: Option<math.Mat3>, h: f32) -> f32 fails { PhysicsError } {
+    let .Some(m) = j.motor else { return j.imp_motor }
     let (ba, bb) = jt_bodies(w, j)?
-    let g = jt_geom(j, ba, bb)
-    let k = jt_ang_mass(g, jt_point_inverse(g), g.u, g.u)
-    if !(k > 1e-12f32) { return }
+    let k = jt_ang_mass(g, kinv, g.u, g.u)
+    if !(k > 1e-12f32) { return j.imp_motor }
     let cur = g.u.dot(bb.angular_velocity.sub(ba.angular_velocity))
     let cap = m.max_torque * h
     let x = std.f32.min(cap, std.f32.max(-cap, j.imp_motor + (m.speed - cur) / k))
@@ -566,5 +573,5 @@ priv fn jt_motor(mut w: World, i: u64, h: f32) fails { PhysicsError } {
         jt_apply_ang(mut w, j.a.slot, l, -1.0f32)
         jt_apply_ang(mut w, j.b.slot, l, 1.0f32)
     }
-    jt_put(mut w, i, Joint { imp_motor: x, ..j })
+    x
 }

@@ -202,18 +202,21 @@ outside [-pi, pi] or non-finite, a negative or non-finite motor value.
   with `PhysicsError.JointAttached`. Remove the hinge first.
 - Solver: each sub-step runs 16 Gauss-Seidel iterations over the hinges in slot
   order (point, axis, motor, limits: limits last, so a bound is not left
-  violated by the motor), then 16 position passes move the bodies so the
-  anchors coincide. There is no warm starting across sub-steps: in our
-  measurements, re-applying the previous sub-step's impulses did not converge
-  (a 3-link chain drifted by more than 1 m in one variant). The cause was not
-  established. Limits are speculative; the motor impulse is clamped to
-  `max_torque * h` per sub-step, so it stalls under a heavier load.
+  violated by the motor). Geometry and the point inverse are computed once per
+  hinge and iteration, not once per row. Then up to 16 position passes move the
+  bodies so the anchors coincide; a pass that leaves every anchor error below
+  1e-5 m (JT_POS_TOL, 100 times below the chain bounds) ends the projection, so
+  a resting or light hinge pays for one pass. There is no warm starting across
+  sub-steps: in our measurements, re-applying the previous sub-step's impulses
+  did not converge (a 3-link chain drifted by more than 1 m in one variant).
+  The cause was not established. Limits are speculative; the motor impulse is
+  clamped to `max_torque * h` per sub-step, so it stalls under a heavier load.
 - Sleep: a sleeping body linked to an awake one wakes up; a body linked to an
   awake one does not fall asleep.
-- Cost: with no hinge in the world, every hinge function returns at once (no
-  arithmetic added; see the figures below). The `collide_connected` filter scans
-  the hinges for each broadphase pair: O(pairs × hinges). Capacity is
-  `max_bodies` hinges.
+- Cost: with no hinge in the world, every hinge function returns at once. The
+  `collide_connected` filter is a scan over the hinges for each broadphase pair
+  (a binary-search index was measured and gave no gain). Measured costs are in
+  the "Cost" table below.
 - Validated by `sang_physics/joint_tests.blood` on known answers: pendulum
   period (within 2 %), energy (not above +1 %), anchor error (under 1 mm over
   600 pendulum steps), vertical-axis door unmoved by gravity, limit stop and
@@ -240,18 +243,39 @@ ratio up to 10:1 (the 10 kg tip). Beyond that, and for longer chains, nothing
 was measured. Warm starting, a bias-free relax pass (soft step) and a
 symmetric sweep were tried and not kept: see the `joint.blood` header.
 
-Cost, this machine (release, one run each, so noise of a few per cent):
+Cost, per simulation step in milliseconds. Indicative: Intel Core i5-6600K
+3.5 GHz, 4 cores, x86_64, release build, one run per row (240 steps after 60
+warm-up steps). Expect noise of a few per cent and a different figure on other
+machines.
 
-| Case | Before | After | Note |
-|---|---|---|---|
-| 10 sphere links, 3000 steps | 2.78 s (3 passes) | 4.02 s (16 passes) | +44 %; includes the test's own per-step readings |
-| 100 hinges between coincident pairs, 240 steps | 2.11 s (3 passes, linear filter) | 3.14 s (16 passes) | +49 % from the passes |
-| 100 hinges, filter by binary-search index, 3 passes, 240 steps | 2.11 s (linear) | 2.24 s (index) | index not kept: no gain |
-| 256 bodies, no hinge, moving phase, 240 steps | 491 ms (main) | 503 ms (this branch) | +2.5 %, one run; asleep phase 9.06 ms vs 9.03 ms |
+| Scene (same probe, same session) | Before (af81a96) | After |
+|---|---|---|
+| 1 door, moving (motor, limit) | 0.031 | 0.013 |
+| 10 doors, moving | 0.32 | 0.12 |
+| 100 doors, moving | 3.15 | 1.21 |
+| 1 door, at rest (asleep) | 0.00004 | 0.00004 |
+| 10 doors, at rest | 0.00013 | 0.00014 |
+| 100 doors, at rest | 0.0012 | 0.0013 |
+| 10 sphere links, last link 10 kg (loaded chain) | 1.34 | 1.07 |
+| 100 hinges between overlapping sphere pairs | 12.95 | 6.56 |
+| same 100 pairs, no hinge (baseline) | 0.92 | 0.96 |
 
-The filter does not weigh at 100 hinges in this scene: the solver passes do.
-A file listing of 1000 or more hinges between many contacting bodies was not
-measured.
+"Before" is commit af81a96: geometry recomputed for each row, and the 16 passes
+always run. The 100 overlapping-pair scene costs about 56 µs per hinge and step
+on top of its 0.96 ms baseline. Ablation of that scene (not a sampling profiler): the
+velocity iterations account for about 4.9 ms of the 5.4 ms added by the
+hinges; disabling the 16 position passes changed nothing (the anchors were
+already coincident there, so the projection stopped after one pass); disabling
+the `collide_connected` filter also creates contacts, so its cost is not
+isolated. The remaining cost is the per-row reads and writes of the bodies
+(a Body is 248 bytes, copied on each read): going further needs keeping the
+velocities local to a hinge, a change of the solver that is not done here.
+
+Hinge budget for 2 ms per step: about 100 moving doors in a scene without
+contacts (1.21 ms for 100, roughly linear); about 18 hinges between overlapping
+bodies (0.96 ms baseline plus about 56 µs per hinge). Keep long loaded chains
+short: a 10-link chain with a 10 kg tip is 1.07 ms per step, but its anchor
+error is 0.29 m.
 
 Advised: doors, levers and hinged props, and short light chains (up to 3 links
 of 1 kg). Not advised: long chains (10 links or more) carrying a heavy load,
