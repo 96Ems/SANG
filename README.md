@@ -499,6 +499,11 @@ are real memory costs.
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
+- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
+  districts with the same bot, keeps going after a rejection, and reports the
+  typed cause and reproduction command of each one, the distinct plans and the
+  tick percentiles. It fails on a high reject rate or too few plans. It does not
+  measure jumping variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
@@ -857,7 +862,9 @@ for the complete executable walkthrough.
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
 pull requests to `main` on Linux and Windows. They exercise simulation,
 scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. GPU captures and packaging remain separate.
+Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
+or on the `windows` branch) runs the two MCP symlink tests against a fixture
+made by PowerShell. GPU captures and packaging remain separate.
 
 ```sh
 ./scripts/blood test --release sang
