@@ -141,8 +141,11 @@ for start, count, mat in ranges:
                       "indices": a, "material": mat, "mode": 4})
 
 T = lambda i: {"index": i}
-def M(name, base, metal, rough, **kw):
-    m = {"name": name, "pbrMetallicRoughness": {"baseColorFactor": base, "metallicFactor": metal, "roughnessFactor": rough}}
+def M(name, base, metal, rough, mr_texture=None, **kw):
+    pbr = {"baseColorFactor": base, "metallicFactor": metal, "roughnessFactor": rough}
+    # metallicRoughnessTexture belongs to pbrMetallicRoughness; the others are material-level.
+    if mr_texture is not None: pbr["metallicRoughnessTexture"] = mr_texture
+    m = {"name": name, "pbrMetallicRoughness": pbr}
     m.update(kw)
     return m
 OCC = {"occlusionTexture": {"index": 1, "strength": 1.0}}
@@ -157,7 +160,7 @@ materials = [
     M("paint", [0.8, 0.08, 0.06, 1.0], 0.0, 0.35),
     M("neon", [0.04, 0.04, 0.05, 1.0], 0.0, 0.4, emissiveTexture=T(2), emissiveFactor=[1.0, 1.0, 1.0]),
     M("metal_occluded", [0.9, 0.9, 0.92, 1.0], 1.0, 0.2, **OCC),
-    M("wet_ground", [0.18, 0.2, 0.24, 1.0], 0.0, 1.0, metallicRoughnessTexture=T(0), occlusionTexture={"index": 1, "strength": 0.5}),
+    M("wet_ground", [0.18, 0.2, 0.24, 1.0], 0.0, 1.0, mr_texture=T(0), occlusionTexture={"index": 1, "strength": 0.5}),
 ]
 gltf = {
     "asset": {"version": "2.0", "generator": "gen16-spheres"},
