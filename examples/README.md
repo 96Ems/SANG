@@ -9,6 +9,15 @@ Use the full SDK directory containing `blood` and its license files. On a
 compatible Linux host, extract the archive and run `./courier/proofs --courier`
 without the SDK, checkout or a GPU.
 
+Run `./scripts/benchmark-courier ./courier/proofs` to list 30 public tasks.
+Return a JSON object mapping each task ID to **additional** moves, for example
+`{"1":"EEEN"}`. Replay the given prefix first; deadlines include that prefix.
+Collect means hold the parcel, deliver means win, and `[x,z]` means finish
+within 0.4 m on each axis with the parcel. Append `--answers answers.json`
+to grade. Missing tasks count as failures. The time reported is grading time,
+not agent time. Record agent version, cost, elapsed time and human interventions
+separately. These are movement tasks, not a game-development benchmark.
+
 | Example | What it shows |
 |---|---|
 | [`minimal`](minimal/) | Deterministic fixed-timestep simulation, fixed clock and isometric camera projection. |
