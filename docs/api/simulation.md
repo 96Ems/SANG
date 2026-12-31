@@ -368,6 +368,7 @@ pub const PROC_SIDE_NEG_Z: u32 = 1u32  // also POS_X = 2, POS_Z = 4, NEG_X = 8
 
 pub struct ProcGrid { cols, rows, cell, min_x, min_z, open: Vec<bool> }
 
+pub fn proc_district(seed: u64, x: i64, z: i64) -> ProcGrid
 pub fn proc_grid_new(cols: u32, rows: u32, cell: f32, min_x: f32, min_z: f32) -> ProcGrid
 pub fn proc_grid_open_at(mut g: ProcGrid, x: f32, z: f32)
 pub fn proc_grid_is_open(g: ProcGrid, col: i64, row: i64) -> bool
@@ -379,6 +380,10 @@ pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
 
 - **Refused input**: an unknown material or a degenerate surface adds nothing;
   points outside the grid are ignored and count as solid.
+- **Districts**: each signed district index addresses a 36 m square. A fixed
+  cross connects all four neighbours; two interior streets give 36 layouts.
+  Generate in any order. Use `proc_grid_is_open` for traversal and
+  `proc_grid_center` for placement. No model files are required.
 - **Variants**: two cells touching by a side or a corner never share one
   (guaranteed for `count >= 5`).
 - **Cost**: draw order inside a model follows material declaration order;
