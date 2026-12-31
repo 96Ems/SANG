@@ -91,14 +91,16 @@ The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
 | `scene.propose` | base scene and candidate assets | never | Top-level `SceneOp` batch in memory, canonical candidate, semantic diff and validation |
 | `scene.apply` | base, batch and candidate assets | explicit atomic replace only | Re-read under a sidecar lock, reject stale/conflicting input, validate, write and verify |
 
-All tools return `content` with a text item containing serialized JSON and
-`structuredContent` with the same JSON value. Both carry `schema_version: 1`
-independently of the MCP transport date and scene format. Successful calls
-include `command` (the tool name). Inspect `ok` on checks and `valid` on
-proposals; transport success does not establish scene validity. A tool error
-may include a human-readable `error.remedy`; branch on `error.kind`, not text.
-Tool execution failures use
-`isError: true` and:
+Every tool result, success or `isError: true`, returns `content` with a text
+item containing serialized JSON and `structuredContent` with the same JSON
+value. Each of them carries `schema_version: 1` independently of the MCP
+transport date and scene format; successful calls also include `command` (the
+tool name). Argument errors and unknown tools are JSON-RPC protocol errors (see
+below): they are not tool results and carry neither `structuredContent` nor
+`schema_version`. Inspect `ok` on checks and `valid` on proposals; transport
+success does not establish scene validity. A tool error may include a
+human-readable `error.remedy`; branch on `error.kind`, not text. Tool execution
+failures use `isError: true` and:
 
 ```json
 {
@@ -113,6 +115,18 @@ Tool execution failures use
 
 Malformed JSON-RPC, unknown methods and unknown tools use protocol errors.
 Input schema violations use `-32602`; malformed JSON uses `-32700`.
+
+### Output schemas
+
+`tools/list` gives each tool an `outputSchema` (JSON Schema 2020-12, `$schema`
+set on each one) that describes its `structuredContent`. It is a `oneOf` of the
+success shape and the error shape above, so a client can validate every tool
+result, `isError` results included. The whole `tools/list` result is also
+committed as a snapshot, `docs/api/schemas/mcp-tools-v1.json`, with
+`schema_version: 1`. Changing a tool name, description, input schema or output
+schema changes the snapshot: regenerate it with `--update-snapshot` (below) and
+review the diff. The schemas leave extra fields allowed, so adding a field is
+not breaking; removing or retyping one is.
 
 ## Operation format
 
@@ -240,6 +254,36 @@ preserved and reported rather than overwritten.
 ./scripts/blood lint sang_mcp
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
+
+### Contract test
+
+`scripts/mcp_contracts.py` drives the real binaries over stdio. It needs no GPU
+and runs on Linux and Windows in `.github/workflows/contracts.yml`:
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+python3 scripts/mcp_contracts.py --sang out/sang --sang-mcp out/sang-mcp
+```
+
+It exports Street into a new directory under `out/mcp-contracts` and then runs
+read, check, propose and apply through stdio. Apply is refused without
+`confirm`, refused for a foreign proposal id, and only then writes; the written
+bytes are re-read and must match the candidate. A replay of an applied proposal
+and a propose on an old base are refused as `stale_base`. The preview is the
+semantic diff of `scene.propose` (operations and block counts); no image is
+rendered, because `sang scene render` needs a GPU window.
+
+The script also checks that each `examples/scenes/broken` file returns its
+expected rule through `scene.check`. Those files refer to assets with `../../../`,
+which MCP refuses by design, so the script copies each one into a fresh root
+without those segments (a path rewrite of the same kind as the scene export's).
+A negative control checks that the original paths are still refused under the
+repository root (`asset_path_outside_root`).
+
+Finally it compares `tools/list` with the snapshot and validates every real tool
+result (success and error) against its `outputSchema`. After an intended
+contract change, rerun with `--update-snapshot`.
 
 Blood 0.0.26 cannot create a symbolic link on Windows: `std.os.symlink` fails
 with `ENOSYS` there, whatever the rights (this is not error 1314). The two

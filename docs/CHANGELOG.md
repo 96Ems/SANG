@@ -5,6 +5,9 @@ not guarantee backward compatibility before 1.0.
 
 ## Unreleased
 
+### Added
+- MCP tools publish `outputSchema` (JSON Schema 2020-12, success or error) in `tools/list`, with a committed snapshot `docs/api/schemas/mcp-tools-v1.json`. A stdio contract test, `scripts/mcp_contracts.py`, runs the built CLI and `sang-mcp` on Linux and Windows without a GPU: a Street export, read, check, propose and apply with refusals and stale replays, the broken-scene rules through MCP, and validation of real results. Documentation: `docs/api/mcp.md` now states that only tool results carry `schema_version`; argument and protocol errors are JSON-RPC errors (issue #3, points 01 and 08).
+
 ### Fixed
 - Windows MCP symlink tests (`windows.yml`, step "Test MCP links"): Blood 0.0.26 cannot create a symbolic link on Windows (`std.os.symlink` fails `ENOSYS`; the earlier error 1314 hypothesis was wrong), so both `symlink`-tagged tests failed at setup. The Windows job now creates the link fixture with PowerShell (`New-Item -ItemType SymbolicLink`) and passes it through `SANG_MCP_LINK_FIXTURE`. The tests read that fixture, fail if a link is missing (never skip), and report the failing call with its IoError kind. MCP confinement and the POSIX assertions are unchanged; the Windows test still requires the refusal of a link that leaves the root.
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.

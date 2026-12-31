@@ -859,6 +859,9 @@ Use the workflow **read → check → propose → human review → apply**:
 
 - Check `structuredContent.schema_version` (1) and `isError`. Use `error.kind`
   for recovery, not the optional `error.remedy` text or the transport date.
+- Each tool's `outputSchema` (in `tools/list`) describes its success and error
+  results; validate against it when the client can. Argument errors are
+  JSON-RPC errors without `schema_version`.
 - `scene.read` returns raw text and `base_hash`; `scene.check` returns shared
   scene/cinematic findings without applying fixes.
 - `scene.propose` takes `path`, `base_hash` and a top-level `operations`
