@@ -101,6 +101,8 @@ pub struct StreetRig {
 
 pub struct StreetLoaded {
     pub ids: Vec<u64>
+    pub hound_id: u64
+    pub wasp_id: u64
     pub plan: sang.scene.runtime.SceneRuntimePlan
     pub models: sang.scene.runtime.SceneLoadedModels
     pub stage: sang.scene.render.SceneStage
@@ -531,7 +533,13 @@ fn street_load_plan(doc: sang.scene.SceneDoc) -> Result<sang.scene.runtime.Scene
 }
 
 fn street_build_loaded(move models: sang.scene.runtime.SceneLoadedModels, move plan: sang.scene.runtime.SceneRuntimePlan) -> Result<StreetLoaded, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
-    let stage_res = sang.scene.render.scene_stage_upload(plan.clone())
+    let hound_id = sang.scene.runtime.scene_loaded_model_id(models, "hound") ?? 0u64
+    let wasp_id = sang.scene.runtime.scene_loaded_model_id(models, "wasp") ?? 0u64
+    if hound_id == 0u64 || wasp_id == 0u64 {
+        sang.scene.render.scene_loaded_models_free(models)
+        return Result.Err { error: "Street requires loaded hound and wasp models" }
+    }
+    let stage_res = sang.scene.render.scene_stage_upload(plan)
     let stage = match move stage_res {
         .Ok(st) => st,
         .Err(e) => {
@@ -539,7 +547,7 @@ fn street_build_loaded(move models: sang.scene.runtime.SceneLoadedModels, move p
             return Result.Err { error: e }
         },
     }
-    let hound_res = street_load_rig(street_model_path(plan.clone(), "hound"))
+    let hound_res = street_load_rig(street_model_path(plan, "hound"))
     let hound = match move hound_res {
         .Ok(v) => v,
         .Err(e) => {
@@ -548,7 +556,7 @@ fn street_build_loaded(move models: sang.scene.runtime.SceneLoadedModels, move p
             return Result.Err { error: e }
         },
     }
-    let wasp_res = street_load_rig(street_model_path(plan.clone(), "wasp"))
+    let wasp_res = street_load_rig(street_model_path(plan, "wasp"))
     let wasp = match move wasp_res {
         .Ok(v) => v,
         .Err(e) => {
@@ -559,7 +567,7 @@ fn street_build_loaded(move models: sang.scene.runtime.SceneLoadedModels, move p
     }
     let ids: Vec<u64> = models.model_ids.clone()
     Result.Ok { value: StreetLoaded {
-        ids: ids, plan: plan, models: models, stage: stage,
+        ids: ids, hound_id: hound_id, wasp_id: wasp_id, plan: plan, models: models, stage: stage,
         ground_id: stage.ground_id, fixtures_id: stage.props_id, hound: hound, wasp: wasp,
     } }
 }
@@ -684,8 +692,9 @@ pub fn street_load_async(mut sh: ui.Window) -> Result<StreetLoaded, str> needs {
         return Result.Err { error: err_msg }
     }
     if !street_materialize_all(mids.view_of()) {
+        let err = sang.render.gpu_last_error()
         for id in mids { if id != 0u64 { let _ = sang.render.gpu_free_model(id) } }
-        return Result.Err { error: "model materialization refused (error ${sang.render.gpu_last_error()})" }
+        return Result.Err { error: "model materialization refused (error ${err})" }
     }
     let aliases: Vec<str> = Vec.with_capacity<str>(files.len())
     for f in files { aliases.push(f.alias.clone()) }
@@ -707,44 +716,33 @@ pub fn street_configure(plan: sang.scene.runtime.SceneRuntimePlan, shadow_size: 
     sang.scene.render.scene_render_configure(plan, cam, shadow_size)
 }
 
-fn street_model_id(loaded: StreetLoaded, alias: str) -> u64 {
-    for i in 0..loaded.plan.models.len() {
-        if loaded.plan.models[i].alias == alias && i < loaded.ids.len() {
-            return loaded.ids[i]
-        }
-    }
-    0u64
-}
-
 // ---------------------------------------------------------------------------
 // Frame submission
 // ---------------------------------------------------------------------------
 
 pub fn street_submit_frame(loaded: StreetLoaded, state: StreetState, w: f32, h: f32, shadow_size: u64) -> bool needs { sang.core.render_api.GpuHost } fails { sang.assets.gltf.GlbError } {
-    let cam_plan = loaded.plan.cameras[0u64].clone()
-    let lights = street_lights(loaded.plan.clone(), state)
-    let begin_ok = sang.scene.render.scene_render_begin(loaded.plan.clone(), cam_plan, w, h, shadow_size, lights.view_of(), state.time)
+    let lights = street_lights(loaded.plan, state)
+    let begin_ok = sang.scene.render.scene_render_begin(loaded.plan, loaded.plan.cameras[0u64], w, h, shadow_size, lights.view_of(), state.time)
     sang.render.gpu_env_set_rain(state.time, 0.65f32)
-    let ok = begin_ok && sang.scene.render.scene_render_submit_decor(loaded.plan.clone(), loaded.models.clone(), loaded.stage)
+    let ok = begin_ok && sang.scene.render.scene_render_submit_decor(loaded.plan, loaded.models, loaded.stage)
     let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
     let hound_pose = street_actor_pose(loaded.hound, state.hound)?
     let hound_tr = sang.render.ModelTransform { position: state.hound.position, yaw: state.hound.yaw, scale: 1.0f32, tint: white }
-    if !sang.render.gpu_submit_instance(street_model_id(loaded.clone(), "hound"), sang.render.model_matrix(hound_tr), white, hound_pose.joint_palette.view_of()) { ok = false }
+    if !sang.render.gpu_submit_instance(loaded.hound_id, sang.render.model_matrix(hound_tr), white, hound_pose.joint_palette.view_of()) { ok = false }
     let wasp_pose = street_actor_pose(loaded.wasp, state.wasp)?
     let wasp_tr = sang.render.ModelTransform { position: state.wasp.position, yaw: state.wasp.yaw, scale: 1.0f32, tint: white }
-    if !sang.render.gpu_submit_instance(street_model_id(loaded.clone(), "wasp"), sang.render.model_matrix(wasp_tr), white, wasp_pose.joint_palette.view_of()) { ok = false }
+    if !sang.render.gpu_submit_instance(loaded.wasp_id, sang.render.model_matrix(wasp_tr), white, wasp_pose.joint_palette.view_of()) { ok = false }
     let sprites = street_fx_sprites(state)
-    if !sang.scene.render.scene_render_submit_fx(loaded.plan.clone(), sprites.view_of(), true) { ok = false }
+    if !sang.scene.render.scene_render_submit_fx(loaded.plan, sprites.view_of(), true) { ok = false }
     ok
 }
 
 /// Frozen static frame used by the one-render-path proof: no actors, no
 /// rain/flames/impacts, no light flicker — exactly what `sang scene render` renders.
 pub fn street_submit_frozen_frame(loaded: StreetLoaded, w: f32, h: f32, shadow_size: u64) -> bool needs { sang.core.render_api.GpuHost } {
-    let cam_plan = loaded.plan.cameras[0u64].clone()
     let lights = sang.scene.render.scene_render_lights(loaded.plan)
-    let ok_begin = sang.scene.render.scene_render_begin(loaded.plan, cam_plan, w, h, shadow_size, lights.view_of(), 0.0f32)
-    let ok_decor = sang.scene.render.scene_render_submit_decor(loaded.plan, loaded.models.clone(), loaded.stage)
+    let ok_begin = sang.scene.render.scene_render_begin(loaded.plan, loaded.plan.cameras[0u64], w, h, shadow_size, lights.view_of(), 0.0f32)
+    let ok_decor = sang.scene.render.scene_render_submit_decor(loaded.plan, loaded.models, loaded.stage)
     let ok_fx = sang.scene.render.scene_render_submit_fx(loaded.plan, [], true)
     ok_begin && ok_decor && ok_fx
 }
