@@ -33,7 +33,8 @@ other than the reference machine, and Windows GPU speed.
 
 ### Portability evidence
 
-- Linux and Windows, physics checksum and the other portable tests: <link pending>
+- Linux and Windows, physics checksum and the other portable tests: [run 53048016162](https://github.com/96Ems/SANG/actions/runs/53048016162) on the PR head (`contracts` on `ubuntu-24.04` and `windows-latest`: `sang_physics` and `sang_physics.queries` pass; the pinned checksum test is in the `sang_physics` set; 335/335 tests of the core set on both systems). Run before merge; the run on `main` after merge is the one to cite once it exists.
+- Repeatable on one driver: Street rendered twice on lavapipe (`ubuntu-24.04`) and WARP (`windows-latest`) in the same run, zero differing bytes, same run as above.
 
 ## What is measured
 
