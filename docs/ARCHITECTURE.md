@@ -505,7 +505,7 @@ sang/physics/visual/     pure visual debris/corpse package (namespace sang.physi
 sang/tools/profiler_cpu/ CPU scope API and DebugState metrics package (namespace sang.tools.profiler_cpu, caps [], deps sang.core.platform_api + sang.tools.profiler_gpu; 3 debug tests; cpu_scope C tests in platform.audio)
 sang/tools/profiler_gpu/ pure GPU timing percentile package (namespace sang.tools.profiler_gpu, caps [], test dep sang.render; 3 tests)
 sang/core/tasks/         optional deterministic parallel tasks package (pure Blood, caps [], needs std.tasks.Tasks)
-sang/move/controller/    optional movement controller package (deps: sang.collision, math)
+sang/move/controller/    optional movement controller package (deps: sang.collision, math; sang_physics for body_bridge only)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
   grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)

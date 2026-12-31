@@ -1,0 +1,300 @@
+namespace sang.r#move.controller
+
+// Tests of body_bridge: a walking character pushes a light dynamic crate
+// with a bounded impulse and never traverses it; a heavy or static crate
+// blocks without moving; a character on a kinematic platform follows its
+// horizontal and vertical velocity; leaving the platform or jumping from it
+// drops the support velocity; repeated runs give the same bits.
+
+priv fn bt_near(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b
+    d <= tol && d >= 0.0f32 - tol
+}
+
+// Flat static floor with its top at y = 0 (same as the MoveWorld ground).
+priv fn bt_physics() -> sang_physics.World fails { sang_physics.PhysicsError } {
+    let w = sang_physics.World.new(sang_physics.WorldConfig.DEFAULT)
+    let _g = w.add_static(sang_physics.StaticImport {
+        shape: sang_physics.Shape.Box { half_extents: math.Vec3.new(30.0f32, 0.5f32, 30.0f32) },
+        position: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+    })?
+    w
+}
+
+// Unit crate (half 0.5) at x on the floor of bt_physics. Dynamic with the given mass, or
+// static when is_static.
+priv fn bt_crate(x: f32, mass: f32, is_static: bool) -> (sang_physics.World, sang_physics.BodyId) fails { sang_physics.PhysicsError } {
+    let w = bt_physics()?
+    let shape = sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }
+    let pos = math.Vec3.new(x, 0.5f32, 0.0f32)
+    if is_static {
+        let id = w.add_static(sang_physics.StaticImport { shape: shape, position: pos })?
+        (w, id)
+    } else {
+        let id = w.add_body(sang_physics.BodyDef {
+            kind: sang_physics.BodyKind.Dynamic,
+            position: pos,
+            mass: mass,
+        }, [sang_physics.ColliderDef.new(shape)])?
+        (w, id)
+    }
+}
+
+// Kinematic platform (half 2 x 0.25 x 2) with its center at (0, y, 0),
+// moving with the given velocity.
+priv fn bt_platform(y: f32, v: math.Vec3) -> (sang_physics.World, sang_physics.BodyId) fails { sang_physics.PhysicsError } {
+    let w = bt_physics()?
+    let id = w.add_body(sang_physics.BodyDef {
+        kind: sang_physics.BodyKind.Kinematic,
+        position: math.Vec3.new(0.0f32, y, 0.0f32),
+        linear_velocity: v,
+    }, [sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(2.0f32, 0.25f32, 2.0f32) })])?
+    (w, id)
+}
+
+priv fn bt_min_x(phys: sang_physics.World, id: sang_physics.BodyId) -> f32 {
+    match move_body_aabb(phys, id) {
+        .Some(b) => b.min.x,
+        .None => std.f32.INFINITY,
+    }
+}
+
+priv fn bt_char(x: f32, y: f32) -> MoveState {
+    MoveState {
+        position: math.Vec3.new(x, y, 0.0f32),
+        velocity: math.Vec3.ZERO,
+        grounded: true,
+        surface: MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+}
+
+// Walks +x into a crate at x = 1.2 for steps frames. Returns the final
+// state hash and physics checksum, and the crate displacement along x.
+priv fn bt_push_run(mass: f32, is_static: bool, steps: u64) -> (u64, u64, f32) fails { MoveError, sang_physics.PhysicsError } {
+    let pair = bt_crate(1.2f32, mass, is_static)?
+    let phys = pair.0
+    let box_id = pair.1
+    let x0 = bt_min_x(phys, box_id)
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let push = PushConfig {}
+    let state = bt_char(-1.0f32, 0.0f32)
+    let inp = MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let k = 0u64
+    while k < steps {
+        let bodies = [box_id]
+        let mw = move_world_with_bodies(base, phys, bodies)?
+        let step = move_step(state, inp, cfg, mut mw, MOVE_FIXED_DT)?
+        move_push_bodies(mut phys, base, bodies, step, inp, cfg, push)?
+        state = step.state
+        phys.step(MOVE_FIXED_DT)?
+        k += 1u64
+    }
+    (move_state_hash(state), phys.checksum(), bt_min_x(phys, box_id) - x0)
+}
+
+test "push: a light crate moves for 120 steps and the character never traverses it" {
+    let pair = bt_crate(1.2f32, 5.0f32, false)?
+    let phys = pair.0
+    let box_id = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let push = PushConfig {}
+    let x0 = bt_min_x(phys, box_id)
+    let state = bt_char(-1.0f32, 0.0f32)
+    let inp = MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let k = 0u64
+    while k < 120u64 {
+        let bodies = [box_id]
+        let mw = move_world_with_bodies(base, phys, bodies)?
+        // Bounds at the pose the character sees: feet + radius never past the near face.
+        assert state.position.x + cfg.radius <= bt_min_x(phys, box_id) + 0.001f32
+        let step = move_step(state, inp, cfg, mut mw, MOVE_FIXED_DT)?
+        assert move_penetration(mut mw, step.state, cfg)? <= 0.001f32
+        // Not launched: on the floor and at most max_speed.
+        assert bt_near(step.state.position.y, 0.0f32, 0.0001f32)
+        assert step.state.velocity.length() <= cfg.max_speed + 0.0001f32
+        move_push_bodies(mut phys, base, bodies, step, inp, cfg, push)?
+        state = step.state
+        phys.step(MOVE_FIXED_DT)?
+        k += 1u64
+    }
+    // The crate really moved, by more than one metre.
+    assert bt_min_x(phys, box_id) - x0 > 1.0f32
+}
+
+test "push: a bounded impulse caps the crate speed gain per step" {
+    // One push step against a resting 5 kg crate at a speed of 5 m/s into
+    // it: the impulse is capped at max_impulse, so dv = max_impulse / mass.
+    let pair = bt_crate(1.2f32, 5.0f32, false)?
+    let phys = pair.0
+    let box_id = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let push = PushConfig {}
+    let prev = MoveState {
+        position: math.Vec3.new(0.34f32, 0.0f32, 0.0f32),
+        velocity: math.Vec3.new(5.0f32, 0.0f32, 0.0f32),
+        grounded: true,
+        surface: MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+    let bodies = [box_id]
+    let mw = move_world_with_bodies(base, phys, bodies)?
+    let inp = MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    let step = move_step(prev, inp, cfg, mut mw, MOVE_FIXED_DT)?
+    move_push_bodies(mut phys, base, bodies, step, inp, cfg, push)?
+    let v = phys.body_linear_velocity(box_id) ?? math.Vec3.ZERO
+    assert bt_near(v.x, push.max_impulse / 5.0f32, 0.0001f32)
+    assert bt_near(v.y, 0.0f32, 0.0001f32)
+}
+
+test "push: a heavy crate blocks the character and does not move" {
+    let r = bt_push_run(500.0f32, false, 120u64)?
+    assert r.2 < 0.001f32 && r.2 > -0.001f32
+}
+
+test "push: a static crate blocks the character and does not move" {
+    let r = bt_push_run(0.0f32, true, 120u64)?
+    assert r.2 < 0.001f32 && r.2 > -0.001f32
+}
+
+test "platform: horizontal motion is carried for 120 steps" {
+    let pair = bt_platform(1.0f32, math.Vec3.new(1.0f32, 0.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let state = bt_char(0.0f32, 1.25f32)
+    let k = 0u64
+    while k < 120u64 {
+        phys.step(MOVE_FIXED_DT)?
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let v = move_support_velocity(phys, pid)
+        let step = move_step(state, MoveInput { support_velocity: v }, cfg, mut mw, MOVE_FIXED_DT)?
+        state = step.state
+        assert step.state.grounded
+        assert bt_near(state.position.y, 1.25f32, 0.001f32)
+        k += 1u64
+    }
+    // 1 m/s for 2 s: the character is 2 m further along x, on the platform.
+    assert bt_near(state.position.x, 2.0f32, 0.001f32)
+}
+
+test "platform: an elevator going up lifts the character with it" {
+    let pair = bt_platform(1.0f32, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let state = bt_char(0.0f32, 1.25f32)
+    let k = 0u64
+    while k < 120u64 {
+        phys.step(MOVE_FIXED_DT)?
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let step = move_step(state, MoveInput { support_velocity: move_support_velocity(phys, pid) }, cfg, mut mw, MOVE_FIXED_DT)?
+        state = step.state
+        let top = 1.25f32 + (k + 1u64).to_f32() * MOVE_FIXED_DT
+        assert step.state.grounded
+        assert bt_near(state.position.y, top, 0.001f32)
+        k += 1u64
+    }
+    assert bt_near(state.position.y, 3.25f32, 0.001f32)
+}
+
+test "platform: an elevator going down lowers the character with it" {
+    let pair = bt_platform(3.0f32, math.Vec3.new(0.0f32, -1.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let state = bt_char(0.0f32, 3.25f32)
+    let k = 0u64
+    while k < 120u64 {
+        phys.step(MOVE_FIXED_DT)?
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let step = move_step(state, MoveInput { support_velocity: move_support_velocity(phys, pid) }, cfg, mut mw, MOVE_FIXED_DT)?
+        state = step.state
+        let top = 3.25f32 - (k + 1u64).to_f32() * MOVE_FIXED_DT
+        assert step.state.grounded
+        assert bt_near(state.position.y, top, 0.001f32)
+        k += 1u64
+    }
+    assert bt_near(state.position.y, 1.25f32, 0.001f32)
+}
+
+test "platform: leaving it drops the support velocity (airborne motion is own velocity only)" {
+    let pair = bt_platform(1.0f32, math.Vec3.new(1.0f32, 0.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let state = bt_char(1.5f32, 1.25f32)
+    let airborne_frames = 0u64
+    let k = 0u64
+    while k < 240u64 && airborne_frames < 10u64 {
+        phys.step(MOVE_FIXED_DT)?
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let was_airborne = !state.grounded
+        let x_before = state.position.x
+        let step = move_step(state, MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32), support_velocity: move_support_velocity(phys, pid) }, cfg, mut mw, MOVE_FIXED_DT)?
+        if was_airborne && !step.hit_wall && !step.stepped_up {
+            // Horizontal displacement equals the character's own velocity * dt.
+            assert bt_near(step.state.position.x - x_before, step.state.velocity.x * MOVE_FIXED_DT, 0.00001f32)
+            airborne_frames += 1u64
+        }
+        state = step.state
+        k += 1u64
+    }
+    assert !state.grounded
+    assert airborne_frames >= 10u64
+}
+
+// At 20 m/s the lift drops 0.33 m per step, more than snap_distance (0.25 m):
+// only the carry keeps the character on it, the ground snap alone cannot.
+test "platform: a fast lift is followed beyond the snap distance" {
+    let pair = bt_platform(6.0f32, math.Vec3.new(0.0f32, -20.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let state = bt_char(0.0f32, 6.25f32)
+    let k = 0u64
+    while k < 15u64 {
+        phys.step(MOVE_FIXED_DT)?
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let step = move_step(state, MoveInput { support_velocity: move_support_velocity(phys, pid) }, cfg, mut mw, MOVE_FIXED_DT)?
+        state = step.state
+        let top = 6.25f32 - (k + 1u64).to_f32() * 20.0f32 * MOVE_FIXED_DT
+        assert step.state.grounded
+        assert bt_near(state.position.y, top, 0.001f32)
+        k += 1u64
+    }
+    assert bt_near(state.position.y, 1.25f32, 0.001f32)
+}
+
+test "platform: a jump from a rising lift keeps only the character's own velocity" {
+    let pair = bt_platform(1.0f32, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = move_world_new(2.0f32)
+    let cfg = MoveConfig {}
+    let state = bt_char(0.0f32, 1.25f32)
+    phys.step(MOVE_FIXED_DT)?
+    let mw = move_world_with_bodies(base, phys, [pid])?
+    let step = move_step(state, MoveInput { jump: true, support_velocity: move_support_velocity(phys, pid) }, cfg, mut mw, MOVE_FIXED_DT)?
+    assert step.jumped
+    // The lift's 1 m/s is not added: vy = jump_speed + gravity * dt.
+    assert bt_near(step.state.velocity.y, cfg.jump_speed + cfg.gravity * MOVE_FIXED_DT, 0.0001f32)
+}
+
+test "platform and push: repeated runs give the same bits" {
+    let a = bt_push_run(5.0f32, false, 90u64)?
+    let b = bt_push_run(5.0f32, false, 90u64)?
+    assert a.0 == b.0
+    assert a.1 == b.1
+    assert a.2 == b.2
+    let c = bt_push_run(5.0f32, false, 45u64)?
+    assert c.0 != a.0
+}

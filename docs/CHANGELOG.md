@@ -5,6 +5,9 @@ not guarantee backward compatibility before 1.0.
 
 ## Unreleased
 
+### Added
+- `sang.move.controller`: `MoveInput.support_velocity` carries a grounded character with a kinematic platform or elevator; `body_bridge.blood` (`move_world_with_bodies`, `move_body_aabb`, `move_support_velocity`, `move_push_bodies`, `PushConfig`) couples the controller to `sang_physics` so a character pushes light dynamic crates with a bounded impulse, and heavy or static bodies block it (11 tests in `body_bridge_tests.blood`).
+
 ### Fixed
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.
 

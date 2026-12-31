@@ -1,0 +1,124 @@
+namespace sang.r#move.controller
+
+// ============================================================================
+// body_bridge — couples the character controller to sang_physics bodies.
+//
+// The controller (controller.blood) only knows its static MoveWorld. This
+// package depends on sang_physics; sang_physics never depends on it. Each
+// step the caller:
+//   1. advances the physics world, then builds the character's world with
+//      move_world_with_bodies (the listed bodies become solid boxes at their
+//      current AABB, conservative for rotated shapes);
+//   2. calls move_step with support_velocity = move_support_velocity(...)
+//      so a character standing on a kinematic platform follows it;
+//   3. calls move_push_bodies so a dynamic crate the character walked into
+//      receives one bounded impulse.
+//
+// Push policy: a body is pushed only when it is dynamic and its mass is at
+// most PushConfig.max_push_mass. Heavier, static or kinematic bodies stay
+// solid and block the character without moving. The impulse per step is
+// min(character_mass * speed into the wall, max_impulse), applied once per
+// step to the first such wall contact, opposite to the contact normal. The
+// controller's own velocity is never changed by the crate (no recoil).
+// ============================================================================
+
+/// Push policy for dynamic bodies that a character walks into.
+@derive(Copy)
+pub struct PushConfig {
+    /// Mass used to turn the character's speed into a push impulse (kg).
+    pub character_mass: f32 = 80.0f32
+    /// Bodies heavier than this block the character and are not pushed (kg).
+    pub max_push_mass: f32 = 80.0f32
+    /// Upper bound of the impulse applied in one step (kg * m/s).
+    pub max_impulse: f32 = 2.0f32
+}
+
+/// Copy of base with one solid box per listed body, built from the body's
+/// world AABB at the current pose. The solid of bodies[k] has index
+/// base_count + k, where base_count is the number of solids in base. Fails
+/// with InvalidInput when a body has no collider.
+pub fn move_world_with_bodies(base: MoveWorld, phys: sang_physics.World, bodies: [sang_physics.BodyId]) -> MoveWorld fails { sang_physics.PhysicsError } {
+    let w = base.clone()
+    let k = 0u64
+    while k < bodies.len() {
+        match move_body_aabb(phys, bodies[k]) {
+            .Some(b) => {
+                let _ = move_world_add_box(mut w, b.min.x, b.min.z, b.max.x, b.max.z, b.min.y, b.max.y)
+            },
+            .None => fail .InvalidInput,
+        }
+        k += 1u64
+    }
+    w
+}
+
+/// World AABB of a body's first collider at its current pose. Computed from
+/// the pose, not read from the cached collider AABB: World.step refreshes
+/// that cache before the last sub-step, so it lags the body by up to h.
+pub fn move_body_aabb(phys: sang_physics.World, body: sang_physics.BodyId) -> Option<math.Aabb> {
+    match phys.body_collider(body, 0u64) {
+        .Some(cid) => match phys.collider_shape(cid) {
+            .Some(shape) => match phys.collider_pose(cid) {
+                .Some(pose) => phys.shape_world_aabb(shape, pose.position, pose.rotation),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Velocity of a body under the character's feet (a kinematic platform or a
+/// moving body). Zero for an unknown body. Pass it as MoveInput.support_velocity.
+pub fn move_support_velocity(phys: sang_physics.World, body: sang_physics.BodyId) -> math.Vec3 {
+    phys.body_linear_velocity(body) ?? math.Vec3.ZERO
+}
+
+/// Applies at most one bounded impulse per step to a dynamic body the
+/// character walked into (first Wall contact whose solid belongs to bodies,
+/// see move_world_with_bodies). step is the move_step result, input and
+/// config the ones it was given. The speed into the wall comes from the wish
+/// (wish . normal * max_speed), not from the velocity: the controller zeroes
+/// the velocity against a wall, so a pressing character would otherwise
+/// never push after its first contact.
+pub fn move_push_bodies(mut phys: sang_physics.World, base: MoveWorld, bodies: [sang_physics.BodyId], step: MoveStep, input: MoveInput, config: MoveConfig, cfg: PushConfig) -> () fails { sang_physics.PhysicsError } {
+    let base_count = sang.collision.solids_count(base.world)
+    let count = step.contact_count.to_u64()
+    // Planar wish, clamped to unit length like the controller does.
+    let wl = math.Vec3.new(input.wish_dir.x, 0.0f32, input.wish_dir.z)
+    let wl_len = wl.length()
+    let wish = if wl_len > 1.0f32 { wl.scale(1.0f32 / wl_len) } else { wl }
+    let i = 0u64
+    let done = false
+    while i < count && !done {
+        let c = step.contacts[i]
+        if c.kind == MoveContactKind.Wall && c.index >= base_count && c.index - base_count < bodies.len() {
+            // normal points from the crate toward the character: pressing
+            // into the crate means wish . normal < 0.
+            let into = wish.x * c.normal.x + wish.z * c.normal.z
+            let speed_in = if into < 0.0f32 { (0.0f32 - into) * config.max_speed } else { 0.0f32 }
+            done = move_push_one(mut phys, bodies[c.index - base_count], c.normal, speed_in, cfg)?
+        }
+        i += 1u64
+    }
+    ()
+}
+
+// Returns true when the body is the wall contact to stop at (pushed or not).
+priv fn move_push_one(mut phys: sang_physics.World, id: sang_physics.BodyId, normal: math.Vec3, speed_in: f32, cfg: PushConfig) -> bool fails { sang_physics.PhysicsError } {
+    let kind_ok = match phys.body_kind(id) {
+        .Some(kind) => kind == sang_physics.BodyKind.Dynamic,
+        .None => false,
+    }
+    let mass = phys.body_mass(id) ?? std.f32.INFINITY
+    if !kind_ok || mass > cfg.max_push_mass { return false }
+    let j = cfg.character_mass * speed_in
+    let mag = if j > cfg.max_impulse { cfg.max_impulse } else { j }
+    if mag > 0.0f32 {
+        match phys.body_world_center(id) {
+            .Some(center) => phys.apply_impulse(id, normal.scale(0.0f32 - mag), center)?,
+            .None => fail .StaleId,
+        }
+    }
+    true
+}
