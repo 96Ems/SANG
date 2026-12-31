@@ -179,7 +179,9 @@ while !done && !stuck {
 }
 ```
 
-`stuck` is sticky. A wall that appears after planning (grid and world
+Each tick the bot picks one of the eight XZ directions whose one-radius step ends nearest the segment between two waypoints (a dead zone of `WALK_LANE_EPS` keeps it on the lane). `walk_bot_advance` returns the word actually applied: when a diagonal is blocked, it slides on the free axis, and the log records that word.
+
+`stuck` is sticky and is set when the distance to the current waypoint has not dropped by `WALK_STUCK_EPS` for `WALK_STUCK_WINDOW` ticks; an oscillation is therefore reported too. The bot does not replan by itself: replan from the stop position with `walk_bot_plan`. A wall that appears after planning (grid and world
 disagree) makes the bot push, stop progressing, and report stuck: the log
 up to that tick is the replay that shows the problem.
 
