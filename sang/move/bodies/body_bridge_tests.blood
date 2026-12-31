@@ -55,8 +55,8 @@ priv fn bt_platform(y: f32, v: math.Vec3) -> (sang_physics.World, sang_physics.B
     (w, id)
 }
 
-priv fn bt_min_x(phys: sang_physics.World, id: sang_physics.BodyId) -> f32 {
-    match move_body_aabb(phys, id) {
+priv fn bt_min_x(phys: sang_physics.World, id: sang_physics.BodyId) -> f32 fails { sang_physics.PhysicsError } {
+    match move_body_bounds(phys, id)? {
         .Some(b) => b.min.x,
         .None => std.f32.INFINITY,
     }
@@ -89,7 +89,7 @@ priv fn bt_push_run(mass: f32, is_static: bool, steps: u64) -> (u64, u64, f32) f
     let pair = bt_crate(1.2f32, mass, is_static)?
     let phys = pair.0
     let box_id = pair.1
-    let x0 = bt_min_x(phys, box_id)
+    let x0 = bt_min_x(phys, box_id)?
     let base = bt_base()
     let cfg = sang.r#move.controller.MoveConfig {}
     let push = PushConfig {}
@@ -105,7 +105,7 @@ priv fn bt_push_run(mass: f32, is_static: bool, steps: u64) -> (u64, u64, f32) f
         phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
         k += 1u64
     }
-    (sang.r#move.controller.move_state_hash(state), phys.checksum(), bt_min_x(phys, box_id) - x0)
+    (sang.r#move.controller.move_state_hash(state), phys.checksum(), bt_min_x(phys, box_id)? - x0)
 }
 
 test "push: a light crate moves for 120 steps and the character never traverses it" {
@@ -115,7 +115,7 @@ test "push: a light crate moves for 120 steps and the character never traverses 
     let base = bt_base()
     let cfg = sang.r#move.controller.MoveConfig {}
     let push = PushConfig {}
-    let x0 = bt_min_x(phys, box_id)
+    let x0 = bt_min_x(phys, box_id)?
     let state = bt_char(-1.0f32, 0.0f32)
     let inp = sang.r#move.controller.MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
     let k = 0u64
@@ -123,7 +123,7 @@ test "push: a light crate moves for 120 steps and the character never traverses 
         let bodies = [box_id]
         let mw = move_world_with_bodies(base, phys, bodies)?
         // Bounds at the pose the character sees: feet + radius never past the near face.
-        assert state.position.x + cfg.radius <= bt_min_x(phys, box_id) + 0.001f32
+        assert state.position.x + cfg.radius <= bt_min_x(phys, box_id)? + 0.001f32
         let step = sang.r#move.controller.move_step(state, inp, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
         assert sang.r#move.controller.move_penetration(mut mw, step.state, cfg)? <= 0.001f32
         // Not launched: on the floor and at most max_speed.
@@ -135,7 +135,7 @@ test "push: a light crate moves for 120 steps and the character never traverses 
         k += 1u64
     }
     // The crate really moved, by more than one metre.
-    assert bt_min_x(phys, box_id) - x0 > 1.0f32
+    assert bt_min_x(phys, box_id)? - x0 > 1.0f32
 }
 
 test "push: a bounded impulse caps the crate speed gain per step" {
@@ -401,4 +401,171 @@ test "push: repeated runs give the same bits" {
     assert a.2 == b.2
     let c = bt_push_run(5.0f32, false, 45u64)?
     assert c.0 != a.0
+}
+
+// Kinematic platform with two boxes side by side: x in [-2, 0] and [0, 2],
+// top at y, moving with v. Bug fixed: only collider 0 used to be solid.
+priv fn bt_twin(y: f32, v: math.Vec3) -> (sang_physics.World, sang_physics.BodyId) fails { sang_physics.PhysicsError } {
+    let w = bt_physics()?
+    let half = math.Vec3.new(1.0f32, 0.25f32, 2.0f32)
+    let id = w.add_body(sang_physics.BodyDef {
+        kind: sang_physics.BodyKind.Kinematic,
+        position: math.Vec3.new(0.0f32, y, 0.0f32),
+        linear_velocity: v,
+    }, [
+        sang_physics.ColliderDef { shape: sang_physics.Shape.Box { half_extents: half }, offset: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32) },
+        sang_physics.ColliderDef { shape: sang_physics.Shape.Box { half_extents: half }, offset: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) },
+    ])?
+    (w, id)
+}
+
+test "twin: a character stands on each box and at the joint, and the support is found" {
+    let base = bt_base()
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let xs = [-1.0f32, 0.0f32, 1.0f32]
+    let i = 0u64
+    while i < 3u64 {
+        let pair = bt_twin(1.0f32, math.Vec3.ZERO)?
+        let phys = pair.0
+        let pid = pair.1
+        let x = xs[i]
+        let state = bt_char(x, 1.25f32)
+        let k = 0u64
+        while k < 30u64 {
+            phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
+            let mw = move_world_with_bodies(base, phys, [pid])?
+            let step = sang.r#move.controller.move_step(state, sang.r#move.controller.MoveInput {}, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
+            state = step.state
+            assert state.grounded
+            assert bt_near(state.position.y, 1.25f32, 0.001f32)
+            k += 1u64
+        }
+        let found = move_support_body(phys, [pid], state.position, 0.01f32)?
+        match found {
+            .Some(b) => {
+                assert b == pid
+            },
+            .None => {
+                assert false
+            },
+        }
+        i += 1u64
+    }
+}
+
+test "twin: horizontal carry keeps the character on the box it stands on" {
+    let pair = bt_twin(1.0f32, math.Vec3.new(1.0f32, 0.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = bt_base()
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let none: [sang_physics.BodyId] = []
+    let state = bt_char(1.0f32, 1.25f32)
+    let k = 0u64
+    while k < 60u64 {
+        phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
+        let r = move_ride(state, base, phys, none, pid, cfg, sang.r#move.controller.MOVE_FIXED_DT)?
+        assert !r.blocked && !r.crushed
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let step = sang.r#move.controller.move_step(r.state, sang.r#move.controller.MoveInput {}, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
+        state = step.state
+        assert state.grounded
+        assert bt_near(state.position.y, 1.25f32, 0.001f32)
+        k += 1u64
+    }
+    assert bt_near(state.position.x, 2.0f32, 0.001f32)
+}
+
+test "twin: a vertical lift carries the character standing on the left box" {
+    let pair = bt_twin(1.0f32, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))?
+    let phys = pair.0
+    let pid = pair.1
+    let base = bt_base()
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let none: [sang_physics.BodyId] = []
+    let state = bt_char(-1.0f32, 1.25f32)
+    let k = 0u64
+    while k < 60u64 {
+        phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
+        let r = move_ride(state, base, phys, none, pid, cfg, sang.r#move.controller.MOVE_FIXED_DT)?
+        assert !r.crushed
+        let mw = move_world_with_bodies(base, phys, [pid])?
+        let step = sang.r#move.controller.move_step(r.state, sang.r#move.controller.MoveInput {}, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
+        state = step.state
+        let top = 1.25f32 + (k + 1u64).to_f32() * sang.r#move.controller.MOVE_FIXED_DT
+        assert step.state.grounded
+        assert bt_near(state.position.y, top, 0.001f32)
+        k += 1u64
+    }
+    assert bt_near(state.position.y, 2.25f32, 0.001f32)
+}
+
+// Two colliders of one crate, stacked in front of the character (y 0..1 and
+// 1..2). A step that touches both must give the body one impulse only.
+test "push: a body with two colliders gets one impulse per step" {
+    let w = bt_physics()?
+    let crate = w.add_body(sang_physics.BodyDef {
+        kind: sang_physics.BodyKind.Dynamic,
+        position: math.Vec3.new(1.2f32, 0.5f32, 0.0f32),
+        mass: 5.0f32,
+    }, [
+        sang_physics.ColliderDef { shape: sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }, offset: math.Vec3.ZERO },
+        sang_physics.ColliderDef { shape: sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }, offset: math.Vec3.new(0.0f32, 1.0f32, 0.0f32) },
+    ])?
+    let base = bt_base()
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let push = PushConfig {}
+    let base_count = sang.r#move.controller.move_world_solid_count(base)
+    let inp = sang.r#move.controller.MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    // Synthetic step: a wall contact on each collider of the crate.
+    let n = math.Vec3.new(-1.0f32, 0.0f32, 0.0f32)
+    let step = sang.r#move.controller.MoveStep {
+        contacts: [
+            sang.r#move.controller.MoveContact { kind: sang.r#move.controller.MoveContactKind.Wall, normal: n, index: base_count },
+            sang.r#move.controller.MoveContact { kind: sang.r#move.controller.MoveContactKind.Wall, normal: n, index: base_count + 1u64 },
+            sang.r#move.controller.MoveContact {},
+            sang.r#move.controller.MoveContact {},
+        ],
+        contact_count: 2u32,
+    }
+    move_push_bodies(mut w, base, [crate], step, inp, cfg, push)?
+    let v = w.body_linear_velocity(crate) ?? math.Vec3.ZERO
+    assert bt_near(v.x, push.max_impulse / 5.0f32, 0.0001f32)
+}
+
+test "push: a contact on the second collider of a body maps to that body" {
+    let w = bt_physics()?
+    let a = w.add_body(sang_physics.BodyDef { kind: sang_physics.BodyKind.Dynamic, position: math.Vec3.new(1.2f32, 0.5f32, 0.0f32), mass: 5.0f32 }, [sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) })])?
+    let b = w.add_body(sang_physics.BodyDef { kind: sang_physics.BodyKind.Dynamic, position: math.Vec3.new(5.0f32, 0.5f32, 0.0f32), mass: 5.0f32 }, [
+        sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }),
+        sang_physics.ColliderDef { shape: sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) }, offset: math.Vec3.new(0.0f32, 2.0f32, 0.0f32) },
+    ])?
+    let base = bt_base()
+    let bodies = [a, b]
+    let base_count = sang.r#move.controller.move_world_solid_count(base)
+    // solids: a -> base_count, b's collider 0 -> +1, b's collider 1 -> +2
+    match move_solid_body(w, bodies, base_count, base_count + 2u64)? {
+        .Some(id) => {
+            assert id == b
+        },
+        .None => {
+            assert false
+        },
+    }
+    match move_solid_body(w, bodies, base_count, base_count)? {
+        .Some(id) => {
+            assert id == a
+        },
+        .None => {
+            assert false
+        },
+    }
+    match move_solid_body(w, bodies, base_count, base_count + 3u64)? {
+        .Some(_) => {
+            assert false
+        },
+        .None => {
+            assert true
+        },
+    }
 }

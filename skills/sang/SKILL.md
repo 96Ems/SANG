@@ -661,8 +661,10 @@ let pen = sang.r#move.controller.move_penetration(mut world, state, config)?
   with every listed body; then `move_push_bodies(mut phys, base, [ids], step,
   input, config, PushConfig {})`. Invalid `PushConfig` (NaN, negative) fails
   with `InvalidInput`. Only dynamic bodies with mass <= `max_push_mass` are
-  pushed; `max_impulse` bounds each step. Use `move_body_aabb`, never
-  `collider_world_aabb` (it lags a sub-step).
+  pushed; `max_impulse` bounds each step. Boxes come from every
+  collider (`move_world_with_bodies`); never read `collider_world_aabb` (it lags
+  a sub-step). On `crushed` the game must stop or reverse the support before the
+  next `move_step`, or the character penetrates the ceiling.
 - Query isolation: only `sang/move/controller/query_adapter.blood` names the `sang.collision`
   package (wrapping a `sang.collision.CollisionWorld` +
   `sang.collision.SolidsScratch`). Swapping to

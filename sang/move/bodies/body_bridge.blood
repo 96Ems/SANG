@@ -34,30 +34,43 @@ priv fn push_config_valid(cfg: PushConfig) -> bool {
         && std.f32.is_finite(cfg.max_impulse) && cfg.max_impulse >= 0.0f32
 }
 
-/// Copy of base with one solid box per listed body, built from the body's
-/// world AABB at the current pose. The solid of bodies[k] has index
-/// base_count + k, where base_count is the number of solids in base. Fails
-/// with InvalidInput when a body has no collider.
+/// Copy of base with one solid box per collider of every listed body, built
+/// from each collider's world AABB at the current pose. Solids are appended in
+/// body order, then collider order: move_solid_body maps a solid index back to
+/// its body. Fails with InvalidInput when a body has no collider.
 pub fn move_world_with_bodies(base: sang.r#move.controller.MoveWorld, phys: sang_physics.World, bodies: [sang_physics.BodyId]) -> sang.r#move.controller.MoveWorld fails { sang_physics.PhysicsError } {
     let w = base.clone()
     let k = 0u64
     while k < bodies.len() {
-        match move_body_aabb(phys, bodies[k]) {
-            .Some(b) => {
-                let _ = sang.r#move.controller.move_world_add_box(mut w, b.min.x, b.min.z, b.max.x, b.max.z, b.min.y, b.max.y)
-            },
-            .None => fail .InvalidInput,
+        let n = move_collider_count(phys, bodies[k])?
+        let j = 0u64
+        while j < n {
+            match move_collider_aabb(phys, bodies[k], j) {
+                .Some(b) => {
+                    let _ = sang.r#move.controller.move_world_add_box(mut w, b.min.x, b.min.z, b.max.x, b.max.z, b.min.y, b.max.y)
+                },
+                .None => fail .InvalidInput,
+            }
+            j += 1u64
         }
         k += 1u64
     }
     w
 }
 
-/// World AABB of a body's first collider at its current pose. Computed from
-/// the pose, not read from the cached collider AABB: World.step refreshes
-/// that cache before the last sub-step, so it lags the body by up to h.
-pub fn move_body_aabb(phys: sang_physics.World, body: sang_physics.BodyId) -> Option<math.Aabb> {
-    match phys.body_collider(body, 0u64) {
+/// Number of colliders of a body (fails with StaleId on an unknown body).
+pub fn move_collider_count(phys: sang_physics.World, body: sang_physics.BodyId) -> u64 fails { sang_physics.PhysicsError } {
+    match phys.body_collider_count(body) {
+        .Some(n) => n.to_u64(),
+        .None => fail .StaleId,
+    }
+}
+
+/// World AABB of collider number k of a body at its current pose, computed
+/// from the shape and pose, not read from the cached collider AABB: World.step
+/// refreshes that cache before the last sub-step, so it lags by up to h.
+pub fn move_collider_aabb(phys: sang_physics.World, body: sang_physics.BodyId, k: u64) -> Option<math.Aabb> {
+    match phys.body_collider(body, k) {
         .Some(cid) => match phys.collider_shape(cid) {
             .Some(shape) => match phys.collider_pose(cid) {
                 .Some(pose) => phys.shape_world_aabb(shape, pose.position, pose.rotation),
@@ -69,6 +82,69 @@ pub fn move_body_aabb(phys: sang_physics.World, body: sang_physics.BodyId) -> Op
     }
 }
 
+/// Union of the AABBs of all colliders of a body (for bounds checks).
+pub fn move_body_bounds(phys: sang_physics.World, body: sang_physics.BodyId) -> Option<math.Aabb> fails { sang_physics.PhysicsError } {
+    let n = move_collider_count(phys, body)?
+    let acc = math.Aabb.EMPTY
+    let j = 0u64
+    while j < n {
+        match move_collider_aabb(phys, body, j) {
+            .Some(b) => {
+                acc.min.x = if b.min.x < acc.min.x { b.min.x } else { acc.min.x }
+                acc.min.y = if b.min.y < acc.min.y { b.min.y } else { acc.min.y }
+                acc.min.z = if b.min.z < acc.min.z { b.min.z } else { acc.min.z }
+                acc.max.x = if b.max.x > acc.max.x { b.max.x } else { acc.max.x }
+                acc.max.y = if b.max.y > acc.max.y { b.max.y } else { acc.max.y }
+                acc.max.z = if b.max.z > acc.max.z { b.max.z } else { acc.max.z }
+            },
+            .None => {},
+        }
+        j += 1u64
+    }
+    if n == 0u64 { Option.None } else { Option.Some(acc) }
+}
+
+/// Body that owns solid index (a solid of move_world_with_bodies, index >=
+/// base_count), or .None when the index is not one of the listed bodies.
+pub fn move_solid_body(phys: sang_physics.World, bodies: [sang_physics.BodyId], base_count: u64, index: u64) -> Option<sang_physics.BodyId> fails { sang_physics.PhysicsError } {
+    if index < base_count { return Option.None }
+    let rel = index - base_count
+    let k = 0u64
+    while k < bodies.len() {
+        let n = move_collider_count(phys, bodies[k])?
+        if rel < n { return Option.Some(bodies[k]) }
+        rel = rel - n
+        k += 1u64
+    }
+    Option.None
+}
+
+/// Listed body whose top is under the feet: a collider whose footprint
+/// contains (feet.x, feet.z) and whose top is within tol of feet.y. Returns
+/// the first match in body order. Use it to find the support to pass to
+/// move_ride and to exclude from the others list.
+pub fn move_support_body(phys: sang_physics.World, bodies: [sang_physics.BodyId], feet: math.Vec3, tol: f32) -> Option<sang_physics.BodyId> fails { sang_physics.PhysicsError } {
+    let k = 0u64
+    while k < bodies.len() {
+        let n = move_collider_count(phys, bodies[k])?
+        let j = 0u64
+        while j < n {
+            match move_collider_aabb(phys, bodies[k], j) {
+                .Some(b) => {
+                    let dy = b.max.y - feet.y
+                    if feet.x >= b.min.x && feet.x <= b.max.x && feet.z >= b.min.z && feet.z <= b.max.z && dy <= tol && dy >= 0.0f32 - tol {
+                        return Option.Some(bodies[k])
+                    }
+                },
+                .None => {},
+            }
+            j += 1u64
+        }
+        k += 1u64
+    }
+    Option.None
+}
+
 /// Linear velocity of a body (a kinematic platform or moving body); zero for
 /// an unknown body.
 pub fn move_support_velocity(phys: sang_physics.World, body: sang_physics.BodyId) -> math.Vec3 {
@@ -76,23 +152,25 @@ pub fn move_support_velocity(phys: sang_physics.World, body: sang_physics.BodyId
 }
 
 /// Carries a grounded character with its support body for one step.
-/// others lists every listed solid except support: the sweep runs against
-/// them only, so the support never blocks its own carried motion. See
-/// sang.move.controller.move_carry for blocked and crushed.
+/// others lists every listed body except support: the sweep runs against
+/// them only, so the whole support body (all its colliders) never blocks its
+/// own carried motion. See sang.move.controller.move_carry for blocked and
+/// crushed. On crushed the game must stop or reverse the support before the
+/// next move_step, otherwise the character penetrates the ceiling by 0.3 to
+/// 0.7 m (docs/api/move-bodies.md, "Crushed").
 pub fn move_ride(state: sang.r#move.controller.MoveState, base: sang.r#move.controller.MoveWorld, phys: sang_physics.World, others: [sang_physics.BodyId], support: sang_physics.BodyId, config: sang.r#move.controller.MoveConfig, dt: f32) -> sang.r#move.controller.MoveCarry fails { sang_physics.PhysicsError, sang.r#move.controller.MoveError } {
     let w = move_world_with_bodies(base, phys, others)?
     let v = move_support_velocity(phys, support)
     sang.r#move.controller.move_carry(state, v, config, mut w, dt)?
 }
 
-/// Applies at most one bounded impulse per step to a dynamic body the
-/// character walked into (first Wall contact whose solid belongs to bodies,
-/// see move_world_with_bodies). step is the move_step result, input and
-/// config the ones it was given. The speed into the wall comes from the wish
-/// (wish . normal * max_speed), not from the velocity: the controller zeroes
-/// the velocity against a wall, so a pressing character would otherwise
-/// never push after its first contact. Fails with InvalidInput when cfg has
-/// a non-finite or negative field.
+/// Applies one bounded impulse per listed body and step to a dynamic body the
+/// character walked into. A body with several colliders touched by the same
+/// step gets one impulse (its first wall contact); each listed body gets at
+/// most one. step is the move_step result, input and config the ones it was
+/// given. The speed into the wall comes from the wish (wish . normal *
+/// max_speed), not from the velocity: the controller zeroes that against a
+/// wall. Fails with InvalidInput when cfg has a non-finite or negative field.
 pub fn move_push_bodies(mut phys: sang_physics.World, base: sang.r#move.controller.MoveWorld, bodies: [sang_physics.BodyId], step: sang.r#move.controller.MoveStep, input: sang.r#move.controller.MoveInput, config: sang.r#move.controller.MoveConfig, cfg: PushConfig) -> () fails { sang_physics.PhysicsError } {
     if !push_config_valid(cfg) { fail .InvalidInput }
     let base_count = sang.r#move.controller.move_world_solid_count(base)
@@ -102,29 +180,53 @@ pub fn move_push_bodies(mut phys: sang_physics.World, base: sang.r#move.controll
     let wl_len = wl.length()
     let wish = if wl_len > 1.0f32 { wl.scale(1.0f32 / wl_len) } else { wl }
     let i = 0u64
-    let done = false
-    while i < count && !done {
+    while i < count {
         let c = step.contacts[i]
-        if c.kind == sang.r#move.controller.MoveContactKind.Wall && c.index >= base_count && c.index - base_count < bodies.len() {
-            // normal points from the crate toward the character: pressing
-            // into the crate means wish . normal < 0.
-            let into = wish.x * c.normal.x + wish.z * c.normal.z
-            let speed_in = if into < 0.0f32 { (0.0f32 - into) * config.max_speed } else { 0.0f32 }
-            done = move_push_one(mut phys, bodies[c.index - base_count], c.normal, speed_in, cfg)?
+        if c.kind == sang.r#move.controller.MoveContactKind.Wall {
+            match move_solid_body(phys, bodies, base_count, c.index)? {
+                .Some(id) => {
+                    if !move_wall_seen_before(phys, bodies, base_count, step, i, id)? {
+                        // normal points from the crate toward the character: pressing
+                        // into the crate means wish . normal < 0.
+                        let into = wish.x * c.normal.x + wish.z * c.normal.z
+                        let speed_in = if into < 0.0f32 { (0.0f32 - into) * config.max_speed } else { 0.0f32 }
+                        move_push_one(mut phys, id, c.normal, speed_in, cfg)?
+                    }
+                },
+                .None => {},
+            }
         }
         i += 1u64
     }
     ()
 }
 
-// Returns true when the body is the wall contact to stop at (pushed or not).
-priv fn move_push_one(mut phys: sang_physics.World, id: sang_physics.BodyId, normal: math.Vec3, speed_in: f32, cfg: PushConfig) -> bool fails { sang_physics.PhysicsError } {
+// True when an earlier contact (index < i) is a wall contact on the same body.
+priv fn move_wall_seen_before(phys: sang_physics.World, bodies: [sang_physics.BodyId], base_count: u64, step: sang.r#move.controller.MoveStep, i: u64, id: sang_physics.BodyId) -> bool fails { sang_physics.PhysicsError } {
+    let j = 0u64
+    while j < i {
+        let c = step.contacts[j]
+        if c.kind == sang.r#move.controller.MoveContactKind.Wall {
+            match move_solid_body(phys, bodies, base_count, c.index)? {
+                .Some(other) => {
+                    if other == id { return true }
+                },
+                .None => {},
+            }
+        }
+        j += 1u64
+    }
+    false
+}
+
+// Impulse on one dynamic body of mass <= max_push_mass, bounded by max_impulse.
+priv fn move_push_one(mut phys: sang_physics.World, id: sang_physics.BodyId, normal: math.Vec3, speed_in: f32, cfg: PushConfig) -> () fails { sang_physics.PhysicsError } {
     let kind_ok = match phys.body_kind(id) {
         .Some(kind) => kind == sang_physics.BodyKind.Dynamic,
         .None => false,
     }
     let mass = phys.body_mass(id) ?? std.f32.INFINITY
-    if !kind_ok || mass > cfg.max_push_mass { return false }
+    if !kind_ok || mass > cfg.max_push_mass { return }
     let j = cfg.character_mass * speed_in
     let mag = if j > cfg.max_impulse { cfg.max_impulse } else { j }
     if mag > 0.0f32 {
@@ -133,5 +235,4 @@ priv fn move_push_one(mut phys: sang_physics.World, id: sang_physics.BodyId, nor
             .None => fail .StaleId,
         }
     }
-    true
 }

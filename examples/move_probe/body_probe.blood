@@ -13,8 +13,8 @@ priv fn bp_floor() -> sang_physics.World fails { sang_physics.PhysicsError } {
     w
 }
 
-priv fn bp_min_x(phys: sang_physics.World, id: sang_physics.BodyId) -> f32 {
-    match sang.r#move.bodies.move_body_aabb(phys, id) {
+priv fn bp_min_x(phys: sang_physics.World, id: sang_physics.BodyId) -> f32 fails { sang_physics.PhysicsError } {
+    match sang.r#move.bodies.move_body_bounds(phys, id)? {
         .Some(b) => b.min.x,
         .None => std.f32.INFINITY,
     }
@@ -31,7 +31,7 @@ priv fn body_probe_crate_push() -> f32 fails { sang.r#move.controller.MoveError,
     let base = sang.r#move.controller.move_world_new(2.0f32)
     let cfg = sang.r#move.controller.MoveConfig {}
     let inp = sang.r#move.controller.MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
-    let x0 = bp_min_x(phys, crate)
+    let x0 = bp_min_x(phys, crate)?
     let state = sang.r#move.controller.MoveState {
         position: math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
         grounded: true,
@@ -48,7 +48,7 @@ priv fn body_probe_crate_push() -> f32 fails { sang.r#move.controller.MoveError,
         phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
         k += 1u64
     }
-    bp_min_x(phys, crate) - x0
+    bp_min_x(phys, crate)? - x0
 }
 
 // Feet height error after riding a 1 m/s lift (top starts at 1.25 m) for 60 steps.
@@ -79,4 +79,68 @@ priv fn body_probe_lift_error() -> f32 fails { sang.r#move.controller.MoveError,
     }
     // Lift top after 60 steps is 1.25 + 1.0 m; the feet must be on it.
     state.position.y - 2.25f32
+}
+
+// Lift under a ceiling (bottom at 3.2 m) with a character on it. The lift
+// rises at 1 m/s. On crushed, react = true stops the lift and reverses it
+// down for 30 steps, then stops it; react = false keeps calling move_step
+// as if nothing happened. Returns (crushed seen, max penetration after the
+// crushed frame, feet error to the lift top at the end).
+priv fn body_probe_crush(react: bool) -> (bool, f32, f32) fails { sang.r#move.controller.MoveError, sang_physics.PhysicsError } {
+    let phys = bp_floor()?
+    let lift = phys.add_body(sang_physics.BodyDef {
+        kind: sang_physics.BodyKind.Kinematic,
+        position: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        linear_velocity: math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    }, [sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(2.0f32, 0.25f32, 2.0f32) })])?
+    let base = sang.r#move.controller.move_world_new(2.0f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut base, -2.0f32, -2.0f32, 2.0f32, 2.0f32, 3.2f32, 4.0f32)
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let none: [sang_physics.BodyId] = []
+    let state = sang.r#move.controller.MoveState {
+        position: math.Vec3.new(0.0f32, 1.25f32, 0.0f32),
+        grounded: true,
+        surface: sang.r#move.controller.MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+    let crushed_seen = false
+    let reversed = false
+    let down = 0u64
+    let max_pen = 0.0f32
+    let k = 0u64
+    while k < 240u64 {
+        phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
+        let r = sang.r#move.bodies.move_ride(state, base, phys, none, lift, cfg, sang.r#move.controller.MOVE_FIXED_DT)?
+        if r.crushed && !reversed {
+            crushed_seen = true
+            if react {
+                phys.set_body_linear_velocity(lift, math.Vec3.new(0.0f32, -1.0f32, 0.0f32))?
+                reversed = true
+                state = r.state
+                k += 1u64
+                continue
+            }
+        }
+        let mw = sang.r#move.bodies.move_world_with_bodies(base, phys, [lift])?
+        let step = sang.r#move.controller.move_step(r.state, sang.r#move.controller.MoveInput {}, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
+        state = step.state
+        if crushed_seen {
+            let pen = sang.r#move.controller.move_penetration(mut mw, state, cfg)?
+            if pen > max_pen { max_pen = pen }
+        }
+        if reversed {
+            down += 1u64
+            if down == 30u64 {
+                phys.set_body_linear_velocity(lift, math.Vec3.ZERO)?
+                break
+            }
+        }
+        k += 1u64
+    }
+    // Let the snap settle on the stopped lift.
+    let top = match sang.r#move.bodies.move_body_bounds(phys, lift)? {
+        .Some(b) => b.max.y,
+        .None => 0.0f32,
+    }
+    (crushed_seen, max_pen, state.position.y - top)
 }
