@@ -1328,7 +1328,7 @@ let res = sang.proofs.explore_run(cfg, initial, map, step, hash, cell, goal, pro
 // traversal bot over the navgrid
 let bot = sang.proofs.walk_bot_new(radius)
 let reached = sang.proofs.walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
-let decision = sang.proofs.walk_bot_step(mut bot, x, z)   // { input, done, stuck }
+let decision = sang.proofs.walk_bot_step(mut bot, x, z, speed)   // { input, done, stuck }
 let moved = sang.proofs.walk_apply_input(world, x, z, decision.input, speed, radius)
 ```
 
