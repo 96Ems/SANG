@@ -318,3 +318,11 @@ are within noise on this staging (single runs, about 0.6 ms noise).
 - The mix staging at 250 enemies and 2560x1440 is an edge case: mean 60.6 GPU
   fps over 6 runs but the slowest run drops below 60, so it is not counted
   as holding 60 fps.
+
+## Camera-path benchmark on Street (`street --bench`)
+
+`examples/street --bench <out.json>` runs a deterministic 90 s camera path
+(cold pass, then hot pass) and writes a JSON report. Statistics are computed by
+`sang.tools.bench_stats` (see `docs/api/bench-stats.md`). The report separates
+simulated, rendered and presented frames, names its CPU phases, and sets
+`null` for anything not measured. It has no day phase: the scene is night only.

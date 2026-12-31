@@ -1,7 +1,7 @@
 # SANG API Reference
 
-SANG is a Blood workspace of 73 members, not a single library package:
-there is no root package named `sang`. The 39 library packages live under
+SANG is a Blood workspace of 74 members, not a single library package:
+there is no root package named `sang`. The 40 library packages live under
 `sang/` with a matching namespace (for example `sang.collision` in
 `sang/collision/`). The standalone physics packages are `sang_physics` and
 `sang_physics.queries`; the programs are `viewer` (package `sang_viewer`),
@@ -21,6 +21,7 @@ dependencies, capabilities and test counts.
 | `sang.scene`, `sang.scene.cine`, `sang.scene.cine.check`, `sang.scene.render` | [cinematics.md](cinematics.md) | Format 2 dated tracks and keys, cinematic evaluation, player, controls and GPU render submission |
 | `sang.physics.visual` | [corpse.md](corpse.md) | Visual death slide: root slide, wall alignment, ground height and tilt |
 | `sang.tools.profiler_cpu`, `sang.tools.profiler_gpu`, `sang.core.platform_api` | [cpu-scope.md](cpu-scope.md) | CPU scopes and DebugState metrics over the CpuScope service, GPU timestamp percentile statistics |
+| `sang.tools.bench_stats` | [bench-stats.md](bench-stats.md) | Benchmark summary (p50/p95/p99, max, count), seeded percentile bootstrap interval, before/after verdict; street camera-path benchmark report |
 | `sang_editor` (`editor/`) | [editor.md](editor.md) | Visual scene editor: studio shell, viewport, panels, tools, notes, lighting, thumbnails, undo/redo, reload/export, headless captures |
 | `sang_editor` (`editor/`) | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, diff, explicit Send, Accept and Cancel |
 | `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, traversal bot |

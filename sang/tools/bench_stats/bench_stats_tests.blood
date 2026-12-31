@@ -1,0 +1,116 @@
+namespace sang.tools.bench_stats
+
+// ============================================================================
+// Tests of sang.tools.bench_stats on series whose answers are known: constant,
+// extremes, noise with a fixed seed, too few samples, and a clear speed-up or
+// slow-down. All pure: no GPU, no clock.
+// ============================================================================
+
+fn bench_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn bench_ramp(n: u64, base: f32, step: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(base + (i % 5u64).to_f32() * step) }
+    out
+}
+
+test "bench_stats: constant series gives the constant everywhere" {
+    let s: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    for _ in 0u64..10u64 { s.push(2.5f32) }
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    assert sm.count == 10u64
+    assert bench_near(sm.min, 2.5f32, 0.0f32)
+    assert bench_near(sm.p50, 2.5f32, 0.0f32)
+    assert bench_near(sm.p95, 2.5f32, 0.0f32)
+    assert bench_near(sm.p99, 2.5f32, 0.0f32)
+    assert bench_near(sm.max, 2.5f32, 0.0f32)
+    assert bench_near(sm.mean, 2.5f32, 0.0001f32)
+    let ci = sang.tools.bench_stats.bench_bootstrap_ci(s.view_of(), 50.0f32, 200u64, 1u64)
+    assert bench_near(ci.lo, 2.5f32, 0.0f32)
+    assert bench_near(ci.hi, 2.5f32, 0.0f32)
+}
+
+test "bench_stats: values 1..100 give the nearest-rank percentiles" {
+    let s: Vec<f32> = Vec.with_capacity<f32>(100u64)
+    for i in 1u64..101u64 { s.push(i.to_f32()) }
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    // nearest-rank: p50 -> rank 50, p95 -> rank 95, p99 -> rank 99.
+    assert bench_near(sm.p50, 50.0f32, 0.0f32)
+    assert bench_near(sm.p95, 95.0f32, 0.0f32)
+    assert bench_near(sm.p99, 99.0f32, 0.0f32)
+    assert bench_near(sm.min, 1.0f32, 0.0f32)
+    assert bench_near(sm.max, 100.0f32, 0.0f32)
+    assert bench_near(sm.mean, 50.5f32, 0.0001f32)
+}
+
+test "bench_stats: one extreme outlier moves max and leaves p50 alone" {
+    let s: Vec<f32> = bench_ramp(99u64, 10.0f32, 0.0f32)
+    s.push(5000.0f32)
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    assert bench_near(sm.max, 5000.0f32, 0.0f32)
+    assert bench_near(sm.p50, 10.0f32, 0.0f32)
+    assert bench_near(sm.p99, 10.0f32, 0.0f32)
+}
+
+test "bench_stats: bootstrap interval brackets the estimate and is bit-reproducible" {
+    let s: Vec<f32> = Vec.with_capacity<f32>(200u64)
+    let rng = sang.tools.bench_stats.BenchRng { s: 42u64 }
+    for _ in 0u64..200u64 {
+        let k = sang.tools.bench_stats.bench_rng_next(mut rng) % 1000u64
+        s.push(10.0f32 + k.to_f32() / 100.0f32)
+    }
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    let a = sang.tools.bench_stats.bench_bootstrap_ci(s.view_of(), 50.0f32, 500u64, 7u64)
+    let b = sang.tools.bench_stats.bench_bootstrap_ci(s.view_of(), 50.0f32, 500u64, 7u64)
+    assert a.lo == b.lo
+    assert a.hi == b.hi
+    assert a.lo <= sm.p50
+    assert a.hi >= sm.p50
+    assert a.lo >= sm.min
+    assert a.hi <= sm.max
+}
+
+test "bench_stats: too few samples are inconclusive even when they differ" {
+    let before = bench_ramp(5u64, 10.0f32, 0.0f32)
+    let after = bench_ramp(5u64, 1.0f32, 0.0f32)
+    let c = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of(), 95.0f32, 500u64, 3u64)
+    assert sang.tools.bench_stats.bench_verdict_label(c.verdict) == "inconclusive"
+}
+
+test "bench_stats: empty series give count 0 and an inconclusive verdict" {
+    let none: Vec<f32> = Vec.with_capacity<f32>(0u64)
+    let sm = sang.tools.bench_stats.bench_summary(none.view_of())
+    assert sm.count == 0u64
+    let c = sang.tools.bench_stats.bench_compare(none.view_of(), none.view_of(), 50.0f32, 100u64, 1u64)
+    assert sang.tools.bench_stats.bench_verdict_label(c.verdict) == "inconclusive"
+}
+
+test "bench_stats: a clear speed-up is faster and a clear slow-down is slower" {
+    let before = bench_ramp(100u64, 10.0f32, 0.1f32)
+    let after = bench_ramp(100u64, 5.0f32, 0.1f32)
+    let fast = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of(), 95.0f32, 500u64, 11u64)
+    assert sang.tools.bench_stats.bench_verdict_label(fast.verdict) == "faster"
+    assert bench_near(fast.delta, -5.0f32, 0.0001f32)
+    assert fast.delta_hi < 0.0f32
+    let slow = sang.tools.bench_stats.bench_compare(after.view_of(), before.view_of(), 95.0f32, 500u64, 11u64)
+    assert sang.tools.bench_stats.bench_verdict_label(slow.verdict) == "slower"
+    assert slow.delta_lo > 0.0f32
+}
+
+test "bench_stats: identical series are inconclusive, not faster" {
+    let before = bench_ramp(100u64, 10.0f32, 0.1f32)
+    let after = bench_ramp(100u64, 10.0f32, 0.1f32)
+    let c = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of(), 95.0f32, 500u64, 5u64)
+    assert sang.tools.bench_stats.bench_verdict_label(c.verdict) == "inconclusive"
+    assert bench_near(c.delta, 0.0f32, 0.0f32)
+}
+
+test "bench_stats: same seed gives the same comparison bits" {
+    let before = bench_ramp(60u64, 10.0f32, 0.3f32)
+    let after = bench_ramp(60u64, 9.8f32, 0.3f32)
+    let a = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of(), 50.0f32, 300u64, 99u64)
+    let b = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of(), 50.0f32, 300u64, 99u64)
+    assert a.delta_lo == b.delta_lo
+    assert a.delta_hi == b.delta_hi
+    assert sang.tools.bench_stats.bench_verdict_label(a.verdict) == sang.tools.bench_stats.bench_verdict_label(b.verdict)
+}
