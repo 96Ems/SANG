@@ -210,9 +210,10 @@ outside [-pi, pi] or non-finite, a negative or non-finite motor value.
   `max_torque * h` per sub-step, so it stalls under a heavier load.
 - Sleep: a sleeping body linked to an awake one wakes up; a body linked to an
   awake one does not fall asleep.
-- Cost: with no hinge in the world, every hinge function returns at once. With
-  hinges, the `collide_connected` filter is a binary search over sorted pair keys,
-  rebuilt when hinges are added or removed. Capacity is `max_bodies` hinges.
+- Cost: with no hinge in the world, every hinge function returns at once (no
+  arithmetic added; see the figures below). The `collide_connected` filter scans
+  the hinges for each broadphase pair: O(pairs × hinges). Capacity is
+  `max_bodies` hinges.
 - Validated by `sang_physics/joint_tests.blood` on known answers: pendulum
   period (within 2 %), energy (not above +1 %), anchor error (under 1 mm over
   600 pendulum steps), vertical-axis door unmoved by gravity, limit stop and
@@ -239,9 +240,18 @@ ratio up to 10:1 (the 10 kg tip). Beyond that, and for longer chains, nothing
 was measured. Warm starting, a bias-free relax pass (soft step) and a
 symmetric sweep were tried and not kept: see the `joint.blood` header.
 
-Cost, this machine (release): 10 sphere links, 3000 steps: 2.8 s with 3 passes,
-4.0 s with 16 (about +44 %; the test's own per-step readings are included).
-Cost with no hinge: see the bench line of the PR.
+Cost, this machine (release, one run each, so noise of a few per cent):
+
+| Case | Before | After | Note |
+|---|---|---|---|
+| 10 sphere links, 3000 steps | 2.78 s (3 passes) | 4.02 s (16 passes) | +44 %; includes the test's own per-step readings |
+| 100 hinges between coincident pairs, 240 steps | 2.11 s (3 passes, linear filter) | 3.14 s (16 passes) | +49 % from the passes |
+| 100 hinges, filter by binary-search index, 3 passes, 240 steps | 2.11 s (linear) | 2.24 s (index) | index not kept: no gain |
+| 256 bodies, no hinge, moving phase, 240 steps | 491 ms (main) | 503 ms (this branch) | +2.5 %, one run; asleep phase 9.06 ms vs 9.03 ms |
+
+The filter does not weigh at 100 hinges in this scene: the solver passes do.
+A file listing of 1000 or more hinges between many contacting bodies was not
+measured.
 
 Advised: doors, levers and hinged props, and short light chains (up to 3 links
 of 1 kg). Not advised: long chains (10 links or more) carrying a heavy load,
