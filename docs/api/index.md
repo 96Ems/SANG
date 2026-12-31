@@ -23,7 +23,7 @@ dependencies, capabilities and test counts.
 | `sang.tools.profiler_cpu`, `sang.tools.profiler_gpu`, `sang.core.platform_api` | [cpu-scope.md](cpu-scope.md) | CPU scopes and DebugState metrics over the CpuScope service, GPU timestamp percentile statistics |
 | `sang_editor` (`editor/`) | [editor.md](editor.md) | Visual scene editor: studio shell, viewport, panels, tools, notes, lighting, thumbnails, undo/redo, reload/export, headless captures |
 | `sang_editor` (`editor/`) | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, diff, explicit Send, Accept and Cancel |
-| `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, traversal bot |
+| `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, prefix exploration, traversal bot |
 | `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
 | `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
 | `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
@@ -33,7 +33,8 @@ dependencies, capabilities and test counts.
 | `sang_physics` | [grid-sort.md](grid-sort.md) | Stable counting sort in a dense XZ grid: counts, prefix offsets, stable placement, cell iteration, radius queries and nearest point with zero-allocation rebuilds |
 | `sang.core.input`, `sang.platform.input`, `sang.render` (mesh, host) | [input.md](input.md) | Pure InputEvent, actions, keys, mouse and gamepad state, interaction helpers, host keyboard/gamepad/mouse adapters, screen-to-XZ picking, reference mesh and debug metrics |
 | `sang_mcp` (`mcp/`) | [mcp.md](mcp.md) | Separate stdio JSON-RPC server: modern 2026-07-28 discovery, legacy 2025-11-25 initialize, rooted scene read/check, stateless proposals and explicit confirmed atomic apply |
-| `sang.move.controller` | [move-controller.md](move-controller.md) | Deterministic capsule controller: move-and-slide, gravity, jump, slopes, step-up, surfaces, air control, state hashes and adapter boundary |
+| `sang.move.bodies` | [move-bodies.md](move-bodies.md) | Riding kinematic platforms and elevators, crate pushes with bounded impulses, and blocking by heavy or static bodies: the bridge between `sang.move.controller` and `sang_physics` |
+| `sang.move.controller` | [move-controller.md](move-controller.md) | Deterministic capsule controller: move-and-slide, gravity, jump, slopes, step-up, surfaces, air control, state hashes, adapter boundary and carry with blocked and crushed reports |
 | `sang.film` | [film.md](film.md) | Generic filming and demo capture: capture plan, 5-digit frame numbering, `film.json` manifest, offline 48 kHz stereo `audio.wav`, game-agnostic FilmSession |
 | `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform, normal-aware surface lighting and glTF PBR maps (metallicRoughness, occlusion, emissive) |
 | `sang_physics` | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping and contact events |

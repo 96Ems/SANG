@@ -53,7 +53,8 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Movement controller** (package `sang.move.controller`): deterministic
   capsule controller over solid boxes and height-field ramps — move-and-slide,
   custom gravity, jump, walkable slopes, stairs/platform step-up, landing,
-  surfaces, air control, multi-DOF input and state hashes. See
+  surfaces, air control, multi-DOF input, state hashes, riding kinematic
+  platforms and pushing light dynamic crates (`sang.move.bodies` package). See
   [Movement controller](#movement-controller).
 - **Visual physics** (`sang/physics/visual/debris.blood`,
   `sang/physics/visual/corpse.blood`, `sang/anim/ik/body_contact.blood`,
@@ -236,7 +237,8 @@ of the `sang.*` packages. New/updated packages:
 
 - `sang.proofs` (`sang/proofs/`, `caps: [.Fs]`, deps `minimal`, `sang.collision`,
   `sang.nav.grid`, `sang.core.time`): `sang/proofs/replay.blood` (fingerprints, replay logs,
-  crash minimization) and `sang/proofs/walk_bot.blood` (traversal bot), 18 tests.
+  crash minimization), `sang/proofs/explore.blood` (prefix exploration) and
+  `sang/proofs/walk_bot.blood` (traversal bot), 28 tests.
 - `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps
   `sang.core.input`, `ui`): gamepad C FFI (`sang_gamepad_*`), `GamepadHost`,
   `gamepads_poll`/`gamepads_rumble` and host keyboard event adapters, 1 test.
@@ -295,7 +297,12 @@ explicit `MoveState`, `MoveInput`, `MoveConfig`, a static `MoveWorld` and a
 fixed `dt`, and returns the next state with contacts and event flags. It
 handles walls and sliding, thin-wall anti-tunneling, custom gravity, jumps,
 slopes with a configurable limit, stairs/step-up, platforms, landing, ground
-snapping and air control; it has no genre rules. Full reference:
+snapping and air control; it has no genre rules. The optional `sang.move.bodies`
+package connects it to `sang_physics`: a character rides a kinematic platform's
+velocity and pushes a dynamic crate with a bounded impulse, while heavy or
+static bodies block it. Reference:
+[docs/api/move-controller.md](docs/api/move-controller.md) and
+[docs/api/move-bodies.md](docs/api/move-bodies.md).
 [docs/api/move-controller.md](docs/api/move-controller.md).
 
 ```blood
@@ -490,12 +497,19 @@ are real memory costs.
   file; two runs compare fingerprint by fingerprint and report the first
   diverging tick.
 - **Crash replays** (`sang/proofs/replay.blood`): a failure is captured with its input log
-  and minimized by delta debugging to the shortest log that still reproduces
-  it.
+  and minimized by delta debugging: first the inputs of a chunk are idled (the log keeps its length), then chunks of the whole log are removed; every candidate is replayed before it is accepted.
+- **Prefix exploration** (`sang/proofs/explore.blood`): a light Go-Explore search over
+  a game-defined cell archive, within a replay budget. It returns the log that reaches
+  the goal, or "not reached in budget"; it never claims a state is impossible.
 - **Traversal bot** (`sang/proofs/walk_bot.blood`): walks the deterministic navgrid path,
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
+- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
+  districts with the same bot, keeps going after a rejection, and reports the
+  typed cause and reproduction command of each one, the distinct plans and the
+  tick percentiles. It fails on a high reject rate or too few plans. It does not
+  measure jumping variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
@@ -853,7 +867,9 @@ for the complete executable walkthrough.
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
 pull requests to `main` on Linux and Windows. They exercise simulation,
 scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. GPU captures and packaging remain separate.
+Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
+or on the `windows` branch) runs the two MCP symlink tests against a fixture
+made by PowerShell. GPU captures and packaging remain separate.
 
 ```sh
 ./scripts/blood test --release sang
@@ -933,7 +949,7 @@ Known limits:
 - Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.26 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
-- The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
+- The movement controller is kinematic and capsule-only (solid boxes and one bilinear height field). Moving bodies are AABB boxes rebuilt each step by the caller, so rotated crates are approximated by their bounds; there are no trimesh obstacles, no non-vertical gravity, and a jump drops the platform's velocity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
 - Filming (`sang.film`) captures only: the package declares `.Fs` and holds no
   GPU or audio device; the caller supplies rendered PNG bytes and offline
   audio blocks. WAV output is 48 kHz 16-bit stereo only and is collected in
@@ -967,7 +983,7 @@ sang/          engine library packages (39 packages, no root package since V1.I)
   film/          sang.film (filming and capture: FilmPlan/FilmSession, film.json, 48 kHz WAV; 11 tests)
   tools/         profiler_cpu (CPU scope API, DebugState) and profiler_gpu (percentiles)
   platform/      audio, gpu, input, window (C FFI hosts, FFI layers)
-  proofs/        sang.proofs (replay, crash minimization, walk bot; 18 tests)
+  proofs/        sang.proofs (replay, crash minimization, prefix exploration, walk bot; 28 tests)
   host_tests/    host-dependent resource/reload/GPU/glTF/texture/engine tests (sang.host_tests; 242 tests)
 sang_physics/  optional rigid-body package (sang_physics, 125 tests) + sang_physics/queries (15 tests) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
