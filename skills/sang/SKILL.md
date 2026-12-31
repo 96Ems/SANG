@@ -1331,3 +1331,13 @@ let reached = sang.proofs.walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_
 let decision = sang.proofs.walk_bot_step(mut bot, x, z)   // { input, done, stuck }
 let moved = sang.proofs.walk_apply_input(world, x, z, decision.input, speed, radius)
 ```
+
+## Benchmarks and statistics
+
+- `sang.tools.bench_stats` gives p50/p95/p99, max, count, and a within-run block
+  bootstrap interval (indicative only). Its verdict (`bench_compare`) compares one
+  statistic per execution with an exact permutation test: faster, slower or
+  inconclusive, at least 5 runs per side. See `docs/api/bench-stats.md`.
+- `env -u LD_LIBRARY_PATH ./out/street --bench out/street-bench.json` writes the 90 s
+  camera-path report (cold, then hot). Night only, constant rain: no day phase.
+  Do not claim a FPS from the report; read `presented_frames` and the p95 frame time.
