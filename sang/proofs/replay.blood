@@ -346,9 +346,14 @@ pub fn replay_run_engine(log: ReplayLog, move initial: minimal.EngineState, map:
 // ============================================================================
 // Crash replays: capture the log up to the failing tick (replay_prefix),
 // then minimize it with a caller-driven delta debugging session
-// (MinimizeSession). The caller re-runs each candidate and reports whether
-// the same failure still occurs; the session converges to a log where
-// removing any remaining contiguous chunk no longer reproduces the failure.
+// (MinimizeSession). One algorithm, two phases, one candidate at a time:
+// first the inputs of a chunk are replaced by the game's idle word (the log
+// keeps its length), then chunks of the whole log are removed (later inputs
+// shift). The caller re-runs each candidate and reports whether the same
+// failure still occurs before the session accepts it, so a shifted candidate
+// is kept only when it still reproduces the failure. The session converges
+// to a log where neither idling nor removing any remaining chunk still
+// reproduces the failure.
 // ============================================================================
 
 /// The first ticks input words of the log (capped at the log length), same
@@ -376,35 +381,111 @@ priv fn rp_without(log: ReplayLog, start: u64, end: u64) -> ReplayLog {
     ReplayLog { seed: log.seed, inputs: inputs }
 }
 
-/// A delta debugging session over contiguous chunks of a replay log.
-/// Drive it with minimize_candidate / minimize_feedback until
-/// minimize_done, then read minimize_result.
+/// The ticks whose input word is not the idle word, in ascending order.
+priv fn mn_active(log: ReplayLog, idle: u32) -> Vec<u64> {
+    let active: Vec<u64> = []
+    let i = 0u64
+    while i < log.inputs.len() {
+        if log.inputs[i] != idle {
+            active.push(i)
+        }
+        i += 1u64
+    }
+    active
+}
+
+/// The ticks 0 .. len in ascending order.
+priv fn mn_identity(len: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let i = 0u64
+    while i < len {
+        all.push(i)
+        i += 1u64
+    }
+    all
+}
+
+/// The input words of a log, copied in tick order.
+priv fn mn_words(log: ReplayLog) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let i = 0u64
+    while i < log.inputs.len() {
+        words.push(log.inputs[i])
+        i += 1u64
+    }
+    words
+}
+
+/// A delta debugging session. Phase 1 (neutral) idles chunks of the non-idle
+/// ticks; phase 2 removes chunks of the whole log. Drive it with
+/// minimize_candidate / minimize_feedback until minimize_done, then read
+/// minimize_result.
 pub struct MinimizeSession {
     priv current: ReplayLog
+    priv idle: u32
+    priv neutral: bool
+    priv units: Vec<u64>
     priv n: u64
     priv next_chunk: u64
     priv done: bool
 }
 
 /// Starts a session on log, which must reproduce the failure (the caller
-/// checked). An empty log is already minimal.
-pub fn minimize_begin(move log: ReplayLog) -> MinimizeSession {
-    let len = log.inputs.len()
-    if len == 0u64 {
-        return MinimizeSession { current: log, n: 1u64, next_chunk: 0u64, done: true }
+/// checked). idle is the game's no-input word. A log with no non-idle input
+/// goes straight to the removal phase.
+pub fn minimize_begin(move log: ReplayLog, idle: u32) -> MinimizeSession {
+    let units = mn_active(log, idle)
+    let count = units.len()
+    let n = if count < 2u64 { 1u64 } else { 2u64 }
+    let s = MinimizeSession { current: log, idle: idle, neutral: true, units: units, n: n, next_chunk: 0u64, done: false }
+    if count == 0u64 {
+        mn_enter_removal(mut s)
     }
-    let n = if len < 2u64 { len } else { 2u64 }
-    MinimizeSession { current: log, n: n, next_chunk: 0u64, done: false }
+    s
 }
 
-/// The next candidate log to test: the current log with one contiguous
-/// chunk removed. .None when the session is done.
+/// Switches to phase 2: chunks of the whole log are removed, later inputs
+/// shift. An empty log is done.
+priv fn mn_enter_removal(mut s: MinimizeSession) {
+    let len = s.current.inputs.len()
+    s.neutral = false
+    s.units = mn_identity(len)
+    s.n = if len < 2u64 { 1u64 } else { 2u64 }
+    s.next_chunk = 0u64
+    s.done = len == 0u64
+}
+
+/// Index range [start, end) into s.units of the chunk under test. With
+/// n <= units count every chunk holds at least one unit.
+priv fn mn_span(s: MinimizeSession) -> (u64, u64) {
+    let count = s.units.len()
+    let start = s.next_chunk * count / s.n
+    let end = (s.next_chunk + 1u64) * count / s.n
+    (start, end)
+}
+
+/// Phase 1: the current log with the chunk's ticks set to idle (same length).
+/// Phase 2: the current log without the chunk (later inputs shift).
+priv fn mn_candidate(s: MinimizeSession) -> ReplayLog {
+    let span = mn_span(s)
+    if s.neutral {
+        let words = mn_words(s.current)
+        let k = span.0
+        while k < span.1 {
+            words[s.units[k]] = s.idle
+            k += 1u64
+        }
+        return ReplayLog { seed: s.current.seed, inputs: words }
+    }
+    rp_without(s.current, span.0, span.1)
+}
+
+/// The next candidate log to test. .None when the session is done.
 pub fn minimize_candidate(s: MinimizeSession) -> Option<ReplayLog> {
     if s.done {
         return .None
     }
-    let span = rp_chunk_span(s)
-    .Some(rp_without(s.current, span.0, span.1))
+    .Some(mn_candidate(s))
 }
 
 /// Reports whether the last candidate still reproduces the failure.
@@ -413,29 +494,42 @@ pub fn minimize_feedback(mut s: MinimizeSession, still_fails: bool) {
     if s.done {
         return
     }
-    let span = rp_chunk_span(s)
     if still_fails {
-        let next = rp_without(s.current, span.0, span.1)
+        let next = mn_candidate(s)
         s.current = next
-        if s.current.inputs.len() == 0u64 {
-            s.done = true
+        if s.neutral {
+            s.units = mn_active(s.current, s.idle)
+        } else {
+            s.units = mn_identity(s.current.inputs.len())
+        }
+        let count = s.units.len()
+        if count == 0u64 {
+            if s.neutral {
+                mn_enter_removal(mut s)
+            } else {
+                s.done = true
+            }
             return
         }
         s.n = if s.n > 2u64 { s.n - 1u64 } else { 2u64 }
-        if s.n > s.current.inputs.len() {
-            s.n = s.current.inputs.len()
+        if s.n > count {
+            s.n = count
         }
         s.next_chunk = 0u64
         return
     }
     s.next_chunk += 1u64
     if s.next_chunk >= s.n {
-        let len = s.current.inputs.len()
-        if s.n >= len {
-            s.done = true
+        let count = s.units.len()
+        if s.n >= count {
+            if s.neutral {
+                mn_enter_removal(mut s)
+            } else {
+                s.done = true
+            }
             return
         }
-        s.n = if s.n * 2u64 > len { len } else { s.n * 2u64 }
+        s.n = if s.n * 2u64 > count { count } else { s.n * 2u64 }
         s.next_chunk = 0u64
     }
 }
@@ -448,11 +542,4 @@ pub fn minimize_done(s: MinimizeSession) -> bool {
 /// The shortest log found. Consumes the session.
 pub fn minimize_result(move s: MinimizeSession) -> ReplayLog {
     s.current
-}
-
-priv fn rp_chunk_span(s: MinimizeSession) -> (u64, u64) {
-    let len = s.current.inputs.len()
-    let start = s.next_chunk * len / s.n
-    let end = (s.next_chunk + 1u64) * len / s.n
-    (start, end)
 }
