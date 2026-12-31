@@ -113,7 +113,7 @@ the API reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  sang.physics.visual       |  visual debris and corpse death slide
 |  sang.tools.profiler_cpu   |  CPU scope API and DebugState metrics (CpuScope)
 |  sang.tools.profiler_gpu   |  pure GPU timing percentile statistics
-|  sang.proofs               |  replay/fingerprints/crash minimization, walk bot
+|  sang.proofs               |  replay/fingerprints/crash minimization, prefix exploration, walk bot
 |  sang.scene, .ops, .check, |  text scene format 1/2, canonical parser/writer,
 |  .runtime, .cine,          |  reversible edits, validation/repair rules, pure plans,
 |  .cine.check, .render      |  cinematic tracks/evaluation/controls, shared render path
@@ -467,7 +467,7 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ~~~
 workspace.blood          74 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/film, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/move/bodies, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
 sang/                    library packages only (no root package: the V1 monolith was removed in V1.I)
-sang/proofs/             game proofs package (namespace sang.proofs, caps [.Fs], deps minimal + sang.collision + sang.nav.grid + sang.core.time; replay.blood + walk_bot.blood; 18 tests)
+sang/proofs/             game proofs package (namespace sang.proofs, caps [.Fs], deps minimal + sang.collision + sang.nav.grid + sang.core.time; replay.blood + walk_bot.blood; 28 tests)
 sang/platform/input/     gamepad FFI and host input adapter package (namespace sang.platform.input, caps [], deps sang.core.input + ui; FFI sang_gamepad_*: gamepad_host.c, gamepad_linux.c, gamepad_win.c, gamepad_none.c, gamepad.h; extern GamepadHost service, gamepads_poll/rumble, key_event host adapters; 1 test)
 sang/assets/gltf/        pure glTF asset package (namespace sang.assets.gltf, caps [], deps math + sang.assets.textures; GlbMaterial colors math.Vec4)
 sang/assets/textures/    pure texture asset package (namespace sang.assets.textures, caps [], deps image + math; includes the RGB PNG encoder encode_png_rgb)

@@ -237,7 +237,8 @@ of the `sang.*` packages. New/updated packages:
 
 - `sang.proofs` (`sang/proofs/`, `caps: [.Fs]`, deps `minimal`, `sang.collision`,
   `sang.nav.grid`, `sang.core.time`): `sang/proofs/replay.blood` (fingerprints, replay logs,
-  crash minimization) and `sang/proofs/walk_bot.blood` (traversal bot), 18 tests.
+  crash minimization), `sang/proofs/explore.blood` (prefix exploration) and
+  `sang/proofs/walk_bot.blood` (traversal bot), 28 tests.
 - `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps
   `sang.core.input`, `ui`): gamepad C FFI (`sang_gamepad_*`), `GamepadHost`,
   `gamepads_poll`/`gamepads_rumble` and host keyboard event adapters, 1 test.
@@ -496,8 +497,10 @@ are real memory costs.
   file; two runs compare fingerprint by fingerprint and report the first
   diverging tick.
 - **Crash replays** (`sang/proofs/replay.blood`): a failure is captured with its input log
-  and minimized by delta debugging to the shortest log that still reproduces
-  it.
+  and minimized by delta debugging: first the inputs of a chunk are idled (the log keeps its length), then chunks of the whole log are removed; every candidate is replayed before it is accepted.
+- **Prefix exploration** (`sang/proofs/explore.blood`): a light Go-Explore search over
+  a game-defined cell archive, within a replay budget. It returns the log that reaches
+  the goal, or "not reached in budget"; it never claims a state is impossible.
 - **Traversal bot** (`sang/proofs/walk_bot.blood`): walks the deterministic navgrid path,
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
@@ -980,7 +983,7 @@ sang/          engine library packages (39 packages, no root package since V1.I)
   film/          sang.film (filming and capture: FilmPlan/FilmSession, film.json, 48 kHz WAV; 11 tests)
   tools/         profiler_cpu (CPU scope API, DebugState) and profiler_gpu (percentiles)
   platform/      audio, gpu, input, window (C FFI hosts, FFI layers)
-  proofs/        sang.proofs (replay, crash minimization, walk bot; 18 tests)
+  proofs/        sang.proofs (replay, crash minimization, prefix exploration, walk bot; 28 tests)
   host_tests/    host-dependent resource/reload/GPU/glTF/texture/engine tests (sang.host_tests; 242 tests)
 sang_physics/  optional rigid-body package (sang_physics, 125 tests) + sang_physics/queries (15 tests) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)
