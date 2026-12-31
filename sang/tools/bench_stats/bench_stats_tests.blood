@@ -1,0 +1,212 @@
+namespace sang.tools.bench_stats
+
+// ============================================================================
+// Tests of sang.tools.bench_stats: known series, non-finite rejection, the
+// moving-block interval, and the exact permutation comparison between runs.
+// The false-verdict test draws AR(1) series (phi = 0.9) of one law on both
+// sides and checks that the verdict rate stays within the sampling bound.
+// Fixed seeds everywhere: the same run gives the same bits.
+// ============================================================================
+
+fn bench_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn bench_ramp(n: u64, base: f32, step: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { out.push(base + (i % 5u64).to_f32() * step) }
+    out
+}
+
+/// Uniform in (0, 1) from the top 24 bits of a generator word.
+fn bench_uniform(mut rng: BenchRng) -> f32 {
+    (sang.tools.bench_stats.bench_rng_next(mut rng) >> 40u64).to_f32() / 16777216.0f32
+}
+
+/// AR(1) series of length n around 10.0: y_t = phi * y_{t-1} + innovation,
+/// with a stationary standard deviation of sd. Innovations are an
+/// Irwin-Hall approximation of N(0, 1) (sum of 12 uniforms minus 6), so the
+/// generator needs no transcendental functions. sqrt(1 - 0.9^2) = 0.43589.
+fn bench_ar1(n: u64, sd: f32, mut rng: BenchRng) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let y = 0.0f32
+    for _ in 0u64..n {
+        let e = 0.0f32
+        for _ in 0u64..12u64 { e += bench_uniform(mut rng) }
+        e = e - 6.0f32
+        y = 0.9f32 * y + 0.43589f32 * sd * e
+        out.push(10.0f32 + y)
+    }
+    out
+}
+
+/// One pair of executions: 5 runs per side, each run a fresh AR(1) series of
+/// 300 frames, statistic = p95 of the run. after_frac scales the after side.
+fn bench_pair(mut rng: BenchRng, after_frac: f32) -> sang.tools.bench_stats.BenchComparison {
+    let before: Vec<f32> = Vec.with_capacity<f32>(5u64)
+    let after: Vec<f32> = Vec.with_capacity<f32>(5u64)
+    for _ in 0u64..5u64 {
+        let s = bench_ar1(300u64, 0.5f32, mut rng)
+        before.push(sang.tools.profiler_gpu.gpu_timing_percentile(s.view_of(), 95.0f32))
+    }
+    for _ in 0u64..5u64 {
+        let s = bench_ar1(300u64, 0.5f32, mut rng)
+        after.push(sang.tools.profiler_gpu.gpu_timing_percentile(s.view_of(), 95.0f32) * (1.0f32 + after_frac))
+    }
+    sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of())
+}
+
+test "bench_stats: constant series gives the constant everywhere" {
+    let s: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    for _ in 0u64..10u64 { s.push(2.5f32) }
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    assert sm.count == 10u64
+    assert sm.rejected == 0u64
+    assert bench_near(sm.min, 2.5f32, 0.0f32)
+    assert bench_near(sm.p50, 2.5f32, 0.0f32)
+    assert bench_near(sm.p95, 2.5f32, 0.0f32)
+    assert bench_near(sm.p99, 2.5f32, 0.0f32)
+    assert bench_near(sm.max, 2.5f32, 0.0f32)
+    assert bench_near(sm.mean, 2.5f32, 0.0001f32)
+    let ci = sang.tools.bench_stats.bench_block_ci(s.view_of(), 50.0f32, 200u64, 1u64)
+    assert bench_near(ci.lo, 2.5f32, 0.0f32)
+    assert bench_near(ci.hi, 2.5f32, 0.0f32)
+}
+
+test "bench_stats: values 1..100 give the nearest-rank percentiles" {
+    let s: Vec<f32> = Vec.with_capacity<f32>(100u64)
+    for i in 1u64..101u64 { s.push(i.to_f32()) }
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    assert bench_near(sm.p50, 50.0f32, 0.0f32)
+    assert bench_near(sm.p95, 95.0f32, 0.0f32)
+    assert bench_near(sm.p99, 99.0f32, 0.0f32)
+    assert bench_near(sm.min, 1.0f32, 0.0f32)
+    assert bench_near(sm.max, 100.0f32, 0.0f32)
+    assert bench_near(sm.mean, 50.5f32, 0.0001f32)
+}
+
+test "bench_stats: one extreme outlier moves max and leaves p50 alone" {
+    let s: Vec<f32> = bench_ramp(99u64, 10.0f32, 0.0f32)
+    s.push(5000.0f32)
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    assert bench_near(sm.max, 5000.0f32, 0.0f32)
+    assert bench_near(sm.p50, 10.0f32, 0.0f32)
+    assert bench_near(sm.p99, 10.0f32, 0.0f32)
+}
+
+test "bench_stats: NaN and infinities are rejected and counted, never summarised" {
+    let s: Vec<f32> = Vec.with_capacity<f32>(6u64)
+    s.push(1.0f32)
+    s.push(0.0f32 / 0.0f32)
+    s.push(3.0f32)
+    s.push(1.0f32 / 0.0f32)
+    s.push(-1.0f32 / 0.0f32)
+    s.push(5.0f32)
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    assert sm.count == 3u64
+    assert sm.rejected == 3u64
+    assert bench_near(sm.min, 1.0f32, 0.0f32)
+    assert bench_near(sm.max, 5.0f32, 0.0f32)
+    assert bench_near(sm.mean, 3.0f32, 0.0001f32)
+    let none: Vec<f32> = Vec.with_capacity<f32>(1u64)
+    none.push(0.0f32 / 0.0f32)
+    let empty = sang.tools.bench_stats.bench_summary(none.view_of())
+    assert empty.count == 0u64
+    assert empty.rejected == 1u64
+}
+
+test "bench_stats: block length is the smallest b with b^3 >= n" {
+    assert sang.tools.bench_stats.bench_block_length(1u64) == 1u64
+    assert sang.tools.bench_stats.bench_block_length(8u64) == 2u64
+    assert sang.tools.bench_stats.bench_block_length(9u64) == 3u64
+    assert sang.tools.bench_stats.bench_block_length(1000u64) == 10u64
+    assert sang.tools.bench_stats.bench_block_length(5400u64) == 18u64
+}
+
+test "bench_stats: block interval brackets the estimate and is bit-reproducible" {
+    let r0 = BenchRng { s: 42u64 }
+    let s = bench_ar1(1000u64, 0.5f32, mut r0)
+    let sm = sang.tools.bench_stats.bench_summary(s.view_of())
+    let a = sang.tools.bench_stats.bench_block_ci(s.view_of(), 95.0f32, 500u64, 7u64)
+    let b = sang.tools.bench_stats.bench_block_ci(s.view_of(), 95.0f32, 500u64, 7u64)
+    assert a.lo == b.lo
+    assert a.hi == b.hi
+    assert a.block == 10u64
+    assert a.lo <= sm.p95
+    assert a.hi >= sm.p95
+    assert a.lo >= sm.min
+    assert a.hi <= sm.max
+}
+
+test "bench_stats: cross-check vector (also checked by scripts/bench_compare.py)" {
+    // before p = 10.0..10.4, after p = 11.0..11.4: every split of 5 + 5 runs.
+    // Observed |diff| = 1.0; only 2 of C(10,5) = 252 splits reach it.
+    let before = [10.0f32, 10.1f32, 10.2f32, 10.3f32, 10.4f32]
+    let after = [11.0f32, 11.1f32, 11.2f32, 11.3f32, 11.4f32]
+    let c = sang.tools.bench_stats.bench_compare(before, after)
+    assert c.tested
+    assert sang.tools.bench_stats.bench_verdict_label(c.verdict) == "slower"
+    assert bench_near(c.p_value, 2.0f32 / 252.0f32, 0.000001f32)
+    assert bench_near(c.delta, 1.0f32, 0.0001f32)
+    assert bench_near(c.delta_pct, 9.8039f32, 0.001f32)
+}
+
+test "bench_stats: four executions per side are inconclusive, not tested" {
+    let before = [10.0f32, 10.1f32, 10.2f32, 10.3f32]
+    let after = [20.0f32, 20.1f32, 20.2f32, 20.3f32, 20.4f32]
+    let c = sang.tools.bench_stats.bench_compare(before, after)
+    assert !c.tested
+    assert sang.tools.bench_stats.bench_verdict_label(c.verdict) == "inconclusive"
+    assert c.p_value == 1.0f32
+}
+
+test "bench_stats: more than the exact limit is inconclusive, not tested" {
+    let before = bench_ramp(11u64, 10.0f32, 0.1f32)
+    let after = bench_ramp(11u64, 20.0f32, 0.1f32)
+    let c = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of())
+    assert !c.tested
+    assert sang.tools.bench_stats.bench_verdict_label(c.verdict) == "inconclusive"
+}
+
+test "bench_stats: a clear difference is detected in both directions" {
+    let before = [10.0f32, 10.2f32, 10.1f32, 10.3f32, 10.4f32, 9.9f32]
+    let after = [12.0f32, 12.2f32, 12.1f32, 12.3f32, 12.4f32, 11.9f32]
+    let slow = sang.tools.bench_stats.bench_compare(before, after)
+    assert sang.tools.bench_stats.bench_verdict_label(slow.verdict) == "slower"
+    let fast = sang.tools.bench_stats.bench_compare(after, before)
+    assert sang.tools.bench_stats.bench_verdict_label(fast.verdict) == "faster"
+    assert fast.delta_pct < 0.0f32
+}
+
+test "bench_stats: identical runs are inconclusive, and non-finite runs are dropped" {
+    let before = bench_ramp(6u64, 10.0f32, 0.1f32)
+    let after = bench_ramp(6u64, 10.0f32, 0.1f32)
+    let same = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of())
+    assert same.tested
+    assert sang.tools.bench_stats.bench_verdict_label(same.verdict) == "inconclusive"
+    assert bench_near(same.delta, 0.0f32, 0.0f32)
+    after.push(0.0f32 / 0.0f32)
+    let dropped = sang.tools.bench_stats.bench_compare(before.view_of(), after.view_of())
+    assert dropped.rejected == 1u64
+    assert dropped.runs_after == 6u64
+}
+
+test "bench_stats: false verdicts on same-law AR(1) pairs stay within the sampling bound" {
+    // 400 pairs, nominal alpha 0.05. Bound = 99 % one-sided binomial upper
+    // limit: 20 + 2.33 * sqrt(400 * 0.05 * 0.95) = 30.2, so at most 31 (7.75 %).
+    let rng = BenchRng { s: 20260101u64 }
+    let false_count = 0u64
+    for _ in 0u64..400u64 {
+        let c = bench_pair(mut rng, 0.0f32)
+        if sang.tools.bench_stats.bench_verdict_label(c.verdict) != "inconclusive" { false_count += 1u64 }
+    }
+    assert false_count <= 31u64
+}
+
+test "bench_stats: a real 15 % shift is detected in every pair" {
+    let rng = BenchRng { s: 777u64 }
+    let detected = 0u64
+    for _ in 0u64..20u64 {
+        let c = bench_pair(mut rng, 0.15f32)
+        if sang.tools.bench_stats.bench_verdict_label(c.verdict) == "slower" { detected += 1u64 }
+    }
+    assert detected == 20u64
+}

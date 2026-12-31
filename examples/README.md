@@ -113,6 +113,12 @@ Check/render it with the CLI:
 ./out/sang scene render examples/street/street.scene --out out/street-scene.png
 ```
 
+Benchmark (headless, deterministic camera path; `--bench-seconds 2` for a short run):
+
+```sh
+env -u LD_LIBRARY_PATH ./out/street --bench out/street-bench.json
+```
+
 ![Night street scene rendered by SANG](../docs/images/street.jpg)
 
 `examples/street/street_scene.blood` builds a short stretch of wet city street
