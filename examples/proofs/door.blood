@@ -1,0 +1,223 @@
+/// SANG — door level for the game proofs. A 7 by 3 grid with a door in
+/// column 4 that blocks every row until its lever is pulled. The broken level
+/// puts the lever behind the door, where no input can reach it. The fixed
+/// level moves it in front of the door. sang.proofs.explore_run searches
+/// each level; the tool then minimizes the replay that shows the blocking
+/// (broken) or the goal (fixed), and replays it bit for bit after an encode
+/// and decode round trip.
+///
+/// Run from the repository root:
+///   ./scripts/blood build proofs.main --release -o out/proofs
+///   env -u LD_LIBRARY_PATH ./out/proofs --door broken
+///   env -u LD_LIBRARY_PATH ./out/proofs --door fixed
+/// One JSON object on stdout. Exit 0 when the report is as expected, 4 when
+/// not, 2 on usage error.
+namespace proofs
+
+const DR_COLS: u64 = 7u64
+const DR_ROWS: u64 = 3u64
+const DR_DOOR_X: u64 = 4u64
+const DR_START_X: u64 = 0u64
+const DR_START_Y: u64 = 1u64
+const DR_GOAL_X: u64 = 6u64
+const DR_GOAL_Y: u64 = 1u64
+const DR_SEED: u64 = 20261231u64
+const DR_ALPHABET: u32 = 6u32
+const DR_BURST: u64 = 6u64
+const DR_MAX_RUNS: u64 = 600u64
+const DR_MAX_CELLS: u64 = 64u64
+
+// Input words. DR_IDLE is the no-input word the minimizer puts in place of a
+// removed input.
+const DR_IDLE: u32 = 0u32
+const DR_N: u32 = 1u32
+const DR_S: u32 = 2u32
+const DR_E: u32 = 3u32
+const DR_W: u32 = 4u32
+const DR_ACT: u32 = 5u32
+
+/// The game state of the door level. The lever position is part of the
+/// level, so it is part of the state the step reads.
+@derive(Copy)
+struct DrState {
+    x: u64
+    y: u64
+    lever_x: u64
+    lever_y: u64
+    lever: bool
+    done: bool
+    refused: bool
+}
+
+fn dr_initial(fixed: bool) -> DrState {
+    if fixed {
+        DrState { x: DR_START_X, y: DR_START_Y, lever_x: 1u64, lever_y: 2u64, lever: false, done: false, refused: false }
+    } else {
+        DrState { x: DR_START_X, y: DR_START_Y, lever_x: 6u64, lever_y: 0u64, lever: false, done: false, refused: false }
+    }
+}
+
+fn dr_map(word: u32) -> u32 {
+    word
+}
+
+/// One tick: move, pull the lever when standing on it, or be refused by the
+/// closed door. The goal latches: once reached, the state stays.
+fn dr_step(move s: DrState, move word: u32) -> DrState {
+    let st = s
+    st.refused = false
+    if st.done {
+        return st
+    }
+    if word == DR_N && st.y > 0u64 {
+        st.y = st.y - 1u64
+    } else if word == DR_S && st.y + 1u64 < DR_ROWS {
+        st.y = st.y + 1u64
+    } else if word == DR_W && st.x > 0u64 {
+        st.x = st.x - 1u64
+    } else if word == DR_E && st.x + 1u64 < DR_COLS {
+        if st.x + 1u64 == DR_DOOR_X && !st.lever {
+            st.refused = true
+        } else {
+            st.x = st.x + 1u64
+        }
+    } else if word == DR_ACT && st.x == st.lever_x && st.y == st.lever_y {
+        st.lever = true
+    }
+    if st.x == DR_GOAL_X && st.y == DR_GOAL_Y {
+        st.done = true
+    }
+    st
+}
+
+fn dr_hash(s: DrState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, s.x)
+    sang.proofs.proof_hash_u64(mut h, s.y)
+    sang.proofs.proof_hash_u64(mut h, s.lever_x)
+    sang.proofs.proof_hash_u64(mut h, s.lever_y)
+    sang.proofs.proof_hash_bool(mut h, s.lever)
+    sang.proofs.proof_hash_bool(mut h, s.done)
+    sang.proofs.proof_hash_bool(mut h, s.refused)
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// The archive cell: position and lever state, exact (the level is discrete).
+fn dr_cell(s: DrState) -> u64 {
+    let lever_on = if s.lever { 1u64 } else { 0u64 }
+    s.x + DR_COLS * s.y + DR_COLS * DR_ROWS * lever_on
+}
+
+fn dr_goal(s: DrState) -> bool {
+    s.done
+}
+
+fn dr_progress(s: DrState) -> u64 {
+    s.x
+}
+
+/// Standing in front of the closed door: the blocking the report shows.
+fn dr_blocked(s: DrState) -> bool {
+    s.x + 1u64 == DR_DOOR_X && !s.lever && !s.done
+}
+
+fn dr_config() -> sang.proofs.ExploreConfig {
+    sang.proofs.ExploreConfig { seed: DR_SEED, alphabet: DR_ALPHABET, burst: DR_BURST, max_runs: DR_MAX_RUNS, max_cells: DR_MAX_CELLS }
+}
+
+/// Searches the level. The tuple is (reached, log, runs, cells): the goal
+/// log when reached, else the frontier log.
+fn dr_search(fixed: bool) -> (bool, sang.proofs.ReplayLog, u64, u64) {
+    let res = sang.proofs.explore_run(dr_config(), dr_initial(fixed), dr_map, dr_step, dr_hash, dr_cell, dr_goal, dr_progress)
+    match move res {
+        .Reached { log, runs, cells } => (true, log, runs, cells),
+        .NotReachedInBudget { frontier, runs, cells } => (false, frontier, runs, cells),
+    }
+}
+
+fn dr_replay(log: sang.proofs.ReplayLog, fixed: bool) -> (DrState, Vec<u64>) {
+    sang.proofs.replay_run(log, dr_initial(fixed), dr_map, dr_step, dr_hash)
+}
+
+/// Shortest log that keeps pred true, by neutral delta debugging: every
+/// candidate is replayed and tested as it will be shipped.
+fn dr_minimize(move log: sang.proofs.ReplayLog, fixed: bool, pred: fn(DrState) -> bool) -> sang.proofs.ReplayLog {
+    let s = sang.proofs.minimize_begin(move log, DR_IDLE)
+    while !sang.proofs.minimize_done(s) {
+        let cand = sang.proofs.minimize_candidate(s)
+        let c = cand ?? sang.proofs.replay_new(DR_SEED)
+        let (end, _) = dr_replay(c, fixed)
+        sang.proofs.minimize_feedback(mut s, pred(end))
+    }
+    sang.proofs.minimize_result(move s)
+}
+
+/// The log after an encode and a decode. A decode failure yields an empty
+/// log, which then fails the checks that call it.
+fn dr_round_trip(log: sang.proofs.ReplayLog) -> sang.proofs.ReplayLog {
+    let bytes = sang.proofs.replay_encode(log)
+    let back = try { sang.proofs.replay_decode(std.bytes.Bytes.from_vec(move bytes))? } catch {
+        sang.proofs.ReplayError.BadMagic | sang.proofs.ReplayError.Truncated | sang.proofs.ReplayError.BadLength { .. } | sang.proofs.ReplayError.Corrupt | sang.proofs.ReplayError.BadFormat { .. } => sang.proofs.replay_new(DR_SEED),
+    }
+    back
+}
+
+fn dr_has_word(log: sang.proofs.ReplayLog, word: u32) -> bool {
+    let i = 0u64
+    while i < sang.proofs.replay_len(log) {
+        if (sang.proofs.replay_input(log, i) ?? DR_IDLE) == word {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn dr_inputs_json(log: sang.proofs.ReplayLog) -> str {
+    let out: str = "["
+    let i = 0u64
+    while i < sang.proofs.replay_len(log) {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(std.text.show(sang.proofs.replay_input(log, i) ?? DR_IDLE))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+fn dr_bool_text(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Runs one level and prints its JSON report. reached: the fixed level must
+/// reach the goal; the broken level must report not reached, with a replay
+/// that stands in front of the closed door. Both replays must replay bit for
+/// bit after the round trip.
+fn dr_command(level: str) -> u8 needs { std.sys.Stdio } {
+    if level != "broken" && level != "fixed" {
+        pf_out("usage: proofs --door broken|fixed\n")
+        return 2u8
+    }
+    let fixed = level == "fixed"
+    let (reached, log, runs, cells) = dr_search(fixed)
+    let min = if reached { dr_minimize(move log, true, dr_goal) } else { dr_minimize(move log, false, dr_blocked) }
+    let (end, fps) = dr_replay(min, fixed)
+    let (end2, fps2) = dr_replay(dr_round_trip(min), fixed)
+    let same_fp = sang.proofs.proof_first_divergence(fps.view_of(), fps2.view_of()) is .None
+    let same_state = dr_hash(end) == dr_hash(end2)
+    let shown = if reached { dr_goal(end) } else { dr_blocked(end) }
+    let pulled = dr_has_word(min, DR_ACT)
+    let ok = same_fp && same_state && shown && (!reached || pulled)
+    let ticks = sang.proofs.replay_len(min)
+    let inputs = dr_inputs_json(min)
+    let pulled_s = dr_bool_text(pulled)
+    let outcome: str = if reached { "reached" } else { "not_reached" }
+    let key: str = if reached { "replay" } else { "blocked" }
+    let bits = dr_bool_text(same_fp && same_state)
+    let lever = dr_bool_text(end.lever)
+    let text: str = "{\"level\":\"${level}\",\"outcome\":\"${outcome}\",\"runs\":${runs},\"cells\":${cells},\"${key}\":{\"ticks\":${ticks},\"inputs\":${inputs},\"bit_identical\":${bits},\"lever_pulled\":${pulled_s},\"final\":{\"x\":${end.x},\"y\":${end.y},\"lever\":${lever}}}}\n"
+    pf_out(text)
+    if ok { 0u8 } else { 4u8 }
+}

@@ -13,7 +13,7 @@ they run anywhere the simulation runs.
 2. **Replay comparison.** Two runs are compared fingerprint by fingerprint; any
    difference is reported at the first diverging tick, with both values.
 3. **Crash delivered with its replay.** When a run fails, the input log up to
-   the failure is captured, then minimized (delta debugging) to the shortest
+   the failure is captured, then minimized (delta debugging) to a shorter
    log that still reproduces the same failure. The failure arrives with the
    proof that triggers it.
 4. **Traversal bot.** A bot walks a `CollisionWorld` along the deterministic
@@ -60,11 +60,13 @@ they run anywhere the simulation runs.
   state and the per-step fingerprints. `replay_input_default` maps word bits
   0..5 to the `Input` variants.
 - Minimization, caller-driven pure data (no closures needed):
-  `MinimizeSession` + `minimize_begin(log)` + `minimize_candidate(s)` +
-  `minimize_feedback(s, still_fails)` + `minimize_result(s)`. Classic ddmin
-  over contiguous chunks: the caller re-runs each candidate and reports whether
-  the same failure still occurs; the session converges to a log where removing
-  any remaining contiguous chunk no longer reproduces the failure.
+  `MinimizeSession` + `minimize_begin(log, idle)` + `minimize_candidate(s)` +
+  `minimize_feedback(s, still_fails)` + `minimize_result(s)`. Delta debugging
+  over chunks of the non-idle inputs: a removed input is replaced by the idle
+  input at its own tick, so later inputs never move; the idle tail is cut. The
+  caller re-runs each candidate and reports whether the same failure still
+  occurs; the session converges to a log where idling any remaining chunk no
+  longer reproduces the failure.
 
 ## Module sang/proofs/walk_bot.blood
 
@@ -111,8 +113,9 @@ Exit codes mirror the `sang` command: 0 all proofs pass, 4 a proof failed,
 
 ## Limits
 
-- ddmin minimizes over contiguous chunk removal (single chunks); the result is
-  minimal for that neighborhood, not a global minimum.
+- ddmin minimizes over chunks of non-idle inputs (single chunks); the result is
+  minimal for that neighborhood, not a global minimum. Kept inputs keep their
+  ticks, so the replay length is the tick of the last kept input plus one.
 - The bot moves on the XZ plane with 8 quantized directions; no jumping, no
   doors, no dynamic obstacles in this step.
 - Stuck detection is a fixed window (WALK_STUCK_WINDOW ticks without progress);

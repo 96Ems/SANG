@@ -5,7 +5,11 @@ not guarantee backward compatibility before 1.0.
 
 ## Unreleased
 
+### Added
+- `sang.proofs` prefix exploration (`explore_run`, `sang/proofs/explore.blood`): a light Go-Explore search over a game-defined cell archive within a replay budget, typed as `Reached` or `NotReachedInBudget`; the door level in `examples/proofs` (`proofs --door broken|fixed`) detects a blocking door and replays the fixed level bit for bit.
+
 ### Fixed
+- `sang.proofs` replay minimization no longer shifts later inputs: `minimize_begin(log, idle)` replaces a removed input by the game's idle input at the same tick and cuts only the idle tail (breaking change: the `idle` argument is new).
 - Windows MCP symlink tests (`windows.yml`, step "Test MCP links"): Blood 0.0.26 cannot create a symbolic link on Windows (`std.os.symlink` fails `ENOSYS`; the earlier error 1314 hypothesis was wrong), so both `symlink`-tagged tests failed at setup. The Windows job now creates the link fixture with PowerShell (`New-Item -ItemType SymbolicLink`) and passes it through `SANG_MCP_LINK_FIXTURE`. The tests read that fixture, fail if a link is missing (never skip), and report the failing call with its IoError kind. MCP confinement and the POSIX assertions are unchanged; the Windows test still requires the refusal of a link that leaves the root.
 - Resolve native Windows scene paths in CLI export and MCP asset checks. The MCP quickstart now uses a standalone Street export without parent-relative asset references.
 

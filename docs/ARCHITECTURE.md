@@ -113,7 +113,7 @@ the API reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  sang.physics.visual       |  visual debris and corpse death slide
 |  sang.tools.profiler_cpu   |  CPU scope API and DebugState metrics (CpuScope)
 |  sang.tools.profiler_gpu   |  pure GPU timing percentile statistics
-|  sang.proofs               |  replay/fingerprints/crash minimization, walk bot
+|  sang.proofs               |  replay/fingerprints/crash minimization, prefix exploration, walk bot
 |  sang.scene, .ops, .check, |  text scene format 1/2, canonical parser/writer,
 |  .runtime, .cine,          |  reversible edits, validation/repair rules, pure plans,
 |  .cine.check, .render      |  cinematic tracks/evaluation/controls, shared render path

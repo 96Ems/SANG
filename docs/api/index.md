@@ -23,7 +23,7 @@ dependencies, capabilities and test counts.
 | `sang.tools.profiler_cpu`, `sang.tools.profiler_gpu`, `sang.core.platform_api` | [cpu-scope.md](cpu-scope.md) | CPU scopes and DebugState metrics over the CpuScope service, GPU timestamp percentile statistics |
 | `sang_editor` (`editor/`) | [editor.md](editor.md) | Visual scene editor: studio shell, viewport, panels, tools, notes, lighting, thumbnails, undo/redo, reload/export, headless captures |
 | `sang_editor` (`editor/`) | [editor-messages.md](editor-messages.md) | Message box: local configurable command on a candidate copy, diff, explicit Send, Accept and Cancel |
-| `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, traversal bot |
+| `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, prefix exploration, traversal bot |
 | `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
 | `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
 | `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
