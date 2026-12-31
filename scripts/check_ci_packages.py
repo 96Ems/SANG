@@ -97,10 +97,10 @@ def main():
                 errors.append(f"{m}: namespace {ns} is not named in {WORKFLOW.relative_to(ROOT)}")
         if status == "check" and count:
             errors.append(f"{m}: status check but {count} test file(s); classify it as test")
-        where = "dans la CI" if status == "test" else "exclu"
+        where = "yes" if status == "test" else "no"
         table.append((m, ns, status, count, where, reason))
     if markdown:
-        print("| Paquet | Espace de noms | Statut | Fichiers de tests | Dans la CI | Raison |")
+        print("| Package | Namespace | Status | Test files | In CI | Reason |")
         print("|---|---|---|---:|---|---|")
         for m, ns, status, count, where, reason in table:
             print(f"| `{m}` | `{ns}` | {status} | {count} | {where} | {reason or '-'} |")
