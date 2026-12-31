@@ -91,14 +91,16 @@ The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
 | `scene.propose` | base scene and candidate assets | never | Top-level `SceneOp` batch in memory, canonical candidate, semantic diff and validation |
 | `scene.apply` | base, batch and candidate assets | explicit atomic replace only | Re-read under a sidecar lock, reject stale/conflicting input, validate, write and verify |
 
-All tools return `content` with a text item containing serialized JSON and
-`structuredContent` with the same JSON value. Both carry `schema_version: 1`
-independently of the MCP transport date and scene format. Successful calls
-include `command` (the tool name). Inspect `ok` on checks and `valid` on
-proposals; transport success does not establish scene validity. A tool error
-may include a human-readable `error.remedy`; branch on `error.kind`, not text.
-Tool execution failures use
-`isError: true` and:
+Every tool result, success or `isError: true`, returns `content` with a text
+item containing serialized JSON and `structuredContent` with the same JSON
+value. Each of them carries `schema_version: 1` independently of the MCP
+transport date and scene format; successful calls also include `command` (the
+tool name). Argument errors and unknown tools are JSON-RPC protocol errors (see
+below): they are not tool results and carry neither `structuredContent` nor
+`schema_version`. Inspect `ok` on checks and `valid` on proposals; transport
+success does not establish scene validity. A tool error may include a
+human-readable `error.remedy`; branch on `error.kind`, not text. Tool execution
+failures use `isError: true` and:
 
 ```json
 {
@@ -113,6 +115,21 @@ Tool execution failures use
 
 Malformed JSON-RPC, unknown methods and unknown tools use protocol errors.
 Input schema violations use `-32602`; malformed JSON uses `-32700`.
+
+### Output schemas
+
+`tools/list` gives each tool an `outputSchema` (JSON Schema 2020-12, `$schema`
+set on each one) that describes its `structuredContent`. It is a `oneOf` of the
+success shape and the error shape above, so a client can validate every tool
+result, `isError` results included. The whole `tools/list` result is also
+committed as a snapshot, `docs/api/schemas/mcp-tools-v1.json`, with
+`schema_version: 1`. Changing a tool name, description, input schema or output
+schema changes the snapshot: regenerate it with `--update-snapshot` (below) and
+review the diff. Each schema root is `type: object`. The published schemas leave extra fields
+allowed: clients must ignore fields they do not know. A breaking change (removing
+or retyping a field, or changing its meaning) comes with a new `schema_version`.
+The contract test is stricter than the published schema: every property that a
+real response carries must be declared, so an undeclared field fails the test.
 
 ## Operation format
 
@@ -262,3 +279,39 @@ comments, format 1 propose/apply without format 2 cine requirements and determin
 tests also exercise two separate processes and validate that every stdout
 line is JSON. `scripts/verify` now includes `sang_editor` and `sang_mcp`
 tests/lints, both release builds and a modern discover probe.
+
+### Contract test
+
+`scripts/mcp_contracts.py` drives the real binaries over stdio. It needs no GPU
+and runs on Linux and Windows in `.github/workflows/contracts.yml`:
+
+```sh
+./scripts/blood build sang_cli.main --release -o out/sang
+./scripts/blood build sang_mcp.main --release -o out/sang-mcp
+python3 scripts/mcp_contracts.py --sang out/sang --sang-mcp out/sang-mcp
+```
+
+It exports Street into a new directory under `out/mcp-contracts` and then runs
+read, check, propose and apply through stdio. Apply is refused without
+`confirm`, refused for a foreign proposal id, and only then writes; the written
+bytes are re-read and must match the candidate. A replay of an applied proposal
+and a propose on an old base are refused as `stale_base`. The preview is the
+semantic diff of `scene.propose`, and an image preview. When a wgpu adapter
+exists (hardware or software, for example WARP on Windows), the candidate is
+written into an isolated copy and `sang scene render` renders it next to the
+original, in a headless surface; the two PNGs are checked (signature, chunk
+CRCs, size) and must differ, and the original export must stay unchanged. The
+render step runs in `--render auto` mode by default: without an adapter it
+prints `NOT RUN` with the reason, which is never counted as passed. `--render
+require` makes the preview mandatory; the Windows job in `windows.yml` uses it.
+
+The script also checks that each `examples/scenes/broken` file returns its
+expected rule through `scene.check`. Those files refer to assets with `../../../`,
+which MCP refuses by design, so the script copies each one into a fresh root
+without those segments (a path rewrite of the same kind as the scene export's).
+A negative control checks that the original paths are still refused under the
+repository root (`asset_path_outside_root`).
+
+Finally it compares `tools/list` with the snapshot and validates every real tool
+result (success and error) against its `outputSchema`. After an intended
+contract change, rerun with `--update-snapshot`.
