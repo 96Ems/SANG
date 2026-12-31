@@ -3,6 +3,21 @@
 Small programs and proofs built on SANG. Build or test each
 package from the repository root with `./scripts/blood ... --release`.
 
+On Linux, `BLOOD_BIN_DIR=/path/to/extracted-sdk ./scripts/package-courier`
+builds and plays a smoke test from an extracted `out/courier-linux-*.tar.gz`.
+Use the full SDK directory containing `blood` and its license files. On a
+compatible Linux host, extract the archive and run `./courier/proofs --courier`
+without the SDK, checkout or a GPU.
+
+Run `./scripts/benchmark-courier ./courier/proofs` to list 30 public tasks.
+Return a JSON object mapping each task ID to **additional** moves, for example
+`{"1":"EEEN"}`. Replay the given prefix first; deadlines include that prefix.
+Collect means hold the parcel, deliver means win, and `[x,z]` means finish
+within 0.4 m on each axis with the parcel. Append `--answers answers.json`
+to grade. Missing tasks count as failures. The time reported is grading time,
+not agent time. Record agent version, cost, elapsed time and human interventions
+separately. These are movement tasks, not a game-development benchmark.
+
 | Example | What it shows |
 |---|---|
 | [`minimal`](minimal/) | Deterministic fixed-timestep simulation, fixed clock and isometric camera projection. |
@@ -20,6 +35,7 @@ package from the repository root with `./scripts/blood ... --release`.
 | [`weapon_proof`](weapon_proof/) | Weapon contact board and orthographic depth occlusion proof. |
 | [`debris_proof`](debris_proof/) | Rigid box debris falling and settling against a wall and a step. |
 | [`corpse_proof`](corpse_proof/) | Death slide, wall alignment, ground height and tilt. |
+| Courier (`proofs --courier`) | Replay a list of moves from (0,0). Collect at (3,-1), deliver to (9,0) within 12 turns. `N` decreases Z, `E` increases X; each move is one metre unless blocked. Try `proofs --courier E E E N`, read JSON, then append moves. Omit moves to restart. |
 | [`proofs`](proofs/) | Game proofs: bot crossing, deterministic replay with per-step fingerprints, crash delivered with its minimized replay, blocked level with the shortest replay showing the wall; human and --json report. |
 | [`move_probe`](move_probe/) | Movement controller probe: scripted capsule course (stairs, platform, ramp, wall, bypass, jump, rest) with proof chain, zero-penetration check, deterministic repetition; human and --json report, exit codes 0/4/2/1. |
 | [`grid_sort`](grid_sort/) | Dense grid counting sort proof: 30 000 seeded points sorted into a dense XZ grid, 2 000 seeded radius/nearest cases against a naive reference (0 deviations), two identical runs (same hash), rebuild/query timings over several passes; human report, `--json`, exit codes 0/4/2/1. |
@@ -152,3 +168,15 @@ rasterizer rounding.
 The test models live in `assets/models/`; see
 [`assets/models/README.md`](../assets/models/README.md) for sources, licenses
 and SHA-256 hashes.
+
+## One District, 1,000 Worlds (headless preview)
+
+Build `./scripts/blood build --release proofs.main --offline -o out/proofs`
+and run `./out/proofs --district 42`. The bot enters from the west and
+walks to the intersection of the two secondary streets. JSON includes the
+decimal seed as a string, row-major target cell, tick count and one
+`WALK_INPUT_*` word per tick. `reached` requires a bit-identical final
+position when the inputs are replayed without pathfinding.
+
+Run `./scripts/blood test --release proofs --offline` to exercise seeds
+0 through 999 (36 layouts). This is a flat traversal proof, not a rendered city.

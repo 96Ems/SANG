@@ -45,6 +45,7 @@ near, far)` (`math.Mat4.look_at_rh` + `orthographic_rh_zo`, up = Y unless
 | `gpu_shadow_stats` | `() -> GpuShadowStats` (`@derive(Copy)`, 8 fields: shadow_draws, shadow_indices, size, recreations, ready, enabled, caster, error) — stats **SEPARATE** from the color pass |
 | `gpu_shadow_debug_read` | `() -> [u64; 27]` — staged state read back word for word (light_vp 16 + params 4 + params2 4 + enabled/caster/size 3), layout proven by test |
 | `gpu_shadow_light_vp` | pure, see above |
+| `gpu_shadow_snap` | `(light_vp: math.Mat4, size: u64) -> math.Mat4` — optional for a moving target with fixed light direction and extents. Pass the active map size before `gpu_shadow_set_light_vp`. Sizes outside 256–4096 leave the matrix unchanged. |
 | `gpu_shadow_coord` | `(light_vp, world_point) -> Option<(u, v, z)>` — pure, tested vs Python |
 | `gpu_shadow_pcf3x3` / `gpu_shadow_pcf3x3_uv` | pure — tested mirror of the WGSL; `*_uv` handles **edges**: each tap outside [0,1] contributes **1.0 (lit)**, never clamp-to-edge reusing the edge depth; `z_ref` outside [0,1] after bias -> 1.0 |
 | Constants | `GPU_DEBUG_SHADOW_MAP = 8`, `GPU_DEBUG_SHADOW_VIS = 9` (debug views `--hdr-debug shadow-map` / `shadow-vis`), `GPU_SHADOW_SIZE_DEFAULT/MIN/MAX` = 1024/256/4096, `GPU_ERR_SHADOW = 10` |
