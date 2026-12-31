@@ -106,6 +106,7 @@ pub enum GlbError {
     UnsupportedImageMime { mime: str },
     MissingImageBufferView { index: u64 },
     UnsupportedTexcoordSet { set: u64 },
+    UnsupportedTextureExtension { material: str, map: str, extension: str },
     BadSamplerFilter { field: str, value: u64 },
     TooManyModelTextures { count: u64, max: u64 },
     /// R6: alphaMode MASK/BLEND explicitly refused at RESOLUTION
@@ -175,6 +176,7 @@ pub fn glb_error_message(err: GlbError) -> str {
         .UnsupportedImageMime { mime } => "mimeType d'image unsupported: ${mime} (image/png ou image/jpeg requis)",
         .MissingImageBufferView { index } => "image ${index} without bufferView (embedded data required)",
         .UnsupportedTexcoordSet { set } => "texCoord ${set} not supported (only set 0 = TEXCOORD_0 is read)",
+        .UnsupportedTextureExtension { material, map, extension } => "${extension} on the ${map} texture of material '${material}' is not supported: only the identity transform is accepted (offset 0, scale 1, rotation 0, no texCoord override)",
         .BadSamplerFilter { field, value } => "invalid sampler value: ${field}=${value}",
         .TooManyModelTextures { count, max } => "${count} distinct textures in the model (max ${max} slots per model)",
         .UnsupportedAlphaMode { mode } => "alphaMode '${mode}' not supported in textured mode (only OPAQUE is handled; MASK/BLEND explicitly refused — alpha forced to 1 in the shader)",
@@ -1736,6 +1738,7 @@ priv fn scene_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails 
 priv fn parse_base_color_texture(pbr: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
     match pbr.get("baseColorTexture") {
         .Some(bct) => {
+            check_texture_transform(bct, gltf_material_label(out.name.clone()), "baseColor")?
             let tex_index = json_u64_field(bct, "index")?
             let texcoord = json_opt_u64_field(bct, "texCoord", 0u64)?
             if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
@@ -1747,15 +1750,13 @@ priv fn parse_base_color_texture(pbr: std.json.DocNode, move out: GlbMaterial) -
     out
 }
 
-/// Normal map of the RIGGED textured path (normal-maps reading increment):
-/// normalTexture is PARSED (index + texCoord == 0 validated + finite scale)
-/// and stored on the material. It is NOT sampled yet, the rendering
-/// increment wires it; until then a material carrying a normal map loads
-/// and renders exactly as without one. occlusionTexture, emissiveTexture
-/// and metallicRoughnessTexture remain refused with UnsupportedTexture.
+/// Normal map of the RIGGED textured path: normalTexture is parsed (index,
+/// texCoord == 0, finite scale, KHR_texture_transform identity only) and stored
+/// on the material. The renderer samples it.
 priv fn parse_normal_texture(material: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
     match material.get("normalTexture") {
         .Some(nt) => {
+            check_texture_transform(nt, gltf_material_label(out.name.clone()), "normal")?
             let tex_index = json_u64_field(nt, "index")?
             let texcoord = json_opt_u64_field(nt, "texCoord", 0u64)?
             if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
@@ -1771,9 +1772,60 @@ priv fn parse_normal_texture(material: std.json.DocNode, move out: GlbMaterial) 
 }
 
 
+/// Name used in refusals: the material name, or "(unnamed)".
+priv fn gltf_material_label(name: str) -> str {
+    if name == "" { return "(unnamed)" }
+    name.clone()
+}
+
+/// KHR_texture_transform is accepted only as the identity: offset 0, scale 1,
+/// rotation 0 and no texCoord override. The renderer does not apply a transform,
+/// so any other value is refused, never ignored.
+priv fn texture_transform_neutral(tt: std.json.DocNode) -> bool fails { GlbError } {
+    let neutral = true
+    match tt.get("offset") {
+        .Some(_) => {
+            let v = json_f32_array(tt, "offset", 2u64)?
+            if v[0u64] != 0.0f32 || v[1u64] != 0.0f32 { neutral = false }
+        },
+        .None => {},
+    }
+    match tt.get("scale") {
+        .Some(_) => {
+            let v = json_f32_array(tt, "scale", 2u64)?
+            if v[0u64] != 1.0f32 || v[1u64] != 1.0f32 { neutral = false }
+        },
+        .None => {},
+    }
+    if scene_f32_field(tt, "rotation", 0.0f32)? != 0.0f32 { neutral = false }
+    match tt.get("texCoord") {
+        .Some(_) => { if json_u64_field(tt, "texCoord")? != 0u64 { neutral = false } },
+        .None => {},
+    }
+    neutral
+}
+
+/// Fails explicitly when a textureInfo carries a non-identity KHR_texture_transform.
+priv fn check_texture_transform(info: std.json.DocNode, material: str, map: str) fails { GlbError } {
+    match info.get("extensions") {
+        .Some(exts) => match exts.get("KHR_texture_transform") {
+            .Some(tt) => {
+                if !texture_transform_neutral(tt)? {
+                    fail .UnsupportedTextureExtension { material: material.clone(), map: map.clone(), extension: "KHR_texture_transform" }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+}
+
 /// (index, texCoord) of a glTF textureInfo object. texCoord must be the set 0
 /// (TEXCOORD_0): any other set fails explicitly with UnsupportedTexcoordSet.
-priv fn texture_info_ref(info: std.json.DocNode) -> (u64, u64) fails { GlbError } {
+/// A non-identity KHR_texture_transform fails with UnsupportedTextureExtension,
+/// naming the material and the map.
+priv fn texture_info_ref(info: std.json.DocNode, material: str, map: str) -> (u64, u64) fails { GlbError } {
+    check_texture_transform(info, material, map)?
     let tex_index = json_u64_field(info, "index")?
     let texcoord = json_opt_u64_field(info, "texCoord", 0u64)?
     if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
@@ -1785,7 +1837,7 @@ priv fn texture_info_ref(info: std.json.DocNode) -> (u64, u64) fails { GlbError 
 priv fn parse_metallic_roughness_texture(pbr: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
     match pbr.get("metallicRoughnessTexture") {
         .Some(info) => {
-            let r = texture_info_ref(info)?
+            let r = texture_info_ref(info, gltf_material_label(out.name.clone()), "metallicRoughness")?
             out.metallic_roughness_texture = r.0
             out.metallic_roughness_texcoord = r.1
         },
@@ -1799,7 +1851,7 @@ priv fn parse_metallic_roughness_texture(pbr: std.json.DocNode, move out: GlbMat
 priv fn parse_occlusion_texture(material: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
     match material.get("occlusionTexture") {
         .Some(info) => {
-            let r = texture_info_ref(info)?
+            let r = texture_info_ref(info, gltf_material_label(out.name.clone()), "occlusion")?
             let strength = scene_f32_field(info, "strength", 1.0f32)?
             if !(strength >= 0.0f32 && strength <= 1.0f32) { fail .BadFieldType { field: "occlusionTexture.strength" } }
             out.occlusion_texture = r.0
@@ -1815,7 +1867,7 @@ priv fn parse_occlusion_texture(material: std.json.DocNode, move out: GlbMateria
 priv fn parse_emissive_texture(material: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
     match material.get("emissiveTexture") {
         .Some(info) => {
-            let r = texture_info_ref(info)?
+            let r = texture_info_ref(info, gltf_material_label(out.name.clone()), "emissive")?
             out.emissive_texture = r.0
             out.emissive_texcoord = r.1
         },
@@ -1824,15 +1876,11 @@ priv fn parse_emissive_texture(material: std.json.DocNode, move out: GlbMaterial
     out
 }
 
-/// Material of the multi-primitive RIGGED path (load_rigged_primitive, R6 lot).
-/// Same factors as scene_material, BUT the baseColorTexture is PARSED
-/// (index + texCoord validated) instead of being refused: the R6 textured path
-/// samples it for real. normalTexture is PARSED and stored (normal-maps
-/// reading increment) but NOT sampled yet, the rendering increment wires
-/// it. occlusionTexture, emissiveTexture and metallicRoughnessTexture
-/// remain explicitly refused with UnsupportedTexture. The STATIC path
-/// (glb_load_scene) keeps its total refusal of textures (scene_material
-/// unchanged): out of R6 scope.
+/// Material of the multi-primitive RIGGED path (load_rigged_primitive). Same
+/// factors as scene_material. In textured mode the baseColor, normal,
+/// metallicRoughness, occlusion and emissive textures are parsed and validated
+/// (texCoord 0 only, KHR_texture_transform identity only). Each refusal names
+/// the material and the map. The STATIC path (glb_load_scene) refuses textures.
 priv fn rigged_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails { GlbError } {
     let materials = json_array_field(root, "materials")?
     if index >= materials.len() { fail .IndexOutOfRange { index: index, len: materials.len() } }

@@ -191,7 +191,9 @@ enum { K_FREE, K_BUFFER, K_TEXTURE, K_VIEW, K_SAMPLER, K_SHADER, K_BIND_LAYOUT, 
 #define TARGET_INDEX 1u         // the view given by the window host, never released here
 #define SCOPE_RETIRED 0xFFFFFFFFu
 
-typedef struct { void *object; uint32_t kind, scope; } Object;
+typedef struct { void *object; uint32_t kind, scope; uint64_t bytes; } Object;
+
+// Bytes of the live buffers and textures, from their descriptors (see add_sized).
 
 static struct {
 	WGPUDevice device;
@@ -204,12 +206,13 @@ static struct {
 	uint32_t scope;
 	int retired;
 	uint64_t host;
+	uint64_t live_bytes;
 } g;
 
 static void release_object(Object *o) {
 	switch (o->kind) {
-		case K_BUFFER: wgpuBufferRelease((WGPUBuffer)o->object); break;
-		case K_TEXTURE: wgpuTextureRelease((WGPUTexture)o->object); break;
+		case K_BUFFER: g.live_bytes -= o->bytes; wgpuBufferRelease((WGPUBuffer)o->object); break;
+		case K_TEXTURE: g.live_bytes -= o->bytes; wgpuTextureRelease((WGPUTexture)o->object); break;
 		case K_VIEW: wgpuTextureViewRelease((WGPUTextureView)o->object); break;
 		case K_SAMPLER: wgpuSamplerRelease((WGPUSampler)o->object); break;
 		case K_SHADER: wgpuShaderModuleRelease((WGPUShaderModule)o->object); break;
@@ -222,6 +225,18 @@ static void release_object(Object *o) {
 		default: break;
 	}
 	memset(o, 0, sizeof(*o));
+}
+
+static uint32_t add_object(uint32_t kind, void *object);
+
+// Stores a buffer or texture with its size in bytes, counted in g.live_bytes until released.
+static uint32_t add_sized(uint32_t kind, void *object, uint64_t bytes) {
+	const uint32_t handle = add_object(kind, object);
+	if (handle) {
+		g.objects[handle & 0xFFFFFFu].bytes = bytes; // the handle carries the kind in its top byte
+		g.live_bytes += bytes;
+	}
+	return handle;
 }
 
 static uint32_t add_object(uint32_t kind, void *object) {
@@ -328,7 +343,29 @@ uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) {
 	d.size = size;
 	d.usage = WGPUBufferUsage_CopyDst;
 	for (uint32_t i = 0u; i < sizeof(bits) / sizeof(bits[0]); i++) if (usage >> i & 1u) d.usage |= bits[i];
-	return add_object(K_BUFFER, wgpuDeviceCreateBuffer(g.device, &d));
+	return add_sized(K_BUFFER, wgpuDeviceCreateBuffer(g.device, &d), size);
+}
+
+// Bytes of one texel of a format the renderer creates.
+static uint64_t texel_bytes(WGPUTextureFormat format) {
+	switch (format) {
+		case WGPUTextureFormat_R8Unorm: return 1u;
+		case WGPUTextureFormat_RGBA16Float: return 8u;
+		case WGPUTextureFormat_RGBA32Float: return 16u;
+		default: return 4u; // RGBA8 (linear and sRGB), RGB10A2, RG11B10F, Depth32F
+	}
+}
+
+// Bytes of a texture with its whole mip chain (every level down to 1x1).
+static uint64_t texture_bytes(const TextureDesc *in) {
+	const uint64_t bpp = texel_bytes(format_of(in->format));
+	uint64_t total = 0u;
+	for (uint32_t level = 0u; level < in->levels; level++) {
+		const uint64_t w = (in->width >> level) ? (in->width >> level) : 1u;
+		const uint64_t h = (in->height >> level) ? (in->height >> level) : 1u;
+		total += w * h * bpp;
+	}
+	return total * (in->layers ? in->layers : 1u);
 }
 
 uint32_t sang_gpu_texture(const TextureDesc *in) {
@@ -343,7 +380,7 @@ uint32_t sang_gpu_texture(const TextureDesc *in) {
 	d.size = (WGPUExtent3D){ in->width, in->height, in->layers };
 	d.mipLevelCount = in->levels;
 	d.format = format_of(in->format);
-	return add_object(K_TEXTURE, wgpuDeviceCreateTexture(g.device, &d));
+	return add_sized(K_TEXTURE, wgpuDeviceCreateTexture(g.device, &d), texture_bytes(in));
 }
 
 // The whole texture.
@@ -741,6 +778,11 @@ uint32_t sang_gpu_record(const uint32_t *words, size_t count) {
 // 1 when the last record or run was refused for a pass with too many targets.
 uint32_t sang_gpu_stream_error(void) {
 	return stream_error;
+}
+
+// Bytes of the buffers and textures alive on the device.
+uint64_t sang_gpu_live_bytes(void) {
+	return g.live_bytes;
 }
 
 // Runs a stream on its own, before the frame being recorded.
