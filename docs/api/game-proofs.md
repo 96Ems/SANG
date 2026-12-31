@@ -59,6 +59,7 @@ One u32 input word per tick (tick = index); the word meaning is game-defined.
 | `replay_decode` | `fn (bytes: Bytes) -> ReplayLog fails { ReplayError }` |
 | `replay_write` | `fn (path: str, log: ReplayLog) needs { Fs } fails { IoError }` |
 | `replay_read` | `fn (path: str) -> ReplayLog needs { Fs } fails { IoError, ReplayError }` |
+| `replay_run<S: std.Storable, I: std.Storable>` | `fn (log: ReplayLog, move initial: S, map: fn(u32) -> I, step: fn(move S, move I) -> S, hash: fn(S) -> u64) -> (S, Vec<u64>)` |
 | `EngineReplay` | `{ pub final_state: minimal.EngineState, pub fingerprints: Vec<u64> }` |
 | `replay_run_engine` | `fn (log: ReplayLog, move initial: minimal.EngineState, map: fn (u32) -> minimal.Input) -> EngineReplay` |
 
