@@ -105,6 +105,8 @@ fn gpu_model_add(data: GpuModelData, rigid: bool) -> u64 needs { sang.core.rende
     let rest = sang.core.render_api.GpuBounds {}
     let joints = Vec.filled(data.joint_count, sang.core.render_api.GpuBounds {})
     gpu_model_bounds(data.vertices.view_of(), mut rest, mut joints.slice_mut(0, data.joint_count))
+    // A refused array_new gives id 0, the reserved array: writes to it would succeed
+    // and the model would share it. Refuse the whole model instead.
     let m = sang.core.render_api.GpuModel {
         used: 1,
         generation: gpu_next_generation(if slot < table.len() { table[slot].generation } else { 0 }),
@@ -123,6 +125,12 @@ fn gpu_model_add(data: GpuModelData, rigid: bool) -> u64 needs { sang.core.rende
         a_textures: sang.core.render_api.GpuHost.array_new(),
         a_tangents: sang.core.render_api.GpuHost.array_new(),
         a_normals: sang.core.render_api.GpuHost.array_new(),
+    }
+    if m.a_vertices == 0u32 || m.a_indices == 0u32 || m.a_materials == 0u32 || m.a_joint_bounds == 0u32
+        || m.a_slots == 0u32 || m.a_textures == 0u32 || m.a_tangents == 0u32 || m.a_normals == 0u32 {
+        gpu_model_free_arrays(m)
+        gpu_set_error(GPU_ERR_CAPACITY)
+        return 0
     }
     let tangents_stored = data.tangents.len() == 0u64
         || sang.core.render_api.GpuHost.set_vec4(m.a_tangents, std.mem.size_of<math.Vec4>(), data.tangents.view_of()) == 1
@@ -218,7 +226,13 @@ pub fn gpu_model_register_staged(m: GpuStagedModel) -> u64 needs { sang.core.ren
         a_normals: m.a_normals,
     })
     let id = gpu_id(slot, generation)
-    if m.rigid { let _ = gpu_model_set_surface(id, true) }
+    if m.rigid && !gpu_model_set_surface(id, true) {
+        // Unpublish: the arrays stay with the caller, which frees them on failure.
+        let code = gpu_last_error()
+        gpu_put_model(slot, sang.core.render_api.GpuModel { generation: generation })
+        gpu_set_error(code)
+        return 0u64
+    }
     id
 }
 
@@ -237,6 +251,32 @@ fn gpu_model_drop(slot: u64, m: sang.core.render_api.GpuModel) needs { sang.core
     sang.core.render_api.GpuHost.array_clear(GPU_A_INSTANCES)
     for i in all {
         if i.slot.to_u64() != slot { let _ = sang.core.render_api.GpuHost.push_instance(GPU_A_INSTANCES, std.mem.size_of<sang.core.render_api.GpuInstance>(), i, 1) }
+    }
+}
+
+/// Number of live models (model table, at most GPU_MAX_MODELS).
+pub fn gpu_model_count() -> u64 needs { sang.core.render_api.GpuHost } {
+    let count = 0u64
+    for m in gpu_models() { count += m.used.to_u64() }
+    count
+}
+
+/// Live GPU resources, for leak checks: models and textures in use, and the
+/// host arrays and native objects the host still holds. Equal counts before
+/// and after a load/free cycle mean nothing was left behind.
+pub struct GpuLiveCounts {
+    pub models: u64
+    pub textures: u64
+    pub arrays: u64
+    pub objects: u64
+}
+
+pub fn gpu_live_counts() -> GpuLiveCounts needs { sang.core.render_api.GpuHost } {
+    GpuLiveCounts {
+        models: gpu_model_count(),
+        textures: gpu_tex_count(),
+        arrays: sang.core.render_api.GpuHost.array_live(),
+        objects: sang.core.render_api.GpuHost.object_live(),
     }
 }
 

@@ -304,6 +304,14 @@ pub struct SyncLoad {
     pub palette: Vec<math.Mat4>
 }
 
+/// Ends a synchronous load that failed. The textures it registered are freed
+/// and no id is returned: a failed load owns nothing. The caller builds the
+/// message (with the GPU code) before this call, since frees reset the error.
+fn resource_sync_fail(err: u64, message: str, registered: [u64]) -> SyncLoad needs { sang.core.render_api.GpuHost } {
+    for t in registered { if t != 0u64 { let _ = gpu_free_texture(t) } }
+    SyncLoad { err: err, message: message.clone(), model_id: 0u64, tex_ids: [], palette: [] }
+}
+
 /// Synchronous mode: the whole pipeline on the calling thread, registered
 /// immediately through the one-shot upload APIs. Same final GPU state as the
 /// async path (same slot order, same bytes) — for tests and captures.
@@ -326,12 +334,12 @@ pub fn resource_load_sync(path: str, id: u64) -> SyncLoad needs { std.sys.Fs, sa
         let g = result.textures[t2].gltf_texture
         let a = sang.core.render_api.GpuHost.array_new()
         if a == 0u32 {
-            return SyncLoad { err: RES_ERR_GPU, message: "texture array_new", model_id: 0u64, tex_ids: [], palette: [] }
+            return resource_sync_fail(RES_ERR_GPU, "texture array_new refused (GPU error ${GPU_ERR_CAPACITY})", tex_ids.view_of())
         }
         let stored = sang.core.render_api.GpuHost.set_u8(a, 1u64, result.textures[t2].chain.view_of())
         if stored == 0u64 {
             sang.core.render_api.GpuHost.array_free(a)
-            return SyncLoad { err: RES_ERR_GPU, message: "texture set", model_id: 0u64, tex_ids: [], palette: [] }
+            return resource_sync_fail(RES_ERR_GPU, "texture set refused (GPU error ${GPU_ERR_CAPACITY})", tex_ids.view_of())
         }
         let tid = gpu_texture_register_staged(GpuStagedTexture {
             width: result.textures[t2].width, height: result.textures[t2].height,
@@ -340,21 +348,24 @@ pub fn resource_load_sync(path: str, id: u64) -> SyncLoad needs { std.sys.Fs, sa
             normal: result.textures[t2].normal.to_u32(),
         })
         if tid == 0u64 {
-            return SyncLoad { err: RES_ERR_GPU, message: "texture register", model_id: 0u64, tex_ids: [], palette: [] }
+            let msg = "texture register refused (GPU error ${gpu_last_error()})"
+            sang.core.render_api.GpuHost.array_free(a)
+            return resource_sync_fail(RES_ERR_GPU, msg, tex_ids.view_of())
         }
         tex_ids[g] = tid
         t2 += 1u64
     }
     let model = match move result.model {
         .Some(d) => d,
-        .None => { return SyncLoad { err: RES_ERR_GLB, message: "no model", model_id: 0u64, tex_ids: tex_ids, palette: [] } },
+        .None => { return resource_sync_fail(RES_ERR_GLB, "no model", tex_ids.view_of()) },
     }
     let bound = try { gpu_model_bind_textures(move model, tex_ids.view_of())? } catch {
-        err => return SyncLoad { err: RES_ERR_GLB, message: "bind: ${sang.assets.gltf.glb_error_message(err)}", model_id: 0u64, tex_ids: tex_ids, palette: [] }
+        err => return resource_sync_fail(RES_ERR_GLB, "bind: ${sang.assets.gltf.glb_error_message(err)}", tex_ids.view_of()),
     }
     let mid = if bound.joint_count == 0u64 { gpu_upload_static_model(bound) } else { gpu_upload_model(bound) }
     if mid == 0u64 {
-        return SyncLoad { err: RES_ERR_GPU, message: "model upload: ${gpu_last_error()}", model_id: 0u64, tex_ids: tex_ids, palette: [] }
+        let msg = "model upload refused (GPU error ${gpu_last_error()})"
+        return resource_sync_fail(RES_ERR_GPU, msg, tex_ids.view_of())
     }
     SyncLoad { err: RES_ERR_NONE, message: "", model_id: mid, tex_ids: tex_ids, palette: result.palette }
 }

@@ -44,6 +44,8 @@ pub struct ResourceEntry {
     pub palette: Vec<math.Mat4>
     pub textures: Vec<sang.render.PendingTexture>
     pub tex_ids: Vec<u64>
+    /// GPU code of the refusal that failed this entry (0 when none).
+    pub gpu_err: u64
     pub bounds_rest: sang.core.render_api.GpuBounds
     pub bounds_joints: Vec<sang.core.render_api.GpuBounds>
     pub model_id: u64
@@ -102,7 +104,7 @@ pub fn resource_request(mut reg: ResourceRegistry, req: std.sync.Channel<sang.re
             reg.next_id += 1u64
             reg.entries.push(ResourceEntry {
                 id: id, path: entry_path, state: sang.render.RES_REQUESTED, err: sang.render.RES_ERR_NONE, message: "",
-                has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [],
+                has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
                 bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
             })
             id
@@ -232,18 +234,27 @@ fn res_push_array(reg: ResourceRegistry, i: u64, arr: u64, from: u64, n: u64) ->
 }
 
 /// Frees the staged arrays of the current entry and marks it failed.
-fn res_fail_current(mut reg: ResourceRegistry, err: u64, message: str) needs { sang.core.render_api.GpuHost } {
+/// Fails the entry being sent. `what` names the step, `gpu_code` is the GPU
+/// code of the refusal (read by the caller before this call: frees reset it).
+/// The message names the model and the step, and carries the code. Textures this
+/// entry already registered are freed, so a failed entry owns nothing.
+fn res_fail_current(mut reg: ResourceRegistry, err: u64, gpu_code: u64, what: str) needs { sang.core.render_api.GpuHost } {
     let i = reg.cur
     if i == sang.render.RES_NO_CUR || i >= reg.entries.len() { return }
     for a in reg.arrays {
         if a != 0u32 { sang.core.render_api.GpuHost.array_free(a) }
     }
     if reg.tex_array != 0u32 { sang.core.render_api.GpuHost.array_free(reg.tex_array) }
+    for t in reg.entries[i].tex_ids {
+        if t != 0u64 { let _ = sang.render.gpu_free_texture(t) }
+    }
+    reg.entries[i].tex_ids = []
     reg.arrays = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     reg.tex_array = 0u32
     reg.entries[i].state = sang.render.RES_ERROR
     reg.entries[i].err = err
-    reg.entries[i].message = message.clone()
+    reg.entries[i].gpu_err = gpu_code
+    reg.entries[i].message = "${reg.entries[i].path}: ${what} refused (GPU error ${gpu_code})"
     reg.cur = sang.render.RES_NO_CUR
     reg.phase = 0u64
 }
@@ -283,7 +294,7 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
             if reg.tex_array == 0u32 {
                 reg.tex_array = sang.core.render_api.GpuHost.array_new()
                 if reg.tex_array == 0u32 {
-                    res_fail_current(mut reg, sang.render.RES_ERR_GPU, "texture array_new")
+                    res_fail_current(mut reg, sang.render.RES_ERR_GPU, sang.render.GPU_ERR_CAPACITY, "texture array_new")
                     return reg.bytes_sent - sent0
                 }
                 reg.tex_offset = 0u64
@@ -304,7 +315,7 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
             let view = reg.entries[i].textures[reg.tex_index].chain.slice(from, from + n)
             let ok = sang.core.render_api.GpuHost.push_u8(reg.tex_array, 1u64, view)
             if ok == 0u64 {
-                res_fail_current(mut reg, sang.render.RES_ERR_GPU, "texture push")
+                res_fail_current(mut reg, sang.render.RES_ERR_GPU, sang.render.GPU_ERR_CAPACITY, "texture push")
                 return reg.bytes_sent - sent0
             }
             reg.tex_offset += n
@@ -324,7 +335,8 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
                     normal: t_norm.to_u32(),
                 })
                 if tid == 0u64 {
-                    res_fail_current(mut reg, sang.render.RES_ERR_GPU, "texture register")
+                    let code = sang.render.gpu_last_error()
+                    res_fail_current(mut reg, sang.render.RES_ERR_GPU, code, "texture register")
                     return reg.bytes_sent - sent0
                 }
                 reg.entries[i].tex_ids[tg] = tid
@@ -341,7 +353,7 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
             if reg.arrays[reg.arr_index] == 0u32 {
                 reg.arrays[reg.arr_index] = sang.core.render_api.GpuHost.array_new()
                 if reg.arrays[reg.arr_index] == 0u32 {
-                    res_fail_current(mut reg, sang.render.RES_ERR_GPU, "model array_new")
+                    res_fail_current(mut reg, sang.render.RES_ERR_GPU, sang.render.GPU_ERR_CAPACITY, "model array_new")
                     return reg.bytes_sent - sent0
                 }
                 reg.arr_offset = 0u64
@@ -360,7 +372,7 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
             let from = reg.arr_offset
             let ok = res_push_array(reg, i, reg.arr_index, from, n)
             if ok == 0u64 {
-                res_fail_current(mut reg, sang.render.RES_ERR_GPU, "model push")
+                res_fail_current(mut reg, sang.render.RES_ERR_GPU, sang.render.GPU_ERR_CAPACITY, "model push")
                 return reg.bytes_sent - sent0
             }
             reg.arr_offset += n
@@ -393,7 +405,8 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
             a_normals: reg.arrays[7u64],
         })
         if mid == 0u64 {
-            res_fail_current(mut reg, sang.render.RES_ERR_GPU, "model register")
+            let code = sang.render.gpu_last_error()
+            res_fail_current(mut reg, sang.render.RES_ERR_GPU, code, "model register")
             return reg.bytes_sent - sent0
         }
         reg.entries[i].model_id = mid
@@ -449,6 +462,13 @@ pub fn resource_tex_ids(reg: ResourceRegistry, id: u64) -> Vec<u64> {
     reg.entries[i].tex_ids.clone()
 }
 
+/// GPU code of the refusal that failed the entry, 0 when none.
+pub fn resource_gpu_error(reg: ResourceRegistry, id: u64) -> u64 {
+    let i = res_find(reg, id)
+    if i == reg.entries.len() { return 0u64 }
+    reg.entries[i].gpu_err
+}
+
 pub fn resource_error(reg: ResourceRegistry, id: u64) -> (u64, str) {
     let i = res_find(reg, id)
     if i == reg.entries.len() { return (sang.render.RES_ERR_NONE, "") }
@@ -471,7 +491,7 @@ pub fn resource_cancel(mut reg: ResourceRegistry, id: u64) -> bool needs { sang.
     let st = reg.entries[i].state
     if st == sang.render.RES_ACTIVE || st == sang.render.RES_ERROR || st == sang.render.RES_RELEASED { return false }
     if reg.cur == i {
-        res_fail_current(mut reg, sang.render.RES_ERR_CANCELLED, "cancelled")
+        res_fail_current(mut reg, sang.render.RES_ERR_CANCELLED, 0u64, "cancelled")
     }
     reg.entries[i].state = sang.render.RES_RELEASED
     reg.entries[i].err = sang.render.RES_ERR_CANCELLED
