@@ -136,6 +136,9 @@ Public names added by this increment:
 | `gpu_upload_data_texture` | `(bytes, declared_format, sampler) -> u64` (needs GpuHost): linear data chain |
 | `GPU_MATERIAL_WORDS` | `sang.render`: 8 words per material in the per-material table |
 | `gpu_material_word` | `(data, mi, wi) -> u32`: word `wi` of material `mi` (layout above) |
+| `GPU_FMT_R8` | `sang.core.render_api`: format code 8, R8Unorm (the occlusion target of the deferred G-buffer) |
+| `GPU_PASS_TARGETS_MAX`, `GPU_ERR_PASS_TARGETS`, `GPU_STREAM_PASS_TARGETS` | `sang.render`: four colour targets per pass, the explicit refusal code 25, and the stream flag that reports it |
+| `gpu_stream_code_for` | `(code, stream_error) -> u64`: the refusal code of a command stream; a pass with too many targets reports `GPU_ERR_PASS_TARGETS` |
 | `gpu_model_has_maps` | `(data) -> bool`: some material samples a normal or extra map, so the table is stored |
 
 ## Normal map textures — package `sang.assets.textures` (`tex_normal.blood`)
