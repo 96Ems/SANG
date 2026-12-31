@@ -31,3 +31,7 @@
 
 Paths inside these files are relative to `examples/scenes/broken/`. Run
 `./scripts/verify-scenes` to check the whole corpus through the CLI.
+
+Through `sang-mcp` the `../../../` asset paths are refused by design. The MCP
+contract test (`scripts/mcp_contracts.py`, see `docs/api/mcp.md`) checks each
+file in a copy whose asset paths are rewritten into a fresh root.
