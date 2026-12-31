@@ -808,6 +808,8 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 - `scene_check` findings are listed and clickable (select their target). A
   change of the scene file on disk reloads only when there are no unsaved local
   edits; otherwise the status bar reports a conflict without losing edits.
+  Ordinary saves and accepted proposals do not override a conflict. Choose
+  **Overwrite** to keep local edits or **Discard edits** to load the disk scene.
 - Export writes a standalone folder (`scene.scene`, `models/`, `licenses/`)
   and refuses a non-empty target.
 - The message box is opt-in: `--command <cmd>` or `SANG_EDITOR_COMMAND`;

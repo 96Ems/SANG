@@ -162,6 +162,7 @@ not guarantee backward compatibility before 1.0.
 - `sang_physics`: `contact_events` reports impacts that begin and end within
   one step (Begin with the step-summed impulse, then End) and Begin no longer
   arrives with impulse 0.0 while the impact impulse was applied mid-step.
+- Editor disk conflicts persist through local edits until Overwrite or Discard edits. Saving checks the disk contents again before atomic replacement.
 
 ### Added
 - Water for the HDR deferred path now has open `Stylized` and `Realistic` presets (`WaterQuality`) and open per-zone `WaterZone` parameters. Commits `255c5dc`, `73042e1`, `dcc3b65`, `2a698bc`, `241807a` and `e29b3fe` add the preset/math API, mirrored camera and oblique clipping, planar scene targets, displaced mesh, model reflection filtering, procedural props and the final gain tuning.
