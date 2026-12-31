@@ -1,0 +1,467 @@
+namespace sang.host_tests
+
+// Failure matrix of the GPU loading paths (SANG roadmap point 04, issue #3).
+//
+// GpuHost.Refuse is a wrapping layer: it refuses the n-th call of one kind and
+// forwards every other call to GpuHostLive, so the real loaders run unchanged on
+// the real device. Its counter lives in a hot box: a plan is deterministic and
+// costs nothing when no test provides the layer. Nothing in production names it.
+//
+// Kinds of call, by what the loaders do with them:
+//   FAULT_ARRAY   host array creation (array_new)
+//   FAULT_SEND    payload written to a fresh host array (set_* and push_*)
+//   FAULT_TEXTURE GPU texture object (texture)
+//   FAULT_BUFFER  GPU buffer object (buffer)
+//
+// Each lane runs one loading path and cleans up whatever it obtained, on success
+// and on failure. The matrix refuses the first, second and last call of each kind
+// that the lane makes, and checks that the error names the model, carries the GPU
+// code of the refusal, that gpu_live_counts is back to its baseline, and that a
+// new load succeeds afterwards.
+
+pub const FAULT_ARRAY: u64 = 1u64
+pub const FAULT_SEND: u64 = 2u64
+pub const FAULT_TEXTURE: u64 = 3u64
+pub const FAULT_BUFFER: u64 = 4u64
+
+const FAULT_LANE_SYNC: u64 = 1u64
+const FAULT_LANE_STAGE: u64 = 2u64
+const FAULT_LANE_REGISTRY: u64 = 3u64
+const FAULT_LANE_TEXTURE: u64 = 4u64
+
+// Fresh host arrays start at 64 (ARRAY_RESERVED in gpu_rhi.c). Lower ids are the
+// renderer's own state (error word, model table, frame settings): their writes are
+// not loader payloads, and gpu_set_error writes the error word without checking.
+const FAULT_MIN_ID: u32 = 64u32
+
+const FAULT_SCENE_PATH: str = "examples/street/street.scene"
+const FAULT_SCENE_DIR: str = "examples/street"
+const FAULT_MODEL_PATH: str = "assets/models/goblin.glb"
+const FAULT_IMAGE_PATH: str = "assets/textures/palette.png"
+
+priv struct GpuFaultCfg {
+    kind: u64 = 0u64
+    nth: u64 = 0u64
+    seen: u64 = 0u64
+    last: u64 = 0u64
+}
+
+/// True for the nth call of the armed kind; the other kinds only pass through.
+/// `op` names the override that asked, for the probe of a failing matrix.
+priv fn gpu_fault_hit(cfg_box: u64, kind: u64, op: u64) -> bool {
+    let cfg = std.hot.box_take<GpuFaultCfg>(cfg_box)
+    let hit = false
+    if cfg.kind == kind {
+        cfg.seen = cfg.seen + 1u64
+        hit = cfg.seen == cfg.nth
+        if hit { cfg.last = op }
+    }
+    std.hot.box_put<GpuFaultCfg>(cfg_box, cfg)
+    hit
+}
+
+/// Arms one refusal. nth = 0 never refuses: it only counts the calls of the kind.
+priv fn fault_arm(cfg_box: u64, kind: u64, nth: u64) {
+    let _ = std.hot.box_take<GpuFaultCfg>(cfg_box)
+    std.hot.box_put<GpuFaultCfg>(cfg_box, GpuFaultCfg { kind: kind, nth: nth, seen: 0u64, last: 0u64 })
+}
+
+/// Calls of the armed kind since the last fault_arm.
+priv fn fault_seen(cfg_box: u64) -> u64 {
+    let cfg = std.hot.box_take<GpuFaultCfg>(cfg_box)
+    let seen = cfg.seen
+    std.hot.box_put<GpuFaultCfg>(cfg_box, cfg)
+    seen
+}
+
+priv layer GpuHost.Refuse(cfg_box: u64): sang.core.render_api.GpuHost needs { sang.core.render_api.GpuHost } {
+    fn array_new() -> u32 {
+        if gpu_fault_hit(cfg_box, FAULT_ARRAY, 1) { 0u32 } else { sang.core.render_api.GpuHost.array_new() }
+    }
+    fn set_u8(id: u32, size: u64, items: [u8]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 2) { 0u64 } else { sang.core.render_api.GpuHost.set_u8(id, size, items) }
+    }
+    fn set_u32(id: u32, size: u64, items: [u32]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 3) { 0u64 } else { sang.core.render_api.GpuHost.set_u32(id, size, items) }
+    }
+    fn set_u64(id: u32, size: u64, items: [u64]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 4) { 0u64 } else { sang.core.render_api.GpuHost.set_u64(id, size, items) }
+    }
+    fn set_skin_vertices(id: u32, size: u64, items: [sang.core.render_api.GpuSkinVertex]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 5) { 0u64 } else { sang.core.render_api.GpuHost.set_skin_vertices(id, size, items) }
+    }
+    fn set_model_materials(id: u32, size: u64, items: [sang.core.render_api.GpuModelMaterial]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 6) { 0u64 } else { sang.core.render_api.GpuHost.set_model_materials(id, size, items) }
+    }
+    fn set_bounds(id: u32, size: u64, items: [sang.core.render_api.GpuBounds]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 7) { 0u64 } else { sang.core.render_api.GpuHost.set_bounds(id, size, items) }
+    }
+    fn set_vec4(id: u32, size: u64, items: [math.Vec4]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 8) { 0u64 } else { sang.core.render_api.GpuHost.set_vec4(id, size, items) }
+    }
+    fn push_u8(id: u32, size: u64, items: [u8]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 9) { 0u64 } else { sang.core.render_api.GpuHost.push_u8(id, size, items) }
+    }
+    fn push_u32(id: u32, size: u64, items: [u32]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 10) { 0u64 } else { sang.core.render_api.GpuHost.push_u32(id, size, items) }
+    }
+    fn push_u64(id: u32, size: u64, items: [u64]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 11) { 0u64 } else { sang.core.render_api.GpuHost.push_u64(id, size, items) }
+    }
+    fn push_f32(id: u32, size: u64, items: [f32]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 12) { 0u64 } else { sang.core.render_api.GpuHost.push_f32(id, size, items) }
+    }
+    fn push_skin_vertices(id: u32, size: u64, items: [sang.core.render_api.GpuSkinVertex]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 13) { 0u64 } else { sang.core.render_api.GpuHost.push_skin_vertices(id, size, items) }
+    }
+    fn push_model_materials(id: u32, size: u64, items: [sang.core.render_api.GpuModelMaterial]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 14) { 0u64 } else { sang.core.render_api.GpuHost.push_model_materials(id, size, items) }
+    }
+    fn push_bounds(id: u32, size: u64, items: [sang.core.render_api.GpuBounds]) -> u64 {
+        if id >= FAULT_MIN_ID && gpu_fault_hit(cfg_box, FAULT_SEND, 15) { 0u64 } else { sang.core.render_api.GpuHost.push_bounds(id, size, items) }
+    }
+    fn texture(desc: sang.core.render_api.GpuTextureDesc) -> u32 {
+        if gpu_fault_hit(cfg_box, FAULT_TEXTURE, 16) { 0u32 } else { sang.core.render_api.GpuHost.texture(desc) }
+    }
+    fn buffer(usage: u32, size: u64) -> u32 {
+        if gpu_fault_hit(cfg_box, FAULT_BUFFER, 17) { 0u32 } else { sang.core.render_api.GpuHost.buffer(usage, size) }
+    }
+    ..
+}
+
+// --- Helpers (no assert: they run inside lanes) -----------------------------------
+
+/// Presents one frame, which releases the GPU objects of the scopes freed since
+/// the last frame (the host keeps them until a stream has run), then prewarms.
+priv fn fault_settle(mut sh: ui.Window) needs { ui.WindowHost, sang.core.render_api.GpuHost } {
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    sang.render.gpu_begin_frame()
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let _ = sang.render.gpu_prewarm()
+}
+
+priv fn fault_same(a: sang.render.GpuLiveCounts, b: sang.render.GpuLiveCounts) -> bool {
+    a.models == b.models && a.textures == b.textures && a.arrays == b.arrays && a.objects == b.objects
+}
+
+priv fn fault_ok(move r: Result<u64, str>) -> bool {
+    match move r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn fault_names_any(message: str, names: [str]) -> bool {
+    for n in names { if message.contains(n) { return true } }
+    false
+}
+
+/// Positions to refuse for a kind seen `total` times: the first, the second and the last.
+priv fn fault_positions(total: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(3u64)
+    if total >= 1u64 { out.push(1u64) }
+    if total >= 2u64 { out.push(2u64) }
+    if total >= 3u64 { out.push(total) }
+    out
+}
+
+/// Lane: synchronous scene load of the Street models (resource_load_sync per model).
+/// Returns the number of models loaded, and frees them.
+priv fn fault_lane_sync() -> Result<u64, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let res = sang.scene.scene_load_file(FAULT_SCENE_PATH)
+    let doc = match move res {
+        .Ok(d) => d,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, FAULT_SCENE_PATH) },
+    }
+    let loaded = sang.scene.render.scene_load_models_sync(doc, FAULT_SCENE_DIR)
+    match move loaded {
+        .Ok(models) => {
+            let n = models.model_ids.len()
+            sang.scene.render.scene_loaded_models_free(models)
+            Result.Ok { value: n }
+        },
+        .Err(e) => Result.Err { error: e },
+    }
+}
+
+/// Lane: static stage upload (ground and props batches) of the Street plan.
+priv fn fault_lane_stage() -> Result<u64, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let res = sang.scene.scene_load_file(FAULT_SCENE_PATH)
+    let doc = match move res {
+        .Ok(d) => d,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, FAULT_SCENE_PATH) },
+    }
+    let planned = sang.scene.runtime.scene_plan(doc)
+    let plan = match move planned {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, FAULT_SCENE_PATH) },
+    }
+    let staged = sang.scene.render.scene_stage_upload(plan)
+    match move staged {
+        .Ok(stage) => {
+            sang.scene.render.scene_stage_free(stage)
+            Result.Ok { value: 1u64 }
+        },
+        .Err(e) => Result.Err { error: e },
+    }
+}
+
+/// Lane: async registry, one model. The worker is replaced by resource_load_one
+/// on the caller thread (same payload, same registry path); the registry is then
+/// polled as Street does, and the model is materialized. Cleans up on every path.
+priv fn fault_lane_registry() -> Result<u64, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+    let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+    let reg = sang.core.resources.resource_registry_new()
+    let id = sang.core.resources.resource_request(mut reg, req, FAULT_MODEL_PATH)
+    let loaded = sang.render.resource_load_one(sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: FAULT_MODEL_PATH })
+    sang.core.resources.resource_test_inject(mut reg, move loaded)
+    let guard = 0u64
+    while guard < 10000u64 {
+        let st = sang.core.resources.resource_state(reg, id)
+        if st == sang.render.RES_ACTIVE || st == sang.render.RES_ERROR { break }
+        let _ = sang.core.resources.resource_poll(mut reg, res, 262144u64)
+        guard += 1u64
+    }
+    let outcome: Result<u64, str> = Result.Ok { value: 1u64 }
+    let mid = sang.core.resources.resource_model_id(reg, id)
+    if sang.core.resources.resource_state(reg, id) == sang.render.RES_ERROR {
+        let (_, msg) = sang.core.resources.resource_error(reg, id)
+        outcome = Result.Err { error: msg }
+    } else if mid == 0u64 {
+        outcome = Result.Err { error: "${FAULT_MODEL_PATH}: no model id" }
+    } else if !sang.render.gpu_model_materialize(mid) {
+        outcome = Result.Err { error: "${FAULT_MODEL_PATH}: model materialization refused (GPU error ${sang.render.gpu_last_error()})" }
+    }
+    if mid != 0u64 { let _ = sang.render.gpu_free_model(mid) }
+    for t in sang.core.resources.resource_tex_ids(reg, id) {
+        if t != 0u64 { let _ = sang.render.gpu_free_texture(t) }
+    }
+    std.sync.Channel.release(move req)
+    std.sync.Channel.release(move res)
+    outcome
+}
+
+/// Lane: material texture upload (CPU chain, then the GPU texture slot).
+priv fn fault_lane_texture() -> Result<u64, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(FAULT_IMAGE_PATH)? } catch {
+        std.sys.IoError { .. } => return Result.Err { error: "${FAULT_IMAGE_PATH}: cannot read" },
+    }
+    let sampler = sang.assets.gltf.GlbSamplerInfo { mag_filter: 9729u64, min_filter: 9987u64, wrap_s: 10497u64, wrap_t: 10497u64 }
+    let id = sang.render.gpu_upload_texture(bytes.view_of(), sang.render.gpu_tex_format_of_mime(sang.assets.gltf.GLB_MIME_PNG), sampler)
+    if id == 0u64 { return Result.Err { error: "${FAULT_IMAGE_PATH}: texture upload refused (GPU error ${sang.render.gpu_last_error()})" } }
+    let _ = sang.render.gpu_free_texture(id)
+    Result.Ok { value: 1u64 }
+}
+
+/// Runs one lane.
+priv fn fault_run(lane: u64) -> Result<u64, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    if lane == FAULT_LANE_SYNC { return fault_lane_sync() }
+    if lane == FAULT_LANE_STAGE { return fault_lane_stage() }
+    if lane == FAULT_LANE_REGISTRY { return fault_lane_registry() }
+    fault_lane_texture()
+}
+
+/// Refusal matrix of one lane. For each kind the lane makes, refuses the first,
+/// second and last call, and checks each failure: it names the part (one of
+/// `names`), carries the GPU code (`codes`), and leaves the counters at their
+/// baseline. Then a new load must succeed. Returns "" when every check holds,
+/// else a description of the first failing check.
+priv fn fault_matrix(mut sh: ui.Window, cfg_box: u64, lane: u64, kinds: [u64], codes: [u64], names: [str]) -> str needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+    fault_arm(cfg_box, 0u64, 0u64)
+    if !fault_ok(fault_run(lane)) { return "baseline load failed" }
+    fault_settle(mut sh)
+    let base = sang.render.gpu_live_counts()
+    for k in 0..kinds.len() {
+        fault_arm(cfg_box, kinds[k], 0u64)
+        if !fault_ok(fault_run(lane)) { return "calibration load of kind ${kinds[k]} failed" }
+        let total = fault_seen(cfg_box)
+        if total == 0u64 { return "kind ${kinds[k]} is never reached by this lane" }
+        for nth in fault_positions(total) {
+            fault_arm(cfg_box, kinds[k], nth)
+            let refused = fault_run(lane)
+            match move refused {
+                .Ok(_) => return "kind ${kinds[k]} call ${nth} of ${total}: the load succeeded",
+                .Err(e) => {
+                    if !fault_names_any(e, names) { return "kind ${kinds[k]} call ${nth}: message does not name the part: ${e}" }
+                    if !e.contains("error ${codes[k]})") { return "kind ${kinds[k]} call ${nth}: GPU code ${codes[k]} not kept: ${e}" }
+                },
+            }
+            fault_settle(mut sh)
+            if !fault_same(sang.render.gpu_live_counts(), base) { return "kind ${kinds[k]} call ${nth}: counters changed after the refusal" }
+        }
+        fault_arm(cfg_box, 0u64, 0u64)
+        if !fault_ok(fault_run(lane)) { return "a new load failed after kind ${kinds[k]}" }
+        fault_settle(mut sh)
+        if !fault_same(sang.render.gpu_live_counts(), base) { return "counters changed after a new load" }
+    }
+    ""
+}
+
+// --- Tests -----------------------------------------------------------------------
+
+test "gpu fault: the wrapper refuses only the nth call of the armed kind" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box) } {
+        fault_arm(cfg_box, FAULT_ARRAY, 2u64)
+        let a = sang.core.render_api.GpuHost.array_new()
+        let b = sang.core.render_api.GpuHost.array_new()
+        let c = sang.core.render_api.GpuHost.array_new()
+        assert a != 0u32 && b == 0u32 && c != 0u32
+        assert fault_seen(cfg_box) == 3u64
+        sang.core.render_api.GpuHost.array_free(a)
+        sang.core.render_api.GpuHost.array_free(c)
+        // A payload write to a fresh array is refused once, then accepted.
+        fault_arm(cfg_box, FAULT_SEND, 1u64)
+        let arr = sang.core.render_api.GpuHost.array_new()
+        let words: [u64] = [7u64]
+        assert sang.core.render_api.GpuHost.set_u64(arr, 8u64, words) == 0u64
+        assert sang.core.render_api.GpuHost.set_u64(arr, 8u64, words) != 0u64
+        assert fault_seen(cfg_box) == 2u64
+        sang.core.render_api.GpuHost.array_free(arr)
+        // The renderer's own state (ids below 64) is never counted.
+        let _ = sang.core.render_api.GpuHost.set_u64(3u32, 8u64, words)
+        assert fault_seen(cfg_box) == 2u64
+        // Another kind passes through untouched.
+        fault_arm(cfg_box, FAULT_ARRAY, 1u64)
+        let _ = sang.core.render_api.GpuHost.buffer(sang.core.render_api.GPU_BUF_STORAGE, 16u64)
+        assert fault_seen(cfg_box) == 0u64
+    }
+}
+
+test "gpu live counts: a host array is counted while it lives" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        let before = sang.render.gpu_live_counts()
+        let id = sang.core.render_api.GpuHost.array_new()
+        assert id != 0u32
+        assert sang.render.gpu_live_counts().arrays == before.arrays + 1u64
+        sang.core.render_api.GpuHost.array_free(id)
+        assert fault_same(sang.render.gpu_live_counts(), before)
+    }
+}
+
+test "gpu fault matrix: synchronous scene load (resource_load_sync)" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box), std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-fault-sync", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        // A presented frame makes the renderer ready: materialization needs it.
+        fault_settle(mut sh)
+        let names: [str] = ["model '"]
+        let kinds: [u64] = [FAULT_ARRAY, FAULT_SEND, FAULT_BUFFER]
+        let codes: [u64] = [sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_GPU_INIT]
+        assert fault_matrix(mut sh, cfg_box, FAULT_LANE_SYNC, kinds, codes, names) == ""
+    }
+}
+
+test "gpu fault matrix: static stage upload (scene_stage_upload)" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box), std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-fault-stage", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        fault_settle(mut sh)
+        let names: [str] = ["ground: ", "props: "]
+        let kinds: [u64] = [FAULT_ARRAY, FAULT_SEND, FAULT_BUFFER]
+        let codes: [u64] = [sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_GPU_INIT]
+        assert fault_matrix(mut sh, cfg_box, FAULT_LANE_STAGE, kinds, codes, names) == ""
+    }
+}
+
+test "gpu fault matrix: async registry (resource_poll, then materialization)" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box), std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-fault-registry", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        fault_settle(mut sh)
+        let names: [str] = [FAULT_MODEL_PATH]
+        let kinds: [u64] = [FAULT_ARRAY, FAULT_SEND, FAULT_BUFFER]
+        let codes: [u64] = [sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_GPU_INIT]
+        assert fault_matrix(mut sh, cfg_box, FAULT_LANE_REGISTRY, kinds, codes, names) == ""
+    }
+}
+
+test "gpu fault matrix: material texture upload (gpu_upload_texture)" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box), std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-fault-texture", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        fault_settle(mut sh)
+        // Texture objects of a material are created at the first frame that draws
+        // them, not at upload: the upload makes only host arrays (ARRAY, SEND).
+        let names: [str] = [FAULT_IMAGE_PATH]
+        let kinds: [u64] = [FAULT_ARRAY, FAULT_SEND]
+        let codes: [u64] = [sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_CAPACITY]
+        assert fault_matrix(mut sh, cfg_box, FAULT_LANE_TEXTURE, kinds, codes, names) == ""
+    }
+}
+
+test "gpu fault: 50 refused loads in a row leave the counters flat" {
+    let cfg_box = std.hot.box_new<GpuFaultCfg>(GpuFaultCfg {})
+    defer std.hot.box_drop<GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, GpuHost.Refuse(cfg_box), std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-fault-cycles", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        fault_settle(mut sh)
+        fault_arm(cfg_box, 0u64, 0u64)
+        assert fault_ok(fault_lane_sync())
+        fault_settle(mut sh)
+        let base = sang.render.gpu_live_counts()
+        for i in 0..50u64 {
+            // Alternate the first host array and the first payload write.
+            let kind = if i % 2u64 == 0u64 { FAULT_ARRAY } else { FAULT_SEND }
+            fault_arm(cfg_box, kind, 1u64)
+            let refused = fault_lane_sync()
+            assert !fault_ok(refused)
+            fault_settle(mut sh)
+            assert fault_same(sang.render.gpu_live_counts(), base)
+        }
+        fault_arm(cfg_box, 0u64, 0u64)
+        assert fault_ok(fault_lane_sync())
+    }
+}
+
+test "gpu live counts: 50 load and free cycles on the device keep the counters flat" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-live-cycles", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        fault_settle(mut sh)
+        // Warm-up cycle: pipelines and shared objects are created once.
+        assert fault_ok(fault_lane_sync())
+        fault_settle(mut sh)
+        let base = sang.render.gpu_live_counts()
+        for i in 0..50u64 {
+            assert fault_ok(fault_lane_sync())
+            fault_settle(mut sh)
+            assert fault_same(sang.render.gpu_live_counts(), base)
+        }
+    }
+}

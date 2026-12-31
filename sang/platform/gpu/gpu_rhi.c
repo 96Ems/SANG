@@ -95,6 +95,13 @@ void sang_gpu_array_free(uint32_t id) {
 	memset(a, 0, sizeof(*a));
 }
 
+// Host arrays in use (allocated by array_new, not yet freed): the leak counter.
+uint64_t sang_gpu_array_live(void) {
+	uint64_t live = 0u;
+	for (uint32_t i = ARRAY_RESERVED; i < g_array_count; i++) live += g_arrays[i].used ? 1u : 0u;
+	return live;
+}
+
 void sang_gpu_array_clear(uint32_t id) {
 	HostArray *a = array_at(id);
 	if (a) a->count = 0u;
@@ -268,6 +275,14 @@ static void release_retired(void) {
 	for (uint32_t i = TARGET_INDEX + 1u; i < g.object_count; i++) {
 		if (g.objects[i].kind != K_FREE && g.objects[i].scope == SCOPE_RETIRED) release_object(&g.objects[i]);
 	}
+}
+
+// Native GPU objects alive (buffers, textures, views, pipelines...): the leak
+// counter of the device side. The target view slot is not an object of a scope.
+uint64_t sang_gpu_object_live(void) {
+	uint64_t live = 0u;
+	for (uint32_t i = TARGET_INDEX + 1u; i < g.object_count; i++) live += g.objects[i].kind != K_FREE ? 1u : 0u;
+	return live;
 }
 
 void sang_gpu_release_all(void) {
@@ -882,6 +897,7 @@ uint64_t sang_gpu_attach(uint64_t host) {
 uint64_t sang_gpu_attached(void) { return g_host != 0u ? 1u : 0u; }
 void sang_gpu_detach(void) { g_host = 0u; }
 void sang_gpu_scope(uint32_t scope) { (void)scope; }
+uint64_t sang_gpu_object_live(void) { return 0u; }
 void sang_gpu_release_all(void) {}
 void sang_gpu_device_info(DeviceInfo *out) { memset(out, 0, sizeof(*out)); }
 uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) { (void)usage; (void)size; return 0u; }
