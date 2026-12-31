@@ -241,11 +241,16 @@ preserved and reported rather than overwritten.
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
 
-On Windows hosts without symbolic link creation rights (error 1314), run
-`blood test --release sang_mcp --skip-tag symlink` for the portable subset.
-This excludes two tests and is not a full pass. Run `blood test --release
-sang_mcp --tag symlink` on a capable host. Windows CI requires both steps;
-the unfiltered suite still runs both groups.
+Blood 0.0.26 cannot create a symbolic link on Windows: `std.os.symlink` fails
+with `ENOSYS` there, whatever the rights (this is not error 1314). The two
+`symlink` tests therefore read a fixture that the Windows CI job creates with
+PowerShell (`New-Item -ItemType SymbolicLink`) and names in
+`SANG_MCP_LINK_FIXTURE`. Each test fails when its link is missing; none is
+skipped. POSIX hosts create their own links in a temporary directory.
+On Windows, `blood test --release sang_mcp --skip-tag symlink` runs the portable
+subset only: it excludes two tests and is not a full pass. The symlink tests
+need the fixture from the "Prepare MCP symlink fixture" step of
+`.github/workflows/windows.yml`, which needs an elevated shell or Developer Mode.
 
 The package tests cover modern discovery and metadata, legacy initialize,
 deterministic tool order, malformed JSON, SHA-256/proposal handles, rooted
