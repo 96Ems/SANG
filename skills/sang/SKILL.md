@@ -855,6 +855,8 @@ CI also runs `blood test --release sang_mcp --tag symlink`.
 
 Use the workflow **read → check → propose → human review → apply**:
 
+- Check `structuredContent.schema_version` (1) and `isError`. Use `error.kind`
+  for recovery, not the optional `error.remedy` text or the transport date.
 - `scene.read` returns raw text and `base_hash`; `scene.check` returns shared
   scene/cinematic findings without applying fixes.
 - `scene.propose` takes `path`, `base_hash` and a top-level `operations`

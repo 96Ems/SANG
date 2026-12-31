@@ -92,14 +92,21 @@ The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
 | `scene.apply` | base, batch and candidate assets | explicit atomic replace only | Re-read under a sidecar lock, reject stale/conflicting input, validate, write and verify |
 
 All tools return `content` with a text item containing serialized JSON and
-`structuredContent` with the same JSON value. Tool execution failures use
+`structuredContent` with the same JSON value. Both carry `schema_version: 1`
+independently of the MCP transport date and scene format. Successful calls
+include `command` (the tool name). Inspect `ok` on checks and `valid` on
+proposals; transport success does not establish scene validity. A tool error
+may include a human-readable `error.remedy`; branch on `error.kind`, not text.
+Tool execution failures use
 `isError: true` and:
 
 ```json
 {
+  "schema_version": 1,
   "error": {
     "kind": "stale_base",
-    "message": "actionable explanation"
+    "message": "actionable explanation",
+    "remedy": "Read the scene again, propose against the current base_hash and review the new candidate."
   }
 }
 ```

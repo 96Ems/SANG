@@ -764,6 +764,7 @@ For [Street](docs/api/mcp.md#try-street), export a standalone copy first:
 the source scene uses parent-relative model paths that MCP rejects.
 
 The agent workflow is **read → check → propose → human review → apply**.
+Tool payloads carry `schema_version`; successful calls identify the `command`.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects
 stale bases and invalid candidates, writes atomically and verifies the result.
