@@ -83,13 +83,57 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
   `examples/crowd` use it, so a normal-mapped GLB binds and renders
   with no special code. A glTF texture used as both base color and
   normal map is refused (`ConflictingTextureRoles`); the same image
-  under two glTF texture indices is allowed. Known limit: the async
-  resource loader (resources.blood) still resolves base colors only.
+  under two glTF texture indices is allowed. The async resource
+  loader (resources.blood) resolves the same maps through the same role rules.
 - The model-level stream `GpuModelData.tangents` is filled by
   `gpu_model_build_impl` (rigged) and `gpu_model_build_legacy_impl`
   (legacy) only when the primitives carry a full tangent stream
   (fallback frames keep it parallel to the vertices otherwise);
   unmapped models keep an empty stream.
+
+## PBR glTF maps — metallicRoughness, occlusion, emissive
+
+- `metallicRoughnessTexture`: G = roughness, B = metallic, multiplied by the
+  factors (glTF convention). Linear data (`GPU_TEX_KIND_DATA`, RGBA8Unorm).
+- `occlusionTexture`: R = occlusion, `strength` from 0 to 1 (default 1; outside
+  the range the file is refused with `BadFieldType`). Applied to the indirect
+  (ambient) term only, never to direct light. Linear data.
+- `emissiveTexture`: sRGB colour, multiplied by `emissiveFactor` and
+  `KHR_materials_emissive_strength`. Added in HDR. Colour data (sRGB).
+- Every map accepts only `texCoord` 0 (otherwise `UnsupportedTexcoordSet`).
+  A map that is absent keeps the glTF default: nothing is sampled and the
+  shading is bit for bit the previous one.
+- Roles: a glTF texture has one role. The two linear data maps
+  (metallicRoughness and occlusion, the usual packed ORM image) may share one
+  texture; any other mix (colour with data, colour with normal) is refused with
+  `ConflictingTextureRoles`.
+- Chains: data textures are averaged as linear values (`gpu_tex_data_chain`),
+  colour textures are decoded from sRGB as before.
+- One pool of 8 texture slots per model, shared by base colour, normal,
+  metallicRoughness, occlusion and emissive. A ninth distinct texture is refused
+  with `TooManyModelTextures`, never dropped.
+- Per-material table: 8 words (32 bytes) per material, stored only when a
+  material samples a map. Words: normal slot, normal scale, two reserved,
+  metallicRoughness slot, occlusion slot, emissive slot, occlusion strength bits.
+- Deferred path (`--hdr-pbr`): metallicRoughness and emissive are applied per
+  pixel. Occlusion has no G-buffer channel: a frame whose model maps occlusion is
+  refused explicitly (`GPU_ERR_TEX_OCCLUSION`).
+- Limits: the merged R1 world batches and the cutout passes sample base colour
+  and normal maps only. Alpha MASK and multi-scattering compensation are out of
+  scope.
+
+Public names added by this increment:
+
+| Name | Package and signature |
+| --- | --- |
+| `GlbResolvedTexture` | `sang.assets.gltf`: `material`, `texture`, `image`, `mime`, `byte_length`, `buffer_view` of one resolved map |
+| `glb_resolve_metallic_roughness`, `glb_resolve_occlusion`, `glb_resolve_emissive` | `(file, material_index) -> Option<GlbResolvedTexture> fails { GlbError }`; `None` when the material does not reference the map; an out-of-range texture or image is `IndexOutOfRange` |
+| `GPU_TEX_KIND_COLOR`, `GPU_TEX_KIND_NORMAL`, `GPU_TEX_KIND_DATA` | `sang.render`: 0 sRGB colour, 1 normal, 2 linear data (metallicRoughness, occlusion) |
+| `gpu_upload_data_texture` | `(bytes, declared_format, sampler) -> u64` (needs GpuHost): linear data chain |
+| `GPU_MATERIAL_WORDS` | `sang.render`: 8 words per material in the per-material table |
+| `gpu_material_word` | `(data, mi, wi) -> u32`: word `wi` of material `mi` (layout above) |
+| `gpu_model_has_maps` | `(data) -> bool`: some material samples a normal or extra map, so the table is stored |
+| `gpu_models_have_occlusion` | `() -> bool` (needs GpuHost): a model bound in this frame maps occlusion; the deferred path refuses the frame |
 
 ## Normal map textures — package `sang.assets.textures` (`tex_normal.blood`)
 

@@ -543,6 +543,23 @@ fn sample_normal_map(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> 
     return c;
 }
 
+/// Row k of the per-material table mat_normals (2 vec4 per material, see
+/// gpu_models.blood): row 0 = normal map [slot, scale bits, 0, 0]; row 1 = extra
+/// maps [metallicRoughness slot, occlusion slot, emissive slot, occlusion
+/// strength bits]. Clamped to the last material, like the other tables.
+fn material_row(mat_ix: u32, k: u32) -> vec4<u32> {
+    let rows = max(arrayLength(&mat_normals) / 2u, 1u);
+    return mat_normals[2u * min(mat_ix, rows - 1u) + k];
+}
+
+/// Sample of an extra map at `slot`, or white (1,1,1,1) when the material does
+/// not reference it. Multiplying by white is exact in IEEE arithmetic, so an
+/// unmapped material shades bit for bit as before the extra maps existed.
+fn sample_map_or_white(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    if (slot == 0xFFFFFFFFu) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+    return sample_normal_map(slot, uv, dx, dy);
+}
+
 /// 2c: Toksvig roughness — mirror of normal_toksvig_roughness (tex_normal.blood).
 fn normal_toksvig_roughness(r: f32, l: f32) -> f32 {
     return min(1.0, sqrt(r * r + max(0.0, 1.0 - l * l)));
@@ -647,7 +664,11 @@ fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {
     let nl = length(in.normal);
     if (nl > 0.0) { n = in.normal / nl; }
     if (!in.front) { n = -n; }
-    let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0));
+    let ex = material_row(in.mat_ix, 1u);
+    let occ_s = sample_map_or_white(ex.y, in.uv, dx, dy);
+    let occ = 1.0 + bitcast<f32>(ex.w) * (occ_s.r - 1.0);
+    let mr = sample_map_or_white(ex.x, in.uv, dx, dy);
+    let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0) * mr.g);
     n = nm.n;
     let l = normalize(frame.light_dir.xyz);
     let v = normalize(frame.eye.xyz - in.world_pos);
@@ -660,13 +681,16 @@ fn fs_main_tex(in: FIn) -> @location(0) vec4<f32> {
     let nvar = length(dpdx(n)) + length(dpdy(n));
     let rough_aa = clamp(rough + nvar * 0.8, 0.0, 1.0);
     let spec_power = 8.0 + 120.0 * (1.0 - rough_aa);
-    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * (1.0 - rough_aa);
+    let spec = pow(max(dot(n, h), 0.0), spec_power) * clamp(m.metallic, 0.0, 1.0) * mr.b * (1.0 - rough_aa);
     let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
     let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);
-    let emis = m.emissive * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
+    let emis_s = sample_map_or_white(ex.z, in.uv, dx, dy);
+    let emis = m.emissive * vec4<f32>(emis_s.rgb, 1.0) * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
-    let lit = fxr.base * (ambient + (1.0 - ambient) * ndl)
+    // occ - 1 is exactly 0 when unmapped, so this adds exactly nothing.
+    let indirect = ambient + (1.0 - ambient) * ndl + ambient * (occ - 1.0);
+    let lit = fxr.base * indirect
         + fxr.glow + vec3<f32>(spec * 0.25);
     return vec4<f32>(lit, 1.0);
 }
@@ -680,16 +704,22 @@ fn fs_gbuffer_tex(in: FIn) -> GOut {
     let nl = length(in.normal);
     if (nl > 0.0) { n = in.normal / nl; }
     if (!in.front) { n = -n; }
-    let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0));
+    // Deferred: metallicRoughness per pixel (g0.z, g1.a). Occlusion has no
+    // G-buffer channel: the frame is refused upstream (gpu_models_have_occlusion).
+    let ex = material_row(in.mat_ix, 1u);
+    let mr = sample_map_or_white(ex.x, in.uv, dx, dy);
+    let metal = clamp(m.metallic, 0.0, 1.0) * mr.b;
+    let emis_map = sample_map_or_white(ex.z, in.uv, dx, dy);
+    let nm = apply_normal_map(n, in.tangent, in.tangent_w, in.mat_ix, in.uv, dx, dy, clamp(m.roughness, 0.0, 1.0) * mr.g);
     n = nm.n;
     let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
     let base = m.base_color * in.tint * vec4<f32>(tex, 1.0);
-    let emis = m.emissive * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
+    let emis = m.emissive * vec4<f32>(emis_map.rgb, 1.0) * in.tint * select(1.0, frame.params.w, frame.params.w > 0.0);
     let glow = skin_glow_emissive(emis.rgb, m.flags, m.pad, in.world_pos, frame.params.z);
     let fxr = apply_instance_fx(base.rgb, glow, in.world_pos, in.fx0, in.fx1, in.fx2, frame.params.z);
     var out: GOut;
     out.g0 = gbuf_pack(n, nm.rough, (m.flags & 8u) != 0u, nm.mapped);
-    out.g1 = vec4<f32>(fxr.base, clamp(m.metallic, 0.0, 1.0));
+    out.g1 = vec4<f32>(fxr.base, metal);
     out.g2 = vec4<f32>(fxr.glow, 0.0);
     return out;
 }

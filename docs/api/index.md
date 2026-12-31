@@ -35,7 +35,7 @@ dependencies, capabilities and test counts.
 | `sang_mcp` (`mcp/`) | [mcp.md](mcp.md) | Separate stdio JSON-RPC server: modern 2026-07-28 discovery, legacy 2025-11-25 initialize, rooted scene read/check, stateless proposals and explicit confirmed atomic apply |
 | `sang.move.controller` | [move-controller.md](move-controller.md) | Deterministic capsule controller: move-and-slide, gravity, jump, slopes, step-up, surfaces, air control, state hashes and adapter boundary |
 | `sang.film` | [film.md](film.md) | Generic filming and demo capture: capture plan, 5-digit frame numbering, `film.json` manifest, offline 48 kHz stereo `audio.wav`, game-agnostic FilmSession |
-| `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform and normal-aware surface lighting |
+| `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform, normal-aware surface lighting and glTF PBR maps (metallicRoughness, occlusion, emissive) |
 | `sang_physics` | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping and contact events |
 | `sang.collision`, `sang.anim.ik`, `sang.physics.visual` | [physics.md](physics.md) | Unified static geometry world, 3D queries, limb IK and body/weapon contact, visual debris and corpses |
 | `sang_physics.queries` | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World` with layer/mask/sensor filters |

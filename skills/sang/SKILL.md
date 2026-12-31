@@ -276,7 +276,7 @@ let id = sang.render.gpu_upload_static_model(bound)
 
 Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
-Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader.
+Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps.
 
 ## Rigged multi-mesh scene
 
@@ -530,6 +530,18 @@ sang.render.gpu_set_textures_enabled(true)                 // default false
 ### Uploading every material texture in one call
 
 Use `sang.render.glb_upload_material_textures(file)` (needs GpuHost): it resolves and uploads every texture referenced by the GLB materials — baseColorTexture in sRGB, normalTexture as linear data via gpu_upload_normal_texture — and returns GPU ids indexed by glTF texture index, ready for gpu_model_bind_textures. A glTF texture used as both color and normal is refused (ConflictingTextureRoles); the same image under two texture indices is allowed. The viewer --textures path and examples/crowd use this call.
+
+### PBR maps (metallicRoughness, occlusion, emissive)
+
+- The textured loaders parse `metallicRoughnessTexture` (G roughness, B metal),
+  `occlusionTexture` (R, `strength` in [0, 1]) and `emissiveTexture` (sRGB,
+  times `emissiveFactor`). `glb_upload_material_textures` uploads them with
+  their roles: data for the first two (one texture may serve both), colour for
+  emissive; a role clash is `ConflictingTextureRoles`.
+- `GpuModel.occlusion` tells the deferred path that occlusion is present: the
+  frame is then refused with `GPU_ERR_TEX_OCCLUSION`; the forward textured path
+  applies occlusion to the ambient term only.
+- Full page and limits: `docs/api/normal-maps.md` (PBR section).
 
 ## Normal map tangents
 
