@@ -871,11 +871,16 @@ for the complete executable walkthrough.
 ## Tests
 
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
-pull requests to `main` on Linux and Windows. They exercise simulation,
-scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
-or on the `windows` branch) runs the two MCP symlink tests against a fixture
-made by PowerShell. GPU captures and packaging remain separate.
+pull requests to `main`, on Linux and Windows, from a clean clone. They run
+`blood check`, a lint of the contract packages, and the tests of simulation,
+scenes, standalone physics (including the pinned 10 000-step checksum), proofs,
+CLI, MCP, the headless editor and the examples. They need no GPU and no file
+outside the repository. Street is also rendered headless on a software driver
+(lavapipe on Linux, WARP on Windows). [docs/CI.md](docs/CI.md) lists every
+workspace package and whether CI tests it or excludes it, with the reason.
+The Windows workflow (`windows.yml`, manual or on the `windows` branch) runs
+the two MCP symlink tests against a fixture made by PowerShell. GPU captures on
+published hardware and benchmarks are separate: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```sh
 ./scripts/blood test --release sang
@@ -894,11 +899,13 @@ packages have their own tests (`./scripts/blood test --release street`,
   at 2560x1440 fullscreen. The new studio shell and splitter drags are
   currently verified headless at 1280x720 and 2560x1440, not yet in a real
   window.
-- **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
-  the street example are built and run on Windows by CI, on a dedicated branch.
-  CI has no GPU, sound card or gamepad: rendering is checked with a
-  software rasterizer, and speed, sound and gamepads on real Windows hardware
-  are not measured yet.
+- **Windows x64**: Direct3D 12, WASAPI, XInput. The portable tests, the CLI,
+  MCP and the viewer and street example are built and run on Windows by CI on
+  every pull request to `main` and on the `windows` branch. CI has no GPU, sound
+  card or gamepad: rendering is checked with a software rasterizer (WARP), and
+  speed, sound and gamepads on real Windows hardware are not measured yet.
+- **Linux CI**: Ubuntu 24.04 without GPU; rendering is checked with the lavapipe
+  software driver.
 - **macOS**: no port yet.
 
 ## Status and limits
