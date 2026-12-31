@@ -307,6 +307,20 @@ def check_png(path, width, height):
     return len(data)
 
 
+def check_not_blank(path):
+    """A frame with no drawn content inflates to a few distinct bytes (4 for a flat
+    colour, 250+ for Street). A GPU that reports success without drawing fails here."""
+    data = Path(path).read_bytes()
+    raw, pos = b"", 8
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        if data[pos + 4:pos + 8] == b"IDAT":
+            raw += data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+    distinct = len(set(zlib.decompress(raw)))
+    check(distinct >= 32, "%s looks blank (%d distinct bytes): the GPU reported success without drawing" % (path, distinct))
+
+
 def run_preview(sang, export_dir, preview_dir, candidate_text, mode):
     """Render the original and the candidate; return a status line. NOT RUN is never a pass."""
     before = tree_digest(export_dir)
@@ -327,6 +341,8 @@ def run_preview(sang, export_dir, preview_dir, candidate_text, mode):
     check(ok, "render of the candidate failed: %s" % reason)
     size_o = check_png(orig_png, *RENDER_SIZE)
     size_c = check_png(cand_png, *RENDER_SIZE)
+    check_not_blank(orig_png)
+    check_not_blank(cand_png)
     check(tree_digest(export_dir) == before, "rendering changed the original export")
     differs = orig_png.read_bytes() != cand_png.read_bytes()
     check(differs, "candidate renders identically: the proposed move is not visible in the default camera")
