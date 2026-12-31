@@ -153,6 +153,16 @@ priv fn nav_seg_box_d2(ax: f32, az: f32, bx: f32, bz: f32, box: sang.collision.C
     m
 }
 
+/// Distance from a point to a shape (negative inside a circle is not
+/// possible here: the result is never below 0 for a box, and may be below 0
+/// only inside a circle, which the grid never tests as open).
+priv fn nav_point_shape_dist(shape: sang.collision.CollisionShape, px: f32, pz: f32) -> f32 {
+    match shape {
+        .Circle { circle } => std.f32.sqrt(nav_seg_point_d2(circle.x, circle.z, px, pz, px, pz)) - circle.radius,
+        .Box { box } => std.f32.sqrt(nav_seg_box_d2(px, pz, px, pz, box)),
+    }
+}
+
 /// True when the segment comes within limit of the shape. A point is a
 /// segment with equal ends.
 priv fn nav_shape_within(shape: sang.collision.CollisionShape, ax: f32, az: f32, bx: f32, bz: f32, limit: f32) -> bool {
@@ -161,13 +171,26 @@ priv fn nav_shape_within(shape: sang.collision.CollisionShape, ax: f32, az: f32,
             let lim = limit + circle.radius
             nav_seg_point_d2(circle.x, circle.z, ax, az, bx, bz) < lim * lim
         },
-        .Box { box } => nav_seg_box_d2(ax, az, bx, bz, box) < limit * limit,
+        .Box { box } => {
+            // Cheap reject: the segment's bounding box misses the box grown by limit.
+            let lo_x = if ax < bx { ax } else { bx }
+            let hi_x = if ax < bx { bx } else { ax }
+            let lo_z = if az < bz { az } else { bz }
+            let hi_z = if az < bz { bz } else { az }
+            let bx0 = if box.min_x < box.max_x { box.min_x } else { box.max_x }
+            let bx1 = if box.min_x < box.max_x { box.max_x } else { box.min_x }
+            let bz0 = if box.min_z < box.max_z { box.min_z } else { box.max_z }
+            let bz1 = if box.min_z < box.max_z { box.max_z } else { box.min_z }
+            if hi_x < bx0 - limit || lo_x > bx1 + limit || hi_z < bz0 - limit || lo_z > bz1 + limit { return false }
+            nav_seg_box_d2(ax, az, bx, bz, box) < limit * limit
+        },
     }
 }
 
 /// True when a circle of the grid radius can follow the segment from a to b:
 /// it never comes within the radius of a collider and stays inside the
-/// bounds. Samples every quarter cell look at the 3x3 cells around them; a
+/// bounds. Samples every cell look at the 3x3 cells around them (a sample
+/// is at most half a cell from any point of the segment); a
 /// cell lists the shapes within half a diagonal plus the radius of its center,
 /// so every shape that can touch the segment is tested.
 priv fn nav_segment_clear(g: NavGrid, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
@@ -179,7 +202,7 @@ priv fn nav_segment_clear(g: NavGrid, ax: f32, az: f32, bx: f32, bz: f32) -> boo
     let dx = bx - ax
     let dz = bz - az
     let len = std.f32.sqrt(dx * dx + dz * dz)
-    let n = (len / (g.cell * 0.25f32)).to_u64() + 1u64
+    let n = (len / g.cell).to_u64() + 1u64
     let w = g.w.to_i64()
     let h = g.h.to_i64()
     let i = 0u64
@@ -246,6 +269,22 @@ pub fn navgrid_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: 
     let edge_ok: Vec<bool> = []
     for _ in 0..(w * h * 8u64) { edge_ok.push(false) }
     let g = NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked, shapes: shapes, bounded: world.has_bounds, bounds: world.bounds, near_start: near_start, near_ids: near_ids, edge_ok: edge_ok }
+    // Clearance of each cell center: distance to the nearest shape, capped
+    // above half a diagonal plus the radius when no shape is that close.
+    let clear: Vec<f32> = []
+    let cap = half + radius + 0.001f32
+    for ci in 0..(w * h) {
+        let x = origin_x + ((ci % w).to_f32() + 0.5f32) * c
+        let z = origin_z + ((ci / w).to_f32() + 0.5f32) * c
+        let best = cap
+        let j = g.near_start[ci]
+        while j < g.near_start[ci + 1u64] {
+            let d = nav_point_shape_dist(g.shapes[g.near_ids[j]], x, z)
+            if d < best { best = d }
+            j += 1u64
+        }
+        clear.push(best)
+    }
     let wi = w.to_i64()
     let hi = h.to_i64()
     for ci in 0..(w * h) {
@@ -261,7 +300,18 @@ pub fn navgrid_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: 
             let ni = (nz * wi + nx).to_u64()
             if g.blocked[ni] { continue }
             let b = navgrid_center(g, ni)
-            if nav_segment_clear(g, a.0, a.1, b.0, b.1) { g.edge_ok[ci * 8u64 + k] = true }
+            // Fast accept: every point of the edge lies within half its length
+            // of one end, so it keeps the radius when both ends keep radius +
+            // half the length from every shape (and both ends are in bounds).
+            let len = if d.0 != 0i64 && d.1 != 0i64 { c * NAV_SQRT2 } else { c }
+            let need = radius + len * 0.5f32
+            let ok = clear[ci] >= need && clear[ni] >= need
+            if ok && g.bounded {
+                ok = sang.collision.aabb_contains_circle(g.bounds, sang.collision.collision_circle(a.0, a.1, radius))
+                    && sang.collision.aabb_contains_circle(g.bounds, sang.collision.collision_circle(b.0, b.1, radius))
+            }
+            if !ok { ok = nav_segment_clear(g, a.0, a.1, b.0, b.1) }
+            if ok { g.edge_ok[ci * 8u64 + k] = true }
         }
     }
     g
