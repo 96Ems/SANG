@@ -34,16 +34,26 @@
 /// Not measured here: jumping variants and render budgets.
 namespace proofs
 
-/// Traversal budget per district, in ticks.
-const DISTRICT_BUDGET_TICKS: u64 = 600u64
-/// Gate: rejected seeds allowed per thousand. 0 means every seed must pass.
+/// Traversal budget of a district: the ideal ticks of its route (one cell is 4 m,
+/// the bot walks at DISTRICT_SPEED, one tick is FIXED_DT) times a margin, see
+/// pf_budget_ticks. DISTRICT_TICK_CAP bounds the histograms.
+const DISTRICT_TICK_CAP: u64 = 8000u64
+const DISTRICT_TICK_MARGIN_PERMILLE: u64 = 2000u64
+const DISTRICT_TICKS_PER_CELL: u64 = 40u64
+const DISTRICT_RATIO_CAP: u64 = 4000u64
 const DISTRICT_MAX_REJECT_PERMILLE: u64 = 0u64
-/// Gate: distinct plans required, by batch size (see the header).
 const DISTRICT_FULL_PLAN_FROM: u64 = 600u64
 const DISTRICT_FULL_NETWORKS: u64 = 500u64
 const DISTRICT_JUDGED_FROM: u64 = 10u64
 const DISTRICT_SMALL_NETWORKS: u64 = 2u64
-
+const DISTRICT_ROUTE_DISTINCT_PERMILLE: u64 = 300u64
+const DISTRICT_ROUTE_MAX_PERMILLE: u64 = 30u64
+const DISTRICT_LOOPS_PERMILLE: u64 = 300u64
+const DISTRICT_TURNS_P50: u64 = 3u64
+const DISTRICT_LENGTH_P50: u64 = 8u64
+const DISTRICT_OPEN_MAX_PERMILLE: u64 = 950u64
+const DISTRICT_GOAL_EXIT_MAX_PERMILLE: u64 = 300u64
+const DISTRICT_DECOR_DISTINCT_PERMILLE: u64 = 950u64
 /// Why one seed was not accepted, from the first failing check.
 @derive(Copy)
 enum DistrictOutcome {
@@ -93,6 +103,17 @@ struct DistrictCauses {
     tick_budget: u64
 }
 
+/// One check of the gate: its measured value, its limit, and whether it is
+/// judged at this batch size (an unjudged check always passes).
+struct DistrictCheck {
+    name: str
+    value: u64
+    limit: u64
+    is_max: bool
+    judged: bool
+    pass: bool
+}
+
 /// Result of a batch of seeds.
 struct DistrictReport {
     first: u64
@@ -104,14 +125,24 @@ struct DistrictReport {
     plans: Vec<u64>
     plan_counts: Vec<u64>
     tick_hist: Vec<u64>
+    ratio_hist: Vec<u64>
     ticks_max: u64
-    plans_floor: Option<u64>
-    gate_ok: bool
-    routes_all: Vec<u64>
-    decor_all: Vec<u64>
+    ratio_max: u64
+    routes_distinct: u64
+    routes_max: u64
+    top_seed: u64
+    top_goal: u64
+    len_hist: Vec<u64>
+    turns_hist: Vec<u64>
+    alt_count: u64
+    goal_exit_count: u64
+    open_max: u64
+    open_cell: u64
+    decor_distinct: u64
     decor_variant_seeds: u64
+    checks: Vec<DistrictCheck>
+    gate_ok: bool
 }
-
 /// The generator under test: the production district of a seed (variant 0).
 fn pf_gen_real(seed: u64) -> sang.env.procgen.WorldDistrict {
     sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
@@ -202,6 +233,7 @@ fn pf_layout_hash(g: sang.env.procgen.ProcGrid) -> u64 {
 /// is the district's own target intersection.
 fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictRun {
     let district = build(seed)
+    let budget = pf_budget_ticks(pf_ideal_ticks(district))
     let log = sang.proofs.replay_new(seed)
     let plan = pf_layout_hash(district.grid)
     if district.goal == sang.env.procgen.WORLD_NONE {
@@ -230,7 +262,7 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) 
     }
     let x = start.x
     let z = start.z
-    for _ in 0u64..DISTRICT_BUDGET_TICKS {
+    for _ in 0u64..budget {
         let (nx, nz, step) = sang.proofs.walk_bot_advance(mut bot, world, x, z, 6.0f32)
         x = nx
         z = nz
@@ -262,6 +294,79 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) 
 
 /// Plays seeds first .. first + count - 1 and gathers the gate figures. A
 /// rejected seed never stops the batch.
+/// What a district looks like on the map, from its grid and goal alone (no bot).
+struct DistrictShape {
+    route_hash: u64
+    route_cells: u64
+    turns: u64
+    alt: bool
+    goal_exit: bool
+    decor: u64
+}
+
+/// Number of direction changes along a route of cells.
+fn pf_turns(route: Vec<u64>) -> u64 {
+    let turns = 0u64
+    let i = 2u64
+    while i < route.len() {
+        let a = route[i - 1u64].to_i64() - route[i - 2u64].to_i64()
+        let b = route[i].to_i64() - route[i - 1u64].to_i64()
+        if a != b { turns += 1u64 }
+        i += 1u64
+    }
+    turns
+}
+
+/// The shape of a district: route, turns, second route, goal on an exit, decor.
+fn pf_shape(d: sang.env.procgen.WorldDistrict) -> DistrictShape {
+    let route: Vec<u64> = []
+    let alt = false
+    let goal_exit = false
+    if d.goal != sang.env.procgen.WORLD_NONE {
+        route = sang.env.procgen.world_route(d.grid, sang.env.procgen.WORLD_EXIT_WEST, d.goal)
+        alt = sang.env.procgen.world_has_detour(d)
+        goal_exit = sang.env.procgen.world_is_exit(d.goal)
+    }
+    let n = route.len()
+    let turns = pf_turns(route)
+    DistrictShape {
+        route_hash: pf_route_hash(d),
+        route_cells: n,
+        turns: turns,
+        alt: alt,
+        goal_exit: goal_exit,
+        decor: pf_decor_hash(d),
+    }
+}
+
+/// Ideal ticks of the route of a district: its cells times DISTRICT_TICKS_PER_CELL.
+fn pf_ideal_ticks(d: sang.env.procgen.WorldDistrict) -> u64 {
+    if d.goal == sang.env.procgen.WORLD_NONE { return 0u64 }
+    let route = sang.env.procgen.world_route(d.grid, sang.env.procgen.WORLD_EXIT_WEST, d.goal)
+    if route.len() < 2u64 { return 0u64 }
+    (route.len() - 1u64) * DISTRICT_TICKS_PER_CELL
+}
+
+/// Traversal budget of a district: its ideal ticks times the margin, capped.
+fn pf_budget_ticks(ideal: u64) -> u64 {
+    let b = (ideal * DISTRICT_TICK_MARGIN_PERMILLE + 999u64) / 1000u64
+    if b > DISTRICT_TICK_CAP { DISTRICT_TICK_CAP } else { b }
+}
+
+/// Whether c is an exit or the cell just inside one (its immediate access).
+fn pf_edge_access(c: u64) -> bool {
+    sang.env.procgen.world_is_exit(c) || c == 37u64 || c == 43u64 || c == 13u64 || c == 67u64
+}
+
+/// A check with its verdict: at or under the limit (is_max) or at or over it.
+fn pf_check(move name: str, value: u64, limit: u64, is_max: bool, judged: bool) -> DistrictCheck {
+    let ok = if is_max { value <= limit } else { value >= limit }
+    DistrictCheck { name: name, value: value, limit: limit, is_max: is_max, judged: judged, pass: !judged || ok }
+}
+
+/// Plays seeds first .. first + count - 1 and gathers the gate figures. A
+/// rejected seed never stops the batch. The shape figures (routes, turns, loops,
+/// open cells, goal) are measured on every seed; the bot figures on the accepted.
 fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictReport {
     let accepted = 0u64
     let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, no_target: 0u64, goal_missed: 0u64, replay: 0u64, tick_budget: 0u64 }
@@ -269,13 +374,50 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
     let reject_causes: Vec<DistrictCause> = []
     let plans: Vec<u64> = []
     let plan_counts: Vec<u64> = []
-    let tick_hist = Vec.filled(DISTRICT_BUDGET_TICKS + 1u64, 0u64)
+    let tick_hist = Vec.filled(DISTRICT_TICK_CAP + 1u64, 0u64)
+    let ratio_hist = Vec.filled(DISTRICT_RATIO_CAP + 1u64, 0u64)
     let ticks_max = 0u64
+    let ratio_max = 0u64
     let routes_all: Vec<u64> = []
+    let len_hist = Vec.filled(82u64, 0u64)
+    let turns_hist = Vec.filled(82u64, 0u64)
+    let alt_count = 0u64
+    let goal_exit_count = 0u64
+    let open_counts = Vec.filled(81u64, 0u64)
     let decor_all: Vec<u64> = []
     let decor_variant_seeds = 0u64
     for k in 0u64..count {
         let seed = first + k
+        let dd = build(seed)
+        let sh = pf_shape(dd)
+        for c in 0u64..81u64 {
+            if dd.grid.open[c] { open_counts[c] = open_counts[c] + 1u64 }
+        }
+        routes_all.push(sh.route_hash)
+        let plan = pf_layout_hash(dd.grid)
+        let slot = plans.len()
+        let j = 0u64
+        while j < plans.len() {
+            if plans[j] == plan {
+                slot = j
+                break
+            }
+            j += 1u64
+        }
+        if slot == plans.len() {
+            plans.push(plan)
+            plan_counts.push(1u64)
+        } else {
+            plan_counts[slot] = plan_counts[slot] + 1u64
+        }
+        decor_all.push(sh.decor)
+        let decor1 = pf_decor_hash(sang.env.procgen.world_district(seed, 0i64, 0i64, 1u64))
+        let decor2 = pf_decor_hash(sang.env.procgen.world_district(seed, 0i64, 0i64, 2u64))
+        if sh.decor != decor1 && sh.decor != decor2 && decor1 != decor2 { decor_variant_seeds += 1u64 }
+        len_hist[sh.route_cells] = len_hist[sh.route_cells] + 1u64
+        turns_hist[sh.turns] = turns_hist[sh.turns] + 1u64
+        if sh.alt { alt_count += 1u64 }
+        if sh.goal_exit { goal_exit_count += 1u64 }
         let run = pf_district_run(seed, build)
         match pf_outcome_cause(run.outcome) {
             .Some(cause) => {
@@ -294,39 +436,65 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
             },
             .None => {
                 accepted += 1u64
-                let slot = plans.len()
-                let j = 0u64
-                while j < plans.len() {
-                    if plans[j] == run.plan {
-                        slot = j
-                        break
-                    }
-                    j += 1u64
-                }
-                if slot == plans.len() {
-                    plans.push(run.plan)
-                    plan_counts.push(1u64)
-                } else {
-                    plan_counts[slot] = plan_counts[slot] + 1u64
-                }
                 let t = run.log.inputs.len()
                 tick_hist[t] = tick_hist[t] + 1u64
                 if t > ticks_max { ticks_max = t }
-                let dd = build(seed)
-                routes_all.push(pf_route_hash(dd))
-                let decor0 = pf_decor_hash(dd)
-                let decor1 = pf_decor_hash(sang.env.procgen.world_district(seed, 0i64, 0i64, 1u64))
-                let decor2 = pf_decor_hash(sang.env.procgen.world_district(seed, 0i64, 0i64, 2u64))
-                decor_all.push(decor0)
-                if decor0 != decor1 && decor0 != decor2 && decor1 != decor2 { decor_variant_seeds += 1u64 }
+                let ideal = pf_ideal_ticks(dd)
+                if ideal > 0u64 {
+                    let ratio = t * 1000u64 / ideal
+                    let rc = if ratio > DISTRICT_RATIO_CAP { DISTRICT_RATIO_CAP } else { ratio }
+                    ratio_hist[rc] = ratio_hist[rc] + 1u64
+                    if ratio > ratio_max { ratio_max = ratio }
+                }
             },
         }
     }
-    let rate_ok = (count - accepted) * 1000u64 <= DISTRICT_MAX_REJECT_PERMILLE * count
+    let routes_distinct = pf_distinct(routes_all.clone())
+    let routes_max = pf_max_count(routes_all.clone())
+    let top_seed = first
+    let top_goal = sang.env.procgen.WORLD_NONE
+    for k in 0u64..count {
+        let h = routes_all[k]
+        let same = 0u64
+        for m in 0u64..count {
+            if routes_all[m] == h { same += 1u64 }
+        }
+        if same == routes_max && top_goal == sang.env.procgen.WORLD_NONE {
+            top_seed = first + k
+            top_goal = build(first + k).goal
+        }
+    }
+    let decor_distinct = pf_distinct(decor_all.clone())
+    let open_max = 0u64
+    let open_cell = sang.env.procgen.WORLD_NONE
+    for c in 0u64..81u64 {
+        if !pf_edge_access(c) {
+            let p = open_counts[c] * 1000u64 / count
+            if p > open_max {
+                open_max = p
+                open_cell = c
+            }
+        }
+    }
+    let rejected = reject_seeds.len()
     let judged = count >= DISTRICT_JUDGED_FROM
-    let floor = if count >= DISTRICT_FULL_PLAN_FROM { DISTRICT_FULL_NETWORKS } else { DISTRICT_SMALL_NETWORKS }
-    let plans_ok = !judged || plans.len() >= floor
-    let plans_floor: Option<u64> = if judged { .Some(floor) } else { .None }
+    let shape_judged = count >= DISTRICT_FULL_PLAN_FROM
+    let floor = if shape_judged { DISTRICT_FULL_NETWORKS } else { DISTRICT_SMALL_NETWORKS }
+    let checks: Vec<DistrictCheck> = []
+    checks.push(pf_check("reject_permille", rejected * 1000u64 / count, DISTRICT_MAX_REJECT_PERMILLE, true, judged))
+    checks.push(pf_check("street_networks", plans.len(), floor, false, judged))
+    checks.push(pf_check("routes_distinct_permille", routes_distinct * 1000u64 / count, DISTRICT_ROUTE_DISTINCT_PERMILLE, false, shape_judged))
+    checks.push(pf_check("routes_max_permille", routes_max * 1000u64 / count, DISTRICT_ROUTE_MAX_PERMILLE, true, shape_judged))
+    checks.push(pf_check("loops_permille", alt_count * 1000u64 / count, DISTRICT_LOOPS_PERMILLE, false, shape_judged))
+    checks.push(pf_check("turns_p50", pf_percentile(turns_hist.clone(), count, 50u64), DISTRICT_TURNS_P50, false, shape_judged))
+    checks.push(pf_check("length_cells_p50", pf_percentile(len_hist.clone(), count, 50u64), DISTRICT_LENGTH_P50, false, shape_judged))
+    checks.push(pf_check("open_max_permille", open_max, DISTRICT_OPEN_MAX_PERMILLE, true, shape_judged))
+    checks.push(pf_check("goal_exit_permille", goal_exit_count * 1000u64 / count, DISTRICT_GOAL_EXIT_MAX_PERMILLE, true, shape_judged))
+    checks.push(pf_check("decor_distinct_permille", decor_distinct * 1000u64 / count, DISTRICT_DECOR_DISTINCT_PERMILLE, false, shape_judged))
+    let gate_ok = true
+    for c in checks {
+        if !c.pass { gate_ok = false }
+    }
     DistrictReport {
         first: first,
         count: count,
@@ -337,15 +505,25 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
         plans: plans,
         plan_counts: plan_counts,
         tick_hist: tick_hist,
+        ratio_hist: ratio_hist,
         ticks_max: ticks_max,
-        plans_floor: plans_floor,
-        gate_ok: rate_ok && plans_ok,
-        routes_all: routes_all,
-        decor_all: decor_all,
+        ratio_max: ratio_max,
+        routes_distinct: routes_distinct,
+        routes_max: routes_max,
+        top_seed: top_seed,
+        top_goal: top_goal,
+        len_hist: len_hist,
+        turns_hist: turns_hist,
+        alt_count: alt_count,
+        goal_exit_count: goal_exit_count,
+        open_max: open_max,
+        open_cell: open_cell,
+        decor_distinct: decor_distinct,
         decor_variant_seeds: decor_variant_seeds,
+        checks: checks,
+        gate_ok: gate_ok,
     }
 }
-
 /// The tick count at the given percentile (nearest rank) of the accepted runs.
 fn pf_percentile(hist: Vec<u64>, accepted: u64, pct: u64) -> u64 {
     if accepted == 0u64 { return 0u64 }
@@ -360,11 +538,11 @@ fn pf_percentile(hist: Vec<u64>, accepted: u64, pct: u64) -> u64 {
     0u64
 }
 
-/// The stable JSON report (schema_version 1) of a batch.
+/// The stable JSON report (schema_version 2) of a batch.
 fn pf_districts_json(r: DistrictReport) -> str {
     let rejected = r.reject_seeds.len()
     let permille = if r.count == 0u64 { 0u64 } else { rejected * 1000u64 / r.count }
-    let out: str = "{\"schema_version\": 1, \"first_seed\": "
+    let out: str = "{\"schema_version\": 2, \"first_seed\": "
     out.push(pf_json_quote(std.text.show(r.first)))
     out.push(", \"count\": ")
     out.push(std.text.show(r.count))
@@ -399,29 +577,31 @@ fn pf_districts_json(r: DistrictReport) -> str {
         if c > max_c { max_c = c }
         j += 1u64
     }
-    out.push(", \"street_networks\": {\"distinct\": ${distinct}, \"min_count\": ${min_c}, \"max_count\": ${max_c}, \"by_plan\": [")
-    j = 0u64
-    while j < distinct {
-        if j > 0u64 { out.push(", ") }
-        out.push("{\"plan\": \"${r.plans[j]}\", \"count\": ${r.plan_counts[j]}}")
-        j += 1u64
-    }
-    out.push("]}")
-    out.push(", \"routes\": {\"distinct\": ${pf_distinct(r.routes_all.clone())}, \"max_count\": ${pf_max_count(r.routes_all.clone())}}")
-    out.push(", \"decor\": {\"distinct\": ${pf_distinct(r.decor_all.clone())}, \"seeds_with_three_distinct_variants\": ${r.decor_variant_seeds}}")
-    let p50 = pf_percentile(r.tick_hist, r.accepted, 50u64)
-    let p95 = pf_percentile(r.tick_hist, r.accepted, 95u64)
-    out.push(", \"ticks\": {\"p50\": ${p50}, \"p95\": ${p95}, \"max\": ${r.ticks_max}, \"budget\": ${DISTRICT_BUDGET_TICKS}}")
+    out.push(", \"street_networks\": {\"distinct\": ${distinct}, \"min_count\": ${min_c}, \"max_count\": ${max_c}}")
+    let rc = r.count
+    out.push(", \"routes\": {\"distinct\": ${r.routes_distinct}, \"distinct_permille\": ${r.routes_distinct * 1000u64 / rc}, \"max_count\": ${r.routes_max}, \"max_permille\": ${r.routes_max * 1000u64 / rc}, \"top_seed\": \"${r.top_seed}\", \"top_goal\": ${r.top_goal}")
+    out.push(", \"length_cells\": {\"p50\": ${pf_percentile(r.len_hist.clone(), rc, 50u64)}, \"p95\": ${pf_percentile(r.len_hist.clone(), rc, 95u64)}}")
+    out.push(", \"turns\": {\"p50\": ${pf_percentile(r.turns_hist.clone(), rc, 50u64)}, \"p95\": ${pf_percentile(r.turns_hist.clone(), rc, 95u64)}}")
+    out.push(", \"loops_permille\": ${r.alt_count * 1000u64 / rc}, \"goal_exit_permille\": ${r.goal_exit_count * 1000u64 / rc}}")
+    out.push(", \"decor\": {\"distinct\": ${r.decor_distinct}, \"seeds_with_three_distinct_variants\": ${r.decor_variant_seeds}}")
+    out.push(", \"open_cells\": {\"max_permille\": ${r.open_max}, \"cell\": ${r.open_cell}}")
+    let p50 = pf_percentile(r.tick_hist.clone(), r.accepted, 50u64)
+    let p95 = pf_percentile(r.tick_hist.clone(), r.accepted, 95u64)
+    out.push(", \"ticks\": {\"p50\": ${p50}, \"p95\": ${p95}, \"max\": ${r.ticks_max}, \"ratio_permille\": {\"p50\": ${pf_percentile(r.ratio_hist.clone(), r.accepted, 50u64)}, \"p95\": ${pf_percentile(r.ratio_hist.clone(), r.accepted, 95u64)}, \"max\": ${r.ratio_max}}, \"margin_permille\": ${DISTRICT_TICK_MARGIN_PERMILLE}, \"ticks_per_cell\": ${DISTRICT_TICKS_PER_CELL}}")
     out.push(", \"not_measured\": [\"jump_variants\", \"render_budgets\"]")
-    let floor_s: str = match r.plans_floor {
-        .None => "null",
-        .Some(f) => std.text.show(f),
+    out.push(", \"gate\": {\"pass\": ${r.gate_ok}, \"checks\": [")
+    let k = 0u64
+    for c in r.checks {
+        if k > 0u64 { out.push(", ") }
+        let judged: str = if c.judged { "true" } else { "false" }
+        let pass: str = if c.pass { "true" } else { "false" }
+        let rel: str = if c.is_max { "max" } else { "min" }
+        out.push("{\"name\": \"${c.name}\", \"rule\": \"${rel}\", \"value\": ${c.value}, \"limit\": ${c.limit}, \"judged\": ${judged}, \"pass\": ${pass}}")
+        k += 1u64
     }
-    let pass: str = if r.gate_ok { "true" } else { "false" }
-    out.push(", \"gate\": {\"max_reject_permille\": ${DISTRICT_MAX_REJECT_PERMILLE}, \"min_street_networks\": ${floor_s}, \"pass\": ${pass}}}\n")
+    out.push("]}}\n")
     out
 }
-
 /// Whether seeds first .. first + count - 1 all fit in a u64 (count >= 1).
 fn pf_seed_range_fits(first: u64, count: u64) -> bool {
     count == 0u64 || count - 1u64 <= 0xFFFF_FFFF_FFFF_FFFFu64 - first
