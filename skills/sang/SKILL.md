@@ -623,7 +623,8 @@ dep `math`, no FFI/GPU/UI). Consumers add
 - `sang/env/procgen/procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `sang.assets.gltf.GlbStaticScene`), street grid queries.
 - `sang/env/procgen/procgen_world.blood`: one district (`world_district(seed, dx, dz, variant)`):
-  a street tree grown from the mid-edge cross, accessible yards, a goal far from the start,
+  streets joining four fixed exits through generated arteries (loops, dead ends), accessible
+  yards, a goal far from the start,
   lots, buildings, interiors and props. The variant changes only the decor. Each element has
   a stable id (`world_id`). `world_boxes` gives the solid boxes for collision;
   `world_apply_retouches` reapplies a layer of hand changes keyed by id. Traps: positions

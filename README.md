@@ -516,11 +516,13 @@ are real memory costs.
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
-- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
-  districts with the same bot, keeps going after a rejection, and reports the
-  typed cause and reproduction command of each one, the distinct plans and the
-  tick percentiles. It fails on a high reject rate or too few distinct street networks (500 from 600 seeds). Routes and decor are reported apart. It does not
-  measure jumping variants or render budgets.
+- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded districts with
+  the same bot, keeps going after a rejection, reports the typed cause and reproduction command of
+  each one, and judges the player-facing figures (distinct street networks and routes, route share,
+  turns, length, detours, open cells, goal on an exit, decor). Its checks are listed under
+  `gate.checks` in the JSON. The gate is not green yet: with the walk bot, 36 to 54 seeds per 1000
+  stop at block corners. `proofs --district-map <seed>` prints the map, the bot status and its
+  positions. It does not measure jumping variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):

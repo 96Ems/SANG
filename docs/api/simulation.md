@@ -340,15 +340,24 @@ pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox>
 pub fn world_distances(g: ProcGrid, from: u64) -> Vec<u64>
 pub fn world_route(g: ProcGrid, from: u64, to: u64) -> Vec<u64>
 pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport
+pub fn world_has_detour(d: WorldDistrict) -> bool
+pub fn world_is_exit(c: u64) -> bool
+pub fn world_access(e: u64) -> u64
+pub fn world_lot_of(c: u64) -> u64
 ```
 
 - **Layout** (seed and position only): biome, the street network, the goal, lots,
-  yards and the prop of each yard. The streets grow from the mid-edge cross (row 4 and
-  column 4, always open, four exits) by random walks (dead ends, turns) and 2 x 2
-  squares. A new cell is placed only with exactly one open neighbour, so the network is a
-  tree plus squares: every open cell is reachable from the start. A yard is an open cell
-  whose only open neighbour is a street, so every yard is accessible.
-- **Goal**: a reachable street cell at least 8 steps from the start when one exists.
+  yards and the prop of each yard. Only the four mid-edge exits (`WORLD_EXIT_WEST` 36,
+  `WORLD_EXIT_EAST` 44, `WORLD_EXIT_NORTH` 4, `WORLD_EXIT_SOUTH` 76) are fixed. Arteries join
+  them through two to four crossroads by L-shaped legs with jogs; in 60 per cent of the
+  seeds a second link joins two exits. Dead ends and 2 x 2 squares grow from the arteries.
+  A new cell is placed only with exactly one open neighbour, so every open cell is
+  reachable from the start. A yard is an open cell whose only open neighbour is a street,
+  so every yard is accessible.
+- **Goal**: a reachable street cell at least half the furthest distance from the start (and
+  at least 8 steps); an exit is the goal in about 15 per cent of the seeds.
+- **Detour** (`world_has_detour`): some cell of the route (not the start's access nor the
+  goal) can be closed while the goal stays reachable.
 - **Decor** (seed, position and variant): building heights, room counts, door sides and
   prop kinds. A variant never changes the layout.
 - **Ids**: a prop's id is a hash of (its building, kind, lot index), so it is the same in
