@@ -4,6 +4,37 @@ The crowd example (examples/crowd) doubles as a performance bench for the
 SANG GPU path. This document states the method, how to rerun it, and the
 honest limits of the numbers it produces.
 
+## Repeatable locally and portable: what is proven where
+
+Three kinds of result, kept apart on purpose:
+
+- **Portable, proven by CI on Linux and Windows.** The physics checksum: after
+  10 000 fixed steps of `sv_mixed_world()`, `World.checksum()` must equal the
+  pinned value `SV_DET_CHECKSUM = 7414689684369113900` in
+  [`sang_physics/solver_tests.blood`](../sang_physics/solver_tests.blood) (test
+  "solver: determinism — 10000 steps bit-identical, pinned value, stable under
+  unrelated changes"). The constant is unchanged. A green `contracts` job on
+  `ubuntu-24.04` and on `windows-latest` for the same commit shows that both
+  systems produce that value; the test compares bits, not rounded floats. Run
+  links: see the "Portability evidence" list below.
+- **Repeatable on one driver, not portable.** The `software-render` job renders
+  Street twice on lavapipe (Linux) and twice on WARP (Windows) and checks that
+  each pair is identical. That shows the driver repeats itself in one run. It is
+  not a GPU result and does not compare the two systems.
+- **Repeatable locally only.** Everything measured on the GTX 960 reference
+  machine: the crowd and Street benchmarks above (frame times, p50/p95, GPU
+  passes), the byte-exact PNG hashes of `scripts/reference-hashes`, and the
+  collision timing test (`collision-bench` tag). These need a GPU, a stable driver,
+  and a quiet machine. CI does not run them and they are not proof on other
+  hardware.
+
+Not measured anywhere yet: GPU frame times and captures on published hardware
+other than the reference machine, and Windows GPU speed.
+
+### Portability evidence
+
+- Linux and Windows, physics checksum and the other portable tests: <link pending>
+
 ## What is measured
 
 examples/crowd renders a staged crowd through the complete engine path:
