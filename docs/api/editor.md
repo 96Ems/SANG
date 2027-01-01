@@ -327,7 +327,7 @@ workspace availability, panel bounds/cancel/resize refit, real headless
 pointer routing on both splitters and deterministic headless capture.
 `cli/scene_notes_tests.blood` covers the
 CLI note formatting/JSON and `set-ambient` parsing.
-Batch verification on Blood 0.0.26 (full record in `docs/CHANGELOG.md`):
+Batch verification on Blood 0.0.30 (full record in `docs/CHANGELOG.md`):
 `./scripts/blood check` pass, `./scripts/blood test --release sang_editor`
 22/22 pass, `./scripts/blood lint sang_editor` exit 0, release build pass.
 The studio shell record covers inspected headless demos at 1280x720 and

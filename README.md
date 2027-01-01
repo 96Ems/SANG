@@ -380,7 +380,7 @@ env -u LD_LIBRARY_PATH ./out/tasks_probe --deterministic --json
 ./scripts/blood test --release tasks_probe --show-output
 ```
 
-Limits: callbacks cannot capture another closure in Blood 0.0.26, so per-ticket
+Limits: callbacks cannot capture another closure in Blood 0.0.30, so per-ticket
 work is written inline or calls a named helper; a `Tasks.Deterministic` test
 cannot run in `--release` (VM-fiber-only in the test runner), so the
 deterministic scheduler is checked with `tasks_probe --deterministic`; small
@@ -998,7 +998,7 @@ Known limits:
   clipped refraction, and environment-map fallback. The view is orthographic,
   one planar level is shared per frame, and disocclusion remains screen-space;
   see [the water API and limits](docs/api/water.md).
-- Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.26 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
+- Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.30 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
 - The movement controller is kinematic and capsule-only (solid boxes and one bilinear height field). Moving bodies are AABB boxes rebuilt each step by the caller, so rotated crates are approximated by their bounds; there are no trimesh obstacles, no non-vertical gravity, and a jump drops the platform's velocity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
