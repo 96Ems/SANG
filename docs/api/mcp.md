@@ -129,7 +129,7 @@ through each requested camera with the shared headless render path
 ```json
 {
   "status": "ok",
-  "directory": "<temp>/sang-preview-0123456789abcdef/scene.scene--a1b2c3d4e5f6",
+  "directory": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6",
   "width": 640,
   "height": 360,
   "cameras": [
@@ -137,9 +137,9 @@ through each requested camera with the shared headless render path
       "id": "main",
       "width": 640,
       "height": 360,
-      "before_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--a1b2c3d4e5f6/main-before.png",
-      "after_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--a1b2c3d4e5f6/main-after.png",
-      "diff_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--a1b2c3d4e5f6/main-diff.png",
+      "before_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6/main-before.png",
+      "after_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6/main-after.png",
+      "diff_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6/main-diff.png",
       "changed_pixels": 157572,
       "total_pixels": 230400,
       "changed_ratio": 0.6839,
@@ -166,11 +166,18 @@ through each requested camera with the shared headless render path
   preview never invalidates the proposal: the proposal id, candidate and
   validation are identical with or without the argument.
 - Images are paths, never base64. Files live in a per-proposal directory under
-  the system temp dir, `sang-preview-<root hash prefix>/<scene slug>--<proposal
-  id prefix>/`, written atomically; symbolic links are refused and nothing is
-  written inside the server root. Successive previews of the same proposal
-  overwrite the same files; different proposals get different directories, so
-  concurrent previews do not collide.
+  the system temp dir, `sang-preview-<root hash prefix>/<scene slug>--<hash
+  prefix>--<proposal id prefix>/`, written atomically, and nothing is written
+  inside the server root. Every directory component under the system temp dir
+  is created and verified one by one: a symbolic link or an ordinary file at
+  any component is refused (`failed` with a reason), never followed, and each
+  file target is re-checked just before its atomic write; the system temp dir
+  itself may legitimately be a symbolic link and is not refused. Previews stay
+  in that temp directory: delete the `sang-preview-<root hash prefix>/`
+  directory there to clean them, nothing is deleted automatically. Successive
+  previews of the same proposal overwrite the same files; different proposals
+  get different directories, so concurrent previews do not collide. Limit: the
+  owner and permissions of existing directories are not verified.
 - `budgets` reports before/after/delta for `instances`, `lights`,
   `triangles` and `draw_calls` (measured), and `textures` /
   `memory_bytes` as `not_measured` with the reason when no per-scene

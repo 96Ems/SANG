@@ -213,12 +213,14 @@ Functions:
 
 ## Preview comparison (`sang.scene.preview`, `sang/scene/preview/`)
 
-- `preview_run(base_doc, candidate_text, base_dir, request)` — the shared
-  preview operation behind the MCP `scene.propose` `preview` argument and
-  `sang scene preview`: renders the base document and an isolated copy of the
-  candidate (written as `candidate.scene` in `request.out_dir`, never the
+- `preview_run(base_doc, candidate_text, base_dir, temp_root, request)` — the
+  shared preview operation behind the MCP `scene.propose` `preview` argument
+  and `sang scene preview`: renders the base document and an isolated copy of
+  the candidate (written as `candidate.scene` in `request.out_dir`, never the
   original file) through each requested camera with `scene_render_headless`,
   compares the frames and writes before/after/diff PNGs into `out_dir`.
+  `temp_root` is the trusted system temp dir the output directory is created
+  under (see `preview_write_file` for the component-by-component verification).
   Returns a `PreviewReport` whose `status` is `ok`, `unavailable` (no
   usable GPU) or `failed` (with `reason`); a non-ok status never
   invalidates the proposal. Needs
@@ -246,3 +248,21 @@ Functions:
   bounding box, magenta diff image), `preview_slug`, `preview_default_dir`,
   `preview_static_budgets`, `preview_findings_delta`, and
   `scene_touched_blocks` in `sang.scene.ops` for the touched-block listing.
+- Directory safety: `preview_write_file(temp_root, dir, name, bytes)` writes one
+  file atomically after re-verifying the whole chain. Under `temp_root` (the
+  trusted system temp dir, itself never checked because it may legitimately be
+  a symbolic link) each component is lstat-checked and created one at a time,
+  outermost first: a symbolic link or an ordinary file at any component is
+  refused with `failed` and a reason, never followed, and the file target is
+  lstat-checked unconditionally just before the atomic write. Outside
+  `temp_root` (an explicit `--out-dir`) every component of the path is
+  verified the same way from the root down. `preview_slug` keeps only ASCII
+  letters, digits, dot, dash and underscore ('/' becomes '--', any other byte
+  '-'), strips leading dots and dashes so the result is never "." or "..",
+  bounds the visible part to `PREVIEW_SLUG_MAX` (48) bytes, prefixes Windows
+  reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, with any
+  extension) with "_" and appends 8 hex characters of the SHA-256 of the
+  original input, so two different scenes never share a directory after
+  cleaning. Limit: the owner and permissions of existing directories are not
+  verified (`std.sys.Stat` exposes no owner query and
+  `std.sys.Fs.create_dir` takes no mode).

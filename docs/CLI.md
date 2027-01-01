@@ -164,6 +164,10 @@ their JSON fields are `scene`, `op`, `id`, `resolved`, `state`,
   touched blocks, diagnostics delta and budgets. The scene file is never
   written. Default size 640x360, all cameras (ceiling 8); images go to a
   per-scene directory under the system temp dir unless `--out-dir` is given.
+  Every component under the system temp dir is created and verified one by one
+  (a symbolic link or an ordinary file at any component is refused, never
+  followed); previews stay in the temp dir — delete the `sang-preview-*`
+  directory there to clean them, nothing is deleted automatically.
   JSON reports a `preview` object with `status` (`ok`, `unavailable`
   without a usable GPU, `failed` with `reason`), `cameras`, `budgets`,
   `touched` and `diagnostics`. The exit code stays 0 when the preview is
