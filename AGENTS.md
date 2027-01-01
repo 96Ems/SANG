@@ -12,7 +12,7 @@ matches its path, e.g. `sang.collision` in `sang/collision/`, and it has
 under `examples/`, and the vendored dependencies under `vendor/` mounted as
 members.
 
-**Blood is pre-alpha (0.0.26).** This Linux workspace (Wayland/Vulkan,
+**Blood is pre-alpha (0.0.30).** This Linux workspace (Wayland/Vulkan,
 wgpu-native) is the validated configuration.
 
 ## No backward compatibility

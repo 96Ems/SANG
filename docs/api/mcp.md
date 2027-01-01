@@ -347,7 +347,7 @@ preserved and reported rather than overwritten.
 ./scripts/blood build sang_mcp.main --release -o out/sang-mcp
 ```
 
-Blood 0.0.26 cannot create a symbolic link on Windows: `std.os.symlink` fails
+Blood 0.0.30 cannot create a symbolic link on Windows: `std.os.symlink` fails
 with `ENOSYS` there, whatever the rights (this is not error 1314). The two
 `symlink` tests therefore read a fixture that the Windows CI job creates with
 PowerShell (`New-Item -ItemType SymbolicLink`) and names in

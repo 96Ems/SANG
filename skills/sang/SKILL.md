@@ -904,7 +904,7 @@ into a fresh directory. Start `sang-mcp --root out/street-mcp` and use
 `scene.scene` as the tool path. The source scene contains `..` asset segments;
 changing the server root does not make them valid.
 
-Blood 0.0.26 cannot create symbolic links on Windows (`std.os.symlink` fails
+Blood 0.0.30 cannot create symbolic links on Windows (`std.os.symlink` fails
 `ENOSYS`), so `blood test --release sang_mcp --skip-tag symlink` runs only the
 portable subset on Windows: report the two excluded tests separately. The
 Windows CI job creates the link fixture with PowerShell and sets
@@ -1252,7 +1252,7 @@ assert sum.to_bits() == seq.to_bits()
   partials sequentially in ticket order, bit-identical to `reduce_seq` for
   every worker count/repeat (ordered f32 sum, u64 hash). A chunked float sum
   is ordered by ticket, not a naive left fold.
-- Captures: Blood 0.0.26 rejects a parallel callback that captures another
+- Captures: Blood 0.0.30 rejects a parallel callback that captures another
   closure (`worker_violation`), so callbacks are forwarded straight to
   `std.tasks`. Write per-ticket work inline or call a named helper taking
   plain data; `par_reduce` takes a per-ticket partial callback + `combine`,

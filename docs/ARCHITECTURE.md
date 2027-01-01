@@ -25,7 +25,7 @@ generation, particles, IK and visual physics (`sang.nav.grid`,
 `sang_physics.queries`.
 
 A game consumes SANG as a workspace dependency and owns the main loop, the
-window and the game state. Blood 0.0.26, release builds on the reference
+window and the game state. Blood 0.0.30, release builds on the reference
 machine (dev builds fail there with a TLS error).
 
 Repository layout: `sang/` holds the library packages only (no root package;
