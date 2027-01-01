@@ -4,6 +4,41 @@ The crowd example (examples/crowd) doubles as a performance bench for the
 SANG GPU path. This document states the method, how to rerun it, and the
 honest limits of the numbers it produces.
 
+## Repeatable locally and portable: what is proven where
+
+Three kinds of result, kept apart on purpose:
+
+- **Portable, proven by CI on Linux and Windows.** The physics checksum: after
+  10 000 fixed steps of `sv_mixed_world()`, `World.checksum()` must equal the
+  pinned value `SV_DET_CHECKSUM = 7414689684369113900` in
+  [`sang_physics/solver_tests.blood`](../sang_physics/solver_tests.blood) (test
+  "solver: determinism — 10000 steps bit-identical, pinned value, stable under
+  unrelated changes"). The constant is unchanged. A green `contracts` job on
+  `ubuntu-24.04` and on `windows-latest` for the same commit shows that both
+  systems produce that value; the test compares bits, not rounded floats. Run
+  links: see the "Portability evidence" list below.
+- **Repeatable on one driver, not portable.** The `software-render` job renders
+  Street twice on lavapipe (Linux) and twice on WARP (Windows) and checks that
+  each pair is identical. That shows the driver repeats itself in one run. It is
+  not a GPU result and does not compare the two systems.
+- **Repeatable locally only.** Everything measured on the GTX 960 reference
+  machine: the crowd and Street benchmarks above (frame times, p50/p95, GPU
+  passes), and the byte-exact PNG hashes of `scripts/reference-hashes`. These need a GPU,
+  a stable driver, and a quiet machine. The `bench`-tagged physics, navgrid and
+  reverb thresholds are not in the mandatory CI plans. `collision-bench` is the
+  exception: it runs in `contracts` on Linux and Windows and checks its frozen XZ
+  and 3D results there; its timing numbers are still not portable performance
+  evidence.
+
+Not measured anywhere yet: GPU frame times and captures on published hardware
+other than the reference machine, and Windows GPU speed.
+
+### Portability evidence
+
+- Linux and Windows, physics checksum and the other portable tests: [run 53145116680](https://github.com/96Ems/SANG/actions/runs/53145116680) on commit da9c2e2 (all jobs green). Both contracts logs print `physics determinism: checksum 7414689684369113900 after 10000 steps (pinned 7414689684369113900)`. Gate executed 367/367 on 13 packages on both systems; portable executed 944/944 on Ubuntu and 942/942 on Windows, with the two symlink tests left to windows.yml; software executed 307/307 on 3 packages on both systems. Counts are copied from this run's logs, not frozen workspace totals.
+- UI in the same run: 225/225 executed and 223 passed on both systems, with exactly 2 known failures not counted as passed; both logs print `2 known failures (not counted as passed)`.
+- Repeatable on one driver: Street rendered twice on [lavapipe](https://github.com/96Ems/SANG/actions/runs/53145116680/job/164571467012) and [WARP](https://github.com/96Ems/SANG/actions/runs/53145116680/job/164571467076) in the same run, with zero differing bytes. Lavapipe reported 156109 colours and dominant_share 0.0142; WARP reported 168282 colours and dominant_share 0.0069. These are driver-specific repeats, not cross-driver equality.
+
 ## What is measured
 
 examples/crowd renders a staged crowd through the complete engine path:

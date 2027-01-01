@@ -871,11 +871,17 @@ for the complete executable walkthrough.
 ## Tests
 
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
-pull requests to `main` on Linux and Windows. They exercise simulation,
-scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
-or on the `windows` branch) runs the two MCP symlink tests against a fixture
-made by PowerShell. GPU captures and packaging remain separate.
+pull requests to main, on Linux and Windows, from a clean clone. They run
+blood check, lint of the contract packages, and the gate, portable and UI test
+plans declared in scripts/ci-packages.tsv. The software-render job runs the
+editor, sang.host_tests and Street tests and requires a lavapipe or WARP
+adapter; no hardware GPU or file outside the repository is needed. Street is
+also rendered headless on that software driver. [docs/CI.md](docs/CI.md) lists
+every workspace package and whether CI tests it or excludes it, with the reason.
+The Windows workflow (windows.yml, manual or on the windows branch) builds the
+viewer and runs the two MCP symlink tests against a fixture made by PowerShell;
+it is not triggered by every pull request. GPU captures on published hardware
+and benchmarks are separate: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```sh
 ./scripts/blood test --release sang
@@ -894,11 +900,15 @@ packages have their own tests (`./scripts/blood test --release street`,
   at 2560x1440 fullscreen. The new studio shell and splitter drags are
   currently verified headless at 1280x720 and 2560x1440, not yet in a real
   window.
-- **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
-  the street example are built and run on Windows by CI, on a dedicated branch.
-  CI has no GPU, sound card or gamepad: rendering is checked with a
-  software rasterizer, and speed, sound and gamepads on real Windows hardware
-  are not measured yet.
+- **Windows x64**: Direct3D 12, WASAPI, XInput. The portable, UI and
+  software test plans, the CLI, MCP and Street tests run on Windows by
+  contracts.yml on every pull request to main. windows.yml builds the viewer
+  only on pushes to the windows branch and on manual dispatch, not on every PR.
+  CI has no hardware GPU, sound card or gamepad: rendering is checked with a
+  software rasterizer (WARP), and speed, sound and gamepads on real Windows
+  hardware are not measured yet.
+- **Linux CI**: Ubuntu 24.04 without GPU; rendering is checked with the lavapipe
+  software driver.
 - **macOS**: no port yet.
 
 ## Status and limits
