@@ -53,6 +53,14 @@ pub const WORLD_BOX_BUILDING: u32 = 0u32
 pub const WORLD_BOX_CRATE: u32 = 1u32
 pub const WORLD_BOX_DRUM: u32 = 2u32
 
+/// Largest absolute district index (dx or dz) a call may take. Beyond it the
+/// f32 world position (36 m per district) can no longer represent the 4 m cells
+/// and the prop offsets: measured, the first zero-width prop box appears at
+/// |dx| = 233017 (min_x = 2^23 m, f32 spacing 1 m) and prop box widths drift by
+/// up to 0.2 m from |dx| = 100000. world_district refuses larger indices with
+/// an empty district (no goal, no boxes) instead of emitting degenerate boxes.
+pub const WORLD_COORD_MAX: i64 = 200000i64
+
 /// The character of a district: how many streets grow, how many yards open and
 /// how tall its buildings are.
 @derive(Copy)
@@ -510,9 +518,13 @@ fn world_street_leaf(g: ProcGrid, c: u64, yard_mask: Vec<bool>) -> bool {
 
 /// The district (dx, dz) of a world seed for one variant. The structure (the
 /// arteries, the dead ends, the goal, the lots and the yards) comes from the seed
-/// and the position only; the variant changes only the decor.
+/// and the position only; the variant changes only the decor. Indices beyond
+/// WORLD_COORD_MAX are refused with an empty district (no goal, no boxes).
 pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistrict {
     let id = world_district_id(seed, dx, dz)
+    if dx > WORLD_COORD_MAX || dx < -WORLD_COORD_MAX || dz > WORLD_COORD_MAX || dz < -WORLD_COORD_MAX {
+        return WorldDistrict { id: id, biome: .Dense, grid: sang.env.procgen.proc_grid_new(9u32, 9u32, 4.0f32, 0.0f32, 0.0f32), goal: WORLD_NONE }
+    }
     let layout = world_id(id, WORLD_KIND_LAYOUT, 0u64)
     let biome_pick = world_id(layout, WORLD_KIND_BIOME, 0u64) % 3u64
     let biome: WorldBiome = if biome_pick == 0u64 { .Dense } else if biome_pick == 1u64 { .Garden } else { .Works }
@@ -552,8 +564,6 @@ pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistric
         if grid.open[c] && c != WORLD_EXIT_WEST && dist[c] != WORLD_UNREACHED && dist[c] > far_max { far_max = dist[c] }
     }
     let threshold = far_max / 2u64
-    if threshold < 8u64 { threshold = 8u64 }
-    if threshold > far_max { threshold = far_max }
     if threshold < 8u64 { threshold = 8u64 }
     if threshold > far_max { threshold = far_max }
     let far: Vec<u64> = []
@@ -666,7 +676,9 @@ pub fn world_has_detour(d: WorldDistrict) -> bool {
 }
 
 /// The solid boxes of the live elements, in metres. Collision and geometry
-/// both read this list, so they cannot disagree.
+/// both read this list, so they cannot disagree: prop positions stay finite
+/// (a non-finite retouch shift is refused) and inside a representable district
+/// (indices beyond WORLD_COORD_MAX are refused with an empty district).
 pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox> {
     let out: Vec<WorldBox> = []
     let cell = d.grid.cell
@@ -694,7 +706,8 @@ pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox> {
 // Retouches
 // ---------------------------------------------------------------------------
 
-/// A displacement of a prop, in metres.
+/// A displacement of a prop, in metres. A non-finite component (NaN or an
+/// infinity) is refused by world_apply_retouches and leaves the prop unchanged.
 @derive(Copy)
 pub struct WorldOffset {
     pub dx: f32
@@ -757,7 +770,8 @@ fn world_clamp(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 /// Reapplies a layer on a freshly generated district, in place. The margin
-/// keeps a shifted prop inside its yard cell.
+/// keeps a shifted prop inside its yard cell; a shift with a non-finite
+/// offset is refused and leaves the prop unchanged.
 pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport {
     let applied = 0u64
     let refused = 0u64
@@ -795,13 +809,17 @@ pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> 
                                 applied += 1u64
                             },
                             .Shift(off) => {
-                                let cell = d.objects[oi].cell
-                                let x0 = d.grid.min_x + (cell % 9u64).to_f32() * d.grid.cell
-                                let z0 = d.grid.min_z + (cell / 9u64).to_f32() * d.grid.cell
-                                let margin = 0.6f32
-                                d.objects[oi].x = world_clamp(d.objects[oi].x + off.dx, x0 + margin, x0 + d.grid.cell - margin)
-                                d.objects[oi].z = world_clamp(d.objects[oi].z + off.dz, z0 + margin, z0 + d.grid.cell - margin)
-                                applied += 1u64
+                                if !std.f32.is_finite(off.dx) || !std.f32.is_finite(off.dz) {
+                                    refused += 1u64
+                                } else {
+                                    let cell = d.objects[oi].cell
+                                    let x0 = d.grid.min_x + (cell % 9u64).to_f32() * d.grid.cell
+                                    let z0 = d.grid.min_z + (cell / 9u64).to_f32() * d.grid.cell
+                                    let margin = 0.6f32
+                                    d.objects[oi].x = world_clamp(d.objects[oi].x + off.dx, x0 + margin, x0 + d.grid.cell - margin)
+                                    d.objects[oi].z = world_clamp(d.objects[oi].z + off.dz, z0 + margin, z0 + d.grid.cell - margin)
+                                    applied += 1u64
+                                }
                             },
                             .Replace(kind) => {
                                 if kind > 1u32 {
