@@ -6,8 +6,10 @@ namespace sang.scene.preview
 // renders the base document and an isolated copy of the candidate through
 // each requested camera, compares the frames and writes before/after/diff
 // PNGs plus the candidate copy into the request directory. Nothing is written
-// outside that directory, symbolic links are refused, and the original scene
-// is never opened for writing.
+// outside that directory: every component under the trusted system temp dir is
+// created and verified one by one, a symbolic link or an ordinary file at any
+// component is refused, never followed, and the original scene is never opened
+// for writing.
 // ============================================================================
 
 /// One preview request: cameras (empty means all, up to PREVIEW_MAX_CAMERAS),
@@ -19,20 +21,115 @@ pub struct PreviewRequest {
     pub out_dir: str
 }
 
-/// Slug of a scene-relative path for directory names: '/' becomes '--'.
-pub fn preview_slug(relative: str) -> str {
-    let out: str = ""
-    let start = 0u64
+/// Keeps only ASCII letters, digits, dot, dash and underscore from name:
+/// '/' becomes '--', any other byte becomes '-'. Leading dots and dashes are
+/// stripped so the result is never "." or ".." and never looks like an
+/// option, and the length is bounded to max bytes. An empty result becomes "_".
+priv fn preview_clean_name(name: str, max: u64) -> str {
+    let raw: str = ""
     let i = 0u64
-    while i <= relative.len() {
-        if i == relative.len() || relative.byte(i) == 47u8 {
-            out.push(relative[start..i].clone())
-            if i < relative.len() { out.push("--") }
-            start = i + 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 47u8 {
+            if raw.len() + 2u64 <= max { raw.push("--") } else if raw.len() < max { raw.push("-") }
+        } else if preview_name_byte_ok(b) {
+            if raw.len() < max { raw.push(std.text.from_scalar(b.to_u32())) }
+        } else {
+            if raw.len() < max { raw.push("-") }
+        }
+        i += 1u64
+    }
+    let start = 0u64
+    let j = 0u64
+    let stripping = true
+    while j < raw.len() && stripping {
+        let b = raw.byte(j)
+        if b == 45u8 || b == 46u8 { start = j + 1u64 } else { stripping = false }
+        j += 1u64
+    }
+    if start >= raw.len() { return "_" }
+    raw[start..raw.len()].clone()
+}
+
+/// The bytes allowed in a cleaned preview name: ASCII letters, digits, dot,
+/// dash and underscore.
+priv fn preview_name_byte_ok(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8
+}
+
+/// Uppercases ASCII letters only.
+priv fn preview_upper_ascii(s: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push(std.text.from_scalar(b.to_u32() - 32u32))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
         }
         i += 1u64
     }
     out
+}
+
+/// Windows reserves these device names with any extension: CON, PRN, AUX,
+/// NUL, COM1..COM9, LPT1..LPT9. The check uses the base name before the
+/// first dot, uppercased.
+priv fn preview_windows_reserved(name: str) -> bool {
+    let dot = 0u64
+    let found = false
+    let i = 0u64
+    while i < name.len() && !found {
+        if name.byte(i) == 46u8 { dot = i; found = true }
+        i += 1u64
+    }
+    let head = if found { name[0u64..dot].clone() } else { name.clone() }
+    let upper = preview_upper_ascii(head)
+    if upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" { return true }
+    let n = 1u64
+    while n < 10u64 {
+        if upper == "COM${n}" || upper == "LPT${n}" { return true }
+        n += 1u64
+    }
+    false
+}
+
+/// The first chars hex characters of the SHA-256 of text.
+priv fn preview_short_hash(text: str, chars: u64) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    let n = if chars < 64u64 { chars } else { 64u64 }
+    let i = 0u64
+    while i < n {
+        let value = digest[i / 2u64].to_u64()
+        let high = (value >> 4u64) & 15u64
+        let low = value & 15u64
+        if i % 2u64 == 0u64 {
+            out.push(std.text.from_scalar(digits.byte(high).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(digits.byte(low).to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Directory-safe slug for a scene reference: the cleaned name (bounded to
+/// PREVIEW_SLUG_MAX bytes, never "." or "..", Windows reserved names get a
+/// "_" prefix) plus a short hash of the original input, so two different
+/// scenes never share a directory after cleaning.
+pub fn preview_slug(relative: str) -> str {
+    let cleaned = preview_clean_name(relative, PREVIEW_SLUG_MAX)
+    let prefix: str = if preview_windows_reserved(cleaned) { "_" } else { "" }
+    "${prefix}${cleaned}--${preview_short_hash(relative, 8u64)}"
+}
+
+/// File stem for the per-camera PNG names: the cleaned camera id, bounded,
+/// without the hash suffix so the names stay readable (main-before.png).
+priv fn preview_file_stem(id: str) -> str {
+    preview_clean_name(id, 32u64)
 }
 
 /// Default preview directory: temp_base/sang-preview-tag/slug.
@@ -43,43 +140,112 @@ pub fn preview_default_dir(temp_base: str, tag: str, slug: str) -> str {
     std.path.join(dir, slug)
 }
 
-/// Creates the request directory, refusing a symbolic link on it.
-priv fn preview_make_dir(dir: str) -> Result<(), PreviewError> needs { std.sys.Fs } {
-    let made: Result<(), std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.make_dir_all(dir)? } } catch {
-        e => Result.Err { error: e },
-    }
-    if made is .Err {
-        return Result.Err { error: PreviewError { status: "failed", message: "cannot create the preview directory ${dir}" } }
-    }
-    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.lstat(dir)? } } catch {
+/// lstat state of one path component: Ok(true) when it is an existing
+/// directory, Ok(false) when it is missing, Err when it is a symbolic link
+/// or a non-directory (both refused, never followed).
+priv fn preview_dir_check(path: str) -> Result<bool, PreviewError> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.lstat(path)? } } catch {
         e => Result.Err { error: e },
     }
     match move st_res {
         .Ok(st) => {
             if st.kind is .Symlink {
-                return Result.Err { error: PreviewError { status: "failed", message: "refusing to write into a symbolic link: ${dir}" } }
+                Result.Err { error: PreviewError { status: "failed", message: "refusing to write under a symbolic link: ${path}" } }
+            } else if st.kind is .Dir {
+                Result.Ok { value: true }
+            } else {
+                Result.Err { error: PreviewError { status: "failed", message: "refusing to write under a non-directory: ${path}" } }
             }
         },
-        .Err(_) => return Result.Err { error: PreviewError { status: "failed", message: "cannot stat the preview directory ${dir}" } },
+        .Err(_) => Result.Ok { value: false },
+    }
+}
+
+/// Creates one directory component when missing, then re-verifies it: a
+/// symbolic link or a non-directory is refused, never followed.
+priv fn preview_ensure_dir(path: str) -> Result<(), PreviewError> needs { std.sys.Fs } {
+    let state = preview_dir_check(path)?
+    if state { return Result.Ok { value: () } }
+    let made: Result<(), std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.create_dir(path)? } } catch {
+        e => Result.Err { error: e },
+    }
+    if made is .Err {
+        // Lost a race or cannot create: re-check to report the real reason.
+        let again = preview_dir_check(path)?
+        if again { return Result.Ok { value: () } }
+        return Result.Err { error: PreviewError { status: "failed", message: "cannot create the preview directory ${path}" } }
+    }
+    let after = preview_dir_check(path)?
+    if after {
+        Result.Ok { value: () }
+    } else {
+        Result.Err { error: PreviewError { status: "failed", message: "cannot create the preview directory ${path}" } }
+    }
+}
+
+/// Creates the request directory component by component. Under temp_root
+/// (the trusted system temp dir, itself never checked because it may
+/// legitimately be a symbolic link) every component is verified with lstat
+/// then created one at a time, outermost first: a symbolic link or an
+/// ordinary file at any component is refused, never followed. Outside
+/// temp_root (an explicit --out-dir) every component of the path is verified
+/// the same way from the root down.
+priv fn preview_make_dir(temp_root: str, dir: str) -> Result<(), PreviewError> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.normalize_in(flavor, temp_root)
+    let target = std.path.normalize_in(flavor, dir)
+    if target == root { return Result.Ok { value: () } }
+    let under = std.path.is_under_in(flavor, target, root)
+    // Collect the components from the target up to (excluding) the trusted
+    // root, then ensure them outermost first.
+    let chain: Vec<str> = []
+    let cur: str = target.clone()
+    let stop = false
+    let guard = 0u64
+    while !stop && guard < 64u64 {
+        if under && cur == root {
+            stop = true
+        } else {
+            chain.push(cur.clone())
+            let parent = std.path.parent_in(flavor, cur) ?? ""
+            if parent.is_empty() || parent == cur {
+                stop = true
+            } else {
+                cur = parent
+            }
+        }
+        guard += 1u64
+    }
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        preview_ensure_dir(chain[i].clone())?
     }
     Result.Ok { value: () }
 }
 
-/// Writes one preview file atomically, refusing an existing symbolic link.
-priv fn preview_write_file(dir: str, name: str, bytes: [u8]) -> Result<(), PreviewError> needs { std.sys.Fs } {
+/// Writes one preview file atomically under dir. The whole directory chain
+/// is re-verified just before the write (preview_make_dir), and the target
+/// itself is lstat-checked unconditionally: a symbolic link at the target is
+/// refused, an existing ordinary file is replaced atomically. Returns the
+/// written path.
+pub fn preview_write_file(temp_root: str, dir: str, name: str, bytes: [u8]) -> Result<str, PreviewError> needs { std.sys.Fs } {
+    preview_make_dir(temp_root, dir)?
     let path = std.path.join(dir, name)
-    if std.sys.Fs.exists(path) ?? false {
-        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.lstat(path)? } } catch {
-            e => Result.Err { error: e },
-        }
-        match move st_res {
-            .Ok(st) => {
-                if st.kind is .Symlink {
-                    return Result.Err { error: PreviewError { status: "failed", message: "refusing to write through a symbolic link: ${path}" } }
-                }
-            },
-            .Err(_) => (),
-        }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.lstat(path)? } } catch {
+        e => Result.Err { error: e },
+    }
+    match move st_res {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return Result.Err { error: PreviewError { status: "failed", message: "refusing to write through a symbolic link: ${path}" } }
+            }
+            if st.kind is .Dir {
+                return Result.Err { error: PreviewError { status: "failed", message: "refusing to overwrite a directory with a file: ${path}" } }
+            }
+            ()
+        },
+        .Err(_) => (),
     }
     let wrote: Result<(), std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.write_atomic(path, bytes)? } } catch {
         e => Result.Err { error: e },
@@ -87,16 +253,15 @@ priv fn preview_write_file(dir: str, name: str, bytes: [u8]) -> Result<(), Previ
     if wrote is .Err {
         return Result.Err { error: PreviewError { status: "failed", message: "cannot write ${path}" } }
     }
-    Result.Ok { value: () }
+    Result.Ok { value: path }
 }
 
 /// Writes the candidate text into the request directory and loads it back,
 /// so the candidate is rendered from an isolated copy, never from the
 /// original file.
-priv fn preview_load_candidate(out_dir: str, candidate_text: str) -> Result<(sang.scene.SceneDoc, sang.scene.runtime.SceneRuntimePlan), PreviewError> needs { std.sys.Fs } {
-    preview_make_dir(out_dir)?
+priv fn preview_load_candidate(temp_root: str, out_dir: str, candidate_text: str) -> Result<(sang.scene.SceneDoc, sang.scene.runtime.SceneRuntimePlan), PreviewError> needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(candidate_text)
-    preview_write_file(out_dir, "candidate.scene", bytes.view_of())?
+    let _ = preview_write_file(temp_root, out_dir, "candidate.scene", bytes.view_of())?
     let path = std.path.join(out_dir, "candidate.scene")
     let loaded = sang.scene.scene_load_file(path)
     let doc = match move loaded {
@@ -137,7 +302,7 @@ priv fn preview_partial_report(request: PreviewRequest, status: str, reason: str
 
 /// Renders every requested camera and builds the camera reports plus the
 /// render-measured budgets (first rendered camera).
-priv fn preview_render_all(base_doc: sang.scene.SceneDoc, base_plan: sang.scene.runtime.SceneRuntimePlan, copy_doc: sang.scene.SceneDoc, copy_plan: sang.scene.runtime.SceneRuntimePlan, base_dir: str, request: PreviewRequest, cam_ids: Vec<str>) -> Result<(Vec<PreviewCameraReport>, PreviewBudgets), PreviewError> needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+priv fn preview_render_all(base_doc: sang.scene.SceneDoc, base_plan: sang.scene.runtime.SceneRuntimePlan, copy_doc: sang.scene.SceneDoc, copy_plan: sang.scene.runtime.SceneRuntimePlan, base_dir: str, temp_root: str, request: PreviewRequest, cam_ids: Vec<str>) -> Result<(Vec<PreviewCameraReport>, PreviewBudgets), PreviewError> needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
     let cams: Vec<PreviewCameraReport> = []
     let have_first = false
     let fb_triangles = 0u64
@@ -181,19 +346,19 @@ priv fn preview_render_all(base_doc: sang.scene.SceneDoc, base_plan: sang.scene.
             .Ok(v) => v,
             .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: e.message.clone() } },
         }
-        let slug = preview_slug(id)
-        let before_name: str = slug.clone()
+        let stem = preview_file_stem(id)
+        let before_name: str = stem.clone()
         before_name.push("-before.png")
-        let after_name: str = slug.clone()
+        let after_name: str = stem.clone()
         after_name.push("-after.png")
-        let diff_name: str = slug.clone()
+        let diff_name: str = stem.clone()
         diff_name.push("-diff.png")
         let before_png = sang.assets.textures.encode_png_rgb(request.width, request.height, before_rgb.view_of())
-        preview_write_file(request.out_dir, before_name, before_png.view_of())?
+        let _ = preview_write_file(temp_root, request.out_dir, before_name, before_png.view_of())?
         let after_png = sang.assets.textures.encode_png_rgb(request.width, request.height, after_rgb.view_of())
-        preview_write_file(request.out_dir, after_name, after_png.view_of())?
+        let _ = preview_write_file(temp_root, request.out_dir, after_name, after_png.view_of())?
         let diff_png = sang.assets.textures.encode_png_rgb(request.width, request.height, diff_rgb.view_of())
-        preview_write_file(request.out_dir, diff_name, diff_png.view_of())?
+        let _ = preview_write_file(temp_root, request.out_dir, diff_name, diff_png.view_of())?
         let before_path = std.path.join(request.out_dir, before_name)
         let after_path = std.path.join(request.out_dir, after_name)
         let diff_path = std.path.join(request.out_dir, diff_name)
@@ -216,16 +381,16 @@ priv fn preview_render_all(base_doc: sang.scene.SceneDoc, base_plan: sang.scene.
 
 /// The preview operation. Renders the base document and an isolated copy of
 /// the candidate through each requested camera, compares the frames and
-/// writes the report files into request.out_dir. Failures never invalidate
+/// writes the report files into request.out_dir, created and verified component by component under temp_root. Failures never invalidate
 /// the proposal: they come back as a report whose status is "unavailable"
 /// (no usable GPU) or "failed" (anything else), with the reason.
-pub fn preview_run(base_doc: sang.scene.SceneDoc, candidate_text: str, base_dir: str, request: PreviewRequest) -> PreviewReport needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+pub fn preview_run(base_doc: sang.scene.SceneDoc, candidate_text: str, base_dir: str, temp_root: str, request: PreviewRequest) -> PreviewReport needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
     let base_plan_res = sang.scene.runtime.scene_plan(base_doc)
     let base_plan = match move base_plan_res {
         .Ok(p) => p,
         .Err(e) => return preview_partial_report(request, "failed", "scene plan failed on the base: ${e.message}", [], [], [], preview_empty_budgets("scene plan failed on the base")),
     }
-    let copy_res: Result<(sang.scene.SceneDoc, sang.scene.runtime.SceneRuntimePlan), PreviewError> = preview_load_candidate(request.out_dir, candidate_text)
+    let copy_res: Result<(sang.scene.SceneDoc, sang.scene.runtime.SceneRuntimePlan), PreviewError> = preview_load_candidate(temp_root, request.out_dir, candidate_text)
     let (copy_doc, copy_plan) = match move copy_res {
         .Ok(pair) => pair,
         .Err(e) => return preview_partial_report(request, e.status, e.message, [], [], [], preview_empty_budgets("candidate copy failed")),
@@ -289,7 +454,7 @@ pub fn preview_run(base_doc: sang.scene.SceneDoc, candidate_text: str, base_dir:
     if !candidate_valid {
         return preview_partial_report(request, "failed", "candidate has ${copy_scene.errors} scene error(s) and ${copy_cine.errors} cine error(s); preview not rendered", touched, diagnostics_new, diagnostics_resolved, static_budgets)
     }
-    let render_res: Result<(Vec<PreviewCameraReport>, PreviewBudgets), PreviewError> = preview_render_all(base_doc, base_plan, copy_doc, copy_plan, base_dir, request, cam_ids)
+    let render_res: Result<(Vec<PreviewCameraReport>, PreviewBudgets), PreviewError> = preview_render_all(base_doc, base_plan, copy_doc, copy_plan, base_dir, temp_root, request, cam_ids)
     match move render_res {
         .Ok(pair) => {
             let (cams, budgets) = pair
