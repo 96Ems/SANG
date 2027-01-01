@@ -62,7 +62,7 @@ pub fn scene_camera_perspective(cam: sang.scene.runtime.SceneCameraPlan) -> sang
 /// Materializes every model; on failure frees what was already loaded.
 pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Result<sang.scene.runtime.SceneLoadedModels, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
     let files = sang.scene.runtime.scene_models_files(scene, base_dir)
-    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [] }
+    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [], fingerprint: 0u64 }
     for i in 0..files.len() {
         let f = files[i].clone()
         let r = sang.render.resource_load_sync(f.path.clone(), i + 1u64)
@@ -86,6 +86,7 @@ pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Resu
         loaded.model_ids.push(r.model_id)
         for t in r.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
     }
+    loaded.fingerprint = sang.scene.runtime.scene_loaded_fingerprint(loaded.model_ids.view_of())
     Result.Ok { value: loaded }
 }
 
@@ -95,19 +96,142 @@ pub fn scene_loaded_models_free(loaded: sang.scene.runtime.SceneLoadedModels) ne
     for t in loaded.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
 }
 
-/// Submits every planned static instance through the GPU instance pipeline.
-pub fn scene_submit_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> bool needs { sang.core.render_api.GpuHost } {
-    let ok = true
+/// Shadow light data prepared from the plan alone: caster index, light
+/// view-projection with its bounds, and bias params. Camera, visual time and
+/// animation do not feed it. scene_render_begin consumes it when the caller
+/// passes Option.Some, and recomputes it per frame only for callers whose
+/// plan changes every frame (cinematics pass Option.None).
+pub struct SceneShadowPrepared {
+    priv enabled: bool
+    priv caster: u64
+    priv light_vp: math.Mat4
+    priv bias: f32
+    priv normal_offset: f32
+    priv near: f32
+    priv far: f32
+}
+
+/// Static decor submission prepared once at load time. It OWNS the plan:
+/// while a preparation exists the plan cannot be mutated, because every
+/// field is private to this package and the only way out is
+/// scene_prepared_take_plan, which consumes the preparation. Read the plan
+/// through scene_prepared_plan (a read-only view). To modify it, take it
+/// back, edit it and call scene_prepare_static again.
+/// scene_submit_static takes no plan parameter, so a stale plan cannot be
+/// submitted at all; the fingerprint still refuses a preparation made from
+/// an older loaded model set.
+pub struct SceneStaticPrepared {
+    priv plan: sang.scene.runtime.SceneRuntimePlan
+    priv fingerprint: u64
+    priv model_ids: Vec<u64>
+    priv matrices: Vec<math.Mat4>
+    priv tints: Vec<math.Vec4>
+    priv shadow: SceneShadowPrepared
+}
+
+/// Prepares static decor submission once at load time and takes ownership of
+/// the plan: resolves every instance model alias to its GPU id (one linear
+/// search per model, not per instance per frame), precomputes the model
+/// matrix, stores the tint and the shadow light data. Call again after any
+/// model reload or plan change (take the plan back first).
+pub fn scene_prepare_static(move plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> SceneStaticPrepared {
+    let count = plan.instances.len()
+    let model_ids: Vec<u64> = Vec.with_capacity<u64>(count)
+    let matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(count)
+    let tints: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(count)
     for inst in plan.instances {
-        match sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) {
-            .Some(mid) => {
-                let tr = scene_instance_transform(inst)
-                if !sang.render.gpu_submit_static_instance(mid, sang.render.model_matrix(tr), tr.tint) { ok = false }
-            },
-            .None => ok = false,
-        }
+        let mid = sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) ?? 0u64
+        let tr = scene_instance_transform(inst)
+        model_ids.push(mid)
+        matrices.push(sang.render.model_matrix(tr))
+        tints.push(inst.tint)
     }
-    ok
+    let shadow = match scene_shadow_caster(plan) {
+        .Some(ci) => SceneShadowPrepared {
+            enabled: plan.ambient.shadows,
+            caster: ci,
+            light_vp: sang.render.gpu_shadow_light_vp(plan.ambient.shadow_target, plan.lights[ci].direction, plan.ambient.shadow_distance, plan.ambient.shadow_half_extents, plan.ambient.shadow_near, plan.ambient.shadow_far),
+            bias: plan.ambient.shadow_bias,
+            normal_offset: plan.ambient.shadow_normal_offset,
+            near: plan.ambient.shadow_near,
+            far: plan.ambient.shadow_far,
+        },
+        .None => SceneShadowPrepared {
+            enabled: false,
+            caster: 0u64,
+            light_vp: math.Mat4.IDENTITY,
+            bias: 0.0f32,
+            normal_offset: 0.0f32,
+            near: 0.0f32,
+            far: 0.0f32,
+        },
+    }
+    SceneStaticPrepared {
+        plan: plan,
+        fingerprint: loaded.fingerprint,
+        model_ids: model_ids,
+        matrices: matrices,
+        tints: tints,
+        shadow: shadow,
+    }
+}
+
+/// Read-only view of the plan owned by the preparation. The view cannot be
+/// written through; to modify the plan, take it back with
+/// scene_prepared_take_plan (which consumes the preparation) and prepare
+/// again.
+pub fn scene_prepared_plan(p: SceneStaticPrepared) -> view sang.scene.runtime.SceneRuntimePlan {
+    p.plan
+}
+
+/// Takes the plan back out of the preparation, consuming it. Modify the
+/// returned plan, then call scene_prepare_static again with the same loaded
+/// models. The preparation cannot be used after this call.
+pub fn scene_prepared_take_plan(move p: SceneStaticPrepared) -> sang.scene.runtime.SceneRuntimePlan {
+    let plan = move p.plan
+    plan
+}
+
+/// Shadow light data prepared from the plan alone, for scene_render_begin.
+/// Rebuilt field by field: the struct is not Copy (96 bytes, over the lint
+/// limit), and every field is itself Copy.
+pub fn scene_prepared_shadow(p: SceneStaticPrepared) -> SceneShadowPrepared {
+    SceneShadowPrepared {
+        enabled: p.shadow.enabled,
+        caster: p.shadow.caster,
+        light_vp: p.shadow.light_vp,
+        bias: p.shadow.bias,
+        normal_offset: p.shadow.normal_offset,
+        near: p.shadow.near,
+        far: p.shadow.far,
+    }
+}
+
+/// Why a static decor submission was refused.
+@derive(Copy)
+pub enum StaticSubmitError {
+    /// The prepared fingerprint does not match the loaded models: the models
+    /// were freed and reloaded since the preparation.
+    StaleModels,
+    /// The GPU refused an instance submission.
+    GpuRefused,
+}
+
+/// Submits precomputed static instances through the GPU instance pipeline.
+/// Takes no plan parameter: the preparation owns its plan, so a stale plan
+/// cannot be submitted. Refuses with StaleModels when the loaded models
+/// changed since preparation (fingerprint check), with GpuRefused when the
+/// GPU rejects an instance.
+pub fn scene_submit_static(prepared: SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
+    if prepared.fingerprint != loaded.fingerprint { return Result.Err { error: .StaleModels } }
+    for i in 0..prepared.model_ids.len() {
+        let mid = prepared.model_ids[i]
+        if mid == 0u64 { return Result.Err { error: .GpuRefused } }
+        let t = prepared.tints[i]
+        let tint = ui.Color { r: t.x, g: t.y, b: t.z, a: t.w }
+        if !sang.render.gpu_submit_static_instance(mid, prepared.matrices[i], tint) { return Result.Err { error: .GpuRefused } }
+    }
+    Result.Ok { value: () }
 }
 
 /// Requests every declared scene model from the existing resource registry.

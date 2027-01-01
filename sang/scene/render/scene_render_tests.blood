@@ -44,3 +44,205 @@ test "scene runtime: engine conversions and relative paths" {
     let pc = scene_camera_perspective(cam)
     assert pc.fov_y_rad > 1.0f32
 }
+
+test "scene render: prepare static owns the plan and resolves ids, matrices and tints once" {
+    let inst_a = sang.scene.runtime.SceneInstancePlan {
+        id: "a", source_id: "a", model: "box",
+        position: math.Vec3.new(1.0f32, 0.0f32, 2.0f32),
+        yaw_deg: 90.0f32, scale: 2.0f32, clip: "",
+        tint: math.Vec4.new(1.0f32, 0.5f32, 0.25f32, 1.0f32),
+    }
+    let inst_b = sang.scene.runtime.SceneInstancePlan {
+        id: "b", source_id: "b", model: "can",
+        position: math.Vec3.new(-3.0f32, 0.0f32, 0.0f32),
+        yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+        tint: math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32),
+    }
+    let plan = sang.scene.runtime.SceneRuntimePlan {
+        ambient: sang.scene.runtime.scene_ambient_default(),
+        world: sang.scene.runtime.scene_world_default(),
+        models: [],
+        cameras: [],
+        instances: [inst_a, inst_b],
+        lights: [], halos: [], markers: [], colliders: [], waters: [],
+        basins: [], materials: [], ground: Option.None, shapes: [],
+    }
+    let loaded = sang.scene.runtime.SceneLoadedModels {
+        aliases: ["box", "can"],
+        paths: ["models/box.glb", "models/can.glb"],
+        model_ids: [101u64, 202u64],
+        tex_ids: [],
+        fingerprint: sang.scene.runtime.scene_loaded_fingerprint([101u64, 202u64]),
+    }
+    let prepared = scene_prepare_static(move plan, loaded)
+    // Fingerprint ties the preparation to this loaded set.
+    assert prepared.fingerprint == loaded.fingerprint
+    // One entry per instance, in plan order.
+    assert prepared.model_ids.len() == 2u64
+    assert prepared.matrices.len() == 2u64
+    assert prepared.tints.len() == 2u64
+    // Model ids resolved by alias, not by linear search per frame.
+    assert prepared.model_ids[0u64] == 101u64
+    assert prepared.model_ids[1u64] == 202u64
+    // Tints stored as Vec4, matching the instance tints.
+    assert prepared.tints[0u64].x == 1.0f32
+    assert prepared.tints[0u64].y == 0.5f32
+    assert prepared.tints[1u64].y == 1.0f32
+    // Matrices are precomputed: instance a has yaw 90 and scale 2.
+    let m_a = prepared.matrices[0u64]
+    let m_b = prepared.matrices[1u64]
+    assert m_a != math.Mat4.IDENTITY
+    assert m_a != m_b
+    // The plan is owned by the preparation and readable through a view.
+    let view = scene_prepared_plan(prepared)
+    assert view.instances.len() == 2u64
+    assert view.instances[0u64].position.x == 1.0f32
+    assert view.instances[1u64].model == "can"
+    // A stale preparation (different fingerprint) is detectable at submission.
+    let stale_loaded = sang.scene.runtime.SceneLoadedModels {
+        aliases: ["box", "can"],
+        paths: ["models/box.glb", "models/can.glb"],
+        model_ids: [101u64, 203u64],
+        tex_ids: [],
+        fingerprint: sang.scene.runtime.scene_loaded_fingerprint([101u64, 203u64]),
+    }
+    assert prepared.fingerprint != stale_loaded.fingerprint
+}
+
+test "scene render: take the plan back, modify it, prepare again" {
+    let inst = sang.scene.runtime.SceneInstancePlan {
+        id: "a", source_id: "a", model: "box",
+        position: math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+        tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    }
+    let plan_a = sang.scene.runtime.SceneRuntimePlan {
+        ambient: sang.scene.runtime.scene_ambient_default(),
+        world: sang.scene.runtime.scene_world_default(),
+        models: [], cameras: [], instances: [inst],
+        lights: [], halos: [], markers: [], colliders: [], waters: [],
+        basins: [], materials: [], ground: Option.None, shapes: [],
+    }
+    let loaded = sang.scene.runtime.SceneLoadedModels {
+        aliases: ["box"], paths: ["models/box.glb"], model_ids: [101u64],
+        tex_ids: [], fingerprint: sang.scene.runtime.scene_loaded_fingerprint([101u64]),
+    }
+    let prepared = scene_prepare_static(move plan_a, loaded)
+    let m_before = prepared.matrices[0u64]
+    // Taking the plan back consumes the preparation.
+    let plan_b = scene_prepared_take_plan(move prepared)
+    assert plan_b.instances[0u64].position.x == 1.0f32
+    // Modify the plan, then prepare again with the same loaded models.
+    plan_b.instances[0u64].position.x = 9.0f32
+    let prepared2 = scene_prepare_static(move plan_b, loaded)
+    let view2 = scene_prepared_plan(prepared2)
+    assert view2.instances[0u64].position.x == 9.0f32
+    // Same loaded set: same resolved model id, updated matrix.
+    assert prepared2.model_ids[0u64] == 101u64
+    assert prepared2.matrices[0u64] != m_before
+}
+
+test "scene render: zone change with the same models re-prepares" {
+    let inst_a = sang.scene.runtime.SceneInstancePlan {
+        id: "a", source_id: "a", model: "box",
+        position: math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+        tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    }
+    let plan_a = sang.scene.runtime.SceneRuntimePlan {
+        ambient: sang.scene.runtime.scene_ambient_default(),
+        world: sang.scene.runtime.scene_world_default(),
+        models: [], cameras: [], instances: [inst_a],
+        lights: [], halos: [], markers: [], colliders: [], waters: [],
+        basins: [], materials: [], ground: Option.None, shapes: [],
+    }
+    let loaded = sang.scene.runtime.SceneLoadedModels {
+        aliases: ["box"], paths: ["models/box.glb"], model_ids: [101u64],
+        tex_ids: [], fingerprint: sang.scene.runtime.scene_loaded_fingerprint([101u64]),
+    }
+    let prepared = scene_prepare_static(move plan_a, loaded)
+    let m_before = prepared.matrices[0u64]
+    let plan_b = scene_prepared_take_plan(move prepared)
+    // Zone B: two instances of the same model at new positions.
+    let inst_b1 = sang.scene.runtime.SceneInstancePlan {
+        id: "b1", source_id: "b1", model: "box",
+        position: math.Vec3.new(3.0f32, 0.0f32, 0.0f32),
+        yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+        tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    }
+    let inst_b2 = sang.scene.runtime.SceneInstancePlan {
+        id: "b2", source_id: "b2", model: "box",
+        position: math.Vec3.new(5.0f32, 0.0f32, 0.0f32),
+        yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+        tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    }
+    plan_b.instances = [inst_b1, inst_b2]
+    let prepared2 = scene_prepare_static(move plan_b, loaded)
+    assert prepared2.model_ids.len() == 2u64
+    assert prepared2.model_ids[0u64] == 101u64
+    assert prepared2.model_ids[1u64] == 101u64
+    let view2 = scene_prepared_plan(prepared2)
+    assert view2.instances.len() == 2u64
+    // Matrices follow the new zone, not the old one.
+    let expected1 = sang.render.model_matrix(scene_instance_transform(view2.instances[0u64]))
+    let expected2 = sang.render.model_matrix(scene_instance_transform(view2.instances[1u64]))
+    assert prepared2.matrices[0u64] == expected1
+    assert prepared2.matrices[1u64] == expected2
+    assert prepared2.matrices[0u64] != prepared2.matrices[1u64]
+    assert prepared2.matrices[0u64] != m_before
+}
+
+test "scene render: shadow light data is prepared from the plan alone" {
+    let loaded = sang.scene.runtime.SceneLoadedModels {
+        aliases: [], paths: [], model_ids: [], tex_ids: [],
+        fingerprint: sang.scene.runtime.scene_loaded_fingerprint([]),
+    }
+    let sun = sang.scene.runtime.SceneLightPlan {
+        id: "sun", light_type: .Directional, position: math.Vec3.ZERO,
+        direction: math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        color: math.Vec3.new(1.0f32, 1.0f32, 1.0f32), intensity: 1.0f32,
+        range: 0.0f32, inner_angle_deg: 0.0f32, outer_angle_deg: 0.0f32, shadow: false,
+    }
+    // Shadows on with a directional caster: enabled with the plan's bounds.
+    let amb_a = sang.scene.runtime.scene_ambient_default()
+    amb_a.shadows = true
+    amb_a.shadow_target = math.Vec3.ZERO
+    amb_a.shadow_distance = 20.0f32
+    amb_a.shadow_half_extents = 10.0f32
+    amb_a.shadow_near = 0.5f32
+    amb_a.shadow_far = 40.0f32
+    let plan_a = sang.scene.runtime.SceneRuntimePlan {
+        ambient: amb_a, world: sang.scene.runtime.scene_world_default(),
+        models: [], cameras: [], instances: [], lights: [sun.clone()],
+        halos: [], markers: [], colliders: [], waters: [], basins: [],
+        materials: [], ground: Option.None, shapes: [],
+    }
+    let prepared = scene_prepare_static(move plan_a, loaded)
+    let sh = scene_prepared_shadow(prepared)
+    assert sh.enabled
+    assert sh.caster == 0u64
+    assert sh.near == 0.5f32
+    assert sh.far == 40.0f32
+    assert sh.light_vp != math.Mat4.IDENTITY
+    // Shadows off: disabled even with a directional light.
+    let amb_b = sang.scene.runtime.scene_ambient_default()
+    let plan_b = sang.scene.runtime.SceneRuntimePlan {
+        ambient: amb_b, world: sang.scene.runtime.scene_world_default(),
+        models: [], cameras: [], instances: [], lights: [sun],
+        halos: [], markers: [], colliders: [], waters: [], basins: [],
+        materials: [], ground: Option.None, shapes: [],
+    }
+    let prepared_b = scene_prepare_static(move plan_b, loaded)
+    assert !scene_prepared_shadow(prepared_b).enabled
+    // Shadows on but no directional light: disabled.
+    let amb_c = sang.scene.runtime.scene_ambient_default()
+    amb_c.shadows = true
+    let plan_c = sang.scene.runtime.SceneRuntimePlan {
+        ambient: amb_c, world: sang.scene.runtime.scene_world_default(),
+        models: [], cameras: [], instances: [], lights: [],
+        halos: [], markers: [], colliders: [], waters: [], basins: [],
+        materials: [], ground: Option.None, shapes: [],
+    }
+    let prepared_c = scene_prepare_static(move plan_c, loaded)
+    assert !scene_prepared_shadow(prepared_c).enabled
+}
