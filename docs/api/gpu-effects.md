@@ -370,7 +370,10 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    value noise (1 octave, dominant-plane branches) at fine frequency
    (scale x2.4) modulating albedo (`0.82 + 0.36*noise`, reduced contrast)
    and roughness (x0.25): near-subliminal grain/wear, never stains (no
-   normal perturbation; puddles smooth the normal toward +Y). Global
+   normal perturbation; puddles smooth the normal toward +Y only on
+   near-flat ground, gated by `smoothstep(0.94, 0.999, n.y)` — exactly 1.0
+   for n.y >= 0.999 so flat ground stays bit-identical; on a slope the
+   water follows the slope and only the roughness drop applies). Global
    parameters: albedo strength, roughness strength, normal strength (kept
    for API compatibility), scale. **Wetness 0..1**: soft irregular pools
    on up-facing faces (rotated low-frequency value noise, threshold
@@ -416,7 +419,7 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 | `gpu_env_set_fog_ortho` | `(on: bool)` — horizontal focus distance vs eye mode (explicit) |
 | `gpu_env_info` | `() -> GpuEnvInfo needs { GpuHost }` |
 | `gpu_env_debug_read` | `() -> Vec<u64>` — 52 raw u32 words of `SangGpuEnv` |
-| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale` — tested mirrors vs Python f64 |
+| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal` — tested mirrors vs Python f64 |
 
 **Recommended settings (readable isometric neon night — viewer defaults)**:
 `sky=(0.05,0.09,0.22)`, `horizon=(0.26,0.12,0.36)`, `ground=(0.02,0.025,
