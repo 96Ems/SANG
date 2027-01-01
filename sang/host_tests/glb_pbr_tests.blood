@@ -1,0 +1,319 @@
+namespace sang.host_tests
+
+// ============================================================================
+// Tests of the PBR texture increment: metallicRoughnessTexture (G = roughness,
+// B = metallic), occlusionTexture (R, strength in [0, 1]) and emissiveTexture
+// (sRGB, times emissiveFactor). CPU only, except the upload tests, which use
+// the live GPU host like glb_normal_tests.blood. Fixtures reuse nm2_glb and the
+// embedded PNGs of glb_normal_tests.blood.
+// ============================================================================
+
+priv fn pbr_near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.000001f32 }
+
+/// Textured material: metallicRoughness = texture 1, occlusion = texture 0 at
+/// strength 0.25, emissive = texture 1.
+priv fn pbr_mat_full() -> str {
+    "{\"name\":\"pbr\",\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":1,\"texCoord\":0}},\"occlusionTexture\":{\"index\":0,\"strength\":0.25},\"emissiveTexture\":{\"index\":1,\"texCoord\":0}}"
+}
+
+/// Material with no PBR map at all.
+priv fn pbr_mat_plain() -> str {
+    "{\"name\":\"plain\",\"pbrMetallicRoughness\":{}}"
+}
+
+priv fn pbr_texs_two() -> str { "{\"source\":0},{\"source\":1}" }
+
+priv fn pbr_imgs_two() -> str {
+    "{\"mimeType\":\"image/png\",\"bufferView\":9},{\"mimeType\":\"image/png\",\"bufferView\":10}"
+}
+
+priv fn pbr_load(mats: str, texs: str) -> sang.assets.gltf.GlbFile fails { sang.assets.gltf.GlbError } {
+    sang.assets.gltf.glb_parse(nm2_glb(mats, texs, pbr_imgs_two(), nm2_png_color(), nm2_png_normal()))?
+}
+
+// ---------------------------------------------------------------------------
+// Import (parse) — channels, strength, defaults, explicit refusals
+// ---------------------------------------------------------------------------
+
+test "glb pbr: import reads metallicRoughness, occlusion strength and emissive texture" {
+    let f = pbr_load(pbr_mat_full(), pbr_texs_two())?
+    let scene = sang.assets.gltf.glb_load_rigged_scene_textured(f)?
+    let m = scene.primitives[0u64].material
+    assert m.metallic_roughness_texture == 1u64
+    assert m.metallic_roughness_texcoord == 0u64
+    assert m.occlusion_texture == 0u64
+    assert pbr_near(m.occlusion_strength, 0.25f32)
+    assert m.emissive_texture == 1u64
+    assert m.emissive_texcoord == 0u64
+}
+
+test "glb pbr: absent maps keep the glTF defaults (none, strength 1)" {
+    let f = pbr_load(pbr_mat_plain(), pbr_texs_two())?
+    let scene = sang.assets.gltf.glb_load_rigged_scene_textured(f)?
+    let m = scene.primitives[0u64].material
+    assert m.metallic_roughness_texture == sang.assets.gltf.GLB_TEXTURE_NONE
+    assert m.occlusion_texture == sang.assets.gltf.GLB_TEXTURE_NONE
+    assert m.emissive_texture == sang.assets.gltf.GLB_TEXTURE_NONE
+    assert pbr_near(m.occlusion_strength, 1.0f32)
+    assert m.occlusion_texcoord == 0u64
+}
+
+test "glb pbr: a texCoord other than 0 on metallicRoughness is refused" {
+    let mat = "{\"name\":\"bad\",\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0,\"texCoord\":1}}}"
+    let f = pbr_load(mat, pbr_texs_two())?
+    let refused = try {
+        let _scene = sang.assets.gltf.glb_load_rigged_scene_textured(f)?
+        _scene.primitives.len() == 0u64
+    } catch {
+        sang.assets.gltf.GlbError.UnsupportedTexcoordSet { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb pbr: an occlusion strength outside [0, 1] is refused" {
+    let mat = "{\"name\":\"strong\",\"occlusionTexture\":{\"index\":0,\"strength\":1.5}}"
+    let f = pbr_load(mat, pbr_texs_two())?
+    let refused = try {
+        let _scene = sang.assets.gltf.glb_load_rigged_scene_textured(f)?
+        _scene.primitives.len() == 0u64
+    } catch {
+        sang.assets.gltf.GlbError.BadFieldType { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+// ---------------------------------------------------------------------------
+// Resolution — the texture chain, and the explicit failures of the chain
+// ---------------------------------------------------------------------------
+
+test "glb pbr: the three maps resolve to their texture and image" {
+    let f = pbr_load(pbr_mat_full(), pbr_texs_two())?
+    match sang.assets.gltf.glb_resolve_metallic_roughness(f, 0u64)? {
+        .Some(r) => {
+            assert r.texture == 1u64
+            assert r.mime == "image/png"
+            assert r.byte_length > 0u64
+        },
+        .None => { assert false },
+    }
+    match sang.assets.gltf.glb_resolve_occlusion(f, 0u64)? {
+        .Some(r) => { assert r.texture == 0u64 },
+        .None => { assert false },
+    }
+    match sang.assets.gltf.glb_resolve_emissive(f, 0u64)? {
+        .Some(r) => { assert r.texture == 1u64 },
+        .None => { assert false },
+    }
+}
+
+test "glb pbr: a material without these maps resolves to None" {
+    let f = pbr_load(pbr_mat_plain(), pbr_texs_two())?
+    match sang.assets.gltf.glb_resolve_metallic_roughness(f, 0u64)? {
+        .Some(_) => { assert false },
+        .None => {},
+    }
+    match sang.assets.gltf.glb_resolve_occlusion(f, 0u64)? {
+        .Some(_) => { assert false },
+        .None => {},
+    }
+    match sang.assets.gltf.glb_resolve_emissive(f, 0u64)? {
+        .Some(_) => { assert false },
+        .None => {},
+    }
+}
+
+test "glb pbr: a texture index out of bounds is refused at resolution" {
+    let mat = "{\"name\":\"far\",\"occlusionTexture\":{\"index\":7}}"
+    let f = pbr_load(mat, pbr_texs_two())?
+    let refused = try {
+        let _r = sang.assets.gltf.glb_resolve_occlusion(f, 0u64)?
+        false
+    } catch {
+        sang.assets.gltf.GlbError.IndexOutOfRange { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+test "glb pbr: a texture whose image does not exist is refused at resolution" {
+    let texs = "{\"source\":0},{\"source\":7}"
+    let f = pbr_load(pbr_mat_full(), texs)?
+    let refused = try {
+        let _r = sang.assets.gltf.glb_resolve_emissive(f, 0u64)?
+        false
+    } catch {
+        sang.assets.gltf.GlbError.IndexOutOfRange { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+// ---------------------------------------------------------------------------
+// Builder — the extra-map tables of the model follow the deduplicated materials
+// ---------------------------------------------------------------------------
+
+test "glb pbr: the built model carries the extra-map keys and strength" {
+    let f = pbr_load(pbr_mat_full(), pbr_texs_two())?
+    let data = sang.render.gpu_model_build_textured(sang.assets.gltf.glb_load_rigged_scene_textured(f)?)?
+    assert data.mat_gltf_metallic_roughness_textures[0u64] == 2u64
+    assert data.mat_gltf_occlusion_textures[0u64] == 1u64
+    assert data.mat_gltf_emissive_textures[0u64] == 2u64
+    assert pbr_near(data.mat_occlusion_strengths[0u64], 0.25f32)
+}
+
+// ---------------------------------------------------------------------------
+// Binding — one pool of slots, a shared texture takes one slot, the ninth refused
+// ---------------------------------------------------------------------------
+
+test "glb pbr: metallicRoughness and occlusion on one texture share one slot" {
+    let data = pbr_model_data(1u64)
+    data.mat_gltf_textures = [1u64]
+    data.mat_gltf_metallic_roughness_textures = [2u64]
+    data.mat_gltf_occlusion_textures = [2u64]
+    data.mat_occlusion_strengths = [0.5f32]
+    let bound = sang.render.gpu_model_bind_textures(move data, [11u64, 12u64])?
+    assert bound.mat_slots[0u64] == 0u32
+    assert bound.mat_normal_slots[0u64] == sang.render.GPU_TEX_SLOT_NONE
+    assert bound.mat_metallic_roughness_slots[0u64] == 1u32
+    assert bound.mat_occlusion_slots[0u64] == 1u32
+    assert bound.mat_emissive_slots[0u64] == sang.render.GPU_TEX_SLOT_NONE
+    assert bound.slot_textures.len() == 2u64
+    assert bound.slot_textures[1u64] == 12u64
+    assert pbr_near(bound.mat_occlusion_strengths[0u64], 0.5f32)
+}
+
+test "glb pbr: the per-material words hold the slots and the strength bits" {
+    let data = pbr_model_data(1u64)
+    data.mat_metallic_roughness_slots = [1u32]
+    data.mat_occlusion_slots = [sang.render.GPU_TEX_SLOT_NONE]
+    data.mat_emissive_slots = [0u32]
+    data.mat_occlusion_strengths = [0.25f32]
+    assert sang.render.gpu_material_word(data, 0u64, 4u64) == 1u32
+    assert sang.render.gpu_material_word(data, 0u64, 5u64) == sang.render.GPU_TEX_SLOT_NONE
+    assert sang.render.gpu_material_word(data, 0u64, 6u64) == 0u32
+    assert sang.render.gpu_material_word(data, 0u64, 7u64) == std.f32.to_bits(0.25f32)
+    assert sang.render.gpu_model_has_maps(data)
+}
+
+test "glb pbr: a ninth distinct texture is refused, never dropped" {
+    let data = pbr_model_data(9u64)
+    let keys: Vec<u64> = []
+    let ids: Vec<u64> = []
+    for i in 0..9u64 {
+        keys.push(0u64)
+        ids.push(i + 1u64)
+    }
+    ids.push(10u64)
+    data.mat_gltf_textures = keys.clone()
+    data.mat_gltf_occlusion_textures = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64]
+    let refused = try {
+        let _b = sang.render.gpu_model_bind_textures(move data, ids.view_of())?
+        false
+    } catch {
+        sang.assets.gltf.GlbError.TooManyModelTextures { .. } => true,
+        _ => ?,
+    }
+    assert refused
+}
+
+// ---------------------------------------------------------------------------
+// Data chain — linear values are averaged as linear values (no sRGB decode)
+// ---------------------------------------------------------------------------
+
+test "glb pbr: the data chain averages raw values, the color chain decodes sRGB" {
+    let rgba: Vec<u8> = []
+    for b in [0u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8] { rgba.push(b) }
+    let data_img = sang.assets.textures.GpuTexImage { width: 2u64, height: 2u64, format: 0u64, rgba: rgba.clone() }
+    let data = sang.assets.textures.gpu_tex_data_chain(move data_img)
+    assert data.len() == 20u64
+    // Red: (0 + 255 + 0 + 255 + 2) / 4 = 128, half-up. Linear, not sRGB.
+    assert data[16u64] == 128u8
+    assert data[17u64] == 0u8
+    assert data[19u64] == 255u8
+    let color_img = sang.assets.textures.GpuTexImage { width: 2u64, height: 2u64, format: 0u64, rgba: rgba }
+    let color = sang.assets.textures.tex_packed_chain(move color_img)
+    assert color[16u64] != 128u8
+}
+
+// ---------------------------------------------------------------------------
+// Upload — roles: two linear data maps share one texture; color and data do not
+// ---------------------------------------------------------------------------
+
+test "glb pbr: a texture used as occlusion and metallicRoughness uploads once as linear data" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let mat = "{\"name\":\"orm\",\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0}},\"occlusionTexture\":{\"index\":0,\"strength\":0.5}}"
+        let f = pbr_load(mat, "{\"source\":0}")?
+        let ids = sang.render.glb_upload_material_textures(f)?
+        assert ids[0u64] != 0u64
+        match sang.render.gpu_tex_info(ids[0u64]) {
+            .Some(ti) => { assert ti.normal == 1u64 },
+            .None => { assert false },
+        }
+        sang.render.gpu_reset()
+    }
+}
+
+test "glb pbr: a texture used as base color and metallicRoughness is refused" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let mat = "{\"name\":\"clash\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0}}}"
+        let f = pbr_load(mat, "{\"source\":0}")?
+        let refused = try {
+            let _ids = sang.render.glb_upload_material_textures(f)?
+            false
+        } catch {
+            sang.assets.gltf.GlbError.ConflictingTextureRoles { texture } => texture == 0u64,
+            _ => ?,
+        }
+        assert refused
+        sang.render.gpu_reset()
+    }
+}
+
+test "glb pbr: emissive shares the sRGB color role with the base color" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let mat = "{\"name\":\"neon\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"emissiveTexture\":{\"index\":0}}"
+        let f = pbr_load(mat, "{\"source\":0}")?
+        let ids = sang.render.glb_upload_material_textures(f)?
+        assert ids[0u64] != 0u64
+        match sang.render.gpu_tex_info(ids[0u64]) {
+            .Some(ti) => { assert ti.normal == 0u64 },
+            .None => { assert false },
+        }
+        sang.render.gpu_reset()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Model data with `n` materials and every map absent (no key, no slot).
+priv fn pbr_model_data(n: u64) -> sang.render.GpuModelData {
+    let v = sang.render.gpu_skin_vertex_none()
+    let mats: Vec<sang.core.render_api.GpuModelMaterial> = []
+    let keys: Vec<u64> = []
+    let indices: Vec<u32> = [0u32, 0u32, 0u32]
+    for _ in 0..n {
+        mats.push(sang.render.gpu_model_material_none())
+        keys.push(0u64)
+    }
+    sang.render.GpuModelData {
+        vertices: [v.clone(), v.clone(), v], indices: indices, materials: mats, joint_count: 0, primitive_count: 1,
+        mat_gltf_textures: keys,
+    }
+}
+
+test "glb pbr: an emissive-only material keeps its emissive texture through the build" {
+    let mat = "{\"name\":\"neon\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.04,0.04,0.05,1]},\"emissiveTexture\":{\"index\":1},\"emissiveFactor\":[1,1,1]}"
+    let f = pbr_load(mat, pbr_texs_two())?
+    let scene = sang.assets.gltf.glb_load_rigged_scene_textured(f)?
+    let m = scene.primitives[0u64].material
+    assert m.emissive_texture == 1u64
+    let data = sang.render.gpu_model_build_textured(scene)?
+    assert data.mat_gltf_emissive_textures[0u64] == 2u64
+}

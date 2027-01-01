@@ -83,13 +83,90 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
   `examples/crowd` use it, so a normal-mapped GLB binds and renders
   with no special code. A glTF texture used as both base color and
   normal map is refused (`ConflictingTextureRoles`); the same image
-  under two glTF texture indices is allowed. Known limit: the async
-  resource loader (resources.blood) still resolves base colors only.
+  under two glTF texture indices is allowed. The async resource
+  loader (resources.blood) resolves the same maps through the same role rules.
 - The model-level stream `GpuModelData.tangents` is filled by
   `gpu_model_build_impl` (rigged) and `gpu_model_build_legacy_impl`
   (legacy) only when the primitives carry a full tangent stream
   (fallback frames keep it parallel to the vertices otherwise);
   unmapped models keep an empty stream.
+
+## PBR glTF maps — metallicRoughness, occlusion, emissive
+
+- `metallicRoughnessTexture`: G = roughness, B = metallic, multiplied by the
+  factors (glTF convention). Linear data (`GPU_TEX_KIND_DATA`, RGBA8Unorm).
+- `occlusionTexture`: R = occlusion, `strength` from 0 to 1 (default 1; outside
+  the range the file is refused with `BadFieldType`). Applied to the indirect
+  (ambient) term only, never to direct light. Linear data.
+- `emissiveTexture`: sRGB colour, multiplied by `emissiveFactor` and
+  `KHR_materials_emissive_strength`. Added in HDR. Colour data (sRGB).
+- Every map accepts only `texCoord` 0 (otherwise `UnsupportedTexcoordSet`).
+  A map that is absent keeps the glTF default: nothing is sampled and the
+  shading is bit for bit the previous one. `KHR_texture_transform` is accepted
+  only as the identity; any other transform is refused with
+  `UnsupportedTextureExtension`, naming the material and the map.
+  `KHR_materials_emissive_strength` multiplies the emissive factor.
+- Loader policy: the textured loaders validate and sample these maps. The
+  historical static and rigged-scene loaders keep their explicit
+  `UnsupportedTexture` refusal. The non-textured legacy `glb_load_model`
+  path intentionally ignores textureInfo contents (while reporting that
+  textures exist), preserving its pre-R6 behavior; textureInfo extensions are
+  not evaluated on that path either. This is an explicit compatibility policy,
+  not a textured-path fallback: use a textured loader for validation or rendering.
+- Roles: a glTF texture has one role. The two linear data maps
+  (metallicRoughness and occlusion, the usual packed ORM image) may share one
+  texture; any other mix (colour with data, colour with normal) is refused with
+  `ConflictingTextureRoles`.
+- Chains: data textures are averaged as linear values (`gpu_tex_data_chain`),
+  colour textures are decoded from sRGB as before.
+- One pool of 8 texture slots per model, shared by base colour, normal,
+  metallicRoughness, occlusion and emissive. A ninth distinct texture is refused
+  with `TooManyModelTextures`, never dropped.
+- Per-material table: 8 words (32 bytes) per material, stored only when a
+  material samples a map. Words: normal slot, normal scale, two reserved,
+  metallicRoughness slot, occlusion slot, emissive slot, occlusion strength bits.
+- Deferred path (`--hdr-pbr`): metallicRoughness, emissive and normal are applied
+  per pixel. Occlusion has its own G-buffer target (R8, 1 byte per pixel, binding
+  7): it scales the indirect light only (the ambient term and the SSAO-scaled
+  indirect light). Unmapped materials write exactly 1.0 and shade as before.
+- The deferred G-buffer has four colour targets (13 bytes per sample, limit 32),
+  and the command stream carries up to four targets per pass. A pass with more is
+  refused with `GPU_ERR_PASS_TARGETS` (25), not dropped.
+- Not done for point 16 (each is a separate change):
+  - **Environment (IBL) with textured models.** `--hdr-env`, `--hdr-neon`,
+    `--hdr-wet`, `--hdr-fog` route the model through the static loader, which
+    refuses texture references (`1 texture reference(s) not supported`).
+  - **Wet ground with textured models.** Same route: the puddle effect is not
+    available with metallicRoughness or occlusion maps on the model.
+  - **Normal maps on cutouts.** The cutout passes sample base colour and normal
+    maps only; occlusion, metallicRoughness and emissive are not applied there.
+  - **Foliage.** Alpha MASK is not implemented, so foliage cards and cutouts
+    from glTF are opaque.
+  - **GGX energy.** The engine's Smith-Schlick G (k = alpha/2) loses energy
+    against exact height-correlated Smith. At alpha 0.5 the directional albedo
+    is 0.661 against 0.688 at normal incidence (about 4 % less) and 0.608
+    against 0.698 at 60 degrees (about 13 % less). At alpha 1 they are equal at
+    normal incidence, but at 60 degrees the values are 0.409 against 0.451
+    (about 9 % less). Multi-scattering compensation is absent.
+  - **Merged static geometry (R1, textured).** The merged pass samples only the
+    base colour map. Normal, metallicRoughness, occlusion and emissive maps are
+    not applied to merged static geometry; they apply to rigged and legacy models.
+
+Public names added by this increment:
+
+| Name | Package and signature |
+| --- | --- |
+| `GlbResolvedTexture` | `sang.assets.gltf`: `material`, `texture`, `image`, `mime`, `byte_length`, `buffer_view` of one resolved map |
+| `glb_resolve_metallic_roughness`, `glb_resolve_occlusion`, `glb_resolve_emissive` | `(file, material_index) -> Option<GlbResolvedTexture> fails { GlbError }`; `None` when the material does not reference the map; an out-of-range texture or image is `IndexOutOfRange` |
+| `GPU_TEX_KIND_COLOR`, `GPU_TEX_KIND_NORMAL`, `GPU_TEX_KIND_DATA` | `sang.render`: 0 sRGB colour, 1 normal, 2 linear data (metallicRoughness, occlusion) |
+| `gpu_upload_data_texture` | `(bytes, declared_format, sampler) -> u64` (needs GpuHost): linear data chain |
+| `GPU_MATERIAL_WORDS` | `sang.render`: 8 words per material in the per-material table |
+| `gpu_material_word` | `(data, mi, wi) -> u32`: word `wi` of material `mi` (layout above) |
+| `GPU_FMT_R8` | `sang.core.render_api`: format code 8, R8Unorm (the occlusion target of the deferred G-buffer) |
+| `GPU_PASS_TARGETS_MAX`, `GPU_ERR_PASS_TARGETS`, `GPU_STREAM_PASS_TARGETS` | `sang.render`: four colour targets per pass, the explicit refusal code 25, and the stream flag that reports it |
+| `gpu_submit_stream` | `(words, code) -> u64` (needs GpuHost): runs a command stream; returns 0 when it ran, else the refusal code (25 for a pass with more than four colour targets) and records it |
+| `gpu_stream_code_for` | `(code, stream_error) -> u64`: the refusal code of a command stream; a pass with too many targets reports `GPU_ERR_PASS_TARGETS` |
+| `gpu_model_has_maps` | `(data) -> bool`: some material samples a normal or extra map, so the table is stored |
 
 ## Normal map textures — package `sang.assets.textures` (`tex_normal.blood`)
 
@@ -185,8 +262,8 @@ transfer at sampling; a normal map bypasses both.
   is the slot or `GPU_TEX_SLOT_NONE`. One texture shared by base color and
   normal reuses one slot; the 8-slot pool overflow stays an explicit
   `TooManyModelTextures` error.
-- The texture bind group gains binding 18: per-material normal params
-  (slot + scale bits, 4 u32 per material), stored by `gpu_model_add` in
+- The texture bind group gains binding 18: per-material texture params
+  (8 u32 per material: the normal row, then the extra-map row), stored by `gpu_model_add` in
   `GpuModel.a_normals` only when a material samples a map; groups without
   maps bind a shared NONE buffer (`GpuTexturing.none_normals`).
 - `apply_normal_map` (WGSL_TEX_SAMPLE) builds the TBN from the
@@ -198,7 +275,7 @@ transfer at sampling; a normal map bypasses both.
 - Wired in the model path only: `fs_main_tex` (direct) and `fs_gbuffer_tex`
   (HDR deferred G-buffer) of WGSL_SKIN_RENDER_TEX_FS — rigid, instanced and
   animated models alike. The merged R1 path and the cutout passes are
-  unchanged; the historical static load (glb_load_scene) stays pre-R6; the strict textured static loader `glb_load_scene_textured` / `glb_load_scene_file_textured` shares the same implementation (`glb_load_scene_impl(file, textured)`): real TEXCOORD_0, `rigged_material` parsing (baseColor + normal textures, other PBR maps refused), and a tangent stream when a `normalTexture` is present. Textured static scenes feed `gpu_model_build_static` (UVs, tangents and normal-texture keys packed) and bind through `glb_upload_material_textures` + `gpu_model_bind_textures`.
+  unchanged; the historical static load (glb_load_scene) stays pre-R6; the strict textured static loader `glb_load_scene_textured` / `glb_load_scene_file_textured` shares the same implementation (`glb_load_scene_impl(file, textured)`): real TEXCOORD_0, `rigged_material` parsing all five texture maps, and a tangent stream when a `normalTexture` is present. Textured static scenes feed `gpu_model_build_static` (UVs, tangents and normal-texture keys packed) and bind through `glb_upload_material_textures` + `gpu_model_bind_textures`.
 - Deferred wet surfaces: `fs_gbuffer_tex` flags normal-mapped pixels that take the world-space materials in GB0.w (1 instead of 2/3, the free level of the RGB10A2 2-bit alpha); the extended lighting pass rebuilds the geometric normal from the depth derivatives for those pixels and `surface_apply` reads it for the puddle mask and the pool flattening, so a normal map can no longer break the wet ground (dry dots inside pools). Pixels without a map keep w = 2/3 and the bit-identical path.
 - `gpu_debug_read_normal_params(model_id)` reads the stored params back
   without GPU.
@@ -213,10 +290,10 @@ stream (`gpu_skin.blood`), normal-map textures as linear data
 (`tex_normal.blood`: renormalized mips, Toksvig factor in alpha,
 `gpu_upload_normal_texture`), GPU tangent streaming, TBN sampling,
 byte-identical no-map proofs, image proofs and the `examples/normal_map`
-armoured-door demonstration. Next increments are `metallicRoughnessTexture`,
-`occlusionTexture` and `emissiveTexture`. Unhandled texture maps stay
-refused with a clear error. Normal maps remain limited to the textured model
-path; merged R1, cutout passes and staged loading do not carry them yet.
+armoured-door demonstration. The PBR increment also covers
+`metallicRoughnessTexture`, `occlusionTexture` and `emissiveTexture` on
+the textured model paths. Merged R1, cutout passes and the environment and
+wet-ground routes keep the limits listed above.
 
 ## Visual proofs
 

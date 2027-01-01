@@ -134,7 +134,7 @@ Blood `@export("sang_gpu_frame")` hook. Run tests per package, for example
 
 The V1 split extracts asset packages under `sang/assets/`:
 
-- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
+- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose, normal-map and PBR map (metallicRoughness, occlusion, emissive) metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
 - `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames, and the headless RGB PNG encoder `encode_png_rgb` (moved here in V1.7).
 - `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, dep `sang.core.platform_api`): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding and Ogg Vorbis streaming over the `OggHost` contract. The C decoder and its FFI block live in `sang.platform.audio` since V1.4.
 
@@ -286,7 +286,7 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: no joints yet, and convex shapes against triangle meshes
+Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
 have no contact handler — the step fails with an explicit `UnsupportedPair`
 error instead of tunneling silently. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
@@ -782,7 +782,9 @@ For [Street](docs/api/mcp.md#try-street), export a standalone copy first:
 the source scene uses parent-relative model paths that MCP rejects.
 
 The agent workflow is **read → check → propose → human review → apply**.
-Tool payloads carry `schema_version`; successful calls identify the `command`.
+Every tool result, `isError` included, carries `schema_version`; each tool
+publishes an `outputSchema` that `scripts/mcp_contracts.py` checks against real
+results.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects
 stale bases and invalid candidates, writes atomically and verifies the result.
@@ -933,7 +935,7 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): no joints yet, and convex shapes do not
+  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at
