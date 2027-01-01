@@ -18,6 +18,17 @@ truth.
 env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/or/resolved/project
 ```
 
+**Runtime prerequisite:** the server links the GPU host for the opt-in preview, so
+the wgpu-native runtime library must be loadable when the executable starts:
+`libwgpu_native.so` on Linux (the link rpath points at the wgpu-native prefix) and
+`wgpu_native.dll` on Windows (next to `sang-mcp.exe`, in System32, or on `PATH`;
+D3D12 shader compilation also loads `dxcompiler.dll` and `dxil.dll`). Before the
+preview work the server had no GPU dependency and started without the library;
+now a machine without it cannot start the executable at all (Windows reports
+0xC0000135), even for clients that never request a preview. Without a usable
+adapter the server still starts and answers every preview with
+`status: unavailable` and a reason.
+
 `--root` is mandatory. The server resolves it to a canonical directory and
 refuses a non-directory. A client configuration normally contains only:
 
