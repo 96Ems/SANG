@@ -147,3 +147,55 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Ported code from bloodshot (MIT)
+
+The following files are ports or derivatives of code from **bloodshot**,
+copyright (c) 2026 Anomaly, licensed under the MIT License:
+
+- Source: https://github.com/anomalyco/bloodshot (commit
+  `a4ad8321fb685638162e38f2cd6b572f6c2b6d7e`)
+- License: MIT, see the bloodshot repository LICENSE file.
+
+Ported files (evaluation reimplemented in pure Blood, no dependency on the
+original package layout):
+
+- `sang/scene/cine/cine_ease.blood` — easing curves vocabulary and
+  evaluation, ported from `src/core/ease.blood`. The cubic-bezier solver
+  uses a fixed-iteration Newton + bisection scheme reimplemented for SANG.
+- `sang/env/procgen/procgen_spline.blood` — natural C2 cubic splines with centripetal knot
+  spacing (open and closed) with arc-length resampling, ported from
+  `src/geometry/mesh/spline3d.blood` (spline and arc-length parts only;
+  Gaussian smoothing and rounded-rect/arch paths are not ported).
+- `sang/env/procgen/procgen_spline_tests.blood` — tests ported from
+  `src/geometry/mesh/spline3d_tests.blood`.
+
+`sang/env/procgen/procgen_tube.blood` and `procgen_tube_tests.blood` are
+original SANG work inspired by the spline port (tube sweeping with
+parallel-transport frames).
+
+MIT License text (from bloodshot):
+
+```
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
