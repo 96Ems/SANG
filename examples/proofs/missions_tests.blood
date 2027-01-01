@@ -99,3 +99,234 @@ test "missions: a key behind the door is refused by verify and not playable" {
     }
     assert done
 }
+
+// ---------------------------------------------------------------------------
+// Jump scenario over the real controller (sang.move.controller): a scripted
+// input scenario crosses the mission shortcut end to end, replays bit for
+// bit, and beats the walk around the building. The same words without the
+// jump bit are blocked at the shortcut box.
+// ---------------------------------------------------------------------------
+
+const JS_JUMP: u32 = 16u32
+
+/// Primitive-only replay state of the jump scenario: the controller state
+/// fields plus the solid boxes and the grid frame, so the step rebuilds
+/// the query world every tick exactly like the recording did.
+struct JsState {
+    x: f32
+    y: f32
+    z: f32
+    vx: f32
+    vy: f32
+    vz: f32
+    grounded: bool
+    ticks: u64
+    err: u64
+    boxes: Vec<sang.env.procgen.WorldBox>
+    cell: f32
+    min_x: f32
+    min_z: f32
+}
+
+fn js_initial(x: f32, z: f32, boxes: Vec<sang.env.procgen.WorldBox>, cell: f32, min_x: f32, min_z: f32) -> JsState {
+    JsState { x: x, y: 0.0f32, z: z, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, grounded: true, ticks: 0u64, err: 0u64, boxes: boxes.clone(), cell: cell, min_x: min_x, min_z: min_z }
+}
+
+fn js_map(w: u32) -> u32 {
+    w
+}
+
+fn js_world(boxes: Vec<sang.env.procgen.WorldBox>, cell: f32, min_x: f32, min_z: f32) -> sang.r#move.controller.MoveWorld {
+    let w = sang.r#move.controller.move_world_new_bounds(cell, min_x, min_z, 9u64, 9u64)
+    sang.r#move.controller.move_world_set_ground_y(mut w, 0.0f32)
+    for b in boxes {
+        let _ = sang.r#move.controller.move_world_add_box(mut w, b.x0, b.z0, b.x1, b.z1, 0.0f32, b.height)
+    }
+    w
+}
+
+/// Records a refused controller step in the state instead of dropping it:
+/// the scenario assertions and the replay hash both see it.
+fn js_fail(move s: JsState, code: u64) -> JsState {
+    let st = s
+    st.err = code
+    st
+}
+
+fn js_step(move s: JsState, move word: u32) -> JsState {
+    let st = s
+    let dx = if word & 8u32 != 0u32 { 1.0f32 } else if word & 4u32 != 0u32 { -1.0f32 } else { 0.0f32 }
+    let dz = if word & 2u32 != 0u32 { 1.0f32 } else if word & 1u32 != 0u32 { -1.0f32 } else { 0.0f32 }
+    let len = std.f32.sqrt(dx * dx + dz * dz)
+    let wish = if len > 0.0f32 { math.Vec3.new(dx / len, 0.0f32, dz / len) } else { math.Vec3.ZERO }
+    let input = sang.r#move.controller.MoveInput { wish_dir: wish, jump: (word & JS_JUMP) != 0u32 }
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let world = js_world(st.boxes, st.cell, st.min_x, st.min_z)
+    let ms = sang.r#move.controller.MoveState {
+        position: math.Vec3.new(st.x, st.y, st.z),
+        velocity: math.Vec3.new(st.vx, st.vy, st.vz),
+        grounded: st.grounded,
+        surface: if st.grounded { sang.r#move.controller.MoveSurface.Ground } else { sang.r#move.controller.MoveSurface.Air },
+        ground_normal: math.Vec3.Y,
+    }
+    let out = try { sang.r#move.controller.move_step(ms, input, cfg, mut world, sang.r#move.controller.MOVE_FIXED_DT)? } catch {
+        sang.r#move.controller.MoveError.InvalidConfig => return js_fail(st, 1u64),
+        sang.r#move.controller.MoveError.InvalidInput => return js_fail(st, 2u64),
+        sang.r#move.controller.MoveError.InvalidState => return js_fail(st, 3u64),
+        sang.r#move.controller.MoveError.InvalidDelta => return js_fail(st, 4u64)
+    }
+    st.x = out.state.position.x
+    st.y = out.state.position.y
+    st.z = out.state.position.z
+    st.vx = out.state.velocity.x
+    st.vy = out.state.velocity.y
+    st.vz = out.state.velocity.z
+    st.grounded = out.state.grounded
+    st.ticks = st.ticks + 1u64
+    st
+}
+
+fn js_hash(s: JsState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_f32(mut h, s.x)
+    sang.proofs.proof_hash_f32(mut h, s.y)
+    sang.proofs.proof_hash_f32(mut h, s.z)
+    sang.proofs.proof_hash_f32(mut h, s.vx)
+    sang.proofs.proof_hash_f32(mut h, s.vy)
+    sang.proofs.proof_hash_f32(mut h, s.vz)
+    sang.proofs.proof_hash_bool(mut h, s.grounded)
+    sang.proofs.proof_hash_u64(mut h, s.ticks)
+    sang.proofs.proof_hash_u64(mut h, s.err)
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// Whether the cell is open, prop-free, not the door and not closed.
+fn js_free(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, c: u64) -> bool {
+    if c >= 81u64 || !d.grid.open[c] || c == m.door || sang.env.procgen.mission_closed(m, c) { return false }
+    for o in d.objects {
+        if o.live && o.cell == c { return false }
+    }
+    true
+}
+
+/// Straight scenario from the centre of cell a to the centre of cell b
+/// through the shortcut cell sc: hold the cardinal direction, request a
+/// jump whenever grounded within 3 m of the shortcut centre. Returns the
+/// log, the hash chain, the end state and whether b was reached.
+fn js_run_line(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, a: u64, b: u64, sc: u64, with_jump: bool, cap: u64) -> (sang.proofs.ReplayLog, Vec<u64>, JsState, bool) {
+    let boxes = sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new())
+    let ac = sang.env.procgen.proc_grid_center(d.grid, (a % 9u64).to_i64(), (a / 9u64).to_i64())
+    let bc = sang.env.procgen.proc_grid_center(d.grid, (b % 9u64).to_i64(), (b / 9u64).to_i64())
+    let scenter = sang.env.procgen.proc_grid_center(d.grid, (sc % 9u64).to_i64(), (sc / 9u64).to_i64())
+    let word_dir = if bc.x > ac.x { 8u32 } else if bc.x < ac.x { 4u32 } else if bc.z > ac.z { 2u32 } else { 1u32 }
+    let log = sang.proofs.replay_new(0u64)
+    let chain: Vec<u64> = []
+    let chain_state = sang.proofs.proof_chain_new(0u64)
+    let st = js_initial(ac.x, ac.z, boxes, d.grid.cell, d.grid.min_x, d.grid.min_z)
+    let reached = false
+    for _ in 0u64..cap {
+        if std.f32.abs(bc.x - st.x) < 0.4f32 && std.f32.abs(bc.z - st.z) < 0.4f32 { reached = true; break }
+        let word = word_dir
+        if with_jump && st.grounded {
+            let ddx = scenter.x - st.x
+            let ddz = scenter.z - st.z
+            if ddx * ddx + ddz * ddz < 9.0f32 { word = word | JS_JUMP }
+        }
+        sang.proofs.replay_push(mut log, word)
+        st = js_step(st, word)
+        chain.push(sang.proofs.proof_chain_step(mut chain_state, js_hash(st)))
+    }
+    (log, chain, st, reached)
+}
+
+/// Walk around the shortcut building from a to b through the corridor row
+/// r2 (three phases: along the column, along the row, back along the
+/// column), with the same controller and no jump. Returns the end state,
+/// whether b was reached and the ticks used.
+fn js_run_around(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, a: u64, b: u64, r2: i64, cap: u64) -> (JsState, bool, u64) {
+    let boxes = sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new())
+    let ac = sang.env.procgen.proc_grid_center(d.grid, (a % 9u64).to_i64(), (a / 9u64).to_i64())
+    let bc = sang.env.procgen.proc_grid_center(d.grid, (b % 9u64).to_i64(), (b / 9u64).to_i64())
+    let rc = sang.env.procgen.proc_grid_center(d.grid, 0i64, r2)
+    let st = js_initial(ac.x, ac.z, boxes, d.grid.cell, d.grid.min_x, d.grid.min_z)
+    let north = r2 < (a / 9u64).to_i64()
+    let word1 = if north { 1u32 } else { 2u32 }
+    let word3 = if north { 2u32 } else { 1u32 }
+    let word2 = if bc.x > ac.x { 8u32 } else { 4u32 }
+    let reached = false
+    let phase = 0u64
+    for _ in 0u64..cap {
+        if std.f32.abs(bc.x - st.x) < 0.4f32 && std.f32.abs(bc.z - st.z) < 0.4f32 { reached = true; break }
+        let word = word1
+        if phase == 0u64 && ((north && st.z <= rc.z + 0.3f32) || (!north && st.z >= rc.z - 0.3f32)) { phase = 1u64 }
+        if phase == 1u64 {
+            word = word2
+            if (bc.x > ac.x && st.x >= bc.x - 0.3f32) || (bc.x < ac.x && st.x <= bc.x + 0.3f32) { phase = 2u64 }
+        }
+        if phase == 2u64 { word = word3 }
+        st = js_step(st, word)
+    }
+    let ticks = st.ticks
+    (st, reached, ticks)
+}
+
+test "missions: a jump scenario crosses the shortcut end to end, replays bit for bit and beats the walk around" {
+    provide { std.sys.Host } {
+        let done = false
+        for seed in 0u64..200u64 {
+            let d = sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
+            let gen = sang.env.procgen.mission_generate(d, seed, .Infiltration, false)
+            match gen.layout {
+                .None => {},
+                .Some(m) => {
+                    let sc = m.shortcut
+                    if sc == sang.env.procgen.MISSION_NONE { continue }
+                    let col = (sc % 9u64).to_i64()
+                    let row = (sc / 9u64).to_i64()
+                    // east-west crossing only: a = west neighbour, b = east neighbour
+                    if col < 1i64 || col > 7i64 { continue }
+                    let a = sc - 1u64
+                    let b = sc + 1u64
+                    if !js_free(d, m, a) || !js_free(d, m, b) { continue }
+                    // corridor row around the shortcut building
+                    let r2 = if row > 0i64 { row - 1i64 } else { row + 1i64 }
+                    let c1 = ((r2 * 9i64) + col - 1i64).to_u64()
+                    let c2 = ((r2 * 9i64) + col).to_u64()
+                    let c3 = ((r2 * 9i64) + col + 1i64).to_u64()
+                    if !js_free(d, m, c1) || !js_free(d, m, c2) || !js_free(d, m, c3) { continue }
+                    // jump run through the shortcut
+                    let (log, chain, st, reached) = js_run_line(d, m, a, b, sc, true, 600u64)
+                    if !reached { continue }
+                    assert st.err == 0u64
+                    let t_jump = st.ticks
+                    // replay bit for bit
+                    let boxes = sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new())
+                    let ac = sang.env.procgen.proc_grid_center(d.grid, (a % 9u64).to_i64(), (a / 9u64).to_i64())
+                    let (fin, prints) = sang.proofs.replay_run(log, js_initial(ac.x, ac.z, boxes, d.grid.cell, d.grid.min_x, d.grid.min_z), js_map, js_step, js_hash)
+                    assert prints.len() == chain.len()
+                    for i in 0u64..chain.len() { assert prints[i] == chain[i] }
+                    assert fin.x.to_bits() == st.x.to_bits()
+                    assert fin.y.to_bits() == st.y.to_bits()
+                    assert fin.z.to_bits() == st.z.to_bits()
+                    assert fin.err == 0u64
+                    // the same words without the jump bit are blocked at the shortcut
+                    let (_, _, stp, reached2) = js_run_line(d, m, a, b, sc, false, 4u64 * t_jump)
+                    assert !reached2
+                    assert stp.err == 0u64
+                    let scenter = sang.env.procgen.proc_grid_center(d.grid, (sc % 9u64).to_i64(), (sc / 9u64).to_i64())
+                    assert stp.x < scenter.x - 2.0f32
+                    assert stp.x > ac.x + 1.0f32
+                    // the walk around the building with the same controller is slower
+                    let (sta, reached_a, t_around) = js_run_around(d, m, a, b, r2, 2400u64)
+                    assert sta.err == 0u64
+                    assert reached_a
+                    assert t_jump < t_around
+                    pf_out("JS|seed=${seed}|t_jump=${t_jump}|t_around=${t_around}|t_blocked=${stp.ticks}\n")
+                    done = true
+                    break
+                },
+            }
+        }
+        assert done
+    }
+}
