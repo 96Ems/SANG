@@ -536,8 +536,11 @@ are real memory costs.
   have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
   second itinerary). With the exact segment clearance of
   `sang.nav.grid`, 1000 of 1000 seeds are accepted. `proofs --district-map
-  <seed>` prints the map, the bot status and its positions. It does not measure jumping
-  variants or render budgets.
+  <seed>` prints the map, the bot status and its positions. It also measures the render
+  budget of every seed — the cost actually submitted, computed without a GPU by the same
+  builders the renderer uses — and rejects a seed over the limit with the `render_budget`
+  cause (value and limit in the JSON); jumping variants are measured by the missions gate,
+  not here.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
