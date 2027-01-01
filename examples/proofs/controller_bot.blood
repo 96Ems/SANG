@@ -1,0 +1,118 @@
+namespace proofs
+
+// Shared controller machinery for the proofs example: the jump scenario of
+// missions_tests.blood and the real-controller gate (controller_gate.blood)
+// both drive sang.move.controller through these helpers, so the movement
+// code exists once.
+//
+// JsState carries the controller state fields plus the solid boxes and the
+// grid frame, so js_step can rebuild the query world exactly like the
+// recording did (the replay_run contract). The gate calls js_step_core with
+// a world built once per play instead of once per tick.
+
+/// Jump bit of an input word.
+const JS_JUMP: u32 = 16u32
+
+/// Primitive-only replay state of a controller scenario: the controller
+/// state fields plus the solid boxes and the grid frame, so the step can
+/// rebuild the query world exactly like the recording did.
+struct JsState {
+    x: f32
+    y: f32
+    z: f32
+    vx: f32
+    vy: f32
+    vz: f32
+    grounded: bool
+    ticks: u64
+    err: u64
+    boxes: Vec<sang.env.procgen.WorldBox>
+    cell: f32
+    min_x: f32
+    min_z: f32
+}
+
+fn js_initial(x: f32, z: f32, boxes: Vec<sang.env.procgen.WorldBox>, cell: f32, min_x: f32, min_z: f32) -> JsState {
+    JsState { x: x, y: 0.0f32, z: z, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, grounded: true, ticks: 0u64, err: 0u64, boxes: boxes.clone(), cell: cell, min_x: min_x, min_z: min_z }
+}
+
+priv fn js_map(w: u32) -> u32 {
+    w
+}
+
+/// The query world of a box list: bounds grid, flat ground at y = 0, one
+/// solid per box. Collision, render and this world read the same boxes.
+fn js_world(boxes: Vec<sang.env.procgen.WorldBox>, cell: f32, min_x: f32, min_z: f32) -> sang.r#move.controller.MoveWorld {
+    let w = sang.r#move.controller.move_world_new_bounds(cell, min_x, min_z, 9u64, 9u64)
+    sang.r#move.controller.move_world_set_ground_y(mut w, 0.0f32)
+    for b in boxes {
+        let _ = sang.r#move.controller.move_world_add_box(mut w, b.x0, b.z0, b.x1, b.z1, 0.0f32, b.height)
+    }
+    w
+}
+
+/// Records a refused controller step in the state instead of dropping it:
+/// the scenario assertions and the replay hash both see it.
+fn js_fail(move s: JsState, code: u64) -> JsState {
+    let st = s
+    st.err = code
+    st
+}
+
+/// One controller tick over an already built world: the word decides only
+/// the direction (bits 1/2/4/8 = N/S/W/E, diagonals combine) and the jump
+/// (JS_JUMP); move_step does all the movement. A MoveError is recorded in
+/// the state (1 config, 2 input, 3 state, 4 delta) instead of dropped.
+fn js_step_core(mut w: sang.r#move.controller.MoveWorld, move s: JsState, word: u32, cfg: sang.r#move.controller.MoveConfig) -> JsState {
+    let st = s
+    let dx = if word & 8u32 != 0u32 { 1.0f32 } else if word & 4u32 != 0u32 { -1.0f32 } else { 0.0f32 }
+    let dz = if word & 2u32 != 0u32 { 1.0f32 } else if word & 1u32 != 0u32 { -1.0f32 } else { 0.0f32 }
+    let len = std.f32.sqrt(dx * dx + dz * dz)
+    let wish = if len > 0.0f32 { math.Vec3.new(dx / len, 0.0f32, dz / len) } else { math.Vec3.ZERO }
+    let input = sang.r#move.controller.MoveInput { wish_dir: wish, jump: (word & JS_JUMP) != 0u32 }
+    let ms = sang.r#move.controller.MoveState {
+        position: math.Vec3.new(st.x, st.y, st.z),
+        velocity: math.Vec3.new(st.vx, st.vy, st.vz),
+        grounded: st.grounded,
+        surface: if st.grounded { sang.r#move.controller.MoveSurface.Ground } else { sang.r#move.controller.MoveSurface.Air },
+        ground_normal: math.Vec3.Y,
+    }
+    let out = try { sang.r#move.controller.move_step(ms, input, cfg, mut w, sang.r#move.controller.MOVE_FIXED_DT)? } catch {
+        sang.r#move.controller.MoveError.InvalidConfig => return js_fail(st, 1u64),
+        sang.r#move.controller.MoveError.InvalidInput => return js_fail(st, 2u64),
+        sang.r#move.controller.MoveError.InvalidState => return js_fail(st, 3u64),
+        sang.r#move.controller.MoveError.InvalidDelta => return js_fail(st, 4u64),
+    }
+    st.x = out.state.position.x
+    st.y = out.state.position.y
+    st.z = out.state.position.z
+    st.vx = out.state.velocity.x
+    st.vy = out.state.velocity.y
+    st.vz = out.state.velocity.z
+    st.grounded = out.state.grounded
+    st.ticks = st.ticks + 1u64
+    st
+}
+
+/// The replay_run step: rebuilds the query world from the state boxes, so a
+/// replay re-derives the same positions from the log alone. The gate calls
+/// js_step_core directly with a world built once per play.
+priv fn js_step(move s: JsState, move word: u32) -> JsState {
+    let st = s
+    let w = js_world(st.boxes, st.cell, st.min_x, st.min_z)
+    js_step_core(mut w, st, word, sang.r#move.controller.MoveConfig {})
+}
+
+fn js_hash(s: JsState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_f32(mut h, s.x)
+    sang.proofs.proof_hash_f32(mut h, s.y)
+    sang.proofs.proof_hash_f32(mut h, s.z)
+    sang.proofs.proof_hash_f32(mut h, s.vx)
+    sang.proofs.proof_hash_f32(mut h, s.vy)
+    sang.proofs.proof_hash_f32(mut h, s.vz)
+    sang.proofs.proof_hash_bool(mut h, s.grounded)
+    sang.proofs.proof_hash_u64(mut h, s.ticks)
+    sang.proofs.proof_hash_u64(mut h, s.err)
+    sang.proofs.proof_hasher_value(h)
+}

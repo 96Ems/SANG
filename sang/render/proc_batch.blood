@@ -350,3 +350,82 @@ priv fn proc_buckets_by_height(b: ProcBatch) -> Vec<u64> {
     }
     order
 }
+
+// ---------------------------------------------------------------------------
+// Render cost of a batch, computed without a GPU
+// ---------------------------------------------------------------------------
+
+/// The render cost of a batch as actually submitted, computed without a GPU:
+/// the batch goes through proc_batch_scene and gpu_model_build_static, the
+/// same pure builders the upload path uses, so these counts cannot diverge
+/// from the geometry really built. cast_shadow counts the shadow-pass draw
+/// of the model (one per casting model, drawn when a shadow-casting light is
+/// set). An empty batch costs nothing. Fails only when the scene builder
+/// refuses the batch (inconsistent lengths), which batcher output never
+/// produces.
+pub struct ProcBatchCost {
+    pub models: u64 = 0u64         // static models uploaded (1 when non-empty)
+    pub instances: u64 = 0u64      // instances submitted per frame (one per model)
+    pub draws: u64 = 0u64          // color-pass draws per frame (side ranges present)
+    pub shadow_draws: u64 = 0u64   // shadow-pass draws per frame (casting models)
+    pub primitives: u64 = 0u64     // non-empty buckets, one primitive each
+    pub triangles: u64 = 0u64      // indices / 3
+    pub vertices: u64 = 0u64       // bind vertices uploaded once
+    pub materials: u64 = 0u64      // materials deduplicated by value
+    pub lights: u64 = 0u64         // always 0: a batch submits no light
+    pub static_bytes: u64 = 0u64   // one-time upload: vertices + indices + materials
+    pub instance_bytes: u64 = 0u64 // per frame: instances x gpu_instance_stride()
+}
+
+/// The cost of one batch submitted as one static model with one instance per
+/// frame. Draws follow the renderer: single-sided triangles draw first, then
+/// double-sided ones, one instanced draw per non-empty range (model_split_faces
+/// orders them so); the shadow pass draws once per casting model. Bytes follow
+/// the upload path (need_model): vertices x size_of<GpuSkinVertex> + indices x 4
+/// + materials x size_of<GpuModelMaterial> once, then instances x
+/// gpu_instance_stride() per frame. A batch never submits a light.
+pub fn proc_batch_cost(b: ProcBatch, cast_shadow: bool) -> ProcBatchCost fails { sang.assets.gltf.GlbError } {
+    if proc_batch_triangle_count(b) == 0u64 { return ProcBatchCost {} }
+    let scene = proc_batch_scene(b)
+    let primitives = scene.primitives.len()
+    let data = gpu_model_build_static(scene)?
+    let one = 0u64
+    let both = 0u64
+    for t in 0u64..data.indices.len() / 3u64 {
+        let v = data.indices[t * 3u64].to_u64()
+        let m = std.num.min(data.vertices[v].mat_pad.x.to_u64(), data.materials.len() - 1u64)
+        if data.materials[m].flags & GPU_MAT_DOUBLE_SIDED != 0u32 { both += 1u64 } else { one += 1u64 }
+    }
+    let vertex_bytes = std.mem.size_of<sang.core.render_api.GpuSkinVertex>()
+    let material_bytes = std.mem.size_of<sang.core.render_api.GpuModelMaterial>()
+    ProcBatchCost {
+        models: 1u64,
+        instances: 1u64,
+        draws: (if one > 0u64 { 1u64 } else { 0u64 }) + (if both > 0u64 { 1u64 } else { 0u64 }),
+        shadow_draws: if cast_shadow { 1u64 } else { 0u64 },
+        primitives: primitives,
+        triangles: data.indices.len() / 3u64,
+        vertices: data.vertices.len(),
+        materials: data.materials.len(),
+        lights: 0u64,
+        static_bytes: data.vertices.len() * vertex_bytes + data.indices.len() * 4u64 + data.materials.len() * material_bytes,
+        instance_bytes: gpu_instance_stride(),
+    }
+}
+
+/// The sum of two costs: two batches submitted as two models.
+pub fn proc_batch_cost_add(a: ProcBatchCost, b: ProcBatchCost) -> ProcBatchCost {
+    ProcBatchCost {
+        models: a.models + b.models,
+        instances: a.instances + b.instances,
+        draws: a.draws + b.draws,
+        shadow_draws: a.shadow_draws + b.shadow_draws,
+        primitives: a.primitives + b.primitives,
+        triangles: a.triangles + b.triangles,
+        vertices: a.vertices + b.vertices,
+        materials: a.materials + b.materials,
+        lights: a.lights + b.lights,
+        static_bytes: a.static_bytes + b.static_bytes,
+        instance_bytes: a.instance_bytes + b.instance_bytes,
+    }
+}

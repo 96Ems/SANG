@@ -406,13 +406,15 @@ Not built: interior geometry (interiors are described only).
 pub fn world_geometry(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatch
 pub fn mission_geometry(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, st: sang.env.procgen.MissionState) -> sang.render.ProcBatch
 pub fn mission_markers(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout) -> sang.render.ProcBatch
+pub fn world_render_cost(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatchCost
+pub fn mission_render_cost(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, st: sang.env.procgen.MissionState) -> sang.render.ProcBatchCost
 ```
 
 One box per `world_boxes` box, batched by `sang.render.proc_batch`, no GLB. This package
-depends on `sang.render`; `sang.env.procgen` does not. The district gate (examples/proofs)
-cannot check it without depending on `sang.render` too, so the same-boxes invariant is
+depends on `sang.render`; `sang.env.procgen` does not. The same-boxes invariant is
 tested here: ten triangles per live box, and collision and geometry keep exactly the same
-boxes after a refused non-finite retouch. The same package batches the mission
+boxes after a refused non-finite retouch. The district gate (examples/proofs) depends on
+this package too and checks the render cost of every seed with it (see below). The same package batches the mission
 overlay: `mission_geometry(d, m, st)` emits one box per solid box of
 `mission_boxes(d, m, st)` — door panel, street barriers and jump shortcut in
 their own colours, distinct from each other and from the district — so mission
@@ -420,6 +422,18 @@ geometry and mission collision cannot disagree in any state; when the door
 opens, its panel box leaves both lists and the passage becomes visible and
 free. `mission_markers(d, m)` adds flat key and objective pads that carry no
 collision box.
+
+The render cost of a scene is measured without a GPU by the same builders the upload path
+uses: `world_render_cost(d)` and `mission_render_cost(d, m, st)` run the batch through
+`sang.render.proc_batch_cost`, which goes through `proc_batch_scene` and
+`gpu_model_build_static` and counts what is actually submitted — models, instances, color
+and shadow draws, primitives (lots), triangles, vertices, deduplicated materials, lights
+(always 0: a batch submits none), the one-time static bytes (vertices + indices +
+materials) and the per-frame instance bytes (`gpu_instance_stride` each). Two scenes
+add up with `proc_batch_cost_add` (a mission scene is its geometry plus its markers). The
+district gate uses these counts as its render budget: a seed whose heaviest scene (the district
+alone or, in each mission variant that generates, the mission scene in the initial state)
+exceeds the limit is rejected with the typed `render_budget` cause.
 
 ## Missions — `sang.env.procgen` (`sang/env/procgen/procgen_mission.blood`)
 

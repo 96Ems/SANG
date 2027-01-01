@@ -2,8 +2,9 @@
 ///
 /// Each seed builds a 9x9 district with sang.env.procgen.world_district (variant
 /// 0). Every seed is shaped first (route, turns, detour, goal, decor; no bot), then
-/// played by the real traversal bot (walk_bot_advance, the step the replay uses
-/// too) over a collision world made from world_boxes. A run is accepted only when
+/// played by the walk bot (walk_bot_advance, the circle step the replay uses
+/// too) over a collision world made from world_boxes. The real capsule
+/// controller (sang.move.controller) is gated separately by proofs --controller. A run is accepted only when
 /// every check passes: spawn and goal clearance, a planned route, no collision, the
 /// goal reached within the radius, the tick budget, and a replay with the same bits.
 /// A rejected seed keeps its typed cause and the command that reproduces it
@@ -33,8 +34,30 @@
 ///   - goal_exit_permille: at most 300 per mille of the goals on an exit (measured 130 to
 ///     175).
 ///   - decor_distinct_permille: at least 950 per mille (measured 1000).
+///   - render_triangles_max: the heaviest submitted scene of a seed at most
+///     DISTRICT_MAX_SCENE_TRIANGLES triangles (measured p50 494, p95 564, max
+///     614 over the 5 lots; limit 640, margin 26 over the worst max, and it
+///     refuses a doubled decor measured at 664 to 674).
+///   - render_models_max: at most DISTRICT_MAX_SCENE_MODELS submitted models
+///     (measured max 2; limit 2).
+///   - render_draws_max: at most DISTRICT_MAX_SCENE_DRAWS color-pass draws
+///     (measured max 2; limit 4).
 ///
-/// Not measured here: jumping variants and render budgets.
+/// Render budgets: every seed also measures the render cost actually submitted
+/// for it, computed without a GPU by the same builders the renderer uses
+/// (sang.env.procgen_geometry through sang.render.proc_batch_scene and
+/// gpu_model_build_static): the district alone and, in each mission variant that
+/// generates (infiltration, infiltration without jump, chase), the mission scene
+/// in the initial state (door closed, one box more than open). A seed whose
+/// heaviest scene exceeds a limit is rejected with the typed cause render_budget,
+/// its value and the limit, replayable with proofs --district <seed>, and counted
+/// in the reject rate. Instances, triangles, primitives (lots), draws, lights
+/// (always 0: a batch submits none) and the instance and static bytes are
+/// reported under render in the JSON (schema_version 3).
+///
+/// Not measured here: jumping variants (measured by the missions gate) and GPU
+/// frame time (needs a card; the render section counts what is submitted, not
+/// the time it takes).
 namespace proofs
 
 /// Speed of the traversal bot in the district gate, in metres per second.
@@ -70,6 +93,26 @@ const DISTRICT_LENGTH_P50: u64 = 8u64
 const DISTRICT_OPEN_MAX_PERMILLE: u64 = 900u64
 const DISTRICT_GOAL_EXIT_MAX_PERMILLE: u64 = 300u64
 const DISTRICT_DECOR_DISTINCT_PERMILLE: u64 = 950u64
+/// Render budget limits of one submitted scene, set from the measured
+/// distribution over 5 lots of 1000 seeds (bases 0, 12345, 40000, 77777,
+/// 999983). Worst observed lot: triangles p50 494, p95 564, max 614; models
+/// max 2 (one model for the district alone, two for a mission scene,
+/// geometry plus markers); draws max 2, instances max 2, static bytes max
+/// 125640, instance bytes max 288, lights 0, scenes 3982 to 4000 per lot.
+/// Each limit keeps a written margin from that worst lot: triangles 640
+/// keeps 26 over the worst max 614 (4 per cent) and still refuses a
+/// doubled decor, whose measured max is 664 to 674 over the same 5 lots
+/// (doubling mutant of proofs_tests.blood); models 2 is the measured
+/// maximum, so a scene split into more models than the district alone
+/// (1) or the mission scene (2) is refused; draws 4 bounds the side
+/// ranges of those models (two per model when double-sided materials
+/// appear). A seed over a limit is rejected with the render_budget cause.
+const DISTRICT_MAX_SCENE_TRIANGLES: u64 = 640u64
+const DISTRICT_MAX_SCENE_MODELS: u64 = 2u64
+const DISTRICT_MAX_SCENE_DRAWS: u64 = 4u64
+/// Histogram cap of the render triangles of a seed (values above clamp into
+/// the last bucket; the max is tracked separately).
+const DISTRICT_RENDER_TRIANGLES_CAP: u64 = 8192u64
 /// Why one seed was not accepted, from the first failing check.
 @derive(Copy)
 enum DistrictOutcome {
@@ -82,6 +125,7 @@ enum DistrictOutcome {
     Missed
     Diverged
     Timeout
+    RenderBudget
 }
 
 /// The typed cause of a rejection, as named in the JSON report.
@@ -95,19 +139,32 @@ enum DistrictCause {
     GoalMissed
     Replay
     TickBudget
+    RenderBudget
 }
 
-/// One district run: outcome, target cell index, plan fingerprint and log.
+/// The render cost of a seed and its budget verdict: the heaviest scene
+/// submitted for it, measured with the same builders the renderer uses, so the
+/// counts cannot diverge from the geometry really built. over_value/over_limit
+/// hold the first exceeded budget (0 when within both).
+struct DistrictRender {
+    cost: sang.render.ProcBatchCost
+    scenes: u64
+    over_value: u64
+    over_limit: u64
+}
+
+/// One district run: outcome, target cell index, plan fingerprint, log and
+/// render cost.
 struct DistrictRun {
     seed: u64
     outcome: DistrictOutcome
     target: u64
     plan: u64
     log: sang.proofs.ReplayLog
+    render: DistrictRender
 }
 
 /// Rejected seeds per cause. Every cause is always written to the JSON.
-@derive(Copy)
 struct DistrictCauses {
     spawn: u64
     connectivity: u64
@@ -117,6 +174,7 @@ struct DistrictCauses {
     goal_missed: u64
     replay: u64
     tick_budget: u64
+    render_budget: u64
 }
 
 /// One check of the gate: its measured value, its limit, and whether it is
@@ -128,6 +186,20 @@ struct DistrictCheck {
     is_max: bool
     judged: bool
     pass: bool
+}
+
+/// The render figures of a batch, measured on every seed from the heaviest
+/// scene submitted for it.
+struct DistrictRenderStats {
+    tri_hist: Vec<u64>
+    triangles_max: u64
+    draws_max: u64
+    models_max: u64
+    instances_max: u64
+    static_bytes_max: u64
+    instance_bytes_max: u64
+    lights_max: u64
+    scenes: u64
 }
 
 /// Result of a batch of seeds.
@@ -156,6 +228,9 @@ struct DistrictReport {
     open_cell: u64
     decor_distinct: u64
     decor_variant_seeds: u64
+    render: DistrictRenderStats
+    reject_values: Vec<u64>
+    reject_limits: Vec<u64>
     checks: Vec<DistrictCheck>
     gate_ok: bool
 }
@@ -176,6 +251,7 @@ fn pf_outcome_cause(o: DistrictOutcome) -> Option<DistrictCause> {
         .Missed => .Some(.GoalMissed),
         .Diverged => .Some(.Replay),
         .Timeout => .Some(.TickBudget),
+        .RenderBudget => .Some(.RenderBudget),
     }
 }
 
@@ -190,6 +266,7 @@ fn pf_cause_name(c: DistrictCause) -> str {
         .GoalMissed => "goal_missed",
         .Replay => "replay",
         .TickBudget => "tick_budget",
+        .RenderBudget => "render_budget",
     }
 }
 
@@ -205,6 +282,7 @@ fn pf_outcome_status(o: DistrictOutcome) -> str {
         .Missed => "missed",
         .Diverged => "diverged",
         .Timeout => "timeout",
+        .RenderBudget => "render_budget",
     }
 }
 
@@ -244,16 +322,60 @@ fn pf_layout_hash(g: sang.env.procgen.ProcGrid) -> u64 {
     h
 }
 
+/// The first render budget a scene cost exceeds, (0, 0) when within both.
+fn pf_render_over(c: sang.render.ProcBatchCost) -> (u64, u64) {
+    if c.triangles > DISTRICT_MAX_SCENE_TRIANGLES { return (c.triangles, DISTRICT_MAX_SCENE_TRIANGLES) }
+    if c.models > DISTRICT_MAX_SCENE_MODELS { return (c.models, DISTRICT_MAX_SCENE_MODELS) }
+    if c.draws > DISTRICT_MAX_SCENE_DRAWS { return (c.draws, DISTRICT_MAX_SCENE_DRAWS) }
+    (0u64, 0u64)
+}
+
+/// The render cost of a seed: the heaviest of its scenes — the district alone
+/// and, in each mission variant that generates (infiltration, infiltration
+/// without jump, chase), the mission scene in the initial state — with the
+/// budget verdict of the first scene that exceeds a limit. scenes counts how
+/// many scenes were measured.
+fn pf_seed_render(d: sang.env.procgen.WorldDistrict, seed: u64) -> DistrictRender fails { sang.assets.gltf.GlbError } {
+    let first = sang.env.procgen_geometry.world_render_cost(d)?
+    let over = pf_render_over(first)
+    let worst = first
+    let over_value = over.0
+    let over_limit = over.1
+    let scenes = 1u64
+    for v in 0u64..3u64 {
+        let kind: sang.env.procgen.MissionKind = if v == 2u64 { .Chase } else { .Infiltration }
+        let gen = sang.env.procgen.mission_generate(d, seed, kind, v == 1u64)
+        match gen.layout {
+            .Some(m) => {
+                let c = sang.env.procgen_geometry.mission_render_cost(d, m, sang.env.procgen.mission_state_new())?
+                scenes += 1u64
+                let o = pf_render_over(c)
+                if c.triangles > worst.triangles { worst = c }
+                if over_value == 0u64 {
+                    over_value = o.0
+                    over_limit = o.1
+                }
+            },
+            .None => {},
+        }
+    }
+    DistrictRender { cost: worst, scenes: scenes, over_value: over_value, over_limit: over_limit }
+}
+
 /// Plays one seed with the generator build and the traversal bot. The collision
 /// world is made from world_boxes, the same boxes as the geometry, and the goal
 /// is the district's own target intersection.
-fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictRun {
+fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictRun fails { sang.assets.gltf.GlbError } {
     let district = build(seed)
     let budget = pf_budget_ticks(pf_ideal_ticks(district))
     let log = sang.proofs.replay_new(seed)
     let plan = pf_layout_hash(district.grid)
+    let render = pf_seed_render(district, seed)?
     if district.goal == sang.env.procgen.WORLD_NONE {
-        return DistrictRun { seed: seed, outcome: .NoTarget, target: 0u64, plan: plan, log: log }
+        return DistrictRun { seed: seed, outcome: .NoTarget, target: 0u64, plan: plan, log: log, render: render }
+    }
+    if render.over_value > 0u64 {
+        return DistrictRun { seed: seed, outcome: .RenderBudget, target: district.goal, plan: plan, log: log, render: render }
     }
     let target = district.goal
     let col = (target % 9u64).to_i64()
@@ -267,14 +389,14 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) 
     let start = sang.env.procgen.proc_grid_center(district.grid, 0i64, 4i64)
     let goal = sang.env.procgen.proc_grid_center(district.grid, col, row)
     if !pf_point_clear(district.grid, start.x, start.z) {
-        return DistrictRun { seed: seed, outcome: .SpawnBlocked, target: target, plan: plan, log: log }
+        return DistrictRun { seed: seed, outcome: .SpawnBlocked, target: target, plan: plan, log: log, render: render }
     }
     if !pf_point_clear(district.grid, goal.x, goal.z) {
-        return DistrictRun { seed: seed, outcome: .ClearanceBlocked, target: target, plan: plan, log: log }
+        return DistrictRun { seed: seed, outcome: .ClearanceBlocked, target: target, plan: plan, log: log, render: render }
     }
     let bot = sang.proofs.walk_bot_new(RADIUS)
     if !sang.proofs.walk_bot_plan(mut bot, grid, start.x, start.z, goal.x, goal.z) {
-        return DistrictRun { seed: seed, outcome: .NoPath, target: target, plan: plan, log: log }
+        return DistrictRun { seed: seed, outcome: .NoPath, target: target, plan: plan, log: log, render: render }
     }
     let x = start.x
     let z = start.z
@@ -284,13 +406,13 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) 
         z = nz
         sang.proofs.replay_push(mut log, step.input)
         if step.stuck {
-            return DistrictRun { seed: seed, outcome: .Stuck, target: target, plan: plan, log: log }
+            return DistrictRun { seed: seed, outcome: .Stuck, target: target, plan: plan, log: log, render: render }
         }
         if step.done {
             let dx = x - goal.x
             let dz = z - goal.z
             if dx * dx + dz * dz > RADIUS * RADIUS {
-                return DistrictRun { seed: seed, outcome: .Missed, target: target, plan: plan, log: log }
+                return DistrictRun { seed: seed, outcome: .Missed, target: target, plan: plan, log: log, render: render }
             }
             let rx = start.x
             let rz = start.z
@@ -300,12 +422,12 @@ fn pf_district_run(seed: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) 
                 rz = pos.1
             }
             if log.seed != seed || rx.to_bits() != x.to_bits() || rz.to_bits() != z.to_bits() {
-                return DistrictRun { seed: seed, outcome: .Diverged, target: target, plan: plan, log: log }
+                return DistrictRun { seed: seed, outcome: .Diverged, target: target, plan: plan, log: log, render: render }
             }
-            return DistrictRun { seed: seed, outcome: .Accepted, target: target, plan: plan, log: log }
+            return DistrictRun { seed: seed, outcome: .Accepted, target: target, plan: plan, log: log, render: render }
         }
     }
-    DistrictRun { seed: seed, outcome: .Timeout, target: target, plan: plan, log: log }
+    DistrictRun { seed: seed, outcome: .Timeout, target: target, plan: plan, log: log, render: render }
 }
 
 /// Plays seeds first .. first + count - 1 and gathers the gate figures. A
@@ -384,9 +506,9 @@ priv fn pf_check(move name: str, value: u64, limit: u64, is_max: bool, judged: b
 /// Plays seeds first .. first + count - 1 and gathers the gate figures. A
 /// rejected seed never stops the batch. The shape figures (routes, turns, loops,
 /// open cells, goal) are measured on every seed; the bot figures on the accepted.
-fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictReport {
+fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.WorldDistrict) -> DistrictReport fails { sang.assets.gltf.GlbError } {
     let accepted = 0u64
-    let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, no_target: 0u64, goal_missed: 0u64, replay: 0u64, tick_budget: 0u64 }
+    let causes = DistrictCauses { spawn: 0u64, connectivity: 0u64, clearance: 0u64, collision: 0u64, no_target: 0u64, goal_missed: 0u64, replay: 0u64, tick_budget: 0u64, render_budget: 0u64 }
     let reject_seeds: Vec<u64> = []
     let reject_causes: Vec<DistrictCause> = []
     let plans: Vec<u64> = []
@@ -403,6 +525,17 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
     let open_counts = Vec.filled(81u64, 0u64)
     let decor_all: Vec<u64> = []
     let decor_variant_seeds = 0u64
+    let render_tri_hist = Vec.filled(DISTRICT_RENDER_TRIANGLES_CAP + 1u64, 0u64)
+    let render_triangles_max = 0u64
+    let render_draws_max = 0u64
+    let render_models_max = 0u64
+    let render_instances_max = 0u64
+    let render_static_bytes_max = 0u64
+    let render_instance_bytes_max = 0u64
+    let render_lights_max = 0u64
+    let render_scenes = 0u64
+    let reject_values: Vec<u64> = []
+    let reject_limits: Vec<u64> = []
     for k in 0u64..count {
         let seed = first + k
         let dd = build(seed)
@@ -435,11 +568,23 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
         turns_hist[sh.turns] = turns_hist[sh.turns] + 1u64
         if sh.alt { alt_count += 1u64 }
         if sh.goal_exit { goal_exit_count += 1u64 }
-        let run = pf_district_run(seed, build)
+        let run = pf_district_run(seed, build)?
+        render_scenes += run.render.scenes
+        let rt = if run.render.cost.triangles > DISTRICT_RENDER_TRIANGLES_CAP { DISTRICT_RENDER_TRIANGLES_CAP } else { run.render.cost.triangles }
+        render_tri_hist[rt] = render_tri_hist[rt] + 1u64
+        if run.render.cost.triangles > render_triangles_max { render_triangles_max = run.render.cost.triangles }
+        if run.render.cost.draws > render_draws_max { render_draws_max = run.render.cost.draws }
+        if run.render.cost.models > render_models_max { render_models_max = run.render.cost.models }
+        if run.render.cost.instances > render_instances_max { render_instances_max = run.render.cost.instances }
+        if run.render.cost.static_bytes > render_static_bytes_max { render_static_bytes_max = run.render.cost.static_bytes }
+        if run.render.cost.instance_bytes > render_instance_bytes_max { render_instance_bytes_max = run.render.cost.instance_bytes }
+        if run.render.cost.lights > render_lights_max { render_lights_max = run.render.cost.lights }
         match pf_outcome_cause(run.outcome) {
             .Some(cause) => {
                 reject_seeds.push(seed)
                 reject_causes.push(cause)
+                reject_values.push(run.render.over_value)
+                reject_limits.push(run.render.over_limit)
                 match cause {
                     .Spawn => { causes.spawn = causes.spawn + 1u64 },
                     .Connectivity => { causes.connectivity = causes.connectivity + 1u64 },
@@ -449,6 +594,7 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
                     .GoalMissed => { causes.goal_missed = causes.goal_missed + 1u64 },
                     .Replay => { causes.replay = causes.replay + 1u64 },
                     .TickBudget => { causes.tick_budget = causes.tick_budget + 1u64 },
+                    .RenderBudget => { causes.render_budget = causes.render_budget + 1u64 },
                 }
             },
             .None => {
@@ -508,9 +654,23 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
     checks.push(pf_check("open_max_permille", open_max, DISTRICT_OPEN_MAX_PERMILLE, true, shape_judged))
     checks.push(pf_check("goal_exit_permille", goal_exit_count * 1000u64 / count, DISTRICT_GOAL_EXIT_MAX_PERMILLE, true, shape_judged))
     checks.push(pf_check("decor_distinct_permille", decor_distinct * 1000u64 / count, DISTRICT_DECOR_DISTINCT_PERMILLE, false, shape_judged))
+    checks.push(pf_check("render_triangles_max", render_triangles_max, DISTRICT_MAX_SCENE_TRIANGLES, true, judged))
+    checks.push(pf_check("render_models_max", render_models_max, DISTRICT_MAX_SCENE_MODELS, true, judged))
+    checks.push(pf_check("render_draws_max", render_draws_max, DISTRICT_MAX_SCENE_DRAWS, true, judged))
     let gate_ok = true
     for c in checks {
         if !c.pass { gate_ok = false }
+    }
+    let render_stats = DistrictRenderStats {
+        tri_hist: render_tri_hist,
+        triangles_max: render_triangles_max,
+        draws_max: render_draws_max,
+        models_max: render_models_max,
+        instances_max: render_instances_max,
+        static_bytes_max: render_static_bytes_max,
+        instance_bytes_max: render_instance_bytes_max,
+        lights_max: render_lights_max,
+        scenes: render_scenes,
     }
     DistrictReport {
         first: first,
@@ -537,6 +697,9 @@ fn pf_districts_run(first: u64, count: u64, build: fn(u64) -> sang.env.procgen.W
         open_cell: open_cell,
         decor_distinct: decor_distinct,
         decor_variant_seeds: decor_variant_seeds,
+        render: render_stats,
+        reject_values: reject_values,
+        reject_limits: reject_limits,
         checks: checks,
         gate_ok: gate_ok,
     }
@@ -555,11 +718,13 @@ fn pf_percentile(hist: Vec<u64>, accepted: u64, pct: u64) -> u64 {
     0u64
 }
 
-/// The stable JSON report (schema_version 2) of a batch.
+/// The stable JSON report (schema_version 3) of a batch: schema 2 plus the
+/// render section, the render_budget cause with its value and limit, and
+/// not_measured as name/reason objects.
 fn pf_districts_json(r: DistrictReport) -> str {
     let rejected = r.reject_seeds.len()
     let permille = if r.count == 0u64 { 0u64 } else { rejected * 1000u64 / r.count }
-    let out: str = "{\"schema_version\": 2, \"first_seed\": "
+    let out: str = "{\"schema_version\": 3, \"first_seed\": "
     out.push(pf_json_quote(std.text.show(r.first)))
     out.push(", \"count\": ")
     out.push(std.text.show(r.count))
@@ -573,14 +738,18 @@ fn pf_districts_json(r: DistrictReport) -> str {
     out.push("\"spawn\": ${r.causes.spawn}, \"connectivity\": ${r.causes.connectivity}, \"clearance\": ${r.causes.clearance}")
     out.push(", \"collision\": ${r.causes.collision}, \"no_target\": ${r.causes.no_target}, \"goal_missed\": ${r.causes.goal_missed}")
     out.push(", \"replay\": ${r.causes.replay}")
-    out.push(", \"tick_budget\": ${r.causes.tick_budget}}")
+    out.push(", \"tick_budget\": ${r.causes.tick_budget}, \"render_budget\": ${r.causes.render_budget}}")
     out.push(", \"rejects\": [")
     let i = 0u64
     while i < rejected {
         if i > 0u64 { out.push(", ") }
         let seed = r.reject_seeds[i]
         let cause = pf_cause_name(r.reject_causes[i])
-        out.push("{\"seed\": \"${seed}\", \"cause\": \"${cause}\", \"reproduce\": \"proofs --district ${seed}\"}")
+        out.push("{\"seed\": \"${seed}\", \"cause\": \"${cause}\", \"reproduce\": \"proofs --district ${seed}\"")
+        if cause == "render_budget" {
+            out.push(", \"value\": ${r.reject_values[i]}, \"limit\": ${r.reject_limits[i]}")
+        }
+        out.push("}")
         i += 1u64
     }
     out.push("]")
@@ -605,7 +774,10 @@ fn pf_districts_json(r: DistrictReport) -> str {
     let p50 = pf_percentile(r.tick_hist, r.accepted, 50u64)
     let p95 = pf_percentile(r.tick_hist, r.accepted, 95u64)
     out.push(", \"ticks\": {\"p50\": ${p50}, \"p95\": ${p95}, \"max\": ${r.ticks_max}, \"ratio_permille\": {\"p50\": ${pf_percentile(r.ratio_hist, r.accepted, 50u64)}, \"p95\": ${pf_percentile(r.ratio_hist, r.accepted, 95u64)}, \"max\": ${r.ratio_max}}, \"margin_permille\": ${DISTRICT_TICK_MARGIN_PERMILLE}, \"ticks_per_cell\": ${DISTRICT_TICKS_PER_CELL}}")
-    out.push(", \"not_measured\": [\"jump_variants\", \"render_budgets\"]")
+    let rp50 = pf_percentile(r.render.tri_hist, r.count, 50u64)
+    let rp95 = pf_percentile(r.render.tri_hist, r.count, 95u64)
+    out.push(", \"render\": {\"scenes\": ${r.render.scenes}, \"triangles\": {\"p50\": ${rp50}, \"p95\": ${rp95}, \"max\": ${r.render.triangles_max}, \"limit\": ${DISTRICT_MAX_SCENE_TRIANGLES}}, \"draws\": {\"max\": ${r.render.draws_max}, \"limit\": ${DISTRICT_MAX_SCENE_DRAWS}}, \"models\": {\"max\": ${r.render.models_max}, \"limit\": ${DISTRICT_MAX_SCENE_MODELS}}, \"instances\": {\"max\": ${r.render.instances_max}}, \"static_bytes\": {\"max\": ${r.render.static_bytes_max}}, \"instance_bytes\": {\"max\": ${r.render.instance_bytes_max}}, \"lights\": {\"max\": ${r.render.lights_max}}}")
+    out.push(", \"not_measured\": [{\"name\": \"jump_variants\", \"reason\": \"measured by the missions gate (proofs --missions), not by this report\"}, {\"name\": \"gpu_frame_time\", \"reason\": \"needs a GPU card; the render section counts what is submitted, not the time it takes\"}]")
     out.push(", \"gate\": {\"pass\": ${r.gate_ok}, \"checks\": [")
     let k = 0u64
     for c in r.checks {
@@ -655,7 +827,12 @@ fn pf_districts_cmd(rest: [str]) -> u8 needs { std.sys.Stdio } {
         pf_out("usage: the seed range goes past 18446744073709551615\n")
         return 2u8
     }
-    let report = pf_districts_run(first, count, pf_gen_real)
+    let report = try { pf_districts_run(first, count, pf_gen_real)? } catch {
+        err => {
+            pf_out("error: district geometry refused by the renderer: ${sang.assets.gltf.glb_error_message(err)}\n")
+            return 1u8
+        },
+    }
     pf_out(pf_districts_json(report))
     if report.gate_ok { 0u8 } else { 4u8 }
 }
@@ -668,7 +845,12 @@ fn pf_district_report(raw: str) -> u8 needs { std.sys.Stdio } {
             return 2u8
         },
     }
-    let run = pf_district_run(seed, pf_gen_real)
+    let run = try { pf_district_run(seed, pf_gen_real)? } catch {
+        err => {
+            pf_out("error: district geometry refused by the renderer: ${sang.assets.gltf.glb_error_message(err)}\n")
+            return 1u8
+        },
+    }
     let status = pf_outcome_status(run.outcome)
     let log = run.log
     let out = "{\"seed\":\"${seed}\",\"status\":\"${status}\",\"target_cell\":${run.target},\"ticks\":${log.inputs.len()},\"inputs\":["
@@ -676,7 +858,7 @@ fn pf_district_report(raw: str) -> u8 needs { std.sys.Stdio } {
         if i > 0u64 { out.push(",") }
         out.push(std.text.show(log.inputs[i]))
     }
-    out.push("]}\n")
+    out.push("],\"render\": {\"triangles\": ${run.render.cost.triangles}, \"draws\": ${run.render.cost.draws}, \"models\": ${run.render.cost.models}, \"instances\": ${run.render.cost.instances}, \"primitives\": ${run.render.cost.primitives}, \"vertices\": ${run.render.cost.vertices}, \"materials\": ${run.render.cost.materials}, \"lights\": ${run.render.cost.lights}, \"static_bytes\": ${run.render.cost.static_bytes}, \"instance_bytes\": ${run.render.cost.instance_bytes}, \"shadow_draws\": ${run.render.cost.shadow_draws}, \"scenes\": ${run.render.scenes}, \"over_value\": ${run.render.over_value}, \"over_limit\": ${run.render.over_limit}}}\n")
     pf_out(out)
     if status == "reached" { 0u8 } else { 4u8 }
 }
@@ -722,7 +904,12 @@ fn pf_district_map_cmd(raw: str) -> u8 needs { std.sys.Stdio } {
     }
     let d = pf_gen_real(seed)
     let rows = pf_map_rows(d)
-    let run = pf_district_run(seed, pf_gen_real)
+    let run = try { pf_district_run(seed, pf_gen_real)? } catch {
+        err => {
+            pf_out("error: district geometry refused by the renderer: ${sang.assets.gltf.glb_error_message(err)}\n")
+            return 1u8
+        },
+    }
     let status = pf_outcome_status(run.outcome)
     let world = sang.collision.collision_world_new_bounds(d.grid.cell, 0.0f32, 0.0f32, 9u64, 9u64)
     for w in sang.env.procgen.world_boxes(d) {
