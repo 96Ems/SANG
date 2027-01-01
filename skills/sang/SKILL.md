@@ -163,9 +163,9 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
   navigation, flow fields and line queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
   `sang.assets.gltf`, `math`): terrain heightfields, surface grids and the district
-  world (29 tests).
+  world (34 tests).
 - `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, deps `sang.env.procgen`,
-  `sang.render`, `math`): `world_geometry`, one box per world box (5 tests).
+  `sang.render`, `math`): `world_geometry`, one box per world box (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
   `sang.assets.gltf`, `math`): `fx_budget`, path helpers and `fx_emit_*` aura
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
@@ -641,7 +641,10 @@ dep `math`, no FFI/GPU/UI). Consumers add
   a stable id (`world_id`). `world_boxes` gives the solid boxes for collision;
   `world_apply_retouches` reapplies a layer of hand changes keyed by id. Traps: positions
   are world metres (district (dx, dz) starts at 36 dx, 36 dz); a removed element keeps its
-  slot with `live` false; a retouch whose id is gone is an orphan.
+  slot with `live` false; a retouch whose id is gone is an orphan; a shift with a
+  non-finite offset (NaN or infinity) is refused and counted in `refused`; district
+  indices beyond `WORLD_COORD_MAX` (200000) are refused with an empty district (f32
+  coordinate limit).
 - `sang/env/procgen_geometry/procgen_geometry.blood`: `world_geometry` batches the boxes of a
   district with `sang.render.proc_batch` (no GLB).
 

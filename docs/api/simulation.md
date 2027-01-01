@@ -356,8 +356,15 @@ pub fn world_lot_of(c: u64) -> u64
   so every yard is accessible.
 - **Goal**: a reachable street cell at least half the furthest distance from the start (and
   at least 8 steps); an exit is the goal in about 15 per cent of the seeds.
+- **Route**: the shortest path of open cells from the west exit (36) to the goal,
+  breadth-first with west, east, north, south neighbour order. The gate counts distinct
+  routes as distinct cell sequences of that route, not floating positions; two districts
+  with the same streets but different goals count as different routes.
 - **Detour** (`world_has_detour`): some cell of the route (not the start's access nor the
-  goal) can be closed while the goal stays reachable.
+  goal) can be closed while the goal stays reachable. Measured over 60000 seeds, 96.3 per
+  cent of districts have one; of those, 54.6 per cent keep an alternative route of the same
+  length (a bypass through open cells) and 45.4 per cent a strictly longer second itinerary
+  (2 to 16 cells longer).
 - **Decor** (seed, position and variant): building heights, room counts, door sides and
   prop kinds. A variant never changes the layout.
 - **Ids**: a prop's id is a hash of (its building, kind, lot index), so it is the same in
@@ -365,7 +372,14 @@ pub fn world_lot_of(c: u64) -> u64
 - **Retouches**: `WorldRetouchLayer` holds `Remove`, `Shift(WorldOffset)` or
   `Replace(kind)` entries keyed by id. A removed element keeps its slot with `live`
   false. A target that is gone is listed in `orphans`; it is never applied to another
-  element. `refused` counts ops that do not fit (shift or replace a building).
+  element. `refused` counts ops that do not fit (shift or replace a building) and shifts
+with a non-finite offset (NaN or infinity), which leave the prop unchanged.
+- **Coordinates**: district indices are limited to |dx|, |dz| <= `WORLD_COORD_MAX`
+  (200000). Beyond it the f32 world position (36 m per district) can no longer represent
+  the 4 m cells and the prop offsets - the first zero-width prop box was measured at
+  |dx| = 233017 - so `world_district` refuses with an empty district (no goal, no boxes)
+  instead of emitting degenerate boxes. Prop box widths drift by up to 0.2 m from
+  |dx| = 100000.
 
 ```text
 let d = sang.env.procgen.world_district(42u64, 0i64, 0i64, 0u64)
@@ -376,7 +390,7 @@ let report = world_apply_retouches(mut d, layer)  // report.applied, report.orph
 
 Public items: `WorldBiome` (`Dense`, `Garden`, `Works`), `world_biome_name`, `WorldInterior`,
 `WorldBuilding`, `WorldObject`, `WorldBox`, `WorldOffset`, `WorldRetouch`, `WorldRetouchOp`
-(`Remove`, `Shift`, `Replace`), `WorldRetouchLayer`, `WorldRetouchReport`, `WORLD_NONE`,
+(`Remove`, `Shift`, `Replace`), `WorldRetouchLayer`, `WorldRetouchReport`, `WORLD_NONE`, `WORLD_COORD_MAX`,
 `world_district_id`, `world_step`, `world_building_index`, `world_object_index`; kinds
 `WORLD_KIND_DISTRICT`, `WORLD_KIND_LAYOUT`, `WORLD_KIND_BIOME`, `WORLD_KIND_STREET`,
 `WORLD_KIND_LOT`, `WORLD_KIND_BUILDING`, `WORLD_KIND_INTERIOR`, `WORLD_KIND_OBJECT`,
@@ -391,7 +405,10 @@ pub fn world_geometry(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatc
 ```
 
 One box per `world_boxes` box, batched by `sang.render.proc_batch`, no GLB. This package
-depends on `sang.render`; `sang.env.procgen` does not.
+depends on `sang.render`; `sang.env.procgen` does not. The district gate (examples/proofs)
+cannot check it without depending on `sang.render` too, so the same-boxes invariant is
+tested here: ten triangles per live box, and collision and geometry keep exactly the same
+boxes after a refused non-finite retouch.
 
 ## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 
@@ -447,7 +464,9 @@ pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
 ```
 
 - **Refused input**: an unknown material or a degenerate surface adds nothing;
-  points outside the grid are ignored and count as solid.
+  points outside the grid and non-finite points are ignored and count as solid; a
+  non-finite or non-positive cell becomes 1 m and a non-finite origin becomes 0 in
+  `proc_grid_new`.
 - **Districts**: each signed district index addresses a 36 m square. A fixed
   cross connects all four neighbours; two interior streets give 36 layouts.
   Generate in any order. Use `proc_grid_is_open` for traversal and

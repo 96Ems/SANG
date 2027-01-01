@@ -191,10 +191,10 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
   `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
-  grids and the district world (29 tests).
+  grids and the district world (34 tests).
 - `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
   `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
-  (5 tests).
+  (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).
@@ -520,9 +520,15 @@ are real memory costs.
   the same bot, keeps going after a rejection, reports the typed cause and reproduction command of
   each one, and judges the player-facing figures (distinct street networks and routes, route share,
   turns, length, detours, open cells, goal on an exit, decor). Its checks are listed under
-  `gate.checks` in the JSON. The gate is not green yet: with the walk bot, 36 to 54 seeds per 1000
-  stop at block corners. `proofs --district-map <seed>` prints the map, the bot status and its
-  positions. It does not measure jumping variants or render budgets.
+  `gate.checks` in the JSON. A route is the shortest path of open cells from the west exit
+  (cell 36) to the goal, breadth-first in west, east, north, south order; distinct routes
+  are distinct cell sequences. Over 72 lots of 1000 seeds, 96.3 per cent of the districts
+  have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
+  second itinerary). Until the navigation fix of #42 (not yet merged) lands, the walk bot
+  stops at block corners in up to 54 seeds per 1000 and the two proofs tests that assert
+  full acceptance fail; with it, 1000 of 1000 seeds are accepted. `proofs --district-map
+  <seed>` prints the map, the bot status and its positions. It does not measure jumping
+  variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
@@ -921,6 +927,10 @@ Known limits:
 
 - The district world builds no interior geometry (interiors are described only), and
   the district gate measures walking without jumps.
+- District indices are limited to |dx|, |dz| <= `WORLD_COORD_MAX` (200000): beyond it the
+  f32 world position (36 m per district) can no longer represent the 4 m cells and prop
+  offsets, so `world_district` refuses with an empty district instead of degenerate boxes
+  (first zero-width prop box measured at |dx| = 233017).
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its
