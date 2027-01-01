@@ -378,6 +378,11 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    for API compatibility), scale. **Wetness 0..1**: soft irregular pools
    on up-facing faces (rotated low-frequency value noise, threshold
    `mix(0.78,0.30,w)`, wide transition 0.42, strength `mix(0.55,1,w)`).
+   Textured materials read the glTF metallicRoughness map in the detail
+   pass (row 1 of `mat_normals`: G = roughness multiplier, B = metallic
+   multiplier; slot NONE samples white, so unmapped materials stay
+   bit-identical in IEEE), and the wet albedo darkening is scaled by
+   `puddle * (1 - metallic)`: porous materials darken, metal is spared.
    When a ground map is bound, the map's water level replaces the noise and
    the threshold is `mix(0.86,0.50,w)`: a wide damp rim (`edge-0.52` to
    `edge+0.18`) leads into the pool (`edge-0.10` to `edge+0.42`). The rim
@@ -419,7 +424,7 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 | `gpu_env_set_fog_ortho` | `(on: bool)` — horizontal focus distance vs eye mode (explicit) |
 | `gpu_env_info` | `() -> GpuEnvInfo needs { GpuHost }` |
 | `gpu_env_debug_read` | `() -> Vec<u64>` — 52 raw u32 words of `SangGpuEnv` |
-| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal` — tested mirrors vs Python f64 |
+| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal`, `gpu_env_puddle_albedo_scale_metallic` — tested mirrors vs Python f64 |
 
 **Recommended settings (readable isometric neon night — viewer defaults)**:
 `sky=(0.05,0.09,0.22)`, `horizon=(0.26,0.12,0.36)`, `ground=(0.02,0.025,
