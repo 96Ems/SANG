@@ -697,6 +697,11 @@ module documents in this directory.
 - gpu_set_textures_enabled (fn)
 - gpu_set_material_textures (fn)
 - gpu_tex_count (fn)
+- gpu_live_counts (fn), GpuLiveCounts (struct), gpu_model_count (fn)
+- GPU_ERR_CAPACITY, GPU_ERR_GPU_INIT (const: GPU error codes of a refused host array or object)
+- GPU_ERR_NO_DXC (const: attach refused on Windows when dxcompiler.dll/dxil.dll are not loadable)
+- resource_gpu_error (fn): GPU code of the refusal that failed a registry entry, 0 when none
+- GpuFaultCfg (struct), FAULT_ARRAY, FAULT_SEND, FAULT_TEXTURE, FAULT_BUFFER, FAULT_SHADER, FAULT_DXC (const), fault_arm, fault_seen, fault_settle, fault_rejection_len (fn), GpuHost.Refuse (layer): test-only GPU refusal injection, `sang.test_support.gpu_fault`
 - gpu_tex_info (fn)
 - gpu_tex_read_pixel (fn)
 - gpu_model_tex_slots (fn)
