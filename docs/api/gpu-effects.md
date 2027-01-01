@@ -991,6 +991,23 @@ path unchanged): the GGX alpha is widened in quadrature with
 `atan(radius / distance)`, removing single-pixel white burns on smooth wet
 ground. See `docs/api/gpu-hdr.md`.
 
+## Showing the last frame again — `gpu_hold_frame`
+
+For a paused world behind a window (inventory, editor, menu): the scene does not
+change, so drawing it again every frame is wasted work.
+
+- `gpu_hold_frame(width, height) -> bool` asks the **next window frame** to show
+  the last one again. The shadow, G-buffer, lighting, water, effects and bloom
+  passes are skipped; only the final image is assembled (composite, FXAA,
+  resampling). The bytes are identical as long as the settings are.
+- `gpu_can_hold_frame(width, height) -> bool` answers without asking anything.
+- Both return false when there is nothing to show: forward frame, other size,
+  other render scale, refused frame, `gpu_offscreen_capture` or `gpu_reset`
+  since then, new GPU device. Submit the scene as usual in that case.
+- The request covers one frame: call it again for each held frame, and do not
+  submit a scene for that frame. `width` and `height` are the physical pixels
+  of the window.
+- A held frame writes no GPU timings: `gpu_timing_*` keeps the last scene.
 ## 3D scene supersampling — `gpu_set_render_scale`
 
 `gpu_set_render_scale(v)` (`sang.render`, needs `GpuHost`) sets the 3D render
