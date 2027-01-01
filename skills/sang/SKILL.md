@@ -776,10 +776,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 # inline color picker capture
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-color.png --demo color
-# disk conflict + save-elsewhere panel (disposable tree: the demo rewrites the scene copy)
-mkdir -p .conflict-demo/examples/street && cp examples/street/street.scene .conflict-demo/examples/street/ && ln -s ../assets .conflict-demo/assets
-env -u LD_LIBRARY_PATH ./out/sang-editor --scene .conflict-demo/examples/street/street.scene --headless --shot editor-conflict.png --demo conflict
-rm -rf .conflict-demo
+# disk conflict choices (simulated, never writes the scene)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-conflict.png --demo conflict
 # studio shell: pointer drags and focused-arrow resizing (width >= 960)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot editor-studio.png --demo studio
