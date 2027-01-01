@@ -176,7 +176,7 @@ test "mission: the boxes follow the state" {
     let found = false
     let d = world_district(0u64, 0i64, 0i64, 0u64)
     let m = MissionLayout { kind: .Infiltration, start: 36u64, key: 37u64, door: 38u64, shortcut: MISSION_NONE, objective: 44u64, no_jump: false, closed_lo: 0u64, closed_hi: 0u64, time_limit: 0u64 }
-    for seed in 0u64..50u64 {
+    for seed in 0u64..200u64 {
         let dd = world_district(seed, 0i64, 0i64, 0u64)
         let gen = mission_generate(dd, seed, .Infiltration, false)
         match gen.layout {
@@ -208,7 +208,8 @@ test "mission: the boxes follow the state" {
         if b.kind == MISSION_BOX_DOOR { doors_open += 1u64 }
     }
     assert doors_closed == 1u64 && doors_open == 0u64
-    assert barriers == closed_n && shorts == 1u64
+    let street_sc = d.grid.open[m.shortcut] && mission_closed(m, m.shortcut)
+    assert barriers == closed_n - (if street_sc { 1u64 } else { 0u64 }) && shorts == 1u64
     assert b_closed.len() == world_n - 1u64 + closed_n + 2u64
     assert b_open.len() == world_n - 1u64 + closed_n + 1u64
     assert MISSION_SHORTCUT_HEIGHT > MISSION_STEP_HEIGHT
@@ -268,7 +269,8 @@ test "mission: generation is deterministic and retype keeps the retouches" {
             match c {
                 .Some(ch) => {
                     assert ch.changed >= 1u64
-                    assert mission_fault_name(mission_verify(dd, ch.layout)) == "time_impossible"
+                    assert ch.layout.time_limit > 0u64
+                    assert mission_fault_name(mission_verify(dd, ch.layout)) == "valid"
                 },
                 .None => { assert false }
             }
@@ -297,4 +299,251 @@ test "mission: no generated layout closes an exit, an access or a prop cell" {
         }
     }
     assert checked > 90u64
+}
+
+// ---------------------------------------------------------------------------
+// Contract tests restored after the overlay rewrite (they were dropped when
+// procgen_mission.blood was rewritten), adapted to the MissionGen API and to
+// the measured shortcut gain. Each adaptation is noted at the test.
+// ---------------------------------------------------------------------------
+
+/// The layout of a seed, or an invalid placeholder when none is generated
+/// (the verifier then refuses it).
+fn tm_layout_of(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump: bool) -> MissionLayout {
+    let gen = mission_generate(d, seed, kind, no_jump)
+    match gen.layout {
+        .Some(m) => m.clone(),
+        .None => MissionLayout { kind: kind, start: 0u64, key: 0u64, door: 0u64, shortcut: MISSION_NONE, objective: 0u64, no_jump: no_jump, closed_lo: 0u64, closed_hi: 0u64, time_limit: 0u64 },
+    }
+}
+
+/// The first seed in 0..200 whose infiltration layout verifies and carries a
+/// shortcut, plus one (0 when none has one).
+fn tm_seed_with_shortcut() -> u64 {
+    let found = 0u64
+    for s in 0u64..200u64 {
+        let d = world_district(s, 0i64, 0i64, 0u64)
+        if found == 0u64 {
+            let gen = mission_generate(d, s, .Infiltration, false)
+            match gen.layout {
+                .Some(m) => {
+                    if m.shortcut != MISSION_NONE && mission_fault_name(mission_verify(d, m)) == "valid" { found = s + 1u64 }
+                },
+                .None => {},
+            }
+        }
+    }
+    found
+}
+
+/// 1 when the seed's layout verifies, 2 when generation refused, 0 when a
+/// produced layout fails the verifier. A chase is given its time limit from
+/// the ideal ticks first, like mission_retype does: raw generation keeps
+/// time_limit 0 and the verifier refuses it with time_impossible.
+fn tm_checked(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump: bool) -> u64 {
+    let gen = mission_generate(d, seed, kind, no_jump)
+    match gen.layout {
+        .Some(m) => {
+            let m2 = if kind == .Chase { mission_with_time_limit(d, m, mission_ideal_ticks(d, m)) } else { m.clone() }
+            if mission_fault_name(mission_verify(d, m2)) == "valid" { 1u64 } else { 0u64 }
+        },
+        .None => 2u64,
+    }
+}
+
+// Restored after the overlay rewrite (923eda8) dropped it. Adaptation: the
+// shortcut must now be useful (mission_shortcut_gain > 0), not just present.
+test "mission: every layout produced on 200 seeds verifies, a useful shortcut on some" {
+    let produced = 0u64
+    let with_shortcut = 0u64
+    for seed in 0u64..200u64 {
+        let d = world_district(seed, 0i64, 0i64, 0u64)
+        assert tm_checked(d, seed, .Infiltration, false) != 0u64
+        if tm_checked(d, seed, .Infiltration, false) == 1u64 {
+            produced += 1u64
+            let m = tm_layout_of(d, seed, .Infiltration, false)
+            if m.shortcut != MISSION_NONE {
+                with_shortcut += 1u64
+                assert mission_shortcut_gain(d, m) > 0u64
+            }
+        }
+    }
+    assert produced > 100u64
+    assert with_shortcut > 0u64
+}
+
+// Restored after 923eda8 dropped it. Unchanged contract: a chase carries no
+// shortcut; tm_checked gives it the time limit mission_retype would set.
+test "mission: every chase produced on 200 seeds verifies and has no shortcut" {
+    let produced = 0u64
+    for seed in 0u64..200u64 {
+        let d = world_district(seed, 0i64, 0i64, 0u64)
+        assert tm_checked(d, seed, .Chase, false) != 0u64
+        if tm_checked(d, seed, .Chase, false) == 1u64 {
+            produced += 1u64
+            assert tm_layout_of(d, seed, .Chase, false).shortcut == MISSION_NONE
+        }
+    }
+    assert produced > 100u64
+}
+
+// Restored after 923eda8 dropped it. Unchanged contract: no jump means no
+// shortcut, and the layout still verifies.
+test "mission: every no-jump layout produced on 200 seeds verifies and has no shortcut" {
+    let produced = 0u64
+    for seed in 0u64..200u64 {
+        let d = world_district(seed, 0i64, 0i64, 0u64)
+        assert tm_checked(d, seed, .Infiltration, true) != 0u64
+        if tm_checked(d, seed, .Infiltration, true) == 1u64 {
+            produced += 1u64
+            let m = tm_layout_of(d, seed, .Infiltration, true)
+            assert m.no_jump
+            assert m.shortcut == MISSION_NONE
+        }
+    }
+    assert produced > 100u64
+}
+
+// Restored after 923eda8 dropped it. Adapted to the MissionGen API and the new
+// fault names: jump_required (no-jump mission or chase carrying a shortcut),
+// shortcut_not_bypass (shortcut sitting on the door cell).
+test "mission: a shortcut is refused when a jump is needed, and when it does not bypass" {
+    let s = tm_seed_with_shortcut()
+    assert s > 0u64
+    let d = world_district(s - 1u64, 0i64, 0i64, 0u64)
+    let m = tm_layout_of(d, s - 1u64, .Infiltration, false)
+    assert m.shortcut != MISSION_NONE
+    let jump = m.clone()
+    jump.no_jump = true
+    assert mission_fault_name(mission_verify(d, jump)) == "jump_required"
+    let chase = m.clone()
+    chase.kind = .Chase
+    assert mission_fault_name(mission_verify(d, chase)) == "jump_required"
+    let street = m.clone()
+    street.shortcut = m.door
+    assert mission_fault_name(mission_verify(d, street)) == "shortcut_not_bypass"
+}
+
+// Mutant test (new this round): a shortcut whose measured gain is zero must be
+// refused with shortcut_useless. Building cells are searched first: opening a
+// closed street usually restores a door-closed path, which no_lock catches first.
+test "mission: a useless shortcut is refused" {
+    let found = 0u64
+    for seed in 0u64..60u64 {
+        let d = world_district(seed, 0i64, 0i64, 0u64)
+        let gen = mission_generate(d, seed, .Infiltration, false)
+        match gen.layout {
+            .None => {},
+            .Some(m) => {
+                if m.shortcut == MISSION_NONE { continue }
+                if mission_fault_name(mission_verify(d, m)) != "valid" { continue }
+                let g = d.grid.clone()
+                for c in mission_closed_cells(m) { g.open[c] = false }
+                let before = mission_reach_on(g, m.start, m.door, false, MISSION_NONE)
+                let after = mission_reach_on(g, m.objective, m.door, false, MISSION_NONE)
+                for x in 0u64..81u64 {
+                    if x == m.start || x == m.key || x == m.door || x == m.objective { continue }
+                    if mission_is_edge(x) || mission_has_prop(d, x) { continue }
+                    let is_building = !d.grid.open[x] && mission_building_cell(d, x) && !mission_closed(m, x)
+                    if !is_building { continue }
+                    let n_open = 0u64
+                    let in_a = 0u64
+                    let in_b = 0u64
+                    for k in 0u64..4u64 {
+                        match world_step(x, k) {
+                            .Some(n) => {
+                                if g.open[n] {
+                                    n_open += 1u64
+                                    if before[n] { in_a += 1u64 }
+                                    if after[n] { in_b += 1u64 }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    if n_open < 2u64 { continue }
+                    if in_a != n_open && in_b != n_open { continue }
+                    let m2 = m.clone()
+                    m2.shortcut = x
+                    if mission_shortcut_gain(d, m2) == 0u64 {
+                        assert mission_fault_name(mission_verify(d, m2)) == "shortcut_useless"
+                        found += 1u64
+                    }
+                }
+                for c in mission_closed_cells(m) {
+                    let m2 = m.clone()
+                    m2.shortcut = c
+                    if mission_shortcut_gain(d, m2) == 0u64 && mission_fault_name(mission_verify(d, m2)) == "shortcut_useless" { found += 1u64 }
+                }
+            },
+        }
+    }
+    assert found > 0u64
+    let s = tm_seed_with_shortcut()
+    assert s > 0u64
+    let d = world_district(s - 1u64, 0i64, 0i64, 0u64)
+    let m = tm_layout_of(d, s - 1u64, .Infiltration, false)
+    let open_street = 81u64
+    for c in 0u64..81u64 {
+        if open_street == 81u64 && d.grid.open[c] && !mission_closed(m, c) && c != m.start && c != m.key && c != m.door && c != m.objective && !mission_is_edge(c) { open_street = c }
+    }
+    if open_street != 81u64 {
+        let m3 = m.clone()
+        m3.shortcut = open_street
+        assert mission_fault_name(mission_verify(d, m3)) == "cell_closed"
+    }
+}
+
+// Restored after 923eda8 dropped it (it asserted the building box swap).
+// Adapted: the shortcut can now be a closed street, so the test asserts the low
+// box height and that no building box sits on the shortcut cell.
+test "mission: the overlay swaps the shortcut box for a low box" {
+    let s = tm_seed_with_shortcut()
+    assert s > 0u64
+    let d = world_district(s - 1u64, 0i64, 0i64, 0u64)
+    let m = tm_layout_of(d, s - 1u64, .Infiltration, false)
+    let boxes = mission_boxes(d, m, mission_state_new())
+    let doors = 0u64
+    let shorts = 0u64
+    let sc_building = 0u64
+    let scx = d.grid.min_x + (m.shortcut % 9u64).to_f32() * d.grid.cell
+    let scz = d.grid.min_z + (m.shortcut / 9u64).to_f32() * d.grid.cell
+    for b in boxes {
+        if b.kind == MISSION_BOX_DOOR { doors += 1u64 }
+        if b.kind == MISSION_BOX_SHORTCUT {
+            shorts += 1u64
+            assert b.height == MISSION_SHORTCUT_HEIGHT
+        }
+        if b.kind == WORLD_BOX_BUILDING && b.x0 == scx && b.z0 == scz { sc_building += 1u64 }
+    }
+    assert doors == 1u64
+    assert shorts == 1u64
+    assert sc_building == 0u64
+}
+
+// Restored after 923eda8 dropped it. Adapted: mission_retype now also sets the
+// chase time limit, asserted here (valid layout and time_limit > 0).
+test "mission: a change of type recomputes the layout only and keeps the retouches" {
+    let s = tm_seed_with_shortcut()
+    assert s > 0u64
+    let seed = s - 1u64
+    let d = world_district(seed, 0i64, 0i64, 0u64)
+    assert d.objects.len() > 0u64
+    let layer = WorldRetouchLayer { entries: [] }
+    layer.entries.push(WorldRetouch { target: d.objects[0u64].id, op: .Remove })
+    let report = world_apply_retouches(mut d, layer)
+    assert report.applied == 1u64
+    let m = tm_layout_of(d, seed, .Infiltration, false)
+    let boxes = world_boxes(d).len()
+    match mission_retype(d, seed, m, .Chase) {
+        .Some(ch) => {
+            assert mission_fault_name(mission_verify(d, ch.layout)) == "valid"
+            assert ch.layout.shortcut == MISSION_NONE
+            assert ch.layout.time_limit > 0u64
+            assert ch.changed >= 1u64
+        },
+        .None => { assert false },
+    }
+    assert world_boxes(d).len() == boxes
+    assert !d.objects[0u64].live
 }

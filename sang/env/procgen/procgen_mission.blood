@@ -23,7 +23,13 @@ namespace sang.env.procgen
 // mission_generate is bounded and deterministic. It tries every route cell
 // as the door, from a hashed offset without repetition, and closes secondary
 // streets (never an exit or its access, never a prop cell) until the door is
-// a real lock, keeping the four exits connected with the door open.
+// a real lock, keeping the four exits connected with the door open. Among the
+// door candidates it keeps the largest start pocket (5 cells or more
+// targeted), then a layout with a useful shortcut. A jump shortcut is only
+// proposed when it measurably shortens the complete route: building cells
+// whose open neighbours all sit on the same side of the door, and closed
+// streets carrying a low barrier instead of a high one, best gain first.
+// A no-jump mission and a chase get no shortcut.
 // mission_verify knows nothing of the generator: it recomputes the start and
 // the objective from the district and checks the layout by search on the
 // mission grid, so a false setup is refused with its typed fault.
@@ -131,6 +137,9 @@ pub enum MissionFault {
     SpawnBlocked
     ObjectiveBlocked
     DoorBlocked
+    JumpRequired
+    ShortcutNotBypass
+    ShortcutUseless
 }
 
 /// The result of a change of mission type: the new layout and how many of
@@ -158,6 +167,9 @@ pub fn mission_fault_name(f: MissionFault) -> str {
         .SpawnBlocked => "spawn_blocked",
         .ObjectiveBlocked => "objective_blocked",
         .DoorBlocked => "door_blocked",
+        .JumpRequired => "jump_required",
+        .ShortcutNotBypass => "shortcut_not_bypass",
+        .ShortcutUseless => "shortcut_useless",
     }
 }
 
@@ -260,6 +272,40 @@ priv fn mission_reach_on(g: ProcGrid, from: u64, door: u64, door_open: bool, ext
     mission_reach_set(gg, from)
 }
 
+/// Cell length of the complete route between two grids: the first leg (start
+/// to key) on g1, the last two legs (key to door, door to objective) on g2.
+/// 0 when a leg is unreachable.
+priv fn mission_len_on(g1: ProcGrid, g2: ProcGrid, start: u64, key: u64, door: u64, objective: u64) -> u64 {
+    let d1 = world_distances(g1, start)
+    if d1[key] == WORLD_UNREACHED { return 0u64 }
+    let d2 = world_distances(g2, key)
+    if d2[door] == WORLD_UNREACHED { return 0u64 }
+    let d3 = world_distances(g2, door)
+    if d3[objective] == WORLD_UNREACHED { return 0u64 }
+    d1[key] + d2[door] + d3[objective]
+}
+
+/// Cell length of the complete route on a locked grid, with the candidate
+/// shortcut cell passable when sc_open (a jump clears its low box).
+priv fn mission_locked_len(g: ProcGrid, start: u64, key: u64, door: u64, objective: u64, sc: u64, sc_open: bool) -> u64 {
+    let g1 = g.clone()
+    g1.open[door] = false
+    let g2 = g.clone()
+    if sc_open && sc != MISSION_NONE {
+        g1.open[sc] = true
+        g2.open[sc] = true
+    }
+    mission_len_on(g1, g2, start, key, door, objective)
+}
+
+/// Whether cell c is in the closed list being built by the generator.
+priv fn mission_in_list(closed: Vec<u64>, c: u64) -> bool {
+    for x in closed {
+        if x == c { return true }
+    }
+    false
+}
+
 /// Closes secondary streets until the door is a real lock: the objective is
 /// unreachable from the start with the door closed, while with the door open
 /// the objective and the four exits stay reachable from the start, and the
@@ -308,10 +354,18 @@ priv fn mission_make_lock(mut g: ProcGrid, mut closed: Vec<u64>, d: WorldDistric
 
 /// Lays a mission on the district of a seed. Every route cell is tried as
 /// the door, from a hashed offset without repetition; secondary streets are
-/// closed until the door is a real lock; the key sits on the start side; an
-/// infiltration gets a jump shortcut through a building cell whose open
-/// neighbours are all on the same side of the door, so it never bypasses
-/// the lock. A chase is returned with time_limit 0 (unset).
+/// closed until the door is a real lock; the key sits on the start side.
+/// Among the door candidates the layout with the largest start pocket wins
+/// (5 cells or more targeted), then one carrying a useful shortcut, then the
+/// largest pocket and gain, ties broken by the hashed order. An infiltration
+/// that allows jumping gets a jump shortcut only when a candidate measurably
+/// shortens the complete route (start, key, door, objective): building cells
+/// whose open neighbours all sit on the same side of the door, and closed
+/// streets carrying a low barrier instead of a high one. The best gain wins,
+/// ties broken by the hashed order; without a positive gain there is no
+/// shortcut. A chase, and any no-jump mission, gets none. A chase is
+/// returned with time_limit 0 (unset): mission_with_time_limit sets it from
+/// a measured route, mission_retype from the ideal ticks.
 @overflow(wrap)
 pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump: bool) -> MissionGen {
     if d.goal == WORLD_NONE { return MissionGen { layout: .None, reason: .NoGoal } }
@@ -324,11 +378,13 @@ pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump:
     let h = sang.core.base.proc_hash4(d.id, MISSION_KIND, seed, 0u64)
     let span = path.len() - 3u64
     let off = sang.core.base.proc_hash_u64(h) % span
-    let wants_shortcut = match kind {
-        .Infiltration => true,
-        .Chase => false,
-    }
+    let wants_shortcut = kind == .Infiltration && !no_jump
     let reason = MissionRefusal.NoLock
+    let best: Option<MissionLayout> = .None
+    let best_ge5 = false
+    let best_sc = false
+    let best_pocket = 0u64
+    let best_gain = 0u64
     for i in 0u64..span {
         let door = path[2u64 + (off + i) % span]
         if mission_is_edge(door) || mission_has_prop(d, door) { continue }
@@ -344,8 +400,12 @@ pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump:
             continue
         }
         let keys: Vec<u64> = []
+        let pocket = 0u64
         for c in 0u64..81u64 {
-            if before[c] && c != start && !mission_has_prop(d, c) { keys.push(c) }
+            if before[c] {
+                pocket += 1u64
+                if c != start && !mission_has_prop(d, c) { keys.push(c) }
+            }
         }
         if keys.len() == 0u64 {
             reason = MissionRefusal.NoKey
@@ -353,11 +413,17 @@ pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump:
         }
         let key = keys[sang.core.base.proc_hash_u64(h ^ (i + 1u64)) % keys.len()]
         let shortcut = MISSION_NONE
+        let gain = 0u64
         if wants_shortcut {
             let after = mission_reach_on(grid, objective, door, false, MISSION_NONE)
-            let options: Vec<u64> = []
+            let base = mission_locked_len(grid, start, key, door, objective, MISSION_NONE, false)
+            let cands: Vec<u64> = []
             for x in 0u64..81u64 {
-                if grid.open[x] || !mission_building_cell(d, x) || mission_has_prop(d, x) { continue }
+                if x == start || x == key || x == door || x == objective { continue }
+                if mission_is_edge(x) || mission_has_prop(d, x) { continue }
+                let is_building = !d.grid.open[x] && mission_building_cell(d, x) && !mission_in_list(closed, x)
+                let is_street = d.grid.open[x] && mission_in_list(closed, x)
+                if !is_building && !is_street { continue }
                 let n_open = 0u64
                 let in_a = 0u64
                 let in_b = 0u64
@@ -373,22 +439,51 @@ pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump:
                         .None => {},
                     }
                 }
-                if n_open >= 2u64 && (in_a == n_open || in_b == n_open) { options.push(x) }
+                if n_open < 2u64 { continue }
+                if in_a != n_open && in_b != n_open { continue }
+                cands.push(x)
             }
-            if options.len() == 0u64 {
-                reason = MissionRefusal.NoShortcut
-                continue
+            if cands.len() > 0u64 && base > 0u64 {
+                let coff = sang.core.base.proc_hash_u64(h ^ 5u64) % cands.len()
+                for j in 0u64..cands.len() {
+                    let x = cands[(coff + j) % cands.len()]
+                    let open_len = mission_locked_len(grid, start, key, door, objective, x, true)
+                    if open_len > 0u64 && base > open_len {
+                        let g = base - open_len
+                        if g > gain {
+                            gain = g
+                            shortcut = x
+                        }
+                    }
+                }
             }
-            shortcut = options[sang.core.base.proc_hash_u64(h ^ 5u64) % options.len()]
         }
         let lo = 0u64
         let hi = 0u64
         for c in closed {
             if c < 64u64 { lo = lo | (1u64 << c) } else { hi = hi | (1u64 << (c - 64u64)) }
         }
-        return MissionGen { layout: .Some(MissionLayout { kind: kind, start: start, key: key, door: door, shortcut: shortcut, objective: objective, no_jump: no_jump, closed_lo: lo, closed_hi: hi, time_limit: 0u64 }), reason: MissionRefusal.None }
+        let layout = MissionLayout { kind: kind, start: start, key: key, door: door, shortcut: shortcut, objective: objective, no_jump: no_jump, closed_lo: lo, closed_hi: hi, time_limit: 0u64 }
+        let ge5 = pocket >= 5u64
+        let has_sc = shortcut != MISSION_NONE
+        let better = match best {
+            .None => true,
+            .Some(_) => {
+                if ge5 != best_ge5 { ge5 } else if has_sc != best_sc { has_sc } else if pocket != best_pocket { pocket > best_pocket } else if gain != best_gain { gain > best_gain } else { false }
+            },
+        }
+        if better {
+            best = .Some(layout)
+            best_ge5 = ge5
+            best_sc = has_sc
+            best_pocket = pocket
+            best_gain = gain
+        }
     }
-    MissionGen { layout: .None, reason: reason }
+    match move best {
+        .Some(m) => MissionGen { layout: .Some(m), reason: MissionRefusal.None },
+        .None => MissionGen { layout: .None, reason: reason },
+    }
 }
 
 /// Sets the chase time limit from the bot-measured ticks of the complete
@@ -439,6 +534,30 @@ pub fn mission_complete_route(d: WorldDistrict, m: MissionLayout) -> Vec<u64> {
     out
 }
 
+/// The gain in cells of the shortcut on the complete route (start to key to
+/// door to objective): the route length with the shortcut closed minus with
+/// it open, measured on the mission grid. 0 when there is no shortcut, when
+/// a leg is unreachable, or when the shortcut shortens nothing.
+pub fn mission_shortcut_gain(d: WorldDistrict, m: MissionLayout) -> u64 {
+    if m.shortcut == MISSION_NONE { return 0u64 }
+    let closed = mission_len_on(mission_grid(d, m, false, false), mission_grid(d, m, true, false), m.start, m.key, m.door, m.objective)
+    if closed == 0u64 { return 0u64 }
+    let open = mission_len_on(mission_grid(d, m, false, true), mission_grid(d, m, true, true), m.start, m.key, m.door, m.objective)
+    if open == 0u64 || open >= closed { return 0u64 }
+    closed - open
+}
+
+/// The cells reachable from the start with the door closed and the shortcut
+/// closed: the pocket the player starts in.
+pub fn mission_start_pocket(d: WorldDistrict, m: MissionLayout) -> u64 {
+    let dist = world_distances(mission_grid(d, m, false, false), m.start)
+    let n = 0u64
+    for c in 0u64..81u64 {
+        if dist[c] != WORLD_UNREACHED { n += 1u64 }
+    }
+    n
+}
+
 /// Checks a layout against the district, by search on the mission grid,
 /// without the generator. The start and the objective are recomputed from
 /// the district, the key must be reachable with the door closed, the
@@ -458,8 +577,15 @@ pub fn mission_verify(d: WorldDistrict, m: MissionLayout) -> MissionFault {
     for c in [m.start, m.key, m.door, m.objective] {
         if mission_closed(m, c) { return .CellClosed }
     }
+    let jump_allowed = m.kind == .Infiltration && !m.no_jump
     if m.shortcut != MISSION_NONE {
-        if d.grid.open[m.shortcut] || mission_closed(m, m.shortcut) || !mission_building_cell(d, m.shortcut) || mission_has_prop(d, m.shortcut) { return .CellClosed }
+        if !jump_allowed { return .JumpRequired }
+        if m.shortcut == m.start || m.shortcut == m.key || m.shortcut == m.door || m.shortcut == m.objective { return .ShortcutNotBypass }
+        if mission_is_edge(m.shortcut) { return .ShortcutNotBypass }
+        if mission_has_prop(d, m.shortcut) { return .CellClosed }
+        let is_building = !d.grid.open[m.shortcut] && mission_building_cell(d, m.shortcut) && !mission_closed(m, m.shortcut)
+        let is_street = d.grid.open[m.shortcut] && mission_closed(m, m.shortcut)
+        if !is_building && !is_street { return .CellClosed }
     }
     for c in mission_closed_cells(m) {
         if !d.grid.open[c] { return .CellClosed }
@@ -476,13 +602,10 @@ pub fn mission_verify(d: WorldDistrict, m: MissionLayout) -> MissionFault {
     for e in [WORLD_EXIT_WEST, WORLD_EXIT_EAST, WORLD_EXIT_NORTH, WORLD_EXIT_SOUTH] {
         if !open_reach[e] { return .Connectivity }
     }
-    let jump = match m.kind {
-        .Infiltration => !m.no_jump,
-        .Chase => false,
-    }
-    let g_bypass = mission_grid(d, m, false, jump && m.shortcut != MISSION_NONE)
+    let g_bypass = mission_grid(d, m, false, jump_allowed && m.shortcut != MISSION_NONE)
     let bypass = mission_reach_set(g_bypass, m.start)
     if bypass[m.objective] { return .NoLock }
+    if m.shortcut != MISSION_NONE && mission_shortcut_gain(d, m) == 0u64 { return .ShortcutUseless }
     match m.kind {
         .Chase => {
             let ideal = mission_ideal_ticks(d, m)
@@ -515,9 +638,10 @@ pub fn mission_state_step(st: MissionState, m: MissionLayout, bot_cell: u64, doo
 }
 
 /// The solid boxes of a mission in a state: the world boxes without the
-/// shortcut building box, plus a barrier on each closed street, the door
-/// panel while the door is closed, and the low shortcut box that only a jump
-/// clears. Collision and navigation both read this list.
+/// shortcut building box, plus a barrier on each closed street except the
+/// shortcut cell (a closed street chosen as shortcut carries the low box
+/// instead), the door panel while the door is closed, and the low shortcut
+/// box that only a jump clears. Collision and navigation both read this list.
 pub fn mission_boxes(d: WorldDistrict, m: MissionLayout, st: MissionState) -> Vec<WorldBox> {
     let out: Vec<WorldBox> = []
     let cell = d.grid.cell
@@ -529,6 +653,7 @@ pub fn mission_boxes(d: WorldDistrict, m: MissionLayout, st: MissionState) -> Ve
         if !is_sc { out.push(w) }
     }
     for c in mission_closed_cells(m) {
+        if c == m.shortcut { continue }
         let x0 = d.grid.min_x + (c % 9u64).to_f32() * cell
         let z0 = d.grid.min_z + (c / 9u64).to_f32() * cell
         out.push(WorldBox { x0: x0, z0: z0, x1: x0 + cell, z1: z0 + cell, height: MISSION_PANEL_HEIGHT, kind: MISSION_BOX_BARRIER })
@@ -545,11 +670,15 @@ pub fn mission_boxes(d: WorldDistrict, m: MissionLayout, st: MissionState) -> Ve
 }
 
 /// Changes the mission type of a district, recomputing only the layout. The
-/// world and its retouches are untouched.
+/// world and its retouches are untouched. A chase gets its time limit from
+/// the ideal ticks with the documented margin, so the returned layout
+/// verifies; mission_with_time_limit refines it from a bot measurement.
 pub fn mission_retype(d: WorldDistrict, seed: u64, old: MissionLayout, kind: MissionKind) -> Option<MissionChange> {
     let gen = mission_generate(d, seed, kind, old.no_jump)
     match gen.layout {
-        .Some(m) => {
+        .Some(m0) => {
+            let m = m0.clone()
+            if kind == .Chase { m = mission_with_time_limit(d, m0, mission_ideal_ticks(d, m0)) }
             let changed = 0u64
             if m.door != old.door { changed += 1u64 }
             if m.key != old.key { changed += 1u64 }
