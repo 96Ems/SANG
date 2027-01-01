@@ -32,6 +32,7 @@ priv const FXAA_S: f32 = 0.25f32
 priv struct GRes {
     mae: f32
     flat: f32
+    k1: f32
 }
 
 priv fn gpx(x: u64, y: u64) -> u64 { (y * W + x) * 4u64 }
@@ -117,7 +118,7 @@ priv fn gmae(a: [u8], b: [u8], sx: u64, sy: u64) -> GRes {
     }
     let mae = if cnt > 0u64 { mae_sum / cnt.to_f32() } else { 0.0f32 }
     let flat = if fcnt > 0u64 { fsum / fcnt.to_f32() } else { 0.0f32 }
-    GRes { mae: mae, flat: flat }
+    GRes { mae: mae, flat: flat, k1: 0.0f32 }
 }
 
 priv fn gcapture(vp: math.Mat4, inv_vp: math.Mat4, eye: math.Vec3, near: f32, far: f32, model_id: u64, lights: [sang.core.render_api.GpuLight]) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts } {
@@ -175,6 +176,7 @@ priv fn grun(cam0: sang.render.OrthoCamera, right: math.Vec3, kind: u64, step_mp
     let hf = H.to_f32()
     let mae_sum = 0.0f32
     let flat_sum = 0.0f32
+    let k1 = 0.0f32
     let k = 1u64
     while k < FRAMES {
         let cam_k = gcam_k(cam0, right, kind, k, step_mpx)
@@ -183,12 +185,13 @@ priv fn grun(cam0: sang.render.OrthoCamera, right: math.Vec3, kind: u64, step_mp
         let cur = gcapture(vp_k, inv_k, cam_k.eye, cam_k.z_near, cam_k.z_far, model_id, lights)
         let r = gmae(f0, cur.view_of(), gshift(kind, k, step_mpx), 0u64)
         greport(tag, k, r)?
+        if k == 1u64 { k1 = r.mae }
         mae_sum += r.mae
         flat_sum += r.flat
         k += 1u64
     }
     let n = (FRAMES - 1u64).to_f32()
-    GRes { mae: mae_sum / n, flat: flat_sum / n }
+    GRes { mae: mae_sum / n, flat: flat_sum / n, k1: k1 }
 }
 
 /// One scenario with its SSAO-off control: returns (ssao_on, ssao_off).
@@ -348,6 +351,35 @@ test "gpu_post: game-scale SSAO glide residue (1 px, fractional, zoom, rotation;
         sang.render.gpu_post_set_fxaa_enabled(true)
         sang.render.gpu_post_set_fxaa(FXAA_T, FXAA_S)
 
+        // SSAO must actually darken the scene, or every delta gate below
+        // would pass on a dead pass (no measurement null by construction).
+        sang.render.gpu_post_set_ssao_enabled(false)
+        let f0off = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model, lights.view_of())
+        sang.render.gpu_post_set_ssao_enabled(true)
+        let ao_sum = 0.0f32
+        let ao_max = 0u64
+        let ai = 0u64
+        while ai + 4u64 <= f0.len() {
+            let c = 0u64
+            while c < 3u64 {
+                let av = f0[ai + c].to_u64()
+                let bv = f0off[ai + c].to_u64()
+                let d = if av > bv { av - bv } else { bv - av }
+                ao_sum += d.to_f32()
+                if d > ao_max { ao_max = d }
+                c += 1u64
+            }
+            ai += 4u64
+        }
+        let ao_gap = ao_sum / (f0.len() / 4u64 * 3u64).to_f32()
+        let msga = "glide2 ao_gap="
+        std.text.push_f32(mut msga, ao_gap, 4u8)
+        msga.push(" ao_max=")
+        std.text.push_f32(mut msga, ao_max.to_f32(), 1u8)
+        msga.push(" | ")
+        std.sys.Stdio.write_out(std.bytes.of_str(msga))?
+        assert ao_gap >= 0.05f32
+
         // Scenarios: kind 0 glide (step in milli-pixels), 1 zoom, 2 orbit.
         let s1on = gscenario(cam0, base.right, 0u64, 1000u64, model, lights.view_of(), true, "g1fx", "g1fxC")?
         gsum("g1fx", s1on.0, s1on.1)?
@@ -365,6 +397,24 @@ test "gpu_post: game-scale SSAO glide residue (1 px, fractional, zoom, rotation;
         gsum("zoomfx", sz.0, sz.1)?
         let sr = gscenario(cam0, base.right, 2u64, 0u64, model, lights.view_of(), true, "rotfx", "rotfxC")?
         gsum("rotfx", sr.0, sr.1)?
+
+        // Residue gates, relative to the SSAO-off control of the same run so
+        // platform rounding cancels (bytes). Measured on this bench: the
+        // retained wide-cell grain passes; the screen-anchored grain and the
+        // one-cell-per-pass-pixel world grain both fail several gates.
+        let r1fx = s1on.0
+        let r1fxC = s1on.1
+        let r1n = s1n.0
+        let r1nC = s1n.1
+        let r37 = s37.0
+        let r37C = s37.1
+        let r2 = s2.0
+        let r2C = s2.1
+        assert (r1fx.k1 - r1fxC.k1) <= 0.07f32
+        assert (r1fx.mae - r1fxC.mae) <= 0.05f32
+        assert (r1n.k1 - r1nC.k1) <= 0.045f32
+        assert (r37.mae - r37C.mae) <= 0.06f32
+        assert (r2.k1 - r2C.k1) <= 0.05f32
 
         assert sang.render.gpu_last_error() == 0u64
         assert sang.render.gpu_free_model(model)
