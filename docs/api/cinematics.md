@@ -106,7 +106,10 @@ bisection refinements): deterministic, no data-dependent loop count.
 
 API: `cine_ease_parse(name)`, `cine_ease_name(e)`, `cine_ease_eval(e, u)`
 returns (value, slope), `cine_ease_at(e, u)`, `cine_ease_uses_catmull(e)`,
-`cine_ease_accepted_names()`.
+`cine_ease_accepted_names()`. `cine_ease_snap()`, `cine_ease_whip()` and
+`cine_ease_exit()` return the default arrival, rest-to-rest and departure
+curves. `cine_ease_smoothstep(x)` is the historical smoothstep timing.
+`CINE_EASE_SLOPE_MAX` (64.0) is the slope reported where a tangent is vertical.
 
 Ported from bloodshot src/core/ease.blood (MIT, (c) 2026 Anomaly, commit
 a4ad8321fb685638162e38f2cd6b572f6c2b6d7e); evaluation reimplemented in pure
