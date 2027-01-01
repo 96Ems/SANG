@@ -102,8 +102,10 @@ pub fn scene_loaded_models_free(loaded: sang.scene.runtime.SceneLoadedModels) ne
 /// Call again after any model reload; the fingerprint tracks the loaded set.
 pub fn scene_prepare_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> sang.scene.runtime.SceneStaticPrepared {
     let count = plan.instances.len()
+    let plan_hash = if plan.content_hash != 0u64 { plan.content_hash } else { sang.scene.runtime.scene_plan_content_hash(plan) }
     let prepared = sang.scene.runtime.SceneStaticPrepared {
         fingerprint: loaded.fingerprint,
+        plan_hash: plan_hash,
         model_ids: Vec.with_capacity<u64>(count),
         matrices: Vec.with_capacity<math.Mat4>(count),
         tints: Vec.with_capacity<math.Vec4>(count),
@@ -118,20 +120,34 @@ pub fn scene_prepare_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: s
     prepared
 }
 
+/// Why a static decor submission was refused.
+pub enum StaticSubmitError {
+    /// The prepared fingerprint does not match the loaded models: the models
+    /// were freed and reloaded since the preparation.
+    StaleModels,
+    /// The prepared plan hash does not match the plan: instances moved,
+    /// rotated, scaled, retinted, added or removed since the preparation.
+    StalePlan,
+    /// The GPU refused an instance submission.
+    GpuRefused,
+}
+
 /// Submits precomputed static instances through the GPU instance pipeline.
-/// Refuses (returns false) when the prepared fingerprint does not match the
-/// loaded models: a preparation made before a reload must not be submitted.
-pub fn scene_submit_static(prepared: sang.scene.runtime.SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels) -> bool needs { sang.core.render_api.GpuHost } {
-    if prepared.fingerprint != loaded.fingerprint { return false }
-    let ok = true
+/// Refuses with StaleModels when the loaded models changed since preparation,
+/// with StalePlan when the plan content changed, with GpuRefused when the GPU
+/// rejects an instance. A stale preparation can never be submitted silently.
+pub fn scene_submit_static(prepared: sang.scene.runtime.SceneStaticPrepared, plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
+    if prepared.fingerprint != loaded.fingerprint { return Result.Err { error: .StaleModels } }
+    let current_hash = if plan.content_hash != 0u64 { plan.content_hash } else { sang.scene.runtime.scene_plan_content_hash(plan) }
+    if prepared.plan_hash != current_hash { return Result.Err { error: .StalePlan } }
     for i in 0..prepared.model_ids.len() {
         let mid = prepared.model_ids[i]
-        if mid == 0u64 { ok = false; continue }
+        if mid == 0u64 { return Result.Err { error: .GpuRefused } }
         let t = prepared.tints[i]
         let tint = ui.Color { r: t.x, g: t.y, b: t.z, a: t.w }
-        if !sang.render.gpu_submit_static_instance(mid, prepared.matrices[i], tint) { ok = false }
+        if !sang.render.gpu_submit_static_instance(mid, prepared.matrices[i], tint) { return Result.Err { error: .GpuRefused } }
     }
-    ok
+    Result.Ok { value: () }
 }
 
 /// Requests every declared scene model from the existing resource registry.
