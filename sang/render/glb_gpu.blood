@@ -8,56 +8,72 @@ namespace sang.render
 // the render packages are extracted.
 // ============================================================================
 
-/// Uploads EVERY texture referenced by the GLB materials in one call:
-/// baseColorTextures in sRGB via gpu_upload_texture, normalTextures as
-/// linear DATA via gpu_upload_normal_texture, deduplicated by glTF texture
-/// index. Returns GPU ids indexed by glTF texture index (0 = not referenced) —
-/// the exact format gpu_model_bind_textures expects, so a normal-mapped GLB
-/// binds on the standard path with no special code.
+/// Uploads EVERY texture referenced by the GLB materials in one call, by ROLE:
+/// baseColorTexture and emissiveTexture as sRGB color (gpu_upload_texture),
+/// normalTexture as linear normal data (gpu_upload_normal_texture),
+/// metallicRoughnessTexture and occlusionTexture as linear DATA
+/// (gpu_upload_data_texture). Deduplicated by glTF texture index. Returns GPU
+/// ids indexed by glTF texture index (0 = not referenced) — the exact format
+/// gpu_model_bind_textures expects, so the GLB binds on the standard path.
 ///
-/// A glTF texture referenced BOTH as base color and as normal map is refused
-/// (.ConflictingTextureRoles): one GPU id cannot be both sRGB color and
-/// linear data — give the image two glTF texture entries instead (the same
-/// image under two indices is allowed and uploads twice, right format each).
-/// A refused GPU upload fails explicitly (.TextureUploadFailed).
+/// One glTF texture can carry several roles only when they share the same
+/// chain: the two linear DATA roles (metallicRoughness and occlusion, the usual
+/// packed ORM image) are compatible. Any other mix (sRGB color with linear data,
+/// normal with data, color with normal) is refused with .ConflictingTextureRoles,
+/// because one GPU id has one format and one chain. Give the image two glTF
+/// texture entries instead (the same image under two indices uploads twice, the
+/// right format each). A refused GPU upload fails explicitly (.TextureUploadFailed).
 pub fn glb_upload_material_textures(file: sang.assets.gltf.GlbFile) -> Vec<u64> needs { sang.core.render_api.GpuHost } fails { sang.assets.gltf.GlbError } {
     let textures = sang.assets.gltf.glb_textures(file)?
     let info = sang.assets.gltf.glb_info(file)?
     let ids: Vec<u64> = Vec.with_capacity<u64>(textures.len())
-    let color_seen: Vec<u64> = Vec.with_capacity<u64>(textures.len())
-    let normal_seen: Vec<u64> = Vec.with_capacity<u64>(textures.len())
+    let roles: Vec<u64> = Vec.with_capacity<u64>(textures.len())
     for _ in 0..textures.len() {
         ids.push(0u64)
-        color_seen.push(0u64)
-        normal_seen.push(0u64)
+        roles.push(0u64)
     }
     for m in 0..info.material_count {
         match sang.assets.gltf.glb_resolve_base_color(file, m)? {
             .None => {},
-            .Some(r) => {
-                if normal_seen[r.texture] != 0u64 { fail .ConflictingTextureRoles { texture: r.texture } }
-                color_seen[r.texture] = 1u64
-                if ids[r.texture] == 0u64 {
-                    let bytes = sang.assets.gltf.glb_image_bytes(file, r.image)?
-                    let id = gpu_upload_texture(bytes.view_of(), gpu_tex_format_of_mime(r.mime), r.sampler)
-                    if id == 0u64 { fail .TextureUploadFailed { texture: r.texture, code: gpu_last_error() } }
-                    ids[r.texture] = id
-                }
-            },
+            .Some(r) => glb_upload_role(file, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_COLOR, mut ids, mut roles)?,
         }
         match sang.assets.gltf.glb_resolve_normal(file, m)? {
             .None => {},
-            .Some(r) => {
-                if color_seen[r.texture] != 0u64 { fail .ConflictingTextureRoles { texture: r.texture } }
-                normal_seen[r.texture] = 1u64
-                if ids[r.texture] == 0u64 {
-                    let bytes = sang.assets.gltf.glb_image_bytes(file, r.image)?
-                    let id = gpu_upload_normal_texture(bytes.view_of(), gpu_tex_format_of_mime(r.mime), r.sampler)
-                    if id == 0u64 { fail .TextureUploadFailed { texture: r.texture, code: gpu_last_error() } }
-                    ids[r.texture] = id
-                }
-            },
+            .Some(r) => glb_upload_role(file, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_NORMAL, mut ids, mut roles)?,
+        }
+        match sang.assets.gltf.glb_resolve_metallic_roughness(file, m)? {
+            .None => {},
+            .Some(r) => glb_upload_role(file, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_DATA, mut ids, mut roles)?,
+        }
+        match sang.assets.gltf.glb_resolve_occlusion(file, m)? {
+            .None => {},
+            .Some(r) => glb_upload_role(file, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_DATA, mut ids, mut roles)?,
+        }
+        match sang.assets.gltf.glb_resolve_emissive(file, m)? {
+            .None => {},
+            .Some(r) => glb_upload_role(file, r.texture, r.image, r.mime, r.sampler, sang.render.GPU_TEX_KIND_COLOR, mut ids, mut roles)?,
         }
     }
     ids
+}
+
+/// Claims glTF texture `texture` for `kind` and uploads it once. Roles are
+/// compared as kind + 1 (0 = unclaimed): the same texture under another role
+/// is a conflict, except two linear DATA roles, which share one chain.
+priv fn glb_upload_role(file: sang.assets.gltf.GlbFile, texture: u64, image: u64, mime: str, sampler: sang.assets.gltf.GlbSamplerInfo, kind: u64, mut ids: Vec<u64>, mut roles: Vec<u64>) -> () needs { sang.core.render_api.GpuHost } fails { sang.assets.gltf.GlbError } {
+    let want = kind + 1u64
+    if roles[texture] != 0u64 && roles[texture] != want { fail .ConflictingTextureRoles { texture: texture } }
+    roles[texture] = want
+    if ids[texture] != 0u64 { return }
+    let bytes = sang.assets.gltf.glb_image_bytes(file, image)?
+    let fmt = sang.render.gpu_tex_format_of_mime(mime)
+    let id = if kind == sang.render.GPU_TEX_KIND_NORMAL {
+        sang.render.gpu_upload_normal_texture(bytes.view_of(), fmt, sampler)
+    } else if kind == sang.render.GPU_TEX_KIND_DATA {
+        sang.render.gpu_upload_data_texture(bytes.view_of(), fmt, sampler)
+    } else {
+        sang.render.gpu_upload_texture(bytes.view_of(), fmt, sampler)
+    }
+    if id == 0u64 { fail .TextureUploadFailed { texture: texture, code: gpu_last_error() } }
+    ids[texture] = id
 }

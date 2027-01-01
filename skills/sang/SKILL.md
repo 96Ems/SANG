@@ -279,7 +279,7 @@ let id = sang.render.gpu_upload_static_model(bound)
 
 Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
-Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader.
+Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps. The non-textured legacy `glb_load_model` path intentionally ignores textureInfo contents for pre-R6 compatibility; use a textured loader for validation or rendering.
 
 ## Rigged multi-mesh scene
 
@@ -533,6 +533,18 @@ sang.render.gpu_set_textures_enabled(true)                 // default false
 ### Uploading every material texture in one call
 
 Use `sang.render.glb_upload_material_textures(file)` (needs GpuHost): it resolves and uploads every texture referenced by the GLB materials — baseColorTexture in sRGB, normalTexture as linear data via gpu_upload_normal_texture — and returns GPU ids indexed by glTF texture index, ready for gpu_model_bind_textures. A glTF texture used as both color and normal is refused (ConflictingTextureRoles); the same image under two texture indices is allowed. The viewer --textures path and examples/crowd use this call.
+
+### PBR maps (metallicRoughness, occlusion, emissive)
+
+- The textured loaders parse `metallicRoughnessTexture` (G roughness, B metal),
+  `occlusionTexture` (R, `strength` in [0, 1]) and `emissiveTexture` (sRGB,
+  times `emissiveFactor`). `glb_upload_material_textures` uploads them with
+  their roles: data for the first two (one texture may serve both), colour for
+  emissive; a role clash is `ConflictingTextureRoles`.
+- The deferred path applies occlusion too, through a fourth R8 G-buffer target
+  (indirect light only). A pass with more than four colour targets is refused with
+  `GPU_ERR_PASS_TARGETS` (25).
+- Full page and limits: `docs/api/normal-maps.md` (PBR section).
 
 ## Normal map tangents
 
@@ -1131,6 +1143,15 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   side — resting contacts never wake them. `contact_events` emits Begin+End
   for impacts that begin and end within one step; `Begin` carries the
   impulse summed over the whole step.
+- Hinge joints (`joint.blood`): `World.add_hinge(HingeDef { a, b, anchor,
+  axis, limits: .Some(HingeLimits { min: 0.0f32, max: 1.2f32 }), motor:
+  .Some(HingeMotor { speed: 1.0f32, max_torque: 20.0f32 }) })?` returns a
+  `JointId`; `w.joint_angle(id)` gives the angle (zero at creation).
+- Traps: `remove_body` fails with `JointAttached` while a hinge references the
+  body (remove the hinge with `remove_joint` first). Contacts between the two
+  bodies are off unless `collide_connected: true`. Chain accuracy is bounded (see docs/api/physics3d.md):
+  3 sphere links 1.8 cm, 10 sphere links with a 10 kg tip 0.29 m. Use short light
+  chains only; check `joint_anchor_error`.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 
@@ -1341,7 +1362,7 @@ let res = sang.proofs.explore_run(cfg, initial, map, step, hash, cell, goal, pro
 // traversal bot over the navgrid
 let bot = sang.proofs.walk_bot_new(radius)
 let reached = sang.proofs.walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
-let decision = sang.proofs.walk_bot_step(mut bot, x, z)   // { input, done, stuck }
+let decision = sang.proofs.walk_bot_step(mut bot, x, z, speed)   // { input, done, stuck }
 let moved = sang.proofs.walk_apply_input(world, x, z, decision.input, speed, radius)
 ```
 

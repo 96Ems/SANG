@@ -510,6 +510,7 @@ sang/move/controller/    optional movement controller package (deps: sang.collis
 sang/move/bodies/        optional controller ↔ sang_physics bodies package (deps: math, sang.move.controller, sang_physics)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
   grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
+  joint.blood            hinge joints (anchor, axis, limits, capped motor, position projection)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)
 examples/                minimal (pure witness, no UI/GPU/audio/render; owns
                          EngineState), physics, weapon_proof, debris_proof,
