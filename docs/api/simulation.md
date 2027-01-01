@@ -527,26 +527,26 @@ let scene = sang.render.proc_batch_scene(b)
 Walkability grid built from a `CollisionWorld` read-only, deterministic A*
 with smoothing and nearest-reachable fallback, and a shared flow field for
 crowds. Pure Blood; searches reuse a `NavScratch` and never reallocate
-(bounded heap), `flow_step` and the grid queries allocate nothing.
+(bounded heap), `flow_step` and the grid queries allocate nothing. A caller standing in contact with a collider, or inside one, still gets a path: the first segment follows the start rule described on `nav_find_path`.
 
 | Item | Signature / contract |
 |---|---|
 | `NAV_NONE` | `u64` sentinel — no cell / no predecessor |
 | `NAV_FAR` | `u32` sentinel — unreachable cell in a flow field |
 | `NavGrid` | struct — `cell`, `origin_x`, `origin_z`, `w`, `h`, `radius`; cell (cx, cz) has index cz * w + cx |
-| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; cell <= 0 becomes 1 |
+| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; an edge between two open neighbors is kept only when a circle of `radius` can follow the straight segment between their centers without touching a collider or leaving the bounds; blocked cells and the per-cell shape lists come from per-collider broad phases (each collider visits only the cells its grown bounds cover), identical to testing every cell against every shape; cell <= 0 becomes 1 |
 | `navgrid_index(g, x, z)` | `-> Option<u64>` — cell of a world position, None outside |
 | `navgrid_center(g, i)` | `-> (f32, f32)` — cell center |
 | `navgrid_blocked(g, i)` | `-> bool` — out-of-range reads as blocked |
-| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — supercover grid line of sight (corner crossings check both sides); false outside |
+| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — true when a circle of the grid radius can move on the straight segment without touching a collider or leaving the bounds (exact segment-to-shape distance, not the cells it crosses); false when an end is outside the grid |
 | `NavScratch` | struct — reusable search buffers (g_score, came, state, heap, queue) |
 | `nav_scratch_new(g)` | `-> NavScratch` — preallocated for the grid |
 | `NavPath` | struct — `points: Vec<(f32, f32)>` smoothed waypoints, `reached: bool` |
-| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); both ends snap to the nearest open cell; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; exact target appended when reached and visible |
+| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); the goal snaps to the nearest open cell; the start cell is the nearest open cell whose segment from `from` passes the start rule — a collider within the 0.0001 m epsilon of `radius` at `from` is no refusal when the segment does not come closer to it than `from` does (float32 cannot distinguish touching from a hair outside), and a centre inside a collider leaves by the nearest open cell, never through a thin wall to its far side; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; every returned segment but the first is clear for the radius, the first follows the start rule; exact target appended when reached and visible |
 | `FlowField` | struct — `target` cell + distance field |
 | `flow_field_build(g, mut s, to_x, to_z)` | `-> FlowField` — BFS distance field from the (snapped) target, 8 directions, same corner rule; allocates its dist Vec once per build |
 | `flow_field_dist(f, i)` | `-> u32` — steps to the target, `NAV_FAR` when unreachable |
-| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction toward the lowest-distance open neighbor (normalized, diagonals divided by sqrt 2); (0, 0) at the target, unreachable, or outside; no allocation |
+| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction whose step segment passes the same start rule: open neighbors with a smaller field value are tried lowest-first (from an exact cell centre the edge test already guarantees the step), then the current cell centre, then the open reachable cells, nearest ring first and unbounded like the goal snap, so a centre inside a collider leaves by the nearest open cell whose segment passes without crossing a thin wall; (0, 0) at the target, outside the grid, or when no candidate passes; no allocation |
 
 ```blood
 // One-time: build the grid from the collision world (read-only).
@@ -564,8 +564,17 @@ for agent in agents {
 }
 ```
 
-Measured on the reference machine (release, machine under load): one shared
-field steers 200 agents x 600 steps (120000 `flow_step` calls) in about
-8.6 ms, i.e. ~72 ns per call (~14 us per frame for 200 agents). CPU timings
-stay noisy while the machine is loaded.
+Doorways: a cell is blocked when a circle of `radius` at its center overlaps a
+collider, so a doorway can be refused even when the circle physically fits: a
+1 m door at radius 0.4 m leaves a 0.2 m interval of valid centres, and no cell
+centre falls inside it at cell 0.25 (measured: refused at cell 0.25, reached at
+cell 0.2, 0.15 and 0.1). Choose a cell size well under opening - 2 x radius,
+half of it to keep a margin.
+
+Measured on the reference machine (release, shared machine under load): one
+shared field steers 200 agents x 600 steps (120000 `flow_step` calls) in 22 to
+39 ms depending on load, i.e. ~190 to 330 ns per call; a call at an exact cell
+centre is cheaper (the build-time edge test already guarantees the step), an
+off-centre call pays an exact segment test. CPU timings stay noisy while the
+machine is loaded.
 
