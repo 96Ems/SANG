@@ -47,6 +47,9 @@ priv const NAV_DIRS: [(i64, i64); 8] = [
     (-1i64, -1i64), (1i64, -1i64), (-1i64, 1i64), (1i64, 1i64),
 ]
 
+/// Opposite direction index for each entry of NAV_DIRS.
+priv const NAV_OPP: [u64; 8] = [1u64, 0u64, 3u64, 2u64, 7u64, 6u64, 5u64, 4u64]
+
 /// Walkability grid over the XZ plane. Cell (cx, cz) has index cz * w + cx
 /// and center (origin_x + (cx + 0.5) * cell, origin_z + (cz + 0.5) * cell).
 pub struct NavGrid {
@@ -463,69 +466,207 @@ priv fn nav_world_shapes(world: sang.collision.CollisionWorld) -> Vec<sang.colli
             .None => {},
         }
     }
-    let half = c * NAV_SQRT2 * 0.5f32
-    let near_start: Vec<u64> = []
-    let near_ids: Vec<u64> = []
-    for cz in 0..h {
-        for cx in 0..w {
-            near_start.push(near_ids.len())
-            let x = origin_x + (cx.to_f32() + 0.5f32) * c
-            let z = origin_z + (cz.to_f32() + 0.5f32) * c
-            for j in 0..shapes.len() {
-                if nav_shape_within(shapes[j], x, z, x, z, half + radius + 0.0001f32) { near_ids.push(j) }
-            }
-        }
-    }
-    near_start.push(near_ids.len())
-    let edge_ok: Vec<bool> = []
-    for _ in 0..(w * h * 8u64) { edge_ok.push(false) }
-    let g = NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked, shapes: shapes, bounded: world.has_bounds, bounds: world.bounds, near_start: near_start, near_ids: near_ids, edge_ok: edge_ok }
-    // Clearance of each cell center: distance to the nearest shape, capped
-    // above half a diagonal plus the radius when no shape is that close.
-    let clear: Vec<f32> = []
-    let cap = half + radius + 0.001f32
-    for ci in 0..(w * h) {
-        let x = origin_x + ((ci % w).to_f32() + 0.5f32) * c
-        let z = origin_z + ((ci / w).to_f32() + 0.5f32) * c
-        let best = cap
-        let j = g.near_start[ci]
-        while j < g.near_start[ci + 1u64] {
-            let d = nav_point_shape_dist(g.shapes[g.near_ids[j]], x, z)
-            if d < best { best = d }
-            j += 1u64
-        }
-        clear.push(best)
-    }
+    shapes
+}
+
+/// Blocked cells: the bounds must contain the radius circle at the centre, and
+/// no collider may overlap it. Each collider marks only the cells inside its
+/// bounds grown by the radius, with the same exact overlap tests
+/// nav_cell_blocked uses per cell, so the result is identical to testing every
+/// cell against the broad phase.
+priv fn nav_blocked_cells(world: sang.collision.CollisionWorld, shapes: Vec<sang.collision.CollisionShape>, c: f32, origin_x: f32, origin_z: f32, w: u64, h: u64, radius: f32) -> Vec<bool> {
+    let blocked: Vec<bool> = Vec.filled<bool>(w * h, false)
     let wi = w.to_i64()
     let hi = h.to_i64()
-    for ci in 0..(w * h) {
-        if g.blocked[ci] { continue }
-        let cx = (ci % w).to_i64()
-        let cz = (ci / w).to_i64()
-        let a = navgrid_center(g, ci)
-        for k in 0..8u64 {
-            let d = NAV_DIRS[k]
-            let nx = cx + d.0
-            let nz = cz + d.1
-            if nx < 0i64 || nz < 0i64 || nx >= wi || nz >= hi { continue }
-            let ni = (nz * wi + nx).to_u64()
-            if g.blocked[ni] { continue }
-            let b = navgrid_center(g, ni)
-            // Fast accept: every point of the edge lies within half its length
-            // of one end, so it keeps the radius when both ends keep radius +
-            // half the length from every shape (and both ends are in bounds).
-            let len = if d.0 != 0i64 && d.1 != 0i64 { c * NAV_SQRT2 } else { c }
-            let need = radius + len * 0.5f32
-            let ok = clear[ci] >= need && clear[ni] >= need
-            if ok && g.bounded {
-                ok = sang.collision.aabb_contains_circle(g.bounds, sang.collision.collision_circle(a.0, a.1, radius))
-                    && sang.collision.aabb_contains_circle(g.bounds, sang.collision.collision_circle(b.0, b.1, radius))
+    if world.has_bounds {
+        for cz in 0..h {
+            for cx in 0..w {
+                let x = origin_x + (cx.to_f32() + 0.5f32) * c
+                let z = origin_z + (cz.to_f32() + 0.5f32) * c
+                if !sang.collision.aabb_contains_circle(world.bounds, sang.collision.collision_circle(x, z, radius)) {
+                    blocked[cz * w + cx] = true
+                }
             }
-            if !ok { ok = nav_segment_clear(g, a.0, a.1, b.0, b.1) }
-            if ok { g.edge_ok[ci * 8u64 + k] = true }
+        }
+    }
+    for j in 0..shapes.len() {
+        let bb = nav_shape_bounds(shapes[j])
+        let ix0 = nav_clamp_cell(std.f32.floor((bb.0 - radius - origin_x) / c).to_i64(), wi)
+        let ix1 = nav_clamp_cell(std.f32.floor((bb.2 + radius - origin_x) / c).to_i64(), wi)
+        let iz0 = nav_clamp_cell(std.f32.floor((bb.1 - radius - origin_z) / c).to_i64(), hi)
+        let iz1 = nav_clamp_cell(std.f32.floor((bb.3 + radius - origin_z) / c).to_i64(), hi)
+        for cz in iz0..(iz1 + 1i64) {
+            for cx in ix0..(ix1 + 1i64) {
+                let cell = (cz * wi + cx).to_u64()
+                if blocked[cell] { continue }
+                let x = origin_x + (cx.to_f32() + 0.5f32) * c
+                let z = origin_z + (cz.to_f32() + 0.5f32) * c
+                let me = sang.collision.collision_circle(x, z, radius)
+                match shapes[j] {
+                    .Circle { circle } => { if sang.collision.circles_overlap(me, circle) { blocked[cell] = true } },
+                    .Box { box } => { if sang.collision.circle_aabb_overlap(me, box) { blocked[cell] = true } },
+                }
+            }
+        }
+    }
+    blocked
+}
+
+/// Limit of the near lists: half a cell diagonal plus the radius, so a cell
+/// lists every shape that can come within the radius of a point near it.
+priv fn nav_near_limit(c: f32, radius: f32) -> f32 {
+    c * NAV_SQRT2 * 0.5f32 + radius + 0.0001f32
+}
+
+/// Near lists: per cell, the shapes within nav_near_limit of its centre. Each
+/// shape visits only the cells inside its bounds grown by that limit; pairs are
+/// grouped by cell with a stable counting sort, so every cell lists its shapes
+/// in ascending order — the same lists as testing every cell against every
+/// shape.
+priv fn nav_near_lists(shapes: Vec<sang.collision.CollisionShape>, c: f32, origin_x: f32, origin_z: f32, w: u64, h: u64, radius: f32) -> (Vec<u64>, Vec<u64>) {
+    let limit = nav_near_limit(c, radius)
+    let pair_cell: Vec<u64> = []
+    let pair_shape: Vec<u64> = []
+    let count: Vec<u64> = Vec.filled<u64>(w * h, 0u64)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for j in 0..shapes.len() {
+        let bb = nav_shape_bounds(shapes[j])
+        let ix0 = nav_clamp_cell(std.f32.floor((bb.0 - limit - origin_x) / c).to_i64(), wi)
+        let ix1 = nav_clamp_cell(std.f32.floor((bb.2 + limit - origin_x) / c).to_i64(), wi)
+        let iz0 = nav_clamp_cell(std.f32.floor((bb.1 - limit - origin_z) / c).to_i64(), hi)
+        let iz1 = nav_clamp_cell(std.f32.floor((bb.3 + limit - origin_z) / c).to_i64(), hi)
+        for cz in iz0..(iz1 + 1i64) {
+            for cx in ix0..(ix1 + 1i64) {
+                let x = origin_x + (cx.to_f32() + 0.5f32) * c
+                let z = origin_z + (cz.to_f32() + 0.5f32) * c
+                if nav_shape_within(shapes[j], x, z, x, z, limit) {
+                    let cell = (cz * wi + cx).to_u64()
+                    pair_cell.push(cell)
+                    pair_shape.push(j)
+                    count[cell] = count[cell] + 1u64
+                }
+            }
+        }
+    }
+    let near_start: Vec<u64> = Vec.filled<u64>(w * h + 1u64, 0u64)
+    let acc = 0u64
+    for cell in 0..(w * h) {
+        near_start[cell] = acc
+        acc += count[cell]
+    }
+    near_start[w * h] = acc
+    let fill: Vec<u64> = Vec.filled<u64>(w * h, 0u64)
+    for cell in 0..(w * h) { fill[cell] = near_start[cell] }
+    let near_ids: Vec<u64> = Vec.filled<u64>(acc, 0u64)
+    for q in 0..pair_cell.len() {
+        let cell = pair_cell[q]
+        near_ids[fill[cell]] = pair_shape[q]
+        fill[cell] = fill[cell] + 1u64
+    }
+    (near_start, near_ids)
+}
+
+/// Exact clear test for a build-time edge between two open cell centres. Every
+/// shape within the radius of the segment lies in one endpoint's near list (a
+/// point of the segment is within half the edge length of an end, and a list
+/// holds every shape within half a diagonal plus the radius of its centre), so
+/// testing both lists answers exactly like nav_segment_clear on the same
+/// segment, without walking samples. The bounds need no test here: an open
+/// cell centre already keeps the radius circle inside them.
+priv fn nav_edge_clear(g: NavGrid, ci: u64, ni: u64, ax: f32, az: f32, bx: f32, bz: f32) -> bool {
+    let r = g.radius
+    let j = g.near_start[ci]
+    while j < g.near_start[ci + 1u64] {
+        if nav_shape_within(g.shapes[g.near_ids[j]], ax, az, bx, bz, r) { return false }
+        j += 1u64
+    }
+    let j = g.near_start[ni]
+    while j < g.near_start[ni + 1u64] {
+        if nav_shape_within(g.shapes[g.near_ids[j]], ax, az, bx, bz, r) { return false }
+        j += 1u64
+    }
+    true
+}
+
+/// Finishes a grid from its parts: per-centre clearances and the edge tests.
+/// Fast accept: every point of an edge lies within half its length of one end,
+/// so the edge keeps the radius when both ends keep radius + half the length
+/// from every listed shape; otherwise the exact edge test decides.
+priv fn navgrid_finish(move g: NavGrid) -> NavGrid {
+    let w = g.w
+    let h = g.h
+    let c = g.cell
+    let radius = g.radius
+    let half = c * NAV_SQRT2 * 0.5f32
+    let cap = half + radius + 0.001f32
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let clear: Vec<f32> = Vec.filled<f32>(w * h, cap)
+    // Per-centre clearance, walking the cells in row order (no division).
+    for cz in 0i64..hi {
+        for cx in 0i64..wi {
+            let ci = (cz * wi + cx).to_u64()
+            let x = g.origin_x + (cx.to_f32() + 0.5f32) * c
+            let z = g.origin_z + (cz.to_f32() + 0.5f32) * c
+            let best = cap
+            let j = g.near_start[ci]
+            while j < g.near_start[ci + 1u64] {
+                let d = nav_point_shape_dist(g.shapes[g.near_ids[j]], x, z)
+                if d < best { best = d }
+                j += 1u64
+            }
+            clear[ci] = best
+        }
+    }
+    // Edge tests, walking the cells in row order. Each undirected edge is
+    // tested once, from its lower cell index, and mirrored to the opposite
+    // slot; the fast accept decides most edges from the two clearances alone.
+    for cz in 0i64..hi {
+        for cx in 0i64..wi {
+            let ci = (cz * wi + cx).to_u64()
+            if g.blocked[ci] { continue }
+            let ax = g.origin_x + (cx.to_f32() + 0.5f32) * c
+            let az = g.origin_z + (cz.to_f32() + 0.5f32) * c
+            for k in 0..8u64 {
+                let d = NAV_DIRS[k]
+                let nx = cx + d.0
+                let nz = cz + d.1
+                if nx < 0i64 || nz < 0i64 || nx >= wi || nz >= hi { continue }
+                let ni = (nz * wi + nx).to_u64()
+                if g.blocked[ni] { continue }
+                let len = if d.0 != 0i64 && d.1 != 0i64 { c * NAV_SQRT2 } else { c }
+                let need = radius + len * 0.5f32
+                if clear[ci] >= need && clear[ni] >= need {
+                    g.edge_ok[ci * 8u64 + k] = true
+                    continue
+                }
+                if ci < ni {
+                    let bx = g.origin_x + (nx.to_f32() + 0.5f32) * c
+                    let bz = g.origin_z + (nz.to_f32() + 0.5f32) * c
+                    let ok = nav_edge_clear(g, ci, ni, ax, az, bx, bz)
+                    g.edge_ok[ci * 8u64 + k] = ok
+                    g.edge_ok[ni * 8u64 + NAV_OPP[k]] = ok
+                } else {
+                    g.edge_ok[ci * 8u64 + k] = g.edge_ok[ni * 8u64 + NAV_OPP[k]]
+                }
+            }
         }
     }
     g
+}
+
+/// Builds the grid from a CollisionWorld, read-only. cell <= 0 becomes 1.
+/// Blocked cells and near lists come from per-collider broad phases (each
+/// collider visits only the cells its grown bounds cover); each open cell gets,
+/// per neighbor, the exact segment test as an edge.
+pub fn navgrid_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: f32, origin_z: f32, w: u64, h: u64, radius: f32) -> NavGrid {
+    let c = if cell > 0.0f32 { cell } else { 1.0f32 }
+    let shapes = nav_world_shapes(world)
+    let blocked = nav_blocked_cells(world, shapes, c, origin_x, origin_z, w, h, radius)
+    let nl = nav_near_lists(shapes, c, origin_x, origin_z, w, h, radius)
+    let g = NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked, shapes: shapes, bounded: world.has_bounds, bounds: world.bounds, near_start: nl.0, near_ids: nl.1, edge_ok: Vec.filled<bool>(w * h * 8u64, false) }
+    navgrid_finish(move g)
 }
 
 /// Cell index of a world position, or None when outside the grid.
@@ -634,17 +775,17 @@ priv fn heap_pop(mut s: NavScratch) -> u64 {
 /// Neighbor k of cell ci (NAV_DIRS order), or None when out of grid, blocked,
 /// or a diagonal that would cut a blocked corner.
 priv fn nav_neighbor(g: NavGrid, ci: u64, k: u64) -> Option<u64> {
+    // edge_ok is set at build time only for in-bounds open neighbors, so an
+    // accepted edge needs no bounds check: the neighbor index is ci plus the
+    // direction offset, with no division.
     if !g.edge_ok[ci * 8u64 + k] { return .None }
-    let w = g.w.to_i64()
-    let cx = (ci % g.w).to_i64()
-    let cz = (ci / g.w).to_i64()
     let d = NAV_DIRS[k]
-    let nx = cx + d.0
-    let nz = cz + d.1
-    let ni = (nz * w + nx).to_u64()
+    let w = g.w.to_i64()
+    let cii = ci.to_i64()
+    let ni = (cii + d.0 + d.1 * w).to_u64()
     if d.0 != 0i64 && d.1 != 0i64 {
-        let ox = (cz * w + nx).to_u64()
-        let oz = ((cz + d.1) * w + cx).to_u64()
+        let ox = (cii + d.0).to_u64()
+        let oz = (cii + d.1 * w).to_u64()
         if navgrid_blocked(g, ox) || navgrid_blocked(g, oz) { return .None }
     }
     .Some(ni)
