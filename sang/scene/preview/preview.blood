@@ -1,0 +1,300 @@
+namespace sang.scene.preview
+
+// ============================================================================
+// sang::scene::preview — the preview operation shared by the MCP tool
+// scene.propose (preview argument) and the CLI command scene preview. It
+// renders the base document and an isolated copy of the candidate through
+// each requested camera, compares the frames and writes before/after/diff
+// PNGs plus the candidate copy into the request directory. Nothing is written
+// outside that directory, symbolic links are refused, and the original scene
+// is never opened for writing.
+// ============================================================================
+
+/// One preview request: cameras (empty means all, up to PREVIEW_MAX_CAMERAS),
+/// render size and the output directory chosen by the caller.
+pub struct PreviewRequest {
+    pub cameras: Vec<str>
+    pub width: u64
+    pub height: u64
+    pub out_dir: str
+}
+
+/// Slug of a scene-relative path for directory names: '/' becomes '--'.
+pub fn preview_slug(relative: str) -> str {
+    let out: str = ""
+    let start = 0u64
+    let i = 0u64
+    while i <= relative.len() {
+        if i == relative.len() || relative.byte(i) == 47u8 {
+            out.push(relative[start..i].clone())
+            if i < relative.len() { out.push("--") }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Default preview directory: temp_base/sang-preview-tag/slug.
+pub fn preview_default_dir(temp_base: str, tag: str, slug: str) -> str {
+    let name: str = "sang-preview-"
+    name.push(tag)
+    let dir = std.path.join(temp_base, name)
+    std.path.join(dir, slug)
+}
+
+/// Creates the request directory, refusing a symbolic link on it.
+priv fn preview_make_dir(dir: str) -> Result<(), PreviewError> needs { std.sys.Fs } {
+    let made: Result<(), std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.make_dir_all(dir)? } } catch {
+        e => Result.Err { error: e },
+    }
+    if made is .Err {
+        return Result.Err { error: PreviewError { status: "failed", message: "cannot create the preview directory ${dir}" } }
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.lstat(dir)? } } catch {
+        e => Result.Err { error: e },
+    }
+    match move st_res {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return Result.Err { error: PreviewError { status: "failed", message: "refusing to write into a symbolic link: ${dir}" } }
+            }
+        },
+        .Err(_) => return Result.Err { error: PreviewError { status: "failed", message: "cannot stat the preview directory ${dir}" } },
+    }
+    Result.Ok { value: () }
+}
+
+/// Writes one preview file atomically, refusing an existing symbolic link.
+priv fn preview_write_file(dir: str, name: str, bytes: [u8]) -> Result<(), PreviewError> needs { std.sys.Fs } {
+    let path = std.path.join(dir, name)
+    if std.sys.Fs.exists(path) ?? false {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.lstat(path)? } } catch {
+            e => Result.Err { error: e },
+        }
+        match move st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return Result.Err { error: PreviewError { status: "failed", message: "refusing to write through a symbolic link: ${path}" } }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let wrote: Result<(), std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.write_atomic(path, bytes)? } } catch {
+        e => Result.Err { error: e },
+    }
+    if wrote is .Err {
+        return Result.Err { error: PreviewError { status: "failed", message: "cannot write ${path}" } }
+    }
+    Result.Ok { value: () }
+}
+
+/// Writes the candidate text into the request directory and loads it back,
+/// so the candidate is rendered from an isolated copy, never from the
+/// original file.
+priv fn preview_load_candidate(out_dir: str, candidate_text: str) -> Result<(sang.scene.SceneDoc, sang.scene.runtime.SceneRuntimePlan), PreviewError> needs { std.sys.Fs } {
+    preview_make_dir(out_dir)?
+    let bytes = std.bytes.of_str(candidate_text)
+    preview_write_file(out_dir, "candidate.scene", bytes.view_of())?
+    let path = std.path.join(out_dir, "candidate.scene")
+    let loaded = sang.scene.scene_load_file(path)
+    let doc = match move loaded {
+        .Ok(d) => d,
+        .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: "isolated candidate copy did not round-trip: ${e.message}" } },
+    }
+    let plan_res = sang.scene.runtime.scene_plan(doc)
+    let plan = match move plan_res {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: "scene plan failed on the candidate copy: ${e.message}" } },
+    }
+    Result.Ok { value: (doc, plan) }
+}
+
+/// Finds one camera plan by id.
+priv fn preview_find_camera(plan: sang.scene.runtime.SceneRuntimePlan, id: str) -> Option<sang.scene.runtime.SceneCameraPlan> {
+    for c in plan.cameras {
+        if c.id == id { return Option.Some { value: c.clone() } }
+    }
+    Option.None
+}
+
+/// Maps a headless render failure to the preview error status: a refused
+/// window or GPU attach means no usable GPU (unavailable), anything else is
+/// a failed render.
+priv fn preview_render_error(e: sang.scene.render.SceneHeadlessError) -> PreviewError {
+    if e.stage == "window" || e.stage == "attach" {
+        PreviewError { status: "unavailable", message: "${e.message}; ${e.remedy}" }
+    } else {
+        PreviewError { status: "failed", message: "${e.message}; ${e.remedy}" }
+    }
+}
+
+/// A report for a preview that did not render, keeping the pure parts.
+priv fn preview_partial_report(request: PreviewRequest, status: str, reason: str, touched: Vec<sang.scene.ops.SceneTouchedBlock>, diagnostics_new: Vec<sang.scene.SceneDiagnostic>, diagnostics_resolved: Vec<sang.scene.SceneDiagnostic>, budgets: PreviewBudgets) -> PreviewReport {
+    PreviewReport { status: status.clone(), reason: reason.clone(), directory: request.out_dir.clone(), width: request.width, height: request.height, cameras: [], budgets: budgets.clone(), touched: touched.clone(), diagnostics_new: diagnostics_new.clone(), diagnostics_resolved: diagnostics_resolved.clone() }
+}
+
+/// Renders every requested camera and builds the camera reports plus the
+/// render-measured budgets (first rendered camera).
+priv fn preview_render_all(base_doc: sang.scene.SceneDoc, base_plan: sang.scene.runtime.SceneRuntimePlan, copy_doc: sang.scene.SceneDoc, copy_plan: sang.scene.runtime.SceneRuntimePlan, base_dir: str, request: PreviewRequest, cam_ids: Vec<str>) -> Result<(Vec<PreviewCameraReport>, PreviewBudgets), PreviewError> needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+    let cams: Vec<PreviewCameraReport> = []
+    let have_first = false
+    let fb_triangles = 0u64
+    let fa_triangles = 0u64
+    let fb_draws = 0u64
+    let fa_draws = 0u64
+    for id in cam_ids {
+        let base_cam = match move preview_find_camera(base_plan, id) {
+            .Some(c) => c,
+            .None => return Result.Err { error: PreviewError { status: "failed", message: "camera ${id} missing from the base plan" } },
+        }
+        let copy_cam = match move preview_find_camera(copy_plan, id) {
+            .Some(c) => c,
+            .None => return Result.Err { error: PreviewError { status: "failed", message: "camera ${id} missing from the candidate plan" } },
+        }
+        let before_res = sang.scene.render.scene_render_headless(base_doc, base_plan, base_dir, base_cam, request.width, request.height)
+        let before = match move before_res {
+            .Ok(f) => f,
+            .Err(e) => return Result.Err { error: preview_render_error(e) },
+        }
+        let after_res = sang.scene.render.scene_render_headless(copy_doc, copy_plan, base_dir, copy_cam, request.width, request.height)
+        let after = match move after_res {
+            .Ok(f) => f,
+            .Err(e) => return Result.Err { error: preview_render_error(e) },
+        }
+        let before_pixels = std.buf.view_of(before.pixels)
+        let after_pixels = std.buf.view_of(after.pixels)
+        let diff = match move image_diff_compare(before_pixels, after_pixels, request.width, request.height, IMAGE_DIFF_DEFAULT_THRESHOLD) {
+            .Ok(d) => d,
+            .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: e.message.clone() } },
+        }
+        let diff_rgb = match move image_diff_rgb(before_pixels, after_pixels, request.width, request.height, IMAGE_DIFF_DEFAULT_THRESHOLD) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: e.message.clone() } },
+        }
+        let before_rgb = match move image_diff_bgra_to_rgb(before_pixels, request.width, request.height) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: e.message.clone() } },
+        }
+        let after_rgb = match move image_diff_bgra_to_rgb(after_pixels, request.width, request.height) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err { error: PreviewError { status: "failed", message: e.message.clone() } },
+        }
+        let slug = preview_slug(id)
+        let before_name: str = slug.clone()
+        before_name.push("-before.png")
+        let after_name: str = slug.clone()
+        after_name.push("-after.png")
+        let diff_name: str = slug.clone()
+        diff_name.push("-diff.png")
+        let before_png = sang.assets.textures.encode_png_rgb(request.width, request.height, before_rgb.view_of())
+        preview_write_file(request.out_dir, before_name, before_png.view_of())?
+        let after_png = sang.assets.textures.encode_png_rgb(request.width, request.height, after_rgb.view_of())
+        preview_write_file(request.out_dir, after_name, after_png.view_of())?
+        let diff_png = sang.assets.textures.encode_png_rgb(request.width, request.height, diff_rgb.view_of())
+        preview_write_file(request.out_dir, diff_name, diff_png.view_of())?
+        let before_path = std.path.join(request.out_dir, before_name)
+        let after_path = std.path.join(request.out_dir, after_name)
+        let diff_path = std.path.join(request.out_dir, diff_name)
+        cams.push(PreviewCameraReport { id: id.clone(), width: request.width, height: request.height, before_png: before_path, after_png: after_path, diff_png: diff_path, changed_pixels: diff.changed_pixels, total_pixels: diff.total_pixels, box: diff.box })
+        if !have_first {
+            have_first = true
+            fb_triangles = before.triangles
+            fa_triangles = after.triangles
+            fb_draws = before.draws
+            fa_draws = after.draws
+        }
+    }
+    let budgets = if have_first {
+        PreviewBudgets { instances: preview_budget_measured(base_plan.instances.len(), copy_plan.instances.len()), lights: preview_budget_measured(base_plan.lights.len(), copy_plan.lights.len()), triangles: PreviewBudget { status: "measured", before: fb_triangles, after: fa_triangles, reason: "" }, draw_calls: PreviewBudget { status: "measured", before: fb_draws, after: fa_draws, reason: "" }, textures: preview_budget_unmeasured("the GPU draw stats expose no texture counter"), memory_bytes: preview_budget_unmeasured("GPU static bytes accumulate across the base and candidate loads in one process; no per-scene memory counter exists") }
+    } else {
+        preview_empty_budgets("no camera rendered")
+    }
+    Result.Ok { value: (cams, budgets) }
+}
+
+/// The preview operation. Renders the base document and an isolated copy of
+/// the candidate through each requested camera, compares the frames and
+/// writes the report files into request.out_dir. Failures never invalidate
+/// the proposal: they come back as a report whose status is "unavailable"
+/// (no usable GPU) or "failed" (anything else), with the reason.
+pub fn preview_run(base_doc: sang.scene.SceneDoc, candidate_text: str, base_dir: str, request: PreviewRequest) -> PreviewReport needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+    let base_plan_res = sang.scene.runtime.scene_plan(base_doc)
+    let base_plan = match move base_plan_res {
+        .Ok(p) => p,
+        .Err(e) => return preview_partial_report(request, "failed", "scene plan failed on the base: ${e.message}", [], [], [], preview_empty_budgets("scene plan failed on the base")),
+    }
+    let copy_res: Result<(sang.scene.SceneDoc, sang.scene.runtime.SceneRuntimePlan), PreviewError> = preview_load_candidate(request.out_dir, candidate_text)
+    let (copy_doc, copy_plan) = match move copy_res {
+        .Ok(pair) => pair,
+        .Err(e) => return preview_partial_report(request, e.status, e.message, [], [], [], preview_empty_budgets("candidate copy failed")),
+    }
+    // Pure report parts: touched blocks, diagnostics delta, static budgets.
+    let touched = sang.scene.ops.scene_touched_blocks(base_doc, copy_doc)
+    let base_scene = sang.scene.check.scene_check(base_doc, base_dir)
+    let copy_scene = sang.scene.check.scene_check(copy_doc, base_dir)
+    let base_cine = if base_doc.format >= 2u64 {
+        sang.scene.cine.check.cine_check(base_doc, base_dir)
+    } else {
+        sang.scene.cine.check.CineCheckReport { findings: [], errors: 0u64, warnings: 0u64, duration: 0.0f32, tracks: 0u64, keys: 0u64 }
+    }
+    let copy_cine = if copy_doc.format >= 2u64 {
+        sang.scene.cine.check.cine_check(copy_doc, base_dir)
+    } else {
+        sang.scene.cine.check.CineCheckReport { findings: [], errors: 0u64, warnings: 0u64, duration: 0.0f32, tracks: 0u64, keys: 0u64 }
+    }
+    let base_all: Vec<sang.scene.SceneDiagnostic> = []
+    for f in base_scene.findings { base_all.push(f.clone()) }
+    for f in base_cine.findings { base_all.push(f.clone()) }
+    let copy_all: Vec<sang.scene.SceneDiagnostic> = []
+    for f in copy_scene.findings { copy_all.push(f.clone()) }
+    for f in copy_cine.findings { copy_all.push(f.clone()) }
+    let (diagnostics_new, diagnostics_resolved) = preview_findings_delta(base_all.view_of(), copy_all.view_of())
+    let static_budgets = preview_static_budgets(base_plan, copy_plan)
+    let candidate_valid = copy_scene.errors == 0u64 && copy_cine.errors == 0u64
+    // Camera resolution: all cameras by default, up to the ceiling.
+    let cam_ids: Vec<str> = []
+    if request.cameras.len() == 0u64 {
+        if base_plan.cameras.len() == 0u64 {
+            return preview_partial_report(request, "failed", "scene has no camera", touched, diagnostics_new, diagnostics_resolved, static_budgets)
+        }
+        if base_plan.cameras.len() > PREVIEW_MAX_CAMERAS {
+            return preview_partial_report(request, "failed", "scene has ${base_plan.cameras.len()} cameras; the preview ceiling is ${PREVIEW_MAX_CAMERAS}; pass cameras explicitly", touched, diagnostics_new, diagnostics_resolved, static_budgets)
+        }
+        for c in base_plan.cameras {
+            cam_ids.push(c.id.clone())
+        }
+    } else {
+        if request.cameras.len() > PREVIEW_MAX_CAMERAS {
+            return preview_partial_report(request, "failed", "preview accepts at most ${PREVIEW_MAX_CAMERAS} cameras", touched, diagnostics_new, diagnostics_resolved, static_budgets)
+        }
+        for id in request.cameras {
+            cam_ids.push(id.clone())
+        }
+    }
+    for i in 0..cam_ids.len() {
+        let id = cam_ids[i].clone()
+        let in_base = preview_find_camera(base_plan, id) is .Some
+        let in_copy = preview_find_camera(copy_plan, id) is .Some
+        if !in_base || !in_copy {
+            let known: str = ""
+            for c in base_plan.cameras {
+                if !known.is_empty() { known.push(", ") }
+                known.push(c.id.clone())
+            }
+            return preview_partial_report(request, "failed", "camera '${id}' not found in both versions; known cameras: ${known}", touched, diagnostics_new, diagnostics_resolved, static_budgets)
+        }
+    }
+    if !candidate_valid {
+        return preview_partial_report(request, "failed", "candidate has ${copy_scene.errors} scene error(s) and ${copy_cine.errors} cine error(s); preview not rendered", touched, diagnostics_new, diagnostics_resolved, static_budgets)
+    }
+    let render_res: Result<(Vec<PreviewCameraReport>, PreviewBudgets), PreviewError> = preview_render_all(base_doc, base_plan, copy_doc, copy_plan, base_dir, request, cam_ids)
+    match move render_res {
+        .Ok(pair) => {
+            let (cams, budgets) = pair
+            PreviewReport { status: "ok", reason: "", directory: request.out_dir.clone(), width: request.width, height: request.height, cameras: cams, budgets: budgets, touched: touched, diagnostics_new: diagnostics_new, diagnostics_resolved: diagnostics_resolved }
+        },
+        .Err(e) => preview_partial_report(request, e.status, e.message, touched, diagnostics_new, diagnostics_resolved, static_budgets),
+    }
+}

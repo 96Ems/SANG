@@ -1,0 +1,96 @@
+namespace sang.scene.preview
+
+// Pure tests of the report pieces: no GPU, no filesystem.
+
+const TEST_SCENE_ONE: str = "format 1\n\nmodel m {\n  path = \"m.glb\"\n}\n\ninstance i1 {\n  model = m\n  position = (0.0, 0.0, 0.0)\n}\n\nlight l1 {\n  type = directional\n  direction = (0.0, 1.0, 0.0)\n  color = (1.0, 1.0, 1.0)\n  intensity = 1.0\n}\n\ncamera main {\n  projection = ortho\n  eye = (0.0, 10.0, 0.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 5.0\n}\n"
+
+const TEST_SCENE_TWO: str = "format 1\n\nmodel m {\n  path = \"m.glb\"\n}\n\ninstance i1 {\n  model = m\n  position = (0.0, 0.0, 0.0)\n}\n\ninstance i2 {\n  model = m\n  position = (1.0, 0.0, 0.0)\n}\n\nlight l1 {\n  type = directional\n  direction = (0.0, 1.0, 0.0)\n  color = (1.0, 1.0, 1.0)\n  intensity = 1.0\n}\n\ncamera main {\n  projection = ortho\n  eye = (0.0, 10.0, 0.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 5.0\n}\n"
+
+fn test_empty_plan() -> sang.scene.runtime.SceneRuntimePlan {
+    sang.scene.runtime.SceneRuntimePlan { ambient: sang.scene.runtime.scene_ambient_default(), world: sang.scene.runtime.scene_world_default(), models: [], cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [], materials: [], ground: Option.None, shapes: [] }
+}
+
+fn test_plan(text: str) -> sang.scene.runtime.SceneRuntimePlan {
+    let parsed = sang.scene.scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return test_empty_plan() },
+    }
+    let planned = sang.scene.runtime.scene_plan(doc)
+    match move planned {
+        .Ok(p) => p,
+        .Err(_) => { assert false; test_empty_plan() },
+    }
+}
+
+fn test_diag(line: u64, rule: str, target: str, message: str) -> sang.scene.SceneDiagnostic {
+    sang.scene.SceneDiagnostic { line: line, col: 1u64, rule: rule.clone(), level: "error", target: target.clone(), message: message.clone(), remedy: "fix it", fix: [] }
+}
+
+test "preview: slugs and default directories are portable" {
+    assert preview_slug("scenes/street.scene") == "scenes--street.scene"
+    assert preview_slug("scene.scene") == "scene.scene"
+    assert preview_slug("") == ""
+    let dir = preview_default_dir("/tmp", "abc123", "scenes--street.scene")
+    assert dir.contains("sang-preview-abc123")
+    assert dir.contains("scenes--street.scene")
+}
+
+test "preview: the findings delta matches on rule, target and message, not lines" {
+    let a = test_diag(1u64, "r1", "t1", "m1")
+    let b = test_diag(2u64, "r2", "t2", "m2")
+    let b_shifted = test_diag(99u64, "r2", "t2", "m2")
+    let c = test_diag(3u64, "r3", "t3", "m3")
+    let before: Vec<sang.scene.SceneDiagnostic> = [a, b]
+    let after: Vec<sang.scene.SceneDiagnostic> = [b_shifted, c]
+    let (new_findings, resolved) = preview_findings_delta(before.view_of(), after.view_of())
+    assert new_findings.len() == 1u64
+    assert new_findings[0u64].rule == "r3"
+    assert resolved.len() == 1u64
+    assert resolved[0u64].rule == "r1"
+}
+
+test "preview: static budgets measure instances and lights from the plans" {
+    let one = test_plan(TEST_SCENE_ONE)
+    let two = test_plan(TEST_SCENE_TWO)
+    let budgets = preview_static_budgets(one, two)
+    assert budgets.instances.status == "measured"
+    assert budgets.instances.before == 1u64
+    assert budgets.instances.after == 2u64
+    assert budgets.lights.status == "measured"
+    assert budgets.lights.before == 1u64
+    assert budgets.lights.after == 1u64
+    assert budgets.triangles.status == "not_measured"
+    assert budgets.triangles.reason != ""
+    assert budgets.textures.status == "not_measured"
+    assert budgets.memory_bytes.status == "not_measured"
+}
+
+test "preview: the report JSON carries status, cameras, budgets, touched and diagnostics" {
+    let diag = test_diag(3u64, "r1", "t1", "m1")
+    let touched = sang.scene.ops.SceneTouchedBlock { id: "crate_a", kind: "instance", change: "modified", properties: ["position"] }
+    let cam = PreviewCameraReport { id: "main", width: 64u64, height: 64u64, before_png: "/tmp/b.png", after_png: "/tmp/a.png", diff_png: "/tmp/d.png", changed_pixels: 5u64, total_pixels: 4096u64, box: Option.Some { value: ImageDiffBox { x: 1u64, y: 2u64, width: 3u64, height: 4u64 } } }
+    let budgets = PreviewBudgets { instances: preview_budget_measured(1u64, 2u64), lights: preview_budget_measured(1u64, 1u64), triangles: preview_budget_unmeasured("no render"), draw_calls: preview_budget_unmeasured("no render"), textures: preview_budget_unmeasured("no counter"), memory_bytes: preview_budget_measured(10u64, 12u64) }
+    let report = PreviewReport { status: "ok", reason: "", directory: "/tmp/dir", width: 64u64, height: 64u64, cameras: [cam], budgets: budgets, touched: [touched], diagnostics_new: [diag], diagnostics_resolved: [] }
+    let json = preview_report_json(report)
+    let parsed = std.json.Value.parse(json)?
+    assert (parsed.get("status")?.as_str() ?? "") == "ok"
+    assert (parsed.get("directory")?.as_str() ?? "") == "/tmp/dir"
+    assert (parsed.get("width")?.as_u64() ?? 0u64) == 64u64
+    let cameras = parsed.get("cameras")?
+    assert (cameras.at(0u64)?.get("id")?.as_str() ?? "") == "main"
+    assert (cameras.at(0u64)?.get("changed_pixels")?.as_u64() ?? 0u64) == 5u64
+    assert (cameras.at(0u64)?.get("bbox")?.get("x")?.as_u64() ?? 0u64) == 1u64
+    assert (cameras.at(0u64)?.get("changed_ratio")?.as_f64() ?? 0.0f64) > 0.0f64
+    let budgets_json = parsed.get("budgets")?
+    assert (budgets_json.get("instances")?.get("status")?.as_str() ?? "") == "measured"
+    assert (budgets_json.get("instances")?.get("delta")?.as_i64() ?? 0i64) == 1i64
+    assert (budgets_json.get("triangles")?.get("status")?.as_str() ?? "") == "not_measured"
+    assert (budgets_json.get("triangles")?.get("reason")?.as_str() ?? "") == "no render"
+    let touched_json = parsed.get("touched")?
+    assert (touched_json.at(0u64)?.get("id")?.as_str() ?? "") == "crate_a"
+    assert (touched_json.at(0u64)?.get("properties")?.at(0u64)?.as_str() ?? "") == "position"
+    let diags = parsed.get("diagnostics")?
+    assert (diags.get("new")?.at(0u64)?.get("rule")?.as_str() ?? "") == "r1"
+    assert diags.get("resolved")?.len() == 0u64
+}
