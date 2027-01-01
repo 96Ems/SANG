@@ -1,0 +1,93 @@
+namespace sang.host_tests
+
+// `upload_texture_array` fills every layer of a layered texture. A compute pass
+// reads one texel of each layer back: gpu_rhi.c used to write layer 0 only,
+// which left every other flipbook image at zero.
+
+const LAYER_READ_WGSL: str = r"
+@group(0) @binding(0) var<storage, read_write> result: array<f32>;
+@group(0) @binding(1) var layers: texture_2d_array<f32>;
+@compute @workgroup_size(1)
+fn cs_read() {
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let c = textureLoad(layers, vec2<i32>(1, 1), i32(i), 0);
+        result[i * 2u] = c.r;
+        result[i * 2u + 1u] = c.g;
+    }
+}
+"
+
+/// Uploads `bytes` from `offset` into a texture of `count` layers of 2x2 texels,
+/// then returns red and green of texel (1, 1) of layers 0 to 3.
+priv fn layer_texels(bytes: [u8], offset: u64, count: u32) -> [f32; 8] needs { sang.core.render_api.GpuHost } {
+    let texture = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+        width: 2, height: 2, layers: count, format: sang.core.render_api.GPU_FMT_RGBA8,
+        usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+    })
+    let source = sang.core.render_api.GpuHost.array_new()
+    assert sang.core.render_api.GpuHost.set_u8(source, 1, bytes) != 0
+    sang.core.render_api.GpuHost.upload_texture_array(texture, 0, 2, 2, source, offset)
+    sang.core.render_api.GpuHost.array_free(source)
+
+    let result = sang.core.render_api.GpuHost.buffer(sang.core.render_api.GPU_BUF_STORAGE | sang.core.render_api.GPU_BUF_COPY_SRC, 32)
+    let layout = sang.core.render_api.GpuHost.bind_layout([
+        sang.core.render_api.GPU_BIND_STORAGE_RW | sang.core.render_api.GPU_IN_COMPUTE,
+        sang.core.render_api.GPU_BIND_TEXTURE_ARRAY | sang.core.render_api.GPU_IN_COMPUTE,
+    ])
+    let group = sang.core.render_api.GpuHost.bind_group(layout, [result, sang.core.render_api.GpuHost.view(texture)])
+    let code = std.bytes.of_str(LAYER_READ_WGSL)
+    let entry = std.bytes.of_str("cs_read")
+    let pipeline = sang.core.render_api.GpuHost.compute_pipeline(sang.core.render_api.GpuHost.pipeline_layout([layout]), sang.core.render_api.GpuHost.shader(code.view_of()), entry.view_of())
+    assert texture != 0
+    assert layout != 0
+    assert group != 0
+    assert pipeline != 0
+    let c = sang.core.render_api.GpuCommands {}
+    c.compute(pipeline, group, 1)
+    assert sang.core.render_api.GpuHost.run(c.words.view_of()) != 0
+    let out = [-1.0f32; 8]
+    assert sang.core.render_api.GpuHost.download_f32(result, 4, mut out) != 0
+    out
+}
+
+test "gpu texture layers: an array upload fills every layer and ignores the bytes after them" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(65.0, 65.0, "gpu-texture-layers", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        // The device arrives with the first frame.
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, Vec.with_capacity<u8>(0).view_of(), ui.engine.FrameKind.Paint {}, true)
+        // 16 bytes of padding, then five images of 2x2: image i is red 51 * i, green 255.
+        let bytes = Vec.filled(16, 7u8)
+        for i in 0..5u32 {
+            for _ in 0..4u32 { bytes.push_bytes([(51 * i).to_u8(), 255, 0, 255]) }
+        }
+        // Four layers, a fifth image left over.
+        let four = layer_texels(bytes.view_of(), 16, 4)
+        for i in 0..4u64 {
+            assert (four[i * 2] - 0.2 * i.to_f32()).abs() < 0.001
+            assert four[i * 2 + 1] == 1.0
+        }
+        // One layer, like a mip level followed by the next ones: only its own bytes.
+        let single = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+            width: 2, height: 2, format: sang.core.render_api.GPU_FMT_RGBA8,
+            usage: sang.core.render_api.GPU_TEX_COPY_SRC | sang.core.render_api.GPU_TEX_COPY_DST,
+        })
+        let source = sang.core.render_api.GpuHost.array_new()
+        assert sang.core.render_api.GpuHost.set_u8(source, 1, bytes.view_of()) != 0
+        sang.core.render_api.GpuHost.upload_texture_array(single, 0, 2, 2, source, 32)
+        sang.core.render_api.GpuHost.array_free(source)
+        let texels = [0u8; 16]
+        assert sang.core.render_api.GpuHost.download_texture(single, 0, 0, 2, 2, mut texels) != 0
+        for i in 0..4u64 { assert texels[i * 4] == 51 && texels[i * 4 + 1] == 255 }
+        // Too few bytes for every layer: nothing is written.
+        let short = layer_texels(bytes.view_of(), 48, 4)
+        assert short[0] == 0.0 && short[1] == 0.0
+        sang.core.render_api.GpuHost.release_all()
+        sang.render.gpu_reset()
+    }
+}

@@ -29,6 +29,7 @@ not guarantee backward compatibility before 1.0.
 - `sang.render.gpu_hold_frame` / `gpu_can_hold_frame`: show the last complete deferred window frame again without its scene passes, for a paused world behind a window.
 
 ### Fixed
+- Layered texture uploads (`GpuHost.upload_texture_array`) fill every layer. Only layer 0 was written, so `gpu_water_set_flipbook` animated between its first image and empty ones; water zones in flipbook mode look different. Mip chains are unchanged.
 - vendor/ui canvas: triangles past CTX_TRIS (128) were abandoned silently (an overflowing shape could be drawn half with no signal); they are now counted in Ctx.dropped like strokes past CTX_STROKES, preserved on Rec.dropped, with a new public Ctx.dropped(c) accessor (aligned with official pkg/ui v0.0.26; local adaptation noted in vendor/NOTICE.md). Tests: vendor/ui/canvas_dropped_tests.blood, portable CI ui job.
 - CI reports the two upstream vendor/ui fingerprint pins from scripts/ci-known-failures.tsv as known failures, never as passes; any other UI failure or a stale entry fails the job.
 - Twenty host/Street GPU tests now assert window, attachment, readiness or readback instead of returning before their first assertion; the software-render preflight remains mandatory on lavapipe and WARP.
