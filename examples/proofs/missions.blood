@@ -21,31 +21,37 @@ namespace proofs
 const MISSION_SPEED: f32 = 6.0f32
 /// Most ticks a mission play may take.
 const MISSION_TICK_CAP: u64 = 8000u64
-/// Gate limits, set from the measured distribution over 20 lots of 1000
-/// seeds (60000 mission plays, three variants per seed; bases 0, 5000,
-/// 12345, 20000, 30000, 40000, 50000, 60000, 70000, 77777, 80000, 90000,
-/// 100000, 150000, 200000, 300000, 424242, 555555, 999983, 999999). Worst
-/// observed lot: playable 993 per mille (mean 997, sd 2), distinct complete
-/// routes 292 per mille of the playable missions (mean 299, sd 3), most
-/// shared route 11 per mille (mean 7, sd 1), key detour 550 per mille
-/// (mean 582, sd 15), key-door distance p50 3 cells (sd 0), ticks max 1788
-/// (mean 1112, sd 215). Each limit keeps a written margin from that worst
-/// lot: playable 950 (43 under), distinct routes 200 (92 under), most
-/// shared route 40 (29 over), key detour 400 (150 under), key-door p50 2
-/// (1 under), ticks max 4000 (2212 over, half the per-play cap of 8000).
+/// Gate limits, set from the measured distribution over 10 lots of 1000
+/// seeds (30000 mission plays, three variants per seed; bases 0, 5000,
+/// 12345, 20000, 40000, 60000, 77777, 424242, 555555, 999983), after the
+/// shortcut gain measurement and the start-pocket tiebreak. Worst observed
+/// lot: playable 994 per mille (mean 997), distinct complete routes 401 per
+/// mille of the playable missions (mean 410), most shared route 6 per mille
+/// (mean 5), key detour 713 per mille (mean 731), key-door distance p50 4
+/// cells, ticks max 1788 (mean 1317), shortcut share 541 per mille of the
+/// playable infiltration missions (mean 560), missions starting under 5
+/// cells 16 per mille (mean 8). Each limit keeps a written margin from that
+/// worst lot: playable 950 (44 under), distinct routes 300 (101 under),
+/// most shared route 20 (14 over), key detour 600 (113 under), key-door p50
+/// 2 (2 under), ticks max 4000 (2212 over, half the per-play cap of 8000),
+/// shortcut share 450 (91 under), pocket under 5 cells 30 (14 over).
 /// Checks are judged from 100 seeds (300 plays): below that a lot is too
 /// small for the limits to mean anything. The ratio of measured ticks to
 /// the ideal ticks is reported but not gated: its max grows with the lot
-/// size (1123 to 3136 over the lots) because short missions pay a fixed
+/// size (1648 to 2962 over the lots) because short missions pay a fixed
 /// replanning overhead, so a max over thousands of plays is not a stable
-/// limit. Refusals over the 20 lots: no_lock only, 204 plays of 60000.
+/// limit. Refusals over the 10 lots: no_lock only, 90 plays of 30000.
+/// Every proposed shortcut has a strictly positive measured gain
+/// (mission_shortcut_gain); the no-jump and chase variants carry none.
 const MISSION_MIN_PLAYABLE_PERMILLE: u64 = 950u64
 const MISSION_JUDGED_FROM: u64 = 100u64
-const MISSION_MIN_ROUTES_PERMILLE: u64 = 200u64
-const MISSION_MAX_ROUTE_SHARE_PERMILLE: u64 = 40u64
-const MISSION_MIN_KEY_DETOUR_PERMILLE: u64 = 400u64
+const MISSION_MIN_ROUTES_PERMILLE: u64 = 300u64
+const MISSION_MAX_ROUTE_SHARE_PERMILLE: u64 = 20u64
+const MISSION_MIN_KEY_DETOUR_PERMILLE: u64 = 600u64
 const MISSION_MIN_KEY_DOOR_P50: u64 = 2u64
 const MISSION_MAX_TICKS: u64 = 4000u64
+const MISSION_MIN_SHORTCUT_PERMILLE: u64 = 450u64
+const MISSION_MAX_POCKET_LT5_PERMILLE: u64 = 30u64
 /// The JSON quote character, to keep escaped quotes out of the builders.
 const MS_Q: str = "\""
 
@@ -285,6 +291,9 @@ struct MsOne {
     key_door: u64
     key_detour: bool
     route_hash: u64
+    shortcut: bool = false
+    gain: u64 = 0u64
+    pocket: u64 = 0u64
 }
 
 /// The Manhattan distance of two cells, in steps.
@@ -352,6 +361,9 @@ fn pf_ms_one(d: sang.env.procgen.WorldDistrict, seed: u64, v: u64) -> MsOne {
                 key_door: pf_ms_manhattan(m.key, m.door),
                 key_detour: !direct.contains(m.key),
                 route_hash: pf_ms_route_hash(route),
+                shortcut: m.shortcut != sang.env.procgen.MISSION_NONE,
+                gain: sang.env.procgen.mission_shortcut_gain(d, m),
+                pocket: sang.env.procgen.mission_start_pocket(d, m),
             }
         },
     }
@@ -368,10 +380,14 @@ struct MsVariantReport {
     key_detour: u64
     ticks_max: u64
     ratio_max: u64
+    sc_n: u64
+    gain_hist: Vec<u64>
+    pocket_min: u64
+    pocket_lt5: u64
 }
 
 fn pf_ms_acc_new(name: str) -> MsVariantReport {
-    MsVariantReport { name: name.clone(), proposed: 0u64, playable: 0u64, refusals: [], routes: [], key_doors: [], key_detour: 0u64, ticks_max: 0u64, ratio_max: 0u64 }
+    MsVariantReport { name: name.clone(), proposed: 0u64, playable: 0u64, refusals: [], routes: [], key_doors: [], key_detour: 0u64, ticks_max: 0u64, ratio_max: 0u64, sc_n: 0u64, gain_hist: Vec.filled(256u64, 0u64), pocket_min: 0u64, pocket_lt5: 0u64 }
 }
 
 fn pf_ms_acc_add(move a: MsVariantReport, one: MsOne) -> MsVariantReport {
@@ -386,6 +402,12 @@ fn pf_ms_acc_add(move a: MsVariantReport, one: MsOne) -> MsVariantReport {
             let ratio = one.ticks * 1000u64 / one.ideal
             if ratio > a.ratio_max { a.ratio_max = ratio }
         }
+        if one.shortcut {
+            a.sc_n += 1u64
+            if one.gain < 256u64 { a.gain_hist[one.gain] = a.gain_hist[one.gain] + 1u64 }
+        }
+        if a.pocket_min == 0u64 || one.pocket < a.pocket_min { a.pocket_min = one.pocket }
+        if one.pocket < 5u64 { a.pocket_lt5 += 1u64 }
     } else {
         a.refusals.push(one.refusal.clone())
     }
@@ -451,6 +473,9 @@ fn pf_missions_run(first: u64, count: u64) -> MsReport {
     checks.push(pf_check("key_detour_permille", if playable_total > 0u64 { key_detour_total * 1000u64 / playable_total } else { 0u64 }, MISSION_MIN_KEY_DETOUR_PERMILLE, false, judged && playable_total > 0u64))
     checks.push(pf_check("key_door_p50", key_door_p50, MISSION_MIN_KEY_DOOR_P50, false, judged && playable_total > 0u64))
     checks.push(pf_check("ticks_max", ticks_max, MISSION_MAX_TICKS, true, judged))
+    let v0playable = variants[0u64].playable
+    checks.push(pf_check("shortcut_permille", if v0playable > 0u64 { variants[0u64].sc_n * 1000u64 / v0playable } else { 0u64 }, MISSION_MIN_SHORTCUT_PERMILLE, false, judged && v0playable > 0u64))
+    checks.push(pf_check("pocket_lt5_permille", if v0playable > 0u64 { variants[0u64].pocket_lt5 * 1000u64 / v0playable } else { 0u64 }, MISSION_MAX_POCKET_LT5_PERMILLE, true, judged && v0playable > 0u64))
     let gate_ok = true
     for c in checks {
         if !c.pass { gate_ok = false }
@@ -497,7 +522,13 @@ fn pf_ms_json(r: MsReport) -> str {
         let vproposed = r.variants[i].proposed
         let vplayable = r.variants[i].playable
         let vref = pf_ms_counts(r.variants[i].refusals.slice(0u64, r.variants[i].refusals.len()))
-        out.push("${q}${vname}${q}:{${q}proposed${q}:${vproposed},${q}playable${q}:${vplayable},${q}refusals${q}:${vref}}")
+        let vsc = r.variants[i].sc_n
+        let vgp50 = pf_percentile(r.variants[i].gain_hist, vsc, 50u64)
+        let vgmax = 0u64
+        for g in 0u64..r.variants[i].gain_hist.len() {
+            if r.variants[i].gain_hist[g] > 0u64 { vgmax = g }
+        }
+        out.push("${q}${vname}${q}:{${q}proposed${q}:${vproposed},${q}playable${q}:${vplayable},${q}refusals${q}:${vref},${q}shortcut${q}:${vsc},${q}gain_p50${q}:${vgp50},${q}gain_max${q}:${vgmax},${q}pocket_min${q}:${r.variants[i].pocket_min},${q}pocket_lt5${q}:${r.variants[i].pocket_lt5}")
     }
     out.push("},${q}checks${q}:{")
     for i in 0u64..r.checks.len() {
