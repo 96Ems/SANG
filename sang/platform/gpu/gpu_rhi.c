@@ -342,8 +342,10 @@ static WGPUStringView text(const uint8_t *data, size_t size) {
 // the format of the device's uncaptured errors (ui_wgpu.c on_error), and is kept for
 // sang_gpu_rejection_to.
 typedef struct { int done, failed; WGPUErrorType type; uint32_t len; char text[384]; } ScopeOutcome;
-enum { SCOPE_VALIDATION = 0, SCOPE_MEMORY = 1 };
-static ScopeOutcome scope_out[2]; // static: a late callback must not reach a dead stack frame
+enum { SCOPE_VALIDATION = 0, SCOPE_MEMORY = 1, SCOPE_COUNT = 2 };
+// WGPUErrorFilter_Internal is declared in wgpu.h but refused by wgpu-native 29.0.1.1
+// ("invalid error filter" panic): internal errors reach the uncaptured-error channel.
+static ScopeOutcome scope_out[SCOPE_COUNT]; // static: a late callback must not reach a dead stack frame
 static char rejection_text[512];
 static uint32_t rejection_len;
 
@@ -389,7 +391,7 @@ static int scope_rejected(void) {
 	scope_pop(SCOPE_MEMORY);
 	scope_pop(SCOPE_VALIDATION);
 	int rejected = 0;
-	for (int s = SCOPE_VALIDATION; s <= SCOPE_MEMORY; s++) {
+	for (int s = SCOPE_VALIDATION; s < SCOPE_COUNT; s++) {
 		const ScopeOutcome *o = &scope_out[s];
 		if (!o->done) {
 			static const char unknown[] = "scope outcome unknown";
