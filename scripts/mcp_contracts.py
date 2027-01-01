@@ -20,6 +20,9 @@ Drives the real binaries over newline-delimited JSON-RPC on stdio:
    and error) must validate with no undeclared property, and permanent negative
    cases must keep failing.
 
+5. Clean stderr: a run may carry only the wgpu no-adapter report, and only
+   when a preview of the same session answered "unavailable"; any other line fails.
+
 Standard library only. Scratch files go under --work (default out/mcp-contracts).
 """
 import argparse
@@ -158,6 +161,26 @@ def validate(value, schema, where="$", strict=False):
 
 # ---------------------------------------------------------------- stdio client
 
+# wgpu-native prints an adapter failure report on stderr when no graphics adapter
+# can be created (headless CI runners): a first line
+# "ui wgpu: no adapter (<status>): <message>" (Windows: "ui wgpu win: ..."), then an
+# empty line, "Caused by:" and indented cause lines. This report is the only stderr
+# a clean run may carry, and only when a preview of the same session answered
+# "unavailable" (the reason is already in the tool response).
+WGPU_NO_ADAPTER_LINE = re.compile(r"^ui wgpu( win)?: no adapter \(\d+\):")
+
+
+def is_wgpu_no_adapter_report(err):
+    """True only when stderr is exactly one wgpu no-adapter report, nothing else."""
+    lines = err.splitlines()
+    if not lines or not WGPU_NO_ADAPTER_LINE.match(lines[0]):
+        return False
+    for line in lines[1:]:
+        if line and line != "Caused by:" and line[0] not in " \t":
+            return False
+    return True
+
+
 class McpClient:
     def __init__(self, exe, root, cwd):
         self.proc = subprocess.Popen([str(exe), "--root", str(root)], cwd=str(cwd), env=_env(),
@@ -165,6 +188,9 @@ class McpClient:
                                      stderr=subprocess.PIPE)
         self.next_id = 1
         self.modern = False
+        # Set when a preview of this session answered "unavailable": only then may
+        # the wgpu no-adapter report on stderr be tolerated at close().
+        self.saw_unavailable_preview = False
         # A reader thread keeps the timeout portable: select() does not poll pipes on Windows.
         self.lines = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
@@ -225,6 +251,9 @@ class McpClient:
         if "result" in env:
             data, _ = tool_result(env, name)
             SAMPLES.append((name, data))
+            preview = data.get("preview") if isinstance(data, dict) else None
+            if isinstance(preview, dict) and preview.get("status") == "unavailable":
+                self.saw_unavailable_preview = True
         return env
 
     def close(self):
@@ -232,7 +261,11 @@ class McpClient:
         code = self.proc.wait(timeout=REQUEST_TIMEOUT)
         err = self._stderr()
         check(code == 0, "sang-mcp exited with %d on clean EOF: %s" % (code, err))
-        check(err == "", "sang-mcp wrote to stderr during a clean run: %s" % err)
+        if err:
+            # Tolerate only the wgpu no-adapter report, and only when a preview of
+            # this same session answered "unavailable"; any other line still fails.
+            tolerated = self.saw_unavailable_preview and is_wgpu_no_adapter_report(err)
+            check(tolerated, "sang-mcp wrote to stderr during a clean run: %s" % err)
 
     def _stderr(self):
         try:
