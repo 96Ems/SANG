@@ -400,6 +400,52 @@ sang.render.proc_batch_rect(mut b, road, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 0.0f32,
 let scene = sang.render.proc_batch_scene(b)
 ```
 
+## Procedural splines and tubes — `sang.env.procgen` (`procgen_spline.blood`, `procgen_tube.blood`)
+
+Pure deterministic 3D cubic splines with arc-length resampling, and a tube
+generator that sweeps a circular cross-section along a spline. Ported from
+bloodshot (MIT, (c) 2026 Anomaly, commit a4ad832); see `vendor/NOTICE.md`.
+
+```blood
+// Splines: natural C2 cubic with centripetal knots, open or closed (periodic).
+pub struct ProcSpline { knots, knots64, coeffs, lut_u, lut_s, total_len, is_closed, single, non_empty }
+pub struct ProcCurveSample { p: math.Vec3, tangent: math.Vec3, s: f32, t: f32 }
+
+pub fn proc_spline_centripetal(pts: [math.Vec3]) -> ProcSpline   // open
+pub fn proc_spline_closed(pts: [math.Vec3]) -> ProcSpline          // closed loop
+pub fn proc_spline_eval(sp: ProcSpline, u: f32) -> math.Vec3       // u in [0,1]
+pub fn proc_spline_tangent(sp: ProcSpline, u: f32) -> math.Vec3    // unit tangent
+pub fn proc_spline_length(sp: ProcSpline) -> f32                   // arc length
+pub fn proc_spline_sample_arclen(sp: ProcSpline, n: u64) -> Vec<ProcCurveSample>
+
+// Tube: sweep a circle along a spline with parallel-transport frames.
+@derive(Copy)
+pub struct ProcTubeConfig {
+    pub radius: f32 = 0.05f32
+    pub rings: u64 = 64u64     // 2..=4096 segments along the curve
+    pub sides: u64 = 12u64     // 3..=64 vertices around
+    pub capped: bool = true    // end caps
+}
+
+@derive(Copy, Eq)
+pub enum ProcTubeError { NonFiniteRadius, BadRadius, BadRings, BadSides, EmptySpline }
+
+pub fn proc_tube_validate(cfg: ProcTubeConfig, sp: ProcSpline) -> () fails { ProcTubeError }
+pub fn proc_tube_vertex_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64
+pub fn proc_tube_triangle_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64
+pub fn proc_tube_material() -> GlbMaterial
+pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> GlbStaticScene fails { ProcTubeError }
+```
+
+Call example (a cable between two points):
+
+```blood
+let pts = [math.Vec3.new(0.0f32, 3.0f32, 0.0f32), math.Vec3.new(5.0f32, 1.0f32, 2.0f32), math.Vec3.new(10.0f32, 3.0f32, 0.0f32)]
+let sp = sang.env.procgen.proc_spline_centripetal(pts)
+let cfg = sang.env.procgen.ProcTubeConfig { radius: 0.03f32, rings: 32u64, sides: 8u64, capped: true }
+let scene = sang.env.procgen.proc_tube_scene(sp, cfg)?
+```
+
 ## Grid navigation — `sang.nav.grid` (`sang/nav/grid/navgrid.blood`)
 
 Walkability grid built from a `CollisionWorld` read-only, deterministic A*

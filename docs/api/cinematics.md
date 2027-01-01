@@ -10,7 +10,7 @@ The packages are `sang.scene.cine` (`sang/scene/cine/scene_cine.blood`),
 `sang.scene.render` (`sang/scene/render/scene_cine_render.blood`). The GPU
 render path reuses the shared `sang.scene.render.scene_render_*` machinery.
 
-See `docs/SCENES.md` for the file grammar, `docs/CLI.md` for the `sang cine`
+See `docs/SCENES.md` for the file grammar (including the full `ease` curve vocabulary), `docs/CLI.md` for the `sang cine`
 commands and `docs/api/scene.md` for the base scene document model.
 
 ## Format constants (`sang.scene`, `sang/scene/scene.blood`)
@@ -83,6 +83,34 @@ its track; simultaneous keys are allowed only on `event` tracks).
   active while `time <= t < time + duration`.
 - **event**: `name` (identifier, required) and optional `value` (quoted text);
   fired when `time <= t`, returned in chronological order (stable on ties).
+
+## Easing curves (cine_ease.blood)
+
+Camera keys accept an `ease` identifier selecting the timing curve applied to
+the normalized key interval [0, 1]. The enum `CineEase` (namespace
+`sang.scene.cine`) provides:
+
+- `linear` — historical: lerp spatial interpolation; time is smoothed by
+  smoothstep (the former `cine_smooth`). Bit-identical to the old behavior.
+- `smooth` — historical default: Catmull-Rom spatial interpolation with
+  smoothstep time. Bit-identical to the former behavior.
+- `quad_in/out/inout`, `cubic_in/out/inout`, `quart_in/out/inout`,
+  `quint_in/out/inout`, `expo_in/out/inout`, `circ_in/out/inout` — named
+  timing curves; they replace smoothstep and use lerp spatial interpolation.
+- `back_out` — overshoots the target by about 5.7 percent and settles back.
+- `snap`, `whip`, `exit` — cubic-bezier presets
+  (respectively 0.16,1,0.3,1 / 0.83,0,0.17,1 / 0.7,0,0.84,0).
+
+The cubic-bezier solver uses a fixed iteration count (8 Newton steps then 4
+bisection refinements): deterministic, no data-dependent loop count.
+
+API: `cine_ease_parse(name)`, `cine_ease_name(e)`, `cine_ease_eval(e, u)`
+returns (value, slope), `cine_ease_at(e, u)`, `cine_ease_uses_catmull(e)`,
+`cine_ease_accepted_names()`.
+
+Ported from bloodshot src/core/ease.blood (MIT, (c) 2026 Anomaly, commit
+a4ad8321fb685638162e38f2cd6b572f6c2b6d7e); evaluation reimplemented in pure
+Blood. See `vendor/NOTICE.md`.
 
 ## Evaluated state
 
