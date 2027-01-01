@@ -311,8 +311,9 @@ Track kinds and key fields:
   the eye follows a smooth Catmull-Rom curve (linear with `ease = linear`).
   `look_at` aims at a character, light, instance or marker at time `t`.
 
-  `ease` accepts: `linear` (lerp + smoothstep, historical), `smooth`
-  (Catmull-Rom + smoothstep, historical default), `quad_in/out/inout`,
+  `ease` accepts: `linear` (lerp spatial; time is smoothed by smoothstep,
+  historical), `smooth` (Catmull-Rom spatial + smoothstep time, historical
+  default), `quad_in/out/inout`,
   `cubic_in/out/inout`, `quart_in/out/inout`, `quint_in/out/inout`,
   `expo_in/out/inout`, `circ_in/out/inout`, `back_out`, and the cubic-bezier
   presets `snap` (0.16,1,0.3,1), `whip` (0.83,0,0.17,1), `exit` (0.7,0,0.84,0).

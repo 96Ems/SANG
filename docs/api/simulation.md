@@ -407,7 +407,7 @@ generator that sweeps a circular cross-section along a spline. Ported from
 bloodshot (MIT, (c) 2026 Anomaly, commit a4ad832); see `vendor/NOTICE.md`.
 
 ```blood
-// Splines: centripetal Catmull-Rom, open (natural C2) or closed (periodic C2).
+// Splines: natural C2 cubic with centripetal knots, open or closed (periodic).
 pub struct ProcSpline { knots, knots64, coeffs, lut_u, lut_s, total_len, is_closed, single, non_empty }
 pub struct ProcCurveSample { p: math.Vec3, tangent: math.Vec3, s: f32, t: f32 }
 

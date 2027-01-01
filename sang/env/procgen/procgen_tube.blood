@@ -69,8 +69,10 @@ pub fn proc_tube_vertex_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64 {
     if !sp.non_empty { return 0u64 }
     if cfg.rings < 2u64 || cfg.rings > PROC_TUBE_MAX_RINGS { return 0u64 }
     if cfg.sides < 3u64 || cfg.sides > PROC_TUBE_MAX_SIDES { return 0u64 }
-    let ring_verts = (cfg.rings + 1u64) * cfg.sides
-    let cap_verts = if cfg.capped { 2u64 * (1u64 + cfg.sides) } else { 0u64 }
+    let ring_count = if sp.is_closed { cfg.rings } else { cfg.rings + 1u64 }
+    let ring_verts = ring_count * cfg.sides
+    let do_caps = cfg.capped && !sp.is_closed
+    let cap_verts = if do_caps { 2u64 * (1u64 + cfg.sides) } else { 0u64 }
     ring_verts + cap_verts
 }
 
@@ -80,7 +82,8 @@ pub fn proc_tube_triangle_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64 {
     if cfg.rings < 2u64 || cfg.rings > PROC_TUBE_MAX_RINGS { return 0u64 }
     if cfg.sides < 3u64 || cfg.sides > PROC_TUBE_MAX_SIDES { return 0u64 }
     let side_tris = cfg.rings * cfg.sides * 2u64
-    let cap_tris = if cfg.capped { 2u64 * cfg.sides } else { 0u64 }
+    let do_caps = cfg.capped && !sp.is_closed
+    let cap_tris = if do_caps { 2u64 * cfg.sides } else { 0u64 }
     side_tris + cap_tris
 }
 
@@ -121,20 +124,26 @@ priv fn pt_frame_at(sp: ProcSpline, u: f32, prev_normal: math.Vec3) -> (math.Vec
 pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> sang.assets.gltf.GlbStaticScene fails { ProcTubeError } {
     proc_tube_validate(cfg, sp)?
     
-    let samples = proc_spline_sample_arclen(sp, cfg.rings + 1u64)
+    let is_closed = sp.is_closed
+    // Closed splines: sample rings distinct points and wrap the last quad
+    // back to ring 0. Open splines: rings + 1 points, rings quads.
+    let ring_count = if is_closed { cfg.rings } else { cfg.rings + 1u64 }
+    let samples = proc_spline_sample_arclen(sp, ring_count)
     if samples.len() < 2u64 { fail .EmptySpline }
     
     let sides = cfg.sides
     let rings = cfg.rings
     let radius = cfg.radius
     
-    // Ring vertices: (rings + 1) * sides
-    let ring_vertex_count = (rings + 1u64) * sides
-    let cap_vertex_count = if cfg.capped { 2u64 * (1u64 + sides) } else { 0u64 }
+    // Ring vertices: ring_count * sides
+    let ring_vertex_count = ring_count * sides
+    // Caps only make sense on open tubes; a closed tube has no ends.
+    let do_caps = cfg.capped && !is_closed
+    let cap_vertex_count = if do_caps { 2u64 * (1u64 + sides) } else { 0u64 }
     let vertex_count = ring_vertex_count + cap_vertex_count
     
     let side_triangle_count = rings * sides * 2u64
-    let cap_triangle_count = if cfg.capped { 2u64 * sides } else { 0u64 }
+    let cap_triangle_count = if do_caps { 2u64 * sides } else { 0u64 }
     let triangle_count = side_triangle_count + cap_triangle_count
     
     let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
@@ -150,7 +159,7 @@ pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> sang.assets.gltf.
     }
     
     // Generate ring vertices with parallel-transport frames.
-    for ring in 0..(rings + 1u64) {
+    for ring in 0..ring_count {
         let sample = samples[ring]
         let (tangent, normal, binormal) = pt_frame_at(sp, sample.t, prev_normal)
         prev_normal = normal
@@ -168,13 +177,15 @@ pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> sang.assets.gltf.
     }
     
     // Side indices: counter-clockwise seen from outside.
+    // Closed tubes wrap the last ring back to ring 0.
     for ring in 0..rings {
+        let next_ring = if is_closed { (ring + 1u64) % ring_count } else { ring + 1u64 }
         for side in 0..sides {
             let next_side = (side + 1u64) % sides
             let i00 = (ring * sides + side).to_u32()
             let i01 = (ring * sides + next_side).to_u32()
-            let i10 = ((ring + 1u64) * sides + side).to_u32()
-            let i11 = ((ring + 1u64) * sides + next_side).to_u32()
+            let i10 = (next_ring * sides + side).to_u32()
+            let i11 = (next_ring * sides + next_side).to_u32()
             // Two triangles per quad, wound CCW from outside.
             indices.push(i00)
             indices.push(i10)
@@ -185,8 +196,8 @@ pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> sang.assets.gltf.
         }
     }
     
-    // End caps.
-    if cfg.capped {
+    // End caps (open tubes only).
+    if do_caps {
         let cap_start_base = ring_vertex_count
         
         // Start cap: center vertex + ring of vertices, wound CCW seen from outside (against tangent).
@@ -214,13 +225,13 @@ pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> sang.assets.gltf.
         }
         
         // End cap: center vertex + ring of vertices, wound CCW seen from outside (along tangent).
-        let end_sample = samples[rings]
+        let end_sample = samples[ring_count - 1u64]
         let end_center_idx = (cap_start_base + 1u64 + sides).to_u32()
         positions.push(end_sample.p)
         let end_tangent = end_sample.tangent
         normals.push(end_tangent)
         
-        let end_ring_base = rings * sides
+        let end_ring_base = (ring_count - 1u64) * sides
         for side in 0..sides {
             let src_idx = end_ring_base + side
             positions.push(positions[src_idx])

@@ -163,8 +163,8 @@ original package layout):
 - `sang/scene/cine/cine_ease.blood` — easing curves vocabulary and
   evaluation, ported from `src/core/ease.blood`. The cubic-bezier solver
   uses a fixed-iteration Newton + bisection scheme reimplemented for SANG.
-- `sang/env/procgen/procgen_spline.blood` — centripetal Catmull-Rom cubic
-  splines (open and closed) with arc-length resampling, ported from
+- `sang/env/procgen/procgen_spline.blood` — natural C2 cubic splines with centripetal knot
+  spacing (open and closed) with arc-length resampling, ported from
   `src/geometry/mesh/spline3d.blood` (spline and arc-length parts only;
   Gaussian smoothing and rounded-rect/arch paths are not ported).
 - `sang/env/procgen/procgen_spline_tests.blood` — tests ported from

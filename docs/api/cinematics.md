@@ -90,9 +90,10 @@ Camera keys accept an `ease` identifier selecting the timing curve applied to
 the normalized key interval [0, 1]. The enum `CineEase` (namespace
 `sang.scene.cine`) provides:
 
-- `linear` — historical: lerp spatial interpolation with smoothstep timing.
+- `linear` — historical: lerp spatial interpolation; time is smoothed by
+  smoothstep (the former `cine_smooth`). Bit-identical to the old behavior.
 - `smooth` — historical default: Catmull-Rom spatial interpolation with
-  smoothstep timing. Bit-identical to the former behavior.
+  smoothstep time. Bit-identical to the former behavior.
 - `quad_in/out/inout`, `cubic_in/out/inout`, `quart_in/out/inout`,
   `quint_in/out/inout`, `expo_in/out/inout`, `circ_in/out/inout` — named
   timing curves; they replace smoothstep and use lerp spatial interpolation.
