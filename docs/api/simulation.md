@@ -420,11 +420,11 @@ crowds. Pure Blood; searches reuse a `NavScratch` and never reallocate
 | `NavScratch` | struct — reusable search buffers (g_score, came, state, heap, queue) |
 | `nav_scratch_new(g)` | `-> NavScratch` — preallocated for the grid |
 | `NavPath` | struct — `points: Vec<(f32, f32)>` smoothed waypoints, `reached: bool` |
-| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); the goal snaps to the nearest open cell; the start cell is the nearest open cell whose segment from `from` passes the start rule — a collider within the 0.0001 m epsilon of `radius` at `from` is no refusal when the segment does not come closer to it than `from` does (float32 cannot distinguish touching from a hair outside), and a centre inside a collider leaves by the nearest open cell, never through a thin wall to its far side; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; every returned segment but the first is clear for the radius, the first follows the start rule; exact target appended when reached and visible |
+| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); the goal snaps to the nearest open cell; the start cell is the nearest open cell whose segment from `from` passes the start rule — a collider within the 0.0001 m epsilon of `radius` at `from` is no refusal when the segment does not come closer to it than `from` does (float32 cannot distinguish touching from a hair outside), and a centre inside a collider leaves by the nearest open cell, never through a thin wall to its far side, within 8 cells + 5 radii (12 rings, 6.0 m at radius 0.4 and cell 0.5); beyond that distance, such as deep inside a very large obstacle, the start is treated as enclosed and the call fails cleanly; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; every returned segment but the first is clear for the radius, the first follows the start rule; exact target appended when reached and visible |
 | `FlowField` | struct — `target` cell + distance field |
 | `flow_field_build(g, mut s, to_x, to_z)` | `-> FlowField` — BFS distance field from the (snapped) target, 8 directions, same corner rule; allocates its dist Vec once per build |
 | `flow_field_dist(f, i)` | `-> u32` — steps to the target, `NAV_FAR` when unreachable |
-| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction whose step segment passes the same start rule: open neighbors with a smaller field value are tried lowest-first (from an exact cell centre the edge test already guarantees the step), then the current cell centre, then the open reachable cells, nearest ring first and unbounded like the goal snap, so a centre inside a collider leaves by the nearest open cell whose segment passes without crossing a thin wall; (0, 0) at the target, outside the grid, or when no candidate passes; no allocation |
+| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction whose step segment passes the same start rule: open neighbors with a smaller field value are tried lowest-first (from an exact cell centre the edge test already guarantees the step), then the current cell centre, then the open reachable cells, nearest ring first within 6 cells + 3 radii (8 rings, 4.0 m at radius 0.4 and cell 0.5), so a centre inside a collider leaves by the nearest open cell whose segment passes without crossing a thin wall; beyond that distance the centre is treated as enclosed; (0, 0) at the target, outside the grid, or when no candidate passes; no allocation |
 
 ```blood
 // One-time: build the grid from the collision world (read-only).
@@ -443,11 +443,13 @@ for agent in agents {
 ```
 
 Doorways: a cell is blocked when a circle of `radius` at its center overlaps a
-collider, so a doorway can be refused even when the circle physically fits: a
-1 m door at radius 0.4 m leaves a 0.2 m interval of valid centres, and no cell
-centre falls inside it at cell 0.25 (measured: refused at cell 0.25, reached at
-cell 0.2, 0.15 and 0.1). Choose a cell size well under opening - 2 x radius,
-half of it to keep a margin.
+collider, so a doorway can be refused even when the circle physically fits.
+Measured with a 1 m door at radius 0.4 m (start below the wall, goal above,
+eight alignments of the opening against the cell grid): reached at cell 0.25 in
+7 of 8 alignments, refused only when the opening falls between cell centres
+(a 0.12 m offset), and reached in 8 of 8 at cell 0.2, 0.15 and 0.1; a 0.75 m
+control door is never reached. Choose a cell size well under opening - 2 x
+radius, half of it to keep a margin.
 
 Measured on the reference machine (release, shared machine under load): one
 shared field steers 200 agents x 600 steps (120000 `flow_step` calls) in 22 to
