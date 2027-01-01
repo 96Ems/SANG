@@ -67,6 +67,18 @@ priv fn trail_centroid_screen(on: Vec<u8>, off: Vec<u8>, w: u64, h: u64) -> (f32
     if sum <= 0.0f32 { (0.0f32, 0.0f32, 0.0f32) } else { (sx / sum, sy / sum, sum) }
 }
 
+/// World XZ of the trail centroid seen from a top-down camera over (cx, 0):
+/// half_height 16 over 256 px is 8 px per world unit.
+priv fn trail_world(cx: f32, ground_id: u64) -> (f32, f32) needs { sang.core.render_api.GpuHost } {
+    let cam = trail_test_camera(cx, 0.0)
+    let on = trail_render(cam, ground_id, 1.2, 256.0, 256.0)
+    assert on.len() == 256 * 256 * 4
+    let off = trail_render(cam, ground_id, 0.0, 256.0, 256.0)
+    let (x, y, weight) = trail_centroid_screen(on, off, 256, 256)
+    assert weight > 100.0
+    ((x - 128.0) / 8.0 + cx, (y - 128.0) / 8.0)
+}
+
 test "water: sun trail stays at the world anchor when the camera slides (GPU)" {
     provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
         let w = 256.0f32
@@ -97,7 +109,6 @@ test "water: sun trail stays at the world anchor when the camera slides (GPU)" {
         sang.render.gpu_set_clear_color(0.30f32, 0.55f32, 0.78f32, 1.0f32)
         sang.render.gpu_water_set_enabled(true)
         sang.render.gpu_water_set_params(sang.render.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
-        let _ = sang.render.gpu_water_set_quality(sang.render.WaterQuality.stylized())
         sang.render.gpu_water_set_time(0.6f32)
         let b = sang.render.proc_batch_new()
         let m_ground = sang.render.proc_batch_material(mut b, "ground", math.Vec3.new(0.20f32, 0.18f32, 0.15f32), math.Vec3.ZERO, 0.0f32, 0.9f32)
@@ -119,59 +130,29 @@ test "water: sun trail stays at the world anchor when the camera slides (GPU)" {
             reflection: 0.8f32,
         })
         assert sang.render.gpu_water_set_zones(zones.view_of())
-        let cam_a = trail_test_camera(0.0f32, 0.0f32)
-        let cam_b = trail_test_camera(4.0f32, 0.0f32)
-        // Top-down ortho, half_height 16 over 256 px: 8 px per world unit.
-        // world_x = (screen_x - 128) / 8 + cam_cx; same for z.
-        let px_per_unit = 8.0f32
-        let half = 128.0f32
+        // Both water shaders: the fullscreen plane, then the displaced grid.
+        let grid = sang.render.WaterQuality { gerstner: sang.render.GerstnerWave { amplitude: 0.35 }, gerstner_grid: 16 }
+        let qualities: Vec<sang.render.WaterQuality> = [sang.render.WaterQuality.stylized(), grid]
+        for quality in qualities {
+            assert sang.render.gpu_water_set_quality(quality)
+            // Legacy: the trail follows the camera slide (4 units in +X).
+            sang.render.gpu_water_clear_trail_anchor()
+            let legacy_a = trail_world(0.0, ground_id)
+            let legacy_b = trail_world(4.0, ground_id)
+            let legacy_drift = std.f32.abs(legacy_b.0 - legacy_a.0)
+            assert legacy_drift > 2.0
 
-        // --- Legacy path (no anchor) ---
+            // Pinned at world (0, 0): it stays there.
+            assert sang.render.gpu_water_set_trail_anchor(0.0, 0.0)
+            let pinned_a = trail_world(0.0, ground_id)
+            let pinned_b = trail_world(4.0, ground_id)
+            assert std.f32.abs(pinned_b.0 - pinned_a.0) < 1.0
+            assert std.f32.abs(pinned_b.1 - pinned_a.1) < 1.0
+            assert std.f32.abs(pinned_b.0 - pinned_a.0) < legacy_drift * 0.25
+            assert std.f32.abs(pinned_a.0) < 2.0
+            assert std.f32.abs(pinned_a.1) < 2.0
+        }
         sang.render.gpu_water_clear_trail_anchor()
-        let leg_a_on = trail_render(cam_a, ground_id, 1.2f32, w, h)
-        assert leg_a_on.len() == 256u64 * 256u64 * 4u64
-        let leg_a_off = trail_render(cam_a, ground_id, 0.0f32, w, h)
-        let leg_b_on = trail_render(cam_b, ground_id, 1.2f32, w, h)
-        let leg_b_off = trail_render(cam_b, ground_id, 0.0f32, w, h)
-        let (la_x, la_y, la_w) = trail_centroid_screen(leg_a_on, leg_a_off, 256u64, 256u64)
-        let (lb_x, lb_y, lb_w) = trail_centroid_screen(leg_b_on, leg_b_off, 256u64, 256u64)
-        assert la_w > 100.0f32
-        assert lb_w > 100.0f32
-        // World centroid of the trail at each camera position.
-        let leg_world_ax = (la_x - half) / px_per_unit + 0.0f32
-        let leg_world_az = (la_y - half) / px_per_unit + 0.0f32
-        let leg_world_bx = (lb_x - half) / px_per_unit + 4.0f32
-        let leg_world_bz = (lb_y - half) / px_per_unit + 0.0f32
-        // Legacy: the trail follows the camera, so its world centroid moves
-        // by ~the camera slide (4 units in +X).
-        let leg_drift_x = std.f32.abs(leg_world_bx - leg_world_ax)
-        assert leg_drift_x > 2.0f32
-
-        // --- Anchored path: trail pinned at world (0, 0) ---
-        assert sang.render.gpu_water_set_trail_anchor(0.0f32, 0.0f32)
-        let anc_a_on = trail_render(cam_a, ground_id, 1.2f32, w, h)
-        let anc_a_off = trail_render(cam_a, ground_id, 0.0f32, w, h)
-        let anc_b_on = trail_render(cam_b, ground_id, 1.2f32, w, h)
-        let anc_b_off = trail_render(cam_b, ground_id, 0.0f32, w, h)
-        let (aa_x, aa_y, aa_w) = trail_centroid_screen(anc_a_on, anc_a_off, 256u64, 256u64)
-        let (ab_x, ab_y, ab_w) = trail_centroid_screen(anc_b_on, anc_b_off, 256u64, 256u64)
-        assert aa_w > 100.0f32
-        assert ab_w > 100.0f32
-        let anc_world_ax = (aa_x - half) / px_per_unit + 0.0f32
-        let anc_world_az = (aa_y - half) / px_per_unit + 0.0f32
-        let anc_world_bx = (ab_x - half) / px_per_unit + 4.0f32
-        let anc_world_bz = (ab_y - half) / px_per_unit + 0.0f32
-        sang.render.gpu_water_clear_trail_anchor()
-        // Anchored: the world centroid stays near the anchor (0, 0) at both
-        // camera positions; the drift is small compared to the legacy path.
-        let anc_drift_x = std.f32.abs(anc_world_bx - anc_world_ax)
-        let anc_drift_z = std.f32.abs(anc_world_bz - anc_world_az)
-        assert anc_drift_x < 1.0f32
-        assert anc_drift_z < 1.0f32
-        assert anc_drift_x < leg_drift_x * 0.25f32
-        // The anchored trail centroid sits near the anchor point (0, 0).
-        assert std.f32.abs(anc_world_ax) < 2.0f32
-        assert std.f32.abs(anc_world_az) < 2.0f32
         assert sang.render.gpu_last_error() == 0u64
     }
 }
