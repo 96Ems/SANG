@@ -1,0 +1,424 @@
+namespace static_dense
+
+// ============================================================================
+// examples/static_dense — dense static-decor capture and benchmark.
+//
+// Loads examples/static_dense/dense.scene (2 000 static instances of nine
+// existing static models, written by make_scene.py) and renders its fixed
+// decor with the calls of one Street frame: scene_render_begin, the decor
+// submission, then Window.flush. Modes:
+//
+//   ./out/static-dense --headless out.png [--shadow-size 2048]
+//       capture of the last of three frames, nothing shown on screen
+//   ./out/static-dense --bench out.json [--cold 60] [--warmup 30] [--frames 300]
+//       cold pass: the first --cold frames after loading; hot pass: --warmup
+//       unrecorded frames, then --frames measured frames. The report keeps the
+//       keys of street --bench and uses schema sang.street.bench/1, which
+//       scripts/bench_compare.py reads.
+//
+// Per frame: CPU time of begin, decor and flush (Clock and profiler_cpu scopes),
+// heap allocations and buffer copies of begin and decor (std.perf, this
+// thread), draws and triangles. The camera is fixed, so every frame has the
+// same content and the timing measures the submission, not the view.
+// ============================================================================
+
+const SCENE_PATH: str = "examples/static_dense/dense.scene"
+const SCENE_DIR: str = "examples/static_dense"
+const BENCH_SCHEMA: str = "sang.street.bench/1"
+const HEADLESS_FRAMES: u64 = 3u64
+const SCOPE_BEGIN: u64 = 0u64
+const SCOPE_DECOR: u64 = 1u64
+const SCOPE_FLUSH: u64 = 2u64
+
+struct DenseOpts {
+    bench: bool = false
+    headless: bool = false
+    out: str = ""
+    width: f32 = 1280.0f32
+    height: f32 = 720.0f32
+    shadow_size: u64 = 2048u64
+    cold: u64 = 60u64
+    warmup: u64 = 30u64
+    frames: u64 = 300u64
+}
+
+/// What one frame produced: CPU times in ms, counts, and the acceptance flags.
+@derive(Copy)
+struct DenseFrame {
+    begin_ms: f32
+    decor_ms: f32
+    flush_ms: f32
+    frame_ms: f32
+    decor_allocs: f32
+    decor_copies: f32
+    draws: f32
+    triangles: f32
+    presented: bool
+    ok: bool
+}
+
+/// Loaded scene: the plan, the camera it renders with, the lights, and the GPU
+/// objects. The models and the stage are released by dense_free.
+struct DenseScene {
+    cam: sang.scene.runtime.SceneCameraPlan
+    lights: Vec<sang.core.render_api.GpuLight>
+    models: sang.scene.runtime.SceneLoadedModels
+    prepared: sang.scene.render.SceneStaticPrepared
+    stage: sang.scene.render.SceneStage
+    shadow_size: u64
+}
+
+/// Samples of one pass; one entry per recorded frame.
+struct DensePass {
+    name: str
+    rendered: u64
+    presented: u64
+    begin_ms: Vec<f32>
+    decor_ms: Vec<f32>
+    flush_ms: Vec<f32>
+    frame_ms: Vec<f32>
+    decor_allocs: Vec<f32>
+    decor_copies: Vec<f32>
+    draws: Vec<f32>
+    triangles: Vec<f32>
+    gpu_ms: Vec<f32>
+}
+
+fn dn_line(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    true
+}
+
+fn dn_parse_u64(s: str) -> Option<u64> {
+    try { Option.Some { value: std.num.parse_u64(s)? } } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+fn dn_parse_f32(s: str) -> Option<f32> {
+    try { Option.Some { value: std.num.parse_f64(s)?.to_f32() } } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn dense_parse_args(args: [str]) -> Result<DenseOpts, str> {
+    let o = DenseOpts {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--headless" || a == "--bench" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "${a} expects a path" } }
+            o.out = args[i].clone()
+            o.bench = a == "--bench"
+            o.headless = a == "--headless"
+        } else if a == "--width" || a == "--height" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "${a} expects a number" } }
+            let v = dn_parse_f32(args[i])
+            if v is .None { return Result.Err { error: "${a} expects a number" } }
+            let n = v.unwrap_or(0.0f32)
+            if a == "--width" { o.width = n } else { o.height = n }
+        } else if a == "--shadow-size" || a == "--cold" || a == "--warmup" || a == "--frames" {
+            i += 1u64
+            if i >= args.len() { return Result.Err { error: "${a} expects a number" } }
+            let v = dn_parse_u64(args[i])
+            if v is .None { return Result.Err { error: "${a} expects a number" } }
+            let n = v.unwrap_or(0u64)
+            if a == "--shadow-size" { o.shadow_size = n }
+            else if a == "--cold" { o.cold = n }
+            else if a == "--warmup" { o.warmup = n }
+            else { o.frames = n }
+        } else {
+            return Result.Err { error: "unknown argument ${a}" }
+        }
+        i += 1u64
+    }
+    if o.bench == o.headless { return Result.Err { error: "choose one: --headless out.png or --bench out.json" } }
+    if o.out.is_empty() { return Result.Err { error: "missing output path" } }
+    if o.bench && (o.cold == 0u64 || o.frames == 0u64) { return Result.Err { error: "--cold and --frames must be positive" } }
+    Result.Ok { value: o }
+}
+
+/// One clear present after gpu_attach: the GPU device must be initialized
+/// before models are materialized (as in cli/render.blood and street_load_sync).
+fn dense_present_clear(mut sh: ui.Window) needs { ui.WindowHost, sang.core.render_api.GpuHost } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    sang.render.gpu_set_clear_color(0.016f32, 0.02f32, 0.034f32, 1.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+}
+
+fn dense_ms(ns: u64) -> f32 { ns.to_f32() / 1_000_000.0f32 }
+
+/// Loads the scene and its GPU models, uploads the stage and configures the
+/// renderer. On failure everything already loaded is released.
+fn dense_load(o: DenseOpts) -> Result<DenseScene, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let doc_res = sang.scene.scene_load_file(SCENE_PATH)
+    let doc = match move doc_res {
+        .Ok(d) => d,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, SCENE_PATH) },
+    }
+    let plan_res = sang.scene.runtime.scene_plan(doc)
+    let plan = match move plan_res {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, SCENE_PATH) },
+    }
+    let models_res = sang.scene.render.scene_load_models_sync(doc, SCENE_DIR)
+    let models = match move models_res {
+        .Ok(m) => m,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let stage_res = sang.scene.render.scene_stage_upload(plan)
+    let stage = match move stage_res {
+        .Ok(st) => st,
+        .Err(e) => {
+            sang.scene.render.scene_loaded_models_free(models)
+            return Result.Err { error: e }
+        },
+    }
+    let cam = plan.cameras[0u64].clone()
+    sang.scene.render.scene_render_configure(plan, cam, o.shadow_size)
+    let lights = sang.scene.render.scene_render_lights(plan)
+    let prepared = sang.scene.render.scene_prepare_static(move plan, models)
+    Result.Ok { value: DenseScene { cam: cam, lights: lights, models: models, prepared: prepared, stage: stage, shadow_size: o.shadow_size } }
+}
+
+fn dense_free(move scene: DenseScene) needs { sang.core.render_api.GpuHost } {
+    sang.scene.render.scene_stage_free(scene.stage)
+    sang.scene.render.scene_loaded_models_free(scene.models)
+}
+
+/// One frame: begin (scope + clock), decor submission (scope + clock + std.perf
+/// counters), the counts of this frame, then flush (scope + clock).
+fn dense_frame(mut sh: ui.Window, scene: DenseScene, width: f32, height: f32) -> DenseFrame needs { ui.WindowHost, sang.core.render_api.GpuHost, sang.core.platform_api.CpuScope, std.sys.Clock } {
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let t0 = std.sys.Clock.now()
+    let s0 = sang.tools.profiler_cpu.cpu_scope_begin(SCOPE_BEGIN)
+    let begin_ok = sang.scene.render.scene_render_begin(sang.scene.render.scene_prepared_plan(scene.prepared), scene.cam, width, height, scene.shadow_size, scene.lights.view_of(), 0.0f32, Option.Some { value: sang.scene.render.scene_prepared_shadow(scene.prepared) })
+    sang.tools.profiler_cpu.cpu_scope_end(SCOPE_BEGIN, s0)
+    let t1 = std.sys.Clock.now()
+    let a1 = std.perf.heap_allocs()
+    let c1 = std.perf.buffer_copies()
+    let s1 = sang.tools.profiler_cpu.cpu_scope_begin(SCOPE_DECOR)
+    let decor_res = sang.scene.render.scene_render_submit_decor(scene.stage, scene.prepared, scene.models)
+    let decor_ok = decor_res.is_ok()
+    sang.tools.profiler_cpu.cpu_scope_end(SCOPE_DECOR, s1)
+    let a2 = std.perf.heap_allocs()
+    let c2 = std.perf.buffer_copies()
+    let t2 = std.sys.Clock.now()
+    let st = sang.render.gpu_draw_stats()
+    let s2 = sang.tools.profiler_cpu.cpu_scope_begin(SCOPE_FLUSH)
+    let presents = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    sang.tools.profiler_cpu.cpu_scope_end(SCOPE_FLUSH, s2)
+    let t3 = std.sys.Clock.now()
+    DenseFrame {
+        begin_ms: dense_ms(t1 - t0),
+        decor_ms: dense_ms(t2 - t1),
+        flush_ms: dense_ms(t3 - t2),
+        frame_ms: dense_ms(t3 - t0),
+        decor_allocs: (a2 - a1).to_f32(),
+        decor_copies: (c2 - c1).to_f32(),
+        draws: st.draws.to_f32(),
+        triangles: (st.indices / 3u64).to_f32(),
+        presented: presents > 0u64,
+        ok: begin_ok && decor_ok,
+    }
+}
+
+/// `warm` unrecorded frames, then `count` recorded frames.
+fn dense_run_pass(name: str, scene: DenseScene, mut sh: ui.Window, o: DenseOpts, warm: u64, count: u64, timing_on: bool) -> Result<DensePass, str> needs { ui.WindowHost, sang.core.render_api.GpuHost, sang.core.platform_api.CpuScope, std.sys.Clock } {
+    let pass = DensePass {
+        name: name.clone(), rendered: 0u64, presented: 0u64,
+        begin_ms: Vec.with_capacity<f32>(count), decor_ms: Vec.with_capacity<f32>(count),
+        flush_ms: Vec.with_capacity<f32>(count), frame_ms: Vec.with_capacity<f32>(count),
+        decor_allocs: Vec.with_capacity<f32>(count), decor_copies: Vec.with_capacity<f32>(count),
+        draws: Vec.with_capacity<f32>(count), triangles: Vec.with_capacity<f32>(count),
+        gpu_ms: Vec.with_capacity<f32>(count),
+    }
+    for _ in 0..warm {
+        let f = dense_frame(mut sh, scene, o.width, o.height)
+        if !f.ok { return Result.Err { error: "submission refused (GPU error ${sang.render.gpu_last_error()})" } }
+    }
+    for _ in 0..count {
+        let f = dense_frame(mut sh, scene, o.width, o.height)
+        if !f.ok { return Result.Err { error: "submission refused (GPU error ${sang.render.gpu_last_error()})" } }
+        pass.rendered += 1u64
+        if f.presented { pass.presented += 1u64 }
+        pass.begin_ms.push(f.begin_ms)
+        pass.decor_ms.push(f.decor_ms)
+        pass.flush_ms.push(f.flush_ms)
+        pass.frame_ms.push(f.frame_ms)
+        pass.decor_allocs.push(f.decor_allocs)
+        pass.decor_copies.push(f.decor_copies)
+        pass.draws.push(f.draws)
+        pass.triangles.push(f.triangles)
+        if timing_on && sang.render.gpu_timing_read() {
+            pass.gpu_ms.push(sang.render.gpu_timing_pass_ns().total_ns / 1_000_000.0f32)
+        }
+    }
+    Result.Ok { value: pass }
+}
+
+/// Appends "key": {summary} to j, or null when the series is empty.
+fn dn_json_summary(mut j: str, key: str, s: [f32]) -> () {
+    let sm = sang.tools.bench_stats.bench_summary(s)
+    j.push("\"${key}\": ")
+    if sm.count == 0u64 {
+        j.push("null")
+        return
+    }
+    j.push("{\"count\": ${sm.count}, \"rejected\": ${sm.rejected}, \"min\": ${sm.min}, \"p50\": ${sm.p50}, \"p95\": ${sm.p95}, \"p99\": ${sm.p99}, \"max\": ${sm.max}, \"mean\": ${sm.mean}}")
+}
+
+/// Raw finite samples as a JSON array, for scripts/bench_compare.py.
+fn dn_json_samples(mut j: str, key: str, s: [f32]) -> () {
+    let fin = sang.tools.bench_stats.bench_finite(s)
+    j.push("\"${key}\": [")
+    for i in 0..fin.len() {
+        if i > 0u64 { j.push(", ") }
+        j.push("${fin[i]}")
+    }
+    j.push("]")
+}
+
+fn dn_json_pass(mut j: str, p: DensePass) -> () {
+    j.push("\"${p.name}\": {\"simulated_frames\": ${p.rendered}, \"rendered_frames\": ${p.rendered}, \"presented_frames\": ${p.presented}, ")
+    dn_json_summary(mut j, "cpu_prepare_ms", p.begin_ms.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "cpu_submit_present_ms", p.flush_ms.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "cpu_frame_ms", p.frame_ms.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "cpu_decor_ms", p.decor_ms.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "decor_heap_allocs", p.decor_allocs.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "decor_buffer_copies", p.decor_copies.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "draws", p.draws.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "triangles", p.triangles.view_of())
+    j.push(", ")
+    dn_json_summary(mut j, "gpu_frame_ms", p.gpu_ms.view_of())
+    j.push(", \"samples\": {")
+    dn_json_samples(mut j, "cpu_frame_ms", p.frame_ms.view_of())
+    j.push(", ")
+    dn_json_samples(mut j, "cpu_decor_ms", p.decor_ms.view_of())
+    j.push(", ")
+    dn_json_samples(mut j, "gpu_frame_ms", p.gpu_ms.view_of())
+    j.push("}}")
+}
+
+/// Text after the first "model name" line of /proc/cpuinfo, or "unavailable".
+fn dn_cpu_model() -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch {
+        std.sys.IoError { .. } => return "unavailable",
+        std.Malformed { .. } => return "unavailable",
+    }
+    for line in text.lines() {
+        if line.starts_with("model name") {
+            let parts = line.split(":")
+            if parts.len() > 1u64 { return parts[1u64].trim() }
+        }
+    }
+    "unavailable"
+}
+
+fn dn_kernel() -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/sys/kernel/osrelease")? } catch {
+        std.sys.IoError { .. } => return "unavailable",
+        std.Malformed { .. } => return "unavailable",
+    }
+    text.trim()
+}
+
+fn dense_run_headless(o: DenseOpts) -> u8 needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, sang.core.platform_api.CpuScope } {
+    let sh = ui.Window.open(o.width, o.height, "sang static dense", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { let _ = dn_line("static-dense.headless status=open_refused"); return 2u8 }
+    defer sh.close()
+    if !sang.render.gpu_attach(ui.Window.host_handle(sh)) { let _ = dn_line("static-dense.headless status=attach_refused"); return 3u8 }
+    defer sang.render.gpu_detach()
+    dense_present_clear(mut sh)
+    let scene_res = dense_load(o)
+    let scene = match move scene_res {
+        .Ok(s) => s,
+        .Err(e) => { let _ = dn_line("static-dense.headless status=load_failed reason=${e}"); return 4u8 },
+    }
+    defer dense_free(scene)
+    for _ in 0..HEADLESS_FRAMES {
+        let f = dense_frame(mut sh, scene, o.width, o.height)
+        if !f.ok { let _ = dn_line("static-dense.headless status=refused gpu_error=${sang.render.gpu_last_error()}"); return 5u8 }
+    }
+    if !ui.Window.screenshot(sh, o.out) { let _ = dn_line("static-dense.headless status=png_failed path=${o.out}"); return 6u8 }
+    let _ = dn_line("static-dense.headless status=ok png=${o.out} frames=${HEADLESS_FRAMES} instances=${sang.scene.render.scene_prepared_plan(scene.prepared).instances.len()}")
+    0u8
+}
+
+fn dense_run_bench(o: DenseOpts) -> u8 needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, sang.core.platform_api.CpuScope } {
+    let sh = ui.Window.open(o.width, o.height, "sang static dense bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { let _ = dn_line("static-dense.bench status=open_refused"); return 2u8 }
+    defer sh.close()
+    if !sang.render.gpu_attach(ui.Window.host_handle(sh)) { let _ = dn_line("static-dense.bench status=attach_refused"); return 3u8 }
+    defer sang.render.gpu_detach()
+    dense_present_clear(mut sh)
+    let scene_res = dense_load(o)
+    let scene = match move scene_res {
+        .Ok(s) => s,
+        .Err(e) => { let _ = dn_line("static-dense.bench status=load_failed reason=${e}"); return 4u8 },
+    }
+    defer dense_free(scene)
+    let info = sang.render.gpu_timing_info()
+    let timing_on = info.supported == 1u64
+    if timing_on { sang.render.gpu_timing_set_enabled(true) }
+    let cold_res = dense_run_pass("cold", scene, mut sh, o, 0u64, o.cold, timing_on)
+    let cold = match move cold_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = dn_line("static-dense.bench status=cold_failed reason=${e}"); return 4u8 },
+    }
+    let hot_res = dense_run_pass("hot", scene, mut sh, o, o.warmup, o.frames, timing_on)
+    let hot = match move hot_res {
+        .Ok(v) => v,
+        .Err(e) => { let _ = dn_line("static-dense.bench status=hot_failed reason=${e}"); return 4u8 },
+    }
+    let report: str = "{\n"
+    report.push("  \"schema\": \"${BENCH_SCHEMA}\",\n")
+    report.push("  \"scenario\": {\"name\": \"static-dense-fixed-camera\", \"seconds\": null, \"ticks_requested\": ${o.frames}, \"cold_frames\": ${o.cold}, \"warmup_frames\": ${o.warmup}, \"instances\": ${sang.scene.render.scene_prepared_plan(scene.prepared).instances.len()}, \"scene\": \"examples/static_dense/dense.scene\"},\n")
+    report.push("  \"settings\": {\"width\": ${o.width}, \"height\": ${o.height}, \"shadow_size\": ${o.shadow_size}, \"sync_load\": true, \"headless\": true, \"gpu_timing_enabled\": ${timing_on}, \"gpu_timing_period_ns\": ${info.period_ns}},\n")
+    report.push("  \"machine\": {\"cpu_model\": \"${dn_cpu_model()}\", \"kernel\": \"${dn_kernel()}\", \"gpu_name\": null, \"gpu_driver\": null, \"note\": \"GPU name and driver are not exposed by the SANG API; record them from the host\"},\n")
+    report.push("  \"passes\": {")
+    dn_json_pass(mut report, cold)
+    report.push(", ")
+    dn_json_pass(mut report, hot)
+    report.push("}\n}\n")
+    let wrote = try {
+        std.sys.Fs.write(o.out, std.bytes.of_str(report))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { let _ = dn_line("static-dense.bench status=write_failed path=${o.out}"); return 5u8 }
+    let _ = dn_line("static-dense.bench status=ok frames=${o.frames} report=${o.out}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = dense_parse_args(args.view_of())
+        let opts = match move parsed {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = dn_line("static-dense: ${e}")
+                let _ = dn_line("static-dense: usage: static-dense --headless out.png | --bench out.json [--cold N] [--warmup N] [--frames N] [--shadow-size N]")
+                return 1u8
+            },
+        }
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, sang.platform.audio.CpuScopeLive } {
+            if opts.bench { return dense_run_bench(opts) }
+            return dense_run_headless(opts)
+        }
+    }
+}

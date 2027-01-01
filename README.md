@@ -62,6 +62,11 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   optional GroundField (corpses fit the ground plane under their witnesses),
   feet and hands placed on the world, weapons that avoid walls. Never touches
   the simulation.
+- **Procedural world** (`sang/env/procgen/procgen_world.blood`): one district described
+  as biome, a tree of streets with dead ends and squares, accessible yards, lots, buildings,
+  interiors and props, with path-derived stable ids (the layout is the same in every variant),
+  a retouch layer keyed by those ids, and the collision boxes and geometry read from the
+  same data (no GLB).
 - **Procedural terrain** (package `sang.env.procgen`,
   `sang/env/procgen/procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`sang/env/procgen/procgen_surface.blood`): batched ground and
@@ -185,8 +190,11 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.nav.grid` (`sang/nav/grid/`, `caps: []`, deps `sang.collision` and `math`):
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
-  `sang.assets.gltf` and `math`): deterministic terrain heightfields and surface
-  grids (19 tests; batch-builder tests use `sang.render` as a test dep).
+  `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
+  grids and the district world (34 tests).
+- `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
+  `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
+  (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).
@@ -508,11 +516,18 @@ are real memory costs.
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
-- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
-  districts with the same bot, keeps going after a rejection, and reports the
-  typed cause and reproduction command of each one, the distinct plans and the
-  tick percentiles. It fails on a high reject rate or too few plans. It does not
-  measure jumping variants or render budgets.
+- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded districts with
+  the same bot, keeps going after a rejection, reports the typed cause and reproduction command of
+  each one, and judges the player-facing figures (distinct street networks and routes, route share,
+  turns, length, detours, open cells, goal on an exit, decor). Its checks are listed under
+  `gate.checks` in the JSON. A route is the shortest path of open cells from the west exit
+  (cell 36) to the goal, breadth-first in west, east, north, south order; distinct routes
+  are distinct cell sequences. Over 72 lots of 1000 seeds, 96.3 per cent of the districts
+  have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
+  second itinerary). With the exact segment clearance of
+  `sang.nav.grid`, 1000 of 1000 seeds are accepted. `proofs --district-map
+  <seed>` prints the map, the bot status and its positions. It does not measure jumping
+  variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
@@ -571,7 +586,8 @@ are real memory costs.
   immediate viewport updates, add models from rendered previews, write notes
   saved with the scene (readable and resolvable from `sang scene notes` /
   `sang scene note`), snap, undo/redo, preview, save, reload on external
-  changes with explicit Overwrite / Discard edits conflict resolution,
+  changes with explicit Overwrite / Save elsewhere / Discard edits conflict
+  resolution (save elsewhere keeps both versions and follows the new file),
   export a standalone folder. Every edit is
   a `SceneOp` on `SceneHistory`, and the same action sequence as `sang scene
   edit` writes the same bytes. Its **message box**
@@ -919,6 +935,13 @@ compatibility is guaranteed before 1.0.
 
 Known limits:
 
+- The district world builds no interior geometry (interiors are described only), and
+  the district gate measures walking without jumps.
+- District indices are limited to |dx|, |dz| <= `WORLD_COORD_MAX` (200000): beyond it the
+  f32 world position (36 m per district) can no longer represent the 4 m cells and prop
+  offsets, so `world_district` refuses with an empty district instead of degenerate boxes
+  (first zero-width prop box measured at |dx| = 233017).
+- **Windows without DXC**: `gpu_attach` is refused (`GPU_ERR_NO_DXC`) when `dxcompiler.dll`/`dxil.dll` are not loadable; without them D3D12 falls back to FXC and renders incomplete frames while reporting success, so the refusal is explicit (`sang scene render` exits non-zero). Get the DXC redist from https://github.com/microsoft/DirectXShaderCompiler/releases and put `dxcompiler.dll` and `dxil.dll` next to the executable or on `PATH`.
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its

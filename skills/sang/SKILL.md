@@ -160,9 +160,12 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
 ## Navigation, environment, visual physics and profiling packages
 
 - `sang.nav.grid` (`sang/nav/grid/`, deps `sang.collision`, `math`): A* grid
-  navigation, flow fields and line queries (7 tests).
+  navigation, flow fields and line queries (20 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
-  `sang.assets.gltf`, `math`): terrain heightfields and surface grids (19 tests).
+  `sang.assets.gltf`, `math`): terrain heightfields, surface grids and the district
+  world (34 tests).
+- `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, deps `sang.env.procgen`,
+  `sang.render`, `math`): `world_geometry`, one box per world box (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
   `sang.assets.gltf`, `math`): `fx_budget`, path helpers and `fx_emit_*` aura
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
@@ -373,6 +376,7 @@ let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 - Uniforms: `gpu_set_view_proj(math.Mat4)`, `gpu_set_eye`, `gpu_set_light_dir`,
   `gpu_set_clear_color(r,g,b,a)` (linear), `gpu_set_ambient`.
 - `gpu_frame_stats()`: counters; `gpu_last_error()`: error code.
+- Windows: `gpu_attach` refuses with `GPU_ERR_NO_DXC` when `dxcompiler.dll`/`dxil.dll` are not loadable (without them D3D12 falls back to FXC and renders incomplete frames while reporting success); put the DXC redist next to the executable or on PATH (https://github.com/microsoft/DirectXShaderCompiler/releases).
 - On this path the root background must be **transparent** (otherwise it
   covers the 3D); the HUD composites above normally.
 
@@ -631,6 +635,19 @@ dep `math`, no FFI/GPU/UI). Consumers add
 - `sang/env/procgen/procgen.blood`: deterministic height maps from integer seeds.
 - `sang/env/procgen/procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `sang.assets.gltf.GlbStaticScene`), street grid queries.
+- `sang/env/procgen/procgen_world.blood`: one district (`world_district(seed, dx, dz, variant)`):
+  streets joining four fixed exits through generated arteries (loops, dead ends), accessible
+  yards, a goal far from the start,
+  lots, buildings, interiors and props. The variant changes only the decor. Each element has
+  a stable id (`world_id`). `world_boxes` gives the solid boxes for collision;
+  `world_apply_retouches` reapplies a layer of hand changes keyed by id. Traps: positions
+  are world metres (district (dx, dz) starts at 36 dx, 36 dz); a removed element keeps its
+  slot with `live` false; a retouch whose id is gone is an orphan; a shift with a
+  non-finite offset (NaN or infinity) is refused and counted in `refused`; district
+  indices beyond `WORLD_COORD_MAX` (200000) are refused with an empty district (f32
+  coordinate limit).
+- `sang/env/procgen_geometry/procgen_geometry.blood`: `world_geometry` batches the boxes of a
+  district with `sang.render.proc_batch` (no GLB).
 
 ## Movement controller (package `sang.move.controller`)
 
@@ -758,7 +775,10 @@ The visual editor is the workspace program package `sang_editor` in `editor/`
 window, or `--headless --shot <png>` for the same UI + 3D path offscreen. It
 uses the scene file as the single source of truth and every mutation is a
 `sang.scene.SceneOp` on `sang.scene.ops.SceneHistory`. See `docs/api/editor.md` and
-`docs/api/editor-messages.md`.
+`docs/api/editor-messages.md`. During a disk conflict the toolbar offers Overwrite, Save elsewhere
+(writes the local version to the first free same-folder `<stem>-N.scene` and
+follows it, refusing existing targets, symbolic links and other folders) and
+Discard edits; none of the three is the default action.
 
 ```sh
 ./scripts/blood build sang_editor.main --release -o out/sang-editor
@@ -773,6 +793,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 # inline color picker capture
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-color.png --demo color
+# disk conflict choices (simulated, never writes the scene)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-conflict.png --demo conflict
 # studio shell: pointer drags and focused-arrow resizing (width >= 960)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot editor-studio.png --demo studio
@@ -1093,7 +1116,7 @@ let field = sang.nav.grid.flow_field_build(nav, mut scratch, target_x, target_z)
 let dir = sang.nav.grid.flow_step(field, nav, agent_x, agent_z)
 ```
 
-- `sang/nav/grid/navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
+- `sang/nav/grid/navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; every returned segment but the first is clear for the radius and the first follows the start rule, so a caller in contact with a collider or inside one still gets a path; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` applies the same start rule with no allocation — measured 22 to 39 ms for 200 agents x 600 steps on the shared reference machine under load (~190 to 330 ns per call; a call at an exact cell centre is cheaper, an off-centre call pays an exact segment test).
 
 ## 3D rigid-body physics (package `sang_physics`)
 

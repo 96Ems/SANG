@@ -325,6 +325,91 @@ let (lo, hi) = sang.assets.gltf.glb_scene_bounds(scene)?
   fallback (0 or `base_y`). No texture; `normals_generated = false` because
   normals are explicitly provided.
 
+## District world — `sang.env.procgen` (`sang/env/procgen/procgen_world.blood`)
+
+One description per district, read by the open-cell grid (navigation) and the solid
+boxes (collision). Geometry is built from the same boxes by `sang.env.procgen_geometry`
+(section below). Each element has a stable id: a hash chain of its parent id, its kind
+and a position key, never an index in a list. District (dx, dz) starts at world
+position (36 dx, 36 dz).
+
+```text
+pub fn world_id(parent: u64, kind: u64, key: u64) -> u64
+pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistrict
+pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox>
+pub fn world_distances(g: ProcGrid, from: u64) -> Vec<u64>
+pub fn world_route(g: ProcGrid, from: u64, to: u64) -> Vec<u64>
+pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport
+pub fn world_has_detour(d: WorldDistrict) -> bool
+pub fn world_is_exit(c: u64) -> bool
+pub fn world_access(e: u64) -> u64
+pub fn world_lot_of(c: u64) -> u64
+```
+
+- **Layout** (seed and position only): biome, the street network, the goal, lots,
+  yards and the prop of each yard. Only the four mid-edge exits (`WORLD_EXIT_WEST` 36,
+  `WORLD_EXIT_EAST` 44, `WORLD_EXIT_NORTH` 4, `WORLD_EXIT_SOUTH` 76) are fixed. Arteries join
+  them through two to four crossroads by L-shaped legs with jogs; in 60 per cent of the
+  seeds a second link joins two exits. Dead ends and 2 x 2 squares grow from the arteries.
+  A new cell is placed only with exactly one open neighbour, so every open cell is
+  reachable from the start. A yard is an open cell whose only open neighbour is a street,
+  so every yard is accessible.
+- **Goal**: a reachable street cell at least half the furthest distance from the start (and
+  at least 8 steps); an exit is the goal in about 15 per cent of the seeds.
+- **Route**: the shortest path of open cells from the west exit (36) to the goal,
+  breadth-first with west, east, north, south neighbour order. The gate counts distinct
+  routes as distinct cell sequences of that route, not floating positions; two districts
+  with the same streets but different goals count as different routes.
+- **Detour** (`world_has_detour`): some cell of the route (not the start's access nor the
+  goal) can be closed while the goal stays reachable. Measured over 60000 seeds, 96.3 per
+  cent of districts have one; of those, 54.6 per cent keep an alternative route of the same
+  length (a bypass through open cells) and 45.4 per cent a strictly longer second itinerary
+  (2 to 16 cells longer).
+- **Decor** (seed, position and variant): building heights, room counts, door sides and
+  prop kinds. A variant never changes the layout.
+- **Ids**: a prop's id is a hash of (its building, kind, lot index), so it is the same in
+  every variant; a building keeps its id from its lot.
+- **Retouches**: `WorldRetouchLayer` holds `Remove`, `Shift(WorldOffset)` or
+  `Replace(kind)` entries keyed by id. A removed element keeps its slot with `live`
+  false. A target that is gone is listed in `orphans`; it is never applied to another
+  element. `refused` counts ops that do not fit (shift or replace a building) and shifts
+with a non-finite offset (NaN or infinity), which leave the prop unchanged.
+- **Coordinates**: district indices are limited to |dx|, |dz| <= `WORLD_COORD_MAX`
+  (200000). Beyond it the f32 world position (36 m per district) can no longer represent
+  the 4 m cells and the prop offsets - the first zero-width prop box was measured at
+  |dx| = 233017 - so `world_district` refuses with an empty district (no goal, no boxes)
+  instead of emitting degenerate boxes. Prop box widths drift by up to 0.2 m from
+  |dx| = 100000.
+
+```text
+let d = sang.env.procgen.world_district(42u64, 0i64, 0i64, 0u64)
+let layer = WorldRetouchLayer { entries: [] }
+layer.entries.push(WorldRetouch { target: d.objects[0u64].id, op: .Shift(WorldOffset { dx: 0.5f32, dz: 0.0f32 }) })
+let report = world_apply_retouches(mut d, layer)  // report.applied, report.orphans
+```
+
+Public items: `WorldBiome` (`Dense`, `Garden`, `Works`), `world_biome_name`, `WorldInterior`,
+`WorldBuilding`, `WorldObject`, `WorldBox`, `WorldOffset`, `WorldRetouch`, `WorldRetouchOp`
+(`Remove`, `Shift`, `Replace`), `WorldRetouchLayer`, `WorldRetouchReport`, `WORLD_NONE`, `WORLD_COORD_MAX`,
+`world_district_id`, `world_step`, `world_building_index`, `world_object_index`; kinds
+`WORLD_KIND_DISTRICT`, `WORLD_KIND_LAYOUT`, `WORLD_KIND_BIOME`, `WORLD_KIND_STREET`,
+`WORLD_KIND_LOT`, `WORLD_KIND_BUILDING`, `WORLD_KIND_INTERIOR`, `WORLD_KIND_OBJECT`,
+`WORLD_KIND_DECOR`; box kinds `WORLD_BOX_BUILDING`, `WORLD_BOX_CRATE`, `WORLD_BOX_DRUM`.
+
+Not built: interior geometry (interiors are described only).
+
+## District geometry — `sang.env.procgen_geometry` (`sang/env/procgen_geometry/procgen_geometry.blood`)
+
+```text
+pub fn world_geometry(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatch
+```
+
+One box per `world_boxes` box, batched by `sang.render.proc_batch`, no GLB. This package
+depends on `sang.render`; `sang.env.procgen` does not. The district gate (examples/proofs)
+cannot check it without depending on `sang.render` too, so the same-boxes invariant is
+tested here: ten triangles per live box, and collision and geometry keep exactly the same
+boxes after a refused non-finite retouch.
+
 ## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 
 Pure and deterministic module (no service, no clock) for ground and building
@@ -379,7 +464,9 @@ pub fn proc_grid_variants(g: ProcGrid, count: u32, seed: u64) -> Vec<u32>
 ```
 
 - **Refused input**: an unknown material or a degenerate surface adds nothing;
-  points outside the grid are ignored and count as solid.
+  points outside the grid and non-finite points are ignored and count as solid; a
+  non-finite or non-positive cell becomes 1 m and a non-finite origin becomes 0 in
+  `proc_grid_new`.
 - **Districts**: each signed district index addresses a 36 m square. A fixed
   cross connects all four neighbours; two interior streets give 36 layouts.
   Generate in any order. Use `proc_grid_is_open` for traversal and
@@ -430,6 +517,9 @@ pub struct ProcTubeConfig {
 @derive(Copy, Eq)
 pub enum ProcTubeError { NonFiniteRadius, BadRadius, BadRings, BadSides, EmptySpline }
 
+pub const PROC_TUBE_MAX_RINGS: u64 = 4096u64  // ring segments along the tube
+pub const PROC_TUBE_MAX_SIDES: u64 = 64u64    // vertices around the circumference
+pub fn proc_tube_error_message(err: ProcTubeError) -> str
 pub fn proc_tube_validate(cfg: ProcTubeConfig, sp: ProcSpline) -> () fails { ProcTubeError }
 pub fn proc_tube_vertex_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64
 pub fn proc_tube_triangle_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64
@@ -451,26 +541,26 @@ let scene = sang.env.procgen.proc_tube_scene(sp, cfg)?
 Walkability grid built from a `CollisionWorld` read-only, deterministic A*
 with smoothing and nearest-reachable fallback, and a shared flow field for
 crowds. Pure Blood; searches reuse a `NavScratch` and never reallocate
-(bounded heap), `flow_step` and the grid queries allocate nothing.
+(bounded heap), `flow_step` and the grid queries allocate nothing. A caller standing in contact with a collider, or inside one, still gets a path: the first segment follows the start rule described on `nav_find_path`.
 
 | Item | Signature / contract |
 |---|---|
 | `NAV_NONE` | `u64` sentinel — no cell / no predecessor |
 | `NAV_FAR` | `u32` sentinel — unreachable cell in a flow field |
 | `NavGrid` | struct — `cell`, `origin_x`, `origin_z`, `w`, `h`, `radius`; cell (cx, cz) has index cz * w + cx |
-| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; cell <= 0 becomes 1 |
+| `navgrid_build(world, cell, origin_x, origin_z, w, h, radius)` | `-> NavGrid` — samples the world read-only; a cell is blocked when a circle of `radius` at its center overlaps a collider, or when bounded world bounds do not contain it; an edge between two open neighbors is kept only when a circle of `radius` can follow the straight segment between their centers without touching a collider or leaving the bounds; blocked cells and the per-cell shape lists come from per-collider broad phases (each collider visits only the cells its grown bounds cover), identical to testing every cell against every shape; cell <= 0 becomes 1 |
 | `navgrid_index(g, x, z)` | `-> Option<u64>` — cell of a world position, None outside |
 | `navgrid_center(g, i)` | `-> (f32, f32)` — cell center |
 | `navgrid_blocked(g, i)` | `-> bool` — out-of-range reads as blocked |
-| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — supercover grid line of sight (corner crossings check both sides); false outside |
+| `navgrid_line_clear(g, ax, az, bx, bz)` | `-> bool` — true when a circle of the grid radius can move on the straight segment without touching a collider or leaving the bounds (exact segment-to-shape distance, not the cells it crosses); false when an end is outside the grid |
 | `NavScratch` | struct — reusable search buffers (g_score, came, state, heap, queue) |
 | `nav_scratch_new(g)` | `-> NavScratch` — preallocated for the grid |
 | `NavPath` | struct — `points: Vec<(f32, f32)>` smoothed waypoints, `reached: bool` |
-| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); both ends snap to the nearest open cell; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; exact target appended when reached and visible |
+| `nav_find_path(g, mut s, from_x, from_z, to_x, to_z)` | `-> NavPath` — deterministic A* (8 directions, octile heuristic, no corner cutting, ties on lower index); the goal snaps to the nearest open cell; the start cell is the nearest open cell whose segment from `from` passes the start rule — a collider within the 0.0001 m epsilon of `radius` at `from` is no refusal when the segment does not come closer to it than `from` does (float32 cannot distinguish touching from a hair outside), and a centre inside a collider leaves by the nearest open cell, never through a thin wall to its far side, within 8 cells + 5 radii (12 rings, 6.0 m at radius 0.4 and cell 0.5); beyond that distance, such as deep inside a very large obstacle, the start is treated as enclosed and the call fails cleanly; unreachable target gives the path to the nearest reachable cell with `reached = false`; greedy string-pulling smoothing over `navgrid_line_clear`; every returned segment but the first is clear for the radius, the first follows the start rule; exact target appended when reached and visible |
 | `FlowField` | struct — `target` cell + distance field |
 | `flow_field_build(g, mut s, to_x, to_z)` | `-> FlowField` — BFS distance field from the (snapped) target, 8 directions, same corner rule; allocates its dist Vec once per build |
 | `flow_field_dist(f, i)` | `-> u32` — steps to the target, `NAV_FAR` when unreachable |
-| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction toward the lowest-distance open neighbor (normalized, diagonals divided by sqrt 2); (0, 0) at the target, unreachable, or outside; no allocation |
+| `flow_step(f, g, x, z)` | `-> (f32, f32)` — steering direction whose step segment passes the same start rule: open neighbors with a smaller field value are tried lowest-first (from an exact cell centre the edge test already guarantees the step), then the current cell centre, then the open reachable cells, nearest ring first within 6 cells + 3 radii (8 rings, 4.0 m at radius 0.4 and cell 0.5), so a centre inside a collider leaves by the nearest open cell whose segment passes without crossing a thin wall; beyond that distance the centre is treated as enclosed; (0, 0) at the target, outside the grid, or when no candidate passes; no allocation |
 
 ```blood
 // One-time: build the grid from the collision world (read-only).
@@ -488,8 +578,19 @@ for agent in agents {
 }
 ```
 
-Measured on the reference machine (release, machine under load): one shared
-field steers 200 agents x 600 steps (120000 `flow_step` calls) in about
-8.6 ms, i.e. ~72 ns per call (~14 us per frame for 200 agents). CPU timings
-stay noisy while the machine is loaded.
+Doorways: a cell is blocked when a circle of `radius` at its center overlaps a
+collider, so a doorway can be refused even when the circle physically fits.
+Measured with a 1 m door at radius 0.4 m (start below the wall, goal above,
+eight alignments of the opening against the cell grid): reached at cell 0.25 in
+7 of 8 alignments, refused only when the opening falls between cell centres
+(a 0.12 m offset), and reached in 8 of 8 at cell 0.2, 0.15 and 0.1; a 0.75 m
+control door is never reached. Choose a cell size well under opening - 2 x
+radius, half of it to keep a margin.
+
+Measured on the reference machine (release, shared machine under load): one
+shared field steers 200 agents x 600 steps (120000 `flow_step` calls) in 22 to
+39 ms depending on load, i.e. ~190 to 330 ns per call; a call at an exact cell
+centre is cheaper (the build-time edge test already guarantees the step), an
+off-centre call pays an exact segment test. CPU timings stay noisy while the
+machine is loaded.
 

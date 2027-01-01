@@ -48,7 +48,7 @@ dependencies, capabilities and test counts.
 | `sang.render` | [render.md](render.md) | Renderer modules, WGSL shaders, synchronous model loader, triangle batcher, public test/adapter helpers and test ownership |
 | `sang.core.serialize`, `sang.core.io` | [saves.md](saves.md) | Versioned save envelope codec, atomic file I/O, backup copy, corruption detection, explicit migration and save folders |
 | `sang.scene`, `sang.scene.ops`, `sang.scene.check`, `sang.scene.runtime`, `sang.scene.render` | [scene.md](scene.md) | Scene text format, parser/writer, reversible edits and history, check rules and repairs, pure runtime plans, shared scene render path and model loaders |
-| `sang.core.time`, `sang.core.base`, `sang.nav.grid`, `sang.env.procgen`, `minimal` | [simulation.md](simulation.md) | Fixed timestep witness state, fixed clock and 60 Hz constants, deterministic hash helpers, grid navigation (A*, flow fields) and procedural terrain/surfaces |
+| `sang.core.time`, `sang.core.base`, `sang.nav.grid`, `sang.env.procgen`, `sang.env.procgen_geometry`, `minimal` | [simulation.md](simulation.md) | Fixed timestep witness state, fixed clock and 60 Hz constants, deterministic hash helpers, grid navigation (A*, flow fields), procedural terrain/surfaces and the district world (`sang.env.procgen_geometry`: its batched geometry) |
 | `sang.core.tasks` | [tasks.md](tasks.md) | Explicit chunk tickets, `parallel_chunks` / `par_map` / `par_reduce`, caller buffers and bit-identical ordered reductions over `std.tasks` |
 | `sang_viewer` (`viewer/`) | [viewer.md](viewer.md) | Demo viewer, HDR loop, game loop example, frosted scene UI, render scale and tools |
 | `sang.render` (water) | [water.md](water.md) | Opt-in screen-space water zones: depth color, refraction, shore foam, waves, swell, current, reflections and benchmark |
@@ -65,7 +65,7 @@ dependencies, capabilities and test counts.
 
 ## Examples
 
-The 18 example packages in `examples/` double as headless proof boards and
+The 19 example packages in `examples/` double as headless proof boards and
 benchmarks; `examples/README.md` lists commands and expected reports.
 
 | Example package | Folder | Focus |
@@ -73,6 +73,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 | `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock and isometric projection |
 | `crowd` | `examples/crowd/` | Staged battle scene on the full GPU path and benchmark matrix |
 | `street` | `examples/street/` | Night street scene, asynchronous loading, materials, lights, fog, rain, culling and cinematic `cine.scene` |
+| `static_dense` | `examples/static_dense/` | Dense static-decor capture and benchmark: 2000 instances of nine existing models, prepared submission path |
 | `scale` | `examples/scale/` | Instance and character scaling with frame timings |
 | `normal_map` | `examples/normal_map/` | Armoured-door normal-map bake and capture board |
 | `puddle_normal` | `examples/puddle_normal/` | Wet ground with normal map: coherent puddle mask over perturbed shading |
@@ -96,6 +97,8 @@ host-side tests that need `GpuHostLive` or the real file system: GPU, glTF,
 texture, engine, audio-cost and the 15 resource/reload tests. All other
 library tests live in sibling `*_tests.blood` files; `docs/PACKAGES.md` and
 `docs/ARCHITECTURE.md` give the per-package counts.
+
+`sang.test_support.gpu_fault` (`sang/test_support/gpu_fault/`) is test-only GPU failure injection: the `GpuHost.Refuse` layer refuses the n-th call of one kind (`FAULT_ARRAY`, `FAULT_SEND`, `FAULT_TEXTURE`, `FAULT_BUFFER`, `FAULT_SHADER`, `FAULT_DXC`) and forwards the rest. It is used by `sang.host_tests` and by the Street example tests; no production package names it. See `render-api.md`.
 
 The 10 vendor packages are `abi` (`vendor/abi/`), `image`,
 `math`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`,
