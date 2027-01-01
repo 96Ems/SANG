@@ -485,7 +485,11 @@ byte-identical).
 
 - **SSAO**: half-resolution (`max(w/2,1) x max(h/2,1)`), **8 fixed spiral
   samples** (WGSL constant, in the requested 8..12 range) x rotation by
-  `ssao_hash(coord)` noise, world reconstruction via `inv_view_proj`,
+  `ssao_hash` of the **world cell** reconstructed from depth via
+  `inv_view_proj` (cell quantized with `floor` at `SSAO_GRAIN_SCALE` = 25.6
+  hash units per world unit, Y mixed in so axis-aligned walls get a
+  2D-varying input): the grain follows the world under camera motion,
+  not the screen pixel,
   radius in **world units**, occlusion compared by depth slope, then
   **bilateral blur** (5-tap depth-sensitive cross). **Explicit**
   projection: `gpu_post_set_ssao_ortho(true)` (linear formula) or `false`
@@ -532,8 +536,8 @@ byte-identical).
 | `gpu_post_info` / `gpu_post_debug_read` | `GpuPostInfo` / 20 raw u32 words |
 | `gpu_bloom_set_quality` / `gpu_bloom_set_pyramid_radius` | `(mode: u64)` (0 classic / 1 pyramid, other ignored) / `(radius: f32)` [0.25,4] |
 | `GpuBloomInfo` | classic fields + `quality: u64`, `pyramid_radius: f32` (12 words read, first 10 compatible) |
-| Pure maths | `gpu_post_hash12`, `gpu_post_ssao_spiral`, `gpu_post_ssao_depth_linear`, `gpu_post_fxaa_luma`, `gpu_post_lin_to_srgb`, `gpu_post_srgb_to_lin`, `gpu_post_dither`, `gpu_post_grade` — tested mirrors vs Python f64 |
-| Constants | `GPU_POST_FLAG_SSAO/FXAA/GRADE/DITHER` 1/2/4/8, `GPU_SSAO_SAMPLES=8`, `BLOOM_QUALITY_CLASSIC=0`, `BLOOM_QUALITY_PYRAMID=1`, `BLOOM_PYR_RADIUS_MIN/MAX` 0.25/4; `SangGpuPostFrame` 112 B, `SangGpuSsaoFrame` 176 B, `SangGpuBloomPyrFrame` 16 B (static_asserts); `GPU_ERR_POST = 17` |
+| Pure maths | `gpu_post_hash12`, `gpu_post_ssao_rotation`, `gpu_post_ssao_spiral`, `gpu_post_ssao_depth_linear`, `gpu_post_fxaa_luma`, `gpu_post_lin_to_srgb`, `gpu_post_srgb_to_lin`, `gpu_post_dither`, `gpu_post_grade` — tested mirrors vs Python f64 |
+| Constants | `GPU_POST_FLAG_SSAO/FXAA/GRADE/DITHER` 1/2/4/8, `GPU_SSAO_SAMPLES=8`, `GPU_SSAO_GRAIN_SCALE=25.6`, `BLOOM_QUALITY_CLASSIC=0`, `BLOOM_QUALITY_PYRAMID=1`, `BLOOM_PYR_RADIUS_MIN/MAX` 0.25/4; `SangGpuPostFrame` 112 B, `SangGpuSsaoFrame` 176 B, `SangGpuBloomPyrFrame` 16 B (static_asserts); `GPU_ERR_POST = 17` |
 
 **Call order per frame (consumer, HDR deferred path)**:
 1. persistent settings (once or on demand): `gpu_env_set_*`,
@@ -991,6 +995,23 @@ path unchanged): the GGX alpha is widened in quadrature with
 `atan(radius / distance)`, removing single-pixel white burns on smooth wet
 ground. See `docs/api/gpu-hdr.md`.
 
+## Showing the last frame again — `gpu_hold_frame`
+
+For a paused world behind a window (inventory, editor, menu): the scene does not
+change, so drawing it again every frame is wasted work.
+
+- `gpu_hold_frame(width, height) -> bool` asks the **next window frame** to show
+  the last one again. The shadow, G-buffer, lighting, water, effects and bloom
+  passes are skipped; only the final image is assembled (composite, FXAA,
+  resampling). The bytes are identical as long as the settings are.
+- `gpu_can_hold_frame(width, height) -> bool` answers without asking anything.
+- Both return false when there is nothing to show: forward frame, other size,
+  other render scale, refused frame, `gpu_offscreen_capture` or `gpu_reset`
+  since then, new GPU device. Submit the scene as usual in that case.
+- The request covers one frame: call it again for each held frame, and do not
+  submit a scene for that frame. `width` and `height` are the physical pixels
+  of the window.
+- A held frame writes no GPU timings: `gpu_timing_*` keeps the last scene.
 ## 3D scene supersampling — `gpu_set_render_scale`
 
 `gpu_set_render_scale(v)` (`sang.render`, needs `GpuHost`) sets the 3D render

@@ -44,8 +44,8 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | `sang_physics` | `sang_physics/` | `sang_physics` | physics primitive | math | `caps: []`; no FFI | preserved unchanged (includes grid_sort) |
 | `sang_physics.queries` | `sang_physics/queries/` | `sang_physics.queries` | physics queries | math, sang_physics | `caps: []`; no FFI | preserved unchanged |
 | `sang.nav.grid` | `sang/nav/grid/` | `sang.nav.grid` | nav | sang.collision, math | `caps: []`; no FFI | extracted in V1.8 (7 tests: A*, flow fields, grid queries) |
-| `sang.env.procgen` | `sang/env/procgen/` | `sang.env.procgen` | env | sang.core.base, sang.assets.gltf, math | `caps: []`; no FFI | extracted in V1.8 (19 tests: 12 terrain + 7 surface); the district world adds tests (29 in total, no renderer) |
-| `sang.env.procgen_geometry` | `sang/env/procgen_geometry/` | `sang.env.procgen_geometry` | env | sang.env.procgen, sang.render, math | `caps: []`; no FFI | split from procgen so the generator stays free of the renderer (5 tests) |
+| `sang.env.procgen` | `sang/env/procgen/` | `sang.env.procgen` | env | sang.core.base, sang.assets.gltf, math | `caps: []`; no FFI | extracted in V1.8 (19 tests: 12 terrain + 7 surface); the district world and missions add tests (42 in total, no renderer) |
+| `sang.env.procgen_geometry` | `sang/env/procgen_geometry/` | `sang.env.procgen_geometry` | env | sang.env.procgen, sang.render, math | `caps: []`; no FFI | split from procgen so the generator stays free of the renderer (6 tests) |
 | `sang.env.particles` | `sang/env/particles/` | `sang.env.particles` | env | sang.render, sang.assets.gltf, math | `caps: []`; no FFI | extracted in V1.8 from aura_fx (8 tests) |
 | `sang.anim.ik` | `sang/anim/ik/` | `sang.anim.ik` | animation | sang.collision, sang.assets.gltf, math | `caps: []`; no FFI | extracted in V1.8 (23 tests: body_contact 11, weapon_contact 7, rig_points 5) |
 | `sang.physics.visual` | `sang/physics/visual/` | `sang.physics.visual` | visual physics | sang.collision, sang.anim.ik, sang.assets.gltf, math | `caps: []`; no FFI | extracted in V1.8 (16 tests: debris 9, corpse 7) |

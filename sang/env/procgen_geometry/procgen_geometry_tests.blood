@@ -111,3 +111,131 @@ test "world geometry: a refused non-finite retouch keeps collision and geometry 
     let b = world_geometry(d)
     assert sang.render.proc_batch_triangle_count(b) == 10u64 * boxes.len()
 }
+
+/// Maps a box kind to the material bucket mission_geometry gives it
+/// (wall 0, crate 1, drum 2, door 3, barrier 4, shortcut 5).
+fn gs_material_index(kind: u32) -> u64 {
+    if kind == sang.env.procgen.MISSION_BOX_DOOR { return 3u64 }
+    if kind == sang.env.procgen.MISSION_BOX_BARRIER { return 4u64 }
+    if kind == sang.env.procgen.MISSION_BOX_SHORTCUT { return 5u64 }
+    if kind == sang.env.procgen.WORLD_BOX_BUILDING { return 0u64 }
+    if kind == sang.env.procgen.WORLD_BOX_CRATE { return 1u64 }
+    2u64
+}
+
+fn gs_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001f32
+}
+
+/// A district and an infiltration mission with a shortcut and closed streets.
+fn gs_mission() -> (sang.env.procgen.WorldDistrict, sang.env.procgen.MissionLayout) {
+    for seed in 0u64..80u64 {
+        let d = sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
+        let gen = sang.env.procgen.mission_generate(d, seed, .Infiltration, false)
+        match gen.layout {
+            .Some(m) => {
+                if m.shortcut != sang.env.procgen.MISSION_NONE && sang.env.procgen.mission_closed_cells(m).len() > 0u64 {
+                    return (d, m)
+                }
+            },
+            .None => {},
+        }
+    }
+    let d = sang.env.procgen.world_district(0u64, 0i64, 0i64, 0u64)
+    (d, sang.env.procgen.MissionLayout { kind: .Infiltration, start: 36u64, key: 37u64, door: 38u64, shortcut: sang.env.procgen.MISSION_NONE, objective: 40u64, no_jump: false, closed_lo: 0u64, closed_hi: 0u64, time_limit: 0u64 })
+}
+
+test "mission geometry: one geometry box per mission collision box, in every state" {
+    let (d, m) = gs_mission()
+    assert m.shortcut != sang.env.procgen.MISSION_NONE
+    assert sang.env.procgen.mission_closed_cells(m).len() > 0u64
+    let st0 = sang.env.procgen.mission_state_new()
+    let st1 = st0
+    st1.key_taken = true
+    let st2 = st1
+    st2.door_open = true
+    for st in [st0, st1, st2] {
+        let boxes = sang.env.procgen.mission_boxes(d, m, st)
+        let batch = mission_geometry(d, m, st)
+        // one geometry box (10 triangles, 20 vertices) per collision box
+        assert sang.render.proc_batch_triangle_count(batch) == 10u64 * boxes.len()
+        assert batch.buckets.len() == 6u64
+        // exact match both ways: per material bucket, in mission_boxes order
+        for bi in 0u64..batch.buckets.len() {
+            let bucket = batch.buckets[bi]
+            let expected: Vec<sang.env.procgen.WorldBox> = []
+            for w in boxes {
+                if gs_material_index(w.kind) == bi { expected.push(w) }
+            }
+            let n = bucket.positions.len() / 20u64
+            assert bucket.positions.len() == n * 20u64
+            assert n == expected.len()
+            for i in 0u64..n {
+                let w = expected[i]
+                let base = i * 20u64
+                let minx = bucket.positions[base].x
+                let maxx = bucket.positions[base].x
+                let minz = bucket.positions[base].z
+                let maxz = bucket.positions[base].z
+                let maxy = bucket.positions[base].y
+                for k in 1u64..20u64 {
+                    let p = bucket.positions[base + k]
+                    if p.x < minx { minx = p.x }
+                    if p.x > maxx { maxx = p.x }
+                    if p.z < minz { minz = p.z }
+                    if p.z > maxz { maxz = p.z }
+                    if p.y > maxy { maxy = p.y }
+                }
+                assert gs_close(minx, w.x0)
+                assert gs_close(maxx, w.x1)
+                assert gs_close(minz, w.z0)
+                assert gs_close(maxz, w.z1)
+                assert gs_close(maxy, w.height)
+            }
+            // the door panel exists exactly while the door is closed
+            if bi == 3u64 {
+                assert n == (if st.door_open { 0u64 } else { 1u64 })
+            }
+        }
+    }
+}
+
+test "mission markers: key and objective pads carry no collision" {
+    let (d, m) = gs_mission()
+    let markers = mission_markers(d, m)
+    assert sang.render.proc_batch_triangle_count(markers) == 4u64
+    assert markers.buckets.len() == 2u64
+    let kc = sang.env.procgen.proc_grid_center(d.grid, (m.key % 9u64).to_i64(), (m.key / 9u64).to_i64())
+    let oc = sang.env.procgen.proc_grid_center(d.grid, (m.objective % 9u64).to_i64(), (m.objective / 9u64).to_i64())
+    let kx = 0.0f32
+    let kz = 0.0f32
+    let kn = 0u64
+    for p in markers.buckets[0u64].positions {
+        kx += p.x
+        kz += p.z
+        kn += 1u64
+    }
+    assert kn == 4u64
+    kx = kx / kn.to_f32()
+    kz = kz / kn.to_f32()
+    assert gs_close(kx, kc.x)
+    assert gs_close(kz, kc.z)
+    let gx = 0.0f32
+    let gz = 0.0f32
+    let gn = 0u64
+    for p in markers.buckets[1u64].positions {
+        gx += p.x
+        gz += p.z
+        gn += 1u64
+    }
+    assert gn == 4u64
+    gx = gx / gn.to_f32()
+    gz = gz / gn.to_f32()
+    assert gs_close(gx, oc.x)
+    assert gs_close(gz, oc.z)
+    // no collision box contains either pad centre: the markers never block
+    for w in sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new()) {
+        assert !(w.x0 < kx && kx < w.x1 && w.z0 < kz && kz < w.z1)
+        assert !(w.x0 < gx && gx < w.x1 && w.z0 < gz && gz < w.z1)
+    }
+}
