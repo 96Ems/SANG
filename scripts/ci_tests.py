@@ -98,7 +98,7 @@ def ui_hit(path):
     """Return the real host/platform reason for excluding a UI test file."""
     if Path(path).name in UI_PLATFORM_FILES:
         return f"{path}: platform-specific shell, GPU or external-process test"
-    for number, line in enumerate((ROOT / path).read_text().splitlines(), 1):
+    for number, line in enumerate((ROOT / path).read_text(encoding="utf-8").splitlines(), 1):
         code = code_line(line)
         if WINDOW.search(code):
             return f"{path}:{number}: real Window/WindowHost use: {line.strip()[:120]}"
@@ -179,7 +179,7 @@ def blood(args):
     env = os.environ.copy()
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, encoding="utf-8")
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return proc, parse_report(proc.stdout)
@@ -351,6 +351,7 @@ def files(job):
 
 
 def main(argv):
+    cp.configure_utf8_stdio()
     if len(argv) < 2 or argv[0] not in ("run", "files"):
         print(__doc__)
         return 2

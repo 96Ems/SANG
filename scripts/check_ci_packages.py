@@ -24,15 +24,23 @@ JOBS = {"gate", "portable", "ui", "software"}
 NEEDS_REASON = {"gpu", "host", "bench", "partial"}
 
 
+def configure_utf8_stdio():
+    """Emit UTF-8 on consoles regardless of the Windows locale."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+
+
 def members():
-    text = (ROOT / "workspace.blood").read_text()
+    text = (ROOT / "workspace.blood").read_text(encoding="utf-8")
     body = text.split("members", 1)[1]
     return re.findall(r'"([^"]+)"', body)
 
 
 def namespace(member):
     pkg = ROOT / member / "package.blood"
-    m = re.search(r'name:\s*"([^"]+)"', pkg.read_text())
+    m = re.search(r'name:\s*"([^"]+)"', pkg.read_text(encoding="utf-8"))
     if not m:
         raise SystemExit(f"{member}: no package name in package.blood")
     return m.group(1)
@@ -42,7 +50,7 @@ def manifest():
     """member -> (status, job, reason)."""
     rows = {}
     errors = []
-    for n, line in enumerate(MANIFEST.read_text().splitlines(), 1):
+    for n, line in enumerate(MANIFEST.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
@@ -74,6 +82,7 @@ def test_files_by_member(all_members):
 
 
 def main():
+    configure_utf8_stdio()
     markdown = "--markdown" in sys.argv
     all_members = members()
     rows, errors = manifest()
@@ -83,7 +92,7 @@ def main():
     for m in rows:
         if m not in all_members:
             errors.append(f"{m}: in {MANIFEST.name} but not a workspace member")
-    workflow = WORKFLOW.read_text()
+    workflow = WORKFLOW.read_text(encoding="utf-8")
     tests = test_files_by_member(all_members)
     table = []
     for m in all_members:
