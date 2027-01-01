@@ -60,7 +60,8 @@ resource:
 | `RES_SENDING` | 2 | chunked send to the GPU host in progress |
 | `RES_ACTIVE` | 3 | registered, usable for drawing |
 | `RES_ERROR` | 4 | failure recorded (see below) |
-| `RES_RELEASED` | 5 | freed or cancelled, id is stale |
+| `RES_RELEASED` | 5 | freed or cancelled, id is stale (unmanaged entries) |
+| `RES_PENDING` | 6 | declared by `resource_request_zone`, waiting for the residency plan (managed entries) |
 
 `resource_state(reg, id)` returns the state (an unknown id reads as
 `RES_RELEASED`). `resource_model_id(reg, id)`, `resource_palette(reg, id)`
@@ -240,4 +241,15 @@ slots.
 ## Residency core (roadmap point 14)
 
 `sang/core/resources/residency.blood` is a pure, deterministic core (no GPU, no file, no clock) that decides what to load, keep, cancel and free for streamed assets, from per-zone priorities, RAM and VRAM sizes and budgets. `residency_plan` applies the decisions to the core and returns them (`ResidencyPlan { refused, load, keep, cancel, free }`); the caller executes them against the registry. After a non-refused plan the software counters satisfy `ram_used <= ram_budget` and `vram_used <= vram_budget`; when the strict minimum (pinned + current zone) exceeds a budget the plan refuses with a typed reason instead of freeing what is in use. The current zone is mandatory, the preload zone (the next zone) is best-effort with the leftover budget, pinned items are never cancelled nor evicted, and a zone that stops being current or preload stays warm for `hysteresis_ticks` ticks so a player on a zone edge does not oscillate load/free (the budget always wins over warmth). Eviction follows GreedyDual-Size (Cao and Irani, USITS 1997) with `h = cost / size * 1024 + L`, ties by zone priority then id. Budgets are software byte counters because WebGPU exposes no memory budget. Tests: `sang/core/resources/residency_tests.blood` (8 tests, seeded trace included); API: `docs/api/residency.md`.
+
+## Registry wiring (roadmap point 14)
+
+The residency core drives the registry through three entry points (`sang/core/resources/resources.blood`):
+
+- `resource_request_zone(reg, core, path, zone, ram, vram, cost)` declares a managed entry in `RES_PENDING` and declares the item in the core with size estimates; nothing is sent to the worker yet.
+- `resource_poll_resident(reg, core, req, res, budget_bytes)` drains results, syncs the core with the registry states, runs one `residency_plan` and applies it: `load` ids are sent to the worker (a revived `RES_RELEASED` managed entry returns to `RES_PENDING` first), `cancel` and `free` ids go through `resource_release`, then payload bytes are sent within `budget_bytes` exactly like `resource_poll`. On a typed refusal nothing is requested or freed, an in-progress send finishes, and `reg.last_refusal` carries the reason (1 RAM, 2 VRAM).
+- `resource_release(reg, id)` frees the GPU model and textures and drops the CPU payload; managed entries (zone != 0) return to `RES_PENDING` so the plan can request them again (revival), unmanaged entries become `RES_RELEASED` (stale id). It also clears `model_id`, so a released id never hands out a stale GPU handle.
+
+The core is synced with the registry on every poll: `ACTIVE` entries are marked loaded, `ERROR` entries release their reservation, `RELEASED` and `PENDING` entries are forgotten (`residency_forget`), and the measured payload bytes (`payload_bytes`, pushed once per entry via `bytes_synced`) replace the declared estimates with `residency_resize`. Only `RES_REQUESTED` entries accept a worker result, so late or duplicate results of revived entries are dropped. An application that never calls `resource_poll_resident` keeps `resource_poll` behavior exactly; `reload_poll` now reuses `resource_release` for its swap and error paths.
+
 

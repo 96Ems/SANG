@@ -41,3 +41,11 @@ so the same state always gives the same plan (same input, same bits).
 - `residency_mark_loaded` and `residency_mark_failed` report the outcome of
   an in-flight load; `residency_resize` replaces declared sizes with measured
   payload bytes and adjusts the counters.
+
+## Registry wiring
+
+The registry (`sang/core/resources/resources.blood`) applies the plans:
+
+- `resource_request_zone(reg, core, path, zone, ram, vram, cost)` declares a managed entry in `RES_PENDING` (new state constant in `sang.render`) and the item in the core; `resource_poll_resident(reg, core, req, res, budget)` runs one plan per call and applies it, and `resource_release(reg, id)` frees an entry (managed entries return to `RES_PENDING` for revival).
+- `residency_forget(r, id)` drops any reservation of an item; the registry sync uses it for released and pending entries.
+- Registry fields: `last_refusal` (0 none, 1 RAM, 2 VRAM) on `ResourceRegistry`; `zone`, `payload_bytes`, `bytes_synced` on `ResourceEntry`.

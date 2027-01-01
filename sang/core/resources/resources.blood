@@ -49,6 +49,12 @@ pub struct ResourceEntry {
     pub bounds_rest: sang.core.render_api.GpuBounds
     pub bounds_joints: Vec<sang.core.render_api.GpuBounds>
     pub model_id: u64
+    /// Zone of a managed entry (0 = unmanaged).
+    pub zone: u64
+    /// Measured payload bytes (0 until the worker result is accepted).
+    pub payload_bytes: u64
+    /// True once the measured bytes were pushed into the residency core.
+    pub bytes_synced: bool
 }
 
 pub struct ResourceRegistry {
@@ -64,6 +70,8 @@ pub struct ResourceRegistry {
     pub arrays: [u32; 8]
     pub bytes_read: u64
     pub bytes_sent: u64
+    /// Last residency refusal (0 none, 1 RAM budget, 2 VRAM budget).
+    pub last_refusal: u64
 }
 
 pub fn resource_registry_new() -> ResourceRegistry {
@@ -80,6 +88,7 @@ pub fn resource_registry_new() -> ResourceRegistry {
         arrays: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
         bytes_read: 0u64,
         bytes_sent: 0u64,
+        last_refusal: 0u64,
     }
 }
 
@@ -106,6 +115,7 @@ pub fn resource_request(mut reg: ResourceRegistry, req: std.sync.Channel<sang.re
                 id: id, path: entry_path, state: sang.render.RES_REQUESTED, err: sang.render.RES_ERR_NONE, message: "",
                 has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
                 bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
+                zone: 0u64, payload_bytes: 0u64, bytes_synced: false,
             })
             id
         },
@@ -118,7 +128,9 @@ fn resource_accept(mut reg: ResourceRegistry, move result: sang.render.ResourceR
     let i = res_find(reg, result.id)
     if i == reg.entries.len() { return }
     let st = reg.entries[i].state
-    if st == sang.render.RES_RELEASED || st == sang.render.RES_SENDING || st == sang.render.RES_ACTIVE { return }
+    // Only a requested entry accepts a result: late or duplicate results
+    // (revived managed entries) are dropped.
+    if st != sang.render.RES_REQUESTED { return }
     if result.err != sang.render.RES_ERR_NONE {
         reg.entries[i].state = sang.render.RES_ERROR
         reg.entries[i].err = result.err
@@ -159,6 +171,7 @@ fn resource_accept(mut reg: ResourceRegistry, move result: sang.render.ResourceR
     }
     reg.entries[i].tex_ids = Vec.filled(max_tex + 1u64, 0u64)
     reg.entries[i].state = sang.render.RES_READY
+    reg.entries[i].payload_bytes = bytes
     reg.bytes_read += bytes
 }
 
@@ -416,9 +429,7 @@ fn res_send_head(mut reg: ResourceRegistry, budget: u64) -> u64 needs { sang.cor
     reg.bytes_sent - sent0
 }
 
-/// Drains results and sends payload bytes to the GPU host within
-/// ${budget_bytes}, in request order. Never blocks. Returns bytes sent.
-pub fn resource_poll(mut reg: ResourceRegistry, res: std.sync.Channel<sang.render.ResourceResult>, budget_bytes: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+priv fn res_drain(mut reg: ResourceRegistry, res: std.sync.Channel<sang.render.ResourceResult>) {
     let drain = 0u64
     while drain < 4096u64 {
         let got = res.try_recv()
@@ -427,6 +438,12 @@ pub fn resource_poll(mut reg: ResourceRegistry, res: std.sync.Channel<sang.rende
             .Err(_) => { break },
         }
     }
+}
+
+/// Drains results and sends payload bytes to the GPU host within
+/// ${budget_bytes}, in request order. Never blocks. Returns bytes sent.
+pub fn resource_poll(mut reg: ResourceRegistry, res: std.sync.Channel<sang.render.ResourceResult>, budget_bytes: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    res_drain(mut reg, res)
     res_send_head(mut reg, budget_bytes)
 }
 
@@ -495,4 +512,156 @@ pub fn resource_cancel(mut reg: ResourceRegistry, id: u64) -> bool needs { sang.
     reg.entries[i].err = sang.render.RES_ERR_CANCELLED
     reg.entries[i].message = "cancelled"
     true
+}
+
+/// Requests a load gated by the residency core: the entry stays RES_PENDING
+/// until a resource_poll_resident plan asks for it. The item is declared in
+/// the core with the given zone and size estimates (the measured payload
+/// bytes replace them when the result is accepted). Returns the resource id.
+pub fn resource_request_zone(mut reg: ResourceRegistry, mut core: Residency, path: str, zone: u64, ram: u64, vram: u64, cost: u64) -> u64 {
+    let id = reg.next_id
+    let entry_path = path.clone()
+    reg.next_id += 1u64
+    reg.entries.push(ResourceEntry {
+        id: id, path: entry_path, state: sang.render.RES_PENDING, err: sang.render.RES_ERR_NONE, message: "",
+        has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
+        bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
+        zone: zone, payload_bytes: 0u64, bytes_synced: false,
+    })
+    let _ = residency_declare(mut core, id, zone, ram, vram, cost)
+    id
+}
+
+/// Releases an entry: frees its GPU model and textures and drops the CPU
+/// payload. Managed entries (zone != 0) return to RES_PENDING so the
+/// residency plan can request them again; unmanaged entries become
+/// RES_RELEASED (stale id). False when the id is unknown or already released.
+pub fn resource_release(mut reg: ResourceRegistry, id: u64) -> bool needs { sang.core.render_api.GpuHost } {
+    let i = res_find(reg, id)
+    if i == reg.entries.len() { return false }
+    let st = reg.entries[i].state
+    if st == sang.render.RES_RELEASED { return false }
+    if st == sang.render.RES_ACTIVE {
+        let mid = reg.entries[i].model_id
+        if mid != 0u64 { let _ = sang.render.gpu_free_model(mid) }
+        let t = 0u64
+        while t < reg.entries[i].tex_ids.len() {
+            let tid = reg.entries[i].tex_ids[t]
+            if tid != 0u64 { let _ = sang.render.gpu_free_texture(tid) }
+            t += 1u64
+        }
+    }
+    if st == sang.render.RES_SENDING && reg.cur == i {
+        for a in reg.arrays {
+            if a != 0u32 { sang.core.render_api.GpuHost.array_free(a) }
+        }
+        if reg.tex_array != 0u32 { sang.core.render_api.GpuHost.array_free(reg.tex_array) }
+        let t2 = 0u64
+        while t2 < reg.entries[i].tex_ids.len() {
+            let tid2 = reg.entries[i].tex_ids[t2]
+            if tid2 != 0u64 { let _ = sang.render.gpu_free_texture(tid2) }
+            t2 += 1u64
+        }
+        reg.arrays = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        reg.tex_array = 0u32
+        reg.cur = sang.render.RES_NO_CUR
+        reg.phase = 0u64
+    }
+    reg.entries[i].state = if reg.entries[i].zone != 0u64 { sang.render.RES_PENDING } else { sang.render.RES_RELEASED }
+    reg.entries[i].has_model = false
+    reg.entries[i].model = res_empty_model()
+    reg.entries[i].palette = []
+    reg.entries[i].textures = []
+    reg.entries[i].tex_ids = []
+    reg.entries[i].bounds_joints = []
+    reg.entries[i].model_id = 0u64
+    reg.entries[i].payload_bytes = 0u64
+    reg.entries[i].bytes_synced = false
+    true
+}
+
+/// Syncs the residency core with the registry states: activated entries are
+/// marked loaded, failed entries release their reservation, released or
+/// pending entries are forgotten, and measured payload bytes replace the
+/// declared estimates once per entry.
+priv fn res_sync_core(mut reg: ResourceRegistry, mut core: Residency) {
+    let i = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].zone != 0u64 {
+            let id = reg.entries[i].id
+            let st = reg.entries[i].state
+            if st == sang.render.RES_ACTIVE {
+                let _ = residency_mark_loaded(mut core, id)
+            } else if st == sang.render.RES_ERROR {
+                let _ = residency_mark_failed(mut core, id)
+            } else if st == sang.render.RES_RELEASED || st == sang.render.RES_PENDING {
+                let _ = residency_forget(mut core, id)
+            }
+            let pb = reg.entries[i].payload_bytes
+            if pb != 0u64 && !reg.entries[i].bytes_synced {
+                let _ = residency_resize(mut core, id, pb, pb, pb)
+                reg.entries[i].bytes_synced = true
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Drives the registry with the residency core: drains results, syncs the
+/// core, runs one plan and applies it (requests for load ids, release for
+/// cancel and free ids), then sends payload bytes within budget_bytes like
+/// resource_poll. On a typed refusal nothing is requested or freed and an
+/// in-progress send finishes; reg.last_refusal carries the reason. An app
+/// that never calls this keeps resource_poll behavior exactly.
+pub fn resource_poll_resident(mut reg: ResourceRegistry, mut core: Residency, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>, budget_bytes: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    res_drain(mut reg, res)
+    res_sync_core(mut reg, mut core)
+    let plan = residency_plan(mut core)
+    let sent = 0u64
+    if plan.refused == ResidencyRefusal.Ok {
+        reg.last_refusal = 0u64
+        for id in plan.load {
+            let i = res_find(reg, id)
+            if i < reg.entries.len() {
+                let st = reg.entries[i].state
+                if st == sang.render.RES_PENDING || (st == sang.render.RES_RELEASED && reg.entries[i].zone != 0u64) {
+                    if st == sang.render.RES_RELEASED {
+                        reg.entries[i].state = sang.render.RES_PENDING
+                        reg.entries[i].err = sang.render.RES_ERR_NONE
+                        reg.entries[i].message = ""
+                    }
+                    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: reg.entries[i].path.clone() }
+                    let accepted = req.try_send(move request)
+                    match accepted {
+                        .Ok(_) => { reg.entries[i].state = sang.render.RES_REQUESTED },
+                        .Err(_) => { let _ = residency_mark_failed(mut core, id) },
+                    }
+                } else {
+                    let _ = residency_mark_failed(mut core, id)
+                }
+            } else {
+                let _ = residency_mark_failed(mut core, id)
+            }
+        }
+        for id in plan.cancel {
+            let _ = resource_release(mut reg, id)
+            let _ = residency_forget(mut core, id)
+        }
+        for id in plan.free {
+            let _ = resource_release(mut reg, id)
+            let _ = residency_forget(mut core, id)
+        }
+        sent = res_send_head(mut reg, budget_bytes)
+    } else {
+        if plan.refused == ResidencyRefusal.RamBudget {
+            reg.last_refusal = 1u64
+        } else {
+            reg.last_refusal = 2u64
+        }
+        if reg.cur != sang.render.RES_NO_CUR {
+            sent = res_send_head(mut reg, budget_bytes)
+        }
+    }
+    res_sync_core(mut reg, mut core)
+    sent
 }

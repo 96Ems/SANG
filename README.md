@@ -140,8 +140,8 @@ The V1 split extracts pure core packages under `sang/core/`:
 The demo `EngineState`/`tick`/`apply_input` live in the pure `examples/minimal`
 witness package (no UI, GPU, audio or render dependency), together with the
 fixed-clock and simulation tests. `sang.core.resources` (`sang/core/resources/`,
-`caps: []`) holds the resource registry, async loader, hot reload and the pure residency core (`residency.blood`, roadmap point 14: zone priorities, RAM/VRAM budgets, preload, hysteresis); its
-render/GPU coupling is documented as a gap, its 8 residency tests live in the package and its 15 resource/reload tests
+`caps: []`) holds the resource registry, async loader, hot reload and the pure residency core (`residency.blood`, roadmap point 14: zone priorities, RAM/VRAM budgets, preload, hysteresis), wired via `resource_request_zone` and `resource_poll_resident`; its
+render/GPU coupling is documented as a gap, its 9 residency tests live in the package, 4 wiring tests and its 15 resource/reload tests
 live in `sang.host_tests`. V1.I removed the transitional `sang` monolith:
 every package is explicit, no package is named `sang`, all SANG C FFI
 sources live under `sang/platform/*`, and `sang.scene.render` only exports the
