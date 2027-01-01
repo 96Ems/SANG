@@ -524,9 +524,8 @@ are real memory costs.
   (cell 36) to the goal, breadth-first in west, east, north, south order; distinct routes
   are distinct cell sequences. Over 72 lots of 1000 seeds, 96.3 per cent of the districts
   have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
-  second itinerary). Until the navigation fix of #42 (not yet merged) lands, the walk bot
-  stops at block corners in up to 54 seeds per 1000 and the two proofs tests that assert
-  full acceptance fail; with it, 1000 of 1000 seeds are accepted. `proofs --district-map
+  second itinerary). With the exact segment clearance of
+  `sang.nav.grid`, 1000 of 1000 seeds are accepted. `proofs --district-map
   <seed>` prints the map, the bot status and its positions. It does not measure jumping
   variants or render budgets.
 
@@ -887,11 +886,17 @@ for the complete executable walkthrough.
 ## Tests
 
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
-pull requests to `main` on Linux and Windows. They exercise simulation,
-scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
-or on the `windows` branch) runs the two MCP symlink tests against a fixture
-made by PowerShell. GPU captures and packaging remain separate.
+pull requests to main, on Linux and Windows, from a clean clone. They run
+blood check, lint of the contract packages, and the gate, portable and UI test
+plans declared in scripts/ci-packages.tsv. The software-render job runs the
+editor, sang.host_tests and Street tests and requires a lavapipe or WARP
+adapter; no hardware GPU or file outside the repository is needed. Street is
+also rendered headless on that software driver. [docs/CI.md](docs/CI.md) lists
+every workspace package and whether CI tests it or excludes it, with the reason.
+The Windows workflow (windows.yml, manual or on the windows branch) builds the
+viewer and runs the two MCP symlink tests against a fixture made by PowerShell;
+it is not triggered by every pull request. GPU captures on published hardware
+and benchmarks are separate: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```sh
 ./scripts/blood test --release sang
@@ -910,11 +915,15 @@ packages have their own tests (`./scripts/blood test --release street`,
   at 2560x1440 fullscreen. The new studio shell and splitter drags are
   currently verified headless at 1280x720 and 2560x1440, not yet in a real
   window.
-- **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
-  the street example are built and run on Windows by CI, on a dedicated branch.
-  CI has no GPU, sound card or gamepad: rendering is checked with a
-  software rasterizer, and speed, sound and gamepads on real Windows hardware
-  are not measured yet.
+- **Windows x64**: Direct3D 12, WASAPI, XInput. The portable, UI and
+  software test plans, the CLI, MCP and Street tests run on Windows by
+  contracts.yml on every pull request to main. windows.yml builds the viewer
+  only on pushes to the windows branch and on manual dispatch, not on every PR.
+  CI has no hardware GPU, sound card or gamepad: rendering is checked with a
+  software rasterizer (WARP), and speed, sound and gamepads on real Windows
+  hardware are not measured yet.
+- **Linux CI**: Ubuntu 24.04 without GPU; rendering is checked with the lavapipe
+  software driver.
 - **macOS**: no port yet.
 
 ## Status and limits
@@ -931,6 +940,7 @@ Known limits:
   f32 world position (36 m per district) can no longer represent the 4 m cells and prop
   offsets, so `world_district` refuses with an empty district instead of degenerate boxes
   (first zero-width prop box measured at |dx| = 233017).
+- **Windows without DXC**: `gpu_attach` is refused (`GPU_ERR_NO_DXC`) when `dxcompiler.dll`/`dxil.dll` are not loadable; without them D3D12 falls back to FXC and renders incomplete frames while reporting success, so the refusal is explicit (`sang scene render` exits non-zero). Get the DXC redist from https://github.com/microsoft/DirectXShaderCompiler/releases and put `dxcompiler.dll` and `dxil.dll` next to the executable or on `PATH`.
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its
