@@ -82,9 +82,9 @@ into **both forward and HDR deferred** paths (textured G-buffer), explicit
 (bit-for-bit non-regression proven by A/B SHA-256, see
 `scripts/verify-r6-textures`).
 
-**Honest scope**: baseColor ONLY. No normalMap / metallicRoughness /
-occlusion / emissive texture (explicitly refused with `UnsupportedTexture`
-by the rigged loader; not promised elsewhere).
+**Honest scope**: the effects on this page sample baseColor. The other glTF
+maps (normal, metallicRoughness, occlusion, emissive) are documented in
+normal-maps.md (PBR section).
 
 ### Architecture
 
@@ -288,14 +288,15 @@ by the rigged loader; not promised elsewhere).
 
 ### Honest limits
 
-- **baseColor only** — no normal/metallicRoughness/occlusion/emissive maps
-  (explicitly refused, never simulated).
+- **baseColor only** for the effects on this page; the glTF PBR maps are in
+  normal-maps.md.
 - 8 distinct texture slots per model (`GPU_TEX_MAX_SLOTS`), 64 live
   textures, 16 mip levels max.
 - Manual approximated LOD (dpdx/dy) instead of hardware implicit LOD.
 - The historical static loader (`glb_load_scene`) stays untextured; the strict
   textured static loader (`glb_load_scene_textured`, used by the resource
-  loader for static scenes) samples base color and normal maps; legacy mobs
+  loader for static scenes) samples base color, normal, metallicRoughness, occlusion and emissive maps;
+  legacy mobs
   go through the textured legacy build.
 - `bytes_static` now includes (when `--textures`) texture bytes: mipmap
   chains + text bind groups + white 1x1 fallback — formula replicated in

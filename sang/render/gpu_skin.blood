@@ -85,6 +85,43 @@ pub struct GpuModelData {
     /// shared texture pool (GPU_TEX_SLOT_NONE = no sampling), filled by
     /// gpu_model_bind_textures like mat_slots.
     pub mat_normal_slots: Vec<u32> = []
+    /// Extra PBR maps, per deduplicated material (glTF texture index + 1, 0 =
+    /// none), filled by the builders from the GlbMaterial (fill_extra_maps).
+    pub mat_gltf_metallic_roughness_textures: Vec<u64> = []
+    pub mat_gltf_occlusion_textures: Vec<u64> = []
+    pub mat_gltf_emissive_textures: Vec<u64> = []
+    /// occlusionTexture.strength of each material (1.0 when absent).
+    pub mat_occlusion_strengths: Vec<f32> = []
+    /// Slot of each extra map in the shared pool (GPU_TEX_SLOT_NONE = not
+    /// sampled), filled by gpu_model_bind_textures like mat_normal_slots.
+    pub mat_metallic_roughness_slots: Vec<u32> = []
+    pub mat_occlusion_slots: Vec<u32> = []
+    pub mat_emissive_slots: Vec<u32> = []
+}
+
+/// glTF texture index + 1 of an optional texture (GLB_TEXTURE_NONE = 0).
+priv fn gltf_map_key(index: u64) -> u64 {
+    if index == sang.assets.gltf.GLB_TEXTURE_NONE { 0u64 } else { index + 1u64 }
+}
+
+/// Fills the extra-map tables of a model from its deduplicated materials (same
+/// order as mat_gltf_textures). A material without these maps gets 0 keys and
+/// occlusion strength 1.0: nothing is sampled for it.
+priv fn fill_extra_maps(mut data: GpuModelData, mats: [sang.assets.gltf.GlbMaterial]) {
+    let mr: Vec<u64> = Vec.with_capacity<u64>(mats.len())
+    let occ: Vec<u64> = Vec.with_capacity<u64>(mats.len())
+    let emis: Vec<u64> = Vec.with_capacity<u64>(mats.len())
+    let strength: Vec<f32> = Vec.with_capacity<f32>(mats.len())
+    for m in mats {
+        mr.push(gltf_map_key(m.metallic_roughness_texture))
+        occ.push(gltf_map_key(m.occlusion_texture))
+        emis.push(gltf_map_key(m.emissive_texture))
+        strength.push(m.occlusion_strength)
+    }
+    data.mat_gltf_metallic_roughness_textures = mr
+    data.mat_gltf_occlusion_textures = occ
+    data.mat_gltf_emissive_textures = emis
+    data.mat_occlusion_strengths = strength
 }
 
 /// R6: 'no texture' slot in mat_slots — the textured shader returns
@@ -148,6 +185,14 @@ priv fn gpu_mat_key_eq(a: sang.assets.gltf.GlbMaterial, b: sang.assets.gltf.GlbM
         && a.normal_texture == b.normal_texture
         && a.normal_texcoord == b.normal_texcoord
         && a.normal_scale == b.normal_scale
+        // Extra maps are part of the key too (same reason as the normal map).
+        && a.metallic_roughness_texture == b.metallic_roughness_texture
+        && a.metallic_roughness_texcoord == b.metallic_roughness_texcoord
+        && a.occlusion_texture == b.occlusion_texture
+        && a.occlusion_texcoord == b.occlusion_texcoord
+        && a.occlusion_strength == b.occlusion_strength
+        && a.emissive_texture == b.emissive_texture
+        && a.emissive_texcoord == b.emissive_texcoord
 }
 
 /// Converts a glTF material to GpuModelMaterial (linear colors, tint
@@ -297,6 +342,13 @@ priv fn gpu_model_build_impl(scene: sang.assets.gltf.GlbRiggedScene, require_uv:
                 normal_texture: prim.material.normal_texture,
                 normal_texcoord: prim.material.normal_texcoord,
                 normal_scale: prim.material.normal_scale,
+                metallic_roughness_texture: prim.material.metallic_roughness_texture,
+                metallic_roughness_texcoord: prim.material.metallic_roughness_texcoord,
+                occlusion_texture: prim.material.occlusion_texture,
+                occlusion_texcoord: prim.material.occlusion_texcoord,
+                occlusion_strength: prim.material.occlusion_strength,
+                emissive_texture: prim.material.emissive_texture,
+                emissive_texcoord: prim.material.emissive_texcoord,
             })
             mat_gltf_textures.push(gltf_texture_key(prim.material))
             mat_gltf_normal_textures.push(gltf_normal_texture_key(prim.material))
@@ -350,6 +402,7 @@ priv fn gpu_model_build_impl(scene: sang.assets.gltf.GlbRiggedScene, require_uv:
     data.tangents = model_tangents
     data.mat_gltf_normal_textures = mat_gltf_normal_textures
     data.mat_normal_scales = mat_normal_scales
+    fill_extra_maps(mut data, mat_glb.view_of())
     data
 }
 
@@ -473,6 +526,9 @@ priv fn gpu_model_build_legacy_impl(model: sang.assets.gltf.GlbModel, material: 
     let data = gpu_model_data(vertices, indices, materials, joint_count, 1u64, mat_gltf_textures)
     data.mat_gltf_normal_textures = mat_gltf_normal_textures
     data.mat_normal_scales = mat_normal_scales
+    let mats: Vec<sang.assets.gltf.GlbMaterial> = Vec.with_capacity<sang.assets.gltf.GlbMaterial>(1u64)
+    mats.push(model.mesh.material.clone())
+    fill_extra_maps(mut data, mats.view_of())
     // Normal-maps reading increment: same policy as the rigged builder —
     // the model-level stream exists only when the mesh carries a full
     // tangent stream (read or computed only when the material has a
@@ -512,87 +568,69 @@ pub fn gpu_model_build_legacy_textured(model: sang.assets.gltf.GlbModel) -> GpuM
     gpu_model_build_legacy_impl(model, gpu_legacy_material_textured(model), true)?
 }
 
-/// R6: associates GPU textures to the model slots (PURE, testable without
-/// GPU). `tex_ids[i]` = GPU id of the glTF texture of index i (0 = invalid —
-/// error if referenced). For each deduplicated material:
-///   - mat_gltf_textures[m] == 0        → mat_slots[m] = GPU_TEX_SLOT_NONE
-///                                        (factor only, NO sampling);
-///   - otherwise g = mat_gltf_textures[m]-1 → assigned slot (reuses the slot
-///     of an already mapped texture), id read in tex_ids[g] (0 → IndexOutOfRange
-///     explicit); beyond GPU_TEX_MAX_SLOTS
-///                                        textures distinctes → TooManyModelTextures.
-/// Returns the GpuModelData with mat_slots, mat_normal_slots, mat_normal_scales and slot_textures filled (scales keep the builder values, 1.0 past the builder list).
-pub fn gpu_model_bind_textures(move data: GpuModelData, tex_ids: [u64]) -> GpuModelData fails { sang.assets.gltf.GlbError } {
-    let mat_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
-    let slot_textures: Vec<u64> = Vec.with_capacity<u64>(GPU_TEX_MAX_SLOTS)
-    for m in 0..data.mat_gltf_textures.len() {
-        let key = data.mat_gltf_textures[m]
+/// Slot of GPU texture `id` in the model pool: reuses the slot where it is
+/// already mapped, otherwise appends it. A ninth distinct texture is refused
+/// explicitly (TooManyModelTextures), never truncated.
+priv fn bind_pool_slot(mut pool: Vec<u64>, id: u64) -> u32 fails { sang.assets.gltf.GlbError } {
+    for s in 0..pool.len() {
+        if pool[s] == id { return s.to_u32() }
+    }
+    if pool.len() >= GPU_TEX_MAX_SLOTS {
+        fail .TooManyModelTextures { count: pool.len() + 1u64, max: GPU_TEX_MAX_SLOTS }
+    }
+    pool.push(id)
+    (pool.len() - 1u64).to_u32()
+}
+
+/// Slots of one kind of per-material map (keys: glTF index + 1, 0 = none;
+/// a list shorter than `count` counts as none), in the shared pool.
+priv fn bind_map_slots(keys: [u64], count: u64, tex_ids: [u64], mut pool: Vec<u64>) -> Vec<u32> fails { sang.assets.gltf.GlbError } {
+    let slots: Vec<u32> = Vec.with_capacity<u32>(count)
+    for m in 0..count {
+        let key = if m < keys.len() { keys[m] } else { 0u64 }
         if key == 0u64 {
-            mat_slots.push(GPU_TEX_SLOT_NONE)
+            slots.push(GPU_TEX_SLOT_NONE)
             continue
         }
         let g = key - 1u64
         if g >= tex_ids.len() { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
         let id = tex_ids[g]
         if id == 0u64 { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
-        // Reuses the slot if this texture is already mapped there.
-        let slot = 0u64
-        let found = for s in 0..slot_textures.len() {
-            if slot_textures[s] == id {
-                slot = s
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
-                fail .TooManyModelTextures { count: slot_textures.len() + 1u64, max: GPU_TEX_MAX_SLOTS }
-            }
-            slot = slot_textures.len()
-            slot_textures.push(id)
-        }
-        mat_slots.push(slot.to_u32())
+        slots.push(bind_pool_slot(mut pool, id)?)
     }
-    // 2c: normal maps share the same slot pool and dedup policy as the base
-    // color — a material without normalTexture gets GPU_TEX_SLOT_NONE (no
-    // sampling, pixel-identical path).
-    let mat_normal_slots: Vec<u32> = Vec.with_capacity<u32>(data.mat_gltf_textures.len())
-    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(data.mat_gltf_textures.len())
-    for m in 0..data.mat_gltf_textures.len() {
-        let nkey = if m < data.mat_gltf_normal_textures.len() { data.mat_gltf_normal_textures[m] } else { 0u64 }
-        if nkey == 0u64 {
-            mat_normal_slots.push(GPU_TEX_SLOT_NONE)
-            mat_normal_scales.push(if m < data.mat_normal_scales.len() { data.mat_normal_scales[m] } else { 1.0f32 })
-            continue
-        }
-        let g = nkey - 1u64
-        if g >= tex_ids.len() { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
-        let id = tex_ids[g]
-        if id == 0u64 { fail .IndexOutOfRange { index: g, len: tex_ids.len() } }
-        let slot = 0u64
-        let found = for s in 0..slot_textures.len() {
-            if slot_textures[s] == id {
-                slot = s
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            if slot_textures.len() >= GPU_TEX_MAX_SLOTS {
-                fail .TooManyModelTextures { count: slot_textures.len() + 1u64, max: GPU_TEX_MAX_SLOTS }
-            }
-            slot = slot_textures.len()
-            slot_textures.push(id)
-        }
-        mat_normal_slots.push(slot.to_u32())
+    slots
+}
+
+/// R6/2c/extra maps: associates GPU textures to the model slots (PURE,
+/// testable without GPU). `tex_ids[i]` = GPU id of the glTF texture of index i
+/// (0 = invalid — an error if referenced). Every map kind shares one pool of
+/// GPU_TEX_MAX_SLOTS slots, in this order: base color, normal, metallicRoughness,
+/// occlusion, emissive; a material that does not reference a kind gets
+/// GPU_TEX_SLOT_NONE for it (no sampling, bit-identical path). A texture
+/// shared by two kinds (ORM packing) takes one slot. Scales and strengths keep
+/// the builder values (1.0 past the builder lists).
+pub fn gpu_model_bind_textures(move data: GpuModelData, tex_ids: [u64]) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    let count = data.mat_gltf_textures.len()
+    let pool: Vec<u64> = Vec.with_capacity<u64>(GPU_TEX_MAX_SLOTS)
+    let mat_slots = bind_map_slots(data.mat_gltf_textures.view_of(), count, tex_ids, mut pool)?
+    let mat_normal_slots = bind_map_slots(data.mat_gltf_normal_textures.view_of(), count, tex_ids, mut pool)?
+    let mr_slots = bind_map_slots(data.mat_gltf_metallic_roughness_textures.view_of(), count, tex_ids, mut pool)?
+    let occ_slots = bind_map_slots(data.mat_gltf_occlusion_textures.view_of(), count, tex_ids, mut pool)?
+    let emis_slots = bind_map_slots(data.mat_gltf_emissive_textures.view_of(), count, tex_ids, mut pool)?
+    let mat_normal_scales: Vec<f32> = Vec.with_capacity<f32>(count)
+    let mat_strengths: Vec<f32> = Vec.with_capacity<f32>(count)
+    for m in 0..count {
         mat_normal_scales.push(if m < data.mat_normal_scales.len() { data.mat_normal_scales[m] } else { 1.0f32 })
+        mat_strengths.push(if m < data.mat_occlusion_strengths.len() { data.mat_occlusion_strengths[m] } else { 1.0f32 })
     }
     data.mat_slots = mat_slots
     data.mat_normal_slots = mat_normal_slots
     data.mat_normal_scales = mat_normal_scales
-    data.slot_textures = slot_textures
+    data.mat_metallic_roughness_slots = mr_slots
+    data.mat_occlusion_slots = occ_slots
+    data.mat_emissive_slots = emis_slots
+    data.mat_occlusion_strengths = mat_strengths
+    data.slot_textures = pool
     data
 }
 
@@ -650,6 +688,13 @@ pub fn gpu_model_build_static(scene: sang.assets.gltf.GlbStaticScene) -> GpuMode
                 normal_texture: prim.material.normal_texture,
                 normal_texcoord: prim.material.normal_texcoord,
                 normal_scale: prim.material.normal_scale,
+                metallic_roughness_texture: prim.material.metallic_roughness_texture,
+                metallic_roughness_texcoord: prim.material.metallic_roughness_texcoord,
+                occlusion_texture: prim.material.occlusion_texture,
+                occlusion_texcoord: prim.material.occlusion_texcoord,
+                occlusion_strength: prim.material.occlusion_strength,
+                emissive_texture: prim.material.emissive_texture,
+                emissive_texcoord: prim.material.emissive_texcoord,
             })
             mat_gltf_textures.push(gltf_texture_key(prim.material))
             mat_gltf_normal_textures.push(gltf_normal_texture_key(prim.material))
@@ -688,6 +733,7 @@ pub fn gpu_model_build_static(scene: sang.assets.gltf.GlbStaticScene) -> GpuMode
     data.tangents = model_tangents
     data.mat_gltf_normal_textures = mat_gltf_normal_textures
     data.mat_normal_scales = mat_normal_scales
+    fill_extra_maps(mut data, mat_glb.view_of())
     data
 }
 
@@ -954,9 +1000,9 @@ pub fn gpu_debug_read_tangent(model_id: u64, i: u64) -> Vec<u64> needs { sang.co
     out
 }
 
-/// Reads back the per-material normal params of a model (4 u32 per material:
-/// slot, scale bits, 0, 0) — proves the 2c storage without GPU. Empty vec
-/// when the model samples no normal map.
+/// Reads back the per-material texture params of a model (8 u32 per material:
+/// normal row then extra-map row) — proves the storage without GPU. Empty vec
+/// when the model samples no map.
 pub fn gpu_debug_read_normal_params(model_id: u64) -> Vec<u64> needs { sang.core.render_api.GpuHost } {
     let .Some(m) = gpu_model_of(model_id) else { return [] }
     let words = gpu_read_all_u32(m.a_normals)

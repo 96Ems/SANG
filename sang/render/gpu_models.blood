@@ -78,6 +78,8 @@ priv fn model_valid(data: GpuModelData, rigid: bool) -> bool {
     if rigid != (data.joint_count == 0) { return false }
     if data.tangents.len() != 0u64 && data.tangents.len() != vertices { return false }
     if data.mat_normal_slots.len() != 0u64 && (data.mat_normal_slots.len() != materials || data.mat_normal_scales.len() != materials) { return false }
+    let extra = [data.mat_metallic_roughness_slots.len(), data.mat_occlusion_slots.len(), data.mat_emissive_slots.len(), data.mat_occlusion_strengths.len()]
+    for n in extra { if n != 0u64 && n != materials { return false } }
     for i in data.indices { if i.to_u64() >= vertices { return false } }
     for v in data.vertices {
         let j = v.joints
@@ -87,6 +89,41 @@ priv fn model_valid(data: GpuModelData, rigid: bool) -> bool {
         }
     }
     true
+}
+
+/// Words per material in the per-material table (a_normals): two vec4 read by
+/// the shader. Word 0 normal slot, 1 normal scale bits, 2-3 unused; word 4
+/// metallicRoughness slot, 5 occlusion slot, 6 emissive slot, 7 occlusion
+/// strength bits.
+pub const GPU_MATERIAL_WORDS: u64 = 8u64
+
+/// Word `wi` of material `mi` of the per-material table (pure). A kind absent
+/// from the model reads GPU_TEX_SLOT_NONE (strength 1.0): nothing is sampled.
+pub fn gpu_material_word(data: GpuModelData, mi: u64, wi: u64) -> u32 {
+    if wi == 0u64 { return slot_at(data.mat_normal_slots.view_of(), mi) }
+    if wi == 1u64 { return std.f32.to_bits(if data.mat_normal_scales.len() == 0u64 { 1.0f32 } else { data.mat_normal_scales[mi] }) }
+    if wi == 2u64 || wi == 3u64 { return 0u32 }
+    if wi == 4u64 { return slot_at(data.mat_metallic_roughness_slots.view_of(), mi) }
+    if wi == 5u64 { return slot_at(data.mat_occlusion_slots.view_of(), mi) }
+    if wi == 6u64 { return slot_at(data.mat_emissive_slots.view_of(), mi) }
+    std.f32.to_bits(if data.mat_occlusion_strengths.len() == 0u64 { 1.0f32 } else { data.mat_occlusion_strengths[mi] })
+}
+
+priv fn slot_at(slots: [u32], mi: u64) -> u32 {
+    if slots.len() == 0u64 { GPU_TEX_SLOT_NONE } else { slots[mi] }
+}
+
+/// True when some material of the model samples an extra or normal map: only
+/// then the per-material table is stored (zero cost otherwise).
+pub fn gpu_model_has_maps(data: GpuModelData) -> bool {
+    if any_slot(data.mat_normal_slots.view_of()) || any_slot(data.mat_metallic_roughness_slots.view_of()) { return true }
+    any_slot(data.mat_occlusion_slots.view_of()) || any_slot(data.mat_emissive_slots.view_of())
+}
+
+/// True when one of the slots is an occlusion map (not GPU_TEX_SLOT_NONE).
+priv fn any_slot(slots: [u32]) -> bool {
+    for s in slots { if s != GPU_TEX_SLOT_NONE { return true } }
+    false
 }
 
 /// Stores a model and returns its id, 0 on error.
@@ -134,20 +171,15 @@ fn gpu_model_add(data: GpuModelData, rigid: bool) -> u64 needs { sang.core.rende
     }
     let tangents_stored = data.tangents.len() == 0u64
         || sang.core.render_api.GpuHost.set_vec4(m.a_tangents, std.mem.size_of<math.Vec4>(), data.tangents.view_of()) == 1
-    // 2c: per-material normal params (slot, scale bits), stored only when at
-    // least one material samples a normal map (zero cost otherwise).
-    let normal_words: Vec<u32> = Vec.with_capacity<u32>(data.materials.len() * 4u64)
-    let any_normal = false
+    // Per-material texture params, 8 words each (two vec4 read by the shader):
+    // [normal slot, normal scale bits, 0, 0] then [metallicRoughness slot,
+    // occlusion slot, emissive slot, occlusion strength bits]. Stored only when
+    // a material samples an extra map (zero cost otherwise).
+    let normal_words: Vec<u32> = Vec.with_capacity<u32>(data.materials.len() * GPU_MATERIAL_WORDS)
     for mi in 0..data.materials.len() {
-        let slot = if data.mat_normal_slots.len() == 0u64 { GPU_TEX_SLOT_NONE } else { data.mat_normal_slots[mi] }
-        if slot != GPU_TEX_SLOT_NONE { any_normal = true }
-        let scale = if data.mat_normal_scales.len() == 0u64 { 1.0f32 } else { data.mat_normal_scales[mi] }
-        normal_words.push(slot)
-        normal_words.push(std.f32.to_bits(scale))
-        normal_words.push(0u32)
-        normal_words.push(0u32)
+        for wi in 0..GPU_MATERIAL_WORDS { normal_words.push(gpu_material_word(data, mi, wi)) }
     }
-    let normals_stored = !any_normal || sang.core.render_api.GpuHost.set_u32(m.a_normals, 4, normal_words.view_of()) == 1
+    let normals_stored = !gpu_model_has_maps(data) || sang.core.render_api.GpuHost.set_u32(m.a_normals, 4, normal_words.view_of()) == 1
     let stored = sang.core.render_api.GpuHost.set_skin_vertices(m.a_vertices, std.mem.size_of<sang.core.render_api.GpuSkinVertex>(), data.vertices.view_of()) == 1
         && sang.core.render_api.GpuHost.set_u32(m.a_indices, 4, data.indices.view_of()) == 1
         && sang.core.render_api.GpuHost.set_model_materials(m.a_materials, std.mem.size_of<sang.core.render_api.GpuModelMaterial>(), data.materials.view_of()) == 1
