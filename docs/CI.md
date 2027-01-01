@@ -47,7 +47,7 @@ The bench tag is skipped by every plan. The timing bounds in sang_physics/bench_
 
 collision-bench is deliberately different: sang/collision/collision_bench_tests.blood runs in contracts/gate on Linux and Windows. Its frozen XZ and 3D checksums are functional checks; its timing numbers are not portable performance evidence. Other plans skip collision-bench.
 
-software-render builds Street and requires a headless capture before running its test plan. Street exit 2 (headless window refused) or 3 (GPU attach refused) fails the job, so an absent adapter cannot be reported as a successful GPU test. Tests that still contain intentional early-return paths are not independent evidence without this preflight. Software-driver compatibility and any incompatible test are recorded from the actual lavapipe and WARP runs, not inferred from a green total.
+software-render builds Street and requires a headless capture before running its test plan. Street exit 2 (headless window refused) or 3 (GPU attach refused) fails the job, so an absent adapter cannot be reported as a successful GPU test. Twenty host/Street tests that could return before their first assertion now assert window opening, GPU attachment, readiness or readback; a static scan of these sources found no silent return before a first assertion. Later Option paths that already follow an assertion are unchanged. Compatibility is recorded from actual lavapipe and WARP runs, not inferred from a green total or static inspection; any incompatible test needs an observed failure and cause before it is excluded.
 
 ## Table
 
