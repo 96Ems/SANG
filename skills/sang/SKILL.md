@@ -373,7 +373,7 @@ let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 - Uniforms: `gpu_set_view_proj(math.Mat4)`, `gpu_set_eye`, `gpu_set_light_dir`,
   `gpu_set_clear_color(r,g,b,a)` (linear), `gpu_set_ambient`.
 - `gpu_frame_stats()`: counters; `gpu_last_error()`: error code.
-- Windows: `gpu_attach` refuses with `GPU_ERR_NO_DXC` when `dxcompiler.dll`/`dxil.dll` are not loadable (without them D3D12 falls back to FXC and renders incomplete frames while reporting success); put the DXC redist next to the executable or on PATH.
+- Windows: `gpu_attach` refuses with `GPU_ERR_NO_DXC` when `dxcompiler.dll`/`dxil.dll` are not loadable (without them D3D12 falls back to FXC and renders incomplete frames while reporting success); put the DXC redist next to the executable or on PATH (https://github.com/microsoft/DirectXShaderCompiler/releases).
 - On this path the root background must be **transparent** (otherwise it
   covers the 3D); the HUD composites above normally.
 
