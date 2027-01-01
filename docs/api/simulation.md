@@ -430,6 +430,9 @@ pub struct ProcTubeConfig {
 @derive(Copy, Eq)
 pub enum ProcTubeError { NonFiniteRadius, BadRadius, BadRings, BadSides, EmptySpline }
 
+pub const PROC_TUBE_MAX_RINGS: u64 = 4096u64  // ring segments along the tube
+pub const PROC_TUBE_MAX_SIDES: u64 = 64u64    // vertices around the circumference
+pub fn proc_tube_error_message(err: ProcTubeError) -> str
 pub fn proc_tube_validate(cfg: ProcTubeConfig, sp: ProcSpline) -> () fails { ProcTubeError }
 pub fn proc_tube_vertex_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64
 pub fn proc_tube_triangle_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64
