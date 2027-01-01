@@ -41,6 +41,7 @@ KNOWN_FAILURES = ROOT / "scripts" / "ci-known-failures.tsv"
 # 97/97 passed. Keep this allowlist explicit so a new ambiguous file fails closed
 # instead of being silently dropped from CI.
 UI_PORTABLE_FILES = frozenset({
+    "vendor/ui/canvas_dropped_tests.blood",
     "vendor/ui/choice_tests.blood",
     "vendor/ui/hover_query_tests.blood",
     "vendor/ui/interaction_tests.blood",
