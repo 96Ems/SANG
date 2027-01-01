@@ -1,0 +1,103 @@
+namespace sang.host_tests
+
+// GPU regression for deferred resource uploads. Each shot loads through
+// resource_load_sync, submits and presents a real frame, captures it, frees
+// the model and its textures, then presents an empty frame to retire scopes.
+// Warm-ups initialize shared pipelines; the baseline is measured afterwards.
+
+struct PbrReuseShot {
+    image: Vec<u8>
+    model_slot: u64
+    texture_slots: Vec<u64>
+    live_during: u64
+}
+
+fn pbr_reuse_shot(path: str, id: u64, mut sh: ui.Window, vp: math.Mat4, eye: math.Vec3) -> Option<PbrReuseShot> needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+    let load = sang.render.resource_load_sync(path, id)
+    if load.err != sang.render.RES_ERR_NONE { return .None }
+    let model_slot = load.model_id & 0xFFFFu64
+    let texture_slots: Vec<u64> = []
+    for t in load.tex_ids {
+        if t != 0u64 { texture_slots.push(t & 0xFFFFu64) }
+    }
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_set_light_dir(math.Vec3.new(0.35f32, 0.85f32, 0.4f32).normalize_or_zero())
+    sang.render.gpu_set_clear_color(0.52f32, 0.57f32, 0.64f32, 1.0f32)
+    sang.render.gpu_set_ambient(0.45f32)
+    if load.palette.len() == 0u64 {
+        let _ = sang.render.gpu_submit_static_instance(load.model_id, math.Mat4.IDENTITY, white)
+    } else {
+        let _ = sang.render.gpu_submit_instance(load.model_id, math.Mat4.IDENTITY, white, load.palette.view_of())
+    }
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let captured = sang.render.gpu_offscreen_capture(65u64, 65u64)
+    let live_during = sang.core.render_api.GpuHost.live_bytes()
+    let image = match move captured {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    assert sang.render.gpu_free_model(load.model_id)
+    for t in load.tex_ids {
+        if t != 0u64 { assert sang.render.gpu_free_texture(t) }
+    }
+    sang.render.gpu_begin_frame()
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    .Some(PbrReuseShot { image: image, model_slot: model_slot, texture_slots: texture_slots, live_during: live_during })
+}
+
+test "resource: freeing textured models reuses slots, preserves the fresh image and returns live bytes" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        let sh = ui.Window.open(65.0f32, 65.0f32, "resource-reuse", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.render.gpu_set_textures_enabled(true)
+        let eye = math.Vec3.new(0.0f32, 6.0f32, -14.0f32)
+        let cam = sang.render.ortho_camera(eye, math.Vec3.ZERO, math.Vec3.Y, 8.0f32, 0.5f32, 100.0f32)
+        let vp = sang.render.ortho_view_projection(cam, 65.0f32, 65.0f32)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let warm0 = pbr_reuse_shot("assets/models/goblin.glb", 1u64, mut sh, vp, eye)
+        assert warm0 is .Some
+        let warm1 = pbr_reuse_shot("assets/models/giant.glb", 2u64, mut sh, vp, eye)
+        assert warm1 is .Some
+        let baseline = sang.core.render_api.GpuHost.live_bytes()
+        assert baseline > 0u64
+        let first = match move pbr_reuse_shot("assets/models/goblin.glb", 3u64, mut sh, vp, eye) {
+            .Some(v) => v,
+            .None => { assert false },
+        }
+        assert sang.core.render_api.GpuHost.live_bytes() == baseline
+        assert first.live_during > baseline
+        assert first.image.len() == 16900u64
+        assert first.texture_slots.len() > 0u64
+        let reused = match move pbr_reuse_shot("assets/models/giant.glb", 4u64, mut sh, vp, eye) {
+            .Some(v) => v,
+            .None => { assert false },
+        }
+        assert sang.core.render_api.GpuHost.live_bytes() == baseline
+        assert reused.live_during > baseline
+        assert first.model_slot == reused.model_slot
+        assert first.texture_slots.len() == reused.texture_slots.len()
+        for i in 0..first.texture_slots.len() { assert first.texture_slots[i] == reused.texture_slots[i] }
+        let fresh = match move pbr_reuse_shot("assets/models/giant.glb", 5u64, mut sh, vp, eye) {
+            .Some(v) => v,
+            .None => { assert false },
+        }
+        assert sang.core.render_api.GpuHost.live_bytes() == baseline
+        assert fresh.live_during > baseline
+        assert reused.image.len() == fresh.image.len()
+        for i in 0..reused.image.len() { assert reused.image[i] == fresh.image[i] }
+        let different = false
+        for i in 0..first.image.len() { if first.image[i] != reused.image[i] { different = true } }
+        assert different
+        sang.render.gpu_reset()
+    }
+}
