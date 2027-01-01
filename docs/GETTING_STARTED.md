@@ -7,7 +7,10 @@ simulation, clock, camera and rendering packages.
 
 - **Blood** 0.0.30 — see [blood-lang.org](https://blood-lang.org)
 - **Clang** 19 or later (C23, `#embed`) for FFI C sources
-- **Vulkan** driver and **wgpu-native** 29.0.1.1
+- **Vulkan** driver and **wgpu-native** 29.0.1.1 — the runtime library
+  (`libwgpu_native.so` / `wgpu_native.dll`) must sit next to the executables that
+  link the GPU host (`sang`, `sang-mcp`, the viewer) or on the loader path; on
+  Windows ship `dxcompiler.dll` and `dxil.dll` too (D3D12 shader compilation).
 - **ALSA** development files
 - **libvorbis** development files
 

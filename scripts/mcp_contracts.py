@@ -20,6 +20,9 @@ Drives the real binaries over newline-delimited JSON-RPC on stdio:
    and error) must validate with no undeclared property, and permanent negative
    cases must keep failing.
 
+5. Clean stderr: a run may carry only the wgpu no-adapter report, and only
+   when a preview of the same session answered "unavailable"; any other line fails.
+
 Standard library only. Scratch files go under --work (default out/mcp-contracts).
 """
 import argparse
@@ -158,6 +161,26 @@ def validate(value, schema, where="$", strict=False):
 
 # ---------------------------------------------------------------- stdio client
 
+# wgpu-native prints an adapter failure report on stderr when no graphics adapter
+# can be created (headless CI runners): a first line
+# "ui wgpu: no adapter (<status>): <message>" (Windows: "ui wgpu win: ..."), then an
+# empty line, "Caused by:" and indented cause lines. This report is the only stderr
+# a clean run may carry, and only when a preview of the same session answered
+# "unavailable" (the reason is already in the tool response).
+WGPU_NO_ADAPTER_LINE = re.compile(r"^ui wgpu( win)?: no adapter \(\d+\):")
+
+
+def is_wgpu_no_adapter_report(err):
+    """True only when stderr is exactly one wgpu no-adapter report, nothing else."""
+    lines = err.splitlines()
+    if not lines or not WGPU_NO_ADAPTER_LINE.match(lines[0]):
+        return False
+    for line in lines[1:]:
+        if line and line != "Caused by:" and line[0] not in " \t":
+            return False
+    return True
+
+
 class McpClient:
     def __init__(self, exe, root, cwd):
         self.proc = subprocess.Popen([str(exe), "--root", str(root)], cwd=str(cwd), env=_env(),
@@ -165,6 +188,9 @@ class McpClient:
                                      stderr=subprocess.PIPE)
         self.next_id = 1
         self.modern = False
+        # Set when a preview of this session answered "unavailable": only then may
+        # the wgpu no-adapter report on stderr be tolerated at close().
+        self.saw_unavailable_preview = False
         # A reader thread keeps the timeout portable: select() does not poll pipes on Windows.
         self.lines = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
@@ -225,6 +251,9 @@ class McpClient:
         if "result" in env:
             data, _ = tool_result(env, name)
             SAMPLES.append((name, data))
+            preview = data.get("preview") if isinstance(data, dict) else None
+            if isinstance(preview, dict) and preview.get("status") == "unavailable":
+                self.saw_unavailable_preview = True
         return env
 
     def close(self):
@@ -232,7 +261,11 @@ class McpClient:
         code = self.proc.wait(timeout=REQUEST_TIMEOUT)
         err = self._stderr()
         check(code == 0, "sang-mcp exited with %d on clean EOF: %s" % (code, err))
-        check(err == "", "sang-mcp wrote to stderr during a clean run: %s" % err)
+        if err:
+            # Tolerate only the wgpu no-adapter report, and only when a preview of
+            # this same session answered "unavailable"; any other line still fails.
+            tolerated = self.saw_unavailable_preview and is_wgpu_no_adapter_report(err)
+            check(tolerated, "sang-mcp wrote to stderr during a clean run: %s" % err)
 
     def _stderr(self):
         try:
@@ -578,6 +611,137 @@ def first_instance_id(street_text):
     return found.group(1)
 
 
+def first_light_id(street_text):
+    for line in street_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "light":
+            return parts[1]
+    check(False, "examples/street has no light block to change")
+
+
+def run_propose_preview(sang, sang_mcp, work, mode):
+    """Opt-in scene.propose preview: images, numbers and guarantees over stdio."""
+    print("propose preview: opt-in render comparison through scene.propose")
+    export_dir = work / "street-preview"
+    out = subprocess.run([str(sang), "scene", "export", "examples/street/street.scene",
+                          str(export_dir), "--json"], cwd=str(REPO), capture_output=True, text=True,
+                         env=_env())
+    check(out.returncode == 0, "preview export failed (%d): %s %s" % (out.returncode, out.stdout, out.stderr))
+    scene = export_dir / "scene.scene"
+    street_text = scene.read_bytes().decode("utf-8")
+    before = tree_digest(export_dir)
+    block = first_instance_id(street_text)
+    light = first_light_id(street_text)
+    ops = [{"op": "move", "id": block, "dx": 0.5, "dy": 0.0, "dz": 0.0},
+           {"op": "set", "id": light, "key": "intensity", "value": "7.5"}]
+    size = {"width": RENDER_SIZE[0], "height": RENDER_SIZE[1]}
+
+    client = McpClient(sang_mcp, export_dir, REPO)
+    client.initialize_legacy()
+    base = tool_ok(client.call("scene.read", {"path": "scene.scene"}), "scene.read")["base_hash"]
+
+    plain = tool_ok(client.call("scene.propose", {"path": "scene.scene", "base_hash": base, "operations": ops}),
+                    "scene.propose without preview")
+    check("preview" not in plain, "propose without the argument carries a preview field")
+    pid = plain["proposal_id"]
+
+    pd = tool_ok(client.call("scene.propose", {"path": "scene.scene", "base_hash": base, "operations": ops,
+                                               "preview": size}), "scene.propose with preview")
+    check(pd["proposal_id"] == pid, "the preview changed the proposal id")
+    check(tree_digest(export_dir) == before, "propose preview wrote into the export directory")
+    pv = pd.get("preview")
+    check(pv is not None, "the preview argument produced no preview report")
+    status = pv["status"]
+    if status == "unavailable":
+        check(mode != "require", "propose preview required but no usable GPU: %s" % pv.get("reason"))
+        print("  propose preview: NOT RUN (no usable GPU: %s)" % pv.get("reason"))
+        client.close()
+        return "NOT RUN"
+    check(status == "ok", "propose preview failed: %s" % pv.get("reason"))
+    check(pv["width"] == RENDER_SIZE[0] and pv["height"] == RENDER_SIZE[1], "preview size mismatch")
+    cams = pv["cameras"]
+    check(len(cams) >= 1, "propose preview rendered no camera")
+    for cam in cams:
+        for key in ("before_png", "after_png", "diff_png"):
+            check_png(Path(cam[key]), pv["width"], pv["height"])
+        check(cam["total_pixels"] == pv["width"] * pv["height"], "total_pixels mismatch")
+        check(0 <= cam["changed_pixels"] <= cam["total_pixels"], "changed_pixels out of range")
+        check(0.0 <= cam["changed_ratio"] <= 1.0, "changed_ratio out of range")
+    main_cam = cams[0]
+    check(main_cam["changed_pixels"] > 0, "move + light change rendered identically")
+    check("bbox" in main_cam, "changed pixels without a bounding box")
+    budgets = pv["budgets"]
+    check(budgets["instances"]["status"] == "measured", "instances budget is not measured")
+    check(budgets["instances"]["after"] == budgets["instances"]["before"], "move + light changed the instance count")
+    check(budgets["lights"]["status"] == "measured", "lights budget is not measured")
+    check(budgets["lights"]["after"] == budgets["lights"]["before"], "intensity change altered the light count")
+    kinds = set((t["change"], t["kind"]) for t in pv["touched"])
+    check(("modified", "instance") in kinds and ("modified", "light") in kinds,
+          "touched blocks miss the move or the light: %s" % sorted(kinds))
+    after_png = Path(main_cam["after_png"])
+    print("  propose preview ok: %d camera(s), %d/%d pixels changed on %s" % (
+        len(cams), main_cam["changed_pixels"], main_cam["total_pixels"], main_cam["id"]))
+
+    note_ops = [{"op": "add", "kind": "note", "id": "preview_note",
+                 "props": {"text": '"preview note"', "target": block}}]
+    np = tool_ok(client.call("scene.propose", {"path": "scene.scene", "base_hash": base, "operations": note_ops,
+                                               "preview": size}), "scene.propose note preview")
+    npv = np["preview"]
+    check(npv["status"] == "ok", "note preview did not render: %s" % npv.get("reason"))
+    check(npv["cameras"][0]["changed_pixels"] == 0, "a note changed pixels: %s" % npv["cameras"][0])
+    check("bbox" not in npv["cameras"][0], "an empty diff carries a bounding box")
+
+    bad = tool_ok(client.call("scene.propose", {"path": "scene.scene", "base_hash": base, "operations": ops,
+                                                "preview": {"cameras": ["no_such_camera"]}}),
+                  "scene.propose unknown camera")
+    check(bad["proposal_id"] == pid, "unknown camera changed the proposal id")
+    check(bad["preview"]["status"] == "failed" and "no_such_camera" in bad["preview"]["reason"],
+          "unknown camera is not a failed preview: %s" % bad["preview"])
+
+    tool_err(client.call("scene.propose", {"path": "scene.scene", "base_hash": base, "operations": ops,
+                                           "preview": {"width": 10}}), "preview width below minimum", "invalid_preview")
+    tool_err(client.call("scene.propose", {"path": "scene.scene", "base_hash": base, "operations": ops,
+                                           "preview": {"cameras": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]}}),
+             "too many preview cameras", "invalid_preview")
+    check(tree_digest(export_dir) == before, "preview edge cases wrote into the export directory")
+
+    import threading
+    other = McpClient(sang_mcp, export_dir, REPO)
+    other.initialize_legacy()
+    other_ops = [{"op": "move", "id": block, "dx": -0.5, "dy": 0.0, "dz": 0.0}]
+    results = {}
+
+    def _propose(name, cli, operations):
+        results[name] = cli.call("scene.propose", {"path": "scene.scene", "base_hash": base,
+                                                   "operations": operations, "preview": size})
+
+    threads = [threading.Thread(target=_propose, args=("a", client, ops)),
+               threading.Thread(target=_propose, args=("b", other, other_ops))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    pa = tool_ok(results["a"], "concurrent preview a")
+    pb = tool_ok(results["b"], "concurrent preview b")
+    check(pa["preview"]["status"] == "ok" and pb["preview"]["status"] == "ok",
+          "concurrent previews failed: %s / %s" % (pa["preview"].get("reason"), pb["preview"].get("reason")))
+    check(pa["preview"]["directory"] != pb["preview"]["directory"], "concurrent previews share a directory")
+    other.close()
+    print("  propose preview: two concurrent clients, distinct directories")
+
+    ad = tool_ok(client.call("scene.apply", {"path": "scene.scene", "proposal_id": pid, "base_hash": base,
+                                             "operations": ops, "confirm": True}), "scene.apply after preview")
+    check(ad["written"] is True, "apply after preview did not write")
+    final_png = work / "street-preview" / "final.png"
+    ok, data, reason = render(sang, scene, final_png)
+    check(ok, "final render after apply failed: %s" % reason)
+    check(sha256_file(final_png) == sha256_file(after_png),
+          "final render differs from the preview after image")
+    client.close()
+    print("  propose preview: apply + final render matches the after image")
+    return "ok"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--sang", required=True, help="built sang CLI (sang_cli.main)")
@@ -603,10 +767,11 @@ def main():
     tools_legacy, preview = run_first_run(sang_exe, mcp_exe, export_dir, first_instance_id(street),
                                           work, args.render)
     tools_json = run_modern_probe(mcp_exe, export_dir)
+    propose_preview = run_propose_preview(sang_exe, mcp_exe, work, args.render)
     corpus = run_broken_corpus(mcp_exe, work)
     run_confinement_control(mcp_exe, corpus)
     run_contract(tools_json, tools_legacy, args.update_snapshot)
-    print("mcp_contracts: all checks passed; preview: %s" % preview)
+    print("mcp_contracts: all checks passed; preview: %s; propose preview: %s" % (preview, propose_preview))
     return 0
 
 

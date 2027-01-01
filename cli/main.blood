@@ -188,6 +188,10 @@ const HELP_SCENE: str = r#"sang scene — scene commands
       Copy scene + used models + licenses into a standalone folder.
   scene render <scene> --out <png> [--camera <id>] [--width <px>] [--height <px>] [--json]
       Headless PNG via SANG GPU pass.
+  scene preview <scene> <ops...> [--camera <id>] [--width <px>] [--height <px>] [--out-dir <dir>] [--json]
+      Render the base and an isolated candidate copy (edit ops applied in memory)
+      through each camera and compare: before/after/diff PNGs, changed pixels,
+      touched blocks, diagnostics and budgets. The scene file is never written.
 "#;
 
 const HELP_CINE: str = r#"sang cine — deterministic cinematic scenes (format 2)
@@ -414,7 +418,7 @@ fn dispatch_scene(tokens: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sy
         if scene_path.is_empty() || out_dir.is_empty() { return cmd_usage_error("scene.export", json, "export expects a scene path and an output directory", "usage: sang scene export <scene> <out-dir>") }
         return cmd_scene_export(scene_path, out_dir, force, json)
     }
-    cmd_usage_error("scene", json, "unknown scene command '${sub}'", "use list, check, edit, notes, note, expand, export, render or help; see 'sang help scene'")
+    cmd_usage_error("scene", json, "unknown scene command '${sub}'", "use list, check, edit, notes, note, expand, export, render, preview or help; see 'sang help scene'")
 }
 
 struct RenderReq {
@@ -484,6 +488,95 @@ fn parse_render_args(tokens: Vec<str>, json: bool) -> RenderReq needs { std.sys.
     r.cam = move cam
     r.width = width
     r.height = height
+    r
+}
+struct PreviewReq {
+    ok: bool
+    code: u8
+    scene_path: str
+    op_tokens: Vec<str>
+    cameras: Vec<str>
+    width: u64
+    height: u64
+    out_dir: str
+}
+
+fn parse_preview_args(tokens: Vec<str>, json: bool) -> PreviewReq needs { std.sys.Fs, std.sys.Stdio } {
+    let r = PreviewReq { ok: false, code: 4u8, scene_path: "", op_tokens: [], cameras: [], width: sang.scene.preview.PREVIEW_DEFAULT_WIDTH, height: sang.scene.preview.PREVIEW_DEFAULT_HEIGHT, out_dir: "" }
+    let scene_path = ""
+    let op_tokens: Vec<str> = []
+    let cameras: Vec<str> = []
+    let width = sang.scene.preview.PREVIEW_DEFAULT_WIDTH
+    let height = sang.scene.preview.PREVIEW_DEFAULT_HEIGHT
+    let out_dir = ""
+    let i = 1u64
+    while i < tokens.len() {
+        let a = tokens[i].clone()
+        if a == "--camera" {
+            let v = flag_value(tokens.view_of(), i, "--camera", json, "scene.preview")
+            match move v { .Ok(x) => { cameras.push(x); i += 2u64 }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--width" {
+            let v = flag_value(tokens.view_of(), i, "--width", json, "scene.preview")
+            match move v { .Ok(x) => {
+                let n = cli_parse_u64(x)
+                match n { .Some(nn) => { width = nn; i += 2u64 }, .None => { r.code = cmd_usage_error("scene.preview", json, "invalid --width value", "write an integer between 64 and 1280"); return r } }
+            }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--height" {
+            let v = flag_value(tokens.view_of(), i, "--height", json, "scene.preview")
+            match move v { .Ok(x) => {
+                let n = cli_parse_u64(x)
+                match n { .Some(nn) => { height = nn; i += 2u64 }, .None => { r.code = cmd_usage_error("scene.preview", json, "invalid --height value", "write an integer between 64 and 720"); return r } }
+            }, .Err(c) => { r.code = c; return r } }
+        } else if a == "--out-dir" {
+            let v = flag_value(tokens.view_of(), i, "--out-dir", json, "scene.preview")
+            match move v { .Ok(x) => { out_dir = x; i += 2u64 }, .Err(c) => { r.code = c; return r } }
+        } else if a.starts_with("--") && a != "--" {
+            r.code = cmd_usage_error("scene.preview", json, "unknown flag '${a}'", "see 'sang help scene'")
+            return r
+        } else {
+            if scene_path.is_empty() { scene_path = a } else { op_tokens.push(a) }
+            i += 1u64
+        }
+    }
+    if scene_path.is_empty() {
+        r.code = cmd_usage_error("scene.preview", json, "preview expects a scene path", "usage: sang scene preview <scene> <edit ops...> [--camera id] [--width 640] [--height 360] [--out-dir dir] [--json]")
+        return r
+    }
+    if op_tokens.len() == 0u64 {
+        r.code = cmd_usage_error("scene.preview", json, "preview expects at least one edit operation", "example: sang scene preview scene.scene move lamp 0 0 2 --json")
+        return r
+    }
+    if width < sang.scene.preview.PREVIEW_MIN_SIZE || width > sang.scene.preview.PREVIEW_MAX_WIDTH {
+        r.code = cmd_usage_error("scene.preview", json, "invalid --width value", "write an integer between 64 and 1280")
+        return r
+    }
+    if height < sang.scene.preview.PREVIEW_MIN_SIZE || height > sang.scene.preview.PREVIEW_MAX_HEIGHT {
+        r.code = cmd_usage_error("scene.preview", json, "invalid --height value", "write an integer between 64 and 720")
+        return r
+    }
+    if cameras.len() > sang.scene.preview.PREVIEW_MAX_CAMERAS {
+        r.code = cmd_usage_error("scene.preview", json, "too many --camera flags", "pass at most 8 cameras, or none to render all")
+        return r
+    }
+    let exists = std.sys.Fs.exists(scene_path.clone()) ?? false
+    if !exists {
+        if json {
+            cli_out(cli_error_json("scene.preview", 3u8, "not_found", scene_path.clone(), 1u64, 1u64, "scene file not found", "check the path"))
+            cli_out("\n")
+        } else {
+            cli_err("sang: scene file not found: ${scene_path} (fix: check the path)")
+        }
+        r.code = 3u8
+        return r
+    }
+    r.ok = true
+    r.code = 0u8
+    r.scene_path = move scene_path
+    r.op_tokens = move op_tokens
+    r.cameras = move cameras
+    r.width = width
+    r.height = height
+    r.out_dir = move out_dir
     r
 }
 
@@ -565,6 +658,13 @@ pub fn main() -> u8 {
                 if !req.ok { return req.code }
                 provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
                     return cmd_scene_render(req.scene_path, req.out_png, req.cam, req.width, req.height, g.json)
+                }
+            }
+            if rest.len() >= 1u64 && rest[0u64] == "preview" {
+                let req = parse_preview_args(rest, g.json)
+                if !req.ok { return req.code }
+                provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+                    return cmd_scene_preview(req.scene_path, req.op_tokens, req.cameras, req.width, req.height, req.out_dir, g.json)
                 }
             }
             return dispatch_scene(rest, g.json)
