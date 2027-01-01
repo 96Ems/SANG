@@ -155,9 +155,11 @@ Functions:
 - Static decor submission is prepared once at load: `scene_prepare_static(move
   plan, loaded)` takes ownership of the plan, resolves every instance model
   alias to its GPU id, precomputes the model matrices, stores the tints and
-  the shadow light data (caster index, light view-projection with its bounds,
-  bias params — all derived from the plan alone) in a `SceneStaticPrepared`
-  whose fields are private to this package. The plan is read through
+  a `SceneShadowPrepared` (caster index, light view-projection with its
+  bounds, bias params — all derived from the plan alone) in a
+  `SceneStaticPrepared` whose fields are private to this package.
+  `scene_shadow_caster(plan)` is the pure plan query behind it: the index of
+  the first directional light, the shadow caster. The plan is read through
   `scene_prepared_plan(prepared)` (a read-only view) and taken back to be
   modified with `scene_prepared_take_plan(prepared)`, which consumes the
   preparation; prepare again afterwards. `scene_submit_static(prepared,
