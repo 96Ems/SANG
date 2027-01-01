@@ -1118,6 +1118,15 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   side — resting contacts never wake them. `contact_events` emits Begin+End
   for impacts that begin and end within one step; `Begin` carries the
   impulse summed over the whole step.
+- Hinge joints (`joint.blood`): `World.add_hinge(HingeDef { a, b, anchor,
+  axis, limits: .Some(HingeLimits { min: 0.0f32, max: 1.2f32 }), motor:
+  .Some(HingeMotor { speed: 1.0f32, max_torque: 20.0f32 }) })?` returns a
+  `JointId`; `w.joint_angle(id)` gives the angle (zero at creation).
+- Traps: `remove_body` fails with `JointAttached` while a hinge references the
+  body (remove the hinge with `remove_joint` first). Contacts between the two
+  bodies are off unless `collide_connected: true`. Chain accuracy is bounded (see docs/api/physics3d.md):
+  3 sphere links 1.8 cm, 10 sphere links with a 10 kg tip 0.29 m. Use short light
+  chains only; check `joint_anchor_error`.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 
