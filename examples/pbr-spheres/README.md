@@ -11,5 +11,7 @@ dielectric, paint, emissive neon (`emissiveTexture`), an occluded metal
 `occlusionTexture`). Three textures: index 0 metallicRoughness, 1 occlusion,
 2 emissive.
 
-`ggx_furnace_reference.py` is the independent f64 reference of the GGX
-directional albedo checked by `sang.render` (`hdr_math_tests.blood`).
+`ggx_furnace_reference.py` is an f64 re-implementation of the same GGX formulas
+(D, Smith-Schlick G, quadrature) used by `sang.render` (`hdr_math_tests.blood`).
+It checks the arithmetic and the quadrature. It does not check the choice of G:
+the exact height-correlated Smith is printed for comparison only.

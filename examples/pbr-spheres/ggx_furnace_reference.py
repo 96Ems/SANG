@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent reference for the GGX furnace test (sang.render hdr_math).
+"""f64 re-implementation of the GGX furnace values (sang.render hdr_math).
 
 Directional albedo of the specular lobe with F = 1:
     E(nv, a) = integral over the hemisphere of D(n.h) G(n.v, n.l) / (4 n.v n.l) * n.l dw

@@ -132,9 +132,14 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
     maps only; occlusion, metallicRoughness and emissive are not applied there.
   - **Foliage.** Alpha MASK is not implemented, so foliage cards and cutouts
     from glTF are opaque.
-  - **GGX energy.** The engine's Smith-Schlick G (k = alpha/2) loses about 4 %
-    against exact height-correlated Smith at alpha 0.5 (0.661 against 0.688 at
-    normal incidence). Equal at alpha 1. Multi-scattering compensation is absent.
+  - **GGX energy.** The engine's Smith-Schlick G (k = alpha/2) loses energy
+    against exact height-correlated Smith. At alpha 0.5 the directional albedo
+    is 0.661 against 0.688 at normal incidence (about 4 % less) and 0.608
+    against 0.698 at 60 degrees (about 13 % less). Equal at alpha 1. Multi-scattering
+    compensation is absent.
+  - **Merged static geometry (R1, textured).** The merged pass samples only the
+    base colour map. Normal, metallicRoughness, occlusion and emissive maps are
+    not applied to merged static geometry; they apply to rigged and legacy models.
 
 Public names added by this increment:
 
