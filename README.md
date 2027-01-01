@@ -134,7 +134,7 @@ Blood `@export("sang_gpu_frame")` hook. Run tests per package, for example
 
 The V1 split extracts asset packages under `sang/assets/`:
 
-- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
+- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose, normal-map and PBR map (metallicRoughness, occlusion, emissive) metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
 - `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames, and the headless RGB PNG encoder `encode_png_rgb` (moved here in V1.7).
 - `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, dep `sang.core.platform_api`): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding and Ogg Vorbis streaming over the `OggHost` contract. The C decoder and its FFI block live in `sang.platform.audio` since V1.4.
 
@@ -286,7 +286,7 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: no joints yet, and convex shapes against triangle meshes
+Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
 have no contact handler — the step fails with an explicit `UnsupportedPair`
 error instead of tunneling silently. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
@@ -871,11 +871,17 @@ for the complete executable walkthrough.
 ## Tests
 
 The [portable checks](.github/workflows/contracts.yml) run on pushes and
-pull requests to `main` on Linux and Windows. They exercise simulation,
-scenes and standalone physics without a GPU or external `/tmp` fixtures.
-Linux also runs the full MCP suite. The Windows workflow (`windows.yml`, manual
-or on the `windows` branch) runs the two MCP symlink tests against a fixture
-made by PowerShell. GPU captures and packaging remain separate.
+pull requests to main, on Linux and Windows, from a clean clone. They run
+blood check, lint of the contract packages, and the gate, portable and UI test
+plans declared in scripts/ci-packages.tsv. The software-render job runs the
+editor, sang.host_tests and Street tests and requires a lavapipe or WARP
+adapter; no hardware GPU or file outside the repository is needed. Street is
+also rendered headless on that software driver. [docs/CI.md](docs/CI.md) lists
+every workspace package and whether CI tests it or excludes it, with the reason.
+The Windows workflow (windows.yml, manual or on the windows branch) builds the
+viewer and runs the two MCP symlink tests against a fixture made by PowerShell;
+it is not triggered by every pull request. GPU captures on published hardware
+and benchmarks are separate: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ```sh
 ./scripts/blood test --release sang
@@ -894,11 +900,15 @@ packages have their own tests (`./scripts/blood test --release street`,
   at 2560x1440 fullscreen. The new studio shell and splitter drags are
   currently verified headless at 1280x720 and 2560x1440, not yet in a real
   window.
-- **Windows x64**: Direct3D 12, WASAPI, XInput. The test suite, the viewer and
-  the street example are built and run on Windows by CI, on a dedicated branch.
-  CI has no GPU, sound card or gamepad: rendering is checked with a
-  software rasterizer, and speed, sound and gamepads on real Windows hardware
-  are not measured yet.
+- **Windows x64**: Direct3D 12, WASAPI, XInput. The portable, UI and
+  software test plans, the CLI, MCP and Street tests run on Windows by
+  contracts.yml on every pull request to main. windows.yml builds the viewer
+  only on pushes to the windows branch and on manual dispatch, not on every PR.
+  CI has no hardware GPU, sound card or gamepad: rendering is checked with a
+  software rasterizer (WARP), and speed, sound and gamepads on real Windows
+  hardware are not measured yet.
+- **Linux CI**: Ubuntu 24.04 without GPU; rendering is checked with the lavapipe
+  software driver.
 - **macOS**: no port yet.
 
 ## Status and limits
@@ -935,7 +945,7 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): no joints yet, and convex shapes do not
+  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at

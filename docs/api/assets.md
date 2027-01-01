@@ -134,9 +134,12 @@ API (mesh 0 / single primitive) is preserved intact.
 
 The multi-mesh rigged loader: walks all nodes carrying `mesh` **and**
 `skin`, loads all primitives with their real JOINTS_0/WEIGHTS_0, shares
-skin 0 (joints + IBMs) and all clips. Explicitly refuses: skin != 0,
-texture maps **other than baseColorTexture** (normal/occlusion/emissive/
-metallicRoughness -> `UnsupportedTexture`), morph targets, mode != TRIANGLES.
+skin 0 (joints + IBMs) and all clips. It explicitly refuses skin != 0,
+morph targets and mode != TRIANGLES. In textured mode it parses baseColor,
+normal, metallicRoughness, occlusion and emissive maps (texCoord must be 0,
+else `UnsupportedTexcoordSet`; see normal-maps.md). The historical loader
+keeps its explicit texture refusal; the non-textured legacy loader ignores
+textureInfo contents by policy.
 Since the texture update, `baseColorTexture` is **parsed** (index +
 texCoord validated == 0) and TEXCOORD_0 UVs are read (`uvs` field).
 Mesh node world transforms are **not** applied (in glTF, skinning ignores
