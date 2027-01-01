@@ -1,0 +1,43 @@
+# Residency — pure streaming decisions for streamed assets
+
+Pure, deterministic residency core for streamed assets (roadmap point 14,
+issue #3). Source: `sang/core/resources/residency.blood`, tests:
+`sang/core/resources/residency_tests.blood` (8 tests, no GPU, no file, no
+clock). The core only does integer arithmetic on values the caller declares,
+so the same state always gives the same plan (same input, same bits).
+
+## How it works
+
+- The core value is a `Residency`; each managed item is a `ResidencyItem`
+  (id, zone, ram, vram, cost, `state` of type `ResItemState` — Absent,
+  Loading, Resident —, `pinned`, `warm_until`, `h`); zone priorities are
+  `ResidencyZone` entries.
+- `residency_new(ram_budget, vram_budget, hysteresis_ticks)` creates the
+  core. Budgets are software byte counters: WebGPU exposes no memory budget,
+  so resident + in-flight bytes are counted against them.
+- `residency_declare(r, id, zone, ram, vram, cost)` declares a managed item
+  (declare zones >= 1; zone 0 means no zone). `cost` is the refetch cost in
+  bytes. `residency_zone_priority(r, zone, prio)` sets the zone priority
+  (higher wins), like the streaming sources of Unreal World Partition.
+- The current zone (`residency_set_zone`) is mandatory; the preload zone
+  (`residency_set_preload`, the next zone) is best-effort with the leftover
+  budget.
+- `residency_plan(r)` computes and applies one plan and returns
+  `ResidencyPlan { refused, load, keep, cancel, free }`. After a non-refused
+  plan, `ram_used <= ram_budget` and `vram_used <= vram_budget` hold.
+- Pinned items (`residency_pin`) are never cancelled nor evicted. When the
+  strict minimum (pinned + current zone) exceeds a budget, the plan refuses
+  with a typed reason (`ResidencyRefusal.RamBudget` or
+  `ResidencyRefusal.VramBudget`) instead of freeing what is in use.
+- Eviction follows GreedyDual-Size (Cao and Irani, "Cost-Aware WWW Proxy
+  Caching Algorithms", USITS 1997): value `h = cost / size * 1024 + L` in
+  fixed point, `L` a clock that increases at each eviction; the lowest `h`
+  is evicted first, ties by zone priority then id. `residency_touch`
+  refreshes `h` on a use.
+- Hysteresis: a zone that stops being current or preload stays warm for
+  `hysteresis_ticks` ticks; warm items are evicted last and their in-flight
+  loads are not cancelled, so a player standing on a zone edge does not
+  oscillate load/free. The budget always wins over warmth.
+- `residency_mark_loaded` and `residency_mark_failed` report the outcome of
+  an in-flight load; `residency_resize` replaces declared sizes with measured
+  payload bytes and adjusts the counters.

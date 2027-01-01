@@ -199,7 +199,12 @@ the root `sang` package is gone.
   `sang.core.render_api`, `sang.render`, `math`): `resource_registry_new`,
   `resource_request`, `resource_poll`, `resource_state`, `resource_error`,
   `resource_worker_loop`, `reload_set_new`, `reload_poll` and the rest of
-  `resources.blood`/`reload.blood`. Its 15 host tests (providing `GpuHostLive`)
+  `resources.blood`/`reload.blood`, plus the pure residency core `residency.blood`
+  (roadmap point 14): `residency_new`, `residency_declare`, `residency_set_zone`,
+  `residency_set_preload`, `residency_plan` — zone priorities, RAM/VRAM budgets,
+  preload of the next zone, pinned items, typed refusal, hysteresis and
+  GreedyDual-Size eviction, with 8 pure tests in `residency_tests.blood`.
+  Its 15 host tests (providing `GpuHostLive`)
   live in the program package `sang.host_tests` (`sang/host_tests/`).
   Documented gap: the current registry still uploads GLB data through
   `GpuHost`/`sang.render`; a generic GPU-free Core resource layer is future work.

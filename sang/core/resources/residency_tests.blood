@@ -1,0 +1,334 @@
+namespace sang.core.resources
+
+// Tests of the pure residency core (residency.blood): no GPU, no file, no
+// clock. Every test builds its core by hand and checks the plans.
+// Roadmap point 14 (issue #3): zone priorities, RAM/VRAM budgets, preload of
+// the next zone, pinned items, typed refusal, hysteresis at a zone edge.
+
+test "residency: strict minimum over budget is a typed refusal" {
+    let r = residency_new(100u64, 100u64, 0u64)
+    assert residency_declare(mut r, 1u64, 1u64, 60u64, 60u64, 60u64)
+    assert residency_declare(mut r, 2u64, 1u64, 50u64, 50u64, 50u64)
+    residency_set_zone(mut r, 1u64)
+    let p = residency_plan(mut r)
+    assert p.refused == ResidencyRefusal.RamBudget
+    assert p.load.len() == 0u64
+    assert p.cancel.len() == 0u64
+    assert p.free.len() == 0u64
+    assert r.ram_used == 0u64
+    assert r.vram_used == 0u64
+
+    let r2 = residency_new(1000u64, 100u64, 0u64)
+    assert residency_declare(mut r2, 1u64, 1u64, 10u64, 150u64, 10u64)
+    residency_set_zone(mut r2, 1u64)
+    let p2 = residency_plan(mut r2)
+    assert p2.refused == ResidencyRefusal.VramBudget
+
+    // A pinned item alone over the RAM budget refuses too: nothing in use is freed.
+    let r3 = residency_new(100u64, 100u64, 0u64)
+    assert residency_declare(mut r3, 9u64, 2u64, 120u64, 10u64, 120u64)
+    assert residency_pin(mut r3, 9u64, true)
+    residency_set_zone(mut r3, 1u64)
+    let p3 = residency_plan(mut r3)
+    assert p3.refused == ResidencyRefusal.RamBudget
+    assert p3.free.len() == 0u64
+}
+
+test "residency: current zone is mandatory, preload of the next zone is best-effort" {
+    let r = residency_new(100u64, 100u64, 0u64)
+    assert residency_declare(mut r, 1u64, 1u64, 40u64, 40u64, 40u64)
+    assert residency_declare(mut r, 2u64, 1u64, 30u64, 30u64, 30u64)
+    assert residency_declare(mut r, 3u64, 2u64, 50u64, 50u64, 50u64)
+    assert residency_declare(mut r, 4u64, 2u64, 40u64, 40u64, 40u64)
+    residency_set_zone(mut r, 1u64)
+    residency_set_preload(mut r, 2u64)
+    let p = residency_plan(mut r)
+    assert p.refused == ResidencyRefusal.Ok
+    assert p.load.len() == 2u64
+    assert p.load[0u64] == 1u64
+    assert p.load[1u64] == 2u64
+    assert r.ram_used == 70u64
+    assert r.vram_used == 70u64
+    // Preload items 3 and 4 do not fit the leftover 30 bytes: not loaded, no refusal.
+    assert residency_mark_loaded(mut r, 1u64)
+    assert residency_mark_loaded(mut r, 2u64)
+    let p2 = residency_plan(mut r)
+    assert p2.refused == ResidencyRefusal.Ok
+    assert p2.load.len() == 0u64
+    assert p2.keep.len() == 2u64
+    assert p2.free.len() == 0u64
+
+    // With a budget that fits both zones, the preload zone loads too.
+    let r2 = residency_new(200u64, 200u64, 0u64)
+    assert residency_declare(mut r2, 1u64, 1u64, 40u64, 40u64, 40u64)
+    assert residency_declare(mut r2, 2u64, 1u64, 30u64, 30u64, 30u64)
+    assert residency_declare(mut r2, 3u64, 2u64, 50u64, 50u64, 50u64)
+    assert residency_declare(mut r2, 4u64, 2u64, 40u64, 40u64, 40u64)
+    residency_set_zone(mut r2, 1u64)
+    residency_set_preload(mut r2, 2u64)
+    let q = residency_plan(mut r2)
+    assert q.refused == ResidencyRefusal.Ok
+    assert q.load.len() == 4u64
+    assert r2.ram_used == 160u64
+    assert r2.vram_used == 160u64
+}
+
+test "residency: pinned items are never cancelled nor evicted" {
+    let r = residency_new(200u64, 200u64, 0u64)
+    assert residency_declare(mut r, 1u64, 1u64, 60u64, 60u64, 60u64)
+    assert residency_declare(mut r, 2u64, 2u64, 60u64, 60u64, 60u64)
+    assert residency_declare(mut r, 3u64, 3u64, 60u64, 60u64, 60u64)
+    residency_set_zone(mut r, 1u64)
+    let p = residency_plan(mut r)
+    assert p.load.len() == 1u64
+    assert residency_mark_loaded(mut r, 1u64)
+    residency_set_zone(mut r, 3u64)
+    let p2 = residency_plan(mut r)
+    assert p2.load.len() == 1u64
+    assert p2.load[0u64] == 3u64
+    assert residency_pin(mut r, 3u64, true)
+    // Leave zone 3 with no hysteresis: the pinned in-flight load is not cancelled.
+    residency_set_zone(mut r, 2u64)
+    let p3 = residency_plan(mut r)
+    assert p3.cancel.len() == 0u64
+    assert p3.free.len() == 0u64
+    assert r.items[2u64].state == ResItemState.Loading
+    assert r.items[0u64].state == ResItemState.Resident
+
+    // Under pressure the pinned resident item is still never a victim.
+    let r4 = residency_new(150u64, 150u64, 0u64)
+    assert residency_declare(mut r4, 1u64, 1u64, 60u64, 60u64, 60u64)
+    assert residency_declare(mut r4, 2u64, 2u64, 60u64, 60u64, 60u64)
+    assert residency_declare(mut r4, 3u64, 3u64, 60u64, 60u64, 60u64)
+    residency_set_zone(mut r4, 1u64)
+    let _ = residency_plan(mut r4)
+    assert residency_mark_loaded(mut r4, 1u64)
+    assert residency_pin(mut r4, 1u64, true)
+    residency_set_zone(mut r4, 2u64)
+    let q1 = residency_plan(mut r4)
+    assert q1.free.len() == 0u64
+    assert r4.items[0u64].state == ResItemState.Resident
+    residency_set_zone(mut r4, 3u64)
+    let q2 = residency_plan(mut r4)
+    assert q2.cancel.len() == 1u64
+    assert q2.cancel[0u64] == 2u64
+    assert q2.free.len() == 0u64
+    assert r4.items[0u64].state == ResItemState.Resident
+    assert r4.ram_used == 120u64
+}
+
+test "residency: no load/free oscillation at a zone edge" {
+    // Preload flickers between zones 2 and 3 while zone 1 stays current.
+    // With hysteresis the in-flight loads are never cancelled nor re-requested.
+    let r = residency_new(1000u64, 1000u64, 10u64)
+    assert residency_declare(mut r, 1u64, 1u64, 10u64, 10u64, 10u64)
+    assert residency_declare(mut r, 2u64, 2u64, 10u64, 10u64, 10u64)
+    assert residency_declare(mut r, 3u64, 3u64, 10u64, 10u64, 10u64)
+    residency_set_zone(mut r, 1u64)
+    let loads = 0u64
+    let cancels = 0u64
+    let k = 0u64
+    while k < 100u64 {
+        if k % 2u64 == 0u64 { residency_set_preload(mut r, 2u64) } else { residency_set_preload(mut r, 3u64) }
+        let p = residency_plan(mut r)
+        loads += p.load.len()
+        cancels += p.cancel.len()
+        k += 1u64
+    }
+    assert loads == 3u64
+    assert cancels == 0u64
+    assert r.ram_used == 30u64
+
+    // Without hysteresis the same flicker cancels and re-requests loads.
+    let r2 = residency_new(1000u64, 1000u64, 0u64)
+    assert residency_declare(mut r2, 1u64, 1u64, 10u64, 10u64, 10u64)
+    assert residency_declare(mut r2, 2u64, 2u64, 10u64, 10u64, 10u64)
+    assert residency_declare(mut r2, 3u64, 3u64, 10u64, 10u64, 10u64)
+    residency_set_zone(mut r2, 1u64)
+    let loads2 = 0u64
+    let cancels2 = 0u64
+    let k2 = 0u64
+    while k2 < 100u64 {
+        if k2 % 2u64 == 0u64 { residency_set_preload(mut r2, 2u64) } else { residency_set_preload(mut r2, 3u64) }
+        let p2 = residency_plan(mut r2)
+        loads2 += p2.load.len()
+        cancels2 += p2.cancel.len()
+        k2 += 1u64
+    }
+    assert cancels2 > 0u64
+    assert loads2 > 3u64
+}
+
+test "residency: alternating current zone keeps both zones while the budget allows" {
+    let r = residency_new(100u64, 100u64, 5u64)
+    assert residency_declare(mut r, 1u64, 1u64, 30u64, 30u64, 30u64)
+    assert residency_declare(mut r, 2u64, 2u64, 30u64, 30u64, 30u64)
+    let loads = 0u64
+    let frees = 0u64
+    let k = 0u64
+    while k < 100u64 {
+        if k % 2u64 == 0u64 { residency_set_zone(mut r, 1u64) } else { residency_set_zone(mut r, 2u64) }
+        let p = residency_plan(mut r)
+        loads += p.load.len()
+        frees += p.free.len()
+        for id in p.load { assert residency_mark_loaded(mut r, id) }
+        k += 1u64
+    }
+    assert loads == 2u64
+    assert frees == 0u64
+    assert r.ram_used == 60u64
+}
+
+test "residency: eviction order follows zone priority then GreedyDual-Size value" {
+    let r = residency_new(100u64, 100u64, 0u64)
+    residency_zone_priority(mut r, 1u64, 10u64)
+    residency_zone_priority(mut r, 2u64, 5u64)
+    residency_zone_priority(mut r, 3u64, 1u64)
+    assert residency_declare(mut r, 1u64, 1u64, 20u64, 20u64, 20u64)
+    assert residency_declare(mut r, 2u64, 2u64, 30u64, 30u64, 30u64)
+    assert residency_declare(mut r, 3u64, 3u64, 40u64, 40u64, 40u64)
+    residency_set_zone(mut r, 1u64)
+    let _ = residency_plan(mut r)
+    assert residency_mark_loaded(mut r, 1u64)
+    residency_set_zone(mut r, 2u64)
+    let _ = residency_plan(mut r)
+    assert residency_mark_loaded(mut r, 2u64)
+    residency_set_zone(mut r, 3u64)
+    let _ = residency_plan(mut r)
+    assert residency_mark_loaded(mut r, 3u64)
+    assert r.ram_used == 90u64
+    // Zone 3 stays current; a new zone-3 item overflows the budget. The victims
+    // are items 1 (zone 1, prio 10) and 2 (zone 2, prio 5): lower priority zone first.
+    assert residency_declare(mut r, 4u64, 3u64, 30u64, 30u64, 30u64)
+    let p3 = residency_plan(mut r)
+    assert p3.refused == ResidencyRefusal.Ok
+    assert p3.free.len() == 1u64
+    assert p3.free[0u64] == 2u64
+    assert r.ram_used == 90u64
+
+    // Same zone, same size, different refetch cost: the lowest h is evicted first.
+    let r2 = residency_new(100u64, 100u64, 0u64)
+    residency_zone_priority(mut r2, 1u64, 10u64)
+    residency_zone_priority(mut r2, 2u64, 5u64)
+    assert residency_declare(mut r2, 1u64, 1u64, 50u64, 50u64, 50u64)
+    assert residency_declare(mut r2, 2u64, 2u64, 10u64, 10u64, 10u64)
+    assert residency_declare(mut r2, 3u64, 2u64, 10u64, 10u64, 900u64)
+    residency_set_zone(mut r2, 1u64)
+    let _ = residency_plan(mut r2)
+    assert residency_mark_loaded(mut r2, 1u64)
+    residency_set_zone(mut r2, 2u64)
+    let _ = residency_plan(mut r2)
+    assert residency_mark_loaded(mut r2, 2u64)
+    assert residency_mark_loaded(mut r2, 3u64)
+    assert residency_declare(mut r2, 4u64, 1u64, 40u64, 40u64, 40u64)
+    residency_set_zone(mut r2, 1u64)
+    let q2 = residency_plan(mut r2)
+    assert q2.free.len() == 1u64
+    assert q2.free[0u64] == 2u64
+    assert r2.ram_used == 100u64
+    assert r2.items[2u64].state == ResItemState.Resident
+}
+
+test "residency: touch refreshes the GreedyDual-Size value with the eviction clock" {
+    let r = residency_new(100u64, 100u64, 0u64)
+    residency_zone_priority(mut r, 1u64, 10u64)
+    residency_zone_priority(mut r, 2u64, 5u64)
+    assert residency_declare(mut r, 1u64, 1u64, 90u64, 90u64, 90u64)
+    assert residency_declare(mut r, 2u64, 2u64, 10u64, 10u64, 100u64)
+    // h = cost * 1024 / vram + clock = 100 * 1024 / 10 + 0
+    assert r.items[1u64].h == 10240u64
+    residency_set_zone(mut r, 1u64)
+    let _ = residency_plan(mut r)
+    assert residency_mark_loaded(mut r, 1u64)
+    residency_set_zone(mut r, 2u64)
+    let _ = residency_plan(mut r)
+    assert residency_mark_loaded(mut r, 2u64)
+    assert residency_declare(mut r, 3u64, 2u64, 20u64, 20u64, 20u64)
+    let p2 = residency_plan(mut r)
+    assert p2.free.len() == 1u64
+    assert p2.free[0u64] == 1u64
+    assert r.clock_l == 1u64
+    assert residency_touch(mut r, 2u64)
+    assert r.items[1u64].h == 10241u64
+}
+
+@overflow(wrap)
+priv fn trace_next(x: u64) -> u64 { x * 6364136223846793005u64 + 1442695040888963407u64 }
+
+priv fn trace_run(seed: u64) -> (Residency, u64) {
+    let r = residency_new(200u64, 150u64, 3u64)
+    let violations = 0u64
+    let x = seed
+    let next_id = 1u64
+    let step = 0u64
+    while step < 2000u64 {
+        x = trace_next(x)
+        let op = (x >> 33u64) % 8u64
+        if op == 0u64 {
+            x = trace_next(x)
+            let zone = 1u64 + (x >> 33u64) % 4u64
+            x = trace_next(x)
+            let ram = 1u64 + (x >> 33u64) % 40u64
+            x = trace_next(x)
+            let vram = 1u64 + (x >> 33u64) % 40u64
+            let _ = residency_declare(mut r, next_id, zone, ram, vram, ram)
+            next_id += 1u64
+        } else if op == 1u64 {
+            x = trace_next(x)
+            residency_set_zone(mut r, 1u64 + (x >> 33u64) % 4u64)
+        } else if op == 2u64 {
+            x = trace_next(x)
+            residency_set_preload(mut r, (x >> 33u64) % 5u64)
+        } else if op == 3u64 && r.items.len() > 0u64 {
+            x = trace_next(x)
+            let idx = (x >> 33u64) % r.items.len()
+            let id = r.items[idx].id
+            let _ = residency_pin(mut r, id, (x >> 40u64) % 2u64 == 0u64)
+        } else if op == 4u64 && r.items.len() > 0u64 {
+            x = trace_next(x)
+            let idx = (x >> 33u64) % r.items.len()
+            let _ = residency_touch(mut r, r.items[idx].id)
+        }
+        let p = residency_plan(mut r)
+        if p.refused == ResidencyRefusal.Ok {
+            if r.ram_used > r.ram_budget || r.vram_used > r.vram_budget { violations += 1u64 }
+        }
+        for id in p.load {
+            x = trace_next(x)
+            if (x >> 33u64) % 3u64 == 0u64 {
+                let _ = residency_mark_failed(mut r, id)
+            } else {
+                let _ = residency_mark_loaded(mut r, id)
+            }
+        }
+        step += 1u64
+    }
+    return (r, violations)
+}
+
+test "residency: seeded trace keeps the budget invariant and is deterministic" (seed: u64) {
+    let ra = trace_run(seed)
+    let rb = trace_run(seed)
+    assert ra.1 == 0u64
+    assert rb.1 == 0u64
+    let a = ra.0
+    let b = rb.0
+    assert a.ram_used == b.ram_used
+    assert a.vram_used == b.vram_used
+    assert a.tick == b.tick
+    assert a.clock_l == b.clock_l
+    assert a.current_zone == b.current_zone
+    assert a.preload_zone == b.preload_zone
+    assert a.items.len() == b.items.len()
+    let i = 0u64
+    while i < a.items.len() {
+        assert a.items[i].id == b.items[i].id
+        assert a.items[i].state == b.items[i].state
+        assert a.items[i].pinned == b.items[i].pinned
+        assert a.items[i].h == b.items[i].h
+        assert a.items[i].warm_until == b.items[i].warm_until
+        assert a.items[i].ram == b.items[i].ram
+        assert a.items[i].vram == b.items[i].vram
+        i += 1u64
+    }
+}

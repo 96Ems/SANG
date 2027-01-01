@@ -1,0 +1,436 @@
+namespace sang.core.resources
+
+// ============================================================================
+// sang::residency — pure, deterministic residency decisions for streamed
+// assets (roadmap point 14, issue #3).
+//
+// No GPU, no file, no clock: the core only does integer arithmetic on values
+// the caller declares, so the same state always gives the same plan (same
+// input, same bits). residency_plan applies the decisions to the core and
+// returns them; the caller executes them against the resource registry.
+//
+// - Zones carry an integer priority (higher wins), like the streaming sources
+//   of Unreal World Partition. The current zone is mandatory; the preload zone
+//   (the next zone) is best-effort with the leftover budget.
+// - Each item declares its RAM bytes, VRAM bytes and refetch cost. Eviction
+//   follows GreedyDual-Size (Cao & Irani, "Cost-Aware WWW Proxy Caching
+//   Algorithms", USITS 1997): value h = cost / size + L in fixed point, L a
+//   clock that increases at each eviction; the lowest h is evicted first,
+//   ties by zone priority then id.
+// - Hysteresis: a zone that stops being current or preload stays warm for
+//   hysteresis_ticks ticks; warm items are evicted last and their in-flight
+//   loads are not cancelled, so a player standing on a zone edge does not
+//   oscillate load/free. The budget always wins over warmth.
+// - Pinned items (still in use) are never cancelled nor evicted. When the
+//   strict minimum (pinned + current zone) exceeds a budget, the plan refuses
+//   with a typed reason instead of freeing what is in use.
+// - Budgets are software byte counters (WebGPU exposes no memory budget);
+//   resident + in-flight bytes count against them.
+// ============================================================================
+
+/// Refusal of a plan: the strict minimum does not fit the budget.
+@derive(Copy, Eq)
+pub enum ResidencyRefusal {
+    Ok,
+    RamBudget,
+    VramBudget,
+}
+
+/// State of one managed item.
+@derive(Copy, Eq)
+pub enum ResItemState {
+    Absent,
+    Loading,
+    Resident,
+}
+
+/// One managed asset: sizes in bytes, zone, state.
+@derive(Copy)
+pub struct ResidencyItem {
+    pub id: u64
+    pub zone: u64
+    pub ram: u64
+    pub vram: u64
+    /// Refetch cost in bytes (what re-loading the item would send).
+    pub cost: u64
+    pub state: ResItemState
+    /// In use: never cancelled, never evicted.
+    pub pinned: bool
+    /// Tick until which the item stays warm (evicted last, loads not cancelled).
+    pub warm_until: u64
+    /// GreedyDual-Size value, fixed point (see rl_h).
+    pub h: u64
+}
+
+/// Priority of one zone (higher wins).
+@derive(Copy)
+pub struct ResidencyZone {
+    pub zone: u64
+    pub prio: u64
+}
+
+/// The residency core. Fields are pub so the caller can inspect the counters.
+pub struct Residency {
+    pub ram_budget: u64
+    pub vram_budget: u64
+    pub hysteresis_ticks: u64
+    pub tick: u64
+    /// GreedyDual-Size clock, increased at each eviction.
+    pub clock_l: u64
+    /// 0 means no current zone; declare items with zone >= 1.
+    pub current_zone: u64
+    /// 0 means no preload zone.
+    pub preload_zone: u64
+    /// Resident + in-flight bytes, counted against the budgets.
+    pub ram_used: u64
+    pub vram_used: u64
+    pub items: Vec<ResidencyItem>
+    pub zones: Vec<ResidencyZone>
+}
+
+/// The decisions of one plan, already applied to the core.
+pub struct ResidencyPlan {
+    pub refused: ResidencyRefusal
+    /// Items to request now (Absent -> Loading, sizes reserved).
+    pub load: Vec<u64>
+    /// Resident items kept.
+    pub keep: Vec<u64>
+    /// In-flight loads to cancel (Loading -> Absent, reservation released).
+    pub cancel: Vec<u64>
+    /// Resident items to free (Resident -> Absent, bytes released).
+    pub free: Vec<u64>
+}
+
+pub fn residency_new(ram_budget: u64, vram_budget: u64, hysteresis_ticks: u64) -> Residency {
+    Residency {
+        ram_budget: ram_budget,
+        vram_budget: vram_budget,
+        hysteresis_ticks: hysteresis_ticks,
+        tick: 0u64,
+        clock_l: 0u64,
+        current_zone: 0u64,
+        preload_zone: 0u64,
+        ram_used: 0u64,
+        vram_used: 0u64,
+        items: Vec.with_capacity<ResidencyItem>(16u64),
+        zones: Vec.with_capacity<ResidencyZone>(8u64),
+    }
+}
+
+fn rl_find(r: Residency, id: u64) -> u64 {
+    let i = 0u64
+    while i < r.items.len() {
+        if r.items[i].id == id { return i }
+        i += 1u64
+    }
+    r.items.len()
+}
+
+fn rl_zone_prio(r: Residency, zone: u64) -> u64 {
+    let i = 0u64
+    while i < r.zones.len() {
+        if r.zones[i].zone == zone { return r.zones[i].prio }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Wrapping add for tick-like counters: a trap here would kill a long session.
+@overflow(wrap)
+priv fn rl_add(a: u64, b: u64) -> u64 { a + b }
+
+/// Fixed-point GreedyDual-Size value: cost / size * 1024 + clock.
+@overflow(wrap)
+priv fn rl_h(cost: u64, size: u64, clock_l: u64) -> u64 {
+    let s = if size == 0u64 { 1u64 } else { size }
+    (cost * 1024u64) / s + clock_l
+}
+
+/// Declares a managed item. False when the id is already declared.
+pub fn residency_declare(mut r: Residency, id: u64, zone: u64, ram: u64, vram: u64, cost: u64) -> bool {
+    if rl_find(r, id) < r.items.len() { return false }
+    let h = rl_h(cost, vram, r.clock_l)
+    r.items.push(ResidencyItem {
+        id: id,
+        zone: zone,
+        ram: ram,
+        vram: vram,
+        cost: cost,
+        state: ResItemState.Absent,
+        pinned: false,
+        warm_until: 0u64,
+        h: h,
+    })
+    true
+}
+
+/// Sets the priority of a zone (higher wins, 0 by default).
+pub fn residency_zone_priority(mut r: Residency, zone: u64, prio: u64) {
+    let i = 0u64
+    while i < r.zones.len() {
+        if r.zones[i].zone == zone {
+            r.zones[i].prio = prio
+            return
+        }
+        i += 1u64
+    }
+    r.zones.push(ResidencyZone { zone: zone, prio: prio })
+}
+
+priv fn rl_warm_zone(mut r: Residency, zone: u64) {
+    if zone == 0u64 { return }
+    let until = rl_add(r.tick, r.hysteresis_ticks)
+    let i = 0u64
+    while i < r.items.len() {
+        if r.items[i].zone == zone && r.items[i].warm_until < until {
+            r.items[i].warm_until = until
+        }
+        i += 1u64
+    }
+}
+
+/// Enters zone as the current zone; the zone left behind stays warm.
+pub fn residency_set_zone(mut r: Residency, zone: u64) {
+    if zone == r.current_zone { return }
+    rl_warm_zone(mut r, r.current_zone)
+    r.current_zone = zone
+}
+
+/// Sets the zone to preload (the next zone); the zone left behind stays warm.
+pub fn residency_set_preload(mut r: Residency, zone: u64) {
+    if zone == r.preload_zone { return }
+    rl_warm_zone(mut r, r.preload_zone)
+    r.preload_zone = zone
+}
+
+/// Pins (true) or unpins (false) an item. False when the id is unknown.
+pub fn residency_pin(mut r: Residency, id: u64, on: bool) -> bool {
+    let i = rl_find(r, id)
+    if i == r.items.len() { return false }
+    r.items[i].pinned = on
+    true
+}
+
+/// Refreshes the GreedyDual-Size value of an item (a use). False when unknown.
+pub fn residency_touch(mut r: Residency, id: u64) -> bool {
+    let i = rl_find(r, id)
+    if i == r.items.len() { return false }
+    let cost = r.items[i].cost
+    let vram = r.items[i].vram
+    let h = rl_h(cost, vram, r.clock_l)
+    r.items[i].h = h
+    true
+}
+
+/// Replaces the declared sizes (the registry substitutes the measured payload
+/// bytes for the estimates when a load is accepted). Adjusts the counters when
+/// the item holds a reservation. False when the id is unknown.
+pub fn residency_resize(mut r: Residency, id: u64, ram: u64, vram: u64, cost: u64) -> bool {
+    let i = rl_find(r, id)
+    if i == r.items.len() { return false }
+    let old_ram = r.items[i].ram
+    let old_vram = r.items[i].vram
+    let held = r.items[i].state != ResItemState.Absent
+    if held {
+        if ram >= old_ram {
+            r.ram_used += ram - old_ram
+        } else {
+            r.ram_used -= old_ram - ram
+        }
+        if vram >= old_vram {
+            r.vram_used += vram - old_vram
+        } else {
+            r.vram_used -= old_vram - vram
+        }
+    }
+    let h = rl_h(cost, vram, r.clock_l)
+    r.items[i].ram = ram
+    r.items[i].vram = vram
+    r.items[i].cost = cost
+    r.items[i].h = h
+    true
+}
+
+/// Marks an in-flight item resident (the load finished). False when unknown or
+/// not Loading.
+pub fn residency_mark_loaded(mut r: Residency, id: u64) -> bool {
+    let i = rl_find(r, id)
+    if i == r.items.len() || r.items[i].state != ResItemState.Loading { return false }
+    r.items[i].state = ResItemState.Resident
+    true
+}
+
+/// Marks an in-flight item failed: back to Absent, reservation released.
+pub fn residency_mark_failed(mut r: Residency, id: u64) -> bool {
+    let i = rl_find(r, id)
+    if i == r.items.len() || r.items[i].state != ResItemState.Loading { return false }
+    let ram = r.items[i].ram
+    let vram = r.items[i].vram
+    r.items[i].state = ResItemState.Absent
+    r.ram_used -= ram
+    r.vram_used -= vram
+    true
+}
+
+priv fn rl_wanted(r: Residency, i: u64) -> bool {
+    r.items[i].pinned
+        || (r.current_zone != 0u64 && r.items[i].zone == r.current_zone)
+        || (r.preload_zone != 0u64 && r.items[i].zone == r.preload_zone)
+        || r.tick < r.items[i].warm_until
+}
+
+/// 1 when the item is protected from eviction (warm or preload zone), else 0.
+priv fn rl_protected(r: Residency, i: u64) -> u64 {
+    if r.tick < r.items[i].warm_until || (r.preload_zone != 0u64 && r.items[i].zone == r.preload_zone) {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+/// True when item a is evicted before item b: unprotected first, then lower
+/// zone priority, then lower GreedyDual-Size value, then lower id.
+priv fn rl_better(r: Residency, a: u64, b: u64) -> bool {
+    let pa = rl_protected(r, a)
+    let pb = rl_protected(r, b)
+    if pa != pb { return pa < pb }
+    let za = rl_zone_prio(r, r.items[a].zone)
+    let zb = rl_zone_prio(r, r.items[b].zone)
+    if za != zb { return za < zb }
+    if r.items[a].h != r.items[b].h { return r.items[a].h < r.items[b].h }
+    r.items[a].id < r.items[b].id
+}
+
+priv fn rl_pick_victim(r: Residency) -> u64 {
+    let best = r.items.len()
+    let i = 0u64
+    while i < r.items.len() {
+        if r.items[i].state != ResItemState.Absent && !r.items[i].pinned
+            && (r.current_zone == 0u64 || r.items[i].zone != r.current_zone) {
+            if best == r.items.len() || rl_better(r, i, best) { best = i }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn rl_listed(list: [u64], id: u64) -> bool {
+    for v in list {
+        if v == id { return true }
+    }
+    return false
+}
+
+/// Computes and applies one plan. Deterministic: the same core state gives the
+/// same plan. After a non-refused plan, ram_used <= ram_budget and
+/// vram_used <= vram_budget hold; a refused plan changes nothing but the tick.
+pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
+    r.tick = rl_add(r.tick, 1u64)
+    let plan = ResidencyPlan {
+        refused: ResidencyRefusal.Ok,
+        load: [],
+        keep: [],
+        cancel: [],
+        free: [],
+    }
+
+    // 1. Strict minimum: pinned items + current zone items, in every state.
+    let strict_ram = 0u64
+    let strict_vram = 0u64
+    let i = 0u64
+    while i < r.items.len() {
+        if r.items[i].pinned || (r.current_zone != 0u64 && r.items[i].zone == r.current_zone) {
+            strict_ram += r.items[i].ram
+            strict_vram += r.items[i].vram
+        }
+        i += 1u64
+    }
+    if strict_ram > r.ram_budget {
+        plan.refused = ResidencyRefusal.RamBudget
+        return plan
+    }
+    if strict_vram > r.vram_budget {
+        plan.refused = ResidencyRefusal.VramBudget
+        return plan
+    }
+
+    // 2. Cancel in-flight loads that are no longer wanted.
+    let j = 0u64
+    while j < r.items.len() {
+        if r.items[j].state == ResItemState.Loading && !rl_wanted(r, j) {
+            let ram = r.items[j].ram
+            let vram = r.items[j].vram
+            let id = r.items[j].id
+            r.ram_used -= ram
+            r.vram_used -= vram
+            r.items[j].state = ResItemState.Absent
+            plan.cancel.push(id)
+        }
+        j += 1u64
+    }
+
+    // 3. Mandatory loads: absent items that are pinned or in the current zone.
+    let k = 0u64
+    while k < r.items.len() {
+        if r.items[k].state == ResItemState.Absent
+            && (r.items[k].pinned || (r.current_zone != 0u64 && r.items[k].zone == r.current_zone)) {
+            let ram = r.items[k].ram
+            let vram = r.items[k].vram
+            let id = r.items[k].id
+            r.items[k].state = ResItemState.Loading
+            r.ram_used += ram
+            r.vram_used += vram
+            plan.load.push(id)
+        }
+        k += 1u64
+    }
+
+    // 4. Evict under budget pressure. The strict minimum always fits, so the
+    //    loop ends with the invariant holding.
+    while r.ram_used > r.ram_budget || r.vram_used > r.vram_budget {
+        let best = rl_pick_victim(r)
+        if best == r.items.len() { break }
+        let ram = r.items[best].ram
+        let vram = r.items[best].vram
+        let id = r.items[best].id
+        let was_loading = r.items[best].state == ResItemState.Loading
+        r.ram_used -= ram
+        r.vram_used -= vram
+        r.items[best].state = ResItemState.Absent
+        r.clock_l = rl_add(r.clock_l, 1u64)
+        if was_loading {
+            plan.cancel.push(id)
+        } else {
+            plan.free.push(id)
+        }
+    }
+
+    // 5. Preload the next zone with the leftover budget, in declaration order.
+    //    Items already cancelled or freed by this plan are not re-requested.
+    let m = 0u64
+    while m < r.items.len() {
+        if r.items[m].state == ResItemState.Absent && !r.items[m].pinned
+            && r.preload_zone != 0u64 && r.items[m].zone == r.preload_zone
+            && !rl_listed(plan.cancel.view_of(), r.items[m].id)
+            && !rl_listed(plan.free.view_of(), r.items[m].id)
+            && r.ram_used <= r.ram_budget && r.items[m].ram <= r.ram_budget - r.ram_used
+            && r.vram_used <= r.vram_budget && r.items[m].vram <= r.vram_budget - r.vram_used {
+            let ram = r.items[m].ram
+            let vram = r.items[m].vram
+            let id = r.items[m].id
+            r.items[m].state = ResItemState.Loading
+            r.ram_used += ram
+            r.vram_used += vram
+            plan.load.push(id)
+        }
+        m += 1u64
+    }
+
+    // 6. Keep list: the resident items that remain.
+    let n = 0u64
+    while n < r.items.len() {
+        if r.items[n].state == ResItemState.Resident { plan.keep.push(r.items[n].id) }
+        n += 1u64
+    }
+    plan
+}
