@@ -18,11 +18,39 @@ pub fn gpu_render_window(width: u32, height: u32, window_format: u32, instances:
     if sang.core.render_api.GpuHost.record(words.view_of()) == 0 { gpu_set_error(gpu_stream_code_for(GPU_ERR_GPU_INIT, sang.core.render_api.GpuHost.stream_error())) }
 }
 
+/// Whether the next window frame can show the last one again without drawing
+/// the scene: the last window frame was complete, deferred, `width` x `height`
+/// and at the current render scale, and nothing else was rendered since.
+pub fn gpu_can_hold_frame(width: u32, height: u32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_session_holds(gpu_session(), width, height)
+}
+
+/// Asks the next window frame to show the last one again: only the final
+/// image is assembled, the scene passes are skipped. For a paused world behind
+/// a window. Do not submit a scene for that frame. Returns false, and changes
+/// nothing, when there is no such frame: submit the scene as usual.
+/// The request covers one frame. The composite reads the current grading.
+pub fn gpu_hold_frame(width: u32, height: u32) -> bool needs { sang.core.render_api.GpuHost } {
+    let s = gpu_session()
+    if !gpu_session_holds(s, width, height) { return false }
+    s.hold = 1
+    gpu_put_session(s)
+    true
+}
+
+fn gpu_session_holds(s: sang.core.render_api.GpuSession, width: u32, height: u32) -> bool {
+    width != 0 && height != 0 && s.held_width == width && s.held_height == height && s.held_scale == s.render_scale
+}
+
 /// Prepares a frame into `target` and returns its commands. Consumes the merged
 /// geometry and the effects; instances stay until the next `gpu_begin_frame`.
 fn gpu_render(width: u32, height: u32, window_format: u32, target: u32, instances: [sang.core.render_api.GpuInstance], palettes: [math.Mat4]) -> Vec<u32> needs { sang.core.render_api.GpuHost } {
     gpu_follow_device(window_format)
     let g = gpu_graph()
+    let session = g.session
+    let held = target == sang.core.render_api.GPU_TARGET && session.hold != 0 && gpu_session_holds(session, width, height)
+    // A held frame measures nothing: the timings stay those of the last scene.
+    if held { g.session.timing = 0 }
     let scale = g.session.render_scale
     let w = width
     let h = height
@@ -40,7 +68,10 @@ fn gpu_render(width: u32, height: u32, window_format: u32, target: u32, instance
     let into = if scaled { g.r.scaling.target } else { target }
     g.start_stats(if scaled { scale } else { 1.0 })
     let done = try {
-        g.frame(into, instances, palettes)?
+        if held { g.final_pass(into)? } else {
+            g.session.held_width = 0
+            g.frame(into, instances, palettes)?
+        }
         true
     } catch { GpuFail { code } => gpu_refuse(code) }
     if done { g.stats.frames += 1 } else {
@@ -59,6 +90,16 @@ fn gpu_render(width: u32, height: u32, window_format: u32, target: u32, instance
     sang.core.render_api.GpuHost.array_clear(GPU_A_INDICES)
     g.scene.meshes = 0
     gpu_put_graph(g)
+    // Only a complete deferred window frame leaves an image to show again.
+    let keeps = done && (held || (target == sang.core.render_api.GPU_TARGET && g.session.held_width != 0))
+    let kept = gpu_session()
+    kept.hold = 0
+    kept.held_width = if keeps { width } else { 0 }
+    kept.held_height = height
+    kept.held_scale = scale
+    kept.held_bloom = g.session.held_bloom
+    kept.held_final = g.session.held_final
+    gpu_put_session(kept)
     gpu_fx_clear()
     g.cmd.words
 }
@@ -209,8 +250,19 @@ priv fn GpuGraph.deferred(mut g: GpuGraph, target: u32, merged: bool, textured: 
     if bloom == GPU_BLOOM_TWO_LEVELS { g.bloom_pass()? }
     if bloom == GPU_BLOOM_PYRAMID { g.pyramid_pass()? }
     g.stamp(GPU_STAMP_BLOOM)
-    if extended_composite {
-        g.composite_extended(target, bloom, fxaa, shadow_group)?
+    g.session.held_width = 1
+    g.session.held_bloom = bloom
+    g.session.held_final = if !extended_composite { 0 } else if fxaa { 2 } else { 1 }
+    g.final_pass(target)?
+    g.complete = true
+}
+
+/// Assembles the final image from the targets of the last deferred frame.
+priv fn GpuGraph.final_pass(mut g: GpuGraph, target: u32) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let bloom = g.session.held_bloom
+    let shadow_group = if g.shadow.enabled != 0 { g.r.shadow.light_group } else { g.r.lighting.no_shadow_group }
+    if g.session.held_final != 0 {
+        g.composite_extended(target, bloom, g.session.held_final == 2, shadow_group)?
     } else {
         let l = g.r.lighting
         let b = g.r.bloom
@@ -221,7 +273,6 @@ priv fn GpuGraph.deferred(mut g: GpuGraph, target: u32, merged: bool, textured: 
         g.stamp(GPU_STAMP_COMPOSITE)
     }
     g.stamp(GPU_STAMP_FXAA)
-    g.complete = true
 }
 
 /// Whether light `index` exists and is directional: only those cast a shadow.
