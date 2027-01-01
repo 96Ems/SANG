@@ -68,9 +68,12 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   a retouch layer keyed by those ids, and the collision boxes and geometry read from the
   same data (no GLB). Missions are a stateful overlay on it: a key, a locked door,
   closed secondary streets that make the door an obligatory passage and, for an
-  infiltration, a jump shortcut, with a mission state that acts on collisions and
-  navigation, an independent verifier, a chase time limit computed from the measured
-  route, and a no-jump variant; `proofs --missions N` plays every proposed mission
+  infiltration, a jump shortcut (a building cell or a closed street with a low
+  0.8 m barrier) proposed only when its measured gain on the complete route is
+  strictly positive, with a mission state that acts on collisions and navigation,
+  an independent verifier that refuses a useless or lock-bypassing shortcut, a
+  chase time limit computed from the measured route, and a no-jump variant that
+  carries no shortcut; `proofs --missions N` plays every proposed mission
   with the real bot and replays it bit for bit. Mission geometry is batched from
   the same boxes (`mission_geometry`, `mission_markers` in
   `sang.env.procgen_geometry`), with distinct colours for door, barriers and shortcut.
@@ -198,10 +201,10 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
   `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
-  grids, the district world and missions (42 tests).
+  grids, the district world and missions (49 tests).
 - `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
   `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
-  (6 tests).
+  (8 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).

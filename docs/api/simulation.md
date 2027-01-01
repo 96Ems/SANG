@@ -441,6 +441,8 @@ pub fn mission_state_step(st: MissionState, m: MissionLayout, bot_cell: u64, doo
 pub fn mission_with_time_limit(d: WorldDistrict, m: MissionLayout, measured_ticks: u64) -> MissionLayout
 pub fn mission_ideal_ticks(d: WorldDistrict, m: MissionLayout) -> u64
 pub fn mission_complete_route(d: WorldDistrict, m: MissionLayout) -> Vec<u64>
+pub fn mission_shortcut_gain(d: WorldDistrict, m: MissionLayout) -> u64
+pub fn mission_start_pocket(d: WorldDistrict, m: MissionLayout) -> u64
 pub fn mission_retype(d: WorldDistrict, seed: u64, old: MissionLayout, kind: MissionKind) -> Option<MissionChange>
 pub fn mission_closed(m: MissionLayout, c: u64) -> bool
 pub fn mission_closed_cells(m: MissionLayout) -> Vec<u64>
@@ -455,23 +457,36 @@ pub fn mission_refusal_name(r: MissionRefusal) -> str
   goal or the door) are closed until the goal is unreachable with the door
   closed, while with the door open the goal and the four exits stay
   reachable from the start and the start still reaches a cell next to the
-  door. The key sits on the start side, not on a prop. When no door candidate
-  works, the generation returns `MissionGen { layout: .None, reason }` with a
-  typed `MissionRefusal` (`NoGoal`, `RouteTooShort`, `NoLock`, `NoKey`,
-  `NoShortcut`, `SpawnBlocked`, `ObjectiveBlocked`).
+  door. The key sits on the start side, not on a prop. Among the door
+  candidates the layout with the largest start pocket wins (`mission_start_pocket`,
+  5 cells or more targeted), then one carrying a useful shortcut, then the
+  largest pocket and gain, ties broken by the hashed order. When no door
+  candidate works, the generation returns `MissionGen { layout: .None, reason }`
+  with a typed `MissionRefusal` (`NoGoal`, `RouteTooShort`, `NoLock`, `NoKey`,
+  `SpawnBlocked`, `ObjectiveBlocked`; `NoShortcut` is kept for compatibility
+  but no longer produced: a mission without a useful shortcut is proposed
+  without one).
 - **State**: `mission_state_step` advances with the player cell — standing on
   the key cell takes the key, touching the door with the key opens it,
   standing on the objective with the door open wins, and a chase past its
   `time_limit` fails. The state acts on collisions and navigation through
   `mission_boxes`: the door panel and the street barriers are solid until the
   door opens.
-- **Infiltration shortcut**: a low box (`MISSION_SHORTCUT_HEIGHT` = 0.8 m) on
-  one building cell whose open neighbours are all on the same side of the
-  door, so it never bypasses the lock. The height sits between the controller
-  step height (`MISSION_STEP_HEIGHT` = 0.35 m) and its jump apex
-  (`MISSION_JUMP_APEX` = 1.05 m): walking blocks, jumping passes — both
-  checked against the real `sang.move.controller` in the proofs tests. The
-  no-jump variant keeps the box and must still finish through the door.
+- **Infiltration shortcut**: a low box (`MISSION_SHORTCUT_HEIGHT` = 0.8 m)
+  proposed only when it measurably shortens the complete route (start, key,
+  door, objective): `mission_shortcut_gain` compares the route length with
+  the shortcut closed and open on the mission grid, and generation keeps the
+  best positive gain, ties broken by the hashed order. Candidates are
+  building cells whose open neighbours all sit on the same side of the door
+  (so the shortcut never bypasses the lock) and closed streets, which then
+  carry the low box instead of the high barrier. Without a positive gain
+  there is no shortcut. The height sits between the controller step height
+  (`MISSION_STEP_HEIGHT` = 0.35 m) and its jump apex (`MISSION_JUMP_APEX` =
+  1.05 m): walking blocks, jumping passes — both checked against the real
+  `sang.move.controller` in the proofs tests. A no-jump mission and a chase
+  carry no shortcut, and `mission_verify` refuses one that does
+  (`JumpRequired`), one on the door or an exit (`ShortcutNotBypass`), and one
+  that shortens nothing (`ShortcutUseless`).
 - **Chase**: no shortcut; `mission_with_time_limit` sets the limit from the
   bot-measured ticks of the complete route with the documented margin
   (`MISSION_TIME_MARGIN_PERMILLE` = 1500 per mille), floored at the ideal
@@ -485,13 +500,18 @@ pub fn mission_refusal_name(r: MissionRefusal) -> str
   `StartMismatch`, `ObjectiveMismatch`, `DoorNotStreet`, `CellClosed`,
   `KeyUnreachable`, `ObjectiveUnreachable`, `NoLock`, `Connectivity`,
   `PropEntombed`, `TimeImpossible`, `SpawnBlocked`, `ObjectiveBlocked`,
-  `DoorBlocked`.
+  `DoorBlocked`, `JumpRequired`, `ShortcutNotBypass`, `ShortcutUseless`.
 - **Type change**: `mission_retype` regenerates the layout for another kind
   and reports how many of its cells changed; the world and its retouches are
-  untouched.
+  untouched. A chase gets its time limit from the ideal ticks with the
+  documented margin, so the returned layout verifies; `mission_with_time_limit`
+  refines it from a bot measurement. A raw generated chase keeps
+  `time_limit` 0 and the verifier refuses it with `TimeImpossible` until
+  `mission_with_time_limit` is called.
 - **Overlay**: `mission_boxes` drops the shortcut building box and adds a
-  barrier on each closed street (`MISSION_BOX_BARRIER`, height
-  `MISSION_PANEL_HEIGHT`), the door panel while the door is closed
+  barrier on each closed street except the shortcut cell (`MISSION_BOX_BARRIER`,
+  height `MISSION_PANEL_HEIGHT`; a closed street chosen as shortcut carries
+  the low box instead), the door panel while the door is closed
   (`MISSION_BOX_DOOR`) and the low shortcut box (`MISSION_BOX_SHORTCUT`);
   the key is data only, not a box. `mission_ideal_ticks` prices the complete
   route (start to key to door to objective) at `MISSION_TICKS_PER_CELL` ticks
