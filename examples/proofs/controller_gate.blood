@@ -1,0 +1,1020 @@
+namespace proofs
+
+// The real-controller gate behind the --controller command of the proofs
+// example: proofs --controller N [--seed S].
+//
+// Every seed is played with the REAL controller
+// (sang.move.controller.move_step: capsule, gravity, speed, steps), not with
+// the walk bot of the district and mission gates (walk_apply_input slides a
+// circle on the collision world): three distinct routes per seed (district,
+// infiltration with jump, infiltration without jump), plus a chase replay of
+// the no-jump route as a time-limit control (no pursuit is simulated).
+// The direction word comes from
+// sang.proofs.walk_bot_step, the proven lane steering of the old gates,
+// planned with walk_bot_plan on a navigation grid built from the same boxes;
+// the jump bit is added at the shortcut. move_step does all the movement,
+// against the same boxes the render and the collision read (world_boxes,
+// mission_boxes), so props are avoided by planning, never by moving the bot.
+//
+// Routes per seed: the district (start to goal), infiltration with the
+// jump shortcut when the mission has one (the low shortcut box is left out
+// of the planning grid only; a leg whose path would hit the box is planned
+// via the box centre, so the bot lines up and jumps it head on), and
+// infiltration without jump (no jump bit is ever set). Chase is not a
+// fourth route: it replays the no-jump route, untimed first, then with the
+// time limit mission_with_time_limit sets from its own measured ticks, as a
+// control of that limit (no pursuit is simulated).
+//
+// The physics world is built once per play from the closed-door boxes and
+// rebuilt once when the door opens; it is never rebuilt per tick. Every play
+// records its input log and hash chain; an accepted play is replayed bit for
+// bit through the same tick. Rejections are typed (no_target, no_mission,
+// no_path, blocked, penetration, fell, move_error, timeout, time_up,
+// diverged) with the seed, the end position and the log, so each one is
+// replayable with proofs --controller 1 --seed S. A no_mission rejection also
+// carries the detailed MissionRefusal reason, and the report gives the total
+// rejection count next to the capped rejects list.
+//
+// The gate checks the success rate per variant and overall, the no-jump
+// variant never setting a jump bit, and zero diverged replays. The limits
+// are set from the measured distribution over 5 lots of 1000 seeds with a
+// written margin (see the const block below). The report also compares each
+// play with the old walk bot (pf_district_run, pf_ms_one): seeds where the
+// accepted verdict or the tick count diverge, with example seeds.
+
+/// Horizontal distance from the capsule centre to the shortcut box that
+/// triggers the jump. On a face approach this is the old 3 m centre rule
+/// (the face lies 2 m from the cell centre); around a corner it fires 1 m
+/// before contact, early enough for the jump apex to clear the low box.
+const RC_JUMP_RECT: f32 = 1.0f32
+/// Below this height the play has fallen through the world.
+const RC_FELL_Y: f32 = -0.5f32
+/// Overlap depth beyond the controller skin that counts as a penetration.
+const RC_PENETRATION_EPS: f32 = 0.02f32
+/// Penetration check period, in ticks.
+const RC_PENETRATION_EVERY: u64 = 8u64
+/// Planning clearance of the navigation grid: the old gates value (0.40),
+/// above the capsule radius (0.35); the walker follows the planned segments
+/// with the proven lane steering, so the path keeps a margin the capsule
+/// can hold, and fewer targets get snapped to a neighbour open cell.
+const RC_PLAN_RADIUS: f32 = 0.40f32
+/// Below this batch size the rate limits are not judged.
+const RC_JUDGED_FROM: u64 = 100u64
+/// Gate limits, set from the measured distribution over 5 lots of 1000 seeds
+/// (bases 0, 12345, 40000, 77777, 999983): worst lot overall 995 permille,
+/// district 1000 permille (5000/5000 plays), infiltration, no_jump and chase
+/// 994 permille. Each limit keeps a written 10 permille margin below the
+/// worst measured lot. The only measured rejections are generator no_mission
+/// refusals (17 seeds over 5000); every controller cause (blocked,
+/// penetration, fell, move_error, timeout, diverged) measured zero over the
+/// 20000 plays (15000 distinct routes plus 5000 chase replays of the no-jump
+/// route; distinct-route success 14966/15000 = 997 permille).
+const RC_MIN_SUCCESS_PERMILLE: u64 = 985u64
+const RC_MIN_DISTRICT_PERMILLE: u64 = 990u64
+const RC_MIN_INFILTRATION_PERMILLE: u64 = 984u64
+const RC_MIN_NO_JUMP_PERMILLE: u64 = 984u64
+const RC_MIN_CHASE_PERMILLE: u64 = 984u64
+
+/// Why a controller play stopped. Accepted is code 0; the rejection causes
+/// are counted by code in the report.
+@derive(Copy)
+enum RcCause {
+    Accepted
+    NoTarget
+    NoMission
+    NoPath
+    Blocked
+    Penetration
+    Fell
+    MoveError
+    Timeout
+    TimeUp
+    Diverged
+}
+
+fn rc_cause_code(c: RcCause) -> u64 {
+    match c {
+        .Accepted => 0u64,
+        .NoTarget => 1u64,
+        .NoMission => 2u64,
+        .NoPath => 3u64,
+        .Blocked => 4u64,
+        .Penetration => 5u64,
+        .Fell => 6u64,
+        .MoveError => 7u64,
+        .Timeout => 8u64,
+        .TimeUp => 9u64,
+        .Diverged => 10u64,
+    }
+}
+
+fn rc_accepted(c: RcCause) -> bool {
+    rc_cause_code(c) == 0u64
+}
+
+/// The immutable context of one controller play: the grid frame, the start,
+/// key, goal and shortcut centres, the door approach centres, the mission
+/// (None for a plain district), the box lists before and after the door
+/// opens, the planning grids, and the controller config.
+struct RcCtx {
+    cell: f32
+    min_x: f32
+    min_z: f32
+    district: bool
+    m: Option<sang.env.procgen.MissionLayout>
+    start_x: f32
+    start_z: f32
+    key_x: f32
+    key_z: f32
+    door_cell: u64
+    goal_x: f32
+    goal_z: f32
+    shortcut: u64
+    sc_x0: f32
+    sc_z0: f32
+    sc_x1: f32
+    sc_z1: f32
+    approaches: Vec<(f32, f32)>
+    boxes_closed: Vec<sang.env.procgen.WorldBox>
+    boxes_open: Vec<sang.env.procgen.WorldBox>
+    nav_closed: sang.nav.grid.NavGrid
+    nav_open: sang.nav.grid.NavGrid
+    cfg: sang.r#move.controller.MoveConfig
+}
+
+/// The planning grid of a box list: a collision world over the district
+/// bounds, then a 1 m navigation grid with the controller radius, like the
+/// mission gate builds its own.
+fn rc_navgrid(d: sang.env.procgen.WorldDistrict, boxes: Vec<sang.env.procgen.WorldBox>, radius: f32) -> sang.nav.grid.NavGrid {
+    let world = sang.collision.collision_world_new_bounds(d.grid.cell, d.grid.min_x, d.grid.min_z, 9u64, 9u64)
+    for b in boxes {
+        let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(b.x0, b.z0, b.x1, b.z1))
+    }
+    let nw = (d.grid.cell * 9.0f32).to_i64().to_u64()
+    sang.nav.grid.navgrid_build(world, 1.0f32, d.grid.min_x, d.grid.min_z, nw, nw, radius)
+}
+
+/// The centre of a cell, in world metres.
+fn rc_center(d: sang.env.procgen.WorldDistrict, c: u64) -> math.Vec3 {
+    sang.env.procgen.proc_grid_center(d.grid, (c % 9u64).to_i64(), (c / 9u64).to_i64())
+}
+
+/// The context of a plain district play (no mission). None when the district
+/// has no goal.
+fn rc_ctx_district(d: sang.env.procgen.WorldDistrict) -> Option<RcCtx> {
+    if d.goal == sang.env.procgen.WORLD_NONE { return .None }
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let boxes = sang.env.procgen.world_boxes(d)
+    let start_c = sang.env.procgen.proc_grid_center(d.grid, 0i64, 4i64)
+    let goal_c = rc_center(d, d.goal)
+    let nav = rc_navgrid(d, boxes, RC_PLAN_RADIUS)
+    let nav2 = rc_navgrid(d, boxes, RC_PLAN_RADIUS)
+    .Some(RcCtx {
+        cell: d.grid.cell,
+        min_x: d.grid.min_x,
+        min_z: d.grid.min_z,
+        district: true,
+        m: .None,
+        start_x: start_c.x,
+        start_z: start_c.z,
+        key_x: 0.0f32,
+        key_z: 0.0f32,
+        door_cell: sang.env.procgen.MISSION_NONE,
+        goal_x: goal_c.x,
+        goal_z: goal_c.z,
+        shortcut: sang.env.procgen.MISSION_NONE,
+        sc_x0: 0.0f32,
+        sc_z0: 0.0f32,
+        sc_x1: 0.0f32,
+        sc_z1: 0.0f32,
+        approaches: [],
+        boxes_closed: boxes.clone(),
+        boxes_open: boxes,
+        nav_closed: nav,
+        nav_open: nav2,
+        cfg: cfg,
+    })
+}
+
+/// The context of a mission play. jump_variant leaves the low shortcut box
+/// out of the planning grids only, so the route crosses the shortcut cell
+/// and the bot jumps it; the physics boxes always keep it.
+fn rc_ctx_mission(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, jump_variant: bool) -> RcCtx {
+    let cfg = sang.r#move.controller.MoveConfig {}
+    let st_open = sang.env.procgen.MissionState { key_taken: true, door_open: true, goal_reached: false, failed: false, ticks: 0u64 }
+    let boxes_closed = sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new())
+    let boxes_open = sang.env.procgen.mission_boxes(d, m, st_open)
+    let nav_closed_boxes: Vec<sang.env.procgen.WorldBox> = []
+    let nav_open_boxes: Vec<sang.env.procgen.WorldBox> = []
+    for b in boxes_closed {
+        if !(jump_variant && b.kind == sang.env.procgen.MISSION_BOX_SHORTCUT) { nav_closed_boxes.push(b) }
+    }
+    for b in boxes_open {
+        if !(jump_variant && b.kind == sang.env.procgen.MISSION_BOX_SHORTCUT) { nav_open_boxes.push(b) }
+    }
+    let start_c = rc_center(d, m.start)
+    let key_c = rc_center(d, m.key)
+    let goal_c = rc_center(d, m.objective)
+    let sc_x0 = 0.0f32
+    let sc_z0 = 0.0f32
+    let sc_x1 = 0.0f32
+    let sc_z1 = 0.0f32
+    if m.shortcut != sang.env.procgen.MISSION_NONE {
+        sc_x0 = d.grid.min_x + (m.shortcut % 9u64).to_f32() * d.grid.cell
+        sc_z0 = d.grid.min_z + (m.shortcut / 9u64).to_f32() * d.grid.cell
+        sc_x1 = sc_x0 + d.grid.cell
+        sc_z1 = sc_z0 + d.grid.cell
+    }
+    let approaches: Vec<(f32, f32)> = []
+    for k in 0u64..4u64 {
+        match sang.env.procgen.world_step(m.door, k) {
+            .Some(n) => {
+                let nc = rc_center(d, n)
+                approaches.push((nc.x, nc.z))
+            },
+            .None => {},
+        }
+    }
+    RcCtx {
+        cell: d.grid.cell,
+        min_x: d.grid.min_x,
+        min_z: d.grid.min_z,
+        district: false,
+        m: .Some(m.clone()),
+        start_x: start_c.x,
+        start_z: start_c.z,
+        key_x: key_c.x,
+        key_z: key_c.z,
+        door_cell: m.door,
+        goal_x: goal_c.x,
+        goal_z: goal_c.z,
+        shortcut: m.shortcut,
+        sc_x0: sc_x0,
+        sc_z0: sc_z0,
+        sc_x1: sc_x1,
+        sc_z1: sc_z1,
+        approaches: approaches,
+        boxes_closed: boxes_closed,
+        boxes_open: boxes_open,
+        nav_closed: rc_navgrid(d, nav_closed_boxes, RC_PLAN_RADIUS),
+        nav_open: rc_navgrid(d, nav_open_boxes, RC_PLAN_RADIUS),
+        cfg: cfg,
+    }
+}
+/// The bot decision on top of the walker word: only the jump bit (at the
+/// shortcut box, grounded, on the ground, within RC_JUMP_RECT of the box,
+/// while moving). The direction word comes from sang.proofs.walk_bot_step,
+/// the proven lane steering of the old gates; all movement comes from
+/// move_step through js_step_core, and the bot never writes a position.
+fn rc_decide(base: u32, ctx: RcCtx, st: JsState) -> u32 {
+    let word = base
+    if ctx.shortcut != sang.env.procgen.MISSION_NONE && st.grounded && st.err == 0u64 && base != 0u32 && st.y + 0.3f32 < sang.env.procgen.MISSION_SHORTCUT_HEIGHT {
+        let dx = 0.0f32
+        if st.x < ctx.sc_x0 { dx = ctx.sc_x0 - st.x }
+        if st.x > ctx.sc_x1 { dx = st.x - ctx.sc_x1 }
+        let dz = 0.0f32
+        if st.z < ctx.sc_z0 { dz = ctx.sc_z0 - st.z }
+        if st.z > ctx.sc_z1 { dz = st.z - ctx.sc_z1 }
+        if dx * dx + dz * dz < RC_JUMP_RECT * RC_JUMP_RECT { word = word | JS_JUMP }
+    }
+    word
+}
+
+/// The mutant controller of the gate test: it never advances.
+priv fn rc_decide_idle(base: u32, ctx: RcCtx, st: JsState) -> u32 {
+    0u32
+}
+/// The result of one controller tick.
+struct RcTick {
+    st: JsState
+    mst: sang.env.procgen.MissionState
+    door_open: bool
+    rebuild: bool
+}
+
+/// One tick of the controller game: apply the word through the real
+/// controller, then advance the mission state from the new cell. Shared by
+/// the recording and the replay, so the same words give the same bits.
+fn rc_tick(ctx: RcCtx, mut w: sang.r#move.controller.MoveWorld, move st: JsState, mst: sang.env.procgen.MissionState, door_open: bool, word: u32) -> RcTick {
+    let nst = js_step_core(mut w, st, word, ctx.cfg)
+    let cell = pf_ms_cell(ctx.min_x, ctx.min_z, ctx.cell, nst.x, nst.z)
+    let nmst = mst
+    let ndoor = door_open
+    let rebuild = false
+    match ctx.m {
+        .Some(m) => {
+            let touched = sang.env.procgen.mission_adjacent(cell, m.door)
+            let m2 = sang.env.procgen.mission_state_step(mst, m, cell, touched)
+            if m2.door_open && !door_open { ndoor = true; rebuild = true }
+            nmst = m2
+        },
+        .None => {},
+    }
+    RcTick { st: nst, mst: nmst, door_open: ndoor, rebuild: rebuild }
+}
+
+/// The fingerprint of a controller tick: the controller state plus the
+/// mission flags and the door state.
+fn rc_hash(st: JsState, mst: sang.env.procgen.MissionState, door_open: bool) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, js_hash(st))
+    sang.proofs.proof_hash_bool(mut h, mst.key_taken)
+    sang.proofs.proof_hash_bool(mut h, mst.door_open)
+    sang.proofs.proof_hash_bool(mut h, mst.goal_reached)
+    sang.proofs.proof_hash_bool(mut h, mst.failed)
+    sang.proofs.proof_hash_u64(mut h, mst.ticks)
+    sang.proofs.proof_hash_bool(mut h, door_open)
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// Whether the capsule genuinely overlaps a box: the lower cap centre below
+/// the box top and the XZ circle inside the box rectangle by more than the
+/// epsilon. The controller keeps a skin separation, so a standing contact is
+/// not a penetration.
+fn rc_penetrated(boxes: Vec<sang.env.procgen.WorldBox>, st: JsState, radius: f32) -> bool {
+    let r = radius - RC_PENETRATION_EPS
+    for b in boxes {
+        if st.y + radius < b.height - RC_PENETRATION_EPS {
+            let cx = if st.x < b.x0 { b.x0 } else if st.x > b.x1 { b.x1 } else { st.x }
+            let cz = if st.z < b.z0 { b.z0 } else if st.z > b.z1 { b.z1 } else { st.z }
+            let dx = st.x - cx
+            let dz = st.z - cz
+            if dx * dx + dz * dz < r * r { return true }
+        }
+    }
+    false
+}
+
+/// The final-tick guard: an accepted play whose last state penetrates a box
+/// is a Penetration rejection, not an acceptance. It runs on the final tick
+/// in addition to the every-8-ticks sweep inside the loop.
+priv fn rc_final_guard(cause: RcCause, penetrated: bool) -> RcCause {
+    if rc_accepted(cause) && penetrated { RcCause.Penetration } else { cause }
+}
+
+/// Replays the recorded words through the same tick and checks the hash
+/// chain and the final bits, bit for bit.
+fn rc_replay_ok(ctx: RcCtx, log: sang.proofs.ReplayLog, chain: Vec<u64>, st: JsState, mst: sang.env.procgen.MissionState, door_open: bool) -> bool {
+    let s2 = js_initial(ctx.start_x, ctx.start_z, ctx.boxes_closed, ctx.cell, ctx.min_x, ctx.min_z)
+    let w = js_world(ctx.boxes_closed, ctx.cell, ctx.min_x, ctx.min_z)
+    let m2 = sang.env.procgen.mission_state_new()
+    let d2 = false
+    let cs = sang.proofs.proof_chain_new(log.seed)
+    let prints: Vec<u64> = []
+    for word in log.inputs {
+        let tk = rc_tick(ctx, mut w, s2, m2, d2, word)
+        s2 = tk.st
+        m2 = tk.mst
+        d2 = tk.door_open
+        if tk.rebuild { w = js_world(ctx.boxes_open, ctx.cell, ctx.min_x, ctx.min_z) }
+        prints.push(sang.proofs.proof_chain_step(mut cs, rc_hash(s2, m2, d2)))
+    }
+    if prints.len() != chain.len() { return false }
+    for i in 0u64..chain.len() {
+        if prints[i] != chain[i] { return false }
+    }
+    if s2.x.to_bits() != st.x.to_bits() || s2.y.to_bits() != st.y.to_bits() || s2.z.to_bits() != st.z.to_bits() { return false }
+    if s2.vx.to_bits() != st.vx.to_bits() || s2.vy.to_bits() != st.vy.to_bits() || s2.vz.to_bits() != st.vz.to_bits() { return false }
+    if s2.grounded != st.grounded || s2.err != st.err || s2.ticks != st.ticks { return false }
+    if m2.key_taken != mst.key_taken || m2.door_open != mst.door_open || m2.goal_reached != mst.goal_reached || m2.failed != mst.failed || m2.ticks != mst.ticks { return false }
+    d2 == door_open
+}
+
+/// The record of one controller play.
+struct RcPlay {
+    cause: RcCause
+    reason: str
+    key_cell: u64
+    door_cell: u64
+    objective_cell: u64
+    shortcut_cell: u64
+    leg: u64
+    tgt_x_mm: i64
+    tgt_z_mm: i64
+    vx_mm: i64
+    vz_mm: i64
+    last_word: u32
+    ticks: u64
+    x: f32
+    z: f32
+    log: sang.proofs.ReplayLog
+    chain: Vec<u64>
+    jump_bits: u64
+    max_step: f32
+}
+
+/// One rejected play, listed in the report with its reproduction command.
+struct RcReject {
+    seed: u64
+    variant: u64
+    cause: RcCause
+    reason: str
+    key_cell: u64
+    door_cell: u64
+    objective_cell: u64
+    shortcut_cell: u64
+    leg: u64
+    tgt_x_mm: i64
+    tgt_z_mm: i64
+    vx_mm: i64
+    vz_mm: i64
+    last_word: u32
+    x_mm: i64
+    z_mm: i64
+    ticks: u64
+}
+
+/// A play that never started, with its typed cause.
+fn rc_play_stub(cause: RcCause, seed: u64, reason: str) -> RcPlay {
+    RcPlay { cause: cause, reason: reason.clone(), key_cell: sang.env.procgen.MISSION_NONE, door_cell: sang.env.procgen.MISSION_NONE, objective_cell: sang.env.procgen.MISSION_NONE, shortcut_cell: sang.env.procgen.MISSION_NONE, leg: 0u64, tgt_x_mm: 0i64, tgt_z_mm: 0i64, vx_mm: 0i64, vz_mm: 0i64, last_word: 0u32, ticks: 0u64, x: 0.0f32, z: 0.0f32, log: sang.proofs.replay_new(seed), chain: [], jump_bits: 0u64, max_step: 0.0f32 }
+}
+
+/// Plans with the walker, but only accepts a path that really ends in the
+/// target cell: nav_find_path snaps a blocked goal to a nearby open cell and
+/// still reports reached, which would stop the bot metres short of the door
+/// (or the key) without ever touching it.
+/// The snap guard of a plan: the path reached and its last point lies in the
+/// target cell (nav_find_path snaps a blocked goal to a near open cell while
+/// still reporting reached).
+fn rc_path_ok(path: sang.nav.grid.NavPath, to_x: f32, to_z: f32, ctx: RcCtx) -> bool {
+    if !path.reached || path.points.len() == 0u64 { return false }
+    let last = path.points[path.points.len() - 1u64]
+    let c1 = pf_ms_cell(ctx.min_x, ctx.min_z, ctx.cell, last.0, last.1)
+    let c2 = pf_ms_cell(ctx.min_x, ctx.min_z, ctx.cell, to_x, to_z)
+    c1 == c2
+}
+
+/// True when the segment a-b touches the rect (Liang-Barsky clip).
+fn rc_seg_rect(ax: f32, az: f32, bx: f32, bz: f32, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+    let dx = bx - ax
+    let dz = bz - az
+    let t0 = 0.0f32
+    let t1 = 1.0f32
+    let ok = true
+    if dx > 0.0f32 || dx < 0.0f32 {
+        let ta = (x0 - ax) / dx
+        let tb = (x1 - ax) / dx
+        let lo = ta
+        let hi = tb
+        if ta > tb { lo = tb; hi = ta }
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 { ok = false }
+    } else {
+        if ax < x0 || ax > x1 { ok = false }
+    }
+    if ok {
+        if dz > 0.0f32 || dz < 0.0f32 {
+            let ta = (z0 - az) / dz
+            let tb = (z1 - az) / dz
+            let lo = ta
+            let hi = tb
+            if ta > tb { lo = tb; hi = ta }
+            if lo > t0 { t0 = lo }
+            if hi < t1 { t1 = hi }
+            if t0 > t1 { ok = false }
+        } else {
+            if az < z0 || az > z1 { ok = false }
+        }
+    }
+    ok
+}
+
+/// True when the path touches the shortcut box grown by the capsule radius:
+/// the lane would hit the low box, so the leg must line up with it.
+fn rc_path_hits_sc(points: Vec<(f32, f32)>, ctx: RcCtx) -> bool {
+    let r = ctx.cfg.radius
+    let x0 = ctx.sc_x0 - r
+    let z0 = ctx.sc_z0 - r
+    let x1 = ctx.sc_x1 + r
+    let z1 = ctx.sc_z1 + r
+    let n = points.len()
+    for i in 0u64..n {
+        let p = points[i]
+        if p.0 > x0 && p.0 < x1 && p.1 > z0 && p.1 < z1 { return true }
+        if i > 0u64 {
+            let a = points[i - 1u64]
+            if rc_seg_rect(a.0, a.1, p.0, p.1, x0, z0, x1, z1) { return true }
+        }
+    }
+    false
+}
+
+fn rc_plan_exact(mut bot: sang.proofs.WalkBot, g: sang.nav.grid.NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32, ctx: RcCtx) -> bool {
+    let scratch = sang.nav.grid.nav_scratch_new(g)
+    let path = sang.nav.grid.nav_find_path(g, mut scratch, from_x, from_z, to_x, to_z)
+    if !rc_path_ok(path, to_x, to_z, ctx) { return false }
+    sang.proofs.walk_bot_plan(mut bot, g, from_x, from_z, to_x, to_z)
+}
+
+/// Plans a leg like rc_plan_exact, but when the path would cross the low
+/// shortcut box (jump variant only: other missions have no shortcut), it
+/// plans to the box centre instead so the bot lines up with the box and
+/// jumps it head on instead of wedging on a corner. Returns 0 on failure,
+/// 1 when planned direct, 2 when planned via the shortcut centre.
+fn rc_plan_leg(mut bot: sang.proofs.WalkBot, g: sang.nav.grid.NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32, ctx: RcCtx) -> u64 {
+    let scratch = sang.nav.grid.nav_scratch_new(g)
+    let path = sang.nav.grid.nav_find_path(g, mut scratch, from_x, from_z, to_x, to_z)
+    if !rc_path_ok(path, to_x, to_z, ctx) { return 0u64 }
+    if ctx.shortcut != sang.env.procgen.MISSION_NONE && rc_path_hits_sc(path.points, ctx) {
+        let scx = (ctx.sc_x0 + ctx.sc_x1) / 2.0f32
+        let scz = (ctx.sc_z0 + ctx.sc_z1) / 2.0f32
+        let scratch2 = sang.nav.grid.nav_scratch_new(g)
+        let path2 = sang.nav.grid.nav_find_path(g, mut scratch2, from_x, from_z, scx, scz)
+        if rc_path_ok(path2, scx, scz, ctx) {
+            let _ = sang.proofs.walk_bot_plan(mut bot, g, from_x, from_z, scx, scz)
+            return 2u64
+        }
+    }
+    let _ = sang.proofs.walk_bot_plan(mut bot, g, from_x, from_z, to_x, to_z)
+    1u64
+}
+
+/// Plays one context with the real controller. The direction word comes from
+/// sang.proofs.walk_bot_step — the same proven lane steering the old gates
+/// use — planned with walk_bot_plan on the same boxes; only the movement
+/// differs: the word is applied through move_step (js_step_core), never
+/// through walk_apply_input. A leg whose path would cross the low shortcut
+/// box is planned via the box centre first (rc_plan_leg). The loop plans
+/// legs, checks the typed end
+/// conditions and records the log. An accepted play is replayed bit for bit;
+/// a mismatch becomes Diverged.
+/// Plans the door approach from the current position, trying each door
+/// neighbour like the mission gate does. Returns the approach centre and the
+/// rc_plan_leg code (1 direct, 2 via the shortcut centre), or None.
+fn rc_plan_approach(mut bot: sang.proofs.WalkBot, st: JsState, ctx: RcCtx) -> Option<(f32, f32, u64)> {
+    for a in ctx.approaches {
+        let code = rc_plan_leg(mut bot, ctx.nav_closed, st.x, st.z, a.0, a.1, ctx)
+        if code != 0u64 { return .Some((a.0, a.1, code)) }
+    }
+    .None
+}
+
+fn rc_play(ctx: RcCtx, seed: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> RcPlay {
+    let log = sang.proofs.replay_new(seed)
+    let chain: Vec<u64> = []
+    let cs = sang.proofs.proof_chain_new(seed)
+    let st = js_initial(ctx.start_x, ctx.start_z, ctx.boxes_closed, ctx.cell, ctx.min_x, ctx.min_z)
+    let w = js_world(ctx.boxes_closed, ctx.cell, ctx.min_x, ctx.min_z)
+    let mst = sang.env.procgen.mission_state_new()
+    let door_open = false
+    let key_cell = sang.env.procgen.MISSION_NONE
+    let door_cell = sang.env.procgen.MISSION_NONE
+    let objective_cell = sang.env.procgen.MISSION_NONE
+    let shortcut_cell = sang.env.procgen.MISSION_NONE
+    match ctx.m {
+        .Some(m) => {
+            key_cell = m.key
+            door_cell = m.door
+            objective_cell = m.objective
+            shortcut_cell = m.shortcut
+        },
+        .None => {},
+    }
+    // Leg 0: start to the key (missions) or to the goal (district), planned
+    // with the same walker the old gates use.
+    let bot = sang.proofs.walk_bot_new(RADIUS)
+    let tx = ctx.goal_x
+    let tz = ctx.goal_z
+    if !ctx.district {
+        tx = ctx.key_x
+        tz = ctx.key_z
+    }
+    let via_sc = false
+    let rtx = tx
+    let rtz = tz
+    let plan0 = rc_plan_leg(mut bot, ctx.nav_closed, ctx.start_x, ctx.start_z, tx, tz, ctx)
+    if plan0 == 0u64 {
+        return RcPlay { cause: RcCause.NoPath, reason: "", key_cell: key_cell, door_cell: door_cell, objective_cell: objective_cell, shortcut_cell: shortcut_cell, leg: 0u64, tgt_x_mm: (tx * 1000.0f32).to_i64(), tgt_z_mm: (tz * 1000.0f32).to_i64(), vx_mm: 0i64, vz_mm: 0i64, last_word: 0u32, ticks: 0u64, x: st.x, z: st.z, log: log, chain: chain, jump_bits: 0u64, max_step: 0.0f32 }
+    }
+    let leg = 0u64
+    let hold = 0u64
+    let cause = RcCause.Timeout
+    let jump_bits = 0u64
+    let max_step = 0.0f32
+    let px = st.x
+    let pz = st.z
+    let tgx = tx
+    let tgz = tz
+    if plan0 == 2u64 {
+        via_sc = true
+        tgx = (ctx.sc_x0 + ctx.sc_x1) / 2.0f32
+        tgz = (ctx.sc_z0 + ctx.sc_z1) / 2.0f32
+    }
+    let last_word = 0u32
+    for tick in 0u64..MISSION_TICK_CAP {
+        if !ctx.district {
+            if mst.goal_reached { cause = RcCause.Accepted; break }
+            if mst.failed { cause = RcCause.TimeUp; break }
+        }
+        let step = sang.proofs.walk_bot_step(mut bot, st.x, st.z, ctx.cfg.max_speed)
+        if step.stuck { cause = RcCause.Blocked; break }
+        if step.done {
+            if via_sc {
+                // reached the shortcut centre (on top of the low box or past
+                // it): plan the real leg target directly
+                let ok = false
+                if leg == 2u64 {
+                    ok = rc_plan_exact(mut bot, ctx.nav_open, st.x, st.z, rtx, rtz, ctx)
+                } else {
+                    ok = rc_plan_exact(mut bot, ctx.nav_closed, st.x, st.z, rtx, rtz, ctx)
+                }
+                if !ok { cause = RcCause.NoPath; break }
+                via_sc = false
+                tgx = rtx
+                tgz = rtz
+                hold = 0u64
+            } else {
+                if ctx.district { cause = RcCause.Accepted; break }
+                if leg == 0u64 {
+                    // plan the door approach from the current position, trying
+                    // each door neighbour like the mission gate does
+                    match rc_plan_approach(mut bot, st, ctx) {
+                        .Some(pair) => {
+                            rtx = pair.0
+                            rtz = pair.1
+                            tgx = pair.0
+                            tgz = pair.1
+                            if pair.2 == 2u64 {
+                                via_sc = true
+                                tgx = (ctx.sc_x0 + ctx.sc_x1) / 2.0f32
+                                tgz = (ctx.sc_z0 + ctx.sc_z1) / 2.0f32
+                            }
+                        },
+                        .None => { cause = RcCause.NoPath; break },
+                    }
+                    leg = 1u64
+                    hold = 0u64
+                } else if leg == 1u64 && door_open {
+                    // the door opened: plan the last leg on the open grid
+                    let code = rc_plan_leg(mut bot, ctx.nav_open, st.x, st.z, ctx.goal_x, ctx.goal_z, ctx)
+                    if code == 0u64 { cause = RcCause.NoPath; break }
+                    rtx = ctx.goal_x
+                    rtz = ctx.goal_z
+                    tgx = ctx.goal_x
+                    tgz = ctx.goal_z
+                    if code == 2u64 {
+                        via_sc = true
+                        tgx = (ctx.sc_x0 + ctx.sc_x1) / 2.0f32
+                        tgz = (ctx.sc_z0 + ctx.sc_z1) / 2.0f32
+                    }
+                    leg = 2u64
+                    hold = 0u64
+                } else {
+                    // done but the leg cannot advance (door still closed): hold,
+                    // and report blocked after the stuck window
+                    hold += 1u64
+                    if hold >= sang.proofs.WALK_STUCK_WINDOW { cause = RcCause.Blocked; break }
+                }
+            }
+        } else {
+            hold = 0u64
+        }
+        let word = decide(step.input, ctx, st)
+        last_word = word
+        if word & JS_JUMP != 0u32 { jump_bits += 1u64 }
+        sang.proofs.replay_push(mut log, word)
+        let tk = rc_tick(ctx, mut w, st, mst, door_open, word)
+        st = tk.st
+        mst = tk.mst
+        door_open = tk.door_open
+        if tk.rebuild { w = js_world(ctx.boxes_open, ctx.cell, ctx.min_x, ctx.min_z) }
+        chain.push(sang.proofs.proof_chain_step(mut cs, rc_hash(st, mst, door_open)))
+        // per-tick displacement: the bot never teleports
+        let sdx = st.x - px
+        let sdz = st.z - pz
+        let moved = std.f32.sqrt(sdx * sdx + sdz * sdz)
+        if moved > max_step { max_step = moved }
+        px = st.x
+        pz = st.z
+        if st.err != 0u64 { cause = RcCause.MoveError; break }
+        if st.y < RC_FELL_Y { cause = RcCause.Fell; break }
+        if tick % RC_PENETRATION_EVERY == 0u64 {
+            let boxes = if door_open { ctx.boxes_open } else { ctx.boxes_closed }
+            if rc_penetrated(boxes, st, ctx.cfg.radius) { cause = RcCause.Penetration; break }
+        }
+    }
+    if rc_accepted(cause) {
+        // the final tick is checked too, not only every 8 ticks
+        let fboxes = if door_open { ctx.boxes_open } else { ctx.boxes_closed }
+        cause = rc_final_guard(cause, rc_penetrated(fboxes, st, ctx.cfg.radius))
+    }
+    if rc_accepted(cause) {
+        if !rc_replay_ok(ctx, log, chain, st, mst, door_open) { cause = RcCause.Diverged }
+    }
+    RcPlay { cause: cause, reason: "", key_cell: key_cell, door_cell: door_cell, objective_cell: objective_cell, shortcut_cell: shortcut_cell, leg: leg, tgt_x_mm: (tgx * 1000.0f32).to_i64(), tgt_z_mm: (tgz * 1000.0f32).to_i64(), vx_mm: (st.vx * 1000.0f32).to_i64(), vz_mm: (st.vz * 1000.0f32).to_i64(), last_word: last_word, ticks: st.ticks, x: st.x, z: st.z, log: log, chain: chain, jump_bits: jump_bits, max_step: max_step }
+}
+
+/// Plays one seed with the real controller and returns the four plays in
+/// variant order: district, infiltration, infiltration_no_jump, chase.
+/// Chase is not a distinct route: it replays the no-jump route with a time
+/// limit derived from its own ticks (no pursuit is simulated).
+fn rc_seed_plays(d: sang.env.procgen.WorldDistrict, seed: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> Vec<RcPlay> {
+    let out: Vec<RcPlay> = []
+    match rc_ctx_district(d) {
+        .Some(ctx) => { out.push(rc_play(ctx, seed, decide)) },
+        .None => { out.push(rc_play_stub(RcCause.NoTarget, seed, "")) },
+    }
+    let gen0 = sang.env.procgen.mission_generate(d, seed, .Infiltration, false)
+    let reason0 = sang.env.procgen.mission_refusal_name(gen0.reason)
+    match gen0.layout {
+        .Some(m) => { out.push(rc_play(rc_ctx_mission(d, m, true), seed, decide)) },
+        .None => { out.push(rc_play_stub(RcCause.NoMission, seed, reason0)) },
+    }
+    let gen1 = sang.env.procgen.mission_generate(d, seed, .Infiltration, true)
+    let reason1 = sang.env.procgen.mission_refusal_name(gen1.reason)
+    match gen1.layout {
+        .Some(m) => { out.push(rc_play(rc_ctx_mission(d, m, false), seed, decide)) },
+        .None => { out.push(rc_play_stub(RcCause.NoMission, seed, reason1)) },
+    }
+    let gen2 = sang.env.procgen.mission_generate(d, seed, .Chase, false)
+    let reason2 = sang.env.procgen.mission_refusal_name(gen2.reason)
+    match gen2.layout {
+        .Some(m0) => {
+            let run0 = rc_play(rc_ctx_mission(d, m0, false), seed, decide)
+            if rc_accepted(run0.cause) {
+                let m = sang.env.procgen.mission_with_time_limit(d, m0, run0.ticks)
+                out.push(rc_play(rc_ctx_mission(d, m, false), seed, decide))
+            } else {
+                out.push(run0)
+            }
+        },
+        .None => { out.push(rc_play_stub(RcCause.NoMission, seed, reason2)) },
+    }
+    out
+}
+/// The accumulated report of one variant.
+struct RcVariantReport {
+    name: str
+    played: u64
+    succeeded: u64
+    causes: Vec<u64>
+    tick_hist: Vec<u64>
+    jump_bits_max: u64
+    jump_plays: u64
+    max_step: f32
+}
+
+fn rc_variant_new(name: str) -> RcVariantReport {
+    let causes: Vec<u64> = []
+    for _ in 0u64..11u64 { causes.push(0u64) }
+    RcVariantReport { name: name.clone(), played: 0u64, succeeded: 0u64, causes: causes, tick_hist: Vec.filled(MISSION_TICK_CAP + 1u64, 0u64), jump_bits_max: 0u64, jump_plays: 0u64, max_step: 0.0f32 }
+}
+
+fn rc_variant_add(move a: RcVariantReport, play: RcPlay) -> RcVariantReport {
+    a.played += 1u64
+    let code = rc_cause_code(play.cause)
+    a.causes[code] = a.causes[code] + 1u64
+    if code == 0u64 { a.succeeded += 1u64 }
+    let t = if play.ticks > MISSION_TICK_CAP { MISSION_TICK_CAP } else { play.ticks }
+    a.tick_hist[t] = a.tick_hist[t] + 1u64
+    if play.jump_bits > a.jump_bits_max { a.jump_bits_max = play.jump_bits }
+    if play.jump_bits > 0u64 { a.jump_plays += 1u64 }
+    if play.max_step > a.max_step { a.max_step = play.max_step }
+    a
+}
+
+fn rc_rate(v: RcVariantReport) -> u64 {
+    if v.played > 0u64 { v.succeeded * 1000u64 / v.played } else { 0u64 }
+}
+
+/// Result of a controller batch.
+struct RcReport {
+    first: u64
+    count: u64
+    variants: Vec<RcVariantReport>
+    div_outcome: u64
+    div_ticks: u64
+    div_skipped: u64
+    div_examples: Vec<str>
+    rejects: Vec<RcReject>
+    rejects_total: u64
+    played: u64
+    succeeded: u64
+    success_permille: u64
+    checks: Vec<DistrictCheck>
+    gate_ok: bool
+}
+
+/// One divergence example line: seed, variant, old and new verdicts, ticks.
+priv fn rc_div_example(seed: u64, v: u64, old_ok: bool, new_ok: bool, old_ticks: u64, new_ticks: u64) -> str {
+    let names = ["district", "infiltration", "infiltration_no_jump", "chase"]
+    let old_s = if old_ok { "accepted" } else { "rejected" }
+    let new_s = if new_ok { "accepted" } else { "rejected" }
+    let name = names[v]
+    "${seed}|${name}|old=${old_s}|new=${new_s}|old_ticks=${old_ticks}|new_ticks=${new_ticks}"
+}
+
+/// Plays seeds first .. first + count - 1 over the four variants with the
+/// real controller (three distinct routes plus the chase replay of the
+/// no-jump route), compares each play with the old walk bot, and gathers
+/// the gate figures. A rejected play never stops the batch.
+fn rc_controller_run(first: u64, count: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> RcReport fails { sang.assets.gltf.GlbError } {
+    let a0 = rc_variant_new("district")
+    let a1 = rc_variant_new("infiltration")
+    let a2 = rc_variant_new("infiltration_no_jump")
+    let a3 = rc_variant_new("chase")
+    let div_outcome = 0u64
+    let div_ticks = 0u64
+    let div_skipped = 0u64
+    let div_examples: Vec<str> = []
+    let rejects: Vec<RcReject> = []
+    let rejects_total = 0u64
+    for k in 0u64..count {
+        let seed = first + k
+        let d = sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
+        // the old walk bot on the same seed
+        let old_d = pf_district_run(seed, pf_gen_real)?
+        let old_d_status = pf_outcome_status(old_d.outcome)
+        let old_d_ok = old_d_status == "reached"
+        let old_d_ticks = old_d.log.inputs.len()
+        let old_m_ok: Vec<bool> = []
+        let old_m_ticks: Vec<u64> = []
+        for v in 0u64..3u64 {
+            let one = pf_ms_one(d, seed, v)
+            old_m_ok.push(one.playable)
+            old_m_ticks.push(one.ticks)
+        }
+        let plays = rc_seed_plays(d, seed, decide)
+        let i = 0u64
+        for p in plays {
+            let new_ok = rc_accepted(p.cause)
+            let new_ticks = p.ticks
+            let old_ok = if i == 0u64 { old_d_ok } else { old_m_ok[i - 1u64] }
+            let old_ticks = if i == 0u64 { old_d_ticks } else { old_m_ticks[i - 1u64] }
+            if i == 0u64 && old_d_status == "render_budget" {
+                // the old gate never played this seed: nothing to compare
+                div_skipped += 1u64
+            } else if new_ok != old_ok {
+                div_outcome += 1u64
+                if div_examples.len() < 24u64 { div_examples.push(rc_div_example(seed, i, old_ok, new_ok, old_ticks, new_ticks)) }
+            } else if new_ok && new_ticks != old_ticks {
+                div_ticks += 1u64
+                if div_examples.len() < 24u64 { div_examples.push(rc_div_example(seed, i, old_ok, new_ok, old_ticks, new_ticks)) }
+            }
+            if !new_ok {
+                rejects_total += 1u64
+                if rejects.len() < 64u64 {
+                    rejects.push(RcReject { seed: seed, variant: i, cause: p.cause, reason: p.reason.clone(), key_cell: p.key_cell, door_cell: p.door_cell, objective_cell: p.objective_cell, shortcut_cell: p.shortcut_cell, leg: p.leg, tgt_x_mm: p.tgt_x_mm, tgt_z_mm: p.tgt_z_mm, vx_mm: p.vx_mm, vz_mm: p.vz_mm, last_word: p.last_word, x_mm: (p.x * 1000.0f32).to_i64(), z_mm: (p.z * 1000.0f32).to_i64(), ticks: p.ticks })
+                }
+            }
+            if i == 0u64 {
+                a0 = rc_variant_add(move a0, p)
+            } else if i == 1u64 {
+                a1 = rc_variant_add(move a1, p)
+            } else if i == 2u64 {
+                a2 = rc_variant_add(move a2, p)
+            } else {
+                a3 = rc_variant_add(move a3, p)
+            }
+            i += 1u64
+        }
+    }
+    let variants: Vec<RcVariantReport> = []
+    variants.push(a0)
+    variants.push(a1)
+    variants.push(a2)
+    variants.push(a3)
+    let played = 0u64
+    let succeeded = 0u64
+    let diverged = 0u64
+    for v in variants {
+        played += v.played
+        succeeded += v.succeeded
+        diverged += v.causes[10u64]
+    }
+    let success_permille = if played > 0u64 { succeeded * 1000u64 / played } else { 0u64 }
+    let judged = count >= RC_JUDGED_FROM
+    let checks: Vec<DistrictCheck> = []
+    checks.push(pf_check("success_permille", success_permille, RC_MIN_SUCCESS_PERMILLE, false, judged))
+    checks.push(pf_check("district_success_permille", rc_rate(variants[0u64]), RC_MIN_DISTRICT_PERMILLE, false, judged))
+    checks.push(pf_check("infiltration_success_permille", rc_rate(variants[1u64]), RC_MIN_INFILTRATION_PERMILLE, false, judged))
+    checks.push(pf_check("no_jump_success_permille", rc_rate(variants[2u64]), RC_MIN_NO_JUMP_PERMILLE, false, judged))
+    checks.push(pf_check("chase_success_permille", rc_rate(variants[3u64]), RC_MIN_CHASE_PERMILLE, false, judged))
+    checks.push(pf_check("no_jump_jump_bits", variants[2u64].jump_bits_max, 0u64, true, true))
+    checks.push(pf_check("diverged_replays", diverged, 0u64, true, true))
+    let gate_ok = true
+    for c in checks {
+        if !c.pass { gate_ok = false }
+    }
+    RcReport { first: first, count: count, variants: variants, div_outcome: div_outcome, div_ticks: div_ticks, div_skipped: div_skipped, div_examples: div_examples, rejects: rejects, rejects_total: rejects_total, played: played, succeeded: succeeded, success_permille: success_permille, checks: checks, gate_ok: gate_ok }
+}
+/// The stable JSON report (schema_version 1) of a controller batch.
+fn rc_controller_json(r: RcReport) -> str {
+    let q = MS_Q
+    let gate_str = if r.gate_ok { "true" } else { "false" }
+    let dp = r.played - r.variants[3u64].played
+    let ds = r.succeeded - r.variants[3u64].succeeded
+    let dr = if dp > 0u64 { ds * 1000u64 / dp } else { 0u64 }
+    let names = ["district", "infiltration", "infiltration_no_jump", "chase"]
+    let cnames = ["accepted", "no_target", "no_mission", "no_path", "blocked", "penetration", "fell", "move_error", "timeout", "time_up", "diverged"]
+    let out = "{"
+    out.push("${q}schema_version${q}:1,${q}first${q}:${r.first},${q}count${q}:${r.count},${q}played${q}:${r.played},${q}succeeded${q}:${r.succeeded},${q}success_permille${q}:${r.success_permille},${q}distinct_played${q}:${dp},${q}distinct_succeeded${q}:${ds},${q}distinct_success_permille${q}:${dr},${q}chase_note${q}:${q}replays the no_jump route with a time limit from its own ticks; no pursuit simulated${q},${q}variants${q}:{")
+    for i in 0u64..r.variants.len() {
+        if i > 0u64 { out.push(",") }
+        let vname = names[i]
+        let vplayed = r.variants[i].played
+        let vsucc = r.variants[i].succeeded
+        let vrate = if vplayed > 0u64 { vsucc * 1000u64 / vplayed } else { 0u64 }
+        let p50 = pf_percentile(r.variants[i].tick_hist, vplayed, 50u64)
+        let p95 = pf_percentile(r.variants[i].tick_hist, vplayed, 95u64)
+        let tmax = 0u64
+        for t in 0u64..r.variants[i].tick_hist.len() {
+            if r.variants[i].tick_hist[t] > 0u64 { tmax = t }
+        }
+        let jmax = r.variants[i].jump_bits_max
+        let jplays = r.variants[i].jump_plays
+        let mm = (r.variants[i].max_step * 1000.0f32).to_i64().to_u64()
+        out.push("${q}${vname}${q}:{${q}played${q}:${vplayed},${q}succeeded${q}:${vsucc},${q}success_permille${q}:${vrate},${q}ticks_p50${q}:${p50},${q}ticks_p95${q}:${p95},${q}ticks_max${q}:${tmax},${q}jump_bits_max${q}:${jmax},${q}jump_plays${q}:${jplays},${q}max_step_mm${q}:${mm},${q}rejections${q}:{")
+        let first = true
+        for c in 1u64..11u64 {
+            if !first { out.push(",") }
+            first = false
+            let cname = cnames[c]
+            let ccount = r.variants[i].causes[c]
+            out.push("${q}${cname}${q}:${ccount}")
+        }
+        out.push("}}")
+    }
+    out.push("},${q}divergences${q}:{${q}outcome${q}:${r.div_outcome},${q}ticks${q}:${r.div_ticks},${q}skipped${q}:${r.div_skipped},${q}examples${q}:[")
+    for i in 0u64..r.div_examples.len() {
+        if i > 0u64 { out.push(",") }
+        let ex = r.div_examples[i]
+        out.push("${q}${ex}${q}")
+    }
+    out.push("]},${q}rejects${q}:[")
+    for i in 0u64..r.rejects.len() {
+        if i > 0u64 { out.push(",") }
+        let rseed = r.rejects[i].seed
+        let rvar = r.rejects[i].variant
+        let rcause = cnames[rc_cause_code(r.rejects[i].cause)]
+        let rreason = r.rejects[i].reason
+        let rkey = r.rejects[i].key_cell
+        let rdoor = r.rejects[i].door_cell
+        let robj = r.rejects[i].objective_cell
+        let rsc = r.rejects[i].shortcut_cell
+        let rleg = r.rejects[i].leg
+        let rtx = r.rejects[i].tgt_x_mm
+        let rtz = r.rejects[i].tgt_z_mm
+        let rvx = r.rejects[i].vx_mm
+        let rvz = r.rejects[i].vz_mm
+        let rword = r.rejects[i].last_word
+        let rx = r.rejects[i].x_mm
+        let rz = r.rejects[i].z_mm
+        let rticks = r.rejects[i].ticks
+        let rname = names[rvar]
+        out.push("{${q}seed${q}:${rseed},${q}variant${q}:${q}${rname}${q},${q}cause${q}:${q}${rcause}${q},${q}reason${q}:${q}${rreason}${q},${q}key${q}:${rkey},${q}door${q}:${rdoor},${q}objective${q}:${robj},${q}shortcut${q}:${rsc},${q}leg${q}:${rleg},${q}tgt_x_mm${q}:${rtx},${q}tgt_z_mm${q}:${rtz},${q}vx_mm${q}:${rvx},${q}vz_mm${q}:${rvz},${q}word${q}:${rword},${q}x_mm${q}:${rx},${q}z_mm${q}:${rz},${q}ticks${q}:${rticks},${q}replay${q}:${q}proofs --controller 1 --seed ${rseed}${q}}")
+    }
+    out.push("],${q}rejects_total${q}:${r.rejects_total},${q}checks${q}:{")
+    for i in 0u64..r.checks.len() {
+        if i > 0u64 { out.push(",") }
+        let cname = r.checks[i].name
+        let cvalue = r.checks[i].value
+        let climit = r.checks[i].limit
+        let cpass = if r.checks[i].pass { "true" } else { "false" }
+        out.push("${q}${cname}${q}:{${q}value${q}:${cvalue},${q}limit${q}:${climit},${q}pass${q}:${cpass}}")
+    }
+    out.push("},${q}gate_ok${q}:${gate_str}}")
+    out
+}
+
+/// The proofs --controller command: prints the JSON report; exit 0 when the
+/// gate passes, 4 when it fails, 2 on a usage error, 1 on an asset error.
+fn pf_controller_cmd(rest: [str]) -> u8 needs { std.sys.Stdio } {
+    let usage = "usage: proofs --controller <count> [--seed <first>]\n"
+    if rest.len() != 1u64 && !(rest.len() == 3u64 && rest[1u64] == "--seed") {
+        pf_out(usage)
+        return 2u8
+    }
+    let count = try { std.num.parse_u64(rest[0u64])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            pf_out(usage)
+            return 2u8
+        },
+    }
+    let first = 0u64
+    if rest.len() == 3u64 {
+        first = try { std.num.parse_u64(rest[2u64])? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                pf_out(usage)
+                return 2u8
+            },
+        }
+    }
+    if count == 0u64 {
+        pf_out(usage)
+        return 2u8
+    }
+    if !pf_seed_range_fits(first, count) {
+        pf_out("usage: the seed range goes past 18446744073709551615\n")
+        return 2u8
+    }
+    let report = try { rc_controller_run(first, count, rc_decide)? } catch {
+        err => {
+            pf_out("error: district geometry refused by the renderer: ${sang.assets.gltf.glb_error_message(err)}\n")
+            return 1u8
+        },
+    }
+    pf_out(rc_controller_json(report))
+    if report.gate_ok { 0u8 } else { 4u8 }
+}

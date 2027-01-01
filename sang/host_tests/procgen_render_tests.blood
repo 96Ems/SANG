@@ -1,0 +1,70 @@
+namespace sang.host_tests
+
+// GPU proof of the CPU render cost of a district scene: the counts computed
+// without a card (sang.env.procgen_geometry, through sang.render.proc_batch_cost)
+// match the counters of a real frame on one seed. The gaps are explained:
+// the color pass draws one instanced draw per model and per side range, so
+// the material buckets (lots) of a scene do not add draws; the shadow pass
+// draws only when a shadow-casting light is set, which this test does not set,
+// so the CPU shadow_draws are potential draws; culling is disabled so no
+// submitted instance is skipped (no occlusion gap).
+
+fn pr_upload(b: sang.render.ProcBatch) -> u64 needs { sang.core.render_api.GpuHost } fails { sang.assets.gltf.GlbError } {
+    let scene = sang.render.proc_batch_scene(b)
+    let data = sang.render.gpu_model_build_static(scene)?
+    sang.render.gpu_upload_static_model(data)
+}
+
+test "procgen render cost: the CPU counts match the submitted GPU stats on one seed" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "procgen-cost-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.render.gpu_cull_set_enabled(false)
+        let found = false
+        let d = sang.env.procgen.world_district(0u64, 0i64, 0i64, 0u64)
+        let m = sang.env.procgen.MissionLayout { kind: .Infiltration, start: 0u64, key: 0u64, door: 0u64, shortcut: 0u64, objective: 0u64, no_jump: false, closed_lo: 0u64, closed_hi: 0u64, time_limit: 0u64 }
+        for seed in 0u64..50u64 {
+            let dd = sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
+            let gen = sang.env.procgen.mission_generate(dd, seed, .Infiltration, false)
+            match gen.layout {
+                .Some(mm) => { d = dd; m = mm; found = true; break },
+                .None => {},
+            }
+        }
+        assert found
+        let st0 = sang.env.procgen.mission_state_new()
+        let cost_w = sang.env.procgen_geometry.world_render_cost(d)?
+        let cost_m = sang.env.procgen_geometry.mission_render_cost(d, m, st0)?
+        assert cost_w.triangles > 0u64
+        assert cost_m.triangles > cost_w.triangles
+        let id_w = pr_upload(sang.env.procgen_geometry.world_geometry(d))?
+        let id_g = pr_upload(sang.env.procgen_geometry.mission_geometry(d, m, st0))?
+        let id_k = pr_upload(sang.env.procgen_geometry.mission_markers(d, m))?
+        assert id_w != 0u64 && id_g != 0u64 && id_k != 0u64
+        defer sang.render.gpu_free_model(id_w)
+        defer sang.render.gpu_free_model(id_g)
+        defer sang.render.gpu_free_model(id_k)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        assert sang.render.gpu_submit_static_instance(id_w, math.Mat4.IDENTITY, white)
+        assert sang.render.gpu_submit_static_instance(id_g, math.Mat4.IDENTITY, white)
+        assert sang.render.gpu_submit_static_instance(id_k, math.Mat4.IDENTITY, white)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let st = sang.render.gpu_draw_stats()
+        assert st.models == 3u64
+        assert st.instances == cost_w.instances + cost_m.instances
+        assert st.draws == cost_w.draws + cost_m.draws
+        assert st.indices == (cost_w.triangles + cost_m.triangles) * 3u64
+        assert st.bytes_frame == 128u64 + cost_w.instance_bytes + cost_m.instance_bytes
+        assert st.bytes_static == 16u64 + cost_w.static_bytes + cost_m.static_bytes
+    }
+}

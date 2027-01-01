@@ -74,7 +74,11 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   an independent verifier that refuses a useless or lock-bypassing shortcut, a
   chase time limit computed from the measured route, and a no-jump variant that
   carries no shortcut; `proofs --missions N` plays every proposed mission
-  with the real bot and replays it bit for bit. Mission geometry is batched from
+  with the walk bot and replays it bit for bit; `proofs --controller N` plays every
+  seed with the real capsule controller (sang.move.controller) over three distinct
+  routes plus a chase replay of the no-jump route as a time-limit control, bit for
+  bit too.
+  Mission geometry is batched from
   the same boxes (`mission_geometry`, `mission_markers` in
   `sang.env.procgen_geometry`), with distinct colours for door, barriers and shortcut.
 - **Procedural terrain** (package `sang.env.procgen`,
@@ -539,8 +543,11 @@ are real memory costs.
   have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
   second itinerary). With the exact segment clearance of
   `sang.nav.grid`, 1000 of 1000 seeds are accepted. `proofs --district-map
-  <seed>` prints the map, the bot status and its positions. It does not measure jumping
-  variants or render budgets.
+  <seed>` prints the map, the bot status and its positions. It also measures the render
+  budget of every seed — the cost actually submitted, computed without a GPU by the same
+  builders the renderer uses — and rejects a seed over the limit with the `render_budget`
+  cause (value and limit in the JSON); jumping variants are measured by the missions gate,
+  not here.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):

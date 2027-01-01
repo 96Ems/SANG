@@ -114,7 +114,8 @@ the `@export("sang_gpu_frame")` hook in `sang/scene/render/gpu_hook.blood`
 pipeline, HDR, water, shadows, post, textures, cameras (`Camera`,
 `OrthoCamera`, `OrbitCamera`), `ModelTransform`, WGSL shaders, the synchronous
 resource loader (`resource_load_one` / `resource_load_sync`, `RES_*`), the CPU
-triangle batcher (`ProcBatch`, `proc_batch_*`), `glb_gpu.blood`,
+triangle batcher (`ProcBatch`, `proc_batch_*`, including `proc_batch_cost`, the render
+cost of a batch computed without a GPU), `glb_gpu.blood`,
 `glb_render.blood`, `mesh.blood` and `mouse_host.blood` (host mouse adapters
 and orthographic picking); it depends on `sang.core.base`, `sang.core.input`,
 `sang.core.render_api`, assets, math and `ui`; no dependency on
