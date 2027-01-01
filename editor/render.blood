@@ -8,8 +8,8 @@ namespace sang_editor
 // ============================================================================
 
 pub struct EditorRender {
-    pub plan: Option<sang.scene.runtime.SceneRuntimePlan>
     pub loaded: sang.scene.runtime.SceneLoadedModels
+    pub prepared: Option<sang.scene.render.SceneStaticPrepared>
     pub stage: sang.scene.render.SceneStage
     pub lights: Vec<sang.core.render_api.GpuLight>
     pub camera: sang.scene.runtime.SceneCameraPlan
@@ -24,7 +24,7 @@ pub struct EditorRender {
 }
 
 fn editor_empty_loaded() -> sang.scene.runtime.SceneLoadedModels {
-    sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [] }
+    sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [], fingerprint: 0u64 }
 }
 
 fn editor_empty_stage() -> sang.scene.render.SceneStage {
@@ -33,8 +33,8 @@ fn editor_empty_stage() -> sang.scene.render.SceneStage {
 
 pub fn editor_render_new() -> EditorRender {
     EditorRender {
-        plan: Option.None
         loaded: editor_empty_loaded()
+        prepared: Option.None
         stage: editor_empty_stage()
         lights: []
         camera: editor_fallback_camera()
@@ -52,9 +52,9 @@ pub fn editor_render_new() -> EditorRender {
 pub fn editor_render_free(mut r: EditorRender) needs { sang.core.render_api.GpuHost } {
     sang.scene.render.scene_loaded_models_free(r.loaded)
     r.loaded = editor_empty_loaded()
+    r.prepared = Option.None
     sang.scene.render.scene_stage_free(r.stage)
     r.stage = editor_empty_stage()
-    r.plan = Option.None
     r.initialized = false
     r.ok = false
 }
@@ -114,22 +114,22 @@ pub fn editor_render_sync(mut r: EditorRender, doc: sang.scene.SceneDoc, base_di
         },
     }
     let cam = r.camera.clone()
-    let empty_sprites: Vec<sang.render.FxSprite> = []
-    let _ = empty_sprites.len()
     let mut_mh = 0xcbf29ce484222325u64
     mut_mh = editor_hash_u64(mut_mh, plan.models.len())
     for m in plan.models {
         mut_mh = editor_hash_add(mut_mh, m.alias)
         mut_mh = editor_hash_add(mut_mh, m.path)
     }
-    if !r.initialized || mut_mh != r.model_sig || reload_gen != r.reload_gen {
+    let reload = !r.initialized || mut_mh != r.model_sig || reload_gen != r.reload_gen
+    if reload {
         r.model_sig = mut_mh
         r.reload_gen = reload_gen
         sang.scene.render.scene_loaded_models_free(r.loaded)
         r.loaded = editor_empty_loaded()
+        r.prepared = Option.None
         let load_res = sang.scene.render.scene_load_models_sync(doc, base_dir)
         match move load_res {
-            .Ok(l) => r.loaded = l,
+            .Ok(l) => { r.loaded = l },
             .Err(msg) => {
                 r.ok = false
                 r.error = msg
@@ -151,7 +151,7 @@ pub fn editor_render_sync(mut r: EditorRender, doc: sang.scene.SceneDoc, base_di
         r.stage = editor_empty_stage()
         let stage_res = sang.scene.render.scene_stage_upload(plan)
         match move stage_res {
-            .Ok(st) => r.stage = st,
+            .Ok(st) => { r.stage = st },
             .Err(msg) => {
                 r.ok = false
                 r.error = msg
@@ -161,9 +161,12 @@ pub fn editor_render_sync(mut r: EditorRender, doc: sang.scene.SceneDoc, base_di
             },
         }
     }
-    r.lights = sang.scene.render.scene_render_lights(plan)
+    let lights = sang.scene.render.scene_render_lights(plan)
+    // This point is reached only for a new document version. The preparation owns
+    // the whole plan (ambient, halos and shadow included), so it is always rebuilt.
+    r.prepared = Option.Some { value: sang.scene.render.scene_prepare_static(move plan, r.loaded) }
+    r.lights = lights
     r.camera = cam
-    r.plan = .Some(plan)
     r.synced_version = version
     r.initialized = true
     r.ok = true
@@ -172,13 +175,15 @@ pub fn editor_render_sync(mut r: EditorRender, doc: sang.scene.SceneDoc, base_di
 
 pub fn editor_render_frame(r: EditorRender, width: f32, height: f32) -> bool needs { sang.core.render_api.GpuHost } {
     if !r.ok { return false }
-    let plan = match r.plan.clone() {
+    let prep = match r.prepared {
         .Some(p) => p,
         .None => return false,
     }
-    let begin_ok = sang.scene.render.scene_render_begin(plan, r.camera, width, height, r.shadow_size, r.lights.view_of(), 0.0f32)
+    let plan = sang.scene.render.scene_prepared_plan(prep)
+    let begin_ok = sang.scene.render.scene_render_begin(plan, r.camera, width, height, r.shadow_size, r.lights.view_of(), 0.0f32, Option.Some { value: sang.scene.render.scene_prepared_shadow(prep) })
     if !begin_ok { return false }
-    let _ = sang.scene.render.scene_render_submit_decor(plan, r.loaded, r.stage)
+    let decor_res = sang.scene.render.scene_render_submit_decor(r.stage, prep, r.loaded)
+    if decor_res.is_err() { return false }
     let extra: Vec<sang.render.FxSprite> = []
     let _ = sang.scene.render.scene_render_submit_fx(plan, extra.view_of(), true)
     true
