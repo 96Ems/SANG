@@ -498,7 +498,7 @@ sang/core/input/         pure input package (namespace sang.core.input, caps [],
 sang/core/resources/     resource registry, async GLB/texture loading and hot reload package (namespace sang.core.resources, caps [], deps sang.core.render_api + sang.render + math; documented render/GPU coupling gap; 0 tests in package, 15 in sang.host_tests)
 sang/host_tests/         host-dependent resource/reload/GPU/glTF/texture/engine/audio-cost test program (namespace sang.host_tests, caps .Fs .Process .Stdio .Clock .Scheduler .Env; deps core.resources, render, core.render_api, platform.gpu/window/audio, scene.render, scene, ui, ui.tokens, math, minimal, assets.gltf/textures, core.platform_api; 242 tests)
 sang/anim/ik/            pure body/weapon IK and mesh contact points package (namespace sang.anim.ik, caps [], deps sang.collision + sang.assets.gltf + math; body_contact, weapon_contact, rig_points; 23 tests)
-sang/env/procgen/        pure procedural terrain, surface grid and district world package (namespace sang.env.procgen, caps [], deps sang.core.base + sang.assets.gltf + math; 34 tests)
+sang/env/procgen/        pure procedural terrain, surface grid, district world and missions package (namespace sang.env.procgen, caps [], deps sang.core.base + sang.assets.gltf + math; 42 tests)
 sang/env/procgen_geometry/ district batcher geometry (namespace sang.env.procgen_geometry, caps [], deps sang.env.procgen + sang.render + math; 6 tests)
 sang/env/particles/      pure aura emitter package (namespace sang.env.particles, caps [], deps sang.render + sang.assets.gltf + math; 8 tests)
 sang/nav/grid/           pure grid navigation package (namespace sang.nav.grid, caps [], deps sang.collision + math; 7 tests)
