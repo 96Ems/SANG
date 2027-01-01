@@ -405,13 +405,14 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
 
 `GpuEnv` uniform `@repr(C)` 752 bytes (47 vec4, align 16), whose size is
 checked by a test; flag bits
-`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64`.
+`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64, IBL=512`.
 Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 
 | Item | Signature |
 |---|---|
-| `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, wetness, intensity, detail_scale, fog_density |
+| `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, ibl_enabled, wetness, intensity, detail_scale, fog_density |
 | `gpu_env_set_enabled` / `set_neon_enabled` / `set_detail_enabled` / `set_wet_enabled` / `set_fog_enabled` / `set_view_directional` | `(on: bool) needs { GpuHost }` |
+| `gpu_env_set_ibl_enabled` | `(on: bool) needs { GpuHost }` — analytical split-sum environment reflections (sky radiance blurred by roughness x Karis `EnvBRDFApprox`) added on the default ambient path; off by default (branch not taken, bit-identical), independent of `gpu_env_set_enabled` whose path already includes the term |
 | `gpu_env_set_colors` | `(sky, horizon, ground: math.Vec3, intensity: f32)` — linear colors, negative/NaN ignored |
 | `gpu_env_set_neon` | `(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32)` — direction normalized, zero/negative/NaN ignored |
 | `gpu_env_set_view_dir` | `(dir: math.Vec3)` — direction TOWARD the observer, normalized with guard |
