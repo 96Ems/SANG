@@ -976,14 +976,24 @@ multiplier).
 
 ## Specular antialiasing by normal variation
 
-In the forward fragment shaders (4 variants) and the deferred passes
-(`fs_lighting`, `fs_lighting_ext`), the effective specular roughness is
-widened according to screen-space normal variation:
+In the forward fragment shaders (4 variants), the effective specular roughness
+is widened according to screen-space normal variation with quad derivatives:
 
 ```
 nvar = length(dpdx(n)) + length(dpdy(n))
 rough_aa = clamp(rough + nvar * 0.8, 0, 1)
 ```
+
+The deferred passes (`fs_lighting`, `fs_lighting_ext`) read the G-buffer
+neighbors instead (forward differences with clamped borders, sky reading as
+a zero normal): quad-anchored dpdx/dpdy jump under an odd one-pixel camera
+glide, which showed up as glide residue. Measured on the game 1 px glide
+(zone 5, 1080p): 0.506 -> 0.292 byte with SSAO and FXAA off, 0.440 -> 0.246
+byte with the full post chain, for +0.09 ms on the lighting pass (GTX 960,
+street --timings alternation; the four-tap central variant gained the same
+for +0.16 ms, over the +0.15 ms budget). The forward shaders keep dpdx/dpdy:
+their normals are interpolated varyings, with no G-buffer to read back in
+that pass.
 
 `rough_aa` replaces `rough` in `spec_power`/`spec` (forward), in
 `brdf_direct` calls (deferred) and in the IBL specular (`env_radiance` /
