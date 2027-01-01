@@ -226,8 +226,9 @@ pub fn scene_stage_free(stage: SceneStage) needs { sang.core.render_api.GpuHost 
 }
 
 /// Index of the first directional light, the shadow caster. Pure plan query:
-/// callers may compute it once at load and reuse it; scene_render_begin still
-/// accepts plans directly and computes it per call (a handful of lights).
+/// scene_prepare_static stores it in the preparation; scene_render_begin
+/// recomputes it per call only when no prepared shadow is passed
+/// (cinematics, a handful of lights).
 pub fn scene_shadow_caster(plan: sang.scene.runtime.SceneRuntimePlan) -> Option<u64> {
     for i in 0..plan.lights.len() {
         if plan.lights[i].light_type == .Directional { return Option.Some { value: i } }
@@ -347,8 +348,12 @@ pub fn scene_render_configure(plan: sang.scene.runtime.SceneRuntimePlan, cam: sa
 /// Starts one frame on the shared render path: camera, matrices, shadow
 /// light view-projection, light table, ambient/exposure, clear colour and
 /// visual time. Returns whether the light table was accepted.
-pub fn scene_render_begin(plan: sang.scene.runtime.SceneRuntimePlan, cam: sang.scene.runtime.SceneCameraPlan, width: f32, height: f32, shadow_size: u64, lights: [sang.core.render_api.GpuLight], visual_time: f32) -> bool needs { sang.core.render_api.GpuHost } {
-    let amb = plan.ambient.clone()
+/// The trailing shadow parameter carries the shadow light data prepared from
+/// the plan (scene_prepared_shadow): pass Option.Some to reuse it, or
+/// Option.None to recompute it from the plan per frame (cinematics, whose
+/// plan changes every frame). What still depends on the frame: the camera
+/// (cam), the light table (lights, animated by the caller) and visual_time.
+pub fn scene_render_begin(plan: sang.scene.runtime.SceneRuntimePlan, cam: sang.scene.runtime.SceneCameraPlan, width: f32, height: f32, shadow_size: u64, lights: [sang.core.render_api.GpuLight], visual_time: f32, shadow: Option<SceneShadowPrepared>) -> bool needs { sang.core.render_api.GpuHost } {
     let is_ortho = cam.projection == .Ortho
     sang.render.gpu_begin_frame()
     let vp = if is_ortho {
@@ -368,34 +373,51 @@ pub fn scene_render_begin(plan: sang.scene.runtime.SceneRuntimePlan, cam: sang.s
     sang.render.gpu_hdr_set_clip_planes(cam.near, cam.far)
     let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
     sang.render.gpu_fx_set_camera(to_eye, cam.near, cam.far)
-    let caster_opt = scene_shadow_caster(plan)
-    if amb.shadows && caster_opt is .Some(ci) {
-        let size = if shadow_size >= sang.render.GPU_SHADOW_SIZE_MIN && shadow_size <= sang.render.GPU_SHADOW_SIZE_MAX { shadow_size } else { sang.render.GPU_SHADOW_SIZE_DEFAULT }
-        sang.render.gpu_shadow_set_enabled(true)
-        sang.render.gpu_shadow_set_caster(ci)
-        sang.render.gpu_shadow_set_size(size)
-        sang.render.gpu_shadow_set_params(amb.shadow_bias, amb.shadow_normal_offset, amb.shadow_near, amb.shadow_far)
-        let dl = plan.lights[ci].clone()
-        let light_vp = sang.render.gpu_shadow_light_vp(amb.shadow_target, dl.direction, amb.shadow_distance, amb.shadow_half_extents, amb.shadow_near, amb.shadow_far)
-        sang.render.gpu_shadow_set_light_vp(light_vp)
-    } else {
-        sang.render.gpu_shadow_set_enabled(false)
+    match shadow {
+        .Some(sh) => {
+            if sh.enabled {
+                let size = if shadow_size >= sang.render.GPU_SHADOW_SIZE_MIN && shadow_size <= sang.render.GPU_SHADOW_SIZE_MAX { shadow_size } else { sang.render.GPU_SHADOW_SIZE_DEFAULT }
+                sang.render.gpu_shadow_set_enabled(true)
+                sang.render.gpu_shadow_set_caster(sh.caster)
+                sang.render.gpu_shadow_set_size(size)
+                sang.render.gpu_shadow_set_params(sh.bias, sh.normal_offset, sh.near, sh.far)
+                sang.render.gpu_shadow_set_light_vp(sh.light_vp)
+            } else {
+                sang.render.gpu_shadow_set_enabled(false)
+            }
+        },
+        .None => {
+            // Per-frame path for callers whose plan changes every frame.
+            let caster_opt = scene_shadow_caster(plan)
+            if plan.ambient.shadows && caster_opt is .Some(ci) {
+                let size = if shadow_size >= sang.render.GPU_SHADOW_SIZE_MIN && shadow_size <= sang.render.GPU_SHADOW_SIZE_MAX { shadow_size } else { sang.render.GPU_SHADOW_SIZE_DEFAULT }
+                sang.render.gpu_shadow_set_enabled(true)
+                sang.render.gpu_shadow_set_caster(ci)
+                sang.render.gpu_shadow_set_size(size)
+                sang.render.gpu_shadow_set_params(plan.ambient.shadow_bias, plan.ambient.shadow_normal_offset, plan.ambient.shadow_near, plan.ambient.shadow_far)
+                let light_vp = sang.render.gpu_shadow_light_vp(plan.ambient.shadow_target, plan.lights[ci].direction, plan.ambient.shadow_distance, plan.ambient.shadow_half_extents, plan.ambient.shadow_near, plan.ambient.shadow_far)
+                sang.render.gpu_shadow_set_light_vp(light_vp)
+            } else {
+                sang.render.gpu_shadow_set_enabled(false)
+            }
+        },
     }
     let lights_ok = sang.render.gpu_hdr_set_lights(lights)
-    sang.render.gpu_hdr_set_ambient(amb.ambient_color, amb.ambient_intensity)
-    sang.render.gpu_hdr_set_exposure(amb.exposure)
+    sang.render.gpu_hdr_set_ambient(plan.ambient.ambient_color, plan.ambient.ambient_intensity)
+    sang.render.gpu_hdr_set_exposure(plan.ambient.exposure)
     sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
     sang.render.gpu_env_set_rain(0.0f32, 0.0f32)
-    sang.render.gpu_set_clear_color(amb.clear_color.x, amb.clear_color.y, amb.clear_color.z, 1.0f32)
+    sang.render.gpu_set_clear_color(plan.ambient.clear_color.x, plan.ambient.clear_color.y, plan.ambient.clear_color.z, 1.0f32)
     sang.render.gpu_set_visual_time(visual_time)
     lights_ok
 }
 
 /// Submits the fixed decor (stage ground/props models, then scene instances).
 /// Takes the prepared static data from scene_prepare_static; the per-frame
-/// path does no model search and no matrix recalculation. Returns the first
-/// refusal reason: stale models, stale plan, or GPU refusal.
-pub fn scene_render_submit_decor(stage: SceneStage, prepared: sang.scene.runtime.SceneStaticPrepared, plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
+/// path does no model search and no matrix recalculation. The preparation
+/// owns its plan, so no plan parameter is needed and a stale plan cannot be
+/// submitted. Returns the first refusal reason: stale models or GPU refusal.
+pub fn scene_render_submit_decor(stage: SceneStage, prepared: SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
     let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
     let identity = sang.render.model_matrix(sang.render.ModelTransform {})
     if stage.ground_id != 0u64 {
@@ -404,7 +426,7 @@ pub fn scene_render_submit_decor(stage: SceneStage, prepared: sang.scene.runtime
     if stage.props_id != 0u64 {
         if !sang.render.gpu_submit_static_instance(stage.props_id, identity, white) { return Result.Err { error: .GpuRefused } }
     }
-    scene_submit_static(prepared, plan, loaded)
+    scene_submit_static(prepared, loaded)
 }
 
 /// Submits halo sprites declared in the scene plus optional animated sprites.

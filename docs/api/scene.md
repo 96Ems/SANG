@@ -128,13 +128,10 @@ Functions:
   `SceneWorld` settings with `scene_ambient_default()` and
   `scene_world_default()`.
 - `SceneRuntimePlan { ambient, world, models, cameras, instances, lights,
-  halos, markers, colliders, waters, basins, materials, ground, shapes,
-  content_hash }`. `content_hash` (FNV-1a over instance transforms) is assigned by
-  `scene_plan()` or `scene_plan_seal()`; `scene_submit_static` refuses a prepared
-  whose `plan_hash` differs.
-- `SceneModelResource { alias, path, resource_id }`,
-  `SceneLoadedModels { aliases, paths, model_ids, tex_ids, fingerprint }`,
-  `SceneStaticPrepared { fingerprint, plan_hash, model_ids, matrices, tints }`.
+  halos, markers, colliders, waters, basins, materials, ground, shapes }`.
+- `SceneModelResource { alias, path, resource_id }` and
+  `SceneLoadedModels { aliases, paths, model_ids, tex_ids, fingerprint }`.
+  `SceneStaticPrepared` lives in `sang.scene.render` (below): it owns its plan.
 - `scene_plan(scene)` — resolve groups, prefab instances (with named
   overrides) and `row` rules into world-space plans.
 - `scene_resolve_path(base_dir, rel)` and `scene_models_files(scene,
@@ -155,14 +152,23 @@ Functions:
 - Synchronous model loading: `scene_load_models_sync(scene, base_dir)` loads
   and materializes through `sang.render.resource_load_sync`;
   `scene_loaded_models_free(loaded)` frees models and textures.
-- Static decor submission is prepared once at load: `scene_prepare_static(plan,
-  loaded)` resolves every instance model alias to its GPU id, precomputes the
-  model matrices and stores the tints in a `SceneStaticPrepared`;
-  `scene_submit_static(prepared, plan, loaded)` submits without per-frame search
-  or matrix recalculation and returns `Result<(), StaticSubmitError>`:
-  `StaleModels` when the loaded models changed, `StalePlan` when the plan
-  content changed, `GpuRefused` on GPU rejection. A stale preparation can
-  never be submitted silently.
+- Static decor submission is prepared once at load: `scene_prepare_static(move
+  plan, loaded)` takes ownership of the plan, resolves every instance model
+  alias to its GPU id, precomputes the model matrices, stores the tints and
+  the shadow light data (caster index, light view-projection with its bounds,
+  bias params — all derived from the plan alone) in a `SceneStaticPrepared`
+  whose fields are private to this package. The plan is read through
+  `scene_prepared_plan(prepared)` (a read-only view) and taken back to be
+  modified with `scene_prepared_take_plan(prepared)`, which consumes the
+  preparation; prepare again afterwards. `scene_submit_static(prepared,
+  loaded)` takes no plan parameter, so a stale plan cannot be submitted at
+  all; it returns `Result<(), StaticSubmitError>`: `StaleModels` when the
+  loaded models changed (fingerprint check), `GpuRefused` on GPU rejection.
+  `scene_render_begin(..., shadow)` reuses the prepared shadow data when the
+  caller passes `Option.Some` (`scene_prepared_shadow(prepared)`) and
+  recomputes it per frame only for `Option.None` callers (cinematics, whose
+  plan changes every frame). What still depends on the frame: the camera, the
+  light table (animated by the caller) and the visual time.
 - Registry-backed helpers live here since V1.9: `scene_models_request(scene,
   base_dir, mut registry, request_channel)` (through
   `sang.core.resources.resource_request`) and `scene_models_gpu_id(registry,

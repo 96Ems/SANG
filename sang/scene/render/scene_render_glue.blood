@@ -96,28 +96,106 @@ pub fn scene_loaded_models_free(loaded: sang.scene.runtime.SceneLoadedModels) ne
     for t in loaded.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
 }
 
-/// Prepares static decor submission once at load time: resolves every
-/// instance model alias to its GPU id (one linear search per model, not per
-/// instance per frame), precomputes the model matrix and stores the tint.
-/// Call again after any model reload; the fingerprint tracks the loaded set.
-pub fn scene_prepare_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> sang.scene.runtime.SceneStaticPrepared {
+/// Shadow light data prepared from the plan alone: caster index, light
+/// view-projection with its bounds, and bias params. Camera, visual time and
+/// animation do not feed it. scene_render_begin consumes it when the caller
+/// passes Option.Some, and recomputes it per frame only for callers whose
+/// plan changes every frame (cinematics pass Option.None).
+@derive(Copy)
+pub struct SceneShadowPrepared {
+    priv enabled: bool
+    priv caster: u64
+    priv light_vp: math.Mat4
+    priv bias: f32
+    priv normal_offset: f32
+    priv near: f32
+    priv far: f32
+}
+
+/// Static decor submission prepared once at load time. It OWNS the plan:
+/// while a preparation exists the plan cannot be mutated, because every
+/// field is private to this package and the only way out is
+/// scene_prepared_take_plan, which consumes the preparation. Read the plan
+/// through scene_prepared_plan (a read-only view). To modify it, take it
+/// back, edit it and call scene_prepare_static again.
+/// scene_submit_static takes no plan parameter, so a stale plan cannot be
+/// submitted at all; the fingerprint still refuses a preparation made from
+/// an older loaded model set.
+pub struct SceneStaticPrepared {
+    priv plan: sang.scene.runtime.SceneRuntimePlan
+    priv fingerprint: u64
+    priv model_ids: Vec<u64>
+    priv matrices: Vec<math.Mat4>
+    priv tints: Vec<math.Vec4>
+    priv shadow: SceneShadowPrepared
+}
+
+/// Prepares static decor submission once at load time and takes ownership of
+/// the plan: resolves every instance model alias to its GPU id (one linear
+/// search per model, not per instance per frame), precomputes the model
+/// matrix, stores the tint and the shadow light data. Call again after any
+/// model reload or plan change (take the plan back first).
+pub fn scene_prepare_static(move plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> SceneStaticPrepared {
     let count = plan.instances.len()
-    let plan_hash = if plan.content_hash != 0u64 { plan.content_hash } else { sang.scene.runtime.scene_plan_content_hash(plan) }
-    let prepared = sang.scene.runtime.SceneStaticPrepared {
-        fingerprint: loaded.fingerprint,
-        plan_hash: plan_hash,
-        model_ids: Vec.with_capacity<u64>(count),
-        matrices: Vec.with_capacity<math.Mat4>(count),
-        tints: Vec.with_capacity<math.Vec4>(count),
-    }
+    let model_ids: Vec<u64> = Vec.with_capacity<u64>(count)
+    let matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(count)
+    let tints: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(count)
     for inst in plan.instances {
         let mid = sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) ?? 0u64
         let tr = scene_instance_transform(inst)
-        prepared.model_ids.push(mid)
-        prepared.matrices.push(sang.render.model_matrix(tr))
-        prepared.tints.push(inst.tint)
+        model_ids.push(mid)
+        matrices.push(sang.render.model_matrix(tr))
+        tints.push(inst.tint)
     }
-    prepared
+    let shadow = match scene_shadow_caster(plan) {
+        .Some(ci) => SceneShadowPrepared {
+            enabled: plan.ambient.shadows,
+            caster: ci,
+            light_vp: sang.render.gpu_shadow_light_vp(plan.ambient.shadow_target, plan.lights[ci].direction, plan.ambient.shadow_distance, plan.ambient.shadow_half_extents, plan.ambient.shadow_near, plan.ambient.shadow_far),
+            bias: plan.ambient.shadow_bias,
+            normal_offset: plan.ambient.shadow_normal_offset,
+            near: plan.ambient.shadow_near,
+            far: plan.ambient.shadow_far,
+        },
+        .None => SceneShadowPrepared {
+            enabled: false,
+            caster: 0u64,
+            light_vp: math.Mat4.IDENTITY,
+            bias: 0.0f32,
+            normal_offset: 0.0f32,
+            near: 0.0f32,
+            far: 0.0f32,
+        },
+    }
+    SceneStaticPrepared {
+        plan: plan,
+        fingerprint: loaded.fingerprint,
+        model_ids: model_ids,
+        matrices: matrices,
+        tints: tints,
+        shadow: shadow,
+    }
+}
+
+/// Read-only view of the plan owned by the preparation. The view cannot be
+/// written through; to modify the plan, take it back with
+/// scene_prepared_take_plan (which consumes the preparation) and prepare
+/// again.
+pub fn scene_prepared_plan(p: SceneStaticPrepared) -> view sang.scene.runtime.SceneRuntimePlan {
+    p.plan
+}
+
+/// Takes the plan back out of the preparation, consuming it. Modify the
+/// returned plan, then call scene_prepare_static again with the same loaded
+/// models. The preparation cannot be used after this call.
+pub fn scene_prepared_take_plan(move p: SceneStaticPrepared) -> sang.scene.runtime.SceneRuntimePlan {
+    let plan = move p.plan
+    plan
+}
+
+/// Shadow light data prepared from the plan alone, for scene_render_begin.
+pub fn scene_prepared_shadow(p: SceneStaticPrepared) -> SceneShadowPrepared {
+    p.shadow
 }
 
 /// Why a static decor submission was refused.
@@ -125,21 +203,17 @@ pub enum StaticSubmitError {
     /// The prepared fingerprint does not match the loaded models: the models
     /// were freed and reloaded since the preparation.
     StaleModels,
-    /// The prepared plan hash does not match the plan: instances moved,
-    /// rotated, scaled, retinted, added or removed since the preparation.
-    StalePlan,
     /// The GPU refused an instance submission.
     GpuRefused,
 }
 
 /// Submits precomputed static instances through the GPU instance pipeline.
-/// Refuses with StaleModels when the loaded models changed since preparation,
-/// with StalePlan when the plan content changed, with GpuRefused when the GPU
-/// rejects an instance. A stale preparation can never be submitted silently.
-pub fn scene_submit_static(prepared: sang.scene.runtime.SceneStaticPrepared, plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
+/// Takes no plan parameter: the preparation owns its plan, so a stale plan
+/// cannot be submitted. Refuses with StaleModels when the loaded models
+/// changed since preparation (fingerprint check), with GpuRefused when the
+/// GPU rejects an instance.
+pub fn scene_submit_static(prepared: SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
     if prepared.fingerprint != loaded.fingerprint { return Result.Err { error: .StaleModels } }
-    let current_hash = if plan.content_hash != 0u64 { plan.content_hash } else { sang.scene.runtime.scene_plan_content_hash(plan) }
-    if prepared.plan_hash != current_hash { return Result.Err { error: .StalePlan } }
     for i in 0..prepared.model_ids.len() {
         let mid = prepared.model_ids[i]
         if mid == 0u64 { return Result.Err { error: .GpuRefused } }
