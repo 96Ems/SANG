@@ -23,17 +23,19 @@ Three kinds of result, kept apart on purpose:
   not a GPU result and does not compare the two systems.
 - **Repeatable locally only.** Everything measured on the GTX 960 reference
   machine: the crowd and Street benchmarks above (frame times, p50/p95, GPU
-  passes), the byte-exact PNG hashes of `scripts/reference-hashes`, and the
-  collision timing test (`collision-bench` tag). These need a GPU, a stable driver,
-  and a quiet machine. CI does not run them and they are not proof on other
-  hardware.
+  passes), and the byte-exact PNG hashes of `scripts/reference-hashes`. These need a GPU,
+  a stable driver, and a quiet machine. The `bench`-tagged physics, navgrid and
+  reverb thresholds are not in the mandatory CI plans. `collision-bench` is the
+  exception: it runs in `contracts` on Linux and Windows and checks its frozen XZ
+  and 3D results there; its timing numbers are still not portable performance
+  evidence.
 
 Not measured anywhere yet: GPU frame times and captures on published hardware
 other than the reference machine, and Windows GPU speed.
 
 ### Portability evidence
 
-- Linux and Windows, physics checksum and the other portable tests: [run 53049395874](https://github.com/96Ems/SANG/actions/runs/53049395874) on commit 6f15925 (all jobs green). `contracts` on `ubuntu-24.04` and `windows-latest` runs the `sang_physics` set, which includes the pinned checksum test, and the core set: 335/335 tests on each system. The run on `main` after the merge is the one to cite once it exists.
+- Linux and Windows, physics checksum and the other portable tests: [run 53049395874](https://github.com/96Ems/SANG/actions/runs/53049395874) on commit 6f15925 (earlier implementation, all jobs green). The current run is recorded in PR #39; per-package counts come from its logs rather than a frozen total.
 - Repeatable on one driver: Street rendered twice on lavapipe (`ubuntu-24.04`) and WARP (`windows-latest`) in the same run, zero differing bytes, same run as above.
 
 ## What is measured

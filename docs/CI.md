@@ -1,109 +1,120 @@
 # Continuous integration
 
-Workflow: [`.github/workflows/contracts.yml`](../.github/workflows/contracts.yml). It runs on pushes and pull requests to `main`, on Linux (`ubuntu-24.04`) and Windows (`windows-latest`), from a clean clone. No secret, `permissions: contents: read`, every action pinned by SHA, Blood 0.0.26 and wgpu-native 29.0.1.1 downloaded and checked by SHA-256.
+Workflow: [.github/workflows/contracts.yml](../.github/workflows/contracts.yml). It runs on pushes and pull requests to main, on Linux (ubuntu-24.04) and Windows (windows-latest), from a clean clone. No secret, permissions: contents: read, every action pinned by SHA, Blood 0.0.26 and wgpu-native 29.0.1.1 downloaded and checked by SHA-256.
 
 | Job | Systems | What it proves |
 |---|---|---|
-| `coverage` | Linux | Every member of `workspace.blood` is tested or excluded with a reason (`scripts/check_ci_packages.py`, table below). |
-| `contracts` | Linux, Windows | `blood check`, lint of the contract packages, tests of physics, simulation, scenes, proofs and the pinned 10 000-step checksum, CLI and MCP build, MCP first-run and output contract (`scripts/mcp_contracts.py`). |
-| `portable-tests` | Linux, Windows | Tests of the other portable packages: editor headless, CLI, MCP (Windows skips the `symlink` tests), examples and vendored packages. Linux also runs the MCP symlink tests. |
-| `software-render` | Linux (lavapipe), Windows (WARP) | Street rendered twice headless at 1280x720; `scripts/software_render_check.py` checks the size, that the image is not blank or flat, and that both captures are identical. |
+| coverage | Linux | Every workspace member is declared in scripts/ci-packages.tsv, and the vendor/ui classification has no ambiguous file. |
+| contracts | Linux, Windows | blood check, lint of the contract packages, the gate test plan, CLI and MCP build, and the MCP first-run/output contract. The gate includes collision-bench and prints the pinned 10 000-step physics checksum. |
+| portable-tests | Linux, Windows | scripts/ci_tests.py run portable: the other portable packages, with per-package listed/executed/passed counts. Linux includes the MCP symlink tests; Windows skips them. |
+| ui-tests | Linux, Windows | scripts/ci_tests.py run ui: only vendor/ui files that need no real window, GPU or platform shell. Every exclusion prints its source reason. |
+| software-render | Linux (lavapipe), Windows (WARP) | A Street headless preflight requires an adapter, then scripts/ci_tests.py run software runs editor, sang.host_tests and Street tests. Street is rendered twice at 1280x720 and scripts/software_render_check.py checks size, content and repeatability. |
 
-Not in this workflow: GPU captures on published hardware and benchmarks (see [BENCHMARKS.md](BENCHMARKS.md)), the Windows symlink tests and their fixture (`windows.yml`, manual or on the `windows` branch), and packaging.
+Not in this workflow: GPU captures on published hardware, bench-tagged timing thresholds, the Windows symlink tests and their fixture (windows.yml, manual or on the windows branch), and packaging. The windows.yml viewer build is not a pull-request job.
 
-## Package coverage
+## Package coverage and execution proof
 
-`scripts/ci-packages.tsv` lists every workspace member with one status:
+scripts/ci-packages.tsv is the only package test plan. Workflow steps call scripts/ci_tests.py; they do not contain a second list of test targets. The columns are member, status, job and reason:
 
-- `test`: `blood test` runs it in `contracts` or `portable-tests`, on both systems.
-- `check`: no test file; `blood check` compiles it and the lint covers the contract packages.
-- `gpu`: its tests need a GPU adapter and silently pass without one. Not a portability proof on a runner without GPU.
-- `host`: its tests need a window or display host.
-- `bench`: a benchmark; not run in CI.
+- test: run by scripts/ci_tests.py in gate, portable, ui or software, on both systems.
+- partial: run only the classified host-independent files; a reason is required and ambiguous files fail the job.
+- check: no *_tests.blood file; blood check compiles it and the lint list covers the contract packages.
+- gpu: tests need a hardware GPU or a capability not provided by the software driver; a reason is required.
+- host: tests need a display host; a reason is required.
+- bench: a benchmark or timing-only test; a reason is required.
 
-The checker fails when a member is missing from the table, listed twice, unknown, when a `test` member has no test file or its namespace is not named in `contracts.yml`, when a `check` member has tests, or when an excluded member has no reason. Adding a package therefore means choosing one of these statuses.
+The checker fails when a member is missing, listed twice or unknown, when a test/partial member has no job or test file, when a check member has tests, or when an excluded member has no reason. For each batch, ci_tests.py lists and runs the same targets, attributes Blood JSON choices to members by path, and fails on a missing choice, zero listed or executed test, cached verdict, skip, refusal, omission or non-zero exit. It prints listed/executed/passed for every package; a green global total is not a substitute for these checks.
 
-Tests tagged `collision-bench` (`sang/collision/collision_bench_tests.blood`) are timing measurements: `portable-tests` does not run them and they are not counted as proof.
+When a PR adds a workspace member, as #36 and #41 do, add its member/status/job/reason line to scripts/ci-packages.tsv in the same PR; coverage fails otherwise.
+For a tested member, choose test and a job (gate, portable, ui or software), or partial with a reason; do not add its namespace to contracts.yml because ci_tests.py derives the targets from the TSV.
+
+## Timing and software-driver limits
+
+The bench tag is skipped by every plan. The timing bounds in sang_physics/bench_tests.blood, sang/nav/grid/navgrid_tests.blood and the reverb test in sang/platform/audio/audio_host_cost_tests.blood therefore stay outside the mandatory jobs. Their functional controls remain in untagged tests: physics body creation, the navgrid accumulated-flow check, and the audio open/clip/place/send/play/pump/meter checks. The pinned solver determinism assertions are unchanged, and a separate test prints the checksum for the CI record.
+
+collision-bench is deliberately different: sang/collision/collision_bench_tests.blood runs in contracts/gate on Linux and Windows. Its frozen XZ and 3D checksums are functional checks; its timing numbers are not portable performance evidence. Other plans skip collision-bench.
+
+software-render builds Street and requires a headless capture before running its test plan. Street exit 2 (headless window refused) or 3 (GPU attach refused) fails the job, so an absent adapter cannot be reported as a successful GPU test. Tests that still contain intentional early-return paths are not independent evidence without this preflight. Software-driver compatibility and any incompatible test are recorded from the actual lavapipe and WARP runs, not inferred from a green total.
 
 ## Table
 
-The table is generated by `python3 scripts/check_ci_packages.py --markdown`.
+The table is generated by python3 scripts/check_ci_packages.py --markdown.
 
-| Package | Namespace | Status | Test files | In CI | Reason |
+| Package | Namespace | Status | Test files | CI job | Reason |
 |---|---|---|---:|---|---|
-| `sang/proofs` | `sang.proofs` | test | 3 | yes | - |
-| `sang/platform/input` | `sang.platform.input` | test | 1 | yes | - |
-| `sang/host_tests` | `sang.host_tests` | gpu | 30 | no | GPU readback and rendering; they return early without an adapter (if !sh.is_open() { return }). No proof on a runner without GPU. |
+| `sang/proofs` | `sang.proofs` | test | 3 | gate | - |
+| `sang/platform/input` | `sang.platform.input` | test | 1 | portable | - |
+| `sang/host_tests` | `sang.host_tests` | test | 29 | software | - |
 | `sang/core/resources` | `sang.core.resources` | check | 0 | no | - |
 | `sang/tools/profiler_gpu` | `sang.tools.profiler_gpu` | gpu | 1 | no | GPU timestamp measurements; without a GPU the test measures nothing. |
-| `sang/tools/bench_stats` | `sang.tools.bench_stats` | test | 1 | yes | - |
-| `sang/tools/profiler_cpu` | `sang.tools.profiler_cpu` | test | 1 | yes | - |
-| `sang/physics/visual` | `sang.physics.visual` | test | 2 | yes | - |
-| `sang/nav/grid` | `sang.nav.grid` | test | 1 | yes | - |
-| `sang/env/procgen` | `sang.env.procgen` | test | 2 | yes | - |
-| `sang/env/particles` | `sang.env.particles` | test | 1 | yes | - |
-| `sang/anim/ik` | `sang.anim.ik` | test | 3 | yes | - |
-| `sang/assets/audio` | `sang.assets.audio` | test | 1 | yes | - |
-| `sang/assets/gltf` | `sang.assets.gltf` | test | 6 | yes | - |
-| `sang/assets/textures` | `sang.assets.textures` | test | 1 | yes | - |
-| `sang/audio/core` | `sang.audio.core` | test | 2 | yes | - |
-| `sang/audio/procedural` | `sang.audio.procedural` | test | 1 | yes | - |
-| `sang/audio/spatial` | `sang.audio.spatial` | test | 1 | yes | - |
-| `sang/collision` | `sang.collision` | test | 4 | yes | - |
+| `sang/tools/bench_stats` | `sang.tools.bench_stats` | test | 1 | gate | - |
+| `sang/tools/profiler_cpu` | `sang.tools.profiler_cpu` | test | 1 | portable | - |
+| `sang/physics/visual` | `sang.physics.visual` | test | 2 | portable | - |
+| `sang/nav/grid` | `sang.nav.grid` | test | 1 | gate | - |
+| `sang/env/procgen` | `sang.env.procgen` | test | 2 | gate | - |
+| `sang/env/particles` | `sang.env.particles` | test | 1 | portable | - |
+| `sang/anim/ik` | `sang.anim.ik` | test | 3 | portable | - |
+| `sang/assets/audio` | `sang.assets.audio` | test | 1 | portable | - |
+| `sang/assets/gltf` | `sang.assets.gltf` | test | 6 | portable | - |
+| `sang/assets/textures` | `sang.assets.textures` | test | 1 | portable | - |
+| `sang/audio/core` | `sang.audio.core` | test | 2 | portable | - |
+| `sang/audio/procedural` | `sang.audio.procedural` | test | 1 | portable | - |
+| `sang/audio/spatial` | `sang.audio.spatial` | test | 1 | portable | - |
+| `sang/collision` | `sang.collision` | test | 4 | gate | - |
 | `sang/core/base` | `sang.core.base` | check | 0 | no | - |
-| `sang/core/input` | `sang.core.input` | test | 4 | yes | - |
-| `sang/core/io` | `sang.core.io` | test | 1 | yes | - |
+| `sang/core/input` | `sang.core.input` | test | 4 | portable | - |
+| `sang/core/io` | `sang.core.io` | test | 1 | portable | - |
 | `sang/core/platform_api` | `sang.core.platform_api` | check | 0 | no | - |
 | `sang/core/render_api` | `sang.core.render_api` | check | 0 | no | - |
-| `sang/core/serialize` | `sang.core.serialize` | test | 1 | yes | - |
-| `sang/core/time` | `sang.core.time` | test | 1 | yes | - |
-| `sang/core/tasks` | `sang.core.tasks` | test | 1 | yes | - |
-| `sang/film` | `sang.film` | test | 1 | yes | - |
-| `sang/move/controller` | `sang.move.controller` | test | 1 | yes | - |
-| `sang/move/bodies` | `sang.move.bodies` | test | 1 | yes | - |
-| `sang/platform/audio` | `sang.platform.audio` | test | 5 | yes | - |
+| `sang/core/serialize` | `sang.core.serialize` | test | 1 | portable | - |
+| `sang/core/time` | `sang.core.time` | test | 1 | gate | - |
+| `sang/core/tasks` | `sang.core.tasks` | test | 1 | portable | - |
+| `sang/film` | `sang.film` | test | 1 | portable | - |
+| `sang/move/controller` | `sang.move.controller` | test | 1 | gate | - |
+| `sang/move/bodies` | `sang.move.bodies` | test | 1 | gate | - |
+| `sang/platform/audio` | `sang.platform.audio` | test | 6 | portable | - |
 | `sang/platform/gpu` | `sang.platform.gpu` | check | 0 | no | - |
 | `sang/platform/window` | `sang.platform.window` | check | 0 | no | - |
-| `sang/render` | `sang.render` | test | 8 | yes | - |
-| `sang/scene` | `sang.scene` | test | 1 | yes | - |
-| `sang/scene/check` | `sang.scene.check` | test | 1 | yes | - |
+| `sang/render` | `sang.render` | test | 8 | portable | - |
+| `sang/scene` | `sang.scene` | test | 1 | portable | - |
+| `sang/scene/check` | `sang.scene.check` | test | 1 | gate | - |
 | `sang/scene/cine` | `sang.scene.cine` | check | 0 | no | - |
-| `sang/scene/cine/check` | `sang.scene.cine.check` | test | 1 | yes | - |
-| `sang/scene/ops` | `sang.scene.ops` | test | 1 | yes | - |
+| `sang/scene/cine/check` | `sang.scene.cine.check` | test | 1 | portable | - |
+| `sang/scene/ops` | `sang.scene.ops` | test | 1 | gate | - |
 | `sang/scene/render` | `sang.scene.render` | gpu | 1 | no | Scene rendering on the GPU (gpu_attach); excluded from portable CI. |
-| `sang/scene/runtime` | `sang.scene.runtime` | test | 1 | yes | - |
-| `sang_physics` | `sang_physics` | test | 17 | yes | - |
-| `sang_physics/queries` | `sang_physics.queries` | test | 2 | yes | - |
+| `sang/scene/runtime` | `sang.scene.runtime` | test | 1 | portable | - |
+| `sang_physics` | `sang_physics` | test | 17 | gate | - |
+| `sang_physics/queries` | `sang_physics.queries` | test | 2 | gate | - |
 | `viewer` | `sang_viewer` | check | 0 | no | - |
-| `cli` | `sang_cli` | test | 2 | yes | - |
-| `editor` | `sang_editor` | test | 1 | yes | - |
-| `mcp` | `sang_mcp` | test | 4 | yes | - |
+| `cli` | `sang_cli` | test | 2 | portable | - |
+| `editor` | `sang_editor` | test | 1 | software | - |
+| `mcp` | `sang_mcp` | test | 4 | portable | - |
 | `examples/minimal` | `minimal` | check | 0 | no | - |
 | `examples/physics` | `physics` | check | 0 | no | - |
 | `examples/weapon_proof` | `weapon_proof` | check | 0 | no | - |
 | `examples/debris_proof` | `debris_proof` | check | 0 | no | - |
 | `examples/corpse_proof` | `corpse_proof` | check | 0 | no | - |
 | `examples/crowd` | `crowd` | bench | 1 | no | GPU crowd benchmark (--bench); no unit tests; measurements in docs/BENCHMARKS.md. |
-| `examples/street` | `street` | gpu | 3 | no | GPU render tests that return early without a GPU window; the software-render job covers the capture. |
+| `examples/street` | `street` | test | 3 | software | - |
 | `examples/scale` | `scale` | check | 0 | no | - |
-| `examples/normal_map` | `normal_map` | test | 1 | yes | - |
+| `examples/normal_map` | `normal_map` | test | 1 | portable | - |
 | `examples/puddle_normal` | `puddle_normal` | check | 0 | no | - |
 | `examples/water` | `water` | check | 0 | no | - |
 | `examples/resload` | `resload` | check | 0 | no | - |
 | `examples/spatial` | `spatial` | check | 0 | no | - |
-| `examples/proofs` | `proofs` | test | 2 | yes | - |
-| `examples/move_probe` | `move_probe` | test | 1 | yes | - |
-| `examples/physics_queries` | `physics_queries` | test | 1 | yes | - |
-| `examples/tasks_probe` | `tasks_probe` | test | 1 | yes | - |
-| `examples/grid_sort` | `grid_sort` | test | 1 | yes | - |
-| `vendor/abi` | `abi` | test | 5 | yes | - |
+| `examples/proofs` | `proofs` | test | 2 | gate | - |
+| `examples/move_probe` | `move_probe` | test | 1 | portable | - |
+| `examples/physics_queries` | `physics_queries` | test | 1 | portable | - |
+| `examples/tasks_probe` | `tasks_probe` | test | 1 | portable | - |
+| `examples/grid_sort` | `grid_sort` | test | 1 | portable | - |
+| `vendor/abi` | `abi` | test | 5 | portable | - |
 | `vendor/image` | `image` | check | 0 | no | - |
-| `vendor/math` | `math` | test | 2 | yes | - |
-| `vendor/ui` | `ui` | host | 87 | no | Window and surface host tests (window_host, linux_shell, win_shell...); runners have no display. |
-| `vendor/ui.authority` | `ui.authority` | test | 1 | yes | - |
-| `vendor/ui.doc` | `ui.doc` | test | 1 | yes | - |
-| `vendor/ui.handoff` | `ui.handoff` | test | 1 | yes | - |
-| `vendor/ui.render_plan` | `ui.render_plan` | test | 1 | yes | - |
-| `vendor/ui.tokens` | `ui.tokens` | test | 7 | yes | - |
-| `vendor/verify` | `verify` | test | 20 | yes | - |
-check_ci_packages: ok, 75 members: bench=1, check=19, gpu=4, host=1, test=50
+| `vendor/math` | `math` | test | 2 | portable | - |
+| `vendor/ui` | `ui` | partial | 87 | ui | 22 host-independent files run in the ui job. Every other file is excluded by scripts/ci_tests.py with its exact Window, GPU or platform-shell source line; ambiguous files fail the job. |
+| `vendor/ui.authority` | `ui.authority` | test | 1 | portable | - |
+| `vendor/ui.doc` | `ui.doc` | test | 1 | portable | - |
+| `vendor/ui.handoff` | `ui.handoff` | test | 1 | portable | - |
+| `vendor/ui.render_plan` | `ui.render_plan` | test | 1 | portable | - |
+| `vendor/ui.tokens` | `ui.tokens` | test | 7 | portable | - |
+| `vendor/verify` | `verify` | test | 20 | portable | - |
+check_ci_packages: ok, 75 members: bench=1, check=19, gpu=2, host=0, partial=1, test=52

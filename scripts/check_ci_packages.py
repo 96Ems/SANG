@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check that every workspace member is tested or explicitly excluded in CI.
 
-Reads the member list of workspace.blood and scripts/ci-packages.tsv. It fails when
-a member is missing, listed twice or unknown; when a "test" member has no test file
-or its namespace is not named in .github/workflows/contracts.yml; when a "check"
-member has test files; or when an excluded member (gpu, host, bench) has no reason.
+Reads the member list of workspace.blood and scripts/ci-packages.tsv
+(member, status, job, reason). It fails when a member is missing, listed twice
+or unknown; when a "test" or "partial" member has no job, or no test file; when a
+"check" member has test files; or when an excluded member (gpu, host, bench) has no reason.
+The CI job that runs the tests is checked by scripts/ci_tests.py, which fails if a test
+of a listed package does not run.
 
 Usage: python3 scripts/check_ci_packages.py [--markdown]
 """
@@ -12,11 +14,14 @@ import re
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "scripts" / "ci-packages.tsv"
 WORKFLOW = ROOT / ".github" / "workflows" / "contracts.yml"
-STATUSES = {"test", "check", "gpu", "host", "bench"}
-NEEDS_REASON = {"gpu", "host", "bench"}
+STATUSES = {"test", "partial", "check", "gpu", "host", "bench"}
+JOBS = {"gate", "portable", "ui", "software"}
+NEEDS_REASON = {"gpu", "host", "bench", "partial"}
 
 
 def members():
@@ -34,6 +39,7 @@ def namespace(member):
 
 
 def manifest():
+    """member -> (status, job, reason)."""
     rows = {}
     errors = []
     for n, line in enumerate(MANIFEST.read_text().splitlines(), 1):
@@ -41,13 +47,14 @@ def manifest():
             continue
         parts = line.split("\t")
         if len(parts) < 2:
-            errors.append(f"{MANIFEST.name}:{n}: expected member<TAB>status[<TAB>reason]")
+            errors.append(f"{MANIFEST.name}:{n}: expected member<TAB>status<TAB>job<TAB>reason")
             continue
         member, status = parts[0], parts[1]
-        reason = parts[2].strip() if len(parts) > 2 else ""
+        job = parts[2].strip() if len(parts) > 2 else ""
+        reason = parts[3].strip() if len(parts) > 3 else ""
         if member in rows:
             errors.append(f"{member}: listed twice ({MANIFEST.name}:{n})")
-        rows[member] = (status, reason)
+        rows[member] = (status, job, reason)
     return rows, errors
 
 
@@ -82,7 +89,7 @@ def main():
     for m in all_members:
         if m not in rows:
             continue
-        status, reason = rows[m]
+        status, job, reason = rows[m]
         ns = namespace(m)
         count = len(tests.get(m, []))
         if status not in STATUSES:
@@ -90,17 +97,19 @@ def main():
             continue
         if status in NEEDS_REASON and not reason:
             errors.append(f"{m}: status {status} needs a reason")
-        if status == "test":
+        if status in ("test", "partial"):
+            if job not in JOBS:
+                errors.append(f"{m}: status {status} needs a job (one of {sorted(JOBS)})")
             if count == 0:
-                errors.append(f"{m}: status test but no *_tests.blood file")
-            if not re.search(r"(?<![\w.])" + re.escape(ns) + r"(?![\w.])", workflow):
-                errors.append(f"{m}: namespace {ns} is not named in {WORKFLOW.relative_to(ROOT)}")
+                errors.append(f"{m}: status {status} but no *_tests.blood file")
+            if job and f"ci_tests.py run {job}" not in workflow:
+                errors.append(f"{m}: job {job} is not run by {WORKFLOW.relative_to(ROOT)} (ci_tests.py run {job})")
         if status == "check" and count:
             errors.append(f"{m}: status check but {count} test file(s); classify it as test")
-        where = "yes" if status == "test" else "no"
+        where = job if status in ("test", "partial") else "no"
         table.append((m, ns, status, count, where, reason))
     if markdown:
-        print("| Package | Namespace | Status | Test files | In CI | Reason |")
+        print("| Package | Namespace | Status | Test files | CI job | Reason |")
         print("|---|---|---|---:|---|---|")
         for m, ns, status, count, where, reason in table:
             print(f"| `{m}` | `{ns}` | {status} | {count} | {where} | {reason or '-'} |")
