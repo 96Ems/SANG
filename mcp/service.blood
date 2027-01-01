@@ -349,11 +349,12 @@ fn mcp_write_inventory(mut writer: std.json.Writer, doc: sang.scene.SceneDoc) ->
     writer.end_object()
 }
 
-pub fn mcp_scene_propose(root: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
-    mcp_arguments(arguments, ["path", "base_hash", "operations"])?
+pub fn mcp_scene_propose(root: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs, std.sys.Env, ui.WindowHost, sang.core.render_api.GpuHost } fails { McpError } {
+    mcp_arguments(arguments, ["path", "base_hash", "operations", "preview"])?
     let relative = mcp_path_argument(arguments)?
     let base_hash = mcp_base_hash_argument(arguments)?
     let operations = mcp_parse_operations(arguments)?
+    let preview_request = mcp_parse_preview_arguments(arguments)?
     let loaded = mcp_load_scene(root, relative)?
     let doc = mcp_check_base(loaded, base_hash)?
     let next = mcp_apply_operations(doc, operations)?
@@ -365,6 +366,31 @@ pub fn mcp_scene_propose(root: str, arguments: std.json.Value) -> McpToolOutcome
     let canonical_base = sang.scene.scene_write(doc)
     let changed = canonical_base != candidate
     let canonicalized = loaded.file.text != canonical_base
+
+    // Optional preview, disabled by default: render the base and an isolated
+    // copy of the candidate into a per-proposal directory under the system
+    // temp dir. The proposal id never depends on the preview, and a scene
+    // that changes while the preview renders is refused as a stale base.
+    let preview_json: str = ""
+    match move preview_request {
+        .Some(request) => {
+            let temp_root = std.sys.temp_dir()
+            let root_tag = mcp_text_hash(root)
+            let slug = sang.scene.preview.preview_slug(relative)
+            slug.push("--")
+            slug.push(proposal_id[0u64..12u64].clone())
+            let dir = sang.scene.preview.preview_default_dir(temp_root, root_tag[0u64..16u64].clone(), slug)
+            if std.path.is_under_in(std.path.host_flavor(), dir, root) {
+                fail .Tool { kind: "invalid_preview", message: "The preview directory would land inside the server root; use a root outside the temp dir or omit preview" }
+            }
+            request.out_dir = dir
+            let report = sang.scene.preview.preview_run(doc, candidate, mcp_base_dir(loaded.path.absolute), temp_root, request)
+            mcp_preview_base_unchanged(root, relative, base_hash)?
+            preview_json = sang.scene.preview.preview_report_json(report)
+            ()
+        },
+        .None => (),
+    }
 
     let writer = std.json.Writer.new()
     mcp_begin_scene_result(mut writer, "scene.propose", loaded.path.relative)
@@ -386,8 +412,23 @@ pub fn mcp_scene_propose(root: str, arguments: std.json.Value) -> McpToolOutcome
     mcp_write_inventory(mut writer, next)
     writer.end_object()
     mcp_write_validation(mut writer, validation)
+    if !preview_json.is_empty() {
+        writer.field_raw("preview", preview_json) ?? ()
+    }
     writer.end_object()
     McpToolOutcome { structured_json: writer.finish() }
+}
+
+/// Refuses the proposal when the scene file changed while its preview was
+/// rendering: the base hash must still match once the render is done.
+fn mcp_preview_base_unchanged(root: str, relative: str, base_hash: str) -> () needs { std.sys.Fs } fails { McpError } {
+    let reloaded = mcp_load_scene(root, relative)?
+    if reloaded.file.hash != base_hash {
+        fail .Tool {
+            kind: "stale_base",
+            message: "Base hash mismatch for '${relative}': the scene changed while the preview was rendering; read the scene and create a new proposal",
+        }
+    }
 }
 
 fn mcp_write_candidate(absolute: str, candidate: str) -> () needs { std.sys.Fs } fails { McpError } {
@@ -509,7 +550,7 @@ pub fn mcp_scene_apply(root: str, arguments: std.json.Value) -> McpToolOutcome n
     }
 }
 
-pub fn mcp_call_tool(root: str, name: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs } fails { McpError } {
+pub fn mcp_call_tool(root: str, name: str, arguments: std.json.Value) -> McpToolOutcome needs { std.sys.Fs, std.sys.Env, ui.WindowHost, sang.core.render_api.GpuHost } fails { McpError } {
     if name == "scene.read" { return mcp_scene_read(root, arguments)? }
     if name == "scene.check" { return mcp_scene_check(root, arguments)? }
     if name == "scene.propose" { return mcp_scene_propose(root, arguments)? }

@@ -1,0 +1,146 @@
+namespace sang.scene.preview
+
+// ============================================================================
+// sang::scene::preview — pure image comparison on tight BGRA8 frame buffers.
+//
+// No GPU, no filesystem, no effects: the same inputs give the same bits on
+// every machine, so these functions are tested without a graphics card.
+//
+// The per-pixel test follows the pixelmatch approach (mapbox/pixelmatch,
+// ISC licence, https://github.com/mapbox/pixelmatch): RGB is converted to
+// YIQ (BT.601 weights) and a pixel counts as changed when the weighted
+// squared YIQ distance exceeds 35215 * threshold^2. The diff image keeps
+// unchanged pixels as a light grayscale of the after frame and paints
+// changed pixels magenta, like pixelmatch's diff output.
+// ============================================================================
+
+/// Default per-pixel threshold, pixelmatch's 0.1: the weighted squared YIQ
+/// distance must exceed 35215 * threshold * threshold to count as changed.
+pub const IMAGE_DIFF_DEFAULT_THRESHOLD: f32 = 0.1f32
+
+/// Full-scale weighted squared YIQ distance: 255^2 * (0.5053 + 0.3144 + 0.0979).
+priv const IMAGE_DIFF_FULL_SCALE: f32 = 35215.0f32
+
+/// Buffer geometry mismatch: the buffers are not tight BGRA8 frames of the
+/// requested width x height.
+@derive(Show)
+pub struct ImageDiffError {
+    pub message: str
+}
+
+/// Bounding box of the changed pixels, top-left origin, in pixels.
+@derive(Copy)
+pub struct ImageDiffBox {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// Comparison result of two same-size BGRA8 frames. box is None when no
+/// pixel changed.
+@derive(Copy)
+pub struct ImageDiff {
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub box: Option<ImageDiffBox>
+}
+
+/// Weighted squared YIQ distance between two BGRA8 pixels. Alpha is ignored:
+/// headless frames are opaque. BT.601 weights, as in pixelmatch.
+priv fn image_diff_pixel_delta(b0: u8, g0: u8, r0: u8, b1: u8, g1: u8, r1: u8) -> f32 {
+    let dr = r0.to_f32() - r1.to_f32()
+    let dg = g0.to_f32() - g1.to_f32()
+    let db = b0.to_f32() - b1.to_f32()
+    let dy = 0.29894f32 * dr + 0.58716f32 * dg + 0.11408f32 * db
+    let di = 0.59598f32 * dr - 0.27417f32 * dg - 0.32180f32 * db
+    let dq = 0.21147f32 * dr - 0.52262f32 * dg + 0.31115f32 * db
+    0.5053f32 * dy * dy + 0.3144f32 * di * di + 0.0979f32 * dq * dq
+}
+
+/// Checks that both buffers are tight BGRA8 frames of width x height pixels.
+priv fn image_diff_check_size(before: [u8], after: [u8], width: u64, height: u64, what: str) -> Result<(), ImageDiffError> {
+    let expected = width * height * 4u64
+    let got0 = before.len()
+    let got1 = after.len()
+    if got0 != expected || got1 != expected {
+        return Result.Err { error: ImageDiffError { message: "${what}: expected ${expected} bytes for ${width}x${height} BGRA8, got ${got0} and ${got1}" } }
+    }
+    Result.Ok { value: () }
+}
+
+/// Compares two tight BGRA8 frames of width x height pixels and counts
+/// the pixels whose weighted squared YIQ distance exceeds the threshold.
+pub fn image_diff_compare(before: [u8], after: [u8], width: u64, height: u64, threshold: f32) -> Result<ImageDiff, ImageDiffError> {
+    image_diff_check_size(before, after, width, height, "image_diff_compare")?
+    let limit = IMAGE_DIFF_FULL_SCALE * threshold * threshold
+    let changed = 0u64
+    let min_x = width
+    let min_y = height
+    let max_x = 0u64
+    let max_y = 0u64
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4u64
+            let delta = image_diff_pixel_delta(before[i], before[i + 1u64], before[i + 2u64], after[i], after[i + 1u64], after[i + 2u64])
+            if delta > limit {
+                changed += 1u64
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+        }
+    }
+    let box: Option<ImageDiffBox> = if changed == 0u64 {
+        Option.None
+    } else {
+        Option.Some { value: ImageDiffBox { x: min_x, y: min_y, width: max_x - min_x + 1u64, height: max_y - min_y + 1u64 } }
+    }
+    Result.Ok { value: ImageDiff { changed_pixels: changed, total_pixels: width * height, box: box } }
+}
+
+/// Builds the RGB diff image (row-major, width*height*3 bytes): unchanged
+/// pixels keep a light grayscale of the after frame, changed pixels are
+/// painted magenta.
+pub fn image_diff_rgb(before: [u8], after: [u8], width: u64, height: u64, threshold: f32) -> Result<Vec<u8>, ImageDiffError> {
+    image_diff_check_size(before, after, width, height, "image_diff_rgb")?
+    let limit = IMAGE_DIFF_FULL_SCALE * threshold * threshold
+    let out: Vec<u8> = Vec.with_capacity<u8>(width * height * 3u64)
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4u64
+            let delta = image_diff_pixel_delta(before[i], before[i + 1u64], before[i + 2u64], after[i], after[i + 1u64], after[i + 2u64])
+            if delta > limit {
+                out.push(255u8)
+                out.push(0u8)
+                out.push(255u8)
+            } else {
+                let luma = 0.29894f32 * after[i + 2u64].to_f32() + 0.58716f32 * after[i + 1u64].to_f32() + 0.11408f32 * after[i].to_f32()
+                let gray = (luma * 0.25f32 + 191.25f32).to_u8()
+                out.push(gray)
+                out.push(gray)
+                out.push(gray)
+            }
+        }
+    }
+    Result.Ok { value: out }
+}
+
+/// Converts a tight BGRA8 frame to row-major RGB8 (alpha dropped), the
+/// layout sang.assets.textures.encode_png_rgb expects.
+pub fn image_diff_bgra_to_rgb(pixels: [u8], width: u64, height: u64) -> Result<Vec<u8>, ImageDiffError> {
+    let expected = width * height * 4u64
+    let got = pixels.len()
+    if got != expected {
+        return Result.Err { error: ImageDiffError { message: "image_diff_bgra_to_rgb: expected ${expected} bytes for ${width}x${height} BGRA8, got ${got}" } }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(width * height * 3u64)
+    for i in 0..(width * height) {
+        let p = i * 4u64
+        out.push(pixels[p + 2u64])
+        out.push(pixels[p + 1u64])
+        out.push(pixels[p])
+    }
+    Result.Ok { value: out }
+}

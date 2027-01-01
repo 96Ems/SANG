@@ -18,6 +18,17 @@ truth.
 env -u LD_LIBRARY_PATH ./out/sang-mcp --root /absolute/or/resolved/project
 ```
 
+**Runtime prerequisite:** the server links the GPU host for the opt-in preview, so
+the wgpu-native runtime library must be loadable when the executable starts:
+`libwgpu_native.so` on Linux (the link rpath points at the wgpu-native prefix) and
+`wgpu_native.dll` on Windows (next to `sang-mcp.exe`, in System32, or on `PATH`;
+D3D12 shader compilation also loads `dxcompiler.dll` and `dxil.dll`). Before the
+preview work the server had no GPU dependency and started without the library;
+now a machine without it cannot start the executable at all (Windows reports
+0xC0000135), even for clients that never request a preview. Without a usable
+adapter the server still starts and answers every preview with
+`status: unavailable` and a reason.
+
 `--root` is mandatory. The server resolves it to a canonical directory and
 refuses a non-directory. A client configuration normally contains only:
 
@@ -88,7 +99,7 @@ The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
 |---|---|---|---|
 | `scene.read` | one rooted `.scene` | never | Raw scene text, byte count and SHA-256 `base_hash` |
 | `scene.check` | scene and referenced assets | never | Shared scene diagnostics plus cinematic diagnostics for format 2; no fix is applied |
-| `scene.propose` | base scene and candidate assets | never | Top-level `SceneOp` batch in memory, canonical candidate, semantic diff and validation |
+| `scene.propose` | base scene and candidate assets | never (preview images go to the system temp dir) | Top-level `SceneOp` batch in memory, canonical candidate, semantic diff, validation and optional render preview |
 | `scene.apply` | base, batch and candidate assets | explicit atomic replace only | Re-read under a sidecar lock, reject stale/conflicting input, validate, write and verify |
 
 Every tool result, success or `isError: true`, returns `content` with a text
@@ -115,6 +126,79 @@ failures use `isError: true` and:
 
 Malformed JSON-RPC, unknown methods and unknown tools use protocol errors.
 Input schema violations use `-32602`; malformed JSON uses `-32700`.
+
+### Render preview (opt-in)
+
+`scene.propose` accepts an optional `preview` object, disabled by default so
+plain proposals stay fast and compatible. When present, the server renders the
+base scene and an **isolated copy** of the candidate (written as
+`candidate.scene` inside the preview directory, never the original file)
+through each requested camera with the shared headless render path
+(`sang.scene.render.scene_render_headless`), compares the frames and adds a
+`preview` object to the proposal result:
+
+```json
+{
+  "status": "ok",
+  "directory": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6",
+  "width": 640,
+  "height": 360,
+  "cameras": [
+    {
+      "id": "main",
+      "width": 640,
+      "height": 360,
+      "before_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6/main-before.png",
+      "after_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6/main-after.png",
+      "diff_png": "<temp>/sang-preview-0123456789abcdef/scene.scene--1a2b3c4d--a1b2c3d4e5f6/main-diff.png",
+      "changed_pixels": 157572,
+      "total_pixels": 230400,
+      "changed_ratio": 0.6839,
+      "bbox": { "x": 0, "y": 0, "width": 640, "height": 360 }
+    }
+  ],
+  "budgets": {
+    "instances": { "status": "measured", "before": 12, "after": 12, "delta": 0 },
+    "textures": { "status": "not_measured", "reason": "the GPU draw stats expose no texture counter" }
+  },
+  "touched": [
+    { "id": "tower_main", "kind": "instance", "change": "modified", "properties": ["position"] }
+  ],
+  "diagnostics": { "new": [], "resolved": [] }
+}
+```
+
+- Argument shape: `{ "cameras": ["main"], "width": 640, "height": 360 }`, all
+  optional. `cameras` lists camera ids (omit for all, ceiling 8); `width` is
+  64..1280 and `height` 64..720 (defaults 640x360). Shape errors are `-32602`;
+  bound violations are tool errors of kind `invalid_preview`.
+- `status` is `ok` (rendered), `unavailable` (no usable GPU: window or
+  attach refused) or `failed` (anything else, with `reason`). A non-ok
+  preview never invalidates the proposal: the proposal id, candidate and
+  validation are identical with or without the argument.
+- Images are paths, never base64. Files live in a per-proposal directory under
+  the system temp dir, `sang-preview-<root hash prefix>/<scene slug>--<hash
+  prefix>--<proposal id prefix>/`, written atomically, and nothing is written
+  inside the server root. Every directory component under the system temp dir
+  is created and verified one by one: a symbolic link or an ordinary file at
+  any component is refused (`failed` with a reason), never followed, and each
+  file target is re-checked just before its atomic write; the system temp dir
+  itself may legitimately be a symbolic link and is not refused. Previews stay
+  in that temp directory: delete the `sang-preview-<root hash prefix>/`
+  directory there to clean them, nothing is deleted automatically. Successive
+  previews of the same proposal overwrite the same files; different proposals
+  get different directories, so concurrent previews do not collide. Limit: the
+  owner and permissions of existing directories are not verified.
+- `budgets` reports before/after/delta for `instances`, `lights`,
+  `triangles` and `draw_calls` (measured), and `textures` /
+  `memory_bytes` as `not_measured` with the reason when no per-scene
+  counter exists (GPU static bytes accumulate across both loads in one process).
+- `touched` lists added/removed/modified top-level blocks with their changed
+  property keys; `diagnostics` lists new and resolved findings between base
+  and candidate.
+- Guarantees: the original scene stays byte-identical (re-hashed after the
+  render); a scene that changes **while the preview renders** is refused as
+  `stale_base`; the proposal id does not depend on the preview.
 
 ### Output schemas
 
@@ -236,7 +320,10 @@ preserved and reported rather than overwritten.
   `scene_check`/`cine_check`; a missing asset inside the root remains a normal
   diagnostic instead of becoming a path error.
 - Read, check and propose do not write scene bytes or mtime. There is no
-  auto-fix and no implicit apply from any read-only tool.
+  auto-fix and no implicit apply from any read-only tool. The opt-in `preview`
+  argument of `scene.propose` writes comparison images under the system temp
+  dir only (see [Render preview](#render-preview-opt-in)); the scene file
+  itself stays byte-identical.
 - The sidecar lock coordinates cooperating `sang_mcp` processes. It is **not
   an OS sandbox** and cannot stop a non-cooperating writer from racing between
   the final check and rename. The lock file can remain beside the scene. This
@@ -247,7 +334,9 @@ preserved and reported rather than overwritten.
   and gate the call. Clients should treat `scene.apply` as destructive and
   should not retry it blindly.
 - No network transport, authentication, resources, prompts, asset import,
-  renderer, interactive editor control or ACP adapter is included in 0.1.0.
+  interactive editor control or ACP adapter is included in 0.1.0. The only
+  rendering is the opt-in [render preview](#render-preview-opt-in) of
+  `scene.propose`, through the shared headless scene render path.
 
 ## Verification
 

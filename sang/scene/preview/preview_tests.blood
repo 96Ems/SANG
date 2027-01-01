@@ -1,0 +1,294 @@
+namespace sang.scene.preview
+
+// Tests of the report pieces and of the preview directory safety: no GPU.
+// The filesystem tests run in a fresh temp dir; the link fixtures mirror the
+// MCP tests (POSIX creates the links, Windows reads SANG_MCP_LINK_FIXTURE).
+
+const TEST_SCENE_ONE: str = "format 1\n\nmodel m {\n  path = \"m.glb\"\n}\n\ninstance i1 {\n  model = m\n  position = (0.0, 0.0, 0.0)\n}\n\nlight l1 {\n  type = directional\n  direction = (0.0, 1.0, 0.0)\n  color = (1.0, 1.0, 1.0)\n  intensity = 1.0\n}\n\ncamera main {\n  projection = ortho\n  eye = (0.0, 10.0, 0.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 5.0\n}\n"
+
+const TEST_SCENE_TWO: str = "format 1\n\nmodel m {\n  path = \"m.glb\"\n}\n\ninstance i1 {\n  model = m\n  position = (0.0, 0.0, 0.0)\n}\n\ninstance i2 {\n  model = m\n  position = (1.0, 0.0, 0.0)\n}\n\nlight l1 {\n  type = directional\n  direction = (0.0, 1.0, 0.0)\n  color = (1.0, 1.0, 1.0)\n  intensity = 1.0\n}\n\ncamera main {\n  projection = ortho\n  eye = (0.0, 10.0, 0.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 5.0\n}\n"
+
+fn test_empty_plan() -> sang.scene.runtime.SceneRuntimePlan {
+    sang.scene.runtime.SceneRuntimePlan { ambient: sang.scene.runtime.scene_ambient_default(), world: sang.scene.runtime.scene_world_default(), models: [], cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [], materials: [], ground: Option.None, shapes: [] }
+}
+
+fn test_plan(text: str) -> sang.scene.runtime.SceneRuntimePlan {
+    let parsed = sang.scene.scene_parse(text)
+    let doc = match move parsed {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return test_empty_plan() },
+    }
+    let planned = sang.scene.runtime.scene_plan(doc)
+    match move planned {
+        .Ok(p) => p,
+        .Err(_) => { assert false; test_empty_plan() },
+    }
+}
+
+fn test_diag(line: u64, rule: str, target: str, message: str) -> sang.scene.SceneDiagnostic {
+    sang.scene.SceneDiagnostic { line: line, col: 1u64, rule: rule.clone(), level: "error", target: target.clone(), message: message.clone(), remedy: "fix it", fix: [] }
+}
+
+// Link fixtures, mirroring mcp/mcp_tests.blood: POSIX runs in a fresh temp
+// dir and Blood creates the links; Blood 0.0.26 cannot create one on Windows
+// (std.os.symlink fails ENOSYS there), so the Windows CI step prepares the
+// fixture with New-Item -ItemType SymbolicLink and names its directory in
+// SANG_MCP_LINK_FIXTURE. A missing variable fails the test; it never skips.
+fn preview_test_with_link_base<T>(prefix: str, body: |str| -> T from { body } fails E) -> T needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    if std.os.target() is .Windows {
+        let dir = match std.sys.Env.var_non_empty("SANG_MCP_LINK_FIXTURE") {
+            .Some(value) => value,
+            .None => fail std.sys.io(std.sys.IoKind.NotFound, "SANG_MCP_LINK_FIXTURE (unset: the Windows workflow must prepare the preview link fixture)"),
+        }
+        return body(dir)?
+    }
+    std.test.with_temp_dir(prefix, body)?
+}
+
+// Makes link point at target on POSIX, or checks that the Windows fixture
+// holds a symbolic link at link. Returns an empty string when the link is in place.
+fn preview_test_link(target: str, link: str) -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        return try {
+            if std.sys.Fs.lstat(link)?.kind is .Symlink { "" } else { "${link} is not a symbolic link: the Windows fixture is missing or was not created as a link" }
+        } catch {
+            e => "std.sys.Fs.lstat(${link}) failed: ${std.text.show(e)}",
+        }
+    }
+    try {
+        std.sys.Fs.symlink(target, link)?
+        ""
+    } catch {
+        e => "std.sys.Fs.symlink(${target}, ${link}) failed: ${std.text.show(e)}",
+    }
+}
+
+/// Builds the shared fixture under base and returns the victim directory:
+/// victim/keep.txt, link-parent -> victim, link-final -> victim, real/ with a
+/// dangling main-before.png -> victim/pwned.png, real2/ with a dangling
+/// candidate.scene -> victim/pwned.scene, and blocker (an ordinary file).
+fn preview_test_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let victim = std.path.join(base, "victim")
+    std.sys.Fs.make_dir_all(victim)?
+    let keep_bytes = std.bytes.of_str("keep")
+    std.sys.Fs.write_atomic(std.path.join(victim, "keep.txt"), keep_bytes.view_of())?
+    let link_parent = std.path.join(base, "link-parent")
+    assert preview_test_link(victim, link_parent) == ""
+    let link_final = std.path.join(base, "link-final")
+    assert preview_test_link(victim, link_final) == ""
+    let real = std.path.join(base, "real")
+    std.sys.Fs.make_dir_all(real)?
+    let png_link = std.path.join(real, "main-before.png")
+    assert preview_test_link(std.path.join(victim, "pwned.png"), png_link) == ""
+    let real2 = std.path.join(base, "real2")
+    std.sys.Fs.make_dir_all(real2)?
+    let scene_link = std.path.join(real2, "candidate.scene")
+    assert preview_test_link(std.path.join(victim, "pwned.scene"), scene_link) == ""
+    let blocker_bytes = std.bytes.of_str("blocker")
+    std.sys.Fs.write_atomic(std.path.join(base, "blocker"), blocker_bytes.view_of())?
+    victim
+}
+
+/// The victim must stay byte-identical and gain nothing.
+fn preview_test_victim_intact(victim: str) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text(std.path.join(victim, "keep.txt")) ?? "") != "keep" { return false }
+    if std.sys.Fs.exists(std.path.join(victim, "pwned.png")) ?? false { return false }
+    if std.sys.Fs.exists(std.path.join(victim, "pwned.scene")) ?? false { return false }
+    if std.sys.Fs.exists(std.path.join(victim, "sub")) ?? false { return false }
+    if std.sys.Fs.exists(std.path.join(victim, "candidate.scene")) ?? false { return false }
+    true
+}
+
+test "preview: slugs are portable, bounded and unique per scene" {
+    let slug = preview_slug("scenes/street.scene")
+    assert slug.contains("scenes--street.scene")
+    assert slug.len() <= 64u64
+    let i = 0u64
+    while i < slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8
+        assert ok
+        i += 1u64
+    }
+    assert preview_slug("") != ""
+    assert preview_slug(".") != "."
+    assert preview_slug("..") != ".."
+    assert preview_slug("CON").byte(0u64) == 95u8
+    assert preview_slug("con.txt").byte(0u64) == 95u8
+    assert preview_slug("COM1").byte(0u64) == 95u8
+    assert preview_slug("lpt9.txt").byte(0u64) == 95u8
+    assert preview_slug("normal scene").byte(0u64) != 95u8
+    assert preview_slug("a b") != preview_slug("a-b")
+    assert preview_slug("a/b") != preview_slug("a--b")
+    assert preview_slug("scenes/street.scene") == slug
+    let long: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert preview_slug(long).len() <= 64u64
+    let weird = preview_slug("../etc/passwd")
+    assert weird.byte(0u64) != 46u8
+    assert weird.byte(0u64) != 45u8
+    assert !weird.contains("/")
+    let dir = preview_default_dir("/tmp", "abc123", slug)
+    assert dir.contains("sang-preview-abc123")
+    assert dir.contains(slug)
+}
+
+test "preview: a plain directory under the temp root is created component by component" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("sang-preview-plain", { base =>
+            let out_dir = std.path.join(std.path.join(base, "a"), "b")
+            let res = preview_load_candidate(base, out_dir, TEST_SCENE_TWO)
+            assert res is .Ok
+            assert std.sys.Fs.exists(std.path.join(out_dir, "candidate.scene")) ?? false
+        })?
+    }
+}
+
+@tag("symlink")
+test "preview: a symbolic link on a parent directory is refused and the victim stays intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        preview_test_with_link_base("sang-preview-link-parent", { base =>
+            let victim = preview_test_fixture(base)?
+            let out_dir = std.path.join(std.path.join(base, "link-parent"), "sub")
+            let res = preview_load_candidate(base, out_dir, TEST_SCENE_TWO)
+            assert res is .Err
+            match move res {
+                .Ok(_) => (),
+                .Err(e) => { assert e.message.contains("symbolic link") },
+            }
+            assert preview_test_victim_intact(victim)
+        })?
+    }
+}
+
+@tag("symlink")
+test "preview: a symbolic link as the final directory is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        preview_test_with_link_base("sang-preview-link-final", { base =>
+            let victim = preview_test_fixture(base)?
+            let out_dir = std.path.join(base, "link-final")
+            let res = preview_load_candidate(base, out_dir, TEST_SCENE_TWO)
+            assert res is .Err
+            match move res {
+                .Ok(_) => (),
+                .Err(e) => { assert e.message.contains("symbolic link") },
+            }
+            assert preview_test_victim_intact(victim)
+        })?
+    }
+}
+
+@tag("symlink")
+test "preview: a symbolic link on a PNG target is refused and the victim stays intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        preview_test_with_link_base("sang-preview-link-png", { base =>
+            let victim = preview_test_fixture(base)?
+            let real = std.path.join(base, "real")
+            let bytes = std.bytes.of_str("png")
+            let res = preview_write_file(base, real, "main-before.png", bytes.view_of())
+            assert res is .Err
+            match move res {
+                .Ok(_) => (),
+                .Err(e) => { assert e.message.contains("symbolic link") },
+            }
+            assert preview_test_victim_intact(victim)
+        })?
+    }
+}
+
+@tag("symlink")
+test "preview: a dangling symbolic link on candidate.scene is refused and the victim stays intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        preview_test_with_link_base("sang-preview-link-scene", { base =>
+            let victim = preview_test_fixture(base)?
+            let out_dir = std.path.join(base, "real2")
+            let res = preview_load_candidate(base, out_dir, TEST_SCENE_TWO)
+            assert res is .Err
+            match move res {
+                .Ok(_) => (),
+                .Err(e) => { assert e.message.contains("symbolic link") },
+            }
+            assert preview_test_victim_intact(victim)
+        })?
+    }
+}
+
+test "preview: an ordinary file where a directory component is expected is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("sang-preview-blocker", { base =>
+            let victim = std.path.join(base, "victim")
+            std.sys.Fs.make_dir_all(victim)?
+            let keep_bytes = std.bytes.of_str("keep")
+            std.sys.Fs.write_atomic(std.path.join(victim, "keep.txt"), keep_bytes.view_of())?
+            let blocker_bytes = std.bytes.of_str("blocker")
+            std.sys.Fs.write_atomic(std.path.join(base, "blocker"), blocker_bytes.view_of())?
+            let out_dir = std.path.join(std.path.join(base, "blocker"), "sub")
+            let res = preview_load_candidate(base, out_dir, TEST_SCENE_TWO)
+            assert res is .Err
+            match move res {
+                .Ok(_) => (),
+                .Err(e) => { assert e.message.contains("non-directory") },
+            }
+            assert (std.sys.Fs.read_text(std.path.join(victim, "keep.txt")) ?? "") == "keep"
+            assert !(std.sys.Fs.exists(std.path.join(victim, "sub")) ?? false)
+        })?
+    }
+}
+
+test "preview: the findings delta matches on rule, target and message, not lines" {
+    let a = test_diag(1u64, "r1", "t1", "m1")
+    let b = test_diag(2u64, "r2", "t2", "m2")
+    let b_shifted = test_diag(99u64, "r2", "t2", "m2")
+    let c = test_diag(3u64, "r3", "t3", "m3")
+    let before: Vec<sang.scene.SceneDiagnostic> = [a, b]
+    let after: Vec<sang.scene.SceneDiagnostic> = [b_shifted, c]
+    let (new_findings, resolved) = preview_findings_delta(before.view_of(), after.view_of())
+    assert new_findings.len() == 1u64
+    assert new_findings[0u64].rule == "r3"
+    assert resolved.len() == 1u64
+    assert resolved[0u64].rule == "r1"
+}
+
+test "preview: static budgets measure instances and lights from the plans" {
+    let one = test_plan(TEST_SCENE_ONE)
+    let two = test_plan(TEST_SCENE_TWO)
+    let budgets = preview_static_budgets(one, two)
+    assert budgets.instances.status == "measured"
+    assert budgets.instances.before == 1u64
+    assert budgets.instances.after == 2u64
+    assert budgets.lights.status == "measured"
+    assert budgets.lights.before == 1u64
+    assert budgets.lights.after == 1u64
+    assert budgets.triangles.status == "not_measured"
+    assert budgets.triangles.reason != ""
+    assert budgets.textures.status == "not_measured"
+    assert budgets.memory_bytes.status == "not_measured"
+}
+
+test "preview: the report JSON carries status, cameras, budgets, touched and diagnostics" {
+    let diag = test_diag(3u64, "r1", "t1", "m1")
+    let touched = sang.scene.ops.SceneTouchedBlock { id: "crate_a", kind: "instance", change: "modified", properties: ["position"] }
+    let cam = PreviewCameraReport { id: "main", width: 64u64, height: 64u64, before_png: "/tmp/b.png", after_png: "/tmp/a.png", diff_png: "/tmp/d.png", changed_pixels: 5u64, total_pixels: 4096u64, box: Option.Some { value: ImageDiffBox { x: 1u64, y: 2u64, width: 3u64, height: 4u64 } } }
+    let budgets = PreviewBudgets { instances: preview_budget_measured(1u64, 2u64), lights: preview_budget_measured(1u64, 1u64), triangles: preview_budget_unmeasured("no render"), draw_calls: preview_budget_unmeasured("no render"), textures: preview_budget_unmeasured("no counter"), memory_bytes: preview_budget_measured(10u64, 12u64) }
+    let report = PreviewReport { status: "ok", reason: "", directory: "/tmp/dir", width: 64u64, height: 64u64, cameras: [cam], budgets: budgets, touched: [touched], diagnostics_new: [diag], diagnostics_resolved: [] }
+    let json = preview_report_json(report)
+    let parsed = std.json.Value.parse(json)?
+    assert (parsed.get("status")?.as_str() ?? "") == "ok"
+    assert (parsed.get("directory")?.as_str() ?? "") == "/tmp/dir"
+    assert (parsed.get("width")?.as_u64() ?? 0u64) == 64u64
+    let cameras = parsed.get("cameras")?
+    assert (cameras.at(0u64)?.get("id")?.as_str() ?? "") == "main"
+    assert (cameras.at(0u64)?.get("changed_pixels")?.as_u64() ?? 0u64) == 5u64
+    assert (cameras.at(0u64)?.get("bbox")?.get("x")?.as_u64() ?? 0u64) == 1u64
+    assert (cameras.at(0u64)?.get("changed_ratio")?.as_f64() ?? 0.0f64) > 0.0f64
+    let budgets_json = parsed.get("budgets")?
+    assert (budgets_json.get("instances")?.get("status")?.as_str() ?? "") == "measured"
+    assert (budgets_json.get("instances")?.get("delta")?.as_i64() ?? 0i64) == 1i64
+    assert (budgets_json.get("triangles")?.get("status")?.as_str() ?? "") == "not_measured"
+    assert (budgets_json.get("triangles")?.get("reason")?.as_str() ?? "") == "no render"
+    let touched_json = parsed.get("touched")?
+    assert (touched_json.at(0u64)?.get("id")?.as_str() ?? "") == "crate_a"
+    assert (touched_json.at(0u64)?.get("properties")?.at(0u64)?.as_str() ?? "") == "position"
+    let diags = parsed.get("diagnostics")?
+    assert (diags.get("new")?.at(0u64)?.get("rule")?.as_str() ?? "") == "r1"
+    assert diags.get("resolved")?.len() == 0u64
+}
