@@ -481,6 +481,11 @@ zones.push(sang.render.WaterZone {
 let _ = sang.render.gpu_water_set_zones(zones.view_of())
 sang.render.gpu_water_set_enabled(true)
 sang.render.gpu_water_set_time(t)
+// Optional: pin the sun trail to a fixed world point so it no longer swims
+// when the camera moves. Without this call the trail follows the camera eye
+// (legacy behavior, bit-identical). Non-finite values are refused.
+let _ = sang.render.gpu_water_set_trail_anchor(anchor_x, anchor_z)
+// sang.render.gpu_water_clear_trail_anchor() restores the legacy behavior.
 ```
 
 `Stylized` keeps the fullscreen cartoon path. `Realistic` adds a mirrored
