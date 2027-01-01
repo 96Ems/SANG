@@ -66,8 +66,12 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   as biome, a tree of streets with dead ends and squares, accessible yards, lots, buildings,
   interiors and props, with path-derived stable ids (the layout is the same in every variant),
   a retouch layer keyed by those ids, and the collision boxes and geometry read from the
-  same data (no GLB). Missions (a key, a door, a shortcut) are an overlay on it, with an
-  independent verifier and a no-jump variant.
+  same data (no GLB). Missions are a stateful overlay on it: a key, a locked door,
+  closed secondary streets that make the door an obligatory passage and, for an
+  infiltration, a jump shortcut, with a mission state that acts on collisions and
+  navigation, an independent verifier, a chase time limit computed from the measured
+  route, and a no-jump variant; `proofs --missions N` plays every proposed mission
+  with the real bot and replays it bit for bit.
 - **Procedural terrain** (package `sang.env.procgen`,
   `sang/env/procgen/procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`sang/env/procgen/procgen_surface.blood`): batched ground and
@@ -192,7 +196,7 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
   `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
-  grids, the district world and missions (41 tests).
+  grids, the district world and missions (42 tests).
 - `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
   `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
   (6 tests).
