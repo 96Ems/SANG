@@ -201,6 +201,7 @@ not guarantee backward compatibility before 1.0.
   one step (Begin with the step-summed impulse, then End) and Begin no longer
   arrives with impulse 0.0 while the impact impulse was applied mid-step.
 - Editor disk conflicts persist through local edits until Overwrite or Discard edits. Saving checks the disk contents again before atomic replacement.
+- Editor: Save elsewhere (toolbar button during a disk conflict) writes the local version to a new same-folder file (`<stem>-N.scene`), leaves the conflicted file untouched and follows the new file; empty paths, the current file, missing or different folders, symbolic links and existing targets are refused, and editor saves now read the written file back and verify it.
 
 ### Added
 - Water for the HDR deferred path now has open `Stylized` and `Realistic` presets (`WaterQuality`) and open per-zone `WaterZone` parameters. Commits `255c5dc`, `73042e1`, `dcc3b65`, `2a698bc`, `241807a` and `e29b3fe` add the preset/math API, mirrored camera and oblique clipping, planar scene targets, displaced mesh, model reflection filtering, procedural props and the final gain tuning.

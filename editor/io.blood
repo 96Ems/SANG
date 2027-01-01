@@ -217,16 +217,15 @@ fn editor_save_checked(mut s: EditorState, overwrite: bool) needs { std.sys.Fs }
     if raw != s.disk_seen_text || (s.reload_conflict && !overwrite) {
         s.disk_seen_text = raw
         s.reload_conflict = true
-        s.status = "Disk changed: choose Overwrite or Discard edits"
+        s.status = "Disk changed: choose Overwrite, Save elsewhere or Discard edits"
         return
     }
     let canonical = sang.scene.scene_write(s.history.present)
-    let bytes = std.bytes.of_str(canonical)
-    try {
-        std.sys.Fs.write_atomic(s.scene_path, bytes.view_of())?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            s.status = "Save failed: ${kind.message()}"
+    let saved = editor_write_verified(s.scene_path.clone(), canonical.clone())
+    match move saved {
+        .Ok(_) => (),
+        .Err(msg) => {
+            s.status = "Save failed: ${msg}"
             return
         },
     }
@@ -234,6 +233,227 @@ fn editor_save_checked(mut s: EditorState, overwrite: bool) needs { std.sys.Fs }
     s.disk_seen_text = canonical
     s.reload_conflict = false
     s.status = "Saved scene"
+}
+
+/// The one atomic write path for the editor: replace `path` with `text` through
+/// std.sys.Fs.write_atomic (the same primitive the MCP server uses), then read
+/// the file back and compare, like the MCP post-write verification.
+fn editor_write_verified(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move written {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err { error: "cannot write ${path}: ${e.kind.message()}" },
+    }
+    let back = editor_read_text(path.clone())
+    match move back {
+        .Ok(t) => {
+            if t != text {
+                return Result.Err { error: "read-back of ${path} differs from the written bytes" }
+            }
+            Result.Ok { value: () }
+        },
+        .Err(msg) => Result.Err { error: "read-back of ${path} failed: ${msg}" },
+    }
+}
+
+/// Absolute form of `path` for comparisons, falling back to the normalized form
+/// when the path cannot be resolved.
+fn editor_abs_path(path: str) -> str needs { std.sys.Fs } {
+    let res: Result<str, std.sys.IoError> = try {
+        Result.Ok { value: std.path.resolve(path.clone())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move res {
+        .Ok(p) => p,
+        .Err(_) => std.path.normalize(path.clone()),
+    }
+}
+
+/// .Ok(()) when `path` is free to create, .Err(reason) when save elsewhere must
+/// refuse it: existing file or directory, symbolic link, or unexpected stat error.
+fn editor_save_as_target_free(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.lstat(path.clone())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move st {
+        .Ok(stat) => {
+            if stat.kind is .Symlink {
+                Result.Err { error: "${path} is a symbolic link" }
+            } else {
+                Result.Err { error: "${path} already exists (no silent overwrite)" }
+            }
+        },
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                Result.Ok { value: () }
+            } else {
+                Result.Err { error: "cannot stat ${path}: ${e.kind.message()}" }
+            }
+        },
+    }
+}
+
+/// First free `<stem>-N.scene` next to the current file, so relative model
+/// paths keep resolving (same folder only).
+fn editor_propose_save_as_path(s: EditorState) -> Result<str, str> needs { std.sys.Fs } {
+    let parent = editor_parent_or_dot(s.scene_path)
+    let name = editor_file_name(s.scene_path)
+    let stem = name.clone()
+    if name.ends_with(".scene") && name.len() > 6u64 {
+        stem = name[0u64..name.len() - 6u64].clone()
+    }
+    if stem.is_empty() {
+        stem = "scene"
+    }
+    let n = 2u64
+    let proposed = ""
+    let found = false
+    while n <= 99u64 && !found {
+        let candidate = std.path.join(parent, "${stem}-${n}.scene")
+        let st: Result<std.sys.Stat, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Fs.lstat(candidate)? }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match move st {
+            .Ok(_) => (),
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    proposed = candidate
+                    found = true
+                }
+            },
+        }
+        n += 1u64
+    }
+    if !found {
+        return Result.Err { error: "no free file name in ${parent}" }
+    }
+    Result.Ok { value: proposed }
+}
+
+/// Save elsewhere during a disk conflict: write the local version to the first
+/// free `<stem>-N.scene` next to the current file, leave the current file
+/// untouched, then follow the new file. Every refusal of `editor_save_as`
+/// applies; the disk version is re-checked just before the shared atomic write.
+pub fn editor_save_elsewhere(mut s: EditorState) needs { std.sys.Fs } {
+    let proposed = match editor_propose_save_as_path(s) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            s.status = "Save elsewhere failed: ${msg}"
+            return
+        },
+    }
+    editor_save_as(mut s, proposed)
+}
+
+/// "Save elsewhere": write the local version to a new file, leave the current
+/// file untouched, then follow the new file (title, disk watch, dirty state,
+/// undo/redo). Refuses empty paths, the current file itself, missing folders,
+/// other folders (relative model paths would break), symbolic links and existing
+/// targets: never a silent overwrite. The disk version is re-checked just before
+/// the single shared atomic write, and the written file is read back and verified.
+pub fn editor_save_as(mut s: EditorState, path: str) needs { std.sys.Fs } {
+    let trimmed = editor_trim_ws(path.clone())
+    if trimmed.is_empty() {
+        s.status = "Save elsewhere failed: empty path"
+        return
+    }
+    let scene_parent = editor_parent_or_dot(s.scene_path.clone())
+    let typed_parent = std.path.parent(trimmed.clone()) ?? ""
+    let leaf = std.path.file_name(trimmed.clone()) ?? trimmed.clone()
+    let target = if typed_parent.is_empty() || typed_parent == "." {
+        std.path.join(scene_parent.clone(), leaf)
+    } else {
+        trimmed.clone()
+    }
+    if editor_abs_path(target.clone()) == editor_abs_path(s.scene_path.clone()) {
+        s.status = "Save elsewhere failed: ${target} is the current file"
+        return
+    }
+    let target_parent = editor_parent_or_dot(target.clone())
+    let pst: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.lstat(target_parent.clone())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move pst {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                s.status = "Save elsewhere failed: ${target_parent} is not a folder"
+                return
+            }
+        },
+        .Err(e) => {
+            s.status = "Save elsewhere failed: folder not found: ${target_parent} (${e.kind.message()})"
+            return
+        },
+    }
+    if editor_abs_path(target_parent.clone()) != editor_abs_path(scene_parent.clone()) {
+        s.status = "Save elsewhere failed: same folder as ${editor_file_name(s.scene_path.clone())} only (relative model paths)"
+        return
+    }
+    let free = editor_save_as_target_free(target.clone())
+    match move free {
+        .Ok(_) => (),
+        .Err(reason) => {
+            s.status = "Save elsewhere failed: ${reason}"
+            return
+        },
+    }
+    // Re-check the source disk version just before writing so the conflict state
+    // stays truthful; save elsewhere never writes the source file.
+    let src = editor_read_text(s.scene_path.clone())
+    match move src {
+        .Ok(raw) => {
+            if raw != s.disk_seen_text {
+                s.disk_seen_text = raw
+                s.reload_conflict = true
+            }
+        },
+        .Err(_) => (),
+    }
+    // Re-check the target immediately before the atomic write: a file that
+    // appeared meanwhile is refused, never overwritten silently.
+    let free_again = editor_save_as_target_free(target.clone())
+    match move free_again {
+        .Ok(_) => (),
+        .Err(reason) => {
+            s.status = "Save elsewhere failed: ${reason}"
+            return
+        },
+    }
+    let canonical = sang.scene.scene_write(s.history.present)
+    let written = editor_write_verified(target.clone(), canonical.clone())
+    match move written {
+        .Ok(_) => (),
+        .Err(msg) => {
+            s.status = "Save elsewhere failed: ${msg}"
+            return
+        },
+    }
+    let old_path = s.scene_path.clone()
+    let old_export = "${old_path}.export"
+    s.scene_path = target.clone()
+    let new_parent = std.path.parent(target.clone()) ?? ""
+    s.base_dir = if new_parent == "." { "" } else { new_parent }
+    s.saved_text = canonical.clone()
+    s.disk_seen_text = canonical
+    s.reload_conflict = false
+    s.reload_gen += 1u64
+    if s.export_dir == old_export {
+        s.export_dir = "${target}.export"
+    }
+    s.status = "Saved as ${editor_file_name(target.clone())}; ${editor_file_name(old_path)} left unchanged on disk"
 }
 
 fn editor_is_license_name(name: str) -> bool {

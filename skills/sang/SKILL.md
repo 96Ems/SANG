@@ -775,7 +775,10 @@ The visual editor is the workspace program package `sang_editor` in `editor/`
 window, or `--headless --shot <png>` for the same UI + 3D path offscreen. It
 uses the scene file as the single source of truth and every mutation is a
 `sang.scene.SceneOp` on `sang.scene.ops.SceneHistory`. See `docs/api/editor.md` and
-`docs/api/editor-messages.md`.
+`docs/api/editor-messages.md`. During a disk conflict the toolbar offers Overwrite, Save elsewhere
+(writes the local version to the first free same-folder `<stem>-N.scene` and
+follows it, refusing existing targets, symbolic links and other folders) and
+Discard edits; none of the three is the default action.
 
 ```sh
 ./scripts/blood build sang_editor.main --release -o out/sang-editor
@@ -790,6 +793,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 # inline color picker capture
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-color.png --demo color
+# disk conflict choices (simulated, never writes the scene)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-conflict.png --demo conflict
 # studio shell: pointer drags and focused-arrow resizing (width >= 960)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot editor-studio.png --demo studio
