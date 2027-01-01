@@ -1,6 +1,6 @@
 # Continuous integration
 
-Workflow: [.github/workflows/contracts.yml](../.github/workflows/contracts.yml). It runs on pushes and pull requests to main, on Linux (ubuntu-24.04) and Windows (windows-latest), from a clean clone. No secret, permissions: contents: read, every action pinned by SHA, Blood 0.0.26 and wgpu-native 29.0.1.1 downloaded and checked by SHA-256.
+Workflow: [.github/workflows/contracts.yml](../.github/workflows/contracts.yml). It runs on pushes and pull requests to main, on Linux (ubuntu-24.04) and Windows (windows-latest), from a clean clone. No secret, permissions: contents: read, every action pinned by SHA, Blood 0.0.30 and wgpu-native 29.0.1.1 downloaded and checked by SHA-256.
 
 | Job | Systems | What it proves |
 |---|---|---|

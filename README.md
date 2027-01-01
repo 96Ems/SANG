@@ -821,7 +821,7 @@ security limits. There is no AI panel and no ACP adapter in this slice.
 
 ## Prerequisites
 
-On both systems: **Blood** 0.0.26 (pre-alpha), **wgpu-native** 29.0.1.1, and
+On both systems: **Blood** 0.0.30 (pre-alpha), **wgpu-native** 29.0.1.1, and
 **Clang** 19 or later (C23, `#embed`) for the C sources.
 
 - **Linux x86-64**: Wayland or XCB, a **Vulkan** driver, and the development
@@ -844,7 +844,7 @@ dependency closure as workspace members in `workspace.blood`:
 
 ```
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: [
         "game",
         "vendor/sang/examples/minimal",
@@ -939,7 +939,7 @@ packages have their own tests (`./scripts/blood test --release street`,
 
 ## Status and limits
 
-SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.26).
+SANG is **pre-alpha**, tracking the pre-alpha Blood language (0.0.30).
 Expect breaking changes between any two versions. No backward
 compatibility is guaranteed before 1.0.
 
