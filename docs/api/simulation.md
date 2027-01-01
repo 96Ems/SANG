@@ -404,13 +404,22 @@ Not built: interior geometry (interiors are described only).
 
 ```text
 pub fn world_geometry(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatch
+pub fn mission_geometry(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, st: sang.env.procgen.MissionState) -> sang.render.ProcBatch
+pub fn mission_markers(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout) -> sang.render.ProcBatch
 ```
 
 One box per `world_boxes` box, batched by `sang.render.proc_batch`, no GLB. This package
 depends on `sang.render`; `sang.env.procgen` does not. The district gate (examples/proofs)
 cannot check it without depending on `sang.render` too, so the same-boxes invariant is
 tested here: ten triangles per live box, and collision and geometry keep exactly the same
-boxes after a refused non-finite retouch.
+boxes after a refused non-finite retouch. The same package batches the mission
+overlay: `mission_geometry(d, m, st)` emits one box per solid box of
+`mission_boxes(d, m, st)` — door panel, street barriers and jump shortcut in
+their own colours, distinct from each other and from the district — so mission
+geometry and mission collision cannot disagree in any state; when the door
+opens, its panel box leaves both lists and the passage becomes visible and
+free. `mission_markers(d, m)` adds flat key and objective pads that carry no
+collision box.
 
 ## Missions — `sang.env.procgen` (`sang/env/procgen/procgen_mission.blood`)
 
@@ -491,7 +500,13 @@ pub fn mission_refusal_name(r: MissionRefusal) -> str
 Traps: the closed streets are bitmask fields (`closed_lo`/`closed_hi`: cell c
 is bit c of `closed_lo` for c < 64, bit c - 64 of `closed_hi` above);
 `MISSION_NONE` (81) marks an absent door, key or shortcut. A route shorter
-than five cells cannot hold a door and a key (`RouteTooShort`).
+than five cells cannot hold a door and a key (`RouteTooShort`). Exploration
+over raw input words (`explore_run`) was measured not to solve missions within
+budget (1500 runs, burst 50: the archive stays at one cell, random bursts
+diffuse inside a 4 m cell), so playability is proven by the deterministic bot
+plus bit-for-bit replay plus this verifier. 0.34 per cent of seeds get no
+mission (`NoLock`). The rain and daybreak variants of the issue #3 point 22
+demo are not implemented.
 
 Public items: `MISSION_BOX_DOOR`, `MISSION_BOX_BARRIER`, `MISSION_BOX_SHORTCUT`,
 `MISSION_NONE`, `MISSION_STEP_HEIGHT`, `MISSION_JUMP_APEX`,

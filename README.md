@@ -71,7 +71,9 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   infiltration, a jump shortcut, with a mission state that acts on collisions and
   navigation, an independent verifier, a chase time limit computed from the measured
   route, and a no-jump variant; `proofs --missions N` plays every proposed mission
-  with the real bot and replays it bit for bit.
+  with the real bot and replays it bit for bit. Mission geometry is batched from
+  the same boxes (`mission_geometry`, `mission_markers` in
+  `sang.env.procgen_geometry`), with distinct colours for door, barriers and shortcut.
 - **Procedural terrain** (package `sang.env.procgen`,
   `sang/env/procgen/procgen.blood`): deterministic height maps.
 - **Procedural surfaces** (`sang/env/procgen/procgen_surface.blood`): batched ground and
