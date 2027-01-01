@@ -35,8 +35,9 @@ other than the reference machine, and Windows GPU speed.
 
 ### Portability evidence
 
-- Linux and Windows, physics checksum and the other portable tests: [run 53049395874](https://github.com/96Ems/SANG/actions/runs/53049395874) on commit 6f15925 (earlier implementation, all jobs green). The current run is recorded in PR #39; per-package counts come from its logs rather than a frozen total.
-- Repeatable on one driver: Street rendered twice on lavapipe (`ubuntu-24.04`) and WARP (`windows-latest`) in the same run, zero differing bytes, same run as above.
+- Linux and Windows, physics checksum and the other portable tests: [run 53145116680](https://github.com/96Ems/SANG/actions/runs/53145116680) on commit da9c2e2 (all jobs green). Both contracts logs print `physics determinism: checksum 7414689684369113900 after 10000 steps (pinned 7414689684369113900)`. Gate executed 367/367 on 13 packages on both systems; portable executed 944/944 on Ubuntu and 942/942 on Windows, with the two symlink tests left to windows.yml; software executed 307/307 on 3 packages on both systems. Counts are copied from this run's logs, not frozen workspace totals.
+- UI in the same run: 225/225 executed and 223 passed on both systems, with exactly 2 known failures not counted as passed; both logs print `2 known failures (not counted as passed)`.
+- Repeatable on one driver: Street rendered twice on [lavapipe](https://github.com/96Ems/SANG/actions/runs/53145116680/job/164571467012) and [WARP](https://github.com/96Ems/SANG/actions/runs/53145116680/job/164571467076) in the same run, with zero differing bytes. Lavapipe reported 156109 colours and dominant_share 0.0142; WARP reported 168282 colours and dominant_share 0.0069. These are driver-specific repeats, not cross-driver equality.
 
 ## What is measured
 
