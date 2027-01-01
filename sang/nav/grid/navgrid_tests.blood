@@ -56,7 +56,7 @@ test "navgrid: index and center round-trip, outside is None" {
     assert navgrid_blocked(g, 999u64)
 }
 
-test "navgrid: line clear walks the supercover and stops at obstacles" {
+test "navgrid: line clear is exact along the segment and stops at obstacles" {
     let world = sang.collision.collision_world_new(2.0f32)
     let g = navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 8u64, 8u64, 0.4f32)
     assert navgrid_line_clear(g, 0.5f32, 0.5f32, 7.5f32, 7.5f32)
@@ -194,4 +194,224 @@ test "navgrid bench: one flow field steers 200 agents, under 20 s" {
         assert ns < 20000000000u64
         assert acc > 0.0f32
     }
+}
+/// Oracle, independent of the grid: walks the segment every 0.01 m and asks
+/// the collision layer whether a circle of radius (radius - 0.006) touches a
+/// collider or leaves the bounds. A violation is caught when it is at least
+/// 0.011 m deep; a segment the oracle accepts may still graze within that.
+priv fn nv_sweep_clear(world: sang.collision.CollisionWorld, ax: f32, az: f32, bx: f32, bz: f32, radius: f32) -> bool {
+    let rr = radius - 0.006f32
+    let dx = bx - ax
+    let dz = bz - az
+    let len = std.f32.sqrt(dx * dx + dz * dz)
+    let n = (len / 0.01f32).to_u64() + 1u64
+    let cnt = sang.collision.world_count(world)
+    let i = 0u64
+    while i <= n {
+        let t = i.to_f32() / n.to_f32()
+        let c = sang.collision.collision_circle(ax + dx * t, az + dz * t, rr)
+        if world.has_bounds && !sang.collision.aabb_contains_circle(world.bounds, c) { return false }
+        let j = 0u64
+        while j < cnt {
+            match sang.collision.world_collider(world, j) {
+                .Some(.Circle { circle }) => { if sang.collision.circles_overlap(c, circle) { return false } },
+                .Some(.Box { box }) => { if sang.collision.circle_aabb_overlap(c, box) { return false } },
+                .None => {},
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Every segment of a path is clear for the radius, checked by the oracle.
+priv fn nv_path_clear(world: sang.collision.CollisionWorld, points: Vec<(f32, f32)>, radius: f32) -> bool {
+    let i = 0u64
+    while i + 1u64 < points.len() {
+        let a = points[i]
+        let b = points[i + 1u64]
+        if !nv_sweep_clear(world, a.0, a.1, b.0, b.1, radius) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Clearance of a centre: distance to the nearest collider surface or bound.
+/// Oracle, independent of the grid's own tests.
+priv fn nv_clearance(world: sang.collision.CollisionWorld, x: f32, z: f32) -> f32 {
+    let m = 1000000.0f32
+    let cnt = sang.collision.world_count(world)
+    for j in 0..cnt {
+        match sang.collision.world_collider(world, j) {
+            .Some(sh) => {
+                let d = nav_point_shape_dist(sh, x, z)
+                if d < m { m = d }
+            },
+            .None => {},
+        }
+    }
+    if world.has_bounds {
+        let b = world.bounds
+        let bi = x - b.min_x
+        if b.max_x - x < bi { bi = b.max_x - x }
+        if z - b.min_z < bi { bi = z - b.min_z }
+        if b.max_z - z < bi { bi = b.max_z - z }
+        if bi < m { m = bi }
+    }
+    m
+}
+
+/// Start-rule oracle for one segment, sampled every 0.01 m: a collider closer
+/// than the radius at the start must not be approached closer than the start
+/// (0.002 m tolerance); every other collider and the bounds keep the radius.
+/// Weaker than the implementation for a start inside a box (any exit passes
+/// here); the thin-wall tests cover that case.
+priv fn nv_start_rule_ok(world: sang.collision.CollisionWorld, ax: f32, az: f32, bx: f32, bz: f32, radius: f32) -> bool {
+    let cnt = sang.collision.world_count(world)
+    let d0: Vec<f32> = []
+    for j in 0..cnt {
+        match sang.collision.world_collider(world, j) {
+            .Some(sh) => { d0.push(nav_point_shape_dist(sh, ax, az)) },
+            .None => { d0.push(1000000.0f32) },
+        }
+    }
+    let b0 = 1000000.0f32
+    if world.has_bounds {
+        let b = world.bounds
+        let bi = ax - b.min_x
+        if b.max_x - ax < bi { bi = b.max_x - ax }
+        if az - b.min_z < bi { bi = az - b.min_z }
+        if b.max_z - az < bi { bi = b.max_z - az }
+        b0 = bi
+    }
+    let dx = bx - ax
+    let dz = bz - az
+    let len = std.f32.sqrt(dx * dx + dz * dz)
+    let n = (len / 0.01f32).to_u64() + 1u64
+    let i = 0u64
+    while i <= n {
+        let t = i.to_f32() / n.to_f32()
+        let px = ax + dx * t
+        let pz = az + dz * t
+        for j in 0..cnt {
+            let lim = if d0[j] < radius { d0[j] } else { radius }
+            match sang.collision.world_collider(world, j) {
+                .Some(sh) => {
+                    if nav_point_shape_dist(sh, px, pz) < lim - 0.002f32 { return false }
+                },
+                .None => {},
+            }
+        }
+        if world.has_bounds {
+            let b = world.bounds
+            let bi = px - b.min_x
+            if b.max_x - px < bi { bi = b.max_x - px }
+            if pz - b.min_z < bi { bi = pz - b.min_z }
+            if b.max_z - pz < bi { bi = b.max_z - pz }
+            let blim = if b0 < radius { b0 } else { radius }
+            if bi < blim - 0.002f32 { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Every segment but the first is clear for the radius (nv_path_clear); the
+/// first, from the caller position, follows the start rule (nv_start_rule_ok).
+priv fn nv_path_clear_start_rule(world: sang.collision.CollisionWorld, points: Vec<(f32, f32)>, radius: f32) -> bool {
+    if points.len() < 2u64 { return true }
+    let a = points[0u64]
+    let b = points[1u64]
+    if !nv_start_rule_ok(world, a.0, a.1, b.0, b.1, radius) { return false }
+    let rest: Vec<(f32, f32)> = []
+    for i in 1u64..points.len() { rest.push(points[i]) }
+    nv_path_clear(world, rest, radius)
+}
+
+test "navgrid: a segment 0.3 m from a box corner is not line of sight" {
+    let world = sang.collision.collision_world_new(2.0f32)
+    let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(16.0f32, 20.0f32, 18.0f32, 22.0f32))
+    let g = navgrid_build(world, 1.0f32, 0.0f32, 0.0f32, 24u64, 24u64, 0.4f32)
+    // Both cells on the line are open, yet the circle would touch the corner (16, 20).
+    assert !navgrid_line_clear(g, 12.5f32, 19.7f32, 19.5f32, 19.7f32)
+    assert navgrid_line_clear(g, 12.5f32, 17.5f32, 19.5f32, 17.5f32)
+}
+
+// Every segment but the first is clear for the radius; the first, from the
+// caller position, follows the start rule (a start already closer than the
+// radius is no refusal when the segment does not come closer than the start).
+test "navgrid: every rendered path segment is clear for the radius (random worlds)" {
+    provide { std.sys.Host } {
+    let seed = 20261231u64
+    let paths = 0u64
+    let violations = 0u64
+    let world_no = 0u64
+    while world_no < 2000u64 {
+        // Deterministic LCG: the same worlds on every run.
+        let world = sang.collision.collision_world_new(2.0f32)
+        let cell = 1.0f32
+        if world_no % 2u64 == 1u64 { cell = 0.5f32 }
+        let nb = 3u64 + world_no % 6u64
+        let k = 0u64
+        while k < nb {
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let cx = 1.0f32 + 10.0f32 * (seed.to_f32() / 2147483648.0f32)
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let cz = 1.0f32 + 10.0f32 * (seed.to_f32() / 2147483648.0f32)
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let bw = 0.4f32 + 1.6f32 * (seed.to_f32() / 2147483648.0f32)
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let bh = 0.4f32 + 1.6f32 * (seed.to_f32() / 2147483648.0f32)
+            let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(cx, cz, cx + bw, cz + bh))
+            k += 1u64
+        }
+        let cells = (16.0f32 / cell).to_u64()
+        let g = navgrid_build(world, cell, 0.0f32, 0.0f32, cells, cells, 0.4f32)
+        let q = 0u64
+        while q < 2u64 {
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let fx = 0.5f32 + 15.0f32 * (seed.to_f32() / 2147483648.0f32)
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let fz = 0.5f32 + 15.0f32 * (seed.to_f32() / 2147483648.0f32)
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let tx = 0.5f32 + 15.0f32 * (seed.to_f32() / 2147483648.0f32)
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let tz = 0.5f32 + 15.0f32 * (seed.to_f32() / 2147483648.0f32)
+            let path = nav_find_path(g, mut nav_scratch_new(g), fx, fz, tx, tz)
+            if path.points.len() >= 2u64 {
+                paths += 1u64
+                if !nv_path_clear_start_rule(world, path.points, 0.4f32) { violations += 1u64 }
+            }
+            q += 1u64
+        }
+        world_no += 1u64
+    }
+    let msg = "random worlds: paths="
+    std.text.push_u64(mut msg, paths)
+    msg.push(" violating=")
+    std.text.push_u64(mut msg, violations)
+    msg.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+    assert paths > 2000u64
+    assert violations == 0u64
+    }
+}
+
+test "navgrid: a 2-cell corridor at cell 1.0 and a 1.6 m gap at cell 0.5 stay passable" {
+    let world = sang.collision.collision_world_new(2.0f32)
+    let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(-1.0f32, -4.0f32, 11.0f32, -1.0f32))
+    let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(-1.0f32, 1.0f32, 11.0f32, 4.0f32))
+    let g = navgrid_build(world, 1.0f32, -2.0f32, -4.0f32, 16u64, 8u64, 0.4f32)
+    let p = nav_find_path(g, mut nav_scratch_new(g), 0.0f32, -0.5f32, 9.0f32, 0.5f32)
+    assert p.reached
+    assert nv_path_clear(world, p.points, 0.4f32)
+
+    let gap = sang.collision.collision_world_new(2.0f32)
+    let _ = sang.collision.add_box(mut gap, sang.collision.collision_aabb(4.0f32, -4.0f32, 4.5f32, -0.8f32))
+    let _ = sang.collision.add_box(mut gap, sang.collision.collision_aabb(4.0f32, 0.8f32, 4.5f32, 4.0f32))
+    let g2 = navgrid_build(gap, 0.5f32, -2.0f32, -4.0f32, 32u64, 16u64, 0.4f32)
+    let p2 = nav_find_path(g2, mut nav_scratch_new(g2), 0.0f32, 0.0f32, 9.0f32, 0.0f32)
+    assert p2.reached
+    assert nv_path_clear(gap, p2.points, 0.4f32)
 }

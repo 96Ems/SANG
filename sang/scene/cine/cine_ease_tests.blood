@@ -1,0 +1,249 @@
+namespace sang.scene.cine
+
+// Tests for CineEase (cine_ease.blood), ported from bloodshot ease tests
+// (MIT, (c) 2026 Anomaly, commit a4ad8321fb685638162e38f2cd6b572f6c2b6d7e).
+// SPDX-License-Identifier: MIT
+
+priv fn ce_test_all_curves() -> Vec<CineEase> {
+    [
+        .Linear, .Smooth,
+        .QuadIn, .QuadOut, .QuadInOut,
+        .CubicIn, .CubicOut, .CubicInOut,
+        .QuartIn, .QuartOut, .QuartInOut,
+        .QuintIn, .QuintOut, .QuintInOut,
+        .ExpoIn, .ExpoOut, .ExpoInOut,
+        .CircIn, .CircOut, .CircInOut,
+        .BackOut,
+        cine_ease_snap(), cine_ease_whip(), cine_ease_exit(),
+        .Bezier { x1: 0.25f32, y1: 0.1f32, x2: 0.25f32, y2: 1.0f32 },
+        .Bezier { x1: 0.34f32, y1: 1.56f32, x2: 0.64f32, y2: 1.0f32 },
+    ]
+}
+
+priv fn ce_test_overshoots(e: CineEase) -> bool {
+    match e {
+        .BackOut => true,
+        .Bezier { y1, y2, .. } => y1 < 0.0f32 || y1 > 1.0f32 || y2 < 0.0f32 || y2 > 1.0f32,
+        _ => false,
+    }
+}
+
+test "cine_ease: linear and smooth are bit-identical to the historical behavior" {
+    // Historical cine_smooth: clamp then t*t*(3-2t)
+    for k in 0..1001 {
+        let u = k.to_f32() / 1000.0f32
+        let historical = {
+            let t = std.num.clamp<f32>(u, 0.0f32, 1.0f32)
+            t * t * (3.0f32 - 2.0f32 * t)
+        }
+        let linear_v = cine_ease_at(.Linear, u)
+        let smooth_v = cine_ease_at(.Smooth, u)
+        assert linear_v.to_bits() == historical.to_bits()
+        assert smooth_v.to_bits() == historical.to_bits()
+    }
+    // Outside [0,1] the historical clamp holds.
+    assert cine_ease_at(.Linear, -3.0f32).to_bits() == 0.0f32.to_bits()
+    assert cine_ease_at(.Linear, 7.5f32).to_bits() == 1.0f32.to_bits()
+    assert cine_ease_at(.Smooth, -3.0f32).to_bits() == 0.0f32.to_bits()
+    assert cine_ease_at(.Smooth, 7.5f32).to_bits() == 1.0f32.to_bits()
+    // linear uses lerp, smooth uses Catmull-Rom.
+    assert !cine_ease_uses_catmull(.Linear)
+    assert cine_ease_uses_catmull(.Smooth)
+    // All named timing curves use lerp (not Catmull-Rom).
+    assert !cine_ease_uses_catmull(.QuadIn)
+    assert !cine_ease_uses_catmull(.BackOut)
+    assert !cine_ease_uses_catmull(cine_ease_snap())
+}
+
+test "cine_ease: every curve pins (0,0) and (1,1), stays finite within slope bound" {
+    let curves = ce_test_all_curves()
+    for i in 0..curves.len() {
+        let e = curves[i]
+        let at0 = cine_ease_eval(e, 0.0f32)
+        let at1 = cine_ease_eval(e, 1.0f32)
+        assert at0.0 == 0.0f32
+        assert at1.0 == 1.0f32
+        // Outside the range the curve holds its end value.
+        assert cine_ease_eval(e, -3.0f32).0 == at0.0
+        assert cine_ease_eval(e, 7.5f32).0 == at1.0
+        assert std.f32.is_finite(at0.1) && std.f32.is_finite(at1.1)
+        assert at0.1.abs() <= CINE_EASE_SLOPE_MAX && at1.1.abs() <= CINE_EASE_SLOPE_MAX
+        // No step into or out of the ends.
+        let near0 = cine_ease_eval(e, 0.00001f32)
+        let near1 = cine_ease_eval(e, 0.99999f32)
+        assert near0.0.abs() < 0.01f32
+        assert (near1.0 - 1.0f32).abs() < 0.01f32
+        for k in 1..400 {
+            let p = cine_ease_eval(e, k.to_f32() / 400.0f32)
+            assert std.f32.is_finite(p.0) && std.f32.is_finite(p.1)
+            assert p.1.abs() <= CINE_EASE_SLOPE_MAX
+            if !ce_test_overshoots(e) {
+                assert p.0 >= 0.0f32 && p.0 <= 1.0f32
+            }
+        }
+        assert cine_ease_at(e, 0.37f32) == cine_ease_eval(e, 0.37f32).0
+    }
+}
+
+test "cine_ease: every curve but the overshoots rises monotonically" {
+    let curves = ce_test_all_curves()
+    for i in 0..curves.len() {
+        let e = curves[i]
+        if ce_test_overshoots(e) { continue }
+        let prev = 0.0f32
+        for k in 1..1001 {
+            let p = cine_ease_eval(e, k.to_f32() / 1000.0f32)
+            assert p.0 >= prev - 0.000001f32
+            assert p.1 >= -0.0001f32
+            prev = p.0
+        }
+    }
+    // BackOut peaks about 5.7% past its target.
+    let peak = 0.0f32
+    for k in 0..1001 {
+        peak = std.num.max<f32>(peak, cine_ease_at(.BackOut, k.to_f32() / 1000.0f32))
+    }
+    assert peak > 1.055f32 && peak < 1.059f32
+}
+
+test "cine_ease: analytic derivative matches central finite difference" {
+    let curves = ce_test_all_curves()
+    let h = 0.0005f32
+    for i in 0..curves.len() {
+        let e = curves[i]
+        for k in 1..100 {
+            let u = k.to_f32() / 100.0f32
+            let d = cine_ease_eval(e, u).1
+            // Where the slope is at its bound the tangent is vertical.
+            if d.abs() > 12.0f32 { continue }
+            let fd = (cine_ease_eval(e, u + h).0 - cine_ease_eval(e, u - h).0) / (2.0f32 * h)
+            assert (d - fd).abs() < 0.01f32 + 0.01f32 * d.abs()
+        }
+    }
+}
+
+test "cine_ease: power family exact values and ordering" {
+    assert cine_ease_at(.QuadOut, 0.5f32) == 0.75f32
+    assert cine_ease_at(.QuadInOut, 0.25f32) == 0.125f32
+    assert cine_ease_at(.QuadInOut, 0.75f32) == 0.875f32
+    // Higher power is further along at every u (for Out curves).
+    for k in 1..90 {
+        let u = k.to_f32() / 100.0f32
+        assert cine_ease_at(.QuadOut, u) < cine_ease_at(.CubicOut, u)
+        assert cine_ease_at(.CubicOut, u) < cine_ease_at(.QuartOut, u)
+        assert cine_ease_at(.QuartOut, u) < cine_ease_at(.QuintOut, u)
+    }
+    // In-out curves cross the middle at exactly one half.
+    assert (cine_ease_at(.QuadInOut, 0.5f32) - 0.5f32).abs() < 0.000001f32
+    assert (cine_ease_at(.CubicInOut, 0.5f32) - 0.5f32).abs() < 0.000001f32
+    assert (cine_ease_at(.QuartInOut, 0.5f32) - 0.5f32).abs() < 0.000001f32
+    assert (cine_ease_at(.QuintInOut, 0.5f32) - 0.5f32).abs() < 0.000001f32
+    assert (cine_ease_at(.ExpoInOut, 0.5f32) - 0.5f32).abs() < 0.000001f32
+    assert (cine_ease_at(.CircInOut, 0.5f32) - 0.5f32).abs() < 0.000001f32
+    // End slopes of the power family.
+    assert cine_ease_eval(.QuadOut, 0.0f32).1 == 2.0f32
+    assert cine_ease_eval(.CubicOut, 0.0f32).1 == 3.0f32
+    assert cine_ease_eval(.QuartOut, 0.0f32).1 == 4.0f32
+    assert cine_ease_eval(.QuintOut, 0.0f32).1 == 5.0f32
+    assert cine_ease_eval(.QuadOut, 1.0f32).1 == 0.0f32
+    assert cine_ease_eval(.QuadInOut, 0.0f32).1 == 0.0f32
+    assert cine_ease_eval(.QuadInOut, 1.0f32).1 == 0.0f32
+}
+
+test "cine_ease: Bezier round-trips points of its own curve and matches CSS reference values" {
+    let handles: [[f32; 4]; 7] = [
+        [0.16f32, 1.0f32, 0.30f32, 1.0f32],
+        [0.83f32, 0.0f32, 0.17f32, 1.0f32],
+        [0.70f32, 0.0f32, 0.84f32, 0.0f32],
+        [0.25f32, 0.1f32, 0.25f32, 1.0f32],
+        [0.34f32, 1.56f32, 0.64f32, 1.0f32],
+        [1.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+    ]
+    for i in 0..7 {
+        let hd = handles[i]
+        let e = CineEase.Bezier { x1: hd[0], y1: hd[1], x2: hd[2], y2: hd[3] }
+        for k in 1..200 {
+            let t = k.to_f64() / 200.0
+            let s = 1.0 - t
+            let x = 3.0 * s * s * t * hd[0].to_f64() + 3.0 * s * t * t * hd[2].to_f64() + t * t * t
+            let y = 3.0 * s * s * t * hd[1].to_f64() + 3.0 * s * t * t * hd[3].to_f64() + t * t * t
+            let tol = if i == 5 { 0.002f32 } else { 0.00001f32 }
+            assert (cine_ease_at(e, x.to_f32()) - y.to_f32()).abs() < tol
+        }
+    }
+    // CSS ease at one half, ease-in-out at one half, and the straight line.
+    assert (cine_ease_at(.Bezier { x1: 0.25f32, y1: 0.1f32, x2: 0.25f32, y2: 1.0f32 }, 0.5f32) - 0.8024034f32).abs() < 0.00001f32
+    assert (cine_ease_at(.Bezier { x1: 0.42f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 }, 0.5f32) - 0.5f32).abs() < 0.00001f32
+    assert (cine_ease_at(.Bezier { x1: 0.42f32, y1: 0.0f32, x2: 0.58f32, y2: 1.0f32 }, 0.25f32) - 0.1291625f32).abs() < 0.00001f32
+    let line = CineEase.Bezier { x1: 0.0f32, y1: 0.0f32, x2: 1.0f32, y2: 1.0f32 }
+    for k in 0..101 {
+        let u = k.to_f32() / 100.0f32
+        let p = cine_ease_eval(line, u)
+        assert (p.0 - u).abs() < 0.000001f32 && (p.1 - 1.0f32).abs() < 0.0001f32
+    }
+    // Handles outside [0,1] in x are clamped.
+    let wild = CineEase.Bezier { x1: -2.0f32, y1: 0.5f32, x2: 3.0f32, y2: 0.5f32 }
+    assert cine_ease_eval(wild, 0.5f32) == cine_ease_eval(.Bezier { x1: 0.0f32, y1: 0.5f32, x2: 1.0f32, y2: 0.5f32 }, 0.5f32)
+}
+
+test "cine_ease: presets are the expected cubic-bezier values" {
+    assert cine_ease_snap() == CineEase.Bezier { x1: 0.16f32, y1: 1.0f32, x2: 0.30f32, y2: 1.0f32 }
+    assert cine_ease_whip() == CineEase.Bezier { x1: 0.83f32, y1: 0.0f32, x2: 0.17f32, y2: 1.0f32 }
+    assert cine_ease_exit() == CineEase.Bezier { x1: 0.70f32, y1: 0.0f32, x2: 0.84f32, y2: 0.0f32 }
+    assert cine_ease_snap() != cine_ease_whip()
+    // snap arrives fast: past 95% at the midpoint; exit leaves slow: under 8%.
+    assert cine_ease_at(cine_ease_snap(), 0.5f32) > 0.95f32
+    assert cine_ease_at(cine_ease_exit(), 0.5f32) < 0.08f32
+    // whip crosses the middle at exactly one half.
+    assert (cine_ease_at(cine_ease_whip(), 0.5f32) - 0.5f32).abs() < 0.000001f32
+}
+
+test "cine_ease: parse and name round-trip for every accepted value" {
+    let names = cine_ease_accepted_names()
+    for i in 0..names.len() {
+        let name = names[i]
+        let parsed = cine_ease_parse(name)
+        assert parsed is .Some
+        match parsed {
+            .Some(e) => {
+                // Name round-trips. Presets normalize to "bezier" which is
+                // not re-parseable (it needs 4 parameters), so skip those.
+                let canonical = cine_ease_name(e)
+                if name != "snap" && name != "whip" && name != "exit" {
+                    assert canonical == name
+                    let reparsed = cine_ease_parse(canonical)
+                    assert reparsed is .Some
+                    match reparsed {
+                        .Some(e2) => assert e == e2,
+                        .None => assert false,
+                    }
+                }
+            },
+            .None => assert false,
+        }
+    }
+    // Unknown values return .None.
+    assert cine_ease_parse("bogus") is .None
+    assert cine_ease_parse("") is .None
+    assert cine_ease_parse("Linear") is .None
+    assert cine_ease_parse("quad") is .None
+    // Preset names parse to their bezier values.
+    assert cine_ease_parse("snap") == Option.Some { value: cine_ease_snap() }
+    assert cine_ease_parse("whip") == Option.Some { value: cine_ease_whip() }
+    assert cine_ease_parse("exit") == Option.Some { value: cine_ease_exit() }
+}
+
+test "cine_ease: determinism — same inputs give bit-identical outputs" {
+    let curves = ce_test_all_curves()
+    for i in 0..curves.len() {
+        let e = curves[i]
+        for k in 0..101 {
+            let u = k.to_f32() / 100.0f32
+            let a = cine_ease_eval(e, u)
+            let b = cine_ease_eval(e, u)
+            assert a.0.to_bits() == b.0.to_bits()
+            assert a.1.to_bits() == b.1.to_bits()
+        }
+    }
+}

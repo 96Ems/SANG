@@ -160,7 +160,7 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
 ## Navigation, environment, visual physics and profiling packages
 
 - `sang.nav.grid` (`sang/nav/grid/`, deps `sang.collision`, `math`): A* grid
-  navigation, flow fields and line queries (7 tests).
+  navigation, flow fields and line queries (20 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
   `sang.assets.gltf`, `math`): terrain heightfields and surface grids (19 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
@@ -1100,7 +1100,7 @@ let field = sang.nav.grid.flow_field_build(nav, mut scratch, target_x, target_z)
 let dir = sang.nav.grid.flow_step(field, nav, agent_x, agent_z)
 ```
 
-- `sang/nav/grid/navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` is O(8) reads with no allocation — measured ~72 ns per call (200 agents x 600 steps in ~8.6 ms on the reference machine, under load).
+- `sang/nav/grid/navgrid.blood`: cells blocked by the character radius against the collision world (read-only) and by world bounds; deterministic A* (8 directions, no corner cutting, ties on lower index) with greedy string-pulling smoothing; every returned segment but the first is clear for the radius and the first follows the start rule, so a caller in contact with a collider or inside one still gets a path; `NavPath.reached` is false when the target was unreachable (last point = nearest reachable cell); `flow_step` applies the same start rule with no allocation — measured 22 to 39 ms for 200 agents x 600 steps on the shared reference machine under load (~190 to 330 ns per call; a call at an exact cell centre is cheaper, an off-centre call pays an exact segment test).
 
 ## 3D rigid-body physics (package `sang_physics`)
 
