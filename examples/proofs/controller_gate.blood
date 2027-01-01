@@ -3,23 +3,27 @@ namespace proofs
 // The real-controller gate behind the --controller command of the proofs
 // example: proofs --controller N [--seed S].
 //
-// Every seed is played four times with the REAL controller
+// Every seed is played with the REAL controller
 // (sang.move.controller.move_step: capsule, gravity, speed, steps), not with
 // the walk bot of the district and mission gates (walk_apply_input slides a
-// circle on the collision world). The direction word comes from
+// circle on the collision world): three distinct routes per seed (district,
+// infiltration with jump, infiltration without jump), plus a chase replay of
+// the no-jump route as a time-limit control (no pursuit is simulated).
+// The direction word comes from
 // sang.proofs.walk_bot_step, the proven lane steering of the old gates,
 // planned with walk_bot_plan on a navigation grid built from the same boxes;
 // the jump bit is added at the shortcut. move_step does all the movement,
 // against the same boxes the render and the collision read (world_boxes,
 // mission_boxes), so props are avoided by planning, never by moving the bot.
 //
-// Variants per seed: the district (start to goal), infiltration with the
+// Routes per seed: the district (start to goal), infiltration with the
 // jump shortcut when the mission has one (the low shortcut box is left out
 // of the planning grid only; a leg whose path would hit the box is planned
-// via the box centre, so the bot lines up and jumps it head on),
-// infiltration without jump (no jump bit is ever set), and chase (played
-// untimed first, then with the time limit mission_with_time_limit sets from
-// the measured ticks, like the mission gate).
+// via the box centre, so the bot lines up and jumps it head on), and
+// infiltration without jump (no jump bit is ever set). Chase is not a
+// fourth route: it replays the no-jump route, untimed first, then with the
+// time limit mission_with_time_limit sets from its own measured ticks, as a
+// control of that limit (no pursuit is simulated).
 //
 // The physics world is built once per play from the closed-door boxes and
 // rebuilt once when the door opens; it is never rebuilt per tick. Every play
@@ -27,7 +31,9 @@ namespace proofs
 // bit through the same tick. Rejections are typed (no_target, no_mission,
 // no_path, blocked, penetration, fell, move_error, timeout, time_up,
 // diverged) with the seed, the end position and the log, so each one is
-// replayable with proofs --controller 1 --seed S.
+// replayable with proofs --controller 1 --seed S. A no_mission rejection also
+// carries the detailed MissionRefusal reason, and the report gives the total
+// rejection count next to the capped rejects list.
 //
 // The gate checks the success rate per variant and overall, the no-jump
 // variant never setting a jump bit, and zero diverged replays. The limits
@@ -61,7 +67,8 @@ const RC_JUDGED_FROM: u64 = 100u64
 /// worst measured lot. The only measured rejections are generator no_mission
 /// refusals (17 seeds over 5000); every controller cause (blocked,
 /// penetration, fell, move_error, timeout, diverged) measured zero over the
-/// 20000 plays.
+/// 20000 plays (15000 distinct routes plus 5000 chase replays of the no-jump
+/// route; distinct-route success 14966/15000 = 997 permille).
 const RC_MIN_SUCCESS_PERMILLE: u64 = 985u64
 const RC_MIN_DISTRICT_PERMILLE: u64 = 990u64
 const RC_MIN_INFILTRATION_PERMILLE: u64 = 984u64
@@ -338,6 +345,13 @@ fn rc_penetrated(boxes: Vec<sang.env.procgen.WorldBox>, st: JsState, radius: f32
     false
 }
 
+/// The final-tick guard: an accepted play whose last state penetrates a box
+/// is a Penetration rejection, not an acceptance. It runs on the final tick
+/// in addition to the every-8-ticks sweep inside the loop.
+priv fn rc_final_guard(cause: RcCause, penetrated: bool) -> RcCause {
+    if rc_accepted(cause) && penetrated { RcCause.Penetration } else { cause }
+}
+
 /// Replays the recorded words through the same tick and checks the hash
 /// chain and the final bits, bit for bit.
 fn rc_replay_ok(ctx: RcCtx, log: sang.proofs.ReplayLog, chain: Vec<u64>, st: JsState, mst: sang.env.procgen.MissionState, door_open: bool) -> bool {
@@ -369,6 +383,7 @@ fn rc_replay_ok(ctx: RcCtx, log: sang.proofs.ReplayLog, chain: Vec<u64>, st: JsS
 /// The record of one controller play.
 struct RcPlay {
     cause: RcCause
+    reason: str
     key_cell: u64
     door_cell: u64
     objective_cell: u64
@@ -393,6 +408,7 @@ struct RcReject {
     seed: u64
     variant: u64
     cause: RcCause
+    reason: str
     key_cell: u64
     door_cell: u64
     objective_cell: u64
@@ -409,8 +425,8 @@ struct RcReject {
 }
 
 /// A play that never started, with its typed cause.
-fn rc_play_stub(cause: RcCause, seed: u64) -> RcPlay {
-    RcPlay { cause: cause, key_cell: sang.env.procgen.MISSION_NONE, door_cell: sang.env.procgen.MISSION_NONE, objective_cell: sang.env.procgen.MISSION_NONE, shortcut_cell: sang.env.procgen.MISSION_NONE, leg: 0u64, tgt_x_mm: 0i64, tgt_z_mm: 0i64, vx_mm: 0i64, vz_mm: 0i64, last_word: 0u32, ticks: 0u64, x: 0.0f32, z: 0.0f32, log: sang.proofs.replay_new(seed), chain: [], jump_bits: 0u64, max_step: 0.0f32 }
+fn rc_play_stub(cause: RcCause, seed: u64, reason: str) -> RcPlay {
+    RcPlay { cause: cause, reason: reason.clone(), key_cell: sang.env.procgen.MISSION_NONE, door_cell: sang.env.procgen.MISSION_NONE, objective_cell: sang.env.procgen.MISSION_NONE, shortcut_cell: sang.env.procgen.MISSION_NONE, leg: 0u64, tgt_x_mm: 0i64, tgt_z_mm: 0i64, vx_mm: 0i64, vz_mm: 0i64, last_word: 0u32, ticks: 0u64, x: 0.0f32, z: 0.0f32, log: sang.proofs.replay_new(seed), chain: [], jump_bits: 0u64, max_step: 0.0f32 }
 }
 
 /// Plans with the walker, but only accepts a path that really ends in the
@@ -569,7 +585,7 @@ fn rc_play(ctx: RcCtx, seed: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> RcP
     let rtz = tz
     let plan0 = rc_plan_leg(mut bot, ctx.nav_closed, ctx.start_x, ctx.start_z, tx, tz, ctx)
     if plan0 == 0u64 {
-        return RcPlay { cause: RcCause.NoPath, key_cell: key_cell, door_cell: door_cell, objective_cell: objective_cell, shortcut_cell: shortcut_cell, leg: 0u64, tgt_x_mm: (tx * 1000.0f32).to_i64(), tgt_z_mm: (tz * 1000.0f32).to_i64(), vx_mm: 0i64, vz_mm: 0i64, last_word: 0u32, ticks: 0u64, x: st.x, z: st.z, log: log, chain: chain, jump_bits: 0u64, max_step: 0.0f32 }
+        return RcPlay { cause: RcCause.NoPath, reason: "", key_cell: key_cell, door_cell: door_cell, objective_cell: objective_cell, shortcut_cell: shortcut_cell, leg: 0u64, tgt_x_mm: (tx * 1000.0f32).to_i64(), tgt_z_mm: (tz * 1000.0f32).to_i64(), vx_mm: 0i64, vz_mm: 0i64, last_word: 0u32, ticks: 0u64, x: st.x, z: st.z, log: log, chain: chain, jump_bits: 0u64, max_step: 0.0f32 }
     }
     let leg = 0u64
     let hold = 0u64
@@ -679,31 +695,40 @@ fn rc_play(ctx: RcCtx, seed: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> RcP
         }
     }
     if rc_accepted(cause) {
+        // the final tick is checked too, not only every 8 ticks
+        let fboxes = if door_open { ctx.boxes_open } else { ctx.boxes_closed }
+        cause = rc_final_guard(cause, rc_penetrated(fboxes, st, ctx.cfg.radius))
+    }
+    if rc_accepted(cause) {
         if !rc_replay_ok(ctx, log, chain, st, mst, door_open) { cause = RcCause.Diverged }
     }
-    RcPlay { cause: cause, key_cell: key_cell, door_cell: door_cell, objective_cell: objective_cell, shortcut_cell: shortcut_cell, leg: leg, tgt_x_mm: (tgx * 1000.0f32).to_i64(), tgt_z_mm: (tgz * 1000.0f32).to_i64(), vx_mm: (st.vx * 1000.0f32).to_i64(), vz_mm: (st.vz * 1000.0f32).to_i64(), last_word: last_word, ticks: st.ticks, x: st.x, z: st.z, log: log, chain: chain, jump_bits: jump_bits, max_step: max_step }
+    RcPlay { cause: cause, reason: "", key_cell: key_cell, door_cell: door_cell, objective_cell: objective_cell, shortcut_cell: shortcut_cell, leg: leg, tgt_x_mm: (tgx * 1000.0f32).to_i64(), tgt_z_mm: (tgz * 1000.0f32).to_i64(), vx_mm: (st.vx * 1000.0f32).to_i64(), vz_mm: (st.vz * 1000.0f32).to_i64(), last_word: last_word, ticks: st.ticks, x: st.x, z: st.z, log: log, chain: chain, jump_bits: jump_bits, max_step: max_step }
 }
 
-/// Plays one seed over the four variants with the real controller and
-/// returns the four plays in variant order: district, infiltration,
-/// infiltration_no_jump, chase.
+/// Plays one seed with the real controller and returns the four plays in
+/// variant order: district, infiltration, infiltration_no_jump, chase.
+/// Chase is not a distinct route: it replays the no-jump route with a time
+/// limit derived from its own ticks (no pursuit is simulated).
 fn rc_seed_plays(d: sang.env.procgen.WorldDistrict, seed: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> Vec<RcPlay> {
     let out: Vec<RcPlay> = []
     match rc_ctx_district(d) {
         .Some(ctx) => { out.push(rc_play(ctx, seed, decide)) },
-        .None => { out.push(rc_play_stub(RcCause.NoTarget, seed)) },
+        .None => { out.push(rc_play_stub(RcCause.NoTarget, seed, "")) },
     }
     let gen0 = sang.env.procgen.mission_generate(d, seed, .Infiltration, false)
+    let reason0 = sang.env.procgen.mission_refusal_name(gen0.reason)
     match gen0.layout {
         .Some(m) => { out.push(rc_play(rc_ctx_mission(d, m, true), seed, decide)) },
-        .None => { out.push(rc_play_stub(RcCause.NoMission, seed)) },
+        .None => { out.push(rc_play_stub(RcCause.NoMission, seed, reason0)) },
     }
     let gen1 = sang.env.procgen.mission_generate(d, seed, .Infiltration, true)
+    let reason1 = sang.env.procgen.mission_refusal_name(gen1.reason)
     match gen1.layout {
         .Some(m) => { out.push(rc_play(rc_ctx_mission(d, m, false), seed, decide)) },
-        .None => { out.push(rc_play_stub(RcCause.NoMission, seed)) },
+        .None => { out.push(rc_play_stub(RcCause.NoMission, seed, reason1)) },
     }
     let gen2 = sang.env.procgen.mission_generate(d, seed, .Chase, false)
+    let reason2 = sang.env.procgen.mission_refusal_name(gen2.reason)
     match gen2.layout {
         .Some(m0) => {
             let run0 = rc_play(rc_ctx_mission(d, m0, false), seed, decide)
@@ -714,7 +739,7 @@ fn rc_seed_plays(d: sang.env.procgen.WorldDistrict, seed: u64, decide: fn(u32, R
                 out.push(run0)
             }
         },
-        .None => { out.push(rc_play_stub(RcCause.NoMission, seed)) },
+        .None => { out.push(rc_play_stub(RcCause.NoMission, seed, reason2)) },
     }
     out
 }
@@ -763,6 +788,7 @@ struct RcReport {
     div_skipped: u64
     div_examples: Vec<str>
     rejects: Vec<RcReject>
+    rejects_total: u64
     played: u64
     succeeded: u64
     success_permille: u64
@@ -780,7 +806,8 @@ priv fn rc_div_example(seed: u64, v: u64, old_ok: bool, new_ok: bool, old_ticks:
 }
 
 /// Plays seeds first .. first + count - 1 over the four variants with the
-/// real controller, compares each play with the old walk bot, and gathers
+/// real controller (three distinct routes plus the chase replay of the
+/// no-jump route), compares each play with the old walk bot, and gathers
 /// the gate figures. A rejected play never stops the batch.
 fn rc_controller_run(first: u64, count: u64, decide: fn(u32, RcCtx, JsState) -> u32) -> RcReport fails { sang.assets.gltf.GlbError } {
     let a0 = rc_variant_new("district")
@@ -792,6 +819,7 @@ fn rc_controller_run(first: u64, count: u64, decide: fn(u32, RcCtx, JsState) -> 
     let div_skipped = 0u64
     let div_examples: Vec<str> = []
     let rejects: Vec<RcReject> = []
+    let rejects_total = 0u64
     for k in 0u64..count {
         let seed = first + k
         let d = sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
@@ -824,8 +852,11 @@ fn rc_controller_run(first: u64, count: u64, decide: fn(u32, RcCtx, JsState) -> 
                 div_ticks += 1u64
                 if div_examples.len() < 24u64 { div_examples.push(rc_div_example(seed, i, old_ok, new_ok, old_ticks, new_ticks)) }
             }
-            if !new_ok && rejects.len() < 64u64 {
-                rejects.push(RcReject { seed: seed, variant: i, cause: p.cause, key_cell: p.key_cell, door_cell: p.door_cell, objective_cell: p.objective_cell, shortcut_cell: p.shortcut_cell, leg: p.leg, tgt_x_mm: p.tgt_x_mm, tgt_z_mm: p.tgt_z_mm, vx_mm: p.vx_mm, vz_mm: p.vz_mm, last_word: p.last_word, x_mm: (p.x * 1000.0f32).to_i64(), z_mm: (p.z * 1000.0f32).to_i64(), ticks: p.ticks })
+            if !new_ok {
+                rejects_total += 1u64
+                if rejects.len() < 64u64 {
+                    rejects.push(RcReject { seed: seed, variant: i, cause: p.cause, reason: p.reason.clone(), key_cell: p.key_cell, door_cell: p.door_cell, objective_cell: p.objective_cell, shortcut_cell: p.shortcut_cell, leg: p.leg, tgt_x_mm: p.tgt_x_mm, tgt_z_mm: p.tgt_z_mm, vx_mm: p.vx_mm, vz_mm: p.vz_mm, last_word: p.last_word, x_mm: (p.x * 1000.0f32).to_i64(), z_mm: (p.z * 1000.0f32).to_i64(), ticks: p.ticks })
+                }
             }
             if i == 0u64 {
                 a0 = rc_variant_add(move a0, p)
@@ -866,16 +897,19 @@ fn rc_controller_run(first: u64, count: u64, decide: fn(u32, RcCtx, JsState) -> 
     for c in checks {
         if !c.pass { gate_ok = false }
     }
-    RcReport { first: first, count: count, variants: variants, div_outcome: div_outcome, div_ticks: div_ticks, div_skipped: div_skipped, div_examples: div_examples, rejects: rejects, played: played, succeeded: succeeded, success_permille: success_permille, checks: checks, gate_ok: gate_ok }
+    RcReport { first: first, count: count, variants: variants, div_outcome: div_outcome, div_ticks: div_ticks, div_skipped: div_skipped, div_examples: div_examples, rejects: rejects, rejects_total: rejects_total, played: played, succeeded: succeeded, success_permille: success_permille, checks: checks, gate_ok: gate_ok }
 }
 /// The stable JSON report (schema_version 1) of a controller batch.
 fn rc_controller_json(r: RcReport) -> str {
     let q = MS_Q
     let gate_str = if r.gate_ok { "true" } else { "false" }
+    let dp = r.played - r.variants[3u64].played
+    let ds = r.succeeded - r.variants[3u64].succeeded
+    let dr = if dp > 0u64 { ds * 1000u64 / dp } else { 0u64 }
     let names = ["district", "infiltration", "infiltration_no_jump", "chase"]
     let cnames = ["accepted", "no_target", "no_mission", "no_path", "blocked", "penetration", "fell", "move_error", "timeout", "time_up", "diverged"]
     let out = "{"
-    out.push("${q}schema_version${q}:1,${q}first${q}:${r.first},${q}count${q}:${r.count},${q}played${q}:${r.played},${q}succeeded${q}:${r.succeeded},${q}success_permille${q}:${r.success_permille},${q}variants${q}:{")
+    out.push("${q}schema_version${q}:1,${q}first${q}:${r.first},${q}count${q}:${r.count},${q}played${q}:${r.played},${q}succeeded${q}:${r.succeeded},${q}success_permille${q}:${r.success_permille},${q}distinct_played${q}:${dp},${q}distinct_succeeded${q}:${ds},${q}distinct_success_permille${q}:${dr},${q}chase_note${q}:${q}replays the no_jump route with a time limit from its own ticks; no pursuit simulated${q},${q}variants${q}:{")
     for i in 0u64..r.variants.len() {
         if i > 0u64 { out.push(",") }
         let vname = names[i]
@@ -914,6 +948,7 @@ fn rc_controller_json(r: RcReport) -> str {
         let rseed = r.rejects[i].seed
         let rvar = r.rejects[i].variant
         let rcause = cnames[rc_cause_code(r.rejects[i].cause)]
+        let rreason = r.rejects[i].reason
         let rkey = r.rejects[i].key_cell
         let rdoor = r.rejects[i].door_cell
         let robj = r.rejects[i].objective_cell
@@ -928,9 +963,9 @@ fn rc_controller_json(r: RcReport) -> str {
         let rz = r.rejects[i].z_mm
         let rticks = r.rejects[i].ticks
         let rname = names[rvar]
-        out.push("{${q}seed${q}:${rseed},${q}variant${q}:${q}${rname}${q},${q}cause${q}:${q}${rcause}${q},${q}key${q}:${rkey},${q}door${q}:${rdoor},${q}objective${q}:${robj},${q}shortcut${q}:${rsc},${q}leg${q}:${rleg},${q}tgt_x_mm${q}:${rtx},${q}tgt_z_mm${q}:${rtz},${q}vx_mm${q}:${rvx},${q}vz_mm${q}:${rvz},${q}word${q}:${rword},${q}x_mm${q}:${rx},${q}z_mm${q}:${rz},${q}ticks${q}:${rticks},${q}replay${q}:${q}proofs --controller 1 --seed ${rseed}${q}}")
+        out.push("{${q}seed${q}:${rseed},${q}variant${q}:${q}${rname}${q},${q}cause${q}:${q}${rcause}${q},${q}reason${q}:${q}${rreason}${q},${q}key${q}:${rkey},${q}door${q}:${rdoor},${q}objective${q}:${robj},${q}shortcut${q}:${rsc},${q}leg${q}:${rleg},${q}tgt_x_mm${q}:${rtx},${q}tgt_z_mm${q}:${rtz},${q}vx_mm${q}:${rvx},${q}vz_mm${q}:${rvz},${q}word${q}:${rword},${q}x_mm${q}:${rx},${q}z_mm${q}:${rz},${q}ticks${q}:${rticks},${q}replay${q}:${q}proofs --controller 1 --seed ${rseed}${q}}")
     }
-    out.push("],${q}checks${q}:{")
+    out.push("],${q}rejects_total${q}:${r.rejects_total},${q}checks${q}:{")
     for i in 0u64..r.checks.len() {
         if i > 0u64 { out.push(",") }
         let cname = r.checks[i].name
