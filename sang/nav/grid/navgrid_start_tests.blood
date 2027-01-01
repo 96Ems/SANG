@@ -1,0 +1,403 @@
+/// Tests of the start rule: a caller in contact with a collider or embedded
+/// in it still gets a path, the first segment never comes closer to a
+/// collider than the start point does, and walking the path with move_circle
+/// reaches the goal. Deterministic seeds: the same worlds on every run.
+namespace sang.nav.grid
+
+@derive(Copy)
+priv struct NsRng {
+    s: u64
+}
+
+priv fn ns_u(mut r: NsRng) -> f32 {
+    r.s = (r.s * 1103515245u64 + 12345u64) % 2147483648u64
+    r.s.to_f32() / 2147483648.0f32
+}
+
+/// Deterministic world: bounds 20x20 with boxes (walls, corners) and circles
+/// (pillars).
+priv fn ns_world(mut rng: NsRng) -> sang.collision.CollisionWorld {
+    let world = sang.collision.collision_world_new_bounds(1.0f32, 0.0f32, 0.0f32, 20u64, 20u64)
+    sang.collision.world_set_bounds(mut world, sang.collision.collision_aabb(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+    let n = 4u64 + (ns_u(mut rng) * 5.0f32).to_u64()
+    for _ in 0..n {
+        let x = 1.0f32 + 16.0f32 * ns_u(mut rng)
+        let z = 1.0f32 + 16.0f32 * ns_u(mut rng)
+        if ns_u(mut rng) < 0.5f32 {
+            let wd = 0.5f32 + 2.5f32 * ns_u(mut rng)
+            let ht = 0.5f32 + 2.5f32 * ns_u(mut rng)
+            let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(x, z, x + wd, z + ht))
+        } else {
+            let rr = 0.3f32 + 0.6f32 * ns_u(mut rng)
+            let _ = sang.collision.add_circle(mut world, sang.collision.collision_circle(x, z, rr))
+        }
+    }
+    world
+}
+
+/// A free point (clearance >= r + 0.15), or None after 400 tries.
+priv fn ns_free(world: sang.collision.CollisionWorld, mut rng: NsRng, r: f32) -> Option<(f32, f32)> {
+    for _ in 0..400u64 {
+        let x = 1.0f32 + 18.0f32 * ns_u(mut rng)
+        let z = 1.0f32 + 18.0f32 * ns_u(mut rng)
+        if nv_clearance(world, x, z) >= r + 0.15f32 { return .Some((x, z)) }
+    }
+    .None
+}
+
+/// Pushes a centre with move_circle along random directions; returns the final
+/// position when it touches a collider (clearance within 0.001 of r).
+priv fn ns_push_contact(world: sang.collision.CollisionWorld, x0: f32, z0: f32, mut rng: NsRng, r: f32) -> Option<(f32, f32)> {
+    let x = x0
+    let z = z0
+    for _ in 0..3u64 {
+        let dx = 2.0f32 * ns_u(mut rng) - 1.0f32
+        let dz = 2.0f32 * ns_u(mut rng) - 1.0f32
+        let l = std.f32.sqrt(dx * dx + dz * dz)
+        if l < 0.05f32 { continue }
+        let ux = dx / l
+        let uz = dz / l
+        for _ in 0..80u64 {
+            let m = sang.collision.move_circle(world, x, z, ux * 0.25f32, uz * 0.25f32, r)
+            x = m.0
+            z = m.1
+        }
+    }
+    let d = nv_clearance(world, x, z) - r
+    if d >= -0.001f32 && d <= 0.001f32 { return .Some((x, z)) }
+    .None
+}
+
+/// Nearest collider surface point and its distance (oracle).
+priv fn ns_nearest(world: sang.collision.CollisionWorld, px: f32, pz: f32) -> (f32, f32, f32) {
+    let best = (1000000.0f32, px, pz)
+    let cnt = sang.collision.world_count(world)
+    for j in 0..cnt {
+        match sang.collision.world_collider(world, j) {
+            .Some(sh) => {
+                match sh {
+                    .Circle { circle } => {
+                        let dx = px - circle.x
+                        let dz = pz - circle.z
+                        let l = std.f32.sqrt(dx * dx + dz * dz)
+                        let ux = 1.0f32
+                        let uz = 0.0f32
+                        if l > 0.0f32 {
+                            ux = dx / l
+                            uz = dz / l
+                        }
+                        let d = l - circle.radius
+                        if d < best.0 { best = (d, circle.x + ux * circle.radius, circle.z + uz * circle.radius) }
+                    },
+                    .Box { box } => {
+                        let b = sang.collision.collision_aabb_normalize(box)
+                        let qx = if px < b.min_x { b.min_x } else { if px > b.max_x { b.max_x } else { px } }
+                        let qz = if pz < b.min_z { b.min_z } else { if pz > b.max_z { b.max_z } else { pz } }
+                        let ex = px - qx
+                        let ez = pz - qz
+                        let d = std.f32.sqrt(ex * ex + ez * ez)
+                        if d < best.0 { best = (d, qx, qz) }
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+    best
+}
+
+/// Walks the waypoints with move_circle (0.2 m steps), then approaches the
+/// goal directly (0.1 m steps); returns the final position.
+priv fn ns_walk(world: sang.collision.CollisionWorld, points: Vec<(f32, f32)>, gx: f32, gz: f32, r: f32) -> (f32, f32) {
+    let x = points[0u64].0
+    let z = points[0u64].1
+    for i in 1u64..points.len() {
+        let w = points[i]
+        for _ in 0..400u64 {
+            let dx = w.0 - x
+            let dz = w.1 - z
+            let l = std.f32.sqrt(dx * dx + dz * dz)
+            if l <= 0.05f32 { break }
+            let step = if l < 0.2f32 { l } else { 0.2f32 }
+            let m = sang.collision.move_circle(world, x, z, dx / l * step, dz / l * step, r)
+            if m.0 == x && m.1 == z { break }
+            x = m.0
+            z = m.1
+        }
+    }
+    for _ in 0..300u64 {
+        let dx = gx - x
+        let dz = gz - z
+        let l = std.f32.sqrt(dx * dx + dz * dz)
+        if l <= 0.05f32 { break }
+        let step = if l < 0.1f32 { l } else { 0.1f32 }
+        let m = sang.collision.move_circle(world, x, z, dx / l * step, dz / l * step, r)
+        if m.0 == x && m.1 == z { break }
+        x = m.0
+        z = m.1
+    }
+    (x, z)
+}
+
+/// True when the goal is reachable from the start's snapped open cell (flow
+/// field oracle); keeps out-of-scope cases out of the failure counts.
+priv fn ns_reachable(g: NavGrid, sx: f32, sz: f32, gx: f32, gz: f32) -> bool {
+    let sc = nav_scratch_new(g)
+    let fld = flow_field_build(g, mut sc, gx, gz)
+    let .Some(si) = nav_snap_open(g, sx, sz) else { return false }
+    flow_field_dist(fld, si) != NAV_FAR
+}
+
+test "navgrid start: touching start against a wall keeps a path and walks it" {
+    let world = sang.collision.collision_world_new_bounds(1.0f32, 0.0f32, 0.0f32, 20u64, 20u64)
+    sang.collision.world_set_bounds(mut world, sang.collision.collision_aabb(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+    let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(10.0f32, 0.0f32, 11.0f32, 20.0f32))
+    let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 40u64, 40u64, 0.4f32)
+    let p = nav_find_path(g, mut nav_scratch_new(g), 9.6f32, 5.0f32, 8.0f32, 5.0f32)
+    assert p.reached
+    assert p.points.len() >= 2u64
+    let first = p.points[0u64]
+    assert nv_near(first.0, 9.6f32) && nv_near(first.1, 5.0f32)
+    let second = p.points[1u64]
+    assert nv_start_rule_ok(world, first.0, first.1, second.0, second.1, 0.4f32)
+    let rest: Vec<(f32, f32)> = []
+    for i in 1u64..p.points.len() { rest.push(p.points[i]) }
+    assert nv_path_clear(world, rest, 0.4f32)
+    let end = ns_walk(world, p.points, 8.0f32, 5.0f32, 0.4f32)
+    let dx = end.0 - 8.0f32
+    let dz = end.1 - 5.0f32
+    assert dx * dx + dz * dz <= 0.01f32
+}
+
+test "navgrid start: move_circle contact starts all keep a path and walk it" {
+    let r = 0.4f32
+    let contacts = 0u64
+    let fails = 0u64
+    for w in 0u64..180u64 {
+        let rng = NsRng { s: 11000u64 + w * 7919u64 }
+        let world = ns_world(mut rng)
+        let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 40u64, 40u64, r)
+        for _ in 0..8u64 {
+            let .Some(f) = ns_free(world, mut rng, r) else { continue }
+            let .Some(c) = ns_push_contact(world, f.0, f.1, mut rng, r) else { continue }
+            let .Some(gp) = ns_free(world, mut rng, r) else { continue }
+            contacts += 1u64
+            let p = nav_find_path(g, mut nav_scratch_new(g), c.0, c.1, gp.0, gp.1)
+            if !p.reached || p.points.len() < 2u64 {
+                if ns_reachable(g, c.0, c.1, gp.0, gp.1) { fails += 1u64 }
+                continue
+            }
+            if !nv_path_clear_start_rule(world, p.points, r) {
+                fails += 1u64
+                continue
+            }
+            let end = ns_walk(world, p.points, gp.0, gp.1, r)
+            let dx = end.0 - gp.0
+            let dz = end.1 - gp.1
+            if dx * dx + dz * dz > 0.25f32 { fails += 1u64 }
+        }
+    }
+    assert contacts >= 1000u64
+    assert fails == 0u64
+}
+
+test "navgrid start: embedded starts (1 mm, 1 cm, 5 cm) keep a path and walk it" {
+    let r = 0.4f32
+    let depths: [f32; 3] = [0.001f32, 0.01f32, 0.05f32]
+    for di in 0..3u64 {
+        let depth = depths[di]
+        let cases = 0u64
+        let fails = 0u64
+        for w in 0u64..60u64 {
+            let rng = NsRng { s: 21000u64 + w * 7919u64 + di * 104729u64 }
+            let world = ns_world(mut rng)
+            let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 40u64, 40u64, r)
+            for _ in 0..6u64 {
+                let .Some(f) = ns_free(world, mut rng, r) else { continue }
+                let .Some(c) = ns_push_contact(world, f.0, f.1, mut rng, r) else { continue }
+                let nr = ns_nearest(world, c.0, c.1)
+                let ux = c.0 - nr.1
+                let uz = c.1 - nr.2
+                let l = std.f32.sqrt(ux * ux + uz * uz)
+                if l <= 0.0f32 { continue }
+                let px = c.0 - ux / l * depth
+                let pz = c.1 - uz / l * depth
+                let .Some(gp) = ns_free(world, mut rng, r) else { continue }
+                cases += 1u64
+                let p = nav_find_path(g, mut nav_scratch_new(g), px, pz, gp.0, gp.1)
+                if !p.reached || p.points.len() < 2u64 {
+                    if ns_reachable(g, px, pz, gp.0, gp.1) { fails += 1u64 }
+                    continue
+                }
+                if !nv_path_clear_start_rule(world, p.points, r) {
+                    fails += 1u64
+                    continue
+                }
+                let end = ns_walk(world, p.points, gp.0, gp.1, r)
+                let dx = end.0 - gp.0
+                let dz = end.1 - gp.1
+                if dx * dx + dz * dz > 0.25f32 { fails += 1u64 }
+            }
+        }
+        assert cases >= 150u64
+        assert fails == 0u64
+    }
+}
+
+test "navgrid start: a centre inside a thin wall exits by the nearest face" {
+    let r = 0.4f32
+    let world = sang.collision.collision_world_new_bounds(1.0f32, 0.0f32, 0.0f32, 20u64, 20u64)
+    sang.collision.world_set_bounds(mut world, sang.collision.collision_aabb(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+    let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(10.0f32, 0.0f32, 10.5f32, 20.0f32))
+    let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 40u64, 40u64, r)
+    // Start 0.1 m inside the wall, nearer the x = 10 face; goal on the near side.
+    let p = nav_find_path(g, mut nav_scratch_new(g), 10.1f32, 5.0f32, 8.0f32, 5.0f32)
+    assert p.reached
+    assert p.points.len() >= 2u64
+    for i in 1u64..p.points.len() {
+        assert p.points[i].0 < 10.0f32
+    }
+    let end = ns_walk(world, p.points, 8.0f32, 5.0f32, r)
+    let dx = end.0 - 8.0f32
+    let dz = end.1 - 5.0f32
+    assert dx * dx + dz * dz <= 0.25f32
+    // The same start with a goal on the far side cannot cross the wall.
+    let q = nav_find_path(g, mut nav_scratch_new(g), 10.1f32, 5.0f32, 12.0f32, 5.0f32)
+    assert !q.reached
+    for i in 1u64..q.points.len() {
+        assert q.points[i].0 < 10.0f32
+    }
+    // flow_step agrees: a near-side target steers out through the near face,
+    // a far-side target gives no step.
+    let sc = nav_scratch_new(g)
+    let near = flow_field_build(g, mut sc, 8.0f32, 5.0f32)
+    let d = flow_step(near, g, 10.1f32, 5.0f32)
+    assert d.0 < -0.1f32
+    let sc2 = nav_scratch_new(g)
+    let far = flow_field_build(g, mut sc2, 12.0f32, 5.0f32)
+    let d2 = flow_step(far, g, 10.1f32, 5.0f32)
+    assert d2.0 == 0.0f32 && d2.1 == 0.0f32
+}
+
+test "navgrid start: goals touching a collider keep a path and a walk" {
+    let r = 0.4f32
+    let cases = 0u64
+    let fails = 0u64
+    for w in 0u64..80u64 {
+        let rng = NsRng { s: 31000u64 + w * 7919u64 }
+        let world = ns_world(mut rng)
+        let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 40u64, 40u64, r)
+        for _ in 0..8u64 {
+            let .Some(f) = ns_free(world, mut rng, r) else { continue }
+            let .Some(gp) = ns_free(world, mut rng, r) else { continue }
+            let .Some(c) = ns_push_contact(world, gp.0, gp.1, mut rng, r) else { continue }
+            cases += 1u64
+            let p = nav_find_path(g, mut nav_scratch_new(g), f.0, f.1, c.0, c.1)
+            if !p.reached || p.points.len() < 2u64 {
+                if ns_reachable(g, f.0, f.1, c.0, c.1) { fails += 1u64 }
+                continue
+            }
+            // The start is free, so every returned segment is fully clear.
+            if !nv_path_clear(world, p.points, r) {
+                fails += 1u64
+                continue
+            }
+            let end = ns_walk(world, p.points, c.0, c.1, r)
+            let dx = end.0 - c.0
+            let dz = end.1 - c.1
+            if dx * dx + dz * dz > 0.25f32 { fails += 1u64 }
+        }
+    }
+    assert cases >= 300u64
+    assert fails == 0u64
+}
+
+test "navgrid start: the flow field steers contact and embedded starts home" {
+    let r = 0.4f32
+    let depths: [f32; 3] = [0.0f32, 0.01f32, 0.05f32]
+    for di in 0..3u64 {
+        let depth = depths[di]
+        let cases = 0u64
+        let fails = 0u64
+        for w in 0u64..50u64 {
+            let rng = NsRng { s: 41000u64 + w * 7919u64 + di * 104729u64 }
+            let world = ns_world(mut rng)
+            let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 40u64, 40u64, r)
+            let .Some(gp) = ns_free(world, mut rng, r) else { continue }
+            // The flow field delivers to the nearest open cell of the goal
+            // (nav_snap_open, as on main): a goal whose own cell is blocked
+            // sits in a pocket the field cannot deliver into, out of scope.
+            let .Some(gi) = navgrid_index(g, gp.0, gp.1) else { continue }
+            if navgrid_blocked(g, gi) { continue }
+            let sc = nav_scratch_new(g)
+            let fld = flow_field_build(g, mut sc, gp.0, gp.1)
+            for _ in 0..6u64 {
+                let .Some(f) = ns_free(world, mut rng, r) else { continue }
+                let .Some(c) = ns_push_contact(world, f.0, f.1, mut rng, r) else { continue }
+                let px = c.0
+                let pz = c.1
+                if depth > 0.0f32 {
+                    let nr = ns_nearest(world, c.0, c.1)
+                    let ux = c.0 - nr.1
+                    let uz = c.1 - nr.2
+                    let l = std.f32.sqrt(ux * ux + uz * uz)
+                    if l <= 0.0f32 { continue }
+                    px = c.0 - ux / l * depth
+                    pz = c.1 - uz / l * depth
+                }
+                let .Some(si) = nav_snap_open(g, px, pz) else { continue }
+                if flow_field_dist(fld, si) == NAV_FAR { continue }
+                cases += 1u64
+                let x = px
+                let z = pz
+                for _ in 0..600u64 {
+                    let d = flow_step(fld, g, x, z)
+                    if d.0 == 0.0f32 && d.1 == 0.0f32 { break }
+                    let m = sang.collision.move_circle(world, x, z, d.0 * 0.2f32, d.1 * 0.2f32, r)
+                    if m.0 == x && m.1 == z { break }
+                    x = m.0
+                    z = m.1
+                }
+                // Final direct approach when the goal point is in sight, as
+                // a caller steering with the field would do.
+                if navgrid_line_clear(g, x, z, gp.0, gp.1) {
+                    for _ in 0..300u64 {
+                        let ax = gp.0 - x
+                        let az = gp.1 - z
+                        let l = std.f32.sqrt(ax * ax + az * az)
+                        if l <= 0.05f32 { break }
+                        let step = if l < 0.1f32 { l } else { 0.1f32 }
+                        let m = sang.collision.move_circle(world, x, z, ax / l * step, az / l * step, r)
+                        if m.0 == x && m.1 == z { break }
+                        x = m.0
+                        z = m.1
+                    }
+                }
+                let dx = x - gp.0
+                let dz = z - gp.1
+                if dx * dx + dz * dz > 1.0f32 { fails += 1u64 }
+            }
+        }
+        assert cases >= 100u64
+        assert fails == 0u64
+    }
+}
+
+test "navgrid start: a centre deep inside a large box gets a path out" {
+    let r = 0.4f32
+    let world = sang.collision.collision_world_new_bounds(1.0f32, 0.0f32, 0.0f32, 40u64, 40u64)
+    sang.collision.world_set_bounds(mut world, sang.collision.collision_aabb(0.0f32, 0.0f32, 40.0f32, 40.0f32))
+    let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(10.0f32, 10.0f32, 30.0f32, 30.0f32))
+    let g = navgrid_build(world, 0.5f32, 0.0f32, 0.0f32, 80u64, 80u64, r)
+    let p = nav_find_path(g, mut nav_scratch_new(g), 20.0f32, 20.0f32, 5.0f32, 5.0f32)
+    assert p.reached
+    assert p.points.len() >= 2u64
+    let first = p.points[0u64]
+    let second = p.points[1u64]
+    // The first waypoint is outside the box: the ring search left by a face.
+    assert second.0 < 10.0f32 || second.0 > 30.0f32 || second.1 < 10.0f32 || second.1 > 30.0f32
+    assert nv_start_rule_ok(world, first.0, first.1, second.0, second.1, r)
+    let rest: Vec<(f32, f32)> = []
+    for i in 1u64..p.points.len() { rest.push(p.points[i]) }
+    assert nv_path_clear(world, rest, r)
+}
