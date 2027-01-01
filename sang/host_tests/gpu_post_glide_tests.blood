@@ -1,0 +1,423 @@
+namespace sang.host_tests
+
+// ============================================================================
+// Game-scale SSAO glide bench (Directive zone-5 settings). 1 px = 0.014444
+// world unit: half-height 7.8 at 1920x1080 in the game, here 640x360 at
+// half-height 2.6 gives the same world pixel size, so the half-resolution
+// SSAO pass pixel (0.0289 wu) and the grain cell ratio match the game.
+// Orthographic iso camera, SSAO radius 0.55 / intensity 1.1 / bias 0.015
+// (zone-5 mood), FXAA 0.05 / 0.25, dither strength 1.0. Decor: ground with
+// contact boxes and small volumes. Metric: mean absolute byte gap after
+// integer realignment, overall interior and flat 16x16 windows of the
+// reference frame; every scenario runs an SSAO-off control with the same
+// realignment so the residue can be attributed. Characterization prints;
+// asserted thresholds are added with the retained fix.
+// ============================================================================
+
+priv const W: u64 = 640u64
+priv const H: u64 = 360u64
+priv const HALF_H: f32 = 2.6f32
+priv const WU_PX: f32 = 0.0144444f32
+priv const FRAMES: u64 = 16u64
+priv const MARGIN: u64 = 8u64
+priv const MAXSHIFT: u64 = 64u64
+priv const FLAT_STD: f32 = 2.0f32
+priv const SSAO_R: f32 = 0.55f32
+priv const SSAO_I: f32 = 1.1f32
+priv const SSAO_B: f32 = 0.015f32
+priv const FXAA_T: f32 = 0.05f32
+priv const FXAA_S: f32 = 0.25f32
+
+@derive(Copy)
+priv struct GRes {
+    mae: f32
+    flat: f32
+    k1: f32
+}
+
+priv fn gpx(x: u64, y: u64) -> u64 { (y * W + x) * 4u64 }
+
+priv fn gluma(img: [u8], x: u64, y: u64) -> f32 {
+    let i = gpx(x, y)
+    (img[i].to_f32() + img[i + 1u64].to_f32() + img[i + 2u64].to_f32()) / 3.0f32
+}
+
+priv fn gwin_std(img: [u8], wx: u64, wy: u64) -> f32 {
+    let s = 0.0f32
+    let s2 = 0.0f32
+    let y = wy
+    while y < wy + 16u64 {
+        let x = wx
+        while x < wx + 16u64 {
+            let l = gluma(img, x, y)
+            s += l
+            s2 += l * l
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let m = s / 256.0f32
+    std.f32.sqrt(std.f32.max(s2 / 256.0f32 - m * m, 0.0f32))
+}
+
+/// Mean absolute byte gap of b realigned onto a by (sx, sy): a[y][x] vs
+/// b[y-sy][x-sx] over a fixed interior region, overall and on the flat
+/// 16x16 windows of a. Bytes 0-255.
+priv fn gmae(a: [u8], b: [u8], sx: u64, sy: u64) -> GRes {
+    let mae_sum = 0.0f32
+    let cnt = 0u64
+    let fsum = 0.0f32
+    let fcnt = 0u64
+    let y = MARGIN + MAXSHIFT
+    while y < H - MARGIN {
+        let x = MARGIN + MAXSHIFT
+        while x < W - MARGIN {
+            let i0 = gpx(x, y)
+            let i1 = gpx(x - sx, y - sy)
+            let c = 0u64
+            while c < 3u64 {
+                let av = a[i0 + c].to_u64()
+                let bv = b[i1 + c].to_u64()
+                let d = if av > bv { av - bv } else { bv - av }
+                mae_sum += d.to_f32()
+                c += 1u64
+            }
+            cnt += 3u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let wy = MARGIN + MAXSHIFT
+    while wy + 16u64 <= H - MARGIN {
+        let wx = MARGIN + MAXSHIFT
+        while wx + 16u64 <= W - MARGIN {
+            if gwin_std(a, wx, wy) < FLAT_STD {
+                let yy = wy
+                while yy < wy + 16u64 {
+                    let xx = wx
+                    while xx < wx + 16u64 {
+                        let i0 = gpx(xx, yy)
+                        let i1 = gpx(xx - sx, yy - sy)
+                        let c = 0u64
+                        while c < 3u64 {
+                            let av = a[i0 + c].to_u64()
+                            let bv = b[i1 + c].to_u64()
+                            let d = if av > bv { av - bv } else { bv - av }
+                            fsum += d.to_f32()
+                            c += 1u64
+                        }
+                        fcnt += 3u64
+                        xx += 1u64
+                    }
+                    yy += 1u64
+                }
+            }
+            wx += 16u64
+        }
+        wy += 16u64
+    }
+    let mae = if cnt > 0u64 { mae_sum / cnt.to_f32() } else { 0.0f32 }
+    let flat = if fcnt > 0u64 { fsum / fcnt.to_f32() } else { 0.0f32 }
+    GRes { mae: mae, flat: flat, k1: 0.0f32 }
+}
+
+priv fn gcapture(vp: math.Mat4, inv_vp: math.Mat4, eye: math.Vec3, near: f32, far: f32, model_id: u64, lights: [sang.core.render_api.GpuLight]) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv_vp)
+    sang.render.gpu_hdr_set_clip_planes(near, far)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    assert sang.render.gpu_submit_static_instance(model_id, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    let cap = sang.render.gpu_offscreen_capture(W, H)
+    assert cap is .Some
+    let img = cap ?? Vec.filled(1u64, 0u8)
+    assert img.len() == W * H * 4u64
+    img
+}
+
+priv fn greport(tag: str, k: u64, r: GRes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = "glide2 "
+    msg.push(tag)
+    msg.push(" k=")
+    std.text.push_u64(mut msg, k)
+    msg.push(" mae=")
+    std.text.push_f32(mut msg, r.mae, 4u8)
+    msg.push(" flat=")
+    std.text.push_f32(mut msg, r.flat, 4u8)
+    msg.push(" | ")
+    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+}
+
+/// Camera for frame k of a scenario: kind 0 = glide along right by
+/// step_mpx/1000 px per frame, kind 1 = light zoom out 2 % per frame,
+/// kind 2 = small orbit around the target.
+priv fn gcam_k(cam0: sang.render.OrthoCamera, right: math.Vec3, kind: u64, k: u64, step_mpx: u64) -> sang.render.OrthoCamera {
+    if kind == 0u64 {
+        let d = right.scale(k.to_f32() * step_mpx.to_f32() / 1000.0f32 * WU_PX)
+        sang.render.ortho_follow(cam0, cam0.target.add(d))
+    } else if kind == 1u64 {
+        sang.render.ortho_camera(cam0.eye, cam0.target, cam0.up, cam0.half_height * (1.0f32 + 0.02f32 * k.to_f32()), cam0.z_near, cam0.z_far)
+    } else {
+        let dir = math.Vec3.new(1.0f32, 1.0f32, 1.0f32).normalize_or_zero().add(right.scale(0.03f32 * k.to_f32())).normalize_or_zero()
+        sang.render.ortho_camera(cam0.target.add(dir.scale(30.0f32)), cam0.target, cam0.up, cam0.half_height, cam0.z_near, cam0.z_far)
+    }
+}
+
+/// Integer realignment shift for frame k: round(k * step_px) for glides,
+/// 0 for zoom and orbit.
+priv fn gshift(kind: u64, k: u64, step_mpx: u64) -> u64 {
+    if kind == 0u64 { (k * step_mpx + 500u64) / 1000u64 } else { 0u64 }
+}
+
+priv fn grun(cam0: sang.render.OrthoCamera, right: math.Vec3, kind: u64, step_mpx: u64, model_id: u64, lights: [sang.core.render_api.GpuLight], f0: [u8], tag: str) -> GRes needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } fails { std.sys.IoError } {
+    let wf = W.to_f32()
+    let hf = H.to_f32()
+    let mae_sum = 0.0f32
+    let flat_sum = 0.0f32
+    let k1 = 0.0f32
+    let k = 1u64
+    while k < FRAMES {
+        let cam_k = gcam_k(cam0, right, kind, k, step_mpx)
+        let vp_k = sang.render.ortho_view_projection(cam_k, wf, hf)
+        let inv_k = match math.Mat4.try_inverse(vp_k) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        let cur = gcapture(vp_k, inv_k, cam_k.eye, cam_k.z_near, cam_k.z_far, model_id, lights)
+        let r = gmae(f0, cur.view_of(), gshift(kind, k, step_mpx), 0u64)
+        greport(tag, k, r)?
+        if k == 1u64 { k1 = r.mae }
+        mae_sum += r.mae
+        flat_sum += r.flat
+        k += 1u64
+    }
+    let n = (FRAMES - 1u64).to_f32()
+    GRes { mae: mae_sum / n, flat: flat_sum / n, k1: k1 }
+}
+
+/// One scenario with its SSAO-off control: returns (ssao_on, ssao_off).
+priv fn gscenario(cam0: sang.render.OrthoCamera, right: math.Vec3, kind: u64, step_mpx: u64, model_id: u64, lights: [sang.core.render_api.GpuLight], fxaa_on: bool, tag: str, tagc: str) -> (GRes, GRes) needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } fails { std.sys.IoError } {
+    let wf = W.to_f32()
+    let hf = H.to_f32()
+    sang.render.gpu_post_set_fxaa_enabled(fxaa_on)
+    if fxaa_on { sang.render.gpu_post_set_fxaa(FXAA_T, FXAA_S) }
+    let vp0 = sang.render.ortho_view_projection(cam0, wf, hf)
+    let inv0 = match math.Mat4.try_inverse(vp0) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+    sang.render.gpu_post_set_ssao_enabled(true)
+    let f0 = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model_id, lights)
+    let on = grun(cam0, right, kind, step_mpx, model_id, lights, f0.view_of(), tag)?
+    sang.render.gpu_post_set_ssao_enabled(false)
+    let f0c = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model_id, lights)
+    let off = grun(cam0, right, kind, step_mpx, model_id, lights, f0c.view_of(), tagc)?
+    sang.render.gpu_post_set_ssao_enabled(true)
+    (on, off)
+}
+
+priv fn gsum(tag: str, on: GRes, off: GRes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = "glide2 sum "
+    msg.push(tag)
+    msg.push(" mae=")
+    std.text.push_f32(mut msg, on.mae, 4u8)
+    msg.push(" flat=")
+    std.text.push_f32(mut msg, on.flat, 4u8)
+    msg.push(" ctrl_mae=")
+    std.text.push_f32(mut msg, off.mae, 4u8)
+    msg.push(" ctrl_flat=")
+    std.text.push_f32(mut msg, off.flat, 4u8)
+    msg.push(" | ")
+    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+}
+
+/// Best-effort PNG dump of an RGBA capture under out/ (gitignored) for visual
+/// inspection; IO errors are ignored so the test stays green anywhere.
+priv fn gdump(tag: str, img: [u8]) needs { std.sys.Fs } {
+    let _ = try {
+        let rgb = Vec.new<u8>()
+        let i = 0u64
+        while i + 4u64 <= img.len() {
+            rgb.push(img[i])
+            rgb.push(img[i + 1u64])
+            rgb.push(img[i + 2u64])
+            i += 4u64
+        }
+        let png = sang.assets.textures.encode_png_rgb(W, H, rgb.view_of())
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/ssao2-"
+        path.push(tag)
+        path.push(".png")
+        std.sys.Fs.write(path, png)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+test "gpu_post: game-scale SSAO glide residue (1 px, fractional, zoom, rotation; FXAA on/off)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(W.to_f32(), H.to_f32(), "gpu-post-glide2", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        // Decor: ground plus contact boxes and small volumes.
+        let b = sang.render.proc_batch_new()
+        let m_ground = sang.render.proc_batch_material(mut b, "g2_ground", math.Vec3.new(0.42f32, 0.44f32, 0.47f32), math.Vec3.ZERO, 0.0f32, 0.9f32)
+        sang.render.proc_batch_rect(mut b, m_ground, 0.0f32, 0.0f32, 7.0f32, 7.0f32, 0.0f32, 0.0f32)
+        let m_box = sang.render.proc_batch_material(mut b, "g2_box", math.Vec3.new(0.55f32, 0.50f32, 0.45f32), math.Vec3.ZERO, 0.0f32, 0.7f32)
+        let m_box2 = sang.render.proc_batch_material(mut b, "g2_box2", math.Vec3.new(0.48f32, 0.52f32, 0.50f32), math.Vec3.ZERO, 0.0f32, 0.8f32)
+        sang.render.proc_batch_box(mut b, m_box, 0.8f32, 0.3f32, 0.25f32, 0.2f32, 0.0f32, 0.5f32, 0.0f32)
+        sang.render.proc_batch_box(mut b, m_box2, -1.1f32, -0.4f32, 0.15f32, 0.15f32, 0.0f32, 0.3f32, 0.0f32)
+        sang.render.proc_batch_box(mut b, m_box, 0.1f32, -1.0f32, 0.4f32, 0.3f32, 0.0f32, 0.8f32, 0.0f32)
+        sang.render.proc_batch_box(mut b, m_box2, -0.5f32, 0.9f32, 0.1f32, 0.1f32, 0.0f32, 0.2f32, 0.0f32)
+        sang.render.proc_batch_box(mut b, m_box2, 0.0f32, -2.2f32, 2.5f32, 0.15f32, 0.0f32, 0.6f32, 0.0f32)
+        // Dense rubble inside the AO radius (0.55 wu): small deterministic
+        // pebbles so most ground points have occluders in range, like the
+        // zone-5 street; without them the AO is rotation-invariant on the
+        // flat ground and the grain amplitude (hence the residue) collapses.
+        let ri = 0u64
+        while ri < 26u64 {
+            let rj = 0u64
+            while rj < 16u64 {
+                let rx = -4.2f32 + ri.to_f32() * 0.35f32
+                let rz = -2.6f32 + rj.to_f32() * 0.35f32
+                let hh = 0.03f32 + 0.02f32 * ((ri * 7u64 + rj * 13u64) % 5u64).to_f32()
+                let ww = 0.03f32 + 0.015f32 * ((ri * 11u64 + rj * 3u64) % 4u64).to_f32()
+                sang.render.proc_batch_box(mut b, m_box2, rx, rz, ww, ww, 0.0f32, hh, 0.0f32)
+                rj += 1u64
+            }
+            ri += 1u64
+        }
+        let model = sang.render.gpu_upload_static_model(sang.render.gpu_model_build_static(sang.render.proc_batch_scene(b))?)
+        assert model != 0u64
+        let _ = sang.render.gpu_model_set_shadow(model, false)
+
+        // Game-like post chain: HDR + SSAO (zone-5 mood values) + dither.
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.55f32, 0.57f32, 0.60f32), 1.0f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
+        sang.render.gpu_post_set_ssao_enabled(true)
+        sang.render.gpu_post_set_ssao(SSAO_R, SSAO_I, SSAO_B)
+        sang.render.gpu_post_set_ssao_ortho(true)
+        sang.render.gpu_post_set_dither_enabled(true)
+        sang.render.gpu_post_set_dither(1.0f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_point(math.Vec3.new(1.5f32, 3.0f32, 2.0f32), math.Vec3.splat(1.0f32), 0.5f32, 30.0f32)]
+        let wf = W.to_f32()
+        let hf = H.to_f32()
+        let cam0 = sang.render.iso_camera(math.Vec3.new(0.0f32, 0.3f32, 0.0f32), 30.0f32, HALF_H)
+        let vp0 = sang.render.ortho_view_projection(cam0, wf, hf)
+        let inv0 = match math.Mat4.try_inverse(vp0) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        let base = sang.render.ground_base(cam0)
+        let s0 = sang.render.project_point(vp0, cam0.target, wf, hf)
+        let s1 = sang.render.project_point(vp0, cam0.target.add(base.right), wf, hf)
+        let px_world = 1.0f32 / (s1.x - s0.x)
+        let msgp = "glide2 pxworld="
+        std.text.push_f32(mut msgp, px_world, 6u8)
+        msgp.push(" expected=")
+        std.text.push_f32(mut msgp, WU_PX, 6u8)
+        msgp.push(" | ")
+        std.sys.Stdio.write_out(std.bytes.of_str(msgp))?
+
+        // Immobile camera: two captures must be identical.
+        sang.render.gpu_post_set_fxaa_enabled(true)
+        sang.render.gpu_post_set_fxaa(FXAA_T, FXAA_S)
+        let f0 = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model, lights.view_of())
+        let f0b = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model, lights.view_of())
+        let gap = 0u64
+        let i = 0u64
+        while i < f0.len() {
+            let av = f0[i].to_u64()
+            let bv = f0b[i].to_u64()
+            let d = if av > bv { av - bv } else { bv - av }
+            if d > gap { gap = d }
+            i += 1u64
+        }
+        let msgg = "glide2 immobile_max="
+        std.text.push_u64(mut msgg, gap)
+        msgg.push(" | ")
+        std.sys.Stdio.write_out(std.bytes.of_str(msgg))?
+        assert gap == 0u64
+
+        // Best-effort PNG dumps for visual inspection (out/ is gitignored).
+        gdump("f0fx", f0.view_of())
+        sang.render.gpu_post_set_fxaa_enabled(false)
+        let f0n = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model, lights.view_of())
+        gdump("f0nofx", f0n.view_of())
+        sang.render.gpu_post_set_fxaa_enabled(true)
+        sang.render.gpu_post_set_fxaa(FXAA_T, FXAA_S)
+
+        // SSAO must actually darken the scene, or every delta gate below
+        // would pass on a dead pass (no measurement null by construction).
+        sang.render.gpu_post_set_ssao_enabled(false)
+        let f0off = gcapture(vp0, inv0, cam0.eye, cam0.z_near, cam0.z_far, model, lights.view_of())
+        sang.render.gpu_post_set_ssao_enabled(true)
+        let ao_sum = 0.0f32
+        let ao_max = 0u64
+        let ai = 0u64
+        while ai + 4u64 <= f0.len() {
+            let c = 0u64
+            while c < 3u64 {
+                let av = f0[ai + c].to_u64()
+                let bv = f0off[ai + c].to_u64()
+                let d = if av > bv { av - bv } else { bv - av }
+                ao_sum += d.to_f32()
+                if d > ao_max { ao_max = d }
+                c += 1u64
+            }
+            ai += 4u64
+        }
+        let ao_gap = ao_sum / (f0.len() / 4u64 * 3u64).to_f32()
+        let msga = "glide2 ao_gap="
+        std.text.push_f32(mut msga, ao_gap, 4u8)
+        msga.push(" ao_max=")
+        std.text.push_f32(mut msga, ao_max.to_f32(), 1u8)
+        msga.push(" | ")
+        std.sys.Stdio.write_out(std.bytes.of_str(msga))?
+        assert ao_gap >= 0.05f32
+
+        // Scenarios: kind 0 glide (step in milli-pixels), 1 zoom, 2 orbit.
+        let s1on = gscenario(cam0, base.right, 0u64, 1000u64, model, lights.view_of(), true, "g1fx", "g1fxC")?
+        gsum("g1fx", s1on.0, s1on.1)?
+        let s1n = gscenario(cam0, base.right, 0u64, 1000u64, model, lights.view_of(), false, "g1nofx", "g1nofxC")?
+        gsum("g1nofx", s1n.0, s1n.1)?
+        let s37 = gscenario(cam0, base.right, 0u64, 370u64, model, lights.view_of(), true, "g037fx", "g037fxC")?
+        gsum("g037fx", s37.0, s37.1)?
+        let s37n = gscenario(cam0, base.right, 0u64, 370u64, model, lights.view_of(), false, "g037nofx", "g037nofxC")?
+        gsum("g037nofx", s37n.0, s37n.1)?
+        let s2 = gscenario(cam0, base.right, 0u64, 2000u64, model, lights.view_of(), true, "g2fx", "g2fxC")?
+        gsum("g2fx", s2.0, s2.1)?
+        let s4 = gscenario(cam0, base.right, 0u64, 4000u64, model, lights.view_of(), true, "g4fx", "g4fxC")?
+        gsum("g4fx", s4.0, s4.1)?
+        let sz = gscenario(cam0, base.right, 1u64, 0u64, model, lights.view_of(), true, "zoomfx", "zoomfxC")?
+        gsum("zoomfx", sz.0, sz.1)?
+        let sr = gscenario(cam0, base.right, 2u64, 0u64, model, lights.view_of(), true, "rotfx", "rotfxC")?
+        gsum("rotfx", sr.0, sr.1)?
+
+        // Residue gates, relative to the SSAO-off control of the same run so
+        // platform rounding cancels (bytes). Measured on this bench: the
+        // retained wide-cell grain passes; the screen-anchored grain and the
+        // one-cell-per-pass-pixel world grain both fail several gates.
+        let r1fx = s1on.0
+        let r1fxC = s1on.1
+        let r1n = s1n.0
+        let r1nC = s1n.1
+        let r37 = s37.0
+        let r37C = s37.1
+        let r2 = s2.0
+        let r2C = s2.1
+        assert (r1fx.k1 - r1fxC.k1) <= 0.07f32
+        assert (r1fx.mae - r1fxC.mae) <= 0.05f32
+        assert (r1n.k1 - r1nC.k1) <= 0.045f32
+        assert (r37.mae - r37C.mae) <= 0.06f32
+        assert (r2.k1 - r2C.k1) <= 0.05f32
+
+        assert sang.render.gpu_last_error() == 0u64
+        assert sang.render.gpu_free_model(model)
+        sang.render.gpu_reset()
+    }
+}

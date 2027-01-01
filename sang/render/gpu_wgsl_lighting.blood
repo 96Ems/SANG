@@ -19,6 +19,29 @@ fn gbuf_unpack(g: vec4<f32>) -> vec4<f32> {
 }
 "
 
+/// Normal variation from explicit G-buffer neighbor reads instead of
+/// dpdx/dpdy. Quad derivatives are anchored to the 2x2 screen quad grid,
+/// so an odd one-pixel camera glide changes them discontinuously; forward
+/// differences of actual neighbor texels are exactly invariant under
+/// integer pixel shifts. Measured on the game 1 px glide (zone 5, 1080p):
+/// residue 0.506 -> 0.292 byte with SSAO and FXAA off, 0.440 -> 0.246 byte
+/// with the full post chain, for +0.09 ms on the lighting pass (GTX 960,
+/// street --timings alternation); the four-tap central variant gained the
+/// same for +0.16 ms, over the +0.15 ms budget. Sky texels read as a zero
+/// normal (gbuf_unpack convention), as the quad derivatives did; border
+/// coordinates are clamped.
+const WGSL_NVAR_NEIGHBORS: str = r"
+fn nvar_neighbor(c: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
+    let cc = clamp(c, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+    return gbuf_unpack(textureLoad(gb0, cc, 0)).xyz;
+}
+fn nvar_from_neighbors(coord: vec2<i32>, dims: vec2<i32>, n: vec3<f32>) -> f32 {
+    let xp = nvar_neighbor(coord + vec2<i32>(1, 0), dims);
+    let yp = nvar_neighbor(coord + vec2<i32>(0, 1), dims);
+    return length(xp - n) + length(yp - n);
+}
+"
+
 /// WGSL R3A — TWO separate modules (orchestrator review: hdr_color image
 /// linear HDR persisted between lighting and composite, for the glow lot).
 ///   1. SANG_GPU_LIGHTING_WGSL: fullscreen, reads the G-buffer + depth by
@@ -358,8 +381,9 @@ fn fs_lighting(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let n = norm_guard(g0.xyz);
     let rough = clamp01(g0.a);
     // Specular antialiasing (R13): roughness widened by the variation of
-    // screen normal read in the G-buffer.
-    let nvar = length(dpdx(n)) + length(dpdy(n));
+    // the G-buffer normal, from neighbor reads (quad-anchored dpdx/dpdy
+    // would jump under an odd one-pixel glide).
+    let nvar = nvar_from_neighbors(coord, dims, n);
     let rough_aa = clamp01(rough + nvar * 0.8);
     let base = g1.rgb;
     let metallic = clamp01(g1.a);
@@ -722,8 +746,9 @@ fn fs_lighting_ext(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     var n = g0.xyz;
     let rough = clamp01(g0.a);
     // Specular antialiasing (R13): roughness widened by the variation of
-    // screen normal read in the G-buffer.
-    let nvar = length(dpdx(n)) + length(dpdy(n));
+    // the G-buffer normal, from neighbor reads (quad-anchored dpdx/dpdy
+    // would jump under an odd one-pixel glide).
+    let nvar = nvar_from_neighbors(coord, dims, n);
     var rough_aa = clamp01(rough + nvar * 0.8);
     var base = g1.rgb;
     let metallic = clamp01(g1.a);

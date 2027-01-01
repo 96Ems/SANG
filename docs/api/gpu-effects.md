@@ -486,10 +486,12 @@ byte-identical).
 - **SSAO**: half-resolution (`max(w/2,1) x max(h/2,1)`), **8 fixed spiral
   samples** (WGSL constant, in the requested 8..12 range) x rotation by
   `ssao_hash` of the **world cell** reconstructed from depth via
-  `inv_view_proj` (cell quantized with `floor` at `SSAO_GRAIN_SCALE` = 25.6
-  hash units per world unit, Y mixed in so axis-aligned walls get a
-  2D-varying input): the grain follows the world under camera motion,
-  not the screen pixel,
+  `inv_view_proj` (cell quantized with `floor` at `SSAO_GRAIN_SCALE` = 4.8
+  hash units per world unit, about seven half-resolution pixels per cell at
+  the reference zoom, so a one-pixel camera glide rarely crosses a cell
+  boundary and the grain stays stable under sub-pixel motion; Y mixed in so
+  axis-aligned walls get a 2D-varying input): the grain follows the world
+  under camera motion, not the screen pixel,
   radius in **world units**, occlusion compared by depth slope, then
   **bilateral blur** (5-tap depth-sensitive cross). **Explicit**
   projection: `gpu_post_set_ssao_ortho(true)` (linear formula) or `false`
@@ -537,7 +539,7 @@ byte-identical).
 | `gpu_bloom_set_quality` / `gpu_bloom_set_pyramid_radius` | `(mode: u64)` (0 classic / 1 pyramid, other ignored) / `(radius: f32)` [0.25,4] |
 | `GpuBloomInfo` | classic fields + `quality: u64`, `pyramid_radius: f32` (12 words read, first 10 compatible) |
 | Pure maths | `gpu_post_hash12`, `gpu_post_ssao_rotation`, `gpu_post_ssao_spiral`, `gpu_post_ssao_depth_linear`, `gpu_post_fxaa_luma`, `gpu_post_lin_to_srgb`, `gpu_post_srgb_to_lin`, `gpu_post_dither`, `gpu_post_grade` — tested mirrors vs Python f64 |
-| Constants | `GPU_POST_FLAG_SSAO/FXAA/GRADE/DITHER` 1/2/4/8, `GPU_SSAO_SAMPLES=8`, `GPU_SSAO_GRAIN_SCALE=25.6`, `BLOOM_QUALITY_CLASSIC=0`, `BLOOM_QUALITY_PYRAMID=1`, `BLOOM_PYR_RADIUS_MIN/MAX` 0.25/4; `SangGpuPostFrame` 112 B, `SangGpuSsaoFrame` 176 B, `SangGpuBloomPyrFrame` 16 B (static_asserts); `GPU_ERR_POST = 17` |
+| Constants | `GPU_POST_FLAG_SSAO/FXAA/GRADE/DITHER` 1/2/4/8, `GPU_SSAO_SAMPLES=8`, `GPU_SSAO_GRAIN_SCALE=4.8`, `BLOOM_QUALITY_CLASSIC=0`, `BLOOM_QUALITY_PYRAMID=1`, `BLOOM_PYR_RADIUS_MIN/MAX` 0.25/4; `SangGpuPostFrame` 112 B, `SangGpuSsaoFrame` 176 B, `SangGpuBloomPyrFrame` 16 B (static_asserts); `GPU_ERR_POST = 17` |
 
 **Call order per frame (consumer, HDR deferred path)**:
 1. persistent settings (once or on demand): `gpu_env_set_*`,
@@ -583,7 +585,9 @@ readback every 20 frames):
 
 **Honest limits**: SSAO 8 fixed samples (not configurable), 5-tap cross
 bilateral blur, rotation noise visible at half-resolution (especially in
-close-up view); AO applied to ambient/IBL only, no separate specular AO;
+close-up view); the wide world grain cell aliases more than a fine one
+under strong zoom-out or camera rotation (measured on the game-scale glide
+bench); AO applied to ambient/IBL only, no separate specular AO;
 RGBA32Float fallback degrades AO linear filtering and pyramid (nearest);
 pyramid bloom: soft-knee threshold applied after the 13-tap prefilter
 average (not per tap), exact 4-tap tent only at radius 1.0 (9 taps
@@ -972,14 +976,24 @@ multiplier).
 
 ## Specular antialiasing by normal variation
 
-In the forward fragment shaders (4 variants) and the deferred passes
-(`fs_lighting`, `fs_lighting_ext`), the effective specular roughness is
-widened according to screen-space normal variation:
+In the forward fragment shaders (4 variants), the effective specular roughness
+is widened according to screen-space normal variation with quad derivatives:
 
 ```
 nvar = length(dpdx(n)) + length(dpdy(n))
 rough_aa = clamp(rough + nvar * 0.8, 0, 1)
 ```
+
+The deferred passes (`fs_lighting`, `fs_lighting_ext`) read the G-buffer
+neighbors instead (forward differences with clamped borders, sky reading as
+a zero normal): quad-anchored dpdx/dpdy jump under an odd one-pixel camera
+glide, which showed up as glide residue. Measured on the game 1 px glide
+(zone 5, 1080p): 0.506 -> 0.292 byte with SSAO and FXAA off, 0.440 -> 0.246
+byte with the full post chain, for +0.09 ms on the lighting pass (GTX 960,
+street --timings alternation; the four-tap central variant gained the same
+for +0.16 ms, over the +0.15 ms budget). The forward shaders keep dpdx/dpdy:
+their normals are interpolated varyings, with no G-buffer to read back in
+that pass.
 
 `rough_aa` replaces `rough` in `spec_power`/`spec` (forward), in
 `brdf_direct` calls (deferred) and in the IBL specular (`env_radiance` /
