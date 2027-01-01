@@ -2,8 +2,9 @@
 
 Deterministic game proofs (package `sang.proofs`, folder `sang/proofs/`,
 namespace `sang.proofs`, caps `[.Fs]`, deps `minimal`, `sang.collision`,
-`sang.nav.grid`, `sang.core.time`; 18 tests): per-step fingerprints, replay
-logs and comparison, crash replays with minimization, and a traversal bot.
+`sang.nav.grid`, `sang.core.time`; 28 tests): per-step fingerprints, replay
+logs and comparison, crash replays with minimization, prefix exploration, and a
+traversal bot.
 CPU-only: no GPU, no window, no clock. See [the design](../design/game-proofs.md).
 
 ## Fingerprints — `replay.blood`
@@ -88,15 +89,15 @@ failure still occurs.
 |---|---|
 | `replay_prefix` | `fn (log: ReplayLog, ticks: u64) -> ReplayLog` first ticks, same seed |
 | `MinimizeSession` | delta debugging state over contiguous chunks |
-| `minimize_begin` | `fn (move log: ReplayLog) -> MinimizeSession` |
-| `minimize_candidate` | `fn (s: MinimizeSession) -> Option<ReplayLog>` next chunk removed |
+| `minimize_begin` | `fn (move log: ReplayLog, idle: u32) -> MinimizeSession` |
+| `minimize_candidate` | `fn (s: MinimizeSession) -> Option<ReplayLog>` phase 1: next chunk of the non-idle inputs set to idle; phase 2: next chunk removed |
 | `minimize_feedback` | `fn (mut s: MinimizeSession, still_fails: bool)` in place |
 | `minimize_done` | `fn (s: MinimizeSession) -> bool` |
 | `minimize_result` | `fn (move s: MinimizeSession) -> ReplayLog` shortest log found |
 
 ```
 let captured = replay_prefix(log, failing_tick)
-let session = minimize_begin(move captured)
+let session = minimize_begin(move captured, idle)
 while !minimize_done(session) {
     let candidate = minimize_candidate(session) ?? replay_new(0u64)
     let still_fails = run_and_check(candidate)   // the caller re-runs it
@@ -105,7 +106,44 @@ while !minimize_done(session) {
 let shortest = minimize_result(move session)
 ```
 
-The result is minimal for contiguous chunk removal, not a global minimum.
+The session runs one algorithm in two phases, one candidate at a time. Phase 1
+idles chunks of the non-idle inputs: the log keeps its length and every tick stays
+where it is. Phase 2 removes chunks of the whole log, as delta debugging does: later
+inputs shift. Each candidate is replayed by the caller before the session accepts it,
+so a shifted candidate is kept only if it still reproduces the failure. A log with no
+non-idle input goes straight to phase 2. The result is minimal for those chunk moves,
+not a global minimum.
+
+## Prefix exploration — `explore.blood`
+
+A light Go-Explore search (idea of Ecoffet et al., "First return, then explore",
+arXiv:1901.10995; no code taken). The archive keeps one entry per cell, a key the
+game defines from its state, with the replay log that reaches it. Each expansion
+replays the least visited entry's log, appends a burst of input words drawn from
+`ProofHasher` over (seed, run, index), and archives the new end cell. The search
+stops when `goal` holds at the end of a replay, or when `max_runs` replays are
+spent.
+
+| Item | Signature |
+|---|---|
+| `ExploreConfig` | `{ seed: u64, alphabet: u32, burst: u64, max_runs: u64, max_cells: u64 }` |
+| `explore_run` | `fn<S: Storable + Clone, I: Storable>(cfg, move initial: S, map, step, hash, cell: fn(S) -> u64, goal: fn(S) -> bool, progress: fn(S) -> u64) -> ExploreResult` |
+| `ExploreResult` | `Reached { log, runs, cells }` or `NotReachedInBudget { frontier, runs, cells }` |
+
+`map`, `step` and `hash` are the `replay_run` contract. `goal` should latch (stay
+true once reached), because a burst can run past the goal. `progress` ranks the
+`frontier`: the log that reaches the largest progress, for diagnosis.
+
+The outcome is about this budget only. `NotReachedInBudget` never says a state is
+impossible. Words come from a hash, so the same config and game give the same
+archive and the same result, bit for bit, on one build and platform. Cells are
+compared exactly: a coarser key merges distinct states and can hide a path.
+
+The demo is `examples/proofs/door.blood`: a 7 by 3 level with a door and a lever.
+`proofs --door broken` reports not reached and a minimal replay that pushes the closed door and is refused (the lever is behind it). `proofs --door fixed` moves
+the lever in front of the door, reaches the goal, and the replay replays bit for
+bit after an encode and decode round trip. One JSON object on stdout, exit 0 when
+the report is as expected, 4 otherwise, 2 on usage error.
 
 ## Traversal bot — `walk_bot.blood`
 
@@ -118,12 +156,12 @@ the exact same positions from the log alone.
 |---|---|
 | `WALK_INPUT_N`, `WALK_INPUT_S`, `WALK_INPUT_W`, `WALK_INPUT_E` | `const u32` direction bits (1/2/4/8), diagonals combine, 0 = idle |
 | `WALK_STUCK_WINDOW` | `const u64 = 45` ticks without progress before stuck |
-| `WALK_STUCK_EPS` | `const f32 = 0.05` progress threshold (meters) |
+| `WALK_PROGRESS_FRACTION` | `const f32 = 0.25` share of the expected step a tick must gain to count as progress |
 | `WalkStep` | `{ pub input: u32, pub done: bool, pub stuck: bool }` |
 | `WalkBot` | planned waypoints + stuck window; radius = arrival distance |
 | `walk_bot_new` | `fn (radius: f32) -> WalkBot` |
 | `walk_bot_plan` | `fn (mut bot: WalkBot, grid: NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> bool` reached |
-| `walk_bot_step` | `fn (mut bot: WalkBot, x: f32, z: f32) -> WalkStep` |
+| `walk_bot_step` | `fn (mut bot: WalkBot, x: f32, z: f32, speed: f32) -> WalkStep` |
 | `walk_dir_vector` | `fn (input: u32) -> (f32, f32)` normalized direction |
 | `walk_apply_input` | `fn (world: CollisionWorld, x: f32, z: f32, input: u32, speed: f32, radius: f32) -> (f32, f32)` |
 | `walk_bot_advance` | `fn (mut bot: WalkBot, world: CollisionWorld, x: f32, z: f32, speed: f32) -> (f32, f32, WalkStep)` |
@@ -141,7 +179,11 @@ while !done && !stuck {
 }
 ```
 
-`stuck` is sticky. A wall that appears after planning (grid and world
+Each tick the bot picks one of the eight XZ directions whose one-radius step ends nearest the segment between two waypoints (a dead zone of `WALK_LANE_EPS` keeps it on the lane). A blocked diagonal is not corrected by the bot: `walk_apply_input` moves it as the physics layer allows.
+
+`stuck` is sticky. It is set when the distance to the current waypoint has not dropped by `WALK_PROGRESS_FRACTION` of the expected step (`speed * FIXED_DT`) for `WALK_STUCK_WINDOW` ticks; an oscillation is reported too, at any speed. A bot without a plan reports `stuck`, never `done`.
+
+Advice to the caller, not done by the bot: on `stuck`, replan from the stop position with `walk_bot_plan` (the bot keeps the waypoints of the last plan until then). A wall that appears after planning (grid and world
 disagree) makes the bot push, stop progressing, and report stuck: the log
 up to that tick is the replay that shows the problem.
 

@@ -10,7 +10,8 @@ rules: no wall run, no crouch, no combat, no stamina.
 - **Package**: `sang.move.controller` (workspace member
   `sang/move/controller/`).
 - **Dependencies**: `sang.collision` (only through `query_adapter.blood`) and
-  `math`.
+  `math`. No physics dependency: coupling to `sang_physics` bodies lives in
+  the separate package `sang.move.bodies` ([move-bodies.md](move-bodies.md)).
 - **Caps**: `caps: []` — the controller uses no service, clock, file, GPU or
   FFI.
 - **Namespace**: Blood reserves `move` as a keyword, so source files declare
@@ -41,6 +42,9 @@ rules: no wall run, no crouch, no combat, no stamina.
   `max(move delta length, radius + MOVE_SKIN)`, then accept a walkable
   support whose rise is positive and at most `step_height`. Landing from
   above and walking off a platform are handled.
+- **Carry**: `move_carry` sweeps a support's displacement against the other
+  solids (never the support itself), reports `blocked` and `crushed`, and never
+  teleports the character through a solid (see move-bodies.md).
 - **Bounded per-step work**: contact log is a fixed array of four entries;
   slide and depenetration iterations are bounded constants (6 each); the
   only heap use is the reusable query scratch owned by `MoveWorld`, bounded
@@ -198,6 +202,29 @@ Typed refusal: `.InvalidConfig`, `.InvalidInput`, `.InvalidState`,
    never re-enters a step corner). Contacts and flags are returned in
    `MoveStep`.
 
+## Carry — `move_carry`
+
+```
+move_carry(state: MoveState, support_velocity: math.Vec3, config: MoveConfig, mut world: MoveWorld, dt: f32) -> MoveCarry fails { MoveError }
+```
+
+- `MoveCarry { state, blocked, crushed }` (Copy).
+- The displacement `support_velocity * dt` is swept with the same capsule
+  slide as walking, against `world`. `world` must not contain the support:
+  the support's own top would otherwise block its descent. Upward-facing
+  surfaces are the ground snap's job in the next `move_step`.
+- `blocked`: a wall or a ceiling stopped the carry. `state.position` is the
+  last valid sweep position, not the requested one.
+- `crushed`: a ceiling stopped a rising support, so no position keeps the
+  character on it. The state is left at the sweep stop (no teleport) and the
+  caller decides (eject, damage, let it fall). Do not call `move_step` as if
+  the ride succeeded.
+- Not grounded or zero velocity: the state is returned unchanged.
+- Non-finite `support_velocity` refused with `InvalidInput`.
+
+`move_world_solid_count(w: MoveWorld) -> u64` gives the number of solids
+(used by `sang.move.bodies` to map solid indices back to bodies).
+
 ## Example and proof — `examples/move_probe`
 
 `examples/move_probe` runs a scripted capsule on a static course (three
@@ -229,8 +256,9 @@ independent executions produce byte-identical human and JSON reports.
 
 - Kinematic, capsule-only controller over a **static** world: solid boxes
   (axis-aligned or yaw-oriented) and one bilinear height field (Y heights);
-  no arbitrary sloped solid boxes, no trimesh, no moving platforms, no rigid
-  body coupling yet.
+  no arbitrary sloped solid boxes, no trimesh. Moving bodies enter the world
+  only through `sang.move.bodies`, as AABB boxes rebuilt by the caller each
+  step (see below).
 - Gravity is vertical Y only (custom strength sign/zero allowed); sideways
   or arbitrary-direction gravity is not supported.
 - Step-up may advance forward by up to `max(move delta, radius +
@@ -239,6 +267,6 @@ independent executions produce byte-identical human and JSON reports.
 - Height-field terrain is point-sampled under the capsule center; the
   capsule rim can overlap a steep height-field edge.
 - `jump` is a level request, not an edge: holding it re-jumps on landing.
-- Orientation/rotation, moving platforms, ladders, wall run, crouch, combat
+- Orientation/rotation, ladders, wall run, crouch, combat
   and animation hooks are out of scope (`sang.move.locomotion` later).
 - Hash determinism is same-build/platform only.

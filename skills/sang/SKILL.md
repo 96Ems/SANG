@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine libraries (Blood packages sang.*, no `sang` monolith since V1.I) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render/record, offline filming and demo capture (package sang.film: FilmPlan/FilmSession, 5-digit PNG frames, film.json manifest, 48 kHz stereo audio.wav), the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), GPU contracts and platform host (sang.core.render_api, sang.platform.gpu and sang.platform.window; provide GpuHostLive), render package (sang.render: renderer, HDR, water, cameras, ModelTransform), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game uses the SANG packages or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/filming/trailer/demo capture/cine record/film package/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
+description: Use the SANG game engine libraries (Blood packages sang.*, no `sang` monolith since V1.I) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render/record, offline filming and demo capture (package sang.film: FilmPlan/FilmSession, 5-digit PNG frames, film.json manifest, 48 kHz stereo audio.wav), the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller) with kinematic platform riding and bounded crate pushes against sang_physics bodies (package sang.move.bodies), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), GPU contracts and platform host (sang.core.render_api, sang.platform.gpu and sang.platform.window; provide GpuHostLive), render package (sang.render: renderer, HDR, water, cameras, ModelTransform), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, prefix exploration over a game-defined cell archive, traversal bot), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game uses the SANG packages or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/filming/trailer/demo capture/cine record/film package/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/platform/elevator/crate push/sang.move.bodies/proofs/replay/bot/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -162,8 +162,10 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
 - `sang.nav.grid` (`sang/nav/grid/`, deps `sang.collision`, `math`): A* grid
   navigation, flow fields and line queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
-  `sang.assets.gltf`, `sang.render`, `math`): terrain heightfields, surface grids and
-  the district world and missions (38 tests).
+  `sang.assets.gltf`, `math`): terrain heightfields, surface grids, the district
+  world and missions (41 tests).
+- `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, deps `sang.env.procgen`,
+  `sang.render`, `math`): `world_geometry`, one box per world box (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
   `sang.assets.gltf`, `math`): `fx_budget`, path helpers and `fx_emit_*` aura
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
@@ -215,7 +217,7 @@ the root `sang` package is gone.
 - `sang.proofs` (`sang/proofs/`, caps `.Fs`, deps `minimal`, `sang.collision`,
   `sang.nav.grid`, `sang.core.time`): `replay.blood` and `walk_bot.blood`
   (fingerprints, `ProofHasher`/`ProofChain`, replay logs, `MinimizeSession`,
-  traversal bot, `WALK_*` constants); 18 tests. Use `sang.proofs.replay_new`,
+  traversal bot, `WALK_*` constants); 28 tests. Use `sang.proofs.replay_new`,
   `sang.proofs.proof_chain_step`, `sang.proofs.walk_bot_new`, etc.
 - `sang.platform.input` (`sang/platform/input/`, caps [], deps `sang.core.input`
   and `ui`): FFI `sang_gamepad_*` with `gamepad_host.c`, `gamepad_linux.c`,
@@ -277,7 +279,7 @@ let id = sang.render.gpu_upload_static_model(bound)
 
 Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
-Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader.
+Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps. The non-textured legacy `glb_load_model` path intentionally ignores textureInfo contents for pre-R6 compatibility; use a textured loader for validation or rendering.
 
 ## Rigged multi-mesh scene
 
@@ -532,6 +534,18 @@ sang.render.gpu_set_textures_enabled(true)                 // default false
 
 Use `sang.render.glb_upload_material_textures(file)` (needs GpuHost): it resolves and uploads every texture referenced by the GLB materials — baseColorTexture in sRGB, normalTexture as linear data via gpu_upload_normal_texture — and returns GPU ids indexed by glTF texture index, ready for gpu_model_bind_textures. A glTF texture used as both color and normal is refused (ConflictingTextureRoles); the same image under two texture indices is allowed. The viewer --textures path and examples/crowd use this call.
 
+### PBR maps (metallicRoughness, occlusion, emissive)
+
+- The textured loaders parse `metallicRoughnessTexture` (G roughness, B metal),
+  `occlusionTexture` (R, `strength` in [0, 1]) and `emissiveTexture` (sRGB,
+  times `emissiveFactor`). `glb_upload_material_textures` uploads them with
+  their roles: data for the first two (one texture may serve both), colour for
+  emissive; a role clash is `ConflictingTextureRoles`.
+- The deferred path applies occlusion too, through a fourth R8 G-buffer target
+  (indirect light only). A pass with more than four colour targets is refused with
+  `GPU_ERR_PASS_TARGETS` (25).
+- Full page and limits: `docs/api/normal-maps.md` (PBR section).
+
 ## Normal map tangents
 
 ```blood
@@ -620,16 +634,20 @@ dep `math`, no FFI/GPU/UI). Consumers add
 - `sang/env/procgen/procgen.blood`: deterministic height maps from integer seeds.
 - `sang/env/procgen/procgen_surface.blood`: batched ground and building detail per material
   (`ProcBatch` to `sang.assets.gltf.GlbStaticScene`), street grid queries.
-- `sang/env/procgen/procgen_world.blood`: one district (`world_district(seed, dx, dz, variant)`)
-  as biome, streets, lots, buildings, interiors and props, each with a stable id
-  (`world_id`). `world_boxes` gives the solid boxes for collision, `world_geometry` the
-  batcher triangles, `world_apply_retouches` reapplies a layer of hand changes keyed by
-  id. Missions: `mission_generate(d, seed, .Infiltration, no_jump)` lays a door, a key and a
-  shortcut as an overlay (`mission_boxes` gives the collision boxes); `mission_verify` checks any
-  layout by search and returns a `MissionFault`; `mission_retype` changes the kind and reports the
-  changed cells. Traps: `mission_generate` returns None on a route too short for a key; the world is never changed.
-  Traps: positions are world metres (district (dx, dz) starts at 36 dx, 36 dz); a
-  removed element keeps its slot with `live` false; a retouch whose id is gone is an orphan.
+- `sang/env/procgen/procgen_world.blood`: one district (`world_district(seed, dx, dz, variant)`):
+  streets joining four fixed exits through generated arteries (loops, dead ends), accessible
+  yards, a goal far from the start,
+  lots, buildings, interiors and props. The variant changes only the decor. Each element has
+  a stable id (`world_id`). `world_boxes` gives the solid boxes for collision;
+  `world_apply_retouches` reapplies a layer of hand changes keyed by id. Traps: positions
+  are world metres (district (dx, dz) starts at 36 dx, 36 dz); a removed element keeps its
+  slot with `live` false; a retouch whose id is gone is an orphan; a shift with a
+  non-finite offset (NaN or infinity) is refused and counted in `refused`; district
+  indices beyond `WORLD_COORD_MAX` (200000) are refused with an empty district (f32
+  coordinate limit).
+- `sang/env/procgen/procgen_mission.blood`: missions as an overlay on a district (`mission_generate(d, seed, kind, no_jump)` lays a door, a key and a shortcut; `mission_boxes` gives the collision boxes; `mission_verify` checks any layout by search and returns a `MissionFault`; `mission_retype` changes the kind and reports the changed cells). Traps: `mission_generate` returns None when no route cell qualifies; the world is never changed, so retouches keyed by id survive a change of mission.
+- `sang/env/procgen_geometry/procgen_geometry.blood`: `world_geometry` batches the boxes of a
+  district with `sang.render.proc_batch` (no GLB).
 
 ## Movement controller (package `sang.move.controller`)
 
@@ -663,6 +681,19 @@ let pen = sang.r#move.controller.move_penetration(mut world, state, config)?
   `landed`, `hit_wall`, `hit_ceiling`, `stepped_up`.
 - `move_state_hash(state)` hashes raw state bits for replay chains;
   `move_penetration` reports residual overlap (`fails { MoveError }`).
+- Physics coupling (package `sang.move.bodies`, deps `sang_physics` and the
+  controller; neither depends on it): per frame, step the physics world;
+  `move_ride(state, base, phys, others, support, config, dt)` carries a grounded
+  character (`others` = listed bodies except the support; check `blocked` and
+  `crushed`: a crushed character is not teleported, the game decides); then
+  `move_world_with_bodies(base, phys, [ids])` + `move_step(r.state, input, ...)`
+  with every listed body; then `move_push_bodies(mut phys, base, [ids], step,
+  input, config, PushConfig {})`. Invalid `PushConfig` (NaN, negative) fails
+  with `InvalidInput`. Only dynamic bodies with mass <= `max_push_mass` are
+  pushed; `max_impulse` bounds each step. Boxes come from every
+  collider (`move_world_with_bodies`); never read `collider_world_aabb` (it lags
+  a sub-step). On `crushed` the game must stop or reverse the support before the
+  next `move_step`, or the character penetrates the ceiling.
 - Query isolation: only `sang/move/controller/query_adapter.blood` names the `sang.collision`
   package (wrapping a `sang.collision.CollisionWorld` +
   `sang.collision.SolidsScratch`). Swapping to
@@ -670,9 +701,10 @@ let pen = sang.r#move.controller.move_penetration(mut world, state, config)?
   not the controller.
 - Traps: fixed `dt` per tick (use `MOVE_FIXED_DT`), `wish_dir` is
   world-space and Y-ignored with XZ length clamped to 1; `jump` is level
-  (holding it re-jumps on landing); only static boxes and Y height fields
-  are supported (no moving platforms, rigid bodies, trimesh or sideways
-  gravity); step-up may advance forward by up to `radius + MOVE_SKIN`;
+  (holding it re-jumps on landing); the static world takes boxes and Y height
+  fields, moving bodies only through `sang.move.bodies` (`move_world_with_bodies`
+  rebuilt each step, `move_ride` for platforms, `move_push_bodies` for crates); no trimesh or sideways gravity; a jump from
+  a moving platform keeps only the character's own velocity; step-up may advance forward by up to `radius + MOVE_SKIN`;
   height-field terrain is point-sampled under the capsule center. No genre
   rules (no wall run, crouch, combat).
 - Proof: `examples/move_probe` runs a scripted course (stairs, platform,
@@ -870,6 +902,9 @@ Use the workflow **read → check → propose → human review → apply**:
 
 - Check `structuredContent.schema_version` (1) and `isError`. Use `error.kind`
   for recovery, not the optional `error.remedy` text or the transport date.
+- Each tool's `outputSchema` (in `tools/list`) describes its success and error
+  results; validate against it when the client can. Argument errors are
+  JSON-RPC errors without `schema_version`.
 - `scene.read` returns raw text and `base_hash`; `scene.check` returns shared
   scene/cinematic findings without applying fixes.
 - `scene.propose` takes `path`, `base_hash` and a top-level `operations`
@@ -1112,6 +1147,15 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   side — resting contacts never wake them. `contact_events` emits Begin+End
   for impacts that begin and end within one step; `Begin` carries the
   impulse summed over the whole step.
+- Hinge joints (`joint.blood`): `World.add_hinge(HingeDef { a, b, anchor,
+  axis, limits: .Some(HingeLimits { min: 0.0f32, max: 1.2f32 }), motor:
+  .Some(HingeMotor { speed: 1.0f32, max_torque: 20.0f32 }) })?` returns a
+  `JointId`; `w.joint_angle(id)` gives the angle (zero at creation).
+- Traps: `remove_body` fails with `JointAttached` while a hinge references the
+  body (remove the hinge with `remove_joint` first). Contacts between the two
+  bodies are off unless `collide_connected: true`. Chain accuracy is bounded (see docs/api/physics3d.md):
+  3 sphere links 1.8 cm, 10 sphere links with a 10 kg tip 0.29 m. Use short light
+  chains only; check `joint_anchor_error`.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 
@@ -1306,16 +1350,32 @@ let back = sang.proofs.replay_read(path)?
 
 // crash delivered with its replay: capture, then minimize (caller re-runs)
 let captured = sang.proofs.replay_prefix(log, failing_tick + 1u64)
-let s = sang.proofs.minimize_begin(move captured)
+// idle = the game's no-input word: phase 1 idles chunks, phase 2 removes them
+let s = sang.proofs.minimize_begin(move captured, idle)
 while !sang.proofs.minimize_done(s) {
     let cand = sang.proofs.minimize_candidate(s) ?? sang.proofs.replay_new(0u64)
     sang.proofs.minimize_feedback(mut s, still_fails(cand))   // your re-run
 }
 let shortest = sang.proofs.minimize_result(move s)
 
+// prefix exploration: archive of cells, replay budget; typed outcome
+let res = sang.proofs.explore_run(cfg, initial, map, step, hash, cell, goal, progress)
+// .Reached { log, runs, cells } or .NotReachedInBudget { frontier, runs, cells }
+// (never "impossible": a state not found is not found within the budget)
+
 // traversal bot over the navgrid
 let bot = sang.proofs.walk_bot_new(radius)
 let reached = sang.proofs.walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
-let decision = sang.proofs.walk_bot_step(mut bot, x, z)   // { input, done, stuck }
+let decision = sang.proofs.walk_bot_step(mut bot, x, z, speed)   // { input, done, stuck }
 let moved = sang.proofs.walk_apply_input(world, x, z, decision.input, speed, radius)
 ```
+
+## Benchmarks and statistics
+
+- `sang.tools.bench_stats` gives p50/p95/p99, max, count, and a within-run block
+  bootstrap interval (indicative only). Its verdict (`bench_compare`) compares one
+  statistic per execution with an exact permutation test: faster, slower or
+  inconclusive, at least 5 runs per side. See `docs/api/bench-stats.md`.
+- `env -u LD_LIBRARY_PATH ./out/street --bench out/street-bench.json` writes the 90 s
+  camera-path report (cold, then hot). Night only, constant rain: no day phase.
+  Do not claim a FPS from the report; read `presented_frames` and the p95 frame time.

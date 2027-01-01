@@ -53,7 +53,8 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 - **Movement controller** (package `sang.move.controller`): deterministic
   capsule controller over solid boxes and height-field ramps — move-and-slide,
   custom gravity, jump, walkable slopes, stairs/platform step-up, landing,
-  surfaces, air control, multi-DOF input and state hashes. See
+  surfaces, air control, multi-DOF input, state hashes, riding kinematic
+  platforms and pushing light dynamic crates (`sang.move.bodies` package). See
   [Movement controller](#movement-controller).
 - **Visual physics** (`sang/physics/visual/debris.blood`,
   `sang/physics/visual/corpse.blood`, `sang/anim/ik/body_contact.blood`,
@@ -62,7 +63,8 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   feet and hands placed on the world, weapons that avoid walls. Never touches
   the simulation.
 - **Procedural world** (`sang/env/procgen/procgen_world.blood`): one district described
-  as biome, streets, lots, buildings, interiors and props, with path-derived stable ids,
+  as biome, a tree of streets with dead ends and squares, accessible yards, lots, buildings,
+  interiors and props, with path-derived stable ids (the layout is the same in every variant),
   a retouch layer keyed by those ids, and the collision boxes and geometry read from the
   same data (no GLB). Missions (a key, a door, a shortcut) are an overlay on it, with an
   independent verifier and a no-jump variant.
@@ -138,7 +140,7 @@ Blood `@export("sang_gpu_frame")` hook. Run tests per package, for example
 
 The V1 split extracts asset packages under `sang/assets/`:
 
-- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose and normal-map metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
+- `sang.assets.gltf` (`sang/assets/gltf/`, `caps: []`, deps `math` and `sang.assets.textures`): pure glTF/GLB parser, clips, poses, CPU skinning, material colours as `math.Vec4`, pose, normal-map and PBR map (metallicRoughness, occlusion, emissive) metadata, image/texture/sampler resolution, `glb_dress`. No UI, no GPU host. The GPU upload adapter `sang.render.glb_upload_material_textures` (needs `GpuHost`, `sang/render/glb_gpu.blood`) and triangle submission `sang.render.glb_*` (`sang/render/glb_render.blood`) live in `sang.render` since V1.I; host glTF/GPU tests live in `sang.host_tests`.
 - `sang.assets.textures` (`sang/assets/textures/`, `caps: []`, deps `image` and `math`): PNG/JPEG decode and mipmaps, linear normal-map chains and Toksvig roughness, tangent frames, and the headless RGB PNG encoder `encode_png_rgb` (moved here in V1.7).
 - `sang.assets.audio` (`sang/assets/audio/`, `caps: []`, dep `sang.core.platform_api`): `AudioClip`, `AUDIO_SAMPLE_RATE`, WAV decoding and Ogg Vorbis streaming over the `OggHost` contract. The C decoder and its FFI block live in `sang.platform.audio` since V1.4.
 
@@ -189,8 +191,11 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.nav.grid` (`sang/nav/grid/`, `caps: []`, deps `sang.collision` and `math`):
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
-  `sang.assets.gltf`, `sang.render` and `math`): deterministic terrain heightfields,
-  surface grids, the district world and missions (38 tests).
+  `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
+  grids, the district world and missions (41 tests).
+- `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
+  `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
+  (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, `caps: []`, deps `sang.render`,
   `sang.assets.gltf` and `math`): aura emitter helpers producing `FxSprite` and
   `FxDecal` values (8 tests, from `sang/env/particles/aura_fx.blood`).
@@ -208,6 +213,9 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/`, `caps: []`, test dep
   `sang.render`): pure percentile statistics moved from `sang/render/gpu_timing.blood`
   (3 tests); GPU timestamp queries remain in `sang.render`.
+- `sang.tools.bench_stats` (`sang/tools/bench_stats/`, `caps: []`, dep
+  `sang.tools.profiler_gpu`): benchmark summary, within-run block bootstrap (indicative)
+  and a between-run exact permutation verdict (13 tests). See [docs/api/bench-stats.md](docs/api/bench-stats.md).
 
 `sang.core.platform_api` declares the pure `CpuScope` service contract and
 `sang.platform.audio` provides the `CpuScopeLive` layer over the shared
@@ -241,7 +249,8 @@ of the `sang.*` packages. New/updated packages:
 
 - `sang.proofs` (`sang/proofs/`, `caps: [.Fs]`, deps `minimal`, `sang.collision`,
   `sang.nav.grid`, `sang.core.time`): `sang/proofs/replay.blood` (fingerprints, replay logs,
-  crash minimization) and `sang/proofs/walk_bot.blood` (traversal bot), 18 tests.
+  crash minimization), `sang/proofs/explore.blood` (prefix exploration) and
+  `sang/proofs/walk_bot.blood` (traversal bot), 28 tests.
 - `sang.platform.input` (`sang/platform/input/`, `caps: []`, deps
   `sang.core.input`, `ui`): gamepad C FFI (`sang_gamepad_*`), `GamepadHost`,
   `gamepads_poll`/`gamepads_rumble` and host keyboard event adapters, 1 test.
@@ -286,7 +295,7 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: no joints yet, and convex shapes against triangle meshes
+Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
 have no contact handler — the step fails with an explicit `UnsupportedPair`
 error instead of tunneling silently. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
@@ -300,7 +309,12 @@ explicit `MoveState`, `MoveInput`, `MoveConfig`, a static `MoveWorld` and a
 fixed `dt`, and returns the next state with contacts and event flags. It
 handles walls and sliding, thin-wall anti-tunneling, custom gravity, jumps,
 slopes with a configurable limit, stairs/step-up, platforms, landing, ground
-snapping and air control; it has no genre rules. Full reference:
+snapping and air control; it has no genre rules. The optional `sang.move.bodies`
+package connects it to `sang_physics`: a character rides a kinematic platform's
+velocity and pushes a dynamic crate with a bounded impulse, while heavy or
+static bodies block it. Reference:
+[docs/api/move-controller.md](docs/api/move-controller.md) and
+[docs/api/move-bodies.md](docs/api/move-bodies.md).
 [docs/api/move-controller.md](docs/api/move-controller.md).
 
 ```blood
@@ -495,17 +509,27 @@ are real memory costs.
   file; two runs compare fingerprint by fingerprint and report the first
   diverging tick.
 - **Crash replays** (`sang/proofs/replay.blood`): a failure is captured with its input log
-  and minimized by delta debugging to the shortest log that still reproduces
-  it.
+  and minimized by delta debugging: first the inputs of a chunk are idled (the log keeps its length), then chunks of the whole log are removed; every candidate is replayed before it is accepted.
+- **Prefix exploration** (`sang/proofs/explore.blood`): a light Go-Explore search over
+  a game-defined cell archive, within a replay budget. It returns the log that reaches
+  the goal, or "not reached in budget"; it never claims a state is impossible.
 - **Traversal bot** (`sang/proofs/walk_bot.blood`): walks the deterministic navgrid path,
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
-- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded
-  districts with the same bot, keeps going after a rejection, and reports the
-  typed cause and reproduction command of each one, the distinct plans and the
-  tick percentiles. It fails on a high reject rate or too few plans (300 from 600 seeds). It does not
-  measure jumping variants or render budgets.
+- **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded districts with
+  the same bot, keeps going after a rejection, reports the typed cause and reproduction command of
+  each one, and judges the player-facing figures (distinct street networks and routes, route share,
+  turns, length, detours, open cells, goal on an exit, decor). Its checks are listed under
+  `gate.checks` in the JSON. A route is the shortest path of open cells from the west exit
+  (cell 36) to the goal, breadth-first in west, east, north, south order; distinct routes
+  are distinct cell sequences. Over 72 lots of 1000 seeds, 96.3 per cent of the districts
+  have a detour around a route cell (54.6 per cent same length, 45.4 per cent a longer
+  second itinerary). Until the navigation fix of #42 (not yet merged) lands, the walk bot
+  stops at block corners in up to 54 seeds per 1000 and the two proofs tests that assert
+  full acceptance fail; with it, 1000 of 1000 seeds are accepted. `proofs --district-map
+  <seed>` prints the map, the bot status and its positions. It does not measure jumping
+  variants or render budgets.
 
 ### Scenes and command line
 - **Text scenes** (packages under `sang/scene/`, [docs/SCENES.md](docs/SCENES.md)):
@@ -638,7 +662,8 @@ Run it with:
 for SANG: asynchronous GLB loading, model materialization, blended skeletal
 poses, instances, dynamic lights, a directional shadow map, wet ground with
 puddles and reflections, light fog, bloom, rain sprites and view culling on
-the public API only.
+the public API only. `--bench <out.json>` runs a deterministic 90 s camera path
+(cold then hot pass) and writes a JSON report; the scene has no day or dry phase.
 
 ```sh
 ./scripts/blood build street.main --release -o out/street
@@ -774,7 +799,9 @@ For [Street](docs/api/mcp.md#try-street), export a standalone copy first:
 the source scene uses parent-relative model paths that MCP rejects.
 
 The agent workflow is **read → check → propose → human review → apply**.
-Tool payloads carry `schema_version`; successful calls identify the `command`.
+Every tool result, `isError` included, carries `schema_version`; each tool
+publishes an `outputSchema` that `scripts/mcp_contracts.py` checks against real
+results.
 Proposal state is self-contained, so apply also works after a server restart.
 Read/check/propose never write; apply re-reads under a sidecar lock, rejects
 stale bases and invalid candidates, writes atomically and verifies the result.
@@ -901,6 +928,10 @@ Known limits:
 
 - The district world builds no interior geometry (interiors are described only), and
   the district gate measures walking without jumps.
+- District indices are limited to |dx|, |dz| <= `WORLD_COORD_MAX` (200000): beyond it the
+  f32 world position (36 m per district) can no longer represent the 4 m cells and prop
+  offsets, so `world_district` refuses with an empty district instead of degenerate boxes
+  (first zero-width prop box measured at |dx| = 233017).
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its
@@ -927,7 +958,7 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): no joints yet, and convex shapes do not
+  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at
@@ -947,7 +978,7 @@ Known limits:
 - Deterministic parallel tasks (`sang.core.tasks`) are limited to bounded CPU passes over explicit `(lo, len)` chunks: worker budgets cap at 64, `par_map` and `parallel_chunks_into` use `Tasks.width()` rather than an explicit budget, the package allocates only bounded result buffers (or none with a caller buffer), small inputs can be slower than sequential, and chunked float reductions are ordered by ticket (bit-identical to `reduce_seq`, not a naive left fold). A Blood 0.0.26 parallel callback cannot capture another closure, so `par_reduce` takes a per-ticket callback and an ordered combine; `Tasks.Deterministic` cannot run in a `--release` test (use `tasks_probe --deterministic`).
 - The software rasterizer is a fallback for headless captures.
 - Game proofs are simulation-only: fingerprints prove bit-exact determinism on the same build and platform, not across platforms, and the traversal bot moves on the XZ plane with 8 quantized directions (no jumping, no dynamic obstacles).
-- The movement controller is kinematic and capsule-only over static worlds (solid boxes and one bilinear height field): no moving platforms, rigid-body coupling, trimesh obstacles or non-vertical gravity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
+- The movement controller is kinematic and capsule-only (solid boxes and one bilinear height field). Moving bodies are AABB boxes rebuilt each step by the caller, so rotated crates are approximated by their bounds; there are no trimesh obstacles, no non-vertical gravity, and a jump drops the platform's velocity; height-field terrain is point-sampled under the capsule center, and step-up may advance forward by up to one capsule radius.
 - Filming (`sang.film`) captures only: the package declares `.Fs` and holds no
   GPU or audio device; the caller supplies rendered PNG bytes and offline
   audio blocks. WAV output is 48 kHz 16-bit stereo only and is collected in
@@ -966,7 +997,7 @@ Known limits:
 ## Repository layout
 
 ```
-sang/          engine library packages (39 packages, no root package since V1.I)
+sang/          engine library packages (40 packages, no root package since V1.I)
   core/          base, input, io, platform_api, render_api, resources, serialize, tasks, time
   assets/        gltf, textures, audio
   audio/         core, procedural, spatial
@@ -981,7 +1012,7 @@ sang/          engine library packages (39 packages, no root package since V1.I)
   film/          sang.film (filming and capture: FilmPlan/FilmSession, film.json, 48 kHz WAV; 11 tests)
   tools/         profiler_cpu (CPU scope API, DebugState) and profiler_gpu (percentiles)
   platform/      audio, gpu, input, window (C FFI hosts, FFI layers)
-  proofs/        sang.proofs (replay, crash minimization, walk bot; 18 tests)
+  proofs/        sang.proofs (replay, crash minimization, prefix exploration, walk bot; 28 tests)
   host_tests/    host-dependent resource/reload/GPU/glTF/texture/engine tests (sang.host_tests; 242 tests)
 sang_physics/  optional rigid-body package (sang_physics, 125 tests) + sang_physics/queries (15 tests) + dense grid counting sort (grid_sort.blood)
 viewer/        demo viewer executable (namespace sang_viewer)

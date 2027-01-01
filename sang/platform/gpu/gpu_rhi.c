@@ -172,9 +172,9 @@ typedef struct {
 	uint32_t cull_back;
 	uint32_t depth;           // 0 none, 1 less + write, 2 greater, read only
 	uint32_t target_count;
-	uint32_t formats[3];
-	uint32_t blends[3];       // 4 bits each: color src, color dst, alpha src, alpha dst
-	uint32_t write_masks[3];  // 0 or 1
+	uint32_t formats[4];
+	uint32_t blends[4];       // 4 bits each: color src, color dst, alpha src, alpha dst
+	uint32_t write_masks[4];  // 0 or 1
 	uint32_t vertex_stride;
 	uint32_t attribute_count;
 	uint32_t attribute_formats[4];
@@ -191,7 +191,9 @@ enum { K_FREE, K_BUFFER, K_TEXTURE, K_VIEW, K_SAMPLER, K_SHADER, K_BIND_LAYOUT, 
 #define TARGET_INDEX 1u         // the view given by the window host, never released here
 #define SCOPE_RETIRED 0xFFFFFFFFu
 
-typedef struct { void *object; uint32_t kind, scope; } Object;
+typedef struct { void *object; uint32_t kind, scope; uint64_t bytes; } Object;
+
+// Bytes of the live buffers and textures, from their descriptors (see add_sized).
 
 static struct {
 	WGPUDevice device;
@@ -204,12 +206,13 @@ static struct {
 	uint32_t scope;
 	int retired;
 	uint64_t host;
+	uint64_t live_bytes;
 } g;
 
 static void release_object(Object *o) {
 	switch (o->kind) {
-		case K_BUFFER: wgpuBufferRelease((WGPUBuffer)o->object); break;
-		case K_TEXTURE: wgpuTextureRelease((WGPUTexture)o->object); break;
+		case K_BUFFER: g.live_bytes -= o->bytes; wgpuBufferRelease((WGPUBuffer)o->object); break;
+		case K_TEXTURE: g.live_bytes -= o->bytes; wgpuTextureRelease((WGPUTexture)o->object); break;
 		case K_VIEW: wgpuTextureViewRelease((WGPUTextureView)o->object); break;
 		case K_SAMPLER: wgpuSamplerRelease((WGPUSampler)o->object); break;
 		case K_SHADER: wgpuShaderModuleRelease((WGPUShaderModule)o->object); break;
@@ -222,6 +225,18 @@ static void release_object(Object *o) {
 		default: break;
 	}
 	memset(o, 0, sizeof(*o));
+}
+
+static uint32_t add_object(uint32_t kind, void *object);
+
+// Stores a buffer or texture with its size in bytes, counted in g.live_bytes until released.
+static uint32_t add_sized(uint32_t kind, void *object, uint64_t bytes) {
+	const uint32_t handle = add_object(kind, object);
+	if (handle) {
+		g.objects[handle & 0xFFFFFFu].bytes = bytes; // the handle carries the kind in its top byte
+		g.live_bytes += bytes;
+	}
+	return handle;
 }
 
 static uint32_t add_object(uint32_t kind, void *object) {
@@ -308,7 +323,7 @@ static WGPUTextureFormat format_of(uint32_t code) {
 	static const WGPUTextureFormat formats[] = {
 		WGPUTextureFormat_Undefined, WGPUTextureFormat_RGBA8Unorm, WGPUTextureFormat_RGBA8UnormSrgb,
 		WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGBA32Float, WGPUTextureFormat_RGB10A2Unorm,
-		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float,
+		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float, WGPUTextureFormat_R8Unorm,
 	};
 	if (code & 0x80000000u) return (WGPUTextureFormat)(code & 0x7FFFFFFFu);
 	return code < sizeof(formats) / sizeof(formats[0]) ? formats[code] : WGPUTextureFormat_Undefined;
@@ -328,7 +343,29 @@ uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) {
 	d.size = size;
 	d.usage = WGPUBufferUsage_CopyDst;
 	for (uint32_t i = 0u; i < sizeof(bits) / sizeof(bits[0]); i++) if (usage >> i & 1u) d.usage |= bits[i];
-	return add_object(K_BUFFER, wgpuDeviceCreateBuffer(g.device, &d));
+	return add_sized(K_BUFFER, wgpuDeviceCreateBuffer(g.device, &d), size);
+}
+
+// Bytes of one texel of a format the renderer creates.
+static uint64_t texel_bytes(WGPUTextureFormat format) {
+	switch (format) {
+		case WGPUTextureFormat_R8Unorm: return 1u;
+		case WGPUTextureFormat_RGBA16Float: return 8u;
+		case WGPUTextureFormat_RGBA32Float: return 16u;
+		default: return 4u; // RGBA8 (linear and sRGB), RGB10A2, RG11B10F, Depth32F
+	}
+}
+
+// Bytes of a texture with its whole mip chain (every level down to 1x1).
+static uint64_t texture_bytes(const TextureDesc *in) {
+	const uint64_t bpp = texel_bytes(format_of(in->format));
+	uint64_t total = 0u;
+	for (uint32_t level = 0u; level < in->levels; level++) {
+		const uint64_t w = (in->width >> level) ? (in->width >> level) : 1u;
+		const uint64_t h = (in->height >> level) ? (in->height >> level) : 1u;
+		total += w * h * bpp;
+	}
+	return total * (in->layers ? in->layers : 1u);
 }
 
 uint32_t sang_gpu_texture(const TextureDesc *in) {
@@ -343,7 +380,7 @@ uint32_t sang_gpu_texture(const TextureDesc *in) {
 	d.size = (WGPUExtent3D){ in->width, in->height, in->layers };
 	d.mipLevelCount = in->levels;
 	d.format = format_of(in->format);
-	return add_object(K_TEXTURE, wgpuDeviceCreateTexture(g.device, &d));
+	return add_sized(K_TEXTURE, wgpuDeviceCreateTexture(g.device, &d), texture_bytes(in));
 }
 
 // The whole texture.
@@ -482,7 +519,7 @@ uint32_t sang_gpu_render_pipeline(const PipelineDesc *in, const uint8_t *vs, siz
 	};
 	WGPUPipelineLayout layout = (WGPUPipelineLayout)get(K_PIPELINE_LAYOUT, in->layout);
 	WGPUShaderModule shader = (WGPUShaderModule)get(K_SHADER, in->shader);
-	if (!g.device || !layout || !shader || in->target_count > 3u || in->attribute_count > 4u) return 0u;
+	if (!g.device || !layout || !shader || in->target_count > 4u || in->attribute_count > 4u) return 0u;
 	WGPUVertexAttribute attributes[4];
 	memset(attributes, 0, sizeof(attributes));
 	for (uint32_t i = 0u; i < in->attribute_count; i++) {
@@ -500,8 +537,8 @@ uint32_t sang_gpu_render_pipeline(const PipelineDesc *in, const uint8_t *vs, siz
 	depth.format = WGPUTextureFormat_Depth32Float;
 	depth.depthWriteEnabled = in->depth == 1u ? WGPUOptionalBool_True : WGPUOptionalBool_False;
 	depth.depthCompare = in->depth == 1u ? WGPUCompareFunction_Less : WGPUCompareFunction_Greater;
-	WGPUBlendState blends[3];
-	WGPUColorTargetState targets[3];
+	WGPUBlendState blends[4];
+	WGPUColorTargetState targets[4];
 	for (uint32_t i = 0u; i < in->target_count; i++) {
 		const uint32_t b = in->blends[i];
 		blends[i].color = (WGPUBlendComponent){ WGPUBlendOperation_Add, blend_factor(b), blend_factor(b >> 4u) };
@@ -605,12 +642,12 @@ static float word_float(uint32_t w) {
 static size_t command_size(const uint32_t *c, size_t left) {
 	static const uint8_t sizes[] = { 0, 0, 1, 2, 3, 2, 2, 4, 5, 3, 4, 5 };
 	size_t n = c[0] < sizeof(sizes) ? sizes[c[0]] : 0u;
-	if (c[0] == C_BEGIN_RENDER && left >= 3u && c[1] <= 3u) n = 3u + 6u * (size_t)c[1];
+	if (c[0] == C_BEGIN_RENDER && left >= 3u && c[1] <= 4u) n = 3u + 6u * (size_t)c[1];
 	return n <= left ? n : 0u;
 }
 
 static WGPURenderPassEncoder begin_render(WGPUCommandEncoder encoder, const uint32_t *c) {
-	WGPURenderPassColorAttachment colors[3];
+	WGPURenderPassColorAttachment colors[4];
 	const uint32_t count = c[1];
 	for (uint32_t i = 0u; i < count; i++) {
 		const uint32_t *a = c + 3u + 6u * i;
@@ -648,6 +685,11 @@ static void run_compute(WGPUCommandEncoder encoder, const uint32_t *c) {
 	wgpuComputePassEncoderRelease(pass);
 }
 
+// Set when a pass asks for more colour targets than the pipelines carry; read
+// back by sang_gpu_stream_error so the caller reports it, not a generic failure.
+static uint32_t stream_error = 0u;
+#define STREAM_ERR_PASS_TARGETS 1u
+
 // Returns 0 when a command is malformed or names an object that does not exist.
 static int execute(WGPUCommandEncoder encoder, const uint32_t *words, size_t count) {
 	WGPURenderPassEncoder pass = NULL;
@@ -656,6 +698,7 @@ static int execute(WGPUCommandEncoder encoder, const uint32_t *words, size_t cou
 		const uint32_t *c = words + at;
 		size = command_size(c, count - at);
 		void *object = NULL;
+		if (size == 0u && c[0] == C_BEGIN_RENDER && count - at >= 2u && c[1] > 4u) stream_error = STREAM_ERR_PASS_TARGETS;
 		if (size == 0u || (c[0] >= C_END_RENDER && c[0] <= C_DRAW_INDEXED && !pass)) {
 			ok = 0;
 			break;
@@ -728,11 +771,23 @@ static int submit(WGPUCommandEncoder encoder) {
 
 // Records into the frame of the window host. Only inside sang_gpu_frame.
 uint32_t sang_gpu_record(const uint32_t *words, size_t count) {
+	stream_error = 0u;
 	return g.encoder && execute(g.encoder, words, count) ? 1u : 0u;
+}
+
+// 1 when the last record or run was refused for a pass with too many targets.
+uint32_t sang_gpu_stream_error(void) {
+	return stream_error;
+}
+
+// Bytes of the buffers and textures alive on the device.
+uint64_t sang_gpu_live_bytes(void) {
+	return g.live_bytes;
 }
 
 // Runs a stream on its own, before the frame being recorded.
 uint32_t sang_gpu_run(const uint32_t *words, size_t count) {
+	stream_error = 0u;
 	WGPUCommandEncoder encoder = g.device && g.queue ? wgpuDeviceCreateCommandEncoder(g.device, NULL) : NULL;
 	if (!encoder) return 0u;
 	const int ok = execute(encoder, words, count);

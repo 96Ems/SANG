@@ -23,11 +23,15 @@ jobs:
           - os: ubuntu-24.04
             archive: blood-0.0.26-linux-x86_64.tar.gz
             sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            wgpu_archive: wgpu-linux-x86_64-release.zip
+            wgpu_sha256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
           - os: windows-latest
             archive: blood-0.0.26-windows-x86_64.zip
             sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+            wgpu_archive: wgpu-windows-x86_64-msvc-release.zip
+            wgpu_sha256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -62,9 +66,63 @@ jobs:
       - name: Test simulation, scene and physics contracts
         run: >-
           blood test --release --offline --timeout 120
-          sang.core.time sang.collision sang.move.controller sang.nav.grid
-          sang.scene.ops sang.scene.check sang.proofs sang.env.procgen proofs
-          sang_physics sang_physics.queries
+          sang.core.time sang.collision sang.move.controller sang.move.bodies sang.nav.grid
+          sang.scene.ops sang.scene.check sang.proofs sang.env.procgen sang.env.procgen_geometry proofs
+          sang_physics sang_physics.queries sang.tools.bench_stats
       - name: Test MCP including symlink fixtures
         if: runner.os == 'Linux'
         run: blood test --release --offline --timeout 120 sang_mcp
+      # The CLI links wgpu-native and the window/text libraries even for scene export; the
+      # contract test never calls the GPU. Layout and checksum follow windows.yml.
+      - name: Install wgpu-native 29.0.1.1 (SHA-256 verified)
+        env:
+          WGPU_ARCHIVE: ${{ matrix.wgpu_archive }}
+          WGPU_SHA256: ${{ matrix.wgpu_sha256 }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wgpu-native.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'wgpu-native'
+          Invoke-WebRequest "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/$env:WGPU_ARCHIVE" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $env:WGPU_SHA256) { throw 'wgpu-native archive checksum mismatch' }
+          Expand-Archive $zip -DestinationPath $dir
+          if (-not (Test-Path (Join-Path $dir 'include/webgpu/webgpu.h'))) { throw 'wgpu headers missing after extraction' }
+          Add-Content $env:GITHUB_ENV "WGPU_NATIVE_ROOT=$dir"
+          if ($IsWindows) {
+            Copy-Item (Join-Path $dir 'lib/wgpu_native.dll.lib') (Join-Path $dir 'lib/wgpu_native.lib') -Force
+            foreach ($target in 'sang/.ci-wgpu', 'vendor/ui/.ci-wgpu', 'sang/platform/gpu/.ci-wgpu') {
+              Copy-Item -Recurse $dir $target -Force
+            }
+            # D3D12 compiles shaders through dxcompiler and dxil from the Windows SDK; without them a
+            # render can report success without drawing (windows.yml copies the same files).
+            foreach ($dll in @('dxcompiler.dll', 'dxil.dll')) {
+              $found = Get-ChildItem 'C:/Program Files (x86)/Windows Kits' -Recurse -Filter $dll -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+              if (-not $found) { throw "$dll (x64) not found under Windows Kits" }
+              Copy-Item $found.FullName (Join-Path $dir 'lib') -Force
+            }
+            Add-Content $env:GITHUB_PATH (Join-Path $dir 'lib')
+          }
+      # wgpu_linux.c uses #embed, which needs clang 19 or newer; the runner's default clang is older.
+      - name: Install Linux libraries and clang 20 for the CLI
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          sudo apt-get install -y clang-20 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build the CLI and the stdio server
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $ext = if ($IsWindows) { '.exe' } else { '' }
+          if (-not $IsWindows) {
+            $env:BLOOD_CC = Join-Path $PWD 'tools/wgpu-cc'
+            $env:BLOOD_REAL_CC = 'clang-20'
+          }
+          blood build sang_cli.main --release -o "out/sang$ext"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood build sang_mcp.main --release -o "out/sang-mcp$ext"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: MCP first run and output contract (Linux)
+        if: runner.os == 'Linux'
+        run: python3 scripts/mcp_contracts.py --sang out/sang --sang-mcp out/sang-mcp
+      - name: MCP first run and output contract (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/mcp_contracts.py --sang out/sang.exe --sang-mcp out/sang-mcp.exe

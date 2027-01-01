@@ -113,7 +113,7 @@ the API reference (docs/api/) and the benchmarks (docs/BENCHMARKS.md).
 |  sang.physics.visual       |  visual debris and corpse death slide
 |  sang.tools.profiler_cpu   |  CPU scope API and DebugState metrics (CpuScope)
 |  sang.tools.profiler_gpu   |  pure GPU timing percentile statistics
-|  sang.proofs               |  replay/fingerprints/crash minimization, walk bot
+|  sang.proofs               |  replay/fingerprints/crash minimization, prefix exploration, walk bot
 |  sang.scene, .ops, .check, |  text scene format 1/2, canonical parser/writer,
 |  .runtime, .cine,          |  reversible edits, validation/repair rules, pure plans,
 |  .cine.check, .render      |  cinematic tracks/evaluation/controls, shared render path
@@ -465,9 +465,9 @@ multiDrawIndirectCount, timestamp period 1 ns.
 ## Workspace layout
 
 ~~~
-workspace.blood          73 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/film, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
+workspace.blood          74 members: sang/anim/ik, sang/assets/audio, sang/assets/gltf, sang/assets/textures, sang/audio/core, sang/audio/procedural, sang/audio/spatial, sang/collision, sang/film, sang/core/base, sang/core/input, sang/core/io, sang/core/platform_api, sang/core/render_api, sang/core/resources, sang/core/serialize, sang/core/tasks, sang/core/time, sang/env/particles, sang/env/procgen, sang/host_tests, sang/move/controller, sang/move/bodies, sang/nav/grid, sang/physics/visual, sang/platform/audio, sang/platform/gpu, sang/platform/input, sang/platform/window, sang/proofs, sang/render, sang/scene, sang/scene/check, sang/scene/cine, sang/scene/cine/check, sang/scene/ops, sang/scene/render, sang/scene/runtime, sang/tools/profiler_cpu, sang/tools/profiler_gpu, sang_physics, sang_physics/queries, viewer, cli, editor, mcp, examples/*, vendor/*
 sang/                    library packages only (no root package: the V1 monolith was removed in V1.I)
-sang/proofs/             game proofs package (namespace sang.proofs, caps [.Fs], deps minimal + sang.collision + sang.nav.grid + sang.core.time; replay.blood + walk_bot.blood; 18 tests)
+sang/proofs/             game proofs package (namespace sang.proofs, caps [.Fs], deps minimal + sang.collision + sang.nav.grid + sang.core.time; replay.blood + walk_bot.blood; 28 tests)
 sang/platform/input/     gamepad FFI and host input adapter package (namespace sang.platform.input, caps [], deps sang.core.input + ui; FFI sang_gamepad_*: gamepad_host.c, gamepad_linux.c, gamepad_win.c, gamepad_none.c, gamepad.h; extern GamepadHost service, gamepads_poll/rumble, key_event host adapters; 1 test)
 sang/assets/gltf/        pure glTF asset package (namespace sang.assets.gltf, caps [], deps math + sang.assets.textures; GlbMaterial colors math.Vec4)
 sang/assets/textures/    pure texture asset package (namespace sang.assets.textures, caps [], deps image + math; includes the RGB PNG encoder encode_png_rgb)
@@ -498,7 +498,8 @@ sang/core/input/         pure input package (namespace sang.core.input, caps [],
 sang/core/resources/     resource registry, async GLB/texture loading and hot reload package (namespace sang.core.resources, caps [], deps sang.core.render_api + sang.render + math; documented render/GPU coupling gap; 0 tests in package, 15 in sang.host_tests)
 sang/host_tests/         host-dependent resource/reload/GPU/glTF/texture/engine/audio-cost test program (namespace sang.host_tests, caps .Fs .Process .Stdio .Clock .Scheduler .Env; deps core.resources, render, core.render_api, platform.gpu/window/audio, scene.render, scene, ui, ui.tokens, math, minimal, assets.gltf/textures, core.platform_api; 242 tests)
 sang/anim/ik/            pure body/weapon IK and mesh contact points package (namespace sang.anim.ik, caps [], deps sang.collision + sang.assets.gltf + math; body_contact, weapon_contact, rig_points; 23 tests)
-sang/env/procgen/        pure procedural terrain, surface grid and district world package (namespace sang.env.procgen, caps [], deps sang.core.base + sang.assets.gltf + sang.render + math; 38 tests)
+sang/env/procgen/        pure procedural terrain, surface grid, district world and missions package (namespace sang.env.procgen, caps [], deps sang.core.base + sang.assets.gltf + math; 41 tests)
+sang/env/procgen_geometry/ district batcher geometry (namespace sang.env.procgen_geometry, caps [], deps sang.env.procgen + sang.render + math; 6 tests)
 sang/env/particles/      pure aura emitter package (namespace sang.env.particles, caps [], deps sang.render + sang.assets.gltf + math; 8 tests)
 sang/nav/grid/           pure grid navigation package (namespace sang.nav.grid, caps [], deps sang.collision + math; 7 tests)
 sang/physics/visual/     pure visual debris/corpse package (namespace sang.physics.visual, caps [], deps sang.collision + sang.anim.ik + sang.assets.gltf + math; 16 tests)
@@ -506,8 +507,10 @@ sang/tools/profiler_cpu/ CPU scope API and DebugState metrics package (namespace
 sang/tools/profiler_gpu/ pure GPU timing percentile package (namespace sang.tools.profiler_gpu, caps [], test dep sang.render; 3 tests)
 sang/core/tasks/         optional deterministic parallel tasks package (pure Blood, caps [], needs std.tasks.Tasks)
 sang/move/controller/    optional movement controller package (deps: sang.collision, math)
+sang/move/bodies/        optional controller ↔ sang_physics bodies package (deps: math, sang.move.controller, sang_physics)
 sang_physics/            optional rigid-body package (pure Blood, dep: math)
   grid_sort.blood        dense XZ grid counting sort (stable, zero-alloc rebuilds)
+  joint.blood            hinge joints (anchor, axis, limits, capped motor, position projection)
   queries/               sang_physics.queries query package (pure, deps math + sang_physics)
 examples/                minimal (pure witness, no UI/GPU/audio/render; owns
                          EngineState), physics, weapon_proof, debris_proof,

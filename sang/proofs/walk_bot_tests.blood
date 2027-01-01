@@ -148,3 +148,267 @@ test "walk: a wall added after planning makes the bot report stuck" {
     assert done
     assert x > 8.5f32
 }
+
+/// A building (x in [4, 6], z in [20, 22]) whose corner is at (4, 20). The
+/// straight line from (2, 18) to (11.5, 20.5) clears it by about 0.9 m, but
+/// the 45 degree ray from (2, 18) runs into the corner at (4, 20).
+priv fn wb_corner_world() -> sang.collision.CollisionWorld {
+    let world = sang.collision.collision_world_new_bounds(1.0f32, 0.0f32, 14.0f32, 16u64, 12u64)
+    let building = sang.collision.collision_aabb(4.0f32, 20.0f32, 6.0f32, 22.0f32)
+    let _ = sang.collision.add_box(mut world, building)
+    world
+}
+
+priv fn wb_corner_grid(world: sang.collision.CollisionWorld) -> sang.nav.grid.NavGrid {
+    sang.nav.grid.navgrid_build(world, 0.5f32, 0.0f32, 14.0f32, 32u64, 24u64, 0.4f32)
+}
+
+/// Two walls across a corridor of two 1 m cells: z in [-4, -1] and [1, 4].
+priv fn wb_two_cell_world() -> sang.collision.CollisionWorld {
+    let world = sang.collision.collision_world_new_bounds(1.0f32, -2.0f32, -4.0f32, 16u64, 8u64)
+    let top = sang.collision.collision_aabb(-1.0f32, -4.0f32, 11.0f32, -1.0f32)
+    let bottom = sang.collision.collision_aabb(-1.0f32, 1.0f32, 11.0f32, 4.0f32)
+    let _ = sang.collision.add_box(mut world, top)
+    let _ = sang.collision.add_box(mut world, bottom)
+    world
+}
+
+/// A wall across x in [4, 4.5] with a 1.2 m gap, z in [-0.6, 0.6]. A bot of
+/// radius 0.4 keeps 0.4 m from the wall, so only the cells near z = 0 are free.
+priv fn wb_gap_world() -> sang.collision.CollisionWorld {
+    let world = sang.collision.collision_world_new_bounds(1.0f32, -2.0f32, -4.0f32, 16u64, 8u64)
+    let upper = sang.collision.collision_aabb(4.0f32, -4.0f32, 4.5f32, -0.6f32)
+    let lower = sang.collision.collision_aabb(4.0f32, 0.6f32, 4.5f32, 4.0f32)
+    let _ = sang.collision.add_box(mut world, upper)
+    let _ = sang.collision.add_box(mut world, lower)
+    world
+}
+
+/// Plans from (from_x, from_z) to (to_x, to_z), then drives the bot with
+/// walk_bot_advance at `speed` for at most `budget` ticks. Returns the final
+/// position, whether the bot finished, and whether it reported stuck.
+priv fn wb_drive_at(world: sang.collision.CollisionWorld, grid: sang.nav.grid.NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32, speed: f32, budget: u64) -> (f32, f32, bool, bool) {
+    let bot = walk_bot_new(0.4f32)
+    let reached = walk_bot_plan(mut bot, grid, from_x, from_z, to_x, to_z)
+    assert reached
+    let x = from_x
+    let z = from_z
+    let steps = 0u64
+    let done = false
+    let stuck = false
+    while steps < budget && !done && !stuck {
+        let adv = walk_bot_advance(mut bot, world, x, z, speed)
+        x = adv.0
+        z = adv.1
+        done = adv.2.done
+        stuck = adv.2.stuck
+        steps += 1u64
+    }
+    (x, z, done, stuck)
+}
+
+priv fn wb_drive(world: sang.collision.CollisionWorld, grid: sang.nav.grid.NavGrid, from_x: f32, from_z: f32, to_x: f32, to_z: f32) -> (f32, f32, bool, bool) {
+    wb_drive_at(world, grid, from_x, from_z, to_x, to_z, 3.0f32, 600u64)
+}
+
+/// Distance from (px, pz) to the segment (ax, az)-(bx, bz).
+priv fn wb_seg_dist(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+    let sx = bx - ax
+    let sz = bz - az
+    let l2 = sx * sx + sz * sz
+    let t = ((px - ax) * sx + (pz - az) * sz) / l2
+    if t < 0.0f32 { t = 0.0f32 }
+    if t > 1.0f32 { t = 1.0f32 }
+    let ex = ax + sx * t - px
+    let ez = az + sz * t - pz
+    std.f32.sqrt(ex * ex + ez * ez)
+}
+
+test "walk: the bot follows the segment past a building corner" {
+    let world = wb_corner_world()
+    let grid = wb_corner_grid(world)
+    let bot = walk_bot_new(0.4f32)
+    let reached = walk_bot_plan(mut bot, grid, 2.0f32, 18.0f32, 11.5f32, 20.5f32)
+    assert reached
+    let x = 2.0f32
+    let z = 18.0f32
+    let steps = 0u64
+    let done = false
+    let stuck = false
+    let worst = 0.0f32
+    while steps < 600u64 && !done && !stuck {
+        let adv = walk_bot_advance(mut bot, world, x, z, 3.0f32)
+        x = adv.0
+        z = adv.1
+        done = adv.2.done
+        stuck = adv.2.stuck
+        // The planned segment is the straight line; a 45 degree drift from
+        // the spawn leaves it by about 1.4 m before it reaches the corner.
+        let off = wb_seg_dist(x, z, 2.0f32, 18.0f32, 11.5f32, 20.5f32)
+        if off > worst { worst = off }
+        steps += 1u64
+    }
+    assert done
+    assert !stuck
+    assert worst < 0.3f32
+}
+
+test "walk: an oscillation with no progress toward the waypoint is reported stuck" {
+    let world = wb_corner_world()
+    let grid = wb_corner_grid(world)
+    let bot = walk_bot_new(0.4f32)
+    let reached = walk_bot_plan(mut bot, grid, 2.0f32, 18.0f32, 11.5f32, 20.5f32)
+    assert reached
+    // The old steering flipped the sign of z every tick between these points,
+    // so the net displacement over each window stayed above the old threshold.
+    let steps = 0u64
+    let stuck = false
+    while steps < 300u64 && !stuck {
+        let z = 18.49f32
+        if steps % 2u64 == 1u64 {
+            z = 18.56f32
+        }
+        let decision = walk_bot_step(mut bot, 3.0f32, z, 3.0f32)
+        stuck = decision.stuck
+        steps += 1u64
+    }
+    assert stuck
+    assert steps <= 2u64 * WALK_STUCK_WINDOW
+}
+
+test "walk: a corridor two cells wide is crossed on a slanted line" {
+    let world = wb_two_cell_world()
+    let grid = sang.nav.grid.navgrid_build(world, 1.0f32, -2.0f32, -4.0f32, 16u64, 8u64, 0.4f32)
+    let res = wb_drive(world, grid, 0.0f32, -0.5f32, 9.0f32, 0.5f32)
+    assert res.2
+    assert !res.3
+}
+
+test "walk: a 1.2 m gap is passed by a bot of radius 0.4" {
+    let world = wb_gap_world()
+    let grid = sang.nav.grid.navgrid_build(world, 0.2f32, -2.0f32, -4.0f32, 80u64, 40u64, 0.4f32)
+    let res = wb_drive(world, grid, 0.0f32, -0.1f32, 9.0f32, 0.1f32)
+    assert res.2
+    assert !res.3
+    assert res.0 > 9.0f32 - 0.4f32
+}
+
+/// Ticks until a bot that oscillates across its goal line is reported stuck.
+/// The two positions differ by one expected step across the line, so neither
+/// brings the bot closer to the waypoint.
+priv fn wb_oscillation_ticks(speed: f32) -> u64 {
+    let world = wb_corner_world()
+    let grid = wb_corner_grid(world)
+    let bot = walk_bot_new(0.4f32)
+    assert walk_bot_plan(mut bot, grid, 2.0f32, 18.0f32, 11.5f32, 20.5f32)
+    let ux = 9.5f32
+    let uz = 2.5f32
+    let len = std.f32.sqrt(ux * ux + uz * uz)
+    let nx = -uz / len
+    let nz = ux / len
+    let d = speed * sang.core.time.FIXED_DT
+    let steps = 0u64
+    let stuck = false
+    while steps < 20000u64 && !stuck {
+        let phase = (steps % 2u64).to_f32()
+        let decision = walk_bot_step(mut bot, 3.0f32 + nx * d * phase, 18.5f32 + nz * d * phase, speed)
+        stuck = decision.stuck
+        steps += 1u64
+    }
+    assert stuck
+    steps
+}
+
+test "walk: 0.05 m/s and 0.5 m/s both reach the goal on a straight line" {
+    let world = wb_world()
+    let grid = wb_grid(world)
+    let slow = wb_drive_at(world, grid, 0.0f32, 0.0f32, 9.0f32, 0.0f32, 0.05f32, 20000u64)
+    assert slow.2
+    assert !slow.3
+    let fast = wb_drive_at(world, grid, 0.0f32, 0.0f32, 9.0f32, 0.0f32, 0.5f32, 2000u64)
+    assert fast.2
+    assert !fast.3
+}
+
+test "walk: an oscillation is reported stuck at 0.05 m/s and at 0.5 m/s" {
+    let slow = wb_oscillation_ticks(0.05f32)
+    let fast = wb_oscillation_ticks(0.5f32)
+    assert slow <= WALK_STUCK_WINDOW + 1u64
+    assert fast <= WALK_STUCK_WINDOW + 1u64
+}
+
+test "walk: a wall after planning is reported stuck at 0.05 m/s and at 0.5 m/s" {
+    let world = wb_world()
+    let grid = wb_grid(world)
+    let wall = sang.collision.collision_aabb(5.0f32, -2.5f32, 5.5f32, 2.5f32)
+    let _ = sang.collision.add_box(mut world, wall)
+    let slow = wb_drive_at(world, grid, 0.0f32, 0.0f32, 9.0f32, 0.0f32, 0.05f32, 20000u64)
+    assert slow.3
+    assert slow.0 < 5.0f32
+    let fast = wb_drive_at(world, grid, 0.0f32, 0.0f32, 9.0f32, 0.0f32, 0.5f32, 2000u64)
+    assert fast.3
+    assert fast.0 < 5.0f32
+}
+
+test "walk: a bot without a plan is stuck, never done" {
+    let bot = walk_bot_new(0.4f32)
+    let decision = walk_bot_step(mut bot, 0.0f32, 0.0f32, 3.0f32)
+    assert !decision.done
+    assert decision.stuck
+}
+
+test "walk: a start already on the goal is done at once" {
+    let world = wb_world()
+    let grid = wb_grid(world)
+    let bot = walk_bot_new(0.4f32)
+    assert walk_bot_plan(mut bot, grid, 9.0f32, 0.0f32, 9.0f32, 0.0f32)
+    let decision = walk_bot_step(mut bot, 9.0f32, 0.0f32, 3.0f32)
+    assert decision.done
+    assert !decision.stuck
+}
+
+test "walk: from starts around a building corner the bot arrives and the log replays bit for bit" {
+    let world = wb_corner_world()
+    let grid = wb_corner_grid(world)
+    let ix = 0u64
+    while ix < 5u64 {
+        let iz = 0u64
+        while iz < 5u64 {
+            let sx = 2.0f32 + 0.3f32 * ix.to_f32()
+            let sz = 18.0f32 + 0.4f32 * iz.to_f32()
+                let bot = walk_bot_new(0.4f32)
+                assert walk_bot_plan(mut bot, grid, sx, sz, 11.5f32, 20.5f32)
+                let x = sx
+                let z = sz
+                let log = replay_new(1u64)
+                let steps = 0u64
+                let done = false
+                let stuck = false
+                while steps < 600u64 && !done && !stuck {
+                    let adv = walk_bot_advance(mut bot, world, x, z, 3.0f32)
+                    replay_push(mut log, adv.2.input)
+                    x = adv.0
+                    z = adv.1
+                    done = adv.2.done
+                    stuck = adv.2.stuck
+                    steps += 1u64
+                }
+                assert done
+                assert !stuck
+                let rx = sx
+                let rz = sz
+                let i = 0u64
+                while i < replay_len(log) {
+                    let w = replay_input(log, i) ?? 0u32
+                    let m = walk_apply_input(world, rx, rz, w, 3.0f32, 0.4f32)
+                    rx = m.0
+                    rz = m.1
+                    i += 1u64
+                }
+                assert rx.to_bits() == x.to_bits()
+                assert rz.to_bits() == z.to_bits()
+            iz += 1u64
+        }
+        ix += 1u64
+    }
+}

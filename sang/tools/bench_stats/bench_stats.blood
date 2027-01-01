@@ -1,0 +1,257 @@
+namespace sang.tools.bench_stats
+
+// ============================================================================
+// sang.tools.bench_stats — statistics for benchmark samples.
+//
+// Two different questions, two different tools:
+//
+// 1. Within one execution, frame times are autocorrelated. A single run gives
+//    an interval only, computed with a moving-block bootstrap (Kunsch 1989,
+//    block length about n^(1/3) as in Politis & White 2004). It is indicative
+//    and never gives a verdict.
+// 2. Between executions, the unit of comparison is the run: one statistic
+//    (p50, p95 or p99 of that run) per execution. Runs are independent, so an
+//    exact two-sided permutation test applies (Fisher 1935; Good 2005). The
+//    verdict is faster or slower only when p < BENCH_ALPHA.
+//
+// Percentiles come from sang.tools.profiler_gpu.gpu_timing_percentile
+// (nearest-rank, sorts a copy). Non-finite samples (NaN, inf) are dropped and
+// counted; they never reach a summary, an interval or a verdict.
+// ============================================================================
+
+/// Minimum executions per side for a verdict.
+pub const BENCH_MIN_RUNS: u64 = 5u64
+
+/// Largest total number of executions (both sides) for exact enumeration.
+/// Above it the comparison is not tested (tested = false), never guessed.
+pub const BENCH_MAX_EXACT_RUNS: u64 = 20u64
+
+/// Two-sided significance level of the verdict.
+pub const BENCH_ALPHA: f32 = 0.05f32
+
+/// Default number of block-bootstrap resamples.
+pub const BENCH_DEFAULT_RESAMPLES: u64 = 1000u64
+
+@derive(Copy)
+pub struct BenchSummary {
+    pub count: u64
+    pub rejected: u64
+    pub min: f32
+    pub p50: f32
+    pub p95: f32
+    pub p99: f32
+    pub max: f32
+    pub mean: f32
+}
+
+@derive(Copy)
+pub struct BenchBlockInterval {
+    pub lo: f32
+    pub hi: f32
+    pub block: u64
+}
+
+@derive(Copy)
+pub enum BenchVerdict {
+    Faster
+    Slower
+    Inconclusive
+}
+
+@derive(Copy)
+pub struct BenchComparison {
+    pub verdict: BenchVerdict
+    /// false when a side has fewer than BENCH_MIN_RUNS, or too many runs were given: no test ran.
+    pub tested: bool
+    pub runs_before: u64
+    pub runs_after: u64
+    pub rejected: u64
+    pub mean_before: f32
+    pub mean_after: f32
+    /// after - before, in the sample unit (ms). Meaningful only when tested.
+    pub delta: f32
+    /// delta as a percentage of mean_before (0 when mean_before is 0).
+    pub delta_pct: f32
+    /// Two-sided exact permutation p-value (1.0 when not tested).
+    pub p_value: f32
+}
+
+/// Generator state. Copying it forks the stream: pass it with `mut`.
+@derive(Copy)
+pub struct BenchRng {
+    pub s: u64
+}
+
+/// False for NaN and for +/- infinity (x - x is NaN exactly when x is not finite).
+pub fn bench_is_finite(x: f32) -> bool { x - x == 0.0f32 }
+
+/// Copy of the finite values of a sample, in the same order.
+pub fn bench_finite(samples: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(samples.len())
+    for i in 0..samples.len() {
+        if bench_is_finite(samples[i]) { out.push(samples[i]) }
+    }
+    out
+}
+
+/// Summary of the finite values: count, rejected (non-finite) count, min,
+/// p50/p95/p99 (nearest-rank), max, mean. No finite value: count 0.
+pub fn bench_summary(samples: [f32]) -> BenchSummary {
+    let fin = bench_finite(samples)
+    let n = fin.len()
+    let rejected = samples.len() - n
+    if n == 0u64 {
+        return BenchSummary { count: 0u64, rejected: rejected, min: 0.0f32, p50: 0.0f32, p95: 0.0f32, p99: 0.0f32, max: 0.0f32, mean: 0.0f32 }
+    }
+    let lo = fin[0u64]
+    let hi = fin[0u64]
+    let sum = 0.0f32
+    for i in 0..n {
+        let v = fin[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        sum += v
+    }
+    BenchSummary {
+        count: n,
+        rejected: rejected,
+        min: lo,
+        p50: sang.tools.profiler_gpu.gpu_timing_percentile(fin.view_of(), 50.0f32),
+        p95: sang.tools.profiler_gpu.gpu_timing_percentile(fin.view_of(), 95.0f32),
+        p99: sang.tools.profiler_gpu.gpu_timing_percentile(fin.view_of(), 99.0f32),
+        max: hi,
+        mean: sum / n.to_f32(),
+    }
+}
+
+/// Block length for the moving-block bootstrap: the smallest b with b^3 >= n,
+/// at least 1 (Kunsch 1989; n^(1/3) rule of Politis & White 2004).
+pub fn bench_block_length(n: u64) -> u64 {
+    let b = 1u64
+    while b * b * b < n { b += 1u64 }
+    b
+}
+
+/// Splitmix64 step (Vigna's construction): deterministic, state in the generator.
+@overflow(wrap)
+pub fn bench_rng_next(mut r: BenchRng) -> u64 {
+    r.s = r.s + 0x9E3779B97F4A7C15u64
+    let z = r.s
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Within-execution interval of the percentile p: moving-block bootstrap
+/// (Kunsch 1989). Blocks of bench_block_length(n) consecutive finite samples
+/// are drawn with replacement and concatenated to length n. The 2.5 and 97.5
+/// percentiles of the replicate statistics are returned. INDICATIVE ONLY: the
+/// interval says how much one run moves, not whether two runs differ.
+/// Fewer than one finite sample, or zero resamples, gives [0, 0].
+pub fn bench_block_ci(samples: [f32], p: f32, resamples: u64, seed: u64) -> BenchBlockInterval {
+    let fin = bench_finite(samples)
+    let n = fin.len()
+    let b = bench_block_length(n)
+    if n == 0u64 || resamples == 0u64 {
+        return BenchBlockInterval { lo: 0.0f32, hi: 0.0f32, block: b }
+    }
+    let starts = n - b + 1u64
+    let reps: Vec<f32> = Vec.with_capacity<f32>(resamples)
+    let rng = BenchRng { s: seed }
+    for _ in 0..resamples {
+        let buf: Vec<f32> = Vec.with_capacity<f32>(n)
+        while buf.len() < n {
+            let s0 = bench_rng_next(mut rng) % starts
+            for k in 0..b {
+                if buf.len() < n { buf.push(fin[s0 + k]) }
+            }
+        }
+        reps.push(sang.tools.profiler_gpu.gpu_timing_percentile(buf.view_of(), p))
+    }
+    BenchBlockInterval {
+        lo: sang.tools.profiler_gpu.gpu_timing_percentile(reps.view_of(), 2.5f32),
+        hi: sang.tools.profiler_gpu.gpu_timing_percentile(reps.view_of(), 97.5f32),
+        block: b,
+    }
+}
+
+/// Next combination of the same popcount (Gosper's hack), on a bit mask.
+@overflow(wrap)
+fn bench_next_combination(m: u64) -> u64 {
+    let c = m & (0u64 - m)
+    let r = m + c
+    (((r ^ m) >> 2u64) / c) | r
+}
+
+/// Binomial coefficient C(n, k) for small arguments (exact in u64).
+fn bench_choose(n: u64, k: u64) -> u64 {
+    let c = 1u64
+    for i in 1..(k + 1u64) {
+        c = c * (n - k + i) / i
+    }
+    c
+}
+
+/// Compares two sets of per-execution statistics (one value per run, e.g. the
+/// p95 frame time of each run) with the exact two-sided permutation test: every
+/// split of the pooled runs into two groups of the same sizes is enumerated,
+/// and the p-value is the share of splits whose absolute mean difference is at
+/// least the observed one. Verdict: faster (after is lower) or slower when
+/// p < BENCH_ALPHA, else inconclusive. Non-finite values are dropped and
+/// counted. Fewer than BENCH_MIN_RUNS per side, or more than
+/// BENCH_MAX_EXACT_RUNS runs in total, is inconclusive with tested = false.
+pub fn bench_compare(before: [f32], after: [f32]) -> BenchComparison {
+    let a = bench_finite(before)
+    let b = bench_finite(after)
+    let rejected = (before.len() - a.len()) + (after.len() - b.len())
+    let n = a.len()
+    let m = b.len()
+    let total = n + m
+    let mean_a = 0.0f32
+    let mean_b = 0.0f32
+    for i in 0..n { mean_a += a[i] }
+    for i in 0..m { mean_b += b[i] }
+    if n > 0u64 { mean_a = mean_a / n.to_f32() }
+    if m > 0u64 { mean_b = mean_b / m.to_f32() }
+    let delta = mean_b - mean_a
+    let pct = if mean_a != 0.0f32 { 100.0f32 * delta / mean_a } else { 0.0f32 }
+    if n < BENCH_MIN_RUNS || m < BENCH_MIN_RUNS || total > BENCH_MAX_EXACT_RUNS {
+        return BenchComparison { verdict: BenchVerdict.Inconclusive, tested: false, runs_before: n, runs_after: m, rejected: rejected, mean_before: mean_a, mean_after: mean_b, delta: delta, delta_pct: pct, p_value: 1.0f32 }
+    }
+    let pooled: Vec<f32> = Vec.with_capacity<f32>(total)
+    for i in 0..n { pooled.push(a[i]) }
+    for i in 0..m { pooled.push(b[i]) }
+    let total_sum = 0.0f32
+    for i in 0..total { total_sum += pooled[i] }
+    let observed = (mean_b - mean_a).abs()
+    let tol = 1e-6f32 * (1.0f32 + observed)
+    let limit = 1u64 << total
+    let mask = (1u64 << n) - 1u64
+    let hits = 0u64
+    while mask < limit {
+        let sum_in = 0.0f32
+        for i in 0..total {
+            if ((mask >> i) & 1u64) == 1u64 { sum_in += pooled[i] }
+        }
+        let diff = (sum_in / n.to_f32() - (total_sum - sum_in) / m.to_f32()).abs()
+        if diff >= observed - tol { hits += 1u64 }
+        mask = bench_next_combination(mask)
+    }
+    let count = bench_choose(total, n)
+    let p = hits.to_f32() / count.to_f32()
+    let verdict = if p < BENCH_ALPHA {
+        if mean_b < mean_a { BenchVerdict.Faster } else { BenchVerdict.Slower }
+    } else {
+        BenchVerdict.Inconclusive
+    }
+    BenchComparison { verdict: verdict, tested: true, runs_before: n, runs_after: m, rejected: rejected, mean_before: mean_a, mean_after: mean_b, delta: delta, delta_pct: pct, p_value: p }
+}
+
+/// Text label for a verdict, used in reports.
+pub fn bench_verdict_label(v: BenchVerdict) -> str {
+    match v {
+        .Faster => "faster",
+        .Slower => "slower",
+        .Inconclusive => "inconclusive",
+    }
+}
