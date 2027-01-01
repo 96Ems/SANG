@@ -18,6 +18,14 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+
+// LoadLibraryA/FreeLibrary on Windows, declared here like the pre-pass ABI
+// above: C packages cannot include headers outside their directory.
+#ifdef _WIN32
+typedef void *HMODULE;
+extern HMODULE LoadLibraryA(const char *name);
+extern int FreeLibrary(HMODULE module);
+#endif
 // Window pre-pass hook contract (gpu_window.h in sang.platform.window). C
 // packages cannot include headers outside their directory, so the ABI is
 // declared here: the platform links both C objects together.
@@ -996,6 +1004,29 @@ static void pre_pass(void *ctx, void *device, void *encoder, void *target_view,
 	release_retired();
 }
 
+// D3D12 compiles shaders through dxcompiler.dll and dxil.dll. Without them
+// wgpu-hal falls back to FXC, which compiles every pipeline without an error
+// yet renders incomplete frames (Windows probe: 93.9% of the pixels differ
+// from the DXC render, exit code 0, no error on any channel). Answer 0 so the
+// attach is refused early instead of announcing a broken frame as a success.
+// Other backends do not need DXC and always answer 1.
+uint64_t sang_gpu_dxc_ready(void) {
+#ifdef _WIN32
+	static const char *dlls[] = { "dxcompiler.dll", "dxil.dll" };
+	for (uint32_t i = 0u; i < 2u; i++) {
+		HMODULE h = LoadLibraryA(dlls[i]);
+		if (!h) {
+			char msg[160];
+			snprintf(msg, sizeof(msg), "%s missing: D3D12 would fall back to FXC and render incomplete frames without an error", dlls[i]);
+			reject_local(msg);
+			return 0u;
+		}
+		FreeLibrary(h);
+	}
+#endif
+	return 1u;
+}
+
 uint64_t sang_gpu_attach(uint64_t host) {
 	if (!sang_window_pre_pass(host, pre_pass)) return 0u;
 	g.host = host;
@@ -1017,6 +1048,7 @@ void sang_gpu_detach(void) {
 
 static uint64_t g_host;
 
+uint64_t sang_gpu_dxc_ready(void) { return 1u; }
 uint64_t sang_gpu_attach(uint64_t host) {
 	if (!sang_window_pre_pass(host, NULL)) return 0u;
 	g_host = host;
