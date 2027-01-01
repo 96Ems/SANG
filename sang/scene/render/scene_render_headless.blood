@@ -1,0 +1,114 @@
+namespace sang.scene.render
+
+// ============================================================================
+// sang::scene::render — shared headless render and pixel capture of one scene
+// document through one camera. This is the render path of `sang scene render`
+// (cli/render.blood) and of the scene preview (sang.scene.preview): the same
+// engine calls in the same order, with the same failure messages. No file is
+// written here; callers encode the returned BGRA8 pixels themselves.
+// ============================================================================
+
+/// One failed stage of scene_render_headless. stage names the step; message
+/// and remedy carry the user-facing text, kept identical to the CLI render.
+pub struct SceneHeadlessError {
+    pub stage: str
+    pub message: str
+    pub remedy: str
+}
+
+/// One captured frame: tight BGRA8 pixels plus the renderer counters.
+pub struct SceneHeadlessFrame {
+    pub pixels: buf<u8>
+    pub width: u64
+    pub height: u64
+    pub camera_id: str
+    pub draws: u64
+    pub triangles: u64
+    pub bytes_static: u64
+    pub instances: u64
+    pub lights: u64
+    pub halos: u64
+    pub shapes: u64
+}
+
+/// Renders doc (already planned as plan) through cam at width x height on a
+/// headless surface and reads the frame back as tight BGRA8 pixels. Mirrors
+/// the historical cmd_scene_render sequence: open, attach, clear, load
+/// models, upload the stage, configure, two frames, on-demand readback.
+pub fn scene_render_headless(doc: sang.scene.SceneDoc, move plan: sang.scene.runtime.SceneRuntimePlan, base_dir: str, cam: sang.scene.runtime.SceneCameraPlan, width: u64, height: u64) -> Result<SceneHeadlessFrame, SceneHeadlessError> needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs } {
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let sh = ui.Window.open(wf, hf, "sang scene", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        return Result.Err { error: SceneHeadlessError { stage: "window", message: "headless window refused", remedy: "check the graphics driver and wgpu-native installation" } }
+    }
+    defer sh.close()
+    if !sang.render.gpu_attach(ui.Window.host_handle(sh)) {
+        let err = sang.render.gpu_last_error()
+        let missing = err == sang.render.GPU_ERR_NO_DXC
+        let message = if missing {
+            "GPU attach refused (error ${err}): dxcompiler.dll and dxil.dll are missing"
+        } else {
+            "GPU attach refused (error ${err})"
+        }
+        let remedy = if missing {
+            "put the DXC redist (dxcompiler.dll, dxil.dll) next to the executable or on PATH"
+        } else {
+            "check the Vulkan driver and wgpu-native installation"
+        }
+        return Result.Err { error: SceneHeadlessError { stage: "attach", message: message, remedy: remedy } }
+    }
+    defer sang.render.gpu_detach()
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    let clear = plan.ambient.clear_color
+    sang.render.gpu_set_clear_color(clear.x, clear.y, clear.z, 1.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    let models_res = scene_load_models_sync(doc, base_dir)
+    let loaded = match move models_res {
+        .Ok(m) => m,
+        .Err(msg) => return Result.Err { error: SceneHeadlessError { stage: "models", message: msg, remedy: "check the model files referenced by the scene" } },
+    }
+    defer scene_loaded_models_free(loaded)
+    let stage_res = scene_stage_upload(plan)
+    let stage = match move stage_res {
+        .Ok(s) => s,
+        .Err(msg) => return Result.Err { error: SceneHeadlessError { stage: "stage", message: msg, remedy: "check the ground, material and shape blocks" } },
+    }
+    defer scene_stage_free(stage)
+    let shadow_size = plan.ambient.shadow_size
+    scene_render_configure(plan, cam, shadow_size)
+    let base_lights = scene_render_lights(plan)
+    let prepared = scene_prepare_static(move plan, loaded)
+    let no_sprites: Vec<sang.render.FxSprite> = Vec.with_capacity<sang.render.FxSprite>(0u64)
+    for _ in 0..2u64 {
+        let begin_ok = scene_render_begin(scene_prepared_plan(prepared), cam, wf, hf, shadow_size, base_lights.view_of(), 0.0f32, Option.Some { value: scene_prepared_shadow(prepared) })
+        if !begin_ok {
+            return Result.Err { error: SceneHeadlessError { stage: "submit", message: "scene submission refused (GPU error ${sang.render.gpu_last_error()})", remedy: "check the lights and GPU limits" } }
+        }
+        if scene_render_submit_decor(stage, prepared, loaded).is_err() {
+            return Result.Err { error: SceneHeadlessError { stage: "submit", message: "scene decor submission refused (GPU error ${sang.render.gpu_last_error()})", remedy: "check the instances, model ids and GPU limits" } }
+        }
+        if !scene_render_submit_fx(scene_prepared_plan(prepared), no_sprites.view_of(), true) {
+            return Result.Err { error: SceneHeadlessError { stage: "submit", message: "scene halo submission refused (GPU error ${sang.render.gpu_last_error()})", remedy: "check the halo blocks" } }
+        }
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    }
+    let err = sang.render.gpu_last_error()
+    if err != 0u64 {
+        return Result.Err { error: SceneHeadlessError { stage: "submit", message: "GPU error ${err}", remedy: "check the scene budgets and driver" } }
+    }
+    let pixel_bytes = width * height * 4u64
+    let raw = std.buf.filled<u8>(pixel_bytes, 0u8)
+    let read = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, pixel_bytes)
+        sh.read_pixels(mut dst)
+    }
+    if read != pixel_bytes {
+        return Result.Err { error: SceneHeadlessError { stage: "readback", message: "pixel readback refused (${read} of ${pixel_bytes} bytes)", remedy: "check the headless surface and the graphics driver" } }
+    }
+    let stats = sang.render.gpu_draw_stats()
+    let frame = SceneHeadlessFrame { pixels: raw, width: width, height: height, camera_id: cam.id.clone(), draws: stats.draws, triangles: stats.indices / 3u64, bytes_static: stats.bytes_static, instances: scene_prepared_plan(prepared).instances.len(), lights: scene_prepared_plan(prepared).lights.len(), halos: scene_prepared_plan(prepared).halos.len(), shapes: scene_prepared_plan(prepared).shapes.len() }
+    Result.Ok { value: frame }
+}

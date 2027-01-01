@@ -1,19 +1,13 @@
 namespace sang_cli
 
 // ============================================================================
-// sang_cli::render — headless PNG render of a scene file through the public
-// SANG scene render path (sang.scene_render_*): fixed decor from materials,
-// ground and shapes, environment/occlusion/grade/reflections, lights and
-// halos. No window opens; works on a machine without a display.
+// sang_cli::render — headless PNG render of a scene file through the shared
+// SANG scene render path (sang.scene.render.scene_render_headless): fixed
+// decor from materials, ground and shapes, environment, occlusion, grade,
+// reflections, lights and halos. No window opens; works on a machine without
+// a display. The PNG is encoded from the captured BGRA8 frame with
+// sang.assets.textures.encode_png_rgb and written atomically.
 // ============================================================================
-
-fn render_present_clear(mut sh: ui.Window, clear: math.Vec3) needs { ui.WindowHost, sang.core.render_api.GpuHost } {
-    sang.render.gpu_begin_frame()
-    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
-    sang.render.gpu_set_clear_color(clear.x, clear.y, clear.z, 1.0f32)
-    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
-    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
-}
 
 fn render_camera_find(plan: sang.scene.runtime.SceneRuntimePlan, want: str) -> Option<sang.scene.runtime.SceneCameraPlan> {
     if !want.is_empty() {
@@ -26,6 +20,13 @@ fn render_camera_find(plan: sang.scene.runtime.SceneRuntimePlan, want: str) -> O
     Option.None
 }
 
+fn render_present_clear(mut sh: ui.Window, clear: math.Vec3) needs { ui.WindowHost, sang.core.render_api.GpuHost } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    sang.render.gpu_set_clear_color(clear.x, clear.y, clear.z, 1.0f32)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+}
 fn render_emit_error(json: bool, command: str, code: u8, kind: str, file: str, line: u64, col: u64, message: str, remedy: str) -> u8 needs { std.sys.Stdio } {
     if json {
         cli_out(cli_error_json(command, code, kind, file, line, col, message, remedy))
@@ -34,6 +35,14 @@ fn render_emit_error(json: bool, command: str, code: u8, kind: str, file: str, l
         cli_err("${file}:${line}:${col}: ${kind}: ${message} (fix: ${remedy})")
     }
     code
+}
+
+/// Maps a shared headless render failure to the CLI render error shape:
+/// submit and readback failures are GPU errors, earlier stages are render
+/// errors; all keep exit code 1 like the previous inline sequence.
+fn render_headless_error(json: bool, scene_path: str, e: sang.scene.render.SceneHeadlessError) -> u8 needs { std.sys.Stdio } {
+    let kind = if e.stage == "submit" || e.stage == "readback" { "gpu" } else { "render" }
+    render_emit_error(json, "scene.render", 1u8, kind, scene_path, 1u64, 1u64, e.message, e.remedy)
 }
 
 pub fn cmd_scene_render(scene_path: str, out_png: str, cam_id: str, width: u64, height: u64, json: bool) -> u8 needs { ui.WindowHost, sang.core.render_api.GpuHost, std.sys.Fs, std.sys.Stdio } {
@@ -70,85 +79,36 @@ pub fn cmd_scene_render(scene_path: str, out_png: str, cam_id: str, width: u64, 
         },
     }
     let base_dir = cli_scene_base_dir(scene_path.clone())
-    let wf = width.to_f32()
-    let hf = height.to_f32()
-    let sh = ui.Window.open(wf, hf, "sang scene", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-    if !sh.is_open() {
-        return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, "headless window refused", "check the graphics driver and wgpu-native installation")
+    let frame_res = sang.scene.render.scene_render_headless(doc, move plan, base_dir, cam, width, height)
+    let frame = match move frame_res {
+        .Ok(f) => f,
+        .Err(e) => return render_headless_error(json, scene_path.clone(), e),
     }
-    defer sh.close()
-    if !sang.render.gpu_attach(ui.Window.host_handle(sh)) {
-        let err = sang.render.gpu_last_error()
-        let missing = err == sang.render.GPU_ERR_NO_DXC
-        let message = if missing {
-            "GPU attach refused (error ${err}): dxcompiler.dll and dxil.dll are missing"
-        } else {
-            "GPU attach refused (error ${err})"
-        }
-        let remedy = if missing {
-            "put the DXC redist (dxcompiler.dll, dxil.dll) next to the executable or on PATH"
-        } else {
-            "check the Vulkan driver and wgpu-native installation"
-        }
-        return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, message, remedy)
+    let rgb = match move sang.scene.preview.image_diff_bgra_to_rgb(std.buf.view_of(frame.pixels), width, height) {
+        .Ok(v) => v,
+        .Err(e) => return render_emit_error(json, "scene.render", 1u8, "io", scene_path.clone(), 1u64, 1u64, e.message, "check the frame geometry"),
     }
-    defer sang.render.gpu_detach()
-    render_present_clear(mut sh, plan.ambient.clear_color)
-    let models_res = sang.scene.render.scene_load_models_sync(doc.clone(), base_dir.clone())
-    let loaded = match move models_res {
-        .Ok(m) => m,
-        .Err(msg) => return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the model files referenced by the scene")
+    let png = sang.assets.textures.encode_png_rgb(width, height, rgb.view_of())
+    let write_res: Result<(), std.sys.IoError> = try { Result.Ok { value: std.sys.Fs.write_atomic(out_png.clone(), png.view_of())? } } catch {
+        e => Result.Err { error: e },
     }
-    defer sang.scene.render.scene_loaded_models_free(loaded)
-    let stage_res = sang.scene.render.scene_stage_upload(plan.clone())
-    let stage = match move stage_res {
-        .Ok(st) => st,
-        .Err(msg) => return render_emit_error(json, "scene.render", 1u8, "render", scene_path.clone(), 1u64, 1u64, msg, "check the ground, material and shape blocks")
-    }
-    defer sang.scene.render.scene_stage_free(stage)
-
-    let shadow_size = plan.ambient.shadow_size
-    sang.scene.render.scene_render_configure(plan, cam, shadow_size)
-    let base_lights = sang.scene.render.scene_render_lights(plan)
-    let prepared = sang.scene.render.scene_prepare_static(move plan, loaded)
-    let no_sprites: Vec<sang.render.FxSprite> = Vec.with_capacity<sang.render.FxSprite>(0u64)
-    let frames = 2u64
-    for _ in 0..frames {
-        let begin_ok = sang.scene.render.scene_render_begin(sang.scene.render.scene_prepared_plan(prepared), cam, wf, hf, shadow_size, base_lights.view_of(), 0.0f32, Option.Some { value: sang.scene.render.scene_prepared_shadow(prepared) })
-        if !begin_ok {
-            return render_emit_error(json, "scene.render", 1u8, "gpu", scene_path.clone(), 1u64, 1u64, "scene submission refused (GPU error ${sang.render.gpu_last_error()})", "check the lights and GPU limits")
-        }
-        if sang.scene.render.scene_render_submit_decor(stage, prepared, loaded).is_err() {
-            return render_emit_error(json, "scene.render", 1u8, "gpu", scene_path.clone(), 1u64, 1u64, "scene decor submission refused (GPU error ${sang.render.gpu_last_error()})", "check the instances, model ids and GPU limits")
-        }
-        if !sang.scene.render.scene_render_submit_fx(sang.scene.render.scene_prepared_plan(prepared), no_sprites.view_of(), true) {
-            return render_emit_error(json, "scene.render", 1u8, "gpu", scene_path.clone(), 1u64, 1u64, "scene halo submission refused (GPU error ${sang.render.gpu_last_error()})", "check the halo blocks")
-        }
-        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
-        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
-    }
-    let err = sang.render.gpu_last_error()
-    if err != 0u64 {
-        return render_emit_error(json, "scene.render", 1u8, "gpu", scene_path.clone(), 1u64, 1u64, "GPU error ${err}", "check the scene budgets and driver")
-    }
-    if !ui.Window.screenshot(sh, out_png.clone()) {
+    if write_res is .Err {
         return render_emit_error(json, "scene.render", 1u8, "io", scene_path.clone(), 1u64, 1u64, "PNG write failed (${out_png})", "check the output directory and permissions")
     }
-    let st = sang.render.gpu_draw_stats()
     if json {
         let out: str = "{\"schema_version\": ${CLI_SCHEMA_VERSION}, \"ok\": true, \"command\": \"scene.render\", \"code\": 0, \"scene\": "
         out.push(cli_json_str(scene_path.clone()))
         out.push(", \"png\": ")
         out.push(cli_json_str(out_png.clone()))
         out.push(", \"width\": ${width}, \"height\": ${height}, \"camera\": ")
-        out.push(cli_json_str(cam.id.clone()))
+        out.push(cli_json_str(frame.camera_id.clone()))
         out.push(", \"projection\": ")
         out.push(cli_json_str(if cam.projection == .Ortho { "ortho" } else { "perspective" }))
-        out.push(", \"instances\": ${sang.scene.render.scene_prepared_plan(prepared).instances.len()}, \"lights\": ${sang.scene.render.scene_prepared_plan(prepared).lights.len()}, \"halos\": ${sang.scene.render.scene_prepared_plan(prepared).halos.len()}, \"shapes\": ${sang.scene.render.scene_prepared_plan(prepared).shapes.len()}, \"draws\": ${st.draws}, \"triangles\": ${st.indices / 3u64}}")
+        out.push(", \"instances\": ${frame.instances}, \"lights\": ${frame.lights}, \"halos\": ${frame.halos}, \"shapes\": ${frame.shapes}, \"draws\": ${frame.draws}, \"triangles\": ${frame.triangles}")
         cli_out(out)
         cli_out("\n")
     } else {
-        cli_out("sang: rendered ${out_png} (${width}x${height}, camera ${cam.id}, instances ${sang.scene.render.scene_prepared_plan(prepared).instances.len()}, lights ${sang.scene.render.scene_prepared_plan(prepared).lights.len()}, shapes ${sang.scene.render.scene_prepared_plan(prepared).shapes.len()}, triangles ${st.indices / 3u64})\n")
+        cli_out("sang: rendered ${out_png} (${width}x${height}, camera ${frame.camera_id}, instances ${frame.instances}, lights ${frame.lights}, shapes ${frame.shapes}, triangles ${frame.triangles})\n")
     }
     0u8
 }
