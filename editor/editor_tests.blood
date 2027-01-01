@@ -1418,3 +1418,110 @@ test "smoke headless: editor captures are reproducible and studio panel controls
         }
     }
 }
+
+// ============================================================================
+// PR #43 review: plan content hash guarantees and editor prepared freshness.
+// ============================================================================
+
+const R43_MINI_V1: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (0.0, 0.0, 0.0)\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n"
+
+const R43_MINI_V2: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (9.0, 0.0, 0.0)\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n"
+
+fn r43_gpu_setup() -> ui.Window needs { ui.WindowHost, sang.core.render_api.GpuHost } {
+    let sh = ui.Window.open(64.0f32, 64.0f32, "r43", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    assert sh.is_open()
+    assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    sh
+}
+
+test "review43: submit refuses prepared made from a different plan (same models)" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let d1 = match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } }
+            let loaded_res = sang.scene.render.scene_load_models_sync(d1, "")
+            let loaded = match move loaded_res { .Ok(l) => l, .Err(_) => { assert false; return } }
+            defer sang.scene.render.scene_loaded_models_free(loaded)
+            let plan_a_res = sang.scene.runtime.scene_plan(match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } })
+            let plan_a = match move plan_a_res { .Ok(p) => p, .Err(_) => { assert false; return } }
+            let plan_b_res = sang.scene.runtime.scene_plan(match test_parse(R43_MINI_V2) { .Some(d) => d, .None => { assert false; return } })
+            let plan_b = match move plan_b_res { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert plan_a.content_hash != plan_b.content_hash
+            let prep_a = sang.scene.render.scene_prepare_static(plan_a, loaded)
+            sang.render.gpu_begin_frame()
+            // Prepared for plan A, submitted with plan B: must refuse StalePlan.
+            let res = sang.scene.render.scene_submit_static(prep_a, plan_b, loaded)
+            assert res.is_err()
+            match res {
+                .Err(e) => assert e is sang.scene.render.StaticSubmitError.StalePlan,
+                .Ok(_) => assert false,
+            }
+            sang.render.gpu_begin_frame()
+            // Same prepared with its own plan: accepted.
+            let res_ok = sang.scene.render.scene_submit_static(prep_a, plan_a, loaded)
+            assert res_ok.is_ok()
+        }
+    }
+}
+
+test "review43: editor recalculates prepared when the plan changes without reload" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let d1 = match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } }
+            let plan1_res = sang.scene.runtime.scene_plan(d1.clone())
+            let plan1 = match move plan1_res { .Ok(p) => p, .Err(_) => { assert false; return } }
+            let cam = plan1.cameras[0u64].clone()
+            let r = editor_render_new()
+            editor_render_sync(mut r, d1, "", 1u64, 0u64, cam)
+            assert r.ok
+            let d2 = match test_parse(R43_MINI_V2) { .Some(d) => d, .None => { assert false; return } }
+            editor_render_sync(mut r, d2, "", 2u64, 0u64, cam)
+            assert r.ok
+            let plan2_res = sang.scene.runtime.scene_plan(match test_parse(R43_MINI_V2) { .Some(d) => d, .None => { assert false; return } })
+            let plan2 = match move plan2_res { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert plan2.instances[0u64].position.x == 9.0f32
+            // The editor prepared must follow the new plan.
+            let fresh = sang.scene.render.scene_prepare_static(plan2, r.loaded)
+            assert r.prepared.matrices[0u64] == fresh.matrices[0u64]
+            assert r.prepared.plan_hash == plan2.content_hash
+            editor_render_free(mut r)
+        }
+    }
+}
+
+test "review43: submit refuses prepared after model reload (stale fingerprint)" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let d1 = match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } }
+            let l1_res = sang.scene.render.scene_load_models_sync(d1, "")
+            let l1 = match move l1_res { .Ok(l) => l, .Err(_) => { assert false; return } }
+            let plan_res = sang.scene.runtime.scene_plan(match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } })
+            let plan = match move plan_res { .Ok(p) => p, .Err(_) => { assert false; return } }
+            let prep = sang.scene.render.scene_prepare_static(plan, l1)
+            sang.scene.render.scene_loaded_models_free(l1)
+            let l2_res = sang.scene.render.scene_load_models_sync(match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } }, "")
+            let l2 = match move l2_res { .Ok(l) => l, .Err(_) => { assert false; return } }
+            defer sang.scene.render.scene_loaded_models_free(l2)
+            assert l2.fingerprint != l1.fingerprint
+            sang.render.gpu_begin_frame()
+            let res = sang.scene.render.scene_submit_static(prep, plan, l2)
+            assert res.is_err()
+            match res {
+                .Err(e) => assert e is sang.scene.render.StaticSubmitError.StaleModels,
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
