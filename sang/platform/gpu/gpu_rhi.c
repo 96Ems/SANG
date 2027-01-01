@@ -754,8 +754,10 @@ void sang_gpu_write_array(uint32_t buffer, uint32_t array) {
 // Nothing is written when `size` does not cover them all.
 static void write_texture(WGPUTexture t, uint32_t level, uint32_t width, uint32_t height, uint32_t layers,
                           const uint8_t *rgba, uint64_t size) {
+	// Inside the texture, so the sizes below cannot wrap.
+	if (!t || !g.queue || width > wgpuTextureGetWidth(t) || height > wgpuTextureGetHeight(t)) return;
 	const uint64_t bytes = (uint64_t)width * height * 4u * layers;
-	if (!t || !g.queue || bytes == 0u || size < bytes) return;
+	if (bytes == 0u || size < bytes) return;
 	WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 	to.texture = t;
 	to.mipLevel = level;
