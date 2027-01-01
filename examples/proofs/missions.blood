@@ -1,0 +1,549 @@
+namespace proofs
+
+// SANG game proofs: the mission gate behind `proofs --missions N [--seed S]`.
+//
+// Each seed builds a district, lays a mission on it (mission_generate) and
+// plays the mission with the real traversal bot over a collision world made
+// from mission_boxes: start, key, door, objective. The mission state
+// (mission_state_step) opens the door when the key is taken and the bot
+// touches it, so the collision world and the navigation change mid-run. A
+// chase carries a time limit computed from the bot-measured ticks of the
+// complete route with the documented margin, so it is winnable and losable.
+// Every proposed mission is verified (mission_verify) and replayed bit for
+// bit with sang.proofs.replay_run over the same step the recording used.
+//
+// The gate judges the player-facing figures: the playable rate per variant,
+// the distinct complete routes, the most shared route, the share of
+// missions where the key imposes a real detour and the worst tick ratio.
+// The limits are set from the measured distribution with a written margin.
+
+/// Speed of the traversal bot in the mission gate, in metres per second.
+const MISSION_SPEED: f32 = 6.0f32
+/// Most ticks a mission play may take.
+const MISSION_TICK_CAP: u64 = 8000u64
+/// Gate limits, set from the measured distribution over 20 lots of 1000
+/// seeds (60000 mission plays, three variants per seed; bases 0, 5000,
+/// 12345, 20000, 30000, 40000, 50000, 60000, 70000, 77777, 80000, 90000,
+/// 100000, 150000, 200000, 300000, 424242, 555555, 999983, 999999). Worst
+/// observed lot: playable 993 per mille (mean 997, sd 2), distinct complete
+/// routes 292 per mille of the playable missions (mean 299, sd 3), most
+/// shared route 11 per mille (mean 7, sd 1), key detour 550 per mille
+/// (mean 582, sd 15), key-door distance p50 3 cells (sd 0), ticks max 1788
+/// (mean 1112, sd 215). Each limit keeps a written margin from that worst
+/// lot: playable 950 (43 under), distinct routes 200 (92 under), most
+/// shared route 40 (29 over), key detour 400 (150 under), key-door p50 2
+/// (1 under), ticks max 4000 (2212 over, half the per-play cap of 8000).
+/// Checks are judged from 100 seeds (300 plays): below that a lot is too
+/// small for the limits to mean anything. The ratio of measured ticks to
+/// the ideal ticks is reported but not gated: its max grows with the lot
+/// size (1123 to 3136 over the lots) because short missions pay a fixed
+/// replanning overhead, so a max over thousands of plays is not a stable
+/// limit. Refusals over the 20 lots: no_lock only, 204 plays of 60000.
+const MISSION_MIN_PLAYABLE_PERMILLE: u64 = 950u64
+const MISSION_JUDGED_FROM: u64 = 100u64
+const MISSION_MIN_ROUTES_PERMILLE: u64 = 200u64
+const MISSION_MAX_ROUTE_SHARE_PERMILLE: u64 = 40u64
+const MISSION_MIN_KEY_DETOUR_PERMILLE: u64 = 400u64
+const MISSION_MIN_KEY_DOOR_P50: u64 = 2u64
+const MISSION_MAX_TICKS: u64 = 4000u64
+/// The JSON quote character, to keep escaped quotes out of the builders.
+const MS_Q: str = "\""
+
+/// Why a mission play stopped.
+@derive(Copy)
+enum MsOutcome {
+    Accepted
+    NoPath
+    Stuck
+    Missed
+    Timeout
+    TimeUp
+    Diverged
+}
+
+fn pf_ms_outcome_name(o: MsOutcome) -> str {
+    match o {
+        .Accepted => "accepted",
+        .NoPath => "no_path",
+        .Stuck => "stuck",
+        .Missed => "missed",
+        .Timeout => "timeout",
+        .TimeUp => "time_up",
+        .Diverged => "diverged",
+    }
+}
+
+/// The replay state of a mission play: everything the step reads. The boxes
+/// are the closed-door boxes; the step skips the door panel once the door is
+/// open, which is exactly the open-door box list.
+struct MsState {
+    x: f32
+    z: f32
+    key_taken: bool
+    door_open: bool
+    goal: bool
+    failed: bool
+    ticks: u64
+    boxes: Vec<sang.env.procgen.WorldBox>
+    layout: sang.env.procgen.MissionLayout
+    min_x: f32
+    min_z: f32
+    cell: f32
+}
+
+/// The cell of a world position on the district grid, MISSION_NONE outside.
+fn pf_ms_cell(min_x: f32, min_z: f32, cell: f32, x: f32, z: f32) -> u64 {
+    let col = std.f32.floor((x - min_x) / cell).to_i64()
+    let row = std.f32.floor((z - min_z) / cell).to_i64()
+    if col < 0i64 || row < 0i64 || col >= 9i64 || row >= 9i64 { return sang.env.procgen.MISSION_NONE }
+    (row * 9i64 + col).to_u64()
+}
+
+/// The center of a cell, in world metres.
+fn pf_ms_cell_center(d: sang.env.procgen.WorldDistrict, c: u64) -> math.Vec3 {
+    sang.env.procgen.proc_grid_center(d.grid, (c % 9u64).to_i64(), (c / 9u64).to_i64())
+}
+
+/// The initial replay state: the bot on the start cell, no key, door closed.
+fn pf_ms_initial(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout) -> MsState {
+    let c = sang.env.procgen.proc_grid_center(d.grid, 0i64, 4i64)
+    MsState {
+        x: c.x,
+        z: c.z,
+        key_taken: false,
+        door_open: false,
+        goal: false,
+        failed: false,
+        ticks: 0u64,
+        boxes: sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new()),
+        layout: m.clone(),
+        min_x: d.grid.min_x,
+        min_z: d.grid.min_z,
+        cell: d.grid.cell,
+    }
+}
+
+/// One tick of the mission game: apply the input word against the collision
+/// world of the current state (without the door panel once the door is open),
+/// then advance the mission state from the new cell. Shared by the recording
+/// and the replay, so the same words give the same bits.
+fn pf_ms_step(move s: MsState, move word: u32) -> MsState {
+    let st = s
+    let world = sang.collision.collision_world_new_bounds(st.cell, st.min_x, st.min_z, 9u64, 9u64)
+    for b in st.boxes {
+        if st.door_open && b.kind == sang.env.procgen.MISSION_BOX_DOOR { continue }
+        let _ = sang.collision.add_box(mut world, sang.collision.collision_aabb(b.x0, b.z0, b.x1, b.z1))
+    }
+    let (nx, nz) = sang.proofs.walk_apply_input(world, st.x, st.z, word, MISSION_SPEED, RADIUS)
+    let cell = pf_ms_cell(st.min_x, st.min_z, st.cell, nx, nz)
+    let touched = sang.env.procgen.mission_adjacent(cell, st.layout.door)
+    let mst = sang.env.procgen.mission_state_step(sang.env.procgen.MissionState { key_taken: st.key_taken, door_open: st.door_open, goal_reached: st.goal, failed: st.failed, ticks: st.ticks }, st.layout, cell, touched)
+    st.x = nx
+    st.z = nz
+    st.key_taken = mst.key_taken
+    st.door_open = mst.door_open
+    st.goal = mst.goal_reached
+    st.failed = mst.failed
+    st.ticks = mst.ticks
+    st
+}
+
+/// The fingerprint of a replay state: the dynamic fields only (the boxes and
+/// the layout are constant for a play).
+fn pf_ms_hash(s: MsState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_f32(mut h, s.x)
+    sang.proofs.proof_hash_f32(mut h, s.z)
+    sang.proofs.proof_hash_bool(mut h, s.key_taken)
+    sang.proofs.proof_hash_bool(mut h, s.door_open)
+    sang.proofs.proof_hash_bool(mut h, s.goal)
+    sang.proofs.proof_hash_bool(mut h, s.failed)
+    sang.proofs.proof_hash_u64(mut h, s.ticks)
+    sang.proofs.proof_hasher_value(h)
+}
+
+fn pf_ms_map(word: u32) -> u32 {
+    word
+}
+
+/// The result of one mission play: the outcome, the ticks, the input log and
+/// the recorded hash chain.
+struct MsRun {
+    outcome: MsOutcome
+    ticks: u64
+    log: sang.proofs.ReplayLog
+    chain: Vec<u64>
+}
+
+/// Plans the bot from (x, z) to the centre of the first door neighbour at
+/// or after index from_k that the given navigation reaches. Returns the
+/// neighbour index planned, or -1 when none is reachable. A neighbour
+/// centre can sit inside a prop box: the navigation then snaps the goal
+/// to another cell and the bot stops there without touching the door, so
+/// the caller tries the next neighbour.
+fn pf_ms_plan_approach(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, mut bot: sang.proofs.WalkBot, nav: sang.nav.grid.NavGrid, x: f32, z: f32, from_k: u64) -> i64 {
+    let k = from_k
+    while k < 4u64 {
+        match sang.env.procgen.world_step(m.door, k) {
+            .Some(n) => {
+                let nc = pf_ms_cell_center(d, n)
+                if sang.proofs.walk_bot_plan(mut bot, nav, x, z, nc.x, nc.z) { return k.to_i64() }
+            },
+            .None => {},
+        }
+        k += 1u64
+    }
+    -1i64
+}
+
+/// Plays one mission with the real traversal bot: plan to the key, take it,
+/// plan to a cell next to the door, open the door by touch, replan through
+/// the open door to the objective. Every tick applies the decided word
+/// through pf_ms_step and records it; when the goal is reached the log is
+/// replayed with sang.proofs.replay_run and the chains must match bit for
+/// bit.
+fn pf_mission_play(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, seed: u64) -> MsRun {
+    let log = sang.proofs.replay_new(seed)
+    let empty: Vec<u64> = []
+    let boxes = sang.env.procgen.mission_boxes(d, m, sang.env.procgen.mission_state_new())
+    let world_closed = sang.collision.collision_world_new_bounds(d.grid.cell, d.grid.min_x, d.grid.min_z, 9u64, 9u64)
+    for b in boxes {
+        let _ = sang.collision.add_box(mut world_closed, sang.collision.collision_aabb(b.x0, b.z0, b.x1, b.z1))
+    }
+    let nav_closed = sang.nav.grid.navgrid_build(world_closed, 1.0f32, d.grid.min_x, d.grid.min_z, 36u64, 36u64, RADIUS)
+    let start_c = sang.env.procgen.proc_grid_center(d.grid, 0i64, 4i64)
+    let key_c = pf_ms_cell_center(d, m.key)
+    let obj_c = pf_ms_cell_center(d, m.objective)
+    let bot = sang.proofs.walk_bot_new(RADIUS)
+    if !sang.proofs.walk_bot_plan(mut bot, nav_closed, start_c.x, start_c.z, key_c.x, key_c.z) {
+        return MsRun { outcome: .NoPath, ticks: 0u64, log: log, chain: empty }
+    }
+    let s = pf_ms_initial(d, m)
+    let phase = 0u64
+    let approach = 0u64
+    let chain: Vec<u64> = []
+    let chain_state = sang.proofs.proof_chain_new(seed)
+    for _ in 0u64..MISSION_TICK_CAP {
+        let step = sang.proofs.walk_bot_step(mut bot, s.x, s.z, MISSION_SPEED)
+        s = pf_ms_step(s, step.input)
+        sang.proofs.replay_push(mut log, step.input)
+        chain.push(sang.proofs.proof_chain_step(mut chain_state, pf_ms_hash(s)))
+        if step.stuck { return MsRun { outcome: .Stuck, ticks: s.ticks, log: log, chain: chain } }
+        if s.failed { return MsRun { outcome: .TimeUp, ticks: s.ticks, log: log, chain: chain } }
+        if s.goal {
+            let (fin, prints) = sang.proofs.replay_run(log, pf_ms_initial(d, m), pf_ms_map, pf_ms_step, pf_ms_hash)
+            let same = prints.len() == chain.len()
+            if same {
+                for i in 0u64..chain.len() {
+                    if prints[i] != chain[i] { same = false }
+                }
+            }
+            if !same || fin.x.to_bits() != s.x.to_bits() || fin.z.to_bits() != s.z.to_bits() {
+                return MsRun { outcome: .Diverged, ticks: s.ticks, log: log, chain: chain }
+            }
+            return MsRun { outcome: .Accepted, ticks: s.ticks, log: log, chain: chain }
+        }
+        if s.door_open && phase < 2u64 {
+            phase = 2u64
+            let world_open = sang.collision.collision_world_new_bounds(d.grid.cell, d.grid.min_x, d.grid.min_z, 9u64, 9u64)
+            for b in s.boxes {
+                if b.kind == sang.env.procgen.MISSION_BOX_DOOR { continue }
+                let _ = sang.collision.add_box(mut world_open, sang.collision.collision_aabb(b.x0, b.z0, b.x1, b.z1))
+            }
+            let nav_open = sang.nav.grid.navgrid_build(world_open, 1.0f32, d.grid.min_x, d.grid.min_z, 36u64, 36u64, RADIUS)
+            if !sang.proofs.walk_bot_plan(mut bot, nav_open, s.x, s.z, obj_c.x, obj_c.z) {
+                return MsRun { outcome: .NoPath, ticks: s.ticks, log: log, chain: chain }
+            }
+        } else if s.key_taken && phase == 0u64 {
+            phase = 1u64
+            let k = pf_ms_plan_approach(d, m, mut bot, nav_closed, s.x, s.z, 0u64)
+            if k < 0i64 { return MsRun { outcome: .NoPath, ticks: s.ticks, log: log, chain: chain } }
+            approach = k.to_u64() + 1u64
+        }
+        if step.done && phase == 0u64 && !s.key_taken {
+            return MsRun { outcome: .NoPath, ticks: s.ticks, log: log, chain: chain }
+        }
+        if step.done && phase == 1u64 && !s.door_open {
+            let k = pf_ms_plan_approach(d, m, mut bot, nav_closed, s.x, s.z, approach)
+            if k < 0i64 { return MsRun { outcome: .NoPath, ticks: s.ticks, log: log, chain: chain } }
+            approach = k.to_u64() + 1u64
+        }
+        if step.done && phase == 2u64 {
+            return MsRun { outcome: .Missed, ticks: s.ticks, log: log, chain: chain }
+        }
+    }
+    MsRun { outcome: .Timeout, ticks: s.ticks, log: log, chain: chain }
+}
+
+/// The metrics of one seed and one variant.
+struct MsOne {
+    generated: bool
+    playable: bool
+    refusal: str
+    ticks: u64
+    ideal: u64
+    key_door: u64
+    key_detour: bool
+    route_hash: u64
+}
+
+/// The Manhattan distance of two cells, in steps.
+fn pf_ms_manhattan(a: u64, b: u64) -> u64 {
+    let ac = a % 9u64
+    let ar = a / 9u64
+    let bc = b % 9u64
+    let br = b / 9u64
+    let dc = if ac > bc { ac - bc } else { bc - ac }
+    let dr = if ar > br { ar - br } else { br - ar }
+    dc + dr
+}
+
+/// The fingerprint of a complete route cell sequence.
+fn pf_ms_route_hash(route: Vec<u64>) -> u64 {
+    let h = 0u64
+    for c in route {
+        h = sang.core.base.proc_hash4(h, c, 0u64, 0u64)
+    }
+    h
+}
+
+/// Generates, plays, verifies and replays one mission of one variant
+/// (0 infiltration, 1 infiltration without jump, 2 chase) and returns its
+/// metrics or its typed refusal.
+fn pf_ms_one(d: sang.env.procgen.WorldDistrict, seed: u64, v: u64) -> MsOne {
+    let kind: sang.env.procgen.MissionKind = if v == 2u64 { .Chase } else { .Infiltration }
+    let no_jump = v == 1u64
+    let gen = sang.env.procgen.mission_generate(d, seed, kind, no_jump)
+    match gen.layout {
+        .None => MsOne { generated: false, playable: false, refusal: sang.env.procgen.mission_refusal_name(gen.reason), ticks: 0u64, ideal: 0u64, key_door: 0u64, key_detour: false, route_hash: 0u64 },
+        .Some(m0) => {
+            let run0 = pf_mission_play(d, m0, seed)
+            let out0 = pf_ms_outcome_name(run0.outcome)
+            if out0 != "accepted" {
+                return MsOne { generated: true, playable: false, refusal: out0, ticks: run0.ticks, ideal: 0u64, key_door: 0u64, key_detour: false, route_hash: 0u64 }
+            }
+            let t0 = run0.ticks
+            let m = m0.clone()
+            if v == 2u64 { m = sang.env.procgen.mission_with_time_limit(d, m0, t0) }
+            let fname = sang.env.procgen.mission_fault_name(sang.env.procgen.mission_verify(d, m))
+            if fname != "valid" {
+                return MsOne { generated: true, playable: false, refusal: fname, ticks: t0, ideal: 0u64, key_door: 0u64, key_detour: false, route_hash: 0u64 }
+            }
+            let run = run0
+            if v == 2u64 { run = pf_mission_play(d, m, seed) }
+            let outn = pf_ms_outcome_name(run.outcome)
+            if outn != "accepted" {
+                return MsOne { generated: true, playable: false, refusal: outn, ticks: run.ticks, ideal: 0u64, key_door: 0u64, key_detour: false, route_hash: 0u64 }
+            }
+            if v == 2u64 && run.ticks != t0 {
+                return MsOne { generated: true, playable: false, refusal: "nondeterministic", ticks: run.ticks, ideal: 0u64, key_door: 0u64, key_detour: false, route_hash: 0u64 }
+            }
+            if v == 2u64 && run.ticks > m.time_limit {
+                return MsOne { generated: true, playable: false, refusal: "time_tight", ticks: run.ticks, ideal: 0u64, key_door: 0u64, key_detour: false, route_hash: 0u64 }
+            }
+            let route = sang.env.procgen.mission_complete_route(d, m)
+            let direct = sang.env.procgen.world_route(d.grid, m.start, m.objective)
+            MsOne {
+                generated: true,
+                playable: true,
+                refusal: "",
+                ticks: run.ticks,
+                ideal: sang.env.procgen.mission_ideal_ticks(d, m),
+                key_door: pf_ms_manhattan(m.key, m.door),
+                key_detour: !direct.contains(m.key),
+                route_hash: pf_ms_route_hash(route),
+            }
+        },
+    }
+}
+
+/// The accumulated report of one variant.
+struct MsVariantReport {
+    name: str
+    proposed: u64
+    playable: u64
+    refusals: Vec<str>
+    routes: Vec<u64>
+    key_doors: Vec<u64>
+    key_detour: u64
+    ticks_max: u64
+    ratio_max: u64
+}
+
+fn pf_ms_acc_new(name: str) -> MsVariantReport {
+    MsVariantReport { name: name.clone(), proposed: 0u64, playable: 0u64, refusals: [], routes: [], key_doors: [], key_detour: 0u64, ticks_max: 0u64, ratio_max: 0u64 }
+}
+
+fn pf_ms_acc_add(move a: MsVariantReport, one: MsOne) -> MsVariantReport {
+    a.proposed += 1u64
+    if one.playable {
+        a.playable += 1u64
+        a.routes.push(one.route_hash)
+        a.key_doors.push(one.key_door)
+        if one.key_detour { a.key_detour += 1u64 }
+        if one.ticks > a.ticks_max { a.ticks_max = one.ticks }
+        if one.ideal > 0u64 {
+            let ratio = one.ticks * 1000u64 / one.ideal
+            if ratio > a.ratio_max { a.ratio_max = ratio }
+        }
+    } else {
+        a.refusals.push(one.refusal.clone())
+    }
+    a
+}
+
+/// The report of a batch of seeds over the three variants.
+struct MsReport {
+    first: u64
+    count: u64
+    variants: Vec<MsVariantReport>
+    routes_distinct: u64
+    routes_max: u64
+    key_detour: u64
+    key_door_p50: u64
+    ticks_max: u64
+    ratio_max: u64
+    playable: u64
+    proposed: u64
+    checks: Vec<DistrictCheck>
+    gate_ok: bool
+}
+
+fn pf_missions_run(first: u64, count: u64) -> MsReport {
+    let names = ["infiltration", "infiltration_no_jump", "chase"]
+    let variants: Vec<MsVariantReport> = []
+    let routes_all: Vec<u64> = []
+    let key_doors_all: Vec<u64> = []
+    let key_detour_total = 0u64
+    let playable_total = 0u64
+    let proposed_total = 0u64
+    let ticks_max = 0u64
+    let ratio_max = 0u64
+    for v in 0u64..3u64 {
+        let acc = pf_ms_acc_new(names[v])
+        for k in 0u64..count {
+            let seed = first + k
+            let d = sang.env.procgen.world_district(seed, 0i64, 0i64, 0u64)
+            let one = pf_ms_one(d, seed, v)
+            acc = pf_ms_acc_add(move acc, one)
+        }
+        for h in acc.routes { routes_all.push(h) }
+        for kd in acc.key_doors { key_doors_all.push(kd) }
+        key_detour_total = key_detour_total + acc.key_detour
+        playable_total = playable_total + acc.playable
+        proposed_total = proposed_total + acc.proposed
+        if acc.ticks_max > ticks_max { ticks_max = acc.ticks_max }
+        if acc.ratio_max > ratio_max { ratio_max = acc.ratio_max }
+        variants.push(acc)
+    }
+    let routes_distinct = pf_distinct(routes_all)
+    let routes_max = pf_max_count(routes_all)
+    let key_hist = Vec.filled(82u64, 0u64)
+    for kd in key_doors_all {
+        key_hist[kd] = key_hist[kd] + 1u64
+    }
+    let key_door_p50 = pf_percentile(key_hist, playable_total, 50u64)
+    let judged = count >= MISSION_JUDGED_FROM
+    let checks: Vec<DistrictCheck> = []
+    checks.push(pf_check("playable_permille", playable_total * 1000u64 / (count * 3u64), MISSION_MIN_PLAYABLE_PERMILLE, false, judged))
+    checks.push(pf_check("routes_distinct_permille", if playable_total > 0u64 { routes_distinct * 1000u64 / playable_total } else { 0u64 }, MISSION_MIN_ROUTES_PERMILLE, false, judged && playable_total > 0u64))
+    checks.push(pf_check("routes_max_permille", if playable_total > 0u64 { routes_max * 1000u64 / playable_total } else { 0u64 }, MISSION_MAX_ROUTE_SHARE_PERMILLE, true, judged && playable_total > 0u64))
+    checks.push(pf_check("key_detour_permille", if playable_total > 0u64 { key_detour_total * 1000u64 / playable_total } else { 0u64 }, MISSION_MIN_KEY_DETOUR_PERMILLE, false, judged && playable_total > 0u64))
+    checks.push(pf_check("key_door_p50", key_door_p50, MISSION_MIN_KEY_DOOR_P50, false, judged && playable_total > 0u64))
+    checks.push(pf_check("ticks_max", ticks_max, MISSION_MAX_TICKS, true, judged))
+    let gate_ok = true
+    for c in checks {
+        if !c.pass { gate_ok = false }
+    }
+    MsReport { first: first, count: count, variants: variants, routes_distinct: routes_distinct, routes_max: routes_max, key_detour: key_detour_total, key_door_p50: key_door_p50, ticks_max: ticks_max, ratio_max: ratio_max, playable: playable_total, proposed: proposed_total, checks: checks, gate_ok: gate_ok }
+}
+
+/// A JSON object of name counts.
+fn pf_ms_counts(names: [str]) -> str {
+    let q = MS_Q
+    let out = "{"
+    let first = true
+    let i = 0u64
+    while i < names.len() {
+        let n = names[i]
+        let seen = false
+        for j in 0u64..i {
+            if names[j] == n { seen = true }
+        }
+        if !seen {
+            let c = 0u64
+            for j in 0u64..names.len() {
+                if names[j] == n { c += 1u64 }
+            }
+            if !first { out.push(",") }
+            first = false
+            out.push("${q}${n}${q}:${c}")
+        }
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// The stable JSON report of a mission batch.
+fn pf_ms_json(r: MsReport) -> str {
+    let q = MS_Q
+    let gate_str = if r.gate_ok { "true" } else { "false" }
+    let out = "{"
+    out.push("${q}first${q}:${r.first},${q}count${q}:${r.count},${q}playable${q}:${r.playable},${q}proposed${q}:${r.proposed},${q}routes_distinct${q}:${r.routes_distinct},${q}routes_max${q}:${r.routes_max},${q}key_detour${q}:${r.key_detour},${q}key_door_p50${q}:${r.key_door_p50},${q}ticks_max${q}:${r.ticks_max},${q}ratio_max${q}:${r.ratio_max},${q}gate_ok${q}:${gate_str},${q}variants${q}:{")
+    for i in 0u64..r.variants.len() {
+        if i > 0u64 { out.push(",") }
+        let vname = r.variants[i].name
+        let vproposed = r.variants[i].proposed
+        let vplayable = r.variants[i].playable
+        let vref = pf_ms_counts(r.variants[i].refusals.slice(0u64, r.variants[i].refusals.len()))
+        out.push("${q}${vname}${q}:{${q}proposed${q}:${vproposed},${q}playable${q}:${vplayable},${q}refusals${q}:${vref}}")
+    }
+    out.push("},${q}checks${q}:{")
+    for i in 0u64..r.checks.len() {
+        if i > 0u64 { out.push(",") }
+        let cname = r.checks[i].name
+        let cvalue = r.checks[i].value
+        let climit = r.checks[i].limit
+        let cpass = if r.checks[i].pass { "true" } else { "false" }
+        out.push("${q}${cname}${q}:{${q}value${q}:${cvalue},${q}limit${q}:${climit},${q}pass${q}:${cpass}}")
+    }
+    out.push("}}")
+    out
+}
+
+/// The `proofs --missions` command.
+fn pf_missions_cmd(rest: [str]) -> u8 needs { std.sys.Stdio } {
+    let usage = "usage: proofs --missions <count> [--seed <first>]\n"
+    if rest.len() != 1u64 && !(rest.len() == 3u64 && rest[1u64] == "--seed") {
+        pf_out(usage)
+        return 2u8
+    }
+    let count = try { std.num.parse_u64(rest[0u64])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            pf_out(usage)
+            return 2u8
+        },
+    }
+    let first = 0u64
+    if rest.len() == 3u64 {
+        first = try { std.num.parse_u64(rest[2u64])? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                pf_out(usage)
+                return 2u8
+            },
+        }
+    }
+    if count == 0u64 {
+        pf_out(usage)
+        return 2u8
+    }
+    if !pf_seed_range_fits(first, count) {
+        pf_out("usage: the seed range goes past 18446744073709551615\n")
+        return 2u8
+    }
+    let report = pf_missions_run(first, count)
+    pf_out(pf_ms_json(report))
+    if report.gate_ok { return 0u8 }
+    return 4u8
+}
