@@ -217,6 +217,9 @@ CPU-only demo built on the delivered `assets/models/cyborg-rig.glb`:
 - `physics-demo bench [reps]` times each pipeline phase over 100 characters
   in release after a warm-up, in two worlds: engaged (500 solids with a wall
   in contact) and open (one ground slab, no contact).
+- `physics-demo door` runs a headless hinged door (`sang_physics`): a
+  motor opens it at 1 rad/s, the 1.2 rad upper limit stops it, and it prints
+  the angle each second. No window, no GPU.
 - `physics-demo debris [reps]` times one fixed step of the debris reserve
   (128 bodies) in two phases, awake (falling) then asleep, and prints both
   per-step costs and the settle time.

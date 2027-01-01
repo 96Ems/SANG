@@ -286,7 +286,7 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: no joints yet, and convex shapes against triangle meshes
+Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
 have no contact handler — the step fails with an explicit `UnsupportedPair`
 error instead of tunneling silently. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
@@ -935,7 +935,7 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): no joints yet, and convex shapes do not
+  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
   collide against triangle meshes (explicit `UnsupportedPair` error).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at
