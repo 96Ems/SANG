@@ -74,7 +74,9 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
   an independent verifier that refuses a useless or lock-bypassing shortcut, a
   chase time limit computed from the measured route, and a no-jump variant that
   carries no shortcut; `proofs --missions N` plays every proposed mission
-  with the real bot and replays it bit for bit. Mission geometry is batched from
+  with the walk bot and replays it bit for bit; `proofs --controller N` plays every
+  seed with the real capsule controller (sang.move.controller), bit for bit too.
+  Mission geometry is batched from
   the same boxes (`mission_geometry`, `mission_markers` in
   `sang.env.procgen_geometry`), with distinct colours for door, barriers and shortcut.
 - **Procedural terrain** (package `sang.env.procgen`,
