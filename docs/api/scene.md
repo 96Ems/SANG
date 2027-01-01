@@ -130,12 +130,16 @@ Functions:
 - `SceneRuntimePlan { ambient, world, models, cameras, instances, lights,
   halos, markers, colliders, waters, basins, materials, ground, shapes }`.
 - `SceneModelResource { alias, path, resource_id }`,
-  `SceneLoadedModels { aliases, paths, model_ids, tex_ids }`.
+  `SceneLoadedModels { aliases, paths, model_ids, tex_ids, fingerprint }`,
+  `SceneStaticPrepared { fingerprint, model_ids, matrices, tints }`.
 - `scene_plan(scene)` — resolve groups, prefab instances (with named
   overrides) and `row` rules into world-space plans.
 - `scene_resolve_path(base_dir, rel)` and `scene_models_files(scene,
   base_dir)` — relative model paths.
 - `scene_loaded_model_id(loaded, alias)` — GPU model id for a loaded alias.
+- `scene_loaded_fingerprint(model_ids)` — FNV-1a content fingerprint of the GPU
+  model ids; changes when a set is freed and reloaded, so a stale
+  `SceneStaticPrepared` is refused at submission.
 - Plan resolution and paths stay pure in this package; conversions, model
   loading and submission live in `sang.scene.render` below.
 
@@ -147,8 +151,13 @@ Functions:
   `scene_camera_perspective(cam)` -> `Camera`.
 - Synchronous model loading: `scene_load_models_sync(scene, base_dir)` loads
   and materializes through `sang.render.resource_load_sync`;
-  `scene_loaded_models_free(loaded)` frees models and textures;
-  `scene_submit_static(plan, loaded)` submits every planned static instance.
+  `scene_loaded_models_free(loaded)` frees models and textures.
+- Static decor submission is prepared once at load: `scene_prepare_static(plan,
+  loaded)` resolves every instance model alias to its GPU id, precomputes the
+  model matrices and stores the tints in a `SceneStaticPrepared`;
+  `scene_submit_static(prepared, loaded)` submits without per-frame search or
+  matrix recalculation and returns false when the prepared fingerprint does not
+  match the loaded models (stale preparation after a reload).
 - Registry-backed helpers live here since V1.9: `scene_models_request(scene,
   base_dir, mut registry, request_channel)` (through
   `sang.core.resources.resource_request`) and `scene_models_gpu_id(registry,

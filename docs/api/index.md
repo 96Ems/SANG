@@ -65,7 +65,7 @@ dependencies, capabilities and test counts.
 
 ## Examples
 
-The 18 example packages in `examples/` double as headless proof boards and
+The 19 example packages in `examples/` double as headless proof boards and
 benchmarks; `examples/README.md` lists commands and expected reports.
 
 | Example package | Folder | Focus |
@@ -73,6 +73,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 | `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock and isometric projection |
 | `crowd` | `examples/crowd/` | Staged battle scene on the full GPU path and benchmark matrix |
 | `street` | `examples/street/` | Night street scene, asynchronous loading, materials, lights, fog, rain, culling and cinematic `cine.scene` |
+| `static_dense` | `examples/static_dense/` | Dense static-decor capture and benchmark: 2000 instances of nine existing models, prepared submission path |
 | `scale` | `examples/scale/` | Instance and character scaling with frame timings |
 | `normal_map` | `examples/normal_map/` | Armoured-door normal-map bake and capture board |
 | `puddle_normal` | `examples/puddle_normal/` | Wet ground with normal map: coherent puddle mask over perturbed shading |
