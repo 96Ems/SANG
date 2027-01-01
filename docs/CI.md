@@ -7,7 +7,7 @@ Workflow: [.github/workflows/contracts.yml](../.github/workflows/contracts.yml).
 | coverage | Linux | Every workspace member is declared in scripts/ci-packages.tsv, and the vendor/ui classification has no ambiguous file. |
 | contracts | Linux, Windows | blood check, lint of the contract packages, the gate test plan, CLI and MCP build, and the MCP first-run/output contract. The gate includes collision-bench and prints the pinned 10 000-step physics checksum. |
 | portable-tests | Linux, Windows | scripts/ci_tests.py run portable: the other portable packages, with per-package listed/executed/passed counts. Linux includes the MCP symlink tests; Windows skips them. |
-| ui-tests | Linux, Windows | scripts/ci_tests.py run ui: only vendor/ui files that need no real window, GPU or platform shell. Every exclusion prints its source reason. |
+| ui-tests | Linux, Windows | scripts/ci_tests.py run ui: only vendor/ui files that need no real window, GPU or platform shell. Every exclusion prints its source reason. Two recorded upstream fingerprint failures are executed and reported, never counted as passed; any other failure or a stale entry fails the job. |
 | software-render | Linux (lavapipe), Windows (WARP) | A Street headless preflight requires an adapter, then scripts/ci_tests.py run software runs editor, sang.host_tests and Street tests. Street is rendered twice at 1280x720 and scripts/software_render_check.py checks size, content and repeatability. |
 
 Not in this workflow: GPU captures on published hardware, bench-tagged timing thresholds, the Windows symlink tests and their fixture (windows.yml, manual or on the windows branch), and packaging. The windows.yml viewer build is not a pull-request job.
@@ -23,10 +23,23 @@ scripts/ci-packages.tsv is the only package test plan. Workflow steps call scrip
 - host: tests need a display host; a reason is required.
 - bench: a benchmark or timing-only test; a reason is required.
 
-The checker fails when a member is missing, listed twice or unknown, when a test/partial member has no job or test file, when a check member has tests, or when an excluded member has no reason. For each batch, ci_tests.py lists and runs the same targets, attributes Blood JSON choices to members by path, and fails on a missing choice, zero listed or executed test, cached verdict, skip, refusal, omission or non-zero exit. It prints listed/executed/passed for every package; a green global total is not a substitute for these checks.
+The checker fails when a member is missing, listed twice or unknown, when a test/partial member has no job or test file, when a check member has tests, or when an excluded member has no reason. For each batch, ci_tests.py lists and runs the same targets, attributes Blood JSON choices to members by path, and fails on a missing choice, zero listed or executed test, cached verdict, skip, refusal, omission or non-zero exit, except for the exact entries in scripts/ci-known-failures.tsv. Known failures remain executed but never passed; a known test that passes, disappears or fails differently fails the job. The runner prints listed/executed/passed for every package; a green global total is not a substitute for these checks.
 
 When a PR adds a workspace member, as #36 and #41 do, add its member/status/job/reason line to scripts/ci-packages.tsv in the same PR; coverage fails otherwise.
 For a tested member, choose test and a job (gate, portable, ui or software), or partial with a reason; do not add its namespace to contracts.yml because ci_tests.py derives the targets from the TSV.
+
+## Known upstream fingerprint failures
+
+scripts/ci-known-failures.tsv is the only known-failure list. Its entries are:
+
+| File | Exact test | Source assertion | Reason |
+|---|---|---|---|
+| `vendor/ui/spring_tests.blood` | `ui.spring_tests.spring poses are pinned and allocate nothing` | `pose_hash(1800) == 11_764_270_539_694_249_928` (line 205) | fingerprint recorded with Blood 0.0.23; differs since 0.0.25 |
+| `vendor/ui/spring_tests.blood` | `ui.spring_tests.spring token curves are pinned` | `token_curves_hash() == 17_207_085_910_070_258_500` (line 288) | fingerprint recorded with Blood 0.0.23; differs since 0.0.25 |
+
+The whole `spring_tests.blood` file runs. An entry is accepted only when the file, exact test name, source line, complete source assertion and Blood failure detail all match, including the expected fingerprint. Every other test must pass, and any other failure is fatal. A known test that passes, disappears, moves or fails differently makes the job fail so the entry must be removed or deliberately corrected. Known failures count as executed, never as passed, and the log prints `2 known failures (not counted as passed)`.
+
+A bounded 1,800-pose probe found rounding-scale changes between Blood 0.0.23 and 0.0.25 (first at pose 56, 2 ULP; worst absolute delta 4.77e-7; 109 ULP near zero represented only 2.54e-8), consistent with the f32 math notes in Blood 0.0.24, but the exact cause of both hash changes was not isolated. Floating-point fingerprints and replay bits are comparable only at the same compiler version.
 
 ## Timing and software-driver limits
 
@@ -44,7 +57,7 @@ The table is generated by python3 scripts/check_ci_packages.py --markdown.
 |---|---|---|---:|---|---|
 | `sang/proofs` | `sang.proofs` | test | 3 | gate | - |
 | `sang/platform/input` | `sang.platform.input` | test | 1 | portable | - |
-| `sang/host_tests` | `sang.host_tests` | test | 29 | software | - |
+| `sang/host_tests` | `sang.host_tests` | test | 35 | software | - |
 | `sang/core/resources` | `sang.core.resources` | check | 0 | no | - |
 | `sang/tools/profiler_gpu` | `sang.tools.profiler_gpu` | gpu | 1 | no | GPU timestamp measurements; without a GPU the test measures nothing. |
 | `sang/tools/bench_stats` | `sang.tools.bench_stats` | test | 1 | gate | - |
@@ -75,7 +88,7 @@ The table is generated by python3 scripts/check_ci_packages.py --markdown.
 | `sang/platform/audio` | `sang.platform.audio` | test | 6 | portable | - |
 | `sang/platform/gpu` | `sang.platform.gpu` | check | 0 | no | - |
 | `sang/platform/window` | `sang.platform.window` | check | 0 | no | - |
-| `sang/render` | `sang.render` | test | 8 | portable | - |
+| `sang/render` | `sang.render` | test | 9 | portable | - |
 | `sang/scene` | `sang.scene` | test | 1 | portable | - |
 | `sang/scene/check` | `sang.scene.check` | test | 1 | gate | - |
 | `sang/scene/cine` | `sang.scene.cine` | check | 0 | no | - |
@@ -83,7 +96,7 @@ The table is generated by python3 scripts/check_ci_packages.py --markdown.
 | `sang/scene/ops` | `sang.scene.ops` | test | 1 | gate | - |
 | `sang/scene/render` | `sang.scene.render` | gpu | 1 | no | Scene rendering on the GPU (gpu_attach); excluded from portable CI. |
 | `sang/scene/runtime` | `sang.scene.runtime` | test | 1 | portable | - |
-| `sang_physics` | `sang_physics` | test | 17 | gate | - |
+| `sang_physics` | `sang_physics` | test | 18 | gate | - |
 | `sang_physics/queries` | `sang_physics.queries` | test | 2 | gate | - |
 | `viewer` | `sang_viewer` | check | 0 | no | - |
 | `cli` | `sang_cli` | test | 2 | portable | - |

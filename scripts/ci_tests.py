@@ -9,8 +9,10 @@ scripts/ci-packages.tsv is the only package plan. Workflow jobs call:
 For every batch, Blood lists the exact targets and then runs those same targets.
 The JSON choices are attributed to workspace members by path. A member with no
 listed test, a missing choice, a cached or zero-run observation, a skip, a refusal,
-or a non-zero Blood exit fails the job. Per-package listed/executed/passed counts
-are printed for the CI record.
+or a non-zero Blood exit fails the job, except for the exact known failures in
+scripts/ci-known-failures.tsv. Known failures are not counted as passed; a known
+test that passes or disappears fails the job. Per-package listed/executed/passed
+counts are printed for the CI record.
 
 The gate skips only the bench tag: collision-bench stays in contracts. Other
 plans skip bench and collision-bench. Windows also skips symlink tests, which
@@ -32,6 +34,7 @@ import check_ci_packages as cp  # noqa: E402
 
 BLOOD = os.environ.get("BLOOD", "blood")
 MAX_ARGS_CHARS = 20000  # Stay below the Windows command-line limit.
+KNOWN_FAILURES = ROOT / "scripts" / "ci-known-failures.tsv"
 
 # These files were inspected and run without a real WindowHost, GPU or platform
 # shell. The first 13 are the reviewer list; the other 9 were also run locally:
@@ -199,6 +202,63 @@ def choice_key(choice):
     return choice.get("path", ""), choice.get("name", "")
 
 
+def load_known_failures(members):
+    """Read and validate the strict upstream fingerprint failure list."""
+    try:
+        lines = KNOWN_FAILURES.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raise SystemExit("ci_tests: cannot read scripts/ci-known-failures.tsv")
+    entries = {}
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("	")
+        if len(parts) != 5:
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: expected path<TAB>test<TAB>line<TAB>assertion<TAB>reason")
+        path, name, line_text, assertion, reason = parts
+        key = (path, name)
+        if key in entries:
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: duplicate known failure: {name}")
+        if owner(path, members) is None:
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: unknown package path: {path}")
+        try:
+            source_line_number = int(line_text)
+        except ValueError:
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: invalid source line: {line_text}")
+        match = re.fullmatch(r"(.+hash.*) == ([0-9][0-9_]*)", assertion)
+        if source_line_number <= 0 or not match or not reason.strip():
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: invalid fingerprint entry")
+        try:
+            source_line = (ROOT / path).read_text(encoding="utf-8").splitlines()[source_line_number - 1].strip()
+        except (OSError, IndexError):
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: source line not found: {path}:{line_text}")
+        if source_line != f"assert {assertion}":
+            raise SystemExit(f"ci_tests: {KNOWN_FAILURES.name}:{number}: assertion moved or changed: {path}:{line_text}")
+        entries[key] = {
+            "path": path,
+            "name": name,
+            "line": source_line_number,
+            "expected": int(match.group(2).replace("_", "")),
+            "reason": reason,
+        }
+    return entries
+
+
+def known_failure_match(entry, choice):
+    """Accept only the recorded fingerprint assertion and expected value."""
+    observation = choice.get("observation") or {}
+    if observation.get("stop") != "Failed":
+        return False
+    detail = observation.get("detail") or observation.get("stderr") or ""
+    pattern = (
+        r"^blood failure: assert failed in [^:\n]+:" + re.escape(entry["name"])
+        + r" \(" + re.escape(entry["path"]) + r":" + str(entry["line"])
+        + r"\)\n([0-9]+) != " + str(entry["expected"]) + r"\n?$"
+    )
+    match = re.match(pattern, detail)
+    return match is not None and int(match.group(1)) != entry["expected"]
+
+
 def batches(items):
     """Batch (member, target) pairs without exceeding the OS command line."""
     result, current, size = [], [], 0
@@ -230,7 +290,7 @@ def emit_observation(report, force):
                     sys.stdout.write("\n")
 
 
-def check_batch(job, members, batch, expected, counts, problems, show_output):
+def check_batch(job, members, batch, expected, counts, problems, show_output, known, known_status, matched_known):
     targets = [target for _, target in batch]
     proc, report = run_report(targets, job)
     expected_map = {choice_key(choice): choice for choice in expected}
@@ -241,6 +301,7 @@ def check_batch(job, members, batch, expected, counts, problems, show_output):
             problems.append(f"unplanned test in {job}: {key[0]} :: {key[1]}")
         else:
             actual_map[key] = choice
+    batch_known = set()
     for key, choice in expected_map.items():
         member = owner(key[0], members)
         actual = actual_map.get(key)
@@ -249,29 +310,52 @@ def check_batch(job, members, batch, expected, counts, problems, show_output):
         if actual is None:
             problems.append(f"{member}: listed test was not picked: {key[1]}")
             continue
-        if actual.get("cached") or observation.get("cached"):
+        entry = known.get(key)
+        if entry is not None:
+            known_status[key] = observation.get("stop")
+        cached = actual.get("cached") or observation.get("cached")
+        if cached:
             problems.append(f"{member}: cached verdict is not execution proof: {key[1]}")
         if not isinstance(ran, int) or ran <= 0:
             problems.append(f"{member}: zero tests executed for {key[1]}")
             continue
         counts[member]["executed"] += 1
-        if observation.get("stop") == "Complete":
+        stop = observation.get("stop")
+        if stop == "Complete":
             counts[member]["passed"] += 1
-        elif report.get("ok"):
-            problems.append(f"{member}: test did not complete: {key[1]} (stop={observation.get('stop')})")
-    for field in ("failed", "skipped", "refused", "omitted", "cached"):
+        elif entry is not None and not cached and known_failure_match(entry, actual):
+            if key in matched_known:
+                problems.append(f"{job}: known failure reported twice: {key[1]}")
+            else:
+                matched_known.add(key)
+                batch_known.add(key)
+                counts[member]["known_failed"] += 1
+                print(f"ci_tests: KNOWN FAILURE: {key[1]} <- {entry['reason']}")
+        else:
+            detail = (observation.get("detail") or observation.get("stderr") or "").strip().replace("\n", " | ")
+            problems.append(f"{member}: unexpected test failure: {key[1]} (stop={stop}) {detail[:240]}")
+    known_in_batch = len(batch_known)
+    for field in ("skipped", "refused", "omitted", "cached"):
         if report.get(field, 0):
             problems.append(f"{job}: Blood reported {field}={report[field]}")
-    if proc.returncode != 0:
-        problems.append(f"{job}: Blood exit {proc.returncode}")
-    if not report.get("ok") or report.get("exit_code", proc.returncode) != 0:
-        problems.append(f"{job}: Blood report is not ok")
+    failed = report.get("failed", 0)
+    if failed != known_in_batch:
+        problems.append(f"{job}: Blood reported failed={failed}, expected {known_in_batch} known failures")
+    expected_exit = 1 if known_in_batch else 0
+    if proc.returncode != expected_exit:
+        problems.append(f"{job}: Blood exit {proc.returncode}, expected {expected_exit}")
+    if report.get("exit_code", proc.returncode) != expected_exit:
+        problems.append(f"{job}: Blood report exit {report.get('exit_code')}, expected {expected_exit}")
+    expected_ok = expected_exit == 0
+    if bool(report.get("ok")) != expected_ok:
+        problems.append(f"{job}: Blood report ok={report.get('ok')}, expected {expected_ok}")
     if report.get("picked") != len(report.get("choices", [])):
         problems.append(f"{job}: picked={report.get('picked')} but choices={len(report.get('choices', []))}")
     if report.get("executed") != report.get("picked"):
         problems.append(f"{job}: executed={report.get('executed')} of picked={report.get('picked')}")
-    if report.get("passed") != report.get("executed"):
-        problems.append(f"{job}: passed={report.get('passed')} of executed={report.get('executed')}")
+    executed = report.get("executed", 0)
+    if report.get("passed", 0) != executed - known_in_batch:
+        problems.append(f"{job}: passed={report.get('passed')} of executed={executed} with {known_in_batch} known failures")
     emit_observation(report, show_output or proc.returncode != 0 or bool(problems))
 
 
@@ -304,13 +388,25 @@ def listed_for_batch(job, members, batch, partial, counts, problems):
 
 def run(job, show_output):
     members, rows, selected = plan(job)
-    counts = {member: {"listed": 0, "executed": 0, "passed": 0} for member in selected}
+    known = {
+        key: entry
+        for key, entry in load_known_failures(members).items()
+        if owner(key[0], members) in selected
+    }
+    counts = {member: {"listed": 0, "executed": 0, "passed": 0, "known_failed": 0} for member in selected}
     problems = []
+    listed_known = set()
+    known_status = {}
+    matched_known = set()
     full = [member for member in selected if rows[member][0] == "test"]
     partial = [member for member in selected if rows[member][0] == "partial"]
     for batch in batches([(member, cp.namespace(member)) for member in full]):
         expected = listed_for_batch(job, members, batch, False, counts, problems)
-        check_batch(job, members, batch, expected, counts, problems, show_output)
+        for choice in expected:
+            key = choice_key(choice)
+            if key in known:
+                listed_known.add(key)
+        check_batch(job, members, batch, expected, counts, problems, show_output, known, known_status, matched_known)
     for member in partial:
         if member != "vendor/ui":
             problems.append(f"{member}: no partial-file classifier is defined")
@@ -318,25 +414,49 @@ def run(job, show_output):
         included, _ = ui_files()
         for batch in batches([(member, path) for path in included]):
             expected = listed_for_batch(job, members, batch, True, counts, problems)
-            check_batch(job, members, batch, expected, counts, problems, show_output)
+            for choice in expected:
+                key = choice_key(choice)
+                if key in known:
+                    listed_known.add(key)
+            check_batch(job, members, batch, expected, counts, problems, show_output, known, known_status, matched_known)
+    for key, entry in known.items():
+        label = f"{key[0]} :: {key[1]}"
+        if key not in listed_known:
+            problems.append(f"known failure test disappeared: {label}; remove the entry")
+        elif key not in known_status:
+            problems.append(f"known failure test was not executed: {label}")
+        elif known_status[key] == "Complete":
+            problems.append(f"known failure now passes: {label}; remove the entry")
+        elif key not in matched_known:
+            problems.append(f"known failure assertion changed or did not match: {label}")
     for member in selected:
         count = counts[member]
         if count["executed"] != count["listed"]:
             problems.append(f"{member}: executed {count['executed']} of {count['listed']} listed tests")
-        if count["passed"] != count["executed"]:
-            problems.append(f"{member}: passed {count['passed']} of {count['executed']} executed tests")
+        if count["passed"] + count["known_failed"] != count["executed"]:
+            problems.append(
+                f"{member}: passed {count['passed']} of {count['executed']} executed tests "
+                f"with {count['known_failed']} known failures"
+            )
     print("ci_tests: per package (listed / executed / passed)")
     for member in selected:
         count = counts[member]
         print(f"ci_tests:   {member:32} {cp.namespace(member):28} {count['listed']:5} / {count['executed']:5} / {count['passed']:5}")
     total_listed = sum(count["listed"] for count in counts.values())
     total_executed = sum(count["executed"] for count in counts.values())
+    total_passed = sum(count["passed"] for count in counts.values())
+    total_known = sum(count["known_failed"] for count in counts.values())
+    known_word = "failure" if total_known == 1 else "failures"
+    if total_known:
+        print(f"ci_tests: {total_known} known {known_word} (not counted as passed)")
     if problems:
-        print(f"ci_tests: job {job}: FAILED, {total_executed}/{total_listed} tests executed")
+        suffix = f", {total_known} known {known_word}" if total_known else ""
+        print(f"ci_tests: job {job}: FAILED, {total_executed}/{total_listed} tests executed{suffix}")
         for problem in problems:
             print("ci_tests: ERROR: " + problem, file=sys.stderr)
         return 1
-    print(f"ci_tests: job {job}: ok, {total_executed} tests executed across {len(selected)} packages")
+    suffix = f"; {total_passed} passed, {total_known} known {known_word}" if total_known else ""
+    print(f"ci_tests: job {job}: ok, {total_executed} tests executed across {len(selected)} packages{suffix}")
     return 0
 
 
