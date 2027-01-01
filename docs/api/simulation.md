@@ -339,6 +339,7 @@ pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistric
 pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox>
 pub fn world_distances(g: ProcGrid, from: u64) -> Vec<u64>
 pub fn world_route(g: ProcGrid, from: u64, to: u64) -> Vec<u64>
+pub const WORLD_UNREACHED: u64 = 999u64
 pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport
 pub fn world_has_detour(d: WorldDistrict) -> bool
 pub fn world_is_exit(c: u64) -> bool
@@ -357,7 +358,8 @@ pub fn world_lot_of(c: u64) -> u64
 - **Goal**: a reachable street cell at least half the furthest distance from the start (and
   at least 8 steps); an exit is the goal in about 15 per cent of the seeds.
 - **Route**: the shortest path of open cells from the west exit (36) to the goal,
-  breadth-first with west, east, north, south neighbour order. The gate counts distinct
+  breadth-first with west, east, north, south neighbour order; `world_distances` marks
+  unreachable cells with the `WORLD_UNREACHED` sentinel (999). The gate counts distinct
   routes as distinct cell sequences of that route, not floating positions; two districts
   with the same streets but different goals count as different routes.
 - **Detour** (`world_has_detour`): some cell of the route (not the start's access nor the
@@ -402,13 +404,135 @@ Not built: interior geometry (interiors are described only).
 
 ```text
 pub fn world_geometry(d: sang.env.procgen.WorldDistrict) -> sang.render.ProcBatch
+pub fn mission_geometry(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout, st: sang.env.procgen.MissionState) -> sang.render.ProcBatch
+pub fn mission_markers(d: sang.env.procgen.WorldDistrict, m: sang.env.procgen.MissionLayout) -> sang.render.ProcBatch
 ```
 
 One box per `world_boxes` box, batched by `sang.render.proc_batch`, no GLB. This package
 depends on `sang.render`; `sang.env.procgen` does not. The district gate (examples/proofs)
 cannot check it without depending on `sang.render` too, so the same-boxes invariant is
 tested here: ten triangles per live box, and collision and geometry keep exactly the same
-boxes after a refused non-finite retouch.
+boxes after a refused non-finite retouch. The same package batches the mission
+overlay: `mission_geometry(d, m, st)` emits one box per solid box of
+`mission_boxes(d, m, st)` — door panel, street barriers and jump shortcut in
+their own colours, distinct from each other and from the district — so mission
+geometry and mission collision cannot disagree in any state; when the door
+opens, its panel box leaves both lists and the passage becomes visible and
+free. `mission_markers(d, m)` adds flat key and objective pads that carry no
+collision box.
+
+## Missions — `sang.env.procgen` (`sang/env/procgen/procgen_mission.blood`)
+
+A stateful mission overlay on a district: a key, a locked door and, for an
+infiltration, a jump shortcut, plus barrier cells that close secondary streets
+so the door becomes an obligatory passage. The world itself (streets,
+buildings, props, ids, retouches) is never changed: the overlay only adds
+collision boxes and derives a mission grid from the district grid, so
+retouches keyed by id survive a change of mission. Generation is bounded and
+deterministic, and a layout is checked by an independent search that knows
+nothing of the generator.
+
+```text
+pub fn mission_generate(d: WorldDistrict, seed: u64, kind: MissionKind, no_jump: bool) -> MissionGen
+pub fn mission_verify(d: WorldDistrict, m: MissionLayout) -> MissionFault
+pub fn mission_boxes(d: WorldDistrict, m: MissionLayout, st: MissionState) -> Vec<WorldBox>
+pub fn mission_state_new() -> MissionState
+pub fn mission_state_step(st: MissionState, m: MissionLayout, bot_cell: u64, door_touched: bool) -> MissionState
+pub fn mission_with_time_limit(d: WorldDistrict, m: MissionLayout, measured_ticks: u64) -> MissionLayout
+pub fn mission_ideal_ticks(d: WorldDistrict, m: MissionLayout) -> u64
+pub fn mission_complete_route(d: WorldDistrict, m: MissionLayout) -> Vec<u64>
+pub fn mission_shortcut_gain(d: WorldDistrict, m: MissionLayout) -> u64
+pub fn mission_start_pocket(d: WorldDistrict, m: MissionLayout) -> u64
+pub fn mission_retype(d: WorldDistrict, seed: u64, old: MissionLayout, kind: MissionKind) -> Option<MissionChange>
+pub fn mission_closed(m: MissionLayout, c: u64) -> bool
+pub fn mission_closed_cells(m: MissionLayout) -> Vec<u64>
+pub fn mission_adjacent(a: u64, b: u64) -> bool
+pub fn mission_fault_name(f: MissionFault) -> str
+pub fn mission_refusal_name(r: MissionRefusal) -> str
+```
+
+- **Generation**: every cell of the start-to-goal route is tried as the door,
+  from a hashed offset without repetition. A bounded number of secondary
+  streets (never an exit or its access, never a prop cell, the start, the
+  goal or the door) are closed until the goal is unreachable with the door
+  closed, while with the door open the goal and the four exits stay
+  reachable from the start and the start still reaches a cell next to the
+  door. The key sits on the start side, not on a prop. Among the door
+  candidates the layout with the largest start pocket wins (`mission_start_pocket`,
+  5 cells or more targeted), then one carrying a useful shortcut, then the
+  largest pocket and gain, ties broken by the hashed order. When no door
+  candidate works, the generation returns `MissionGen { layout: .None, reason }`
+  with a typed `MissionRefusal` (`NoGoal`, `RouteTooShort`, `NoLock`, `NoKey`,
+  `SpawnBlocked`, `ObjectiveBlocked`; `NoShortcut` is kept for compatibility
+  but no longer produced: a mission without a useful shortcut is proposed
+  without one).
+- **State**: `mission_state_step` advances with the player cell — standing on
+  the key cell takes the key, touching the door with the key opens it,
+  standing on the objective with the door open wins, and a chase past its
+  `time_limit` fails. The state acts on collisions and navigation through
+  `mission_boxes`: the door panel and the street barriers are solid until the
+  door opens.
+- **Infiltration shortcut**: a low box (`MISSION_SHORTCUT_HEIGHT` = 0.8 m)
+  proposed only when it measurably shortens the complete route (start, key,
+  door, objective): `mission_shortcut_gain` compares the route length with
+  the shortcut closed and open on the mission grid, and generation keeps the
+  best positive gain, ties broken by the hashed order. Candidates are
+  building cells whose open neighbours all sit on the same side of the door
+  (so the shortcut never bypasses the lock) and closed streets, which then
+  carry the low box instead of the high barrier. Without a positive gain
+  there is no shortcut. The height sits between the controller step height
+  (`MISSION_STEP_HEIGHT` = 0.35 m) and its jump apex (`MISSION_JUMP_APEX` =
+  1.05 m): walking blocks, jumping passes — both checked against the real
+  `sang.move.controller` in the proofs tests. A no-jump mission and a chase
+  carry no shortcut, and `mission_verify` refuses one that does
+  (`JumpRequired`), one on the door or an exit (`ShortcutNotBypass`), and one
+  that shortens nothing (`ShortcutUseless`).
+- **Chase**: no shortcut; `mission_with_time_limit` sets the limit from the
+  bot-measured ticks of the complete route with the documented margin
+  (`MISSION_TIME_MARGIN_PERMILLE` = 1500 per mille), floored at the ideal
+  ticks of the route: the bot's own measure with its margin always makes
+  the limit, and so does a player walking the complete route at full
+  speed, while a player who dawdles past the limit fails. `mission_verify`
+  refuses a limit below the ideal ticks (`TimeImpossible`).
+- **Verifier**: `mission_verify` recomputes the start (`WORLD_EXIT_WEST`) and
+  the objective (`d.goal`) from the district and checks the layout by search
+  on the mission grid: `Valid`, or the first fault among `OutOfRange`,
+  `StartMismatch`, `ObjectiveMismatch`, `DoorNotStreet`, `CellClosed`,
+  `KeyUnreachable`, `ObjectiveUnreachable`, `NoLock`, `Connectivity`,
+  `PropEntombed`, `TimeImpossible`, `SpawnBlocked`, `ObjectiveBlocked`,
+  `DoorBlocked`, `JumpRequired`, `ShortcutNotBypass`, `ShortcutUseless`.
+- **Type change**: `mission_retype` regenerates the layout for another kind
+  and reports how many of its cells changed; the world and its retouches are
+  untouched. A chase gets its time limit from the ideal ticks with the
+  documented margin, so the returned layout verifies; `mission_with_time_limit`
+  refines it from a bot measurement. A raw generated chase keeps
+  `time_limit` 0 and the verifier refuses it with `TimeImpossible` until
+  `mission_with_time_limit` is called.
+- **Overlay**: `mission_boxes` drops the shortcut building box and adds a
+  barrier on each closed street except the shortcut cell (`MISSION_BOX_BARRIER`,
+  height `MISSION_PANEL_HEIGHT`; a closed street chosen as shortcut carries
+  the low box instead), the door panel while the door is closed
+  (`MISSION_BOX_DOOR`) and the low shortcut box (`MISSION_BOX_SHORTCUT`);
+  the key is data only, not a box. `mission_ideal_ticks` prices the complete
+  route (start to key to door to objective) at `MISSION_TICKS_PER_CELL` ticks
+  per cell; `mission_complete_route` returns its cell sequence.
+
+Traps: the closed streets are bitmask fields (`closed_lo`/`closed_hi`: cell c
+is bit c of `closed_lo` for c < 64, bit c - 64 of `closed_hi` above);
+`MISSION_NONE` (81) marks an absent door, key or shortcut. A route shorter
+than five cells cannot hold a door and a key (`RouteTooShort`). Exploration
+over raw input words (`explore_run`) was measured not to solve missions within
+budget (1500 runs, burst 50: the archive stays at one cell, random bursts
+diffuse inside a 4 m cell), so playability is proven by the deterministic bot
+plus bit-for-bit replay plus this verifier. 0.34 per cent of seeds get no
+mission (`NoLock`). The rain and daybreak variants of the issue #3 point 22
+demo are not implemented.
+
+Public items: `MISSION_BOX_DOOR`, `MISSION_BOX_BARRIER`, `MISSION_BOX_SHORTCUT`,
+`MISSION_NONE`, `MISSION_STEP_HEIGHT`, `MISSION_JUMP_APEX`,
+`MISSION_SHORTCUT_HEIGHT`, `MISSION_PANEL_HEIGHT`, `MISSION_TIME_MARGIN_PERMILLE`,
+`MISSION_TICKS_PER_CELL`, `MissionKind` (`Infiltration`, `Chase`), `MissionRefusal`,
+`MissionLayout`, `MissionGen`, `MissionState`, `MissionFault`, `MissionChange`.
 
 ## Procedural surfaces — `sang.env.procgen` (`sang/env/procgen/procgen_surface.blood`)
 

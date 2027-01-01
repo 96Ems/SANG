@@ -48,10 +48,13 @@ This is a real displaced surface, not a fluid simulation.
 | `gpu_water_set_zones(zones)` | maximum `WATER_ZONES_MAX` (8), validated |
 | `gpu_water_set_time(t)` | seconds, drives waves, currents and flipbook |
 | `gpu_water_set_sun(dir, color, intensity)` | sun direction/color/intensity |
+| `gpu_water_set_trail_anchor(x, z)` | pins the sun trail to a fixed world XZ point instead of following the camera; refuses non-finite values; global to the pass, survives `gpu_water_set_zones` |
+| `gpu_water_clear_trail_anchor()` | removes the anchor; the trail follows the camera eye again, bit-identical to the behavior before this API existed |
 | `gpu_water_set_params(...)` | mode, normal strength, flow scale/speed and refraction pixels |
 | `gpu_water_set_flipbook(...)` | seeded flipbook upload, frames >= 2 |
 | `gpu_model_set_planar_reflection(id, on)` | per-model reflection opt-out; refraction is not filtered |
 | `water_fresnel`, `water_depth_mix`, `water_foam_factor` | pure Fresnel, depth and foam equations mirrored by WGSL |
+| `water_trail_center` | pure CPU mirror of the WGSL sun-trail center: world anchor when set, eye-projected point otherwise |
 | `water_height`, `water_normal_at` | pure cyclic wave height and normal sampling |
 | `water_pack_zone`, `water_zone_valid` | 32-float zone packing and zone validation |
 | `water_mirror_matrix`, `water_mirror_point`, `water_mirror_view_projection`, `water_orthographic_vp` | pure mirror and orthographic VP math for the shared plane |

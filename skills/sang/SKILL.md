@@ -162,8 +162,8 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
 - `sang.nav.grid` (`sang/nav/grid/`, deps `sang.collision`, `math`): A* grid
   navigation, flow fields and line queries (20 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, deps `sang.core.base`,
-  `sang.assets.gltf`, `math`): terrain heightfields, surface grids and the district
-  world (34 tests).
+  `sang.assets.gltf`, `math`): terrain heightfields, surface grids, the district
+  world and missions (42 tests).
 - `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, deps `sang.env.procgen`,
   `sang.render`, `math`): `world_geometry`, one box per world box (6 tests).
 - `sang.env.particles` (`sang/env/particles/`, deps `sang.render`,
@@ -481,6 +481,11 @@ zones.push(sang.render.WaterZone {
 let _ = sang.render.gpu_water_set_zones(zones.view_of())
 sang.render.gpu_water_set_enabled(true)
 sang.render.gpu_water_set_time(t)
+// Optional: pin the sun trail to a fixed world point so it no longer swims
+// when the camera moves. Without this call the trail follows the camera eye
+// (legacy behavior, bit-identical). Non-finite values are refused.
+let _ = sang.render.gpu_water_set_trail_anchor(anchor_x, anchor_z)
+// sang.render.gpu_water_clear_trail_anchor() restores the legacy behavior.
 ```
 
 `Stylized` keeps the fullscreen cartoon path. `Realistic` adds a mirrored
@@ -646,6 +651,7 @@ dep `math`, no FFI/GPU/UI). Consumers add
   non-finite offset (NaN or infinity) is refused and counted in `refused`; district
   indices beyond `WORLD_COORD_MAX` (200000) are refused with an empty district (f32
   coordinate limit).
+- `sang/env/procgen/procgen_mission.blood`: missions as a stateful overlay on a district (`mission_generate(d, seed, kind, no_jump)` returns a `MissionGen` — a `MissionLayout` with a key, a locked door, closed secondary streets and, for an infiltration, a jump shortcut, or a typed `MissionRefusal`; `mission_state_step` advances the key/door/goal state from the player cell; `mission_boxes(d, m, st)` gives the state-dependent collision boxes; `mission_verify` rechecks any layout against the district by an independent search and returns a `MissionFault`; `mission_with_time_limit(d, m, measured)` sets the chase limit from the bot-measured ticks with a margin, floored at the ideal ticks; `mission_retype` changes the kind and reports the changed cells). Traps: the world is never changed, so retouches keyed by id survive a change of mission; the closed streets are a bitmask (`closed_lo`/`closed_hi`); `MISSION_NONE` (81) marks an absent cell.
 - `sang/env/procgen_geometry/procgen_geometry.blood`: `world_geometry` batches the boxes of a
   district with `sang.render.proc_batch` (no GLB).
 

@@ -1,0 +1,237 @@
+namespace sang.scene.preview
+
+// ============================================================================
+// sang::scene::preview — pure report pieces of the scene preview: the error
+// type, the budget metrics, the findings delta and the JSON shape shared by
+// the MCP tool scene.propose (preview argument) and the CLI command
+// scene preview. No GPU and no filesystem in this file.
+// ============================================================================
+
+/// One preview failure. status is "failed" or "unavailable" (no usable GPU).
+@derive(Show)
+pub struct PreviewError {
+    pub status: str
+    pub message: str
+}
+
+/// Ceiling of cameras rendered per preview request.
+pub const PREVIEW_MAX_CAMERAS: u64 = 8u64
+
+/// Bound of the visible part of a preview slug, before the hash suffix.
+pub const PREVIEW_SLUG_MAX: u64 = 48u64
+
+/// Default render size when the request does not say otherwise.
+pub const PREVIEW_DEFAULT_WIDTH: u64 = 640u64
+pub const PREVIEW_DEFAULT_HEIGHT: u64 = 360u64
+
+/// Bounds of an accepted render size.
+pub const PREVIEW_MIN_SIZE: u64 = 64u64
+pub const PREVIEW_MAX_WIDTH: u64 = 1280u64
+pub const PREVIEW_MAX_HEIGHT: u64 = 720u64
+
+/// One budget metric, before and after. status is "measured" (before/after
+/// hold real counts) or "not_measured" (reason explains what is missing).
+pub struct PreviewBudget {
+    pub status: str
+    pub before: u64
+    pub after: u64
+    pub reason: str
+}
+
+/// The budget metrics of the preview report.
+pub struct PreviewBudgets {
+    pub instances: PreviewBudget
+    pub lights: PreviewBudget
+    pub triangles: PreviewBudget
+    pub draw_calls: PreviewBudget
+    pub textures: PreviewBudget
+    pub memory_bytes: PreviewBudget
+}
+
+/// One rendered camera: the three PNG paths and the pixel comparison.
+pub struct PreviewCameraReport {
+    pub id: str
+    pub width: u64
+    pub height: u64
+    pub before_png: str
+    pub after_png: str
+    pub diff_png: str
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub box: Option<ImageDiffBox>
+}
+
+/// The whole preview report, serialized by preview_report_json.
+pub struct PreviewReport {
+    pub status: str
+    pub reason: str
+    pub directory: str
+    pub width: u64
+    pub height: u64
+    pub cameras: Vec<PreviewCameraReport>
+    pub budgets: PreviewBudgets
+    pub touched: Vec<sang.scene.ops.SceneTouchedBlock>
+    pub diagnostics_new: Vec<sang.scene.SceneDiagnostic>
+    pub diagnostics_resolved: Vec<sang.scene.SceneDiagnostic>
+}
+
+/// A measured budget metric.
+priv fn preview_budget_measured(before: u64, after: u64) -> PreviewBudget {
+    PreviewBudget { status: "measured", before: before, after: after, reason: "" }
+}
+
+/// A budget metric that could not be measured, with the reason.
+pub fn preview_budget_unmeasured(reason: str) -> PreviewBudget {
+    PreviewBudget { status: "not_measured", before: 0u64, after: 0u64, reason: reason.clone() }
+}
+
+/// Budgets when nothing could be measured at all.
+pub fn preview_empty_budgets(reason: str) -> PreviewBudgets {
+    PreviewBudgets { instances: preview_budget_unmeasured(reason), lights: preview_budget_unmeasured(reason), triangles: preview_budget_unmeasured(reason), draw_calls: preview_budget_unmeasured(reason), textures: preview_budget_unmeasured(reason), memory_bytes: preview_budget_unmeasured(reason) }
+}
+
+/// The static budgets measured from two resolved plans, without any render.
+/// Triangles, draw calls and memory need a render; textures have no counter.
+pub fn preview_static_budgets(before: sang.scene.runtime.SceneRuntimePlan, after: sang.scene.runtime.SceneRuntimePlan) -> PreviewBudgets {
+    PreviewBudgets { instances: preview_budget_measured(before.instances.len(), after.instances.len()), lights: preview_budget_measured(before.lights.len(), after.lights.len()), triangles: preview_budget_unmeasured("no completed preview render"), draw_calls: preview_budget_unmeasured("no completed preview render"), textures: preview_budget_unmeasured("the GPU draw stats expose no texture counter"), memory_bytes: preview_budget_unmeasured("no completed preview render") }
+}
+
+/// Identity of a finding for the before/after delta: rule, level, target and
+/// message. Line and column are ignored because edits shift them.
+priv fn preview_finding_same(a: sang.scene.SceneDiagnostic, b: sang.scene.SceneDiagnostic) -> bool {
+    a.rule == b.rule && a.level == b.level && a.target == b.target && a.message == b.message
+}
+
+/// Findings present in after but not in before (new problems) and the reverse
+/// (resolved problems), matched on rule, level, target and message.
+pub fn preview_findings_delta(before: [sang.scene.SceneDiagnostic], after: [sang.scene.SceneDiagnostic]) -> (Vec<sang.scene.SceneDiagnostic>, Vec<sang.scene.SceneDiagnostic>) {
+    let new_findings: Vec<sang.scene.SceneDiagnostic> = []
+    for f in after {
+        let found = false
+        for g in before {
+            if preview_finding_same(f, g) { found = true }
+        }
+        if !found { new_findings.push(f.clone()) }
+    }
+    let resolved: Vec<sang.scene.SceneDiagnostic> = []
+    for g in before {
+        let found = false
+        for f in after {
+            if preview_finding_same(g, f) { found = true }
+        }
+        if !found { resolved.push(g.clone()) }
+    }
+    (new_findings, resolved)
+}
+
+/// Writes one budget metric as a JSON object.
+priv fn preview_write_budget(mut w: std.json.Writer, name: str, b: PreviewBudget) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("status", b.status)
+    if b.status == "measured" {
+        w.field_u64("before", b.before)
+        w.field_u64("after", b.after)
+        w.field_i64("delta", b.after.to_i64() - b.before.to_i64())
+    } else {
+        w.field_str("reason", b.reason)
+    }
+    w.end_object()
+}
+
+/// Writes one diagnostic finding with the MCP scene_findings shape.
+priv fn preview_write_finding(mut w: std.json.Writer, d: sang.scene.SceneDiagnostic) {
+    w.begin_object()
+    w.field_u64("line", d.line)
+    w.field_u64("col", d.col)
+    w.field_str("rule", d.rule)
+    w.field_str("level", d.level)
+    w.field_str("target", d.target)
+    w.field_str("message", d.message)
+    w.field_str("remedy", d.remedy)
+    w.end_object()
+}
+
+/// Serializes the whole preview report. The shape is shared by the MCP
+/// scene.propose preview field and the CLI scene preview command: paths and
+/// numbers only, never image bytes.
+pub fn preview_report_json(report: PreviewReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", report.status)
+    if !report.reason.is_empty() { w.field_str("reason", report.reason) }
+    if !report.directory.is_empty() { w.field_str("directory", report.directory) }
+    w.field_u64("width", report.width)
+    w.field_u64("height", report.height)
+    w.key("cameras")
+    w.begin_array()
+    for c in report.cameras {
+        w.begin_object()
+        w.field_str("id", c.id)
+        w.field_u64("width", c.width)
+        w.field_u64("height", c.height)
+        w.field_str("before_png", c.before_png)
+        w.field_str("after_png", c.after_png)
+        w.field_str("diff_png", c.diff_png)
+        w.field_u64("changed_pixels", c.changed_pixels)
+        w.field_u64("total_pixels", c.total_pixels)
+        let ratio = if c.total_pixels == 0u64 { 0.0f32 } else { c.changed_pixels.to_f32() / c.total_pixels.to_f32() }
+        w.field_f32("changed_ratio", ratio)
+        match c.box {
+            .Some(b) => {
+                w.key("bbox")
+                w.begin_object()
+                w.field_u64("x", b.x)
+                w.field_u64("y", b.y)
+                w.field_u64("width", b.width)
+                w.field_u64("height", b.height)
+                w.end_object()
+            },
+            .None => (),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("budgets")
+    w.begin_object()
+    preview_write_budget(mut w, "instances", report.budgets.instances)
+    preview_write_budget(mut w, "lights", report.budgets.lights)
+    preview_write_budget(mut w, "triangles", report.budgets.triangles)
+    preview_write_budget(mut w, "draw_calls", report.budgets.draw_calls)
+    preview_write_budget(mut w, "textures", report.budgets.textures)
+    preview_write_budget(mut w, "memory_bytes", report.budgets.memory_bytes)
+    w.end_object()
+    w.key("touched")
+    w.begin_array()
+    for t in report.touched {
+        w.begin_object()
+        w.field_str("id", t.id)
+        w.field_str("kind", t.kind)
+        w.field_str("change", t.change)
+        w.key("properties")
+        w.begin_array()
+        for p in t.properties {
+            w.str(p)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("diagnostics")
+    w.begin_object()
+    w.key("new")
+    w.begin_array()
+    for d in report.diagnostics_new {
+        preview_write_finding(mut w, d)
+    }
+    w.end_array()
+    w.key("resolved")
+    w.begin_array()
+    for d in report.diagnostics_resolved {
+        preview_write_finding(mut w, d)
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

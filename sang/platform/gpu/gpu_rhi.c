@@ -750,30 +750,37 @@ void sang_gpu_write_array(uint32_t buffer, uint32_t array) {
 	if (a) sang_gpu_write(buffer, 0u, a->item, a->data, (size_t)a->count);
 }
 
-static void write_texture(uint32_t texture, uint32_t level, uint32_t width, uint32_t height,
+// Writes the first `layers` layers of a level, tightly packed one after the other.
+// Nothing is written when `size` does not cover them all.
+static void write_texture(WGPUTexture t, uint32_t level, uint32_t width, uint32_t height, uint32_t layers,
                           const uint8_t *rgba, uint64_t size) {
-	WGPUTexture t = (WGPUTexture)get(K_TEXTURE, texture);
-	if (!t || !g.queue || size < (uint64_t)width * height * 4u) return;
+	// Inside the texture, so the sizes below cannot wrap.
+	if (!t || !g.queue || width > wgpuTextureGetWidth(t) || height > wgpuTextureGetHeight(t)) return;
+	const uint64_t bytes = (uint64_t)width * height * 4u * layers;
+	if (bytes == 0u || size < bytes) return;
 	WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 	to.texture = t;
 	to.mipLevel = level;
 	WGPUTexelCopyBufferLayout from = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
 	from.bytesPerRow = width * 4u;
 	from.rowsPerImage = height;
-	const WGPUExtent3D extent = { width, height, 1u };
-	wgpuQueueWriteTexture(g.queue, &to, rgba, (size_t)width * height * 4u, &from, &extent);
+	const WGPUExtent3D extent = { width, height, layers };
+	wgpuQueueWriteTexture(g.queue, &to, rgba, (size_t)bytes, &from, &extent);
 }
 
 void sang_gpu_write_texture(uint32_t texture, uint32_t level, uint32_t width, uint32_t height,
                             const uint8_t *rgba, size_t size) {
-	write_texture(texture, level, width, height, rgba, size);
+	write_texture((WGPUTexture)get(K_TEXTURE, texture), level, width, height, 1u, rgba, size);
 }
 
+// Every layer of the texture, from a host array. Bytes after them are ignored: a
+// mip chain is uploaded from one array, level by level.
 void sang_gpu_write_texture_array(uint32_t texture, uint32_t level, uint32_t width, uint32_t height,
                                   uint32_t array, uint64_t offset) {
 	const HostArray *a = array_at(array);
-	if (a && a->item == 1u && offset <= a->count) {
-		write_texture(texture, level, width, height, a->data + offset, a->count - offset);
+	WGPUTexture t = (WGPUTexture)get(K_TEXTURE, texture);
+	if (t && a && a->item == 1u && offset <= a->count) {
+		write_texture(t, level, width, height, wgpuTextureGetDepthOrArrayLayers(t), a->data + offset, a->count - offset);
 	}
 }
 
