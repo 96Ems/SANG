@@ -443,7 +443,10 @@ shore foam and sun trail. `Realistic` adds mirrored planar reflections,
 clipped below-water refraction, a displaced Gerstner mesh, two-phase flow and
 irregular foam. Both use real procedural rocks, posts and a bridge; the night
 scene uses emissive cyan/magenta panels and their planar reflections instead of
-striped environment cards.
+striped environment cards. `gpu_water_set_trail_anchor(x, z)` pins the sun
+trail to a fixed world point so it no longer swims when the camera moves;
+`gpu_water_clear_trail_anchor()` restores the legacy camera-following
+behavior. `--trail-demo` captures both behaviors at two camera positions.
 
 ![Stylized water](docs/images/water-stylized.gif)
 

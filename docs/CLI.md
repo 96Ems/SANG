@@ -141,7 +141,7 @@ their JSON fields are `scene`, `op`, `id`, `resolved`, `state`,
 `changed` and `written`. Exit codes: 0 success, 2 usage, 3 scene not found,
 4 invalid scene, 5 note not found or block is not a note.
 
-### `sang scene expand`, `scene export`, `scene render`
+### `sang scene expand`, `scene export`, `scene render`, `scene preview`
 
 - `scene expand` materializes `row` rules into ordinary `instance` blocks
   with stable ids `<row>_1`, `<row>_2`, ... (`--out` writes another file).
@@ -156,6 +156,22 @@ their JSON fields are `scene`, `op`, `id`, `resolved`, `state`,
   1280x720; `--camera <id>` selects one when several exist. JSON reports
   `png`, `camera`, `projection`, `instances`, `lights`, `halos`, `shapes`,
   `draws`, `triangles`.
+- `scene preview <scene> <ops...> [--camera <id>] [--width <px>] [--height <px>]
+  [--out-dir <dir>] [--json]` applies edit operations in memory (same token
+  syntax as `scene edit`, `--` separates operations), renders the base and an
+  isolated candidate copy through each requested camera and compares them:
+  before/after/diff PNGs, changed pixels, ratio and bounding box per camera,
+  touched blocks, diagnostics delta and budgets. The scene file is never
+  written. Default size 640x360, all cameras (ceiling 8); images go to a
+  per-scene directory under the system temp dir unless `--out-dir` is given.
+  Every component under the system temp dir is created and verified one by one
+  (a symbolic link or an ordinary file at any component is refused, never
+  followed); previews stay in the temp dir — delete the `sang-preview-*`
+  directory there to clean them, nothing is deleted automatically.
+  JSON reports a `preview` object with `status` (`ok`, `unavailable`
+  without a usable GPU, `failed` with `reason`), `cameras`, `budgets`,
+  `touched` and `diagnostics`. The exit code stays 0 when the preview is
+  unavailable or failed: the report carries the reason.
 
 ### `sang cine check`
 

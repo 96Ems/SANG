@@ -1,0 +1,181 @@
+namespace sang.host_tests
+
+// GPU measurement: the sun trail on water must stay at a fixed world point
+// when the camera slides, once the application sets a trail anchor
+// (gpu_water_set_trail_anchor). Without an anchor the legacy camera-following
+// behavior is preserved bit-identically.
+//
+// Method: top-down orthographic camera over a water plane, frozen water time.
+// For each camera position, render with the sun on and off; the per-pixel
+// difference isolates the trail term from the other screen-space terms
+// (refraction, reflection, normal-map noise). The brightness-weighted
+// centroid of that difference image gives the trail position in screen
+// space, converted to world space through the known ortho projection.
+// Legacy (no anchor): the world centroid follows the camera slide.
+// Anchored: the world centroid stays at the anchor point.
+
+priv fn trail_test_camera(cx: f32, cz: f32) -> sang.render.OrthoCamera {
+    sang.render.ortho_camera(
+        math.Vec3.new(cx, 20.0f32, cz),
+        math.Vec3.new(cx, 0.0f32, cz),
+        math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        16.0f32,
+        0.1f32,
+        100.0f32,
+    )
+}
+
+priv fn trail_render(cam: sang.render.OrthoCamera, ground_id: u64, sun_intensity: f32, w: f32, h: f32) -> Vec<u8> needs { sang.core.render_api.GpuHost } {
+    let vp = sang.render.ortho_view_projection(cam, w, h)
+    let inv_vp = match math.Mat4.try_inverse(vp) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    let sun_dir = math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize_or_zero()
+    let sun_col = math.Vec3.new(1.0f32, 0.95f32, 0.85f32)
+    let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(sun_dir, sun_col, 1.6f32)]
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    sang.render.gpu_water_set_sun(sun_dir, sun_col, sun_intensity)
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_camera_ortho(cam, w, h)
+    sang.render.gpu_hdr_set_inv_view_proj(inv_vp)
+    sang.render.gpu_hdr_set_clip_planes(cam.z_near, cam.z_far)
+    let _ = sang.render.gpu_hdr_set_lights(lights.view_of())
+    sang.render.gpu_env_set_view_dir(to_eye)
+    sang.render.gpu_submit_static_instance(ground_id, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    let cap = sang.render.gpu_offscreen_capture(w.to_u64(), h.to_u64())
+    match move cap { .Some(v) => v, .None => [] }
+}
+
+// Brightness-weighted centroid of the per-pixel absolute difference between
+// sun-on and sun-off images, in screen pixels. Returns (cx, cy, total_weight).
+priv fn trail_centroid_screen(on: Vec<u8>, off: Vec<u8>, w: u64, h: u64) -> (f32, f32, f32) {
+    let sum = 0.0f32
+    let sx = 0.0f32
+    let sy = 0.0f32
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4u64
+            let d = std.f32.abs(on[i].to_f32() - off[i].to_f32())
+                + std.f32.abs(on[i + 1u64].to_f32() - off[i + 1u64].to_f32())
+                + std.f32.abs(on[i + 2u64].to_f32() - off[i + 2u64].to_f32())
+            if d > 6.0f32 {
+                sum += d
+                sx += x.to_f32() * d
+                sy += y.to_f32() * d
+            }
+        }
+    }
+    if sum <= 0.0f32 { (0.0f32, 0.0f32, 0.0f32) } else { (sx / sum, sy / sum, sum) }
+}
+
+/// World XZ of the trail centroid seen from a top-down camera over (cx, 0):
+/// half_height 16 over 256 px is 8 px per world unit.
+priv fn trail_world(cx: f32, ground_id: u64) -> (f32, f32) needs { sang.core.render_api.GpuHost } {
+    let cam = trail_test_camera(cx, 0.0)
+    let on = trail_render(cam, ground_id, 1.2, 256.0, 256.0)
+    assert on.len() == 256 * 256 * 4
+    let off = trail_render(cam, ground_id, 0.0, 256.0, 256.0)
+    let (x, y, weight) = trail_centroid_screen(on, off, 256, 256)
+    assert weight > 100.0
+    ((x - 128.0) / 8.0 + cx, (y - 128.0) / 8.0)
+}
+
+test "water: sun trail stays at the world anchor when the camera slides (GPU)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let w = 256.0f32
+        let h = 256.0f32
+        let sh = ui.Window.open(w, h, "water-trail-anchor", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.30f32, 0.55f32, 0.78f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_env_set_enabled(true)
+        sang.render.gpu_env_set_colors(math.Vec3.new(0.32f32, 0.62f32, 0.95f32), math.Vec3.new(0.62f32, 0.82f32, 0.95f32), math.Vec3.new(0.12f32, 0.18f32, 0.20f32), 1.1f32)
+        let _ = sang.render.gpu_env_set_map(sang.render.GpuEnvMap { intensity: 0.9f32, skyline: 0.0f32, windows: 0.0f32 })
+        sang.render.gpu_env_set_map_enabled(true)
+        sang.render.gpu_env_set_neon_enabled(false)
+        sang.render.gpu_env_set_view_directional(true)
+        sang.render.gpu_env_set_fog_enabled(false)
+        sang.render.gpu_post_set_filmic(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.45f32, 0.60f32, 0.75f32), 0.45f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
+        sang.render.gpu_set_clear_color(0.30f32, 0.55f32, 0.78f32, 1.0f32)
+        sang.render.gpu_water_set_enabled(true)
+        sang.render.gpu_water_set_params(sang.render.WATER_MODE_LAYERS, 0.30f32, 0.25f32, 1.0f32, 40.0f32)
+        sang.render.gpu_water_set_time(0.6f32)
+        let b = sang.render.proc_batch_new()
+        let m_ground = sang.render.proc_batch_material(mut b, "ground", math.Vec3.new(0.20f32, 0.18f32, 0.15f32), math.Vec3.ZERO, 0.0f32, 0.9f32)
+        sang.render.proc_batch_rect(mut b, m_ground, 0.0f32, 0.0f32, 40.0f32, 40.0f32, -1.0f32, 0.0f32)
+        let ground_scene = sang.render.proc_batch_scene(b)
+        let ground_data = sang.render.gpu_model_build_static(ground_scene)?
+        let ground_id = sang.render.gpu_upload_static_model(ground_data)
+        assert ground_id != 0u64
+        defer sang.render.gpu_free_model(ground_id)
+        let _ = sang.render.gpu_model_set_shadow(ground_id, false)
+        let _ = sang.render.gpu_model_set_planar_reflection(ground_id, false)
+        let zones: Vec<sang.render.WaterZone> = []
+        zones.push(sang.render.WaterZone {
+            shape: sang.render.WATER_SHAPE_RECT,
+            x0: -40.0f32, z0: -40.0f32, x1: 40.0f32, z1: 40.0f32,
+            level: 0.0f32, deep_distance: 1.8f32, foam_width: 0.15f32,
+            wave_scale: 0.035f32, wave_speed: 0.05f32,
+            swell_x: 0.75f32, swell_z: 0.66f32, swell_strength: 0.5f32,
+            reflection: 0.8f32,
+        })
+        assert sang.render.gpu_water_set_zones(zones.view_of())
+        // Both water shaders: the fullscreen plane, then the displaced grid.
+        let grid = sang.render.WaterQuality { gerstner: sang.render.GerstnerWave { amplitude: 0.35 }, gerstner_grid: 16 }
+        let qualities: Vec<sang.render.WaterQuality> = [sang.render.WaterQuality.stylized(), grid]
+        for quality in qualities {
+            assert sang.render.gpu_water_set_quality(quality)
+            // Legacy: the trail follows the camera slide (4 units in +X).
+            sang.render.gpu_water_clear_trail_anchor()
+            let legacy_a = trail_world(0.0, ground_id)
+            let legacy_b = trail_world(4.0, ground_id)
+            let legacy_drift = std.f32.abs(legacy_b.0 - legacy_a.0)
+            assert legacy_drift > 2.0
+
+            // Pinned at world (0, 0): it stays there.
+            assert sang.render.gpu_water_set_trail_anchor(0.0, 0.0)
+            let pinned_a = trail_world(0.0, ground_id)
+            let pinned_b = trail_world(4.0, ground_id)
+            assert std.f32.abs(pinned_b.0 - pinned_a.0) < 1.0
+            assert std.f32.abs(pinned_b.1 - pinned_a.1) < 1.0
+            assert std.f32.abs(pinned_b.0 - pinned_a.0) < legacy_drift * 0.25
+            assert std.f32.abs(pinned_a.0) < 2.0
+            assert std.f32.abs(pinned_a.1) < 2.0
+        }
+        sang.render.gpu_water_clear_trail_anchor()
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+test "water: trail anchor API refuses non-finite values and clears cleanly (GPU)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "water-trail-api", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_water_set_trail_anchor(std.f32.from_bits(0x7FC00000u32), 0.0f32)
+        assert sang.render.gpu_last_error() != 0u64
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_water_set_trail_anchor(0.0f32, std.f32.from_bits(0x7F800000u32))
+        assert sang.render.gpu_last_error() != 0u64
+        sang.render.gpu_reset()
+        assert sang.render.gpu_water_set_trail_anchor(3.5f32, -2.25f32)
+        let zones: Vec<sang.render.WaterZone> = []
+        zones.push(sang.render.WaterZone { shape: sang.render.WATER_SHAPE_RECT, x0: -5.0f32, z0: -5.0f32, x1: 5.0f32, z1: 5.0f32, level: 0.0f32 })
+        assert sang.render.gpu_water_set_zones(zones.view_of())
+        sang.render.gpu_water_clear_trail_anchor()
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
