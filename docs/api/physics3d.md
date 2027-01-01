@@ -191,8 +191,9 @@ outside [-pi, pi] or non-finite, a negative or non-finite motor value.
 
 - `World.joint_angle(id) -> Option<f32>`: relative angle, positive about the
   axis, zero at creation, wrapped to [-pi, pi]; `.None` on a stale id. Limits
-  act on an unwrapped angle, so a bound at +pi holds the arm at pi and the
-  wrapped reading does not jump to the lower side.
+  act on an unwrapped angle, so the arm remains at the stop. Only the value
+  read from `joint_angle` can be +pi or -pi; both designate the same position.
+  A game that compares angles near +pi or -pi must account for this wrapping.
 - `World.joint_anchor_error(id) -> Option<f32>`: distance between the two anchor
   points at the current poses, in metres; `.None` on a stale id. It is the
   position error the hinge leaves: near zero when the hinge holds. Read it to
@@ -242,6 +243,14 @@ Limit of use: the solver was measured on chains of up to 10 links with a mass
 ratio up to 10:1 (the 10 kg tip). Beyond that, and for longer chains, nothing
 was measured. Warm starting, a bias-free relax pass (soft step) and a
 symmetric sweep were tried and not kept: see the `joint.blood` header.
+
+A small mass at the end of a long lever can oscillate even when the stop is
+not crossed. In a measured trial with a 0.05 m radius sphere at the end of a
+1 m lever, limits of +/-3.1 rad, a motor speed of -3 rad/s and a 50 N·m
+torque limit, with gravity, the stop was never crossed, but the arm oscillated
+between about -2.0 and -3.0 rad instead of staying still. The same trial with
+a 1 m box-shaped lever held the arm at the stop. Give a lever an elongated
+body (a box).
 
 Cost, per simulation step in milliseconds. Indicative: Intel Core i5-6600K
 3.5 GHz, 4 cores, x86_64, release build, one run per row (240 steps after 60
