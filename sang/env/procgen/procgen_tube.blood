@@ -1,0 +1,294 @@
+namespace sang.env.procgen
+
+// ============================================================================
+// sang::procgen_tube — procedural tube generator: sweep a circular cross-
+// section along a ProcSpline with parallel-transport frames, end caps,
+// outward winding and smooth normals. Output is a GlbStaticScene ready for
+// gpu_model_build_static.
+//
+// Original work for SANG, inspired by the spline port in procgen_spline.blood
+// (MIT, (c) 2026 Anomaly, commit a4ad8321fb685638162e38f2cd6b572f6c2b6d7e).
+//
+// SPDX-License-Identifier: MIT
+//
+// Everything is pure and deterministic: same inputs give the same f32 bits.
+// Conventions: Y is up, quads are wound counter-clockwise seen from outside.
+// ============================================================================
+
+/// Maximum number of ring segments along the tube.
+pub const PROC_TUBE_MAX_RINGS: u64 = 4096u64
+/// Maximum number of vertices around the circumference.
+pub const PROC_TUBE_MAX_SIDES: u64 = 64u64
+
+/// Configuration of a procedural tube.
+@derive(Copy)
+pub struct ProcTubeConfig {
+    /// Tube radius in scene units. Default 0.05.
+    pub radius: f32 = 0.05f32
+    /// Number of ring segments along the curve (2..=4096). Default 64.
+    pub rings: u64 = 64u64
+    /// Number of vertices around the circumference (3..=64). Default 12.
+    pub sides: u64 = 12u64
+    /// Whether to close the tube ends with caps. Default true.
+    pub capped: bool = true
+}
+
+/// Explicit validation errors for a tube configuration.
+@derive(Copy, Eq)
+pub enum ProcTubeError {
+    NonFiniteRadius,
+    BadRadius,
+    BadRings,
+    BadSides,
+    EmptySpline,
+}
+
+/// Displayable message of a tube generation error.
+pub fn proc_tube_error_message(err: ProcTubeError) -> str {
+    match err {
+        .NonFiniteRadius => "ProcTube: nonfinite radius",
+        .BadRadius => "ProcTube: radius must be > 0",
+        .BadRings => "ProcTube: rings must be in [2, 4096]",
+        .BadSides => "ProcTube: sides must be in [3, 64]",
+        .EmptySpline => "ProcTube: spline has no valid points",
+    }
+}
+
+/// Validates the configuration before generation.
+pub fn proc_tube_validate(cfg: ProcTubeConfig, sp: ProcSpline) -> () fails { ProcTubeError } {
+    if !std.f32.is_finite(cfg.radius) { fail .NonFiniteRadius }
+    if cfg.radius <= 0.0f32 { fail .BadRadius }
+    if cfg.rings < 2u64 || cfg.rings > PROC_TUBE_MAX_RINGS { fail .BadRings }
+    if cfg.sides < 3u64 || cfg.sides > PROC_TUBE_MAX_SIDES { fail .BadSides }
+    if !sp.non_empty { fail .EmptySpline }
+    ()
+}
+
+/// Number of mesh vertices for a tube configuration (0 if invalid).
+pub fn proc_tube_vertex_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64 {
+    if !sp.non_empty { return 0u64 }
+    if cfg.rings < 2u64 || cfg.rings > PROC_TUBE_MAX_RINGS { return 0u64 }
+    if cfg.sides < 3u64 || cfg.sides > PROC_TUBE_MAX_SIDES { return 0u64 }
+    let ring_count = if sp.is_closed { cfg.rings } else { cfg.rings + 1u64 }
+    let ring_verts = ring_count * cfg.sides
+    let do_caps = cfg.capped && !sp.is_closed
+    let cap_verts = if do_caps { 2u64 * (1u64 + cfg.sides) } else { 0u64 }
+    ring_verts + cap_verts
+}
+
+/// Number of mesh triangles for a tube configuration (0 if invalid).
+pub fn proc_tube_triangle_count(cfg: ProcTubeConfig, sp: ProcSpline) -> u64 {
+    if !sp.non_empty { return 0u64 }
+    if cfg.rings < 2u64 || cfg.rings > PROC_TUBE_MAX_RINGS { return 0u64 }
+    if cfg.sides < 3u64 || cfg.sides > PROC_TUBE_MAX_SIDES { return 0u64 }
+    let side_tris = cfg.rings * cfg.sides * 2u64
+    let do_caps = cfg.capped && !sp.is_closed
+    let cap_tris = if do_caps { 2u64 * cfg.sides } else { 0u64 }
+    side_tris + cap_tris
+}
+
+/// Default material of a procedural tube (dark metal, single face).
+pub fn proc_tube_material() -> sang.assets.gltf.GlbMaterial {
+    sang.assets.gltf.GlbMaterial {
+        name: "proc_tube",
+        base_color: math.Vec4.new(0.08f32, 0.09f32, 0.10f32, 1.0f32),
+        emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        metallic: 0.6f32,
+        roughness: 0.4f32,
+        double_sided: false,
+    }
+}
+
+/// Build an orthonormal frame (tangent, normal, binormal) at parameter u
+/// using parallel transport from a reference frame.
+priv fn pt_frame_at(sp: ProcSpline, u: f32, prev_normal: math.Vec3) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let tangent = proc_spline_tangent(sp, u)
+    // Project the previous normal onto the plane perpendicular to the tangent.
+    let dot = prev_normal.dot(tangent)
+    let projected = prev_normal.sub(tangent.scale(dot))
+    let normal = if projected.length() > 0.0001f32 {
+        projected.normalize_or_zero()
+    } else {
+        // Fallback: pick any vector not parallel to the tangent.
+        let up = if tangent.y.abs() < 0.9f32 { math.Vec3.Y } else { math.Vec3.X }
+        up.sub(tangent.scale(up.dot(tangent))).normalize_or_zero()
+    }
+    let binormal = tangent.cross(normal).normalize_or_zero()
+    (tangent, normal, binormal)
+}
+
+/// Generates a tube mesh by sweeping a circular cross-section along a spline.
+/// Uses parallel-transport frames to avoid twisting, generates smooth outward
+/// normals, optional end caps, and counter-clockwise outward winding.
+/// Ready for glb_scene_bounds, gpu_submit_static_scene / gpu_submit_mesh.
+pub fn proc_tube_scene(sp: ProcSpline, cfg: ProcTubeConfig) -> sang.assets.gltf.GlbStaticScene fails { ProcTubeError } {
+    proc_tube_validate(cfg, sp)?
+    
+    let is_closed = sp.is_closed
+    // Closed splines: sample rings distinct points and wrap the last quad
+    // back to ring 0. Open splines: rings + 1 points, rings quads.
+    let ring_count = if is_closed { cfg.rings } else { cfg.rings + 1u64 }
+    let samples = proc_spline_sample_arclen(sp, ring_count)
+    if samples.len() < 2u64 { fail .EmptySpline }
+    
+    let sides = cfg.sides
+    let rings = cfg.rings
+    let radius = cfg.radius
+    
+    // Ring vertices: ring_count * sides
+    let ring_vertex_count = ring_count * sides
+    // Caps only make sense on open tubes; a closed tube has no ends.
+    let do_caps = cfg.capped && !is_closed
+    let cap_vertex_count = if do_caps { 2u64 * (1u64 + sides) } else { 0u64 }
+    let vertex_count = ring_vertex_count + cap_vertex_count
+    
+    let side_triangle_count = rings * sides * 2u64
+    let cap_triangle_count = if do_caps { 2u64 * sides } else { 0u64 }
+    let triangle_count = side_triangle_count + cap_triangle_count
+    
+    let positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    let normals: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(vertex_count)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(triangle_count * 3u64)
+    
+    // Parallel transport: start with an arbitrary normal perpendicular to the first tangent.
+    let first_tangent = samples[0u64].tangent
+    let start_up = if first_tangent.y.abs() < 0.9f32 { math.Vec3.Y } else { math.Vec3.X }
+    let prev_normal = start_up.sub(first_tangent.scale(start_up.dot(first_tangent))).normalize_or_zero()
+    if prev_normal.length() < 0.5f32 {
+        prev_normal = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    }
+    
+    // Generate ring vertices with parallel-transport frames.
+    for ring in 0..ring_count {
+        let sample = samples[ring]
+        let (tangent, normal, binormal) = pt_frame_at(sp, sample.t, prev_normal)
+        prev_normal = normal
+        
+        for side in 0..sides {
+            let angle = 6.2831853f32 * side.to_f32() / sides.to_f32()
+            let cos_a = std.f32.cos(angle)
+            let sin_a = std.f32.sin(angle)
+            let offset = normal.scale(cos_a * radius).add(binormal.scale(sin_a * radius))
+            let pos = sample.p.add(offset)
+            let nrm = normal.scale(cos_a).add(binormal.scale(sin_a)).normalize_or_zero()
+            positions.push(pos)
+            normals.push(nrm)
+        }
+    }
+    
+    // Side indices: counter-clockwise seen from outside.
+    // Closed tubes wrap the last ring back to ring 0.
+    for ring in 0..rings {
+        let next_ring = if is_closed { (ring + 1u64) % ring_count } else { ring + 1u64 }
+        for side in 0..sides {
+            let next_side = (side + 1u64) % sides
+            let i00 = (ring * sides + side).to_u32()
+            let i01 = (ring * sides + next_side).to_u32()
+            let i10 = (next_ring * sides + side).to_u32()
+            let i11 = (next_ring * sides + next_side).to_u32()
+            // Two triangles per quad, wound CCW from outside.
+            indices.push(i00)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i11)
+        }
+    }
+    
+    // End caps (open tubes only).
+    if do_caps {
+        let cap_start_base = ring_vertex_count
+        
+        // Start cap: center vertex + ring of vertices, wound CCW seen from outside (against tangent).
+        let start_sample = samples[0u64]
+        let start_center_idx = cap_start_base.to_u32()
+        positions.push(start_sample.p)
+        let start_tangent = start_sample.tangent
+        normals.push(start_tangent.neg())
+        
+        for side in 0..sides {
+            let src_idx = side
+            positions.push(positions[src_idx])
+            normals.push(start_tangent.neg())
+        }
+        
+        for side in 0..sides {
+            let next_side = (side + 1u64) % sides
+            let center = start_center_idx
+            let a = (cap_start_base + 1u64 + side).to_u32()
+            let b = (cap_start_base + 1u64 + next_side).to_u32()
+            // Wound so the face normal points against the tangent (outward at the start).
+            indices.push(center)
+            indices.push(b)
+            indices.push(a)
+        }
+        
+        // End cap: center vertex + ring of vertices, wound CCW seen from outside (along tangent).
+        let end_sample = samples[ring_count - 1u64]
+        let end_center_idx = (cap_start_base + 1u64 + sides).to_u32()
+        positions.push(end_sample.p)
+        let end_tangent = end_sample.tangent
+        normals.push(end_tangent)
+        
+        let end_ring_base = (ring_count - 1u64) * sides
+        for side in 0..sides {
+            let src_idx = end_ring_base + side
+            positions.push(positions[src_idx])
+            normals.push(end_tangent)
+        }
+        
+        for side in 0..sides {
+            let next_side = (side + 1u64) % sides
+            let center = end_center_idx
+            let a = (cap_start_base + 1u64 + sides + 1u64 + side).to_u32()
+            let b = (cap_start_base + 1u64 + sides + 1u64 + next_side).to_u32()
+            // Wound so the face normal points along the tangent (outward at the end).
+            indices.push(center)
+            indices.push(a)
+            indices.push(b)
+        }
+    }
+    
+    let material = proc_tube_material()
+    let primitive = sang.assets.gltf.GlbScenePrimitive {
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        material: material,
+        vertex_count: vertex_count,
+        triangle_count: triangle_count,
+        normals_generated: false,
+    }
+    let primitives: Vec<sang.assets.gltf.GlbScenePrimitive> = Vec.with_capacity<sang.assets.gltf.GlbScenePrimitive>(1u64)
+    primitives.push(primitive)
+    let info = sang.assets.gltf.GlbInfo {
+        version: 2u64,
+        generator: "sang.procgen.tube",
+        json_chunk_length: 0u64,
+        bin_chunk_length: 0u64,
+        node_count: 1u64,
+        mesh_count: 1u64,
+        primitive_count: 1u64,
+        material_count: 1u64,
+        accessor_count: 0u64,
+        buffer_view_count: 0u64,
+        skin_count: 0u64,
+        joint_count: 0u64,
+        animation_count: 0u64,
+        channel_count: 0u64,
+        key_count: 0u64,
+        animation_duration: 0.0f32,
+        vertex_count: vertex_count,
+        index_count: triangle_count * 3u64,
+        triangle_count: triangle_count,
+        indexed: true,
+        extensions_required_count: 0u64,
+    }
+    sang.assets.gltf.GlbStaticScene {
+        info: info,
+        primitives: primitives,
+        vertex_count: vertex_count,
+        triangle_count: triangle_count,
+    }
+}

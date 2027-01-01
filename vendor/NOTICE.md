@@ -25,6 +25,10 @@ These changes remain compatible with Blood `0.0.19`. Validation performed with `
 
 The nine vendored `package.blood` files are **identical to the official manifests**: no custom `batches` is declared in them. Blood's default batches (package sources, `*_tests.blood` tests excluded from build) work as-is, including when the package is mounted in a nested workspace or as a submodule (e.g. `consumer/vendor/sang`). The host C `c_sources` are relative to the package and unchanged. Do not reintroduce workspace-root-specific paths (like `vendor/ui/*.blood`) in these manifests: that would break nested reuse.
 
+### Canvas triangle overflow counting (aligned with official `pkg/ui` `v0.0.26`)
+
+`ui/canvas.blood`: past `CTX_TRIS` (128), `Ctx.tri` abandoned the extra triangles silently while strokes past `CTX_STROKES` were counted in `Ctx.dropped`, so an overflowing shape could be drawn half with no signal (seen in a downstream game: robots drawn without head or body). Aligned with the official `pkg/ui` `v0.0.26`, which fixed the same point after this `v0.0.19` copy was taken: an unculled triangle past `CTX_TRIS` now increments `Ctx.dropped` like a stroke past `CTX_STROKES`, `canvas_finish` preserves the count on `Rec.dropped`, and a new public accessor `Ctx.dropped(c) -> u64` lets an application read it. `CTX_TRIS` stays 128: the limit comes from the inline `[ui.engine.TriInst; 128]` array inside the stack-allocated `Copy` `Ctx` (~30.5 KB), each slot costing 80 bytes (`TriInst` 64 + clip `Rect` 16), so raising it would tax every canvas painter; `View.tris` (unbounded `Vec`) already serves larger meshes. Emission under the limit is unchanged. Tests: `ui/canvas_dropped_tests.blood`, portable (no window, GPU or platform shell).
+
 The `pkg/ui` Linux host also contains a local presentation patch, necessary on this machine:
 
 - `linux/wgpu_linux.c`: automatic presentation mode selection (**mailbox**, then **immediate**, then **FIFO**) based on capabilities; override `UI_LINUX_PRESENT_MODE=auto|fifo|fifo-relaxed|mailbox|immediate` with fallback to a supported mode; reconfiguration after `WGPUSurfaceGetCurrentTextureStatus_Timeout`; optional profiling via `UI_LINUX_PROFILE=1`.
@@ -146,4 +150,56 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Ported code from bloodshot (MIT)
+
+The following files are ports or derivatives of code from **bloodshot**,
+copyright (c) 2026 Anomaly, licensed under the MIT License:
+
+- Source: https://github.com/anomalyco/bloodshot (commit
+  `a4ad8321fb685638162e38f2cd6b572f6c2b6d7e`)
+- License: MIT, see the bloodshot repository LICENSE file.
+
+Ported files (evaluation reimplemented in pure Blood, no dependency on the
+original package layout):
+
+- `sang/scene/cine/cine_ease.blood` — easing curves vocabulary and
+  evaluation, ported from `src/core/ease.blood`. The cubic-bezier solver
+  uses a fixed-iteration Newton + bisection scheme reimplemented for SANG.
+- `sang/env/procgen/procgen_spline.blood` — natural C2 cubic splines with centripetal knot
+  spacing (open and closed) with arc-length resampling, ported from
+  `src/geometry/mesh/spline3d.blood` (spline and arc-length parts only;
+  Gaussian smoothing and rounded-rect/arch paths are not ported).
+- `sang/env/procgen/procgen_spline_tests.blood` — tests ported from
+  `src/geometry/mesh/spline3d_tests.blood`.
+
+`sang/env/procgen/procgen_tube.blood` and `procgen_tube_tests.blood` are
+original SANG work inspired by the spline port (tube sweeping with
+parallel-transport frames).
+
+MIT License text (from bloodshot):
+
+```
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

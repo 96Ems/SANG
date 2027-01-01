@@ -2,8 +2,8 @@ namespace street
 
 // ============================================================================
 // Tests of examples/street: pure fixed-step state, deterministic ground map
-// and FX, camera framing, and a real rendered scene test (skipped cleanly when
-// no GPU window can be opened, like the other GPU tests).
+// and FX, camera framing, and a real rendered scene test (window opening and
+// GPU attachment are asserted, including on software adapters).
 //
 // The rendered test uses a small 256x144 target and a 256 shadow map so a
 // software rasterizer stays well under 10 seconds. It never compares pixels
@@ -312,15 +312,15 @@ test "street: isometric camera frames every key element" {
 }
 
 // ---------------------------------------------------------------------------
-// Rendered scene test (skipped cleanly without a GPU window)
+// Rendered scene test (GPU window and attachment are asserted)
 // ---------------------------------------------------------------------------
 
 test "street: rendered scene checks counters, key regions, pose changes and unload/reload" {
     provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
         let sh = ui.Window.open(TEST_W.to_f32(), TEST_H.to_f32(), "street-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-        if !sh.is_open() { return }
+        assert sh.is_open()
         defer sh.close()
-        if !sang.scene.render.gpu_attach(ui.Window.host_handle(sh)) { return }
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
         defer sang.scene.render.gpu_detach()
         sang.render.gpu_reset()
         street_present_clear(mut sh)
@@ -332,12 +332,12 @@ test "street: rendered scene checks counters, key regions, pose changes and unlo
             .Ok(v) => v,
             .Err(e) => { let _ = e; assert false; return },
         }
-        street_configure(loaded.plan.clone(), TEST_SHADOW)
+        street_configure(street_plan(loaded), TEST_SHADOW)
         assert loaded.ids.len() == STREET_MODEL_COUNT
         assert loaded.ground_id != 0u64 && loaded.fixtures_id != 0u64
         assert sang.render.gpu_draw_stats().models == STREET_MODEL_COUNT + 2u64
 
-        let vp = sang.render.ortho_view_projection(sang.scene.render.scene_camera_ortho(loaded.plan.cameras[0u64].clone()), TEST_W.to_f32(), TEST_H.to_f32())
+        let vp = sang.render.ortho_view_projection(sang.scene.render.scene_camera_ortho(street_plan(loaded).cameras[0u64].clone()), TEST_W.to_f32(), TEST_H.to_f32())
         let ticks: [u64; 3] = [30u64, 180u64, 288u64]
         let images: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
         let poses_h: Vec<sang.assets.gltf.GlbPose> = Vec.with_capacity<sang.assets.gltf.GlbPose>(3u64)
@@ -427,7 +427,7 @@ test "street: rendered scene checks counters, key regions, pose changes and unlo
             .Ok(v) => v,
             .Err(e) => { let _ = e; assert false; return },
         }
-        street_configure(loaded2.plan.clone(), TEST_SHADOW)
+        street_configure(street_plan(loaded2), TEST_SHADOW)
         assert loaded2.hound_id != old_hound
         assert loaded2.hound_id == loaded2.ids[MODEL_HOUND]
         assert loaded2.wasp_id == loaded2.ids[MODEL_WASP]
@@ -459,9 +459,9 @@ test "street: rendered scene checks counters, key regions, pose changes and unlo
 test "street: asynchronous worker load returns all models" {
     provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.SystemFs, std.tasks.PoolTasks } {
         let sh = ui.Window.open(64.0f32, 64.0f32, "street-async-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-        if !sh.is_open() { return }
+        assert sh.is_open()
         defer sh.close()
-        if !sang.scene.render.gpu_attach(ui.Window.host_handle(sh)) { return }
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
         defer sang.scene.render.gpu_detach()
         sang.render.gpu_reset()
         let res = street_load_async(mut sh)
@@ -483,7 +483,8 @@ test "street: materialization diagnostics survive cleanup without a GPU attachme
         let stage = sang.scene.render.scene_stage_upload(street_test_plan())
         match move stage {
             .Ok(s) => { sang.scene.render.scene_stage_free(s); assert false },
-            .Err(e) => assert e == "static stage materialization refused (error 4)",
+            // The batch prefix ("ground: " / "props: ") names the failing part; the reason and code are kept.
+            .Err(e) => assert e.ends_with("static stage materialization refused (error 4)"),
         }
         let models = street_load_sync()
         match move models {
@@ -525,5 +526,141 @@ test "street: scene file loads and passes scene check without warnings" {
             },
             .None => assert false,
         }
+    }
+}
+
+// Refusal matrix of the asynchronous Street load (resource registry, then material
+// materialization). For each kind of GPU call the load makes, the first, second and
+// last call are refused in turn: the failure names the model file, keeps the GPU
+// code of the refusal, and leaves the live counters at their baseline. A new load
+// then succeeds. Counts come from a calibration run with nothing refused.
+test "street: async load refusals name the model, keep the GPU code, leave no leak" {
+    let cfg_box = std.hot.box_new<sang.test_support.gpu_fault.GpuFaultCfg>(sang.test_support.gpu_fault.GpuFaultCfg {})
+    defer std.hot.box_drop<sang.test_support.gpu_fault.GpuFaultCfg>(cfg_box)
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, sang.test_support.gpu_fault.GpuHost.Refuse(cfg_box), std.sys.SystemFs, std.tasks.PoolTasks } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "street-async-faults", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.test_support.gpu_fault.fault_settle(mut sh)
+        sang.test_support.gpu_fault.fault_arm(cfg_box, 0u64, 0u64)
+        let first = street_load_async(mut sh)
+        match move first {
+            .Ok(loaded) => street_free(loaded),
+            .Err(e) => assert "baseline: ${e}" == "",
+        }
+        sang.test_support.gpu_fault.fault_settle(mut sh)
+        let base = sang.render.gpu_live_counts()
+        let kinds: [u64] = [sang.test_support.gpu_fault.FAULT_ARRAY, sang.test_support.gpu_fault.FAULT_SEND, sang.test_support.gpu_fault.FAULT_BUFFER]
+        let codes: [u64] = [sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_CAPACITY, sang.render.GPU_ERR_GPU_INIT]
+        for k in 0..kinds.len() {
+            sang.test_support.gpu_fault.fault_arm(cfg_box, kinds[k], 0u64)
+            let calib = street_load_async(mut sh)
+            match move calib {
+                .Ok(loaded) => street_free(loaded),
+                .Err(e) => assert "calibration of kind ${kinds[k]}: ${e}" == "",
+            }
+            let total = sang.test_support.gpu_fault.fault_seen(cfg_box)
+            assert total > 0u64
+            let positions: [u64] = [1u64, 2u64, total]
+            for nth in positions {
+                sang.test_support.gpu_fault.fault_arm(cfg_box, kinds[k], nth)
+                let refused = street_load_async(mut sh)
+                match move refused {
+                    .Ok(loaded) => { street_free(loaded); assert "kind ${kinds[k]} call ${nth} of ${total}: the load succeeded" == "" },
+                    .Err(e) => {
+                        // A model failure names its file; a stage failure opens with its batch name.
+                        let named = e.contains(".glb") || e.starts_with("ground: ") || e.starts_with("props: ")
+                        if !named { assert "not named: ${e}" == "" }
+                        if !e.contains("error ${codes[k]})") { assert "code ${codes[k]} lost: ${e}" == "" }
+                    },
+                }
+                sang.test_support.gpu_fault.fault_settle(mut sh)
+                assert sang.render.gpu_live_counts().models == base.models
+                assert sang.render.gpu_live_counts().textures == base.textures
+                assert sang.render.gpu_live_counts().arrays == base.arrays
+                assert sang.render.gpu_live_counts().objects == base.objects
+            }
+            sang.test_support.gpu_fault.fault_arm(cfg_box, 0u64, 0u64)
+            let again = street_load_async(mut sh)
+            match move again {
+                .Ok(loaded) => street_free(loaded),
+                .Err(e) => assert "new load after kind ${kinds[k]}: ${e}" == "",
+            }
+            sang.test_support.gpu_fault.fault_settle(mut sh)
+            assert sang.render.gpu_live_counts().models == base.models
+            assert sang.render.gpu_live_counts().arrays == base.arrays
+        }
+    }
+}
+
+// Loads the textured goblin through the registry, as the Street worker does,
+// and materializes it. Returns the resource id and the model id.
+fn street_test_load_goblin(mut reg: sang.core.resources.ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>) -> (u64, u64) needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let rid = sang.core.resources.resource_request(mut reg, req, "assets/models/goblin.glb")
+    assert rid != 0u64
+    let loaded = sang.render.resource_load_one(sang.render.ResourceRequest { id: rid, kind: sang.render.RES_REQ_MODEL, path: "assets/models/goblin.glb" })
+    sang.core.resources.resource_test_inject(mut reg, move loaded)
+    let guard = 0u64
+    while guard < 10000u64 {
+        let st = sang.core.resources.resource_state(reg, rid)
+        if st == sang.render.RES_ACTIVE || st == sang.render.RES_ERROR { break }
+        let _ = sang.core.resources.resource_poll(mut reg, res, 262144u64)
+        guard += 1u64
+    }
+    assert sang.core.resources.resource_state(reg, rid) == sang.render.RES_ACTIVE
+    let mid = sang.core.resources.resource_model_id(reg, rid)
+    assert mid != 0u64
+    assert sang.render.gpu_model_materialize(mid)
+    (rid, mid)
+}
+
+// The async Street load only requests the models of street.scene, which carry no
+// texture: the texture loop of street_free_async would never be exercised by the
+// matrix above. This test loads a textured model through the same registry path
+// and checks that street_free_async releases its textures.
+test "street: async free releases the textures of a textured model" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "street-async-free-tex", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.test_support.gpu_fault.fault_settle(mut sh)
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        // Warm-up: the first materialization builds the renderer's skinned
+        // pipeline and shared objects, which stay cached after the free.
+        let first = street_test_load_goblin(mut reg, req, res)
+        let rids0: Vec<u64> = []
+        rids0.push(first.0)
+        let mids0: Vec<u64> = []
+        mids0.push(first.1)
+        street_free_async(reg, rids0.view_of(), mids0.view_of())
+        sang.test_support.gpu_fault.fault_settle(mut sh)
+        let base = sang.render.gpu_live_counts()
+        // Measured cycle: the reload succeeds, its textures go live, and
+        // street_free_async must release the model and every texture.
+        let second = street_test_load_goblin(mut reg, req, res)
+        sang.test_support.gpu_fault.fault_settle(mut sh)
+        let loaded_counts = sang.render.gpu_live_counts()
+        assert loaded_counts.textures > base.textures
+        let rids: Vec<u64> = []
+        rids.push(second.0)
+        let mids: Vec<u64> = []
+        mids.push(second.1)
+        street_free_async(reg, rids.view_of(), mids.view_of())
+        sang.test_support.gpu_fault.fault_settle(mut sh)
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
     }
 }

@@ -655,6 +655,198 @@ test "reload: clean file change reloads, local edits conflict without loss" {
     }
 }
 
+
+test "save elsewhere: conflict keeps both versions and the editor follows the new file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-saveas-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "conflict.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        assert editor_dirty(s)
+        let doc = test_parse(text) ?? test_empty_doc()
+        let doc2 = match sang.scene.ops.scene_apply(doc, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(45.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc2, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+        let _ = editor_update(mut s, .Nudge { dx: 0.0f32, dy: 1.0f32, dz: 0.0f32 })
+        assert s.reload_conflict
+        editor_do_save(mut s)
+        assert s.reload_conflict
+        assert std.sys.Fs.read_text(scene_path.clone())? == sang.scene.scene_write(doc2)
+        let _ = editor_update(mut s, .Undo)
+        assert s.reload_conflict
+        let _ = editor_update(mut s, .Redo)
+        assert s.reload_conflict
+        let local_text = editor_canonical(s)
+        let target = std.path.join(dir, "conflict-2.scene")
+        editor_save_as(mut s, target.clone())
+        assert !s.reload_conflict
+        assert !editor_dirty(s)
+        assert s.scene_path == target
+        assert std.sys.Fs.read_text(target.clone())? == local_text
+        assert std.sys.Fs.read_text(scene_path.clone())? == sang.scene.scene_write(doc2)
+        let _ = editor_update(mut s, .Undo)
+        assert editor_dirty(s)
+        let _ = editor_update(mut s, .Redo)
+        assert !editor_dirty(s)
+        let doc3 = match sang.scene.ops.scene_apply(doc2, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(90.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc3, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Unchanged
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        assert sang.scene.scene_save_file(doc3, target.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+    }
+}
+
+test "save elsewhere: refusals are explicit and leave files and state intact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-saveas-refuse-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "refuse.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        let before = editor_canonical(s)
+        editor_save_as(mut s, "  ")
+        assert s.status.contains("empty path")
+        assert s.scene_path == scene_path
+        editor_save_as(mut s, scene_path.clone())
+        assert s.status.contains("is the current file")
+        let other = std.path.join(dir, "other")
+        std.sys.Fs.make_dir_all(other.clone())?
+        editor_save_as(mut s, std.path.join(other.clone(), "x.scene"))
+        assert s.status.contains("same folder")
+        editor_save_as(mut s, std.path.join(std.path.join(dir, "missing"), "x.scene"))
+        assert s.status.contains("folder not found")
+        let taken = std.path.join(dir, "taken.scene")
+        std.sys.Fs.write(taken.clone(), std.bytes.of_str("keep me"))?
+        editor_save_as(mut s, taken.clone())
+        assert s.status.contains("already exists")
+        assert std.sys.Fs.read_text(taken.clone())? == "keep me"
+        assert s.scene_path == scene_path
+        assert editor_dirty(s)
+        assert std.sys.Fs.read_text(scene_path.clone())? == text
+        assert !(std.sys.Fs.exists(std.path.join(dir, "refuse-2.scene")) ?? false)
+        editor_save_elsewhere(mut s)
+        assert s.scene_path.ends_with("refuse-2.scene")
+        assert std.sys.Fs.read_text(s.scene_path)? == before
+        assert std.sys.Fs.read_text(scene_path)? == text
+    }
+}
+
+test "reload: disk change between polls without alert, and a deleted then recreated file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-poll-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "poll.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let doc = test_parse(text) ?? test_empty_doc()
+        let doc2 = match sang.scene.ops.scene_apply(doc, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(45.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc2, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Reloaded
+        assert !s.reload_conflict
+        assert !editor_dirty(s)
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        let doc3 = match sang.scene.ops.scene_apply(doc2, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(90.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc3, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+        let doc4 = match sang.scene.ops.scene_apply(doc3, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(135.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc4, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+        let gone_path = std.path.join(dir, "gone.scene")
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.write(gone_path.clone(), std.bytes.of_str(text))?
+            let rm = std.sys.command("rm")
+            std.sys.arg(mut rm, "-f")
+            std.sys.arg(mut rm, gone_path.clone())
+            let _ = std.sys.Process.run(rm)?
+        }
+        // On Windows the file was never created: same state as after a deletion
+        // (std.sys.Fs has no unlink); on POSIX it was really removed above.
+        let s2 = match test_state_from(text, gone_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        assert editor_reload_check(mut s2) == .Failed
+        assert s2.status.contains("Reload failed")
+        assert sang.scene.scene_save_file(doc2, gone_path.clone()) is .Ok
+        assert editor_reload_check(mut s2) == .Reloaded
+        assert !s2.reload_conflict
+    }
+}
+
+test "save elsewhere: the conflict demo captures the choice headlessly" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let td = std.r#test.TempDir.with_prefix("sang-editor-saveas-ui-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = td.path()
+            let scene_file = std.path.join(dir, "demo.scene")
+            std.sys.Fs.write(scene_file, std.bytes.of_str(TEST_MINI_SCENE))?
+            let png_file = std.path.join(dir, "conflict.png")
+            let opts = EditorOptions {
+                scene_path: scene_file.clone()
+                width: 1280.0f32
+                height: 720.0f32
+                headless: true
+                shot: png_file.clone()
+                demo: "conflict"
+                work_dir: std.path.join(dir, "work")
+                timeout_ms: 10000u64
+            }
+            let app = match editor_setup(opts) {
+                .Ok(a) => a,
+                .Err(_) => { assert false; return },
+            }
+            assert app.state.reload_conflict
+            assert editor_run_headless(mut app, opts) == 0u8
+            let bytes = std.sys.Fs.read(png_file)?
+            assert bytes.len() > 20000u64
+            assert bytes[0u64] == 0x89u8 && bytes[1u64] == 0x50u8 && bytes[2u64] == 0x4eu8 && bytes[3u64] == 0x47u8
+            assert std.sys.Fs.read_text(scene_file)? != editor_canonical(app.state)
+        }
+    }
+}
+
 test "open and export: street opens clean and exports a standalone folder" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("sang-editor-export-")?
@@ -1415,6 +1607,247 @@ test "smoke headless: editor captures are reproducible and studio panel controls
             assert editor_run_headless(mut app_c, opts_c) == 0u8
             let c = std.sys.Fs.read(png_c)?
             assert c.len() > 20000u64
+        }
+    }
+}
+
+// ============================================================================
+// PR #43: the prepared static submission owns its plan (guarantee by
+// construction) and the editor follows live plan edits.
+// ============================================================================
+
+const R43_MINI_V1: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (0.0, 0.0, 0.0)\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n"
+
+const R43_MINI_V2: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (9.0, 0.0, 0.0)\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n"
+
+const R43_MINI_V3: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (0.0, 0.0, 0.0)\n  tint = (1.0, 0.0, 0.0, 1.0)\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n"
+
+const R43_MINI_V4: str = "format 1\n\nmodel can {\n  path = \"assets/models/prop_a1_debris_can_lo.glb\"\n}\n\ninstance box_a {\n  model = can\n  position = (0.0, 0.0, 0.0)\n}\n\ninstance box_b {\n  model = can\n  position = (4.0, 0.0, 0.0)\n}\n\ncamera main {\n  projection = ortho\n  eye = (8.0, 10.0, 8.0)\n  target = (0.0, 0.0, 0.0)\n  half_height = 6.0\n}\n"
+
+fn r43_gpu_setup() -> ui.Window needs { ui.WindowHost, sang.core.render_api.GpuHost } {
+    let sh = ui.Window.open(64.0f32, 64.0f32, "r43", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    assert sh.is_open()
+    assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+    let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+    sh
+}
+
+/// Expected decor matrix of an instance at (x, 0, 0) with yaw 0 and scale 1.
+fn r43_matrix_at(x: f32) -> math.Mat4 {
+    let tr = sang.render.ModelTransform {
+        position: math.Vec3.new(x, 0.0f32, 0.0f32),
+        yaw: 0.0f32,
+        scale: 1.0f32,
+        tint: ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
+    }
+    sang.render.model_matrix(tr)
+}
+
+fn r43_plan(text: str) -> Option<sang.scene.runtime.SceneRuntimePlan> {
+    let d = test_parse(text)?
+    let res = sang.scene.runtime.scene_plan(d)
+    match move res {
+        .Ok(p) => Option.Some { value: p },
+        .Err(_) => Option.None,
+    }
+}
+
+fn r43_load(text: str) -> Option<sang.scene.runtime.SceneLoadedModels> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let d = test_parse(text)?
+    let res = sang.scene.render.scene_load_models_sync(d, "")
+    match move res {
+        .Ok(l) => Option.Some { value: l },
+        .Err(_) => Option.None,
+    }
+}
+
+test "prepared static: a fresh preparation submits its own matrices" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let loaded = match r43_load(R43_MINI_V1) { .Some(l) => l, .None => { assert false; return } }
+            defer sang.scene.render.scene_loaded_models_free(loaded)
+            let plan = match r43_plan(R43_MINI_V1) { .Some(p) => p, .None => { assert false; return } }
+            let prep = sang.scene.render.scene_prepare_static(move plan, loaded)
+            sang.render.gpu_begin_frame()
+            let res = sang.scene.render.scene_submit_static(prep, loaded)
+            assert res.is_ok()
+            let insts = sang.render.gpu_read_instances()
+            assert insts.len() == 1u64
+            assert insts[0u64].model == r43_matrix_at(0.0f32)
+        }
+    }
+}
+
+test "prepared static: take the plan back, modify it, re-prepare and submit updated matrices" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let loaded = match r43_load(R43_MINI_V1) { .Some(l) => l, .None => { assert false; return } }
+            defer sang.scene.render.scene_loaded_models_free(loaded)
+            let plan = match r43_plan(R43_MINI_V1) { .Some(p) => p, .None => { assert false; return } }
+            let prep = sang.scene.render.scene_prepare_static(move plan, loaded)
+            // Taking the plan back consumes the preparation: the old
+            // preparation cannot be submitted anymore.
+            let plan2 = sang.scene.render.scene_prepared_take_plan(move prep)
+            plan2.instances[0u64].position.x = 9.0f32
+            let prep2 = sang.scene.render.scene_prepare_static(move plan2, loaded)
+            sang.render.gpu_begin_frame()
+            let res = sang.scene.render.scene_submit_static(prep2, loaded)
+            assert res.is_ok()
+            let insts = sang.render.gpu_read_instances()
+            assert insts.len() == 1u64
+            assert insts[0u64].model == r43_matrix_at(9.0f32)
+            assert insts[0u64].model != r43_matrix_at(0.0f32)
+        }
+    }
+}
+
+test "prepared static: zone change with the same models re-prepares and submits" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let loaded = match r43_load(R43_MINI_V1) { .Some(l) => l, .None => { assert false; return } }
+            defer sang.scene.render.scene_loaded_models_free(loaded)
+            let plan = match r43_plan(R43_MINI_V1) { .Some(p) => p, .None => { assert false; return } }
+            let prep = sang.scene.render.scene_prepare_static(move plan, loaded)
+            let plan2 = sang.scene.render.scene_prepared_take_plan(move prep)
+            // Zone B: two instances of the same model at new positions.
+            let inst_b1 = sang.scene.runtime.SceneInstancePlan {
+                id: "b1", source_id: "b1", model: "can",
+                position: math.Vec3.new(3.0f32, 0.0f32, 0.0f32),
+                yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+                tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+            }
+            let inst_b2 = sang.scene.runtime.SceneInstancePlan {
+                id: "b2", source_id: "b2", model: "can",
+                position: math.Vec3.new(5.0f32, 0.0f32, 0.0f32),
+                yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+                tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+            }
+            plan2.instances = [inst_b1, inst_b2]
+            let prep2 = sang.scene.render.scene_prepare_static(move plan2, loaded)
+            sang.render.gpu_begin_frame()
+            let res = sang.scene.render.scene_submit_static(prep2, loaded)
+            assert res.is_ok()
+            let insts = sang.render.gpu_read_instances()
+            assert insts.len() == 2u64
+            assert insts[0u64].model == r43_matrix_at(3.0f32)
+            assert insts[1u64].model == r43_matrix_at(5.0f32)
+        }
+    }
+}
+
+test "prepared static: submit refuses a preparation made before a model reload" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let l1 = match r43_load(R43_MINI_V1) { .Some(l) => l, .None => { assert false; return } }
+            let plan = match r43_plan(R43_MINI_V1) { .Some(p) => p, .None => { assert false; return } }
+            let prep = sang.scene.render.scene_prepare_static(move plan, l1)
+            sang.scene.render.scene_loaded_models_free(l1)
+            let l2 = match r43_load(R43_MINI_V1) { .Some(l) => l, .None => { assert false; return } }
+            defer sang.scene.render.scene_loaded_models_free(l2)
+            assert l2.fingerprint != l1.fingerprint
+            sang.render.gpu_begin_frame()
+            let res = sang.scene.render.scene_submit_static(prep, l2)
+            assert res.is_err()
+            match res {
+                .Err(e) => assert e is sang.scene.render.StaticSubmitError.StaleModels,
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "editor: live move, tint, add, remove and undo follow into the submitted decor" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let d1 = match test_parse(R43_MINI_V1) { .Some(d) => d, .None => { assert false; return } }
+            let plan1 = match r43_plan(R43_MINI_V1) { .Some(p) => p, .None => { assert false; return } }
+            let cam = plan1.cameras[0u64].clone()
+            let r = editor_render_new()
+            // v1: one instance at the origin.
+            editor_render_sync(mut r, d1, "", 1u64, 0u64, cam)
+            assert r.ok
+            assert editor_render_frame(r, 64.0f32, 64.0f32)
+            let i1 = sang.render.gpu_read_instances()
+            assert i1.len() == 1u64
+            assert i1[0u64].model == r43_matrix_at(0.0f32)
+            // v2: the instance moved to x=9.
+            let d2 = match test_parse(R43_MINI_V2) { .Some(d) => d, .None => { assert false; return } }
+            editor_render_sync(mut r, d2, "", 2u64, 0u64, cam)
+            assert r.ok
+            assert editor_render_frame(r, 64.0f32, 64.0f32)
+            let i2 = sang.render.gpu_read_instances()
+            assert i2.len() == 1u64
+            assert i2[0u64].model == r43_matrix_at(9.0f32)
+            // v3: the instance is retinted red.
+            let d3 = match test_parse(R43_MINI_V3) { .Some(d) => d, .None => { assert false; return } }
+            editor_render_sync(mut r, d3, "", 3u64, 0u64, cam)
+            assert r.ok
+            assert editor_render_frame(r, 64.0f32, 64.0f32)
+            let i3 = sang.render.gpu_read_instances()
+            assert i3.len() == 1u64
+            assert i3[0u64].tint[0u64] == 1.0f32
+            assert i3[0u64].tint[1u64] == 0.0f32
+            assert i3[0u64].tint[2u64] == 0.0f32
+            // v4: a second instance is added.
+            let d4 = match test_parse(R43_MINI_V4) { .Some(d) => d, .None => { assert false; return } }
+            editor_render_sync(mut r, d4, "", 4u64, 0u64, cam)
+            assert r.ok
+            assert editor_render_frame(r, 64.0f32, 64.0f32)
+            let i4 = sang.render.gpu_read_instances()
+            assert i4.len() == 2u64
+            assert i4[1u64].model == r43_matrix_at(4.0f32)
+            // v5: back to the v1 document (remove, and what undo restores).
+            editor_render_sync(mut r, d1, "", 5u64, 0u64, cam)
+            assert r.ok
+            assert editor_render_frame(r, 64.0f32, 64.0f32)
+            let i5 = sang.render.gpu_read_instances()
+            assert i5.len() == 1u64
+            assert i5[0u64].model == r43_matrix_at(0.0f32)
+            editor_render_free(mut r)
+        }
+    }
+}
+
+// Regression: a document change outside the instances must reach the prepared plan.
+test "editor: a live ambient edit follows into the prepared plan" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let sh = r43_gpu_setup()
+            defer sh.close()
+            defer sang.scene.render.gpu_detach()
+            let d1 = match test_parse("${R43_MINI_V1}\nambient {\n  exposure = 1.0\n}\n") { .Some(d) => d, .None => { assert false; return } }
+            let d2 = match test_parse("${R43_MINI_V1}\nambient {\n  exposure = 2.5\n}\n") { .Some(d) => d, .None => { assert false; return } }
+            let plan1 = match r43_plan(R43_MINI_V1) { .Some(p) => p, .None => { assert false; return } }
+            let cam = plan1.cameras[0u64].clone()
+            let r = editor_render_new()
+            editor_render_sync(mut r, d1, "", 1u64, 0u64, cam)
+            assert r.ok
+            editor_render_sync(mut r, d2, "", 2u64, 0u64, cam)
+            assert r.ok
+            let exposure = match r.prepared {
+                .Some(p) => sang.scene.render.scene_prepared_plan(p).ambient.exposure,
+                .None => 0.0f32,
+            }
+            assert exposure == 2.5f32
+            editor_render_free(mut r)
         }
     }
 }

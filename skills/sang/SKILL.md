@@ -376,6 +376,7 @@ let _ = sh.present(mut scene, kind, active)        // the 3D pass triggers here
 - Uniforms: `gpu_set_view_proj(math.Mat4)`, `gpu_set_eye`, `gpu_set_light_dir`,
   `gpu_set_clear_color(r,g,b,a)` (linear), `gpu_set_ambient`.
 - `gpu_frame_stats()`: counters; `gpu_last_error()`: error code.
+- Windows: `gpu_attach` refuses with `GPU_ERR_NO_DXC` when `dxcompiler.dll`/`dxil.dll` are not loadable (without them D3D12 falls back to FXC and renders incomplete frames while reporting success); put the DXC redist next to the executable or on PATH (https://github.com/microsoft/DirectXShaderCompiler/releases).
 - On this path the root background must be **transparent** (otherwise it
   covers the 3D); the HUD composites above normally.
 
@@ -775,7 +776,10 @@ The visual editor is the workspace program package `sang_editor` in `editor/`
 window, or `--headless --shot <png>` for the same UI + 3D path offscreen. It
 uses the scene file as the single source of truth and every mutation is a
 `sang.scene.SceneOp` on `sang.scene.ops.SceneHistory`. See `docs/api/editor.md` and
-`docs/api/editor-messages.md`.
+`docs/api/editor-messages.md`. During a disk conflict the toolbar offers Overwrite, Save elsewhere
+(writes the local version to the first free same-folder `<stem>-N.scene` and
+follows it, refusing existing targets, symbolic links and other folders) and
+Discard edits; none of the three is the default action.
 
 ```sh
 ./scripts/blood build sang_editor.main --release -o out/sang-editor
@@ -790,6 +794,9 @@ env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
 # inline color picker capture
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --headless --shot editor-color.png --demo color
+# disk conflict choices (simulated, never writes the scene)
+env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
+  --headless --shot editor-conflict.png --demo conflict
 # studio shell: pointer drags and focused-arrow resizing (width >= 960)
 env -u LD_LIBRARY_PATH ./out/sang-editor --scene examples/street/street.scene \
   --width 1280 --height 720 --headless --shot editor-studio.png --demo studio

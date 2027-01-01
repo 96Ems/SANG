@@ -1,24 +1,192 @@
 /// Tests of the build broad phases: the per-collider build gives exactly the
-/// grid a naive all-pairs reference gives, the fast edge test answers exactly
-/// like the general segment test, and blocked cells match one broad-phase
-/// query per cell.
+/// grid an independent all-pairs reference gives, the stored edge answers
+/// match an exact all-pairs segment test, and blocked cells match an
+/// independent per-cell overlap test. The reference math (orient,
+/// point-segment, segment-segment, segment-box and shape distances) is
+/// written in this file and shares no code with the implementation; the
+/// algebra mirrors the implementation on purpose so results compare bit for
+/// bit, and any change to the implementation's math shows up as a diff.
 namespace sang.nav.grid
 
-/// Naive reference build: one broad-phase query per cell for blocked cells,
-/// every cell against every shape for the near lists, then the same finish.
-/// Kept only in tests.
+priv const NB_SQRT2: f32 = 1.41421356f32
+
+/// Cross product (q - p) x (r - p): the orient test of the reference.
+priv fn nb_orient(px: f32, pz: f32, qx: f32, qz: f32, rx: f32, rz: f32) -> f32 {
+    (qx - px) * (rz - pz) - (qz - pz) * (rx - px)
+}
+
+/// Squared distance from point (px, pz) to segment (ax, az)-(bx, bz).
+priv fn nb_pt_seg_d2(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+    let sx = bx - ax
+    let sz = bz - az
+    let l2 = sx * sx + sz * sz
+    let t = 0.0f32
+    if l2 > 0.0f32 {
+        t = ((px - ax) * sx + (pz - az) * sz) / l2
+    }
+    if t < 0.0f32 { t = 0.0f32 }
+    if t > 1.0f32 { t = 1.0f32 }
+    let ex = ax + sx * t - px
+    let ez = az + sz * t - pz
+    ex * ex + ez * ez
+}
+
+/// Squared distance between two segments: 0 when they cross, else the
+/// smallest endpoint-to-segment distance.
+priv fn nb_seg_seg_d2(ax: f32, az: f32, bx: f32, bz: f32, cx: f32, cz: f32, dx: f32, dz: f32) -> f32 {
+    let o1 = nb_orient(ax, az, bx, bz, cx, cz)
+    let o2 = nb_orient(ax, az, bx, bz, dx, dz)
+    let o3 = nb_orient(cx, cz, dx, dz, ax, az)
+    let o4 = nb_orient(cx, cz, dx, dz, bx, bz)
+    if o1 * o2 < 0.0f32 && o3 * o4 < 0.0f32 { return 0.0f32 }
+    let m = nb_pt_seg_d2(cx, cz, ax, az, bx, bz)
+    let d = nb_pt_seg_d2(dx, dz, ax, az, bx, bz)
+    if d < m { m = d }
+    let e = nb_pt_seg_d2(ax, az, cx, cz, dx, dz)
+    if e < m { m = e }
+    let f = nb_pt_seg_d2(bx, bz, cx, cz, dx, dz)
+    if f < m { m = f }
+    m
+}
+
+/// Squared distance from segment (ax, az)-(bx, bz) to a box: 0 when an
+/// endpoint is inside, else the smallest distance to the four edges.
+priv fn nb_seg_box_d2(ax: f32, az: f32, bx: f32, bz: f32, box: sang.collision.CollisionAabb) -> f32 {
+    let x0 = if box.min_x < box.max_x { box.min_x } else { box.max_x }
+    let x1 = if box.min_x < box.max_x { box.max_x } else { box.min_x }
+    let z0 = if box.min_z < box.max_z { box.min_z } else { box.max_z }
+    let z1 = if box.min_z < box.max_z { box.max_z } else { box.min_z }
+    if ax >= x0 && ax <= x1 && az >= z0 && az <= z1 { return 0.0f32 }
+    if bx >= x0 && bx <= x1 && bz >= z0 && bz <= z1 { return 0.0f32 }
+    let m = nb_seg_seg_d2(ax, az, bx, bz, x0, z0, x1, z0)
+    let d = nb_seg_seg_d2(ax, az, bx, bz, x1, z0, x1, z1)
+    if d < m { m = d }
+    let e = nb_seg_seg_d2(ax, az, bx, bz, x1, z1, x0, z1)
+    if e < m { m = e }
+    let f = nb_seg_seg_d2(ax, az, bx, bz, x0, z1, x0, z0)
+    if f < m { m = f }
+    m
+}
+
+/// Distance from a point to a shape surface (negative inside a circle).
+priv fn nb_point_shape_dist(shape: sang.collision.CollisionShape, px: f32, pz: f32) -> f32 {
+    match shape {
+        .Circle { circle } => std.f32.sqrt(nb_pt_seg_d2(circle.x, circle.z, px, pz, px, pz)) - circle.radius,
+        .Box { box } => std.f32.sqrt(nb_seg_box_d2(px, pz, px, pz, box)),
+    }
+}
+
+/// Exact test: does the shape come within limit of the segment?
+priv fn nb_shape_within(shape: sang.collision.CollisionShape, ax: f32, az: f32, bx: f32, bz: f32, limit: f32) -> bool {
+    match shape {
+        .Circle { circle } => {
+            let lim = limit + circle.radius
+            nb_pt_seg_d2(circle.x, circle.z, ax, az, bx, bz) < lim * lim
+        },
+        .Box { box } => {
+            let lo_x = if ax < bx { ax } else { bx }
+            let hi_x = if ax < bx { bx } else { ax }
+            let lo_z = if az < bz { az } else { bz }
+            let hi_z = if az < bz { bz } else { az }
+            let bx0 = if box.min_x < box.max_x { box.min_x } else { box.max_x }
+            let bx1 = if box.min_x < box.max_x { box.max_x } else { box.min_x }
+            let bz0 = if box.min_z < box.max_z { box.min_z } else { box.max_z }
+            let bz1 = if box.min_z < box.max_z { box.max_z } else { box.min_z }
+            if hi_x < bx0 - limit || lo_x > bx1 + limit || hi_z < bz0 - limit || lo_z > bz1 + limit { return false }
+            nb_seg_box_d2(ax, az, bx, bz, box) < limit * limit
+        },
+    }
+}
+
+/// Independent blocked-cell test: the circle at (x, z) must be contained in
+/// the bounds and overlap no collider, tested all-pairs against every
+/// collider (no broad phase). Test worlds use finite positive values, so the
+/// input cleaning of the collision module is a no-op here.
+priv fn nb_cell_blocked(world: sang.collision.CollisionWorld, x: f32, z: f32, radius: f32) -> bool {
+    if world.has_bounds {
+        let b = world.bounds
+        let b0x = if b.min_x <= b.max_x { b.min_x } else { b.max_x }
+        let b1x = if b.min_x <= b.max_x { b.max_x } else { b.min_x }
+        let b0z = if b.min_z <= b.max_z { b.min_z } else { b.max_z }
+        let b1z = if b.min_z <= b.max_z { b.max_z } else { b.min_z }
+        let inside = b0x <= x - radius && x + radius <= b1x && b0z <= z - radius && z + radius <= b1z
+        if !inside { return true }
+    }
+    let total = sang.collision.world_count(world)
+    for i in 0..total {
+        match sang.collision.world_collider(world, i) {
+            .Some(.Circle { circle }) => {
+                let dx = x - circle.x
+                let dz = z - circle.z
+                let sum = radius + circle.radius
+                if dx * dx + dz * dz <= sum * sum { return true }
+            },
+            .Some(.Box { box }) => {
+                let x0 = if box.min_x <= box.max_x { box.min_x } else { box.max_x }
+                let x1 = if box.min_x <= box.max_x { box.max_x } else { box.min_x }
+                let z0 = if box.min_z <= box.max_z { box.min_z } else { box.max_z }
+                let z1 = if box.min_z <= box.max_z { box.max_z } else { box.min_z }
+                let qx = if x < x0 { x0 } else { if x > x1 { x1 } else { x } }
+                let qz = if z < z0 { z0 } else { if z > z1 { z1 } else { z } }
+                let dx = x - qx
+                let dz = z - qz
+                if dx * dx + dz * dz <= radius * radius { return true }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Every collider of the world, in index order.
+priv fn nb_world_shapes(world: sang.collision.CollisionWorld) -> Vec<sang.collision.CollisionShape> {
+    let shapes: Vec<sang.collision.CollisionShape> = []
+    let total = sang.collision.world_count(world)
+    for i in 0..total {
+        match sang.collision.world_collider(world, i) {
+            .Some(sh) => { shapes.push(sh) },
+            .None => {},
+        }
+    }
+    shapes
+}
+
+/// Exact all-pairs segment test against every collider plus the bounds.
+priv fn nb_seg_clear_world(world: sang.collision.CollisionWorld, ax: f32, az: f32, bx: f32, bz: f32, radius: f32) -> bool {
+    if world.has_bounds {
+        let b = world.bounds
+        let b0x = if b.min_x <= b.max_x { b.min_x } else { b.max_x }
+        let b1x = if b.min_x <= b.max_x { b.max_x } else { b.min_x }
+        let b0z = if b.min_z <= b.max_z { b.min_z } else { b.max_z }
+        let b1z = if b.min_z <= b.max_z { b.max_z } else { b.min_z }
+        let ina = b0x <= ax - radius && ax + radius <= b1x && b0z <= az - radius && az + radius <= b1z
+        let inb = b0x <= bx - radius && bx + radius <= b1x && b0z <= bz - radius && bz + radius <= b1z
+        if !ina || !inb { return false }
+    }
+    let shapes = nb_world_shapes(world)
+    for j in 0..shapes.len() {
+        if nb_shape_within(shapes[j], ax, az, bx, bz, radius) { return false }
+    }
+    true
+}
+
+/// Independent naive reference build: all-pairs blocked test, all-pairs near
+/// lists, per-centre clearance, and exact edge tests over the near lists of
+/// both endpoints (any shape within radius of an edge lies within the near
+/// limit of an endpoint centre, so nothing is missed). Shares no code with
+/// the implementation.
 priv fn nb_naive_build(world: sang.collision.CollisionWorld, cell: f32, origin_x: f32, origin_z: f32, w: u64, h: u64, radius: f32) -> NavGrid {
     let c = if cell > 0.0f32 { cell } else { 1.0f32 }
-    let shapes = nav_world_shapes(world)
+    let shapes = nb_world_shapes(world)
     let blocked: Vec<bool> = []
     for cz in 0..h {
         for cx in 0..w {
             let x = origin_x + (cx.to_f32() + 0.5f32) * c
             let z = origin_z + (cz.to_f32() + 0.5f32) * c
-            blocked.push(nav_cell_blocked(world, x, z, radius))
+            blocked.push(nb_cell_blocked(world, x, z, radius))
         }
     }
-    let limit = nav_near_limit(c, radius)
+    let limit = c * NB_SQRT2 * 0.5f32 + radius + 0.0001f32
     let near_start: Vec<u64> = []
     let near_ids: Vec<u64> = []
     for cz in 0..h {
@@ -27,13 +195,61 @@ priv fn nb_naive_build(world: sang.collision.CollisionWorld, cell: f32, origin_x
             let x = origin_x + (cx.to_f32() + 0.5f32) * c
             let z = origin_z + (cz.to_f32() + 0.5f32) * c
             for j in 0..shapes.len() {
-                if nav_shape_within(shapes[j], x, z, x, z, limit) { near_ids.push(j) }
+                if nb_shape_within(shapes[j], x, z, x, z, limit) { near_ids.push(j) }
             }
         }
     }
     near_start.push(near_ids.len())
-    let g = NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked, shapes: shapes, bounded: world.has_bounds, bounds: world.bounds, near_start: near_start, near_ids: near_ids, edge_ok: Vec.filled<bool>(w * h * 8u64, false) }
-    navgrid_finish(move g)
+    let half = c * NB_SQRT2 * 0.5f32
+    let cap = half + radius + 0.001f32
+    let clear: Vec<f32> = Vec.filled<f32>(w * h, cap)
+    for cz in 0..h {
+        for cx in 0..w {
+            let ci = cz * w + cx
+            let x = origin_x + (cx.to_f32() + 0.5f32) * c
+            let z = origin_z + (cz.to_f32() + 0.5f32) * c
+            let best = cap
+            let j = near_start[ci]
+            while j < near_start[ci + 1u64] {
+                let d = nb_point_shape_dist(shapes[near_ids[j]], x, z)
+                if d < best { best = d }
+                j += 1u64
+            }
+            clear[ci] = best
+        }
+    }
+    let edge_ok: Vec<bool> = Vec.filled<bool>(w * h * 8u64, false)
+    for cz in 0..h {
+        for cx in 0..w {
+            let ci = cz * w + cx
+            if blocked[ci] { continue }
+            let ax = origin_x + (cx.to_f32() + 0.5f32) * c
+            let az = origin_z + (cz.to_f32() + 0.5f32) * c
+            for k in 0..8u64 {
+                let d = NAV_DIRS[k]
+                let nx = cx.to_i64() + d.0
+                let nz = cz.to_i64() + d.1
+                if nx < 0i64 || nz < 0i64 || nx >= w.to_i64() || nz >= h.to_i64() { continue }
+                let ni = (nz * w.to_i64() + nx).to_u64()
+                if blocked[ni] { continue }
+                let bx = origin_x + (nx.to_f32() + 0.5f32) * c
+                let bz = origin_z + (nz.to_f32() + 0.5f32) * c
+                let ok = true
+                let j = near_start[ci]
+                while j < near_start[ci + 1u64] {
+                    if nb_shape_within(shapes[near_ids[j]], ax, az, bx, bz, radius) { ok = false }
+                    j += 1u64
+                }
+                let j2 = near_start[ni]
+                while j2 < near_start[ni + 1u64] {
+                    if nb_shape_within(shapes[near_ids[j2]], ax, az, bx, bz, radius) { ok = false }
+                    j2 += 1u64
+                }
+                edge_ok[ci * 8u64 + k] = ok
+            }
+        }
+    }
+    NavGrid { cell: c, origin_x: origin_x, origin_z: origin_z, w: w, h: h, radius: radius, blocked: blocked, shapes: shapes, bounded: world.has_bounds, bounds: world.bounds, near_start: near_start, near_ids: near_ids, edge_ok: edge_ok, clear: clear }
 }
 
 priv fn nb_eq_u64(a: Vec<u64>, b: Vec<u64>) -> bool {
@@ -106,7 +322,7 @@ test "navgrid build: per-collider broad phases match the naive reference" {
     assert nb_eq_bool(g.edge_ok, g2.edge_ok)
 }
 
-test "navgrid build: the fast edge test answers like the general segment test" {
+test "navgrid build: the stored edge answers match the exact all-pairs segment test" {
     let r = 0.4f32
     for w in 0u64..20u64 {
         let rng = NsRng { s: 61000u64 + w * 7919u64 }
@@ -125,13 +341,13 @@ test "navgrid build: the fast edge test answers like the general segment test" {
                 let ni = (nz * 40i64 + nx).to_u64()
                 if navgrid_blocked(g, ni) { continue }
                 let b = navgrid_center(g, ni)
-                assert g.edge_ok[ci * 8u64 + k] == nav_segment_clear(g, a.0, a.1, b.0, b.1)
+                assert g.edge_ok[ci * 8u64 + k] == nb_seg_clear_world(world, a.0, a.1, b.0, b.1, r)
             }
         }
     }
 }
 
-test "navgrid build: blocked cells match one broad-phase query per cell" {
+test "navgrid build: blocked cells match the independent per-cell overlap test" {
     let r = 0.4f32
     for w in 0u64..20u64 {
         let rng = NsRng { s: 71000u64 + w * 7919u64 }
@@ -142,7 +358,7 @@ test "navgrid build: blocked cells match one broad-phase query per cell" {
                 let x = (cx.to_f32() + 0.5f32) * 0.5f32
                 let z = (cz.to_f32() + 0.5f32) * 0.5f32
                 let ci = cz * 40u64 + cx
-                assert navgrid_blocked(g, ci) == nav_cell_blocked(world, x, z, r)
+                assert navgrid_blocked(g, ci) == nb_cell_blocked(world, x, z, r)
             }
         }
     }

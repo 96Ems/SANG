@@ -65,7 +65,7 @@ dependencies, capabilities and test counts.
 
 ## Examples
 
-The 18 example packages in `examples/` double as headless proof boards and
+The 19 example packages in `examples/` double as headless proof boards and
 benchmarks; `examples/README.md` lists commands and expected reports.
 
 | Example package | Folder | Focus |
@@ -73,6 +73,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 | `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock and isometric projection |
 | `crowd` | `examples/crowd/` | Staged battle scene on the full GPU path and benchmark matrix |
 | `street` | `examples/street/` | Night street scene, asynchronous loading, materials, lights, fog, rain, culling and cinematic `cine.scene` |
+| `static_dense` | `examples/static_dense/` | Dense static-decor capture and benchmark: 2000 instances of nine existing models, prepared submission path |
 | `scale` | `examples/scale/` | Instance and character scaling with frame timings |
 | `normal_map` | `examples/normal_map/` | Armoured-door normal-map bake and capture board |
 | `puddle_normal` | `examples/puddle_normal/` | Wet ground with normal map: coherent puddle mask over perturbed shading |
@@ -96,6 +97,8 @@ host-side tests that need `GpuHostLive` or the real file system: GPU, glTF,
 texture, engine, audio-cost and the 15 resource/reload tests. All other
 library tests live in sibling `*_tests.blood` files; `docs/PACKAGES.md` and
 `docs/ARCHITECTURE.md` give the per-package counts.
+
+`sang.test_support.gpu_fault` (`sang/test_support/gpu_fault/`) is test-only GPU failure injection: the `GpuHost.Refuse` layer refuses the n-th call of one kind (`FAULT_ARRAY`, `FAULT_SEND`, `FAULT_TEXTURE`, `FAULT_BUFFER`, `FAULT_SHADER`, `FAULT_DXC`) and forwards the rest. It is used by `sang.host_tests` and by the Street example tests; no production package names it. See `render-api.md`.
 
 The 10 vendor packages are `abi` (`vendor/abi/`), `image`,
 `math`, `ui`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`,

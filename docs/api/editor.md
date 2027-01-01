@@ -40,7 +40,8 @@ sang_editor [--scene <path>] [--width <px>] [--height <px>]
 
 - `--scene <path>` is required. The editor opens the file read-only; edits
   stay in memory until `Save` or message `Accept` writes the canonical scene
-  through `sang.scene.scene_save_file`.
+  through the editor verified atomic write (`std.sys.Fs.write_atomic` plus a
+  read-back comparison, the same primitive and check the MCP server uses).
 - `--width` / `--height` default to `1280` / `720`; minimum `640` x `480`,
   maximum `4096`. The shell is verified at `960x540`, `1280x720` and
   `2560x1440`; narrow windows show fewer workspace tabs.
@@ -106,8 +107,8 @@ failure, `3` scene not found, `4` invalid scene or setup error.
 disk text seen, the selected id, snap settings (`0.5 m` and `15 degrees` by
 default), findings, the model library, drag state, notes/message/field drafts
 and the message-box proposal. `editor_update(mut s, msg) -> Vec<EditorEffect>`
-is pure and returns host effects (`Check`, `Save`, `Export`, `ReloadFile`,
-`RunCommand`).
+is pure and returns host effects (`Check`, `Save`, `OverwriteDisk`, `Export`,
+`ReloadFile`, `DiscardEdits`, `SaveElsewhere`, `RunCommand`).
 
 Operations:
 
@@ -225,13 +226,24 @@ Operations:
   blocks edit/undo/redo messages until toggled off.
 - **Findings**: every `sang.scene.check.scene_check` finding is listed with its level,
   rule and target; clicking a row selects the finding target.
-- **Save** writes the canonical scene atomically. **Reload** checks the file on
+- **Save** writes the canonical scene through one verified atomic write
+  (`std.sys.Fs.write_atomic`, then the file is read back and compared; the same
+  primitive and check the MCP server uses). **Reload** checks the file on
   disk (also every 500 ms in the windowed loop): a clean working document
   reloads (refreshing notes, light and ambient drafts); unsaved local edits
   report a conflict in the status bar without overwriting or losing them.
   Editing, undo, redo and accepting a proposal cannot clear the conflict.
   **Overwrite** saves local edits only if the last observed disk contents
   still match; **Discard edits** reloads from disk after successful parsing.
+  **Save elsewhere** (toolbar button, conflict only) writes the local version
+  to the first free `<stem>-N.scene` next to the current file and then follows
+  it (file name in the status bar, disk watch, dirty state, undo/redo); the
+  current file is left untouched on disk. The underlying `editor_save_as`
+  refuses an empty path, the current file itself, a missing folder, a
+  different folder (relative model paths would break), a symbolic link or an
+  existing target - never a silent overwrite. The disk version is re-checked
+  just before the write and the written file is read back and verified. None
+  of the three conflict choices is the default action.
   The read before atomic replacement is not a lock against concurrent writers.
   **Export** writes a standalone folder like `sang scene export` (canonical
   `scene.scene` with paths rewritten to `models/<file>`, copied models, and
@@ -243,8 +255,16 @@ Operations:
   reads, parses and checks a scene, builds the model library and prepares the
   candidate path.
 - `editor_refresh_check(mut s)` reruns `sang.scene.check.scene_check`.
-- `editor_do_save(mut s)` saves canonical text and records the saved/disk
-  text.
+- `editor_do_save(mut s)` saves canonical text through `editor_write_verified`
+  (atomic replace + read-back check) and records the saved/disk text.
+- `editor_save_elsewhere(mut s)` implements the toolbar save-elsewhere choice:
+  first free `<stem>-N.scene` name next to the current file, then
+  `editor_save_as`.
+- `editor_save_as(mut s, path)` implements save elsewhere: explicit refusals
+  (empty path, current file, missing or different folder, symbolic link,
+  existing target), a disk re-check just before the shared atomic write, a
+  read-back verification, then the state follows the new file; the previous
+  file is left untouched on disk.
 - `editor_execute_command(mut s) -> EditorCommandOutcome` runs the configured
   command on the candidate scene with `SANG_EDITOR_SCENE`,
   `SANG_EDITOR_REQUEST` and `SANG_EDITOR_ORIGINAL` in its environment and a
