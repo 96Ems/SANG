@@ -655,6 +655,198 @@ test "reload: clean file change reloads, local edits conflict without loss" {
     }
 }
 
+
+test "save elsewhere: conflict keeps both versions and the editor follows the new file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-saveas-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "conflict.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        assert editor_dirty(s)
+        let doc = test_parse(text) ?? test_empty_doc()
+        let doc2 = match sang.scene.ops.scene_apply(doc, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(45.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc2, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+        let _ = editor_update(mut s, .Nudge { dx: 0.0f32, dy: 1.0f32, dz: 0.0f32 })
+        assert s.reload_conflict
+        editor_do_save(mut s)
+        assert s.reload_conflict
+        assert std.sys.Fs.read_text(scene_path.clone())? == sang.scene.scene_write(doc2)
+        let _ = editor_update(mut s, .Undo)
+        assert s.reload_conflict
+        let _ = editor_update(mut s, .Redo)
+        assert s.reload_conflict
+        let local_text = editor_canonical(s)
+        let target = std.path.join(dir, "conflict-2.scene")
+        editor_save_as(mut s, target.clone())
+        assert !s.reload_conflict
+        assert !editor_dirty(s)
+        assert s.scene_path == target
+        assert std.sys.Fs.read_text(target.clone())? == local_text
+        assert std.sys.Fs.read_text(scene_path.clone())? == sang.scene.scene_write(doc2)
+        let _ = editor_update(mut s, .Undo)
+        assert editor_dirty(s)
+        let _ = editor_update(mut s, .Redo)
+        assert !editor_dirty(s)
+        let doc3 = match sang.scene.ops.scene_apply(doc2, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(90.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc3, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Unchanged
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        assert sang.scene.scene_save_file(doc3, target.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+    }
+}
+
+test "save elsewhere: refusals are explicit and leave files and state intact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-saveas-refuse-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "refuse.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        let before = editor_canonical(s)
+        editor_save_as(mut s, "  ")
+        assert s.status.contains("empty path")
+        assert s.scene_path == scene_path
+        editor_save_as(mut s, scene_path.clone())
+        assert s.status.contains("is the current file")
+        let other = std.path.join(dir, "other")
+        std.sys.Fs.make_dir_all(other.clone())?
+        editor_save_as(mut s, std.path.join(other.clone(), "x.scene"))
+        assert s.status.contains("same folder")
+        editor_save_as(mut s, std.path.join(std.path.join(dir, "missing"), "x.scene"))
+        assert s.status.contains("folder not found")
+        let taken = std.path.join(dir, "taken.scene")
+        std.sys.Fs.write(taken.clone(), std.bytes.of_str("keep me"))?
+        editor_save_as(mut s, taken.clone())
+        assert s.status.contains("already exists")
+        assert std.sys.Fs.read_text(taken.clone())? == "keep me"
+        assert s.scene_path == scene_path
+        assert editor_dirty(s)
+        assert std.sys.Fs.read_text(scene_path.clone())? == text
+        assert !(std.sys.Fs.exists(std.path.join(dir, "refuse-2.scene")) ?? false)
+        editor_save_elsewhere(mut s)
+        assert s.scene_path.ends_with("refuse-2.scene")
+        assert std.sys.Fs.read_text(s.scene_path)? == before
+        assert std.sys.Fs.read_text(scene_path)? == text
+    }
+}
+
+test "reload: disk change between polls without alert, and a deleted then recreated file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-editor-poll-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let text = TEST_MINI_SCENE.clone()
+        let scene_path = std.path.join(dir, "poll.scene")
+        std.sys.Fs.write(scene_path.clone(), std.bytes.of_str(text))?
+        let s = match test_state_from(text, scene_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        let doc = test_parse(text) ?? test_empty_doc()
+        let doc2 = match sang.scene.ops.scene_apply(doc, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(45.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc2, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Reloaded
+        assert !s.reload_conflict
+        assert !editor_dirty(s)
+        let _ = editor_update(mut s, .Select { id: "box_a" })
+        let _ = editor_update(mut s, .Nudge { dx: 1.0f32, dy: 0.0f32, dz: 0.0f32 })
+        let doc3 = match sang.scene.ops.scene_apply(doc2, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(90.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc3, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+        let doc4 = match sang.scene.ops.scene_apply(doc3, .SetProperty { id: "spawn", key: "yaw", value: sang.scene.SceneValue.Float(135.0f32) }) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert sang.scene.scene_save_file(doc4, scene_path.clone()) is .Ok
+        assert editor_reload_check(mut s) == .Conflict
+        assert s.reload_conflict
+        let gone_path = std.path.join(dir, "gone.scene")
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.write(gone_path.clone(), std.bytes.of_str(text))?
+            let rm = std.sys.command("rm")
+            std.sys.arg(mut rm, "-f")
+            std.sys.arg(mut rm, gone_path.clone())
+            let _ = std.sys.Process.run(rm)?
+        }
+        // On Windows the file was never created: same state as after a deletion
+        // (std.sys.Fs has no unlink); on POSIX it was really removed above.
+        let s2 = match test_state_from(text, gone_path.clone(), dir, "") {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        assert editor_reload_check(mut s2) == .Failed
+        assert s2.status.contains("Reload failed")
+        assert sang.scene.scene_save_file(doc2, gone_path.clone()) is .Ok
+        assert editor_reload_check(mut s2) == .Reloaded
+        assert !s2.reload_conflict
+    }
+}
+
+test "save elsewhere: the conflict demo captures the choice headlessly" {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+            let td = std.r#test.TempDir.with_prefix("sang-editor-saveas-ui-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = td.path()
+            let scene_file = std.path.join(dir, "demo.scene")
+            std.sys.Fs.write(scene_file, std.bytes.of_str(TEST_MINI_SCENE))?
+            let png_file = std.path.join(dir, "conflict.png")
+            let opts = EditorOptions {
+                scene_path: scene_file.clone()
+                width: 1280.0f32
+                height: 720.0f32
+                headless: true
+                shot: png_file.clone()
+                demo: "conflict"
+                work_dir: std.path.join(dir, "work")
+                timeout_ms: 10000u64
+            }
+            let app = match editor_setup(opts) {
+                .Ok(a) => a,
+                .Err(_) => { assert false; return },
+            }
+            assert app.state.reload_conflict
+            assert editor_run_headless(mut app, opts) == 0u8
+            let bytes = std.sys.Fs.read(png_file)?
+            assert bytes.len() > 20000u64
+            assert bytes[0u64] == 0x89u8 && bytes[1u64] == 0x50u8 && bytes[2u64] == 0x4eu8 && bytes[3u64] == 0x47u8
+            assert std.sys.Fs.read_text(scene_file)? != editor_canonical(app.state)
+        }
+    }
+}
+
 test "open and export: street opens clean and exports a standalone folder" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("sang-editor-export-")?

@@ -1,0 +1,840 @@
+namespace sang.env.procgen
+
+// ============================================================================
+// sang::procgen_world - one description of a district, read by every consumer.
+//
+// Two kinds of content, kept apart:
+//   - structure, from the seed and the position only: biome, street network,
+//     goal, lots, yards (open cells at the edge of a street), building cells and
+//     the prop of each yard. A variant never changes it.
+//   - decor, from the seed, the position and the variant: building heights,
+//     room counts and door sides, prop kinds.
+// Every element has a stable id, a hash chain of (parent id, kind, key). Keys
+// are positions in the hierarchy (a lot index, a cell index), never a list
+// index, so an id is the same in every variant (a prop keeps its id and its
+// retouches when the decor changes).
+//
+// Streets: the four exits (mid-edge cells of the border) are the only fixed cells.
+// Arteries join them through one to three crossroads (hubs), by L-shaped paths
+// with jogs, so the streets bend and offset; some districts get a second route
+// between two exits. Dead ends and 2 x 2 squares then grow from the arteries: a
+// new cell is placed only when it has exactly one open neighbour, so every open
+// cell is reachable from the start by construction.
+// The same WorldDistrict gives the open-cell grid (navigation) and the solid
+// boxes (world_boxes: collision and, with sang.env.procgen_geometry, batcher
+// geometry). Interiors are described (rooms, door side) but no interior
+// geometry is built yet.
+//
+// Retouches are keyed by those ids: they are reapplied after a regeneration,
+// and a retouch whose target is gone is listed as an orphan, never applied to
+// another element.
+// Conventions as in procgen_surface: Y is up, the ground is XZ.
+// ============================================================================
+
+/// Kinds, the second key of every stable id (see world_id).
+pub const WORLD_KIND_DISTRICT: u64 = 1u64
+pub const WORLD_KIND_LAYOUT: u64 = 2u64
+pub const WORLD_KIND_BIOME: u64 = 3u64
+pub const WORLD_KIND_STREET: u64 = 4u64
+pub const WORLD_KIND_LOT: u64 = 5u64
+pub const WORLD_KIND_BUILDING: u64 = 6u64
+pub const WORLD_KIND_INTERIOR: u64 = 7u64
+pub const WORLD_KIND_OBJECT: u64 = 8u64
+pub const WORLD_KIND_DECOR: u64 = 9u64
+
+/// Cell index meaning "none": no goal, or no cell (cells run 0..81).
+pub const WORLD_NONE: u64 = 81u64
+
+/// Distance of a cell that no route reaches from the start.
+const WORLD_UNREACHED: u64 = 999u64
+
+/// Box kinds of world_boxes: a building cell, then the prop kinds (crate, drum).
+pub const WORLD_BOX_BUILDING: u32 = 0u32
+pub const WORLD_BOX_CRATE: u32 = 1u32
+pub const WORLD_BOX_DRUM: u32 = 2u32
+
+/// Largest absolute district index (dx or dz) a call may take. Beyond it the
+/// f32 world position (36 m per district) can no longer represent the 4 m cells
+/// and the prop offsets: measured, the first zero-width prop box appears at
+/// |dx| = 233017 (min_x = 2^23 m, f32 spacing 1 m) and prop box widths drift by
+/// up to 0.2 m from |dx| = 100000. world_district refuses larger indices with
+/// an empty district (no goal, no boxes) instead of emitting degenerate boxes.
+pub const WORLD_COORD_MAX: i64 = 200000i64
+
+/// The character of a district: how many streets grow, how many yards open and
+/// how tall its buildings are.
+@derive(Copy)
+pub enum WorldBiome {
+    Dense
+    Garden
+    Works
+}
+
+/// The name of a biome, as written in the JSON map.
+pub fn world_biome_name(b: WorldBiome) -> str {
+    match b {
+        .Dense => "dense",
+        .Garden => "garden",
+        .Works => "works",
+    }
+}
+
+/// An interior: rooms and the side of its door (0 north, 1 east, 2 south, 3 west).
+@derive(Copy)
+pub struct WorldInterior {
+    pub id: u64
+    pub rooms: u32
+    pub door_side: u32
+}
+
+/// A building on a lot: its solid cells, its height and its interior. A
+/// removed building keeps its place in the list with `live` false, so the
+/// indices and ids of the other elements never shift.
+pub struct WorldBuilding {
+    pub id: u64
+    pub lot: u64
+    pub height: f32
+    pub cells: Vec<u64>
+    pub interior: WorldInterior
+    pub live: bool = true
+}
+
+/// A prop on a yard cell, keyed by its lot. kind 0 is a crate (1.2 m high),
+/// kind 1 a drum (1.0 m).
+@derive(Copy)
+pub struct WorldObject {
+    pub id: u64
+    pub building: u64
+    pub lot: u64
+    pub kind: u32
+    pub cell: u64
+    pub x: f32
+    pub z: f32
+    pub live: bool = true
+}
+
+/// A district: its grid of 9 x 9 cells of 4 m, its goal cell (WORLD_NONE when
+/// the streets reach no other cell) and its elements. The start is the west
+/// mid-edge exit, cell 36.
+pub struct WorldDistrict {
+    pub id: u64
+    pub biome: WorldBiome
+    pub grid: ProcGrid
+    pub goal: u64
+    pub buildings: Vec<WorldBuilding> = []
+    pub objects: Vec<WorldObject> = []
+}
+
+/// A solid box in metres: a building cell or a prop. kind is a WORLD_BOX_*.
+@derive(Copy)
+pub struct WorldBox {
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    pub height: f32
+    pub kind: u32
+}
+
+/// Stable id of a child: a hash of its parent id, its kind and its key.
+pub fn world_id(parent: u64, kind: u64, key: u64) -> u64 {
+    sang.core.base.proc_hash4(parent, kind, key, 0u64)
+}
+
+/// Stable id of the district (dx, dz) of a world seed.
+pub fn world_district_id(seed: u64, dx: i64, dz: i64) -> u64 {
+    let root = world_id(seed, WORLD_KIND_DISTRICT, dx.to_u64())
+    world_id(root, WORLD_KIND_DISTRICT, dz.to_u64())
+}
+
+/// Neighbour of cell c in direction k (0 west, 1 east, 2 north, 3 south), or
+/// None outside the district.
+pub fn world_step(c: u64, k: u64) -> Option<u64> {
+    let col = (c % 9u64).to_i64()
+    let row = (c / 9u64).to_i64()
+    let nc = if k == 0u64 { col - 1i64 } else if k == 1u64 { col + 1i64 } else { col }
+    let nr = if k == 2u64 { row - 1i64 } else if k == 3u64 { row + 1i64 } else { row }
+    if nc < 0i64 || nr < 0i64 || nc >= 9i64 || nr >= 9i64 { return .None }
+    .Some((nr * 9i64 + nc).to_u64())
+}
+
+/// Number of open neighbours of cell c.
+fn world_open_count(g: ProcGrid, c: u64) -> u64 {
+    let n = 0u64
+    for k in 0u64..4u64 {
+        match world_step(c, k) {
+            .Some(m) => {
+                if g.open[m] { n += 1u64 }
+            },
+            .None => {},
+        }
+    }
+    n
+}
+
+/// Whether c lies in the margin-free interior (columns and rows 1 to 7), so a
+/// street never touches the neighbours' edges.
+fn world_interior(c: u64) -> bool {
+    let col = c % 9u64
+    let row = c / 9u64
+    col >= 1u64 && col <= 7u64 && row >= 1u64 && row <= 7u64
+}
+
+/// Whether c may become open as a street or yard: interior, closed, and with
+/// exactly one open neighbour (the cell it grows from).
+fn world_free_leaf(g: ProcGrid, c: u64) -> bool {
+    world_interior(c) && !g.open[c] && world_open_count(g, c) == 1u64
+}
+
+/// Breadth-first distances and parents of the open cells from `from`.
+fn world_bfs(g: ProcGrid, from: u64) -> (Vec<u64>, Vec<u64>) {
+    let dist: Vec<u64> = []
+    let parent: Vec<u64> = []
+    for _ in 0u64..81u64 {
+        dist.push(WORLD_UNREACHED)
+        parent.push(WORLD_NONE)
+    }
+    dist[from] = 0u64
+    let queue: Vec<u64> = []
+    queue.push(from)
+    let head = 0u64
+    while head < queue.len() {
+        let c = queue[head]
+        head += 1u64
+        for k in 0u64..4u64 {
+            match world_step(c, k) {
+                .Some(n) => {
+                    if g.open[n] && dist[n] == WORLD_UNREACHED {
+                        dist[n] = dist[c] + 1u64
+                        parent[n] = c
+                        queue.push(n)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    (dist, parent)
+}
+
+/// Distance in steps from `from` to every cell; WORLD_UNREACHED when no route.
+pub fn world_distances(g: ProcGrid, from: u64) -> Vec<u64> {
+    let bfs = world_bfs(g, from)
+    bfs.0
+}
+
+/// A shortest route of open cells from `from` to `to`, both included; empty
+/// when there is none.
+pub fn world_route(g: ProcGrid, from: u64, to: u64) -> Vec<u64> {
+    let bfs = world_bfs(g, from)
+    let dist = bfs.0
+    let parent = bfs.1
+    let rev: Vec<u64> = []
+    if to >= 81u64 || dist[to] == WORLD_UNREACHED { return rev }
+    let c = to
+    rev.push(c)
+    while c != from {
+        c = parent[c]
+        rev.push(c)
+    }
+    let out: Vec<u64> = []
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Grows a street from `from` by a random walk of `steps` cells. Each step
+/// prefers a direction from the hash and takes the first free leaf it can.
+fn world_walk(mut g: ProcGrid, from: u64, h: u64, steps: u64) {
+    let cur = from
+    for s in 0u64..steps {
+        let pref = sang.core.base.proc_hash_u64(h ^ (s + 1u64)) % 4u64
+        let moved = false
+        for t in 0u64..4u64 {
+            let k = (pref + t) % 4u64
+            if !moved {
+                match world_step(cur, k) {
+                    .Some(c) => {
+                        if world_free_leaf(g, c) {
+                            g.open[c] = true
+                            cur = c
+                            moved = true
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if !moved { break }
+    }
+}
+
+/// The four cells of a 2 x 2 square attached to `from` in direction k, or
+/// empty when one of them is off the district.
+fn world_square_cells(from: u64, k: u64, p: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match world_step(from, k) {
+        .Some(a) => {
+            match world_step(a, p) {
+                .Some(b) => {
+                    match world_step(a, k) {
+                        .Some(c2) => {
+                            match world_step(c2, p) {
+                                .Some(e) => {
+                                    out.push(a)
+                                    out.push(b)
+                                    out.push(c2)
+                                    out.push(e)
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Adds a 2 x 2 square (a small place) attached to `from`: its first cell has
+/// `from` as its only open neighbour, the others none, so the tree gains one
+/// square and no other link.
+fn world_square(mut g: ProcGrid, from: u64, h: u64) {
+    let k = sang.core.base.proc_hash_u64(h) % 4u64
+    let p = (k + 1u64) % 4u64
+    let cells = world_square_cells(from, k, p)
+    if cells.len() == 4u64 {
+        let ok = true
+        for i in 0u64..4u64 {
+            let c = cells[i]
+            let want = if i == 0u64 { 1u64 } else { 0u64 }
+            if !world_interior(c) || g.open[c] || world_open_count(g, c) != want { ok = false }
+        }
+        if ok {
+            for i in 0u64..4u64 {
+                g.open[cells[i]] = true
+            }
+        }
+    }
+}
+
+/// The four exits: mid-edge cells of the border (west, east, north, south). They
+/// are the only fixed cells of a district; the streets that join them are generated.
+pub const WORLD_EXIT_WEST: u64 = 36u64
+pub const WORLD_EXIT_EAST: u64 = 44u64
+pub const WORLD_EXIT_NORTH: u64 = 4u64
+pub const WORLD_EXIT_SOUTH: u64 = 76u64
+
+/// Whether c is one of the four exits.
+pub fn world_is_exit(c: u64) -> bool {
+    c == WORLD_EXIT_WEST || c == WORLD_EXIT_EAST || c == WORLD_EXIT_NORTH || c == WORLD_EXIT_SOUTH
+}
+
+/// The interior cell just inside exit e: its immediate access.
+pub fn world_access(e: u64) -> u64 {
+    if e == WORLD_EXIT_WEST { 37u64 } else if e == WORLD_EXIT_EAST { 43u64 } else if e == WORLD_EXIT_NORTH { 13u64 } else { 67u64 }
+}
+
+/// Manhattan distance between two cells, in steps.
+fn world_manhattan(a: u64, b: u64) -> u64 {
+    let ac = a % 9u64
+    let ar = a / 9u64
+    let bc = b % 9u64
+    let br = b / 9u64
+    let dc = if ac > bc { ac - bc } else { bc - ac }
+    let dr = if ar > br { ar - br } else { br - ar }
+    dc + dr
+}
+
+/// An interior cell (columns and rows 1 to 7) picked by a hash.
+fn world_interior_pick(h: u64) -> u64 {
+    (1u64 + (h % 7u64)) * 9u64 + 1u64 + ((h / 7u64) % 7u64)
+}
+
+/// Opens the straight run on row `row` from column c0 to c1, both included.
+fn world_span_h(mut g: ProcGrid, row: u64, c0: u64, c1: u64) {
+    let lo = if c0 < c1 { c0 } else { c1 }
+    let hi = if c0 < c1 { c1 } else { c0 }
+    let stop = hi + 1u64
+    for c in lo..stop {
+        g.open[row * 9u64 + c] = true
+    }
+}
+
+/// Opens the straight run on column `col` from row r0 to r1, both included.
+fn world_span_v(mut g: ProcGrid, col: u64, r0: u64, r1: u64) {
+    let lo = if r0 < r1 { r0 } else { r1 }
+    let hi = if r0 < r1 { r1 } else { r0 }
+    let stop = hi + 1u64
+    for r in lo..stop {
+        g.open[r * 9u64 + col] = true
+    }
+}
+
+/// An interior cell within two steps of a in each direction, picked by a hash:
+/// a jog that stays near its exit, so the streets bend without crossing the middle.
+fn world_near_pick(a: u64, h: u64) -> u64 {
+    let r = (a / 9u64).to_i64() + (h % 5u64).to_i64() - 2i64
+    let c = (a % 9u64).to_i64() + ((h / 5u64) % 5u64).to_i64() - 2i64
+    let rr = if r < 1i64 { 1i64 } else if r > 7i64 { 7i64 } else { r }
+    let cc = if c < 1i64 { 1i64 } else if c > 7i64 { 7i64 } else { c }
+    (rr * 9i64 + cc).to_u64()
+}
+
+/// Opens an L-shaped path from a to b: horizontal first when bend is 0,
+/// vertical first otherwise. The path stays in the rectangle of a and b.
+fn world_carve(mut g: ProcGrid, a: u64, b: u64, bend: u64) {
+    let ac = a % 9u64
+    let ar = a / 9u64
+    let bc = b % 9u64
+    let br = b / 9u64
+    if bend == 0u64 {
+        world_span_h(mut g, ar, ac, bc)
+        world_span_v(mut g, bc, ar, br)
+    } else {
+        world_span_v(mut g, ac, ar, br)
+        world_span_h(mut g, br, ac, bc)
+    }
+}
+
+/// Opens a path from a to b that bends through the jog cell m: a to m, then m
+/// to b, each leg an L with its own bend.
+fn world_carve_jog(mut g: ProcGrid, a: u64, m: u64, b: u64, bend: u64) {
+    world_carve(mut g, a, m, bend)
+    world_carve(mut g, m, b, 1u64 - bend)
+}
+
+/// Opens a path from a to b through two jog cells m1 and m2: three L legs, so up
+/// to six corners.
+fn world_carve_jog2(mut g: ProcGrid, a: u64, m1: u64, m2: u64, b: u64, bend: u64) {
+    world_carve(mut g, a, m1, bend)
+    world_carve(mut g, m1, m2, 1u64 - bend)
+    world_carve(mut g, m2, b, bend)
+}
+
+/// Joins a to b with bits from a hash: a plain L, or an L through the jog m.
+fn world_link(mut g: ProcGrid, a: u64, b: u64, m: u64, bits: u64) {
+    if bits % 2u64 == 0u64 {
+        world_carve(mut g, a, b, (bits / 2u64) % 2u64)
+    } else {
+        world_carve_jog(mut g, a, m, b, (bits / 2u64) % 2u64)
+    }
+}
+
+/// Opens the arteries of a district. The four exits are joined to one to three
+/// hubs, the hubs to each other, and in 45% of the districts a second link joins
+/// two exits, so the goal can have a second route. Every link is an L with a jog
+/// through an interior cell in half of the cases: the streets bend and offset,
+/// and the crossroads land in different places. Every link runs between interior
+/// cells, so the arteries stay inside the district and connect the four exits
+/// by construction.
+fn world_arteries(mut g: ProcGrid, h: u64) {
+    let k = 2u64 + (h % 3u64)
+    let hubs: Vec<u64> = []
+    for i in 0u64..k {
+        let hh = sang.core.base.proc_hash_u64(world_id(h, WORLD_KIND_STREET, 100u64 + i))
+        let hub = world_interior_pick(hh)
+        hubs.push(hub)
+        g.open[hub] = true
+    }
+    for i in 1u64..k {
+        let hm = sang.core.base.proc_hash_u64(world_id(h, WORLD_KIND_STREET, 200u64 + i))
+        world_link(mut g, hubs[i - 1u64], hubs[i], world_interior_pick(hm), hm / 97u64)
+    }
+    let exits = [WORLD_EXIT_WEST, WORLD_EXIT_EAST, WORLD_EXIT_NORTH, WORLD_EXIT_SOUTH]
+    for e in exits {
+        let a = world_access(e)
+        g.open[e] = true
+        g.open[a] = true
+        let he = sang.core.base.proc_hash_u64(world_id(h, WORLD_KIND_STREET, 300u64 + e))
+        let best = hubs[0u64]
+        for j in 0u64..hubs.len() {
+            if world_manhattan(a, hubs[j]) < world_manhattan(a, best) { best = hubs[j] }
+        }
+        let m1 = world_near_pick(a, he / 17u64)
+        let m2 = world_near_pick(best, he / 4099u64)
+        world_carve_jog2(mut g, a, m1, m2, best, (he / 101u64) % 2u64)
+    }
+    let hl = sang.core.base.proc_hash_u64(world_id(h, WORLD_KIND_STREET, 400u64))
+    if hl % 100u64 < 60u64 {
+        let i = (hl / 100u64) % 4u64
+        let j = (i + 1u64 + (hl / 400u64) % 3u64) % 4u64
+        let ai = world_access(exits[i])
+        let aj = world_access(exits[j])
+        world_carve_jog2(mut g, ai, world_near_pick(ai, hl / 7u64), world_near_pick(aj, hl / 11u64), aj, (hl / 13u64) % 2u64)
+    }
+}
+
+/// Grows the streets of a district from the arteries: `attempts` rounds, each
+/// attaching a dead-end street (2 to 4 cells) or, with `plaza_permille` out of
+/// 1000, a square, to a street cell chosen by hash.
+fn world_grow(mut g: ProcGrid, h: u64, attempts: u64, plaza_permille: u64) {
+    for r in 0u64..attempts {
+        let hr = world_id(h, WORLD_KIND_STREET, r)
+        let net: Vec<u64> = []
+        for c in 0u64..81u64 {
+            if g.open[c] { net.push(c) }
+        }
+        let from = net[hr % net.len()]
+        if (hr / 7u64) % 1000u64 < plaza_permille {
+            world_square(mut g, from, hr)
+        } else {
+            world_walk(mut g, from, hr, 2u64 + (hr / 11u64) % 3u64)
+        }
+    }
+}
+
+/// The lot of a cell: the 9 x 9 grid is cut into 16 lots of 2 x 2 cells, the
+/// last row and column of lots taking one more cell each.
+pub fn world_lot_of(c: u64) -> u64 {
+    let r = c / 9u64
+    let k = c % 9u64
+    let lr = if r / 2u64 > 3u64 { 3u64 } else { r / 2u64 }
+    let lc = if k / 2u64 > 3u64 { 3u64 } else { k / 2u64 }
+    lr * 4u64 + lc
+}
+
+/// Whether c may become a yard: a free leaf whose only open neighbour is a street
+/// cell, never another yard (so every yard opens onto a street).
+fn world_street_leaf(g: ProcGrid, c: u64, yard_mask: Vec<bool>) -> bool {
+    if !world_free_leaf(g, c) { return false }
+    for k in 0u64..4u64 {
+        match world_step(c, k) {
+            .Some(n) => {
+                if g.open[n] && !yard_mask[n] { return true }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// The district (dx, dz) of a world seed for one variant. The structure (the
+/// arteries, the dead ends, the goal, the lots and the yards) comes from the seed
+/// and the position only; the variant changes only the decor. Indices beyond
+/// WORLD_COORD_MAX are refused with an empty district (no goal, no boxes).
+pub fn world_district(seed: u64, dx: i64, dz: i64, variant: u64) -> WorldDistrict {
+    let id = world_district_id(seed, dx, dz)
+    if dx > WORLD_COORD_MAX || dx < -WORLD_COORD_MAX || dz > WORLD_COORD_MAX || dz < -WORLD_COORD_MAX {
+        return WorldDistrict { id: id, biome: .Dense, grid: sang.env.procgen.proc_grid_new(9u32, 9u32, 4.0f32, 0.0f32, 0.0f32), goal: WORLD_NONE }
+    }
+    let layout = world_id(id, WORLD_KIND_LAYOUT, 0u64)
+    let biome_pick = world_id(layout, WORLD_KIND_BIOME, 0u64) % 3u64
+    let biome: WorldBiome = if biome_pick == 0u64 { .Dense } else if biome_pick == 1u64 { .Garden } else { .Works }
+    let attempts = match biome {
+        .Dense => 10u64,
+        .Garden => 6u64,
+        .Works => 8u64,
+    }
+    let plaza = match biome {
+        .Dense => 80u64,
+        .Garden => 200u64,
+        .Works => 40u64,
+    }
+    let yard_pct = match biome {
+        .Dense => 25u64,
+        .Garden => 80u64,
+        .Works => 50u64,
+    }
+    let lo: f32 = match biome {
+        .Dense => 6.0f32,
+        .Garden => 3.0f32,
+        .Works => 7.0f32,
+    }
+    let hi: f32 = match biome {
+        .Dense => 12.0f32,
+        .Garden => 5.0f32,
+        .Works => 9.0f32,
+    }
+
+    let grid = sang.env.procgen.proc_grid_new(9u32, 9u32, 4.0f32, dx.to_f32() * 36.0f32, dz.to_f32() * 36.0f32)
+    world_arteries(mut grid, layout)
+    world_grow(mut grid, layout, attempts, plaza)
+
+    let dist = world_distances(grid, WORLD_EXIT_WEST)
+    let far_max = 0u64
+    for c in 0u64..81u64 {
+        if grid.open[c] && c != WORLD_EXIT_WEST && dist[c] != WORLD_UNREACHED && dist[c] > far_max { far_max = dist[c] }
+    }
+    let threshold = far_max / 2u64
+    if threshold < 8u64 { threshold = 8u64 }
+    if threshold > far_max { threshold = far_max }
+    let far: Vec<u64> = []
+    for c in 0u64..81u64 {
+        if grid.open[c] && c != WORLD_EXIT_WEST && dist[c] != WORLD_UNREACHED && dist[c] >= threshold && dist[c] > 0u64 {
+            far.push(c)
+        }
+    }
+    let goal = WORLD_NONE
+    if far.len() > 0u64 {
+        let exits_far: Vec<u64> = []
+        let inner_far: Vec<u64> = []
+        for i in 0u64..far.len() {
+            if world_is_exit(far[i]) { exits_far.push(far[i]) } else { inner_far.push(far[i]) }
+        }
+        let hg = sang.core.base.proc_hash_u64(world_id(layout, WORLD_KIND_STREET, 99u64))
+        if hg % 100u64 < 15u64 && exits_far.len() > 0u64 {
+            goal = exits_far[(hg / 100u64) % exits_far.len()]
+        } else if inner_far.len() > 0u64 {
+            goal = inner_far[(hg / 100u64) % inner_far.len()]
+        } else {
+            goal = exits_far[(hg / 100u64) % exits_far.len()]
+        }
+    }
+
+    let yard_mask: Vec<bool> = []
+    for _ in 0u64..81u64 { yard_mask.push(false) }
+    let buildings: Vec<WorldBuilding> = []
+    let objects: Vec<WorldObject> = []
+    for lot in 0u64..16u64 {
+        let lot_id = world_id(id, WORLD_KIND_LOT, lot)
+        let lot_h = world_id(layout, WORLD_KIND_LOT, lot)
+
+        let yard = WORLD_NONE
+        if sang.core.base.proc_hash_u64(lot_h) % 100u64 < yard_pct {
+            let yards: Vec<u64> = []
+            for c in 0u64..81u64 {
+                if world_lot_of(c) == lot && world_street_leaf(grid, c, yard_mask) { yards.push(c) }
+            }
+            if yards.len() > 0u64 {
+                yard = yards[sang.core.base.proc_hash_u64(lot_h ^ 3u64) % yards.len()]
+                grid.open[yard] = true
+                yard_mask[yard] = true
+            }
+        }
+
+        let cells: Vec<u64> = []
+        for c in 0u64..81u64 {
+            if world_lot_of(c) == lot && !grid.open[c] { cells.push(c) }
+        }
+
+        if cells.len() > 0u64 {
+            let b_id = world_id(lot_id, WORLD_KIND_BUILDING, 0u64)
+            let d_h = world_id(b_id, WORLD_KIND_DECOR, variant)
+            let interior = WorldInterior {
+                id: world_id(b_id, WORLD_KIND_INTERIOR, 0u64),
+                rooms: 1u32 + (sang.core.base.proc_hash_u64(d_h) % 3u64).to_u32(),
+                door_side: (sang.core.base.proc_hash_u64(d_h ^ 1u64) % 4u64).to_u32(),
+            }
+            buildings.push(WorldBuilding {
+                id: b_id,
+                lot: lot,
+                height: sang.core.base.proc_span(d_h, 0u64, lo, hi),
+                cells: cells,
+                interior: interior,
+            })
+            if yard != WORLD_NONE {
+                let p = sang.env.procgen.proc_grid_center(grid, (yard % 9u64).to_i64(), (yard / 9u64).to_i64())
+                objects.push(WorldObject {
+                    id: world_id(b_id, WORLD_KIND_OBJECT, lot),
+                    building: b_id,
+                    lot: lot,
+                    kind: (sang.core.base.proc_hash_u64(d_h ^ 2u64) % 2u64).to_u32(),
+                    cell: yard,
+                    x: p.x,
+                    z: p.z,
+                })
+            }
+        }
+    }
+
+    WorldDistrict {
+        id: id,
+        biome: biome,
+        grid: grid,
+        goal: goal,
+        buildings: buildings,
+        objects: objects,
+    }
+}
+
+/// Whether the shortest route has a detour: some cell of it (not the start's access
+/// nor the goal) can be closed while the goal stays reachable. Such a district has a
+/// loop around that cell; a district without one has an obligatory passage on every
+/// cell of its route.
+pub fn world_has_detour(d: WorldDistrict) -> bool {
+    if d.goal == WORLD_NONE { return false }
+    let route = world_route(d.grid, WORLD_EXIT_WEST, d.goal)
+    let n = route.len()
+    let i = 2u64
+    while i + 2u64 <= n {
+        let g2 = sang.env.procgen.proc_grid_new(9u32, 9u32, 4.0f32, d.grid.min_x, d.grid.min_z)
+        for c in 0u64..81u64 { g2.open[c] = d.grid.open[c] }
+        g2.open[route[i]] = false
+        let dist = world_distances(g2, WORLD_EXIT_WEST)
+        if dist[d.goal] != WORLD_UNREACHED { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// The solid boxes of the live elements, in metres. Collision and geometry
+/// both read this list, so they cannot disagree: prop positions stay finite
+/// (a non-finite retouch shift is refused) and inside a representable district
+/// (indices beyond WORLD_COORD_MAX are refused with an empty district).
+pub fn world_boxes(d: WorldDistrict) -> Vec<WorldBox> {
+    let out: Vec<WorldBox> = []
+    let cell = d.grid.cell
+    for b in d.buildings {
+        if b.live {
+            for c in b.cells {
+                let x0 = d.grid.min_x + (c % 9u64).to_f32() * cell
+                let z0 = d.grid.min_z + (c / 9u64).to_f32() * cell
+                out.push(WorldBox { x0: x0, z0: z0, x1: x0 + cell, z1: z0 + cell, height: b.height, kind: WORLD_BOX_BUILDING })
+            }
+        }
+    }
+    for o in d.objects {
+        if o.live {
+            let half = if o.kind == 0u32 { 0.6f32 } else { 0.4f32 }
+            let height = if o.kind == 0u32 { 1.2f32 } else { 1.0f32 }
+            let kind = if o.kind == 0u32 { WORLD_BOX_CRATE } else { WORLD_BOX_DRUM }
+            out.push(WorldBox { x0: o.x - half, z0: o.z - half, x1: o.x + half, z1: o.z + half, height: height, kind: kind })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Retouches
+// ---------------------------------------------------------------------------
+
+/// A displacement of a prop, in metres. A non-finite component (NaN or an
+/// infinity) is refused by world_apply_retouches and leaves the prop unchanged.
+@derive(Copy)
+pub struct WorldOffset {
+    pub dx: f32
+    pub dz: f32
+}
+
+/// What a retouch does to its target. Remove works on a building (its cells
+/// open and its props go) or a prop; Shift and Replace work on a prop only.
+@derive(Copy)
+pub enum WorldRetouchOp {
+    Remove
+    Shift(WorldOffset)
+    Replace(u32)
+}
+
+/// One hand-made change, addressed by the stable id of its target.
+@derive(Copy)
+pub struct WorldRetouch {
+    pub target: u64
+    pub op: WorldRetouchOp
+}
+
+/// The hand-made layer, applied in order after each generation.
+pub struct WorldRetouchLayer {
+    pub entries: Vec<WorldRetouch> = []
+}
+
+/// What a layer did. `orphans` lists the targets not found among the live
+/// elements; `refused` counts ops that do not fit their element. Neither is
+/// applied anywhere else.
+pub struct WorldRetouchReport {
+    pub applied: u64
+    pub refused: u64
+    pub orphans: Vec<u64>
+}
+
+/// Index of the live building with this id.
+pub fn world_building_index(d: WorldDistrict, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < d.buildings.len() {
+        if d.buildings[i].live && d.buildings[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Index of the live prop with this id.
+pub fn world_object_index(d: WorldDistrict, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < d.objects.len() {
+        if d.objects[i].live && d.objects[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clamps v into [lo, hi].
+fn world_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Reapplies a layer on a freshly generated district, in place. The margin
+/// keeps a shifted prop inside its yard cell; a shift with a non-finite
+/// offset is refused and leaves the prop unchanged.
+pub fn world_apply_retouches(mut d: WorldDistrict, layer: WorldRetouchLayer) -> WorldRetouchReport {
+    let applied = 0u64
+    let refused = 0u64
+    let orphans: Vec<u64> = []
+    for e in layer.entries {
+        match world_building_index(d, e.target) {
+            .Some(bi) => {
+                match e.op {
+                    .Remove => {
+                        d.buildings[bi].live = false
+                        for c in d.buildings[bi].cells { d.grid.open[c] = true }
+                        let k = 0u64
+                        while k < d.objects.len() {
+                            if d.objects[k].building == e.target { d.objects[k].live = false }
+                            k += 1u64
+                        }
+                        applied += 1u64
+                    },
+                    .Shift(off) => {
+                        let _ = off
+                        refused += 1u64
+                    },
+                    .Replace(kind) => {
+                        let _ = kind
+                        refused += 1u64
+                    },
+                }
+            },
+            .None => {
+                match world_object_index(d, e.target) {
+                    .Some(oi) => {
+                        match e.op {
+                            .Remove => {
+                                d.objects[oi].live = false
+                                applied += 1u64
+                            },
+                            .Shift(off) => {
+                                if !std.f32.is_finite(off.dx) || !std.f32.is_finite(off.dz) {
+                                    refused += 1u64
+                                } else {
+                                    let cell = d.objects[oi].cell
+                                    let x0 = d.grid.min_x + (cell % 9u64).to_f32() * d.grid.cell
+                                    let z0 = d.grid.min_z + (cell / 9u64).to_f32() * d.grid.cell
+                                    let margin = 0.6f32
+                                    d.objects[oi].x = world_clamp(d.objects[oi].x + off.dx, x0 + margin, x0 + d.grid.cell - margin)
+                                    d.objects[oi].z = world_clamp(d.objects[oi].z + off.dz, z0 + margin, z0 + d.grid.cell - margin)
+                                    applied += 1u64
+                                }
+                            },
+                            .Replace(kind) => {
+                                if kind > 1u32 {
+                                    refused += 1u64
+                                } else {
+                                    d.objects[oi].kind = kind
+                                    applied += 1u64
+                                }
+                            },
+                        }
+                    },
+                    .None => { orphans.push(e.target) },
+                }
+            },
+        }
+    }
+    WorldRetouchReport { applied: applied, refused: refused, orphans: orphans }
+}
