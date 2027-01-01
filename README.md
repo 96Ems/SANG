@@ -201,7 +201,7 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   deterministic A* grid navigation, flow fields and grid queries (7 tests).
 - `sang.env.procgen` (`sang/env/procgen/`, `caps: []`, deps `sang.core.base`,
   `sang.assets.gltf` and `math`): deterministic terrain heightfields, surface
-  grids, the district world and missions (49 tests).
+  grids, the district world and missions (59 tests).
 - `sang.env.procgen_geometry` (`sang/env/procgen_geometry/`, `caps: []`, deps
   `sang.env.procgen`, `sang.render` and `math`): batched geometry of a district
   (8 tests).
