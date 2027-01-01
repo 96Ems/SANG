@@ -571,7 +571,8 @@ are real memory costs.
   immediate viewport updates, add models from rendered previews, write notes
   saved with the scene (readable and resolvable from `sang scene notes` /
   `sang scene note`), snap, undo/redo, preview, save, reload on external
-  changes with explicit Overwrite / Discard edits conflict resolution,
+  changes with explicit Overwrite / Save elsewhere / Discard edits conflict
+  resolution (save elsewhere keeps both versions and follows the new file),
   export a standalone folder. Every edit is
   a `SceneOp` on `SceneHistory`, and the same action sequence as `sang scene
   edit` writes the same bytes. Its **message box**
