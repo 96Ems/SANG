@@ -304,6 +304,7 @@ pub fn glb_resolve_base_color(file: GlbFile, material_index: u64) -> Option<GlbR
         },
         .None => {},
     }
+    check_texture_transform(bct, gltf_material_label(json_opt_str_field(material, "name")?), "baseColor")?
     let tex_index = json_u64_field(bct, "index")?
     let texcoord = json_opt_u64_field(bct, "texCoord", 0u64)?
     if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
@@ -357,6 +358,7 @@ pub fn glb_resolve_normal(file: GlbFile, material_index: u64) -> Option<GlbResol
     if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
     let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
     let .Some(nt) = material.get("normalTexture") else { return .None }
+    check_texture_transform(nt, gltf_material_label(json_opt_str_field(material, "name")?), "normal")?
     let tex_index = json_u64_field(nt, "index")?
     let texcoord = json_opt_u64_field(nt, "texCoord", 0u64)?
     if texcoord != 0u64 { fail .UnsupportedTexcoordSet { set: texcoord } }
@@ -380,4 +382,86 @@ pub fn glb_resolve_normal(file: GlbFile, material_index: u64) -> Option<GlbResol
         sampler: sampler,
         scale: scale,
     })
+}
+
+/// A material texture resolved to its image and sampler, for the data roles
+/// (metallicRoughness, occlusion) and the emissive color role. Same fields as
+/// GlbResolvedBaseColor; the texCoord set is validated at load (set 0 only).
+pub struct GlbResolvedTexture {
+    pub material: u64
+    pub texture: u64
+    pub image: u64
+    pub mime: str
+    pub byte_length: u64
+    pub buffer_view: u64
+    pub sampler: GlbSamplerInfo
+}
+
+/// Resolves the texture reached by `info` (a glTF textureInfo object) of the
+/// material `material_index`: texture index bounded, image bytes localized,
+/// sampler resolved. Every failure is explicit (IndexOutOfRange for a texture
+/// or image index that does not exist, texCoord set 0 only).
+priv fn resolve_texture_info(file: GlbFile, material_index: u64, info: std.json.DocNode, map: str) -> GlbResolvedTexture fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let bin = file_bin(file)
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(owner) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let r = texture_info_ref(info, gltf_material_label(json_opt_str_field(owner, "name")?), map)?
+    let textures = glb_textures(file)?
+    if r.0 >= textures.len() { fail .IndexOutOfRange { index: r.0, len: textures.len() } }
+    let tex = textures[r.0]
+    let img = image_info_at(root, bin, tex.image)?
+    let sampler = match tex.sampler {
+        .Some(si) => glb_sampler(file, si)?,
+        .None => glb_sampler_default(),
+    }
+    GlbResolvedTexture {
+        material: material_index,
+        texture: r.0,
+        image: tex.image,
+        mime: img.0,
+        byte_length: img.3,
+        buffer_view: img.1,
+        sampler: sampler,
+    }
+}
+
+/// Resolves the metallicRoughnessTexture of the material `material_index`, or
+/// .None when it has none. The bytes are linear DATA (never sRGB): channels G
+/// (roughness) and B (metallic).
+pub fn glb_resolve_metallic_roughness(file: GlbFile, material_index: u64) -> Option<GlbResolvedTexture> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(pbr) = material.get("pbrMetallicRoughness") else { return .None }
+    let .Some(info) = pbr.get("metallicRoughnessTexture") else { return .None }
+    .Some(resolve_texture_info(file, material_index, info, "metallicRoughness")?)
+}
+
+/// Resolves the occlusionTexture of the material `material_index`, or .None.
+/// Linear DATA, channel R. The strength is read from GlbMaterial.
+pub fn glb_resolve_occlusion(file: GlbFile, material_index: u64) -> Option<GlbResolvedTexture> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(info) = material.get("occlusionTexture") else { return .None }
+    .Some(resolve_texture_info(file, material_index, info, "occlusion")?)
+}
+
+/// Resolves the emissiveTexture of the material `material_index`, or .None.
+/// sRGB color data (multiplied by emissiveFactor in the shader).
+pub fn glb_resolve_emissive(file: GlbFile, material_index: u64) -> Option<GlbResolvedTexture> fails { GlbError } {
+    let .Some(doc) = file_json_doc(file) else { fail .JsonMalformed }
+    let root = doc.root()
+    let materials = json_array_field(root, "materials")?
+    if material_index >= materials.len() { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(material) = materials.at(material_index) else { fail .IndexOutOfRange { index: material_index, len: materials.len() } }
+    let .Some(info) = material.get("emissiveTexture") else { return .None }
+    .Some(resolve_texture_info(file, material_index, info, "emissive")?)
 }

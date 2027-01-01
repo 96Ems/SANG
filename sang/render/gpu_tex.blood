@@ -16,6 +16,20 @@ namespace sang.render
 pub const GPU_ERR_TEX: u64 = 13u64
 pub const GPU_ERR_TEX_SLOTS: u64 = 14u64
 pub const GPU_ERR_TEX_STATE: u64 = 15u64
+/// A pass asked for more colour targets than the command stream carries.
+pub const GPU_ERR_PASS_TARGETS: u64 = 25u64
+pub const GPU_PASS_TARGETS_MAX: u64 = 4u64
+/// Value of the command stream's stream_error when a pass has too many targets.
+pub const GPU_STREAM_PASS_TARGETS: u32 = 1u32
+
+/// The code reported for a refused command stream: a pass with too many colour
+/// targets keeps its own code, any other refusal keeps the caller's.
+pub fn gpu_stream_code_for(code: u64, stream_error: u32) -> u64 {
+    if stream_error == GPU_STREAM_PASS_TARGETS { return GPU_ERR_PASS_TARGETS }
+    code
+}
+// Code 16 was the deferred refusal of occlusion maps; the occlusion target now
+// carries them, so the code is no longer raised.
 
 /// Declared format of an image from its glTF mimeType (already validated by
 /// glb_texture.blood : seuls image/png et image/jpeg passent).
@@ -38,6 +52,14 @@ pub struct GpuTexInfo {
     pub normal: u64
 }
 
+/// Role of an uploaded texture. Color (sRGB) for base colors and emissive;
+/// normal map (renormalized chain, Toksvig in alpha); data (linear values,
+/// raw box-filtered chain) for metallicRoughness and occlusion. GpuTexture.normal
+/// is 1 for every role but color: the format is RGBA8Unorm for linear data.
+pub const GPU_TEX_KIND_COLOR: u64 = 0u64
+pub const GPU_TEX_KIND_NORMAL: u64 = 1u64
+pub const GPU_TEX_KIND_DATA: u64 = 2u64
+
 /// Uploads a GPU texture from the bytes of an embedded PNG/JPEG image:
 /// decodes it, builds the COMPLETE mipmap chain in linear space and hands all
 /// levels to the renderer in one call. The renderer keeps a CPU copy and
@@ -48,7 +70,7 @@ pub struct GpuTexInfo {
 /// or 0 on error (gpu_last_error: 2 = invalid sampler, 13 = decoding/format,
 /// 14 = no more free slot).
 pub fn gpu_upload_texture(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo) -> u64 needs { sang.core.render_api.GpuHost } {
-    gpu_upload_texture_impl(bytes, declared_format, sampler, false)
+    gpu_upload_texture_impl(bytes, declared_format, sampler, GPU_TEX_KIND_COLOR)
 }
 
 /// Uploads a NORMAL MAP from the bytes of an embedded PNG/JPEG image: same
@@ -57,10 +79,17 @@ pub fn gpu_upload_texture(bytes: [u8], declared_format: u64, sampler: sang.asset
 /// the texture is flagged as linear DATA, so the renderer creates it
 /// RGBA8Unorm and sampling never applies the sRGB transfer function.
 pub fn gpu_upload_normal_texture(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo) -> u64 needs { sang.core.render_api.GpuHost } {
-    gpu_upload_texture_impl(bytes, declared_format, sampler, true)
+    gpu_upload_texture_impl(bytes, declared_format, sampler, GPU_TEX_KIND_NORMAL)
 }
 
-priv fn gpu_upload_texture_impl(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo, normal: bool) -> u64 needs { sang.core.render_api.GpuHost } {
+/// Uploads a DATA texture (metallicRoughness or occlusion) from the bytes of an
+/// embedded PNG/JPEG image: same slot lifecycle, RGBA8Unorm (never sRGB), and a
+/// chain box-filtered on the raw linear values (tex_image.blood gpu_tex_data_chain).
+pub fn gpu_upload_data_texture(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo) -> u64 needs { sang.core.render_api.GpuHost } {
+    gpu_upload_texture_impl(bytes, declared_format, sampler, GPU_TEX_KIND_DATA)
+}
+
+priv fn gpu_upload_texture_impl(bytes: [u8], declared_format: u64, sampler: sang.assets.gltf.GlbSamplerInfo, kind: u64) -> u64 needs { sang.core.render_api.GpuHost } {
     gpu_set_error(GPU_ERR_NONE)
     if !tex_sampler_valid(sampler) { gpu_set_error(GPU_ERR_BAD_ARG); return 0 }
     let table = gpu_textures()
@@ -69,7 +98,7 @@ priv fn gpu_upload_texture_impl(bytes: [u8], declared_format: u64, sampler: sang
     if slot == GPU_MAX_TEXTURES { gpu_set_error(GPU_ERR_TEX_SLOTS); return 0 }
     let decoded = sang.assets.textures.gpu_tex_decode(bytes, declared_format)
     let (width, height, format, chain) = match move decoded {
-        .Ok(img) => (img.width, img.height, img.format, if normal { sang.assets.textures.gpu_tex_normal_chain(move img) } else { sang.assets.textures.tex_packed_chain(move img) }),
+        .Ok(img) => (img.width, img.height, img.format, if kind == GPU_TEX_KIND_NORMAL { sang.assets.textures.gpu_tex_normal_chain(move img) } else if kind == GPU_TEX_KIND_DATA { sang.assets.textures.gpu_tex_data_chain(move img) } else { sang.assets.textures.tex_packed_chain(move img) }),
         .Err(_) => (0u64, 0u64, 0u64, Vec.with_capacity<u8>(0u64)),
     }
     let levels = tex_level_count(width, height)
@@ -84,7 +113,7 @@ priv fn gpu_upload_texture_impl(bytes: [u8], declared_format: u64, sampler: sang
         height,
         levels,
         format,
-        normal: if normal { 1u32 } else { 0u32 },
+        normal: if kind != GPU_TEX_KIND_COLOR { 1u32 } else { 0u32 },
         mag_filter: sampler.mag_filter,
         min_filter: sampler.min_filter,
         wrap_s: sampler.wrap_s,

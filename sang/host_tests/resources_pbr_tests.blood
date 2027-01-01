@@ -1,0 +1,203 @@
+namespace sang.host_tests
+
+// Progressive (resource_load_one + registry chunks) against synchronous
+// (resource_load_sync) loads of a synthetic PBR fixture, with a device.
+// The GLB is built in memory and written only to a TempDir: no binary fixture
+// is tracked. Every texture of both loads must match in size, format, levels
+// and texels at every mip level. The linear data maps average raw values;
+// the sRGB emissive averages in linear light.
+
+fn pbr_info(id: u64) -> (u64, u64, u64, u64, u64) needs { sang.core.render_api.GpuHost } {
+    match sang.render.gpu_tex_info(id) {
+        .Some(i) => (i.width, i.height, i.levels, i.format, i.normal),
+        .None => (0u64, 0u64, 0u64, 0u64, 0u64),
+    }
+}
+
+fn pbr_texel(id: u64, level: u64, x: u64, y: u64) -> (u64, u64, u64, u64) needs { sang.core.render_api.GpuHost } {
+    match sang.render.gpu_tex_read_pixel(id, level, x, y) {
+        .Some(t) => t,
+        .None => (999u64, 999u64, 999u64, 999u64),
+    }
+}
+
+fn pbr_diff(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+// Two 16x16 images, three glTF texture indices. Texture 2 shares image 1
+// with texture 1 but has the colour role; sharing an image under distinct
+// texture indices is allowed and keeps the data/colour mip checks distinct.
+fn pbr_resource_png(kind: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let r = ((x * 17u64 + y * 3u64) % 256u64).to_u8()
+            let g = ((x * 5u64 + y * 11u64) % 256u64).to_u8()
+            let b = ((x * 13u64 + y * 7u64) % 256u64).to_u8()
+            if kind != 0u64 {
+                let slot = (x % 2u64) + 2u64 * (y % 2u64)
+                if slot == 0u64 {
+                    r = 255u8
+                    g = 0u8
+                    b = 0u8
+                } else if slot == 1u64 {
+                    r = 0u8
+                    g = 255u8
+                    b = 0u8
+                } else if slot == 2u64 {
+                    r = 0u8
+                    g = 0u8
+                    b = 255u8
+                } else {
+                    r = 255u8
+                    g = 255u8
+                    b = 255u8
+                }
+            }
+            px.push(r)
+            px.push(g)
+            px.push(b)
+        }
+    }
+    sang.assets.textures.encode_png_rgb(16u64, 16u64, px.view_of())
+}
+
+fn pbr_resource_fixture() -> Vec<u8> {
+    let mats = "{\"name\":\"pbr\",\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0}},\"occlusionTexture\":{\"index\":1,\"strength\":0.5},\"emissiveTexture\":{\"index\":2},\"emissiveFactor\":[1.0,1.0,1.0]}"
+    let texs = "{\"source\":0},{\"source\":1},{\"source\":1}"
+    let imgs = "{\"mimeType\":\"image/png\",\"bufferView\":9},{\"mimeType\":\"image/png\",\"bufferView\":10}"
+    nm2_glb(mats, texs, imgs, pbr_resource_png(0u64), pbr_resource_png(1u64))
+}
+
+test "resource: progressive and sync loads of the synthetic PBR fixture match, mips in their colour space" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang-pbr-resource-")?
+        let path = "${td.path()}/fixture.glb"
+        let write_code = try {
+            std.sys.Fs.write(path, pbr_resource_fixture())?
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 1u64,
+        }
+        assert write_code == 0u64
+        let sh = ui.Window.open(65.0f32, 65.0f32, "resource-pbr", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        let sync = sang.render.resource_load_sync(path, 1u64)
+        assert sync.err == sang.render.RES_ERR_NONE
+        assert sync.tex_ids.len() == 3u64
+        assert sync.tex_ids[0u64] != 0u64
+        assert sync.tex_ids[1u64] != 0u64
+        assert sync.tex_ids[2u64] != 0u64
+
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let id = sang.core.resources.resource_request(mut reg, req, path)
+        let one = sang.render.resource_load_one(sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: path })
+        assert one.err == sang.render.RES_ERR_NONE
+        assert one.textures.len() == 3u64
+        sang.core.resources.resource_test_inject(mut reg, move one)
+        let guard = 0u64
+        while guard < 100000u64 {
+            let _ = sang.core.resources.resource_poll(mut reg, res, 4096u64)
+            if sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            guard += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        let prog = sang.core.resources.resource_tex_ids(reg, id)
+        assert prog.len() == 3u64
+
+        for k in 0..3u64 {
+            let a = sync.tex_ids[k]
+            let b = prog[k]
+            assert a != 0u64
+            assert b != 0u64
+            let ia = pbr_info(a)
+            let ib = pbr_info(b)
+            assert ia.0 == 16u64
+            assert ia.1 == 16u64
+            assert ia.2 == 5u64
+            assert ia.0 == ib.0 && ia.1 == ib.1 && ia.2 == ib.2 && ia.3 == ib.3 && ia.4 == ib.4
+            // Data maps (0 metallicRoughness, 1 occlusion) are linear;
+            // emissive (2) is sRGB, even though it shares image 1.
+            if k == 2u64 {
+                assert ia.4 == 0u64
+            } else {
+                assert ia.4 == 1u64
+            }
+            for level in 0..ia.2 {
+                let wl = ia.0 >> level
+                let hl = ia.1 >> level
+                for i in 0..16u64 {
+                    let x = (i * wl) / 16u64
+                    let y = ((i * 7u64) % 16u64) * hl / 16u64
+                    let ta = pbr_texel(a, level, x, y)
+                    let tb = pbr_texel(b, level, x, y)
+                    assert ta.0 < 256u64 && ta.1 < 256u64 && ta.2 < 256u64 && ta.3 < 256u64
+                    assert ta == tb
+                }
+            }
+        }
+
+        // Every 2x2 block of mip 1 of the data maps is the raw average,
+        // within one quantization step.
+        for k in 0..2u64 {
+            let a = sync.tex_ids[k]
+            for y in 0..8u64 {
+                for x in 0..8u64 {
+                    let x0 = x * 2u64
+                    let y0 = y * 2u64
+                    let m = pbr_texel(a, 1u64, x, y)
+                    let t00 = pbr_texel(a, 0u64, x0, y0)
+                    let t10 = pbr_texel(a, 0u64, x0 + 1u64, y0)
+                    let t01 = pbr_texel(a, 0u64, x0, y0 + 1u64)
+                    let t11 = pbr_texel(a, 0u64, x0 + 1u64, y0 + 1u64)
+                    let avg_r = (t00.0 + t10.0 + t01.0 + t11.0) / 4u64
+                    let avg_g = (t00.1 + t10.1 + t01.1 + t11.1) / 4u64
+                    assert pbr_diff(m.0, avg_r) <= 1u64
+                    assert pbr_diff(m.1, avg_g) <= 1u64
+                }
+            }
+        }
+
+        // Every block of the sRGB emissive mip is averaged in linear light.
+        // The fixture has blocks where that differs from a naive raw average.
+        let e = sync.tex_ids[2u64]
+        let hits = 0u64
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let x0 = x * 2u64
+                let y0 = y * 2u64
+                let m = pbr_texel(e, 1u64, x, y)
+                let t00 = pbr_texel(e, 0u64, x0, y0).0.to_f32() / 255.0f32
+                let t10 = pbr_texel(e, 0u64, x0 + 1u64, y0).0.to_f32() / 255.0f32
+                let t01 = pbr_texel(e, 0u64, x0, y0 + 1u64).0.to_f32() / 255.0f32
+                let t11 = pbr_texel(e, 0u64, x0 + 1u64, y0 + 1u64).0.to_f32() / 255.0f32
+                let lin = (sang.assets.textures.gpu_tex_srgb_to_linear(t00) + sang.assets.textures.gpu_tex_srgb_to_linear(t10) + sang.assets.textures.gpu_tex_srgb_to_linear(t01) + sang.assets.textures.gpu_tex_srgb_to_linear(t11)) / 4.0f32
+                let enc = sang.assets.textures.gpu_tex_linear_to_srgb(lin) * 255.0f32
+                let want = enc.round().to_u64()
+                assert pbr_diff(m.0, want) <= 2u64
+                let n00 = pbr_texel(e, 0u64, x0, y0).0
+                let n10 = pbr_texel(e, 0u64, x0 + 1u64, y0).0
+                let n01 = pbr_texel(e, 0u64, x0, y0 + 1u64).0
+                let n11 = pbr_texel(e, 0u64, x0 + 1u64, y0 + 1u64).0
+                let naive = (n00 + n10 + n01 + n11) / 4u64
+                if pbr_diff(want, naive) > 10u64 { hits += 1u64 }
+            }
+        }
+        assert hits > 0u64
+        sang.render.gpu_reset()
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+        td.close_quiet()
+    }
+}

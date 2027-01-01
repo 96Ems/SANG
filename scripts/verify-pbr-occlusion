@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# GPU regression for the per-material texture table and occlusion strength.
+# Generates every GLB under out/ (never a tracked binary), then requires
+# byte-identical captures for neutral maps and for strength zero versus no map.
+# The neutral case adds a white metallicRoughness map to one material.
+# Needs a built viewer; set VIEWER to test another binary (for A/B reviews).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+VIEWER="${VIEWER:-./out/viewer}"
+OUT="out/verify/pbr-occlusion"
+mkdir -p "$OUT"
+
+PYTHONDONTWRITEBYTECODE=1 python3 -I examples/pbr-spheres/make_spheres.py "$OUT/spheres.glb"
+PYTHONDONTWRITEBYTECODE=1 python3 -I - "$OUT" <<'PY'
+import copy
+import json
+import os
+import struct
+import sys
+import zlib
+
+out = sys.argv[1]
+
+def read_glb(path):
+    data = open(path, "rb").read()
+    magic, version, total = struct.unpack("<III", data[:12])
+    assert magic == 0x46546C67 and version == 2
+    offset = 12
+    chunks = []
+    while offset < total:
+        length, kind = struct.unpack("<II", data[offset:offset + 8])
+        chunks.append((kind, data[offset + 8:offset + 8 + length]))
+        offset += 8 + length
+    return json.loads(chunks[0][1].decode("utf8")), chunks[1][1]
+
+def write_glb(name, js, binary):
+    js = copy.deepcopy(js)
+    js["buffers"][0]["byteLength"] = len(binary)
+    jb = json.dumps(js, separators=(",", ":")).encode("utf8")
+    jb += b" " * ((-len(jb)) % 4)
+    bb = binary + b"\x00" * ((-len(binary)) % 4)
+    total = 12 + 8 + len(jb) + 8 + len(bb)
+    data = struct.pack("<III", 0x46546C67, 2, total)
+    data += struct.pack("<II", len(jb), 0x4E4F534A) + jb
+    data += struct.pack("<II", len(bb), 0x004E4942) + bb
+    open(os.path.join(out, name + ".glb"), "wb").write(data)
+
+def png_white():
+    # One white RGB texel; for metallicRoughness, white multiplies both
+    # factors by one, so the added map is neutral. No external asset.
+    raw = b"\x00\xff\xff\xff"
+    def chunk(kind, payload):
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b""))
+
+js, binary = read_glb(os.path.join(out, "spheres.glb"))
+
+no_occ = copy.deepcopy(js)
+next(m for m in no_occ["materials"] if m.get("name") == "wet_ground").pop("occlusionTexture")
+write_glb("no-occ-wet", no_occ, binary)
+
+zero_occ = copy.deepcopy(js)
+next(m for m in zero_occ["materials"] if m.get("name") == "wet_ground")["occlusionTexture"]["strength"] = 0.0
+write_glb("zero-occ-wet", zero_occ, binary)
+
+neutral = copy.deepcopy(js)
+white = png_white()
+binary = binary + b"\x00" * ((-len(binary)) % 4)
+view_index = len(neutral["bufferViews"])
+image_index = len(neutral["images"])
+texture_index = len(neutral["textures"])
+neutral["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(white)})
+neutral["images"].append({"mimeType": "image/png", "bufferView": view_index})
+neutral["textures"].append({"source": image_index})
+next(m for m in neutral["materials"] if m.get("name") == "metal_r00")["pbrMetallicRoughness"]["metallicRoughnessTexture"] = {"index": texture_index}
+write_glb("neutral-added", neutral, binary + white)
+PY
+
+render() {
+    local name="$1"
+    env -u LD_LIBRARY_PATH "$VIEWER" --model "$OUT/$name.glb" --hdr-pbr --textures \
+        --headless-render "$OUT/$name.png" --frames 2 >"$OUT/$name.log" 2>&1
+    grep -q "gpu.hdr result: ok" "$OUT/$name.log"
+}
+
+render spheres
+render no-occ-wet
+render zero-occ-wet
+render neutral-added
+
+if ! cmp -s "$OUT/no-occ-wet.png" "$OUT/zero-occ-wet.png"; then
+    echo "pbr occlusion: strength 0 differs from no map" >&2
+    exit 1
+fi
+if ! cmp -s "$OUT/spheres.png" "$OUT/neutral-added.png"; then
+    echo "pbr occlusion: a neutral map changed the capture" >&2
+    exit 1
+fi
+echo "pbr occlusion: strength 0 == no map; neutral map is byte-identical"
