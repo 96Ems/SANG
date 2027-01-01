@@ -62,7 +62,7 @@ pub fn scene_camera_perspective(cam: sang.scene.runtime.SceneCameraPlan) -> sang
 /// Materializes every model; on failure frees what was already loaded.
 pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Result<sang.scene.runtime.SceneLoadedModels, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
     let files = sang.scene.runtime.scene_models_files(scene, base_dir)
-    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [] }
+    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [], fingerprint: 0u64 }
     for i in 0..files.len() {
         let f = files[i].clone()
         let r = sang.render.resource_load_sync(f.path.clone(), i + 1u64)
@@ -86,6 +86,7 @@ pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Resu
         loaded.model_ids.push(r.model_id)
         for t in r.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
     }
+    loaded.fingerprint = sang.scene.runtime.scene_loaded_fingerprint(loaded.model_ids.view_of())
     Result.Ok { value: loaded }
 }
 
@@ -95,17 +96,40 @@ pub fn scene_loaded_models_free(loaded: sang.scene.runtime.SceneLoadedModels) ne
     for t in loaded.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
 }
 
-/// Submits every planned static instance through the GPU instance pipeline.
-pub fn scene_submit_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> bool needs { sang.core.render_api.GpuHost } {
-    let ok = true
+/// Prepares static decor submission once at load time: resolves every
+/// instance model alias to its GPU id (one linear search per model, not per
+/// instance per frame), precomputes the model matrix and stores the tint.
+/// Call again after any model reload; the fingerprint tracks the loaded set.
+pub fn scene_prepare_static(plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> sang.scene.runtime.SceneStaticPrepared {
+    let count = plan.instances.len()
+    let prepared = sang.scene.runtime.SceneStaticPrepared {
+        fingerprint: loaded.fingerprint,
+        model_ids: Vec.with_capacity<u64>(count),
+        matrices: Vec.with_capacity<math.Mat4>(count),
+        tints: Vec.with_capacity<math.Vec4>(count),
+    }
     for inst in plan.instances {
-        match sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) {
-            .Some(mid) => {
-                let tr = scene_instance_transform(inst)
-                if !sang.render.gpu_submit_static_instance(mid, sang.render.model_matrix(tr), tr.tint) { ok = false }
-            },
-            .None => ok = false,
-        }
+        let mid = sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) ?? 0u64
+        let tr = scene_instance_transform(inst)
+        prepared.model_ids.push(mid)
+        prepared.matrices.push(sang.render.model_matrix(tr))
+        prepared.tints.push(inst.tint)
+    }
+    prepared
+}
+
+/// Submits precomputed static instances through the GPU instance pipeline.
+/// Refuses (returns false) when the prepared fingerprint does not match the
+/// loaded models: a preparation made before a reload must not be submitted.
+pub fn scene_submit_static(prepared: sang.scene.runtime.SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels) -> bool needs { sang.core.render_api.GpuHost } {
+    if prepared.fingerprint != loaded.fingerprint { return false }
+    let ok = true
+    for i in 0..prepared.model_ids.len() {
+        let mid = prepared.model_ids[i]
+        if mid == 0u64 { ok = false; continue }
+        let t = prepared.tints[i]
+        let tint = ui.Color { r: t.x, g: t.y, b: t.z, a: t.w }
+        if !sang.render.gpu_submit_static_instance(mid, prepared.matrices[i], tint) { ok = false }
     }
     ok
 }
