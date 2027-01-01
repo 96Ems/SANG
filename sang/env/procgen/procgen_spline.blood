@@ -1,0 +1,457 @@
+namespace sang.env.procgen
+
+// ============================================================================
+// sang::procgen_spline — pure deterministic 3D cubic splines with arc-length
+// resampling, ported from bloodshot src/geometry/mesh/spline3d.blood
+// (MIT, (c) 2026 Anomaly, commit a4ad8321fb685638162e38f2cd6b572f6c2b6d7e).
+//
+// SPDX-License-Identifier: MIT
+//
+// Centripetal Catmull-Rom cubics, open (natural) and closed (periodic),
+// solved in f64 with the Thomas tridiagonal algorithm. Arc-length lookup
+// table with 3-point Gauss-Legendre integration and safeguarded Newton
+// refinement. No service, no global state, no clock: same inputs give the
+// same f32 bits.
+// ============================================================================
+
+/// One point sampled along a ProcSpline.
+@derive(Copy)
+pub struct ProcCurveSample {
+    /// World/local position on the curve.
+    pub p: math.Vec3
+    /// Unit forward tangent (falls back to (0, 0, 1) when degenerate).
+    pub tangent: math.Vec3
+    /// Cumulative arc length from u = 0 in scene units.
+    pub s: f32
+    /// Normalized spline parameter in [0, 1].
+    pub t: f32
+}
+
+/// Piecewise C2 cubic spline in 3D with a precomputed arc-length table.
+pub struct ProcSpline {
+    /// Normalized parameter in [0, 1] for each retained control point
+    /// (for closed splines, length is m + 1 with knots[m] = 1.0).
+    pub knots: Vec<f32> = []
+    /// Segment start parameters in f64 (length n_seg + 1).
+    pub knots64: Vec<f64> = []
+    /// Packed f64 cubic coefficients: 12 values per segment
+    /// (ax, bx, cx, dx, ay, by, cy, dy, az, bz, cz, dz) in h = u - u_i.
+    pub coeffs: Vec<f64> = []
+    /// Arc-length lookup table parameters in [0, 1].
+    pub lut_u: Vec<f64> = []
+    /// Cumulative arc length at each lut_u entry.
+    pub lut_s: Vec<f64> = []
+    /// Total arc length in scene units.
+    pub total_len: f64 = 0.0
+    /// Whether eval and tangent wrap u modulo 1.0.
+    pub is_closed: bool = false
+    /// Fallback point when built from a single distinct point.
+    pub single: math.Vec3 = math.Vec3.ZERO
+    /// True when the spline holds at least one valid point.
+    pub non_empty: bool = false
+}
+
+priv const PROC_SPLINE_DUP_EPS: f64 = 1.0e-12
+
+priv fn ps_finite_v3(p: math.Vec3) -> bool {
+    std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+}
+
+priv fn ps_dist64(a: math.Vec3, b: math.Vec3) -> f64 {
+    let dx = b.x.to_f64() - a.x.to_f64()
+    let dy = b.y.to_f64() - a.y.to_f64()
+    let dz = b.z.to_f64() - a.z.to_f64()
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn ps_dedup(pts: [math.Vec3], closed: bool) -> Vec<math.Vec3> {
+    let out = Vec.with_capacity<math.Vec3>(pts.len())
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if !ps_finite_v3(p) { continue }
+        if out.len() == 0u64 || ps_dist64(out[out.len() - 1u64], p) > PROC_SPLINE_DUP_EPS {
+            out.push(p)
+        }
+    }
+    if closed {
+        while out.len() > 1u64 && ps_dist64(out[out.len() - 1u64], out[0u64]) <= PROC_SPLINE_DUP_EPS {
+            let _ = out.pop() ?? math.Vec3.ZERO
+        }
+    }
+    out
+}
+
+/// Solve a strictly diagonally dominant tridiagonal system A x = rhs of size n.
+/// sub[0] and sup[n - 1] are unused.
+priv fn ps_thomas(sub: [f64], diag: [f64], sup: [f64], rhs: [f64]) -> Vec<f64> {
+    let n = diag.len()
+    let x = Vec.with_capacity<f64>(n)
+    if n == 0u64 { return x }
+    let cp = Vec.with_capacity<f64>(n)
+    let dp = Vec.with_capacity<f64>(n)
+    for _ in 0..n { cp.push(0.0); dp.push(0.0); x.push(0.0) }
+    cp[0u64] = if n > 1u64 { sup[0u64] / diag[0u64] } else { 0.0 }
+    dp[0u64] = rhs[0u64] / diag[0u64]
+    for i in 1..n {
+        let denom = diag[i] - sub[i] * cp[i - 1u64]
+        cp[i] = if i + 1u64 < n { sup[i] / denom } else { 0.0 }
+        dp[i] = (rhs[i] - sub[i] * dp[i - 1u64]) / denom
+    }
+    x[n - 1u64] = dp[n - 1u64]
+    let k = n - 1u64
+    while k > 0u64 {
+        k -= 1u64
+        x[k] = dp[k] - cp[k] * x[k + 1u64]
+    }
+    x
+}
+
+/// Solve natural cubic spline second derivatives M[0..n] (M[0] = M[n-1] = 0).
+priv fn ps_natural_m(y: [f64], h: [f64]) -> Vec<f64> {
+    let n = y.len()
+    let m = Vec.with_capacity<f64>(n)
+    for _ in 0..n { m.push(0.0) }
+    if n < 3u64 { return m }
+    let inner = n - 2u64
+    let sub = Vec.with_capacity<f64>(inner)
+    let diag = Vec.with_capacity<f64>(inner)
+    let sup = Vec.with_capacity<f64>(inner)
+    let rhs = Vec.with_capacity<f64>(inner)
+    for k in 0..inner {
+        let i = k + 1u64
+        let h0 = h[i - 1u64]
+        let h1 = h[i]
+        sub.push(if k == 0u64 { 0.0 } else { h0 })
+        diag.push(2.0 * (h0 + h1))
+        sup.push(if k + 1u64 == inner { 0.0 } else { h1 })
+        rhs.push(6.0 * ((y[i + 1u64] - y[i]) / h1 - (y[i] - y[i - 1u64]) / h0))
+    }
+    let sol = ps_thomas(sub, diag, sup, rhs)
+    for k in 0..inner { m[k + 1u64] = sol[k] }
+    m
+}
+
+/// Solve periodic cubic spline second derivatives M[0..n] (n >= 3) via Sherman-Morrison.
+priv fn ps_periodic_m(y: [f64], h: [f64]) -> Vec<f64> {
+    let n = y.len()
+    let sub = Vec.with_capacity<f64>(n)
+    let diag = Vec.with_capacity<f64>(n)
+    let sup = Vec.with_capacity<f64>(n)
+    let rhs = Vec.with_capacity<f64>(n)
+    let u_vec = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let prev = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+        let next = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+        let h0 = h[prev]
+        let h1 = h[i]
+        sub.push(if i == 0u64 { 0.0 } else { h0 })
+        diag.push(2.0 * (h0 + h1))
+        sup.push(if i + 1u64 == n { 0.0 } else { h1 })
+        rhs.push(6.0 * ((y[next] - y[i]) / h1 - (y[i] - y[prev]) / h0))
+        u_vec.push(0.0)
+    }
+    let alpha = h[n - 1u64]
+    let beta = h[n - 1u64]
+    let gamma = -diag[0u64]
+    diag[0u64] = diag[0u64] - gamma
+    diag[n - 1u64] = diag[n - 1u64] - alpha * beta / gamma
+    u_vec[0u64] = gamma
+    u_vec[n - 1u64] = alpha
+    let yy = ps_thomas(sub, diag, sup, rhs)
+    let zz = ps_thomas(sub, diag, sup, u_vec)
+    let bg = beta / gamma
+    let factor = (yy[0u64] + bg * yy[n - 1u64]) / (1.0 + zz[0u64] + bg * zz[n - 1u64])
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(yy[i] - factor * zz[i]) }
+    out
+}
+
+@derive(Copy)
+priv struct ProcSplineSegSpec { y0: f64, y1: f64, m0: f64, m1: f64, hi: f64 }
+
+priv fn ps_push_seg_axis(mut coeffs: Vec<f64>, s: ProcSplineSegSpec) {
+    let a = s.y0
+    let b = (s.y1 - s.y0) / s.hi - s.hi * (2.0 * s.m0 + s.m1) / 6.0
+    let c = 0.5 * s.m0
+    let d = (s.m1 - s.m0) / (6.0 * s.hi)
+    coeffs.push(a)
+    coeffs.push(b)
+    coeffs.push(c)
+    coeffs.push(d)
+}
+
+priv fn ps_speed_at(coeffs: [f64], seg: u64, h: f64) -> f64 {
+    let base = seg * 12u64
+    let dx = coeffs[base + 1u64] + (2.0 * coeffs[base + 2u64] + 3.0 * coeffs[base + 3u64] * h) * h
+    let dy = coeffs[base + 5u64] + (2.0 * coeffs[base + 6u64] + 3.0 * coeffs[base + 7u64] * h) * h
+    let dz = coeffs[base + 9u64] + (2.0 * coeffs[base + 10u64] + 3.0 * coeffs[base + 11u64] * h) * h
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// 3-point Gauss-Legendre arc length on [h0, h1] of segment seg.
+priv fn ps_seg_arc_gl3(coeffs: [f64], seg: u64, h0: f64, h1: f64) -> f64 {
+    let mid = 0.5 * (h0 + h1)
+    let half = 0.5 * (h1 - h0)
+    let off = 0.7745966692414834 * half
+    let s0 = ps_speed_at(coeffs, seg, mid - off)
+    let s1 = ps_speed_at(coeffs, seg, mid)
+    let s2 = ps_speed_at(coeffs, seg, mid + off)
+    half * ((5.0 / 9.0) * (s0 + s2) + (8.0 / 9.0) * s1)
+}
+
+priv fn ps_build_lut(mut sp: ProcSpline) {
+    let n_seg = sp.coeffs.len() / 12u64
+    if n_seg == 0u64 { return }
+    let sub: u64 = if n_seg <= 128u64 { 64u64 } else if n_seg <= 512u64 { 16u64 } else { 8u64 }
+    let total_steps = n_seg * sub
+    sp.lut_u.reserve(total_steps + 1u64)
+    sp.lut_s.reserve(total_steps + 1u64)
+    sp.lut_u.push(0.0)
+    sp.lut_s.push(0.0)
+    let acc = 0.0f64
+    for seg in 0..n_seg {
+        let u0 = sp.knots64[seg]
+        let dt = sp.knots64[seg + 1u64] - u0
+        for k in 0..sub {
+            let h0 = dt * k.to_f64() / sub.to_f64()
+            let h1 = dt * (k + 1u64).to_f64() / sub.to_f64()
+            acc += ps_seg_arc_gl3(sp.coeffs, seg, h0, h1)
+            let u_val = if seg + 1u64 == n_seg && k + 1u64 == sub { 1.0 } else { u0 + h1 }
+            sp.lut_u.push(u_val)
+            sp.lut_s.push(acc)
+        }
+    }
+    sp.total_len = acc
+}
+
+priv fn ps_norm_u(sp: ProcSpline, u_in: f64) -> f64 {
+    if !std.f64.is_finite(u_in) { return 0.0 }
+    if sp.is_closed {
+        let w = u_in - std.f64.floor(u_in)
+        if w >= 1.0 || w < 0.0 { 0.0 } else { w }
+    } else if u_in <= 0.0 {
+        0.0
+    } else if u_in >= 1.0 {
+        1.0
+    } else {
+        u_in
+    }
+}
+
+priv fn ps_find_seg(knots64: [f64], u: f64) -> u64 {
+    let n_seg = knots64.len() - 1u64
+    if u <= knots64[0u64] { return 0u64 }
+    if u >= knots64[n_seg] { return n_seg - 1u64 }
+    let lo = 0u64
+    let hi = n_seg - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if knots64[mid] <= u { lo = mid } else { hi = mid - 1u64 }
+    }
+    lo
+}
+
+priv fn ps_eval64(sp: ProcSpline, u_in: f64) -> math.Vec3 {
+    if !sp.non_empty { return math.Vec3.ZERO }
+    if sp.coeffs.len() == 0u64 { return sp.single }
+    let u = ps_norm_u(sp, u_in)
+    let seg = ps_find_seg(sp.knots64, u)
+    let h = u - sp.knots64[seg]
+    let b = seg * 12u64
+    let x = sp.coeffs[b] + (sp.coeffs[b + 1u64] + (sp.coeffs[b + 2u64] + sp.coeffs[b + 3u64] * h) * h) * h
+    let y = sp.coeffs[b + 4u64] + (sp.coeffs[b + 5u64] + (sp.coeffs[b + 6u64] + sp.coeffs[b + 7u64] * h) * h) * h
+    let z = sp.coeffs[b + 8u64] + (sp.coeffs[b + 9u64] + (sp.coeffs[b + 10u64] + sp.coeffs[b + 11u64] * h) * h) * h
+    math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn ps_tangent64(sp: ProcSpline, u_in: f64) -> math.Vec3 {
+    if !sp.non_empty || sp.coeffs.len() == 0u64 { return math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+    let u = ps_norm_u(sp, u_in)
+    let seg = ps_find_seg(sp.knots64, u)
+    let h = u - sp.knots64[seg]
+    let b = seg * 12u64
+    let dx = sp.coeffs[b + 1u64] + (2.0 * sp.coeffs[b + 2u64] + 3.0 * sp.coeffs[b + 3u64] * h) * h
+    let dy = sp.coeffs[b + 5u64] + (2.0 * sp.coeffs[b + 6u64] + 3.0 * sp.coeffs[b + 7u64] * h) * h
+    let dz = sp.coeffs[b + 9u64] + (2.0 * sp.coeffs[b + 10u64] + 3.0 * sp.coeffs[b + 11u64] * h) * h
+    let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if len > 1.0e-15 && std.f64.is_finite(len) {
+        math.Vec3.new((dx / len).to_f32(), (dy / len).to_f32(), (dz / len).to_f32())
+    } else {
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+priv fn ps_u_for_s(sp: ProcSpline, s_target: f64) -> f64 {
+    let n = sp.lut_s.len()
+    if n < 2u64 || sp.total_len <= 0.0 { return 0.0 }
+    if s_target <= 0.0 { return 0.0 }
+    if s_target >= sp.total_len { return 1.0 }
+    let lo = 0u64
+    let hi = n - 2u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if sp.lut_s[mid] <= s_target { lo = mid } else { hi = mid - 1u64 }
+    }
+    let s0 = sp.lut_s[lo]
+    let s1 = sp.lut_s[lo + 1u64]
+    let u0 = sp.lut_u[lo]
+    let u1 = sp.lut_u[lo + 1u64]
+    let ds = s1 - s0
+    if ds <= 1.0e-18 { return u0 }
+    let frac = (s_target - s0) / ds
+    let u = u0 + frac * (u1 - u0)
+    // Two safeguarded Newton steps on the enclosing segment for tight arc-length accuracy.
+    let seg = ps_find_seg(sp.knots64, u0)
+    let seg_u0 = sp.knots64[seg]
+    let h0 = u0 - seg_u0
+    for _ in 0..2 {
+        let s_cur = s0 + ps_seg_arc_gl3(sp.coeffs, seg, h0, u - seg_u0)
+        let spd = ps_speed_at(sp.coeffs, seg, u - seg_u0)
+        if spd > 1.0e-12 {
+            let cand = u - (s_cur - s_target) / spd
+            if cand >= u0 && cand <= u1 { u = cand }
+        }
+    }
+    u
+}
+
+/// Build an open C2 natural cubic spline with centripetal knot spacing.
+/// Non-finite and consecutive duplicate points are skipped.
+pub fn proc_spline_centripetal(pts: [math.Vec3]) -> ProcSpline {
+    let clean = ps_dedup(pts, false)
+    let n = clean.len()
+    if n == 0u64 { return ProcSpline {} }
+    if n == 1u64 {
+        return ProcSpline { knots: [0.0f32], knots64: [0.0f64], single: clean[0u64], non_empty: true }
+    }
+    let n_seg = n - 1u64
+    let h = Vec.with_capacity<f64>(n_seg)
+    let sum = 0.0f64
+    for i in 0..n_seg {
+        let dt = std.f64.sqrt(ps_dist64(clean[i], clean[i + 1u64]))
+        h.push(dt)
+        sum += dt
+    }
+    let knots64 = Vec.with_capacity<f64>(n)
+    let knots = Vec.with_capacity<f32>(n)
+    let acc = 0.0f64
+    knots64.push(0.0); knots.push(0.0f32)
+    for i in 0..n_seg {
+        h[i] = h[i] / sum
+        acc = if i + 1u64 == n_seg { 1.0 } else { acc + h[i] }
+        knots64.push(acc)
+        knots.push(acc.to_f32())
+    }
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let zs = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xs.push(clean[i].x.to_f64()); ys.push(clean[i].y.to_f64()); zs.push(clean[i].z.to_f64())
+    }
+    let mx = ps_natural_m(xs, h)
+    let my = ps_natural_m(ys, h)
+    let mz = ps_natural_m(zs, h)
+    let coeffs = Vec.with_capacity<f64>(n_seg * 12u64)
+    for i in 0..n_seg {
+        let hi = knots64[i + 1u64] - knots64[i]
+        ps_push_seg_axis(mut coeffs, ProcSplineSegSpec { y0: xs[i], y1: xs[i + 1u64], m0: mx[i], m1: mx[i + 1u64], hi })
+        ps_push_seg_axis(mut coeffs, ProcSplineSegSpec { y0: ys[i], y1: ys[i + 1u64], m0: my[i], m1: my[i + 1u64], hi })
+        ps_push_seg_axis(mut coeffs, ProcSplineSegSpec { y0: zs[i], y1: zs[i + 1u64], m0: mz[i], m1: mz[i + 1u64], hi })
+    }
+    let sp = ProcSpline {
+        knots: move knots, knots64: move knots64, coeffs: move coeffs
+        is_closed: false, single: clean[0u64], non_empty: true
+    }
+    ps_build_lut(mut sp)
+    sp
+}
+
+/// Build a closed C2 periodic cubic spline with centripetal knot spacing.
+/// Do not duplicate the first point at the end (a trailing duplicate is stripped).
+pub fn proc_spline_closed(pts: [math.Vec3]) -> ProcSpline {
+    let clean = ps_dedup(pts, true)
+    let n = clean.len()
+    if n == 0u64 { return ProcSpline { is_closed: true } }
+    if n == 1u64 {
+        return ProcSpline {
+            knots: [0.0f32], knots64: [0.0f64], is_closed: true
+            single: clean[0u64], non_empty: true
+        }
+    }
+    let h = Vec.with_capacity<f64>(n)
+    let sum = 0.0f64
+    for i in 0..n {
+        let next = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+        let dt = std.f64.sqrt(ps_dist64(clean[i], clean[next]))
+        h.push(dt)
+        sum += dt
+    }
+    let knots64 = Vec.with_capacity<f64>(n + 1u64)
+    let knots = Vec.with_capacity<f32>(n + 1u64)
+    let acc = 0.0f64
+    knots64.push(0.0); knots.push(0.0f32)
+    for i in 0..n {
+        h[i] = h[i] / sum
+        acc = if i + 1u64 == n { 1.0 } else { acc + h[i] }
+        knots64.push(acc)
+        knots.push(acc.to_f32())
+    }
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let zs = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xs.push(clean[i].x.to_f64()); ys.push(clean[i].y.to_f64()); zs.push(clean[i].z.to_f64())
+    }
+    let mx = if n >= 3u64 { ps_periodic_m(xs, h) } else { ps_natural_m(xs, h) }
+    let my = if n >= 3u64 { ps_periodic_m(ys, h) } else { ps_natural_m(ys, h) }
+    let mz = if n >= 3u64 { ps_periodic_m(zs, h) } else { ps_natural_m(zs, h) }
+    let coeffs = Vec.with_capacity<f64>(n * 12u64)
+    for i in 0..n {
+        let next = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+        let hi = knots64[i + 1u64] - knots64[i]
+        ps_push_seg_axis(mut coeffs, ProcSplineSegSpec { y0: xs[i], y1: xs[next], m0: mx[i], m1: mx[next], hi })
+        ps_push_seg_axis(mut coeffs, ProcSplineSegSpec { y0: ys[i], y1: ys[next], m0: my[i], m1: my[next], hi })
+        ps_push_seg_axis(mut coeffs, ProcSplineSegSpec { y0: zs[i], y1: zs[next], m0: mz[i], m1: mz[next], hi })
+    }
+    let sp = ProcSpline {
+        knots: move knots, knots64: move knots64, coeffs: move coeffs
+        is_closed: true, single: clean[0u64], non_empty: true
+    }
+    ps_build_lut(mut sp)
+    sp
+}
+
+/// Evaluate position at normalized parameter u (clamped for open, wrapped for closed).
+pub fn proc_spline_eval(sp: ProcSpline, u: f32) -> math.Vec3 { ps_eval64(sp, u.to_f64()) }
+
+/// Evaluate unit forward tangent at normalized parameter u.
+pub fn proc_spline_tangent(sp: ProcSpline, u: f32) -> math.Vec3 { ps_tangent64(sp, u.to_f64()) }
+
+/// Total arc length of the spline in scene units.
+pub fn proc_spline_length(sp: ProcSpline) -> f32 { sp.total_len.to_f32() }
+
+/// Resample n points uniformly spaced by arc length.
+/// Open splines span [0, length] inclusive (n - 1 equal intervals).
+/// Closed splines emit n distinct points at s = length * i / n (no duplicate seam).
+pub fn proc_spline_sample_arclen(sp: ProcSpline, n: u64) -> Vec<ProcCurveSample> {
+    let out = Vec.with_capacity<ProcCurveSample>(n)
+    if n == 0u64 || !sp.non_empty { return out }
+    if n == 1u64 || sp.coeffs.len() == 0u64 {
+        for _ in 0..n {
+            out.push(ProcCurveSample { p: ps_eval64(sp, 0.0), tangent: ps_tangent64(sp, 0.0), s: 0.0f32, t: 0.0f32 })
+        }
+        return out
+    }
+    let denom = if sp.is_closed { n.to_f64() } else { (n - 1u64).to_f64() }
+    for i in 0..n {
+        let s = if !sp.is_closed && i + 1u64 == n { sp.total_len } else { sp.total_len * i.to_f64() / denom }
+        let u = if i == 0u64 { 0.0 } else if !sp.is_closed && i + 1u64 == n { 1.0 } else { ps_u_for_s(sp, s) }
+        out.push(ProcCurveSample {
+            p: ps_eval64(sp, u)
+            tangent: ps_tangent64(sp, u)
+            s: s.to_f32()
+            t: u.to_f32()
+        })
+    }
+    out
+}

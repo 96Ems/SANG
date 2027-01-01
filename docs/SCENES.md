@@ -306,10 +306,17 @@ Track kinds and key fields:
 
 - **camera** (target = camera id): `eye`, `target` or `look_at` (+
   `look_offset`), `projection`, `fov`, `half_height`, `near`, `far`,
-  `up`, `shot`, `cut`, `ease = linear|smooth`, `shake`, `shake_rate`,
+  `up`, `shot`, `cut`, `ease` (see below), `shake`, `shake_rate`,
   `fade`. A changed `shot` or `cut = true` is an instant cut; inside a shot
   the eye follows a smooth Catmull-Rom curve (linear with `ease = linear`).
   `look_at` aims at a character, light, instance or marker at time `t`.
+
+  `ease` accepts: `linear` (lerp + smoothstep, historical), `smooth`
+  (Catmull-Rom + smoothstep, historical default), `quad_in/out/inout`,
+  `cubic_in/out/inout`, `quart_in/out/inout`, `quint_in/out/inout`,
+  `expo_in/out/inout`, `circ_in/out/inout`, `back_out`, and the cubic-bezier
+  presets `snap` (0.16,1,0.3,1), `whip` (0.83,0,0.17,1), `exit` (0.7,0,0.84,0).
+  Named curves replace the smoothstep timing and use lerp spatial interpolation.
 - **character** (target = instance id): `position`, `yaw`, `scale`, `clip`
   (quoted GLB clip name), `clip_time`, `stride`, `blend`, `look_at`,
   `look_yaw`. `stride` advances the clip with travelled distance (no foot
