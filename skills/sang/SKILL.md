@@ -276,7 +276,7 @@ let id = sang.render.gpu_upload_static_model(bound)
 
 Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
-Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps.
+Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps. The non-textured legacy `glb_load_model` path intentionally ignores textureInfo contents for pre-R6 compatibility; use a textured loader for validation or rendering.
 
 ## Rigged multi-mesh scene
 
