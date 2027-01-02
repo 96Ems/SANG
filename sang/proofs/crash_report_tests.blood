@@ -181,7 +181,7 @@ test "crash: the journal file is written along the way and the clean marker dete
     }
 }
 
-test "crash: reports ring through bounded slots and the newest round-trips" {
+test "crash: reports keep the newest bounded folders and the newest round-trips" {
     provide { std.sys.MemFs } {
         let d = "cr3"
         let i = 0u64
@@ -191,14 +191,24 @@ test "crash: reports ring through bounded slots and the newest round-trips" {
             let jr = std.bytes.of_str("tick=1\n")
             let rp = std.bytes.of_str("replay-bytes")
             let slot = crash_report_write(d, cr_report(name, i, jr.view_of(), rp.view_of()))?
-            assert slot == i % CRASH_MAX_REPORTS
+            assert slot == i
             i += 1u64
         }
         let cb = std.sys.Fs.read_regular_bounded("${d}/counter.bin", 16u64)?
         assert cr_u64_le(cb, 0u64) == 10u64
-        let has9 = std.sys.Fs.exists("${d}/report-8")?
-        assert !has9
-        let txt = std.sys.Fs.read_regular_bounded("${d}/report-1/report.txt", CRASH_REPORT_MAX_BYTES)?
+        // the ring keeps the newest CRASH_MAX_REPORTS folders, the older ones are removed
+        let entries = std.sys.Fs.list(d)?
+        let folders = 0u64
+        for e in entries {
+            if e.name.starts_with("report-") {
+                folders += 1u64
+            }
+        }
+        assert folders == CRASH_MAX_REPORTS
+        assert !std.sys.Fs.exists("${d}/report-0")?
+        assert !std.sys.Fs.exists("${d}/report-1")?
+        assert std.sys.Fs.exists("${d}/report-9")?
+        let txt = std.sys.Fs.read_regular_bounded("${d}/report-9/report.txt", CRASH_REPORT_MAX_BYTES)?
         let e9 = std.bytes.of_str("error=E9\n")
         assert cr_contains(txt.view_of(), e9.view_of())
         let s9 = std.bytes.of_str("step=9\n")
@@ -447,3 +457,66 @@ test "crash: journal truncation and input-only brutal ends are persisted" {
         assert !crash_prior_brutal_end(d2)?
     }
 }
+
+priv fn cr_rerun_e1(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E1", step: 1u64 })
+}
+
+priv fn cr_rerun_e4(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E4", step: 4u64 })
+}
+
+test "crash: an unreadable counter is rebuilt from the report folders and never read out of bounds" {
+    provide { std.sys.MemFs } {
+        let d = "crcounter"
+        let jr = std.bytes.of_str("tick=1\n")
+        let rp = std.bytes.of_str("replay")
+        let s0 = crash_report_write(d, cr_report("E0", 0u64, jr.view_of(), rp.view_of()))?
+        assert s0 == 0u64
+        let s1 = crash_report_write(d, cr_report("E1", 1u64, jr.view_of(), rp.view_of()))?
+        assert s1 == 1u64
+        // the reproduce path reads the newest folder on disk even when the
+        // counter is truncated at every length from 0 to 7 bytes
+        let len = 0u64
+        while len < 8u64 {
+            let junk: Vec<u8> = []
+            let k = 0u64
+            while k < len {
+                junk.push(65u8)
+                k += 1u64
+            }
+            std.sys.Fs.write("${d}/counter.bin", junk)?
+            let r = crash_reproduce(d, cr_rerun_e1)?
+            assert cr_same(r, 1u64, 0u64)
+            len += 1u64
+        }
+        // the write path rebuilds the count from the folders at every length
+        let len2 = 0u64
+        while len2 < 8u64 {
+            let junk: Vec<u8> = []
+            let k = 0u64
+            while k < len2 {
+                junk.push(65u8)
+                k += 1u64
+            }
+            std.sys.Fs.write("${d}/counter.bin", junk)?
+            let expected = 2u64 + len2
+            let s = crash_report_write(d, cr_report("E2", 2u64, jr.view_of(), rp.view_of()))?
+            assert s == expected
+            let cb = std.sys.Fs.read_regular_bounded("${d}/counter.bin", 16u64)?
+            assert cr_u64_le(cb, 0u64) == expected + 1u64
+            len2 += 1u64
+        }
+        // a missing counter is rebuilt too and never overwrites a folder
+        std.sys.Fs.remove("${d}/counter.bin")?
+        let s3 = crash_report_write(d, cr_report("E3", 3u64, jr.view_of(), rp.view_of()))?
+        assert s3 == 10u64
+        // a folder that already exists (a concurrent writer) is skipped, never shared
+        std.sys.Fs.make_dir_all("${d}/report-11")?
+        let s4 = crash_report_write(d, cr_report("E4", 4u64, jr.view_of(), rp.view_of()))?
+        assert s4 == 12u64
+        let r2 = crash_reproduce(d, cr_rerun_e4)?
+        assert cr_same(r2, 4u64, 0u64)
+    }
+}
+

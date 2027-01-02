@@ -212,16 +212,23 @@ input file or a journal as evidence of the interrupted session.
 | crash_session_begin / crash_session_end_clean | mark the session running / clean in dir |
 | crash_prior_brutal_end | fn (dir: str) -> bool: inputs or journal present without the clean marker |
 | CrashReport | game, versions, build, system, GPU, process error, expected replay_error, cause, seed, origin step and fingerprint, journal, replay, and the three truncation flags |
-| crash_report_write | write the next ring slot: report.txt, report.bin (format 3) and the separate inputs.bin |
+| crash_report_write | write a new `report-<n>` folder (absolute report number `n`, created exclusively so two programs never share one; an unreadable or truncated `counter.bin` is rebuilt from the folders on disk): report.txt, report.bin (format 3) and the separate inputs.bin |
 | CrashFailure | callback outcome: error, step, fingerprint, optional first_divergence, and incomplete |
 | CrashReproduce | NoReport, UnreadableReport, IncompleteReplay, SameErrorAtSameStep { step, fingerprint }, DivergedAt { step } |
-| crash_reproduce | re-run the newest slot's inputs.bin and compare the callback with the origin metadata; zero fingerprints are compared, never skipped |
+| crash_reproduce | re-run the newest report folder on disk's inputs.bin and compare the callback with the origin metadata, so a lost counter never hides present reports; zero fingerprints are compared, never skipped |
 
-Bounds: CRASH_MAX_REPORTS (8 slots), CRASH_JOURNAL_MAX_LINES (64 lines),
+Bounds: CRASH_MAX_REPORTS (8 report folders kept, the newest; older ones are removed), CRASH_JOURNAL_MAX_LINES (64 lines),
 CRASH_JOURNAL_MAX_LINE_BYTES (200 bytes), CRASH_JOURNAL_MAX_BYTES (16
 KiB), CRASH_REPLAY_MAX_BYTES (1 MiB), and CRASH_REPORT_MAX_BYTES (64 KiB).
 CRASH_JOURNAL_FLUSH_EVERY (8) bounds grouped journal writes, so a brutal end
-can lose the last 7 readable lines. The complete input stream is separate:
+can lose the last 7 readable lines. Report folders are created exclusively
+and numbered absolutely: two programs writing at the same time never share a
+folder, and a folder that already exists (a concurrent writer) is skipped for
+the next number. `counter.bin` is only a hint: when it is missing, unreadable
+or shorter than one u64, the next report number is rebuilt from the report
+folders on disk, and `crash_reproduce` reads the newest folder on disk, so a
+truncated counter neither crashes nor hides present reports. Known limit: the
+report number is bounded by 64 exclusive-creation attempts per write. The complete input stream is separate:
 waves appends one grouped record per command after computing its origin state
 fingerprint, never a whole-file rewrite. At most the in-flight command or one
 partial final record can be lost. A partial tail is accepted at the last

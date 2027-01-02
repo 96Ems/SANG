@@ -11,14 +11,18 @@
 ///   next launch detects the missing clean marker with
 ///   crash_prior_brutal_end and writes a report from the complete records.
 ///
-/// Each report slot holds report.txt, report.bin and inputs.bin. The binary
-/// metadata distinguishes the process error from the outcome expected from
-/// the replay. Journal and replay truncation are explicit; an incomplete
-/// replay is refused by crash_reproduce instead of being judged circularly.
-/// The folder holds at most CRASH_MAX_REPORTS slots, overwritten oldest
-/// first, and every file is bounded. No personal data is ever read: no
-/// environment variable, user name, home path or host name; the package has
-/// no network capability. The caller provides game, build, system and GPU
+/// Each report folder report-<n> holds report.txt, report.bin and
+/// inputs.bin; n is the absolute report number and the folder is created
+/// exclusively, so two programs never share one. The binary metadata
+/// distinguishes the process error from the outcome expected from the
+/// replay. Journal and replay truncation are explicit; an incomplete replay
+/// is refused by crash_reproduce instead of being judged circularly.
+/// The folder keeps at most CRASH_MAX_REPORTS report folders (the newest;
+/// older ones are removed) and every file is bounded. An unreadable or
+/// truncated counter.bin is rebuilt from the report folders on disk, never
+/// read out of bounds. No personal data is ever read: no environment
+/// variable, user name, home path or host name; the package has no network
+/// capability. The caller provides game, build, system and GPU
 /// strings; keep them free of personal data too. CRASH_BLOOD_VERSION is kept
 /// in sync with workspace.blood; crash_engine_version() stamps SANG.
 namespace sang.proofs
@@ -30,7 +34,7 @@ pub const CRASH_BLOOD_VERSION: str = "0.0.30"
 /// demand (crash_journal_flush_file); a brutal end between two flushes
 /// loses up to CRASH_JOURNAL_FLUSH_EVERY - 1 of the most recent lines.
 pub const CRASH_JOURNAL_FLUSH_EVERY: u64 = 8u64
-/// At most this many report slots are kept; the oldest is overwritten.
+/// At most this many report folders are kept; the older ones are removed.
 pub const CRASH_MAX_REPORTS: u64 = 8u64
 /// The journal keeps at most this many lines.
 pub const CRASH_JOURNAL_MAX_LINES: u64 = 64u64
@@ -132,6 +136,120 @@ priv fn cv_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
         i += 1u64
     }
     r
+}
+
+/// Parses a report folder name "report-<n>" and answers n, or .None when
+/// the name is not a report folder of this module.
+priv fn cv_report_number(name: str) -> Option<u64> {
+    let prefix = "report-"
+    if !name.starts_with(prefix) {
+        return .None
+    }
+    let rest = name[prefix.len()..name.len()]
+    if rest.len() == 0u64 || rest.len() > 20u64 {
+        return .None
+    }
+    let b = std.bytes.of_str(rest)
+    let i = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let n: Option<u64> = try {
+        .Some(std.num.parse_u64(rest)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    n
+}
+
+/// The report folder numbers present in dir, unsorted. The folders are the
+/// source of truth for the report counter: counter.bin is only a hint.
+priv fn cv_report_numbers(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u64> = []
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir {
+            let n = cv_report_number(e.name)
+            if n is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// The newest report folder number in dir, or .None when there is none.
+priv fn cv_newest_report(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nums = cv_report_numbers(dir)?
+    if nums.len() == 0u64 {
+        return .None
+    }
+    let best = nums[0u64]
+    let i = 1u64
+    while i < nums.len() {
+        if nums[i] > best {
+            best = nums[i]
+        }
+        i += 1u64
+    }
+    .Some(best)
+}
+
+/// The counter stored in counter.bin, or .None when the file is missing,
+/// unreadable or shorter than one u64: a truncated counter is rebuilt from
+/// the report folders instead of being read out of bounds.
+priv fn cv_counter_file(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let cpath = "${dir}/counter.bin"
+    let exists = std.sys.Fs.exists(cpath) ?? false
+    if !exists {
+        return .None
+    }
+    let cb: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(cpath, 16u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if cb is .Some(b) {
+        if b.len() < 8u64 {
+            return .None
+        }
+        return .Some(cv_u64_le(b, 0u64))
+    }
+    .None
+}
+
+/// Keeps at most CRASH_MAX_REPORTS report folders in dir: the newest are
+/// kept, the older ones are removed. Best effort: a removal failure (another
+/// program may hold the folder) never fails the report write.
+priv fn cv_prune_reports(dir: str, newest: u64) needs { std.sys.Fs } {
+    if newest < CRASH_MAX_REPORTS {
+        return
+    }
+    let threshold = newest - CRASH_MAX_REPORTS
+    let nums: Option<Vec<u64>> = try {
+        .Some(cv_report_numbers(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if nums is .Some(list) {
+        let i = 0u64
+        while i < list.len() {
+            let n = list[i]
+            if n <= threshold {
+                let path = "${dir}/report-${n}"
+                let _ = try {
+                    std.sys.Fs.remove_tree(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            i += 1u64
+        }
+    }
 }
 
 /// Atomic write of data over path through an exclusive sibling staging
@@ -322,25 +440,61 @@ priv fn cv_putln(mut b: std.bytes.Bytes, s: str) {
     b.push_byte(10u8)
 }
 
-/// Writes the report into the next slot of the ring under dir and
-/// answers the slot number. report.txt is the human-readable report;
-/// report.bin holds the origin metadata and inputs.bin holds the exact
-/// replay bytes read back by crash_reproduce. A journal or replay over its
-/// cap is truncated and flagged; an over-cap replay is also incomplete and
-/// C refuses to conclude from it.
+/// Writes the report into a new report-<n> folder under dir and answers n,
+/// the absolute report number. The folder is created exclusively: two
+/// programs writing at the same time never share it, and a collision with an
+/// existing folder moves to the next number. An unreadable or truncated
+/// counter.bin is rebuilt from the report folders on disk. The newest
+/// CRASH_MAX_REPORTS folders are kept, the older ones are removed.
+/// report.txt is the human-readable report; report.bin holds the origin
+/// metadata and inputs.bin holds the exact replay bytes read back by
+/// crash_reproduce. A journal or replay over its cap is truncated and
+/// flagged; an over-cap replay is also incomplete and C refuses to conclude
+/// from it.
 pub fn crash_report_write(dir: str, r: CrashReport) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
-    let cpath = "${dir}/counter.bin"
-    let counter = 0u64
-    let has_counter = std.sys.Fs.exists(cpath)?
-    if has_counter {
-        let cb = std.sys.Fs.read_regular_bounded(cpath, 16u64)?
-        counter = cv_u64_le(cb, 0u64)
+    // The next report number: the stored counter when it is readable, never
+    // behind the folders on disk (a stop between the folder creation and the
+    // counter write leaves the counter behind).
+    let stored = cv_counter_file(dir) ?? 0u64
+    let newest = cv_newest_report(dir)?
+    let from_dirs = 0u64
+    if newest is .Some(n) {
+        from_dirs = n + 1u64
     }
-    let slot = counter % CRASH_MAX_REPORTS
-    let sn = "${slot}"
-    let sd = "${dir}/report-${sn}"
-    std.sys.Fs.make_dir_all(sd)?
+    let candidate = stored
+    if from_dirs > candidate {
+        candidate = from_dirs
+    }
+    // Exclusive folder creation: a collision with a folder that exists moves
+    // to the next number; any other error is raised.
+    let sd = ""
+    let created = false
+    let attempt = 0u64
+    while attempt < 64u64 {
+        sd = "${dir}/report-${candidate}"
+        let ok = try {
+            std.sys.Fs.create_dir(sd)?
+            true
+        } catch {
+            e => {
+                let taken = std.sys.Fs.exists(sd) ?? true
+                if !taken {
+                    fail e
+                }
+                false
+            }
+        }
+        if ok {
+            created = true
+            break
+        }
+        candidate += 1u64
+        attempt += 1u64
+    }
+    if !created {
+        fail std.sys.io(.WouldBlock, "${dir}/counter.bin")
+    }
     let jlen = r.journal.len()
     let jcap = jlen
     if jcap > CRASH_JOURNAL_MAX_BYTES {
@@ -410,9 +564,10 @@ pub fn crash_report_write(dir: str, r: CrashReport) -> u64 needs { std.sys.Fs } 
     b.push_bytes(x.view_of())
     cv_write_atomic("${sd}/report.bin", b.view_of())?
     let cb2 = std.bytes.Bytes.new()
-    cb2.push_u64_le(counter + 1u64)
-    cv_write_atomic(cpath, cb2.view_of())?
-    slot
+    cb2.push_u64_le(candidate + 1u64)
+    cv_write_atomic("${dir}/counter.bin", cb2.view_of())?
+    cv_prune_reports(dir, candidate)
+    candidate
 }
 /// The outcome a re-run produced: the expected replay error name, the last
 /// step and state fingerprint, the first divergent input step when known,
@@ -440,23 +595,27 @@ pub enum CrashReproduce {
     DivergedAt { step: u64 }
 }
 
-/// Re-runs the inputs stored in the newest report through rerun and compares
-/// the outcome with the origin metadata. A partial final record can be
-/// tolerated by the game callback; an incomplete replay is never judged.
+/// Re-runs the inputs stored in the newest report folder on disk through
+/// rerun and compares the outcome with the origin metadata, so a lost or
+/// truncated counter.bin never hides the reports present. The stored counter
+/// only distinguishes "no report was ever written" from "a report folder
+/// is gone". A partial final record can be tolerated by the game callback;
+/// an incomplete replay is never judged.
 pub fn crash_reproduce(dir: str, rerun: fn(std.bytes.Bytes) -> Option<CrashFailure>) -> CrashReproduce needs { std.sys.Fs } fails { std.sys.IoError } {
-    let cpath = "${dir}/counter.bin"
-    let has_counter = std.sys.Fs.exists(cpath)?
-    if !has_counter {
+    let newest: Option<u64> = try {
+        cv_newest_report(dir)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if newest is .None {
+        let stored = cv_counter_file(dir) ?? 0u64
+        if stored > 0u64 {
+            return .UnreadableReport
+        }
         return .NoReport
     }
-    let cb = std.sys.Fs.read_regular_bounded(cpath, 16u64)?
-    let counter = cv_u64_le(cb, 0u64)
-    if counter == 0u64 {
-        return .NoReport
-    }
-    let slot = (counter - 1u64) % CRASH_MAX_REPORTS
-    let sn = "${slot}"
-    let sd = "${dir}/report-${sn}"
+    let n = newest ?? 0u64
+    let sd = "${dir}/report-${n}"
     let bpath = "${sd}/report.bin"
     let has_bin = std.sys.Fs.exists(bpath)?
     if !has_bin {
