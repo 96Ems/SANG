@@ -135,11 +135,11 @@ Five tools drive a registered game through the shared game host
 optional seed and build) and returns its id, `game.step` appends named inputs
 (one replay word per tick, bounded by `max_ticks`), `game.observe` returns
 tick, seed, build, status, fingerprint, structured facts, objectives and the
-events since the last call, `game.assert` evaluates a condition
+events since the last call, `game.assert` evaluates a predicate
 (`eq ne lt le gt ge`) with a typed result (expected, obtained, tick), and
 `game.replay` exports the log as hex, replays it, compares the fingerprint
 chain (first divergence) and optionally minimizes it so it still reproduces
-the assert condition or the final status. Sessions live in the server state,
+the assert predicate or the final status. Sessions live in the server state,
 bounded in count (8) and duration (10 minutes) and pruned on every load.
 Refusals carry `kind`, `message`, `remedy`, `target` and `next_action`.
 Registered games: `waves`, `door-broken`, `door-fixed` — a game registers by
@@ -154,7 +154,7 @@ every load. These tools need no GPU and no window.
 | `game.run` | server state | session store | Start a bounded session, return id, inputs and initial observation |
 | `game.step` | session | session store | Append named inputs, return the new observation with emitted events |
 | `game.observe` | session | event cursor | Tick, seed, build, status, fingerprint, facts, objectives, events since last call |
-| `game.assert` | session | never | Typed condition result: ok, expected, obtained, tick |
+| `game.assert` | session | never | Typed predicate result: ok, expected, obtained, tick |
 | `game.replay` | session | never | Export hex, verify the chain (first divergence), optional minimized replay |
 
 ### Render preview (opt-in)

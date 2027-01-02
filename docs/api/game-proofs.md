@@ -213,7 +213,7 @@ package; the facades only look the spec up by name.
 | `game_session_observe(s, spec)` | the current run plus the events since the last call; the cursor advances |
 | `game_session_assert(s, spec, cond)` | `GameCondition { fact, op, value }` with op in `eq ne lt le gt ge`; numeric operators parse unsigned integers; built-in facts: `status`, `tick`, `words`, `fingerprint`, `terminal` |
 | `game_session_export(s, spec)` | `replay_encode` of the session log |
-| `game_session_replay(s, spec, hex, minimize, cond)` | decodes an optional hex replay (the seed must match the session), re-runs it, compares the chains with `proof_first_divergence`, and optionally minimizes with `minimize_*` (predicate: the condition, or the session final status and terminal) and verifies the encode/decode round trip |
+| `game_session_replay(s, spec, hex, minimize, cond)` | decodes an optional hex replay (the seed must match the session), re-runs it, compares the chains with `proof_first_divergence`, and optionally minimizes with `minimize_*` (predicate: the assert expression, or the session final status and terminal) and verifies the encode/decode round trip |
 | `game_sessions_prune(sessions, now_ms, max, ttl_ms)` | frees expired sessions and enforces the count bound, oldest first; returns kept sessions and freed ids |
 | `GameHostError` | typed refusals; `game_error_info` maps each variant to `{ kind, message, remedy, target, next_action }` |
 | `GAME_MAX_SESSIONS`, `GAME_SESSION_TTL_MS` | the shared bounds: 8 concurrent sessions, 10 minutes |
@@ -228,7 +228,10 @@ hash, because it never influences the future — the same rationale as the
 ### Registered games and facades
 
 - `waves` (`examples/waves/waves.blood`, `waves_game_spec()`): inputs
-  `fire`/`wait`/`restart`, build `waves-1`, 600 ticks max.
+  @@B@@fire@@B@@/@@B@@wait@@B@@/@@B@@restart@@B@@, build @@B@@waves-1@@B@@, 600 ticks max. Its old
+  command-line demo is @@B@@waves_cli_main@@B@@: a root main provides @@B@@std.sys.Host@@B@@ and calls
+  it (a depended-upon package cannot provide Host in its own main); the
+  `game.*` tools now drive waves directly.
 - `door-broken` / `door-fixed` (`examples/proofs/door.blood`,
   `door_game_spec(fixed)`): inputs `idle`/`north`/`south`/`east`/`west`/`act`,
   build `door-1`, 200 ticks max; the broken lever sits behind the door,
@@ -248,3 +251,27 @@ hash, because it never influences the future — the same rationale as the
   observe, assert, export, minimize, replay with the same fingerprint) and
   validates every real result against the published schemas; transcripts are
   written under the `--work` directory.
+
+### Plain-data records and helpers
+
+| Item | Signature |
+|---|---|
+| `GameFact` | `{ name, value }`: one flattened state fact |
+| `GameEventRecord` | `{ tick, kind, source, target, value }`: one emitted event with its tick; `kind` is game-defined |
+| `GameObjectiveView` | `{ id, status }`: one objective with its status word |
+| `GameObserve` | what `game_session_observe` returns: `tick`, `words`, `status`, `terminal`, `fingerprint`, `facts`, `objectives`, `events` |
+| `GameAssertResult` | `{ ok, fact, op, expected, obtained, tick }`: the typed result of `game_session_assert` |
+| `GameMinimized` | `{ hex, ticks, inputs, fingerprint, status, reproduces, bit_exact, first_divergence }`: the minimized replay and its verification |
+| `GameReplayResult` | `{ exported_hex, exported_bytes, replay_fingerprint, chain_match, first_divergence, minimized }` |
+| `GameErrorInfo` | `{ kind, message, remedy, target, next_action }`: the flat refusal both facades serialize |
+| `game_input_word(spec, name)` | the replay word of a named input, or `.None` when the name is unknown |
+| `game_input_names(spec)` | the valid input names, comma-separated, for remedies |
+| `game_word_name(spec, word)` | the input name of a replay word |
+| `game_fact_value(run, fact)` | the string value of a fact (built-ins plus the run facts), or `.None` |
+| `game_fact_names(run)` | the valid fact names, comma-separated |
+| `game_condition_eval(cond, run)` | evaluates a `GameCondition` against a run; the minimizer predicate |
+| `game_hex_encode(bytes)` / `game_hex_decode(text)` | lowercase hex codec for replay bytes; decode returns `.None` on non-hex input |
+| `game_session_check(spec, s)` | refuses a session whose game or build does not match the spec |
+| `game_session_find(sessions, id)` | the index of a session by id, or `.None` |
+| `game_session_take(sessions, id)` | removes the session and returns it, so a facade can mutate it and put it back |
+| `game_session_put(sessions, s)` | replaces the stored session with the same id, or appends it |
