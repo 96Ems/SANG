@@ -204,9 +204,11 @@ that finds the marker of a still-living process answers false instead of
 reporting a false brutal end (liveness is read from /proc on Linux; without
 /proc the historical behavior is kept), and a clean end leaves another
 process's running marker untouched. Known limits: two programs sharing one
-folder still share one marker file, so one program's brutal end can be masked
-by the other's clean end, and a reused pid can hide a brutal end (never
-invent one).
+folder still share one marker file, one session inputs.bin and one journal,
+so one program's brutal end can be masked by the other's clean end, a report
+written while another program runs can hold an interleaved input stream that
+C refuses (crash_incomplete) instead of concluding, and a reused pid can hide
+a brutal end (never invent one).
 
 | Item | Signature |
 |---|---|
