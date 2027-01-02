@@ -225,6 +225,39 @@ their tick. A game whose rules drain its event queue every tick (such as
 hash, because it never influences the future — the same rationale as the
 `EventQueue` head cursor.
 
+### Registered games: inputs, goals, end states, events, statuses
+
+**waves** (examples/waves/waves.blood, build waves-1, 600 ticks max):
+- Inputs: fire (shoot the incoming enemy), wait (hold position, the idle word), restart (restart after a defeat).
+- Goal: survive three waves by firing before each enemy reaches the base.
+- End states: victory (all waves cleared, terminal), defeat (base health reaches 0, terminal). playing is the transient non-terminal status. After a terminal status the run freezes: further inputs are recorded in the log but do not change the state.
+- Facts: wave (current wave number), base_health, enemies.
+- Statuses enumerated: playing, victory, defeat.
+
+**door-broken** / **door-fixed** (examples/proofs/door.blood, door_game_spec(fixed), build door-1, 200 ticks max):
+- Inputs: idle, north, south, east, west, act (pull the lever or push the door).
+- Goal: reach the goal cell. In door-fixed the lever is in front of the door and act opens the way; in door-broken the lever sits behind the door and every route to the goal is blocked.
+- End states: reached (goal cell entered, terminal). running is the normal transient status. blocked is a **transient** status: it appears when the mover pushes the closed door without having pulled the lever (refused && !lever). It is not terminal — the mover can back off and try another route. In door-broken no route exists, so blocked recurs until the tick bound; in door-fixed pulling the lever first clears it. The door-broken end state is therefore the tick bound (200 ticks) with status blocked or running, never reached.
+- Facts: x, y, lever, done, refused, level (broken/fixed).
+- Statuses enumerated: running, blocked (transient), reached (terminal).
+- Event kinds (game-defined kind numbers in GameEventRecord): DOOR_EV_REFUSED (door pushed while closed), DOOR_EV_LEVER (lever pulled), DOOR_EV_GOAL (goal reached). See examples/proofs/door.blood for the numeric values.
+
+**Event kinds and objectives.** GameEventRecord.kind is a game-defined u32; the game documents its meaning next to its GameSpec implementation. GameObjectiveView carries { id, status } where id is the game-defined objective number and status is a word such as pending, done or failed; the game documents the objective names and their possible statuses next to its spec. The built-in run status field is separate from objective statuses: it is the game-level outcome word (playing/victory/defeat for waves, running/blocked/reached for door).
+
+### Registering a new game: the exact files to touch
+
+Blood has no runtime registry: each facade looks the spec up by name through an if-chain. Adding a game means touching all of these:
+
+1. The game package: implement GameSpec with one pub fn <game>_game_spec() -> sang.proofs.GameSpec (see examples/proofs/door.blood door_game_spec for the pattern). Add the package to workspace.blood members and to scripts/ci-packages.tsv (see docs/CI.md).
+2. mcp/game_tools.blood: add one line to mcp_game_spec (the if-chain) and one name to mcp_game_names.
+3. cli/game_commands.blood: add one line to cli_game_spec (the if-chain) and one name to cli_game_names.
+4. mcp/tools.blood: the MCP_TOOLS_JSON schema lists the valid game names in the game.run input schema description; update it.
+5. docs/api/game-proofs.md: add the game to the registered-games section above (inputs, goal, end states, statuses, event kinds).
+6. docs/api/index.md and docs/PACKAGES.md: add the package row if the package is new.
+7. Tests: add a smoke test in the game package (*_tests.blood) and extend cli/game_tests.blood and mcp/game_tests.blood if the game needs facade-level coverage.
+
+A single shared table is not possible in Blood 0.0.30: there is no reflection or runtime registration, and the MCP and CLI facades are separate packages that both depend on sang.proofs but not on each other. The if-chains in step 2 and 3 are the registration mechanism; this list is the checklist to keep them in sync.
+
 ### Registered games and facades
 
 - `waves` (`examples/waves/waves.blood`, `waves_game_spec()`): inputs
