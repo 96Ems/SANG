@@ -42,7 +42,8 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   sentinel SCENE_LOD_FRESH = immediate choice on camera cut), chooses with
   scene_lod_choose, applies the draw-nothing skip rule with scene_lod_skip_ok (flags struct SceneLodSkipFlags)
   (skip only when no shadow is cast, no emissive material and no attached
-  light) and the coarsest-drawn fallback with scene_lod_level_model. A projected
+  light; a directional light has no position and attaches nothing) and the
+  coarsest-drawn fallback with scene_lod_level_model. A projected
   size that is not strictly positive (empty or invalid bounds, degenerate
   camera, NaN) keeps the most detailed level, so an instance is never coarsened
   or removed on a bad bound.
