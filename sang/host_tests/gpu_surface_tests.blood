@@ -718,3 +718,292 @@ test "gpu_surface: puddle reflection stays stable under a one-pixel glide (GPU)"
         sang.render.gpu_reset()
     }
 }
+/// One frame of the puddle scene at the given perspective camera.
+fn surf_frame_persp(cam: sang.render.Camera, reflections: f32, ground_id: u64, box_id: u64, lights: [sang.core.render_api.GpuLight], white: ui.Color) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let vp = sang.render.view_projection(cam, 128.0f32, 128.0f32)
+    let inv_vp = match math.Mat4.try_inverse(vp) {
+        .Some(m) => m,
+        .None => math.Mat4.IDENTITY,
+    }
+    let to_eye = cam.eye.sub(cam.target).normalize_or_zero()
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_camera(cam, 128.0f32, 128.0f32)
+    sang.render.gpu_hdr_set_inv_view_proj(inv_vp)
+    sang.render.gpu_hdr_set_clip_planes(cam.z_near, cam.z_far)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    sang.render.gpu_env_set_view_dir(to_eye)
+    sang.render.gpu_env_set_reflections(reflections)
+    assert sang.render.gpu_submit_static_instance(ground_id, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    assert sang.render.gpu_submit_static_instance(box_id, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    let cap = sang.render.gpu_offscreen_capture(128u64, 128u64)
+    let img = cap ?? Vec.filled(128u64 * 128u64 * 4u64, 0u8)
+    assert img.len() == 128u64 * 128u64 * 4u64
+    img
+}
+
+test "gpu_surface: perspective projection keeps the historical SSR grid under a glide (GPU)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(128.0f32, 128.0f32, "gpu-surface-persp", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.02f32, 0.025f32, 0.04f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        // Same puddle scene as the orthographic glide test: wet ground, red
+        // emissive box, soft puddle blob around its mirror point.
+        let b = sang.render.proc_batch_new()
+        let m_ground = sang.render.proc_batch_material(mut b, "ground", math.Vec3.new(0.10f32, 0.11f32, 0.12f32), math.Vec3.ZERO, 0.0f32, 0.5f32)
+        sang.render.proc_batch_rect(mut b, m_ground, 0.0f32, 0.0f32, 12.0f32, 12.0f32, 0.0f32, 0.0f32)
+        let ground_id = sang.render.gpu_upload_static_model(sang.render.gpu_model_build_static(sang.render.proc_batch_scene(b))?)
+        assert ground_id != 0u64
+        let _ = sang.render.gpu_model_set_shadow(ground_id, false)
+        let b2 = sang.render.proc_batch_new()
+        let m_red = sang.render.proc_batch_material(mut b2, "red_box", math.Vec3.new(0.04f32, 0.01f32, 0.01f32), math.Vec3.new(3.0f32, 0.20f32, 0.12f32), 0.0f32, 0.5f32)
+        sang.render.proc_batch_box(mut b2, m_red, 0.0f32, -1.5f32, 0.35f32, 0.35f32, 1.0f32, 2.0f32, 0.0f32)
+        let box_id = sang.render.gpu_upload_static_model(sang.render.gpu_model_build_static(sang.render.proc_batch_scene(b2))?)
+        assert box_id != 0u64
+        let _ = sang.render.gpu_model_set_shadow(box_id, false)
+
+        let w = 64u64
+        let h = 64u64
+        let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+        for j in 0..h {
+            for i in 0..w {
+                let wx = -6.0f32 + (i.to_f32() + 0.5f32) * 12.0f32 / w.to_f32()
+                let wz = -6.0f32 + (j.to_f32() + 0.5f32) * 12.0f32 / h.to_f32()
+                let dx = wx - 1.5f32
+                let dz = wz
+                let d = std.f32.sqrt(dx * dx + dz * dz)
+                let t = std.num.clamp<f32>((3.0f32 - d) / 2.0f32, 0.0f32, 1.0f32)
+                let blob = t * t * (3.0f32 - 2.0f32 * t)
+                let level = 0.35f32 + 0.65f32 * blob
+                px.push((level * 255.0f32).to_u8())
+                px.push(180u8)
+                px.push(0u8)
+                px.push(0u8)
+            }
+        }
+        assert sang.render.gpu_env_set_ground_map(px.view_of(), w, h, -6.0f32, -6.0f32, 12.0f32, 12.0f32)
+
+        // Perspective camera on the same iso vantage as the ortho test.
+        let eye = math.Vec3.new(17.3f32, 18.1f32, 17.3f32)
+        let target = math.Vec3.new(0.0f32, 0.8f32, 0.0f32)
+        let cam0 = sang.render.Camera { eye, target, up: math.Vec3.Y, fov_y_rad: 0.35f32, z_near: 0.1f32, z_far: 100.0f32 }
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(-0.4f32, 0.8f32, 0.45f32), math.Vec3.new(0.8f32, 0.85f32, 1.0f32), 1.6f32)]
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_env_set_enabled(true)
+        sang.render.gpu_env_set_colors(math.Vec3.new(0.08f32, 0.11f32, 0.20f32), math.Vec3.new(0.16f32, 0.12f32, 0.22f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 1.0f32)
+        let _ = sang.render.gpu_env_set_map(sang.render.GpuEnvMap { intensity: 1.0f32, skyline: 0.0f32, windows: 0.0f32 })
+        sang.render.gpu_env_set_map_enabled(true)
+        sang.render.gpu_env_set_view_directional(true)
+        sang.render.gpu_env_set_surface_enabled(true)
+        sang.render.gpu_env_set_surface(sang.render.GpuSurface { repeat: 0.3f32, albedo: 0.1f32, roughness: 0.3f32, relief: 0.1f32, slab: 2.0f32 })
+        sang.render.gpu_env_set_wet_enabled(true)
+        sang.render.gpu_env_set_wetness(0.55f32)
+        sang.render.gpu_env_set_rain(0.0f32, 0.0f32)
+        sang.render.gpu_env_set_fog_enabled(false)
+        sang.render.gpu_post_set_filmic(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.25f32, 0.30f32, 0.40f32), 0.35f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
+        sang.render.gpu_set_clear_color(0.02f32, 0.025f32, 0.04f32, 1.0f32)
+
+        // Reflection region mask: pixels where reflections change the image.
+        let on0 = surf_frame_persp(cam0, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let off0 = surf_frame_persp(cam0, 0.0f32, ground_id, box_id, lights.view_of(), white)
+        // Image hash: bit-identity evidence against the pre-guard render.
+        let hash = 0u64
+        for i in 0..on0.len() { hash = (hash * 131u64 + on0[i].to_u64()) % 4294967291u64 }
+        let hmsg = "surf_persp hash="
+        std.text.push_u64(mut hmsg, hash)
+        std.sys.Stdio.eprintln(hmsg)
+        let mask: Vec<u8> = Vec.filled(128u64 * 128u64 * 4u64, 0u8)
+        let mi = 0u64
+        while mi + 4u64 <= mask.len() {
+            let dr = if on0[mi] > off0[mi] { on0[mi] - off0[mi] } else { off0[mi] - on0[mi] }
+            let dg = if on0[mi + 1u64] > off0[mi + 1u64] { on0[mi + 1u64] - off0[mi + 1u64] } else { off0[mi + 1u64] - on0[mi + 1u64] }
+            let db = if on0[mi + 2u64] > off0[mi + 2u64] { on0[mi + 2u64] - off0[mi + 2u64] } else { off0[mi + 2u64] - on0[mi + 2u64] }
+            if dr.to_f32() + dg.to_f32() + db.to_f32() > 12.0f32 { mask[mi] = 255u8 }
+            mi += 4u64
+        }
+
+        // Determinism control, then a one-pixel glide at the target depth.
+        let a = surf_frame_persp(cam0, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let a2 = surf_frame_persp(cam0, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let repeat = surf_gap_full(a.view_of(), a2.view_of())
+        let view_dir = target.sub(eye).normalize_or_zero()
+        let right = view_dir.cross(math.Vec3.Y).normalize_or_zero()
+        let d = eye.sub(target)
+        let dist = std.f32.sqrt(d.dot(d))
+        // tan(fov_y / 2) for fov_y = 0.35 rad.
+        let world_per_pixel = 2.0f32 * 0.176963f32 * dist / 128.0f32
+        let cam1 = sang.render.Camera {
+            eye: eye.add(right.scale(world_per_pixel)),
+            target: target.add(right.scale(world_per_pixel)),
+            up: math.Vec3.Y,
+            fov_y_rad: 0.35f32,
+            z_near: 0.1f32,
+            z_far: 100.0f32,
+        }
+        let b1 = surf_frame_persp(cam1, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let (mean, maximum, count) = surf_shift_gap(a.view_of(), b1.view_of(), mask.view_of(), 128u64, 128u64, 1u64)
+        let msg = "surf_persp repeat="
+        std.text.push_f32(mut msg, repeat, 5u8)
+        msg.push(" mean_byte=")
+        std.text.push_f32(mut msg, mean, 5u8)
+        msg.push(" max_byte=")
+        std.text.push_f32(mut msg, maximum, 2u8)
+        msg.push(" mask_pixels=")
+        std.text.push_u64(mut msg, count)
+        std.sys.Stdio.eprintln(msg)
+
+        assert repeat == 0.0f32
+        assert surf_region_mean(on0, 128u64, 0u64, 0u64, 127u64, 127u64) > 20.0f32
+        assert mean <= 8.0f32
+        assert sang.render.gpu_last_error() == 0u64
+        assert sang.render.gpu_free_model(ground_id)
+        assert sang.render.gpu_free_model(box_id)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_surface: far orthographic camera falls back to the historical SSR grid (GPU)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(128.0f32, 128.0f32, "gpu-surface-far", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.02f32, 0.025f32, 0.04f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+
+        // Same puddle scene, translated 10 km from the world origin: the parity
+        // reference point then projects far outside the precise f32 range, so the
+        // grid must fall back to the historical one instead of anchoring on a
+        // parity that f32 rounding cannot be trusted to compute.
+        let ox0 = 10000.0f32
+        let oz0 = 0.0f32
+        let b = sang.render.proc_batch_new()
+        let m_ground = sang.render.proc_batch_material(mut b, "ground", math.Vec3.new(0.10f32, 0.11f32, 0.12f32), math.Vec3.ZERO, 0.0f32, 0.5f32)
+        sang.render.proc_batch_rect(mut b, m_ground, ox0, oz0, 12.0f32, 12.0f32, 0.0f32, 0.0f32)
+        let ground_id = sang.render.gpu_upload_static_model(sang.render.gpu_model_build_static(sang.render.proc_batch_scene(b))?)
+        assert ground_id != 0u64
+        let _ = sang.render.gpu_model_set_shadow(ground_id, false)
+        let b2 = sang.render.proc_batch_new()
+        let m_red = sang.render.proc_batch_material(mut b2, "red_box", math.Vec3.new(0.04f32, 0.01f32, 0.01f32), math.Vec3.new(3.0f32, 0.20f32, 0.12f32), 0.0f32, 0.5f32)
+        sang.render.proc_batch_box(mut b2, m_red, ox0, oz0 - 1.5f32, 0.35f32, 0.35f32, 1.0f32, 2.0f32, 0.0f32)
+        let box_id = sang.render.gpu_upload_static_model(sang.render.gpu_model_build_static(sang.render.proc_batch_scene(b2))?)
+        assert box_id != 0u64
+        let _ = sang.render.gpu_model_set_shadow(box_id, false)
+
+        let w = 64u64
+        let h = 64u64
+        let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+        for j in 0..h {
+            for i in 0..w {
+                let wx = ox0 - 6.0f32 + (i.to_f32() + 0.5f32) * 12.0f32 / w.to_f32()
+                let wz = oz0 - 6.0f32 + (j.to_f32() + 0.5f32) * 12.0f32 / h.to_f32()
+                let dx = wx - (ox0 + 1.5f32)
+                let dz = wz - oz0
+                let d = std.f32.sqrt(dx * dx + dz * dz)
+                let t = std.num.clamp<f32>((3.0f32 - d) / 2.0f32, 0.0f32, 1.0f32)
+                let blob = t * t * (3.0f32 - 2.0f32 * t)
+                let level = 0.35f32 + 0.65f32 * blob
+                px.push((level * 255.0f32).to_u8())
+                px.push(180u8)
+                px.push(0u8)
+                px.push(0u8)
+            }
+        }
+        assert sang.render.gpu_env_set_ground_map(px.view_of(), w, h, ox0 - 6.0f32, oz0 - 6.0f32, 12.0f32, 12.0f32)
+
+        let cam0 = sang.render.iso_camera(math.Vec3.new(ox0, 0.8f32, oz0), 30.0f32, 4.5f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(-0.4f32, 0.8f32, 0.45f32), math.Vec3.new(0.8f32, 0.85f32, 1.0f32), 1.6f32)]
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_env_set_enabled(true)
+        sang.render.gpu_env_set_colors(math.Vec3.new(0.08f32, 0.11f32, 0.20f32), math.Vec3.new(0.16f32, 0.12f32, 0.22f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 1.0f32)
+        let _ = sang.render.gpu_env_set_map(sang.render.GpuEnvMap { intensity: 1.0f32, skyline: 0.0f32, windows: 0.0f32 })
+        sang.render.gpu_env_set_map_enabled(true)
+        sang.render.gpu_env_set_view_directional(true)
+        sang.render.gpu_env_set_surface_enabled(true)
+        sang.render.gpu_env_set_surface(sang.render.GpuSurface { repeat: 0.3f32, albedo: 0.1f32, roughness: 0.3f32, relief: 0.1f32, slab: 2.0f32 })
+        sang.render.gpu_env_set_wet_enabled(true)
+        sang.render.gpu_env_set_wetness(0.55f32)
+        sang.render.gpu_env_set_rain(0.0f32, 0.0f32)
+        sang.render.gpu_env_set_fog_enabled(false)
+        sang.render.gpu_post_set_filmic(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.25f32, 0.30f32, 0.40f32), 0.35f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
+        sang.render.gpu_set_clear_color(0.02f32, 0.025f32, 0.04f32, 1.0f32)
+
+        // The parity reference must project outside the precise range, mid-cell
+        // so that rounding cannot flip it noisily (deterministic red without the
+        // guard: anchoring would stabilize the glide and drive the residue to ~0).
+        let vp0 = sang.render.ortho_view_projection(cam0, 128.0f32, 128.0f32)
+        let probe = sang.render.project_point(vp0, math.Vec3.ZERO, 128.0f32, 128.0f32)
+        let frac = probe.x - std.f32.floor(probe.x)
+        let msg0 = "surf_far probe_x="
+        std.text.push_f32(mut msg0, probe.x, 3u8)
+        msg0.push(" frac=")
+        std.text.push_f32(mut msg0, frac, 4u8)
+        std.sys.Stdio.eprintln(msg0)
+        assert probe.x.abs() > 65536.0f32
+        assert (frac - 0.5f32).abs() > 0.2f32
+
+        // Reflection region mask at cam0.
+        let on0 = surf_frame(cam0, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let off0 = surf_frame(cam0, 0.0f32, ground_id, box_id, lights.view_of(), white)
+        let mask: Vec<u8> = Vec.filled(128u64 * 128u64 * 4u64, 0u8)
+        let mi = 0u64
+        while mi + 4u64 <= mask.len() {
+            let dr = if on0[mi] > off0[mi] { on0[mi] - off0[mi] } else { off0[mi] - on0[mi] }
+            let dg = if on0[mi + 1u64] > off0[mi + 1u64] { on0[mi + 1u64] - off0[mi + 1u64] } else { off0[mi + 1u64] - on0[mi + 1u64] }
+            let db = if on0[mi + 2u64] > off0[mi + 2u64] { on0[mi + 2u64] - off0[mi + 2u64] } else { off0[mi + 2u64] - on0[mi + 2u64] }
+            if dr.to_f32() + dg.to_f32() + db.to_f32() > 12.0f32 { mask[mi] = 255u8 }
+            mi += 4u64
+        }
+
+        // Determinism control, then the one-pixel glide pair.
+        let a = surf_frame(cam0, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let a2 = surf_frame(cam0, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let repeat = surf_gap_full(a.view_of(), a2.view_of())
+        let base = sang.render.ground_base(cam0)
+        let world_per_pixel = 2.0f32 * cam0.half_height / 128.0f32
+        let cam1 = sang.render.ortho_follow(cam0, cam0.target.add(base.right.scale(world_per_pixel)))
+        let b1 = surf_frame(cam1, 1.0f32, ground_id, box_id, lights.view_of(), white)
+        let (mean, maximum, count) = surf_shift_gap(a.view_of(), b1.view_of(), mask.view_of(), 128u64, 128u64, 1u64)
+        let msg = "surf_far repeat="
+        std.text.push_f32(mut msg, repeat, 5u8)
+        msg.push(" mean_byte=")
+        std.text.push_f32(mut msg, mean, 5u8)
+        msg.push(" max_byte=")
+        std.text.push_f32(mut msg, maximum, 2u8)
+        msg.push(" mask_pixels=")
+        std.text.push_u64(mut msg, count)
+        std.sys.Stdio.eprintln(msg)
+
+        assert repeat == 0.0f32
+        assert count >= 60u64
+        // Fallback keeps the historical residue; anchoring would stabilize it to ~0.
+        assert mean >= 8.0f32
+        assert sang.render.gpu_last_error() == 0u64
+        assert sang.render.gpu_free_model(ground_id)
+        assert sang.render.gpu_free_model(box_id)
+        sang.render.gpu_reset()
+    }
+}
