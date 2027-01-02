@@ -37,7 +37,10 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   `RES_ERR_DECODE`, `RES_ERR_GPU`, `RES_ERR_CANCELLED`, `RES_NO_CUR`; structs
   `ResourceRequest`, `PendingTexture`, `ResourceResult`, `SyncLoad`; functions
   `resource_load_one(request)`, `resource_load_sync(path, id)` and
-  `res_assign_slots(move data)`. The async `ResourceRegistry` in `sang.core.resources` drives the same loader.
+  `res_assign_slots(move data)`. `ResourceRequest` and `ResourceResult` carry a
+  `generation` field: the registry stamps each emission, the worker echoes it,
+  and the accept path drops results of superseded emissions. The async
+  `ResourceRegistry` in `sang.core.resources` drives the same loader.
 - `proc_batch.blood` holds the CPU triangle batcher moved from
   `procgen_surface.blood`: `ProcBucket`, `ProcBatch`, `proc_batch_new`,
   `proc_batch_material`, `proc_batch_quad`, `proc_frame_point`,

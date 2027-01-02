@@ -35,6 +35,8 @@ pub fn resource_worker_loop(req: std.sync.Channel<sang.render.ResourceRequest>, 
 
 pub struct ResourceEntry {
     pub id: u64
+    /// Generation of the latest request emission for this entry.
+    pub generation: u64
     pub path: str
     pub state: u64
     pub err: u64
@@ -65,6 +67,8 @@ pub struct ResourceEntry {
 
 pub struct ResourceRegistry {
     pub next_id: u64
+    /// Emission counter: every request emission stamps the next generation.
+    pub next_generation: u64
     pub entries: Vec<ResourceEntry>
     pub cur: u64
     pub phase: u64
@@ -83,6 +87,7 @@ pub struct ResourceRegistry {
 pub fn resource_registry_new() -> ResourceRegistry {
     ResourceRegistry {
         next_id: 1u64,
+        next_generation: 0u64,
         entries: Vec.with_capacity<ResourceEntry>(16u64),
         cur: sang.render.RES_NO_CUR,
         phase: 0u64,
@@ -109,16 +114,28 @@ fn res_find(reg: ResourceRegistry, id: u64) -> u64 {
 
 /// Requests a load; returns the resource id, or 0 when the request channel
 /// is full (retry next frame — never blocks).
+/// Next emission generation, wrapping without a trap: a long session must
+/// never die on the counter (generation 0 stays reserved for test hooks).
+priv fn res_next_generation(mut reg: ResourceRegistry) -> u64 {
+    if reg.next_generation == 0xFFFFFFFFFFFFFFFFu64 {
+        reg.next_generation = 1u64
+    } else {
+        reg.next_generation += 1u64
+    }
+    reg.next_generation
+}
+
 pub fn resource_request(mut reg: ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>, path: str) -> u64 {
     let id = reg.next_id
     let entry_path = path.clone()
-    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: path.clone() }
+    let gen = res_next_generation(mut reg)
+    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: path.clone(), generation: gen }
     let sent = req.try_send(move request)
     match sent {
         .Ok(_) => {
             reg.next_id += 1u64
             reg.entries.push(ResourceEntry {
-                id: id, path: entry_path, state: sang.render.RES_REQUESTED, err: sang.render.RES_ERR_NONE, message: "",
+                id: id, generation: gen, path: entry_path, state: sang.render.RES_REQUESTED, err: sang.render.RES_ERR_NONE, message: "",
                 has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
                 bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
                 zone: 0u64, payload_bytes: 0u64, bytes_synced: false,
@@ -149,6 +166,9 @@ fn resource_accept(mut reg: ResourceRegistry, move result: sang.render.ResourceR
     // Only a requested entry accepts a result: late or duplicate results
     // (revived managed entries) are dropped.
     if st != sang.render.RES_REQUESTED { return }
+    // A result of a superseded emission is dropped: only the latest
+    // generation emitted for this entry may be accepted.
+    if result.generation != reg.entries[i].generation { return }
     if result.err != sang.render.RES_ERR_NONE {
         reg.entries[i].state = sang.render.RES_ERROR
         reg.entries[i].err = result.err
@@ -197,9 +217,19 @@ fn resource_accept(mut reg: ResourceRegistry, move result: sang.render.ResourceR
     reg.bytes_read += bytes
 }
 
-/// Test hook: inject a result as if the worker had sent it.
+/// Test hook: inject a result as if the worker had sent it. A hand-built
+/// result carries generation 0: it is stamped with the current generation of
+/// its entry (test convenience). Any other generation is verified like a
+/// real worker result.
 pub fn resource_test_inject(mut reg: ResourceRegistry, move result: sang.render.ResourceResult) {
-    resource_accept(mut reg, move result)
+    let i = res_find(reg, result.id)
+    if i < reg.entries.len() && result.generation == 0u64 {
+        let stamped = result
+        stamped.generation = reg.entries[i].generation
+        resource_accept(mut reg, move stamped)
+    } else {
+        resource_accept(mut reg, move result)
+    }
 }
 
 fn res_array_shape(reg: ResourceRegistry, i: u64, arr: u64) -> (u64, u64) {
@@ -473,7 +503,7 @@ pub fn resource_poll(mut reg: ResourceRegistry, res: std.sync.Channel<sang.rende
 
 /// Sends the stop request; blocks only until the worker picks it up.
 pub fn resource_shutdown(reg: ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>) {
-    let stop = sang.render.ResourceRequest { id: 0u64, kind: sang.render.RES_REQ_STOP, path: "" }
+    let stop = sang.render.ResourceRequest { id: 0u64, kind: sang.render.RES_REQ_STOP, path: "", generation: 0u64 }
     let _ = req.send(move stop)
 }
 
@@ -554,7 +584,7 @@ pub fn resource_request_zone(mut reg: ResourceRegistry, mut core: Residency, pat
     let entry_path = path.clone()
     reg.next_id += 1u64
     reg.entries.push(ResourceEntry {
-        id: id, path: entry_path, state: sang.render.RES_PENDING, err: sang.render.RES_ERR_NONE, message: "",
+        id: id, generation: 0u64, path: entry_path, state: sang.render.RES_PENDING, err: sang.render.RES_ERR_NONE, message: "",
         has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
         bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
         zone: zone, payload_bytes: 0u64, bytes_synced: false,
@@ -681,7 +711,9 @@ pub fn resource_poll_resident(mut reg: ResourceRegistry, mut core: Residency, re
                         reg.entries[i].err = sang.render.RES_ERR_NONE
                         reg.entries[i].message = ""
                     }
-                    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: reg.entries[i].path.clone() }
+                    let gen = res_next_generation(mut reg)
+                    reg.entries[i].generation = gen
+                    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: reg.entries[i].path.clone(), generation: gen }
                     let accepted = req.try_send(move request)
                     match accepted {
                         .Ok(_) => { reg.entries[i].state = sang.render.RES_REQUESTED },
@@ -690,7 +722,9 @@ pub fn resource_poll_resident(mut reg: ResourceRegistry, mut core: Residency, re
                 } else if st == sang.render.RES_ERROR && reg.entries[i].zone != 0u64 && !reg.entries[i].failed_final {
                     // Retry driven by the core backoff: the plan only asks
                     // again when the growing tick wait has expired.
-                    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: reg.entries[i].path.clone() }
+                    let gen = res_next_generation(mut reg)
+                    reg.entries[i].generation = gen
+                    let request = sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: reg.entries[i].path.clone(), generation: gen }
                     let accepted = req.try_send(move request)
                     match accepted {
                         .Ok(_) => { reg.entries[i].state = sang.render.RES_REQUESTED },
