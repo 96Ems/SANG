@@ -273,8 +273,8 @@ Failed managed loads are retried a bounded number of times
 (`RESIDENCY_MAX_ATTEMPTS`, 3) with a growing wait in ticks driven by the
 core (`residency_mark_retry`: `retry_at = tick + failures`, never the
 clock); the plan does not re-request a definitively failed item
-(`resource_failed_final`, reason kept in `resource_error`), which removes
-the per-tick retry loop. `resource_release` resets the retry state and
+(`resource_failed_final`, reason kept in `resource_error`, so the application
+can display the failure to the player), which removes the per-tick retry loop. `resource_release` resets the retry state and
 restarts the lifecycle.
 
 
