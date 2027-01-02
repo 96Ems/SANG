@@ -91,3 +91,58 @@ The resolve runs only on the deferred HDR path; the forward path is
 unchanged. UI and text are composited after, never touched. Transparent
 objects, particles, rain and water have no motion vectors of their own:
 they get the camera vector only (reactive mask), which limits trailing.
+
+## Measured in Directive (real conditions)
+
+Judged in the actual game (Directive app 562ebfc, GTX 960 4 GiB, 1920x1080,
+Blood 0.0.30) with the option wired as `--taa` and `gpu_taa_reset()` called on
+zone change, cinematic cut and render-scale change, against a build of the
+same game vendored on `origin/main` (engine without the branch):
+
+- **Off is inert**: 7/7 capture configurations byte-identical to the engine
+  without the branch (zones 1/5/9, HUD on/off, several camera offsets).
+- **Scintillation** (16-image camera glides, percent of flickering pixels,
+  analyzer-artifact witness subtracted): with FXAA kept on, TAA removes 13-28%
+  of the remaining flicker at fractional steps (0.25-6.53 px/frame, zones
+  1/5/9); with 16 accumulated frames (two full jitter cycles) the gain reaches
+  16-35% (z1 0.5 px: 3.39% -> 2.42%; z5 6.53 px: 5.60% -> 3.99%). At exactly
+  1 px/frame the current game is already stable (0.03-0.06%) and TAA changes
+  nothing. **TAA with FXAA disabled is worse than no TAA at all** (z1 0.5 px:
+  3.69% vs 3.39% base) — FXAA must stay on.
+- **Sharpness** vs the 4x-sample reference (3840x2160 reduced 50%): mean error
+  +3-4% with TAA at 4 accumulated frames (slight edge softening, visible only
+  at 300% zoom), temporal variation of the error -4 to -12%. 300% crops
+  (neons, windows, streetlamps, characters, puddles; base | TAA | 4x reference)
+  show TAA visibly reducing neon aliasing toward the reference, no visible
+  blur at 1x, no ghosting in motion.
+- **UI and text**: opaque elements byte-identical (orbs, tab bars, buttons,
+  glyph cores; text pixel-sharp at 300%). Residual differences (+/-1-3 levels
+  on ~14% of panel pixels) come from semi-transparent panels composited over
+  the TAA-modified world and from the 3D character portrait, which is a world
+  render and is legitimately antialiased.
+- **Ticket cases** (sequences inspected at 300%): animated characters,
+  disocclusion, cinematic camera cut (first post-cut frame clean), rain, water
+  and puddles, interior, explosions and flipbook debris, very bright neons and
+  flashes: no trailing, no ghosting, no bleeding on bright pixels (flat
+  history weight, no luma attenuation, contained by the reactive mask and the
+  clips).
+- **Cost (GTX 960, 1080p, zone 1, A B B A pairs, p50 of GPU total)**: base
+  9.09-9.11 ms, TAA 13.07-13.08 ms, i.e. **+3.98 ms — over the +0.6 ms
+  budget**. The delta appears in the pass intervals that follow the TAA passes
+  (the timing markers do not name them): bloom interval +3.17 ms, ssao
+  interval +0.82 ms, all other passes unchanged; draws 75 -> 124 (the motion
+  pass resubmits geometry). Same delta with a moving camera (--bot control).
+  At 60 fps (16.67 ms) base leaves 7.6 ms headroom, TAA ~3.6 ms (p95 ~14.0 ms):
+  60 fps holds on zone 1 but the margin is thin. **Memory**: +39.5 MiB analytic
+  at 1080p (RG16F motion target 7.9 MiB + two RGBA16F histories 31.6 MiB),
+  allocated lazily, released when disabled (host test pins `live_bytes`
+  unchanged when off); nvidia-smi per-process sampling cannot resolve it
+  (driver pool granularity: 453 MiB both ways).
+- **Limits**: deferred HDR path only (forward unchanged); transparents, rain
+  and water have no own motion vectors (camera vector + reactive mask);
+  headless captures with `--frames 4` accumulate only 4 of the 8 jitter phases
+  (base weight 0.9 front-loads the first frame) — real gameplay at 60 fps
+  converges continuously, hence the 16-frame variant; the in-game zone
+  transition could not be exercised via `--transition-zone` (refused by
+  campaign logic) — the same reset path is exercised by the cinematic cut and
+  proven bit-exact by the host tests (camera cut 0.0000).
