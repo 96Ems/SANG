@@ -438,3 +438,102 @@ test "districts: a doubled decor is refused by the render budget" {
         assert one
     }
 }
+
+// --- Courier conversion tests -------------------------------------------
+// The fingerprint constants below were captured from the pre-conversion
+// inline implementation with a scratch tick-level harness (deleted after
+// capture; output saved under blood-tmp/sang-issue3/p10-avant/). The legacy
+// hash covers exactly x, z, tick, turn, parcel, status word, so the
+// converted game must reproduce the chains bit for bit.
+
+priv fn courier_expect(moves: [str], world: sang.collision.CollisionWorld, cfg: CourierConfig,
+    label: str, status: str, turn: u64, parcel: bool,
+    len: u64, final_fp: u64, summary: u64) needs { std.sys.Stdio } {
+    let run = courier_run(moves, world, cfg)
+    let st = if run.invalid { CourierStatus.Invalid } else { courier_status(run.state) }
+    assert courier_status_name(st) == status
+    assert run.state.turn == turn
+    assert courier_parcel(run.state) == parcel
+    assert run.fingerprints.len() == len
+    if len > 0u64 {
+        assert run.fingerprints[len - 1u64] == final_fp
+    }
+    assert courier_summary(run.fingerprints) == summary
+    let line = "COURIER|${label}|ok len=${len}"
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+}
+
+test "courier: the conversion keeps the pre-conversion behaviour and fingerprints" {
+    provide { std.sys.Host } {
+        let world = pf_world(false)
+        let cfg = courier_config("standard")?
+        let no_moves: Vec<str> = []
+        courier_expect(no_moves.view_of(), world, cfg, "empty", "playing", 0u64, false, 0u64, 0u64, 0u64)
+        courier_expect(["E", "E", "E", "E", "E", "E", "E", "E", "E"], world, cfg, "direct9", "playing", 9u64, false, 180u64, 10379652083997681686u64, 2076990746055864226u64)
+        courier_expect(["N", "N", "E", "E", "E", "S", "E", "E", "E", "E", "E", "E"], world, cfg, "delivered12", "delivered", 12u64, true, 240u64, 2306493837736984050u64, 7833610665206286846u64)
+        courier_expect(["N", "N", "N", "E", "E", "E", "S", "E", "E", "E", "E", "E", "E"], world, cfg, "late13", "timeout", 12u64, true, 240u64, 8698645397833370915u64, 5841020603841705589u64)
+        courier_expect(["E", "X"], world, cfg, "invalid", "invalid", 1u64, false, 20u64, 7177375107853487553u64, 8309080954007401555u64)
+        courier_expect(["E", "E", "E", "E", "E", "E", "E", "E", "E", "E", "E", "E"], world, cfg, "timeout12", "timeout", 12u64, false, 240u64, 11922537675355675475u64, 6753319656554121247u64)
+        courier_expect(["N", "N", "E", "E", "E", "S", "W", "W", "W", "W"], world, cfg, "wander10", "playing", 10u64, true, 200u64, 17038322348561838685u64, 8043566715323850050u64)
+    }
+}
+
+test "courier: the full-state fingerprints are deterministic and catch a flipped word" {
+    let world = pf_world(false)
+    let cfg = courier_config("standard")?
+    let moves = ["N", "N", "E", "E", "E", "S", "E", "E", "E", "E", "E", "E"]
+    let run = courier_run(moves, world, cfg)
+    let (s2, f2, ff2) = courier_play(run.log, world, cfg)
+    assert sang.proofs.proof_first_divergence(run.fingerprints.view_of(), f2.view_of()) is .None
+    assert sang.proofs.proof_first_divergence(run.full_fingerprints.view_of(), ff2.view_of()) is .None
+    assert courier_hash(run.state) == courier_hash(s2)
+    assert courier_full_hash(run.state) == courier_full_hash(s2)
+    let words: Vec<u32> = []
+    let i = 0u64
+    while i < sang.proofs.replay_len(run.log) {
+        let w = sang.proofs.replay_input(run.log, i) ?? 0u32
+        words.push(if i == 50u64 { sang.proofs.WALK_INPUT_W } else { w })
+        i += 1u64
+    }
+    let flog = sang.proofs.replay_new(SEED)
+    for w in words {
+        sang.proofs.replay_push(mut flog, w)
+    }
+    let (s3, f3, ff3) = courier_play(flog, world, cfg)
+    let div = sang.proofs.proof_first_divergence(run.full_fingerprints.view_of(), ff3.view_of())
+    assert div is .Some
+    assert (div ?? 0u64) == 50u64
+    assert courier_full_hash(run.state) != courier_full_hash(s3)
+    let _ = f3
+}
+
+test "courier: a cloned mid-run state continues identically (save/restore)" {
+    let world = pf_world(false)
+    let cfg = courier_config("standard")?
+    let run = courier_run(["N", "N", "E", "E", "E", "S", "E", "E", "E", "E", "E", "E"], world, cfg)
+    let half = sang.proofs.replay_prefix(run.log, 100u64)
+    let (s1, f1, ff1) = courier_play(half, world, cfg)
+    let snapshot = s1.clone()
+    let tail = courier_tail(run.log, 100u64)
+    let (sa, fa) = courier_continue(move s1, tail)
+    let (sb, fb) = courier_continue(move snapshot, courier_tail(run.log, 100u64))
+    assert sang.proofs.proof_first_divergence(fa.view_of(), fb.view_of()) is .None
+    assert courier_status(sa) == .Delivered
+    assert courier_status(sb) == .Delivered
+    assert courier_full_hash(sa) == courier_full_hash(sb)
+    let _ = f1
+    let _ = ff1
+}
+
+test "courier: the swift variant changes the speed and the fingerprints" {
+    let world = pf_world(false)
+    let standard = courier_config("standard")?
+    let swift = courier_config("swift")?
+    assert standard.speed.to_bits() == 3.0f32.to_bits()
+    assert swift.speed.to_bits() == 4.5f32.to_bits()
+    assert standard.radius.to_bits() == swift.radius.to_bits()
+    let a = courier_run(["E", "E"], world, standard)
+    let b = courier_run(["E", "E"], world, swift)
+    assert a.state.x.to_bits() != b.state.x.to_bits()
+    assert sang.proofs.proof_first_divergence(a.full_fingerprints.view_of(), b.full_fingerprints.view_of()) is .Some
+}

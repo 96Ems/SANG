@@ -464,34 +464,370 @@ fn pf_run(json: bool, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     pf_finish(json, lines, code)
 }
 
-fn pf_courier(moves: [str]) -> (str, u64, bool, f32, f32) {
-    let world = pf_world(false)
-    let x = SPAWN_X
-    let z = SPAWN_Z
-    let parcel = false
-    let turn = 0u64
-    for action in moves {
+// --- Courier on sang.game ---------------------------------------------------
+//
+// The command game below keeps its exact pre-conversion behaviour: same
+// statuses, same positions, same replay fingerprints. The replay fingerprint
+// (courier_hash) covers exactly the legacy simulation fields, so fingerprints
+// captured before the conversion compare equal after it; courier_full_hash
+// additionally covers every sang.game component for the determinism,
+// divergence and clone/restore tests. The inline proximity checks and the
+// inline status machine are replaced by zone triggers, events, objectives
+// and rules from sang.game.
+
+/// Courier event kinds (game-defined).
+priv const COURIER_EV_PARCEL_TAKEN: u32 = 1u32
+priv const COURIER_EV_DELIVERED: u32 = 2u32
+priv const COURIER_EV_TIMEOUT: u32 = 3u32
+
+/// The Courier run status. Invalid exists only at the command wrapper.
+@derive(Copy, Eq)
+priv enum CourierStatus {
+    Playing
+    Delivered
+    Timeout
+    Invalid
+}
+
+/// The Courier configuration, resolved from the prefab data.
+@derive(Copy)
+priv struct CourierConfig {
+    speed: f32
+    radius: f32
+    turn_limit: u64
+    ticks_per_move: u64
+}
+
+/// The Courier entity models as data: the base model and two variants.
+/// "standard" keeps the historical constants; "swift" changes the speed and
+/// is exercised by the variant test.
+priv fn courier_prefabs() -> sang.game.PrefabSet {
+    let fields: Vec<sang.game.PrefabField> = []
+    fields.push(sang.game.PrefabField { name: "speed", value: .Float { v: 3.0f32 } })
+    fields.push(sang.game.PrefabField { name: "radius", value: .Float { v: 0.4f32 } })
+    fields.push(sang.game.PrefabField { name: "turn_limit", value: .Int { v: 12u64 } })
+    fields.push(sang.game.PrefabField { name: "ticks_per_move", value: .Int { v: 20u64 } })
+    let models: Vec<sang.game.Prefab> = []
+    models.push(sang.game.Prefab { name: "courier", fields: fields })
+    let standard_overrides: Vec<sang.game.PrefabField> = []
+    let swift_overrides: Vec<sang.game.PrefabField> = []
+    swift_overrides.push(sang.game.PrefabField { name: "speed", value: .Float { v: 4.5f32 } })
+    let variants: Vec<sang.game.PrefabVariant> = []
+    variants.push(sang.game.PrefabVariant { name: "standard", base: "courier", overrides: standard_overrides })
+    variants.push(sang.game.PrefabVariant { name: "swift", base: "courier", overrides: swift_overrides })
+    sang.game.PrefabSet { models: models, variants: variants }
+}
+
+/// Resolves a Courier configuration from the prefab data by variant name.
+priv fn courier_config(variant: str) -> CourierConfig fails { sang.game.PrefabError } {
+    let set = courier_prefabs()
+    let p = sang.game.prefab_resolve(set, variant)?
+    let speed = sang.game.prefab_get_float(p, "speed")?
+    let radius = sang.game.prefab_get_float(p, "radius")?
+    let turn_limit = sang.game.prefab_get_int(p, "turn_limit")?
+    let ticks_per_move = sang.game.prefab_get_int(p, "ticks_per_move")?
+    CourierConfig { speed: speed, radius: radius, turn_limit: turn_limit, ticks_per_move: ticks_per_move }
+}
+
+/// The Courier game state. x, z, tick and turn keep their pre-conversion
+/// meaning; the parcel and the status are derived from the objectives, which
+/// the triggers, events and rules maintain. world, cfg and rules are
+/// configuration, constant per run, and are not hashed.
+priv struct CourierState {
+    world: sang.collision.CollisionWorld
+    cfg: CourierConfig
+    rules: Vec<sang.game.GameRule>
+    x: f32
+    z: f32
+    tick: u64
+    turn: u64
+    book: sang.game.IdBook
+    events: sang.game.EventQueue
+    parcel_trigger: sang.game.ZoneTrigger
+    goal_trigger: sang.game.ZoneTrigger
+    objectives: sang.game.ObjectiveBook
+    player_id: u64
+    parcel_id: u64
+    goal_id: u64
+    obj_fetch: u64
+    obj_deliver: u64
+}
+
+priv fn courier_state_new(world: sang.collision.CollisionWorld, cfg: CourierConfig) -> CourierState {
+    let book = sang.game.id_book_new()
+    let player_id = sang.game.id_create(mut book)
+    let parcel_id = sang.game.id_create(mut book)
+    let goal_id = sang.game.id_create(mut book)
+    let obj_fetch = sang.game.id_create(mut book)
+    let obj_deliver = sang.game.id_create(mut book)
+    let objectives = sang.game.objective_book_new()
+    let _ = sang.game.objective_add(mut objectives, obj_fetch)
+    let _ = sang.game.objective_add(mut objectives, obj_deliver)
+    let r = cfg.radius
+    let parcel_zone = sang.game.TriggerZone { cx: 3.0f32, cz: -1.0f32, hx: r, hz: r }
+    let goal_zone = sang.game.TriggerZone { cx: GOAL_X, cz: GOAL_Z, hx: r, hz: r }
+    let parcel_trigger = sang.game.trigger_new(parcel_id, parcel_zone, true, 0u64)
+    let goal_trigger = sang.game.trigger_new(goal_id, goal_zone, false, 0u64)
+    let rules: Vec<sang.game.GameRule> = []
+    rules.push(sang.game.GameRule { on_kind: COURIER_EV_PARCEL_TAKEN, objective: obj_fetch, status: .Done })
+    rules.push(sang.game.GameRule { on_kind: COURIER_EV_DELIVERED, objective: obj_deliver, status: .Done })
+    rules.push(sang.game.GameRule { on_kind: COURIER_EV_TIMEOUT, objective: obj_deliver, status: .Failed })
+    CourierState {
+        world: world.clone(),
+        cfg: cfg,
+        rules: rules,
+        x: SPAWN_X,
+        z: SPAWN_Z,
+        tick: 0u64,
+        turn: 0u64,
+        book: book,
+        events: sang.game.event_queue_new(8u64),
+        parcel_trigger: parcel_trigger,
+        goal_trigger: goal_trigger,
+        objectives: objectives,
+        player_id: player_id,
+        parcel_id: parcel_id,
+        goal_id: goal_id,
+        obj_fetch: obj_fetch,
+        obj_deliver: obj_deliver,
+    }
+}
+
+/// Whether the courier holds the parcel, derived from the fetch objective.
+priv fn courier_parcel(s: CourierState) -> bool {
+    (sang.game.objective_status(s.objectives, s.obj_fetch) ?? .Pending) == .Done
+}
+
+/// The run status, derived from the deliver objective.
+priv fn courier_status(s: CourierState) -> CourierStatus {
+    let deliver = sang.game.objective_status(s.objectives, s.obj_deliver) ?? .Pending
+    if deliver == .Done {
+        return .Delivered
+    }
+    if deliver == .Failed {
+        return .Timeout
+    }
+    .Playing
+}
+
+priv fn courier_terminal(s: CourierState) -> bool {
+    courier_status(s) != .Playing
+}
+
+priv fn courier_status_name(st: CourierStatus) -> str {
+    match st {
+        .Playing => "playing",
+        .Delivered => "delivered",
+        .Timeout => "timeout",
+        .Invalid => "invalid",
+    }
+}
+
+priv fn courier_status_word(st: CourierStatus) -> u64 {
+    match st {
+        .Playing => 0u64,
+        .Delivered => 1u64,
+        .Timeout => 2u64,
+        .Invalid => 3u64,
+    }
+}
+
+/// Drains the event queue through the rules, in place.
+priv fn courier_drain(mut s: CourierState) {
+    let draining = true
+    while draining {
+        match sang.game.event_pop(mut s.events) {
+            .None => {
+                draining = false
+            },
+            .Some(e) => {
+                let _ = sang.game.rules_apply(mut s.objectives, s.rules.view_of(), e)
+            },
+        }
+    }
+}
+
+/// One tick of Courier. Movement every tick; at each turn boundary the
+/// triggers step, events are emitted and drained through the rules, in the
+/// original order: parcel, then delivery, then the turn limit. A finished
+/// run is frozen: the step returns the state unchanged, so a log that
+/// continues past the end replays deterministically.
+priv fn courier_step(move s: CourierState, word: u32) -> CourierState {
+    if courier_terminal(s) {
+        return s
+    }
+    let moved = sang.proofs.walk_apply_input(s.world, s.x, s.z, word, s.cfg.speed, s.cfg.radius)
+    s.x = moved.0
+    s.z = moved.1
+    s.tick += 1u64
+    if s.tick % s.cfg.ticks_per_move == 0u64 {
+        s.turn += 1u64
+        let pe = sang.game.trigger_step(mut s.parcel_trigger, s.x, s.z)
+        if pe.fired {
+            let ev = sang.game.GameEvent { kind: COURIER_EV_PARCEL_TAKEN, source: s.player_id, target: s.parcel_id, value: 0u64 }
+            let _ = sang.game.event_push(mut s.events, ev)
+        }
+        courier_drain(mut s)
+        let ge = sang.game.trigger_step(mut s.goal_trigger, s.x, s.z)
+        if ge.fired && courier_parcel(s) {
+            let ev = sang.game.GameEvent { kind: COURIER_EV_DELIVERED, source: s.player_id, target: s.goal_id, value: 0u64 }
+            let _ = sang.game.event_push(mut s.events, ev)
+            courier_drain(mut s)
+        }
+        if s.turn == s.cfg.turn_limit && !courier_terminal(s) {
+            let ev = sang.game.GameEvent { kind: COURIER_EV_TIMEOUT, source: s.player_id, target: sang.game.GAME_ID_NONE, value: 0u64 }
+            let _ = sang.game.event_push(mut s.events, ev)
+            courier_drain(mut s)
+        }
+    }
+    s
+}
+
+/// The replay fingerprint of a Courier state: exactly the legacy simulation
+/// fields (x, z, tick, turn, parcel, status word) in the pre-conversion
+/// order, so fingerprints captured before the sang.game conversion compare
+/// equal after it.
+priv fn courier_hash(s: CourierState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_f32(mut h, s.x)
+    sang.proofs.proof_hash_f32(mut h, s.z)
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.turn)
+    sang.proofs.proof_hash_bool(mut h, courier_parcel(s))
+    sang.proofs.proof_hash_u64(mut h, courier_status_word(courier_status(s)))
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// The full state fingerprint, including every sang.game component. Used by
+/// the determinism, divergence and clone/restore tests.
+priv fn courier_full_hash(s: CourierState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, courier_hash(s))
+    sang.proofs.proof_hash_u64(mut h, sang.game.id_book_hash(s.book))
+    sang.proofs.proof_hash_u64(mut h, sang.game.event_queue_hash(s.events))
+    sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.parcel_trigger))
+    sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.goal_trigger))
+    sang.proofs.proof_hash_u64(mut h, sang.game.objective_book_hash(s.objectives))
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// The result of running or replaying Courier commands.
+priv struct CourierRun {
+    log: sang.proofs.ReplayLog
+    fingerprints: Vec<u64>
+    full_fingerprints: Vec<u64>
+    state: CourierState
+    invalid: bool
+}
+
+/// Plays a log through courier_step, chaining both hashes.
+priv fn courier_play(log: sang.proofs.ReplayLog, world: sang.collision.CollisionWorld, cfg: CourierConfig) -> (CourierState, Vec<u64>, Vec<u64>) {
+    let fingerprints: Vec<u64> = []
+    let full_fingerprints: Vec<u64> = []
+    let chain = sang.proofs.proof_chain_new(log.seed)
+    let full_chain = sang.proofs.proof_chain_new(log.seed)
+    let s = courier_state_new(world, cfg)
+    let i = 0u64
+    while i < sang.proofs.replay_len(log) {
+        let word = sang.proofs.replay_input(log, i) ?? 0u32
+        s = courier_step(move s, word)
+        fingerprints.push(sang.proofs.proof_chain_step(mut chain, courier_hash(s)))
+        full_fingerprints.push(sang.proofs.proof_chain_step(mut full_chain, courier_full_hash(s)))
+        i += 1u64
+    }
+    (s, fingerprints, full_fingerprints)
+}
+
+/// Expands moves to tick words (each move = cfg.ticks_per_move ticks), like
+/// the original pf_courier: stops at the first invalid move or when the run
+/// finishes, and records the words actually played.
+priv fn courier_run(moves: [str], world: sang.collision.CollisionWorld, cfg: CourierConfig) -> CourierRun {
+    let log = sang.proofs.replay_new(SEED)
+    let invalid = false
+    let i = 0u64
+    let probe = courier_state_new(world, cfg)
+    while i < moves.len() {
+        if courier_terminal(probe) {
+            break
+        }
+        let action = moves[i]
         let word = match action {
-            "E" => sang.proofs.WALK_INPUT_E,
-            "W" => sang.proofs.WALK_INPUT_W,
             "N" => sang.proofs.WALK_INPUT_N,
             "S" => sang.proofs.WALK_INPUT_S,
-            _ => return ("invalid", turn, parcel, x, z),
+            "E" => sang.proofs.WALK_INPUT_E,
+            "W" => sang.proofs.WALK_INPUT_W,
+            _ => {
+                invalid = true
+                0u32
+            },
         }
-        for _ in 0u64..20u64 {
-            let pos = sang.proofs.walk_apply_input(world, x, z, word, SPEED, RADIUS)
-            x = pos.0
-            z = pos.1
+        if invalid {
+            break
         }
-        turn += 1u64
-        if (x - 3.0f32).abs() < RADIUS && (z + 1.0f32).abs() < RADIUS { parcel = true }
-        if parcel && (x - GOAL_X).abs() < RADIUS && (z - GOAL_Z).abs() < RADIUS {
-            return ("delivered", turn, parcel, x, z)
+        let k = 0u64
+        while k < cfg.ticks_per_move {
+            sang.proofs.replay_push(mut log, word)
+            probe = courier_step(move probe, word)
+            k += 1u64
         }
-        if turn == 12u64 { return ("timeout", turn, parcel, x, z) }
+        i += 1u64
     }
-    ("playing", turn, parcel, x, z)
+    let (state, fingerprints, full_fingerprints) = courier_play(log, world, cfg)
+    CourierRun { log: log, fingerprints: fingerprints, full_fingerprints: full_fingerprints, state: state, invalid: invalid }
 }
+
+/// Continues a cloned mid-run state with more words: the save/restore
+/// pattern. The chain restarts at the log seed, so only comparisons between
+/// two continuations of the same clone are meaningful.
+priv fn courier_continue(move s: CourierState, log: sang.proofs.ReplayLog) -> (CourierState, Vec<u64>) {
+    let full: Vec<u64> = []
+    let chain = sang.proofs.proof_chain_new(log.seed)
+    let i = 0u64
+    while i < sang.proofs.replay_len(log) {
+        let word = sang.proofs.replay_input(log, i) ?? 0u32
+        s = courier_step(move s, word)
+        full.push(sang.proofs.proof_chain_step(mut chain, courier_full_hash(s)))
+        i += 1u64
+    }
+    (s, full)
+}
+
+/// The words of a log from index `from` to the end, same seed.
+priv fn courier_tail(log: sang.proofs.ReplayLog, from: u64) -> sang.proofs.ReplayLog {
+    let out = sang.proofs.replay_new(log.seed)
+    let i = from
+    while i < sang.proofs.replay_len(log) {
+        sang.proofs.replay_push(mut out, sang.proofs.replay_input(log, i) ?? 0u32)
+        i += 1u64
+    }
+    out
+}
+
+/// Folds a fingerprint vector into one summary word, for compact test
+/// constants.
+priv fn courier_summary(fingerprints: Vec<u64>) -> u64 {
+    let h = 0u64
+    for f in fingerprints {
+        h = sang.core.base.proc_hash_u64(h ^ f)
+    }
+    h
+}
+
+fn pf_courier(moves: [str]) -> (str, u64, bool, f32, f32) {
+    let cfg = try { courier_config("standard")? } catch {
+        sang.game.PrefabError.UnknownModel { .. }
+        | sang.game.PrefabError.UnknownVariant { .. }
+        | sang.game.PrefabError.UnknownField { .. }
+        | sang.game.PrefabError.DuplicateField { .. }
+        | sang.game.PrefabError.TypeMismatch { .. } => return ("invalid", 0u64, false, SPAWN_X, SPAWN_Z),
+    }
+    let world = pf_world(false)
+    let run = courier_run(moves, world, cfg)
+    let s = run.state
+    let st = if run.invalid { CourierStatus.Invalid } else { courier_status(s) }
+    (courier_status_name(st), s.turn, courier_parcel(s), s.x, s.z)
+}
+
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
