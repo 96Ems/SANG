@@ -1,0 +1,602 @@
+/// Tests of the game host (game_host.blood): sessions over the replay
+/// contract, named inputs, the observe cursor, typed asserts, export,
+/// replay with first divergence, minimization and the session bounds.
+/// The test game is a counter that adds each input word and stops at 10.
+namespace sang.proofs
+
+priv const TG_IDLE: u32 = 0u32
+
+priv struct TgState {
+    total: u64
+    ticks: u64
+    stopped: bool
+}
+
+priv fn tg_initial() -> TgState {
+    TgState { total: 0u64, ticks: 0u64, stopped: false }
+}
+
+priv fn tg_step(move s: TgState, word: u32) -> TgState {
+    let st = s
+    if st.stopped {
+        return st
+    }
+    st.ticks += 1u64
+    st.total += word.to_u64()
+    if st.total >= 10u64 {
+        st.stopped = true
+    }
+    st
+}
+
+priv fn tg_hash(s: TgState) -> u64 {
+    let h = proof_hasher_new()
+    proof_hash_u64(mut h, s.total)
+    proof_hash_u64(mut h, s.ticks)
+    proof_hash_bool(mut h, s.stopped)
+    proof_hasher_value(h)
+}
+
+priv fn tg_run(move log: ReplayLog) -> GameRun {
+    let cur = tg_initial()
+    let chain: Vec<u64> = []
+    let chain_state = proof_chain_new(log.seed)
+    let events: Vec<GameEventRecord> = []
+    let i = 0u64
+    while i < log.inputs.len() {
+        let before = cur.total
+        cur = tg_step(move cur, log.inputs[i])
+        if cur.total != before {
+            events.push(GameEventRecord { tick: cur.ticks, kind: 1u32, source: 0u64, target: 0u64, value: cur.total })
+        }
+        chain.push(proof_chain_step(mut chain_state, tg_hash(cur)))
+        i += 1u64
+    }
+    let facts: Vec<GameFact> = []
+    facts.push(GameFact { name: "total", value: std.text.show(cur.total) })
+    facts.push(GameFact { name: "ticks", value: std.text.show(cur.ticks) })
+    let status: str = "running"
+    if cur.stopped {
+        status = "stopped"
+    }
+    let objectives: Vec<GameObjectiveView> = []
+    objectives.push(GameObjectiveView { id: 1u64, status: status.clone() })
+    let fingerprint: u64 = 0u64
+    if chain.len() > 0u64 {
+        fingerprint = chain[chain.len() - 1u64]
+    }
+    GameRun { tick: cur.ticks, words: log.inputs.len(), status: status, terminal: cur.stopped, fingerprint: fingerprint, chain: chain, facts: facts, events: events, objectives: objectives }
+}
+
+priv fn tg_spec() -> GameSpec {
+    let inputs: Vec<GameInput> = []
+    inputs.push(GameInput { name: "idle", word: TG_IDLE, idle: true, description: "add nothing to the total" })
+    inputs.push(GameInput { name: "add3", word: 3u32, idle: false, description: "add 3 to the total" })
+    inputs.push(GameInput { name: "add7", word: 7u32, idle: false, description: "add 7 to the total" })
+    let statuses: Vec<GameStatusInfo> = []
+    statuses.push(GameStatusInfo { name: "running", terminal: false, description: "the counter is below 10" })
+    statuses.push(GameStatusInfo { name: "stopped", terminal: true, description: "the counter reached 10" })
+    statuses.push(GameStatusInfo { name: "tick_limit", terminal: true, description: "the host ended the session at its step limit" })
+    let event_kinds: Vec<GameEventKindInfo> = []
+    event_kinds.push(GameEventKindInfo { kind: 1u32, name: "added", description: "the total changed" })
+    let objective_infos: Vec<GameObjectiveInfo> = []
+    objective_infos.push(GameObjectiveInfo { id: 1u64, name: "reach_ten", description: "bring the total to 10" })
+    let fact_infos: Vec<GameFactInfo> = []
+    fact_infos.push(GameFactInfo { name: "total", description: "the summed input words" })
+    fact_infos.push(GameFactInfo { name: "ticks", description: "the ticks the counter advanced" })
+    let end_reasons: Vec<GameEndReasonInfo> = []
+    end_reasons.push(GameEndReasonInfo { status: "stopped", code: "total_reached", text: "the counter reached 10" })
+    end_reasons.push(GameEndReasonInfo { status: "tick_limit", code: "tick_limit", text: "the session reached its step limit without stopping" })
+    GameSpec { name: "tg", build: "tg-1", default_seed: 42u64, goal: "add input words until the total reaches 10", inputs: inputs, idle_word: TG_IDLE, max_ticks: 8u64, statuses: statuses, event_kinds: event_kinds, objective_infos: objective_infos, fact_infos: fact_infos, end_reasons: end_reasons, run: tg_run }
+}
+
+priv fn tg_names(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        out.push(w.clone())
+    }
+    out
+}
+
+priv fn tg_step_kind(move s: GameSession, spec: GameSpec, names: [str]) -> str {
+    let kind: str = try {
+        let _s2 = game_session_step(move s, spec, names, 0u64)?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    kind
+}
+
+test "game host: a new session replays the empty log" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 100u64)
+    assert s.id == "s1"
+    assert s.game == "tg"
+    assert s.build == "tg-1"
+    assert s.run.tick == 0u64
+    assert s.run.words == 0u64
+    assert s.run.status == "running"
+    assert !s.run.terminal
+    assert s.run.chain.len() == 0u64
+    assert s.created_ms == 100u64
+}
+
+test "game host: step appends named inputs and re-derives the run" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3", "add7"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    assert s2.run.tick == 2u64
+    assert s2.run.words == 2u64
+    assert s2.run.status == "stopped"
+    assert s2.run.terminal
+    assert s2.run.chain.len() == 2u64
+    assert s2.last_ms == 1u64
+    assert s2.log.inputs.len() == 2u64
+}
+
+test "game host: unknown inputs are refused with a typed error" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3", "nope"])
+    let kind = tg_step_kind(move s, spec, names.view_of())
+    assert kind == "unknown_input"
+}
+
+test "game host: the tick bound refuses beyond max_ticks" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle"])
+    let kind = tg_step_kind(move s, spec, names.view_of())
+    assert kind == "tick_limit"
+}
+
+test "game host: observe reports the events since the last call" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    let (s3, obs1) = game_session_observe(move s2, spec)?
+    assert obs1.events.len() == 1u64
+    assert obs1.events[0u64].value == 3u64
+    assert obs1.tick == 1u64
+    let (s4, obs2) = game_session_observe(move s3, spec)?
+    assert obs2.events.len() == 0u64
+    assert obs2.status == "running"
+    let _ = s4
+}
+
+test "game host: tick and words are distinct facts" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    // add7 + add3 = 10, the game stops at tick 2. Three more idles are
+    // appended after the stop: words counts them, tick does not.
+    let names = tg_names(["add7", "add3", "idle", "idle", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    assert s2.run.tick == 2u64
+    assert s2.run.words == 5u64
+    // game_fact_value must return the right value for each fact: a swap
+    // of tick and words (mutation M6) must be caught.
+    let tick_val = game_fact_value(s2.run, "tick")
+    assert tick_val is .Some
+    match tick_val {
+        .Some(v) => assert v == "2",
+        .None => assert false,
+    }
+    let words_val = game_fact_value(s2.run, "words")
+    assert words_val is .Some
+    match words_val {
+        .Some(v) => assert v == "5",
+        .None => assert false,
+    }
+    // game.assert on tick and words must also distinguish them.
+    let a_tick = game_session_assert(s2, spec, GameCondition { fact: "tick", op: "eq", value: "2" })?
+    assert a_tick.ok
+    let a_words = game_session_assert(s2, spec, GameCondition { fact: "words", op: "eq", value: "5" })?
+    assert a_words.ok
+    let a_swap = game_session_assert(s2, spec, GameCondition { fact: "tick", op: "eq", value: "5" })?
+    assert !a_swap.ok
+}
+
+test "game host: assert evaluates facts with typed results" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3", "add7"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    let r1 = game_session_assert(s2, spec, GameCondition { fact: "total", op: "eq", value: "10" })?
+    assert r1.ok
+    assert r1.obtained == "10"
+    assert r1.expected == "10"
+    assert r1.tick == 2u64
+    let r2 = game_session_assert(s2, spec, GameCondition { fact: "total", op: "lt", value: "5" })?
+    assert !r2.ok
+    let r3 = game_session_assert(s2, spec, GameCondition { fact: "status", op: "eq", value: "stopped" })?
+    assert r3.ok
+    let r4 = game_session_assert(s2, spec, GameCondition { fact: "fingerprint", op: "ne", value: "0" })?
+    assert r4.ok
+}
+
+test "game host: assert refuses unknown facts, bad values and bad operators" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let kind1: str = try {
+        let _r = game_session_assert(s, spec, GameCondition { fact: "nope", op: "eq", value: "1" })?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind1 == "unknown_fact"
+    let kind2: str = try {
+        let _r = game_session_assert(s, spec, GameCondition { fact: "tick", op: "lt", value: "abc" })?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind2 == "bad_value"
+    let kind3: str = try {
+        let _r = game_session_assert(s, spec, GameCondition { fact: "tick", op: "xx", value: "1" })?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind3 == "bad_condition"
+}
+
+test "game host: assert refuses a u64-overflowing value without crashing" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let kind1: str = try {
+        let _r = game_session_assert(s, spec, GameCondition { fact: "tick", op: "gt", value: "18446744073709551616" })?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind1 == "bad_value"
+    let kind2: str = try {
+        let _r = game_session_assert(s, spec, GameCondition { fact: "tick", op: "lt", value: "99999999999999999999999999" })?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind2 == "bad_value"
+    let kind3: str = try {
+        let _r = game_session_assert(s, spec, GameCondition { fact: "tick", op: "ge", value: "36893488147419103232" })?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind3 == "bad_value"
+    let ok = game_session_assert(s, spec, GameCondition { fact: "tick", op: "eq", value: "0" })?
+    assert ok.ok
+}
+
+test "game host: export and replay verify the fingerprint chain" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3", "add7", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    let bytes = game_session_export(s2, spec)?
+    let hex = game_hex_encode(bytes.view_of())
+    let r = game_session_replay(s2, spec, hex, false, .None)?
+    assert r.chain_match
+    assert r.first_divergence is .None
+    assert r.exported_bytes == bytes.len()
+    assert r.replay_fingerprint == s2.run.fingerprint
+    let tampered = replay_new(42u64)
+    replay_push(mut tampered, 7u32)
+    replay_push(mut tampered, 3u32)
+    let tbytes = replay_encode(tampered)
+    let thex = game_hex_encode(tbytes.view_of())
+    let r2 = game_session_replay(s2, spec, thex, false, .None)?
+    assert !r2.chain_match
+    assert r2.first_divergence is .Some(0u64)
+    let kind: str = try {
+        let _r3 = game_session_replay(s2, spec, "zz", false, .None)?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind == "bad_replay"
+    let other_seed = replay_new(43u64)
+    replay_push(mut other_seed, 3u32)
+    let obytes = replay_encode(other_seed)
+    let ohex = game_hex_encode(obytes.view_of())
+    let kind2: str = try {
+        let _r4 = game_session_replay(s2, spec, ohex, false, .None)?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind2 == "bad_replay"
+}
+
+test "game host: replay_hex minimization preserves the replay outcome" {
+    let spec = tg_spec()
+    // Session A: stops (add7 + add3 = 10 >= 10).
+    let sa = game_session_new(spec, "a", 42u64, 0u64)
+    let sa2 = game_session_step(move sa, spec, tg_names(["add7", "add3"]).view_of(), 1u64)?
+    assert sa2.run.status == "stopped"
+    // Session B: still running (add3 = 3 < 10).
+    let sb = game_session_new(spec, "b", 42u64, 0u64)
+    let sb2 = game_session_step(move sb, spec, tg_names(["add3"]).view_of(), 1u64)?
+    assert sb2.run.status == "running"
+    assert sb2.run.terminal == false
+    // Export B's log as hex.
+    let b_bytes = game_session_export(sb2, spec)?
+    let b_hex = game_hex_encode(b_bytes.view_of())
+    // Replay B's hex on session A: chains diverge, exported_hex is B's log.
+    let r1 = game_session_replay(sa2, spec, b_hex, false, .None)?
+    assert !r1.chain_match
+    assert r1.exported_hex == b_hex
+    assert r1.replay_fingerprint == sb2.run.fingerprint
+    // With minimization, the objective is the REPLAYED run (B: running),
+    // not the session run (A: stopped). The old code used the session run
+    // as predicate and would try to preserve "stopped"; the fix preserves
+    // "running", so the minimized log stays at one input (add3).
+    let r2 = game_session_replay(sa2, spec, b_hex, true, .None)?
+    match r2.minimized {
+        .Some(m) => {
+            // The predicate is B's outcome (running), not A's (stopped).
+            // The old code used A's run as predicate and would keep the log
+            // stopped (needing add7+add3); the fix preserves running, so the
+            // minimization shrinks to the empty log (0 ticks, still running).
+            assert m.status == "running"
+            assert m.reproduces
+            assert m.ticks == 0u64
+        },
+        .None => assert false,
+    }
+}
+
+test "game host: minimization keeps the failure and shrinks the log" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add7", "idle", "idle", "add3", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    assert s2.run.status == "stopped"
+    let cond = GameCondition { fact: "status", op: "eq", value: "stopped" }
+    let r = game_session_replay(s2, spec, "", true, .Some(cond))?
+    match r.minimized {
+        .Some(m) => {
+            assert m.ticks <= 4u64
+            assert m.reproduces
+            assert m.bit_exact
+            assert m.status == "stopped"
+            assert m.inputs.len() == m.ticks
+        },
+        .None => assert false,
+    }
+    let r2 = game_session_replay(s2, spec, "", true, .None)?
+    match r2.minimized {
+        .Some(m) => {
+            assert m.reproduces
+            assert m.status == "stopped"
+        },
+        .None => assert false,
+    }
+}
+
+test "game host: session expiry and eviction use last activity, not creation" {
+    let spec = tg_spec()
+    // A session created long ago but recently active must not expire.
+    let s = game_session_new(spec, "active", 42u64, 0u64)
+    let s2 = game_session_step(move s, spec, tg_names(["add3"]).view_of(), 700_000u64)?
+    assert s2.last_ms == 700_000u64
+    assert s2.created_ms == 0u64
+    let all: Vec<GameSession> = []
+    all.push(s2.clone())
+    // At t=800_000, created_ms says expired (800_000 > 600_000) but last_ms says alive.
+    let (kept, freed) = game_sessions_prune(all, 800_000u64, 8u64, 600_000u64)
+    assert kept.len() == 1u64
+    assert freed.len() == 0u64
+    // At t=1_300_001, last_ms (700_000) is also expired.
+    let all2: Vec<GameSession> = []
+    all2.push(s2)
+    let (kept2, freed2) = game_sessions_prune(all2, 1_300_001u64, 8u64, 600_000u64)
+    assert kept2.len() == 0u64
+    assert freed2.len() == 1u64
+    // Eviction order: least-recently-used first, not oldest-created first.
+    let a = game_session_new(spec, "a", 42u64, 0u64)
+    let b = game_session_new(spec, "b", 42u64, 0u64)
+    let a2 = game_session_step(move a, spec, tg_names(["add3"]).view_of(), 500u64)?
+    let b2 = game_session_step(move b, spec, tg_names(["add3"]).view_of(), 100u64)?
+    let pair: Vec<GameSession> = []
+    pair.push(a2)
+    pair.push(b2)
+    let (kept3, freed3) = game_sessions_prune(pair, 1000u64, 1u64, 600_000u64)
+    assert kept3.len() == 1u64
+    assert freed3.len() == 1u64
+    assert freed3[0u64] == "b"
+    assert kept3[0u64].id == "a"
+}
+
+test "game host: sessions are bounded in count and in duration" {
+    let spec = tg_spec()
+    let sessions: Vec<GameSession> = []
+    let i = 0u64
+    while i < 10u64 {
+        let id: str = "s"
+        id.push(std.text.show(i))
+        sessions.push(game_session_new(spec, id, 42u64, 1000u64))
+        i += 1u64
+    }
+    let (kept, freed) = game_sessions_prune(sessions, 2000u64, 8u64, 600_000u64)
+    assert kept.len() == 8u64
+    assert freed.len() == 2u64
+    let all: Vec<GameSession> = []
+    all.push(game_session_new(spec, "old", 42u64, 0u64))
+    let (kept2, freed2) = game_sessions_prune(all, 700_000u64, 8u64, 600_000u64)
+    assert kept2.len() == 0u64
+    assert freed2.len() == 1u64
+    assert freed2[0u64] == "old"
+}
+
+test "game host: a build mismatch is refused" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let spec2 = tg_spec()
+    spec2.build = "tg-2"
+    let names = tg_names(["add3"])
+    let kind = tg_step_kind(move s, spec2, names.view_of())
+    assert kind == "build_mismatch"
+}
+
+test "game host: hex round trip and hostile hex" {
+    let bytes: Vec<u8> = []
+    bytes.push(0u8)
+    bytes.push(255u8)
+    bytes.push(16u8)
+    let hex = game_hex_encode(bytes.view_of())
+    assert hex == "00ff10"
+    match game_hex_decode(hex) {
+        .Some(b) => assert b.len() == 3u64,
+        .None => assert false,
+    }
+    assert game_hex_decode("0") is .None
+    assert game_hex_decode("zz") is .None
+    assert game_hex_decode("") is .Some
+}
+
+test "game host: every error carries kind, message, remedy and next action" {
+    let errors: Vec<GameHostError> = []
+    errors.push(.UnknownGame { name: "x", valid: "tg" })
+    errors.push(.UnknownInput { game: "g", input: "i", valid: "a,b" })
+    errors.push(.UnknownSession { id: "s" })
+    errors.push(.SessionLimit { max: 8u64 })
+    errors.push(.SessionExpired { id: "s" })
+    errors.push(.TickLimit { game: "g", max: 8u64, requested: 9u64 })
+    errors.push(.BuildMismatch { game: "g", session_build: "a", spec_build: "b" })
+    errors.push(.BadReplay { reason: "r" })
+    errors.push(.BadCursor { cursor: 99u64, available: 2u64 })
+    errors.push(.UnknownFact { fact: "f", valid: "a" })
+    errors.push(.BadValue { fact: "f", value: "v", side: "expected" })
+    errors.push(.BadValue { fact: "f", value: "v", side: "obtained" })
+    errors.push(.BadCondition { op: "x" })
+    for e in move errors {
+        let info = game_error_info(e)
+        assert !info.kind.is_empty()
+        assert !info.message.is_empty()
+        assert !info.remedy.is_empty()
+        assert !info.next_action.is_empty()
+    }
+}
+test "game host: take and put move a session in and out of the store" {
+    let spec = tg_spec()
+    let store: Vec<GameSession> = []
+    store.push(game_session_new(spec, "a", 42u64, 0u64))
+    store.push(game_session_new(spec, "b", 42u64, 0u64))
+    let (rest, found) = game_session_take(move store, "a")
+    assert rest.len() == 1u64
+    match found {
+        .Some(s) => assert s.id == "a",
+        .None => assert false,
+    }
+    let (rest2, found2) = game_session_take(move rest, "zz")
+    assert found2 is .None
+    assert rest2.len() == 1u64
+    let na = game_session_new(spec, "a", 42u64, 5u64)
+    let store2 = game_session_put(move rest2, move na)
+    assert store2.len() == 2u64
+    let (rest3, found3) = game_session_take(move store2, "a")
+    match found3 {
+        .Some(s2) => assert s2.created_ms == 5u64,
+        .None => assert false,
+    }
+    assert rest3.len() == 1u64
+}
+
+test "game host: restore refuses a cursor past the last event" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3", "add7", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    // The run has 2 events (add3 and add7 change the total; idle does not).
+    assert s2.run.events.len() == 2u64
+    // A cursor past the last event is refused.
+    let kind: str = try {
+        let _s3 = game_session_restore(spec, "s1", s2.log.clone(), 99999u64, 0u64, 1u64)?
+        ""
+    } catch {
+        e => game_error_info(e).kind,
+    }
+    assert kind == "bad_cursor"
+    // A cursor at the boundary is accepted.
+    let s4 = game_session_restore(spec, "s1", s2.log.clone(), 2u64, 0u64, 1u64)?
+    assert s4.event_cursor == 2u64
+    // A cursor lowered by hand is accepted (documented: re-reports events).
+    let s5 = game_session_restore(spec, "s1", s2.log.clone(), 0u64, 0u64, 1u64)?
+    assert s5.event_cursor == 0u64
+}
+
+test "game host: restore re-derives the run from the persisted log" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    let names = tg_names(["add3", "add7", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    let s3 = game_session_restore(spec, "s1", s2.log.clone(), 2u64, 0u64, 1u64)?
+    assert s3.id == "s1"
+    assert s3.game == "tg"
+    assert s3.seed == 42u64
+    assert s3.event_cursor == 2u64
+    assert s3.created_ms == 0u64
+    assert s3.last_ms == 1u64
+    assert s3.run.fingerprint == s2.run.fingerprint
+    assert s3.run.chain.len() == s2.run.chain.len()
+    let i = 0u64
+    while i < s2.run.chain.len() {
+        assert s3.run.chain[i] == s2.run.chain[i]
+        i += 1u64
+    }
+}
+
+test "game host: a stalled session ends explicitly at the step limit" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    // Eight idle words: the total stays 0, the game never stops, but the
+    // host ends the run at the max_ticks word bound with the reserved
+    // tick_limit status instead of leaving it running forever.
+    let names = tg_names(["idle", "idle", "idle", "idle", "idle", "idle", "idle", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    assert s2.run.words == 8u64
+    assert s2.run.status == "tick_limit"
+    assert s2.run.terminal
+    // The end reason comes from the spec legend, like any terminal status.
+    match game_end_reason(spec, s2.run.status, s2.run.terminal) {
+        .Some(e) => {
+            assert e.code == "tick_limit"
+            assert !e.text.is_empty()
+        },
+        .None => assert false,
+    }
+    // A terminal game status keeps its own end reason, not tick_limit.
+    let s3 = game_session_new(spec, "s2", 42u64, 0u64)
+    let s4 = game_session_step(move s3, spec, tg_names(["add7", "add3"]).view_of(), 1u64)?
+    assert s4.run.status == "stopped"
+    match game_end_reason(spec, s4.run.status, s4.run.terminal) {
+        .Some(e) => assert e.code == "total_reached",
+        .None => assert false,
+    }
+    // A running session has no end reason.
+    assert game_end_reason(spec, "running", false) is .None
+}
+
+test "game host: legend lookups name events, objectives and statuses" {
+    let spec = tg_spec()
+    assert game_event_kind_name(spec, 1u32) == "added"
+    assert game_event_kind_name(spec, 99u32) == ""
+    assert game_objective_name(spec, 1u64) == "reach_ten"
+    assert game_objective_name(spec, 99u64) == ""
+    assert game_status_description(spec, "running") == "the counter is below 10"
+    assert game_status_description(spec, "nope") == ""
+    assert game_is_builtin_fact("status")
+    assert game_is_builtin_fact("terminal")
+    assert !game_is_builtin_fact("total")
+    // Every legend entry the test game declares is complete.
+    assert !spec.goal.is_empty()
+    let i = 0u64
+    while i < spec.inputs.len() {
+        assert !spec.inputs[i].description.is_empty()
+        i += 1u64
+    }
+}
