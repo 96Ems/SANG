@@ -1404,8 +1404,10 @@ full API is in `docs/api/game.md`:
 - Prefabs: `PrefabSet` of `Prefab` models and `PrefabVariant` overrides,
   resolved by name with typed `PrefabError` refusals; data, no generated code.
 
-Each component has a `*_hash` fingerprint; games fold them into their
-`ProofHasher` and hand the hash fn to `sang.proofs.replay_run`. Clone a state
+Each component has a `*_hash` fingerprint folding every field that influences
+the future one at a time (lengths included, no XOR of fields); games fold
+them into their `ProofHasher` the same way and hand the hash fn to
+`sang.proofs.replay_run`. Clone a state
 to snapshot it, restore the clone to resume — the copy/restore base later
 multiplayer work (issue #53) can build on; nothing network-related here.
 Current users: the Courier proof in `examples/proofs/` (converted,

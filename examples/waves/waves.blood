@@ -72,10 +72,11 @@ priv struct WaveEnemy {
 
 /// The game state. tick, base_health, wave and next_wave_tick are the
 /// simulation; the sang.game components are part of the state and are all
-/// hashed by waves_hash. prefs, grunt and brute are configuration, constant
-/// per run, and are not hashed.
+/// hashed by waves_hash. grunt, brute and rules are configuration, constant
+/// per run: waves_hash folds them once at the start of every hash
+/// (documented there). The prefab set is not stored in the state: only the
+/// resolved kinds are, and they are folded.
 priv struct WavesState {
-    prefs: sang.game.PrefabSet
     grunt: WaveKind
     brute: WaveKind
     tick: u64
@@ -132,7 +133,7 @@ priv fn waves_kind_variant(prefs: sang.game.PrefabSet, name: str) -> WaveKind fa
 
 /// A fresh run state from the resolved configuration and the given id book.
 /// Spawns wave 1. Infallible: the prefab data is resolved by the caller.
-priv fn waves_state_new(prefs: sang.game.PrefabSet, grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook) -> WavesState {
+priv fn waves_state_new(grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook) -> WavesState {
     let b = book.clone()
     let player_id = sang.game.id_create(mut b)
     let base_id = sang.game.id_create(mut b)
@@ -150,7 +151,6 @@ priv fn waves_state_new(prefs: sang.game.PrefabSet, grunt: WaveKind, brute: Wave
     rules.push(sang.game.GameRule { on_kind: WAVES_EV_DEFEAT, objective: obj_defend, status: .Failed })
     let enemies: Vec<WaveEnemy> = []
     let s = WavesState {
-        prefs: prefs.clone(),
         grunt: grunt,
         brute: brute,
         tick: 0u64,
@@ -179,17 +179,16 @@ priv fn waves_initial() -> WavesState fails { sang.game.PrefabError } {
     let grunt = waves_kind_model(prefs, "grunt")?
     let brute = waves_kind_variant(prefs, "brute")?
     let book = sang.game.id_book_new()
-    waves_state_new(prefs, grunt, brute, book)
+    waves_state_new(grunt, brute, book)
 }
 
 /// Restarts the run: fresh world state, same id book, so no id is ever
 /// reused within a session, even across restarts.
 priv fn waves_restart(move s: WavesState) -> WavesState {
-    let prefs = s.prefs
     let grunt = s.grunt
     let brute = s.brute
     let book = s.book
-    waves_state_new(prefs, grunt, brute, book)
+    waves_state_new(grunt, brute, book)
 }
 
 priv fn waves_spawn_enemy(mut s: WavesState, kind: WaveKind, cx: u64, cz: u64) {
@@ -397,28 +396,70 @@ priv fn waves_map(word: u32) -> WaveCmd {
     .Wait
 }
 
-/// The full state fingerprint: the simulation fields plus every sang.game
-/// component, folded into a ProofHasher. Enemy order is the Vec order.
+/// The full state fingerprint: every field that influences the future, one
+/// field per ProofHasher round, in this fixed order. The immutable
+/// configuration (the resolved grunt and brute kinds and the rules, constant
+/// per run) is folded once at the start of every hash, then the simulation
+/// fields, the identifiers, the component fingerprints, and the enemies in
+/// Vec order with their length. No field is left out and no two fields
+/// share one round.
 priv fn waves_hash(s: WavesState) -> u64 {
     let h = sang.proofs.proof_hasher_new()
+    // Immutable configuration, folded once at the start (documented here).
+    sang.proofs.proof_hash_u64(mut h, s.grunt.health)
+    sang.proofs.proof_hash_u64(mut h, s.grunt.move_every)
+    sang.proofs.proof_hash_u64(mut h, s.grunt.damage)
+    sang.proofs.proof_hash_u64(mut h, s.brute.health)
+    sang.proofs.proof_hash_u64(mut h, s.brute.move_every)
+    sang.proofs.proof_hash_u64(mut h, s.brute.damage)
+    sang.proofs.proof_hash_u64(mut h, s.rules.len())
+    let r = 0u64
+    while r < s.rules.len() {
+        sang.proofs.proof_hash_u64(mut h, s.rules[r].on_kind.to_u64())
+        sang.proofs.proof_hash_u64(mut h, s.rules[r].objective)
+        sang.proofs.proof_hash_u64(mut h, waves_objective_word(s.rules[r].status))
+        r += 1u64
+    }
+    // Simulation fields.
     sang.proofs.proof_hash_u64(mut h, s.tick)
     sang.proofs.proof_hash_u64(mut h, s.base_health)
     sang.proofs.proof_hash_u64(mut h, s.wave)
     sang.proofs.proof_hash_u64(mut h, s.next_wave_tick)
+    // Identifiers.
+    sang.proofs.proof_hash_u64(mut h, s.player_id)
+    sang.proofs.proof_hash_u64(mut h, s.base_id)
+    sang.proofs.proof_hash_u64(mut h, s.obj_defend)
+    sang.proofs.proof_hash_u64(mut h, s.obj_wave1)
+    sang.proofs.proof_hash_u64(mut h, s.obj_wave2)
+    sang.proofs.proof_hash_u64(mut h, s.obj_wave3)
+    // Component fingerprints.
     sang.proofs.proof_hash_u64(mut h, sang.game.id_book_hash(s.book))
     sang.proofs.proof_hash_u64(mut h, sang.game.event_queue_hash(s.events))
     sang.proofs.proof_hash_u64(mut h, sang.game.objective_book_hash(s.objectives))
+    // Enemies in Vec order, length first.
+    sang.proofs.proof_hash_u64(mut h, s.enemies.len())
     let i = 0u64
     while i < s.enemies.len() {
         sang.proofs.proof_hash_u64(mut h, s.enemies[i].id)
         sang.proofs.proof_hash_u64(mut h, s.enemies[i].cx)
         sang.proofs.proof_hash_u64(mut h, s.enemies[i].cz)
         sang.proofs.proof_hash_u64(mut h, s.enemies[i].health)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].move_every)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].damage)
         sang.proofs.proof_hash_u64(mut h, s.enemies[i].cooldown)
         sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.enemies[i].trigger))
         i += 1u64
     }
     sang.proofs.proof_hasher_value(h)
+}
+
+/// The status word of an objective status, for hashing.
+priv fn waves_objective_word(st: sang.game.ObjectiveStatus) -> u64 {
+    match st {
+        .Pending => 0u64,
+        .Done => 1u64,
+        .Failed => 2u64,
+    }
 }
 
 /// Replays a log through the game with the sang.proofs.replay_run contract:

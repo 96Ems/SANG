@@ -467,13 +467,16 @@ fn pf_run(json: bool, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
 // --- Courier on sang.game ---------------------------------------------------
 //
 // The command game below keeps its exact pre-conversion behaviour: same
-// statuses, same positions, same replay fingerprints. The replay fingerprint
-// (courier_hash) covers exactly the legacy simulation fields, so fingerprints
-// captured before the conversion compare equal after it; courier_full_hash
-// additionally covers every sang.game component for the determinism,
-// divergence and clone/restore tests. The inline proximity checks and the
-// inline status machine are replaced by zone triggers, events, objectives
-// and rules from sang.game.
+// statuses, same positions, same replay fingerprints. Two fingerprints are
+// kept separate on purpose: courier_hash covers exactly the legacy
+// simulation fields (x, z, tick, turn, parcel, status word) with the
+// pre-conversion formula, so the fingerprints captured before the conversion
+// compare equal after it — that is the equivalence proof; courier_full_hash
+// is the complete fingerprint (every field that influences the future) and
+// is what replay_run chains for the determinism, divergence and
+// clone/restore tests. The inline proximity checks and the inline status
+// machine are replaced by zone triggers, events, objectives and rules from
+// sang.game.
 
 /// Courier event kinds (game-defined).
 priv const COURIER_EV_PARCEL_TAKEN: u32 = 1u32
@@ -531,8 +534,10 @@ priv fn courier_config(variant: str) -> CourierConfig fails { sang.game.PrefabEr
 
 /// The Courier game state. x, z, tick and turn keep their pre-conversion
 /// meaning; the parcel and the status are derived from the objectives, which
-/// the triggers, events and rules maintain. world, cfg and rules are
-/// configuration, constant per run, and are not hashed.
+/// the triggers, events and rules maintain. world is configuration, constant
+/// per run, and is not hashed (no world hash exists); cfg and rules are
+/// configuration too, folded once at the start of every courier_full_hash
+/// (documented there).
 priv struct CourierState {
     world: sang.collision.CollisionWorld
     cfg: CourierConfig
@@ -698,17 +703,57 @@ priv fn courier_hash(s: CourierState) -> u64 {
     sang.proofs.proof_hasher_value(h)
 }
 
-/// The full state fingerprint, including every sang.game component. Used by
-/// the determinism, divergence and clone/restore tests.
+/// The complete state fingerprint: every field that influences the future,
+/// one field per ProofHasher round, in this fixed order. The immutable
+/// configuration (cfg and the rules, constant per run) is folded once at the
+/// start of every hash, then the identifiers, the simulation fields, and the
+/// component fingerprints. The collision world is constant for every run of
+/// this game (built by pf_world) and is not folded — no world hash exists.
+/// This fingerprint is separate from courier_hash on purpose: courier_hash
+/// keeps the exact pre-conversion formula for the equivalence proof, while
+/// courier_full_hash is what replay_run chains.
 priv fn courier_full_hash(s: CourierState) -> u64 {
     let h = sang.proofs.proof_hasher_new()
-    sang.proofs.proof_hash_u64(mut h, courier_hash(s))
+    // Immutable configuration, folded once at the start (documented here).
+    sang.proofs.proof_hash_f32(mut h, s.cfg.speed)
+    sang.proofs.proof_hash_f32(mut h, s.cfg.radius)
+    sang.proofs.proof_hash_u64(mut h, s.cfg.turn_limit)
+    sang.proofs.proof_hash_u64(mut h, s.cfg.ticks_per_move)
+    sang.proofs.proof_hash_u64(mut h, s.rules.len())
+    let r = 0u64
+    while r < s.rules.len() {
+        sang.proofs.proof_hash_u64(mut h, s.rules[r].on_kind.to_u64())
+        sang.proofs.proof_hash_u64(mut h, s.rules[r].objective)
+        sang.proofs.proof_hash_u64(mut h, courier_objective_word(s.rules[r].status))
+        r += 1u64
+    }
+    // Identifiers.
+    sang.proofs.proof_hash_u64(mut h, s.player_id)
+    sang.proofs.proof_hash_u64(mut h, s.parcel_id)
+    sang.proofs.proof_hash_u64(mut h, s.goal_id)
+    sang.proofs.proof_hash_u64(mut h, s.obj_fetch)
+    sang.proofs.proof_hash_u64(mut h, s.obj_deliver)
+    // Simulation fields.
+    sang.proofs.proof_hash_f32(mut h, s.x)
+    sang.proofs.proof_hash_f32(mut h, s.z)
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.turn)
+    // Component fingerprints.
     sang.proofs.proof_hash_u64(mut h, sang.game.id_book_hash(s.book))
     sang.proofs.proof_hash_u64(mut h, sang.game.event_queue_hash(s.events))
     sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.parcel_trigger))
     sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.goal_trigger))
     sang.proofs.proof_hash_u64(mut h, sang.game.objective_book_hash(s.objectives))
     sang.proofs.proof_hasher_value(h)
+}
+
+/// The status word of an objective status, for hashing.
+priv fn courier_objective_word(st: sang.game.ObjectiveStatus) -> u64 {
+    match st {
+        .Pending => 0u64,
+        .Done => 1u64,
+        .Failed => 2u64,
+    }
 }
 
 /// The result of running or replaying Courier commands.

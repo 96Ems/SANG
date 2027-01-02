@@ -30,8 +30,9 @@ session.
 - `id_live(b, id)` — whether the id was issued and not retired.
 - `id_book_next(b)` — the id the next `id_create` will issue.
 - `id_book_retired_len(b)` — the number of retired ids.
-- `id_book_hash(b)` — state fingerprint (folds next and the retired ids in
-  order with the `sang.core.base` mixer).
+- `id_book_hash(b)` — state fingerprint (folds next, the retired length and
+  each retired id in order, one field per mixer round, with the
+  `sang.core.base` mixer).
 
 ## Events (events.blood)
 
@@ -50,8 +51,9 @@ silently.
 - `event_pop(mut q)` — removes and returns the oldest pending event, or
   `.None`.
 - `event_at(q, i)` — the i-th pending event (0 = oldest), or `.None`.
-- `event_queue_hash(q)` — state fingerprint (pending events in order plus
-  `dropped`).
+- `event_queue_hash(q)` — state fingerprint (capacity, dropped, pending
+  length, then each pending event's kind, source, target and value, one
+  field per mixer round).
 
 ## Zone triggers (triggers.blood)
 
@@ -79,8 +81,9 @@ entry before the trigger arms; leaving early cancels the countdown.
 - `trigger_step_teleport(mut t, x, z)` — same, but declares a teleport: the
   segment is not examined and the jump never counts as a crossing.
 - `trigger_latched(t)`, `trigger_inside(t)` — state queries.
-- `trigger_hash(t)` — state fingerprint (configuration and state, including
-  the previous point).
+- `trigger_hash(t)` — state fingerprint (every field that influences the
+  future — id, zone, once, delay, inside, armed, pending, latched, previous
+  point — one field per mixer round, in that order).
 
 ## Objectives and rules (objectives.blood)
 
@@ -101,7 +104,9 @@ channel.
 - `rules_apply(mut b, rules, e)` — applies every matching rule in list order;
   validates the matching targets first and refuses the whole batch with
   `.Some(.UnknownId)` before anything is applied.
-- `objective_book_hash(b)` — state fingerprint (objectives in order).
+- `objective_book_hash(b)` — state fingerprint (the length, then each
+  objective's id and status word in insertion order, one field per mixer
+  round).
 
 ## Prefabs with variants (prefab.blood)
 
@@ -127,10 +132,14 @@ accessors fail with `PrefabError`: `.UnknownVariant`, `.UnknownModel`,
 ## Fingerprints, replay and copy/restore
 
 Each component exposes a `*_hash` (`id_book_hash`, `event_queue_hash`,
-`trigger_hash`, `objective_book_hash`) built on the `sang.core.base` mixer. A
-game folds them into its `ProofHasher` with `sang.proofs.proof_hash_u64` and
-passes the resulting hash function to `sang.proofs.replay_run` together with
-its step and input mapping:
+`trigger_hash`, `objective_book_hash`) built on the `sang.core.base` mixer.
+Every hash folds each field that influences the future one at a time, in a
+fixed documented order, lengths included; no two fields share one mixer
+input, so no XOR cancellation between fields is possible. A game folds
+them into its `ProofHasher` with `sang.proofs.proof_hash_u64` the same way — one
+field per round; immutable configuration may be folded once at the start
+of every hash, if documented — and passes the resulting hash function to
+`sang.proofs.replay_run` together with its step and input mapping:
 
 ```blood
 fn my_hash(s: MyState) -> u64 {

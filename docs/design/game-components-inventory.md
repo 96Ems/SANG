@@ -56,7 +56,13 @@ walk bot, nav links, any save-file format, any ECS or script layer.
 ## Fingerprint contract
 
 Each component exposes a `*_hash` built on the deterministic
-`sang.core.base` mixer; a game folds them into its `ProofHasher` and hands
-the resulting `fn(S) -> u64` to `sang.proofs.replay_run`. Courier keeps
-hashing exactly its legacy fields so pre/post conversion fingerprints compare
-equal; waves hashes its full state.
+`sang.core.base` mixer, folding every field that influences the future one at
+a time, in a fixed documented order, lengths included; a game folds them
+into its `ProofHasher` the same way and hands the resulting
+`fn(S) -> u64` to `sang.proofs.replay_run`. Courier keeps two separate
+fingerprints: `courier_hash` hashes exactly its legacy fields with the
+pre-conversion formula so pre/post conversion fingerprints compare equal
+(the equivalence proof), and `courier_full_hash` hashes its full state —
+every field that influences the future, immutable configuration folded once
+at the start — and is what `replay_run` chains; waves hashes its full
+state the same way.
