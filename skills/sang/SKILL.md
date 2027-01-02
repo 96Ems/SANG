@@ -1,6 +1,6 @@
 ---
 name: sang
-description: Use the SANG game engine libraries (Blood packages sang.*, no `sang` monolith since V1.I) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render/record, offline filming and demo capture (package sang.film: FilmPlan/FilmSession, 5-digit PNG frames, film.json manifest, 48 kHz stereo audio.wav), the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller) with kinematic platform riding and bounded crate pushes against sang_physics bodies (package sang.move.bodies), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), GPU contracts and platform host (sang.core.render_api, sang.platform.gpu and sang.platform.window; provide GpuHostLive), render package (sang.render: renderer, HDR, water, cameras, ModelTransform), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, prefix exploration over a game-defined cell archive, traversal bot), gameplay components (package sang.game: persistent ids, bounded ordered event queue, zone triggers, objectives and data rules, entity prefabs with variants), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game uses the SANG packages or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/filming/trailer/demo capture/cine record/film package/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/platform/elevator/crate push/sang.move.bodies/proofs/replay/bot/game events/objectives/prefabs/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
+description: Use the SANG game engine libraries (Blood packages sang.*, no `sang` monolith since V1.I) for a game session — fixed-timestep clock (package sang.core.time: FixedClock/advance_fixed), 60 Hz tick, Y-up isometric orthographic camera with ground basis (consistent WASD/arrows) and follow, multi-entity triangle submission (ModelTransform: position/yaw/scale/tint), rigged GLB loading with clip listing and selection by index or name (package sang.assets.gltf), runtime animation graph with timed transitions and walk-phase foot sync during a fade (package sang.anim.graph), phase-driven support-foot lock (package sang.anim.ik foot_lock_*), CPU skinning, HDR rendering, water zones with Stylized/Realistic presets (planar reflection/refraction, Gerstner mesh, depth color, shore foam, waves/currents, sun/neon reflections), tangent-space normal maps, text scenes (format 1 and 2), cinematic tracks with deterministic `sang cine` check/render/record, offline filming and demo capture (package sang.film: FilmPlan/FilmSession, 5-digit PNG frames, film.json manifest, 48 kHz stereo audio.wav), the `sang_editor` visual scene editor with its anthracite/red studio shell, resizable side panels and local message box, free edit camera (orbit/pan/wheel zoom/anchor frame) separate from the scene camera, modal G/R/S tools, draggable inspector fields and inline color picker, scene notes readable and resolvable by `sang`, mouse drag/wheel edits, rendered preview palette, live light and ambient editing, unified collision world (package sang.collision: CollisionWorld, solids, GroundField), deterministic capsule movement controller (package sang.move.controller) with kinematic platform riding and bounded crate pushes against sang_physics bodies (package sang.move.bodies), navigation, gamepad and named actions (package sang.core.input), spatial audio, save files (packages sang.core.serialize/sang.core.io), asset packages (sang.assets.gltf/textures/audio), audio packages (sang.audio.core/procedural/spatial, sang.core.platform_api contracts, sang.platform.audio host), GPU contracts and platform host (sang.core.render_api, sang.platform.gpu and sang.platform.window; provide GpuHostLive), render package (sang.render: renderer, HDR, water, cameras, ModelTransform), hot reload, game proofs (per-step fingerprints, replay logs, crash replays, prefix exploration over a game-defined cell archive, traversal bot), gameplay components (package sang.game: persistent ids, bounded ordered event queue, zone triggers, objectives and data rules, entity prefabs with variants), physics queries (sang_physics.queries: raycast, shape cast, overlap, closest point, shape distance), deterministic 3D rigid-body physics (sang_physics: bodies, shapes, solver, sleeping, hinge and ball joints, static per-mesh BVH accelerating convex/sphere/capsule vs triangle-mesh contacts), deterministic parallel tasks (package sang.core.tasks: chunk plans, parallel_chunks, par_map, par_reduce, ordered bit-exact reductions, tasks_probe), dense grid counting sort (sang_physics grid_sort: stable per-cell counting sort in a dense XZ grid, cell iteration, radius queries, nearest point, zero-alloc rebuilds), Linux and Windows, debug/FPS. Load when the game uses the SANG packages or asks for engine/tick/iso camera/GLB/animation/normal maps/water/flow map/Fresnel/current/cinematics/filming/trailer/demo capture/cine record/film package/editor/studio shell/panel resize/edit camera/modal tools/scene notes/movement/controller/platform/elevator/crate push/animation graph/foot sync/sang.move.bodies/proofs/replay/bot/game events/objectives/prefabs/physics queries/grid sort/counting sort/dense grid/neighbor radius/deterministic parallel tasks/chunked CPU passes/task tickets/MCP scene tools in this project.
 ---
 
 # SANG — Game Engine Library (Blood)
@@ -176,8 +176,9 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
 - `sang.anim.ik` (`sang/anim/ik/`, deps `sang.collision`,
   `sang.assets.gltf`, `math`): body/weapon IK and mesh contact points
-  (`body_rig`, `limb_solve`, `feet_solve`, `hand_solve`, `weapon_solve`,
-  `foot_mesh_points`, `palm_mesh_point`; 23 tests).
+  (`body_rig`, `limb_solve`, `limb_solve_weighted`, `feet_solve`, `foot_lock_new`/`foot_lock_step`/`foot_lock_solve`, `hand_solve`, `weapon_solve`,
+  `foot_mesh_points`, `palm_mesh_point`; 43 tests + 1 bench).
+- `sang.anim.graph` (`sang/anim/graph/`, deps `sang.assets.gltf`, `math`): runtime animation graph — anim_graph_new/anim_graph_start/anim_graph_step clip nodes and timed transitions, anim_graph_blend fade weight, anim_walk_phase common-phase foot synchronization during a fade, anim_graph_pose evaluation through sang.assets.gltf, anim_graph_hash per-field fingerprint (7 tests + 1 bench).
 - `sang.physics.visual` (`sang/physics/visual/`, deps `sang.collision`,
   `sang.anim.ik`, `sang.assets.gltf`, `math`): visual `debris_*` and `corpse_*`
   (16 tests); `sang_physics` stays untouched.
@@ -536,6 +537,53 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
   global `decal_offset`. Zero (default) keeps it horizontal.
 - Strict validation: non-finite/out-of-bounds (including slopes) -> entire
   batch rejected.
+
+### Flipbook sprites (animated textured FX)
+
+- Upload a sheet with sang.render.gpu_fx_set_flipbook, choose a LINEAR RGB
+  palette with gpu_fx_set_flipbook_palette, then stage FxFlipbookSprite values
+  with gpu_fx_submit_flipbooks (legacy slots 0..3). R = heat, G = smoke light,
+  A = density.
+- On a device exposing texture-compression-bc, gpu_fx_flipbook_bc3_available
+  selects gpu_fx_set_flipbook_bc3_dds for a standard DDS DX10 BC3_UNORM array.
+  Each frame has its own complete mip chain. Keep the original PNG name/SHA
+  fields and add `fichier_bc3`/`sha256_bc3` so unsupported devices use the PNG
+  fallback (legacy RGBA deliveries remain supported); see docs/api/gpu-effects.md
+  for the exact container and byte budget.
+- Delivery manifest palette hex colors are sRGB. Convert them to linear
+  light before gpu_fx_set_flipbook_palette; R/G/A texture channels remain
+  UNORM data. Emission is applied once, then linear HDR goes through ACES.
+  The manifest `chaleur` field is the palette heat scale: pass it to
+  gpu_fx_set_flipbook_palette_heat_scale (h = sat(R * `chaleur`) before gamma,
+  the colorizer formula applied once; 1.0 is bit-identical, 0.0 smoke only).
+- For repacked relief sheets, R is alpha-weighted reference luminance on
+  one absolute animation scale, G is local relief and A is unchanged. Use
+  gpu_fx_set_flipbook_palette_relief and gpu_fx_set_flipbook_palette_p3_at
+  for opt-in fire relief and plateau removal; zero defaults are bit-identical.
+- Before BC3, run `python3 tools/flipbook_extend_rg.py SOURCE OUTPUT --workers 4`.
+  It filters each frame cell independently: integer A<26 receives R/G from
+  the confidence-weighted mean of eight neighbours, six passes with 0.85
+  decay. A and B stay byte-identical. Compress only afterwards, per frame
+  and mip. The delivery viewer reads `chaleur`/`gamma`/`coeur`/`hdr`/`relief`/`p3a` from JSON.
+- For a multi-layer effect, pass every FxFlipbookLayer to
+  gpu_fx_submit_flipbook_effect in one call (16 logical slots). The engine
+  sorts far-to-near, then explicit layer, then submission sequence, across lit
+  / unlit and additive / premultiplied sheets. time_offset is per layer.
+  Do not mix legacy and composed submission in one frame.
+- FxFlipbookSprite.thickness=0 keeps the exact flat card; 1 gives per-fragment
+  camera-facing ellipsoid depth and a short soft ground contact, with
+  intermediate values in between. Orthographic and perspective cameras are
+  supported; no inter-stage variables are added.
+- FxFlipbookSprite.erosion defaults to true and keeps the built-in end-of-life
+  erosion. Set it to false when the asset owns its fade (for example fondu_fin);
+  the default preserves every existing packed sprite word.
+- Thickness does not write transparent depth. Six-way lighting is optional per
+  slot via gpu_fx_set_flipbook_lighting and may use a smaller resolution than
+  the base sheet; see docs/api/gpu-effects.md for formats, budgets and limits.
+- Cost reductions are opt-in through FxFlipbookOptimizations (all false by
+  default): tight_rects uses per-frame alpha bounds and unions the two blended
+  frames, early_reject skips empty lighting fetches, and light_culling uses a
+  conservative eight-light mask. Set gpu_hdr_set_lights before effect submission.
 
 ## Textures / baseColor UVs
 
@@ -1180,6 +1228,10 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   bodies are off unless `collide_connected: true`. Chain accuracy is bounded (see docs/api/physics3d.md):
   3 sphere links 1.8 cm, 10 sphere links with a 10 kg tip 0.29 m. Use short light
   chains only; check `joint_anchor_error`.
+- Convex vs trimesh (`convex_mesh.blood`): `collide_convex_trimesh` /
+  `collide_trimesh_convex` sample-point contacts for box, cylinder and hull
+  against `Shape.TriMesh` (sphere/capsule have dedicated handlers); the
+  dispatch routes these pairs there instead of failing `UnsupportedPair`.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 

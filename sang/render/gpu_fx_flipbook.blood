@@ -1,0 +1,1836 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_fx_flipbook — textured animated sprites (flipbook) for the FX pass.
+//
+// Additive to gpu_fx.blood: without any call, nothing changes (no pass, no
+// upload, no draw — image bit-identical). Flipbook sprites run in a SEPARATE
+// pass right after the procedural FX pass, in the same HDR target.
+//
+// Texture content (one RGBA8 texel per pixel, per frame):
+//   R = heat (0..1)      -> emits HDR through the palette (ember/flame/core)
+//   G = smoke light      -> light received by the smoke (0..1)
+//   B = free             -> reserved
+//   A = density (0..1)   -> opacity / smoke mask; erodes at end of life
+//
+// Color comes from a 5-color PALETTE chosen at display time:
+//   [0] dark smoke, [1] light smoke, [2] ember, [3] flame, [4] core.
+// The same simulation sheet serves fire, plasma or acid by swapping palette.
+//
+// Each flipbook slot holds a square sheet (size x size) divided into
+// cols x rows cells; frames = cols * rows cells used, row-major. Cells are
+// extracted CPU-side into a flat buffer (frames * cell * cell * 4 bytes) and
+// uploaded as a wgpu texture array: one layer per frame, so hardware mipmaps
+// never bleed between frames. Sampling uses textureSampleLevel with a
+// clamp-to-edge sampler, bilinear within the layer.
+//
+// Sprite packing: 16 floats, same stride as procedural sprites.
+//   [0..3]   pos.x, pos.y, pos.z, seed
+//   [4..7]   half_w, half_h, rotation, slot
+//   [8..11]  time (0..1), mirror bits, hdr_intensity, opacity
+//   [12..15] depth_offset, posterize_steps, posterize_softness, palette_slot
+// ============================================================================
+
+/// Number of legacy flipbook texture slots; the composed API exposes FX_FLIPBOOK_COMPOSED_SLOTS.
+pub const FX_FLIPBOOK_SLOTS: u64 = 4u64
+/// Logical sheets available to the composed-effect API (12–16 layered sheets).
+pub const FX_FLIPBOOK_COMPOSED_SLOTS: u64 = 16u64
+/// Maximum sheet side (pixels). Sheets are square.
+pub const FX_FLIPBOOK_MAX_SIZE: u64 = 2048u64
+/// Maximum frames per slot (cols * rows).
+pub const FX_FLIPBOOK_MAX_FRAMES: u64 = 64u64
+/// Number of display palettes (5 colors each).
+pub const FX_FLIPBOOK_PALETTES: u64 = 16u64
+/// Sprite budget per blend mode (same as procedural sprites).
+pub const FX_FLIPBOOK_MAX_SPRITES: u64 = 4096u64
+/// Total texture memory budget across all slots (64 MiB).
+pub const FX_FLIPBOOK_MAX_BYTES: u64 = 67108864u64
+/// Error code for flipbook failures.
+pub const GPU_ERR_FX_FLIPBOOK: u64 = 26u64
+/// Error code for compressed flipbook failures (missing feature or format).
+pub const GPU_ERR_FX_COMPRESSION: u64 = 27u64
+/// Flipbook base texture formats stored per slot.
+pub const FX_FLIP_FORMAT_RGBA: u32 = 0u32
+pub const FX_FLIP_FORMAT_BC3: u32 = 1u32
+
+// Host arrays (next free after water: 33-36, scopes 38-41).
+const GPU_A_FX_FLIP_SET: u32 = 51u32
+const GPU_A_FX_FLIP_H: u32 = 52u32
+const GPU_A_FX_FLIP_DATA_0: u32 = 53u32
+const GPU_A_FX_FLIP_DATA_1: u32 = 54u32
+const GPU_A_FX_FLIP_DATA_2: u32 = 55u32
+const GPU_A_FX_FLIP_DATA_3: u32 = 56u32
+const GPU_A_FX_FLIP_SPRITES: u32 = 57u32
+const GPU_A_FX_FLIP_SPRITES_ADD: u32 = 58u32
+const GPU_A_FX_FLIP_PALETTES: u32 = 59u32
+
+// Palette array layout: 7 vec4 per palette — 5 colors, the heat curve
+// (gamma, core_start, relief, p3_at) and the heat scale (x of the 7th vec4).
+// A heat scale of 1.0 is the exact historical path (bit-identical).
+const FX_FLIP_PAL_VEC4: u64 = 7u64
+const FX_FLIP_PAL_FLOATS: u64 = 448u64
+const FX_FLIP_PAL_CURVE: u64 = 5u64
+const FX_FLIP_PAL_HEAT: u64 = 6u64
+
+// GPU scopes (next free after water: 42+).
+const GPU_SCOPE_FX_FLIP: u32 = 46u32
+const GPU_SCOPE_FX_FLIP_GROUP: u32 = 47u32
+const GPU_SCOPE_FX_FLIP_TEX: u32 = 48u32
+
+// Settings layout in GPU_A_FX_FLIP_SET (floats).
+// Per slot, 8 floats: size, cols, rows, frames, cell_size, dirty, format, gpu_epoch.
+const FX_FLIP_SET_PER_SLOT: u64 = 8u64
+const FX_FLIP_SET_TOTAL_FLOATS: u64 = 32u64
+const FX_FLIP_F_SIZE: u64 = 0u64
+const FX_FLIP_F_COLS: u64 = 1u64
+const FX_FLIP_F_ROWS: u64 = 2u64
+const FX_FLIP_F_FRAMES: u64 = 3u64
+const FX_FLIP_F_CELL: u64 = 4u64
+const FX_FLIP_F_DIRTY: u64 = 5u64
+const FX_FLIP_F_FORMAT: u64 = 6u64
+const FX_FLIP_F_EPOCH: u64 = 7u64
+
+// Handle indices in GPU_A_FX_FLIP_H (u32 array, 64 entries).
+const FX_FLIP_H_READY: u64 = 0u64
+const FX_FLIP_H_EPOCH: u64 = 1u64
+const FX_FLIP_H_UNIFORM: u64 = 2u64
+const FX_FLIP_H_GROUP_LAYOUT: u64 = 3u64
+const FX_FLIP_H_PIPELINE_PRE: u64 = 4u64
+const FX_FLIP_H_PIPELINE_ADD: u64 = 5u64
+const FX_FLIP_H_BUFFER_PRE: u64 = 6u64
+const FX_FLIP_H_BUFFER_ADD: u64 = 7u64
+const FX_FLIP_H_PALETTE_BUFFER: u64 = 8u64
+const FX_FLIP_H_SAMPLER: u64 = 9u64
+const FX_FLIP_H_GROUP: u64 = 10u64
+const FX_FLIP_H_VIEWS: u64 = 11u64
+const FX_FLIP_H_TEX0: u64 = 12u64
+const FX_FLIP_H_TEX1: u64 = 13u64
+const FX_FLIP_H_TEX2: u64 = 14u64
+const FX_FLIP_H_TEX3: u64 = 15u64
+const FX_FLIP_H_VIEW0: u64 = 16u64
+const FX_FLIP_H_VIEW1: u64 = 17u64
+const FX_FLIP_H_VIEW2: u64 = 18u64
+const FX_FLIP_H_VIEW3: u64 = 19u64
+const FX_FLIP_H_LAYERS0: u64 = 20u64
+const FX_FLIP_H_LAYERS1: u64 = 21u64
+const FX_FLIP_H_LAYERS2: u64 = 22u64
+const FX_FLIP_H_LAYERS3: u64 = 23u64
+const FX_FLIP_H_PAL_UPLOADED: u64 = 38u64
+const FX_FLIP_H_PAL_VERSION: u64 = 39u64
+// Six-way lighting handles (pipelines, per-slot bind groups and views).
+const FX_FLIP_H_LIGHT_GROUP_LAYOUT: u64 = 24u64
+const FX_FLIP_H_LIGHTS_BUFFER: u64 = 25u64
+const FX_FLIP_H_LIGHT_UNI0: u64 = 26u64
+const FX_FLIP_H_LIGHT_B0: u64 = 30u64
+const FX_FLIP_H_LIGHT_C0: u64 = 34u64
+const FX_FLIP_H_PIPELINE_PRE_LIT: u64 = 40u64
+const FX_FLIP_H_PIPELINE_ADD_LIT: u64 = 41u64
+const FX_FLIP_H_GROUP1_0: u64 = 42u64
+const FX_FLIP_H_VIEWB0: u64 = 46u64
+const FX_FLIP_H_VIEWC0: u64 = 50u64
+// Composed-effect state. 54/55 are reserved for extended sheet state, 56 is
+// the staged layer array, 57/58 the visible rectangles and cost options,
+// 60/61 the sorted-sprite and slot-info GPU buffers, 62/63 the per-slot groups
+// and composed pipeline IDs (dynamic arrays).
+const FX_FLIP_H_COMP_SETTINGS: u64 = 54u64
+const FX_FLIP_H_COMP_STATE: u64 = 55u64
+const FX_FLIP_H_COMP_SPRITES: u64 = 56u64
+const FX_FLIP_H_RECTS: u64 = 57u64
+const FX_FLIP_H_OPTIONS: u64 = 58u64
+const FX_FLIP_H_COMP_BUFFER: u64 = 60u64
+const FX_FLIP_RECT_STRIDE: u64 = 65u64 // 64 frame rects + one union rect
+const FX_FLIP_RECT_TOTAL: u64 = 4160u64 // 16 slots * 65 * 4 floats
+const FX_FLIP_H_SLOT_INFO_BUFFER: u64 = 61u64
+const FX_FLIP_H_COMP_GROUPS: u64 = 62u64
+const FX_FLIP_H_COMP_PIPELINES: u64 = 63u64
+const FX_FLIP_H_COUNT: u64 = 64u64
+const FX_FLIP_COMPOSED_ITEM: u64 = 20u64
+
+// Extended logical slots (4..15) kept in dynamic host arrays. Each settings
+// entry is base[8] + lighting[4]; each state entry holds host/GPU handles.
+const FX_COMP_SET_PER_SLOT: u64 = 12u64
+const FX_COMP_SET_TOTAL: u64 = 192u64
+const FX_COMP_L_HAS: u64 = 8u64
+const FX_COMP_L_DIRTY: u64 = 9u64
+const FX_COMP_L_FRAMES: u64 = 10u64
+const FX_COMP_L_CELL: u64 = 11u64
+const FX_COMP_STATE_PER_SLOT: u64 = 16u64
+const FX_COMP_STATE_TOTAL: u64 = 256u64
+const FX_COMP_S_DATA: u64 = 0u64
+const FX_COMP_S_TEX: u64 = 1u64
+const FX_COMP_S_VIEW: u64 = 2u64
+const FX_COMP_S_B_DATA: u64 = 3u64
+const FX_COMP_S_C_DATA: u64 = 4u64
+const FX_COMP_S_B_TEX: u64 = 5u64
+const FX_COMP_S_C_TEX: u64 = 6u64
+const FX_COMP_S_B_VIEW: u64 = 7u64
+const FX_COMP_S_C_VIEW: u64 = 8u64
+const FX_COMP_S_CONFIGURED: u64 = 9u64
+const FX_COMP_S_L_CONFIGURED: u64 = 10u64
+const FX_COMP_S_L_GROUP: u64 = 11u64
+const FX_COMP_S_L_UNI: u64 = 12u64
+const FX_COMP_S_LAYERS: u64 = 13u64
+
+/// Data array host id for a flipbook slot.
+priv fn fx_flip_data_array(slot: u64) -> u32 {
+    if slot == 0u64 { GPU_A_FX_FLIP_DATA_0 }
+    else if slot == 1u64 { GPU_A_FX_FLIP_DATA_1 }
+    else if slot == 2u64 { GPU_A_FX_FLIP_DATA_2 }
+    else { GPU_A_FX_FLIP_DATA_3 }
+}
+
+/// A textured animated sprite. Packed to 16 floats by gpu_fx_submit_flipbooks.
+/// Not Copy (68 bytes): values move, parameters borrow by default.
+pub struct FxFlipbookSprite {
+    pub position: math.Vec3
+    pub half_size: math.Vec2
+    pub rotation: f32
+    /// bit 0 = mirror X, bit 1 = mirror Y.
+    pub mirror: u32
+    /// Flipbook texture slot [0, FX_FLIPBOOK_COMPOSED_SLOTS); legacy submission accepts only [0, FX_FLIPBOOK_SLOTS).
+    pub slot: u32
+    /// Animation time 0..1, mapped to a real frame number.
+    pub time: f32
+    /// Palette slot [0, FX_FLIPBOOK_PALETTES).
+    pub palette_slot: u32
+    /// HDR multiplier on emissive (heat) color.
+    pub hdr_intensity: f32
+    /// Global opacity 0..1.
+    pub opacity: f32
+    /// World-space offset toward the camera (softens depth conflicts).
+    pub depth_offset: f32
+    pub seed: f32
+    /// Posterization steps; 0 = smooth. E.g. 4 = 4 flat bands.
+    pub posterize_steps: f32
+    /// Softness of posterization edges 0..1 (0 = hard steps).
+    pub posterize_softness: f32
+    /// Six-way lighting: index of the scene light this sprite excludes
+    /// (typically its own fire light), or FX_FLIP_NO_EXCLUDE. Only read when
+    /// the sprite's slot has lighting sheets; packed into bits 8-15 of the
+    /// mirror word at submit time.
+    pub exclude_light: u32
+    /// Depth thickness in 0..1: 0 is the exact old flat card, 1 is the full
+    /// camera-facing ellipsoid, and intermediate values lerp the fragment
+    /// depth between them. Packed as flag bit 16 plus a 7-bit quantized value
+    /// in bits 17-23; the complete word stays <= 2^24 and therefore exact in
+    /// the f32 sprite representation. Zero keeps the old word bit-identical.
+    pub thickness: f32
+    /// True applies the built-in end-of-life erosion. False keeps the sheet
+    /// density unchanged so an asset can own its fade. Packed as mirror bit 2;
+    /// the default true keeps every existing sprite word bit-identical.
+    pub erosion: bool = true
+}
+
+/// One layer of a composed effect. The game owns the recipe (sprite, palette,
+/// size, position and time offset); the engine only orders and draws the layers.
+/// layer is the explicit back-to-front tie-break at equal camera depth
+/// (0 = drawn first). additive selects the blend pipeline for this layer.
+/// time_offset is added to sprite.time and clamped to 0..1 at submission.
+pub struct FxFlipbookLayer {
+    pub sprite: FxFlipbookSprite
+    pub layer: u32
+    pub additive: bool
+    pub time_offset: f32
+}
+
+/// Opt-in cost reductions for the composed flipbook path. All flags default to
+/// false: the historical rendering and submission paths remain unchanged.
+/// tight_rects shrinks each composed quad to the union of its two blended frames;
+/// early_reject skips lighting-sheet fetches on eroded-empty fragments;
+/// light_culling uploads only the eight-light mask touching each effect.
+@derive(Copy)
+pub struct FxFlipbookOptimizations {
+    pub tight_rects: bool = false
+    pub early_reject: bool = false
+    pub light_culling: bool = false
+}
+
+/// Read-back of one flipbook slot state.
+@derive(Copy)
+pub struct GpuFxFlipbookInfo {
+    pub configured: bool
+    pub size: u64
+    pub cols: u64
+    pub rows: u64
+    pub frames: u64
+    pub cell_size: u64
+    pub gpu_layers: u64
+    pub bytes: u64
+    /// FX_FLIP_FORMAT_RGBA or FX_FLIP_FORMAT_BC3.
+    pub format: u32
+}
+
+// ---------------------------------------------------------------------------
+// Pure maths — exact mirrors of the WGSL (SANG_GPU_FX_FLIP_WGSL)
+// ---------------------------------------------------------------------------
+
+/// Non-empty texel bounds of ONE frame, normalized to its cell. Alpha is the
+/// conservative visibility channel because smoke and emissive heat are both
+/// multiplied by density. One texel of padding protects linear filtering;
+/// an empty frame returns four zeros.
+pub fn fx_flip_visible_rect_frame(rgba: [u8], size: u64, cols: u64, frame: u64) -> [f32; 4] {
+    if size == 0u64 || cols == 0u64 || size % cols != 0u64 || frame >= cols * cols || rgba.len() != size * size * 4u64 {
+        return [0.0f32; 4]
+    }
+    let cell = size / cols
+    let cx = frame % cols
+    let cy = frame / cols
+    let min_x = cell
+    let min_y = cell
+    let max_x = 0u64
+    let max_y = 0u64
+    for y in 0..cell {
+        for x in 0..cell {
+            let index = ((cy * cell + y) * size + cx * cell + x) * 4u64
+            if rgba[index + 3u64] != 0u8 {
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+        }
+    }
+    if min_x == cell { return [0.0f32; 4] }
+    let x0 = if min_x > 0u64 { min_x - 1u64 } else { 0u64 }
+    let y0 = if min_y > 0u64 { min_y - 1u64 } else { 0u64 }
+    let x1 = if max_x + 1u64 < cell { max_x + 1u64 } else { cell - 1u64 }
+    let y1 = if max_y + 1u64 < cell { max_y + 1u64 } else { cell - 1u64 }
+    let inv = 1.0f32 / cell.to_f32()
+    [x0.to_f32() * inv, y0.to_f32() * inv, (x1 - x0 + 1u64).to_f32() * inv, (y1 - y0 + 1u64).to_f32() * inv]
+}
+
+/// Union of the per-frame rectangles, normalized to one cell. This is useful
+/// for readback and conservative bounds; the composed vertex uses the union of
+/// only the two frames currently blended, which is much tighter during growth.
+pub fn fx_flip_visible_rect(rgba: [u8], size: u64, cols: u64, frames: u64) -> [f32; 4] {
+    if size == 0u64 || cols == 0u64 || size % cols != 0u64 || frames == 0u64 || frames > cols * cols || rgba.len() != size * size * 4u64 {
+        return [0.0f32; 4]
+    }
+    let min_u = 1.0f32
+    let min_v = 1.0f32
+    let max_u = 0.0f32
+    let max_v = 0.0f32
+    let found = false
+    for f in 0..frames {
+        let r = fx_flip_visible_rect_frame(rgba, size, cols, f)
+        if r[2u64] <= 0.0f32 || r[3u64] <= 0.0f32 { continue }
+        found = true
+        if r[0u64] < min_u { min_u = r[0u64] }
+        if r[1u64] < min_v { min_v = r[1u64] }
+        if r[0u64] + r[2u64] > max_u { max_u = r[0u64] + r[2u64] }
+        if r[1u64] + r[3u64] > max_v { max_v = r[1u64] + r[3u64] }
+    }
+    if !found { return [0.0f32; 4] }
+    [min_u, min_v, max_u - min_u, max_v - min_v]
+}
+
+/// Maps time 0..1 to (frame_a, frame_b, blend). Frames are clamped to
+/// [0, frames-1]. At time=1, frame_a = frame_b = frames-1, blend = 0.
+pub fn fx_flip_frame_pair(time: f32, frames: u64) -> (u64, u64, f32) {
+    if frames == 0u64 { return (0u64, 0u64, 0.0f32) }
+    let t = fx_sat(time)
+    let last = (frames - 1u64).to_f32()
+    let f = t * last
+    let fa = std.f32.floor(f)
+    let ia = if fa < 0.0f32 { 0u64 } else if fa > last { frames - 1u64 } else { fa.to_u64() }
+    let ib = if ia >= frames - 1u64 { ia } else { ia + 1u64 }
+    let blend = fx_sat(f - fa)
+    (ia, ib, blend)
+}
+
+/// Posterize a 0..1 value into steps bands. steps <= 1 = smooth (identity).
+/// softness 0 = hard edges, 1 = fully smooth between bands.
+pub fn fx_flip_posterize(value: f32, steps: f32, softness: f32) -> f32 {
+    if steps <= 1.0f32 { return fx_sat(value) }
+    let v = fx_sat(value)
+    let n = steps
+    let scaled = v * n
+    let idx = std.f32.floor(scaled)
+    let frac = scaled - idx
+    let soft = fx_sat(softness)
+    let hard = idx / n
+    if soft <= 0.0f32 { return fx_sat(hard) }
+    let edge = fx_smoothstep(0.5f32 - soft * 0.5f32, 0.5f32 + soft * 0.5f32, frac)
+    let smooth_val = (idx + edge) / n
+    fx_mixf(hard, fx_sat(smooth_val), soft)
+}
+
+priv fn fx_fire_relief_component(value: f32, factor: f32) -> f32 {
+    let scaled = value * factor
+    if scaled < 0.0f32 { 0.0f32 } else { scaled }
+}
+
+/// Palette lookup: given heat (R), smoke light/relief (G) and density (A),
+/// return the HDR color. curve = (heat_gamma, core_start, relief, p3_at).
+/// heat_scale multiplies R before the gamma curve (h = sat(R * heat_scale));
+/// 1.0 keeps the historical calculation bit-identical, 0.0 forces h = 0.
+/// Zero relief and p3_at keep the historical calculation bit-identical.
+/// Positive relief multiplies fire by 1 + relief*(G-0.5)*2, clamped at zero;
+/// positive p3_at moves the p3 endpoint from hc=0.6 to that heat.
+/// Returns (rgb, emissive_strength); only fire emits HDR.
+pub fn fx_flip_palette_color(pal: [math.Vec3; 5], curve: math.Vec4, heat_scale: f32, heat: f32, smoke_light: f32, density: f32) -> (math.Vec3, f32) {
+    let h = fx_sat(heat * heat_scale)
+    let d = fx_sat(density)
+    let g = fx_sat(smoke_light)
+    let gamma = if curve.x < 0.2f32 { 1.0f32 } else { curve.x }
+    let core_start = if curve.y < 0.05f32 || curve.y > 0.99f32 { 0.75f32 } else { curve.y }
+    let hc = std.f32.pow(h, gamma)
+    let smoke = math.Vec3.new(
+        fx_mixf(pal[0].x, pal[1].x, g),
+        fx_mixf(pal[0].y, pal[1].y, g),
+        fx_mixf(pal[0].z, pal[1].z, g),
+    )
+    let ew = fx_smoothstep(0.0f32, 0.6f32, hc)
+    let fire0_plateau = math.Vec3.new(
+        fx_mixf(pal[2].x, pal[3].x, ew),
+        fx_mixf(pal[2].y, pal[3].y, ew),
+        fx_mixf(pal[2].z, pal[3].z, ew),
+    )
+    let fire0 = if curve.w > 0.0f32 {
+        let ew_core = fx_smoothstep(0.0f32, curve.w, hc)
+        math.Vec3.new(
+            fx_mixf(pal[2].x, pal[3].x, ew_core),
+            fx_mixf(pal[2].y, pal[3].y, ew_core),
+            fx_mixf(pal[2].z, pal[3].z, ew_core),
+        )
+    } else { fire0_plateau }
+    let cw = fx_smoothstep(core_start, 1.0f32, hc)
+    let fire_core = math.Vec3.new(
+        fx_mixf(fire0.x, pal[4].x, cw),
+        fx_mixf(fire0.y, pal[4].y, cw),
+        fx_mixf(fire0.z, pal[4].z, cw),
+    )
+    let fire = if curve.z == 0.0f32 { fire_core } else {
+        let factor = 1.0f32 + curve.z * (g - 0.5f32) * 2.0f32
+        math.Vec3.new(
+            fx_fire_relief_component(fire_core.x, factor),
+            fx_fire_relief_component(fire_core.y, factor),
+            fx_fire_relief_component(fire_core.z, factor),
+        )
+    }
+    let fire_w = fx_smoothstep(0.08f32, 0.5f32, hc)
+    let smoke_w = d * (1.0f32 - fire_w)
+    let total = fire_w + smoke_w
+    if total <= 0.0001f32 { return (math.Vec3.ZERO, 0.0f32) }
+    let rgb = math.Vec3.new(
+        (fire.x * fire_w + smoke.x * smoke_w) / total,
+        (fire.y * fire_w + smoke.y * smoke_w) / total,
+        (fire.z * fire_w + smoke.z * smoke_w) / total,
+    )
+    let emissive = fire_w * hc
+    (rgb, emissive)
+}
+
+/// Smoke erosion: from t=0.37 the smoke tears into noise-driven pieces that
+/// disappear on a LINEAR threshold ramp ((t-0.37)*1.67: 0.30 at t=0.55, 0.72
+/// at t=0.8, 1.05 at t=1) instead of fading as a veil. Thin (low-density)
+/// areas tear first; at t=0.8 dense parts still stand (almost gone, not
+/// totally). Returns the eroded density.
+pub fn fx_flip_erosion(density: f32, time: f32, seed: f32, u: f32, v: f32) -> f32 {
+    let d = fx_sat(density)
+    if d <= 0.0f32 { return 0.0f32 }
+    let t = fx_sat(time)
+    let threshold = (t - 0.37f32) * 1.67f32
+    if threshold <= 0.0f32 { return d }
+    let n = fx_fbm2(u * 3.1f32 + seed * 1.7f32, v * 3.1f32 - seed * 0.9f32)
+    let combined = n * 0.5f32 + d * 0.5f32
+    let cut = 1.0f32 - fx_smoothstep(threshold - 0.06f32, threshold + 0.06f32, combined)
+    d * (1.0f32 - cut)
+}
+
+/// Mip levels of a square cell: floor(log2(cell)) + 1 (1 -> 1, 2 -> 2,
+/// 4 -> 3, 256 -> 9, 2048 -> 12). GPU level dimensions are
+/// max(floor(cell / 2^level), 1), matched by repeated halving.
+pub fn fx_flip_mip_levels(cell: u64) -> u64 {
+    if cell == 0u64 { return 0u64 }
+    if cell <= 1u64 { return 1u64 }
+    1u64 + fx_flip_mip_levels(cell / 2u64)
+}
+
+/// Total bytes of the level-major mip chain: for each level, all frames
+/// back to back (frames * w * w * 4), w halving down to 1.
+pub fn fx_flip_chain_bytes(frames: u64, cell: u64) -> u64 {
+    if frames == 0u64 || cell == 0u64 { return 0u64 }
+    let total = 0u64
+    let w = cell
+    for _ in 0..fx_flip_mip_levels(cell) {
+        total += frames * w * w * 4u64
+        w = if w > 1u64 { w / 2u64 } else { 1u64 }
+    }
+    total
+}
+
+/// Real BC3 bytes of one mip level: 16 bytes per 4x4 block, with padded
+/// edge blocks. In particular, 1x1, 2x2 and 4x4 each occupy 16 bytes.
+pub fn fx_flip_bc3_level_bytes(width: u64, height: u64) -> u64 {
+    if width == 0u64 || height == 0u64 { return 0u64 }
+    ((width + 3u64) / 4u64) * ((height + 3u64) / 4u64) * 16u64
+}
+
+/// Real BC3 bytes of a level-major chain, including every padded small mip.
+pub fn fx_flip_bc3_chain_bytes(frames: u64, cell: u64) -> u64 {
+    if frames == 0u64 || cell == 0u64 { return 0u64 }
+    let total = 0u64
+    let w = cell
+    for _ in 0..fx_flip_mip_levels(cell) {
+        total += frames * fx_flip_bc3_level_bytes(w, w)
+        w = if w > 1u64 { w / 2u64 } else { 1u64 }
+    }
+    total
+}
+
+priv fn fx_flip_format_chain_bytes(format: u32, frames: u64, cell: u64) -> u64 {
+    if format == FX_FLIP_FORMAT_BC3 { fx_flip_bc3_chain_bytes(frames, cell) } else { fx_flip_chain_bytes(frames, cell) }
+}
+
+/// One mip level down for a single frame: 2x2 box filter. Color channels
+/// are weighted by density (alpha) so fully transparent texels never bleed
+/// their color; alpha is the plain average of the four samples. off is
+/// the byte offset of the frame inside src. Edge texels are clamped
+/// (odd source sizes duplicate the border texel).
+pub fn fx_flip_mip_down(src: [u8], off: u64, src_w: u64, src_h: u64) -> Vec<u8> {
+    let dst_w = if src_w > 1u64 { src_w / 2u64 } else { 1u64 }
+    let dst_h = if src_h > 1u64 { src_h / 2u64 } else { 1u64 }
+    let dst: Vec<u8> = Vec.with_capacity<u8>(dst_w * dst_h * 4u64)
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let x0 = x * 2u64
+            let y0 = y * 2u64
+            let x1 = if x0 + 1u64 < src_w { x0 + 1u64 } else { x0 }
+            let y1 = if y0 + 1u64 < src_h { y0 + 1u64 } else { y0 }
+            let sr = 0u64
+            let sg = 0u64
+            let sb = 0u64
+            let sa = 0u64
+            for k in 0..4u64 {
+                let xx = if k % 2u64 == 0u64 { x0 } else { x1 }
+                let yy = if k / 2u64 == 0u64 { y0 } else { y1 }
+                let o = off + (yy * src_w + xx) * 4u64
+                let a = src[o + 3u64].to_u64()
+                sr += src[o].to_u64() * a
+                sg += src[o + 1u64].to_u64() * a
+                sb += src[o + 2u64].to_u64() * a
+                sa += a
+            }
+            if sa == 0u64 {
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+            } else {
+                dst.push(((sr + sa / 2u64) / sa).to_u8())
+                dst.push(((sg + sa / 2u64) / sa).to_u8())
+                dst.push(((sb + sa / 2u64) / sa).to_u8())
+            }
+            dst.push((sa / 4u64).to_u8())
+        }
+    }
+    dst
+}
+
+/// Full level-major mip chain from level-0 frame-major data
+/// (frames * cell * cell * 4 bytes). Layout: level 0 (all frames), then
+/// level 1 (all frames), and so on — one upload_texture_array call per
+/// level, each writing every layer (frame).
+pub fn fx_flip_mip_chain(level0: [u8], frames: u64, cell: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(fx_flip_chain_bytes(frames, cell))
+    let cur: Vec<u8> = Vec.with_capacity<u8>(frames * cell * cell * 4u64)
+    for i in 0..frames * cell * cell * 4u64 { cur.push(level0[i]) }
+    for i in 0..cur.len() { out.push(cur[i]) }
+    let w = cell
+    for _ in 1..fx_flip_mip_levels(cell) {
+        let dw = if w > 1u64 { w / 2u64 } else { 1u64 }
+        let next: Vec<u8> = Vec.with_capacity<u8>(frames * dw * dw * 4u64)
+        for f in 0..frames {
+            let down = fx_flip_mip_down(cur.view_of(), f * w * w * 4u64, w, w)
+            for i in 0..down.len() { next.push(down[i]) }
+        }
+        for i in 0..next.len() { out.push(next[i]) }
+        cur = next
+        w = dw
+    }
+    out
+}
+
+/// log2 for x > 0, by binary search on std.f32.pow (no std.f32.log2).
+priv fn fx_log2(x: f32) -> f32 {
+    let lo = -64.0f32
+    let hi = 64.0f32
+    for _ in 0..48u64 {
+        let mid = (lo + hi) * 0.5f32
+        if std.f32.pow(2.0f32, mid) < x { lo = mid } else { hi = mid }
+    }
+    (lo + hi) * 0.5f32
+}
+
+/// Mip level from screen-space UV derivatives, mirror of the WGSL
+/// flip_lod. dx/dy are the cell-UV derivatives (already scaled),
+/// dims the cell size in texels. Returns log2 of the larger derivative
+/// length in texels, 0 when at or below 1 texel per pixel.
+pub fn fx_flip_lod(dx: math.Vec2, dy: math.Vec2, dims: math.Vec2) -> f32 {
+    let ax = dx.x * dims.x
+    let ay = dx.y * dims.y
+    let bx = dy.x * dims.x
+    let by = dy.y * dims.y
+    let sx = std.f32.sqrt(ax * ax + ay * ay)
+    let sy = std.f32.sqrt(bx * bx + by * by)
+    let m = if sx > sy { sx } else { sy }
+    if m <= 1.0f32 { return 0.0f32 }
+    fx_log2(m)
+}
+
+
+// ---------------------------------------------------------------------------
+// Settings load/store (GPU_A_FX_FLIP_SET)
+// ---------------------------------------------------------------------------
+
+priv fn fx_flip_settings() -> [f32; 32] needs { sang.core.render_api.GpuHost } {
+    let s: [f32; 32] = [0.0f32; 32]
+    let _ = sang.core.render_api.GpuHost.read_f32(GPU_A_FX_FLIP_SET, 4u64, 0u64, mut s)
+    s
+}
+
+priv fn fx_flip_store_settings(s: [f32]) needs { sang.core.render_api.GpuHost } {
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_SET)
+    let _ = sang.core.render_api.GpuHost.push_f32(GPU_A_FX_FLIP_SET, 4u64, s)
+}
+
+/// GPU bytes of one slot's base mip chain (0 when unconfigured).
+priv fn fx_flip_slot_base_bytes(s: [f32], i: u64) -> u64 {
+    let base = i * FX_FLIP_SET_PER_SLOT
+    let f = s[base + FX_FLIP_F_FRAMES].to_u64()
+    let c = s[base + FX_FLIP_F_CELL].to_u64()
+    if f == 0u64 || c == 0u64 { return 0u64 }
+    if s[base + FX_FLIP_F_FORMAT].to_u32() == FX_FLIP_FORMAT_BC3 {
+        return fx_flip_bc3_chain_bytes(f, c)
+    }
+    let b = f * c * c * 4u64
+    b + b / 3u64
+}
+
+/// GPU bytes of one slot's six-way lighting sheets (B + C, single level).
+priv fn fx_flip_slot_light_bytes(ls: [f32], i: u64) -> u64 {
+    let lbase = i * FX_FLIP_LIGHT_PER_SLOT
+    if ls[lbase + FX_FLIP_LIGHT_HAS] < 0.5f32 { return 0u64 }
+    let lf = ls[lbase + FX_FLIP_LIGHT_FRAMES].to_u64()
+    let lc = ls[lbase + FX_FLIP_LIGHT_CELL].to_u64()
+    if lf == 0u64 || lc == 0u64 { return 0u64 }
+    2u64 * lf * lc * lc * 4u64
+}
+
+priv fn fx_comp_slot_base_bytes(settings: [f32; 192], slot: u64) -> u64 {
+    if slot < FX_FLIPBOOK_SLOTS || slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return 0u64 }
+    let base = slot * FX_COMP_SET_PER_SLOT
+    let frames = settings[base + FX_FLIP_F_FRAMES].to_u64()
+    let cell = settings[base + FX_FLIP_F_CELL].to_u64()
+    fx_flip_format_chain_bytes(settings[base + FX_FLIP_F_FORMAT].to_u32(), frames, cell)
+}
+
+priv fn fx_comp_slot_light_bytes(settings: [f32; 192], slot: u64) -> u64 {
+    if slot < FX_FLIPBOOK_SLOTS || slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return 0u64 }
+    let base = slot * FX_COMP_SET_PER_SLOT
+    if settings[base + FX_COMP_L_HAS] < 0.5f32 { return 0u64 }
+    let frames = settings[base + FX_COMP_L_FRAMES].to_u64()
+    let cell = settings[base + FX_COMP_L_CELL].to_u64()
+    2u64 * frames * cell * cell * 4u64
+}
+
+priv fn fx_comp_total_bytes() -> u64 needs { sang.core.render_api.GpuHost } {
+    let settings = fx_comp_settings()
+    let total: u64 = 0u64
+    for slot in FX_FLIPBOOK_SLOTS..FX_FLIPBOOK_COMPOSED_SLOTS {
+        total += fx_comp_slot_base_bytes(settings, slot) + fx_comp_slot_light_bytes(settings, slot)
+    }
+    total
+}
+
+/// Total GPU texture bytes of all slots: base mip chains plus six-way
+/// lighting sheets. Enforced against FX_FLIPBOOK_MAX_BYTES (64 MiB) by
+/// gpu_fx_set_flipbook and gpu_fx_set_flipbook_lighting.
+priv fn fx_flip_total_bytes() -> u64 needs { sang.core.render_api.GpuHost } {
+    let s = fx_flip_settings()
+    let ls = fx_flip_light_settings()
+    let total: u64 = fx_comp_total_bytes()
+    for i in 0..FX_FLIPBOOK_SLOTS {
+        total += fx_flip_slot_base_bytes(s, i) + fx_flip_slot_light_bytes(ls, i)
+    }
+    total
+}
+
+priv fn fx_flip_handles() -> [u32; 64] needs { sang.core.render_api.GpuHost } {
+    let h: [u32; 64] = [0u32; 64]
+    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_FX_FLIP_H, 4u64, 0u64, mut h)
+    h
+}
+
+priv fn fx_flip_store_handles(h: [u32]) needs { sang.core.render_api.GpuHost } {
+    let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_FX_FLIP_H, 4u64, h)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Uploads an extended logical slot (4..15). Resource handles live in the
+/// dynamic composed state; the legacy four slots keep their original path.
+priv fn fx_comp_set_base(slot: u64, size: u64, cols: u64, rows: u64, frames: u64, rgba: [u8]) -> bool needs { sang.core.render_api.GpuHost } {
+    if slot < FX_FLIPBOOK_SLOTS || slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if size == 0u64 || size > FX_FLIPBOOK_MAX_SIZE { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if cols == 0u64 || rows == 0u64 || cols != rows { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if size % cols != 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let cell = size / cols
+    if cell == 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if frames <= 1u64 || frames > cols * rows || frames > FX_FLIPBOOK_MAX_FRAMES { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if rgba.len() != size * size * 4u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if !fx_comp_ensure_arrays() { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let settings = fx_comp_settings()
+    let new_total = fx_flip_chain_bytes(frames, cell)
+    let total = fx_flip_total_bytes() - fx_comp_slot_base_bytes(settings, slot) + new_total
+    if total > FX_FLIPBOOK_MAX_BYTES { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let extracted = fx_flip_extract_cells(rgba, size, cols, cell, frames)
+    let chain = fx_flip_mip_chain(extracted.view_of(), frames, cell)
+    let state = fx_comp_state()
+    let sb = slot * FX_COMP_STATE_PER_SLOT
+    if state[sb + FX_COMP_S_DATA] == 0u32 {
+        state[sb + FX_COMP_S_DATA] = sang.core.render_api.GpuHost.array_new()
+        if state[sb + FX_COMP_S_DATA] == 0u32 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    }
+    let array = state[sb + FX_COMP_S_DATA]
+    sang.core.render_api.GpuHost.array_clear(array)
+    if sang.core.render_api.GpuHost.set_u8(array, 1u64, chain.view_of()) == 0u64 {
+        return gpu_refuse(GPU_ERR_FX_FLIPBOOK)
+    }
+    let base = slot * FX_COMP_SET_PER_SLOT
+    settings[base + FX_FLIP_F_SIZE] = size.to_f32()
+    settings[base + FX_FLIP_F_COLS] = cols.to_f32()
+    settings[base + FX_FLIP_F_ROWS] = rows.to_f32()
+    settings[base + FX_FLIP_F_FRAMES] = frames.to_f32()
+    settings[base + FX_FLIP_F_CELL] = cell.to_f32()
+    settings[base + FX_FLIP_F_FORMAT] = FX_FLIP_FORMAT_RGBA.to_f32()
+    settings[base + FX_FLIP_F_DIRTY] = 1.0f32
+    state[sb + FX_COMP_S_CONFIGURED] = 1u32
+    fx_comp_store_settings(settings)
+    fx_comp_store_state(state)
+    let groups = fx_comp_groups()
+    groups[slot] = 0u32
+    fx_comp_store_groups(groups)
+    if !fx_flip_store_visible_rect(slot, rgba, size, cols, frames) { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    true
+}
+
+/// Uploads a flipbook sheet into a slot. The sheet is size x size RGBA8,
+/// divided into cols x rows cells (square cells: size % cols == 0 and
+/// cols == rows). frames cells (row-major) are extracted and staged for GPU
+/// upload. frames must be >= 2 (a single-frame sheet would create a 2D view
+/// instead of 2DArray, breaking the bind group). Returns false with
+/// GPU_ERR_BAD_ARG on invalid input, or
+/// GPU_ERR_FX_FLIPBOOK when the 64 MiB texture budget would be exceeded.
+pub fn gpu_fx_set_flipbook(slot: u64, size: u64, cols: u64, rows: u64, frames: u64, rgba: [u8]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if slot >= FX_FLIPBOOK_SLOTS { return fx_comp_set_base(slot, size, cols, rows, frames, rgba) }
+    if size == 0u64 || size > FX_FLIPBOOK_MAX_SIZE { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if cols == 0u64 || rows == 0u64 || cols != rows { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if size % cols != 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let cell = size / cols
+    if cell == 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if frames <= 1u64 || frames > cols * rows || frames > FX_FLIPBOOK_MAX_FRAMES { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if rgba.len() != size * size * 4u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let new_bytes = frames * cell * cell * 4u64
+    let new_total = new_bytes + new_bytes / 3u64
+    // Budget: every slot's base chain AND six-way lighting sheets count
+    // toward the 64 MiB total; this slot's previous chain is replaced.
+    let total = fx_flip_total_bytes() - fx_flip_slot_base_bytes(fx_flip_settings(), slot) + new_total
+    if total > FX_FLIPBOOK_MAX_BYTES { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let extracted: Vec<u8> = Vec.with_capacity<u8>(new_bytes)
+    for f in 0..frames {
+        let cx = f % cols
+        let cy = f / cols
+        for y in 0..cell {
+            let src_row = (cy * cell + y) * size + cx * cell
+            let src_off = src_row * 4u64
+            for x in 0..cell * 4u64 {
+                extracted.push(rgba[src_off + x])
+            }
+        }
+    }
+    let chain = fx_flip_mip_chain(extracted.view_of(), frames, cell)
+    let arr = fx_flip_data_array(slot)
+    sang.core.render_api.GpuHost.array_clear(arr)
+    if sang.core.render_api.GpuHost.set_u8(arr, 1u64, chain.view_of()) == 0u64 {
+        return gpu_refuse(GPU_ERR_FX_FLIPBOOK)
+    }
+    let s2 = fx_flip_settings()
+    let base = slot * FX_FLIP_SET_PER_SLOT
+    s2[base + FX_FLIP_F_SIZE] = size.to_f32()
+    s2[base + FX_FLIP_F_COLS] = cols.to_f32()
+    s2[base + FX_FLIP_F_ROWS] = rows.to_f32()
+    s2[base + FX_FLIP_F_FRAMES] = frames.to_f32()
+    s2[base + FX_FLIP_F_CELL] = cell.to_f32()
+    s2[base + FX_FLIP_F_FORMAT] = FX_FLIP_FORMAT_RGBA.to_f32()
+    s2[base + FX_FLIP_F_DIRTY] = 1.0f32
+    fx_flip_store_settings(s2)
+    if !fx_flip_store_visible_rect(slot, rgba, size, cols, frames) { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    true
+}
+
+/// Reads one little-endian u32 from a DDS header.
+priv fn fx_dds_u32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) | (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)).to_u32()
+}
+
+/// Converts the standard DDS DX10 layer-major array to SANG's level-major
+/// upload layout. Each layer already contains its complete independent mip
+/// chain; no compressed block is decoded or re-encoded here.
+priv fn fx_flip_bc3_dds_level_major(dds: [u8], frames: u64, cell: u64) -> Vec<u8> {
+    let chain_one = fx_flip_bc3_chain_bytes(1u64, cell)
+    let out: Vec<u8> = Vec.with_capacity<u8>(frames * chain_one)
+    let level_off = 0u64
+    let w = cell
+    for _ in 0..fx_flip_mip_levels(cell) {
+        let level_bytes = fx_flip_bc3_level_bytes(w, w)
+        for f in 0..frames {
+            let src = 148u64 + f * chain_one + level_off
+            for i in 0..level_bytes { out.push(dds[src + i]) }
+        }
+        level_off += level_bytes
+        w = if w > 1u64 { w / 2u64 } else { 1u64 }
+    }
+    out
+}
+
+priv fn fx_flip_slot_base_bytes_any(slot: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    if slot < FX_FLIPBOOK_SLOTS {
+        fx_flip_slot_base_bytes(fx_flip_settings(), slot)
+    } else {
+        fx_comp_slot_base_bytes(fx_comp_settings(), slot)
+    }
+}
+
+/// Stages an already level-major chain in the same host arrays as RGBA.
+priv fn fx_flip_stage_slot_chain(slot: u64, chain: [u8]) -> bool needs { sang.core.render_api.GpuHost } {
+    if slot >= FX_FLIPBOOK_SLOTS {
+        let state = fx_comp_state()
+        let sb = slot * FX_COMP_STATE_PER_SLOT
+        if state[sb + FX_COMP_S_DATA] == 0u32 {
+            state[sb + FX_COMP_S_DATA] = sang.core.render_api.GpuHost.array_new()
+            if state[sb + FX_COMP_S_DATA] == 0u32 { return false }
+        }
+        let array = state[sb + FX_COMP_S_DATA]
+        sang.core.render_api.GpuHost.array_clear(array)
+        if sang.core.render_api.GpuHost.set_u8(array, 1u64, chain) == 0u64 { return false }
+        state[sb + FX_COMP_S_CONFIGURED] = 1u32
+        fx_comp_store_state(state)
+    } else {
+        let array = fx_flip_data_array(slot)
+        sang.core.render_api.GpuHost.array_clear(array)
+        if sang.core.render_api.GpuHost.set_u8(array, 1u64, chain) == 0u64 { return false }
+    }
+    true
+}
+
+priv fn fx_flip_store_compressed_settings(slot: u64, size: u64, cols: u64, rows: u64, frames: u64, cell: u64) needs { sang.core.render_api.GpuHost } {
+    if slot >= FX_FLIPBOOK_SLOTS {
+        let settings = fx_comp_settings()
+        let base = slot * FX_COMP_SET_PER_SLOT
+        settings[base + FX_FLIP_F_SIZE] = size.to_f32()
+        settings[base + FX_FLIP_F_COLS] = cols.to_f32()
+        settings[base + FX_FLIP_F_ROWS] = rows.to_f32()
+        settings[base + FX_FLIP_F_FRAMES] = frames.to_f32()
+        settings[base + FX_FLIP_F_CELL] = cell.to_f32()
+        settings[base + FX_FLIP_F_FORMAT] = FX_FLIP_FORMAT_BC3.to_f32()
+        settings[base + FX_FLIP_F_DIRTY] = 1.0f32
+        fx_comp_store_settings(settings)
+        let groups = fx_comp_groups()
+        groups[slot] = 0u32
+        fx_comp_store_groups(groups)
+    } else {
+        let settings = fx_flip_settings()
+        let base = slot * FX_FLIP_SET_PER_SLOT
+        settings[base + FX_FLIP_F_SIZE] = size.to_f32()
+        settings[base + FX_FLIP_F_COLS] = cols.to_f32()
+        settings[base + FX_FLIP_F_ROWS] = rows.to_f32()
+        settings[base + FX_FLIP_F_FRAMES] = frames.to_f32()
+        settings[base + FX_FLIP_F_CELL] = cell.to_f32()
+        settings[base + FX_FLIP_F_FORMAT] = FX_FLIP_FORMAT_BC3.to_f32()
+        settings[base + FX_FLIP_F_DIRTY] = 1.0f32
+        fx_flip_store_settings(settings)
+    }
+}
+
+/// Compressed input has no CPU-side alpha to measure. Full-cell bounds keep
+/// tight_rects and early_reject conservative instead of inventing a crop.
+priv fn fx_flip_store_full_visible_rect(slot: u64, frames: u64) -> bool needs { sang.core.render_api.GpuHost } {
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS || !fx_comp_ensure_arrays() { return false }
+    let rects = fx_flip_rects()
+    let base = slot * FX_FLIP_RECT_STRIDE * 4u64
+    for i in 0..FX_FLIP_RECT_STRIDE * 4u64 { rects[base + i] = 0.0f32 }
+    for f in 0..frames {
+        let dst = base + f * 4u64
+        rects[dst + 2u64] = 1.0f32
+        rects[dst + 3u64] = 1.0f32
+    }
+    let union = base + FX_FLIPBOOK_MAX_FRAMES * 4u64
+    rects[union + 2u64] = 1.0f32
+    rects[union + 3u64] = 1.0f32
+    let h = fx_flip_handles()
+    sang.core.render_api.GpuHost.array_clear(h[FX_FLIP_H_RECTS])
+    sang.core.render_api.GpuHost.push_f32(h[FX_FLIP_H_RECTS], 4u64, rects) == 1u64
+}
+
+/// True when the attached device exposed texture-compression-bc. A host without
+/// a device returns false; RGBA remains the fallback delivery path.
+pub fn gpu_fx_flipbook_bc3_available() -> bool needs { sang.core.render_api.GpuHost } {
+    let device = gpu_renderer().device
+    device.epoch != 0u32 && device.texture_compression_bc != 0u32
+}
+
+/// Uploads one standard DDS DX10 BC3_UNORM array. The DDS width/height are the
+/// square cell size; arraySize must equal frames and every layer must contain
+/// the complete mip chain down to 1x1. cols and rows describe the source sheet
+/// and must be equal. DDS layers are reordered to SANG's level-major layout.
+/// Returns false with GPU_ERR_BAD_ARG for a malformed container or mismatched
+/// dimensions, GPU_ERR_FX_COMPRESSION for a missing BC feature or unsupported
+/// DXGI/alpha format, and GPU_ERR_FX_FLIPBOOK when the real padded byte budget
+/// would exceed 64 MiB. RGBA slots and lighting sheets are unchanged.
+pub fn gpu_fx_set_flipbook_bc3_dds(slot: u64, cols: u64, rows: u64, frames: u64, dds: [u8]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let device = gpu_renderer().device
+    if device.epoch != 0u32 && device.texture_compression_bc == 0u32 {
+        return gpu_refuse(GPU_ERR_FX_COMPRESSION)
+    }
+    if cols == 0u64 || rows != cols || cols > FX_FLIPBOOK_MAX_SIZE { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if frames <= 1u64 || frames > FX_FLIPBOOK_MAX_FRAMES || frames > cols * rows { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if dds.len() < 148u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if fx_dds_u32(dds, 0u64) != 0x20534444u32 || fx_dds_u32(dds, 4u64) != 124u32 || fx_dds_u32(dds, 76u64) != 32u32 {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    if fx_dds_u32(dds, 84u64) != 0x30315844u32 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if fx_dds_u32(dds, 128u64) != 77u32 { return gpu_refuse(GPU_ERR_FX_COMPRESSION) }
+    if fx_dds_u32(dds, 132u64) != 3u32 || (fx_dds_u32(dds, 136u64) & 0x4u32) != 0u32 {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    if (fx_dds_u32(dds, 144u64) & 0x0Fu32) > 1u32 { return gpu_refuse(GPU_ERR_FX_COMPRESSION) }
+    let cell = fx_dds_u32(dds, 16u64).to_u64()
+    if cell == 0u64 || cell > FX_FLIPBOOK_MAX_SIZE || cell % 4u64 != 0u64 || fx_dds_u32(dds, 12u64).to_u64() != cell {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    let size = cell * cols
+    if size > FX_FLIPBOOK_MAX_SIZE { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if fx_dds_u32(dds, 140u64).to_u64() != frames { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if fx_dds_u32(dds, 28u64).to_u64() != fx_flip_mip_levels(cell) { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let chain_bytes = fx_flip_bc3_chain_bytes(frames, cell)
+    if dds.len() != 148u64 + chain_bytes { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let total = fx_flip_total_bytes() - fx_flip_slot_base_bytes_any(slot) + chain_bytes
+    if total > FX_FLIPBOOK_MAX_BYTES { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let chain = fx_flip_bc3_dds_level_major(dds, frames, cell)
+    if !fx_flip_stage_slot_chain(slot, chain.view_of()) { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    fx_flip_store_compressed_settings(slot, size, cols, rows, frames, cell)
+    if !fx_flip_store_full_visible_rect(slot, frames) { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    true
+}
+
+/// Reads the whole palette array. When no palette setter has run yet the
+/// array is empty: return the historical defaults with heat scale 1.0, so a
+/// zero heat scale is never stored or uploaded.
+priv fn fx_flip_palettes_read() -> [f32; 448] needs { sang.core.render_api.GpuHost } {
+    let out: [f32; 448] = [0.0f32; 448]
+    if sang.core.render_api.GpuHost.array_count(GPU_A_FX_FLIP_PALETTES) == 0u64 {
+        for i in 0..FX_FLIPBOOK_PALETTES {
+            out[(i * FX_FLIP_PAL_VEC4 + FX_FLIP_PAL_HEAT) * 4u64] = 1.0f32
+        }
+        return out
+    }
+    let _ = sang.core.render_api.GpuHost.read_f32(GPU_A_FX_FLIP_PALETTES, 4u64, 0u64, mut out)
+    out
+}
+
+/// Materializes the historical default palettes (heat scale 1.0) when no
+/// setter has run yet, so the FX pass never uploads a zero heat scale.
+priv fn fx_flip_palettes_ensure() needs { sang.core.render_api.GpuHost } {
+    if sang.core.render_api.GpuHost.array_count(GPU_A_FX_FLIP_PALETTES) != 0u64 { return }
+    let floats: Vec<f32> = Vec.with_capacity<f32>(FX_FLIP_PAL_FLOATS)
+    for i in 0..FX_FLIPBOOK_PALETTES {
+        for j in 0..FX_FLIP_PAL_VEC4 {
+            if j == FX_FLIP_PAL_HEAT {
+                floats.push(1.0f32); floats.push(0.0f32); floats.push(0.0f32); floats.push(0.0f32)
+            } else {
+                floats.push(0.0f32); floats.push(0.0f32); floats.push(0.0f32); floats.push(0.0f32)
+            }
+        }
+    }
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_PALETTES)
+    let _ = sang.core.render_api.GpuHost.push_f32(GPU_A_FX_FLIP_PALETTES, 4u64, floats.view_of())
+    let h = fx_flip_handles()
+    h[FX_FLIP_H_PAL_VERSION] += 1u32
+    fx_flip_store_handles(h)
+}
+
+/// Rewrites one float of one palette vec4, preserving every other value.
+priv fn fx_flip_set_palette_float(slot: u64, vec4: u64, component: u64, value: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    let existing = fx_flip_palettes_read()
+    let floats: Vec<f32> = Vec.with_capacity<f32>(FX_FLIP_PAL_FLOATS)
+    let base = (slot * FX_FLIP_PAL_VEC4 + vec4) * 4u64 + component
+    for i in 0..FX_FLIP_PAL_FLOATS {
+        if i == base { floats.push(value) } else { floats.push(existing[i]) }
+    }
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_PALETTES)
+    let ok = sang.core.render_api.GpuHost.push_f32(GPU_A_FX_FLIP_PALETTES, 4u64, floats.view_of()) == 1u64
+    if ok {
+        let h = fx_flip_handles()
+        h[FX_FLIP_H_PAL_VERSION] += 1u32
+        fx_flip_store_handles(h)
+    }
+    ok
+}
+
+/// Sets a display palette (5 colors: dark smoke, light smoke, ember, flame,
+/// core). Colors are linear RGB, HDR values allowed. The heat curve and heat
+/// scale of the slot are preserved. Returns false on invalid slot or
+/// non-finite color.
+pub fn gpu_fx_set_flipbook_palette(slot: u64, colors: [math.Vec3; 5]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_PALETTES { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    for c in colors {
+        if !gpu_finite([c.x, c.y, c.z]) { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    }
+    let existing = fx_flip_palettes_read()
+    let floats: Vec<f32> = Vec.with_capacity<f32>(FX_FLIP_PAL_FLOATS)
+    for i in 0..FX_FLIPBOOK_PALETTES {
+        for j in 0..FX_FLIP_PAL_VEC4 {
+            let idx = (i * FX_FLIP_PAL_VEC4 + j) * 4u64
+            if i == slot && j < 5u64 {
+                let c = colors[j]
+                floats.push(c.x); floats.push(c.y); floats.push(c.z); floats.push(1.0f32)
+            } else {
+                floats.push(existing[idx]); floats.push(existing[idx + 1u64]); floats.push(existing[idx + 2u64]); floats.push(existing[idx + 3u64])
+            }
+        }
+    }
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_PALETTES)
+    let ok = sang.core.render_api.GpuHost.push_f32(GPU_A_FX_FLIP_PALETTES, 4u64, floats.view_of()) == 1u64
+    if ok {
+        let h = fx_flip_handles()
+        h[FX_FLIP_H_PAL_VERSION] += 1u32
+        fx_flip_store_handles(h)
+    }
+    ok
+}
+
+/// Sets the heat curve of a display palette (curve vec4, preserved by
+/// gpu_fx_set_flipbook_palette): heat_gamma in 0.2..8 (>1 keeps the core
+/// small and lets cooling smoke fall back to the smoke tints) and
+/// core_start in 0.05..0.99 (heat above which flame blends toward the core
+/// color). Returns false on invalid slot or out-of-range value.
+pub fn gpu_fx_set_flipbook_palette_curve(slot: u64, heat_gamma: f32, core_start: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_PALETTES { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if heat_gamma < 0.2f32 || heat_gamma > 8.0f32 || core_start < 0.05f32 || core_start > 0.99f32 {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    let existing = fx_flip_palettes_read()
+    let floats: Vec<f32> = Vec.with_capacity<f32>(FX_FLIP_PAL_FLOATS)
+    let base = (slot * FX_FLIP_PAL_VEC4 + FX_FLIP_PAL_CURVE) * 4u64
+    for i in 0..FX_FLIP_PAL_FLOATS {
+        if i == base { floats.push(heat_gamma) }
+        else if i == base + 1u64 { floats.push(core_start) }
+        else { floats.push(existing[i]) }
+    }
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_PALETTES)
+    let ok = sang.core.render_api.GpuHost.push_f32(GPU_A_FX_FLIP_PALETTES, 4u64, floats.view_of()) == 1u64
+    if ok {
+        let h = fx_flip_handles()
+        h[FX_FLIP_H_PAL_VERSION] += 1u32
+        fx_flip_store_handles(h)
+    }
+    ok
+}
+
+/// Sets the heat scale of a display palette (x of the 7th vec4, preserved by
+/// the other palette setters): R is multiplied by heat_scale before the gamma
+/// curve, h = sat(R * heat_scale). 1.0 is the exact historical path
+/// (bit-identical); 0.0 forces h = 0 (smoke-only palettes such as dust).
+/// Range 0..8. Returns false on invalid slot or out-of-range value.
+pub fn gpu_fx_set_flipbook_palette_heat_scale(slot: u64, heat_scale: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_PALETTES || !gpu_finite([heat_scale]) || heat_scale < 0.0f32 || heat_scale > 8.0f32 {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    fx_flip_set_palette_float(slot, FX_FLIP_PAL_HEAT, 0u64, heat_scale)
+}
+
+/// Sets fire relief from G for one palette. Zero is the exact historical path;
+/// positive values multiply fire by 1 + relief*(G-0.5)*2, clamped at zero.
+pub fn gpu_fx_set_flipbook_palette_relief(slot: u64, relief: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_PALETTES || !gpu_finite([relief]) || relief < 0.0f32 {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    fx_flip_set_palette_float(slot, FX_FLIP_PAL_CURVE, 2u64, relief)
+}
+
+/// Sets the heat at which p3 is reached. Zero selects the historical 0.6 and
+/// is bit-identical to the old path; a positive value removes the plateau when
+/// set to core_start. Stored in curve w and preserved by palette setters.
+pub fn gpu_fx_set_flipbook_palette_p3_at(slot: u64, p3_at: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_PALETTES || !gpu_finite([p3_at]) || p3_at < 0.0f32 || p3_at > 1.0f32 {
+        return gpu_refuse(GPU_ERR_BAD_ARG)
+    }
+    fx_flip_set_palette_float(slot, FX_FLIP_PAL_CURVE, 3u64, p3_at)
+}
+
+/// Quantizes thickness to 0..127. The flag is separate so zero remains the
+/// exact legacy mirror word; 0.5 maps to 64/127 (about 0.504).
+priv fn fx_flip_thickness_bits(thickness: f32) -> u32 {
+    if thickness <= 0.0f32 { return 0u32 }
+    if thickness >= 1.0f32 { return 127u32 }
+    (thickness * 127.0f32 + 0.5f32).to_u32()
+}
+
+/// Packs the shared 16-float sprite representation. Keeping this in one
+/// helper makes the legacy and composed paths differ only in ordering/metadata.
+priv fn fx_flip_pack_words(sp: FxFlipbookSprite, time: f32) -> [f32; 16] {
+    let ex_bits = if sp.exclude_light == FX_FLIP_NO_EXCLUDE { 0u32 } else { sp.exclude_light + 1u32 }
+    let thickness_bits = fx_flip_thickness_bits(sp.thickness)
+    let sph_bit = if thickness_bits == 0u32 { 0u32 } else { 65536u32 }
+    let no_erosion_bit = if sp.erosion { 0u32 } else { 4u32 }
+    let packed_mirror = (sp.mirror & 3u32) + no_erosion_bit + ex_bits * 256u32 + sph_bit + thickness_bits * 131072u32
+    [
+        sp.position.x, sp.position.y, sp.position.z, sp.seed,
+        sp.half_size.x, sp.half_size.y, sp.rotation, sp.slot.to_f32(),
+        time, packed_mirror.to_f32(), sp.hdr_intensity, sp.opacity,
+        sp.depth_offset, sp.posterize_steps, sp.posterize_softness, sp.palette_slot.to_f32(),
+    ]
+}
+
+/// Submits a batch of flipbook sprites (budget 4096 per blend mode).
+/// Returns false with GPU_ERR_BAD_ARG on invalid input, GPU_ERR_FX_CAPACITY
+/// on budget overflow (whole batch rejected, never truncated).
+pub fn gpu_fx_submit_flipbooks(sprites: [FxFlipbookSprite], additive: bool) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if sprites.len() == 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let array = if additive { GPU_A_FX_FLIP_SPRITES_ADD } else { GPU_A_FX_FLIP_SPRITES }
+    if sang.core.render_api.GpuHost.array_count(array) / 16u64 + sprites.len() > FX_FLIPBOOK_MAX_SPRITES {
+        return fx_overflow()
+    }
+    let s = fx_flip_settings()
+    let v: Vec<f32> = Vec.with_capacity<f32>(sprites.len() * 16u64)
+    for sp in sprites {
+        let slot = sp.slot.to_u64()
+        let pal = sp.palette_slot.to_u64()
+        let valid = gpu_finite([sp.position.x, sp.position.y, sp.position.z, sp.seed, sp.rotation, sp.time, sp.thickness, sp.hdr_intensity, sp.opacity, sp.depth_offset, sp.posterize_steps, sp.posterize_softness])
+            && gpu_positive([sp.half_size.x, sp.half_size.y, sp.hdr_intensity, sp.opacity])
+            && sp.opacity <= 1.0f32
+            && sp.time >= 0.0f32 && sp.time <= 1.0f32
+            && sp.thickness >= 0.0f32 && sp.thickness <= 1.0f32
+            && slot < FX_FLIPBOOK_SLOTS
+            && pal < FX_FLIPBOOK_PALETTES
+            && sp.mirror <= 3u32
+            && (sp.exclude_light < FX_FLIP_MAX_LIGHTS.to_u32() || sp.exclude_light == FX_FLIP_NO_EXCLUDE)
+            && sp.posterize_steps >= 0.0f32
+            && sp.posterize_softness >= 0.0f32 && sp.posterize_softness <= 1.0f32
+            && s[slot * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_FRAMES] > 0.0f32
+        if !valid { return gpu_refuse(GPU_ERR_BAD_ARG) }
+        let words = fx_flip_pack_words(sp, sp.time)
+        for word in words { v.push(word) }
+    }
+    sang.core.render_api.GpuHost.push_f32(array, 4u64, v.view_of()) == 1u64
+}
+
+/// Dynamic host array containing 20 floats per composed layer: the shared
+/// 16 sprite floats, then layer, additive, reserved depth and sequence.
+priv fn fx_comp_ensure_arrays() -> bool needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    let changed = false
+    for ix in [FX_FLIP_H_COMP_SETTINGS, FX_FLIP_H_COMP_STATE, FX_FLIP_H_COMP_SPRITES, FX_FLIP_H_RECTS, FX_FLIP_H_OPTIONS, FX_FLIP_H_COMP_GROUPS, FX_FLIP_H_COMP_PIPELINES] {
+        if h[ix] == 0u32 {
+            let array = sang.core.render_api.GpuHost.array_new()
+            if array == 0u32 { return false }
+            h[ix] = array
+            changed = true
+        }
+    }
+    if changed { fx_flip_store_handles(h) }
+    true
+}
+
+priv fn fx_comp_settings() -> [f32; 192] needs { sang.core.render_api.GpuHost } {
+    let out: [f32; 192] = [0.0f32; 192]
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_SETTINGS] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.read_f32(h[FX_FLIP_H_COMP_SETTINGS], 4u64, 0u64, mut out)
+    }
+    out
+}
+
+priv fn fx_comp_store_settings(settings: [f32; 192]) needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_SETTINGS] != 0u32 {
+        sang.core.render_api.GpuHost.array_clear(h[FX_FLIP_H_COMP_SETTINGS])
+        let _ = sang.core.render_api.GpuHost.push_f32(h[FX_FLIP_H_COMP_SETTINGS], 4u64, settings)
+    }
+}
+
+priv fn fx_comp_state() -> [u32; 256] needs { sang.core.render_api.GpuHost } {
+    let out: [u32; 256] = [0u32; 256]
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_STATE] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.read_u32(h[FX_FLIP_H_COMP_STATE], 4u64, 0u64, mut out)
+    }
+    out
+}
+
+priv fn fx_comp_store_state(state: [u32; 256]) needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_STATE] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.set_u32(h[FX_FLIP_H_COMP_STATE], 4u64, state)
+    }
+}
+
+priv fn fx_comp_light_flags() -> [f32; 16] needs { sang.core.render_api.GpuHost } {
+    let legacy = fx_flip_light_settings()
+    let extended = fx_comp_settings()
+    let out: [f32; 16] = [0.0f32; 16]
+    for slot in 0..FX_FLIPBOOK_COMPOSED_SLOTS {
+        if slot < FX_FLIPBOOK_SLOTS {
+            out[slot] = legacy[slot * FX_FLIP_LIGHT_PER_SLOT + FX_FLIP_LIGHT_HAS]
+        } else {
+            out[slot] = extended[slot * FX_COMP_SET_PER_SLOT + FX_COMP_L_HAS]
+        }
+    }
+    out
+}
+
+priv fn fx_comp_has_dirty() -> bool needs { sang.core.render_api.GpuHost } {
+    let settings = fx_comp_settings()
+    for slot in FX_FLIPBOOK_SLOTS..FX_FLIPBOOK_COMPOSED_SLOTS {
+        let base = slot * FX_COMP_SET_PER_SLOT
+        if settings[base + FX_FLIP_F_DIRTY] > 0.5f32 || settings[base + FX_COMP_L_DIRTY] > 0.5f32 { return true }
+    }
+    false
+}
+
+priv fn fx_comp_frames(slot: u64, legacy: [f32; 32], extended: [f32; 192]) -> f32 {
+    if slot < FX_FLIPBOOK_SLOTS {
+        legacy[slot * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_FRAMES]
+    } else {
+        extended[slot * FX_COMP_SET_PER_SLOT + FX_FLIP_F_FRAMES]
+    }
+}
+
+priv fn fx_comp_sprite_array() -> u32 needs { sang.core.render_api.GpuHost } {
+    if !fx_comp_ensure_arrays() { return 0u32 }
+    let h = fx_flip_handles()
+    h[FX_FLIP_H_COMP_SPRITES]
+}
+
+priv fn fx_comp_groups() -> [u32; 16] needs { sang.core.render_api.GpuHost } {
+    let out: [u32; 16] = [0u32; 16]
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_GROUPS] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.read_u32(h[FX_FLIP_H_COMP_GROUPS], 4u64, 0u64, mut out)
+    }
+    out
+}
+
+priv fn fx_comp_store_groups(groups: [u32; 16]) needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_GROUPS] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.set_u32(h[FX_FLIP_H_COMP_GROUPS], 4u64, groups)
+    }
+}
+
+priv fn fx_comp_pipelines() -> [u32; 4] needs { sang.core.render_api.GpuHost } {
+    let out: [u32; 4] = [0u32; 4]
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_PIPELINES] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.read_u32(h[FX_FLIP_H_COMP_PIPELINES], 4u64, 0u64, mut out)
+    }
+    out
+}
+
+priv fn fx_comp_store_pipelines(pipelines: [u32; 4]) needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_PIPELINES] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.set_u32(h[FX_FLIP_H_COMP_PIPELINES], 4u64, pipelines)
+    }
+}
+
+priv fn fx_flip_rects() -> [f32; 4160] needs { sang.core.render_api.GpuHost } {
+    let out: [f32; 4160] = [0.0f32; 4160]
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_RECTS] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.read_f32(h[FX_FLIP_H_RECTS], 4u64, 0u64, mut out)
+    }
+    out
+}
+
+priv fn fx_flip_store_visible_rect(slot: u64, rgba: [u8], size: u64, cols: u64, frames: u64) -> bool needs { sang.core.render_api.GpuHost } {
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS || !fx_comp_ensure_arrays() { return false }
+    let rects = fx_flip_rects()
+    let base = slot * FX_FLIP_RECT_STRIDE * 4u64
+    for i in 0..FX_FLIP_RECT_STRIDE * 4u64 { rects[base + i] = 0.0f32 }
+    for f in 0..frames {
+        let r = fx_flip_visible_rect_frame(rgba, size, cols, f)
+        let dst = base + f * 4u64
+        rects[dst] = r[0u64]
+        rects[dst + 1u64] = r[1u64]
+        rects[dst + 2u64] = r[2u64]
+        rects[dst + 3u64] = r[3u64]
+    }
+    let union = fx_flip_visible_rect(rgba, size, cols, frames)
+    let dst = base + FX_FLIPBOOK_MAX_FRAMES * 4u64
+    rects[dst] = union[0u64]
+    rects[dst + 1u64] = union[1u64]
+    rects[dst + 2u64] = union[2u64]
+    rects[dst + 3u64] = union[3u64]
+    let h = fx_flip_handles()
+    sang.core.render_api.GpuHost.array_clear(h[FX_FLIP_H_RECTS])
+    sang.core.render_api.GpuHost.push_f32(h[FX_FLIP_H_RECTS], 4u64, rects) == 1u64
+}
+
+priv fn fx_flip_options() -> [f32; 4] needs { sang.core.render_api.GpuHost } {
+    let out: [f32; 4] = [0.0f32; 4]
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_OPTIONS] != 0u32 {
+        let _ = sang.core.render_api.GpuHost.read_f32(h[FX_FLIP_H_OPTIONS], 4u64, 0u64, mut out)
+    }
+    out
+}
+
+priv fn fx_comp_read_staged() -> Vec<f32> needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_SPRITES] == 0u32 { return Vec.with_capacity<f32>(0u64) }
+    let array = h[FX_FLIP_H_COMP_SPRITES]
+    let count = sang.core.render_api.GpuHost.array_count(array)
+    let out = Vec.filled(count, 0.0f32)
+    if count != 0u64 {
+        let _ = sang.core.render_api.GpuHost.read_f32(array, 4u64, 0u64, mut out.slice_mut(0u64, count))
+    }
+    out
+}
+
+/// Four floats per logical slot: frames, cell size, lighting flag, configured.
+priv fn fx_comp_slot_info() -> Vec<f32> needs { sang.core.render_api.GpuHost } {
+    let s = fx_flip_settings()
+    let ls = fx_flip_light_settings()
+    let extended = fx_comp_settings()
+    let out: Vec<f32> = Vec.with_capacity<f32>(FX_FLIPBOOK_COMPOSED_SLOTS * (4u64 + 4u64 + FX_FLIPBOOK_MAX_FRAMES * 4u64))
+    for slot in 0..FX_FLIPBOOK_COMPOSED_SLOTS {
+        if slot < FX_FLIPBOOK_SLOTS {
+            let base = slot * FX_FLIP_SET_PER_SLOT
+            let lbase = slot * FX_FLIP_LIGHT_PER_SLOT
+            let frames = s[base + FX_FLIP_F_FRAMES]
+            out.push(frames)
+            out.push(s[base + FX_FLIP_F_CELL])
+            out.push(ls[lbase + FX_FLIP_LIGHT_HAS])
+            out.push(if frames > 0.0f32 { 1.0f32 } else { 0.0f32 })
+        } else {
+            let base = slot * FX_COMP_SET_PER_SLOT
+            let frames = extended[base + FX_FLIP_F_FRAMES]
+            out.push(frames)
+            out.push(extended[base + FX_FLIP_F_CELL])
+            out.push(extended[base + FX_COMP_L_HAS])
+            out.push(if frames > 0.0f32 { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    // vec4[16..31]: visible rectangle per logical slot. Keeping this after the
+    // original 16 vec4 leaves the E shader layout untouched when options are off.
+    let rects = fx_flip_rects()
+    for slot in 0..FX_FLIPBOOK_COMPOSED_SLOTS {
+        let base = slot * FX_FLIP_RECT_STRIDE * 4u64 + FX_FLIPBOOK_MAX_FRAMES * 4u64
+        out.push(rects[base])
+        out.push(rects[base + 1u64])
+        out.push(rects[base + 2u64])
+        out.push(rects[base + 3u64])
+    }
+    // vec4[32..1055]: 64 per-frame rectangles for each of the 16 slots.
+    // Masks start at vec4[1056], byte offset 16896.
+    for slot in 0..FX_FLIPBOOK_COMPOSED_SLOTS {
+        let base = slot * FX_FLIP_RECT_STRIDE * 4u64
+        for frame in 0..FX_FLIPBOOK_MAX_FRAMES {
+            let dst = base + frame * 4u64
+            out.push(rects[dst])
+            out.push(rects[dst + 1u64])
+            out.push(rects[dst + 2u64])
+            out.push(rects[dst + 3u64])
+        }
+    }
+    out
+}
+
+/// Submits ALL layers of one effect in one call. The recipe remains game-side;
+/// the engine stores the layers for a single back-to-front composed draw.
+/// The whole batch is rejected on invalid input or capacity overflow.
+pub fn gpu_fx_submit_flipbook_effect(layers: [FxFlipbookLayer]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if layers.len() == 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let array = fx_comp_sprite_array()
+    if array == 0u32 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let previous = sang.core.render_api.GpuHost.array_count(array) / FX_FLIP_COMPOSED_ITEM
+    if previous + layers.len() > FX_FLIPBOOK_MAX_SPRITES { return fx_overflow() }
+    let s = fx_flip_settings()
+    let extended = fx_comp_settings()
+    let options = fx_flip_options()
+    let light_mask = if options[2u64] > 0.5f32 { fx_flip_read_effect_light_mask(layers) } else { 0u32 }
+    let v: Vec<f32> = Vec.with_capacity<f32>(layers.len() * FX_FLIP_COMPOSED_ITEM)
+    let sequence = previous
+    for layer in layers {
+        let sp = layer.sprite.clone()
+        let slot = sp.slot.to_u64()
+        let pal = sp.palette_slot.to_u64()
+        let t = fx_sat(sp.time + layer.time_offset)
+        let valid = gpu_finite([sp.position.x, sp.position.y, sp.position.z, sp.seed, sp.rotation, sp.time, sp.thickness, layer.time_offset, sp.hdr_intensity, sp.opacity, sp.depth_offset, sp.posterize_steps, sp.posterize_softness])
+            && gpu_positive([sp.half_size.x, sp.half_size.y, sp.hdr_intensity, sp.opacity])
+            && sp.opacity <= 1.0f32
+            && sp.time >= 0.0f32 && sp.time <= 1.0f32
+            && sp.thickness >= 0.0f32 && sp.thickness <= 1.0f32
+            && slot < FX_FLIPBOOK_COMPOSED_SLOTS
+            && pal < FX_FLIPBOOK_PALETTES
+            && sp.mirror <= 3u32
+            && (sp.exclude_light < FX_FLIP_MAX_LIGHTS.to_u32() || sp.exclude_light == FX_FLIP_NO_EXCLUDE)
+            && sp.posterize_steps >= 0.0f32
+            && sp.posterize_softness >= 0.0f32 && sp.posterize_softness <= 1.0f32
+            && fx_comp_frames(slot, s, extended) > 0.0f32
+        if !valid { return gpu_refuse(GPU_ERR_BAD_ARG) }
+        let words = fx_flip_pack_words(sp, t)
+        for word in words { v.push(word) }
+        v.push(layer.layer.to_f32())
+        v.push(if layer.additive { 1.0f32 } else { 0.0f32 })
+        v.push(light_mask.to_f32())
+        v.push(sequence.to_f32())
+        sequence += 1u64
+    }
+    sang.core.render_api.GpuHost.push_f32(array, 4u64, v.view_of()) == 1u64
+}
+
+/// Number of composed layers staged for the current frame.
+pub fn gpu_fx_flipbook_composed_count() -> u64 needs { sang.core.render_api.GpuHost } {
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_SPRITES] == 0u32 { return 0u64 }
+    sang.core.render_api.GpuHost.array_count(h[FX_FLIP_H_COMP_SPRITES]) / FX_FLIP_COMPOSED_ITEM
+}
+
+/// Clears staged flipbook sprites for the frame. Called from gpu_fx_clear.
+fn gpu_fx_flip_clear() needs { sang.core.render_api.GpuHost } {
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_SPRITES)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_SPRITES_ADD)
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_COMP_SPRITES] != 0u32 {
+        sang.core.render_api.GpuHost.array_clear(h[FX_FLIP_H_COMP_SPRITES])
+    }
+}
+
+/// Whether any flipbook sprite is staged this frame.
+fn gpu_fx_has_flipbooks() -> bool needs { sang.core.render_api.GpuHost } {
+    sang.core.render_api.GpuHost.array_count(GPU_A_FX_FLIP_SPRITES) != 0u64
+        || sang.core.render_api.GpuHost.array_count(GPU_A_FX_FLIP_SPRITES_ADD) != 0u64
+        || gpu_fx_flipbook_composed_count() != 0u64
+}
+
+/// Whether any flipbook is loaded (a configured slot) or attached (sprites
+/// staged this frame). Used by gpu_prewarm to skip the flipbook pipelines
+/// entirely when a game never uses flipbooks.
+fn gpu_fx_flip_loaded() -> bool needs { sang.core.render_api.GpuHost } {
+    if gpu_fx_has_flipbooks() { return true }
+    for slot in 0..FX_FLIPBOOK_COMPOSED_SLOTS {
+        if gpu_fx_flipbook_info(slot).configured { return true }
+    }
+    false
+}
+
+/// Reads back one slot state.
+pub fn gpu_fx_flipbook_info(slot: u64) -> GpuFxFlipbookInfo needs { sang.core.render_api.GpuHost } {
+    let s = fx_flip_settings()
+    let h = fx_flip_handles()
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS {
+        return GpuFxFlipbookInfo { configured: false, size: 0u64, cols: 0u64, rows: 0u64, frames: 0u64, cell_size: 0u64, gpu_layers: 0u64, bytes: 0u64, format: FX_FLIP_FORMAT_RGBA }
+    }
+    if slot >= FX_FLIPBOOK_SLOTS {
+        let extended = fx_comp_settings()
+        let state = fx_comp_state()
+        let base = slot * FX_COMP_SET_PER_SLOT
+        let sb = slot * FX_COMP_STATE_PER_SLOT
+        let frames = extended[base + FX_FLIP_F_FRAMES].to_u64()
+        let cell = extended[base + FX_FLIP_F_CELL].to_u64()
+        return GpuFxFlipbookInfo {
+            configured: frames > 0u64,
+            size: extended[base + FX_FLIP_F_SIZE].to_u64(),
+            cols: extended[base + FX_FLIP_F_COLS].to_u64(),
+            rows: extended[base + FX_FLIP_F_ROWS].to_u64(),
+            frames: frames,
+            cell_size: cell,
+            gpu_layers: state[sb + FX_COMP_S_LAYERS].to_u64(),
+            bytes: fx_flip_format_chain_bytes(extended[base + FX_FLIP_F_FORMAT].to_u32(), frames, cell),
+            format: extended[base + FX_FLIP_F_FORMAT].to_u32(),
+        }
+    }
+    let base = slot * FX_FLIP_SET_PER_SLOT
+    let frames = s[base + FX_FLIP_F_FRAMES].to_u64()
+    let cell = s[base + FX_FLIP_F_CELL].to_u64()
+    let layers_ix = FX_FLIP_H_LAYERS0 + slot
+    GpuFxFlipbookInfo {
+        configured: frames > 0u64,
+        size: s[base + FX_FLIP_F_SIZE].to_u64(),
+        cols: s[base + FX_FLIP_F_COLS].to_u64(),
+        rows: s[base + FX_FLIP_F_ROWS].to_u64(),
+        frames: frames,
+        cell_size: cell,
+        gpu_layers: h[layers_ix].to_u64(),
+        bytes: fx_flip_format_chain_bytes(s[base + FX_FLIP_F_FORMAT].to_u32(), frames, cell),
+        format: s[base + FX_FLIP_F_FORMAT].to_u32(),
+    }
+}
+/// Read-back of the visible rectangle computed at load for one logical slot.
+pub fn gpu_fx_flipbook_visible_rect(slot: u64) -> [f32; 4] needs { sang.core.render_api.GpuHost } {
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return [0.0f32; 4] }
+    let rects = fx_flip_rects()
+    let base = slot * FX_FLIP_RECT_STRIDE * 4u64 + FX_FLIPBOOK_MAX_FRAMES * 4u64
+    [rects[base], rects[base + 1u64], rects[base + 2u64], rects[base + 3u64]]
+}
+
+/// Read-back of one frame's visible rectangle. Out-of-range frames return zeros.
+pub fn gpu_fx_flipbook_visible_rect_frame(slot: u64, frame: u64) -> [f32; 4] needs { sang.core.render_api.GpuHost } {
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS || frame >= FX_FLIPBOOK_MAX_FRAMES { return [0.0f32; 4] }
+    if frame >= gpu_fx_flipbook_info(slot).frames { return [0.0f32; 4] }
+    let rects = fx_flip_rects()
+    let base = slot * FX_FLIP_RECT_STRIDE * 4u64 + frame * 4u64
+    [rects[base], rects[base + 1u64], rects[base + 2u64], rects[base + 3u64]]
+}
+
+/// Enables the opt-in composed-path cost reductions. Set this before submitting
+/// effects; all flags default to false in a fresh renderer.
+pub fn gpu_fx_set_flipbook_optimizations(options: FxFlipbookOptimizations) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if !fx_comp_ensure_arrays() { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let h = fx_flip_handles()
+    let values = [
+        if options.tight_rects { 1.0f32 } else { 0.0f32 },
+        if options.early_reject { 1.0f32 } else { 0.0f32 },
+        if options.light_culling { 1.0f32 } else { 0.0f32 },
+        0.0f32,
+    ]
+    sang.core.render_api.GpuHost.array_clear(h[FX_FLIP_H_OPTIONS])
+    sang.core.render_api.GpuHost.push_f32(h[FX_FLIP_H_OPTIONS], 4u64, values) == 1u64
+}
+
+/// Conservative eight-light mask for one composed effect. A point/spot light is
+/// included when its range intersects at least one sprite bound; directional
+/// lights and lights without a range window are always included. Spot cones and
+/// per-sprite exclude_light remain evaluated in the shader, so the mask never
+/// removes a light that can touch the effect.
+pub fn fx_flip_effect_light_mask(layers: [FxFlipbookLayer], lights: [sang.core.render_api.GpuLight]) -> u32 {
+    let mask = 0u32
+    for li in 0..lights.len() {
+        if li >= FX_FLIP_MAX_LIGHTS { break }
+        let light = lights[li]
+        if light.params.z < 0.5f32 || light.color_intensity.w <= 0.0f32 { continue }
+        let light_type = light.params.x.to_u32()
+        let touching = light_type == 1u32
+        if !touching {
+            for layer in layers {
+                let sp = layer.sprite.clone()
+                let hx = sp.half_size.x.abs()
+                let hy = sp.half_size.y.abs()
+                let largest = if hx > hy { hx } else { hy }
+                let smallest = if hx < hy { hx } else { hy }
+                let radius = largest + sp.depth_offset.abs() + smallest * sp.thickness
+                let range = light.pos_range.w
+                if range <= 0.0f32 { touching = true; break }
+                let delta = math.Vec3.new(
+                    light.pos_range.x - sp.position.x,
+                    light.pos_range.y - sp.position.y,
+                    light.pos_range.z - sp.position.z,
+                )
+                if delta.length() <= range + radius { touching = true; break }
+            }
+        }
+        if touching { mask = mask | (1u32 << li.to_u32()) }
+    }
+    mask
+}
+
+priv fn fx_flip_read_effect_light_mask(layers: [FxFlipbookLayer]) -> u32 needs { sang.core.render_api.GpuHost } {
+    let count = sang.core.render_api.GpuHost.array_count(GPU_A_LIGHTS)
+    let n = if count < FX_FLIP_MAX_LIGHTS { count } else { FX_FLIP_MAX_LIGHTS }
+    let lights: Vec<sang.core.render_api.GpuLight> = Vec.with_capacity<sang.core.render_api.GpuLight>(n)
+    for i in 0..n {
+        let one: [sang.core.render_api.GpuLight; 1] = [gpu_light_directional(math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32)]
+        let _ = sang.core.render_api.GpuHost.read_lights(GPU_A_LIGHTS, std.mem.size_of<sang.core.render_api.GpuLight>(), i, mut one)
+        lights.push(one[0u64])
+    }
+    fx_flip_effect_light_mask(layers, lights.view_of())
+}
+
+// ============================================================================
+// SIX-WAY LIGHTING (optional, per slot)
+// Optional second sheet: smoke response to 6 light directions
+// (right, left, up, down, front, back in the sprite frame).
+// Without it: rendering and cost unchanged (no upload, no computation).
+//
+// Lighting sheet format (same grid as the base sheet):
+//   Texture B: R=right, G=left, B=up, A=down
+//   Texture C: R=front, G=back, B=free, A=free
+// The 6 color coefficients are computed ONCE PER SPRITE in the
+// vertex (not per pixel), from the scene lights (main +
+// nearby point lights). Sprite rotation and mirroring taken into account.
+// An effect can exclude its own light via exclude_light (index, or
+// 0xFFFFFFFF for no exclusion).
+// ============================================================================
+
+/// Maximum lights taken into account for six-way (per sprite).
+pub const FX_FLIP_MAX_LIGHTS: u64 = 8u64
+
+/// Index "no exclusion" for exclude_light.
+pub const FX_FLIP_NO_EXCLUDE: u32 = 0xFFFFFFFFu32
+
+
+// Six-way settings in a separate array (GPU_A_FX_FLIP_LIGHT_SET = 62).
+// Per slot, 4 floats: has_lighting, dirty, frames, cell; then the ambient
+// light at indices 16..18 (19 = pad).
+const GPU_A_FX_FLIP_LIGHT_SET: u32 = 62u32
+const FX_FLIP_LIGHT_PER_SLOT: u64 = 4u64
+const FX_FLIP_LIGHT_HAS: u64 = 0u64
+const FX_FLIP_LIGHT_DIRTY: u64 = 1u64
+const FX_FLIP_LIGHT_FRAMES: u64 = 2u64
+const FX_FLIP_LIGHT_CELL: u64 = 3u64
+const FX_FLIP_LIGHT_TOTAL_FLOATS: u64 = 20u64
+const FX_FLIP_LIGHT_AMBIENT_R: u64 = 16u64
+const FX_FLIP_LIGHT_AMBIENT_G: u64 = 17u64
+const FX_FLIP_LIGHT_AMBIENT_B: u64 = 18u64
+
+/// Ambient light added to the six-way smoke response (linear RGB, >= 0).
+/// Decoupled from the HDR ambient: it only affects flipbook slots that have
+/// lighting sheets. Returns false on negative or non-finite input.
+pub fn gpu_fx_set_flipbook_ambient(r: f32, g: f32, b: f32) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if !gpu_finite([r, g, b]) || r < 0.0f32 || g < 0.0f32 || b < 0.0f32 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let ls = fx_flip_light_settings()
+    ls[FX_FLIP_LIGHT_AMBIENT_R] = r
+    ls[FX_FLIP_LIGHT_AMBIENT_G] = g
+    ls[FX_FLIP_LIGHT_AMBIENT_B] = b
+    fx_flip_store_light_settings(ls)
+    true
+}
+
+/// Extended six-way lighting upload. The light cell may be smaller than the
+/// base cell, but frames must match so both are sampled at the same animation
+/// pair. Empty B and C disable lighting for this logical slot.
+priv fn fx_comp_set_lighting(slot: u64, size: u64, cols: u64, rows: u64, frames: u64, rgba_b: [u8], rgba_c: [u8]) -> bool needs { sang.core.render_api.GpuHost } {
+    if slot < FX_FLIPBOOK_SLOTS || slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if !fx_comp_ensure_arrays() { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let settings = fx_comp_settings()
+    let base = slot * FX_COMP_SET_PER_SLOT
+    let state = fx_comp_state()
+    let sb = slot * FX_COMP_STATE_PER_SLOT
+    if rgba_b.len() == 0u64 && rgba_c.len() == 0u64 {
+        settings[base + FX_COMP_L_HAS] = 0.0f32
+        settings[base + FX_COMP_L_DIRTY] = 1.0f32
+        state[sb + FX_COMP_S_L_CONFIGURED] = 0u32
+        state[sb + FX_COMP_S_L_GROUP] = 0u32
+        fx_comp_store_settings(settings)
+        fx_comp_store_state(state)
+        return true
+    }
+    if size == 0u64 || size > FX_FLIPBOOK_MAX_SIZE { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if cols == 0u64 || rows == 0u64 || cols != rows { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if size % cols != 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let cell = size / cols
+    if cell == 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if frames <= 1u64 || frames > cols * rows || frames > FX_FLIPBOOK_MAX_FRAMES { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if frames.to_f32() != settings[base + FX_FLIP_F_FRAMES] { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let expected = size * size * 4u64
+    if rgba_b.len() != expected || rgba_c.len() != expected { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let new_light = 2u64 * frames * cell * cell * 4u64
+    let total = fx_flip_total_bytes() - fx_comp_slot_light_bytes(settings, slot) + new_light
+    if total > FX_FLIPBOOK_MAX_BYTES { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let extracted_b = fx_flip_extract_cells(rgba_b, size, cols, cell, frames)
+    let extracted_c = fx_flip_extract_cells(rgba_c, size, cols, cell, frames)
+    if state[sb + FX_COMP_S_B_DATA] == 0u32 {
+        state[sb + FX_COMP_S_B_DATA] = sang.core.render_api.GpuHost.array_new()
+        if state[sb + FX_COMP_S_B_DATA] == 0u32 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    }
+    if state[sb + FX_COMP_S_C_DATA] == 0u32 {
+        state[sb + FX_COMP_S_C_DATA] = sang.core.render_api.GpuHost.array_new()
+        if state[sb + FX_COMP_S_C_DATA] == 0u32 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    }
+    let array_b = state[sb + FX_COMP_S_B_DATA]
+    let array_c = state[sb + FX_COMP_S_C_DATA]
+    sang.core.render_api.GpuHost.array_clear(array_b)
+    sang.core.render_api.GpuHost.array_clear(array_c)
+    if sang.core.render_api.GpuHost.set_u8(array_b, 1u64, extracted_b.view_of()) == 0u64 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    if sang.core.render_api.GpuHost.set_u8(array_c, 1u64, extracted_c.view_of()) == 0u64 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    settings[base + FX_COMP_L_HAS] = 1.0f32
+    settings[base + FX_COMP_L_FRAMES] = frames.to_f32()
+    settings[base + FX_COMP_L_CELL] = cell.to_f32()
+    settings[base + FX_COMP_L_DIRTY] = 1.0f32
+    state[sb + FX_COMP_S_L_CONFIGURED] = 1u32
+    state[sb + FX_COMP_S_L_GROUP] = 0u32
+    fx_comp_store_settings(settings)
+    fx_comp_store_state(state)
+    true
+}
+
+/// Upload six-way lighting sheets for a slot. B and C are RGBA slices of
+/// size*size*4 bytes each; their resolution may differ from the base sheet.
+/// Composed slots 4..15 require the same frame count as the base sheet so both
+/// sample the same animation pair. Empty slices disable lighting for this slot.
+pub fn gpu_fx_set_flipbook_lighting(slot: u64, size: u64, cols: u64, rows: u64, frames: u64, rgba_b: [u8], rgba_c: [u8]) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_set_error(GPU_ERR_NONE)
+    if slot >= FX_FLIPBOOK_COMPOSED_SLOTS { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if slot >= FX_FLIPBOOK_SLOTS { return fx_comp_set_lighting(slot, size, cols, rows, frames, rgba_b, rgba_c) }
+    let ls = fx_flip_light_settings()
+    let base = slot * FX_FLIP_LIGHT_PER_SLOT
+    if rgba_b.len() == 0u64 && rgba_c.len() == 0u64 {
+        ls[base + FX_FLIP_LIGHT_HAS] = 0.0f32
+        ls[base + FX_FLIP_LIGHT_DIRTY] = 1.0f32
+        fx_flip_store_light_settings(ls)
+        return true
+    }
+    if size == 0u64 || size > FX_FLIPBOOK_MAX_SIZE { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if cols == 0u64 || rows == 0u64 || cols != rows { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    if size % cols != 0u64 { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let cell = size / cols
+    if frames <= 1u64 || frames > cols * rows || frames > FX_FLIPBOOK_MAX_FRAMES { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    let expected = size * size * 4u64
+    if rgba_b.len() != expected || rgba_c.len() != expected { return gpu_refuse(GPU_ERR_BAD_ARG) }
+    // Budget: the new B+C sheets replace this slot's previous ones and count
+    // toward the shared 64 MiB total with every base chain.
+    let new_light = 2u64 * frames * cell * cell * 4u64
+    let total = fx_flip_total_bytes() - fx_flip_slot_light_bytes(fx_flip_light_settings(), slot) + new_light
+    if total > FX_FLIPBOOK_MAX_BYTES { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    let extracted_b = fx_flip_extract_cells(rgba_b, size, cols, cell, frames)
+    let extracted_c = fx_flip_extract_cells(rgba_c, size, cols, cell, frames)
+    // Per-slot staging arrays (dynamic host ids, allocated on first use) so
+    // several slots can hold lighting sheets without overwriting each other.
+    let h = fx_flip_handles()
+    let h_changed = false
+    if h[FX_FLIP_H_LIGHT_B0 + slot] == 0u32 || h[FX_FLIP_H_LIGHT_C0 + slot] == 0u32 {
+        let ab = sang.core.render_api.GpuHost.array_new()
+        let ac = sang.core.render_api.GpuHost.array_new()
+        if ab == 0u32 || ac == 0u32 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+        h[FX_FLIP_H_LIGHT_B0 + slot] = ab
+        h[FX_FLIP_H_LIGHT_C0 + slot] = ac
+        h_changed = true
+    }
+    let arr_b = h[FX_FLIP_H_LIGHT_B0 + slot]
+    let arr_c = h[FX_FLIP_H_LIGHT_C0 + slot]
+    sang.core.render_api.GpuHost.array_clear(arr_b)
+    sang.core.render_api.GpuHost.array_clear(arr_c)
+    if sang.core.render_api.GpuHost.set_u8(arr_b, 1u64, extracted_b.view_of()) == 0u64 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    if sang.core.render_api.GpuHost.set_u8(arr_c, 1u64, extracted_c.view_of()) == 0u64 { return gpu_refuse(GPU_ERR_FX_FLIPBOOK) }
+    if h_changed { fx_flip_store_handles(h) }
+    ls[base + FX_FLIP_LIGHT_HAS] = 1.0f32
+    ls[base + FX_FLIP_LIGHT_FRAMES] = frames.to_f32()
+    ls[base + FX_FLIP_LIGHT_CELL] = cell.to_f32()
+    ls[base + FX_FLIP_LIGHT_DIRTY] = 1.0f32
+    fx_flip_store_light_settings(ls)
+    true
+}
+
+priv fn fx_flip_light_settings() -> [f32; 20] needs { sang.core.render_api.GpuHost } {
+    let s: [f32; 20] = [0.0f32; 20]
+    let _ = sang.core.render_api.GpuHost.read_f32(GPU_A_FX_FLIP_LIGHT_SET, 4u64, 0u64, mut s)
+    s
+}
+
+priv fn fx_flip_store_light_settings(s: [f32]) needs { sang.core.render_api.GpuHost } {
+    sang.core.render_api.GpuHost.array_clear(GPU_A_FX_FLIP_LIGHT_SET)
+    let _ = sang.core.render_api.GpuHost.push_f32(GPU_A_FX_FLIP_LIGHT_SET, 4u64, s)
+}
+
+/// Extracts the cells of a sheet into a frame-major buffer.
+/// Factored out from gpu_fx_set_flipbook.
+priv fn fx_flip_extract_cells(rgba: [u8], size: u64, cols: u64, cell: u64, frames: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(frames * cell * cell * 4u64)
+    for f in 0..frames {
+        let cx = f % cols
+        let cy = f / cols
+        for y in 0..cell {
+            let src_row = (cy * cell + y) * size + cx * cell
+            let src_off = src_row * 4u64
+            for x in 0..cell * 4u64 {
+                out.push(rgba[src_off + x])
+            }
+        }
+    }
+    out
+}
+
+/// Computes the 6 lighting coefficients for a sprite, CPU side.
+/// Exact mirror of the WGSL computation (flip_light_coeffs). directions = 6
+/// unit vectors in the sprite local frame (after rotation/mirroring).
+/// Returns 6 RGB colors (18 floats): contribution of each direction.
+pub fn fx_flip_light_coeffs(sprite_pos: math.Vec3, directions: [math.Vec3; 6], lights: [sang.core.render_api.GpuLight], exclude_index: u32) -> [f32; 18] {
+    let out: [f32; 18] = [0.0f32; 18]
+    let count = lights.len()
+    let max_l = if count < FX_FLIP_MAX_LIGHTS { count } else { FX_FLIP_MAX_LIGHTS }
+    for li in 0..max_l {
+        if li.to_u32() == exclude_index { continue }
+        let l = lights[li]
+        if l.params.z < 0.5f32 { continue } // disabled
+        let ltype = l.params.x.to_u32()
+        let lc = l.color_intensity
+        let intensity = lc.w
+        if intensity <= 0.0f32 { continue }
+        for d in 0..6u64 {
+            let n = directions[d]
+            let to_light = math.Vec3.new(l.pos_range.x - sprite_pos.x, l.pos_range.y - sprite_pos.y, l.pos_range.z - sprite_pos.z)
+            let dist = std.f32.sqrt(to_light.x * to_light.x + to_light.y * to_light.y + to_light.z * to_light.z)
+            let range = l.pos_range.w
+            let is_dir = ltype == 1u32
+            if !is_dir && range > 0.0f32 && dist > range { continue }
+            if !is_dir && dist <= 0.0001f32 { continue }
+            let ldir = if is_dir {
+                math.Vec3.new(-l.dir_cone.x, -l.dir_cone.y, -l.dir_cone.z)
+            } else {
+                math.Vec3.new(to_light.x / dist, to_light.y / dist, to_light.z / dist)
+            }
+            let atten_base = if is_dir { 1.0f32 } else if range > 0.0f32 { fx_sat(1.0f32 - dist / range) } else { 1.0f32 }
+            let atten_sq = atten_base * atten_base
+            let atten = if !is_dir && ltype == 2u32 {
+                let cos_angle = -(ldir.x * l.dir_cone.x + ldir.y * l.dir_cone.y + ldir.z * l.dir_cone.z)
+                let cosOuter = l.params.y
+                let cosInner = l.dir_cone.w
+                if cos_angle < cosOuter { continue }
+                atten_sq * fx_sat((cos_angle - cosOuter) / (cosInner - cosOuter + 0.0001f32))
+            } else {
+                atten_sq
+            }
+            let ndotl = fx_sat(n.x * ldir.x + n.y * ldir.y + n.z * ldir.z)
+            let contrib = ndotl * atten * intensity
+            out[d * 3u64] += lc.x * contrib
+            out[d * 3u64 + 1u64] += lc.y * contrib
+            out[d * 3u64 + 2u64] += lc.z * contrib
+        }
+    }
+    out
+}
+
+/// Combines the 6 direction coefficients with the per-pixel responses and
+/// the ambient into the light color that multiplies the smoke. Mirror of
+/// the WGSL fs_flip_lit accumulation (same left-to-right order):
+/// light_rgb = ambient + Σ_d coeffs[d] * resp[d].
+pub fn fx_flip_light_rgb(coeffs: [f32; 18], resp: [f32; 6], ambient: math.Vec3) -> math.Vec3 {
+    let x = ambient.x
+    let y = ambient.y
+    let z = ambient.z
+    for d in 0..6u64 {
+        x += coeffs[d * 3u64] * resp[d]
+        y += coeffs[d * 3u64 + 1u64] * resp[d]
+        z += coeffs[d * 3u64 + 2u64] * resp[d]
+    }
+    math.Vec3.new(x, y, z)
+}
+
+/// Local offset of a fragment on the camera-facing hemisphere of a SQUARE
+/// sprite of the given radius, for quad coords (u, v) in [-1,1]². z is the
+/// offset TOWARD the camera (front hemisphere); outside the unit disc z
+/// clamps to 0. Square-sprite mirror of the WGSL spherical-depth
+/// reconstruction; the shader generalizes it to half_size.x/half_size.y.
+pub fn fx_flip_sphere_local(u: f32, v: f32, radius: f32) -> math.Vec3 {
+    let d2 = u * u + v * v
+    let h = if d2 < 1.0f32 { std.f32.sqrt(1.0f32 - d2) } else { 0.0f32 }
+    math.Vec3.new(u * radius, v * radius, h * radius)
+}

@@ -1211,3 +1211,286 @@ Blood API (`sang`): `gpu_bake_volume(lights, boxes, ox, oy, oz, sx, sy, sz)`,
 Video memory: 2 x 128 x 128 x 12 x 8 B = 3.1 MB + light/box buffers.
 Debug: composite view 10 = volume contribution alone
 (constant `GPU_DEBUG_VOLUME = 10` in `gpu_hdr.blood`, set via`gpu_hdr_set_debug_view`).
+
+## Flipbook sprites (textured animated effects) — gpu_fx_flipbook.blood
+
+Textured, animated flipbook sprites for explosions, fire, plasma, smoke.
+Additive to the procedural FX system: without any call, rendering is
+bit-identical (no pass, no upload, no draw). Flipbook sprites run in a
+SEPARATE pass right after the procedural FX pass, in the same HDR target.
+
+### Texture content (RGBA8 per texel, per frame)
+
+| Channel | Meaning | Use |
+|---|---|---|
+| R | heat (0..1) | emits HDR through palette (ember→flame→core) |
+| G | smoke light (0..1) | light received by smoke (dark→light smoke) |
+| B | free | reserved |
+| A | density (0..1) | opacity / smoke mask; erodes at end of life |
+
+Color comes from a 5-color PALETTE chosen at display time, so the same
+simulation sheet serves fire, plasma or acid by swapping palette:
+
+| Index | Role |
+|---|---|
+| 0 | dark smoke |
+| 1 | light smoke |
+| 2 | ember |
+| 3 | flame |
+| 4 | core |
+
+### API
+
+| Function | Signature | Notes |
+|---|---|---|
+| gpu_fx_set_flipbook | (slot: u64, size: u64, cols: u64, rows: u64, frames: u64, rgba: Vec<u8>) -> bool | 16 logical slots for composed effects (0..15); legacy gpu_fx_submit_flipbooks accepts only 0..3. Square sheets up to 2048, cols==rows, size%cols==0, 2<=frames<=cols*rows<=64. Cells extracted CPU-side, uploaded as wgpu texture array (1 layer/frame, CPU mipmaps per layer — no bleeding). 64 MiB total budget across slots, base chains AND six-way lighting sheets (refused with GPU_ERR_FX_FLIPBOOK when exceeded). |
+| gpu_fx_set_flipbook_bc3_dds | (slot: u64, cols: u64, rows: u64, frames: u64, dds: Vec<u8>) -> bool | Standard DDS DX10 BC3_UNORM array, already compressed with independent per-frame mip chains. Requires texture-compression-bc on the attached device; otherwise use gpu_fx_set_flipbook RGBA. Real padded bytes count toward the same 64 MiB budget. |
+| gpu_fx_flipbook_bc3_available | () -> bool | True only when an attached device exposed texture-compression-bc; false without a device or on unsupported hardware |
+| fx_flip_bc3_level_bytes | (width: u64, height: u64) -> u64 | Real BC3 storage for one mip level: ceil(width/4) * ceil(height/4) * 16, including padded edge blocks |
+| fx_flip_bc3_chain_bytes | (frames: u64, cell: u64) -> u64 | Real level-major BC3 chain bytes for all frames and all mips down to 1x1 |
+| gpu_fx_set_flipbook_palette | (slot: u64, colors: [math.Vec3; 5]) -> bool | 16 palette slots, LINEAR RGB (convert sRGB hex authoring with hdr_srgb_to_linear per channel or hdr_srgb_to_linear3 for a Vec3), HDR allowed |
+| gpu_fx_set_flipbook_palette_curve | (slot: u64, heat_gamma: f32, core_start: f32) -> bool | Heat curve per palette: gamma>1 keeps the core small and lets cooling regions fall back to the smoke tints; core_start = heat above which flame blends to the core color. Preserves relief and p3_at in curve z/w and the heat scale in the 7th vec4 |
+| gpu_fx_set_flipbook_palette_relief | (slot: u64, relief: f32) -> bool | Nonnegative finite fire relief stored in curve z. Zero is bit-identical to the historical path; positive values multiply fire by 1 + relief*(G-0.5)*2, clamped component-wise at zero |
+| gpu_fx_set_flipbook_palette_p3_at | (slot: u64, p3_at: f32) -> bool | Heat in 0..1 at which p3 is reached, stored in curve w. Zero selects the historical 0.6 endpoint bit-identically; set it to core_start to remove the color plateau. Preserved by palette and curve setters |
+| gpu_fx_set_flipbook_palette_heat_scale | (slot: u64, heat_scale: f32) -> bool | Heat scale in 0..8, stored in x of the 7th palette vec4: R is multiplied by heat_scale before the gamma curve (h = sat(R * heat_scale)). 1.0 is the historical bit-identical path; 0.0 forces h = 0 (smoke-only palettes). Preserved by the palette, curve, relief and p3_at setters |
+| gpu_fx_set_flipbook_lighting | (slot: u64, size: u64, cols: u64, rows: u64, frames: u64, rgba_b: Vec<u8>, rgba_c: Vec<u8>) -> bool | Six-way lighting sheets for a slot. Resolution may be smaller than the base sheet (for example 512² for 1024²); composed slots 4..15 require the same frame count as the base. Empty slices disable lighting for the slot. Counts toward the 64 MiB budget. |
+| gpu_fx_set_flipbook_ambient | (r: f32, g: f32, b: f32) -> bool | Ambient light (linear RGB >= 0) added to the six-way smoke response; decoupled from the HDR ambient |
+| gpu_fx_submit_flipbooks | (sprites: [FxFlipbookSprite], additive: bool) -> bool | Legacy submission, slots 0..3 only. Budget 4096/mode, whole-batch rejection on overflow |
+| gpu_fx_submit_flipbook_effect | (layers: [FxFlipbookLayer]) -> bool | Submits ALL layers of one effect in one call, slots 0..15. The engine sorts and draws them in one composed pass; whole-batch rejection on invalid input or overflow |
+| gpu_fx_flipbook_composed_count | () -> u64 | Number of composed layers staged for the current frame; zero selects the exact legacy path |
+| gpu_fx_set_flipbook_optimizations | (options: FxFlipbookOptimizations) -> bool | Opt-in composed-path cost reductions; every flag defaults to false |
+| gpu_fx_flipbook_visible_rect | (slot: u64) -> [f32; 4] | Read-back of the union of all per-frame visible rectangles |
+| gpu_fx_flipbook_visible_rect_frame | (slot: u64, frame: u64) -> [f32; 4] | Read-back of one frame's visible rectangle; out-of-range frames return zeros |
+| fx_flip_effect_light_mask | (layers: [FxFlipbookLayer], lights: [GpuLight]) -> u32 | Pure conservative eight-light mask for one composed effect |
+| gpu_fx_flipbook_info | (slot: u64) -> GpuFxFlipbookInfo | Read-back slot state |
+
+### BC3 DDS delivery and the asset pipeline
+
+The compressed path uses a standard container, not a SANG-specific format.
+For a current asset pipeline effect, the delivery step must
+copy every original `planches/*.png` byte-for-byte and write the delivered JSON
+manifest with all source fields preserved, then write one `.dds` beside each
+PNG as `planches/<stem>.dds`. Each `planches`
+entry keeps its original `sha256` and gains exactly `fichier_bc3` (the relative
+DDS path) and `sha256_bc3` (the SHA-256 of those DDS bytes). The PNG remains
+the fallback on devices without BC3; older `.rgba` deliveries remain valid.
+The delivery has these exact properties:
+
+- DDS magic, DDS_HEADER and DDS_HEADER_DXT10: 148 bytes total. DXGI format is
+  BC3_UNORM (77), never SRGB; resourceDimension is TEXTURE2D (3); arraySize is
+  the JSON `images` count; width and height are `taille_case`; mipMapCount is
+  floor(log2(`taille_case`)) + 1. Alpha mode is straight (1) or unknown (0), not
+  premultiplied. Cubemaps and trailing payloads are refused.
+- Every animation frame is compressed independently as one array layer, with
+  its complete mip chain down to 1x1. Layers are layer-major in DDS. Never
+  generate mips from the whole sheet: that would blend adjacent cells. SANG
+  reorders the layers to its level-major upload layout without decoding BC3.
+- R=heat, G=smoke light, B=free and A=density remain linear UNORM data. The
+  device requests texture-compression-bc only when the adapter exposes it.
+  On other cards the game reads the original PNG + JSON route; older .rgba
+  deliveries keep their existing route.
+  A compressed call on an unsupported device fails with
+  GPU_ERR_FX_COMPRESSION (27); malformed input uses GPU_ERR_BAD_ARG (2), and
+  budget overflow uses GPU_ERR_FX_FLIPBOOK (26).
+- Preserve `nom`, `recette_sha256`, `colonnes`, `images`, `taille_case`, `canaux`, `palette`,
+  `paliers` (including `duree_s`, `largeur_m` and `eclats`), `graines`, `fondu_fin`, `miroir`
+  and every `planches` `palier`/`graine`/`couche`/`debut_s` entry. The manifest keys are
+  the original PNG filenames; keep their `sha256` unchanged. Add only the two
+  BC3 fields above. Existing games ignore them. Keep `recette_sha256` as the
+  source recipe identity and record source, delivery SHA-256 and license in
+  `assets/livraisons.json`.
+
+BC3 uses 16 bytes per 4x4 block, including padded 1x1 and 2x2 mips. For a
+256x256 cell there are 9 levels and 87,408 bytes per frame. Twelve frames use
+1,048,896 GPU bytes; their DDS file is 1,049,044 bytes including the header.
+Nine such sheets (108 frames) use 9,440,064 GPU bytes (9,441,396 file bytes),
+instead of 37,748,592 bytes for the RGBA mip chains. GPU_FMT_BC3_RGBA8 is
+format code 9 and GpuDevice.texture_compression_bc exposes the feature.
+Slot constants are `FX_FLIP_FORMAT_RGBA` (0) and `FX_FLIP_FORMAT_BC3` (1). GpuFxFlipbookInfo.format and .bytes report the actual stored format and bytes.
+
+For repacked relief sheets, R stores alpha-weighted Rec.709 luminance of the
+reference f_ image on one absolute scale shared by the animation (3-62% levels,
+gamma 1.25, alpha below 3% masked; v2 uses R = level(L)^0.8 * A_f). G stores
+local relief from an alpha-weighted blur (sigma 22), stretched per sheet with
+5th/95th percentiles inside A>0.8 and a guard for amplitude below 20/255. B is
+zero and A is unchanged. Fire reads R and, through opt-in palette relief, G;
+smoke reads G.
+
+Before BC3 compression, run `python3 tools/flipbook_extend_rg.py SOURCE OUTPUT --workers 4`. The filter is independent for every frame cell: pixels with integer A < 26
+(A < 0.1) receive R/G from the confidence-weighted mean of their eight
+neighbours. Six passes propagate outwards; confidence starts at A/255 on
+confident pixels and is multiplied by 0.85 per pass. Unreached transparent
+pixels stay unchanged, and A and B remain byte-identical. Only after this step
+may each frame and its complete mip chain be compressed independently. The
+tool writes `rg_extension` metadata and new PNG SHA-256 values; it never compresses or changes A.
+
+Palette hex strings in delivery manifests are **sRGB**. The delivery loader
+converts every channel to linear light with IEC 61966-2-1 before calling
+`gpu_fx_set_flipbook_palette`; never pass sRGB fractions directly as linear
+palette colors. R/G/A texture channels remain UNORM data and are not hardware
+sRGB-decoded. Emission is applied once in `fs_flip`/`fs_flip_lit`:
+`emissive_rgb = rgb * emissive * hdr * alpha` and
+`smoke_rgb = rgb * (1-emissive) * alpha`. Linear HDR composition is
+followed by ACES and sRGB encoding; fit palette, gamma and HDR offline with
+that same chain. The manifest `chaleur` field is the palette heat scale:
+the loader passes it to `gpu_fx_set_flipbook_palette_heat_scale` and the
+shader computes `h = sat(R * chaleur)` before the gamma curve — the same
+formula as the asset pipeline colorizer, applied once; emission is still
+applied once. The viewer reads `chaleur`, `gamma`, `coeur`, `hdr`, `relief` and
+`p3a` from the manifest. At the public palette API, heat scale 1.0,
+zero relief and zero p3_at retain the historical bit-identical path.
+
+Compressed input has no CPU alpha for crop measurement, so its visible rects
+are the conservative full cell. tight_rects and early_reject therefore remain
+correct but cannot shrink those slots. Calling gpu_fx_set_flipbook on the same
+slot restores the RGBA format and its original upload path.
+
+### FxFlipbookSprite fields
+
+position, half_size, rotation, mirror (bit0=X, bit1=Y), slot (0..15; legacy
+submission accepts 0..3), time (0..1 → real frame), palette_slot (0..15),
+hdr_intensity, opacity (0..1), depth_offset (toward camera), seed,
+posterize_steps (0=smooth), posterize_softness (0..1), exclude_light (six-way:
+index of the scene light this sprite excludes — typically its own fire light —
+or FX_FLIP_NO_EXCLUDE), thickness (0..1: 0 is the exact old flat card, 1 is the
+full camera-facing ellipsoid, intermediate values interpolate fragment depth;
+packed as flag bit 16 plus a 7-bit value in bits 17..23),
+erosion (true applies the built-in end-of-life erosion; false preserves the
+sheet density so the asset can own its fade, packed as mirror bit 2; the
+default true keeps every existing sprite word bit-identical),
+
+Packed as 16 floats (same stride as procedural sprites).
+
+### Composed effects: one order for every layer
+
+`FxFlipbookLayer` groups `sprite`, an explicit `layer` index, `additive`
+and `time_offset`. Pass all layers of an effect to
+`gpu_fx_submit_flipbook_effect` in one call; the recipe (positions, sizes,
+palettes and offsets) remains game-side. The engine sorts by camera depth from
+far to near, then by ascending `layer` at equal depth, then by submission
+sequence. This single order applies to lit and unlit sheets and to additive and
+premultiplied blends: fire can show through smoke holes and nearer smoke can
+cover fire. `time_offset` is added to `sprite.time` and clamped to 0..1.
+
+The composed API exposes 16 logical sheets (`FX_FLIPBOOK_COMPOSED_SLOTS=16`),
+enough for 12–16 loaded layers. When no composed layer is staged, the historical
+legacy path is unchanged. Do not mix `gpu_fx_submit_flipbooks` and
+`gpu_fx_submit_flipbook_effect` in the same frame: a non-empty composed batch
+draws only its own layers. Transparent sprites still do not write depth.
+
+### Cost optimizations (opt-in, composed path)
+
+`FxFlipbookOptimizations` has three flags, all false by default:
+`tight_rects`, `early_reject` and `light_culling`. Set them with
+`gpu_fx_set_flipbook_optimizations` before submitting effects. Leaving them
+false preserves the E rendering path; the legacy submission path does not use
+these options.
+
+- **tight_rects**: at load, `fx_flip_visible_rect_frame` computes each frame's
+  non-empty alpha bounds with one texel of padding. The composed vertex unions
+  only the two frames currently blended, applies mirror X/Y to the rectangles,
+  and transforms both clip position and UV. The fragment therefore keeps the
+  original full-cell coordinates, sampling, erosion and thickness depth; no
+  varying is added. `fx_flip_visible_rect` and
+  `gpu_fx_flipbook_visible_rect` expose the union of all frames for readback,
+  while `gpu_fx_flipbook_visible_rect_frame` exposes one frame.
+- **early_reject**: on the lit fragment path, fragments with eroded density
+  <= 0.003 skip the four B/C lighting-sheet fetches before being discarded.
+  With the flag off, those fetches happen before the discard as in E.
+- **light_culling**: `fx_flip_effect_light_mask` computes a conservative mask
+  of the first eight scene lights whose range intersects at least one sprite
+  bound (range + radius). Directional lights and lights without a range window
+  are always included. Spot cones and per-sprite `exclude_light` remain in the
+  shader. Set `gpu_hdr_set_lights` before effect submission; the mask is carried
+  in the composed staging and applied only by composed lit vertex entry points.
+
+The viewer modes `flipbook_cost[_lit]` (options off) and
+`flipbook_cost_fast[_lit]` (all on) measure three effects of four layers with
+paired on/off frames at 2560x1440. They print quad diameters, full and
+average-effective megapixels, `fx_ns` percentiles and marginal ms per million
+pixels.
+
+### Shader features (WGSL_FX_FLIP)
+
+- Frame blending: samples two successive frames, mixes by fractional time
+- Soft circular edge against quad border (like procedural sprites)
+- Depth test + soft fade against scenery (soft particles), ortho supported
+- Optional thickness (0..1): 0 keeps the exact flat-card path, 1 reconstructs
+  per-fragment depth on the camera-facing ellipsoid, and intermediate values
+  interpolate between them for a short soft ground contact. The fragment reads
+  the indexed sprite from storage, so no extra inter-stage variables are needed
+- Transparent flipbooks do not write depth: thickness improves scenery
+  occlusion and ground contact; composed effects order their own transparent
+  layers explicitly as described above
+- Posterization: adjustable steps and softness for stylized flat look
+- Smoke erosion: linear threshold ramp from t=0.37 ((t-0.37)*1.67) — thin areas tear first, dense smoke is patchy-torn at t=0.8 (almost gone, not totally) instead of fading uniformly
+- CPU mipmaps per frame (density-weighted box filter) + shader LOD from screen-space derivatives
+- Premultiplied output: emissive heat adds HDR, smoke masks by density
+- No per-frame allocation; texture arrays created once per slot
+
+### Tool
+
+tools/flipbook_prepare.py converts TGA/EXR sheets to R/G/A format:
+
+    python3 -I tools/flipbook_prepare.py input.tga output.rgba --cols 5 --rows 5 \
+        [--heat-from luminance|alpha|red] [--density-from luminance|alpha] \
+        [--invert-heat] [--gamma 2.2]
+
+### Six-way lighting (optional, per slot)
+
+A slot can carry two extra RGBA sheets (B and C, same grid as the base
+sheet) holding the smoke's diffuse response to 6 light directions in the
+sprite local frame (before rotation/mirror):
+
+| Sheet | Channels |
+|---|---|
+| B | R = response to light from the RIGHT, G = LEFT, B = UP, A = DOWN |
+| C | R = FRONT (toward camera), G = BACK, B/A free |
+
+Each channel is the N·L diffuse response for a white directional light from
+that direction. At render time the 6 RGB coefficients are computed ONCE PER
+SPRITE in the vertex shader from the scene lights (gpu_hdr_set_lights table,
+up to FX_FLIP_MAX_LIGHTS=8 per sprite: point/directional/spot, range window,
+spot cone), and the fragment multiplies the smoke color by
+light_rgb = ambient + Σ coeff_d × response_d. The emissive fire is NOT
+modulated (self-lit). exclude_light lets an effect exclude its own light.
+
+Implementation notes and limits:
+- Second bind group per slot; pipeline variants only exist for slots with
+  lighting sheets — slots without them keep the exact old path (bit-identical,
+  proven by capture MD5).
+- Lighting sheets have a single mip level (textureSampleLevel clamps to
+  level 0): no mips for lighting v1. Their resolution may be smaller than the
+  base sheet; composed slots 4..15 require matching frame counts.
+- Legacy blend order remains unlit sprites first, then lit sprites per slot.
+  Composed effects instead use the single far-to-near/layer/sequence order
+  above, regardless of lighting or blend mode.
+- Memory: base chain + 2 × frames×cell×cell×4 per lit slot, all inside the
+  shared 64 MiB budget (refused with GPU_ERR_FX_FLIPBOOK when exceeded).
+  Example: a 2000² sheet, 5×5 cells (cell=400), 25 frames ≈ 21.3 MiB base
+  + 32 MiB lighting ≈ 53.3 MiB for one lit slot.
+- CPU mirrors: fx_flip_light_coeffs (6×RGB coefficients),
+  fx_flip_light_rgb (coefficients × responses + ambient).
+
+### Pure maths (CPU mirrors of WGSL, unit-tested)
+
+fx_flip_frame_pair, fx_flip_posterize, fx_flip_palette_color, fx_flip_erosion,
+fx_flip_mip_levels, fx_flip_chain_bytes, fx_flip_mip_down, fx_flip_mip_chain,
+fx_flip_lod, fx_flip_light_coeffs, fx_flip_light_rgb, fx_flip_sphere_local
+(square-sprite CPU mirror of the ellipsoid depth used by thickness),
+fx_flip_visible_rect, fx_flip_visible_rect_frame (per-frame alpha bounds and
+union), fx_flip_effect_light_mask (conservative eight-light effect mask).
+
+fx_flip_palette_color takes (pal, curve: math.Vec4, heat, smoke_light, density),
+with curve = (heat_gamma, core_start, relief, p3_at). Relief zero and p3_at
+zero preserve the historical output bit-for-bit; positive p3_at moves the p3
+endpoint, and positive relief modulates fire from G before the fire/smoke
+blend. The WGSL lit and unlit paths use the same order and constants.
+
+### Constants
+
+FX_FLIPBOOK_SLOTS=4 (legacy), FX_FLIPBOOK_COMPOSED_SLOTS=16,
+FX_FLIPBOOK_MAX_SIZE=2048, FX_FLIPBOOK_MAX_FRAMES=64,
+FX_FLIPBOOK_PALETTES=16, FX_FLIPBOOK_MAX_SPRITES=4096,
+FX_FLIPBOOK_MAX_BYTES=67108864 (64 MiB), FX_FLIP_MAX_LIGHTS=8,
+FX_FLIP_NO_EXCLUDE=0xFFFFFFFF, GPU_ERR_FX_FLIPBOOK=26.

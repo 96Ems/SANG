@@ -1,0 +1,265 @@
+namespace sang.host_tests
+
+// gpu_prewarm promises every pipeline a frame would create on first use.
+// These tests prove the conditional parts: the flipbook pipelines fire only
+// when a flipbook is loaded or attached, the alpha (MASK) pipelines only for
+// the combinations the current scene flags let a frame use, and after a
+// prewarm with both loaded, frames that use them (with and without shadows)
+// create no pipeline. On the code before this change the first test fails:
+// the prewarm creates nothing conditional and the frames create the
+// pipelines themselves.
+
+priv fn pw_vertex(x: f32, y: f32, mat: u32) -> sang.core.render_api.GpuSkinVertex {
+    sang.core.render_api.GpuSkinVertex {
+        position: math.Vec3.new(x, y, 0.0f32),
+        pad0: 0.0f32,
+        normal: math.Vec3.Z,
+        pad1: 0.0f32,
+        uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+        joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        mat_pad: sang.core.render_api.GpuU32x4 { x: mat, y: 0u32, z: 0u32, w: 0u32 },
+    }
+}
+
+priv fn pw_material(mask: bool, double: bool) -> sang.assets.gltf.GlbMaterial {
+    sang.assets.gltf.GlbMaterial {
+        name: if mask { "mask" } else { "opaque" },
+        base_color: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.8f32,
+        double_sided: double,
+        alpha_mode: if mask { .Mask } else { .Opaque },
+        alpha_cutoff: 0.5f32,
+    }
+}
+
+// Two triangles, one per material: single-sided then double-sided, both
+// MASK when mask is true (so both alpha cull sides exist), both opaque
+// otherwise (the control model).
+priv fn pw_model_data(mask: bool) -> sang.render.GpuModelData {
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [
+        sang.render.gpu_model_material_from_glb(pw_material(mask, false)),
+        sang.render.gpu_model_material_from_glb(pw_material(mask, true)),
+    ]
+    sang.render.GpuModelData {
+        vertices: [
+            pw_vertex(-1.0f32, -1.0f32, 0u32), pw_vertex(1.0f32, -1.0f32, 0u32), pw_vertex(0.0f32, 1.0f32, 0u32),
+            pw_vertex(-1.0f32, -1.0f32, 1u32), pw_vertex(1.0f32, -1.0f32, 1u32), pw_vertex(0.0f32, 1.0f32, 1u32),
+        ],
+        indices: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32],
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 2u64,
+        mat_gltf_textures: [1u64, 1u64],
+    }
+}
+
+// Raw 2x2 RGBA chain (left column transparent, right opaque), no PNG.
+priv fn pw_texture() -> u64 needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let pixels: Vec<u8> = [
+        255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 128u8,
+    ]
+    let a = sang.core.render_api.GpuHost.array_new()
+    assert a != 0u32
+    assert sang.core.render_api.GpuHost.set_u8(a, 1u64, pixels.view_of()) != 0u64
+    sang.render.gpu_texture_register_staged(sang.render.GpuStagedTexture {
+        width: 2u64,
+        height: 2u64,
+        levels: 2u64,
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        sampler: sang.assets.gltf.glb_sampler_default(),
+        a_pixels: a,
+        normal: 0u32,
+    })
+}
+
+priv fn pw_sprite() -> sang.render.FxFlipbookSprite {
+    sang.render.FxFlipbookSprite {
+        position: math.Vec3.new(0.0f32, 0.0f32, 0.5f32),
+        half_size: math.Vec2.new(1.0f32, 1.0f32),
+        rotation: 0.0f32,
+        mirror: 0u32,
+        slot: 0u32,
+        time: 0.5f32,
+        palette_slot: 0u32,
+        hdr_intensity: 1.0f32,
+        opacity: 1.0f32,
+        depth_offset: 0.0f32,
+        seed: 0.0f32,
+        posterize_steps: 0.0f32,
+        posterize_softness: 0.0f32,
+        exclude_light: 0xFFFFFFFFu32,
+        thickness: 0.0f32,
+        erosion: true,
+    }
+}
+
+// Stages and renders one frame: the model instance plus, when flip, one
+// flipbook sprite. Returns the capture.
+priv fn pw_frame(vp: math.Mat4, inv: math.Mat4, eye: math.Vec3, near: f32, far: f32, model: u64, lights: [sang.core.render_api.GpuLight], flip: bool, w: u64, h: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    sang.render.gpu_hdr_set_clip_planes(near, far)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    assert sang.render.gpu_submit_static_instance(model, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    if flip {
+        assert sang.render.gpu_fx_submit_flipbooks([pw_sprite()], false)
+    }
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    if cap is .None {
+        let msg = "pw_frame capture refused error="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+    }
+    assert cap is .Some
+    cap ?? Vec.filled(1u64, 0u8)
+}
+
+// Opens the device: attach, reset and render the first frame (the prewarm
+// contract requires an initialized device). The caller closes and detaches.
+priv fn pw_boot(mut sh: ui.Window, no_text: [u8]) needs { ui.WindowHost, sang.core.render_api.GpuHost, std.test.Asserts } {
+    assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+    sang.render.gpu_reset()
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let _ = ui.Window.flush(mut sh, no_text, ui.engine.FrameKind.Paint {}, true)
+    assert sang.render.gpu_frame_stats().frames_rendered >= 1u64
+}
+
+test "gpu prewarm: flipbook and MASK alpha pipelines exist before the frames that use them" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 64u64
+        let h = 64u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-prewarm-complete", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        pw_boot(mut sh, no_text.view_of())
+        defer sang.scene.render.gpu_detach()
+        // Classic prewarm with nothing loaded: the baseline every game pays.
+        let base0 = sang.render.gpu_pipelines_created()
+        let _ = sang.render.gpu_prewarm()
+        let classic = sang.render.gpu_pipelines_created() - base0
+        // Load a textured MASK model (both cull sides) and a flipbook.
+        let tex = pw_texture()
+        assert tex != 0u64
+        defer sang.render.gpu_free_texture(tex)
+        sang.render.gpu_set_textures_enabled(true)
+        let md = pw_model_data(true)
+        let model = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move md, [tex])?)
+        assert model != 0u64
+        defer sang.render.gpu_free_model(model)
+        let rgba: Vec<u8> = Vec.filled(64u64, 255u8)
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, rgba.view_of())
+        // Scene flags: hdr and shadows with a directional caster.
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 1.0f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32)]
+        sang.render.gpu_shadow_set_enabled(true)
+        sang.render.gpu_shadow_set_caster(0u64)
+        sang.render.gpu_shadow_set_size(256u64)
+        sang.render.gpu_shadow_set_params(0.002f32, 0.02f32, 0.1f32, 20.0f32)
+        sang.render.gpu_shadow_set_light_vp(sang.render.gpu_shadow_light_vp(math.Vec3.ZERO, math.Vec3.new(0.0f32, 0.0f32, 1.0f32), 10.0f32, 3.0f32, 0.1f32, 20.0f32))
+        // Second prewarm, after loading and with the flags set: the
+        // conditional parts must fire now (the call order matters).
+        let base1 = sang.render.gpu_pipelines_created()
+        let _ = sang.render.gpu_prewarm()
+        let extra = sang.render.gpu_pipelines_created() - base1
+        let msg0 = "prewarm-complete classic="
+        std.text.push_u64(mut msg0, classic)
+        msg0.push(" extra=")
+        std.text.push_u64(mut msg0, extra)
+        std.sys.Stdio.eprintln(msg0)
+        assert classic > 0u64
+        assert extra > 0u64
+        assert sang.render.gpu_last_error() == 0u64
+        // Frames using both, with and without shadows: no new pipeline.
+        let cam = sang.render.ortho_camera(math.Vec3.new(0.0f32, 0.0f32, 10.0f32), math.Vec3.ZERO, math.Vec3.Y, 3.0f32, 0.1f32, 100.0f32)
+        let vp = sang.render.ortho_view_projection(cam, w.to_f32(), h.to_f32())
+        let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        let d0 = sang.render.gpu_pipelines_created()
+        let img1 = pw_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), true, w, h)
+        let created1 = sang.render.gpu_pipelines_created() - d0
+        let msg1 = "prewarm-complete frame-shadows-on dpipe="
+        std.text.push_u64(mut msg1, created1)
+        std.sys.Stdio.eprintln(msg1)
+        assert img1.len() == w * h * 4u64
+        assert created1 == 0u64
+        sang.render.gpu_shadow_set_enabled(false)
+        let d1 = sang.render.gpu_pipelines_created()
+        let img2 = pw_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), true, w, h)
+        let created2 = sang.render.gpu_pipelines_created() - d1
+        let msg2 = "prewarm-complete frame-shadows-off dpipe="
+        std.text.push_u64(mut msg2, created2)
+        std.sys.Stdio.eprintln(msg2)
+        assert img2.len() == w * h * 4u64
+        assert created2 == 0u64
+        sang.render.gpu_shadow_set_enabled(true)
+        let d2 = sang.render.gpu_pipelines_created()
+        let img3 = pw_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), false, w, h)
+        assert img3.len() == w * h * 4u64
+        assert sang.render.gpu_pipelines_created() == d2
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+test "gpu prewarm: no flipbook and no MASK model adds no pipeline" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 64u64
+        let h = 64u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-prewarm-empty", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        pw_boot(mut sh, no_text.view_of())
+        defer sang.scene.render.gpu_detach()
+        // Nothing loaded: only the classic parts create pipelines.
+        let base0 = sang.render.gpu_pipelines_created()
+        let _ = sang.render.gpu_prewarm()
+        let plain = sang.render.gpu_pipelines_created() - base0
+        // An opaque model changes nothing: the conditional parts stay silent.
+        let opaque = sang.render.gpu_upload_static_model(pw_model_data(false))
+        assert opaque != 0u64
+        defer sang.render.gpu_free_model(opaque)
+        let base1 = sang.render.gpu_pipelines_created()
+        let _ = sang.render.gpu_prewarm()
+        let opaque_extra = sang.render.gpu_pipelines_created() - base1
+        // Loading a flipbook fires the flipbook part.
+        let rgba: Vec<u8> = Vec.filled(64u64, 255u8)
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, rgba.view_of())
+        let base2 = sang.render.gpu_pipelines_created()
+        let _ = sang.render.gpu_prewarm()
+        let flip = sang.render.gpu_pipelines_created() - base2
+        // Loading a MASK model fires the alpha part too (forward kind here:
+        // hdr is off and the scene is not textured).
+        let mask = sang.render.gpu_upload_static_model(pw_model_data(true))
+        assert mask != 0u64
+        defer sang.render.gpu_free_model(mask)
+        let base3 = sang.render.gpu_pipelines_created()
+        let _ = sang.render.gpu_prewarm()
+        let alpha = sang.render.gpu_pipelines_created() - base3
+        let msg = "prewarm-empty plain="
+        std.text.push_u64(mut msg, plain)
+        msg.push(" opaque=")
+        std.text.push_u64(mut msg, opaque_extra)
+        msg.push(" flip=")
+        std.text.push_u64(mut msg, flip)
+        msg.push(" alpha=")
+        std.text.push_u64(mut msg, alpha)
+        std.sys.Stdio.eprintln(msg)
+        assert plain > 0u64
+        assert opaque_extra == 0u64
+        assert flip == 8u64
+        assert alpha == 2u64
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}

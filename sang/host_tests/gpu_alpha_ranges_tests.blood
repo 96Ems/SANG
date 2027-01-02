@@ -1,0 +1,370 @@
+namespace sang.host_tests
+
+// Proofs for the per-slot alpha (MASK) index ranges of gpu_state.blood.
+// gpu_put_alpha_ranges used to size the ranges array to (slot + 1) * 2 and
+// replace it, so materializing a model in a lower slot than an already
+// materialized one truncated the ranges of every higher slot. Those slots
+// then read [0, 0] — "everything is MASK" — and their OPAQUE triangles were
+// drawn with alpha pipelines: extra pipelines (the Directive prewarm test
+// counted 52 instead of 50) and a discard that defeats early-Z.
+// The view (x, y in [-1.5, 1.5], ortho half_height 1.5) is tiled by a grid
+// of cells. Each model owns one cell, split into triangle A (lower-left
+// half, material 0) and triangle B (upper-right half, material 1). A samples
+// a TRANSPARENT texel (uv 0.25) and B an OPAQUE one (uv 0.75) unless a test
+// says otherwise. Correct ranges draw A with the opaque pipeline (no discard
+// despite alpha 0) and B with the alpha pipeline (alpha 255, no discard):
+// zero black pixels (the clear color is black) and only the alpha pipelines
+// the MASK halves really need. Truncated ranges draw A with the alpha
+// pipeline: it discards, its cell half turns black, and extra alpha
+// pipelines are created. Materialization order is forced with
+// gpu_model_materialize. Reuses the pw_* helpers of gpu_prewarm_tests.blood
+// (same package).
+
+priv fn ar_material(mask: bool, double: bool) -> sang.assets.gltf.GlbMaterial {
+    sang.assets.gltf.GlbMaterial {
+        name: if mask { "mask" } else { "opaque" },
+        base_color: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.8f32,
+        double_sided: double,
+        alpha_mode: if mask { .Mask } else { .Opaque },
+        alpha_cutoff: 0.5f32,
+    }
+}
+
+// One cell of a cols x rows grid tiling the view: triangle A covers the
+// lower-left half of the cell, triangle B the upper-right half.
+priv fn ar_model(cell: u64, cols: u64, rows: u64, mask0: bool, double0: bool, mask1: bool, double1: bool, uv0: f32, uv1: f32) -> sang.render.GpuModelData {
+    let cw = 3.0f32 / cols.to_f32()
+    let ch = 3.0f32 / rows.to_f32()
+    let x0 = -1.5f32 + (cell % cols).to_f32() * cw
+    let y0 = -1.5f32 + (cell / cols).to_f32() * ch
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [
+        sang.render.gpu_model_material_from_glb(ar_material(mask0, double0)),
+        sang.render.gpu_model_material_from_glb(ar_material(mask1, double1)),
+    ]
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(6u64),
+        indices: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32],
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 2u64,
+        mat_gltf_textures: [1u64, 1u64],
+    }
+    let pos: Vec<math.Vec3> = [
+        math.Vec3.new(x0, y0, 0.0f32), math.Vec3.new(x0 + cw, y0, 0.0f32), math.Vec3.new(x0, y0 + ch, 0.0f32),
+        math.Vec3.new(x0 + cw, y0, 0.05f32), math.Vec3.new(x0 + cw, y0 + ch, 0.05f32), math.Vec3.new(x0, y0 + ch, 0.05f32),
+    ]
+    let uvs: Vec<math.Vec2> = [
+        math.Vec2.new(uv0, uv0), math.Vec2.new(uv0, uv0), math.Vec2.new(uv0, uv0),
+        math.Vec2.new(uv1, uv1), math.Vec2.new(uv1, uv1), math.Vec2.new(uv1, uv1),
+    ]
+    let mats: Vec<u32> = [0u32, 0u32, 0u32, 1u32, 1u32, 1u32]
+    for i in 0..6u64 {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: pos[i],
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: uvs[i],
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: mats[i], y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
+// Boots the device, enables hdr + textures + one directional light and warms
+// the classic pipelines with an empty frame (no model, so no alpha pipeline).
+priv fn ar_begin(mut sh: ui.Window, no_text: [u8], w: u64, h: u64) needs { ui.WindowHost, sang.core.render_api.GpuHost, std.test.Asserts } {
+    pw_boot(mut sh, no_text)
+    sang.render.gpu_set_textures_enabled(true)
+    sang.render.gpu_hdr_set_enabled(true)
+    sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 1.0f32)
+    sang.render.gpu_hdr_set_exposure(1.0f32)
+    sang.render.gpu_begin_frame()
+    let _ = sang.render.gpu_offscreen_capture(w, h)
+    assert sang.render.gpu_last_error() == 0u64
+}
+
+priv fn ar_lights() -> Vec<sang.core.render_api.GpuLight> {
+    [sang.render.gpu_light_directional(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32)]
+}
+
+// One draw frame: every listed model submitted, then an offscreen capture.
+priv fn ar_draw(vp: math.Mat4, inv: math.Mat4, eye: math.Vec3, models: [u64], lights: [sang.core.render_api.GpuLight], w: u64, h: u64, copies: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } {
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let pose = sang.render.model_matrix(sang.render.ModelTransform {})
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    sang.render.gpu_hdr_set_clip_planes(0.1f32, 100.0f32)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    for m in models {
+        for c in 0..copies {
+            assert sang.render.gpu_submit_static_instance(m, pose, white)
+        }
+    }
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    if cap is .None {
+        let msg = "ar_draw capture refused error="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+    }
+    assert cap is .Some
+    cap ?? Vec.filled(1u64, 0u8)
+}
+
+priv fn ar_black(img: [u8]) -> u64 {
+    let n = 0u64
+    for i in 0..img.len() / 4u64 {
+        if img[i * 4u64] == 0u8 && img[i * 4u64 + 1u64] == 0u8 && img[i * 4u64 + 2u64] == 0u8 { n += 1u64 }
+    }
+    n
+}
+
+// Enables GPU timestamps when the device supports them; returns false when
+// unsupported (the measurement is then skipped, never asserted).
+priv fn ar_timing_begin() -> bool needs { sang.core.render_api.GpuHost, std.sys.Stdio, std.test.Asserts } {
+    let info = sang.render.gpu_timing_info()
+    if info.supported == 0u64 {
+        std.sys.Stdio.eprintln("ar timing: unsupported on this device")
+        return false
+    }
+    sang.render.gpu_timing_set_enabled(true)
+    assert sang.render.gpu_last_error() == 0u64
+    true
+}
+
+priv fn ar_camera(w: u64, h: u64) -> (math.Mat4, math.Mat4, math.Vec3) {
+    let cam = sang.render.ortho_camera(math.Vec3.new(0.0f32, 0.0f32, 10.0f32), math.Vec3.ZERO, math.Vec3.Y, 1.5f32, 0.1f32, 100.0f32)
+    let vp = sang.render.ortho_view_projection(cam, w.to_f32(), h.to_f32())
+    let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+    (vp, inv, cam.eye)
+}
+
+// Uploads count models on a cols x rows grid, bound to the texture.
+priv fn ar_upload(tex: u64, count: u64, cols: u64, rows: u64, mask0: bool, double0: bool, mask1: bool, double1: bool, uv0: f32, uv1: f32) -> Vec<u64> needs { sang.core.render_api.GpuHost, std.test.Asserts } fails { sang.assets.gltf.GlbError } {
+    let models: Vec<u64> = Vec.with_capacity<u64>(count)
+    for cell in 0..count {
+        let md = ar_model(cell, cols, rows, mask0, double0, mask1, double1, uv0, uv1)
+        let id = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move md, [tex])?)
+        assert id != 0u64
+        models.push(id)
+    }
+    assert sang.render.gpu_draw_stats().models == count
+    models
+}
+
+test "gpu alpha ranges: out-of-order materialization creates no extra alpha pipeline" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 128u64
+        let h = 128u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "ar-out-of-order", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        ar_begin(mut sh, no_text.view_of(), w, h)
+        defer sang.scene.render.gpu_detach()
+        let tex = pw_texture()
+        assert tex != 0u64
+        // Six mixed models (opaque A + MASK B) on a 3x2 grid.
+        let models = ar_upload(tex, 6u64, 3u64, 2u64, false, false, true, true, 0.25f32, 0.75f32)?
+        let (vp, inv, eye) = ar_camera(w, h)
+        let lights = ar_lights()
+        // Materialize out of order: 4, 1, 5, 0, 3, 2. The old put truncated
+        // the ranges of every higher slot on each lower-slot materialization.
+        let order: [u64; 6] = [4u64, 1u64, 5u64, 0u64, 3u64, 2u64]
+        for ix in order {
+            assert sang.render.gpu_model_materialize(models[ix])
+        }
+        let p0 = sang.render.gpu_pipelines_created()
+        let d0 = sang.render.gpu_draw_stats().draws
+        let img = ar_draw(vp, inv, eye, models.view_of(), lights.view_of(), w, h, 1u64)
+        let created = sang.render.gpu_pipelines_created() - p0
+        let draws = sang.render.gpu_draw_stats().draws - d0
+        let black = ar_black(img.view_of())
+        let msg = "ar out-of-order alpha_pipelines=+"
+        std.text.push_u64(mut msg, created)
+        msg.push(" draws=+")
+        std.text.push_u64(mut msg, draws)
+        msg.push(" black=")
+        std.text.push_u64(mut msg, black)
+        std.sys.Stdio.eprintln(msg)
+        assert img.len() == w * h * 4u64
+        // Only the MASK half's double side may create a pipeline; the opaque
+        // halves must not, whatever the materialization order.
+        assert created == 1u64
+        assert black == 0u64
+        for m in models { let _ = sang.render.gpu_free_model(m) }
+        let _ = sang.render.gpu_free_texture(tex)
+    }
+}
+
+test "gpu alpha ranges: a freed low slot reused keeps the higher slots exact" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 128u64
+        let h = 128u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "ar-reuse", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        ar_begin(mut sh, no_text.view_of(), w, h)
+        defer sang.scene.render.gpu_detach()
+        let tex = pw_texture()
+        assert tex != 0u64
+        let models = ar_upload(tex, 6u64, 3u64, 2u64, false, false, true, true, 0.25f32, 0.75f32)?
+        let (vp, inv, eye) = ar_camera(w, h)
+        let lights = ar_lights()
+        // Materialize in order and draw once: warms the MASK side pipeline.
+        for m in models.view_of() {
+            assert sang.render.gpu_model_materialize(m)
+        }
+        let warm = ar_draw(vp, inv, eye, models.view_of(), lights.view_of(), w, h, 1u64)
+        assert ar_black(warm.view_of()) == 0u64
+        // Free the LOW slot 1 and reuse it: materializing the replacement used
+        // to truncate the ranges of every higher slot.
+        assert sang.render.gpu_free_model(models[1u64])
+        let md = ar_model(1u64, 3u64, 2u64, false, false, true, true, 0.25f32, 0.75f32)
+        let replacement = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move md, [tex])?)
+        assert replacement != 0u64
+        assert sang.render.gpu_draw_stats().models == 6u64
+        assert sang.render.gpu_model_materialize(replacement)
+        let all: Vec<u64> = [models[0u64], replacement, models[2u64], models[3u64], models[4u64], models[5u64]]
+        let p0 = sang.render.gpu_pipelines_created()
+        let img = ar_draw(vp, inv, eye, all.view_of(), lights.view_of(), w, h, 1u64)
+        let created = sang.render.gpu_pipelines_created() - p0
+        let black = ar_black(img.view_of())
+        let msg = "ar reuse alpha_pipelines=+"
+        std.text.push_u64(mut msg, created)
+        msg.push(" black=")
+        std.text.push_u64(mut msg, black)
+        std.sys.Stdio.eprintln(msg)
+        assert created == 0u64
+        assert black == 0u64
+        assert sang.render.gpu_last_error() == 0u64
+        for m in all { let _ = sang.render.gpu_free_model(m) }
+        let _ = sang.render.gpu_free_texture(tex)
+    }
+}
+
+test "gpu alpha ranges: an opaque replacement at a MASK slot keeps no old range" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 128u64
+        let h = 128u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "ar-replace", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        ar_begin(mut sh, no_text.view_of(), w, h)
+        defer sang.scene.render.gpu_detach()
+        let tex = pw_texture()
+        assert tex != 0u64
+        let (vp, inv, eye) = ar_camera(w, h)
+        let lights = ar_lights()
+        // Phase 1: six full-MASK models, all SINGLE-SIDED, so the warm draw
+        // creates only the cull side 0 alpha pipeline (asserted below).
+        let masks = ar_upload(tex, 6u64, 3u64, 2u64, true, false, true, false, 0.75f32, 0.75f32)?
+        for m in masks.view_of() {
+            assert sang.render.gpu_model_materialize(m)
+        }
+        let p1 = sang.render.gpu_pipelines_created()
+        let warm = ar_draw(vp, inv, eye, masks.view_of(), lights.view_of(), w, h, 1u64)
+        assert ar_black(warm.view_of()) == 0u64
+        assert sang.render.gpu_pipelines_created() - p1 == 1u64
+        for m in masks { assert sang.render.gpu_free_model(m) }
+        // Phase 2: opaque replacements whose triangle B is DOUBLE-SIDED,
+        // materialized in REVERSE order. Correct ranges need no alpha
+        // pipeline at all; a kept or truncated MASK range (0, 0) would need
+        // cull side 1, which phase 1 never created — so any staleness or
+        // truncation shows up as one extra pipeline.
+        let reps = ar_upload(tex, 6u64, 3u64, 2u64, false, false, false, true, 0.25f32, 0.25f32)?
+        for i in 0..6u64 {
+            assert sang.render.gpu_model_materialize(reps[5u64 - i])
+        }
+        let p0 = sang.render.gpu_pipelines_created()
+        let img = ar_draw(vp, inv, eye, reps.view_of(), lights.view_of(), w, h, 1u64)
+        let created = sang.render.gpu_pipelines_created() - p0
+        let black = ar_black(img.view_of())
+        let msg = "ar replace alpha_pipelines=+"
+        std.text.push_u64(mut msg, created)
+        msg.push(" black=")
+        std.text.push_u64(mut msg, black)
+        std.sys.Stdio.eprintln(msg)
+        assert created == 0u64
+        assert black == 0u64
+        assert sang.render.gpu_last_error() == 0u64
+        for m in reps { let _ = sang.render.gpu_free_model(m) }
+        let _ = sang.render.gpu_free_texture(tex)
+    }
+}
+
+test "gpu alpha ranges: opaque models materialized out of order cost no alpha pipeline" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 256u64
+        let h = 256u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "ar-measure", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        ar_begin(mut sh, no_text.view_of(), w, h)
+        defer sang.scene.render.gpu_detach()
+        let timing = ar_timing_begin()
+        let tex = pw_texture()
+        assert tex != 0u64
+        // Sixty pure-opaque models on a 10x6 grid, both triangles sampling
+        // the TRANSPARENT texel: drawn as MASK they would all discard.
+        let models = ar_upload(tex, 60u64, 10u64, 6u64, false, false, false, true, 0.25f32, 0.25f32)?
+        let (vp, inv, eye) = ar_camera(w, h)
+        let lights = ar_lights()
+        // Materialize in reverse order: the old put left only slot 0 exact
+        // and truncated the ranges of the 59 higher slots.
+        for i in 0..60u64 {
+            assert sang.render.gpu_model_materialize(models[59u64 - i])
+        }
+        let p0 = sang.render.gpu_pipelines_created()
+        let d0 = sang.render.gpu_draw_stats().draws
+        let img = ar_draw(vp, inv, eye, models.view_of(), lights.view_of(), w, h, 2u64)
+        let created = sang.render.gpu_pipelines_created() - p0
+        let draws = sang.render.gpu_draw_stats().draws - d0
+        let black = ar_black(img.view_of())
+        // Thirty timed frames for a stable G-buffer average.
+        let gsum = 0.0f32
+        let tsum = 0.0f32
+        let tn = 0u64
+        if timing {
+            for f in 0..30u64 {
+                let _ = ar_draw(vp, inv, eye, models.view_of(), lights.view_of(), w, h, 2u64)
+                if sang.render.gpu_timing_read() {
+                    let ns = sang.render.gpu_timing_pass_ns()
+                    gsum += ns.gbuffer_ns
+                    tsum += ns.total_ns
+                    tn += 1u64
+                }
+            }
+        }
+        let msg = "ar measure alpha_pipelines=+"
+        std.text.push_u64(mut msg, created)
+        msg.push(" draws=+")
+        std.text.push_u64(mut msg, draws)
+        msg.push(" black=")
+        std.text.push_u64(mut msg, black)
+        msg.push(" timed_frames=")
+        std.text.push_u64(mut msg, tn)
+        if tn > 0u64 {
+            msg.push(" gbuffer_avg_ns=")
+            std.text.push_f32(mut msg, gsum / tn.to_f32(), 1u8)
+            msg.push(" total_avg_ns=")
+            std.text.push_f32(mut msg, tsum / tn.to_f32(), 1u8)
+        }
+        std.sys.Stdio.eprintln(msg)
+        assert created == 0u64
+        assert black == 0u64
+        for m in models { let _ = sang.render.gpu_free_model(m) }
+        let _ = sang.render.gpu_free_texture(tex)
+    }
+}

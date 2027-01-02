@@ -27,7 +27,7 @@ dependencies, capabilities and test counts.
 | `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, prefix exploration, traversal bot |
 | `sang.game` | [game.md](game.md) | Persistent ids never reissued, bounded ordered event queue with signaled overflow, zone triggers (enter/exit/once/tick delay), ordered objectives with data rules, entity prefabs with variants; component fingerprints fold into replay_run |
 | `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
-| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
+| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow, normal antialiasing, flipbook sprites, BC3 delivery and R/G preparation |
 | `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
 | `sang.render` | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR lighting, tonemapping and the windowed HDR loop |
 | `sang.render` | [gpu-shadows.md](gpu-shadows.md) | Directional shadow map, PCF, PCSS soft shadows and GPU timestamp queries |
@@ -40,7 +40,8 @@ dependencies, capabilities and test counts.
 | `sang.film` | [film.md](film.md) | Generic filming and demo capture: capture plan, 5-digit frame numbering, `film.json` manifest, offline 48 kHz stereo `audio.wav`, game-agnostic FilmSession |
 | `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform, normal-aware surface lighting and glTF PBR maps (metallicRoughness, occlusion, emissive) |
 | `sang_physics` | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping and contact events |
-| `sang.collision`, `sang.anim.ik`, `sang.physics.visual` | [physics.md](physics.md) | Unified static geometry world, 3D queries, limb IK and body/weapon contact, visual debris and corpses |
+| `sang.collision`, `sang.anim.ik`, `sang.physics.visual` | [physics.md](physics.md) | Unified static geometry world, 3D queries, limb IK, phase-driven support-foot lock (foot_lock_*) and body/weapon contact, visual debris and corpses |
+| `sang.anim.graph` | [anim-graph.md](anim-graph.md) | Runtime animation graph: clip nodes, timed transitions with fade weight, walk-phase foot synchronization during a fade, pose evaluation through sang.assets.gltf and per-field state fingerprint |
 | `sang_physics.queries` | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World` with layer/mask/sensor filters |
 | all packages | [reference.md](reference.md) | Complete public item list generated from source (one line per public function, type and constant) |
 | `sang.core.resources`, `sang.render` (synchronous loader) | [../resources.md](../resources.md) | Asynchronous model/texture loading with one kept worker, chunked send budget, states, errors, statistics and synchronous mode |
@@ -90,6 +91,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 | `corpse_proof` | `examples/corpse_proof/` | Death slide, wall alignment, ground height and tilt |
 | `proofs` | `examples/proofs/` | Bot crossing, deterministic replay fingerprints, crash replay minimization |
 | `move_probe` | `examples/move_probe/` | Capsule movement controller course and proof chain |
+| `loco_proof` | `examples/loco_proof/` | Real-chain locomotion captures on cyborg-rig.glb: graph -> pose -> phase-driven foot lock + weighted arm IK -> palette -> software render, with per-frame witnesses |
 | `tasks_probe` | `examples/tasks_probe/` | Deterministic parallel tasks scaling and parity |
 | `grid_sort` | `examples/grid_sort/` | Dense grid counting sort proof and parity against a naive reference |
 

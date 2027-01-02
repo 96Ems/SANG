@@ -214,7 +214,10 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.anim.ik` (`sang/anim/ik/`, `caps: []`, deps `sang.collision`,
   `sang.assets.gltf` and `math`): `sang/anim/ik/body_contact.blood`,
   `sang/anim/ik/weapon_contact.blood` and `sang/anim/ik/rig_points.blood` visual IK and mesh contact
-  helpers (23 tests).
+  helpers (28 tests + 1 bench; limb_blend_tests.blood weighted solve, ik_bench_tests.blood IK cost).
+- `sang.anim.graph` (`sang/anim/graph/`, `caps: []`, deps `sang.assets.gltf`
+  and `math`): runtime animation graph — clip nodes, timed transitions and
+  walk-phase foot synchronization during a fade (7 tests + 1 bench).
 - `sang.physics.visual` (`sang/physics/visual/`, `caps: []`, deps
   `sang.collision`, `sang.anim.ik`, `sang.assets.gltf` and `math`): visual box
   debris and corpse death slide, still separate from `sang_physics` (16 tests).
@@ -307,9 +310,12 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
-have no contact handler — the step fails with an explicit `UnsupportedPair`
-error instead of tunneling silently. The `ccd` clamp covers convex parts;
+Current limits: hinge and ball joints (no slider, weld, distance or ragdoll).
+Convex shapes against triangle meshes have a sample-point contact handler
+(`convex_mesh.blood`, candidates accelerated by a static per-mesh BVH): a pair
+with no sample within the margin gives an empty manifold (a large box
+straddling a thin wall can be missed), and the reported depth is the deepest
+sample penetration, not the true shape depth. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
 
 ### Movement controller
@@ -972,6 +978,29 @@ Known limits:
   offsets, so `world_district` refuses with an empty district instead of degenerate boxes
   (first zero-width prop box measured at |dx| = 233017).
 - **Windows without DXC**: `gpu_attach` is refused (`GPU_ERR_NO_DXC`) when `dxcompiler.dll`/`dxil.dll` are not loadable; without them D3D12 falls back to FXC and renders incomplete frames while reporting success, so the refusal is explicit (`sang scene render` exits non-zero). Get the DXC redist from https://github.com/microsoft/DirectXShaderCompiler/releases and put `dxcompiler.dll` and `dxil.dll` next to the executable or on `PATH`.
+- Flipbook depth thickness (FxFlipbookSprite.thickness, 0..1) interpolates
+  between the exact flat card (0) and a camera-facing ellipsoid impostor (1),
+  with soft-particle fade. Transparent flipbooks do not write depth. Use
+  gpu_fx_submit_flipbook_effect for one far-to-near order across all layers;
+  do not mix legacy and composed submission in the same frame.
+- Flipbook cost options (FxFlipbookOptimizations) are opt-in and composed-only:
+  per-frame tight rectangles, early lighting-fetch rejection and an eight-light
+  effect mask. All default to false; see docs/api/gpu-effects.md for the measured
+  cost and the remaining budget limits.
+- BC3 flipbooks use standard DDS DX10 arrays and require the conditional
+  texture-compression-bc device feature. Compressed slots use conservative
+  full-cell visible rectangles; the existing RGBA path is unchanged. Original
+  PNG sheets, or legacy RGBA deliveries, remain the fallback. See
+  docs/api/gpu-effects.md for the delivery layout and real
+  padded byte budget.
+- Repacked relief sheets store alpha-weighted reference luminance in R,
+  local relief in G and the original density in A. Palette manifest hex
+  colors are sRGB and are converted to linear before lighting; emission is
+  applied once, followed by ACES. Before BC3, tools/flipbook_extend_rg.py
+  extends R/G into integer A<26 pixels independently per frame cell,
+  preserving A and B. The viewer reads `chaleur`/`gamma`/`coeur`/`hdr`/`relief`/`p3a` from
+  the manifest (`chaleur` becomes the palette heat scale, h = sat(R * `chaleur`));
+  default API values remain bit-identical. See docs/api/gpu-effects.md.
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its
@@ -998,8 +1027,9 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
-  collide against triangle meshes (explicit `UnsupportedPair` error).
+  (`Rigid-body physics` above): hinge and ball joints; convex shapes
+  collide against triangle meshes via sample-point contacts
+  (`convex_mesh.blood`, BVH-accelerated).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at
   construction, positions projected on the XZ plane, out-of-grid points
