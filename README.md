@@ -216,6 +216,9 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
   `sang.assets.gltf` and `math`): `sang/anim/ik/body_contact.blood`,
   `sang/anim/ik/weapon_contact.blood` and `sang/anim/ik/rig_points.blood` visual IK and mesh contact
   helpers (23 tests).
+- `sang.anim.graph` (`sang/anim/graph/`, `caps: []`, deps `sang.assets.gltf`
+  and `math`): runtime animation graph — clip nodes, timed transitions and
+  walk-phase foot synchronization during a fade (7 tests + 1 bench).
 - `sang.physics.visual` (`sang/physics/visual/`, `caps: []`, deps
   `sang.collision`, `sang.anim.ik`, `sang.assets.gltf` and `math`): visual box
   debris and corpse death slide, still separate from `sang_physics` (16 tests).

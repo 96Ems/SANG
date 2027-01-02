@@ -41,6 +41,7 @@ dependencies, capabilities and test counts.
 | `sang.assets.textures`, `sang.render` (normal-aware shading) | [normal-maps.md](normal-maps.md) | Tangent frames, linear normal-map chains, Toksvig roughness, TBN transform, normal-aware surface lighting and glTF PBR maps (metallicRoughness, occlusion, emissive) |
 | `sang_physics` | [physics3d.md](physics3d.md) | Deterministic 3D rigid-body engine: bodies, shapes, broadphase, solver, sleeping and contact events |
 | `sang.collision`, `sang.anim.ik`, `sang.physics.visual` | [physics.md](physics.md) | Unified static geometry world, 3D queries, limb IK and body/weapon contact, visual debris and corpses |
+| `sang.anim.graph` | [anim-graph.md](anim-graph.md) | Runtime animation graph: clip nodes, timed transitions with fade weight, walk-phase foot synchronization during a fade, pose evaluation through sang.assets.gltf and per-field state fingerprint |
 | `sang_physics.queries` | [physics-queries.md](physics-queries.md) | Raycast, shape cast, overlap, closest point and shape distance over a `sang_physics.World` with layer/mask/sensor filters |
 | all packages | [reference.md](reference.md) | Complete public item list generated from source (one line per public function, type and constant) |
 | `sang.core.resources`, `sang.render` (synchronous loader) | [../resources.md](../resources.md) | Asynchronous model/texture loading with one kept worker, chunked send budget, states, errors, statistics and synchronous mode |

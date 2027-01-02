@@ -1,0 +1,179 @@
+namespace sang.anim.graph
+
+// ============================================================================
+// sang::anim::graph — runtime animation graph: clip nodes, timed transitions
+// and walk-phase foot synchronization during a fade.
+//
+// Pure CPU and deterministic: no clock, no randomness, same inputs give the
+// same f32 bits. The caller advances the graph with anim_graph_step. Poses are
+// evaluated through sang.assets.gltf (glb_rigged_scene_pose_clip_at and
+// glb_rigged_scene_pose_blend_clips): the graph adds state and timing, not a
+// second pose blender. The keyframed cutscene layer (sang.scene.cine) stays a
+// separate, time-driven evaluator.
+//
+// Foot synchronization: a node with cycle > 0 is a walk clip and carries a
+// walk phase in [0,1). While a transition fades between two walk clips, the
+// target time is re-locked to the source phase on every step, so both clips
+// share one common phase during the whole fade: the feet stay aligned instead
+// of drifting apart when the cycle durations differ. Non-finite inputs are
+// ignored explicitly (documented on each function) and never produce NaN.
+// ============================================================================
+
+/// One graph node: a clip of the rigged scene with its local time.
+/// duration is the clip length used to loop the time into [0, duration).
+/// cycle marks a walk clip: the walk cycle length in seconds used for foot
+/// phase synchronization; 0 means the node is not a walk clip.
+@derive(Copy)
+pub struct AnimNode {
+    pub clip: u64
+    pub time: f32
+    pub duration: f32
+    pub cycle: f32
+}
+
+/// A transition request: fade to the node to over duration seconds.
+/// A duration <= 0 (or non-finite) switches instantly.
+@derive(Copy)
+pub struct AnimTransition {
+    pub to: AnimNode
+    pub duration: f32
+}
+
+/// State of the animation graph of one character. When blending is false,
+/// from and to are equal and elapsed/duration are 0.
+@derive(Copy)
+pub struct AnimGraph {
+    pub from: AnimNode
+    pub to: AnimNode
+    pub elapsed: f32
+    pub duration: f32
+    pub blending: bool
+}
+
+/// Wraps t into [0, duration) when duration is finite and > 0. A non-finite t
+/// gives 0; a non-finite or non-positive duration leaves t unchanged
+/// (explicit ignore: no NaN can escape).
+priv fn ag_wrap(t: f32, duration: f32) -> f32 {
+    if !std.f32.is_finite(t) { return 0.0f32 }
+    if !std.f32.is_finite(duration) || duration <= 0.0f32 { return t }
+    let u = t - std.f32.floor(t / duration) * duration
+    if u < 0.0f32 { u + duration } else if u >= duration { 0.0f32 } else { u }
+}
+
+/// Sanitizes a node: non-finite or non-positive duration/cycle become 0 and
+/// the time is wrapped into the duration (explicit ignore).
+priv fn ag_node_sane(node: AnimNode) -> AnimNode {
+    let n = node
+    let d = if std.f32.is_finite(node.duration) && node.duration > 0.0f32 { node.duration } else { 0.0f32 }
+    let c = if std.f32.is_finite(node.cycle) && node.cycle > 0.0f32 { node.cycle } else { 0.0f32 }
+    n.duration = d
+    n.cycle = c
+    n.time = ag_wrap(node.time, d)
+    n
+}
+
+/// Walk phase of a node in [0,1): its time wrapped into the walk cycle,
+/// divided by the cycle. 0 when the node is not a walk clip (cycle <= 0 or
+/// non-finite).
+pub fn anim_walk_phase(node: AnimNode) -> f32 {
+    if !(node.cycle > 0.0f32) { return 0.0f32 }
+    ag_wrap(node.time, node.cycle) / node.cycle
+}
+
+/// New graph holding a single sanitized node, no transition.
+pub fn anim_graph_new(node: AnimNode) -> AnimGraph {
+    let n = ag_node_sane(node)
+    AnimGraph { from: n, to: n, elapsed: 0.0f32, duration: 0.0f32, blending: false }
+}
+
+/// Starts a transition. When a fade is already running, the current target
+/// becomes the new source (retarget) and the fade restarts from it. Between
+/// two walk clips the target time is locked to the source phase immediately.
+/// A non-finite or non-positive duration switches instantly.
+pub fn anim_graph_start(g: AnimGraph, tr: AnimTransition) -> AnimGraph {
+    let to = ag_node_sane(tr.to)
+    let dur = if std.f32.is_finite(tr.duration) && tr.duration > 0.0f32 { tr.duration } else { 0.0f32 }
+    if dur <= 0.0f32 {
+        return AnimGraph { from: to, to: to, elapsed: 0.0f32, duration: 0.0f32, blending: false }
+    }
+    let base = if g.blending { g.to } else { g.from }
+    let to2 = to
+    if base.cycle > 0.0f32 && to2.cycle > 0.0f32 {
+        let phase = anim_walk_phase(base)
+        to2.time = ag_wrap(phase * to2.cycle, to2.duration)
+    }
+    AnimGraph { from: base, to: to2, elapsed: 0.0f32, duration: dur, blending: true }
+}
+
+/// Current fade weight in [0,1]: 0 when not blending, else elapsed/duration
+/// clamped. A non-finite elapsed or duration gives 0 (explicit ignore).
+pub fn anim_graph_blend(g: AnimGraph) -> f32 {
+    if !g.blending { return 0.0f32 }
+    if !std.f32.is_finite(g.elapsed) || !std.f32.is_finite(g.duration) || g.duration <= 0.0f32 { return 0.0f32 }
+    std.f32.clamp(g.elapsed / g.duration, 0.0f32, 1.0f32)
+}
+
+/// Advances the graph by dt seconds. A non-finite or negative dt is ignored
+/// explicitly: the state is returned unchanged. While fading between two walk
+/// clips the target time is re-locked to the source phase (common phase), so
+/// the feet of both clips stay synchronized during the fade. When the fade
+/// completes, the target becomes the current node.
+pub fn anim_graph_step(g: AnimGraph, dt: f32) -> AnimGraph {
+    if !std.f32.is_finite(dt) || dt < 0.0f32 { return g }
+    let f = g.from
+    f.time = ag_wrap(f.time + dt, f.duration)
+    if !g.blending {
+        return AnimGraph { from: f, to: f, elapsed: 0.0f32, duration: 0.0f32, blending: false }
+    }
+    let t = g.to
+    if f.cycle > 0.0f32 && t.cycle > 0.0f32 {
+        let phase = anim_walk_phase(f)
+        t.time = ag_wrap(phase * t.cycle, t.duration)
+    } else {
+        t.time = ag_wrap(t.time + dt, t.duration)
+    }
+    let elapsed = g.elapsed + dt
+    if elapsed >= g.duration {
+        return AnimGraph { from: t, to: t, elapsed: 0.0f32, duration: 0.0f32, blending: false }
+    }
+    AnimGraph { from: f, to: t, elapsed: elapsed, duration: g.duration, blending: true }
+}
+
+/// Evaluates the pose of the graph on a rigged scene: the blended pose of the
+/// two clips while fading, the single clip pose otherwise. Clip indices out of
+/// range propagate the glTF error.
+pub fn anim_graph_pose(g: AnimGraph, scene: sang.assets.gltf.GlbRiggedScene) -> sang.assets.gltf.GlbPose fails { sang.assets.gltf.GlbError } {
+    if g.blending {
+        sang.assets.gltf.glb_rigged_scene_pose_blend_clips(scene, g.from.clip, g.from.time, g.to.clip, g.to.time, anim_graph_blend(g))?
+    } else {
+        sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, g.from.clip, g.from.time)?
+    }
+}
+
+@overflow(wrap)
+priv fn ag_hash_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+priv fn ag_hash_f32(h: u64, v: f32) -> u64 {
+    ag_hash_mix(h, v.to_bits().to_u64())
+}
+
+priv fn ag_hash_node(h: u64, n: AnimNode) -> u64 {
+    let h1 = ag_hash_mix(h, n.clip)
+    let h2 = ag_hash_f32(h1, n.time)
+    let h3 = ag_hash_f32(h2, n.duration)
+    ag_hash_f32(h3, n.cycle)
+}
+
+/// State fingerprint: FNV-1a over every field that influences the future,
+/// folded one by one in a fixed order (same pattern as
+/// sang.move.controller.move_state_hash). Same bits in, same value out.
+pub fn anim_graph_hash(g: AnimGraph) -> u64 {
+    let h0 = 0xcbf29ce484222325u64
+    let h1 = ag_hash_node(h0, g.from)
+    let h2 = ag_hash_node(h1, g.to)
+    let h3 = ag_hash_f32(h2, g.elapsed)
+    let h4 = ag_hash_f32(h3, g.duration)
+    ag_hash_mix(h4, if g.blending { 1u64 } else { 0u64 })
+}
