@@ -235,174 +235,6 @@ fn gt_idle(t: f32) -> AnimNode {
     AnimNode { clip: 2u64, time: t, duration: 2.0f32, cycle: 0.0f32 }
 }
 
-test "graph: a single node evaluates its clip pose and loops its time" {
-    let scene = gt_scene()
-    let g = anim_graph_new(gt_walk_a(0.25f32))
-    assert !g.blending
-    assert anim_graph_blend(g) == 0.0f32
-    let pose = anim_graph_pose(g, scene)?
-    let direct = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 0u64, 0.25f32)?
-    assert gt_pose_bits_eq(pose, direct)
-    // Time loops into [0, duration): 0.25 + 1.5 = 1.75 -> 0.75.
-    let g2 = anim_graph_step(g, 1.5f32)
-    assert gt_near(g2.from.time, 0.75f32, 0.000001f32)
-    assert gt_near(anim_walk_phase(g2.from), 0.75f32, 0.000001f32)
-}
-
-test "graph: a transition fades from one clip to the next over its duration" {
-    let scene = gt_scene()
-    let g0 = anim_graph_new(gt_walk_a(0.0f32))
-    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.4f32 })
-    assert g1.blending
-    assert anim_graph_blend(g1) == 0.0f32
-    // At blend 0 the pose is clip A (slerp/lerp at 0 keep it within eps).
-    let p0 = anim_graph_pose(g1, scene)?
-    let pa = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 0u64, g1.from.time)?
-    assert gt_pose_close(p0, pa, 0.0001f32)
-    // Halfway: blend 0.5, deterministic.
-    let g2 = anim_graph_step(g1, 0.2f32)
-    assert gt_near(anim_graph_blend(g2), 0.5f32, 0.000001f32)
-    let g2b = anim_graph_step(g1, 0.2f32)
-    assert anim_graph_hash(g2) == anim_graph_hash(g2b)
-    let pmid = anim_graph_pose(g2, scene)?
-    let pmid2 = anim_graph_pose(g2b, scene)?
-    assert gt_pose_bits_eq(pmid, pmid2)
-    assert gt_pose_finite(pmid)
-    let pb_mid = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 1u64, g2.to.time)?
-    assert !gt_pose_bits_eq(pmid, pa)
-    assert !gt_pose_bits_eq(pmid, pb_mid)
-    // Completion: the target becomes the current node, pose = clip B bit-exact.
-    let g3 = anim_graph_step(g2, 0.2f32)
-    assert !g3.blending
-    assert g3.from.clip == 1u64
-    let p3 = anim_graph_pose(g3, scene)?
-    let pb = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 1u64, g3.from.time)?
-    assert gt_pose_bits_eq(p3, pb)
-    // A zero-duration transition switches instantly.
-    let g4 = anim_graph_start(g0, AnimTransition { to: gt_idle(0.5f32), duration: 0.0f32 })
-    assert !g4.blending
-    assert g4.from.clip == 2u64
-}
-
-test "graph: two walk clips keep one common phase during the whole fade" {
-    let g0 = anim_graph_new(gt_walk_a(0.3f32))
-    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.5f32 })
-    // Locked immediately: source phase 0.3 on a 0.8 s cycle -> target time 0.24.
-    assert gt_near(g1.to.time, 0.24f32, 0.00001f32)
-    assert gt_phase_close(anim_walk_phase(g1.from), anim_walk_phase(g1.to))
-    let g = g1
-    let i = 0u64
-    while i < 4u64 {
-        g = anim_graph_step(g, 0.1f32)
-        assert gt_phase_close(anim_walk_phase(g.from), anim_walk_phase(g.to))
-        i += 1u64
-    }
-    // After 4 steps of 0.1 s: source phase 0.7 -> target time 0.7 * 0.8 = 0.56.
-    assert gt_near(g.to.time, 0.56f32, 0.00001f32)
-    // Control: a target that is not a walk clip advances freely (0.4 s).
-    let h0 = anim_graph_new(gt_walk_a(0.3f32))
-    let h1 = anim_graph_start(h0, AnimTransition { to: AnimNode { clip: 1u64, time: 0.0f32, duration: 0.8f32, cycle: 0.0f32 }, duration: 0.5f32 })
-    let h = h1
-    let j = 0u64
-    while j < 4u64 {
-        h = anim_graph_step(h, 0.1f32)
-        j += 1u64
-    }
-    assert gt_near(h.to.time, 0.4f32, 0.00001f32)
-}
-
-test "graph: non-finite inputs are ignored explicitly and no NaN escapes" {
-    let nan = std.f32.from_bits(0x7FC0_1234u32)
-    let g0 = anim_graph_new(gt_walk_a(0.25f32))
-    let h0 = anim_graph_hash(g0)
-    // Non-finite dt: state unchanged.
-    let g1 = anim_graph_step(g0, nan)
-    assert anim_graph_hash(g1) == h0
-    // Negative dt: state unchanged.
-    let g2 = anim_graph_step(g0, -0.1f32)
-    assert anim_graph_hash(g2) == h0
-    // Non-finite node fields are sanitized at construction.
-    let g3 = anim_graph_new(AnimNode { clip: 0u64, time: nan, duration: nan, cycle: nan })
-    assert g3.from.time == 0.0f32
-    assert g3.from.duration == 0.0f32
-    assert g3.from.cycle == 0.0f32
-    // Non-finite transition duration: instant switch.
-    let g4 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.1f32), duration: nan })
-    assert !g4.blending
-    assert g4.from.clip == 1u64
-    // Non-finite elapsed never produces a NaN blend, and the pose stays finite.
-    let g5 = AnimGraph { from: gt_walk_a(0.0f32), to: gt_walk_b(0.0f32), elapsed: nan, duration: 0.5f32, blending: true, pre_to: gt_walk_b(0.0f32), pre_weight: 0.0f32, has_pre: false }
-    assert anim_graph_blend(g5) == 0.0f32
-    let scene = gt_scene()
-    let pose = anim_graph_pose(g5, scene)?
-    assert gt_pose_finite(pose)
-}
-
-test "graph: the fingerprint folds every field one by one" {
-    let base = anim_graph_start(anim_graph_new(gt_walk_a(0.25f32)), AnimTransition { to: gt_walk_b(0.1f32), duration: 0.5f32 })
-    let h = anim_graph_hash(base)
-    let m1 = base
-    m1.from = AnimNode { clip: 7u64, time: base.from.time, duration: base.from.duration, cycle: base.from.cycle }
-    assert anim_graph_hash(m1) != h
-    let m2 = base
-    let f2 = m2.from
-    f2.time = f2.time + 0.125f32
-    m2.from = f2
-    assert anim_graph_hash(m2) != h
-    let m3 = base
-    let f3 = m3.from
-    f3.duration = f3.duration + 0.5f32
-    m3.from = f3
-    assert anim_graph_hash(m3) != h
-    let m4 = base
-    let f4 = m4.from
-    f4.cycle = f4.cycle + 0.25f32
-    m4.from = f4
-    assert anim_graph_hash(m4) != h
-    let m5 = base
-    m5.to = AnimNode { clip: 8u64, time: base.to.time, duration: base.to.duration, cycle: base.to.cycle }
-    assert anim_graph_hash(m5) != h
-    let m6 = base
-    let t6 = m6.to
-    t6.time = t6.time + 0.125f32
-    m6.to = t6
-    assert anim_graph_hash(m6) != h
-    let m7 = base
-    let t7 = m7.to
-    t7.duration = t7.duration + 0.5f32
-    m7.to = t7
-    assert anim_graph_hash(m7) != h
-    let m8 = base
-    let t8 = m8.to
-    t8.cycle = t8.cycle + 0.25f32
-    m8.to = t8
-    assert anim_graph_hash(m8) != h
-    let m9 = base
-    m9.elapsed = m9.elapsed + 0.125f32
-    assert anim_graph_hash(m9) != h
-    let m10 = base
-    m10.duration = m10.duration + 0.25f32
-    assert anim_graph_hash(m10) != h
-    let m11 = base
-    m11.blending = false
-    assert anim_graph_hash(m11) != h
-}
-
-test "graph: retargeting during a fade freezes the interrupted blend as pre-blend" {
-    let g0 = anim_graph_new(gt_walk_a(0.0f32))
-    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 1.0f32 })
-    let g2 = anim_graph_step(g1, 0.25f32)
-    let g3 = anim_graph_start(g2, AnimTransition { to: gt_idle(0.0f32), duration: 0.5f32 })
-    assert g3.blending
-    assert g3.has_pre
-    // The original source is kept, the interrupted target is frozen.
-    assert g3.from.clip == 0u64
-    assert g3.pre_to.clip == 1u64
-    assert g3.to.clip == 2u64
-    assert g3.elapsed == 0.0f32
-    // The frozen weight matches the blend at retarget time (0.25/1.0).
-    assert gt_near(g3.pre_weight, 0.25f32, 0.000001f32)
-}
 
 fn gt_pose_max_displacement(a: sang.assets.gltf.GlbPose, b: sang.assets.gltf.GlbPose) -> f32 {
     let m = 0.0f32
@@ -447,42 +279,228 @@ fn gt_pose_max_displacement(a: sang.assets.gltf.GlbPose, b: sang.assets.gltf.Glb
     m
 }
 
-test "graph: retargeting during a fade keeps pose continuity (no jump)" {
+test "graph: a single node evaluates its clip pose and loops its time" {
+    let scene = gt_scene()
+    let g = anim_graph_new(gt_walk_a(0.25f32))
+    assert !g.blending
+    assert anim_graph_blend(g) == 0.0f32
+    let pose = anim_graph_pose(g, scene)?
+    let direct = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 0u64, 0.25f32)?
+    assert gt_pose_bits_eq(pose, direct)
+    // Time loops into [0, duration): 0.25 + 1.5 = 1.75 -> 0.75.
+    let g2 = anim_graph_step(g, 1.5f32)
+    assert gt_near(g2.from.time, 0.75f32, 0.000001f32)
+    assert gt_near(anim_walk_phase(g2.from), 0.75f32, 0.000001f32)
+}
+
+test "graph: a transition fades from one clip to the next over its duration" {
     let scene = gt_scene()
     let g0 = anim_graph_new(gt_walk_a(0.0f32))
-    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 1.0f32 })
-    // Advance to 40% of the fade.
-    let g2 = anim_graph_step(g1, 0.4f32)
+    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.4f32 }, scene)?
+    assert g1.blending
+    assert anim_graph_blend(g1) == 0.0f32
+    // At blend 0 the pose is clip A (slerp/lerp at 0 keep it within eps).
+    let p0 = anim_graph_pose(g1, scene)?
+    let pa = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 0u64, g1.from.time)?
+    assert gt_pose_close(p0, pa, 0.0001f32)
+    // Halfway: blend 0.5, deterministic.
+    let g2 = anim_graph_step(g1, 0.2f32)
+    assert gt_near(anim_graph_blend(g2), 0.5f32, 0.000001f32)
+    let g2b = anim_graph_step(g1, 0.2f32)
+    assert anim_graph_hash(g2) == anim_graph_hash(g2b)
+    let pmid = anim_graph_pose(g2, scene)?
+    let pmid2 = anim_graph_pose(g2b, scene)?
+    assert gt_pose_bits_eq(pmid, pmid2)
+    assert gt_pose_finite(pmid)
+    let pb_mid = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 1u64, g2.to.time)?
+    assert !gt_pose_bits_eq(pmid, pa)
+    assert !gt_pose_bits_eq(pmid, pb_mid)
+    // Completion: the target becomes the current node, pose = clip B bit-exact.
+    let g3 = anim_graph_step(g2, 0.2f32)
+    assert !g3.blending
+    assert g3.from.clip == 1u64
+    let p3 = anim_graph_pose(g3, scene)?
+    let pb = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 1u64, g3.from.time)?
+    assert gt_pose_bits_eq(p3, pb)
+    // A zero-duration transition switches instantly.
+    let g4 = anim_graph_start(g0, AnimTransition { to: gt_idle(0.5f32), duration: 0.0f32 }, scene)?
+    assert !g4.blending
+    assert g4.from.clip == 2u64
+}
+
+test "graph: two walk clips keep one common phase during the whole fade" {
+    let scene = gt_scene()
+    let g0 = anim_graph_new(gt_walk_a(0.3f32))
+    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.5f32 }, scene)?
+    // Locked immediately: source phase 0.3 on a 0.8 s cycle -> target time 0.24.
+    assert gt_near(g1.to.time, 0.24f32, 0.00001f32)
+    assert gt_phase_close(anim_walk_phase(g1.from), anim_walk_phase(g1.to))
+    let g = g1.clone()
+    let i = 0u64
+    while i < 4u64 {
+        g = anim_graph_step(g, 0.1f32)
+        assert gt_phase_close(anim_walk_phase(g.from), anim_walk_phase(g.to))
+        i += 1u64
+    }
+    // After 4 steps of 0.1 s: source phase 0.7 -> target time 0.7 * 0.8 = 0.56.
+    assert gt_near(g.to.time, 0.56f32, 0.00001f32)
+    // Control: a target that is not a walk clip advances freely (0.4 s).
+    let h0 = anim_graph_new(gt_walk_a(0.3f32))
+    let h1 = anim_graph_start(h0, AnimTransition { to: AnimNode { clip: 1u64, time: 0.0f32, duration: 0.8f32, cycle: 0.0f32 }, duration: 0.5f32 }, scene)?
+    let h = h1.clone()
+    let j = 0u64
+    while j < 4u64 {
+        h = anim_graph_step(h, 0.1f32)
+        j += 1u64
+    }
+    assert gt_near(h.to.time, 0.4f32, 0.00001f32)
+}
+
+test "graph: non-finite inputs are ignored explicitly and no NaN escapes" {
+    let scene = gt_scene()
+    let nan = std.f32.from_bits(0x7FC0_1234u32)
+    let g0 = anim_graph_new(gt_walk_a(0.25f32))
+    let h0 = anim_graph_hash(g0)
+    // Non-finite dt: state unchanged.
+    let g1 = anim_graph_step(g0, nan)
+    assert anim_graph_hash(g1) == h0
+    // Negative dt: state unchanged.
+    let g2 = anim_graph_step(g0, -0.1f32)
+    assert anim_graph_hash(g2) == h0
+    // Non-finite node fields are sanitized at construction.
+    let g3 = anim_graph_new(AnimNode { clip: 0u64, time: nan, duration: nan, cycle: nan })
+    assert g3.from.time == 0.0f32
+    assert g3.from.duration == 0.0f32
+    assert g3.from.cycle == 0.0f32
+    // Non-finite transition duration: instant switch.
+    let g4 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.1f32), duration: nan }, scene)?
+    assert !g4.blending
+    assert g4.from.clip == 1u64
+    // Non-finite elapsed never produces a NaN blend, and the pose stays finite.
+    let g5 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.5f32 }, scene)?
+    let g5b = g5.clone()
+    g5b.elapsed = nan
+    assert anim_graph_blend(g5b) == 0.0f32
+    let pose = anim_graph_pose(g5b, scene)?
+    assert gt_pose_finite(pose)
+}
+
+test "graph: the fingerprint folds every field one by one" {
+    let scene = gt_scene()
+    let base = anim_graph_start(anim_graph_new(gt_walk_a(0.25f32)), AnimTransition { to: gt_walk_b(0.1f32), duration: 0.5f32 }, scene)?
+    let h = anim_graph_hash(base)
+    let m1 = base.clone()
+    m1.from = AnimNode { clip: 7u64, time: base.from.time, duration: base.from.duration, cycle: base.from.cycle }
+    assert anim_graph_hash(m1) != h
+    let m2 = base.clone()
+    let f2 = m2.from
+    f2.time = f2.time + 0.125f32
+    m2.from = f2
+    assert anim_graph_hash(m2) != h
+    let m3 = base.clone()
+    let f3 = m3.from
+    f3.duration = f3.duration + 0.5f32
+    m3.from = f3
+    assert anim_graph_hash(m3) != h
+    let m4 = base.clone()
+    let f4 = m4.from
+    f4.cycle = f4.cycle + 0.25f32
+    m4.from = f4
+    assert anim_graph_hash(m4) != h
+    let m5 = base.clone()
+    m5.to = AnimNode { clip: 8u64, time: base.to.time, duration: base.to.duration, cycle: base.to.cycle }
+    assert anim_graph_hash(m5) != h
+    let m6 = base.clone()
+    let t6 = m6.to
+    t6.time = t6.time + 0.125f32
+    m6.to = t6
+    assert anim_graph_hash(m6) != h
+    let m7 = base.clone()
+    let t7 = m7.to
+    t7.duration = t7.duration + 0.5f32
+    m7.to = t7
+    assert anim_graph_hash(m7) != h
+    let m8 = base.clone()
+    let t8 = m8.to
+    t8.cycle = t8.cycle + 0.25f32
+    m8.to = t8
+    assert anim_graph_hash(m8) != h
+    let m9 = base.clone()
+    m9.elapsed = m9.elapsed + 0.125f32
+    assert anim_graph_hash(m9) != h
+    let m10 = base.clone()
+    m10.duration = m10.duration + 0.25f32
+    assert anim_graph_hash(m10) != h
+    let m11 = base.clone()
+    m11.blending = false
+    assert anim_graph_hash(m11) != h
+}
+
+test "graph: retargeting during a fade captures the visible pose (no jump)" {
+    let scene = gt_scene()
+    let g0 = anim_graph_new(gt_walk_a(0.0f32))
+    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 1.0f32 }, scene)?
+    let g2 = anim_graph_step(g1, 0.25f32)
     let pose_before = anim_graph_pose(g2, scene)?
-    // Retarget to Idle mid-fade.
-    let g3 = anim_graph_start(g2, AnimTransition { to: gt_idle(0.0f32), duration: 0.5f32 })
+    let g3 = anim_graph_start(g2, AnimTransition { to: gt_idle(0.0f32), duration: 0.5f32 }, scene)?
+    assert g3.blending
+    assert g3.capture.len() > 0u64
+    assert g3.from.clip == 0u64
+    assert g3.to.clip == 2u64
+    assert g3.elapsed == 0.0f32
     let pose_after = anim_graph_pose(g3, scene)?
     let jump = gt_pose_max_displacement(pose_before, pose_after)
-    // The pose must not jump: the new fade starts from the current blended pose.
     assert jump <= 0.0001f32
+}
+
+test "graph: chained retargets during a fade stay continuous" {
+    let scene = gt_scene()
+    let dt = 1.0f32 / 60.0f32
+    // Measure normal frame-to-frame movement during a stable fade.
+    let s0 = anim_graph_new(gt_walk_a(0.0f32))
+    let s1 = anim_graph_start(s0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.5f32 }, scene)?
+    let sa = anim_graph_step(s1, dt)
+    let sb = anim_graph_step(sa, dt)
+    let pa = anim_graph_pose(sa, scene)?
+    let pb = anim_graph_pose(sb, scene)?
+    let normal = gt_pose_max_displacement(pa, pb)
+    assert normal > 0.0f32
+    // Chain 10 retargets spaced 5 frames apart, 0.10 s fades.
+    let g = anim_graph_new(gt_walk_a(0.0f32))
+    let cur = anim_graph_start(g, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.10f32 }, scene)?
+    let max_jump = 0.0f32
+    let targets = [gt_idle(0.0f32), gt_walk_a(0.0f32), gt_walk_b(0.0f32), gt_idle(0.0f32), gt_walk_a(0.0f32), gt_walk_b(0.0f32), gt_idle(0.0f32), gt_walk_a(0.0f32), gt_walk_b(0.0f32), gt_idle(0.0f32)]
+    for ci in 0..10u64 {
+        let c = cur
+        for s in 0..5u64 { c = anim_graph_step(c, dt) }
+        let before = anim_graph_pose(c, scene)?
+        let next = anim_graph_start(c, AnimTransition { to: targets[ci], duration: 0.10f32 }, scene)?
+        let after = anim_graph_pose(next, scene)?
+        let jump = gt_pose_max_displacement(before, after)
+        if jump > max_jump { max_jump = jump }
+        cur = next
+    }
+    assert max_jump <= 1.5f32 * normal
 }
 
 test "graph: immediate return to the previous state does not jump" {
     let scene = gt_scene()
-    // Start at a non-zero time so WalkA and WalkB poses differ.
     let g0 = anim_graph_new(gt_walk_a(0.25f32))
-    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 1.0f32 })
-    // Retarget back to WalkA immediately (elapsed = 0, blend weight = 0).
-    let g2 = anim_graph_start(g1, AnimTransition { to: gt_walk_a(0.25f32), duration: 0.5f32 })
+    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 1.0f32 }, scene)?
+    let g2 = anim_graph_start(g1, AnimTransition { to: gt_walk_a(0.25f32), duration: 0.5f32 }, scene)?
     let pose = anim_graph_pose(g2, scene)?
     let pa = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, 0u64, 0.25f32)?
     assert gt_pose_close(pose, pa, 0.0001f32)
 }
 
 test "graph: zero-duration clip node is sanitized to time zero" {
+    let scene = gt_scene()
     let n = AnimNode { clip: 0u64, time: 5.0f32, duration: 0.0f32, cycle: 0.0f32 }
     let g = anim_graph_new(n)
     assert g.from.time == 0.0f32
     assert g.from.duration == 0.0f32
-    // Stepping a zero-duration node must not produce NaN.
     let g2 = anim_graph_step(g, 0.1f32)
     assert std.f32.is_finite(g2.from.time)
-    let scene = gt_scene()
     let pose = anim_graph_pose(g2, scene)?
     assert gt_pose_finite(pose)
 }
@@ -493,20 +511,15 @@ test "graph: extreme dt values are handled without NaN" {
     let inf = std.f32.from_bits(0x7F80_0000u32)
     let g0 = anim_graph_new(gt_walk_a(0.25f32))
     let h0 = anim_graph_hash(g0)
-    // dt = 0: state unchanged.
     let gz = anim_graph_step(g0, 0.0f32)
     assert anim_graph_hash(gz) == h0
-    // dt negative: state unchanged.
     let gn = anim_graph_step(g0, -1.0f32)
     assert anim_graph_hash(gn) == h0
-    // dt = NaN: state unchanged.
     let gnan = anim_graph_step(g0, nan)
     assert anim_graph_hash(gnan) == h0
-    // dt = +inf: state unchanged.
     let ginf = anim_graph_step(g0, inf)
     assert anim_graph_hash(ginf) == h0
-    // dt very large: fade completes, time wraps, no NaN.
-    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.5f32 })
+    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 0.5f32 }, scene)?
     let gbig = anim_graph_step(g1, 1.0e30f32)
     assert !gbig.blending
     assert std.f32.is_finite(gbig.from.time)
@@ -514,26 +527,40 @@ test "graph: extreme dt values are handled without NaN" {
     assert gt_pose_finite(pose)
 }
 
-test "graph: fingerprint folds the pre-blend fields one by one" {
-    let base = anim_graph_start(anim_graph_new(gt_walk_a(0.25f32)), AnimTransition { to: gt_walk_b(0.1f32), duration: 0.5f32 })
-    let stepped = anim_graph_step(base, 0.2f32)
-    let retargeted = anim_graph_start(stepped, AnimTransition { to: gt_idle(0.0f32), duration: 0.5f32 })
-    assert retargeted.has_pre
-    let h = anim_graph_hash(retargeted)
-    let m1 = retargeted
-    let p1 = m1.pre_to
-    p1.clip = 7u64
-    m1.pre_to = p1
+test "graph: fingerprint folds the capture contents one by one" {
+    let scene = gt_scene()
+    let g0 = anim_graph_new(gt_walk_a(0.0f32))
+    let g1 = anim_graph_start(g0, AnimTransition { to: gt_walk_b(0.0f32), duration: 1.0f32 }, scene)?
+    let g2 = anim_graph_step(g1, 0.25f32)
+    let g3 = anim_graph_start(g2, AnimTransition { to: gt_idle(0.0f32), duration: 0.5f32 }, scene)?
+    assert g3.capture.len() > 0u64
+    let h = anim_graph_hash(g3)
+    // Mutate one capture element: translation.
+    let m1 = g3.clone()
+    let c1 = m1.capture
+    let e1 = c1[0u64]
+    e1.translation = math.Vec3.new(e1.translation.x + 0.1f32, e1.translation.y, e1.translation.z)
+    c1[0u64] = e1
+    m1.capture = c1
     assert anim_graph_hash(m1) != h
-    let m2 = retargeted
-    let p2 = m2.pre_to
-    p2.time = p2.time + 0.125f32
-    m2.pre_to = p2
+    // Mutate one capture element: rotation.
+    let m2 = g3.clone()
+    let c2 = m2.capture
+    let e2 = c2[0u64]
+    e2.rotation = math.Quat { x: e2.rotation.x + 0.01f32, y: e2.rotation.y, z: e2.rotation.z, w: e2.rotation.w }
+    c2[0u64] = e2
+    m2.capture = c2
     assert anim_graph_hash(m2) != h
-    let m3 = retargeted
-    m3.pre_weight = m3.pre_weight + 0.125f32
+    // Mutate one capture element: scale.
+    let m3 = g3.clone()
+    let c3 = m3.capture
+    let e3 = c3[0u64]
+    e3.scale = math.Vec3.new(e3.scale.x + 0.1f32, e3.scale.y, e3.scale.z)
+    c3[0u64] = e3
+    m3.capture = c3
     assert anim_graph_hash(m3) != h
-    let m4 = retargeted
-    m4.has_pre = false
+    // Empty capture vs non-empty capture.
+    let m4 = g3.clone()
+    m4.capture = Vec.with_capacity<sang.assets.gltf.GlbLocals>(0u64)
     assert anim_graph_hash(m4) != h
 }

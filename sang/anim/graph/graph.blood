@@ -7,7 +7,7 @@ namespace sang.anim.graph
 // Pure CPU and deterministic: no clock, no randomness, same inputs give the
 // same f32 bits. The caller advances the graph with anim_graph_step. Poses are
 // evaluated through sang.assets.gltf (glb_rigged_scene_pose_clip_at,
-// glb_rigged_scene_pose_blend_clips and glb_rigged_scene_pose_blend3_clips):
+// glb_rigged_scene_pose_blend_clips and glb_rigged_scene_pose_from_capture):
 // the graph adds state and timing, not a second pose blender. The keyframed
 // cutscene layer (sang.scene.cine) stays a separate, time-driven evaluator.
 //
@@ -19,12 +19,13 @@ namespace sang.anim.graph
 // ignored explicitly (documented on each function) and never produce NaN.
 //
 // Retarget during a fade: when a new transition starts while a fade is
-// running, the interrupted fade is frozen as a pre-blend (from, pre_to,
-// pre_weight) and the new fade blends from that frozen pose toward the new
-// target. The visible pose is continuous across the retarget (no jump). Only
-// one pre-blend level is supported: a second retarget keeps the same frozen
-// pre-blend and changes the active target, which can still jump (documented
-// limit, no per-frame allocation and no unbounded nesting).
+// running, the visible blended pose is captured once as a snapshot (one
+// allocation per change, none per frame) and the new fade blends from that
+// capture toward the new target. The visible pose is continuous across every
+// retarget, including chains of retargets: each one re-captures the current
+// visible pose. The capture is part of the state (fingerprinted, copied and
+// restored with the graph). `from` keeps advancing as the walk-phase reference
+// even while a capture is active, so foot synchronization still works.
 // ============================================================================
 
 /// One graph node: a clip of the rigged scene with its local time.
@@ -48,20 +49,22 @@ pub struct AnimTransition {
 }
 
 /// State of the animation graph of one character. When blending is false,
-/// from and to are equal and elapsed/duration are 0. When has_pre is true,
-/// an interrupted fade is frozen: the source pose is
-/// lerp(from, pre_to, pre_weight) and the active fade blends from that pose
-/// toward `to` with weight elapsed/duration.
-@derive(Copy)
+/// from and to are equal and elapsed/duration are 0. When capture is
+/// non-empty, the source pose is the captured snapshot (one GlbLocals per
+/// scene node) instead of the `from` clip; the active fade blends from the
+/// capture toward `to` with weight elapsed/duration. A capture is taken once
+/// per retarget during a fade. `from` keeps advancing as the walk-phase
+/// reference even while a capture is active.
+///
+/// Not Copy: the capture owns a Vec. Parameters borrow by default; use
+/// explicit assignment to update a stored graph.
 pub struct AnimGraph {
     pub from: AnimNode
     pub to: AnimNode
     pub elapsed: f32
     pub duration: f32
     pub blending: bool
-    pub pre_to: AnimNode
-    pub pre_weight: f32
-    pub has_pre: bool
+    pub capture: Vec<sang.assets.gltf.GlbLocals>
 }
 
 /// Wraps t into [0, duration) when duration is finite and > 0. A non-finite t
@@ -95,46 +98,49 @@ pub fn anim_walk_phase(node: AnimNode) -> f32 {
     ag_wrap(node.time, node.cycle) / node.cycle
 }
 
+/// Empty capture: no pose snapshot.
+priv fn ag_no_capture() -> Vec<sang.assets.gltf.GlbLocals> {
+    Vec.with_capacity<sang.assets.gltf.GlbLocals>(0u64)
+}
+
 /// New graph holding a single sanitized node, no transition.
 pub fn anim_graph_new(node: AnimNode) -> AnimGraph {
     let n = ag_node_sane(node)
-    AnimGraph { from: n, to: n, elapsed: 0.0f32, duration: 0.0f32, blending: false, pre_to: n, pre_weight: 0.0f32, has_pre: false }
+    AnimGraph { from: n, to: n, elapsed: 0.0f32, duration: 0.0f32, blending: false, capture: ag_no_capture() }
 }
 
-/// Starts a transition. When a fade is already running, the interrupted fade
-/// is frozen as a pre-blend (from, pre_to, pre_weight) and the new fade
-/// starts from that frozen pose, so the visible pose does not jump. Between
-/// two walk clips the target time is locked to the source phase immediately.
-/// A non-finite or non-positive duration switches instantly. Only one
-/// pre-blend level is kept: a second retarget during a pre-blend fade changes
-/// the active target but keeps the same frozen source (documented limit).
-pub fn anim_graph_start(g: AnimGraph, tr: AnimTransition) -> AnimGraph {
+/// Starts a transition. When a fade is already running, the visible blended
+/// pose is captured once as a snapshot and the new fade blends from that
+/// capture toward the new target, so the visible pose is continuous across
+/// the retarget (no jump). Chains of retargets re-capture at each change.
+/// Between two walk clips the target time is locked to the source phase
+/// immediately. A non-finite or non-positive duration switches instantly.
+///
+/// Takes the rigged scene to evaluate the capture; glTF errors propagate.
+pub fn anim_graph_start(g: AnimGraph, tr: AnimTransition, scene: sang.assets.gltf.GlbRiggedScene) -> AnimGraph fails { sang.assets.gltf.GlbError } {
     let to = ag_node_sane(tr.to)
     let dur = if std.f32.is_finite(tr.duration) && tr.duration > 0.0f32 { tr.duration } else { 0.0f32 }
     if dur <= 0.0f32 {
-        return AnimGraph { from: to, to: to, elapsed: 0.0f32, duration: 0.0f32, blending: false, pre_to: to, pre_weight: 0.0f32, has_pre: false }
+        return AnimGraph { from: to, to: to, elapsed: 0.0f32, duration: 0.0f32, blending: false, capture: ag_no_capture() }
     }
-    if g.blending && !g.has_pre {
-        // First retarget during a fade: freeze the current blend as source.
+    if g.blending {
+        // Retarget during a fade: capture the current visible pose.
         let w = anim_graph_blend(g)
-        let from = g.from
-        let pre_to = g.to
-        let to2 = to
-        if from.cycle > 0.0f32 && to2.cycle > 0.0f32 {
-            let phase = anim_walk_phase(from)
-            to2.time = ag_wrap(phase * to2.cycle, to2.duration)
+        let capture = if g.capture.len() > 0u64 {
+            // A capture is already active: re-capture blended toward the
+            // current target.
+            sang.assets.gltf.glb_rigged_scene_capture_toward(scene, g.capture.view_of(), g.to.clip, g.to.time, w)?
+        } else {
+            // First retarget: capture the from/to blend.
+            sang.assets.gltf.glb_rigged_scene_capture_blend(scene, g.from.clip, g.from.time, g.to.clip, g.to.time, w)?
         }
-        return AnimGraph { from: from, to: to2, elapsed: 0.0f32, duration: dur, blending: true, pre_to: pre_to, pre_weight: w, has_pre: true }
-    }
-    if g.blending && g.has_pre {
-        // Second retarget: keep the frozen pre-blend, change the target.
         let from = g.from
         let to2 = to
         if from.cycle > 0.0f32 && to2.cycle > 0.0f32 {
             let phase = anim_walk_phase(from)
             to2.time = ag_wrap(phase * to2.cycle, to2.duration)
         }
-        return AnimGraph { from: from, to: to2, elapsed: 0.0f32, duration: dur, blending: true, pre_to: g.pre_to, pre_weight: g.pre_weight, has_pre: true }
+        return AnimGraph { from: from, to: to2, elapsed: 0.0f32, duration: dur, blending: true, capture: capture }
     }
     let base = g.from
     let to2 = to
@@ -142,13 +148,11 @@ pub fn anim_graph_start(g: AnimGraph, tr: AnimTransition) -> AnimGraph {
         let phase = anim_walk_phase(base)
         to2.time = ag_wrap(phase * to2.cycle, to2.duration)
     }
-    AnimGraph { from: base, to: to2, elapsed: 0.0f32, duration: dur, blending: true, pre_to: base, pre_weight: 0.0f32, has_pre: false }
+    AnimGraph { from: base, to: to2, elapsed: 0.0f32, duration: dur, blending: true, capture: ag_no_capture() }
 }
 
 /// Current fade weight in [0,1]: 0 when not blending, else elapsed/duration
-/// clamped. A non-finite elapsed or duration gives 0 (explicit ignore). When
-/// has_pre is true this is the weight of the active fade only; the frozen
-/// pre-blend weight is stored separately in pre_weight.
+/// clamped. A non-finite elapsed or duration gives 0 (explicit ignore).
 pub fn anim_graph_blend(g: AnimGraph) -> f32 {
     if !g.blending { return 0.0f32 }
     if !std.f32.is_finite(g.elapsed) || !std.f32.is_finite(g.duration) || g.duration <= 0.0f32 { return 0.0f32 }
@@ -158,16 +162,17 @@ pub fn anim_graph_blend(g: AnimGraph) -> f32 {
 /// Advances the graph by dt seconds. A non-finite or negative dt is ignored
 /// explicitly: the state is returned unchanged. While fading between two walk
 /// clips the target time is re-locked to the source phase (common phase), so
-/// the feet of both clips stay synchronized during the fade. When a pre-blend
-/// is frozen, its two nodes keep advancing and stay phase-locked; only the
-/// pre-blend weight is frozen. When the fade completes, the target becomes
-/// the current node and the pre-blend is dropped.
+/// the feet of both clips stay synchronized during the fade. When a capture
+/// is active, the capture stays frozen (it is a snapshot); `from` keeps
+/// advancing as the walk-phase reference and `to` advances or stays
+/// phase-locked. When the fade completes, the target becomes the current node
+/// and the capture is dropped.
 pub fn anim_graph_step(g: AnimGraph, dt: f32) -> AnimGraph {
-    if !std.f32.is_finite(dt) || dt < 0.0f32 { return g }
+    if !std.f32.is_finite(dt) || dt < 0.0f32 { return g.clone() }
     let f = g.from
     f.time = ag_wrap(f.time + dt, f.duration)
     if !g.blending {
-        return AnimGraph { from: f, to: f, elapsed: 0.0f32, duration: 0.0f32, blending: false, pre_to: f, pre_weight: 0.0f32, has_pre: false }
+        return AnimGraph { from: f, to: f, elapsed: 0.0f32, duration: 0.0f32, blending: false, capture: ag_no_capture() }
     }
     let t = g.to
     if f.cycle > 0.0f32 && t.cycle > 0.0f32 {
@@ -177,33 +182,19 @@ pub fn anim_graph_step(g: AnimGraph, dt: f32) -> AnimGraph {
         t.time = ag_wrap(t.time + dt, t.duration)
     }
     let elapsed = g.elapsed + dt
-    if g.has_pre {
-        let pt = g.pre_to
-        if f.cycle > 0.0f32 && pt.cycle > 0.0f32 {
-            let phase = anim_walk_phase(f)
-            pt.time = ag_wrap(phase * pt.cycle, pt.duration)
-        } else {
-            pt.time = ag_wrap(pt.time + dt, pt.duration)
-        }
-        if elapsed >= g.duration {
-            return AnimGraph { from: t, to: t, elapsed: 0.0f32, duration: 0.0f32, blending: false, pre_to: t, pre_weight: 0.0f32, has_pre: false }
-        }
-        return AnimGraph { from: f, to: t, elapsed: elapsed, duration: g.duration, blending: true, pre_to: pt, pre_weight: g.pre_weight, has_pre: true }
-    }
     if elapsed >= g.duration {
-        return AnimGraph { from: t, to: t, elapsed: 0.0f32, duration: 0.0f32, blending: false, pre_to: t, pre_weight: 0.0f32, has_pre: false }
+        return AnimGraph { from: t, to: t, elapsed: 0.0f32, duration: 0.0f32, blending: false, capture: ag_no_capture() }
     }
-    AnimGraph { from: f, to: t, elapsed: elapsed, duration: g.duration, blending: true, pre_to: t, pre_weight: 0.0f32, has_pre: false }
+    AnimGraph { from: f, to: t, elapsed: elapsed, duration: g.duration, blending: true, capture: g.capture.clone() }
 }
 
-/// Evaluates the pose of the graph on a rigged scene. While fading with a
-/// frozen pre-blend, the pose is the three-clip blend
-/// lerp(lerp(from, pre_to, pre_weight), to, blend). While fading without a
-/// pre-blend, the pose is the blended pose of the two clips. Otherwise the
+/// Evaluates the pose of the graph on a rigged scene. When a capture is
+/// active, the pose is lerp(capture, to, blend). While fading without a
+/// capture, the pose is the blended pose of the two clips. Otherwise the
 /// single clip pose. Clip indices out of range propagate the glTF error.
 pub fn anim_graph_pose(g: AnimGraph, scene: sang.assets.gltf.GlbRiggedScene) -> sang.assets.gltf.GlbPose fails { sang.assets.gltf.GlbError } {
-    if g.blending && g.has_pre {
-        sang.assets.gltf.glb_rigged_scene_pose_blend3_clips(scene, g.from.clip, g.from.time, g.pre_to.clip, g.pre_to.time, g.pre_weight, g.to.clip, g.to.time, anim_graph_blend(g))?
+    if g.blending && g.capture.len() > 0u64 {
+        sang.assets.gltf.glb_rigged_scene_pose_from_capture(scene, g.capture.view_of(), g.to.clip, g.to.time, anim_graph_blend(g))?
     } else if g.blending {
         sang.assets.gltf.glb_rigged_scene_pose_blend_clips(scene, g.from.clip, g.from.time, g.to.clip, g.to.time, anim_graph_blend(g))?
     } else {
@@ -227,9 +218,35 @@ priv fn ag_hash_node(h: u64, n: AnimNode) -> u64 {
     ag_hash_f32(h3, n.cycle)
 }
 
+priv fn ag_hash_vec3(h: u64, v: math.Vec3) -> u64 {
+    let h1 = ag_hash_f32(h, v.x)
+    let h2 = ag_hash_f32(h1, v.y)
+    ag_hash_f32(h2, v.z)
+}
+
+priv fn ag_hash_quat(h: u64, q: math.Quat) -> u64 {
+    let h1 = ag_hash_f32(h, q.x)
+    let h2 = ag_hash_f32(h1, q.y)
+    let h3 = ag_hash_f32(h2, q.z)
+    ag_hash_f32(h3, q.w)
+}
+
+priv fn ag_hash_capture(h: u64, c: Vec<sang.assets.gltf.GlbLocals>) -> u64 {
+    let h1 = ag_hash_mix(h, c.len())
+    let hh = h1
+    for i in 0..c.len() {
+        let e = c[i]
+        let h2 = ag_hash_vec3(hh, e.translation)
+        let h3 = ag_hash_quat(h2, e.rotation)
+        hh = ag_hash_vec3(h3, e.scale)
+    }
+    hh
+}
+
 /// State fingerprint: FNV-1a over every field that influences the future,
 /// folded one by one in a fixed order (same pattern as
-/// sang.move.controller.move_state_hash). Same bits in, same value out.
+/// sang.move.controller.move_state_hash). The capture contents are folded
+/// element by element. Same bits in, same value out.
 pub fn anim_graph_hash(g: AnimGraph) -> u64 {
     let h0 = 0xcbf29ce484222325u64
     let h1 = ag_hash_node(h0, g.from)
@@ -237,7 +254,5 @@ pub fn anim_graph_hash(g: AnimGraph) -> u64 {
     let h3 = ag_hash_f32(h2, g.elapsed)
     let h4 = ag_hash_f32(h3, g.duration)
     let h5 = ag_hash_mix(h4, if g.blending { 1u64 } else { 0u64 })
-    let h6 = ag_hash_node(h5, g.pre_to)
-    let h7 = ag_hash_f32(h6, g.pre_weight)
-    ag_hash_mix(h7, if g.has_pre { 1u64 } else { 0u64 })
+    ag_hash_capture(h5, g.capture)
 }

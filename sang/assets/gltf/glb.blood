@@ -2748,32 +2748,37 @@ pub fn glb_rigged_scene_pose_blend_clips(scene: GlbRiggedScene, clip_a: u64, tim
 }
 
 
-/// Animated pose interpolated between three clips: A and B are first blended
-/// at `blend_ab`, then the result is blended with C at `blend_c`. Used when
-/// a transition interrupts another (runtime animation graph): the interrupted
-/// fade is frozen as (A, B, blend_ab) and the new fade blends from that frozen
-/// pose toward C. Each TRS node is blended (linear translation/scale, slerp
-/// rotation shortest path) then the hierarchy and palette are rebuilt.
-/// Both weights are clamped to [0,1]; non-finite weights give 0.
-pub fn glb_rigged_scene_pose_blend3_clips(scene: GlbRiggedScene, clip_a: u64, time_a: f32, clip_b: u64, time_b: f32, blend_ab: f32, clip_c: u64, time_c: f32, blend_c: f32) -> GlbPose fails { GlbError } {
+/// Local TRS of one scene node, stored by a pose capture. The animation
+/// graph captures the visible blended pose once per retarget during a
+/// fade (one allocation per change, none per frame) and blends from the
+/// capture toward the new target.
+@derive(Copy)
+pub struct GlbLocals {
+    pub translation: math.Vec3
+    pub rotation: math.Quat
+    pub scale: math.Vec3
+}
+
+/// Captures the blended local TRS of two clips as a pose snapshot.
+/// Returns one entry per scene node. Used by the animation graph when a
+/// transition interrupts a fade that has no capture yet: the visible
+/// pose lerp(A, B, blend) is captured once and the new fade blends from
+/// the capture. `blend` is clamped to [0,1]; non-finite gives 0.
+pub fn glb_rigged_scene_capture_blend(scene: GlbRiggedScene, clip_a: u64, time_a: f32, clip_b: u64, time_b: f32, blend: f32) -> Vec<GlbLocals> fails { GlbError } {
     if clip_a >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_a, count: scene.animations.len() } }
     if clip_b >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_b, count: scene.animations.len() } }
-    if clip_c >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_c, count: scene.animations.len() } }
-    if !std.f32.is_finite(time_a) || !std.f32.is_finite(time_b) || !std.f32.is_finite(time_c) { fail .NonFiniteTime }
-    let fab = if std.f32.is_finite(blend_ab) { std.f32.clamp(blend_ab, 0.0f32, 1.0f32) } else { 0.0f32 }
-    let fc = if std.f32.is_finite(blend_c) { std.f32.clamp(blend_c, 0.0f32, 1.0f32) } else { 0.0f32 }
+    if !std.f32.is_finite(time_a) || !std.f32.is_finite(time_b) { fail .NonFiniteTime }
+    let f = if std.f32.is_finite(blend) { std.f32.clamp(blend, 0.0f32, 1.0f32) } else { 0.0f32 }
     let anim_a = scene.animations[clip_a]
     let anim_b = scene.animations[clip_b]
-    let anim_c = scene.animations[clip_c]
     let n = scene.nodes.len()
-    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let out: Vec<GlbLocals> = Vec.with_capacity<GlbLocals>(n)
     for i in 0..n {
         let nd = scene.nodes[i]
         if !nd.has_trs {
             for ch in anim_a.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
             for ch in anim_b.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
-            for ch in anim_c.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
-            locals.push(nd.local)
+            out.push(GlbLocals { translation: nd.translation, rotation: nd.rotation, scale: nd.scale })
             continue
         }
         let tr_a = nd.translation
@@ -2802,28 +2807,105 @@ pub fn glb_rigged_scene_pose_blend3_clips(scene: GlbRiggedScene, clip_a: u64, ti
                 .Scale => { sc_b = sample_vec3(ch, time_b) },
             }
         }
+        if !over_a && !over_b {
+            out.push(GlbLocals { translation: nd.translation, rotation: nd.rotation, scale: nd.scale })
+        } else {
+            out.push(GlbLocals {
+                translation: tr_a.lerp(tr_b, f),
+                rotation: math.Quat.slerp(rot_a, rot_b, f),
+                scale: sc_a.lerp(sc_b, f),
+            })
+        }
+    }
+    out
+}
+
+/// Re-captures a pose snapshot blended toward a clip. Used when a fade
+/// that already has a capture is interrupted again: the new capture is
+/// lerp(old_capture, clip_pose, blend). `capture` must have one entry per
+/// scene node. `blend` is clamped to [0,1]; non-finite gives 0.
+pub fn glb_rigged_scene_capture_toward(scene: GlbRiggedScene, capture: [GlbLocals], clip: u64, time: f32, blend: f32) -> Vec<GlbLocals> fails { GlbError } {
+    if clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: scene.animations.len() } }
+    if !std.f32.is_finite(time) { fail .NonFiniteTime }
+    let n = scene.nodes.len()
+    if capture.len() != n { fail .IndexOutOfRange { index: capture.len(), len: n } }
+    let f = if std.f32.is_finite(blend) { std.f32.clamp(blend, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let anim = scene.animations[clip]
+    let out: Vec<GlbLocals> = Vec.with_capacity<GlbLocals>(n)
+    for i in 0..n {
+        let nd = scene.nodes[i]
+        let cap = capture[i]
+        if !nd.has_trs {
+            for ch in anim.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            out.push(cap)
+            continue
+        }
         let tr_c = nd.translation
         let rot_c = nd.rotation
         let sc_c = nd.scale
         let over_c = false
-        for ch in anim_c.channels {
+        for ch in anim.channels {
             if ch.node != i { continue }
             over_c = true
             match ch.path {
-                .Translation => { tr_c = sample_vec3(ch, time_c) },
-                .Rotation => { rot_c = sample_quat(ch, time_c) },
-                .Scale => { sc_c = sample_vec3(ch, time_c) },
+                .Translation => { tr_c = sample_vec3(ch, time) },
+                .Rotation => { rot_c = sample_quat(ch, time) },
+                .Scale => { sc_c = sample_vec3(ch, time) },
             }
         }
-        if !over_a && !over_b && !over_c {
-            locals.push(nd.local)
+        if !over_c {
+            out.push(cap)
         } else {
-            let tr_ab = tr_a.lerp(tr_b, fab)
-            let sc_ab = sc_a.lerp(sc_b, fab)
-            let rot_ab = math.Quat.slerp(rot_a, rot_b, fab)
-            let tr = tr_ab.lerp(tr_c, fc)
-            let sc = sc_ab.lerp(sc_c, fc)
-            let rot = math.Quat.slerp(rot_ab, rot_c, fc)
+            out.push(GlbLocals {
+                translation: cap.translation.lerp(tr_c, f),
+                rotation: math.Quat.slerp(cap.rotation, rot_c, f),
+                scale: cap.scale.lerp(sc_c, f),
+            })
+        }
+    }
+    out
+}
+
+/// Evaluates the pose from a capture blended toward a clip. `capture`
+/// must have one entry per scene node (from glb_rigged_scene_capture_blend
+/// or glb_rigged_scene_capture_toward). The result is
+/// lerp(capture, clip_pose, blend) per node TRS, then the hierarchy and
+/// palette are rebuilt. `blend` is clamped to [0,1]; non-finite gives 0.
+pub fn glb_rigged_scene_pose_from_capture(scene: GlbRiggedScene, capture: [GlbLocals], clip: u64, time: f32, blend: f32) -> GlbPose fails { GlbError } {
+    if clip >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip, count: scene.animations.len() } }
+    if !std.f32.is_finite(time) { fail .NonFiniteTime }
+    let n = scene.nodes.len()
+    if capture.len() != n { fail .IndexOutOfRange { index: capture.len(), len: n } }
+    let f = if std.f32.is_finite(blend) { std.f32.clamp(blend, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let anim = scene.animations[clip]
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let nd = scene.nodes[i]
+        let cap = capture[i]
+        if !nd.has_trs {
+            for ch in anim.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            locals.push(nd.local)
+            continue
+        }
+        let tr_c = nd.translation
+        let rot_c = nd.rotation
+        let sc_c = nd.scale
+        let over_c = false
+        for ch in anim.channels {
+            if ch.node != i { continue }
+            over_c = true
+            match ch.path {
+                .Translation => { tr_c = sample_vec3(ch, time) },
+                .Rotation => { rot_c = sample_quat(ch, time) },
+                .Scale => { sc_c = sample_vec3(ch, time) },
+            }
+        }
+        if !over_c {
+            locals.push(math.Mat4.from_scale_rotation_translation(cap.scale, cap.rotation, cap.translation))
+        } else {
+            let tr = cap.translation.lerp(tr_c, f)
+            let sc = cap.scale.lerp(sc_c, f)
+            let rot = math.Quat.slerp(cap.rotation, rot_c, f)
             locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
         }
     }
@@ -2836,7 +2918,6 @@ pub fn glb_rigged_scene_pose_blend3_clips(scene: GlbRiggedScene, clip_a: u64, ti
     }
     GlbPose { node_world: world, joint_palette: palette }
 }
-
 /// Sampled locals of a clip: rest TRS of each node, overridden
 /// by the clip channels at `t`. Shared by retargeting and layers.
 priv fn rigged_scene_clip_locals(scene: GlbRiggedScene, anim: GlbAnimation, t: f32) -> Vec<math.Mat4> fails { GlbError } {
