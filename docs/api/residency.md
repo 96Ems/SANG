@@ -26,18 +26,21 @@ so the same state always gives the same plan (same input, same bits).
   `ResidencyPlan { refused, load, keep, cancel, free }`. After a non-refused
   plan, `ram_used <= ram_budget` and `vram_used <= vram_budget` hold.
 - Pinned items (`residency_pin`) are never cancelled nor evicted. When the
-  strict minimum (pinned + current zone) exceeds a budget, the plan refuses
-  with a typed reason (`ResidencyRefusal.RamBudget` or
-  `ResidencyRefusal.VramBudget`) instead of freeing what is in use.
+  strict minimum (pinned + current zone + warm in-flight or resident items)
+  exceeds a budget, the plan refuses with a typed reason
+  (`ResidencyRefusal.RamBudget` or `ResidencyRefusal.VramBudget`) instead of
+  freeing what is in use.
 - Eviction follows GreedyDual-Size (Cao and Irani, "Cost-Aware WWW Proxy
   Caching Algorithms", USITS 1997): value `h = cost / size * 1024 + L` in
   fixed point, `L` a clock that increases at each eviction; the lowest `h`
   is evicted first, ties by zone priority then id. `residency_touch`
   refreshes `h` on a use.
 - Hysteresis: a zone that stops being current or preload stays warm for
-  `hysteresis_ticks` ticks; warm items are evicted last and their in-flight
-  loads are not cancelled, so a player standing on a zone edge does not
-  oscillate load/free. The budget always wins over warmth.
+  `hysteresis_ticks` ticks; warm items are evicted last, their in-flight
+  loads are not cancelled, and while warm they count in the strict minimum,
+  so a player standing on a zone edge does not oscillate load/free: when
+  keeping them would exceed a budget the plan refuses with a typed reason.
+  The budget always wins over warmth.
 - `residency_mark_loaded` and `residency_mark_failed` report the outcome of
   an in-flight load; `residency_resize` replaces declared sizes with measured
   payload bytes and adjusts the counters (checked sums: an overflowing
