@@ -132,16 +132,37 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
 - The deferred G-buffer has four colour targets (13 bytes per sample, limit 32),
   and the command stream carries up to four targets per pass. A pass with more is
   refused with `GPU_ERR_PASS_TARGETS` (25), not dropped.
-- Not done for point 16 (each is a separate change):
-  - **Environment (IBL) with textured models.** `--hdr-env`, `--hdr-neon`,
-    `--hdr-wet`, `--hdr-fog` route the model through the static loader, which
-    refuses texture references (`1 texture reference(s) not supported`).
-  - **Wet ground with textured models.** Same route: the puddle effect is not
-    available with metallicRoughness or occlusion maps on the model.
+- Point 16 status and remaining limits:
+  - **Environment (IBL) and wet detail on uploaded textured models.** The R2
+    `fs_gbuffer_tex` path reads the real metallicRoughness map (G roughness,
+    B metal). IBL=512 and MODEL_WET=1024 are separate opt-ins, both off by
+    default; MODEL_WET applies `env_apply_detail` only together with
+    DETAIL/WET and keeps the original G-buffer write in its else branch. The
+    older merged/static loader route does not gain these features.
   - **Normal maps on cutouts.** The cutout passes sample base colour and normal
     maps only; occlusion, metallicRoughness and emissive are not applied there.
-  - **Foliage.** Alpha MASK is not implemented, so foliage cards and cutouts
-    from glTF are opaque.
+  - **Foliage / alpha MASK.** MASK and `alphaCutoff` (default 0.5) are
+    implemented on the uploaded R2 forward/deferred geometry passes and in a
+    lazy depth-only shadow pass. doubleSided keeps the back-face normal flip;
+    BLEND and unknown modes are typed refusals. OPAQUE ignores `alphaCutoff`
+    and keeps its original output. MASK base-colour mip chains now have
+    coverage-preserving variants per exact cutoff; OPAQUE users and non-MASK
+    textures retain the original chain bit for bit. For an 8x8 card with 16/64
+    opaque texels (25 %), the adjusted chain has exactly 16/64, 4/16 and 1/4
+    survivors at levels 0, 1 and 2 (zero-texel tolerance). Level 3 is 1x1:
+    25 % is not representable there, so the half-up target is zero and the
+    original alpha 64/255 remains below the default 0.5 cutoff. This is the
+    explicit last-useful-level boundary, not a claim that every fraction can
+    survive every level. Equal-alpha choices use a deterministic spatial hash;
+    synchronous and progressive loads are pixel-identical. A complementary
+    8x8 checkerboard with 50 % of texels at alpha 128 averages to 64 throughout
+    the original coarse chain and is discarded; the adjusted chain keeps 8/16,
+    2/4 and 1/1 survivors at levels 1, 2 and 3, with level-3 alpha 128. At a
+    forced coarse LOD the rendered before/after captures contain 0 and 4 green
+    pixels respectively, and the original and nearest-neighbor-enlarged PNGs
+    were inspected. Disabling the adjustment makes both proofs fail; restoring
+    the exact file SHA makes them pass again. Alpha-to-coverage and blended
+    foliage are not implemented.
   - **GGX energy.** The engine's Smith-Schlick G (k = alpha/2) loses energy
     against exact height-correlated Smith. At alpha 0.5 the directional albedo
     is 0.661 against 0.688 at normal incidence (about 4 % less) and 0.608
@@ -149,8 +170,11 @@ MikkTSpace (MIT, (c) 2011-2022 Masaki SUMI) is the convention reference.
     normal incidence, but at 60 degrees the values are 0.409 against 0.451
     (about 9 % less). Multi-scattering compensation is absent.
   - **Merged static geometry (R1, textured).** The merged pass samples only the
-    base colour map. Normal, metallicRoughness, occlusion and emissive maps are
-    not applied to merged static geometry; they apply to rigged and legacy models.
+    base colour map and has no per-material metallicRoughness slots. Normal,
+    metallicRoughness, occlusion and emissive maps are not applied there; the
+    inert MR reads formerly claimed on this path were removed instead of being
+    presented as support. Real MR maps apply to uploaded R2 rigged and legacy
+    models.
 
 Public names added by this increment:
 
@@ -163,6 +187,11 @@ Public names added by this increment:
 | `GPU_MATERIAL_WORDS` | `sang.render`: 8 words per material in the per-material table |
 | `gpu_material_word` | `(data, mi, wi) -> u32`: word `wi` of material `mi` (layout above) |
 | `GPU_FMT_R8` | `sang.core.render_api`: format code 8, R8Unorm (the occlusion target of the deferred G-buffer) |
+| `GlbAlphaMode`, `GlbMaterial.alpha_mode`, `GlbMaterial.alpha_cutoff` | `sang.assets.gltf`: OPAQUE/MASK representation; cutoff read only for MASK, default 0.5; BLEND is a typed refusal |
+| `GPU_MAT_ALPHA_MASK`, `gpu_mat_alpha_cutoff` | `sang.render`: cutout flag bit 4 and CPU mirror of the cutoff packed in flag bits 8..31 |
+| `GPU_TEX_ALPHA_ORIGINAL`, `GpuStagedTexture.alpha_cutoff_bits`, `PendingTexture.alpha_cutoff_bits` | `sang.render`: sentinel preserving the exact input chain, or the 24-bit MASK cutoff requesting an independent coverage-preserving copy |
+| `gpu_model_bind_alpha_textures` | `(move data, tex_ids) -> (GpuModelData, Vec<u64>)` (needs GpuHost, fails GlbError): binds original ids unchanged and returns owned synthetic MASK-variant ids; without MASK it is the pure bind with an empty list |
+| `gpu_free_textures` | `(ids) -> ()` (needs GpuHost): releases every nonzero id, ignoring unknown or stale ids; cleanup companion for the variant list |
 | `GPU_PASS_TARGETS_MAX`, `GPU_ERR_PASS_TARGETS`, `GPU_STREAM_PASS_TARGETS` | `sang.render`: four colour targets per pass, the explicit refusal code 25, and the stream flag that reports it |
 | `gpu_submit_stream` | `(words, code) -> u64` (needs GpuHost): runs a command stream; returns 0 when it ran, else the refusal code (25 for a pass with more than four colour targets) and records it |
 | `gpu_stream_code_for` | `(code, stream_error) -> u64`: the refusal code of a command stream; a pass with too many targets reports `GPU_ERR_PASS_TARGETS` |

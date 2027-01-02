@@ -199,6 +199,27 @@ registry still uploads GLB models and textures through `GpuHost` and
 Tests and headless captures use it; the async demo compares its final image
 against the sync one byte for byte. [slice 1]
 
+MASK base-colour textures add synthetic `PendingTexture` indices, one per
+(source texture, exact 24-bit cutoff) pair. Materials with the same pair share
+a variant; different cutoffs never share one. The original index and chain are
+kept when an OPAQUE base colour or another map still references them, and are
+dropped otherwise. `tex_ids` and `resource_tex_ids` include these
+synthetic indices, with zeroes in unused gaps. Staged registration adjusts an
+independent copy, so synchronous and progressive loads consume the same
+worker result and produce identical pixels and logical slots. Non-MASK textures
+use `GPU_TEX_ALPHA_ORIGINAL` and remain byte-identical. Quality levels compose
+with the variants: the mip truncation happens first in the loader and each
+variant clones the already-truncated chain, so a `base_level` load registers
+variant textures with the truncated dimensions and a coverage adjustment
+computed from the truncated base level (test: MASK variants at quality level
+1 keep coverage and dimensions).
+
+Direct uploads can call
+`gpu_model_bind_alpha_textures(data, original_ids)`, which returns the bound
+model plus the owned synthetic ids; release that second list with
+`gpu_free_textures`. Original ids remain caller-owned. With no MASK base
+colour the variant list is empty and the pure bind is used unchanged.
+
 ## Decisive measurement [slice 1]
 
 `examples/resload` loads the five GLB models of `assets/models/`

@@ -247,7 +247,7 @@ fn env_tri_v(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (ws.z > 0.05) { v = v + env_noise2(vec2<f32>(p.x, p.y) + vec2<f32>(9.2, 17.4)) * ws.z; }
     return v;
 }
-fn env_apply_detail(wp: vec3<f32>, n_in: vec3<f32>, base_in: vec3<f32>, rough_in: f32) -> EnvSurf {
+fn env_apply_detail(wp: vec3<f32>, n_in: vec3<f32>, base_in: vec3<f32>, rough_in: f32, metallic_in: f32) -> EnvSurf {
     var n = env_norm(n_in);
     var base = base_in;
     var rough = clamp(rough_in, 0.0, 1.0);
@@ -260,14 +260,25 @@ fn env_apply_detail(wp: vec3<f32>, n_in: vec3<f32>, base_in: vec3<f32>, rough_in
     if ((env.flags.x & 4u) != 0u) {
         var puddle = env_puddle_mask(wp, n, env.wet.x);
         if (env.dry[0].w < -6.5) { puddle = puddle * env_puddle_dry(wp.xz); }
+        // A pool levels the normal only on near-flat ground: on a slope the
+        // water follows the slope, otherwise a 45-degree ramp (mask up ~0.99)
+        // reads as a false flat mirror. flat is exactly 1.0 for n.y >= 0.999
+        // (clamped smoothstep), so flat ground keeps the previous bits:
+        // puddle * k * 1.0 == puddle * k in IEEE. The roughness drop is kept
+        // on every slope (wet look); only the straightening is gated.
+        let flat = env_smoothstep(0.94, 0.999, n.y);
+        // Wet albedo darkening is for porous (dielectric) materials only:
+        // metal keeps its base color (its reflectance is the specular F0).
+        // metallic == 0 keeps the previous bits: puddle * 1.0 == puddle.
+        let damp = puddle * (1.0 - clamp(metallic_in, 0.0, 1.0));
         if (env.dry[0].z < -6.5) {
-            base = mix(base, base * 0.38, puddle);
+            base = mix(base, base * 0.38, damp);
             rough = mix(rough, 0.16, puddle);
-            n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.72));
+            n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.72 * flat));
         } else {
-            base = mix(base, base * 0.88, puddle);
+            base = mix(base, base * 0.88, damp);
             rough = mix(rough, 0.075, puddle);
-            n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.97));
+            n = env_norm(mix(n, vec3<f32>(0.0, 1.0, 0.0), puddle * 0.97 * flat));
         }
     }
     return EnvSurf(base, rough, n);
@@ -282,6 +293,11 @@ const WGSL_R1_DETAIL_BIND2: str = r"
 @group(2) @binding(0) var<uniform> env: Env;
 "
 
+/// Uploaded models: the environment shares the frame group, binding 1.
+const WGSL_R2_ENV_BIND: str = r"
+@group(0) @binding(1) var<uniform> env: Env;
+"
+
 const WGSL_R1_DETAIL_FS: str = r"
 @fragment
 fn fs_gbuffer_detail(in: FIn) -> GOut {
@@ -291,7 +307,7 @@ fn fs_gbuffer_detail(in: FIn) -> GOut {
     let nl = length(in.normal);
     if (nl > 0.0) { n = in.normal / nl; }
     if (!in.front) { n = -n; }
-    let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0));
+    let surf = env_apply_detail(in.world_pos, n, m.base_color.rgb, clamp(m.roughness, 0.0, 1.0), clamp(m.metallic, 0.0, 1.0));
     var out: GOut;
     out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false, false);
     out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));
@@ -314,7 +330,10 @@ fn fs_gbuffer_detail_tex(in: FIn) -> GOut {
     if (!in.front) { n = -n; }
     let tex = sample_base_color(in.mat_ix, in.uv, dx, dy);
     let base = m.base_color.rgb * tex;
-    let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0));
+    // The merged material table has no extra-map rows (need_material_textures
+    // binds the shared NONE table): MR maps are read on the uploaded-model
+    // path, not here. Keep the material factors on this merged path.
+    let surf = env_apply_detail(in.world_pos, n, base, clamp(m.roughness, 0.0, 1.0), clamp(m.metallic, 0.0, 1.0));
     var out: GOut;
     out.g0 = gbuf_pack(surf.n, clamp(surf.rough, 0.0, 1.0), false, false);
     out.g1 = vec4<f32>(surf.base, clamp(m.metallic, 0.0, 1.0));

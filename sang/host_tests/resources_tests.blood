@@ -204,3 +204,243 @@ test "resource: slots include base color and normal maps in one pool" {
     assert a.mat_normal_slots[0u64] == 1u32
     assert a.mat_normal_scales[0u64] == 0.5f32
 }
+
+priv fn resource_alpha_png() -> Vec<u8> {
+    [137u8,80u8,78u8,71u8,13u8,10u8,26u8,10u8,0u8,0u8,0u8,13u8,73u8,72u8,68u8,82u8,0u8,0u8,0u8,8u8,0u8,0u8,0u8,8u8,8u8,6u8,0u8,0u8,0u8,196u8,15u8,190u8,139u8,0u8,0u8,0u8,23u8,73u8,68u8,65u8,84u8,120u8,218u8,99u8,208u8,184u8,19u8,240u8,31u8,31u8,102u8,32u8,70u8,1u8,94u8,60u8,36u8,20u8,0u8,0u8,66u8,150u8,100u8,241u8,80u8,245u8,65u8,25u8,0u8,0u8,0u8,0u8,73u8,69u8,78u8,68u8,174u8,66u8,96u8,130u8]
+}
+
+priv fn resource_alpha_glb(include_opaque: bool) -> Vec<u8> {
+    let mats = if include_opaque {
+        r#"{"name":"half","alphaMode":"MASK","alphaCutoff":0.5,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},{"name":"opaque","alphaMode":"OPAQUE","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},{"name":"quarter","alphaMode":"MASK","alphaCutoff":0.25,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#
+    } else {
+        r#"{"name":"half","alphaMode":"MASK","alphaCutoff":0.5,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},{"name":"quarter","alphaMode":"MASK","alphaCutoff":0.25,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#
+    }
+    let texs = r#"{"source":0}"#
+    let imgs = r#"{"mimeType":"image/png","bufferView":9}"#
+    let prims = if include_opaque {
+        r#"{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"TEXCOORD_0":8},"indices":4,"mode":4,"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"TEXCOORD_0":8},"indices":4,"mode":4,"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"TEXCOORD_0":8},"indices":4,"mode":4,"material":2}"#
+    } else {
+        r#"{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"TEXCOORD_0":8},"indices":4,"mode":4,"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"TEXCOORD_0":8},"indices":4,"mode":4,"material":1}"#
+    }
+    nm2_glb_prims(mats, texs, imgs, resource_alpha_png(), resource_alpha_png(), prims)
+}
+
+priv fn resource_alpha_write(path: str, include_opaque: bool) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.write(path, resource_alpha_glb(include_opaque))?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+priv fn resource_assert_same_texture(a: u64, b: u64) needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    for level in 0..4u64 {
+        let w = amask_level_size(8u64, level)
+        let h = amask_level_size(8u64, level)
+        for y in 0..h {
+            for x in 0..w {
+                let pa = sang.render.gpu_tex_read_pixel(a, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                let pb = sang.render.gpu_tex_read_pixel(b, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                assert pa.0 == pb.0 && pa.1 == pb.1 && pa.2 == pb.2 && pa.3 == pb.3
+            }
+        }
+    }
+}
+
+priv fn resource_logical_slots(model: u64, tex_ids: [u64]) -> (Vec<u32>, Vec<u64>) needs { sang.core.render_api.GpuHost } {
+    let (mat_slots, slot_textures) = sang.render.gpu_model_tex_slots(model)
+    let logical: Vec<u64> = []
+    for id in slot_textures {
+        let found = for i in 0..tex_ids.len() {
+            if tex_ids[i] == id { break i }
+        } else {
+            999u64
+        }
+        logical.push(found)
+    }
+    (mat_slots, logical)
+}
+
+priv fn resource_assert_alpha_pair(sync_ids: [u64], progressive_ids: [u64]) needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    assert sync_ids.len() == 3u64 && progressive_ids.len() == 3u64
+    for i in 0..3u64 {
+        assert sync_ids[i] != 0u64 && progressive_ids[i] != 0u64
+        resource_assert_same_texture(sync_ids[i], progressive_ids[i])
+    }
+    assert amask_coverage(sync_ids[0u64], 2u64, 128u64) == 2u64
+    assert amask_coverage(sync_ids[1u64], 2u64, 128u64) == 1u64
+    assert amask_coverage(sync_ids[2u64], 2u64, 64u64) == 1u64
+    assert amask_coverage(sync_ids[0u64], 3u64, 64u64) == 1u64
+    assert amask_coverage(sync_ids[1u64], 3u64, 128u64) == 0u64
+    assert amask_coverage(sync_ids[2u64], 3u64, 64u64) == 0u64
+}
+
+test "resource: MASK mip variants are identical in sync and progressive loads" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let path = "out/resource-alpha-coverage.glb"
+        assert resource_alpha_write(path, true) == 0u64
+        let sync = sang.render.resource_load_sync(path, 91u64, 0u64)
+        assert sync.err == sang.render.RES_ERR_NONE
+        assert sync.model_id != 0u64
+        assert sync.tex_ids.len() == 3u64
+
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let id = sang.core.resources.resource_request(mut reg, req, path)
+        assert id == 1u64
+        let loaded = sang.render.resource_load_one(sang.render.ResourceRequest { id: id, kind: sang.render.RES_REQ_MODEL, path: path, generation: 0u64 })
+        assert loaded.err == sang.render.RES_ERR_NONE
+        assert loaded.model is .Some
+        assert loaded.textures.len() == 3u64
+        assert loaded.textures[0u64].alpha_cutoff_bits == sang.render.GPU_TEX_ALPHA_ORIGINAL
+        assert loaded.textures[1u64].alpha_cutoff_bits == amask_cutoff_bits(0.5f32)
+        assert loaded.textures[2u64].alpha_cutoff_bits == amask_cutoff_bits(0.25f32)
+        sang.core.resources.resource_test_inject(mut reg, move loaded)
+        let guard = 0u64
+        while guard < 100000u64 {
+            let _ = sang.core.resources.resource_poll(mut reg, res, 37u64)
+            if sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            guard += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        let progressive_model = sang.core.resources.resource_model_id(reg, id)
+        let progressive_ids = sang.core.resources.resource_tex_ids(reg, id)
+        assert progressive_model != 0u64
+        resource_assert_alpha_pair(sync.tex_ids.view_of(), progressive_ids.view_of())
+        let sync_slots = resource_logical_slots(sync.model_id, sync.tex_ids.view_of())
+        let progressive_slots = resource_logical_slots(progressive_model, progressive_ids.view_of())
+        assert sync_slots.1.len() == 3u64 && progressive_slots.1.len() == 3u64
+        assert sync_slots.1[0u64] == 1u64 && sync_slots.1[1u64] == 0u64 && sync_slots.1[2u64] == 2u64
+        assert progressive_slots.1[0u64] == 1u64 && progressive_slots.1[1u64] == 0u64 && progressive_slots.1[2u64] == 2u64
+        assert sync_slots.0[0u64] == 0u32 && sync_slots.0[1u64] == 1u32 && sync_slots.0[2u64] == 2u32
+        assert progressive_slots.0[0u64] == 0u32 && progressive_slots.0[1u64] == 1u32 && progressive_slots.0[2u64] == 2u32
+        let msg = "resource_alpha sync_progressive=identical half_l2="
+        std.text.push_u64(mut msg, amask_coverage(sync.tex_ids[1u64], 2u64, 128u64))
+        msg.push(" quarter_l2=")
+        std.text.push_u64(mut msg, amask_coverage(sync.tex_ids[2u64], 2u64, 64u64))
+        msg.push(" opaque_l2=")
+        std.text.push_u64(mut msg, amask_coverage(sync.tex_ids[0u64], 2u64, 128u64))
+        std.sys.Stdio.eprintln(msg)
+
+        let mask_only_path = "out/resource-alpha-mask-only.glb"
+        assert resource_alpha_write(mask_only_path, false) == 0u64
+        let mask_only = sang.render.resource_load_one(sang.render.ResourceRequest { id: 92u64, kind: sang.render.RES_REQ_MODEL, path: mask_only_path, generation: 0u64 })
+        assert mask_only.err == sang.render.RES_ERR_NONE
+        assert mask_only.textures.len() == 2u64
+        assert mask_only.textures[0u64].gltf_texture == 1u64
+        assert mask_only.textures[1u64].gltf_texture == 2u64
+        assert mask_only.textures[0u64].alpha_cutoff_bits == amask_cutoff_bits(0.5f32)
+        assert mask_only.textures[1u64].alpha_cutoff_bits == amask_cutoff_bits(0.25f32)
+
+        assert sang.render.gpu_free_model(sync.model_id)
+        assert sang.render.gpu_free_model(progressive_model)
+        sang.render.gpu_free_textures(sync.tex_ids.view_of())
+        sang.render.gpu_free_textures(progressive_ids.view_of())
+        let drain = 0u64
+        while drain < 1024u64 {
+            let got = req.try_recv()
+            match got {
+                .Ok(_) => { drain += 1u64 },
+                .Err(_) => { break },
+            }
+        }
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "resource: MASK variants at quality level 1 keep coverage and dimensions" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let path = "out/resource-alpha-level1.glb"
+        assert resource_alpha_write(path, true) == 0u64
+        // Full quality reference and the level-1 load, both on the GPU.
+        let full = sang.render.resource_load_sync(path, 93u64, 0u64)
+        assert full.err == sang.render.RES_ERR_NONE
+        assert full.tex_ids.len() == 3u64
+        let lvl1 = sang.render.resource_load_sync(path, 94u64, 1u64)
+        assert lvl1.err == sang.render.RES_ERR_NONE
+        assert lvl1.tex_ids.len() == 3u64
+        // Dimensions through the worker result: at level 1 every chain
+        // starts one mip lower (8x8 with 4 levels becomes 4x4 with 3),
+        // variants included, so the variants derive from the truncated
+        // chain and not from the full one.
+        let dims0 = sang.render.resource_load_one(sang.render.ResourceRequest { id: 95u64, kind: sang.render.RES_REQ_MODEL, path: path.clone(), generation: 0u64, base_level: 0u64 })
+        let dims1 = sang.render.resource_load_one(sang.render.ResourceRequest { id: 96u64, kind: sang.render.RES_REQ_MODEL, path: path.clone(), generation: 0u64, base_level: 1u64 })
+        assert dims0.err == sang.render.RES_ERR_NONE
+        assert dims1.err == sang.render.RES_ERR_NONE
+        assert dims0.textures.len() == 3u64
+        assert dims1.textures.len() == 3u64
+        let i = 0u64
+        while i < 3u64 {
+            assert dims0.textures[i].width == 8u64
+            assert dims0.textures[i].height == 8u64
+            assert dims0.textures[i].levels == 4u64
+            assert dims1.textures[i].width == 4u64
+            assert dims1.textures[i].height == 4u64
+            assert dims1.textures[i].levels == 3u64
+            assert dims1.textures[i].alpha_cutoff_bits == dims0.textures[i].alpha_cutoff_bits
+            i += 1u64
+        }
+        assert dims1.textures[0u64].alpha_cutoff_bits == sang.render.GPU_TEX_ALPHA_ORIGINAL
+        assert dims1.textures[1u64].alpha_cutoff_bits == amask_cutoff_bits(0.5f32)
+        assert dims1.textures[2u64].alpha_cutoff_bits == amask_cutoff_bits(0.25f32)
+        // The truncated tail is bit-identical: the level-1 original at mip L
+        // carries the exact pixels of the full original at mip L+1.
+        let l = 0u64
+        while l < 3u64 {
+            let w = amask_level_size(4u64, l)
+            let h = amask_level_size(4u64, l)
+            let y = 0u64
+            while y < h {
+                let x = 0u64
+                while x < w {
+                    let pa = sang.render.gpu_tex_read_pixel(lvl1.tex_ids[0u64], l, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                    let pb = sang.render.gpu_tex_read_pixel(full.tex_ids[0u64], l + 1u64, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                    assert pa.0 == pb.0 && pa.1 == pb.1 && pa.2 == pb.2 && pa.3 == pb.3
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            l += 1u64
+        }
+        // Coverage conserved: each variant keeps the survivor fraction of the
+        // TRUNCATED base level (the level-1 original mip 0) at every mip,
+        // rounded half-up, at its own cutoff threshold.
+        let v = 1u64
+        while v < 3u64 {
+            let bits = dims1.textures[v].alpha_cutoff_bits
+            let thr = (bits.to_u64() * 255u64 + 16_777_213u64) / 16_777_214u64
+            let base = 0u64
+            let y0 = 0u64
+            while y0 < 4u64 {
+                let x0 = 0u64
+                while x0 < 4u64 {
+                    let p0 = sang.render.gpu_tex_read_pixel(lvl1.tex_ids[0u64], 0u64, x0, y0) ?? (0u64, 0u64, 0u64, 0u64)
+                    if p0.3 >= thr { base += 1u64 }
+                    x0 += 1u64
+                }
+                y0 += 1u64
+            }
+            let m = 0u64
+            while m < 3u64 {
+                let side = amask_level_size(4u64, m)
+                let count = side * side
+                let want = (base * count + 8u64) / 16u64
+                assert amask_coverage(lvl1.tex_ids[v], m, thr) == want
+                m += 1u64
+            }
+            v += 1u64
+        }
+        // Cleanup.
+        assert sang.render.gpu_free_model(full.model_id)
+        assert sang.render.gpu_free_model(lvl1.model_id)
+        sang.render.gpu_free_textures(full.tex_ids.view_of())
+        sang.render.gpu_free_textures(lvl1.tex_ids.view_of())
+    }
+}
+
