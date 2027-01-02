@@ -1,0 +1,708 @@
+namespace loco_proof
+
+// ============================================================================
+// loco_proof — locomotion captures through the real chain on cyborg-rig.glb:
+//   animation graph (sang.anim.graph) -> pose (sang.assets.gltf)
+//   -> support-foot lock (sang.anim.ik.foot_lock_solve, phase-driven) and
+//   weighted arm IK (limb_solve_weighted)
+//   -> joint palette (kept consistent by the IK writes) -> skin
+//   -> software render (shot.blood, sang.render.glb_render) -> PNG.
+// Environment boxes are drawn through the same raster path (project_point +
+// tri_solid + rasterize_triangles_rgb), split into a before/after painter
+// group so side-view occlusion stays correct; large surfaces are tiled.
+// ============================================================================
+
+const MODEL: str = "assets/models/cyborg-rig.glb"
+const DT: f32 = 0.016666667f32
+const MODE_WALK: u8 = 0u8
+const MODE_FADE: u8 = 1u8
+const MODE_LIFT: u8 = 2u8
+const MODE_DOOR: u8 = 3u8
+const MODE_CRATE: u8 = 4u8
+
+/// One environment box drawn by the software raster path. The after field
+/// selects the painter group: false draws before the character, true after.
+@derive(Copy)
+struct LocoBox {
+    c: math.Vec3
+    h: math.Vec3
+    yaw: f32
+    pitch: f32
+    r: f32
+    g: f32
+    b: f32
+    after: bool
+}
+
+/// Phase window [lo, hi) of a foot stance in a walk cycle (hi may exceed 1:
+/// the window wraps past the end of the cycle). lo == hi == 0: empty.
+@derive(Copy)
+struct PhaseWindow {
+    lo: f32
+    hi: f32
+}
+
+/// Fixed per-scenario data.
+struct LocoSetup {
+    scenario: str
+    mode: u8
+    scene: sang.assets.gltf.GlbRiggedScene
+    rig: sang.anim.ik.BodyRig
+    world: sang.collision.CollisionWorld
+    feet: [sang.anim.ik.FootContact; 2]
+    pelvis: u64
+    root: u64
+    leg_l: sang.anim.ik.Limb
+    leg_r: sang.anim.ik.Limb
+    arm_l: sang.anim.ik.Limb
+    arm_r: sang.anim.ik.Limb
+    clip_walk: u64
+    clip_run: u64
+    clip_idle: u64
+    dur_walk: f32
+    dur_run: f32
+    dur_idle: f32
+    v_walk: f32
+    v_run: f32
+    la_l: f32
+    lb_l: f32
+    la_r: f32
+    lb_r: f32
+    boxes: Vec<LocoBox>
+    crate_idx: u64
+    door_idx: u64
+    plat_idx: u64
+    eye_off: math.Vec3
+    target_off: math.Vec3
+    half_h: f32
+    speed: f32
+    start: math.Vec3
+    win_walk_l: PhaseWindow
+    win_walk_r: PhaseWindow
+    win_run_l: PhaseWindow
+    win_run_r: PhaseWindow
+    cam_fixed: bool
+    sole_l: math.Vec3
+    sole_r: math.Vec3
+    arm_la: f32
+    arm_lb: f32
+}
+
+/// Mutable character state, folded into the per-frame hash.
+struct LocoChar {
+    graph: sang.anim.graph.AnimGraph
+    pos: math.Vec3
+    prev_drop: f32
+    walk_t: f32
+    run_t: f32
+    run_w: f32
+    fading: bool
+    tick: u64
+    slide_l: f32
+    slide_r: f32
+    gap_max: f32
+    gap_min: f32
+    knee_min: f32
+    bone_err: f32
+    hand_gap: f32
+    hand_pos: math.Vec3
+    hash: u64
+    plat_y: f32
+    crate_z: f32
+    door_th: f32
+    last_sole_l: math.Vec3
+    last_sole_r: math.Vec3
+    planted_l: bool
+    planted_r: bool
+    locks: [sang.anim.ik.FootLock; 2]
+    lock_gap_max: f32
+}
+
+/// One simulated frame: the posed (and IK-solved) character plus witnesses.
+struct LocoFrame {
+    pose: sang.assets.gltf.GlbPose
+    char: LocoChar
+    sole_l: math.Vec3
+    sole_r: math.Vec3
+    gap_l: f32
+    gap_r: f32
+}
+
+priv fn lp_print(move msg: str) -> () needs { std.sys.Stdio } {
+    let s = msg
+    s.push("\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+    ()
+}
+
+priv fn lp_find(scene: sang.assets.gltf.GlbRiggedScene, name: str) -> u64 {
+    let i = 0u64
+    while i < scene.nodes.len() {
+        if scene.nodes[i].name == name { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn lp_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+priv fn lp_hash_f32(h: u64, v: f32) -> u64 {
+    lp_mix(h, v.to_bits().to_u64())
+}
+
+priv fn lp_hash_vec(h: u64, v: math.Vec3) -> u64 {
+    let h2 = lp_hash_f32(h, v.x)
+    let h3 = lp_hash_f32(h2, v.y)
+    lp_hash_f32(h3, v.z)
+}
+
+priv fn lp_wrap(t: f32, dur: f32) -> f32 {
+    if dur <= 0.0f32 { return t }
+    let u = t - std.f32.floor(t / dur) * dur
+    if u < 0.0f32 { u + dur } else { u }
+}
+
+
+
+/// Average forward root speed that keeps the lower sole world-stationary
+/// during stance for one clip (demo calibration for the fade scenarios).
+priv fn lp_clip_speed(scene: sang.assets.gltf.GlbRiggedScene, clip: u64, dur: f32, foot_l: u64, foot_r: u64, sole: math.Vec3) -> f32 fails { sang.assets.gltf.GlbError } {
+    // Stance-based calibration: over one cycle, each foot's backward drift
+    // while it is the low foot gives the extra root speed that keeps it
+    // planted. ~0 means the clip already carries root motion (no extra
+    // speed needed); the caller prints the value for diagnosis.
+    let best = 0.0f32
+    let f = 0u64
+    while f < 2u64 {
+        let foot = if f == 0u64 { foot_l } else { foot_r }
+        let n = 24u64
+        let ymin = 1e9f32
+        let i = 0u64
+        while i < n {
+            let p = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, dur * (i.to_f32() / n.to_f32()))?
+            let s = p.node_world[foot].transform_point3(sole)
+            if s.y < ymin { ymin = s.y }
+            i += 1u64
+        }
+        let z0 = 0.0f32
+        let z1 = 0.0f32
+        let t0 = 0.0f32
+        let t1 = 0.0f32
+        let started = false
+        let j = 0u64
+        while j < n {
+            let tt = dur * (j.to_f32() / n.to_f32())
+            let p = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, tt)?
+            let s = p.node_world[foot].transform_point3(sole)
+            if s.y <= ymin + 0.02f32 {
+                if !started { z0 = s.z; t0 = tt; started = true }
+                z1 = s.z
+                t1 = tt
+            }
+            j += 1u64
+        }
+        if started && t1 > t0 + 0.0001f32 {
+            let v = (z0 - z1) / (t1 - t0)
+            if v > best { best = v }
+        }
+        f += 1u64
+    }
+    if !std.f32.is_finite(best) || best < 0.15f32 { 0.0f32 } else { best }
+}
+
+/// Longest contiguous circular run of phases where the foot sole stays within
+/// 3 cm of its cycle minimum: the stance window of the clip for that foot.
+/// Empty window (lo == hi == 0) when the foot never comes down.
+priv fn lp_stance_window(scene: sang.assets.gltf.GlbRiggedScene, clip: u64, dur: f32, foot_end: u64, sole: math.Vec3) -> PhaseWindow fails { sang.assets.gltf.GlbError } {
+    let n = 48u64
+    let ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let p = sang.assets.gltf.glb_rigged_scene_pose_clip_at(scene, clip, dur * (i.to_f32() / n.to_f32()))?
+        let s = p.node_world[foot_end].transform_point3(sole)
+        ys.push(s.y)
+        i += 1u64
+    }
+    let ymin = 1e9f32
+    let i = 0u64
+    while i < n {
+        if ys[i] < ymin { ymin = ys[i] }
+        i += 1u64
+    }
+    let below: Vec<bool> = Vec.with_capacity<bool>(n)
+    let total = 0u64
+    let i = 0u64
+    while i < n {
+        let b = ys[i] <= ymin + 0.03f32
+        below.push(b)
+        if b { total += 1u64 }
+        i += 1u64
+    }
+    if total == 0u64 { return PhaseWindow { lo: 0.0f32, hi: 0.0f32 } }
+    if total == n { return PhaseWindow { lo: 0.0f32, hi: 1.0f32 } }
+    let best_start = 0u64
+    let best_len = 0u64
+    let i = 0u64
+    while i < n {
+        let prev = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+        if below[i] && !below[prev] {
+            let len = 0u64
+            let j = i
+            let walking = true
+            while walking && len < n {
+                if below[j] {
+                    len += 1u64
+                    j += 1u64
+                    if j >= n { j = 0u64 }
+                } else {
+                    walking = false
+                }
+            }
+            if len > best_len {
+                best_len = len
+                best_start = i
+            }
+        }
+        i += 1u64
+    }
+    let lo = best_start.to_f32() / n.to_f32()
+    let e = best_start + best_len
+    let hi = e.to_f32() / n.to_f32()
+    PhaseWindow { lo: lo, hi: hi }
+}
+
+/// Phase inside a stance window (hi may wrap past 1). Empty window: false.
+priv fn lp_in_window(phase: f32, w: PhaseWindow) -> bool {
+    if w.hi <= 1.0f32 { phase >= w.lo && phase < w.hi } else { phase >= w.lo || phase < w.hi - 1.0f32 }
+}
+
+/// Support flags of the two feet for the current frame, GIVEN by the walk
+/// phase of the graph (never guessed from heights). Standing modes (idle
+/// clip, no walk cycle) have both feet as support.
+priv fn lp_support(st: LocoSetup, c: LocoChar) -> (bool, bool) {
+    if st.mode == MODE_LIFT || st.mode == MODE_DOOR { return (true, true) }
+    let phase = if st.mode == MODE_FADE && st.scenario == "fade-nosync" {
+        lp_wrap(c.walk_t, st.dur_walk) / st.dur_walk
+    } else {
+        sang.anim.graph.anim_walk_phase(c.graph.from)
+    }
+    let wl = if st.mode == MODE_FADE && c.run_w >= 0.5f32 { st.win_run_l } else { st.win_walk_l }
+    let wr = if st.mode == MODE_FADE && c.run_w >= 0.5f32 { st.win_run_r } else { st.win_walk_r }
+    (lp_in_window(phase, wl), lp_in_window(phase, wr))
+}
+
+priv fn lp_abs(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+
+
+priv fn lp_knee_off(hip: math.Vec3, knee: math.Vec3, ankle: math.Vec3) -> f32 {
+    let axis = ankle.sub(hip)
+    let len2 = axis.dot(axis)
+    if len2 <= 0.000001f32 { return 0.0f32 }
+    let t = std.f32.clamp(knee.sub(hip).dot(axis) / len2, 0.0f32, 1.0f32)
+    let line = hip.add(axis.scale(t))
+    knee.sub(line).z
+}
+
+priv fn loco_setup(scenario: str) -> LocoSetup needs { std.sys.Fs } fails { sang.assets.gltf.GlbError, sang.anim.ik.BodyError } {
+    let scene = sang.assets.gltf.glb_load_rigged_scene_file(MODEL)?
+    let bind = sang.assets.gltf.glb_rigged_scene_bind_pose(scene)?
+    let rig = sang.anim.ik.body_rig(scene, bind)?
+    let pelvis = lp_find(scene, "Hips")
+    let root = if scene.scene_roots.len() > 0u64 { scene.scene_roots[0u64] } else { 0u64 }
+    let leg_l = sang.anim.ik.Limb { upper: lp_find(scene, "LeftUpperLeg"), mid: lp_find(scene, "LeftLowerLeg"), end: lp_find(scene, "LeftFoot"), rest_pole: math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+    let leg_r = sang.anim.ik.Limb { upper: lp_find(scene, "RightUpperLeg"), mid: lp_find(scene, "RightLowerLeg"), end: lp_find(scene, "RightFoot"), rest_pole: math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+    let arm_l = sang.anim.ik.Limb { upper: lp_find(scene, "LeftUpperArm"), mid: lp_find(scene, "LeftLowerArm"), end: lp_find(scene, "LeftHand"), rest_pole: math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let arm_r = sang.anim.ik.Limb { upper: lp_find(scene, "RightUpperArm"), mid: lp_find(scene, "RightLowerArm"), end: lp_find(scene, "RightHand"), rest_pole: math.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let pole = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    // Real contact points measured on the skinned mesh (rig_points), not
+    // estimated offsets: the sole local is the true bottom of the foot.
+    let fmp_l = sang.anim.ik.foot_mesh_points(scene, bind, leg_l.end)?
+    let fmp_r = sang.anim.ik.foot_mesh_points(scene, bind, leg_r.end)?
+    let fl = if fmp_l.count > 0u64 { fmp_l } else { sang.anim.ik.FootMeshPoints { sole_local: math.Vec3.new(0.0f32, -0.1f32, 0.0f32), heel_local: math.Vec3.new(0.0f32, -0.1f32, -0.12f32), toe_local: math.Vec3.new(0.0f32, -0.1f32, 0.12f32), count: 0u64 } }
+    let fr = if fmp_r.count > 0u64 { fmp_r } else { sang.anim.ik.FootMeshPoints { sole_local: math.Vec3.new(0.0f32, -0.1f32, 0.0f32), heel_local: math.Vec3.new(0.0f32, -0.1f32, -0.12f32), toe_local: math.Vec3.new(0.0f32, -0.1f32, 0.12f32), count: 0u64 } }
+    let feet: [sang.anim.ik.FootContact; 2] = [
+        sang.anim.ik.FootContact { limb: leg_l, sole_local: fl.sole_local, heel_local: fl.heel_local, toe_local: fl.toe_local, pole: pole, weight: 1.0f32 },
+        sang.anim.ik.FootContact { limb: leg_r, sole_local: fr.sole_local, heel_local: fr.heel_local, toe_local: fr.toe_local, pole: pole, weight: 1.0f32 },
+    ]
+    let clip_walk = sang.assets.gltf.glb_rigged_scene_find_clip(scene, "walk")?
+    let clip_run = sang.assets.gltf.glb_rigged_scene_find_clip(scene, "run")?
+    let clip_idle = sang.assets.gltf.glb_rigged_scene_find_clip(scene, "idle")?
+    let dur_walk = scene.animations[clip_walk].duration
+    let dur_run = scene.animations[clip_run].duration
+    let dur_idle = scene.animations[clip_idle].duration
+    let (la_l, lb_l) = sang.anim.ik.limb_lengths(rig, leg_l)?
+    let (la_r, lb_r) = sang.anim.ik.limb_lengths(rig, leg_r)?
+    let (arm_la, arm_lb) = sang.anim.ik.limb_lengths(rig, arm_r)?
+    let v_walk = lp_clip_speed(scene, clip_walk, dur_walk, leg_l.end, leg_r.end, fl.sole_local)?
+    let v_run = lp_clip_speed(scene, clip_run, dur_run, leg_l.end, leg_r.end, fl.sole_local)?
+    let win_walk_l = lp_stance_window(scene, clip_walk, dur_walk, leg_l.end, fl.sole_local)?
+    let win_walk_r = lp_stance_window(scene, clip_walk, dur_walk, leg_r.end, fr.sole_local)?
+    let win_run_l = lp_stance_window(scene, clip_run, dur_run, leg_l.end, fl.sole_local)?
+    let win_run_r = lp_stance_window(scene, clip_run, dur_run, leg_r.end, fr.sole_local)?
+    let world = sang.collision.solids_world_new(2.0f32)
+    let boxes: Vec<LocoBox> = Vec.with_capacity<LocoBox>(64)
+    let mode = MODE_WALK
+    let speed = 1.0f32
+    let start = math.Vec3.ZERO
+    let eye_off = math.Vec3.new(3.0f32, 0.05f32, 0.0f32)
+    let target_off = math.Vec3.new(0.0f32, 0.85f32, 0.25f32)
+    let half_h = 1.15f32
+    let plat_idx = 0u64
+    let crate_idx = 0u64
+    let door_idx = 0u64
+    let cam_fixed = false
+
+    if scenario == "stairs-up" || scenario == "stairs-down" {
+        let vdir = eye_off.scale(-1.0f32).normalize_or_zero()
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        lp_ground(mut boxes, -6.0f32, -5.0f32, 6.0f32, 7.0f32, 0.0f32, 0.35f32, 0.36f32, 0.38f32, vdir, start)
+        if scenario == "stairs-up" {
+            start = math.Vec3.new(0.0f32, 0.0f32, -0.6f32)
+            speed = 1.1f32
+            let i = 0u64
+            while i < 4u64 {
+                let top = 0.17f32 * (i.to_f32() + 1.0f32)
+                let zc = 0.35f32 + 0.5f32 * i.to_f32()
+                let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, zc, 0.9f32, 0.25f32, 0.0f32, top, 0.0f32))
+                lp_add_box(mut boxes, math.Vec3.new(-0.45f32, top * 0.5f32, zc), math.Vec3.new(0.45f32, top * 0.5f32, 0.25f32), 0.0f32, 0.0f32, 0.55f32, 0.50f32, 0.42f32, vdir, start)
+                lp_add_box(mut boxes, math.Vec3.new(0.45f32, top * 0.5f32, zc), math.Vec3.new(0.45f32, top * 0.5f32, 0.25f32), 0.0f32, 0.0f32, 0.55f32, 0.50f32, 0.42f32, vdir, start)
+                i += 1u64
+            }
+        } else {
+            start = math.Vec3.new(0.0f32, 0.68f32, -0.6f32)
+            speed = 1.0f32
+            target_off = math.Vec3.new(0.0f32, 0.45f32, 0.25f32)
+            half_h = 1.35f32
+            let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, -0.45f32, 0.9f32, 0.55f32, 0.0f32, 0.68f32, 0.0f32))
+            lp_add_box(mut boxes, math.Vec3.new(-0.45f32, 0.34f32, -0.45f32), math.Vec3.new(0.45f32, 0.34f32, 0.55f32), 0.0f32, 0.0f32, 0.55f32, 0.50f32, 0.42f32, vdir, start)
+            lp_add_box(mut boxes, math.Vec3.new(0.45f32, 0.34f32, -0.45f32), math.Vec3.new(0.45f32, 0.34f32, 0.55f32), 0.0f32, 0.0f32, 0.55f32, 0.50f32, 0.42f32, vdir, start)
+            let tops: [f32; 3] = [0.51f32, 0.34f32, 0.17f32]
+            let i = 0u64
+            while i < 3u64 {
+                let top = tops[i]
+                let zc = 0.35f32 + 0.5f32 * i.to_f32()
+                let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, zc, 0.9f32, 0.25f32, 0.0f32, top, 0.0f32))
+                lp_add_box(mut boxes, math.Vec3.new(-0.45f32, top * 0.5f32, zc), math.Vec3.new(0.45f32, top * 0.5f32, 0.25f32), 0.0f32, 0.0f32, 0.55f32, 0.50f32, 0.42f32, vdir, start)
+                lp_add_box(mut boxes, math.Vec3.new(0.45f32, top * 0.5f32, zc), math.Vec3.new(0.45f32, top * 0.5f32, 0.25f32), 0.0f32, 0.0f32, 0.55f32, 0.50f32, 0.42f32, vdir, start)
+                i += 1u64
+            }
+        }
+    } else if scenario == "slope" {
+        let vdir = eye_off.scale(-1.0f32).normalize_or_zero()
+        start = math.Vec3.new(0.0f32, 0.0f32, -1.6f32)
+        speed = 1.0f32
+        half_h = 1.25f32
+        let field = sang.collision.ground_field_new(-4.0f32, -4.0f32, 0.5f32, 16u64, 16u64, 0.0f32)
+        let iz = 0u64
+        while iz < 16u64 {
+            let z = -4.0f32 + 0.5f32 * iz.to_f32()
+            let y = std.f32.clamp((z + 1.0f32) * 0.364f32, 0.0f32, 1.6f32)
+            let ix = 0u64
+            while ix < 16u64 {
+                sang.collision.ground_field_set(mut field, ix, iz, y)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        sang.collision.solid_world_set_ground(mut world, field)
+        lp_ground(mut boxes, -6.0f32, -5.0f32, 6.0f32, -1.0f32, 0.0f32, 0.35f32, 0.36f32, 0.38f32, vdir, start)
+        let seg = 0u64
+        while seg < 8u64 {
+            let zc = -0.7f32 + 0.6f32 * seg.to_f32()
+            let yc = (zc + 1.0f32) * 0.364f32
+            let sx = -1.5f32
+            while sx < 1.6f32 {
+                lp_add_box(mut boxes, math.Vec3.new(sx, yc - 0.10f32, zc), math.Vec3.new(0.5f32, 0.06f32, 0.3f32), 0.0f32, -0.349f32, 0.40f32, 0.45f32, 0.35f32, vdir, start)
+                sx += 1.0f32
+            }
+            seg += 1u64
+        }
+    } else if scenario == "fade" || scenario == "fade-nosync" {
+        mode = MODE_FADE
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        start = math.Vec3.ZERO
+        speed = 0.0f32
+        eye_off = math.Vec3.new(1.8f32, 1.3f32, 2.2f32)
+        let vdir = eye_off.scale(-1.0f32).normalize_or_zero()
+        lp_ground(mut boxes, -6.0f32, -5.0f32, 6.0f32, 7.0f32, 0.0f32, 0.35f32, 0.36f32, 0.38f32, vdir, start)
+        target_off = math.Vec3.new(0.0f32, 0.9f32, 0.0f32)
+        half_h = 1.25f32
+    } else if scenario == "lift" {
+        mode = MODE_LIFT
+        let vdir = eye_off.scale(-1.0f32).normalize_or_zero()
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, 0.0f32, 0.8f32, 0.8f32, 0.05f32, 0.15f32, 0.0f32))
+        lp_ground(mut boxes, -6.0f32, -5.0f32, 6.0f32, 7.0f32, 0.0f32, 0.35f32, 0.36f32, 0.38f32, vdir, start)
+        plat_idx = boxes.len()
+        boxes.push(LocoBox { c: math.Vec3.new(0.0f32, 0.10f32, 0.0f32), h: math.Vec3.new(0.8f32, 0.05f32, 0.8f32), yaw: 0.0f32, pitch: 0.0f32, r: 0.50f32, g: 0.50f32, b: 0.55f32, after: false })
+        start = math.Vec3.new(0.0f32, 0.15f32, 0.0f32)
+        speed = 0.0f32
+        target_off = math.Vec3.new(0.0f32, 0.85f32, 0.0f32)
+        half_h = 1.7f32
+        cam_fixed = true
+    } else if scenario == "door-closed" || scenario == "door-open" || scenario == "door-push" {
+        mode = MODE_DOOR
+        // Frontal door in the XY plane at z=0, hinged at x=-0.62, opening
+        // toward +z (away from the character, who faces +z).
+        start = math.Vec3.new(0.15f32, 0.0f32, -0.37f32)
+        speed = 0.0f32
+        eye_off = math.Vec3.new(2.6f32, 0.35f32, -0.9f32)
+        target_off = math.Vec3.new(0.0f32, 1.0f32, 0.15f32)
+        half_h = 1.35f32
+        let vdir2 = eye_off.scale(-1.0f32).normalize_or_zero()
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        lp_ground(mut boxes, -6.0f32, -5.0f32, 6.0f32, 7.0f32, 0.0f32, 0.35f32, 0.36f32, 0.38f32, vdir2, start)
+        boxes.push(LocoBox { c: math.Vec3.new(-0.65f32, 1.05f32, 0.0f32), h: math.Vec3.new(0.06f32, 1.05f32, 0.06f32), yaw: 0.0f32, pitch: 0.0f32, r: 0.35f32, g: 0.25f32, b: 0.15f32, after: false })
+        boxes.push(LocoBox { c: math.Vec3.new(0.65f32, 1.05f32, 0.0f32), h: math.Vec3.new(0.06f32, 1.05f32, 0.06f32), yaw: 0.0f32, pitch: 0.0f32, r: 0.35f32, g: 0.25f32, b: 0.15f32, after: false })
+        boxes.push(LocoBox { c: math.Vec3.new(0.0f32, 2.16f32, 0.0f32), h: math.Vec3.new(0.71f32, 0.06f32, 0.06f32), yaw: 0.0f32, pitch: 0.0f32, r: 0.35f32, g: 0.25f32, b: 0.15f32, after: false })
+        let th = if scenario == "door-open" { 1.2f32 } else { 0.0f32 }
+        let px = -0.62f32 + 0.62f32 * std.f32.cos(th)
+        let pz = 0.62f32 * std.f32.sin(th)
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(px, pz, 0.62f32, 0.04f32, 0.0f32, 2.0f32, -th))
+        door_idx = boxes.len()
+        boxes.push(LocoBox { c: math.Vec3.new(px, 1.0f32, pz), h: math.Vec3.new(0.62f32, 1.0f32, 0.04f32), yaw: -th, pitch: 0.0f32, r: 0.60f32, g: 0.42f32, b: 0.22f32, after: false })
+    } else if scenario == "crate-before" || scenario == "crate-after" || scenario == "crate-push" {
+        mode = MODE_CRATE
+        let vdir = eye_off.scale(-1.0f32).normalize_or_zero()
+        let _ = sang.collision.add_solid(mut world, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        lp_ground(mut boxes, -6.0f32, -5.0f32, 6.0f32, 7.0f32, 0.0f32, 0.35f32, 0.36f32, 0.38f32, vdir, start)
+        crate_idx = boxes.len()
+        boxes.push(LocoBox { c: math.Vec3.new(0.0f32, 0.70f32, 1.1f32), h: math.Vec3.new(0.45f32, 0.70f32, 0.45f32), yaw: 0.0f32, pitch: 0.0f32, r: 0.55f32, g: 0.38f32, b: 0.20f32, after: false })
+        start = math.Vec3.new(0.0f32, 0.0f32, 0.1f32)
+        speed = 1.0f32
+        target_off = math.Vec3.new(0.0f32, 0.95f32, 0.30f32)
+        half_h = 1.6f32
+    }
+
+    if mode == MODE_WALK || mode == MODE_CRATE {
+        speed = if v_walk > 0.3f32 { v_walk } else { 1.0f32 }
+    }
+    LocoSetup {
+        scenario: scenario.clone(), mode: mode, scene: scene, rig: rig, world: world, feet: feet, pelvis: pelvis, root: root,
+        leg_l: leg_l, leg_r: leg_r, arm_l: arm_l, arm_r: arm_r,
+        clip_walk: clip_walk, clip_run: clip_run, clip_idle: clip_idle,
+        dur_walk: dur_walk, dur_run: dur_run, dur_idle: dur_idle,
+        v_walk: v_walk, v_run: v_run, la_l: la_l, lb_l: lb_l, la_r: la_r, lb_r: lb_r,
+        boxes: boxes, plat_idx: plat_idx, crate_idx: crate_idx, door_idx: door_idx,
+        eye_off: eye_off, target_off: target_off, half_h: half_h, speed: speed, start: start,
+        win_walk_l: win_walk_l, win_walk_r: win_walk_r, win_run_l: win_run_l, win_run_r: win_run_r, cam_fixed: cam_fixed,
+        sole_l: fl.sole_local, sole_r: fr.sole_local, arm_la: arm_la, arm_lb: arm_lb,
+    }
+}
+
+priv fn loco_initial(st: LocoSetup) -> LocoChar {
+    let node = if st.mode == MODE_LIFT || st.mode == MODE_DOOR {
+        sang.anim.graph.AnimNode { clip: st.clip_idle, time: 0.0f32, duration: st.dur_idle, cycle: 0.0f32 }
+    } else {
+        sang.anim.graph.AnimNode { clip: st.clip_walk, time: 0.0f32, duration: st.dur_walk, cycle: st.dur_walk }
+    }
+    let g = sang.anim.graph.anim_graph_new(node)
+    let th0 = if st.scenario == "door-open" { 1.75f32 } else { 0.0f32 }
+    LocoChar {
+        graph: g, pos: st.start, prev_drop: 0.0f32, walk_t: 0.0f32, run_t: 0.0f32, run_w: 0.0f32, fading: false,
+        tick: 0u64, slide_l: 0.0f32, slide_r: 0.0f32, gap_max: 0.0f32, gap_min: 0.0f32, knee_min: 1.0f32,
+        bone_err: 0.0f32, hand_gap: 0.0f32, hand_pos: math.Vec3.ZERO, hash: 0u64, plat_y: 0.15f32, crate_z: 1.1f32, door_th: th0,
+        last_sole_l: st.start, last_sole_r: st.start, planted_l: false, planted_r: false, locks: [sang.anim.ik.foot_lock_new(), sang.anim.ik.foot_lock_new()], lock_gap_max: 0.0f32,
+    }
+}
+
+priv fn loco_step(mut st: LocoSetup, move ch: LocoChar, ik_on: bool) -> LocoFrame fails { sang.assets.gltf.GlbError, sang.anim.ik.BodyError } {
+    let c = ch
+    c.tick += 1u64
+    let t = c.tick.to_f32() * DT
+
+    if st.mode == MODE_LIFT {
+        c.plat_y = 0.15f32 + 0.35f32 * t
+        c.pos.y = c.plat_y
+        let w = sang.collision.solids_world_new(2.0f32)
+        let _ = sang.collision.add_solid(mut w, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        let _ = sang.collision.add_solid(mut w, sang.collision.solid_box(0.0f32, 0.0f32, 0.8f32, 0.8f32, c.plat_y - 0.1f32, c.plat_y, 0.0f32))
+        st.world = w
+        let b = st.boxes[st.plat_idx]
+        b.c.y = c.plat_y - 0.05f32
+        st.boxes[st.plat_idx] = b
+    }
+    if st.mode == MODE_DOOR && st.scenario == "door-push" {
+        c.door_th = std.f32.min(0.9f32, t * 0.30f32)
+        let px = -0.62f32 + 0.62f32 * std.f32.cos(c.door_th)
+        let pz = 0.62f32 * std.f32.sin(c.door_th)
+        let w = sang.collision.solids_world_new(2.0f32)
+        let _ = sang.collision.add_solid(mut w, sang.collision.solid_box(0.0f32, 1.0f32, 6.0f32, 6.0f32, -0.5f32, 0.0f32, 0.0f32))
+        let _ = sang.collision.add_solid(mut w, sang.collision.solid_box(px, pz, 0.62f32, 0.04f32, 0.0f32, 2.0f32, -c.door_th))
+        st.world = w
+        let b = st.boxes[st.door_idx]
+        b.c = math.Vec3.new(px, 1.0f32, pz)
+        b.yaw = -c.door_th
+        st.boxes[st.door_idx] = b
+    }
+    if st.mode == MODE_CRATE {
+        c.crate_z = std.f32.max(1.1f32, c.pos.z + 0.90f32)
+        let b = st.boxes[st.crate_idx]
+        b.c.z = c.crate_z
+        st.boxes[st.crate_idx] = b
+    }
+
+    let pose: sang.assets.gltf.GlbPose = if st.mode == MODE_FADE && st.scenario == "fade-nosync" {
+        c.walk_t = c.walk_t + DT
+        c.run_t = c.run_t + DT
+        if c.tick >= 10u64 { c.fading = true }
+        if c.fading { c.run_w = std.f32.min(1.0f32, c.run_w + DT / 0.5f32) }
+        let w = c.run_w
+        let wt = lp_wrap(c.walk_t, st.dur_walk)
+        let rt = lp_wrap(c.run_t, st.dur_run)
+        let p = sang.assets.gltf.glb_rigged_scene_pose_blend_clips(st.scene, st.clip_walk, wt, st.clip_run, rt, w)?
+        let speed = st.v_walk + (st.v_run - st.v_walk) * c.run_w
+        c.pos.z = c.pos.z + speed * DT
+        p
+    } else if st.mode == MODE_FADE {
+        if c.tick == 10u64 && !c.fading {
+            let to = sang.anim.graph.AnimNode { clip: st.clip_run, time: 0.0f32, duration: st.dur_run, cycle: st.dur_run }
+            c.graph = sang.anim.graph.anim_graph_start(c.graph, sang.anim.graph.AnimTransition { to: to, duration: 0.5f32 }, st.scene)?
+            c.fading = true
+        }
+        sang.anim.graph.anim_graph_step(mut c.graph, DT)
+        let p = sang.anim.graph.anim_graph_pose(c.graph, st.scene)?
+        if c.tick >= 10u64 { c.run_w = std.f32.min(1.0f32, c.run_w + DT / 0.5f32) }
+        let speed = st.v_walk + (st.v_run - st.v_walk) * c.run_w
+        c.pos.z = c.pos.z + speed * DT
+        p
+    } else {
+        sang.anim.graph.anim_graph_step(mut c.graph, DT)
+        let p = sang.anim.graph.anim_graph_pose(c.graph, st.scene)?
+        if st.mode == MODE_WALK || st.mode == MODE_CRATE {
+            c.pos.z = c.pos.z + st.speed * DT
+            let gy = sang.collision.ground_height_at(st.world, c.pos.x, c.pos.z, c.pos.y + 2.0f32)
+            c.pos.y = c.pos.y + std.f32.clamp(gy - c.pos.y, -0.08f32, 0.10f32)
+        }
+        p
+    }
+
+    let scratch = sang.anim.ik.body_scratch(st.rig)
+    let root_w = pose.node_world[st.pelvis]
+    let moved = math.Mat4.from_translation(c.pos).mul(root_w)
+    sang.anim.ik.body_set_node_world(st.rig, mut scratch, mut pose, st.pelvis, moved)?
+
+    let pre_l = pose.node_world[st.leg_l.end].transform_point3(st.sole_l)
+    let pre_r = pose.node_world[st.leg_r.end].transform_point3(st.sole_r)
+    let pg_l = pre_l.y - sang.collision.ground_height_at(st.world, pre_l.x, pre_l.z, pre_l.y + 0.5f32)
+    let pg_r = pre_r.y - sang.collision.ground_height_at(st.world, pre_r.x, pre_r.z, pre_r.y + 0.5f32)
+    let pplanted_l = pg_l < 0.02f32 && pg_l > -0.02f32
+    let pplanted_r = pg_r < 0.02f32 && pg_r > -0.02f32
+    if pplanted_l && c.planted_l {
+        let d = pre_l.sub(c.last_sole_l)
+        c.slide_l = c.slide_l + std.f32.sqrt(d.x * d.x + d.z * d.z)
+    }
+    if pplanted_r && c.planted_r {
+        let d = pre_r.sub(c.last_sole_r)
+        c.slide_r = c.slide_r + std.f32.sqrt(d.x * d.x + d.z * d.z)
+    }
+    c.planted_l = pplanted_l
+    c.planted_r = pplanted_r
+    c.last_sole_l = pre_l
+    c.last_sole_r = pre_r
+    if ik_on {
+        let (sup_l, sup_r) = lp_support(st, c)
+        let support: [bool; 2] = [sup_l, sup_r]
+        let params = sang.anim.ik.foot_lock_params_default()
+        let out = sang.anim.ik.foot_lock_solve(st.rig, mut scratch, mut pose, st.world, st.feet, c.locks, support, st.pelvis, params, c.prev_drop, DT)?
+        c.locks[0u64] = out.states[0u64]
+        c.locks[1u64] = out.states[1u64]
+        c.prev_drop = out.pelvis_drop
+        if out.residual > c.lock_gap_max { c.lock_gap_max = out.residual }
+        // Swing-foot clearance: an unlocked foot that penetrates the ground
+        // (clip vs terrain mismatch, e.g. stairs) is lifted toward ground+0.30.
+        let i2 = 0u64
+        while i2 < 2u64 {
+            let lk = c.locks[i2]
+            if !lk.locked && lk.blend <= 0.0f32 {
+                let limb = if i2 == 0u64 { st.leg_l } else { st.leg_r }
+                let sw = pose.node_world[limb.end].transform_point3(if i2 == 0u64 { st.sole_l } else { st.sole_r })
+                let gy2 = sang.collision.ground_height_at(st.world, sw.x, sw.z, sw.y + 0.5f32)
+                if sw.y - gy2 < -0.02f32 {
+                    let target2 = math.Vec3.new(sw.x, gy2 + 0.30f32, sw.z)
+                    let _ = sang.anim.ik.limb_solve(st.rig, mut scratch, mut pose, limb, target2, math.Vec3.new(0.0f32, 0.0f32, 1.0f32), Option.None)?
+                }
+            }
+            i2 += 1u64
+        }
+    }
+
+    c.hand_gap = 0.0f32
+    if st.mode == MODE_DOOR {
+        let th = c.door_th
+        // Handle on the panel face, 0.75 from the hinge, 0.06 toward the character.
+        let hx = -0.62f32 + 0.75f32 * std.f32.cos(th) + 0.06f32 * std.f32.sin(th)
+        let hz = 0.75f32 * std.f32.sin(th) - 0.06f32 * std.f32.cos(th)
+        let target = math.Vec3.new(hx, 1.10f32, hz)
+        let w = if st.scenario == "door-push" { std.f32.min(1.0f32, c.tick.to_f32() / 20.0f32) } else { 0.0f32 }
+        let cur = pose.node_world[st.arm_r.end].w_axis.truncate()
+        let _ = sang.anim.ik.limb_solve(st.rig, mut scratch, mut pose, st.arm_r, cur.lerp(target, w), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), Option.None)?
+        let hand = pose.node_world[st.arm_r.end].w_axis.truncate()
+        c.hand_pos = hand
+        c.hand_gap = hand.sub(target).length()
+    }
+    if st.mode == MODE_CRATE {
+        // Tall crate (top 1.4 m): hands on the near face at chest height,
+        // within the 0.54 m arm reach; the standoff keeps the feet clear.
+        let face = c.crate_z - 0.45f32
+        let gap = face - c.pos.z
+        let w = std.f32.clamp((0.75f32 - gap) / 0.25f32, 0.0f32, 1.0f32)
+        let tr = math.Vec3.new(0.15f32, 1.30f32, face + 0.02f32)
+        let tl = math.Vec3.new(-0.15f32, 1.30f32, face + 0.02f32)
+        let cr = pose.node_world[st.arm_r.end].w_axis.truncate()
+        let cl = pose.node_world[st.arm_l.end].w_axis.truncate()
+        let _ = sang.anim.ik.limb_solve(st.rig, mut scratch, mut pose, st.arm_r, cr.lerp(tr, w), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), Option.None)?
+        let _ = sang.anim.ik.limb_solve(st.rig, mut scratch, mut pose, st.arm_l, cl.lerp(tl, w), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), Option.None)?
+        let hand = pose.node_world[st.arm_r.end].w_axis.truncate()
+        c.hand_pos = hand
+        c.hand_gap = hand.sub(tr).length()
+    }
+
+    let sole_l = pose.node_world[st.leg_l.end].transform_point3(st.sole_l)
+    let sole_r = pose.node_world[st.leg_r.end].transform_point3(st.sole_r)
+    let g_l = sole_l.y - sang.collision.ground_height_at(st.world, sole_l.x, sole_l.z, sole_l.y + 0.5f32)
+    let g_r = sole_r.y - sang.collision.ground_height_at(st.world, sole_r.x, sole_r.z, sole_r.y + 0.5f32)
+    c.gap_max = std.f32.max(c.gap_max, std.f32.min(g_l, g_r))
+    c.gap_min = std.f32.min(c.gap_min, std.f32.min(g_l, g_r))
+
+    let hip_l = pose.node_world[st.leg_l.upper].w_axis.truncate()
+    let knee_l = pose.node_world[st.leg_l.mid].w_axis.truncate()
+    let ankle_l = pose.node_world[st.leg_l.end].w_axis.truncate()
+    let hip_r = pose.node_world[st.leg_r.upper].w_axis.truncate()
+    let knee_r = pose.node_world[st.leg_r.mid].w_axis.truncate()
+    let ankle_r = pose.node_world[st.leg_r.end].w_axis.truncate()
+    let off_l = lp_knee_off(hip_l, knee_l, ankle_l)
+    let off_r = lp_knee_off(hip_r, knee_r, ankle_r)
+    c.knee_min = std.f32.min(c.knee_min, std.f32.min(off_l, off_r))
+    let e_l = lp_abs(knee_l.sub(hip_l).length() - st.la_l) + lp_abs(ankle_l.sub(knee_l).length() - st.lb_l)
+    let e_r = lp_abs(knee_r.sub(hip_r).length() - st.la_r) + lp_abs(ankle_r.sub(knee_r).length() - st.lb_r)
+    c.bone_err = std.f32.max(c.bone_err, std.f32.max(e_l, e_r))
+
+    let h = sang.anim.graph.anim_graph_hash(c.graph)
+    let h2 = lp_hash_vec(h, c.pos)
+    let h3 = lp_hash_vec(h2, sole_l)
+    let h4 = lp_hash_vec(h3, sole_r)
+    c.hash = lp_mix(h4, c.tick)
+
+    LocoFrame { pose: pose, char: c, sole_l: sole_l, sole_r: sole_r, gap_l: g_l, gap_r: g_r }
+}
+
+priv fn loco_run(scenario: str, ik_on: bool, frames: u64) -> (LocoSetup, LocoChar, Vec<u64>) needs { std.sys.Fs } fails { sang.assets.gltf.GlbError, sang.anim.ik.BodyError } {
+    let s = loco_setup(scenario)?
+    let c = loco_initial(s)
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let i = 0u64
+    while i < frames {
+        let fr = loco_step(mut s, move c, ik_on)?
+        hashes.push(fr.char.hash)
+        c = fr.char
+        i += 1u64
+    }
+    (s, c, hashes)
+}

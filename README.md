@@ -214,7 +214,10 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.anim.ik` (`sang/anim/ik/`, `caps: []`, deps `sang.collision`,
   `sang.assets.gltf` and `math`): `sang/anim/ik/body_contact.blood`,
   `sang/anim/ik/weapon_contact.blood` and `sang/anim/ik/rig_points.blood` visual IK and mesh contact
-  helpers (23 tests).
+  helpers (28 tests + 1 bench; limb_blend_tests.blood weighted solve, ik_bench_tests.blood IK cost).
+- `sang.anim.graph` (`sang/anim/graph/`, `caps: []`, deps `sang.assets.gltf`
+  and `math`): runtime animation graph — clip nodes, timed transitions and
+  walk-phase foot synchronization during a fade (7 tests + 1 bench).
 - `sang.physics.visual` (`sang/physics/visual/`, `caps: []`, deps
   `sang.collision`, `sang.anim.ik`, `sang.assets.gltf` and `math`): visual box
   debris and corpse death slide, still separate from `sang_physics` (16 tests).
@@ -307,9 +310,12 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll), and convex shapes against triangle meshes
-have no contact handler — the step fails with an explicit `UnsupportedPair`
-error instead of tunneling silently. The `ccd` clamp covers convex parts;
+Current limits: hinge and ball joints (no slider, weld, distance or ragdoll).
+Convex shapes against triangle meshes have a sample-point contact handler
+(`convex_mesh.blood`, candidates accelerated by a static per-mesh BVH): a pair
+with no sample within the margin gives an empty manifold (a large box
+straddling a thin wall can be missed), and the reported depth is the deepest
+sample penetration, not the true shape depth. The `ccd` clamp covers convex parts;
 trimesh and heightfield targets rely on their own contact handlers.
 
 ### Movement controller
@@ -1021,8 +1027,9 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
-  collide against triangle meshes (explicit `UnsupportedPair` error).
+  (`Rigid-body physics` above): hinge and ball joints; convex shapes
+  collide against triangle meshes via sample-point contacts
+  (`convex_mesh.blood`, BVH-accelerated).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at
   construction, positions projected on the XZ plane, out-of-grid points

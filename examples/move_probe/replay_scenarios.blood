@@ -1,0 +1,467 @@
+namespace move_probe
+
+// Reproducible locomotion scenarios for point 15 (Refs #3): stairs, elevator,
+// hinged door and pushed crate. Each scenario keeps its whole state in a plain
+// Copy struct holding only what influences the future; the step rebuilds the
+// engine world(s) from that state and advances one tick with the real engine
+// calls (sang.move.controller, sang.move.bodies, sang_physics), following the
+// controller_bot pattern (examples/proofs/controller_bot.blood): a refused
+// step is recorded in the state (err code, one per error variant, folded into
+// the hash) instead of dropped. With sang.proofs.replay_run_words this proves:
+// same seed + same input log -> same final state and same per-tick
+// fingerprints, bit for bit.
+//
+// The hinged door pins the hinge zero to the initial leaf pose (the leaf is
+// created at its initial pose, then the accumulated pose is teleported in),
+// so the hinge limits constrain the accumulated angle across the whole run.
+
+priv fn rs_next(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+/// Unit float in [0,1) from a seed stream.
+priv fn rs_unit(s: u64) -> (u64, f32) {
+    let n = rs_next(s)
+    (n, (n >> 40u64).to_f32() / 16777216.0f32)
+}
+
+/// Builds a ReplayLog of n ticks, all with the same word.
+priv fn rs_log(seed: u64, n: u64, word: u32) -> sang.proofs.ReplayLog {
+    let log = sang.proofs.replay_new(seed)
+    let i = 0u64
+    while i < n {
+        sang.proofs.replay_push(mut log, word)
+        i += 1u64
+    }
+    log
+}
+
+priv fn rs_vec_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Grounded MoveState at the given feet point.
+priv fn rs_grounded(x: f32, y: f32, z: f32) -> sang.r#move.controller.MoveState {
+    sang.r#move.controller.MoveState {
+        position: math.Vec3.new(x, y, z),
+        grounded: true,
+        surface: sang.r#move.controller.MoveSurface.Ground,
+        ground_normal: math.Vec3.Y,
+    }
+}
+
+/// Static floor world for the physics scenarios (top at y = 0).
+priv fn rs_floor() -> sang_physics.World fails { sang_physics.PhysicsError } {
+    let w = sang_physics.World.new(sang_physics.WorldConfig.DEFAULT)
+    let _g = w.add_static(sang_physics.StaticImport {
+        shape: sang_physics.Shape.Box { half_extents: math.Vec3.new(30.0f32, 0.5f32, 30.0f32) },
+        position: math.Vec3.new(0.0f32, -0.5f32, 0.0f32),
+    })?
+    w
+}
+
+// --- stairs ------------------------------------------------------------------
+
+@derive(Copy)
+struct RsStair {
+    mvs: sang.r#move.controller.MoveState
+    tick: u64
+    err: u64
+    seed: u64
+}
+
+/// Step rises derived from the seed, each in [0.15, 0.20) m (under the 0.35
+/// step height, so the walk climbs).
+priv fn rs_stair_rises(seed: u64) -> (f32, f32, f32) {
+    let (s1, u1) = rs_unit(seed)
+    let (s2, u2) = rs_unit(s1)
+    let (s3, u3) = rs_unit(s2)
+    (0.15f32 + 0.05f32 * u1, 0.15f32 + 0.05f32 * u2, 0.15f32 + 0.05f32 * u3)
+}
+
+priv fn rs_stair_top(seed: u64) -> f32 {
+    let (r1, r2, r3) = rs_stair_rises(seed)
+    r1 + r2 + r3
+}
+
+/// Course: three 0.6 m steps, a platform and an end wall, all z in [-1, 1].
+priv fn rs_stair_world(seed: u64) -> sang.r#move.controller.MoveWorld {
+    let (r1, r2, r3) = rs_stair_rises(seed)
+    let h1 = r1
+    let h2 = r1 + r2
+    let h3 = r1 + r2 + r3
+    let w = sang.r#move.controller.move_world_new(2.0f32)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 0.0f32, -1.0f32, 0.6f32, 1.0f32, 0.0f32, h1)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 0.6f32, -1.0f32, 1.2f32, 1.0f32, 0.0f32, h2)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 1.2f32, -1.0f32, 1.8f32, 1.0f32, 0.0f32, h3)
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 1.8f32, -1.0f32, 4.0f32, 1.0f32, 0.0f32, h3)
+    // End wall: the walk stops on the platform instead of falling off.
+    let _ = sang.r#move.controller.move_world_add_box(mut w, 4.0f32, -1.0f32, 4.3f32, 1.0f32, 0.0f32, 3.0f32)
+    w
+}
+
+priv fn rs_stair_initial(seed: u64) -> RsStair {
+    RsStair { mvs: rs_grounded(-1.0f32, 0.0f32, 0.0f32), tick: 0u64, err: 0u64, seed: seed }
+}
+
+priv fn rs_stair_hash(s: RsStair) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, sang.r#move.controller.move_state_hash(s.mvs))
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.err)
+    sang.proofs.proof_hash_u64(mut h, s.seed)
+    sang.proofs.proof_hasher_value(h)
+}
+
+priv fn rs_stair_fail(move s: RsStair, code: u64) -> RsStair {
+    let st = s
+    st.err = code
+    st
+}
+
+/// Word 1 walks +x, any other word idles. The course is rebuilt from the seed
+/// inside the step (controller_bot pattern); a refused step records its
+/// MoveError variant in err (1 config, 2 input, 3 state, 4 delta) and freezes.
+priv fn rs_stair_step(move s: RsStair, move word: u32) -> RsStair {
+    let st = s
+    let out = try {
+        let st2 = st
+        let w = rs_stair_world(st2.seed)
+        let inp = if word == 1u32 {
+            sang.r#move.controller.MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+        } else {
+            sang.r#move.controller.MoveInput {}
+        }
+        let cfg = sang.r#move.controller.MoveConfig {}
+        let step = sang.r#move.controller.move_step(st2.mvs, inp, cfg, mut w, sang.r#move.controller.MOVE_FIXED_DT)?
+        st2.mvs = step.state
+        st2.tick += 1u64
+        st2
+    } catch {
+        sang.r#move.controller.MoveError.InvalidConfig => return rs_stair_fail(st, 1u64),
+        sang.r#move.controller.MoveError.InvalidInput => return rs_stair_fail(st, 2u64),
+        sang.r#move.controller.MoveError.InvalidState => return rs_stair_fail(st, 3u64),
+        sang.r#move.controller.MoveError.InvalidDelta => return rs_stair_fail(st, 4u64),
+    }
+    out
+}
+
+// --- elevator ----------------------------------------------------------------
+
+@derive(Copy)
+struct RsLift {
+    mvs: sang.r#move.controller.MoveState
+    lift_y: f32
+    lift_vy: f32
+    tick: u64
+    err: u64
+}
+
+/// Lift speed derived from the seed, in [0.5, 1.5) m/s.
+priv fn rs_lift_speed(seed: u64) -> f32 {
+    let (_s, u) = rs_unit(seed)
+    0.5f32 + 1.0f32 * u
+}
+
+priv fn rs_lift_initial(seed: u64) -> RsLift {
+    RsLift {
+        mvs: rs_grounded(0.0f32, 1.25f32, 0.0f32),
+        lift_y: 1.0f32,
+        lift_vy: rs_lift_speed(seed),
+        tick: 0u64,
+        err: 0u64,
+    }
+}
+
+priv fn rs_lift_hash(s: RsLift) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, sang.r#move.controller.move_state_hash(s.mvs))
+    sang.proofs.proof_hash_f32(mut h, s.lift_y)
+    sang.proofs.proof_hash_f32(mut h, s.lift_vy)
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.err)
+    sang.proofs.proof_hasher_value(h)
+}
+
+priv fn rs_lift_fail(move s: RsLift, code: u64) -> RsLift {
+    let st = s
+    st.err = code
+    st
+}
+
+/// Word 1 jumps, any other word idles. The physics world and the query world
+/// are rebuilt from the state each tick (body_probe lift pattern); a refused
+/// step records its error variant in err (1-4 MoveError, 5-13 PhysicsError)
+/// and freezes.
+priv fn rs_lift_step(move s: RsLift, move word: u32) -> RsLift {
+    let st = s
+    let out = try {
+        let st2 = st
+        let phys = rs_floor()?
+        let lift = phys.add_body(sang_physics.BodyDef {
+            kind: sang_physics.BodyKind.Kinematic,
+            position: math.Vec3.new(0.0f32, st2.lift_y, 0.0f32),
+            linear_velocity: math.Vec3.new(0.0f32, st2.lift_vy, 0.0f32),
+        }, [sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(2.0f32, 0.25f32, 2.0f32) })])?
+        let base = sang.r#move.controller.move_world_new(2.0f32)
+        let cfg = sang.r#move.controller.MoveConfig {}
+        let none: [sang_physics.BodyId] = []
+        let inp = if word == 1u32 {
+            sang.r#move.controller.MoveInput { jump: true }
+        } else {
+            sang.r#move.controller.MoveInput {}
+        }
+        phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
+        let r = sang.r#move.bodies.move_ride(st2.mvs, base, phys, none, lift, cfg, sang.r#move.controller.MOVE_FIXED_DT)?
+        let mw = sang.r#move.bodies.move_world_with_bodies(base, phys, [lift])?
+        let step = sang.r#move.controller.move_step(r.state, inp, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
+        st2.mvs = step.state
+        let lp = phys.body_position(lift) ?? math.Vec3.new(0.0f32, st2.lift_y, 0.0f32)
+        st2.lift_y = lp.y
+        st2.tick += 1u64
+        st2
+    } catch {
+        sang.r#move.controller.MoveError.InvalidConfig => return rs_lift_fail(st, 1u64),
+        sang.r#move.controller.MoveError.InvalidInput => return rs_lift_fail(st, 2u64),
+        sang.r#move.controller.MoveError.InvalidState => return rs_lift_fail(st, 3u64),
+        sang.r#move.controller.MoveError.InvalidDelta => return rs_lift_fail(st, 4u64),
+        sang_physics.PhysicsError.CapacityFull => return rs_lift_fail(st, 5u64),
+        sang_physics.PhysicsError.InvalidShape => return rs_lift_fail(st, 6u64),
+        sang_physics.PhysicsError.InvalidMass => return rs_lift_fail(st, 7u64),
+        sang_physics.PhysicsError.InvalidInput => return rs_lift_fail(st, 8u64),
+        sang_physics.PhysicsError.StaleId => return rs_lift_fail(st, 9u64),
+        sang_physics.PhysicsError.StaticShapeOnDynamicBody => return rs_lift_fail(st, 10u64),
+        sang_physics.PhysicsError.UnsupportedShape => return rs_lift_fail(st, 11u64),
+        sang_physics.PhysicsError.UnsupportedPair => return rs_lift_fail(st, 12u64),
+        sang_physics.PhysicsError.JointAttached => return rs_lift_fail(st, 13u64),
+    }
+    out
+}
+
+// --- hinged door --------------------------------------------------------------
+
+@derive(Copy)
+struct RsDoor {
+    pos: math.Vec3
+    rot: math.Quat
+    ang_vel_y: f32
+    angle: f32
+    tick: u64
+    err: u64
+    seed: u64
+}
+
+/// Upper limit derived from the seed, in [0.8, 1.6) rad.
+priv fn rs_door_max_angle(seed: u64) -> f32 {
+    let (_s, u) = rs_unit(seed)
+    0.8f32 + 0.8f32 * u
+}
+
+/// Push impulse derived from the seed, in [1, 3) N s, applied at the leaf
+/// edge on word 1.
+priv fn rs_door_push(seed: u64) -> f32 {
+    let (s1, _u1) = rs_unit(seed)
+    let (s2, _u2) = rs_unit(s1)
+    let (_s3, u3) = rs_unit(s2)
+    1.0f32 + 2.0f32 * u3
+}
+
+priv fn rs_door_initial(seed: u64) -> RsDoor {
+    RsDoor {
+        pos: math.Vec3.new(0.5f32, 1.0f32, 0.0f32),
+        rot: math.Quat.IDENTITY,
+        ang_vel_y: 0.0f32,
+        angle: 0.0f32,
+        tick: 0u64,
+        err: 0u64,
+        seed: seed,
+    }
+}
+
+priv fn rs_door_hash(s: RsDoor) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_f32(mut h, s.pos.x)
+    sang.proofs.proof_hash_f32(mut h, s.pos.y)
+    sang.proofs.proof_hash_f32(mut h, s.pos.z)
+    sang.proofs.proof_hash_f32(mut h, s.rot.x)
+    sang.proofs.proof_hash_f32(mut h, s.rot.y)
+    sang.proofs.proof_hash_f32(mut h, s.rot.z)
+    sang.proofs.proof_hash_f32(mut h, s.rot.w)
+    sang.proofs.proof_hash_f32(mut h, s.ang_vel_y)
+    sang.proofs.proof_hash_f32(mut h, s.angle)
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.err)
+    sang.proofs.proof_hash_u64(mut h, s.seed)
+    sang.proofs.proof_hasher_value(h)
+}
+
+priv fn rs_door_fail(move s: RsDoor, code: u64) -> RsDoor {
+    let st = s
+    st.err = code
+    st
+}
+
+/// Word 1 pushes the leaf edge, any other word lets it coast. The world is
+/// rebuilt each tick with the leaf at its INITIAL pose so the hinge zero
+/// stays pinned there, then the accumulated pose is teleported in: the hinge
+/// limits therefore constrain the accumulated angle, not a per-tick sweep.
+/// The leaf linear velocity is derived from the angular one (v = omega x r)
+/// because the hinge fixes the rotation center. A refused step records err
+/// (5-13, one code per PhysicsError variant) and freezes.
+priv fn rs_door_step(move s: RsDoor, move word: u32) -> RsDoor {
+    let st = s
+    let out = try {
+        let st2 = st
+        let max_angle = rs_door_max_angle(st2.seed)
+        let anchor = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        let w = sang_physics.World.new(sang_physics.WorldConfig.DEFAULT)
+        let frame = w.add_static(sang_physics.StaticImport {
+            shape: sang_physics.Shape.Sphere { radius: 0.05f32 },
+            position: anchor,
+        })?
+        let leaf = w.add_body(sang_physics.BodyDef {
+            kind: sang_physics.BodyKind.Dynamic,
+            position: math.Vec3.new(0.5f32, 1.0f32, 0.0f32),
+            mass: 5.0f32,
+        }, [sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 1.0f32, 0.05f32) })])?
+        let hinge = w.add_hinge(sang_physics.HingeDef {
+            a: frame,
+            b: leaf,
+            anchor: anchor,
+            axis: math.Vec3.Y,
+            limits: .Some(sang_physics.HingeLimits { min: 0.0f32, max: max_angle }),
+        })?
+        let omega = math.Vec3.new(0.0f32, st2.ang_vel_y, 0.0f32)
+        let r = st2.pos.sub(anchor)
+        w.set_body_position(leaf, st2.pos)?
+        w.set_body_rotation(leaf, st2.rot)?
+        w.set_body_linear_velocity(leaf, omega.cross(r))?
+        w.set_body_angular_velocity(leaf, omega)?
+        if word == 1u32 {
+            let edge = st2.pos.add(st2.rot.mul_vec3(math.Vec3.new(0.5f32, 0.0f32, 0.0f32)))
+            w.apply_impulse(leaf, math.Vec3.new(0.0f32, 0.0f32, 0.0f32 - rs_door_push(st2.seed)), edge)?
+        }
+        w.step(sang.r#move.controller.MOVE_FIXED_DT)?
+        st2.pos = w.body_position(leaf) ?? st2.pos
+        st2.rot = w.body_rotation(leaf) ?? st2.rot
+        let av = w.body_angular_velocity(leaf) ?? math.Vec3.ZERO
+        st2.ang_vel_y = av.y
+        st2.angle = w.joint_angle(hinge) ?? st2.angle
+        st2.tick += 1u64
+        st2
+    } catch {
+        sang_physics.PhysicsError.CapacityFull => return rs_door_fail(st, 5u64),
+        sang_physics.PhysicsError.InvalidShape => return rs_door_fail(st, 6u64),
+        sang_physics.PhysicsError.InvalidMass => return rs_door_fail(st, 7u64),
+        sang_physics.PhysicsError.InvalidInput => return rs_door_fail(st, 8u64),
+        sang_physics.PhysicsError.StaleId => return rs_door_fail(st, 9u64),
+        sang_physics.PhysicsError.StaticShapeOnDynamicBody => return rs_door_fail(st, 10u64),
+        sang_physics.PhysicsError.UnsupportedShape => return rs_door_fail(st, 11u64),
+        sang_physics.PhysicsError.UnsupportedPair => return rs_door_fail(st, 12u64),
+        sang_physics.PhysicsError.JointAttached => return rs_door_fail(st, 13u64),
+    }
+    out
+}
+
+// --- pushed crate -------------------------------------------------------------
+
+@derive(Copy)
+struct RsCrate {
+    mvs: sang.r#move.controller.MoveState
+    crate_pos: math.Vec3
+    crate_vel: math.Vec3
+    crate_mass: f32
+    tick: u64
+    err: u64
+}
+
+priv fn rs_crate_initial(seed: u64) -> RsCrate {
+    let (_s, u) = rs_unit(seed)
+    RsCrate {
+        mvs: rs_grounded(-1.0f32, 0.0f32, 0.0f32),
+        crate_pos: math.Vec3.new(1.2f32 + 0.6f32 * u, 0.5f32, 0.0f32),
+        crate_vel: math.Vec3.ZERO,
+        crate_mass: 3.0f32 + 4.0f32 * u,
+        tick: 0u64,
+        err: 0u64,
+    }
+}
+
+priv fn rs_crate_hash(s: RsCrate) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, sang.r#move.controller.move_state_hash(s.mvs))
+    sang.proofs.proof_hash_f32(mut h, s.crate_pos.x)
+    sang.proofs.proof_hash_f32(mut h, s.crate_pos.y)
+    sang.proofs.proof_hash_f32(mut h, s.crate_pos.z)
+    sang.proofs.proof_hash_f32(mut h, s.crate_vel.x)
+    sang.proofs.proof_hash_f32(mut h, s.crate_vel.y)
+    sang.proofs.proof_hash_f32(mut h, s.crate_vel.z)
+    sang.proofs.proof_hash_f32(mut h, s.crate_mass)
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.err)
+    sang.proofs.proof_hasher_value(h)
+}
+
+priv fn rs_crate_fail(move s: RsCrate, code: u64) -> RsCrate {
+    let st = s
+    st.err = code
+    st
+}
+
+/// Word 1 walks +x into the crate, any other word idles. The physics world,
+/// the crate and the query world are rebuilt from the state each tick
+/// (body_probe crate pattern); a refused step records its error variant in
+/// err (1-4 MoveError, 5-13 PhysicsError) and freezes.
+priv fn rs_crate_step(move s: RsCrate, move word: u32) -> RsCrate {
+    let st = s
+    let out = try {
+        let st2 = st
+        let phys = rs_floor()?
+        let crate = phys.add_body(sang_physics.BodyDef {
+            kind: sang_physics.BodyKind.Dynamic,
+            position: st2.crate_pos,
+            linear_velocity: st2.crate_vel,
+            mass: st2.crate_mass,
+        }, [sang_physics.ColliderDef.new(sang_physics.Shape.Box { half_extents: math.Vec3.new(0.5f32, 0.5f32, 0.5f32) })])?
+        let base = sang.r#move.controller.move_world_new(2.0f32)
+        let cfg = sang.r#move.controller.MoveConfig {}
+        let inp = if word == 1u32 {
+            sang.r#move.controller.MoveInput { wish_dir: math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+        } else {
+            sang.r#move.controller.MoveInput {}
+        }
+        let bodies = [crate]
+        let mw = sang.r#move.bodies.move_world_with_bodies(base, phys, bodies)?
+        let step = sang.r#move.controller.move_step(st2.mvs, inp, cfg, mut mw, sang.r#move.controller.MOVE_FIXED_DT)?
+        sang.r#move.bodies.move_push_bodies(mut phys, base, bodies, step, inp, cfg, sang.r#move.bodies.PushConfig {})?
+        st2.mvs = step.state
+        phys.step(sang.r#move.controller.MOVE_FIXED_DT)?
+        st2.crate_pos = phys.body_position(crate) ?? st2.crate_pos
+        st2.crate_vel = phys.body_linear_velocity(crate) ?? st2.crate_vel
+        st2.tick += 1u64
+        st2
+    } catch {
+        sang.r#move.controller.MoveError.InvalidConfig => return rs_crate_fail(st, 1u64),
+        sang.r#move.controller.MoveError.InvalidInput => return rs_crate_fail(st, 2u64),
+        sang.r#move.controller.MoveError.InvalidState => return rs_crate_fail(st, 3u64),
+        sang.r#move.controller.MoveError.InvalidDelta => return rs_crate_fail(st, 4u64),
+        sang_physics.PhysicsError.CapacityFull => return rs_crate_fail(st, 5u64),
+        sang_physics.PhysicsError.InvalidShape => return rs_crate_fail(st, 6u64),
+        sang_physics.PhysicsError.InvalidMass => return rs_crate_fail(st, 7u64),
+        sang_physics.PhysicsError.InvalidInput => return rs_crate_fail(st, 8u64),
+        sang_physics.PhysicsError.StaleId => return rs_crate_fail(st, 9u64),
+        sang_physics.PhysicsError.StaticShapeOnDynamicBody => return rs_crate_fail(st, 10u64),
+        sang_physics.PhysicsError.UnsupportedShape => return rs_crate_fail(st, 11u64),
+        sang_physics.PhysicsError.UnsupportedPair => return rs_crate_fail(st, 12u64),
+        sang_physics.PhysicsError.JointAttached => return rs_crate_fail(st, 13u64),
+    }
+    out
+}
