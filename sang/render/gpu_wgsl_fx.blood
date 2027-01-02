@@ -489,3 +489,806 @@ fn fs_silhouette(in: SilIn) -> @location(0) vec4<f32> {
     return vec4<f32>(fx.sil_color.rgb * a, a);
 }
 "
+
+// ============================================================================
+// SANG_GPU_FX_FLIP_WGSL — flipbook (textured animated) sprites.
+// Added to WGSL_FX module by gpu_shader([..., WGSL_FX, WGSL_FX_FLIP], ...).
+// Bindings are added to the flipbook pass group layout (separate from the
+// procedural FX group): see gpu_fx_flipbook.blood / gpu_effects.blood.
+// ============================================================================
+
+const WGSL_FX_FLIP: str = r"
+const FX_QUAD_FLIP = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+
+struct FxFlipSprite {
+    pos: vec4<f32>,       // xyz world position, w seed
+    size: vec4<f32>,      // x half_w, y half_h, z rotation, w slot
+    anim: vec4<f32>,      // x time 0..1, y mirror bits, z hdr_intensity, w opacity
+    params: vec4<f32>,    // x depth_offset, y posterize_steps, z posterize_softness, w palette_slot
+};
+struct FxFlipFrame {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    view_dir: vec4<f32>,   // xyz dir toward observer, w = ortho flag
+    params: vec4<f32>,     // x near, y far, z soft_distance, w decal_offset
+    params2: vec4<f32>,    // x width, y height, z unused, w unused
+    flip: vec4<f32>,       // x slot0 frames, y slot1 frames, z slot2 frames, w slot3 frames
+    lighting: vec4<f32>,   // x..w = six-way lighting flag per slot (0 = unlit path)
+    options: vec4<f32>,    // x tight rects, y early reject, z light mask, w reserved
+};
+@group(0) @binding(0) var<uniform> flip_frame: FxFlipFrame;
+@group(0) @binding(1) var flip_depth: texture_depth_2d;
+@group(0) @binding(2) var<storage, read> flip_sprites_pre: array<FxFlipSprite>;
+@group(0) @binding(3) var<storage, read> flip_sprites_add: array<FxFlipSprite>;
+@group(0) @binding(4) var<storage, read> flip_palettes: array<vec4<f32>>;
+@group(0) @binding(5) var flip_tex0: texture_2d_array<f32>;
+@group(0) @binding(6) var flip_tex1: texture_2d_array<f32>;
+@group(0) @binding(7) var flip_tex2: texture_2d_array<f32>;
+@group(0) @binding(8) var flip_tex3: texture_2d_array<f32>;
+@group(0) @binding(9) var flip_sampler: sampler;
+// Composed path: one sorted sprite array and per-logical-slot frame info.
+// Binding 5 holds the CURRENT sheet in each per-slot bind group; bindings 6-8
+// stay dummy there, so 16 sheets never require 16 simultaneous texture bindings.
+@group(0) @binding(10) var<storage, read> flip_sprites_composed: array<FxFlipSprite>;
+@group(0) @binding(11) var<storage, read> flip_slot_info: array<vec4<f32>>;
+
+// --- Six-way lighting (optional, per slot) ---------------------------------
+// Second bind group, referenced ONLY by the *_lit entry points: slots
+// without lighting sheets keep the old entry points and never touch this
+// group, so their rendering stays bit-identical. Textures B and C hold the
+// diffuse response of the smoke to 6 light directions in the sprite local
+// frame (B: right, left, up, down; C: front, back).
+struct FlipLight {
+    pos_range: vec4<f32>,       // xyz position, w range (0 = no window)
+    dir_cone: vec4<f32>,        // xyz direction, w cos_inner (spot)
+    color_intensity: vec4<f32>, // rgb linear color, a intensity
+    params: vec4<f32>,          // x type (0 point, 1 directional, 2 spot), y cos_outer, z enabled
+};
+struct FlipSlotLit {
+    slot: vec4<f32>,    // x current slot index, y light_count, z frames, w cell
+    ambient: vec4<f32>, // rgb ambient light added to the smoke response
+};
+@group(1) @binding(0) var flip_tex_b: texture_2d_array<f32>;
+@group(1) @binding(1) var flip_tex_c: texture_2d_array<f32>;
+@group(1) @binding(2) var<storage, read> flip_lights: array<FlipLight>;
+@group(1) @binding(3) var<uniform> flip_slot_lit: FlipSlotLit;
+@group(1) @binding(4) var flip_sampler_lit: sampler;
+
+fn flip_sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
+fn flip_mixf(a: f32, b: f32, t: f32) -> f32 { return a + (b - a) * t; }
+fn flip_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0;
+    if (abs(d) <= 0.000001) {
+        if (x >= e1) { return 1.0; }
+        return 0.0;
+    }
+    let t = flip_sat((x - e0) / d);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn flip_hash2(px: f32, py: f32) -> f32 {
+    let qx = fract(px * 0.1031);
+    let qy = fract(py * 0.1030);
+    return fract((qx + qy * 0.37) * (qx * 0.71 + qy) * 57.31);
+}
+fn flip_noise2(px: f32, py: f32) -> f32 {
+    let ix = floor(px);
+    let iy = floor(py);
+    let fxv = px - ix;
+    let fyv = py - iy;
+    let ux = fxv * fxv * (3.0 - 2.0 * fxv);
+    let uy = fyv * fyv * (3.0 - 2.0 * fyv);
+    let a = flip_hash2(ix, iy);
+    let b = flip_hash2(ix + 1.0, iy);
+    let c = flip_hash2(ix, iy + 1.0);
+    let d = flip_hash2(ix + 1.0, iy + 1.0);
+    return flip_mixf(flip_mixf(a, b, ux), flip_mixf(c, d, ux), uy);
+}
+fn flip_fbm2(px: f32, py: f32) -> f32 {
+    let n0 = flip_noise2(px, py);
+    let n1 = flip_noise2(px * 2.03 + 11.3, py * 2.03 + 5.7);
+    return 0.65 * n0 + 0.35 * n1;
+}
+
+// Maps time 0..1 to (frame_a, frame_b, blend). Mirror of fx_flip_frame_pair.
+fn flip_frame_pair(time: f32, frames: f32) -> vec3<f32> {
+    if (frames < 1.0) { return vec3<f32>(0.0, 0.0, 0.0); }
+    let t = flip_sat(time);
+    let last = frames - 1.0;
+    let f = t * last;
+    let fa = floor(f);
+    let ia = clamp(fa, 0.0, last);
+    let ib = select(ia + 1.0, ia, ia >= last);
+    let blend = flip_sat(f - fa);
+    return vec3<f32>(ia, ib, blend);
+}
+
+// Posterize mirror of fx_flip_posterize.
+fn flip_posterize(value: f32, steps: f32, softness: f32) -> f32 {
+    if (steps <= 1.0) { return flip_sat(value); }
+    let v = flip_sat(value);
+    let scaled = v * steps;
+    let idx = floor(scaled);
+    let frac = scaled - idx;
+    let soft = flip_sat(softness);
+    let hard = idx / steps;
+    if (soft <= 0.0) { return flip_sat(hard); }
+    let edge = flip_smoothstep(0.5 - soft * 0.5, 0.5 + soft * 0.5, frac);
+    let smooth_val = (idx + edge) / steps;
+    return flip_mixf(hard, flip_sat(smooth_val), soft);
+}
+
+// Palette lookup mirror of fx_flip_palette_color. Returns (rgb, emissive).
+// Palette stride is 7 vec4: 5 colors + curve
+// (heat_gamma, core_start, relief, p3_at; zero means historical 0.6)
+// + heat scale (x of the 7th vec4; 1.0 is the historical path).
+// light_rgb multiplies the SMOKE color only (fire is self-lit); the unlit
+// wrapper passes vec3(1.0), an exact IEEE no-op, so the old path stays
+// bit-identical.
+fn flip_palette_color_lit(pal_base: u32, heat: f32, smoke_light: f32, density: f32, light_rgb: vec3<f32>) -> vec4<f32> {
+    let heat_scale = flip_palettes[pal_base * 7u + 6u].x;
+    let h = flip_sat(heat * heat_scale);
+    let d = flip_sat(density);
+    let g = flip_sat(smoke_light);
+    let p0 = flip_palettes[pal_base * 7u + 0u].xyz;
+    let p1 = flip_palettes[pal_base * 7u + 1u].xyz;
+    let p2 = flip_palettes[pal_base * 7u + 2u].xyz;
+    let p3 = flip_palettes[pal_base * 7u + 3u].xyz;
+    let p4 = flip_palettes[pal_base * 7u + 4u].xyz;
+    let curve = flip_palettes[pal_base * 7u + 5u];
+    let gamma = select(1.0, curve.x, curve.x >= 0.2);
+    let core_start = select(0.75, curve.y, curve.y >= 0.05 && curve.y <= 0.99);
+    // Heat curve: gamma > 1 pushes mid heats down (small core, cooling
+    // regions fall back to the smoke tints).
+    let hc = pow(h, gamma);
+    let smoke = mix(p0, p1, g) * light_rgb;
+    var fire = mix(p2, p3, flip_smoothstep(0.0, 0.6, hc));
+    if (curve.w > 0.0) {
+        fire = mix(p2, p3, flip_smoothstep(0.0, curve.w, hc));
+    }
+    fire = mix(fire, p4, flip_smoothstep(core_start, 1.0, hc));
+    if (curve.z != 0.0) {
+        let factor = 1.0 + curve.z * (g - 0.5) * 2.0;
+        fire = max(fire * factor, vec3<f32>(0.0, 0.0, 0.0));
+    }
+    let fire_w = flip_smoothstep(0.08, 0.5, hc);
+    let smoke_w = d * (1.0 - fire_w);
+    let total = fire_w + smoke_w;
+    if (total <= 0.0001) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    let rgb = (fire * fire_w + smoke * smoke_w) / total;
+    // Only fire emits HDR; smoke is lit by its palette color.
+    let emissive = fire_w * hc;
+    return vec4<f32>(rgb, emissive);
+}
+
+// Unlit wrapper: light_rgb = 1.0 multiplies exactly (IEEE) — bit-identical.
+fn flip_palette_color(pal_base: u32, heat: f32, smoke_light: f32, density: f32) -> vec4<f32> {
+    return flip_palette_color_lit(pal_base, heat, smoke_light, density, vec3<f32>(1.0, 1.0, 1.0));
+}
+
+// Smoke erosion mirror of fx_flip_erosion.
+fn flip_erosion(density: f32, time: f32, seed: f32, u: f32, v: f32) -> f32 {
+    let d = flip_sat(density);
+    if (d <= 0.0) { return 0.0; }
+    let t = flip_sat(time);
+    // Linear threshold ramp from t=0.37 ((t-0.37)*1.67): thin areas tear
+    // first; at t=0.8 dense parts still stand (almost gone, not totally).
+    let threshold = (t - 0.37) * 1.67;
+    if (threshold <= 0.0) { return d; }
+    let n = flip_fbm2(u * 3.1 + seed * 1.7, v * 3.1 - seed * 0.9);
+    let combined = n * 0.5 + d * 0.5;
+    let cut = 1.0 - flip_smoothstep(threshold - 0.06, threshold + 0.06, combined);
+    return d * (1.0 - cut);
+}
+
+// Mip level from screen-space UV derivatives (mirror of fx_flip_lod).
+// The derivatives are computed by fs_flip OUTSIDE any branch and passed in.
+fn flip_lod(dx: vec2<f32>, dy: vec2<f32>, dims: vec2<f32>) -> f32 {
+    let sx = length(dx * dims);
+    let sy = length(dy * dims);
+    let m = max(sx, sy);
+    if (m <= 1.0) { return 0.0; }
+    return log2(m);
+}
+
+// Spherical fragments carry their instance index in the high bits of the
+// flat slot varying. Plain sprites keep the original small slot value; the
+// low byte is always the actual texture slot.
+fn flip_slot_id(packed: u32) -> u32 { return packed & 0xFFu; }
+fn flip_thickness(word: u32) -> f32 { return f32((word >> 17u) & 0x7Fu) / 127.0; }
+fn flip_pack_slot(slot: u32, ii: u32, additive: bool) -> u32 {
+    let flag = select(0u, 0x80000000u, additive);
+    return slot | ((ii & 0xFFFFFu) << 8u) | flag;
+}
+fn flip_pack_composed_slot(slot: u32, ii: u32, additive: bool) -> u32 {
+    return flip_pack_slot(slot, ii, additive) | 0x10000000u;
+}
+fn flip_is_composed(packed: u32) -> bool { return (packed & 0x10000000u) != 0u; }
+
+fn flip_sample_composed(packed: u32, uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(flip_tex0));
+    let cuv = clamp(uv, 0.5 / dims, vec2<f32>(1.0) - 0.5 / dims);
+    return textureSampleLevel(flip_tex0, flip_sampler, cuv, layer, flip_lod(dx, dy, dims));
+}
+
+fn flip_sample_slot(slot: u32, uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    // Half-texel inset prevents bleeding at cell edges with linear filtering.
+    // The mip level uses THIS slot's cell size.
+    if (flip_is_composed(slot)) { return flip_sample_composed(slot, uv, layer, dx, dy); }
+    let slot_id = flip_slot_id(slot);
+    if (slot_id == 0u) {
+        let dims = vec2<f32>(textureDimensions(flip_tex0));
+        let cuv = clamp(uv, 0.5 / dims, vec2<f32>(1.0) - 0.5 / dims);
+        return textureSampleLevel(flip_tex0, flip_sampler, cuv, layer, flip_lod(dx, dy, dims));
+    }
+    if (slot_id == 1u) {
+        let dims = vec2<f32>(textureDimensions(flip_tex1));
+        let cuv = clamp(uv, 0.5 / dims, vec2<f32>(1.0) - 0.5 / dims);
+        return textureSampleLevel(flip_tex1, flip_sampler, cuv, layer, flip_lod(dx, dy, dims));
+    }
+    if (slot_id == 2u) {
+        let dims = vec2<f32>(textureDimensions(flip_tex2));
+        let cuv = clamp(uv, 0.5 / dims, vec2<f32>(1.0) - 0.5 / dims);
+        return textureSampleLevel(flip_tex2, flip_sampler, cuv, layer, flip_lod(dx, dy, dims));
+    }
+    let dims = vec2<f32>(textureDimensions(flip_tex3));
+    let cuv = clamp(uv, 0.5 / dims, vec2<f32>(1.0) - 0.5 / dims);
+    return textureSampleLevel(flip_tex3, flip_sampler, cuv, layer, flip_lod(dx, dy, dims));
+}
+
+fn flip_slot_frames(slot: u32) -> f32 {
+    let slot_id = flip_slot_id(slot);
+    if (flip_is_composed(slot)) { return flip_slot_info[slot_id].x; }
+    if (slot_id == 0u) { return flip_frame.flip.x; }
+    if (slot_id == 1u) { return flip_frame.flip.y; }
+    if (slot_id == 2u) { return flip_frame.flip.z; }
+    return flip_frame.flip.w;
+}
+
+struct FlipOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) seed: f32,
+    @location(2) @interpolate(flat) slot: u32,
+    @location(3) @interpolate(flat) time: f32,
+    @location(4) @interpolate(flat) mirror: u32,
+    @location(5) @interpolate(flat) hdr: f32,
+    @location(6) @interpolate(flat) opacity: f32,
+    @location(7) @interpolate(flat) palette: u32,
+    @location(8) @interpolate(flat) posterize_steps: f32,
+    @location(9) @interpolate(flat) posterize_softness: f32,
+};
+struct FlipIn {
+    @builtin(position) fc: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) seed: f32,
+    @location(2) @interpolate(flat) slot: u32,
+    @location(3) @interpolate(flat) time: f32,
+    @location(4) @interpolate(flat) mirror: u32,
+    @location(5) @interpolate(flat) hdr: f32,
+    @location(6) @interpolate(flat) opacity: f32,
+    @location(7) @interpolate(flat) palette: u32,
+    @location(8) @interpolate(flat) posterize_steps: f32,
+    @location(9) @interpolate(flat) posterize_softness: f32,
+};
+
+struct FlipBasis {
+    right: vec3<f32>,
+    up: vec3<f32>,
+    view: vec3<f32>,
+};
+fn flip_billboard_basis(pos: vec3<f32>, rot: f32) -> FlipBasis {
+    var view: vec3<f32>;
+    if (flip_frame.view_dir.w > 0.5) { view = normalize(flip_frame.view_dir.xyz); }
+    else { view = normalize(flip_frame.eye.xyz - pos); }
+    let basis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(view.y) > 0.99);
+    let right0 = normalize(cross(basis, view));
+    let up0 = cross(view, right0);
+    let cr = cos(rot);
+    let sr = sin(rot);
+    var out: FlipBasis;
+    out.right = right0 * cr + up0 * sr;
+    out.up = up0 * cr - right0 * sr;
+    out.view = view;
+    return out;
+}
+
+// Composed tight rects: vec4[32..1055] holds 64 frame rectangles per slot.
+// The vertex unions only the two frames currently blended. The transformed q is
+// used for BOTH clip position and out.uv, so the fragment sees the original
+// full-cell coordinate and keeps sampling, erosion, edges and spherical depth.
+fn flip_rect_mirror(rect: vec4<f32>, word: u32) -> vec4<f32> {
+    var out = rect;
+    if ((word & 1u) != 0u) { out.x = 1.0 - (rect.x + rect.z); }
+    if ((word & 2u) != 0u) { out.y = 1.0 - (rect.y + rect.w); }
+    return out;
+}
+
+fn flip_composed_rect(s: FxFlipSprite) -> vec4<f32> {
+    let slot = u32(s.size.w + 0.5);
+    let frames = flip_slot_info[slot].x;
+    let fp = flip_frame_pair(s.anim.x, frames);
+    let base = 32u + slot * 64u;
+    let word = u32(s.anim.y + 0.5);
+    let a = flip_rect_mirror(flip_slot_info[base + u32(fp.x)], word);
+    let b = flip_rect_mirror(flip_slot_info[base + u32(fp.y)], word);
+    if (a.z <= 0.0 || a.w <= 0.0) { return b; }
+    if (b.z <= 0.0 || b.w <= 0.0) { return a; }
+    let lo = min(a.xy, b.xy);
+    let hi = max(a.xy + a.zw, b.xy + b.zw);
+    return vec4<f32>(lo, hi - lo);
+}
+
+fn flip_composed_q(s: FxFlipSprite, vi: u32) -> vec2<f32> {
+    let q = FX_QUAD_FLIP[vi];
+    if (flip_frame.options.x < 0.5) { return q; }
+    let rect = flip_composed_rect(s);
+    if (rect.z <= 0.0 || rect.w <= 0.0) { return q; }
+    let uv = rect.xy + (q * 0.5 + 0.5) * rect.zw;
+    return uv * 2.0 - 1.0;
+}
+
+fn flip_composed_clip(s: FxFlipSprite, q: vec2<f32>) -> vec4<f32> {
+    let basis = flip_billboard_basis(s.pos.xyz, s.size.z);
+    let world = s.pos.xyz + basis.right * (q.x * s.size.x) + basis.up * (q.y * s.size.y) + basis.view * s.params.x;
+    return flip_frame.view_proj * vec4<f32>(world, 1.0);
+}
+
+// The fragment reads the original sprite only for the opt-in spherical
+// path. This avoids extra inter-stage variables (the lit path already uses
+// all 16 locations on the reference GPU).
+fn flip_fragment_sprite(packed: u32) -> FxFlipSprite {
+    let ii = (packed >> 8u) & 0xFFFFFu;
+    if (flip_is_composed(packed)) { return flip_sprites_composed[ii]; }
+    if ((packed & 0x80000000u) != 0u) { return flip_sprites_add[ii]; }
+    return flip_sprites_pre[ii];
+}
+
+fn flip_sphere_clip_z(packed: u32, uv: vec2<f32>) -> f32 {
+    let s = flip_fragment_sprite(packed);
+    let basis = flip_billboard_basis(s.pos.xyz, s.size.z);
+    let d2 = dot(uv, uv);
+    let h = sqrt(max(1.0 - d2, 0.0));
+    let center = s.pos.xyz + basis.view * s.params.x;
+    let world = center + basis.right * (uv.x * s.size.x) + basis.up * (uv.y * s.size.y) + basis.view * (h * min(s.size.x, s.size.y));
+    let clip = flip_frame.view_proj * vec4<f32>(world, 1.0);
+    return clip.z / clip.w;
+}
+
+fn flip_vertex(s: FxFlipSprite, vi: u32) -> FlipOut {
+    let q = FX_QUAD_FLIP[vi];
+    let pos = s.pos.xyz;
+    let hw = s.size.x;
+    let hh = s.size.y;
+    let rot = s.size.z;
+    // Camera-facing billboard with rotation, like procedural sprites.
+    var view: vec3<f32>;
+    if (flip_frame.view_dir.w > 0.5) { view = normalize(flip_frame.view_dir.xyz); }
+    else { view = normalize(flip_frame.eye.xyz - pos); }
+    let basis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(view.y) > 0.99);
+    let right = normalize(cross(basis, view));
+    let up = cross(view, right);
+    let cr = cos(rot);
+    let sr = sin(rot);
+    let r2 = right * cr + up * sr;
+    let u2 = up * cr - right * sr;
+    // Depth offset toward the camera.
+    let world = pos + r2 * (q.x * hw) + u2 * (q.y * hh) + view * s.params.x;
+    var out: FlipOut;
+    out.clip = flip_frame.view_proj * vec4<f32>(world, 1.0);
+    out.uv = q;
+    out.seed = s.pos.w;
+    out.slot = u32(s.size.w + 0.5);
+    out.time = s.anim.x;
+    out.mirror = u32(s.anim.y + 0.5);
+    out.hdr = s.anim.z;
+    out.opacity = s.anim.w;
+    out.palette = u32(s.params.w + 0.5);
+    out.posterize_steps = s.params.y;
+    out.posterize_softness = s.params.z;
+    return out;
+}
+
+// Six-way flag of a slot, from the frame uniform (0 = unlit path).
+fn flip_slot_lit_flag(slot: u32) -> f32 {
+    let slot_id = flip_slot_id(slot);
+    if (slot_id == 0u) { return flip_frame.lighting.x; }
+    if (slot_id == 1u) { return flip_frame.lighting.y; }
+    if (slot_id == 2u) { return flip_frame.lighting.z; }
+    return flip_frame.lighting.w;
+}
+
+// Old path: sprites whose slot has six-way lighting sheets are degenerated
+// here (clip outside the volume) — they are drawn by the *_lit entry points
+// instead, so each sprite is drawn exactly once. With no lighting flag set
+// the branch never fires and the output stays bit-identical.
+@vertex
+fn vs_flip_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipOut {
+    var out = flip_vertex(flip_sprites_pre[ii], vi);
+    if ((out.mirror & 65536u) != 0u) { out.slot = flip_pack_slot(out.slot, ii, false); }
+    if (flip_slot_lit_flag(out.slot) > 0.5) { out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+    return out;
+}
+@vertex
+fn vs_flip_add(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipOut {
+    var out = flip_vertex(flip_sprites_add[ii], vi);
+    if ((out.mirror & 65536u) != 0u) { out.slot = flip_pack_slot(out.slot, ii, true); }
+    if (flip_slot_lit_flag(out.slot) > 0.5) { out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+    return out;
+}
+
+// Composed path: the CPU has already sorted and chosen the pipeline. No
+// per-slot degeneration here; first_instance addresses the sorted array.
+@vertex
+fn vs_flip_composed_pre(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipOut {
+    let s = flip_sprites_composed[ii];
+    var out = flip_vertex(s, vi);
+    if (flip_frame.options.x > 0.5) {
+        let q = flip_composed_q(s, vi);
+        out.clip = flip_composed_clip(s, q);
+        out.uv = q;
+    }
+    out.slot = flip_pack_composed_slot(out.slot, ii, false);
+    return out;
+}
+@vertex
+fn vs_flip_composed_add(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipOut {
+    let s = flip_sprites_composed[ii];
+    var out = flip_vertex(s, vi);
+    if (flip_frame.options.x > 0.5) {
+        let q = flip_composed_q(s, vi);
+        out.clip = flip_composed_clip(s, q);
+        out.uv = q;
+    }
+    out.slot = flip_pack_composed_slot(out.slot, ii, true);
+    return out;
+}
+
+@fragment
+fn fs_flip(in: FlipIn) -> @location(0) vec4<f32> {
+
+    // Screen-space derivatives of the cell UV, computed before any branch
+    // (mirror only flips signs, which does not change derivative lengths).
+    // Cell UV = in.uv * 0.5 + 0.5, hence the 0.5 scale.
+    let fdx = dpdx(in.uv) * 0.5;
+    let fdy = dpdy(in.uv) * 0.5;
+    // Mirror UV.
+    var uv = in.uv * 0.5 + 0.5;
+    if ((in.mirror & 1u) != 0u) { uv.x = 1.0 - uv.x; }
+    if ((in.mirror & 2u) != 0u) { uv.y = 1.0 - uv.y; }
+    // Soft circular edge against the quad border (like procedural sprites).
+    let r = length(in.uv);
+    let edge = 1.0 - flip_smoothstep(0.92, 1.0, r);
+    if (edge <= 0.0001) { discard; }
+    // Frame selection and blend.
+    let frames = flip_slot_frames(in.slot);
+    if (frames < 1.0) { discard; }
+    let fp = flip_frame_pair(in.time, frames);
+    let fa = i32(fp.x);
+    let fb = i32(fp.y);
+    let blend = fp.z;
+    let tex_a = flip_sample_slot(in.slot, uv, fa, fdx, fdy);
+    let tex_b = flip_sample_slot(in.slot, uv, fb, fdx, fdy);
+    let tex = mix(tex_a, tex_b, blend);
+    let heat = tex.r;
+    let smoke_light = tex.g;
+    let density = tex.a;
+    // Smoke erosion at end of life.
+    var eroded = flip_erosion(density, in.time, in.seed, in.uv.x, in.uv.y);
+    if ((in.mirror & 4u) != 0u) { eroded = density; }
+    if (eroded <= 0.003) { discard; }
+    // Posterize heat and density for stylized look.
+    let h_post = flip_posterize(heat, in.posterize_steps, in.posterize_softness);
+    let d_post = flip_posterize(eroded, in.posterize_steps, in.posterize_softness);
+    // Palette color.
+    let pal = flip_palette_color(in.palette, h_post, smoke_light, d_post);
+    let rgb = pal.rgb;
+    let emissive = pal.a;
+    // Depth test + soft fade against scenery.
+    // Fragment depth: flat card by default; on the camera-facing hemisphere
+    // when the sprite is spherical (mirror word bit 16) — spherical impostor
+    // (per-fragment depth reconstruction, cf. quadric impostors). Under the
+    // flag frag_z is exactly in.fc.z, so the flat path stays bit-identical.
+    var frag_z = in.fc.z;
+    let thickness = flip_thickness(in.mirror);
+    if (thickness > 0.0) {
+        let rr = in.uv;
+        if (dot(rr, rr) >= 1.0) { discard; }
+        let sphere_z = flip_sphere_clip_z(in.slot, rr);
+        frag_z = in.fc.z + (sphere_z - in.fc.z) * thickness;
+    }
+    let coord = vec2<i32>(i32(in.fc.x), i32(in.fc.y));
+    let scene_z = textureLoad(flip_depth, coord, 0);
+    if (frag_z > scene_z) { discard; }
+    let n = flip_frame.params.x;
+    let f = flip_frame.params.y;
+    let soft = max(flip_frame.params.z, 0.0001);
+    var fade: f32;
+    if (flip_frame.view_dir.w > 0.5) {
+        fade = clamp((scene_z - frag_z) * (f - n) / soft, 0.0, 1.0);
+    } else {
+        let df = f - frag_z * (f - n);
+        let ds = f - scene_z * (f - n);
+        let den = max(df * ds * soft, 0.000001);
+        fade = clamp((n * f * (df - ds)) / den, 0.0, 1.0);
+    }
+    // Premultiplied output: emissive heat adds HDR, smoke masks by density.
+    let alpha = d_post * in.opacity * edge * fade;
+    if (alpha <= 0.003) { discard; }
+    let emissive_rgb = rgb * emissive * in.hdr * alpha;
+    let smoke_rgb = rgb * (1.0 - emissive) * alpha;
+    return vec4<f32>(emissive_rgb + smoke_rgb, alpha);
+}
+
+// --- Six-way lit path -------------------------------------------------------
+// Billboard basis of a sprite (rotation applied), mirror of the basis
+// computation inside flip_vertex. Used only by the lit entry points.
+
+// Six diffuse coefficients (RGB per direction) for one sprite, computed ONCE
+// per sprite in the vertex. Mirror of fx_flip_light_coeffs (CPU). Directions
+// are the sprite-local axes after rotation/mirror: right, left, up, down,
+// front (toward camera), back. exclude comes from bits 8-15 of the mirror
+// word (stored value = index + 1, 0 = no exclusion).
+fn flip_light_coeffs(s: FxFlipSprite, basis: FlipBasis, mask: u32, use_mask: bool) -> array<vec3<f32>, 6> {
+    let word = u32(s.anim.y + 0.5);
+    let mirror = word & 3u;
+    let ex_stored = (word >> 8u) & 0xFFu;
+    let exclude = select(0xFFFFFFFFu, ex_stored - 1u, ex_stored != 0u);
+    let rx = select(basis.right, -basis.right, (mirror & 1u) != 0u);
+    let uy = select(basis.up, -basis.up, (mirror & 2u) != 0u);
+    var dirs: array<vec3<f32>, 6>;
+    dirs[0] = rx;
+    dirs[1] = -rx;
+    dirs[2] = uy;
+    dirs[3] = -uy;
+    dirs[4] = basis.view;
+    dirs[5] = -basis.view;
+    var acc: array<vec3<f32>, 6>;
+    for (var d = 0u; d < 6u; d++) { acc[d] = vec3<f32>(0.0, 0.0, 0.0); }
+    let count = u32(flip_slot_lit.slot.y + 0.5);
+    let maxl = min(count, 8u);
+    for (var li = 0u; li < maxl; li++) {
+        if (use_mask && (mask & (1u << li)) == 0u) { continue; }
+        if (li == exclude) { continue; }
+        let l = flip_lights[li];
+        if (l.params.z < 0.5) { continue; }
+        let ltype = u32(l.params.x + 0.5);
+        let lc = l.color_intensity;
+        let intensity = lc.w;
+        if (intensity <= 0.0) { continue; }
+        let to_light = l.pos_range.xyz - s.pos.xyz;
+        let dist = length(to_light);
+        let range = l.pos_range.w;
+        let is_dir = ltype == 1u;
+        if (!is_dir && range > 0.0 && dist > range) { continue; }
+        if (!is_dir && dist <= 0.0001) { continue; }
+        var ldir: vec3<f32>;
+        if (is_dir) { ldir = -l.dir_cone.xyz; } else { ldir = to_light / dist; }
+        var atten_base: f32;
+        if (is_dir) { atten_base = 1.0; }
+        else if (range > 0.0) { atten_base = flip_sat(1.0 - dist / range); }
+        else { atten_base = 1.0; }
+        let atten_sq = atten_base * atten_base;
+        var atten = atten_sq;
+        if (!is_dir && ltype == 2u) {
+            let cos_angle = -dot(ldir, l.dir_cone.xyz);
+            let cosOuter = l.params.y;
+            let cosInner = l.dir_cone.w;
+            if (cos_angle < cosOuter) { continue; }
+            atten = atten_sq * flip_sat((cos_angle - cosOuter) / (cosInner - cosOuter + 0.0001));
+        }
+        for (var d = 0u; d < 6u; d++) {
+            let ndotl = flip_sat(dot(dirs[d], ldir));
+            acc[d] = acc[d] + lc.rgb * (ndotl * atten * intensity);
+        }
+    }
+    return acc;
+}
+
+struct FlipLitOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) seed: f32,
+    @location(2) @interpolate(flat) slot: u32,
+    @location(3) @interpolate(flat) time: f32,
+    @location(4) @interpolate(flat) mirror: u32,
+    @location(5) @interpolate(flat) hdr: f32,
+    @location(6) @interpolate(flat) opacity: f32,
+    @location(7) @interpolate(flat) palette: u32,
+    @location(8) @interpolate(flat) posterize_steps: f32,
+    @location(9) @interpolate(flat) posterize_softness: f32,
+    @location(10) @interpolate(flat) coeff0: vec4<f32>,
+    @location(11) @interpolate(flat) coeff1: vec4<f32>,
+    @location(12) @interpolate(flat) coeff2: vec4<f32>,
+    @location(13) @interpolate(flat) coeff3: vec4<f32>,
+    @location(14) @interpolate(flat) coeff4: vec2<f32>,
+};
+struct FlipLitIn {
+    @builtin(position) fc: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) seed: f32,
+    @location(2) @interpolate(flat) slot: u32,
+    @location(3) @interpolate(flat) time: f32,
+    @location(4) @interpolate(flat) mirror: u32,
+    @location(5) @interpolate(flat) hdr: f32,
+    @location(6) @interpolate(flat) opacity: f32,
+    @location(7) @interpolate(flat) palette: u32,
+    @location(8) @interpolate(flat) posterize_steps: f32,
+    @location(9) @interpolate(flat) posterize_softness: f32,
+    @location(10) @interpolate(flat) coeff0: vec4<f32>,
+    @location(11) @interpolate(flat) coeff1: vec4<f32>,
+    @location(12) @interpolate(flat) coeff2: vec4<f32>,
+    @location(13) @interpolate(flat) coeff3: vec4<f32>,
+    @location(14) @interpolate(flat) coeff4: vec2<f32>,
+};
+
+// 18 coefficient floats packed into 5 varyings (4 vec4 + 1 vec2).
+fn flip_lit_vertex(s: FxFlipSprite, vi: u32, mask: u32, use_mask: bool) -> FlipLitOut {
+    let base = flip_vertex(s, vi);
+    let basis = flip_billboard_basis(s.pos.xyz, s.size.z);
+    let acc = flip_light_coeffs(s, basis, mask, use_mask);
+    var out: FlipLitOut;
+    out.clip = base.clip;
+    out.uv = base.uv;
+    out.seed = base.seed;
+    out.slot = base.slot;
+    out.time = base.time;
+    out.mirror = base.mirror;
+    out.hdr = base.hdr;
+    out.opacity = base.opacity;
+    out.palette = base.palette;
+    out.posterize_steps = base.posterize_steps;
+    out.posterize_softness = base.posterize_softness;
+    out.coeff0 = vec4<f32>(acc[0], acc[1].x);
+    out.coeff1 = vec4<f32>(acc[1].y, acc[1].z, acc[2].x, acc[2].y);
+    out.coeff2 = vec4<f32>(acc[2].z, acc[3]);
+    out.coeff3 = vec4<f32>(acc[4], acc[5].x);
+    out.coeff4 = vec2<f32>(acc[5].y, acc[5].z);
+    return out;
+}
+
+// Lit path: only sprites of the CURRENT lit slot are kept; all others
+// degenerate (clip outside the volume). Each sprite is drawn exactly once
+// across the old and lit passes.
+@vertex
+fn vs_flip_pre_lit(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipLitOut {
+    var out = flip_lit_vertex(flip_sprites_pre[ii], vi, 0u, false);
+    if ((out.mirror & 65536u) != 0u) { out.slot = flip_pack_slot(out.slot, ii, false); }
+    if (flip_slot_id(out.slot) != u32(flip_slot_lit.slot.x + 0.5)) { out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+    return out;
+}
+@vertex
+fn vs_flip_add_lit(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipLitOut {
+    var out = flip_lit_vertex(flip_sprites_add[ii], vi, 0u, false);
+    if ((out.mirror & 65536u) != 0u) { out.slot = flip_pack_slot(out.slot, ii, true); }
+    if (flip_slot_id(out.slot) != u32(flip_slot_lit.slot.x + 0.5)) { out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0); }
+    return out;
+}
+
+@vertex
+fn vs_flip_composed_pre_lit(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipLitOut {
+    let s = flip_sprites_composed[ii];
+    let mask = u32(flip_slot_info[1056u + ii].x + 0.5);
+    var out = flip_lit_vertex(s, vi, mask, flip_frame.options.z > 0.5);
+    if (flip_frame.options.x > 0.5) {
+        let q = flip_composed_q(s, vi);
+        out.clip = flip_composed_clip(s, q);
+        out.uv = q;
+    }
+    out.slot = flip_pack_composed_slot(out.slot, ii, false);
+    return out;
+}
+@vertex
+fn vs_flip_composed_add_lit(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> FlipLitOut {
+    let s = flip_sprites_composed[ii];
+    let mask = u32(flip_slot_info[1056u + ii].x + 0.5);
+    var out = flip_lit_vertex(s, vi, mask, flip_frame.options.z > 0.5);
+    if (flip_frame.options.x > 0.5) {
+        let q = flip_composed_q(s, vi);
+        out.clip = flip_composed_clip(s, q);
+        out.uv = q;
+    }
+    out.slot = flip_pack_composed_slot(out.slot, ii, true);
+    return out;
+}
+
+fn flip_unpack_coeffs(in: FlipLitIn) -> array<vec3<f32>, 6> {
+    var acc: array<vec3<f32>, 6>;
+    acc[0] = in.coeff0.xyz;
+    acc[1] = vec3<f32>(in.coeff0.w, in.coeff1.x, in.coeff1.y);
+    acc[2] = vec3<f32>(in.coeff1.z, in.coeff1.w, in.coeff2.x);
+    acc[3] = vec3<f32>(in.coeff2.y, in.coeff2.z, in.coeff2.w);
+    acc[4] = in.coeff3.xyz;
+    acc[5] = vec3<f32>(in.coeff3.w, in.coeff4.x, in.coeff4.y);
+    return acc;
+}
+
+// Samples a lighting sheet (single mip level: textureSampleLevel clamps the
+// lod to level 0 — documented v1 limitation, no mips for lighting sheets).
+fn flip_sample_arr(tex: texture_2d_array<f32>, samp: sampler, uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(tex));
+    let cuv = clamp(uv, 0.5 / dims, vec2<f32>(1.0) - 0.5 / dims);
+    return textureSampleLevel(tex, samp, cuv, layer, flip_lod(dx, dy, dims));
+}
+
+@fragment
+fn fs_flip_lit(in: FlipLitIn) -> @location(0) vec4<f32> {
+    let fdx = dpdx(in.uv) * 0.5;
+    let fdy = dpdy(in.uv) * 0.5;
+    var uv = in.uv * 0.5 + 0.5;
+    if ((in.mirror & 1u) != 0u) { uv.x = 1.0 - uv.x; }
+    if ((in.mirror & 2u) != 0u) { uv.y = 1.0 - uv.y; }
+    let r = length(in.uv);
+    let edge = 1.0 - flip_smoothstep(0.92, 1.0, r);
+    if (edge <= 0.0001) { discard; }
+    let frames = flip_slot_frames(in.slot);
+    if (frames < 1.0) { discard; }
+    let fp = flip_frame_pair(in.time, frames);
+    let fa = i32(fp.x);
+    let fb = i32(fp.y);
+    let blend = fp.z;
+    let tex_a = flip_sample_slot(in.slot, uv, fa, fdx, fdy);
+    let tex_b = flip_sample_slot(in.slot, uv, fb, fdx, fdy);
+    let tex = mix(tex_a, tex_b, blend);
+    let heat = tex.r;
+    let smoke_light = tex.g;
+    let density = tex.a;
+    var eroded = flip_erosion(density, in.time, in.seed, in.uv.x, in.uv.y);
+    if ((in.mirror & 4u) != 0u) { eroded = density; }
+    // Early reject: empty fragments skip the four lighting-sheet fetches.
+    // With the option off, the fetches still happen before the discard, as in E.
+    var resp_b = vec4<f32>(0.0);
+    var resp_c = vec4<f32>(0.0);
+    if (flip_frame.options.y < 0.5 || eroded > 0.003) {
+        let tb_a = flip_sample_arr(flip_tex_b, flip_sampler_lit, uv, fa, fdx, fdy);
+        let tb_b = flip_sample_arr(flip_tex_b, flip_sampler_lit, uv, fb, fdx, fdy);
+        let tc_a = flip_sample_arr(flip_tex_c, flip_sampler_lit, uv, fa, fdx, fdy);
+        let tc_b = flip_sample_arr(flip_tex_c, flip_sampler_lit, uv, fb, fdx, fdy);
+        resp_b = mix(tb_a, tb_b, blend);
+        resp_c = mix(tc_a, tc_b, blend);
+    }
+    if (eroded <= 0.003) { discard; }
+    let h_post = flip_posterize(heat, in.posterize_steps, in.posterize_softness);
+    let d_post = flip_posterize(eroded, in.posterize_steps, in.posterize_softness);
+    // light_rgb = ambient + sum over the 6 directions of coeff * response.
+    let acc = flip_unpack_coeffs(in);
+    var light_rgb = flip_slot_lit.ambient.rgb;
+    light_rgb = light_rgb + acc[0] * resp_b.r + acc[1] * resp_b.g + acc[2] * resp_b.b + acc[3] * resp_b.a + acc[4] * resp_c.r + acc[5] * resp_c.g;
+    let pal = flip_palette_color_lit(in.palette, h_post, smoke_light, d_post, light_rgb);
+    let rgb = pal.rgb;
+    let emissive = pal.a;
+    // Fragment depth: flat card by default; on the camera-facing hemisphere
+    // when the sprite is spherical (mirror word bit 16) — spherical impostor
+    // (per-fragment depth reconstruction, cf. quadric impostors). Under the
+    // flag frag_z is exactly in.fc.z, so the flat path stays bit-identical.
+    var frag_z = in.fc.z;
+    let thickness = flip_thickness(in.mirror);
+    if (thickness > 0.0) {
+        let rr = in.uv;
+        if (dot(rr, rr) >= 1.0) { discard; }
+        let sphere_z = flip_sphere_clip_z(in.slot, rr);
+        frag_z = in.fc.z + (sphere_z - in.fc.z) * thickness;
+    }
+    let coord = vec2<i32>(i32(in.fc.x), i32(in.fc.y));
+    let scene_z = textureLoad(flip_depth, coord, 0);
+    if (frag_z > scene_z) { discard; }
+    let n = flip_frame.params.x;
+    let f = flip_frame.params.y;
+    let soft = max(flip_frame.params.z, 0.0001);
+    var fade: f32;
+    if (flip_frame.view_dir.w > 0.5) {
+        fade = clamp((scene_z - frag_z) * (f - n) / soft, 0.0, 1.0);
+    } else {
+        let df = f - frag_z * (f - n);
+        let ds = f - scene_z * (f - n);
+        let den = max(df * ds * soft, 0.000001);
+        fade = clamp((n * f * (df - ds)) / den, 0.0, 1.0);
+    }
+    let alpha = d_post * in.opacity * edge * fade;
+    if (alpha <= 0.003) { discard; }
+    let emissive_rgb = rgb * emissive * in.hdr * alpha;
+    let smoke_rgb = rgb * (1.0 - emissive) * alpha;
+    return vec4<f32>(emissive_rgb + smoke_rgb, alpha);
+}
+";

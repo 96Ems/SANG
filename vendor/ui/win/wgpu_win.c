@@ -310,7 +310,7 @@ static WGPUAdapter request_adapter(WGPUInstance instance, WGPUSurface surface, b
 static WGPUDevice request_device(WGPUAdapter adapter, WGPUInstance instance) {
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
-    WGPUFeatureName features[3];
+    WGPUFeatureName features[4];
     size_t feature_count = 0;
     if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery) &&
         wgpuAdapterHasFeature(adapter, (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders)) {
@@ -319,6 +319,9 @@ static WGPUDevice request_device(WGPUAdapter adapter, WGPUInstance instance) {
     }
     if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_RG11B10UfloatRenderable)) {
         features[feature_count++] = WGPUFeatureName_RG11B10UfloatRenderable;
+    }
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionBC)) {
+        features[feature_count++] = WGPUFeatureName_TextureCompressionBC;
     }
     ddesc.requiredFeatures = features;
     ddesc.requiredFeatureCount = feature_count;

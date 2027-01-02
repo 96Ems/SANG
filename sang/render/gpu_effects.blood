@@ -257,6 +257,7 @@ priv const FX_ITEM: u64 = 16
 /// Whether the frame has effects to draw.
 fn GpuGraph.has_fx(g: GpuGraph) -> bool needs { sang.core.render_api.GpuHost } {
     if g.fx.silhouette != 0 { return true }
+    if gpu_fx_has_flipbooks() { return true }
     for kind in [GPU_A_SPRITES, GPU_A_RIBBONS, GPU_A_DECALS] {
         for blend in 0..2u32 { if sang.core.render_api.GpuHost.array_count(kind + blend) != 0 { return true } }
     }
@@ -423,4 +424,684 @@ fn GpuGraph.need_timing(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } 
 /// Marks the end of a pass when the application measures.
 fn GpuGraph.stamp(mut g: GpuGraph, index: u32) {
     if g.session.timing != 0 && g.r.timing.queries != 0 { g.cmd.timestamp(g.r.timing.queries, index) }
+}
+
+// ============================================================================
+// Flipbook FX pass — textured animated sprites, separate from procedural FX.
+// Runs right after fx_pass in the deferred chain, same HDR target.
+// Strict no-op while no flipbook sprite is staged and no slot is dirty.
+// ============================================================================
+
+priv const FX_FLIP_ITEM: u64 = 16
+priv const FX_FLIP_UNIFORM_FLOATS: u64 = 44
+priv const FX_FLIP_MASK_OFFSET: u64 = 16896u64 // 1056 vec4: info + union + 1024 frame rects
+priv const FX_FLIP_SLOT_INFO_BYTES: u64 = FX_FLIP_MASK_OFFSET + FX_FLIPBOOK_MAX_SPRITES * 16u64
+
+/// Whether the frame has flipbook work: sprites staged or a slot dirty.
+fn GpuGraph.has_fx_flip(g: GpuGraph) -> bool needs { sang.core.render_api.GpuHost } {
+    gpu_fx_has_flipbooks()
+}
+
+/// Creates the flipbook pipelines, buffers, sampler and layouts once per device.
+fn GpuGraph.need_fx_flip_pipelines(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    if !fx_comp_ensure_arrays() { fail GpuFail { code: GPU_ERR_FX_FLIPBOOK } }
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_READY] != 0u32 && h[FX_FLIP_H_EPOCH] == g.r.epoch { return }
+    let code = GPU_ERR_FX_FLIPBOOK
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_FLIP)
+    let shader = gpu_shader([WGSL_FX_FLIP], code)?
+    let uni = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT
+    let depth = sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT
+    let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
+    let read_both = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT
+    let read_frag = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_FRAGMENT
+    let tex_arr = sang.core.render_api.GPU_BIND_TEXTURE_ARRAY | sang.core.render_api.GPU_IN_FRAGMENT
+    let samp = sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT
+    let group_layout = gpu_bind_layout([uni, depth, read_both, read_both, read_frag, tex_arr, tex_arr, tex_arr, tex_arr, samp, read_both, read_both], code)?
+    let layout = gpu_pipeline_layout([group_layout], code)?
+    // Six-way lighting: second bind group, only used by the *_lit entry
+    // points. 5 entries (2 texture arrays, 1 vertex storage, 1 uniform,
+    // 1 sampler) — within the per-stage limits (7 fragment textures total,
+    // 3 vertex storage buffers total).
+    let light_group_layout = gpu_bind_layout([tex_arr, tex_arr, read, uni, samp], code)?
+    let lit_layout = gpu_pipeline_layout([group_layout, light_group_layout], code)?
+    let uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, FX_FLIP_UNIFORM_FLOATS * 4u64, code)?
+    let lights_buffer = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, 64u64 * 64u64, code)?
+    let light_uni: [u32; 4] = [0u32; 4]
+    for i in 0..4u64 { light_uni[i] = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 32u64, code)? }
+    let buf_pre = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, FX_FLIPBOOK_MAX_SPRITES * FX_FLIP_ITEM * 4u64, code)?
+    let buf_add = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, FX_FLIPBOOK_MAX_SPRITES * FX_FLIP_ITEM * 4u64, code)?
+    let pal_buffer = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, FX_FLIPBOOK_PALETTES * FX_FLIP_PAL_VEC4 * 4u64 * 4u64, code)?
+    let comp_buffer = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, FX_FLIPBOOK_MAX_SPRITES * FX_FLIP_ITEM * 4u64, code)?
+    let slot_info_buffer = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, FX_FLIP_SLOT_INFO_BYTES, code)?
+    let sampler = gpu_sampler(sang.core.render_api.GpuSamplerDesc {
+        mag_linear: 1u32, min_linear: 1u32, mip_linear: 1u32,
+        wrap_u: sang.core.render_api.GPU_WRAP_CLAMP,
+        wrap_v: sang.core.render_api.GPU_WRAP_CLAMP,
+        wrap_w: sang.core.render_api.GPU_WRAP_CLAMP,
+    }, code)?
+    // Dummy 1x1 texture arrays until real ones are uploaded.
+    let dummy: [u8; 16] = [0u8; 16]
+    let texs: [u32; 4] = [0u32; 4]
+    let views: [u32; 4] = [0u32; 4]
+    for i in 0..4u64 {
+        let t = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+            width: 2u32, height: 2u32, layers: 2u32, levels: 1u32,
+            format: sang.core.render_api.GPU_FMT_RGBA8,
+            usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+        }), code)?
+        sang.core.render_api.GpuHost.upload_texture(t, 0u32, 2u32, 2u32, dummy)
+        texs[i] = t
+        views[i] = gpu_need(sang.core.render_api.GpuHost.view(t), code)?
+    }
+    let pre_desc = sang.core.render_api.GpuPipelineDesc { layout, shader }
+    pre_desc.formats[0] = g.r.gbuffer.format
+    pre_desc.blends[0] = sang.core.render_api.GPU_BLEND_PREMULTIPLIED
+    let pipe_pre = g.pipeline(pre_desc, "vs_flip_pre", "fs_flip", code)?
+    let add_desc = sang.core.render_api.GpuPipelineDesc { layout, shader }
+    add_desc.formats[0] = g.r.gbuffer.format
+    add_desc.blends[0] = sang.core.render_api.GPU_BLEND_ADD
+    let pipe_add = g.pipeline(add_desc, "vs_flip_add", "fs_flip", code)?
+    // Six-way lit variants: same shader module, layout [group0, group1].
+    // wgpu only validates the bindings statically used by each entry point,
+    // so the old entry points keep working with the group0-only layout.
+    let pre_lit_desc = sang.core.render_api.GpuPipelineDesc { layout: lit_layout, shader: shader }
+    pre_lit_desc.formats[0] = g.r.gbuffer.format
+    pre_lit_desc.blends[0] = sang.core.render_api.GPU_BLEND_PREMULTIPLIED
+    let pipe_pre_lit = g.pipeline(pre_lit_desc, "vs_flip_pre_lit", "fs_flip_lit", code)?
+    let add_lit_desc = sang.core.render_api.GpuPipelineDesc { layout: lit_layout, shader: shader }
+    add_lit_desc.formats[0] = g.r.gbuffer.format
+    add_lit_desc.blends[0] = sang.core.render_api.GPU_BLEND_ADD
+    let pipe_add_lit = g.pipeline(add_lit_desc, "vs_flip_add_lit", "fs_flip_lit", code)?
+    // Composed variants share the layouts and blend state; only the vertex
+    // entry point and the CPU draw ordering differ.
+    let comp_pre_desc = sang.core.render_api.GpuPipelineDesc { layout, shader }
+    comp_pre_desc.formats[0] = g.r.gbuffer.format
+    comp_pre_desc.blends[0] = sang.core.render_api.GPU_BLEND_PREMULTIPLIED
+    let comp_pipe_pre = g.pipeline(comp_pre_desc, "vs_flip_composed_pre", "fs_flip", code)?
+    let comp_add_desc = sang.core.render_api.GpuPipelineDesc { layout, shader }
+    comp_add_desc.formats[0] = g.r.gbuffer.format
+    comp_add_desc.blends[0] = sang.core.render_api.GPU_BLEND_ADD
+    let comp_pipe_add = g.pipeline(comp_add_desc, "vs_flip_composed_add", "fs_flip", code)?
+    let comp_pre_lit_desc = sang.core.render_api.GpuPipelineDesc { layout: lit_layout, shader: shader }
+    comp_pre_lit_desc.formats[0] = g.r.gbuffer.format
+    comp_pre_lit_desc.blends[0] = sang.core.render_api.GPU_BLEND_PREMULTIPLIED
+    let comp_pipe_pre_lit = g.pipeline(comp_pre_lit_desc, "vs_flip_composed_pre_lit", "fs_flip_lit", code)?
+    let comp_add_lit_desc = sang.core.render_api.GpuPipelineDesc { layout: lit_layout, shader: shader }
+    comp_add_lit_desc.formats[0] = g.r.gbuffer.format
+    comp_add_lit_desc.blends[0] = sang.core.render_api.GPU_BLEND_ADD
+    let comp_pipe_add_lit = g.pipeline(comp_add_lit_desc, "vs_flip_composed_add_lit", "fs_flip_lit", code)?
+    let h_prev = fx_flip_handles()
+    let h2: [u32; 64] = [0u32; 64]
+    h2[FX_FLIP_H_PAL_VERSION] = h_prev[FX_FLIP_H_PAL_VERSION]
+    h2[FX_FLIP_H_PAL_UPLOADED] = h_prev[FX_FLIP_H_PAL_UPLOADED]
+    // Preserve the per-slot lighting staging array ids across rebuilds (the
+    // staged bytes and the dirty flags live outside the handles).
+    for i in 0..4u64 {
+        h2[FX_FLIP_H_LIGHT_B0 + i] = h_prev[FX_FLIP_H_LIGHT_B0 + i]
+        h2[FX_FLIP_H_LIGHT_C0 + i] = h_prev[FX_FLIP_H_LIGHT_C0 + i]
+    }
+    for ix in [FX_FLIP_H_COMP_SETTINGS, FX_FLIP_H_COMP_STATE, FX_FLIP_H_COMP_SPRITES, FX_FLIP_H_RECTS, FX_FLIP_H_OPTIONS, FX_FLIP_H_COMP_GROUPS, FX_FLIP_H_COMP_PIPELINES] {
+        h2[ix] = h_prev[ix]
+    }
+    h2[FX_FLIP_H_LIGHT_GROUP_LAYOUT] = light_group_layout
+    h2[FX_FLIP_H_LIGHTS_BUFFER] = lights_buffer
+    for i in 0..4u64 { h2[FX_FLIP_H_LIGHT_UNI0 + i] = light_uni[i] }
+    h2[FX_FLIP_H_PIPELINE_PRE_LIT] = pipe_pre_lit
+    h2[FX_FLIP_H_PIPELINE_ADD_LIT] = pipe_add_lit
+    for i in 0..4u64 {
+        h2[FX_FLIP_H_VIEWB0 + i] = views[0]
+        h2[FX_FLIP_H_VIEWC0 + i] = views[1]
+    }
+    h2[FX_FLIP_H_READY] = 1u32
+    h2[FX_FLIP_H_EPOCH] = g.r.epoch
+    h2[FX_FLIP_H_UNIFORM] = uniform
+    h2[FX_FLIP_H_GROUP_LAYOUT] = group_layout
+    h2[FX_FLIP_H_PIPELINE_PRE] = pipe_pre
+    h2[FX_FLIP_H_PIPELINE_ADD] = pipe_add
+    h2[FX_FLIP_H_BUFFER_PRE] = buf_pre
+    h2[FX_FLIP_H_BUFFER_ADD] = buf_add
+    h2[FX_FLIP_H_PALETTE_BUFFER] = pal_buffer
+    h2[FX_FLIP_H_COMP_BUFFER] = comp_buffer
+    h2[FX_FLIP_H_SLOT_INFO_BUFFER] = slot_info_buffer
+    h2[FX_FLIP_H_SAMPLER] = sampler
+    h2[FX_FLIP_H_TEX0] = texs[0]; h2[FX_FLIP_H_TEX1] = texs[1]; h2[FX_FLIP_H_TEX2] = texs[2]; h2[FX_FLIP_H_TEX3] = texs[3]
+    h2[FX_FLIP_H_VIEW0] = views[0]; h2[FX_FLIP_H_VIEW1] = views[1]; h2[FX_FLIP_H_VIEW2] = views[2]; h2[FX_FLIP_H_VIEW3] = views[3]
+    h2[FX_FLIP_H_LAYERS0] = 1u32; h2[FX_FLIP_H_LAYERS1] = 1u32; h2[FX_FLIP_H_LAYERS2] = 1u32; h2[FX_FLIP_H_LAYERS3] = 1u32
+    fx_flip_store_handles(h2)
+    fx_comp_store_pipelines([comp_pipe_pre, comp_pipe_add, comp_pipe_pre_lit, comp_pipe_add_lit])
+    let no_groups: [u32; 16] = [0u32; 16]
+    fx_comp_store_groups(no_groups)
+}
+
+/// Uploads dirty flipbook slots to GPU texture arrays.
+fn GpuGraph.fx_flip_upload_textures(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_FX_FLIPBOOK
+    let s = fx_flip_settings()
+    let h = fx_flip_handles()
+    let changed = false
+    for slot in 0..FX_FLIPBOOK_SLOTS {
+        let base = slot * FX_FLIP_SET_PER_SLOT
+        if s[base + FX_FLIP_F_DIRTY] < 0.5f32 { continue }
+        let frames = s[base + FX_FLIP_F_FRAMES].to_u32()
+        let cell = s[base + FX_FLIP_F_CELL].to_u32()
+        if frames == 0u32 || cell == 0u32 { continue }
+        let arr = fx_flip_data_array(slot)
+        let format = s[base + FX_FLIP_F_FORMAT].to_u32()
+        let compressed = format == FX_FLIP_FORMAT_BC3
+        let want = fx_flip_format_chain_bytes(format, frames.to_u64(), cell.to_u64())
+        if compressed && gpu_renderer().device.texture_compression_bc == 0u32 {
+            fail GpuFail { code: GPU_ERR_FX_COMPRESSION }
+        }
+        if sang.core.render_api.GpuHost.array_count(arr) != want { continue }
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_FLIP_TEX + slot.to_u32())
+        let levels = fx_flip_mip_levels(cell.to_u64())
+        let tex = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+            width: cell, height: cell, layers: frames, levels: levels.to_u32(),
+            format: if compressed { sang.core.render_api.GPU_FMT_BC3_RGBA8 } else { sang.core.render_api.GPU_FMT_RGBA8 },
+            usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+        }), code)?
+        // Level-major chain: one upload per level, each writing every layer.
+        let w = cell
+        let off = 0u64
+        for level in 0..levels {
+            sang.core.render_api.GpuHost.upload_texture_array(tex, level.to_u32(), w, w, arr, off)
+            let level_bytes = if compressed { fx_flip_bc3_level_bytes(w.to_u64(), w.to_u64()) } else { w.to_u64() * w.to_u64() * 4u64 }
+            off += frames.to_u64() * level_bytes
+            w = if w > 1u32 { w / 2u32 } else { 1u32 }
+        }
+        let view = gpu_need(sang.core.render_api.GpuHost.view(tex), code)?
+        let tex_ix = FX_FLIP_H_TEX0 + slot
+        let view_ix = FX_FLIP_H_VIEW0 + slot
+        let layers_ix = FX_FLIP_H_LAYERS0 + slot
+        h[tex_ix] = tex
+        h[view_ix] = view
+        h[layers_ix] = frames
+        h[FX_FLIP_H_GROUP] = 0u32
+        let comp_groups = fx_comp_groups()
+        comp_groups[slot] = 0u32
+        fx_comp_store_groups(comp_groups)
+        changed = true
+    }
+    // Six-way lighting sheets (B/C): single mip level, one layer per frame,
+    // uploaded from the per-slot staging arrays.
+    let ls = fx_flip_light_settings()
+    let ls_changed = false
+    for slot in 0..FX_FLIPBOOK_SLOTS {
+        let lbase = slot * FX_FLIP_LIGHT_PER_SLOT
+        if ls[lbase + FX_FLIP_LIGHT_HAS] < 0.5f32 { continue }
+        if ls[lbase + FX_FLIP_LIGHT_DIRTY] < 0.5f32 { continue }
+        let lframes = ls[lbase + FX_FLIP_LIGHT_FRAMES].to_u32()
+        let lcell = ls[lbase + FX_FLIP_LIGHT_CELL].to_u32()
+        if lframes == 0u32 || lcell == 0u32 { continue }
+        let arr_b = h[FX_FLIP_H_LIGHT_B0 + slot]
+        let arr_c = h[FX_FLIP_H_LIGHT_C0 + slot]
+        if arr_b == 0u32 || arr_c == 0u32 { continue }
+        let lwant = lframes.to_u64() * lcell.to_u64() * lcell.to_u64() * 4u64
+        if sang.core.render_api.GpuHost.array_count(arr_b) != lwant { continue }
+        if sang.core.render_api.GpuHost.array_count(arr_c) != lwant { continue }
+        sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_FLIP_TEX + slot.to_u32())
+        let tex_b = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+            width: lcell, height: lcell, layers: lframes, levels: 1u32,
+            format: sang.core.render_api.GPU_FMT_RGBA8,
+            usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+        }), code)?
+        sang.core.render_api.GpuHost.upload_texture_array(tex_b, 0u32, lcell, lcell, arr_b, 0u64)
+        let tex_c = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+            width: lcell, height: lcell, layers: lframes, levels: 1u32,
+            format: sang.core.render_api.GPU_FMT_RGBA8,
+            usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+        }), code)?
+        sang.core.render_api.GpuHost.upload_texture_array(tex_c, 0u32, lcell, lcell, arr_c, 0u64)
+        h[FX_FLIP_H_VIEWB0 + slot] = gpu_need(sang.core.render_api.GpuHost.view(tex_b), code)?
+        h[FX_FLIP_H_VIEWC0 + slot] = gpu_need(sang.core.render_api.GpuHost.view(tex_c), code)?
+        h[FX_FLIP_H_GROUP1_0 + slot] = 0u32
+        ls[lbase + FX_FLIP_LIGHT_DIRTY] = 0.0f32
+        ls_changed = true
+        changed = true
+    }
+    if ls_changed { fx_flip_store_light_settings(ls) }
+    if changed {
+        fx_flip_store_handles(h)
+        // Clear dirty flags.
+        let s2 = fx_flip_settings()
+        for slot in 0..FX_FLIPBOOK_SLOTS {
+            let base = slot * FX_FLIP_SET_PER_SLOT
+            if s2[base + FX_FLIP_F_DIRTY] > 0.5f32 { s2[base + FX_FLIP_F_DIRTY] = 0.0f32 }
+        }
+        fx_flip_store_settings(s2)
+    }
+}
+
+/// Uploads dirty extended logical slots (4..15) and invalidates only the
+/// groups whose views changed. Base chains keep their mips; B/C stay level 0.
+fn GpuGraph.fx_comp_upload_textures(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_FX_FLIPBOOK
+    let settings = fx_comp_settings()
+    let state = fx_comp_state()
+    let groups = fx_comp_groups()
+    let settings_changed = false
+    let state_changed = false
+    let groups_changed = false
+    for slot in FX_FLIPBOOK_SLOTS..FX_FLIPBOOK_COMPOSED_SLOTS {
+        let base = slot * FX_COMP_SET_PER_SLOT
+        let sb = slot * FX_COMP_STATE_PER_SLOT
+        if settings[base + FX_FLIP_F_DIRTY] > 0.5f32 {
+            let frames = settings[base + FX_FLIP_F_FRAMES].to_u32()
+            let cell = settings[base + FX_FLIP_F_CELL].to_u32()
+            let array = state[sb + FX_COMP_S_DATA]
+            let format = settings[base + FX_FLIP_F_FORMAT].to_u32()
+            let compressed = format == FX_FLIP_FORMAT_BC3
+            let want = fx_flip_format_chain_bytes(format, frames.to_u64(), cell.to_u64())
+            if compressed && gpu_renderer().device.texture_compression_bc == 0u32 {
+                fail GpuFail { code: GPU_ERR_FX_COMPRESSION }
+            }
+            if frames != 0u32 && cell != 0u32 && array != 0u32 && sang.core.render_api.GpuHost.array_count(array) == want {
+                sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_FLIP_TEX + slot.to_u32())
+                let levels = fx_flip_mip_levels(cell.to_u64())
+                let tex = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+                    width: cell, height: cell, layers: frames, levels: levels.to_u32(),
+                    format: if compressed { sang.core.render_api.GPU_FMT_BC3_RGBA8 } else { sang.core.render_api.GPU_FMT_RGBA8 },
+                    usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+                }), code)?
+                let w = cell
+                let off = 0u64
+                for level in 0..levels {
+                    sang.core.render_api.GpuHost.upload_texture_array(tex, level.to_u32(), w, w, array, off)
+                    let level_bytes = if compressed { fx_flip_bc3_level_bytes(w.to_u64(), w.to_u64()) } else { w.to_u64() * w.to_u64() * 4u64 }
+                    off += frames.to_u64() * level_bytes
+                    w = if w > 1u32 { w / 2u32 } else { 1u32 }
+                }
+                state[sb + FX_COMP_S_TEX] = tex
+                state[sb + FX_COMP_S_VIEW] = gpu_need(sang.core.render_api.GpuHost.view(tex), code)?
+                state[sb + FX_COMP_S_LAYERS] = frames
+                settings[base + FX_FLIP_F_DIRTY] = 0.0f32
+                groups[slot] = 0u32
+                settings_changed = true
+                state_changed = true
+                groups_changed = true
+            }
+        }
+        if settings[base + FX_COMP_L_DIRTY] > 0.5f32 {
+            if settings[base + FX_COMP_L_HAS] > 0.5f32 {
+                let frames = settings[base + FX_COMP_L_FRAMES].to_u32()
+                let cell = settings[base + FX_COMP_L_CELL].to_u32()
+                let array_b = state[sb + FX_COMP_S_B_DATA]
+                let array_c = state[sb + FX_COMP_S_C_DATA]
+                let want = frames.to_u64() * cell.to_u64() * cell.to_u64() * 4u64
+                if frames != 0u32 && cell != 0u32 && array_b != 0u32 && array_c != 0u32
+                    && sang.core.render_api.GpuHost.array_count(array_b) == want
+                    && sang.core.render_api.GpuHost.array_count(array_c) == want {
+                    sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_FLIP_TEX + slot.to_u32())
+                    let tex_b = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+                        width: cell, height: cell, layers: frames, levels: 1u32,
+                        format: sang.core.render_api.GPU_FMT_RGBA8,
+                        usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+                    }), code)?
+                    sang.core.render_api.GpuHost.upload_texture_array(tex_b, 0u32, cell, cell, array_b, 0u64)
+                    let tex_c = gpu_need(sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+                        width: cell, height: cell, layers: frames, levels: 1u32,
+                        format: sang.core.render_api.GPU_FMT_RGBA8,
+                        usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST,
+                    }), code)?
+                    sang.core.render_api.GpuHost.upload_texture_array(tex_c, 0u32, cell, cell, array_c, 0u64)
+                    state[sb + FX_COMP_S_B_TEX] = tex_b
+                    state[sb + FX_COMP_S_C_TEX] = tex_c
+                    state[sb + FX_COMP_S_B_VIEW] = gpu_need(sang.core.render_api.GpuHost.view(tex_b), code)?
+                    state[sb + FX_COMP_S_C_VIEW] = gpu_need(sang.core.render_api.GpuHost.view(tex_c), code)?
+                    state[sb + FX_COMP_S_L_GROUP] = 0u32
+                    state_changed = true
+                }
+            }
+            settings[base + FX_COMP_L_DIRTY] = 0.0f32
+            settings_changed = true
+        }
+    }
+    if settings_changed { fx_comp_store_settings(settings) }
+    if state_changed { fx_comp_store_state(state) }
+    if groups_changed { fx_comp_store_groups(groups) }
+}
+
+/// Rebuilds the bind group when views or textures change.
+fn GpuGraph.need_fx_flip_group(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let code = GPU_ERR_FX_FLIPBOOK
+    let h = fx_flip_handles()
+    if h[FX_FLIP_H_GROUP] != 0u32 && h[FX_FLIP_H_VIEWS] == g.r.views { return }
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_FX_FLIP_GROUP)
+    h[FX_FLIP_H_GROUP] = 0u32
+    h[FX_FLIP_H_GROUP] = gpu_bind_group(h[FX_FLIP_H_GROUP_LAYOUT], [
+        h[FX_FLIP_H_UNIFORM],
+        g.r.depth.view,
+        h[FX_FLIP_H_BUFFER_PRE],
+        h[FX_FLIP_H_BUFFER_ADD],
+        h[FX_FLIP_H_PALETTE_BUFFER],
+        h[FX_FLIP_H_VIEW0],
+        h[FX_FLIP_H_VIEW1],
+        h[FX_FLIP_H_VIEW2],
+        h[FX_FLIP_H_VIEW3],
+        h[FX_FLIP_H_SAMPLER],
+        h[FX_FLIP_H_COMP_BUFFER],
+        h[FX_FLIP_H_SLOT_INFO_BUFFER],
+    ], code)?
+    h[FX_FLIP_H_VIEWS] = g.r.views
+    fx_flip_store_handles(h)
+}
+
+/// Returns the cached group whose binding 5 is the requested slot's sheet.
+fn GpuGraph.fx_comp_bind_group(mut g: GpuGraph, slot: u64) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let groups = fx_comp_groups()
+    if groups[slot] != 0u32 { return groups[slot] }
+    let h = fx_flip_handles()
+    let state = fx_comp_state()
+    let view = if slot < FX_FLIPBOOK_SLOTS {
+        h[FX_FLIP_H_VIEW0 + slot]
+    } else {
+        state[slot * FX_COMP_STATE_PER_SLOT + FX_COMP_S_VIEW]
+    }
+    let dummy = h[FX_FLIP_H_VIEW0]
+    let group = gpu_bind_group(h[FX_FLIP_H_GROUP_LAYOUT], [
+        h[FX_FLIP_H_UNIFORM],
+        g.r.depth.view,
+        h[FX_FLIP_H_BUFFER_PRE],
+        h[FX_FLIP_H_BUFFER_ADD],
+        h[FX_FLIP_H_PALETTE_BUFFER],
+        view, dummy, dummy, dummy,
+        h[FX_FLIP_H_SAMPLER],
+        h[FX_FLIP_H_COMP_BUFFER],
+        h[FX_FLIP_H_SLOT_INFO_BUFFER],
+    ], GPU_ERR_FX_FLIPBOOK)?
+    groups[slot] = group
+    fx_comp_store_groups(groups)
+    group
+}
+
+/// Creates the six-way group for a composed slot on first use.
+fn GpuGraph.fx_comp_light_group(mut g: GpuGraph, slot: u64) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let h = fx_flip_handles()
+    let light_count = sang.core.render_api.GpuHost.array_count(GPU_A_LIGHTS)
+    if slot < FX_FLIPBOOK_SLOTS {
+        if h[FX_FLIP_H_GROUP1_0 + slot] != 0u32 { return h[FX_FLIP_H_GROUP1_0 + slot] }
+        let ls = fx_flip_light_settings()
+        let lbase = slot * FX_FLIP_LIGHT_PER_SLOT
+        let uni_values: Vec<f32> = []
+        gpu_push_floats(mut uni_values, [slot.to_f32(), light_count.to_f32(), ls[lbase + FX_FLIP_LIGHT_FRAMES], ls[lbase + FX_FLIP_LIGHT_CELL]])
+        gpu_push_floats(mut uni_values, [ls[FX_FLIP_LIGHT_AMBIENT_R], ls[FX_FLIP_LIGHT_AMBIENT_G], ls[FX_FLIP_LIGHT_AMBIENT_B], 0.0f32])
+        g.send(h[FX_FLIP_H_LIGHT_UNI0 + slot], uni_values)
+        h[FX_FLIP_H_GROUP1_0 + slot] = gpu_bind_group(h[FX_FLIP_H_LIGHT_GROUP_LAYOUT], [
+            h[FX_FLIP_H_VIEWB0 + slot],
+            h[FX_FLIP_H_VIEWC0 + slot],
+            h[FX_FLIP_H_LIGHTS_BUFFER],
+            h[FX_FLIP_H_LIGHT_UNI0 + slot],
+            h[FX_FLIP_H_SAMPLER],
+        ], GPU_ERR_FX_FLIPBOOK)?
+        fx_flip_store_handles(h)
+        return h[FX_FLIP_H_GROUP1_0 + slot]
+    }
+    let settings = fx_comp_settings()
+    let state = fx_comp_state()
+    let base = slot * FX_COMP_SET_PER_SLOT
+    let sb = slot * FX_COMP_STATE_PER_SLOT
+    if state[sb + FX_COMP_S_L_GROUP] != 0u32 { return state[sb + FX_COMP_S_L_GROUP] }
+    let ls = fx_flip_light_settings()
+    let uni_values: Vec<f32> = []
+    gpu_push_floats(mut uni_values, [slot.to_f32(), light_count.to_f32(), settings[base + FX_COMP_L_FRAMES], settings[base + FX_COMP_L_CELL]])
+    gpu_push_floats(mut uni_values, [ls[FX_FLIP_LIGHT_AMBIENT_R], ls[FX_FLIP_LIGHT_AMBIENT_G], ls[FX_FLIP_LIGHT_AMBIENT_B], 0.0f32])
+    if state[sb + FX_COMP_S_L_UNI] == 0u32 {
+        state[sb + FX_COMP_S_L_UNI] = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 32u64, GPU_ERR_FX_FLIPBOOK)?
+    }
+    let uni = state[sb + FX_COMP_S_L_UNI]
+    g.send(uni, uni_values)
+    state[sb + FX_COMP_S_L_GROUP] = gpu_bind_group(h[FX_FLIP_H_LIGHT_GROUP_LAYOUT], [
+        state[sb + FX_COMP_S_B_VIEW],
+        state[sb + FX_COMP_S_C_VIEW],
+        h[FX_FLIP_H_LIGHTS_BUFFER],
+        uni,
+        h[FX_FLIP_H_SAMPLER],
+    ], GPU_ERR_FX_FLIPBOOK)?
+    fx_comp_store_state(state)
+    state[sb + FX_COMP_S_L_GROUP]
+}
+
+@derive(Copy)
+struct FxCompDrawItem {
+    index: u64
+    depth: f32
+    layer: u32
+    sequence: u64
+    slot: u64
+    additive: bool
+    lit: bool
+    light_mask: u32
+}
+
+/// Far to near along the camera direction, then explicit layer, then stable
+/// submission sequence. The sequence makes the ordering total and deterministic.
+fn fx_comp_sort_items(raw: [f32], eye: math.Vec3, view_dir: math.Vec3, lit_flags: [f32; 16]) -> Vec<FxCompDrawItem> {
+    let count = raw.len() / FX_FLIP_COMPOSED_ITEM
+    let items: Vec<FxCompDrawItem> = Vec.with_capacity<FxCompDrawItem>(count)
+    for i in 0..count {
+        let b = i * FX_FLIP_COMPOSED_ITEM
+        let px = raw[b] - eye.x
+        let py = raw[b + 1u64] - eye.y
+        let pz = raw[b + 2u64] - eye.z
+        let depth = px * view_dir.x + py * view_dir.y + pz * view_dir.z
+        let slot = raw[b + 7u64].to_u64()
+        items.push(FxCompDrawItem {
+            index: i,
+            depth: depth,
+            layer: raw[b + 16u64].to_u32(),
+            sequence: raw[b + 19u64].to_u64(),
+            slot: slot,
+            additive: raw[b + 17u64] > 0.5f32,
+            lit: lit_flags[slot] > 0.5f32,
+            light_mask: raw[b + 18u64].to_u32(),
+        })
+    }
+    items.sort_by({ a, b =>
+        if a.depth < b.depth { .Less }
+        else if a.depth > b.depth { .Greater }
+        else if a.layer < b.layer { .Less }
+        else if a.layer > b.layer { .Greater }
+        else if a.sequence < b.sequence { .Less }
+        else if a.sequence > b.sequence { .Greater }
+        else { .Equal }
+    })
+    items
+}
+
+/// Draws the composed layers in their sorted order. Consecutive items with the
+/// same slot/blend/lighting share one instanced draw; a change starts the next
+/// draw at first_instance, so no reordering by pipeline is introduced.
+fn GpuGraph.fx_flip_composed_draw(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let raw = fx_comp_read_staged()
+    if raw.len() == 0u64 { return }
+    let h = fx_flip_handles()
+    let eye = g.scene.frame.eye
+    let view = g.fx.view_dir
+    let eye_v = math.Vec3.new(eye[0], eye[1], eye[2])
+    let view_v = math.Vec3.new(view[0], view[1], view[2])
+    let lit_flags = fx_comp_light_flags()
+    let items = fx_comp_sort_items(raw.view_of(), eye_v, view_v, lit_flags)
+    let sorted: Vec<f32> = Vec.with_capacity<f32>(items.len() * FX_FLIP_ITEM)
+    let masks: Vec<f32> = Vec.with_capacity<f32>(items.len() * 4u64)
+    for i in 0..items.len() {
+        let item = items[i]
+        let b = item.index * FX_FLIP_COMPOSED_ITEM
+        for k in 0..FX_FLIP_ITEM { sorted.push(raw[b + k]) }
+        masks.push(item.light_mask.to_f32())
+        masks.push(0.0f32)
+        masks.push(0.0f32)
+        masks.push(0.0f32)
+    }
+    sang.core.render_api.GpuHost.upload_f32(h[FX_FLIP_H_COMP_BUFFER], 0u64, 4u64, sorted.view_of())
+    g.stats.bytes_frame += sorted.len() * 4u64
+    let info = fx_comp_slot_info()
+    sang.core.render_api.GpuHost.upload_f32(h[FX_FLIP_H_SLOT_INFO_BUFFER], 0u64, 4u64, info.view_of())
+    sang.core.render_api.GpuHost.upload_f32(h[FX_FLIP_H_SLOT_INFO_BUFFER], FX_FLIP_MASK_OFFSET, 4u64, masks.view_of())
+    g.stats.bytes_frame += masks.len() * 4u64
+    let any_lit = false
+    for i in 0..items.len() { if items[i].lit { any_lit = true } }
+    if any_lit {
+        sang.core.render_api.GpuHost.upload_array(h[FX_FLIP_H_LIGHTS_BUFFER], GPU_A_LIGHTS)
+    }
+    let pipelines = fx_comp_pipelines()
+    g.cmd.begin_over(g.r.gbuffer.color_view)
+    let start = 0u64
+    while start < items.len() {
+        let first = items[start]
+        let end = start + 1u64
+        while end < items.len() {
+            let next = items[end]
+            if next.slot != first.slot || next.additive != first.additive || next.lit != first.lit { break }
+            end += 1u64
+        }
+        let group = g.fx_comp_bind_group(first.slot)?
+        g.cmd.bind(0u32, group)
+        let pipeline_ix = if first.lit {
+            let light_group = g.fx_comp_light_group(first.slot)?
+            g.cmd.bind(1u32, light_group)
+            if first.additive { 3u64 } else { 2u64 }
+        } else {
+            if first.additive { 1u64 } else { 0u64 }
+        }
+        let count = end - start
+        g.cmd.pipeline(pipelines[pipeline_ix])
+        g.cmd.draw(6u32, count.to_u32(), start.to_u32())
+        g.stats.bytes_frame += count * FX_FLIP_ITEM * 4u64
+        g.stats.draws += 1u64
+        g.stats.fx_draws += 1u64
+        start = end
+    }
+    g.cmd.end()
+    g.stats.fx_sprites += items.len()
+}
+
+/// The flipbook pass: uploads dirty textures, uploads sprite/palette buffers,
+/// draws blended then additive sprites into the lit HDR image.
+fn GpuGraph.fx_flip_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    // Texture uploads happen even without sprites (dirty slots).
+    // Draw only when sprites are staged.
+    let has_sprites = g.has_fx_flip()
+    let s_set = fx_flip_settings()
+    let has_dirty = false
+    for i in 0..FX_FLIPBOOK_SLOTS {
+        if s_set[i * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_DIRTY] > 0.5f32 { has_dirty = true }
+    }
+    if fx_comp_has_dirty() { has_dirty = true }
+    if !has_sprites && !has_dirty { return }
+    g.need_fx_flip_pipelines()?
+    g.fx_flip_upload_textures()?
+    g.fx_comp_upload_textures()?
+    if !has_sprites { return }
+    g.need_fx_flip_group()?
+    let h = fx_flip_handles()
+    let s = fx_flip_settings()
+    let fs = g.fx
+    // Uniform: FxFlipFrame layout (48 floats).
+    let values: Vec<f32> = []
+    gpu_push_mat4(mut values, g.scene.frame.view_proj)
+    let eye = g.scene.frame.eye
+    gpu_push_floats(mut values, [eye[0], eye[1], eye[2], 0.0])
+    gpu_push_floats(mut values, [fs.view_dir[0], fs.view_dir[1], fs.view_dir[2], if fs.ortho != 0 { 1.0 } else { 0.0 }])
+    gpu_push_floats(mut values, [fs.near, fs.far, fs.soft_distance, fs.decal_offset])
+    gpu_push_floats(mut values, [g.width.to_f32(), g.height.to_f32(), 0.0, 0.0])
+    gpu_push_floats(mut values, [
+        s[0 * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_FRAMES],
+        s[1 * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_FRAMES],
+        s[2 * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_FRAMES],
+        s[3 * FX_FLIP_SET_PER_SLOT + FX_FLIP_F_FRAMES],
+    ])
+    // Six-way lighting flags per slot (old vertex entry points degenerate
+    // the sprites of lit slots; the lit entry points draw them instead).
+    let ls = fx_flip_light_settings()
+    gpu_push_floats(mut values, [
+        ls[0 * FX_FLIP_LIGHT_PER_SLOT + FX_FLIP_LIGHT_HAS],
+        ls[1 * FX_FLIP_LIGHT_PER_SLOT + FX_FLIP_LIGHT_HAS],
+        ls[2 * FX_FLIP_LIGHT_PER_SLOT + FX_FLIP_LIGHT_HAS],
+        ls[3 * FX_FLIP_LIGHT_PER_SLOT + FX_FLIP_LIGHT_HAS],
+    ])
+    let options = fx_flip_options()
+    gpu_push_floats(mut values, [options[0u64], options[1u64], options[2u64], 0.0f32])
+    g.send(h[FX_FLIP_H_UNIFORM], values)
+    // Upload palettes only when the version changed. Materialize the
+    // historical defaults first so a zero heat scale is never uploaded.
+    fx_flip_palettes_ensure()
+    if h[FX_FLIP_H_PAL_VERSION] != h[FX_FLIP_H_PAL_UPLOADED] {
+        sang.core.render_api.GpuHost.upload_array(h[FX_FLIP_H_PALETTE_BUFFER], GPU_A_FX_FLIP_PALETTES)
+        h[FX_FLIP_H_PAL_UPLOADED] = h[FX_FLIP_H_PAL_VERSION]
+        fx_flip_store_handles(h)
+    }
+    // Opt-in composed path: one sorted order across blend and lighting modes.
+    // With no composed layer, execution continues through the legacy draws
+    // below, preserving their exact ordering and pixels.
+    if gpu_fx_flipbook_composed_count() != 0u64 {
+        g.fx_flip_composed_draw()?
+        return
+    }
+    // Draw.
+    g.cmd.begin_over(g.r.gbuffer.color_view)
+    g.cmd.bind(0u32, h[FX_FLIP_H_GROUP])
+    let pre_count = sang.core.render_api.GpuHost.array_count(GPU_A_FX_FLIP_SPRITES) / FX_FLIP_ITEM
+    let add_count = sang.core.render_api.GpuHost.array_count(GPU_A_FX_FLIP_SPRITES_ADD) / FX_FLIP_ITEM
+    if pre_count != 0u64 {
+        sang.core.render_api.GpuHost.upload_array(h[FX_FLIP_H_BUFFER_PRE], GPU_A_FX_FLIP_SPRITES)
+        g.cmd.pipeline(h[FX_FLIP_H_PIPELINE_PRE])
+        g.cmd.draw(6u32, pre_count.to_u32(), 0u32)
+        g.stats.bytes_frame += pre_count * FX_FLIP_ITEM * 4u64
+        g.stats.draws += 1u64
+        g.stats.fx_draws += 1u64
+    }
+    if add_count != 0u64 {
+        sang.core.render_api.GpuHost.upload_array(h[FX_FLIP_H_BUFFER_ADD], GPU_A_FX_FLIP_SPRITES_ADD)
+        g.cmd.pipeline(h[FX_FLIP_H_PIPELINE_ADD])
+        g.cmd.draw(6u32, add_count.to_u32(), 0u32)
+        g.stats.bytes_frame += add_count * FX_FLIP_ITEM * 4u64
+        g.stats.draws += 1u64
+        g.stats.fx_draws += 1u64
+    }
+    // Six-way lit slots: upload the scene lights once, then one draw pair
+    // per lit slot (the lit vertex entry points keep only their own slot's
+    // sprites, so each sprite is drawn exactly once). Blend order
+    // limitation (documented): lit sprites blend after unlit ones.
+    let any_lit = false
+    for slot in 0..FX_FLIPBOOK_SLOTS {
+        if ls[slot * FX_FLIP_LIGHT_PER_SLOT + FX_FLIP_LIGHT_HAS] > 0.5f32 { any_lit = true }
+    }
+    if any_lit {
+        sang.core.render_api.GpuHost.upload_array(h[FX_FLIP_H_LIGHTS_BUFFER], GPU_A_LIGHTS)
+        let light_count = sang.core.render_api.GpuHost.array_count(GPU_A_LIGHTS)
+        for slot in 0..FX_FLIPBOOK_SLOTS {
+            let lbase = slot * FX_FLIP_LIGHT_PER_SLOT
+            if ls[lbase + FX_FLIP_LIGHT_HAS] < 0.5f32 { continue }
+            let uni_values: Vec<f32> = []
+            gpu_push_floats(mut uni_values, [slot.to_f32(), light_count.to_f32(), ls[lbase + FX_FLIP_LIGHT_FRAMES], ls[lbase + FX_FLIP_LIGHT_CELL]])
+            gpu_push_floats(mut uni_values, [ls[FX_FLIP_LIGHT_AMBIENT_R], ls[FX_FLIP_LIGHT_AMBIENT_G], ls[FX_FLIP_LIGHT_AMBIENT_B], 0.0f32])
+            g.send(h[FX_FLIP_H_LIGHT_UNI0 + slot], uni_values)
+            if h[FX_FLIP_H_GROUP1_0 + slot] == 0u32 {
+                h[FX_FLIP_H_GROUP1_0 + slot] = gpu_bind_group(h[FX_FLIP_H_LIGHT_GROUP_LAYOUT], [
+                    h[FX_FLIP_H_VIEWB0 + slot],
+                    h[FX_FLIP_H_VIEWC0 + slot],
+                    h[FX_FLIP_H_LIGHTS_BUFFER],
+                    h[FX_FLIP_H_LIGHT_UNI0 + slot],
+                    h[FX_FLIP_H_SAMPLER],
+                ], GPU_ERR_FX_FLIPBOOK)?
+                fx_flip_store_handles(h)
+            }
+            g.cmd.bind(1u32, h[FX_FLIP_H_GROUP1_0 + slot])
+            if pre_count != 0u64 {
+                g.cmd.pipeline(h[FX_FLIP_H_PIPELINE_PRE_LIT])
+                g.cmd.draw(6u32, pre_count.to_u32(), 0u32)
+                g.stats.draws += 1u64
+                g.stats.fx_draws += 1u64
+            }
+            if add_count != 0u64 {
+                g.cmd.pipeline(h[FX_FLIP_H_PIPELINE_ADD_LIT])
+                g.cmd.draw(6u32, add_count.to_u32(), 0u32)
+                g.stats.draws += 1u64
+                g.stats.fx_draws += 1u64
+            }
+        }
+    }
+    g.cmd.end()
+    g.stats.fx_sprites += pre_count + add_count
 }

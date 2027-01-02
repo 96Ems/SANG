@@ -533,6 +533,53 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
 - Strict validation: non-finite/out-of-bounds (including slopes) -> entire
   batch rejected.
 
+### Flipbook sprites (animated textured FX)
+
+- Upload a sheet with sang.render.gpu_fx_set_flipbook, choose a LINEAR RGB
+  palette with gpu_fx_set_flipbook_palette, then stage FxFlipbookSprite values
+  with gpu_fx_submit_flipbooks (legacy slots 0..3). R = heat, G = smoke light,
+  A = density.
+- On a device exposing texture-compression-bc, gpu_fx_flipbook_bc3_available
+  selects gpu_fx_set_flipbook_bc3_dds for a standard DDS DX10 BC3_UNORM array.
+  Each frame has its own complete mip chain. Keep the original PNG name/SHA
+  fields and add `fichier_bc3`/`sha256_bc3` so unsupported devices use the PNG
+  fallback (legacy RGBA deliveries remain supported); see docs/api/gpu-effects.md
+  for the exact container and byte budget.
+- Delivery manifest palette hex colors are sRGB. Convert them to linear
+  light before gpu_fx_set_flipbook_palette; R/G/A texture channels remain
+  UNORM data. Emission is applied once, then linear HDR goes through ACES.
+  The manifest `chaleur` field is the palette heat scale: pass it to
+  gpu_fx_set_flipbook_palette_heat_scale (h = sat(R * `chaleur`) before gamma,
+  the colorizer formula applied once; 1.0 is bit-identical, 0.0 smoke only).
+- For repacked relief sheets, R is alpha-weighted reference luminance on
+  one absolute animation scale, G is local relief and A is unchanged. Use
+  gpu_fx_set_flipbook_palette_relief and gpu_fx_set_flipbook_palette_p3_at
+  for opt-in fire relief and plateau removal; zero defaults are bit-identical.
+- Before BC3, run `python3 tools/flipbook_extend_rg.py SOURCE OUTPUT --workers 4`.
+  It filters each frame cell independently: integer A<26 receives R/G from
+  the confidence-weighted mean of eight neighbours, six passes with 0.85
+  decay. A and B stay byte-identical. Compress only afterwards, per frame
+  and mip. The delivery viewer reads `chaleur`/`gamma`/`coeur`/`hdr`/`relief`/`p3a` from JSON.
+- For a multi-layer effect, pass every FxFlipbookLayer to
+  gpu_fx_submit_flipbook_effect in one call (16 logical slots). The engine
+  sorts far-to-near, then explicit layer, then submission sequence, across lit
+  / unlit and additive / premultiplied sheets. time_offset is per layer.
+  Do not mix legacy and composed submission in one frame.
+- FxFlipbookSprite.thickness=0 keeps the exact flat card; 1 gives per-fragment
+  camera-facing ellipsoid depth and a short soft ground contact, with
+  intermediate values in between. Orthographic and perspective cameras are
+  supported; no inter-stage variables are added.
+- FxFlipbookSprite.erosion defaults to true and keeps the built-in end-of-life
+  erosion. Set it to false when the asset owns its fade (for example fondu_fin);
+  the default preserves every existing packed sprite word.
+- Thickness does not write transparent depth. Six-way lighting is optional per
+  slot via gpu_fx_set_flipbook_lighting and may use a smaller resolution than
+  the base sheet; see docs/api/gpu-effects.md for formats, budgets and limits.
+- Cost reductions are opt-in through FxFlipbookOptimizations (all false by
+  default): tight_rects uses per-frame alpha bounds and unions the two blended
+  frames, early_reject skips empty lighting fetches, and light_culling uses a
+  conservative eight-light mask. Set gpu_hdr_set_lights before effect submission.
+
 ## Textures / baseColor UVs
 
 Opt-in, disabled by default: samples embedded GLB `baseColorTexture`

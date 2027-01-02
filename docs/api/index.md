@@ -27,7 +27,7 @@ dependencies, capabilities and test counts.
 | `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, prefix exploration, traversal bot |
 | `sang.game` | [game.md](game.md) | Persistent ids never reissued, bounded ordered event queue with signaled overflow, zone triggers (enter/exit/once/tick delay), ordered objectives with data rules, entity prefabs with variants; component fingerprints fold into replay_run |
 | `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
-| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
+| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow, normal antialiasing, flipbook sprites, BC3 delivery and R/G preparation |
 | `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
 | `sang.render` | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR lighting, tonemapping and the windowed HDR loop |
 | `sang.render` | [gpu-shadows.md](gpu-shadows.md) | Directional shadow map, PCF, PCSS soft shadows and GPU timestamp queries |
