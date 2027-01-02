@@ -58,6 +58,7 @@ The base-engine word mapping lives with the engine in `examples/minimal`.
 | `replay_write` | `fn (path: str, log: ReplayLog) needs { Fs } fails { IoError }` |
 | `replay_read` | `fn (path: str) -> ReplayLog needs { Fs } fails { IoError, ReplayError }` |
 | `replay_run<S: std.Storable, I: std.Storable>` | `fn (log: ReplayLog, move initial: S, map: fn(u32) -> I, step: fn(move S, move I) -> S, hash: fn(S) -> u64) -> (S, Vec<u64>)` |
+| `replay_run_words<S: std.Storable>` | `fn (log: ReplayLog, move initial: S, step: fn(move S, move u32) -> S, hash: fn(S) -> u64) -> (S, Vec<u64>)`, identity word map |
 
 File layout: magic 8 (`SANGRPLY`) + format u32 + flags u32 + payload length u64
 + FNV-1a 64 + payload (seed u64 + count u64 + count words u32, little-endian).

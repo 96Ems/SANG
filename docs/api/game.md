@@ -104,6 +104,10 @@ channel.
 - `rules_drain(mut b, rules, mut q)` — drains the event queue through the
   rules in place: pops events in emission order and applies each until the
   queue is empty (the common drain both games use).
+- `rules_hash(rules)` — rules fingerprint (the length, then each rule's
+  kind, objective and status word in list order, one field per mixer round);
+  rules are configuration, constant per run, so fold it once where the run
+  fingerprint is built.
 - `objective_book_hash(b)` — state fingerprint (the length, then each
   objective's id and status word in insertion order, one field per mixer
   round).
@@ -132,7 +136,7 @@ overrides) and `.TypeMismatch`.
 ## Fingerprints, replay and copy/restore
 
 Each component exposes a `*_hash` (`id_book_hash`, `event_queue_hash`,
-`trigger_hash`, `objective_book_hash`) built on the `sang.core.base` mixer.
+`trigger_hash`, `objective_book_hash`, `rules_hash`) built on the `sang.core.base` mixer.
 Every hash folds each field that influences the future one at a time, in a
 fixed documented order, lengths included; no two fields share one mixer
 input, so no XOR cancellation between fields is possible. A game folds
@@ -186,3 +190,20 @@ wrote before this package), the `proofs` example (Courier, converted to this
 package with identical replay fingerprints) and the `waves` example (a second
 command game: victory, defeat, restart, replay, first divergence and
 minimization).
+
+## When to use sang.game, when to do without
+
+sang.game pays off when a game combines several of its components — zone
+triggers, events, objectives, rules, id books — and needs them deterministic
+under `sang.proofs.replay_run`: the components are pure data and their
+fingerprints fold every field, so replays and save/restore keep working
+without game-specific code. It also pays off when several games share the
+components: Courier and waves both drain events through `rules_drain` and
+fold rules with `rules_hash` instead of duplicating the loops.
+
+For a very small game whose whole state is a handful of fields, the
+components add ceremony (id books, event queues, objective books) without
+buying much: plain fields, one step function and one hash function are
+enough, and the replay contract of `sang.proofs` does not depend on
+sang.game. The pre-conversion Courier was exactly that; its captured
+fingerprints remain the equivalence proof in `proofs_tests.blood`.
