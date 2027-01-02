@@ -1,0 +1,218 @@
+/// SANG — game components: zone triggers on the XZ plane.
+/// Pure and deterministic. Part of the sang.game package; see
+/// docs/api/game.md.
+namespace sang.game
+
+// ============================================================================
+// sang::game.triggers — zone triggers on the XZ plane.
+//
+// A ZoneTrigger watches one point and reports edges per step: entered and
+// exited when the point crosses the zone, and fired when the trigger action
+// must run. The zone is a strict radius check, so it reproduces a proximity
+// test bit for bit. Each step also examines the segment from the previous
+// point to the current one: when both endpoints are outside but the segment
+// passes through the zone, the zone was crossed within the tick and the step
+// reports entered and exited together, in that order, once each. A declared
+// teleport (trigger_step_teleport) never counts as a crossing. once triggers
+// fire at most once ever, on the single step where they arm while the point
+// is inside (a crossing counts as an instantaneous visit); repeating triggers
+// fire every step while the point is inside and armed. delay counts steps
+// after entry before the trigger arms; leaving early cancels the countdown.
+// The trigger is part of the game state: clone it to snapshot, restore the
+// clone.
+// ============================================================================
+
+/// An axis-aligned zone on the XZ plane, as a center and half extents.
+/// Containment is strict: |x - cx| < hx && |z - cz| < hz.
+@derive(Copy)
+pub struct TriggerZone {
+    pub cx: f32
+    pub cz: f32
+    pub hx: f32
+    pub hz: f32
+}
+
+/// Whether the point (x, z) is strictly inside the zone.
+priv fn zone_contains(zone: TriggerZone, x: f32, z: f32) -> bool {
+    (x - zone.cx).abs() < zone.hx && (z - zone.cz).abs() < zone.hz
+}
+
+/// The edges one trigger step reports.
+@derive(Copy)
+pub struct TriggerEdges {
+    pub entered: bool
+    pub exited: bool
+    pub fired: bool
+}
+
+/// A zone trigger. id names the trigger; zone, once and delay are
+/// configuration; the remaining fields are state. px, pz and has_prev track
+/// the previous point for the segment examination.
+@derive(Copy)
+pub struct ZoneTrigger {
+    pub id: u64
+    pub zone: TriggerZone
+    pub once: bool
+    pub delay: u64
+    priv inside: bool
+    priv armed: bool
+    priv pending: u64
+    priv latched: bool
+    priv px: f32
+    priv pz: f32
+    priv has_prev: bool
+}
+
+/// A fresh trigger: outside the zone, not armed, never fired, no previous
+/// point yet (the first step examines no segment).
+pub fn trigger_new(id: u64, zone: TriggerZone, once: bool, delay: u64) -> ZoneTrigger {
+    ZoneTrigger { id: id, zone: zone, once: once, delay: delay, inside: false, armed: false, pending: 0u64, latched: false, px: 0.0f32, pz: 0.0f32, has_prev: false }
+}
+
+/// The open interval of segment parameters t in [0, 1] where p + t*d lies
+/// strictly inside (lo, hi), as (lo_t, hi_t); empty when lo_t >= hi_t.
+/// A zero derivative keeps the whole segment when p is strictly inside.
+priv fn slab_open(p: f32, d: f32, lo: f32, hi: f32) -> (f32, f32) {
+    if d == 0.0f32 {
+        if p > lo && p < hi {
+            return (0.0f32, 1.0f32)
+        }
+        return (1.0f32, 0.0f32)
+    }
+    let t1 = (lo - p) / d
+    let t2 = (hi - p) / d
+    let lo_t = if t1 < t2 { t1 } else { t2 }
+    let hi_t = if t1 < t2 { t2 } else { t1 }
+    let a = if lo_t > 0.0f32 { lo_t } else { 0.0f32 }
+    let b = if hi_t < 1.0f32 { hi_t } else { 1.0f32 }
+    (a, b)
+}
+
+/// Whether the segment from (ax, az) to (bx, bz) passes through the strict
+/// interior of the zone. Endpoints exactly on the boundary do not count
+/// (tangency is not a crossing), a null segment never crosses, non-finite
+/// (NaN or infinite) coordinates never cross, and a zone with a
+/// non-positive half extent contains nothing.
+priv fn segment_crosses_zone(ax: f32, az: f32, bx: f32, bz: f32, zone: TriggerZone) -> bool {
+    if !std.f32.is_finite(ax) || !std.f32.is_finite(az) || !std.f32.is_finite(bx) || !std.f32.is_finite(bz) {
+        return false
+    }
+    if !std.f32.is_finite(zone.cx) || !std.f32.is_finite(zone.cz) || !std.f32.is_finite(zone.hx) || !std.f32.is_finite(zone.hz) {
+        return false
+    }
+    if zone.hx <= 0.0f32 || zone.hz <= 0.0f32 {
+        return false
+    }
+    let (x_lo, x_hi) = slab_open(ax, bx - ax, zone.cx - zone.hx, zone.cx + zone.hx)
+    let (z_lo, z_hi) = slab_open(az, bz - az, zone.cz - zone.hz, zone.cz + zone.hz)
+    let lo = if x_lo > z_lo { x_lo } else { z_lo }
+    let hi = if x_hi < z_hi { x_hi } else { z_hi }
+    lo < hi
+}
+
+/// Advances the trigger one step with the watched point at (x, z), in place,
+/// and returns the edges of this step.
+///
+/// The step examines the segment from the previous point to (x, z): when both
+/// endpoints are outside but the segment passes through the zone, the zone was
+/// crossed within the tick and the step reports entered and exited together,
+/// in that order, once each. A crossing fires like an entry: a delay-0 trigger
+/// arms and fires on the crossing step (a once trigger latches), and a delay
+/// greater than 0 starts its countdown, which the same-step exit cancels.
+///
+/// fired is true on the step the action must run:
+/// - once == false: every step while the point is inside and the delay has
+///   elapsed since the last entry (delay 0: including the entry step), plus
+///   each crossing step;
+/// - once == true: only on the single step where the trigger arms while the
+///   point is inside or crossing, and never again, even after exit and
+///   re-entry.
+/// A delay of d arms the trigger d steps after the entry step; leaving the
+/// zone before that cancels the countdown and disarms the trigger.
+pub fn trigger_step(mut t: ZoneTrigger, x: f32, z: f32) -> TriggerEdges {
+    let now = zone_contains(t.zone, x, z)
+    let was = t.inside
+    if t.has_prev && !was && !now && segment_crosses_zone(t.px, t.pz, x, z, t.zone) {
+        // Instantaneous visit: enter, fire when the trigger arms on entry,
+        // then leave (the exit disarms and cancels any countdown).
+        let fired = t.delay == 0u64 && !(t.once && t.latched)
+        if fired && t.once {
+            t.latched = true
+        }
+        t.inside = false
+        t.armed = false
+        t.pending = 0u64
+        t.px = x
+        t.pz = z
+        t.has_prev = true
+        return TriggerEdges { entered: true, exited: true, fired: fired }
+    }
+    let entered = now && !was
+    let exited = !now && was
+    if exited {
+        t.armed = false
+        t.pending = 0u64
+    }
+    if entered {
+        if t.delay == 0u64 {
+            t.armed = true
+        } else {
+            t.pending = t.delay
+        }
+    } else if now && t.pending > 0u64 {
+        t.pending -= 1u64
+        if t.pending == 0u64 {
+            t.armed = true
+        }
+    }
+    t.inside = now
+    t.px = x
+    t.pz = z
+    t.has_prev = true
+    let fired = now && t.armed && !(t.once && t.latched)
+    if fired && t.once {
+        t.latched = true
+    }
+    TriggerEdges { entered: entered, exited: exited, fired: fired }
+}
+
+/// Advances the trigger one step like trigger_step, but declares a teleport:
+/// the point jumped to (x, z), so the segment from the previous point is not
+/// examined and the jump never counts as a crossing. The previous point still
+/// updates to (x, z).
+pub fn trigger_step_teleport(mut t: ZoneTrigger, x: f32, z: f32) -> TriggerEdges {
+    t.has_prev = false
+    trigger_step(mut t, x, z)
+}
+
+/// Whether a once trigger has fired (latched).
+priv fn trigger_latched(t: ZoneTrigger) -> bool {
+    t.latched
+}
+
+/// Whether the point was inside at the last step.
+priv fn trigger_inside(t: ZoneTrigger) -> bool {
+    t.inside
+}
+
+/// State fingerprint: folds every field that influences the future, one
+/// field per mixer round in this fixed order — id, zone (cx, cz, hx, hz),
+/// once, delay, inside, armed, pending, latched, previous point (px, pz,
+/// has_prev) — with the sang.core.base mixer. No two fields share one
+/// mixer input, so no XOR cancellation between fields is possible.
+pub fn trigger_hash(t: ZoneTrigger) -> u64 {
+    let h = sang.core.base.proc_hash_u64(t.id)
+    h = sang.core.base.proc_hash_u64(h ^ t.zone.cx.to_bits().to_u64())
+    h = sang.core.base.proc_hash_u64(h ^ t.zone.cz.to_bits().to_u64())
+    h = sang.core.base.proc_hash_u64(h ^ t.zone.hx.to_bits().to_u64())
+    h = sang.core.base.proc_hash_u64(h ^ t.zone.hz.to_bits().to_u64())
+    h = sang.core.base.proc_hash_u64(h ^ (if t.once { 1u64 } else { 0u64 }))
+    h = sang.core.base.proc_hash_u64(h ^ t.delay)
+    h = sang.core.base.proc_hash_u64(h ^ (if t.inside { 1u64 } else { 0u64 }))
+    h = sang.core.base.proc_hash_u64(h ^ (if t.armed { 1u64 } else { 0u64 }))
+    h = sang.core.base.proc_hash_u64(h ^ t.pending)
+    h = sang.core.base.proc_hash_u64(h ^ (if t.latched { 1u64 } else { 0u64 }))
+    h = sang.core.base.proc_hash_u64(h ^ t.px.to_bits().to_u64())
+    h = sang.core.base.proc_hash_u64(h ^ t.pz.to_bits().to_u64())
+    sang.core.base.proc_hash_u64(h ^ (if t.has_prev { 1u64 } else { 0u64 }))
+}

@@ -1,0 +1,213 @@
+/// SANG — game components: ordered objectives and simple event rules.
+/// Pure and deterministic. Part of the sang.game package; see
+/// docs/api/game.md.
+namespace sang.game
+
+// ============================================================================
+// sang::game.objectives — ordered objectives and simple event rules.
+//
+// An ObjectiveBook keeps objectives in insertion order: objective_next is
+// the first Pending one, so a game can present them as a progression.
+// Statuses are Pending, Done and Failed. A game marks them from its own
+// logic or through GameRule data: when an event of kind on_kind is drained,
+// rules_apply sets the named objective to the rule's status. Rules are data,
+// evaluated in list order; a matching rule naming an unknown objective
+// refuses the whole batch with .UnknownId before anything is applied.
+//
+// These functions stay infallible (errors are returned as Option values)
+// because games call them from tick steps that plug into
+// sang.proofs.replay_run, whose step contract has no failure channel.
+// ============================================================================
+
+/// The status of one objective.
+@derive(Copy, Eq)
+pub enum ObjectiveStatus {
+    Pending
+    Done
+    Failed
+}
+
+/// Why an objective operation was refused.
+@derive(Copy, Eq)
+pub enum ObjectiveError {
+    UnknownId { id: u64 }
+    DuplicateId { id: u64 }
+}
+
+/// One objective: a game id and its status.
+@derive(Copy)
+pub struct Objective {
+    pub id: u64
+    pub status: ObjectiveStatus
+}
+
+/// An ordered list of objectives. Part of the game state.
+pub struct ObjectiveBook {
+    priv items: Vec<Objective>
+}
+
+/// An empty book.
+pub fn objective_book_new() -> ObjectiveBook {
+    let items: Vec<Objective> = []
+    ObjectiveBook { items: items }
+}
+
+/// Appends a Pending objective, in place. Returns .Some(.DuplicateId) when
+/// the id is already present and changes nothing.
+pub fn objective_add(mut b: ObjectiveBook, id: u64) -> Option<ObjectiveError> {
+    if objective_status(b, id) is .Some(_) {
+        return .Some(.DuplicateId { id: id })
+    }
+    b.items.push(Objective { id: id, status: .Pending })
+    .None
+}
+
+/// Sets the status of an objective, in place. Returns .Some(.UnknownId)
+/// when the id is absent and changes nothing.
+pub fn objective_set(mut b: ObjectiveBook, id: u64, status: ObjectiveStatus) -> Option<ObjectiveError> {
+    let i = 0u64
+    while i < b.items.len() {
+        if b.items[i].id == id {
+            b.items[i].status = status
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(.UnknownId { id: id })
+}
+
+/// The status of an objective, or .None when the id is absent.
+pub fn objective_status(b: ObjectiveBook, id: u64) -> Option<ObjectiveStatus> {
+    let i = 0u64
+    while i < b.items.len() {
+        if b.items[i].id == id {
+            return .Some(b.items[i].status)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The id of the first Pending objective in insertion order, or .None.
+priv fn objective_next(b: ObjectiveBook) -> Option<u64> {
+    for o in b.items {
+        if o.status == .Pending {
+            return .Some(o.id)
+        }
+    }
+    .None
+}
+
+/// The number of objectives.
+priv fn objective_len(b: ObjectiveBook) -> u64 {
+    b.items.len()
+}
+
+/// The i-th objective in insertion order, or .None past the end.
+priv fn objective_at(b: ObjectiveBook, i: u64) -> Option<Objective> {
+    b.items.get_cloned(i)
+}
+
+/// Whether every objective is Done. An empty book is not all done.
+priv fn objectives_all_done(b: ObjectiveBook) -> bool {
+    if b.items.len() == 0u64 {
+        return false
+    }
+    for o in b.items {
+        if o.status != .Done {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether at least one objective is Failed.
+priv fn objectives_any_failed(b: ObjectiveBook) -> bool {
+    for o in b.items {
+        if o.status == .Failed {
+            return true
+        }
+    }
+    false
+}
+
+/// A simple rule: when an event of kind on_kind is drained, the objective
+/// takes status. Data only, evaluated in list order by rules_apply.
+@derive(Copy)
+pub struct GameRule {
+    pub on_kind: u32
+    pub objective: u64
+    pub status: ObjectiveStatus
+}
+
+/// Applies every rule whose on_kind matches the event kind, in list order.
+/// Validates the targets of the matching rules first: if any names an
+/// unknown objective, returns .Some(.UnknownId) and applies nothing.
+/// Returns .None after applying the matching rules (possibly none).
+pub fn rules_apply(mut b: ObjectiveBook, rules: [GameRule], e: GameEvent) -> Option<ObjectiveError> {
+    for r in rules {
+        if r.on_kind == e.kind && (objective_status(b, r.objective) is .None) {
+            return .Some(.UnknownId { id: r.objective })
+        }
+    }
+    for r in rules {
+        if r.on_kind == e.kind {
+            let _ = objective_set(mut b, r.objective, r.status)
+        }
+    }
+    .None
+}
+
+/// Drains the event queue through the rules, in place: pops events in
+/// emission order and applies each to the objectives until the queue is
+/// empty. This is the common drain both games use instead of duplicating
+/// the pop-apply loop.
+pub fn rules_drain(mut b: ObjectiveBook, rules: [GameRule], mut q: EventQueue) {
+    let draining = true
+    while draining {
+        match event_pop(mut q) {
+            .None => {
+                draining = false
+            },
+            .Some(e) => {
+                let _ = rules_apply(mut b, rules, e)
+            },
+        }
+    }
+}
+
+/// Rules fingerprint: folds the length, then each rule's kind, objective and
+/// status word in list order, one field per mixer round, with the
+/// sang.core.base mixer. Rules are configuration, constant per run: fold
+/// this once where the run fingerprint is built, not per tick.
+pub fn rules_hash(rules: [GameRule]) -> u64 {
+    let h = sang.core.base.proc_hash_u64(rules.len())
+    for r in rules {
+        h = sang.core.base.proc_hash_u64(h ^ r.on_kind.to_u64())
+        h = sang.core.base.proc_hash_u64(h ^ r.objective)
+        let w = match r.status {
+            .Pending => 0u64,
+            .Done => 1u64,
+            .Failed => 2u64,
+        }
+        h = sang.core.base.proc_hash_u64(h ^ w)
+    }
+    h
+}
+
+/// State fingerprint: folds the length, then each objective's id and status
+/// word in insertion order, one field per mixer round, with the
+/// sang.core.base mixer. No two fields share one mixer input.
+pub fn objective_book_hash(b: ObjectiveBook) -> u64 {
+    let h = sang.core.base.proc_hash_u64(b.items.len())
+    for o in b.items {
+        h = sang.core.base.proc_hash_u64(h ^ o.id)
+        let w = match o.status {
+            .Pending => 0u64,
+            .Done => 1u64,
+            .Failed => 2u64,
+        }
+        h = sang.core.base.proc_hash_u64(h ^ w)
+    }
+    h
+}

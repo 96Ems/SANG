@@ -1,0 +1,527 @@
+/// SANG — waves: a small command-driven wave-defense game built on the
+/// sang.game components (ids, events, triggers, objectives, rules, prefabs)
+/// and the sang.proofs replay contract. Pure CPU, no GPU, no clock.
+///
+/// Build and run from the repository root:
+///   ./scripts/blood build waves.main --release -o out/waves
+///   env -u LD_LIBRARY_PATH ./out/waves [F|W|R ...]
+///
+/// Commands, one per tick: F fires at the closest enemy in range, W waits,
+/// R restarts the run (the id book persists, so ids are never reused).
+/// Prints one line with the final status; exit codes: 0 playing or victory,
+/// 4 defeat, 2 invalid command, broken prefab data or id exhaustion.
+namespace waves
+
+/// Commands as input words, one per tick.
+@derive(Copy, Eq)
+priv enum WaveCmd {
+    Fire
+    Wait
+    Restart
+}
+
+priv const WAVES_WORD_FIRE: u32 = 1u32
+priv const WAVES_WORD_WAIT: u32 = 2u32
+priv const WAVES_WORD_RESTART: u32 = 3u32
+
+/// Event kinds (game-defined).
+priv const WAVES_EV_WAVE_STARTED: u32 = 1u32
+priv const WAVES_EV_ENEMY_KILLED: u32 = 2u32
+priv const WAVES_EV_BASE_HIT: u32 = 3u32
+priv const WAVES_EV_WAVE_CLEARED: u32 = 4u32
+priv const WAVES_EV_VICTORY: u32 = 5u32
+priv const WAVES_EV_DEFEAT: u32 = 6u32
+
+/// The arena: cells 0..6 on both axes, the base at (3, 3).
+priv const WAVES_BASE_CX: u64 = 3u64
+priv const WAVES_BASE_CZ: u64 = 3u64
+priv const WAVES_BASE_HEALTH: u64 = 3u64
+priv const WAVES_COUNT: u64 = 3u64
+priv const WAVES_SEED: u64 = 20270101u64
+priv const WAVES_FIRE_RANGE: u64 = 3u64
+priv const WAVES_FIRE_DAMAGE: u64 = 1u64
+priv const WAVES_WAVE_DELAY: u64 = 3u64
+
+/// The run status, derived from the defend objective.
+@derive(Copy, Eq)
+priv enum WaveStatus {
+    Playing
+    Victory
+    Defeat
+}
+
+/// A resolved enemy kind, from the prefab data.
+@derive(Copy)
+priv struct WaveKind {
+    health: u64
+    move_every: u64
+    damage: u64
+}
+
+/// One enemy. Not Copy: the step loop updates its fields in place.
+priv struct WaveEnemy {
+    id: u64
+    cx: u64
+    cz: u64
+    health: u64
+    move_every: u64
+    damage: u64
+    cooldown: u64
+    trigger: sang.game.ZoneTrigger
+}
+
+/// The game state. tick, base_health, wave and next_wave_tick are the
+/// simulation; the sang.game components are part of the state and are all
+/// hashed by waves_hash. id_error records a typed id exhaustion and freezes
+/// the run. grunt, brute and rules are configuration, constant
+/// per run: waves_hash folds them once at the start of every hash
+/// (documented there). The prefab set is not stored in the state: only the
+/// resolved kinds are, and they are folded.
+priv struct WavesState {
+    grunt: WaveKind
+    brute: WaveKind
+    tick: u64
+    base_health: u64
+    wave: u64
+    next_wave_tick: u64
+    id_error: Option<sang.game.IdError>
+    book: sang.game.IdBook
+    events: sang.game.EventQueue
+    objectives: sang.game.ObjectiveBook
+    rules: Vec<sang.game.GameRule>
+    enemies: Vec<WaveEnemy>
+    player_id: u64
+    base_id: u64
+    obj_defend: u64
+    obj_wave1: u64
+    obj_wave2: u64
+    obj_wave3: u64
+}
+
+/// The enemy models as data: a grunt base model and a brute variant that
+/// overrides health, move_every and damage.
+priv fn waves_prefabs() -> sang.game.PrefabSet {
+    let grunt_fields: Vec<sang.game.PrefabField> = []
+    grunt_fields.push(sang.game.PrefabField { name: "health", value: .Int { v: 1u64 } })
+    grunt_fields.push(sang.game.PrefabField { name: "move_every", value: .Int { v: 2u64 } })
+    grunt_fields.push(sang.game.PrefabField { name: "damage", value: .Int { v: 1u64 } })
+    let models: Vec<sang.game.Prefab> = []
+    models.push(sang.game.Prefab { name: "grunt", fields: grunt_fields })
+    let brute_overrides: Vec<sang.game.PrefabField> = []
+    brute_overrides.push(sang.game.PrefabField { name: "health", value: .Int { v: 3u64 } })
+    brute_overrides.push(sang.game.PrefabField { name: "move_every", value: .Int { v: 3u64 } })
+    brute_overrides.push(sang.game.PrefabField { name: "damage", value: .Int { v: 2u64 } })
+    let variants: Vec<sang.game.PrefabVariant> = []
+    variants.push(sang.game.PrefabVariant { name: "brute", base: "grunt", overrides: brute_overrides })
+    sang.game.PrefabSet { models: models, variants: variants }
+}
+
+priv fn waves_kind_of(p: sang.game.Prefab) -> WaveKind fails { sang.game.PrefabError } {
+    let health = sang.game.prefab_get_int(p, "health")?
+    let move_every = sang.game.prefab_get_int(p, "move_every")?
+    let damage = sang.game.prefab_get_int(p, "damage")?
+    WaveKind { health: health, move_every: move_every, damage: damage }
+}
+
+priv fn waves_kind_model(prefs: sang.game.PrefabSet, name: str) -> WaveKind fails { sang.game.PrefabError } {
+    let p = sang.game.prefab_model(prefs, name)?
+    waves_kind_of(p)?
+}
+
+priv fn waves_kind_variant(prefs: sang.game.PrefabSet, name: str) -> WaveKind fails { sang.game.PrefabError } {
+    let p = sang.game.prefab_resolve(prefs, name)?
+    waves_kind_of(p)?
+}
+
+/// A fresh run state from the resolved configuration and the given id book.
+/// Spawns wave 1. Fails with the typed .Exhausted when the book cannot
+/// issue the ids (unreachable in practice: 2^64 issued ids in one history).
+priv fn waves_state_new(grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook) -> WavesState fails { sang.game.IdError } {
+    let b = book.clone()
+    let player_id = sang.game.id_create(mut b)?
+    let base_id = sang.game.id_create(mut b)?
+    let obj_defend = sang.game.id_create(mut b)?
+    let obj_wave1 = sang.game.id_create(mut b)?
+    let obj_wave2 = sang.game.id_create(mut b)?
+    let obj_wave3 = sang.game.id_create(mut b)?
+    let objectives = sang.game.objective_book_new()
+    let _ = sang.game.objective_add(mut objectives, obj_defend)
+    let _ = sang.game.objective_add(mut objectives, obj_wave1)
+    let _ = sang.game.objective_add(mut objectives, obj_wave2)
+    let _ = sang.game.objective_add(mut objectives, obj_wave3)
+    let rules: Vec<sang.game.GameRule> = []
+    rules.push(sang.game.GameRule { on_kind: WAVES_EV_VICTORY, objective: obj_defend, status: .Done })
+    rules.push(sang.game.GameRule { on_kind: WAVES_EV_DEFEAT, objective: obj_defend, status: .Failed })
+    let enemies: Vec<WaveEnemy> = []
+    let s = WavesState {
+        grunt: grunt,
+        brute: brute,
+        tick: 0u64,
+        base_health: WAVES_BASE_HEALTH,
+        wave: 0u64,
+        next_wave_tick: 0u64,
+        id_error: .None,
+        book: b,
+        events: sang.game.event_queue_new(16u64),
+        objectives: objectives,
+        rules: rules,
+        enemies: enemies,
+        player_id: player_id,
+        base_id: base_id,
+        obj_defend: obj_defend,
+        obj_wave1: obj_wave1,
+        obj_wave2: obj_wave2,
+        obj_wave3: obj_wave3,
+    }
+    waves_spawn_wave(mut s, 1u64)?
+    s
+}
+
+/// The initial state: resolves the prefab data, then builds the run.
+priv fn waves_initial() -> WavesState fails { sang.game.PrefabError, sang.game.IdError } {
+    let prefs = waves_prefabs()
+    let grunt = waves_kind_model(prefs, "grunt")?
+    let brute = waves_kind_variant(prefs, "brute")?
+    let book = sang.game.id_book_new()
+    waves_state_new(grunt, brute, book)?
+}
+
+/// Restarts the run: fresh world state, same id book, so no id is ever
+/// reused within one history, even across restarts. Fails with the typed
+/// .Exhausted when the book cannot issue the fresh ids.
+priv fn waves_restart(grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook) -> WavesState fails { sang.game.IdError } {
+    waves_state_new(grunt, brute, book)?
+}
+
+priv fn waves_spawn_enemy(mut s: WavesState, kind: WaveKind, cx: u64, cz: u64) fails { sang.game.IdError } {
+    let id = sang.game.id_create(mut s.book)?
+    let zone = sang.game.TriggerZone { cx: WAVES_BASE_CX.to_f32(), cz: WAVES_BASE_CZ.to_f32(), hx: 0.5f32, hz: 0.5f32 }
+    let trigger = sang.game.trigger_new(id, zone, true, 0u64)
+    s.enemies.push(WaveEnemy { id: id, cx: cx, cz: cz, health: kind.health, move_every: kind.move_every, damage: kind.damage, cooldown: 0u64, trigger: trigger })
+}
+
+/// Spawns the given wave and records its start event.
+priv fn waves_spawn_wave(mut s: WavesState, wave: u64) fails { sang.game.IdError } {
+    s.wave = wave
+    let grunt = s.grunt
+    let brute = s.brute
+    if wave == 1u64 {
+        waves_spawn_enemy(mut s, grunt, 0u64, 3u64)?
+        waves_spawn_enemy(mut s, grunt, 6u64, 3u64)?
+    } else if wave == 2u64 {
+        waves_spawn_enemy(mut s, grunt, 3u64, 0u64)?
+        waves_spawn_enemy(mut s, grunt, 3u64, 6u64)?
+        waves_spawn_enemy(mut s, grunt, 0u64, 0u64)?
+    } else {
+        waves_spawn_enemy(mut s, brute, 6u64, 6u64)?
+        waves_spawn_enemy(mut s, grunt, 0u64, 6u64)?
+        waves_spawn_enemy(mut s, grunt, 6u64, 0u64)?
+    }
+    let ev = sang.game.GameEvent { kind: WAVES_EV_WAVE_STARTED, source: s.base_id, target: sang.game.GAME_ID_NONE, value: wave }
+    let _ = sang.game.event_push(mut s.events, ev)
+}
+
+priv fn waves_status(s: WavesState) -> WaveStatus {
+    let d = sang.game.objective_status(s.objectives, s.obj_defend) ?? .Pending
+    if d == .Done {
+        return .Victory
+    }
+    if d == .Failed {
+        return .Defeat
+    }
+    .Playing
+}
+
+priv fn waves_terminal(s: WavesState) -> bool {
+    waves_status(s) != .Playing || s.id_error is .Some
+}
+
+priv fn waves_status_name(st: WaveStatus) -> str {
+    match st {
+        .Playing => "playing",
+        .Victory => "victory",
+        .Defeat => "defeat",
+    }
+}
+
+/// Drains the event queue through the rules, in place.
+priv fn waves_drain(mut s: WavesState) {
+    sang.game.rules_drain(mut s.objectives, s.rules.view_of(), mut s.events)
+}
+
+/// Fire: damage the closest enemy in range (ties by lowest id); a kill
+/// emits an event and marks the enemy for removal.
+priv fn waves_fire(mut s: WavesState, mut removed: Vec<u64>) {
+    let best_i: Option<u64> = .None
+    let best_d: u64 = 0u64
+    let best_id: u64 = 0u64
+    let i = 0u64
+    while i < s.enemies.len() {
+        let cx = s.enemies[i].cx
+        let cz = s.enemies[i].cz
+        let dx = if cx > WAVES_BASE_CX { cx - WAVES_BASE_CX } else { WAVES_BASE_CX - cx }
+        let dz = if cz > WAVES_BASE_CZ { cz - WAVES_BASE_CZ } else { WAVES_BASE_CZ - cz }
+        let d = if dx > dz { dx } else { dz }
+        if d <= WAVES_FIRE_RANGE {
+            if (best_i is .None) || d < best_d || (d == best_d && s.enemies[i].id < best_id) {
+                best_i = .Some(i)
+                best_d = d
+                best_id = s.enemies[i].id
+            }
+        }
+        i += 1u64
+    }
+    match best_i {
+        .None => (),
+        .Some(i) => {
+            let health = if s.enemies[i].health > WAVES_FIRE_DAMAGE { s.enemies[i].health - WAVES_FIRE_DAMAGE } else { 0u64 }
+            s.enemies[i].health = health
+            if health == 0u64 {
+                let ev = sang.game.GameEvent { kind: WAVES_EV_ENEMY_KILLED, source: s.player_id, target: s.enemies[i].id, value: 0u64 }
+                let _ = sang.game.event_push(mut s.events, ev)
+                removed.push(s.enemies[i].id)
+            }
+        },
+    }
+}
+
+priv fn waves_wave_objective(s: WavesState, wave: u64) -> u64 {
+    if wave == 1u64 {
+        return s.obj_wave1
+    }
+    if wave == 2u64 {
+        return s.obj_wave2
+    }
+    s.obj_wave3
+}
+
+/// One tick of waves. Restart returns a fresh run with the same id book,
+/// even after the terminal state; any other word leaves a finished run
+/// frozen.
+priv fn waves_step(move s: WavesState, move cmd: WaveCmd) -> WavesState {
+    if cmd is .Restart {
+        let grunt = s.grunt
+        let brute = s.brute
+        let book = s.book.clone()
+        let restarted = try { waves_restart(grunt, brute, book)? } catch {
+            sang.game.IdError.Exhausted => {
+                s.id_error = .Some(.Exhausted)
+                return s
+            },
+        }
+        return restarted
+    }
+    if waves_terminal(s) {
+        return s
+    }
+    s.tick += 1u64
+    let removed: Vec<u64> = []
+    if cmd is .Fire {
+        waves_fire(mut s, mut removed)
+    }
+    let i = 0u64
+    while i < s.enemies.len() {
+        s.enemies[i].cooldown = s.enemies[i].cooldown + 1u64
+        if s.enemies[i].cooldown >= s.enemies[i].move_every {
+            s.enemies[i].cooldown = 0u64
+            if s.enemies[i].cx < WAVES_BASE_CX {
+                s.enemies[i].cx = s.enemies[i].cx + 1u64
+            } else if s.enemies[i].cx > WAVES_BASE_CX {
+                s.enemies[i].cx = s.enemies[i].cx - 1u64
+            } else if s.enemies[i].cz < WAVES_BASE_CZ {
+                s.enemies[i].cz = s.enemies[i].cz + 1u64
+            } else if s.enemies[i].cz > WAVES_BASE_CZ {
+                s.enemies[i].cz = s.enemies[i].cz - 1u64
+            }
+        }
+        let trig = s.enemies[i].trigger
+        let edges = sang.game.trigger_step(mut trig, s.enemies[i].cx.to_f32(), s.enemies[i].cz.to_f32())
+        s.enemies[i].trigger = trig
+        if edges.fired {
+            let dmg = s.enemies[i].damage
+            s.base_health = if s.base_health > dmg { s.base_health - dmg } else { 0u64 }
+            let ev = sang.game.GameEvent { kind: WAVES_EV_BASE_HIT, source: s.enemies[i].id, target: s.base_id, value: dmg }
+            let _ = sang.game.event_push(mut s.events, ev)
+            removed.push(s.enemies[i].id)
+        }
+        i += 1u64
+    }
+    if removed.len() > 0u64 {
+        let kept: Vec<WaveEnemy> = []
+        for e in move s.enemies {
+            if removed.contains(e.id) {
+                let _ = sang.game.id_retire(mut s.book, e.id)
+            } else {
+                kept.push(e)
+            }
+        }
+        s.enemies = kept
+    }
+    waves_drain(mut s)
+    if s.base_health == 0u64 && !waves_terminal(s) {
+        let ev = sang.game.GameEvent { kind: WAVES_EV_DEFEAT, source: s.base_id, target: sang.game.GAME_ID_NONE, value: 0u64 }
+        let _ = sang.game.event_push(mut s.events, ev)
+        waves_drain(mut s)
+    }
+    if !waves_terminal(s) && s.enemies.len() == 0u64 {
+        if s.wave >= WAVES_COUNT {
+            let obj = waves_wave_objective(s, s.wave)
+            let _ = sang.game.objective_set(mut s.objectives, obj, .Done)
+            let ev = sang.game.GameEvent { kind: WAVES_EV_VICTORY, source: s.player_id, target: s.base_id, value: 0u64 }
+            let _ = sang.game.event_push(mut s.events, ev)
+            waves_drain(mut s)
+        } else if s.next_wave_tick == 0u64 {
+            let ev = sang.game.GameEvent { kind: WAVES_EV_WAVE_CLEARED, source: s.base_id, target: sang.game.GAME_ID_NONE, value: s.wave }
+            let _ = sang.game.event_push(mut s.events, ev)
+            let obj = waves_wave_objective(s, s.wave)
+            let _ = sang.game.objective_set(mut s.objectives, obj, .Done)
+            waves_drain(mut s)
+            s.next_wave_tick = s.tick + WAVES_WAVE_DELAY
+        }
+    }
+    if !waves_terminal(s) && s.next_wave_tick > 0u64 && s.tick >= s.next_wave_tick {
+        s.next_wave_tick = 0u64
+        let next_wave = s.wave + 1u64
+        let failed = false
+        let _ = try { waves_spawn_wave(mut s, next_wave)? } catch {
+            sang.game.IdError.Exhausted => { failed = true },
+        }
+        if failed {
+            s.id_error = .Some(.Exhausted)
+            return s
+        }
+        waves_drain(mut s)
+    }
+    s
+}
+
+/// Maps an input word to a command; unknown words map to Wait.
+priv fn waves_map(word: u32) -> WaveCmd {
+    if word == WAVES_WORD_FIRE {
+        return .Fire
+    }
+    if word == WAVES_WORD_RESTART {
+        return .Restart
+    }
+    .Wait
+}
+
+/// The full state fingerprint: every field that influences the future, one
+/// field per ProofHasher round, in this fixed order. The immutable
+/// configuration (the resolved grunt and brute kinds and the rules, constant
+/// per run) is folded once at the start of every hash, then the simulation
+/// fields, the identifiers, the component fingerprints, and the enemies in
+/// Vec order with their length. No field is left out and no two fields
+/// share one round.
+priv fn waves_hash(s: WavesState) -> u64 {
+    let h = sang.proofs.proof_hasher_new()
+    // Immutable configuration, folded once at the start (documented here).
+    sang.proofs.proof_hash_u64(mut h, s.grunt.health)
+    sang.proofs.proof_hash_u64(mut h, s.grunt.move_every)
+    sang.proofs.proof_hash_u64(mut h, s.grunt.damage)
+    sang.proofs.proof_hash_u64(mut h, s.brute.health)
+    sang.proofs.proof_hash_u64(mut h, s.brute.move_every)
+    sang.proofs.proof_hash_u64(mut h, s.brute.damage)
+    sang.proofs.proof_hash_u64(mut h, sang.game.rules_hash(s.rules.view_of()))
+    // Simulation fields.
+    sang.proofs.proof_hash_u64(mut h, s.tick)
+    sang.proofs.proof_hash_u64(mut h, s.base_health)
+    sang.proofs.proof_hash_u64(mut h, s.wave)
+    sang.proofs.proof_hash_u64(mut h, s.next_wave_tick)
+    sang.proofs.proof_hash_u64(mut h, (if s.id_error is .Some { 1u64 } else { 0u64 }))
+    // Identifiers.
+    sang.proofs.proof_hash_u64(mut h, s.player_id)
+    sang.proofs.proof_hash_u64(mut h, s.base_id)
+    sang.proofs.proof_hash_u64(mut h, s.obj_defend)
+    sang.proofs.proof_hash_u64(mut h, s.obj_wave1)
+    sang.proofs.proof_hash_u64(mut h, s.obj_wave2)
+    sang.proofs.proof_hash_u64(mut h, s.obj_wave3)
+    // Component fingerprints.
+    sang.proofs.proof_hash_u64(mut h, sang.game.id_book_hash(s.book))
+    sang.proofs.proof_hash_u64(mut h, sang.game.event_queue_hash(s.events))
+    sang.proofs.proof_hash_u64(mut h, sang.game.objective_book_hash(s.objectives))
+    // Enemies in Vec order, length first.
+    sang.proofs.proof_hash_u64(mut h, s.enemies.len())
+    let i = 0u64
+    while i < s.enemies.len() {
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].id)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].cx)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].cz)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].health)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].move_every)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].damage)
+        sang.proofs.proof_hash_u64(mut h, s.enemies[i].cooldown)
+        sang.proofs.proof_hash_u64(mut h, sang.game.trigger_hash(s.enemies[i].trigger))
+        i += 1u64
+    }
+    sang.proofs.proof_hasher_value(h)
+}
+
+/// Replays a log through the game with the sang.proofs.replay_run contract:
+/// one word per tick, the state, the step and the fingerprint provided by
+/// the game.
+priv fn waves_play(log: sang.proofs.ReplayLog) -> (WavesState, Vec<u64>) fails { sang.game.PrefabError, sang.game.IdError } {
+    let initial = waves_initial()?
+    let (state, fingerprints) = sang.proofs.replay_run(log, move initial, waves_map, waves_step, waves_hash)
+    (state, fingerprints)
+}
+
+/// Builds a log from command words.
+priv fn waves_log(words: [u32]) -> sang.proofs.ReplayLog {
+    let log = sang.proofs.replay_new(WAVES_SEED)
+    for w in words {
+        sang.proofs.replay_push(mut log, w)
+    }
+    log
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let log = sang.proofs.replay_new(WAVES_SEED)
+        let invalid = false
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i]
+            let word = match a {
+                "F" => WAVES_WORD_FIRE,
+                "W" => WAVES_WORD_WAIT,
+                "R" => WAVES_WORD_RESTART,
+                _ => {
+                    invalid = true
+                    0u32
+                },
+            }
+            if invalid {
+                break
+            }
+            sang.proofs.replay_push(mut log, word)
+            i += 1u64
+        }
+        if invalid {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
+            return 2u8
+        }
+        let code = try {
+            let (state, fingerprints) = waves_play(log)?
+            let status = waves_status_name(waves_status(state))
+            let status_text = if state.id_error is .Some { "id_exhausted" } else { status }
+            let last = if fingerprints.len() > 0u64 { fingerprints[fingerprints.len() - 1u64] } else { 0u64 }
+            let line = "status=${status_text} tick=${state.tick} wave=${state.wave} base_health=${state.base_health} enemies=${state.enemies.len()} fingerprint=${last}"
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+            let status_code = if waves_status(state) == .Defeat { 4u8 } else { 0u8 }
+            if state.id_error is .Some { 2u8 } else { status_code }
+        } catch {
+            sang.game.PrefabError.UnknownModel { .. }
+            | sang.game.PrefabError.UnknownVariant { .. }
+            | sang.game.PrefabError.UnknownField { .. }
+            | sang.game.PrefabError.DuplicateField { .. }
+            | sang.game.PrefabError.TypeMismatch { .. } => 2u8,
+            sang.game.IdError.Exhausted => {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=id_exhausted\n")) ?? ()
+                2u8
+            },
+        }
+        code
+    }
+}

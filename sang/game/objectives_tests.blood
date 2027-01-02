@@ -1,0 +1,180 @@
+/// Tests of sang.game objectives (objectives.blood): insertion order,
+/// typed refusals, simple event rules applied atomically, and the hash.
+namespace sang.game
+
+priv fn book3() -> ObjectiveBook {
+    let b = objective_book_new()
+    let _ = objective_add(mut b, 11u64)
+    let _ = objective_add(mut b, 12u64)
+    let _ = objective_add(mut b, 13u64)
+    b
+}
+
+test "objectives: insertion order drives objective_next" {
+    let b = book3()
+    assert objective_len(b) == 3u64
+    let n1 = objective_next(b)
+    assert n1 is .Some
+    assert (n1 ?? 0u64) == 11u64
+    let _ = objective_set(mut b, 11u64, .Done)
+    assert (objective_next(b) ?? 0u64) == 12u64
+    let _ = objective_set(mut b, 12u64, .Failed)
+    assert (objective_next(b) ?? 0u64) == 13u64
+    assert objectives_any_failed(b)
+    assert !objectives_all_done(b)
+    let _ = objective_set(mut b, 13u64, .Done)
+    assert objective_next(b) is .None
+    assert !objectives_all_done(b)
+    let _ = objective_set(mut b, 12u64, .Done)
+    assert objectives_all_done(b)
+    assert !objectives_any_failed(b)
+    assert (objective_status(b, 11u64) ?? .Pending) == .Done
+    assert objective_status(b, 99u64) is .None
+    let first = objective_at(b, 0u64)
+    assert first is .Some
+    assert (first ?? Objective { id: 0u64, status: .Pending }).id == 11u64
+    assert objective_at(b, 3u64) is .None
+}
+
+test "objectives: unknown and duplicate ids are typed refusals that change nothing" {
+    let b = objective_book_new()
+    assert objective_add(mut b, 1u64) is .None
+    let dup = objective_add(mut b, 1u64)
+    match dup {
+        .Some(e) => {
+            match e {
+                .DuplicateId { id } => { assert id == 1u64 },
+                .UnknownId { .. } => { assert false },
+            }
+        },
+        .None => { assert false },
+    }
+    let unk = objective_set(mut b, 77u64, .Done)
+    match unk {
+        .Some(e) => {
+            match e {
+                .UnknownId { id } => { assert id == 77u64 },
+                .DuplicateId { .. } => { assert false },
+            }
+        },
+        .None => { assert false },
+    }
+    assert objective_len(b) == 1u64
+    assert (objective_status(b, 1u64) ?? .Failed) == .Pending
+}
+
+test "objectives: rules apply in list order on the matching kind only" {
+    let b = objective_book_new()
+    let _ = objective_add(mut b, 1u64)
+    let _ = objective_add(mut b, 2u64)
+    let rules: Vec<GameRule> = []
+    rules.push(GameRule { on_kind: 5u32, objective: 1u64, status: .Done })
+    rules.push(GameRule { on_kind: 5u32, objective: 2u64, status: .Failed })
+    rules.push(GameRule { on_kind: 6u32, objective: 1u64, status: .Failed })
+    let r = rules_apply(mut b, rules.view_of(), GameEvent { kind: 5u32, source: 0u64, target: 0u64, value: 0u64 })
+    assert r is .None
+    assert (objective_status(b, 1u64) ?? .Pending) == .Done
+    assert (objective_status(b, 2u64) ?? .Pending) == .Failed
+    let r2 = rules_apply(mut b, rules.view_of(), GameEvent { kind: 7u32, source: 0u64, target: 0u64, value: 0u64 })
+    assert r2 is .None
+    assert (objective_status(b, 1u64) ?? .Pending) == .Done
+}
+
+test "objectives: a rule naming an unknown objective refuses the whole batch" {
+    let b = objective_book_new()
+    let _ = objective_add(mut b, 1u64)
+    let rules: Vec<GameRule> = []
+    rules.push(GameRule { on_kind: 5u32, objective: 1u64, status: .Done })
+    rules.push(GameRule { on_kind: 5u32, objective: 99u64, status: .Done })
+    let r = rules_apply(mut b, rules.view_of(), GameEvent { kind: 5u32, source: 0u64, target: 0u64, value: 0u64 })
+    match r {
+        .Some(e) => {
+            match e {
+                .UnknownId { id } => { assert id == 99u64 },
+                .DuplicateId { .. } => { assert false },
+            }
+        },
+        .None => { assert false },
+    }
+    assert (objective_status(b, 1u64) ?? .Failed) == .Pending
+}
+
+test "objectives: the hash tracks statuses and a clone continues identically" {
+    let b = book3()
+    let before = objective_book_hash(b)
+    let _ = objective_set(mut b, 11u64, .Done)
+    assert objective_book_hash(b) != before
+    let snapshot = b.clone()
+    let _ = objective_set(mut b, 12u64, .Failed)
+    let _ = objective_set(mut snapshot, 12u64, .Failed)
+    assert objective_book_hash(b) == objective_book_hash(snapshot)
+    let copy = b.clone()
+    assert objective_book_hash(b) == objective_book_hash(copy)
+}
+
+/// Mirrors the minimal example of docs/api/game.md: the doc shows the
+/// sang.game.-prefixed forms used from outside the package, this test uses
+/// the bare in-package names.
+test "game: doc example" {
+    let book = id_book_new()
+    let player = id_create(mut book)?
+    let obj = id_create(mut book)?
+    let zone = TriggerZone { cx: 3.0f32, cz: -1.0f32, hx: 0.4f32, hz: 0.4f32 }
+    let trigger = trigger_new(player, zone, true, 0u64)
+    let events = event_queue_new(4u64)
+    let objectives = objective_book_new()
+    let _ = objective_add(mut objectives, obj)
+    let rules: Vec<GameRule> = []
+    rules.push(GameRule { on_kind: 1u32, objective: obj, status: .Done })
+    let edges = trigger_step(mut trigger, 3.0f32, -1.0f32)
+    if edges.fired {
+        let _ = event_push(mut events, GameEvent { kind: 1u32, source: player, target: player, value: 0u64 })
+    }
+    rules_drain(mut objectives, rules.view_of(), mut events)
+    assert edges.fired
+    assert (objective_status(objectives, obj) ?? .Pending) == .Done
+}
+
+test "objectives: the hash folds the length, each id and each status (mutation test)" {
+    let items: Vec<Objective> = []
+    items.push(Objective { id: 11u64, status: .Pending })
+    items.push(Objective { id: 12u64, status: .Done })
+    let base = ObjectiveBook { items: items.clone() }
+    let h0 = objective_book_hash(base)
+    let m = base.clone()
+    m.items[0u64].id = 13u64
+    assert objective_book_hash(m) != h0
+    m = base.clone()
+    m.items[0u64].status = .Failed
+    assert objective_book_hash(m) != h0
+    m = base.clone()
+    m.items[1u64].status = .Pending
+    assert objective_book_hash(m) != h0
+    m = base.clone()
+    m.items.push(Objective { id: 14u64, status: .Pending })
+    assert objective_book_hash(m) != h0
+}
+
+test "objectives: rules_hash folds the length and each rule field" {
+    let rules: Vec<GameRule> = []
+    rules.push(GameRule { on_kind: 1u32, objective: 10u64, status: .Done })
+    let h1 = rules_hash(rules.view_of())
+    let same: Vec<GameRule> = []
+    same.push(GameRule { on_kind: 1u32, objective: 10u64, status: .Done })
+    assert rules_hash(same.view_of()) == h1
+    let other_kind: Vec<GameRule> = []
+    other_kind.push(GameRule { on_kind: 2u32, objective: 10u64, status: .Done })
+    assert rules_hash(other_kind.view_of()) != h1
+    let other_obj: Vec<GameRule> = []
+    other_obj.push(GameRule { on_kind: 1u32, objective: 11u64, status: .Done })
+    assert rules_hash(other_obj.view_of()) != h1
+    let other_status: Vec<GameRule> = []
+    other_status.push(GameRule { on_kind: 1u32, objective: 10u64, status: .Failed })
+    assert rules_hash(other_status.view_of()) != h1
+    let longer: Vec<GameRule> = []
+    longer.push(GameRule { on_kind: 1u32, objective: 10u64, status: .Done })
+    longer.push(GameRule { on_kind: 1u32, objective: 10u64, status: .Done })
+    assert rules_hash(longer.view_of()) != h1
+    let empty: Vec<GameRule> = []
+    assert rules_hash(empty.view_of()) != h1
+}
