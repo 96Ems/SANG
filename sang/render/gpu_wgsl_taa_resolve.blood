@@ -25,17 +25,14 @@ namespace sang.render
 //     the result is clamped to the range of the five reads);
 //   - clip: the history is clipped to the 3x3 neighborhood AABB, then to the
 //     YCoCg variance (gamma parameterizable);
-//   - reject: disocclusion — the current depth must fall within the range
-//     of the depths stored in the history alpha over the bilinear footprint
-//     of the reprojected position, within the tolerance of the projection
-//     (absolute for orthographic, relative for perspective); the footprint
-//     collapses to one texel when the reprojection lands on a texel center —
-//     and off-screen reprojection forces the history weight to zero;
+//   - reject: off-screen reprojection forces the history weight to zero;
 //   - reactive mask: where the current frame disagrees with the reprojected
 //     history beyond the neighborhood noise (water, rain, particles and
 //     transparents have no motion vector of their own), the history weight is
-//     reduced so nothing trails;
-//   - weight: base * reactive / (1 + luma) — bright pixels keep less history;
+//     reduced so nothing trails; with the clips it also bounds disocclusion
+//     trails — a previous-depth rejection was measured to change no pixel
+//     test outcome and was removed;
+//   - weight: base * reactive;
 //   - blend: current * (1 - w) + history * w, in linear color; w = 0 returns
 //     the current frame (first frame, camera cut, resize, restart).
 //
@@ -61,11 +58,8 @@ struct TaaResolve {
     // engine convention Y up), zw = 1/width, 1/height.
     jitter_texel: vec4<f32>,
     // x = history base weight (0 when the history was emptied),
-    // y = variance clip gamma, z = image index,
-    // w = depth mode (0 orthographic, 1 perspective).
+    // y = variance clip gamma, z = image index, w = unused.
     params: vec4<f32>,
-    // x = absolute depth tolerance, y = relative depth tolerance.
-    depth_params: vec4<f32>,
 };
 struct ROut {
     @builtin(position) pos: vec4<f32>,
@@ -181,14 +175,10 @@ fn fs_resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     // Motion vector at the nearest-depth neighbor of the 3x3 neighborhood.
     var best_depth = center_depth;
     var motion = textureLoad(motion_tex, cp, 0).rg;
-    var cdmin = center_depth;
-    var cdmax = center_depth;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let np = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), maxc);
             let d = textureLoad(depth_tex, np, 0);
-            cdmin = min(cdmin, d);
-            cdmax = max(cdmax, d);
             if (d < best_depth) {
                 best_depth = d;
                 motion = textureLoad(motion_tex, np, 0).rg;
@@ -236,52 +226,7 @@ fn fs_resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     hist_y = clamp(hist_y, mean - sigma * gamma, mean + sigma * gamma);
     let hist = ycocg_to_rgb(hist_y);
 
-    // Disocclusion: depths stored in the history alpha over the bilinear
-    // footprint of the reprojected position (dmin/dmax), compared below
-    // against the current depth and the current 3x3 neighborhood depths
-    // (cdmin/cdmax), within the tolerance of the projection (absolute for
-    // orthographic, relative for perspective).
-    let st = prev_uv * dims - vec2<f32>(0.5, 0.5);
-    let fl = floor(st);
-    let base = vec2<i32>(fl);
-    let f = st - fl;
-    var dmin = 1e30;
-    var dmax = -1e30;
-    for (var dy = 0; dy <= 1; dy = dy + 1) {
-        for (var dx = 0; dx <= 1; dx = dx + 1) {
-            let wx = select(1.0 - f.x, f.x, dx == 1);
-            let wy = select(1.0 - f.y, f.y, dy == 1);
-            if (wx * wy > 1e-3) {
-                let hp = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0, 0), maxc);
-                let d = textureLoad(hist_tex, hp, 0).a;
-                dmin = min(dmin, d);
-                dmax = max(dmax, d);
-            }
-        }
-    }
-    var tol = rs.depth_params.x;
-    if (rs.params.w > 0.5) {
-        tol = max(rs.depth_params.x, abs(center_depth) * rs.depth_params.y);
-    }
-    // Regime switch on the motion magnitude in texels. Below the jitter
-    // scale there is no real motion: the only reason the depth at a texel
-    // changes between images is the sub-pixel phase, so an edge pixel sees
-    // several depths across phases and the stored depths must be compared
-    // to the depths present in the current 3x3 neighborhood — comparing to
-    // the single reprojected texel false-rejects every phase transition
-    // (measured: 17 of 32 images rejected at a diagonal pixel, weight 0).
-    // Above the jitter scale the reprojection is meaningful and the strict
-    // footprint comparison applies, so a real disocclusion is still rejected.
-    let motion_px = length(motion * dims);
     var weight = rs.params.x;
-    let depth_stable = center_depth >= dmin - tol && center_depth <= dmax + tol;
-    if (motion_px < 0.5) {
-        if (dmax < cdmin - tol || dmin > cdmax + tol) {
-            weight = 0.0;
-        }
-    } else if (!depth_stable) {
-        weight = 0.0;
-    }
 
     // Reactive mask: where the current frame disagrees with the reprojected
     // history beyond the neighborhood noise (water, rain, particles and
@@ -293,12 +238,7 @@ fn fs_resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     // the neighborhood (sub-pixel aliasing at edges), a sharp cut beyond it
     // (a surface changing color without a motion vector, like water).
     let eps = 1e-3;
-    // Only a surface whose depth is stable at the texel can be changing
-    // color without motion (water, rain, particles, transparents). At a
-    // contour under the sub-pixel jitter the depth alternates between
-    // phases: the disagreement is aliasing, not a real change, and the
-    // accumulation must smooth it — full weight.
-    let react = select(1.0, clamp((2.0 * sigma_max + eps - dev) / (0.5 * sigma_max + eps), 0.2, 1.0), depth_stable);
+    let react = clamp((2.0 * sigma_max + eps - dev) / (0.5 * sigma_max + eps), 0.2, 1.0);
     weight = weight * react;
     weight = clamp(weight, 0.0, 1.0);
 
@@ -311,8 +251,8 @@ fn fs_resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
 "
 
 /// Fullscreen copy: reads the source, writes it with alpha forced to 1. The
-/// history alpha carries the stored depth; the HDR color target keeps alpha
-/// 1 for the downstream passes.
+/// history alpha carries the current depth for debug reads only (the resolve
+/// no longer compares depths); the HDR color target keeps alpha 1 downstream.
 const WGSL_TAA_COPY: str = r"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 struct ROut {
