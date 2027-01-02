@@ -60,7 +60,7 @@ is ever read; rows are sorted by file name. Provenance is hand-maintained in
 `<root>/sources.tsv` (`file<TAB>source<TAB>license`, `#` comments, empty
 lines ignored). `--check` verifies instead of writing and signals `missing`,
 `modified`, `unlisted`, `unlicensed`, `unsourced`, `unreadable` and `corrupt`
-entries (exit 4). `sang assets import [root] [--cache <dir>] [--json]` parses
+entries (exit 4). The directory scan itself signals `notfile` (a non-regular file with a .glb name in any letter case, such as a symbolic link: ignored, never followed) and `case` (a regular file whose extension is not lowercase .glb: ignored) instead of ignoring them silently. `sang assets import [root] [--cache <dir>] [--json]` parses
 each model and caches the inspection under `<root>/cache` (default): the key
 is the content fingerprint plus the importer settings version, never a date;
 valid entries are skipped, corrupted entries (bad header, fingerprint
