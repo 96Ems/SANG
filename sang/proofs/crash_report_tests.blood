@@ -76,6 +76,8 @@ priv fn cr_report(error: str, step: u64, journal: [u8], replay: [u8]) -> CrashRe
         step: step
         journal: cr_vec(journal)
         replay: cr_vec(replay)
+        fingerprint: 0u64
+        cause: error.clone()
     }
 }
 
@@ -150,6 +152,7 @@ test "crash: the journal file is written along the way and the clean marker dete
         crash_journal_push_file(mut j, "${d}/journal.log", l2.view_of())?
         let p2 = crash_prior_brutal_end(d)?
         assert p2
+        crash_journal_flush_file(mut j, "${d}/journal.log")?
         let raw = crash_journal_read_file("${d}/journal.log")?
         let expect = cr_str_vec("tick=1 word=1\ntick=2 word=2\n")
         assert cr_bytes_eq(raw.view_of(), expect.view_of())
@@ -265,7 +268,7 @@ test "crash: the report stays bounded and flags a truncated replay or journal" {
         let jt = std.bytes.of_str("journal_truncated=1")
         assert cr_contains(txt.view_of(), jt.view_of())
         let bin = std.sys.Fs.read_regular_bounded("${d}/report-0/report.bin", CRASH_REPORT_MAX_BYTES + CRASH_REPLAY_MAX_BYTES + 64u64)?
-        assert bin.len() <= 8u64 + 4u64 + 4u64 + 1u64 + 8u64 + 8u64 + CRASH_REPLAY_MAX_BYTES
+        assert bin.len() <= 8u64 + 4u64 + 4u64 + 1u64 + 8u64 + 8u64 + CRASH_REPLAY_MAX_BYTES + 8u64
     }
 }
 
@@ -301,5 +304,88 @@ test "crash: the per-step journal cost is measured and bounded" {
         std.text.push_u64(mut msg2, ns)
         let out = std.bytes.of_str("${msg2}\n")
         let _ = std.sys.Stdio.write_out(out) ?? ()
+    }
+}
+
+priv fn cr_rerun_e9fp77(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E9", step: 9u64, fingerprint: 77u64 })
+}
+
+priv fn cr_rerun_e9fp78(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E9", step: 9u64, fingerprint: 78u64 })
+}
+
+test "crash: the report separates the SANG engine version from the Blood toolchain" {
+    provide { std.sys.MemFs } {
+        let d = "cr7"
+        let jr = std.bytes.of_str("tick=1")
+        let rp = std.bytes.of_str("replay")
+        let _slot = crash_report_write(d, cr_report("E9", 9u64, jr.view_of(), rp.view_of()))?
+        let txt = std.sys.Fs.read_regular_bounded("${d}/report-0/report.txt", CRASH_REPORT_MAX_BYTES)?
+        let bv = std.bytes.of_str("blood_version=0.0.30")
+        assert cr_contains(txt.view_of(), bv.view_of())
+        let ev = std.bytes.of_str("engine_version=sang@unknown")
+        assert cr_contains(txt.view_of(), ev.view_of())
+        let cv = std.bytes.of_str("cause=E9")
+        assert cr_contains(txt.view_of(), cv.view_of())
+        let fv = std.bytes.of_str("fingerprint=0")
+        assert cr_contains(txt.view_of(), fv.view_of())
+    }
+}
+
+test "crash: the journal file is flushed in groups and on demand" {
+    provide { std.sys.MemFs } {
+        let d = "cr8"
+        std.sys.Fs.make_dir_all(d)?
+        let j = crash_journal_new(CRASH_JOURNAL_MAX_LINES)
+        let i = 1u64
+        while i <= 10u64 {
+            let lb = std.bytes.of_str("l${i}")
+            crash_journal_push_file(mut j, "${d}/journal.log", lb.view_of())?
+            if i == 1u64 {
+                let ex = std.sys.Fs.exists("${d}/journal.log")?
+                assert ex
+                let w1 = crash_journal_read_file("${d}/journal.log")?
+                assert w1.len() == 3u64
+            }
+            if i == 8u64 {
+                let w8 = crash_journal_read_file("${d}/journal.log")?
+                assert w8.len() == 3u64
+            }
+            i += 1u64
+        }
+        let w10 = crash_journal_read_file("${d}/journal.log")?
+        assert w10.len() == 27u64
+        crash_journal_flush_file(mut j, "${d}/journal.log")?
+        let wf = crash_journal_read_file("${d}/journal.log")?
+        assert wf.len() == 31u64
+    }
+}
+
+test "crash: reproduce compares the state fingerprint when both sides carry one" {
+    provide { std.sys.MemFs } {
+        let d = "cr9"
+        let jr = std.bytes.of_str("tick=9")
+        let rp = std.bytes.of_str("replay")
+        let rep = CrashReport {
+            game: "waves"
+            game_version: "2"
+            build: "test-build"
+            system: "test-os"
+            gpu: .None
+            error: "E9"
+            cause: "brutal_end"
+            step: 9u64
+            fingerprint: 77u64
+            journal: cr_vec(jr.view_of())
+            replay: cr_vec(rp.view_of())
+        }
+        let _slot = crash_report_write(d, rep)?
+        let r1 = crash_reproduce(d, cr_rerun_e9fp77)?
+        assert r1 == .SameErrorAtSameStep
+        let r2 = crash_reproduce(d, cr_rerun_e9fp78)?
+        assert r2 == .Diverged
+        let r3 = crash_reproduce(d, cr_rerun_e9)?
+        assert r3 == .SameErrorAtSameStep
     }
 }

@@ -205,30 +205,41 @@ never written.
 | `CrashJournal` | bounded journal of the last lines (64 lines, 200 bytes per line, 16 KiB total), UTF-8-safe truncation |
 | `crash_journal_new` | `fn (cap_lines: u64) -> CrashJournal` |
 | `crash_journal_push` | `fn (mut j: CrashJournal, line: [u8])` |
-| `crash_journal_push_file` | push + atomic rewrite of the journal file, `needs { std.sys.Fs }` |
+| `crash_journal_push_file` | push, then atomic rewrite of the journal file every `CRASH_JOURNAL_FLUSH_EVERY` (8) lines or on the first push, `needs { std.sys.Fs }` |
+| `crash_journal_flush_file` | write the pending journal lines to the file at once (atomic rename), `needs { std.sys.Fs }` |
 | `crash_journal_bytes` / `crash_journal_read_file` | journal bytes in memory / bounded read of the file |
 | `crash_session_begin` / `crash_session_end_clean` | mark the session running / clean in `dir` |
 | `crash_prior_brutal_end` | `fn (dir: str) -> bool`: journal present without the clean marker |
-| `CrashReport` | game, game_version, build, system, gpu, error, step, journal, replay |
+| `CrashReport` | game, game_version, build, system, gpu, error, cause, step, fingerprint, journal, replay |
 | `crash_report_write` | write the report into the next slot of a ring of at most `CRASH_MAX_REPORTS` (8) slots under `dir`; answers the slot |
-| `CrashFailure` / `CrashReproduce` | re-run outcome; `NoReport`, `UnreadableReport`, `SameErrorAtSameStep`, `Diverged` |
-| `crash_reproduce` | re-run the newest report stored replay through a callback and compare error name and step |
+| `CrashFailure` / `CrashReproduce` | re-run outcome; `NoReport`, `UnreadableReport`, `SameErrorAtSameStep`, `Diverged`; `CrashFailure` carries `error`, `step` and `fingerprint` |
+| `crash_reproduce` | re-run the newest report stored replay through a callback and compare error name, step and fingerprint; a zero fingerprint on either side skips the fingerprint check |
 
 Bounds: `CRASH_MAX_REPORTS` (8 slots), `CRASH_JOURNAL_MAX_LINES` (64 lines),
 `CRASH_JOURNAL_MAX_LINE_BYTES` (200 bytes per line), `CRASH_JOURNAL_MAX_BYTES`
 (16 KiB), `CRASH_REPLAY_MAX_BYTES` (1 MiB), `CRASH_REPORT_MAX_BYTES` (64 KiB).
-`CRASH_ENGINE_VERSION` is the engine version written into every report.
+`CRASH_JOURNAL_FLUSH_EVERY` (8 lines) bounds the grouped journal writes, so
+a brutal end loses at most the last 7 unflushed lines.
+`crash_engine_version()` answers the engine version written into every
+report: the SANG version and commit read from `engine-version.txt` or the
+`.git` directory, `sang@unknown` when neither exists.
+`CRASH_BLOOD_VERSION` is the Blood toolchain version, written into the
+report as `blood_version`.
 
 Each slot holds `report.txt` (human-readable: build, game and engine
-versions, system, GPU when known, typed error name, step, last journal
+versions, system, GPU when known, typed error name and cause, step, fingerprint, last journal
 lines) and `report.bin` (machine-readable twin read back by
-`crash_reproduce`). A journal or replay over its cap is truncated and
+`crash_reproduce`; format 2 appends the fingerprint). A journal or replay over its cap is truncated and
 the report flags it (`journal_truncated=1`, `replay_truncated=1`); nothing
 is truncated silently. No personal data is ever read: no environment
 variable, no user name, no home path, no host name, and the package has
 no network capability, so nothing is sent anywhere. The per-step cost is
 measured in the tests: 2 heap allocations and about 12 microseconds per
-journaled line on the in-memory filesystem. Real user: the `waves_cli` program (`waves_cli_main` in `examples/waves`)
+journaled line on the in-memory filesystem. On a real disk the waves_cli
+demo (20000 word run, temporary HOME) took 507.9 s with a durable write
+per push (about 25 ms per step) and 0.27 s with grouped atomic rewrites
+every CRASH_JOURNAL_FLUSH_EVERY pushes (about 14 microseconds per step);
+a brutal end between two flushes loses at most the last 7 unflushed lines. Real user: the `waves_cli` program (`waves_cli_main` in `examples/waves`)
 (command `C`, reports on typed errors and detected brutal ends).
 ## Game host — `game_host.blood`
 

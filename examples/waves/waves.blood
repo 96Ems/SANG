@@ -641,6 +641,7 @@ priv fn waves_main_plain(args: [str], crashdir: str) -> u8 needs { std.sys.Stdio
         i += 1u64
     }
     let (state, fingerprints) = waves_play(log)?
+    waves_journal_flush(crashdir, mut journal)
     waves_report(state, fingerprints)
 }
 
@@ -668,13 +669,15 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
             let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}
 ")) ?? ()
             let code = if r == .SameErrorAtSameStep { 0u8 } else { 2u8 }
+            waves_journal_flush(crashdir, mut journal)
             return code
         } else if a == "S" {
             sang.core.io.save_ensure_dir(l)?
             let payload = waves_save_payload(state, log)
             sang.core.io.save_write_checked(path, WAVES_GAME_ID, WAVES_GAME_VERSION, payload.view_of(), WAVES_GAME_VERSION, waves_migrate)?
             let tn = "${state.tick}"
-            waves_journal(crashdir, mut journal, "tick=${tn} cmd=S")
+            let fph = "${waves_hash(state)}"
+            waves_journal(crashdir, mut journal, "tick=${tn} cmd=S fp=${fph}")
         } else if a == "L" {
             let r = sang.core.io.save_read(path, WAVES_GAME_ID, WAVES_GAME_VERSION, waves_migrate)?
             let g = r.game
@@ -688,7 +691,8 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
             let _ = std.sys.Stdio.write_out(std.bytes.of_str("load=${tag}
 ")) ?? ()
             let tn = "${state.tick}"
-            waves_journal(crashdir, mut journal, "tick=${tn} cmd=L")
+            let fph = "${waves_hash(state)}"
+            waves_journal(crashdir, mut journal, "tick=${tn} cmd=L fp=${fph}")
         } else {
             let word = match a {
                 "F" => WAVES_WORD_FIRE,
@@ -704,7 +708,8 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
             let wn = "${word}"
             let wv = "${state.wave}"
             let hp = "${state.base_health}"
-            waves_journal(crashdir, mut journal, "tick=${tn} word=${wn} wave=${wv} hp=${hp}")
+            let fph = "${waves_hash(state)}"
+            waves_journal(crashdir, mut journal, "tick=${tn} word=${wn} wave=${wv} hp=${hp} fp=${fph}")
         }
         i += 1u64
     }
@@ -717,6 +722,8 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
             gpu: .None
             error: "IdError"
             step: state.tick
+            fingerprint: waves_hash(state)
+            cause: "IdError"
             journal: sang.proofs.crash_journal_bytes(journal)
             replay: sang.proofs.replay_encode(log)
         }
@@ -727,6 +734,7 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
             std.sys.IoError { .. } => false
         }
     }
+    waves_journal_flush(crashdir, mut journal)
     waves_report(state, fingerprints)
 }
 /// The build identifier of this game logic: sessions record it and replays
@@ -834,6 +842,19 @@ priv const WAVES_CRASH_JOURNAL_LINES: u64 = 32u64
 
 /// Append one line to the crash journal file when crashdir is set; a
 /// journal write failure never interrupts the game.
+/// Flushes the journal file now, ignoring failures.
+priv fn waves_journal_flush(crashdir: str, mut j: sang.proofs.CrashJournal) needs { std.sys.Fs } {
+    if crashdir == "" {
+        return
+    }
+    let _ = try {
+        sang.proofs.crash_journal_flush_file(mut j, "${crashdir}/journal.log")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 priv fn waves_journal(crashdir: str, mut j: sang.proofs.CrashJournal, line: str) needs { std.sys.Fs } {
     if crashdir == "" {
         return
@@ -908,8 +929,10 @@ priv fn waves_crash_report_from_journal(crashdir: str, error_name: str, system: 
     }
     let log = sang.proofs.replay_new(WAVES_SEED)
     let step = 0u64
+    let lastfp = 0u64
     let pfx_tick = std.bytes.of_str("tick=")
     let pfx_word = std.bytes.of_str("word=")
+    let pfx_fp = std.bytes.of_str("fp=")
     let n = raw.len()
     let i = 0u64
     while i < n {
@@ -930,17 +953,38 @@ priv fn waves_crash_report_from_journal(crashdir: str, error_name: str, system: 
             }
             j += 1u64
         }
+        let k = i
+        while k + 3u64 <= nl {
+            if waves_has_at(raw, k, nl, pfx_fp.view_of()) {
+                let (fv, _) = waves_dec(raw, k + 3u64, nl)
+                lastfp = fv
+                break
+            }
+            k += 1u64
+        }
         i = nl + 1u64
     }
     let replay = sang.proofs.replay_encode(log)
+    let outcome = waves_rerun(std.bytes.Bytes.from_vec(replay.clone()))
+    let oerror = error_name.clone()
+    let ostep = step
+    let ofp = lastfp
+    if outcome is .Some {
+        let f = outcome ?? sang.proofs.CrashFailure { error: "", step: 0u64, fingerprint: 0u64 }
+        oerror = f.error.clone()
+        ostep = f.step
+        ofp = f.fingerprint
+    }
     sang.proofs.crash_report_write(crashdir, sang.proofs.CrashReport {
         game: "waves"
         game_version: "2"
         build: "waves 0.1.0"
         system: system.clone()
         gpu: .None
-        error: error_name.clone()
-        step: step
+        error: oerror
+        cause: error_name.clone()
+        step: ostep
+        fingerprint: ofp
         journal: raw
         replay: replay
     })?
@@ -994,10 +1038,13 @@ priv fn waves_rerun(bytes: std.bytes.Bytes) -> Option<sang.proofs.CrashFailure> 
                 let cmd = waves_map(w)
                 st = waves_step(move st, move cmd)
                 if st.id_error is .Some {
-                    failure = .Some(sang.proofs.CrashFailure { error: "IdError", step: tick + 1u64 })
+                    failure = .Some(sang.proofs.CrashFailure { error: "IdError", step: tick + 1u64, fingerprint: waves_hash(st) })
                     break
                 }
                 tick += 1u64
+            }
+            if failure is .None {
+                failure = .Some(sang.proofs.CrashFailure { error: "clean", step: tick, fingerprint: waves_hash(st) })
             }
             failure
         }

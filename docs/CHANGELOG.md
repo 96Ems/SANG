@@ -7,6 +7,22 @@ not guarantee backward compatibility before 1.0.
 
 ### Added
 - `sang.proofs`: bounded local crash reports (`crash_report.blood`): a journal written along the way with a clean-end marker (brutal ends detected at the next launch), a ring of at most 8 bounded report slots holding build, game and engine versions, system, GPU when known, the typed error name and step, the last journal lines and the replay from the start, and `crash_reproduce`, which re-runs the stored replay and answers whether the same error happens at the same step. No personal data is read (no environment, no user, no host) and the package has no network capability; counts and sizes are bounded and truncations are flagged. Per-step cost measured: 2 heap allocations and about 12 microseconds per journaled line on the in-memory filesystem. Real user: the `waves_cli` program (journals every command, writes a report on any typed error raised to the root or on a detected brutal end, command `C` answers `status=crash_same` / `status=crash_diverged`). Refs #3 point 20.
+- `sang.proofs`: crash reports now separate the engine identity from the
+toolchain: `engine_version` is the SANG version and commit
+(`crash_engine_version()` reads `engine-version.txt` then walks `.git`,
+answering `sang@<commit>` or `sang@unknown`) and `blood_version` is the
+Blood toolchain version (`CRASH_BLOOD_VERSION`); reports also carry the
+state `fingerprint` and a `cause`, and `crash_reproduce` compares the
+fingerprint too (a zero on either side skips the check). The journal file
+is flushed in groups (`CRASH_JOURNAL_FLUSH_EVERY` = 8 pushes, plus the
+first push and `crash_journal_flush_file` on demand) instead of a durable
+write per push: measured on a real disk with the `waves_cli` demo (20000
+word run), 507.9 s before against 0.27 s after, and a brutal end loses at
+most the last 7 unflushed lines. Real user: `waves_cli` (journal lines
+carry `fp=`, a run killed with kill -9 is detected at the next launch and
+written to a report with journal and replay, and command `C` answers
+`status=crash_same` at the same step with the same fingerprint).
+Refs #3 point 20.
 ### Fixed
 - `sang.core.serialize`/`sang.core.io`: save files in the legacy envelope format 1 (32-byte header, no game id) written by earlier releases are read again instead of being refused with `SaveError.BadFormat`; the absent game id is signaled (`SaveData.game` / `SaveRead.game` = `.None`), a guarded write accepts a valid format 1 file, rewrites it as format 2 and keeps the old bytes in `<path>.bak`, and `save_migrate_chain` is verified against looping, repeated and stalled steps. Real user: `waves_cli` (prints `load=legacy` / `load=tagged`). Refs #3 point 20.
 
