@@ -36,8 +36,18 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   `RES_RELEASED`, `RES_ERR_NONE`, `RES_ERR_IO`, `RES_ERR_GLB`,
   `RES_ERR_DECODE`, `RES_ERR_GPU`, `RES_ERR_CANCELLED`, `RES_NO_CUR`; structs
   `ResourceRequest`, `PendingTexture`, `ResourceResult`, `SyncLoad`; functions
-  `resource_load_one(request)`, `resource_load_sync(path, id)` and
-  `res_assign_slots(move data)`. The async `ResourceRegistry` in `sang.core.resources` drives the same loader.
+  `resource_load_one(request)`, `resource_load_sync(path, id, base_level)` and
+  `res_assign_slots(move data)`. `ResourceRequest` and `ResourceResult` carry a
+  `generation` field: the registry stamps each emission, the worker echoes it,
+  and the accept path drops results of superseded emissions.
+  `ResourceRequest` also carries `base_level` (0 = full quality, the default):
+  the loader skips the first mip levels of every texture, bounded by each
+  chain, and the staged chain is the exact byte tail of the full one, so level 0
+  stays bit-identical. `PendingTexture` also keeps the source dimensions of
+  the full chain (`src_width`, `src_height`, `src_levels`, set before the
+  truncation, 0 when unknown): the residency quality policy projects the exact
+  chain size of every level from them (review B4). The async
+  `ResourceRegistry` in `sang.core.resources` drives the same loader.
 - `proc_batch.blood` holds the CPU triangle batcher moved from
   `procgen_surface.blood`: `ProcBucket`, `ProcBatch`, `proc_batch_new`,
   `proc_batch_material`, `proc_batch_quad`, `proc_frame_point`,

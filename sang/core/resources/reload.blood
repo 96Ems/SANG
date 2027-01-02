@@ -28,7 +28,6 @@ namespace sang.core.resources
 /// Slot answer of reload_watch when the resource id is unknown.
 pub const RELOAD_NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64
 priv const RL_SENTINEL: u64 = 0xFFFFFFFFFFFFFFFFu64
-priv const RL_CHUNK: u64 = 65536u64
 priv const RL_CADENCE_NS: u64 = 500000000u64
 
 /// One watched file: the resource id to draw (current), the reload in
@@ -51,56 +50,12 @@ pub struct ReloadSet {
     pub cadence_ns: u64
 }
 
-@overflow(wrap)
-priv fn rl_digest_u64(d: [u8; 32]) -> u64 {
-    let r = 0u64
-    let i = 0u64
-    while i < 8u64 {
-        r = r | (d[i].to_u64() << (i * 8u64))
-        i += 1u64
-    }
-    r
-}
-
 /// BLAKE3 of the entire file content (first 8 digest bytes, little endian),
 /// or .None when the file cannot be read right now (missing, mid-write).
-/// Full-content BLAKE3 fingerprint used by reload_tests (first 8 digest bytes).
+/// The streaming hash lives in fingerprint.blood, shared with the asset
+/// manifest of the sang CLI; the first 8 digest bytes are kept here.
 pub fn rl_fingerprint(path: str) -> Option<u64> needs { std.sys.Fs } {
-    let opened: Option<std.os.Fd> = try {
-        let fd = std.sys.Fs.open(path, .Read)?
-        .Some(fd)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let fd = match move opened {
-        .Some(f) => f,
-        .None => return .None,
-    }
-    let res: Option<u64> = try {
-        let len = std.sys.Fs.size(fd)?
-        let h = std.hash.Blake3.new()
-        let buf = std.bytes.Bytes.new()
-        let off = 0u64
-        while off < len {
-            let want = len - off
-            if want > RL_CHUNK {
-                want = RL_CHUNK
-            }
-            buf.clear()
-            let n = std.sys.Fs.read_at(fd, off, want, mut buf)?
-            if n == 0u64 {
-                break
-            }
-            h.update(buf.view_of())
-            off += n
-        }
-        let digest = h.finish()
-        .Some(rl_digest_u64(digest))
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    std.sys.Fs.close_quiet(move fd)
-    res
+    fingerprint_file_u64(path)
 }
 
 pub fn reload_set_new() -> ReloadSet {
@@ -172,41 +127,12 @@ pub fn reload_message(set: ReloadSet, slot: u64) -> str {
     set.watches[slot].message.clone()
 }
 
-/// Marks an entry released and drops its CPU payload (the GPU objects are
-/// freed separately by the caller).
-priv fn rl_release_entry(mut reg: ResourceRegistry, id: u64) {
-    let i = 0u64
-    while i < reg.entries.len() {
-        if reg.entries[i].id == id {
-            reg.entries[i].state = sang.render.RES_RELEASED
-            reg.entries[i].has_model = false
-            reg.entries[i].model = sang.render.GpuModelData { vertices: [], indices: [], materials: [], joint_count: 0u64, primitive_count: 0u64 }
-            reg.entries[i].palette = []
-            reg.entries[i].textures = []
-            reg.entries[i].tex_ids = []
-            reg.entries[i].bounds_joints = []
-            return
-        }
-        i += 1u64
-    }
-}
-
 /// Swaps a watch to its finished reload: frees the old GPU model and
 /// textures, releases the old entry, and points current at the new id.
 priv fn rl_swap(mut set: ReloadSet, mut reg: ResourceRegistry, slot: u64) needs { sang.core.render_api.GpuHost } {
     let old = set.watches[slot].current
     let new = set.watches[slot].pending
-    let old_model = resource_model_id(reg, old)
-    if old_model != 0u64 {
-        let _ = sang.render.gpu_free_model(old_model)
-    }
-    let old_tex = resource_tex_ids(reg, old)
-    let t = 0u64
-    while t < old_tex.len() {
-        let _ = sang.render.gpu_free_texture(old_tex[t])
-        t += 1u64
-    }
-    rl_release_entry(mut reg, old)
+    let _ = resource_release(mut reg, old)
     set.watches[slot].current = new
     set.watches[slot].pending = 0u64
     set.watches[slot].message = ""
@@ -214,8 +140,9 @@ priv fn rl_swap(mut set: ReloadSet, mut reg: ResourceRegistry, slot: u64) needs 
 
 /// Per frame, when hot reload is enabled: on cadence, scans ONE watched
 /// file (round-robin) and requests a reload through the same channel and
-/// single worker when its content hash changed; then drives the registry
-/// with the same send budget as resource_poll, and swaps (freeing the old
+/// single worker when its content hash changed, at the watched entry
+/// quality level; then drives the registry with the same send budget as
+/// resource_poll, and swaps (freeing the old
 /// GPU objects) or records the error when a reload finishes. Answers the
 /// bytes sent this frame, like resource_poll.
 pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>, budget_bytes: u64) -> u64 needs { std.sys.Fs, sang.core.render_api.GpuHost, std.sys.Clock } {
@@ -237,7 +164,13 @@ pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.
             if set.watches[idx].hash == RL_SENTINEL {
                 set.watches[idx].hash = h
             } else if h != set.watches[idx].hash {
-                let nid = resource_request(mut reg, req, set.watches[idx].path.clone())
+                // The reload keeps the quality level of the watched entry.
+                let ci = 0u64
+                while ci < reg.entries.len() && reg.entries[ci].id != set.watches[idx].current {
+                    ci += 1u64
+                }
+                let level = if ci < reg.entries.len() { reg.entries[ci].base_level } else { 0u64 }
+                let nid = resource_request_level(mut reg, req, set.watches[idx].path.clone(), level)
                 if nid != 0u64 {
                     set.watches[idx].pending = nid
                     set.watches[idx].hash = h
@@ -257,7 +190,7 @@ pub fn reload_poll(mut set: ReloadSet, mut reg: ResourceRegistry, req: std.sync.
                 let e = resource_error(reg, pend)
                 set.watches[s2].message = e.1
                 set.watches[s2].pending = 0u64
-                rl_release_entry(mut reg, pend)
+                let _ = resource_release(mut reg, pend)
             }
         }
         s2 += 1u64

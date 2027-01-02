@@ -73,4 +73,4 @@ let sent = reload_poll(mut set, mut reg, req, res, send_budget)
 - reload_current(set, slot) -> u64 — the resource id to draw (the old version until a swap).
 - reload_pending(set, slot) -> u64 — the reload in flight, 0 when none.
 - reload_message(set, slot) -> str — the last reload error message for the game to display ("" when none).
-- reload_poll(set, reg, req, res, budget_bytes) -> u64 — per-frame poll: bounded scan, request, drive, swap or record error; needs { std.sys.Fs, GpuHost, std.sys.Clock }; answers the bytes sent, like resource_poll.
+- reload_poll(set, reg, req, res, budget_bytes) -> u64 — per-frame poll: bounded scan, request, drive, swap or record error; needs { std.sys.Fs, GpuHost, std.sys.Clock }; answers the bytes sent, like resource_poll. The reload request keeps the quality `base_level` of the watched entry.
