@@ -115,6 +115,9 @@ module documents in this directory.
 - limb_ik (fn)
 - limb_solve (fn)
 - feet_solve (fn)
+- foot_lock_new (fn)
+- foot_lock_step (fn)
+- foot_lock_solve (fn)
 - hand_solve (fn)
 ## Camera — camera.blood
 

@@ -1,0 +1,215 @@
+namespace sang.anim.ik
+
+// ============================================================================
+// sang::foot_lock — phase-driven support-foot locking for rigged scenes.
+//
+// The support foot is GIVEN by the caller (the walk phase of the animation
+// graph), never guessed from heights. A locked foot keeps a fixed world plant:
+// the limb is solved toward it (the fade glides the target, bones stay
+// rigid), so the sole does not slide while the lock holds. The lock releases at toe-off (the support ends)
+// or when the plant stays out of reach even with the pelvis drop allowance,
+// and the return is a short fade (blend ramps at fade_rate). The pelvis is
+// lowered so the lowest plant stays reachable, at a limited speed.
+//
+// Pure CPU: same inputs give the same f32 bits. No clock, no randomness.
+// ============================================================================
+
+/// Per-foot lock state, kept by the caller across frames.
+@derive(Copy)
+pub struct FootLock {
+    pub locked: bool
+    pub pos: math.Vec3
+    pub blend: f32
+}
+
+/// Result of one foot_lock_step call.
+@derive(Copy)
+pub struct FootLockStep {
+    pub state: FootLock
+    pub target: math.Vec3
+    pub weight: f32
+    pub released: bool
+}
+
+/// Parameters of foot_lock_solve.
+@derive(Copy)
+pub struct FootLockParams {
+    pub fade_rate: f32
+    pub max_drop: f32
+    pub drop_rate: f32
+    pub reach_safe: f32
+    pub step_up: f32
+}
+
+/// Result of foot_lock_solve. Thread pelvis_drop back as prev_drop and states
+/// back as the next states.
+pub struct FootLockOutcome {
+    pub planted: u64
+    pub residual: f32
+    pub pelvis_drop: f32
+    pub released: u64
+    pub states: Vec<FootLock>
+}
+
+/// Default parameters: ~80 ms full fade, 25 cm drop bound, 3 m/s drop speed.
+pub fn foot_lock_params_default() -> FootLockParams {
+    FootLockParams { fade_rate: 12.0f32, max_drop: 0.25f32, drop_rate: 3.0f32, reach_safe: BODY_REACH_SAFE, step_up: 0.5f32 }
+}
+
+/// Initial state: unlocked, no blend, zero plant.
+pub fn foot_lock_new() -> FootLock {
+    FootLock { locked: false, pos: math.Vec3.ZERO, blend: 0.0f32 }
+}
+
+/// Advances one foot lock by dt seconds. Pure and deterministic.
+///
+/// - support and not locked: plants at the sole x,z projected on ground_y,
+///   unless the plant is already beyond max_reach (stays free);
+/// - locked and support: the plant holds (x,z fixed), its y follows ground_y
+///   sampled under the plant, so a rising ground carries the foot;
+/// - locked and (support ended or plant beyond max_reach): releases; the
+///   target stays at the plant while blend fades out (short fade return);
+/// - otherwise free: the weight fades to 0 and the pose is left untouched.
+///
+/// max_reach is the maximum root-to-plant distance, drop allowance included
+/// (the caller adds the pelvis drop bound to the limb reach). A zero, negative
+/// or non-finite dt, or a non-finite fade_rate, gives no ramp.
+pub fn foot_lock_step(state: FootLock, support: bool, sole_w: math.Vec3, ground_y: f32, root_w: math.Vec3, max_reach: f32, dt: f32, fade_rate: f32) -> FootLockStep {
+    let dt_s = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
+    let rate = if std.f32.is_finite(fade_rate) && fade_rate > 0.0f32 { fade_rate } else { 0.0f32 }
+    let k = std.f32.clamp(rate * dt_s, 0.0f32, 1.0f32)
+    if state.locked {
+        let d = state.pos.sub(root_w).length()
+        if !support || d > max_reach {
+            let blend = state.blend + (0.0f32 - state.blend) * k
+            let st = FootLock { locked: false, pos: state.pos, blend: blend }
+            return FootLockStep { state: st, target: state.pos, weight: blend, released: true }
+        }
+        let blend = state.blend + (1.0f32 - state.blend) * k
+        let target = math.Vec3.new(state.pos.x, ground_y, state.pos.z)
+        let st = FootLock { locked: true, pos: target, blend: blend }
+        return FootLockStep { state: st, target: target, weight: blend, released: false }
+    }
+    if support {
+        let pos = math.Vec3.new(sole_w.x, ground_y, sole_w.z)
+        if pos.sub(root_w).length() > max_reach {
+            let blend = state.blend + (0.0f32 - state.blend) * k
+            let st = FootLock { locked: false, pos: state.pos, blend: blend }
+            return FootLockStep { state: st, target: sole_w, weight: blend, released: false }
+        }
+        let blend = state.blend + (1.0f32 - state.blend) * k
+        let st = FootLock { locked: true, pos: pos, blend: blend }
+        return FootLockStep { state: st, target: pos, weight: blend, released: false }
+    }
+    let blend = state.blend + (0.0f32 - state.blend) * k
+    let st = FootLock { locked: false, pos: state.pos, blend: blend }
+    FootLockStep { state: st, target: sole_w, weight: blend, released: false }
+}
+
+/// Applies phase-driven foot locks to a pose.
+///
+/// support[i] is given by the caller (graph walk phase). Each state is stepped
+/// with foot_lock_step, the pelvis is lowered (bounded by params.max_drop,
+/// speed-limited by params.drop_rate) so the locked plants stay reachable,
+/// then each weighted limb is solved toward its plant with limb_solve_weighted.
+/// The pelvis must be an ancestor of the foot limbs and the pose is expected
+/// fresh each call (the drop is applied to the pose as given); thread
+/// pelvis_drop back as prev_drop for the speed limit. planted counts the
+/// fully engaged locks (blend >= 0.99) and residual is their worst sole
+/// height error; fade transients are deliberate motion, not float.
+pub fn foot_lock_solve(rig: BodyRig, mut scratch: BodyScratch, mut pose: sang.assets.gltf.GlbPose, world: sang.collision.CollisionWorld, feet: [FootContact], states: [FootLock], support: [bool], pelvis: u64, params: FootLockParams, prev_drop: f32, dt: f32) -> FootLockOutcome fails { BodyError } {
+    let n = rig.node_count
+    if pelvis >= n { fail .IndexOutOfRange { index: pelvis, len: n } }
+    if pose.node_world.len() != n {
+        fail .PoseSizeMismatch { pose_len: pose.node_world.len(), rig_len: n }
+    }
+    let count = feet.len()
+    if states.len() != count || support.len() != count {
+        fail .IndexOutOfRange { index: count, len: states.len() }
+    }
+    let dt_s = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
+    let reach_safe = if std.f32.is_finite(params.reach_safe) && params.reach_safe > 0.0f32 { params.reach_safe } else { BODY_REACH_SAFE }
+    let max_drop = if std.f32.is_finite(params.max_drop) && params.max_drop > 0.0f32 { params.max_drop } else { 0.0f32 }
+    let drop_rate = if std.f32.is_finite(params.drop_rate) && params.drop_rate > 0.0f32 { params.drop_rate } else { 0.0f32 }
+    let step_up = if std.f32.is_finite(params.step_up) { params.step_up } else { 0.5f32 }
+    let prev_raw = if std.f32.is_finite(prev_drop) { prev_drop } else { 0.0f32 }
+    let prev = std.f32.clamp(prev_raw, 0.0f32, max_drop)
+    // Pass 1: step every state, collect targets, weights and reach deficits.
+    let new_states: Vec<FootLock> = Vec.with_capacity<FootLock>(count)
+    let targets: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(count)
+    let weights: Vec<f32> = Vec.with_capacity<f32>(count)
+    let released = 0u64
+    let drop_target = 0.0f32
+    let i = 0u64
+    while i < count {
+        let foot = feet[i]
+        let w_end = pose.node_world[foot.limb.end]
+        let end_w = w_end.w_axis.truncate()
+        let sole_w = w_end.transform_point3(foot.sole_local)
+        let root_w = pose.node_world[foot.limb.upper].w_axis.truncate()
+        let (la, lb) = limb_lengths(rig, foot.limb)?
+        let sole_off = sole_w.sub(end_w).length()
+        let reach = (la + lb) * reach_safe + sole_off
+        let st0 = states[i]
+        let gx = if st0.locked { st0.pos.x } else { sole_w.x }
+        let gz = if st0.locked { st0.pos.z } else { sole_w.z }
+        let gy = sang.collision.ground_height_at(world, gx, gz, sole_w.y + step_up)
+        let step = foot_lock_step(st0, support[i], sole_w, gy, root_w, reach + max_drop, dt_s, params.fade_rate)
+        if step.released { released += 1u64 }
+        new_states.push(step.state)
+        targets.push(step.target)
+        weights.push(step.weight)
+        if step.weight > 0.0f32 {
+            let deficit = step.target.sub(root_w).length() - reach
+            if deficit > drop_target { drop_target = deficit }
+        }
+        i += 1u64
+    }
+    // Pelvis drop: bounded, speed-limited toward the target.
+    let bounded = if drop_target > max_drop { max_drop } else { drop_target }
+    let bounded = if bounded < 0.0f32 { 0.0f32 } else { bounded }
+    let max_step = drop_rate * dt_s
+    let drop = prev + std.f32.clamp(bounded - prev, -max_step, max_step)
+    if drop > 0.0f32 {
+        let w_pelvis = pose.node_world[pelvis]
+        let moved = math.Mat4.from_translation(math.Vec3.new(0.0f32, -drop, 0.0f32)).mul(w_pelvis)
+        body_set_node_world(rig, mut scratch, mut pose, pelvis, moved)?
+    }
+    // Pass 2: solve each weighted limb toward its plant. The solve is always
+    // full (bones stay rigid); the fade glides the TARGET from the current
+    // end position to the plant (limb_solve_weighted lerps positions and
+    // would stretch bones at intermediate weights).
+    let planted = 0u64
+    let residual = 0.0f32
+    let i = 0u64
+    while i < count {
+        let w = weights[i]
+        if w > 0.0f32 {
+            let foot = feet[i]
+            let w_end = pose.node_world[foot.limb.end]
+            let end_w = w_end.w_axis.truncate()
+            let off = w_end.transform_point3(foot.sole_local).sub(end_w)
+            let ankle_plant = targets[i].sub(off)
+            let ankle_target = end_w.lerp(ankle_plant, w)
+            // Never drive the sole below the ground under the plant: during
+            // the glide the clip pose may penetrate (stairs); the clamp keeps
+            // the sole on or above the surface until the lock is engaged.
+            let gy_t = sang.collision.ground_height_at(world, targets[i].x, targets[i].z, targets[i].y + step_up)
+            let sole_t = ankle_target.add(off)
+            if sole_t.y < gy_t {
+                ankle_target = math.Vec3.new(ankle_target.x, ankle_target.y + (gy_t - sole_t.y), ankle_target.z)
+            }
+            let _ = limb_solve(rig, mut scratch, mut pose, foot.limb, ankle_target, foot.pole, Option.None)?
+            let ns = new_states[i]
+            if ns.locked && ns.blend >= 0.99f32 {
+                planted += 1u64
+                let sole2 = pose.node_world[foot.limb.end].transform_point3(foot.sole_local)
+                let g2 = sang.collision.ground_height_at(world, sole2.x, sole2.z, sole2.y + step_up)
+                let err = (sole2.y - g2).abs()
+                if err > residual { residual = err }
+            }
+        }
+        i += 1u64
+    }
+    FootLockOutcome { planted: planted, residual: residual, pelvis_drop: drop, released: released, states: new_states }
+}

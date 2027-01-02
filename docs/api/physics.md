@@ -117,6 +117,12 @@ scratch buffers (pass with mut): no allocation per call.
 | limb_solve | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>) -> LimbSolution fails { BodyError } — writes the pose, updates descendants |
 | limb_solve_weighted | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>, weight: f32) -> LimbSolution fails { BodyError } — blended pose write: weight 0 leaves the pose strictly untouched, 1 delegates to limb_solve bit for bit, positions lerp and rotations slerp per node through the same subtree-delta path; non-finite weights clamp to 0 explicitly |
 | feet_solve | (rig, mut scratch, mut pose, world: CollisionWorld, feet: [FootContact], pelvis: u64, max_drop, step_up, aerial_height, smooth, prev_drop: f32) -> FeetSolution fails { BodyError } |
+| FootLock | struct Copy { locked: bool, pos: Vec3, blend: f32 } — per-foot plant state kept by the caller across frames |
+| FootLockParams | struct Copy { fade_rate, max_drop, drop_rate, reach_safe, step_up: f32 } |
+| foot_lock_new | () -> FootLock — unlocked, zero blend |
+| foot_lock_params_default | () -> FootLockParams — 12/s fade (~80 ms), 0.25 m drop bound, 3 m/s drop speed |
+| foot_lock_step | (state: FootLock, support: bool, sole_w, ground_y, root_w: Vec3, max_reach, dt, fade_rate: f32) -> FootLockStep — pure deterministic state step |
+| foot_lock_solve | (rig, mut scratch, mut pose, world, feet: [FootContact], states: [FootLock], support: [bool], pelvis: u64, params: FootLockParams, prev_drop, dt: f32) -> FootLockOutcome fails { BodyError } — steps the states, lowers the pelvis, solves the limbs |
 | hand_solve | (rig, mut scratch, mut pose, world, mut solids_scratch, limb, hand_local: Vec3, radius: f32, pole: Vec3) -> HandSolution fails { BodyError } |
 | body_set_node_world | (rig, mut scratch, mut pose, node: u64, new_world: Mat4) -> () fails { BodyError } — writes one node world transform and updates the whole subtree (used by corpse_apply) |
 
@@ -126,7 +132,20 @@ from prev_drop), and pitches the sole along the ground slope (bounded to
 BODY_MAX_SOLE_PITCH). The plant weight fades to 0 with the foot height
 above the ground (aerial_height): a foot in aerial phase is never glued.
 On flat ground with feet already planted and no drop, the pose is left
-strictly unchanged (bit for bit). hand_solve moves the limb target out
+strictly unchanged (bit for bit).
+
+foot_lock_step / foot_lock_solve lock the support foot GIVEN by the caller
+(the walk phase of sang.anim.graph, never guessed from heights): the foot
+plants at its sole position projected on the ground and keeps a fixed world
+plant, so the sole does not slide while the lock holds. The lock releases at
+toe-off or when the plant stays out of reach even with the pelvis drop
+allowance, and the return is a short fade that glides the solve target
+(bones stay rigid — limb_solve_weighted lerps positions and would stretch
+bones at intermediate weights). The solve never drives the sole below the
+ground under the plant. The pelvis is lowered so the lowest plant stays
+reachable, bounded by max_drop and speed-limited by drop_rate. planted and
+residual count only fully engaged locks (blend >= 0.99): fade transients are
+deliberate motion, not float. hand_solve moves the limb target out
 along the contact normal when the hand sphere penetrates a solid, and
 leaves a clear hand untouched. The IK is validated against the Python
 reference solver on 500 exported cases (max deviation 4e-7) and against
