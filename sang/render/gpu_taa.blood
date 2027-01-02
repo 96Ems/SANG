@@ -75,6 +75,15 @@ const TAA_W_COPY_GROUP0: u64 = 27u64
 const TAA_W_COPY_GROUP1: u64 = 28u64
 const TAA_W_RESOLVE_VERSION: u64 = 29u64
 const TAA_W_RESOLVE_SAMPLER: u64 = 30u64
+/// State of the option on the frame being rendered and the last rendered
+/// one (TAA_STATE_*), set by gpu_taa_begin_frame at each frame start.
+const TAA_W_STATE: u64 = 31u64
+
+/// TAA_W_STATE values: off, active on a supported frame, or requested but
+/// inactive on the forward path.
+const TAA_STATE_OFF: u32 = 0u32
+const TAA_STATE_ACTIVE: u32 = 1u32
+const TAA_STATE_FORWARD: u32 = 2u32
 
 /// TAA resolve history base weight: how much of the previous resolve output
 /// a pixel keeps before the luma and clip adjustments.
@@ -148,6 +157,9 @@ fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails {
         if w[TAA_W_MOTION_VIEW] != 0u32 { gpu_taa_release() }
         return
     }
+    // Requested but inactive path (forward): no targets are created; the ones
+    // of a previous supported frame stay allocated for its return.
+    if w[TAA_W_STATE] != TAA_STATE_ACTIVE { return }
     if w[TAA_W_MOTION_VIEW] != 0u32 && w[TAA_W_WIDTH] == g.width && w[TAA_W_HEIGHT] == g.height { return }
     let code = GPU_ERR_GPU_INIT
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
@@ -231,7 +243,7 @@ priv fn gpu_taa_prev_vp() -> math.Mat4 needs { sang.core.render_api.GpuHost } {
 /// (less-equal, no write). No-op while the option is off.
 fn GpuGraph.motion_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let w0 = gpu_taa_words()
-    if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_MOTION_VIEW] == 0u32 { return }
+    if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_STATE] != TAA_STATE_ACTIVE || w0[TAA_W_MOTION_VIEW] == 0u32 { return }
     let instances: u64 = 0u64
     for b in batches { instances += b.plain + b.opened }
     g.need_taa_motion(merged, batches.len() != 0u64, instances)?
@@ -337,7 +349,7 @@ fn GpuGraph.resolve_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost }
     let w0 = gpu_taa_words()
     // The stamps land on the no-op paths too, so the timing ticks stay
     // ordered and the two TAA intervals read zero while the option is off.
-    if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_MOTION_VIEW] == 0u32 {
+    if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_STATE] != TAA_STATE_ACTIVE || w0[TAA_W_MOTION_VIEW] == 0u32 {
         g.stamp(GPU_STAMP_TAA_RESOLVE)
         g.stamp(GPU_STAMP_TAA_COPY)
         return
@@ -380,11 +392,12 @@ fn GpuGraph.resolve_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost }
 }
 
 /// Stores the frame sorted instances and palettes as the next frame previous
-/// data. No-op while the option is off; an empty submission clears the
-/// per-instance data so no stale identifier can match later.
+/// data. No-op while the option is off or the frame path does not support
+/// TAA (forward); an empty submission clears the per-instance data so no
+/// stale identifier can match later.
 fn gpu_taa_store_curr_if_on(instances: [sang.core.render_api.GpuInstance], palettes: [math.Mat4]) needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
-    if w[TAA_W_ENABLED] == 0u32 { return }
+    if w[TAA_W_ENABLED] == 0u32 || w[TAA_W_STATE] != TAA_STATE_ACTIVE { return }
     if instances.len() == 0u64 {
         sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_CURR_MODELS)
         sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_CURR_FP)
@@ -432,9 +445,10 @@ priv fn gpu_taa_copy_u32(from: u32, to: u32) needs { sang.core.render_api.GpuHos
     let _ = sang.core.render_api.GpuHost.set_u32(to, 4, buf.view_of())
 }
 
-/// Frame uniform for rasterization. While the option is off the scene frame
-/// is returned unchanged and the image counter does not move, so frames stay
-/// byte-identical. While on, each rendered image advances the counter and
+/// Frame uniform for rasterization. While the option is off, or the frame
+/// path does not support TAA (forward), the scene frame is returned unchanged
+/// and the image counter does not move, so frames stay byte-identical. While
+/// on a supported path, each rendered image advances the counter and
 /// the sub-pixel jitter of that image (taa_jittered_vp) is applied to a COPY
 /// of the view-projection, returned for the upload as the rasterization VP.
 /// The UNJITTERED view-projection is stored in GPU_A_TAA_CURR_VP for the
@@ -445,7 +459,7 @@ priv fn gpu_taa_copy_u32(from: u32, to: u32) needs { sang.core.render_api.GpuHos
 /// unjittered matrix.
 fn gpu_taa_frame_uniform(frame: sang.core.render_api.GpuFrame, width: u32, height: u32) -> sang.core.render_api.GpuFrame needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
-    if w[TAA_W_ENABLED] == 0u32 { return frame }
+    if w[TAA_W_ENABLED] == 0u32 || w[TAA_W_STATE] != TAA_STATE_ACTIVE { return frame }
     let image = w[TAA_W_IMAGE].to_u64() + 1u64
     w[TAA_W_IMAGE] = image.to_u32()
     gpu_put_taa_words(w)
@@ -464,10 +478,10 @@ fn gpu_taa_frame_uniform(frame: sang.core.render_api.GpuFrame, width: u32, heigh
 /// End of a rendered frame: the current data becomes the previous data, the
 /// UNJITTERED view-projection is remembered (the motion vectors and the
 /// history live on the unjittered grid) and the history becomes valid.
-/// No-op while the option is off.
+/// No-op while the option is off or the frame path does not support TAA.
 fn gpu_taa_end_frame() needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
-    if w[TAA_W_ENABLED] == 0u32 { return }
+    if w[TAA_W_ENABLED] == 0u32 || w[TAA_W_STATE] != TAA_STATE_ACTIVE { return }
     gpu_taa_copy_vec4(GPU_A_TAA_CURR_MODELS, GPU_A_TAA_PREV_MODELS)
     gpu_taa_copy_u32(GPU_A_TAA_CURR_FP, GPU_A_TAA_PREV_FP)
     gpu_taa_copy_vec4(GPU_A_TAA_CURR_PAL, GPU_A_TAA_PREV_PAL)
@@ -480,12 +494,15 @@ fn gpu_taa_end_frame() needs { sang.core.render_api.GpuHost } {
 /// Turns the temporal anti-aliasing option on or off. Off by default: while
 /// off, no TAA GPU object exists and frames are byte-identical to a run
 /// without TAA. Enabling allocates the resources on the next rendered frame,
-/// disabling releases them at once.
+/// disabling releases them at once. The option runs only on the deferred HDR
+/// path; on the forward path it stays requested but inactive — gpu_taa_state
+/// says so and the image stays byte-identical to the option off.
 pub fn gpu_taa_set_enabled(on: bool) needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
     let flag: u32 = if on { 1u32 } else { 0u32 }
     if w[TAA_W_ENABLED] == flag { return }
     w[TAA_W_ENABLED] = flag
+    if !on { w[TAA_W_STATE] = TAA_STATE_OFF }
     gpu_put_taa_words(w)
     if !on { gpu_taa_release() }
 }
@@ -496,9 +513,55 @@ pub fn gpu_taa_enabled() -> bool needs { sang.core.render_api.GpuHost } {
     w[TAA_W_ENABLED] != 0u32
 }
 
+/// The state of the temporal anti-aliasing on the last rendered frame:
+/// .Off (the option is off: no TAA work at all), .Active (the option is on
+/// and the frame path supports it — deferred HDR: jitter, motion vectors and
+/// resolve all ran) or .ForwardPath (the option is on but the last frame
+/// took the forward path, which TAA does not support: no jitter, no motion
+/// pass, no resolve, no allocation; the image is byte-identical to the
+/// option off and the history was cut, so the next supported frame resumes
+/// like after gpu_taa_reset).
+@derive(Copy, Eq)
+pub enum TaaState {
+    Off
+    Active
+    ForwardPath
+}
+
+/// The TAA state of the last rendered frame (.Off until a frame ran).
+pub fn gpu_taa_state() -> TaaState needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_STATE] == TAA_STATE_ACTIVE { return .Active }
+    if w[TAA_W_STATE] == TAA_STATE_FORWARD { return .ForwardPath }
+    .Off
+}
+
+/// Marks the path of the frame being rendered. TAA runs only on the deferred
+/// HDR path, the one with a resolve pass. On the forward path the option
+/// stays requested but inactive: the state records it, the history is cut
+/// (the next supported frame resumes like after gpu_taa_reset) and no TAA
+/// work runs — no jitter, no motion pass, no resolve, no allocation.
+fn gpu_taa_begin_frame(hdr: bool) needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_ENABLED] == 0u32 {
+        w[TAA_W_STATE] = TAA_STATE_OFF
+        gpu_put_taa_words(w)
+        return
+    }
+    if hdr {
+        w[TAA_W_STATE] = TAA_STATE_ACTIVE
+        gpu_put_taa_words(w)
+        return
+    }
+    w[TAA_W_STATE] = TAA_STATE_FORWARD
+    gpu_put_taa_words(w)
+    gpu_taa_cut_history()
+}
+
 /// Forgets the TAA history: the next frame reprojects nothing (camera cut,
-/// restart). The option flag and the allocated resources are kept.
-pub fn gpu_taa_reset() needs { sang.core.render_api.GpuHost } {
+/// restart). The option flag, the image counter and the allocated resources
+/// are kept.
+priv fn gpu_taa_cut_history() needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
     w[TAA_W_VALID] = 0u32
     w[TAA_W_HISTORY] = 0u32
@@ -511,11 +574,18 @@ pub fn gpu_taa_reset() needs { sang.core.render_api.GpuHost } {
     sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_PAL)
 }
 
+/// Forgets the TAA history: the next frame reprojects nothing (camera cut,
+/// restart). The option flag and the allocated resources are kept.
+pub fn gpu_taa_reset() needs { sang.core.render_api.GpuHost } {
+    gpu_taa_cut_history()
+}
+
 /// Full reset for gpu_reset: option off, resources released, history forgotten.
 fn gpu_taa_reset_all() needs { sang.core.render_api.GpuHost } {
     gpu_taa_release()
     let w = gpu_taa_words()
     w[TAA_W_ENABLED] = 0u32
+    w[TAA_W_STATE] = TAA_STATE_OFF
     w[TAA_W_IMAGE] = 0u32
     w[TAA_W_HISTORY] = 0u32
     w[TAA_W_VALID] = 0u32
