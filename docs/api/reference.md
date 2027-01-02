@@ -954,6 +954,25 @@ armoured-door bake and HDR comparison.
 - push_sphere_out (fn)
 - sweep_sphere_world (fn)
 - raycast_world (fn)
+## Taa Math — taa_math.blood
+
+- TaaNeighborhood (struct)
+- taa_radical_inverse (fn)
+- taa_halton23 (fn)
+- taa_jitter_pixels (fn)
+- taa_jitter_ndc (fn)
+- taa_jitter_projection (fn)
+- taa_reproject_uv (fn)
+- taa_motion_uv (fn)
+- taa_rgb_to_ycocg (fn)
+- taa_ycocg_to_rgb (fn)
+- taa_clip_aabb (fn)
+- taa_clip_variance (fn)
+- taa_neighborhood_stats (fn)
+- taa_luma (fn)
+- taa_history_weight (fn)
+- taa_history_base_weight (fn)
+- taa_blend (fn)
 ## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)
