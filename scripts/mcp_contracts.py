@@ -45,7 +45,9 @@ SNAPSHOT = Path("docs/api/schemas/mcp-tools-v1.json")
 LEGACY = "2025-11-25"
 MODERN = "2026-07-28"
 SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
-EXPECTED_TOOLS = ["scene.read", "scene.check", "scene.propose", "scene.apply"]
+EXPECTED_TOOLS = ["scene.read", "scene.check", "scene.propose", "scene.apply",
+                 "game.run", "game.step", "game.observe", "game.assert", "game.replay",
+                 "game.list"]
 REQUEST_TIMEOUT = 60  # seconds per response; a hung server fails the run instead of stalling CI
 NO_ADAPTER = ("headless window refused", "GPU attach refused")
 RENDER_SIZE = (640, 360)
@@ -581,7 +583,7 @@ def run_contract(tools_json, tools_legacy, update):
         kinds.setdefault(name, set()).add("error" if "error" in data else "ok")
     for name in EXPECTED_TOOLS:
         check(kinds.get(name) == {"ok", "error"}, "%s: need both a success and an error sample" % name)
-    print("  %d real tool results validated strictly (success and error) for all 4 tools" % len(SAMPLES))
+    print("  %d real tool results validated strictly (success and error) for all %d tools" % (len(SAMPLES), len(EXPECTED_TOOLS)))
     run_negative_cases(by_name)
 
 
@@ -596,6 +598,9 @@ def run_negative_cases(by_name):
         ("error without kind", "scene.apply", {"schema_version": 1, "error": {"message": "m"}}, True, True),
         ("error with schema_version 2", "scene.apply", {"schema_version": 2, "error": {"kind": "k", "message": "m"}}, True, True),
         ("propose with written true", "scene.propose", {"schema_version": 1, "command": "scene.propose", "written": True}, True, True),
+        ("list result missing games", "game.list",
+         {"schema_version": 1, "command": "game.list", "sessions": [],
+          "bounds": {"max_sessions": 8, "session_ttl_ms": 600000}}, True, True),
     ]
     for label, tool, payload, lax_fails, strict_fails in cases:
         lax = bool(validate(payload, by_name[tool]))
@@ -742,6 +747,185 @@ def run_propose_preview(sang, sang_mcp, work, mode):
     return "ok"
 
 
+def run_game_session(mcp_exe, work):
+    """Real game.* session over stdio: start, play, observe a failure, export,
+    minimize and replay with the same fingerprint; real JSON transcript recorded."""
+    print("game tools: real stdio session (run, step, observe, assert, replay)")
+    client = McpClient(mcp_exe, work, REPO)
+    client.initialize_legacy()
+    transcript = []
+
+    def call(name, arguments):
+        env = client.call(name, arguments)
+        transcript.append({"tool": name, "arguments": arguments, "response": env})
+        return env
+
+    listing = tool_ok(call("game.list", {}), "game.list empty")
+    check([g["name"] for g in listing["games"]] == ["waves", "door-broken", "door-fixed"],
+          "game.list games: %s" % [g["name"] for g in listing["games"]])
+    check(listing["sessions"] == [], "game.list sessions not empty: %s" % listing["sessions"])
+    check(listing["bounds"]["max_sessions"] == 8, "game.list bounds: %s" % listing["bounds"])
+    for g in listing["games"]:
+        check(g["goal"] and g["statuses"] and g["event_kinds"] and g["objectives"]
+              and g["facts"] and g["end_reasons"] and g["inputs"],
+              "game.list legends missing for %s: %s" % (g["name"], json.dumps(g)[:300]))
+        check(all(i["description"] for i in g["inputs"]),
+              "game.list input descriptions missing for %s" % g["name"])
+    env = call("game.list", {"surprise": 1})
+    check("error" in env, "game.list extra argument not refused: %s" % json.dumps(env)[:200])
+    tool_err(call("game.list", {"game": "nope"}), "game.list unknown game", "unknown_game")
+    one = tool_ok(call("game.list", {"game": "door-fixed"}), "game.list one game")
+    check([g["name"] for g in one["games"]] == ["door-fixed"], "game.list filter: %s" % one["games"])
+
+    run = tool_ok(call("game.run", {"game": "waves"}), "game.run waves")
+    sid = run["session"]
+    check(run["status"] == "playing" and run["tick"] == 0, "game.run initial state: %s" % run)
+    check(run["game"] == "waves" and run["build"] == "waves-1", "game.run identity: %s" % run)
+    names = [i["name"] for i in run["inputs"]]
+    check(names == ["fire", "wait", "restart"], "game.run inputs: %s" % names)
+    check(all(i["description"] for i in run["inputs"]), "game.run input descriptions: %s" % run["inputs"])
+    tool_err(call("game.run", {"game": "nope"}), "game.run unknown game", "unknown_game")
+
+    step = tool_ok(call("game.step", {"session": sid, "inputs": ["wait"] * 20}), "game.step 20 waits")
+    check(step["status"] == "defeat" and step["terminal"] is True, "game.step defeat: %s" % step["status"])
+    check(step["tick"] == 15, "game.step tick: %s" % step["tick"])
+    check(step.get("end_reason") == "base_destroyed", "game.step end_reason: %s" % step.get("end_reason"))
+    check(bool(step.get("end_reason_text")), "game.step end_reason_text missing")
+    check(bool(step.get("status_description")), "game.step status_description missing")
+    check(all(o.get("name") for o in step["objectives"]), "game.step objective names: %s" % step["objectives"])
+    check(all(e.get("name") for e in step["events"]), "game.step event names: %s" % step["events"])
+    step_fp = step["fingerprint"]
+    tool_err(call("game.step", {"session": sid, "inputs": ["fly"]}), "game.step unknown input", "unknown_input")
+
+    obs = tool_ok(call("game.observe", {"session": sid}), "game.observe")
+    check(obs["events"] == [], "game.observe after step carried events: %s" % obs["events"])
+    check(obs["fingerprint"] == step_fp, "game.observe fingerprint changed")
+    tool_err(call("game.observe", {"session": "gs-9"}), "game.observe unknown session", "unknown_session")
+
+    held = tool_ok(call("game.assert", {"session": sid, "fact": "status", "op": "eq", "value": "defeat"}),
+                   "game.assert defeat")
+    check(held["ok"] is True and held["obtained"] == "defeat", "game.assert: %s" % held)
+    tool_err(call("game.assert", {"session": sid, "fact": "nope", "op": "eq", "value": "1"}),
+             "game.assert unknown fact", "unknown_fact")
+
+    rep = tool_ok(call("game.replay", {"session": sid, "minimize": True}), "game.replay minimize")
+    check(rep["chain_match"] is True, "game.replay chain_match: %s" % rep)
+    check(rep["replay_fingerprint"] == step_fp,
+          "game.replay fingerprint %s != step %s" % (rep["replay_fingerprint"], step_fp))
+    minimized = rep.get("minimized")
+    check(minimized is not None, "game.replay carried no minimized log")
+    check(minimized["reproduces"] is True and minimized["bit_exact"] is True,
+          "minimized log does not reproduce: %s" % minimized)
+    check(minimized["ticks"] <= 20, "minimized log not shorter: %s" % minimized["ticks"])
+    again = tool_ok(call("game.replay", {"session": sid, "replay_hex": rep["exported_hex"]}),
+                    "game.replay exported hex")
+    check(again["chain_match"] is True and again["replay_fingerprint"] == step_fp,
+          "replaying the exported hex diverged: %s" % again)
+    tool_err(call("game.replay", {"session": sid, "replay_hex": "zz"}), "game.replay bad hex", "bad_replay")
+
+    # Hostile inputs replayed on a fresh session at seed 20270102, with game.list.
+    run2 = tool_ok(call("game.run", {"game": "waves", "seed": 20270102}), "game.run seed 20270102")
+    sid2 = run2["session"]
+    check(run2["seed"] == 20270102, "game.run seed: %s" % run2["seed"])
+    tool_err(call("game.run", {"game": "nope", "seed": 20270102}), "game.run unknown game at seed", "unknown_game")
+    tool_err(call("game.run", {"game": "waves", "seed": 20270102, "build": "waves-0"}),
+             "game.run build mismatch at seed", "build_mismatch")
+    tool_err(call("game.step", {"session": sid2, "inputs": ["fly"]}), "game.step unknown input at seed", "unknown_input")
+    tool_err(call("game.step", {"session": sid2, "inputs": ["wait"] * 601}), "game.step past the bound", "tick_limit")
+    tool_err(call("game.step", {"session": "gs-9", "inputs": ["wait"]}), "game.step unknown session at seed", "unknown_session")
+    tool_err(call("game.observe", {"session": "gs-9"}), "game.observe unknown session at seed", "unknown_session")
+    tool_err(call("game.assert", {"session": sid2, "fact": "nope", "op": "eq", "value": "1"}),
+             "game.assert unknown fact at seed", "unknown_fact")
+    tool_err(call("game.assert", {"session": sid2, "fact": "tick", "op": "xx", "value": "1"}),
+             "game.assert bad operator at seed", "bad_condition")
+    tool_err(call("game.replay", {"session": sid2, "replay_hex": "zz"}), "game.replay bad hex at seed", "bad_replay")
+    listing2 = tool_ok(call("game.list", {}), "game.list with open sessions")
+    check(sorted(s["id"] for s in listing2["sessions"]) == sorted([sid, sid2]),
+          "game.list sessions: %s" % listing2["sessions"])
+    check(all(s["game"] == "waves" and "tick" in s and "status" in s for s in listing2["sessions"]),
+          "game.list session fields: %s" % listing2["sessions"])
+
+    client.close()
+    transcript_path = work / "game-transcript.json"
+    transcript_path.write_text(json.dumps(transcript, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("  game session ok: defeat at tick %d, fingerprint %d, minimized %d ticks, transcript %s" % (
+        step["tick"], step_fp, minimized["ticks"], transcript_path.name))
+
+
+def run_cli_game(sang_exe, work):
+    """The same game session through the sang CLI binary; real JSON transcript recorded."""
+    print("game tools: same session through the sang CLI")
+    directory = work / "cli-game"
+    transcript = []
+
+    def cli(*argv):
+        out = subprocess.run([str(sang_exe)] + list(argv), cwd=str(REPO), capture_output=True, text=True, env=_env())
+        try:
+            data = json.loads(out.stdout)
+        except ValueError:
+            data = None
+        transcript.append({"argv": list(argv), "exit": out.returncode, "stdout": data,
+                           "stderr": out.stderr.strip()[:200]})
+        return out.returncode, data
+
+    code, run = cli("game", "run", "waves", "--dir", str(directory), "--json")
+    check(code == 0 and run is not None and run["ok"] is True, "cli game run failed: %s %s" % (code, run))
+    sid = run["session"]
+    code, step = cli("game", "step", sid, *(["wait"] * 20), "--dir", str(directory), "--json")
+    check(code == 0 and step["status"] == "defeat" and step["tick"] == 15, "cli game step: %s %s" % (code, step))
+    fp = step["fingerprint"]
+    code, held = cli("game", "assert", sid, "status", "eq", "defeat", "--dir", str(directory), "--json")
+    check(code == 0 and held["holds"] is True, "cli game assert: %s %s" % (code, held))
+    code, miss = cli("game", "assert", sid, "status", "eq", "victory", "--dir", str(directory), "--json")
+    check(code == 4 and miss["holds"] is False, "cli game assert false should exit 4: %s %s" % (code, miss))
+    code, rep = cli("game", "replay", sid, "--minimize", "--dir", str(directory), "--json")
+    check(code == 0 and rep["chain_match"] is True and rep["replay_fingerprint"] == fp,
+          "cli game replay: %s %s" % (code, rep))
+    check(rep["minimized"]["reproduces"] is True and rep["minimized"]["bit_exact"] is True,
+          "cli minimized log: %s" % rep["minimized"])
+    code, again = cli("game", "replay", sid, "--hex", rep["exported_hex"], "--dir", str(directory), "--json")
+    check(code == 0 and again["chain_match"] is True and again["replay_fingerprint"] == fp,
+          "cli replay exported hex: %s %s" % (code, again))
+    code, err = cli("game", "observe", "gs-9", "--dir", str(directory), "--json")
+    check(code == 3 and err["error"]["kind"] == "unknown_session", "cli unknown session: %s %s" % (code, err))
+
+    code, listing = cli("game", "list", "--dir", str(directory), "--json")
+    check(code == 0 and listing["ok"] is True, "cli game list failed: %s %s" % (code, listing))
+    code, one = cli("game", "list", "door-fixed", "--dir", str(directory), "--json")
+    check(code == 0 and [g["name"] for g in one["games"]] == ["door-fixed"],
+          "cli game list filter: %s %s" % (code, one))
+    code, badlist = cli("game", "list", "nope", "--dir", str(directory), "--json")
+    check(code == 3 and badlist["error"]["kind"] == "unknown_game",
+          "cli game list unknown game: %s %s" % (code, badlist))
+    check([g["name"] for g in listing["games"]] == ["waves", "door-broken", "door-fixed"],
+          "cli game list games: %s" % [g["name"] for g in listing["games"]])
+    check([s["id"] for s in listing["sessions"]] == [sid], "cli game list sessions: %s" % listing["sessions"])
+    check(listing["bounds"]["max_sessions"] == 8, "cli game list bounds: %s" % listing["bounds"])
+
+    # The enriched response fields through the real binary.
+    check(step.get("end_reason") == "base_destroyed" and bool(step.get("status_description")),
+          "cli step end fields: %s" % json.dumps(step)[:300])
+    check(all(o.get("name") for o in step["objectives"]), "cli step objective names: %s" % step["objectives"])
+    check(all(e.get("name") for e in step["events"]), "cli step event names: %s" % step["events"])
+    check(all(i.get("description") for i in run["inputs"]), "cli run input descriptions missing")
+
+    # door-broken stalled at its word bound ends with the host tick_limit end.
+    code, runb = cli("game", "run", "door-broken", "--dir", str(directory), "--json")
+    check(code == 0 and runb["ok"] is True, "cli door-broken run failed: %s %s" % (code, runb))
+    sidb = runb["session"]
+    code, stepb = cli("game", "step", sidb, *(["east"] * 200), "--dir", str(directory), "--json")
+    check(code == 0 and stepb["status"] == "tick_limit" and stepb["terminal"] is True
+          and stepb.get("end_reason") == "tick_limit",
+          "cli door-broken bound end: %s %s" % (code, json.dumps(stepb)[:300]))
+    check(stepb["objectives"][0]["status"] == "pending", "cli door-broken objective: %s" % stepb["objectives"])
+    code, stepx = cli("game", "step", sidb, "east", "--dir", str(directory), "--json")
+    check(code == 2 and stepx["error"]["kind"] == "tick_limit",
+          "cli past bound refused: %s %s" % (code, stepx))
+    path = work / "cli-game-transcript.json"
+    path.write_text(json.dumps(transcript, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("  cli game session ok: defeat at tick %d, fingerprint %d, transcript %s" % (step["tick"], fp, path.name))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--sang", required=True, help="built sang CLI (sang_cli.main)")
@@ -767,6 +951,8 @@ def main():
     tools_legacy, preview = run_first_run(sang_exe, mcp_exe, export_dir, first_instance_id(street),
                                           work, args.render)
     tools_json = run_modern_probe(mcp_exe, export_dir)
+    run_game_session(mcp_exe, work)
+    run_cli_game(sang_exe, work)
     propose_preview = run_propose_preview(sang_exe, mcp_exe, work, args.render)
     corpus = run_broken_corpus(mcp_exe, work)
     run_confinement_control(mcp_exe, corpus)

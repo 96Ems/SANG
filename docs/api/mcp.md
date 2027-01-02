@@ -93,7 +93,8 @@ remaining alive.
 ## Tools
 
 The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
-`scene.apply`.
+`scene.apply`, `game.run`, `game.step`, `game.observe`, `game.assert`,
+`game.replay`.
 
 | Tool | Reads | Writes | Purpose |
 |---|---|---|---|
@@ -126,6 +127,50 @@ failures use `isError: true` and:
 
 Malformed JSON-RPC, unknown methods and unknown tools use protocol errors.
 Input schema violations use `-32602`; malformed JSON uses `-32700`.
+
+### Game tools (windowless)
+
+Six tools drive a registered game through the shared game host
+(`docs/api/game-proofs.md`): `game.list` publishes every registered game
+with its description data (goal, input descriptions, status legend, event
+kind legend, objective legend, fact legend, end reasons) and its bounds
+(build, default seed, max_ticks), plus the open sessions (id, game, tick,
+status) and the host session bounds; `game.run` starts a bounded session
+(game, optional seed and build) and returns its id, the named inputs with
+their descriptions and the initial observation; `game.step` appends named
+inputs (one replay word per tick, bounded by `max_ticks`); `game.observe`
+returns tick, seed, build, status, fingerprint, structured facts, objectives
+and the events since the last call; `game.assert` evaluates a predicate
+(`eq ne lt le gt ge`) with a typed result (expected, obtained, tick); and
+`game.replay` exports the log as hex, replays it, compares the fingerprint
+chain (first divergence) and optionally minimizes it so it still reproduces
+the assert predicate or the final status. Sessions live in the server state,
+bounded in count (8) and duration (10 minutes) and pruned on every load.
+Refusals carry `kind`, `message`, `remedy`, `target` and `next_action`.
+
+The run/step/observe responses name what the numbers mean, as additions only
+(no existing field is removed or renamed): every event and objective carries
+its legend `name` next to its number, the status carries
+`status_description`, and a finished run carries `end_reason` (stable code)
+and `end_reason_text` (phrase) from the spec legends. A session stalled at
+its `max_ticks` word bound ends with the host-reserved status `tick_limit`
+instead of refusing every further step. Registered games come from the single
+registry table in the `game_catalog` package (`examples/game_catalog`); a
+game registers by implementing `GameSpec` in its own package and adding one
+line there, never one line per facade, and there is no per-game case in the
+dispatch. The same host drives the CLI `sang game ...` verbs, which persist
+sessions as JSON files under `--dir` (default `.sang-game`) and re-derive
+the run from the stored log on every load; both facades share the JSON
+writers in sang/proofs/game_host.blood. These tools need no GPU and no window.
+
+| Tool | Reads | Writes | Purpose |
+|---|---|---|---|
+| `game.list` | server state | never (prunes expired sessions) | Registered games with descriptions and bounds, open sessions, host bounds; optional `game` argument lists one game, unknown names refused with unknown_game |
+| `game.run` | server state | session store | Start a bounded session, return id, described inputs and initial observation |
+| `game.step` | session | session store | Append named inputs, return the new observation with named events |
+| `game.observe` | session | event cursor | Tick, seed, build, status + description, fingerprint, facts, named objectives, named events, end reason when finished |
+| `game.assert` | session | never | Typed predicate result: ok, expected, obtained, tick |
+| `game.replay` | session | never | Export hex, verify the chain (first divergence), optional minimized replay |
 
 ### Render preview (opt-in)
 

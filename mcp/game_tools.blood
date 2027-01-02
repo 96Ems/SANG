@@ -1,0 +1,354 @@
+namespace sang_mcp
+
+// Game tools: thin MCP facade over the shared game host (sang.proofs
+// game_host.blood). Sessions live in the server state; every tool looks the
+// game spec up by name, so a game registers by implementing GameSpec in its
+// own package, not by a special case here. See docs/api/mcp.md.
+
+/// The registered game names, for remedies. The single registry table
+/// lives in the game_catalog package both facades depend on.
+fn mcp_game_names() -> str {
+    game_catalog.game_catalog_names()
+}
+
+/// The spec of a registered game, or .None.
+fn mcp_game_spec(name: str) -> Option<sang.proofs.GameSpec> {
+    game_catalog.game_catalog_spec(name)
+}
+
+/// The MCP error carrying a game host refusal, with kind, message, remedy,
+/// target and next action.
+fn mcp_game_fail(info: sang.proofs.GameErrorInfo) -> McpError {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_u64("schema_version", MCP_TOOL_SCHEMA_VERSION)
+    writer.key("error")
+    writer.begin_object()
+    writer.field_str("kind", info.kind)
+    writer.field_str("message", info.message)
+    writer.field_str("remedy", info.remedy)
+    writer.field_str("target", info.target)
+    writer.field_str("next_action", info.next_action)
+    writer.end_object()
+    writer.end_object()
+    McpError.GameTool { structured_json: writer.finish() }
+}
+
+/// Maps a game host refusal to the MCP error shape.
+fn mcp_game_map(e: sang.proofs.GameHostError) -> McpError {
+    mcp_game_fail(sang.proofs.game_error_info(e.clone()))
+}
+
+/// Unwraps a host call result, mapping its refusal to the MCP error shape.
+fn mcp_game_unwrap<T>(move r: Result<T, sang.proofs.GameHostError>) -> T fails { McpError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail mcp_game_map(e),
+    }
+}
+
+/// The wall clock in milliseconds.
+fn mcp_game_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Loads a live session: refuses unknown and expired ids, prunes the store,
+/// and takes the session out so the tool can mutate it and put it back.
+fn mcp_game_load(move server: McpServer, id: str) -> (McpServer, sang.proofs.GameSession, sang.proofs.GameSpec) needs { std.sys.Clock } fails { McpError } {
+    let now_ms = mcp_game_now_ms()
+    let idx = sang.proofs.game_session_find(server.game_sessions.view_of(), id)
+    let i = match idx {
+        .Some(v) => v,
+        .None => fail mcp_game_fail(sang.proofs.game_error_info(.UnknownSession { id: id.clone() })),
+    }
+    let s = server.game_sessions[i].clone()
+    if now_ms > s.last_ms && now_ms - s.last_ms >= sang.proofs.GAME_SESSION_TTL_MS {
+        fail mcp_game_fail(sang.proofs.game_error_info(.SessionExpired { id: id.clone() }))
+    }
+    let spec = match mcp_game_spec(s.game) {
+        .Some(sp) => sp,
+        .None => fail mcp_game_fail(sang.proofs.game_error_info(.UnknownGame { name: s.game.clone(), valid: mcp_game_names() })),
+    }
+    let (kept, _freed) = sang.proofs.game_sessions_prune(server.game_sessions, now_ms, sang.proofs.GAME_MAX_SESSIONS, sang.proofs.GAME_SESSION_TTL_MS)
+    server.game_sessions = kept
+    let (rest, found) = sang.proofs.game_session_take(move server.game_sessions, id)
+    server.game_sessions = rest
+    let session = match found {
+        .Some(v) => v,
+        .None => fail mcp_game_fail(sang.proofs.game_error_info(.UnknownSession { id: id.clone() })),
+    }
+    (server, session, spec)
+}
+
+/// Writes the identity fields shared by the session tool results.
+fn mcp_game_write_identity(mut writer: std.json.Writer, command: str, id: str, spec: sang.proofs.GameSpec, seed: u64) {
+    writer.field_u64("schema_version", MCP_TOOL_SCHEMA_VERSION)
+    writer.field_str("command", command)
+    writer.field_str("session", id)
+    writer.field_str("game", spec.name)
+    writer.field_str("build", spec.build)
+    writer.field_u64("seed", seed)
+}
+
+/// A string or integer argument as a string.
+fn mcp_game_value_string(v: std.json.Value) -> str fails { McpError } {
+    let s = v.as_str()
+    match s {
+        .Some(x) => return x.clone(),
+        .None => (),
+    }
+    let n = v.as_i64()
+    match n {
+        .Some(x) => return std.text.show(x),
+        .None => (),
+    }
+    fail mcp_invalid("value must be a string or an integer")
+}
+
+fn mcp_game_run(move server: McpServer, arguments: std.json.Value) -> (McpServer, McpToolOutcome) needs { std.sys.Clock } fails { McpError } {
+    mcp_arguments(arguments, ["game", "seed", "build"])?
+    let name = mcp_required_string(arguments, "game")?
+    let spec = match mcp_game_spec(name) {
+        .Some(s) => s,
+        .None => fail mcp_game_fail(sang.proofs.game_error_info(.UnknownGame { name: name.clone(), valid: mcp_game_names() })),
+    }
+    let seed = spec.default_seed
+    if mcp_has_field(arguments, "seed") {
+        let v = mcp_required(arguments, "seed")?
+        let n = v.as_i64()
+        match n {
+            .Some(x) => {
+                if x < 0i64 {
+                    fail mcp_invalid("seed must be a non-negative integer")
+                }
+                seed = x.to_u64()
+            },
+            .None => fail mcp_invalid("seed must be an integer"),
+        }
+    }
+    if mcp_has_field(arguments, "build") {
+        let b = mcp_required_string(arguments, "build")?
+        if b != spec.build {
+            fail mcp_game_fail(sang.proofs.game_error_info(.BuildMismatch { game: spec.name.clone(), session_build: b, spec_build: spec.build.clone() }))
+        }
+    }
+    let now_ms = mcp_game_now_ms()
+    let (kept, _freed) = sang.proofs.game_sessions_prune(server.game_sessions, now_ms, sang.proofs.GAME_MAX_SESSIONS, sang.proofs.GAME_SESSION_TTL_MS)
+    server.game_sessions = kept
+    if server.game_sessions.len() >= sang.proofs.GAME_MAX_SESSIONS {
+        fail mcp_game_fail(sang.proofs.game_error_info(.SessionLimit { max: sang.proofs.GAME_MAX_SESSIONS }))
+    }
+    server.game_counter += 1u64
+    let id: str = "gs-"
+    id.push(std.text.show(server.game_counter))
+    let session = sang.proofs.game_session_new(spec, id.clone(), seed, now_ms)
+    let (s2, obs) = mcp_game_unwrap(move (try { Result.Ok { value: sang.proofs.game_session_observe(move session, spec)? } } catch { e => Result.Err { error: e } }))?
+    server.game_sessions.push(s2)
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    mcp_game_write_identity(mut writer, "game.run", id, spec, seed)
+    writer.field_u64("max_ticks", spec.max_ticks)
+    writer.key("inputs")
+    writer.begin_array()
+    for inp in spec.inputs {
+        writer.begin_object()
+        writer.field_str("name", inp.name)
+        writer.field_u64("word", inp.word.to_u64())
+        writer.field_bool("idle", inp.idle)
+        writer.field_str("description", inp.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    sang.proofs.game_write_observe_json(mut writer, spec, obs)
+    writer.end_object()
+    (server, McpToolOutcome { structured_json: writer.finish() })
+}
+
+fn mcp_game_step(move server: McpServer, arguments: std.json.Value) -> (McpServer, McpToolOutcome) needs { std.sys.Clock } fails { McpError } {
+    mcp_arguments(arguments, ["session", "inputs"])?
+    let id = mcp_required_string(arguments, "session")?
+    let inputs_v = mcp_required(arguments, "inputs")?
+    let names: Vec<str> = []
+    match move inputs_v {
+        std.json.Value.List { items } => {
+            let k = 0u64
+            while k < items.len() {
+                let nm = items[k].as_str()
+                match nm {
+                    .Some(x) => names.push(x.clone()),
+                    .None => fail mcp_invalid("game.step inputs must be an array of strings"),
+                }
+                k += 1u64
+            }
+        },
+        _ => fail mcp_invalid("game.step inputs must be an array of strings"),
+    }
+    let (server2, session, spec) = mcp_game_load(move server, id)?
+    let seed = session.seed
+    let now_ms = mcp_game_now_ms()
+    let s2 = mcp_game_unwrap(move (try { Result.Ok { value: sang.proofs.game_session_step(move session, spec, names.view_of(), now_ms)? } } catch { e => Result.Err { error: e } }))?
+    let (s3, obs) = mcp_game_unwrap(move (try { Result.Ok { value: sang.proofs.game_session_observe(move s2, spec)? } } catch { e => Result.Err { error: e } }))?
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    mcp_game_write_identity(mut writer, "game.step", id, spec, seed)
+    sang.proofs.game_write_observe_json(mut writer, spec, obs)
+    writer.end_object()
+    server2.game_sessions = sang.proofs.game_session_put(move server2.game_sessions, s3)
+    (server2, McpToolOutcome { structured_json: writer.finish() })
+}
+
+fn mcp_game_observe(move server: McpServer, arguments: std.json.Value) -> (McpServer, McpToolOutcome) needs { std.sys.Clock } fails { McpError } {
+    mcp_arguments(arguments, ["session"])?
+    let id = mcp_required_string(arguments, "session")?
+    let (server2, session, spec) = mcp_game_load(move server, id)?
+    let seed = session.seed
+    let (s2, obs) = mcp_game_unwrap(move (try { Result.Ok { value: sang.proofs.game_session_observe(move session, spec)? } } catch { e => Result.Err { error: e } }))?
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    mcp_game_write_identity(mut writer, "game.observe", id, spec, seed)
+    sang.proofs.game_write_observe_json(mut writer, spec, obs)
+    writer.end_object()
+    server2.game_sessions = sang.proofs.game_session_put(move server2.game_sessions, s2)
+    (server2, McpToolOutcome { structured_json: writer.finish() })
+}
+
+fn mcp_game_assert(move server: McpServer, arguments: std.json.Value) -> (McpServer, McpToolOutcome) needs { std.sys.Clock } fails { McpError } {
+    mcp_arguments(arguments, ["session", "fact", "op", "value"])?
+    let id = mcp_required_string(arguments, "session")?
+    let fact = mcp_required_string(arguments, "fact")?
+    let op = mcp_required_string(arguments, "op")?
+    let value = mcp_game_value_string(mcp_required(arguments, "value")?)?
+    let (server2, session, spec) = mcp_game_load(move server, id)?
+    let cond = sang.proofs.GameCondition { fact: fact, op: op, value: value }
+    let r = mcp_game_unwrap(move (try { Result.Ok { value: sang.proofs.game_session_assert(session, spec, cond)? } } catch { e => Result.Err { error: e } }))?
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_u64("schema_version", MCP_TOOL_SCHEMA_VERSION)
+    writer.field_str("command", "game.assert")
+    writer.field_str("session", id)
+    writer.field_bool("ok", r.ok)
+    writer.field_str("fact", r.fact)
+    writer.field_str("op", r.op)
+    writer.field_str("expected", r.expected)
+    writer.field_str("obtained", r.obtained)
+    writer.field_u64("tick", r.tick)
+    writer.end_object()
+    server2.game_sessions = sang.proofs.game_session_put(move server2.game_sessions, session)
+    (server2, McpToolOutcome { structured_json: writer.finish() })
+}
+
+fn mcp_game_replay(move server: McpServer, arguments: std.json.Value) -> (McpServer, McpToolOutcome) needs { std.sys.Clock } fails { McpError } {
+    mcp_arguments(arguments, ["session", "replay_hex", "minimize", "assert"])?
+    let id = mcp_required_string(arguments, "session")?
+    let hex: str = ""
+    if mcp_has_field(arguments, "replay_hex") {
+        hex = mcp_required_string(arguments, "replay_hex")?
+    }
+    let minimize = false
+    if mcp_has_field(arguments, "minimize") {
+        minimize = mcp_bool(mcp_required(arguments, "minimize")?, "minimize")?
+    }
+    let cond: Option<sang.proofs.GameCondition> = .None
+    if mcp_has_field(arguments, "assert") {
+        let a = mcp_object(mcp_required(arguments, "assert")?, "assert")?
+        let f = mcp_required_string(a, "fact")?
+        let o = mcp_required_string(a, "op")?
+        let v = mcp_game_value_string(mcp_required(a, "value")?)?
+        cond = .Some(sang.proofs.GameCondition { fact: f, op: o, value: v })
+    }
+    let (server2, session, spec) = mcp_game_load(move server, id)?
+    let r = mcp_game_unwrap(move (try { Result.Ok { value: sang.proofs.game_session_replay(session, spec, hex, minimize, cond)? } } catch { e => Result.Err { error: e } }))?
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_u64("schema_version", MCP_TOOL_SCHEMA_VERSION)
+    writer.field_str("command", "game.replay")
+    writer.field_str("session", id)
+    writer.field_str("exported_hex", r.exported_hex)
+    writer.field_u64("exported_bytes", r.exported_bytes)
+    writer.field_u64("replay_fingerprint", r.replay_fingerprint)
+    writer.field_bool("chain_match", r.chain_match)
+    if r.first_divergence is .Some(t) {
+        writer.field_u64("first_divergence", t)
+    }
+    if r.minimized is .Some(m) {
+        writer.key("minimized")
+        writer.begin_object()
+        writer.field_str("hex", m.hex)
+        writer.field_u64("ticks", m.ticks)
+        writer.key("inputs")
+        writer.begin_array()
+        for n in m.inputs {
+            writer.begin_object()
+            writer.field_str("name", n)
+            writer.end_object()
+        }
+        writer.end_array()
+        writer.field_u64("fingerprint", m.fingerprint)
+        writer.field_str("status", m.status)
+        writer.field_bool("reproduces", m.reproduces)
+        writer.field_bool("bit_exact", m.bit_exact)
+        if m.first_divergence is .Some(t2) {
+            writer.field_u64("first_divergence", t2)
+        }
+        writer.end_object()
+    }
+    writer.end_object()
+    server2.game_sessions = sang.proofs.game_session_put(move server2.game_sessions, session)
+    (server2, McpToolOutcome { structured_json: writer.finish() })
+}
+
+/// game.list: every registered game with its descriptions and bounds, plus
+/// the open sessions and the host session bounds. Optional game argument
+/// lists only that game; an unknown name is refused with unknown_game.
+fn mcp_game_list(move server: McpServer, arguments: std.json.Value) -> (McpServer, McpToolOutcome) needs { std.sys.Clock } fails { McpError } {
+    mcp_arguments(arguments, ["game"])?
+    let only: str = ""
+    if mcp_has_field(arguments, "game") {
+        only = mcp_required_string(arguments, "game")?
+    }
+    let now_ms = mcp_game_now_ms()
+    let (kept, _freed) = sang.proofs.game_sessions_prune(server.game_sessions, now_ms, sang.proofs.GAME_MAX_SESSIONS, sang.proofs.GAME_SESSION_TTL_MS)
+    server.game_sessions = kept
+    let all = game_catalog.game_catalog_specs()
+    let specs: Vec<sang.proofs.GameSpec> = []
+    if only.is_empty() {
+        specs = all
+    } else {
+        for spec in all {
+            if spec.name == only {
+                specs.push(spec.clone())
+            }
+        }
+        if specs.len() == 0u64 {
+            fail mcp_game_fail(sang.proofs.game_error_info(.UnknownGame { name: only, valid: mcp_game_names() }))
+        }
+    }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_u64("schema_version", MCP_TOOL_SCHEMA_VERSION)
+    writer.field_str("command", "game.list")
+    writer.key("games")
+    writer.begin_array()
+    for spec in specs {
+        sang.proofs.game_write_spec_json(mut writer, spec)
+    }
+    writer.end_array()
+    writer.key("sessions")
+    writer.begin_array()
+    for s in server.game_sessions {
+        writer.begin_object()
+        writer.field_str("id", s.id)
+        writer.field_str("game", s.game)
+        writer.field_u64("tick", s.run.tick)
+        writer.field_str("status", s.run.status)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("bounds")
+    writer.begin_object()
+    writer.field_u64("max_sessions", sang.proofs.GAME_MAX_SESSIONS)
+    writer.field_u64("session_ttl_ms", sang.proofs.GAME_SESSION_TTL_MS)
+    writer.end_object()
+    writer.end_object()
+    (server, McpToolOutcome { structured_json: writer.finish() })
+}

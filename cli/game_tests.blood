@@ -1,0 +1,275 @@
+namespace sang_cli
+
+// Tests of the game commands (cli/game_commands.blood): sessions persist as
+// one JSON file per session under the --dir directory, the run is re-derived
+// from the stored log on every load, and hostile inputs are refused with
+// typed errors carrying code, kind, message, remedy, target and next action.
+
+fn cli_game_test_waits(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        out.push("wait")
+        i += 1u64
+    }
+    out
+}
+
+fn cli_game_test_easts(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        out.push("east")
+        i += 1u64
+    }
+    out
+}
+
+test "cli: game commands play, observe, assert and replay a waves session" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-cli-game", { base =>
+            let dir = std.path.join(base, "sessions")
+            std.sys.Fs.make_dir_all(dir)?
+            let now = 1000u64
+            let run = game_run_core(dir, "waves", .None, "", now)?
+            assert run.id == "gs-1"
+            assert run.game == "waves"
+            assert run.build == "waves-1"
+            assert run.seed == 20270101u64
+            assert run.obs.status == "playing"
+            assert run.obs.tick == 0u64
+            assert run.inputs[0u64].description != ""
+            let names = cli_game_test_waits(20u64)
+            let step = game_step_core(dir, "gs-1", names.view_of(), now)?
+            assert step.obs.status == "defeat"
+            assert step.obs.tick == 15u64
+            assert step.obs.events.len() > 0u64
+            let obs = game_observe_core(dir, "gs-1", now)?
+            assert obs.obs.events.len() == 0u64
+            let a = game_assert_core(dir, "gs-1", sang.proofs.GameCondition { fact: "status", op: "eq", value: "defeat" }, now)?
+            assert a.ok
+            assert a.tick == 15u64
+            let rep = game_replay_core(dir, "gs-1", "", true, .None, now)?
+            assert rep.chain_match
+            assert rep.first_divergence is .None
+            assert rep.exported_hex.len() > 0u64
+            match rep.minimized {
+                .Some(m) => {
+                    assert m.reproduces
+                    assert m.bit_exact
+                    assert m.status == "defeat"
+                    assert m.ticks <= 20u64
+                },
+                .None => assert false,
+            }
+            let rep2 = game_replay_core(dir, "gs-1", rep.exported_hex, false, .None, now)?
+            assert rep2.chain_match
+        })?
+    }
+}
+
+test "cli: game commands drive the door levels, a very different game" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-cli-game-door", { base =>
+            let dir = std.path.join(base, "sessions")
+            std.sys.Fs.make_dir_all(dir)?
+            let now = 1000u64
+            let run = game_run_core(dir, "door-fixed", .None, "", now)?
+            assert run.id == "gs-1"
+            assert run.build == "door-1"
+            assert run.obs.status == "running"
+            let names: Vec<str> = []
+            names.push("south")
+            names.push("east")
+            names.push("act")
+            names.push("north")
+            let e = cli_game_test_easts(5u64)
+            for w in e { names.push(w.clone()) }
+            let step = game_step_core(dir, "gs-1", names.view_of(), now)?
+            assert step.obs.status == "reached"
+            let a = game_assert_core(dir, "gs-1", sang.proofs.GameCondition { fact: "status", op: "eq", value: "reached" }, now)?
+            assert a.ok
+            let run2 = game_run_core(dir, "door-broken", .None, "", now)?
+            assert run2.id == "gs-2"
+            let easts = cli_game_test_easts(4u64)
+            let step2 = game_step_core(dir, "gs-2", easts.view_of(), now)?
+            assert step2.obs.status == "blocked"
+        })?
+    }
+}
+
+test "cli: expired sessions free their slot and expiry uses last activity" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-cli-game-expiry", { base =>
+            let dir = std.path.join(base, "sessions")
+            std.sys.Fs.make_dir_all(dir)?
+            let t0 = 1_000u64
+            let i = 1u64
+            while i <= 8u64 {
+                let r = game_run_core(dir, "waves", .None, "", t0)?
+                assert r.id.len() > 0u64
+                i += 1u64
+            }
+            match game_run_core(dir, "waves", .None, "", t0) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "session_limit",
+            }
+            // Step gs-1 at t1: this updates its last_ms to t1.
+            let t1 = t0 + 300_000u64
+            let wait_names: Vec<str> = []
+            wait_names.push("wait")
+            let stepped = game_step_core(dir, "gs-1", wait_names.view_of(), t1)?
+            assert stepped.obs.tick == 1u64
+            // At t2 = t0 + TTL + 1, sessions gs-2..gs-8 have last_ms = t0 and are expired.
+            // gs-1 has last_ms = t1, so t2 - t1 = TTL/2 + 1 < TTL: still alive.
+            let t2 = t0 + sang.proofs.GAME_SESSION_TTL_MS + 1u64
+            let obs = game_observe_core(dir, "gs-1", t2)?
+            assert obs.obs.tick == 1u64
+            match game_observe_core(dir, "gs-2", t2) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "session_expired",
+            }
+            // A new run at t2 reuses an expired slot.
+            let r = game_run_core(dir, "waves", .None, "", t2)?
+            assert r.id == "gs-2"
+        })?
+    }
+}
+
+test "cli: game commands refuse hostile inputs and enforce the session bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-cli-game-refusals", { base =>
+            let dir = std.path.join(base, "a")
+            std.sys.Fs.make_dir_all(dir)?
+            let now = 1000u64
+            assert cli_game_valid_id("gs-1")
+            assert cli_game_valid_id("gs-12")
+            assert !cli_game_valid_id("../etc")
+            assert !cli_game_valid_id("gs-1/../x")
+            assert !cli_game_valid_id("gs-")
+            assert !cli_game_valid_id("")
+            match game_run_core(dir, "nope", .None, "", now) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind == "unknown_game"
+                    assert e.code == 3u8
+                    assert e.remedy.len() > 0u64
+                    assert e.next_action.len() > 0u64
+                },
+            }
+            match game_run_core(dir, "waves", .None, "waves-0", now) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "build_mismatch",
+            }
+            let run = game_run_core(dir, "waves", .None, "", now)?
+            assert run.id == "gs-1"
+            match game_observe_core(dir, "gs-9", now) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind == "unknown_session"
+                    assert e.code == 3u8
+                },
+            }
+            let bad: Vec<str> = []
+            bad.push("fly")
+            match game_step_core(dir, "gs-1", bad.view_of(), now) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "unknown_input",
+            }
+            match game_assert_core(dir, "gs-1", sang.proofs.GameCondition { fact: "nope", op: "eq", value: "1" }, now) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "unknown_fact",
+            }
+            match game_assert_core(dir, "gs-1", sang.proofs.GameCondition { fact: "status", op: "xx", value: "1" }, now) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "bad_condition",
+            }
+            let corrupt = std.path.join(dir, "gs-7.json")
+            std.sys.Fs.write(corrupt, std.bytes.of_str("not json at all"))?
+            match game_observe_core(dir, "gs-7", now) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "corrupt_session",
+            }
+            match game_observe_core(dir, "gs-1", now + sang.proofs.GAME_SESSION_TTL_MS + 1u64) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind == "session_expired"
+                    assert e.code == 5u8
+                },
+            }
+            let dirb = std.path.join(base, "b")
+            std.sys.Fs.make_dir_all(dirb)?
+            let i = 1u64
+            while i <= 8u64 {
+                let r = game_run_core(dirb, "waves", .None, "", now)?
+                assert r.id.len() > 0u64
+                i += 1u64
+            }
+            match game_run_core(dirb, "waves", .None, "", now) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind == "session_limit"
+                    assert e.code == 5u8
+                },
+            }
+        })?
+    }
+}
+
+test "cli: game list shows the registered games and the open sessions" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-cli-game-list", { base =>
+            let dir = std.path.join(base, "sessions")
+            std.sys.Fs.make_dir_all(dir)?
+            let now = 1000u64
+            let empty = game_list_core(dir, now)?
+            assert empty.specs.len() == 3u64
+            assert empty.sessions.len() == 0u64
+            let i = 0u64
+            while i < empty.specs.len() {
+                assert empty.specs[i].goal != ""
+                assert empty.specs[i].statuses.len() > 0u64
+                assert empty.specs[i].event_kinds.len() > 0u64
+                assert empty.specs[i].objective_infos.len() > 0u64
+                assert empty.specs[i].fact_infos.len() > 0u64
+                assert empty.specs[i].end_reasons.len() > 0u64
+                assert empty.specs[i].inputs[0u64].description != ""
+                i += 1u64
+            }
+            let run = game_run_core(dir, "waves", .None, "", now)?
+            let listed = game_list_core(dir, now)?
+            assert listed.sessions.len() == 1u64
+            assert listed.sessions[0u64].id == run.id
+            assert listed.sessions[0u64].game == "waves"
+            assert listed.sessions[0u64].status == "playing"
+            assert listed.sessions[0u64].tick == 0u64
+        })?
+    }
+}
+
+test "cli: a door-broken session stalled at the word bound ends with tick_limit" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("sang-cli-game-ticklimit", { base =>
+            let dir = std.path.join(base, "sessions")
+            std.sys.Fs.make_dir_all(dir)?
+            let now = 1000u64
+            let run = game_run_core(dir, "door-broken", .None, "", now)?
+            // 200 east words: the closed door refuses every push, the game
+            // never ends, and the host ends the session at the word bound
+            // with the reserved tick_limit status instead of leaving it
+            // blocked forever.
+            let easts = cli_game_test_easts(200u64)
+            let step = game_step_core(dir, run.id, easts.view_of(), now)?
+            assert step.obs.words == 200u64
+            assert step.obs.status == "tick_limit"
+            assert step.obs.terminal
+            // One more word is refused with the typed tick_limit error.
+            let one: Vec<str> = []
+            one.push("east")
+            match game_step_core(dir, run.id, one.view_of(), now) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == "tick_limit",
+            }
+        })?
+    }
+}
