@@ -1042,6 +1042,36 @@ path unchanged): the GGX alpha is widened in quadrature with
 `atan(radius / distance)`, removing single-pixel white burns on smooth wet
 ground. See `docs/api/gpu-hdr.md`.
 
+## Point 16 reference scene and one-pixel stability
+
+`sang/host_tests/gpu_p16_reference_tests.blood` adds two deterministic
+headless GPU proofs; it does not change a runtime path. The scene builds its
+own geometry and textures: an uploaded R2 road with a staged RGBA base-color
+chain and a real linear metallicRoughness PNG, a 32x16 smooth UV sphere with
+metallic 1 and roughness 0.15, red road paint, a cyan emissive card, and
+separate MASK/OPAQUE foliage models sharing one alpha checker texture. The
+small world uses environment detail scale 8 so several procedural puddles are
+visible; DETAIL itself stays off. IBL, WET and MODEL_WET are on. SSAO, FXAA
+and dither are off for the stability measurement.
+
+The reference test asserts byte-identical repeated frames and byte identity
+after a MODEL_WET off/on toggle. Its numeric controls measure: road roughness
+239.00 -> 202.38 and albedo 69.74 -> 68.40; metal mask 255 over 4568 pixels,
+roughness 107.98 and albedo gap exactly 0; paint RGB 149.6/74.7/70.1; neon RGB
+99.9/150.6/156.3; foliage MASK/OPAQUE gap 8.69 with 1347 versus 2590 green
+pixels. It writes `out/p16-reference-*.png` for real image inspection.
+
+The stability test moves the orthographic camera by exactly
+`2 * half_height / height` along `ground_base.right`, then compares frame B
+at `x - 1` against frame A only on the metal mask. With neighbor normals,
+4568 pixels compare with repeat gap 0, mean absolute RGB residue 0.04013 byte
+and maximum 2. Replacing both `nvar_from_neighbors` calls in
+`gpu_wgsl_lighting.blood` by `length(dpdx(n)) + length(dpdy(n))` makes the
+same test fail at `gpu_p16_reference_tests.blood:482`: mean 1.41783 and
+maximum 128. The asserted limits are mean <= 0.25 and max <= 16 bytes; the
+mean is the primary regression gate and the max allowance covers shared-GPU
+rasterization noise. Captures are `out/p16-stability-*.png`.
+
 ## Showing the last frame again — `gpu_hold_frame`
 
 For a paused world behind a window (inventory, editor, menu): the scene does not

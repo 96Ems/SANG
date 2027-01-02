@@ -1,0 +1,731 @@
+namespace sang.host_tests
+
+// Point 16 reference scene and one-pixel stability proof. All geometry and
+// textures are deterministic and built here: no external asset is needed.
+// The uploaded R2 model carries a real base-color/MR road, a smooth metal
+// sphere (roughness 0.15), paint and neon. Separate MASK/OPAQUE foliage
+// models provide a numeric cutout control.
+
+priv const P16_W: u64 = 640u64
+priv const P16_H: u64 = 360u64
+
+priv struct P16Scene {
+    main: u64
+    foliage_mask: u64
+    foliage_opaque: u64
+    road_base: u64
+    road_mr: u64
+    foliage_tex: u64
+    lights: Vec<sang.core.render_api.GpuLight>
+    cam: sang.render.OrthoCamera
+}
+
+priv fn p16_vertex(position: math.Vec3, normal: math.Vec3, uv: math.Vec2, material: u32) -> sang.core.render_api.GpuSkinVertex {
+    sang.core.render_api.GpuSkinVertex {
+        position: position,
+        pad0: 0.0f32,
+        normal: normal,
+        pad1: 0.0f32,
+        uv: uv,
+        pad2: math.Vec2.ZERO,
+        joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        mat_pad: sang.core.render_api.GpuU32x4 { x: material, y: 0u32, z: 0u32, w: 0u32 },
+    }
+}
+
+/// Adds a quad with UVs (0,0)..(uv_max,uv_max), choosing the winding that
+/// agrees with the supplied geometric normal.
+priv fn p16_quad(mut verts: Vec<sang.core.render_api.GpuSkinVertex>, mut indices: Vec<u32>, material: u32, p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, normal: math.Vec3, uv_max: f32) {
+    let base = verts.len().to_u32()
+    verts.push(p16_vertex(p0, normal, math.Vec2.new(0.0f32, 0.0f32), material))
+    verts.push(p16_vertex(p1, normal, math.Vec2.new(uv_max, 0.0f32), material))
+    verts.push(p16_vertex(p2, normal, math.Vec2.new(uv_max, uv_max), material))
+    verts.push(p16_vertex(p3, normal, math.Vec2.new(0.0f32, uv_max), material))
+    let cross = p1.sub(p0).cross(p2.sub(p0))
+    if cross.dot(normal) >= 0.0f32 {
+        indices.push(base)
+        indices.push(base + 1u32)
+        indices.push(base + 2u32)
+        indices.push(base)
+        indices.push(base + 2u32)
+        indices.push(base + 3u32)
+    } else {
+        indices.push(base)
+        indices.push(base + 2u32)
+        indices.push(base + 1u32)
+        indices.push(base)
+        indices.push(base + 3u32)
+        indices.push(base + 2u32)
+    }
+}
+
+priv fn p16_triangle(mut indices: Vec<u32>, verts: [sang.core.render_api.GpuSkinVertex], a: u32, b: u32, c: u32) {
+    let pa = verts[a].position
+    let pb = verts[b].position
+    let pc = verts[c].position
+    let cross = pb.sub(pa).cross(pc.sub(pa))
+    let expected = verts[a].normal.add(verts[b].normal).add(verts[c].normal)
+    if cross.dot(expected) >= 0.0f32 {
+        indices.push(a)
+        indices.push(b)
+        indices.push(c)
+    } else {
+        indices.push(a)
+        indices.push(c)
+        indices.push(b)
+    }
+}
+
+/// Smooth UV sphere with one outward normal per vertex. The triangle helper
+/// fixes winding from the actual positions, including at the poles.
+priv fn p16_sphere(mut verts: Vec<sang.core.render_api.GpuSkinVertex>, mut indices: Vec<u32>, material: u32, center: math.Vec3, radius: f32, segments: u64, rings: u64) {
+    let base = verts.len()
+    let y = 0u64
+    while y <= rings {
+        let v = y.to_f32() / rings.to_f32()
+        let phi = v * std.f32.PI
+        let ny = std.f32.cos(phi)
+        let r = std.f32.sin(phi)
+        let x = 0u64
+        while x <= segments {
+            let u = x.to_f32() / segments.to_f32()
+            let theta = u * 2.0f32 * std.f32.PI
+            let n = math.Vec3.new(r * std.f32.cos(theta), ny, r * std.f32.sin(theta)).normalize_or_zero()
+            verts.push(p16_vertex(center.add(n.scale(radius)), n, math.Vec2.new(u, v), material))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let yy = 0u64
+    while yy < rings {
+        let xx = 0u64
+        while xx < segments {
+            let a = (base + yy * (segments + 1u64) + xx).to_u32()
+            let b = (base + (yy + 1u64) * (segments + 1u64) + xx).to_u32()
+            let c = a + 1u32
+            let d = b + 1u32
+            p16_triangle(mut indices, verts.view_of(), a, b, d)
+            p16_triangle(mut indices, verts.view_of(), a, d, c)
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+}
+
+priv fn p16_model_material(color: math.Vec3, emissive: math.Vec3, metallic: f32, roughness: f32, flags: u32) -> sang.core.render_api.GpuModelMaterial {
+    sang.core.render_api.GpuModelMaterial {
+        base_color: math.Vec4.new(color.x, color.y, color.z, 1.0f32),
+        emissive: math.Vec4.new(emissive.x, emissive.y, emissive.z, 1.0f32),
+        metallic: metallic,
+        roughness: roughness,
+        flags: flags,
+        pad: 0u32,
+    }
+}
+
+priv fn p16_main_data() -> sang.render.GpuModelData {
+    let verts: Vec<sang.core.render_api.GpuSkinVertex> = []
+    let indices: Vec<u32> = []
+    let up = math.Vec3.Y
+    // Wet roadway, material 0. Its base-color and MR maps are bound below.
+    p16_quad(mut verts, mut indices, 0u32,
+        math.Vec3.new(-8.0f32, 0.0f32, -8.0f32),
+        math.Vec3.new(8.0f32, 0.0f32, -8.0f32),
+        math.Vec3.new(8.0f32, 0.0f32, 8.0f32),
+        math.Vec3.new(-8.0f32, 0.0f32, 8.0f32), up, 4.0f32)
+    // Smooth curved metal, material 1.
+    p16_sphere(mut verts, mut indices, 1u32, math.Vec3.new(0.0f32, 0.85f32, 0.0f32), 0.85f32, 32u64, 16u64)
+    // Red road paint, material 2.
+    p16_quad(mut verts, mut indices, 2u32,
+        math.Vec3.new(-2.6f32, 0.025f32, 1.1f32),
+        math.Vec3.new(-1.1f32, 0.025f32, 1.1f32),
+        math.Vec3.new(-1.1f32, 0.025f32, 1.45f32),
+        math.Vec3.new(-2.6f32, 0.025f32, 1.45f32), up, 1.0f32)
+    // Cyan neon card, material 3, visible from both sides.
+    p16_quad(mut verts, mut indices, 3u32,
+        math.Vec3.new(-2.2f32, 0.35f32, -1.4f32),
+        math.Vec3.new(-1.8f32, 0.35f32, -1.4f32),
+        math.Vec3.new(-1.8f32, 2.1f32, -1.4f32),
+        math.Vec3.new(-2.2f32, 2.1f32, -1.4f32), math.Vec3.Z, 1.0f32)
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [
+        p16_model_material(math.Vec3.splat(1.0f32), math.Vec3.ZERO, 1.0f32, 1.0f32, 0u32),
+        p16_model_material(math.Vec3.new(0.82f32, 0.86f32, 0.92f32), math.Vec3.ZERO, 1.0f32, 0.15f32, 0u32),
+        p16_model_material(math.Vec3.new(0.75f32, 0.08f32, 0.06f32), math.Vec3.ZERO, 0.0f32, 0.38f32, 0u32),
+        p16_model_material(math.Vec3.new(0.02f32, 0.08f32, 0.10f32), math.Vec3.new(0.15f32, 0.85f32, 1.0f32), 0.0f32, 0.3f32, sang.render.GPU_MAT_DOUBLE_SIDED),
+    ]
+    sang.render.GpuModelData {
+        vertices: verts,
+        indices: indices,
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 4u64,
+        mat_gltf_textures: [1u64, 0u64, 0u64, 0u64],
+        mat_gltf_metallic_roughness_textures: [2u64, 0u64, 0u64, 0u64],
+    }
+}
+
+priv fn p16_foliage_data(mask: bool) -> sang.render.GpuModelData {
+    let verts: Vec<sang.core.render_api.GpuSkinVertex> = []
+    let indices: Vec<u32> = []
+    p16_quad(mut verts, mut indices, 0u32,
+        math.Vec3.new(1.3f32, 0.25f32, 0.9f32),
+        math.Vec3.new(2.8f32, 0.25f32, 0.9f32),
+        math.Vec3.new(2.8f32, 1.75f32, 0.9f32),
+        math.Vec3.new(1.3f32, 1.75f32, 0.9f32), math.Vec3.Z, 1.0f32)
+    let material = sang.assets.gltf.GlbMaterial {
+        name: if mask { "foliage-mask" } else { "foliage-opaque" },
+        base_color: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.8f32,
+        double_sided: true,
+        alpha_mode: if mask { .Mask } else { .Opaque },
+        alpha_cutoff: 0.5f32,
+    }
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [sang.render.gpu_model_material_from_glb(material)]
+    sang.render.GpuModelData {
+        vertices: verts,
+        indices: indices,
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 1u64,
+        mat_gltf_textures: [1u64],
+    }
+}
+
+/// Uploads a complete RGBA color chain through the same staged path as the
+/// resource loader. Alpha is preserved for the foliage cutout.
+priv fn p16_staged_texture(width: u64, height: u64, move pixels: Vec<u8>) -> u64 needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let image = sang.assets.textures.GpuTexImage {
+        width: width,
+        height: height,
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        rgba: pixels,
+    }
+    let chain = sang.assets.textures.tex_packed_chain(move image)
+    let a = sang.core.render_api.GpuHost.array_new()
+    assert a != 0u32
+    assert sang.core.render_api.GpuHost.set_u8(a, 1u64, chain.view_of()) != 0u64
+    sang.render.gpu_texture_register_staged(sang.render.GpuStagedTexture {
+        width: width,
+        height: height,
+        levels: sang.assets.textures.gpu_tex_mip_levels(width, height),
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        sampler: sang.assets.gltf.glb_sampler_default(),
+        a_pixels: a,
+        normal: 0u32,
+    })
+}
+
+priv fn p16_road_texture() -> u64 needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let pixels: Vec<u8> = []
+    let y = 0u64
+    while y < 8u64 {
+        let x = 0u64
+        while x < 8u64 {
+            let v = 62u8 + ((x * 13u64 + y * 7u64) % 5u64).to_u8() * 3u8
+            pixels.push(v)
+            pixels.push(v + 2u8)
+            pixels.push(v + 4u8)
+            pixels.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    p16_staged_texture(8u64, 8u64, move pixels)
+}
+
+priv fn p16_foliage_texture() -> u64 needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let pixels: Vec<u8> = []
+    let y = 0u64
+    while y < 8u64 {
+        let x = 0u64
+        while x < 8u64 {
+            pixels.push(55u8)
+            pixels.push(190u8)
+            pixels.push(75u8)
+            pixels.push(if (x + y) % 2u64 == 0u64 { 255u8 } else { 0u8 })
+            x += 1u64
+        }
+        y += 1u64
+    }
+    p16_staged_texture(8u64, 8u64, move pixels)
+}
+
+priv fn p16_mr_png() -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    let y = 0u64
+    while y < 8u64 {
+        let x = 0u64
+        while x < 8u64 {
+            pixels.push(255u8)
+            pixels.push(220u8)
+            pixels.push(0u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    sang.assets.textures.encode_png_rgb(8u64, 8u64, pixels.view_of())
+}
+
+priv fn p16_setup() -> P16Scene needs { sang.core.render_api.GpuHost, std.test.Asserts } fails { sang.assets.gltf.GlbError } {
+    let road_base = p16_road_texture()
+    assert road_base != 0u64
+    let road_mr_bytes = p16_mr_png()
+    let road_mr = sang.render.gpu_upload_data_texture(road_mr_bytes.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG, sang.assets.gltf.glb_sampler_default())
+    assert road_mr != 0u64
+    let foliage_tex = p16_foliage_texture()
+    assert foliage_tex != 0u64
+    sang.render.gpu_set_textures_enabled(true)
+    let main_data = p16_main_data()
+    let main = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move main_data, [road_base, road_mr])?)
+    assert main != 0u64
+    let mask_data = p16_foliage_data(true)
+    let foliage_mask = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move mask_data, [foliage_tex])?)
+    assert foliage_mask != 0u64
+    let opaque_data = p16_foliage_data(false)
+    let foliage_opaque = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move opaque_data, [foliage_tex])?)
+    assert foliage_opaque != 0u64
+
+    sang.render.gpu_hdr_set_enabled(true)
+    sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.18f32, 0.20f32, 0.24f32), 1.0f32)
+    sang.render.gpu_hdr_set_exposure(1.0f32)
+    sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
+    sang.render.gpu_env_set_colors(math.Vec3.new(0.30f32, 0.36f32, 0.50f32), math.Vec3.new(0.12f32, 0.11f32, 0.18f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 1.0f32)
+    sang.render.gpu_env_set_ibl_enabled(true)
+    sang.render.gpu_env_set_wet_enabled(true)
+    // The reference set is only a few world units wide. Scale 8 places
+    // several procedural puddles in view; DETAIL itself remains disabled.
+    sang.render.gpu_env_set_detail(0.5f32, 0.5f32, 0.5f32, 8.0f32)
+    sang.render.gpu_env_set_wetness(0.85f32)
+    sang.render.gpu_env_set_model_wet_enabled(true)
+    sang.render.gpu_post_set_ssao_enabled(false)
+    sang.render.gpu_post_set_fxaa_enabled(false)
+    sang.render.gpu_post_set_dither_enabled(false)
+    sang.render.gpu_timing_set_enabled(true)
+    let lights: Vec<sang.core.render_api.GpuLight> = [
+        sang.render.gpu_light_directional(math.Vec3.new(-0.4f32, 0.8f32, 0.45f32), math.Vec3.new(1.0f32, 0.95f32, 0.90f32), 2.0f32),
+        sang.render.gpu_light_point(math.Vec3.new(-2.0f32, 1.4f32, -1.0f32), math.Vec3.new(0.15f32, 0.80f32, 1.0f32), 2.0f32, 8.0f32),
+    ]
+    let cam = sang.render.iso_camera(math.Vec3.new(0.0f32, 0.7f32, 0.0f32), 30.0f32, 4.0f32)
+    P16Scene {
+        main: main,
+        foliage_mask: foliage_mask,
+        foliage_opaque: foliage_opaque,
+        road_base: road_base,
+        road_mr: road_mr,
+        foliage_tex: foliage_tex,
+        lights: lights,
+        cam: cam,
+    }
+}
+
+priv fn p16_frame(scene: P16Scene, cam: sang.render.OrthoCamera, models: [u64], view: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } {
+    let wf = P16_W.to_f32()
+    let hf = P16_H.to_f32()
+    let vp = sang.render.ortho_view_projection(cam, wf, hf)
+    let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(cam.eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    sang.render.gpu_hdr_set_clip_planes(cam.z_near, cam.z_far)
+    sang.render.gpu_hdr_set_debug_view(view)
+    let _ = sang.render.gpu_hdr_set_lights(scene.lights.view_of())
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    for model in models {
+        assert sang.render.gpu_submit_static_instance(model, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    }
+    let cap = sang.render.gpu_offscreen_capture(P16_W, P16_H)
+    if cap is .None {
+        let msg = "p16 capture refused error="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+    }
+    assert cap is .Some
+    let img = cap ?? Vec.filled(1u64, 0u8)
+    assert img.len() == P16_W * P16_H * 4u64
+    img
+}
+
+priv fn p16_gap(a: [u8], b: [u8]) -> f32 {
+    let i = 0u64
+    let sum = 0.0f32
+    while i < a.len() {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        sum += d.to_f32()
+        i += 1u64
+    }
+    sum / a.len().to_f32()
+}
+
+/// Mean/max RGB byte gap after realigning b by one pixel to the left. Only
+/// pixels selected by the frame-a mask participate; count is in pixels.
+priv fn p16_shift_gap(a: [u8], b: [u8], mask: [u8], w: u64, h: u64) -> (f32, f32, u64) {
+    let margin = 8u64
+    let sum = 0.0f32
+    let maximum = 0.0f32
+    let count = 0u64
+    let y = margin
+    while y + margin < h {
+        let x = margin + 1u64
+        while x + margin < w {
+            let i = (y * w + x) * 4u64
+            if mask[i] > 128u8 {
+                let j = (y * w + x - 1u64) * 4u64
+                let c = 0u64
+                while c < 3u64 {
+                    let av = a[i + c]
+                    let bv = b[j + c]
+                    let d = if av > bv { av - bv } else { bv - av }
+                    let df = d.to_f32()
+                    sum += df
+                    if df > maximum { maximum = df }
+                    c += 1u64
+                }
+                count += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mean = if count > 0u64 { sum / (count * 3u64).to_f32() } else { 0.0f32 }
+    (mean, maximum, count)
+}
+
+priv fn p16_mask_mean(img: [u8], mask: [u8], channel: u64) -> (f32, u64) {
+    let sum = 0.0f32
+    let count = 0u64
+    let i = 0u64
+    while i + 4u64 <= img.len() {
+        if mask[i] > 128u8 {
+            sum += img[i + channel].to_f32()
+            count += 1u64
+        }
+        i += 4u64
+    }
+    let mean = if count > 0u64 { sum / count.to_f32() } else { 0.0f32 }
+    (mean, count)
+}
+
+priv fn p16_dump(tag: str, img: [u8]) needs { std.sys.Fs } {
+    let _ = try {
+        let rgb = Vec.new<u8>()
+        let i = 0u64
+        while i + 4u64 <= img.len() {
+            rgb.push(img[i])
+            rgb.push(img[i + 1u64])
+            rgb.push(img[i + 2u64])
+            i += 4u64
+        }
+        let png = sang.assets.textures.encode_png_rgb(P16_W, P16_H, rgb.view_of())
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/p16-"
+        path.push(tag)
+        path.push(".png")
+        std.sys.Fs.write(path, png)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+test "gpu p16: smooth metal one-pixel glide stays stable with neighbor normals" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(P16_W.to_f32(), P16_H.to_f32(), "gpu-p16-stability", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let scene = p16_setup()?
+        defer sang.render.gpu_free_model(scene.main)
+        defer sang.render.gpu_free_model(scene.foliage_mask)
+        defer sang.render.gpu_free_model(scene.foliage_opaque)
+        defer sang.render.gpu_free_texture(scene.road_base)
+        defer sang.render.gpu_free_texture(scene.road_mr)
+        defer sang.render.gpu_free_texture(scene.foliage_tex)
+        let models: Vec<u64> = [scene.main]
+
+        let metal = p16_frame(scene, scene.cam, models.view_of(), sang.render.GPU_DEBUG_METALLIC)
+        let (_, metal_pixels) = p16_mask_mean(metal.view_of(), metal.view_of(), 0u64)
+        let a = p16_frame(scene, scene.cam, models.view_of(), sang.render.GPU_DEBUG_FINAL)
+        let a2 = p16_frame(scene, scene.cam, models.view_of(), sang.render.GPU_DEBUG_FINAL)
+        let repeat_gap = p16_gap(a.view_of(), a2.view_of())
+        let base = sang.render.ground_base(scene.cam)
+        let world_per_pixel = 2.0f32 * scene.cam.half_height / P16_H.to_f32()
+        let shifted = sang.render.ortho_follow(scene.cam, scene.cam.target.add(base.right.scale(world_per_pixel)))
+        let b = p16_frame(scene, shifted, models.view_of(), sang.render.GPU_DEBUG_FINAL)
+        let (mean, maximum, count) = p16_shift_gap(a.view_of(), b.view_of(), metal.view_of(), P16_W, P16_H)
+        let msg = "p16_stability repeat_gap="
+        std.text.push_f32(mut msg, repeat_gap, 5u8)
+        msg.push(" metal_pixels=")
+        std.text.push_u64(mut msg, metal_pixels)
+        msg.push(" compared_pixels=")
+        std.text.push_u64(mut msg, count)
+        msg.push(" mean_byte=")
+        std.text.push_f32(mut msg, mean, 5u8)
+        msg.push(" max_byte=")
+        std.text.push_f32(mut msg, maximum, 2u8)
+        std.sys.Stdio.eprintln(msg)
+        p16_dump("stability-metal-mask", metal.view_of())
+        p16_dump("stability-a", a.view_of())
+        p16_dump("stability-b", b.view_of())
+        assert repeat_gap == 0.0f32
+        assert metal_pixels > 500u64
+        assert count > 500u64
+        assert mean <= 0.25f32
+        assert maximum <= 16.0f32
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+@derive(Copy)
+priv struct P16Region {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+priv fn p16_coord(value: f32, maximum: u64) -> u64 {
+    if value <= 0.0f32 { return 0u64 }
+    if value >= maximum.to_f32() { return maximum }
+    value.to_u64()
+}
+
+priv fn p16_region_around(vp: math.Mat4, point: math.Vec3, radius: f32) -> P16Region {
+    let p = sang.render.project_point(vp, point, P16_W.to_f32(), P16_H.to_f32())
+    P16Region {
+        x0: p16_coord(p.x - radius, P16_W),
+        y0: p16_coord(p.y - radius, P16_H),
+        x1: p16_coord(p.x + radius, P16_W),
+        y1: p16_coord(p.y + radius, P16_H),
+    }
+}
+
+priv fn p16_region_mean(img: [u8], rect: P16Region, channel: u64) -> f32 {
+    let sum = 0.0f32
+    let count = 0u64
+    let y = rect.y0
+    while y < rect.y1 {
+        let x = rect.x0
+        while x < rect.x1 {
+            sum += img[(y * P16_W + x) * 4u64 + channel].to_f32()
+            count += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if count == 0u64 { return 0.0f32 }
+    sum / count.to_f32()
+}
+
+priv fn p16_region_rgb(img: [u8], rect: P16Region) -> math.Vec3 {
+    math.Vec3.new(
+        p16_region_mean(img, rect, 0u64),
+        p16_region_mean(img, rect, 1u64),
+        p16_region_mean(img, rect, 2u64))
+}
+
+priv fn p16_region_gap(a: [u8], b: [u8], rect: P16Region) -> f32 {
+    let sum = 0.0f32
+    let count = 0u64
+    let y = rect.y0
+    while y < rect.y1 {
+        let x = rect.x0
+        while x < rect.x1 {
+            let i = (y * P16_W + x) * 4u64
+            let c = 0u64
+            while c < 3u64 {
+                let av = a[i + c]
+                let bv = b[i + c]
+                let d = if av > bv { av - bv } else { bv - av }
+                sum += d.to_f32()
+                c += 1u64
+            }
+            count += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if count == 0u64 { return 0.0f32 }
+    sum / (count * 3u64).to_f32()
+}
+
+priv fn p16_mask_gap(a: [u8], b: [u8], mask: [u8]) -> f32 {
+    let sum = 0.0f32
+    let count = 0u64
+    let i = 0u64
+    while i + 4u64 <= a.len() {
+        if mask[i] > 128u8 {
+            let c = 0u64
+            while c < 3u64 {
+                let av = a[i + c]
+                let bv = b[i + c]
+                let d = if av > bv { av - bv } else { bv - av }
+                sum += d.to_f32()
+                c += 1u64
+            }
+            count += 1u64
+        }
+        i += 4u64
+    }
+    if count == 0u64 { return 0.0f32 }
+    sum / (count * 3u64).to_f32()
+}
+
+priv fn p16_green_count(img: [u8], rect: P16Region) -> u64 {
+    let count = 0u64
+    let y = rect.y0
+    while y < rect.y1 {
+        let x = rect.x0
+        while x < rect.x1 {
+            let i = (y * P16_W + x) * 4u64
+            let r = img[i].to_f32()
+            let g = img[i + 1u64].to_f32()
+            let b = img[i + 2u64].to_f32()
+            if g > r + 20.0f32 && g > b + 20.0f32 { count += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    count
+}
+
+test "gpu p16: reproducible reference scene has numeric PBR controls" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(P16_W.to_f32(), P16_H.to_f32(), "gpu-p16-reference", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let scene = p16_setup()?
+        defer sang.render.gpu_free_model(scene.main)
+        defer sang.render.gpu_free_model(scene.foliage_mask)
+        defer sang.render.gpu_free_model(scene.foliage_opaque)
+        defer sang.render.gpu_free_texture(scene.road_base)
+        defer sang.render.gpu_free_texture(scene.road_mr)
+        defer sang.render.gpu_free_texture(scene.foliage_tex)
+        let main_only: Vec<u64> = [scene.main]
+        let all_mask: Vec<u64> = [scene.main, scene.foliage_mask]
+        let all_opaque: Vec<u64> = [scene.main, scene.foliage_opaque]
+        let wf = P16_W.to_f32()
+        let hf = P16_H.to_f32()
+        let vp = sang.render.ortho_view_projection(scene.cam, wf, hf)
+        let road = p16_region_around(vp, math.Vec3.new(-3.0f32, 0.0f32, 3.0f32), 14.0f32)
+        let paint = p16_region_around(vp, math.Vec3.new(-1.85f32, 0.025f32, 1.275f32), 12.0f32)
+        let neon = p16_region_around(vp, math.Vec3.new(-2.0f32, 1.2f32, -1.4f32), 12.0f32)
+        let foliage = p16_region_around(vp, math.Vec3.new(2.05f32, 1.0f32, 0.9f32), 45.0f32)
+
+        // Same seed, geometry, textures and camera: two final frames and a
+        // frame after an off/on toggle must all be byte-identical.
+        let final_a = p16_frame(scene, scene.cam, all_mask.view_of(), sang.render.GPU_DEBUG_FINAL)
+        let final_b = p16_frame(scene, scene.cam, all_mask.view_of(), sang.render.GPU_DEBUG_FINAL)
+        let repeat_gap = p16_gap(final_a.view_of(), final_b.view_of())
+
+        sang.render.gpu_env_set_model_wet_enabled(false)
+        let rough_off = p16_frame(scene, scene.cam, main_only.view_of(), sang.render.GPU_DEBUG_ROUGHNESS)
+        let albedo_off = p16_frame(scene, scene.cam, main_only.view_of(), sang.render.GPU_DEBUG_ALBEDO)
+        let final_off = p16_frame(scene, scene.cam, all_mask.view_of(), sang.render.GPU_DEBUG_FINAL)
+        sang.render.gpu_env_set_model_wet_enabled(true)
+        let rough_on = p16_frame(scene, scene.cam, main_only.view_of(), sang.render.GPU_DEBUG_ROUGHNESS)
+        let albedo_on = p16_frame(scene, scene.cam, main_only.view_of(), sang.render.GPU_DEBUG_ALBEDO)
+        let final_on = p16_frame(scene, scene.cam, all_mask.view_of(), sang.render.GPU_DEBUG_FINAL)
+        let toggle_gap = p16_gap(final_a.view_of(), final_on.view_of())
+        let metal = p16_frame(scene, scene.cam, main_only.view_of(), sang.render.GPU_DEBUG_METALLIC)
+        let foliage_mask_img = p16_frame(scene, scene.cam, all_mask.view_of(), sang.render.GPU_DEBUG_ALBEDO)
+        let foliage_opaque_img = p16_frame(scene, scene.cam, all_opaque.view_of(), sang.render.GPU_DEBUG_ALBEDO)
+
+        let road_rough_off = p16_region_mean(rough_off.view_of(), road, 0u64)
+        let road_rough_on = p16_region_mean(rough_on.view_of(), road, 0u64)
+        let road_albedo_off = p16_region_rgb(albedo_off.view_of(), road)
+        let road_albedo_on = p16_region_rgb(albedo_on.view_of(), road)
+        let road_off_l = (road_albedo_off.x + road_albedo_off.y + road_albedo_off.z) / 3.0f32
+        let road_on_l = (road_albedo_on.x + road_albedo_on.y + road_albedo_on.z) / 3.0f32
+        let (metal_level, metal_pixels) = p16_mask_mean(metal.view_of(), metal.view_of(), 0u64)
+        let (metal_rough, _) = p16_mask_mean(rough_on.view_of(), metal.view_of(), 0u64)
+        let metal_albedo_gap = p16_mask_gap(albedo_off.view_of(), albedo_on.view_of(), metal.view_of())
+        let paint_rgb = p16_region_rgb(albedo_on.view_of(), paint)
+        let neon_rgb = p16_region_rgb(final_on.view_of(), neon)
+        let foliage_gap = p16_region_gap(foliage_mask_img.view_of(), foliage_opaque_img.view_of(), foliage)
+        let green_mask = p16_green_count(foliage_mask_img.view_of(), foliage)
+        let green_opaque = p16_green_count(foliage_opaque_img.view_of(), foliage)
+
+        let msg = "p16_reference repeat="
+        std.text.push_f32(mut msg, repeat_gap, 4u8)
+        msg.push(" toggle=")
+        std.text.push_f32(mut msg, toggle_gap, 4u8)
+        msg.push(" road_rough_off=")
+        std.text.push_f32(mut msg, road_rough_off, 2u8)
+        msg.push(" on=")
+        std.text.push_f32(mut msg, road_rough_on, 2u8)
+        msg.push(" road_albedo_off=")
+        std.text.push_f32(mut msg, road_off_l, 2u8)
+        msg.push(" on=")
+        std.text.push_f32(mut msg, road_on_l, 2u8)
+        msg.push(" metal=")
+        std.text.push_f32(mut msg, metal_level, 2u8)
+        msg.push(" pixels=")
+        std.text.push_u64(mut msg, metal_pixels)
+        msg.push(" metal_rough=")
+        std.text.push_f32(mut msg, metal_rough, 2u8)
+        msg.push(" metal_albedo_gap=")
+        std.text.push_f32(mut msg, metal_albedo_gap, 4u8)
+        msg.push(" paint_rgb=")
+        std.text.push_f32(mut msg, paint_rgb.x, 1u8)
+        msg.push("/")
+        std.text.push_f32(mut msg, paint_rgb.y, 1u8)
+        msg.push("/")
+        std.text.push_f32(mut msg, paint_rgb.z, 1u8)
+        msg.push(" neon_rgb=")
+        std.text.push_f32(mut msg, neon_rgb.x, 1u8)
+        msg.push("/")
+        std.text.push_f32(mut msg, neon_rgb.y, 1u8)
+        msg.push("/")
+        std.text.push_f32(mut msg, neon_rgb.z, 1u8)
+        msg.push(" foliage_gap=")
+        std.text.push_f32(mut msg, foliage_gap, 2u8)
+        msg.push(" green_mask=")
+        std.text.push_u64(mut msg, green_mask)
+        msg.push(" green_opaque=")
+        std.text.push_u64(mut msg, green_opaque)
+        std.sys.Stdio.eprintln(msg)
+
+        p16_dump("reference-final", final_a.view_of())
+        p16_dump("reference-wet-off", final_off.view_of())
+        p16_dump("reference-wet-on", final_on.view_of())
+        p16_dump("reference-rough-off", rough_off.view_of())
+        p16_dump("reference-rough-on", rough_on.view_of())
+        p16_dump("reference-foliage-mask", foliage_mask_img.view_of())
+        p16_dump("reference-foliage-opaque", foliage_opaque_img.view_of())
+
+        assert repeat_gap == 0.0f32
+        assert toggle_gap == 0.0f32
+        assert road_rough_off > road_rough_on + 10.0f32
+        assert road_off_l > road_on_l + 0.2f32
+        assert metal_level > 240.0f32
+        assert metal_pixels > 500u64
+        assert metal_rough > 30.0f32 && metal_rough < 180.0f32
+        assert metal_albedo_gap == 0.0f32
+        assert paint_rgb.x > paint_rgb.y + 30.0f32
+        assert paint_rgb.x > paint_rgb.z + 30.0f32
+        assert neon_rgb.z > 60.0f32
+        assert neon_rgb.y > 40.0f32
+        assert neon_rgb.z > neon_rgb.x + 20.0f32
+        assert foliage_gap > 5.0f32
+        assert green_mask > 20u64
+        assert green_mask < green_opaque
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
