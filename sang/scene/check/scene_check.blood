@@ -390,6 +390,56 @@ fn scene_check_prefab_overrides(mut raw: Vec<sang.scene.SceneDiagnostic>, scene:
     }
 }
 
+/// Validates the lod property of a model block: a list of [below_px, path]
+/// pairs with thresholds strictly decreasing in declaration order; an empty
+/// path declares a draw-nothing level.
+fn scene_check_lod_levels(mut raw: Vec<sang.scene.SceneDiagnostic>, block: sang.scene.SceneBlock, target: str) {
+    let v = sang.scene.scene_prop(block, "lod")
+    match v {
+        .None => {},
+        .Some(.List(items)) => {
+            let prev = 0.0f32
+            let first = true
+            for it in items {
+                let ok = false
+                match it {
+                    .List(pair) => {
+                        if pair.len() == 2u64 {
+                            let t = pair[0u64].clone()
+                            let p = pair[1u64].clone()
+                            match t {
+                                .Float(below) => {
+                                    match p {
+                                        .Text(path) => {
+                                            if std.f32.is_finite(below) && below > 0.0f32 {
+                                                ok = true
+                                                if !first && !(below < prev) {
+                                                    scene_check_push(mut raw, scene_check_diag_block(block, "lod_thresholds", "error", target, "lod thresholds must strictly decrease in declaration order", "order the levels from the finest coarser level to the coarsest, each below a smaller pixel size"))
+                                                }
+                                                prev = below
+                                                first = false
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if !ok {
+                    scene_check_push(mut raw, scene_check_diag_block(block, "lod_schema", "error", target, "lod must be a list of [below_px, path] pairs (positive pixel threshold, quoted path, empty path for a draw-nothing level)", "write lod as a list of pairs, each [threshold, path]"))
+                }
+            }
+        },
+        .Some(_) => {
+            scene_check_push(mut raw, scene_check_diag_block(block, "lod_schema", "error", target, "lod must be a list of [below_px, path] pairs", "write lod as a list of pairs, each [threshold, path]"))
+        },
+    }
+}
+
 fn scene_check_block_schema(mut raw: Vec<sang.scene.SceneDiagnostic>, scene: sang.scene.SceneDoc, block: sang.scene.SceneBlock, target: str, in_prefab: bool) {
     match block.kind {
         .Ambient => {
@@ -434,8 +484,9 @@ fn scene_check_block_schema(mut raw: Vec<sang.scene.SceneDiagnostic>, scene: san
             scene_check_entity_children(mut raw, block.clone(), target, false)
         },
         .Model => {
-            scene_check_allowed(mut raw, block.clone(), target, ["path"])
+            scene_check_allowed(mut raw, block.clone(), target, ["path", "lod"])
             scene_check_key(mut raw, block.clone(), target, "path", "text", true)
+            scene_check_lod_levels(mut raw, block.clone(), target)
             if sang.scene.scene_get_text(block.clone(), "path") is .Some(p) {
                 let bad = p.is_empty() || p.starts_with("/") || p.starts_with("\\") || p.contains("\\") || (p.len() >= 2u64 && p.byte(1u64) == 58u8)
                 if p.is_empty() {
@@ -875,7 +926,7 @@ fn scene_check_block_schema(mut raw: Vec<sang.scene.SceneDiagnostic>, scene: san
 }
 
 fn scene_check_rule_known(rule: str) -> bool {
-    return rule == "format_version" || rule == "duplicate_id" || rule == "unknown_reference" || rule == "model_missing" || rule == "model_invalid" || rule == "clip_missing" || rule == "invalid_property" || rule == "invalid_exception" || rule == "water_unretained" || rule == "halo_without_light" || rule == "halo_without_source" || rule == "floating_object" || rule == "sunk_object" || rule == "overlap" || rule == "light_without_fixture" || rule == "suspicious_scale" || rule == "outside_world" || rule == "triangle_budget" || rule == "light_budget" || rule == "cine_no_tracks" || rule == "cine_no_camera" || rule == "cine_schema" || rule == "cine_target_missing" || rule == "cine_key_range" || rule == "cine_key_order" || rule == "cine_camera_discontinuity" || rule == "cine_clip_missing" || rule == "cine_track_conflict" || rule == "cine_budget" || rule == "cine_asset_missing" || rule == "note_target_missing"
+    return rule == "format_version" || rule == "duplicate_id" || rule == "unknown_reference" || rule == "model_missing" || rule == "model_invalid" || rule == "clip_missing" || rule == "invalid_property" || rule == "invalid_exception" || rule == "water_unretained" || rule == "halo_without_light" || rule == "halo_without_source" || rule == "floating_object" || rule == "sunk_object" || rule == "overlap" || rule == "light_without_fixture" || rule == "suspicious_scale" || rule == "outside_world" || rule == "triangle_budget" || rule == "light_budget" || rule == "cine_no_tracks" || rule == "cine_no_camera" || rule == "cine_schema" || rule == "cine_target_missing" || rule == "cine_key_range" || rule == "cine_key_order" || rule == "cine_camera_discontinuity" || rule == "cine_clip_missing" || rule == "cine_track_conflict" || rule == "cine_budget" || rule == "cine_asset_missing" || rule == "note_target_missing" || rule == "lod_schema" || rule == "lod_thresholds" || rule == "lod_missing" || rule == "lod_invalid" || rule == "lod_skeleton" || rule == "lod_bounds_differ"
 }
 
 fn scene_check_collect_groups(mut raw: Vec<sang.scene.SceneDiagnostic>, scene: sang.scene.SceneDoc) {
@@ -1008,6 +1059,108 @@ fn scene_check_models(mut raw: Vec<sang.scene.SceneDiagnostic>, scene: sang.scen
         }
     }
     out
+}
+
+/// Validates the lod levels of every model block: each declared level file
+/// must exist, be a readable GLB, and keep the base model skeleton (same
+/// joint count: the static instance pipeline cannot mix skinned levels).
+fn scene_check_lod_files(mut raw: Vec<sang.scene.SceneDiagnostic>, scene: sang.scene.SceneDoc, base_dir: str) needs { std.sys.Fs } {
+    for b in scene.blocks {
+        if b.kind != .Model { continue }
+        let no_levels: Vec<sang.scene.runtime.SceneLodLevel> = []
+        let levels_res = sang.scene.runtime.scene_model_lod_levels(b)
+        let levels = match move levels_res {
+            .Ok(l) => l,
+            .Err(_) => no_levels,
+        }
+        if levels.len() == 0u64 { continue }
+        let rel = sang.scene.scene_get_text(b, "path") ?? ""
+        let base_joints = scene_check_glb_joints(sang.scene.runtime.scene_resolve_path(base_dir, rel))
+        let base_bounds = scene_check_glb_bounds(sang.scene.runtime.scene_resolve_path(base_dir, rel))
+        for l in levels {
+            if l.path.is_empty() { continue }
+            let bad = l.path.starts_with("/") || (l.path.len() >= 2u64 && l.path.byte(1u64) == 58u8)
+            if bad {
+                scene_check_push(mut raw, scene_check_diag_block(b, "lod_schema", "error", b.id, "lod level path must be relative with forward slashes", "write a path relative to the scene file"))
+                continue
+            }
+            let path = sang.scene.runtime.scene_resolve_path(base_dir, l.path)
+            let exists = std.sys.Fs.exists(path) ?? false
+            if !exists {
+                scene_check_push(mut raw, scene_check_diag_block(b, "lod_missing", "error", b.id, "lod level file not found", "put the file there or fix the relative path from the scene file"))
+                continue
+            }
+            let joints = scene_check_glb_joints(path)
+            match joints {
+                .None => {
+                    scene_check_push(mut raw, scene_check_diag_block(b, "lod_invalid", "error", b.id, "lod level file cannot be read as glTF 2.0 binary", "export a valid .glb from the asset pipeline"))
+                },
+                .Some(j) => {
+                    if base_joints is .Some(bj) {
+                        if j != bj {
+                            scene_check_push(mut raw, scene_check_diag_block(b, "lod_skeleton", "error", b.id, "lod level skeleton differs from the base model (joint count differs)", "use a level exported from the same rig, or a static level for a static base"))
+                        }
+                    }
+                },
+            }
+            if base_bounds is .Some(bb) {
+                let lb = scene_check_glb_bounds(path)
+                if lb is .Some(lbb) {
+                    if scene_check_lod_bounds_differ(bb, lbb) {
+                        scene_check_push(mut raw, scene_check_diag_block(b, "lod_bounds_differ", "warning", b.id, "lod level box differs from the base model box by more than 10 % on an axis", "pick a level with a similar box, or move the threshold to where the visual difference is under a few pixels"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Joint count of a GLB file, or None when unreadable.
+fn scene_check_glb_joints(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let res: Result<sang.assets.gltf.GlbFile, sang.assets.gltf.GlbError> = try { Result.Ok { value: sang.assets.gltf.glb_load_file(path)? } } catch { e => Result.Err { error: e } }
+    match move res {
+        .Err(_) => Option.None,
+        .Ok(file) => {
+            let info_res: Result<sang.assets.gltf.GlbInfo, sang.assets.gltf.GlbError> = try { Result.Ok { value: sang.assets.gltf.glb_info(file)? } } catch { e => Result.Err { error: e } }
+            match move info_res {
+                .Err(_) => Option.None,
+                .Ok(info) => Option.Some { value: info.joint_count },
+            }
+        },
+    }
+}
+
+/// Static-scene bounds of a GLB file, or None when the file does not load
+/// as a static scene (rigged files are skipped).
+fn scene_check_glb_bounds(path: str) -> Option<(math.Vec3, math.Vec3)> needs { std.sys.Fs } {
+    let load_res: Result<sang.assets.gltf.GlbStaticScene, sang.assets.gltf.GlbError> = try { Result.Ok { value: sang.assets.gltf.glb_load_scene_file(path)? } } catch { e => Result.Err { error: e } }
+    let scene = match move load_res {
+        .Ok(s) => s,
+        .Err(_) => { return Option.None },
+    }
+    let bounds_res: Result<(math.Vec3, math.Vec3), sang.assets.gltf.GlbError> = try { Result.Ok { value: sang.assets.gltf.glb_scene_bounds(scene)? } } catch { e => Result.Err { error: e } }
+    match move bounds_res {
+        .Err(_) => Option.None,
+        .Ok(b) => Option.Some { value: b },
+    }
+}
+
+/// Whether one axis extent differs by more than 10 % of the base extent
+/// (a near-zero base extent is ignored).
+fn scene_check_lod_axis_differ(b0: f32, b1: f32, l0: f32, l1: f32) -> bool {
+    let be = b1 - b0
+    if !(be > 0.0001f32) { return false }
+    let d = (l1 - l0) - be
+    let ad = if d < 0.0f32 { -d } else { d }
+    ad / be > 0.10f32
+}
+
+/// Whether two boxes differ by more than 10 % on any axis extent.
+fn scene_check_lod_bounds_differ(base: (math.Vec3, math.Vec3), level: (math.Vec3, math.Vec3)) -> bool {
+    if scene_check_lod_axis_differ(base.0.x, base.1.x, level.0.x, level.1.x) { return true }
+    if scene_check_lod_axis_differ(base.0.y, base.1.y, level.0.y, level.1.y) { return true }
+    if scene_check_lod_axis_differ(base.0.z, base.1.z, level.0.z, level.1.z) { return true }
+    false
 }
 
 fn scene_check_model_find(models: [SceneModelCheck], alias: str) -> Option<SceneModelCheck> {
@@ -1460,6 +1613,7 @@ pub fn scene_check(scene: sang.scene.SceneDoc, base_dir: str) -> SceneCheckRepor
     }
     // Model files, clips, placement rules.
     let models = scene_check_models(mut raw, scene, base_dir);
+    scene_check_lod_files(mut raw, scene, base_dir);
     scene_check_clips(mut raw, scene, models.view_of());
     let counts = scene_check_rules(mut raw, scene, models.view_of());
     // Filter through exceptions and count.

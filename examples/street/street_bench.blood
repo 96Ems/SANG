@@ -9,8 +9,9 @@ namespace street
 // frame, GPU times when the device supports timestamps, draw and triangle
 // counts, and separate counts of simulated, rendered and presented frames.
 //
-// Phases: the scene is night-only and rain is a constant strength (0.65), so
-// there is no day or dry phase. The report says so instead of inventing one.
+// Phases: street_state carries a 90 s phase table (six 15 s segments: night+rain
+// outside, day+rain, day+dry, night+dry, day+dry inside, night+rain inside),
+// pure of tick. Night frames (day = 0) keep the historical code path exactly.
 // ============================================================================
 
 const BENCH_TAU: f32 = 6.28318530f32
@@ -57,6 +58,7 @@ pub struct StreetBenchPass {
     pub draws: Vec<f32>
     pub triangles: Vec<f32>
     pub allocs: Vec<f32>
+    pub engine_allocated_end: u64
 }
 
 fn bench_ms(ns: u64) -> f32 { ns.to_f32() / 1_000_000.0f32 }
@@ -146,6 +148,17 @@ fn bench_kernel() -> str needs { std.sys.Fs } {
     text.trim()
 }
 
+/// Interior phase camera: from the street, looking into the shop row, close
+/// (half_height divided by four). Pure: same inputs -> same camera.
+fn bench_interior_camera(base: sang.scene.runtime.SceneCameraPlan, off: math.Vec3) -> sang.scene.runtime.SceneCameraPlan {
+    let cam = base.clone()
+    let target = base.target.add(off).add(math.Vec3.new(-2.0f32, -0.6f32, -2.2f32))
+    cam.target = target
+    cam.eye = target.add(math.Vec3.new(0.0f32, 1.5f32, 12.0f32))
+    cam.half_height = base.half_height * 0.25f32
+    cam
+}
+
 /// One pass over the fixed ticks. Each frame: camera of the path, submission
 /// (CPU prepare), then present (CPU submit + present), then the GPU timestamps
 /// of the frame when the device supports them.
@@ -162,6 +175,7 @@ fn bench_run_pass(name: str, loaded: StreetLoaded, mut sh: ui.Window, opts: Stre
         draws: Vec.with_capacity<f32>(ticks),
         triangles: Vec.with_capacity<f32>(ticks),
         allocs: Vec.with_capacity<f32>(ticks),
+        engine_allocated_end: 0u64,
     }
     let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
     let base_cam = street_plan(loaded).cameras[0u64].clone()
@@ -170,9 +184,13 @@ fn bench_run_pass(name: str, loaded: StreetLoaded, mut sh: ui.Window, opts: Stre
         pass.simulated += 1u64
         let state = street_state(tick)
         let off = street_bench_offset(tick)
-        cam.eye = base_cam.eye.add(off)
-        cam.target = base_cam.target.add(off)
-        cam.half_height = base_cam.half_height * street_bench_zoom(tick)
+        if state.interior {
+            cam = bench_interior_camera(base_cam, off)
+        } else {
+            cam.eye = base_cam.eye.add(off)
+            cam.target = base_cam.target.add(off)
+            cam.half_height = base_cam.half_height * street_bench_zoom(tick)
+        }
         // The fog focus follows the moving target; the configured value is the start.
         sang.render.gpu_env_set_fog_focus(cam.target)
         let t0 = std.sys.Clock.now()
@@ -204,6 +222,7 @@ fn bench_run_pass(name: str, loaded: StreetLoaded, mut sh: ui.Window, opts: Stre
             pass.gpu_ms.push(sang.render.gpu_timing_pass_ns().total_ns / 1_000_000.0f32)
         }
     }
+    pass.engine_allocated_end = sang.render.gpu_engine_allocated_bytes()
     Result.Ok { value: pass }
 }
 
@@ -221,6 +240,7 @@ pub fn run_bench(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.core.ren
     }
     defer street_free(loaded)
     street_configure(street_plan(loaded), opts.shadow_size)
+    let alloc_load = sang.render.gpu_engine_allocated_bytes()
     let info = sang.render.gpu_timing_info()
     let timing_on = info.supported == 1u64
     if timing_on { sang.render.gpu_timing_set_enabled(true) }
@@ -239,14 +259,16 @@ pub fn run_bench(opts: StreetOptions) -> u8 needs { ui.WindowHost, sang.core.ren
     if err != 0u64 { let _ = print_line("street.bench status=failed gpu_error=${err}"); return 6u8 }
     let report: str = "{\n"
     report.push("  \"schema\": \"sang.street.bench/1\",\n")
-    report.push("  \"scenario\": {\"name\": \"street-camera-path\", \"seconds\": ${opts.bench_seconds}, \"fixed_hz\": 60, \"ticks_requested\": ${ticks}, \"fx_seed\": ${STREET_SEED}, \"camera\": \"orthographic target pans +-20 m over 90 s, lifts 0.25 m over 45 s, half_height +-15 % over 60 s\", \"phases\": {\"day\": null, \"night\": \"scene is always night\", \"rain\": \"constant strength 0.65, no dry phase\"}},\n")
+    report.push("  \"scenario\": {\"name\": \"street-camera-path\", \"seconds\": ${opts.bench_seconds}, \"fixed_hz\": 60, \"ticks_requested\": ${ticks}, \"fx_seed\": ${STREET_SEED}, \"camera\": \"orthographic target pans +-20 m over 90 s, lifts 0.25 m over 45 s, half_height +-15 % over 60 s\", \"phases\": {\"segment_ticks\": 900, \"count\": 6, \"segments\": [{\"name\": \"night_rain_exterior\", \"day\": 0.0, \"rain\": 1.0, \"interior\": false}, {\"name\": \"day_rain_exterior\", \"day\": 1.0, \"rain\": 1.0, \"interior\": false}, {\"name\": \"day_dry_exterior\", \"day\": 1.0, \"rain\": 0.0, \"interior\": false}, {\"name\": \"night_dry_exterior\", \"day\": 0.0, \"rain\": 0.0, \"interior\": false}, {\"name\": \"day_dry_interior\", \"day\": 1.0, \"rain\": 0.0, \"interior\": true}, {\"name\": \"night_rain_interior\", \"day\": 0.0, \"rain\": 1.0, \"interior\": true}], \"note\": \"mirrors street_phase_at, pinned by street_bench_tests\"}},\n")
     report.push("  \"settings\": {\"width\": ${opts.width}, \"height\": ${opts.height}, \"shadow_size\": ${opts.shadow_size}, \"sync_load\": ${opts.sync}, \"headless\": true, \"gpu_timing_enabled\": ${timing_on}, \"gpu_timing_period_ns\": ${info.period_ns}},\n")
     report.push("  \"machine\": {\"cpu_model\": \"${bench_cpu_model()}\", \"kernel\": \"${bench_kernel()}\", \"gpu_name\": null, \"gpu_driver\": null, \"note\": \"GPU name and driver are not exposed by the SANG API; record them from the host\"},\n")
     report.push("  \"passes\": {")
     bench_json_pass(mut report, cold)
     report.push(", ")
     bench_json_pass(mut report, hot)
-    report.push("}\n}\n")
+    report.push("},\n")
+    report.push("  \"engine_allocated\": {\"unit\": \"bytes\", \"after_load\": ${alloc_load}, \"cold_end\": ${cold.engine_allocated_end}, \"hot_end\": ${hot.engine_allocated_end}, \"note\": \"host descriptor bytes of engine-held buffers and textures, render targets included; not driver VRAM\"}\n")
+    report.push("}\n")
     let wrote = try {
         std.sys.Fs.write(opts.bench_out, std.bytes.of_str(report))?
         true

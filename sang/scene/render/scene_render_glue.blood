@@ -61,11 +61,17 @@ pub fn scene_camera_perspective(cam: sang.scene.runtime.SceneCameraPlan) -> sang
 /// Synchronous model load through resource_load_sync (tests, captures, CLI).
 /// Materializes every model; on failure frees what was already loaded.
 pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Result<sang.scene.runtime.SceneLoadedModels, str> needs { sang.core.render_api.GpuHost, std.sys.Fs } {
-    let files = sang.scene.runtime.scene_models_files(scene, base_dir)
-    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [], fingerprint: 0u64 }
+    let files_res = sang.scene.runtime.scene_models_files(scene, base_dir)
+    let files = match move files_res {
+        .Ok(f) => f,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, "") },
+    }
+    let loaded = sang.scene.runtime.SceneLoadedModels { aliases: [], paths: [], model_ids: [], tex_ids: [], fingerprint: 0u64, heights: [], bounds_lo: [], bounds_hi: [], emissive: [], casts_shadow: [], lod_below: [], lod_ids: [] }
+    let request_id = 1u64
     for i in 0..files.len() {
         let f = files[i].clone()
-        let r = sang.render.resource_load_sync(f.path.clone(), i + 1u64, 0u64)
+        let r = sang.render.resource_load_sync(f.path.clone(), request_id, 0u64)
+        request_id += 1u64
         if r.err != sang.render.RES_ERR_NONE {
             scene_loaded_models_free(loaded)
             return Result.Err { error: "model '${f.alias}' (${f.path}): ${r.message}" }
@@ -84,15 +90,49 @@ pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Resu
         loaded.aliases.push(f.alias.clone())
         loaded.paths.push(f.path.clone())
         loaded.model_ids.push(r.model_id)
+        let ub = sang.render.gpu_model_posed_bounds(r.bounds_rest, r.bounds_joints.view_of(), r.palette.view_of())
+        loaded.heights.push(ub.max[1u64] - ub.min[1u64])
+        loaded.bounds_lo.push(math.Vec3.new(ub.min[0u64], ub.min[1u64], ub.min[2u64]))
+        loaded.bounds_hi.push(math.Vec3.new(ub.max[0u64], ub.max[1u64], ub.max[2u64]))
+        loaded.emissive.push(r.has_emissive)
+        loaded.casts_shadow.push(sang.render.gpu_model_casts_shadow(r.model_id))
+        let below: Vec<f32> = []
+        let level_ids: Vec<u64> = []
+        for l in f.lod {
+            below.push(l.below_px)
+            if l.path.is_empty() {
+                level_ids.push(0u64)
+            } else {
+                let lr = sang.render.resource_load_sync(l.path, request_id, 0u64)
+                request_id += 1u64
+                if lr.err != sang.render.RES_ERR_NONE || lr.model_id == 0u64 {
+                    scene_loaded_models_free(loaded)
+                    return Result.Err { error: "model '${f.alias}' lod level (${l.path}): ${lr.message}" }
+                }
+                if !sang.render.gpu_model_materialize(lr.model_id) {
+                    let err = sang.render.gpu_last_error()
+                    let _ = sang.render.gpu_free_model(lr.model_id)
+                    for t in lr.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
+                    scene_loaded_models_free(loaded)
+                    return Result.Err { error: "model '${f.alias}' lod level (${l.path}): materialization refused (GPU error ${err})" }
+                }
+                level_ids.push(lr.model_id)
+                for t in lr.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
+            }
+        }
+        loaded.lod_below.push(below)
+        loaded.lod_ids.push(level_ids)
         for t in r.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
     }
-    loaded.fingerprint = sang.scene.runtime.scene_loaded_fingerprint(loaded.model_ids.view_of())
+    let fp = sang.scene.runtime.scene_loaded_content_fingerprint(loaded)
+    loaded.fingerprint = fp
     Result.Ok { value: loaded }
 }
 
 /// Frees GPU models and textures of a sync loaded set.
 pub fn scene_loaded_models_free(loaded: sang.scene.runtime.SceneLoadedModels) needs { sang.core.render_api.GpuHost } {
     for id in loaded.model_ids { if id != 0u64 { let _ = sang.render.gpu_free_model(id) } }
+    for level_ids in loaded.lod_ids { for id in level_ids { if id != 0u64 { let _ = sang.render.gpu_free_model(id) } } }
     for t in loaded.tex_ids { if t != 0u64 { let _ = sang.render.gpu_free_texture(t) } }
 }
 
@@ -124,8 +164,11 @@ pub struct SceneStaticPrepared {
     priv plan: sang.scene.runtime.SceneRuntimePlan
     priv fingerprint: u64
     priv model_ids: Vec<u64>
+    priv model_index: Vec<u64>
     priv matrices: Vec<math.Mat4>
     priv tints: Vec<math.Vec4>
+    priv world_heights: Vec<f32>
+    priv skip_ok: Vec<bool>
     priv shadow: SceneShadowPrepared
 }
 
@@ -135,17 +178,6 @@ pub struct SceneStaticPrepared {
 /// matrix, stores the tint and the shadow light data. Call again after any
 /// model reload or plan change (take the plan back first).
 pub fn scene_prepare_static(move plan: sang.scene.runtime.SceneRuntimePlan, loaded: sang.scene.runtime.SceneLoadedModels) -> SceneStaticPrepared {
-    let count = plan.instances.len()
-    let model_ids: Vec<u64> = Vec.with_capacity<u64>(count)
-    let matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(count)
-    let tints: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(count)
-    for inst in plan.instances {
-        let mid = sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) ?? 0u64
-        let tr = scene_instance_transform(inst)
-        model_ids.push(mid)
-        matrices.push(sang.render.model_matrix(tr))
-        tints.push(inst.tint)
-    }
     let shadow = match scene_shadow_caster(plan) {
         .Some(ci) => SceneShadowPrepared {
             enabled: plan.ambient.shadows,
@@ -166,12 +198,39 @@ pub fn scene_prepare_static(move plan: sang.scene.runtime.SceneRuntimePlan, load
             far: 0.0f32,
         },
     }
+    let shadows_on = plan.ambient.shadows
+    let lights: Vec<sang.scene.runtime.SceneLightPlan> = []
+    for l in plan.lights { lights.push(l.clone()) }
+    let count = plan.instances.len()
+    let model_ids: Vec<u64> = Vec.with_capacity<u64>(count)
+    let model_index: Vec<u64> = Vec.with_capacity<u64>(count)
+    let matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(count)
+    let tints: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(count)
+    let world_heights: Vec<f32> = Vec.with_capacity<f32>(count)
+    let skip_ok: Vec<bool> = Vec.with_capacity<bool>(count)
+    for inst in plan.instances {
+        let mid = sang.scene.runtime.scene_loaded_model_id(loaded, inst.model) ?? 0u64
+        let mi = sang.scene.runtime.scene_loaded_model_index(loaded, inst.model)
+        let m = mi.unwrap_or(loaded.aliases.len())
+        let tr = scene_instance_transform(inst)
+        let matrix = sang.render.model_matrix(tr)
+        let h = if m < loaded.heights.len() { loaded.heights[m] } else { 0.0f32 }
+        skip_ok.push(scene_lod_instance_skip_ok(shadows_on, lights.view_of(), loaded, m, inst, matrix, shadow))
+        model_ids.push(mid)
+        model_index.push(m)
+        matrices.push(matrix)
+        tints.push(inst.tint)
+        world_heights.push(h * inst.scale)
+    }
     SceneStaticPrepared {
         plan: plan,
         fingerprint: loaded.fingerprint,
         model_ids: model_ids,
+        model_index: model_index,
         matrices: matrices,
         tints: tints,
+        world_heights: world_heights,
+        skip_ok: skip_ok,
         shadow: shadow,
     }
 }
@@ -215,6 +274,8 @@ pub enum StaticSubmitError {
     StaleModels,
     /// The GPU refused an instance submission.
     GpuRefused,
+    /// The caller's LOD hysteresis state does not match the instance count.
+    BadLodState,
 }
 
 /// Submits precomputed static instances through the GPU instance pipeline.
@@ -234,10 +295,262 @@ pub fn scene_submit_static(prepared: SceneStaticPrepared, loaded: sang.scene.run
     Result.Ok { value: () }
 }
 
+// --- Screen-size LOD submission ---------------------------------------------------------
+
+/// Hysteresis state sentinel: the next level choice is immediate (camera cut).
+pub const SCENE_LOD_FRESH: u64 = 18446744073709551615u64
+
+/// Per-instance LOD hysteresis state, owned by the caller. It carries the
+/// fingerprint of the instance list it was built for: when the prepared
+/// instances change (add, remove, move, reorder), the next submission resets
+/// every entry to SCENE_LOD_FRESH instead of applying another instance's history
+/// to the wrong instance.
+pub struct SceneLodState {
+    priv instances_fingerprint: u64
+    priv levels: Vec<u64>
+}
+
+/// FNV-1a 64 mixer constants (same as sang.proofs.ProofHasher), one field per
+/// round, over raw bits.
+priv const LOD_HASH_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const LOD_HASH_PRIME: u64 = 0x100000001b3u64
+
+@overflow(wrap)
+fn lod_hash_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * LOD_HASH_PRIME
+}
+
+fn lod_hash_f32(h: u64, v: f32) -> u64 {
+    lod_hash_u64(h, v.to_bits().to_u64())
+}
+
+fn lod_hash_str(h: u64, s: str) -> u64 {
+    let acc = h
+    let i = 0u64
+    while i < s.len() {
+        acc = lod_hash_u64(acc, s.byte(i).to_u64())
+        i += 1u64
+    }
+    acc
+}
+
+/// Fingerprint of the instance list a LOD state was built for: the instance
+/// count, then each instance identity and LOD-relevant fields (id, model,
+/// position, scale) folded one by one. Yaw, clip and tint do not influence
+/// the level choice, so they are not folded.
+fn scene_lod_instances_fingerprint(plan: sang.scene.runtime.SceneRuntimePlan) -> u64 {
+    let h = LOD_HASH_OFFSET
+    h = lod_hash_u64(h, plan.instances.len())
+    for inst in plan.instances {
+        h = lod_hash_str(h, inst.id)
+        h = lod_hash_str(h, inst.model)
+        h = lod_hash_f32(h, inst.position.x)
+        h = lod_hash_f32(h, inst.position.y)
+        h = lod_hash_f32(h, inst.position.z)
+        h = lod_hash_f32(h, inst.scale)
+    }
+    h
+}
+
+/// A new per-instance LOD hysteresis state for a preparation: every instance
+/// chooses immediately (camera cut).
+pub fn scene_lod_fresh_state(prepared: SceneStaticPrepared) -> SceneLodState {
+    let count = prepared.model_ids.len()
+    let levels: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0..count { levels.push(SCENE_LOD_FRESH) }
+    SceneLodState { instances_fingerprint: scene_lod_instances_fingerprint(prepared.plan), levels: levels }
+}
+
+/// Brings the state in line with a preparation, in place. Refuses with
+/// BadLodState when the entry count differs from the instance count (the
+/// state was built for another scene: rebuild it with scene_lod_fresh_state).
+/// When the instance list changed with the same count (move, reorder, swap),
+/// resets every entry to SCENE_LOD_FRESH so no instance inherits another
+/// one's history, and records the new fingerprint.
+pub fn SceneLodState.sync(mut s: SceneLodState, prepared: SceneStaticPrepared) -> Result<(), StaticSubmitError> {
+    if s.levels.len() != prepared.model_ids.len() { return Result.Err { error: .BadLodState } }
+    let fp = scene_lod_instances_fingerprint(prepared.plan)
+    if s.instances_fingerprint != fp {
+        for i in 0..s.levels.len() { s.levels[i] = SCENE_LOD_FRESH }
+        s.instances_fingerprint = fp
+    }
+    Result.Ok { value: () }
+}
+
+/// Level choice for one instance. A SCENE_LOD_FRESH previous state means no
+/// history (camera cut): the choice is immediate, without hysteresis. A
+/// projected size that is not strictly positive (empty or invalid bounds,
+/// degenerate camera, NaN) selects the most detailed level, so an instance is
+/// never coarsened or removed on a bad bound.
+pub fn scene_lod_choose(px: f32, below_px: [f32], previous: u64, hysteresis_px: f32) -> u64 {
+    if !(px > 0.0f32) { return 0u64 }
+    if previous == SCENE_LOD_FRESH { return sang.render.lod_select(px, below_px, 0u64, 0.0f32) }
+    sang.render.lod_select(px, below_px, previous, hysteresis_px)
+}
+
+/// Flags of the draw-nothing skip rule for one instance, grouped so the
+/// combination is explicit at call sites.
+@derive(Copy)
+pub struct SceneLodSkipFlags {
+    pub shadows_on: bool
+    pub casts_shadow: bool
+    pub in_shadow_volume: bool
+    pub emissive: bool
+    pub light_attached: bool
+}
+
+/// The skip rule of a draw-nothing level: an instance may be skipped only
+/// when it casts no shadow (shadows off, no-shadow model, or outside the
+/// shadow volume), has no emissive material and no attached light; otherwise
+/// the coarsest drawn level is kept.
+pub fn scene_lod_skip_ok(f: SceneLodSkipFlags) -> bool {
+    !(f.shadows_on && f.casts_shadow && f.in_shadow_volume) && !f.emissive && !f.light_attached
+}
+
+/// Model id to submit for a chosen level; 0 means draw nothing (skip the
+/// instance). A draw-nothing level falls back to the coarsest drawn level
+/// when the skip rule forbids skipping; out-of-range levels clamp to base.
+pub fn scene_lod_level_model(base_id: u64, lod_ids: [u64], level: u64, skip_ok: bool) -> u64 {
+    if level == 0u64 { return base_id }
+    let k = level - 1u64
+    if k >= lod_ids.len() { return base_id }
+    let id = lod_ids[k]
+    if id != 0u64 { return id }
+    if skip_ok { return 0u64 }
+    let j = lod_ids.len()
+    while j > 0u64 {
+        j -= 1u64
+        if lod_ids[j] != 0u64 { return lod_ids[j] }
+    }
+    base_id
+}
+
+/// The 8 world-space corners of an instance AABB (local bounds transformed
+/// by the instance matrix).
+fn scene_lod_world_corners(matrix: math.Mat4, lo: math.Vec3, hi: math.Vec3) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for xi in 0..2u64 {
+        for yi in 0..2u64 {
+            for zi in 0..2u64 {
+                let x = if xi == 0u64 { lo.x } else { hi.x }
+                let y = if yi == 0u64 { lo.y } else { hi.y }
+                let z = if zi == 0u64 { lo.z } else { hi.z }
+                out.push(math.Mat4.transform_point3(matrix, math.Vec3.new(x, y, z)))
+            }
+        }
+    }
+    out
+}
+
+/// Conservative shadow-volume test: true unless all 8 corners of the
+/// instance AABB lie strictly outside the same clip plane of the shadow
+/// light view-projection (trivial reject). Uncertain cases stay inside.
+fn scene_lod_in_shadow_volume(corners: [math.Vec3], light_vp: math.Mat4) -> bool {
+    let all_left = true
+    let all_right = true
+    let all_below = true
+    let all_above = true
+    let all_near = true
+    let all_far = true
+    let all_behind = true
+    for c in corners {
+        let clip = math.Mat4.mul_vec4(light_vp, math.Vec4.new(c.x, c.y, c.z, 1.0f32))
+        if !(clip.x < -clip.w) { all_left = false }
+        if !(clip.x > clip.w) { all_right = false }
+        if !(clip.y < -clip.w) { all_below = false }
+        if !(clip.y > clip.w) { all_above = false }
+        if !(clip.z < -clip.w) { all_near = false }
+        if !(clip.z > clip.w) { all_far = false }
+        if !(clip.w <= 0.0f32) { all_behind = false }
+    }
+    !(all_left || all_right || all_below || all_above || all_near || all_far || all_behind)
+}
+
+/// Whether a light is attached to the instance: its position lies in the
+/// instance world AABB expanded by the light range (conservative box test).
+/// A directional light has no position: it protects no instance by its box.
+fn scene_lod_light_attached(lights: [sang.scene.runtime.SceneLightPlan], corners: [math.Vec3]) -> bool {
+    let lo = corners[0u64]
+    let hi = corners[0u64]
+    for c in corners {
+        lo.x = std.num.min<f32>(lo.x, c.x)
+        lo.y = std.num.min<f32>(lo.y, c.y)
+        lo.z = std.num.min<f32>(lo.z, c.z)
+        hi.x = std.num.max<f32>(hi.x, c.x)
+        hi.y = std.num.max<f32>(hi.y, c.y)
+        hi.z = std.num.max<f32>(hi.z, c.z)
+    }
+    for l in lights {
+        if l.light_type == .Directional { continue }
+        let p = l.position
+        let r = l.range
+        if p.x >= lo.x - r && p.x <= hi.x + r && p.y >= lo.y - r && p.y <= hi.y + r && p.z >= lo.z - r && p.z <= hi.z + r { return true }
+    }
+    false
+}
+
+/// Per-instance skip eligibility, evaluated once at prepare time (the static
+/// path has a fixed shadow volume): the draw-nothing level may skip this
+/// instance only when scene_lod_skip_ok says so.
+fn scene_lod_instance_skip_ok(shadows_on: bool, lights: [sang.scene.runtime.SceneLightPlan], loaded: sang.scene.runtime.SceneLoadedModels, m: u64, inst: sang.scene.runtime.SceneInstancePlan, matrix: math.Mat4, shadow: SceneShadowPrepared) -> bool {
+    let casts = if m < loaded.casts_shadow.len() { loaded.casts_shadow[m] } else { true }
+    let emissive = if m < loaded.emissive.len() { loaded.emissive[m] } else { false }
+    let lo = if m < loaded.bounds_lo.len() { loaded.bounds_lo[m] } else { math.Vec3.ZERO }
+    let hi = if m < loaded.bounds_hi.len() { loaded.bounds_hi[m] } else { math.Vec3.ZERO }
+    let corners = scene_lod_world_corners(matrix, lo, hi)
+    let in_volume = if shadows_on && shadow.enabled { scene_lod_in_shadow_volume(corners.view_of(), shadow.light_vp) } else { false }
+    let attached = scene_lod_light_attached(lights, corners.view_of())
+    scene_lod_skip_ok(SceneLodSkipFlags { shadows_on: shadows_on, casts_shadow: casts, in_shadow_volume: in_volume, emissive: emissive, light_attached: attached })
+}
+
+/// LOD-aware variant of scene_submit_static: chooses the model level of each
+/// instance from its projected height (screen-size LOD, sang.render.lod_select)
+/// before submission, so the shadow pass and the color pass draw the same
+/// level (the choice precedes GpuGraph.gather). The hysteresis state is a
+/// caller-owned SceneLodState, synced with the preparation first (BadLodState
+/// on a count mismatch, reset to SCENE_LOD_FRESH when the instance list
+/// changed); SCENE_LOD_FRESH entries choose immediately (camera cut). When no
+/// model declares levels the submission is identical to scene_submit_static.
+pub fn scene_submit_static_lod(prepared: SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels, cam: sang.scene.runtime.SceneCameraPlan, viewport_height_px: f32, mut state: SceneLodState, hysteresis_px: f32) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
+    if prepared.fingerprint != loaded.fingerprint { return Result.Err { error: .StaleModels } }
+    match state.sync(prepared) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err { error: e },
+    }
+    let ortho = cam.projection == .Ortho
+    let px_per_m = if ortho { sang.render.lod_px_per_meter_ortho(viewport_height_px, cam.half_height) } else { 0.0f32 }
+    for i in 0..prepared.model_ids.len() {
+        let mid_base = prepared.model_ids[i]
+        if mid_base == 0u64 { return Result.Err { error: .GpuRefused } }
+        let m = prepared.model_index[i]
+        let mid = mid_base
+        if m < loaded.lod_below.len() && loaded.lod_below[m].len() > 0u64 {
+            let pxm = if ortho { px_per_m } else {
+                let d = cam.eye.sub(prepared.plan.instances[i].position)
+                let dist = std.f32.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+                sang.render.lod_px_per_meter_perspective(viewport_height_px, dist, cam.fov_deg)
+            }
+            let px = sang.render.lod_projected_px(prepared.world_heights[i], pxm)
+            let level = scene_lod_choose(px, loaded.lod_below[m].view_of(), state.levels[i], hysteresis_px)
+            state.levels[i] = level
+            mid = scene_lod_level_model(mid_base, loaded.lod_ids[m].view_of(), level, prepared.skip_ok[i])
+        }
+        if mid == 0u64 { continue }
+        let t = prepared.tints[i]
+        let tint = ui.Color { r: t.x, g: t.y, b: t.z, a: t.w }
+        if !sang.render.gpu_submit_static_instance(mid, prepared.matrices[i], tint) { return Result.Err { error: .GpuRefused } }
+    }
+    Result.Ok { value: () }
+}
+
 /// Requests every declared scene model from the existing resource registry.
 /// Returns one handle per model; fails when the request channel is full.
 pub fn scene_models_request(scene: sang.scene.SceneDoc, base_dir: str, mut reg: sang.core.resources.ResourceRegistry, req: std.sync.Channel<sang.render.ResourceRequest>) -> Result<Vec<sang.scene.runtime.SceneModelResource>, sang.scene.SceneError> {
-    let files = sang.scene.runtime.scene_models_files(scene, base_dir)
+    let files_res = sang.scene.runtime.scene_models_files(scene, base_dir)
+    let files = match move files_res {
+        .Ok(f) => f,
+        .Err(e) => return Result.Err { error: e },
+    }
     let out: Vec<sang.scene.runtime.SceneModelResource> = []
     for f in files {
         let rid = sang.core.resources.resource_request(mut reg, req, f.path.clone())
