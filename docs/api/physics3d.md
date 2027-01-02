@@ -120,7 +120,8 @@ vertex -> incident triangles adjacency (CSR, ascending lists) used by
 `max_compounds`, `max_meshes`, `max_heightfields`, `max_hull_points`,
 `max_compound_parts`, `max_mesh_indices`, `max_heightfield_cells`, `max_pairs`,
 `max_contacts`, `broadphase_margin`); `WorldConfig.DEFAULT` sizes a mid-size
-scene.
+scene: `max_mesh_indices` defaults to 300 000 indices (100 000 triangles
+per mesh); larger meshes fail with `CapacityFull` at `add_mesh`.
 
 Queries: `validate_shape`, `shape_local_aabb`, `shape_world_aabb`,
 `shape_support_local`, `shape_volume`. `build_convex_hull(points)`
@@ -377,8 +378,9 @@ anchor.
   sink one sub-step before the contact fires); heightfield pairs have one.
   The `ccd` clamp skips pairs without a distance query (trimesh, heightfield
   targets), so it does not close that gap.
-- Hinge joints only (see "Hinge joints" above). No ball, slider, weld or
-  distance joint, no character controller, ragdoll, cloth or snapshots yet.
+- Hinge and ball joints (see above). No slider, weld or distance joint,
+  no cone limit on balls, no character controller, ragdoll, cloth or
+  snapshots yet.
   Ray/sweep/overlap/closest-point/distance queries live in the separate
   `sang_physics.queries` package (see
   [physics-queries.md](physics-queries.md)); the read-only `World`

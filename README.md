@@ -310,7 +310,7 @@ ballistics against stacks, pins and breakable plates:
 | ![stand3](docs/images/stand3.gif) | ![stand4](docs/images/stand4.gif) |
 | Bottles and pins under fire | Breakable plates under fire |
 
-Current limits: hinge joints only (no ball, slider, weld, distance or ragdoll).
+Current limits: hinge and ball joints (no slider, weld, distance or ragdoll).
 Convex shapes against triangle meshes have a sample-point contact handler
 (`convex_mesh.blood`, candidates accelerated by a static per-mesh BVH): a pair
 with no sample within the margin gives an empty manifold (a large box
@@ -1027,8 +1027,9 @@ Known limits:
 - Windows is young: see the platforms above for what is not proven.
 - The visual physics (`sang.physics.visual` debris and corpses) is separate
   from real rigid bodies, which live in the optional [sang_physics](docs/api/physics3d.md) package
-  (`Rigid-body physics` above): hinge joints only, and convex shapes do not
-  collide against triangle meshes (explicit `UnsupportedPair` error).
+  (`Rigid-body physics` above): hinge and ball joints; convex shapes
+  collide against triangle meshes via sample-point contacts
+  (`convex_mesh.blood`, BVH-accelerated).
 - The dense grid counting sort (`sang_physics/grid_sort.blood`) is an XZ
   neighborhood index for many mobile points: fixed capacity chosen at
   construction, positions projected on the XZ plane, out-of-grid points
