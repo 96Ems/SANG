@@ -12,7 +12,7 @@ no script engine (see research note 08, section 3).
 - State: `EngineState` (tick, yaw, pitch, turn, tilt, paused, generation).
 - Input: an `Input` enum; `apply_input` then `tick` per fixed step.
 - Events: none. Triggers: none. Objectives: none. Identifiers: none.
-- Fingerprint: `engine_state_hash` in sang/proofs/replay.blood.
+- Fingerprint: `engine_state_hash` in examples/minimal/engine_replay.blood.
 
 ### Courier (examples/proofs/proofs.blood, `pf_courier`)
 

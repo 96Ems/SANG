@@ -71,7 +71,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 
 | Example package | Folder | Focus |
 |---|---|---|
-| `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock and isometric projection |
+| `minimal` | `examples/minimal/` | Deterministic fixed-timestep simulation, fixed clock, isometric projection and the base-engine replay adapter |
 | `crowd` | `examples/crowd/` | Staged battle scene on the full GPU path and benchmark matrix |
 | `street` | `examples/street/` | Night street scene, asynchronous loading, materials, lights, fog, rain, culling and cinematic `cine.scene` |
 | `static_dense` | `examples/static_dense/` | Dense static-decor capture and benchmark: 2000 instances of nine existing models, prepared submission path |

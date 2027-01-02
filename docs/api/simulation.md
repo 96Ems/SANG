@@ -11,7 +11,7 @@ bit-exact replays (`same_state()` compares bits). The 60 Hz constants
 `TICKS_PER_SECOND = 60`, `FRAME_NS = 16_666_667`, `FIXED_DT = 0.016666667f32`
 live in the core package `sang.core.time`. The demo `EngineState`, `Input` and
 fixed-step functions live in the pure witness package `minimal`
-(`examples/minimal/`, no UI/GPU/audio/render dependency; 3 tests: 2 pure witness tests and the isometric camera test using test_deps sang.render/math).
+(`examples/minimal/`, no UI/GPU/audio/render dependency; 8 tests: 2 pure witness tests, the isometric camera test using test_deps sang.render/math, and 5 base-engine replay adapter tests; the adapter depends on `sang.proofs`).
 
 | Item | Signature |
 |---|---|
@@ -22,6 +22,9 @@ fixed-step functions live in the pure witness package `minimal`
 | `tick` | `(mut s: minimal.EngineState) -> minimal.EngineState` — exactly one fixed step (unless paused) |
 | `toggle_pause` | `(mut s: minimal.EngineState) -> minimal.EngineState` — increments `generation` |
 | `same_state` | `(a, b: minimal.EngineState) -> bool` — compares **bits** (replays) |
+| `engine_state_hash` | `(s: minimal.EngineState) -> u64` — base-state fingerprint, adapter in `engine_replay.blood` |
+| `replay_input_default` | `(word: u32) -> minimal.Input` — log word mapping, adapter |
+| `replay_run_engine` | `(log, move initial, map) -> EngineReplay` — replays a log through `sang.proofs.replay_run`, adapter |
 
 Call pattern: `s = minimal.tick(mut s)`.
 

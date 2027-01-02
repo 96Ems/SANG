@@ -38,7 +38,7 @@ they run anywhere the simulation runs.
 - `ProofHasher`: FNV-1a 64 over state fields (`proof_hash_u64`, `proof_hash_f32`
   on bits, `proof_hash_i32`, `proof_hash_bool`, `proof_hash_bytes`). Mutating
   helpers work in place (repo convention). A game hashes its own state fields;
-  the engine provides `engine_state_hash` for the base `EngineState`.
+  the base-engine adapter in `examples/minimal` provides `engine_state_hash` for the base `EngineState`.
 - `ProofChain` + `proof_chain_new(seed)` + `proof_chain_step(chain, state_hash)`:
   advances the tick, mixes the state hash into the chain, returns the per-step
   fingerprint. Store the returned values in a `Vec<u64>` to compare runs.
@@ -55,10 +55,11 @@ they run anywhere the simulation runs.
   (BadMagic, Truncated, BadLength, Corrupt, BadFormat). Reads are bounded
   (REPLAY_MAX_BYTES). Writes go through `std.sys.Fs.write`; a replay is a proof
   artifact, not a save, so no .bak dance — corruption is detected on read.
-- `replay_run_engine(log, initial: EngineState, map: fn(u32) -> Input)`:
-  out-of-the-box determinism proof of the base engine tick; returns the final
-  state and the per-step fingerprints. `replay_input_default` maps word bits
-  0..5 to the `Input` variants.
+- Base-engine adapter, in `examples/minimal/engine_replay.blood` (not this
+  package): `replay_run_engine(log, initial: EngineState, map: fn(u32) -> Input)`
+  gives the out-of-the-box determinism proof of the base engine tick (final
+  state and per-step fingerprints); `replay_input_default` maps word bits 0..5
+  to the `Input` variants.
 - Minimization, caller-driven pure data (no closures needed):
   `MinimizeSession` + `minimize_begin(log, idle)` + `minimize_candidate(s)` +
   `minimize_feedback(s, still_fails)` + `minimize_result(s)`. Two phases: idle chunks
@@ -118,8 +119,8 @@ Exit codes mirror the `sang` command: 0 all proofs pass, 4 a proof failed,
 ## Lots
 
 1. This design doc.
-2. replay.blood: hasher, chain, engine_state_hash, first_divergence + tests.
-3. replay.blood: ReplayLog, file format, replay_run_engine + tests.
+2. replay.blood: hasher, chain, first_divergence + tests.
+3. replay.blood: ReplayLog, file format, replay_run + tests; the base-engine adapter lives in examples/minimal.
 4. replay.blood: replay_prefix, MinimizeSession (crash replay) + tests.
 5. walk_bot.blood: bot, input words, movement helper + tests.
 6. examples/proofs: the proof binary + tests + workspace member.
