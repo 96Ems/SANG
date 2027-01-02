@@ -520,3 +520,65 @@ test "crash: an unreadable counter is rebuilt from the report folders and never 
     }
 }
 
+
+@target(os: "linux")
+test "crash: a running marker of a living process is not a brutal end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp_dir = std.r#test.TempDir.with_prefix("crliving")?
+        defer std.r#test.TempDir.close_quiet(move temp_dir)
+        let d = temp_dir.path()
+        std.sys.Fs.write("${d}/journal.log", std.bytes.of_str("tick=1\n"))?
+        let pid = std.os.current_pid().to_u64()
+        let p = "${pid}"
+        // the writer itself is alive: another launch must not report a brutal end
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running ${p}"))?
+        assert !crash_prior_brutal_end(d)?
+        // a dead pid is a brutal end
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running 4000000000"))?
+        assert crash_prior_brutal_end(d)?
+        // clean and missing markers keep their meaning
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("clean"))?
+        assert !crash_prior_brutal_end(d)?
+        std.sys.Fs.remove("${d}/marker")?
+        assert crash_prior_brutal_end(d)?
+    }
+}
+
+test "crash: the clean end marks only its own running marker" {
+    provide { std.sys.MemFs } {
+        let d = "crown"
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.write("${d}/journal.log", std.bytes.of_str("tick=1\n"))?
+        let pid = std.os.current_pid().to_u64()
+        let mine = "${pid}"
+        let other = "${pid + 7u64}"
+        // another process's running marker is left untouched
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running ${other}"))?
+        crash_session_end_clean(d)?
+        let m1 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        let still = std.bytes.of_str("running ${other}")
+        assert cr_bytes_eq(m1.view_of(), still.view_of())
+        // our own running marker is marked clean
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running ${mine}"))?
+        crash_session_end_clean(d)?
+        let m2 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        let clean = std.bytes.of_str("clean")
+        assert cr_bytes_eq(m2.view_of(), clean.view_of())
+        // a legacy marker without pid is marked clean as before
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running"))?
+        crash_session_end_clean(d)?
+        let m3 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        assert cr_bytes_eq(m3.view_of(), clean.view_of())
+        // begin writes a running marker carrying this process id
+        crash_session_begin(d)?
+        let m4 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        let running = std.bytes.of_str("running ${mine}")
+        assert cr_bytes_eq(m4.view_of(), running.view_of())
+        // without /proc (MemFs) liveness is unknown and the historical
+        // behavior is kept: a running marker answers brutal end
+        assert crash_prior_brutal_end(d)?
+        crash_session_end_clean(d)?
+        assert !crash_prior_brutal_end(d)?
+    }
+}
+

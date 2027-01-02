@@ -198,7 +198,15 @@ Blood has no native crash handler, so crash reports cover typed errors raised
 to the root and brutal ends (trap, kill). Inputs and the readable journal are
 written along the way; a clean end writes a marker. The next launch detects a
 missing clean marker with crash_prior_brutal_end, which accepts either an
-input file or a journal as evidence of the interrupted session.
+input file or a journal as evidence of the interrupted session. The marker of
+a running session carries the writer's process id (`running <pid>`): a launch
+that finds the marker of a still-living process answers false instead of
+reporting a false brutal end (liveness is read from /proc on Linux; without
+/proc the historical behavior is kept), and a clean end leaves another
+process's running marker untouched. Known limits: two programs sharing one
+folder still share one marker file, so one program's brutal end can be masked
+by the other's clean end, and a reused pid can hide a brutal end (never
+invent one).
 
 | Item | Signature |
 |---|---|
@@ -209,8 +217,8 @@ input file or a journal as evidence of the interrupted session.
 | crash_journal_flush_file | write the bounded tail and its truncation metadata |
 | crash_journal_bytes / crash_journal_read_file | journal bytes in memory / bounded read of the file |
 | crash_journal_read_truncated | read the persisted truncation flag; missing or unknown metadata is conservatively true |
-| crash_session_begin / crash_session_end_clean | mark the session running / clean in dir |
-| crash_prior_brutal_end | fn (dir: str) -> bool: inputs or journal present without the clean marker |
+| crash_session_begin / crash_session_end_clean | mark the session running (marker `running <pid>` with the writer process id) / clean in dir; the clean end leaves another process's running marker untouched |
+| crash_prior_brutal_end | fn (dir: str) -> bool: inputs or journal present without the clean marker; a `running <pid>` marker of a still-living process answers false (liveness read from /proc on Linux; without /proc the historical behavior is kept) |
 | CrashReport | game, versions, build, system, GPU, process error, expected replay_error, cause, seed, origin step and fingerprint, journal, replay, and the three truncation flags |
 | crash_report_write | write a new `report-<n>` folder (absolute report number `n`, created exclusively so two programs never share one; an unreadable or truncated `counter.bin` is rebuilt from the folders on disk): report.txt, report.bin (format 3) and the separate inputs.bin |
 | CrashFailure | callback outcome: error, step, fingerprint, optional first_divergence, and incomplete |
