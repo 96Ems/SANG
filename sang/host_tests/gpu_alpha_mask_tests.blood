@@ -5,7 +5,8 @@ namespace sang.host_tests
 // column is transparent and right column opaque. Front/back captures check
 // the cutout and the back-face normal flip; an otherwise identical OPAQUE
 // model is the control. The shadow-map comparison proves the depth pass
-// discards too. A pure test measures the sparse-foliage mipmap limit.
+// discards too. Pure and GPU tests prove coverage-preserving MASK mipmaps,
+// independent cutoff variants, unchanged OPAQUE sources and distant foliage.
 
 priv fn amask_vertex(x: f32, y: f32, u: f32, v: f32) -> sang.core.render_api.GpuSkinVertex {
     sang.core.render_api.GpuSkinVertex {
@@ -246,15 +247,12 @@ test "gpu alpha: MASK cutout front/back, back normal and shadow discard" {
     }
 }
 
-test "gpu alpha: sparse foliage coverage disappears at a coarse mip" {
-    // 8x8 RGBA with 16 opaque texels (25% coverage), the rest transparent.
-    // The real color mip chain averages alpha down to one texel: alpha 64/255
-    // is below the default 0.5 cutoff, so the whole coarse quad is discarded.
+priv fn amask_sparse_chain() -> Vec<u8> {
     let rgba: Vec<u8> = []
     for i in 0..64u64 {
-        rgba.push(255u8)
-        rgba.push(255u8)
-        rgba.push(255u8)
+        rgba.push(40u8)
+        rgba.push(220u8)
+        rgba.push(80u8)
         rgba.push(if i < 16u64 { 255u8 } else { 0u8 })
     }
     let img = sang.assets.textures.GpuTexImage {
@@ -263,11 +261,171 @@ test "gpu alpha: sparse foliage coverage disappears at a coarse mip" {
         format: sang.assets.textures.GPU_TEX_FMT_PNG,
         rgba: rgba,
     }
-    let chain = sang.assets.textures.tex_packed_chain(move img)
-    let offset = sang.render.tex_level_offset(8u64, 8u64, 3u64)
-    let alpha = chain[offset + 3u64].to_u64()
-    assert alpha == 64u64
-    assert alpha < 128u64
+    sang.assets.textures.tex_packed_chain(move img)
+}
+
+priv fn amask_cutoff_bits(cutoff: f32) -> u32 {
+    let material = amask_material(true)
+    material.alpha_cutoff = cutoff
+    let flags = sang.render.gpu_model_material_from_glb(material).flags
+    (flags >> 8u32) & 0xFFFFFFu32
+}
+
+priv fn amask_register_chain(chain: Vec<u8>, cutoff_bits: u32) -> u64 needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    let a = sang.core.render_api.GpuHost.array_new()
+    assert a != 0u32
+    assert sang.core.render_api.GpuHost.set_u8(a, 1u64, chain.view_of()) != 0u64
+    sang.render.gpu_texture_register_staged(sang.render.GpuStagedTexture {
+        width: 8u64,
+        height: 8u64,
+        levels: 4u64,
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        sampler: sang.assets.gltf.glb_sampler_default(),
+        a_pixels: a,
+        normal: 0u32,
+        alpha_cutoff_bits: cutoff_bits,
+    })
+}
+
+priv fn amask_level_size(size: u64, level: u64) -> u64 { std.num.max(size >> level.to_u32(), 1u64) }
+
+priv fn amask_coverage(tex: u64, level: u64, threshold: u64) -> u64 needs { sang.core.render_api.GpuHost } {
+    let w = amask_level_size(8u64, level)
+    let h = amask_level_size(8u64, level)
+    let count = 0u64
+    for y in 0..h {
+        for x in 0..w {
+            let pixel = sang.render.gpu_tex_read_pixel(tex, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+            if pixel.3 >= threshold { count += 1u64 }
+        }
+    }
+    count
+}
+
+priv fn amask_assert_chain(tex: u64, chain: [u8]) needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    for level in 0..4u64 {
+        let w = amask_level_size(8u64, level)
+        let h = amask_level_size(8u64, level)
+        let offset = sang.render.tex_level_offset(8u64, 8u64, level)
+        for y in 0..h {
+            for x in 0..w {
+                let at = offset + (y * w + x) * 4u64
+                let pixel = sang.render.gpu_tex_read_pixel(tex, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                assert pixel.0 == chain[at].to_u64()
+                assert pixel.1 == chain[at + 1u64].to_u64()
+                assert pixel.2 == chain[at + 2u64].to_u64()
+                assert pixel.3 == chain[at + 3u64].to_u64()
+            }
+        }
+    }
+}
+
+priv fn amask_assert_variant_pixels(original: u64, adjusted: u64, again: u64) needs { sang.core.render_api.GpuHost, std.test.Asserts } {
+    for level in 0..4u64 {
+        let w = amask_level_size(8u64, level)
+        let h = amask_level_size(8u64, level)
+        for y in 0..h {
+            for x in 0..w {
+                let a = sang.render.gpu_tex_read_pixel(original, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                let b = sang.render.gpu_tex_read_pixel(adjusted, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                let c = sang.render.gpu_tex_read_pixel(again, level, x, y) ?? (0u64, 0u64, 0u64, 0u64)
+                assert a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+                assert b.0 == c.0 && b.1 == c.1 && b.2 == c.2 && b.3 == c.3
+                if level == 0u64 { assert a.3 == b.3 }
+            }
+        }
+    }
+}
+
+test "gpu alpha: coverage-preserving mips keep 25 percent and source bytes" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let chain = amask_sparse_chain()
+        let original = amask_register_chain(chain, sang.render.GPU_TEX_ALPHA_ORIGINAL)
+        let adjusted = amask_register_chain(chain, amask_cutoff_bits(0.5f32))
+        let again = amask_register_chain(chain, amask_cutoff_bits(0.5f32))
+        assert original != 0u64 && adjusted != 0u64 && again != 0u64
+        let ids: Vec<u64> = [original, adjusted, again]
+        defer sang.render.gpu_free_textures(ids.view_of())
+        assert sang.render.gpu_tex_count() == 3u64
+        amask_assert_chain(original, chain.view_of())
+        amask_assert_variant_pixels(original, adjusted, again)
+        assert amask_coverage(original, 0u64, 128u64) == 16u64
+        assert amask_coverage(original, 1u64, 128u64) == 4u64
+        assert amask_coverage(original, 2u64, 128u64) == 2u64
+        assert amask_coverage(adjusted, 0u64, 128u64) == 16u64
+        assert amask_coverage(adjusted, 1u64, 128u64) == 4u64
+        assert amask_coverage(adjusted, 2u64, 128u64) == 1u64
+        assert amask_coverage(adjusted, 3u64, 128u64) == 0u64
+        let msg = "alpha_mip original_l2="
+        std.text.push_u64(mut msg, amask_coverage(original, 2u64, 128u64))
+        msg.push(" adjusted_l2=")
+        std.text.push_u64(mut msg, amask_coverage(adjusted, 2u64, 128u64))
+        msg.push(" adjusted_l1=")
+        std.text.push_u64(mut msg, amask_coverage(adjusted, 1u64, 128u64))
+        msg.push(" adjusted_l0=")
+        std.text.push_u64(mut msg, amask_coverage(adjusted, 0u64, 128u64))
+        std.sys.Stdio.eprintln(msg)
+    }
+}
+
+priv fn amask_cutoff_data() -> sang.render.GpuModelData {
+    let quarter = amask_material(true)
+    quarter.alpha_cutoff = 0.25f32
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [
+        sang.render.gpu_model_material_from_glb(amask_material(true)),
+        sang.render.gpu_model_material_from_glb(amask_material(false)),
+        sang.render.gpu_model_material_from_glb(quarter),
+        sang.render.gpu_model_material_from_glb(amask_material(true)),
+    ]
+    sang.render.GpuModelData {
+        vertices: [],
+        indices: [],
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 4u64,
+        mat_gltf_textures: [1u64, 1u64, 1u64, 1u64],
+    }
+}
+
+test "gpu alpha: direct bind separates cutoffs and preserves opaque source" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let chain = amask_sparse_chain()
+        let original = amask_register_chain(chain, sang.render.GPU_TEX_ALPHA_ORIGINAL)
+        assert original != 0u64
+        defer sang.render.gpu_free_texture(original)
+        let (bound, created) = sang.render.gpu_model_bind_alpha_textures(amask_cutoff_data(), [original])?
+        defer sang.render.gpu_free_textures(created.view_of())
+        assert created.len() == 2u64
+        assert bound.slot_textures.len() == 3u64
+        assert bound.slot_textures[0u64] == created[0u64]
+        assert bound.slot_textures[1u64] == original
+        assert bound.slot_textures[2u64] == created[1u64]
+        assert bound.mat_slots[0u64] == 0u32
+        assert bound.mat_slots[1u64] == 1u32
+        assert bound.mat_slots[2u64] == 2u32
+        assert bound.mat_slots[3u64] == 0u32
+        amask_assert_chain(original, chain.view_of())
+        assert amask_coverage(created[0u64], 2u64, 128u64) == 1u64
+        assert amask_coverage(created[1u64], 2u64, 64u64) == 1u64
+        assert amask_coverage(original, 2u64, 128u64) == 2u64
+        assert amask_coverage(original, 3u64, 64u64) == 1u64
+        assert amask_coverage(created[1u64], 3u64, 64u64) == 0u64
+        let (opaque_bound, no_created) = sang.render.gpu_model_bind_alpha_textures(amask_data(false), [original])?
+        assert no_created.len() == 0u64
+        assert opaque_bound.slot_textures.len() == 1u64
+        assert opaque_bound.slot_textures[0u64] == original
+        let msg = "alpha_bind variants="
+        std.text.push_u64(mut msg, created.len())
+        msg.push(" slots=")
+        std.text.push_u64(mut msg, bound.slot_textures.len())
+        msg.push(" half_l2=")
+        std.text.push_u64(mut msg, amask_coverage(created[0u64], 2u64, 128u64))
+        msg.push(" quarter_l2=")
+        std.text.push_u64(mut msg, amask_coverage(created[1u64], 2u64, 64u64))
+        std.sys.Stdio.eprintln(msg)
+    }
 }
 
 priv fn amask_mixed_material(mask: bool, double: bool) -> sang.assets.gltf.GlbMaterial {
@@ -389,6 +547,123 @@ test "gpu alpha: mixed model uses discard pipelines only for MASK ranges" {
         assert opaque_single > 240.0f32
         assert mask_double > 80.0f32 && mask_double < 180.0f32
         assert opaque_double > 240.0f32
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+priv fn amask_distant_chain() -> Vec<u8> {
+    let rgba: Vec<u8> = []
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            rgba.push(40u8)
+            rgba.push(220u8)
+            rgba.push(80u8)
+            rgba.push(if (x + y) % 2u64 == 0u64 { 128u8 } else { 0u8 })
+        }
+    }
+    let img = sang.assets.textures.GpuTexImage {
+        width: 8u64,
+        height: 8u64,
+        format: sang.assets.textures.GPU_TEX_FMT_PNG,
+        rgba: rgba,
+    }
+    sang.assets.textures.tex_packed_chain(move img)
+}
+
+priv fn amask_distant_data() -> sang.render.GpuModelData {
+    let vertices: Vec<sang.core.render_api.GpuSkinVertex> = [
+        amask_vertex(-4.0f32, -4.0f32, 0.0f32, 0.0f32),
+        amask_vertex(4.0f32, -4.0f32, 4.0f32, 0.0f32),
+        amask_vertex(4.0f32, 4.0f32, 4.0f32, 4.0f32),
+        amask_vertex(-4.0f32, 4.0f32, 0.0f32, 4.0f32),
+    ]
+    let materials: Vec<sang.core.render_api.GpuModelMaterial> = [sang.render.gpu_model_material_from_glb(amask_material(true))]
+    sang.render.GpuModelData {
+        vertices: vertices,
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        materials: materials,
+        joint_count: 0u64,
+        primitive_count: 1u64,
+        mat_gltf_textures: [1u64],
+    }
+}
+
+priv fn amask_green_count(img: [u8]) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i + 4u64 <= img.len() {
+        let r = img[i].to_u64()
+        let g = img[i + 1u64].to_u64()
+        let b = img[i + 2u64].to_u64()
+        if g > 80u64 && g > r + 20u64 && g > b + 20u64 { count += 1u64 }
+        i += 4u64
+    }
+    count
+}
+
+test "gpu alpha: distant foliage keeps coverage in the adjusted mip chain" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 640u64
+        let h = 360u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-alpha-distant", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let chain = amask_distant_chain()
+        let original = amask_register_chain(chain, sang.render.GPU_TEX_ALPHA_ORIGINAL)
+        assert original != 0u64
+        defer sang.render.gpu_free_texture(original)
+        sang.render.gpu_set_textures_enabled(true)
+        let old_data = amask_distant_data()
+        let old_model = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move old_data, [original])?)
+        assert old_model != 0u64
+        defer sang.render.gpu_free_model(old_model)
+        let (new_bound, created) = sang.render.gpu_model_bind_alpha_textures(amask_distant_data(), [original])?
+        assert created.len() == 1u64
+        defer sang.render.gpu_free_textures(created.view_of())
+        let new_model = sang.render.gpu_upload_static_model(new_bound)
+        assert new_model != 0u64
+        defer sang.render.gpu_free_model(new_model)
+        let old_pixel = sang.render.gpu_tex_read_pixel(original, 3u64, 0u64, 0u64) ?? (0u64, 0u64, 0u64, 0u64)
+        let new_pixel = sang.render.gpu_tex_read_pixel(created[0u64], 3u64, 0u64, 0u64) ?? (0u64, 0u64, 0u64, 0u64)
+        assert old_pixel.3 == 64u64
+        assert new_pixel.3 == 128u64
+        assert amask_coverage(original, 1u64, 128u64) == 0u64
+        assert amask_coverage(created[0u64], 1u64, 128u64) == 8u64
+        assert amask_coverage(created[0u64], 2u64, 128u64) == 2u64
+        assert amask_coverage(created[0u64], 3u64, 128u64) == 1u64
+
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 1.0f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ALBEDO)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.0f32, 0.0f32, 1.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32)]
+        let cam = sang.render.ortho_camera(math.Vec3.new(0.0f32, 0.0f32, 10.0f32), math.Vec3.ZERO, math.Vec3.Y, 1024.0f32, 0.1f32, 100.0f32)
+        let vp = sang.render.ortho_view_projection(cam, w.to_f32(), h.to_f32())
+        let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        let before = amask_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, old_model, lights.view_of(), w, h)
+        let after = amask_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, new_model, lights.view_of(), w, h)
+        let before_green = amask_green_count(before.view_of())
+        let after_green = amask_green_count(after.view_of())
+        amask_dump("foliage-before", before.view_of(), w, h)
+        amask_dump("foliage-after", after.view_of(), w, h)
+        let msg = "alpha_distant before_green="
+        std.text.push_u64(mut msg, before_green)
+        msg.push(" after_green=")
+        std.text.push_u64(mut msg, after_green)
+        msg.push(" old_l3=")
+        std.text.push_u64(mut msg, old_pixel.3)
+        msg.push(" new_l3=")
+        std.text.push_u64(mut msg, new_pixel.3)
+        std.sys.Stdio.eprintln(msg)
+        assert before_green == 0u64
+        assert after_green > 0u64
         assert sang.render.gpu_last_error() == 0u64
     }
 }

@@ -322,10 +322,14 @@ normal-maps.md (PBR section).
   BLEND and unknown modes remain typed refusals (error 50). The cutoff is
   packed in the upper 24 bits of `GpuModelMaterial.flags`, so the public
   `@repr(C)` material layout is unchanged. OPAQUE materials do not take the
-  discard branch and keep their previous output bit for bit. Coarse mipmaps
-  still box-average alpha: 25 % opaque coverage on an 8x8 card becomes alpha
-  64/255 in the 1x1 level 3 and is discarded at the default 0.5 cutoff. The
-  measured sparse-foliage limit and its mitigations are in `normal-maps.md`.
+  discard branch and keep their previous output bit for bit. MASK base-colour
+  textures receive independent coverage-preserving mip variants per exact
+  cutoff at staged registration. Level 0, RGB bytes, OPAQUE users and non-MASK
+  textures keep their original bytes; synchronous and progressive loaders
+  produce the same chains and logical slots. A level keeps the base survivor
+  fraction rounded half-up to a whole texel, so a fraction that a small level
+  cannot represent is an explicit boundary, not a silent global filter change.
+  The measured coverage and distant-foliage proofs are in `normal-maps.md`.
 
 ### Viewer and proofs
 
