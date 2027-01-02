@@ -12,7 +12,9 @@ namespace sang.host_tests
 // Checks: MR G/B really read, WET alone with MODEL_WET off leaves the model
 // G-buffer unchanged, MODEL_WET on makes concrete smoother and darker while
 // metal albedo stays byte-identical. PNG dumps are best-effort under out/.
-// The same test measures alternated off/on GPU cost at 1920x1080.
+// A functional twin runs these pixel checks in software CI. The original
+// cost twin is @tag("bench") and measures alternated off/on GPU cost at
+// 1920x1080; --skip-tag bench excludes that cost twin, not the functional one.
 
 priv fn mwet_vertex(x: f32, z: f32, u: f32, v: f32) -> sang.core.render_api.GpuSkinVertex {
     sang.core.render_api.GpuSkinVertex {
@@ -212,6 +214,134 @@ test "gpu_env: model wet flag (default off, setter read-back)" {
     }
 }
 
+test "gpu_env: model wet reads the real MR map, darkens concrete and spares metal" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 1920u64
+        let h = 1080u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-env-model-wet", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let mr_png = mwet_mr_png()
+        let mr = sang.render.gpu_upload_data_texture(mr_png.view_of(), sang.assets.textures.GPU_TEX_FMT_PNG, sang.assets.gltf.glb_sampler_default())
+        assert mr != 0u64
+        defer sang.render.gpu_free_texture(mr)
+        sang.render.gpu_set_textures_enabled(true)
+        let cd = mwet_data(false)
+        let concrete = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move cd, [mr])?)
+        assert concrete != 0u64
+        defer sang.render.gpu_free_model(concrete)
+        let md = mwet_data(true)
+        let metal = sang.render.gpu_upload_static_model(sang.render.gpu_model_bind_textures(move md, [mr])?)
+        assert metal != 0u64
+        defer sang.render.gpu_free_model(metal)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 1.0f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_env_set_colors(math.Vec3.new(0.30f32, 0.36f32, 0.50f32), math.Vec3.new(0.12f32, 0.11f32, 0.18f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 1.0f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(-0.4f32, 0.8f32, 0.45f32), math.Vec3.new(0.9f32, 0.92f32, 1.0f32), 1.2f32)]
+        let cam = sang.render.iso_camera(math.Vec3.new(0.0f32, 5.0f32, 0.0f32), 30.0f32, 30.0f32)
+        let vp = sang.render.ortho_view_projection(cam, w.to_f32(), h.to_f32())
+        let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        let one_c: Vec<u64> = [concrete]
+        let one_m: Vec<u64> = [metal]
+
+        // Dry read-back of the real map: G separates the roughness values and
+        // B separates dielectric from metal (material factors are both 1).
+        sang.render.gpu_env_set_wet_enabled(false)
+        sang.render.gpu_env_set_model_wet_enabled(false)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ROUGHNESS)
+        let dry_c_r_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_c.view_of(), lights.view_of(), w, h)
+        let dry_m_r_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_m.view_of(), lights.view_of(), w, h)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_METALLIC)
+        let dry_c_m_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_c.view_of(), lights.view_of(), w, h)
+        let dry_m_m_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_m.view_of(), lights.view_of(), w, h)
+        let dry_c_r = mwet_mean(dry_c_r_img.view_of(), w, h, 0u64, 20u64)
+        let dry_m_r = mwet_mean(dry_m_r_img.view_of(), w, h, 0u64, 20u64)
+        let dry_c_m = mwet_mean(dry_c_m_img.view_of(), w, h, 0u64, 20u64)
+        let dry_m_m = mwet_mean(dry_m_m_img.view_of(), w, h, 0u64, 20u64)
+        assert dry_c_r > dry_m_r + 30.0f32
+        assert dry_m_m > dry_c_m + 100.0f32
+
+        // Existing behavior: WET on but MODEL_WET off leaves the model
+        // G-buffer byte-identical to dry. This is the compatibility guard.
+        sang.render.gpu_env_set_wet_enabled(true)
+        sang.render.gpu_env_set_wetness(1.0f32)
+        sang.render.gpu_env_set_model_wet_enabled(false)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ROUGHNESS)
+        let off_c_r_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_c.view_of(), lights.view_of(), w, h)
+        let off_m_r_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_m.view_of(), lights.view_of(), w, h)
+        assert mwet_gap(dry_c_r_img.view_of(), off_c_r_img.view_of()) == 0.0f32
+        assert mwet_gap(dry_m_r_img.view_of(), off_m_r_img.view_of()) == 0.0f32
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ALBEDO)
+        let off_c_a_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_c.view_of(), lights.view_of(), w, h)
+        let off_m_a_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_m.view_of(), lights.view_of(), w, h)
+
+        // Opt in: concrete gets smoother and darker; metal keeps its albedo
+        // byte for byte (water still smooths it, but never darkens its F0).
+        sang.render.gpu_env_set_model_wet_enabled(true)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ROUGHNESS)
+        let on_c_r_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_c.view_of(), lights.view_of(), w, h)
+        let on_m_r_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_m.view_of(), lights.view_of(), w, h)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ALBEDO)
+        let on_c_a_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_c.view_of(), lights.view_of(), w, h)
+        let on_m_a_img = mwet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, one_m.view_of(), lights.view_of(), w, h)
+        let off_c_r = mwet_mean(off_c_r_img.view_of(), w, h, 0u64, 20u64)
+        let on_c_r = mwet_mean(on_c_r_img.view_of(), w, h, 0u64, 20u64)
+        let off_m_r = mwet_mean(off_m_r_img.view_of(), w, h, 0u64, 20u64)
+        let on_m_r = mwet_mean(on_m_r_img.view_of(), w, h, 0u64, 20u64)
+        let off_c_a = mwet_rgb_mean(off_c_a_img.view_of(), w, h, 20u64)
+        let on_c_a = mwet_rgb_mean(on_c_a_img.view_of(), w, h, 20u64)
+        let off_c_al = (off_c_a.x + off_c_a.y + off_c_a.z) / 3.0f32
+        let on_c_al = (on_c_a.x + on_c_a.y + on_c_a.z) / 3.0f32
+        let metal_albedo_gap = mwet_gap(off_m_a_img.view_of(), on_m_a_img.view_of())
+        assert on_c_r + 20.0f32 < off_c_r
+        assert on_c_al + 0.5f32 < off_c_al
+        assert metal_albedo_gap == 0.0f32
+
+        let msg = "model_wet dry_rough_c="
+        std.text.push_f32(mut msg, dry_c_r, 2u8)
+        msg.push(" dry_rough_m=")
+        std.text.push_f32(mut msg, dry_m_r, 2u8)
+        msg.push(" dry_metal_c=")
+        std.text.push_f32(mut msg, dry_c_m, 2u8)
+        msg.push(" dry_metal_m=")
+        std.text.push_f32(mut msg, dry_m_m, 2u8)
+        msg.push(" rough_c_off=")
+        std.text.push_f32(mut msg, off_c_r, 2u8)
+        msg.push(" rough_c_on=")
+        std.text.push_f32(mut msg, on_c_r, 2u8)
+        msg.push(" rough_m_off=")
+        std.text.push_f32(mut msg, off_m_r, 2u8)
+        msg.push(" rough_m_on=")
+        std.text.push_f32(mut msg, on_m_r, 2u8)
+        msg.push(" albedo_c_off=")
+        std.text.push_f32(mut msg, off_c_al, 2u8)
+        msg.push(" albedo_c_on=")
+        std.text.push_f32(mut msg, on_c_al, 2u8)
+        msg.push(" albedo_m_gap=")
+        std.text.push_f32(mut msg, metal_albedo_gap, 4u8)
+        std.sys.Stdio.eprintln(msg)
+        mwet_dump("concrete-albedo-off", off_c_a_img.view_of(), w, h)
+        mwet_dump("concrete-albedo-on", on_c_a_img.view_of(), w, h)
+        mwet_dump("metal-albedo-off", off_m_a_img.view_of(), w, h)
+        mwet_dump("metal-albedo-on", on_m_a_img.view_of(), w, h)
+        mwet_dump("concrete-rough-off", off_c_r_img.view_of(), w, h)
+        mwet_dump("concrete-rough-on", on_c_r_img.view_of(), w, h)
+
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
+
+// Cost twin: CI skips this timing run with --skip-tag bench; the
+// functional twin above keeps the pixel proofs in the software job.
+@tag("bench")
 test "gpu_env: model wet reads the real MR map, darkens concrete, spares metal, alternated cost" {
     provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
         let w = 1920u64
