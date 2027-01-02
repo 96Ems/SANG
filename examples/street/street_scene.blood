@@ -87,6 +87,9 @@ pub struct StreetState {
     pub time: f32
     pub hound: StreetActorState
     pub wasp: StreetActorState
+    pub day: f32
+    pub rain: f32
+    pub interior: bool
 }
 
 pub struct StreetRig {
@@ -313,10 +316,43 @@ pub fn street_wasp(t: f32) -> StreetActorState {
     street_idle_state(pos, yaw, u)
 }
 
+/// One row of the 90 s phase table: day factor (0 = night, 1 = full day),
+/// rain factor (0 = dry, 1 = full rain) and whether the camera sits inside.
+@derive(Copy)
+pub struct StreetPhase {
+    pub day: f32
+    pub rain: f32
+    pub interior: bool
+}
+
+/// Length of one phase on the fixed grid: 15 s at 60 Hz.
+pub const STREET_PHASE_TICKS: u64 = 900u64
+
+/// Number of phases in the 90 s reference run.
+pub const STREET_PHASE_COUNT: u64 = 6u64
+
+/// Phase of a tick, pure: six 15 s segments over the 90 s reference run -
+/// night+rain outside (the historical scene), day+rain outside, day+dry
+/// outside, night+dry outside, day+dry inside, night+rain inside. Ticks past
+/// the table keep the last phase.
+pub fn street_phase_at(tick: u64) -> StreetPhase {
+    let seg = tick / STREET_PHASE_TICKS
+    let s = seg
+    if s >= STREET_PHASE_COUNT { s = STREET_PHASE_COUNT - 1u64 }
+    if s == 0u64 { return StreetPhase { day: 0.0f32, rain: 1.0f32, interior: false } }
+    if s == 1u64 { return StreetPhase { day: 1.0f32, rain: 1.0f32, interior: false } }
+    if s == 2u64 { return StreetPhase { day: 1.0f32, rain: 0.0f32, interior: false } }
+    if s == 3u64 { return StreetPhase { day: 0.0f32, rain: 0.0f32, interior: false } }
+    if s == 4u64 { return StreetPhase { day: 1.0f32, rain: 0.0f32, interior: true } }
+    StreetPhase { day: 0.0f32, rain: 1.0f32, interior: true }
+}
+
 pub fn street_state(tick: u64) -> StreetState {
     let t = tick.to_f32() * sang.core.time.FIXED_DT
-    StreetState { tick: tick, time: t, hound: street_hound(t), wasp: street_wasp(t) }
+    let phase = street_phase_at(tick)
+    StreetState { tick: tick, time: t, hound: street_hound(t), wasp: street_wasp(t), day: phase.day, rain: phase.rain, interior: phase.interior }
 }
+
 
 /// Tick on the fixed 60 Hz grid nearest to a time in seconds.
 pub fn street_tick_at_time(seconds: f32) -> u64 {
@@ -414,6 +450,9 @@ pub fn street_lights(plan: sang.scene.runtime.SceneRuntimePlan, state: StreetSta
             l.intensity = l.intensity * (0.94f32 + 0.06f32 * std.f32.sin(state.time * 1.7f32 + 2.3f32))
         } else if l.id == "brazier_fire" {
             l.intensity = l.intensity * (0.82f32 + 0.18f32 * std.f32.sin(state.time * 9.3f32 + 1.1f32) * std.f32.sin(state.time * 3.7f32))
+        }
+        if state.day > 0.0f32 && l.light_type != .Directional {
+            l.intensity = l.intensity * (1.0f32 - 0.9f32 * state.day)
         }
         lights.push(sang.scene.render.scene_light_gpu(l))
     }
@@ -630,7 +669,11 @@ pub fn street_load_async(mut sh: ui.Window) -> Result<StreetLoaded, str> needs {
         .Ok(p) => p,
         .Err(e) => return Result.Err { error: e },
     }
-    let files = sang.scene.runtime.scene_models_files(doc.clone(), STREET_SCENE_DIR)
+    let files_res = sang.scene.runtime.scene_models_files(doc.clone(), STREET_SCENE_DIR)
+    let files = match move files_res {
+        .Ok(f) => f,
+        .Err(e) => return Result.Err { error: sang.scene.scene_error_format(e, STREET_SCENE_DIR) },
+    }
     let paths: Vec<str> = Vec.with_capacity<str>(files.len())
     for f in files { paths.push(f.path.clone()) }
     let n = paths.len()
@@ -710,7 +753,8 @@ pub fn street_load_async(mut sh: ui.Window) -> Result<StreetLoaded, str> needs {
     }
     let aliases: Vec<str> = Vec.with_capacity<str>(files.len())
     for f in files { aliases.push(f.alias.clone()) }
-    let model_set = sang.scene.runtime.SceneLoadedModels { aliases: aliases, paths: paths.clone(), model_ids: mids, tex_ids: [], fingerprint: sang.scene.runtime.scene_loaded_fingerprint(mids.view_of()) }
+    // The async path does not load declared lod levels (sync path only).
+    let model_set = sang.scene.runtime.SceneLoadedModels { aliases: aliases, paths: paths.clone(), model_ids: mids, tex_ids: [], fingerprint: sang.scene.runtime.scene_loaded_fingerprint(mids.view_of()), heights: [], bounds_lo: [], bounds_hi: [], emissive: [], casts_shadow: [], lod_below: [], lod_ids: [] }
     street_build_loaded(move model_set, move plan)
 }
 
@@ -740,7 +784,11 @@ pub fn street_submit_frame(loaded: StreetLoaded, state: StreetState, w: f32, h: 
 pub fn street_submit_frame_with(loaded: StreetLoaded, state: StreetState, cam: sang.scene.runtime.SceneCameraPlan, w: f32, h: f32, shadow_size: u64) -> bool needs { sang.core.render_api.GpuHost } fails { sang.assets.gltf.GlbError } {
     let lights = street_lights(street_plan(loaded), state)
     let begin_ok = sang.scene.render.scene_render_begin(street_plan(loaded), cam, w, h, shadow_size, lights.view_of(), state.time, Option.Some { value: sang.scene.render.scene_prepared_shadow(loaded.prepared) })
-    sang.render.gpu_env_set_rain(state.time, 0.65f32)
+    sang.render.gpu_env_set_rain(state.time, 0.65f32 * state.rain)
+    if state.day > 0.0f32 {
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.55f32, 0.62f32, 0.75f32), 0.08f32 + 0.42f32 * state.day)
+        sang.render.gpu_hdr_set_exposure(1.0f32 + 0.35f32 * state.day)
+    }
     let decor_res = sang.scene.render.scene_render_submit_decor(loaded.stage, loaded.prepared, loaded.models)
     let ok = begin_ok && decor_res.is_ok()
     let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }

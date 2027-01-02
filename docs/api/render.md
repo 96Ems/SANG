@@ -24,6 +24,38 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   `camera.blood`, `ortho_camera.blood`, `orbit_camera.blood` and
   `model_transform.blood` (types `Camera`, `OrthoCamera`, `OrbitCamera`,
   `ModelTransform` and their helpers).
+- `lod.blood` holds the screen-size LOD selection core (pure, no GPU):
+  `lod_px_per_meter_ortho`, `lod_px_per_meter_perspective`, `lod_projected_px`
+  and `lod_select`. The level choice is driven by the projected height on
+  screen with hysteresis; under an orthographic camera (isometric games) the
+  projected size does not depend on the distance, only on the world size and
+  the zoom. Refs #3 point 18.
+- Screen-size LOD submission integration (sang.scene.render,
+  scene_render_glue.blood): model blocks declare levels with the lod property
+  (list of [below_px, path] pairs, thresholds strictly decreasing, empty path
+  = draw-nothing level), validated by sang.scene.check (rules lod_schema,
+  lod_thresholds, lod_missing, lod_invalid, lod_skeleton, plus the lod_bounds_differ
+  warning when a level box differs from the base box by more than 10 % on an axis).
+  scene_submit_static_lod and scene_render_submit_decor_lod choose the level
+  per instance from its projected height before submission, so the shadow pass
+  and the color pass draw the same level (the choice precedes GpuGraph.gather).
+  The caller owns the per-instance hysteresis state (SceneLodState, built with
+  scene_lod_fresh_state and synced at each submission: BadLodState on a count
+  mismatch, reset to the sentinel SCENE_LOD_FRESH = immediate choice on camera
+  cut when the instance list changed), chooses with
+  scene_lod_choose, applies the draw-nothing skip rule with scene_lod_skip_ok (flags struct SceneLodSkipFlags)
+  (skip only when no shadow is cast, no emissive material and no attached
+  light; a directional light has no position and attaches nothing) and the
+  coarsest-drawn fallback with scene_lod_level_model. A projected
+  size that is not strictly positive (empty or invalid bounds, degenerate
+  camera, NaN) keeps the most detailed level, so an instance is never coarsened
+  or removed on a bad bound.
+  gpu_model_casts_shadow snapshots the no-shadow flag for the skip rule, and
+  SyncLoad carries bounds_rest, bounds_joints and has_emissive: the projected
+  height and the skip-rule box come from gpu_model_posed_bounds, the union of
+  the rest box and the joint boxes posed by the palette, so a fully articulated
+  model (empty rest box) still gets a finite height. Option off by default:
+  without the lod submission path the image is byte-identical. Refs #3 point 18.
 - V1.I additions: `glb_gpu.blood` (`glb_upload_material_textures` GPU upload
   adapter over `GpuHost`), `glb_render.blood` (GLB triangle submission,
   software rasterizer `rasterize_triangles_rgb`, `render_rigged_scene_png`,
