@@ -346,10 +346,16 @@ A model block may declare coarser levels with lod = [[below_px, path], ...]:
 one pair per coarser level, in declaration order, thresholds strictly
 decreasing. An instance draws level 0 (its path) while its projected height
 stays above the first threshold, then the level whose band contains the
-projected height; an empty path declares a draw-nothing level.
+projected height; an empty path declares a draw-nothing level. Choose each
+threshold where the visual difference between the two levels stays under a few
+pixels: crossing a threshold replaces one model with another, and very different
+models change many pixels at once.
 sang.scene.check validates the lod property shape (lod_schema), the threshold order
 (lod_thresholds), the level files (lod_missing, lod_invalid) and the skeleton
-compatibility with the base model (lod_skeleton). The load path refuses the same
+compatibility with the base model (lod_skeleton), and warns (lod_bounds_differ)
+when a level static-scene box differs from the base model box by more than 10 % on
+any axis (files that do not load as a static scene, such as rigged models, are
+skipped). The load path refuses the same
 invalid declarations with a typed error (scene_model_lod_levels, scene_models_files,
 scene_plan, scene_load_models_sync), so a game never runs with silently skipped
 levels. The per-instance choice,
@@ -371,7 +377,8 @@ model or an emissive-material surface within 2 m).
 `warning`: `floating_object`, `sunk_object`, `overlap`,
 `light_without_fixture`, `suspicious_scale`, `outside_world`,
 `triangle_budget`, `light_budget`, `note_target_missing` (a note names an id
-that does not exist).
+that does not exist), `lod_bounds_differ` (a LOD level box differs from the base
+model box by more than 10 % on an axis).
 
 Each finding has rule, severity, `file:line:col`, target id, cause, remedy.
 `exception <id> { rule target reason }` suppresses one finding for an id (or

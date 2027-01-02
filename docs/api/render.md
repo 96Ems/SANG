@@ -34,7 +34,8 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   scene_render_glue.blood): model blocks declare levels with the lod property
   (list of [below_px, path] pairs, thresholds strictly decreasing, empty path
   = draw-nothing level), validated by sang.scene.check (rules lod_schema,
-  lod_thresholds, lod_missing, lod_invalid, lod_skeleton).
+  lod_thresholds, lod_missing, lod_invalid, lod_skeleton, plus the lod_bounds_differ
+  warning when a level box differs from the base box by more than 10 % on an axis).
   scene_submit_static_lod and scene_render_submit_decor_lod choose the level
   per instance from its projected height before submission, so the shadow pass
   and the color pass draw the same level (the choice precedes GpuGraph.gather).
