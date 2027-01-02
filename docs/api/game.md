@@ -14,17 +14,22 @@ inputs give the same fingerprint chain on the same build and platform.
 ## Identifiers (ids.blood)
 
 An `IdBook` issues persistent `u64` ids starting at 1; `GAME_ID_NONE` (0)
-means no id. The book only moves forward: `id_create` never issues an id
-twice, not after `id_retire` tombstones it, not after a save/restore (the
-book travels with the game state), not after a restart that keeps the book.
-Retired ids stay valid as historical references: events may still name them
-and `id_live` reports the entity is gone. Restoring an older snapshot rewinds
-issuance to that snapshot; the ids issued after it named entities that no
-longer exist in the restored state, so nothing is reused by mistake within a
-session.
+means no id. The book only moves forward: within one history `id_create`
+never issues an id twice, not after `id_retire` tombstones it, and not after
+a restart that keeps the book. The book travels with the game state:
+restoring an older snapshot rewinds issuance to that snapshot, and replaying
+from it reissues exactly the same ids, which is required because the replay
+is the same history re-run. Two copies of a book are two independent
+histories: each issues its own ids, and equal ids across copies are expected,
+not a reuse within one history. Retired ids stay valid as historical
+references: events may still name them and `id_live` reports the entity is
+gone.
 
 - `id_book_new()` — an empty book; the first `id_create` returns 1.
-- `id_create(mut b)` — issues the next id, in place.
+- `id_create(mut b)` — issues the next id, in place; returns
+  `Result<u64, IdError>` and fails with `.Exhausted` at `u64.MAX` (that id is
+  never issued).
+- `IdError` — enum: `Exhausted` (the book reached `u64.MAX`).
 - `id_retire(mut b, id)` — retires an id; false when never issued or already
   retired, and changes nothing then.
 - `id_live(b, id)` — whether the id was issued and not retired.
@@ -165,8 +170,8 @@ one-shot pickup zone, an event, a rule and an objective.
 
 ```blood
 let book = sang.game.id_book_new()
-let player = sang.game.id_create(mut book)
-let obj = sang.game.id_create(mut book)
+let player = sang.game.id_create(mut book)?
+let obj = sang.game.id_create(mut book)?
 let zone = sang.game.TriggerZone { cx: 3.0f32, cz: -1.0f32, hx: 0.4f32, hz: 0.4f32 }
 let trigger = sang.game.trigger_new(player, zone, true, 0u64)
 let events = sang.game.event_queue_new(4u64)
