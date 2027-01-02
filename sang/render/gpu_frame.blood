@@ -156,13 +156,15 @@ priv fn GpuGraph.frame(mut g: GpuGraph, target: u32, instances: [sang.core.rende
     let batches: Vec<GpuBatch> = if instances.len() != 0 { g.gather(instances, palettes, cutout)? } else { [] }
     if textured { for b in batches { g.need_model_textures(b.slot)? } }
 
-    if hdr { g.deferred(target, merged, textured, cutout, effects, batches.view_of())? } else { g.forward(target, merged, textured, batches.view_of()) }
+    if hdr { g.deferred(target, merged, textured, cutout, effects, batches.view_of())? } else { g.forward(target, merged, textured, batches.view_of())? }
 }
 
 // --- Forward ------------------------------------------------------------------------
 
-priv fn GpuGraph.forward(mut g: GpuGraph, target: u32, merged: bool, textured: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } {
+priv fn GpuGraph.forward(mut g: GpuGraph, target: u32, merged: bool, textured: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let t = g.r.textures
+    let alpha_kind = if textured { GPU_ALPHA_TEX_FORWARD } else { GPU_ALPHA_FORWARD }
+    g.need_alpha_geometry(batches, alpha_kind, false)?
     g.cmd.begin(target, g.r.depth.view, g.scene.frame.clear_color)
     if merged {
         g.cmd.pipeline(if textured { t.merged_pipeline } else { g.r.core.pipeline })
@@ -170,24 +172,26 @@ priv fn GpuGraph.forward(mut g: GpuGraph, target: u32, merged: bool, textured: b
         if textured { g.cmd.bind(1, t.group) }
         g.draw_merged()
     }
-    g.draw_batches(batches, if textured { t.model_pipelines } else { g.r.skin.pipelines }, textured)
+    g.draw_batches(batches, if textured { t.model_pipelines } else { g.r.skin.pipelines }, textured, alpha_kind)
     g.cmd.end()
 }
 
 /// Draws the plain instances of each model, then those the cutout opens.
-priv fn GpuGraph.draw_batches(mut g: GpuGraph, batches: [GpuBatch], pipelines: [u32; 2], textured: bool) {
+priv fn GpuGraph.draw_batches(mut g: GpuGraph, batches: [GpuBatch], pipelines: [u32; 2], textured: bool, alpha_kind: u64) needs { sang.core.render_api.GpuHost } {
     for b in batches {
         if b.plain + b.opened == 0 { continue }
         let m = g.models[b.slot]
         g.bind_model(m, g.r.skin.frame_group)
         if b.plain != 0 {
             if textured { g.cmd.bind(2, m.texture_group) }
-            g.draw_model(m, pipelines, b.first, b.plain)
+            let alpha = gpu_alpha_pair(gpu_alpha_array(alpha_kind))
+            g.draw_model(m, pipelines, alpha, b.first, b.plain, b.slot)
         }
         if b.opened != 0 {
             let c = g.r.cutout
             g.cmd.bind(2, if m.cutout_prop != 0 { c.prop_group } else { c.group })
-            g.draw_model(m, c.model_pipelines, b.first + b.plain, b.opened)
+            let alpha = gpu_alpha_pair(gpu_alpha_array(GPU_ALPHA_CUTOUT))
+            g.draw_model(m, c.model_pipelines, alpha, b.first + b.plain, b.opened, b.slot)
         }
         g.stats.instances += b.plain + b.opened
     }
@@ -237,7 +241,7 @@ priv fn GpuGraph.deferred(mut g: GpuGraph, target: u32, merged: bool, textured: 
     g.stamp(GPU_STAMP_START)
     if shadows && (merged || batches.len() != 0) { g.shadow_pass(merged, batches)? }
     g.stamp(GPU_STAMP_SHADOW)
-    g.gbuffer_pass(merged, textured, cutout, detail, batches)
+    g.gbuffer_pass(merged, textured, cutout, detail, batches)?
     g.stamp(GPU_STAMP_GBUFFER)
     if occlusion { g.occlusion_pass() }
     g.stamp(GPU_STAMP_OCCLUSION)
@@ -284,7 +288,9 @@ priv fn gpu_is_directional(index: u64) -> bool needs { sang.core.render_api.GpuH
     sang.core.render_api.GpuHost.read_lights(GPU_A_LIGHTS, std.mem.size_of<sang.core.render_api.GpuLight>(), index, mut one) == 1 && one[0].params.x == GPU_LIGHT_DIRECTIONAL.to_f32()
 }
 
-priv fn GpuGraph.gbuffer_pass(mut g: GpuGraph, merged: bool, textured: bool, cutout: bool, detail: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } {
+priv fn GpuGraph.gbuffer_pass(mut g: GpuGraph, merged: bool, textured: bool, cutout: bool, detail: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let alpha_kind = if textured { GPU_ALPHA_TEX_GBUFFER } else { GPU_ALPHA_GBUFFER }
+    g.need_alpha_geometry(batches, alpha_kind, cutout)?
     let b = g.r.gbuffer
     let e = g.r.env
     let c = g.r.cutout
@@ -311,7 +317,7 @@ priv fn GpuGraph.gbuffer_pass(mut g: GpuGraph, merged: bool, textured: bool, cut
         for i in 0..groups.len() { g.cmd.bind(i.to_u32(), groups[i]) }
         g.draw_merged()
     }
-    g.draw_batches(batches, if textured { t.model_gbuffer } else { l.model_pipelines }, textured)
+    g.draw_batches(batches, if textured { t.model_gbuffer } else { l.model_pipelines }, textured, alpha_kind)
     if g.session.xray != 0 {
         for x in batches {
             let count = x.plain + x.opened
