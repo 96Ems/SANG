@@ -576,7 +576,9 @@ are real memory costs.
   edit, render and export a scene, record a cinematic range (`sang cine
   record`), or create a project. Every answer exists as JSON. The checks find
   floating objects, halos without a lamp and more, and give the cause and the
-  fix.
+  fix. It also writes and verifies the model directory manifest and runs the
+  incremental import cache (`sang assets manifest [--check]`, `sang assets
+  import`; see [docs/CLI.md](docs/CLI.md)).
 - **MCP scene server** (`mcp/`, package `sang_mcp`,
   [docs/api/mcp.md](docs/api/mcp.md)): separate native stdio JSON-RPC server
   for agent composition of the same textual scenes. Modern 2026-07-28 and

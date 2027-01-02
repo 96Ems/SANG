@@ -49,6 +49,25 @@ Every command accepts `--json`; `--help` / `-h` prints usage. `sang help
 not an MCP server; the separate `sang_mcp` package provides that stdio
 boundary (see `docs/api/mcp.md`).
 
+### `sang assets`
+
+Model directory manifest and incremental import cache (roadmap point 14).
+`sang assets manifest [root] [--out <file>] [--check] [--json]` writes
+`<root>/manifest.tsv` (default root `assets/models`): one deterministic row
+per `.glb` — file, bytes, BLAKE3 content fingerprint, embedded textures
+(`index:mime:byte_length` joined by `;`), source and SPDX license. No date
+is ever read; rows are sorted by file name. Provenance is hand-maintained in
+`<root>/sources.tsv` (`file<TAB>source<TAB>license`, `#` comments, empty
+lines ignored). `--check` verifies instead of writing and signals `missing`,
+`modified`, `unlisted`, `unlicensed`, `unsourced`, `unreadable` and `corrupt`
+entries (exit 4). `sang assets import [root] [--cache <dir>] [--json]` parses
+each model and caches the inspection under `<root>/cache` (default): the key
+is the content fingerprint plus the importer settings version, never a date;
+valid entries are skipped, corrupted entries (bad header, fingerprint
+mismatch, truncated or garbled body) are detected and redone, and writes are
+atomic (temporary file + rename). Exit codes: 0 ok, 1 io, 2 usage,
+4 check failed.
+
 ### `sang new`
 
 Creates a standalone workspace (auto-detecting SANG from the current

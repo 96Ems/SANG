@@ -1,0 +1,241 @@
+namespace sang_cli
+
+// Tests of 'sang assets' (cli/assets.blood): deterministic manifest,
+// verification signals, incremental import and cache corruption. Hermetic:
+// real temporary directories; model fixtures are copied from the repo's
+// assets/models (the same files the engine tests load). Each run helper
+// returns the number of violations found; tests assert on it.
+
+/// Copies a repo model fixture into a directory.
+priv fn at_copy_model(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(cli_path_join("assets/models", name))?
+    std.sys.Fs.write(cli_path_join(dir, name), bytes)?
+}
+
+/// Copies a repo model fixture under another name.
+priv fn at_copy_as(dir: str, src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(cli_path_join("assets/models", src))?
+    std.sys.Fs.write(cli_path_join(dir, dst), bytes)?
+}
+
+/// Writes the provenance sidecar of a test model directory.
+priv fn at_write_sources(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(cli_path_join(dir, "sources.tsv"), std.bytes.of_str(text))?
+}
+
+/// Counts the problems of a given kind.
+priv fn at_count_kind(problems: Vec<AssetsProblem>, kind: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < problems.len() {
+        if problems[i].kind == kind { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Builds a clean two-model directory with its provenance sidecar.
+priv fn at_clean_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    at_copy_model(dir, "goblin.glb")?
+    at_copy_model(dir, "giant.glb")?
+    at_write_sources(dir, "giant.glb\thttps://example.test/giant\tCC0-1.0\ngoblin.glb\thttps://example.test/goblin\tCC0-1.0\n")?
+}
+
+priv fn at_run_manifest(move td: std.r#test.TempDir) -> u64 needs { std.sys.Fs } {
+    let code = try {
+        let root = td.path()
+        let v = 0u64
+        // A: clean scan, sorted rows, deterministic text.
+        let clean = "${root}/clean"
+        at_clean_dir(clean)?
+        let scan = assets_scan(clean)
+        if scan.problems.len() != 0u64 { v += 1u64 }
+        if scan.rows.len() != 2u64 { v += 1u64 }
+        if scan.rows.len() == 2u64 {
+            if scan.rows[0u64].file != "giant.glb" { v += 1u64 }
+            if scan.rows[1u64].file != "goblin.glb" { v += 1u64 }
+            let row = scan.rows[0u64]
+            if row.fingerprint.len() != 64u64 { v += 1u64 }
+            if row.license != "CC0-1.0" { v += 1u64 }
+            if row.source != "https://example.test/giant" { v += 1u64 }
+            let bytes = std.sys.Fs.read(cli_path_join(clean, "giant.glb"))?
+            if row.bytes != bytes.len() { v += 1u64 }
+        }
+        let scan_again = assets_scan(clean)
+        if assets_manifest_text(scan.rows) != assets_manifest_text(scan_again.rows) { v += 1u64 }
+        // B1: verify is clean right after generation.
+        let m1 = "${root}/m1"
+        at_clean_dir(m1)?
+        let s1 = assets_scan(m1)
+        let manifest1 = assets_manifest_text(s1.rows)
+        std.sys.Fs.write(cli_path_join(m1, "manifest.tsv"), std.bytes.of_str(manifest1))?
+        let back1 = assets_parse_manifest(std.sys.Fs.read_text(cli_path_join(m1, "manifest.tsv"))?)
+        if back1.1.len() != 0u64 { v += 1u64 }
+        let s1b = assets_scan(m1)
+        if assets_diff(s1b.rows, back1.0).len() != 0u64 { v += 1u64 }
+        // B2: a file in the manifest but not on disk is missing.
+        let m2 = "${root}/m2"
+        at_clean_dir(m2)?
+        let s2 = assets_scan(m2)
+        let text2 = assets_manifest_text(s2.rows)
+        text2.push(assets_row_text(AssetsRow { file: "ghost.glb", bytes: 1u64, fingerprint: "abc", textures: "", source: "s", license: "MIT" }))
+        text2.push("\n")
+        let back2 = assets_parse_manifest(text2)
+        let s2b = assets_scan(m2)
+        let d2 = assets_diff(s2b.rows, back2.0)
+        if at_count_kind(d2, "missing") != 1u64 { v += 1u64 }
+        // B3: changed content is modified.
+        let m3 = "${root}/m3"
+        at_clean_dir(m3)?
+        let s3 = assets_scan(m3)
+        let manifest3 = assets_manifest_text(s3.rows)
+        at_copy_as(m3, "giant.glb", "goblin.glb")?
+        let back3 = assets_parse_manifest(manifest3)
+        let s3b = assets_scan(m3)
+        let d3 = assets_diff(s3b.rows, back3.0)
+        if at_count_kind(d3, "modified") != 1u64 { v += 1u64 }
+        // B4: a model on disk but not in the manifest is unlisted.
+        let m4 = "${root}/m4"
+        std.sys.Fs.make_dir_all(m4)?
+        at_copy_model(m4, "goblin.glb")?
+        at_write_sources(m4, "goblin.glb\thttps://example.test/goblin\tCC0-1.0\ngiant.glb\thttps://example.test/giant\tCC0-1.0\n")?
+        let s4 = assets_scan(m4)
+        let manifest4 = assets_manifest_text(s4.rows)
+        at_copy_model(m4, "giant.glb")?
+        let back4 = assets_parse_manifest(manifest4)
+        let s4b = assets_scan(m4)
+        let d4 = assets_diff(s4b.rows, back4.0)
+        if at_count_kind(d4, "unlisted") != 1u64 { v += 1u64 }
+        // B5: no provenance row means unlicensed and unsourced.
+        let m5 = "${root}/m5"
+        std.sys.Fs.make_dir_all(m5)?
+        at_copy_model(m5, "goblin.glb")?
+        let s5 = assets_scan(m5)
+        if at_count_kind(s5.problems, "unlicensed") != 1u64 { v += 1u64 }
+        if at_count_kind(s5.problems, "unsourced") != 1u64 { v += 1u64 }
+        // B6: an unparsable model is unreadable.
+        let m6 = "${root}/m6"
+        std.sys.Fs.make_dir_all(m6)?
+        std.sys.Fs.write(cli_path_join(m6, "bad.glb"), std.bytes.of_str("not a glb"))?
+        at_write_sources(m6, "bad.glb\thttps://example.test/bad\tMIT\n")?
+        let s6 = assets_scan(m6)
+        if at_count_kind(s6.problems, "unreadable") != 1u64 { v += 1u64 }
+        // B7: a corrupt manifest line is signaled.
+        let back7 = assets_parse_manifest("# sang assets manifest v1\ngarbage line\n")
+        if at_count_kind(back7.1, "corrupt") != 1u64 { v += 1u64 }
+        td.close_quiet()
+        v
+    } catch {
+        std.sys.IoError { .. } => {
+            td.close_quiet()
+            999u64
+        },
+        std.Malformed { .. } => {
+            td.close_quiet()
+            997u64
+        },
+    }
+    code
+}
+
+priv fn at_run_import(move td: std.r#test.TempDir) -> u64 needs { std.sys.Fs } {
+    let code = try {
+        let root = td.path()
+        let models = "${root}/models"
+        let cache = "${root}/cache"
+        std.sys.Fs.make_dir_all(models)?
+        at_copy_model(models, "goblin.glb")?
+        at_copy_model(models, "giant.glb")?
+        let v = 0u64
+        // First run imports everything.
+        let r1 = assets_import(models, cache)
+        if r1.imported != 2u64 || r1.unchanged != 0u64 || r1.redone != 0u64 || r1.errors != 0u64 { v += 1u64 }
+        // Second run: everything unchanged (content key, never a date).
+        let r2 = assets_import(models, cache)
+        if r2.imported != 0u64 || r2.unchanged != 2u64 || r2.errors != 0u64 { v += 1u64 }
+        // Rewriting the same content changes nothing.
+        at_copy_model(models, "goblin.glb")?
+        let r3 = assets_import(models, cache)
+        if r3.unchanged != 2u64 || r3.imported != 0u64 { v += 1u64 }
+        // A new model is imported, the others stay unchanged.
+        at_copy_model(models, "Fox.glb")?
+        let r4 = assets_import(models, cache)
+        if r4.imported != 1u64 || r4.unchanged != 2u64 || r4.errors != 0u64 { v += 1u64 }
+        if cli_list_dir(cache).len() != 3u64 { v += 1u64 }
+        // A corrupted entry is detected and redone, then valid again.
+        let giant_hex = ""
+        match sang.core.resources.fingerprint_file_hex(cli_path_join(models, "giant.glb")) {
+            .Some(h) => giant_hex = h,
+            .None => v += 1u64,
+        }
+        let entry_giant = cli_path_join(cache, "${giant_hex}-v${ASSETS_IMPORT_VERSION}.txt")
+        std.sys.Fs.write(entry_giant, std.bytes.of_str("garbage entry"))?
+        let r5 = assets_import(models, cache)
+        if r5.redone != 1u64 || r5.unchanged != 2u64 || r5.errors != 0u64 { v += 1u64 }
+        let back5 = std.sys.Fs.read_text(entry_giant)?
+        if !assets_import_entry_valid(back5, giant_hex) { v += 1u64 }
+        // A truncated entry is corrupted too.
+        let goblin_hex = ""
+        match sang.core.resources.fingerprint_file_hex(cli_path_join(models, "goblin.glb")) {
+            .Some(h) => goblin_hex = h,
+            .None => v += 1u64,
+        }
+        let entry_goblin = cli_path_join(cache, "${goblin_hex}-v${ASSETS_IMPORT_VERSION}.txt")
+        let full = std.sys.Fs.read_text(entry_goblin)?
+        let truncated = full[0u64..40u64].clone()
+        std.sys.Fs.write(entry_goblin, std.bytes.of_str(truncated))?
+        let r6 = assets_import(models, cache)
+        if r6.redone != 1u64 || r6.unchanged != 2u64 || r6.errors != 0u64 { v += 1u64 }
+        // An unparsable model is an explicit error; the others stay cached.
+        std.sys.Fs.write(cli_path_join(models, "bad.glb"), std.bytes.of_str("not a glb"))?
+        let r7 = assets_import(models, cache)
+        if r7.errors != 1u64 || r7.unchanged != 3u64 { v += 1u64 }
+        if at_count_kind(r7.problems, "unreadable") != 1u64 { v += 1u64 }
+        td.close_quiet()
+        v
+    } catch {
+        std.sys.IoError { .. } => {
+            td.close_quiet()
+            999u64
+        },
+        std.Malformed { .. } => {
+            td.close_quiet()
+            997u64
+        },
+    }
+    code
+}
+
+test "cli assets: manifest rows and cache entries round-trip" {
+    let row = AssetsRow { file: "a.glb", bytes: 12u64, fingerprint: "abc", textures: "0:image/png:4", source: "s", license: "MIT" }
+    let text = assets_row_text(row)
+    text.push("\n")
+    let back = assets_parse_manifest(text)
+    assert back.1.len() == 0u64
+    assert back.0.len() == 1u64
+    assert back.0[0u64].file == "a.glb"
+    assert back.0[0u64].bytes == 12u64
+    assert back.0[0u64].textures == "0:image/png:4"
+    assert back.0[0u64].license == "MIT"
+    let good = "sang-assets-import v1\nfingerprint: abc\nbytes: 1\nmeshes: 1\nprimitives: 1\nvertices: 3\ntriangles: 1\nanimations: 0\nimages: 1\ntextures: x\n"
+    assert assets_import_entry_valid(good, "abc")
+    assert !assets_import_entry_valid(good, "abd")
+    assert !assets_import_entry_valid("garbage", "abc")
+}
+
+test "cli assets: manifest is deterministic and verify signals each problem" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang assets manifest ")?
+        let v = at_run_manifest(move td)
+        assert v == 0u64
+    }
+}
+
+test "cli assets: import is incremental and corrupted entries are redone" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sang assets import ")?
+        let v = at_run_import(move td)
+        assert v == 0u64
+    }
+}
