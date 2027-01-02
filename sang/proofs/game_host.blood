@@ -4,16 +4,25 @@
 /// share one implementation: no second replay system, no new protocol.
 /// A game registers by implementing GameSpec with one pub function in its
 /// own package; see docs/api/game-proofs.md.
+/// GameSpec also carries the description data the tools expose: the
+/// one-sentence goal, the input descriptions, and the legends of statuses,
+/// event kinds, objectives, facts and end reasons, so a player that sees
+/// only the responses can understand what a number means. The host reserves
+/// the status name tick_limit: a run that is not terminal at the max_ticks
+/// word bound ends with it, so a stalled session always reaches an explicit
+/// end; games declare it in their legends like any other status.
 namespace sang.proofs
 
 pub const GAME_MAX_SESSIONS: u64 = 8u64
 pub const GAME_SESSION_TTL_MS: u64 = 600_000u64
 
 /// One named input of a drivable game. word goes into the replay log.
+/// description is the one-line explanation the tools show to players.
 pub struct GameInput {
     pub name: str
     pub word: u32
     pub idle: bool
+    pub description: str
 }
 
 /// One flattened state fact, for observe and for game.assert.
@@ -37,6 +46,44 @@ pub struct GameObjectiveView {
     pub status: str
 }
 
+/// One possible run status in a game legend: its name, whether it ends the
+/// run, and a one-line description for the players.
+pub struct GameStatusInfo {
+    pub name: str
+    pub terminal: bool
+    pub description: str
+}
+
+/// One event kind in a game legend: the numeric kind, its stable name and a
+/// one-line description.
+pub struct GameEventKindInfo {
+    pub kind: u32
+    pub name: str
+    pub description: str
+}
+
+/// One objective in a game legend: the numeric id, its stable name and a
+/// one-line description.
+pub struct GameObjectiveInfo {
+    pub id: u64
+    pub name: str
+    pub description: str
+}
+
+/// One state fact in a game legend: its name and a one-line description.
+pub struct GameFactInfo {
+    pub name: str
+    pub description: str
+}
+
+/// How one terminal status ends the run: the stable end_reason code and its
+/// phrase, keyed by the run status name.
+pub struct GameEndReasonInfo {
+    pub status: str
+    pub code: str
+    pub text: str
+}
+
 /// The outcome of replaying one log through one game, as plain data.
 /// chain holds one per-tick fingerprint (proof_chain_step) per input word.
 pub struct GameRun {
@@ -55,13 +102,26 @@ pub struct GameRun {
 /// game.* tools. run replays a whole log from its seed and returns plain
 /// data; it must be pure, deterministic and infallible (a game that cannot
 /// start reports an error status in the run instead of failing).
+/// The description fields are data, not behavior: goal is the one-sentence
+/// goal of the game, and the legends list every status, event kind,
+/// objective and fact the game can emit, plus the end reason of each
+/// terminal status. The host refuses nothing here, but the catalog test
+/// fails a registered game whose runs emit something absent from its
+/// legends. tick_limit is reserved by the host (see game_derive_run) and
+/// must be declared in the legends too.
 pub struct GameSpec {
     pub name: str
     pub build: str
     pub default_seed: u64
+    pub goal: str
     pub inputs: Vec<GameInput>
     pub idle_word: u32
     pub max_ticks: u64
+    pub statuses: Vec<GameStatusInfo>
+    pub event_kinds: Vec<GameEventKindInfo>
+    pub objective_infos: Vec<GameObjectiveInfo>
+    pub fact_infos: Vec<GameFactInfo>
+    pub end_reasons: Vec<GameEndReasonInfo>
     pub run: fn(move ReplayLog) -> GameRun
 }
 
@@ -194,6 +254,69 @@ priv fn game_word_name(spec: GameSpec, word: u32) -> str {
     let out: str = "word:"
     out.push(std.text.show(word.to_u64()))
     out
+}
+
+/// The built-in fact names every run carries, ahead of the game facts.
+/// Game legends cover the game facts; these five are host-provided.
+pub fn game_is_builtin_fact(name: str) -> bool {
+    name == "status" || name == "tick" || name == "words" || name == "fingerprint" || name == "terminal"
+}
+
+/// The stable name of an event kind in the spec legend, or "" when the kind
+/// is undeclared. Registered games never hit the empty case: the catalog
+/// test refuses a game whose runs emit a kind absent from its legend.
+pub fn game_event_kind_name(spec: GameSpec, kind: u32) -> str {
+    let i = 0u64
+    while i < spec.event_kinds.len() {
+        if spec.event_kinds[i].kind == kind {
+            return spec.event_kinds[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// The stable name of an objective id in the spec legend, or "" when the id
+/// is undeclared (same catalog-test guarantee as game_event_kind_name).
+pub fn game_objective_name(spec: GameSpec, id: u64) -> str {
+    let i = 0u64
+    while i < spec.objective_infos.len() {
+        if spec.objective_infos[i].id == id {
+            return spec.objective_infos[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// The one-line description of a run status in the spec legend, or "" when
+/// the status is undeclared.
+pub fn game_status_description(spec: GameSpec, status: str) -> str {
+    let i = 0u64
+    while i < spec.statuses.len() {
+        if spec.statuses[i].name == status {
+            return spec.statuses[i].description.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// The end reason of a finished run: the legend entry the spec declares for
+/// the run status, or .None when the run is not terminal or the status has
+/// no declared end reason.
+pub fn game_end_reason(spec: GameSpec, status: str, terminal: bool) -> Option<GameEndReasonInfo> {
+    if !terminal {
+        return .None
+    }
+    let i = 0u64
+    while i < spec.end_reasons.len() {
+        if spec.end_reasons[i].status == status {
+            return .Some(spec.end_reasons[i].clone())
+        }
+        i += 1u64
+    }
+    .None
 }
 
 /// The value of a fact: the built-ins status, tick, words, fingerprint and
@@ -420,12 +543,29 @@ priv fn game_session_check(spec: GameSpec, s: GameSession) -> () fails { GameHos
     }
 }
 
+/// Derives the run of one log through the spec and applies the host-level
+/// step-limit end: a run that is not terminal at the max_ticks word bound
+/// ends with the reserved status tick_limit, so a session that stalls always
+/// reaches an explicit end instead of refusing every further step. The game
+/// declares tick_limit in its statuses and end_reasons legends like any
+/// other status; the host only applies it. Every run the host derives goes
+/// through here, so sessions, replays and minimization agree bit for bit.
+priv fn game_derive_run(spec: GameSpec, move log: ReplayLog) -> GameRun {
+    let words = log.inputs.len()
+    let run_fn = spec.run
+    let run = run_fn(move log)
+    if !run.terminal && words >= spec.max_ticks {
+        run.status = "tick_limit"
+        run.terminal = true
+    }
+    run
+}
+
 /// Creates a session: an empty log at seed, re-derived through the spec.
 pub fn game_session_new(spec: GameSpec, id: str, seed: u64, now_ms: u64) -> GameSession {
     let log = replay_new(seed)
-    let run_fn = spec.run
     let lg = log.clone()
-    let run = run_fn(move lg)
+    let run = game_derive_run(spec, lg)
     GameSession { id: id.clone(), game: spec.name.clone(), build: spec.build.clone(), seed: seed, log: log, event_cursor: 0u64, created_ms: now_ms, last_ms: now_ms, run: run }
 }
 
@@ -439,9 +579,8 @@ pub fn game_session_new(spec: GameSpec, id: str, seed: u64, now_ms: u64) -> Game
 /// from the validated log, so this is harmless and documented here rather
 /// than fingerprinted.
 pub fn game_session_restore(spec: GameSpec, id: str, log: ReplayLog, event_cursor: u64, created_ms: u64, last_ms: u64) -> GameSession fails { GameHostError } {
-    let run_fn = spec.run
     let run_log = log.clone()
-    let run = run_fn(move run_log)
+    let run = game_derive_run(spec, run_log)
     if event_cursor > run.events.len() {
         fail .BadCursor { cursor: event_cursor, available: run.events.len() }
     }
@@ -465,9 +604,8 @@ pub fn game_session_step(move s: GameSession, spec: GameSpec, names: [str], now_
     for w in words {
         replay_push(mut s.log, w)
     }
-    let run_fn = spec.run
     let lg = s.log.clone()
-    s.run = run_fn(move lg)
+    s.run = game_derive_run(spec, lg)
     s.last_ms = now_ms
     s
 }
@@ -585,13 +723,12 @@ priv fn game_minimize(spec: GameSpec, log: ReplayLog, pred_run: GameRun, seed: u
         },
         .None => (),
     }
-    let run_fn = spec.run
     let session = minimize_begin(log.clone(), spec.idle_word)
     let guard = 0u64
     while !minimize_done(session) {
         let cand = minimize_candidate(session)
         let c = cand ?? replay_new(seed)
-        let r = run_fn(move c)
+        let r = game_derive_run(spec, c)
         let still = game_pred_holds(use_cond, cfact, cop, cvalue, pred_status, pred_terminal, r)?
         minimize_feedback(mut session, still)
         guard += 1u64
@@ -601,10 +738,10 @@ priv fn game_minimize(spec: GameSpec, log: ReplayLog, pred_run: GameRun, seed: u
     }
     let min_log = minimize_result(move session)
     let ml = min_log.clone()
-    let min_run = run_fn(move ml)
+    let min_run = game_derive_run(spec, ml)
     let mbytes = replay_encode(min_log)
     let back = game_decode_log(replay_encode(min_log))?
-    let back_run = run_fn(move back)
+    let back_run = game_derive_run(spec, back)
     let bit_div = proof_first_divergence(min_run.chain.view_of(), back_run.chain.view_of())
     let bit_exact = bit_div is .None && min_run.fingerprint == back_run.fingerprint
     let names: Vec<str> = []
@@ -637,9 +774,8 @@ pub fn game_session_replay(s: GameSession, spec: GameSpec, replay_hex: str, mini
         }
         log = decoded
     }
-    let run_fn = spec.run
     let lg = log.clone()
-    let replayed = run_fn(move lg)
+    let replayed = game_derive_run(spec, lg)
     let divergence = proof_first_divergence(s.run.chain.view_of(), replayed.chain.view_of())
     let encoded = replay_encode(log)
     let result = GameReplayResult { exported_hex: game_hex_encode(encoded.view_of()), exported_bytes: encoded.len(), replay_fingerprint: replayed.fingerprint, chain_match: divergence is .None, first_divergence: divergence, minimized: .None }
