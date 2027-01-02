@@ -57,6 +57,14 @@ pub struct ResourceEntry {
     pub payload_bytes: u64
     /// True once the measured bytes were pushed into the residency core.
     pub bytes_synced: bool
+    /// Geometry bytes of the measured payload (all but the texture chains):
+    /// they never shrink with the quality level (review B4). Refreshed at
+    /// each accept and kept across releases for the policy projections.
+    pub geom_bytes: u64
+    /// Exact uploaded texture-chain bytes per quality level (index = level,
+    /// clamped to the last entry), measured at accept from the loader source
+    /// dimensions; empty until the first accept (review B4).
+    pub chain_by_level: Vec<u64>
     /// Quality level of the entry (0 = full quality); stamped on every
     /// emission (plan loads, retries, hot reload).
     pub base_level: u64 = 0
@@ -162,7 +170,7 @@ pub fn resource_request_level(mut reg: ResourceRegistry, req: std.sync.Channel<s
                 id: id, generation: gen, path: entry_path, state: sang.render.RES_REQUESTED, err: sang.render.RES_ERR_NONE, message: "",
                 has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
                 bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
-                zone: 0u64, payload_bytes: 0u64, bytes_synced: false, base_level: base_level,
+                zone: 0u64, payload_bytes: 0u64, bytes_synced: false, geom_bytes: 0u64, chain_by_level: [], base_level: base_level,
                 failures: 0u64, retry_pending: false, failed_final: false,
             })
             id
@@ -206,6 +214,10 @@ fn resource_accept(mut reg: ResourceRegistry, move result: sang.render.ResourceR
         bytes += result.textures[t].chain.len()
         t += 1u64
     }
+    let chain_bytes = bytes
+    // Exact per-level chain sizes from the loader source dimensions
+    // (review B4): the policy projects texture bytes only.
+    let chains = res_chain_by_level(result.textures)
     bytes += result.bounds_joints.len() * std.mem.size_of<sang.core.render_api.GpuBounds>()
     match move result.model {
         .Some(d) => {
@@ -238,6 +250,8 @@ fn resource_accept(mut reg: ResourceRegistry, move result: sang.render.ResourceR
     reg.entries[i].gpu_err = 0u64
     reg.entries[i].state = sang.render.RES_READY
     reg.entries[i].payload_bytes = bytes
+    reg.entries[i].geom_bytes = if bytes > chain_bytes { bytes - chain_bytes } else { 0u64 }
+    reg.entries[i].chain_by_level = chains
     reg.bytes_read += bytes
 }
 
@@ -622,7 +636,7 @@ pub fn resource_request_zone(mut reg: ResourceRegistry, mut core: Residency, pat
         id: id, generation: 0u64, path: entry_path, state: sang.render.RES_PENDING, err: sang.render.RES_ERR_NONE, message: "",
         has_model: false, model: res_empty_model(), palette: [], textures: [], tex_ids: [], gpu_err: 0u64,
         bounds_rest: sang.core.render_api.GpuBounds {}, bounds_joints: [], model_id: 0u64,
-        zone: zone, payload_bytes: 0u64, bytes_synced: false,
+        zone: zone, payload_bytes: 0u64, bytes_synced: false, geom_bytes: 0u64, chain_by_level: [],
         failures: 0u64, retry_pending: false, failed_final: false,
     })
     let _ = residency_declare(mut core, id, zone, ram, vram, cost)
@@ -728,14 +742,86 @@ priv fn res_core_find(core: Residency, id: u64) -> u64 {
     core.items.len()
 }
 
+/// Exact uploaded texture-chain bytes of every texture at each quality
+/// level, from the source dimensions the loader keeps before the quality
+/// truncation (review B4). Index = level, clamped by the callers; a texture
+/// without source dimensions (hand-built result) counts its current chain
+/// at every level, and a texture-less result yields a single zero entry, so
+/// a measured entry always projects a null gain between levels.
+priv fn res_chain_by_level(textures: Vec<sang.render.PendingTexture>) -> Vec<u64> {
+    let maxlv = 0u64
+    let t = 0u64
+    while t < textures.len() {
+        let sl = textures[t].src_levels
+        if sl > maxlv { maxlv = sl }
+        t += 1u64
+    }
+    let n = if maxlv > 0u64 { maxlv } else { 1u64 }
+    let chains: Vec<u64> = []
+    let lv = 0u64
+    while lv < n {
+        let total = 0u64
+        let t2 = 0u64
+        while t2 < textures.len() {
+            if textures[t2].src_levels > 0u64 {
+                let full = sang.render.tex_level_offset(textures[t2].src_width, textures[t2].src_height, textures[t2].src_levels)
+                let k = if lv < textures[t2].src_levels { lv } else { textures[t2].src_levels - 1u64 }
+                let off = sang.render.tex_level_offset(textures[t2].src_width, textures[t2].src_height, k)
+                if full > off { total += full - off }
+            } else {
+                total += textures[t2].chain.len()
+            }
+            t2 += 1u64
+        }
+        chains.push(total)
+        lv += 1u64
+    }
+    chains
+}
+
+/// Projected core VRAM of an entry at quality level lv (review B4): the
+/// geometry bytes never change, only the texture chain, at its exact
+/// measured per-level size when the entry was accepted at least once.
+/// Before the first accept the previous quarter/times-4 heuristic stepped
+/// from the current core size applies.
+priv fn res_size_at(reg: ResourceRegistry, core: Residency, e: u64, ci: u64, lv: u64) -> u64 {
+    let n = reg.entries[e].chain_by_level.len()
+    if n > 0u64 {
+        let idx = if lv < n { lv } else { n - 1u64 }
+        let g = reg.entries[e].geom_bytes
+        let c = reg.entries[e].chain_by_level[idx]
+        if g > 0xFFFFFFFFFFFFFFFFu64 - c { return 0xFFFFFFFFFFFFFFFFu64 }
+        return g + c
+    }
+    let cur = reg.entries[e].base_level
+    let size = core.items[ci].vram
+    if lv == cur { return size }
+    let k = 0u64
+    if lv > cur {
+        while k < 64u64 && cur + k < lv {
+            size = res_level_down(size)
+            k += 1u64
+        }
+    } else {
+        while k < 64u64 && lv + k < cur {
+            size = res_level_up(size)
+            k += 1u64
+        }
+    }
+    size
+}
+
 /// Declared size one quality level lower (level + 1): each level quarters
-/// the bytes, floored at 1 so a size never reaches 0.
+/// the bytes, floored at 1 so a size never reaches 0. Heuristic for
+/// entries not yet measured (review B4): measured entries project their
+/// exact per-level chain size instead (res_size_at).
 priv fn res_level_down(size: u64) -> u64 {
     let q = size / 4u64
     if q == 0u64 { 1u64 } else { q }
 }
 
 /// Declared size one quality level higher (level - 1): times 4, saturating.
+/// Heuristic for entries not yet measured (review B4), see res_size_at.
 priv fn res_level_up(size: u64) -> u64 {
     if size > 0xFFFFFFFFFFFFFFFFu64 / 4u64 { 0xFFFFFFFFFFFFFFFFu64 } else { size * 4u64 }
 }
@@ -757,11 +843,42 @@ priv fn res_hard_vram(core: Residency) -> u64 {
     total
 }
 
+/// Saturating sum of the smallest VRAM each mandatory item can reach under
+/// the quality policy (review B4): an entry the policy may still lower
+/// projects its size at the quality cap (exact measured chain when known,
+/// heuristic floor otherwise); an entry the policy must not touch (visible,
+/// failed, in error, already at the cap) keeps its current VRAM. Above the
+/// budget no level combination fits: the policy refuses honestly instead of
+/// churning reloads.
+priv fn res_min_hard_vram(reg: ResourceRegistry, core: Residency) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < core.items.len() {
+        if core.items[i].pinned || (core.current_zone != 0u64 && core.items[i].zone == core.current_zone) {
+            let e = res_find(reg, core.items[i].id)
+            let m = core.items[i].vram
+            if e < reg.entries.len() && reg.entries[e].zone != 0u64
+                && !reg.entries[e].failed_final && reg.entries[e].state != sang.render.RES_ERROR
+                && reg.entries[e].state != sang.render.RES_ACTIVE
+                && reg.entries[e].base_level < reg.quality_max {
+                m = res_size_at(reg, core, e, i, reg.quality_max)
+            }
+            if total > 0xFFFFFFFFFFFFFFFFu64 - m { return 0xFFFFFFFFFFFFFFFFu64 }
+            total += m
+        }
+        i += 1u64
+    }
+    total
+}
+
 /// Changes the quality level of one managed entry by one step (down = true
 /// lowers the quality): releases the entry (freeing its GPU objects), forgets
-/// the core item, stamps the new level and resizes the core sizes one level,
-/// so the next plan re-loads the entry at the new quality. The measured
-/// payload replaces the resized estimate when the load is accepted.
+/// the core item, stamps the new level and resizes the core sizes to the
+/// projected size of the new level (review B4: geometry bytes unchanged,
+/// texture chain at its exact measured per-level size when known, previous
+/// quarter/times-4 heuristic before the first accept), so the next plan
+/// re-loads the entry at the new quality. The measured payload replaces the
+/// projection when the load is accepted.
 priv fn res_apply_level(mut reg: ResourceRegistry, mut core: Residency, id: u64, down: bool) needs { sang.core.render_api.GpuHost } {
     let e = res_find(reg, id)
     if e == reg.entries.len() { return }
@@ -773,13 +890,23 @@ priv fn res_apply_level(mut reg: ResourceRegistry, mut core: Residency, id: u64,
     } else {
         if old == 0u64 { return }
     }
+    let lv = if down { old + 1u64 } else { old - 1u64 }
+    // Projected size at the new level BEFORE the release (review B4): the
+    // geometry bytes stay, only the texture chain changes, at its exact
+    // measured per-level size when known.
+    let proj = res_size_at(reg, core, e, ci, lv)
+    let measured = reg.entries[e].chain_by_level.len() > 0u64
     let _ = resource_release(mut reg, id)
     let _ = residency_forget(mut core, id)
-    reg.entries[e].base_level = if down { old + 1u64 } else { old - 1u64 }
+    reg.entries[e].base_level = lv
     let ram = core.items[ci].ram
     let vram = core.items[ci].vram
     let cost = core.items[ci].cost
-    if down {
+    if measured {
+        // A measured entry holds the same bytes in all three counters
+        // since its accept: resize all of them to the exact projection.
+        let _ = residency_resize(mut core, id, proj, proj, proj)
+    } else if down {
         let _ = residency_resize(mut core, id, res_level_down(ram), res_level_down(vram), res_level_down(cost))
     } else {
         let _ = residency_resize(mut core, id, res_level_up(ram), res_level_up(vram), res_level_up(cost))
@@ -791,7 +918,8 @@ priv fn res_apply_level(mut reg: ResourceRegistry, mut core: Residency, id: u64,
 /// retry backoff, or none mandatory). A visible (ACTIVE) entry is never
 /// picked (review B3): its level is frozen while displayed, so an
 /// over-tight budget shows the definitive readable refusal instead of
-/// blanking the model.
+/// blanking the model. An entry whose projected gain is null (review B4:
+/// a texture-less model once measured) is never picked either.
 priv fn res_pick_down(reg: ResourceRegistry, core: Residency) -> u64 {
     let best = 0u64
     let best_vram = 0u64
@@ -804,9 +932,14 @@ priv fn res_pick_down(reg: ResourceRegistry, core: Residency) -> u64 {
                 && reg.entries[e].state != sang.render.RES_ACTIVE
                 && reg.entries[e].base_level < reg.quality_max {
                 let v = core.items[i].vram
-                if best == 0u64 || v > best_vram || (v == best_vram && core.items[i].id < best) {
-                    best = core.items[i].id
-                    best_vram = v
+                // Null projected gain (review B4): a level change that would
+                // not shrink the entry (a texture-less model once measured)
+                // is never picked, so the policy never churns reloads.
+                if v > res_size_at(reg, core, e, i, reg.entries[e].base_level + 1u64) {
+                    if best == 0u64 || v > best_vram || (v == best_vram && core.items[i].id < best) {
+                        best = core.items[i].id
+                        best_vram = v
+                    }
                 }
             }
         }
@@ -818,7 +951,8 @@ priv fn res_pick_down(reg: ResourceRegistry, core: Residency) -> u64 {
 /// Picks the mandatory entry to raise one quality level: lowest current
 /// level first, then largest core VRAM, then lowest id. 0 when none.
 /// A visible (ACTIVE) entry is never picked (review B3): its level is
-/// frozen while displayed.
+/// frozen while displayed. An entry whose projected gain is null
+/// (review B4) is never picked either.
 priv fn res_pick_up(reg: ResourceRegistry, core: Residency) -> u64 {
     let best = 0u64
     let best_level = 0u64
@@ -833,11 +967,15 @@ priv fn res_pick_up(reg: ResourceRegistry, core: Residency) -> u64 {
                 && reg.entries[e].base_level > 0u64 {
                 let lv = reg.entries[e].base_level
                 let v = core.items[i].vram
-                if best == 0u64 || lv < best_level
-                    || (lv == best_level && (v > best_vram || (v == best_vram && core.items[i].id < best))) {
-                    best = core.items[i].id
-                    best_level = lv
-                    best_vram = v
+                // Null projected gain (review B4): raising a level that
+                // would not grow the entry is never picked.
+                if res_size_at(reg, core, e, i, lv - 1u64) > v {
+                    if best == 0u64 || lv < best_level
+                        || (lv == best_level && (v > best_vram || (v == best_vram && core.items[i].id < best))) {
+                        best = core.items[i].id
+                        best_level = lv
+                        best_vram = v
+                    }
                 }
             }
         }
@@ -851,39 +989,46 @@ priv fn res_pick_up(reg: ResourceRegistry, core: Residency) -> u64 {
 /// VRAM minimum exceeds the budget it lowers one mandatory entry per
 /// iteration (bounded work per frame) instead of letting the plan refuse.
 /// Then it raises at most one entry back, only when the projected hard
-/// minimum (with the times-4 upgrade projection) keeps quality_margin bytes
-/// of headroom. Each level quarters the declared sizes; the measured payload
-/// replaces the estimate when the load is accepted, and because the model
-/// bytes do not shrink with the mip level the times-4 projection overestimates
-/// an upgrade, which is what keeps the policy from oscillating: after a
-/// downgrade of an entry its projected upgrade exceeds the budget again, and
-/// after an upgrade the measurement can only shrink the counters. A quality
-/// change re-loads the entry, which is unavailable until the new load
-/// activates. A visible (ACTIVE) entry is never re-leveled (review B3):
-/// the registry send pipeline is single-entry and the application draws
-/// the id it was given, so a deferred swap like hot reload has no watch
-/// to swap; freezing the level of a displayed model is the minimal safe
-/// policy, and an over-tight budget shows the definitive readable
-/// refusal while the old model stays displayed.
+/// minimum keeps quality_margin bytes of headroom. Projections (review B4)
+/// keep the geometry bytes and move only the texture chain, at its exact
+/// measured per-level size once the entry was accepted (quarter/times-4
+/// heuristic before that); an entry whose projected gain is null is never
+/// re-leveled, so a texture-less model is never reloaded for nothing. When
+/// even the smallest size every mandatory entry can reach exceeds the
+/// budget, no level combination fits: the downgrade loop is skipped and the
+/// plan shows the definitive refusal immediately instead of churning
+/// reloads. A quality change re-loads the entry, which is unavailable until
+/// the new load activates. A visible (ACTIVE) entry is never re-leveled
+/// (review B3): the registry send pipeline is single-entry and the
+/// application draws the id it was given, so a deferred swap like hot
+/// reload has no watch to swap; freezing the level of a displayed model is
+/// the minimal safe policy, and an over-tight budget shows the definitive
+/// readable refusal while the old model stays displayed.
 priv fn res_quality_policy(mut reg: ResourceRegistry, mut core: Residency) needs { sang.core.render_api.GpuHost } {
-    let guard = 0u64
-    while res_hard_vram(core) > core.vram_budget && guard < 64u64 {
-        let id = res_pick_down(reg, core)
-        if id == 0u64 { break }
-        res_apply_level(mut reg, mut core, id, true)
-        guard += 1u64
+    // Honest refusal (review B4): no level combination fits.
+    if res_min_hard_vram(reg, core) <= core.vram_budget {
+        let guard = 0u64
+        while res_hard_vram(core) > core.vram_budget && guard < 64u64 {
+            let id = res_pick_down(reg, core)
+            if id == 0u64 { break }
+            res_apply_level(mut reg, mut core, id, true)
+            guard += 1u64
+        }
     }
     let hard = res_hard_vram(core)
     let limit = if core.vram_budget > reg.quality_margin { core.vram_budget - reg.quality_margin } else { 0u64 }
     if hard <= limit {
         let id = res_pick_up(reg, core)
         if id != 0u64 {
+            let e = res_find(reg, id)
             let ci = res_core_find(core, id)
-            let cur = core.items[ci].vram
-            let up = res_level_up(cur)
-            let delta = if up > cur { up - cur } else { 0u64 }
-            if delta > 0u64 && delta <= limit - hard {
-                res_apply_level(mut reg, mut core, id, false)
+            if e < reg.entries.len() && ci < core.items.len() {
+                let cur = core.items[ci].vram
+                let up = res_size_at(reg, core, e, ci, reg.entries[e].base_level - 1u64)
+                let delta = if up > cur { up - cur } else { 0u64 }
+                if delta > 0u64 && delta <= limit - hard {
+                    res_apply_level(mut reg, mut core, id, false)
+                }
             }
         }
     }
@@ -904,8 +1049,11 @@ priv fn res_quality_policy(mut reg: ResourceRegistry, mut core: Residency) needs
 /// plan: it lowers mandatory entries one level while the hard VRAM minimum
 /// exceeds the budget (up to quality_max) and raises one back only with
 /// quality_margin bytes of headroom, so an over-tight budget loads at
-/// reduced quality instead of refusing. A visible (ACTIVE) entry keeps its
-/// level and its GPU id across budget changes (review B3).
+/// reduced quality instead of refusing. Projections move only the texture
+/// chain bytes, at their exact measured per-level size (review B4), skip
+/// null-gain re-levels, and refuse honestly when no level combination fits.
+/// A visible (ACTIVE) entry keeps its level and its GPU id across budget
+/// changes (review B3).
 pub fn resource_poll_resident(mut reg: ResourceRegistry, mut core: Residency, req: std.sync.Channel<sang.render.ResourceRequest>, res: std.sync.Channel<sang.render.ResourceResult>, budget_bytes: u64) -> u64 needs { sang.core.render_api.GpuHost } {
     res_drain(mut reg, res)
     res_sync_core(mut reg, mut core)

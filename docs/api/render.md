@@ -43,7 +43,10 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   `ResourceRequest` also carries `base_level` (0 = full quality, the default):
   the loader skips the first mip levels of every texture, bounded by each
   chain, and the staged chain is the exact byte tail of the full one, so level 0
-  stays bit-identical. The async
+  stays bit-identical. `PendingTexture` also keeps the source dimensions of
+  the full chain (`src_width`, `src_height`, `src_levels`, set before the
+  truncation, 0 when unknown): the residency quality policy projects the exact
+  chain size of every level from them (review B4). The async
   `ResourceRegistry` in `sang.core.resources` drives the same loader.
 - `proc_batch.blood` holds the CPU triangle batcher moved from
   `procgen_surface.blood`: `ProcBucket`, `ProcBatch`, `proc_batch_new`,
