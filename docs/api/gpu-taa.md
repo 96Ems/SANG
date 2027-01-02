@@ -113,8 +113,9 @@ same game vendored on `origin/main` (engine without the branch):
   +3-4% with TAA at 4 accumulated frames (slight edge softening, visible only
   at 300% zoom), temporal variation of the error -4 to -12%. 300% crops
   (neons, windows, streetlamps, characters, puddles; base | TAA | 4x reference)
-  show TAA visibly reducing neon aliasing toward the reference, no visible
-  blur at 1x, no ghosting in motion.
+  were inspected: in those crops the neon aliasing sits closer to the
+  reference with TAA; no blur or ghosting was visible at 1x in the
+  inspected sequences.
 - **UI and text**: opaque elements byte-identical (orbs, tab bars, buttons,
   glyph cores; text pixel-sharp at 300%). Residual differences (+/-1-3 levels
   on ~14% of panel pixels) come from semi-transparent panels composited over
@@ -123,21 +124,37 @@ same game vendored on `origin/main` (engine without the branch):
 - **Ticket cases** (sequences inspected at 300%): animated characters,
   disocclusion, cinematic camera cut (first post-cut frame clean), rain, water
   and puddles, interior, explosions and flipbook debris, very bright neons and
-  flashes: no trailing, no ghosting, no bleeding on bright pixels (flat
-  history weight, no luma attenuation, contained by the reactive mask and the
-  clips).
-- **Cost (GTX 960, 1080p, zone 1, A B B A pairs, p50 of GPU total)**: base
-  9.09-9.11 ms, TAA 13.07-13.08 ms, i.e. **+3.98 ms — over the +0.6 ms
-  budget**. The delta appears in the pass intervals that follow the TAA passes
-  (the timing markers do not name them): bloom interval +3.17 ms, ssao
-  interval +0.82 ms, all other passes unchanged; draws 75 -> 124 (the motion
-  pass resubmits geometry). Same delta with a moving camera (--bot control).
-  At 60 fps (16.67 ms) base leaves 7.6 ms headroom, TAA ~3.6 ms (p95 ~14.0 ms):
-  60 fps holds on zone 1 but the margin is thin. **Memory**: +39.5 MiB analytic
-  at 1080p (RG16F motion target 7.9 MiB + two RGBA16F histories 31.6 MiB),
-  allocated lazily, released when disabled (host test pins `live_bytes`
-  unchanged when off); nvidia-smi per-process sampling cannot resolve it
-  (driver pool granularity: 453 MiB both ways).
+  flashes: no trailing, ghosting or bleeding was visible in the inspected
+  sequences (flat history weight, no luma attenuation, contained by the
+  reactive mask and the clips).
+- **Cost (GTX 960, 1080p, zone 1, A B0 B B A x3 pairs, p50 of the named GPU
+  passes)** — per-pass breakdown, before and after the cost work:
+
+  | pass | cc21457 (before) | final | delta |
+  |---|---|---|---|
+  | taa_motion | 0.820 ms | 0.820 ms | 0 (a fullscreen-from-depth variant measured 0.966 ms and was reverted) |
+  | taa_resolve | 2.682 ms | 1.629 ms | -1.053 ms (-39%) |
+  | taa_copy | 0.503 ms | 0.505 ms | +0.002 ms (structural, not touched) |
+  | **total TAA** | **+3.987 ms** | **+2.951 ms** | **-1.036 ms** |
+
+  A cross-neighborhood resolve variant (20 texture loads) measured 1.590 ms
+  but raised the shimmer from 2.415% to 2.673% of flickering pixels, so it
+  was reverted. The copy pass is structural: the resolve writes the idle
+  history buffer and the result must also reach the HDR color target that
+  bloom, composite, FXAA and upscale read; removing it means rebinding all
+  of those passes to the ping-pong history views, so it was left untouched.
+  At 60 fps (16.67 ms) base leaves ~7.6 ms headroom, TAA ~3.5 ms. **Memory**:
+  +39.5 MiB analytic at 1080p (RG16F motion target 7.9 MiB + two RGBA16F
+  histories 31.6 MiB), allocated lazily, released when disabled (host test
+  pins `live_bytes` unchanged when off).
+
+- **Recommendation**: at +2.95 ms the total stays far above the +0.6 ms
+  budget on this card range. The option stays **off by default** and is
+  **not recommended on a GTX 960-class card**; the remaining cost is
+  bandwidth-bound fullscreen work that scales with resolution, so it should
+  be re-measured on a wider-bandwidth GPU before being enabled there. The
+  measured flicker gain (13-35% fewer flickering pixels depending on step
+  and accumulation) does not justify the frame-time cost on this hardware.
 - **Limits**: deferred HDR path only (forward unchanged); transparents, rain
   and water have no own motion vectors (camera vector + reactive mask);
   headless captures with `--frames 4` accumulate only 4 of the 8 jitter phases
