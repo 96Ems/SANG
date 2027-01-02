@@ -445,6 +445,13 @@ puddles: 10289 px modified, max 41, ground luma 132.61 -> 132.03; ortho fog
 79254 px modified; extended neutral path == reference SHA. Captures opened
 and inspected: `metal_off/on`, `metal_arch_off/on`, `detail_off/on`,
 `detail_tile_off/on`, `wet_off/on` (+ `wet.png`), `fog_off/on`.
+Base-vs-branch byte identity re-verified after the point-16 wet/IBL work:
+`street --headless` captures (1280x720) built from 7ff33c7 and from the
+branch are byte-identical (cmp + SHA-256) at t=3 (3a98e949...) and at
+t=10 with rain FX active (1bbfee2f...), while t=3 and t=10 differ from
+each other. Street sets no env flag (rain is FX sprites;
+`gpu_env_set_rain` writes no flag bit), so every changed path stays
+unreached and the expected rain difference is 0 bytes — confirmed.
 
 **Honest limits**: **analytical** IBL (no cubemap or physical integration);
 heuristic specular blur (gradient/neon widening), not a real convolution;
