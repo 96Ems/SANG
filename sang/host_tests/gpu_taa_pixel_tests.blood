@@ -421,13 +421,13 @@ test "gpu_taa pixels A: fixed scene converges to the 4x reference without drift"
         msg.push(" err256=")
         std.text.push_f32(mut msg, err256, 4u8)
         std.sys.Stdio.eprintln(msg)
-        // The C1 history weight base/(1+luma) with base 0.9 caps the
-        // accumulation window (2-5 images by luma), so the steady-state error
-        // against the 16-sample box reference has a floor. Measured: 0.0233
-        // against 0.0349 without TAA (-33%), zero drift from 64 to 256 images.
-        // The threshold encodes the required clear decrease with margin.
+        // Flat history weight 0.9 (the luma division capped the accumulation
+        // window below the 8-phase jitter cycle and blocked edge convergence,
+        // proven by probe): measured 0.0195 against 0.0349 without TAA (-44%),
+        // drift 0.0001 from 64 to 256 images. Edge-only convergence is
+        // asserted separately by the pixels E test.
         assert err16 >= 0.0f32 && err16 < err_off
-        assert err64 >= 0.0f32 && err64 < err_off * 0.75f32
+        assert err64 >= 0.0f32 && err64 < err_off * 0.65f32
         let drift = (err256 - err64).abs()
         assert err256 >= 0.0f32 && drift < err_off * 0.2f32 + 0.002f32
         sang.render.gpu_taa_set_enabled(false)
@@ -496,15 +496,11 @@ test "gpu_taa pixels B: edge and wire sliding at 0.37 px per image vary half as 
         msg.push(" ratio=")
         std.text.push_f32(mut msg, var_on / var_off, 4u8)
         std.sys.Stdio.eprintln(msg)
-        // The half-less objective is not reachable within the C1 constants
-        // (history base 0.9/(1+luma), clip gamma 1.0): offline simulation of
-        // this exact scene floors a perfect box-filtered output near 0.47 of
-        // var_off, a correct-reprojection IIR without clip reaches 0.48, and
-        // the spec variance clip costs about 0.10. The resolve measures 0.59
-        // (-41%). Reaching 0.5 needs a spec decision on the base weight or the
-        // clip gamma, each trading off tests A, C and D. Threshold calibrated
-        // to the spec-compliant improvement with margin.
-        assert var_on <= var_off * 0.65f32
+        // Half-less objective met: 0.2745 measured (-73%) after the depth
+        // regime fix (3x3 depth range below the jitter scale) and the flat
+        // history weight. The reactive mask is gated on depth stability so
+        // it no longer cuts contour aliasing.
+        assert var_on <= var_off * 0.5f32
         sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_hdr_set_enabled(false)
         sang.render.gpu_reset()
@@ -696,6 +692,220 @@ test "gpu_taa pixels D: a checkerboard swapping color without motion vector trac
         std.text.push_f32(mut msg, lag, 4u8)
         std.sys.Stdio.eprintln(msg)
         assert lag <= 0.25f32
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+/// Edge mask of scene A: pixel centers within 1 px of the two triangle
+/// diagonals or of the one-pixel wires (rectangles expanded by 1 px).
+priv fn zz_edge_px(x: f32, y: f32) -> bool {
+    let d1 = (x - y).abs() <= 1.4143f32 && x >= 43.3f32 && x <= 61.3f32 && y >= 43.3f32 && y <= 61.3f32
+    let d2 = ((x + y) - 64.6f32).abs() <= 1.4143f32 && x >= 43.3f32 && x <= 61.3f32 && y >= 3.3f32 && y <= 21.3f32
+    let w1 = x >= 47.3f32 && x <= 50.3f32 && y >= 3.7f32 && y <= 61.2f32
+    let w2 = x >= 3.7f32 && x <= 61.2f32 && y >= 49.3f32 && y <= 52.3f32
+    if d1 { return true }
+    if d2 { return true }
+    if w1 { return true }
+    if w2 { return true }
+    return false
+}
+
+/// Box-reduces a 256x256 RGBA f32 image to 64x64 in LINEAR light — the domain
+/// the resolve accumulates in, so no tonemap curve biases the comparison.
+priv fn zz_box4_linear(src: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(64u64 * 64u64 * 4u64, 0.0f32)
+    let j = 0u64
+    while j < 64u64 {
+        let i = 0u64
+        while i < 64u64 {
+            let k = 0u64
+            while k < 4u64 {
+                let s = 0.0f32
+                let dy = 0u64
+                while dy < 4u64 {
+                    let dx = 0u64
+                    while dx < 4u64 {
+                        s = s + src[((4u64 * j + dy) * 256u64 + 4u64 * i + dx) * 4u64 + k]
+                        dx += 1u64
+                    }
+                    dy += 1u64
+                }
+                out[(j * 64u64 + i) * 4u64 + k] = s / 16.0f32
+                k += 1u64
+            }
+            i += 1u64
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Mean absolute RGB difference over the edge-mask pixels, linear domain.
+priv fn zz_edge_err_lin(a: [f32], b: [f32]) -> f32 {
+    let sum = 0.0f32
+    let n = 0u64
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            if zz_edge_px(x.to_f32() + 0.5f32, y.to_f32() + 0.5f32) {
+                let i = (y * 64u64 + x) * 4u64
+                let k = 0u64
+                while k < 3u64 {
+                    sum = sum + (a[i + k] - b[i + k]).abs()
+                    k += 1u64
+                }
+                n += 3u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if n == 0u64 { return -1.0f32 }
+    sum / n.to_f32()
+}
+
+/// Distinct gray levels along diagonal 1, linear values bucketed to 1/255.
+priv fn zz_diag_levels_lin(img: [f32]) -> u64 {
+    let seen: Vec<u8> = Vec.filled(256u64, 0u8)
+    let i = 45u64
+    while i <= 59u64 {
+        let v = img[(i * 64u64 + i) * 4u64]
+        let b = (v * 255.0f32 + 0.5f32).to_u64()
+        let bb = if b > 255u64 { 255u64 } else { b }
+        seen[bb] = 1u8
+        i += 1u64
+    }
+    let count = 0u64
+    let v = 0u64
+    while v < 256u64 {
+        if seen[v] == 1u8 { count += 1u64 }
+        v += 1u64
+    }
+    count
+}
+
+test "gpu_taa pixels E: fixed-scene edge pixels converge to the 4x reference" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-px-e", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_post_set_fxaa_enabled(false)
+        sang.render.gpu_post_set_ssao_enabled(false)
+        sang.render.gpu_bloom_set_enabled(false)
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        sang.render.gpu_hdr_set_clip_planes(0.0f32, 1.0f32)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.35f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize_or_zero(), math.Vec3.new(1.0f32, 0.95f32, 0.85f32), 1.0f32)]
+        assert sang.render.gpu_hdr_set_lights(lights.view_of())
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [
+            taa_px_mat(0.05f32, 0.05f32, 0.06f32),
+            taa_px_mat(0.38f32, 0.36f32, 0.32f32),
+            taa_px_mat(0.25f32, 0.20f32, 0.15f32),
+            taa_px_mat(0.55f32, 0.55f32, 0.55f32),
+            taa_px_mat(0.18f32, 0.32f32, 0.20f32),
+        ]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 5u64
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.new<sang.core.render_api.GpuVertex>()
+        let indices: Vec<u32> = Vec.new<u32>()
+        let gy = 0u64
+        while gy < 16u64 {
+            let gx = 0u64
+            while gx < 16u64 {
+                let x0 = 8.3f32 + (gx * 2u64).to_f32()
+                let y0 = 8.3f32 + (gy * 2u64).to_f32()
+                let mat = if (gx + gy) % 2u64 == 0u64 { 0u32 } else { 1u32 }
+                taa_px_quad(mut verts, mut indices, x0, y0, x0 + 2.0f32, y0 + 2.0f32, 0.6f32, mat)
+                gx += 1u64
+            }
+            gy += 1u64
+        }
+        taa_px_tri(mut verts, mut indices, 44.3f32, 44.3f32, 60.3f32, 44.3f32, 60.3f32, 60.3f32, 0.55f32, 2u32)
+        taa_px_tri(mut verts, mut indices, 44.3f32, 4.3f32, 60.3f32, 4.3f32, 44.3f32, 20.3f32, 0.58f32, 4u32)
+        taa_px_quad(mut verts, mut indices, 48.3f32, 4.7f32, 49.3f32, 60.2f32, 0.5f32, 3u32)
+        taa_px_quad(mut verts, mut indices, 4.7f32, 50.3f32, 60.2f32, 51.3f32, 0.5f32, 3u32)
+        let vp256 = taa_px_vp(0.0f32, 0.0f32, 256.0f32, 4.0f32)
+        let vp64 = taa_px_vp(0.0f32, 0.0f32, 64.0f32, 1.0f32)
+        sang.render.gpu_taa_set_enabled(true)
+        // Supersampled reference: the same resolve accumulates the 4x render
+        // (32 images at 256x256 converge per texel), box-reduced in linear
+        // light — the domain the resolve works in, so no tonemap curve
+        // biases the comparison. Frame 32 is even, so buffer 0 is fresh.
+        let i = 1u64
+        while i <= 32u64 {
+            let cap = taa_px_frame(vp256, verts.view_of(), indices.view_of(), 256u64, 256u64)
+            assert cap.len() == 256u64 * 256u64 * 4u64
+            i += 1u64
+        }
+        let href = match move sang.render.gpu_debug_read_history(0u32, 0u32, 0u32, 256u32, 256u32) { .Some(v) => v, .None => Vec.new<f32>() }
+        assert href.len() == 256u64 * 256u64 * 4u64
+        let ref64 = zz_box4_linear(href.view_of())
+        // Without TAA, in linear: the first frame after a reset has weight 0,
+        // so the history holds the raw current frame. The image counter is
+        // not reset, so 8 reset-frames cover the 8 jitter phases; the
+        // without-TAA error is their mean (one arbitrary phase would be noisy).
+        let err_off = 0.0f32
+        let p = 1u64
+        while p <= 8u64 {
+            sang.render.gpu_taa_reset()
+            let cap = taa_px_frame(vp64, verts.view_of(), indices.view_of(), 64u64, 64u64)
+            assert cap.len() == 64u64 * 64u64 * 4u64
+            let craw = match move sang.render.gpu_debug_read_history(1u32, 0u32, 0u32, 64u32, 64u32) { .Some(v) => v, .None => Vec.new<f32>() }
+            assert craw.len() == 64u64 * 64u64 * 4u64
+            err_off = err_off + zz_edge_err_lin(craw.view_of(), ref64.view_of()) / 8.0f32
+            p += 1u64
+        }
+        assert err_off > 0.0f32
+        // Accumulated images: reset, then frames 1..64 and 65..256 (frame n
+        // writes buffer 1 when n is odd, 0 when even).
+        sang.render.gpu_taa_reset()
+        let i = 1u64
+        while i <= 64u64 {
+            let cap = taa_px_frame(vp64, verts.view_of(), indices.view_of(), 64u64, 64u64)
+            assert cap.len() == 64u64 * 64u64 * 4u64
+            i += 1u64
+        }
+        let o64 = match move sang.render.gpu_debug_read_history(0u32, 0u32, 0u32, 64u32, 64u32) { .Some(v) => v, .None => Vec.new<f32>() }
+        assert o64.len() == 64u64 * 64u64 * 4u64
+        let err64 = zz_edge_err_lin(o64.view_of(), ref64.view_of())
+        let i = 65u64
+        while i <= 256u64 {
+            let cap = taa_px_frame(vp64, verts.view_of(), indices.view_of(), 64u64, 64u64)
+            assert cap.len() == 64u64 * 64u64 * 4u64
+            i += 1u64
+        }
+        let o256 = match move sang.render.gpu_debug_read_history(0u32, 0u32, 0u32, 64u32, 64u32) { .Some(v) => v, .None => Vec.new<f32>() }
+        assert o256.len() == 64u64 * 64u64 * 4u64
+        let err256 = zz_edge_err_lin(o256.view_of(), ref64.view_of())
+        let levels_on = zz_diag_levels_lin(o64.view_of())
+        let levels_ref = zz_diag_levels_lin(ref64.view_of())
+        let msg = "taaE err_off="
+        std.text.push_f32(mut msg, err_off, 4u8)
+        msg.push(" err64=")
+        std.text.push_f32(mut msg, err64, 4u8)
+        msg.push(" err256=")
+        std.text.push_f32(mut msg, err256, 4u8)
+        msg.push(" levels_on=")
+        std.text.push_u64(mut msg, levels_on)
+        msg.push(" levels_ref=")
+        std.text.push_u64(mut msg, levels_ref)
+        std.sys.Stdio.eprintln(msg)
+        // At least -60% error on the contour pixels at 64 images, no drift at
+        // 256, and gray transition levels on the diagonal like the reference.
+        assert err64 >= 0.0f32 && err64 <= err_off * 0.4f32
+        let drift = (err256 - err64).abs()
+        assert err256 >= 0.0f32 && drift < err_off * 0.2f32 + 0.002f32
+        assert levels_on >= 3u64
+        assert levels_on + 2u64 >= levels_ref
+        sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_hdr_set_enabled(false)
         sang.render.gpu_reset()
     }
