@@ -1,0 +1,125 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_wgsl_taa — WGSL chunks of the TAA motion-vector pass (point 17,
+// step C2b). The pass writes previous minus current UV into an RG16F target;
+// the resolve pass that reads it lands in C3. Both projections use the
+// UNJITTERED view-projections (taa.curr_view_proj and taa.prev_view_proj):
+// only the rasterization position (out.clip, through the jittered
+// frame.view_proj) carries the sub-pixel jitter, so a fixed camera and object
+// produce an exactly zero vector. Motion semantics mirror taa_math
+// (taa_motion_uv): zero vector without a previous frame or on a degenerate w,
+// previous minus current UV otherwise.
+// ============================================================================
+
+/// Shared types: the TAA uniform (previous and current UNJITTERED VPs +
+/// flags), the pass output and the motion formula.
+const WGSL_TAA_TYPES: str = r"
+struct Taa {
+    prev_view_proj: mat4x4<f32>,
+    curr_view_proj: mat4x4<f32>,
+    // x = 1 when a previous frame exists, y = previous instance count.
+    params: vec4<f32>,
+};
+struct MOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) motion: vec2<f32>,
+};
+fn motion_of(curr: vec4<f32>, prev: vec4<f32>, valid: bool) -> vec2<f32> {
+    if (!valid) { return vec2<f32>(0.0, 0.0); }
+    if (abs(curr.w) < 1e-6 || abs(prev.w) < 1e-6) { return vec2<f32>(0.0, 0.0); }
+    return (prev.xy / prev.w - curr.xy / curr.w) * 0.5;
+}
+"
+
+/// Merged static geometry: camera vector only (previous VP x world position).
+const WGSL_TAA_MERGED: str = r"
+struct Frame {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    light_dir: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(3) var<uniform> taa: Taa;
+@vertex
+fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) mat_ix: u32) -> MOut {
+    var out: MOut;
+    let world = vec4<f32>(position, 1.0);
+    // Rasterization position carries the sub-pixel jitter (frame.view_proj is
+    // the jittered copy); the motion vector uses the UNJITTERED VPs so a fixed
+    // camera and object produce an exactly zero vector (the history lives on
+    // the unjittered grid).
+    out.clip = frame.view_proj * world;
+    out.motion = motion_of(taa.curr_view_proj * world, taa.prev_view_proj * world, taa.params.x > 0.5);
+    return out;
+}
+@fragment
+fn fs_main(in: MOut) -> @location(0) vec2<f32> {
+    return in.motion;
+}
+"
+
+/// Instanced models: previous model matrix and previous palette when the
+/// instance identifier (model slot + palette base + stable key) matches the
+/// previous frame at the same index; otherwise the current world position,
+/// so a new object or an instance whose identifier changed at that index
+/// gets the camera vector only, never a false jump. Limit: without a stable
+/// key, two instances that share the model slot and the palette base are
+/// indistinguishable — a swap between frames can still exchange their
+/// previous matrices; submit a key (hash of the scene instance id) to
+/// prevent it.
+const WGSL_TAA_MODEL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(1) var<storage, read> palette: array<mat4x4<f32>>;
+@group(1) @binding(2) var<storage, read> instances: array<Instance>;
+@group(1) @binding(3) var<storage, read> verts: array<SkinVertex>;
+@group(2) @binding(0) var<storage, read> prev_palette: array<mat4x4<f32>>;
+@group(2) @binding(1) var<storage, read> prev_models: array<mat4x4<f32>>;
+@group(2) @binding(2) var<storage, read> prev_fp: array<vec4<u32>>;
+@group(2) @binding(3) var<uniform> taa: Taa;
+/// Position-only mirror of skin_vertex against the PREVIOUS palette: same
+/// guards (influences with w <= 0 ignored, wsum > 1e-6 renormalized, bind
+/// pose otherwise).
+fn acc_prev(base: u32, j: u32, p: vec3<f32>, w: f32, acc: ptr<function, vec3<f32>>, wsum: ptr<function, f32>) {
+    if (w <= 0.0) { return; }
+    let m = prev_palette[base + j];
+    *acc = *acc + (m * vec4<f32>(p, 1.0)).xyz * w;
+    *wsum = *wsum + w;
+}
+fn skin_pos_prev(v: SkinVertex, base: u32) -> vec3<f32> {
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    var wsum = 0.0;
+    acc_prev(base, v.joints.x, v.position, v.weights.x, &acc, &wsum);
+    acc_prev(base, v.joints.y, v.position, v.weights.y, &acc, &wsum);
+    acc_prev(base, v.joints.z, v.position, v.weights.z, &acc, &wsum);
+    acc_prev(base, v.joints.w, v.position, v.weights.w, &acc, &wsum);
+    if (wsum > 1e-6) { return acc * (1.0 / wsum); }
+    return v.position;
+}
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> MOut {
+    let v = verts[vi];
+    let inst = instances[ii];
+    let sk = skin_of(v, inst.palette_base, vec3<f32>(0.0, 0.0, 0.0));
+    let wp = inst.model * vec4<f32>(sk.p, 1.0);
+    var prev_world = wp;
+    if (taa.params.x > 0.5 && ii < u32(taa.params.y)) {
+        let fp = prev_fp[ii];
+        if (fp.x == inst.pad0 && fp.y == inst.palette_base && fp.z == inst.key_lo && fp.w == inst.key_hi) {
+            prev_world = prev_models[ii] * vec4<f32>(skin_pos_prev(v, inst.palette_base), 1.0);
+        }
+    }
+    // Rasterization position carries the sub-pixel jitter; the motion vector
+    // uses the UNJITTERED VPs (fixed camera and object -> exactly zero).
+    var out: MOut;
+    out.clip = frame.view_proj * wp;
+    out.motion = motion_of(taa.curr_view_proj * wp, taa.prev_view_proj * prev_world, taa.params.x > 0.5);
+    return out;
+}
+@fragment
+fn fs_main(in: MOut) -> @location(0) vec2<f32> {
+    return in.motion;
+}
+"

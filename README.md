@@ -410,6 +410,10 @@ ordered by ticket rather than a naive left fold.
   batched instanced draws (up to 256 instances per model type).
 - **HDR deferred pipeline** (`sang/render/gpu_hdr.blood`): offscreen HDR with G-buffer,
   direct PBR lighting, ACES tonemapping, linear-to-sRGB.
+- **Temporal anti-aliasing, optional** (`sang/render/gpu_taa.blood`): `gpu_taa_set_enabled(true)`,
+  **off by default**, deferred HDR path only (on the forward path it stays inactive and the
+  image stays byte-identical to off). Measured +2.95 ms at 1080p on a GTX 960 — **not
+  recommended on a GTX 960-class card**; details in `docs/api/gpu-taa.md`.
 - **Shadows** (`sang/render/gpu_shadow.blood`, `sang/render/gpu_pcss.blood`): directional shadow
   maps with PCF 3x3 and PCSS soft shadows.
 - **Bloom** (`sang/render/gpu_bloom.blood`): HDR bloom, classic or pyramid quality.

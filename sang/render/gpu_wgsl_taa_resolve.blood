@@ -1,0 +1,340 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_wgsl_taa_resolve — WGSL of the TAA resolve pass (point 17,
+// step C4). A fullscreen pass after the lighting (and water, reflections,
+// effects) and before bloom and the final composite, in linear HDR color.
+//
+// The output grid is the UNJITTERED grid: output pixel uv shows the world
+// position at uv, so the resolved image does not tremble. The reads that see
+// the current rasterization (motion, depth, neighborhood) are taken at the
+// nearest texel of that world point,
+// where jitter is the sub-pixel offset of this image converted to texture
+// coordinates (the engine UV convention is Y up, texture coordinates are
+// Y down, so the y component flips). The current color is a point sample of
+// the jittered raster at this pixel: the jitter phase rides in the
+// rasterization itself; motion and depth are read at the nearest texel with
+// the nearest-depth 3x3 search.
+//
+// Per output pixel:
+//   - history: the previous resolve output, sampled at uv + motion (both
+//     unjittered grids, motion converted to texture coordinates) with a
+//     Catmull-Rom filter evaluated in five bilinear reads (the center 2x2
+//     block plus the four edge blocks of the 4x4 neighborhood; the four
+//     corner texels are dropped, the remaining weights are renormalized and
+//     the result is clamped to the range of the five reads);
+//   - clip: the history is clipped to the 3x3 neighborhood AABB, then to the
+//     YCoCg variance (gamma parameterizable);
+//   - reject: off-screen reprojection forces the history weight to zero;
+//   - reactive mask: where the current frame disagrees with the reprojected
+//     history beyond the neighborhood noise (water, rain, particles and
+//     transparents have no motion vector of their own), the history weight is
+//     reduced so nothing trails; with the clips it also bounds disocclusion
+//     trails — a previous-depth rejection was measured to change no pixel
+//     test outcome and was removed;
+//   - weight: base * reactive;
+//   - blend: current * (1 - w) + history * w, in linear color; w = 0 returns
+//     the current frame (first frame, camera cut, resize, restart).
+//
+// The result is written to the idle history buffer (ping-pong) with the
+// current depth in alpha, and copied back over the HDR color target (alpha
+// forced to 1) so the downstream passes see the resolved image.
+//
+// Sources (ideas and formulas only, no copied code): Karis, "High-Quality
+// Temporal Supersampling", SIGGRAPH 2014; Salvi, "An Excursion in Temporal
+// Supersampling", GDC 2016; Yang, Liu, Salvi, "A Survey of Temporal
+// Antialiasing Techniques", CGF 2020; GPU Gems 2 chapter 20, "Fast
+// Third-Order Texture Filtering", and vec3.ca "Bicubic Filtering in Fewer
+// Taps" for the few-bilinear-tap bicubic evaluation; AMD FSR 2
+// documentation for the reactive mask idea.
+// ============================================================================
+
+/// Resolve uniform: jitter offset of the rendered image in UV (engine
+/// convention), texel size, history base weight, variance gamma, image
+/// index, depth mode and depth tolerances.
+const WGSL_TAA_RESOLVE_TYPES: str = r"
+struct TaaResolve {
+    // xy = jitter offset in UV (the rasterization shift of this image,
+    // engine convention Y up), zw = 1/width, 1/height.
+    jitter_texel: vec4<f32>,
+    // x = history base weight (0 when the history was emptied),
+    // y = variance clip gamma, z = image index, w = unused.
+    params: vec4<f32>,
+};
+struct ROut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> ROut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: ROut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+// Linear RGB -> YCoCg (lift scheme).
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    let co = c.x - c.z;
+    let t = c.z + co * 0.5;
+    let cg = c.y - t;
+    let y = t + cg * 0.5;
+    return vec3<f32>(y, co, cg);
+}
+// YCoCg -> linear RGB.
+fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let t = c.x - c.z * 0.5;
+    let g = c.z + t;
+    let b = t - c.y * 0.5;
+    let r = b + c.y;
+    return vec3<f32>(r, g, b);
+}
+// Catmull-Rom weights (Keys cubic convolution, a = -0.5) of the four texels
+// around a sample at fractional distance f from the first texel: texels
+// base-1, base, base+1, base+2. They sum to 1; the outer two are <= 0.
+fn cr_weights(f: f32) -> vec4<f32> {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(
+        f2 - 0.5 * (f3 + f),
+        1.5 * f3 - 2.5 * f2 + 1.0,
+        -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+        0.5 * (f3 - f2),
+    );
+}
+// UV of a position given in texel-center coordinates (texel i center at i).
+fn uv_at(p: vec2<f32>, dims: vec2<f32>) -> vec2<f32> {
+    return (p + vec2<f32>(0.5, 0.5)) / dims;
+}
+"
+
+/// The resolve fragment: reprojection, history filter, clip, blend.
+const WGSL_TAA_RESOLVE: str = r"
+@group(0) @binding(0) var curr_tex: texture_2d<f32>;
+@group(0) @binding(1) var hist_tex: texture_2d<f32>;
+@group(0) @binding(2) var motion_tex: texture_2d<f32>;
+@group(0) @binding(3) var depth_tex: texture_depth_2d;
+@group(0) @binding(4) var<uniform> rs: TaaResolve;
+@group(0) @binding(5) var samp: sampler;
+
+
+
+// History fetch at uv (texture convention): Catmull-Rom evaluated with five
+// bilinear reads — the center 2x2 block and the four edge blocks of the 4x4
+// neighborhood. The four corner texels are dropped, the remaining weights
+// are renormalized by their sum, and the result is clamped to the range of
+// the five reads so the negative lobes cannot ring.
+fn sample_history(uv: vec2<f32>) -> vec3<f32> {
+    let dims = vec2<f32>(textureDimensions(hist_tex, 0));
+    let st = uv * dims - vec2<f32>(0.5, 0.5);
+    let fl = floor(st);
+    let base = vec2<i32>(fl);
+    let f = st - fl;
+    let wx = cr_weights(f.x);
+    let wy = cr_weights(f.y);
+    // The center pair (texels base, base+1) collapses into one bilinear read
+    // per axis; the outer texels keep their own read on the other axis.
+    let scx = wx.y + wx.z;
+    let scy = wy.y + wy.z;
+    let tcx = select(0.5, wx.z / scx, scx > 1e-5);
+    let tcy = select(0.5, wy.z / scy, scy > 1e-5);
+    let bf = vec2<f32>(base);
+    let center = textureSampleLevel(hist_tex, samp, uv_at(bf + vec2<f32>(tcx, tcy), dims), 0.0).rgb;
+    let left = textureSampleLevel(hist_tex, samp, uv_at(bf + vec2<f32>(-1.0, tcy), dims), 0.0).rgb;
+    let right = textureSampleLevel(hist_tex, samp, uv_at(bf + vec2<f32>(2.0, tcy), dims), 0.0).rgb;
+    let top = textureSampleLevel(hist_tex, samp, uv_at(bf + vec2<f32>(tcx, -1.0), dims), 0.0).rgb;
+    let bottom = textureSampleLevel(hist_tex, samp, uv_at(bf + vec2<f32>(tcx, 2.0), dims), 0.0).rgb;
+    let lo = min(center, min(left, min(right, min(top, bottom))));
+    let hi = max(center, max(left, max(right, max(top, bottom))));
+    // Renormalize: the dropped corners weighed (wx.x + wx.w) * (wy.x + wy.w).
+    let s = 1.0 - (wx.x + wx.w) * (wy.x + wy.w);
+    let inv = select(1.0, 1.0 / s, s > 1e-4);
+    let col = (center * (scx * scy) + left * (wx.x * scy) + right * (wx.w * scy)
+        + top * (scx * wy.x) + bottom * (scx * wy.w)) * inv;
+    return clamp(col, lo, hi);
+}
+
+fn finite_f32(x: f32) -> bool {
+    let b = bitcast<u32>(x);
+    return (b & 0x7F800000u) != 0x7F800000u;
+}
+
+@fragment
+fn fs_resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(curr_tex, 0));
+    let maxc = vec2<i32>(dims) - vec2<i32>(1, 1);
+    let uv = fc.xy / dims;
+    // Texture-convention offsets: engine UV is Y up, texture UV is Y down.
+    let jitter_uv = vec2<f32>(rs.jitter_texel.x, -rs.jitter_texel.y);
+    // Rasterization position of the world point this output pixel shows.
+    let pix = vec2<i32>(floor(fc.xy + jitter_uv * dims));
+    let cp = clamp(pix, vec2<i32>(0, 0), maxc);
+    // Current color: point sample of the jittered raster at this pixel; the
+    // jitter phase rides in the rasterization itself, and the temporal
+    let curr = textureLoad(curr_tex, cp, 0).rgb;
+    let center_depth = textureLoad(depth_tex, cp, 0);
+
+    // Early out: no history (first frame, camera cut, resize, restart).
+    if (rs.params.x <= 0.0) {
+        return vec4<f32>(curr, center_depth);
+    }
+
+    // Motion vector at the nearest-depth neighbor of the 3x3 neighborhood.
+    // The search keeps the winning offset and the motion target is read ONCE
+    // at the end (up to nine reads before); the center is not re-read (its
+    // depth equals best_depth, so it can never win). Same winner, same bits.
+    var best_depth = center_depth;
+    var best_off = vec2<i32>(0, 0);
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            if (dx == 0 && dy == 0) { continue; }
+            let np = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), maxc);
+            let d = textureLoad(depth_tex, np, 0);
+            if (d < best_depth) {
+                best_depth = d;
+                best_off = vec2<i32>(dx, dy);
+            }
+        }
+    }
+    let motion = textureLoad(motion_tex, clamp(pix + best_off, vec2<i32>(0, 0), maxc), 0).rg;
+    // Motion is stored in engine UV (Y up); convert to texture coordinates.
+    let prev_uv = uv + vec2<f32>(motion.x, -motion.y);
+
+    // Off-screen reprojection: no history.
+    if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+        return vec4<f32>(curr, center_depth);
+    }
+
+    // 3x3 neighborhood statistics of the current frame, in YCoCg. The nine
+    // samples are read ONCE in scan order and kept for the variance pass
+    // (eighteen texture loads per pixel before); the center sample reuses
+    // the current color already read. Every accumulation keeps its original
+    // order, so the result is bit-identical.
+    let s1 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(-1, -1), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s2 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(0, -1), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s3 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(1, -1), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s4 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(-1, 0), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s5 = rgb_to_ycocg(curr);
+    let s6 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(1, 0), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s7 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(-1, 1), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s8 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(0, 1), vec2<i32>(0, 0), maxc), 0).rgb);
+    let s9 = rgb_to_ycocg(textureLoad(curr_tex, clamp(pix + vec2<i32>(1, 1), vec2<i32>(0, 0), maxc), 0).rgb);
+    var sum = vec3<f32>(0.0, 0.0, 0.0);
+    var lo = vec3<f32>(1e30, 1e30, 1e30);
+    var hi = vec3<f32>(-1e30, -1e30, -1e30);
+    sum = sum + s1;
+    lo = min(lo, s1);
+    hi = max(hi, s1);
+    sum = sum + s2;
+    lo = min(lo, s2);
+    hi = max(hi, s2);
+    sum = sum + s3;
+    lo = min(lo, s3);
+    hi = max(hi, s3);
+    sum = sum + s4;
+    lo = min(lo, s4);
+    hi = max(hi, s4);
+    sum = sum + s5;
+    lo = min(lo, s5);
+    hi = max(hi, s5);
+    sum = sum + s6;
+    lo = min(lo, s6);
+    hi = max(hi, s6);
+    sum = sum + s7;
+    lo = min(lo, s7);
+    hi = max(hi, s7);
+    sum = sum + s8;
+    lo = min(lo, s8);
+    hi = max(hi, s8);
+    sum = sum + s9;
+    lo = min(lo, s9);
+    hi = max(hi, s9);
+    let mean = sum / 9.0;
+    var var_sum = vec3<f32>(0.0, 0.0, 0.0);
+    let d1 = s1 - mean;
+    var_sum = var_sum + d1 * d1;
+    let d2 = s2 - mean;
+    var_sum = var_sum + d2 * d2;
+    let d3 = s3 - mean;
+    var_sum = var_sum + d3 * d3;
+    let d4 = s4 - mean;
+    var_sum = var_sum + d4 * d4;
+    let d5 = s5 - mean;
+    var_sum = var_sum + d5 * d5;
+    let d6 = s6 - mean;
+    var_sum = var_sum + d6 * d6;
+    let d7 = s7 - mean;
+    var_sum = var_sum + d7 * d7;
+    let d8 = s8 - mean;
+    var_sum = var_sum + d8 * d8;
+    let d9 = s9 - mean;
+    var_sum = var_sum + d9 * d9;
+    let sigma = sqrt(var_sum / 9.0);
+
+    // History sample with the sharp five-read Catmull-Rom filter, then the
+    // AABB and variance clips in YCoCg.
+    let hist_raw = sample_history(prev_uv);
+    // Explicit guard against NaN and infinite values: a poisoned history
+    // sample must never reach the blend (the clips and the reactive mask
+    // propagate NaN unpredictably); the current frame is kept instead.
+    let hist_bad = !finite_f32(hist_raw.x) || !finite_f32(hist_raw.y) || !finite_f32(hist_raw.z);
+    var hist_y = rgb_to_ycocg(hist_raw);
+    hist_y = clamp(hist_y, lo, hi);
+    let gamma = max(rs.params.y, 0.0);
+    hist_y = clamp(hist_y, mean - sigma * gamma, mean + sigma * gamma);
+    let hist = ycocg_to_rgb(hist_y);
+
+    var weight = rs.params.x;
+
+    // Reactive mask: where the current frame disagrees with the reprojected
+    // history beyond the neighborhood noise (water, rain, particles and
+    // transparents have no motion vector of their own), keep less history so
+    // nothing trails. The epsilon keeps flat static surfaces at full weight.
+    let dev = max(abs(curr.x - hist_raw.x), max(abs(curr.y - hist_raw.y), abs(curr.z - hist_raw.z)));
+    let sigma_max = max(sigma.x, max(sigma.y, sigma.z));
+    // Full weight while the disagreement stays within the spatial noise of
+    // the neighborhood (sub-pixel aliasing at edges), a sharp cut beyond it
+    // (a surface changing color without a motion vector, like water).
+    let eps = 1e-3;
+    let react = clamp((2.0 * sigma_max + eps - dev) / (0.5 * sigma_max + eps), 0.2, 1.0);
+    weight = weight * react;
+    weight = clamp(weight, 0.0, 1.0);
+
+    if (!finite_f32(curr.x) || !finite_f32(curr.y) || !finite_f32(curr.z)) {
+        return vec4<f32>(0.0, 0.0, 0.0, center_depth);
+    }
+    if (hist_bad || !finite_f32(weight)) {
+        weight = 0.0;
+    }
+    if (weight <= 0.0) {
+        return vec4<f32>(curr, center_depth);
+    }
+    let out_color = curr * (1.0 - weight) + hist * weight;
+    if (!finite_f32(out_color.x) || !finite_f32(out_color.y) || !finite_f32(out_color.z)) {
+        return vec4<f32>(curr, center_depth);
+    }
+    return vec4<f32>(out_color, center_depth);
+}
+"
+
+/// Fullscreen copy: reads the source, writes it with alpha forced to 1. The
+/// history alpha carries the current depth for debug reads only (the resolve
+/// no longer compares depths); the HDR color target keeps alpha 1 downstream.
+const WGSL_TAA_COPY: str = r"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+struct ROut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> ROut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: ROut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+@fragment
+fn fs_copy(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(src_tex, 0));
+    let pix = vec2<i32>(i32(fc.x), i32(fc.y));
+    let c = textureLoad(src_tex, clamp(pix, vec2<i32>(0, 0), dims - vec2<i32>(1, 1)), 0);
+    return vec4<f32>(c.rgb, 1.0);
+}
+"

@@ -164,7 +164,7 @@ that failed half-way;
 is **on demand, AFTER present**, on the **last resolved frame** —
 temporary MapRead buffer + heap wait at 2 refs (proven `SangMapWait`
 pattern, no UAF on late callback); ticks are **validated in order
-t0<=t1<=...<=t9 and period>0 BEFORE** setting `last_valid` (otherwise
+t0<=t1<=...<=t13 and period>0 BEFORE** setting `last_valid` (otherwise
 `last_error=TIMING`, return 0) — never a silent u64 underflow.
 `period==0` => unsupported; `set_enabled(true)` before device init
 without the features => `last_error=TIMING` at init and the viewer exits
@@ -177,10 +177,10 @@ present**; no FPS promise. Robust frame-pacing stats: later work.
 | `gpu_timing_set_enabled` | `(on: bool) needs { GpuHost }` |
 | `gpu_timing_info` | `() -> GpuTimingInfo` (supported, ready, period_ns, last_valid) |
 | `gpu_timing_read` | `() -> bool` — readback of the last resolved frame (after present) |
-| `gpu_timing_pass_ns` | `() -> GpuTimingPassNs` (shadow_ns, gbuffer_ns, ssao_ns, lighting_ns, reflect_ns, fx_ns, bloom_ns, composite_ns, fxaa_ns, upscale_ns, total_ns); a pass that did not run reads about 0 |
+| `gpu_timing_pass_ns` | `() -> GpuTimingPassNs` (shadow_ns, gbuffer_ns, taa_motion_ns, ssao_ns, lighting_ns, reflect_ns, fx_ns, taa_resolve_ns, taa_copy_ns, bloom_ns, composite_ns, fxaa_ns, upscale_ns, total_ns); a pass that did not run reads about 0 |
 | `gpu_timing_durations_ns` | `(ticks: [u64], period_ns: f32) -> GpuTimingPassNs`, **pure**; **anti-underflow guard**: wrong tick count, unordered ticks or period<=0 -> all zero |
 | `gpu_timing_percentile` | pure — nearest-rank percentile on a sorted copy; lives in `sang.tools.profiler_gpu` (`sang/tools/profiler_gpu/profiler_gpu.blood`) |
-| Constants | `GPU_ERR_TIMING = 11`, `GPU_TIMING_TICKS = 11` |
+| Constants | `GPU_ERR_TIMING = 11`, `GPU_TIMING_TICKS = 14` |
 
 **Honest limits**: PCSS = **8 fixed samples, non-configurable quality**;
 no point/spot shadows, no area lights, no glow/GI/SSR; timestamps =

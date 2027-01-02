@@ -74,6 +74,7 @@ let st = sang.render.gpu_draw_stats()                   // last frame counters
 | `gpu_model_materialize` | `(model_id: u64) -> bool` — creates geometry/material buffers, shared instance storage and the model bind group without a draw; call while loading after the first frame; idempotent; false on unknown/stale id or GPU error; material textures keep their first-use path |
 | `gpu_free_model` | `(model_id: u64) -> bool` — frees CPU copies + GPU buffers; false if unknown/stale id (error 7) |
 | `gpu_submit_instance` | `(model_id, model: math.Mat4, tint: ui.Color, palette: [math.Mat4]) -> bool` — **per-instance** palette (`palette_base` in the instance); errors 9 (size != joint_count), 8 (budget 256 instances/model or 16384 matrices) |
+| `gpu_submit_instance_keyed` | `(model_id, model: math.Mat4, tint: ui.Color, palette: [math.Mat4], key: u64) -> bool` — `gpu_submit_instance` with a stable identity key for the TAA motion vectors (hash of the scene instance id; 0 = none); see `gpu-taa.md` |
 | `gpu_draw_stats` | `() -> GpuDrawStats` |
 | `gpu_cull_set_enabled` | `(on: bool)` — view culling, on by default |
 | `gpu_cull_stats` | `() -> GpuCullStats` (submitted, camera, shadow) |
@@ -150,6 +151,7 @@ let _ = sang.render.gpu_submit_static_instance(model_id, sang.render.model_matri
 | `gpu_model_build_static` | `(scene: GlbStaticScene) -> GpuModelData fails { GlbError }` — **pure**: concatenates positions/normals/real UVs, zero weights, joint_count = 0, indices copied in order and rebased, materials deduplicated by value; refuses `.NoMesh` if empty scene |
 | `gpu_upload_static_model` | `(data: GpuModelData) -> u64` — one-time generational upload; returns 0 if data.joint_count != 0 or GPU error |
 | `gpu_submit_static_instance` | `(model_id, model: math.Mat4, tint: ui.Color) -> bool` — no palette; budget 256 instances/model; explicit refusal if model is not static (2) or budget exceeded (8) |
+| `gpu_submit_static_instance_keyed` | `(model_id, model: math.Mat4, tint: ui.Color, key: u64) -> bool` — `gpu_submit_static_instance` with a stable identity key for the TAA motion vectors (hash of the scene instance id; 0 = none); see `gpu-taa.md` |
 
 **Exact static `bytes_frame` formula**: 128 (frame uniform, if a draw
 occurs) + N*144 (instances drawn, culled ones excluded) and **no palette or geometry bytes**;

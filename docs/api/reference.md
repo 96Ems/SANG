@@ -961,6 +961,25 @@ armoured-door bake and HDR comparison.
 - push_sphere_out (fn)
 - sweep_sphere_world (fn)
 - raycast_world (fn)
+## Taa Math — taa_math.blood
+
+- taa_jitter_pixels (fn)
+- taa_jitter_ndc (fn)
+- taa_jitter_projection (fn)
+- taa_jittered_vp (fn)
+- taa_history_base_weight (fn)
+
+Package-private helpers mirrored in WGSL by the motion and resolve passes
+are listed in docs/api/taa-math.md.
+## Taa — gpu_taa.blood
+
+- gpu_taa_set_enabled (fn)
+- gpu_taa_enabled (fn)
+- gpu_taa_state (fn)
+- gpu_taa_reset (fn)
+- gpu_debug_read_motion (fn)
+- gpu_debug_read_history (fn)
+- TaaState (enum)
 ## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)
