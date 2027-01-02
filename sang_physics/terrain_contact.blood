@@ -20,10 +20,12 @@ namespace sang_physics
 // orders share one code path. Meshes are one-sided solids: the front face
 // (counter-clockwise winding) is the outside.
 //
-// Known limitations (documented, not silent): triangle iteration is linear
-// per query (the world broadphase prefilters pairs; a mesh BVH comes with
-// the query lot); box-vs-terrain contacts are not implemented yet; capsule
-// vs heightfield samples the segment by ternary search (approximation).
+// Known limitations (documented, not silent): ray and point queries
+// against a mesh still scan every triangle (sang_physics/queries); the
+// contact paths (convex in convex_mesh.blood, sphere and capsule here) use
+// the static per-mesh bvh built in ShapeStore.add_mesh, with the full scan
+// as fallback on query buffer overflow; capsule vs heightfield samples the
+// segment by ternary search (approximation).
 // ============================================================================
 
 /// Contact manifold between two shapes, before collider ids are attached.
@@ -206,6 +208,61 @@ priv fn tc_edge_planes(mesh: TriMeshShape, t: u64, cl: math.Vec3, mut ns: [math.
         ids[0u64] = t
         count = 1u64
     }
+    // Neighbor triangles via the vertex adjacency built in add_mesh (CSR:
+    // vstart/vtris): the union of the incident lists of a, b, c, deduplicated
+    // and ascending, is exactly the set of triangles the full scan below
+    // would not skip — visited in the same ascending order, so the planes are
+    // bit-identical. Buffer overflow or a hand-built mesh without adjacency
+    // falls back to the full scan.
+    let wellformed = mesh.vstart.len() == mesh.vertices.len() + 1u64 && mesh.vtris.len() > 0u64
+    if wellformed {
+        let cand: [u64; 256] = [0u64; 256]
+        let cc = 0u64
+        let overflow = false
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        for vi in 0..3u64 {
+            let v = if vi == 0u64 { i0 } else if vi == 1u64 { i1 } else { i2 }
+            let s = mesh.vstart[v].to_u64()
+            let e = mesh.vstart[v + 1u64].to_u64()
+            for p in s..e {
+                let j = mesh.vtris[p].to_u64()
+                if j == t { continue }
+                if cc < 256u64 {
+                    cand[cc] = j
+                    cc += 1u64
+                } else {
+                    overflow = true
+                }
+            }
+        }
+        if !overflow {
+            tc_sort_u64_asc(mut cand, cc)
+            for k in 0..cc {
+                let j = cand[k]
+                if k > 0u64 && cand[k - 1u64] == j { continue }
+                let va = mesh.vertices[mesh.indices[j * 3u64].to_u64()]
+                let vb = mesh.vertices[mesh.indices[j * 3u64 + 1u64].to_u64()]
+                let vc = mesh.vertices[mesh.indices[j * 3u64 + 2u64].to_u64()]
+                let shared = 0u64
+                if va == a || va == b || va == c { shared = shared + 1u64 }
+                if vb == a || vb == b || vb == c { shared = shared + 1u64 }
+                if vc == a || vc == b || vc == c { shared = shared + 1u64 }
+                if shared < 2u64 { continue }
+                let jn = vb.sub(va).cross(vc.sub(va))
+                let jl = jn.length()
+                if jl <= 1e-12f32 { continue }
+                if count < 9u64 {
+                    ns[count] = jn.scale(1.0f32 / jl)
+                    sds[count] = cl.sub(va).dot(ns[count])
+                    ids[count] = j
+                    count = count + 1u64
+                }
+            }
+            return count
+        }
+    }
     for j in 0..tri_count {
         if j == t { continue }
         let va = mesh.vertices[mesh.indices[j * 3u64].to_u64()]
@@ -247,6 +304,172 @@ priv struct TcFeatureInput {
 // behind the plane. Edge/vertex feature: pushout along the deepest plane
 // behind the center, else the smooth contact on the closest plane, else
 // the tilted edge normal as a last resort.
+/// Max of three f32 (query padding scale).
+priv fn tc_fmax3(a: f32, b: f32, c: f32) -> f32 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+/// Pads a query box by a few ulps of its own coordinate scale: float
+/// rounding at the box faces must not drop a triangle the exact accept
+/// test (re-applied per candidate) would keep.
+priv fn tc_padded_query(q: math.Aabb) -> math.Aabb {
+    let c = q.min.abs().max(q.max.abs())
+    let p = 1e-5f32 * (1.0f32 + tc_fmax3(c.x, c.y, c.z))
+    math.Aabb.new(q.min.sub(math.Vec3.splat(p)), q.max.add(math.Vec3.splat(p)))
+}
+
+/// Insertion sort of a[0..n] ascending: bvh queries return tree order, the
+/// full scans produce ascending triangle order, and contact order must
+/// match it bit for bit.
+priv fn tc_sort_u64_asc(mut a: [u64; 256], n: u64) {
+    for i in 1..n {
+        let v = a[i]
+        let j = i
+        while j > 0u64 && a[j - 1u64] > v {
+            a[j] = a[j - 1u64]
+            j -= 1u64
+        }
+        a[j] = v
+    }
+}
+
+/// Exact accept test of the sphere full scan for one triangle (verbatim
+/// comparisons): center within the triangle aabb expanded by r + TC_MARGIN
+/// on every axis.
+priv fn tc_tri_reject_sphere(m: TriMeshShape, t: u64, cl: math.Vec3, r: f32) -> bool {
+    let a = m.vertices[m.indices[t * 3u64].to_u64()]
+    let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+    let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+    let tmin = a.min(b).min(c)
+    let tmax = a.max(b).max(c)
+    if cl.x < tmin.x - r - TC_MARGIN || cl.x > tmax.x + r + TC_MARGIN { return true }
+    if cl.y < tmin.y - r - TC_MARGIN || cl.y > tmax.y + r + TC_MARGIN { return true }
+    if cl.z < tmin.z - r - TC_MARGIN || cl.z > tmax.z + r + TC_MARGIN { return true }
+    false
+}
+
+/// One triangle of the sphere scan: degenerate skip, closest point, then
+/// tc_resolve. Appends to raw and returns the new raw count.
+priv fn tc_sphere_tri(m: TriMeshShape, t: u64, cl: math.Vec3, r: f32, pose: ShapePose, rot: math.Quat, mut raw: [ContactPoint; 16], mut raw_count: u64) -> u64 {
+    let a = m.vertices[m.indices[t * 3u64].to_u64()]
+    let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+    let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+    let n0 = b.sub(a).cross(c.sub(a))
+    let nl = n0.length()
+    if nl <= 1e-12f32 { return raw_count }
+    let n = n0.scale(1.0f32 / nl)
+    let ct = tc_closest_tri(cl, a, b, c)
+    let d = cl.sub(ct.q).length()
+    if d >= r + TC_MARGIN { return raw_count }
+    let inp = TcFeatureInput {
+        t: t, a: a, n: n, cl: cl, q: ct.q, d: d,
+        b0: ct.b0, b1: ct.b1, b2: ct.b2,
+    }
+    let _ = tc_resolve(m, inp, r, pose, rot, mut raw, mut raw_count)
+    raw_count
+}
+
+/// Exact accept test of the capsule full scan for one triangle (verbatim
+/// comparisons): segment bounds within the triangle aabb expanded by
+/// r + TC_MARGIN on every axis.
+priv fn tc_tri_reject_capsule(m: TriMeshShape, t: u64, smin: math.Vec3, smax: math.Vec3, r: f32) -> bool {
+    let a = m.vertices[m.indices[t * 3u64].to_u64()]
+    let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+    let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+    let tmin = a.min(b).min(c)
+    let tmax = a.max(b).max(c)
+    if smax.x < tmin.x - r - TC_MARGIN || smin.x > tmax.x + r + TC_MARGIN { return true }
+    if smax.y < tmin.y - r - TC_MARGIN || smin.y > tmax.y + r + TC_MARGIN { return true }
+    if smax.z < tmin.z - r - TC_MARGIN || smin.z > tmax.z + r + TC_MARGIN { return true }
+    false
+}
+
+/// One triangle of the capsule scan: plane crossing, closest
+/// segment-triangle pair, then tc_resolve. Appends to raw, returns the new
+/// raw count.
+priv fn tc_capsule_tri(m: TriMeshShape, t: u64, s0: math.Vec3, s1: math.Vec3, r: f32, pose: ShapePose, rot: math.Quat, mut raw: [ContactPoint; 16], mut raw_count: u64) -> u64 {
+    let a = m.vertices[m.indices[t * 3u64].to_u64()]
+    let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+    let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+    let n0 = b.sub(a).cross(c.sub(a))
+    let nl = n0.length()
+    if nl <= 1e-12f32 { return raw_count }
+    let n = n0.scale(1.0f32 / nl)
+    let sd0 = s0.sub(a).dot(n)
+    let sd1 = s1.sub(a).dot(n)
+    if sd0 != sd1 && ((sd0 > 0.0f32) != (sd1 > 0.0f32) || sd0 == 0.0f32 || sd1 == 0.0f32) {
+        let tt = sd0 / (sd0 - sd1)
+        if tt >= 0.0f32 && tt <= 1.0f32 {
+            let qx = s0.add(s1.sub(s0).scale(tt))
+            let bary = tc_bary_raw(qx, a, b, c)
+            if bary.x >= -TC_EDGE_EPS && bary.y >= -TC_EDGE_EPS && bary.x + bary.y <= 1.0f32 + TC_EDGE_EPS {
+                let min_sd = if sd0 < sd1 { sd0 } else { sd1 }
+                if raw_count < TC_MAX_RAW {
+                    raw[raw_count] = tc_plane_contact(qx, n, min_sd, r, tc_feature(t, 2u32), pose, rot)
+                    raw_count = raw_count + 1u64
+                }
+                return raw_count
+            }
+        }
+    }
+    let best_d = 0.0f32
+    let best_pa = s0
+    let best_q = a
+    let best_b0 = 1.0f32
+    let best_b1 = 0.0f32
+    let best_b2 = 0.0f32
+    let found = false
+    let ct0 = tc_closest_tri(s0, a, b, c)
+    let d0 = s0.sub(ct0.q).length()
+    if d0 < r + TC_MARGIN {
+        found = true
+        best_d = d0
+        best_pa = s0
+        best_q = ct0.q
+        best_b0 = ct0.b0
+        best_b1 = ct0.b1
+        best_b2 = ct0.b2
+    }
+    let ct1 = tc_closest_tri(s1, a, b, c)
+    let d1 = s1.sub(ct1.q).length()
+    if d1 < r + TC_MARGIN && (!found || d1 < best_d) {
+        found = true
+        best_d = d1
+        best_pa = s1
+        best_q = ct1.q
+        best_b0 = ct1.b0
+        best_b1 = ct1.b1
+        best_b2 = ct1.b2
+    }
+    let e0 = a
+    let e1 = b
+    let e2 = c
+    for k in 0..3u64 {
+        let ea = if k == 0u64 { e0 } else if k == 1u64 { e1 } else { e2 }
+        let eb = if k == 0u64 { e1 } else if k == 1u64 { e2 } else { e0 }
+        let cp = math.closest_seg_seg(s0, s1, ea, eb)
+        let dd = cp.point_a.sub(cp.point_b).length()
+        if dd < r + TC_MARGIN && (!found || dd < best_d) {
+            let cte = tc_closest_tri(cp.point_b, a, b, c)
+            found = true
+            best_d = dd
+            best_pa = cp.point_a
+            best_q = cp.point_b
+            best_b0 = cte.b0
+            best_b1 = cte.b1
+            best_b2 = cte.b2
+        }
+    }
+    if !found { return raw_count }
+    let inp = TcFeatureInput {
+        t: t, a: a, n: n, cl: best_pa, q: best_q, d: best_d,
+        b0: best_b0, b1: best_b1, b2: best_b2,
+    }
+    let _ = tc_resolve(m, inp, r, pose, rot, mut raw, mut raw_count)
+    raw_count
+}
+
 priv fn tc_resolve(mesh: TriMeshShape, inp: TcFeatureInput, r: f32, pose: ShapePose, rot: math.Quat, mut raw: [ContactPoint; 16], mut raw_count: u64) -> u64 {
     let on_edge = inp.b0 <= TC_EDGE_EPS || inp.b1 <= TC_EDGE_EPS || inp.b2 <= TC_EDGE_EPS
     let sd = inp.cl.sub(inp.a).dot(inp.n)
@@ -322,27 +545,33 @@ pub fn collide_trimesh_sphere(store: ShapeStore, mesh: MeshId, mesh_pose: ShapeP
     let raw: [ContactPoint; 16] = [ContactPoint.ZERO; 16]
     let raw_count = 0u64
     let tri_count = m.indices.len() / 3u64
-    for t in 0..tri_count {
-        let a = m.vertices[m.indices[t * 3u64].to_u64()]
-        let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
-        let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
-        let tmin = a.min(b).min(c)
-        let tmax = a.max(b).max(c)
-        if cl.x < tmin.x - r - TC_MARGIN || cl.x > tmax.x + r + TC_MARGIN { continue }
-        if cl.y < tmin.y - r - TC_MARGIN || cl.y > tmax.y + r + TC_MARGIN { continue }
-        if cl.z < tmin.z - r - TC_MARGIN || cl.z > tmax.z + r + TC_MARGIN { continue }
-        let n0 = b.sub(a).cross(c.sub(a))
-        let nl = n0.length()
-        if nl <= 1e-12f32 { continue }
-        let n = n0.scale(1.0f32 / nl)
-        let ct = tc_closest_tri(cl, a, b, c)
-        let d = cl.sub(ct.q).length()
-        if d >= r + TC_MARGIN { continue }
-        let inp = TcFeatureInput {
-            t: t, a: a, n: n, cl: cl, q: ct.q, d: d,
-            b0: ct.b0, b1: ct.b1, b2: ct.b2,
+    // Candidates through the mesh bvh (built in add_mesh): same accept rule
+    // as the full scan, query box padded by a few ulps, exact accept test
+    // re-applied per queried triangle, ascending order restored — contacts
+    // bit-identical to the full scan. Query buffer overflow falls back to
+    // the full scan.
+    let reach = r + TC_MARGIN
+    let q = tc_padded_query(math.Aabb.new(cl.sub(math.Vec3.splat(reach)), cl.add(math.Vec3.splat(reach))))
+    let buf: [u32; 256] = [0u32; 256]
+    let qr = m.bvh.query_fixed(q, mut buf) ?? BvhFixedQuery { count: 0u64, overflow: true }
+    let cand: [u64; 256] = [0u64; 256]
+    let cand_count = 0u64
+    if qr.overflow {
+        for t in 0..tri_count {
+            if tc_tri_reject_sphere(m, t, cl, r) { continue }
+            raw_count = tc_sphere_tri(m, t, cl, r, pose, rot, mut raw, mut raw_count)
         }
-        let _ = tc_resolve(m, inp, r, pose, rot, mut raw, mut raw_count)
+    } else {
+        for k in 0..qr.count {
+            let t = buf[k].to_u64()
+            if tc_tri_reject_sphere(m, t, cl, r) { continue }
+            cand[cand_count] = t
+            cand_count += 1u64
+        }
+        tc_sort_u64_asc(mut cand, cand_count)
+        for k in 0..cand_count {
+            raw_count = tc_sphere_tri(m, cand[k], cl, r, pose, rot, mut raw, mut raw_count)
+        }
     }
     sm_reduce(raw, raw_count)
 }
@@ -375,92 +604,33 @@ pub fn collide_trimesh_capsule(store: ShapeStore, mesh: MeshId, mesh_pose: Shape
     let tri_count = m.indices.len() / 3u64
     let smin = s0.min(s1)
     let smax = s0.max(s1)
-    for t in 0..tri_count {
-        let a = m.vertices[m.indices[t * 3u64].to_u64()]
-        let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
-        let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
-        let tmin = a.min(b).min(c)
-        let tmax = a.max(b).max(c)
-        if smax.x < tmin.x - r - TC_MARGIN || smin.x > tmax.x + r + TC_MARGIN { continue }
-        if smax.y < tmin.y - r - TC_MARGIN || smin.y > tmax.y + r + TC_MARGIN { continue }
-        if smax.z < tmin.z - r - TC_MARGIN || smin.z > tmax.z + r + TC_MARGIN { continue }
-        let n0 = b.sub(a).cross(c.sub(a))
-        let nl = n0.length()
-        if nl <= 1e-12f32 { continue }
-        let n = n0.scale(1.0f32 / nl)
-        // Plane crossing inside the triangle: pushout along the face normal.
-        let sd0 = s0.sub(a).dot(n)
-        let sd1 = s1.sub(a).dot(n)
-        if sd0 != sd1 && ((sd0 > 0.0f32) != (sd1 > 0.0f32) || sd0 == 0.0f32 || sd1 == 0.0f32) {
-            let tt = sd0 / (sd0 - sd1)
-            if tt >= 0.0f32 && tt <= 1.0f32 {
-                let qx = s0.add(s1.sub(s0).scale(tt))
-                let bary = tc_bary_raw(qx, a, b, c)
-                if bary.x >= -TC_EDGE_EPS && bary.y >= -TC_EDGE_EPS && bary.x + bary.y <= 1.0f32 + TC_EDGE_EPS {
-                    let min_sd = if sd0 < sd1 { sd0 } else { sd1 }
-                    if raw_count < TC_MAX_RAW {
-                        raw[raw_count] = tc_plane_contact(qx, n, min_sd, r, tc_feature(t, 2u32), pose, rot)
-                        raw_count = raw_count + 1u64
-                    }
-                    continue
-                }
-            }
+    // Candidates through the mesh bvh (built in add_mesh): same accept rule
+    // as the full scan, query box padded by a few ulps, exact accept test
+    // re-applied per queried triangle, ascending order restored — contacts
+    // bit-identical to the full scan. Query buffer overflow falls back to
+    // the full scan.
+    let reach = r + TC_MARGIN
+    let q = tc_padded_query(math.Aabb.new(smin.sub(math.Vec3.splat(reach)), smax.add(math.Vec3.splat(reach))))
+    let buf: [u32; 256] = [0u32; 256]
+    let qr = m.bvh.query_fixed(q, mut buf) ?? BvhFixedQuery { count: 0u64, overflow: true }
+    let cand: [u64; 256] = [0u64; 256]
+    let cand_count = 0u64
+    if qr.overflow {
+        for t in 0..tri_count {
+            if tc_tri_reject_capsule(m, t, smin, smax, r) { continue }
+            raw_count = tc_capsule_tri(m, t, s0, s1, r, pose, rot, mut raw, mut raw_count)
         }
-        // Closest segment-triangle pair: endpoints, then edges.
-        let best_d = 0.0f32
-        let best_pa = s0
-        let best_q = a
-        let best_b0 = 1.0f32
-        let best_b1 = 0.0f32
-        let best_b2 = 0.0f32
-        let found = false
-        let ct0 = tc_closest_tri(s0, a, b, c)
-        let d0 = s0.sub(ct0.q).length()
-        if d0 < r + TC_MARGIN {
-            found = true
-            best_d = d0
-            best_pa = s0
-            best_q = ct0.q
-            best_b0 = ct0.b0
-            best_b1 = ct0.b1
-            best_b2 = ct0.b2
+    } else {
+        for k in 0..qr.count {
+            let t = buf[k].to_u64()
+            if tc_tri_reject_capsule(m, t, smin, smax, r) { continue }
+            cand[cand_count] = t
+            cand_count += 1u64
         }
-        let ct1 = tc_closest_tri(s1, a, b, c)
-        let d1 = s1.sub(ct1.q).length()
-        if d1 < r + TC_MARGIN && (!found || d1 < best_d) {
-            found = true
-            best_d = d1
-            best_pa = s1
-            best_q = ct1.q
-            best_b0 = ct1.b0
-            best_b1 = ct1.b1
-            best_b2 = ct1.b2
+        tc_sort_u64_asc(mut cand, cand_count)
+        for k in 0..cand_count {
+            raw_count = tc_capsule_tri(m, cand[k], s0, s1, r, pose, rot, mut raw, mut raw_count)
         }
-        let e0 = a
-        let e1 = b
-        let e2 = c
-        for k in 0..3u64 {
-            let ea = if k == 0u64 { e0 } else if k == 1u64 { e1 } else { e2 }
-            let eb = if k == 0u64 { e1 } else if k == 1u64 { e2 } else { e0 }
-            let cp = math.closest_seg_seg(s0, s1, ea, eb)
-            let dd = cp.point_a.sub(cp.point_b).length()
-            if dd < r + TC_MARGIN && (!found || dd < best_d) {
-                let cte = tc_closest_tri(cp.point_b, a, b, c)
-                found = true
-                best_d = dd
-                best_pa = cp.point_a
-                best_q = cp.point_b
-                best_b0 = cte.b0
-                best_b1 = cte.b1
-                best_b2 = cte.b2
-            }
-        }
-        if !found { continue }
-        let inp = TcFeatureInput {
-            t: t, a: a, n: n, cl: best_pa, q: best_q, d: best_d,
-            b0: best_b0, b1: best_b1, b2: best_b2,
-        }
-        let _ = tc_resolve(m, inp, r, pose, rot, mut raw, mut raw_count)
     }
     sm_reduce(raw, raw_count)
 }

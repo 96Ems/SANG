@@ -115,6 +115,9 @@ module documents in this directory.
 - limb_ik (fn)
 - limb_solve (fn)
 - feet_solve (fn)
+- foot_lock_new (fn)
+- foot_lock_step (fn)
+- foot_lock_solve (fn)
 - hand_solve (fn)
 ## Camera — camera.blood
 
@@ -273,6 +276,10 @@ module documents in this directory.
 - glb_rigged_scene_bind_pose (fn)
 - glb_rigged_scene_pose_clip_at (fn)
 - glb_rigged_scene_pose_blend_clips (fn)
+- GlbLocals (struct)
+- glb_rigged_scene_capture_blend (fn)
+- glb_rigged_scene_capture_toward (fn)
+- glb_rigged_scene_pose_from_capture (fn)
 - glb_rigged_scene_pose_retarget (fn)
 - glb_rigged_scene_pose_upper_body (fn)
 - glb_rigged_scene_pose_mask (fn)

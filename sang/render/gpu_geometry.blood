@@ -339,7 +339,7 @@ fn GpuGraph.need_alpha_pipeline(mut g: GpuGraph, kind: u64, side: u64) -> u32 ne
     let existing = gpu_alpha_pair(array)[side]
     if existing != 0u32 { return existing }
     let code = GPU_ERR_GPU_INIT
-    sang.core.render_api.GpuHost.scope(GPU_SCOPE_ALPHA_GEOMETRY)
+    sang.core.render_api.GpuHost.scope(gpu_alpha_scope(kind, side))
     let shader = 0u32
     let layout = 0u32
     let entry = ""
@@ -472,12 +472,60 @@ fn GpuGraph.need_alpha_shadow(mut g: GpuGraph) -> u32 needs { sang.core.render_a
     if existing != 0u32 { return existing }
     g.need_textures()?
     let code = GPU_ERR_SHADOW
-    sang.core.render_api.GpuHost.scope(GPU_SCOPE_SHADOW_ALPHA)
+    sang.core.render_api.GpuHost.scope(gpu_shadow_alpha_scope())
     let shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_TEX_GROUP2, WGSL_TEX_SAMPLE, WGSL_R2_SHADOW_ALPHA_FS], code)?
     let layout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, g.r.core.texture_layout], code)?
     let pipeline = g.pipeline(sang.core.render_api.GpuPipelineDesc { layout, shader, depth: sang.core.render_api.GPU_DEPTH_WRITE, target_count: 0 }, "vs_main", "fs_shadow_alpha", code)?
     gpu_put_alpha_shadow_handle(pipeline)
     pipeline
+}
+
+/// MASK cull sides present in a model, computed from the host arrays only
+/// (no GPU state): (single-sided MASK triangles exist, double-sided MASK
+/// triangles exist). Lets gpu_prewarm create only the alpha pipelines a
+/// frame can use, even before the model is materialized.
+fn gpu_model_mask_sides(m: sang.core.render_api.GpuModel) -> (bool, bool) needs { sang.core.render_api.GpuHost } {
+    if m.used == 0 || m.index_count == 0u64 { return (false, false) }
+    if gpu_model_materials(m).len() == 0u64 { return (false, false) }
+    let split = model_split_faces(m)
+    let mask_single = split.one_sided - split.opaque_single
+    let mask_double = m.index_count - split.one_sided - split.opaque_double
+    (mask_single > 0u64, mask_double > 0u64)
+}
+
+/// Preheats the lazy alpha (MASK) pipelines a frame can create on first use,
+/// given the current scene flags: the forward or gbuffer kind (textured
+/// variant when the scene is textured) for each MASK cull side present in
+/// the loaded models, the cutout kind for the sides of models the cutout
+/// opens, and the alpha shadow pipeline when shadows are enabled and a MASK
+/// model can cast. Models without a MASK material cost nothing. Call after
+/// loading models, with the scene flags (hdr, textured, cutout, shadows)
+/// already set: the combinations follow them.
+fn GpuGraph.need_alpha_prewarm(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let hdr = g.scene.hdr != 0
+    let textured = g.scene.textured != 0
+    let cutout = g.cutout.enabled != 0 && (g.cutout.materials != 0 || g.models.view_of().any({ m => m.used != 0 && m.cutout != 0 }))
+    let shadows = hdr && g.shadow.enabled != 0
+    let kind = GPU_ALPHA_FORWARD
+    if hdr { kind = GPU_ALPHA_GBUFFER }
+    if textured && hdr { kind = GPU_ALPHA_TEX_GBUFFER }
+    if textured && !hdr { kind = GPU_ALPHA_TEX_FORWARD }
+    let shadow_done = false
+    for slot in 0..g.models.len() {
+        let m = g.models[slot]
+        if m.used == 0 || !gpu_model_alpha_masked(m) { continue }
+        let (single, double) = gpu_model_mask_sides(m)
+        if single { let _ = g.need_alpha_pipeline(kind, 0u64)? }
+        if double { let _ = g.need_alpha_pipeline(kind, 1u64)? }
+        if cutout && m.cutout != 0 {
+            if single { let _ = g.need_alpha_pipeline(GPU_ALPHA_CUTOUT, 0u64)? }
+            if double { let _ = g.need_alpha_pipeline(GPU_ALPHA_CUTOUT, 1u64)? }
+        }
+        if shadows && m.no_shadow == 0 && !shadow_done {
+            let _ = g.need_alpha_shadow()?
+            shadow_done = true
+        }
+    }
 }
 
 fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {

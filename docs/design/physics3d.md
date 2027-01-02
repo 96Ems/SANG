@@ -1,6 +1,9 @@
 # SANG 3D Physics — Design (lot 0)
 
 > **Historical design record (lot 0).** The lot counts, feature lists and test totals below are the ones stated when the lots were written; current state and API live in [docs/PACKAGES.md](../PACKAGES.md) (`sang_physics`: 125 tests; `sang_physics.queries`: 15 tests) and [docs/api/physics3d.md](../api/physics3d.md).
+> **Update note (point 15):** convex vs trimesh now has a sample-point handler
+> (`convex_mesh.blood`, BVH-accelerated) and ball joints were added alongside
+> hinges. The lot-0 statements below describing their absence are historical.
 
 Status: design approved for lots 1-4. Package `sang_physics` (`caps: []`, zero FFI, dep: `math` only).
 Units: meters, kilograms, seconds. Y up. Quaternions and yaw conventions match `math` and `solids.blood`.
