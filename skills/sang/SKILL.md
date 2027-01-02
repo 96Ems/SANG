@@ -1399,7 +1399,7 @@ full API is in `docs/api/game.md`:
   within one tick reports `entered`+`exited`; a declared teleport never
   counts as a crossing).
 - `ObjectiveBook` + `GameRule`: insertion-ordered objectives
-  (Pending/Done/Failed), `objective_next` for progression, rules applied
+  (Pending/Done/Failed), queried with `objective_status`, rules applied
   atomically from drained event kinds.
 - Prefabs: `PrefabSet` of `Prefab` models and `PrefabVariant` overrides,
   resolved by name with typed `PrefabError` refusals; data, no generated code.

@@ -22,8 +22,8 @@ from it reissues exactly the same ids, which is required because the replay
 is the same history re-run. Two copies of a book are two independent
 histories: each issues its own ids, and equal ids across copies are expected,
 not a reuse within one history. Retired ids stay valid as historical
-references: events may still name them and `id_live` reports the entity is
-gone.
+references: events may still name them, and `id_book_hash` folds the
+retired list.
 
 - `id_book_new()` — an empty book; the first `id_create` returns 1.
 - `id_create(mut b)` — issues the next id, in place; returns
@@ -32,9 +32,6 @@ gone.
 - `IdError` — enum: `Exhausted` (the book reached `u64.MAX`).
 - `id_retire(mut b, id)` — retires an id; false when never issued or already
   retired, and changes nothing then.
-- `id_live(b, id)` — whether the id was issued and not retired.
-- `id_book_next(b)` — the id the next `id_create` will issue.
-- `id_book_retired_len(b)` — the number of retired ids.
 - `id_book_hash(b)` — state fingerprint (folds next, the retired length and
   each retired id in order, one field per mixer round, with the
   `sang.core.base` mixer).
@@ -50,12 +47,9 @@ silently.
 
 - `event_queue_new(capacity)` — a queue holding at most `capacity` pending
   events (0 refuses every push).
-- `event_capacity(q)`, `event_len(q)` — the fixed capacity and the pending
-  count.
 - `event_push(mut q, e)` — appends; false and `dropped += 1` when full.
 - `event_pop(mut q)` — removes and returns the oldest pending event, or
   `.None`.
-- `event_at(q, i)` — the i-th pending event (0 = oldest), or `.None`.
 - `event_queue_hash(q)` — state fingerprint (capacity, dropped, pending
   length, then each pending event's kind, source, target and value, one
   field per mixer round).
@@ -63,7 +57,7 @@ silently.
 ## Zone triggers (triggers.blood)
 
 A `TriggerZone` is a center plus half extents on the XZ plane;
-`zone_contains` is the strict radius check `|x - cx| < hx && |z - cz| < hz`,
+The zone check is the strict radius check `|x - cx| < hx && |z - cz| < hz`,
 so a zone reproduces a proximity test bit for bit and a point exactly on an
 edge is outside. A `ZoneTrigger` watches one point and reports `TriggerEdges`
 (`entered`, `exited`, `fired`) per `trigger_step`. Each step also examines
@@ -85,15 +79,15 @@ entry before the trigger arms; leaving early cancels the countdown.
   this step.
 - `trigger_step_teleport(mut t, x, z)` — same, but declares a teleport: the
   segment is not examined and the jump never counts as a crossing.
-- `trigger_latched(t)`, `trigger_inside(t)` — state queries.
 - `trigger_hash(t)` — state fingerprint (every field that influences the
   future — id, zone, once, delay, inside, armed, pending, latched, previous
   point — one field per mixer round, in that order).
 
 ## Objectives and rules (objectives.blood)
 
-An `ObjectiveBook` keeps `Objective` entries (a game id and its status) in insertion order: `objective_next` is
-the first `Pending` one, so a game can present them as a progression.
+An `ObjectiveBook` keeps `Objective` entries (a game id and its status) in
+insertion order, so a game can present them as a progression queried with
+`objective_status`.
 Statuses are `ObjectiveStatus.Pending`, `.Done` and `.Failed`. These
 functions stay infallible (refusals are returned as `Option<ObjectiveError>`,
 `.UnknownId` / `.DuplicateId`) because games call them from tick steps that
@@ -101,14 +95,15 @@ plug into `sang.proofs.replay_run`, whose step contract has no failure
 channel.
 
 - `objective_book_new()`, `objective_add(mut b, id)`,
-  `objective_set(mut b, id, status)`, `objective_status(b, id)`,
-  `objective_next(b)`, `objective_len(b)`, `objective_at(b, i)`,
-  `objectives_all_done(b)`, `objectives_any_failed(b)`.
+  `objective_set(mut b, id, status)`, `objective_status(b, id)`.
 - `GameRule { on_kind, objective, status }` — a simple data rule: when an
   event of kind `on_kind` is drained, the objective takes `status`.
 - `rules_apply(mut b, rules, e)` — applies every matching rule in list order;
   validates the matching targets first and refuses the whole batch with
   `.Some(.UnknownId)` before anything is applied.
+- `rules_drain(mut b, rules, mut q)` — drains the event queue through the
+  rules in place: pops events in emission order and applies each until the
+  queue is empty (the common drain both games use).
 - `objective_book_hash(b)` — state fingerprint (the length, then each
   objective's id and status word in insertion order, one field per mixer
   round).
@@ -131,7 +126,6 @@ overrides) and `.TypeMismatch`.
   `.DuplicateField`).
 - `prefab_resolve(set, name)` — the variant resolved over its base (fails
   `.UnknownVariant`, `.UnknownModel`, `.UnknownField`, `.DuplicateField`).
-- `prefab_get(p, field)` — the value or `.None`.
 - `prefab_get_int(p, field)`, `prefab_get_float(p, field)` — typed accessors
   (fail `.UnknownField`, `.TypeMismatch`).
 
@@ -184,12 +178,7 @@ let edges = sang.game.trigger_step(mut trigger, 3.0f32, -1.0f32)
 if edges.fired {
     let _ = sang.game.event_push(mut events, sang.game.GameEvent { kind: 1u32, source: player, target: player, value: 0u64 })
 }
-while sang.game.event_len(events) > 0u64 {
-    let e = sang.game.event_pop(mut events)
-    if e is .Some(ev) {
-        let _ = sang.game.rules_apply(mut objectives, rules.view_of(), ev)
-    }
-}
+sang.game.rules_drain(mut objectives, rules.view_of(), mut events)
 ```
 
 See also: `docs/design/game-components-inventory.md` (what each existing game
