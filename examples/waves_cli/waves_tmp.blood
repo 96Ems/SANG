@@ -1,0 +1,138 @@
+/// Launch cleanup of orphaned staging files. Blood atomic writes stage to an
+/// exclusive sibling file named `.<leaf>.blood-tmp-<pid>-<nonce>`; a brutal stop
+/// (trap, kill) between the staging creation and the rename leaves it behind, and
+/// the files accumulate. At launch the game removes its own orphans from the game
+/// folder and the crash folder only: entries matching the exact staging pattern,
+/// regular files (never symlinks), whose pid is not alive and whose modification
+/// time is older than the grace window. The cleanup never fails and never touches
+/// anything else. Known limit: staging files inside report-<n> folders are not
+/// scanned, and without /proc the pid liveness check is unavailable, so the grace
+/// window is the only protection there.
+namespace waves_cli
+
+/// A staging file older than this many nanoseconds is considered orphaned.
+priv const WAVES_TMP_GRACE_NS: i64 = 300000000000i64
+
+/// The staging file pattern marker.
+priv const WAVES_TMP_MARKER: str = ".blood-tmp-"
+
+/// Parses the pid of an exact staging file name `.<leaf>.blood-tmp-<pid>-<nonce>`,
+/// or .None when the name is anything else.
+priv fn waves_tmp_pid_of(name: str) -> Option<u64> {
+    if !name.starts_with(".") {
+        return .None
+    }
+    let idx: Option<u64> = try {
+        .Some(name.find(WAVES_TMP_MARKER)?)
+    } catch {
+        NotFound => .None
+    }
+    if idx is .None {
+        return .None
+    }
+    let at = idx ?? 0u64
+    // the leaf between the leading dot and the marker must be non-empty
+    if at < 2u64 {
+        return .None
+    }
+    let rest = name[at + WAVES_TMP_MARKER.len()..name.len()]
+    let rb = std.bytes.of_str(rest)
+    let i = 0u64
+    while i < rb.len() && rb[i] >= 48u8 && rb[i] <= 57u8 {
+        i += 1u64
+    }
+    if i == 0u64 || i >= rb.len() || rb[i] != 45u8 {
+        return .None
+    }
+    let j = i + 1u64
+    let k = j
+    while k < rb.len() && rb[k] >= 48u8 && rb[k] <= 57u8 {
+        k += 1u64
+    }
+    if k == j || k != rb.len() {
+        return .None
+    }
+    let digits = rest[0u64..i]
+    let n: Option<u64> = try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    n
+}
+
+/// Answers whether the process pid is alive. Without /proc (Windows, in-memory
+/// filesystems) liveness is unknown and answers false: the grace window is then
+/// the only protection, which the orphan decision documents.
+priv fn waves_tmp_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    let has_proc = std.sys.Fs.exists("/proc") ?? false
+    if !has_proc {
+        return false
+    }
+    let p = "${pid}"
+    std.sys.Fs.exists("/proc/${p}") ?? false
+}
+
+/// Decides whether the entry is an orphaned staging file to remove: the exact
+/// pattern, a regular file (never a symlink or a directory), not owned by a
+/// living process, and strictly older than the grace window.
+priv fn waves_tmp_orphan(name: str, kind: std.sys.FileKind, modified_ns: i64, pid_alive: bool, now_ns: i64) -> bool {
+    if kind != std.sys.FileKind.File {
+        return false
+    }
+    if waves_tmp_pid_of(name) is .None {
+        return false
+    }
+    if pid_alive {
+        return false
+    }
+    modified_ns < now_ns - WAVES_TMP_GRACE_NS
+}
+
+/// Removes the orphaned staging files of this program directly inside dir.
+/// Best effort: never fails, answers the number of removed files.
+priv fn waves_tmp_cleanup_dir(dir: str, now_ns: i64) -> u64 needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let removed = 0u64
+    if entries is .Some(list) {
+        for e in list {
+            let pid = waves_tmp_pid_of(e.name)
+            if pid is .Some(p) {
+                let path = "${dir}/${e.name}"
+                let st: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if st is .Some(s) {
+                    let alive = waves_tmp_pid_alive(p)
+                    if waves_tmp_orphan(e.name, s.kind, s.modified.ns, alive, now_ns) {
+                        let ok = try {
+                            std.sys.Fs.remove(path)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if ok {
+                            removed += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Cleans the orphaned staging files at launch, limited to the game folder and
+/// its crash folder. Best effort: never fails.
+priv fn waves_tmp_cleanup_launch(l: sang.core.io.SaveLocation) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let removed = waves_tmp_cleanup_dir(l.dir, now)
+    removed + waves_tmp_cleanup_dir("${l.dir}/crash", now)
+}
+
