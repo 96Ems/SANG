@@ -33,6 +33,48 @@ priv fn drain_req(req: std.sync.Channel<sang.render.ResourceRequest>) {
     }
 }
 
+/// Snapshot of the counters compared at every round of the 100 round-trips
+/// test: RAM/VRAM counters, live GPU counts, registry entries and the
+/// internal Vec sizes that must not grow across rounds.
+struct RoundSig {
+    ram: u64
+    vram: u64
+    models: u64
+    textures: u64
+    arrays: u64
+    objects: u64
+    count: u64
+    items: u64
+    e0_tex: u64
+    e0_ids: u64
+    e1_tex: u64
+    e1_ids: u64
+}
+
+priv fn round_sig(reg: sang.core.resources.ResourceRegistry, core: sang.core.resources.Residency) -> RoundSig needs { sang.core.render_api.GpuHost } {
+    let c = sang.render.gpu_live_counts()
+    RoundSig {
+        ram: core.ram_used,
+        vram: core.vram_used,
+        models: c.models,
+        textures: c.textures,
+        arrays: c.arrays,
+        objects: c.objects,
+        count: sang.core.resources.resource_count(reg),
+        items: core.items.len(),
+        e0_tex: reg.entries[0u64].textures.len(),
+        e0_ids: reg.entries[0u64].tex_ids.len(),
+        e1_tex: reg.entries[1u64].textures.len(),
+        e1_ids: reg.entries[1u64].tex_ids.len(),
+    }
+}
+
+priv fn round_sig_eq(a: RoundSig, b: RoundSig) -> bool {
+    a.ram == b.ram && a.vram == b.vram && a.models == b.models && a.textures == b.textures
+        && a.arrays == b.arrays && a.objects == b.objects && a.count == b.count && a.items == b.items
+        && a.e0_tex == b.e0_tex && a.e0_ids == b.e0_ids && a.e1_tex == b.e1_tex && a.e1_ids == b.e1_ids
+}
+
 test "residency wiring: the plan gates zone requests and keeps both zones under a large budget" {
     provide { sang.platform.gpu.GpuHostLive, std.sys.SystemFs } {
         sang.render.gpu_reset()
@@ -301,7 +343,6 @@ test "residency wiring: peak old plus new zone is measured and bounded" {
         let peak_ram = core.ram_used
         let peak_vram = core.vram_used
         let peak_arrays = sang.render.gpu_live_counts().arrays
-        let peak_bytes = sang.core.render_api.GpuHost.live_bytes()
         let g4 = 0u64
         while g4 < 100000u64 {
             let _ = pump(mut reg, mut core, req, res, 1048576u64)
@@ -311,8 +352,6 @@ test "residency wiring: peak old plus new zone is measured and bounded" {
             if core.vram_used > peak_vram { peak_vram = core.vram_used }
             let lc = sang.render.gpu_live_counts()
             if lc.arrays > peak_arrays { peak_arrays = lc.arrays }
-            let lb = sang.core.render_api.GpuHost.live_bytes()
-            if lb > peak_bytes { peak_bytes = lb }
             if sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE { break }
             g4 += 1u64
         }
@@ -330,8 +369,6 @@ test "residency wiring: peak old plus new zone is measured and bounded" {
         std.text.push_u64(mut msg, peak_vram)
         msg.push(" peak_arrays=")
         std.text.push_u64(mut msg, peak_arrays)
-        msg.push(" peak_live_bytes=")
-        std.text.push_u64(mut msg, peak_bytes)
         msg.push(" zone1=")
         std.text.push_u64(mut msg, p1)
         msg.push(" zone2=")
@@ -465,6 +502,8 @@ test "residency wiring: 100 zone round-trips grow no memory" {
             g3 += 1u64
         }
         let peak_ram = core.ram_used
+        let base_even = round_sig(reg, core)
+        let base_odd = round_sig(reg, core)
         let k = 0u64
         while k < 100u64 {
             let target = if k % 2u64 == 0u64 { 2u64 } else { 1u64 }
@@ -482,6 +521,19 @@ test "residency wiring: 100 zone round-trips grow no memory" {
             }
             assert sang.core.resources.resource_state(reg, want) == sang.render.RES_ACTIVE
             assert sang.core.resources.resource_state(reg, other) == sang.render.RES_PENDING
+            // From round 2 on, every round must match its same-parity baseline:
+            // RAM/VRAM counters, live GPU counts, registry entries and the
+            // internal Vec sizes never grow across rounds.
+            if k == 0u64 { base_even = round_sig(reg, core) }
+            if k == 1u64 { base_odd = round_sig(reg, core) }
+            if k >= 2u64 {
+                let cur = round_sig(reg, core)
+                if k % 2u64 == 0u64 {
+                    assert round_sig_eq(cur, base_even)
+                } else {
+                    assert round_sig_eq(cur, base_odd)
+                }
+            }
             k += 1u64
         }
         assert sang.core.resources.resource_count(reg) == 2u64
