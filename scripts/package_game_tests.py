@@ -109,7 +109,7 @@ def stage_with_manifest(test, platform="linux", root_name="game", extra=None):
 
 class TestDescription(unittest.TestCase):
     def test_list_games(self):
-        self.assertEqual(pg.list_games(HERE), ["courier", "waves_cli"])
+        self.assertEqual(pg.list_games(HERE), ["courier", "viewer", "waves_cli"])
 
     def test_unknown_game(self):
         with self.assertRaises(pg.PackageError):
@@ -125,10 +125,13 @@ class TestDescription(unittest.TestCase):
             pg.load_description("x", d)
 
     def test_real_descriptions_load(self):
-        for name in ("courier", "waves_cli"):
+        repo_root = os.path.dirname(HERE)
+        for name in pg.list_games(HERE):
             desc = pg.load_description(name, HERE)
             self.assertEqual(desc["name"], name)
             self.assertIn(desc["protocol"], pg.PROTOCOLS)
+            for platform in ("linux", "windows"):
+                pg.control_asset_registry(desc, repo_root, platform)
 
 
 class TestDeterminism(unittest.TestCase):
@@ -235,9 +238,11 @@ class TestLocalPathControl(unittest.TestCase):
 
 class TestNativeLibControl(unittest.TestCase):
     def test_parse_objdump_needed(self):
-        text = ("  0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]" + NL
-                + "  0x0000000000000001 (NEEDED)  Shared library: [libm.so.6]" + NL)
-        self.assertEqual(pg.parse_objdump_needed(text), ["libc.so.6", "libm.so.6"])
+        text = ("  NEEDED               libc.so.6" + NL
+                + "  NEEDED               libm.so.6" + NL
+                + "  0x0000000000000001 (NEEDED)  Shared library: [libz.so.1]" + NL)
+        self.assertEqual(pg.parse_objdump_needed(text),
+                         ["libc.so.6", "libm.so.6", "libz.so.1"])
 
     def test_parse_ldd(self):
         text = ("" + NL.join([
@@ -265,7 +270,7 @@ class TestNativeLibControl(unittest.TestCase):
 
     def test_whitelisted_system_lib_passes(self):
         fake = self._patched(
-            "  (NEEDED)  Shared library: [libc.so.6]" + NL,
+            "  NEEDED               libc.so.6" + NL,
             "\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f)" + NL)
         original = pg.run_capture
         pg.run_capture = fake
@@ -277,7 +282,7 @@ class TestNativeLibControl(unittest.TestCase):
 
     def test_unknown_lib_fails(self):
         fake = self._patched(
-            "  (NEEDED)  Shared library: [libfoo.so.1]" + NL,
+            "  NEEDED               libfoo.so.1" + NL,
             "\tlibfoo.so.1 => /usr/lib/libfoo.so.1 (0x00007f)" + NL)
         original = pg.run_capture
         pg.run_capture = fake
@@ -289,7 +294,7 @@ class TestNativeLibControl(unittest.TestCase):
 
     def test_not_found_lib_fails(self):
         fake = self._patched(
-            "  (NEEDED)  Shared library: [libfoo.so.1]" + NL,
+            "  NEEDED               libfoo.so.1" + NL,
             "\tlibfoo.so.1 => not found" + NL)
         original = pg.run_capture
         pg.run_capture = fake
@@ -305,14 +310,14 @@ class TestNativeLibControl(unittest.TestCase):
         os.makedirs(os.path.join(game_dir, "lib"))
         write(os.path.join(game_dir, "lib", "libfoo.so.1"), b"fake")
         fake = self._patched(
-            "  (NEEDED)  Shared library: [libfoo.so.1]" + NL,
+            "  NEEDED               libfoo.so.1" + NL,
             "\tlibfoo.so.1 => " + os.path.join(game_dir, "lib", "libfoo.so.1")
             + " (0x00007f)" + NL)
         original = pg.run_capture
         pg.run_capture = fake
         try:
             pg.control_native_libs(os.path.join(game_dir, "program"), game_dir,
-                                   "linux", ["lib/libfoo.so.1"])
+                                   "linux", [{"dest": "lib/libfoo.so.1"}])
             with self.assertRaises(pg.PackageError):
                 pg.control_native_libs(os.path.join(game_dir, "program"), game_dir,
                                        "linux", [])
@@ -710,5 +715,246 @@ class TestToolchainParsers(unittest.TestCase):
         self.assertTrue(re.fullmatch(r"sang@[0-9a-f]{12}", ctx["engine_version"]))
 
 
+
+VIEWER_FIXTURE = """#!/bin/sh
+# Fixture emulating the viewer CLI for the smoke protocol tests.
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ ! -f "$self_dir/lib/libwgpu_native.so" ]; then
+  echo "$0: error while loading shared libraries: libwgpu_native.so: cannot open shared object file: No such file or directory" >&2
+  exit 127
+fi
+model=""
+png=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model) model="$2"; shift 2;;
+    --headless-render) png="$2"; shift 2;;
+    --frames) shift 2;;
+    *) shift;;
+  esac
+done
+if [ ! -f "$model" ]; then
+  echo "viewer: read error: cannot open $model" >&2
+  exit 1
+fi
+cat "$model" > /dev/null
+{ printf 'PNG'; cat "$model"; } > "$png"
+echo "viewer: headless PNG written - $png (2290 triangles, 640x480)"
+exit 0
+"""
+
+
+def viewer_desc():
+    return {"name": "viewer", "binary": "sang-viewer", "root": "game",
+            "protocol": "viewer", "version": "1.0.0",
+            "args": {"model": "assets/models/CesiumMan.glb", "frames": "2"},
+            "expect": {"render_line": "headless PNG written",
+                       "triangles": 2290, "min_png_bytes": 10},
+            "assets": [{"source": "assets/models/CesiumMan.glb",
+                        "dest": "assets/models/CesiumMan.glb",
+                        "license": "licenses/assets/CC-BY-4.0.txt"}],
+            "native_libs": [{"source": "$WGPU_NATIVE_ROOT/lib/libwgpu_native.so",
+                             "dest": "lib/libwgpu_native.so",
+                             "license": "licenses/wgpu/LICENSE-MIT"}]}
+
+
+def make_viewer_game(test, model_bytes=b"GLB fake model bytes"):
+    repo = tmpdir(test)
+    write(os.path.join(repo, "assets", "models", "CesiumMan.glb"), model_bytes)
+    root = tmpdir(test)
+    game_dir = os.path.join(root, "game")
+    write(os.path.join(game_dir, "sang-viewer"), VIEWER_FIXTURE)
+    os.chmod(os.path.join(game_dir, "sang-viewer"), 0o755)
+    write(os.path.join(game_dir, "engine-version.txt"), "sang@" + "c" * 12 + NL)
+    write(os.path.join(game_dir, "lib", "libwgpu_native.so"), b"fake lib")
+    write(os.path.join(game_dir, "assets", "models", "CesiumMan.glb"), model_bytes)
+    return repo, root, game_dir
+
+
+class TestViewerProtocol(unittest.TestCase):
+    def _ctx(self, repo, work, reference=None):
+        ctx = {"repo_root": repo, "sdk_dir": repo, "commit": "c" * 40,
+               "engine_version": "", "arch": "x86_64", "work_dir": work}
+        if reference:
+            ctx["reference_png"] = reference
+        return ctx
+
+    def test_viewer_protocol_passes(self):
+        repo, root, game_dir = make_viewer_game(self)
+        work = tmpdir(self)
+        ref = write(os.path.join(work, "repo-reference.png"),
+                    b"PNG" + b"GLB fake model bytes")
+        steps = pg.smoke(viewer_desc(), self._ctx(repo, work, ref), game_dir,
+                         work, "linux", mask=False)
+        names = [s["step"] for s in steps]
+        self.assertEqual(names[0], "mask")
+        for want in ("render", "runtime-libs", "relocated", "reference-compare"):
+            self.assertIn(want, names)
+        if pg.find_c_compiler():
+            self.assertIn("open-journal", names)
+        proofs = [s["proof"] for s in steps if "proof" in s]
+        self.assertEqual(proofs, ["nolib", "noasset"])
+        relocated = [s for s in steps if s["step"] == "relocated"][0]
+        self.assertTrue(relocated["identical"])
+        self.assertIn(" ", relocated["path"])
+
+    def test_render_argv_order(self):
+        desc = viewer_desc()
+        desc["args"]["render_args"] = ["--gpu-3d"]
+        self.assertEqual(pg.viewer_render_argv(desc, "/m.glb", "/out.png"),
+                         ["--model", "/m.glb", "--gpu-3d", "--headless-render",
+                          "/out.png", "--frames", "2"])
+
+    def test_viewer_protocol_fails_on_wrong_triangles(self):
+        repo, root, game_dir = make_viewer_game(self)
+        work = tmpdir(self)
+        desc = viewer_desc()
+        desc["expect"]["triangles"] = 9999
+        with self.assertRaises(pg.PackageError):
+            pg.smoke(desc, self._ctx(repo, work), game_dir, work, "linux",
+                     mask=False)
+
+    def test_viewer_protocol_fails_when_reference_differs(self):
+        repo, root, game_dir = make_viewer_game(self)
+        work = tmpdir(self)
+        ref = write(os.path.join(work, "repo-reference.png"), b"PNGother bytes")
+        with self.assertRaises(pg.PackageError):
+            pg.smoke(viewer_desc(), self._ctx(repo, work, ref), game_dir,
+                     work, "linux", mask=False)
+
+    def test_viewer_protocol_fails_when_model_missing(self):
+        repo, root, game_dir = make_viewer_game(self)
+        os.remove(os.path.join(game_dir, "assets", "models", "CesiumMan.glb"))
+        work = tmpdir(self)
+        with self.assertRaises(pg.PackageError):
+            pg.smoke(viewer_desc(), self._ctx(repo, work), game_dir, work,
+                     "linux", mask=False)
+
+    def test_red_proof_fails_when_game_runs_without_lib(self):
+        repo, root, game_dir = make_viewer_game(self)
+        script = VIEWER_FIXTURE.replace(
+            'if [ ! -f "$self_dir/lib/libwgpu_native.so" ]; then', "if false; then")
+        write(os.path.join(game_dir, "sang-viewer"), script)
+        os.chmod(os.path.join(game_dir, "sang-viewer"), 0o755)
+        work = tmpdir(self)
+        with self.assertRaises(pg.PackageError):
+            pg.smoke(viewer_desc(), self._ctx(repo, work), game_dir, work,
+                     "linux", mask=False)
+
+
+class TestOpenJournal(unittest.TestCase):
+    def test_parse_entries(self):
+        entries = pg.parse_open_journal("-100:/a/b.glb" + NL + "/c/d.txt" + NL)
+        self.assertEqual(entries, [(-100, "/a/b.glb"), (None, "/c/d.txt")])
+
+    def test_paths_under_root(self):
+        root = tmpdir(self)
+        inside = os.path.join(root, "assets", "m.glb")
+        entries = [(-100, inside), (None, "/usr/lib/libc.so.6"),
+                   (None, "rel.glb")]
+        found = pg.journal_paths_under_root(entries, root, root)
+        self.assertEqual(found, {"assets/m.glb", "rel.glb"})
+
+    def test_compare_both_directions(self):
+        problems = pg.compare_journal_to_declared(
+            {"assets/m.glb", "assets/extra.glb"}, ["assets/m.glb"], ["lib/x.so"])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("extra.glb", problems[0])
+        problems = pg.compare_journal_to_declared(set(), ["assets/m.glb"], [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("never opened", problems[0])
+        self.assertEqual(pg.compare_journal_to_declared(
+            {"assets/m.glb", "lib/x.so"}, ["assets/m.glb"], ["lib/x.so"]), [])
+
+
+class TestLdDebugCheck(unittest.TestCase):
+    def test_parse_inits(self):
+        text = ("  123:\tcalling init: /usr/lib/libc.so.6" + NL
+                + "  123:\tcalling init: /opt/pkg/lib/libfoo.so  " + NL)
+        self.assertEqual(pg.parse_ld_debug_inits(text),
+                         ["/usr/lib/libc.so.6", "/opt/pkg/lib/libfoo.so"])
+
+    def test_check_paths(self):
+        root = tmpdir(self)
+        ok = ["/usr/lib/libc.so.6", os.path.join(root, "lib", "libfoo.so"),
+              "linux-vdso.so.1"]
+        self.assertEqual(pg.check_init_paths(ok, root), [])
+        bad = pg.check_init_paths(["/home/runner/work/leak.so"], root)
+        self.assertEqual(len(bad), 1)
+        self.assertIn("leak.so", bad[0])
+
+    def test_extra_ok_file(self):
+        root = tmpdir(self)
+        logger = os.path.join(tmpdir(self), "logger.so")
+        write(logger, b"x")
+        self.assertEqual(pg.check_init_paths([logger], root, [logger]), [])
+
+
+class TestAssetRegistry(unittest.TestCase):
+    def _repo(self, test, rows):
+        repo = tmpdir(test)
+        write(os.path.join(repo, "assets", "models", "sources.tsv"), rows)
+        write(os.path.join(repo, "assets", "models", "m.glb"), b"glb")
+        return repo
+
+    def test_known_license_passes(self):
+        repo = self._repo(self, "m.glb\tsrc\tCC-BY-4.0" + NL)
+        desc = {"name": "g", "assets": [{"source": "assets/models/m.glb",
+                                         "dest": "assets/m.glb",
+                                         "license": "licenses/x"}]}
+        pg.control_asset_registry(desc, repo, "linux")
+
+    def test_unknown_license_fails(self):
+        repo = self._repo(self, "other.glb\tsrc\tMIT" + NL)
+        desc = {"name": "g", "assets": [{"source": "assets/models/m.glb",
+                                         "dest": "assets/m.glb",
+                                         "license": "licenses/x"}]}
+        with self.assertRaises(pg.PackageError):
+            pg.control_asset_registry(desc, repo, "linux")
+
+    def test_asset_outside_registry_tree_skipped(self):
+        repo = tmpdir(self)
+        write(os.path.join(repo, "assets", "ogg", "s.ogg"), b"ogg")
+        desc = {"name": "g", "assets": [{"source": "assets/ogg/s.ogg",
+                                         "dest": "assets/s.ogg",
+                                         "license": "licenses/x"}]}
+        pg.control_asset_registry(desc, repo, "linux")
+
+
+class TestDeclaredLibLinked(unittest.TestCase):
+    def _patched(self, objdump_text, ldd_text):
+        def fake_run(cmd, cwd=None, env=None, timeout=600):
+            if cmd[0] == "objdump":
+                return 0, objdump_text, ""
+            return 0, ldd_text, ""
+        return fake_run
+
+    def test_declared_but_not_linked_fails(self):
+        fake = self._patched(
+            "  NEEDED               libc.so.6" + NL,
+            "\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f)" + NL)
+        original = pg.run_capture
+        pg.run_capture = fake
+        try:
+            with self.assertRaises(pg.PackageError):
+                pg.control_native_libs("/fake/bin", "/fake/game", "linux",
+                                       [{"dest": "lib/libfoo.so.1"}])
+        finally:
+            pg.run_capture = original
+
+    def test_dlopen_declared_lib_passes(self):
+        fake = self._patched(
+            "  NEEDED               libc.so.6" + NL,
+            "\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f)" + NL)
+        original = pg.run_capture
+        pg.run_capture = fake
+        try:
+            pg.control_native_libs("/fake/bin", "/fake/game", "linux",
+                                   [{"dest": "lib/libfoo.so.1", "dlopen": True}])
+        finally:
+            pg.run_capture = original
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
