@@ -395,6 +395,23 @@ Measured refusals (under the 5 % of frame time rule, so not implemented):
 - **HLOD.** Its own gain is fewer draw calls for distant groups; at the
   measured per-draw cost that stays under 5 % of frame time. Its geometry
   saving is already counted in the LOD bound above.
+- **Occlusion culling (measured, not implemented).** With LOD active and
+  shadows off on the same scene, the perfect-occlusion bound (only the 1206
+  offline-visible instances drawn) saves 8.04 % GPU frame p50 (A-spread 0.18 %)
+  and 11.08 % CPU frame p50 (spread 5.27 %), but that visible set still changes
+  3.13 % of the pixels, so it over-removes. The conservative version was
+  measured the same way: occluders are the inner boxes of the 24 large
+  buildings (bounding box inset by 30 % on x and z) and an object is removed
+  only when its whole bounding box lies behind an occluder inner box (depth
+  order plus screen-rect containment, occluders sorted front-to-back with
+  early-out, computed offline into a reduced scene). It removes 969 of the
+  4994 non-occluder instances (7.97 % of the triangles) and saves only 1.15 %
+  GPU frame p50 (0.04 ms) and 2.48 % CPU frame p50 (inside the 6.88 %
+  A-spread, so not proven), while still changing 6534 pixels (0.32 %). The
+  per-frame test costs 0.26 ms CPU with precomputed screen data and 0.40 ms
+  with full reprojection for 4994 objects x 24 occluders (clang -O2, median of
+  300 iterations on the real scene boxes), so the net is negative. Under the
+  5 % rule: measured refusal.
 
 The LOD bound justifies the selection core in `sang.render` (lod.blood);
 the per-instance submission integration is measured in the next section. The occlusion bound was
