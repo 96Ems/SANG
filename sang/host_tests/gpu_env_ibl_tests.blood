@@ -1,0 +1,182 @@
+namespace sang.host_tests
+
+// ============================================================================
+// GPU proof and cost measurement of the analytical split-sum IBL reflections
+// (GPU_ENV_FLAG_IBL = 512, gpu_env_set_ibl_enabled) — Refs #3 point 16.
+//
+// Scene: procedural ground + dielectric boxes + one smooth metal box
+// (roughness 0.15), iso ortho camera, HDR deferred path with the full
+// analytical environment OFF (default ambient path), 1920x1080 headless.
+//
+// Checks:
+// 1. Bit-identity off: two captures with IBL off are byte-identical (with no
+//    env flag set the frame graph keeps the plain fs_lighting pipeline, whose
+//    module this change does not touch).
+// 2. Branch active: the capture with IBL on differs from off — without the
+//    branch in fs_lighting_ext (gpu_wgsl_lighting.blood) this assert fails.
+// 3. Cost: per-frame GPU pass time (gpu_timing_pass_ns) alternated off/on
+//    over 40 pairs at 1080p, printed as an ibl_bench line against the
+//    +0.3 ms budget (GTX 960 reference). The hard assert stays a generous
+//    sanity bound because the machine is shared.
+// ============================================================================
+
+priv fn ibl_mean_gap(a: [u8], b: [u8]) -> f32 {
+    let n = a.len()
+    let i = 0u64
+    let s = 0.0f32
+    while i < n {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        s += d.to_f32()
+        i += 1u64
+    }
+    s / n.to_f32()
+}
+
+priv fn ibl_median(v: Vec<f32>) -> f32 {
+    let a = v.clone()
+    let i = 1u64
+    while i < a.len() {
+        let x = a[i]
+        let j = i
+        while j > 0u64 && a[j - 1u64] > x {
+            a[j] = a[j - 1u64]
+            j -= 1u64
+        }
+        a[j] = x
+        i += 1u64
+    }
+    let n = a.len()
+    if n == 0u64 { return 0.0f32 }
+    if n % 2u64 == 1u64 { return a[n / 2u64] }
+    (a[n / 2u64 - 1u64] + a[n / 2u64]) * 0.5f32
+}
+
+/// Best-effort PNG dump of an RGBA capture under out/ (gitignored) for
+/// visual inspection; IO errors are ignored so the test stays green.
+priv fn ibl_dump(tag: str, img: [u8], w: u64, h: u64) needs { std.sys.Fs } {
+    let _ = try {
+        let rgb = Vec.new<u8>()
+        let i = 0u64
+        while i + 4u64 <= img.len() {
+            rgb.push(img[i])
+            rgb.push(img[i + 1u64])
+            rgb.push(img[i + 2u64])
+            i += 4u64
+        }
+        let png = sang.assets.textures.encode_png_rgb(w, h, rgb.view_of())
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/ibl-"
+        path.push(tag)
+        path.push(".png")
+        std.sys.Fs.write(path, png)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+priv fn ibl_frame(vp: math.Mat4, inv: math.Mat4, eye: math.Vec3, near: f32, far: f32, model: u64, lights: [sang.core.render_api.GpuLight], w: u64, h: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    sang.render.gpu_hdr_set_clip_planes(near, far)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    assert sang.render.gpu_submit_static_instance(model, sang.render.model_matrix(sang.render.ModelTransform {}), white)
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    if cap is .None {
+        let msg = "ibl_frame capture refused error="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+    }
+    assert cap is .Some
+    let img = cap ?? Vec.filled(1u64, 0u8)
+    assert img.len() == w * h * 4u64
+    img
+}
+
+test "gpu_env: IBL reflections — bit-identity off, branch active, alternated cost at 1080p" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 1920u64
+        let h = 1080u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-env-ibl", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let b = sang.render.proc_batch_new()
+        let m_ground = sang.render.proc_batch_material(mut b, "ibl_ground", math.Vec3.new(0.30f32, 0.32f32, 0.35f32), math.Vec3.ZERO, 0.0f32, 0.55f32)
+        let m_box = sang.render.proc_batch_material(mut b, "ibl_box", math.Vec3.new(0.45f32, 0.42f32, 0.40f32), math.Vec3.ZERO, 0.0f32, 0.7f32)
+        let m_metal = sang.render.proc_batch_material(mut b, "ibl_metal", math.Vec3.new(0.85f32, 0.87f32, 0.90f32), math.Vec3.ZERO, 1.0f32, 0.15f32)
+        sang.render.proc_batch_rect(mut b, m_ground, 0.0f32, 0.0f32, 6.0f32, 6.0f32, 0.0f32, 0.0f32)
+        sang.render.proc_batch_box(mut b, m_box, -1.5f32, 0.5f32, 0.6f32, 0.6f32, 0.0f32, 1.2f32, 0.3f32)
+        sang.render.proc_batch_box(mut b, m_box, 1.8f32, -1.0f32, 0.5f32, 0.5f32, 0.0f32, 0.8f32, -0.2f32)
+        sang.render.proc_batch_box(mut b, m_metal, 0.3f32, -0.6f32, 0.7f32, 0.7f32, 0.0f32, 1.6f32, 0.5f32)
+        let model = sang.render.gpu_upload_static_model(sang.render.gpu_model_build_static(sang.render.proc_batch_scene(b))?)
+        assert model != 0u64
+        defer sang.render.gpu_free_model(model)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 0.6f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_FINAL)
+        sang.render.gpu_env_set_colors(math.Vec3.new(0.40f32, 0.50f32, 0.80f32), math.Vec3.new(0.18f32, 0.14f32, 0.26f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 2.0f32)
+        sang.render.gpu_timing_set_enabled(true)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(-0.4f32, 0.8f32, 0.45f32), math.Vec3.new(0.9f32, 0.92f32, 1.0f32), 1.2f32)]
+        let cam = sang.render.iso_camera(math.Vec3.new(0.0f32, 0.6f32, 0.0f32), 30.0f32, 4.5f32)
+        let vp = sang.render.ortho_view_projection(cam, w.to_f32(), h.to_f32())
+        let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        // 1. Bit-identity off.
+        sang.render.gpu_env_set_ibl_enabled(false)
+        let f_off_a = ibl_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), w, h)
+        let f_off_b = ibl_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), w, h)
+        assert ibl_mean_gap(f_off_a.view_of(), f_off_b.view_of()) == 0.0f32
+        // 2. Branch active: IBL on changes the image.
+        sang.render.gpu_env_set_ibl_enabled(true)
+        let f_on = ibl_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), w, h)
+        let gap = ibl_mean_gap(f_off_a.view_of(), f_on.view_of())
+        assert gap > 1.0f32
+        ibl_dump("off", f_off_a.view_of(), w, h)
+        ibl_dump("on", f_on.view_of(), w, h)
+        // 3. Alternated cost at 1080p.
+        let off_samples: Vec<f32> = []
+        let on_samples: Vec<f32> = []
+        let k = 0u64
+        while k < 40u64 {
+            sang.render.gpu_env_set_ibl_enabled(false)
+            let _ = ibl_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), w, h)
+            if sang.render.gpu_timing_read() {
+                off_samples.push(sang.render.gpu_timing_pass_ns().total_ns / 1000000.0f32)
+            }
+            sang.render.gpu_env_set_ibl_enabled(true)
+            let _ = ibl_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, model, lights.view_of(), w, h)
+            if sang.render.gpu_timing_read() {
+                on_samples.push(sang.render.gpu_timing_pass_ns().total_ns / 1000000.0f32)
+            }
+            k += 1u64
+        }
+        let med_off = ibl_median(off_samples)
+        let med_on = ibl_median(on_samples)
+        let delta = med_on - med_off
+        let msg = "ibl_bench 1080p pairs=40 off_ms="
+        std.text.push_f32(mut msg, med_off, 4u8)
+        msg.push(" on_ms=")
+        std.text.push_f32(mut msg, med_on, 4u8)
+        msg.push(" delta_ms=")
+        std.text.push_f32(mut msg, delta, 4u8)
+        msg.push(" budget_ms=0.3 samples_off=")
+        std.text.push_u64(mut msg, off_samples.len())
+        msg.push(" samples_on=")
+        std.text.push_u64(mut msg, on_samples.len())
+        std.sys.Stdio.eprintln(msg)
+        assert off_samples.len() >= 30u64
+        assert on_samples.len() >= 30u64
+        assert delta.abs() <= 1.5f32
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
