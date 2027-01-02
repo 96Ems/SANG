@@ -153,6 +153,38 @@ test "game host: observe reports the events since the last call" {
     let _ = s4
 }
 
+test "game host: tick and words are distinct facts" {
+    let spec = tg_spec()
+    let s = game_session_new(spec, "s1", 42u64, 0u64)
+    // add7 + add3 = 10, the game stops at tick 2. Three more idles are
+    // appended after the stop: words counts them, tick does not.
+    let names = tg_names(["add7", "add3", "idle", "idle", "idle"])
+    let s2 = game_session_step(move s, spec, names.view_of(), 1u64)?
+    assert s2.run.tick == 2u64
+    assert s2.run.words == 5u64
+    // game_fact_value must return the right value for each fact: a swap
+    // of tick and words (mutation M6) must be caught.
+    let tick_val = game_fact_value(s2.run, "tick")
+    assert tick_val is .Some
+    match tick_val {
+        .Some(v) => assert v == "2",
+        .None => assert false,
+    }
+    let words_val = game_fact_value(s2.run, "words")
+    assert words_val is .Some
+    match words_val {
+        .Some(v) => assert v == "5",
+        .None => assert false,
+    }
+    // game.assert on tick and words must also distinguish them.
+    let a_tick = game_session_assert(s2, spec, GameCondition { fact: "tick", op: "eq", value: "2" })?
+    assert a_tick.ok
+    let a_words = game_session_assert(s2, spec, GameCondition { fact: "words", op: "eq", value: "5" })?
+    assert a_words.ok
+    let a_swap = game_session_assert(s2, spec, GameCondition { fact: "tick", op: "eq", value: "5" })?
+    assert !a_swap.ok
+}
+
 test "game host: assert evaluates facts with typed results" {
     let spec = tg_spec()
     let s = game_session_new(spec, "s1", 42u64, 0u64)
@@ -263,6 +295,44 @@ test "game host: export and replay verify the fingerprint chain" {
         e => game_error_info(e).kind,
     }
     assert kind2 == "bad_replay"
+}
+
+test "game host: replay_hex minimization preserves the replay outcome" {
+    let spec = tg_spec()
+    // Session A: stops (add7 + add3 = 10 >= 10).
+    let sa = game_session_new(spec, "a", 42u64, 0u64)
+    let sa2 = game_session_step(move sa, spec, tg_names(["add7", "add3"]).view_of(), 1u64)?
+    assert sa2.run.status == "stopped"
+    // Session B: still running (add3 = 3 < 10).
+    let sb = game_session_new(spec, "b", 42u64, 0u64)
+    let sb2 = game_session_step(move sb, spec, tg_names(["add3"]).view_of(), 1u64)?
+    assert sb2.run.status == "running"
+    assert sb2.run.terminal == false
+    // Export B's log as hex.
+    let b_bytes = game_session_export(sb2, spec)?
+    let b_hex = game_hex_encode(b_bytes.view_of())
+    // Replay B's hex on session A: chains diverge, exported_hex is B's log.
+    let r1 = game_session_replay(sa2, spec, b_hex, false, .None)?
+    assert !r1.chain_match
+    assert r1.exported_hex == b_hex
+    assert r1.replay_fingerprint == sb2.run.fingerprint
+    // With minimization, the objective is the REPLAYED run (B: running),
+    // not the session run (A: stopped). The old code used the session run
+    // as predicate and would try to preserve "stopped"; the fix preserves
+    // "running", so the minimized log stays at one input (add3).
+    let r2 = game_session_replay(sa2, spec, b_hex, true, .None)?
+    match r2.minimized {
+        .Some(m) => {
+            // The predicate is B's outcome (running), not A's (stopped).
+            // The old code used A's run as predicate and would keep the log
+            // stopped (needing add7+add3); the fix preserves running, so the
+            // minimization shrinks to the empty log (0 ticks, still running).
+            assert m.status == "running"
+            assert m.reproduces
+            assert m.ticks == 0u64
+        },
+        .None => assert false,
+    }
 }
 
 test "game host: minimization keeps the failure and shrinks the log" {
@@ -384,8 +454,10 @@ test "game host: every error carries kind, message, remedy and next action" {
     errors.push(.TickLimit { game: "g", max: 8u64, requested: 9u64 })
     errors.push(.BuildMismatch { game: "g", session_build: "a", spec_build: "b" })
     errors.push(.BadReplay { reason: "r" })
+    errors.push(.BadCursor { cursor: 99u64, available: 2u64 })
     errors.push(.UnknownFact { fact: "f", valid: "a" })
-    errors.push(.BadValue { fact: "f", value: "v" })
+    errors.push(.BadValue { fact: "f", value: "v", side: "expected" })
+    errors.push(.BadValue { fact: "f", value: "v", side: "obtained" })
     errors.push(.BadCondition { op: "x" })
     for e in move errors {
         let info = game_error_info(e)
