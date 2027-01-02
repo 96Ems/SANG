@@ -10,6 +10,11 @@ counter (`GpuHost.live_bytes`) is unchanged.
   motion-vector target (RG16F, `GPU_FMT_RG16F`) and two history targets
   (RGBA16F). Disabling releases them at once.
 - `gpu_taa_enabled() -> bool` — whether the option is on.
+- `gpu_taa_state() -> TaaState` — the state of the last rendered frame:
+  `.Off`, `.Active` (option on, supported deferred HDR path) or
+  `.ForwardPath` (option on but the forward path does not support TAA: no
+  jitter, no motion pass, no resolve, no allocation, image byte-identical to
+  the option off, history cut).
 - `gpu_taa_reset()` — forgets the history (camera cut, restart): the next
   frame reprojects nothing. The option flag and the allocated resources are
   kept.
@@ -24,7 +29,8 @@ forgets the handles so the next frame recreates them.
 
 ## Motion vectors
 
-While the option is on, each rendered frame also runs a motion-vector
+While the option is on and the frame takes the deferred HDR path (the only
+path TAA supports), each rendered frame also runs a motion-vector
 pass that draws the frame geometry into the RG16F target, depth tested
 (less-equal, no write) against the frame depth, and writes previous minus
 current UV per pixel. Both projections use the **unjittered**
@@ -34,9 +40,14 @@ the rasterization position (out.clip) carries the sub-pixel jitter.
 
 - merged static geometry: previous VP x world position (camera vector);
 - instances: previous model matrix and previous joint palette when the
-  instance identifier (model slot + palette base) matches the previous
-  frame, otherwise the current world position, so a new object or a
-  reused identifier gets the camera vector only, never a false jump;
+  instance identifier (model slot + palette base + stable key) matches the
+  previous frame at the same index, otherwise the current world position,
+  so a new object or an instance whose identifier changed at that index
+  gets the camera vector only, never a false jump. Without a stable key,
+  two instances that share the model slot and the palette base are
+  indistinguishable and a swap between frames can still exchange their
+  previous matrices — submit a key (`gpu_submit_static_instance_keyed`,
+  `gpu_submit_instance_keyed`; the scene glue submits the instance id hash);
 - no previous frame (option just enabled, reset, resize): zero vector.
 
 The pass reuses the frame bind groups plus one TAA group (previous
@@ -45,17 +56,18 @@ current unjittered VP uniform).
 
 ## Sub-pixel jitter
 
-While the option is on, each rendered image also applies a sub-pixel camera
-jitter to the rasterization copy of the view-projection: Halton (2,3) offsets
-in [-0.5, 0.5) px, 8 per cycle, indexed by the rendered-image number
-(`taa_jittered_vp`; the counter lives in the TAA state words and advances
-only while the option is on, so frames stay byte-identical when off). The
+While the option is on and the frame takes the deferred HDR path, each
+rendered image also applies a sub-pixel camera jitter to the rasterization
+copy of the view-projection: Halton (2,3) offsets in [-0.5, 0.5) px, 8 per
+cycle, indexed by the rendered-image number (`taa_jittered_vp`; the counter
+lives in the TAA state words and advances only on supported frames while the
+option is on, so frames stay byte-identical when off or on the forward path). The
 scene camera itself is never modified: culling, the SSR grid anchor
 (`ssr_grid_parity` reads `g.scene.frame.view_proj`), shadow and AO snapping,
 mouse picking and the UI projection all keep the unjittered matrix. The
 previous VP stored for the motion pass is the previous **unjittered** VP.
 
-## Resolve pass (C3)
+## Resolve pass
 
 On the deferred HDR path, a fullscreen resolve pass runs after the lighting
 (and water, reflections, effects) and before bloom and the final composite,
@@ -87,8 +99,12 @@ current depth in its alpha channel (debug reads only), and copied back over the 
 target (alpha forced to 1) so the downstream passes see the resolved image. The WGSL lives in `gpu_wgsl_taa_resolve.blood`; the pure mirror
 formulas are in `taa_math.blood`.
 
-The resolve runs only on the deferred HDR path; the forward path is
-unchanged. UI and text are composited after, never touched. Transparent
+The whole option runs only on the deferred HDR path. On the forward path
+the option stays requested but inactive: no jitter, no motion pass, no
+resolve, no allocation, the image is byte-identical to the option off and
+the history is cut, so an HDR toggle mid-route resumes like an explicit
+`gpu_taa_reset()`; `gpu_taa_state()` reports `.ForwardPath`. UI and text
+are composited after, never touched. Transparent
 objects, particles, rain and water have no motion vectors of their own:
 they get the camera vector only (reactive mask), which limits trailing.
 
@@ -155,7 +171,8 @@ same game vendored on `origin/main` (engine without the branch):
   be re-measured on a wider-bandwidth GPU before being enabled there. The
   measured flicker gain (13-35% fewer flickering pixels depending on step
   and accumulation) does not justify the frame-time cost on this hardware.
-- **Limits**: deferred HDR path only (forward unchanged); transparents, rain
+- **Limits**: deferred HDR path only (on the forward path the option is
+  requested but inactive, see above); transparents, rain
   and water have no own motion vectors (camera vector + reactive mask);
   headless captures with `--frames 4` accumulate only 4 of the 8 jitter phases
   (base weight 0.9 front-loads the first frame) — real gameplay at 60 fps

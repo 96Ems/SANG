@@ -969,14 +969,17 @@ armoured-door bake and HDR comparison.
 - taa_jittered_vp (fn)
 - taa_history_base_weight (fn)
 
-Package-private helpers mirrored in WGSL by the C3 resolve are listed in
-docs/api/taa-math.md.
+Package-private helpers mirrored in WGSL by the motion and resolve passes
+are listed in docs/api/taa-math.md.
 ## Taa — gpu_taa.blood
 
 - gpu_taa_set_enabled (fn)
 - gpu_taa_enabled (fn)
+- gpu_taa_state (fn)
 - gpu_taa_reset (fn)
 - gpu_debug_read_motion (fn)
+- gpu_debug_read_history (fn)
+- TaaState (enum)
 ## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)
