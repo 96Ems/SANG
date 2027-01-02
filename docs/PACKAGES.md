@@ -21,7 +21,7 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | `sang.core.serialize` | `sang/core/serialize/` | `sang.core.serialize` | core | none | `caps: []`; no FFI | extracted in V1.2 (3 codec tests) |
 | `sang.core.io` | `sang/core/io/` | `sang.core.io` | core I/O | sang.core.serialize | `caps: [.Fs]`; no FFI | extracted in V1.2 (7 file tests); Unreleased adds `settings.blood` (versioned validated settings file, issue #3 point 20) with `settings_tests.blood` (12 tests) |
 | `sang.core.texts` | `sang/core/texts/` | `sang.core.texts` | core | none | `caps: []`; no FFI | added for issue #3 point 20: localization text tables (key=value blobs, fallback table, simple plurals, numbered parameters, displayed length); 7 tests |
-| `sang.core.input` | `sang/core/input/` | `sang.core.input` | core | none (test dep math) | `caps: []`; no FFI | extracted in V1.2 (25 tests) |
+| `sang.core.input` | `sang/core/input/` | `sang.core.input` | core | none (test dep math) | `caps: []`; no FFI | extracted in V1.2 (25 tests); Unreleased: a disconnected slot always reads as the zero state (buttons released, clean reassignment), 4 new tests (29 total), real user `waves_cli` pad words (issue #3 point 20) |
 | `sang.core.tasks` | `sang/core/tasks/` | `sang.core.tasks` | core | none | `caps: []`; no FFI | existing (3 tests) |
 | `sang.audio.core` | `sang/audio/core/` | `sang.audio.core` | audio | sang.assets.audio, sang.core.platform_api | `caps: []`; no FFI | extracted in V1.4 (11 tests: 8 reverb + 3 real-time core) |
 | `sang.audio.procedural` | `sang/audio/procedural/` | `sang.audio.procedural` | audio | sang.assets.audio, sang.audio.core | `caps: []`; no FFI | extracted in V1.4 (9 tests) |

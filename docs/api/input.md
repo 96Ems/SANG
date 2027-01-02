@@ -100,8 +100,10 @@ the C sources `gamepad_host.c`,
 `GAMEPAD_MAX_SLOTS` slots; no view crosses the FFI: each slot is read back as
 3 packed u64 words through `GamepadHost.slot_word`. Dead zones are applied
 in Blood, so tests see exactly what a game sees, and `gamepads_inject`
-injects raw states without hardware or any C call. Mutating helpers take a
-`mut` parameter and work in place.
+injects raw states without hardware or any C call. A disconnected slot always
+reads as the zero state (held buttons released, axes centered), so a freed
+slot is reassigned cleanly and the other slots are untouched. Mutating
+helpers take a `mut` parameter and work in place.
 
 | Item | Package | Signature / contract |
 |---|---|---|
@@ -119,7 +121,7 @@ injects raw states without hardware or any C call. Mutating helpers take a
 | `gamepad_button_down(s, mask)` | `sang.core.input` | `-> bool` — connected and every bit of `mask` down |
 | `gamepads_connected_count(g)` | `sang.core.input` | `-> u64` — connected slots |
 | `gamepads_poll(mut g)` | `sang.platform.input` | in place; needs `GamepadHost`; decodes all slots, applies dead zones, bumps `generation` on connect/disconnect (hot-plug) |
-| `gamepads_inject(mut g, index, raw)` | `sang.core.input` | in place; no C call; same dead zones and generation rule; out-of-range `index` ignored |
+| `gamepads_inject(mut g, index, raw)` | `sang.core.input` | in place; no C call; same dead zones and generation rule; out-of-range `index` ignored; a raw with `connected` false yields the zero state (buttons released, axes centered), other slots untouched |
 | `gamepads_rumble(g, index, low, high)` | `sang.platform.input` | `-> bool`; needs `GamepadHost`; `low`/`high` in 0..1 (low-frequency/strong and high-frequency/weak motors, (0, 0) stops); false when the slot is empty or rumble is unsupported |
 
 ```blood

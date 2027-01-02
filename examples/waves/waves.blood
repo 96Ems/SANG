@@ -25,6 +25,14 @@
 /// sang.proofs.crash_report_write. After an L command the journaled
 /// words can differ from the loaded log, so a rebuilt replay may
 /// diverge.
+/// Pad words drive the same ticks through the simulated gamepad source
+/// (sang.core.input.gamepads_inject, no hardware): pad<slot>:<spec> with
+/// spec = up (unplug while held), none (connected, nothing held) or button
+/// names joined by + (A B X Y LB RB BACK START LS RS UP DOWN LEFT RIGHT).
+/// A held fires, START held restarts, anything else waits; each pad word is
+/// one tick pushed to the replay log like a command word, so runs stay
+/// deterministic and replayable. Several pads at once are independent;
+/// unplugging releases the held buttons and leaves the other pads untouched.
 /// Options: --lang en|fr selects the language of the human texts on
 /// stderr and saves it to <save dir>/settings.txt, reloaded at the next
 /// launch; --help prints the localized usage on stderr. Machine lines
@@ -628,7 +636,7 @@ priv fn waves_report(state: WavesState, fingerprints: Vec<u64>) -> u8 needs { st
 
 /// The plain run: one word per argument, no save file involved. Each word
 /// is journaled to the crash journal when crashdir is set.
-priv fn waves_main_plain(args: [str], crashdir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError } {
+priv fn waves_main_plain(args: [str], crashdir: str, mut pads: sang.core.input.Gamepads) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError } {
     let log = sang.proofs.replay_new(WAVES_SEED)
     let journal = sang.proofs.crash_journal_new(WAVES_CRASH_JOURNAL_LINES)
     let i = 0u64
@@ -637,7 +645,7 @@ priv fn waves_main_plain(args: [str], crashdir: str) -> u8 needs { std.sys.Stdio
             "F" => WAVES_WORD_FIRE,
             "W" => WAVES_WORD_WAIT,
             "R" => WAVES_WORD_RESTART,
-            _ => 0u32,
+            _ => waves_pad_word_arg(args[i], mut pads),
         }
         sang.proofs.replay_push(mut log, word)
         let wn = "${word}"
@@ -651,7 +659,7 @@ priv fn waves_main_plain(args: [str], crashdir: str) -> u8 needs { std.sys.Stdio
 
 /// The run with save commands: S writes the run so far to the per-user
 /// slot, L loads it back (verifying the fingerprint) and continues.
-priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crashdir: str, system: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError, std.sys.IoError, sang.core.serialize.SaveError, sang.proofs.ReplayError, WavesLoadError } {
+priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crashdir: str, system: str, mut pads: sang.core.input.Gamepads) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError, std.sys.IoError, sang.core.serialize.SaveError, sang.proofs.ReplayError, WavesLoadError } {
     let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
     let path = sang.core.io.SaveLocation.path(l, "run")
     let state = waves_initial()?
@@ -702,7 +710,7 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
                 "F" => WAVES_WORD_FIRE,
                 "W" => WAVES_WORD_WAIT,
                 "R" => WAVES_WORD_RESTART,
-                _ => 0u32,
+                _ => waves_pad_word_arg(a, mut pads),
             }
             sang.proofs.replay_push(mut log, word)
             let cmd = waves_map(word)
@@ -1183,11 +1191,12 @@ priv fn waves_cli_run(args: [str], loc: Option<sang.core.io.SaveLocation>) -> u8
             }
         }
     }
+    let pads = sang.core.input.gamepads_new()
     let code = try {
         if has_io {
-            waves_main_io(words.view_of(), loc, crashdir, system)?
+            waves_main_io(words.view_of(), loc, crashdir, system, mut pads)?
         } else {
-            waves_main_plain(words.view_of(), crashdir)?
+            waves_main_plain(words.view_of(), crashdir, mut pads)?
         }
     } catch {
         sang.game.PrefabError.UnknownModel { .. }
@@ -1249,9 +1258,123 @@ priv fn waves_cli_run(args: [str], loc: Option<sang.core.io.SaveLocation>) -> u8
 
 // --- localized human texts on stderr (data in waves_texts.blood) ---
 
-/// True when a is a game command word.
+/// True when a is a game command word or a valid pad word.
 priv fn waves_word_valid(a: str) -> bool {
-    a == "F" || a == "W" || a == "R" || a == "S" || a == "L" || a == "C"
+    if a == "F" || a == "W" || a == "R" || a == "S" || a == "L" || a == "C" {
+        return true
+    }
+    waves_pad_arg_valid(a)
+}
+
+/// The button mask of a pad button name, or .None when the name is unknown.
+priv fn waves_pad_button(name: str) -> Option<u64> {
+    if name == "A" { return .Some(sang.core.input.PAD_BTN_A) }
+    if name == "B" { return .Some(sang.core.input.PAD_BTN_B) }
+    if name == "X" { return .Some(sang.core.input.PAD_BTN_X) }
+    if name == "Y" { return .Some(sang.core.input.PAD_BTN_Y) }
+    if name == "LB" { return .Some(sang.core.input.PAD_BTN_LB) }
+    if name == "RB" { return .Some(sang.core.input.PAD_BTN_RB) }
+    if name == "BACK" { return .Some(sang.core.input.PAD_BTN_BACK) }
+    if name == "START" { return .Some(sang.core.input.PAD_BTN_START) }
+    if name == "LS" { return .Some(sang.core.input.PAD_BTN_LS) }
+    if name == "RS" { return .Some(sang.core.input.PAD_BTN_RS) }
+    if name == "UP" { return .Some(sang.core.input.PAD_BTN_DPAD_UP) }
+    if name == "DOWN" { return .Some(sang.core.input.PAD_BTN_DPAD_DOWN) }
+    if name == "LEFT" { return .Some(sang.core.input.PAD_BTN_DPAD_LEFT) }
+    if name == "RIGHT" { return .Some(sang.core.input.PAD_BTN_DPAD_RIGHT) }
+    .None
+}
+
+/// Parses a pad word "pad<slot>:<spec>" into the slot and the spec, or .None
+/// when the syntax is invalid: the slot must be decimal digits in range and
+/// the spec is "up", "none" or button names joined by "+".
+priv fn waves_pad_parse(a: str) -> Option<(u64, str)> {
+    if !a.starts_with("pad") { return .None }
+    let b = std.bytes.of_str(a)
+    let colon = b.len()
+    let i = 3u64
+    while i < b.len() {
+        if b[i] == 58u8 {
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    if colon == b.len() || colon <= 3u64 { return .None }
+    let slot_text = a[3u64..colon]
+    let spec = a[colon + 1u64..].clone()
+    let sb = std.bytes.of_str(slot_text)
+    let j = 0u64
+    while j < sb.len() {
+        if sb[j] < 48u8 || sb[j] > 57u8 { return .None }
+        j += 1u64
+    }
+    let slot = std.num.parse_u64(slot_text) ?? 99u64
+    if slot >= sang.core.input.GAMEPAD_MAX_SLOTS { return .None }
+    if spec == "up" || spec == "none" { return .Some((slot, spec)) }
+    if spec.len() == 0u64 { return .None }
+    for part in spec.split("+") {
+        match waves_pad_button(part) {
+            .Some(_) => {},
+            .None => return .None,
+        }
+    }
+    .Some((slot, spec))
+}
+
+/// True when a is a valid pad word.
+priv fn waves_pad_arg_valid(a: str) -> bool {
+    match waves_pad_parse(a) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// The game word of one pad slot: A fires, START restarts, anything else
+/// waits.
+priv fn waves_pad_word(g: sang.core.input.Gamepads, slot: u64) -> u32 {
+    let s = g.states[slot]
+    if sang.core.input.gamepad_button_down(s, sang.core.input.PAD_BTN_A) {
+        return WAVES_WORD_FIRE
+    }
+    if sang.core.input.gamepad_button_down(s, sang.core.input.PAD_BTN_START) {
+        return WAVES_WORD_RESTART
+    }
+    WAVES_WORD_WAIT
+}
+
+/// Applies one pad word to the simulated pads and answers the game word it
+/// maps to. "up" unplugs the slot while its buttons are still held (the
+/// device vanishes mid-press); any other spec connects the slot with the
+/// given buttons held. Axes stay centered: dead zones are engine-tested.
+priv fn waves_pad_word_arg(a: str, mut pads: sang.core.input.Gamepads) -> u32 {
+    let slot = 0u64
+    let spec = ""
+    match waves_pad_parse(a) {
+        .Some(p) => {
+            slot = p.0
+            spec = p.1
+        },
+        .None => {},
+    }
+    if spec == "up" {
+        let held = pads.states[slot].buttons
+        sang.core.input.gamepads_inject(mut pads, slot, sang.core.input.GamepadRaw { connected: false, buttons: held })
+    } else {
+        let mask = 0u64
+        if spec != "none" {
+            for part in spec.split("+") {
+                match waves_pad_button(part) {
+                    .Some(b) => {
+                        mask = mask | b
+                    },
+                    .None => {},
+                }
+            }
+        }
+        sang.core.input.gamepads_inject(mut pads, slot, sang.core.input.GamepadRaw { connected: true, buttons: mask })
+    }
+    waves_pad_word(pads, slot)
 }
 
 /// The settings file path inside the save folder l.
