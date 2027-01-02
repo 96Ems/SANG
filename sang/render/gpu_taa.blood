@@ -39,6 +39,7 @@ const GPU_A_TAA_PREV_MODELS: u32 = 49
 const GPU_A_TAA_PREV_FP: u32 = 50
 const GPU_A_TAA_CURR_PAL: u32 = 51
 const GPU_A_TAA_PREV_PAL: u32 = 52
+const GPU_A_TAA_CURR_VP: u32 = 53
 // Scopes: reopening one releases its whole group.
 const GPU_SCOPE_TAA: u32 = 48
 const GPU_SCOPE_TAA_MOTION: u32 = 49
@@ -65,6 +66,10 @@ const TAA_W_CAPACITY: u64 = 18u64
 const TAA_W_PIPE_MERGED: u64 = 19u64
 const TAA_W_PIPE_MODEL: u64 = 20u64
 const TAA_W_PREV_COUNT: u64 = 21u64
+
+/// Halton (2,3) jitter sequence length: 8 sub-pixel offsets per cycle,
+/// indexed by the rendered-image number (taa_jittered_vp).
+const TAA_JITTER_COUNT: u32 = 8u32
 
 /// The option state; all zero when never written (the default: off).
 priv fn gpu_taa_words() -> Vec<u32> needs { sang.core.render_api.GpuHost } {
@@ -296,17 +301,42 @@ priv fn gpu_taa_copy_u32(from: u32, to: u32) needs { sang.core.render_api.GpuHos
     let _ = sang.core.render_api.GpuHost.set_u32(to, 4, buf.view_of())
 }
 
+/// Frame uniform for rasterization. While the option is off the scene frame
+/// is returned unchanged and the image counter does not move, so frames stay
+/// byte-identical. While on, each rendered image advances the counter and
+/// the sub-pixel jitter of that image (taa_jittered_vp) is applied to a COPY
+/// of the view-projection, stored in GPU_A_TAA_CURR_VP for the end-of-frame
+/// update; the copy is returned for the upload. The scene camera itself is
+/// never modified: culling, the SSR grid anchor, shadow/AO snapping, mouse
+/// picking and the UI projection keep the unjittered matrix.
+fn gpu_taa_frame_uniform(frame: sang.core.render_api.GpuFrame, width: u32, height: u32) -> sang.core.render_api.GpuFrame needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_ENABLED] == 0u32 { return frame }
+    let image = w[TAA_W_IMAGE].to_u64() + 1u64
+    w[TAA_W_IMAGE] = image.to_u32()
+    gpu_put_taa_words(w)
+    let jittered = taa_jittered_vp(frame.view_proj, image, TAA_JITTER_COUNT, width, height)
+    let cols: Vec<math.Vec4> = [jittered.x_axis, jittered.y_axis, jittered.z_axis, jittered.w_axis]
+    let _ = sang.core.render_api.GpuHost.set_vec4(GPU_A_TAA_CURR_VP, 16, cols.view_of())
+    sang.core.render_api.GpuFrame {
+        view_proj: jittered,
+        eye: frame.eye,
+        light_dir: frame.light_dir,
+        clear_color: frame.clear_color,
+        params: frame.params,
+    }
+}
+
 /// End of a rendered frame: the current data becomes the previous data, the
-/// rasterization VP is remembered and the history becomes valid. No-op while
-/// the option is off.
-fn gpu_taa_end_frame(vp: math.Mat4) needs { sang.core.render_api.GpuHost } {
+/// jittered rasterization VP is remembered and the history becomes valid.
+/// No-op while the option is off.
+fn gpu_taa_end_frame() needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
     if w[TAA_W_ENABLED] == 0u32 { return }
     gpu_taa_copy_vec4(GPU_A_TAA_CURR_MODELS, GPU_A_TAA_PREV_MODELS)
     gpu_taa_copy_u32(GPU_A_TAA_CURR_FP, GPU_A_TAA_PREV_FP)
     gpu_taa_copy_vec4(GPU_A_TAA_CURR_PAL, GPU_A_TAA_PREV_PAL)
-    let cols: Vec<math.Vec4> = [vp.x_axis, vp.y_axis, vp.z_axis, vp.w_axis]
-    let _ = sang.core.render_api.GpuHost.set_vec4(GPU_A_TAA_PREV_VP, 16, cols.view_of())
+    gpu_taa_copy_vec4(GPU_A_TAA_CURR_VP, GPU_A_TAA_PREV_VP)
     w[TAA_W_VALID] = 1u32
     w[TAA_W_PREV_COUNT] = (sang.core.render_api.GpuHost.array_count(GPU_A_TAA_CURR_FP) / 2u64).to_u32()
     gpu_put_taa_words(w)
@@ -339,6 +369,7 @@ pub fn gpu_taa_reset() needs { sang.core.render_api.GpuHost } {
     w[TAA_W_HISTORY] = 0u32
     w[TAA_W_PREV_COUNT] = 0u32
     gpu_put_taa_words(w)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_CURR_VP)
     sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_VP)
     sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_MODELS)
     sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_FP)
@@ -355,7 +386,7 @@ fn gpu_taa_reset_all() needs { sang.core.render_api.GpuHost } {
     w[TAA_W_VALID] = 0u32
     w[TAA_W_PREV_COUNT] = 0u32
     gpu_put_taa_words(w)
-    for a in [GPU_A_TAA_PREV_VP, GPU_A_TAA_CURR_MODELS, GPU_A_TAA_CURR_FP, GPU_A_TAA_PREV_MODELS, GPU_A_TAA_PREV_FP, GPU_A_TAA_CURR_PAL, GPU_A_TAA_PREV_PAL] {
+    for a in [GPU_A_TAA_CURR_VP, GPU_A_TAA_PREV_VP, GPU_A_TAA_CURR_MODELS, GPU_A_TAA_CURR_FP, GPU_A_TAA_PREV_MODELS, GPU_A_TAA_PREV_FP, GPU_A_TAA_CURR_PAL, GPU_A_TAA_PREV_PAL] {
         sang.core.render_api.GpuHost.array_clear(a)
     }
 }

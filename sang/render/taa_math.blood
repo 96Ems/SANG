@@ -11,9 +11,11 @@ namespace sang.render
 //
 // Conventions:
 //   - Halton (2,3) radical inverse; the jitter sample index is
-//     (tick % count) + 1 so the pixel-corner sample (Halton index 0) is
+//     (image % count) + 1 so the pixel-corner sample (Halton index 0) is
 //     skipped; the sequence has period `count` and is driven by the
-//     simulation tick, never by the wall clock (deterministic replays).
+//     rendered-image number, never by the wall clock (deterministic
+//     replays). Two rendered images can share a simulation tick: the
+//     offset still advances, because the index is the image number.
 //   - Jitter: sub-pixel offset in pixels in [-0.5, 0.5), converted to NDC by
 //     2 * offset / size and applied to the projection as
 //     clip.xy += offset_ndc * clip.w (taa_jitter_projection). SSR grid
@@ -38,7 +40,7 @@ namespace sang.render
 
 /// Van der Corput radical inverse of `index` in `base` (Halton building
 /// block). Index 0 -> 0.0; base < 2 -> 0.0 (degenerate, documented guard).
-pub fn taa_radical_inverse(index: u32, base: u32) -> f32 {
+priv fn taa_radical_inverse(index: u32, base: u32) -> f32 {
     if base < 2u32 { return 0.0f32 }
     let f = 1.0f32
     let r = 0.0f32
@@ -53,16 +55,18 @@ pub fn taa_radical_inverse(index: u32, base: u32) -> f32 {
 
 /// Halton (2,3) sample `index` in [0,1)^2. Index 0 is the pixel corner
 /// (0,0); taa_jitter_pixels skips it.
-pub fn taa_halton23(index: u32) -> math.Vec2 {
+priv fn taa_halton23(index: u32) -> math.Vec2 {
     math.Vec2.new(taa_radical_inverse(index, 2u32), taa_radical_inverse(index, 3u32))
 }
 
-/// Sub-pixel jitter in pixels for simulation `tick`: Halton (2,3) sample
-/// (tick % count) + 1 minus 0.5, in [-0.5, 0.5)^2, period `count`.
+/// Sub-pixel jitter in pixels for rendered image `image`: Halton (2,3)
+/// sample (image % count) + 1 minus 0.5, in [-0.5, 0.5)^2, period `count`.
+/// The index is the rendered-image number, not the simulation tick: two
+/// rendered images can share a tick and the offset still advances.
 /// count == 0 -> (0,0): jitter disabled.
-pub fn taa_jitter_pixels(tick: u64, count: u32) -> math.Vec2 {
+pub fn taa_jitter_pixels(image: u64, count: u32) -> math.Vec2 {
     if count == 0u32 { return math.Vec2.ZERO }
-    let sample = (tick % count.to_u64()).to_u32() + 1u32
+    let sample = (image % count.to_u64()).to_u32() + 1u32
     let h = taa_halton23(sample)
     math.Vec2.new(h.x - 0.5f32, h.y - 0.5f32)
 }
@@ -90,10 +94,23 @@ pub fn taa_jitter_projection(p: math.Mat4, offset_ndc: math.Vec2) -> math.Mat4 {
     )
 }
 
+/// View-projection with the sub-pixel jitter of rendered image `image`
+/// applied to the projection: the rasterized image shifts by
+/// taa_jitter_pixels(image, count) in UV space (Y up). count == 0 or a zero
+/// size returns `vp` unchanged. Apply it to the rasterization copy only:
+/// culling, the SSR grid anchor, shadow/AO snapping, mouse picking and the
+/// UI projection keep the unjittered camera matrix.
+pub fn taa_jittered_vp(vp: math.Mat4, image: u64, count: u32, width: u32, height: u32) -> math.Mat4 {
+    if count == 0u32 || width == 0u32 || height == 0u32 { return vp }
+    let jitter = taa_jitter_pixels(image, count)
+    let ndc = taa_jitter_ndc(jitter, width.to_f32(), height.to_f32())
+    taa_jitter_projection(vp, ndc)
+}
+
 /// Previous-frame UV of a world position through the previous frame's
 /// view-projection matrix. .None when |clip.w| is ~0 (point on the camera
 /// plane): the caller treats it as "no history" (zero motion vector).
-pub fn taa_reproject_uv(prev_vp: math.Mat4, world: math.Vec3) -> Option<math.Vec2> {
+priv fn taa_reproject_uv(prev_vp: math.Mat4, world: math.Vec3) -> Option<math.Vec2> {
     let clip = prev_vp.mul_vec4(world.extend(1.0f32))
     if clip.w.abs() < 0.000001f32 { return .None }
     .Some(math.Vec2.new(
@@ -106,7 +123,7 @@ pub fn taa_reproject_uv(prev_vp: math.Mat4, world: math.Vec3) -> Option<math.Vec
 /// history at curr_uv + motion. .None previous UV (first frame of an
 /// object, identifier reused after a removal, point behind the camera)
 /// -> zero vector: no false motion, no trail.
-pub fn taa_motion_uv(curr_uv: math.Vec2, prev_uv: Option<math.Vec2>) -> math.Vec2 {
+priv fn taa_motion_uv(curr_uv: math.Vec2, prev_uv: Option<math.Vec2>) -> math.Vec2 {
     match prev_uv {
         .Some(p) => p.sub(curr_uv)
         .None => math.Vec2.ZERO
@@ -115,7 +132,7 @@ pub fn taa_motion_uv(curr_uv: math.Vec2, prev_uv: Option<math.Vec2>) -> math.Vec
 
 /// Linear RGB -> YCoCg (lift scheme: Co = R - B, t = B + Co/2, Cg = G - t,
 /// Y = t + Cg/2). HDR input allowed; Y is luma-like, Co/Cg are chroma.
-pub fn taa_rgb_to_ycocg(c: math.Vec3) -> math.Vec3 {
+priv fn taa_rgb_to_ycocg(c: math.Vec3) -> math.Vec3 {
     let co = c.x - c.z
     let t = c.z + co * 0.5f32
     let cg = c.y - t
@@ -124,7 +141,7 @@ pub fn taa_rgb_to_ycocg(c: math.Vec3) -> math.Vec3 {
 }
 
 /// YCoCg -> linear RGB, exact inverse of taa_rgb_to_ycocg.
-pub fn taa_ycocg_to_rgb(c: math.Vec3) -> math.Vec3 {
+priv fn taa_ycocg_to_rgb(c: math.Vec3) -> math.Vec3 {
     let t = c.x - c.z * 0.5f32
     let g = c.z + t
     let b = t - c.y * 0.5f32
@@ -133,14 +150,14 @@ pub fn taa_ycocg_to_rgb(c: math.Vec3) -> math.Vec3 {
 }
 
 /// Clips `hist` per channel to the neighborhood AABB [lo, hi] (YCoCg space).
-pub fn taa_clip_aabb(hist: math.Vec3, lo: math.Vec3, hi: math.Vec3) -> math.Vec3 {
+priv fn taa_clip_aabb(hist: math.Vec3, lo: math.Vec3, hi: math.Vec3) -> math.Vec3 {
     hist.clamp(lo, hi)
 }
 
 /// Variance clipping in YCoCg: clips `hist` to mean +/- gamma * sigma per
 /// channel. gamma <= 0 forces the history onto the neighborhood mean;
 /// large gamma disables the clip. Negative gamma is treated as 0.
-pub fn taa_clip_variance(hist: math.Vec3, mean: math.Vec3, sigma: math.Vec3, gamma: f32) -> math.Vec3 {
+priv fn taa_clip_variance(hist: math.Vec3, mean: math.Vec3, sigma: math.Vec3, gamma: f32) -> math.Vec3 {
     let g = if gamma > 0.0f32 { gamma } else { 0.0f32 }
     hist.clamp(mean.sub(sigma.scale(g)), mean.add(sigma.scale(g)))
 }
@@ -148,7 +165,7 @@ pub fn taa_clip_variance(hist: math.Vec3, mean: math.Vec3, sigma: math.Vec3, gam
 /// YCoCg statistics of a neighborhood: mean, population standard deviation,
 /// per-channel min and max.
 @derive(Copy)
-pub struct TaaNeighborhood {
+priv struct TaaNeighborhood {
     pub mean: math.Vec3
     pub sigma: math.Vec3
     pub lo: math.Vec3
@@ -158,7 +175,7 @@ pub struct TaaNeighborhood {
 /// Statistics of a neighborhood given as linear RGB samples, all returned
 /// in YCoCg. .None for an empty slice: callers must not clip against an
 /// empty neighborhood.
-pub fn taa_neighborhood_stats(samples: [math.Vec3]) -> Option<TaaNeighborhood> {
+priv fn taa_neighborhood_stats(samples: [math.Vec3]) -> Option<TaaNeighborhood> {
     let n = samples.len()
     if n == 0u64 { return .None }
     let first = taa_rgb_to_ycocg(samples[0u64])
@@ -188,7 +205,7 @@ pub fn taa_neighborhood_stats(samples: [math.Vec3]) -> Option<TaaNeighborhood> {
 }
 
 /// Rec.709 luma of a linear RGB color.
-pub fn taa_luma(c: math.Vec3) -> f32 {
+priv fn taa_luma(c: math.Vec3) -> f32 {
     c.dot(math.Vec3.new(0.2126f32, 0.7152f32, 0.0722f32))
 }
 
@@ -196,7 +213,7 @@ pub fn taa_luma(c: math.Vec3) -> f32 {
 /// history — base / (1 + luma) — which limits trailing and ghosting on very
 /// bright pixels; black keeps the full base weight. `base` is clamped to
 /// [0,1], negative luma to 0, result to [0,1].
-pub fn taa_history_weight(luma: f32, base: f32) -> f32 {
+priv fn taa_history_weight(luma: f32, base: f32) -> f32 {
     let b = if base < 0.0f32 { 0.0f32 } else if base > 1.0f32 { 1.0f32 } else { base }
     let l = if luma > 0.0f32 { luma } else { 0.0f32 }
     let w = b / (1.0f32 + l)
@@ -213,7 +230,7 @@ pub fn taa_history_base_weight(history_valid: bool, base: f32) -> f32 {
 /// Linear-color accumulation: current * (1 - w) + history * w.
 /// w <= 0 returns `current` bit-exact (history emptied or disabled),
 /// w >= 1 returns `history` bit-exact.
-pub fn taa_blend(current: math.Vec3, history: math.Vec3, w: f32) -> math.Vec3 {
+priv fn taa_blend(current: math.Vec3, history: math.Vec3, w: f32) -> math.Vec3 {
     if w <= 0.0f32 { return current }
     if w >= 1.0f32 { return history }
     current.lerp(history, w)

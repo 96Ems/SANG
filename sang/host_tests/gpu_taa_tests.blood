@@ -10,8 +10,11 @@ namespace sang.host_tests
 // current UV into the RG16F target: camera vector for merged geometry, previous
 // model matrix and palette for instances whose identifier (model slot +
 // palette base) matches, camera vector only for a new object or a reused
-// identifier, zero vector without a previous frame. Needs a device: opens a
-// headless window and attaches.
+// identifier, zero vector without a previous frame. C2c adds the sub-pixel
+// camera jitter indexed by the rendered-image number, applied to the
+// rasterization copy of the view-projection only: the motion expectations
+// below include the jitter delta of rendered images 1 and 2. Needs a device:
+// opens a headless window and attaches.
 // ============================================================================
 
 /// One double-sided triangle around the origin, in the z=0 plane.
@@ -123,6 +126,15 @@ fn taa_at(m: [f32], px: u64, py: u64) -> [f32; 2] {
     [m[i], m[i + 1u64]]
 }
 
+/// The exact jitter delta of rendered images 1 and 2 in y is 5/576, which is
+/// not dyadic: the RG16F store quantizes it to an adjacent f16 value. This
+/// rasterizer truncates toward zero (1137 * 2^-17); round-to-nearest would
+/// give 1138 * 2^-17. Both adjacent values are accepted; anything else is a
+/// wrong vector.
+fn taa_f16_jitter_delta_y(read: f32) -> bool {
+    read == 0.00867462158203125f32 || read == 0.0086822509765625f32
+}
+
 test "gpu_taa: option off is byte-identical with no TAA bytes, on allocates, resize recreates, off releases" {
     provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
         let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-lifecycle", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
@@ -227,11 +239,15 @@ test "gpu_taa motion: merged geometry under a moving camera writes the camera ve
         let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
         if c2 is .None { return }
         let .Some(m) = taa_read_motion() else { return }
-        // Camera vector only: previous UV minus current UV = -4/64 in x,
-        // exact in RG16F. Pixel (20, 13) is inside the shifted triangle.
+        // Camera vector only: previous UV minus current UV = -4/64 in x, plus
+        // the jitter delta of rendered images 1 and 2 (Halton (2,3) samples 2
+        // and 3): (J1 - J2) / 64 = (-1/128, 5/576) in UV; the non-dyadic y
+        // component is quantized to an adjacent RG16F value (see
+        // taa_f16_jitter_delta_y). Pixel (20, 13) is inside the shifted
+        // triangle.
         let at = taa_at(m.view_of(), 20u64, 13u64)
-        assert at[0u64] == -0.0625f32
-        assert at[1u64] == 0.0f32
+        assert at[0u64] == -0.0703125f32
+        assert taa_f16_jitter_delta_y(at[1u64])
         // Background keeps the cleared zero vector.
         let bg = taa_at(m.view_of(), 2u64, 2u64)
         assert bg[0u64] == 0.0f32
@@ -270,10 +286,11 @@ test "gpu_taa motion: a static instance advanced by 8 px writes exactly -8/64" {
         if c2 is .None { return }
         let .Some(m) = taa_read_motion() else { return }
         // The moved triangle covers pixel (24, 13); its vector is the object
-        // motion -8/64 in x (previous model matrix), exact in RG16F.
+        // motion -8/64 in x (previous model matrix) plus the same jitter delta
+        // (-1/128, 5/576) of rendered images 1 and 2.
         let at = taa_at(m.view_of(), 24u64, 13u64)
-        assert at[0u64] == -0.125f32
-        assert at[1u64] == 0.0f32
+        assert at[0u64] == -0.1328125f32
+        assert taa_f16_jitter_delta_y(at[1u64])
         sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_reset()
     }
@@ -310,10 +327,11 @@ test "gpu_taa motion: an animated bone writes the previous palette vector" {
         if c2 is .None { return }
         let .Some(m) = taa_read_motion() else { return }
         // The posed triangle covers pixel (16, 21); its vector is the bone
-        // motion -8/64 in y (previous palette), exact in RG16F.
+        // motion +8/64 in y (previous palette, the VP flips y) plus the same
+        // jitter delta (-1/128, 5/576) of rendered images 1 and 2.
         let at = taa_at(m.view_of(), 16u64, 21u64)
-        assert at[0u64] == 0.0f32
-        assert at[1u64] == 0.125f32
+        assert at[0u64] == -0.0078125f32
+        assert at[1u64] == 0.1336669921875f32
         sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_reset()
     }
@@ -346,10 +364,11 @@ test "gpu_taa motion: a new object gets the camera vector only" {
         let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
         if c2 is .None { return }
         let .Some(m) = taa_read_motion() else { return }
-        // Camera vector only (-4/64 in x): never zero, never an object jump.
+        // Camera vector only (-4/64 in x plus the jitter delta -1/128):
+        // never zero, never an object jump.
         let at = taa_at(m.view_of(), 20u64, 13u64)
-        assert at[0u64] == -0.0625f32
-        assert at[1u64] == 0.0f32
+        assert at[0u64] == -0.0703125f32
+        assert taa_f16_jitter_delta_y(at[1u64])
         sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_reset()
     }
@@ -387,13 +406,91 @@ test "gpu_taa motion: a reused identifier gets the camera vector, never a false 
         let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
         if c2 is .None { return }
         let .Some(m) = taa_read_motion() else { return }
-        // B's triangle covers pixel (36, 13). Camera vector only: -4/64 in x.
-        // Reusing A's previous matrix would give -20/64 here.
+        // The triangle of B covers pixel (36, 13). Camera vector only: -4/64
+        // in x plus the jitter delta -1/128. Reusing the previous matrix of A
+        // would give -20/64 - 1/128 here.
         let at = taa_at(m.view_of(), 36u64, 13u64)
-        assert at[0u64] == -0.0625f32
-        assert at[1u64] == 0.0f32
+        assert at[0u64] == -0.0703125f32
+        assert taa_f16_jitter_delta_y(at[1u64])
         sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_reset()
     }
 }
+
+/// Whether the 16 view-projection words of a gpu_debug_read_frame read match
+/// the matrix bit for bit (column-major, one f32 per word).
+fn taa_words_are_vp(w: [u64], vp: math.Mat4) -> bool {
+    let cols: Vec<math.Vec4> = [vp.x_axis, vp.y_axis, vp.z_axis, vp.w_axis]
+    for c in 0..4u64 {
+        let col = cols[c]
+        if w[c * 4u64] != col.x.to_bits().to_u64() { return false }
+        if w[c * 4u64 + 1u64] != col.y.to_bits().to_u64() { return false }
+        if w[c * 4u64 + 2u64] != col.z.to_bits().to_u64() { return false }
+        if w[c * 4u64 + 3u64] != col.w.to_bits().to_u64() { return false }
+    }
+    true
+}
+
+test "gpu_taa jitter: rasterization only, advances per rendered image, scene camera untouched" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-jitter", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model != 0u64
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        let vp0 = taa_vp(0.0f32, 0.0f32)
+        // Option off: two captures of the same staged frame are byte-identical
+        // and the scene camera words match the staged matrix bit for bit.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(vp0)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let .Some(a1) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(vp0)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let .Some(a2) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert taa_same(a1.view_of(), a2.view_of())
+        assert taa_words_are_vp(sang.render.gpu_debug_read_frame().view_of(), vp0)
+        // Option on: each rendered image advances the sub-pixel jitter, so two
+        // captures of the same staged frame differ (the image shakes until the
+        // C3 resolve lands), while the scene camera words never move: culling,
+        // the SSR grid anchor, shadow/AO snapping, picking and the UI all read
+        // the unjittered matrix.
+        sang.render.gpu_taa_set_enabled(true)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(vp0)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let .Some(b1) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert taa_words_are_vp(sang.render.gpu_debug_read_frame().view_of(), vp0)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(vp0)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let .Some(b2) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert !taa_same(b1.view_of(), b2.view_of())
+        assert taa_words_are_vp(sang.render.gpu_debug_read_frame().view_of(), vp0)
+        // Option off again: byte-identical to the reference capture.
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(vp0)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let .Some(a3) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
+        assert taa_same(a3.view_of(), a1.view_of())
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa jitter: the shadow path never reads the camera view-projection" {
+    provide { std.sys.SystemFs } {
+        let src: str = std.sys.Fs.read_text("sang/render/gpu_shadow.blood")?
+        assert !src.contains("view_proj")
+    }
+}
+
 

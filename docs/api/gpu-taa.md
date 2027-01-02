@@ -36,4 +36,19 @@ The pass reuses the frame bind groups plus one TAA group (previous
 palettes, previous model matrices, previous identifiers, previous VP
 uniform). `gpu_debug_read_motion(x, y, width, height)` reads a region of
 the target back as UV motion pairs (2 f32 per texel) for tests and
-debugging. The resolve pass that consumes the target lands in C3.
+debugging.
+
+## Sub-pixel jitter
+
+While the option is on, each rendered image also applies a sub-pixel camera
+jitter to the rasterization copy of the view-projection: Halton (2,3) offsets
+in [-0.5, 0.5) px, 8 per cycle, indexed by the rendered-image number
+(`taa_jittered_vp`; the counter lives in the TAA state words and advances
+only while the option is on, so frames stay byte-identical when off). The
+scene camera itself is never modified: culling, the SSR grid anchor
+(`ssr_grid_parity` reads `g.scene.frame.view_proj`), shadow and AO snapping,
+mouse picking and the UI projection all keep the unjittered matrix. The
+previous VP stored for the motion pass is the previous jittered VP, so
+motion vectors stay consistent with the rasterized images.
+
+The resolve pass that consumes the target lands in C3.

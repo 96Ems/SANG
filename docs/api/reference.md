@@ -956,23 +956,14 @@ armoured-door bake and HDR comparison.
 - raycast_world (fn)
 ## Taa Math — taa_math.blood
 
-- TaaNeighborhood (struct)
-- taa_radical_inverse (fn)
-- taa_halton23 (fn)
 - taa_jitter_pixels (fn)
 - taa_jitter_ndc (fn)
 - taa_jitter_projection (fn)
-- taa_reproject_uv (fn)
-- taa_motion_uv (fn)
-- taa_rgb_to_ycocg (fn)
-- taa_ycocg_to_rgb (fn)
-- taa_clip_aabb (fn)
-- taa_clip_variance (fn)
-- taa_neighborhood_stats (fn)
-- taa_luma (fn)
-- taa_history_weight (fn)
+- taa_jittered_vp (fn)
 - taa_history_base_weight (fn)
-- taa_blend (fn)
+
+Package-private helpers mirrored in WGSL by the C3 resolve are listed in
+docs/api/taa-math.md.
 ## Taa — gpu_taa.blood
 
 - gpu_taa_set_enabled (fn)
