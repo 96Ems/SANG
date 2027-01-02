@@ -7,14 +7,19 @@ namespace sang.host_tests
 // the two histories (RGBA16F) and the motion machinery on the next rendered
 // frame, a size change recreates the targets, disabling releases everything,
 // and gpu_reset returns to the default off state. The motion pass writes
-// previous minus current UV into the RG16F target, both projected through the
+// previous minus current UV into the RG16F target in two steps: a fullscreen
+// pass computes the camera vector of every texel from the frame depth (the
+// static merged geometry is not resubmitted), then the instances are drawn on
+// top, keeping the target content and the depth. Both projections use the
 // UNJITTERED view-projections: a fixed camera and object produce an exactly
 // zero vector at every image, and an object advanced by N pixels writes
 // exactly N. Only the rasterization position (out.clip) carries the sub-pixel
-// jitter. Camera vector for merged geometry, previous model matrix and palette
-// for instances whose identifier (model slot + palette base) matches, camera
-// vector only for a new object or a reused identifier, zero vector without a
-// previous frame. Needs a device: opens a headless window and attaches.
+// jitter. Previous model matrix and palette for instances whose identifier
+// (model slot + palette base) matches, camera vector only for a new object or
+// a reused identifier, zero vector without a previous frame. The fullscreen
+// reconstruction matches the geometry method within the reconstruction
+// tolerance (exact on the orthographic scenes, 2^-14 UV on the perspective
+// ones). Needs a device: opens a headless window and attaches.
 // ============================================================================
 
 /// One double-sided triangle around the origin, in the z=0 plane.
@@ -124,6 +129,79 @@ fn taa_read_motion() -> Option<Vec<f32>> needs { sang.core.render_api.GpuHost } 
 fn taa_at(m: [f32], px: u64, py: u64) -> [f32; 2] {
     let i = (py * 64u64 + px) * 2u64
     [m[i], m[i + 1u64]]
+}
+/// Perspective camera looking down -z, fov 60 degrees, shifted +shift_x in
+/// world x (a pure lateral translation between two frames).
+fn taa_persp_cam(shift_x: f32) -> sang.render.Camera {
+    sang.render.Camera {
+        eye: math.Vec3.new(shift_x, 0.0f32, 0.0f32),
+        target: math.Vec3.new(shift_x, 0.0f32, -1.0f32),
+        up: math.Vec3.Y,
+        fov_y_rad: 1.0471976f32,
+        z_near: 0.1f32,
+        z_far: 100.0f32,
+    }
+}
+
+/// NDC (xy) of a world point through a view-projection.
+fn taa_ndc(vp: math.Mat4, w: math.Vec3) -> math.Vec2 {
+    let c = vp.mul_vec4(w.extend(1.0f32))
+    math.Vec2.new(c.x / c.w, c.y / c.w)
+}
+
+/// Fronto-parallel quad at z = -5 spanning +-half in x and y, CCW in world
+/// axes (the taa_px_quad winding), as merged vertices.
+fn taa_quad_verts(half: f32) -> Vec<sang.core.render_api.GpuVertex> {
+    let n = math.Vec3.Z
+    let uv = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    let z = -5.0f32
+    [
+        sang.core.render_api.GpuVertex { position: math.Vec3.new(-half, -half, z), normal: n, uv: uv, material_index: 0u32 },
+        sang.core.render_api.GpuVertex { position: math.Vec3.new(half, -half, z), normal: n, uv: uv, material_index: 0u32 },
+        sang.core.render_api.GpuVertex { position: math.Vec3.new(half, half, z), normal: n, uv: uv, material_index: 0u32 },
+        sang.core.render_api.GpuVertex { position: math.Vec3.new(-half, half, z), normal: n, uv: uv, material_index: 0u32 },
+    ]
+}
+
+/// The same quad as a static model (instance path); skinned binds joint 0
+/// with weight 1 so a palette translation moves it rigidly.
+fn taa_quad_model(half: f32, skinned: bool) -> sang.render.GpuModelData {
+    let w = if skinned { 1.0f32 } else { 0.0f32 }
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(4u64),
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        materials: [sang.core.render_api.GpuModelMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: if skinned { 1u64 } else { 0u64 },
+        primitive_count: 1u64,
+    }
+    let z = -5.0f32
+    let corners: Vec<math.Vec3> = [
+        math.Vec3.new(-half, -half, z),
+        math.Vec3.new(half, -half, z),
+        math.Vec3.new(half, half, z),
+        math.Vec3.new(-half, half, z),
+    ]
+    for c in corners {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: c,
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(w, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
 }
 
 
@@ -592,6 +670,223 @@ test "gpu_taa resolve: option off is byte-identical in deferred HDR" {
         let .Some(back) = sang.render.gpu_offscreen_capture(64u64, 64u64) else { return }
         assert taa_same(ref.view_of(), back.view_of())
         sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+test "gpu_taa motion: a perspective camera matches the geometry vectors within the reconstruction tolerance" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-persp", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+        }]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 1u64
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        let verts = taa_quad_verts(4.0f32)
+        let indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        let cam_a = taa_persp_cam(0.0f32)
+        let cam_b = taa_persp_cam(0.1f32)
+        // Sequence 1: the quad as MERGED geometry — the fullscreen pass
+        // reconstructs its camera vectors from the frame depth (new method).
+        sang.render.gpu_taa_set_enabled(true)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam_a, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_mesh(verts.view_of(), indices.view_of(), 0u32)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam_b, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_mesh(verts.view_of(), indices.view_of(), 0u32)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        let .Some(m_new) = taa_read_motion() else { return }
+        // Sequence 2: the same quad as a static INSTANCE — the unchanged
+        // geometry shader writes its vectors (old method).
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_taa_reset()
+        sang.render.gpu_taa_set_enabled(true)
+        let model = sang.render.gpu_upload_static_model(taa_quad_model(4.0f32, false))
+        assert model != 0u64
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam_a, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam_b, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        let .Some(m_old) = taa_read_motion() else { return }
+        // Compare per texel where both reads see the quad. On a
+        // fronto-parallel plane under a pure lateral translation the flow is
+        // constant (screen shift = -f * dx / z, independent of the point), so
+        // the sub-texel gap between the fragment position the geometry shader
+        // sees and the texel center the fullscreen pass reconstructs cancels.
+        // What remains is the f16 storage of the RG16F target (half ulp
+        // 2^-11 relative, both reads) and the f32 rounding of the CPU inverse
+        // and the shader multiplies: 2^-14 UV covers both with margin, an
+        // order of magnitude below the flow itself (~0.017 UV).
+        let tol = 0.000061035f32
+        let tol2 = tol * tol
+        let compared = 0u64
+        let worst = 0.0f32
+        let px = 0u64
+        while px < 64u64 {
+            let py = 0u64
+            while py < 64u64 {
+                let a = taa_at(m_new.view_of(), px, py)
+                let b = taa_at(m_old.view_of(), px, py)
+                let ma = a[0u64] * a[0u64] + a[1u64] * a[1u64]
+                let mb = b[0u64] * b[0u64] + b[1u64] * b[1u64]
+                if ma > 0.000001f32 && mb > 0.000001f32 {
+                    let dx = a[0u64] - b[0u64]
+                    let dy = a[1u64] - b[1u64]
+                    let d = dx * dx + dy * dy
+                    if d > worst { worst = d }
+                    compared += 1u64
+                }
+                py += 1u64
+            }
+            px += 1u64
+        }
+        assert compared > 2000u64
+        assert worst <= tol2
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: perspective mobile and articulated objects overwrite the camera vector" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-persp-obj", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+        }]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 1u64
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        let cam = taa_persp_cam(0.0f32)
+        let vp = sang.render.view_projection(cam, 64.0f32, 64.0f32)
+        sang.render.gpu_taa_set_enabled(true)
+        // Mobile object: a small fronto-parallel quad (half = 1) translated
+        // +0.1 in world x between the two frames, camera fixed. On a
+        // fronto-parallel plane the flow is constant, so the expected vector
+        // is the same at every covered texel.
+        let model = sang.render.gpu_upload_static_model(taa_quad_model(1.0f32, false))
+        assert model != 0u64
+        let moved = sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(0.1f32, 0.0f32, 0.0f32) })
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_static_instance(model, moved, white)
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        let .Some(m_obj) = taa_read_motion() else { return }
+        let sample = math.Vec3.new(0.0f32, 0.0f32, -5.0f32)
+        let ex = (taa_ndc(vp, sample).x - taa_ndc(vp, math.Vec3.new(0.1f32, 0.0f32, -5.0f32)).x) * 0.5f32
+        let ey = (taa_ndc(vp, sample).y - taa_ndc(vp, math.Vec3.new(0.1f32, 0.0f32, -5.0f32)).y) * 0.5f32
+        // Same tolerance justification as the camera test: constant flow on
+        // a fronto-parallel plane, f16 storage plus f32 rounding only.
+        let tol = 0.000061035f32
+        let tol2 = tol * tol
+        let compared = 0u64
+        let worst = 0.0f32
+        let px = 0u64
+        while px < 64u64 {
+            let py = 0u64
+            while py < 64u64 {
+                let a = taa_at(m_obj.view_of(), px, py)
+                let ma = a[0u64] * a[0u64] + a[1u64] * a[1u64]
+                if ma > 0.000001f32 {
+                    let dx = a[0u64] - ex
+                    let dy = a[1u64] - ey
+                    let d = dx * dx + dy * dy
+                    if d > worst { worst = d }
+                    compared += 1u64
+                }
+                py += 1u64
+            }
+            px += 1u64
+        }
+        // The quad (half = 1 at z = -5) covers roughly the central 22x22
+        // texels; the camera is fixed so every non-zero vector comes from
+        // the object pass overwriting the fullscreen camera vector.
+        assert compared > 200u64
+        assert worst <= tol2
+        // Background keeps the exact zero vector (depth 1.0 branch).
+        let bg = taa_at(m_obj.view_of(), 2u64, 2u64)
+        assert bg[0u64] == 0.0f32
+        assert bg[1u64] == 0.0f32
+        // Articulated object: a skinned quad whose single joint translates
+        // +0.1 in world y between the frames, camera fixed.
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_taa_reset()
+        sang.render.gpu_taa_set_enabled(true)
+        let skin = sang.render.gpu_upload_model(taa_quad_model(1.0f32, true))
+        assert skin != 0u64
+        let ident: Vec<math.Mat4> = [math.Mat4.IDENTITY]
+        let bone = sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(0.0f32, 0.1f32, 0.0f32) })
+        let moved_pal: Vec<math.Mat4> = [bone]
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_instance(skin, math.Mat4.IDENTITY, white, ident.view_of())
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_camera(cam, 64.0f32, 64.0f32)
+        assert sang.render.gpu_submit_instance(skin, math.Mat4.IDENTITY, white, moved_pal.view_of())
+        let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if cap is .None { return }
+        let .Some(m_bone) = taa_read_motion() else { return }
+        let bx = (taa_ndc(vp, sample).x - taa_ndc(vp, math.Vec3.new(0.0f32, 0.1f32, -5.0f32)).x) * 0.5f32
+        let by = (taa_ndc(vp, sample).y - taa_ndc(vp, math.Vec3.new(0.0f32, 0.1f32, -5.0f32)).y) * 0.5f32
+        let compared2 = 0u64
+        let worst2 = 0.0f32
+        let qx = 0u64
+        while qx < 64u64 {
+            let qy = 0u64
+            while qy < 64u64 {
+                let a = taa_at(m_bone.view_of(), qx, qy)
+                let ma = a[0u64] * a[0u64] + a[1u64] * a[1u64]
+                if ma > 0.000001f32 {
+                    let dx = a[0u64] - bx
+                    let dy = a[1u64] - by
+                    let d = dx * dx + dy * dy
+                    if d > worst2 { worst2 = d }
+                    compared2 += 1u64
+                }
+                qy += 1u64
+            }
+            qx += 1u64
+        }
+        assert compared2 > 200u64
+        assert worst2 <= tol2
+        sang.render.gpu_taa_set_enabled(false)
         sang.render.gpu_reset()
     }
 }

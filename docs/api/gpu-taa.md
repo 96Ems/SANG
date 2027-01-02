@@ -25,23 +25,40 @@ forgets the handles so the next frame recreates them.
 ## Motion vectors
 
 While the option is on, each rendered frame also runs a motion-vector
-pass that draws the frame geometry into the RG16F target, depth tested
-(less-equal, no write) against the frame depth, and writes previous minus
-current UV per pixel. Both projections use the **unjittered**
-view-projections: a fixed camera and object produce an exactly zero vector
-at every image, and an object advanced by N pixels writes exactly N. Only
-the rasterization position (out.clip) carries the sub-pixel jitter.
+pass that writes previous minus current UV into the RG16F target, in two
+steps:
 
-- merged static geometry: previous VP x world position (camera vector);
-- instances: previous model matrix and previous joint palette when the
-  instance identifier (model slot + palette base) matches the previous
-  frame, otherwise the current world position, so a new object or a
-  reused identifier gets the camera vector only, never a false jump;
-- no previous frame (option just enabled, reset, resize): zero vector.
+- a fullscreen pass computes the **camera vector** of every texel from
+  the frame depth: the world point the depth belongs to is reconstructed
+  through the current **unjittered** view-projection (texel-center NDC
+  minus the sub-pixel jitter of the image, the stored depth as NDC z) and
+  projected with the previous unjittered VP, through reproj = prev VP x
+  inverse(curr VP) uploaded in the TAA uniform. The static merged
+  geometry is not resubmitted. Cleared background (depth 1.0, the clear
+  value) and the first frame after a reset keep the zero vector; a
+  singular current VP zeroes the vectors for that frame;
+- the mobile and animated **instances** are then drawn on top, keeping
+  the target content and the depth (GpuCommands.begin_keep_color_depth),
+  depth tested less-equal with no write: previous model matrix and
+  previous joint palette when the instance identifier (model slot +
+  palette base) matches the previous frame, otherwise the current world
+  position, so a new object or a reused identifier gets the camera vector
+  only, never a false jump.
 
-The pass reuses the frame bind groups plus one TAA group (previous
-palettes, previous model matrices, previous identifiers, previous and
-current unjittered VP uniform).
+Both projections use the **unjittered** view-projections: a fixed camera
+and object produce an exactly zero vector at every image, and an object
+advanced by N pixels writes exactly N. Only the rasterization position
+(out.clip) carries the sub-pixel jitter. The fullscreen reconstruction
+matches the previous geometry method within the reconstruction tolerance
+— host tests: exact on the orthographic translation scenes (constant
+flow, the sub-texel gap between the fragment position and the texel
+center cancels), within 2^-14 UV on the perspective scenes (f16 storage
+of the RG16F target plus f32 rounding of the inverse and the multiplies);
+the new tests compare the fullscreen read against the unchanged geometry
+shader read and cover mobile and articulated objects in perspective.
+Surfaces without their own motion vector (statics submitted as merged
+geometry, transparents) keep the camera vector of the surface the depth
+buffer holds, bounded by the reactive mask in the resolve.
 
 ## Sub-pixel jitter
 
