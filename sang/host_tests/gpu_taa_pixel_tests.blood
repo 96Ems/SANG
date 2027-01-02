@@ -1,0 +1,607 @@
+namespace sang.host_tests
+
+// ============================================================================
+// TAA resolve pixel proofs (point 17, step C4): three measurements on real
+// rendered pixels, written and run BEFORE the resolve shader was corrected.
+//
+// A. Fixed scene (oblique edges, one-pixel wires, fine checkerboard): mean
+//    absolute error against a 4x render box-reduced to 64x64, without TAA
+//    and after 16, 64 and 256 accumulated images with TAA. The error must
+//    drop clearly and must not drift between 64 and 256 images.
+// B. Oblique edge and thin wires sliding at 0.37 px per image: mean temporal
+//    variation sampled at the same WORLD points, without and with TAA.
+//    The goal is at least half less variation with TAA.
+// C. Opaque square crossing a contrasted background: the pixels it reveals
+//    are compared against the same images rendered without history (no
+//    trail), then a camera cut followed by gpu_taa_reset() must leave no
+//    trace on the first image.
+//
+// All scenes run on the deferred HDR path (gpu_hdr_set_enabled) at 64x64
+// with FXAA, SSAO and bloom disabled, through gpu_offscreen_capture (sRGB
+// RGBA8). Key captures are dumped as PNG under out/ for visual inspection.
+// ============================================================================
+
+/// Orthographic VP mapping world (x, y) to pixel (zoom * x + shift_x,
+/// zoom * y + shift_y) on a size x size target. NDC y is flipped: row 0
+/// is the top. clip z = world z (fragments with z in (0, 1) stay inside the
+/// depth range) and clip w = 1 (affine row: detectable as orthographic).
+priv fn taa_px_vp(shift_x: f32, shift_y: f32, size: f32, zoom: f32) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(2.0f32 * zoom / size, 0.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, -2.0f32 * zoom / size, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        math.Vec4.new(-1.0f32 + 2.0f32 * shift_x / size, 1.0f32 - 2.0f32 * shift_y / size, 0.0f32, 1.0f32),
+    )
+}
+
+/// Appends an axis-aligned quad (two triangles, CCW in world axes) to the
+/// merged mesh buffers.
+priv fn taa_px_quad(mut verts: Vec<sang.core.render_api.GpuVertex>, mut indices: Vec<u32>, x0: f32, y0: f32, x1: f32, y1: f32, z: f32, mat: u32) {
+    let base = verts.len().to_u32()
+    let n = math.Vec3.Z
+    let uv0 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(x0, y0, z), normal: n, uv: uv0, material_index: mat })
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(x1, y0, z), normal: n, uv: uv0, material_index: mat })
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(x1, y1, z), normal: n, uv: uv0, material_index: mat })
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(x0, y1, z), normal: n, uv: uv0, material_index: mat })
+    indices.push(base)
+    indices.push(base + 1u32)
+    indices.push(base + 2u32)
+    indices.push(base)
+    indices.push(base + 2u32)
+    indices.push(base + 3u32)
+}
+
+/// Appends one triangle (caller passes the corners CCW in world axes).
+priv fn taa_px_tri(mut verts: Vec<sang.core.render_api.GpuVertex>, mut indices: Vec<u32>, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, z: f32, mat: u32) {
+    let base = verts.len().to_u32()
+    let n = math.Vec3.Z
+    let uv0 = math.Vec2 { x: 0.0f32, y: 0.0f32 }
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(ax, ay, z), normal: n, uv: uv0, material_index: mat })
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(bx, by, z), normal: n, uv: uv0, material_index: mat })
+    verts.push(sang.core.render_api.GpuVertex { position: math.Vec3.new(cx, cy, z), normal: n, uv: uv0, material_index: mat })
+    indices.push(base)
+    indices.push(base + 1u32)
+    indices.push(base + 2u32)
+}
+
+/// One lit material: base color plus a fraction of it as emissive so the
+/// deferred HDR path shows it without depending on the light setup.
+priv fn taa_px_mat(r: f32, g: f32, b: f32) -> sang.core.render_api.GpuMaterial {
+    sang.core.render_api.GpuMaterial {
+        base_color: math.Vec4.new(r, g, b, 1.0f32),
+        emissive: math.Vec4.new(r * 0.35f32, g * 0.35f32, b * 0.35f32, 1.0f32),
+        metallic: 0.0f32,
+        roughness: 0.9f32,
+    }
+}
+
+/// The opaque square of test C: a 16x16 quad at z = 0.4 (in front of the
+/// z = 0.6 background), red, as a static model submitted as an instance so
+/// it gets its own motion vector.
+priv fn taa_px_square_model() -> sang.render.GpuModelData {
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(4u64),
+        indices: [0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+        materials: [sang.core.render_api.GpuModelMaterial {
+            base_color: math.Vec4.new(0.9f32, 0.12f32, 0.1f32, 1.0f32),
+            emissive: math.Vec4.new(0.35f32, 0.05f32, 0.04f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.9f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: 0u64,
+        primitive_count: 1u64,
+    }
+    let corners: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.4f32),
+        math.Vec3.new(16.0f32, 0.0f32, 0.4f32),
+        math.Vec3.new(16.0f32, 16.0f32, 0.4f32),
+        math.Vec3.new(0.0f32, 16.0f32, 0.4f32),
+    ]
+    for c in corners {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: c,
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
+/// Mean absolute difference over the RGB channels (alpha ignored), 0..1.
+priv fn taa_px_mean_abs(a: [u8], b: [u8]) -> f32 {
+    let s = 0.0f32
+    let n = 0u64
+    let i = 0u64
+    while i + 4u64 <= a.len() && i + 4u64 <= b.len() {
+        s = s + (a[i].to_f32() - b[i].to_f32()).abs()
+        s = s + (a[i + 1u64].to_f32() - b[i + 1u64].to_f32()).abs()
+        s = s + (a[i + 2u64].to_f32() - b[i + 2u64].to_f32()).abs()
+        n += 3u64
+        i += 4u64
+    }
+    if n == 0u64 { return 0.0f32 }
+    s / (n.to_f32() * 255.0f32)
+}
+
+/// Mean absolute difference over a pixel region [x0, x1) x [y0, y1), 0..1.
+priv fn taa_px_mean_abs_region(a: [u8], b: [u8], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> f32 {
+    let s = 0.0f32
+    let n = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let i = (y * w + x) * 4u64
+            s = s + (a[i].to_f32() - b[i].to_f32()).abs()
+            s = s + (a[i + 1u64].to_f32() - b[i + 1u64].to_f32()).abs()
+            s = s + (a[i + 2u64].to_f32() - b[i + 2u64].to_f32()).abs()
+            n += 3u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if n == 0u64 { return 0.0f32 }
+    s / (n.to_f32() * 255.0f32)
+}
+
+/// Largest byte of an image (sanity: a black capture means a broken setup).
+priv fn taa_px_max(img: [u8]) -> u8 {
+    let m = 0u8
+    let i = 0u64
+    while i < img.len() {
+        if img[i] > m { m = img[i] }
+        i += 1u64
+    }
+    m
+}
+
+/// Box-reduces an RGBA8 image by 4x4 (w and h must be multiples of 4).
+priv fn taa_px_box4(src: [u8], w: u64, h: u64) -> Vec<u8> {
+    let ow = w / 4u64
+    let oh = h / 4u64
+    let out = Vec.with_capacity<u8>(ow * oh * 4u64)
+    let y = 0u64
+    while y < oh {
+        let x = 0u64
+        while x < ow {
+            let sums: Vec<u64> = Vec.filled(4u64, 0u64)
+            let dy = 0u64
+            while dy < 4u64 {
+                let dx = 0u64
+                while dx < 4u64 {
+                    let i = ((y * 4u64 + dy) * w + x * 4u64 + dx) * 4u64
+                    let k = 0u64
+                    while k < 4u64 {
+                        sums[k] = sums[k] + src[i + k].to_u64()
+                        k += 1u64
+                    }
+                    dx += 1u64
+                }
+                dy += 1u64
+            }
+            let k = 0u64
+            while k < 4u64 {
+                out.push(((sums[k] + 8u64) / 16u64).to_u8())
+                k += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Bilinear sample of an RGBA8 image at center coordinates (integer values
+/// are pixel centers), clamped to the image. Returns RGB in 0..1.
+priv fn taa_px_sample(img: [u8], w: u64, h: u64, fx: f32, fy: f32) -> [f32; 3] {
+    let wmax = (w - 1u64).to_f32()
+    let hmax = (h - 1u64).to_f32()
+    let cx = if fx < 0.0f32 { 0.0f32 } else if fx > wmax { wmax } else { fx }
+    let cy = if fy < 0.0f32 { 0.0f32 } else if fy > hmax { hmax } else { fy }
+    let x0 = cx.to_u64()
+    let y0 = cy.to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { y0 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let i00 = (y0 * w + x0) * 4u64
+    let i10 = (y0 * w + x1) * 4u64
+    let i01 = (y1 * w + x0) * 4u64
+    let i11 = (y1 * w + x1) * 4u64
+    let r = 0.0f32
+    let g = 0.0f32
+    let b = 0.0f32
+    let k = 0u64
+    while k < 3u64 {
+        let c00 = img[i00 + k].to_f32()
+        let c10 = img[i10 + k].to_f32()
+        let c01 = img[i01 + k].to_f32()
+        let c11 = img[i11 + k].to_f32()
+        let top = c00 + (c10 - c00) * tx
+        let bot = c01 + (c11 - c01) * tx
+        let v = top + (bot - top) * ty
+        if k == 0u64 { r = v }
+        if k == 1u64 { g = v }
+        if k == 2u64 { b = v }
+        k += 1u64
+    }
+    [r / 255.0f32, g / 255.0f32, b / 255.0f32]
+}
+
+/// Dumps an RGBA8 capture as a PNG under out/ (git-ignored) for visual
+/// inspection. Failures are ignored: a dump is a debug aid, not a proof.
+priv fn taa_px_dump(tag: str, img: [u8], w: u64, h: u64) needs { std.sys.Fs } {
+    let _ = try {
+        let rgb = Vec.new<u8>()
+        let i = 0u64
+        while i + 4u64 <= img.len() {
+            rgb.push(img[i])
+            rgb.push(img[i + 1u64])
+            rgb.push(img[i + 2u64])
+            i += 4u64
+        }
+        let png = sang.assets.textures.encode_png_rgb(w, h, rgb.view_of())
+        std.sys.Fs.make_dir_all("out")?
+        let path = "out/taa-"
+        path.push(tag)
+        path.push(".png")
+        std.sys.Fs.write(path, png)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+    }
+}
+
+/// Stages one frame (VP, inverse VP, merged mesh) and captures it.
+priv fn taa_px_frame(vp: math.Mat4, verts: [sang.core.render_api.GpuVertex], indices: [u32], w: u64, h: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    let inv = match math.Mat4.try_inverse(vp) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    if verts.len() != 0u64 {
+        let _ = sang.render.gpu_submit_mesh(verts, indices, 0u32)
+    }
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    match move cap { .Some(v) => v, .None => Vec.new<u8>() }
+}
+
+/// Stages one frame with the merged mesh plus the square instance translated
+/// to (sx, sy), and captures it.
+priv fn taa_px_frame_instance(vp: math.Mat4, verts: [sang.core.render_api.GpuVertex], indices: [u32], model: u64, sx: f32, sy: f32, w: u64, h: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    let inv = match math.Mat4.try_inverse(vp) { .Some(m) => m, .None => math.Mat4.IDENTITY }
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    if verts.len() != 0u64 {
+        let _ = sang.render.gpu_submit_mesh(verts, indices, 0u32)
+    }
+    let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    let m = sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(sx, sy, 0.0f32) })
+    let _ = sang.render.gpu_submit_static_instance(model, m, white)
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    match move cap { .Some(v) => v, .None => Vec.new<u8>() }
+}
+
+/// Glide run of test B: frames images with the camera sliding 0.37 px per
+/// image in x. Returns the mean temporal variation (0..1) sampled at the
+/// same WORLD points between consecutive images, or -1 on a failed capture.
+/// Dumps image 12 under tag when the tag is not empty.
+priv fn taa_px_glide_run(verts: [sang.core.render_api.GpuVertex], indices: [u32], pts: [math.Vec2], frames: u64, tag: str) -> f32 needs { sang.core.render_api.GpuHost, std.sys.Fs } {
+    let prev: Vec<u8> = Vec.new<u8>()
+    let var_sum = 0.0f32
+    let var_n = 0u64
+    let i = 0u64
+    while i < frames {
+        let s = 0.37f32 * i.to_f32()
+        let vp = taa_px_vp(s, 0.0f32, 64.0f32, 1.0f32)
+        let cap = taa_px_frame(vp, verts, indices, 64u64, 64u64)
+        if cap.len() == 0u64 { return -1.0f32 }
+        if tag.len() != 0u64 && i == 12u64 {
+            taa_px_dump(tag, cap.view_of(), 64u64, 64u64)
+        }
+        if i > 0u64 {
+            let p = 0u64
+            while p < pts.len() {
+                let cur = taa_px_sample(cap.view_of(), 64u64, 64u64, pts[p].x + s - 0.5f32, pts[p].y - 0.5f32)
+                let prv = taa_px_sample(prev.view_of(), 64u64, 64u64, pts[p].x + s - 0.37f32 - 0.5f32, pts[p].y - 0.5f32)
+                var_sum = var_sum + (cur[0u64] - prv[0u64]).abs()
+                var_sum = var_sum + (cur[1u64] - prv[1u64]).abs()
+                var_sum = var_sum + (cur[2u64] - prv[2u64]).abs()
+                var_n += 3u64
+                p += 1u64
+            }
+        }
+        prev = cap
+        i += 1u64
+    }
+    if var_n == 0u64 { return -1.0f32 }
+    var_sum / var_n.to_f32()
+}
+
+test "gpu_taa pixels A: fixed scene converges to the 4x reference without drift" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-px-a", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_post_set_fxaa_enabled(false)
+        sang.render.gpu_post_set_ssao_enabled(false)
+        sang.render.gpu_bloom_set_enabled(false)
+        sang.render.gpu_set_clear_color(0.04f32, 0.04f32, 0.06f32, 1.0f32)
+        sang.render.gpu_hdr_set_clip_planes(0.0f32, 1.0f32)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.35f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize_or_zero(), math.Vec3.new(1.0f32, 0.95f32, 0.85f32), 1.0f32)]
+        assert sang.render.gpu_hdr_set_lights(lights.view_of())
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [
+            taa_px_mat(0.12f32, 0.12f32, 0.14f32),
+            taa_px_mat(0.78f32, 0.76f32, 0.70f32),
+            taa_px_mat(0.55f32, 0.45f32, 0.35f32),
+            taa_px_mat(0.95f32, 0.95f32, 0.95f32),
+            taa_px_mat(0.35f32, 0.65f32, 0.40f32),
+        ]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 5u64
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.new<sang.core.render_api.GpuVertex>()
+        let indices: Vec<u32> = Vec.new<u32>()
+        // Fine checkerboard: 2 px cells over [8, 40) x [8, 40), z = 0.6.
+        let gy = 0u64
+        while gy < 16u64 {
+            let gx = 0u64
+            while gx < 16u64 {
+                let x0 = (8u64 + gx * 2u64).to_f32()
+                let y0 = (8u64 + gy * 2u64).to_f32()
+                let mat = if (gx + gy) % 2u64 == 0u64 { 0u32 } else { 1u32 }
+                taa_px_quad(mut verts, mut indices, x0, y0, x0 + 2.0f32, y0 + 2.0f32, 0.6f32, mat)
+                gx += 1u64
+            }
+            gy += 1u64
+        }
+        // Two oblique edges with opposite slopes, z = 0.55 and 0.58.
+        taa_px_tri(mut verts, mut indices, 44.0f32, 44.0f32, 60.0f32, 44.0f32, 60.0f32, 60.0f32, 0.55f32, 2u32)
+        taa_px_tri(mut verts, mut indices, 44.0f32, 4.0f32, 60.0f32, 4.0f32, 44.0f32, 20.0f32, 0.58f32, 4u32)
+        // One-pixel wires in front (z = 0.5).
+        taa_px_quad(mut verts, mut indices, 48.0f32, 4.0f32, 49.0f32, 60.0f32, 0.5f32, 3u32)
+        taa_px_quad(mut verts, mut indices, 4.0f32, 50.0f32, 60.0f32, 51.0f32, 0.5f32, 3u32)
+        // Reference: the same scene rendered at 4x, box-reduced to 64x64.
+        let vp256 = taa_px_vp(0.0f32, 0.0f32, 256.0f32, 4.0f32)
+        let cap256 = taa_px_frame(vp256, verts.view_of(), indices.view_of(), 256u64, 256u64)
+        assert cap256.len() == 256u64 * 256u64 * 4u64
+        let ref64 = taa_px_box4(cap256.view_of(), 256u64, 256u64)
+        // Without TAA at 64x64.
+        let vp64 = taa_px_vp(0.0f32, 0.0f32, 64.0f32, 1.0f32)
+        let cap_off = taa_px_frame(vp64, verts.view_of(), indices.view_of(), 64u64, 64u64)
+        assert cap_off.len() == 64u64 * 64u64 * 4u64
+        assert taa_px_max(cap_off.view_of()) > 40u8
+        let err_off = taa_px_mean_abs(cap_off.view_of(), ref64.view_of())
+        taa_px_dump("a-off", cap_off.view_of(), 64u64, 64u64)
+        taa_px_dump("a-ref", ref64.view_of(), 64u64, 64u64)
+        // With TAA: 256 accumulated images, measured at 16, 64 and 256.
+        sang.render.gpu_taa_set_enabled(true)
+        let err16 = -1.0f32
+        let err64 = -1.0f32
+        let err256 = -1.0f32
+        let i = 1u64
+        while i <= 256u64 {
+            let cap = taa_px_frame(vp64, verts.view_of(), indices.view_of(), 64u64, 64u64)
+            assert cap.len() == 64u64 * 64u64 * 4u64
+            if i == 16u64 {
+                err16 = taa_px_mean_abs(cap.view_of(), ref64.view_of())
+                taa_px_dump("a-on-16", cap.view_of(), 64u64, 64u64)
+            }
+            if i == 64u64 {
+                err64 = taa_px_mean_abs(cap.view_of(), ref64.view_of())
+                taa_px_dump("a-on-64", cap.view_of(), 64u64, 64u64)
+            }
+            if i == 256u64 {
+                err256 = taa_px_mean_abs(cap.view_of(), ref64.view_of())
+                taa_px_dump("a-on-256", cap.view_of(), 64u64, 64u64)
+            }
+            i += 1u64
+        }
+        let msg = "taaA err_off="
+        std.text.push_f32(mut msg, err_off, 4u8)
+        msg.push(" err16=")
+        std.text.push_f32(mut msg, err16, 4u8)
+        msg.push(" err64=")
+        std.text.push_f32(mut msg, err64, 4u8)
+        msg.push(" err256=")
+        std.text.push_f32(mut msg, err256, 4u8)
+        std.sys.Stdio.eprintln(msg)
+        assert err16 >= 0.0f32 && err16 < err_off
+        assert err64 >= 0.0f32 && err64 < err_off * 0.6f32
+        let drift = (err256 - err64).abs()
+        assert err256 >= 0.0f32 && drift < err_off * 0.2f32 + 0.002f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa pixels B: edge and wire sliding at 0.37 px per image vary half as much with TAA" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-px-b", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_post_set_fxaa_enabled(false)
+        sang.render.gpu_post_set_ssao_enabled(false)
+        sang.render.gpu_bloom_set_enabled(false)
+        sang.render.gpu_set_clear_color(0.04f32, 0.04f32, 0.06f32, 1.0f32)
+        sang.render.gpu_hdr_set_clip_planes(0.0f32, 1.0f32)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.35f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize_or_zero(), math.Vec3.new(1.0f32, 0.95f32, 0.85f32), 1.0f32)]
+        assert sang.render.gpu_hdr_set_lights(lights.view_of())
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [
+            taa_px_mat(0.75f32, 0.72f32, 0.62f32),
+            taa_px_mat(0.95f32, 0.95f32, 0.95f32),
+        ]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 2u64
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.new<sang.core.render_api.GpuVertex>()
+        let indices: Vec<u32> = Vec.new<u32>()
+        // Oblique edge: the hypotenuse from (64, 0) to (0, 64), z = 0.55.
+        taa_px_tri(mut verts, mut indices, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 0.0f32, 64.0f32, 0.55f32, 0u32)
+        // One-pixel wires in front (z = 0.5).
+        taa_px_quad(mut verts, mut indices, 48.0f32, 0.0f32, 49.0f32, 64.0f32, 0.5f32, 1u32)
+        taa_px_quad(mut verts, mut indices, 0.0f32, 40.0f32, 64.0f32, 41.0f32, 0.5f32, 1u32)
+        // World sample points (half-integer centers): on and beside the
+        // vertical wire, the horizontal wire and the oblique edge.
+        let pts: Vec<math.Vec2> = [
+            math.Vec2 { x: 48.5f32, y: 8.5f32 }, math.Vec2 { x: 48.5f32, y: 20.5f32 },
+            math.Vec2 { x: 48.5f32, y: 32.5f32 }, math.Vec2 { x: 48.5f32, y: 44.5f32 },
+            math.Vec2 { x: 48.5f32, y: 56.5f32 },
+            math.Vec2 { x: 47.5f32, y: 20.5f32 }, math.Vec2 { x: 49.5f32, y: 20.5f32 },
+            math.Vec2 { x: 47.5f32, y: 44.5f32 }, math.Vec2 { x: 49.5f32, y: 44.5f32 },
+            math.Vec2 { x: 8.5f32, y: 40.5f32 }, math.Vec2 { x: 24.5f32, y: 40.5f32 },
+            math.Vec2 { x: 40.5f32, y: 40.5f32 }, math.Vec2 { x: 56.5f32, y: 40.5f32 },
+            math.Vec2 { x: 24.5f32, y: 39.5f32 }, math.Vec2 { x: 24.5f32, y: 41.5f32 },
+            math.Vec2 { x: 56.5f32, y: 7.5f32 }, math.Vec2 { x: 40.5f32, y: 23.5f32 },
+            math.Vec2 { x: 24.5f32, y: 39.5f32 }, math.Vec2 { x: 8.5f32, y: 55.5f32 },
+            math.Vec2 { x: 57.5f32, y: 7.5f32 }, math.Vec2 { x: 55.5f32, y: 7.5f32 },
+            math.Vec2 { x: 41.5f32, y: 23.5f32 }, math.Vec2 { x: 39.5f32, y: 23.5f32 },
+        ]
+        let var_off = taa_px_glide_run(verts.view_of(), indices.view_of(), pts.view_of(), 24u64, "b-off-12")
+        assert var_off > 0.0f32
+        sang.render.gpu_taa_set_enabled(true)
+        let var_on = taa_px_glide_run(verts.view_of(), indices.view_of(), pts.view_of(), 24u64, "b-on-12")
+        assert var_on >= 0.0f32
+        let msg = "taaB var_off="
+        std.text.push_f32(mut msg, var_off, 4u8)
+        msg.push(" var_on=")
+        std.text.push_f32(mut msg, var_on, 4u8)
+        msg.push(" ratio=")
+        std.text.push_f32(mut msg, var_on / var_off, 4u8)
+        std.sys.Stdio.eprintln(msg)
+        assert var_on <= var_off * 0.5f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa pixels C: opaque square crossing a contrasted background leaves no trail and a cut leaves no trace" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-px-c", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_post_set_fxaa_enabled(false)
+        sang.render.gpu_post_set_ssao_enabled(false)
+        sang.render.gpu_bloom_set_enabled(false)
+        sang.render.gpu_set_clear_color(0.04f32, 0.04f32, 0.06f32, 1.0f32)
+        sang.render.gpu_hdr_set_clip_planes(0.0f32, 1.0f32)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 0.35f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize_or_zero(), math.Vec3.new(1.0f32, 0.95f32, 0.85f32), 1.0f32)]
+        assert sang.render.gpu_hdr_set_lights(lights.view_of())
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [
+            taa_px_mat(0.06f32, 0.06f32, 0.25f32),
+            taa_px_mat(0.85f32, 0.80f32, 0.25f32),
+        ]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 2u64
+        let verts: Vec<sang.core.render_api.GpuVertex> = Vec.new<sang.core.render_api.GpuVertex>()
+        let indices: Vec<u32> = Vec.new<u32>()
+        // Contrasted background: dark blue left half, bright yellow right
+        // half, z = 0.6 (behind the square at z = 0.4).
+        taa_px_quad(mut verts, mut indices, 0.0f32, 0.0f32, 32.0f32, 64.0f32, 0.6f32, 0u32)
+        taa_px_quad(mut verts, mut indices, 32.0f32, 0.0f32, 64.0f32, 64.0f32, 0.6f32, 1u32)
+        let model = sang.render.gpu_upload_static_model(taa_px_square_model())
+        assert model != 0u64
+        let vp64 = taa_px_vp(0.0f32, 0.0f32, 64.0f32, 1.0f32)
+        // Run 1, TAA on: 48 crossing images (square at x = -16 + 2i, y = 24),
+        // then a camera cut (shift 24) with gpu_taa_reset() and the square
+        // back at x = 8.
+        sang.render.gpu_taa_set_enabled(true)
+        let caps: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let i = 0u64
+        while i < 48u64 {
+            let sx = -16.0f32 + 2.0f32 * i.to_f32()
+            let cap = taa_px_frame_instance(vp64, verts.view_of(), indices.view_of(), model, sx, 24.0f32, 64u64, 64u64)
+            assert cap.len() == 64u64 * 64u64 * 4u64
+            caps.push(cap)
+            i += 1u64
+        }
+        sang.render.gpu_taa_reset()
+        let vp_cut = taa_px_vp(24.0f32, 0.0f32, 64.0f32, 1.0f32)
+        let cap_cut = taa_px_frame_instance(vp_cut, verts.view_of(), indices.view_of(), model, 8.0f32, 24.0f32, 64u64, 64u64)
+        assert cap_cut.len() == 64u64 * 64u64 * 4u64
+        taa_px_dump("c-on-20", caps[20u64].view_of(), 64u64, 64u64)
+        taa_px_dump("c-cut-on", cap_cut.view_of(), 64u64, 64u64)
+        // Run 2, TAA off: the same images without any history.
+        sang.render.gpu_taa_set_enabled(false)
+        let caps_off: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let j = 0u64
+        while j < 48u64 {
+            let sx = -16.0f32 + 2.0f32 * j.to_f32()
+            let cap = taa_px_frame_instance(vp64, verts.view_of(), indices.view_of(), model, sx, 24.0f32, 64u64, 64u64)
+            assert cap.len() == 64u64 * 64u64 * 4u64
+            caps_off.push(cap)
+            j += 1u64
+        }
+        let cap_cut_off = taa_px_frame_instance(vp_cut, verts.view_of(), indices.view_of(), model, 8.0f32, 24.0f32, 64u64, 64u64)
+        assert cap_cut_off.len() == 64u64 * 64u64 * 4u64
+        taa_px_dump("c-off-20", caps_off[20u64].view_of(), 64u64, 64u64)
+        taa_px_dump("c-cut-off", cap_cut_off.view_of(), 64u64, 64u64)
+        // Phase 1: the 2 px band revealed behind the trailing edge of the
+        // square, compared against the same image without history. Bands
+        // overlapping the half boundary (x in [30, 34)) are skipped: the
+        // sub-pixel jitter moves that edge between the two runs.
+        let trail = 0.0f32
+        let tn = 0u64
+        let k = 9u64
+        while k <= 40u64 {
+            let sx = -16.0f32 + 2.0f32 * k.to_f32()
+            let x0 = (sx - 2.0f32).to_u64()
+            let x1 = sx.to_u64()
+            if x1 > x0 && x1 <= 64u64 && (x1 <= 30u64 || x0 >= 34u64) {
+                trail = trail + taa_px_mean_abs_region(caps[k].view_of(), caps_off[k].view_of(), 64u64, x0, x1, 24u64, 40u64)
+                tn += 1u64
+            }
+            k += 1u64
+        }
+        assert tn > 0u64
+        trail = trail / tn.to_f32()
+        // Phase 2: the first image after the cut must match the same image
+        // rendered without history, and must differ from the pre-cut image.
+        let cut_diff = taa_px_mean_abs(cap_cut.view_of(), cap_cut_off.view_of())
+        let changed = taa_px_mean_abs(cap_cut.view_of(), caps[47u64].view_of())
+        let msg = "taaC trail="
+        std.text.push_f32(mut msg, trail, 4u8)
+        msg.push(" bands=")
+        std.text.push_u64(mut msg, tn)
+        msg.push(" cut_diff=")
+        std.text.push_f32(mut msg, cut_diff, 4u8)
+        msg.push(" changed=")
+        std.text.push_f32(mut msg, changed, 4u8)
+        std.sys.Stdio.eprintln(msg)
+        assert trail <= 0.06f32
+        assert cut_diff <= 0.08f32
+        assert changed > 0.02f32
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
