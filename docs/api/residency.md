@@ -40,7 +40,11 @@ so the same state always gives the same plan (same input, same bits).
   oscillate load/free. The budget always wins over warmth.
 - `residency_mark_loaded` and `residency_mark_failed` report the outcome of
   an in-flight load; `residency_resize` replaces declared sizes with measured
-  payload bytes and adjusts the counters.
+  payload bytes and adjusts the counters (checked sums: an overflowing
+  resize returns false and changes nothing).
+- Counter sums are checked (`rl_sum`): an overflowing budget arithmetic
+  (two items of 2^63 bytes) is a typed refusal (`RamBudget`/`VramBudget`),
+  never a trap; a refused plan still changes nothing but the tick.
 
 ## Retries (bounded, deterministic)
 

@@ -28,6 +28,8 @@ namespace sang.core.resources
 //   with a growing wait in ticks (never the clock); after that the item is
 //   failed definitively and the plan never requests it again until
 //   residency_forget resets it (resource_release on the registry side).
+// - Counter sums are checked (rl_sum): an overflowing budget arithmetic is a
+//   typed refusal (RamBudget/VramBudget), never a trap.
 // - Budgets are software byte counters (WebGPU exposes no memory budget);
 //   resident + in-flight bytes count against them.
 // ============================================================================
@@ -153,6 +155,12 @@ fn rl_zone_prio(r: Residency, zone: u64) -> u64 {
 @overflow(wrap)
 priv fn rl_add(a: u64, b: u64) -> u64 { a + b }
 
+/// Checked addition: .None when a + b would overflow u64. Counter sums use
+/// it so an overflowing budget arithmetic is a typed refusal, never a trap.
+priv fn rl_sum(a: u64, b: u64) -> Option<u64> {
+    if a > 0xFFFFFFFFFFFFFFFFu64 - b { .None } else { .Some(a + b) }
+}
+
 /// Fixed-point GreedyDual-Size value: cost / size * 1024 + clock.
 @overflow(wrap)
 priv fn rl_h(cost: u64, size: u64, clock_l: u64) -> u64 {
@@ -249,16 +257,28 @@ pub fn residency_resize(mut r: Residency, id: u64, ram: u64, vram: u64, cost: u6
     let old_vram = r.items[i].vram
     let held = r.items[i].state != ResItemState.Absent
     if held {
+        // Checked counters: an overflowing resize is refused (false) and
+        // changes nothing, never a trap.
+        let new_ram = r.ram_used
+        let new_vram = r.vram_used
         if ram >= old_ram {
-            r.ram_used += ram - old_ram
+            match rl_sum(r.ram_used, ram - old_ram) {
+                .Some(v) => { new_ram = v },
+                .None => { return false },
+            }
         } else {
-            r.ram_used -= old_ram - ram
+            new_ram = r.ram_used - (old_ram - ram)
         }
         if vram >= old_vram {
-            r.vram_used += vram - old_vram
+            match rl_sum(r.vram_used, vram - old_vram) {
+                .Some(v) => { new_vram = v },
+                .None => { return false },
+            }
         } else {
-            r.vram_used -= old_vram - vram
+            new_vram = r.vram_used - (old_vram - vram)
         }
+        r.ram_used = new_ram
+        r.vram_used = new_vram
     }
     let h = rl_h(cost, vram, r.clock_l)
     r.items[i].ram = ram
@@ -379,6 +399,14 @@ priv fn rl_listed(list: [u64], id: u64) -> bool {
     return false
 }
 
+/// True when step 3 must load item i this tick: absent, not failed, backoff
+/// expired, and mandatory (pinned or in the current zone).
+priv fn rl_mandatory(r: Residency, i: u64) -> bool {
+    r.items[i].state == ResItemState.Absent && !r.items[i].failed
+        && r.tick >= r.items[i].retry_at
+        && (r.items[i].pinned || (r.current_zone != 0u64 && r.items[i].zone == r.current_zone))
+}
+
 /// Computes and applies one plan. Deterministic: the same core state gives the
 /// same plan. After a non-refused plan, ram_used <= ram_budget and
 /// vram_used <= vram_budget hold; a refused plan changes nothing but the tick.
@@ -393,13 +421,27 @@ pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
     }
 
     // 1. Strict minimum: pinned items + current zone items, in every state.
+    //    Sums are checked: an overflowing counter is a typed refusal, never
+    //    a trap (two items of 2^63 bytes must not stop the program).
     let strict_ram = 0u64
     let strict_vram = 0u64
     let i = 0u64
     while i < r.items.len() {
         if r.items[i].pinned || (r.current_zone != 0u64 && r.items[i].zone == r.current_zone) {
-            strict_ram += r.items[i].ram
-            strict_vram += r.items[i].vram
+            match rl_sum(strict_ram, r.items[i].ram) {
+                .Some(v) => { strict_ram = v },
+                .None => {
+                    plan.refused = ResidencyRefusal.RamBudget
+                    return plan
+                },
+            }
+            match rl_sum(strict_vram, r.items[i].vram) {
+                .Some(v) => { strict_vram = v },
+                .None => {
+                    plan.refused = ResidencyRefusal.VramBudget
+                    return plan
+                },
+            }
         }
         i += 1u64
     }
@@ -410,6 +452,32 @@ pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
     if strict_vram > r.vram_budget {
         plan.refused = ResidencyRefusal.VramBudget
         return plan
+    }
+
+    // Projected counters after the mandatory loads of step 3, checked here
+    // before any mutation: step 3 then adds without overflow, and a refused
+    // plan still changes nothing but the tick.
+    let proj_ram = r.ram_used
+    let proj_vram = r.vram_used
+    let p = 0u64
+    while p < r.items.len() {
+        if rl_mandatory(r, p) {
+            match rl_sum(proj_ram, r.items[p].ram) {
+                .Some(v) => { proj_ram = v },
+                .None => {
+                    plan.refused = ResidencyRefusal.RamBudget
+                    return plan
+                },
+            }
+            match rl_sum(proj_vram, r.items[p].vram) {
+                .Some(v) => { proj_vram = v },
+                .None => {
+                    plan.refused = ResidencyRefusal.VramBudget
+                    return plan
+                },
+            }
+        }
+        p += 1u64
     }
 
     // 2. Cancel in-flight loads that are no longer wanted.
@@ -430,9 +498,7 @@ pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
     // 3. Mandatory loads: absent items that are pinned or in the current zone.
     let k = 0u64
     while k < r.items.len() {
-        if r.items[k].state == ResItemState.Absent && !r.items[k].failed
-            && r.tick >= r.items[k].retry_at
-            && (r.items[k].pinned || (r.current_zone != 0u64 && r.items[k].zone == r.current_zone)) {
+        if rl_mandatory(r, k) {
             let ram = r.items[k].ram
             let vram = r.items[k].vram
             let id = r.items[k].id
