@@ -184,3 +184,129 @@ test "gpu_env: IBL reflections — bit-identity off, branch active, alternated c
         assert sang.render.gpu_last_error() == 0u64
     }
 }
+
+/// Interior mean and max of one channel (margin border excluded).
+priv fn wet_channel_stats(img: [u8], w: u64, h: u64, channel: u64, margin: u64) -> (f32, f32) {
+    let s = 0.0f32
+    let mx = 0.0f32
+    let cnt = 0u64
+    let y = margin
+    while y < h - margin {
+        let x = margin
+        while x < w - margin {
+            let v = img[(y * w + x) * 4u64 + channel].to_f32()
+            s += v
+            if v > mx { mx = v }
+            cnt += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (s / cnt.to_f32(), mx)
+}
+
+/// One frame of immediate-mode geometry (the merged draw is the only path
+/// that runs env_apply_detail, so the wet detail pass needs gpu_submit_mesh).
+priv fn wet_frame(vp: math.Mat4, inv: math.Mat4, eye: math.Vec3, near: f32, far: f32, lights: [sang.core.render_api.GpuLight], verts: [sang.core.render_api.GpuVertex], indices: [u32], w: u64, h: u64) -> Vec<u8> needs { sang.core.render_api.GpuHost, std.test.Asserts, std.sys.Stdio } {
+    sang.render.gpu_begin_frame()
+    sang.render.gpu_set_view_proj(vp)
+    sang.render.gpu_set_eye(eye)
+    sang.render.gpu_hdr_set_inv_view_proj(inv)
+    sang.render.gpu_hdr_set_clip_planes(near, far)
+    let _ = sang.render.gpu_hdr_set_lights(lights)
+    assert sang.render.gpu_submit_mesh(verts, indices, sang.render.GPU_KEEP_MATERIAL)
+    let cap = sang.render.gpu_offscreen_capture(w, h)
+    if cap is .None {
+        let msg = "wet_frame capture refused error="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+    }
+    assert cap is .Some
+    let img = cap ?? Vec.filled(1u64, 0u8)
+    assert img.len() == w * h * 4u64
+    img
+}
+
+test "gpu_env: wet 40-degree slope keeps its normal on GPU, roughness still drops (step 1 proof)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 640u64
+        let h = 360u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-wet-slope", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_clear_color(0.02f32, 0.02f32, 0.03f32, 1.0f32)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(0.35f32, 0.36f32, 0.38f32, 1.0f32),
+            emissive: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.6f32,
+        }]
+        let _ = sang.render.gpu_set_materials(mats.view_of())
+        let up = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        let n40 = math.Vec3.new(0.0f32, 0.766f32, 0.643f32)
+        let uv0 = math.Vec2.new(0.0f32, 0.0f32)
+        let flat_verts: Vec<sang.core.render_api.GpuVertex> = [
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(-200.0f32, 0.0f32, 200.0f32), normal: up, uv: uv0, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(200.0f32, 0.0f32, 200.0f32), normal: up, uv: uv0, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(200.0f32, 0.0f32, -200.0f32), normal: up, uv: uv0, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(-200.0f32, 0.0f32, -200.0f32), normal: up, uv: uv0, material_index: 0u32 },
+        ]
+        // Ramp plane through the camera target (0,5,0) with normal n40:
+        // corners = center +- 200*t +- 200*b, t = (1,0,0), b = n40 x t.
+        let ramp_verts: Vec<sang.core.render_api.GpuVertex> = [
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(-200.0f32, -123.6f32, 153.2f32), normal: n40, uv: uv0, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(200.0f32, -123.6f32, 153.2f32), normal: n40, uv: uv0, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(200.0f32, 133.6f32, -153.2f32), normal: n40, uv: uv0, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(-200.0f32, 133.6f32, -153.2f32), normal: n40, uv: uv0, material_index: 0u32 },
+        ]
+        let quad_indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        sang.render.gpu_hdr_set_enabled(true)
+        sang.render.gpu_hdr_set_ambient(math.Vec3.new(0.20f32, 0.22f32, 0.26f32), 1.0f32)
+        sang.render.gpu_hdr_set_exposure(1.0f32)
+        sang.render.gpu_env_set_colors(math.Vec3.new(0.30f32, 0.36f32, 0.50f32), math.Vec3.new(0.12f32, 0.11f32, 0.18f32), math.Vec3.new(0.03f32, 0.03f32, 0.05f32), 1.0f32)
+        sang.render.gpu_env_set_wet_enabled(true)
+        sang.render.gpu_env_set_wetness(1.0f32)
+        let lights: Vec<sang.core.render_api.GpuLight> = [sang.render.gpu_light_directional(math.Vec3.new(-0.4f32, 0.8f32, 0.45f32), math.Vec3.new(0.9f32, 0.92f32, 1.0f32), 1.2f32)]
+        let cam = sang.render.iso_camera(math.Vec3.new(0.0f32, 5.0f32, 0.0f32), 30.0f32, 30.0f32)
+        let vp = sang.render.ortho_view_projection(cam, w.to_f32(), h.to_f32())
+        let inv = match math.Mat4.try_inverse(vp) { .Some(v) => v, .None => math.Mat4.IDENTITY }
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_NORMAL)
+        let f_flat = wet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, lights.view_of(), flat_verts.view_of(), quad_indices.view_of(), w, h)
+        let f_ramp = wet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, lights.view_of(), ramp_verts.view_of(), quad_indices.view_of(), w, h)
+        let (flat_mean_g, flat_max_g) = wet_channel_stats(f_flat.view_of(), w, h, 1u64, 20u64)
+        let (ramp_mean_g, ramp_max_g) = wet_channel_stats(f_ramp.view_of(), w, h, 1u64, 20u64)
+        let msg = "wet_slope normal_view flat_mean_g="
+        std.text.push_f32(mut msg, flat_mean_g, 2u8)
+        msg.push(" flat_max_g=")
+        std.text.push_f32(mut msg, flat_max_g, 2u8)
+        msg.push(" ramp_mean_g=")
+        std.text.push_f32(mut msg, ramp_mean_g, 2u8)
+        msg.push(" ramp_max_g=")
+        std.text.push_f32(mut msg, ramp_max_g, 2u8)
+        std.sys.Stdio.eprintln(msg)
+        assert flat_max_g >= 250.0f32
+        assert ramp_max_g <= 245.0f32
+        assert flat_max_g - ramp_max_g >= 8.0f32
+        sang.render.gpu_hdr_set_debug_view(sang.render.GPU_DEBUG_ROUGHNESS)
+        sang.render.gpu_env_set_wet_enabled(false)
+        let r_off = wet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, lights.view_of(), ramp_verts.view_of(), quad_indices.view_of(), w, h)
+        sang.render.gpu_env_set_wet_enabled(true)
+        let r_on = wet_frame(vp, inv, cam.eye, cam.z_near, cam.z_far, lights.view_of(), ramp_verts.view_of(), quad_indices.view_of(), w, h)
+        let (off_mean_r, _) = wet_channel_stats(r_off.view_of(), w, h, 0u64, 20u64)
+        let (on_mean_r, _) = wet_channel_stats(r_on.view_of(), w, h, 0u64, 20u64)
+        let msg2 = "wet_slope roughness_view off_mean_r="
+        std.text.push_f32(mut msg2, off_mean_r, 2u8)
+        msg2.push(" on_mean_r=")
+        std.text.push_f32(mut msg2, on_mean_r, 2u8)
+        std.sys.Stdio.eprintln(msg2)
+        assert on_mean_r + 20.0f32 < off_mean_r
+        ibl_dump("slope-normal", f_ramp.view_of(), w, h)
+        assert sang.render.gpu_last_error() == 0u64
+    }
+}
