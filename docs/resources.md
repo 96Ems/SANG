@@ -297,5 +297,3 @@ clock); the plan does not re-request a definitively failed item
 (`resource_failed_final`, reason kept in `resource_error`, so the application
 can display the failure to the player), which removes the per-tick retry loop. `resource_release` resets the retry state and
 restarts the lifecycle.
-
-
