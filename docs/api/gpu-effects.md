@@ -447,6 +447,8 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 | `gpu_env_debug_read` | `() -> Vec<u64>` — 52 raw u32 words of `SangGpuEnv` |
 | Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal`, `gpu_env_puddle_albedo_scale_metallic`, `gpu_env_ibl_furnace_total` — tested mirrors vs Python f64 |
 
+**GPU white-furnace proof**: the test `gpu_env: IBL white furnace reads linear HDR pixels` renders a white dielectric at roughness 0 and n·v = 1 under a uniform radiance-1 environment, then reads five linear `hdr_color` texels before tonemap. All 15 channels match `gpu_env_ibl_furnace_total` within 0.002 (two RGBA16F ulps near 1): expected 1.005638, measured max 1.004883, max error 0.000755. Removing only `col = col * (1 - f_env)` makes the same test fail at 1.044922 > 1.02 with error 0.039284; restoring the exact shader SHA restores green. The capture was inspected.
+
 **Recommended settings (readable isometric neon night — viewer defaults)**:
 `sky=(0.05,0.09,0.22)`, `horizon=(0.26,0.12,0.36)`, `ground=(0.02,0.025,
 0.04)`, `intensity=2.2` (raise ~4 for a metal proof); neon
