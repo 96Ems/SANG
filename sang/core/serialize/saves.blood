@@ -13,6 +13,12 @@
 ///   28      8     FNV-1a 64 checksum of the payload, little endian
 ///   36      ..    payload
 ///
+/// The legacy format 1 has no game id: the game version sits at offset 12,
+/// the length at 16, the checksum at 24 and the payload at 32. save_decode
+/// still reads it so files written by older releases are not lost; the
+/// absent game id is reported as SaveData.game = .None and the next save
+/// rewrites the file as format 2, keeping the old bytes in <path>.bak.
+///
 /// save_write never exposes a half-written file: the new bytes go to an
 /// exclusive sibling staging file, are flushed to stable storage, and are
 /// renamed over the target, so a reader always sees the old version or the
@@ -35,11 +41,14 @@
 namespace sang.core.serialize
 
 
-/// Envelope format version written by save_encode and required by save_decode.
+/// Envelope format version written by save_encode. save_decode also reads
+/// the legacy format 1, so files written by older releases are not lost.
 pub const SAVE_FORMAT: u32 = 2u32
 /// Reads refuse files larger than this many bytes (64 MiB).
 pub const SAVE_MAX_BYTES: u64 = 67108864u64
+priv const SAVE_FORMAT_V1: u32 = 1u32
 priv const SAVE_HEADER: u64 = 36u64
+priv const SAVE_HEADER_V1: u64 = 32u64
 priv const SAVE_MAGIC: [u8; 8] = [83u8, 65u8, 78u8, 71u8, 83u8, 65u8, 86u8, 69u8]
 
 /// Why a save file was refused.
@@ -55,11 +64,15 @@ pub enum SaveError {
     NoMigration { from: u32, to: u32 },
 }
 
-/// A decoded save file: the version found in the envelope and the payload,
-/// migrated to the requested current version when the two differed.
+/// A decoded save file: the version found in the envelope, the payload
+/// migrated to the requested current version when the two differed, and
+/// the game id found in the envelope. The game id is .None for a legacy
+/// format 1 file, which carried none: the caller then knows the file
+/// could not be verified against its own game.
 pub struct SaveData {
     pub version: u32,
     pub payload: Vec<u8>,
+    pub game: Option<u32>,
 }
 
 /// One pure migration edge: payloads of game version from become game
@@ -113,14 +126,17 @@ pub fn save_encode(game: u32, version: u32, payload: [u8]) -> Vec<u8> {
     w.into_vec()
 }
 
-/// Decodes a save file envelope for game game. A stored version in the
-/// future is refused with SaveError.FutureVersion before any migration
-/// runs. When the stored version differs from current, migrate is called
-/// with the stored version and the payload and must answer the payload for
-/// current, or .None to refuse with SaveError.NoMigration. migrate is not
-/// called when the versions match.
+/// Decodes a save file envelope for game game. The legacy format 1 (no
+/// game id) is read too, so files written by older releases are not lost;
+/// its absent game id is reported as SaveData.game = .None. A stored
+/// version in the future is refused with SaveError.FutureVersion before
+/// any migration runs. When the stored version differs from current,
+/// migrate is called with the stored version and the payload and must
+/// answer the payload for current, or .None to refuse with
+/// SaveError.NoMigration. migrate is not called when the versions match.
 pub fn save_decode(bytes: std.bytes.Bytes, game: u32, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveData fails { SaveError } {
-    if bytes.len() < SAVE_HEADER {
+    // the smallest header of any readable format: shorter files are truncated
+    if bytes.len() < SAVE_HEADER_V1 {
         fail .Truncated
     }
     let i = 0u64
@@ -131,8 +147,15 @@ pub fn save_decode(bytes: std.bytes.Bytes, game: u32, current: u32, migrate: fn(
         i += 1u64
     }
     let format = sv_u32_le(bytes, 8u64)
+    if format == SAVE_FORMAT_V1 {
+        let d = sv_decode_v1(bytes, current, migrate)?
+        return d
+    }
     if format != SAVE_FORMAT {
         fail .BadFormat { found: format }
+    }
+    if bytes.len() < SAVE_HEADER {
+        fail .Truncated
     }
     let found_game = sv_u32_le(bytes, 12u64)
     if found_game != game {
@@ -155,13 +178,46 @@ pub fn save_decode(bytes: std.bytes.Bytes, game: u32, current: u32, migrate: fn(
     if version == current {
         let p = std.bytes.Bytes.new()
         p.push_bytes(body)
-        return SaveData { version: version, payload: p.into_vec() }
+        return SaveData { version: version, payload: p.into_vec(), game: .Some(found_game) }
     }
     let migrated = migrate(version, body)
     if migrated is .None {
         fail .NoMigration { from: version, to: current }
     }
-    SaveData { version: version, payload: migrated ?? Vec.new() }
+    SaveData { version: version, payload: migrated ?? Vec.new(), game: .Some(found_game) }
+}
+
+/// Decodes a legacy format 1 envelope (32-byte header, no game id); the
+/// magic was already checked by the caller. The game id is absent from
+/// the result: the file could not be verified against the caller's game.
+priv fn sv_decode_v1(bytes: std.bytes.Bytes, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveData fails { SaveError } {
+    if bytes.len() < SAVE_HEADER_V1 {
+        fail .Truncated
+    }
+    let version = sv_u32_le(bytes, 12u64)
+    let declared = sv_u64_le(bytes, 16u64)
+    let checksum = sv_u64_le(bytes, 24u64)
+    let actual = bytes.len() - SAVE_HEADER_V1
+    if declared != actual {
+        fail .BadLength { declared: declared, actual: actual }
+    }
+    let body = bytes.view_range(SAVE_HEADER_V1, bytes.len())
+    if sv_fnv1a(body) != checksum {
+        fail .Corrupt
+    }
+    if version > current {
+        fail .FutureVersion { found: version, current: current }
+    }
+    if version == current {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes(body)
+        return SaveData { version: version, payload: p.into_vec(), game: .None }
+    }
+    let migrated = migrate(version, body)
+    if migrated is .None {
+        fail .NoMigration { from: version, to: current }
+    }
+    SaveData { version: version, payload: migrated ?? Vec.new(), game: .None }
 }
 
 /// Walks the pure migration chain from game version from to game version

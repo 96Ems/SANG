@@ -1387,12 +1387,13 @@ if loc is .Some {
     let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
     sang.core.io.save_ensure_dir(l)?
     let path = l.path("slot1")
-    sang.core.io.save_write(path, 3u32, state.view_of())?
-    let r = sang.core.io.save_read(path, 3u32, migrate)?
+    sang.core.io.save_write_checked(path, MY_GAME, MY_VERSION, state.view_of(), MY_VERSION, migrate)?
+    let r = sang.core.io.save_read(path, MY_GAME, MY_VERSION, migrate)?
+    // r.payload, r.version, r.recovered, r.game (.None for a legacy format 1 file)
 }
 ```
 
-- Save packages: `sang.core.serialize` (`saves.blood`) owns the envelope codec, `SaveError`, `SaveData` and the migration callback (`save_encode`, `save_decode`); `sang.core.io` (`saves_io.blood`, `caps: [.Fs]`, dep `sang.core.serialize`) owns `SaveRead`, `SaveLocation`, `save_read_file`, `save_read`, `save_write`, `save_location` and `save_ensure_dir`. Envelope = magic + format + game version + length + FNV-1a checksum + payload; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_location` keeps accents and spaces verbatim.
+- Save packages: `sang.core.serialize` (`saves.blood`) owns the envelope codec, `SaveError`, `SaveData` (with the `game` id found, `.None` for legacy format 1 files) and pure chained migrations (`save_encode`, `save_decode`, `save_migrate_chain`); `sang.core.io` (`saves_io.blood`, `caps: [.Fs]`, dep `sang.core.serialize`) owns `SaveRead`, `SaveLocation`, `save_read_file`, `save_read`, `save_write`, `save_write_checked`, `save_location` and `save_ensure_dir`. Envelope format 2 = magic + format + game id + game version + length + FNV-1a checksum + payload; the legacy format 1 (no game id) is still read so old files are not lost, and the next save rewrites it as format 2 with the old bytes kept in `<path>.bak`; `save_write` stages to an exclusive sibling temp, flushes, and renames over the target, so the old or the new version is always readable (tests cut the write at every byte); the previous file is copied to `<path>.bak` first and `save_read` falls back to it with `recovered = true`; migration is an explicit `fn(u32, [u8]) -> Option<Vec<u8>>` called only when versions differ (`NoMigration` otherwise); `save_write_checked` never overwrites an original that does not decode with the game own context; `save_location` keeps accents and spaces verbatim.
 
 ## Hot reload (dev only)
 
