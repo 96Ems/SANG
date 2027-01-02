@@ -362,7 +362,7 @@ are within noise on this staging (single runs, about 0.6 ms noise).
 comes from several executions per side, alternated A B A B, through
 `scripts/bench_compare.py`; one execution never gives a verdict. The report separates
 simulated, rendered and presented frames, names its CPU phases, and sets
-`null` for anything not measured. It has no day phase: the scene is night only.
+`null` for anything not measured. Since the phase-table change the run carries six 15 s segments (day, dry, interior and exterior), declared in the report; night frames keep the historical rendering path.
 
 ## Measured upper bounds and refusals (point 18, dense static scene)
 
@@ -450,3 +450,39 @@ gap = B median vs A median; A spread = max-min of the A arm over its 6 runs
   Zoomed in (half_height 11 m): 38 px change (0.002 %), full detail preserved
   where no threshold is crossed.
 
+
+## Street 90 s phase run (point 18)
+
+@@examples/street --bench <out.json> --width 1920 --height 1080@@ now runs the
+90 s camera path through six 15 s phases (night+rain outside, day+rain,
+day+dry, night+dry, day+dry inside, night+rain inside; @@street_phase_at@@,
+pure of tick, so same seed gives the same state sequence, pinned by
+@@street_bench_tests@@). The report declares the phase table and an
+@@engine_allocated@@ object: bytes of engine-held GPU buffers and textures
+from host descriptors (@@gpu_engine_allocated_bytes@@, render targets
+included), distinct from driver VRAM.
+
+Measured on the reference machine (GTX 960, i5-6600K) at 1920x1080, one run
+(cold pass then hot pass, 5400 ticks each, load logged before and after;
+load average 4.2 -> 2.8 with other agents present):
+
+| Metric | cold | hot |
+|---|---|---|
+| simulated / rendered / presented | 5400 / 5400 / 5400 | 5400 / 5400 / 5400 |
+| CPU frame p50 / p95 / p99 (ms) | 6.40 / 8.05 / 8.52 | 6.40 / 8.11 / 8.82 |
+| GPU frame p50 / p95 / p99 (ms) | 5.72 / 7.21 / 7.81 | 5.70 / 7.35 / 7.91 |
+| CPU frame max (ms) | 76.8 (first-frame spike) | 31.4 |
+| draws p50 / p95 | 25 / 30 | 25 / 30 |
+| triangles p50 / p95 | 17648 / 34272 | 17648 / 34272 |
+| engine_allocated after load / pass end (bytes) | 15416096 / 118351268 | 15416096 / 118351268 |
+
+Every present was accepted in both passes. @@engine_allocated@@ is identical
+at cold end and hot end (no growth across passes); the jump from after_load
+to cold end is the render targets created on the first frames (gbuffer,
+shadow map, post chain at 1920x1080). The cold CPU max is the first-frame
+spike (pipeline creation). Per-segment GPU p50 ranges from 3.6 ms (day, dry,
+interior) to 6.5 ms (exterior segments) - the camera pan position also
+varies per segment, so segment differences are not attributed to the phase
+flags alone. These numbers are machine-specific: the point 18 target
+(1080p native p95 <= 16.7 ms) is defined for an RTX 4060 and its measures
+remain open on their own ticket.

@@ -174,6 +174,7 @@ normal-maps.md (PBR section).
 | `gpu_upload_texture` | `(bytes, declared_format, sampler) -> u64 needs { GpuHost }` — generational id or 0 (error 13 decode/format, 15 argument, 14 no more slot); C decode + mipmaps, lazy GPU objects at pre-pass |
 | `gpu_tex_info` / `gpu_tex_read_pixel` / `gpu_tex_count` | debug WITHOUT GPU (CPU copies of levels kept) |
 | `gpu_live_counts` / `gpu_model_count` | `GpuLiveCounts {models, textures, arrays, objects}`: GPU objects alive (host arrays and native objects through `array_live` / `object_live`); the refusal tests compare them before and after a failed load |
+| gpu_engine_allocated_bytes | Bytes of engine-held GPU buffers and textures counted by the host from their descriptors (sang_gpu_live_bytes); render targets are host textures, so they are included; what the engine allocated, not driver VRAM |
 | `gpu_set_textures_enabled` | `(on: bool)` — arms textured pipelines; **default false** |
 | `glb_load_model` / `glb_load_model_file` | HISTORICAL pre-textures loading: UVs ignored without validation, bct not validated |
 | `glb_load_model_textured` / `glb_load_model_file_textured` | strict TEXTURED loading: UVs validated + bct validated — used only by `--textures` |
