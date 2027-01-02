@@ -972,6 +972,29 @@ Known limits:
   offsets, so `world_district` refuses with an empty district instead of degenerate boxes
   (first zero-width prop box measured at |dx| = 233017).
 - **Windows without DXC**: `gpu_attach` is refused (`GPU_ERR_NO_DXC`) when `dxcompiler.dll`/`dxil.dll` are not loadable; without them D3D12 falls back to FXC and renders incomplete frames while reporting success, so the refusal is explicit (`sang scene render` exits non-zero). Get the DXC redist from https://github.com/microsoft/DirectXShaderCompiler/releases and put `dxcompiler.dll` and `dxil.dll` next to the executable or on `PATH`.
+- Flipbook depth thickness (FxFlipbookSprite.thickness, 0..1) interpolates
+  between the exact flat card (0) and a camera-facing ellipsoid impostor (1),
+  with soft-particle fade. Transparent flipbooks do not write depth. Use
+  gpu_fx_submit_flipbook_effect for one far-to-near order across all layers;
+  do not mix legacy and composed submission in the same frame.
+- Flipbook cost options (FxFlipbookOptimizations) are opt-in and composed-only:
+  per-frame tight rectangles, early lighting-fetch rejection and an eight-light
+  effect mask. All default to false; see docs/api/gpu-effects.md for the measured
+  cost and the remaining budget limits.
+- BC3 flipbooks use standard DDS DX10 arrays and require the conditional
+  texture-compression-bc device feature. Compressed slots use conservative
+  full-cell visible rectangles; the existing RGBA path is unchanged. Original
+  PNG sheets, or legacy RGBA deliveries, remain the fallback. See
+  docs/api/gpu-effects.md for the delivery layout and real
+  padded byte budget.
+- Repacked relief sheets store alpha-weighted reference luminance in R,
+  local relief in G and the original density in A. Palette manifest hex
+  colors are sRGB and are converted to linear before lighting; emission is
+  applied once, followed by ACES. Before BC3, tools/flipbook_extend_rg.py
+  extends R/G into integer A<26 pixels independently per frame cell,
+  preserving A and B. The viewer reads `chaleur`/`gamma`/`coeur`/`hdr`/`relief`/`p3a` from
+  the manifest (`chaleur` becomes the palette heat scale, h = sat(R * `chaleur`));
+  default API values remain bit-identical. See docs/api/gpu-effects.md.
 - No macOS port exists; what one has to add is listed in
   [Architecture](docs/ARCHITECTURE.md).
 - Editor v0 is a desktop editor validated on the Linux reference platform; its

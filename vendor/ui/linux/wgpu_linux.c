@@ -725,7 +725,7 @@ UiGpu *ui_gpu_create(UiSurface *surf, uint32_t width_pt, uint32_t height_pt, flo
     // adapter sans support, le device est créé SANS ces features (comportement
     // antérieur préservé) et les appelants détectent l'absence via
     // wgpuDeviceHasFeature. Aucun changement de comportement pour le rendu UI.
-    WGPUFeatureName features[3];
+    WGPUFeatureName features[4];
     size_t feature_count = 0;
     if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_TimestampQuery) &&
         wgpuAdapterHasFeature(g->adapter, (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders)) {
@@ -735,6 +735,9 @@ UiGpu *ui_gpu_create(UiSurface *surf, uint32_t width_pt, uint32_t height_pt, flo
     // SANG: compact HDR render target (R11G11B10), when the adapter has it.
     if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_RG11B10UfloatRenderable)) {
         features[feature_count++] = WGPUFeatureName_RG11B10UfloatRenderable;
+    }
+    if (wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_TextureCompressionBC)) {
+        features[feature_count++] = WGPUFeatureName_TextureCompressionBC;
     }
     ddesc.requiredFeatures = features;
     ddesc.requiredFeatureCount = feature_count;
