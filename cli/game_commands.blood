@@ -1,0 +1,842 @@
+namespace sang_cli
+
+// ===========================================================================
+// sang_cli::game_commands — the 'sang game' verbs: a thin CLI facade over the
+// shared game host (sang/proofs/game_host.blood), the same business logic the
+// MCP game.* tools use. Sessions persist as one JSON file per session under
+// --dir (default .sang-game); the run is re-derived from the stored log on
+// every load through game_session_restore, never trusted from disk. Sessions
+// are bounded in count (GAME_MAX_SESSIONS files) and duration
+// (GAME_SESSION_TTL_MS); an expired session is refused with a typed error.
+// Games register through cli_game_spec, not through a special case here.
+// ===========================================================================
+
+const CLI_GAME_DEFAULT_DIR: str = ".sang-game"
+const CLI_GAME_FILE_SCHEMA: u64 = 1u64
+const CLI_GAME_NEWLINE: str = "\n"
+
+/// A typed CLI game refusal: exit code plus the flat error description the
+/// game host already carries (kind, message, remedy, target, next_action).
+pub struct CliGameError {
+    pub code: u8
+    pub kind: str
+    pub message: str
+    pub remedy: str
+    pub target: str
+    pub next_action: str
+}
+
+/// What game run returns.
+pub struct CliGameRunOut {
+    pub id: str
+    pub game: str
+    pub build: str
+    pub seed: u64
+    pub max_ticks: u64
+    pub inputs: Vec<sang.proofs.GameInput>
+    pub obs: sang.proofs.GameObserve
+}
+
+/// What game step and game observe return.
+pub struct CliGameObsOut {
+    pub id: str
+    pub game: str
+    pub build: str
+    pub seed: u64
+    pub obs: sang.proofs.GameObserve
+}
+
+/// The registered game names, for remedies.
+fn cli_game_names() -> str {
+    "waves,door-broken,door-fixed"
+}
+
+/// The spec of a registered game, or .None.
+fn cli_game_spec(name: str) -> Option<sang.proofs.GameSpec> {
+    if name == "waves" {
+        return .Some(waves.waves_game_spec())
+    }
+    if name == "door-broken" {
+        return .Some(proofs.door_game_spec(false))
+    }
+    if name == "door-fixed" {
+        return .Some(proofs.door_game_spec(true))
+    }
+    .None
+}
+
+/// Session ids are exactly gs-<digits>: nothing else may reach a file path.
+pub fn cli_game_valid_id(id: str) -> bool {
+    if id.len() < 4u64 || id.len() > 24u64 {
+        return false
+    }
+    if !id.starts_with("gs-") {
+        return false
+    }
+    let i = 3u64
+    while i < id.len() {
+        let c = id.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Builds a CLI error directly.
+fn cli_game_error(code: u8, kind: str, message: str, remedy: str, target: str, next_action: str) -> CliGameError {
+    CliGameError { code: code, kind: kind.clone(), message: message.clone(), remedy: remedy.clone(), target: target.clone(), next_action: next_action.clone() }
+}
+
+/// Maps a game host refusal to the CLI error shape and exit code.
+fn cli_game_host_error(e: sang.proofs.GameHostError) -> CliGameError {
+    let info = sang.proofs.game_error_info(e.clone())
+    let code = 2u8
+    if info.kind == "unknown_game" || info.kind == "unknown_session" {
+        code = 3u8
+    }
+    if info.kind == "session_limit" || info.kind == "session_expired" {
+        code = 5u8
+    }
+    CliGameError { code: code, kind: info.kind, message: info.message, remedy: info.remedy, target: info.target, next_action: info.next_action }
+}
+
+fn cli_game_unknown_game(game: str) -> CliGameError {
+    let msg: str = "unknown game: "
+    msg.push(game)
+    let remedy: str = "valid games: "
+    remedy.push(cli_game_names())
+    cli_game_error(3u8, "unknown_game", msg, remedy, game, "run sang game run <game>")
+}
+
+fn cli_game_build_mismatch(game: str, session_build: str, spec_build: str) -> CliGameError {
+    let msg: str = "build mismatch for "
+    msg.push(game)
+    let remedy: str = "expected build "
+    remedy.push(spec_build)
+    remedy.push(", session has ")
+    remedy.push(session_build)
+    cli_game_error(2u8, "build_mismatch", msg, remedy, game, "run sang game run with the current build")
+}
+
+fn cli_game_corrupt(path: str) -> CliGameError {
+    cli_game_error(1u8, "corrupt_session", "the session file is corrupt or unsupported", "delete the file and run a new session", path, "run sang game run")
+}
+
+/// One field of a JSON object, or .None.
+fn cli_game_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn cli_game_req_str(root: std.json.Value, key: str, path: str) -> Result<str, CliGameError> {
+    match cli_game_field(root, key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => Result.Ok { value: s.clone() },
+            .None => Result.Err { error: cli_game_corrupt(path) },
+        },
+        .None => Result.Err { error: cli_game_corrupt(path) },
+    }
+}
+
+fn cli_game_req_u64(root: std.json.Value, key: str, path: str) -> Result<u64, CliGameError> {
+    match cli_game_field(root, key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => Result.Ok { value: n },
+            .None => Result.Err { error: cli_game_corrupt(path) },
+        },
+        .None => Result.Err { error: cli_game_corrupt(path) },
+    }
+}
+
+fn cli_game_session_path(dir: str, id: str) -> str {
+    let file: str = id.clone()
+    file.push(".json")
+    cli_path_join(dir, file)
+}
+
+/// The wall clock in milliseconds.
+fn cli_game_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Splits --dir <path> out of the arguments; returns the dir and the rest.
+fn cli_game_split_dir(args: [str]) -> Result<(str, Vec<str>), CliGameError> {
+    let dir: str = CLI_GAME_DEFAULT_DIR
+    let rest: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--dir" {
+            if i + 1u64 >= args.len() {
+                return Result.Err { error: cli_game_error(2u8, "usage", "--dir expects a value", "write --dir <path>", "--dir", "see sang help game") }
+            }
+            dir = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            rest.push(a)
+            i += 1u64
+        }
+    }
+    Result.Ok { value: (dir, rest) }
+}
+
+/// The next free session id under dir, or a session_limit refusal when the
+/// count bound is reached.
+fn cli_game_next_id(dir: str) -> Result<str, CliGameError> needs { std.sys.Fs } {
+    let n = 1u64
+    while n <= sang.proofs.GAME_MAX_SESSIONS {
+        let id: str = "gs-"
+        id.push(std.text.show(n))
+        let path = cli_game_session_path(dir, id)
+        let exists = std.sys.Fs.exists(path) ?? false
+        if !exists {
+            return Result.Ok { value: id }
+        }
+        n += 1u64
+    }
+    Result.Err { error: cli_game_error(5u8, "session_limit", "the session count bound is reached", "wait for sessions to expire or delete old session files", dir, "run sang game run later") }
+}
+
+/// Writes the session file: metadata plus the encoded log, atomically.
+fn cli_game_save(dir: str, s: sang.proofs.GameSession, spec: sang.proofs.GameSpec) -> Result<(), CliGameError> needs { std.sys.Fs } {
+    let exported: Result<Vec<u8>, sang.proofs.GameHostError> = try { sang.proofs.game_session_export(s, spec)? }
+    let bytes = match move exported {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: cli_game_host_error(e) },
+    }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_u64("schema_version", CLI_GAME_FILE_SCHEMA)
+    writer.field_str("id", s.id)
+    writer.field_str("game", s.game)
+    writer.field_str("build", s.build)
+    writer.field_u64("seed", s.seed)
+    writer.field_u64("event_cursor", s.event_cursor)
+    writer.field_u64("created_ms", s.created_ms)
+    writer.field_u64("last_ms", s.last_ms)
+    writer.field_str("log_hex", sang.proofs.game_hex_encode(bytes.view_of()))
+    writer.end_object()
+    let path = cli_game_session_path(dir, s.id)
+    let text = std.bytes.of_str(writer.finish())
+    let written: Result<(), std.sys.IoError> = try { std.sys.Fs.write_atomic(path.clone(), text.view_of())? }
+    match move written {
+        .Ok(_) => Result.Ok { value: () },
+        .Err(_) => Result.Err { error: cli_game_error(1u8, "io", "cannot write the session file", "check that the --dir directory is writable", path, "retry with a writable --dir") },
+    }
+}
+
+/// Loads a session file: validates every field, re-derives the run from the
+/// stored log and refuses expired sessions.
+fn cli_game_load(dir: str, id: str, now_ms: u64) -> Result<(sang.proofs.GameSpec, sang.proofs.GameSession), CliGameError> needs { std.sys.Fs } {
+    if !cli_game_valid_id(id) {
+        return Result.Err { error: cli_game_error(2u8, "bad_session_id", "invalid session id", "use the id printed by sang game run (gs-digits)", id, "run sang game run") }
+    }
+    let path = cli_game_session_path(dir, id)
+    let exists = std.sys.Fs.exists(path.clone()) ?? false
+    if !exists {
+        return Result.Err { error: cli_game_error(3u8, "unknown_session", "no such session in the --dir directory", "run sang game run <game> first, or check --dir", id, "run sang game run") }
+    }
+    let read: Result<str, CliGameError> = try {
+        Result.Ok { value: std.sys.Fs.read_text(path.clone())? }
+    } catch {
+        std.sys.IoError { .. } => Result.Err { error: cli_game_error(1u8, "io", "cannot read the session file", "check the file permissions", path, "retry") },
+        std.Malformed { .. } => Result.Err { error: cli_game_corrupt(path) },
+    }
+    let text = match move read {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: e },
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(text)? }
+    let root = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err { error: cli_game_corrupt(path) },
+    }
+    let schema = cli_game_req_u64(root, "schema_version", path)?
+    if schema != CLI_GAME_FILE_SCHEMA {
+        return Result.Err { error: cli_game_corrupt(path) }
+    }
+    let fid = cli_game_req_str(root, "id", path)?
+    if fid != id {
+        return Result.Err { error: cli_game_corrupt(path) }
+    }
+    let game = cli_game_req_str(root, "game", path)?
+    let build = cli_game_req_str(root, "build", path)?
+    let seed = cli_game_req_u64(root, "seed", path)?
+    let cursor = cli_game_req_u64(root, "event_cursor", path)?
+    let created = cli_game_req_u64(root, "created_ms", path)?
+    let log_hex = cli_game_req_str(root, "log_hex", path)?
+    let spec = match cli_game_spec(game) {
+        .Some(s) => s,
+        .None => return Result.Err { error: cli_game_unknown_game(game) },
+    }
+    if build != spec.build {
+        return Result.Err { error: cli_game_build_mismatch(game, build, spec.build) }
+    }
+    let hex_bytes = match sang.proofs.game_hex_decode(log_hex) {
+        .Some(b) => b,
+        .None => return Result.Err { error: cli_game_error(2u8, "bad_replay", "the session log is not valid hex", "delete the file and run a new session", path, "run sang game run") },
+    }
+    let decoded: Result<sang.proofs.ReplayLog, sang.proofs.ReplayError> = try { sang.proofs.replay_decode(std.bytes.Bytes.from_vec(move hex_bytes))? }
+    let log = match move decoded {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err { error: cli_game_error(2u8, "bad_replay", "the session log does not decode", "delete the file and run a new session", path, "run sang game run") },
+    }
+    if log.seed != seed {
+        return Result.Err { error: cli_game_error(2u8, "bad_replay", "the session seed does not match its log", "delete the file and run a new session", path, "run sang game run") }
+    }
+    if now_ms > created && now_ms - created >= sang.proofs.GAME_SESSION_TTL_MS {
+        return Result.Err { error: cli_game_error(5u8, "session_expired", "the session has expired", "delete the session file or run a new session", id, "run sang game run") }
+    }
+    let s = sang.proofs.game_session_restore(spec, id, log, cursor, created, now_ms)
+    Result.Ok { value: (spec, s) }
+}
+
+/// game run: starts a session on a registered game and persists it.
+pub fn game_run_core(dir: str, game: str, seed: Option<u64>, build: str, now_ms: u64) -> Result<CliGameRunOut, CliGameError> needs { std.sys.Fs } {
+    let spec = match cli_game_spec(game) {
+        .Some(s) => s,
+        .None => return Result.Err { error: cli_game_unknown_game(game) },
+    }
+    if build.len() > 0u64 && build != spec.build {
+        return Result.Err { error: cli_game_build_mismatch(game, build, spec.build) }
+    }
+    let real_seed = spec.default_seed
+    match seed {
+        .Some(v) => real_seed = v,
+        .None => (),
+    }
+    let id = cli_game_next_id(dir)?
+    let s0 = sang.proofs.game_session_new(spec, id.clone(), real_seed, now_ms)
+    let observed: Result<(sang.proofs.GameSession, sang.proofs.GameObserve), sang.proofs.GameHostError> = try { sang.proofs.game_session_observe(move s0, spec)? }
+    let (s1, obs) = match move observed {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: cli_game_host_error(e) },
+    }
+    cli_game_save(dir, s1, spec)?
+    Result.Ok { value: CliGameRunOut { id: id, game: spec.name.clone(), build: spec.build.clone(), seed: real_seed, max_ticks: spec.max_ticks, inputs: spec.inputs.clone(), obs: obs } }
+}
+
+/// game step: appends named inputs (one word per tick) and observes.
+pub fn game_step_core(dir: str, id: str, names: [str], now_ms: u64) -> Result<CliGameObsOut, CliGameError> needs { std.sys.Fs } {
+    let (spec, s0) = cli_game_load(dir, id, now_ms)?
+    let stepped: Result<sang.proofs.GameSession, sang.proofs.GameHostError> = try { sang.proofs.game_session_step(move s0, spec, names, now_ms)? }
+    let s1 = match move stepped {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: cli_game_host_error(e) },
+    }
+    let observed: Result<(sang.proofs.GameSession, sang.proofs.GameObserve), sang.proofs.GameHostError> = try { sang.proofs.game_session_observe(move s1, spec)? }
+    let (s2, obs) = match move observed {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: cli_game_host_error(e) },
+    }
+    cli_game_save(dir, s2, spec)?
+    Result.Ok { value: CliGameObsOut { id: id.clone(), game: spec.name.clone(), build: spec.build.clone(), seed: s2.seed, obs: obs } }
+}
+
+/// game observe: returns the observation and advances the event cursor.
+pub fn game_observe_core(dir: str, id: str, now_ms: u64) -> Result<CliGameObsOut, CliGameError> needs { std.sys.Fs } {
+    let (spec, s0) = cli_game_load(dir, id, now_ms)?
+    let observed: Result<(sang.proofs.GameSession, sang.proofs.GameObserve), sang.proofs.GameHostError> = try { sang.proofs.game_session_observe(move s0, spec)? }
+    let (s1, obs) = match move observed {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err { error: cli_game_host_error(e) },
+    }
+    cli_game_save(dir, s1, spec)?
+    Result.Ok { value: CliGameObsOut { id: id.clone(), game: spec.name.clone(), build: spec.build.clone(), seed: s1.seed, obs: obs } }
+}
+
+/// game assert: evaluates a condition on the session state.
+pub fn game_assert_core(dir: str, id: str, cond: sang.proofs.GameCondition, now_ms: u64) -> Result<sang.proofs.GameAssertResult, CliGameError> needs { std.sys.Fs } {
+    let (spec, s0) = cli_game_load(dir, id, now_ms)?
+    let r: Result<sang.proofs.GameAssertResult, sang.proofs.GameHostError> = try { sang.proofs.game_session_assert(s0, spec, cond)? }
+    match move r {
+        .Ok(v) => Result.Ok { value: v },
+        .Err(e) => Result.Err { error: cli_game_host_error(e) },
+    }
+}
+
+/// game replay: exports the log, verifies the chain and optionally minimizes.
+pub fn game_replay_core(dir: str, id: str, hex: str, minimize: bool, cond: Option<sang.proofs.GameCondition>, now_ms: u64) -> Result<sang.proofs.GameReplayResult, CliGameError> needs { std.sys.Fs } {
+    let (spec, s0) = cli_game_load(dir, id, now_ms)?
+    let r: Result<sang.proofs.GameReplayResult, sang.proofs.GameHostError> = try { sang.proofs.game_session_replay(s0, spec, hex, minimize, cond)? }
+    match move r {
+        .Ok(v) => Result.Ok { value: v },
+        .Err(e) => Result.Err { error: cli_game_host_error(e) },
+    }
+}
+
+fn cli_game_bool_str(b: bool) -> str {
+    if b {
+        return "true"
+    }
+    "false"
+}
+
+fn cli_game_hline(mut out: str, key: str, value: str) {
+    out.push(key)
+    out.push(": ")
+    out.push(value)
+    out.push(CLI_GAME_NEWLINE)
+}
+
+/// Writes the observation fields as JSON into the current object.
+fn cli_game_write_observe_json(mut writer: std.json.Writer, obs: sang.proofs.GameObserve) {
+    writer.field_u64("tick", obs.tick)
+    writer.field_u64("words", obs.words)
+    writer.field_str("status", obs.status)
+    writer.field_bool("terminal", obs.terminal)
+    writer.field_u64("fingerprint", obs.fingerprint)
+    writer.key("facts")
+    writer.begin_array()
+    for f in obs.facts {
+        writer.begin_object()
+        writer.field_str("name", f.name)
+        writer.field_str("value", f.value)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("objectives")
+    writer.begin_array()
+    for o in obs.objectives {
+        writer.begin_object()
+        writer.field_u64("id", o.id)
+        writer.field_str("status", o.status)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("events")
+    writer.begin_array()
+    for ev in obs.events {
+        writer.begin_object()
+        writer.field_u64("tick", ev.tick)
+        writer.field_u64("kind", ev.kind.to_u64())
+        writer.field_u64("source", ev.source)
+        writer.field_u64("target", ev.target)
+        writer.field_u64("value", ev.value)
+        writer.end_object()
+    }
+    writer.end_array()
+}
+
+/// Appends the observation as human lines.
+fn cli_game_observe_human(mut out: str, obs: sang.proofs.GameObserve) {
+    cli_game_hline(mut out, "tick", std.text.show(obs.tick))
+    cli_game_hline(mut out, "words", std.text.show(obs.words))
+    cli_game_hline(mut out, "status", obs.status)
+    cli_game_hline(mut out, "terminal", cli_game_bool_str(obs.terminal))
+    cli_game_hline(mut out, "fingerprint", std.text.show(obs.fingerprint))
+    for f in obs.facts {
+        let key: str = "fact "
+        key.push(f.name)
+        cli_game_hline(mut out, key, f.value)
+    }
+    for o in obs.objectives {
+        let key: str = "objective "
+        key.push(std.text.show(o.id))
+        cli_game_hline(mut out, key, o.status)
+    }
+    for ev in obs.events {
+        let line: str = "event tick="
+        line.push(std.text.show(ev.tick))
+        line.push(" kind=")
+        line.push(std.text.show(ev.kind.to_u64()))
+        line.push(" source=")
+        line.push(std.text.show(ev.source))
+        line.push(" target=")
+        line.push(std.text.show(ev.target))
+        line.push(" value=")
+        line.push(std.text.show(ev.value))
+        out.push(line)
+        out.push(CLI_GAME_NEWLINE)
+    }
+}
+
+/// Prints a typed refusal: JSON envelope on stdout with --json, human lines
+/// on stderr otherwise; returns the exit code.
+fn cli_game_print_error(command: str, e: CliGameError, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_u64("schema_version", CLI_SCHEMA_VERSION)
+        writer.field_bool("ok", false)
+        writer.field_str("command", command)
+        writer.field_u64("code", e.code.to_u64())
+        writer.key("error")
+        writer.begin_object()
+        writer.field_str("kind", e.kind)
+        writer.field_str("message", e.message)
+        writer.field_str("remedy", e.remedy)
+        writer.field_str("target", e.target)
+        writer.field_str("next_action", e.next_action)
+        writer.end_object()
+        writer.end_object()
+        cli_out(writer.finish())
+        cli_out(CLI_GAME_NEWLINE)
+    } else {
+        let msg: str = command.clone()
+        msg.push(": ")
+        msg.push(e.message)
+        cli_err(msg)
+        let rem: str = "  remedy: "
+        rem.push(e.remedy)
+        cli_err(rem)
+        let nxt: str = "  next: "
+        nxt.push(e.next_action)
+        cli_err(nxt)
+    }
+    e.code
+}
+
+fn cli_game_print_run(command: str, o: CliGameRunOut, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_u64("schema_version", CLI_SCHEMA_VERSION)
+        writer.field_bool("ok", true)
+        writer.field_str("command", command)
+        writer.field_u64("code", 0u64)
+        writer.field_str("session", o.id)
+        writer.field_str("game", o.game)
+        writer.field_str("build", o.build)
+        writer.field_u64("seed", o.seed)
+        writer.field_u64("max_ticks", o.max_ticks)
+        writer.key("inputs")
+        writer.begin_array()
+        for inp in o.inputs {
+            writer.begin_object()
+            writer.field_str("name", inp.name)
+            writer.field_u64("word", inp.word.to_u64())
+            writer.field_bool("idle", inp.idle)
+            writer.end_object()
+        }
+        writer.end_array()
+        cli_game_write_observe_json(mut writer, o.obs)
+        writer.end_object()
+        cli_out(writer.finish())
+        cli_out(CLI_GAME_NEWLINE)
+        return
+    }
+    let out: str = ""
+    cli_game_hline(mut out, "session", o.id)
+    cli_game_hline(mut out, "game", o.game)
+    cli_game_hline(mut out, "build", o.build)
+    cli_game_hline(mut out, "seed", std.text.show(o.seed))
+    cli_game_hline(mut out, "max_ticks", std.text.show(o.max_ticks))
+    for inp in o.inputs {
+        let line: str = "input "
+        line.push(inp.name)
+        line.push(" word=")
+        line.push(std.text.show(inp.word.to_u64()))
+        line.push(" idle=")
+        line.push(cli_game_bool_str(inp.idle))
+        out.push(line)
+        out.push(CLI_GAME_NEWLINE)
+    }
+    cli_game_observe_human(mut out, o.obs)
+    cli_out(out)
+}
+
+fn cli_game_print_obs(command: str, o: CliGameObsOut, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_u64("schema_version", CLI_SCHEMA_VERSION)
+        writer.field_bool("ok", true)
+        writer.field_str("command", command)
+        writer.field_u64("code", 0u64)
+        writer.field_str("session", o.id)
+        writer.field_str("game", o.game)
+        writer.field_str("build", o.build)
+        writer.field_u64("seed", o.seed)
+        cli_game_write_observe_json(mut writer, o.obs)
+        writer.end_object()
+        cli_out(writer.finish())
+        cli_out(CLI_GAME_NEWLINE)
+        return
+    }
+    let out: str = ""
+    cli_game_hline(mut out, "session", o.id)
+    cli_game_hline(mut out, "game", o.game)
+    cli_game_hline(mut out, "build", o.build)
+    cli_game_hline(mut out, "seed", std.text.show(o.seed))
+    cli_game_observe_human(mut out, o.obs)
+    cli_out(out)
+}
+
+fn cli_game_print_assert(command: str, id: str, a: sang.proofs.GameAssertResult, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_u64("schema_version", CLI_SCHEMA_VERSION)
+        writer.field_bool("ok", true)
+        writer.field_str("command", command)
+        writer.field_u64("code", 0u64)
+        writer.field_str("session", id)
+        writer.field_bool("holds", a.ok)
+        writer.field_str("fact", a.fact)
+        writer.field_str("op", a.op)
+        writer.field_str("expected", a.expected)
+        writer.field_str("obtained", a.obtained)
+        writer.field_u64("tick", a.tick)
+        writer.end_object()
+        cli_out(writer.finish())
+        cli_out(CLI_GAME_NEWLINE)
+        return
+    }
+    let out: str = ""
+    cli_game_hline(mut out, "session", id)
+    cli_game_hline(mut out, "holds", cli_game_bool_str(a.ok))
+    cli_game_hline(mut out, "fact", a.fact)
+    cli_game_hline(mut out, "op", a.op)
+    cli_game_hline(mut out, "expected", a.expected)
+    cli_game_hline(mut out, "obtained", a.obtained)
+    cli_game_hline(mut out, "tick", std.text.show(a.tick))
+    cli_out(out)
+}
+
+fn cli_game_print_replay(command: str, id: str, r: sang.proofs.GameReplayResult, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_u64("schema_version", CLI_SCHEMA_VERSION)
+        writer.field_bool("ok", true)
+        writer.field_str("command", command)
+        writer.field_u64("code", 0u64)
+        writer.field_str("session", id)
+        writer.field_str("exported_hex", r.exported_hex)
+        writer.field_u64("exported_bytes", r.exported_bytes)
+        writer.field_u64("replay_fingerprint", r.replay_fingerprint)
+        writer.field_bool("chain_match", r.chain_match)
+        match r.first_divergence {
+            .Some(t) => writer.field_u64("first_divergence", t),
+            .None => (),
+        }
+        match r.minimized {
+            .Some(m) => {
+                writer.key("minimized")
+                writer.begin_object()
+                writer.field_str("hex", m.hex)
+                writer.field_u64("ticks", m.ticks)
+                writer.key("inputs")
+                writer.begin_array()
+                for n in m.inputs {
+                    writer.begin_object()
+                    writer.field_str("name", n)
+                    writer.end_object()
+                }
+                writer.end_array()
+                writer.field_u64("fingerprint", m.fingerprint)
+                writer.field_str("status", m.status)
+                writer.field_bool("reproduces", m.reproduces)
+                writer.field_bool("bit_exact", m.bit_exact)
+                match m.first_divergence {
+                    .Some(t2) => writer.field_u64("first_divergence", t2),
+                    .None => (),
+                }
+                writer.end_object()
+            },
+            .None => (),
+        }
+        writer.end_object()
+        cli_out(writer.finish())
+        cli_out(CLI_GAME_NEWLINE)
+        return
+    }
+    let out: str = ""
+    cli_game_hline(mut out, "session", id)
+    cli_game_hline(mut out, "exported_hex", r.exported_hex)
+    cli_game_hline(mut out, "exported_bytes", std.text.show(r.exported_bytes))
+    cli_game_hline(mut out, "replay_fingerprint", std.text.show(r.replay_fingerprint))
+    cli_game_hline(mut out, "chain_match", cli_game_bool_str(r.chain_match))
+    match r.first_divergence {
+        .Some(t) => cli_game_hline(mut out, "first_divergence", std.text.show(t)),
+        .None => (),
+    }
+    match r.minimized {
+        .Some(m) => {
+            cli_game_hline(mut out, "minimized_hex", m.hex)
+            cli_game_hline(mut out, "minimized_ticks", std.text.show(m.ticks))
+            cli_game_hline(mut out, "minimized_status", m.status)
+            cli_game_hline(mut out, "minimized_reproduces", cli_game_bool_str(m.reproduces))
+            cli_game_hline(mut out, "minimized_bit_exact", cli_game_bool_str(m.bit_exact))
+        },
+        .None => (),
+    }
+    cli_out(out)
+}
+
+pub fn cmd_game_run(args: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let split = cli_game_split_dir(args.view_of())
+    let (dir, rest) = match move split {
+        .Ok(v) => v,
+        .Err(e) => return cli_game_print_error("game.run", e, json),
+    }
+    if rest.len() == 0u64 {
+        return cmd_usage_error("game.run", json, "missing game name", "usage: sang game run <game> [--seed N] [--build B] [--dir D]")
+    }
+    let game = rest[0u64].clone()
+    let seed: Option<u64> = .None
+    let build: str = ""
+    let i = 1u64
+    while i < rest.len() {
+        let a = rest[i].clone()
+        if a == "--seed" {
+            if i + 1u64 >= rest.len() {
+                return cmd_usage_error("game.run", json, "--seed expects a value", "write --seed <n>")
+            }
+            let v = cli_parse_u64(rest[i + 1u64].clone())
+            match v {
+                .Some(n) => seed = .Some(n),
+                .None => return cmd_usage_error("game.run", json, "seed must be a non-negative integer", "write --seed <n>"),
+            }
+            i += 2u64
+        } else if a == "--build" {
+            if i + 1u64 >= rest.len() {
+                return cmd_usage_error("game.run", json, "--build expects a value", "write --build <id>")
+            }
+            build = rest[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return cmd_usage_error("game.run", json, "unknown argument", "usage: sang game run <game> [--seed N] [--build B] [--dir D]")
+        }
+    }
+    let out = game_run_core(dir, game, seed, build, cli_game_now_ms())
+    match move out {
+        .Ok(o) => {
+            cli_game_print_run("game.run", o, json)
+            0u8
+        },
+        .Err(e) => cli_game_print_error("game.run", e, json),
+    }
+}
+
+pub fn cmd_game_step(args: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let split = cli_game_split_dir(args.view_of())
+    let (dir, rest) = match move split {
+        .Ok(v) => v,
+        .Err(e) => return cli_game_print_error("game.step", e, json),
+    }
+    if rest.len() < 2u64 {
+        return cmd_usage_error("game.step", json, "usage: sang game step <session> <input>...", "pass the session id and at least one input name")
+    }
+    let id = rest[0u64].clone()
+    let names: Vec<str> = []
+    let i = 1u64
+    while i < rest.len() {
+        names.push(rest[i].clone())
+        i += 1u64
+    }
+    let out = game_step_core(dir, id, names.view_of(), cli_game_now_ms())
+    match move out {
+        .Ok(o) => {
+            cli_game_print_obs("game.step", o, json)
+            0u8
+        },
+        .Err(e) => cli_game_print_error("game.step", e, json),
+    }
+}
+
+pub fn cmd_game_observe(args: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let split = cli_game_split_dir(args.view_of())
+    let (dir, rest) = match move split {
+        .Ok(v) => v,
+        .Err(e) => return cli_game_print_error("game.observe", e, json),
+    }
+    if rest.len() != 1u64 {
+        return cmd_usage_error("game.observe", json, "usage: sang game observe <session> [--dir D]", "pass exactly one session id")
+    }
+    let id = rest[0u64].clone()
+    let out = game_observe_core(dir, id, cli_game_now_ms())
+    match move out {
+        .Ok(o) => {
+            cli_game_print_obs("game.observe", o, json)
+            0u8
+        },
+        .Err(e) => cli_game_print_error("game.observe", e, json),
+    }
+}
+
+pub fn cmd_game_assert(args: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let split = cli_game_split_dir(args.view_of())
+    let (dir, rest) = match move split {
+        .Ok(v) => v,
+        .Err(e) => return cli_game_print_error("game.assert", e, json),
+    }
+    if rest.len() != 4u64 {
+        return cmd_usage_error("game.assert", json, "usage: sang game assert <session> <fact> <op> <value> [--dir D]", "pass the session id, a fact, an operator (eq ne lt le gt ge) and a value")
+    }
+    let id = rest[0u64].clone()
+    let cond = sang.proofs.GameCondition { fact: rest[1u64].clone(), op: rest[2u64].clone(), value: rest[3u64].clone() }
+    let out = game_assert_core(dir, id, cond, cli_game_now_ms())
+    match move out {
+        .Ok(a) => {
+            cli_game_print_assert("game.assert", id, a, json)
+            if a.ok {
+                0u8
+            } else {
+                4u8
+            }
+        },
+        .Err(e) => cli_game_print_error("game.assert", e, json),
+    }
+}
+
+pub fn cmd_game_replay(args: Vec<str>, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let split = cli_game_split_dir(args.view_of())
+    let (dir, rest) = match move split {
+        .Ok(v) => v,
+        .Err(e) => return cli_game_print_error("game.replay", e, json),
+    }
+    if rest.len() == 0u64 {
+        return cmd_usage_error("game.replay", json, "usage: sang game replay <session> [--hex H] [--minimize] [--assert F OP V] [--dir D]", "pass the session id")
+    }
+    let id = rest[0u64].clone()
+    let hex: str = ""
+    let minimize = false
+    let cond: Option<sang.proofs.GameCondition> = .None
+    let i = 1u64
+    while i < rest.len() {
+        let a = rest[i].clone()
+        if a == "--hex" {
+            if i + 1u64 >= rest.len() {
+                return cmd_usage_error("game.replay", json, "--hex expects a value", "write --hex <replay-hex>")
+            }
+            hex = rest[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--minimize" {
+            minimize = true
+            i += 1u64
+        } else if a == "--assert" {
+            if i + 3u64 >= rest.len() {
+                return cmd_usage_error("game.replay", json, "--assert expects fact op value", "write --assert <fact> <op> <value>")
+            }
+            cond = .Some(sang.proofs.GameCondition { fact: rest[i + 1u64].clone(), op: rest[i + 2u64].clone(), value: rest[i + 3u64].clone() })
+            i += 4u64
+        } else {
+            return cmd_usage_error("game.replay", json, "unknown argument", "usage: sang game replay <session> [--hex H] [--minimize] [--assert F OP V] [--dir D]")
+        }
+    }
+    let out = game_replay_core(dir, id, hex, minimize, cond, cli_game_now_ms())
+    match move out {
+        .Ok(r) => {
+            cli_game_print_replay("game.replay", id, r, json)
+            if r.chain_match {
+                0u8
+            } else {
+                4u8
+            }
+        },
+        .Err(e) => cli_game_print_error("game.replay", e, json),
+    }
+}
