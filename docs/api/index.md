@@ -92,6 +92,7 @@ benchmarks; `examples/README.md` lists commands and expected reports.
 | `proofs` | `examples/proofs/` | Bot crossing, deterministic replay fingerprints, crash replay minimization |
 | `waves` | `examples/waves/` | Windowless wave-defense command game library on `sang.game` and `sang.proofs`: spec, named inputs, fingerprinted run; the buildable program entry is `waves_cli` |
 | `waves_cli` | `examples/waves_cli/` | Thin buildable program: provides the host and calls the waves library main `waves_cli_main` |
+| `game_catalog` | `examples/game_catalog/` | Single registry table of drivable games: both game.* facades look specs up here; the catalog test enforces the legend contract on every registered game |
 | `move_probe` | `examples/move_probe/` | Capsule movement controller course and proof chain |
 | `loco_proof` | `examples/loco_proof/` | Real-chain locomotion captures on cyborg-rig.glb: graph -> pose -> phase-driven foot lock + weighted arm IK -> palette -> software render, with per-frame witnesses |
 | `tasks_probe` | `examples/tasks_probe/` | Deterministic parallel tasks scaling and parity |
