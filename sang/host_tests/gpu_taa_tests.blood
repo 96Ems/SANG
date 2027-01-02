@@ -17,9 +17,13 @@ namespace sang.host_tests
 // zero vector at every image, and an object advanced by N pixels writes
 // exactly N. Only the rasterization position (out.clip) carries the sub-pixel
 // jitter. Camera vector for merged geometry, previous model matrix and palette
-// for instances whose identifier (model slot + palette base) matches, camera
-// vector only for a new object or a reused identifier, zero vector without a
-// previous frame. Needs a device: opens a headless window and attaches.
+// for instances whose identifier (model slot + palette base + stable key)
+// matches at the same index, camera vector only for a new object or an
+// instance whose identifier changed at that index, zero vector without a
+// previous frame. Without a stable key, two instances that share the model
+// slot and the palette base are indistinguishable: a swap between frames can
+// still exchange their previous matrices — submit a key to prevent it.
+// Needs a device: opens a headless window and attaches.
 // ============================================================================
 
 /// One double-sided triangle around the origin, in the z=0 plane.
@@ -118,6 +122,11 @@ fn taa_vp(shift_x: f32, shift_y: f32) -> math.Mat4 {
         math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
         math.Vec4.new(-1.0f32 + 2.0f32 * shift_x / 64.0f32, 1.0f32 - 2.0f32 * shift_y / 64.0f32, 0.0f32, 1.0f32),
     )
+}
+
+/// Model matrix translated by (x, 0, 0).
+fn taa_at_x(x: f32) -> math.Mat4 {
+    sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(x, 0.0f32, 0.0f32) })
 }
 
 /// Reads the whole 64 x 64 motion target (2 f32 per texel).
@@ -394,7 +403,7 @@ test "gpu_taa motion: a new object gets the camera vector only" {
     }
 }
 
-test "gpu_taa motion: a reused identifier gets the camera vector, never a false jump" {
+test "gpu_taa motion: a changed identifier gets the camera vector only" {
     provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
         let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-reuse", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
         assert sh.is_open()
@@ -772,6 +781,239 @@ test "gpu_taa state: off, active on the deferred HDR path, requested but inactiv
         assert sang.render.gpu_taa_state() == .ForwardPath
         sang.render.gpu_taa_set_enabled(false)
         assert sang.render.gpu_taa_state() == .Off
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: two instances of the same model swapped between frames must not produce a false jump" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-swap", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.render.gpu_hdr_set_enabled(true)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Frame 1: A (key 11) at the origin, then B (key 22) 16 px right,
+        // same model, fixed camera, stable identities.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, math.Mat4.IDENTITY, white, 11u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(16.0f32), white, 22u64)
+        let cap1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap1 is .Some
+        // Frame 2: same order, both objects advanced 8 px: each keeps its own
+        // previous matrix through its key and writes exactly -8/64.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(8.0f32), white, 11u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(24.0f32), white, 22u64)
+        let cap2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap2 is .Some
+        let m2 = taa_read_motion()
+        assert m2 is .Some
+        let .Some(mv2) = m2 else { return }
+        let a2 = taa_at(mv2.view_of(), 24u64, 13u64)
+        assert a2[0u64] == -0.125f32
+        assert a2[1u64] == 0.0f32
+        let b2 = taa_at(mv2.view_of(), 40u64, 13u64)
+        assert b2[0u64] == -0.125f32
+        assert b2[1u64] == 0.0f32
+        // Frame 3: submitted in reverse order (B then A), same positions and
+        // fixed camera. The key no longer matches at either index, so both
+        // get the camera vector only — exactly zero here — never the previous
+        // matrix of the other instance (+/-16/64 would be a false jump).
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(24.0f32), white, 22u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(8.0f32), white, 11u64)
+        let cap3 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap3 is .Some
+        let m3 = taa_read_motion()
+        assert m3 is .Some
+        let .Some(mv3) = m3 else { return }
+        let b3 = taa_at(mv3.view_of(), 40u64, 13u64)
+        assert b3[0u64] == 0.0f32
+        assert b3[1u64] == 0.0f32
+        let a3 = taa_at(mv3.view_of(), 24u64, 13u64)
+        assert a3[0u64] == 0.0f32
+        assert a3[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: an instance removed mid-list leaves no false jump on the shifted indices" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-remove", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.render.gpu_hdr_set_enabled(true)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Frame 1: A (key 11) at the origin, B (key 22) at 16 px, C (key 33)
+        // at 32 px, same model, fixed camera.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, math.Mat4.IDENTITY, white, 11u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(16.0f32), white, 22u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(32.0f32), white, 33u64)
+        let cap1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap1 is .Some
+        // Frame 2: B is removed; A then C keep their order and their keys.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, math.Mat4.IDENTITY, white, 11u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(32.0f32), white, 33u64)
+        let cap2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap2 is .Some
+        let m = taa_read_motion()
+        assert m is .Some
+        let .Some(mv) = m else { return }
+        // Index 1 now holds C (key 33) where B (key 22) was: the key no longer
+        // matches, so C gets the camera vector only — zero with a fixed
+        // camera. Reusing B's previous matrix would write (16-32)/64 = -0.25
+        // at C's pixels: a false jump.
+        let c = taa_at(mv.view_of(), 48u64, 13u64)
+        assert c[0u64] == 0.0f32
+        assert c[1u64] == 0.0f32
+        // A kept its index and its key: still exactly zero (static object,
+        // fixed camera).
+        let a = taa_at(mv.view_of(), 16u64, 13u64)
+        assert a[0u64] == 0.0f32
+        assert a[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: an instance appearing mid-list gets the camera vector only" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-appear", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.render.gpu_hdr_set_enabled(true)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Frame 1: A (key 11) at the origin only, fixed camera.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, math.Mat4.IDENTITY, white, 11u64)
+        let cap1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap1 is .Some
+        // Frame 2: A then B (key 22) at 16 px — B appears at index 1, beyond
+        // the previous instance count: camera vector only, zero here.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance_keyed(model, math.Mat4.IDENTITY, white, 11u64)
+        assert sang.render.gpu_submit_static_instance_keyed(model, taa_at_x(16.0f32), white, 22u64)
+        let cap2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap2 is .Some
+        let m = taa_read_motion()
+        assert m is .Some
+        let .Some(mv) = m else { return }
+        let b = taa_at(mv.view_of(), 32u64, 13u64)
+        assert b[0u64] == 0.0f32
+        assert b[1u64] == 0.0f32
+        let a = taa_at(mv.view_of(), 16u64, 13u64)
+        assert a[0u64] == 0.0f32
+        assert a[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_hdr_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: articulated instances keep their own palette through their key" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-skinned-swap", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        sang.render.gpu_hdr_set_enabled(true)
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_model(taa_tri_data(true))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        let ident: Vec<math.Mat4> = [math.Mat4.IDENTITY]
+        let posed: Vec<math.Mat4> = [sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(0.0f32, 8.0f32, 0.0f32) })]
+        // Frame 1: A (key 11) at the origin and B (key 22) at 16 px, same
+        // skinned model, bind pose, fixed camera.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_instance_keyed(model, math.Mat4.IDENTITY, white, ident.view_of(), 11u64)
+        assert sang.render.gpu_submit_instance_keyed(model, taa_at_x(16.0f32), white, ident.view_of(), 22u64)
+        let cap1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap1 is .Some
+        // Frame 2: same order; A's joint moves +8 px in y (posed palette), B
+        // stays in bind pose. A keeps its own previous palette through its key
+        // and writes exactly +8/64 in y; B writes zero.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_instance_keyed(model, math.Mat4.IDENTITY, white, posed.view_of(), 11u64)
+        assert sang.render.gpu_submit_instance_keyed(model, taa_at_x(16.0f32), white, ident.view_of(), 22u64)
+        let cap2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap2 is .Some
+        let m2 = taa_read_motion()
+        assert m2 is .Some
+        let .Some(mv2) = m2 else { return }
+        let a2 = taa_at(mv2.view_of(), 16u64, 21u64)
+        assert a2[0u64] == 0.0f32
+        assert a2[1u64] == 0.125f32
+        let b2 = taa_at(mv2.view_of(), 32u64, 13u64)
+        assert b2[0u64] == 0.0f32
+        assert b2[1u64] == 0.0f32
+        // Frame 3: submitted in reverse order (B then A), same palettes. The
+        // key no longer matches at either index — the palette bases have
+        // swapped too — so both get the camera vector only: zero here, never
+        // the other instance's previous palette.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_instance_keyed(model, taa_at_x(16.0f32), white, ident.view_of(), 22u64)
+        assert sang.render.gpu_submit_instance_keyed(model, math.Mat4.IDENTITY, white, posed.view_of(), 11u64)
+        let cap3 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        assert cap3 is .Some
+        let m3 = taa_read_motion()
+        assert m3 is .Some
+        let .Some(mv3) = m3 else { return }
+        let a3 = taa_at(mv3.view_of(), 16u64, 21u64)
+        assert a3[0u64] == 0.0f32
+        assert a3[1u64] == 0.0f32
+        let b3 = taa_at(mv3.view_of(), 32u64, 13u64)
+        assert b3[0u64] == 0.0f32
+        assert b3[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_hdr_set_enabled(false)
         sang.render.gpu_reset()
     }
 }
