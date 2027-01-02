@@ -42,11 +42,16 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   sentinel SCENE_LOD_FRESH = immediate choice on camera cut), chooses with
   scene_lod_choose, applies the draw-nothing skip rule with scene_lod_skip_ok (flags struct SceneLodSkipFlags)
   (skip only when no shadow is cast, no emissive material and no attached
-  light) and the coarsest-drawn fallback with scene_lod_level_model.
+  light) and the coarsest-drawn fallback with scene_lod_level_model. A projected
+  size that is not strictly positive (empty or invalid bounds, degenerate
+  camera, NaN) keeps the most detailed level, so an instance is never coarsened
+  or removed on a bad bound.
   gpu_model_casts_shadow snapshots the no-shadow flag for the skip rule, and
-  SyncLoad carries bounds_rest and has_emissive for the projected height and
-  the emissive test. Option off by default: without the lod submission path
-  the image is byte-identical. Refs #3 point 18.
+  SyncLoad carries bounds_rest, bounds_joints and has_emissive: the projected
+  height and the skip-rule box come from gpu_model_posed_bounds, the union of
+  the rest box and the joint boxes posed by the palette, so a fully articulated
+  model (empty rest box) still gets a finite height. Option off by default:
+  without the lod submission path the image is byte-identical. Refs #3 point 18.
 - V1.I additions: `glb_gpu.blood` (`glb_upload_material_textures` GPU upload
   adapter over `GpuHost`), `glb_render.blood` (GLB triangle submission,
   software rasterizer `rasterize_triangles_rgb`, `render_rigged_scene_png`,

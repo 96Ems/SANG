@@ -139,8 +139,10 @@ Functions:
   { alias, path, lod }` with `SceneLodLevel { below_px, path }` (one declared
   screen-size LOD level; empty path = draw-nothing level), and
   `SceneLoadedModels { aliases, paths, model_ids, tex_ids, fingerprint,
-  heights, bounds_lo, bounds_hi, emissive, casts_shadow, lod_below, lod_ids }`.
-  `SceneStaticPrepared` lives in `sang.scene.render` (below): it owns its plan.
+  heights, bounds_lo, bounds_hi, emissive, casts_shadow, lod_below, lod_ids }`;
+  heights and bounds are the union of the rest and joint boxes of each model
+  (`sang.render.gpu_model_posed_bounds`), so a fully articulated model gets a
+  finite height. `SceneStaticPrepared` lives in `sang.scene.render` (below): it owns its plan.
 - `scene_plan(scene)` — resolve groups, prefab instances (with named
   overrides) and `row` rules into world-space plans.
 - `scene_resolve_path(base_dir, rel)` and `scene_models_files(scene,

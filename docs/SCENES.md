@@ -352,9 +352,11 @@ sang.scene.check validates the lod property shape (lod_schema), the threshold or
 compatibility with the base model (lod_skeleton). The per-instance choice,
 the caller-owned hysteresis state and the draw-nothing skip rule (no shadow
 cast, no emissive material, no attached light, else the coarsest drawn level
-is kept) live in sang.scene.render (scene_submit_static_lod); the option is
-off unless the caller uses the lod submission path, which stays byte-identical
-when no level triggers. See docs/api/render.md.
+is kept) live in sang.scene.render (scene_submit_static_lod); an instance whose
+projected size cannot be computed (empty or invalid model bounds) keeps its
+most detailed level and is never removed; the option is off unless the caller
+uses the lod submission path, which stays byte-identical when no level
+triggers. See docs/api/render.md.
 
 ## Rules, levels and reversible repairs
 

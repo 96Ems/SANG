@@ -148,7 +148,7 @@ Scene and cinematic code lives under `sang/scene/` in pure packages:
   blocks declare levels with the lod property, empty path = draw-nothing),
   registry-backed `scene_models_request`/
   `scene_models_gpu_id`, shared scene/cinematic render path and the
-  `@export("sang_gpu_frame")` hook; 7 pure tests.
+  `@export("sang_gpu_frame")` hook; 9 pure tests.
 
 Consumers add the matching `sang.scene*` package dependencies. The
 transitional `sang` monolith was removed in V1.I: `sang_cli`, `sang_mcp`,
