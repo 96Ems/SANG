@@ -363,3 +363,42 @@ comes from several executions per side, alternated A B A B, through
 `scripts/bench_compare.py`; one execution never gives a verdict. The report separates
 simulated, rendered and presented frames, names its CPU phases, and sets
 `null` for anything not measured. It has no day phase: the scene is night only.
+
+## Measured upper bounds and refusals (point 18, dense static scene)
+
+Measured on the reference machine (GTX 960, i5-6600K, driver 580.196.11) at
+1920x1080 with `examples/static_dense --bench --scene <file>` on a generated
+5018-instance scene (24 building occluders, about 1000 props, 4000 tiny cans,
+fixed orthographic camera). Method: 6 alternated A B B A pairs per comparison,
+median of the per-run hot-pass p50, machine load logged before and after each
+series; a series is rejected when the A-against-A spread exceeds the gap to
+prove. Counts (draws, triangles) are load-independent and were relied on first.
+
+Upper bounds (instance removal, so above what a real technique can save):
+
+| Technique | Bound on GPU frame p50 | Bound on CPU frame p50 |
+|---|---|---|
+| LOD, small props removed (cans, about 2 px) | 8.3 % | 18.3 % |
+| LOD, everything under 24 px removed | 22.9 % | 29.0 % |
+| LOD, all props removed | 41.2 % | 45.0 % |
+| Perfect occlusion, camera pass only (shadows kept) | 22.9 % | 26.8 % |
+
+Measured refusals (under the 5 % of frame time rule, so not implemented):
+
+- **More instancing / multi-draw indirect.** Cost per extra draw call, measured
+  by comparing 1 model entry x 256 instances against 256 model entries x 1
+  instance at identical positions (byte-identical captures): 0.0023 ms CPU and
+  0.0006 ms GPU per draw. The dense scene issues 54 draw calls, so removing all
+  draw overhead would save at most about 0.12 ms CPU (about 1.3 % of the
+  9.4 ms CPU frame p50) and 0.03 ms GPU (about 0.4 %). The existing
+  one-draw-per-model instancing already captures the gain.
+- **HLOD.** Its own gain is fewer draw calls for distant groups; at the
+  measured per-draw cost that stays under 5 % of frame time. Its geometry
+  saving is already counted in the LOD bound above.
+
+The LOD bound justifies the selection core in `sang.render` (lod.blood);
+the per-instance submission integration is planned. The occlusion bound was
+measured with an offline CPU z-buffer over projected bounding boxes, which
+over-estimates the gain (occluder boxes are larger than the real geometry);
+a delivered occlusion culler must prove that zero visible object is removed.
+
