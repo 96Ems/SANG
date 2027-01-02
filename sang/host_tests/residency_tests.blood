@@ -572,3 +572,81 @@ test "residency wiring: cancellation during a load drops the late result without
         std.sync.Channel.release(move res)
     }
 }
+test "residency wiring: a failing managed entry retries with growing tick backoff, then fails definitively and restarts on release" {
+    let cfg_box = std.hot.box_new<sang.test_support.gpu_fault.GpuFaultCfg>(sang.test_support.gpu_fault.GpuFaultCfg {})
+    defer std.hot.box_drop<sang.test_support.gpu_fault.GpuFaultCfg>(cfg_box)
+    provide { sang.platform.gpu.GpuHostLive, sang.test_support.gpu_fault.GpuHost.Refuse(cfg_box), std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+        let id = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, 100u64, 100u64, 100u64)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let counts: Vec<u64> = []
+        let t = 0u64
+        while t < 14u64 {
+            sang.test_support.gpu_fault.fault_arm(cfg_box, sang.test_support.gpu_fault.FAULT_ARRAY, 1u64)
+            let _ = sang.core.resources.resource_poll_resident(mut reg, mut core, req, res, 1048576u64)
+            let n = 0u64
+            while n < 64u64 {
+                let got = req.try_recv()
+                match move got {
+                    .Ok(rq) => {
+                        let result = sang.render.resource_load_one(rq)
+                        sang.core.resources.resource_test_inject(mut reg, move result)
+                        n += 1u64
+                    },
+                    .Err(_) => { break },
+                }
+            }
+            counts.push(n)
+            t += 1u64
+        }
+        assert sang.core.resources.RESIDENCY_MAX_ATTEMPTS == 3u64
+        assert counts.len() == 14u64
+        assert counts[0u64] == 1u64
+        assert counts[1u64] == 0u64
+        assert counts[2u64] == 1u64
+        assert counts[3u64] == 0u64
+        assert counts[4u64] == 0u64
+        assert counts[5u64] == 1u64
+        let z = 6u64
+        while z < 14u64 {
+            assert counts[z] == 0u64
+            z += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ERROR
+        assert sang.core.resources.resource_failed_final(reg, id)
+        let e = sang.core.resources.resource_error(reg, id)
+        assert e.0 == sang.render.RES_ERR_GPU
+        assert e.1.contains("goblin.glb")
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        assert core.items[0u64].failed
+        assert sang.render.gpu_live_counts().arrays == base.arrays
+        sang.test_support.gpu_fault.fault_arm(cfg_box, 0u64, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id)
+        assert !sang.core.resources.resource_failed_final(reg, id)
+        let g = 0u64
+        while g < 1000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE { break }
+            g += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id) == sang.render.RES_ACTIVE
+        assert sang.core.resources.resource_model_id(reg, id) != 0u64
+        assert core.ram_used > 0u64
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.arrays == base.arrays
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}

@@ -24,6 +24,10 @@ namespace sang.core.resources
 // - Pinned items (still in use) are never cancelled nor evicted. When the
 //   strict minimum (pinned + current zone) exceeds a budget, the plan refuses
 //   with a typed reason instead of freeing what is in use.
+// - A failed load is retried a bounded number of times (RESIDENCY_MAX_ATTEMPTS)
+//   with a growing wait in ticks (never the clock); after that the item is
+//   failed definitively and the plan never requests it again until
+//   residency_forget resets it (resource_release on the registry side).
 // - Budgets are software byte counters (WebGPU exposes no memory budget);
 //   resident + in-flight bytes count against them.
 // ============================================================================
@@ -44,8 +48,11 @@ pub enum ResItemState {
     Resident,
 }
 
+/// Maximum load emissions for one managed item before the failure becomes
+/// definitive (retries included).
+pub const RESIDENCY_MAX_ATTEMPTS: u64 = 3u64
+
 /// One managed asset: sizes in bytes, zone, state.
-@derive(Copy)
 pub struct ResidencyItem {
     pub id: u64
     pub zone: u64
@@ -60,6 +67,13 @@ pub struct ResidencyItem {
     pub warm_until: u64
     /// GreedyDual-Size value, fixed point (see rl_h).
     pub h: u64
+    /// Failed load attempts so far (drives the retry backoff).
+    pub failures: u64
+    /// Tick from which the item may be planned again (growing backoff).
+    pub retry_at: u64
+    /// Definitive failure: the plan never requests the item again until
+    /// residency_forget resets it (resource_release on the registry side).
+    pub failed: bool
 }
 
 /// Priority of one zone (higher wins).
@@ -160,6 +174,9 @@ pub fn residency_declare(mut r: Residency, id: u64, zone: u64, ram: u64, vram: u
         pinned: false,
         warm_until: 0u64,
         h: h,
+        failures: 0u64,
+        retry_at: 0u64,
+        failed: false,
     })
     true
 }
@@ -272,17 +289,45 @@ pub fn residency_mark_failed(mut r: Residency, id: u64) -> bool {
     true
 }
 
-/// Drops any reservation of an item: back to Absent, counters released.
-/// False when the id is unknown or already Absent.
+/// Notes a failed load attempt: the reservation is released and the item
+/// becomes loadable again only after a growing wait in ticks (failures
+/// ticks, never the clock). At RESIDENCY_MAX_ATTEMPTS failures the item is
+/// failed definitively: the plan never requests it again until
+/// residency_forget resets it. False when the id is unknown or Resident.
+pub fn residency_mark_retry(mut r: Residency, id: u64, failures: u64) -> bool {
+    let i = rl_find(r, id)
+    if i == r.items.len() || r.items[i].state == ResItemState.Resident { return false }
+    if r.items[i].state == ResItemState.Loading {
+        let ram = r.items[i].ram
+        let vram = r.items[i].vram
+        r.items[i].state = ResItemState.Absent
+        r.ram_used -= ram
+        r.vram_used -= vram
+    }
+    r.items[i].failures = failures
+    r.items[i].retry_at = rl_add(r.tick, failures)
+    if failures >= RESIDENCY_MAX_ATTEMPTS { r.items[i].failed = true }
+    true
+}
+
+/// Drops any reservation of an item and resets its retry state (failures,
+/// backoff, definitive failure): back to Absent, counters released.
+/// False when the id is unknown or there was nothing to reset.
 pub fn residency_forget(mut r: Residency, id: u64) -> bool {
     let i = rl_find(r, id)
-    if i == r.items.len() || r.items[i].state == ResItemState.Absent { return false }
-    let ram = r.items[i].ram
-    let vram = r.items[i].vram
-    r.items[i].state = ResItemState.Absent
-    r.ram_used -= ram
-    r.vram_used -= vram
-    true
+    if i == r.items.len() { return false }
+    let had = r.items[i].state != ResItemState.Absent || r.items[i].failed || r.items[i].failures != 0u64
+    if r.items[i].state != ResItemState.Absent {
+        let ram = r.items[i].ram
+        let vram = r.items[i].vram
+        r.items[i].state = ResItemState.Absent
+        r.ram_used -= ram
+        r.vram_used -= vram
+    }
+    r.items[i].failures = 0u64
+    r.items[i].retry_at = 0u64
+    r.items[i].failed = false
+    had
 }
 
 priv fn rl_wanted(r: Residency, i: u64) -> bool {
@@ -385,7 +430,8 @@ pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
     // 3. Mandatory loads: absent items that are pinned or in the current zone.
     let k = 0u64
     while k < r.items.len() {
-        if r.items[k].state == ResItemState.Absent
+        if r.items[k].state == ResItemState.Absent && !r.items[k].failed
+            && r.tick >= r.items[k].retry_at
             && (r.items[k].pinned || (r.current_zone != 0u64 && r.items[k].zone == r.current_zone)) {
             let ram = r.items[k].ram
             let vram = r.items[k].vram
@@ -422,7 +468,8 @@ pub fn residency_plan(mut r: Residency) -> ResidencyPlan {
     //    Items already cancelled or freed by this plan are not re-requested.
     let m = 0u64
     while m < r.items.len() {
-        if r.items[m].state == ResItemState.Absent && !r.items[m].pinned
+        if r.items[m].state == ResItemState.Absent && !r.items[m].pinned && !r.items[m].failed
+            && r.tick >= r.items[m].retry_at
             && r.preload_zone != 0u64 && r.items[m].zone == r.preload_zone
             && !rl_listed(plan.cancel.view_of(), r.items[m].id)
             && !rl_listed(plan.free.view_of(), r.items[m].id)

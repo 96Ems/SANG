@@ -42,6 +42,19 @@ so the same state always gives the same plan (same input, same bits).
   an in-flight load; `residency_resize` replaces declared sizes with measured
   payload bytes and adjusts the counters.
 
+## Retries (bounded, deterministic)
+
+A failed load does not loop: `residency_mark_retry(r, id, failures)` releases
+the reservation and makes the item loadable again only after a growing wait
+in ticks (`retry_at = tick + failures`, never the clock). At
+`RESIDENCY_MAX_ATTEMPTS` (3) failures the item is failed definitively
+(`failed`): the plan never requests it again. `residency_forget` resets
+`failures`, `retry_at` and `failed`, so `resource_release` on the registry
+side restarts the lifecycle. Item fields: `failures`, `retry_at`, `failed`.
+On the registry side, `resource_failed_final(reg, id)` exposes the definitive
+failure, `resource_error` keeps the reason, and `resource_release` resets and
+restarts the lifecycle.
+
 ## Registry wiring
 
 The registry (`sang/core/resources/resources.blood`) applies the plans:
