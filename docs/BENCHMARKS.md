@@ -408,48 +408,75 @@ The screen-size LOD integration (the `lod` property on scene model blocks,
 `--lod` on `examples/static_dense`, option off by default) was measured on the
 same generated 5018-instance scene at 1920x1080 with the same method as above
 (6 alternated A B B A pairs per series, hot-pass p50 medians, load logged
-before and after). Three series, A = option off, B = option on:
+before and after; a series stands when its gap exceeds its A-arm spread).
+Every image difference below is measured byte by byte on the decoded pixels
+with `scripts/image_diff.py`, never with `magick compare -metric AE`, which
+underestimates strongly on this machine (it reported 4.2 % where the byte-exact
+diff measures 58.0 %).
 
-- c1: LOD levels declared on the 40 model blocks, shadows on.
-- c2: same scene, shadows off.
-- c3: every model block declares `[[0.01, ""]]`, so no level ever triggers;
-  this isolates the cost of the per-instance choice itself.
+Draw-nothing thresholds, one per model block (`lod = [[T, ""]]`, shadows on,
+default camera). On this scene the projected heights are fixed (orthographic
+camera, 24.5 px/m): cans about 1.7 px, ac units 18.8 px, braziers 22.0 px,
+carts 27.4 px, dumpsters 37.3 px, so 8, 12 and 16 px remove exactly the same
+set (the cans) - identical triangle counts and identical pixel diffs prove it:
 
-| Metric | c1 gap | c1 A spread | c2 gap | c2 A spread | c3 gap | c3 A spread |
-|---|---|---|---|---|---|---|
-| draws | +0.0 % | 0.0 % | -29.6 % | 0.0 % | +0.0 % | 0.0 % |
-| triangles | -74.2 % | 0.0 % | -81.6 % | 0.0 % | +0.0 % | 0.0 % |
-| CPU frame p50 | -40.2 % | 6.5 % | -41.7 % | 8.6 % | +0.8 % | 7.2 % |
-| GPU frame p50 | -40.7 % | 0.4 % | -39.3 % | 4.3 % | -0.0 % | 0.5 % |
-| CPU decor submission p50 | -28.5 % | 13.2 % | -57.7 % | 16.3 % | +11.9 % | 13.9 % |
+| Threshold | GPU frame p50 gap | CPU frame p50 gap | triangles | pixels changed |
+|---|---|---|---|---|
+| 8 px | -6.2 % (A-spread 12.0 %) | -9.9 % (spread 22.5 %) | -25.3 % | 1.12 % (23151 px) |
+| 12 px | -6.3 % (spread 11.9 %) | -9.3 % (spread 34.9 %) | -25.3 % | 1.12 % (23151 px) |
+| 16 px | -6.1 % (spread 3.4 %) | -10.8 % (spread 6.4 %) | -25.3 % | 1.12 % (23151 px) |
+| 24 px (next size band also crosses) | -14.2 % (spread 0.5 %) | -16.6 % (spread 4.0 %) | -47.2 % | 8.19 % (169883 px) |
 
-gap = B median vs A median; A spread = max-min of the A arm over its 6 runs
-(the noise floor). A series stands when its gap exceeds its A spread.
+The 8-16 px band is the invisible-threshold case: the removed cans are about
+2 px tall and 1.12 % of the pixels change (their own footprints and shadows).
+The 16 px series is the clean one (gap above spread); the 8 and 12 px series
+agree within their noise. At 24 px the removal grows and becomes visible
+(8.19 % of the pixels). Choose each threshold where the visual difference
+stays under a few pixels (see `docs/SCENES.md`); `sang.scene.check` warns
+(`lod_bounds_differ`) when a level box differs from the base by more than 10 %
+on an axis.
 
-- Real gain in the dense scene: about -40 % on GPU and CPU frame p50, with
-  triangles down 74-82 %; every c1/c2 gap exceeds its A spread. With shadows
-  off, 16 model batches empty out completely (54 -> 38 draws). With shadows
-  on the draw count is unchanged: the skip rule never removes a shadow caster
-  inside the shadow volume, an emissive instance, or a light-attached one
-  (`scene_lod_skip_ok`), so those batches stay submitted; the triangle saving
-  comes from the instances outside the shadow volume.
-- Cost of the choice itself (c3, 5018 instances, byte-identical image): the
-  GPU frame median is identical to four decimals (7.5559 ms in both arms) and
-  the CPU gaps (+0.8 % frame, +11.9 % decor) stay inside the A spread
-  (7.2 %, 13.9 %). The per-instance choice for 5000 instances is therefore
-  below this machine's noise floor, under about 0.1 ms per frame.
-- Image identity: with the option off, the capture of the scene that declares
-  LOD levels is byte-identical (SHA-256) to the same scene without the
-  declarations and to the pre-integration reference capture; with the option
-  on and no level triggering (c3), the capture is byte-identical too.
-- Captures at the thresholds were opened and inspected. Default camera: 4.2 %
-  of pixels change (87069 px); buildings flatten to their declared
-  substitutes, small props reduce to their low models or disappear, and the
-  layout, lit windows and shadows stay coherent. Zoomed out (half_height
-  44 m): 1.0 % of pixels change (21144 px), same coherent simplification.
-  Zoomed in (half_height 11 m): 38 px change (0.002 %), full detail preserved
-  where no threshold is crossed.
+Bound with visible replacement, named as such: declaring substitute models on
+the 40 model blocks (towers become shops below 400 px and draw nothing below
+80 px, and so on) measures:
 
+| Config | GPU frame p50 gap | CPU frame p50 gap | triangles | draws | pixels changed |
+|---|---|---|---|---|---|
+| substitutes, shadows on | -40.8 % (spread 4.1 %) | -39.7 % (spread 9.1 %) | -74.2 % | 0 % | 58.02 % (1203060 px) |
+| substitutes, shadows off | -39.2 % (spread 0.2 %) | -38.8 % (spread 1.1 %) | -81.6 % | -29.6 % | 58.09 % (1204607 px) |
+
+These -40 % figures are an upper bound with visible replacement, not an
+invisible optimization: 58 % of the pixels change (captures inspected: towers
+become low shops, most props disappear, the layout and the lit windows stay
+coherent). With shadows off, 16 model batches empty out (54 -> 38 draws); with
+shadows on the draw count is unchanged because the skip rule keeps shadow
+casters inside the shadow volume, emissive instances and light-attached ones
+(`scene_lod_skip_ok`).
+
+Cost of the choice itself (every model block declares `[[0.01, ""]]`, so no
+level ever triggers; two series): the capture is byte-identical (0 differing
+pixels), triangles and draws are unchanged, and the GPU frame p50 is identical
+(-0.0 % and -0.04 %, spreads 0.5 % and 4.0 %). The CPU decor submission rises
+by about +0.13 ms per frame for 5018 instances (+57.7 % and +60.3 % on a
+0.22 ms base, about 1.4 % of the 9.1 ms CPU frame p50; the frame-level CPU gap,
++1.4 % and +2.7 %, stays inside the A-spreads). That is the per-instance choice
+plus the hysteresis-state sync: under the 5 % rule, but the main CPU cost of
+the option, and it grew when the state became tied to the instance identity.
+
+Pixel changes of the substitute scene by camera (byte-exact): default
+(half_height 22 m) 58.02 %; zoomed out (half_height 44 m) 14.90 % (308880 px);
+zoomed in (half_height 11 m) 0.0755 % (1566 px) - zooming in keeps full detail
+where no threshold is crossed. The figures previously written here (4.2 %,
+1.0 %, 0.002 %) came from `magick compare -metric AE` and were
+underestimates; the byte-exact numbers above replace them. With the option off,
+the capture of a scene that declares levels is byte-identical to the same
+scene without the declarations (0 differing pixels, re-verified on this branch).
+
+Not measured: the gain with real simplified models (fewer triangles per level
+at the same silhouette). The substitutes used here are other full-detail models
+of the scene, so their triangle saving overstates what a real simplified level
+would save; only the draw-nothing rows above measure a real removal. No
+simplified GLB was generated for this measurement.
 
 ## Street 90 s phase run (point 18)
 
