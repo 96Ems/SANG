@@ -34,6 +34,7 @@ pub struct ResourceRequest {
 /// One decoded embedded texture, ready to send. ${slot} is the model texture
 /// slot the worker assigned; slot_textures[slot] holds gltf_texture + 1 as a
 /// placeholder until the main thread replaces it with the GPU id.
+/// gltf_texture is the original glTF index or a synthetic MASK-variant index.
 pub struct PendingTexture {
     pub gltf_texture: u64
     pub slot: u64
@@ -46,6 +47,9 @@ pub struct PendingTexture {
     /// Role of the texture (GPU_TEX_KIND_COLOR / NORMAL / DATA): selects the
     /// mip chain and the format (sRGB color, renormalized normal, linear data).
     pub kind: u64 = 0
+    /// Original chain when GPU_TEX_ALPHA_ORIGINAL, otherwise the exact 24-bit
+    /// MASK cutoff used to register an independent coverage-preserving copy.
+    pub alpha_cutoff_bits: u32 = GPU_TEX_ALPHA_ORIGINAL
 }
 
 pub struct ResourceResult {
@@ -66,19 +70,78 @@ fn res_err(id: u64, err: u64, message: str) -> ResourceResult {
     }
 }
 
-/// Assigns the model texture slots on the worker side (pure). Same policy as
-/// the synchronous path (gpu_model_bind_textures): the placeholder id of glTF
-/// texture g is g + 1 (the main thread replaces it with the GPU id), so both
-/// paths produce identical GPU tables, and a ninth distinct texture is refused
-/// explicitly (TooManyModelTextures) instead of being silently dropped.
-pub fn res_assign_slots(move data: GpuModelData) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+/// Largest bind key across base color and every extra map; zero when no map
+/// is referenced. Synthetic MASK variants extend this same index space.
+priv fn res_texture_count(data: GpuModelData) -> u64 {
     let n = 0u64
     for keys in [data.mat_gltf_textures.view_of(), data.mat_gltf_normal_textures.view_of(), data.mat_gltf_metallic_roughness_textures.view_of(), data.mat_gltf_occlusion_textures.view_of(), data.mat_gltf_emissive_textures.view_of()] {
         for k in keys { if k > n { n = k } }
     }
+    n
+}
+
+/// Assigns the model texture slots on the worker side (pure). Same policy as
+/// the synchronous path (gpu_model_bind_textures): the placeholder id of bind
+/// index g is g + 1 (the main thread replaces it with the GPU id), so both
+/// paths produce identical GPU tables. MASK variants use synthetic indices;
+/// a ninth distinct texture is refused explicitly (TooManyModelTextures)
+/// instead of being silently dropped.
+pub fn res_assign_slots(move data: GpuModelData) -> GpuModelData fails { sang.assets.gltf.GlbError } {
+    let n = res_texture_count(data)
     let ids: Vec<u64> = Vec.with_capacity<u64>(n)
     for g in 0..n { ids.push(g + 1u64) }
     gpu_model_bind_textures(move data, ids.view_of())?
+}
+
+priv fn res_key_used(data: GpuModelData, key: u64) -> bool {
+    for keys in [data.mat_gltf_textures.view_of(), data.mat_gltf_normal_textures.view_of(), data.mat_gltf_metallic_roughness_textures.view_of(), data.mat_gltf_occlusion_textures.view_of(), data.mat_gltf_emissive_textures.view_of()] {
+        for k in keys { if k == key { return true } }
+    }
+    false
+}
+
+/// Adds one pending chain per (source, cutoff), remaps MASK base-color keys,
+/// and drops an original chain only when no remaining map references it.
+priv fn res_alpha_variants(move data: GpuModelData, move textures: Vec<PendingTexture>) -> (GpuModelData, Vec<PendingTexture>) fails { sang.assets.gltf.GlbError } {
+    let texture_count = res_texture_count(data)
+    let (planned, variants) = gpu_alpha_variant_plan(move data, texture_count)?
+    if variants.len() == 0u64 { return (planned, textures) }
+    for variant in variants {
+        let source = for i in 0..textures.len() {
+            if textures[i].gltf_texture == variant.source && textures[i].alpha_cutoff_bits == GPU_TEX_ALPHA_ORIGINAL { break i }
+        } else {
+            textures.len()
+        }
+        if source == textures.len() { fail .IndexOutOfRange { index: variant.source, len: texture_count } }
+        let pending = PendingTexture {
+            gltf_texture: variant.bind,
+            slot: 0u64,
+            width: textures[source].width,
+            height: textures[source].height,
+            format: textures[source].format,
+            levels: textures[source].levels,
+            chain: textures[source].chain.clone(),
+            sampler: textures[source].sampler,
+            kind: textures[source].kind,
+            alpha_cutoff_bits: variant.cutoff_bits,
+        }
+        textures.push(pending)
+    }
+    let keep: Vec<bool> = Vec.with_capacity<bool>(textures.len())
+    for i in 0..textures.len() {
+        if textures[i].alpha_cutoff_bits != GPU_TEX_ALPHA_ORIGINAL {
+            keep.push(true)
+        } else {
+            keep.push(res_key_used(planned, textures[i].gltf_texture + 1u64))
+        }
+    }
+    let kept: Vec<PendingTexture> = Vec.with_capacity<PendingTexture>(textures.len())
+    let i = 0u64
+    for texture in move textures {
+        if keep[i] { kept.push(texture) }
+        i += 1u64
+    }
+    (planned, kept)
 }
 
 /// A staging failure of one texture: the RES_ERR_* code and its message.
@@ -225,23 +288,26 @@ pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std
             err => return res_err(request.id, RES_ERR_GLB, "build static: ${sang.assets.gltf.glb_error_message(err)}")
         }
         let b = gpu_model_compute_bounds(built.vertices.view_of(), 0u64)
-        let model = try { res_assign_slots(move built)? } catch {
+        let (built_alpha, textures_alpha) = try { res_alpha_variants(move built, move textures)? } catch {
+            err => return res_err(request.id, RES_ERR_GLB, "alpha variants: ${sang.assets.gltf.glb_error_message(err)}")
+        }
+        let model = try { res_assign_slots(move built_alpha)? } catch {
             err => return res_err(request.id, RES_ERR_GLB, "slots: ${sang.assets.gltf.glb_error_message(err)}")
         }
         let i = 0u64
-        while i < textures.len() {
-            let key = textures[i].gltf_texture + 1u64
+        while i < textures_alpha.len() {
+            let key = textures_alpha[i].gltf_texture + 1u64
             let slot = 0u64
             let s = 0u64
             while s < model.slot_textures.len() {
                 if model.slot_textures[s] == key { slot = s }
                 s += 1u64
             }
-            textures[i].slot = slot
+            textures_alpha[i].slot = slot
             i += 1u64
         }
         return ResourceResult {
-            id: request.id, model: .Some(model), palette: [], textures: textures,
+            id: request.id, model: .Some(model), palette: [], textures: textures_alpha,
             bounds_rest: b.0, bounds_joints: [], err: RES_ERR_NONE, message: "",
         }
     }
@@ -255,26 +321,29 @@ pub fn resource_load_one(request: ResourceRequest) -> ResourceResult needs { std
     let bp = try { sang.assets.gltf.glb_rigged_scene_bind_pose(rigged)? } catch {
         err => return res_err(request.id, RES_ERR_GLB, "bind pose: ${sang.assets.gltf.glb_error_message(err)}")
     }
-    let model = try { res_assign_slots(move built)? } catch {
+    let (built_alpha, textures_alpha) = try { res_alpha_variants(move built, move textures)? } catch {
+        err => return res_err(request.id, RES_ERR_GLB, "alpha variants: ${sang.assets.gltf.glb_error_message(err)}")
+    }
+    let model = try { res_assign_slots(move built_alpha)? } catch {
         err => return res_err(request.id, RES_ERR_GLB, "slots: ${sang.assets.gltf.glb_error_message(err)}")
     }
     let palette: Vec<math.Mat4> = bp.joint_palette
     let bounds_rest = b.0
     let bounds_joints = b.1
     let i = 0u64
-    while i < textures.len() {
-        let key = textures[i].gltf_texture + 1u64
+    while i < textures_alpha.len() {
+        let key = textures_alpha[i].gltf_texture + 1u64
         let slot = 0u64
         let s = 0u64
         while s < model.slot_textures.len() {
             if model.slot_textures[s] == key { slot = s }
             s += 1u64
         }
-        textures[i].slot = slot
+        textures_alpha[i].slot = slot
         i += 1u64
     }
     ResourceResult {
-        id: request.id, model: .Some(model), palette: palette, textures: textures,
+        id: request.id, model: .Some(model), palette: palette, textures: textures_alpha,
         bounds_rest: bounds_rest, bounds_joints: bounds_joints, err: RES_ERR_NONE, message: "",
     }
 }
@@ -329,6 +398,7 @@ pub fn resource_load_sync(path: str, id: u64) -> SyncLoad needs { std.sys.Fs, sa
             levels: result.textures[t2].levels, format: result.textures[t2].format,
             sampler: result.textures[t2].sampler, a_pixels: a,
             normal: if result.textures[t2].kind == 0u64 { 0u32 } else { 1u32 },
+            alpha_cutoff_bits: result.textures[t2].alpha_cutoff_bits,
         })
         if tid == 0u64 {
             let msg = "texture register refused (GPU error ${gpu_last_error()})"

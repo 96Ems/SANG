@@ -192,9 +192,9 @@ normal-maps.md (PBR section).
   `ExternalImageUri` 44 (external uri — never a silent load),
   `UnsupportedImageMime` 45, `MissingImageBufferView` 46,
   `UnsupportedTexcoordSet` 47 (texCoord != 0), `BadSamplerFilter` 48,
-  `TooManyModelTextures` 49, `UnsupportedAlphaMode` 50 (alphaMode
-  MASK/BLEND on the textured path — explicit refusal, the shader forces
-  alpha = 1); `IndexOutOfRange` 12 / `AccessorOutOfBounds` 20 for bounds.
+  `TooManyModelTextures` 49, `UnsupportedAlphaMode` 50 (alphaMode BLEND or
+  unknown — typed refusal; MASK is accepted with `alphaCutoff`);
+  `IndexOutOfRange` 12 / `AccessorOutOfBounds` 20 for bounds.
 - GPU: `SANG_GPU_ERR_TEX` 13 (decode/format), `TEX_SLOTS` 14 (invalid slot
   / unknown id), `TEX_STATE` 15 (pipeline state).
 - Decoding (`gpu_tex_*`): OK 0, ARG 1, FORMAT 2, PNG 3, JPEG 4, CAP 5,
@@ -265,11 +265,17 @@ normal-maps.md (PBR section).
   (255,188,0)). A/B: without `--textures` the texture probes FAIL (rc 6,
   factor-only (255,255,255)) and slot NONE renders the SAME orange in both
   runs (fallback bit-identical to the untextured path).
-- **alphaMode**: MASK/BLEND explicitly refused (`UnsupportedAlphaMode` 50)
-  at resolution on the textured path (the shader forces alpha = 1); the
-  factor-only path (without baseColorTexture) is unchanged; versioned
-  OPAQUE assets pass. Tests + end-to-end proof (MASK fixture -> exit 1 +
-  explicit message).
+- **alphaMode**: `GlbAlphaMode` parses OPAQUE/MASK and refuses BLEND or
+  unknown modes (`UnsupportedAlphaMode` 50). MASK carries `alphaCutoff`
+  (glTF default 0.5, validated in [0,1]) into `GPU_MAT_ALPHA_MASK` and the
+  upper 24 bits of the material flags; `gpu_mat_alpha_cutoff` is the CPU
+  mirror (0, 0.5 and 1 exact, precision ~6e-8). The cutoff is read only for
+  MASK; OPAQUE ignores it as before. The R2 forward/deferred geometry passes
+  reuse their single RGBA base-colour sample for alpha, and the lazy alpha
+  shadow pipeline discards below cutoff.
+  doubleSided keeps the back-face normal flip. OPAQUE materials keep their
+  original writes bit for bit. GPU proof: front/back cutout quad, opaque
+  control and shadow-map comparison in `gpu_alpha_mask_tests.blood`.
 - **Leak on partial textured G-buffer pipeline failure**:
   `sang_gpu_ensure_gbuf_tex_pipelines` assigned `r1_gbuf_tex_pipeline` /
   `r2_gbuf_tex_pipeline` directly; if R1 succeeded and R2 failed, the R1
@@ -310,13 +316,20 @@ normal-maps.md (PBR section).
   substitutes when a baseColorTexture exists — pixels therefore differ
   slightly from the "always-OFF historical" run (proven and explained by
   measurements). This is documented behavior, not a silent fallback.
-- Alpha/transparency (explicit distinction): **with** baseColorTexture,
-  alphaMode MASK/BLEND are explicitly refused (error 50) because the
-  shader forces alpha = 1; **without** baseColorTexture (factor-only path),
-  MASK/BLEND remain the unchanged HISTORICAL behavior: the material is
-  rendered with its factors, alpha is ignored (no refusal, no blending) —
-  this is the pre-textures behavior, distinct from the refusal above. Only
-  OPAQUE (explicit or glTF default) is accepted on the textured path.
+- Alpha/transparency: MASK is implemented with the baseColor factor alpha
+  times the baseColorTexture alpha (or factor alpha alone without a map),
+  in the R2 forward/deferred geometry passes and in the shadow pass.
+  BLEND and unknown modes remain typed refusals (error 50). The cutoff is
+  packed in the upper 24 bits of `GpuModelMaterial.flags`, so the public
+  `@repr(C)` material layout is unchanged. OPAQUE materials do not take the
+  discard branch and keep their previous output bit for bit. MASK base-colour
+  textures receive independent coverage-preserving mip variants per exact
+  cutoff at staged registration. Level 0, RGB bytes, OPAQUE users and non-MASK
+  textures keep their original bytes; synchronous and progressive loaders
+  produce the same chains and logical slots. A level keeps the base survivor
+  fraction rounded half-up to a whole texel, so a fraction that a small level
+  cannot represent is an explicit boundary, not a silent global filter change.
+  The measured coverage and distant-foliage proofs are in `normal-maps.md`.
 
 ### Viewer and proofs
 
@@ -350,8 +363,10 @@ and uploads remain intact — proven by the neutral path producing the
 reference byte-for-byte, and by `scripts/verify` (all references
 unchanged). When at least one option is active, the HDR deferred pre-pass
 uses a **separate extended lighting pipeline** (concatenated WGSL module
-`SHADOW + ENV + LIGHTING_EXT`) and, for detail/wetness, a **separate
-geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
+`SHADOW + ENV + LIGHTING_EXT`) and, for detail/wetness on merged geometry,
+a **separate geometry pipeline** (`fs_gbuffer_detail`). Uploaded opaque R2
+models keep their original G-buffer write unless `MODEL_WET` is explicitly
+enabled; their fragment else branch is the original write, bit for bit.
 
 1. **Analytical environment (procedural IBL, no cubemap)**: sky / horizon /
    ground (3 linear colors + intensity) + **optional neon band** (color,
@@ -366,15 +381,27 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
    `gpu_env_set_view_directional(true)` + `gpu_env_set_view_dir(dir_toward_
    observer)` use a **constant** direction (orthographic camera) chosen by
    the caller — never deduced from the matrix.
-3. **World-space procedural detail (static geometry only)**: **triplanar**
+3. **World-space procedural detail (merged static geometry by default)**: **triplanar**
    value noise (1 octave, dominant-plane branches) at fine frequency
    (scale x2.4) modulating albedo (`0.82 + 0.36*noise`, reduced contrast)
    and roughness (x0.25): near-subliminal grain/wear, never stains (no
-   normal perturbation; puddles smooth the normal toward +Y). Global
+   normal perturbation; puddles smooth the normal toward +Y only on
+   near-flat ground, gated by `smoothstep(0.94, 0.999, n.y)` — exactly 1.0
+   for n.y >= 0.999 so flat ground stays bit-identical; on a slope the
+   water follows the slope and only the roughness drop applies). Global
    parameters: albedo strength, roughness strength, normal strength (kept
    for API compatibility), scale. **Wetness 0..1**: soft irregular pools
    on up-facing faces (rotated low-frequency value noise, threshold
    `mix(0.78,0.30,w)`, wide transition 0.42, strength `mix(0.55,1,w)`).
+   Uploaded textured R2 models read their glTF metallicRoughness map in
+   `fs_gbuffer_tex` (row 1 of `mat_normals`: G = roughness multiplier,
+   B = metallic multiplier; slot NONE samples white, so unmapped materials
+   stay bit-identical in IEEE). The merged textured path has no extra-map
+   rows (`need_material_textures` binds the shared NONE table), so it keeps
+   the material factors instead of claiming an MR read that cannot happen.
+   On every wet path, albedo darkening is scaled by `puddle * (1 - metallic)`:
+   porous materials darken, metal is spared. Uploaded opaque models receive
+   this detail only when `gpu_env_set_model_wet_enabled(true)` is also set.
    When a ground map is bound, the map's water level replaces the noise and
    the threshold is `mix(0.86,0.50,w)`: a wide damp rim (`edge-0.52` to
    `edge+0.18`) leads into the pool (`edge-0.10` to `edge+0.42`). The rim
@@ -397,13 +424,15 @@ geometry pipeline** (`fs_gbuffer_detail`) — never the R2 skinned meshes.
 
 `GpuEnv` uniform `@repr(C)` 752 bytes (47 vec4, align 16), whose size is
 checked by a test; flag bits
-`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64`.
+`ENV=1, DETAIL=2, WET=4, FOG=8, VIEWDIR=16, SSAO=32 (internal), NEON=64, IBL=512, MODEL_WET=1024`.
 Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 
 | Item | Signature |
 |---|---|
-| `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, wetness, intensity, detail_scale, fog_density |
+| `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, ibl_enabled, model_wet_enabled, wetness, intensity, detail_scale, fog_density |
 | `gpu_env_set_enabled` / `set_neon_enabled` / `set_detail_enabled` / `set_wet_enabled` / `set_fog_enabled` / `set_view_directional` | `(on: bool) needs { GpuHost }` |
+| `gpu_env_set_ibl_enabled` | `(on: bool) needs { GpuHost }` — analytical split-sum environment reflections (sky radiance blurred by roughness x Karis `EnvBRDFApprox`) added on the default ambient path; off by default (branch not taken, bit-identical), independent of `gpu_env_set_enabled` whose path already includes the term. Energy conservation: the diffuse ambient is scaled by `(1 - Fresnel Schlick)` when IBL is on (same kd as the full env path), AO multiplies both terms, and the sky colors should stay near the scene ambient level (a brighter sky legitimately brightens grazing reflections) |
+| `gpu_env_set_model_wet_enabled` | `(on: bool) needs { GpuHost }` — opt-in world-space detail/wetness on uploaded opaque R2 models in the deferred G-buffer; off by default, WET alone leaves existing model rendering unchanged, and the fragment else branch is the original write bit for bit. The branch also requires DETAIL or WET; MODEL_WET alone does not switch the lighting pass |
 | `gpu_env_set_colors` | `(sky, horizon, ground: math.Vec3, intensity: f32)` — linear colors, negative/NaN ignored |
 | `gpu_env_set_neon` | `(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32)` — direction normalized, zero/negative/NaN ignored |
 | `gpu_env_set_view_dir` | `(dir: math.Vec3)` — direction TOWARD the observer, normalized with guard |
@@ -416,7 +445,9 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 | `gpu_env_set_fog_ortho` | `(on: bool)` — horizontal focus distance vs eye mode (explicit) |
 | `gpu_env_info` | `() -> GpuEnvInfo needs { GpuHost }` |
 | `gpu_env_debug_read` | `() -> Vec<u64>` — 52 raw u32 words of `SangGpuEnv` |
-| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale` — tested mirrors vs Python f64 |
+| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal`, `gpu_env_puddle_albedo_scale_metallic`, `gpu_env_ibl_furnace_total` — tested mirrors vs Python f64 |
+
+**GPU white-furnace proof**: the test `gpu_env: IBL white furnace reads linear HDR pixels` renders a white dielectric at roughness 0 and n·v = 1 under a uniform radiance-1 environment, then reads five linear `hdr_color` texels before tonemap. All 15 channels match `gpu_env_ibl_furnace_total` within 0.01 (1 % of unit radiance, allowing implementation-specific floating-point and readback rounding): expected 1.005638, measured max 1.004883, max error 0.000755. An independent `max_value <= 1.02` bound guards energy creation. Removing only `col = col * (1 - f_env)` makes the same test fail at 1.044922 > 1.02 with error 0.039284; restoring the exact shader SHA restores green. The capture was inspected.
 
 **Recommended settings (readable isometric neon night — viewer defaults)**:
 `sky=(0.05,0.09,0.22)`, `horizon=(0.26,0.12,0.36)`, `ground=(0.02,0.025,
@@ -436,11 +467,19 @@ puddles: 10289 px modified, max 41, ground luma 132.61 -> 132.03; ortho fog
 79254 px modified; extended neutral path == reference SHA. Captures opened
 and inspected: `metal_off/on`, `metal_arch_off/on`, `detail_off/on`,
 `detail_tile_off/on`, `wet_off/on` (+ `wet.png`), `fog_off/on`.
+Base-vs-branch byte identity re-verified after the point-16 wet/IBL work:
+`street --headless` captures (1280x720) built from 7ff33c7 and from the
+branch are byte-identical (cmp + SHA-256) at t=3 (3a98e949...) and at
+t=10 with rain FX active (1bbfee2f...), while t=3 and t=10 differ from
+each other. Street sets no env flag (rain is FX sprites;
+`gpu_env_set_rain` writes no flag bit), so every changed path stays
+unreached and the expected rain difference is 0 bytes — confirmed.
 
 **Honest limits**: **analytical** IBL (no cubemap or physical integration);
 heuristic specular blur (gradient/neon widening), not a real convolution;
 neon = directional band model, not a skyline; detail/wetness only on the
-G-buffer path (not skinned meshes, not forward paths); deterministic
+G-buffer path (not forward paths); uploaded opaque R2 models require the
+opt-in MODEL_WET flag (off by default), merged geometry uses DETAIL/WET; deterministic
 procedural noise (no textures); puddles only appear on `n.y > 0.15` faces;
 fog applied before tonemap (background/clear is not fogged); environment
 is not "darkened" by shadows (no ambient occlusion — see SSAO below).
@@ -1008,6 +1047,36 @@ source radius with `gpu_hdr_set_light_radius(radius)` (default 0 = historical
 path unchanged): the GGX alpha is widened in quadrature with
 `atan(radius / distance)`, removing single-pixel white burns on smooth wet
 ground. See `docs/api/gpu-hdr.md`.
+
+## Point 16 reference scene and one-pixel stability
+
+`sang/host_tests/gpu_p16_reference_tests.blood` adds two deterministic
+headless GPU proofs; it does not change a runtime path. The scene builds its
+own geometry and textures: an uploaded R2 road with a staged RGBA base-color
+chain and a real linear metallicRoughness PNG, a 32x16 smooth UV sphere with
+metallic 1 and roughness 0.15, red road paint, a cyan emissive card, and
+separate MASK/OPAQUE foliage models sharing one alpha checker texture. The
+small world uses environment detail scale 8 so several procedural puddles are
+visible; DETAIL itself stays off. IBL, WET and MODEL_WET are on. SSAO, FXAA
+and dither are off for the stability measurement.
+
+The reference test asserts byte-identical repeated frames and byte identity
+after a MODEL_WET off/on toggle. Its numeric controls measure: road roughness
+239.00 -> 202.38 and albedo 69.74 -> 68.40; metal mask 255 over 4568 pixels,
+roughness 107.98 and albedo gap exactly 0; paint RGB 149.6/74.7/70.1; neon RGB
+99.9/150.6/156.3; foliage MASK/OPAQUE gap 8.69 with 1347 versus 2590 green
+pixels. It writes `out/p16-reference-*.png` for real image inspection.
+
+The stability test moves the orthographic camera by exactly
+`2 * half_height / height` along `ground_base.right`, then compares frame B
+at `x - 1` against frame A only on the metal mask. With neighbor normals,
+4568 pixels compare with repeat gap 0, mean absolute RGB residue 0.04013 byte
+and maximum 2. Replacing both `nvar_from_neighbors` calls in
+`gpu_wgsl_lighting.blood` by `length(dpdx(n)) + length(dpdy(n))` makes the
+same test fail at `gpu_p16_reference_tests.blood:482`: mean 1.41783 and
+maximum 128. The asserted limits are mean <= 0.25 and max <= 16 bytes; the
+mean is the primary regression gate and the max allowance covers shared-GPU
+rasterization noise. Captures are `out/p16-stability-*.png`.
 
 ## Showing the last frame again — `gpu_hold_frame`
 

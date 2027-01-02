@@ -977,7 +977,7 @@ armoured-door bake and HDR comparison.
 
 ---
 
-Total: 869 public items.
+Total: 872 public items.
 ## Weapon contact — weapon_contact.blood
 
 - WEAPON_SEARCH_STEPS (const)
@@ -1103,8 +1103,11 @@ Total: 869 public items.
 
 ## GPU Texture — gpu_tex.blood
 
+- GPU_TEX_ALPHA_ORIGINAL (const)
 - GpuStagedTexture (struct)
 - gpu_texture_register_staged (fn)
+- gpu_model_bind_alpha_textures (fn)
+- gpu_free_textures (fn)
 - gpu_tex_packed_chain (fn)
 
 ## Resources and reload — sang/core/resources/ (package sang.core.resources)
