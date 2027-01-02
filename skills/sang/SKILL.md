@@ -132,10 +132,10 @@ Scene and cinematic code lives under `sang/scene/` in pure packages:
   edits, `SceneHistory`, block helpers, `scene_expand_rows` (8 tests).
 - `sang.scene.check` (`sang/scene/check/`, deps `sang.scene`,
   `sang.scene.ops`, `sang.scene.runtime`, `sang.assets.gltf`, `math`):
-  validation, diagnostics and repairs, no render/UI dependency (18 tests).
+  validation, diagnostics and repairs, no render/UI dependency (20 tests).
 - `sang.scene.runtime` (`sang/scene/runtime/`, deps `sang.scene`,
   `sang.scene.ops`, `math`): pure plans, paths and loaded-model lookup;
-  no renderer dependency (3 tests).
+  no renderer dependency (6 tests).
 - `sang.scene.cine` (`sang/scene/cine/`) and `sang.scene.cine.check`
   (`sang/scene/cine/check/`): format 2 tracks, pure evaluation/player and
   cinematic controls (6 tests in cine.check).
@@ -143,9 +143,13 @@ Scene and cinematic code lives under `sang/scene/` in pure packages:
   `sang.render`, `sang.core.resources`, `sang.core.render_api`, `sang.assets.gltf`,
   `math`, `ui`, `sang.platform.gpu` and `sang.platform.window` allow_ffi): plan conversions, sync model
   loaders (`scene_load_models_sync`, `scene_loaded_models_free`,
-  `scene_submit_static`), registry-backed `scene_models_request`/
+  `scene_submit_static` and its screen-size LOD variant
+  `scene_submit_static_lod`, with caller-owned SceneLodState hysteresis state
+  (reset when the instance list changes); model
+  blocks declare levels with the lod property, empty path = draw-nothing),
+  registry-backed `scene_models_request`/
   `scene_models_gpu_id`, shared scene/cinematic render path and the
-  `@export("sang_gpu_frame")` hook; 1 pure conversion test.
+  `@export("sang_gpu_frame")` hook; 12 pure tests.
 
 Consumers add the matching `sang.scene*` package dependencies. The
 transitional `sang` monolith was removed in V1.I: `sang_cli`, `sang_mcp`,

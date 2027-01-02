@@ -50,7 +50,7 @@ value     := number | "true" | "false" | ident | "..." | "(" v ("," v)* ")" | "[
 | Kind | Id | Keys |
 |---|---|---|
 | `ambient` / `world` (1 each) | none | ambient colors/floats/bools (`sky_color horizon_color ground_color env_intensity clear_color ambient_color ambient_intensity exposure wetness reflection_height reflections fog fog_color fog_density fog_near fog_far fog_height_base fog_height_scale shadows shadow_size shadow_target shadow_distance shadow_half_extents shadow_near shadow_far shadow_bias shadow_normal_offset bloom bloom_threshold bloom_knee bloom_intensity`), nested `env_card <id> { direction half_size color }`; `ground bounds_min bounds_max max_triangles max_lights` |
-| `model` | yes | `path` (relative, forward slashes) |
+| `model` | yes | `path` (relative, forward slashes); optional `lod` screen-size LOD levels (see below) |
 | `prefab` | yes | child entities (`instance light halo marker collider`), **two levels max** |
 | `instance` | yes | `model` or `prefab`; `position yaw scale clip tint`; optional `properties`, prefab-only `overrides` |
 | `group` | yes | `position yaw members = [ids]` (composes under members) |
@@ -340,17 +340,45 @@ controls: `cine_no_tracks`, `cine_no_camera`, `cine_schema`,
 remedy. Budgets: 600 s, 512 keys total, 256 per track, 64 tracks. Full API and
 limits: [docs/api/cinematics.md](api/cinematics.md).
 
+## Screen-size LOD levels (model lod property)
+
+A model block may declare coarser levels with lod = [[below_px, path], ...]:
+one pair per coarser level, in declaration order, thresholds strictly
+decreasing. An instance draws level 0 (its path) while its projected height
+stays above the first threshold, then the level whose band contains the
+projected height; an empty path declares a draw-nothing level. Choose each
+threshold where the visual difference between the two levels stays under a few
+pixels: crossing a threshold replaces one model with another, and very different
+models change many pixels at once.
+sang.scene.check validates the lod property shape (lod_schema), the threshold order
+(lod_thresholds), the level files (lod_missing, lod_invalid) and the skeleton
+compatibility with the base model (lod_skeleton), and warns (lod_bounds_differ)
+when a level static-scene box differs from the base model box by more than 10 % on
+any axis (files that do not load as a static scene, such as rigged models, are
+skipped). The load path refuses the same
+invalid declarations with a typed error (scene_model_lod_levels, scene_models_files,
+scene_plan, scene_load_models_sync), so a game never runs with silently skipped
+levels. The per-instance choice,
+the caller-owned hysteresis state (SceneLodState, reset when the instance list changes) and the draw-nothing skip rule (no shadow
+cast, no emissive material, no attached light, else the coarsest drawn level
+is kept) live in sang.scene.render (scene_submit_static_lod); an instance whose
+projected size cannot be computed (empty or invalid model bounds) keeps its
+most detailed level and is never removed; the option is off unless the caller
+uses the lod submission path, which stays byte-identical when no level
+triggers. See docs/api/render.md.
+
 ## Rules, levels and reversible repairs
 
 `error`: `syntax`, `format_version`, `duplicate_id`, `unknown_reference`,
-`model_missing`, `model_invalid`, `clip_missing`, `invalid_property`,
+`model_missing`, `model_invalid`, `lod_schema`, `lod_thresholds`, `lod_missing`, `lod_invalid`, `lod_skeleton`, `clip_missing`, `invalid_property`,
 `invalid_exception`, `prefab_override_orphan`, `water_unretained`,
 `halo_without_light`, `halo_without_source` (a light with a halo needs a
 model or an emissive-material surface within 2 m).
 `warning`: `floating_object`, `sunk_object`, `overlap`,
 `light_without_fixture`, `suspicious_scale`, `outside_world`,
 `triangle_budget`, `light_budget`, `note_target_missing` (a note names an id
-that does not exist).
+that does not exist), `lod_bounds_differ` (a LOD level box differs from the base
+model box by more than 10 % on an axis).
 
 Each finding has rule, severity, `file:line:col`, target id, cause, remedy.
 `exception <id> { rule target reason }` suppresses one finding for an id (or

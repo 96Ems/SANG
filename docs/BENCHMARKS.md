@@ -362,4 +362,171 @@ are within noise on this staging (single runs, about 0.6 ms noise).
 comes from several executions per side, alternated A B A B, through
 `scripts/bench_compare.py`; one execution never gives a verdict. The report separates
 simulated, rendered and presented frames, names its CPU phases, and sets
-`null` for anything not measured. It has no day phase: the scene is night only.
+`null` for anything not measured. Since the phase-table change the run carries six 15 s segments (day, dry, interior and exterior), declared in the report; night frames keep the historical rendering path.
+
+## Measured upper bounds and refusals (point 18, dense static scene)
+
+Measured on the reference machine (GTX 960, i5-6600K, driver 580.196.11) at
+1920x1080 with `examples/static_dense --bench --scene <file>` on a generated
+5018-instance scene (24 building occluders, about 1000 props, 4000 tiny cans,
+fixed orthographic camera). Method: 6 alternated A B B A pairs per comparison,
+median of the per-run hot-pass p50, machine load logged before and after each
+series; a series is rejected when the A-against-A spread exceeds the gap to
+prove. Counts (draws, triangles) are load-independent and were relied on first.
+
+Upper bounds (instance removal, so above what a real technique can save):
+
+| Technique | Bound on GPU frame p50 | Bound on CPU frame p50 |
+|---|---|---|
+| LOD, small props removed (cans, about 2 px) | 8.3 % | 18.3 % |
+| LOD, everything under 24 px removed | 22.9 % | 29.0 % |
+| LOD, all props removed | 41.2 % | 45.0 % |
+| Perfect occlusion, camera pass only (shadows kept) | 22.9 % | 26.8 % |
+
+Measured refusals (under the 5 % of frame time rule, so not implemented):
+
+- **More instancing / multi-draw indirect.** Cost per extra draw call, measured
+  by comparing 1 model entry x 256 instances against 256 model entries x 1
+  instance at identical positions (byte-identical captures): 0.0023 ms CPU and
+  0.0006 ms GPU per draw. The dense scene issues 54 draw calls, so removing all
+  draw overhead would save at most about 0.12 ms CPU (about 1.3 % of the
+  9.4 ms CPU frame p50) and 0.03 ms GPU (about 0.4 %). The existing
+  one-draw-per-model instancing already captures the gain.
+- **HLOD.** Its own gain is fewer draw calls for distant groups; at the
+  measured per-draw cost that stays under 5 % of frame time. Its geometry
+  saving is already counted in the LOD bound above.
+- **Occlusion culling (measured, not implemented).** With LOD active and
+  shadows off on the same scene, the perfect-occlusion bound (only the 1206
+  offline-visible instances drawn) saves 8.04 % GPU frame p50 (A-spread 0.18 %)
+  and 11.08 % CPU frame p50 (spread 5.27 %), but that visible set still changes
+  3.13 % of the pixels, so it over-removes. The conservative version was
+  measured the same way: occluders are the inner boxes of the 24 large
+  buildings (bounding box inset by 30 % on x and z) and an object is removed
+  only when its whole bounding box lies behind an occluder inner box (depth
+  order plus screen-rect containment, occluders sorted front-to-back with
+  early-out, computed offline into a reduced scene). It removes 969 of the
+  4994 non-occluder instances (7.97 % of the triangles) and saves only 1.15 %
+  GPU frame p50 (0.04 ms) and 2.48 % CPU frame p50 (inside the 6.88 %
+  A-spread, so not proven), while still changing 6534 pixels (0.32 %). The
+  per-frame test costs 0.26 ms CPU with precomputed screen data and 0.40 ms
+  with full reprojection for 4994 objects x 24 occluders (clang -O2, median of
+  300 iterations on the real scene boxes), so the net is negative. Under the
+  5 % rule: measured refusal.
+
+The LOD bound justifies the selection core in `sang.render` (lod.blood);
+the per-instance submission integration is measured in the next section. The occlusion bound was
+measured with an offline CPU z-buffer over projected bounding boxes, which
+over-estimates the gain (occluder boxes are larger than the real geometry);
+a delivered occlusion culler must prove that zero visible object is removed.
+
+## LOD submission integration, measured (point 18, follow-up)
+
+The screen-size LOD integration (the `lod` property on scene model blocks,
+`--lod` on `examples/static_dense`, option off by default) was measured on the
+same generated 5018-instance scene at 1920x1080 with the same method as above
+(6 alternated A B B A pairs per series, hot-pass p50 medians, load logged
+before and after; a series stands when its gap exceeds its A-arm spread).
+Every image difference below is measured byte by byte on the decoded pixels
+with `scripts/image_diff.py`, never with `magick compare -metric AE`, which
+underestimates strongly on this machine (it reported 4.2 % where the byte-exact
+diff measures 58.0 %).
+
+Draw-nothing thresholds, one per model block (`lod = [[T, ""]]`, shadows on,
+default camera). On this scene the projected heights are fixed (orthographic
+camera, 24.5 px/m): cans about 1.7 px, ac units 18.8 px, braziers 22.0 px,
+carts 27.4 px, dumpsters 37.3 px, so 8, 12 and 16 px remove exactly the same
+set (the cans) - identical triangle counts and identical pixel diffs prove it:
+
+| Threshold | GPU frame p50 gap | CPU frame p50 gap | triangles | pixels changed |
+|---|---|---|---|---|
+| 8 px | -6.2 % (A-spread 12.0 %) | -9.9 % (spread 22.5 %) | -25.3 % | 1.12 % (23151 px) |
+| 12 px | -6.3 % (spread 11.9 %) | -9.3 % (spread 34.9 %) | -25.3 % | 1.12 % (23151 px) |
+| 16 px | -6.1 % (spread 3.4 %) | -10.8 % (spread 6.4 %) | -25.3 % | 1.12 % (23151 px) |
+| 24 px (next size band also crosses) | -14.2 % (spread 0.5 %) | -16.6 % (spread 4.0 %) | -47.2 % | 8.19 % (169883 px) |
+
+The 8-16 px band is the invisible-threshold case: the removed cans are about
+2 px tall and 1.12 % of the pixels change (their own footprints and shadows).
+The 16 px series is the clean one (gap above spread); the 8 and 12 px series
+agree within their noise. At 24 px the removal grows and becomes visible
+(8.19 % of the pixels). Choose each threshold where the visual difference
+stays under a few pixels (see `docs/SCENES.md`); `sang.scene.check` warns
+(`lod_bounds_differ`) when a level box differs from the base by more than 10 %
+on an axis.
+
+Bound with visible replacement, named as such: declaring substitute models on
+the 40 model blocks (towers become shops below 400 px and draw nothing below
+80 px, and so on) measures:
+
+| Config | GPU frame p50 gap | CPU frame p50 gap | triangles | draws | pixels changed |
+|---|---|---|---|---|---|
+| substitutes, shadows on | -40.8 % (spread 4.1 %) | -39.7 % (spread 9.1 %) | -74.2 % | 0 % | 58.02 % (1203060 px) |
+| substitutes, shadows off | -39.2 % (spread 0.2 %) | -38.8 % (spread 1.1 %) | -81.6 % | -29.6 % | 58.09 % (1204607 px) |
+
+These -40 % figures are an upper bound with visible replacement, not an
+invisible optimization: 58 % of the pixels change (captures inspected: towers
+become low shops, most props disappear, the layout and the lit windows stay
+coherent). With shadows off, 16 model batches empty out (54 -> 38 draws); with
+shadows on the draw count is unchanged because the skip rule keeps shadow
+casters inside the shadow volume, emissive instances and light-attached ones
+(`scene_lod_skip_ok`).
+
+Cost of the choice itself (every model block declares `[[0.01, ""]]`, so no
+level ever triggers; two series): the capture is byte-identical (0 differing
+pixels), triangles and draws are unchanged, and the GPU frame p50 is identical
+(-0.0 % and -0.04 %, spreads 0.5 % and 4.0 %). The CPU decor submission rises
+by about +0.13 ms per frame for 5018 instances (+57.7 % and +60.3 % on a
+0.22 ms base, about 1.4 % of the 9.1 ms CPU frame p50; the frame-level CPU gap,
++1.4 % and +2.7 %, stays inside the A-spreads). That is the per-instance choice
+plus the hysteresis-state sync: under the 5 % rule, but the main CPU cost of
+the option, and it grew when the state became tied to the instance identity.
+
+Pixel changes of the substitute scene by camera (byte-exact): default
+(half_height 22 m) 58.02 %; zoomed out (half_height 44 m) 14.90 % (308880 px);
+zoomed in (half_height 11 m) 0.0755 % (1566 px) - zooming in keeps full detail
+where no threshold is crossed. The figures previously written here (4.2 %,
+1.0 %, 0.002 %) came from `magick compare -metric AE` and were
+underestimates; the byte-exact numbers above replace them. With the option off,
+the capture of a scene that declares levels is byte-identical to the same
+scene without the declarations (0 differing pixels, re-verified on this branch).
+
+Not measured: the gain with real simplified models (fewer triangles per level
+at the same silhouette). The substitutes used here are other full-detail models
+of the scene, so their triangle saving overstates what a real simplified level
+would save; only the draw-nothing rows above measure a real removal. No
+simplified GLB was generated for this measurement.
+
+## Street 90 s phase run (point 18)
+
+@@examples/street --bench <out.json> --width 1920 --height 1080@@ now runs the
+90 s camera path through six 15 s phases (night+rain outside, day+rain,
+day+dry, night+dry, day+dry inside, night+rain inside; @@street_phase_at@@,
+pure of tick, so same seed gives the same state sequence, pinned by
+@@street_bench_tests@@). The report declares the phase table and an
+@@engine_allocated@@ object: bytes of engine-held GPU buffers and textures
+from host descriptors (@@gpu_engine_allocated_bytes@@, render targets
+included), distinct from driver VRAM.
+
+Measured on the reference machine (GTX 960, i5-6600K) at 1920x1080, one run
+(cold pass then hot pass, 5400 ticks each, load logged before and after;
+load average 4.2 -> 2.8 with other agents present):
+
+| Metric | cold | hot |
+|---|---|---|
+| simulated / rendered / presented | 5400 / 5400 / 5400 | 5400 / 5400 / 5400 |
+| CPU frame p50 / p95 / p99 (ms) | 6.40 / 8.05 / 8.52 | 6.40 / 8.11 / 8.82 |
+| GPU frame p50 / p95 / p99 (ms) | 5.72 / 7.21 / 7.81 | 5.70 / 7.35 / 7.91 |
+| CPU frame max (ms) | 76.8 (first-frame spike) | 31.4 |
+| draws p50 / p95 | 25 / 30 | 25 / 30 |
+| triangles p50 / p95 | 17648 / 34272 | 17648 / 34272 |
+| engine_allocated after load / pass end (bytes) | 15416096 / 118351268 | 15416096 / 118351268 |
+
+Every present was accepted in both passes. @@engine_allocated@@ is identical
+at cold end and hot end (no growth across passes); the jump from after_load
+to cold end is the render targets created on the first frames (gbuffer,
+shadow map, post chain at 1920x1080). The cold CPU max is the first-frame
+spike (pipeline creation). Per-segment GPU p50 ranges from 3.6 ms (day, dry,
+interior) to 6.5 ms (exterior segments) - the camera pan position also
+varies per segment, so segment differences are not attributed to the phase
+flags alone. These numbers are machine-specific: the point 18 target
+(1080p native p95 <= 16.7 ms) is defined for an RTX 4060 and its measures
+remain open on their own ticket.
