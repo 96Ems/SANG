@@ -15,7 +15,7 @@ Provide the GPU layer in tests and games: `provide { sang.platform.gpu.GpuHostLi
 
 ## `GpuCommands`
 
-`GpuCommands` builds the flat u32 command stream per frame: `begin`, `begin_over`, `begin_many`, `begin_keep_color_depth`, `end`, `pipeline`, `bind`, `vertices`, `indices`, `draw`, `draw_indexed`, `timestamp`, `resolve`, `compute` and `fullscreen`.
+`GpuCommands` builds the flat u32 command stream per frame: `begin`, `begin_over`, `begin_many`, `end`, `pipeline`, `bind`, `vertices`, `indices`, `draw`, `draw_indexed`, `timestamp`, `resolve`, `compute` and `fullscreen`.
 
 ## Contract layout structs
 

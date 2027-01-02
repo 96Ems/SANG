@@ -1,17 +1,15 @@
 namespace sang.render
 
 // ============================================================================
-// sang::gpu_wgsl_taa — WGSL chunks of the TAA motion-vector pass (point 17).
-// The pass writes previous minus current UV into an RG16F target, in two
-// steps: a fullscreen pass computes the CAMERA vector of every texel from
-// the frame depth (WGSL_TAA_CAMERA), then the mobile and animated instances
-// are drawn on top (WGSL_TAA_MODEL) where they are visible. Both projections
-// use the UNJITTERED view-projections (taa.curr_view_proj and
-// taa.prev_view_proj): only the rasterization position (out.clip, through
-// the jittered frame.view_proj) carries the sub-pixel jitter, so a fixed
-// camera and object produce an exactly zero vector. Motion semantics mirror
-// taa_math (taa_motion_uv): zero vector without a previous frame or on a
-// degenerate w, previous minus current UV otherwise.
+// sang::gpu_wgsl_taa — WGSL chunks of the TAA motion-vector pass (point 17,
+// step C2b). The pass writes previous minus current UV into an RG16F target;
+// the resolve pass that reads it lands in C3. Both projections use the
+// UNJITTERED view-projections (taa.curr_view_proj and taa.prev_view_proj):
+// only the rasterization position (out.clip, through the jittered
+// frame.view_proj) carries the sub-pixel jitter, so a fixed camera and object
+// produce an exactly zero vector. Motion semantics mirror taa_math
+// (taa_motion_uv): zero vector without a previous frame or on a degenerate w,
+// previous minus current UV otherwise.
 // ============================================================================
 
 /// Shared types: the TAA uniform (previous and current UNJITTERED VPs +
@@ -20,12 +18,7 @@ const WGSL_TAA_TYPES: str = r"
 struct Taa {
     prev_view_proj: mat4x4<f32>,
     curr_view_proj: mat4x4<f32>,
-    // prev_view_proj * inverse(curr_view_proj): maps the current UNJITTERED
-    // homogeneous clip position of a world point (any scale gives the same
-    // NDC) to the previous frame's, for the fullscreen camera vector.
-    reproj: mat4x4<f32>,
-    // x = 1 when a previous frame exists, y = previous instance count,
-    // zw = sub-pixel jitter of this image in NDC (Y up).
+    // x = 1 when a previous frame exists, y = previous instance count.
     params: vec4<f32>,
 };
 struct MOut {
@@ -39,42 +32,32 @@ fn motion_of(curr: vec4<f32>, prev: vec4<f32>, valid: bool) -> vec2<f32> {
 }
 "
 
-/// Fullscreen camera vector from the frame depth: the world point of each
-/// rasterized texel is reconstructed through the current UNJITTERED VP and
-/// projected with the previous one. The static merged geometry is no longer
-/// resubmitted: the depth buffer already says what is visible where.
-const WGSL_TAA_CAMERA: str = r"
-@group(0) @binding(0) var depth_tex: texture_depth_2d;
-@group(0) @binding(1) var<uniform> taa: Taa;
-struct COut {
-    @builtin(position) pos: vec4<f32>,
+/// Merged static geometry: camera vector only (previous VP x world position).
+const WGSL_TAA_MERGED: str = r"
+struct Frame {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    light_dir: vec4<f32>,
+    clear_color: vec4<f32>,
+    params: vec4<f32>,
 };
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(3) var<uniform> taa: Taa;
 @vertex
-fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> COut {
-    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
-    var out: COut;
-    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) mat_ix: u32) -> MOut {
+    var out: MOut;
+    let world = vec4<f32>(position, 1.0);
+    // Rasterization position carries the sub-pixel jitter (frame.view_proj is
+    // the jittered copy); the motion vector uses the UNJITTERED VPs so a fixed
+    // camera and object produce an exactly zero vector (the history lives on
+    // the unjittered grid).
+    out.clip = frame.view_proj * world;
+    out.motion = motion_of(taa.curr_view_proj * world, taa.prev_view_proj * world, taa.params.x > 0.5);
     return out;
 }
 @fragment
-fn fs_camera_motion(@builtin(position) fc: vec4<f32>) -> @location(0) vec2<f32> {
-    // No previous frame (option just enabled, reset, resize): zero vector.
-    if (taa.params.x < 0.5) { return vec2<f32>(0.0, 0.0); }
-    let dims = vec2<f32>(textureDimensions(depth_tex, 0));
-    let pix = vec2<i32>(i32(fc.x), i32(fc.y));
-    let d = textureLoad(depth_tex, pix, 0);
-    // Cleared background (1.0 is the depth clear value) keeps the zero
-    // vector the cleared motion target had.
-    if (d >= 1.0) { return vec2<f32>(0.0, 0.0); }
-    // Current UNJITTERED NDC of the world point rasterized at this texel:
-    // the texel-center NDC (Y up) minus the sub-pixel jitter of this image.
-    let ndc = vec2<f32>(fc.x / dims.x * 2.0 - 1.0, 1.0 - fc.y / dims.y * 2.0) - taa.params.zw;
-    // The same point through the previous frame: reproj maps the current
-    // unjittered homogeneous clip (any scale gives the same NDC) to the
-    // previous one; the stored depth is the fragment's own NDC z.
-    let prev = taa.reproj * vec4<f32>(ndc.x, ndc.y, d, 1.0);
-    if (abs(prev.w) < 1e-6) { return vec2<f32>(0.0, 0.0); }
-    return (prev.xy / prev.w - ndc) * 0.5;
+fn fs_main(in: MOut) -> @location(0) vec2<f32> {
+    return in.motion;
 }
 "
 

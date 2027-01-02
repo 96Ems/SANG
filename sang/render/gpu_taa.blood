@@ -11,14 +11,11 @@ namespace sang.render
 // targets (RGBA16F) in GPU_SCOPE_TAA, and the motion pass machinery
 // (pipelines, previous-frame buffers) in GPU_SCOPE_TAA_MOTION.
 //
-// The motion pass writes previous minus current UV into the RG16F target in
-// two steps:
-//   - a fullscreen pass computes the CAMERA vector of every texel from the
-//     frame depth: the world point the depth belongs to is reconstructed
-//     through the current UNJITTERED VP and projected with the previous one
-//     (the static merged geometry is not resubmitted);
-//   - the instances are drawn on top, keeping the target content and the
-//     depth: previous model matrix and previous joint palette when the
+// The motion pass draws the frame geometry into the RG16F target, depth
+// tested (less-equal, no write) against the frame depth, and writes previous
+// minus current UV per pixel:
+//   - merged static geometry: previous VP x world position (camera vector);
+//   - instances: previous model matrix and previous joint palette when the
 //     instance identifier (model slot + palette base) matches the previous
 //     frame, otherwise the current world position, so a new object or a
 //     reused identifier gets the CAMERA vector only, never a false jump;
@@ -66,7 +63,7 @@ const TAA_W_PREV_PAL_BUF: u64 = 15u64
 const TAA_W_PREV_MODELS_BUF: u64 = 16u64
 const TAA_W_PREV_FP_BUF: u64 = 17u64
 const TAA_W_CAPACITY: u64 = 18u64
-const TAA_W_PIPE_CAMERA: u64 = 19u64
+const TAA_W_PIPE_MERGED: u64 = 19u64
 const TAA_W_PIPE_MODEL: u64 = 20u64
 const TAA_W_PREV_COUNT: u64 = 21u64
 const TAA_W_RESOLVE_PIPE: u64 = 22u64
@@ -78,8 +75,6 @@ const TAA_W_COPY_GROUP0: u64 = 27u64
 const TAA_W_COPY_GROUP1: u64 = 28u64
 const TAA_W_RESOLVE_VERSION: u64 = 29u64
 const TAA_W_RESOLVE_SAMPLER: u64 = 30u64
-const TAA_W_CAM_GROUP: u64 = 31u64
-const TAA_W_CAM_DEPTH: u64 = 32u64
 
 /// TAA resolve history base weight: how much of the previous resolve output
 /// a pixel keeps before the luma and clip adjustments.
@@ -94,8 +89,8 @@ const TAA_JITTER_COUNT: u32 = 8u32
 
 /// The option state; all zero when never written (the default: off).
 priv fn gpu_taa_words() -> Vec<u32> needs { sang.core.render_api.GpuHost } {
-    let w: Vec<u32> = Vec.filled(33u64, 0u32)
-    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_TAA, 4, 0u64, mut w.slice_mut(0u64, 33u64))
+    let w: Vec<u32> = Vec.filled(32u64, 0u32)
+    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_TAA, 4, 0u64, mut w.slice_mut(0u64, 32u64))
     w
 }
 
@@ -126,10 +121,8 @@ priv fn gpu_taa_zero_motion(mut w: Vec<u32>) {
     w[TAA_W_PREV_MODELS_BUF] = 0u32
     w[TAA_W_PREV_FP_BUF] = 0u32
     w[TAA_W_CAPACITY] = 0u32
-    w[TAA_W_PIPE_CAMERA] = 0u32
+    w[TAA_W_PIPE_MERGED] = 0u32
     w[TAA_W_PIPE_MODEL] = 0u32
-    w[TAA_W_CAM_GROUP] = 0u32
-    w[TAA_W_CAM_DEPTH] = 0u32
     w[TAA_W_PREV_COUNT] = 0u32
     gpu_taa_zero_resolve(mut w)
     w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
@@ -181,22 +174,19 @@ fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails {
     gpu_put_taa_words(w)
 }
 
-/// The motion pass machinery: uniform, previous-frame buffers, bind groups
-/// and pipelines, created on first use and regrown with the instance count.
-/// The fullscreen camera pipeline reads the frame depth, so its bind group
-/// is recreated when the depth view changes (resize).
-priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, models: bool, instances: u64) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+/// The motion pass machinery: uniform, previous-frame buffers, bind group and
+/// pipelines, created on first use and regrown with the instance count.
+priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, merged: bool, models: bool, instances: u64) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let w = gpu_taa_words()
     let capacity = w[TAA_W_CAPACITY].to_u64()
-    if w[TAA_W_TAA_GROUP] != 0u32 && capacity >= std.num.max(instances, 1u64) && w[TAA_W_PIPE_CAMERA] != 0u32 && (!models || w[TAA_W_PIPE_MODEL] != 0u32) && w[TAA_W_CAM_DEPTH] == g.r.depth.view { return }
+    if w[TAA_W_TAA_GROUP] != 0u32 && capacity >= std.num.max(instances, 1u64) && (!merged || w[TAA_W_PIPE_MERGED] != 0u32) && (!models || w[TAA_W_PIPE_MODEL] != 0u32) { return }
     let code = GPU_ERR_GPU_INIT
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA_MOTION)
     gpu_taa_zero_motion(mut w)
     gpu_put_taa_words(w)
     let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
     let layout = gpu_bind_layout([read, read, read, sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX], code)?
-    // Three mat4 (previous VP, current VP, reproj) + params: 208 bytes.
-    let uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 208u64, code)?
+    let uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 144u64, code)?
     let pal = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, GPU_MAX_PALETTE * std.mem.size_of<math.Mat4>(), code)?
     let cap = grown(std.num.max(capacity, 64u64), std.num.max(instances, 1u64))
     let models_buf = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, cap * std.mem.size_of<math.Mat4>(), code)?
@@ -208,12 +198,14 @@ priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, models: bool, instances: u64) 
     w[TAA_W_PREV_MODELS_BUF] = models_buf
     w[TAA_W_PREV_FP_BUF] = fp_buf
     w[TAA_W_CAPACITY] = cap.to_u32()
-    // Fullscreen camera vector: the frame depth and the TAA uniform.
-    let cam_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT], code)?
-    let cam_shader = gpu_shader([WGSL_TAA_TYPES, WGSL_TAA_CAMERA], code)?
-    w[TAA_W_PIPE_CAMERA] = g.screen_pipeline(gpu_pipeline_layout([cam_layout], code)?, cam_shader, "fs_camera_motion", sang.core.render_api.GPU_FMT_RG16F, 0, code)?
-    w[TAA_W_CAM_GROUP] = gpu_bind_group(cam_layout, [g.r.depth.view, uniform], code)?
-    w[TAA_W_CAM_DEPTH] = g.r.depth.view
+    if merged {
+        let shader = gpu_shader([WGSL_TAA_TYPES, WGSL_TAA_MERGED], code)?
+        let playout = gpu_pipeline_layout([g.r.core.group_layout, layout], code)?
+        let desc = sang.core.render_api.GpuPipelineDesc { layout: playout, shader: shader, depth: sang.core.render_api.GPU_DEPTH_TEST, target_count: 1u32 }
+        desc.formats[0] = sang.core.render_api.GPU_FMT_RG16F
+        desc.read_merged_vertices()
+        w[TAA_W_PIPE_MERGED] = g.pipeline(desc, "vs_main", "fs_main", code)?
+    }
     if models {
         let shader = gpu_shader([WGSL_TAA_TYPES, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_TAA_MODEL], code)?
         let playout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, layout], code)?
@@ -234,63 +226,46 @@ priv fn gpu_taa_prev_vp() -> math.Mat4 needs { sang.core.render_api.GpuHost } {
     math.Mat4.from_cols(cols[0u64], cols[1u64], cols[2u64], cols[3u64])
 }
 
-/// The motion-vector pass: a fullscreen pass writes the camera vector of
-/// every texel from the frame depth (previous minus current UNJITTERED UV of
-/// the world point the depth belongs to), then the mobile and animated
-/// instances are drawn on top, keeping the target content and the depth, so
-/// their own vectors overwrite the camera one where they are visible.
-/// No-op while the option is off.
-fn GpuGraph.motion_pass(mut g: GpuGraph, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+/// The motion-vector pass: draws the frame geometry into the RG16F target
+/// with the previous frame data, depth tested against the frame depth
+/// (less-equal, no write). No-op while the option is off.
+fn GpuGraph.motion_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let w0 = gpu_taa_words()
     if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_MOTION_VIEW] == 0u32 { return }
     let instances: u64 = 0u64
     for b in batches { instances += b.plain + b.opened }
-    g.need_taa_motion(batches.len() != 0u64, instances)?
+    g.need_taa_motion(merged, batches.len() != 0u64, instances)?
     let w = gpu_taa_words()
-    let curr_vp = g.scene.frame.view_proj
-    let prev_vp = gpu_taa_prev_vp()
-    // reproj maps the current UNJITTERED homogeneous clip of a world point
-    // to the previous frame's; a singular current VP zeroes the vectors.
-    let inv = math.Mat4.try_inverse(curr_vp)
-    let reproj = math.Mat4.IDENTITY
-    let valid = 0.0f32
-    if inv is .Some(m) {
-        reproj = math.Mat4.mul(prev_vp, m)
-        valid = w[TAA_W_VALID].to_f32()
-    }
-    let image = w[TAA_W_IMAGE].to_u64()
-    let jitter = taa_jitter_ndc(taa_jitter_pixels(image, TAA_JITTER_COUNT), g.width.to_f32(), g.height.to_f32())
-    let floats: Vec<f32> = Vec.with_capacity(52u64)
-    gpu_push_mat4(mut floats, prev_vp)
-    gpu_push_mat4(mut floats, curr_vp)
-    gpu_push_mat4(mut floats, reproj)
-    floats.push(valid)
+    let floats: Vec<f32> = Vec.with_capacity(36u64)
+    gpu_push_mat4(mut floats, gpu_taa_prev_vp())
+    gpu_push_mat4(mut floats, g.scene.frame.view_proj)
+    floats.push(w[TAA_W_VALID].to_f32())
     floats.push(w[TAA_W_PREV_COUNT].to_f32())
-    floats.push(jitter.x)
-    floats.push(jitter.y)
+    floats.push(0.0f32)
+    floats.push(0.0f32)
     sang.core.render_api.GpuHost.upload_f32(w[TAA_W_UNIFORM], 0u64, 4u64, floats.view_of())
     sang.core.render_api.GpuHost.upload_array(w[TAA_W_PREV_PAL_BUF], GPU_A_TAA_PREV_PAL)
     sang.core.render_api.GpuHost.upload_array(w[TAA_W_PREV_MODELS_BUF], GPU_A_TAA_PREV_MODELS)
     sang.core.render_api.GpuHost.upload_array(w[TAA_W_PREV_FP_BUF], GPU_A_TAA_PREV_FP)
-    // Pass 1: the camera vector of every texel, from the frame depth.
-    g.cmd.fullscreen(w[TAA_W_MOTION_VIEW], [0.0f32, 0.0f32, 0.0f32, 0.0f32], w[TAA_W_PIPE_CAMERA], [w[TAA_W_CAM_GROUP]])
-    g.stats.draws += 1u64
-    // Pass 2: mobile and animated instances on top, keeping color and depth.
-    if batches.len() != 0u64 {
-        g.cmd.begin_keep_color_depth(w[TAA_W_MOTION_VIEW], g.r.depth.view)
-        for b in batches {
-            if b.plain + b.opened == 0u64 { continue }
-            let m = g.models[b.slot]
-            g.cmd.pipeline(w[TAA_W_PIPE_MODEL])
-            g.cmd.bind(0, g.r.skin.frame_group)
-            g.cmd.bind(1, m.group)
-            g.cmd.bind(2, w[TAA_W_TAA_GROUP])
-            g.cmd.indices(m.indices)
-            g.cmd.draw_indexed(m.index_count, b.plain + b.opened, 0u64, b.first)
-            g.stats.draws += 1u64
-        }
-        g.cmd.end()
+    g.cmd.begin_keep_depth(w[TAA_W_MOTION_VIEW], g.r.depth.view, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    if merged {
+        g.cmd.pipeline(w[TAA_W_PIPE_MERGED])
+        g.cmd.bind(0, g.r.core.group)
+        g.cmd.bind(1, w[TAA_W_TAA_GROUP])
+        g.draw_merged()
     }
+    for b in batches {
+        if b.plain + b.opened == 0u64 { continue }
+        let m = g.models[b.slot]
+        g.cmd.pipeline(w[TAA_W_PIPE_MODEL])
+        g.cmd.bind(0, g.r.skin.frame_group)
+        g.cmd.bind(1, m.group)
+        g.cmd.bind(2, w[TAA_W_TAA_GROUP])
+        g.cmd.indices(m.indices)
+        g.cmd.draw_indexed(m.index_count, b.plain + b.opened, 0u64, b.first)
+        g.stats.draws += 1u64
+    }
+    g.cmd.end()
 }
 
 /// Zeroes the resolve machinery words.
