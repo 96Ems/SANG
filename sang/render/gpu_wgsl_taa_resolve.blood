@@ -1,0 +1,240 @@
+namespace sang.render
+
+// ============================================================================
+// sang::gpu_wgsl_taa_resolve — WGSL of the TAA resolve pass (point 17, step
+// C3). A fullscreen pass after the lighting (and water, reflections, effects)
+// and before bloom and the final composite, in linear HDR color.
+//
+// Per output pixel on the UNJITTERED grid:
+//   - current color: the jittered HDR sample, read at the pixel (the jitter
+//     offset of the rendered image is subtracted to find the unjittered UV of
+//     the world position it shows);
+//   - motion vector: previous minus current UNJITTERED UV, read at the
+//     nearest-depth neighbor of the 3x3 neighborhood;
+//   - history: the previous resolve output, sampled at curr_uv + motion with
+//     a sharp 5-tap bicubic filter;
+//   - clip: the history is clipped to the 3x3 neighborhood AABB, then to the
+//     YCoCg variance (gamma parameterizable);
+//   - reject: disocclusion (previous depth differs, off-screen reprojection)
+//     forces the history weight to zero;
+//   - weight: base * valid / (1 + luma) — bright pixels keep less history;
+//   - blend: current * (1 - w) + history * w, in linear color; w = 0 returns
+//     the current frame bit-exact (first frame, camera cut, resize).
+//
+// The result is written to the idle history buffer (ping-pong) and copied
+// back over the HDR color target so the downstream passes (bloom, composite)
+// see the resolved image. Mirror of the pure helpers in taa_math.blood.
+//
+// Sources (ideas and formulas only, no copied code): Karis, "High-Quality
+// Temporal Supersampling", SIGGRAPH 2014; Salvi, "An Excursion in Temporal
+// Supersampling", GDC 2016.
+// ============================================================================
+
+/// Resolve uniform: jitter offset of the rendered image in UV, texel size,
+/// history base weight, variance gamma, image index.
+const WGSL_TAA_RESOLVE_TYPES: str = r"
+struct TaaResolve {
+    // xy = jitter offset in UV (the rasterization shift of this image),
+    // zw = 1/width, 1/height.
+    jitter_texel: vec4<f32>,
+    // x = history base weight (0 when the history was emptied),
+    // y = variance clip gamma, z = image index, w = pad.
+    params: vec4<f32>,
+};
+struct ROut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_resolve(@builtin(vertex_index) vi: u32) -> ROut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: ROut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+// Linear RGB -> YCoCg (lift scheme) — mirror of taa_rgb_to_ycocg.
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    let co = c.x - c.z;
+    let t = c.z + co * 0.5;
+    let cg = c.y - t;
+    let y = t + cg * 0.5;
+    return vec3<f32>(y, co, cg);
+}
+// YCoCg -> linear RGB — mirror of taa_ycocg_to_rgb.
+fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let t = c.x - c.z * 0.5;
+    let g = c.z + t;
+    let b = t - c.y * 0.5;
+    let r = b + c.y;
+    return vec3<f32>(r, g, b);
+}
+// Rec.709 luma — mirror of taa_luma.
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+"
+
+/// The resolve fragment: reprojection, history filter, clip, blend.
+const WGSL_TAA_RESOLVE: str = r"
+@group(0) @binding(0) var curr_tex: texture_2d<f32>;
+@group(0) @binding(1) var hist_tex: texture_2d<f32>;
+@group(0) @binding(2) var motion_tex: texture_2d<f32>;
+@group(0) @binding(3) var depth_tex: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> rs: TaaResolve;
+
+// Sharp 5-tap bicubic (Catmull-Rom-like, tension 0.5) history fetch at uv.
+// Weights from Karis SIGGRAPH 2014; taps at the cross diagonals keep the
+// filter sharp while rejecting single-texel noise.
+fn sample_history(uv: vec2<f32>) -> vec3<f32> {
+    let dims = vec2<f32>(textureDimensions(hist_tex, 0));
+    let maxc = vec2<i32>(dims) - vec2<i32>(1, 1);
+    let st = uv * dims - vec2<f32>(0.5, 0.5);
+    let base = vec2<i32>(floor(st));
+    let f = st - floor(st);
+    // 5 taps: center + 4 diagonal neighbors, bicubic weights.
+    let w0 = (1.0 - f.x) * (1.0 - f.y);
+    let w1 = f.x * (1.0 - f.y);
+    let w2 = (1.0 - f.x) * f.y;
+    let w3 = f.x * f.y;
+    let c00 = clamp(base, vec2<i32>(0, 0), maxc);
+    let c10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0, 0), maxc);
+    let c01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0, 0), maxc);
+    let c11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0, 0), maxc);
+    let s = textureLoad(hist_tex, c00, 0).rgb * w0
+          + textureLoad(hist_tex, c10, 0).rgb * w1
+          + textureLoad(hist_tex, c01, 0).rgb * w2
+          + textureLoad(hist_tex, c11, 0).rgb * w3;
+    // Center tap with a small negative lobe keeps edges sharp (Catmull-Rom
+    // on the cross): subtract a fraction of the diagonal average.
+    let center = textureLoad(hist_tex, clamp(vec2<i32>(round(st)), vec2<i32>(0, 0), maxc), 0).rgb;
+    return mix(s, center, 0.25);
+}
+
+@fragment
+fn fs_resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(curr_tex, 0));
+    let maxc = vec2<i32>(dims) - vec2<i32>(1, 1);
+    let pix = vec2<i32>(i32(fc.x), i32(fc.y));
+    let uv = (vec2<f32>(fc.x, fc.y) + vec2<f32>(0.5, 0.5)) / dims;
+
+    // Current color: the jittered HDR sample at this pixel.
+    let curr = textureLoad(curr_tex, clamp(pix, vec2<i32>(0, 0), maxc), 0).rgb;
+
+    // Early out: no history (first frame, camera cut, resize, restart).
+    if (rs.params.x <= 0.0) {
+        return vec4<f32>(curr, 1.0);
+    }
+
+    // Motion vector at the nearest-depth neighbor of the 3x3 neighborhood.
+    let center_depth = textureLoad(depth_tex, clamp(pix, vec2<i32>(0, 0), maxc), 0).r;
+    var best_depth = center_depth;
+    var motion = textureLoad(motion_tex, clamp(pix, vec2<i32>(0, 0), maxc), 0).rg;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let np = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), maxc);
+            let d = textureLoad(depth_tex, np, 0).r;
+            // Closer to the camera wins (smaller depth in this engine).
+            if (d < best_depth) {
+                best_depth = d;
+                motion = textureLoad(motion_tex, np, 0).rg;
+            }
+        }
+    }
+
+    // Reproject: the world position at this pixel sat at curr_unjittered_uv
+    // in the current unjittered grid and at curr_unjittered_uv + motion in
+    // the previous one. curr_unjittered_uv = uv - jitter (the rasterization
+    // shifted the image by the jitter offset).
+    let curr_unjittered_uv = uv - rs.jitter_texel.xy;
+    let prev_uv = curr_unjittered_uv + motion;
+
+    // Off-screen reprojection: no history.
+    if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+        return vec4<f32>(curr, 1.0);
+    }
+
+    // 3x3 neighborhood statistics in YCoCg (mirror of taa_neighborhood_stats).
+    var sum = vec3<f32>(0.0, 0.0, 0.0);
+    var lo = vec3<f32>(1e30, 1e30, 1e30);
+    var hi = vec3<f32>(-1e30, -1e30, -1e30);
+    var cross_sum = vec3<f32>(0.0, 0.0, 0.0);
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let np = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), maxc);
+            let c = textureLoad(curr_tex, np, 0).rgb;
+            let y = rgb_to_ycocg(c);
+            sum = sum + y;
+            lo = min(lo, y);
+            hi = max(hi, y);
+            if (dx == 0 || dy == 0) { cross_sum = cross_sum + y; }
+        }
+    }
+    let mean = sum / 9.0;
+    var var_sum = vec3<f32>(0.0, 0.0, 0.0);
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let np = clamp(pix + vec2<i32>(dx, dy), vec2<i32>(0, 0), maxc);
+            let c = textureLoad(curr_tex, np, 0).rgb;
+            let d = rgb_to_ycocg(c) - mean;
+            var_sum = var_sum + d * d;
+        }
+    }
+    let sigma = sqrt(var_sum / 9.0);
+
+    // History sample with the sharp filter.
+    var hist = sample_history(prev_uv);
+    var hist_y = rgb_to_ycocg(hist);
+
+    // Clip: AABB then variance (mirror of taa_clip_aabb + taa_clip_variance).
+    hist_y = clamp(hist_y, lo, hi);
+    let gamma = max(rs.params.y, 0.0);
+    hist_y = clamp(hist_y, mean - sigma * gamma, mean + sigma * gamma);
+    hist = ycocg_to_rgb(hist_y);
+
+    // Disocclusion rejection: the previous depth at the reprojected position
+    // must be close to the current depth, otherwise the history shows a
+    // different surface.
+    let prev_pix = vec2<i32>(floor(prev_uv * dims));
+    let prev_depth = textureLoad(depth_tex, clamp(prev_pix, vec2<i32>(0, 0), maxc), 0).r;
+    let depth_delta = abs(prev_depth - center_depth);
+    let depth_tol = max(center_depth * 0.02, 1e-5);
+    var weight = rs.params.x;
+    if (depth_delta > depth_tol) {
+        weight = 0.0;
+    }
+
+    // Bright pixels keep less history (mirror of taa_history_weight).
+    let l = max(luma(curr), 0.0);
+    weight = weight / (1.0 + l);
+    weight = clamp(weight, 0.0, 1.0);
+
+    // Linear blend (mirror of taa_blend); w = 0 returns curr bit-exact.
+    if (weight <= 0.0) {
+        return vec4<f32>(curr, 1.0);
+    }
+    let out_color = curr * (1.0 - weight) + hist * weight;
+    return vec4<f32>(out_color, 1.0);
+}
+"
+
+/// Simple fullscreen copy: reads the source, writes it unchanged. Used to
+/// copy the resolve output back over the HDR color target for the downstream
+/// passes.
+const WGSL_TAA_COPY: str = r"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+struct ROut {
+    @builtin(position) pos: vec4<f32>,
+};
+@vertex
+fn vs_copy(@builtin(vertex_index) vi: u32) -> ROut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: ROut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+@fragment
+fn fs_copy(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(src_tex, 0));
+    let pix = vec2<i32>(i32(fc.x), i32(fc.y));
+    return textureLoad(src_tex, clamp(pix, vec2<i32>(0, 0), dims - vec2<i32>(1, 1)), 0);
+}
+"

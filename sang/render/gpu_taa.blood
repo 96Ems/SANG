@@ -66,6 +66,21 @@ const TAA_W_CAPACITY: u64 = 18u64
 const TAA_W_PIPE_MERGED: u64 = 19u64
 const TAA_W_PIPE_MODEL: u64 = 20u64
 const TAA_W_PREV_COUNT: u64 = 21u64
+const TAA_W_RESOLVE_PIPE: u64 = 22u64
+const TAA_W_COPY_PIPE: u64 = 23u64
+const TAA_W_RESOLVE_UNIFORM: u64 = 24u64
+const TAA_W_RESOLVE_GROUP0: u64 = 25u64
+const TAA_W_RESOLVE_GROUP1: u64 = 26u64
+const TAA_W_COPY_GROUP0: u64 = 27u64
+const TAA_W_COPY_GROUP1: u64 = 28u64
+const TAA_W_RESOLVE_VERSION: u64 = 29u64
+
+/// TAA resolve history base weight: how much of the previous resolve output
+/// a pixel keeps before the luma and clip adjustments.
+const TAA_HISTORY_BASE: f32 = 0.9f32
+/// Variance clip gamma (YCoCg standard deviations around the neighborhood
+/// mean); 1.0 is the Karis SIGGRAPH 2014 default.
+const TAA_CLIP_GAMMA: f32 = 1.0f32
 
 /// Halton (2,3) jitter sequence length: 8 sub-pixel offsets per cycle,
 /// indexed by the rendered-image number (taa_jittered_vp).
@@ -108,6 +123,7 @@ priv fn gpu_taa_zero_motion(mut w: Vec<u32>) {
     w[TAA_W_PIPE_MERGED] = 0u32
     w[TAA_W_PIPE_MODEL] = 0u32
     w[TAA_W_PREV_COUNT] = 0u32
+    gpu_taa_zero_resolve(mut w)
     w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
 }
 
@@ -249,6 +265,97 @@ fn GpuGraph.motion_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
         g.stats.draws += 1u64
     }
     g.cmd.end()
+}
+
+/// Zeroes the resolve machinery words.
+priv fn gpu_taa_zero_resolve(mut w: Vec<u32>) {
+    w[TAA_W_RESOLVE_PIPE] = 0u32
+    w[TAA_W_COPY_PIPE] = 0u32
+    w[TAA_W_RESOLVE_UNIFORM] = 0u32
+    w[TAA_W_RESOLVE_GROUP0] = 0u32
+    w[TAA_W_RESOLVE_GROUP1] = 0u32
+    w[TAA_W_COPY_GROUP0] = 0u32
+    w[TAA_W_COPY_GROUP1] = 0u32
+    w[TAA_W_RESOLVE_VERSION] = w[TAA_W_RESOLVE_VERSION] + 1u32
+}
+
+/// The resolve machinery: fullscreen resolve and copy pipelines, the resolve
+/// uniform and the bind groups (one per history buffer as the read source).
+/// Created on first use; recreated when the targets or the depth/G-buffer
+/// views change (the version word tracks the target generation).
+priv fn GpuGraph.need_taa_resolve(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let w = gpu_taa_words()
+    if w[TAA_W_RESOLVE_PIPE] != 0u32 && w[TAA_W_RESOLVE_VERSION] == w[TAA_W_VERSION] { return }
+    let code = GPU_ERR_GPU_INIT
+    gpu_taa_zero_resolve(mut w)
+    gpu_put_taa_words(w)
+    let tex = sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT
+    let uniform = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT
+    // Resolve group: current HDR, history, motion, depth, uniform.
+    let rlayout = gpu_bind_layout([tex, tex, tex, tex, uniform], code)?
+    let runiform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 32u64, code)?
+    // Copy group: one source texture.
+    let clayout = gpu_bind_layout([tex], code)?
+    let rshader = gpu_shader([WGSL_TAA_RESOLVE_TYPES, WGSL_TAA_RESOLVE], code)?
+    let cshader = gpu_shader([WGSL_TAA_COPY], code)?
+    let fmt = g.r.gbuffer.format
+    let rpipe = g.screen_pipeline(gpu_pipeline_layout([rlayout], code)?, rshader, "fs_resolve", fmt, 0, code)?
+    let cpipe = g.screen_pipeline(gpu_pipeline_layout([clayout], code)?, cshader, "fs_copy", fmt, 0, code)?
+    let depth_view = g.r.depth.view
+    let curr_view = g.r.gbuffer.color_view
+    let motion_view = w[TAA_W_MOTION_VIEW]
+    let h0 = w[TAA_W_HIST0_VIEW]
+    let h1 = w[TAA_W_HIST1_VIEW]
+    w[TAA_W_RESOLVE_PIPE] = rpipe
+    w[TAA_W_COPY_PIPE] = cpipe
+    w[TAA_W_RESOLVE_UNIFORM] = runiform
+    w[TAA_W_RESOLVE_GROUP0] = gpu_bind_group(rlayout, [curr_view, h0, motion_view, depth_view, runiform], code)?
+    w[TAA_W_RESOLVE_GROUP1] = gpu_bind_group(rlayout, [curr_view, h1, motion_view, depth_view, runiform], code)?
+    w[TAA_W_COPY_GROUP0] = gpu_bind_group(clayout, [h0], code)?
+    w[TAA_W_COPY_GROUP1] = gpu_bind_group(clayout, [h1], code)?
+    w[TAA_W_RESOLVE_VERSION] = w[TAA_W_VERSION]
+    gpu_put_taa_words(w)
+}
+
+/// The TAA resolve pass: blends the current jittered HDR color with the
+/// reprojected previous history into the idle history buffer, then copies the
+/// result back over the HDR color target so the downstream passes (bloom,
+/// composite) see the resolved image. No-op while the option is off or the
+/// path is not the deferred HDR one. The history ping-pongs; a zero base
+/// weight (first frame, camera cut, resize) returns the current frame
+/// bit-exact.
+fn GpuGraph.resolve_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let w0 = gpu_taa_words()
+    if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_MOTION_VIEW] == 0u32 { return }
+    if g.r.gbuffer.color_view == 0u32 || g.r.depth.view == 0u32 { return }
+    g.need_taa_resolve()?
+    let w = gpu_taa_words()
+    let read_hist = w[TAA_W_HISTORY]
+    let write_hist = if read_hist == 0u32 { 1u32 } else { 0u32 }
+    let write_view = if write_hist == 0u32 { w[TAA_W_HIST0_VIEW] } else { w[TAA_W_HIST1_VIEW] }
+    let resolve_group = if read_hist == 0u32 { w[TAA_W_RESOLVE_GROUP0] } else { w[TAA_W_RESOLVE_GROUP1] }
+    let copy_group = if write_hist == 0u32 { w[TAA_W_COPY_GROUP0] } else { w[TAA_W_COPY_GROUP1] }
+    // Resolve uniform: jitter UV of this rendered image, texel size, base
+    // weight (0 when the history was emptied), clip gamma, image index.
+    let image = w[TAA_W_IMAGE].to_u64()
+    let jitter = taa_jitter_pixels(image, TAA_JITTER_COUNT)
+    let jitter_uv = taa_jitter_ndc(jitter, g.width.to_f32(), g.height.to_f32())
+    let base = taa_history_base_weight(w[TAA_W_VALID] != 0u32, TAA_HISTORY_BASE)
+    let floats: Vec<f32> = [
+        jitter_uv.x * 0.5f32, jitter_uv.y * 0.5f32,
+        1.0f32 / g.width.to_f32(), 1.0f32 / g.height.to_f32(),
+        base, TAA_CLIP_GAMMA, image.to_f32(), 0.0f32,
+    ]
+    sang.core.render_api.GpuHost.upload_f32(w[TAA_W_RESOLVE_UNIFORM], 0u64, 4u64, floats.view_of())
+    // Resolve into the idle history buffer.
+    g.cmd.fullscreen(write_view, [0.0f32, 0.0f32, 0.0f32, 0.0f32], w[TAA_W_RESOLVE_PIPE], [resolve_group])
+    g.stats.draws += 1u64
+    // Copy the resolved image back over the HDR color target.
+    g.cmd.fullscreen(g.r.gbuffer.color_view, [0.0f32, 0.0f32, 0.0f32, 0.0f32], w[TAA_W_COPY_PIPE], [copy_group])
+    g.stats.draws += 1u64
+    // Swap the history: the buffer just written becomes the readable one.
+    w[TAA_W_HISTORY] = write_hist
+    gpu_put_taa_words(w)
 }
 
 /// Stores the frame sorted instances and palettes as the next frame previous
@@ -427,6 +534,29 @@ priv fn taa_f16(lo: u8, hi: u8) -> f32 {
         return std.f32.from_bits(sign | ((113u32 - e) << 23u32) | ((m & 0x3FFu32) << 13u32))
     }
     std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+/// Reads back a region of a history target as RGBA f32 (4 f32 per texel,
+/// row-major from (x, y)). which selects the buffer: 0 or 1. .None when the
+/// option never allocated the targets or the read fails. Debug aid, like
+/// gpu_debug_read_motion.
+pub fn gpu_debug_read_history(which: u32, x: u32, y: u32, width: u32, height: u32) -> Option<Vec<f32>> needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    let tex = if which == 0u32 { w[TAA_W_HIST0_TEX] } else { w[TAA_W_HIST1_TEX] }
+    if tex == 0u32 || width == 0u32 || height == 0u32 { return .None }
+    let texels = width.to_u64() * height.to_u64()
+    let bytes: Vec<u8> = Vec.filled(texels * 8u64, 0u8)
+    if sang.core.render_api.GpuHost.download_texture(tex, x, y, width, height, mut bytes.slice_mut(0u64, texels * 8u64)) == 0u32 { return .None }
+    let out: Vec<f32> = Vec.with_capacity(texels * 4u64)
+    let i: u64 = 0u64
+    while i < texels {
+        out.push(taa_f16(bytes[i * 8u64], bytes[i * 8u64 + 1u64]))
+        out.push(taa_f16(bytes[i * 8u64 + 2u64], bytes[i * 8u64 + 3u64]))
+        out.push(taa_f16(bytes[i * 8u64 + 4u64], bytes[i * 8u64 + 5u64]))
+        out.push(taa_f16(bytes[i * 8u64 + 6u64], bytes[i * 8u64 + 7u64]))
+        i += 1u64
+    }
+    .Some(out)
 }
 
 /// Reads back a region of the motion-vector target as UV motion pairs (2 f32

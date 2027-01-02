@@ -13,6 +13,10 @@ counter (`GpuHost.live_bytes`) is unchanged.
 - `gpu_taa_reset()` — forgets the history (camera cut, restart): the next
   frame reprojects nothing. The option flag and the allocated resources are
   kept.
+- `gpu_debug_read_motion(x, y, width, height)` — reads a region of the
+  motion-vector target back as UV motion pairs (2 f32 per texel).
+- `gpu_debug_read_history(which, x, y, width, height)` — reads a region
+  of a history target (which = 0 or 1) back as RGBA f32 (4 f32 per texel).
 
 A render-size change recreates the resources at the new size, `gpu_reset()`
 returns to the default off state and releases them, and a device change
@@ -23,7 +27,10 @@ forgets the handles so the next frame recreates them.
 While the option is on, each rendered frame also runs a motion-vector
 pass that draws the frame geometry into the RG16F target, depth tested
 (less-equal, no write) against the frame depth, and writes previous minus
-current UV per pixel:
+current UV per pixel. Both projections use the **unjittered**
+view-projections: a fixed camera and object produce an exactly zero vector
+at every image, and an object advanced by N pixels writes exactly N. Only
+the rasterization position (out.clip) carries the sub-pixel jitter.
 
 - merged static geometry: previous VP x world position (camera vector);
 - instances: previous model matrix and previous joint palette when the
@@ -33,10 +40,8 @@ current UV per pixel:
 - no previous frame (option just enabled, reset, resize): zero vector.
 
 The pass reuses the frame bind groups plus one TAA group (previous
-palettes, previous model matrices, previous identifiers, previous VP
-uniform). `gpu_debug_read_motion(x, y, width, height)` reads a region of
-the target back as UV motion pairs (2 f32 per texel) for tests and
-debugging.
+palettes, previous model matrices, previous identifiers, previous and
+current unjittered VP uniform).
 
 ## Sub-pixel jitter
 
@@ -48,7 +53,33 @@ only while the option is on, so frames stay byte-identical when off). The
 scene camera itself is never modified: culling, the SSR grid anchor
 (`ssr_grid_parity` reads `g.scene.frame.view_proj`), shadow and AO snapping,
 mouse picking and the UI projection all keep the unjittered matrix. The
-previous VP stored for the motion pass is the previous jittered VP, so
-motion vectors stay consistent with the rasterized images.
+previous VP stored for the motion pass is the previous **unjittered** VP.
 
-The resolve pass that consumes the target lands in C3.
+## Resolve pass (C3)
+
+On the deferred HDR path, a fullscreen resolve pass runs after the lighting
+(and water, reflections, effects) and before bloom and the final composite,
+in linear color. Per output pixel on the unjittered grid:
+
+- current color: the jittered HDR sample, read at the pixel;
+- motion vector: previous minus current unjittered UV, read at the
+  nearest-depth neighbor of the 3x3 neighborhood;
+- history: the previous resolve output, sampled at curr_uv + motion with a
+  sharp 5-tap filter;
+- clip: the history is clipped to the 3x3 neighborhood AABB, then to the
+  YCoCg variance (gamma = 1.0);
+- reject: disocclusion (previous depth differs, off-screen reprojection)
+  forces the history weight to zero;
+- weight: base (0.9) / (1 + luma) — bright pixels keep less history;
+- blend: current * (1 - w) + history * w; w = 0 returns the current frame
+  bit-exact (first frame, camera cut, resize, restart).
+
+The result is written to the idle history buffer (ping-pong) and copied
+back over the HDR color target so the downstream passes see the resolved
+image. The WGSL lives in `gpu_wgsl_taa_resolve.blood`; the pure mirror
+formulas are in `taa_math.blood`.
+
+The resolve runs only on the deferred HDR path; the forward path is
+unchanged. UI and text are composited after, never touched. Transparent
+objects, particles, rain and water have no motion vectors of their own:
+they get the camera vector only (reactive mask), which limits trailing.
