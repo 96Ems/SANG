@@ -1,6 +1,9 @@
 namespace sang.core.serialize
 
-// Tests of SANG save envelope encode/decode, migration and refusals.
+// Tests of SANG save envelope encode/decode, game tag, future versions,
+// chained migrations and refusals.
+
+priv const SV_GAME: u32 = 42u32
 
 priv fn sv_bytes_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
@@ -18,6 +21,12 @@ priv fn sv_bytes_eq(a: [u8], b: [u8]) -> bool {
 
 priv fn sv_no_migrate(_v: u32, _p: [u8]) -> Option<Vec<u8>> {
     .None
+}
+
+priv fn sv_always_migrate(_v: u32, p: [u8]) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(p)
+    .Some(b.into_vec())
 }
 
 priv fn sv_migrate_v1(v: u32, p: [u8]) -> Option<Vec<u8>> {
@@ -38,41 +47,43 @@ priv fn sv_code_of(e: SaveError) -> u64 {
         .Corrupt => 4u64,
         .BadFormat { .. } => 5u64,
         .NoMigration { .. } => 6u64,
+        .WrongGame { .. } => 7u64,
+        .FutureVersion { .. } => 8u64,
     }
 }
 
-priv fn sv_decode_code(bytes: std.bytes.Bytes, current: u32) -> u64 {
+priv fn sv_decode_code(bytes: std.bytes.Bytes, game: u32, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> u64 {
     try {
-        let _ = save_decode(bytes, current, sv_no_migrate)?
+        let _ = save_decode(bytes, game, current, migrate)?
         0u64
     } catch {
         e => sv_code_of(e),
     }
 }
 
-test "saves: encode then decode round trip keeps version and payload" {
+test "saves: encode then decode round trip keeps game, version and payload" {
     let p = std.bytes.of_str("level 3 hp 42")
-    let enc = save_encode(7u32, p.view_of())
-    let d = save_decode(std.bytes.Bytes.from_vec(enc), 7u32, sv_no_migrate)?
+    let enc = save_encode(SV_GAME, 7u32, p.view_of())
+    let d = save_decode(std.bytes.Bytes.from_vec(enc), SV_GAME, 7u32, sv_no_migrate)?
     assert d.version == 7u32
     assert sv_bytes_eq(d.payload.view_of(), p.view_of())
 }
 
-test "saves: decode refuses bad magic, truncation, length lies, corruption and bad format" {
+test "saves: decode refuses bad magic, truncation, length lies, corruption, bad format, wrong game and future version" {
     let p = std.bytes.of_str("level 3 hp 42")
-    let enc = save_encode(7u32, p.view_of())
+    let enc = save_encode(SV_GAME, 7u32, p.view_of())
     let bad = std.bytes.Bytes.from_vec(enc.clone())
     bad.set(0u64, 88u8)
-    assert sv_decode_code(bad, 7u32) == 1u64
+    assert sv_decode_code(bad, SV_GAME, 7u32, sv_no_migrate) == 1u64
     let t = std.bytes.Bytes.from_vec(enc.clone())
     t.truncate(20u64)
-    assert sv_decode_code(t, 7u32) == 2u64
+    assert sv_decode_code(t, SV_GAME, 7u32, sv_no_migrate) == 2u64
     let l = std.bytes.Bytes.from_vec(enc.clone())
     l.push_byte(0u8)
-    assert sv_decode_code(l, 7u32) == 3u64
+    assert sv_decode_code(l, SV_GAME, 7u32, sv_no_migrate) == 3u64
     let c = std.bytes.Bytes.from_vec(enc.clone())
-    c.set(32u64, 9u8)
-    assert sv_decode_code(c, 7u32) == 4u64
+    c.set(36u64, 9u8)
+    assert sv_decode_code(c, SV_GAME, 7u32, sv_no_migrate) == 4u64
     let f = std.bytes.Bytes.new()
     let j = 0u64
     while j < 8u64 {
@@ -80,24 +91,106 @@ test "saves: decode refuses bad magic, truncation, length lies, corruption and b
         j += 1u64
     }
     f.push_u32_le(99u32)
+    f.push_u32_le(SV_GAME)
     f.push_u32_le(7u32)
     f.push_u64_le(0u64)
     f.push_u64_le(0u64)
-    assert sv_decode_code(f, 7u32) == 5u64
+    assert sv_decode_code(f, SV_GAME, 7u32, sv_no_migrate) == 5u64
+    let foreign = save_encode(99u32, 7u32, p.view_of())
+    assert sv_decode_code(std.bytes.Bytes.from_vec(foreign), SV_GAME, 7u32, sv_no_migrate) == 7u64
+    let future = save_encode(SV_GAME, 9u32, p.view_of())
+    assert sv_decode_code(std.bytes.Bytes.from_vec(future), SV_GAME, 7u32, sv_always_migrate) == 8u64
 }
 
 test "saves: migration runs only across versions and can refuse" {
     let p = std.bytes.of_str("v1 payload")
-    let enc = save_encode(1u32, p.view_of())
-    let d = save_decode(std.bytes.Bytes.from_vec(enc.clone()), 1u32, sv_no_migrate)?
+    let enc = save_encode(SV_GAME, 1u32, p.view_of())
+    let d = save_decode(std.bytes.Bytes.from_vec(enc.clone()), SV_GAME, 1u32, sv_no_migrate)?
     assert d.version == 1u32
     assert sv_bytes_eq(d.payload.view_of(), p.view_of())
-    let d2 = save_decode(std.bytes.Bytes.from_vec(enc.clone()), 2u32, sv_migrate_v1)?
+    let d2 = save_decode(std.bytes.Bytes.from_vec(enc.clone()), SV_GAME, 2u32, sv_migrate_v1)?
     assert d2.version == 1u32
     let e = std.bytes.Bytes.new()
     e.push_bytes(p.view_of())
     e.push_byte(255u8)
     let ev = e.into_vec()
     assert sv_bytes_eq(d2.payload.view_of(), ev.view_of())
-    assert sv_decode_code(std.bytes.Bytes.from_vec(enc), 2u32) == 6u64
+    assert sv_decode_code(std.bytes.Bytes.from_vec(enc), SV_GAME, 2u32, sv_no_migrate) == 6u64
+}
+
+priv fn sv_edge_aa(from: u32, to: u32, p: [u8]) -> Option<Vec<u8>> {
+    if from != 1u32 || to != 2u32 {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(p)
+    b.push_byte(170u8)
+    .Some(b.into_vec())
+}
+
+priv fn sv_edge_bb(from: u32, to: u32, p: [u8]) -> Option<Vec<u8>> {
+    if from != 2u32 || to != 3u32 {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(p)
+    b.push_byte(187u8)
+    .Some(b.into_vec())
+}
+
+priv fn sv_edge_dispatch(from: u32, to: u32, p: [u8]) -> Option<Vec<u8>> {
+    if from == 1u32 && to == 2u32 {
+        return sv_edge_aa(from, to, p)
+    }
+    if from == 2u32 && to == 3u32 {
+        return sv_edge_bb(from, to, p)
+    }
+    .None
+}
+
+priv fn sv_no_edge(_from: u32, _to: u32, _p: [u8]) -> Option<Vec<u8>> {
+    .None
+}
+
+priv fn sv_edges() -> Vec<SaveStep> {
+    let s: Vec<SaveStep> = []
+    s.push(SaveStep { from: 1u32, to: 2u32 })
+    s.push(SaveStep { from: 2u32, to: 3u32 })
+    s
+}
+
+test "saves: the migration chain walks v1 -> v2 -> v3 in order and refuses broken chains" {
+    let p = std.bytes.of_str("x")
+    let full = save_migrate_chain(sv_edges().view_of(), 1u32, 3u32, p.view_of(), sv_edge_dispatch)
+    assert full is .Some
+    let f = full ?? Vec.new()
+    let expect = std.bytes.Bytes.new()
+    expect.push_bytes(p.view_of())
+    expect.push_byte(170u8)
+    expect.push_byte(187u8)
+    let ev = expect.into_vec()
+    assert sv_bytes_eq(f.view_of(), ev.view_of())
+    let partial = save_migrate_chain(sv_edges().view_of(), 1u32, 2u32, p.view_of(), sv_edge_dispatch)
+    assert partial is .Some
+    let pf = partial ?? Vec.new()
+    let expect2 = std.bytes.Bytes.new()
+    expect2.push_bytes(p.view_of())
+    expect2.push_byte(170u8)
+    let ev2 = expect2.into_vec()
+    assert sv_bytes_eq(pf.view_of(), ev2.view_of())
+    let same = save_migrate_chain(sv_edges().view_of(), 2u32, 2u32, p.view_of(), sv_edge_dispatch)
+    assert same is .Some
+    let samev = same ?? Vec.new()
+    assert sv_bytes_eq(samev.view_of(), p.view_of())
+    let broken: Vec<SaveStep> = []
+    broken.push(SaveStep { from: 1u32, to: 2u32 })
+    assert save_migrate_chain(broken.view_of(), 1u32, 3u32, p.view_of(), sv_edge_dispatch) is .None
+    assert save_migrate_chain(sv_edges().view_of(), 3u32, 1u32, p.view_of(), sv_edge_dispatch) is .None
+    let stall: Vec<SaveStep> = []
+    stall.push(SaveStep { from: 1u32, to: 1u32 })
+    assert save_migrate_chain(stall.view_of(), 1u32, 2u32, p.view_of(), sv_edge_dispatch) is .None
+    let refusing: Vec<SaveStep> = []
+    refusing.push(SaveStep { from: 1u32, to: 2u32 })
+    refusing.push(SaveStep { from: 2u32, to: 3u32 })
+    assert save_migrate_chain(refusing.view_of(), 1u32, 3u32, p.view_of(), sv_no_edge) is .None
 }

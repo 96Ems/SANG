@@ -121,10 +121,10 @@ The V1 split extracts pure core packages under `sang/core/`:
   `sang.core.time.advance_fixed(mut clock, now)`.
 - `sang.core.serialize` (`sang/core/serialize/`, `caps: []`, no deps):
   save envelope codec (`sang/core/serialize/saves.blood`: `save_encode`, `save_decode`,
-  `SaveError`, `SaveData`).
+  `SaveError`, `SaveData`, `SaveStep`, `save_migrate_chain`).
 - `sang.core.io` (`sang/core/io/`, `caps: [.Fs]`, dep `sang.core.serialize`):
   atomic save files and per-user folders (`sang/core/io/saves_io.blood`: `save_read_file`,
-  `save_read`, `save_write`, `save_location`, `save_ensure_dir`, `SaveRead`,
+  `save_read`, `save_write`, `save_write_checked`, `save_location`, `save_ensure_dir`, `SaveRead`,
   `SaveLocation`).
 - `sang.core.input` (`sang/core/input/`, `caps: []`, no deps): pure input
   state and bindings (`InputEvent`, `KeysState`, actions, `MouseState`,
@@ -518,7 +518,8 @@ are real memory costs.
 
 ### Game services
 - **Save files** (packages `sang.core.serialize` and `sang.core.io`): atomic,
-  versioned, with a backup copy, corruption detection and explicit migration.
+  versioned and game-tagged, with a backup copy, corruption detection, chained pure
+  migrations and guarded writes that never overwrite an unreadable original.
 - **Hot reload** (`sang/core/resources/reload.blood`): models and textures reload while the game
   runs, during development only; an invalid file keeps the previous version.
 

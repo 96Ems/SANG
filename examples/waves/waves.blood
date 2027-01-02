@@ -4,12 +4,18 @@
 ///
 /// Build and run from the repository root:
 ///   ./scripts/blood build waves.main --release -o out/waves
-///   env -u LD_LIBRARY_PATH ./out/waves [F|W|R ...]
+///   env -u LD_LIBRARY_PATH ./out/waves [F|W|R|S|L ...]
 ///
 /// Commands, one per tick: F fires at the closest enemy in range, W waits,
-/// R restarts the run (the id book persists, so ids are never reused).
+/// R restarts the run (the id book persists, so ids are never reused),
+/// S saves the run so far to the per-user slot, L loads it back and
+/// continues from the verified fingerprint. Saves use the versioned
+/// sang.core.serialize/sang.core.io envelope (game-tagged, format 2): the
+/// payload is the state fingerprint then the replay bytes, and a version 1
+/// payload (raw replay bytes) migrates through the pure chain.
 /// Prints one line with the final status; exit codes: 0 playing or victory,
-/// 4 defeat, 2 invalid command, broken prefab data or id exhaustion.
+/// 4 defeat, 2 invalid command, broken prefab data, id exhaustion or a
+/// refused save/load.
 namespace waves
 
 /// Commands as input words, one per tick.
@@ -475,42 +481,207 @@ priv fn waves_log(words: [u32]) -> sang.proofs.ReplayLog {
     log
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        let log = sang.proofs.replay_new(WAVES_SEED)
-        let invalid = false
-        let i = 0u64
-        while i < args.len() {
-            let a = args[i]
+/// Save game identity and current save version. A version 1 payload was the
+/// raw replay bytes; a version 2 payload prepends the 8-byte little-endian
+/// state fingerprint, and the pure chain migrates 1 -> 2.
+priv const WAVES_GAME_ID: u32 = 0x57415645u32
+priv const WAVES_GAME_VERSION: u32 = 2u32
+
+/// The typed refusal of a save payload that does not match this game.
+@derive(Copy)
+priv enum WavesLoadError {
+    BadPayload
+    FingerprintMismatch { expected: u64, actual: u64 }
+}
+
+priv fn waves_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
+    let r = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        r = r | (b.byte(at + i).to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    r
+}
+
+/// The save payload of a run: the state fingerprint, then the replay bytes
+/// of the words played so far. Loading replays the words and verifies the
+/// fingerprint before continuing, so a corrupted or foreign payload is
+/// refused instead of silently continuing on a wrong state.
+priv fn waves_save_payload(s: WavesState, log: sang.proofs.ReplayLog) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(waves_hash(s))
+    let enc = sang.proofs.replay_encode(log)
+    b.push_bytes(enc.view_of())
+    b.into_vec()
+}
+
+priv fn waves_load_payload(payload: std.bytes.Bytes) -> (WavesState, sang.proofs.ReplayLog) fails { WavesLoadError, sang.proofs.ReplayError, sang.game.PrefabError, sang.game.IdError } {
+    if payload.len() < 8u64 {
+        fail .BadPayload
+    }
+    let expected = waves_u64_le(payload, 0u64)
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(payload.view_range(8u64, payload.len()))
+    let log = sang.proofs.replay_decode(rest)?
+    let (state, _) = waves_play(log)?
+    let actual = waves_hash(state)
+    if actual != expected {
+        fail .FingerprintMismatch { expected: expected, actual: actual }
+    }
+    (state, log)
+}
+
+/// The pure migration edges of the save payload, walked by
+/// sang.core.serialize.save_migrate_chain.
+priv fn waves_steps() -> Vec<sang.core.serialize.SaveStep> {
+    let s: Vec<sang.core.serialize.SaveStep> = []
+    s.push(sang.core.serialize.SaveStep { from: 1u32, to: 2u32 })
+    s
+}
+
+/// One migration edge: a version 1 payload (raw replay bytes) becomes a
+/// version 2 payload (fingerprint then replay bytes). The fingerprint is
+/// recomputed by replaying the words, so the migration stays pure.
+priv fn waves_apply_edge(from: u32, to: u32, payload: [u8]) -> Option<Vec<u8>> {
+    if from != 1u32 || to != 2u32 {
+        return .None
+    }
+    let log: Option<sang.proofs.ReplayLog> = try {
+        let pb = std.bytes.Bytes.new()
+        pb.push_bytes(payload)
+        let lg = sang.proofs.replay_decode(pb)?
+        .Some(lg)
+    } catch {
+        sang.proofs.ReplayError.BadMagic | sang.proofs.ReplayError.Truncated | sang.proofs.ReplayError.BadLength { .. } | sang.proofs.ReplayError.Corrupt | sang.proofs.ReplayError.BadFormat { .. } => .None,
+    }
+    if log is .None {
+        return .None
+    }
+    let lg = log ?? sang.proofs.replay_new(0u64)
+    let played: Option<WavesState> = try {
+        let (state, _) = waves_play(lg)?
+        .Some(state)
+    } catch {
+        sang.game.PrefabError.UnknownModel { .. } | sang.game.PrefabError.UnknownVariant { .. } | sang.game.PrefabError.UnknownField { .. } | sang.game.PrefabError.DuplicateField { .. } | sang.game.PrefabError.TypeMismatch { .. } | sang.game.IdError.Exhausted => .None,
+    }
+    match move played {
+        .None => .None,
+        .Some(state) => {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(waves_hash(state))
+            b.push_bytes(payload)
+            .Some(b.into_vec())
+        },
+    }
+}
+
+/// The migration callback given to the save envelope: the pure chain.
+priv fn waves_migrate(from: u32, payload: [u8]) -> Option<Vec<u8>> {
+    sang.core.serialize.save_migrate_chain(waves_steps().view_of(), from, WAVES_GAME_VERSION, payload, waves_apply_edge)
+}
+
+/// Prints the final status line and answers the exit code: 0 playing or
+/// victory, 4 defeat, 2 on an id error.
+priv fn waves_report(state: WavesState, fingerprints: Vec<u64>) -> u8 needs { std.sys.Stdio } {
+    let status = waves_status_name(waves_status(state))
+    let status_text = if state.id_error is .Some { "id_exhausted" } else { status }
+    let last = if fingerprints.len() > 0u64 { fingerprints[fingerprints.len() - 1u64] } else { 0u64 }
+    let line = "status=${status_text} tick=${state.tick} wave=${state.wave} base_health=${state.base_health} enemies=${state.enemies.len()} fingerprint=${last}"
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+    let status_code = if waves_status(state) == .Defeat { 4u8 } else { 0u8 }
+    if state.id_error is .Some { 2u8 } else { status_code }
+}
+
+/// The plain run: one word per argument, no save file involved.
+priv fn waves_main_plain(args: [str]) -> u8 needs { std.sys.Stdio } fails { sang.game.PrefabError, sang.game.IdError } {
+    let log = sang.proofs.replay_new(WAVES_SEED)
+    let i = 0u64
+    while i < args.len() {
+        let word = match args[i] {
+            "F" => WAVES_WORD_FIRE,
+            "W" => WAVES_WORD_WAIT,
+            "R" => WAVES_WORD_RESTART,
+            _ => 0u32,
+        }
+        sang.proofs.replay_push(mut log, word)
+        i += 1u64
+    }
+    let (state, fingerprints) = waves_play(log)?
+    waves_report(state, fingerprints)
+}
+
+/// The run with save commands: S writes the run so far to the per-user
+/// slot, L loads it back (verifying the fingerprint) and continues.
+priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError, std.sys.IoError, sang.core.serialize.SaveError, sang.proofs.ReplayError, WavesLoadError } {
+    let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
+    let path = sang.core.io.SaveLocation.path(l, "run")
+    let state = waves_initial()?
+    let log = sang.proofs.replay_new(WAVES_SEED)
+    let chain = sang.proofs.proof_chain_new(WAVES_SEED)
+    let fingerprints: Vec<u64> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "S" {
+            sang.core.io.save_ensure_dir(l)?
+            let payload = waves_save_payload(state, log)
+            sang.core.io.save_write_checked(path, WAVES_GAME_ID, WAVES_GAME_VERSION, payload.view_of(), WAVES_GAME_VERSION, waves_migrate)?
+        } else if a == "L" {
+            let r = sang.core.io.save_read(path, WAVES_GAME_ID, WAVES_GAME_VERSION, waves_migrate)?
+            let (loaded_state, loaded_log) = waves_load_payload(std.bytes.Bytes.from_vec(r.payload))?
+            state = loaded_state
+            log = loaded_log
+            chain = sang.proofs.proof_chain_new(log.seed)
+            fingerprints = Vec.new()
+        } else {
             let word = match a {
                 "F" => WAVES_WORD_FIRE,
                 "W" => WAVES_WORD_WAIT,
                 "R" => WAVES_WORD_RESTART,
-                _ => {
-                    invalid = true
-                    0u32
-                },
-            }
-            if invalid {
-                break
+                _ => 0u32,
             }
             sang.proofs.replay_push(mut log, word)
+            let cmd = waves_map(word)
+            state = waves_step(move state, move cmd)
+            fingerprints.push(sang.proofs.proof_chain_step(mut chain, waves_hash(state)))
+        }
+        i += 1u64
+    }
+    waves_report(state, fingerprints)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let invalid = false
+        let has_io = false
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a != "F" && a != "W" && a != "R" && a != "S" && a != "L" {
+                invalid = true
+            }
+            if a == "S" || a == "L" {
+                has_io = true
+            }
             i += 1u64
         }
         if invalid {
             let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
             return 2u8
         }
+        let loc = sang.core.io.save_location("waves")
+        if has_io && loc is .None {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=no_save_dir\n")) ?? ()
+            return 2u8
+        }
         let code = try {
-            let (state, fingerprints) = waves_play(log)?
-            let status = waves_status_name(waves_status(state))
-            let status_text = if state.id_error is .Some { "id_exhausted" } else { status }
-            let last = if fingerprints.len() > 0u64 { fingerprints[fingerprints.len() - 1u64] } else { 0u64 }
-            let line = "status=${status_text} tick=${state.tick} wave=${state.wave} base_health=${state.base_health} enemies=${state.enemies.len()} fingerprint=${last}"
-            let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
-            let status_code = if waves_status(state) == .Defeat { 4u8 } else { 0u8 }
-            if state.id_error is .Some { 2u8 } else { status_code }
+            if has_io {
+                waves_main_io(args.view_of(), loc)?
+            } else {
+                waves_main_plain(args.view_of())?
+            }
         } catch {
             sang.game.PrefabError.UnknownModel { .. }
             | sang.game.PrefabError.UnknownVariant { .. }
@@ -519,6 +690,31 @@ pub fn main() -> u8 {
             | sang.game.PrefabError.TypeMismatch { .. } => 2u8,
             sang.game.IdError.Exhausted => {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=id_exhausted\n")) ?? ()
+                2u8
+            },
+            std.sys.IoError { .. } => {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=io_error\n")) ?? ()
+                2u8
+            },
+            sang.core.serialize.SaveError.BadMagic
+            | sang.core.serialize.SaveError.Truncated
+            | sang.core.serialize.SaveError.BadLength { .. }
+            | sang.core.serialize.SaveError.Corrupt
+            | sang.core.serialize.SaveError.BadFormat { .. }
+            | sang.core.serialize.SaveError.WrongGame { .. }
+            | sang.core.serialize.SaveError.FutureVersion { .. }
+            | sang.core.serialize.SaveError.NoMigration { .. } => {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=save_refused\n")) ?? ()
+                2u8
+            },
+            sang.proofs.ReplayError.BadMagic
+            | sang.proofs.ReplayError.Truncated
+            | sang.proofs.ReplayError.BadLength { .. }
+            | sang.proofs.ReplayError.Corrupt
+            | sang.proofs.ReplayError.BadFormat { .. }
+            | WavesLoadError.BadPayload
+            | WavesLoadError.FingerprintMismatch { .. } => {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
                 2u8
             },
         }

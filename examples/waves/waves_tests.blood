@@ -282,3 +282,126 @@ test "waves: an id error is recorded as typed data and freezes the run" {
     let (state, _) = waves_play(waves_log(win_words().view_of()))?
     assert state.id_error is .None
 }
+
+
+// --- Save files: versioned game-tagged envelope, chained pure migration,
+// --- guarded writes, mid-run save/reload (point 20).
+
+priv fn waves_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// 0 on success, 10 on an io error, 1..8 the typed save refusal.
+priv fn waves_read_code(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let _ = sang.core.io.save_read(path, WAVES_GAME_ID, WAVES_GAME_VERSION, waves_migrate)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 10u64,
+        sang.core.serialize.SaveError.BadMagic => 1u64,
+        sang.core.serialize.SaveError.Truncated => 2u64,
+        sang.core.serialize.SaveError.BadLength { .. } => 3u64,
+        sang.core.serialize.SaveError.Corrupt => 4u64,
+        sang.core.serialize.SaveError.BadFormat { .. } => 5u64,
+        sang.core.serialize.SaveError.WrongGame { .. } => 6u64,
+        sang.core.serialize.SaveError.FutureVersion { .. } => 7u64,
+        sang.core.serialize.SaveError.NoMigration { .. } => 8u64,
+    }
+}
+
+/// 0 on success, 10 on an io error, 1..8 the typed save refusal.
+priv fn waves_guard_code(path: str, payload: [u8]) -> u64 needs { std.sys.Fs } {
+    try {
+        sang.core.io.save_write_checked(path, WAVES_GAME_ID, WAVES_GAME_VERSION, payload, WAVES_GAME_VERSION, waves_migrate)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 10u64,
+        sang.core.serialize.SaveError.BadMagic => 1u64,
+        sang.core.serialize.SaveError.Truncated => 2u64,
+        sang.core.serialize.SaveError.BadLength { .. } => 3u64,
+        sang.core.serialize.SaveError.Corrupt => 4u64,
+        sang.core.serialize.SaveError.BadFormat { .. } => 5u64,
+        sang.core.serialize.SaveError.WrongGame { .. } => 6u64,
+        sang.core.serialize.SaveError.FutureVersion { .. } => 7u64,
+        sang.core.serialize.SaveError.NoMigration { .. } => 8u64,
+    }
+}
+
+test "waves: a saved mid-run party reloads and continues identically to the uninterrupted run" {
+    provide { std.sys.MemFs } {
+        let log = waves_log(win_words().view_of())
+        let half = sang.proofs.replay_prefix(log, 8u64)
+        let (s1, _) = waves_play(half)?
+        let payload = waves_save_payload(s1, half)
+        sang.core.io.save_write_checked("run.sav", WAVES_GAME_ID, WAVES_GAME_VERSION, payload.view_of(), WAVES_GAME_VERSION, waves_migrate)?
+        let r = sang.core.io.save_read("run.sav", WAVES_GAME_ID, WAVES_GAME_VERSION, waves_migrate)?
+        assert !r.recovered
+        assert r.version == WAVES_GAME_VERSION
+        let (s2, log2) = waves_load_payload(std.bytes.Bytes.from_vec(r.payload))?
+        assert sang.proofs.replay_len(log2) == 8u64
+        assert waves_hash(s2) == waves_hash(s1)
+        let tail = waves_tail(log, 8u64)
+        let (sa, fa) = waves_continue(move s1, tail)
+        let (sb, fb) = waves_continue(move s2, tail)
+        assert sang.proofs.proof_first_divergence(fa.view_of(), fb.view_of()) is .None
+        assert waves_status(sa) == .Victory
+        assert waves_status(sb) == .Victory
+        assert waves_hash(sa) == waves_hash(sb)
+    }
+}
+
+test "waves: a save from another game, a future version or a corrupt file is refused typed and never overwritten" {
+    provide { std.sys.MemFs } {
+        let log = waves_log(win_words().view_of())
+        let half = sang.proofs.replay_prefix(log, 8u64)
+        let (s1, _) = waves_play(half)?
+        let payload = waves_save_payload(s1, half)
+        sang.core.io.save_write("foreign.sav", 99u32, 1u32, payload.view_of())?
+        assert waves_read_code("foreign.sav") == 6u64
+        assert waves_guard_code("foreign.sav", payload.view_of()) == 6u64
+        let d = sang.core.io.save_read_file("foreign.sav", 99u32, 1u32, waves_migrate)?
+        assert waves_bytes_eq(d.payload.view_of(), payload.view_of())
+        sang.core.io.save_write("future.sav", WAVES_GAME_ID, 99u32, payload.view_of())?
+        assert waves_read_code("future.sav") == 7u64
+        assert waves_guard_code("future.sav", payload.view_of()) == 7u64
+        let d2 = sang.core.io.save_read_file("future.sav", WAVES_GAME_ID, 99u32, waves_migrate)?
+        assert waves_bytes_eq(d2.payload.view_of(), payload.view_of())
+        let junk = std.bytes.of_str("junk")
+        std.sys.Fs.write("corrupt.sav", junk)?
+        assert waves_read_code("corrupt.sav") == 2u64
+        assert waves_guard_code("corrupt.sav", payload.view_of()) == 2u64
+        let raw = std.sys.Fs.read_regular_bounded("corrupt.sav", sang.core.serialize.SAVE_MAX_BYTES)?
+        assert waves_bytes_eq(raw.view_of(), junk.view_of())
+    }
+}
+
+test "waves: a version 1 save migrates through the pure chain and continues identically" {
+    provide { std.sys.MemFs } {
+        let log = waves_log(win_words().view_of())
+        let half = sang.proofs.replay_prefix(log, 8u64)
+        let (s1, _) = waves_play(half)?
+        let legacy = sang.proofs.replay_encode(half)
+        sang.core.io.save_write("legacy.sav", WAVES_GAME_ID, 1u32, legacy.view_of())?
+        let r = sang.core.io.save_read("legacy.sav", WAVES_GAME_ID, WAVES_GAME_VERSION, waves_migrate)?
+        assert r.version == 1u32
+        let (s2, log2) = waves_load_payload(std.bytes.Bytes.from_vec(r.payload))?
+        assert sang.proofs.replay_len(log2) == 8u64
+        assert waves_hash(s2) == waves_hash(s1)
+        let tail = waves_tail(log, 8u64)
+        let (sa, fa) = waves_continue(move s1, tail)
+        let (sb, fb) = waves_continue(move s2, tail)
+        assert sang.proofs.proof_first_divergence(fa.view_of(), fb.view_of()) is .None
+        assert waves_hash(sa) == waves_hash(sb)
+        assert waves_status(sa) == .Victory
+    }
+}

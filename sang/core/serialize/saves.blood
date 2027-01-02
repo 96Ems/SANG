@@ -1,16 +1,17 @@
 /// Versioned save files: atomic writes with a backup copy, corruption
-/// detection, explicit migration between game versions, and the per-user
-/// save folder on Linux and Windows.
+/// detection, explicit chained migration between game versions, and the
+/// per-user save folder on Linux and Windows.
 ///
 /// A save file is a small envelope around the game payload:
 ///
 ///   offset  size  content
 ///   0       8     magic "SANGSAVE"
 ///   8       4     envelope format version (SAVE_FORMAT), little endian
-///   12      4     game version of the payload, little endian
-///   16      8     payload length in bytes, little endian
-///   24      8     FNV-1a 64 checksum of the payload, little endian
-///   32      ..    payload
+///   12      4     game id, little endian
+///   16      4     game version of the payload, little endian
+///   20      8     payload length in bytes, little endian
+///   28      8     FNV-1a 64 checksum of the payload, little endian
+///   36      ..    payload
 ///
 /// save_write never exposes a half-written file: the new bytes go to an
 /// exclusive sibling staging file, are flushed to stable storage, and are
@@ -21,6 +22,11 @@
 /// any point therefore leaves a readable version; the tests cut the write
 /// at every single byte and check it.
 ///
+/// save_write_checked additionally refuses to overwrite an existing file
+/// that does not decode with the game's own reading context (another game,
+/// a future version, corruption, no migration path): the typed error is
+/// raised and the original bytes stay untouched.
+///
 /// save_location picks the per-user folder: the APPDATA directory plus the
 /// app name when APPDATA is set (Windows), else XDG_DATA_HOME plus the app
 /// name, else HOME plus /.local/share plus the app name. Accents and spaces
@@ -30,10 +36,10 @@ namespace sang.core.serialize
 
 
 /// Envelope format version written by save_encode and required by save_decode.
-pub const SAVE_FORMAT: u32 = 1u32
+pub const SAVE_FORMAT: u32 = 2u32
 /// Reads refuse files larger than this many bytes (64 MiB).
 pub const SAVE_MAX_BYTES: u64 = 67108864u64
-priv const SAVE_HEADER: u64 = 32u64
+priv const SAVE_HEADER: u64 = 36u64
 priv const SAVE_MAGIC: [u8; 8] = [83u8, 65u8, 78u8, 71u8, 83u8, 65u8, 86u8, 69u8]
 
 /// Why a save file was refused.
@@ -44,6 +50,8 @@ pub enum SaveError {
     BadLength { declared: u64, actual: u64 },
     Corrupt,
     BadFormat { found: u32 },
+    WrongGame { found: u32, expected: u32 },
+    FutureVersion { found: u32, current: u32 },
     NoMigration { from: u32, to: u32 },
 }
 
@@ -52,6 +60,14 @@ pub enum SaveError {
 pub struct SaveData {
     pub version: u32,
     pub payload: Vec<u8>,
+}
+
+/// One pure migration edge: payloads of game version from become game
+/// version to through the game's apply function.
+@derive(Copy)
+pub struct SaveStep {
+    pub from: u32,
+    pub to: u32,
 }
 
 @overflow(wrap)
@@ -79,8 +95,9 @@ priv fn sv_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
     r
 }
 
-/// Encodes payload as a save file envelope for game version version.
-pub fn save_encode(version: u32, payload: [u8]) -> Vec<u8> {
+/// Encodes payload as a save file envelope for game game and game version
+/// version.
+pub fn save_encode(game: u32, version: u32, payload: [u8]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     let i = 0u64
     while i < 8u64 {
@@ -88,6 +105,7 @@ pub fn save_encode(version: u32, payload: [u8]) -> Vec<u8> {
         i += 1u64
     }
     w.push_u32_le(SAVE_FORMAT)
+    w.push_u32_le(game)
     w.push_u32_le(version)
     w.push_u64_le(payload.len())
     w.push_u64_le(sv_fnv1a(payload))
@@ -95,11 +113,13 @@ pub fn save_encode(version: u32, payload: [u8]) -> Vec<u8> {
     w.into_vec()
 }
 
-/// Decodes a save file envelope. When the stored version differs from
-/// current, migrate is called with the stored version and the payload; it
-/// must answer the payload for current, or .None to refuse with
-/// SaveError.NoMigration. migrate is not called when the versions match.
-pub fn save_decode(bytes: std.bytes.Bytes, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveData fails { SaveError } {
+/// Decodes a save file envelope for game game. A stored version in the
+/// future is refused with SaveError.FutureVersion before any migration
+/// runs. When the stored version differs from current, migrate is called
+/// with the stored version and the payload and must answer the payload for
+/// current, or .None to refuse with SaveError.NoMigration. migrate is not
+/// called when the versions match.
+pub fn save_decode(bytes: std.bytes.Bytes, game: u32, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveData fails { SaveError } {
     if bytes.len() < SAVE_HEADER {
         fail .Truncated
     }
@@ -114,9 +134,13 @@ pub fn save_decode(bytes: std.bytes.Bytes, current: u32, migrate: fn(u32, [u8]) 
     if format != SAVE_FORMAT {
         fail .BadFormat { found: format }
     }
-    let version = sv_u32_le(bytes, 12u64)
-    let declared = sv_u64_le(bytes, 16u64)
-    let checksum = sv_u64_le(bytes, 24u64)
+    let found_game = sv_u32_le(bytes, 12u64)
+    if found_game != game {
+        fail .WrongGame { found: found_game, expected: game }
+    }
+    let version = sv_u32_le(bytes, 16u64)
+    let declared = sv_u64_le(bytes, 20u64)
+    let checksum = sv_u64_le(bytes, 28u64)
     let actual = bytes.len() - SAVE_HEADER
     if declared != actual {
         fail .BadLength { declared: declared, actual: actual }
@@ -124,6 +148,9 @@ pub fn save_decode(bytes: std.bytes.Bytes, current: u32, migrate: fn(u32, [u8]) 
     let body = bytes.view_range(SAVE_HEADER, bytes.len())
     if sv_fnv1a(body) != checksum {
         fail .Corrupt
+    }
+    if version > current {
+        fail .FutureVersion { found: version, current: current }
     }
     if version == current {
         let p = std.bytes.Bytes.new()
@@ -135,4 +162,56 @@ pub fn save_decode(bytes: std.bytes.Bytes, current: u32, migrate: fn(u32, [u8]) 
         fail .NoMigration { from: version, to: current }
     }
     SaveData { version: version, payload: migrated ?? Vec.new() }
+}
+
+/// Walks the pure migration chain from game version from to game version
+/// to, applying each edge's transform in order through apply. Answers .None
+/// when from is in the future, when no edge leaves the current version,
+/// when an edge does not advance, or when an edge's transform refuses.
+/// from == to answers the payload unchanged.
+pub fn save_migrate_chain(steps: [SaveStep], from: u32, to: u32, payload: [u8], apply: fn(u32, u32, [u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if from == to {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(payload)
+        return .Some(b.into_vec())
+    }
+    if from > to {
+        return .None
+    }
+    let cur = from
+    let acc = std.bytes.Bytes.new()
+    acc.push_bytes(payload)
+    let walked = 0u64
+    while cur < to {
+        if walked >= steps.len() {
+            return .None
+        }
+        let advanced = false
+        let i = 0u64
+        while i < steps.len() {
+            let st = steps[i]
+            if st.from == cur {
+                if st.to <= cur {
+                    return .None
+                }
+                let next = apply(st.from, st.to, acc.view_of())
+                if next is .None {
+                    return .None
+                }
+                acc = std.bytes.Bytes.from_vec(next ?? Vec.new())
+                cur = st.to
+                advanced = true
+                break
+            }
+            i += 1u64
+        }
+        if !advanced {
+            return .None
+        }
+        walked += 1u64
+    }
+    if cur != to {
+        return .None
+    }
+    .Some(acc.into_vec())
 }
