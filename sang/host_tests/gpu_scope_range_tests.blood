@@ -1,0 +1,103 @@
+namespace sang.host_tests
+
+// Behavioral proof of the scope range layout. With 336 live models the next
+// upload takes slot 336, whose geometry scope used to equal the scope of
+// texture slot 0 (64 + 336 = 400 = 400 + 0): freeing that texture retired the
+// model's GPU buffers, and the next frame that drew the model failed silently
+// at command recording (offscreen capture error 20). The 336 dummies are
+// never drawn, so only the victim is materialized and the test stays fast.
+// Reuses the pw_* helpers of gpu_prewarm_tests.blood (same package).
+
+priv fn sc_triangle(half: f32) -> sang.render.GpuModelData {
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(3u64),
+        indices: [0u32, 1u32, 2u32],
+        materials: [sang.core.render_api.GpuModelMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: 0u64,
+        primitive_count: 1u64,
+    }
+    let corners: Vec<math.Vec3> = [
+        math.Vec3.new(-half, -half, 0.0f32),
+        math.Vec3.new(half, -half, 0.0f32),
+        math.Vec3.new(0.0f32, half, 0.0f32),
+    ]
+    for c in corners {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: c,
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
+test "gpu scopes: model slot 336 survives a texture slot 0 free" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        let w = 64u64
+        let h = 64u64
+        let sh = ui.Window.open(w.to_f32(), h.to_f32(), "gpu-scope-336", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        pw_boot(mut sh, no_text.view_of())
+        defer sang.scene.render.gpu_detach()
+        // Slots 0..335 stay occupied by dummies that are never drawn; the
+        // victim takes slot 336 (first-free allocation, 337 live models).
+        let dummies: Vec<u64> = Vec.with_capacity<u64>(336u64)
+        for _ in 0..336u64 {
+            let id = sang.render.gpu_upload_static_model(sc_triangle(0.5f32))
+            assert id != 0u64
+            dummies.push(id)
+        }
+        let victim = sang.render.gpu_upload_static_model(sc_triangle(1.0f32))
+        assert victim != 0u64
+        assert sang.render.gpu_draw_stats().models == 337u64
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        let pose = sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(0.0f32, 0.0f32, 0.5f32) })
+        // Frame 1: draw the victim, which materializes its GPU buffers in its
+        // model scope (slot 336).
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert sang.render.gpu_submit_static_instance(victim, pose, white)
+        let first = sang.render.gpu_offscreen_capture(w, h)
+        assert first is .Some
+        // Texture slot 0: register a staged texture, then free it. The free
+        // enters the texture scope, which used to be the victim's scope.
+        let tex = pw_texture()
+        assert tex != 0u64
+        assert sang.render.gpu_free_texture(tex)
+        // One capture flushes the deferred release of the retired objects.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let flushed = sang.render.gpu_offscreen_capture(w, h)
+        assert flushed is .Some
+        // The victim must still draw: its buffers must not have been retired.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(math.Mat4.IDENTITY)
+        sang.render.gpu_set_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        assert sang.render.gpu_submit_static_instance(victim, pose, white)
+        let second = sang.render.gpu_offscreen_capture(w, h)
+        let msg = "scope-336 victim second capture err="
+        std.text.push_u64(mut msg, sang.render.gpu_last_error())
+        std.sys.Stdio.eprintln(msg)
+        assert second is .Some
+        assert sang.render.gpu_last_error() == 0u64
+        for id in dummies { let _ = sang.render.gpu_free_model(id) }
+        let _ = sang.render.gpu_free_model(victim)
+    }
+}
