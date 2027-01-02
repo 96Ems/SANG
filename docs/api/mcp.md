@@ -93,7 +93,8 @@ remaining alive.
 ## Tools
 
 The deterministic tool order is `scene.read`, `scene.check`, `scene.propose`,
-`scene.apply`.
+`scene.apply`, `game.run`, `game.step`, `game.observe`, `game.assert`,
+`game.replay`.
 
 | Tool | Reads | Writes | Purpose |
 |---|---|---|---|
@@ -126,6 +127,35 @@ failures use `isError: true` and:
 
 Malformed JSON-RPC, unknown methods and unknown tools use protocol errors.
 Input schema violations use `-32602`; malformed JSON uses `-32700`.
+
+### Game tools (windowless)
+
+Five tools drive a registered game through the shared game host
+(`docs/api/game-proofs.md`): `game.run` starts a bounded session (game,
+optional seed and build) and returns its id, `game.step` appends named inputs
+(one replay word per tick, bounded by `max_ticks`), `game.observe` returns
+tick, seed, build, status, fingerprint, structured facts, objectives and the
+events since the last call, `game.assert` evaluates a predicate
+(`eq ne lt le gt ge`) with a typed result (expected, obtained, tick), and
+`game.replay` exports the log as hex, replays it, compares the fingerprint
+chain (first divergence) and optionally minimizes it so it still reproduces
+the assert predicate or the final status. Sessions live in the server state,
+bounded in count (8) and duration (10 minutes) and pruned on every load.
+Refusals carry `kind`, `message`, `remedy`, `target` and `next_action`.
+Registered games: `waves`, `door-broken`, `door-fixed` — a game registers by
+implementing `GameSpec` in its own package and adding one registry line per
+facade; there is no per-game case in the dispatch. The same host drives the
+CLI `sang game ...` verbs, which persist sessions as JSON files under
+`--dir` (default `.sang-game`) and re-derive the run from the stored log on
+every load. These tools need no GPU and no window.
+
+| Tool | Reads | Writes | Purpose |
+|---|---|---|---|
+| `game.run` | server state | session store | Start a bounded session, return id, inputs and initial observation |
+| `game.step` | session | session store | Append named inputs, return the new observation with emitted events |
+| `game.observe` | session | event cursor | Tick, seed, build, status, fingerprint, facts, objectives, events since last call |
+| `game.assert` | session | never | Typed predicate result: ok, expected, obtained, tick |
+| `game.replay` | session | never | Export hex, verify the chain (first divergence), optional minimized replay |
 
 ### Render preview (opt-in)
 

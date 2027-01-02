@@ -13,7 +13,7 @@ envelope codec lives in the pure package `sang.core.serialize`
 `save_read`, `save_write`, `save_write_checked`, `save_location`,
 `SaveLocation.path`, `save_ensure_dir`); tests `saves_tests.blood`
 (9 tests). A game that never calls these functions pays nothing. Real user:
-`examples/waves` (commands `S`/`L`, save format version 2 with a
+`waves_cli` (commands `S`/`L` in `waves_cli_main`, save format version 2 with a
 version 1 -> 2 migration). The legacy envelope format 1 (no game id) is
 still read, so files written by older releases are not lost.
 

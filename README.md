@@ -546,7 +546,7 @@ are real memory costs.
   [docs/api/game.md](docs/api/game.md). Two games use it: the Courier proof
   ([examples/proofs](examples/proofs/), converted with bit-identical replay
   fingerprints) and the `waves` command game
-  ([examples/waves](examples/waves/): victory, defeat, restart, replay, first
+  (library [examples/waves](examples/waves/), program [examples/waves_cli](examples/waves_cli/): victory, defeat, restart, replay, first
   divergence, minimization).
 - **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded districts with
   the same bot, keeps going after a rejection, reports the typed cause and reproduction command of

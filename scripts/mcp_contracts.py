@@ -45,7 +45,8 @@ SNAPSHOT = Path("docs/api/schemas/mcp-tools-v1.json")
 LEGACY = "2025-11-25"
 MODERN = "2026-07-28"
 SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
-EXPECTED_TOOLS = ["scene.read", "scene.check", "scene.propose", "scene.apply"]
+EXPECTED_TOOLS = ["scene.read", "scene.check", "scene.propose", "scene.apply",
+                 "game.run", "game.step", "game.observe", "game.assert", "game.replay"]
 REQUEST_TIMEOUT = 60  # seconds per response; a hung server fails the run instead of stalling CI
 NO_ADAPTER = ("headless window refused", "GPU attach refused")
 RENDER_SIZE = (640, 360)
@@ -581,7 +582,7 @@ def run_contract(tools_json, tools_legacy, update):
         kinds.setdefault(name, set()).add("error" if "error" in data else "ok")
     for name in EXPECTED_TOOLS:
         check(kinds.get(name) == {"ok", "error"}, "%s: need both a success and an error sample" % name)
-    print("  %d real tool results validated strictly (success and error) for all 4 tools" % len(SAMPLES))
+    print("  %d real tool results validated strictly (success and error) for all %d tools" % (len(SAMPLES), len(EXPECTED_TOOLS)))
     run_negative_cases(by_name)
 
 
@@ -742,6 +743,107 @@ def run_propose_preview(sang, sang_mcp, work, mode):
     return "ok"
 
 
+def run_game_session(mcp_exe, work):
+    """Real game.* session over stdio: start, play, observe a failure, export,
+    minimize and replay with the same fingerprint; real JSON transcript recorded."""
+    print("game tools: real stdio session (run, step, observe, assert, replay)")
+    client = McpClient(mcp_exe, work, REPO)
+    client.initialize_legacy()
+    transcript = []
+
+    def call(name, arguments):
+        env = client.call(name, arguments)
+        transcript.append({"tool": name, "arguments": arguments, "response": env})
+        return env
+
+    run = tool_ok(call("game.run", {"game": "waves"}), "game.run waves")
+    sid = run["session"]
+    check(run["status"] == "playing" and run["tick"] == 0, "game.run initial state: %s" % run)
+    check(run["game"] == "waves" and run["build"] == "waves-1", "game.run identity: %s" % run)
+    names = [i["name"] for i in run["inputs"]]
+    check(names == ["fire", "wait", "restart"], "game.run inputs: %s" % names)
+    tool_err(call("game.run", {"game": "nope"}), "game.run unknown game", "unknown_game")
+
+    step = tool_ok(call("game.step", {"session": sid, "inputs": ["wait"] * 20}), "game.step 20 waits")
+    check(step["status"] == "defeat" and step["terminal"] is True, "game.step defeat: %s" % step["status"])
+    check(step["tick"] == 15, "game.step tick: %s" % step["tick"])
+    step_fp = step["fingerprint"]
+    tool_err(call("game.step", {"session": sid, "inputs": ["fly"]}), "game.step unknown input", "unknown_input")
+
+    obs = tool_ok(call("game.observe", {"session": sid}), "game.observe")
+    check(obs["events"] == [], "game.observe after step carried events: %s" % obs["events"])
+    check(obs["fingerprint"] == step_fp, "game.observe fingerprint changed")
+    tool_err(call("game.observe", {"session": "gs-9"}), "game.observe unknown session", "unknown_session")
+
+    held = tool_ok(call("game.assert", {"session": sid, "fact": "status", "op": "eq", "value": "defeat"}),
+                   "game.assert defeat")
+    check(held["ok"] is True and held["obtained"] == "defeat", "game.assert: %s" % held)
+    tool_err(call("game.assert", {"session": sid, "fact": "nope", "op": "eq", "value": "1"}),
+             "game.assert unknown fact", "unknown_fact")
+
+    rep = tool_ok(call("game.replay", {"session": sid, "minimize": True}), "game.replay minimize")
+    check(rep["chain_match"] is True, "game.replay chain_match: %s" % rep)
+    check(rep["replay_fingerprint"] == step_fp,
+          "game.replay fingerprint %s != step %s" % (rep["replay_fingerprint"], step_fp))
+    minimized = rep.get("minimized")
+    check(minimized is not None, "game.replay carried no minimized log")
+    check(minimized["reproduces"] is True and minimized["bit_exact"] is True,
+          "minimized log does not reproduce: %s" % minimized)
+    check(minimized["ticks"] <= 20, "minimized log not shorter: %s" % minimized["ticks"])
+    again = tool_ok(call("game.replay", {"session": sid, "replay_hex": rep["exported_hex"]}),
+                    "game.replay exported hex")
+    check(again["chain_match"] is True and again["replay_fingerprint"] == step_fp,
+          "replaying the exported hex diverged: %s" % again)
+    tool_err(call("game.replay", {"session": sid, "replay_hex": "zz"}), "game.replay bad hex", "bad_replay")
+
+    client.close()
+    transcript_path = work / "game-transcript.json"
+    transcript_path.write_text(json.dumps(transcript, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("  game session ok: defeat at tick %d, fingerprint %d, minimized %d ticks, transcript %s" % (
+        step["tick"], step_fp, minimized["ticks"], transcript_path.name))
+
+
+def run_cli_game(sang_exe, work):
+    """The same game session through the sang CLI binary; real JSON transcript recorded."""
+    print("game tools: same session through the sang CLI")
+    directory = work / "cli-game"
+    transcript = []
+
+    def cli(*argv):
+        out = subprocess.run([str(sang_exe)] + list(argv), cwd=str(REPO), capture_output=True, text=True, env=_env())
+        try:
+            data = json.loads(out.stdout)
+        except ValueError:
+            data = None
+        transcript.append({"argv": list(argv), "exit": out.returncode, "stdout": data,
+                           "stderr": out.stderr.strip()[:200]})
+        return out.returncode, data
+
+    code, run = cli("game", "run", "waves", "--dir", str(directory), "--json")
+    check(code == 0 and run is not None and run["ok"] is True, "cli game run failed: %s %s" % (code, run))
+    sid = run["session"]
+    code, step = cli("game", "step", sid, *(["wait"] * 20), "--dir", str(directory), "--json")
+    check(code == 0 and step["status"] == "defeat" and step["tick"] == 15, "cli game step: %s %s" % (code, step))
+    fp = step["fingerprint"]
+    code, held = cli("game", "assert", sid, "status", "eq", "defeat", "--dir", str(directory), "--json")
+    check(code == 0 and held["holds"] is True, "cli game assert: %s %s" % (code, held))
+    code, miss = cli("game", "assert", sid, "status", "eq", "victory", "--dir", str(directory), "--json")
+    check(code == 4 and miss["holds"] is False, "cli game assert false should exit 4: %s %s" % (code, miss))
+    code, rep = cli("game", "replay", sid, "--minimize", "--dir", str(directory), "--json")
+    check(code == 0 and rep["chain_match"] is True and rep["replay_fingerprint"] == fp,
+          "cli game replay: %s %s" % (code, rep))
+    check(rep["minimized"]["reproduces"] is True and rep["minimized"]["bit_exact"] is True,
+          "cli minimized log: %s" % rep["minimized"])
+    code, again = cli("game", "replay", sid, "--hex", rep["exported_hex"], "--dir", str(directory), "--json")
+    check(code == 0 and again["chain_match"] is True and again["replay_fingerprint"] == fp,
+          "cli replay exported hex: %s %s" % (code, again))
+    code, err = cli("game", "observe", "gs-9", "--dir", str(directory), "--json")
+    check(code == 3 and err["error"]["kind"] == "unknown_session", "cli unknown session: %s %s" % (code, err))
+    path = work / "cli-game-transcript.json"
+    path.write_text(json.dumps(transcript, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("  cli game session ok: defeat at tick %d, fingerprint %d, transcript %s" % (step["tick"], fp, path.name))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--sang", required=True, help="built sang CLI (sang_cli.main)")
@@ -767,6 +869,8 @@ def main():
     tools_legacy, preview = run_first_run(sang_exe, mcp_exe, export_dir, first_instance_id(street),
                                           work, args.render)
     tools_json = run_modern_probe(mcp_exe, export_dir)
+    run_game_session(mcp_exe, work)
+    run_cli_game(sang_exe, work)
     propose_preview = run_propose_preview(sang_exe, mcp_exe, work, args.render)
     corpus = run_broken_corpus(mcp_exe, work)
     run_confinement_control(mcp_exe, corpus)

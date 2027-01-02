@@ -228,5 +228,90 @@ is truncated silently. No personal data is ever read: no environment
 variable, no user name, no home path, no host name, and the package has
 no network capability, so nothing is sent anywhere. The per-step cost is
 measured in the tests: 2 heap allocations and about 12 microseconds per
-journaled line on the in-memory filesystem. Real user: `examples/waves`
+journaled line on the in-memory filesystem. Real user: the `waves_cli` program (`waves_cli_main` in `examples/waves`)
 (command `C`, reports on typed errors and detected brutal ends).
+## Game host — `game_host.blood`
+
+The shared business logic behind the `game.*` tools (the CLI `sang game ...`
+commands and the MCP `game.run`, `game.step`, `game.observe`, `game.assert`,
+`game.replay` tools). A session is a replay log plus metadata; the state is
+re-derived by replaying the log through the game spec, so both facades share
+one implementation: no second replay system, no new protocol. A game
+registers by implementing `GameSpec` with one pub function in its own
+package; the facades only look the spec up by name.
+
+| Item | Signature |
+|---|---|
+| `GameSpec` | `{ name, build, default_seed, inputs, idle_word, max_ticks, run: fn(move ReplayLog) -> GameRun }` |
+| `GameInput` | `{ name, word, idle }`: one named input, its replay word and whether it is the idle word |
+| `GameRun` | plain-data outcome of replaying one log: `tick`, `words`, `status`, `terminal`, `fingerprint`, `chain` (one `proof_chain_step` per word), `facts`, `events`, `objectives` |
+| `GameSession` | `{ id, game, build, seed, log, event_cursor, created_ms, last_ms, run }` |
+| `game_session_new(spec, id, seed, now_ms)` | an empty log at `seed`, re-derived through `run` |
+| `game_session_step(s, spec, names, now_ms)` | validates every name first, appends one word per tick (refuses past `max_ticks`), re-derives the run |
+| `game_session_observe(s, spec)` | the current run plus the events since the last call; the cursor advances |
+| `game_session_assert(s, spec, cond)` | `GameCondition { fact, op, value }` with op in `eq ne lt le gt ge`; numeric operators parse unsigned integers; built-in facts: `status`, `tick`, `words`, `fingerprint`, `terminal` |
+| `game_session_export(s, spec)` | `replay_encode` of the session log |
+| `game_session_replay(s, spec, hex, minimize, cond)` | decodes an optional hex replay (the seed must match the session), re-runs it, compares the chains with `proof_first_divergence`, and optionally minimizes with `minimize_*` (predicate: the assert expression, or the session final status and terminal) and verifies the encode/decode round trip |
+| `game_sessions_prune(sessions, now_ms, max, ttl_ms)` | frees expired sessions and enforces the count bound, oldest first; returns kept sessions and freed ids |
+| `GameHostError` | typed refusals; `game_error_info` maps each variant to `{ kind, message, remedy, target, next_action }` |
+| `GAME_MAX_SESSIONS`, `GAME_SESSION_TTL_MS` | the shared bounds: 8 concurrent sessions, 10 minutes |
+
+`run` must be pure, deterministic and infallible: a game that cannot start
+reports an error status in the `GameRun` instead of failing. Events carry
+their tick. A game whose rules drain its event queue every tick (such as
+`waves`) keeps a per-tick emitted buffer that is not folded into the state
+hash, because it never influences the future — the same rationale as the
+`EventQueue` head cursor.
+
+### Registered games and facades
+
+- `waves` (`examples/waves/waves.blood`, `waves_game_spec()`): inputs
+  `fire`/`wait`/`restart`, build `waves-1`, 600 ticks max. Its old
+  command-line demo builds as `waves_cli.main` (package
+  `examples/waves_cli`, a ten-line program main that provides `std.sys.Host` and calls
+  `waves_cli_main`): `./scripts/blood build waves_cli.main --release -o out/waves_cli`
+  then `env -u LD_LIBRARY_PATH ./out/waves_cli [F|W|R|S|L|C ...]`; the
+  `game.*` tools drive waves directly too.
+- `door-broken` / `door-fixed` (`examples/proofs/door.blood`,
+  `door_game_spec(fixed)`): inputs `idle`/`north`/`south`/`east`/`west`/`act`,
+  build `door-1`, 200 ticks max; the broken lever sits behind the door,
+  the fixed one is reachable.
+- `game_session_restore(spec, id, log, event_cursor, created_ms, last_ms)` rebuilds
+  a persisted session: the run is re-derived from the log through the spec,
+  never trusted from storage. The CLI facade persists one JSON file per
+  session under `--dir` (metadata plus the hex-encoded log) and restores
+  through it on every command; the MCP facade keeps sessions in the server
+  state and prunes them with `game_sessions_prune`.
+- Facade registries: `mcp_game_spec` (`mcp/game_tools.blood`) and
+  `cli_game_spec` (`cli/game_commands.blood`) map the registered names to
+  specs; adding a game means implementing `GameSpec` in its package and
+  adding one registry line per facade.
+- Proof: `scripts/mcp_contracts.py` drives the real `sang_mcp` stdio server
+  and the real `sang` CLI through a full session (start, play to defeat,
+  observe, assert, export, minimize, replay with the same fingerprint) and
+  validates every real result against the published schemas; transcripts are
+  written under the `--work` directory.
+
+### Plain-data records and helpers
+
+| Item | Signature |
+|---|---|
+| `GameFact` | `{ name, value }`: one flattened state fact |
+| `GameEventRecord` | `{ tick, kind, source, target, value }`: one emitted event with its tick; `kind` is game-defined |
+| `GameObjectiveView` | `{ id, status }`: one objective with its status word |
+| `GameObserve` | what `game_session_observe` returns: `tick`, `words`, `status`, `terminal`, `fingerprint`, `facts`, `objectives`, `events` |
+| `GameAssertResult` | `{ ok, fact, op, expected, obtained, tick }`: the typed result of `game_session_assert` |
+| `GameMinimized` | `{ hex, ticks, inputs, fingerprint, status, reproduces, bit_exact, first_divergence }`: the minimized replay and its verification |
+| `GameReplayResult` | `{ exported_hex, exported_bytes, replay_fingerprint, chain_match, first_divergence, minimized }` |
+| `GameErrorInfo` | `{ kind, message, remedy, target, next_action }`: the flat refusal both facades serialize |
+| `game_input_word(spec, name)` | the replay word of a named input, or `.None` when the name is unknown |
+| `game_input_names(spec)` | the valid input names, comma-separated, for remedies |
+| `game_word_name(spec, word)` | the input name of a replay word |
+| `game_fact_value(run, fact)` | the string value of a fact (built-ins plus the run facts), or `.None` |
+| `game_fact_names(run)` | the valid fact names, comma-separated |
+| `game_condition_eval(cond, run)` | evaluates a `GameCondition` against a run; the minimizer predicate |
+| `game_hex_encode(bytes)` / `game_hex_decode(text)` | lowercase hex codec for replay bytes; decode returns `.None` on non-hex input |
+| `game_session_check(spec, s)` | refuses a session whose game or build does not match the spec |
+| `game_session_find(sessions, id)` | the index of a session by id, or `.None` |
+| `game_session_take(sessions, id)` | removes the session and returns it, so a facade can mutate it and put it back |
+| `game_session_put(sessions, s)` | replaces the stored session with the same id, or appends it |

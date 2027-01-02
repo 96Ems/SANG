@@ -3,8 +3,8 @@
 /// and the sang.proofs replay contract. Pure CPU, no GPU, no clock.
 ///
 /// Build and run from the repository root:
-///   ./scripts/blood build waves.main --release -o out/waves
-///   env -u LD_LIBRARY_PATH ./out/waves [F|W|R|S|L ...]
+///   ./scripts/blood build waves_cli.main --release -o out/waves_cli
+///   env -u LD_LIBRARY_PATH ./out/waves_cli [F|W|R|S|L|C ...]
 ///
 /// Commands, one per tick: F fires at the closest enemy in range, W waits,
 /// R restarts the run (the id book persists, so ids are never reused),
@@ -105,6 +105,7 @@ priv struct WavesState {
     id_error: Option<sang.game.IdError>
     book: sang.game.IdBook
     events: sang.game.EventQueue
+    emitted: Vec<sang.game.GameEvent>
     objectives: sang.game.ObjectiveBook
     rules: Vec<sang.game.GameRule>
     enemies: Vec<WaveEnemy>
@@ -171,6 +172,7 @@ priv fn waves_state_new(grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook
     rules.push(sang.game.GameRule { on_kind: WAVES_EV_VICTORY, objective: obj_defend, status: .Done })
     rules.push(sang.game.GameRule { on_kind: WAVES_EV_DEFEAT, objective: obj_defend, status: .Failed })
     let enemies: Vec<WaveEnemy> = []
+    let emitted: Vec<sang.game.GameEvent> = []
     let s = WavesState {
         grunt: grunt,
         brute: brute,
@@ -181,6 +183,7 @@ priv fn waves_state_new(grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook
         id_error: .None,
         book: b,
         events: sang.game.event_queue_new(16u64),
+        emitted: emitted,
         objectives: objectives,
         rules: rules,
         enemies: enemies,
@@ -211,6 +214,16 @@ priv fn waves_restart(grunt: WaveKind, brute: WaveKind, book: sang.game.IdBook) 
     waves_state_new(grunt, brute, book)?
 }
 
+/// Pushes an event to the queue and records it in the per-tick emitted
+/// buffer, so the game host can observe what a tick emitted: the rules
+/// drain the queue inside the same tick. The buffer is cleared at the
+/// start of every step and never read by the simulation, so it is not
+/// folded into waves_hash (the same rationale as the EventQueue head
+/// cursor).
+priv fn waves_emit(mut s: WavesState, ev: sang.game.GameEvent) {
+    let _ = sang.game.event_push(mut s.events, ev)
+    s.emitted.push(ev)
+}
 priv fn waves_spawn_enemy(mut s: WavesState, kind: WaveKind, cx: u64, cz: u64) fails { sang.game.IdError } {
     let id = sang.game.id_create(mut s.book)?
     let zone = sang.game.TriggerZone { cx: WAVES_BASE_CX.to_f32(), cz: WAVES_BASE_CZ.to_f32(), hx: 0.5f32, hz: 0.5f32 }
@@ -236,7 +249,7 @@ priv fn waves_spawn_wave(mut s: WavesState, wave: u64) fails { sang.game.IdError
         waves_spawn_enemy(mut s, grunt, 6u64, 0u64)?
     }
     let ev = sang.game.GameEvent { kind: WAVES_EV_WAVE_STARTED, source: s.base_id, target: sang.game.GAME_ID_NONE, value: wave }
-    let _ = sang.game.event_push(mut s.events, ev)
+    waves_emit(mut s, ev)
 }
 
 priv fn waves_status(s: WavesState) -> WaveStatus {
@@ -296,7 +309,7 @@ priv fn waves_fire(mut s: WavesState, mut removed: Vec<u64>) {
             s.enemies[i].health = health
             if health == 0u64 {
                 let ev = sang.game.GameEvent { kind: WAVES_EV_ENEMY_KILLED, source: s.player_id, target: s.enemies[i].id, value: 0u64 }
-                let _ = sang.game.event_push(mut s.events, ev)
+                waves_emit(mut s, ev)
                 removed.push(s.enemies[i].id)
             }
         },
@@ -329,6 +342,7 @@ priv fn waves_step(move s: WavesState, move cmd: WaveCmd) -> WavesState {
         }
         return restarted
     }
+    s.emitted.clear()
     if waves_terminal(s) {
         return s
     }
@@ -359,7 +373,7 @@ priv fn waves_step(move s: WavesState, move cmd: WaveCmd) -> WavesState {
             let dmg = s.enemies[i].damage
             s.base_health = if s.base_health > dmg { s.base_health - dmg } else { 0u64 }
             let ev = sang.game.GameEvent { kind: WAVES_EV_BASE_HIT, source: s.enemies[i].id, target: s.base_id, value: dmg }
-            let _ = sang.game.event_push(mut s.events, ev)
+            waves_emit(mut s, ev)
             removed.push(s.enemies[i].id)
         }
         i += 1u64
@@ -378,7 +392,7 @@ priv fn waves_step(move s: WavesState, move cmd: WaveCmd) -> WavesState {
     waves_drain(mut s)
     if s.base_health == 0u64 && !waves_terminal(s) {
         let ev = sang.game.GameEvent { kind: WAVES_EV_DEFEAT, source: s.base_id, target: sang.game.GAME_ID_NONE, value: 0u64 }
-        let _ = sang.game.event_push(mut s.events, ev)
+        waves_emit(mut s, ev)
         waves_drain(mut s)
     }
     if !waves_terminal(s) && s.enemies.len() == 0u64 {
@@ -386,11 +400,11 @@ priv fn waves_step(move s: WavesState, move cmd: WaveCmd) -> WavesState {
             let obj = waves_wave_objective(s, s.wave)
             let _ = sang.game.objective_set(mut s.objectives, obj, .Done)
             let ev = sang.game.GameEvent { kind: WAVES_EV_VICTORY, source: s.player_id, target: s.base_id, value: 0u64 }
-            let _ = sang.game.event_push(mut s.events, ev)
+            waves_emit(mut s, ev)
             waves_drain(mut s)
         } else if s.next_wave_tick == 0u64 {
             let ev = sang.game.GameEvent { kind: WAVES_EV_WAVE_CLEARED, source: s.base_id, target: sang.game.GAME_ID_NONE, value: s.wave }
-            let _ = sang.game.event_push(mut s.events, ev)
+            waves_emit(mut s, ev)
             let obj = waves_wave_objective(s, s.wave)
             let _ = sang.game.objective_set(mut s.objectives, obj, .Done)
             waves_drain(mut s)
@@ -429,8 +443,11 @@ priv fn waves_map(word: u32) -> WaveCmd {
 /// configuration (the resolved grunt and brute kinds and the rules, constant
 /// per run) is folded once at the start of every hash, then the simulation
 /// fields, the identifiers, the component fingerprints, and the enemies in
-/// Vec order with their length. No field is left out and no two fields
-/// share one round.
+/// Vec order with their length. The per-tick emitted buffer is not folded:
+/// it is cleared at the start of every step and never read by the
+/// simulation, so it cannot influence the future (the same rationale as
+/// the EventQueue head cursor). No hashed field is left out and no two
+/// fields share one round.
 priv fn waves_hash(s: WavesState) -> u64 {
     let h = sang.proofs.proof_hasher_new()
     // Immutable configuration, folded once at the start (documented here).
@@ -712,6 +729,105 @@ priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crash
     }
     waves_report(state, fingerprints)
 }
+/// The build identifier of this game logic: sessions record it and replays
+/// refuse a mismatch.
+priv const WAVES_BUILD: str = "waves-1"
+
+/// The most input words one waves session accepts.
+priv const WAVES_MAX_TICKS: u64 = 600u64
+
+/// The status word of one objective.
+priv fn waves_objective_status_name(s: WavesState, id: u64) -> str {
+    match sang.game.objective_status(s.objectives, id) {
+        .Some(.Pending) => "pending",
+        .Some(.Done) => "done",
+        .Some(.Failed) => "failed",
+        .None => "unknown",
+    }
+}
+
+/// The error run reported when the game cannot start (unreachable in
+/// practice: the prefab data is static and the id book starts empty).
+priv fn waves_host_error_run(log: sang.proofs.ReplayLog) -> sang.proofs.GameRun {
+    let facts: Vec<sang.proofs.GameFact> = []
+    facts.push(sang.proofs.GameFact { name: "error", value: "init_failed" })
+    let chain: Vec<u64> = []
+    let events: Vec<sang.proofs.GameEventRecord> = []
+    let objectives: Vec<sang.proofs.GameObjectiveView> = []
+    sang.proofs.GameRun { tick: 0u64, words: log.inputs.len(), status: "error", terminal: true, fingerprint: 0u64, chain: chain, facts: facts, events: events, objectives: objectives }
+}
+
+/// Replays a whole log and returns the plain-data outcome the game host
+/// serializes: the per-tick fingerprint chain, the emitted events with
+/// their tick, the flattened facts and the objectives.
+priv fn waves_host_run(move log: sang.proofs.ReplayLog) -> sang.proofs.GameRun {
+    let init: Result<WavesState, u64> = try {
+        Result.Ok { value: waves_initial()? }
+    } catch {
+        _ => Result.Err { error: 0u64 },
+    }
+    let cur = match move init {
+        .Ok(s) => s,
+        .Err(_) => return waves_host_error_run(log),
+    }
+    let chain: Vec<u64> = []
+    let chain_state = sang.proofs.proof_chain_new(log.seed)
+    let events: Vec<sang.proofs.GameEventRecord> = []
+    let i = 0u64
+    while i < cur.emitted.len() {
+        let e = cur.emitted[i]
+        events.push(sang.proofs.GameEventRecord { tick: 0u64, kind: e.kind, source: e.source, target: e.target, value: e.value })
+        i += 1u64
+    }
+    let w = 0u64
+    while w < log.inputs.len() {
+        let cmd = waves_map(log.inputs[w])
+        cur = waves_step(move cur, move cmd)
+        let j = 0u64
+        while j < cur.emitted.len() {
+            let e = cur.emitted[j]
+            events.push(sang.proofs.GameEventRecord { tick: cur.tick, kind: e.kind, source: e.source, target: e.target, value: e.value })
+            j += 1u64
+        }
+        chain.push(sang.proofs.proof_chain_step(mut chain_state, waves_hash(cur)))
+        w += 1u64
+    }
+    let facts: Vec<sang.proofs.GameFact> = []
+    facts.push(sang.proofs.GameFact { name: "wave", value: std.text.show(cur.wave) })
+    facts.push(sang.proofs.GameFact { name: "base_health", value: std.text.show(cur.base_health) })
+    facts.push(sang.proofs.GameFact { name: "enemies", value: std.text.show(cur.enemies.len()) })
+    facts.push(sang.proofs.GameFact { name: "player_id", value: std.text.show(cur.player_id) })
+    facts.push(sang.proofs.GameFact { name: "base_id", value: std.text.show(cur.base_id) })
+    let id_err: str = "none"
+    if cur.id_error is .Some {
+        id_err = "exhausted"
+    }
+    facts.push(sang.proofs.GameFact { name: "id_error", value: id_err })
+    let status = waves_status_name(waves_status(cur))
+    if cur.id_error is .Some {
+        status = "id_exhausted"
+    }
+    let objectives: Vec<sang.proofs.GameObjectiveView> = []
+    objectives.push(sang.proofs.GameObjectiveView { id: cur.obj_defend, status: waves_objective_status_name(cur, cur.obj_defend) })
+    objectives.push(sang.proofs.GameObjectiveView { id: cur.obj_wave1, status: waves_objective_status_name(cur, cur.obj_wave1) })
+    objectives.push(sang.proofs.GameObjectiveView { id: cur.obj_wave2, status: waves_objective_status_name(cur, cur.obj_wave2) })
+    objectives.push(sang.proofs.GameObjectiveView { id: cur.obj_wave3, status: waves_objective_status_name(cur, cur.obj_wave3) })
+    let fingerprint: u64 = 0u64
+    if chain.len() > 0u64 {
+        fingerprint = chain[chain.len() - 1u64]
+    }
+    sang.proofs.GameRun { tick: cur.tick, words: log.inputs.len(), status: status, terminal: waves_terminal(cur), fingerprint: fingerprint, chain: chain, facts: facts, events: events, objectives: objectives }
+}
+
+/// The game host interface (docs/api/game-proofs.md): the single pub
+/// function a host needs to drive waves through the game.* tools.
+pub fn waves_game_spec() -> sang.proofs.GameSpec {
+    let inputs: Vec<sang.proofs.GameInput> = []
+    inputs.push(sang.proofs.GameInput { name: "fire", word: WAVES_WORD_FIRE, idle: false })
+    inputs.push(sang.proofs.GameInput { name: "wait", word: WAVES_WORD_WAIT, idle: true })
+    inputs.push(sang.proofs.GameInput { name: "restart", word: WAVES_WORD_RESTART, idle: false })
+    sang.proofs.GameSpec { name: "waves", build: WAVES_BUILD, default_seed: WAVES_SEED, inputs: inputs, idle_word: WAVES_WORD_WAIT, max_ticks: WAVES_MAX_TICKS, run: waves_host_run }
+}
 
 /// Journal cap of the crash journal: the last lines before a crash.
 priv const WAVES_CRASH_JOURNAL_LINES: u64 = 32u64
@@ -888,117 +1004,119 @@ priv fn waves_rerun(bytes: std.bytes.Bytes) -> Option<sang.proofs.CrashFailure> 
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        let invalid = false
-        let has_io = false
-        let i = 0u64
-        while i < args.len() {
-            let a = args[i]
-            if a != "F" && a != "W" && a != "R" && a != "S" && a != "L" && a != "C" {
-                invalid = true
-            }
-            if a == "S" || a == "L" || a == "C" {
-                has_io = true
-            }
-            i += 1u64
+/// The waves command-line demo entry: the waves_cli package main provides
+/// std.sys.Host and calls this. It runs the word commands F/W/R plus S (save),
+/// L (load) and C (crash re-run); each step is journaled and a typed error or
+/// a detected brutal end writes a crash report.
+pub fn waves_cli_main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let invalid = false
+    let has_io = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a != "F" && a != "W" && a != "R" && a != "S" && a != "L" && a != "C" {
+            invalid = true
         }
-        if invalid {
-            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
-            return 2u8
+        if a == "S" || a == "L" || a == "C" {
+            has_io = true
         }
-        let loc = sang.core.io.save_location("waves")
-        if has_io && loc is .None {
-            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=no_save_dir\n")) ?? ()
-            return 2u8
-        }
-        let crashdir = ""
-        let system = "unknown"
-        if loc is .Some {
-            let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
-            crashdir = "${l.dir}/crash"
-            system = if l.windows { "windows" } else { "linux" }
-            let bt: Option<bool> = try {
-                .Some(sang.proofs.crash_prior_brutal_end(crashdir)?)
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-            let _ = try {
-                sang.proofs.crash_session_begin(crashdir)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if bt is .Some {
-                let b = bt ?? false
-                if b {
-                    waves_report_crash(crashdir, "brutal_end", system)
-                    let _ = std.sys.Stdio.write_out(std.bytes.of_str("crash_report=brutal_end\n")) ?? ()
-                }
-            }
-        }
-        let code = try {
-            if has_io {
-                waves_main_io(args.view_of(), loc, crashdir, system)?
-            } else {
-                waves_main_plain(args.view_of(), crashdir)?
-            }
-        } catch {
-            sang.game.PrefabError.UnknownModel { .. }
-            | sang.game.PrefabError.UnknownVariant { .. }
-            | sang.game.PrefabError.UnknownField { .. }
-            | sang.game.PrefabError.DuplicateField { .. }
-            | sang.game.PrefabError.TypeMismatch { .. } => {
-                waves_report_crash(crashdir, "PrefabError", system)
-                2u8
-            },
-            sang.game.IdError.Exhausted => {
-                waves_report_crash(crashdir, "IdError", system)
-                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=id_exhausted\n")) ?? ()
-                2u8
-            },
-            std.sys.IoError { .. } => {
-                waves_report_crash(crashdir, "IoError", system)
-                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=io_error\n")) ?? ()
-                2u8
-            },
-            sang.core.serialize.SaveError.BadMagic
-            | sang.core.serialize.SaveError.Truncated
-            | sang.core.serialize.SaveError.BadLength { .. }
-            | sang.core.serialize.SaveError.Corrupt
-            | sang.core.serialize.SaveError.BadFormat { .. }
-            | sang.core.serialize.SaveError.WrongGame { .. }
-            | sang.core.serialize.SaveError.FutureVersion { .. }
-            | sang.core.serialize.SaveError.NoMigration { .. } => {
-                waves_report_crash(crashdir, "SaveError", system)
-                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=save_refused\n")) ?? ()
-                2u8
-            },
-            sang.proofs.ReplayError.BadMagic
-            | sang.proofs.ReplayError.Truncated
-            | sang.proofs.ReplayError.BadLength { .. }
-            | sang.proofs.ReplayError.Corrupt
-            | sang.proofs.ReplayError.BadFormat { .. } => {
-                waves_report_crash(crashdir, "ReplayError", system)
-                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
-                2u8
-            },
-            WavesLoadError.BadPayload
-            | WavesLoadError.FingerprintMismatch { .. } => {
-                waves_report_crash(crashdir, "WavesLoadError", system)
-                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
-                2u8
-            },
-        }
-        if crashdir != "" {
-            let _ = try {
-                sang.proofs.crash_session_end_clean(crashdir)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        }
-        code
+        i += 1u64
     }
+    if invalid {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
+        return 2u8
+    }
+    let loc = sang.core.io.save_location("waves")
+    if has_io && loc is .None {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=no_save_dir\n")) ?? ()
+        return 2u8
+    }
+    let crashdir = ""
+    let system = "unknown"
+    if loc is .Some {
+        let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
+        crashdir = "${l.dir}/crash"
+        system = if l.windows { "windows" } else { "linux" }
+        let bt: Option<bool> = try {
+            .Some(sang.proofs.crash_prior_brutal_end(crashdir)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = try {
+            sang.proofs.crash_session_begin(crashdir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if bt is .Some {
+            let b = bt ?? false
+            if b {
+                waves_report_crash(crashdir, "brutal_end", system)
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("crash_report=brutal_end\n")) ?? ()
+            }
+        }
+    }
+    let code = try {
+        if has_io {
+            waves_main_io(args.view_of(), loc, crashdir, system)?
+        } else {
+            waves_main_plain(args.view_of(), crashdir)?
+        }
+    } catch {
+        sang.game.PrefabError.UnknownModel { .. }
+        | sang.game.PrefabError.UnknownVariant { .. }
+        | sang.game.PrefabError.UnknownField { .. }
+        | sang.game.PrefabError.DuplicateField { .. }
+        | sang.game.PrefabError.TypeMismatch { .. } => {
+            waves_report_crash(crashdir, "PrefabError", system)
+            2u8
+        },
+        sang.game.IdError.Exhausted => {
+            waves_report_crash(crashdir, "IdError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=id_exhausted\n")) ?? ()
+            2u8
+        },
+        std.sys.IoError { .. } => {
+            waves_report_crash(crashdir, "IoError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=io_error\n")) ?? ()
+            2u8
+        },
+        sang.core.serialize.SaveError.BadMagic
+        | sang.core.serialize.SaveError.Truncated
+        | sang.core.serialize.SaveError.BadLength { .. }
+        | sang.core.serialize.SaveError.Corrupt
+        | sang.core.serialize.SaveError.BadFormat { .. }
+        | sang.core.serialize.SaveError.WrongGame { .. }
+        | sang.core.serialize.SaveError.FutureVersion { .. }
+        | sang.core.serialize.SaveError.NoMigration { .. } => {
+            waves_report_crash(crashdir, "SaveError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=save_refused\n")) ?? ()
+            2u8
+        },
+        sang.proofs.ReplayError.BadMagic
+        | sang.proofs.ReplayError.Truncated
+        | sang.proofs.ReplayError.BadLength { .. }
+        | sang.proofs.ReplayError.Corrupt
+        | sang.proofs.ReplayError.BadFormat { .. } => {
+            waves_report_crash(crashdir, "ReplayError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
+            2u8
+        },
+        WavesLoadError.BadPayload
+        | WavesLoadError.FingerprintMismatch { .. } => {
+            waves_report_crash(crashdir, "WavesLoadError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
+            2u8
+        },
+    }
+    if crashdir != "" {
+        let _ = try {
+            sang.proofs.crash_session_end_clean(crashdir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    code
 }
