@@ -349,7 +349,10 @@ stays above the first threshold, then the level whose band contains the
 projected height; an empty path declares a draw-nothing level.
 sang.scene.check validates the lod property shape (lod_schema), the threshold order
 (lod_thresholds), the level files (lod_missing, lod_invalid) and the skeleton
-compatibility with the base model (lod_skeleton). The per-instance choice,
+compatibility with the base model (lod_skeleton). The load path refuses the same
+invalid declarations with a typed error (scene_model_lod_levels, scene_models_files,
+scene_plan, scene_load_models_sync), so a game never runs with silently skipped
+levels. The per-instance choice,
 the caller-owned hysteresis state and the draw-nothing skip rule (no shadow
 cast, no emissive material, no attached light, else the coarsest drawn level
 is kept) live in sang.scene.render (scene_submit_static_lod); an instance whose

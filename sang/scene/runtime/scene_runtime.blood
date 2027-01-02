@@ -399,50 +399,79 @@ fn scene_block_tint(block: sang.scene.SceneBlock) -> math.Vec4 {
     }
 }
 
+/// Typed error of an invalid lod declaration, positioned on the block.
+fn scene_lod_error(block: sang.scene.SceneBlock, kind: str, message: str, remedy: str) -> sang.scene.SceneError {
+    sang.scene.SceneError { file: "", line: block.pos.line, col: block.pos.col, kind: kind.clone(), message: message.clone(), remedy: remedy.clone() }
+}
+
 /// LOD levels declared by the lod property of a model block: a list of
-/// [below_px, path] pairs. Malformed entries are skipped here;
-/// sang.scene.check reports them with typed errors.
-pub fn scene_model_lod_levels(block: sang.scene.SceneBlock) -> Vec<SceneLodLevel> {
+/// [below_px, path] pairs with finite, strictly positive thresholds that
+/// strictly decrease in declaration order (the rules sang.scene.check
+/// reports as lod_schema and lod_thresholds). The load path refuses an
+/// invalid declaration with a typed error instead of silently skipping
+/// entries; scene_load_file stays lenient so sang.scene.check can still
+/// diagnose the file.
+pub fn scene_model_lod_levels(block: sang.scene.SceneBlock) -> Result<Vec<SceneLodLevel>, sang.scene.SceneError> {
     let out: Vec<SceneLodLevel> = []
     let v = sang.scene.scene_prop(block, "lod")
     match v {
+        .None => Result.Ok { value: out },
         .Some(.List(items)) => {
+            let prev = 0.0f32
+            let first = true
             for it in items {
+                let ok = false
                 match it {
                     .List(pair) => {
-                        if pair.len() != 2u64 { continue }
-                        let t = pair[0u64].clone()
-                        let p = pair[1u64].clone()
-                        match t {
-                            .Float(below) => {
-                                match p {
-                                    .Text(path) => {
-                                        if below > 0.0f32 { out.push(SceneLodLevel { below_px: below, path: path }) }
-                                    },
-                                    _ => {},
-                                }
-                            },
-                            _ => {},
+                        if pair.len() == 2u64 {
+                            let t = pair[0u64].clone()
+                            let p = pair[1u64].clone()
+                            match t {
+                                .Float(below) => {
+                                    match p {
+                                        .Text(path) => {
+                                            if std.f32.is_finite(below) && below > 0.0f32 {
+                                                ok = true
+                                                if !first && !(below < prev) {
+                                                    return Result.Err { error: scene_lod_error(block, "lod_thresholds", "lod thresholds must strictly decrease in declaration order", "order the levels from the finest coarser level to the coarsest, each below a smaller pixel size") }
+                                                }
+                                                prev = below
+                                                first = false
+                                                out.push(SceneLodLevel { below_px: below, path: path })
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                _ => {},
+                            }
                         }
                     },
                     _ => {},
                 }
+                if !ok {
+                    return Result.Err { error: scene_lod_error(block, "lod_schema", "lod must be a list of [below_px, path] pairs (finite positive pixel threshold, quoted path, empty path for a draw-nothing level)", "write lod as a list of pairs, each [threshold, path]") }
+                }
             }
+            Result.Ok { value: out }
         },
-        _ => {},
+        .Some(_) => Result.Err { error: scene_lod_error(block, "lod_schema", "lod must be a list of [below_px, path] pairs", "write lod as a list of pairs, each [threshold, path]") },
     }
-    out
 }
 
-fn scene_model_file_list(scene: sang.scene.SceneDoc) -> Vec<SceneModelFile> {
+fn scene_model_file_list(scene: sang.scene.SceneDoc) -> Result<Vec<SceneModelFile>, sang.scene.SceneError> {
     let out: Vec<SceneModelFile> = []
     for b in scene.blocks {
         if b.kind == .Model {
-            let path = sang.scene.scene_get_text(b.clone(), "path") ?? ""
-            out.push(SceneModelFile { alias: b.id.clone(), path: path, lod: scene_model_lod_levels(b) })
+            let path = sang.scene.scene_get_text(b, "path") ?? ""
+            let levels = match scene_model_lod_levels(b) {
+                .Ok(l) => l,
+                .Err(e) => return Result.Err { error: e },
+            }
+            out.push(SceneModelFile { alias: b.id.clone(), path: path, lod: levels })
         }
     }
-    out
+    Result.Ok { value: out }
 }
 
 fn scene_find_block_in(scene: sang.scene.SceneDoc, id: str) -> Option<sang.scene.SceneBlock> {
@@ -836,10 +865,14 @@ fn scene_plan_add_block_children(scene: sang.scene.SceneDoc, prefab: sang.scene.
 /// Resolves a SceneDoc into a world plan. Fails on an unknown model or prefab
 /// reference (check reports all of them before runtime).
 pub fn scene_plan(scene: sang.scene.SceneDoc) -> Result<SceneRuntimePlan, sang.scene.SceneError> {
+    let models = match scene_model_file_list(scene) {
+        .Ok(m) => m,
+        .Err(e) => return Result.Err { error: e },
+    }
     let plan = SceneRuntimePlan {
         ambient: scene_ambient_from(scene),
         world: scene_world_from(scene),
-        models: scene_model_file_list(scene),
+        models: models,
         cameras: [], instances: [], lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [],
         materials: [], ground: Option.None, shapes: [],
     }
@@ -944,9 +977,15 @@ pub fn scene_resolve_path(base_dir: str, rel: str) -> str {
 }
 
 /// Model files declared by the scene, path resolved against base_dir.
-pub fn scene_models_files(scene: sang.scene.SceneDoc, base_dir: str) -> Vec<SceneModelFile> {
+/// Refuses with a typed error when a model block declares invalid lod
+/// levels (scene_model_lod_levels).
+pub fn scene_models_files(scene: sang.scene.SceneDoc, base_dir: str) -> Result<Vec<SceneModelFile>, sang.scene.SceneError> {
     let out: Vec<SceneModelFile> = []
-    for f in scene_model_file_list(scene) {
+    let list = match scene_model_file_list(scene) {
+        .Ok(l) => l,
+        .Err(e) => return Result.Err { error: e },
+    }
+    for f in list {
         let lod: Vec<SceneLodLevel> = []
         for l in f.lod {
             let resolved = l.path.clone()
@@ -955,7 +994,7 @@ pub fn scene_models_files(scene: sang.scene.SceneDoc, base_dir: str) -> Vec<Scen
         }
         out.push(SceneModelFile { alias: f.alias.clone(), path: scene_resolve_path(base_dir, f.path), lod: lod })
     }
-    out
+    Result.Ok { value: out }
 }
 
 /// GPU model id for a scene model alias, or None.
