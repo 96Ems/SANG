@@ -24,6 +24,14 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   `camera.blood`, `ortho_camera.blood`, `orbit_camera.blood` and
   `model_transform.blood` (types `Camera`, `OrthoCamera`, `OrbitCamera`,
   `ModelTransform` and their helpers).
+- `lod.blood` holds the screen-size LOD selection core (pure, no GPU):
+  `lod_px_per_meter_ortho`, `lod_px_per_meter_perspective`, `lod_projected_px`
+  and `lod_select`. The level choice is driven by the projected height on
+  screen with hysteresis; under an orthographic camera (isometric games) the
+  projected size does not depend on the distance, only on the world size and
+  the zoom. Selection core with portable tests only for now: the per-instance
+  submission integration (option off by default, byte-identical image when
+  off) is the planned next step. Refs #3 point 18.
 - V1.I additions: `glb_gpu.blood` (`glb_upload_material_textures` GPU upload
   adapter over `GpuHost`), `glb_render.blood` (GLB triangle submission,
   software rasterizer `rasterize_triangles_rgb`, `render_rigged_scene_png`,
