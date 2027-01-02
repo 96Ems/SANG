@@ -172,8 +172,8 @@ and `scene_models_gpu_id` live in `sang.scene.render` over
   emitters producing `FxSprite`/`FxDecal` values (8 tests).
 - `sang.anim.ik` (`sang/anim/ik/`, deps `sang.collision`,
   `sang.assets.gltf`, `math`): body/weapon IK and mesh contact points
-  (`body_rig`, `limb_solve`, `feet_solve`, `hand_solve`, `weapon_solve`,
-  `foot_mesh_points`, `palm_mesh_point`; 23 tests).
+  (`body_rig`, `limb_solve`, `limb_solve_weighted`, `feet_solve`, `hand_solve`, `weapon_solve`,
+  `foot_mesh_points`, `palm_mesh_point`; 28 tests + 1 bench).
 - `sang.anim.graph` (`sang/anim/graph/`, deps `sang.assets.gltf`, `math`): runtime animation graph — anim_graph_new/anim_graph_start/anim_graph_step clip nodes and timed transitions, anim_graph_blend fade weight, anim_walk_phase common-phase foot synchronization during a fade, anim_graph_pose evaluation through sang.assets.gltf, anim_graph_hash per-field fingerprint (7 tests + 1 bench).
 - `sang.physics.visual` (`sang/physics/visual/`, deps `sang.collision`,
   `sang.anim.ik`, `sang.assets.gltf`, `math`): visual `debris_*` and `corpse_*`

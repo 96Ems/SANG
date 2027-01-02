@@ -215,7 +215,7 @@ The simulation helpers live under `sang/nav/`, `sang/env/`, `sang/anim/`,
 - `sang.anim.ik` (`sang/anim/ik/`, `caps: []`, deps `sang.collision`,
   `sang.assets.gltf` and `math`): `sang/anim/ik/body_contact.blood`,
   `sang/anim/ik/weapon_contact.blood` and `sang/anim/ik/rig_points.blood` visual IK and mesh contact
-  helpers (23 tests).
+  helpers (28 tests + 1 bench; limb_blend_tests.blood weighted solve, ik_bench_tests.blood IK cost).
 - `sang.anim.graph` (`sang/anim/graph/`, `caps: []`, deps `sang.assets.gltf`
   and `math`): runtime animation graph — clip nodes, timed transitions and
   walk-phase foot synchronization during a fade (7 tests + 1 bench).

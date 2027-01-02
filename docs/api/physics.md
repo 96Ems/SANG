@@ -115,6 +115,7 @@ scratch buffers (pass with mut): no allocation per call.
 | limb_lengths | (rig, limb) -> (f32, f32) fails { BodyError } — rest lengths from the bind pose |
 | limb_ik | (rig, pose, limb, target: Vec3, pole: Vec3) -> LimbSolution fails { BodyError } — read-only solve |
 | limb_solve | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>) -> LimbSolution fails { BodyError } — writes the pose, updates descendants |
+| limb_solve_weighted | (rig, mut scratch, mut pose, limb, target, pole, end_rotation: Option<Quat>, weight: f32) -> LimbSolution fails { BodyError } — blended pose write: weight 0 leaves the pose strictly untouched, 1 delegates to limb_solve bit for bit, positions lerp and rotations slerp per node through the same subtree-delta path; non-finite weights clamp to 0 explicitly |
 | feet_solve | (rig, mut scratch, mut pose, world: CollisionWorld, feet: [FootContact], pelvis: u64, max_drop, step_up, aerial_height, smooth, prev_drop: f32) -> FeetSolution fails { BodyError } |
 | hand_solve | (rig, mut scratch, mut pose, world, mut solids_scratch, limb, hand_local: Vec3, radius: f32, pole: Vec3) -> HandSolution fails { BodyError } |
 | body_set_node_world | (rig, mut scratch, mut pose, node: u64, new_world: Mat4) -> () fails { BodyError } — writes one node world transform and updates the whole subtree (used by corpse_apply) |
