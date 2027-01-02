@@ -3,11 +3,11 @@
 /// (trap, kill) between the staging creation and the rename leaves it behind, and
 /// the files accumulate. At launch the game removes its own orphans from the game
 /// folder and the crash folder only: entries matching the exact staging pattern,
-/// regular files (never symlinks), whose pid is not alive and whose modification
-/// time is older than the grace window. The cleanup never fails and never touches
-/// anything else. Known limit: staging files inside report-<n> folders are not
-/// scanned, and without /proc the pid liveness check is unavailable, so the grace
-/// window is the only protection there.
+/// regular files (never symlinks), whose pid is not alive. A provably dead pid
+/// (read from /proc on Linux) is removed at any age; when liveness cannot be
+/// determined the file must be older than the grace window. The cleanup never
+/// fails and never touches anything else. Known limit: staging files inside
+/// report-<n> folders are not scanned.
 namespace waves_cli
 
 /// A staging file older than this many nanoseconds is considered orphaned.
@@ -61,32 +61,35 @@ priv fn waves_tmp_pid_of(name: str) -> Option<u64> {
     n
 }
 
-/// Answers whether the process pid is alive. Without /proc (Windows, in-memory
-/// filesystems) liveness is unknown and answers false: the grace window is then
-/// the only protection, which the orphan decision documents.
-priv fn waves_tmp_pid_alive(pid: u64) -> bool needs { std.sys.Fs } {
+/// Answers whether the process pid is alive: .Some(true) alive, .Some(false)
+/// provably dead, .None when liveness cannot be determined (no /proc, e.g.
+/// Windows or an in-memory filesystem). A provably dead pid's staging file is
+/// orphaned at any age; the grace window protects only the unknown case.
+priv fn waves_tmp_pid_alive(pid: u64) -> Option<bool> needs { std.sys.Fs } {
     let has_proc = std.sys.Fs.exists("/proc") ?? false
     if !has_proc {
-        return false
+        return .None
     }
     let p = "${pid}"
-    std.sys.Fs.exists("/proc/${p}") ?? false
+    let alive = std.sys.Fs.exists("/proc/${p}") ?? false
+    .Some(alive)
 }
 
 /// Decides whether the entry is an orphaned staging file to remove: the exact
-/// pattern, a regular file (never a symlink or a directory), not owned by a
-/// living process, and strictly older than the grace window.
-priv fn waves_tmp_orphan(name: str, kind: std.sys.FileKind, modified_ns: i64, pid_alive: bool, now_ns: i64) -> bool {
+/// pattern and a regular file (never a symlink or a directory). A living pid
+/// keeps the file; a provably dead pid removes it at any age; when liveness is
+/// unknown the file must be strictly older than the grace window.
+priv fn waves_tmp_orphan(name: str, kind: std.sys.FileKind, modified_ns: i64, pid_alive: Option<bool>, now_ns: i64) -> bool {
     if kind != std.sys.FileKind.File {
         return false
     }
     if waves_tmp_pid_of(name) is .None {
         return false
     }
-    if pid_alive {
-        return false
+    match pid_alive {
+        .Some(alive) => !alive,
+        .None => modified_ns < now_ns - WAVES_TMP_GRACE_NS,
     }
-    modified_ns < now_ns - WAVES_TMP_GRACE_NS
 }
 
 /// Removes the orphaned staging files of this program directly inside dir.
