@@ -191,3 +191,36 @@ lives with the engine it adapts, in `examples/minimal/engine_replay.blood`,
 not in this package: `sang.proofs` stays free of any game dependency.
 Its tests, including fingerprints pinned to their pre-move values, are in
 `examples/minimal/engine_replay_tests.blood`.
+
+## Game host — `game_host.blood`
+
+The shared business logic behind the `game.*` tools (the CLI `sang game ...`
+commands and the MCP `game.run`, `game.step`, `game.observe`, `game.assert`,
+`game.replay` tools). A session is a replay log plus metadata; the state is
+re-derived by replaying the log through the game spec, so both facades share
+one implementation: no second replay system, no new protocol. A game
+registers by implementing `GameSpec` with one pub function in its own
+package; the facades only look the spec up by name.
+
+| Item | Signature |
+|---|---|
+| `GameSpec` | `{ name, build, default_seed, inputs, idle_word, max_ticks, run: fn(move ReplayLog) -> GameRun }` |
+| `GameInput` | `{ name, word, idle }`: one named input, its replay word and whether it is the idle word |
+| `GameRun` | plain-data outcome of replaying one log: `tick`, `words`, `status`, `terminal`, `fingerprint`, `chain` (one `proof_chain_step` per word), `facts`, `events`, `objectives` |
+| `GameSession` | `{ id, game, build, seed, log, event_cursor, created_ms, last_ms, run }` |
+| `game_session_new(spec, id, seed, now_ms)` | an empty log at `seed`, re-derived through `run` |
+| `game_session_step(s, spec, names, now_ms)` | validates every name first, appends one word per tick (refuses past `max_ticks`), re-derives the run |
+| `game_session_observe(s, spec)` | the current run plus the events since the last call; the cursor advances |
+| `game_session_assert(s, spec, cond)` | `GameCondition { fact, op, value }` with op in `eq ne lt le gt ge`; numeric operators parse unsigned integers; built-in facts: `status`, `tick`, `words`, `fingerprint`, `terminal` |
+| `game_session_export(s, spec)` | `replay_encode` of the session log |
+| `game_session_replay(s, spec, hex, minimize, cond)` | decodes an optional hex replay (the seed must match the session), re-runs it, compares the chains with `proof_first_divergence`, and optionally minimizes with `minimize_*` (predicate: the condition, or the session final status and terminal) and verifies the encode/decode round trip |
+| `game_sessions_prune(sessions, now_ms, max, ttl_ms)` | frees expired sessions and enforces the count bound, oldest first; returns kept sessions and freed ids |
+| `GameHostError` | typed refusals; `game_error_info` maps each variant to `{ kind, message, remedy, target, next_action }` |
+| `GAME_MAX_SESSIONS`, `GAME_SESSION_TTL_MS` | the shared bounds: 8 concurrent sessions, 10 minutes |
+
+`run` must be pure, deterministic and infallible: a game that cannot start
+reports an error status in the `GameRun` instead of failing. Events carry
+their tick. A game whose rules drain its event queue every tick (such as
+`waves`) keeps a per-tick emitted buffer that is not folded into the state
+hash, because it never influences the future — the same rationale as the
+`EventQueue` head cursor.
