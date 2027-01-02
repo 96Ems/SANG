@@ -93,6 +93,12 @@ in linear color. Per output pixel on the unjittered grid:
 - weight: base (0.9) * reactive;
 - blend: current * (1 - w) + history * w; w = 0 returns the current frame
   bit-exact (first frame, camera cut, resize, restart).
+- guard: non-finite values (NaN, infinite) never reach the history - a
+  non-finite history sample or weight forces the weight to zero (the
+  current frame is kept), a non-finite current color resolves to black
+  with the current depth, and a non-finite blend output falls back to the
+  current frame; the clips and the reactive mask would otherwise
+  propagate NaN unpredictably.
 
 The result is written to the idle history buffer (ping-pong) with the
 current depth in its alpha channel (debug reads only), and copied back over the HDR color
