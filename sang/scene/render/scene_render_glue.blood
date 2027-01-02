@@ -124,10 +124,8 @@ pub fn scene_load_models_sync(scene: sang.scene.SceneDoc, base_dir: str) -> Resu
         loaded.lod_ids.push(level_ids)
         for t in r.tex_ids { if t != 0u64 { loaded.tex_ids.push(t) } }
     }
-    let all_ids: Vec<u64> = []
-    for id in loaded.model_ids { all_ids.push(id) }
-    for level_ids in loaded.lod_ids { for id in level_ids { all_ids.push(id) } }
-    loaded.fingerprint = sang.scene.runtime.scene_loaded_fingerprint(all_ids.view_of())
+    let fp = sang.scene.runtime.scene_loaded_content_fingerprint(loaded)
+    loaded.fingerprint = fp
     Result.Ok { value: loaded }
 }
 
@@ -302,11 +300,81 @@ pub fn scene_submit_static(prepared: SceneStaticPrepared, loaded: sang.scene.run
 /// Hysteresis state sentinel: the next level choice is immediate (camera cut).
 pub const SCENE_LOD_FRESH: u64 = 18446744073709551615u64
 
-/// A new per-instance LOD hysteresis state: every instance chooses immediately.
-pub fn scene_lod_fresh_state(count: u64) -> Vec<u64> {
-    let v: Vec<u64> = Vec.with_capacity<u64>(count)
-    for _ in 0..count { v.push(SCENE_LOD_FRESH) }
-    v
+/// Per-instance LOD hysteresis state, owned by the caller. It carries the
+/// fingerprint of the instance list it was built for: when the prepared
+/// instances change (add, remove, move, reorder), the next submission resets
+/// every entry to SCENE_LOD_FRESH instead of applying another instance's history
+/// to the wrong instance.
+pub struct SceneLodState {
+    priv instances_fingerprint: u64
+    priv levels: Vec<u64>
+}
+
+/// FNV-1a 64 mixer constants (same as sang.proofs.ProofHasher), one field per
+/// round, over raw bits.
+priv const LOD_HASH_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const LOD_HASH_PRIME: u64 = 0x100000001b3u64
+
+@overflow(wrap)
+fn lod_hash_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * LOD_HASH_PRIME
+}
+
+fn lod_hash_f32(h: u64, v: f32) -> u64 {
+    lod_hash_u64(h, v.to_bits().to_u64())
+}
+
+fn lod_hash_str(h: u64, s: str) -> u64 {
+    let acc = h
+    let i = 0u64
+    while i < s.len() {
+        acc = lod_hash_u64(acc, s.byte(i).to_u64())
+        i += 1u64
+    }
+    acc
+}
+
+/// Fingerprint of the instance list a LOD state was built for: the instance
+/// count, then each instance identity and LOD-relevant fields (id, model,
+/// position, scale) folded one by one. Yaw, clip and tint do not influence
+/// the level choice, so they are not folded.
+fn scene_lod_instances_fingerprint(plan: sang.scene.runtime.SceneRuntimePlan) -> u64 {
+    let h = LOD_HASH_OFFSET
+    h = lod_hash_u64(h, plan.instances.len())
+    for inst in plan.instances {
+        h = lod_hash_str(h, inst.id)
+        h = lod_hash_str(h, inst.model)
+        h = lod_hash_f32(h, inst.position.x)
+        h = lod_hash_f32(h, inst.position.y)
+        h = lod_hash_f32(h, inst.position.z)
+        h = lod_hash_f32(h, inst.scale)
+    }
+    h
+}
+
+/// A new per-instance LOD hysteresis state for a preparation: every instance
+/// chooses immediately (camera cut).
+pub fn scene_lod_fresh_state(prepared: SceneStaticPrepared) -> SceneLodState {
+    let count = prepared.model_ids.len()
+    let levels: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0..count { levels.push(SCENE_LOD_FRESH) }
+    SceneLodState { instances_fingerprint: scene_lod_instances_fingerprint(prepared.plan), levels: levels }
+}
+
+/// Brings the state in line with a preparation, in place. Refuses with
+/// BadLodState when the entry count differs from the instance count (the
+/// state was built for another scene: rebuild it with scene_lod_fresh_state).
+/// When the instance list changed with the same count (move, reorder, swap),
+/// resets every entry to SCENE_LOD_FRESH so no instance inherits another
+/// one's history, and records the new fingerprint.
+pub fn SceneLodState.sync(mut s: SceneLodState, prepared: SceneStaticPrepared) -> Result<(), StaticSubmitError> {
+    if s.levels.len() != prepared.model_ids.len() { return Result.Err { error: .BadLodState } }
+    let fp = scene_lod_instances_fingerprint(prepared.plan)
+    if s.instances_fingerprint != fp {
+        for i in 0..s.levels.len() { s.levels[i] = SCENE_LOD_FRESH }
+        s.instances_fingerprint = fp
+    }
+    Result.Ok { value: () }
 }
 
 /// Level choice for one instance. A SCENE_LOD_FRESH previous state means no
@@ -438,13 +506,17 @@ fn scene_lod_instance_skip_ok(shadows_on: bool, lights: [sang.scene.runtime.Scen
 /// LOD-aware variant of scene_submit_static: chooses the model level of each
 /// instance from its projected height (screen-size LOD, sang.render.lod_select)
 /// before submission, so the shadow pass and the color pass draw the same
-/// level (the choice precedes GpuGraph.gather). The hysteresis state is owned
-/// by the caller (one entry per instance, freed with it); SCENE_LOD_FRESH
-/// entries choose immediately (camera cut). When no model declares levels the
-/// submission is identical to scene_submit_static.
-pub fn scene_submit_static_lod(prepared: SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels, cam: sang.scene.runtime.SceneCameraPlan, viewport_height_px: f32, mut previous: Vec<u64>, hysteresis_px: f32) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
+/// level (the choice precedes GpuGraph.gather). The hysteresis state is a
+/// caller-owned SceneLodState, synced with the preparation first (BadLodState
+/// on a count mismatch, reset to SCENE_LOD_FRESH when the instance list
+/// changed); SCENE_LOD_FRESH entries choose immediately (camera cut). When no
+/// model declares levels the submission is identical to scene_submit_static.
+pub fn scene_submit_static_lod(prepared: SceneStaticPrepared, loaded: sang.scene.runtime.SceneLoadedModels, cam: sang.scene.runtime.SceneCameraPlan, viewport_height_px: f32, mut state: SceneLodState, hysteresis_px: f32) -> Result<(), StaticSubmitError> needs { sang.core.render_api.GpuHost } {
     if prepared.fingerprint != loaded.fingerprint { return Result.Err { error: .StaleModels } }
-    if previous.len() != prepared.model_ids.len() { return Result.Err { error: .BadLodState } }
+    match state.sync(prepared) {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err { error: e },
+    }
     let ortho = cam.projection == .Ortho
     let px_per_m = if ortho { sang.render.lod_px_per_meter_ortho(viewport_height_px, cam.half_height) } else { 0.0f32 }
     for i in 0..prepared.model_ids.len() {
@@ -459,8 +531,8 @@ pub fn scene_submit_static_lod(prepared: SceneStaticPrepared, loaded: sang.scene
                 sang.render.lod_px_per_meter_perspective(viewport_height_px, dist, cam.fov_deg)
             }
             let px = sang.render.lod_projected_px(prepared.world_heights[i], pxm)
-            let level = scene_lod_choose(px, loaded.lod_below[m].view_of(), previous[i], hysteresis_px)
-            previous[i] = level
+            let level = scene_lod_choose(px, loaded.lod_below[m].view_of(), state.levels[i], hysteresis_px)
+            state.levels[i] = level
             mid = scene_lod_level_model(mid_base, loaded.lod_ids[m].view_of(), level, prepared.skip_ok[i])
         }
         if mid == 0u64 { continue }

@@ -144,11 +144,12 @@ Scene and cinematic code lives under `sang/scene/` in pure packages:
   `math`, `ui`, `sang.platform.gpu` and `sang.platform.window` allow_ffi): plan conversions, sync model
   loaders (`scene_load_models_sync`, `scene_loaded_models_free`,
   `scene_submit_static` and its screen-size LOD variant
-  `scene_submit_static_lod`, with caller-owned hysteresis state; model
+  `scene_submit_static_lod`, with caller-owned SceneLodState hysteresis state
+  (reset when the instance list changes); model
   blocks declare levels with the lod property, empty path = draw-nothing),
   registry-backed `scene_models_request`/
   `scene_models_gpu_id`, shared scene/cinematic render path and the
-  `@export("sang_gpu_frame")` hook; 9 pure tests.
+  `@export("sang_gpu_frame")` hook; 12 pure tests.
 
 Consumers add the matching `sang.scene*` package dependencies. The
 transitional `sang` monolith was removed in V1.I: `sang_cli`, `sang_mcp`,

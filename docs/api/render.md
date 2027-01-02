@@ -38,8 +38,10 @@ Host GPU/glTF/texture tests live in `sang.host_tests` and provide
   scene_submit_static_lod and scene_render_submit_decor_lod choose the level
   per instance from its projected height before submission, so the shadow pass
   and the color pass draw the same level (the choice precedes GpuGraph.gather).
-  The caller owns the per-instance hysteresis state (scene_lod_fresh_state,
-  sentinel SCENE_LOD_FRESH = immediate choice on camera cut), chooses with
+  The caller owns the per-instance hysteresis state (SceneLodState, built with
+  scene_lod_fresh_state and synced at each submission: BadLodState on a count
+  mismatch, reset to the sentinel SCENE_LOD_FRESH = immediate choice on camera
+  cut when the instance list changed), chooses with
   scene_lod_choose, applies the draw-nothing skip rule with scene_lod_skip_ok (flags struct SceneLodSkipFlags)
   (skip only when no shadow is cast, no emissive material and no attached
   light; a directional light has no position and attaches nothing) and the

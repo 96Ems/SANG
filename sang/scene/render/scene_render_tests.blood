@@ -277,10 +277,6 @@ test "scene render: lod level model choice, skip rule and immediate choice" {
     assert scene_lod_choose(39.0f32, th.view_of(), 0u64, 2.0f32) == 0u64
     assert scene_lod_choose(39.0f32, th.view_of(), SCENE_LOD_FRESH, 2.0f32) == 1u64
     assert scene_lod_choose(30.0f32, th.view_of(), SCENE_LOD_FRESH, 2.0f32) == 1u64
-    let st = scene_lod_fresh_state(3u64)
-    assert st.len() == 3u64
-    assert st[0u64] == SCENE_LOD_FRESH
-    assert st[2u64] == SCENE_LOD_FRESH
 }
 
 test "scene render: prepare static stores lod data and the skip rule per instance" {
@@ -439,4 +435,102 @@ test "scene render: a directional light protects no instance by its box" {
     }
     let prepared_point = scene_prepare_static(move plan_point, loaded2)
     assert !prepared_point.skip_ok[0u64]
+}
+
+fn sl_inst(id: str, x: f32) -> sang.scene.runtime.SceneInstancePlan {
+    sang.scene.runtime.SceneInstancePlan {
+        id: id.clone(), source_id: id.clone(), model: "box",
+        position: math.Vec3.new(x, 0.0f32, 0.0f32),
+        yaw_deg: 0.0f32, scale: 1.0f32, clip: "",
+        tint: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    }
+}
+
+fn sl_loaded() -> sang.scene.runtime.SceneLoadedModels {
+    let loaded = sang.scene.runtime.SceneLoadedModels {
+        aliases: ["box"], paths: ["models/box.glb"], model_ids: [101u64], tex_ids: [],
+        fingerprint: 0u64, heights: [1.5f32],
+        bounds_lo: [math.Vec3.new(-0.5f32, 0.0f32, -0.5f32)],
+        bounds_hi: [math.Vec3.new(0.5f32, 1.5f32, 0.5f32)],
+        emissive: [false], casts_shadow: [true],
+        lod_below: [], lod_ids: [],
+    }
+    loaded.fingerprint = sang.scene.runtime.scene_loaded_content_fingerprint(loaded)
+    loaded
+}
+
+fn sl_plan(instances: Vec<sang.scene.runtime.SceneInstancePlan>) -> sang.scene.runtime.SceneRuntimePlan {
+    sang.scene.runtime.SceneRuntimePlan {
+        ambient: sang.scene.runtime.scene_ambient_default(),
+        world: sang.scene.runtime.scene_world_default(),
+        models: [], cameras: [], instances: instances.clone(),
+        lights: [], halos: [], markers: [], colliders: [], waters: [], basins: [],
+        materials: [], ground: Option.None, shapes: [],
+    }
+}
+
+fn sl_resets_on(base_prepared: SceneStaticPrepared, inst: sang.scene.runtime.SceneInstancePlan) -> bool {
+    let st = scene_lod_fresh_state(base_prepared)
+    st.levels[0u64] = 2u64
+    let one: Vec<sang.scene.runtime.SceneInstancePlan> = [inst.clone()]
+    let prepared = scene_prepare_static(sl_plan(one), sl_loaded())
+    let r = st.sync(prepared)
+    r.is_ok() && st.levels[0u64] == SCENE_LOD_FRESH
+}
+
+test "scene render: lod state sync refuses a wrong count and resets on instance change" {
+    let inst_a = sl_inst("a", 0.0f32)
+    let inst_b = sl_inst("b", 5.0f32)
+    let one: Vec<sang.scene.runtime.SceneInstancePlan> = [inst_a.clone()]
+    let two: Vec<sang.scene.runtime.SceneInstancePlan> = [inst_a.clone(), inst_b.clone()]
+    let prepared1 = scene_prepare_static(sl_plan(one), sl_loaded())
+    let prepared2 = scene_prepare_static(sl_plan(two), sl_loaded())
+    let st = scene_lod_fresh_state(prepared1)
+    assert st.levels.len() == 1u64
+    assert st.levels[0u64] == SCENE_LOD_FRESH
+    st.levels[0u64] = 2u64
+    assert st.sync(prepared1).is_ok()
+    assert st.levels[0u64] == 2u64
+    let r2 = st.sync(prepared2)
+    match move r2 { .Err(e) => assert sl_is_bad_state(e), .Ok(_) => assert false }
+    let st2 = scene_lod_fresh_state(prepared2)
+    let r3 = st2.sync(prepared1)
+    match move r3 { .Err(e) => assert sl_is_bad_state(e), .Ok(_) => assert false }
+    let moved: Vec<sang.scene.runtime.SceneInstancePlan> = [sl_inst("a", 9.0f32)]
+    let prepared_moved = scene_prepare_static(sl_plan(moved), sl_loaded())
+    st.levels[0u64] = 2u64
+    assert st.sync(prepared_moved).is_ok()
+    assert st.levels[0u64] == SCENE_LOD_FRESH
+    st.levels[0u64] = 1u64
+    assert st.sync(prepared_moved).is_ok()
+    assert st.levels[0u64] == 1u64
+}
+
+test "scene render: the lod instances fingerprint folds each identity field" {
+    let base_inst = sl_inst("a", 0.0f32)
+    let one: Vec<sang.scene.runtime.SceneInstancePlan> = [base_inst]
+    let prepared_base = scene_prepare_static(sl_plan(one), sl_loaded())
+    assert !sl_resets_on(prepared_base, sl_inst("a", 0.0f32))
+    assert sl_resets_on(prepared_base, sl_inst("b", 0.0f32))
+    assert sl_resets_on(prepared_base, sl_inst("a", 3.0f32))
+    let mut_y = sl_inst("a", 0.0f32)
+    mut_y.position.y = 2.0f32
+    assert sl_resets_on(prepared_base, mut_y)
+    let mut_z = sl_inst("a", 0.0f32)
+    mut_z.position.z = 2.0f32
+    assert sl_resets_on(prepared_base, mut_z)
+    let mut_scale = sl_inst("a", 0.0f32)
+    mut_scale.scale = 2.0f32
+    assert sl_resets_on(prepared_base, mut_scale)
+    let mut_model = sl_inst("a", 0.0f32)
+    mut_model.model = "can"
+    assert sl_resets_on(prepared_base, mut_model)
+}
+
+fn sl_is_bad_state(e: StaticSubmitError) -> bool {
+    match e {
+        .BadLodState => true,
+        .StaleModels => false,
+        .GpuRefused => false,
+    }
 }

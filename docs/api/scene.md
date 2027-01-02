@@ -159,7 +159,10 @@ Functions:
   propagate that refusal.
 - `scene_loaded_fingerprint(model_ids)` — FNV-1a content fingerprint of the GPU
   model ids; changes when a set is freed and reloaded, so a stale
-  `SceneStaticPrepared` is refused at submission.
+  `SceneStaticPrepared` is refused at submission. `scene_loaded_content_fingerprint(loaded)`
+  folds the base model ids then the declared LOD level ids one by one; the sync
+  load path uses it, so a stale preparation is refused even when only a level
+  model changed.
 - Plan resolution and paths stay pure in this package; conversions, model
   loading and submission live in `sang.scene.render` below.
 
