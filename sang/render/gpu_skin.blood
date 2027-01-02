@@ -39,6 +39,19 @@ namespace sang.render
 
 /// double_sided flag in GpuModelMaterial.flags (bit 0).
 pub const GPU_MAT_DOUBLE_SIDED: u32 = 1u32
+/// Alpha MASK material. The cutoff is packed in the upper 24 bits of flags
+/// (bits 8..31), scale 16777214: 0, 0.5 and 1 are exact, precision ~6e-8.
+pub const GPU_MAT_ALPHA_MASK: u32 = 16u32
+const GPU_MAT_CUTOFF_SCALE: f32 = 16777214.0f32
+
+/// CPU mirror of the cutoff unpacked by alpha_cutout in the WGSL shaders.
+pub fn gpu_mat_alpha_cutoff(flags: u32) -> f32 {
+    ((flags >> 8) & 0xFFFFFFu32).to_f32() / GPU_MAT_CUTOFF_SCALE
+}
+
+priv fn gpu_mat_cutoff_bits(cutoff: f32) -> u32 {
+    (std.f32.clamp(cutoff, 0.0f32, 1.0f32) * GPU_MAT_CUTOFF_SCALE).round().to_u32()
+}
 /// Flag of a material that takes the world-space materials of gpu_surface.
 const GPU_MAT_SURFACE: u32 = 8
 
@@ -177,6 +190,7 @@ priv fn gpu_mat_key_eq(a: sang.assets.gltf.GlbMaterial, b: sang.assets.gltf.GlbM
         && a.emissive.z == b.emissive.z && a.emissive.w == b.emissive.w
         && a.metallic == b.metallic && a.roughness == b.roughness
         && a.double_sided == b.double_sided
+        && a.alpha_mode == b.alpha_mode && a.alpha_cutoff == b.alpha_cutoff
         // R6: the texture reference is part of the deduplication key
         // — two materials differing ONLY by their texture must not
         // be merged (otherwise one would inherit the other's texture).
@@ -195,6 +209,12 @@ priv fn gpu_mat_key_eq(a: sang.assets.gltf.GlbMaterial, b: sang.assets.gltf.GlbM
         && a.emissive_texcoord == b.emissive_texcoord
 }
 
+priv fn gpu_model_alpha_flags(m: sang.assets.gltf.GlbMaterial) -> u32 {
+    let base = if m.double_sided { GPU_MAT_DOUBLE_SIDED } else { 0u32 }
+    if m.alpha_mode != .Mask { return base }
+    base | GPU_MAT_ALPHA_MASK | (gpu_mat_cutoff_bits(m.alpha_cutoff) << 8)
+}
+
 /// Converts a glTF material to GpuModelMaterial (linear colors, tint
 /// NOT applied: the tint is carried by the instance, like the R1 path).
 pub fn gpu_model_material_from_glb(m: sang.assets.gltf.GlbMaterial) -> sang.core.render_api.GpuModelMaterial {
@@ -203,9 +223,44 @@ pub fn gpu_model_material_from_glb(m: sang.assets.gltf.GlbMaterial) -> sang.core
         emissive: math.Vec4.new(m.emissive.x, m.emissive.y, m.emissive.z, m.emissive.w),
         metallic: m.metallic,
         roughness: m.roughness,
-        flags: if m.double_sided { GPU_MAT_DOUBLE_SIDED } else { 0u32 },
+        flags: gpu_model_alpha_flags(m),
         pad: 0u32,
     }
+}
+
+/// One synthetic base-color binding for a (source texture, MASK cutoff) pair.
+@derive(Copy)
+priv struct GpuAlphaVariant {
+    source: u64
+    bind: u64
+    cutoff_bits: u32
+}
+
+/// Remaps only MASK base-color keys to synthetic texture indices. Opaque base
+/// colors and every other map keep their original key. Variants are deduplicated
+/// by source and exact cutoff bits; synthetic indices start at texture_count.
+priv fn gpu_alpha_variant_plan(move data: GpuModelData, texture_count: u64) -> (GpuModelData, Vec<GpuAlphaVariant>) fails { sang.assets.gltf.GlbError } {
+    let variants: Vec<GpuAlphaVariant> = []
+    let next = texture_count
+    for m in 0..data.materials.len() {
+        if m >= data.mat_gltf_textures.len() { continue }
+        let key = data.mat_gltf_textures[m]
+        let flags = data.materials[m].flags
+        if key == 0u64 || flags & GPU_MAT_ALPHA_MASK == 0u32 { continue }
+        let source = key - 1u64
+        if source >= texture_count { fail .IndexOutOfRange { index: source, len: texture_count } }
+        let cutoff_bits = (flags >> 8u32) & 0xFFFFFFu32
+        let bind = for variant in variants {
+            if variant.source == source && variant.cutoff_bits == cutoff_bits { break variant.bind }
+        } else {
+            let created = next
+            next += 1u64
+            variants.push(GpuAlphaVariant { source: source, bind: created, cutoff_bits: cutoff_bits })
+            created
+        }
+        data.mat_gltf_textures[m] = bind + 1u64
+    }
+    (data, variants)
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +392,8 @@ priv fn gpu_model_build_impl(scene: sang.assets.gltf.GlbRiggedScene, require_uv:
                 metallic: prim.material.metallic,
                 roughness: prim.material.roughness,
                 double_sided: prim.material.double_sided,
+                alpha_mode: prim.material.alpha_mode,
+                alpha_cutoff: prim.material.alpha_cutoff,
                 base_color_texture: prim.material.base_color_texture,
                 base_color_texcoord: prim.material.base_color_texcoord,
                 normal_texture: prim.material.normal_texture,
@@ -683,6 +740,8 @@ pub fn gpu_model_build_static(scene: sang.assets.gltf.GlbStaticScene) -> GpuMode
                 metallic: prim.material.metallic,
                 roughness: prim.material.roughness,
                 double_sided: prim.material.double_sided,
+                alpha_mode: prim.material.alpha_mode,
+                alpha_cutoff: prim.material.alpha_cutoff,
                 base_color_texture: prim.material.base_color_texture,
                 base_color_texcoord: prim.material.base_color_texcoord,
                 normal_texture: prim.material.normal_texture,

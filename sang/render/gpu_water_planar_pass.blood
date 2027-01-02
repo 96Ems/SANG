@@ -36,6 +36,8 @@ const WATER_P_MATERIAL_CAP: u64 = 20u64
 const WATER_P_TEX_READY: u64 = 21u64
 const WATER_P_REFL_VALID: u64 = 22u64
 const WATER_P_REFR_VALID: u64 = 23u64
+const WATER_P_MODEL_ALPHA_PIPELINE: u64 = 24u64
+const WATER_P_MODEL_TEX_ALPHA_PIPELINE: u64 = 25u64
 
 priv fn water_planar_handles() -> [u32; 32] needs { sang.core.render_api.GpuHost } {
     let h: [u32; 32] = [0u32; 32]
@@ -83,9 +85,30 @@ priv fn water_planar_merged_groups(mut g: GpuGraph, mut h: [u32; 32]) -> [u32; 3
     h
 }
 
-priv fn water_planar_need(mut g: GpuGraph, mut h: [u32; 32], textured: bool) -> [u32; 32] needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+priv fn water_planar_alpha_need(mut g: GpuGraph, mut h: [u32; 32], textured: bool, batches: [GpuBatch]) -> [u32; 32] needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    for b in batches {
+        if b.plain == 0u64 { continue }
+        let m = g.models[b.slot]
+        let opaque = gpu_alpha_ranges(b.slot)
+        let mask_single = m.one_sided - opaque[0u64].to_u64()
+        let mask_double = m.index_count - m.one_sided - opaque[1u64].to_u64()
+        if mask_single + mask_double == 0u64 { continue }
+        if textured {
+            if h[WATER_P_MODEL_TEX_ALPHA_PIPELINE] == 0u32 {
+                sang.core.render_api.GpuHost.scope(GPU_SCOPE_WATER_PLANAR)
+                h[WATER_P_MODEL_TEX_ALPHA_PIPELINE] = water_planar_pipeline(mut g, g.r.textures.model_layout, g.r.textures.model_shader, "fs_main_tex_alpha", false)?
+            }
+        } else if h[WATER_P_MODEL_ALPHA_PIPELINE] == 0u32 {
+            sang.core.render_api.GpuHost.scope(GPU_SCOPE_WATER_PLANAR)
+            h[WATER_P_MODEL_ALPHA_PIPELINE] = water_planar_pipeline(mut g, g.r.skin.layout, g.r.skin.shader, "fs_main_alpha", false)?
+        }
+    }
+    h
+}
+
+priv fn water_planar_need(mut g: GpuGraph, mut h: [u32; 32], textured: bool, batches: [GpuBatch]) -> [u32; 32] needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     if h[WATER_P_READY] != 0u32 && h[WATER_P_EPOCH] == g.r.epoch && (!textured || h[WATER_P_TEX_READY] != 0u32) {
-        return h
+        return water_planar_alpha_need(mut g, mut h, textured, batches)?
     }
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_WATER_PLANAR_TARGET)
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_WATER_REFRACT_TARGET)
@@ -106,11 +129,12 @@ priv fn water_planar_need(mut g: GpuGraph, mut h: [u32; 32], textured: bool) -> 
     }
     h[WATER_P_REFL_UNIFORM] = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuFrame>(), GPU_ERR_WATER_PLANAR)?
     h[WATER_P_REFR_UNIFORM] = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuFrame>(), GPU_ERR_WATER_PLANAR)?
-    h[WATER_P_REFL_MODEL_GROUP] = gpu_bind_group(g.r.skin.frame_layout, [h[WATER_P_REFL_UNIFORM]], GPU_ERR_WATER_PLANAR)?
-    h[WATER_P_REFR_MODEL_GROUP] = gpu_bind_group(g.r.skin.frame_layout, [h[WATER_P_REFR_UNIFORM]], GPU_ERR_WATER_PLANAR)?
+    h[WATER_P_REFL_MODEL_GROUP] = gpu_bind_group(g.r.skin.frame_layout, [h[WATER_P_REFL_UNIFORM], g.r.env.uniform], GPU_ERR_WATER_PLANAR)?
+    h[WATER_P_REFR_MODEL_GROUP] = gpu_bind_group(g.r.skin.frame_layout, [h[WATER_P_REFR_UNIFORM], g.r.env.uniform], GPU_ERR_WATER_PLANAR)?
     h[WATER_P_READY] = 1u32
     h[WATER_P_EPOCH] = g.r.epoch
-    water_planar_merged_groups(mut g, mut h)?
+    let ready = water_planar_merged_groups(mut g, mut h)?
+    water_planar_alpha_need(mut g, mut ready, textured, batches)?
 }
 
 priv fn water_planar_targets(mut g: GpuGraph, mut h: [u32; 32], width: u32, height: u32) -> [u32; 32] needs { sang.core.render_api.GpuHost } fails { GpuFail } {
@@ -164,7 +188,9 @@ priv fn water_planar_draw(mut g: GpuGraph, h: [u32; 32], merged: bool, textured:
             let _ = gpu_need(model_pipelines[0], GPU_ERR_WATER_PLANAR)?
             g.bind_model(m, model_group)
             if textured { g.cmd.bind(2u32, m.texture_group) }
-            g.draw_model(m, model_pipelines, b.first, count)
+            let alpha_handle = if textured { h[WATER_P_MODEL_TEX_ALPHA_PIPELINE] } else { h[WATER_P_MODEL_ALPHA_PIPELINE] }
+            let alpha: [u32; 2] = [alpha_handle, alpha_handle]
+            g.draw_model(m, model_pipelines, alpha, b.first, count, b.slot)
             remaining -= count
         }
     }
@@ -189,7 +215,7 @@ fn GpuGraph.water_planar_pass(mut g: GpuGraph, flags: u32, batches: [GpuBatch]) 
     let mirror = water_mirror_view_projection(g.scene.frame.view_proj, q.planar.level)
     let refl_vp = water_oblique_orthographic(mirror, q.planar.level, true, q.planar.clip_depth)
     let refr_vp = water_oblique_orthographic(g.scene.frame.view_proj, q.planar.level, false, q.planar.clip_depth)
-    let h1 = water_planar_need(mut g, mut h0, textured)?
+    let h1 = water_planar_need(mut g, mut h0, textured, batches)?
     let h2 = water_planar_merged_groups(mut g, mut h1)?
     let rw = std.num.max((g.width.to_f32() * q.planar.scale + 0.5f32).to_u32(), 1u32)
     let rh = std.num.max((g.height.to_f32() * q.planar.scale + 0.5f32).to_u32(), 1u32)

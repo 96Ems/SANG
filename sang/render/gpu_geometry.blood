@@ -38,6 +38,9 @@ fn GpuGraph.need_core(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } fa
         c.layout = gpu_pipeline_layout([c.group_layout], code)?
         c.pipeline = g.geometry_pipeline(c.layout, c.shader, "fs_main", true, false, .Window, code)?
         c.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuFrame>(), code)?
+        // Shared with the model frame groups (binding 1). Created in the core
+        // scope so need_env can refresh it without invalidating those groups.
+        g.r.env.uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, std.mem.size_of<sang.core.render_api.GpuEnv>(), code)?
         c.ready = 1
         g.r.core = c
     }
@@ -87,13 +90,13 @@ fn GpuGraph.need_skinning(mut g: GpuGraph) needs { sang.core.render_api.GpuHost 
     let code = GPU_ERR_GPU_INIT
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_SKIN)
     let s = sang.core.render_api.GpuSkinning {}
-    s.shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_SKIN_RENDER_FS], code)?
+    s.shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_ENV_TYPES, WGSL_R2_ENV_BIND, WGSL_ENV_FN, WGSL_ENV_DETAIL_FN, WGSL_SKIN_RENDER_FS], code)?
     let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
-    s.frame_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT], code)?
+    s.frame_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT, sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX | sang.core.render_api.GPU_IN_FRAGMENT], code)?
     s.model_layout = gpu_bind_layout([sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_FRAGMENT, read, read, read, read], code)?
     s.layout = gpu_pipeline_layout([s.frame_layout, s.model_layout], code)?
     s.pipelines = g.model_pipelines(s.layout, s.shader, "fs_main", .Window, code)?
-    s.frame_group = gpu_bind_group(s.frame_layout, [g.r.core.uniform], code)?
+    s.frame_group = gpu_bind_group(s.frame_layout, [g.r.core.uniform, g.r.env.uniform], code)?
     s.palettes = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, GPU_MAX_PALETTE * std.mem.size_of<math.Mat4>(), code)?
     // Dummy tangent stream (t = +X, w = +1) for models without a normal map:
     // one shared 16-byte buffer, the R6 white-texel precedent.
@@ -128,6 +131,7 @@ fn GpuGraph.need_model(mut g: GpuGraph, slot: u64) needs { sang.core.render_api.
         let split = model_split_faces(m)
         sang.core.render_api.GpuHost.upload_u32(m.indices, 0, 4, split.indices.view_of())
         m.one_sided = split.one_sided
+        gpu_put_alpha_ranges(slot, split.opaque_single.to_u32(), split.opaque_double.to_u32())
         m.vertices = vertices
         g.stats.bytes_static += vertex_bytes + m.index_count * 4 + material_bytes
     }
@@ -140,29 +144,48 @@ fn GpuGraph.need_model(mut g: GpuGraph, slot: u64) needs { sang.core.render_api.
 
 struct GpuFaces {
     pub indices: Vec<u32>
-    /// Indices of the single-sided triangles, which come first.
+    /// All single-sided triangles, which come first (public meaning unchanged).
     pub one_sided: u64
+    /// Private counts used to separate opaque and MASK draws.
+    pub opaque_single: u64
+    pub opaque_double: u64
 }
 
-/// Single-sided triangles first, so that both kinds draw as one range each.
+/// Single-sided triangles first, then double-sided ones. Within each cull
+/// class, opaque triangles precede MASK triangles so each kind gets its own
+/// pipeline without changing the public one_sided meaning.
 priv fn model_split_faces(m: sang.core.render_api.GpuModel) -> GpuFaces needs { sang.core.render_api.GpuHost } {
     let indices = gpu_read_all_u32(m.a_indices)
     let materials = gpu_model_materials(m)
     let vertices = Vec.filled(m.vertex_count, gpu_skin_vertex_none())
     let _ = sang.core.render_api.GpuHost.read_skin_vertices(m.a_vertices, std.mem.size_of<sang.core.render_api.GpuSkinVertex>(), 0, mut vertices.slice_mut(0, m.vertex_count))
-    let one: Vec<u32> = Vec.with_capacity(indices.len())
-    let both: Vec<u32> = []
+    let opaque_single: Vec<u32> = []
+    let mask_single: Vec<u32> = []
+    let opaque_double: Vec<u32> = []
+    let mask_double: Vec<u32> = []
     for t in 0..indices.len() / 3 {
         let a = indices[t * 3]
         let material = std.num.min(vertices[a].mat_pad.x.to_u64(), materials.len() - 1)
-        let double = materials[material].flags & GPU_MAT_DOUBLE_SIDED != 0
+        let flags = materials[material].flags
+        let double = flags & GPU_MAT_DOUBLE_SIDED != 0
+        let masked = flags & GPU_MAT_ALPHA_MASK != 0
         for k in 0..3u64 {
-            if double { both.push(indices[t * 3 + k]) } else { one.push(indices[t * 3 + k]) }
+            let index = indices[t * 3 + k]
+            if masked {
+                if double { mask_double.push(index) } else { mask_single.push(index) }
+            } else {
+                if double { opaque_double.push(index) } else { opaque_single.push(index) }
+            }
         }
     }
-    let one_sided = one.len()
-    one.append_copy(both)
-    GpuFaces { indices: one, one_sided }
+    let one_sided = opaque_single.len() + mask_single.len()
+    let opaque_single_count = opaque_single.len()
+    let opaque_double_count = opaque_double.len()
+    let ordered = opaque_single
+    ordered.append_copy(mask_single)
+    ordered.append_copy(opaque_double)
+    ordered.append_copy(mask_double)
+    GpuFaces { indices: ordered, one_sided, opaque_single: opaque_single_count, opaque_double: opaque_double_count }
 }
 
 // --- Culling ----------------------------------------------------------------------
@@ -292,14 +315,106 @@ fn GpuGraph.bind_model(mut g: GpuGraph, m: sang.core.render_api.GpuModel, frame_
     g.cmd.indices(m.indices)
 }
 
-/// Draws a range of instances: single-sided triangles, then double-sided ones.
-fn GpuGraph.draw_model(mut g: GpuGraph, m: sang.core.render_api.GpuModel, pipelines: [u32; 2], first: u64, count: u64) {
+const GPU_ALPHA_FORWARD: u64 = 0u64
+const GPU_ALPHA_GBUFFER: u64 = 1u64
+const GPU_ALPHA_TEX_FORWARD: u64 = 2u64
+const GPU_ALPHA_TEX_GBUFFER: u64 = 3u64
+const GPU_ALPHA_CUTOUT: u64 = 4u64
+
+fn gpu_alpha_array(kind: u64) -> u32 {
+    if kind == GPU_ALPHA_FORWARD { return GPU_A_ALPHA_FORWARD }
+    if kind == GPU_ALPHA_GBUFFER { return GPU_A_ALPHA_GBUFFER }
+    if kind == GPU_ALPHA_TEX_FORWARD { return GPU_A_ALPHA_TEX_FORWARD }
+    if kind == GPU_ALPHA_TEX_GBUFFER { return GPU_A_ALPHA_TEX_GBUFFER }
+    if kind == GPU_ALPHA_CUTOUT { return GPU_A_ALPHA_CUTOUT }
+    0u32
+}
+
+/// Creates one cull side of one alpha pipeline on first MASK use. No command
+/// buffer is open here: callers run this after gather and before their passes.
+fn GpuGraph.need_alpha_pipeline(mut g: GpuGraph, kind: u64, side: u64) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let array = gpu_alpha_array(kind)
+    if array == 0u32 || side > 1u64 { fail GpuFail { code: GPU_ERR_GPU_INIT } }
+    let existing = gpu_alpha_pair(array)[side]
+    if existing != 0u32 { return existing }
+    let code = GPU_ERR_GPU_INIT
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_ALPHA_GEOMETRY)
+    let shader = 0u32
+    let layout = 0u32
+    let entry = ""
+    if kind == GPU_ALPHA_FORWARD {
+        shader = g.r.skin.shader
+        layout = g.r.skin.layout
+        entry = "fs_main_alpha"
+    } else if kind == GPU_ALPHA_GBUFFER {
+        shader = g.r.skin.shader
+        layout = g.r.skin.layout
+        entry = "fs_gbuffer_alpha"
+    } else if kind == GPU_ALPHA_TEX_FORWARD {
+        shader = g.r.textures.model_shader
+        layout = g.r.textures.model_layout
+        entry = "fs_main_tex_alpha"
+    } else if kind == GPU_ALPHA_TEX_GBUFFER {
+        shader = g.r.textures.model_shader
+        layout = g.r.textures.model_layout
+        entry = "fs_gbuffer_tex_alpha"
+    } else {
+        shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_ENV_TYPES, WGSL_R2_ENV_BIND, WGSL_ENV_FN, WGSL_ENV_DETAIL_FN, WGSL_SKIN_RENDER_FS, WGSL_CUTOUT_TYPES,
+            WGSL_CUTOUT_BIND_G2, WGSL_CUTOUT_FN, WGSL_R2_CUTOUT_FS], code)?
+        layout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, g.r.cutout.group_layout], code)?
+        entry = "fs_gbuffer_cutout_skin_alpha"
+    }
+    let output: GpuOutput = if kind == GPU_ALPHA_FORWARD || kind == GPU_ALPHA_TEX_FORWARD { .Window } else { .Gbuffer }
+    let pipeline = g.geometry_pipeline(layout, shader, entry, false, side == 0u64, output, code)?
+    gpu_put_alpha_handle(array, side, pipeline)
+    pipeline
+}
+
+/// Ensures every MASK range used by these batches has its pipeline before any
+/// pass opens. Opaque-only batches never create an alpha pipeline.
+fn GpuGraph.need_alpha_geometry(mut g: GpuGraph, batches: [GpuBatch], kind: u64, cutout: bool) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    for b in batches {
+        let m = g.models[b.slot]
+        let opaque = gpu_alpha_ranges(b.slot)
+        let mask_single = m.one_sided - opaque[0u64].to_u64()
+        let mask_double = m.index_count - m.one_sided - opaque[1u64].to_u64()
+        if b.plain > 0u64 {
+            if mask_single > 0u64 { let _ = g.need_alpha_pipeline(kind, 0u64)? }
+            if mask_double > 0u64 { let _ = g.need_alpha_pipeline(kind, 1u64)? }
+        }
+        if cutout && b.opened > 0u64 {
+            if mask_single > 0u64 { let _ = g.need_alpha_pipeline(GPU_ALPHA_CUTOUT, 0u64)? }
+            if mask_double > 0u64 { let _ = g.need_alpha_pipeline(GPU_ALPHA_CUTOUT, 1u64)? }
+        }
+    }
+}
+
+/// (start, length, cull side, MASK) for the four stored index ranges.
+fn gpu_model_ranges(m: sang.core.render_api.GpuModel, slot: u64) -> [(u64, u64, u64, bool); 4] needs { sang.core.render_api.GpuHost } {
+    let opaque = gpu_alpha_ranges(slot)
+    let opaque_single = opaque[0u64].to_u64()
+    let opaque_double = opaque[1u64].to_u64()
+    let single = m.one_sided
+    let mask_single = single - opaque_single
+    let mask_double_start = single + opaque_double
+    [
+        (0u64, opaque_single, 0u64, false),
+        (opaque_single, mask_single, 0u64, true),
+        (single, opaque_double, 1u64, false),
+        (mask_double_start, m.index_count - mask_double_start, 1u64, true),
+    ]
+}
+
+/// Draws opaque ranges with the original pipelines and MASK ranges with their
+/// lazy alpha pipelines. Opaque-only models keep the original two draws.
+fn GpuGraph.draw_model(mut g: GpuGraph, m: sang.core.render_api.GpuModel, pipelines: [u32; 2], alpha: [u32; 2], first: u64, count: u64, slot: u64) needs { sang.core.render_api.GpuHost } {
     if count == 0 { return }
-    let ranges: [(u64, u64); 2] = [(0, m.one_sided), (m.one_sided, m.index_count - m.one_sided)]
-    for i in 0..2u64 {
-        let (start, len) = ranges[i]
+    let ranges = gpu_model_ranges(m, slot)
+    for i in 0..4u64 {
+        let (start, len, side, masked) = ranges[i]
         if len == 0 { continue }
-        g.cmd.pipeline(pipelines[i])
+        let pipeline = if masked { alpha[side] } else { pipelines[side] }
+        g.cmd.pipeline(pipeline)
         g.cmd.draw_indexed(len, count, start, first)
         g.stats.draws += 1
         g.stats.indices += len * count
@@ -319,7 +434,7 @@ fn GpuGraph.need_shadow(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } 
         merged.read_merged_vertices()
         s.merged_pipeline = g.pipeline(merged, "vs_main", "", code)?
         s.model_pipeline = g.pipeline(sang.core.render_api.GpuPipelineDesc { layout: g.r.skin.layout, shader: g.r.skin.shader, depth: sang.core.render_api.GPU_DEPTH_WRITE, target_count: 0 }, "vs_main", "", code)?
-        s.model_group = gpu_bind_group(g.r.skin.frame_layout, [s.uniform], code)?
+        s.model_group = gpu_bind_group(g.r.skin.frame_layout, [s.uniform, g.r.env.uniform], code)?
         s.ready = 1
     }
     if s.size != g.shadow.size {
@@ -338,7 +453,33 @@ fn GpuGraph.need_shadow(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } 
 }
 
 /// Depth of the scene seen from the light.
-fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } {
+fn gpu_model_alpha_masked(m: sang.core.render_api.GpuModel) -> bool needs { sang.core.render_api.GpuHost } {
+    let materials = gpu_model_materials(m)
+    let i = 0u64
+    while i < materials.len() {
+        if materials[i].flags & GPU_MAT_ALPHA_MASK != 0u32 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Depth-only fragment pipeline for alpha-MASK models. Created lazily in its
+/// own scope and remembered in a private host array: opaque models keep the
+/// original vertex-only shadow pipeline, and no public contract changes.
+fn GpuGraph.need_alpha_shadow(mut g: GpuGraph) -> u32 needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let existing = gpu_alpha_shadow_handle()
+    if existing != 0u32 { return existing }
+    g.need_textures()?
+    let code = GPU_ERR_SHADOW
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_SHADOW_ALPHA)
+    let shader = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_TEX_GROUP2, WGSL_TEX_SAMPLE, WGSL_R2_SHADOW_ALPHA_FS], code)?
+    let layout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, g.r.core.texture_layout], code)?
+    let pipeline = g.pipeline(sang.core.render_api.GpuPipelineDesc { layout, shader, depth: sang.core.render_api.GPU_DEPTH_WRITE, target_count: 0 }, "vs_main", "fs_shadow_alpha", code)?
+    gpu_put_alpha_shadow_handle(pipeline)
+    pipeline
+}
+
+fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let s = g.r.shadow
     sang.core.render_api.GpuHost.upload_frame(s.uniform, 0, std.mem.size_of<sang.core.render_api.GpuFrame>(), sang.core.render_api.GpuFrame { view_proj: g.shadow.uniform.light_vp }, 1)
     let u = g.shadow.uniform
@@ -348,6 +489,17 @@ fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
     u.params2[3] = s.size.to_f32()
     sang.core.render_api.GpuHost.upload_shadow(g.r.lighting.shadow_uniform, 0, std.mem.size_of<sang.core.render_api.GpuShadowUniform>(), u, 1)
     g.stats.bytes_frame += std.mem.size_of<sang.core.render_api.GpuFrame>() + std.mem.size_of<sang.core.render_api.GpuShadowUniform>()
+    // Create the lazy pipeline before opening the command buffer, never in
+    // the middle of a pass. Opaque-only scenes never pay for it.
+    let alpha_pipeline = 0u32
+    let i = 0u64
+    while i < batches.len() && alpha_pipeline == 0u32 {
+        let b = batches[i]
+        if b.shadow != 0u64 && gpu_model_alpha_masked(g.models[b.slot]) {
+            alpha_pipeline = g.need_alpha_shadow()?
+        }
+        i += 1u64
+    }
     let none: [u32; 0] = []
     g.cmd.begin_many(none, s.view, [0.0, 0.0, 0.0, 0.0])
     if merged {
@@ -363,11 +515,28 @@ fn GpuGraph.shadow_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
     for b in batches {
         if b.shadow == 0 { continue }
         let m = g.models[b.slot]
-        g.cmd.pipeline(s.model_pipeline)
-        g.bind_model(m, s.model_group)
-        g.cmd.draw_indexed(m.index_count, b.shadow, 0, b.shadow_first)
-        g.stats.shadow_draws += 1
-        g.stats.shadow_indices += m.index_count * b.shadow
+        if alpha_pipeline != 0u32 && gpu_model_alpha_masked(m) {
+            g.bind_model(m, s.model_group)
+            let group = if m.texture_group != 0u32 { m.texture_group } else { g.r.textures.none }
+            g.cmd.bind(2, group)
+            let ranges = gpu_model_ranges(m, b.slot)
+            for i in 0..4u64 {
+                let range = ranges[i]
+                let start = range.0
+                let len = range.1
+                if len == 0u64 { continue }
+                g.cmd.pipeline(if range.3 { alpha_pipeline } else { s.model_pipeline })
+                g.cmd.draw_indexed(len, b.shadow, start, b.shadow_first)
+                g.stats.shadow_draws += 1
+                g.stats.shadow_indices += len * b.shadow
+            }
+        } else {
+            g.cmd.pipeline(s.model_pipeline)
+            g.bind_model(m, s.model_group)
+            g.cmd.draw_indexed(m.index_count, b.shadow, 0, b.shadow_first)
+            g.stats.shadow_draws += 1
+            g.stats.shadow_indices += m.index_count * b.shadow
+        }
     }
     g.cmd.end()
 }
@@ -400,7 +569,7 @@ fn GpuGraph.need_cutout(mut g: GpuGraph) needs { sang.core.render_api.GpuHost } 
     let textured_layout = gpu_pipeline_layout([g.r.core.group_layout, g.r.core.texture_layout, g.r.env.group_layout, c.group_layout], code)?
     c.merged_textured_pipeline = g.geometry_pipeline(textured_layout, textured, "fs_gbuffer_cutout_tex", true, false, .Gbuffer, code)?
 
-    let model = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_SKIN_RENDER_FS, WGSL_CUTOUT_TYPES,
+    let model = gpu_shader([WGSL_GBUF_OUT, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_SKIN_RENDER_HEAD, WGSL_ENV_TYPES, WGSL_R2_ENV_BIND, WGSL_ENV_FN, WGSL_ENV_DETAIL_FN, WGSL_SKIN_RENDER_FS, WGSL_CUTOUT_TYPES,
         WGSL_CUTOUT_BIND_G2, WGSL_CUTOUT_FN, WGSL_R2_CUTOUT_FS], code)?
     let model_layout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, c.group_layout], code)?
     c.model_pipelines = g.model_pipelines(model_layout, model, "fs_gbuffer_cutout_skin", .Gbuffer, code)?

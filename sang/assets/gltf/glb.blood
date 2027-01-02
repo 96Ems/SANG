@@ -109,11 +109,9 @@ pub enum GlbError {
     UnsupportedTextureExtension { material: str, map: str, extension: str },
     BadSamplerFilter { field: str, value: u64 },
     TooManyModelTextures { count: u64, max: u64 },
-    /// R6: alphaMode MASK/BLEND explicitly refused at RESOLUTION
-    /// baseColorTexture (textured mode) — the shader forces alpha = 1 and does
-    /// not handle cutout MASK or blend BLEND. OPAQUE (or absent, default
-    /// glTF) passes; materials WITHOUT baseColorTexture are not
-    /// concerned (factor-only path unchanged).
+    /// alphaMode BLEND and unknown modes are explicit refusals. MASK is
+    /// parsed with alphaCutoff (glTF default 0.5) and rendered as an alpha
+    /// cutout in the geometry and shadow passes.
     UnsupportedAlphaMode { mode: str },
     /// Normal-maps upload: one glTF texture referenced both as baseColorTexture
     /// (sRGB color) and as normalTexture (linear data) — a single GPU id cannot
@@ -179,7 +177,7 @@ pub fn glb_error_message(err: GlbError) -> str {
         .UnsupportedTextureExtension { material, map, extension } => "${extension} on the ${map} texture of material '${material}' is not supported: only the identity transform is accepted (offset 0, scale 1, rotation 0, no texCoord override)",
         .BadSamplerFilter { field, value } => "invalid sampler value: ${field}=${value}",
         .TooManyModelTextures { count, max } => "${count} distinct textures in the model (max ${max} slots per model)",
-        .UnsupportedAlphaMode { mode } => "alphaMode '${mode}' not supported in textured mode (only OPAQUE is handled; MASK/BLEND explicitly refused — alpha forced to 1 in the shader)",
+        .UnsupportedAlphaMode { mode } => "alphaMode '${mode}' not supported (OPAQUE and MASK are handled; BLEND is a typed refusal)",
         .ConflictingTextureRoles { texture } => "glTF texture ${texture} referenced as both baseColorTexture (sRGB) and normalTexture (linear data) — one GPU id cannot be both",
         .TextureUploadFailed { texture, code } => "upload of glTF texture ${texture} refused (GPU error ${code})",
         .NoSuchBone { name } => "bone '${name}' absent from the scene (name-based association required)",
@@ -1573,6 +1571,9 @@ pub fn glb_load_model_file_textured(path: str) -> GlbModel needs { std.sys.Fs } 
 /// R6: `base_color_texture` carries the index of the glTF texture referenced by
 /// pbrMetallicRoughness.baseColorTexture (GLB_TEXTURE_NONE if absent) and
 /// `base_color_texcoord` the required UV set (0 = TEXCOORD_0, only set read).
+@derive(Copy, Eq)
+pub enum GlbAlphaMode { Opaque, Mask, Blend }
+
 pub struct GlbMaterial {
     pub name: str
     pub base_color: math.Vec4
@@ -1580,6 +1581,8 @@ pub struct GlbMaterial {
     pub metallic: f32
     pub roughness: f32
     pub double_sided: bool
+    pub alpha_mode: GlbAlphaMode = .Opaque
+    pub alpha_cutoff: f32 = 0.5f32
     pub base_color_texture: u64 = GLB_TEXTURE_NONE
     pub base_color_texcoord: u64 = 0u64
     /// Normal map glTF texture index (GLB_TEXTURE_NONE when absent), with
@@ -1664,6 +1667,21 @@ priv fn scene_bool_field(node: std.json.DocNode, key: str, fallback: bool) -> bo
     }
 }
 
+priv fn parse_alpha_mode(material: std.json.DocNode, move out: GlbMaterial) -> GlbMaterial fails { GlbError } {
+    match material.get("alphaMode") {
+        .Some(am) => {
+            let .Some(mode) = am.as_str() else { fail .BadFieldType { field: "alphaMode" } }
+            out.alpha_mode = if mode == "OPAQUE" { .Opaque } else if mode == "MASK" { .Mask } else { fail .UnsupportedAlphaMode { mode: mode.clone() } }
+        },
+        .None => {},
+    }
+    if out.alpha_mode == .Mask {
+        out.alpha_cutoff = scene_f32_field(material, "alphaCutoff", 0.5f32)?
+        if !(out.alpha_cutoff >= 0.0f32 && out.alpha_cutoff <= 1.0f32) { fail .BadFieldType { field: "alphaCutoff" } }
+    }
+    out
+}
+
 priv fn scene_color4_field(node: std.json.DocNode, key: str, fallback: math.Vec4) -> math.Vec4 fails { GlbError } {
     match node.get(key) {
         .Some(_) => {
@@ -1714,6 +1732,7 @@ priv fn scene_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails 
     let out = default_scene_material()
     out.name = json_opt_str_field(material, "name")?
     out.double_sided = scene_bool_field(material, "doubleSided", false)?
+    out = parse_alpha_mode(material, move out)?
     if material.get("pbrMetallicRoughness") is .Some(pbr) {
         out.base_color = scene_color4_field(pbr, "baseColorFactor", out.base_color)?
         out.metallic = scene_pbr_factor(pbr, "metallicFactor")?
@@ -1889,6 +1908,7 @@ priv fn rigged_material(root: std.json.DocNode, index: u64) -> GlbMaterial fails
     let out = default_scene_material()
     out.name = json_opt_str_field(material, "name")?
     out.double_sided = scene_bool_field(material, "doubleSided", false)?
+    out = parse_alpha_mode(material, move out)?
     if material.get("pbrMetallicRoughness") is .Some(pbr) {
         out.base_color = scene_color4_field(pbr, "baseColorFactor", out.base_color)?
         out.metallic = scene_pbr_factor(pbr, "metallicFactor")?
@@ -1937,6 +1957,7 @@ priv fn legacy_material(root: std.json.DocNode, prim: std.json.DocNode, textured
             let .Some(material) = materials.at(index) else { fail .IndexOutOfRange { index: index, len: materials.len() } }
             out.name = json_opt_str_field(material, "name")?
             out.double_sided = scene_bool_field(material, "doubleSided", false)?
+            out = parse_alpha_mode(material, move out)?
             if material.get("pbrMetallicRoughness") is .Some(pbr) {
                 out.base_color = scene_color4_field(pbr, "baseColorFactor", out.base_color)?
                 out.metallic = scene_pbr_factor(pbr, "metallicFactor")?
