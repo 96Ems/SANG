@@ -3,7 +3,7 @@
 The per-user settings file of a game (`sang/core/io/settings.blood`, package
 `sang.core.io`, `caps: [.Fs]`, dep `sang.core.serialize`): `SETTINGS_HEADER`,
 `Settings`, `SettingWarning`, `SettingsLoad`, `settings_default`,
-`settings_load`, `settings_save`; tests `settings_tests.blood` (12 tests).
+`settings_load`, `settings_save`; tests `settings_tests.blood` (13 tests).
 Real user: `waves_cli` (the `--lang` option is saved to
 `<save dir>/settings.txt` and reloaded at the next launch; warnings are
 printed on stderr in the selected language). Refs #3 point 20.
@@ -21,9 +21,10 @@ validates every field against `valid_langs`.
 warnings (first run); an unreadable file (I/O error or non UTF-8 bytes)
 answers the defaults with an `Unreadable` warning; a bad header
 (`BadHeader`), an unsupported version (`BadVersion`), a malformed line
-(`BadLine`), an unknown key (`UnknownKey`) or an invalid value
-(`InvalidValue`) each keep the default for that field with a precise
-warning carrying the 1-based line number. Warnings are data
+(`BadLine`), an unknown key (`UnknownKey`), an invalid value
+(`InvalidValue`) or a duplicate key (`DuplicateKey`, the last value still
+wins) each keep the default for that field with a precise warning carrying
+the 1-based line number. Warnings are data
 (`SettingWarning`), so the caller formats them in the language it chooses.
 
 ## Writing
