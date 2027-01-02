@@ -1,0 +1,196 @@
+namespace sang.core.io
+
+// ============================================================================
+// sang.core.io — versioned settings file.
+//
+// A settings file is a small validated text file: the header line
+// "sang-settings 1" then one "key value" line per field. Every field is
+// validated when loading: an invalid value or an unknown key is replaced
+// by its default with a precise warning (data, formatted by the caller in
+// the language it chooses). A missing file answers the defaults without
+// warnings (first run); an unreadable file answers the defaults with an
+// Unreadable warning and is never overwritten without a copy: settings_save
+// first writes its raw bytes to <path>.bak through the same atomic write.
+// Writes go through std.sys.Fs.write_atomic, so a reader always sees the
+// old or the new file. Loading never fails: settings must not crash a game.
+// ============================================================================
+
+/// The header line of a settings file, with its format version.
+pub const SETTINGS_HEADER: str = "sang-settings 1"
+
+priv const SETTINGS_VERSION_PREFIX: str = "sang-settings "
+
+/// The settings of a game: one validated field per line of the file.
+pub struct Settings {
+    pub lang: str
+}
+
+/// A problem found while loading a settings file. Warnings are data:
+/// the caller formats them for humans in the language it chooses.
+/// Line numbers are 1-based.
+@derive(Eq)
+pub enum SettingWarning {
+    UnknownKey { line: u64, key: str }
+    InvalidValue { line: u64, key: str, value: str }
+    DuplicateKey { line: u64, key: str }
+    BadLine { line: u64 }
+    BadHeader
+    BadVersion { found: u64 }
+    Unreadable
+}
+
+/// The result of settings_load: the settings (defaults where the file
+/// was missing, unreadable or invalid) and the warnings found, in file
+/// order.
+pub struct SettingsLoad {
+    pub settings: Settings
+    pub warnings: Vec<SettingWarning>
+}
+
+/// The default settings: every field at its default value.
+pub fn settings_default(default_lang: str) -> Settings {
+    Settings { lang: default_lang.clone() }
+}
+
+priv fn sv_parse(text: str, valid_langs: [str], default_lang: str) -> SettingsLoad {
+    let settings = settings_default(default_lang)
+    let warnings: Vec<SettingWarning> = []
+    let lines = text.lines()
+    if lines.len() == 0u64 {
+        warnings.push(.BadHeader)
+        return SettingsLoad { settings: settings, warnings: warnings }
+    }
+    let header = lines[0u64].trim()
+    if header != SETTINGS_HEADER {
+        if header.starts_with(SETTINGS_VERSION_PREFIX) {
+            let pl = SETTINGS_VERSION_PREFIX.len()
+            let rest = header[pl..].trim()
+            let found = try { std.num.parse_u64(rest)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            warnings.push(.BadVersion { found: found })
+        } else {
+            warnings.push(.BadHeader)
+        }
+        return SettingsLoad { settings: settings, warnings: warnings }
+    }
+    let li = 1u64
+    let seen: Vec<str> = []
+    while li < lines.len() {
+        let line = lines[li].trim()
+        let n = li + 1u64
+        if line.len() > 0u64 {
+            let b = std.bytes.of_str(line)
+            let sp = b.len()
+            let i = 0u64
+            while i < b.len() {
+                if b[i] == 32u8 {
+                    sp = i
+                    break
+                }
+                i += 1u64
+            }
+            if sp == b.len() {
+                warnings.push(.BadLine { line: n })
+            } else {
+                let key = line[0..sp].trim().clone()
+                let value = line[sp + 1u64..].trim().clone()
+                let dup = false
+                for k in seen {
+                    if k == key {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    seen.push(key.clone())
+                }
+                let dupkey = key.clone()
+                if key == "lang" {
+                    let ok = false
+                    for v in valid_langs {
+                        if v == value {
+                            ok = true
+                        }
+                    }
+                    if ok {
+                        settings.lang = value
+                    } else {
+                        warnings.push(.InvalidValue { line: n, key: key, value: value })
+                    }
+                } else {
+                    warnings.push(.UnknownKey { line: n, key: key })
+                }
+                if dup {
+                    warnings.push(.DuplicateKey { line: n, key: dupkey })
+                }
+            }
+        }
+        li += 1u64
+    }
+    SettingsLoad { settings: settings, warnings: warnings }
+}
+
+/// True when the text is a structurally valid settings file (header,
+/// version and well-formed lines); field values are not checked here.
+priv fn sv_structurally_readable(text: str) -> bool {
+    let no_langs: Vec<str> = []
+    let parsed = sv_parse(text, no_langs.view_of(), "")
+    for w in parsed.warnings {
+        match w {
+            .BadHeader | .BadVersion { .. } | .BadLine { .. } | .Unreadable => return false,
+            .UnknownKey { .. } | .InvalidValue { .. } | .DuplicateKey { .. } => {},
+        }
+    }
+    true
+}
+
+/// Loads the settings file at path. A missing file answers the defaults
+/// without warnings (first run); an unreadable file (I/O error or non
+/// UTF-8 bytes) answers the defaults with an Unreadable warning; any
+/// invalid value or unknown key is replaced by its default with a
+/// precise warning. This function never fails: settings must not crash
+/// a game. valid_langs lists the accepted values of the lang field.
+pub fn settings_load(path: str, valid_langs: [str], default_lang: str) -> SettingsLoad needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return SettingsLoad { settings: settings_default(default_lang), warnings: [] }
+    }
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if text is .None {
+        return SettingsLoad { settings: settings_default(default_lang), warnings: [.Unreadable] }
+    }
+    let t = text ?? ""
+    sv_parse(t, valid_langs, default_lang)
+}
+
+/// Writes the settings to path in the versioned text format, atomically
+/// (std.sys.Fs.write_atomic: a reader always sees the old or the new
+/// file). An existing file that is unreadable or structurally invalid is
+/// never overwritten without a copy: its raw bytes are first written to
+/// <path>.bak through the same atomic write, and if that copy fails the
+/// original stays untouched. The caller creates the parent folder.
+pub fn settings_save(path: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "${SETTINGS_HEADER}\nlang ${s.lang}\n"
+    let bytes = std.bytes.of_str(text)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        let old = std.sys.Fs.read(path)?
+        let readable = false
+        let decoded: Option<str> = try {
+            .Some(std.text.from_utf8_slice(old.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if decoded is .Some(d) {
+            readable = sv_structurally_readable(d)
+        }
+        if !readable {
+            std.sys.Fs.write_atomic("${path}.bak", old.view_of())?
+        }
+    }
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}

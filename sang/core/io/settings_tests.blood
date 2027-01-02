@@ -1,0 +1,148 @@
+/// Tests of the sang.core.io settings file: versioned header, per-field
+/// validation with precise warnings, defaults, atomic writes and the
+/// backup copy kept before an unreadable file is overwritten.
+namespace sang.core.io
+
+priv fn test_langs() -> Vec<str> {
+    let l: Vec<str> = []
+    l.push("en")
+    l.push("fr")
+    l
+}
+
+priv fn load(path: str) -> SettingsLoad needs { std.sys.Fs } {
+    settings_load(path, test_langs().view_of(), "en")
+}
+
+test "settings: a missing file answers the defaults without warnings" {
+    provide { std.sys.MemFs } {
+        let r = load("settings.txt")
+        assert r.settings.lang == "en"
+        assert r.warnings.len() == 0u64
+    }
+}
+
+test "settings: save then load round-trips and writes the versioned header" {
+    provide { std.sys.MemFs } {
+        settings_save("settings.txt", Settings { lang: "fr" })?
+        let text = std.sys.Fs.read_text("settings.txt")?
+        assert text == "sang-settings 1\nlang fr\n"
+        let r = load("settings.txt")
+        assert r.settings.lang == "fr"
+        assert r.warnings.len() == 0u64
+    }
+}
+
+test "settings: an invalid value is replaced by the default with a precise warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("sang-settings 1\nlang de\n"))?
+        let r = load("settings.txt")
+        assert r.settings.lang == "en"
+        assert r.warnings.len() == 1u64
+        assert r.warnings[0u64] == SettingWarning.InvalidValue { line: 2u64, key: "lang", value: "de" }
+    }
+}
+
+test "settings: an unknown key is ignored with a warning, known fields still apply" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("sang-settings 1\nlang fr\nfoo bar\n"))?
+        let r = load("settings.txt")
+        assert r.settings.lang == "fr"
+        assert r.warnings.len() == 1u64
+        assert r.warnings[0u64] == SettingWarning.UnknownKey { line: 3u64, key: "foo" }
+    }
+}
+
+test "settings: a bad header or a future version answer the defaults with a warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("nonsense\nlang fr\n"))?
+        let r = load("settings.txt")
+        assert r.settings.lang == "en"
+        assert r.warnings.len() == 1u64
+        assert r.warnings[0u64] == SettingWarning.BadHeader
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("sang-settings 2\nlang fr\n"))?
+        let r2 = load("settings.txt")
+        assert r2.settings.lang == "en"
+        assert r2.warnings.len() == 1u64
+        assert r2.warnings[0u64] == SettingWarning.BadVersion { found: 2u64 }
+    }
+}
+
+test "settings: a non UTF-8 file is unreadable and answers the defaults" {
+    provide { std.sys.MemFs } {
+        let junk: Vec<u8> = []
+        junk.push(0xFFu8)
+        junk.push(0xFEu8)
+        std.sys.Fs.write("settings.txt", junk)?
+        let r = load("settings.txt")
+        assert r.settings.lang == "en"
+        assert r.warnings.len() == 1u64
+        assert r.warnings[0u64] == SettingWarning.Unreadable
+    }
+}
+
+test "settings: a malformed line is warned and ignored, other lines still apply" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("sang-settings 1\nlang fr\ngarbage\n"))?
+        let r = load("settings.txt")
+        assert r.settings.lang == "fr"
+        assert r.warnings.len() == 1u64
+        assert r.warnings[0u64] == SettingWarning.BadLine { line: 3u64 }
+    }
+}
+
+test "settings: an unreadable file is never overwritten without a copy" {
+    provide { std.sys.MemFs } {
+        let junk = std.bytes.of_str("junk bytes")
+        std.sys.Fs.write("settings.txt", junk)?
+        settings_save("settings.txt", Settings { lang: "fr" })?
+        let bak = std.sys.Fs.read("settings.txt.bak")?
+        assert std.text.from_utf8_slice(bak.view_of())? == "junk bytes"
+        let now = std.sys.Fs.read_text("settings.txt")?
+        assert now == "sang-settings 1\nlang fr\n"
+    }
+}
+
+test "settings: a structurally bad but UTF-8 file is copied before the overwrite" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("nonsense\n"))?
+        settings_save("settings.txt", Settings { lang: "fr" })?
+        let bak = std.sys.Fs.read_text("settings.txt.bak")?
+        assert bak == "nonsense\n"
+        let r = load("settings.txt")
+        assert r.settings.lang == "fr"
+    }
+}
+
+test "settings: a readable file is overwritten atomically without a backup" {
+    provide { std.sys.MemFs } {
+        settings_save("settings.txt", Settings { lang: "en" })?
+        settings_save("settings.txt", Settings { lang: "fr" })?
+        let bak_exists = std.sys.Fs.exists("settings.txt.bak")?
+        assert !bak_exists
+        let r = load("settings.txt")
+        assert r.settings.lang == "fr"
+        assert r.warnings.len() == 0u64
+    }
+}
+
+test "settings: settings_default answers the given default language" {
+    assert settings_default("en").lang == "en"
+    assert settings_default("fr").lang == "fr"
+}
+
+test "settings: a duplicate key keeps the last value with a precise warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("sang-settings 1\nlang fr\nlang en\n"))?
+        let r = load("settings.txt")
+        assert r.settings.lang == "en"
+        assert r.warnings.len() == 1u64
+        assert r.warnings[0u64] == SettingWarning.DuplicateKey { line: 3u64, key: "lang" }
+        std.sys.Fs.write("settings.txt", std.bytes.of_str("sang-settings 1\nfoo a\nfoo b\n"))?
+        let r2 = load("settings.txt")
+        assert r2.warnings.len() == 3u64
+        assert r2.warnings[0u64] == SettingWarning.UnknownKey { line: 2u64, key: "foo" }
+        assert r2.warnings[1u64] == SettingWarning.UnknownKey { line: 3u64, key: "foo" }
+        assert r2.warnings[2u64] == SettingWarning.DuplicateKey { line: 3u64, key: "foo" }
+    }
+}

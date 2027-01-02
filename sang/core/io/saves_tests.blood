@@ -1,6 +1,9 @@
 namespace sang.core.io
 
-// Tests of SANG save files: backup fallback, cut writes, save folders.
+// Tests of SANG save files: backup fallback, cut writes, guarded writes,
+// save folders.
+
+priv const SV_GAME: u32 = 42u32
 
 priv fn sv_bytes_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
@@ -33,23 +36,41 @@ priv fn sv_migrate_v1(v: u32, p: [u8]) -> Option<Vec<u8>> {
 /// Reads with the backup fallback and answers 0 on success, 1 on an io
 /// error, 2 on a save error. The expected failures are named so no arm
 /// drops one silently.
-priv fn sv_read_code(path: str, current: u32) -> u64 needs { std.sys.Fs } {
+priv fn sv_read_code(path: str, game: u32, current: u32) -> u64 needs { std.sys.Fs } {
     try {
-        let _ = save_read(path, current, sv_no_migrate)?
+        let _ = save_read(path, game, current, sv_no_migrate)?
         0u64
     } catch {
         std.sys.IoError { .. } => 1u64,
-        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.NoMigration { .. } => 2u64,
+        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.WrongGame { .. } | sang.core.serialize.SaveError.FutureVersion { .. } | sang.core.serialize.SaveError.NoMigration { .. } => 2u64,
     }
 }
 
 /// Writes and answers 0 on success, 1 on an io error.
-priv fn sv_write_code(path: str, version: u32, payload: [u8]) -> u64 needs { std.sys.Fs } {
+priv fn sv_write_code(path: str, game: u32, version: u32, payload: [u8]) -> u64 needs { std.sys.Fs } {
     try {
-        save_write(path, version, payload)?
+        save_write(path, game, version, payload)?
         0u64
     } catch {
         std.sys.IoError { .. } => 1u64,
+    }
+}
+
+/// Guarded write: 0 on success, 1 on an io error, 2..9 the typed refusal.
+priv fn sv_guard_code(path: str, game: u32, version: u32, payload: [u8], current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> u64 needs { std.sys.Fs } {
+    try {
+        save_write_checked(path, game, version, payload, current, migrate)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 1u64,
+        sang.core.serialize.SaveError.BadMagic => 2u64,
+        sang.core.serialize.SaveError.Truncated => 3u64,
+        sang.core.serialize.SaveError.BadLength { .. } => 4u64,
+        sang.core.serialize.SaveError.Corrupt => 5u64,
+        sang.core.serialize.SaveError.BadFormat { .. } => 6u64,
+        sang.core.serialize.SaveError.WrongGame { .. } => 7u64,
+        sang.core.serialize.SaveError.FutureVersion { .. } => 8u64,
+        sang.core.serialize.SaveError.NoMigration { .. } => 9u64,
     }
 }
 
@@ -64,8 +85,8 @@ priv fn sv_real_round_trip(move td: std.r#test.TempDir) -> u64 needs { std.sys.F
         save_ensure_dir(loc)?
         let path = loc.path("slot 1")
         let p = std.bytes.of_str("réel été")
-        save_write(path, 3u32, p.view_of())?
-        let r = save_read(path, 3u32, sv_no_migrate)?
+        save_write(path, SV_GAME, 3u32, p.view_of())?
+        let r = save_read(path, SV_GAME, 3u32, sv_no_migrate)?
         assert !r.recovered
         assert r.version == 3u32
         assert sv_bytes_eq(r.payload.view_of(), p.view_of())
@@ -76,7 +97,7 @@ priv fn sv_real_round_trip(move td: std.r#test.TempDir) -> u64 needs { std.sys.F
             td.close_quiet()
             1u64
         },
-        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.NoMigration { .. } => {
+        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.WrongGame { .. } | sang.core.serialize.SaveError.FutureVersion { .. } | sang.core.serialize.SaveError.NoMigration { .. } => {
             td.close_quiet()
             2u64
         },
@@ -88,16 +109,16 @@ test "saves: write then read round trip keeps the previous version in the backup
     provide { std.sys.MemFs } {
         let p1 = std.bytes.of_str("first")
         let p2 = std.bytes.of_str("second")
-        save_write("sv1.sav", 1u32, p1.view_of())?
-        let r1 = save_read("sv1.sav", 1u32, sv_no_migrate)?
+        save_write("sv1.sav", SV_GAME, 1u32, p1.view_of())?
+        let r1 = save_read("sv1.sav", SV_GAME, 1u32, sv_no_migrate)?
         assert !r1.recovered
         assert r1.version == 1u32
         assert sv_bytes_eq(r1.payload.view_of(), p1.view_of())
-        save_write("sv1.sav", 2u32, p2.view_of())?
-        let r2 = save_read("sv1.sav", 2u32, sv_no_migrate)?
+        save_write("sv1.sav", SV_GAME, 2u32, p2.view_of())?
+        let r2 = save_read("sv1.sav", SV_GAME, 2u32, sv_no_migrate)?
         assert !r2.recovered
         assert sv_bytes_eq(r2.payload.view_of(), p2.view_of())
-        let b = save_read_file("sv1.sav.bak", 1u32, sv_no_migrate)?
+        let b = save_read_file("sv1.sav.bak", SV_GAME, 1u32, sv_no_migrate)?
         assert b.version == 1u32
         assert sv_bytes_eq(b.payload.view_of(), p1.view_of())
     }
@@ -107,8 +128,8 @@ test "saves: a write cut at every byte always leaves a readable version" {
     provide { std.sys.MemFs } {
         let p1 = std.bytes.of_str("old version payload")
         let p2 = std.bytes.of_str("new version payload, longer")
-        let e1 = sang.core.serialize.save_encode(1u32, p1.view_of())
-        let e2 = sang.core.serialize.save_encode(2u32, p2.view_of())
+        let e1 = sang.core.serialize.save_encode(SV_GAME, 1u32, p1.view_of())
+        let e2 = sang.core.serialize.save_encode(SV_GAME, 2u32, p2.view_of())
         let m = std.bytes.Bytes.new()
         m.push_bytes(p1.view_of())
         m.push_byte(255u8)
@@ -119,9 +140,9 @@ test "saves: a write cut at every byte always leaves a readable version" {
             let d = "c"
             std.text.push_u64(mut d, budget)
             let path = "${d}.sav"
-            save_write(path, 1u32, p1.view_of())?
-            save_write_budget(path, 2u32, p2.view_of(), budget)?
-            let r = save_read_file(path, 2u32, sv_migrate_v1)?
+            save_write(path, SV_GAME, 1u32, p1.view_of())?
+            save_write_budget(path, SV_GAME, 2u32, p2.view_of(), budget)?
+            let r = save_read_file(path, SV_GAME, 2u32, sv_migrate_v1)?
             if budget == total {
                 assert r.version == 2u32
                 assert sv_bytes_eq(r.payload.view_of(), p2.view_of())
@@ -129,7 +150,7 @@ test "saves: a write cut at every byte always leaves a readable version" {
                 assert r.version == 1u32
                 assert sv_bytes_eq(r.payload.view_of(), e1m.view_of())
             }
-            let r2 = save_read(path, 2u32, sv_migrate_v1)?
+            let r2 = save_read(path, SV_GAME, 2u32, sv_migrate_v1)?
             assert sv_bytes_eq(r2.payload.view_of(), r.payload.view_of())
             budget += 1u64
         }
@@ -140,21 +161,21 @@ test "saves: a write cut at every byte always leaves a readable version" {
 test "saves: a first save cut short never leaves a corrupt file" {
     provide { std.sys.MemFs } {
         let p = std.bytes.of_str("brand new")
-        let e = sang.core.serialize.save_encode(1u32, p.view_of())
+        let e = sang.core.serialize.save_encode(SV_GAME, 1u32, p.view_of())
         let total = e.len() + 1u64
         let budget = 0u64
         while budget <= total {
             let d = "f"
             std.text.push_u64(mut d, budget)
             let path = "${d}.sav"
-            save_write_budget(path, 1u32, p.view_of(), budget)?
+            save_write_budget(path, SV_GAME, 1u32, p.view_of(), budget)?
             let code = try {
-                let r = save_read_file(path, 1u32, sv_no_migrate)?
+                let r = save_read_file(path, SV_GAME, 1u32, sv_no_migrate)?
                 assert sv_bytes_eq(r.payload.view_of(), p.view_of())
                 0u64
             } catch {
                 std.sys.IoError { .. } => 1u64,
-                sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.NoMigration { .. } => 2u64,
+                sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.WrongGame { .. } | sang.core.serialize.SaveError.FutureVersion { .. } | sang.core.serialize.SaveError.NoMigration { .. } => 2u64,
             }
             assert code == 0u64 || code == 1u64
             if budget == total {
@@ -170,22 +191,22 @@ test "saves: a corrupt or missing main file falls back to the backup" {
     provide { std.sys.MemFs } {
         let p1 = std.bytes.of_str("good old")
         let p2 = std.bytes.of_str("good new")
-        save_write("fb.sav", 2u32, p1.view_of())?
-        save_write("fb.sav", 2u32, p2.view_of())?
-        let bad = sang.core.serialize.save_encode(2u32, p2.view_of())
-        bad[32u64] = 7u8
+        save_write("fb.sav", SV_GAME, 2u32, p1.view_of())?
+        save_write("fb.sav", SV_GAME, 2u32, p2.view_of())?
+        let bad = sang.core.serialize.save_encode(SV_GAME, 2u32, p2.view_of())
+        bad[36u64] = 7u8
         std.sys.Fs.write("fb.sav", bad)?
-        let r = save_read("fb.sav", 2u32, sv_no_migrate)?
+        let r = save_read("fb.sav", SV_GAME, 2u32, sv_no_migrate)?
         assert r.recovered
         assert r.version == 2u32
         assert sv_bytes_eq(r.payload.view_of(), p1.view_of())
         std.sys.Fs.write("fb.sav", std.bytes.of_str("x"))?
-        let r2 = save_read("fb.sav", 2u32, sv_no_migrate)?
+        let r2 = save_read("fb.sav", SV_GAME, 2u32, sv_no_migrate)?
         assert r2.recovered
         assert sv_bytes_eq(r2.payload.view_of(), p1.view_of())
         std.sys.Fs.write("fb.sav.bak", std.bytes.of_str("y"))?
-        assert sv_read_code("fb.sav", 2u32) == 2u64
-        assert sv_read_code("absent.sav", 2u32) == 1u64
+        assert sv_read_code("fb.sav", SV_GAME, 2u32) == 2u64
+        assert sv_read_code("absent.sav", SV_GAME, 2u32) == 1u64
     }
 }
 
@@ -193,16 +214,52 @@ test "saves: a failed write keeps the previous version readable" {
     provide { std.sys.MemFs } {
         let p1 = std.bytes.of_str("stable")
         let p2 = std.bytes.of_str("replacement")
-        save_write("fl.sav", 1u32, p1.view_of())?
+        save_write("fl.sav", SV_GAME, 1u32, p1.view_of())?
         // the backup target is a directory: the backup commit fails and the
         // main file must be left untouched
         std.sys.Fs.make_dir_all("fl.sav.bak")?
-        assert sv_write_code("fl.sav", 2u32, p2.view_of()) == 1u64
-        let r = save_read_file("fl.sav", 1u32, sv_no_migrate)?
+        assert sv_write_code("fl.sav", SV_GAME, 2u32, p2.view_of()) == 1u64
+        let r = save_read_file("fl.sav", SV_GAME, 1u32, sv_no_migrate)?
         assert sv_bytes_eq(r.payload.view_of(), p1.view_of())
         // a target inside a regular file fails cleanly
         std.sys.Fs.write("blk", std.bytes.of_str("i am a file"))?
-        assert sv_write_code("blk/fl.sav", 2u32, p2.view_of()) == 1u64
+        assert sv_write_code("blk/fl.sav", SV_GAME, 2u32, p2.view_of()) == 1u64
+    }
+}
+
+test "saves: a guarded write never overwrites an unreadable original" {
+    provide { std.sys.MemFs } {
+        let p1 = std.bytes.of_str("original")
+        let p2 = std.bytes.of_str("replacement")
+        let junk = std.bytes.of_str("garbage bytes here")
+        // corrupt original: refused with the typed error, bytes untouched
+        save_write("g1.sav", SV_GAME, 1u32, p1.view_of())?
+        std.sys.Fs.write("g1.sav", junk)?
+        assert sv_guard_code("g1.sav", SV_GAME, 2u32, p2.view_of(), 2u32, sv_no_migrate) == 3u64
+        let raw = std.sys.Fs.read_regular_bounded("g1.sav", sang.core.serialize.SAVE_MAX_BYTES)?
+        assert sv_bytes_eq(raw.view_of(), junk.view_of())
+        // another game's file: WrongGame, still readable by its own game
+        save_write("g2.sav", 99u32, 1u32, p1.view_of())?
+        assert sv_guard_code("g2.sav", SV_GAME, 2u32, p2.view_of(), 2u32, sv_no_migrate) == 7u64
+        let d2 = save_read_file("g2.sav", 99u32, 1u32, sv_no_migrate)?
+        assert sv_bytes_eq(d2.payload.view_of(), p1.view_of())
+        // future version: FutureVersion, original intact
+        save_write("g3.sav", SV_GAME, 9u32, p1.view_of())?
+        assert sv_guard_code("g3.sav", SV_GAME, 2u32, p2.view_of(), 2u32, sv_no_migrate) == 8u64
+        let d3 = save_read_file("g3.sav", SV_GAME, 9u32, sv_no_migrate)?
+        assert sv_bytes_eq(d3.payload.view_of(), p1.view_of())
+        // readable older version with a migration path: allowed, backup kept
+        save_write("g4.sav", SV_GAME, 1u32, p1.view_of())?
+        assert sv_guard_code("g4.sav", SV_GAME, 2u32, p2.view_of(), 2u32, sv_migrate_v1) == 0u64
+        let r4 = save_read("g4.sav", SV_GAME, 2u32, sv_migrate_v1)?
+        assert sv_bytes_eq(r4.payload.view_of(), p2.view_of())
+        let b4 = save_read_file("g4.sav.bak", SV_GAME, 1u32, sv_no_migrate)?
+        assert sv_bytes_eq(b4.payload.view_of(), p1.view_of())
+        // readable older version without a migration path: NoMigration, untouched
+        save_write("g5.sav", SV_GAME, 1u32, p1.view_of())?
+        assert sv_guard_code("g5.sav", SV_GAME, 2u32, p2.view_of(), 2u32, sv_no_migrate) == 9u64
+        let d5 = save_read_file("g5.sav", SV_GAME, 1u32, sv_no_migrate)?
+        assert sv_bytes_eq(d5.payload.view_of(), p1.view_of())
     }
 }
 
@@ -238,5 +295,154 @@ test "saves: real filesystem round trip with accents and spaces" {
         let td = std.r#test.TempDir.with_prefix("sang saves ")?
         let code = sv_real_round_trip(move td)
         assert code == 0u64
+    }
+}
+
+// Same frozen bytes as the sang.core.serialize codec tests.
+// Frozen format 1 envelopes, produced by the save_encode of origin/main
+// (verified by running that exact code against these bytes in a
+// throwaway probe test). Format 1 has a 32-byte header and no game
+// id: magic, format = 1, game version, payload length, FNV-1a 64
+// checksum, payload. A: version 7, payload "level 3 hp 42"; B:
+// version 1, payload "v1 payload".
+priv fn sv_frozen_v1_a() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(83u8)
+    b.push_byte(65u8)
+    b.push_byte(78u8)
+    b.push_byte(71u8)
+    b.push_byte(83u8)
+    b.push_byte(65u8)
+    b.push_byte(86u8)
+    b.push_byte(69u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(7u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(13u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(70u8)
+    b.push_byte(67u8)
+    b.push_byte(173u8)
+    b.push_byte(61u8)
+    b.push_byte(219u8)
+    b.push_byte(121u8)
+    b.push_byte(33u8)
+    b.push_byte(111u8)
+    b.push_byte(108u8)
+    b.push_byte(101u8)
+    b.push_byte(118u8)
+    b.push_byte(101u8)
+    b.push_byte(108u8)
+    b.push_byte(32u8)
+    b.push_byte(51u8)
+    b.push_byte(32u8)
+    b.push_byte(104u8)
+    b.push_byte(112u8)
+    b.push_byte(32u8)
+    b.push_byte(52u8)
+    b.push_byte(50u8)
+    b.into_vec()
+}
+
+priv fn sv_frozen_v1_b() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(83u8)
+    b.push_byte(65u8)
+    b.push_byte(78u8)
+    b.push_byte(71u8)
+    b.push_byte(83u8)
+    b.push_byte(65u8)
+    b.push_byte(86u8)
+    b.push_byte(69u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(10u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(38u8)
+    b.push_byte(121u8)
+    b.push_byte(143u8)
+    b.push_byte(204u8)
+    b.push_byte(154u8)
+    b.push_byte(69u8)
+    b.push_byte(219u8)
+    b.push_byte(158u8)
+    b.push_byte(118u8)
+    b.push_byte(49u8)
+    b.push_byte(32u8)
+    b.push_byte(112u8)
+    b.push_byte(97u8)
+    b.push_byte(121u8)
+    b.push_byte(108u8)
+    b.push_byte(111u8)
+    b.push_byte(97u8)
+    b.push_byte(100u8)
+    b.into_vec()
+}
+
+
+test "saves: a legacy format 1 file reads signaled, and a guarded write rewrites format 2 keeping the old bytes in the backup" {
+    provide { std.sys.MemFs } {
+        let p1 = std.bytes.of_str("level 3 hp 42")
+        let p2 = std.bytes.of_str("replacement")
+        std.sys.Fs.write("leg.sav", sv_frozen_v1_a())?
+        // the legacy file reads, and the absent game id is signaled
+        let r = save_read("leg.sav", SV_GAME, 7u32, sv_no_migrate)?
+        assert !r.recovered
+        assert r.version == 7u32
+        assert sv_bytes_eq(r.payload.view_of(), p1.view_of())
+        assert r.game is .None
+        // the guarded write accepts a valid legacy file
+        assert sv_guard_code("leg.sav", SV_GAME, 7u32, p2.view_of(), 7u32, sv_no_migrate) == 0u64
+        // the main file is now format 2, tagged with the game id
+        let d = save_read_file("leg.sav", SV_GAME, 7u32, sv_no_migrate)?
+        assert (d.game ?? 0u32) == SV_GAME
+        assert sv_bytes_eq(d.payload.view_of(), p2.view_of())
+        let r2 = save_read("leg.sav", SV_GAME, 7u32, sv_no_migrate)?
+        assert (r2.game ?? 0u32) == SV_GAME
+        // the backup keeps the exact legacy bytes, still readable as legacy
+        let raw = std.sys.Fs.read_regular_bounded("leg.sav.bak", sang.core.serialize.SAVE_MAX_BYTES)?
+        assert sv_bytes_eq(raw.view_of(), sv_frozen_v1_a().view_of())
+        let b = save_read_file("leg.sav.bak", SV_GAME, 7u32, sv_no_migrate)?
+        assert b.game is .None
+        assert b.version == 7u32
+        assert sv_bytes_eq(b.payload.view_of(), p1.view_of())
+        // a legacy file whose version migrates is accepted too
+        std.sys.Fs.write("legm.sav", sv_frozen_v1_b())?
+        assert sv_guard_code("legm.sav", SV_GAME, 2u32, p2.view_of(), 2u32, sv_migrate_v1) == 0u64
+        let dm = save_read_file("legm.sav", SV_GAME, 2u32, sv_no_migrate)?
+        assert (dm.game ?? 0u32) == SV_GAME
+        assert sv_bytes_eq(dm.payload.view_of(), p2.view_of())
+        let rawm = std.sys.Fs.read_regular_bounded("legm.sav.bak", sang.core.serialize.SAVE_MAX_BYTES)?
+        assert sv_bytes_eq(rawm.view_of(), sv_frozen_v1_b().view_of())
+        // a corrupt legacy file is still refused, bytes untouched
+        let bad = sv_frozen_v1_a()
+        bad[44u64] = 9u8
+        std.sys.Fs.write("legc.sav", bad)?
+        assert sv_guard_code("legc.sav", SV_GAME, 7u32, p2.view_of(), 7u32, sv_no_migrate) == 5u64
+        let rawc = std.sys.Fs.read_regular_bounded("legc.sav", sang.core.serialize.SAVE_MAX_BYTES)?
+        assert sv_bytes_eq(rawc.view_of(), bad.view_of())
     }
 }

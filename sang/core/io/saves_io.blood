@@ -3,18 +3,21 @@ namespace sang.core.io
 // ============================================================================
 // sang.core.io — file-system adapters for serialized data (save files).
 //
-// Atomic staged writes, backup fallback, bounded reads and the per-user
-// save folder live here; the envelope format is in sang.core.serialize.
+// Atomic staged writes, backup fallback, guarded writes, bounded reads and
+// the per-user save folder live here; the envelope format is in
+// sang.core.serialize.
 // ============================================================================
 
 priv const SAVE_CHUNK: u64 = 4096u64
 
-/// The result of save_read: the payload, the version found, and whether the
-/// backup copy had to be used.
+/// The result of save_read: the payload, the version found, whether the
+/// backup copy had to be used, and the game id found in the envelope,
+/// .None for a legacy format 1 file, which carried none.
 pub struct SaveRead {
     pub payload: Vec<u8>,
     pub version: u32,
     pub recovered: bool,
+    pub game: Option<u32>,
 }
 
 /// The per-user save folder of a game.
@@ -24,43 +27,46 @@ pub struct SaveLocation {
 }
 
 /// Reads and decodes the save file at exactly path, with no backup fallback.
-pub fn save_read_file(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> sang.core.serialize.SaveData needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
+pub fn save_read_file(path: str, game: u32, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> sang.core.serialize.SaveData needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
     let bytes = std.sys.Fs.read_regular_bounded(path, sang.core.serialize.SAVE_MAX_BYTES)?
-    sang.core.serialize.save_decode(bytes, current, migrate)?
+    sang.core.serialize.save_decode(bytes, game, current, migrate)?
 }
 
-priv fn sv_try_file(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> Option<sang.core.serialize.SaveData> needs { std.sys.Fs } {
+priv fn sv_try_file(path: str, game: u32, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> Option<sang.core.serialize.SaveData> needs { std.sys.Fs } {
     try {
-        let d = save_read_file(path, current, migrate)?
+        let d = save_read_file(path, game, current, migrate)?
         .Some(d)
     } catch {
         std.sys.IoError { .. } => .None,
-        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.NoMigration { .. } => .None
+        sang.core.serialize.SaveError.BadMagic | sang.core.serialize.SaveError.Truncated | sang.core.serialize.SaveError.BadLength { .. } | sang.core.serialize.SaveError.Corrupt | sang.core.serialize.SaveError.BadFormat { .. } | sang.core.serialize.SaveError.WrongGame { .. } | sang.core.serialize.SaveError.FutureVersion { .. } | sang.core.serialize.SaveError.NoMigration { .. } => .None
     }
 }
 
 /// Reads the save file at path, falling back to <path>.bak when the main
 /// file is missing or unreadable. When both fail, the main file error is
 /// raised.
-pub fn save_read(path: str, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveRead needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
-    let main = sv_try_file(path, current, migrate)
+pub fn save_read(path: str, game: u32, current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) -> SaveRead needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
+    let main = sv_try_file(path, game, current, migrate)
     if main is .Some {
-        let d = main ?? sang.core.serialize.SaveData { version: 0u32, payload: Vec.new() }
+        let d = main ?? sang.core.serialize.SaveData { version: 0u32, payload: Vec.new(), game: .None }
         let v = d.version
         let p = d.payload
-        return SaveRead { payload: p, version: v, recovered: false }
+        let g = d.game
+        return SaveRead { payload: p, version: v, recovered: false, game: g }
     }
-    let backup = sv_try_file("${path}.bak", current, migrate)
+    let backup = sv_try_file("${path}.bak", game, current, migrate)
     if backup is .Some {
-        let d = backup ?? sang.core.serialize.SaveData { version: 0u32, payload: Vec.new() }
+        let d = backup ?? sang.core.serialize.SaveData { version: 0u32, payload: Vec.new(), game: .None }
         let v = d.version
         let p = d.payload
-        return SaveRead { payload: p, version: v, recovered: true }
+        let g = d.game
+        return SaveRead { payload: p, version: v, recovered: true, game: g }
     }
-    let d = save_read_file(path, current, migrate)?
+    let d = save_read_file(path, game, current, migrate)?
     let v = d.version
     let p = d.payload
-    SaveRead { payload: p, version: v, recovered: false }
+    let g = d.game
+    SaveRead { payload: p, version: v, recovered: false, game: g }
 }
 
 /// Writes bytes to path through an exclusive sibling staging file and a
@@ -118,20 +124,34 @@ priv fn sv_write_core(path: str, bytes: std.bytes.Bytes, budget: u64) -> u64 nee
     spent + 1u64
 }
 
-/// Writes payload as the save file at path for game version version. The
-/// previous file, if any, is copied to <path>.bak first through the same
-/// atomic staging; the new bytes are then staged, flushed, and renamed over
-/// path, so an interruption at any point leaves the old or the new version
-/// readable.
-pub fn save_write(path: str, version: u32, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.bytes.Bytes.from_vec(sang.core.serialize.save_encode(version, payload))
+/// Writes payload as the save file at path for game game and game version
+/// version. The previous file, if any, is copied to <path>.bak first through
+/// the same atomic staging; the new bytes are then staged, flushed, and
+/// renamed over path, so an interruption at any point leaves the old or the
+/// new version readable.
+pub fn save_write(path: str, game: u32, version: u32, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(sang.core.serialize.save_encode(game, version, payload))
     let _ = sv_write_core(path, bytes, 0xFFFFFFFFFFFFFFFFu64)?
+}
+
+/// Writes like save_write, but only when the existing file at path (if any)
+/// decodes with the game's own reading context (game, current, migrate). An
+/// existing file that is corrupt, truncated, from another game, from a
+/// future version or without a migration path is never overwritten: the
+/// typed error is raised and the original bytes stay untouched. A valid
+/// legacy format 1 file (no game id) is accepted: the write rewrites it as
+/// format 2 and the old bytes are kept in <path>.bak.
+pub fn save_write_checked(path: str, game: u32, version: u32, payload: [u8], current: u32, migrate: fn(u32, [u8]) -> Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError, sang.core.serialize.SaveError } {
+    if std.sys.Fs.exists(path)? {
+        let _ = save_read_file(path, game, current, migrate)?
+    }
+    save_write(path, game, version, payload)?
 }
 
 /// Test hook: save_write with a byte budget, simulating a write cut at any
 /// point. Package-private, not part of the public API.
-priv fn save_write_budget(path: str, version: u32, payload: [u8], budget: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.bytes.Bytes.from_vec(sang.core.serialize.save_encode(version, payload))
+priv fn save_write_budget(path: str, game: u32, version: u32, payload: [u8], budget: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(sang.core.serialize.save_encode(game, version, payload))
     let _ = sv_write_core(path, bytes, budget)?
 }
 

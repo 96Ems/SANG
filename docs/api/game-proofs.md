@@ -2,7 +2,7 @@
 
 Deterministic game proofs (package `sang.proofs`, folder `sang/proofs/`,
 namespace `sang.proofs`, caps `[.Fs]`, deps `sang.collision`, `sang.nav.grid`,
-`sang.core.time`; 34 tests): per-step fingerprints, replay
+`sang.core.time`; 42 tests): per-step fingerprints, replay
 logs and comparison, crash replays with minimization, prefix exploration, and a
 traversal bot.
 CPU-only: no GPU, no window, no clock. See [the design](../design/game-proofs.md).
@@ -192,6 +192,77 @@ not in this package: `sang.proofs` stays free of any game dependency.
 Its tests, including fingerprints pinned to their pre-move values, are in
 `examples/minimal/engine_replay_tests.blood`.
 
+## Crash reports - crash_report.blood
+
+Blood has no native crash handler, so crash reports cover typed errors raised
+to the root and brutal ends (trap, kill). Inputs and the readable journal are
+written along the way; a clean end writes a marker. The next launch detects a
+missing clean marker with crash_prior_brutal_end, which accepts either an
+input file or a journal as evidence of the interrupted session. The marker of
+a running session carries the writer's process id (`running <pid>`): a launch
+that finds the marker of a still-living process answers false instead of
+reporting a false brutal end (liveness is read from /proc on Linux; without
+/proc the historical behavior is kept), and a clean end leaves another
+process's running marker untouched. Known limits: two programs sharing one
+folder still share one marker file, one session inputs.bin and one journal,
+so one program's brutal end can be masked by the other's clean end, a report
+written while another program runs can hold an interleaved input stream that
+C refuses (crash_incomplete) instead of concluding, and a reused pid can hide
+a brutal end (never invent one).
+
+| Item | Signature |
+|---|---|
+| CrashJournal | bounded readable tail: 64 lines, 200 bytes per line, 16 KiB total, UTF-8-safe truncation |
+| crash_journal_new | fn (cap_lines: u64) -> CrashJournal |
+| crash_journal_push | fn (mut j: CrashJournal, line: [u8]) |
+| crash_journal_push_file | push, then atomic rewrite every CRASH_JOURNAL_FLUSH_EVERY (8) lines or on the first push |
+| crash_journal_flush_file | write the bounded tail and its truncation metadata |
+| crash_journal_bytes / crash_journal_read_file | journal bytes in memory / bounded read of the file |
+| crash_journal_read_truncated | read the persisted truncation flag; missing or unknown metadata is conservatively true |
+| crash_session_begin / crash_session_end_clean | mark the session running (marker `running <pid>` with the writer process id) / clean in dir; the clean end leaves another process's running marker untouched |
+| crash_prior_brutal_end | fn (dir: str) -> bool: inputs or journal present without the clean marker; a `running <pid>` marker of a still-living process answers false (liveness read from /proc on Linux; without /proc the historical behavior is kept) |
+| CrashReport | game, versions, build, system, GPU, process error, expected replay_error, cause, seed, origin step and fingerprint, journal, replay, and the three truncation flags |
+| crash_report_write | write a new `report-<n>` folder (absolute report number `n`, created exclusively so two programs never share one; an unreadable or truncated `counter.bin` is rebuilt from the folders on disk): report.txt, report.bin (format 3) and the separate inputs.bin |
+| CrashFailure | callback outcome: error, step, fingerprint, optional first_divergence, and incomplete |
+| CrashReproduce | NoReport, UnreadableReport, IncompleteReplay, SameErrorAtSameStep { step, fingerprint }, DivergedAt { step } |
+| crash_reproduce | re-run the newest report folder on disk's inputs.bin and compare the callback with the origin metadata, so a lost counter never hides present reports; zero fingerprints are compared, never skipped |
+
+Bounds: CRASH_MAX_REPORTS (8 report folders kept, the newest; older ones are removed), CRASH_JOURNAL_MAX_LINES (64 lines),
+CRASH_JOURNAL_MAX_LINE_BYTES (200 bytes), CRASH_JOURNAL_MAX_BYTES (16
+KiB), CRASH_REPLAY_MAX_BYTES (1 MiB), and CRASH_REPORT_MAX_BYTES (64 KiB).
+CRASH_JOURNAL_FLUSH_EVERY (8) bounds grouped journal writes, so a brutal end
+can lose the last 7 readable lines. Report folders are created exclusively
+and numbered absolutely: two programs writing at the same time never share a
+folder, and a folder that already exists (a concurrent writer) is skipped for
+the next number. `counter.bin` is only a hint: when it is missing, unreadable
+or shorter than one u64, the next report number is rebuilt from the report
+folders on disk, and `crash_reproduce` reads the newest folder on disk, so a
+truncated counter neither crashes nor hides present reports. Known limit: the
+report number is bounded by 64 exclusive-creation attempts per write. The complete input stream is separate:
+waves appends one grouped record per command after computing its origin state
+fingerprint, never a whole-file rewrite. At most the in-flight command or one
+partial final record can be lost. A partial tail is accepted at the last
+complete record and flagged replay_truncated=1; an over-bound stream is
+flagged replay_incomplete=1 and C refuses to conclude.
+
+CRASH_BLOOD_VERSION is the Blood toolchain version written as
+blood_version. crash_engine_version() answers the SANG version and commit
+from engine-version.txt or .git, or sang@unknown when neither is readable.
+Report text also carries seed, error, replay_error, cause, step, fingerprint,
+journal_truncated, replay_truncated, and replay_incomplete. The process error
+of a killed run is brutal_end, not clean; replay_error=clean records the
+outcome expected from its inputs.
+
+The waves input header records the seed, build and initial fingerprint. Each
+command record carries its ordinal, input word, origin state fingerprint and
+a chained history fingerprint. An L record carries the verified save payload,
+so replay starts from that checkpoint without reading the save file again.
+Removed, added or changed commands are reported at the first divergent step.
+No personal data is read or written: no environment variable, user name, home
+path or host name, and the package has no network capability. The real-disk
+cost measurement accompanying this change is recorded in docs/CHANGELOG.md.
+Real user: the waves_cli program (waves_cli_main in examples/waves), whose C
+command prints the replayed step and fingerprint on success.
 ## Game host — `game_host.blood`
 
 The shared business logic behind the `game.*` tools (the CLI `sang game ...`
@@ -288,7 +359,7 @@ cannot depend on each other, but they can both depend on a third package).
   command-line demo builds as `waves_cli.main` (package
   `examples/waves_cli`, a ten-line program main that provides `std.sys.Host` and calls
   `waves_cli_main`): `./scripts/blood build waves_cli.main --release -o out/waves_cli`
-  then `env -u LD_LIBRARY_PATH ./out/waves_cli [F|W|R ...]`; the
+  then `env -u LD_LIBRARY_PATH ./out/waves_cli [F|W|R|S|L|C ...]`; the
   `game.*` tools drive waves directly too.
 - `door-broken` / `door-fixed` (`examples/proofs/door.blood`,
   `door_game_spec(fixed)`): inputs `idle`/`north`/`south`/`east`/`west`/`act`,

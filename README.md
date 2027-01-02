@@ -121,11 +121,17 @@ The V1 split extracts pure core packages under `sang/core/`:
   `sang.core.time.advance_fixed(mut clock, now)`.
 - `sang.core.serialize` (`sang/core/serialize/`, `caps: []`, no deps):
   save envelope codec (`sang/core/serialize/saves.blood`: `save_encode`, `save_decode`,
-  `SaveError`, `SaveData`).
+  `SaveError`, `SaveData`, `SaveStep`, `save_migrate_chain`).
 - `sang.core.io` (`sang/core/io/`, `caps: [.Fs]`, dep `sang.core.serialize`):
   atomic save files and per-user folders (`sang/core/io/saves_io.blood`: `save_read_file`,
-  `save_read`, `save_write`, `save_location`, `save_ensure_dir`, `SaveRead`,
+  `save_read`, `save_write`, `save_write_checked`, `save_location`, `save_ensure_dir`, `SaveRead`,
   `SaveLocation`).
+  Settings file (`sang/core/io/settings.blood`): versioned validated settings
+  (`SETTINGS_HEADER`, `Settings`, `SettingWarning`, `settings_load`, `settings_save`),
+  atomic writes and a backup copy before overwriting an unreadable file.
+- `sang.core.texts` (`sang/core/texts/`, `caps: []`, no deps): localization text
+  tables (`texts_parse`, `texts_lookup`, `texts_or`, `texts_plural`, `texts_format`,
+  `texts_display_len`).
 - `sang.core.input` (`sang/core/input/`, `caps: []`, no deps): pure input
   state and bindings (`InputEvent`, `KeysState`, actions, `MouseState`,
   gamepad state and dead zones, interaction helpers). Host-event adapters and
@@ -522,7 +528,8 @@ are real memory costs.
 
 ### Game services
 - **Save files** (packages `sang.core.serialize` and `sang.core.io`): atomic,
-  versioned, with a backup copy, corruption detection and explicit migration.
+  versioned and game-tagged, with a backup copy, corruption detection, chained pure
+  migrations and guarded writes that never overwrite an unreadable original.
 - **Hot reload** (`sang/core/resources/reload.blood`): models and textures reload while the game
   runs, during development only; an invalid file keeps the previous version.
 
@@ -535,6 +542,7 @@ are real memory costs.
   diverging tick.
 - **Crash replays** (`sang/proofs/replay.blood`): a failure is captured with its input log
   and minimized by delta debugging: first the inputs of a chunk are idled (the log keeps its length), then chunks of the whole log are removed; every candidate is replayed before it is accepted.
+- **Crash reports** (`sang/proofs/crash_report.blood`): complete inputs are appended during the run and replay is compared with origin steps and fingerprints, including save checkpoints; partial tails are flagged and incomplete replays are refused. `waves_cli C` prints the replayed fingerprint or the first divergent step.
 - **Prefix exploration** (`sang/proofs/explore.blood`): a light Go-Explore search over
   a game-defined cell archive, within a replay budget. It returns the log that reaches
   the goal, or "not reached in budget"; it never claims a state is impossible.
@@ -549,7 +557,7 @@ are real memory costs.
   [docs/api/game.md](docs/api/game.md). Two games use it: the Courier proof
   ([examples/proofs](examples/proofs/), converted with bit-identical replay
   fingerprints) and the `waves` command game
-  ([examples/waves](examples/waves/): victory, defeat, restart, replay, first
+  (library [examples/waves](examples/waves/), program [examples/waves_cli](examples/waves_cli/): victory, defeat, restart, replay, first
   divergence, minimization).
 - **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded districts with
   the same bot, keeps going after a rejection, reports the typed cause and reproduction command of

@@ -1,0 +1,161 @@
+/// Crash report construction and replay for the complete waves input stream.
+namespace waves
+
+/// Builds a report from the origin records, not from a re-run. Only the
+/// complete prefix is copied into the report slot; a partial tail is flagged
+/// and tolerated, while an overflow or invalid stream makes C refuse it.
+priv fn waves_crash_report_from_inputs(crashdir: str, error_name: str, system: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input_path = "${crashdir}/inputs.bin"
+    let file = if std.sys.Fs.exists(input_path)? {
+        waves_input_read_file(input_path)?
+    } else {
+        WavesInputFile { bytes: [], too_large: true }
+    }
+    let scan = waves_input_scan(file.bytes.view_of())
+    let replay = std.bytes.Bytes.new()
+    if scan.complete_bytes > 0u64 {
+        replay.push_bytes(file.bytes[0..scan.complete_bytes])
+    }
+    let journal_path = "${crashdir}/journal.log"
+    let journal: Vec<u8> = []
+    let journal_truncated = false
+    if std.sys.Fs.exists(journal_path)? {
+        journal = sang.proofs.crash_journal_read_file(journal_path)?
+        journal_truncated = sang.proofs.crash_journal_read_truncated(journal_path)?
+    }
+    let expected = if error_name == "brutal_end" { "clean" } else { error_name.clone() }
+    let incomplete = file.too_large || scan.incomplete || scan.diverged_step is .Some
+    let report = sang.proofs.CrashReport {
+        game: "waves",
+        game_version: "2",
+        build: WAVES_BUILD,
+        system: system.clone(),
+        gpu: .None,
+        error: error_name.clone(),
+        step: scan.last_step,
+        journal: journal,
+        replay: replay.into_vec(),
+        fingerprint: scan.last_fp,
+        cause: error_name.clone(),
+        seed: scan.seed,
+        replay_error: expected,
+        journal_truncated: journal_truncated,
+        replay_truncated: scan.truncated || file.too_large,
+        replay_incomplete: incomplete,
+    }
+    sang.proofs.crash_report_write(crashdir, report)?
+}
+
+priv fn waves_input_load(payload: [u8]) -> Option<WavesState> {
+    let loaded: Option<WavesState> = try {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(payload)
+        let (state, _) = waves_load_payload(bytes)?
+        .Some(state)
+    } catch {
+        WavesLoadError.BadPayload
+        | WavesLoadError.FingerprintMismatch { .. }
+        | sang.proofs.ReplayError.BadMagic
+        | sang.proofs.ReplayError.Truncated
+        | sang.proofs.ReplayError.BadLength { .. }
+        | sang.proofs.ReplayError.Corrupt
+        | sang.proofs.ReplayError.BadFormat { .. }
+        | sang.game.PrefabError.UnknownModel { .. }
+        | sang.game.PrefabError.UnknownVariant { .. }
+        | sang.game.PrefabError.UnknownField { .. }
+        | sang.game.PrefabError.DuplicateField { .. }
+        | sang.game.PrefabError.TypeMismatch { .. }
+        | sang.game.IdError.Exhausted => .None,
+    }
+    loaded
+}
+
+/// Replays from the latest save checkpoint, or from the header initial state
+/// when there is none. Every recorded state fingerprint is compared during
+/// the re-run; the report's own fingerprint is never used as the expected
+/// value of that same re-run.
+priv fn waves_rerun(bytes: std.bytes.Bytes) -> Option<sang.proofs.CrashFailure> {
+    let raw = bytes.view_of()
+    let scan = waves_input_scan(raw)
+    if scan.incomplete {
+        return .Some(sang.proofs.CrashFailure { error: "Incomplete", step: scan.last_step, fingerprint: scan.last_fp, incomplete: true })
+    }
+    if scan.diverged_step is .Some(d) {
+        return .Some(sang.proofs.CrashFailure { error: "Diverged", step: d, first_divergence: .Some(d) })
+    }
+    let state: Option<WavesState> = .None
+    let offset = scan.records_at
+    let last_step = 0u64
+    let start_fp = scan.initial_fp
+    if scan.checkpoint_at > 0u64 {
+        let at = scan.checkpoint_at
+        let payload_len = waves_input_u32(raw, at + 4u64).to_u64()
+        let loaded = waves_input_load(raw[at + WAVES_INPUT_RECORD_BYTES..at + WAVES_INPUT_RECORD_BYTES + payload_len])
+        if loaded is .None {
+            return .Some(sang.proofs.CrashFailure { error: "WavesLoadError", step: scan.checkpoint_step, first_divergence: .Some(scan.checkpoint_step) })
+        }
+        state = loaded
+        offset = at + WAVES_INPUT_RECORD_BYTES + payload_len
+        last_step = scan.checkpoint_step
+        start_fp = waves_input_u64(raw, at + 16u64)
+    } else {
+        let error_name = ""
+        let initial: Option<WavesState> = try {
+            .Some(waves_initial()?)
+        } catch {
+            sang.game.PrefabError.UnknownModel { .. }
+            | sang.game.PrefabError.UnknownVariant { .. }
+            | sang.game.PrefabError.UnknownField { .. }
+            | sang.game.PrefabError.DuplicateField { .. }
+            | sang.game.PrefabError.TypeMismatch { .. } => {
+                error_name = "PrefabError"
+                .None
+            }
+            sang.game.IdError.Exhausted => {
+                error_name = "IdError"
+                .None
+            }
+        }
+        if initial is .None {
+            return .Some(sang.proofs.CrashFailure { error: error_name.clone(), step: 0u64, first_divergence: .Some(0u64) })
+        }
+        state = initial
+    }
+    let current = match move state {
+        .Some(s) => s,
+        .None => return .Some(sang.proofs.CrashFailure { error: "InitError", step: 0u64, first_divergence: .Some(0u64) }),
+    }
+    let current_fp = waves_hash(current)
+    if current_fp != start_fp {
+        return .Some(sang.proofs.CrashFailure { error: "Diverged", step: last_step, fingerprint: current_fp, first_divergence: .Some(last_step) })
+    }
+    while offset < scan.complete_bytes {
+        let tag = waves_input_u32(raw, offset)
+        let field = waves_input_u32(raw, offset + 4u64)
+        let step = waves_input_u64(raw, offset + 8u64)
+        let expected_fp = waves_input_u64(raw, offset + 16u64)
+        let payload_len = if tag == WAVES_INPUT_LOAD { field.to_u64() } else { 0u64 }
+        if tag == WAVES_INPUT_STEP {
+            let cmd = waves_map(field)
+            current = waves_step(move current, move cmd)
+        } else if tag == WAVES_INPUT_LOAD {
+            let loaded = waves_input_load(raw[offset + WAVES_INPUT_RECORD_BYTES..offset + WAVES_INPUT_RECORD_BYTES + payload_len])
+            let next = match move loaded {
+                .Some(s) => s,
+                .None => return .Some(sang.proofs.CrashFailure { error: "WavesLoadError", step: step, first_divergence: .Some(step) }),
+            }
+            current = next
+        } else if tag != WAVES_INPUT_SAVE {
+            return .Some(sang.proofs.CrashFailure { error: "Incomplete", step: step, incomplete: true })
+        }
+        let actual_fp = waves_hash(current)
+        if step != last_step + 1u64 || actual_fp != expected_fp {
+            return .Some(sang.proofs.CrashFailure { error: "Diverged", step: step, fingerprint: actual_fp, first_divergence: .Some(step) })
+        }
+        last_step = step
+        offset += WAVES_INPUT_RECORD_BYTES + payload_len
+    }
+    let final_fp = waves_hash(current)
+    let error = if current.id_error is .Some { "IdError" } else { "clean" }
+    .Some(sang.proofs.CrashFailure { error: error, step: last_step, fingerprint: final_fp })
+}

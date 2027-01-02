@@ -1,0 +1,318 @@
+/// Complete crash inputs for waves. The readable crash journal stays bounded;
+/// this separate binary stream keeps every command from the start. Each
+/// command is one grouped append of a complete record, never a whole-file
+/// rewrite and never a userspace-buffered tail. A brutal stop can therefore
+/// lose only the in-flight command or leave one partial record.
+namespace waves
+
+priv const WAVES_INPUT_MAGIC: [u8; 8] = [83u8, 65u8, 78u8, 71u8, 73u8, 78u8, 80u8, 84u8]
+priv const WAVES_INPUT_FORMAT: u32 = 1u32
+priv const WAVES_INPUT_HEADER: u64 = 44u64
+priv const WAVES_INPUT_RECORD_BYTES: u64 = 32u64
+priv const WAVES_INPUT_STEP: u32 = 1u32
+priv const WAVES_INPUT_LOAD: u32 = 2u32
+priv const WAVES_INPUT_SAVE: u32 = 3u32
+priv const WAVES_INPUT_OVERFLOW: u32 = 4u32
+
+priv struct WavesInputWriter {
+    priv path: str
+    priv bytes: u64
+    priv next_step: u64
+    priv history: sang.proofs.ProofChain
+    priv enabled: bool
+    priv overflow: bool
+}
+
+priv struct WavesInputScan {
+    priv records_at: u64
+    priv complete_bytes: u64
+    priv last_step: u64
+    priv last_fp: u64
+    priv seed: u64
+    priv initial_fp: u64
+    priv checkpoint_at: u64
+    priv checkpoint_step: u64
+    priv truncated: bool
+    priv incomplete: bool
+    priv diverged_step: Option<u64>
+}
+
+priv struct WavesInputFile {
+    priv bytes: Vec<u8>
+    priv too_large: bool
+}
+
+priv fn waves_input_u32(raw: [u8], at: u64) -> u32 {
+    (raw[at].to_u64() | (raw[at + 1u64].to_u64() << 8u64) | (raw[at + 2u64].to_u64() << 16u64) | (raw[at + 3u64].to_u64() << 24u64)).to_u32()
+}
+
+priv fn waves_input_u64(raw: [u8], at: u64) -> u64 {
+    let value = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        value = value | (raw[at + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    value
+}
+
+priv fn waves_input_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn waves_input_header_history(seed: u64, initial_fp: u64) -> (sang.proofs.ProofChain, u64) {
+    let build = std.bytes.of_str(WAVES_BUILD)
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, WAVES_INPUT_FORMAT.to_u64())
+    sang.proofs.proof_hash_u64(mut h, seed)
+    sang.proofs.proof_hash_u64(mut h, initial_fp)
+    sang.proofs.proof_hash_bytes(mut h, build.view_of())
+    let chain = sang.proofs.proof_chain_new(seed)
+    let fingerprint = sang.proofs.proof_chain_step(mut chain, sang.proofs.proof_hasher_value(h))
+    (chain, fingerprint)
+}
+
+priv fn waves_input_record_history(chain: sang.proofs.ProofChain, tag: u32, field: u32, step: u64, state_fp: u64, payload: [u8]) -> (sang.proofs.ProofChain, u64) {
+    let h = sang.proofs.proof_hasher_new()
+    sang.proofs.proof_hash_u64(mut h, tag.to_u64())
+    sang.proofs.proof_hash_u64(mut h, field.to_u64())
+    sang.proofs.proof_hash_u64(mut h, step)
+    sang.proofs.proof_hash_u64(mut h, state_fp)
+    sang.proofs.proof_hash_bytes(mut h, payload)
+    let next_chain = chain
+    let fingerprint = sang.proofs.proof_chain_step(mut next_chain, sang.proofs.proof_hasher_value(h))
+    (next_chain, fingerprint)
+}
+
+priv fn waves_input_header(seed: u64, initial_fp: u64) -> (Vec<u8>, sang.proofs.ProofChain) {
+    let build = std.bytes.of_str(WAVES_BUILD)
+    let (chain, history_fp) = waves_input_header_history(seed, initial_fp)
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 8u64 {
+        b.push_byte(WAVES_INPUT_MAGIC[i])
+        i += 1u64
+    }
+    b.push_u32_le(WAVES_INPUT_FORMAT)
+    b.push_u32_le(0u32)
+    b.push_u64_le(seed)
+    b.push_u64_le(initial_fp)
+    b.push_u64_le(history_fp)
+    b.push_u32_le(build.len().to_u32())
+    b.push_bytes(build.view_of())
+    (b.into_vec(), chain)
+}
+
+priv fn waves_input_append(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Starts a fresh input stream. The header is the only write made before the
+/// first command; every command record is appended after its state hash exists.
+priv fn waves_input_begin(dir: str, seed: u64, initial_fp: u64) -> WavesInputWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (header, chain) = waves_input_header(seed, initial_fp)
+    let header_bytes = header.len()
+    let enabled = dir != ""
+    let path = if enabled { "${dir}/inputs.bin" } else { "" }
+    if enabled {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, header)?
+    }
+    WavesInputWriter { path: path, bytes: header_bytes, next_step: 1u64, history: chain, enabled: enabled, overflow: false }
+}
+
+priv fn waves_input_encode(chain: sang.proofs.ProofChain, tag: u32, field: u32, step: u64, state_fp: u64, payload: [u8]) -> (Vec<u8>, sang.proofs.ProofChain) {
+    let (next_chain, history_fp) = waves_input_record_history(chain, tag, field, step, state_fp, payload)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(tag)
+    b.push_u32_le(field)
+    b.push_u64_le(step)
+    b.push_u64_le(state_fp)
+    b.push_u64_le(history_fp)
+    b.push_bytes(payload)
+    (b.into_vec(), next_chain)
+}
+
+/// Appends one command and its origin state fingerprint. The byte bound
+/// reserves room for an explicit overflow record, so exceeding the cap is
+/// persisted and C refuses the replay instead of silently shortening it.
+priv fn waves_input_record(mut writer: WavesInputWriter, tag: u32, word: u32, state_fp: u64, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !writer.enabled || writer.overflow {
+        return
+    }
+    let step = writer.next_step
+    let field = if tag == WAVES_INPUT_LOAD { payload.len().to_u32() } else { word }
+    let (encoded, next_history) = waves_input_encode(writer.history, tag, field, step, state_fp, payload)
+    if writer.bytes + encoded.len() + WAVES_INPUT_RECORD_BYTES > sang.proofs.CRASH_REPLAY_MAX_BYTES {
+        let (overflow, overflow_history) = waves_input_encode(writer.history, WAVES_INPUT_OVERFLOW, 0u32, step, state_fp, [])
+        waves_input_append(writer.path, overflow.view_of())?
+        writer.bytes += overflow.len()
+        writer.history = overflow_history
+        writer.overflow = true
+        return
+    }
+    waves_input_append(writer.path, encoded.view_of())?
+    writer.bytes += encoded.len()
+    writer.history = next_history
+    writer.next_step += 1u64
+}
+
+priv fn waves_input_empty_scan() -> WavesInputScan {
+    WavesInputScan {
+        records_at: 0u64,
+        complete_bytes: 0u64,
+        last_step: 0u64,
+        last_fp: 0u64,
+        seed: 0u64,
+        initial_fp: 0u64,
+        checkpoint_at: 0u64,
+        checkpoint_step: 0u64,
+        truncated: false,
+        incomplete: false,
+        diverged_step: .None,
+    }
+}
+
+/// Scans every complete record and validates the header, command numbers and
+/// history chain. A short final record is only a truncated tail; malformed
+/// headers, unknown tags and the explicit overflow record are incomplete.
+priv fn waves_input_scan(raw: [u8]) -> WavesInputScan {
+    let scan = waves_input_empty_scan()
+    if raw.len() > sang.proofs.CRASH_REPLAY_MAX_BYTES {
+        scan.truncated = true
+        scan.incomplete = true
+        return scan
+    }
+    if raw.len() < WAVES_INPUT_HEADER {
+        scan.incomplete = true
+        return scan
+    }
+    let i = 0u64
+    while i < 8u64 {
+        if raw[i] != WAVES_INPUT_MAGIC[i] {
+            scan.incomplete = true
+            return scan
+        }
+        i += 1u64
+    }
+    if waves_input_u32(raw, 8u64) != WAVES_INPUT_FORMAT {
+        scan.incomplete = true
+        return scan
+    }
+    let build_len = waves_input_u32(raw, 40u64).to_u64()
+    if WAVES_INPUT_HEADER + build_len > raw.len() {
+        scan.incomplete = true
+        return scan
+    }
+    scan.records_at = WAVES_INPUT_HEADER + build_len
+    scan.complete_bytes = scan.records_at
+    scan.seed = waves_input_u64(raw, 16u64)
+    scan.initial_fp = waves_input_u64(raw, 24u64)
+    scan.last_fp = scan.initial_fp
+    let build = std.bytes.of_str(WAVES_BUILD)
+    if build.len() != build_len || !waves_input_equal(raw[WAVES_INPUT_HEADER..scan.records_at], build.view_of()) {
+        scan.diverged_step = .Some(0u64)
+        return scan
+    }
+    let stored_header_fp = waves_input_u64(raw, 32u64)
+    let (chain, header_fp) = waves_input_header_history(scan.seed, scan.initial_fp)
+    if header_fp != stored_header_fp {
+        scan.diverged_step = .Some(0u64)
+        return scan
+    }
+    let offset = scan.records_at
+    let next_step = 1u64
+    while offset < raw.len() {
+        if raw.len() - offset < WAVES_INPUT_RECORD_BYTES {
+            scan.truncated = true
+            break
+        }
+        let tag = waves_input_u32(raw, offset)
+        let field = waves_input_u32(raw, offset + 4u64)
+        let step = waves_input_u64(raw, offset + 8u64)
+        let state_fp = waves_input_u64(raw, offset + 16u64)
+        let stored_history = waves_input_u64(raw, offset + 24u64)
+        if step != next_step {
+            scan.diverged_step = .Some(next_step)
+            break
+        }
+        if tag != WAVES_INPUT_STEP && tag != WAVES_INPUT_SAVE && tag != WAVES_INPUT_LOAD && tag != WAVES_INPUT_OVERFLOW {
+            scan.incomplete = true
+            break
+        }
+        if tag == WAVES_INPUT_OVERFLOW {
+            scan.incomplete = true
+            break
+        }
+        let payload_len = if tag == WAVES_INPUT_LOAD { field.to_u64() } else { 0u64 }
+        if payload_len > sang.proofs.CRASH_REPLAY_MAX_BYTES {
+            scan.incomplete = true
+            break
+        }
+        if offset + WAVES_INPUT_RECORD_BYTES + payload_len > raw.len() {
+            scan.truncated = true
+            break
+        }
+        let payload = raw[offset + WAVES_INPUT_RECORD_BYTES..offset + WAVES_INPUT_RECORD_BYTES + payload_len]
+        let (next_chain, history_fp) = waves_input_record_history(chain, tag, field, step, state_fp, payload)
+        if history_fp != stored_history {
+            scan.diverged_step = .Some(step)
+            break
+        }
+        chain = next_chain
+        if tag == WAVES_INPUT_LOAD {
+            scan.checkpoint_at = offset
+            scan.checkpoint_step = step
+        }
+        scan.last_step = step
+        scan.last_fp = state_fp
+        offset += WAVES_INPUT_RECORD_BYTES + payload_len
+        scan.complete_bytes = offset
+        next_step += 1u64
+    }
+    scan
+}
+
+priv fn waves_input_read_prefix(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    try {
+        let _ = std.sys.Fs.read_at(fd, 0u64, max_bytes, mut out)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    out.into_vec()
+}
+
+priv fn waves_input_read_file(path: str) -> WavesInputFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if stat.len > sang.proofs.CRASH_REPLAY_MAX_BYTES {
+        let prefix = waves_input_read_prefix(path, sang.proofs.CRASH_REPLAY_MAX_BYTES)?
+        return WavesInputFile { bytes: prefix, too_large: true }
+    }
+    let raw = std.sys.Fs.read_regular_bounded(path, sang.proofs.CRASH_REPLAY_MAX_BYTES)?
+    WavesInputFile { bytes: raw.into_vec(), too_large: false }
+}

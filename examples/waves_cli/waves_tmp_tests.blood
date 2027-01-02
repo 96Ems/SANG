@@ -1,0 +1,109 @@
+namespace waves_cli
+
+// Tests of the launch cleanup of orphaned staging files: the exact
+// `.<leaf>.blood-tmp-<pid>-<nonce>` pattern, the orphan decision (regular
+// file, dead pid, older than the grace window) and the folder-limited sweep.
+
+priv fn tmp_name(leaf: str, pid: u64, nonce: u64) -> str {
+    let p = "${pid}"
+    let n = "${nonce}"
+    ".${leaf}.blood-tmp-${p}-${n}"
+}
+
+test "waves tmp: the staging file pattern is matched exactly" {
+    match waves_tmp_pid_of(".run.sav.blood-tmp-1981557-15791523798184186337") {
+        .Some(p) => assert p == 1981557u64,
+        .None => assert false,
+    }
+    match waves_tmp_pid_of(".journal.log.meta.blood-tmp-42-7") {
+        .Some(p) => assert p == 42u64,
+        .None => assert false,
+    }
+    assert waves_tmp_pid_of("run.sav.blood-tmp-1-2") is .None
+    assert waves_tmp_pid_of(".blood-tmp-1-2") is .None
+    assert waves_tmp_pid_of(".run.sav.blood-tmp-1") is .None
+    assert waves_tmp_pid_of(".run.sav.blood-tmp-1-2-3") is .None
+    assert waves_tmp_pid_of(".run.sav.blood-tmp-x-2") is .None
+    assert waves_tmp_pid_of(".run.sav.blood-tmp-1-") is .None
+    assert waves_tmp_pid_of(".run.sav.blood-tmp--2") is .None
+    assert waves_tmp_pid_of("run.sav") is .None
+    assert waves_tmp_pid_of(".run.sav.bak") is .None
+    assert waves_tmp_pid_of(".run.sav.blood-tmp-99999999999999999999999-2") is .None
+}
+
+test "waves tmp: the orphan decision keeps living, recent, symlink and foreign entries" {
+    let now = 1000000000000i64
+    let old = now - WAVES_TMP_GRACE_NS - 1i64
+    let recent = now - 1000i64
+    let name = ".run.sav.blood-tmp-4000000000-1"
+    // a provably dead pid is removed at any age
+    assert waves_tmp_orphan(name, std.sys.FileKind.File, old, .Some(false), now)
+    assert waves_tmp_orphan(name, std.sys.FileKind.File, recent, .Some(false), now)
+    // a living pid keeps the file
+    assert !waves_tmp_orphan(name, std.sys.FileKind.File, old, .Some(true), now)
+    // unknown liveness: only strictly older than the grace window
+    assert waves_tmp_orphan(name, std.sys.FileKind.File, old, .None, now)
+    assert !waves_tmp_orphan(name, std.sys.FileKind.File, recent, .None, now)
+    assert !waves_tmp_orphan(name, std.sys.FileKind.File, now - WAVES_TMP_GRACE_NS, .None, now)
+    // symlinks, directories and foreign names are kept
+    assert !waves_tmp_orphan(name, std.sys.FileKind.Symlink, old, .Some(false), now)
+    assert !waves_tmp_orphan(name, std.sys.FileKind.Dir, old, .Some(false), now)
+    assert !waves_tmp_orphan("run.sav", std.sys.FileKind.File, old, .Some(false), now)
+    assert !waves_tmp_orphan(".run.sav.bak", std.sys.FileKind.File, old, .Some(false), now)
+}
+
+test "waves tmp: cleanup removes orphaned staging files from the scanned folders only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("g/crash")?
+        std.sys.Fs.make_dir_all("g/crash/report-0")?
+        std.sys.Fs.write("g/probe", std.bytes.of_str("x"))?
+        let st0 = std.sys.Fs.lstat("g/probe")?
+        let now = st0.modified.ns + WAVES_TMP_GRACE_NS + 1000i64
+        let n1 = tmp_name("run.sav", 4000000000u64, 1u64)
+        let n2 = tmp_name("settings.txt", 4000000000u64, 2u64)
+        let n3 = tmp_name("marker", 4000000000u64, 3u64)
+        let n4 = tmp_name("report.bin", 4000000000u64, 4u64)
+        std.sys.Fs.write("g/${n1}", std.bytes.of_str("x"))?
+        std.sys.Fs.write("g/${n2}", std.bytes.of_str("x"))?
+        std.sys.Fs.write("g/crash/${n3}", std.bytes.of_str("x"))?
+        std.sys.Fs.write("g/crash/report-0/${n4}", std.bytes.of_str("x"))?
+        std.sys.Fs.write("g/run.sav", std.bytes.of_str("save"))?
+        std.sys.Fs.write("g/counter.bin", std.bytes.of_str("counter"))?
+        let removed = waves_tmp_cleanup_dir("g", now) + waves_tmp_cleanup_dir("g/crash", now)
+        assert removed == 3u64
+        assert !std.sys.Fs.exists("g/${n1}")?
+        assert !std.sys.Fs.exists("g/${n2}")?
+        assert !std.sys.Fs.exists("g/crash/${n3}")?
+        // the report folder is not scanned (documented limit)
+        assert std.sys.Fs.exists("g/crash/report-0/${n4}")?
+        // real files are kept
+        assert std.sys.Fs.exists("g/run.sav")?
+        assert std.sys.Fs.exists("g/counter.bin")?
+        assert std.sys.Fs.exists("g/probe")?
+        // a missing folder is not an error
+        assert waves_tmp_cleanup_dir("nope", now) == 0u64
+    }
+}
+
+test "waves tmp: a staging file of a living process is kept, a dead pid is removed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp_dir = std.r#test.TempDir.with_prefix("wavestmp")?
+        defer std.r#test.TempDir.close_quiet(move temp_dir)
+        let d = temp_dir.path()
+        let now = std.time.wall_ns()
+        let pid = std.os.current_pid().to_u64()
+        let alive_name = tmp_name("run.sav", pid, 9u64)
+        std.sys.Fs.write("${d}/${alive_name}", std.bytes.of_str("x"))?
+        let removed = waves_tmp_cleanup_dir(d, now)
+        assert removed == 0u64
+        assert std.sys.Fs.exists("${d}/${alive_name}")?
+        // a provably dead pid is removed at any age, even just written; without
+        // /proc (Windows) liveness is unknown and the grace window keeps it
+        let has_proc = std.sys.Fs.exists("/proc")?
+        let dead_name = tmp_name("run.sav", 4000000000u64, 8u64)
+        std.sys.Fs.write("${d}/${dead_name}", std.bytes.of_str("x"))?
+        let removed2 = waves_tmp_cleanup_dir(d, now)
+        assert removed2 == (if has_proc { 1u64 } else { 0u64 })
+        assert std.sys.Fs.exists("${d}/${dead_name}")? == !has_proc
+    }
+}

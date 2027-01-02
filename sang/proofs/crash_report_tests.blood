@@ -1,0 +1,584 @@
+namespace sang.proofs
+
+// Tests of the crash report module: bounded journal, along-the-way journal
+// file with a clean-end marker, a ring of bounded report slots, the
+// reproduce command, privacy and the measured per-step cost.
+
+priv fn cr_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cr_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || hay.len() < needle.len() {
+        return false
+    }
+    let i = 0u64
+    while i + needle.len() <= hay.len() {
+        let j = 0u64
+        let eq = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                eq = false
+            }
+            j += 1u64
+        }
+        if eq {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cr_vec(x: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(x)
+    b.into_vec()
+}
+
+priv fn cr_str_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn cr_push(mut j: CrashJournal, s: str) {
+    let b = std.bytes.of_str(s)
+    crash_journal_push(mut j, b.view_of())
+}
+
+priv fn cr_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
+    let r = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        r = r | (b.byte(at + i).to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    r
+}
+
+priv fn cr_report(error: str, step: u64, journal: [u8], replay: [u8]) -> CrashReport {
+    CrashReport {
+        game: "waves"
+        game_version: "2"
+        build: "test-build"
+        system: "test-os"
+        gpu: .None
+        error: error.clone()
+        step: step
+        journal: cr_vec(journal)
+        replay: cr_vec(replay)
+        fingerprint: 0u64
+        cause: error.clone()
+    }
+}
+
+priv fn cr_same(r: CrashReproduce, want_step: u64, want_fp: u64) -> bool {
+    match r {
+        .SameErrorAtSameStep { step, fingerprint } => step == want_step && fingerprint == want_fp,
+        .NoReport | .UnreadableReport | .IncompleteReplay | .DivergedAt { .. } => false,
+    }
+}
+
+priv fn cr_diverged(r: CrashReproduce, want_step: u64) -> bool {
+    match r {
+        .DivergedAt { step } => step == want_step,
+        .NoReport | .UnreadableReport | .IncompleteReplay | .SameErrorAtSameStep { .. } => false,
+    }
+}
+priv fn cr_rerun_same(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "ReplayError.Corrupt", step: 0u64 })
+}
+
+priv fn cr_rerun_step(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "ReplayError.Corrupt", step: 5u64 })
+}
+
+priv fn cr_rerun_name(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "SaveError.Corrupt", step: 0u64 })
+}
+
+priv fn cr_rerun_none(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .None
+}
+
+priv fn cr_rerun_e9(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E9", step: 9u64 })
+}
+
+test "crash: the journal keeps only the last lines and truncates long lines without splitting a char" {
+    let j = crash_journal_new(3u64)
+    cr_push(mut j, "l1")
+    cr_push(mut j, "l2")
+    cr_push(mut j, "l3")
+    cr_push(mut j, "l4")
+    cr_push(mut j, "l5")
+    let b = crash_journal_bytes(j)
+    let expect = cr_str_vec("l3\nl4\nl5\n")
+    assert cr_bytes_eq(b.view_of(), expect.view_of())
+    let j2 = crash_journal_new(8u64)
+    let long = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 250u64 {
+        long.push_byte(97u8)
+        i += 1u64
+    }
+    crash_journal_push(mut j2, long.view_of())
+    let b2 = crash_journal_bytes(j2)
+    assert b2.len() == 201u64
+    let j3 = crash_journal_new(8u64)
+    let utf = std.bytes.Bytes.new()
+    let k = 0u64
+    while k < 199u64 {
+        utf.push_byte(97u8)
+        k += 1u64
+    }
+    utf.push_byte(195u8)
+    utf.push_byte(169u8)
+    crash_journal_push(mut j3, utf.view_of())
+    let b3 = crash_journal_bytes(j3)
+    assert b3.len() == 200u64
+    assert b3[198u64] == 97u8
+    assert b3[199u64] == 10u8
+}
+
+test "crash: the journal file is written along the way and the clean marker detects a brutal end" {
+    provide { std.sys.MemFs } {
+        let d = "cr1"
+        let p0 = crash_prior_brutal_end(d)?
+        assert !p0
+        crash_session_begin(d)?
+        let p1 = crash_prior_brutal_end(d)?
+        assert !p1
+        let j = crash_journal_new(8u64)
+        let l1 = std.bytes.of_str("tick=1 word=1")
+        crash_journal_push_file(mut j, "${d}/journal.log", l1.view_of())?
+        let l2 = std.bytes.of_str("tick=2 word=2")
+        crash_journal_push_file(mut j, "${d}/journal.log", l2.view_of())?
+        let p2 = crash_prior_brutal_end(d)?
+        assert p2
+        crash_journal_flush_file(mut j, "${d}/journal.log")?
+        let raw = crash_journal_read_file("${d}/journal.log")?
+        let expect = cr_str_vec("tick=1 word=1\ntick=2 word=2\n")
+        assert cr_bytes_eq(raw.view_of(), expect.view_of())
+        crash_session_end_clean(d)?
+        let p3 = crash_prior_brutal_end(d)?
+        assert !p3
+        let d2 = "cr2"
+        std.sys.Fs.make_dir_all(d2)?
+        let jl = std.bytes.of_str("tick=9 word=1\n")
+        std.sys.Fs.write("${d2}/journal.log", jl)?
+        let p4 = crash_prior_brutal_end(d2)?
+        assert p4
+    }
+}
+
+test "crash: reports keep the newest bounded folders and the newest round-trips" {
+    provide { std.sys.MemFs } {
+        let d = "cr3"
+        let i = 0u64
+        while i < 10u64 {
+            let name = "E"
+            std.text.push_u64(mut name, i)
+            let jr = std.bytes.of_str("tick=1\n")
+            let rp = std.bytes.of_str("replay-bytes")
+            let slot = crash_report_write(d, cr_report(name, i, jr.view_of(), rp.view_of()))?
+            assert slot == i
+            i += 1u64
+        }
+        let cb = std.sys.Fs.read_regular_bounded("${d}/counter.bin", 16u64)?
+        assert cr_u64_le(cb, 0u64) == 10u64
+        // the ring keeps the newest CRASH_MAX_REPORTS folders, the older ones are removed
+        let entries = std.sys.Fs.list(d)?
+        let folders = 0u64
+        for e in entries {
+            if e.name.starts_with("report-") {
+                folders += 1u64
+            }
+        }
+        assert folders == CRASH_MAX_REPORTS
+        assert !std.sys.Fs.exists("${d}/report-0")?
+        assert !std.sys.Fs.exists("${d}/report-1")?
+        assert std.sys.Fs.exists("${d}/report-9")?
+        let txt = std.sys.Fs.read_regular_bounded("${d}/report-9/report.txt", CRASH_REPORT_MAX_BYTES)?
+        let e9 = std.bytes.of_str("error=E9\n")
+        assert cr_contains(txt.view_of(), e9.view_of())
+        let s9 = std.bytes.of_str("step=9\n")
+        assert cr_contains(txt.view_of(), s9.view_of())
+        let ev = std.bytes.of_str("engine_version=")
+        assert cr_contains(txt.view_of(), ev.view_of())
+        let jl = std.bytes.of_str("tick=1\n")
+        assert cr_contains(txt.view_of(), jl.view_of())
+        let r = crash_reproduce(d, cr_rerun_e9)?
+        assert cr_same(r, 9u64, 0u64)
+    }
+}
+
+test "crash: reproduce distinguishes same error at same step, diverged, no report and unreadable report" {
+    provide { std.sys.MemFs } {
+        let d = "cr4"
+        let r0 = crash_reproduce(d, cr_rerun_same)?
+        assert r0 == .NoReport
+        let jr = std.bytes.of_str("tick=1\n")
+        let rp = std.bytes.of_str("replay")
+        let _slot = crash_report_write(d, cr_report("ReplayError.Corrupt", 0u64, jr.view_of(), rp.view_of()))?
+        let r1 = crash_reproduce(d, cr_rerun_same)?
+        assert cr_same(r1, 0u64, 0u64)
+        let r2 = crash_reproduce(d, cr_rerun_step)?
+        assert cr_diverged(r2, 1u64)
+        let r3 = crash_reproduce(d, cr_rerun_name)?
+        assert cr_diverged(r3, 0u64)
+        let r4 = crash_reproduce(d, cr_rerun_none)?
+        assert cr_diverged(r4, 0u64)
+        let junk = std.bytes.of_str("junk")
+        std.sys.Fs.write("${d}/report-0/report.bin", junk)?
+        let r5 = crash_reproduce(d, cr_rerun_same)?
+        assert r5 == .UnreadableReport
+    }
+}
+
+test "crash: the report never contains personal data" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("USER", "jean")
+        std.sys.Env.Test.set("HOME", "/var/players/jean")
+        std.sys.Env.Test.set("HOSTNAME", "mybox")
+        let d = "cr5"
+        let jr = std.bytes.of_str("tick=1 word=1\n")
+        let rp = std.bytes.of_str("replay")
+        let _slot = crash_report_write(d, cr_report("SaveError.Corrupt", 3u64, jr.view_of(), rp.view_of()))?
+        let txt = std.sys.Fs.read_regular_bounded("${d}/report-0/report.txt", CRASH_REPORT_MAX_BYTES)?
+        let bin = std.sys.Fs.read_regular_bounded("${d}/report-0/report.bin", CRASH_REPORT_MAX_BYTES + CRASH_REPLAY_MAX_BYTES)?
+        let u = std.bytes.of_str("jean")
+        let h = std.bytes.of_str("/var/players/jean")
+        let m = std.bytes.of_str("mybox")
+        assert !cr_contains(txt.view_of(), u.view_of())
+        assert !cr_contains(txt.view_of(), h.view_of())
+        assert !cr_contains(txt.view_of(), m.view_of())
+        assert !cr_contains(bin.view_of(), u.view_of())
+        assert !cr_contains(bin.view_of(), h.view_of())
+        assert !cr_contains(bin.view_of(), m.view_of())
+    }
+}
+
+test "crash: the report stays bounded and flags a truncated replay or journal" {
+    provide { std.sys.MemFs } {
+        let d = "cr6"
+        let huge = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < CRASH_REPLAY_MAX_BYTES + 100u64 {
+            huge.push_byte(65u8)
+            i += 1u64
+        }
+        let bigj = std.bytes.Bytes.new()
+        let k = 0u64
+        while k < CRASH_JOURNAL_MAX_BYTES + 100u64 {
+            bigj.push_byte(66u8)
+            k += 1u64
+        }
+        let _slot = crash_report_write(d, cr_report("E", 1u64, bigj.view_of(), huge.view_of()))?
+        let txt = std.sys.Fs.read_regular_bounded("${d}/report-0/report.txt", CRASH_REPORT_MAX_BYTES + 1u64)?
+        assert txt.len() <= CRASH_REPORT_MAX_BYTES
+        let rt = std.bytes.of_str("replay_truncated=1")
+        assert cr_contains(txt.view_of(), rt.view_of())
+        let jt = std.bytes.of_str("journal_truncated=1")
+        assert cr_contains(txt.view_of(), jt.view_of())
+        let bin = std.sys.Fs.read_regular_bounded("${d}/report-0/report.bin", CRASH_REPORT_MAX_BYTES)?
+        assert bin.len() == 58u64
+        let inputs = std.sys.Fs.read_regular_bounded("${d}/report-0/inputs.bin", CRASH_REPLAY_MAX_BYTES + 1u64)?
+        assert inputs.len() == CRASH_REPLAY_MAX_BYTES
+        let ri = std.bytes.of_str("replay_incomplete=1")
+        assert cr_contains(txt.view_of(), ri.view_of())
+        let reproduced = crash_reproduce(d, cr_rerun_e9)?
+        assert reproduced == .IncompleteReplay
+    }
+}
+
+test "crash: the per-step journal cost is measured and bounded" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let j = crash_journal_new(CRASH_JOURNAL_MAX_LINES)
+        let a0 = std.perf.heap_allocs()
+        let i = 0u64
+        while i < 200u64 {
+            cr_push(mut j, "tick=1 word=2 wave=1 hp=3")
+            i += 1u64
+        }
+        let a1 = std.perf.heap_allocs()
+        let allocs = (a1 - a0) / 200u64
+        assert allocs <= 4u64
+        std.sys.Fs.make_dir_all("cost")?
+        let j2 = crash_journal_new(CRASH_JOURNAL_MAX_LINES)
+        let t0 = std.sys.Clock.now()
+        let k = 0u64
+        while k < 200u64 {
+            let line = std.bytes.of_str("tick=1 word=2 wave=1 hp=3")
+            crash_journal_push_file(mut j2, "cost/journal.log", line.view_of())?
+            k += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        let ns = (t1 - t0) / 200u64
+        assert ns < 10000000u64
+        let written = crash_journal_read_file("cost/journal.log")?
+        assert written.len() <= CRASH_JOURNAL_MAX_BYTES
+        let msg = "crash cost per step: allocs="
+        std.text.push_u64(mut msg, allocs)
+        let msg2 = "${msg} ns="
+        std.text.push_u64(mut msg2, ns)
+        let out = std.bytes.of_str("${msg2}\n")
+        let _ = std.sys.Stdio.write_out(out) ?? ()
+    }
+}
+
+priv fn cr_rerun_e9fp77(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E9", step: 9u64, fingerprint: 77u64 })
+}
+
+priv fn cr_rerun_e9fp78(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E9", step: 9u64, fingerprint: 78u64 })
+}
+
+test "crash: the report separates the SANG engine version from the Blood toolchain" {
+    provide { std.sys.MemFs } {
+        let d = "cr7"
+        let jr = std.bytes.of_str("tick=1")
+        let rp = std.bytes.of_str("replay")
+        let _slot = crash_report_write(d, cr_report("E9", 9u64, jr.view_of(), rp.view_of()))?
+        let txt = std.sys.Fs.read_regular_bounded("${d}/report-0/report.txt", CRASH_REPORT_MAX_BYTES)?
+        let bv = std.bytes.of_str("blood_version=0.0.30")
+        assert cr_contains(txt.view_of(), bv.view_of())
+        let ev = std.bytes.of_str("engine_version=sang@unknown")
+        assert cr_contains(txt.view_of(), ev.view_of())
+        let cv = std.bytes.of_str("cause=E9")
+        assert cr_contains(txt.view_of(), cv.view_of())
+        let fv = std.bytes.of_str("fingerprint=0")
+        assert cr_contains(txt.view_of(), fv.view_of())
+    }
+}
+
+test "crash: the journal file is flushed in groups and on demand" {
+    provide { std.sys.MemFs } {
+        let d = "cr8"
+        std.sys.Fs.make_dir_all(d)?
+        let j = crash_journal_new(CRASH_JOURNAL_MAX_LINES)
+        let i = 1u64
+        while i <= 10u64 {
+            let lb = std.bytes.of_str("l${i}")
+            crash_journal_push_file(mut j, "${d}/journal.log", lb.view_of())?
+            if i == 1u64 {
+                let ex = std.sys.Fs.exists("${d}/journal.log")?
+                assert ex
+                let w1 = crash_journal_read_file("${d}/journal.log")?
+                assert w1.len() == 3u64
+            }
+            if i == 8u64 {
+                let w8 = crash_journal_read_file("${d}/journal.log")?
+                assert w8.len() == 3u64
+            }
+            i += 1u64
+        }
+        let w10 = crash_journal_read_file("${d}/journal.log")?
+        assert w10.len() == 27u64
+        crash_journal_flush_file(mut j, "${d}/journal.log")?
+        let wf = crash_journal_read_file("${d}/journal.log")?
+        assert wf.len() == 31u64
+    }
+}
+
+test "crash: reproduce compares the state fingerprint when both sides carry one" {
+    provide { std.sys.MemFs } {
+        let d = "cr9"
+        let jr = std.bytes.of_str("tick=9")
+        let rp = std.bytes.of_str("replay")
+        let rep = CrashReport {
+            game: "waves"
+            game_version: "2"
+            build: "test-build"
+            system: "test-os"
+            gpu: .None
+            error: "E9"
+            cause: "brutal_end"
+            step: 9u64
+            fingerprint: 77u64
+            journal: cr_vec(jr.view_of())
+            replay: cr_vec(rp.view_of())
+        }
+        let _slot = crash_report_write(d, rep)?
+        let r1 = crash_reproduce(d, cr_rerun_e9fp77)?
+        assert cr_same(r1, 9u64, 77u64)
+        let r2 = crash_reproduce(d, cr_rerun_e9fp78)?
+        assert cr_diverged(r2, 9u64)
+        let r3 = crash_reproduce(d, cr_rerun_e9)?
+        assert cr_diverged(r3, 9u64)
+    }
+}
+
+test "crash: an incomplete replay is refused instead of compared" {
+    provide { std.sys.MemFs } {
+        let d = "cr10"
+        let jr = std.bytes.of_str("tick=1")
+        let rp = std.bytes.of_str("replay")
+        let rep = cr_report("E9", 9u64, jr.view_of(), rp.view_of())
+        rep.replay_incomplete = true
+        let _slot = crash_report_write(d, rep)?
+        let r = crash_reproduce(d, cr_rerun_e9)?
+        assert r == .IncompleteReplay
+    }
+}
+
+test "crash: journal truncation and input-only brutal ends are persisted" {
+    provide { std.sys.MemFs } {
+        let d = "cr11"
+        crash_session_begin(d)?
+        let j = crash_journal_new(2u64)
+        let l1 = std.bytes.of_str("l1")
+        let l2 = std.bytes.of_str("l2")
+        let l3 = std.bytes.of_str("l3")
+        crash_journal_push_file(mut j, "${d}/journal.log", l1.view_of())?
+        crash_journal_push_file(mut j, "${d}/journal.log", l2.view_of())?
+        crash_journal_push_file(mut j, "${d}/journal.log", l3.view_of())?
+        crash_journal_flush_file(mut j, "${d}/journal.log")?
+        assert crash_journal_read_truncated("${d}/journal.log")?
+        let raw = crash_journal_read_file("${d}/journal.log")?
+        let expected = cr_str_vec("l2\nl3\n")
+        assert cr_bytes_eq(raw.view_of(), expected.view_of())
+        let d2 = "cr12"
+        std.sys.Fs.make_dir_all(d2)?
+        let inputs = std.bytes.of_str("header")
+        std.sys.Fs.write("${d2}/inputs.bin", inputs)?
+        assert crash_prior_brutal_end(d2)?
+        crash_session_end_clean(d2)?
+        assert !crash_prior_brutal_end(d2)?
+    }
+}
+
+priv fn cr_rerun_e1(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E1", step: 1u64 })
+}
+
+priv fn cr_rerun_e4(_b: std.bytes.Bytes) -> Option<CrashFailure> {
+    .Some(CrashFailure { error: "E4", step: 4u64 })
+}
+
+test "crash: an unreadable counter is rebuilt from the report folders and never read out of bounds" {
+    provide { std.sys.MemFs } {
+        let d = "crcounter"
+        let jr = std.bytes.of_str("tick=1\n")
+        let rp = std.bytes.of_str("replay")
+        let s0 = crash_report_write(d, cr_report("E0", 0u64, jr.view_of(), rp.view_of()))?
+        assert s0 == 0u64
+        let s1 = crash_report_write(d, cr_report("E1", 1u64, jr.view_of(), rp.view_of()))?
+        assert s1 == 1u64
+        // the reproduce path reads the newest folder on disk even when the
+        // counter is truncated at every length from 0 to 7 bytes
+        let len = 0u64
+        while len < 8u64 {
+            let junk: Vec<u8> = []
+            let k = 0u64
+            while k < len {
+                junk.push(65u8)
+                k += 1u64
+            }
+            std.sys.Fs.write("${d}/counter.bin", junk)?
+            let r = crash_reproduce(d, cr_rerun_e1)?
+            assert cr_same(r, 1u64, 0u64)
+            len += 1u64
+        }
+        // the write path rebuilds the count from the folders at every length
+        let len2 = 0u64
+        while len2 < 8u64 {
+            let junk: Vec<u8> = []
+            let k = 0u64
+            while k < len2 {
+                junk.push(65u8)
+                k += 1u64
+            }
+            std.sys.Fs.write("${d}/counter.bin", junk)?
+            let expected = 2u64 + len2
+            let s = crash_report_write(d, cr_report("E2", 2u64, jr.view_of(), rp.view_of()))?
+            assert s == expected
+            let cb = std.sys.Fs.read_regular_bounded("${d}/counter.bin", 16u64)?
+            assert cr_u64_le(cb, 0u64) == expected + 1u64
+            len2 += 1u64
+        }
+        // a missing counter is rebuilt too and never overwrites a folder
+        std.sys.Fs.remove("${d}/counter.bin")?
+        let s3 = crash_report_write(d, cr_report("E3", 3u64, jr.view_of(), rp.view_of()))?
+        assert s3 == 10u64
+        // a folder that already exists (a concurrent writer) is skipped, never shared
+        std.sys.Fs.make_dir_all("${d}/report-11")?
+        let s4 = crash_report_write(d, cr_report("E4", 4u64, jr.view_of(), rp.view_of()))?
+        assert s4 == 12u64
+        let r2 = crash_reproduce(d, cr_rerun_e4)?
+        assert cr_same(r2, 4u64, 0u64)
+    }
+}
+
+test "crash: a running marker of a living process is not a brutal end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp_dir = std.r#test.TempDir.with_prefix("crliving")?
+        defer std.r#test.TempDir.close_quiet(move temp_dir)
+        let d = temp_dir.path()
+        std.sys.Fs.write("${d}/journal.log", std.bytes.of_str("tick=1\n"))?
+        let pid = std.os.current_pid().to_u64()
+        let p = "${pid}"
+        // liveness is known only where /proc exists; elsewhere (Windows) any
+        // running marker keeps answering a brutal end
+        let has_proc = std.sys.Fs.exists("/proc")?
+        // the writer itself is alive: another launch must not report a brutal end
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running ${p}"))?
+        assert crash_prior_brutal_end(d)? == !has_proc
+        // a dead pid is a brutal end
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running 4000000000"))?
+        assert crash_prior_brutal_end(d)?
+        // clean and missing markers keep their meaning
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("clean"))?
+        assert !crash_prior_brutal_end(d)?
+        std.sys.Fs.remove("${d}/marker")?
+        assert crash_prior_brutal_end(d)?
+    }
+}
+
+test "crash: the clean end marks only its own running marker" {
+    provide { std.sys.MemFs } {
+        let d = "crown"
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.write("${d}/journal.log", std.bytes.of_str("tick=1\n"))?
+        let pid = std.os.current_pid().to_u64()
+        let mine = "${pid}"
+        let other = "${pid + 7u64}"
+        // another process's running marker is left untouched
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running ${other}"))?
+        crash_session_end_clean(d)?
+        let m1 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        let still = std.bytes.of_str("running ${other}")
+        assert cr_bytes_eq(m1.view_of(), still.view_of())
+        // our own running marker is marked clean
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running ${mine}"))?
+        crash_session_end_clean(d)?
+        let m2 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        let clean = std.bytes.of_str("clean")
+        assert cr_bytes_eq(m2.view_of(), clean.view_of())
+        // a legacy marker without pid is marked clean as before
+        std.sys.Fs.write("${d}/marker", std.bytes.of_str("running"))?
+        crash_session_end_clean(d)?
+        let m3 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        assert cr_bytes_eq(m3.view_of(), clean.view_of())
+        // begin writes a running marker carrying this process id
+        crash_session_begin(d)?
+        let m4 = std.sys.Fs.read_regular_bounded("${d}/marker", 64u64)?
+        let running = std.bytes.of_str("running ${mine}")
+        assert cr_bytes_eq(m4.view_of(), running.view_of())
+        // without /proc (MemFs) liveness is unknown and the historical
+        // behavior is kept: a running marker answers brutal end
+        assert crash_prior_brutal_end(d)?
+        crash_session_end_clean(d)?
+        assert !crash_prior_brutal_end(d)?
+    }
+}

@@ -3,13 +3,36 @@
 /// and the sang.proofs replay contract. Pure CPU, no GPU, no clock.
 ///
 /// Build and run from the repository root:
-///   ./scripts/blood build waves.main --release -o out/waves
-///   env -u LD_LIBRARY_PATH ./out/waves [F|W|R ...]
+///   ./scripts/blood build waves_cli.main --release -o out/waves_cli
+///   env -u LD_LIBRARY_PATH ./out/waves_cli [F|W|R|S|L|C ...]
 ///
-/// Commands, one per tick: F fires at the closest enemy in range, W waits,
-/// R restarts the run (the id book persists, so ids are never reused).
-/// Prints one line with the final status; exit codes: 0 playing or victory,
-/// 4 defeat, 2 invalid command, broken prefab data or id exhaustion.
+/// Commands, one per input step: F fires at the closest enemy in range, W
+/// waits, R restarts with the persistent id book, S saves the run so far, L
+/// loads it back and C re-runs the newest crash report. Saves use the
+/// versioned game-tagged envelope; the payload carries the state fingerprint
+/// and the replay that produced it, with pure migration from version 1.
+///
+/// Every command is appended to <save dir>/crash/inputs.bin after its origin
+/// state fingerprint exists. The bounded journal.log is only a readable tail.
+/// Reports record the seed, build, origin step and origin fingerprint. C
+/// replays from the initial state or the latest L checkpoint, compares every
+/// recorded step and prints the first divergence. A partial final record is
+/// tolerated at the last complete step; an over-bound or invalid stream is
+/// marked replay_incomplete and C refuses to conclude.
+///
+/// Pad words drive the same ticks through the simulated gamepad source
+/// (sang.core.input.gamepads_inject, no hardware): pad<slot>:<spec> with
+/// spec = up (unplug while held), none (connected, nothing held) or button
+/// names joined by + (A B X Y LB RB BACK START LS RS UP DOWN LEFT RIGHT).
+/// A held fires, START held restarts, anything else waits; each pad word is
+/// one input step like a command word. Several pads are independent and
+/// unplugging releases held buttons without touching the other pads.
+///
+/// Options: --lang en|fr selects the language of human texts on stderr and
+/// saves it to <save dir>/settings.txt, reloaded at the next launch; --help
+/// prints localized usage. Machine lines (status=, load=, crash_report=) are
+/// never translated. Exit codes: 0 playing, victory or crash_same, 4 defeat,
+/// 2 invalid command, broken data, refused save/load or crash divergence.
 namespace waves
 
 /// Commands as input words, one per tick.
@@ -492,6 +515,234 @@ priv fn waves_log(words: [u32]) -> sang.proofs.ReplayLog {
     log
 }
 
+/// Save game identity and current save version. A version 1 payload was the
+/// raw replay bytes; a version 2 payload prepends the 8-byte little-endian
+/// state fingerprint, and the pure chain migrates 1 -> 2.
+priv const WAVES_GAME_ID: u32 = 0x57415645u32
+priv const WAVES_GAME_VERSION: u32 = 2u32
+
+/// The typed refusal of a save payload that does not match this game.
+@derive(Copy)
+priv enum WavesLoadError {
+    BadPayload
+    FingerprintMismatch { expected: u64, actual: u64 }
+}
+
+priv fn waves_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
+    let r = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        r = r | (b.byte(at + i).to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    r
+}
+
+/// The save payload of a run: the state fingerprint, then the replay bytes
+/// of the words played so far. Loading replays the words and verifies the
+/// fingerprint before continuing, so a corrupted or foreign payload is
+/// refused instead of silently continuing on a wrong state.
+priv fn waves_save_payload(s: WavesState, log: sang.proofs.ReplayLog) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(waves_hash(s))
+    let enc = sang.proofs.replay_encode(log)
+    b.push_bytes(enc.view_of())
+    b.into_vec()
+}
+
+priv fn waves_load_payload(payload: std.bytes.Bytes) -> (WavesState, sang.proofs.ReplayLog) fails { WavesLoadError, sang.proofs.ReplayError, sang.game.PrefabError, sang.game.IdError } {
+    if payload.len() < 8u64 {
+        fail .BadPayload
+    }
+    let expected = waves_u64_le(payload, 0u64)
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(payload.view_range(8u64, payload.len()))
+    let log = sang.proofs.replay_decode(rest)?
+    let (state, _) = waves_play(log)?
+    let actual = waves_hash(state)
+    if actual != expected {
+        fail .FingerprintMismatch { expected: expected, actual: actual }
+    }
+    (state, log)
+}
+
+/// The pure migration edges of the save payload, walked by
+/// sang.core.serialize.save_migrate_chain.
+priv fn waves_steps() -> Vec<sang.core.serialize.SaveStep> {
+    let s: Vec<sang.core.serialize.SaveStep> = []
+    s.push(sang.core.serialize.SaveStep { from: 1u32, to: 2u32 })
+    s
+}
+
+/// One migration edge: a version 1 payload (raw replay bytes) becomes a
+/// version 2 payload (fingerprint then replay bytes). The fingerprint is
+/// recomputed by replaying the words, so the migration stays pure.
+priv fn waves_apply_edge(from: u32, to: u32, payload: [u8]) -> Option<Vec<u8>> {
+    if from != 1u32 || to != 2u32 {
+        return .None
+    }
+    let log: Option<sang.proofs.ReplayLog> = try {
+        let pb = std.bytes.Bytes.new()
+        pb.push_bytes(payload)
+        let lg = sang.proofs.replay_decode(pb)?
+        .Some(lg)
+    } catch {
+        sang.proofs.ReplayError.BadMagic | sang.proofs.ReplayError.Truncated | sang.proofs.ReplayError.BadLength { .. } | sang.proofs.ReplayError.Corrupt | sang.proofs.ReplayError.BadFormat { .. } => .None,
+    }
+    if log is .None {
+        return .None
+    }
+    let lg = log ?? sang.proofs.replay_new(0u64)
+    let played: Option<WavesState> = try {
+        let (state, _) = waves_play(lg)?
+        .Some(state)
+    } catch {
+        sang.game.PrefabError.UnknownModel { .. } | sang.game.PrefabError.UnknownVariant { .. } | sang.game.PrefabError.UnknownField { .. } | sang.game.PrefabError.DuplicateField { .. } | sang.game.PrefabError.TypeMismatch { .. } | sang.game.IdError.Exhausted => .None,
+    }
+    match move played {
+        .None => .None,
+        .Some(state) => {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(waves_hash(state))
+            b.push_bytes(payload)
+            .Some(b.into_vec())
+        },
+    }
+}
+
+/// The migration callback given to the save envelope: the pure chain.
+priv fn waves_migrate(from: u32, payload: [u8]) -> Option<Vec<u8>> {
+    sang.core.serialize.save_migrate_chain(waves_steps().view_of(), from, WAVES_GAME_VERSION, payload, waves_apply_edge)
+}
+
+/// Prints the final status line and answers the exit code: 0 playing or
+/// victory, 4 defeat, 2 on an id error.
+priv fn waves_report(state: WavesState, fingerprints: Vec<u64>) -> u8 needs { std.sys.Stdio } {
+    let status = waves_status_name(waves_status(state))
+    let status_text = if state.id_error is .Some { "id_exhausted" } else { status }
+    let last = if fingerprints.len() > 0u64 { fingerprints[fingerprints.len() - 1u64] } else { 0u64 }
+    let line = "status=${status_text} tick=${state.tick} wave=${state.wave} base_health=${state.base_health} enemies=${state.enemies.len()} fingerprint=${last}"
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+    let status_code = if waves_status(state) == .Defeat { 4u8 } else { 0u8 }
+    if state.id_error is .Some { 2u8 } else { status_code }
+}
+
+/// The plain run: one word per argument, no save file involved. Each word
+/// is journaled to the crash journal when crashdir is set.
+priv fn waves_main_plain(args: [str], crashdir: str, mut pads: sang.core.input.Gamepads) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError, std.sys.IoError } {
+    let state = waves_initial()?
+    let chain = sang.proofs.proof_chain_new(WAVES_SEED)
+    let fingerprints: Vec<u64> = []
+    let journal = sang.proofs.crash_journal_new(WAVES_CRASH_JOURNAL_LINES)
+    let input = waves_input_begin(crashdir, WAVES_SEED, waves_hash(state))?
+    let i = 0u64
+    while i < args.len() {
+        let word = match args[i] {
+            "F" => WAVES_WORD_FIRE,
+            "W" => WAVES_WORD_WAIT,
+            "R" => WAVES_WORD_RESTART,
+            _ => waves_pad_word_arg(args[i], mut pads),
+        }
+        let cmd = waves_map(word)
+        state = waves_step(move state, move cmd)
+        fingerprints.push(sang.proofs.proof_chain_step(mut chain, waves_hash(state)))
+        waves_input_record(mut input, WAVES_INPUT_STEP, word, waves_hash(state), [])?
+        let wn = "${word}"
+        waves_journal(crashdir, mut journal, "word=${wn}")
+        i += 1u64
+    }
+    waves_journal_flush(crashdir, mut journal)
+    waves_report(state, fingerprints)
+}
+/// The run with save commands: S writes the run so far to the per-user
+/// slot, L loads it back (verifying the fingerprint) and continues. A load
+/// recovered from the backup copy is signaled: the machine line gains
+/// recovered=backup only in that case, and a localized human line goes to
+/// stderr in the language lang.
+priv fn waves_main_io(args: [str], loc: Option<sang.core.io.SaveLocation>, crashdir: str, system: str, lang: str, mut pads: sang.core.input.Gamepads) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { sang.game.PrefabError, sang.game.IdError, std.sys.IoError, sang.core.serialize.SaveError, sang.proofs.ReplayError, WavesLoadError } {
+    let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
+    let path = sang.core.io.SaveLocation.path(l, "run")
+    let state = waves_initial()?
+    let log = sang.proofs.replay_new(WAVES_SEED)
+    let chain = sang.proofs.proof_chain_new(WAVES_SEED)
+    let fingerprints: Vec<u64> = []
+    let journal = sang.proofs.crash_journal_new(WAVES_CRASH_JOURNAL_LINES)
+    let input = waves_input_begin(crashdir, WAVES_SEED, waves_hash(state))?
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "C" {
+            let r = sang.proofs.crash_reproduce(crashdir, waves_rerun)?
+            let (line, code) = match move r {
+                .SameErrorAtSameStep { step, fingerprint } => ("status=crash_same step=${step} fingerprint=${fingerprint}", 0u8),
+                .DivergedAt { step } => ("status=crash_diverged step=${step}", 2u8),
+                .UnreadableReport => ("status=crash_unreadable", 2u8),
+                .NoReport => ("status=no_crash_report", 2u8),
+                .IncompleteReplay => ("status=crash_incomplete", 2u8),
+            }
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+            waves_journal_flush(crashdir, mut journal)
+            return code
+        } else if a == "S" {
+            sang.core.io.save_ensure_dir(l)?
+            let payload = waves_save_payload(state, log)
+            sang.core.io.save_write_checked(path, WAVES_GAME_ID, WAVES_GAME_VERSION, payload.view_of(), WAVES_GAME_VERSION, waves_migrate)?
+            let tn = "${state.tick}"
+            let origin_fp = waves_hash(state)
+            waves_input_record(mut input, WAVES_INPUT_SAVE, 0u32, origin_fp, [])?
+            let fph = "${origin_fp}"
+            waves_journal(crashdir, mut journal, "tick=${tn} cmd=S fp=${fph}")
+        } else if a == "L" {
+            let r = sang.core.io.save_read(path, WAVES_GAME_ID, WAVES_GAME_VERSION, waves_migrate)?
+            let g = r.game
+            let recovered = r.recovered
+            let rp = r.payload
+            let checkpoint = rp.clone()
+            let (loaded_state, loaded_log) = waves_load_payload(std.bytes.Bytes.from_vec(rp))?
+            state = loaded_state
+            log = loaded_log
+            chain = sang.proofs.proof_chain_new(log.seed)
+            fingerprints = Vec.new()
+            let tag = if g is .None { "legacy" } else { "tagged" }
+            let line = if recovered { "load=${tag} recovered=backup" } else { "load=${tag}" }
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}
+")) ?? ()
+            if recovered {
+                waves_print0(lang, "load.recovered")
+            }
+            let tn = "${state.tick}"
+            let origin_fp = waves_hash(state)
+            waves_input_record(mut input, WAVES_INPUT_LOAD, 0u32, origin_fp, checkpoint.view_of())?
+            let fph = "${origin_fp}"
+            waves_journal(crashdir, mut journal, "tick=${tn} cmd=L fp=${fph}")
+        } else {
+            let word = match a {
+                "F" => WAVES_WORD_FIRE,
+                "W" => WAVES_WORD_WAIT,
+                "R" => WAVES_WORD_RESTART,
+                _ => waves_pad_word_arg(a, mut pads),
+            }
+            sang.proofs.replay_push(mut log, word)
+            let cmd = waves_map(word)
+            state = waves_step(move state, move cmd)
+            fingerprints.push(sang.proofs.proof_chain_step(mut chain, waves_hash(state)))
+            let tn = "${state.tick}"
+            let wn = "${word}"
+            let wv = "${state.wave}"
+            let hp = "${state.base_health}"
+            let origin_fp = waves_hash(state)
+            waves_input_record(mut input, WAVES_INPUT_STEP, word, origin_fp, [])?
+            let fph = "${origin_fp}"
+            waves_journal(crashdir, mut journal, "tick=${tn} word=${wn} wave=${wv} hp=${hp} fp=${fph}")
+        }
+        i += 1u64
+    }
+    if state.id_error is .Some && crashdir != "" {
+        waves_report_crash(crashdir, "IdError", system)
+    }
+    waves_journal_flush(crashdir, mut journal)
+    waves_report(state, fingerprints)
+}
 /// The build identifier of this game logic: sessions record it and replays
 /// refuse a mismatch.
 priv const WAVES_BUILD: str = "waves-1"
@@ -613,54 +864,432 @@ pub fn waves_game_spec() -> sang.proofs.GameSpec {
     }
     sang.proofs.GameSpec { name: "waves", build: WAVES_BUILD, default_seed: WAVES_SEED, goal: waves_goal(), inputs: inputs, idle_word: WAVES_WORD_WAIT, max_ticks: WAVES_MAX_TICKS, statuses: waves_statuses(), event_kinds: waves_event_kinds(WAVES_EV_WAVE_STARTED, WAVES_EV_ENEMY_KILLED, WAVES_EV_BASE_HIT, WAVES_EV_WAVE_CLEARED, WAVES_EV_VICTORY, WAVES_EV_DEFEAT), objective_infos: objective_infos, fact_infos: waves_fact_infos(), end_reasons: waves_end_reasons(), run: waves_host_run }
 }
-/// The waves command-line demo, hosted from the workspace root package:
-/// a package that is in someone else's deps cannot provide std.sys.Host in
-/// its own main, so the root main provides Host and calls this.
+
+/// Journal cap of the crash journal: the last lines before a crash.
+priv const WAVES_CRASH_JOURNAL_LINES: u64 = 32u64
+
+/// Append one line to the crash journal file when crashdir is set; a
+/// journal write failure never interrupts the game.
+/// Flushes the journal file now, ignoring failures.
+priv fn waves_journal_flush(crashdir: str, mut j: sang.proofs.CrashJournal) needs { std.sys.Fs } {
+    if crashdir == "" {
+        return
+    }
+    let _ = try {
+        sang.proofs.crash_journal_flush_file(mut j, "${crashdir}/journal.log")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn waves_journal(crashdir: str, mut j: sang.proofs.CrashJournal, line: str) needs { std.sys.Fs } {
+    if crashdir == "" {
+        return
+    }
+    let b = std.bytes.of_str(line)
+    let _ = try {
+        sang.proofs.crash_journal_push_file(mut j, "${crashdir}/journal.log", b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Write a crash report rebuilt from the journal file (typed error name
+/// given by the caller) and mark the session accounted for; failures are
+/// ignored so the original error handling still runs.
+priv fn waves_report_crash(crashdir: str, error_name: str, system: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if crashdir == "" {
+        return
+    }
+    let _ = try {
+        let s = waves_crash_report_from_inputs(crashdir, error_name, system)?
+        sang.proofs.crash_session_end_clean(crashdir)?
+        let line = "crash_report=slot${s}"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The waves command-line demo entry: the waves_cli package main provides
+/// std.sys.Host and calls this. It runs the word commands F/W/R plus S (save),
+/// L (load) and C (crash re-run); each step is journaled and a typed error or
+/// a detected brutal end writes a crash report.
 pub fn waves_cli_main() -> u8 needs { std.sys.Host } {
-        let args = std.os.args()
-        let log = sang.proofs.replay_new(WAVES_SEED)
-        let invalid = false
-        let i = 0u64
-        while i < args.len() {
-            let a = args[i]
-            let word = match a {
-                "F" => WAVES_WORD_FIRE,
-                "W" => WAVES_WORD_WAIT,
-                "R" => WAVES_WORD_RESTART,
-                _ => {
-                    invalid = true
-                    0u32
-                },
+    let args = std.os.args()
+    let loc = sang.core.io.save_location("waves")
+    waves_cli_run(args.view_of(), loc)
+}
+
+/// The waves_cli program logic, driven with an explicit argument list and
+/// save location so tests can run it on the in-memory filesystem with
+/// captured stdio. Human texts (help, settings warnings) go to stderr
+/// through the text tables; machine lines (status=, load=, crash_report=)
+/// stay on stdout, byte-identical in every language.
+priv fn waves_cli_run(args: [str], loc: Option<sang.core.io.SaveLocation>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let words: Vec<str> = []
+    let lang_opt: Option<str> = .None
+    let help = false
+    let invalid = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" {
+            help = true
+        } else if a == "--lang" {
+            if i + 1u64 < args.len() {
+                lang_opt = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else {
+                invalid = true
             }
-            if invalid {
-                break
+        } else if waves_word_valid(a) {
+            words.push(a.clone())
+        } else {
+            invalid = true
+        }
+        i += 1u64
+    }
+    if lang_opt is .Some(code) {
+        if !waves_lang_supported(code) {
+            invalid = true
+        }
+    }
+    let langs: Vec<str> = []
+    langs.push("en")
+    langs.push("fr")
+    let settings = sang.core.io.settings_default("en")
+    let warnings: Vec<sang.core.io.SettingWarning> = []
+    let spath = ""
+    if loc is .Some(l) {
+        spath = waves_settings_path(l)
+        let loaded = sang.core.io.settings_load(spath, langs.view_of(), "en")
+        settings = sang.core.io.Settings { lang: loaded.settings.lang.clone() }
+        warnings = loaded.warnings
+    }
+    let lang = settings.lang.clone()
+    if lang_opt is .Some(code) {
+        lang = code.clone()
+    }
+    if invalid {
+        waves_print_usage(lang)
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
+        return 2u8
+    }
+    let has_io = false
+    for w in words {
+        if w == "S" || w == "L" || w == "C" {
+            has_io = true
+        }
+    }
+    if has_io && loc is .None {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=no_save_dir\n")) ?? ()
+        return 2u8
+    }
+    for w in warnings {
+        waves_print_warning(lang, w)
+    }
+    if lang_opt is .Some(code) {
+        let c = code.clone()
+        if c != settings.lang {
+            if loc is .Some(l) {
+                let saved = try {
+                    sang.core.io.save_ensure_dir(l)?
+                    sang.core.io.settings_save(spath, sang.core.io.Settings { lang: c })?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if saved {
+                    waves_print1(lang, "settings.saved", spath)
+                } else {
+                    waves_print1(lang, "settings.warn.save_failed", spath)
+                }
+            } else {
+                waves_print0(lang, "settings.warn.no_dir")
             }
-            sang.proofs.replay_push(mut log, word)
-            i += 1u64
         }
-        if invalid {
-            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=invalid\n")) ?? ()
-            return 2u8
-        }
-        let code = try {
-            let (state, fingerprints) = waves_play(log)?
-            let status = waves_status_name(waves_status(state))
-            let status_text = if state.id_error is .Some { "id_exhausted" } else { status }
-            let last = if fingerprints.len() > 0u64 { fingerprints[fingerprints.len() - 1u64] } else { 0u64 }
-            let line = "status=${status_text} tick=${state.tick} wave=${state.wave} base_health=${state.base_health} enemies=${state.enemies.len()} fingerprint=${last}"
-            let _ = std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? ()
-            let status_code = if waves_status(state) == .Defeat { 4u8 } else { 0u8 }
-            if state.id_error is .Some { 2u8 } else { status_code }
+    }
+    if help {
+        waves_print_help(lang)
+        return 0u8
+    }
+    let crashdir = ""
+    let system = "unknown"
+    if loc is .Some {
+        let l = loc ?? sang.core.io.SaveLocation { dir: "", windows: false }
+        crashdir = "${l.dir}/crash"
+        system = if l.windows { "windows" } else { "linux" }
+        let bt: Option<bool> = try {
+            .Some(sang.proofs.crash_prior_brutal_end(crashdir)?)
         } catch {
-            sang.game.PrefabError.UnknownModel { .. }
-            | sang.game.PrefabError.UnknownVariant { .. }
-            | sang.game.PrefabError.UnknownField { .. }
-            | sang.game.PrefabError.DuplicateField { .. }
-            | sang.game.PrefabError.TypeMismatch { .. } => 2u8,
-            sang.game.IdError.Exhausted => {
-                let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=id_exhausted\n")) ?? ()
-                2u8
-            },
+            std.sys.IoError { .. } => .None
         }
-        code
+        let _ = try {
+            sang.proofs.crash_session_begin(crashdir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if bt is .Some {
+            let b = bt ?? false
+            if b {
+                waves_report_crash(crashdir, "brutal_end", system)
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str("crash_report=brutal_end\n")) ?? ()
+            }
+        }
+    }
+    let pads = sang.core.input.gamepads_new()
+    let code = try {
+        if has_io {
+            waves_main_io(words.view_of(), loc, crashdir, system, lang, mut pads)?
+        } else {
+            waves_main_plain(words.view_of(), crashdir, mut pads)?
+        }
+    } catch {
+        sang.game.PrefabError.UnknownModel { .. }
+        | sang.game.PrefabError.UnknownVariant { .. }
+        | sang.game.PrefabError.UnknownField { .. }
+        | sang.game.PrefabError.DuplicateField { .. }
+        | sang.game.PrefabError.TypeMismatch { .. } => {
+            waves_report_crash(crashdir, "PrefabError", system)
+            2u8
+        },
+        sang.game.IdError.Exhausted => {
+            waves_report_crash(crashdir, "IdError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=id_exhausted\n")) ?? ()
+            2u8
+        },
+        std.sys.IoError { .. } => {
+            waves_report_crash(crashdir, "IoError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=io_error\n")) ?? ()
+            2u8
+        },
+        sang.core.serialize.SaveError.BadMagic
+        | sang.core.serialize.SaveError.Truncated
+        | sang.core.serialize.SaveError.BadLength { .. }
+        | sang.core.serialize.SaveError.Corrupt
+        | sang.core.serialize.SaveError.BadFormat { .. }
+        | sang.core.serialize.SaveError.WrongGame { .. }
+        | sang.core.serialize.SaveError.FutureVersion { .. }
+        | sang.core.serialize.SaveError.NoMigration { .. } => {
+            waves_report_crash(crashdir, "SaveError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=save_refused\n")) ?? ()
+            2u8
+        },
+        sang.proofs.ReplayError.BadMagic
+        | sang.proofs.ReplayError.Truncated
+        | sang.proofs.ReplayError.BadLength { .. }
+        | sang.proofs.ReplayError.Corrupt
+        | sang.proofs.ReplayError.BadFormat { .. } => {
+            waves_report_crash(crashdir, "ReplayError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
+            2u8
+        },
+        WavesLoadError.BadPayload
+        | WavesLoadError.FingerprintMismatch { .. } => {
+            waves_report_crash(crashdir, "WavesLoadError", system)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("status=load_refused\n")) ?? ()
+            2u8
+        },
+    }
+    if crashdir != "" {
+        let _ = try {
+            sang.proofs.crash_session_end_clean(crashdir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    code
+}
+
+// --- localized human texts on stderr (data in waves_texts.blood) ---
+
+/// True when a is a game command word or a valid pad word.
+priv fn waves_word_valid(a: str) -> bool {
+    if a == "F" || a == "W" || a == "R" || a == "S" || a == "L" || a == "C" {
+        return true
+    }
+    waves_pad_arg_valid(a)
+}
+
+/// The button mask of a pad button name, or .None when the name is unknown.
+priv fn waves_pad_button(name: str) -> Option<u64> {
+    if name == "A" { return .Some(sang.core.input.PAD_BTN_A) }
+    if name == "B" { return .Some(sang.core.input.PAD_BTN_B) }
+    if name == "X" { return .Some(sang.core.input.PAD_BTN_X) }
+    if name == "Y" { return .Some(sang.core.input.PAD_BTN_Y) }
+    if name == "LB" { return .Some(sang.core.input.PAD_BTN_LB) }
+    if name == "RB" { return .Some(sang.core.input.PAD_BTN_RB) }
+    if name == "BACK" { return .Some(sang.core.input.PAD_BTN_BACK) }
+    if name == "START" { return .Some(sang.core.input.PAD_BTN_START) }
+    if name == "LS" { return .Some(sang.core.input.PAD_BTN_LS) }
+    if name == "RS" { return .Some(sang.core.input.PAD_BTN_RS) }
+    if name == "UP" { return .Some(sang.core.input.PAD_BTN_DPAD_UP) }
+    if name == "DOWN" { return .Some(sang.core.input.PAD_BTN_DPAD_DOWN) }
+    if name == "LEFT" { return .Some(sang.core.input.PAD_BTN_DPAD_LEFT) }
+    if name == "RIGHT" { return .Some(sang.core.input.PAD_BTN_DPAD_RIGHT) }
+    .None
+}
+
+/// Parses a pad word "pad<slot>:<spec>" into the slot and the spec, or .None
+/// when the syntax is invalid: the slot must be decimal digits in range and
+/// the spec is "up", "none" or button names joined by "+".
+priv fn waves_pad_parse(a: str) -> Option<(u64, str)> {
+    if !a.starts_with("pad") { return .None }
+    let b = std.bytes.of_str(a)
+    let colon = b.len()
+    let i = 3u64
+    while i < b.len() {
+        if b[i] == 58u8 {
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    if colon == b.len() || colon <= 3u64 { return .None }
+    let slot_text = a[3u64..colon]
+    let spec = a[colon + 1u64..].clone()
+    let sb = std.bytes.of_str(slot_text)
+    let j = 0u64
+    while j < sb.len() {
+        if sb[j] < 48u8 || sb[j] > 57u8 { return .None }
+        j += 1u64
+    }
+    let slot = std.num.parse_u64(slot_text) ?? 99u64
+    if slot >= sang.core.input.GAMEPAD_MAX_SLOTS { return .None }
+    if spec == "up" || spec == "none" { return .Some((slot, spec)) }
+    if spec.len() == 0u64 { return .None }
+    for part in spec.split("+") {
+        match waves_pad_button(part) {
+            .Some(_) => {},
+            .None => return .None,
+        }
+    }
+    .Some((slot, spec))
+}
+
+/// True when a is a valid pad word.
+priv fn waves_pad_arg_valid(a: str) -> bool {
+    match waves_pad_parse(a) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// The game word of one pad slot: A fires, START restarts, anything else
+/// waits.
+priv fn waves_pad_word(g: sang.core.input.Gamepads, slot: u64) -> u32 {
+    let s = g.states[slot]
+    if sang.core.input.gamepad_button_down(s, sang.core.input.PAD_BTN_A) {
+        return WAVES_WORD_FIRE
+    }
+    if sang.core.input.gamepad_button_down(s, sang.core.input.PAD_BTN_START) {
+        return WAVES_WORD_RESTART
+    }
+    WAVES_WORD_WAIT
+}
+
+/// Applies one pad word to the simulated pads and answers the game word it
+/// maps to. "up" unplugs the slot while its buttons are still held (the
+/// device vanishes mid-press); any other spec connects the slot with the
+/// given buttons held. Axes stay centered: dead zones are engine-tested.
+priv fn waves_pad_word_arg(a: str, mut pads: sang.core.input.Gamepads) -> u32 {
+    let slot = 0u64
+    let spec = ""
+    match waves_pad_parse(a) {
+        .Some(p) => {
+            slot = p.0
+            spec = p.1
+        },
+        .None => {},
+    }
+    if spec == "up" {
+        let held = pads.states[slot].buttons
+        sang.core.input.gamepads_inject(mut pads, slot, sang.core.input.GamepadRaw { connected: false, buttons: held })
+    } else {
+        let mask = 0u64
+        if spec != "none" {
+            for part in spec.split("+") {
+                match waves_pad_button(part) {
+                    .Some(b) => {
+                        mask = mask | b
+                    },
+                    .None => {},
+                }
+            }
+        }
+        sang.core.input.gamepads_inject(mut pads, slot, sang.core.input.GamepadRaw { connected: true, buttons: mask })
+    }
+    waves_pad_word(pads, slot)
+}
+
+/// The settings file path inside the save folder l.
+priv fn waves_settings_path(l: sang.core.io.SaveLocation) -> str {
+    if l.windows {
+        "${l.dir}\\settings.txt"
+    } else {
+        "${l.dir}/settings.txt"
+    }
+}
+
+/// Prints the localized usage line to stderr.
+priv fn waves_print_usage(lang: str) needs { std.sys.Stdio } {
+    waves_print0(lang, "cli.usage")
+}
+
+/// Prints the localized help to stderr: usage, commands, the objective
+/// with its plural form, and the current language name.
+priv fn waves_print_help(lang: str) needs { std.sys.Stdio } {
+    waves_print_usage(lang)
+    waves_print0(lang, "cli.help.commands")
+    let n: Vec<str> = []
+    n.push(std.text.show(WAVES_COUNT))
+    let obj = sang.core.texts.texts_format(waves_text_plural(lang, "cli.help.objective", WAVES_COUNT), n.view_of())
+    std.sys.Stdio.eprintln(obj)
+    let lname: Vec<str> = []
+    lname.push(waves_text(lang, "lang.name.${lang}"))
+    std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "cli.help.lang"), lname.view_of()))
+}
+
+/// Prints one settings warning, localized, to stderr.
+priv fn waves_print_warning(lang: str, w: sang.core.io.SettingWarning) needs { std.sys.Stdio } {
+    match w {
+        .UnknownKey { line, key } => {
+            let args: Vec<str> = []
+            args.push(key.clone())
+            args.push(std.text.show(line))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.unknown_key"), args.view_of()))
+        },
+        .InvalidValue { line, key, value } => {
+            let args: Vec<str> = []
+            args.push(value.clone())
+            args.push(key.clone())
+            args.push(std.text.show(line))
+            args.push("en")
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.invalid_value"), args.view_of()))
+        },
+        .DuplicateKey { line, key } => {
+            let args: Vec<str> = []
+            args.push(key.clone())
+            args.push(std.text.show(line))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.duplicate_key"), args.view_of()))
+        },
+        .BadLine { line } => {
+            let args: Vec<str> = []
+            args.push(std.text.show(line))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.bad_line"), args.view_of()))
+        },
+        .BadHeader => waves_print0(lang, "settings.warn.bad_header"),
+        .BadVersion { found } => {
+            let args: Vec<str> = []
+            args.push(std.text.show(found))
+            std.sys.Stdio.eprintln(sang.core.texts.texts_format(waves_text(lang, "settings.warn.bad_version"), args.view_of()))
+        },
+        .Unreadable => waves_print0(lang, "settings.warn.unreadable"),
+    }
 }
