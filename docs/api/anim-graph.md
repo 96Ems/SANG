@@ -36,12 +36,14 @@ cutscene layer (`sang.scene.cine`) stays a separate, time-driven evaluator.
   every retarget, including chains of retargets. Between two walk clips the
   target time is locked to the source phase immediately. Takes the rigged
   scene to evaluate the capture; glTF errors propagate.
-- `anim_graph_step(graph, dt)` — advances by `dt` seconds; a non-finite or
-  negative `dt` is ignored explicitly (state unchanged). While fading between
-  two walk clips the target time is re-locked to the source phase on every
-  step (common phase). When a capture is active, the capture stays frozen;
-  `from` keeps advancing as the walk-phase reference. On completion the
-  target becomes the current node and the capture is dropped.
+- `anim_graph_step(mut graph, dt)` — advances the graph in place by `dt`
+  seconds; a non-finite or negative `dt` is ignored explicitly (state
+  unchanged). While fading between two walk clips the target time is
+  re-locked to the source phase on every step (common phase). When a capture
+  is active, the capture is not touched (frozen snapshot, no clone, no
+  allocation per frame); it is only cleared when the fade completes. `from`
+  keeps advancing as the walk-phase reference. On completion the target
+  becomes the current node.
 - `anim_graph_blend(graph)` — active fade weight in `[0,1]`; 0 when not
   blending; non-finite values give 0 (explicit ignore).
 - `anim_walk_phase(node)` — walk phase in `[0,1)`; 0 when the node is not a
