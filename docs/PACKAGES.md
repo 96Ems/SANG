@@ -59,7 +59,7 @@ in V1.I and every family lives in an explicit package with no behavior change.
 | `sang_viewer` | `viewer/` | `sang_viewer` | tool (program) | sang.assets.textures, sang.assets.gltf, sang.core.input, sang.core.time, math, ui, ui.tokens, sang.core.render_api, sang.platform.gpu, sang.render, sang.scene.render, sang.tools.profiler_cpu, sang.tools.profiler_gpu, minimal | no FFI in its manifest (deps via workspace); grants .Fs on the minimal dep | existing; V1.8 profiler dependencies; V1.9 minimal witness + V1.I scene.render wrappers; 0 tests |
 | `sang_editor` | `editor/` | `sang_editor` | tool (program) | sang.assets.gltf, sang.scene, sang.scene.ops, sang.scene.check, sang.scene.runtime, sang.scene.render, sang.render, sang.core.render_api, sang.platform.gpu, math, ui, ui.tokens | `.Fs`, `.Process`, `.Stdio`, `.Clock`, `.Scheduler`, `.Env`; FFI via deps | existing; V1.7 scene packages + allow_ffi on scene.render; V1.I drops sang; 22 tests |
 
-Examples live under `examples/<name>/` as workspace members; `proofs` (Courier) and `waves` are command games built on `sang.game` and `sang.proofs`; `waves_cli` is the thin program package that provides the host and calls the waves library entry `waves_cli_main`. Vendor
+Examples live under `examples/<name>/` as workspace members; `proofs` (Courier) and `waves` are command games built on `sang.game` and `sang.proofs`; `waves_cli` is the thin program package that provides the host and calls the waves library entry `waves_cli_main`; `game_catalog` is the single registry table both game.* facades depend on. Vendor
 packages (`math`, `image`, `ui`, `ui.*`, `abi`, `verify`) stay under
 `vendor/`.
 

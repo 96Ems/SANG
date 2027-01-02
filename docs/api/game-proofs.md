@@ -244,17 +244,27 @@ a brutal end between two flushes loses at most the last 7 unflushed lines. Real 
 ## Game host — `game_host.blood`
 
 The shared business logic behind the `game.*` tools (the CLI `sang game ...`
-commands and the MCP `game.run`, `game.step`, `game.observe`, `game.assert`,
-`game.replay` tools). A session is a replay log plus metadata; the state is
-re-derived by replaying the log through the game spec, so both facades share
-one implementation: no second replay system, no new protocol. A game
-registers by implementing `GameSpec` with one pub function in its own
-package; the facades only look the spec up by name.
+commands and the MCP `game.list`, `game.run`, `game.step`, `game.observe`,
+`game.assert`, `game.replay` tools). A session is a replay log plus metadata;
+the state is re-derived by replaying the log through the game spec, so both
+facades share one implementation: no second replay system, no new protocol.
+A game registers by implementing `GameSpec` with one pub function in its own
+package and one line in the single registry table (the `game_catalog`
+package, `examples/game_catalog`); the facades only look the spec up
+by name. `GameSpec` also carries the description data the responses expose:
+the goal, the input descriptions, and the legends of statuses, event kinds,
+objectives, facts and end reasons, so a player that sees only the responses
+understands what every number means.
 
 | Item | Signature |
 |---|---|
-| `GameSpec` | `{ name, build, default_seed, inputs, idle_word, max_ticks, run: fn(move ReplayLog) -> GameRun }` |
-| `GameInput` | `{ name, word, idle }`: one named input, its replay word and whether it is the idle word |
+| `GameSpec` | `{ name, build, default_seed, goal, inputs, idle_word, max_ticks, statuses, event_kinds, objective_infos, fact_infos, end_reasons, run: fn(move ReplayLog) -> GameRun }` |
+| `GameInput` | `{ name, word, idle, description }`: one named input, its replay word, whether it is the idle word, and its one-line description |
+| `GameStatusInfo` | `{ name, terminal, description }`: one possible run status in the legend |
+| `GameEventKindInfo` | `{ kind, name, description }`: one event kind in the legend |
+| `GameObjectiveInfo` | `{ id, name, description }`: one objective in the legend |
+| `GameFactInfo` | `{ name, description }`: one fact in the legend |
+| `GameEndReasonInfo` | `{ status, code, text }`: the end reason of one terminal status |
 | `GameRun` | plain-data outcome of replaying one log: `tick`, `words`, `status`, `terminal`, `fingerprint`, `chain` (one `proof_chain_step` per word), `facts`, `events`, `objectives` |
 | `GameSession` | `{ id, game, build, seed, log, event_cursor, created_ms, last_ms, run }` |
 | `game_session_new(spec, id, seed, now_ms)` | an empty log at `seed`, re-derived through `run` |
@@ -273,6 +283,52 @@ their tick. A game whose rules drain its event queue every tick (such as
 `waves`) keeps a per-tick emitted buffer that is not folded into the state
 hash, because it never influences the future — the same rationale as the
 `EventQueue` head cursor.
+
+The host reserves the status name `tick_limit`: `game_derive_run` ends any
+non-terminal run at the `max_ticks` word bound with it, so a session that
+stalls reaches an explicit end instead of refusing every further step. Every
+derived run (new, restore, step, replay, minimization) goes through
+`game_derive_run`, so the facades agree bit for bit. Games declare
+`tick_limit` in their `statuses` and `end_reasons` legends like any other
+status; the catalog test fails a registered game that does not.
+
+### Registered games: inputs, goals, end states, events, statuses
+
+**waves** (examples/waves/waves.blood + examples/waves/waves_legends.blood, build waves-1, 600 words max):
+- Inputs: fire, wait (the idle word), restart, each with a one-line description in the spec.
+- Goal (spec `goal`): survive three waves by shooting each enemy before it reaches the base.
+- End states: victory (end reason `all_waves_cleared`, terminal), defeat (end reason `base_destroyed`, terminal), id_exhausted (end reason `id_space_exhausted`, terminal), error (end reason `init_failed`, terminal, unreachable with the static prefab data). playing is the transient non-terminal status. After a terminal status the run freezes: further inputs are recorded in the log but do not change the state. A session stalled at the 600-word bound ends with the host status `tick_limit` (end reason `tick_limit`).
+- Facts: wave, base_health, enemies, player_id, base_id, id_error (plus the host built-ins status, tick, words, fingerprint, terminal), each described in the spec `fact_infos`.
+- Statuses legend: playing, victory, defeat, id_exhausted, error, tick_limit, each with a terminal flag and a description.
+- Event kinds legend: wave_started, enemy_killed, base_hit, wave_cleared, victory, defeat (kinds 1-6).
+- Objectives legend: defend_base, clear_wave_1, clear_wave_2, clear_wave_3. The ids come from a fresh initial state (the id book is deterministic) and the run emits those same ids for the whole log, restarts included: a restart issues fresh internal ids (sang.game never reuses one within a history), but the player-facing views keep their numbers so the legend stays valid.
+
+**door-broken** / **door-fixed** (examples/proofs/door.blood, door_game_spec(fixed), build door-1, 200 words max):
+- Inputs: idle, north, south, east, west, act, each described in the spec.
+- Goal: reach the goal cell. In door-fixed the lever is in front of the door and act opens the way; in door-broken the lever sits behind the door and every route to the goal is blocked (the spec `goal` says so in one sentence).
+- End states: reached (end reason `goal_reached`, terminal). running is the normal transient status. blocked is a **transient** status: it appears when the mover pushes the closed door without having pulled the lever (refused && !lever), and its legend description says so. It is not terminal — the mover can back off and try another route. In door-broken no route exists, so blocked recurs until the word bound, where the host ends the session with `tick_limit` (end reason `tick_limit`): the door-broken end state is an explicit tick_limit end, never reached.
+- Facts: x, y, lever, done, refused, level, each described in the spec.
+- Statuses legend: running, blocked (transient), reached, tick_limit.
+- Event kinds legend: door_refused, lever_pulled, goal_reached (kinds 1-3).
+- Objectives legend: one objective, reach_goal (id 1), pending until the goal cell is entered, then done; door-broken never advances it.
+
+**Legends are data in the spec.** `GameSpec.statuses`, `event_kinds`, `objective_infos`, `fact_infos` and `end_reasons` list everything a game can emit; `sang game list` (CLI) and `game.list` (MCP) publish them, and the run/step/observe responses name every event and objective from them, describe the status, and give the end reason code and phrase when the run is finished. The catalog test (`examples/game_catalog/game_catalog_tests.blood`) fails any registered game whose runs emit an event kind, objective, fact or status absent from its own legends, on varied plays (empty log, each input alone and repeated, cycled inputs, three seeds, the word bound). Objective status words (pending, done, failed) are the `sang.game` vocabulary, separate from the run status.
+
+### Registering a new game: the exact files to touch
+
+The single registry table lives in the `game_catalog` package
+(`examples/game_catalog/game_catalog.blood`); both facades depend on it and
+look specs up through it, so adding a game means touching all of these:
+
+1. The game package: implement GameSpec with one pub fn <game>_game_spec() -> sang.proofs.GameSpec (see examples/proofs/door.blood door_game_spec for the pattern), with the goal, the input descriptions and the five legends filled in. Add the package to workspace.blood members and to scripts/ci-packages.tsv (see docs/CI.md) if it is new.
+2. examples/game_catalog/game_catalog.blood: add one line to game_catalog_specs. That is the only registry edit; the MCP and CLI facades pick the game up through game_catalog_spec.
+3. docs/api/game-proofs.md: add the game to the registered-games section above.
+4. docs/api/index.md and docs/PACKAGES.md: add the package row if the package is new.
+5. Tests: the catalog test covers the new game automatically (it iterates game_catalog_specs); add a smoke test in the game package (*_tests.blood) and extend cli/game_tests.blood and mcp/game_tests.blood if the game needs facade-level coverage.
+
+A single shared table is possible in Blood 0.0.30: the catalog is an ordinary
+workspace package that both facades depend on (the MCP server and the CLI
+cannot depend on each other, but they can both depend on a third package).
 
 ### Registered games and facades
 
@@ -293,10 +349,17 @@ hash, because it never influences the future — the same rationale as the
   session under `--dir` (metadata plus the hex-encoded log) and restores
   through it on every command; the MCP facade keeps sessions in the server
   state and prunes them with `game_sessions_prune`.
-- Facade registries: `mcp_game_spec` (`mcp/game_tools.blood`) and
-  `cli_game_spec` (`cli/game_commands.blood`) map the registered names to
-  specs; adding a game means implementing `GameSpec` in its package and
-  adding one registry line per facade.
+- Single registry: `game_catalog_specs` / `game_catalog_spec` /
+  `game_catalog_names` (`examples/game_catalog/game_catalog.blood`) map the
+  registered names to specs; the facades keep only thin private wrappers
+  (`mcp_game_spec`, `cli_game_spec`) that delegate to it.
+- `game.list` (MCP) and `sang game list [game]` (CLI): every registered game
+  with its descriptions and bounds, plus the open sessions (id, game, tick,
+  status) and the host session bounds; the optional game argument lists one
+  game and refuses an unregistered name with unknown_game. Both facades write the game entries
+  through the shared `game_write_spec_json` and the observations through
+  `game_write_observe_json` (sang/proofs/game_host.blood), so the response
+  shapes cannot drift.
 - Proof: `scripts/mcp_contracts.py` drives the real `sang_mcp` stdio server
   and the real `sang` CLI through a full session (start, play to defeat,
   observe, assert, export, minimize, replay with the same fingerprint) and
@@ -310,6 +373,11 @@ hash, because it never influences the future — the same rationale as the
 | `GameFact` | `{ name, value }`: one flattened state fact |
 | `GameEventRecord` | `{ tick, kind, source, target, value }`: one emitted event with its tick; `kind` is game-defined |
 | `GameObjectiveView` | `{ id, status }`: one objective with its status word |
+| `GameStatusInfo` | `{ name, terminal, description }`: one run status in the spec legend |
+| `GameEventKindInfo` | `{ kind, name, description }`: one event kind in the spec legend |
+| `GameObjectiveInfo` | `{ id, name, description }`: one objective in the spec legend |
+| `GameFactInfo` | `{ name, description }`: one fact in the spec legend |
+| `GameEndReasonInfo` | `{ status, code, text }`: the end reason of one terminal status |
 | `GameObserve` | what `game_session_observe` returns: `tick`, `words`, `status`, `terminal`, `fingerprint`, `facts`, `objectives`, `events` |
 | `GameAssertResult` | `{ ok, fact, op, expected, obtained, tick }`: the typed result of `game_session_assert` |
 | `GameMinimized` | `{ hex, ticks, inputs, fingerprint, status, reproduces, bit_exact, first_divergence }`: the minimized replay and its verification |
@@ -326,3 +394,7 @@ hash, because it never influences the future — the same rationale as the
 | `game_session_find(sessions, id)` | the index of a session by id, or `.None` |
 | `game_session_take(sessions, id)` | removes the session and returns it, so a facade can mutate it and put it back |
 | `game_session_put(sessions, s)` | replaces the stored session with the same id, or appends it |
+| `game_event_kind_name(spec, kind)` / `game_objective_name(spec, id)` / `game_status_description(spec, status)` | the legend name or description of an emitted number, or "" when undeclared |
+| `game_end_reason(spec, status, terminal)` | the `GameEndReasonInfo` of a finished run, or `.None` |
+| `game_is_builtin_fact(name)` | true for the five host built-in facts |
+| `game_write_observe_json(writer, spec, obs)` / `game_write_spec_json(writer, spec)` | the shared JSON writers both facades use |

@@ -4,16 +4,25 @@
 /// share one implementation: no second replay system, no new protocol.
 /// A game registers by implementing GameSpec with one pub function in its
 /// own package; see docs/api/game-proofs.md.
+/// GameSpec also carries the description data the tools expose: the
+/// one-sentence goal, the input descriptions, and the legends of statuses,
+/// event kinds, objectives, facts and end reasons, so a player that sees
+/// only the responses can understand what a number means. The host reserves
+/// the status name tick_limit: a run that is not terminal at the max_ticks
+/// word bound ends with it, so a stalled session always reaches an explicit
+/// end; games declare it in their legends like any other status.
 namespace sang.proofs
 
 pub const GAME_MAX_SESSIONS: u64 = 8u64
 pub const GAME_SESSION_TTL_MS: u64 = 600_000u64
 
 /// One named input of a drivable game. word goes into the replay log.
+/// description is the one-line explanation the tools show to players.
 pub struct GameInput {
     pub name: str
     pub word: u32
     pub idle: bool
+    pub description: str
 }
 
 /// One flattened state fact, for observe and for game.assert.
@@ -37,6 +46,44 @@ pub struct GameObjectiveView {
     pub status: str
 }
 
+/// One possible run status in a game legend: its name, whether it ends the
+/// run, and a one-line description for the players.
+pub struct GameStatusInfo {
+    pub name: str
+    pub terminal: bool
+    pub description: str
+}
+
+/// One event kind in a game legend: the numeric kind, its stable name and a
+/// one-line description.
+pub struct GameEventKindInfo {
+    pub kind: u32
+    pub name: str
+    pub description: str
+}
+
+/// One objective in a game legend: the numeric id, its stable name and a
+/// one-line description.
+pub struct GameObjectiveInfo {
+    pub id: u64
+    pub name: str
+    pub description: str
+}
+
+/// One state fact in a game legend: its name and a one-line description.
+pub struct GameFactInfo {
+    pub name: str
+    pub description: str
+}
+
+/// How one terminal status ends the run: the stable end_reason code and its
+/// phrase, keyed by the run status name.
+pub struct GameEndReasonInfo {
+    pub status: str
+    pub code: str
+    pub text: str
+}
+
 /// The outcome of replaying one log through one game, as plain data.
 /// chain holds one per-tick fingerprint (proof_chain_step) per input word.
 pub struct GameRun {
@@ -55,13 +102,26 @@ pub struct GameRun {
 /// game.* tools. run replays a whole log from its seed and returns plain
 /// data; it must be pure, deterministic and infallible (a game that cannot
 /// start reports an error status in the run instead of failing).
+/// The description fields are data, not behavior: goal is the one-sentence
+/// goal of the game, and the legends list every status, event kind,
+/// objective and fact the game can emit, plus the end reason of each
+/// terminal status. The host refuses nothing here, but the catalog test
+/// fails a registered game whose runs emit something absent from its
+/// legends. tick_limit is reserved by the host (see game_derive_run) and
+/// must be declared in the legends too.
 pub struct GameSpec {
     pub name: str
     pub build: str
     pub default_seed: u64
+    pub goal: str
     pub inputs: Vec<GameInput>
     pub idle_word: u32
     pub max_ticks: u64
+    pub statuses: Vec<GameStatusInfo>
+    pub event_kinds: Vec<GameEventKindInfo>
+    pub objective_infos: Vec<GameObjectiveInfo>
+    pub fact_infos: Vec<GameFactInfo>
+    pub end_reasons: Vec<GameEndReasonInfo>
     pub run: fn(move ReplayLog) -> GameRun
 }
 
@@ -76,8 +136,9 @@ pub enum GameHostError {
     TickLimit { game: str, max: u64, requested: u64 }
     BuildMismatch { game: str, session_build: str, spec_build: str }
     BadReplay { reason: str }
+    BadCursor { cursor: u64, available: u64 }
     UnknownFact { fact: str, valid: str }
-    BadValue { fact: str, value: str }
+    BadValue { fact: str, value: str, side: str }
     BadCondition { op: str }
 }
 
@@ -156,7 +217,7 @@ pub struct GameReplayResult {
 }
 
 /// The word of a named input, or .None when the name is unknown.
-pub fn game_input_word(spec: GameSpec, name: str) -> Option<u32> {
+priv fn game_input_word(spec: GameSpec, name: str) -> Option<u32> {
     let i = 0u64
     while i < spec.inputs.len() {
         if spec.inputs[i].name == name {
@@ -168,7 +229,7 @@ pub fn game_input_word(spec: GameSpec, name: str) -> Option<u32> {
 }
 
 /// The comma-separated input names, for remedies.
-pub fn game_input_names(spec: GameSpec) -> str {
+priv fn game_input_names(spec: GameSpec) -> str {
     let out: str = ""
     let i = 0u64
     while i < spec.inputs.len() {
@@ -182,7 +243,7 @@ pub fn game_input_names(spec: GameSpec) -> str {
 }
 
 /// The display name of a word: its input name, or word:N when unnamed.
-pub fn game_word_name(spec: GameSpec, word: u32) -> str {
+priv fn game_word_name(spec: GameSpec, word: u32) -> str {
     let i = 0u64
     while i < spec.inputs.len() {
         if spec.inputs[i].word == word {
@@ -195,9 +256,72 @@ pub fn game_word_name(spec: GameSpec, word: u32) -> str {
     out
 }
 
+/// The built-in fact names every run carries, ahead of the game facts.
+/// Game legends cover the game facts; these five are host-provided.
+pub fn game_is_builtin_fact(name: str) -> bool {
+    name == "status" || name == "tick" || name == "words" || name == "fingerprint" || name == "terminal"
+}
+
+/// The stable name of an event kind in the spec legend, or "" when the kind
+/// is undeclared. Registered games never hit the empty case: the catalog
+/// test refuses a game whose runs emit a kind absent from its legend.
+pub fn game_event_kind_name(spec: GameSpec, kind: u32) -> str {
+    let i = 0u64
+    while i < spec.event_kinds.len() {
+        if spec.event_kinds[i].kind == kind {
+            return spec.event_kinds[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// The stable name of an objective id in the spec legend, or "" when the id
+/// is undeclared (same catalog-test guarantee as game_event_kind_name).
+pub fn game_objective_name(spec: GameSpec, id: u64) -> str {
+    let i = 0u64
+    while i < spec.objective_infos.len() {
+        if spec.objective_infos[i].id == id {
+            return spec.objective_infos[i].name.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// The one-line description of a run status in the spec legend, or "" when
+/// the status is undeclared.
+pub fn game_status_description(spec: GameSpec, status: str) -> str {
+    let i = 0u64
+    while i < spec.statuses.len() {
+        if spec.statuses[i].name == status {
+            return spec.statuses[i].description.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// The end reason of a finished run: the legend entry the spec declares for
+/// the run status, or .None when the run is not terminal or the status has
+/// no declared end reason.
+pub fn game_end_reason(spec: GameSpec, status: str, terminal: bool) -> Option<GameEndReasonInfo> {
+    if !terminal {
+        return .None
+    }
+    let i = 0u64
+    while i < spec.end_reasons.len() {
+        if spec.end_reasons[i].status == status {
+            return .Some(spec.end_reasons[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// The value of a fact: the built-ins status, tick, words, fingerprint and
 /// terminal, then the game facts in order.
-pub fn game_fact_value(run: GameRun, fact: str) -> Option<str> {
+priv fn game_fact_value(run: GameRun, fact: str) -> Option<str> {
     if fact == "status" {
         return .Some(run.status.clone())
     }
@@ -224,7 +348,7 @@ pub fn game_fact_value(run: GameRun, fact: str) -> Option<str> {
 }
 
 /// The comma-separated fact names, built-ins first, for remedies.
-pub fn game_fact_names(run: GameRun) -> str {
+priv fn game_fact_names(run: GameRun) -> str {
     let out: str = "status,tick,words,fingerprint,terminal"
     let i = 0u64
     while i < run.facts.len() {
@@ -364,6 +488,14 @@ pub fn game_error_info(move e: GameHostError) -> GameErrorInfo {
             m.push(reason.clone())
             GameErrorInfo { kind: "bad_replay", message: m, remedy: "pass the hex exported by game.replay unchanged, or omit replay_hex", target: "", next_action: "call game.replay with an exported hex" }
         },
+        .BadCursor { cursor, available } => {
+            let m: str = "event cursor "
+            m.push(std.text.show(cursor))
+            m.push(" exceeds the ")
+            m.push(std.text.show(available))
+            m.push(" events of the session")
+            GameErrorInfo { kind: "bad_cursor", message: m, remedy: "the session file was hand-edited; delete it and run a new session", target: "", next_action: "run sang game run to create a fresh session" }
+        },
         .UnknownFact { fact, valid } => {
             let m: str = "unknown fact "
             m.push(gh_quote(fact.clone()))
@@ -371,12 +503,27 @@ pub fn game_error_info(move e: GameHostError) -> GameErrorInfo {
             r.push(valid.clone())
             GameErrorInfo { kind: "unknown_fact", message: m, remedy: r, target: fact, next_action: "call game.assert with a listed fact" }
         },
-        .BadValue { fact, value } => {
-            let m: str = "value "
-            m.push(gh_quote(value.clone()))
-            m.push(" is not an unsigned integer for fact ")
-            m.push(gh_quote(fact.clone()))
-            GameErrorInfo { kind: "bad_value", message: m, remedy: "pass a decimal unsigned integer for numeric operators", target: fact, next_action: "fix the value and call game.assert again" }
+        .BadValue { fact, value, side } => {
+            let m: str = ""
+            let remedy: str = ""
+            let next: str = ""
+            if side == "obtained" {
+                m = "fact "
+                m.push(gh_quote(fact.clone()))
+                m.push(" has value ")
+                m.push(gh_quote(value.clone()))
+                m.push(" which is not an unsigned integer")
+                remedy = "use eq or ne for non-numeric facts, or a numeric fact for lt le gt ge"
+                next = "call game.assert with a numeric fact or a string operator"
+            } else {
+                m = "value "
+                m.push(gh_quote(value.clone()))
+                m.push(" is not an unsigned integer for fact ")
+                m.push(gh_quote(fact.clone()))
+                remedy = "pass a decimal unsigned integer for numeric operators"
+                next = "fix the value and call game.assert again"
+            }
+            GameErrorInfo { kind: "bad_value", message: m, remedy: remedy, target: fact, next_action: next }
         },
         .BadCondition { op } => {
             let m: str = "unknown operator "
@@ -387,7 +534,7 @@ pub fn game_error_info(move e: GameHostError) -> GameErrorInfo {
 }
 
 /// Checks that the session belongs to this spec (game and build).
-pub fn game_session_check(spec: GameSpec, s: GameSession) -> () fails { GameHostError } {
+priv fn game_session_check(spec: GameSpec, s: GameSession) -> () fails { GameHostError } {
     if s.game != spec.name {
         fail .UnknownGame { name: s.game.clone(), valid: spec.name.clone() }
     }
@@ -396,22 +543,47 @@ pub fn game_session_check(spec: GameSpec, s: GameSession) -> () fails { GameHost
     }
 }
 
+/// Derives the run of one log through the spec and applies the host-level
+/// step-limit end: a run that is not terminal at the max_ticks word bound
+/// ends with the reserved status tick_limit, so a session that stalls always
+/// reaches an explicit end instead of refusing every further step. The game
+/// declares tick_limit in its statuses and end_reasons legends like any
+/// other status; the host only applies it. Every run the host derives goes
+/// through here, so sessions, replays and minimization agree bit for bit.
+priv fn game_derive_run(spec: GameSpec, move log: ReplayLog) -> GameRun {
+    let words = log.inputs.len()
+    let run_fn = spec.run
+    let run = run_fn(move log)
+    if !run.terminal && words >= spec.max_ticks {
+        run.status = "tick_limit"
+        run.terminal = true
+    }
+    run
+}
+
 /// Creates a session: an empty log at seed, re-derived through the spec.
 pub fn game_session_new(spec: GameSpec, id: str, seed: u64, now_ms: u64) -> GameSession {
     let log = replay_new(seed)
-    let run_fn = spec.run
     let lg = log.clone()
-    let run = run_fn(move lg)
+    let run = game_derive_run(spec, lg)
     GameSession { id: id.clone(), game: spec.name.clone(), build: spec.build.clone(), seed: seed, log: log, event_cursor: 0u64, created_ms: now_ms, last_ms: now_ms, run: run }
 }
 
 /// Rebuilds a persisted session: the run is re-derived from the log through
 /// the spec, never trusted from storage. The facades persist the log and the
 /// metadata, then restore through this function.
-pub fn game_session_restore(spec: GameSpec, id: str, log: ReplayLog, event_cursor: u64, created_ms: u64, last_ms: u64) -> GameSession {
-    let run_fn = spec.run
+///
+/// The event cursor is validated against the re-derived run: a cursor past
+/// the last event is refused with BadCursor. A cursor lowered by hand is
+/// accepted: it only re-reports already-seen events, which are deterministic
+/// from the validated log, so this is harmless and documented here rather
+/// than fingerprinted.
+pub fn game_session_restore(spec: GameSpec, id: str, log: ReplayLog, event_cursor: u64, created_ms: u64, last_ms: u64) -> GameSession fails { GameHostError } {
     let run_log = log.clone()
-    let run = run_fn(move run_log)
+    let run = game_derive_run(spec, run_log)
+    if event_cursor > run.events.len() {
+        fail .BadCursor { cursor: event_cursor, available: run.events.len() }
+    }
     GameSession { id: id.clone(), game: spec.name.clone(), build: spec.build.clone(), seed: log.seed, log: log.clone(), event_cursor: event_cursor, created_ms: created_ms, last_ms: last_ms, run: run }
 }
 /// Appends named inputs (one word per tick) and re-derives the run.
@@ -432,9 +604,8 @@ pub fn game_session_step(move s: GameSession, spec: GameSpec, names: [str], now_
     for w in words {
         replay_push(mut s.log, w)
     }
-    let run_fn = spec.run
     let lg = s.log.clone()
-    s.run = run_fn(move lg)
+    s.run = game_derive_run(spec, lg)
     s.last_ms = now_ms
     s
 }
@@ -454,20 +625,7 @@ pub fn game_session_observe(move s: GameSession, spec: GameSpec) -> (GameSession
 }
 
 priv fn game_parse_u64(text: str) -> Option<u64> {
-    if text.len() == 0u64 {
-        return .None
-    }
-    let v: u64 = 0u64
-    let i = 0u64
-    while i < text.len() {
-        let c = text.byte(i)
-        if c < 48u8 || c > 57u8 {
-            return .None
-        }
-        v = v * 10u64 + (c - 48u8).to_u64()
-        i += 1u64
-    }
-    .Some(v)
+    try { Option.Some { value: std.num.parse_u64(text)? } } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
 }
 
 priv fn game_compare(op: str, expected: str, fact: str, obtained: str) -> bool fails { GameHostError } {
@@ -480,11 +638,11 @@ priv fn game_compare(op: str, expected: str, fact: str, obtained: str) -> bool f
     if op == "lt" || op == "le" || op == "gt" || op == "ge" {
         let a = match game_parse_u64(obtained) {
             .Some(v) => v,
-            .None => fail .BadValue { fact: fact.clone(), value: obtained.clone() },
+            .None => fail .BadValue { fact: fact.clone(), value: obtained.clone(), side: "obtained" },
         }
         let b = match game_parse_u64(expected) {
             .Some(v) => v,
-            .None => fail .BadValue { fact: fact.clone(), value: expected.clone() },
+            .None => fail .BadValue { fact: fact.clone(), value: expected.clone(), side: "expected" },
         }
         if op == "lt" {
             return a < b
@@ -501,7 +659,7 @@ priv fn game_compare(op: str, expected: str, fact: str, obtained: str) -> bool f
 }
 
 /// Evaluates a condition against a run.
-pub fn game_condition_eval(cond: GameCondition, run: GameRun) -> bool fails { GameHostError } {
+priv fn game_condition_eval(cond: GameCondition, run: GameRun) -> bool fails { GameHostError } {
     let obtained = match game_fact_value(run, cond.fact) {
         .Some(v) => v,
         .None => fail .UnknownFact { fact: cond.fact.clone(), valid: game_fact_names(run) },
@@ -550,9 +708,9 @@ priv fn game_pred_holds(use_cond: bool, cfact: str, cop: str, cvalue: str, pred_
     r.status == pred_status && r.terminal == pred_terminal
 }
 
-priv fn game_minimize(s: GameSession, spec: GameSpec, log: ReplayLog, cond: Option<GameCondition>) -> GameMinimized fails { GameHostError } {
-    let pred_status = s.run.status.clone()
-    let pred_terminal = s.run.terminal
+priv fn game_minimize(spec: GameSpec, log: ReplayLog, pred_run: GameRun, seed: u64, cond: Option<GameCondition>) -> GameMinimized fails { GameHostError } {
+    let pred_status = pred_run.status.clone()
+    let pred_terminal = pred_run.terminal
     let use_cond = cond is .Some
     let cfact: str = ""
     let cop: str = "eq"
@@ -565,13 +723,12 @@ priv fn game_minimize(s: GameSession, spec: GameSpec, log: ReplayLog, cond: Opti
         },
         .None => (),
     }
-    let run_fn = spec.run
     let session = minimize_begin(log.clone(), spec.idle_word)
     let guard = 0u64
     while !minimize_done(session) {
         let cand = minimize_candidate(session)
-        let c = cand ?? replay_new(s.seed)
-        let r = run_fn(move c)
+        let c = cand ?? replay_new(seed)
+        let r = game_derive_run(spec, c)
         let still = game_pred_holds(use_cond, cfact, cop, cvalue, pred_status, pred_terminal, r)?
         minimize_feedback(mut session, still)
         guard += 1u64
@@ -581,10 +738,10 @@ priv fn game_minimize(s: GameSession, spec: GameSpec, log: ReplayLog, cond: Opti
     }
     let min_log = minimize_result(move session)
     let ml = min_log.clone()
-    let min_run = run_fn(move ml)
+    let min_run = game_derive_run(spec, ml)
     let mbytes = replay_encode(min_log)
     let back = game_decode_log(replay_encode(min_log))?
-    let back_run = run_fn(move back)
+    let back_run = game_derive_run(spec, back)
     let bit_div = proof_first_divergence(min_run.chain.view_of(), back_run.chain.view_of())
     let bit_exact = bit_div is .None && min_run.fingerprint == back_run.fingerprint
     let names: Vec<str> = []
@@ -594,12 +751,15 @@ priv fn game_minimize(s: GameSession, spec: GameSpec, log: ReplayLog, cond: Opti
         i += 1u64
     }
     let reproduces = game_pred_holds(use_cond, cfact, cop, cvalue, pred_status, pred_terminal, min_run)?
-    let min_div = proof_first_divergence(s.run.chain.view_of(), min_run.chain.view_of())
+    let min_div = proof_first_divergence(pred_run.chain.view_of(), min_run.chain.view_of())
     GameMinimized { hex: game_hex_encode(mbytes.view_of()), ticks: min_log.inputs.len(), inputs: names, fingerprint: min_run.fingerprint, status: min_run.status.clone(), reproduces: reproduces, bit_exact: bit_exact, first_divergence: min_div }
 }
 
 /// Replays the session log (or a provided hex replay), verifies the chain
 /// against the session and optionally minimizes the log.
+/// When replay_hex is provided, exported_hex re-encodes that replay log and
+/// the minimization objective (status, terminal, chain) is the replayed run,
+/// not the session run: the minimization preserves the replay's own outcome.
 pub fn game_session_replay(s: GameSession, spec: GameSpec, replay_hex: str, minimize: bool, cond: Option<GameCondition>) -> GameReplayResult fails { GameHostError } {
     game_session_check(spec, s)?
     let log = s.log.clone()
@@ -614,26 +774,27 @@ pub fn game_session_replay(s: GameSession, spec: GameSpec, replay_hex: str, mini
         }
         log = decoded
     }
-    let run_fn = spec.run
     let lg = log.clone()
-    let replayed = run_fn(move lg)
+    let replayed = game_derive_run(spec, lg)
     let divergence = proof_first_divergence(s.run.chain.view_of(), replayed.chain.view_of())
     let encoded = replay_encode(log)
     let result = GameReplayResult { exported_hex: game_hex_encode(encoded.view_of()), exported_bytes: encoded.len(), replay_fingerprint: replayed.fingerprint, chain_match: divergence is .None, first_divergence: divergence, minimized: .None }
     if minimize {
-        let m = game_minimize(s, spec, log, cond)?
+        let m = game_minimize(spec, log, replayed, s.seed, cond)?
         result.minimized = .Some(m)
     }
     result
 }
 
-/// Frees expired sessions and enforces the count bound, oldest first.
+/// Frees expired sessions and enforces the count bound, least-recently-used
+/// first. Expiry and eviction order use last_ms (the last activity), never
+/// created_ms: a session that is still being played stays alive.
 /// Returns the kept sessions and the freed ids.
 pub fn game_sessions_prune(sessions: Vec<GameSession>, now_ms: u64, max: u64, ttl_ms: u64) -> (Vec<GameSession>, Vec<str>) {
     let kept: Vec<GameSession> = []
     let freed: Vec<str> = []
     for s in sessions {
-        let expired = now_ms > s.created_ms && now_ms - s.created_ms >= ttl_ms
+        let expired = now_ms > s.last_ms && now_ms - s.last_ms >= ttl_ms
         if expired {
             freed.push(s.id.clone())
         } else {
@@ -644,7 +805,7 @@ pub fn game_sessions_prune(sessions: Vec<GameSession>, now_ms: u64, max: u64, tt
         let oldest = 0u64
         let i = 1u64
         while i < kept.len() {
-            if kept[i].created_ms < kept[oldest].created_ms {
+            if kept[i].last_ms < kept[oldest].last_ms {
                 oldest = i
             }
             i += 1u64
@@ -705,4 +866,131 @@ pub fn game_session_put(move sessions: Vec<GameSession>, move s: GameSession) ->
         out.push(s)
     }
     out
+}
+
+/// Writes the observation fields as JSON into the current object. Every
+/// event and objective carries its legend name next to its number, the
+/// status carries its legend description, and a finished run carries its
+/// end reason code and phrase. Both facades (MCP game.* and the CLI
+/// sang game ...) share this writer so the response shapes cannot drift.
+/// Additions only: no existing field is removed or renamed.
+pub fn game_write_observe_json(mut writer: std.json.Writer, spec: GameSpec, obs: GameObserve) {
+    writer.field_u64("tick", obs.tick)
+    writer.field_u64("words", obs.words)
+    writer.field_str("status", obs.status)
+    writer.field_str("status_description", game_status_description(spec, obs.status))
+    writer.field_bool("terminal", obs.terminal)
+    writer.field_u64("fingerprint", obs.fingerprint)
+    match game_end_reason(spec, obs.status, obs.terminal) {
+        .Some(e) => {
+            writer.field_str("end_reason", e.code)
+            writer.field_str("end_reason_text", e.text)
+        },
+        .None => (),
+    }
+    writer.key("facts")
+    writer.begin_array()
+    for f in obs.facts {
+        writer.begin_object()
+        writer.field_str("name", f.name)
+        writer.field_str("value", f.value)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("objectives")
+    writer.begin_array()
+    for o in obs.objectives {
+        writer.begin_object()
+        writer.field_u64("id", o.id)
+        writer.field_str("name", game_objective_name(spec, o.id))
+        writer.field_str("status", o.status)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("events")
+    writer.begin_array()
+    for e in obs.events {
+        writer.begin_object()
+        writer.field_u64("tick", e.tick)
+        writer.field_u64("kind", e.kind.to_u64())
+        writer.field_str("name", game_event_kind_name(spec, e.kind))
+        writer.field_u64("source", e.source)
+        writer.field_u64("target", e.target)
+        writer.field_u64("value", e.value)
+        writer.end_object()
+    }
+    writer.end_array()
+}
+
+/// Writes one registered game with its description data and its bounds as
+/// JSON into the current object. Shared by the MCP game.list tool and the
+/// CLI sang game list verb.
+pub fn game_write_spec_json(mut writer: std.json.Writer, spec: GameSpec) {
+    writer.begin_object()
+    writer.field_str("name", spec.name)
+    writer.field_str("build", spec.build)
+    writer.field_u64("default_seed", spec.default_seed)
+    writer.field_u64("max_ticks", spec.max_ticks)
+    writer.field_str("goal", spec.goal)
+    writer.key("inputs")
+    writer.begin_array()
+    for inp in spec.inputs {
+        writer.begin_object()
+        writer.field_str("name", inp.name)
+        writer.field_u64("word", inp.word.to_u64())
+        writer.field_bool("idle", inp.idle)
+        writer.field_str("description", inp.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("statuses")
+    writer.begin_array()
+    for st in spec.statuses {
+        writer.begin_object()
+        writer.field_str("name", st.name)
+        writer.field_bool("terminal", st.terminal)
+        writer.field_str("description", st.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("event_kinds")
+    writer.begin_array()
+    for ek in spec.event_kinds {
+        writer.begin_object()
+        writer.field_u64("kind", ek.kind.to_u64())
+        writer.field_str("name", ek.name)
+        writer.field_str("description", ek.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("objectives")
+    writer.begin_array()
+    for oi in spec.objective_infos {
+        writer.begin_object()
+        writer.field_u64("id", oi.id)
+        writer.field_str("name", oi.name)
+        writer.field_str("description", oi.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("facts")
+    writer.begin_array()
+    for fi in spec.fact_infos {
+        writer.begin_object()
+        writer.field_str("name", fi.name)
+        writer.field_str("description", fi.description)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.key("end_reasons")
+    writer.begin_array()
+    for er in spec.end_reasons {
+        writer.begin_object()
+        writer.field_str("status", er.status)
+        writer.field_str("code", er.code)
+        writer.field_str("text", er.text)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
 }

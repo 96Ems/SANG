@@ -852,6 +852,13 @@ asset references are confined to the same root before checks. See
 [docs/api/mcp.md](docs/api/mcp.md) for the protocol, operation schema and
 security limits. There is no AI panel and no ACP adapter in this slice.
 
+The same server also drives registered games windowless (`game.list`,
+`game.run`, `game.step`, `game.observe`, `game.assert`, `game.replay`;
+CLI `sang game ...`): each game publishes its goal, input descriptions,
+legends and end reasons, and every response names what its numbers mean,
+with an explicit end reason when a run finishes. See
+[docs/api/game-proofs.md](docs/api/game-proofs.md).
+
 ## Prerequisites
 
 On both systems: **Blood** 0.0.30 (pre-alpha), **wgpu-native** 29.0.1.1, and
