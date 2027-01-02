@@ -228,10 +228,12 @@ hash, because it never influences the future — the same rationale as the
 ### Registered games and facades
 
 - `waves` (`examples/waves/waves.blood`, `waves_game_spec()`): inputs
-  @@B@@fire@@B@@/@@B@@wait@@B@@/@@B@@restart@@B@@, build @@B@@waves-1@@B@@, 600 ticks max. Its old
-  command-line demo is @@B@@waves_cli_main@@B@@: a root main provides @@B@@std.sys.Host@@B@@ and calls
-  it (a depended-upon package cannot provide Host in its own main); the
-  `game.*` tools now drive waves directly.
+  `fire`/`wait`/`restart`, build `waves-1`, 600 ticks max. Its old
+  command-line demo builds as `waves_cli.main` (package
+  `examples/waves_cli`, a ten-line program main that provides `std.sys.Host` and calls
+  `waves_cli_main`): `./scripts/blood build waves_cli.main --release -o out/waves_cli`
+  then `env -u LD_LIBRARY_PATH ./out/waves_cli [F|W|R ...]`; the
+  `game.*` tools drive waves directly too.
 - `door-broken` / `door-fixed` (`examples/proofs/door.blood`,
   `door_game_spec(fixed)`): inputs `idle`/`north`/`south`/`east`/`west`/`act`,
   build `door-1`, 200 ticks max; the broken lever sits behind the door,
