@@ -252,4 +252,6 @@ The residency core drives the registry through three entry points (`sang/core/re
 
 The core is synced with the registry on every poll: `ACTIVE` entries are marked loaded, `ERROR` entries release their reservation, `RELEASED` and `PENDING` entries are forgotten (`residency_forget`), and the measured payload bytes (`payload_bytes`, pushed once per entry via `bytes_synced`) replace the declared estimates with `residency_resize`. Only `RES_REQUESTED` entries accept a worker result, so late or duplicate results of revived entries are dropped. An application that never calls `resource_poll_resident` keeps `resource_poll` behavior exactly; `reload_poll` now reuses `resource_release` for its swap and error paths.
 
+Proofs on the reference machine (host tests, real device): the old+new zone peak measures 658384 bytes, exactly the budget, with the old zone usable throughout the transition; 100 zone round-trips at a one-zone budget peak at 354752 bytes (the budget) with `bytes_read` == `bytes_sent` == 33222832 and every RAM/VRAM counter back exactly to baseline; a refused array creation mid switch keeps the old zone active, preserves the error kind, GPU code and message, and leaks nothing; a cancelled in-flight load drops its late result. VRAM is software accounting only (WebGPU exposes no memory budget).
+
 

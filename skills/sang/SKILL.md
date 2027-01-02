@@ -203,7 +203,7 @@ the root `sang` package is gone.
   (roadmap point 14): `residency_new`, `residency_declare`, `residency_set_zone`,
   `residency_set_preload`, `residency_plan` — zone priorities, RAM/VRAM budgets,
   preload of the next zone, pinned items, typed refusal, hysteresis and
-  GreedyDual-Size eviction, with 9 pure tests in `residency_tests.blood`, wired into the registry via `resource_request_zone`, `resource_poll_resident` and `resource_release` (4 host tests in `sang/host_tests/residency_tests.blood`).
+  GreedyDual-Size eviction, with 9 pure tests in `residency_tests.blood`, wired into the registry via `resource_request_zone`, `resource_poll_resident` and `resource_release` (8 host tests in `sang/host_tests/residency_tests.blood`: gating, eviction and revival, typed refusal, stale GPU ids, measured peak, failure injection, 100 round-trips, cancel during load).
   Its 15 host tests (providing `GpuHostLive`)
   live in the program package `sang.host_tests` (`sang/host_tests/`).
   Documented gap: the current registry still uploads GLB data through

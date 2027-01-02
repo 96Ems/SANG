@@ -249,3 +249,326 @@ test "residency wiring: a freed GPU slot reused leaves the old id invalid" {
         assert after.objects == base.objects
     }
 }
+test "residency wiring: peak old plus new zone is measured and bounded" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let base_bytes = sang.core.render_api.GpuHost.live_bytes()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg1 = sang.core.resources.resource_registry_new()
+        let core1 = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+        let a1 = sang.core.resources.resource_request_zone(mut reg1, mut core1, "assets/models/goblin.glb", 1u64, 100u64, 100u64, 100u64)
+        let a2 = sang.core.resources.resource_request_zone(mut reg1, mut core1, "assets/models/giant.glb", 2u64, 100u64, 100u64, 100u64)
+        sang.core.resources.residency_set_zone(mut core1, 1u64)
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump(mut reg1, mut core1, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg1, a1) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        let p1 = core1.ram_used
+        sang.core.resources.residency_set_zone(mut core1, 2u64)
+        let g2 = 0u64
+        while g2 < 100000u64 {
+            let _ = pump(mut reg1, mut core1, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg1, a2) == sang.render.RES_ACTIVE { break }
+            g2 += 1u64
+        }
+        let p2 = core1.ram_used - p1
+        assert p1 > 1000u64
+        assert p2 > 1000u64
+        sang.core.resources.residency_set_zone(mut core1, 0u64)
+        assert sang.core.resources.resource_release(mut reg1, a1)
+        assert sang.core.resources.resource_release(mut reg1, a2)
+        let _ = pump(mut reg1, mut core1, req, res, 1048576u64)
+        assert core1.ram_used == 0u64
+        let budget = p1 + p2
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(budget, budget, 0u64)
+        let id1 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, p1, p1, p1)
+        let id2 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/giant.glb", 2u64, p2, p2, p2)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let g3 = 0u64
+        while g3 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE { break }
+            g3 += 1u64
+        }
+        assert core.ram_used == p1
+        sang.core.resources.residency_set_zone(mut core, 2u64)
+        sang.core.resources.residency_set_preload(mut core, 1u64)
+        let peak_ram = core.ram_used
+        let peak_vram = core.vram_used
+        let peak_arrays = sang.render.gpu_live_counts().arrays
+        let peak_bytes = sang.core.render_api.GpuHost.live_bytes()
+        let g4 = 0u64
+        while g4 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            assert sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE
+            assert sang.core.resources.resource_model_id(reg, id1) != 0u64
+            if core.ram_used > peak_ram { peak_ram = core.ram_used }
+            if core.vram_used > peak_vram { peak_vram = core.vram_used }
+            let lc = sang.render.gpu_live_counts()
+            if lc.arrays > peak_arrays { peak_arrays = lc.arrays }
+            let lb = sang.core.render_api.GpuHost.live_bytes()
+            if lb > peak_bytes { peak_bytes = lb }
+            if sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE { break }
+            g4 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_ACTIVE
+        assert sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE
+        assert peak_ram == budget
+        assert peak_ram == p1 + p2
+        assert peak_vram <= budget
+        assert core.ram_used == budget
+        let msg = "residency peak old+new: peak_ram="
+        std.text.push_u64(mut msg, peak_ram)
+        msg.push(" budget=")
+        std.text.push_u64(mut msg, budget)
+        msg.push(" peak_vram=")
+        std.text.push_u64(mut msg, peak_vram)
+        msg.push(" peak_arrays=")
+        std.text.push_u64(mut msg, peak_arrays)
+        msg.push(" peak_live_bytes=")
+        std.text.push_u64(mut msg, peak_bytes)
+        msg.push(" zone1=")
+        std.text.push_u64(mut msg, p1)
+        msg.push(" zone2=")
+        std.text.push_u64(mut msg, p2)
+        msg.push("\n")
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg)) ?? ()
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        sang.core.resources.residency_set_preload(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id1)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        assert sang.core.render_api.GpuHost.live_bytes() == base_bytes
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "residency wiring: a load failure mid zone change keeps the old zone usable and leaks nothing" {
+    let cfg_box = std.hot.box_new<sang.test_support.gpu_fault.GpuFaultCfg>(sang.test_support.gpu_fault.GpuFaultCfg {})
+    defer std.hot.box_drop<sang.test_support.gpu_fault.GpuFaultCfg>(cfg_box)
+    provide { sang.platform.gpu.GpuHostLive, sang.test_support.gpu_fault.GpuHost.Refuse(cfg_box), std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let base_bytes = sang.core.render_api.GpuHost.live_bytes()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+        let id1 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, 100u64, 100u64, 100u64)
+        let id2 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/giant.glb", 2u64, 100u64, 100u64, 100u64)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        let p1 = core.ram_used
+        sang.test_support.gpu_fault.fault_arm(cfg_box, sang.test_support.gpu_fault.FAULT_ARRAY, 1u64)
+        let arrays_before = sang.render.gpu_live_counts().arrays
+        sang.core.resources.residency_set_zone(mut core, 2u64)
+        sang.core.resources.residency_set_preload(mut core, 1u64)
+        let g2 = 0u64
+        while g2 < 1000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg, id2) == sang.render.RES_ERROR { break }
+            g2 += 1u64
+        }
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_ERROR
+        assert sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE
+        let mid1 = sang.core.resources.resource_model_id(reg, id1)
+        assert mid1 != 0u64
+        assert sang.render.gpu_model_info(mid1) is .Some
+        let e = sang.core.resources.resource_error(reg, id2)
+        assert e.0 == sang.render.RES_ERR_GPU
+        assert sang.core.resources.resource_gpu_error(reg, id2) == sang.render.GPU_ERR_CAPACITY
+        assert e.1.contains("giant.glb")
+        assert core.ram_used == p1
+        assert sang.render.gpu_model_count() == 1u64
+        assert sang.render.gpu_live_counts().arrays == arrays_before
+        sang.test_support.gpu_fault.fault_arm(cfg_box, 0u64, 0u64)
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        sang.core.resources.residency_set_preload(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id1)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        assert sang.core.render_api.GpuHost.live_bytes() == base_bytes
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "residency wiring: 100 zone round-trips grow no memory" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let base_bytes = sang.core.render_api.GpuHost.live_bytes()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg1 = sang.core.resources.resource_registry_new()
+        let core1 = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+        let a1 = sang.core.resources.resource_request_zone(mut reg1, mut core1, "assets/models/goblin.glb", 1u64, 100u64, 100u64, 100u64)
+        let a2 = sang.core.resources.resource_request_zone(mut reg1, mut core1, "assets/models/giant.glb", 2u64, 100u64, 100u64, 100u64)
+        sang.core.resources.residency_set_zone(mut core1, 1u64)
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump(mut reg1, mut core1, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg1, a1) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        let p1 = core1.ram_used
+        sang.core.resources.residency_set_zone(mut core1, 2u64)
+        let g2 = 0u64
+        while g2 < 100000u64 {
+            let _ = pump(mut reg1, mut core1, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg1, a2) == sang.render.RES_ACTIVE { break }
+            g2 += 1u64
+        }
+        let p2 = core1.ram_used - p1
+        assert p1 > 1000u64
+        assert p2 > 1000u64
+        sang.core.resources.residency_set_zone(mut core1, 0u64)
+        assert sang.core.resources.resource_release(mut reg1, a1)
+        assert sang.core.resources.resource_release(mut reg1, a2)
+        let _ = pump(mut reg1, mut core1, req, res, 1048576u64)
+        assert core1.ram_used == 0u64
+        let budget = if p1 > p2 { p1 } else { p2 }
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(budget, budget, 0u64)
+        let id1 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, p1, p1, p1)
+        let id2 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/giant.glb", 2u64, p2, p2, p2)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let g3 = 0u64
+        while g3 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE { break }
+            g3 += 1u64
+        }
+        let peak_ram = core.ram_used
+        let k = 0u64
+        while k < 100u64 {
+            let target = if k % 2u64 == 0u64 { 2u64 } else { 1u64 }
+            let other = if k % 2u64 == 0u64 { id1 } else { id2 }
+            let want = if k % 2u64 == 0u64 { id2 } else { id1 }
+            sang.core.resources.residency_set_zone(mut core, target)
+            let g4 = 0u64
+            while g4 < 100000u64 {
+                let _ = pump(mut reg, mut core, req, res, 1048576u64)
+                assert core.ram_used <= budget
+                assert core.vram_used <= budget
+                if core.ram_used > peak_ram { peak_ram = core.ram_used }
+                if sang.core.resources.resource_state(reg, want) == sang.render.RES_ACTIVE { break }
+                g4 += 1u64
+            }
+            assert sang.core.resources.resource_state(reg, want) == sang.render.RES_ACTIVE
+            assert sang.core.resources.resource_state(reg, other) == sang.render.RES_PENDING
+            k += 1u64
+        }
+        assert sang.core.resources.resource_count(reg) == 2u64
+        let b = sang.core.resources.resource_bytes(reg)
+        assert b.0 == b.1
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id1)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = pump(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        assert sang.core.render_api.GpuHost.live_bytes() == base_bytes
+        let msg = "residency 100 round-trips: switches=100 peak_ram="
+        std.text.push_u64(mut msg, peak_ram)
+        msg.push(" budget=")
+        std.text.push_u64(mut msg, budget)
+        msg.push(" bytes_read=")
+        std.text.push_u64(mut msg, b.0)
+        msg.push(" bytes_sent=")
+        std.text.push_u64(mut msg, b.1)
+        msg.push(" final_ram=0 final_vram=0 models=")
+        std.text.push_u64(mut msg, after.models)
+        msg.push("\n")
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg)) ?? ()
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
+
+test "residency wiring: cancellation during a load drops the late result without leak" {
+    provide { sang.platform.gpu.GpuHostLive, std.sys.Host } {
+        sang.render.gpu_reset()
+        let base = sang.render.gpu_live_counts()
+        let base_bytes = sang.core.render_api.GpuHost.live_bytes()
+        let req = std.sync.Channel.new<sang.render.ResourceRequest>(8u64)
+        let res = std.sync.Channel.new<sang.render.ResourceResult>(8u64)
+        let reg = sang.core.resources.resource_registry_new()
+        let core = sang.core.resources.residency_new(100000000u64, 100000000u64, 0u64)
+        let id1 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/goblin.glb", 1u64, 100u64, 100u64, 100u64)
+        let id2 = sang.core.resources.resource_request_zone(mut reg, mut core, "assets/models/giant.glb", 2u64, 100u64, 100u64, 100u64)
+        sang.core.resources.residency_set_zone(mut core, 1u64)
+        let g1 = 0u64
+        while g1 < 100000u64 {
+            let _ = pump(mut reg, mut core, req, res, 1048576u64)
+            if sang.core.resources.resource_state(reg, id1) == sang.render.RES_ACTIVE { break }
+            g1 += 1u64
+        }
+        let p1 = core.ram_used
+        sang.core.resources.residency_set_preload(mut core, 2u64)
+        let _ = sang.core.resources.resource_poll_resident(mut reg, mut core, req, res, 1048576u64)
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_REQUESTED
+        sang.core.resources.residency_set_preload(mut core, 0u64)
+        let _ = sang.core.resources.resource_poll_resident(mut reg, mut core, req, res, 1048576u64)
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_PENDING
+        assert core.ram_used == p1
+        let got = req.try_recv()
+        match move got {
+            .Ok(r) => {
+                let result = sang.render.resource_load_one(r)
+                sang.core.resources.resource_test_inject(mut reg, move result)
+            },
+            .Err(_) => { assert false },
+        }
+        let _ = sang.core.resources.resource_poll_resident(mut reg, mut core, req, res, 1048576u64)
+        assert sang.core.resources.resource_state(reg, id2) == sang.render.RES_PENDING
+        assert core.ram_used == p1
+        assert sang.render.gpu_model_count() == 1u64
+        sang.core.resources.residency_set_zone(mut core, 0u64)
+        assert sang.core.resources.resource_release(mut reg, id1)
+        assert sang.core.resources.resource_release(mut reg, id2)
+        let _ = sang.core.resources.resource_poll_resident(mut reg, mut core, req, res, 1048576u64)
+        assert core.ram_used == 0u64
+        assert core.vram_used == 0u64
+        let after = sang.render.gpu_live_counts()
+        assert after.models == base.models
+        assert after.textures == base.textures
+        assert after.arrays == base.arrays
+        assert after.objects == base.objects
+        assert sang.core.render_api.GpuHost.live_bytes() == base_bytes
+        drain_req(req)
+        std.sync.Channel.release(move req)
+        std.sync.Channel.release(move res)
+    }
+}
