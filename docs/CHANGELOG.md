@@ -6,6 +6,7 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Changed
+- `sang.anim.graph`: retargeting a transition in the middle of a fade no longer jumps — the interrupted fade is frozen as a pre-blend (`AnimGraph.pre_to`, `pre_weight`, `has_pre`) and the new fade starts from that frozen pose through the new `glb_rigged_scene_pose_blend3_clips` (three-clip TRS blend in `sang.assets.gltf`). Pose continuity proven by measurement (max joint displacement 0.369 -> 0.000 before/after the fix). Zero-duration clip nodes now sanitize their time to 0. Only one pre-blend level is supported: a second retarget keeps the same frozen source (documented limit). The state fingerprint folds the three new fields one by one. Refs #3 point 15.
 - `sang_physics`: convex, sphere and capsule vs triangle-mesh contacts now
   collect candidate triangles through a static per-mesh BVH built once in
   `ShapeStore.add_mesh` (`TriMeshShape.bvh`, `BvhTree.query_fixed`, zero-heap

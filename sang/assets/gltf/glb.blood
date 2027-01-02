@@ -2747,6 +2747,96 @@ pub fn glb_rigged_scene_pose_blend_clips(scene: GlbRiggedScene, clip_a: u64, tim
     GlbPose { node_world: world, joint_palette: palette }
 }
 
+
+/// Animated pose interpolated between three clips: A and B are first blended
+/// at `blend_ab`, then the result is blended with C at `blend_c`. Used when
+/// a transition interrupts another (runtime animation graph): the interrupted
+/// fade is frozen as (A, B, blend_ab) and the new fade blends from that frozen
+/// pose toward C. Each TRS node is blended (linear translation/scale, slerp
+/// rotation shortest path) then the hierarchy and palette are rebuilt.
+/// Both weights are clamped to [0,1]; non-finite weights give 0.
+pub fn glb_rigged_scene_pose_blend3_clips(scene: GlbRiggedScene, clip_a: u64, time_a: f32, clip_b: u64, time_b: f32, blend_ab: f32, clip_c: u64, time_c: f32, blend_c: f32) -> GlbPose fails { GlbError } {
+    if clip_a >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_a, count: scene.animations.len() } }
+    if clip_b >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_b, count: scene.animations.len() } }
+    if clip_c >= scene.animations.len() { fail .AnimationIndexOutOfRange { index: clip_c, count: scene.animations.len() } }
+    if !std.f32.is_finite(time_a) || !std.f32.is_finite(time_b) || !std.f32.is_finite(time_c) { fail .NonFiniteTime }
+    let fab = if std.f32.is_finite(blend_ab) { std.f32.clamp(blend_ab, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let fc = if std.f32.is_finite(blend_c) { std.f32.clamp(blend_c, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let anim_a = scene.animations[clip_a]
+    let anim_b = scene.animations[clip_b]
+    let anim_c = scene.animations[clip_c]
+    let n = scene.nodes.len()
+    let locals: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let nd = scene.nodes[i]
+        if !nd.has_trs {
+            for ch in anim_a.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            for ch in anim_b.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            for ch in anim_c.channels { if ch.node == i { fail .MatrixNodeAnimated { node: i } } }
+            locals.push(nd.local)
+            continue
+        }
+        let tr_a = nd.translation
+        let rot_a = nd.rotation
+        let sc_a = nd.scale
+        let over_a = false
+        for ch in anim_a.channels {
+            if ch.node != i { continue }
+            over_a = true
+            match ch.path {
+                .Translation => { tr_a = sample_vec3(ch, time_a) },
+                .Rotation => { rot_a = sample_quat(ch, time_a) },
+                .Scale => { sc_a = sample_vec3(ch, time_a) },
+            }
+        }
+        let tr_b = nd.translation
+        let rot_b = nd.rotation
+        let sc_b = nd.scale
+        let over_b = false
+        for ch in anim_b.channels {
+            if ch.node != i { continue }
+            over_b = true
+            match ch.path {
+                .Translation => { tr_b = sample_vec3(ch, time_b) },
+                .Rotation => { rot_b = sample_quat(ch, time_b) },
+                .Scale => { sc_b = sample_vec3(ch, time_b) },
+            }
+        }
+        let tr_c = nd.translation
+        let rot_c = nd.rotation
+        let sc_c = nd.scale
+        let over_c = false
+        for ch in anim_c.channels {
+            if ch.node != i { continue }
+            over_c = true
+            match ch.path {
+                .Translation => { tr_c = sample_vec3(ch, time_c) },
+                .Rotation => { rot_c = sample_quat(ch, time_c) },
+                .Scale => { sc_c = sample_vec3(ch, time_c) },
+            }
+        }
+        if !over_a && !over_b && !over_c {
+            locals.push(nd.local)
+        } else {
+            let tr_ab = tr_a.lerp(tr_b, fab)
+            let sc_ab = sc_a.lerp(sc_b, fab)
+            let rot_ab = math.Quat.slerp(rot_a, rot_b, fab)
+            let tr = tr_ab.lerp(tr_c, fc)
+            let sc = sc_ab.lerp(sc_c, fc)
+            let rot = math.Quat.slerp(rot_ab, rot_c, fc)
+            locals.push(math.Mat4.from_scale_rotation_translation(sc, rot, tr))
+        }
+    }
+    let world = compute_world_from(scene.nodes, scene.scene_roots, locals)?
+    let palette: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(scene.skin_joints.len())
+    for j in 0..scene.skin_joints.len() {
+        let node = scene.skin_joints[j]
+        if node >= world.len() { fail .IndexOutOfRange { index: node, len: world.len() } }
+        palette.push(world[node].mul(scene.skin_ibms[j]))
+    }
+    GlbPose { node_world: world, joint_palette: palette }
+}
+
 /// Sampled locals of a clip: rest TRS of each node, overridden
 /// by the clip channels at `t`. Shared by retargeting and layers.
 priv fn rigged_scene_clip_locals(scene: GlbRiggedScene, anim: GlbAnimation, t: f32) -> Vec<math.Mat4> fails { GlbError } {

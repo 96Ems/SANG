@@ -276,6 +276,7 @@ module documents in this directory.
 - glb_rigged_scene_bind_pose (fn)
 - glb_rigged_scene_pose_clip_at (fn)
 - glb_rigged_scene_pose_blend_clips (fn)
+- glb_rigged_scene_pose_blend3_clips (fn)
 - glb_rigged_scene_pose_retarget (fn)
 - glb_rigged_scene_pose_upper_body (fn)
 - glb_rigged_scene_pose_mask (fn)
