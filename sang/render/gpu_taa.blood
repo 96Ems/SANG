@@ -169,7 +169,7 @@ priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, merged: bool, models: bool, in
     gpu_put_taa_words(w)
     let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
     let layout = gpu_bind_layout([read, read, read, sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX], code)?
-    let uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 80u64, code)?
+    let uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 144u64, code)?
     let pal = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, GPU_MAX_PALETTE * std.mem.size_of<math.Mat4>(), code)?
     let cap = grown(std.num.max(capacity, 64u64), std.num.max(instances, 1u64))
     let models_buf = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, cap * std.mem.size_of<math.Mat4>(), code)?
@@ -199,7 +199,9 @@ priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, merged: bool, models: bool, in
     gpu_put_taa_words(w)
 }
 
-/// The previous frame rasterization VP, identity when none was stored.
+/// The previous frame UNJITTERED view-projection, identity when none was
+/// stored. The motion vectors project through it so a fixed camera and object
+/// produce an exactly zero vector.
 priv fn gpu_taa_prev_vp() -> math.Mat4 needs { sang.core.render_api.GpuHost } {
     let cols: Vec<math.Vec4> = Vec.filled(4u64, math.Vec4.ZERO)
     let n = sang.core.render_api.GpuHost.read_vec4(GPU_A_TAA_PREV_VP, 16, 0u64, mut cols.slice_mut(0u64, 4u64))
@@ -217,8 +219,9 @@ fn GpuGraph.motion_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
     for b in batches { instances += b.plain + b.opened }
     g.need_taa_motion(merged, batches.len() != 0u64, instances)?
     let w = gpu_taa_words()
-    let floats: Vec<f32> = Vec.with_capacity(20u64)
+    let floats: Vec<f32> = Vec.with_capacity(36u64)
     gpu_push_mat4(mut floats, gpu_taa_prev_vp())
+    gpu_push_mat4(mut floats, g.scene.frame.view_proj)
     floats.push(w[TAA_W_VALID].to_f32())
     floats.push(w[TAA_W_PREV_COUNT].to_f32())
     floats.push(0.0f32)
@@ -305,10 +308,13 @@ priv fn gpu_taa_copy_u32(from: u32, to: u32) needs { sang.core.render_api.GpuHos
 /// is returned unchanged and the image counter does not move, so frames stay
 /// byte-identical. While on, each rendered image advances the counter and
 /// the sub-pixel jitter of that image (taa_jittered_vp) is applied to a COPY
-/// of the view-projection, stored in GPU_A_TAA_CURR_VP for the end-of-frame
-/// update; the copy is returned for the upload. The scene camera itself is
-/// never modified: culling, the SSR grid anchor, shadow/AO snapping, mouse
-/// picking and the UI projection keep the unjittered matrix.
+/// of the view-projection, returned for the upload as the rasterization VP.
+/// The UNJITTERED view-projection is stored in GPU_A_TAA_CURR_VP for the
+/// end-of-frame update: the motion vectors and the history live on the
+/// unjittered grid, so a fixed camera and object produce an exactly zero
+/// vector. The scene camera itself is never modified: culling, the SSR grid
+/// anchor, shadow/AO snapping, mouse picking and the UI projection keep the
+/// unjittered matrix.
 fn gpu_taa_frame_uniform(frame: sang.core.render_api.GpuFrame, width: u32, height: u32) -> sang.core.render_api.GpuFrame needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
     if w[TAA_W_ENABLED] == 0u32 { return frame }
@@ -316,7 +322,7 @@ fn gpu_taa_frame_uniform(frame: sang.core.render_api.GpuFrame, width: u32, heigh
     w[TAA_W_IMAGE] = image.to_u32()
     gpu_put_taa_words(w)
     let jittered = taa_jittered_vp(frame.view_proj, image, TAA_JITTER_COUNT, width, height)
-    let cols: Vec<math.Vec4> = [jittered.x_axis, jittered.y_axis, jittered.z_axis, jittered.w_axis]
+    let cols: Vec<math.Vec4> = [frame.view_proj.x_axis, frame.view_proj.y_axis, frame.view_proj.z_axis, frame.view_proj.w_axis]
     let _ = sang.core.render_api.GpuHost.set_vec4(GPU_A_TAA_CURR_VP, 16, cols.view_of())
     sang.core.render_api.GpuFrame {
         view_proj: jittered,
@@ -328,7 +334,8 @@ fn gpu_taa_frame_uniform(frame: sang.core.render_api.GpuFrame, width: u32, heigh
 }
 
 /// End of a rendered frame: the current data becomes the previous data, the
-/// jittered rasterization VP is remembered and the history becomes valid.
+/// UNJITTERED view-projection is remembered (the motion vectors and the
+/// history live on the unjittered grid) and the history becomes valid.
 /// No-op while the option is off.
 fn gpu_taa_end_frame() needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
