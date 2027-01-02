@@ -1,0 +1,152 @@
+namespace sang.render
+
+// Tests of the quality variants of the loader (roadmap point 14, issue #3):
+// ResourceRequest.base_level skips the first mip levels of every texture of
+// the model, so the staged chain is smaller and gpu_texture_register_staged
+// accepts it unchanged. Level 0 is the default and stays bit-identical.
+// Pure: resource_load_one needs only std.sys.Fs.
+
+/// Byte-wise equality of two byte views.
+priv fn res_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Loads goblin.glb at the given base level.
+priv fn res_load_level(level: u64) -> ResourceResult needs { std.sys.Fs } {
+    resource_load_one(ResourceRequest { id: 1u64, kind: RES_REQ_MODEL, path: "assets/models/goblin.glb", generation: 0u64, base_level: level })
+}
+
+/// Total chain bytes of the textures of a result.
+priv fn res_chain_total(r: ResourceResult) -> u64 {
+    let total = 0u64
+    let t = 0u64
+    while t < r.textures.len() {
+        total += r.textures[t].chain.len()
+        t += 1u64
+    }
+    total
+}
+
+test "loader: base level 0 is the default and stays bit-identical" {
+    provide { std.sys.SystemFs } {
+        let def = res_load_level(0u64)
+        assert def.err == RES_ERR_NONE
+        assert def.textures.len() > 0u64
+        // A request that omits the field defaults to level 0.
+        let omitted = resource_load_one(ResourceRequest { id: 2u64, kind: RES_REQ_MODEL, path: "assets/models/goblin.glb", generation: 0u64 })
+        assert omitted.err == RES_ERR_NONE
+        assert omitted.textures.len() == def.textures.len()
+        let t = 0u64
+        while t < def.textures.len() {
+            assert res_bytes_eq(def.textures[t].chain.view_of(), omitted.textures[t].chain.view_of())
+            t += 1u64
+        }
+    }
+}
+
+test "loader: base level n skips the first n mip levels of every texture" {
+    provide { std.sys.SystemFs } {
+        let full = res_load_level(0u64)
+        assert full.err == RES_ERR_NONE
+        let n = full.textures.len()
+        assert n > 0u64
+        let w0: Vec<u64> = []
+        let h0: Vec<u64> = []
+        let l0: Vec<u64> = []
+        let c0: Vec<u64> = []
+        let t = 0u64
+        while t < n {
+            w0.push(full.textures[t].width)
+            h0.push(full.textures[t].height)
+            l0.push(full.textures[t].levels)
+            c0.push(full.textures[t].chain.len())
+            t += 1u64
+        }
+        let level = 1u64
+        while level < 3u64 {
+            let reduced = res_load_level(level)
+            assert reduced.err == RES_ERR_NONE
+            assert reduced.textures.len() == n
+            let t2 = 0u64
+            while t2 < n {
+                // Same requested level for every texture of the model,
+                // bounded by its own chain length.
+                let want = if level < l0[t2] { level } else { l0[t2] - 1u64 }
+                assert reduced.textures[t2].levels == l0[t2] - want
+                // Dimensions of mip level want (floor, min 1 per axis).
+                let ew = w0[t2]
+                let eh = h0[t2]
+                let s = 0u64
+                while s < want {
+                    let next = sang.assets.textures.gpu_tex_mip_next_dims(ew, eh)
+                    ew = next.0
+                    eh = next.1
+                    s += 1u64
+                }
+                assert reduced.textures[t2].width == ew
+                assert reduced.textures[t2].height == eh
+                // The chain is the exact tail of the level-0 chain: skipping
+                // levels drops bytes, it never re-encodes them.
+                let skip = tex_level_offset(w0[t2], h0[t2], want)
+                assert reduced.textures[t2].chain.len() == c0[t2] - skip
+                assert reduced.textures[t2].chain.len() == tex_level_offset(ew, eh, reduced.textures[t2].levels)
+                let full_chain = full.textures[t2].chain.view_of()
+                assert res_bytes_eq(reduced.textures[t2].chain.view_of(), full_chain[skip..full_chain.len()])
+                t2 += 1u64
+            }
+            level += 1u64
+        }
+    }
+}
+
+test "loader: an over-large base level is bounded to the last mip level" {
+    provide { std.sys.SystemFs } {
+        let full = res_load_level(0u64)
+        assert full.err == RES_ERR_NONE
+        let reduced = res_load_level(99u64)
+        assert reduced.err == RES_ERR_NONE
+        assert reduced.textures.len() == full.textures.len()
+        let t = 0u64
+        while t < full.textures.len() {
+            // The last mip level is always 1x1, one level of 4 bytes.
+            assert reduced.textures[t].levels == 1u64
+            assert reduced.textures[t].width == 1u64
+            assert reduced.textures[t].height == 1u64
+            assert reduced.textures[t].chain.len() == 4u64
+            t += 1u64
+        }
+    }
+}
+
+test "loader: measured texture chain bytes at base level 0 on goblin.glb" {
+    provide { std.sys.SystemFs } {
+        let r = res_load_level(0u64)
+        assert r.err == RES_ERR_NONE
+        // Calibrated on assets/models/goblin.glb (deterministic decode).
+        assert res_chain_total(r) == 5460u64
+    }
+}
+
+test "loader: measured texture chain bytes at base level 1 on goblin.glb" {
+    provide { std.sys.SystemFs } {
+        let r = res_load_level(1u64)
+        assert r.err == RES_ERR_NONE
+        // Calibrated on assets/models/goblin.glb (deterministic decode).
+        assert res_chain_total(r) == 1364u64
+    }
+}
+
+test "loader: measured texture chain bytes at base level 2 on goblin.glb" {
+    provide { std.sys.SystemFs } {
+        let r = res_load_level(2u64)
+        assert r.err == RES_ERR_NONE
+        // Calibrated on assets/models/goblin.glb (deterministic decode).
+        assert res_chain_total(r) == 340u64
+    }
+}

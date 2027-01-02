@@ -27,7 +27,7 @@ dependencies, capabilities and test counts.
 | `sang.proofs` | [game-proofs.md](game-proofs.md) | Per-step fingerprints, replay logs, crash replays with minimization, prefix exploration, traversal bot |
 | `sang.game` | [game.md](game.md) | Persistent ids never reissued, bounded ordered event queue with signaled overflow, zone triggers (enter/exit/once/tick delay), ordered objectives with data rules, entity prefabs with variants; component fingerprints fold into replay_run |
 | `sang.assets.gltf` | [glb-dress.md](glb-dress.md) | Bone-name dressing of rigged characters: skinned pieces, rigid attachments, node hiding, material tuning |
-| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow and normal antialiasing |
+| `sang.render` (bloom, surfaces, environment, post, FX), `sang.env.particles` | [gpu-effects.md](gpu-effects.md) | HDR bloom, environment lighting and reflections, world-space surface materials, post-processing, transparent FX and cutout, aura emitters and generic particle systems, per-material glow, normal antialiasing, flipbook sprites, BC3 delivery and R/G preparation |
 | `sang.render` | [gpu-forward.md](gpu-forward.md) | Forward 3D pass, depth buffer, clipping and mesh submission |
 | `sang.render` | [gpu-hdr.md](gpu-hdr.md) | HDR deferred pipeline, G-buffer, PBR lighting, tonemapping and the windowed HDR loop |
 | `sang.render` | [gpu-shadows.md](gpu-shadows.md) | Directional shadow map, PCF, PCSS soft shadows and GPU timestamp queries |
@@ -46,6 +46,8 @@ dependencies, capabilities and test counts.
 | all packages | [reference.md](reference.md) | Complete public item list generated from source (one line per public function, type and constant) |
 | `sang.core.resources`, `sang.render` (synchronous loader) | [../resources.md](../resources.md) | Asynchronous model/texture loading with one kept worker, chunked send budget, states, errors, statistics and synchronous mode |
 | `sang.core.resources` | [reload.md](reload.md) | Development-time hot reload of watched models and textures on the resource registry |
+| `sang.core.resources` (residency) | [residency.md](residency.md) | Pure deterministic residency core: zone priorities, RAM/VRAM budgets, preload of the next zone, pinned items, definitive and temporary typed refusals with wait_ticks, hysteresis with a settled-player rule, GreedyDual-Size eviction |
+| `sang.core.resources` (fingerprint) | [fingerprint.md](fingerprint.md) | Shared BLAKE3 content fingerprints of files (full digest, u64 hot-reload form, 64-char hex), streamed in 64 KiB chunks; used by hot reload and the sang assets manifest/import cache |
 | `sang.core.render_api`, `sang.platform.gpu`, `sang.platform.window` | [render-api.md](render-api.md) | Pure GPU contracts (GpuHost, descriptors, commands, layout structs, constants), wgpu-native RHI host and window pre-pass hook |
 | `sang.render` | [render.md](render.md) | Renderer modules, WGSL shaders, synchronous model loader, triangle batcher, public test/adapter helpers and test ownership |
 | `sang.core.serialize`, `sang.core.io` | [saves.md](saves.md) | Versioned save envelope codec, atomic file I/O, backup copy, corruption detection, explicit migration and save folders |

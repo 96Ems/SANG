@@ -1,0 +1,1361 @@
+namespace sang.host_tests
+
+// ============================================================================
+// Tests for sang::gpu_fx_flipbook — input validation, frame pair selection,
+// posterization, palette lookup, erosion (CPU mirrors of the WGSL), budget
+// enforcement, default state unchanged, cell extraction correctness.
+// ============================================================================
+
+fn fxfb_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+fn fxfb_sprite() -> sang.render.FxFlipbookSprite {
+    sang.render.FxFlipbookSprite {
+        position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        half_size: math.Vec2.new(0.5f32, 0.7f32),
+        rotation: 0.25f32,
+        mirror: 0u32,
+        slot: 0u32,
+        time: 0.5f32,
+        palette_slot: 0u32,
+        hdr_intensity: 2.0f32,
+        opacity: 0.9f32,
+        depth_offset: 0.01f32,
+        seed: 0.7f32,
+        posterize_steps: 0.0f32,
+        posterize_softness: 0.0f32,
+        exclude_light: sang.render.FX_FLIP_NO_EXCLUDE,
+        thickness: 0.0f32,
+    }
+}
+
+/// Builds a tiny 4x4 sheet with 2x2 cells (cell=2), 4 frames, distinct values.
+fn fxfb_tiny_sheet() -> Vec<u8> {
+    // 4x4 RGBA. Cell (0,0)=frame0: all R=10. Cell (1,0)=frame1: all R=20.
+    // Cell (0,1)=frame2: all R=30. Cell (1,1)=frame3: all R=40.
+    let v: Vec<u8> = Vec.with_capacity<u8>(4u64 * 4u64 * 4u64)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let cell_x = x / 2u64
+            let cell_y = y / 2u64
+            let frame = cell_y * 2u64 + cell_x
+            let val = ((frame + 1u64) * 10u64).to_u8()
+            v.push(val); v.push(0u8); v.push(0u8); v.push(255u8)
+        }
+    }
+    v
+}
+
+test "gpu_fx_flipbook: default state and set_flipbook validation" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        // Default: no slot configured.
+        let i0 = sang.render.gpu_fx_flipbook_info(0u64)
+        assert !i0.configured
+        assert i0.frames == 0u64
+        // Invalid slot.
+        assert !sang.render.gpu_fx_set_flipbook(16u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // Size 0.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 0u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // Size too big.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 4096u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // cols != rows.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 4u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // size % cols != 0.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 5u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // frames == 0.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 0u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // frames == 1 refused (would create 2D view instead of 2DArray).
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 1u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // frames > cols*rows.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 5u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 2u64
+        // Wrong rgba length.
+        sang.render.gpu_reset()
+        let bad: Vec<u8> = Vec.filled(10u64, 0u8)
+        assert !sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, bad)
+        assert sang.render.gpu_last_error() == 2u64
+        // Valid tiny sheet.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_last_error() == 0u64
+        let i1 = sang.render.gpu_fx_flipbook_info(0u64)
+        assert i1.configured
+        assert i1.size == 4u64
+        assert i1.cols == 2u64 && i1.rows == 2u64
+        assert i1.frames == 4u64
+        assert i1.cell_size == 2u64
+        // Bytes now cover the full mip chain: 64 (level 0) + 16 (level 1) = 80.
+        assert i1.bytes == 80u64
+        assert i1.bytes == sang.render.fx_flip_chain_bytes(4u64, 2u64)
+    }
+}
+
+test "gpu_fx_flipbook: cell extraction is correct" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        // Read back the extracted data array (GPU_A_FX_FLIP_DATA_0 = 44).
+        let expected_len = 4u64 * 2u64 * 2u64 * 4u64
+        let got: Vec<u8> = Vec.filled(expected_len, 0u8)
+        let n = sang.core.render_api.GpuHost.read_u8(53u32, 1u64, 0u64, mut got)
+        assert n == expected_len
+        // Frame 0 (cell 0,0): all R=10, A=255.
+        for i in 0..4u64 {
+            assert got[i * 4u64] == 10u8
+            assert got[i * 4u64 + 3u64] == 255u8
+        }
+        // Frame 1 (cell 1,0): all R=20.
+        for i in 4..8u64 {
+            assert got[i * 4u64] == 20u8
+        }
+        // Frame 2 (cell 0,1): all R=30.
+        for i in 8..12u64 {
+            assert got[i * 4u64] == 30u8
+        }
+        // Frame 3 (cell 1,1): all R=40.
+        for i in 12..16u64 {
+            assert got[i * 4u64] == 40u8
+        }
+    }
+}
+
+test "gpu_fx_flipbook: frame pair selection mirrors WGSL" {
+    // 25 frames (5x5).
+    let (a0, b0, t0) = sang.render.fx_flip_frame_pair(0.0f32, 25u64)
+    assert a0 == 0u64 && b0 == 1u64 && fxfb_near(t0, 0.0f32, 0.0001f32)
+    let (a1, b1, t1) = sang.render.fx_flip_frame_pair(0.5f32, 25u64)
+    assert a1 == 12u64 && b1 == 13u64 && fxfb_near(t1, 0.0f32, 0.0001f32)
+    let (a2, b2, t2) = sang.render.fx_flip_frame_pair(1.0f32, 25u64)
+    assert a2 == 24u64 && b2 == 24u64 && fxfb_near(t2, 0.0f32, 0.0001f32)
+    let (a3, b3, t3) = sang.render.fx_flip_frame_pair(0.02f32, 25u64)
+    assert a3 == 0u64 && b3 == 1u64 && fxfb_near(t3, 0.48f32, 0.01f32)
+    // Single frame: always (0,0,0).
+    let (a4, b4, t4) = sang.render.fx_flip_frame_pair(0.7f32, 1u64)
+    assert a4 == 0u64 && b4 == 0u64 && fxfb_near(t4, 0.0f32, 0.0001f32)
+    // Zero frames: safe default.
+    let (a5, b5, t5) = sang.render.fx_flip_frame_pair(0.5f32, 0u64)
+    assert a5 == 0u64 && b5 == 0u64 && fxfb_near(t5, 0.0f32, 0.0001f32)
+    // Out-of-range time clamps.
+    let (a6, b6, _) = sang.render.fx_flip_frame_pair(2.0f32, 25u64)
+    assert a6 == 24u64 && b6 == 24u64
+    let (a7, b7, _) = sang.render.fx_flip_frame_pair(-1.0f32, 25u64)
+    assert a7 == 0u64 && b7 == 1u64
+}
+
+test "gpu_fx_flipbook: posterize mirrors WGSL" {
+    // steps=0 -> smooth identity.
+    assert fxfb_near(sang.render.fx_flip_posterize(0.37f32, 0.0f32, 0.0f32), 0.37f32, 0.0001f32)
+    assert fxfb_near(sang.render.fx_flip_posterize(0.37f32, 1.0f32, 0.5f32), 0.37f32, 0.0001f32)
+    // steps=4, softness=0 -> hard bands: 0.37*4=1.48 -> floor=1 -> 1/4=0.25.
+    assert fxfb_near(sang.render.fx_flip_posterize(0.37f32, 4.0f32, 0.0f32), 0.25f32, 0.0001f32)
+    assert fxfb_near(sang.render.fx_flip_posterize(0.0f32, 4.0f32, 0.0f32), 0.0f32, 0.0001f32)
+    assert fxfb_near(sang.render.fx_flip_posterize(0.99f32, 4.0f32, 0.0f32), 0.75f32, 0.0001f32)
+    assert fxfb_near(sang.render.fx_flip_posterize(1.0f32, 4.0f32, 0.0f32), 1.0f32, 0.0001f32)
+    // steps=4, softness=1 -> fully smooth (identity).
+    assert fxfb_near(sang.render.fx_flip_posterize(0.37f32, 4.0f32, 1.0f32), 0.37f32, 0.01f32)
+}
+
+test "gpu_fx_flipbook: palette color mirrors WGSL" {
+    // Fire palette: dark smoke, light smoke, ember, flame, core.
+    let pal: [math.Vec3; 5] = [
+        math.Vec3.new(0.05f32, 0.05f32, 0.08f32),
+        math.Vec3.new(0.4f32, 0.4f32, 0.45f32),
+        math.Vec3.new(0.8f32, 0.1f32, 0.02f32),
+        math.Vec3.new(1.0f32, 0.5f32, 0.05f32),
+        math.Vec3.new(1.0f32, 0.95f32, 0.8f32),
+    ]
+    let curve = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.0f32)
+    // Pure heat=1, density=0 -> core color, emissive=1.
+    let (rgb0, em0) = sang.render.fx_flip_palette_color(pal, curve, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert fxfb_near(rgb0.x, 1.0f32, 0.01f32)
+    assert fxfb_near(em0, 1.0f32, 0.01f32)
+    // Pure smoke: heat=0, density=1, smoke_light=0 -> dark smoke, emissive=0.
+    let (rgb1, em1) = sang.render.fx_flip_palette_color(pal, curve, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert fxfb_near(rgb1.x, 0.05f32, 0.01f32)
+    assert fxfb_near(em1, 0.0f32, 0.01f32)
+    // Light smoke: heat=0, density=1, smoke_light=1 -> light smoke (G relief).
+    let (rgb2, _) = sang.render.fx_flip_palette_color(pal, curve, 1.0f32, 0.0f32, 1.0f32, 1.0f32)
+    assert fxfb_near(rgb2.x, 0.4f32, 0.01f32)
+    // core_start=0.9: heat=0.8 stays flame (no core yet), heat=1 reaches core.
+    let curve_hi = math.Vec4.new(1.0f32, 0.9f32, 0.0f32, 0.0f32)
+    let (rgb5, _) = sang.render.fx_flip_palette_color(pal, curve_hi, 1.0f32, 0.8f32, 0.0f32, 0.0f32)
+    assert fxfb_near(rgb5.x, 1.0f32, 0.01f32)
+    assert fxfb_near(rgb5.y, 0.5f32, 0.01f32)
+    let (rgb6, _) = sang.render.fx_flip_palette_color(pal, curve_hi, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert fxfb_near(rgb6.y, 0.95f32, 0.01f32)
+    // gamma=2.2: mid heat 0.5 -> hc=0.217, mostly smoke, low emissive.
+    let curve_g = math.Vec4.new(2.2f32, 0.75f32, 0.0f32, 0.0f32)
+    let (rgb7, em7) = sang.render.fx_flip_palette_color(pal, curve_g, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert em7 < 0.1f32
+    assert rgb7.x < 0.4f32
+    // Zero density and zero heat -> black.
+    let (rgb4, em4) = sang.render.fx_flip_palette_color(pal, curve, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert fxfb_near(rgb4.x, 0.0f32, 0.001f32)
+    assert fxfb_near(em4, 0.0f32, 0.001f32)
+}
+
+test "gpu_fx_flipbook: palette defaults are bit-identical" {
+    let pal: [math.Vec3; 5] = [
+        math.Vec3.new(0.05f32, 0.05f32, 0.08f32),
+        math.Vec3.new(0.4f32, 0.4f32, 0.45f32),
+        math.Vec3.new(0.8f32, 0.1f32, 0.02f32),
+        math.Vec3.new(1.0f32, 0.5f32, 0.05f32),
+        math.Vec3.new(0.8f32, 0.4f32, 0.2f32),
+    ]
+    let sentinel = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.0f32)
+    let explicit_legacy = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.6f32)
+    for h in [0.0f32, 0.2f32, 0.5f32, 0.6f32, 0.7f32, 0.75f32, 0.9f32, 1.0f32] {
+        for g in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+            for d in [0.0f32, 0.5f32, 1.0f32] {
+                let (a, ea) = sang.render.fx_flip_palette_color(pal, sentinel, 1.0f32, h, g, d)
+                let (b, eb) = sang.render.fx_flip_palette_color(pal, explicit_legacy, 1.0f32, h, g, d)
+                assert a.x == b.x && a.y == b.y && a.z == b.z && ea == eb
+            }
+        }
+    }
+}
+
+test "gpu_fx_flipbook: palette relief modulates fire and clamps" {
+    let pal: [math.Vec3; 5] = [
+        math.Vec3.new(0.05f32, 0.05f32, 0.08f32),
+        math.Vec3.new(0.4f32, 0.4f32, 0.45f32),
+        math.Vec3.new(0.8f32, 0.1f32, 0.02f32),
+        math.Vec3.new(1.0f32, 0.5f32, 0.05f32),
+        math.Vec3.new(0.8f32, 0.4f32, 0.2f32),
+    ]
+    let neutral = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.0f32)
+    let relief = math.Vec4.new(1.0f32, 0.75f32, 0.45f32, 0.0f32)
+    let (base, _) = sang.render.fx_flip_palette_color(pal, neutral, 1.0f32, 1.0f32, 0.5f32, 0.0f32)
+    let (same, _) = sang.render.fx_flip_palette_color(pal, relief, 1.0f32, 1.0f32, 0.5f32, 0.0f32)
+    assert same.x == base.x && same.y == base.y && same.z == base.z
+    let (hi, em_hi) = sang.render.fx_flip_palette_color(pal, relief, 1.0f32, 1.0f32, 0.75f32, 0.0f32)
+    assert fxfb_near(hi.x, 0.98f32, 0.0001f32)
+    assert fxfb_near(hi.y, 0.49f32, 0.0001f32)
+    assert fxfb_near(hi.z, 0.245f32, 0.0001f32)
+    assert em_hi == 1.0f32
+    let (lo, _) = sang.render.fx_flip_palette_color(pal, relief, 1.0f32, 1.0f32, 0.25f32, 0.0f32)
+    assert fxfb_near(lo.x, 0.62f32, 0.0001f32)
+    assert fxfb_near(lo.y, 0.31f32, 0.0001f32)
+    assert fxfb_near(lo.z, 0.155f32, 0.0001f32)
+    let clamp_curve = math.Vec4.new(1.0f32, 0.75f32, 2.0f32, 0.0f32)
+    let (zero, _) = sang.render.fx_flip_palette_color(pal, clamp_curve, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert zero.x == 0.0f32 && zero.y == 0.0f32 && zero.z == 0.0f32
+}
+
+test "gpu_fx_flipbook: palette p3_at removes the plateau" {
+    let pal: [math.Vec3; 5] = [
+        math.Vec3.new(0.05f32, 0.05f32, 0.08f32),
+        math.Vec3.new(0.4f32, 0.4f32, 0.45f32),
+        math.Vec3.new(0.8f32, 0.1f32, 0.02f32),
+        math.Vec3.new(1.0f32, 0.5f32, 0.05f32),
+        math.Vec3.new(0.8f32, 0.4f32, 0.2f32),
+    ]
+    let legacy = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.0f32)
+    let moved = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.75f32)
+    let (a, _) = sang.render.fx_flip_palette_color(pal, legacy, 1.0f32, 0.7f32, 0.5f32, 0.0f32)
+    let (b, _) = sang.render.fx_flip_palette_color(pal, moved, 1.0f32, 0.7f32, 0.5f32, 0.0f32)
+    assert a.x == 1.0f32
+    assert b.x > 0.8f32 && b.x < 1.0f32
+    let (a_core, _) = sang.render.fx_flip_palette_color(pal, legacy, 1.0f32, 0.75f32, 0.5f32, 0.0f32)
+    let (b_core, _) = sang.render.fx_flip_palette_color(pal, moved, 1.0f32, 0.75f32, 0.5f32, 0.0f32)
+    assert a_core.x == b_core.x && a_core.y == b_core.y && a_core.z == b_core.z
+    let (a_late, _) = sang.render.fx_flip_palette_color(pal, legacy, 1.0f32, 0.8f32, 0.5f32, 0.0f32)
+    let (b_late, _) = sang.render.fx_flip_palette_color(pal, moved, 1.0f32, 0.8f32, 0.5f32, 0.0f32)
+    assert a_late.x == b_late.x && a_late.y == b_late.y && a_late.z == b_late.z
+}
+
+test "gpu_fx_flipbook: erosion mirrors WGSL" {
+    // No erosion before t=0.37: density unchanged.
+    assert fxfb_near(sang.render.fx_flip_erosion(0.8f32, 0.3f32, 0.7f32, 0.0f32, 0.0f32), 0.8f32, 0.0001f32)
+    assert fxfb_near(sang.render.fx_flip_erosion(0.5f32, 0.36f32, 0.3f32, 0.5f32, -0.2f32), 0.5f32, 0.0001f32)
+    // Zero density stays zero at any time.
+    assert fxfb_near(sang.render.fx_flip_erosion(0.0f32, 1.0f32, 0.7f32, 0.0f32, 0.0f32), 0.0f32, 0.0001f32)
+    // Erosion only reduces density (never increases), never negative.
+    for d in [0.2f32, 0.5f32, 0.8f32, 0.95f32] {
+        for t in [0.5f32, 0.7f32, 0.85f32, 1.0f32] {
+            let e = sang.render.fx_flip_erosion(d, t, 0.7f32, 0.3f32, 0.1f32)
+            assert e <= d + 0.0001f32
+            assert e >= 0.0f32
+        }
+    }
+    // At t=0.8 the smoke is ALMOST gone but not totally (linear ramp
+    // threshold 0.72): over a grid of dense smoke, some points are fully
+    // torn, some keep their density, and the mean remaining is a small
+    // fraction of the original — never zero, never the full density.
+    let torn8 = 0u64
+    let kept8 = 0u64
+    let sum8 = 0.0f32
+    for gy in 0..6u64 {
+        for gx in 0..6u64 {
+            let u = (gx.to_f32() + 0.5f32) / 6.0f32 * 2.0f32 - 1.0f32
+            let v = (gy.to_f32() + 0.5f32) / 6.0f32 * 2.0f32 - 1.0f32
+            let e = sang.render.fx_flip_erosion(0.8f32, 0.8f32, 0.7f32, u, v)
+            sum8 += e
+            if e <= 0.0001f32 { torn8 += 1u64 } else if e >= 0.7999f32 { kept8 += 1u64 }
+        }
+    }
+    assert torn8 > 0u64
+    assert kept8 > 0u64
+    let mean8 = sum8 / 36.0f32
+    assert mean8 > 0.01f32
+    assert mean8 < 0.4f32
+    // At t=1 the ramp threshold (1.05) passes every combined value below
+    // the band: everything is gone.
+    assert fxfb_near(sang.render.fx_flip_erosion(0.95f32, 1.0f32, 0.7f32, 0.2f32, 0.4f32), 0.0f32, 0.0001f32)
+    // At t=0.7 the linear ramp (threshold 0.55) is mid-tear on dense smoke:
+    // over a grid, some points keep their full density, some are partially
+    // cut (tearing in progress — full tearing is proven at t=0.8 above),
+    // and the mean has started to drop.
+    let kept = 0u64
+    let partial = 0u64
+    let sum7 = 0.0f32
+    for gy in 0..6u64 {
+        for gx in 0..6u64 {
+            let u = (gx.to_f32() + 0.5f32) / 6.0f32 * 2.0f32 - 1.0f32
+            let v = (gy.to_f32() + 0.5f32) / 6.0f32 * 2.0f32 - 1.0f32
+            let e = sang.render.fx_flip_erosion(0.8f32, 0.7f32, 0.7f32, u, v)
+            sum7 += e
+            if e >= 0.7999f32 { kept += 1u64 } else if e > 0.0001f32 { partial += 1u64 }
+        }
+    }
+    assert kept > 0u64
+    assert partial > 0u64
+    assert sum7 / 36.0f32 < 0.8f32
+    // Monotonicity in density and time still holds.
+    let e_a = sang.render.fx_flip_erosion(0.3f32, 0.9f32, 0.7f32, 0.2f32, 0.4f32)
+    let e_b = sang.render.fx_flip_erosion(0.6f32, 0.9f32, 0.7f32, 0.2f32, 0.4f32)
+    let e_c = sang.render.fx_flip_erosion(0.9f32, 0.9f32, 0.7f32, 0.2f32, 0.4f32)
+    assert e_a <= e_b + 0.0001f32
+    assert e_b <= e_c + 0.0001f32
+    let e_early = sang.render.fx_flip_erosion(0.5f32, 0.5f32, 0.7f32, 0.2f32, 0.4f32)
+    let e_late = sang.render.fx_flip_erosion(0.5f32, 1.0f32, 0.7f32, 0.2f32, 0.4f32)
+    assert e_late <= e_early + 0.0001f32
+}
+
+test "gpu_fx_flipbook: palette validation and submit validation" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        // Invalid palette slot.
+        let pal: [math.Vec3; 5] = [
+            math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO,
+        ]
+        assert !sang.render.gpu_fx_set_flipbook_palette(16u64, pal)
+        assert sang.render.gpu_last_error() == 2u64
+        // Valid palette.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        // Submit without configured slot -> refused.
+        sang.render.gpu_reset()
+        let sp = fxfb_sprite()
+        let batch: Vec<sang.render.FxFlipbookSprite> = [sp]
+        assert !sang.render.gpu_fx_submit_flipbooks(batch.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+        // Configure slot, then submit works.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        assert sang.render.gpu_fx_submit_flipbooks(batch.view_of(), false)
+        assert sang.render.gpu_last_error() == 0u64
+        // Invalid: time out of range.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let bad_time = sang.render.FxFlipbookSprite {
+            position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            half_size: math.Vec2.new(0.5f32, 0.7f32),
+            rotation: 0.0f32,
+            mirror: 0u32,
+            slot: 0u32,
+            time: 1.5f32,
+            palette_slot: 0u32,
+            hdr_intensity: 1.0f32,
+            opacity: 1.0f32,
+            depth_offset: 0.0f32,
+            seed: 0.0f32,
+            posterize_steps: 0.0f32,
+            posterize_softness: 0.0f32,
+            exclude_light: sang.render.FX_FLIP_NO_EXCLUDE,
+            thickness: 0.0f32,
+        }
+        let bad_batch: Vec<sang.render.FxFlipbookSprite> = [bad_time]
+        assert !sang.render.gpu_fx_submit_flipbooks(bad_batch.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+        // Invalid: opacity > 1.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let bad_op = sang.render.FxFlipbookSprite {
+            position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            half_size: math.Vec2.new(0.5f32, 0.7f32),
+            rotation: 0.0f32,
+            mirror: 0u32,
+            slot: 0u32,
+            time: 0.5f32,
+            palette_slot: 0u32,
+            hdr_intensity: 1.0f32,
+            opacity: 1.5f32,
+            depth_offset: 0.0f32,
+            seed: 0.0f32,
+            posterize_steps: 0.0f32,
+            posterize_softness: 0.0f32,
+            exclude_light: sang.render.FX_FLIP_NO_EXCLUDE,
+            thickness: 0.0f32,
+        }
+        let bad_op_batch: Vec<sang.render.FxFlipbookSprite> = [bad_op]
+        assert !sang.render.gpu_fx_submit_flipbooks(bad_op_batch.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+        // Invalid: mirror > 3.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let bad_mir = sang.render.FxFlipbookSprite {
+            position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            half_size: math.Vec2.new(0.5f32, 0.7f32),
+            rotation: 0.0f32,
+            mirror: 4u32,
+            slot: 0u32,
+            time: 0.5f32,
+            palette_slot: 0u32,
+            hdr_intensity: 1.0f32,
+            opacity: 1.0f32,
+            depth_offset: 0.0f32,
+            seed: 0.0f32,
+            posterize_steps: 0.0f32,
+            posterize_softness: 0.0f32,
+            exclude_light: sang.render.FX_FLIP_NO_EXCLUDE,
+            thickness: 0.0f32,
+        }
+        let bad_mir_batch: Vec<sang.render.FxFlipbookSprite> = [bad_mir]
+        assert !sang.render.gpu_fx_submit_flipbooks(bad_mir_batch.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+        // Empty batch refused.
+        sang.render.gpu_reset()
+        let empty: Vec<sang.render.FxFlipbookSprite> = []
+        assert !sang.render.gpu_fx_submit_flipbooks(empty.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+    }
+}
+
+test "gpu_fx_flipbook: budget enforcement (64 MiB)" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        // A 2048x2048 sheet with 8x8 cells (cell=256), 64 frames:
+        // 64 * 256 * 256 * 4 = 16 MiB, +33% mipmaps = ~21 MiB. Fits.
+        // Four such slots would be ~85 MiB -> the 4th must be refused.
+        let size = 2048u64
+        let sheet_bytes = size * size * 4u64
+        // Build a minimal sheet (all zeros, just correct length).
+        let sheet: Vec<u8> = Vec.filled(sheet_bytes, 0u8)
+        // Slot 0: fits.
+        assert sang.render.gpu_fx_set_flipbook(0u64, size, 8u64, 8u64, 64u64, sheet)
+        // Slot 1: fits (total ~42 MiB).
+        assert sang.render.gpu_fx_set_flipbook(1u64, size, 8u64, 8u64, 64u64, sheet)
+        // Slot 2: fits (total ~63 MiB).
+        assert sang.render.gpu_fx_set_flipbook(2u64, size, 8u64, 8u64, 64u64, sheet)
+        // Slot 3: would exceed 64 MiB -> refused with GPU_ERR_FX_FLIPBOOK.
+        assert !sang.render.gpu_fx_set_flipbook(3u64, size, 8u64, 8u64, 64u64, sheet)
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_FX_FLIPBOOK
+    }
+}
+
+test "gpu_fx_flipbook: six-way lighting sheets count toward the 64 MiB budget" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        // Slot 0: 2048x2048, 4x4 cells (cell=512), 16 frames.
+        // Base chain = 16*512*512*4 + /3 = 22,369,621 B; lighting B+C
+        // (single level, same grid) = 2*16*512*512*4 = 33,554,432 B.
+        // Slot total 55,924,053 B (~53.3 MiB): fits under 64 MiB.
+        let size = 2048u64
+        let sheet: Vec<u8> = Vec.filled(size * size * 4u64, 0u8)
+        assert sang.render.gpu_fx_set_flipbook(0u64, size, 4u64, 4u64, 16u64, sheet)
+        assert sang.render.gpu_fx_set_flipbook_lighting(0u64, size, 4u64, 4u64, 16u64, sheet, sheet)
+        // Slot 1 base (1024x1024, 4x4, cell=256, 16 frames): +5,592,405 B
+        // -> 61,516,458 B (~58.7 MiB): fits.
+        let small: Vec<u8> = Vec.filled(1024u64 * 1024u64 * 4u64, 0u8)
+        assert sang.render.gpu_fx_set_flipbook(1u64, 1024u64, 4u64, 4u64, 16u64, small)
+        // Slot 1 lighting (same grid) would add 2*16*256*256*4 = 8,388,608 B
+        // -> 69,905,066 B (~66.7 MiB) over the 64 MiB budget: refused.
+        assert !sang.render.gpu_fx_set_flipbook_lighting(1u64, 1024u64, 4u64, 4u64, 16u64, small, small)
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_FX_FLIPBOOK
+        // The refusal changed nothing: a smaller slot with its matching
+        // lighting grid still fits (512x512, cell=128, 16 frames:
+        // base 1,398,101 B + lighting 2,097,152 B -> 65,011,711 B total).
+        let tiny: Vec<u8> = Vec.filled(512u64 * 512u64 * 4u64, 0u8)
+        assert sang.render.gpu_fx_set_flipbook(2u64, 512u64, 4u64, 4u64, 16u64, tiny)
+        assert sang.render.gpu_fx_set_flipbook_lighting(2u64, 512u64, 4u64, 4u64, 16u64, tiny, tiny)
+        // A big base sheet that would exceed the budget is still refused.
+        assert !sang.render.gpu_fx_set_flipbook(3u64, size, 4u64, 4u64, 16u64, sheet)
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_FX_FLIPBOOK
+    }
+}
+
+test "gpu_fx_flipbook: clear on begin_frame" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let pal: [math.Vec3; 5] = [
+            math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO,
+        ]
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        let sp = fxfb_sprite()
+        let batch: Vec<sang.render.FxFlipbookSprite> = [sp]
+        assert sang.render.gpu_fx_submit_flipbooks(batch.view_of(), false)
+        assert sang.render.gpu_fx_submit_flipbooks(batch.view_of(), true)
+        // begin_frame clears staged sprites but keeps slot configuration.
+        sang.render.gpu_begin_frame()
+        assert sang.core.render_api.GpuHost.array_count(57u32) == 0u64
+        assert sang.core.render_api.GpuHost.array_count(58u32) == 0u64
+        let info = sang.render.gpu_fx_flipbook_info(0u64)
+        assert info.configured
+        assert info.frames == 4u64
+    }
+}
+test "gpu_fx_flipbook: six-way light coefficients CPU" {
+    // Directional light from the right (+X).
+    let dir_light = sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.ZERO,
+        dir_cone: math.Vec4.new(-1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        color_intensity: math.Vec4.new(1.0f32, 0.5f32, 0.25f32, 2.0f32),
+        params: math.Vec4.new(1.0f32, 0.0f32, 1.0f32, 0.0f32),
+    }
+    // 6 axis directions in sprite local space.
+    let dirs: [math.Vec3; 6] = [
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),   // right
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),  // left
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),   // up
+        math.Vec3.new(0.0f32, -1.0f32, 0.0f32),  // down
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),   // front
+        math.Vec3.new(0.0f32, 0.0f32, -1.0f32),  // back
+    ]
+    let lights: [sang.core.render_api.GpuLight; 1] = [dir_light]
+    let coeffs = sang.render.fx_flip_light_coeffs(math.Vec3.ZERO, dirs, lights, sang.render.FX_FLIP_NO_EXCLUDE)
+    // Right direction (index 0) faces the light: N·L = 1, full contribution.
+    assert fxfb_near(coeffs[0], 2.0f32, 0.001f32)   // R = 1.0 * 2.0
+    assert fxfb_near(coeffs[1], 1.0f32, 0.001f32)   // G = 0.5 * 2.0
+    assert fxfb_near(coeffs[2], 0.5f32, 0.001f32)   // B = 0.25 * 2.0
+    // Left direction (index 1) faces away: N·L = 0, no contribution.
+    assert fxfb_near(coeffs[3], 0.0f32, 0.001f32)
+    assert fxfb_near(coeffs[4], 0.0f32, 0.001f32)
+    assert fxfb_near(coeffs[5], 0.0f32, 0.001f32)
+    // Up/down/front/back are perpendicular: N·L = 0.
+    for d in 2..6u64 {
+        assert fxfb_near(coeffs[d * 3u64], 0.0f32, 0.001f32)
+    }
+    // Exclusion: excluding light 0 gives zero everywhere.
+    let coeffs_ex = sang.render.fx_flip_light_coeffs(math.Vec3.ZERO, dirs, lights, 0u32)
+    for i in 0..18u64 {
+        assert fxfb_near(coeffs_ex[i], 0.0f32, 0.001f32)
+    }
+    // Disabled light (params.z = 0) gives zero.
+    let disabled = sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.ZERO,
+        dir_cone: math.Vec4.new(-1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        color_intensity: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 5.0f32),
+        params: math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+    }
+    let lights_dis: [sang.core.render_api.GpuLight; 1] = [disabled]
+    let coeffs_dis = sang.render.fx_flip_light_coeffs(math.Vec3.ZERO, dirs, lights_dis, sang.render.FX_FLIP_NO_EXCLUDE)
+    for i in 0..18u64 {
+        assert fxfb_near(coeffs_dis[i], 0.0f32, 0.001f32)
+    }
+    // Point light close to the sprite, from the right.
+    let point_light = sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.new(2.0f32, 0.0f32, 0.0f32, 10.0f32),
+        dir_cone: math.Vec4.ZERO,
+        color_intensity: math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 3.0f32),
+        params: math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+    }
+    let lights_pt: [sang.core.render_api.GpuLight; 1] = [point_light]
+    let coeffs_pt = sang.render.fx_flip_light_coeffs(math.Vec3.ZERO, dirs, lights_pt, sang.render.FX_FLIP_NO_EXCLUDE)
+    // Right direction: N·L = 1, atten = (1 - 2/10)^2 = 0.64, contrib = 0.64 * 3.0 = 1.92
+    assert fxfb_near(coeffs_pt[2], 1.92f32, 0.01f32)  // B channel
+    assert fxfb_near(coeffs_pt[0], 0.0f32, 0.001f32)  // R channel (light is blue)
+    // Left direction: N·L = -1 → clamped to 0.
+    assert fxfb_near(coeffs_pt[5], 0.0f32, 0.001f32)
+    // Point light out of range gives zero.
+    let far_light = sang.core.render_api.GpuLight {
+        pos_range: math.Vec4.new(100.0f32, 0.0f32, 0.0f32, 5.0f32),
+        dir_cone: math.Vec4.ZERO,
+        color_intensity: math.Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        params: math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+    }
+    let lights_far: [sang.core.render_api.GpuLight; 1] = [far_light]
+    let coeffs_far = sang.render.fx_flip_light_coeffs(math.Vec3.ZERO, dirs, lights_far, sang.render.FX_FLIP_NO_EXCLUDE)
+    for i in 0..18u64 {
+        assert fxfb_near(coeffs_far[i], 0.0f32, 0.001f32)
+    }
+}
+
+test "gpu_fx_flipbook: set_flipbook_lighting validation" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let sheet: Vec<u8> = Vec.filled(4u64 * 4u64 * 4u64, 128u8)
+        // Invalid slot.
+        assert !sang.render.gpu_fx_set_flipbook_lighting(16u64, 4u64, 2u64, 2u64, 4u64, sheet.view_of(), sheet.view_of())
+        assert sang.render.gpu_last_error() == 2u64
+        // Empty slices = disable (valid).
+        sang.render.gpu_reset()
+        let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        assert sang.render.gpu_fx_set_flipbook_lighting(0u64, 4u64, 2u64, 2u64, 4u64, empty.view_of(), empty.view_of())
+        // Wrong size.
+        sang.render.gpu_reset()
+        let bad: Vec<u8> = Vec.filled(10u64, 0u8)
+        assert !sang.render.gpu_fx_set_flipbook_lighting(0u64, 4u64, 2u64, 2u64, 4u64, bad.view_of(), bad.view_of())
+        assert sang.render.gpu_last_error() == 2u64
+        // Valid lighting sheets.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook_lighting(0u64, 4u64, 2u64, 2u64, 4u64, sheet.view_of(), sheet.view_of())
+        assert sang.render.gpu_last_error() == 0u64
+        // frames == 1 refused.
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_set_flipbook_lighting(0u64, 4u64, 2u64, 2u64, 1u64, sheet.view_of(), sheet.view_of())
+        assert sang.render.gpu_last_error() == 2u64
+    }
+}
+
+test "gpu_fx_flipbook: exclude_light packing and validation" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        let pal: [math.Vec3; 5] = [
+            math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO,
+        ]
+        // Invalid exclude index (>= FX_FLIP_MAX_LIGHTS and not NO_EXCLUDE).
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        let bad = sang.render.FxFlipbookSprite {
+            position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            half_size: math.Vec2.new(0.5f32, 0.7f32),
+            rotation: 0.0f32,
+            mirror: 0u32,
+            slot: 0u32,
+            time: 0.5f32,
+            palette_slot: 0u32,
+            hdr_intensity: 1.0f32,
+            opacity: 1.0f32,
+            depth_offset: 0.0f32,
+            seed: 0.0f32,
+            posterize_steps: 0.0f32,
+            posterize_softness: 0.0f32,
+            exclude_light: 8u32,
+            thickness: 0.0f32,
+        }
+        let bad_batch: Vec<sang.render.FxFlipbookSprite> = [bad]
+        assert !sang.render.gpu_fx_submit_flipbooks(bad_batch.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+        // Valid: exclude 3 with mirror 1 -> packed word = 1 + (3+1)*256 = 1025
+        // (mirror bits 0-1, exclude stored as index+1 in bits 8-15).
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        let sp = sang.render.FxFlipbookSprite {
+            position: math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+            half_size: math.Vec2.new(0.5f32, 0.7f32),
+            rotation: 0.0f32,
+            mirror: 1u32,
+            slot: 0u32,
+            time: 0.5f32,
+            palette_slot: 0u32,
+            hdr_intensity: 1.0f32,
+            opacity: 1.0f32,
+            depth_offset: 0.0f32,
+            seed: 0.0f32,
+            posterize_steps: 0.0f32,
+            posterize_softness: 0.0f32,
+            exclude_light: 3u32,
+            thickness: 0.0f32,
+        }
+        let batch: Vec<sang.render.FxFlipbookSprite> = [sp]
+        assert sang.render.gpu_fx_submit_flipbooks(batch.view_of(), false)
+        // Sprite stride is 16 floats; the packed mirror word is index 9.
+        let words: [f32; 16] = [0.0f32; 16]
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut words)
+        assert fxfb_near(words[9u64], 1025.0f32, 0.0001f32)
+        // NO_EXCLUDE keeps the word identical to the plain mirror value, so
+        // the unlit path is unchanged.
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        let sp2 = fxfb_sprite()
+        let batch2: Vec<sang.render.FxFlipbookSprite> = [sp2]
+        assert sang.render.gpu_fx_submit_flipbooks(batch2.view_of(), false)
+        let words2: [f32; 16] = [0.0f32; 16]
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut words2)
+        assert fxfb_near(words2[9u64], 0.0f32, 0.0001f32)
+    }
+}
+
+test "gpu_fx_flipbook: light_rgb combines coefficients, responses and ambient" {
+    // coeffs: 6 directions x RGB. resp: per-direction response scalar.
+    let coeffs: [f32; 18] = [
+        1.0f32, 0.5f32, 0.25f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.2f32, 0.1f32, 0.05f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.3f32, 0.3f32, 0.3f32,
+    ]
+    let resp: [f32; 6] = [1.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 2.0f32]
+    let ambient = math.Vec3.new(0.01f32, 0.02f32, 0.03f32)
+    let c = sang.render.fx_flip_light_rgb(coeffs, resp, ambient)
+    // x = 0.01 + 1.0*1.0 + 0.2*0.5 + 0.3*2.0 = 1.71
+    // y = 0.02 + 0.5*1.0 + 0.1*0.5 + 0.3*2.0 = 1.17
+    // z = 0.03 + 0.25*1.0 + 0.05*0.5 + 0.3*2.0 = 0.905
+    assert fxfb_near(c.x, 1.71f32, 0.0001f32)
+    assert fxfb_near(c.y, 1.17f32, 0.0001f32)
+    assert fxfb_near(c.z, 0.905f32, 0.0001f32)
+    // Zero responses -> ambient only.
+    let zero: [f32; 6] = [0.0f32; 6]
+    let c2 = sang.render.fx_flip_light_rgb(coeffs, zero, ambient)
+    assert fxfb_near(c2.x, 0.01f32, 0.0001f32)
+    assert fxfb_near(c2.y, 0.02f32, 0.0001f32)
+    assert fxfb_near(c2.z, 0.03f32, 0.0001f32)
+}
+
+test "gpu_fx_flipbook: flipbook ambient validation" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook_ambient(0.01f32, 0.02f32, 0.03f32)
+        assert sang.render.gpu_last_error() == 0u64
+        assert !sang.render.gpu_fx_set_flipbook_ambient(-1.0f32, 0.0f32, 0.0f32)
+        assert sang.render.gpu_last_error() == 2u64
+        assert !sang.render.gpu_fx_set_flipbook_ambient(0.0f32, 0.0f32, 0.0f32 / 0.0f32)
+        assert sang.render.gpu_last_error() == 2u64
+    }
+}
+
+
+test "gpu_fx_flipbook: write_texture_array clamps to the real layer count (layer 1 read back)" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "fx-flip-layers", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        // Device and queue are set by the pre-pass hook: flush one frame first.
+        sang.render.gpu_begin_frame()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        // 2x2 RGBA8, 2 layers, 2 mip levels — the gpu_textures.blood pattern:
+        // one upload per level, at an offset into level-major data.
+        let tex = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc {
+            width: 2u32, height: 2u32, layers: 2u32, levels: 2u32,
+            format: sang.core.render_api.GPU_FMT_RGBA8,
+            usage: sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_DST | sang.core.render_api.GPU_TEX_COPY_SRC,
+        })
+        assert tex != 0u32
+        // Level-major data (40 B): level0 = 2 layers x 16 B (red, green),
+        // level1 = 2 layers x 4 B (blue, yellow).
+        let data: Vec<u8> = Vec.with_capacity<u8>(40u64)
+        for _ in 0..4u64 { data.push(255u8); data.push(0u8); data.push(0u8); data.push(255u8) }
+        for _ in 0..4u64 { data.push(0u8); data.push(255u8); data.push(0u8); data.push(255u8) }
+        data.push(0u8); data.push(0u8); data.push(255u8); data.push(255u8)
+        data.push(255u8); data.push(255u8); data.push(0u8); data.push(255u8)
+        let arr = sang.core.render_api.GpuHost.array_new()
+        assert arr != 0u32
+        assert sang.core.render_api.GpuHost.set_u8(arr, 1u64, data.view_of()) != 0u64
+        // Level 0: 40 bytes remain -> 2 full layers + 8 B of level-1 data behind.
+        // The loop must stop at the 2 real layers (the old code wrote a 3rd).
+        sang.core.render_api.GpuHost.upload_texture_array(tex, 0u32, 2u32, 2u32, arr, 0u64)
+        // Level 1 at offset 32, 1x1: 8 bytes remain -> exactly 2 layers of 4 B.
+        sang.core.render_api.GpuHost.upload_texture_array(tex, 1u32, 1u32, 1u32, arr, 32u64)
+        // Layer 1, level 0 must read back green (not red, not level-1 blue).
+        let px1: Vec<u8> = Vec.filled(16u64, 0u8)
+        assert sang.core.render_api.GpuHost.download_texture_layer(tex, 0u32, 0u32, 1u32, 0u32, 2u32, 2u32, mut px1.slice_mut(0u64, 16u64)) == 1u32
+        assert px1[0u64] == 0u8 && px1[1u64] == 255u8 && px1[2u64] == 0u8 && px1[3u64] == 255u8
+        // Layer 0, level 0: red.
+        let px0: Vec<u8> = Vec.filled(16u64, 0u8)
+        assert sang.core.render_api.GpuHost.download_texture_layer(tex, 0u32, 0u32, 0u32, 0u32, 2u32, 2u32, mut px0.slice_mut(0u64, 16u64)) == 1u32
+        assert px0[0u64] == 255u8 && px0[1u64] == 0u8 && px0[2u64] == 0u8 && px0[3u64] == 255u8
+        // Layer 1, level 1 (1x1): yellow — the offset upload landed on layer 1.
+        let px2: Vec<u8> = Vec.filled(4u64, 0u8)
+        assert sang.core.render_api.GpuHost.download_texture_layer(tex, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, mut px2.slice_mut(0u64, 4u64)) == 1u32
+        assert px2[0u64] == 255u8 && px2[1u64] == 255u8 && px2[2u64] == 0u8 && px2[3u64] == 255u8
+        sang.render.gpu_reset()
+    }
+}
+
+
+test "gpu_fx_flipbook: mip levels, chain bytes and density-weighted mip down" {
+    assert sang.render.fx_flip_mip_levels(0u64) == 0u64
+    assert sang.render.fx_flip_mip_levels(1u64) == 1u64
+    assert sang.render.fx_flip_mip_levels(2u64) == 2u64
+    assert sang.render.fx_flip_mip_levels(4u64) == 3u64
+    assert sang.render.fx_flip_mip_levels(256u64) == 9u64
+    assert sang.render.fx_flip_mip_levels(400u64) == 9u64
+    assert sang.render.fx_flip_mip_levels(2048u64) == 12u64
+    // frames=2, cell=4: levels 4,2,1 -> 2*64 + 2*16 + 2*4 = 168 bytes.
+    assert sang.render.fx_flip_chain_bytes(2u64, 4u64) == 168u64
+    assert sang.render.fx_flip_chain_bytes(2u64, 2u64) == 40u64
+    assert sang.render.fx_flip_chain_bytes(0u64, 4u64) == 0u64
+    // 2x2 -> 1x1, density-weighted color, average alpha.
+    // texels: (255,0,0,255) (0,255,0,0) (0,0,255,0) (0,0,0,0)
+    let src: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for b in [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8] { src.push(b) }
+    let down = sang.render.fx_flip_mip_down(src.view_of(), 0u64, 2u64, 2u64)
+    assert down.len() == 4u64
+    // Only texel 0 has density: its color wins entirely; alpha = 255/4 = 63.
+    assert down[0u64] == 255u8 && down[1u64] == 0u8 && down[2u64] == 0u8 && down[3u64] == 63u8
+    // Zero density everywhere: color must not bleed, alpha 0.
+    let src0: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for b in [255u8, 128u8, 64u8, 0u8, 255u8, 128u8, 64u8, 0u8, 255u8, 128u8, 64u8, 0u8, 255u8, 128u8, 64u8, 0u8] { src0.push(b) }
+    let down0 = sang.render.fx_flip_mip_down(src0.view_of(), 0u64, 2u64, 2u64)
+    assert down0[0u64] == 0u8 && down0[1u64] == 0u8 && down0[2u64] == 0u8 && down0[3u64] == 0u8
+    // Equal density 128 on all four: weighted average of colors, alpha 128.
+    let src1: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for b in [255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 128u8, 0u8, 0u8, 255u8, 128u8, 0u8, 0u8, 0u8, 128u8] { src1.push(b) }
+    let down1 = sang.render.fx_flip_mip_down(src1.view_of(), 0u64, 2u64, 2u64)
+    // R = 255*128 / (4*128) = 63.75 -> round-half-up 64; same for G and B.
+    assert down1[0u64] == 64u8 && down1[1u64] == 64u8 && down1[2u64] == 64u8 && down1[3u64] == 128u8
+    // Chain: level 0 preserved frame-major, then per-level frames.
+    let level0: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for b in [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8] { level0.push(b) }
+    for b in [0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8] { level0.push(b) }
+    let chain = sang.render.fx_flip_mip_chain(level0.view_of(), 2u64, 2u64)
+    assert chain.len() == 40u64
+    for i in 0..32u64 { assert chain[i] == level0[i] }
+    // Level 1: frame 0 down = red, frame 1 down = green.
+    assert chain[32u64] == 255u8 && chain[33u64] == 0u8 && chain[34u64] == 0u8 && chain[35u64] == 255u8
+    assert chain[36u64] == 0u8 && chain[37u64] == 255u8 && chain[38u64] == 0u8 && chain[39u64] == 255u8
+}
+
+test "gpu_fx_flipbook: lod mirrors WGSL" {
+    let dims = math.Vec2.new(256.0f32, 256.0f32)
+    // 1 texel per pixel -> level 0.
+    assert fxfb_near(sang.render.fx_flip_lod(math.Vec2.new(1.0f32 / 256.0f32, 0.0f32), math.Vec2.ZERO, dims), 0.0f32, 0.0001f32)
+    // 2 texels per pixel -> level 1.
+    assert fxfb_near(sang.render.fx_flip_lod(math.Vec2.new(2.0f32 / 256.0f32, 0.0f32), math.Vec2.ZERO, dims), 1.0f32, 0.0001f32)
+    // 4 texels per pixel on Y -> level 2.
+    assert fxfb_near(sang.render.fx_flip_lod(math.Vec2.ZERO, math.Vec2.new(0.0f32, 4.0f32 / 256.0f32), dims), 2.0f32, 0.0001f32)
+    // Diagonal (3,4)/256 -> length 5 texels -> log2(5) = 2.3219.
+    assert fxfb_near(sang.render.fx_flip_lod(math.Vec2.new(3.0f32 / 256.0f32, 4.0f32 / 256.0f32), math.Vec2.ZERO, dims), 2.3219f32, 0.001f32)
+    // The larger of the X and Y derivative lengths wins.
+    assert fxfb_near(sang.render.fx_flip_lod(math.Vec2.new(8.0f32 / 256.0f32, 0.0f32), math.Vec2.new(0.0f32, 2.0f32 / 256.0f32), dims), 3.0f32, 0.0001f32)
+}
+
+test "gpu_fx_flipbook: thickness packing and spherical CPU mirror" {
+    let center = sang.render.fx_flip_sphere_local(0.0f32, 0.0f32, 2.0f32)
+    assert fxfb_near(center.x, 0.0f32, 0.0001f32)
+    assert fxfb_near(center.y, 0.0f32, 0.0001f32)
+    assert fxfb_near(center.z, 2.0f32, 0.0001f32)
+    let inside = sang.render.fx_flip_sphere_local(0.3f32, 0.4f32, 2.0f32)
+    assert fxfb_near(inside.x, 0.6f32, 0.0001f32)
+    assert fxfb_near(inside.y, 0.8f32, 0.0001f32)
+    assert fxfb_near(inside.z, 1.7320508f32, 0.0001f32)
+    let edge = sang.render.fx_flip_sphere_local(1.0f32, 0.0f32, 2.0f32)
+    assert fxfb_near(edge.z, 0.0f32, 0.0001f32)
+    let outside = sang.render.fx_flip_sphere_local(2.0f32, 0.0f32, 2.0f32)
+    assert fxfb_near(outside.z, 0.0f32, 0.0001f32)
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let sp = fxfb_sprite()
+        sp.thickness = 1.0f32
+        let batch: Vec<sang.render.FxFlipbookSprite> = [sp]
+        assert sang.render.gpu_fx_submit_flipbooks(batch.view_of(), false)
+        let words: [f32; 16] = [0.0f32; 16]
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut words)
+        assert fxfb_near(words[9u64], 16711680.0f32, 0.0001f32)
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let half = fxfb_sprite()
+        half.thickness = 0.5f32
+        let half_batch: Vec<sang.render.FxFlipbookSprite> = [half]
+        assert sang.render.gpu_fx_submit_flipbooks(half_batch.view_of(), false)
+        let half_words: [f32; 16] = [0.0f32; 16]
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut half_words)
+        assert fxfb_near(half_words[9u64], 8454144.0f32, 0.0001f32)
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let plain = fxfb_sprite()
+        let plain_batch: Vec<sang.render.FxFlipbookSprite> = [plain]
+        assert sang.render.gpu_fx_submit_flipbooks(plain_batch.view_of(), false)
+        let plain_words: [f32; 16] = [0.0f32; 16]
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut plain_words)
+        assert fxfb_near(plain_words[9u64], 0.0f32, 0.0001f32)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_fx_flipbook: composed effect staging, time offsets and layer metadata" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let empty: Vec<sang.render.FxFlipbookLayer> = []
+        assert !sang.render.gpu_fx_submit_flipbook_effect(empty.view_of())
+        assert sang.render.gpu_last_error() == 2u64
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let first = sang.render.FxFlipbookLayer { sprite: fxfb_sprite(), layer: 7u32, additive: false, time_offset: 0.25f32 }
+        let second = sang.render.FxFlipbookLayer { sprite: fxfb_sprite(), layer: 3u32, additive: true, time_offset: -0.25f32 }
+        let third = sang.render.FxFlipbookLayer { sprite: fxfb_sprite(), layer: 9u32, additive: false, time_offset: 2.0f32 }
+        let layers: Vec<sang.render.FxFlipbookLayer> = [first, second, third]
+        assert sang.render.gpu_fx_submit_flipbook_effect(layers.view_of())
+        assert sang.render.gpu_fx_flipbook_composed_count() == 3u64
+        let handles: [u32; 64] = [0u32; 64]
+        let _ = sang.core.render_api.GpuHost.read_u32(52u32, 4u64, 0u64, mut handles)
+        let array = handles[56u64]
+        assert array != 0u32
+        let words = Vec.filled(60u64, 0.0f32)
+        let _ = sang.core.render_api.GpuHost.read_f32(array, 4u64, 0u64, mut words.slice_mut(0u64, 60u64))
+        assert fxfb_near(words[8u64], 0.75f32, 0.0001f32)
+        assert fxfb_near(words[16u64], 7.0f32, 0.0001f32)
+        assert fxfb_near(words[17u64], 0.0f32, 0.0001f32)
+        assert fxfb_near(words[19u64], 0.0f32, 0.0001f32)
+        assert fxfb_near(words[28u64], 0.25f32, 0.0001f32)
+        assert fxfb_near(words[36u64], 3.0f32, 0.0001f32)
+        assert fxfb_near(words[37u64], 1.0f32, 0.0001f32)
+        assert fxfb_near(words[39u64], 1.0f32, 0.0001f32)
+        assert fxfb_near(words[48u64], 1.0f32, 0.0001f32)
+        assert fxfb_near(words[56u64], 9.0f32, 0.0001f32)
+        assert fxfb_near(words[59u64], 2.0f32, 0.0001f32)
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_flipbook_composed_count() == 0u64
+    }
+}
+
+test "gpu_fx_flipbook: visible rect union and effect light mask" {
+    let rgba: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 0u8)
+    // Frame 0, local (2,3); frame 1, local (4,5). Union plus one-texel padding
+    // gives (1,2)..(5,6) included on an 8x8 cell.
+    rgba[(3u64 * 16u64 + 2u64) * 4u64 + 3u64] = 255u8
+    rgba[(5u64 * 16u64 + 12u64) * 4u64 + 3u64] = 255u8
+    let rect = sang.render.fx_flip_visible_rect(rgba.view_of(), 16u64, 2u64, 4u64)
+    assert fxfb_near(rect[0u64], 0.125f32, 0.0001f32)
+    assert fxfb_near(rect[1u64], 0.25f32, 0.0001f32)
+    assert fxfb_near(rect[2u64], 0.625f32, 0.0001f32)
+    assert fxfb_near(rect[3u64], 0.625f32, 0.0001f32)
+    let frame0 = sang.render.fx_flip_visible_rect_frame(rgba.view_of(), 16u64, 2u64, 0u64)
+    assert fxfb_near(frame0[0u64], 0.125f32, 0.0001f32)
+    assert fxfb_near(frame0[1u64], 0.25f32, 0.0001f32)
+    assert fxfb_near(frame0[2u64], 0.375f32, 0.0001f32)
+    assert fxfb_near(frame0[3u64], 0.375f32, 0.0001f32)
+    let frame1 = sang.render.fx_flip_visible_rect_frame(rgba.view_of(), 16u64, 2u64, 1u64)
+    assert fxfb_near(frame1[0u64], 0.375f32, 0.0001f32)
+    assert fxfb_near(frame1[1u64], 0.5f32, 0.0001f32)
+    assert fxfb_near(frame1[2u64], 0.375f32, 0.0001f32)
+    assert fxfb_near(frame1[3u64], 0.375f32, 0.0001f32)
+    let empty: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 0u8)
+    let none = sang.render.fx_flip_visible_rect(empty.view_of(), 16u64, 2u64, 4u64)
+    for i in 0..4u64 { assert fxfb_near(none[i], 0.0f32, 0.0001f32) }
+
+    let sp = fxfb_sprite()
+    sp.position = math.Vec3.ZERO
+    sp.half_size = math.Vec2.new(1.0f32, 1.0f32)
+    sp.depth_offset = 0.0f32
+    let layers: [sang.render.FxFlipbookLayer; 1] = [sang.render.FxFlipbookLayer {
+        sprite: sp,
+        layer: 0u32,
+        additive: false,
+        time_offset: 0.0f32,
+    }]
+    let disabled = sang.render.gpu_light_point(math.Vec3.ZERO, math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 10.0f32)
+    disabled.params.z = 0.0f32
+    let lights: [sang.core.render_api.GpuLight; 6] = [
+        sang.render.gpu_light_point(math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 10.0f32),
+        sang.render.gpu_light_point(math.Vec3.new(100.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 5.0f32),
+        sang.render.gpu_light_directional(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32),
+        disabled,
+        sang.render.gpu_light_point(math.Vec3.new(3.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 1.0f32),
+        sang.render.gpu_light_point(math.Vec3.new(100.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32),
+    ]
+    // Bits 0, 2 and 5: near point, directional and infinite-range point.
+    assert sang.render.fx_flip_effect_light_mask(layers, lights) == 37u32
+    let large = fxfb_sprite()
+    large.position = math.Vec3.ZERO
+    large.half_size = math.Vec2.new(2.0f32, 2.0f32)
+    large.depth_offset = 0.0f32
+    let large_layers: [sang.render.FxFlipbookLayer; 1] = [sang.render.FxFlipbookLayer {
+        sprite: large,
+        layer: 0u32,
+        additive: false,
+        time_offset: 0.0f32,
+    }]
+    // The larger bound also touches light 4 (distance 3 = range 1 + radius 2).
+    assert sang.render.fx_flip_effect_light_mask(large_layers, lights) == 53u32
+}
+
+test "gpu_fx_flipbook: cost options, rect readback and staged light mask" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let rgba: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 0u8)
+        rgba[(3u64 * 16u64 + 2u64) * 4u64 + 3u64] = 255u8
+        rgba[(5u64 * 16u64 + 12u64) * 4u64 + 3u64] = 255u8
+        assert sang.render.gpu_fx_set_flipbook(4u64, 16u64, 2u64, 2u64, 4u64, rgba.view_of())
+        let rect = sang.render.gpu_fx_flipbook_visible_rect(4u64)
+        assert fxfb_near(rect[0u64], 0.125f32, 0.0001f32)
+        assert fxfb_near(rect[1u64], 0.25f32, 0.0001f32)
+        assert fxfb_near(rect[2u64], 0.625f32, 0.0001f32)
+        assert fxfb_near(rect[3u64], 0.625f32, 0.0001f32)
+        let frame0 = sang.render.gpu_fx_flipbook_visible_rect_frame(4u64, 0u64)
+        assert fxfb_near(frame0[0u64], 0.125f32, 0.0001f32)
+        assert fxfb_near(frame0[1u64], 0.25f32, 0.0001f32)
+        assert fxfb_near(frame0[2u64], 0.375f32, 0.0001f32)
+        assert fxfb_near(frame0[3u64], 0.375f32, 0.0001f32)
+        let lights: [sang.core.render_api.GpuLight; 2] = [
+            sang.render.gpu_light_point(math.Vec3.new(5.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 10.0f32),
+            sang.render.gpu_light_point(math.Vec3.new(100.0f32, 0.0f32, 0.0f32), math.Vec3.new(1.0f32, 1.0f32, 1.0f32), 1.0f32, 5.0f32),
+        ]
+        assert sang.render.gpu_hdr_set_lights(lights)
+        let sp = fxfb_sprite()
+        sp.position = math.Vec3.ZERO
+        sp.half_size = math.Vec2.new(1.0f32, 1.0f32)
+        sp.depth_offset = 0.0f32
+        sp.slot = 4u32
+        let layers: [sang.render.FxFlipbookLayer; 1] = [sang.render.FxFlipbookLayer {
+            sprite: sp,
+            layer: 0u32,
+            additive: false,
+            time_offset: 0.0f32,
+        }]
+        let handles: [u32; 64] = [0u32; 64]
+        let words: [f32; 20] = [0.0f32; 20]
+        assert sang.render.gpu_fx_submit_flipbook_effect(layers)
+        let _ = sang.core.render_api.GpuHost.read_u32(52u32, 4u64, 0u64, mut handles)
+        let _ = sang.core.render_api.GpuHost.read_f32(handles[56u64], 4u64, 0u64, mut words)
+        assert fxfb_near(words[18u64], 0.0f32, 0.0001f32)
+        sang.render.gpu_begin_frame()
+        let options = sang.render.FxFlipbookOptimizations {
+            tight_rects: true,
+            early_reject: true,
+            light_culling: true,
+        }
+        assert sang.render.gpu_fx_set_flipbook_optimizations(options)
+        assert sang.render.gpu_fx_submit_flipbook_effect(layers)
+        let _ = sang.core.render_api.GpuHost.read_f32(handles[56u64], 4u64, 0u64, mut words)
+        assert fxfb_near(words[18u64], 1.0f32, 0.0001f32)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_fx_flipbook: extended slots and smaller lighting sheets" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        for slot in 4u64..16u64 {
+            assert sang.render.gpu_fx_set_flipbook(slot, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+            let info = sang.render.gpu_fx_flipbook_info(slot)
+            assert info.configured
+            assert info.frames == 4u64
+            assert info.cell_size == 2u64
+            // 4 frames at 2² RGBA (64 bytes) plus the 1² mip (16 bytes).
+            assert info.bytes == 80u64
+            assert info.gpu_layers == 0u64
+        }
+        let sp = fxfb_sprite()
+        sp.slot = 15u32
+        let layer = sang.render.FxFlipbookLayer { sprite: sp.clone(), layer: 0u32, additive: false, time_offset: 0.0f32 }
+        let layers: Vec<sang.render.FxFlipbookLayer> = [layer]
+        assert sang.render.gpu_fx_submit_flipbook_effect(layers.view_of())
+        assert sang.render.gpu_fx_flipbook_composed_count() == 1u64
+        let legacy: Vec<sang.render.FxFlipbookSprite> = [sp]
+        assert !sang.render.gpu_fx_submit_flipbooks(legacy.view_of(), false)
+        assert sang.render.gpu_last_error() == 2u64
+        sang.render.gpu_reset()
+        let base = Vec.filled(8u64 * 8u64 * 4u64, 128u8)
+        assert sang.render.gpu_fx_set_flipbook(4u64, 8u64, 2u64, 2u64, 4u64, base.view_of())
+        let light = Vec.filled(4u64 * 4u64 * 4u64, 128u8)
+        assert sang.render.gpu_fx_set_flipbook_lighting(4u64, 4u64, 2u64, 2u64, 4u64, light.view_of(), light.view_of())
+        assert !sang.render.gpu_fx_set_flipbook_lighting(4u64, 4u64, 2u64, 2u64, 2u64, light.view_of(), light.view_of())
+        assert sang.render.gpu_last_error() == 2u64
+        assert !sang.render.gpu_fx_set_flipbook(16u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        sang.render.gpu_reset()
+    }
+}
+
+
+
+fn fxfb_dds_set(mut d: Vec<u8>, at: u64, value: u32) {
+    let x = value.to_u64()
+    d[at] = (x & 0xFFu64).to_u8()
+    d[at + 1u64] = ((x >> 8u64) & 0xFFu64).to_u8()
+    d[at + 2u64] = ((x >> 16u64) & 0xFFu64).to_u8()
+    d[at + 3u64] = ((x >> 24u64) & 0xFFu64).to_u8()
+}
+
+fn fxfb_prefix(src: [u8], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    for i in 0..count { out.push(src[i]) }
+    out
+}
+
+/// Standard DDS DX10 BC3 array. Every layer has an independent full mip chain;
+/// each byte identifies its frame and level so the reorder test is exact.
+fn fxfb_bc3_dds(cell: u64, frames: u64) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    d.push_u32_le(0x20534444u32)
+    d.push_u32_le(124u32)
+    d.push_u32_le(0x00021007u32)
+    d.push_u32_le(cell.to_u32())
+    d.push_u32_le(cell.to_u32())
+    d.push_u32_le(sang.render.fx_flip_bc3_level_bytes(cell, cell).to_u32())
+    d.push_u32_le(0u32)
+    d.push_u32_le(sang.render.fx_flip_mip_levels(cell).to_u32())
+    for _ in 0..11u64 { d.push_u32_le(0u32) }
+    d.push_u32_le(32u32)
+    d.push_u32_le(0x4u32)
+    d.push_u32_le(0x30315844u32)
+    for _ in 0..5u64 { d.push_u32_le(0u32) }
+    d.push_u32_le(0x00401008u32)
+    for _ in 0..4u64 { d.push_u32_le(0u32) }
+    d.push_u32_le(77u32)
+    d.push_u32_le(3u32)
+    d.push_u32_le(0u32)
+    d.push_u32_le(frames.to_u32())
+    d.push_u32_le(1u32)
+    assert d.len() == 148u64
+    for f in 0..frames {
+        let level_w = cell
+        for level in 0..sang.render.fx_flip_mip_levels(cell) {
+            let level_bytes = sang.render.fx_flip_bc3_level_bytes(level_w, level_w)
+            let value = (10u64 + f * 10u64 + level).to_u8()
+            for _ in 0..level_bytes { d.push(value) }
+            level_w = if level_w > 1u64 { level_w / 2u64 } else { 1u64 }
+        }
+    }
+    d
+}
+
+test "gpu_fx_flipbook: BC3 byte counts include padded edge blocks" {
+    assert sang.render.fx_flip_bc3_level_bytes(0u64, 4u64) == 0u64
+    assert sang.render.fx_flip_bc3_level_bytes(1u64, 1u64) == 16u64
+    assert sang.render.fx_flip_bc3_level_bytes(2u64, 2u64) == 16u64
+    assert sang.render.fx_flip_bc3_level_bytes(4u64, 4u64) == 16u64
+    assert sang.render.fx_flip_bc3_level_bytes(5u64, 3u64) == 32u64
+    assert sang.render.fx_flip_bc3_level_bytes(256u64, 256u64) == 65536u64
+    assert sang.render.fx_flip_bc3_chain_bytes(2u64, 4u64) == 96u64
+    assert sang.render.fx_flip_bc3_chain_bytes(12u64, 256u64) == 1048896u64
+    assert sang.render.fx_flip_bc3_chain_bytes(16u64, 256u64) == 1398528u64
+    assert sang.render.fx_flip_bc3_chain_bytes(0u64, 256u64) == 0u64
+}
+
+test "gpu_fx_flipbook: DDS DX10 BC3 staging reorders layers to levels" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        assert !sang.render.gpu_fx_flipbook_bc3_available()
+        let dds = fxfb_bc3_dds(4u64, 2u64)
+        assert dds.len() == 244u64
+        assert sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, dds.view_of())
+        let info = sang.render.gpu_fx_flipbook_info(0u64)
+        assert info.configured
+        assert info.size == 8u64 && info.cols == 2u64 && info.rows == 2u64
+        assert info.frames == 2u64 && info.cell_size == 4u64
+        assert info.bytes == 96u64
+        assert info.format == sang.render.FX_FLIP_FORMAT_BC3
+        let rect = sang.render.gpu_fx_flipbook_visible_rect(0u64)
+        assert fxfb_near(rect[0u64], 0.0f32, 0.0001f32)
+        assert fxfb_near(rect[1u64], 0.0f32, 0.0001f32)
+        assert fxfb_near(rect[2u64], 1.0f32, 0.0001f32)
+        assert fxfb_near(rect[3u64], 1.0f32, 0.0001f32)
+        let got: Vec<u8> = Vec.filled(96u64, 0u8)
+        assert sang.core.render_api.GpuHost.read_u8(53u32, 1u64, 0u64, mut got) == 96u64
+        for level in 0..3u64 {
+            for f in 0..2u64 {
+                let expected = (10u64 + f * 10u64 + level).to_u8()
+                for i in 0..16u64 {
+                    let index = (level * 2u64 + f) * 16u64 + i
+                    assert got[index] == expected
+                }
+            }
+        }
+        assert sang.render.gpu_fx_set_flipbook_bc3_dds(4u64, 2u64, 2u64, 2u64, dds.view_of())
+        let extended = sang.render.gpu_fx_flipbook_info(4u64)
+        assert extended.configured && extended.bytes == 96u64
+        assert extended.format == sang.render.FX_FLIP_FORMAT_BC3
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let rgba = sang.render.gpu_fx_flipbook_info(0u64)
+        assert rgba.format == sang.render.FX_FLIP_FORMAT_RGBA && rgba.bytes == 80u64
+        assert sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, dds.view_of())
+        assert sang.render.gpu_fx_flipbook_info(0u64).format == sang.render.FX_FLIP_FORMAT_BC3
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_fx_flipbook: malformed and unsupported DDS inputs are refused" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let dds = fxfb_bc3_dds(4u64, 2u64)
+        let short: Vec<u8> = Vec.filled(147u64, 0u8)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, short.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let truncated = fxfb_prefix(dds.view_of(), dds.len() - 1u64)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, truncated.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let trailing = dds.clone()
+        trailing.push(0u8)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, trailing.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let magic = dds.clone()
+        fxfb_dds_set(mut magic, 0u64, 0u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, magic.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let fourcc = dds.clone()
+        fxfb_dds_set(mut fourcc, 84u64, 0u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, fourcc.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let dxgi = dds.clone()
+        fxfb_dds_set(mut dxgi, 128u64, 78u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, dxgi.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_FX_COMPRESSION
+        let alpha = dds.clone()
+        fxfb_dds_set(mut alpha, 144u64, 2u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, alpha.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_FX_COMPRESSION
+        let dimension = dds.clone()
+        fxfb_dds_set(mut dimension, 132u64, 2u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, dimension.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let array_size = dds.clone()
+        fxfb_dds_set(mut array_size, 140u64, 3u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, array_size.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let mips = dds.clone()
+        fxfb_dds_set(mut mips, 28u64, 2u32)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, mips.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 4u64, 2u64, dds.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        let small_cell = fxfb_bc3_dds(2u64, 2u64)
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(0u64, 2u64, 2u64, 2u64, small_cell.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_BAD_ARG
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_fx_flipbook: nine definitive BC3 sheets fit and budget stays exact" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let delivered = fxfb_bc3_dds(256u64, 12u64)
+        assert delivered.len() == 1049044u64
+        let total = 0u64
+        for slot in 0..9u64 {
+            assert sang.render.gpu_fx_set_flipbook_bc3_dds(slot, 4u64, 4u64, 12u64, delivered.view_of())
+            let info = sang.render.gpu_fx_flipbook_info(slot)
+            assert info.bytes == 1048896u64
+            total += info.bytes
+        }
+        assert total == 9440064u64
+        let sheet: Vec<u8> = Vec.filled(2048u64 * 2048u64 * 4u64, 0u8)
+        for slot in 0..2u64 {
+            assert sang.render.gpu_fx_set_flipbook(slot, 2048u64, 8u64, 8u64, 64u64, sheet.view_of())
+        }
+        let largest = fxfb_bc3_dds(256u64, 64u64)
+        assert sang.render.gpu_fx_set_flipbook_bc3_dds(2u64, 8u64, 8u64, 64u64, largest.view_of())
+        assert sang.render.gpu_fx_set_flipbook_bc3_dds(3u64, 8u64, 8u64, 64u64, largest.view_of())
+        assert sang.render.gpu_fx_set_flipbook_bc3_dds(4u64, 8u64, 8u64, 64u64, largest.view_of())
+        // 70,262,378 real bytes: 3,153,514 over the 64 MiB budget.
+        assert !sang.render.gpu_fx_set_flipbook_bc3_dds(5u64, 8u64, 8u64, 64u64, largest.view_of())
+        assert sang.render.gpu_last_error() == sang.render.GPU_ERR_FX_FLIPBOOK
+        sang.render.gpu_reset()
+    }
+}
+
+
+test "gpu_fx_flipbook: erosion opt-out keeps the default word" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        assert sang.render.gpu_fx_set_flipbook(0u64, 4u64, 2u64, 2u64, 4u64, fxfb_tiny_sheet())
+        let sp = fxfb_sprite()
+        assert sp.erosion
+        let first: Vec<sang.render.FxFlipbookSprite> = [sp.clone()]
+        assert sang.render.gpu_fx_submit_flipbooks(first.view_of(), false)
+        let words: [f32; 16] = [0.0f32; 16]
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut words)
+        let default_word = words[9u64].to_u32()
+        assert (default_word & 4u32) == 0u32
+        sang.render.gpu_begin_frame()
+        sp.erosion = false
+        let second: Vec<sang.render.FxFlipbookSprite> = [sp.clone()]
+        assert sang.render.gpu_fx_submit_flipbooks(second.view_of(), false)
+        let _ = sang.core.render_api.GpuHost.read_f32(57u32, 4u64, 0u64, mut words)
+        let opted_out = words[9u64].to_u32()
+        assert (opted_out & 4u32) == 4u32
+        assert (opted_out & 0xFFu32) == (default_word & 0xFFu32) + 4u32
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_fx_flipbook: palette curve, relief, p3_at and heat scale persist" {
+    provide { sang.platform.gpu.GpuHostLive } {
+        sang.render.gpu_reset()
+        let values: [f32; 448] = [0.0f32; 448]
+        let _ = sang.core.render_api.GpuHost.read_f32(59u32, 4u64, 0u64, mut values)
+        assert values[22u64] == 0.0f32 && values[23u64] == 0.0f32
+        let pal: [math.Vec3; 5] = [math.Vec3.ZERO; 5]
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        assert sang.render.gpu_fx_set_flipbook_palette_curve(0u64, 1.2f32, 0.8f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_relief(0u64, 0.45f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_p3_at(0u64, 0.8f32)
+        let _ = sang.core.render_api.GpuHost.read_f32(59u32, 4u64, 0u64, mut values)
+        assert fxfb_near(values[20u64], 1.2f32, 0.0001f32)
+        assert fxfb_near(values[21u64], 0.8f32, 0.0001f32)
+        assert fxfb_near(values[22u64], 0.45f32, 0.0001f32)
+        assert fxfb_near(values[23u64], 0.8f32, 0.0001f32)
+        // Heat scale defaults to 1.0 (historical path) when never set.
+        assert fxfb_near(values[24u64], 1.0f32, 0.0001f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_heat_scale(0u64, 0.78f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_curve(0u64, 1.1f32, 0.75f32)
+        assert sang.render.gpu_fx_set_flipbook_palette(0u64, pal)
+        let _ = sang.core.render_api.GpuHost.read_f32(59u32, 4u64, 0u64, mut values)
+        assert fxfb_near(values[20u64], 1.1f32, 0.0001f32)
+        assert fxfb_near(values[21u64], 0.75f32, 0.0001f32)
+        assert fxfb_near(values[22u64], 0.45f32, 0.0001f32)
+        assert fxfb_near(values[23u64], 0.8f32, 0.0001f32)
+        // Heat scale survives the curve and palette setters.
+        assert fxfb_near(values[24u64], 0.78f32, 0.0001f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_relief(16u64, 0.45f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_relief(0u64, -0.1f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_p3_at(16u64, 0.75f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_p3_at(0u64, -0.1f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_p3_at(0u64, 1.1f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_heat_scale(16u64, 0.78f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_heat_scale(0u64, -0.1f32)
+        assert !sang.render.gpu_fx_set_flipbook_palette_heat_scale(0u64, 8.1f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_relief(0u64, 0.0f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_p3_at(0u64, 0.0f32)
+        assert sang.render.gpu_fx_set_flipbook_palette_heat_scale(0u64, 0.0f32)
+        let _ = sang.core.render_api.GpuHost.read_f32(59u32, 4u64, 0u64, mut values)
+        assert values[22u64] == 0.0f32 && values[23u64] == 0.0f32
+        assert values[24u64] == 0.0f32
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_fx_flipbook: palette heat scale mirrors WGSL" {
+    // p0/p1 smoke tints, p2 ember, p3 flame, p4 core; gamma 1, core_start 0.75.
+    let pal: [math.Vec3; 5] = [
+        math.Vec3.new(0.1f32, 0.1f32, 0.1f32),
+        math.Vec3.new(0.2f32, 0.2f32, 0.2f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    ]
+    let curve = math.Vec4.new(1.0f32, 0.75f32, 0.0f32, 0.0f32)
+    // heat_scale 1.0 is the historical path: full heat reaches the core color.
+    let (rgb1, em1) = sang.render.fx_flip_palette_color(pal, curve, 1.0f32, 1.0f32, 0.0f32, 1.0f32)
+    assert fxfb_near(rgb1.x, 0.0f32, 0.0001f32) && fxfb_near(rgb1.y, 0.0f32, 0.0001f32) && fxfb_near(rgb1.z, 1.0f32, 0.0001f32)
+    assert fxfb_near(em1, 1.0f32, 0.0001f32)
+    // heat_scale 0.5 halves h before gamma: hc = 0.5, ember to flame, no core.
+    let (rgb2, em2) = sang.render.fx_flip_palette_color(pal, curve, 0.5f32, 1.0f32, 0.0f32, 1.0f32)
+    let ew = 0.9259259f32 // smoothstep(0, 0.6, 0.5)
+    assert fxfb_near(rgb2.x, 1.0f32 - ew, 0.001f32)
+    assert fxfb_near(rgb2.y, ew, 0.001f32)
+    assert fxfb_near(rgb2.z, 0.0f32, 0.001f32)
+    assert fxfb_near(em2, 0.5f32, 0.0001f32)
+    // heat_scale 0 forces h = 0: pure smoke mix(p0, p1, G), zero emission.
+    let (rgb0, em0) = sang.render.fx_flip_palette_color(pal, curve, 0.0f32, 1.0f32, 0.5f32, 1.0f32)
+    assert fxfb_near(rgb0.x, 0.15f32, 0.0001f32) && fxfb_near(rgb0.y, 0.15f32, 0.0001f32) && fxfb_near(rgb0.z, 0.15f32, 0.0001f32)
+    assert em0 == 0.0f32
+    // Clamping: heat 0.8 with scale 2.0 saturates to h = 1.0, same as scale 1.0.
+    let (rgbc, emc) = sang.render.fx_flip_palette_color(pal, curve, 2.0f32, 0.8f32, 0.0f32, 1.0f32)
+    assert rgbc.x == rgb1.x && rgbc.y == rgb1.y && rgbc.z == rgb1.z && emc == em1
+}
+

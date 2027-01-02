@@ -60,7 +60,8 @@ resource:
 | `RES_SENDING` | 2 | chunked send to the GPU host in progress |
 | `RES_ACTIVE` | 3 | registered, usable for drawing |
 | `RES_ERROR` | 4 | failure recorded (see below) |
-| `RES_RELEASED` | 5 | freed or cancelled, id is stale |
+| `RES_RELEASED` | 5 | freed or cancelled, id is stale (unmanaged entries) |
+| `RES_PENDING` | 6 | declared by `resource_request_zone`, waiting for the residency plan (managed entries) |
 
 `resource_state(reg, id)` returns the state (an unknown id reads as
 `RES_RELEASED`). `resource_model_id(reg, id)`, `resource_palette(reg, id)`
@@ -167,11 +168,24 @@ sending, as `resload.result ...` and per-model `resload.model ...` lines.
 
 ## Synchronous mode
 
-`sang.render.resource_load_sync(path, id)` does the whole pipeline on the
+`sang.render.resource_load_sync(path, id, base_level)` does the whole pipeline on the
 calling thread (same code path as the worker, minus the channels) and
 registers immediately through the one-shot upload APIs. It returns
 `SyncLoad { err: u64, message: str, model_id: u64, tex_ids: Vec<u64>, palette: Vec<math.Mat4> }`
 (`err == RES_ERR_NONE` on success, otherwise `message` explains the failure).
+
+Quality variants: `base_level` (0 = full quality, the default) skips the
+first mip levels of every texture of the model, bounded by each chain so a
+1x1 texture keeps its last level. The staged chain is the exact byte tail of
+the full chain (copied, never re-encoded), so level 0 stays bit-identical and
+`gpu_texture_register_staged` accepts the smaller chain unchanged. The async
+path carries the same level: `resource_request_level` stamps it on the request
+and `ResourceEntry.base_level` keeps it across re-emissions and hot reload.
+Measured on `assets/models/goblin.glb`: 5460 bytes of texture chains at level 0,
+1364 at level 1, 340 at level 2.
+`PendingTexture` keeps the source dimensions of the full chain (`src_width`,
+`src_height`, `src_levels`) before the truncation, so the residency quality
+policy can project the exact chain size of every level (review B4).
 Since V1.7 the synchronous loader pipeline (`resource_load_one`,
 `resource_load_sync`, `ResourceRequest`, `ResourceResult`,
 `PendingTexture`, `SyncLoad`, `RES_*`, `res_assign_slots`) lives in
@@ -193,7 +207,12 @@ dropped otherwise. `tex_ids` and `resource_tex_ids` include these
 synthetic indices, with zeroes in unused gaps. Staged registration adjusts an
 independent copy, so synchronous and progressive loads consume the same
 worker result and produce identical pixels and logical slots. Non-MASK textures
-use `GPU_TEX_ALPHA_ORIGINAL` and remain byte-identical.
+use `GPU_TEX_ALPHA_ORIGINAL` and remain byte-identical. Quality levels compose
+with the variants: the mip truncation happens first in the loader and each
+variant clones the already-truncated chain, so a `base_level` load registers
+variant textures with the truncated dimensions and a coverage adjustment
+computed from the truncated base level (test: MASK variants at quality level
+1 keep coverage and dimensions).
 
 Direct uploads can call
 `gpu_model_bind_alpha_textures(data, original_ids)`, which returns the bound
@@ -252,3 +271,29 @@ procedural decor; rigged groups use the same slot pool. The main thread
 registers staged textures with their normal flag and streams tangents and
 per-material normal parameters alongside vertices, indices, materials and
 slots.
+
+## Residency core (roadmap point 14)
+
+`sang/core/resources/residency.blood` is a pure, deterministic core (no GPU, no file, no clock) that decides what to load, keep, cancel and free for streamed assets, from per-zone priorities, RAM and VRAM sizes and budgets. `residency_plan` applies the decisions to the core and returns them (`ResidencyPlan { refused, load, keep, cancel, free }`); the caller executes them against the registry. After a non-refused plan the software counters satisfy `ram_used <= ram_budget` and `vram_used <= vram_budget`; when the strict minimum (pinned + current zone + warm in-flight or resident items) exceeds a budget the plan refuses with a typed reason instead of freeing what is in use or churning load/free at a zone edge; counter sums are checked too, so an overflowing budget arithmetic (two items of 2^63 bytes) is a typed refusal, never a trap. The current zone is mandatory, the preload zone (the next zone) is best-effort with the leftover budget, pinned items are never cancelled nor evicted, and a zone that stops being current or preload stays warm for `hysteresis_ticks` ticks and counts in the strict minimum while warm, so a player on a zone edge does not oscillate load/free (the budget always wins over warmth). Once the player has stayed in the current zone for `hysteresis_ticks` ticks, warm items of the other zones stop counting and become evictable, so the current zone always finishes loading at the latest `hysteresis_ticks` ticks after entering it; a refusal caused only by warm items is temporary (`WarmRam`/`WarmVram` with `wait_ticks`) rather than definitive. Eviction follows GreedyDual-Size (Cao and Irani, USITS 1997) with `h = cost / size * 1024 + L`, ties by zone priority then id. Budgets are software byte counters because WebGPU exposes no memory budget. Tests: `sang/core/resources/residency_tests.blood` (seeded trace included); API: `docs/api/residency.md`.
+
+The registry adds an automatic quality policy, off by default (`ResourceRegistry.quality_max` 0): when enabled, `resource_poll_resident` lowers mandatory entries one quality level while the hard VRAM minimum exceeds the budget (up to `quality_max`) instead of refusing, and raises one back only with `quality_margin` bytes of headroom, so an over-tight budget loads at reduced quality and a still over-tight one keeps the definitive typed refusal. Projections (review B4) keep the geometry bytes (`ResourceEntry.geom_bytes`) and move only the texture chain, at its exact measured per-level size (`ResourceEntry.chain_by_level`, measured at accept from the loader source dimensions kept on `PendingTexture`; quarter/times-4 heuristic before the first accept), so a texture-less model is never reloaded for nothing and a budget too tight for every level combination refuses immediately instead of churning reloads. The measured payload replaces the projection on accept; a quality change re-loads the entry, except that a visible (ACTIVE) entry is never re-leveled (review B3): its level and GPU id stay frozen while displayed and an over-tight budget shows the definitive readable refusal. Tests: the quality policy tests in `sang/host_tests/residency_tests.blood` (texture-less cyborg-rig, single-texture goblin, mixed CesiumMan).
+
+## Registry wiring (roadmap point 14)
+
+The residency core drives the registry through three entry points (`sang/core/resources/resources.blood`):
+
+- `resource_request_zone(reg, core, path, zone, ram, vram, cost)` declares a managed entry in `RES_PENDING` and declares the item in the core with size estimates; nothing is sent to the worker yet.
+- `resource_poll_resident(reg, core, req, res, budget_bytes)` drains results, syncs the core with the registry states, runs one `residency_plan` and applies it: `load` ids are sent to the worker (a revived `RES_RELEASED` managed entry returns to `RES_PENDING` first), `cancel` and `free` ids go through `resource_release`, then payload bytes are sent within `budget_bytes` exactly like `resource_poll`. On a typed refusal nothing is requested or freed, an in-progress send finishes, and `reg.last_refusal` carries the reason (1 RAM, 2 VRAM, 3 temporary warm RAM wait, 4 temporary warm VRAM wait) with `reg.last_refusal_wait` the ticks after which a temporary refusal is guaranteed to clear.
+- `resource_release(reg, id)` frees the GPU model and textures and drops the CPU payload; managed entries (zone != 0) return to `RES_PENDING` so the plan can request them again (revival), unmanaged entries become `RES_RELEASED` (stale id). It also clears `model_id`, so a released id never hands out a stale GPU handle.
+
+The core is synced with the registry on every poll: `ACTIVE` entries are marked loaded, `ERROR` entries release their reservation, `RELEASED` and `PENDING` entries are forgotten (`residency_forget`), and the measured payload bytes (`payload_bytes`, pushed once per entry via `bytes_synced`) replace the declared estimates with `residency_resize`. Only `RES_REQUESTED` entries accept a worker result, so late or duplicate results of revived entries are dropped; each emission also stamps a `generation` (entry, request and result field) and a result whose generation is not the current one of the entry is dropped, so a late result of a cancelled emission can never serve stale content after a new demand of the same id. An application that never calls `resource_poll_resident` keeps `resource_poll` behavior exactly; `reload_poll` now reuses `resource_release` for its swap and error paths.
+
+Proofs on the reference machine (host tests on the software GPU host): the old+new zone peak measures 658384 bytes, exactly the budget, with the old zone usable throughout the transition; 100 zone round-trips at a one-zone budget peak at 354752 bytes (the budget) with `bytes_read` == `bytes_sent` == 33222832 and every RAM/VRAM counter back exactly to baseline; from round 2 on, each round is additionally compared to its same-parity baseline (RAM/VRAM counters, live GPU counts, registry entries and internal Vec sizes), not only the final state; a refused array creation mid switch keeps the old zone active, preserves the error kind, GPU code and message, and leaks nothing; a cancelled in-flight load drops its late result. VRAM is software accounting only (WebGPU exposes no memory budget).
+
+Failed managed loads are retried a bounded number of times
+(`RESIDENCY_MAX_ATTEMPTS`, 3) with a growing wait in ticks driven by the
+core (`residency_mark_retry`: `retry_at = tick + failures`, never the
+clock); the plan does not re-request a definitively failed item
+(`resource_failed_final`, reason kept in `resource_error`, so the application
+can display the failure to the player), which removes the per-tick retry loop. `resource_release` resets the retry state and
+restarts the lifecycle.

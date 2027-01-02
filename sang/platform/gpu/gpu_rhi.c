@@ -177,6 +177,7 @@ typedef struct {
 	uint32_t timestamps;     // timestamps can be written between passes
 	float timestamp_period;  // nanoseconds per tick
 	uint32_t target_bgra;    // the target stores blue first
+	uint32_t texture_compression_bc; // BC1-7 texture formats are available
 } DeviceInfo;
 
 typedef struct { uint32_t width, height, layers, levels, format, usage; } TextureDesc;
@@ -329,6 +330,7 @@ static void set_device(WGPUDevice device) {
 	if (!device || !g.queue) return;
 	g.info.epoch = ++g.epochs;
 	g.info.rg11b10 = wgpuDeviceHasFeature(device, WGPUFeatureName_RG11B10UfloatRenderable) ? 1u : 0u;
+	g.info.texture_compression_bc = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionBC) ? 1u : 0u;
 	if (wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery) &&
 	    wgpuDeviceHasFeature(device, (WGPUFeatureName)WGPUNativeFeature_TimestampQueryInsideEncoders)) {
 		const float period = wgpuQueueGetTimestampPeriod(g.queue);
@@ -348,6 +350,7 @@ static WGPUTextureFormat format_of(uint32_t code) {
 		WGPUTextureFormat_Undefined, WGPUTextureFormat_RGBA8Unorm, WGPUTextureFormat_RGBA8UnormSrgb,
 		WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGBA32Float, WGPUTextureFormat_RGB10A2Unorm,
 		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float, WGPUTextureFormat_R8Unorm,
+		WGPUTextureFormat_BC3RGBAUnorm,
 	};
 	if (code & 0x80000000u) return (WGPUTextureFormat)(code & 0x7FFFFFFFu);
 	return code < sizeof(formats) / sizeof(formats[0]) ? formats[code] : WGPUTextureFormat_Undefined;
@@ -490,14 +493,26 @@ static uint64_t texel_bytes(WGPUTextureFormat format) {
 	}
 }
 
+static int is_bc3(WGPUTextureFormat format) {
+	return format == WGPUTextureFormat_BC3RGBAUnorm;
+}
+
+// BC3 stores 16 bytes per 4x4 block, including padded edge blocks.
+static uint64_t bc3_level_bytes(uint32_t width, uint32_t height) {
+	const uint64_t blocks_x = ((uint64_t)width + 3u) / 4u;
+	const uint64_t blocks_y = ((uint64_t)height + 3u) / 4u;
+	return blocks_x * blocks_y * 16u;
+}
+
 // Bytes of a texture with its whole mip chain (every level down to 1x1).
 static uint64_t texture_bytes(const TextureDesc *in) {
-	const uint64_t bpp = texel_bytes(format_of(in->format));
+	const WGPUTextureFormat format = format_of(in->format);
+	const uint64_t bpp = texel_bytes(format);
 	uint64_t total = 0u;
 	for (uint32_t level = 0u; level < in->levels; level++) {
 		const uint64_t w = (in->width >> level) ? (in->width >> level) : 1u;
 		const uint64_t h = (in->height >> level) ? (in->height >> level) : 1u;
-		total += w * h * bpp;
+		total += is_bc3(format) ? bc3_level_bytes((uint32_t)w, (uint32_t)h) : w * h * bpp;
 	}
 	return total * (in->layers ? in->layers : 1u);
 }
@@ -751,20 +766,33 @@ void sang_gpu_write_array(uint32_t buffer, uint32_t array) {
 }
 
 // Writes the first `layers` layers of a level, tightly packed one after the other.
-// Nothing is written when `size` does not cover them all.
+// BC3 copies use physical block extents (rounded up to whole 4x4 blocks) and
+// block-row byte counts. Nothing is written when `size` does not cover them all.
 static void write_texture(WGPUTexture t, uint32_t level, uint32_t width, uint32_t height, uint32_t layers,
                           const uint8_t *rgba, uint64_t size) {
 	// Inside the texture, so the sizes below cannot wrap.
 	if (!t || !g.queue || width > wgpuTextureGetWidth(t) || height > wgpuTextureGetHeight(t)) return;
-	const uint64_t bytes = (uint64_t)width * height * 4u * layers;
+	uint64_t bytes_per_row = (uint64_t)width * 4u;
+	uint64_t rows = height;
+	uint64_t layer_bytes = (uint64_t)width * height * 4u;
+	WGPUExtent3D extent = { width, height, layers };
+	if (is_bc3(wgpuTextureGetFormat(t))) {
+		// WebGPU validates compressed copies against the physical extent,
+		// rounded up to whole blocks, including 2x2 and 1x1 mip levels.
+		bytes_per_row = (((uint64_t)width + 3u) / 4u) * 16u;
+		rows = ((uint64_t)height + 3u) / 4u;
+		layer_bytes = bytes_per_row * rows;
+		extent.width = ((width + 3u) / 4u) * 4u;
+		extent.height = ((height + 3u) / 4u) * 4u;
+	}
+	const uint64_t bytes = layer_bytes * layers;
 	if (bytes == 0u || size < bytes) return;
 	WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 	to.texture = t;
 	to.mipLevel = level;
 	WGPUTexelCopyBufferLayout from = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-	from.bytesPerRow = width * 4u;
-	from.rowsPerImage = height;
-	const WGPUExtent3D extent = { width, height, layers };
+	from.bytesPerRow = (uint32_t)bytes_per_row;
+	from.rowsPerImage = (uint32_t)rows;
 	wgpuQueueWriteTexture(g.queue, &to, rgba, (size_t)bytes, &from, &extent);
 }
 
@@ -1014,9 +1042,9 @@ uint32_t sang_gpu_read(uint32_t buffer, uint64_t item, void *out, size_t count) 
 	return mapped ? 1u : 0u;
 }
 
-// Tightly packed rows of the first level.
-uint32_t sang_gpu_read_texture(uint32_t texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                               uint8_t *out, size_t size) {
+// Tightly packed rows of one layer / level.
+uint32_t sang_gpu_read_texture_layer(uint32_t texture, uint32_t x, uint32_t y, uint32_t layer, uint32_t level,
+                                     uint32_t width, uint32_t height, uint8_t *out, size_t size) {
 	WGPUTexture from = (WGPUTexture)get(K_TEXTURE, texture);
 	if (!g.device || !from || width == 0u || height == 0u) return 0u;
 	const size_t row = size / height;
@@ -1028,7 +1056,8 @@ uint32_t sang_gpu_read_texture(uint32_t texture, uint32_t x, uint32_t y, uint32_
 	if (encoder) {
 		WGPUTexelCopyTextureInfo source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 		source.texture = from;
-		source.origin = (WGPUOrigin3D){ x, y, 0u };
+		source.mipLevel = level;
+		source.origin = (WGPUOrigin3D){ x, y, layer };
 		WGPUTexelCopyBufferInfo target = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
 		target.buffer = to;
 		target.layout.bytesPerRow = stride;
@@ -1043,6 +1072,12 @@ uint32_t sang_gpu_read_texture(uint32_t texture, uint32_t x, uint32_t y, uint32_
 	}
 	if (to) wgpuBufferRelease(to);
 	return mapped ? 1u : 0u;
+}
+
+// Tightly packed rows of the first level, first layer.
+uint32_t sang_gpu_read_texture(uint32_t texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                               uint8_t *out, size_t size) {
+	return sang_gpu_read_texture_layer(texture, x, y, 0u, 0u, width, height, out, size);
 }
 
 // ---- hook --------------------------------------------------------------------
@@ -1161,6 +1196,10 @@ uint32_t sang_gpu_run(const uint32_t *words, size_t count) { (void)words; (void)
 uint32_t sang_gpu_read(uint32_t buffer, uint64_t item, void *out, size_t count) { (void)buffer; (void)item; (void)out; (void)count; return 0u; }
 uint32_t sang_gpu_read_texture(uint32_t texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint8_t *out, size_t size) {
 	(void)texture; (void)x; (void)y; (void)width; (void)height; (void)out; (void)size;
+	return 0u;
+}
+uint32_t sang_gpu_read_texture_layer(uint32_t texture, uint32_t x, uint32_t y, uint32_t layer, uint32_t level, uint32_t width, uint32_t height, uint8_t *out, size_t size) {
+	(void)texture; (void)x; (void)y; (void)layer; (void)level; (void)width; (void)height; (void)out; (void)size;
 	return 0u;
 }
 

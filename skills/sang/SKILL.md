@@ -113,7 +113,7 @@ the `@export("sang_gpu_frame")` hook in `sang/scene/render/gpu_hook.blood`
 `sang.render` (`sang/render/`, `caps: []`, test_caps `.Fs`, no FFI): GPU
 pipeline, HDR, water, shadows, post, textures, cameras (`Camera`,
 `OrthoCamera`, `OrbitCamera`), `ModelTransform`, WGSL shaders, the synchronous
-resource loader (`resource_load_one` / `resource_load_sync`, `RES_*`), the CPU
+resource loader (`resource_load_one` / `resource_load_sync`, `RES_*`, quality variants via `base_level`), the CPU
 triangle batcher (`ProcBatch`, `proc_batch_*`, including `proc_batch_cost`, the render
 cost of a batch computed without a GPU), `glb_gpu.blood`,
 `glb_render.blood`, `mesh.blood` and `mouse_host.blood` (host mouse adapters
@@ -200,7 +200,14 @@ the root `sang` package is gone.
   `sang.core.render_api`, `sang.render`, `math`): `resource_registry_new`,
   `resource_request`, `resource_poll`, `resource_state`, `resource_error`,
   `resource_worker_loop`, `reload_set_new`, `reload_poll` and the rest of
-  `resources.blood`/`reload.blood`. Its 15 host tests (providing `GpuHostLive`)
+  `resources.blood`/`reload.blood`, plus the pure residency core `residency.blood`
+  (roadmap point 14): `residency_new`, `residency_declare`, `residency_set_zone`,
+  `residency_set_preload`, `residency_plan` — zone priorities, RAM/VRAM budgets,
+  preload of the next zone, pinned items, definitive and temporary typed
+  refusals (WarmRam/WarmVram with wait_ticks), hysteresis with a settled-player
+  rule and GreedyDual-Size eviction, with 15 pure tests in `residency_tests.blood`, wired into the registry via `resource_request_zone`, `resource_poll_resident` and `resource_release`, plus the off-by-default automatic quality policy (`quality_max`/`quality_margin`: reduced-quality load instead of refusal, margin-gated upgrade) (18 host tests in `sang/host_tests/residency_tests.blood`: gating, eviction and revival, typed refusal, warm wait, stale GPU ids, measured peak, failure injection, 100 round-trips, cancel during load, quality level riding, reduced-quality load, refusal at the cap, margin-gated upgrade, 100 zone changes with the policy).
+  Content fingerprints are shared in `sang/core/resources/fingerprint.blood` (`fingerprint_file_digest`/`_u64`/`_hex`, used by hot reload and the CLI); the `sang` CLI generates and verifies the model manifest and the incremental import cache (`sang assets manifest [--check]`, `sang assets import`, tests in `cli/assets_tests.blood` and `sang/core/resources/fingerprint_tests.blood`).
+  Its 15 host tests (providing `GpuHostLive`)
   live in the program package `sang.host_tests` (`sang/host_tests/`).
   Documented gap: the current registry still uploads GLB data through
   `GpuHost`/`sang.render`; a generic GPU-free Core resource layer is future work.
@@ -279,7 +286,7 @@ let id = sang.render.gpu_upload_static_model(bound)
 // gpu_submit_static_instance(id, matrix, tint) with any Mat4.
 ```
 
-Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
+Resource loader (`resource_load_sync` / `resource_request` + `resource_poll`, quality level `base_level`): static scenes and rigged groups now carry base-color and normal textures (linear data), tangents and normal parameters. Scene model loading (`scene_load_models_sync`) uses this path automatically.
 
 Trap: normal-mapped GLBs refuse to load through the historical `sang.assets.gltf.glb_load_scene` (UnsupportedTexture) — that is expected; use the textured loader. Same for metallicRoughness, occlusion and emissive maps. The non-textured legacy `glb_load_model` path intentionally ignores textureInfo contents for pre-R6 compatibility; use a textured loader for validation or rendering.
 
@@ -526,6 +533,53 @@ cutout (see-through walls), and X-ray silhouettes. Enable per frame with
   global `decal_offset`. Zero (default) keeps it horizontal.
 - Strict validation: non-finite/out-of-bounds (including slopes) -> entire
   batch rejected.
+
+### Flipbook sprites (animated textured FX)
+
+- Upload a sheet with sang.render.gpu_fx_set_flipbook, choose a LINEAR RGB
+  palette with gpu_fx_set_flipbook_palette, then stage FxFlipbookSprite values
+  with gpu_fx_submit_flipbooks (legacy slots 0..3). R = heat, G = smoke light,
+  A = density.
+- On a device exposing texture-compression-bc, gpu_fx_flipbook_bc3_available
+  selects gpu_fx_set_flipbook_bc3_dds for a standard DDS DX10 BC3_UNORM array.
+  Each frame has its own complete mip chain. Keep the original PNG name/SHA
+  fields and add `fichier_bc3`/`sha256_bc3` so unsupported devices use the PNG
+  fallback (legacy RGBA deliveries remain supported); see docs/api/gpu-effects.md
+  for the exact container and byte budget.
+- Delivery manifest palette hex colors are sRGB. Convert them to linear
+  light before gpu_fx_set_flipbook_palette; R/G/A texture channels remain
+  UNORM data. Emission is applied once, then linear HDR goes through ACES.
+  The manifest `chaleur` field is the palette heat scale: pass it to
+  gpu_fx_set_flipbook_palette_heat_scale (h = sat(R * `chaleur`) before gamma,
+  the colorizer formula applied once; 1.0 is bit-identical, 0.0 smoke only).
+- For repacked relief sheets, R is alpha-weighted reference luminance on
+  one absolute animation scale, G is local relief and A is unchanged. Use
+  gpu_fx_set_flipbook_palette_relief and gpu_fx_set_flipbook_palette_p3_at
+  for opt-in fire relief and plateau removal; zero defaults are bit-identical.
+- Before BC3, run `python3 tools/flipbook_extend_rg.py SOURCE OUTPUT --workers 4`.
+  It filters each frame cell independently: integer A<26 receives R/G from
+  the confidence-weighted mean of eight neighbours, six passes with 0.85
+  decay. A and B stay byte-identical. Compress only afterwards, per frame
+  and mip. The delivery viewer reads `chaleur`/`gamma`/`coeur`/`hdr`/`relief`/`p3a` from JSON.
+- For a multi-layer effect, pass every FxFlipbookLayer to
+  gpu_fx_submit_flipbook_effect in one call (16 logical slots). The engine
+  sorts far-to-near, then explicit layer, then submission sequence, across lit
+  / unlit and additive / premultiplied sheets. time_offset is per layer.
+  Do not mix legacy and composed submission in one frame.
+- FxFlipbookSprite.thickness=0 keeps the exact flat card; 1 gives per-fragment
+  camera-facing ellipsoid depth and a short soft ground contact, with
+  intermediate values in between. Orthographic and perspective cameras are
+  supported; no inter-stage variables are added.
+- FxFlipbookSprite.erosion defaults to true and keeps the built-in end-of-life
+  erosion. Set it to false when the asset owns its fade (for example fondu_fin);
+  the default preserves every existing packed sprite word.
+- Thickness does not write transparent depth. Six-way lighting is optional per
+  slot via gpu_fx_set_flipbook_lighting and may use a smaller resolution than
+  the base sheet; see docs/api/gpu-effects.md for formats, budgets and limits.
+- Cost reductions are opt-in through FxFlipbookOptimizations (all false by
+  default): tight_rects uses per-frame alpha bounds and unions the two blended
+  frames, early_reject skips empty lighting fetches, and light_culling uses a
+  conservative eight-light mask. Set gpu_hdr_set_lights before effect submission.
 
 ## Textures / baseColor UVs
 
