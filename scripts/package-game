@@ -1,0 +1,1782 @@
+#!/usr/bin/env python3
+"""package-game -- build, check and smoke-test a standalone game archive.
+
+One command ships a game built on SANG: the program, the native libraries
+it needs beyond an explicit system whitelist, the assets it actually uses,
+every license (SANG, vendored dependencies, Blood SDK, assets, native
+libraries -- a missing license is an error), the help text, a stamped
+engine-version.txt (read first by sang.proofs.crash_engine_version) and a
+JSON manifest with the size and SHA-256 of every file.
+
+Usage:
+  scripts/package-game <game> [options]         build, package, verify, smoke
+  scripts/package-game package <game> [options] same, explicit subcommand
+  scripts/package-game verify <archive>         re-verify an archive
+  scripts/package-game --verify <archive>       alias of verify
+  scripts/package-game smoke <game> --root <dir>  run the out-of-repo protocol
+  scripts/package-game list                     list the described games
+
+Package options: --platform linux|windows, --out DIR, --binary PATH
+(package a prebuilt binary instead of building), --no-smoke, --no-mask,
+--json.
+
+Game descriptions live in scripts/games/<game>.json (see docs/packaging.md).
+Archives are reproducible: two builds from two different directories give
+the same archive SHA-256 (entries sorted by name, fixed mtime, uid/gid 0,
+empty owner names, fixed modes, gzip header without name or timestamp,
+fixed deflate level, fixed zip metadata). Deflate bytes depend on the zlib
+version, so bit-identical archives are guaranteed on the same toolchain.
+"""
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+import platform as host_platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+SCHEMA = 1
+FIXED_EPOCH = 315532800  # 1980-01-01T00:00:00Z; also the lowest zip date
+ZIP_DATE = (1980, 1, 1, 0, 0, 0)
+DEFLATE_LEVEL = 6
+GZIP_LEVEL = 9
+
+# Explicit whitelist of system-provided shared libraries (Linux). Anything
+# else the program needs must be bundled inside the archive, declared in the
+# game description and shipped with its license.
+SYSTEM_LIBS_LINUX = frozenset([
+    "linux-vdso.so.1", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
+    "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+    "libutil.so.1", "libresolv.so.2", "libnsl.so.1", "libgcc_s.so.1",
+    "libstdc++.so.6",
+    # Desktop system libraries a windowed wgpu program links against; they
+    # are provided by the OS, not bundled (see docs/packaging.md).
+    "libz.so.1", "libbz2.so.1.0", "libpng16.so.16", "libfreetype.so.6",
+    "libfontconfig.so.1", "libharfbuzz.so.0", "libgraphite2.so.3",
+    "libglib-2.0.so.0", "libpcre2-8.so.0", "libffi.so.8", "libexpat.so.1",
+    "libbrotlicommon.so.1", "libbrotlidec.so.1",
+    "libwayland-client.so.0", "libxkbcommon.so.0", "libxcb.so.1",
+    "libxcb-randr.so.0", "libXau.so.6", "libXdmcp.so.6",
+    # Loaded at runtime with dlopen by wgpu, not present in NEEDED.
+    "libvulkan.so.1",
+])
+
+# Explicit whitelist of system-provided DLLs (Windows), lowercase. The
+# api-ms-win-* / ext-ms-* forwarders are accepted by prefix.
+SYSTEM_DLLS_WINDOWS = frozenset([
+    "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "advapi32.dll",
+    "msvcrt.dll", "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll",
+    "combase.dll", "rpcrt4.dll", "ws2_32.dll", "gdi32.dll", "comdlg32.dll",
+    "imm32.dll", "winmm.dll", "version.dll", "setupapi.dll", "cfgmgr32.dll",
+    "propsys.dll", "iphlpapi.dll", "userenv.dll", "dxgi.dll", "d3d12.dll",
+    "d3d11.dll", "avrt.dll", "mmdevapi.dll", "wintrust.dll", "crypt32.dll",
+    "bcrypt.dll", "ncrypt.dll", "sechost.dll", "uxtheme.dll", "dwmapi.dll",
+])
+
+# Byte patterns that must never appear in a shipped file, text or binary.
+LOCAL_PATH_PATTERNS = [b"/home/", b"/Users/", b"~/Work", b"blood-tmp/"]
+WINDOWS_PATH_PATTERNS = [b"C:\\", b"D:\\"]
+
+PROTOCOLS = ("courier", "waves", "viewer")
+
+# Marker content simulating a brutal end for the waves smoke protocol:
+# "running <pid>" with a pid that cannot be alive (above the typical
+# pid_max); on systems without /proc any non-clean marker counts as brutal.
+BRUTAL_MARKER = "running 4000000000"
+
+
+class PackageError(Exception):
+    """A packaging control failed; the message says exactly what and where."""
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def norm_arch():
+    m = host_platform.machine().lower()
+    return {"amd64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64",
+            "arm64": "arm64"}.get(m, m)
+
+
+def eol(platform):
+    return "\r\n" if platform == "windows" else "\n"
+
+
+def run_capture(cmd, cwd=None, env=None, timeout=600):
+    p = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=timeout)
+    return (p.returncode, p.stdout.decode("utf-8", "replace"),
+            p.stderr.decode("utf-8", "replace"))
+
+
+def sh_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+# --------------------------------------------------------------------------
+# Game description
+# --------------------------------------------------------------------------
+
+REQUIRED_KEYS = ("name", "entry", "binary", "root", "protocol")
+
+
+def load_description(name, scripts_dir):
+    path = os.path.join(scripts_dir, "games", name + ".json")
+    if not os.path.isfile(path):
+        raise PackageError("unknown game %r: no description at %s" % (name, path))
+    with open(path, encoding="utf-8") as f:
+        desc = json.load(f)
+    for key in REQUIRED_KEYS:
+        if key not in desc:
+            raise PackageError("description %s: missing key %r" % (path, key))
+    if desc["name"] != name:
+        raise PackageError("description %s: name %r does not match the file name"
+                           % (path, desc["name"]))
+    if desc["protocol"] not in PROTOCOLS:
+        raise PackageError("description %s: unknown protocol %r (expected one of %s)"
+                           % (path, desc["protocol"], ", ".join(PROTOCOLS)))
+    desc.setdefault("version", "0.0.0")
+    desc.setdefault("save_app", None)
+    desc.setdefault("help_args", None)
+    desc.setdefault("args", {})
+    desc.setdefault("expect", {})
+    desc.setdefault("assets", [])
+    desc.setdefault("native_libs", [])
+    desc.setdefault("licenses", [])
+    return desc
+
+
+def per_platform(value, platform):
+    """A description list, or a platform-keyed mapping of lists."""
+    if isinstance(value, dict):
+        return value.get(platform, [])
+    return value
+
+
+def list_games(scripts_dir):
+    games_dir = os.path.join(scripts_dir, "games")
+    if not os.path.isdir(games_dir):
+        return []
+    return sorted(fn[:-5] for fn in os.listdir(games_dir) if fn.endswith(".json"))
+
+
+# --------------------------------------------------------------------------
+# Toolchain and repository identity
+# --------------------------------------------------------------------------
+
+SDK_LICENSE_FILES = ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt")
+
+
+def sdk_dir_for(blood_path):
+    """The SDK directory holding the Blood license files: the directory of
+    the blood binary or one of its parents (a bin/ layout keeps them one
+    level up)."""
+    d = os.path.dirname(os.path.realpath(blood_path))
+    for _ in range(4):
+        if all(os.path.isfile(os.path.join(d, name)) for name in SDK_LICENSE_FILES):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return os.path.dirname(os.path.realpath(blood_path))
+
+
+def find_blood():
+    candidates = []
+    if os.environ.get("BLOOD_BIN_DIR"):
+        candidates.append(os.path.join(os.environ["BLOOD_BIN_DIR"], "blood"))
+    # The per-user SDK first: a PATH shim may point at a blood without its
+    # license files next to it.
+    candidates.append(os.path.expanduser(os.path.join("~", ".blood", "bin", "blood")))
+    found = shutil.which("blood")
+    if found:
+        candidates.append(found)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            real = os.path.realpath(cand)
+            return real, sdk_dir_for(real)
+    raise PackageError("blood not found: set BLOOD_BIN_DIR or put blood on PATH")
+
+
+def blood_version(blood):
+    code, out, err = run_capture([blood, "--version"])
+    m = re.search(r"blood\s+(\d+\.\d+\.\d+)", out)
+    if code != 0 or not m:
+        raise PackageError("cannot parse blood --version: %r %r" % (out, err))
+    return m.group(1)
+
+
+def workspace_toolchain(repo_root):
+    path = os.path.join(repo_root, "workspace.blood")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        m = re.search(r'toolchain:\s*"([^"]+)"', f.read())
+    return m.group(1) if m else None
+
+
+def git_commit(repo_root):
+    code, out, err = run_capture(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    commit = out.strip()
+    if code != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise PackageError("cannot read the repository commit: %r %r" % (out, err))
+    return commit
+
+
+# --------------------------------------------------------------------------
+# Build
+# --------------------------------------------------------------------------
+
+# Same role as tools/wgpu-cc, but the runpath is $ORIGIN-relative so the
+# packaged binary embeds no build-machine path; bundled native libraries
+# are found in lib/ next to the program.
+CC_WRAPPER = """#!/bin/sh
+# Generated by scripts/package-game. See docs/packaging.md.
+set -eu
+prefix="${WGPU_NATIVE_ROOT:-$HOME/.local/wgpu-native}"
+real_cc="${BLOOD_REAL_CC:-clang}"
+case "${1:-}" in
+    -v|--version) exec "$real_cc" "$@" ;;
+esac
+exec "$real_cc" \
+    -Wno-unused-command-line-argument \
+    -DUI_LINUX_HAS_WGPU=1 \
+    -I"$prefix/include" \
+    -L"$prefix/lib" \
+    -Wl,-rpath,'$ORIGIN/lib' \
+    "$@"
+"""
+
+
+def build_binary(desc, repo_root, out_path, platform, work_dir, blood):
+    env = dict(os.environ)
+    env["PATH"] = os.path.dirname(blood) + os.pathsep + env.get("PATH", "")
+    cmd = [blood, "build", desc["entry"], "--release"]
+    if platform == "linux":
+        wrapper = os.path.join(work_dir, "package-game-cc")
+        with open(wrapper, "w") as f:
+            f.write(CC_WRAPPER)
+        os.chmod(wrapper, 0o755)
+        env["BLOOD_CC"] = wrapper
+        cmd.append("--offline")
+    cmd += ["-o", out_path]
+    code, out, err = run_capture(cmd, cwd=repo_root, env=env, timeout=3600)
+    if code != 0:
+        raise PackageError("blood build of %s failed (exit %d):\n%s\n%s"
+                           % (desc["entry"], code, out[-4000:], err[-4000:]))
+    if not os.path.isfile(out_path):
+        raise PackageError("blood build reported success but %s is missing" % out_path)
+
+
+# --------------------------------------------------------------------------
+# Staging
+# --------------------------------------------------------------------------
+
+# Environment variables expanded in description sources, with the default
+# used when the variable is unset (same default as tools/wgpu-cc).
+SOURCE_ENV_DEFAULTS = {
+    "WGPU_NATIVE_ROOT": lambda: os.path.expanduser(
+        os.path.join("~", ".local", "wgpu-native")),
+}
+
+
+def expand_source(src, repo_root):
+    def repl(m):
+        name = m.group(1) or m.group(2)
+        if name in os.environ:
+            return os.environ[name]
+        if name in SOURCE_ENV_DEFAULTS:
+            return SOURCE_ENV_DEFAULTS[name]()
+        return m.group(0)
+    s = re.sub(r"\$(\w+)|\$\{(\w+)\}", repl, src)
+    if not os.path.isabs(s):
+        s = os.path.join(repo_root, s)
+    return s
+
+
+def isolated_env(platform, home, tmp):
+    if platform == "windows":
+        env = {
+            "PATH": r"C:\Windows\System32",
+            "HOME": home,
+            "USERPROFILE": home,
+            "APPDATA": os.path.join(home, "AppData", "Roaming"),
+            "TEMP": tmp,
+            "TMP": tmp,
+        }
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        return env
+    return {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": tmp, "LANG": "C"}
+
+
+def stage_game(desc, ctx, stage_parent, binary_src, platform):
+    root_name = desc["root"]
+    game_dir = os.path.join(stage_parent, root_name)
+    os.makedirs(game_dir)
+    files = []  # (absolute path, archive-relative posix path, mode)
+
+    def put(abs_src, rel, mode=0o644, text=None):
+        dest = os.path.join(game_dir, *rel.split("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if text is not None:
+            with open(dest, "w", newline="") as f:
+                f.write(text)
+        else:
+            if not os.path.isfile(abs_src):
+                raise PackageError("missing required file %s (for %s)" % (abs_src, rel))
+            shutil.copyfile(abs_src, dest)
+        os.chmod(dest, mode)
+        files.append((dest, rel, mode))
+
+    bin_rel = desc["binary"] + (".exe" if platform == "windows" else "")
+    put(binary_src, bin_rel, 0o755)
+    put(None, "engine-version.txt", text=ctx["engine_version"] + eol(platform))
+
+    repo = ctx["repo_root"]
+    put(os.path.join(repo, "LICENSE"), "LICENSE")
+    put(os.path.join(repo, "vendor", "LICENSE"), "licenses/vendor/LICENSE")
+    put(os.path.join(repo, "vendor", "NOTICE.md"), "licenses/vendor/NOTICE.md")
+    for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"):
+        put(os.path.join(ctx["sdk_dir"], name), "licenses/blood/" + name)
+
+    for lic in per_platform(desc["licenses"], platform):
+        put(expand_source(lic["source"], repo), lic["dest"])
+
+    for asset in per_platform(desc["assets"], platform):
+        put(expand_source(asset["source"], repo), asset["dest"])
+        require_license(game_dir, asset.get("license"), asset["dest"])
+
+    for lib in per_platform(desc["native_libs"], platform):
+        put(expand_source(lib["source"], repo), lib["dest"], 0o755)
+        require_license(game_dir, lib.get("license"), lib["dest"])
+
+    # The help run comes last: a program that hard-links a bundled native
+    # library needs lib/ (or the DLL next to it) in place before it starts.
+    if desc.get("help_args"):
+        help_home = os.path.join(ctx["work_dir"], "help-home")
+        help_tmp = os.path.join(ctx["work_dir"], "help-tmp")
+        os.makedirs(help_home, exist_ok=True)
+        os.makedirs(help_tmp, exist_ok=True)
+        code, out, err = run_capture(
+            [os.path.join(game_dir, bin_rel)] + list(desc["help_args"]),
+            cwd=game_dir, env=isolated_env(platform, help_home, help_tmp))
+        if code != 0:
+            raise PackageError("help run of %s failed (exit %d): %s%s"
+                               % (bin_rel, code, out[-2000:], err[-2000:]))
+        text = (out + err).replace("\r\n", "\n").replace("\n", eol(platform))
+        put(None, "HELP.txt", text=text)
+
+    return game_dir, files, bin_rel
+
+
+def require_license(game_dir, lic_rel, what):
+    if not lic_rel:
+        raise PackageError("%s is shipped without a declared license" % what)
+    if not os.path.isfile(os.path.join(game_dir, *lic_rel.split("/"))):
+        raise PackageError("missing license file %s required by %s" % (lic_rel, what))
+
+
+# --------------------------------------------------------------------------
+# Controls
+# --------------------------------------------------------------------------
+
+def control_local_paths(game_dir, platform, extra_patterns):
+    patterns = list(LOCAL_PATH_PATTERNS)
+    patterns += [p.encode("utf-8") for p in extra_patterns if p]
+    if platform == "windows":
+        patterns += WINDOWS_PATH_PATTERNS
+    bad = []
+    for dp, dns, fns in os.walk(game_dir):
+        for fn in sorted(fns):
+            path = os.path.join(dp, fn)
+            data = read_bytes(path)
+            for pat in patterns:
+                if pat and pat in data:
+                    bad.append((os.path.relpath(path, game_dir),
+                                pat.decode("utf-8", "replace")))
+    if bad:
+        raise PackageError(
+            "local path pattern(s) found in staged files:\n"
+            + "\n".join("  %s: %r" % item for item in bad[:20]))
+
+
+def parse_objdump_needed(text):
+    """NEEDED entries of an objdump -p dump; the readelf -d format is
+    accepted too so both tools can feed the control."""
+    names = []
+    for line in text.splitlines():
+        m = re.search(r"\(NEEDED\)\s+Shared library: \[(.+)\]", line)
+        if m:
+            names.append(m.group(1))
+            continue
+        m = re.match(r"\s*NEEDED\s+(\S+)\s*$", line)
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def parse_ldd(text):
+    resolved = {}
+    for line in text.splitlines():
+        line = line.strip()
+        m = re.match(r"(\S+)\s+=>\s+(\S+)", line)
+        if m:
+            resolved[m.group(1)] = None if m.group(2) == "not" else m.group(2)
+            continue
+        m = re.match(r"(\S+)\s+\(0x[0-9a-fA-F]+\)", line)
+        if m:
+            resolved.setdefault(m.group(1), "vdso")
+    return resolved
+
+
+def parse_objdump_dlls(text):
+    return re.findall(r"DLL Name:\s*(\S+)", text)
+
+
+def windows_dll_whitelisted(name):
+    low = name.lower()
+    return (low in SYSTEM_DLLS_WINDOWS or low.startswith("api-ms-win-")
+            or low.startswith("ext-ms-"))
+
+
+def control_native_libs(binary_path, game_dir, platform, declared):
+    """Every needed native library is either whitelisted system or bundled,
+    and every declared bundled library is really linked (unless dlopen)."""
+    declared_dests = [lib["dest"] for lib in declared]
+    if platform == "linux":
+        code, out, err = run_capture(["objdump", "-p", binary_path])
+        if code != 0:
+            raise PackageError("objdump -p failed on %s: %s" % (binary_path, err))
+        needed = parse_objdump_needed(out)
+        code, ldd_out, ldd_err = run_capture(["ldd", binary_path], cwd=game_dir)
+        if code != 0:
+            raise PackageError("ldd failed on %s: %s" % (binary_path, ldd_err))
+        resolved = parse_ldd(ldd_out)
+        problems = []
+        real_game = os.path.realpath(game_dir)
+        for name in needed:
+            path = resolved.get(name)
+            if name in SYSTEM_LIBS_LINUX:
+                if path is None:
+                    problems.append("%s is whitelisted but not found" % name)
+                continue
+            if path is None:
+                problems.append("%s is not found" % name)
+                continue
+            real_path = os.path.realpath(path)
+            if real_path.startswith(real_game + os.sep):
+                rel = os.path.relpath(real_path, real_game).replace(os.sep, "/")
+                if rel not in declared_dests:
+                    problems.append("%s resolves inside the package (%s) but is not "
+                                    "declared in native_libs" % (name, rel))
+                continue
+            problems.append("%s resolves to %s, outside the package and not in the "
+                            "system whitelist" % (name, path))
+        for lib in declared:
+            if lib.get("dlopen"):
+                continue
+            soname = os.path.basename(lib["dest"])
+            if soname not in needed:
+                problems.append(
+                    "declared native library %s is not in NEEDED: the build "
+                    "did not link it (an optional= library is skipped "
+                    "silently when the linker cannot find it)" % soname)
+        if problems:
+            raise PackageError("native library control failed:\n  "
+                               + "\n  ".join(problems))
+        return needed
+    objdump = shutil.which("objdump")
+    if not objdump:
+        print("note: objdump not available; the Windows DLL whitelist is skipped "
+              "(the smoke launch still proves startup)", file=sys.stderr)
+        return []
+    code, out, err = run_capture([objdump, "-p", binary_path])
+    if code != 0:
+        raise PackageError("objdump -p failed on %s: %s" % (binary_path, err))
+    dlls = parse_objdump_dlls(out)
+    problems = []
+    for dll in dlls:
+        if windows_dll_whitelisted(dll):
+            continue
+        if os.path.isfile(os.path.join(game_dir, dll)):
+            if dll not in declared_dests:
+                problems.append("DLL %s is bundled but not declared in native_libs" % dll)
+            continue
+        problems.append("DLL %s is neither in the system whitelist nor bundled "
+                        "next to the program" % dll)
+    for lib in declared:
+        if lib.get("dlopen"):
+            continue
+        dll = os.path.basename(lib["dest"]).lower()
+        if dll not in [d.lower() for d in dlls]:
+            problems.append("declared DLL %s is not linked by the program"
+                            % os.path.basename(lib["dest"]))
+    if problems:
+        raise PackageError("native library control failed:\n  " + "\n  ".join(problems))
+    return dlls
+
+
+# --------------------------------------------------------------------------
+# Manifest
+# --------------------------------------------------------------------------
+
+def build_manifest(desc, ctx, game_dir, platform, files):
+    entries = []
+    for dest, rel, mode in sorted(files, key=lambda item: item[1]):
+        entries.append({"path": rel, "size": os.path.getsize(dest),
+                        "sha256": sha256_file(dest)})
+    manifest = {
+        "schema": SCHEMA,
+        "game": desc["name"],
+        "version": desc["version"],
+        "commit": ctx["commit"],
+        "blood_version": ctx["blood_version"],
+        "engine_version": ctx["engine_version"],
+        "platform": platform,
+        "arch": ctx["arch"],
+        "packager": "scripts/package-game",
+        "files": entries,
+    }
+    text = json.dumps(manifest, indent=2, sort_keys=True) + eol(platform)
+    mpath = os.path.join(game_dir, "manifest.json")
+    with open(mpath, "w", newline="") as f:
+        f.write(text)
+    return mpath, manifest
+
+
+# --------------------------------------------------------------------------
+# Reproducible archives
+# --------------------------------------------------------------------------
+
+def iter_stage_entries(game_dir, root_name, modes):
+    entries = []
+    for dp, dns, fns in os.walk(game_dir):
+        dns.sort()
+        for d in dns:
+            full = os.path.join(dp, d)
+            rel = os.path.relpath(full, game_dir).replace(os.sep, "/")
+            entries.append((root_name + "/" + rel + "/", full, True, 0o755))
+        for fn in sorted(fns):
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, game_dir).replace(os.sep, "/")
+            entries.append((root_name + "/" + rel, full, False,
+                            modes.get(rel, 0o644)))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def write_tar_gz(game_dir, root_name, out_path, modes):
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=GZIP_LEVEL,
+                       fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w",
+                          format=tarfile.USTAR_FORMAT) as tar:
+            for arc, full, is_dir, mode in iter_stage_entries(game_dir, root_name, modes):
+                ti = tarfile.TarInfo(arc)
+                ti.mtime = FIXED_EPOCH
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                ti.mode = mode
+                if is_dir:
+                    ti.type = tarfile.DIRTYPE
+                    ti.size = 0
+                    tar.addfile(ti)
+                else:
+                    ti.size = os.path.getsize(full)
+                    with open(full, "rb") as f:
+                        tar.addfile(ti, f)
+    with open(out_path, "wb") as f:
+        f.write(buf.getvalue())
+
+
+def write_zip(game_dir, root_name, out_path, modes):
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED,
+                         compresslevel=DEFLATE_LEVEL) as zf:
+        for arc, full, is_dir, mode in iter_stage_entries(game_dir, root_name, modes):
+            zi = zipfile.ZipInfo(arc, date_time=ZIP_DATE)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = 3
+            zi.external_attr = (mode & 0xFFFF) << 16
+            if is_dir:
+                zi.external_attr |= 0x10
+                zf.writestr(zi, b"")
+            else:
+                with open(full, "rb") as f:
+                    zf.writestr(zi, f.read())
+
+
+def write_archive(game_dir, root_name, out_path, platform, modes):
+    if platform == "windows":
+        write_zip(game_dir, root_name, out_path, modes)
+    else:
+        write_tar_gz(game_dir, root_name, out_path, modes)
+
+
+# --------------------------------------------------------------------------
+# Archive safety, extraction, verification
+# --------------------------------------------------------------------------
+
+def check_member_name(name):
+    problems = []
+    if not name:
+        problems.append("empty name")
+        return problems
+    if name.startswith("/") or name.startswith("\\"):
+        problems.append("absolute path")
+    if re.match(r"^[A-Za-z]:", name):
+        problems.append("drive letter")
+    if "\\" in name:
+        problems.append("backslash separator")
+    parts = name.split("/")
+    if any(part == ".." for part in parts):
+        problems.append("parent segment")
+    return problems
+
+
+def archive_safety(archive_path):
+    problems = []
+    if archive_path.endswith(".zip"):
+        with zipfile.ZipFile(archive_path) as zf:
+            for zi in zf.infolist():
+                for p in check_member_name(zi.filename):
+                    problems.append("%s: %s" % (zi.filename, p))
+                mode = (zi.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    problems.append("%s: symlink entry" % zi.filename)
+    else:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for m in tf.getmembers():
+                for p in check_member_name(m.name):
+                    problems.append("%s: %s" % (m.name, p))
+                if m.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+                    problems.append("%s: non-regular entry (type %r)" % (m.name, m.type))
+    return problems
+
+
+def extract_archive(archive_path, dest):
+    problems = archive_safety(archive_path)
+    if problems:
+        raise PackageError("unsafe archive %s:\n  %s"
+                           % (archive_path, "\n  ".join(problems[:20])))
+    os.makedirs(dest, exist_ok=True)
+    if archive_path.endswith(".zip"):
+        with zipfile.ZipFile(archive_path) as zf:
+            for zi in zf.infolist():
+                target = os.path.join(dest, *zi.filename.split("/"))
+                if zi.filename.endswith("/"):
+                    os.makedirs(target, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(zi) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                mode = (zi.external_attr >> 16) & 0o777
+                if mode:
+                    os.chmod(target, mode)
+    else:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for m in tf.getmembers():
+                target = os.path.join(dest, *m.name.split("/"))
+                if m.isdir():
+                    os.makedirs(target, exist_ok=True)
+                elif m.isfile():
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with tf.extractfile(m) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.chmod(target, m.mode & 0o777)
+                else:
+                    raise PackageError("unsupported entry %s in %s"
+                                       % (m.name, archive_path))
+
+
+def verify_extracted(extract_dir, platform):
+    """Check the manifest against the extracted tree; return (manifest, errors)."""
+    manifests = []
+    for dp, dns, fns in os.walk(extract_dir):
+        if "manifest.json" in fns:
+            manifests.append(os.path.join(dp, "manifest.json"))
+    if len(manifests) != 1:
+        raise PackageError("expected exactly one manifest.json in %s, found %d"
+                           % (extract_dir, len(manifests)))
+    mpath = manifests[0]
+    mdir = os.path.dirname(mpath)
+    with open(mpath, encoding="utf-8") as f:
+        manifest = json.load(f)
+    errors = []
+    listed = set()
+    for entry in manifest.get("files", []):
+        rel = entry.get("path", "")
+        if (not rel or os.path.isabs(rel) or "\\" in rel
+                or ".." in rel.split("/")):
+            errors.append("manifest path is unsafe: %r" % rel)
+            continue
+        path = os.path.join(mdir, *rel.split("/"))
+        if not os.path.isfile(path):
+            errors.append("file listed in the manifest is missing: %s" % rel)
+            continue
+        listed.add(rel)
+        size = os.path.getsize(path)
+        if size != entry.get("size"):
+            errors.append("size mismatch on %s: %d != %d"
+                          % (rel, size, entry.get("size")))
+        digest = sha256_file(path)
+        if digest != entry.get("sha256"):
+            errors.append("sha256 mismatch on %s" % rel)
+    actual = set()
+    for dp, dns, fns in os.walk(mdir):
+        for fn in fns:
+            rel = os.path.relpath(os.path.join(dp, fn), mdir).replace(os.sep, "/")
+            if rel != "manifest.json":
+                actual.add(rel)
+    for rel in sorted(actual - listed):
+        errors.append("file added after packaging (not in manifest): %s" % rel)
+    for rel in sorted(listed - actual):
+        errors.append("file removed after packaging (listed in manifest): %s" % rel)
+    patterns = list(LOCAL_PATH_PATTERNS)
+    if platform == "windows":
+        patterns += WINDOWS_PATH_PATTERNS
+    for dp, dns, fns in os.walk(mdir):
+        for fn in sorted(fns):
+            path = os.path.join(dp, fn)
+            data = read_bytes(path)
+            for pat in patterns:
+                if pat and pat in data:
+                    errors.append("local path pattern %r in extracted file %s"
+                                  % (pat.decode("utf-8", "replace"),
+                                     os.path.relpath(path, mdir)))
+    return manifest, errors
+
+
+def verify_archive(archive_path, work_dir, platform=None):
+    if platform is None:
+        platform = "windows" if archive_path.endswith(".zip") else "linux"
+    extract_dir = os.path.join(work_dir, "extract")
+    if os.path.exists(extract_dir):
+        shutil.rmtree(extract_dir)
+    extract_archive(archive_path, extract_dir)
+    return verify_extracted(extract_dir, platform)
+
+
+# --------------------------------------------------------------------------
+# Out-of-repository smoke test
+# --------------------------------------------------------------------------
+
+_UNSHARE_OK = None
+
+
+def unshare_ok():
+    global _UNSHARE_OK
+    if _UNSHARE_OK is None:
+        if not shutil.which("unshare"):
+            _UNSHARE_OK = False
+        else:
+            code, _, _ = run_capture(["unshare", "-rm", "true"], timeout=60)
+            _UNSHARE_OK = (code == 0)
+    return _UNSHARE_OK
+
+
+def make_mask_runner(work_dir, cwd, env, mask_paths, tag):
+    empty = os.path.join(work_dir, "mask-empty")
+    os.makedirs(empty, exist_ok=True)
+    lines = ["#!/bin/sh"]
+    for path in mask_paths:
+        lines.append('mount --bind %s %s || echo "warning: cannot mask %s" >&2'
+                     % (sh_quote(empty), sh_quote(path), sh_quote(path)))
+    lines.append("cd %s || exit 4" % sh_quote(cwd))
+    assignments = " ".join("%s=%s" % (k, sh_quote(v)) for k, v in sorted(env.items()))
+    lines.append('exec env -i %s "$@"' % assignments)
+    runner = os.path.join(work_dir, "mask-runner-%s.sh" % tag)
+    with open(runner, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(runner, 0o755)
+    return runner
+
+
+def save_dir_for(platform, home, app):
+    if platform == "windows":
+        return os.path.join(home, "AppData", "Roaming", app)
+    return os.path.join(home, ".local", "share", app)
+
+
+def parse_status_tick(out):
+    m = re.search(r"^status=\S+ tick=(\d+)", out, re.MULTILINE)
+    return int(m.group(1)) if m else None
+
+
+def smoke(desc, ctx, root_dir, work_dir, platform, mask=True):
+    """Run the game protocol from an extracted archive, outside the repo."""
+    home = os.path.join(work_dir, "home")
+    tmp = os.path.join(work_dir, "tmp")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(tmp, exist_ok=True)
+    env = isolated_env(platform, home, tmp)
+    bin_rel = desc["binary"] + (".exe" if platform == "windows" else "")
+    binary = os.path.join(root_dir, bin_rel)
+    if not os.path.isfile(binary):
+        raise PackageError("smoke: program missing at %s" % binary)
+    try:
+        with open(os.path.join(root_dir, "engine-version.txt"), encoding="utf-8") as f:
+            engine_version = f.read().strip()
+    except OSError as e:
+        raise PackageError("smoke: cannot read engine-version.txt in %s (%s)"
+                           % (root_dir, e))
+    if not engine_version:
+        raise PackageError("smoke: engine-version.txt is empty in %s" % root_dir)
+
+    masked = []
+    mask_on = False
+    if mask and platform == "linux":
+        if unshare_ok():
+            candidates = [ctx["repo_root"], ctx["sdk_dir"],
+                          os.path.dirname(ctx["sdk_dir"])]
+            wgpu = os.environ.get("WGPU_NATIVE_ROOT") or os.path.expanduser(
+                os.path.join("~", ".local", "wgpu-native"))
+            candidates.append(wgpu)
+            extra = os.environ.get("PACKAGE_GAME_MASK", "")
+            candidates += [p for p in extra.split(os.pathsep) if p]
+            seen = set()
+            for p in candidates:
+                real = os.path.realpath(p)
+                if real in seen or not os.path.isdir(real):
+                    continue
+                seen.add(real)
+                if os.path.realpath(root_dir).startswith(real + os.sep) \
+                        or os.path.realpath(work_dir).startswith(real + os.sep):
+                    print("note: not masking %s (contains the smoke directory)"
+                          % p, file=sys.stderr)
+                    continue
+                masked.append(real)
+            mask_on = True
+        else:
+            print("note: unshare unavailable; running the smoke without mount "
+                  "masking (minimal environment only)", file=sys.stderr)
+
+    runners = {}
+
+    def runner_for(cwd, extra_env):
+        key = (cwd, tuple(sorted(extra_env.items())))
+        if key not in runners:
+            e = dict(env)
+            e.update(extra_env)
+            runners[key] = make_mask_runner(work_dir, cwd, e, masked,
+                                            "r%d" % len(runners))
+        return runners[key]
+
+    def run_game(args, cwd=None, extra_env=None, binary_path=None):
+        run_cwd = cwd or root_dir
+        extra_env = extra_env or {}
+        bin_path = binary_path or binary
+        if mask_on:
+            runner = runner_for(run_cwd, extra_env)
+            cmd = ["unshare", "-rm", "sh", runner, bin_path] + [str(a) for a in args]
+            return run_capture(cmd, cwd=run_cwd, timeout=180)
+        e = dict(env)
+        e.update(extra_env)
+        return run_capture([bin_path] + [str(a) for a in args], cwd=run_cwd,
+                           env=e, timeout=180)
+
+    steps = []
+    protocol = desc["protocol"]
+    expect = desc.get("expect", {})
+    args_map = desc.get("args", {})
+
+    if protocol == "courier":
+        play = args_map.get("play")
+        if not play:
+            raise PackageError("description %s: protocol courier needs args.play"
+                               % desc["name"])
+        code, out, err = run_game(play)
+        if code != 0:
+            raise PackageError("smoke courier play exit %d: %s%s"
+                               % (code, out[-2000:], err[-2000:]))
+        line = out.strip().splitlines()[-1] if out.strip() else ""
+        try:
+            data = json.loads(line)
+        except ValueError:
+            raise PackageError("smoke courier: stdout is not JSON: %r" % out[-500:])
+        for key, want in expect.items():
+            if data.get(key) != want:
+                raise PackageError("smoke courier: expected %s=%r, got %r"
+                                   % (key, want, data.get(key)))
+        code2, out2, _ = run_game(play)
+        if code2 != 0 or out2 != out:
+            raise PackageError("smoke courier: relaunch gave a different result "
+                               "(exit %d)" % code2)
+        steps.append({"step": "play", "exit": code, "out": line})
+        steps.append({"step": "relaunch", "exit": code2, "identical": True})
+        return steps
+
+    if protocol == "waves":
+        app = desc.get("save_app")
+        if not app:
+            raise PackageError("description %s: protocol waves needs save_app"
+                               % desc["name"])
+        save_dir = save_dir_for(platform, home, app)
+        sav = os.path.join(save_dir, "run.sav")
+        play = args_map.get("play") or ["F", "F", "W", "S"]
+        resume = args_map.get("resume") or ["L", "W"]
+        crash = args_map.get("crash") or ["W"]
+        replay = args_map.get("replay") or ["C"]
+
+        code, out, err = run_game(play)
+        if code != 0 or "status=" not in out:
+            raise PackageError("smoke waves play failed (exit %d): %s%s"
+                               % (code, out[-2000:], err[-2000:]))
+        want_play = expect.get("play", "status=")
+        if want_play not in out:
+            raise PackageError("smoke waves play: %r not in stdout %r"
+                               % (want_play, out[-500:]))
+        if not os.path.isfile(sav):
+            raise PackageError("smoke waves: save file not created at %s" % sav)
+        tick_play = parse_status_tick(out)
+        steps.append({"step": "play+save", "exit": code,
+                      "status": out.strip().splitlines()[-1] if out.strip() else ""})
+
+        code, out, err = run_game(resume)
+        want_resume = expect.get("resume", "load=tagged")
+        if code != 0 or want_resume not in out or "status=" not in out:
+            raise PackageError("smoke waves resume failed (exit %d): %s%s"
+                               % (code, out[-2000:], err[-2000:]))
+        tick_resume = parse_status_tick(out)
+        if (tick_play is not None and tick_resume is not None
+                and tick_resume <= tick_play):
+            raise PackageError("smoke waves: resume did not advance the tick "
+                               "(%s -> %s)" % (tick_play, tick_resume))
+        steps.append({"step": "resume", "exit": code,
+                      "status": out.strip().splitlines()[-1] if out.strip() else ""})
+
+        # Simulate a brutal end deterministically: a "running <pid>" marker
+        # whose process is dead. The next launch detects it and writes a
+        # crash report; the replay of the recorded inputs then answers
+        # status=crash_same.
+        crash_dir = os.path.join(save_dir, "crash")
+        os.makedirs(crash_dir, exist_ok=True)
+        with open(os.path.join(crash_dir, "marker"), "w") as f:
+            f.write(BRUTAL_MARKER)
+        code, out, err = run_game(crash)
+        want_crash = expect.get("crash", "crash_report=brutal_end")
+        if "crash_report=" not in out or want_crash not in out:
+            raise PackageError("smoke waves crash step failed (exit %d): %s%s"
+                               % (code, out[-2000:], err[-2000:]))
+        reports = []
+        if os.path.isdir(crash_dir):
+            for name in sorted(os.listdir(crash_dir)):
+                rdir = os.path.join(crash_dir, name)
+                if os.path.isdir(rdir) and name.startswith("report-"):
+                    reports.append(rdir)
+        if not reports:
+            raise PackageError("smoke waves: no crash report directory under %s"
+                               % crash_dir)
+        latest = reports[-1]
+        needle = ("engine_version=" + engine_version).encode("utf-8")
+        found = False
+        for fn in sorted(os.listdir(latest)):
+            path = os.path.join(latest, fn)
+            if os.path.isfile(path) and needle in read_bytes(path):
+                found = True
+                break
+        if not found:
+            raise PackageError("smoke waves: crash report in %s does not carry "
+                               "engine_version=%s" % (latest, engine_version))
+        steps.append({"step": "crash-report", "exit": code, "report": latest,
+                      "engine_version": engine_version})
+
+        code, out, err = run_game(replay)
+        want_replay = expect.get("replay", "status=crash_same")
+        if code != 0 or want_replay not in out:
+            raise PackageError("smoke waves replay failed (exit %d): %s%s"
+                               % (code, out[-2000:], err[-2000:]))
+        steps.append({"step": "crash-replay", "exit": code,
+                      "status": out.strip().splitlines()[-1] if out.strip() else ""})
+        return steps
+
+    if protocol == "viewer":
+        return smoke_viewer(desc, ctx, root_dir, work_dir, platform, run_game,
+                           mask_on, masked)
+
+    raise PackageError("unknown protocol %r" % protocol)
+
+
+# --------------------------------------------------------------------------
+# Asset license registry
+# --------------------------------------------------------------------------
+
+# Hand-maintained registry of the repo asset tree: file<TAB>source<TAB>SPDX.
+ASSET_REGISTRY = "assets/models/sources.tsv"
+
+
+def load_license_registry(repo_root):
+    """Map of repo-relative asset path -> SPDX license id."""
+    registry = {}
+    path = os.path.join(repo_root, *ASSET_REGISTRY.split("/"))
+    if not os.path.isfile(path):
+        return registry
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0] and parts[2]:
+                registry[parts[0]] = parts[2]
+    return registry
+
+
+def control_asset_registry(desc, repo_root, platform):
+    """Every shipped asset taken from the registered asset tree (the models
+    directory keeps a hand-maintained provenance registry) must have a known
+    license there; an asset without a known license is an error. Assets from
+    other trees still need their declared license file (require_license)."""
+    registry_dir = os.path.realpath(os.path.join(
+        repo_root, *os.path.dirname(ASSET_REGISTRY).split("/")))
+    registry = load_license_registry(repo_root)
+    problems = []
+    for asset in per_platform(desc["assets"], platform):
+        src = os.path.realpath(expand_source(asset["source"], repo_root))
+        if not src.startswith(registry_dir + os.sep):
+            continue
+        rel = os.path.relpath(src, registry_dir).replace(os.sep, "/")
+        if rel not in registry and os.path.basename(src) not in registry:
+            problems.append("asset %s has no known license: no row for %s in %s"
+                            % (asset["dest"], rel, ASSET_REGISTRY))
+    if problems:
+        raise PackageError("asset license registry control failed:\n  "
+                           + "\n  ".join(problems))
+
+
+# --------------------------------------------------------------------------
+# Viewer protocol: headless render, relocatable layout, open journal
+# --------------------------------------------------------------------------
+
+# Prefixes a runtime-loaded library may live under (LD_DEBUG check): the OS
+# library directories and the Vulkan ICD registry.
+SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/",
+                       "/usr/share/", "/etc/")
+
+# LD_PRELOAD logger journaling every open/openat/fopen path to OPEN_JOURNAL.
+# Built at smoke time when a C compiler is available; the game binaries call
+# open/openat through the libc PLT, so the interposition sees the asset loads.
+LOGGER_C = r'''
+#define _GNU_SOURCE
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+
+static int jfd = -1;
+static __thread int busy = 0;
+
+__attribute__((constructor)) static void jinit(void) {
+    const char *p = getenv("OPEN_JOURNAL");
+    if (p && *p)
+        jfd = (int)syscall(SYS_openat, AT_FDCWD, p,
+                           O_WRONLY | O_CREAT | O_APPEND, 0666);
+}
+
+static void jlog(const char *path) {
+    if (jfd < 0 || busy || !path) return;
+    busy = 1;
+    syscall(SYS_write, jfd, path, strlen(path));
+    syscall(SYS_write, jfd, "\n", 1);
+    busy = 0;
+}
+
+static void jlog_at(int dirfd, const char *path) {
+    if (jfd < 0 || busy || !path) return;
+    busy = 1;
+    if (path[0] != '/' && dirfd != AT_FDCWD) {
+        /* Resolve the dirfd through /proc so relative opens stay placeable. */
+        char link[64];
+        char dir[4096];
+        int n = snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
+        if (n > 0) {
+            ssize_t r = syscall(SYS_readlinkat, AT_FDCWD, link, dir,
+                                sizeof dir - 1);
+            if (r > 0) {
+                syscall(SYS_write, jfd, dir, (size_t)r);
+                syscall(SYS_write, jfd, "/", 1);
+            }
+        }
+    }
+    syscall(SYS_write, jfd, path, strlen(path));
+    syscall(SYS_write, jfd, "\n", 1);
+    busy = 0;
+}
+
+int open(const char *path, int flags, ...) {
+    static int (*real)(const char *, int, ...) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "open");
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    jlog(path);
+    return real(path, flags, mode);
+}
+
+int open64(const char *path, int flags, ...) {
+    static int (*real)(const char *, int, ...) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "open64");
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    jlog(path);
+    return real(path, flags, mode);
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+    static int (*real)(int, const char *, int, ...) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "openat");
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    jlog_at(dirfd, path);
+    return real(dirfd, path, flags, mode);
+}
+
+int openat64(int dirfd, const char *path, int flags, ...) {
+    static int (*real)(int, const char *, int, ...) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "openat64");
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap; va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    jlog_at(dirfd, path);
+    return real(dirfd, path, flags, mode);
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    static FILE *(*real)(const char *, const char *) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "fopen");
+    jlog(path);
+    return real(path, mode);
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+    static FILE *(*real)(const char *, const char *) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "fopen64");
+    jlog(path);
+    return real(path, mode);
+}
+'''
+
+
+def find_c_compiler():
+    for name in ("clang", "cc", "gcc"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def build_open_logger(work_dir):
+    """Compile the open() journal logger; None when no C compiler exists (the
+    caller prints an explicit note and skips only that check)."""
+    cc = find_c_compiler()
+    if not cc:
+        return None
+    src = os.path.join(work_dir, "open-journal.c")
+    out = os.path.join(work_dir, "open-journal.so")
+    with open(src, "w") as f:
+        f.write(LOGGER_C)
+    code, _, err = run_capture(
+        [cc, "-shared", "-fPIC", "-O1", "-o", out, src, "-ldl"], timeout=120)
+    if code != 0 or not os.path.isfile(out):
+        raise PackageError("cannot build the open() journal logger with %s: %s"
+                           % (cc, err[-2000:]))
+    return out
+
+
+def parse_open_journal(text):
+    """Journal entries as (dirfd or None, path) pairs."""
+    entries = []
+    for line in text.splitlines():
+        if not line:
+            continue
+        m = re.match(r"^(-?\d+):(.*)$", line, re.DOTALL)
+        if m:
+            entries.append((int(m.group(1)), m.group(2)))
+        else:
+            entries.append((None, line))
+    return entries
+
+
+def journal_paths_under_root(entries, root_dir, cwd):
+    """Archive-relative posix paths of the files opened under root_dir."""
+    root = os.path.realpath(root_dir)
+    found = set()
+    for dirfd, path in entries:
+        if not os.path.isabs(path):
+            if dirfd is None or dirfd == -100:  # AT_FDCWD
+                path = os.path.join(cwd, path)
+            else:
+                continue  # relative to an unknown dirfd: cannot place it
+        real = os.path.realpath(path)
+        if real == root or real.startswith(root + os.sep):
+            found.add(os.path.relpath(real, root).replace(os.sep, "/"))
+    return found
+
+
+def compare_journal_to_declared(opened, declared_assets, declared_libs):
+    """Both directions: an opened file that is not declared is a forgotten
+    asset; a declared asset never opened is dead weight."""
+    problems = []
+    declared_all = set(declared_assets) | set(declared_libs)
+    for rel in sorted(opened - declared_all):
+        problems.append("opened during the smoke but not declared in the "
+                        "description (forgotten asset?): %s" % rel)
+    for rel in sorted(set(declared_assets) - opened):
+        problems.append("declared asset never opened during the smoke: %s" % rel)
+    return problems
+
+
+def parse_ld_debug_inits(text):
+    """Paths of the 'calling init' lines of an LD_DEBUG=libs log."""
+    return [m.group(1) for m in re.finditer(r"calling init:[ \t]*(.+?)[ \t]*$",
+                                           text, re.MULTILINE)]
+
+
+def check_init_paths(paths, root_dir, extra_ok=()):
+    """Every runtime-loaded library must come from the package or a system
+    prefix; anything else leaks a local path. Non-absolute names (the vdso)
+    have no filesystem path and are ignored. extra_ok lists exact files
+    allowed outside those prefixes (the LD_PRELOAD logger of the smoke)."""
+    root = os.path.realpath(root_dir)
+    allowed = {os.path.realpath(p) for p in extra_ok}
+    problems = []
+    for path in paths:
+        if not path.startswith("/"):
+            continue
+        real = os.path.realpath(path)
+        if real in allowed:
+            continue
+        if real.startswith(root + os.sep):
+            continue
+        if any(real.startswith(p) for p in SYSTEM_LIB_PREFIXES):
+            continue
+        problems.append("runtime-loaded library outside the package and the "
+                        "system prefixes: %s" % path)
+    return problems
+
+
+def staged_asset_dest(desc, repo_root, platform, repo_rel):
+    """Archive-relative dest of the declared asset whose source is repo_rel."""
+    want = os.path.realpath(os.path.join(repo_root, *repo_rel.split("/")))
+    for asset in per_platform(desc["assets"], platform):
+        src = os.path.realpath(expand_source(asset["source"], repo_root))
+        if src == want:
+            return asset["dest"]
+    raise PackageError("description %s: args.model %s is not declared in assets"
+                       % (desc["name"], repo_rel))
+
+
+def viewer_render_argv(desc, model, png):
+    """argv of one headless render: model, optional extra render args, output."""
+    args_map = desc.get("args", {})
+    argv = ["--model", model]
+    argv += [str(a) for a in args_map.get("render_args", [])]
+    argv += ["--headless-render", png, "--frames",
+             str(args_map.get("frames", "2"))]
+    return argv
+
+
+def repo_reference_render(desc, ctx, game_dir, bin_rel, work_dir):
+    """Render once from the repo (staged program, repo asset, repo cwd) so the
+    out-of-repo smoke can byte-compare its render against it."""
+    args_map = desc.get("args", {})
+    repo_rel = args_map.get("model")
+    if not repo_rel:
+        raise PackageError("description %s: protocol viewer needs args.model"
+                           % desc["name"])
+    model = os.path.join(ctx["repo_root"], *repo_rel.split("/"))
+    png = os.path.join(work_dir, "repo-reference.png")
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    code, out, err = run_capture(
+        [os.path.join(game_dir, bin_rel)] + viewer_render_argv(desc, model, png),
+        cwd=ctx["repo_root"], env=env, timeout=180)
+    if code != 0:
+        raise PackageError("repo reference render failed (exit %d): %s%s"
+                           % (code, out[-2000:], err[-2000:]))
+    if not os.path.isfile(png):
+        raise PackageError("repo reference render produced no PNG at %s" % png)
+    return png
+
+
+def red_proofs(desc, root_dir, work_dir, platform, run_game, dest_rel,
+               neutral_cwd, bin_name):
+    """Remove the bundled native library, then a declared asset, from a copy
+    of the extracted game: each run must fail with a message naming what is
+    missing and must not crash."""
+    results = []
+
+    def tampered(tag, remove_rel):
+        base = os.path.join(work_dir, "red-" + tag)
+        if os.path.exists(base):
+            shutil.rmtree(base)
+        shutil.copytree(root_dir, base)
+        target = os.path.join(base, *remove_rel.split("/"))
+        if not os.path.isfile(target):
+            raise PackageError("red proof %s: %s is not in the extracted game"
+                               % (tag, remove_rel))
+        os.remove(target)
+        return base
+
+    def expect_clear_failure(tag, base, needles):
+        binary = os.path.join(base, bin_name)
+        model = os.path.join(base, *dest_rel.split("/"))
+        png = os.path.join(work_dir, "red-%s.png" % tag)
+        code, out, err = run_game(viewer_render_argv(desc, model, png),
+                                  cwd=neutral_cwd, binary_path=binary)
+        text = (out + err).lower()
+        if code == 0:
+            raise PackageError("red proof %s: the game ran successfully while "
+                               "it should not have" % tag)
+        if platform == "linux" and code < 0:
+            raise PackageError("red proof %s: the game crashed (signal %d) "
+                               "instead of failing cleanly" % (tag, -code))
+        if platform == "linux" and not any(n.lower() in text for n in needles):
+            raise PackageError("red proof %s: exit %d but the message names "
+                               "none of %s: %s"
+                               % (tag, code, needles, (out + err)[-500:]))
+        if platform != "linux":
+            print("note: windows red proof %s only checks a non-zero exit "
+                  "(the loader message is not captured)" % tag, file=sys.stderr)
+        results.append({"step": "red-" + tag, "proof": tag, "exit": code})
+
+    libs = per_platform(desc["native_libs"], platform)
+    if libs:
+        base = tampered("nolib", libs[0]["dest"])
+        expect_clear_failure("nolib", base,
+                             [os.path.basename(libs[0]["dest"]),
+                              "error while loading shared"])
+    base = tampered("noasset", dest_rel)
+    expect_clear_failure("noasset", base, [os.path.basename(dest_rel),
+                                           "read error"])
+    return results
+
+
+def smoke_viewer(desc, ctx, root_dir, work_dir, platform, run_game,
+                 mask_on, masked):
+    """Out-of-repo protocol for a rendered game: headless render from a
+    neutral cwd, runtime library check, open() journal against the declared
+    assets, relocated path with spaces and accents, byte-compare with the
+    repo render, and red proofs (missing library, missing asset)."""
+    args_map = desc.get("args", {})
+    expect = desc.get("expect", {})
+    repo_rel = args_map.get("model")
+    if not repo_rel:
+        raise PackageError("description %s: protocol viewer needs args.model"
+                           % desc["name"])
+    dest_rel = staged_asset_dest(desc, ctx["repo_root"], platform, repo_rel)
+    model_path = os.path.join(root_dir, *dest_rel.split("/"))
+    if not os.path.isfile(model_path):
+        raise PackageError("smoke viewer: model missing at %s" % model_path)
+    render_line = expect.get("render_line", "headless PNG written")
+    min_bytes = int(expect.get("min_png_bytes", 10000))
+    want_triangles = expect.get("triangles")
+    neutral_cwd = os.path.abspath(os.sep)
+    declared_assets = [a["dest"] for a in per_platform(desc["assets"], platform)]
+    bin_name = desc["binary"] + (".exe" if platform == "windows" else "")
+    # The program itself is allowed in the journal: an interpreter (shell
+    # fixture) opens it through libc, a real ELF is opened by the kernel.
+    declared_libs = [l["dest"] for l in per_platform(desc["native_libs"], platform)]
+    declared_libs.append(bin_name)
+
+    def render(tag, root, model, extra_env=None):
+        png = os.path.join(work_dir, "render-" + tag + ".png")
+        code, out, err = run_game(viewer_render_argv(desc, model, png),
+                                  cwd=neutral_cwd, extra_env=extra_env)
+        if code != 0:
+            raise PackageError("smoke viewer render %s failed (exit %d): %s%s"
+                               % (tag, code, out[-2000:], err[-2000:]))
+        if render_line not in out:
+            raise PackageError("smoke viewer render %s: %r not in stdout %r"
+                               % (tag, render_line, out[-500:]))
+        gpu_ready = expect.get("gpu_ready")
+        if gpu_ready and gpu_ready not in out:
+            raise PackageError("smoke viewer render %s: %r not in stdout %r"
+                               % (tag, gpu_ready, out[-500:]))
+        if not os.path.isfile(png):
+            raise PackageError("smoke viewer render %s: no PNG at %s" % (tag, png))
+        size = os.path.getsize(png)
+        if size < min_bytes:
+            raise PackageError("smoke viewer render %s: PNG too small "
+                               "(%d < %d bytes)" % (tag, size, min_bytes))
+        m = re.search(r"\((\d+) triangles", out)
+        triangles = int(m.group(1)) if m else None
+        if want_triangles is not None and triangles != want_triangles:
+            raise PackageError("smoke viewer render %s: expected %s triangles, "
+                               "got %s" % (tag, want_triangles, triangles))
+        return png, size, triangles
+
+    steps = [{"step": "mask", "active": bool(mask_on), "paths": list(masked)}]
+
+    # Step 1: render from a neutral cwd with the runtime checks active.
+    extra = {}
+    journal = None
+    dbg_dir = None
+    if platform == "linux":
+        dbg_dir = os.path.join(work_dir, "lddebug")
+        os.makedirs(dbg_dir, exist_ok=True)
+        extra["LD_DEBUG"] = "libs"
+        extra["LD_DEBUG_OUTPUT"] = os.path.join(dbg_dir, "log")
+        logger = build_open_logger(work_dir)
+        if logger:
+            journal = os.path.join(work_dir, "opened.txt")
+            extra["LD_PRELOAD"] = logger
+            extra["OPEN_JOURNAL"] = journal
+        else:
+            print("note: no C compiler found; the open() journal check is "
+                  "skipped (the LD_DEBUG library check still runs)",
+                  file=sys.stderr)
+    png1, size1, tri1 = render("1", root_dir, model_path, extra)
+    steps.append({"step": "render", "exit": 0, "png": png1, "bytes": size1,
+                  "triangles": tri1})
+
+    if platform == "linux":
+        inits = []
+        for fn in sorted(os.listdir(dbg_dir)):
+            with open(os.path.join(dbg_dir, fn), encoding="utf-8",
+                      errors="replace") as f:
+                inits += parse_ld_debug_inits(f.read())
+        problems = check_init_paths(inits, root_dir,
+                                    [logger] if journal else [])
+        if problems:
+            raise PackageError("smoke viewer runtime library check failed:\n  "
+                               + "\n  ".join(problems[:20]))
+        steps.append({"step": "runtime-libs", "initialized": len(inits)})
+
+        if journal:
+            with open(journal, encoding="utf-8", errors="replace") as f:
+                entries = parse_open_journal(f.read())
+            opened = journal_paths_under_root(entries, root_dir, neutral_cwd)
+            problems = compare_journal_to_declared(opened, declared_assets,
+                                                   declared_libs)
+            if problems:
+                raise PackageError("smoke viewer open journal check failed:\n  "
+                                   + "\n  ".join(problems[:20]))
+            steps.append({"step": "open-journal",
+                          "opened_under_root": sorted(opened)})
+
+    # Step 2: the same render from a relocated path with spaces and accents.
+    reloc_parent = os.path.join(work_dir, "relocated dir")
+    reloc_root = os.path.join(reloc_parent, "é àç " + desc["root"])
+    if os.path.exists(reloc_parent):
+        shutil.rmtree(reloc_parent)
+    shutil.copytree(root_dir, reloc_root)
+    model2 = os.path.join(reloc_root, *dest_rel.split("/"))
+    png2, size2, tri2 = render("2", reloc_root, model2)
+    if platform == "linux":
+        if read_bytes(png1) != read_bytes(png2):
+            raise PackageError("smoke viewer: the relocated render differs "
+                               "byte-for-byte from the first render")
+        steps.append({"step": "relocated", "exit": 0, "png": png2,
+                      "bytes": size2, "identical": True, "path": reloc_root})
+    else:
+        print("note: windows renders are not byte-compared across paths "
+              "(tolerant thresholds); exit, line and size checks still apply",
+              file=sys.stderr)
+        steps.append({"step": "relocated", "exit": 0, "png": png2,
+                      "bytes": size2, "path": reloc_root})
+
+    # Step 3: byte-compare with the same render produced from the repo.
+    reference = ctx.get("reference_png")
+    if reference and platform == "linux":
+        if not os.path.isfile(reference):
+            raise PackageError("smoke viewer: reference render missing at %s"
+                               % reference)
+        if read_bytes(png1) != read_bytes(reference):
+            raise PackageError("smoke viewer: the out-of-repo render differs "
+                               "byte-for-byte from the repo render")
+        steps.append({"step": "reference-compare", "identical": True,
+                      "reference": reference})
+    elif platform == "linux":
+        print("note: no repo reference render provided; the byte-compare "
+              "with the repo render is skipped", file=sys.stderr)
+    else:
+        print("note: windows renders are not byte-compared with a repo "
+              "reference (tolerant thresholds)", file=sys.stderr)
+
+    # Step 4: red proofs -- a tampered archive must fail clearly, not crash.
+    steps += red_proofs(desc, root_dir, work_dir, platform, run_game,
+                        dest_rel, neutral_cwd, bin_name)
+    return steps
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def detect_platform():
+    return "windows" if os.name == "nt" else "linux"
+
+
+def cmd_package(args, scripts_dir):
+    repo_root = os.path.dirname(scripts_dir)
+    desc = load_description(args.game, scripts_dir)
+    platform = args.platform or detect_platform()
+    arch = norm_arch()
+    out_dir = os.path.abspath(args.out or os.path.join(repo_root, "out"))
+    os.makedirs(out_dir, exist_ok=True)
+    work_dir = tempfile.mkdtemp(prefix="package-game-",
+                                dir=os.environ.get("TMPDIR") or None)
+    stage_parent = tempfile.mkdtemp(prefix="package-game-stage-", dir=out_dir)
+    try:
+        blood, sdk_dir = find_blood()
+        bver = blood_version(blood)
+        toolchain = workspace_toolchain(repo_root)
+        if toolchain and toolchain != bver:
+            raise PackageError("blood %s does not match the workspace toolchain %s"
+                               % (bver, toolchain))
+        commit = git_commit(repo_root)
+        ctx = {
+            "repo_root": repo_root,
+            "sdk_dir": sdk_dir,
+            "blood_version": bver,
+            "commit": commit,
+            "engine_version": "sang@" + commit[:12],
+            "arch": arch,
+            "work_dir": work_dir,
+        }
+        if args.binary:
+            binary_src = os.path.abspath(args.binary)
+            if not os.path.isfile(binary_src):
+                raise PackageError("--binary %s does not exist" % binary_src)
+        else:
+            bin_name = desc["binary"] + (".exe" if platform == "windows" else "")
+            binary_src = os.path.join(stage_parent, "build", bin_name)
+            os.makedirs(os.path.dirname(binary_src), exist_ok=True)
+            build_binary(desc, repo_root, binary_src, platform, work_dir, blood)
+
+        game_dir, files, bin_rel = stage_game(desc, ctx, stage_parent,
+                                              binary_src, platform)
+        declared_libs = per_platform(desc["native_libs"], platform)
+        control_native_libs(os.path.join(game_dir, bin_rel), game_dir,
+                            platform, declared_libs)
+        control_asset_registry(desc, repo_root, platform)
+        mpath, manifest = build_manifest(desc, ctx, game_dir, platform, files)
+        modes = {rel: mode for _, rel, mode in files}
+        modes["manifest.json"] = 0o644
+        control_local_paths(game_dir, platform,
+                            [repo_root, stage_parent, sdk_dir,
+                             os.path.dirname(sdk_dir), work_dir, out_dir])
+
+        ext = "zip" if platform == "windows" else "tar.gz"
+        archive = os.path.join(out_dir, "%s-%s-%s.%s"
+                               % (desc["name"], platform, arch, ext))
+        write_archive(game_dir, desc["root"], archive, platform, modes)
+        digest = sha256_file(archive)
+        size = os.path.getsize(archive)
+
+        _, errors = verify_archive(archive, os.path.join(work_dir, "verify"),
+                                   platform)
+        if errors:
+            raise PackageError("archive verification failed:\n  "
+                               + "\n  ".join(errors[:20]))
+
+        smoke_steps = None
+        if not args.no_smoke:
+            if desc["protocol"] == "viewer" and platform == "linux":
+                ctx["reference_png"] = repo_reference_render(
+                    desc, ctx, game_dir, bin_rel, work_dir)
+            smoke_root = os.path.join(work_dir, "smoke")
+            extract_archive(archive, os.path.join(smoke_root, "x"))
+            root_dir = os.path.join(smoke_root, "x", desc["root"])
+            smoke_steps = smoke(desc, ctx, root_dir,
+                                os.path.join(smoke_root, "run"), platform,
+                                mask=not args.no_mask)
+
+        result = {
+            "archive": archive,
+            "sha256": digest,
+            "size": size,
+            "game": desc["name"],
+            "version": desc["version"],
+            "platform": platform,
+            "arch": arch,
+            "commit": commit,
+            "blood_version": bver,
+            "engine_version": ctx["engine_version"],
+            "files": len(manifest["files"]),
+            "verify": "ok",
+            "smoke": "ok" if smoke_steps else "skipped",
+        }
+        if smoke_steps:
+            result["smoke_steps"] = smoke_steps
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print("archive: %s" % archive)
+            print("sha256: %s" % digest)
+            print("size: %d bytes, %d files" % (size, len(manifest["files"])))
+            print("engine_version: %s (blood %s, commit %s)"
+                  % (ctx["engine_version"], bver, commit[:12]))
+            print("verify: ok")
+            print("smoke: %s" % ("ok" if smoke_steps else "skipped"))
+        return 0
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(stage_parent, ignore_errors=True)
+
+
+def cmd_verify(args, scripts_dir):
+    work_dir = tempfile.mkdtemp(prefix="package-game-verify-",
+                                dir=os.environ.get("TMPDIR") or None)
+    try:
+        manifest, errors = verify_archive(os.path.abspath(args.archive),
+                                          work_dir, args.platform)
+        if args.json:
+            print(json.dumps({"archive": os.path.abspath(args.archive),
+                              "game": manifest.get("game"),
+                              "engine_version": manifest.get("engine_version"),
+                              "files": len(manifest.get("files", [])),
+                              "errors": errors}, indent=2, sort_keys=True))
+        if errors:
+            for e in errors[:40]:
+                print("FAIL: %s" % e, file=sys.stderr)
+            print("verify: FAILED (%d problem(s))" % len(errors), file=sys.stderr)
+            return 1
+        print("verify: ok (%s, %d files, engine_version=%s)"
+              % (manifest.get("game"), len(manifest.get("files", [])),
+                 manifest.get("engine_version")))
+        return 0
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def cmd_smoke(args, scripts_dir):
+    repo_root = os.path.dirname(scripts_dir)
+    desc = load_description(args.game, scripts_dir)
+    platform = args.platform or detect_platform()
+    root_dir = os.path.abspath(args.root)
+    try:
+        blood, sdk_dir = find_blood()
+    except PackageError:
+        sdk_dir = repo_root
+    try:
+        commit = git_commit(repo_root)
+    except PackageError:
+        commit = "0" * 40
+    ctx = {"repo_root": repo_root, "sdk_dir": sdk_dir, "commit": commit,
+           "engine_version": "", "arch": norm_arch(), "work_dir": root_dir}
+    work_dir = tempfile.mkdtemp(prefix="package-game-smoke-",
+                                dir=os.environ.get("TMPDIR") or None)
+    try:
+        steps = smoke(desc, ctx, root_dir, work_dir, platform,
+                      mask=not args.no_mask)
+        if args.json:
+            print(json.dumps({"game": desc["name"], "steps": steps},
+                             indent=2, sort_keys=True))
+        else:
+            for step in steps:
+                print("smoke %s: exit=%s %s"
+                      % (step["step"], step.get("exit"), step.get("status", "")))
+            print("smoke: ok")
+        return 0
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def cmd_list(args, scripts_dir):
+    for name in list_games(scripts_dir):
+        print(name)
+    return 0
+
+
+def main(argv):
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if argv and argv[0] == "--verify":
+        argv = ["verify"] + argv[1:]
+    subcommands = ("package", "verify", "smoke", "list")
+    if not argv or argv[0] not in subcommands:
+        argv = ["package"] + argv
+    parser = argparse.ArgumentParser(
+        prog="package-game",
+        description="Build, check and smoke-test a standalone game archive.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_pack = sub.add_parser("package",
+                            help="build, package, verify and smoke a game")
+    p_pack.add_argument("game")
+    p_pack.add_argument("--platform", choices=["linux", "windows"])
+    p_pack.add_argument("--out")
+    p_pack.add_argument("--binary", help="package a prebuilt binary, skip the build")
+    p_pack.add_argument("--no-smoke", action="store_true")
+    p_pack.add_argument("--no-mask", action="store_true",
+                        help="do not mask the repository and the SDK during smoke")
+    p_pack.add_argument("--json", action="store_true")
+
+    p_ver = sub.add_parser("verify",
+                           help="extract an archive and verify its manifest")
+    p_ver.add_argument("archive")
+    p_ver.add_argument("--platform", choices=["linux", "windows"])
+    p_ver.add_argument("--json", action="store_true")
+
+    p_smoke = sub.add_parser("smoke",
+                             help="run the out-of-repo protocol on an extracted game")
+    p_smoke.add_argument("game")
+    p_smoke.add_argument("--root", required=True,
+                         help="extracted game directory")
+    p_smoke.add_argument("--platform", choices=["linux", "windows"])
+    p_smoke.add_argument("--no-mask", action="store_true")
+    p_smoke.add_argument("--json", action="store_true")
+
+    sub.add_parser("list", help="list the described games")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "package":
+            return cmd_package(args, scripts_dir)
+        if args.cmd == "verify":
+            return cmd_verify(args, scripts_dir)
+        if args.cmd == "smoke":
+            return cmd_smoke(args, scripts_dir)
+        return cmd_list(args, scripts_dir)
+    except PackageError as e:
+        print("package-game: error: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -31,6 +31,14 @@ lights, sound, music, subtitles, game events) with a deterministic reader and
 
 ## What it does
 
+### Standalone delivery
+- **One-command game packages** (`scripts/package-game`, descriptions in
+  `scripts/games/`): a release build staged with its licenses, help text,
+  a stamped `engine-version.txt` and a SHA-256 manifest into a
+  reproducible archive (Linux `tar.gz`, Windows `zip`), verified after
+  extraction and smoke-tested outside the repository without Blood or a
+  checkout. See [Packaging a standalone game](docs/packaging.md).
+
 ### Simulation
 - **Fixed-timestep engine** (witness package `minimal`, `examples/minimal/minimal.blood`): 60 Hz deterministic ticks.
   `tick()` advances one step; `apply_input()` modifies state without

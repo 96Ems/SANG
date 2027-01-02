@@ -6,6 +6,35 @@ not guarantee backward compatibility before 1.0.
 ## Unreleased
 
 ### Added
+- `scripts/package-game`: one-command standalone game archives (Linux
+  `tar.gz`, Windows `zip`) for the games described in `scripts/games/`
+  (Courier and `waves_cli`): release build with an `$ORIGIN`-relative
+  runpath, licenses for every shipped component (a missing license is an
+  error), help text, a stamped `engine-version.txt` read by
+  `crash_engine_version`, a JSON manifest with per-file size and SHA-256,
+  reproducible archive bytes, controls for local paths, the native
+  library whitelist, archive safety and manifest verification, and an
+  out-of-repository smoke test (launch, play, save, resume, crash report
+  with the stamped engine version). `scripts/package-courier` is now a
+  thin alias. Refs #3 point 20.
+- `scripts/package-game`: third described game, `viewer` (rendered
+  game with real assets): the archive bundles `libwgpu_native.so` in `lib/`
+  found through `$ORIGIN/lib` (wgpu-native MIT/Apache licenses vendored in
+  `assets/licenses/wgpu-native`, the upstream release archives ship none) and
+  the CC-BY-4.0 CesiumMan model with its license texts; the Linux system
+  whitelist covers the desktop libraries a wgpu program links and the
+  smoke proves the rest at runtime. New controls: a declared native
+  library must really be linked, assets from the models tree must have a
+  known license row in `assets/models/sources.tsv`, and the objdump NEEDED
+  parser now matches the real `objdump -p` output (the previous readelf-only
+  pattern made the Linux NEEDED check vacuous). New smoke protocol
+  `viewer`: masked headless GPU render from a neutral cwd, `LD_DEBUG`
+  runtime library check, `LD_PRELOAD` open() journal compared to the declared
+  assets both ways (a forgotten asset fails), render from a relocated
+  path with spaces and accents byte-identical to the repo render, and
+  red proofs (archive without the library, then without an asset: clear
+  message, no crash). The Windows `package-games` job builds, packages,
+  verifies and smoke-renders the viewer too. Refs #3 point 20.
 - `sang.core.io`: a versioned settings file (`settings.blood`): header `sang-settings 1` then one `key value` line per field; every field is validated on load and `settings_load` never fails (missing file answers the defaults silently, unreadable file answers the defaults with an `Unreadable` warning, an invalid value or an unknown key keeps the default with a precise `SettingWarning` carrying the 1-based line number); writes are atomic (`std.sys.Fs.write_atomic`) and an unreadable existing file is never overwritten without a copy of its raw bytes in `<path>.bak`. Real user: `waves_cli` (`--lang` is saved to `<save dir>/settings.txt` and reloaded at the next launch). Refs #3 point 20.
 - `sang.core.texts`: localization text tables (`texts.blood`): `key=value` data blobs parsed by `texts_parse`, lookup with a fallback table (`texts_or`, english by convention), simple one/other plurals (`texts_plural`), numbered `{0}` parameters (`texts_format`) and displayed length in characters (`texts_display_len`). Real user: `waves_cli`, whose human texts on stderr go through the english and french tables of `examples/waves/waves_texts.blood` (`--lang en|fr`, `--help`); machine lines (`status=`, `load=`, `crash_report=`) stay byte-identical in both languages, proven by a test that runs the program logic on the in-memory filesystem with captured stdio in both languages. Refs #3 point 20.
 - `sang.core.input`: unplugging a gamepad always yields the zero slot state (`state_from_raw` answers the zero state for a disconnected raw): held buttons are released, axes center, and the slot can be reassigned cleanly, while the other slots and the hot-plug `generation` rule are unchanged. `gamepads_poll` goes through `gamepads_inject`, so polled and injected states stay identical; the C host already answered zero words for a disconnected slot. New tests cover two pads at once, a mid-game unplug with buttons held (other pad untouched, generation bumped once), clean slot reassignment and per-slot dead zones. Refs #3 point 20.
