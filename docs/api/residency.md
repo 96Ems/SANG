@@ -2,8 +2,7 @@
 
 Pure, deterministic residency core for streamed assets (roadmap point 14,
 issue #3). Source: `sang/core/resources/residency.blood`, tests:
-`sang/core/resources/residency_tests.blood` (8 tests, no GPU, no file, no
-clock). The core only does integer arithmetic on values the caller declares,
+`sang/core/resources/residency_tests.blood` (no GPU, no file, no clock). The core only does integer arithmetic on values the caller declares,
 so the same state always gives the same plan (same input, same bits).
 
 ## How it works
