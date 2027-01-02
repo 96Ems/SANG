@@ -1,0 +1,377 @@
+/// Crash reports: a bounded journal written along the way, a local report
+/// folder with build and version data, the last journal lines and the
+/// replay from the start, and a command that re-runs the replay and
+/// checks the same error happens at the same step.
+///
+/// Blood has no native crash handler, so this module covers two cases:
+///
+/// - typed errors raised to the root: the game catches them, writes a
+///   report through crash_report_write and reports them;
+/// - a brutal end (trap, kill): the journal file is rewritten on every
+///   push (crash_journal_push_file) and a clean end writes a marker
+///   (crash_session_end_clean); the next launch detects the missing
+///   clean marker with crash_prior_brutal_end and writes a report from
+///   the journal file.
+///
+/// The report folder holds at most CRASH_MAX_REPORTS slots (a ring
+/// overwritten oldest first, so no deletion is needed) and every file
+/// is bounded. No personal data is ever read: no environment variable,
+/// no user name, no home path, no host name; the package has no network
+/// capability, so nothing is sent anywhere. The caller provides the
+/// game, build, system and GPU strings; keep them free of personal data
+/// too. CRASH_ENGINE_VERSION is kept in sync with the workspace.blood
+/// toolchain.
+namespace sang.proofs
+
+/// Engine version written into every report; keep in sync with the
+/// workspace.blood toolchain.
+pub const CRASH_ENGINE_VERSION: str = "0.0.30"
+/// At most this many report slots are kept; the oldest is overwritten.
+pub const CRASH_MAX_REPORTS: u64 = 8u64
+/// The journal keeps at most this many lines.
+pub const CRASH_JOURNAL_MAX_LINES: u64 = 64u64
+/// One journal line is truncated to this many bytes, UTF-8 safe.
+pub const CRASH_JOURNAL_MAX_LINE_BYTES: u64 = 200u64
+/// The journal file and the journal part of a report stay under this.
+pub const CRASH_JOURNAL_MAX_BYTES: u64 = 16384u64
+/// A stored replay is truncated to this many bytes and the report flags it.
+pub const CRASH_REPLAY_MAX_BYTES: u64 = 1048576u64
+/// report.txt stays under this many bytes by construction.
+pub const CRASH_REPORT_MAX_BYTES: u64 = 65536u64
+
+priv const CRASH_MAGIC: [u8; 8] = [83u8, 65u8, 78u8, 71u8, 67u8, 82u8, 83u8, 72u8]
+priv const CRASH_BIN_FORMAT: u32 = 1u32
+
+/// A bounded journal of the last lines before a crash. Every line is
+/// stored with a trailing newline; the oldest lines are evicted first
+/// when the line or byte cap is exceeded.
+pub struct CrashJournal {
+    priv buf: std.bytes.Bytes
+    priv lines: u64
+    priv cap_lines: u64
+}
+
+/// A journal with room for cap_lines lines.
+pub fn crash_journal_new(cap_lines: u64) -> CrashJournal {
+    CrashJournal { buf: std.bytes.Bytes.new(), lines: 0u64, cap_lines: cap_lines }
+}
+
+priv fn cv_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cv_u32_le(b: std.bytes.Bytes, at: u64) -> u32 {
+    (b.byte(at).to_u64() | (b.byte(at + 1u64).to_u64() << 8u64) | (b.byte(at + 2u64).to_u64() << 16u64) | (b.byte(at + 3u64).to_u64() << 24u64)).to_u32()
+}
+
+priv fn cv_u64_le(b: std.bytes.Bytes, at: u64) -> u64 {
+    let r = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        r = r | (b.byte(at + i).to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    r
+}
+
+/// Atomic write of data over path through an exclusive sibling staging
+/// file, the same primitive the save files use.
+priv fn cv_write_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 420u32)?
+    try {
+        std.sys.AtomicFile.write_all(f, data)?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+}
+
+/// The journal bytes: every line with its trailing newline.
+pub fn crash_journal_bytes(j: CrashJournal) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(j.buf.view_of())
+    b.into_vec()
+}
+
+priv fn cv_evict_oldest(mut j: CrashJournal) {
+    let n = j.buf.len()
+    let i = 0u64
+    while i < n {
+        if j.buf.byte(i) == 10u8 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(j.buf.view_range(i + 1u64, n))
+            j.buf = rest
+            j.lines -= 1u64
+            return
+        }
+        i += 1u64
+    }
+    j.buf = std.bytes.Bytes.new()
+    j.lines = 0u64
+}
+
+/// Pushes one line, truncated to CRASH_JOURNAL_MAX_LINE_BYTES without
+/// splitting a UTF-8 char, then evicts the oldest lines while over the
+/// line or byte cap.
+pub fn crash_journal_push(mut j: CrashJournal, line: [u8]) {
+    let lb = std.bytes.Bytes.new()
+    lb.push_bytes(line)
+    let keep = lb.len()
+    if keep > CRASH_JOURNAL_MAX_LINE_BYTES {
+        keep = CRASH_JOURNAL_MAX_LINE_BYTES
+        while keep > 0u64 && (lb.byte(keep - 1u64) & 192u8) == 128u8 {
+            keep -= 1u64
+        }
+        if keep > 0u64 && (lb.byte(keep - 1u64) & 128u8) != 0u8 {
+            keep -= 1u64
+        }
+    }
+    j.buf.push_bytes(lb.view_range(0u64, keep))
+    j.buf.push_byte(10u8)
+    j.lines += 1u64
+    while j.lines > j.cap_lines || j.buf.len() > CRASH_JOURNAL_MAX_BYTES {
+        cv_evict_oldest(mut j)
+    }
+}
+
+/// Pushes one line and rewrites the journal file at path atomically, so
+/// a brutal end leaves the last lines on disk. The file always holds
+/// the bounded tail only.
+pub fn crash_journal_push_file(mut j: CrashJournal, path: str, line: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    crash_journal_push(mut j, line)
+    cv_write_atomic(path, j.buf.view_of())?
+}
+
+/// Reads the raw journal file bytes, bounded to CRASH_JOURNAL_MAX_BYTES.
+pub fn crash_journal_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read_regular_bounded(path, CRASH_JOURNAL_MAX_BYTES)?
+    b.into_vec()
+}
+
+/// Begins a session in dir: creates the folder and marks it running.
+pub fn crash_session_begin(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let m = std.bytes.of_str("running")
+    cv_write_atomic("${dir}/marker", m.view_of())?
+}
+
+/// Marks the session in dir as cleanly ended, or accounted for by a
+/// report, so the next launch does not report a brutal end.
+pub fn crash_session_end_clean(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = std.bytes.of_str("clean")
+    cv_write_atomic("${dir}/marker", m.view_of())?
+}
+
+/// Answers true when dir holds a journal file whose session did not end
+/// cleanly: the process died brutally (trap, kill) before writing a
+/// report or the clean marker.
+pub fn crash_prior_brutal_end(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let has_journal = std.sys.Fs.exists("${dir}/journal.log")?
+    if !has_journal {
+        return false
+    }
+    let has_marker = std.sys.Fs.exists("${dir}/marker")?
+    if !has_marker {
+        return true
+    }
+    let m = std.sys.Fs.read_regular_bounded("${dir}/marker", 64u64)?
+    let clean = std.bytes.of_str("clean")
+    !cv_bytes_eq(m.view_of(), clean.view_of())
+}
+
+/// One crash report: who crashed (game, versions, build, system, GPU
+/// when known), the typed error name and the step concerned, the last
+/// journal lines and the replay from the start. All strings are caller
+/// data; the module adds only CRASH_ENGINE_VERSION.
+pub struct CrashReport {
+    pub game: str
+    pub game_version: str
+    pub build: str
+    pub system: str
+    pub gpu: Option<str>
+    pub error: str
+    pub step: u64
+    pub journal: Vec<u8>
+    pub replay: Vec<u8>
+}
+
+priv fn cv_put(mut b: std.bytes.Bytes, s: str) {
+    let x = std.bytes.of_str(s)
+    b.push_bytes(x.view_of())
+}
+
+priv fn cv_put_u64(mut b: std.bytes.Bytes, prefix: str, v: u64, suffix: str) {
+    let n = "${prefix}"
+    std.text.push_u64(mut n, v)
+    cv_put(mut b, "${n}${suffix}")
+}
+
+priv fn cv_copy(mut b: std.bytes.Bytes, v: [u8], n: u64) {
+    let i = 0u64
+    while i < n {
+        b.push_byte(v[i])
+        i += 1u64
+    }
+}
+
+/// Writes the report into the next slot of the ring under dir and
+/// answers the slot number. report.txt is the human-readable report;
+/// report.bin is the machine-readable twin (error, step, replay) read
+/// back by crash_reproduce. A journal or replay over its cap is
+/// truncated and the report flags it; nothing is truncated silently.
+pub fn crash_report_write(dir: str, r: CrashReport) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let cpath = "${dir}/counter.bin"
+    let counter = 0u64
+    let has_counter = std.sys.Fs.exists(cpath)?
+    if has_counter {
+        let cb = std.sys.Fs.read_regular_bounded(cpath, 16u64)?
+        counter = cv_u64_le(cb, 0u64)
+    }
+    let slot = counter % CRASH_MAX_REPORTS
+    let sn = "${slot}"
+    let sd = "${dir}/report-${sn}"
+    std.sys.Fs.make_dir_all(sd)?
+    let jlen = r.journal.len()
+    let jcap = jlen
+    if jcap > CRASH_JOURNAL_MAX_BYTES {
+        jcap = CRASH_JOURNAL_MAX_BYTES
+    }
+    let rlen = r.replay.len()
+    let rcap = rlen
+    if rcap > CRASH_REPLAY_MAX_BYTES {
+        rcap = CRASH_REPLAY_MAX_BYTES
+    }
+    let jtrunc = if jlen > CRASH_JOURNAL_MAX_BYTES { "1" } else { "0" }
+    let rtrunc = if rlen > CRASH_REPLAY_MAX_BYTES { "1" } else { "0" }
+    let gpu = "none"
+    if r.gpu is .Some {
+        gpu = r.gpu.clone() ?? "none"
+    }
+    let t = std.bytes.Bytes.new()
+    cv_put(mut t, "sang-crash-report 1\n")
+    cv_put(mut t, "game=${r.game}\n")
+    cv_put(mut t, "game_version=${r.game_version}\n")
+    cv_put(mut t, "engine_version=${CRASH_ENGINE_VERSION}\n")
+    cv_put(mut t, "build=${r.build}\n")
+    cv_put(mut t, "system=${r.system}\n")
+    cv_put(mut t, "gpu=${gpu}\n")
+    cv_put(mut t, "error=${r.error}\n")
+    cv_put_u64(mut t, "step=", r.step, "\n")
+    cv_put_u64(mut t, "journal_bytes=", jcap, "\n")
+    cv_put_u64(mut t, "replay_bytes=", rcap, "\n")
+    cv_put(mut t, "journal_truncated=${jtrunc}\n")
+    cv_put(mut t, "replay_truncated=${rtrunc}\n")
+    cv_put(mut t, "journal:\n")
+    cv_copy(mut t, r.journal.view_of(), jcap)
+    cv_write_atomic("${sd}/report.txt", t.view_of())?
+    let e = std.bytes.of_str(r.error)
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 8u64 {
+        b.push_byte(CRASH_MAGIC[i])
+        i += 1u64
+    }
+    b.push_u32_le(CRASH_BIN_FORMAT)
+    b.push_u32_le(e.len().to_u32())
+    b.push_bytes(e.view_of())
+    b.push_u64_le(r.step)
+    b.push_u64_le(rcap)
+    cv_copy(mut b, r.replay.view_of(), rcap)
+    cv_write_atomic("${sd}/report.bin", b.view_of())?
+    let cb2 = std.bytes.Bytes.new()
+    cb2.push_u64_le(counter + 1u64)
+    cv_write_atomic(cpath, cb2.view_of())?
+    slot
+}
+
+/// The failure a re-run produced: the typed error name and the step.
+pub struct CrashFailure {
+    pub error: str
+    pub step: u64
+}
+
+/// What crash_reproduce answered.
+@derive(Copy, Eq)
+pub enum CrashReproduce {
+    /// No report was ever written under dir.
+    NoReport
+    /// A report exists but its machine-readable file is unreadable.
+    UnreadableReport
+    /// The re-run raised the same error at the same step.
+    SameErrorAtSameStep
+    /// The re-run raised a different error, at a different step, or none.
+    Diverged
+}
+
+/// Re-runs the replay stored in the newest report under dir through
+/// rerun and compares the outcome with the reported error and step.
+pub fn crash_reproduce(dir: str, rerun: fn(std.bytes.Bytes) -> Option<CrashFailure>) -> CrashReproduce needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cpath = "${dir}/counter.bin"
+    let has_counter = std.sys.Fs.exists(cpath)?
+    if !has_counter {
+        return .NoReport
+    }
+    let cb = std.sys.Fs.read_regular_bounded(cpath, 16u64)?
+    let counter = cv_u64_le(cb, 0u64)
+    if counter == 0u64 {
+        return .NoReport
+    }
+    let slot = (counter - 1u64) % CRASH_MAX_REPORTS
+    let sn = "${slot}"
+    let bpath = "${dir}/report-${sn}/report.bin"
+    let has_bin = std.sys.Fs.exists(bpath)?
+    if !has_bin {
+        return .UnreadableReport
+    }
+    let b = std.sys.Fs.read_regular_bounded(bpath, CRASH_REPORT_MAX_BYTES + CRASH_REPLAY_MAX_BYTES + 64u64)?
+    if b.len() < 32u64 {
+        return .UnreadableReport
+    }
+    let i = 0u64
+    while i < 8u64 {
+        if b.byte(i) != CRASH_MAGIC[i] {
+            return .UnreadableReport
+        }
+        i += 1u64
+    }
+    if cv_u32_le(b, 8u64) != CRASH_BIN_FORMAT {
+        return .UnreadableReport
+    }
+    let elen = cv_u32_le(b, 12u64).to_u64()
+    if b.len() < 32u64 + elen {
+        return .UnreadableReport
+    }
+    let err = b.view_range(16u64, 16u64 + elen)
+    let step = cv_u64_le(b, 16u64 + elen)
+    let rlen = cv_u64_le(b, 24u64 + elen)
+    if b.len() < 32u64 + elen + rlen {
+        return .UnreadableReport
+    }
+    let replay = b.view_range(32u64 + elen, 32u64 + elen + rlen)
+    let rb = std.bytes.Bytes.new()
+    rb.push_bytes(replay)
+    let found = rerun(rb)
+    if found is .None {
+        return .Diverged
+    }
+    let f = found ?? CrashFailure { error: "", step: 0u64 }
+    let fb = std.bytes.of_str(f.error)
+    if cv_bytes_eq(fb.view_of(), err) && f.step == step {
+        return .SameErrorAtSameStep
+    }
+    .Diverged
+}

@@ -5,6 +5,8 @@ not guarantee backward compatibility before 1.0.
 
 ## Unreleased
 
+### Added
+- `sang.proofs`: bounded local crash reports (`crash_report.blood`): a journal written along the way with a clean-end marker (brutal ends detected at the next launch), a ring of at most 8 bounded report slots holding build, game and engine versions, system, GPU when known, the typed error name and step, the last journal lines and the replay from the start, and `crash_reproduce`, which re-runs the stored replay and answers whether the same error happens at the same step. No personal data is read (no environment, no user, no host) and the package has no network capability; counts and sizes are bounded and truncations are flagged. Per-step cost measured: 2 heap allocations and about 12 microseconds per journaled line on the in-memory filesystem. Real user: `examples/waves` (journals every command, writes a report on any typed error raised to the root or on a detected brutal end, command `C` answers `status=crash_same` / `status=crash_diverged`). Refs #3 point 20.
 ### Fixed
 - `sang.core.serialize`/`sang.core.io`: save files in the legacy envelope format 1 (32-byte header, no game id) written by earlier releases are read again instead of being refused with `SaveError.BadFormat`; the absent game id is signaled (`SaveData.game` / `SaveRead.game` = `.None`), a guarded write accepts a valid format 1 file, rewrites it as format 2 and keeps the old bytes in `<path>.bak`, and `save_migrate_chain` is verified against looping, repeated and stalled steps. Real user: `examples/waves` (prints `load=legacy` / `load=tagged`). Refs #3 point 20.
 
