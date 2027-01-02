@@ -532,6 +532,15 @@ are real memory costs.
   one quantized input word per tick; a stuck bot reports the level not
   playable, with the replay that shows the problem. See
   [examples/proofs](examples/proofs/).
+- **Gameplay components** (`sang/game/`, package `sang.game`): persistent ids
+  never reissued, a bounded ordered event queue with signaled overflow, zone
+  triggers, ordered objectives with data rules and entity prefabs with
+  variants; component fingerprints fold into `replay_run`. See
+  [docs/api/game.md](docs/api/game.md). Two games use it: the Courier proof
+  ([examples/proofs](examples/proofs/), converted with bit-identical replay
+  fingerprints) and the `waves` command game
+  ([examples/waves](examples/waves/): victory, defeat, restart, replay, first
+  divergence, minimization).
 - **District gate** (`examples/proofs`, `proofs --districts N`): plays N seeded districts with
   the same bot, keeps going after a rejection, reports the typed cause and reproduction command of
   each one, and judges the player-facing figures (distinct street networks and routes, route share,
