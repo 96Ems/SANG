@@ -74,6 +74,7 @@ const TAA_W_RESOLVE_GROUP1: u64 = 26u64
 const TAA_W_COPY_GROUP0: u64 = 27u64
 const TAA_W_COPY_GROUP1: u64 = 28u64
 const TAA_W_RESOLVE_VERSION: u64 = 29u64
+const TAA_W_RESOLVE_SAMPLER: u64 = 30u64
 
 /// TAA resolve history base weight: how much of the previous resolve output
 /// a pixel keeps before the luma and clip adjustments.
@@ -85,6 +86,13 @@ const TAA_CLIP_GAMMA: f32 = 1.0f32
 /// Halton (2,3) jitter sequence length: 8 sub-pixel offsets per cycle,
 /// indexed by the rendered-image number (taa_jittered_vp).
 const TAA_JITTER_COUNT: u32 = 8u32
+/// Disocclusion depth tolerance, orthographic projection: absolute, in
+/// normalized depth units (depth is linear in view z).
+const TAA_DEPTH_TOL_ORTHO: f32 = 0.02f32
+/// Disocclusion depth tolerance, perspective projection: absolute floor and
+/// relative factor (depth is nonlinear in view z).
+const TAA_DEPTH_TOL_PERSP_ABS: f32 = 0.002f32
+const TAA_DEPTH_TOL_PERSP_REL: f32 = 0.05f32
 
 /// The option state; all zero when never written (the default: off).
 priv fn gpu_taa_words() -> Vec<u32> needs { sang.core.render_api.GpuHost } {
@@ -157,7 +165,7 @@ fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails {
     let motion_usage = sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_SRC
     let motion = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RG16F, usage: motion_usage })
     let motion_view = gpu_need(sang.core.render_api.GpuHost.view(gpu_need(motion, code)?), code)?
-    let hist_usage = sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING
+    let hist_usage = sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_SRC
     let hist0 = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RGBA16F, usage: hist_usage })
     let hist0_view = gpu_need(sang.core.render_api.GpuHost.view(gpu_need(hist0, code)?), code)?
     let hist1 = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RGBA16F, usage: hist_usage })
@@ -269,6 +277,7 @@ fn GpuGraph.motion_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) need
 
 /// Zeroes the resolve machinery words.
 priv fn gpu_taa_zero_resolve(mut w: Vec<u32>) {
+    w[TAA_W_RESOLVE_SAMPLER] = 0u32
     w[TAA_W_RESOLVE_PIPE] = 0u32
     w[TAA_W_COPY_PIPE] = 0u32
     w[TAA_W_RESOLVE_UNIFORM] = 0u32
@@ -291,17 +300,21 @@ priv fn GpuGraph.need_taa_resolve(mut g: GpuGraph) needs { sang.core.render_api.
     gpu_put_taa_words(w)
     let tex = sang.core.render_api.GPU_BIND_TEXTURE | sang.core.render_api.GPU_IN_FRAGMENT
     let uniform = sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_FRAGMENT
-    // Resolve group: current HDR, history, motion, depth, uniform. The depth
-    // target is Depth32Float: it must be bound as a depth texture.
+    let samp = sang.core.render_api.GPU_BIND_SAMPLER | sang.core.render_api.GPU_IN_FRAGMENT
+    // Resolve group: current HDR, history, motion, depth, uniform, sampler.
+    // The depth target is Depth32Float: it must be bound as a depth texture.
     let depth = sang.core.render_api.GPU_BIND_DEPTH | sang.core.render_api.GPU_IN_FRAGMENT
-    let rlayout = gpu_bind_layout([tex, tex, tex, depth, uniform], code)?
-    let runiform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 32u64, code)?
+    let rlayout = gpu_bind_layout([tex, tex, tex, depth, uniform, samp], code)?
+    let runiform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 48u64, code)?
+    let rsamp = gpu_sampler(sang.core.render_api.GpuSamplerDesc { mag_linear: 1, min_linear: 1, wrap_u: sang.core.render_api.GPU_WRAP_CLAMP, wrap_v: sang.core.render_api.GPU_WRAP_CLAMP }, code)?
     // Copy group: one source texture.
     let clayout = gpu_bind_layout([tex], code)?
     let rshader = gpu_shader([WGSL_TAA_RESOLVE_TYPES, WGSL_TAA_RESOLVE], code)?
     let cshader = gpu_shader([WGSL_TAA_COPY], code)?
     let fmt = g.r.gbuffer.format
-    let rpipe = g.screen_pipeline(gpu_pipeline_layout([rlayout], code)?, rshader, "fs_resolve", fmt, 0, code)?
+    // The resolve renders into the RGBA16F history; the copy renders back
+    // into the HDR color target, whatever its format is.
+    let rpipe = g.screen_pipeline(gpu_pipeline_layout([rlayout], code)?, rshader, "fs_resolve", sang.core.render_api.GPU_FMT_RGBA16F, 0, code)?
     let cpipe = g.screen_pipeline(gpu_pipeline_layout([clayout], code)?, cshader, "fs_copy", fmt, 0, code)?
     let depth_view = g.r.depth.view
     let curr_view = g.r.gbuffer.color_view
@@ -311,8 +324,9 @@ priv fn GpuGraph.need_taa_resolve(mut g: GpuGraph) needs { sang.core.render_api.
     w[TAA_W_RESOLVE_PIPE] = rpipe
     w[TAA_W_COPY_PIPE] = cpipe
     w[TAA_W_RESOLVE_UNIFORM] = runiform
-    w[TAA_W_RESOLVE_GROUP0] = gpu_bind_group(rlayout, [curr_view, h0, motion_view, depth_view, runiform], code)?
-    w[TAA_W_RESOLVE_GROUP1] = gpu_bind_group(rlayout, [curr_view, h1, motion_view, depth_view, runiform], code)?
+    w[TAA_W_RESOLVE_SAMPLER] = rsamp
+    w[TAA_W_RESOLVE_GROUP0] = gpu_bind_group(rlayout, [curr_view, h0, motion_view, depth_view, runiform, rsamp], code)?
+    w[TAA_W_RESOLVE_GROUP1] = gpu_bind_group(rlayout, [curr_view, h1, motion_view, depth_view, runiform, rsamp], code)?
     w[TAA_W_COPY_GROUP0] = gpu_bind_group(clayout, [h0], code)?
     w[TAA_W_COPY_GROUP1] = gpu_bind_group(clayout, [h1], code)?
     w[TAA_W_RESOLVE_VERSION] = w[TAA_W_VERSION]
@@ -343,10 +357,14 @@ fn GpuGraph.resolve_pass(mut g: GpuGraph) needs { sang.core.render_api.GpuHost }
     let jitter = taa_jitter_pixels(image, TAA_JITTER_COUNT)
     let jitter_uv = taa_jitter_ndc(jitter, g.width.to_f32(), g.height.to_f32())
     let base = taa_history_base_weight(w[TAA_W_VALID] != 0u32, TAA_HISTORY_BASE)
+    let mode = taa_depth_mode(g.scene.frame.view_proj)
+    let tol_abs = if mode == 0u32 { TAA_DEPTH_TOL_ORTHO } else { TAA_DEPTH_TOL_PERSP_ABS }
+    let tol_rel = if mode == 0u32 { 0.0f32 } else { TAA_DEPTH_TOL_PERSP_REL }
     let floats: Vec<f32> = [
         jitter_uv.x * 0.5f32, jitter_uv.y * 0.5f32,
         1.0f32 / g.width.to_f32(), 1.0f32 / g.height.to_f32(),
-        base, TAA_CLIP_GAMMA, image.to_f32(), 0.0f32,
+        base, TAA_CLIP_GAMMA, image.to_f32(), mode.to_f32(),
+        tol_abs, tol_rel, 0.0f32, 0.0f32,
     ]
     sang.core.render_api.GpuHost.upload_f32(w[TAA_W_RESOLVE_UNIFORM], 0u64, 4u64, floats.view_of())
     // Resolve into the idle history buffer.

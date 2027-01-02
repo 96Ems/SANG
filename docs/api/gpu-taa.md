@@ -61,22 +61,33 @@ On the deferred HDR path, a fullscreen resolve pass runs after the lighting
 (and water, reflections, effects) and before bloom and the final composite,
 in linear color. Per output pixel on the unjittered grid:
 
-- current color: the jittered HDR sample, read at the pixel;
+- current color: a point sample of the jittered HDR raster at the
+  pixel — the jitter phase rides in the rasterization itself, so each image
+  contributes one sub-pixel sample and the accumulation supersamples;
 - motion vector: previous minus current unjittered UV, read at the
   nearest-depth neighbor of the 3x3 neighborhood;
 - history: the previous resolve output, sampled at curr_uv + motion with a
-  sharp 5-tap filter;
+  Catmull-Rom filter evaluated in five bilinear reads (corner texels
+  dropped, weights renormalized, result clamped to the range of the reads);
 - clip: the history is clipped to the 3x3 neighborhood AABB, then to the
   YCoCg variance (gamma = 1.0);
-- reject: disocclusion (previous depth differs, off-screen reprojection)
+- reject: disocclusion — the current depth must fall within the range of
+  the depths stored in the history alpha over the bilinear footprint of the
+  reprojected position (the footprint collapses to one texel when the
+  reprojection lands on a texel center), within the projection tolerance
+  (absolute orthographic, relative perspective); off-screen reprojection
   forces the history weight to zero;
-- weight: base (0.9) / (1 + luma) — bright pixels keep less history;
+- reactive mask: where the current color disagrees with the reprojected
+  history beyond the neighborhood noise (water, rain, particles — no own
+  motion vector), the history weight is reduced so nothing trails;
+- weight: base (0.9) * reactive / (1 + luma) — bright pixels keep less
+  history;
 - blend: current * (1 - w) + history * w; w = 0 returns the current frame
   bit-exact (first frame, camera cut, resize, restart).
 
-The result is written to the idle history buffer (ping-pong) and copied
-back over the HDR color target so the downstream passes see the resolved
-image. The WGSL lives in `gpu_wgsl_taa_resolve.blood`; the pure mirror
+The result is written to the idle history buffer (ping-pong) with the
+current depth in its alpha channel, and copied back over the HDR color
+target (alpha forced to 1) so the downstream passes see the resolved image. The WGSL lives in `gpu_wgsl_taa_resolve.blood`; the pure mirror
 formulas are in `taa_math.blood`.
 
 The resolve runs only on the deferred HDR path; the forward path is
