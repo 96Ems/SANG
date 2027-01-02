@@ -1,0 +1,338 @@
+namespace sang_physics
+
+// Tests of convex_mesh.blood — convex shapes (box, cylinder) against
+// triangle meshes: face contacts, speculative margin, anti-ghost seams,
+// degenerate triangles, concave pushout, stale ids, determinism, and the
+// world-level proofs (resting asleep, fast fall without tunneling on a thin
+// mesh, sliding across a seam without snag) plus the 100-crates/10k-triangles
+// cost bench. Naming convention: "convex_mesh: ...".
+
+priv fn cm_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+priv fn cm_v3near(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    cm_near(a.x, b.x, eps) && cm_near(a.y, b.y, eps) && cm_near(a.z, b.z, eps)
+}
+
+// Flat quad y=0, x,z in [-2,2], seam along z at x=0, normals +Y (same layout
+// as terrain_tests tc_quad). Shared by the store-level and world-level tests.
+priv fn cm_quad_data(mut verts: Vec<math.Vec3>, mut idx: Vec<u32>) {
+    verts.push(math.Vec3.new(-2.0f32, 0.0f32, -2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, -2.0f32))
+    verts.push(math.Vec3.new(-2.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(2.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(2.0f32, 0.0f32, -2.0f32))
+    idx.push(0u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(1u32)
+    idx.push(2u32)
+    idx.push(4u32)
+    idx.push(5u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(4u32)
+}
+
+priv fn cm_quad(mut store: ShapeStore) -> MeshId fails { PhysicsError } {
+    let verts: Vec<math.Vec3> = Vec.with_capacity(6u64)
+    let idx: Vec<u32> = Vec.with_capacity(12u64)
+    cm_quad_data(mut verts, mut idx)
+    store.add_mesh(verts.view_of(), idx.view_of())?
+}
+
+priv fn cm_quad_world(mut w: World) -> MeshId fails { PhysicsError } {
+    let verts: Vec<math.Vec3> = Vec.with_capacity(6u64)
+    let idx: Vec<u32> = Vec.with_capacity(12u64)
+    cm_quad_data(mut verts, mut idx)
+    w.add_mesh(verts.view_of(), idx.view_of())?
+}
+
+// V valley along z: two 45-degree ramps meeting at x=0,y=0 (shared bottom
+// edge), normals pointing up into the valley.
+priv fn cm_vmesh(mut store: ShapeStore) -> MeshId fails { PhysicsError } {
+    let verts: Vec<math.Vec3> = Vec.with_capacity(8u64)
+    verts.push(math.Vec3.new(-1.0f32, 1.0f32, -2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, -2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, 2.0f32))
+    verts.push(math.Vec3.new(-1.0f32, 1.0f32, 2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, -2.0f32))
+    verts.push(math.Vec3.new(1.0f32, 1.0f32, -2.0f32))
+    verts.push(math.Vec3.new(1.0f32, 1.0f32, 2.0f32))
+    verts.push(math.Vec3.new(0.0f32, 0.0f32, 2.0f32))
+    let idx: Vec<u32> = Vec.with_capacity(12u64)
+    idx.push(0u32)
+    idx.push(2u32)
+    idx.push(1u32)
+    idx.push(0u32)
+    idx.push(3u32)
+    idx.push(2u32)
+    idx.push(4u32)
+    idx.push(6u32)
+    idx.push(5u32)
+    idx.push(4u32)
+    idx.push(7u32)
+    idx.push(6u32)
+    store.add_mesh(verts.view_of(), idx.view_of())?
+}
+
+// One degenerate triangle (three identical vertices).
+priv fn cm_degenerate(mut store: ShapeStore) -> MeshId fails { PhysicsError } {
+    let verts: Vec<math.Vec3> = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let idx: Vec<u32> = [0u32, 1u32, 2u32]
+    store.add_mesh(verts.view_of(), idx.view_of())?
+}
+
+priv fn cm_box(he: f32) -> Shape {
+    Shape.Box { half_extents: math.Vec3.new(he, he, he) }
+}
+
+priv fn cm_max_pen(m: ShapeManifold) -> f32 {
+    let d = -1e9f32
+    for k in 0..m.count.to_u64() {
+        if m.points[k].penetration > d { d = m.points[k].penetration }
+    }
+    d
+}
+
+priv fn cm_all_finite(m: ShapeManifold) -> bool {
+    for k in 0..m.count.to_u64() {
+        let p = m.points[k]
+        if !p.point.is_finite() || !p.normal.is_finite() || !std.f32.is_finite(p.penetration) { return false }
+    }
+    true
+}
+
+priv fn cm_steps(mut w: World, n: u64) fails { PhysicsError } {
+    for i in 0..n { w.step(1.0f32 / 60.0f32)? }
+}
+
+priv fn cm_mesh_ground(mut w: World, mid: MeshId, mat: Material) -> BodyId fails { PhysicsError } {
+    let cols: Vec<ColliderDef> = [ColliderDef { shape: Shape.TriMesh { mesh: mid }, material: mat }]
+    w.add_body(BodyDef { kind: BodyKind.Static }, cols.view_of())?
+}
+
+priv fn cm_add_box(mut w: World, pos: math.Vec3, vel: math.Vec3, he: f32, mat: Material) -> BodyId fails { PhysicsError } {
+    let cds: Vec<ColliderDef> = Vec.with_capacity(1u64)
+    cds.push(ColliderDef { shape: cm_box(he), material: mat })
+    w.add_body(BodyDef {
+        kind: BodyKind.Dynamic,
+        position: pos,
+        linear_velocity: vel,
+        mass: 1.0f32,
+    }, cds.view_of())?
+}
+
+test "convex_mesh: box on a quad mesh gives face contacts, dispatch included" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_quad(mut store)?
+    let box = cm_box(0.5f32)
+    let pose = ShapePose { position: math.Vec3.new(0.3f32, 0.49f32, 0.2f32), rotation: math.Quat.IDENTITY }
+    let m = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m.count >= 1u32
+    assert cm_all_finite(m)
+    for k in 0..m.count.to_u64() {
+        assert cm_v3near(m.points[k].normal, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 0.0001f32)
+    }
+    assert cm_near(cm_max_pen(m), 0.01f32, 0.0001f32)
+    // The universal dispatch routes the pair through the new handler.
+    let dm = collide_shapes(store, box, pose, Shape.TriMesh { mesh: mid }, ShapePose.IDENTITY)?
+    assert dm.count >= 1u32
+}
+
+test "convex_mesh: speculative contact inside the margin, empty beyond" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_quad(mut store)?
+    let box = cm_box(0.5f32)
+    let pose = ShapePose { position: math.Vec3.new(0.0f32, 0.515f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m.count >= 1u32
+    assert cm_near(cm_max_pen(m), -0.015f32, 0.0001f32)
+    let m2 = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.01f32)
+    assert m2.count == 0u32
+}
+
+test "convex_mesh: crossing the coplanar seam keeps the face normal" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_quad(mut store)?
+    let box = cm_box(0.5f32)
+    let i = 0u64
+    while i < 25u64 {
+        let x = -0.6f32 + 0.05f32 * i.to_f32()
+        let pose = ShapePose { position: math.Vec3.new(x, 0.495f32, 0.3f32), rotation: math.Quat.IDENTITY }
+        let m = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+        assert m.count >= 1u32
+        for k in 0..m.count.to_u64() {
+            assert cm_v3near(m.points[k].normal, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 0.0001f32)
+        }
+        i += 1u64
+    }
+}
+
+test "convex_mesh: degenerate triangles are skipped without NaN" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let deg = cm_degenerate(mut store)?
+    let box = cm_box(0.5f32)
+    let pose = ShapePose { position: math.Vec3.new(0.0f32, 0.49f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m0 = collide_convex_trimesh(store, box, pose, deg, ShapePose.IDENTITY, 0.02f32)
+    assert m0.count == 0u32
+    let mid = cm_quad(mut store)?
+    let m = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m.count >= 1u32
+    assert cm_all_finite(m)
+}
+
+test "convex_mesh: concave V pushes out along the deepest plane" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_vmesh(mut store)?
+    let box = cm_box(0.5f32)
+    let pose = ShapePose { position: math.Vec3.new(-0.35f32, 0.45f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m.count >= 1u32
+    assert cm_all_finite(m)
+    let tilted = false
+    for k in 0..m.count.to_u64() {
+        let p = m.points[k]
+        if p.penetration > 0.5f32 && p.normal.x < -0.5f32 { tilted = true }
+    }
+    assert tilted
+}
+
+test "convex_mesh: cylinder on the quad gives contacts" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_quad(mut store)?
+    let cyl = Shape.Cylinder { radius: 0.3f32, half_height: 0.4f32 }
+    let pose = ShapePose { position: math.Vec3.new(0.1f32, 0.39f32, -0.2f32), rotation: math.Quat.IDENTITY }
+    let m = collide_convex_trimesh(store, cyl, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m.count >= 1u32
+    assert cm_all_finite(m)
+    for k in 0..m.count.to_u64() {
+        assert cm_v3near(m.points[k].normal, math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 0.0001f32)
+    }
+    assert cm_near(cm_max_pen(m), 0.01f32, 0.0001f32)
+}
+
+test "convex_mesh: stale ids, non-finite poses and non-convex shapes give empty" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_quad(mut store)?
+    let box = cm_box(0.5f32)
+    let pose = ShapePose { position: math.Vec3.new(0.0f32, 0.49f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m0 = collide_convex_trimesh(store, box, pose, MeshId.NONE, ShapePose.IDENTITY, 0.02f32)
+    assert m0.count == 0u32
+    let nan = std.f32.sqrt(-1.0f32)
+    let bad = ShapePose { position: math.Vec3.new(nan, 0.49f32, 0.0f32), rotation: math.Quat.IDENTITY }
+    let m1 = collide_convex_trimesh(store, box, bad, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m1.count == 0u32
+    let sph = Shape.Sphere { radius: 0.5f32 }
+    let m2 = collide_convex_trimesh(store, sph, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert m2.count == 0u32
+}
+
+test "convex_mesh: same inputs give the same bits" {
+    let store = ShapeStore.new(WorldConfig.DEFAULT)
+    let mid = cm_quad(mut store)?
+    let box = cm_box(0.5f32)
+    let pose = ShapePose { position: math.Vec3.new(0.3f32, 0.49f32, 0.2f32), rotation: math.Quat.IDENTITY }
+    let a = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    let b = collide_convex_trimesh(store, box, pose, mid, ShapePose.IDENTITY, 0.02f32)
+    assert a.count == b.count
+    for k in 0..a.count.to_u64() {
+        assert a.points[k].point.x.to_bits() == b.points[k].point.x.to_bits()
+        assert a.points[k].point.y.to_bits() == b.points[k].point.y.to_bits()
+        assert a.points[k].normal.x.to_bits() == b.points[k].normal.x.to_bits()
+        assert a.points[k].penetration.to_bits() == b.points[k].penetration.to_bits()
+        assert a.points[k].feature == b.points[k].feature
+    }
+}
+
+test "convex_mesh: box rests on a triangulated ground, stable and asleep" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mid = cm_quad_world(mut w)?
+    let _g = cm_mesh_ground(mut w, mid, Material.DEFAULT)?
+    let mat = Material.new(0.5f32, 0.0f32)
+    let id = cm_add_box(mut w, math.Vec3.new(0.2f32, 1.0f32, 0.1f32), math.Vec3.ZERO, 0.5f32, mat)?
+    cm_steps(mut w, 600)?
+    let p = w.body_position(id) ?? math.Vec3.ZERO
+    assert cm_near(p.y, 0.5f32, 0.01f32)
+    assert cm_near(p.x, 0.2f32, 0.01f32)
+    assert cm_near(p.z, 0.1f32, 0.01f32)
+    assert w.body_sleeping(id) ?? false
+}
+
+test "convex_mesh: fast fall on a thin mesh does not tunnel" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mid = cm_quad_world(mut w)?
+    let _g = cm_mesh_ground(mut w, mid, Material.DEFAULT)?
+    let mat = Material.new(0.5f32, 0.0f32)
+    let id = cm_add_box(mut w, math.Vec3.new(0.0f32, 50.0f32, 0.0f32), math.Vec3.ZERO, 0.5f32, mat)?
+    cm_steps(mut w, 600)?
+    let p = w.body_position(id) ?? math.Vec3.ZERO
+    assert cm_near(p.y, 0.5f32, 0.05f32)
+    assert w.body_sleeping(id) ?? false
+}
+
+test "convex_mesh: sliding box crosses the seam without snagging" {
+    let w = World.new(WorldConfig.DEFAULT)
+    let mid = cm_quad_world(mut w)?
+    let _g = cm_mesh_ground(mut w, mid, Material.new(0.0f32, 0.0f32))?
+    let mat = Material.new(0.0f32, 0.0f32)
+    let id = cm_add_box(mut w, math.Vec3.new(-1.0f32, 0.5f32, 0.3f32), math.Vec3.new(2.0f32, 0.0f32, 0.0f32), 0.5f32, mat)?
+    cm_steps(mut w, 60)?
+    let p = w.body_position(id) ?? math.Vec3.ZERO
+    assert p.x > 0.3f32
+    assert cm_near(p.y, 0.5f32, 0.03f32)
+}
+
+@tag("bench")
+test "convex_mesh: 100 crates on a 10k-triangle mesh" {
+    provide { std.sys.Host } {
+        let w = World.new(WorldConfig.DEFAULT)
+        let side = 71u64
+        let verts: Vec<math.Vec3> = Vec.with_capacity(side * side)
+        for iz in 0..side {
+            for ix in 0..side {
+                verts.push(math.Vec3.new((ix.to_f32() - 35.0f32) * 0.5f32, 0.0f32, (iz.to_f32() - 35.0f32) * 0.5f32))
+            }
+        }
+        let idx: Vec<u32> = Vec.with_capacity(6u64 * (side - 1u64) * (side - 1u64))
+        for iz in 0..(side - 1u64) {
+            for ix in 0..(side - 1u64) {
+                let a = (iz * side + ix).to_u32()
+                let b = a + 1u32
+                let c = a + side.to_u32()
+                let d = c + 1u32
+                idx.push(a)
+                idx.push(c)
+                idx.push(b)
+                idx.push(b)
+                idx.push(c)
+                idx.push(d)
+            }
+        }
+        let mid = w.add_mesh(verts.view_of(), idx.view_of())?
+        let _g = cm_mesh_ground(mut w, mid, Material.DEFAULT)?
+            let mat = Material.new(0.4f32, 0.1f32)
+        for i in 0..100u64 {
+            let ix = i % 10u64
+            let iz = i / 10u64
+            let x = ix.to_f32() * 0.6f32 - 2.7f32
+            let z = iz.to_f32() * 0.6f32 - 2.7f32
+            let _id = cm_add_box(mut w, math.Vec3.new(x, 1.5f32, z), math.Vec3.ZERO, 0.25f32, mat)?
+                }
+        let t0: u64 = std.sys.Clock.now()
+        cm_steps(mut w, 240)?
+        let ns_move: u64 = std.sys.Clock.now() - t0
+        cm_steps(mut w, 360)?
+        let asleep = 0u64
+        for i in 0..w.bodies.slot_count() {
+            let b_opt = w.bodies.slots[i].value
+            let .Some(b) = b_opt else { continue }
+            if b.kind == BodyKind.Dynamic && b.sleeping { asleep += 1u64 }
+        }
+        std.sys.Stdio.eprintln("convex_mesh bench: 100 crates / 9800 tris, 240 steps moving = ${ns_move} ns, asleep=${asleep}/101")
+        assert ns_move < 60000000000u64
+        assert asleep >= 90u64
+    }
+}

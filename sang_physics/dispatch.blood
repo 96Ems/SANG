@@ -11,12 +11,10 @@ namespace sang_physics
 // construction, so recursion depth is bounded) and their contacts merged.
 //
 // Pair coverage: every dynamic pair is handled -- analytical, SAT, GJK/EPA,
-// or terrain contacts (terrain_contact.blood, box_field.blood). Convex vs
-// trimesh has no handler yet: the dispatch fails with
-// PhysicsError.UnsupportedPair when the tight world AABBs overlap (a
-// contact is possible) and returns an empty manifold when they are provably
-// separated -- explicit, never silent. Static-static pairs never collide
-// (by design). The box-box scratch buffer is threaded from the caller
+// terrain contacts (terrain_contact.blood, box_field.blood) or sample-point
+// contacts against triangle meshes (convex_mesh.blood for box, cylinder and
+// convex hull; sphere and capsule have dedicated handlers in
+// terrain_contact.blood). Static-static pairs never collide (by design). The box-box scratch buffer is threaded from the caller
 // (dp_collide_scratch) so World.step allocates zero heap; the pub
 // collide_shapes wrapper still allocates one for direct external callers. A
 // velocity-aware speculative margin is threaded through
@@ -58,19 +56,6 @@ priv fn dp_neg_opt(cp: Option<ContactPoint>) -> Option<ContactPoint> {
         }),
         .None => .None,
     }
-}
-
-// Convex vs trimesh has no contact handler yet. Fail loudly when the tight
-// world AABBs overlap (a contact is possible); return an empty manifold
-// when they are provably separated (silence is safe there: no contact can
-// exist).
-priv fn dp_unsupported_pair(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold fails { PhysicsError } {
-    let aa_opt = shape_world_aabb(store, a_shape, a_pose.position, a_pose.rotation)
-    let ab_opt = shape_world_aabb(store, b_shape, b_pose.position, b_pose.rotation)
-    let .Some(aa) = aa_opt else { return ShapeManifold.EMPTY }
-    let .Some(ab) = ab_opt else { return ShapeManifold.EMPTY }
-    if aa.intersects(ab) { fail .UnsupportedPair }
-    ShapeManifold.EMPTY
 }
 
 // World pose of a compound part: parent pose composed with the local part
@@ -142,7 +127,10 @@ priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape
             let m = collide_box_box(a_pose.position, a_pose.rotation, ah, b_pose.position, b_pose.rotation, bh, ColliderId.NONE, ColliderId.NONE, mut scratch)
             return ShapeManifold { points: m.points, count: m.count }
         }
-        if rb == 6u32 { return dp_unsupported_pair(store, a_shape, a_pose, b_shape, b_pose)? }
+        if rb == 6u32 {
+            let Shape.TriMesh { mesh: mid } = b_shape else { return ShapeManifold.EMPTY }
+            return collide_convex_trimesh(store, a_shape, a_pose, mid, b_pose, margin)
+        }
         if rb == 7u32 {
             let Shape.Heightfield { field: fid } = b_shape else { return ShapeManifold.EMPTY }
             return collide_convex_heightfield(store, a_shape, a_pose, fid, b_pose, margin)
@@ -150,7 +138,10 @@ priv fn dp_ordered(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape
         return dp_single(collide_convex(store, a_shape, a_pose, b_shape, b_pose))
     }
     if ra >= 6u32 { return ShapeManifold.EMPTY }
-    if rb == 6u32 { return dp_unsupported_pair(store, a_shape, a_pose, b_shape, b_pose)? }
+    if rb == 6u32 {
+        let Shape.TriMesh { mesh: mid } = b_shape else { return ShapeManifold.EMPTY }
+        return collide_convex_trimesh(store, a_shape, a_pose, mid, b_pose, margin)
+    }
     if rb == 7u32 {
         let Shape.Heightfield { field: fid } = b_shape else { return ShapeManifold.EMPTY }
         return collide_convex_heightfield(store, a_shape, a_pose, fid, b_pose, margin)
@@ -201,17 +192,15 @@ priv fn dp_compound(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shap
 /// Universal contact dispatch between two shapes in world poses, threading
 /// the caller's box-box scratch buffer (zero heap allocation). Normal from
 /// A to B, mid-surface points, penetration >= 0. Empty manifold for
-/// static-static pairs, stale ids and non-finite poses; fails with
-/// PhysicsError.UnsupportedPair for pairs without a handler whose tight
-/// world AABBs overlap. Margin 0: touching and penetrating contacts only.
+/// static-static pairs, stale ids and non-finite poses. Margin 0: touching
+/// and penetrating contacts only.
 priv fn dp_collide_scratch(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, mut scratch: Vec<ContactPoint>) -> ShapeManifold fails { PhysicsError } {
     dp_collide_scratch_margin(store, a_shape, a_pose, b_shape, b_pose, 0.0f32, mut scratch)?
 }
 
 // Core dispatch with a speculative margin threaded to the terrain contact
-// paths (box_field.blood and the terrain_contact.blood heightfield cores).
-// Pairs without a handler fail with PhysicsError.UnsupportedPair when their
-// tight world AABBs overlap.
+// paths (box_field.blood, the terrain_contact.blood heightfield cores and
+// the convex_mesh.blood sample contacts).
 priv fn dp_collide_scratch_margin(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose, margin: f32, mut scratch: Vec<ContactPoint>) -> ShapeManifold fails { PhysicsError } {
     let ra = dp_rank(a_shape)
     let rb = dp_rank(b_shape)
@@ -227,9 +216,7 @@ priv fn dp_collide_scratch_margin(store: ShapeStore, a_shape: Shape, a_pose: Sha
 
 /// Universal contact dispatch between two shapes in world poses. Normal
 /// from A to B, mid-surface points, penetration >= 0. Empty manifold for
-/// static-static pairs, stale ids and non-finite poses; fails with
-/// PhysicsError.UnsupportedPair for pairs without a handler (convex vs
-/// trimesh for now) whose tight world AABBs overlap. Allocates one small
+/// static-static pairs, stale ids and non-finite poses. Allocates one small
 /// scratch Vec for the box-box path; World.step uses
 /// dp_collide_scratch_margin instead (zero alloc, speculative margin).
 pub fn collide_shapes(store: ShapeStore, a_shape: Shape, a_pose: ShapePose, b_shape: Shape, b_pose: ShapePose) -> ShapeManifold fails { PhysicsError } {

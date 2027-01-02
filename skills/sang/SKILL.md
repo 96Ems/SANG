@@ -1170,6 +1170,10 @@ for e in w.contact_events() { /* e.kind: .Begin / .Stay / .End */ }
   bodies are off unless `collide_connected: true`. Chain accuracy is bounded (see docs/api/physics3d.md):
   3 sphere links 1.8 cm, 10 sphere links with a 10 kg tip 0.29 m. Use short light
   chains only; check `joint_anchor_error`.
+- Convex vs trimesh (`convex_mesh.blood`): `collide_convex_trimesh` /
+  `collide_trimesh_convex` sample-point contacts for box, cylinder and hull
+  against `Shape.TriMesh` (sphere/capsule have dedicated handlers); the
+  dispatch routes these pairs there instead of failing `UnsupportedPair`.
 - Tests: `./scripts/blood test --release sang_physics` (always `--release`,
   always target the package).
 

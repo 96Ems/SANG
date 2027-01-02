@@ -139,7 +139,7 @@ torsional combine with the friction rule); `clean_friction` /
 `combine_part_masses` (compounds), `mass_properties_shape` (dispatch on
 `Shape`). All `fails { PhysicsError }` on invalid input.
 
-## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `box_field.blood`, `dispatch.blood`
+## Narrowphase — `narrowphase.blood`, `box_box.blood`, `gjk.blood`, `terrain_contact.blood`, `box_field.blood`, `convex_mesh.blood`, `dispatch.blood`
 
 - `ContactPoint { point, normal, penetration, feature }` — `normal` points
   from A to B; `feature` is a persistent id used for warm starting.
@@ -155,6 +155,22 @@ torsional combine with the friction rule); `clean_friction` /
   speculative contacts (negative penetration = negated gap, like `gjk_hint`).
   Sphere and capsule vs heightfield use margin-aware cores with the same
   semantics (`terrain_contact.blood`).
+- Convex vs trimesh (`convex_mesh.blood`): `collide_trimesh_convex` /
+  `collide_convex_trimesh` — sample-point contacts (box corners, cylinder
+  rims + centers, hull vertices) against the candidate triangles. A sample
+  whose projection falls inside a triangle resolves on the face plane at any
+  depth behind it (point samples carry no radius, heightfield semantics) or
+  speculatively within `margin` above it (negative penetration); a sample in
+  an edge/vertex region resolves only within the margin of the feature,
+  through the planes of the triangle and its vertex-sharing neighbors, the
+  minimum signed distance winning (deepest behind-plane = concave pushout,
+  else closest plane below = anti-ghost on coplanar seams, mirroring
+  `tc_resolve`). Feature kinds match `terrain_contact.blood` (0 face within
+  margin, 1 edge/vertex closest plane, 2 behind-plane). One-sided plane
+  semantics: the winding normal marks the solid side. Sampling limits: a pair
+  with no sample within the margin gives an empty manifold (a large box
+  straddling a thin wall can be missed); the reported depth is the deepest
+  sample penetration, not the true shape depth.
 - Generic convex path: `gjk_distance` (f64 GJK, `GjkDistance { Separated { distance }, Contact }`),
   `collide_convex` (GJK + EPA, `EpaResult { Touching { normal }, Overlap { normal, depth }, Degenerate }`),
   `gjk_hint` (speculative contact within a margin). Both `collide_convex`
@@ -163,9 +179,8 @@ torsional combine with the friction rule); `clean_friction` /
 - `collide_shapes(store, a_shape, a_pose, b_shape, b_pose) -> ShapeManifold
   fails { PhysicsError }` — canonical dispatch by shape rank; pair order is
   normalized by creation sequence so results do not depend on argument order.
-  Fails with `UnsupportedPair` for pairs without a handler (convex vs trimesh)
-  whose tight world AABBs overlap; returns an empty manifold when they are
-  provably separated — explicit, never silent.
+  Every dynamic pair now has a handler; `UnsupportedPair` is no longer
+  raised by the dispatch (the variant remains defined).
 
 ## Broadphase — `broadphase.blood`, `pairs.blood`
 
@@ -175,7 +190,7 @@ a canonical sorted pair list (`max_pairs`); brute-force parity is tested.
 
 ## Errors — `ids.blood`
 
-`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape, UnsupportedPair }` — `UnsupportedPair` marks a shape pair with no contact handler yet (raised when the tight world AABBs overlap).
+`PhysicsError { CapacityFull, InvalidShape, InvalidMass, InvalidInput, StaleId, StaticShapeOnDynamicBody, UnsupportedShape, UnsupportedPair }` — `UnsupportedPair` is retained for API compatibility but no pair raises it since convex vs trimesh gained a handler (`convex_mesh.blood`).
 
 ## Hinge joints — `joint.blood`
 
@@ -298,9 +313,11 @@ against Box2D or Jolt.
 
 ## Known gaps (later lots)
 
-- Convex vs trimesh has no contact handler yet: `collide_shapes` and
-  `World.step` fail with `PhysicsError.UnsupportedPair` when the tight world
-  AABBs of the pair overlap (empty manifold when provably separated).
+- Convex vs trimesh uses sample points (`convex_mesh.blood`): a pair with no
+  sample within the margin gives an empty manifold (a large box straddling a
+  thin wall can be missed), and the reported depth is the deepest sample
+  penetration. One-sided plane semantics: the winding normal marks the solid
+  side, so thin walls must be wound (or duplicated) toward the approaching side.
 - Sphere and capsule vs `TriMesh` have no speculative margin (a fast body can
   sink one sub-step before the contact fires); heightfield pairs have one.
   The `ccd` clamp skips pairs without a distance query (trimesh, heightfield
