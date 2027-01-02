@@ -191,21 +191,37 @@ fn cli_game_split_dir(args: [str]) -> Result<(str, Vec<str>), CliGameError> {
     Result.Ok { value: (dir, rest) }
 }
 
+/// Returns true when the slot holds a valid, non-expired SANG session file.
+/// Any load refusal (expired, corrupt, bad replay, unknown game) means the
+/// slot is reusable: only a successful load keeps the slot taken.
+fn cli_game_slot_active(dir: str, id: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    let path = cli_game_session_path(dir, id)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return false
+    }
+    match cli_game_load(dir, id, now_ms) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
 /// The next free session id under dir, or a session_limit refusal when the
-/// count bound is reached.
-fn cli_game_next_id(dir: str) -> Result<str, CliGameError> needs { std.sys.Fs } {
+/// count bound is reached. Slots holding an expired or unrecognised file are
+/// reused; only valid, non-expired SANG sessions count toward the bound.
+/// Blood's std.sys.Fs has no file deletion, so expired files are left on disk
+/// and skipped instead of purged; the remedy says so.
+fn cli_game_next_id(dir: str, now_ms: u64) -> Result<str, CliGameError> needs { std.sys.Fs } {
     let n = 1u64
     while n <= sang.proofs.GAME_MAX_SESSIONS {
         let id: str = "gs-"
         id.push(std.text.show(n))
-        let path = cli_game_session_path(dir, id)
-        let exists = std.sys.Fs.exists(path) ?? false
-        if !exists {
+        if !cli_game_slot_active(dir, id, now_ms) {
             return Result.Ok { value: id }
         }
         n += 1u64
     }
-    Result.Err { error: cli_game_error(5u8, "session_limit", "the session count bound is reached", "wait for sessions to expire or delete old session files", dir, "run sang game run later") }
+    Result.Err { error: cli_game_error(5u8, "session_limit", "the session count bound is reached", "delete old session files manually (rm <dir>/gs-*.json); expired files no longer count", dir, "free a slot and run sang game run again") }
 }
 
 /// Writes the session file: metadata plus the encoded log, atomically.
@@ -275,6 +291,7 @@ fn cli_game_load(dir: str, id: str, now_ms: u64) -> Result<(sang.proofs.GameSpec
     let seed = cli_game_req_u64(root, "seed", path)?
     let cursor = cli_game_req_u64(root, "event_cursor", path)?
     let created = cli_game_req_u64(root, "created_ms", path)?
+    let last = cli_game_req_u64(root, "last_ms", path)?
     let log_hex = cli_game_req_str(root, "log_hex", path)?
     let spec = match cli_game_spec(game) {
         .Some(s) => s,
@@ -295,10 +312,10 @@ fn cli_game_load(dir: str, id: str, now_ms: u64) -> Result<(sang.proofs.GameSpec
     if log.seed != seed {
         return Result.Err { error: cli_game_error(2u8, "bad_replay", "the session seed does not match its log", "delete the file and run a new session", path, "run sang game run") }
     }
-    if now_ms > created && now_ms - created >= sang.proofs.GAME_SESSION_TTL_MS {
+    if now_ms > last && now_ms - last >= sang.proofs.GAME_SESSION_TTL_MS {
         return Result.Err { error: cli_game_error(5u8, "session_expired", "the session has expired", "delete the session file or run a new session", id, "run sang game run") }
     }
-    let s = sang.proofs.game_session_restore(spec, id, log, cursor, created, now_ms)
+    let s = sang.proofs.game_session_restore(spec, id, log, cursor, created, last)
     Result.Ok { value: (spec, s) }
 }
 
@@ -325,7 +342,7 @@ pub fn game_run_core(dir: str, game: str, seed: Option<u64>, build: str, now_ms:
         .Ok(_) => (),
         .Err(e) => return Result.Err { error: e },
     }
-    let id = cli_game_next_id(dir)?
+    let id = cli_game_next_id(dir, now_ms)?
     let s0 = sang.proofs.game_session_new(spec, id.clone(), real_seed, now_ms)
     let observed: Result<(sang.proofs.GameSession, sang.proofs.GameObserve), sang.proofs.GameHostError> = try { sang.proofs.game_session_observe(move s0, spec)? }
     let (s1, obs) = match move observed {
