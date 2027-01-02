@@ -74,7 +74,10 @@ fn gpu_render(width: u32, height: u32, window_format: u32, target: u32, instance
         }
         true
     } catch { GpuFail { code } => gpu_refuse(code) }
-    if done { g.stats.frames += 1 } else {
+    if done {
+        g.stats.frames += 1
+        if !held { gpu_taa_end_frame() }
+    } else {
         // Nothing of the frame is kept: the screen shows the clear color.
         g.complete = false
         g.cmd = sang.core.render_api.GpuCommands {}
@@ -124,6 +127,8 @@ priv fn GpuGraph.frame(mut g: GpuGraph, target: u32, instances: [sang.core.rende
     g.need_core()?
     g.need_depth()?
     let hdr = g.scene.hdr != 0
+    gpu_taa_begin_frame(hdr)
+    g.need_taa()?
     let textured = g.scene.textured != 0
     let effects = g.has_fx()
     let cutout = g.cutout.enabled != 0 && (g.cutout.materials != 0 || g.models.view_of().any({ m => m.used != 0 && m.cutout != 0 }))
@@ -141,8 +146,12 @@ priv fn GpuGraph.frame(mut g: GpuGraph, target: u32, instances: [sang.core.rende
     let merged = sang.core.render_api.GpuHost.array_count(GPU_A_INDICES) != 0
     let materials = gpu_scene_materials()
     g.scene.frame.params[1] = materials.len().to_f32()
+    // The jitter applies to this rasterization copy only, and only on a path
+    // that supports TAA (deferred HDR); the scene camera stays unjittered for
+    // culling, the SSR anchor, shadows, picking and UI.
+    let frame_uniform = gpu_taa_frame_uniform(g.scene.frame, g.width, g.height)
     if merged || instances.len() != 0 {
-        sang.core.render_api.GpuHost.upload_frame(g.r.core.uniform, 0, std.mem.size_of<sang.core.render_api.GpuFrame>(), g.scene.frame, 1)
+        sang.core.render_api.GpuHost.upload_frame(g.r.core.uniform, 0, std.mem.size_of<sang.core.render_api.GpuFrame>(), frame_uniform, 1)
         g.stats.bytes_frame += std.mem.size_of<sang.core.render_api.GpuFrame>()
     }
     if merged {
@@ -153,7 +162,10 @@ priv fn GpuGraph.frame(mut g: GpuGraph, target: u32, instances: [sang.core.rende
             + sang.core.render_api.GpuHost.array_count(GPU_A_VERTICES) * std.mem.size_of<sang.core.render_api.GpuVertex>() + sang.core.render_api.GpuHost.array_count(GPU_A_INDICES) * 4
         if textured { g.need_material_textures(materials.len())? }
     }
-    let batches: Vec<GpuBatch> = if instances.len() != 0 { g.gather(instances, palettes, cutout)? } else { [] }
+    let batches: Vec<GpuBatch> = if instances.len() != 0 { g.gather(instances, palettes, cutout)? } else {
+        gpu_taa_store_curr_if_on(instances, palettes)
+        []
+    }
     if textured { for b in batches { g.need_model_textures(b.slot)? } }
 
     if hdr { g.deferred(target, merged, textured, cutout, effects, batches.view_of())? } else { g.forward(target, merged, textured, batches.view_of())? }
@@ -174,6 +186,8 @@ priv fn GpuGraph.forward(mut g: GpuGraph, target: u32, merged: bool, textured: b
     }
     g.draw_batches(batches, if textured { t.model_pipelines } else { g.r.skin.pipelines }, textured, alpha_kind)
     g.cmd.end()
+    // No motion pass on the forward path: TAA runs only on the deferred HDR
+    // path, the one with a resolve pass.
 }
 
 /// Draws the plain instances of each model, then those the cutout opens.
@@ -243,6 +257,8 @@ priv fn GpuGraph.deferred(mut g: GpuGraph, target: u32, merged: bool, textured: 
     g.stamp(GPU_STAMP_SHADOW)
     g.gbuffer_pass(merged, textured, cutout, detail, batches)?
     g.stamp(GPU_STAMP_GBUFFER)
+    g.motion_pass(merged, batches)?
+    g.stamp(GPU_STAMP_TAA_MOTION)
     if occlusion { g.occlusion_pass() }
     g.stamp(GPU_STAMP_OCCLUSION)
     g.lighting_pass(extended, shadow_group)
@@ -256,6 +272,9 @@ priv fn GpuGraph.deferred(mut g: GpuGraph, target: u32, merged: bool, textured: 
     g.stamp(GPU_STAMP_FX)
     g.fx_flip_pass()?
     g.stamp(GPU_STAMP_FX)
+    // TAA resolve: after the lighting and effects, before bloom and the
+    // final composite, in linear HDR color. No-op while the option is off.
+    g.resolve_pass()?
     if bloom == GPU_BLOOM_TWO_LEVELS { g.bloom_pass()? }
     if bloom == GPU_BLOOM_PYRAMID { g.pyramid_pass()? }
     g.stamp(GPU_STAMP_BLOOM)

@@ -187,7 +187,7 @@ typedef struct { uint32_t mag, min, mip, wrap_u, wrap_v, wrap_w, compare, base_l
 typedef struct {
 	uint32_t layout, shader;
 	uint32_t cull_back;
-	uint32_t depth;           // 0 none, 1 less + write, 2 greater, read only
+	uint32_t depth;           // 0 none, 1 less + write, 2 greater, 3 less-equal, read only
 	uint32_t target_count;
 	uint32_t formats[4];
 	uint32_t blends[4];       // 4 bits each: color src, color dst, alpha src, alpha dst
@@ -350,7 +350,7 @@ static WGPUTextureFormat format_of(uint32_t code) {
 		WGPUTextureFormat_Undefined, WGPUTextureFormat_RGBA8Unorm, WGPUTextureFormat_RGBA8UnormSrgb,
 		WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_RGBA32Float, WGPUTextureFormat_RGB10A2Unorm,
 		WGPUTextureFormat_RG11B10Ufloat, WGPUTextureFormat_Depth32Float, WGPUTextureFormat_R8Unorm,
-		WGPUTextureFormat_BC3RGBAUnorm,
+		WGPUTextureFormat_BC3RGBAUnorm, WGPUTextureFormat_RG16Float,
 	};
 	if (code & 0x80000000u) return (WGPUTextureFormat)(code & 0x7FFFFFFFu);
 	return code < sizeof(formats) / sizeof(formats[0]) ? formats[code] : WGPUTextureFormat_Undefined;
@@ -487,6 +487,7 @@ uint32_t sang_gpu_buffer(uint32_t usage, uint64_t size) {
 static uint64_t texel_bytes(WGPUTextureFormat format) {
 	switch (format) {
 		case WGPUTextureFormat_R8Unorm: return 1u;
+		case WGPUTextureFormat_RG16Float: return 4u;
 		case WGPUTextureFormat_RGBA16Float: return 8u;
 		case WGPUTextureFormat_RGBA32Float: return 16u;
 		default: return 4u; // RGBA8 (linear and sRGB), RGB10A2, RG11B10F, Depth32F
@@ -698,7 +699,7 @@ uint32_t sang_gpu_render_pipeline(const PipelineDesc *in, const uint8_t *vs, siz
 	WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
 	depth.format = WGPUTextureFormat_Depth32Float;
 	depth.depthWriteEnabled = in->depth == 1u ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-	depth.depthCompare = in->depth == 1u ? WGPUCompareFunction_Less : WGPUCompareFunction_Greater;
+	depth.depthCompare = in->depth == 1u ? WGPUCompareFunction_Less : (in->depth == 2u ? WGPUCompareFunction_Greater : WGPUCompareFunction_LessEqual);
 	WGPUBlendState blends[4];
 	WGPUColorTargetState targets[4];
 	for (uint32_t i = 0u; i < in->target_count; i++) {
@@ -827,7 +828,7 @@ static float word_float(uint32_t w) {
 static size_t command_size(const uint32_t *c, size_t left) {
 	static const uint8_t sizes[] = { 0, 0, 1, 2, 3, 2, 2, 4, 5, 3, 4, 5 };
 	size_t n = c[0] < sizeof(sizes) ? sizes[c[0]] : 0u;
-	if (c[0] == C_BEGIN_RENDER && left >= 3u && c[1] <= 4u) n = 3u + 6u * (size_t)c[1];
+	if (c[0] == C_BEGIN_RENDER && left >= 4u && c[1] <= 4u) n = 4u + 6u * (size_t)c[1];
 	return n <= left ? n : 0u;
 }
 
@@ -835,7 +836,7 @@ static WGPURenderPassEncoder begin_render(WGPUCommandEncoder encoder, const uint
 	WGPURenderPassColorAttachment colors[4];
 	const uint32_t count = c[1];
 	for (uint32_t i = 0u; i < count; i++) {
-		const uint32_t *a = c + 3u + 6u * i;
+		const uint32_t *a = c + 4u + 6u * i;
 		colors[i] = (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
 		colors[i].view = (WGPUTextureView)get(K_VIEW, a[0]);
 		if (!colors[i].view) return NULL;
@@ -846,7 +847,7 @@ static WGPURenderPassEncoder begin_render(WGPUCommandEncoder encoder, const uint
 	WGPURenderPassDepthStencilAttachment depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
 	depth.view = (WGPUTextureView)get(K_VIEW, c[2]);
 	if (c[2] && !depth.view) return NULL;
-	depth.depthLoadOp = WGPULoadOp_Clear;
+	depth.depthLoadOp = c[3] ? WGPULoadOp_Load : WGPULoadOp_Clear;
 	depth.depthStoreOp = WGPUStoreOp_Store;
 	depth.depthClearValue = 1.0f;
 	depth.depthReadOnly = WGPU_FALSE;
