@@ -63,6 +63,8 @@ into its `ProofHasher` the same way and hands the resulting
 fingerprints: `courier_hash` hashes exactly its legacy fields with the
 pre-conversion formula so pre/post conversion fingerprints compare equal
 (the equivalence proof), and `courier_full_hash` hashes its full state —
-every field that influences the future, immutable configuration folded once
-at the start — and is what `replay_run` chains; waves hashes its full
+every field that influences the future, one per round; the rules, constant
+per run, are folded once at the start, and the build constants plus the
+collision world (constant per build, no world hash exists) are documented
+as not folded — and is what `replay_run` chains; waves hashes its full
 state the same way.
