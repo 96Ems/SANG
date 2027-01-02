@@ -978,6 +978,7 @@ armoured-door bake and HDR comparison.
 - gpu_taa_set_enabled (fn)
 - gpu_taa_enabled (fn)
 - gpu_taa_reset (fn)
+- gpu_debug_read_motion (fn)
 ## Wav — sang/assets/audio/wav.blood
 
 - WAV_ERR_IO (const)

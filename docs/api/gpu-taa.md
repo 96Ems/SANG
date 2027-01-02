@@ -17,3 +17,23 @@ counter (`GpuHost.live_bytes`) is unchanged.
 A render-size change recreates the resources at the new size, `gpu_reset()`
 returns to the default off state and releases them, and a device change
 forgets the handles so the next frame recreates them.
+
+## Motion vectors
+
+While the option is on, each rendered frame also runs a motion-vector
+pass that draws the frame geometry into the RG16F target, depth tested
+(less-equal, no write) against the frame depth, and writes previous minus
+current UV per pixel:
+
+- merged static geometry: previous VP x world position (camera vector);
+- instances: previous model matrix and previous joint palette when the
+  instance identifier (model slot + palette base) matches the previous
+  frame, otherwise the current world position, so a new object or a
+  reused identifier gets the camera vector only, never a false jump;
+- no previous frame (option just enabled, reset, resize): zero vector.
+
+The pass reuses the frame bind groups plus one TAA group (previous
+palettes, previous model matrices, previous identifiers, previous VP
+uniform). `gpu_debug_read_motion(x, y, width, height)` reads a region of
+the target back as UV motion pairs (2 f32 per texel) for tests and
+debugging. The resolve pass that consumes the target lands in C3.

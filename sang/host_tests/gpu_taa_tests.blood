@@ -1,12 +1,17 @@
 namespace sang.host_tests
 
 // ============================================================================
-// TAA option lifecycle (point 17 C2a): off by default the captured image is
-// byte-identical and no TAA byte is allocated; enabling allocates the motion
-// target (RG16F) and the two histories (RGBA16F) on the next rendered frame,
-// a render-size change recreates them at the new size, disabling releases
-// them, and gpu_reset returns to the default off state. Needs a device:
-// opens a headless window and attaches.
+// TAA option (point 17 C2): lifecycle (C2a) and motion vectors (C2b).
+// Off by default the captured image is byte-identical and no TAA byte is
+// allocated; enabling allocates the motion target (RG16F), the two histories
+// (RGBA16F) and the motion machinery on the next rendered frame, a size
+// change recreates the targets, disabling releases everything, and gpu_reset
+// returns to the default off state. The motion pass writes previous minus
+// current UV into the RG16F target: camera vector for merged geometry, previous
+// model matrix and palette for instances whose identifier (model slot +
+// palette base) matches, camera vector only for a new object or a reused
+// identifier, zero vector without a previous frame. Needs a device: opens a
+// headless window and attaches.
 // ============================================================================
 
 /// One double-sided triangle around the origin, in the z=0 plane.
@@ -42,6 +47,41 @@ fn taa_triangle() -> sang.render.GpuModelData {
     data
 }
 
+/// Triangle with bind corners (8,8), (24,8), (16,24) at z = 0.5, bound to
+/// joint 0 when skinned. On a 64 x 64 target with taa_vp it covers known pixels.
+fn taa_tri_data(skinned: bool) -> sang.render.GpuModelData {
+    let w = if skinned { 1.0f32 } else { 0.0f32 }
+    let data = sang.render.GpuModelData {
+        vertices: Vec.with_capacity<sang.core.render_api.GpuSkinVertex>(3u64),
+        indices: [0u32, 1u32, 2u32],
+        materials: [sang.core.render_api.GpuModelMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+            flags: 1u32,
+            pad: 0u32,
+        }],
+        joint_count: if skinned { 1u64 } else { 0u64 },
+        primitive_count: 1u64,
+    }
+    let corners: Vec<math.Vec3> = [math.Vec3.new(8.0f32, 8.0f32, 0.5f32), math.Vec3.new(24.0f32, 8.0f32, 0.5f32), math.Vec3.new(16.0f32, 24.0f32, 0.5f32)]
+    for c in corners {
+        data.vertices.push(sang.core.render_api.GpuSkinVertex {
+            position: c,
+            pad0: 0.0f32,
+            normal: math.Vec3.Z,
+            pad1: 0.0f32,
+            uv: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            pad2: math.Vec2 { x: 0.0f32, y: 0.0f32 },
+            joints: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+            weights: math.Vec4.new(w, 0.0f32, 0.0f32, 0.0f32),
+            mat_pad: sang.core.render_api.GpuU32x4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 },
+        })
+    }
+    data
+}
+
 /// Stages one frame: identity view-projection, one static instance at the origin.
 fn taa_stage(model: u64) needs { sang.core.render_api.GpuHost } {
     let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
@@ -57,6 +97,30 @@ fn taa_same(a: [u8], b: [u8]) -> bool {
         if a[i] != b[i] { return false }
     }
     true
+}
+
+/// Orthographic VP mapping world (x, y) to pixel column (x + shift_x) and
+/// row (y + shift_y) on a 64 x 64 target: u = (x + shift_x) / 64 and the row
+/// follows y directly (NDC y is flipped: row 0 is the top). clip z = world z
+/// (fragments at z = 0.5 stay inside the depth range).
+fn taa_vp(shift_x: f32, shift_y: f32) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(2.0f32 / 64.0f32, 0.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, -2.0f32 / 64.0f32, 0.0f32, 0.0f32),
+        math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+        math.Vec4.new(-1.0f32 + 2.0f32 * shift_x / 64.0f32, 1.0f32 - 2.0f32 * shift_y / 64.0f32, 0.0f32, 1.0f32),
+    )
+}
+
+/// Reads the whole 64 x 64 motion target (2 f32 per texel).
+fn taa_read_motion() -> Option<Vec<f32>> needs { sang.core.render_api.GpuHost } {
+    sang.render.gpu_debug_read_motion(0u32, 0u32, 64u32, 64u32)
+}
+
+/// Motion (x, y) at pixel (px, py) of a full 64 x 64 read.
+fn taa_at(m: [f32], px: u64, py: u64) -> [f32; 2] {
+    let i = (py * 64u64 + px) * 2u64
+    [m[i], m[i + 1u64]]
 }
 
 test "gpu_taa: option off is byte-identical with no TAA bytes, on allocates, resize recreates, off releases" {
@@ -89,14 +153,16 @@ test "gpu_taa: option off is byte-identical with no TAA bytes, on allocates, res
         let cap = sang.render.gpu_offscreen_capture(64u64, 64u64)
         if cap is .None { return }
         let live_on64 = sang.core.render_api.GpuHost.live_bytes()
-        // One RG16F motion target (4 bytes per texel) and two RGBA16F
-        // histories (8 bytes per texel), one level each.
-        assert live_on64 - live64 == 64u64 * 64u64 * 4u64 + 2u64 * 64u64 * 64u64 * 8u64
+        assert live_on64 > live64
         taa_stage(model)
         let cap2 = sang.render.gpu_offscreen_capture(32u64, 32u64)
         if cap2 is .None { return }
         let live_on32 = sang.core.render_api.GpuHost.live_bytes()
-        assert live_on32 - live32 == 32u64 * 32u64 * 4u64 + 2u64 * 32u64 * 32u64 * 8u64
+        assert live_on32 > live32
+        // The size-dependent part is exactly the targets: one RG16F motion
+        // target (4 bytes per texel) and two RGBA16F histories (8 bytes per
+        // texel); the motion machinery bytes do not depend on the size.
+        assert (live_on64 - live64) - (live_on32 - live32) == (64u64 * 64u64 - 32u64 * 32u64) * 20u64
 
         // Off again: released, and the image is byte-identical to the reference.
         sang.render.gpu_taa_set_enabled(false)
@@ -111,7 +177,7 @@ test "gpu_taa: option off is byte-identical with no TAA bytes, on allocates, res
         taa_stage(model)
         let cap3 = sang.render.gpu_offscreen_capture(64u64, 64u64)
         if cap3 is .None { return }
-        assert sang.core.render_api.GpuHost.live_bytes() == live64 + 64u64 * 64u64 * 4u64 + 2u64 * 64u64 * 64u64 * 8u64
+        assert sang.core.render_api.GpuHost.live_bytes() > live64
         sang.render.gpu_reset()
         assert !sang.render.gpu_taa_enabled()
         let model2 = sang.render.gpu_upload_static_model(taa_triangle())
@@ -123,3 +189,211 @@ test "gpu_taa: option off is byte-identical with no TAA bytes, on allocates, res
         sang.render.gpu_reset()
     }
 }
+
+test "gpu_taa motion: merged geometry under a moving camera writes the camera vector" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-merged", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        sang.render.gpu_taa_set_enabled(true)
+        let mats: Vec<sang.core.render_api.GpuMaterial> = [sang.core.render_api.GpuMaterial {
+            base_color: math.Vec4.new(0.6f32, 0.5f32, 0.4f32, 1.0f32),
+            emissive: math.Vec4.new(0.2f32, 0.1f32, 0.05f32, 1.0f32),
+            metallic: 0.0f32,
+            roughness: 0.8f32,
+        }]
+        assert sang.render.gpu_set_materials(mats.view_of()) == 1u64
+        let verts: Vec<sang.core.render_api.GpuVertex> = [
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(8.0f32, 8.0f32, 0.5f32), normal: math.Vec3.Z, uv: math.Vec2 { x: 0.0f32, y: 0.0f32 }, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(24.0f32, 8.0f32, 0.5f32), normal: math.Vec3.Z, uv: math.Vec2 { x: 0.0f32, y: 0.0f32 }, material_index: 0u32 },
+            sang.core.render_api.GpuVertex { position: math.Vec3.new(16.0f32, 24.0f32, 0.5f32), normal: math.Vec3.Z, uv: math.Vec2 { x: 0.0f32, y: 0.0f32 }, material_index: 0u32 },
+        ]
+        // Frame 1: camera at shift 0 (first frame with the option on: no history).
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_mesh(verts.view_of(), [0u32, 1u32, 2u32], 0u32)
+        let c1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c1 is .None { return }
+        // Frame 2: camera shifted 4 px in x; the triangle moves with it.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(4.0f32, 0.0f32))
+        assert sang.render.gpu_submit_mesh(verts.view_of(), [0u32, 1u32, 2u32], 0u32)
+        let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c2 is .None { return }
+        let .Some(m) = taa_read_motion() else { return }
+        // Camera vector only: previous UV minus current UV = -4/64 in x,
+        // exact in RG16F. Pixel (20, 13) is inside the shifted triangle.
+        let at = taa_at(m.view_of(), 20u64, 13u64)
+        assert at[0u64] == -0.0625f32
+        assert at[1u64] == 0.0f32
+        // Background keeps the cleared zero vector.
+        let bg = taa_at(m.view_of(), 2u64, 2u64)
+        assert bg[0u64] == 0.0f32
+        assert bg[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: a static instance advanced by 8 px writes exactly -8/64" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-object", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Frame 1: identity model matrix, camera at shift 0.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let c1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c1 is .None { return }
+        // Frame 2: same camera, model translated +8 px in x.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance(model, sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(8.0f32, 0.0f32, 0.0f32) }), white)
+        let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c2 is .None { return }
+        let .Some(m) = taa_read_motion() else { return }
+        // The moved triangle covers pixel (24, 13); its vector is the object
+        // motion -8/64 in x (previous model matrix), exact in RG16F.
+        let at = taa_at(m.view_of(), 24u64, 13u64)
+        assert at[0u64] == -0.125f32
+        assert at[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: an animated bone writes the previous palette vector" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-bone", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_model(taa_tri_data(true))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        let ident: Vec<math.Mat4> = [math.Mat4.IDENTITY]
+        let moved: Vec<math.Mat4> = [sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(0.0f32, 8.0f32, 0.0f32) })]
+        // Frame 1: bind pose palette.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_instance(model, math.Mat4.IDENTITY, white, ident.view_of())
+        let c1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c1 is .None { return }
+        // Frame 2: joint 0 translated +8 px in y, same camera and model matrix.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_instance(model, math.Mat4.IDENTITY, white, moved.view_of())
+        let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c2 is .None { return }
+        let .Some(m) = taa_read_motion() else { return }
+        // The posed triangle covers pixel (16, 21); its vector is the bone
+        // motion -8/64 in y (previous palette), exact in RG16F.
+        let at = taa_at(m.view_of(), 16u64, 21u64)
+        assert at[0u64] == 0.0f32
+        assert at[1u64] == 0.125f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: a new object gets the camera vector only" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-new", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model != 0u64
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Frame 1: no instance at all, camera at shift 0.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        let c1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c1 is .None { return }
+        // Frame 2: the object appears, camera shifted 4 px in x.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(4.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance(model, math.Mat4.IDENTITY, white)
+        let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c2 is .None { return }
+        let .Some(m) = taa_read_motion() else { return }
+        // Camera vector only (-4/64 in x): never zero, never an object jump.
+        let at = taa_at(m.view_of(), 20u64, 13u64)
+        assert at[0u64] == -0.0625f32
+        assert at[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+
+test "gpu_taa motion: a reused identifier gets the camera vector, never a false jump" {
+    provide { ui.WindowHost, sang.platform.gpu.GpuHostLive } {
+        let sh = ui.Window.open(64.0f32, 64.0f32, "gpu-taa-motion-reuse", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        assert sang.scene.render.gpu_attach(ui.Window.host_handle(sh))
+        defer sang.scene.render.gpu_detach()
+        sang.render.gpu_reset()
+        let no_text: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        sang.render.gpu_begin_frame()
+        let _ = ui.Window.flush(mut sh, no_text.view_of(), ui.engine.FrameKind.Paint {}, true)
+        let model_a = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        let model_b = sang.render.gpu_upload_static_model(taa_tri_data(false))
+        assert model_a != 0u64
+        assert model_b != 0u64
+        assert model_a != model_b
+        sang.render.gpu_taa_set_enabled(true)
+        let white = ui.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+        // Frame 1: object A at the origin, camera at shift 0.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(0.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance(model_a, math.Mat4.IDENTITY, white)
+        let c1 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c1 is .None { return }
+        // Frame 2: A is gone; B (another model slot) sits 16 px right and the
+        // camera moved 4 px. B takes the same sorted instance index 0.
+        sang.render.gpu_begin_frame()
+        sang.render.gpu_set_view_proj(taa_vp(4.0f32, 0.0f32))
+        assert sang.render.gpu_submit_static_instance(model_b, sang.render.model_matrix(sang.render.ModelTransform { position: math.Vec3.new(16.0f32, 0.0f32, 0.0f32) }), white)
+        let c2 = sang.render.gpu_offscreen_capture(64u64, 64u64)
+        if c2 is .None { return }
+        let .Some(m) = taa_read_motion() else { return }
+        // B's triangle covers pixel (36, 13). Camera vector only: -4/64 in x.
+        // Reusing A's previous matrix would give -20/64 here.
+        let at = taa_at(m.view_of(), 36u64, 13u64)
+        assert at[0u64] == -0.0625f32
+        assert at[1u64] == 0.0f32
+        sang.render.gpu_taa_set_enabled(false)
+        sang.render.gpu_reset()
+    }
+}
+

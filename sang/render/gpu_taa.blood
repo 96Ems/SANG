@@ -1,27 +1,47 @@
 namespace sang.render
 
 // ============================================================================
-// sang::gpu_taa — the temporal anti-aliasing option and its GPU resources
-// (point 17, step C2).
+// sang::gpu_taa — the temporal anti-aliasing option, its GPU resources and
+// the motion-vector pass (point 17, step C2).
 //
 // The option is OFF by default: while it is off no TAA GPU object exists, a
 // rendered frame is byte-identical to a run without TAA and the live-byte
-// counter is unchanged. gpu_taa_set_enabled(true) allocates the resources
-// lazily, on the next rendered frame (GpuGraph.need_taa): the motion-vector
-// target (RG16F) and the two history targets (RGBA16F). Disabling releases
-// them at once, a render-size change recreates them, gpu_reset returns to
-// the default off state, and a device change forgets the handles so the next
-// frame recreates them.
+// counter is unchanged. gpu_taa_set_enabled(true) allocates lazily, on the
+// next rendered frame: the motion-vector target (RG16F) and the two history
+// targets (RGBA16F) in GPU_SCOPE_TAA, and the motion pass machinery
+// (pipelines, previous-frame buffers) in GPU_SCOPE_TAA_MOTION.
+//
+// The motion pass draws the frame geometry into the RG16F target, depth
+// tested (less-equal, no write) against the frame depth, and writes previous
+// minus current UV per pixel:
+//   - merged static geometry: previous VP x world position (camera vector);
+//   - instances: previous model matrix and previous joint palette when the
+//     instance identifier (model slot + palette base) matches the previous
+//     frame, otherwise the current world position, so a new object or a
+//     reused identifier gets the CAMERA vector only, never a false jump;
+//   - no previous frame (option just enabled, reset, resize): zero vector.
+// Disabling releases everything at once, a render-size change recreates the
+// targets, gpu_reset returns to the default off state, and a device change
+// forgets the handles so the next frame recreates them.
 //
 // The resolve pass that reads these targets lands in C3. Until then an
-// enabled option only allocates (C2a), writes motion vectors (C2b) and
-// jitters the rasterization (C2c).
+// enabled option allocates (C2a), writes motion vectors (C2b) and jitters
+// the rasterization (C2c).
 // ============================================================================
 
-// Host array of the option state: one u32 word per entry, stride 4 bytes.
+// Host arrays: option state (u32 words) and previous/current frame data
+// (vec4 words, stride 16; one Mat4 = 4 consecutive vec4 columns).
 const GPU_A_TAA: u32 = 45
-// Scope of the TAA GPU objects: reopening it releases the whole group.
+const GPU_A_TAA_PREV_VP: u32 = 46
+const GPU_A_TAA_CURR_MODELS: u32 = 47
+const GPU_A_TAA_CURR_FP: u32 = 48
+const GPU_A_TAA_PREV_MODELS: u32 = 49
+const GPU_A_TAA_PREV_FP: u32 = 50
+const GPU_A_TAA_CURR_PAL: u32 = 51
+const GPU_A_TAA_PREV_PAL: u32 = 52
+// Scopes: reopening one releases its whole group.
 const GPU_SCOPE_TAA: u32 = 48
+const GPU_SCOPE_TAA_MOTION: u32 = 49
 // Word indices in GPU_A_TAA.
 const TAA_W_ENABLED: u64 = 0u64
 const TAA_W_IMAGE: u64 = 1u64
@@ -36,11 +56,20 @@ const TAA_W_HIST1_VIEW: u64 = 9u64
 const TAA_W_WIDTH: u64 = 10u64
 const TAA_W_HEIGHT: u64 = 11u64
 const TAA_W_VALID: u64 = 12u64
+const TAA_W_TAA_GROUP: u64 = 13u64
+const TAA_W_UNIFORM: u64 = 14u64
+const TAA_W_PREV_PAL_BUF: u64 = 15u64
+const TAA_W_PREV_MODELS_BUF: u64 = 16u64
+const TAA_W_PREV_FP_BUF: u64 = 17u64
+const TAA_W_CAPACITY: u64 = 18u64
+const TAA_W_PIPE_MERGED: u64 = 19u64
+const TAA_W_PIPE_MODEL: u64 = 20u64
+const TAA_W_PREV_COUNT: u64 = 21u64
 
 /// The option state; all zero when never written (the default: off).
 priv fn gpu_taa_words() -> Vec<u32> needs { sang.core.render_api.GpuHost } {
-    let w: Vec<u32> = Vec.filled(16u64, 0u32)
-    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_TAA, 4, 0u64, mut w.slice_mut(0u64, 16u64))
+    let w: Vec<u32> = Vec.filled(32u64, 0u32)
+    let _ = sang.core.render_api.GpuHost.read_u32(GPU_A_TAA, 4, 0u64, mut w.slice_mut(0u64, 32u64))
     w
 }
 
@@ -48,9 +77,9 @@ priv fn gpu_put_taa_words(w: Vec<u32>) needs { sang.core.render_api.GpuHost } {
     let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_TAA, 4, w.view_of())
 }
 
-/// Zeroes the resource words of w and bumps the version: the handles are
-/// dead (their scope was reopened or the device went away).
-priv fn gpu_taa_zero_resources(mut w: Vec<u32>) {
+/// Zeroes the target words (scope GPU_SCOPE_TAA) and bumps the version: the
+/// handles are dead (their scope was reopened or the device went away).
+priv fn gpu_taa_zero_targets(mut w: Vec<u32>) {
     w[TAA_W_MOTION_TEX] = 0u32
     w[TAA_W_MOTION_VIEW] = 0u32
     w[TAA_W_HIST0_TEX] = 0u32
@@ -63,17 +92,33 @@ priv fn gpu_taa_zero_resources(mut w: Vec<u32>) {
     w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
 }
 
-/// Releases the TAA GPU objects and forgets their handles. The option flag
-/// and the rendered-image counter survive; the history does not.
+/// Zeroes the motion machinery words (scope GPU_SCOPE_TAA_MOTION).
+priv fn gpu_taa_zero_motion(mut w: Vec<u32>) {
+    w[TAA_W_TAA_GROUP] = 0u32
+    w[TAA_W_UNIFORM] = 0u32
+    w[TAA_W_PREV_PAL_BUF] = 0u32
+    w[TAA_W_PREV_MODELS_BUF] = 0u32
+    w[TAA_W_PREV_FP_BUF] = 0u32
+    w[TAA_W_CAPACITY] = 0u32
+    w[TAA_W_PIPE_MERGED] = 0u32
+    w[TAA_W_PIPE_MODEL] = 0u32
+    w[TAA_W_PREV_COUNT] = 0u32
+    w[TAA_W_VERSION] = w[TAA_W_VERSION] + 1u32
+}
+
+/// Releases every TAA GPU object (both scopes) and forgets the handles. The
+/// option flag and the rendered-image counter survive; the history does not.
 priv fn gpu_taa_release() needs { sang.core.render_api.GpuHost } {
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA_MOTION)
     let w = gpu_taa_words()
-    gpu_taa_zero_resources(mut w)
+    gpu_taa_zero_targets(mut w)
+    gpu_taa_zero_motion(mut w)
     gpu_put_taa_words(w)
 }
 
-/// The TAA resources of the frame: created on the first frame that needs
-/// them while the option is on, released while it is off, recreated when the
+/// The TAA targets of the frame: created on the first frame that needs them
+/// while the option is on, released while it is off, recreated when the
 /// render size changes.
 fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
     let w = gpu_taa_words()
@@ -86,7 +131,7 @@ fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails {
     sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA)
     // The scope released the previous objects: forget their handles first,
     // so a failed creation leaves nothing stale behind.
-    gpu_taa_zero_resources(mut w)
+    gpu_taa_zero_targets(mut w)
     gpu_put_taa_words(w)
     let motion_usage = sang.core.render_api.GPU_TEX_TARGET | sang.core.render_api.GPU_TEX_BINDING | sang.core.render_api.GPU_TEX_COPY_SRC
     let motion = sang.core.render_api.GpuHost.texture(sang.core.render_api.GpuTextureDesc { width: g.width, height: g.height, format: sang.core.render_api.GPU_FMT_RG16F, usage: motion_usage })
@@ -104,6 +149,166 @@ fn GpuGraph.need_taa(g: GpuGraph) needs { sang.core.render_api.GpuHost } fails {
     w[TAA_W_HIST1_VIEW] = hist1_view
     w[TAA_W_WIDTH] = g.width
     w[TAA_W_HEIGHT] = g.height
+    gpu_put_taa_words(w)
+}
+
+/// The motion pass machinery: uniform, previous-frame buffers, bind group and
+/// pipelines, created on first use and regrown with the instance count.
+priv fn GpuGraph.need_taa_motion(mut g: GpuGraph, merged: bool, models: bool, instances: u64) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let w = gpu_taa_words()
+    let capacity = w[TAA_W_CAPACITY].to_u64()
+    if w[TAA_W_TAA_GROUP] != 0u32 && capacity >= std.num.max(instances, 1u64) && (!merged || w[TAA_W_PIPE_MERGED] != 0u32) && (!models || w[TAA_W_PIPE_MODEL] != 0u32) { return }
+    let code = GPU_ERR_GPU_INIT
+    sang.core.render_api.GpuHost.scope(GPU_SCOPE_TAA_MOTION)
+    gpu_taa_zero_motion(mut w)
+    gpu_put_taa_words(w)
+    let read = sang.core.render_api.GPU_BIND_STORAGE | sang.core.render_api.GPU_IN_VERTEX
+    let layout = gpu_bind_layout([read, read, read, sang.core.render_api.GPU_BIND_UNIFORM | sang.core.render_api.GPU_IN_VERTEX], code)?
+    let uniform = gpu_buffer(sang.core.render_api.GPU_BUF_UNIFORM, 80u64, code)?
+    let pal = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, GPU_MAX_PALETTE * std.mem.size_of<math.Mat4>(), code)?
+    let cap = grown(std.num.max(capacity, 64u64), std.num.max(instances, 1u64))
+    let models_buf = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, cap * std.mem.size_of<math.Mat4>(), code)?
+    let fp_buf = gpu_buffer(sang.core.render_api.GPU_BUF_STORAGE, cap * 8u64, code)?
+    let group = gpu_bind_group(layout, [pal, models_buf, fp_buf, uniform], code)?
+    w[TAA_W_TAA_GROUP] = group
+    w[TAA_W_UNIFORM] = uniform
+    w[TAA_W_PREV_PAL_BUF] = pal
+    w[TAA_W_PREV_MODELS_BUF] = models_buf
+    w[TAA_W_PREV_FP_BUF] = fp_buf
+    w[TAA_W_CAPACITY] = cap.to_u32()
+    if merged {
+        let shader = gpu_shader([WGSL_TAA_TYPES, WGSL_TAA_MERGED], code)?
+        let playout = gpu_pipeline_layout([g.r.core.group_layout, layout], code)?
+        let desc = sang.core.render_api.GpuPipelineDesc { layout: playout, shader: shader, depth: sang.core.render_api.GPU_DEPTH_TEST, target_count: 1u32 }
+        desc.formats[0] = sang.core.render_api.GPU_FMT_RG16F
+        desc.read_merged_vertices()
+        w[TAA_W_PIPE_MERGED] = g.pipeline(desc, "vs_main", "fs_main", code)?
+    }
+    if models {
+        let shader = gpu_shader([WGSL_TAA_TYPES, WGSL_SKIN_COMMON, WGSL_SKIN_FN, WGSL_TAA_MODEL], code)?
+        let playout = gpu_pipeline_layout([g.r.skin.frame_layout, g.r.skin.model_layout, layout], code)?
+        let desc = sang.core.render_api.GpuPipelineDesc { layout: playout, shader: shader, depth: sang.core.render_api.GPU_DEPTH_TEST, target_count: 1u32 }
+        desc.formats[0] = sang.core.render_api.GPU_FMT_RG16F
+        w[TAA_W_PIPE_MODEL] = g.pipeline(desc, "vs_main", "fs_main", code)?
+    }
+    gpu_put_taa_words(w)
+}
+
+/// The previous frame rasterization VP, identity when none was stored.
+priv fn gpu_taa_prev_vp() -> math.Mat4 needs { sang.core.render_api.GpuHost } {
+    let cols: Vec<math.Vec4> = Vec.filled(4u64, math.Vec4.ZERO)
+    let n = sang.core.render_api.GpuHost.read_vec4(GPU_A_TAA_PREV_VP, 16, 0u64, mut cols.slice_mut(0u64, 4u64))
+    if n < 4u64 { return math.Mat4.IDENTITY }
+    math.Mat4.from_cols(cols[0u64], cols[1u64], cols[2u64], cols[3u64])
+}
+
+/// The motion-vector pass: draws the frame geometry into the RG16F target
+/// with the previous frame data, depth tested against the frame depth
+/// (less-equal, no write). No-op while the option is off.
+fn GpuGraph.motion_pass(mut g: GpuGraph, merged: bool, batches: [GpuBatch]) needs { sang.core.render_api.GpuHost } fails { GpuFail } {
+    let w0 = gpu_taa_words()
+    if w0[TAA_W_ENABLED] == 0u32 || w0[TAA_W_MOTION_VIEW] == 0u32 { return }
+    let instances: u64 = 0u64
+    for b in batches { instances += b.plain + b.opened }
+    g.need_taa_motion(merged, batches.len() != 0u64, instances)?
+    let w = gpu_taa_words()
+    let floats: Vec<f32> = Vec.with_capacity(20u64)
+    gpu_push_mat4(mut floats, gpu_taa_prev_vp())
+    floats.push(w[TAA_W_VALID].to_f32())
+    floats.push(w[TAA_W_PREV_COUNT].to_f32())
+    floats.push(0.0f32)
+    floats.push(0.0f32)
+    sang.core.render_api.GpuHost.upload_f32(w[TAA_W_UNIFORM], 0u64, 4u64, floats.view_of())
+    sang.core.render_api.GpuHost.upload_array(w[TAA_W_PREV_PAL_BUF], GPU_A_TAA_PREV_PAL)
+    sang.core.render_api.GpuHost.upload_array(w[TAA_W_PREV_MODELS_BUF], GPU_A_TAA_PREV_MODELS)
+    sang.core.render_api.GpuHost.upload_array(w[TAA_W_PREV_FP_BUF], GPU_A_TAA_PREV_FP)
+    g.cmd.begin_keep_depth(w[TAA_W_MOTION_VIEW], g.r.depth.view, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    if merged {
+        g.cmd.pipeline(w[TAA_W_PIPE_MERGED])
+        g.cmd.bind(0, g.r.core.group)
+        g.cmd.bind(1, w[TAA_W_TAA_GROUP])
+        g.draw_merged()
+    }
+    for b in batches {
+        if b.plain + b.opened == 0u64 { continue }
+        let m = g.models[b.slot]
+        g.cmd.pipeline(w[TAA_W_PIPE_MODEL])
+        g.cmd.bind(0, g.r.skin.frame_group)
+        g.cmd.bind(1, m.group)
+        g.cmd.bind(2, w[TAA_W_TAA_GROUP])
+        g.cmd.indices(m.indices)
+        g.cmd.draw_indexed(m.index_count, b.plain + b.opened, 0u64, b.first)
+        g.stats.draws += 1u64
+    }
+    g.cmd.end()
+}
+
+/// Stores the frame sorted instances and palettes as the next frame previous
+/// data. No-op while the option is off; an empty submission clears the
+/// per-instance data so no stale identifier can match later.
+fn gpu_taa_store_curr_if_on(instances: [sang.core.render_api.GpuInstance], palettes: [math.Mat4]) needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_ENABLED] == 0u32 { return }
+    if instances.len() == 0u64 {
+        sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_CURR_MODELS)
+        sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_CURR_FP)
+    } else {
+        let cols: Vec<math.Vec4> = Vec.with_capacity(instances.len() * 4u64)
+        let fps: Vec<u32> = Vec.with_capacity(instances.len() * 2u64)
+        for it in instances {
+            for c in [it.model.x_axis, it.model.y_axis, it.model.z_axis, it.model.w_axis] { cols.push(c) }
+            fps.push(it.slot)
+            fps.push(it.palette_base)
+        }
+        let _ = sang.core.render_api.GpuHost.set_vec4(GPU_A_TAA_CURR_MODELS, 16, cols.view_of())
+        let _ = sang.core.render_api.GpuHost.set_u32(GPU_A_TAA_CURR_FP, 4, fps.view_of())
+    }
+    if palettes.len() == 0u64 {
+        sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_CURR_PAL)
+    } else {
+        let pcols: Vec<math.Vec4> = Vec.with_capacity(palettes.len() * 4u64)
+        for m in palettes {
+            for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { pcols.push(c) }
+        }
+        let _ = sang.core.render_api.GpuHost.set_vec4(GPU_A_TAA_CURR_PAL, 16, pcols.view_of())
+    }
+}
+
+priv fn gpu_taa_copy_vec4(from: u32, to: u32) needs { sang.core.render_api.GpuHost } {
+    let n = sang.core.render_api.GpuHost.array_count(from)
+    if n == 0u64 {
+        sang.core.render_api.GpuHost.array_clear(to)
+        return
+    }
+    let buf: Vec<math.Vec4> = Vec.filled(n, math.Vec4.ZERO)
+    let _ = sang.core.render_api.GpuHost.read_vec4(from, 16, 0u64, mut buf.slice_mut(0u64, n))
+    let _ = sang.core.render_api.GpuHost.set_vec4(to, 16, buf.view_of())
+}
+
+priv fn gpu_taa_copy_u32(from: u32, to: u32) needs { sang.core.render_api.GpuHost } {
+    let n = sang.core.render_api.GpuHost.array_count(from)
+    if n == 0u64 {
+        sang.core.render_api.GpuHost.array_clear(to)
+        return
+    }
+    let buf: Vec<u32> = Vec.filled(n, 0u32)
+    let _ = sang.core.render_api.GpuHost.read_u32(from, 4, 0u64, mut buf.slice_mut(0u64, n))
+    let _ = sang.core.render_api.GpuHost.set_u32(to, 4, buf.view_of())
+}
+
+/// End of a rendered frame: the current data becomes the previous data, the
+/// rasterization VP is remembered and the history becomes valid. No-op while
+/// the option is off.
+fn gpu_taa_end_frame(vp: math.Mat4) needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_ENABLED] == 0u32 { return }
+    gpu_taa_copy_vec4(GPU_A_TAA_CURR_MODELS, GPU_A_TAA_PREV_MODELS)
+    gpu_taa_copy_u32(GPU_A_TAA_CURR_FP, GPU_A_TAA_PREV_FP)
+    gpu_taa_copy_vec4(GPU_A_TAA_CURR_PAL, GPU_A_TAA_PREV_PAL)
+    let cols: Vec<math.Vec4> = [vp.x_axis, vp.y_axis, vp.z_axis, vp.w_axis]
+    let _ = sang.core.render_api.GpuHost.set_vec4(GPU_A_TAA_PREV_VP, 16, cols.view_of())
+    w[TAA_W_VALID] = 1u32
+    w[TAA_W_PREV_COUNT] = (sang.core.render_api.GpuHost.array_count(GPU_A_TAA_CURR_FP) / 2u64).to_u32()
     gpu_put_taa_words(w)
 }
 
@@ -132,7 +337,12 @@ pub fn gpu_taa_reset() needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
     w[TAA_W_VALID] = 0u32
     w[TAA_W_HISTORY] = 0u32
+    w[TAA_W_PREV_COUNT] = 0u32
     gpu_put_taa_words(w)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_VP)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_MODELS)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_FP)
+    sang.core.render_api.GpuHost.array_clear(GPU_A_TAA_PREV_PAL)
 }
 
 /// Full reset for gpu_reset: option off, resources released, history forgotten.
@@ -143,14 +353,59 @@ fn gpu_taa_reset_all() needs { sang.core.render_api.GpuHost } {
     w[TAA_W_IMAGE] = 0u32
     w[TAA_W_HISTORY] = 0u32
     w[TAA_W_VALID] = 0u32
+    w[TAA_W_PREV_COUNT] = 0u32
     gpu_put_taa_words(w)
+    for a in [GPU_A_TAA_PREV_VP, GPU_A_TAA_CURR_MODELS, GPU_A_TAA_CURR_FP, GPU_A_TAA_PREV_MODELS, GPU_A_TAA_PREV_FP, GPU_A_TAA_CURR_PAL, GPU_A_TAA_PREV_PAL] {
+        sang.core.render_api.GpuHost.array_clear(a)
+    }
 }
 
 /// The device went away and its objects with it: forget the handles, keep the
 /// option flag, so the next frame recreates the resources.
 fn gpu_taa_forget_device() needs { sang.core.render_api.GpuHost } {
     let w = gpu_taa_words()
-    if w[TAA_W_MOTION_VIEW] == 0u32 { return }
-    gpu_taa_zero_resources(mut w)
+    if w[TAA_W_MOTION_VIEW] == 0u32 && w[TAA_W_TAA_GROUP] == 0u32 { return }
+    gpu_taa_zero_targets(mut w)
+    gpu_taa_zero_motion(mut w)
     gpu_put_taa_words(w)
+}
+
+/// Half-float bits (low byte first) to f32, by exact bit construction.
+priv fn taa_f16(lo: u8, hi: u8) -> f32 {
+    let b: u32 = lo.to_u32() | (hi.to_u32() << 8u32)
+    let sign: u32 = (b & 0x8000u32) << 16u32
+    let exp: u32 = (b >> 10u32) & 0x1Fu32
+    let mant: u32 = b & 0x3FFu32
+    if exp == 0u32 && mant == 0u32 { return std.f32.from_bits(sign) }
+    if exp == 31u32 { return std.f32.from_bits(sign | 0x7F800000u32 | (mant << 13u32)) }
+    if exp == 0u32 {
+        // Subnormal half: mant * 2^-24. Normalize the top bit into place.
+        let m = mant
+        let e: u32 = 0u32
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1u32
+            e = e + 1u32
+        }
+        return std.f32.from_bits(sign | ((113u32 - e) << 23u32) | ((m & 0x3FFu32) << 13u32))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+/// Reads back a region of the motion-vector target as UV motion pairs (2 f32
+/// per texel, row-major from (x, y)). .None when the option never allocated
+/// the target or the read fails. Debug aid, like gpu_debug_read_frame.
+pub fn gpu_debug_read_motion(x: u32, y: u32, width: u32, height: u32) -> Option<Vec<f32>> needs { sang.core.render_api.GpuHost } {
+    let w = gpu_taa_words()
+    if w[TAA_W_MOTION_TEX] == 0u32 || width == 0u32 || height == 0u32 { return .None }
+    let texels = width.to_u64() * height.to_u64()
+    let bytes: Vec<u8> = Vec.filled(texels * 4u64, 0u8)
+    if sang.core.render_api.GpuHost.download_texture(w[TAA_W_MOTION_TEX], x, y, width, height, mut bytes.slice_mut(0u64, texels * 4u64)) == 0u32 { return .None }
+    let out: Vec<f32> = Vec.with_capacity(texels * 2u64)
+    let i: u64 = 0u64
+    while i < texels {
+        out.push(taa_f16(bytes[i * 4u64], bytes[i * 4u64 + 1u64]))
+        out.push(taa_f16(bytes[i * 4u64 + 2u64], bytes[i * 4u64 + 3u64]))
+        i += 1u64
+    }
+    .Some(out)
 }
