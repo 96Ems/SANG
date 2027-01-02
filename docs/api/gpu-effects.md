@@ -412,7 +412,7 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 |---|---|
 | `GpuEnvInfo` | fields: flags, env_enabled, neon_enabled, view_directional, detail_enabled, wet_enabled, fog_enabled, fog_ortho, ibl_enabled, wetness, intensity, detail_scale, fog_density |
 | `gpu_env_set_enabled` / `set_neon_enabled` / `set_detail_enabled` / `set_wet_enabled` / `set_fog_enabled` / `set_view_directional` | `(on: bool) needs { GpuHost }` |
-| `gpu_env_set_ibl_enabled` | `(on: bool) needs { GpuHost }` — analytical split-sum environment reflections (sky radiance blurred by roughness x Karis `EnvBRDFApprox`) added on the default ambient path; off by default (branch not taken, bit-identical), independent of `gpu_env_set_enabled` whose path already includes the term |
+| `gpu_env_set_ibl_enabled` | `(on: bool) needs { GpuHost }` — analytical split-sum environment reflections (sky radiance blurred by roughness x Karis `EnvBRDFApprox`) added on the default ambient path; off by default (branch not taken, bit-identical), independent of `gpu_env_set_enabled` whose path already includes the term. Energy conservation: the diffuse ambient is scaled by `(1 - Fresnel Schlick)` when IBL is on (same kd as the full env path), AO multiplies both terms, and the sky colors should stay near the scene ambient level (a brighter sky legitimately brightens grazing reflections) |
 | `gpu_env_set_colors` | `(sky, horizon, ground: math.Vec3, intensity: f32)` — linear colors, negative/NaN ignored |
 | `gpu_env_set_neon` | `(color: math.Vec3, dir_xz: math.Vec2, intensity: f32, sharpness: f32)` — direction normalized, zero/negative/NaN ignored |
 | `gpu_env_set_view_dir` | `(dir: math.Vec3)` — direction TOWARD the observer, normalized with guard |
@@ -425,7 +425,7 @@ Explicit error `GPU_ERR_ENV = 16`, clear fail-closed if init fails.
 | `gpu_env_set_fog_ortho` | `(on: bool)` — horizontal focus distance vs eye mode (explicit) |
 | `gpu_env_info` | `() -> GpuEnvInfo needs { GpuHost }` |
 | `gpu_env_debug_read` | `() -> Vec<u64>` — 52 raw u32 words of `SangGpuEnv` |
-| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal`, `gpu_env_puddle_albedo_scale_metallic` — tested mirrors vs Python f64 |
+| Pure maths | `gpu_env_smoothstep`, `gpu_env_gradient`, `gpu_env_neon_az`, `gpu_env_neon_radiance`, `gpu_env_radiance`, `gpu_env_irradiance`, `gpu_env_brdf_approx`, `gpu_env_fog_factor`, `gpu_env_detail_albedo_factor`, `gpu_env_detail_roughness`, `gpu_env_puddle_mask`, `gpu_env_puddle_roughness`, `gpu_env_puddle_albedo_scale`, `gpu_env_puddle_flat`, `gpu_env_puddle_normal`, `gpu_env_puddle_albedo_scale_metallic`, `gpu_env_ibl_furnace_total` — tested mirrors vs Python f64 |
 
 **Recommended settings (readable isometric neon night — viewer defaults)**:
 `sky=(0.05,0.09,0.22)`, `horizon=(0.26,0.12,0.36)`, `ground=(0.02,0.025,
